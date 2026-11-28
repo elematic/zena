@@ -131,192 +131,7 @@ interface style {
   }
 }
 
-interface scene {
-  use geometry.{rect};
-  use style.{box-style, text-style, box, layout, color, length};
-
-  /// A node within one viewport, named by whoever holds that viewport.
-  /// Node 0 is the viewport's own root and already exists. An id means
-  /// nothing outside the viewport it is used with.
-  type node = u32;
-
-  record box-op { id: node, parent: node, box: box, layout: layout,
-                  style: box-style }
-  record text-op { id: node, parent: node, content: string, box: box,
-                   style: text-style }
-  record layout-op { target: node, box: box, layout: layout }
-  record style-op { target: node, style: box-style }
-  record content-op { target: node, content: string }
-
-  /// A value that inherits down the tree, resolved at the nearest node
-  /// at or above the reader that provides it. The set is closed on
-  /// purpose: these are the things a theme carries. Anything richer is
-  /// bound by the loader instead.
-  variant inherited {
-    color(color),
-    length(length),
-    scalar(f32),
-    flag(bool),
-    name(string),
-  }
-
-  /// Provide `key` at `target` for the subtree beneath it. `none`
-  /// withdraws, so the subtree sees whatever an ancestor provides.
-  record provide-op { target: node, key: string, value: option<inherited> }
-
-  variant op {
-    make-box(box-op),
-    make-text(text-op),
-    set-layout(layout-op),
-    set-style(style-op),
-    set-content(content-op),
-    provide(provide-op),
-    /// Removes the node and its descendants, and frees the ids.
-    remove(node),
-  }
-
-  /// What a viewport permits. A derived viewport may drop grants and
-  /// never add them.
-  flags grants {
-    pointer,
-    keyboard,
-  }
-
-  /// The authority to build nodes under one node of the scene. Holding
-  /// it is the only way to name a node; dropping it discards the
-  /// subtree.
-  resource viewport {
-    /// Apply a batch of operations in order. Returns nothing, so the
-    /// call may be delivered after the caller's own call returns.
-    apply: func(ops: list<op>);
-
-    /// The node's box after the most recent layout pass, in window
-    /// coordinates. Zero-sized before the first pass.
-    bounds: func(target: node) -> rect;
-
-    /// The value of `key` in effect at `target`: from the nearest node at
-    /// or above it that provides one, including nodes belonging to other
-    /// components. `none` when nothing provides it.
-    inherited: func(target: node, key: string) -> option<inherited>;
-
-    /// A viewport rooted at one of this viewport's nodes, carrying at
-    /// most the grants this one holds. Handing it to another component
-    /// is how a parent gives a child somewhere to draw, and how a child
-    /// offers a slot back to its parent.
-    derive: func(container: node, permitted: grants) -> viewport;
-
-    /// Mark this subtree as needing layout and paint, and ask the host
-    /// for a frame.
-    invalidate: func();
-  }
-
-  /// Solve layout for every dirty subtree and present one frame. Called
-  /// once per frame by the root component, which drives the frame loop.
-  flush: func();
-}
-
-/// How the root viewport enters the graph. Only the loader calls this —
-/// no component imports it, which is what stops a component from
-/// helping itself to the root instead of being handed a subtree.
-interface session {
-  use scene.{viewport};
-
-  root-viewport: func() -> viewport;
-}
-
 package zenafx:host@0.1.0 {
-
-  interface text {
-    use zenafx:ui/style@0.1.0.{text-style};
-
-    record measured { width: f32, height: f32, baseline: f32 }
-
-    /// Shape `content` under `style` and keep it. The id is valid until
-    /// `release-run`.
-    register-run: func(content: string, style: text-style) -> u32;
-    update-run: func(run: u32, content: string, style: text-style);
-    release-run: func(run: u32);
-
-    /// Shape at a width. `none` asks for the unconstrained size.
-    measure-run: func(run: u32, available-width: option<f32>) -> measured;
-  }
-
-  interface layout {
-    use zenafx:ui/style@0.1.0.{box, flex};
-    use zenafx:ui/geometry@0.1.0.{size, rect};
-
-    /// The space a solve offers on one axis.
-    variant available {
-      /// A specific number of pixels.
-      definite(f32),
-      /// The narrowest the content can be: every soft break taken.
-      min-content,
-      /// The widest it would like to be: no soft break taken.
-      max-content,
-    }
-
-    /// One question a solve asks about a leaf.
-    ///
-    /// Layout is a recursive query rather than one pass down and one pass
-    /// up, so a leaf is asked several times per solve and the questions
-    /// depend on the styles above it. A `known` dimension is one the parent
-    /// has already fixed: the solve is asking what the other dimension
-    /// becomes at that size.
-    record measure-request {
-      known-width: option<f32>,
-      known-height: option<f32>,
-      available-width: available,
-      available-height: available,
-    }
-
-    /// What a node holds. A box has no content of its own: it is sized by
-    /// its own box and by its children, which it lays out by flex. Text is
-    /// a leaf, measured as the solve goes.
-    variant content {
-      box(flex),
-      /// A run registered with `zenafx:host/text`.
-      text(u32),
-    }
-
-    /// One node of a flat tree. Index 0 is the root; a node's children are
-    /// the `child-count` entries starting at `first-child`, and they must
-    /// come after it. The tree is flat because WIT records cannot recurse.
-    ///
-    /// Breadth-first order always satisfies that. Pre-order does not: it
-    /// only keeps siblings adjacent when no child but the last has
-    /// children of its own, so it works for a chain and breaks for a tree.
-    record node {
-      box: box,
-      content: content,
-      first-child: u32,
-      child-count: u32,
-    }
-
-    /// Solve one tree. The result is parallel to `nodes`, and each rect is
-    /// in the root's coordinate space.
-    solve: func(nodes: list<node>, available: size) -> list<rect>;
-  }
-
-  interface surface {
-    record frame-event {
-      /// Milliseconds on a monotonic clock since the window opened.
-      time-ms: f64,
-      width: u32,
-      height: u32,
-      /// Physical pixels per logical pixel.
-      scale: f32,
-    }
-    record pointer-event { x: f32, y: f32, button: u8, down: bool }
-    record key-event { code: u32, down: bool, text: string }
-
-    /// One event per requested redraw, and none otherwise.
-    frames: func() -> stream<frame-event>;
-    pointer: func() -> stream<pointer-event>;
-    keys: func() -> stream<key-event>;
-
-    /// Ask for one more frame. Coalesced.
-    request-redraw: func();
-  }
 
   /// What the host tells a component about the pointer, how a component says
   /// which of it a node hears, and how a listener answers. `scene` registers
@@ -700,13 +515,13 @@ package zenafx:host@0.1.0 {
       layout(layout),
     }
 
-    /// One hole and what to put in it.
+    /// One binding update and what value to put in it.
     ///
-    /// The guest holds each hole's last value and sends only the ones that
+    /// The guest holds each binding's last value and sends only the ones that
     /// changed, so this list is sparse. It diffs rather than the host because
     /// every value here is marshalled, where an in-process renderer compares
     /// for free.
-    record hole {
+    record binding-update {
       binding: u32,
       value: binding-value,
     }
@@ -752,7 +567,7 @@ package zenafx:host@0.1.0 {
       /// A patch leaves the content hanging in this node's slots alone, since
       /// the slots are still there. Rebuilding takes that content with it —
       /// none of it belongs to a template that no longer exists.
-      render: func(template: template-ref, holes: list<hole>);
+      render: func(template: template-ref, updates: list<binding-update>);
 
       /// The nodes hanging in slot `slot` of this node's interior, made exactly
       /// `count` long, so a parent can give each of its children somewhere to
@@ -857,8 +672,9 @@ package zenafx:host@0.1.0 {
     ready: func();
   }
 
-  /// Properties, facts, conditions, scoped stylesheets, and reactive watchers
-  /// served by the ZenaFX platform component (`docs/design/zenafx-styles.md`).
+  /// Properties, attributes, conditions, scoped stylesheets, and reactive
+  /// watchers served by the ZenaFX platform component
+  /// (`docs/design/zenafx-styles.md`).
   interface style {
     use zenafx:ui/style@0.1.0.{color, length};
     use scene.{node};
@@ -877,12 +693,12 @@ package zenafx:host@0.1.0 {
       inherits: bool,
     }
 
-    enum fact-kind {
+    enum attribute-kind {
       flag,
       number,
     }
 
-    enum host-fact {
+    enum host-attribute {
       text,
       box,
       hovered,
@@ -929,7 +745,7 @@ package zenafx:host@0.1.0 {
     }
 
     variant style-key {
-      host(host-fact),
+      host(host-attribute),
       builtin(builtin-property),
       custom(u32),
     }
@@ -942,7 +758,7 @@ package zenafx:host@0.1.0 {
       keyword(u32),
       text(string),
       use-prop(style-key),
-      use-fact(style-key),
+      use-attribute(style-key),
     }
 
     record declaration {
@@ -986,7 +802,7 @@ package zenafx:host@0.1.0 {
     }
 
     define-property: func(def: property-def) -> u32;
-    define-fact: func(kind: fact-kind) -> u32;
+    define-attribute: func(kind: attribute-kind) -> u32;
     define-stylesheet: func(def: stylesheet-def);
     attach-stylesheet: func(target-node: borrow<node>, target: u32, stylesheet: u32, reach: reach) -> bool;
     detach-stylesheet: func(target-node: borrow<node>, target: u32, stylesheet: u32) -> bool;
@@ -1006,7 +822,7 @@ package zenafx:host@0.1.0 {
   interface app {
     /// The component's entry.
     ///
-    /// Called once. It builds its widgets and installs the tree it wants
+    /// Called once. It builds its views and installs the tree it wants
     /// drawn through `zenafx:host/scene`, then returns; the host owns the
     /// tree from then on and a resize never enters the component again.
     ///
@@ -1018,16 +834,5 @@ package zenafx:host@0.1.0 {
     /// result, and the task the lift opens is what keeps the continuation
     /// reachable.
     main: async func();
-  }
-
-  world runtime {
-    import text;
-    import layout;
-    import surface;
-
-    export zenafx:ui/scene@0.1.0;
-    /// Called by the loader only, to mint the root viewport it hands to
-    /// the application.
-    export zenafx:ui/session@0.1.0;
   }
 }

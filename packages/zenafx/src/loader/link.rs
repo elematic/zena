@@ -11,20 +11,18 @@ use wasmtime::StoreContextMut;
 use wasmtime::component::{Linker, Resource, ResourceTable, ResourceType, StreamReader};
 use wasmtime_wasi::clocks::{WasiClocksCtx, WasiClocksCtxView, WasiClocksView};
 
-use crate::ui::layout::{measure_text, solve_with};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::listeners::{DeliveryRecord, HostReply, KeyDeliveryRecord, Listeners, Replies};
-use super::platform::{PlatformRuntime, TemplateRef};
+use super::platform::{BindingUpdate, PlatformRuntime, TemplateRef};
 use super::style::{
-    Condition, Declaration, FactKind, PropertyDef, Reach, StyleKey, StylesheetDef, Watchers,
+    AttributeKind, Condition, Declaration, PropertyDef, Reach, StyleKey, StylesheetDef, Watchers,
 };
 use crate::ui::events::{Phase, PointerKind, Scope};
-use crate::ui::scene::{Hole, TextSelection};
+use crate::ui::scene::TextSelection;
 use crate::ui::surface::Wake;
 use crate::ui::text::TextEngine;
-use crate::ui::types::{Content, Measured, Node, Rect, Size, TextStyle};
 
 /// What a `node` handle names.
 ///
@@ -173,49 +171,6 @@ pub fn add_host_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
         },
     )?;
 
-    let mut text = linker.instance("zenafx:host/text@0.1.0")?;
-    text.func_wrap(
-        "register-run",
-        |mut caller: StoreContextMut<'_, UiHostState>, (content, style): (String, TextStyle)| {
-            let text = caller.data_mut().text.clone();
-            Ok((text.lock().unwrap().register_run(&content, &style),))
-        },
-    )?;
-    text.func_wrap(
-        "update-run",
-        |mut caller: StoreContextMut<'_, UiHostState>,
-         (run, content, style): (u32, String, TextStyle)| {
-            let text = caller.data_mut().text.clone();
-            text.lock().unwrap().update_run(run, &content, &style);
-            Ok(())
-        },
-    )?;
-    text.func_wrap(
-        "release-run",
-        |mut caller: StoreContextMut<'_, UiHostState>, (run,): (u32,)| {
-            let text = caller.data_mut().text.clone();
-            text.lock().unwrap().release_run(run);
-            Ok(())
-        },
-    )?;
-    text.func_wrap(
-        "measure-run",
-        |mut caller: StoreContextMut<'_, UiHostState>,
-         (run, available_width): (u32, Option<f32>)| {
-            let engine = caller.data_mut().text.clone();
-            let m: Measured = engine.lock().unwrap().measure_run(run, available_width);
-            Ok((m,))
-        },
-    )?;
-
-    let mut layout = linker.instance("zenafx:host/layout@0.1.0")?;
-    layout.func_wrap(
-        "solve",
-        |mut caller: StoreContextMut<'_, UiHostState>, (nodes, available): (Vec<Node>, Size)| {
-            Ok((solve_tree(&mut caller, &nodes, available),))
-        },
-    )?;
-
     wasmtime_wasi::p3::clocks::add_to_linker(linker)?;
 
     let mut scene = linker.instance("zenafx:host/scene@0.1.0")?;
@@ -270,12 +225,12 @@ pub fn add_host_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
     scene.func_wrap(
         "[method]node.render",
         |mut caller: StoreContextMut<'_, UiHostState>,
-         (node, template, holes): (Resource<HostNode>, TemplateRef, Vec<Hole>)| {
+         (node, template, updates): (Resource<HostNode>, TemplateRef, Vec<BindingUpdate>)| {
             let data = caller.data_mut();
             data.platform
                 .lock()
                 .unwrap()
-                .render(node.rep(), template, holes)
+                .render(node.rep(), template, updates)
                 .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
             data.writes.fetch_add(1, Ordering::Relaxed);
             data.changed();
@@ -428,14 +383,14 @@ pub fn add_host_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
         },
     )?;
     style.func_wrap(
-        "define-fact",
-        |caller: StoreContextMut<'_, UiHostState>, (kind,): (FactKind,)| {
+        "define-attribute",
+        |caller: StoreContextMut<'_, UiHostState>, (kind,): (AttributeKind,)| {
             let id = caller
                 .data()
                 .platform
                 .lock()
                 .unwrap()
-                .define_fact(kind)
+                .define_attribute(kind)
                 .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
             Ok((id,))
         },
@@ -613,22 +568,4 @@ pub fn add_host_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
     )?;
 
     Ok(())
-}
-
-/// Solve a tree a component handed to `solve`, measuring its text leaves.
-fn solve_tree(
-    caller: &mut StoreContextMut<'_, UiHostState>,
-    nodes: &[Node],
-    available: Size,
-) -> Vec<Rect> {
-    let engine = caller.data_mut().text.clone();
-    let mut text = engine.lock().unwrap();
-    solve_with(nodes, available, |content, query| match content {
-        Content::Text(run) => measure_text(&mut text, *run, query),
-        Content::Box(_) => Measured {
-            width: 0.0,
-            height: 0.0,
-            baseline: 0.0,
-        },
-    })
 }

@@ -11,9 +11,9 @@
 import {extractCoreModules} from './component-parser.js';
 import {
   copyBindingsTo,
+  copyBindingUpdatesTo,
   copyConditionsTo,
   copyDeclarationsTo,
-  copyHolesTo,
   copyNodeDefsTo,
   copyRulesTo,
   copyU32ListTo,
@@ -236,7 +236,7 @@ export class PlatformRuntime {
         this.#realloc,
       );
     }
-    const pHoles = copyHolesTo(
+    const pUpdates = copyBindingUpdatesTo(
       guestMemory,
       holesPtr,
       holesLen,
@@ -251,8 +251,8 @@ export class PlatformRuntime {
       pNodes.len,
       pBindings.ptr,
       pBindings.len,
-      pHoles.ptr,
-      pHoles.len,
+      pUpdates.ptr,
+      pUpdates.len,
     );
   }
 
@@ -364,8 +364,10 @@ export class PlatformRuntime {
     );
   }
 
-  defineFact(kind) {
-    return this.#exports.defineFact_export_sync$componentLift(kind >>> 0) >>> 0;
+  defineAttribute(kind) {
+    return (
+      this.#exports.defineAttribute_export_sync$componentLift(kind >>> 0) >>> 0
+    );
   }
 
   defineStylesheetFromGuest(
