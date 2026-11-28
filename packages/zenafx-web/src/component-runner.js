@@ -3,15 +3,20 @@
  * browser (and Node.js v26+).
  *
  * Loads unmodified ZenaFX `.wasm` components (`widgets.wasm`, `button.wasm`,
- * `counter.wasm`, `scroll.wasm`, etc.), instantiates their embedded core WasmGC
- * modules with fresh per-instance capability bindings, implements the Component
- * Model Async waitable/stream/subtask protocol and `wasi:clocks/monotonic-clock`,
- * and bridges `zenafx:host/scene` + `zenafx:host/events` directly to the
- * wasm32 `RenderEngine`.
+ * `counter.wasm`, `scroll.wasm`, `styles.wasm`, etc.), runs the ZenaFX
+ * platform component (`platform.wasm`) over the wasm32 `RenderEngine`
+ * (`RenderCore`), implements the Component Model Async waitable/stream/subtask
+ * protocol and `wasi:clocks/monotonic-clock`, and bridges
+ * `zenafx:host/{scene,style,events}` to `PlatformRuntime`.
  */
 
 import {parseZenaFxComponent} from './component-parser.js';
-import {transcodeRenderCall, writeDelivery, writeKeyDelivery} from './cabi.js';
+import {
+  writeDelivery,
+  writeKeyDelivery,
+  writeSnapshottedOptStyleValue,
+} from './cabi.js';
+import {PlatformModule} from './platform-runtime.js';
 
 const DEFAULT_ANSWER = {
   stopPropagation: false,
@@ -41,6 +46,32 @@ const createMemoryClipboard = () => {
   };
 };
 
+/** @type {Promise<PlatformModule> | null} */
+let defaultNodePlatformPromise = null;
+
+const loadDefaultPlatformModule = async () => {
+  if (
+    typeof process === 'undefined' ||
+    !process.versions ||
+    !process.versions.node
+  ) {
+    throw new Error(
+      'Missing platform.wasm: pass `platformBytes` to `RenderEngineModule.compile(engineBytes, platformBytes)` or `platformModule` to `ZenaFxComponentRunner`',
+    );
+  }
+  if (defaultNodePlatformPromise === null) {
+    defaultNodePlatformPromise = (async () => {
+      const fs = await import('node:fs');
+      const path = await import('node:path');
+      const url = await import('node:url');
+      const here = path.dirname(url.fileURLToPath(import.meta.url));
+      const platformPath = path.resolve(here, '../../zenafx/out/platform.wasm');
+      return PlatformModule.compile(fs.readFileSync(platformPath));
+    })();
+  }
+  return defaultNodePlatformPromise;
+};
+
 // Component Model Async canonical ABI constants (matches `zena:wasi/async.zena`)
 const CALLBACK_EXIT = 0;
 const CALLBACK_WAIT = 2;
@@ -59,11 +90,15 @@ const BLOCKED = -1;
 
 /**
  * Runs one isolated ZenaFX WebAssembly component instance connected to a
- * `RenderEngine`.
+ * `RenderEngine` (`RenderCore`) via `PlatformRuntime` (`platform.wasm`).
  */
 export class ZenaFxComponentRunner {
   /** @type {import('./engine-bridge.js').RenderEngine} */
   #engine;
+  /** @type {PlatformModule | null} */
+  #platformModule;
+  /** @type {import('./platform-runtime.js').PlatformRuntime | null} */
+  #platform = null;
   #onWake;
   #clipboard;
   #disposed = false;
@@ -84,10 +119,12 @@ export class ZenaFxComponentRunner {
   #waitableMembership = new Map();
   /** @type {Map<number, {timer: any, settled: boolean}>} */
   #subtasks = new Map();
-  /** @type {Map<number, {listenerId: number, kind: 'pointer' | 'key', queue: Array<{event: any, answered: ((answer: {stopPropagation: boolean, preventDefault: boolean, capture: boolean}) => void) | null}>, pendingRead: {ptr: number, len: number} | null, closed: boolean, droppedByGuest: boolean}>} */
+  /** @type {Map<number, {id: number, kind: 'pointer' | 'key' | 'condition' | 'property', queue: Array<any>, pendingRead: {ptr: number, len: number} | null, closed: boolean, droppedByGuest: boolean}>} */
   #streams = new Map();
   /** @type {Map<number, number>} listenerId -> streamHandle */
   #listenerToStream = new Map();
+  /** @type {Map<number, number>} watcherId -> streamHandle */
+  #watcherToStream = new Map();
   /** @type {Map<number, {stopPropagation: boolean, preventDefault: boolean, capture: boolean, answered: (answer: {stopPropagation: boolean, preventDefault: boolean, capture: boolean}) => void}>} */
   #replies = new Map();
   /** @type {Map<number, {readPending: boolean, written: boolean, peer: number}>} */
@@ -117,10 +154,12 @@ export class ZenaFxComponentRunner {
 
   /**
    * @param {import('./engine-bridge.js').RenderEngine} engine
-   * @param {{onWake?: () => void, clipboard?: {read: () => string | null, write: (text: string) => void}}} [options]
+   * @param {{onWake?: () => void, clipboard?: {read: () => string | null, write: (text: string) => void}, platformModule?: PlatformModule | null}} [options]
    */
   constructor(engine, options = {}) {
     this.#engine = engine;
+    this.#platformModule =
+      options.platformModule ?? engine.platformModule ?? null;
     this.#onWake = options.onWake ?? (() => {});
     this.#clipboard = options.clipboard ?? createMemoryClipboard();
     this.#readyPromise = new Promise((resolve) => {
@@ -148,10 +187,6 @@ export class ZenaFxComponentRunner {
     return this.#ready;
   }
 
-  /**
-   * Wait until all queued pointer event deliveries have been answered by their
-   * listeners (useful for tests).
-   */
   waitForDeliveries() {
     if (this.#undelivered === 0) return Promise.resolve();
     return new Promise((resolve) => {
@@ -170,6 +205,11 @@ export class ZenaFxComponentRunner {
    * @param {Uint8Array | ArrayBuffer} componentBytes
    */
   async load(componentBytes) {
+    // 0. Instantiate the platform component over `RenderEngine` (`RenderCore`).
+    const platformMod =
+      this.#platformModule ?? (await loadDefaultPlatformModule());
+    this.#platform = await platformMod.instantiate(this.#engine);
+
     const parsed = await parseZenaFxComponent(componentBytes);
 
     // 1. Instantiate the embedded `zena:runtime` linear memory module.
@@ -222,7 +262,6 @@ export class ZenaFxComponentRunner {
 
     this.#schedulePump();
 
-    // Wait for `ready()` (with a generous timeout so misbehaving components fail loudly).
     if (!this.#ready) {
       await Promise.race([
         this.#readyPromise,
@@ -241,13 +280,6 @@ export class ZenaFxComponentRunner {
     }
   }
 
-  /**
-   * Build the core Wasm import object for this component instance, binding only
-   * what the component declares and our policy permits.
-   *
-   * @param {WebAssembly.ModuleImportDescriptor[]} appImports
-   * @param {Record<string, any>} runtimeExports
-   */
   #buildImports(appImports, runtimeExports) {
     /** @type {Record<string, Record<string, any>>} */
     const imports = {};
@@ -257,6 +289,7 @@ export class ZenaFxComponentRunner {
     };
 
     const sceneImpl = this.#sceneImports();
+    const styleImpl = this.#styleImports();
     const eventsImpl = this.#eventsImports();
     const clockImpl = this.#clockImports();
 
@@ -274,6 +307,13 @@ export class ZenaFxComponentRunner {
           );
         }
         ns[desc.name] = sceneImpl[desc.name];
+      } else if (desc.module === 'zenafx:host/style@0.1.0') {
+        if (!(desc.name in styleImpl)) {
+          throw new Error(
+            `Unsupported zenafx:host/style import '${desc.name}'`,
+          );
+        }
+        ns[desc.name] = styleImpl[desc.name];
       } else if (desc.module === 'zenafx:host/events@0.1.0') {
         if (!(desc.name in eventsImpl)) {
           throw new Error(
@@ -310,7 +350,9 @@ export class ZenaFxComponentRunner {
         this.#onWake();
       },
 
-      root: () => this.#engine.root(),
+      root: () => this.#platform.root(),
+
+      'create-node': () => this.#platform.createNode(),
 
       '[method]node.render': (
         node,
@@ -320,28 +362,24 @@ export class ZenaFxComponentRunner {
         nodesLen,
         bindingsPtr,
         bindingsLen,
-        statesPtr,
-        statesLen,
         holesPtr,
         holesLen,
       ) => {
         if (this.#guestMemory === null) {
           throw new Error('Guest component has no linear memory');
         }
-        const payload = transcodeRenderCall(
+        this.#platform.renderFromGuest(
           this.#guestMemory,
+          node,
           templateTag,
           templateId,
           nodesPtr,
           nodesLen,
           bindingsPtr,
           bindingsLen,
-          statesPtr,
-          statesLen,
           holesPtr,
           holesLen,
         );
-        this.#engine.render(node, payload);
         this.#afterSceneMutation();
       },
 
@@ -349,7 +387,7 @@ export class ZenaFxComponentRunner {
         if (this.#guestMemory === null || this.#guestRealloc === null) {
           throw new Error('Guest component has no linear memory or realloc');
         }
-        const ids = this.#engine.content(node, slot, count);
+        const ids = this.#platform.content(node, slot, count);
         this.#afterSceneMutation();
         if (ids === null) {
           throw new Error(`a node has no slot ${slot}`);
@@ -365,20 +403,17 @@ export class ZenaFxComponentRunner {
         view.setUint32(retptr + 4, ids.length, true);
       },
 
-      'create-node': () => {
-        return this.#engine.createNode();
-      },
-
       '[method]node.set-slot': (node, slot, listPtr, listLen) => {
         if (this.#guestMemory === null) {
           throw new Error('Guest component has no linear memory');
         }
-        const view = new DataView(this.#guestMemory.buffer);
-        const children = new Array(listLen);
-        for (let i = 0; i < listLen; i++) {
-          children[i] = view.getUint32((listPtr >>> 0) + i * 4, true);
-        }
-        const ok = this.#engine.setSlot(node, slot, children);
+        const ok = this.#platform.setSlotFromGuest(
+          this.#guestMemory,
+          node,
+          slot,
+          listPtr,
+          listLen,
+        );
         if (!ok) {
           throw new Error(`could not set slot ${slot} on node`);
         }
@@ -388,13 +423,13 @@ export class ZenaFxComponentRunner {
       '[method]node.listen-pointer': (node, target, kind, scope, phase) => {
         const streamHandle = this.#allocHandle();
         const listenerId = streamHandle;
-        const ok = this.#engine.listenPointer(
+        const ok = this.#platform.listenPointer(
           node,
           target,
+          listenerId,
           kind,
           scope,
           phase,
-          listenerId,
         );
         if (!ok) {
           throw new Error(
@@ -402,7 +437,7 @@ export class ZenaFxComponentRunner {
           );
         }
         this.#streams.set(streamHandle, {
-          listenerId,
+          id: listenerId,
           kind: 'pointer',
           queue: [],
           pendingRead: null,
@@ -416,14 +451,14 @@ export class ZenaFxComponentRunner {
       '[method]node.listen-keys': (node, target, phase) => {
         const streamHandle = this.#allocHandle();
         const listenerId = streamHandle;
-        const ok = this.#engine.listenKeys(node, target, phase, listenerId);
+        const ok = this.#platform.listenKeys(node, target, listenerId, phase);
         if (!ok) {
           throw new Error(
             `a node shows no template with a position ${target} to listen at`,
           );
         }
         this.#streams.set(streamHandle, {
-          listenerId,
+          id: listenerId,
           kind: 'key',
           queue: [],
           pendingRead: null,
@@ -438,7 +473,7 @@ export class ZenaFxComponentRunner {
         if (this.#guestMemory === null) {
           throw new Error('Guest component has no linear memory');
         }
-        const sel = this.#engine.selectionIn(node, target);
+        const sel = this.#platform.selection(node, target);
         const view = new DataView(this.#guestMemory.buffer);
         if (sel === null) {
           view.setUint32(retptr, 0, true);
@@ -452,7 +487,7 @@ export class ZenaFxComponentRunner {
       },
 
       '[method]node.select': (node, target, anchor, focus) => {
-        const ok = this.#engine.select(node, target, anchor, focus);
+        const ok = this.#platform.select(node, target, anchor, focus);
         if (!ok) {
           throw new Error(
             `a node shows no template with text at position ${target} to select in`,
@@ -463,25 +498,161 @@ export class ZenaFxComponentRunner {
     };
   }
 
+  #styleImports() {
+    return {
+      'define-property': (kind, inherits) =>
+        this.#platform.defineProperty(kind, inherits !== 0),
+
+      'define-fact': (kind) => this.#platform.defineFact(kind),
+
+      'define-stylesheet': (id, condsPtr, condsLen, rulesPtr, rulesLen) => {
+        if (this.#guestMemory === null) {
+          throw new Error('Guest component has no linear memory');
+        }
+        this.#platform.defineStylesheetFromGuest(
+          this.#guestMemory,
+          id,
+          condsPtr,
+          condsLen,
+          rulesPtr,
+          rulesLen,
+        );
+        this.#afterSceneMutation();
+      },
+
+      'attach-stylesheet': (node, target, sheet, reach) => {
+        const ok = this.#platform.attachStylesheet(node, target, sheet, reach);
+        if (ok) this.#afterSceneMutation();
+        return ok ? 1 : 0;
+      },
+
+      'detach-stylesheet': (node, target, sheet) => {
+        const ok = this.#platform.detachStylesheet(node, target, sheet);
+        if (ok) this.#afterSceneMutation();
+        return ok ? 1 : 0;
+      },
+
+      'set-flag': (node, target, key, value) => {
+        const ok = this.#platform.setFlag(node, target, key, value !== 0);
+        if (ok) this.#afterSceneMutation();
+        return ok ? 1 : 0;
+      },
+
+      'set-number': (node, target, key, hasVal, val) => {
+        const ok = this.#platform.setNumber(
+          node,
+          target,
+          key,
+          hasVal !== 0,
+          val,
+        );
+        if (ok) this.#afterSceneMutation();
+        return ok ? 1 : 0;
+      },
+
+      'set-declarations': (node, target, declsPtr, declsLen) => {
+        if (this.#guestMemory === null) {
+          throw new Error('Guest component has no linear memory');
+        }
+        const ok = this.#platform.setDeclarationsFromGuest(
+          this.#guestMemory,
+          node,
+          target,
+          declsPtr,
+          declsLen,
+        );
+        if (ok) this.#afterSceneMutation();
+        return ok ? 1 : 0;
+      },
+
+      'set-scope-owner': (node, owner) => {
+        const ok = this.#platform.setScopeOwner(node, owner);
+        if (ok) this.#afterSceneMutation();
+        return ok ? 1 : 0;
+      },
+
+      'resolved-property': (node, target, keyTag, keyVal, retptr) => {
+        if (this.#guestMemory === null || this.#guestRealloc === null) {
+          throw new Error('Guest component has no linear memory or realloc');
+        }
+        this.#platform.resolvedPropertyToGuest(
+          this.#guestMemory,
+          this.#guestRealloc,
+          node,
+          target,
+          keyTag,
+          keyVal,
+          retptr,
+        );
+      },
+
+      'watch-condition': (node, target, condsPtr, condsLen, root) => {
+        if (this.#guestMemory === null) {
+          throw new Error('Guest component has no linear memory');
+        }
+        const streamHandle = this.#allocHandle();
+        const watcherId = streamHandle;
+        const initial = this.#platform.watchConditionFromGuest(
+          this.#guestMemory,
+          node,
+          target,
+          watcherId,
+          condsPtr,
+          condsLen,
+          root,
+        );
+        if (initial === null) {
+          throw new Error(`a node has no position ${target} to watch`);
+        }
+        this.#streams.set(streamHandle, {
+          id: watcherId,
+          kind: 'condition',
+          queue: [initial],
+          pendingRead: null,
+          closed: false,
+          droppedByGuest: false,
+        });
+        this.#watcherToStream.set(watcherId, streamHandle);
+        return streamHandle;
+      },
+
+      'watch-property': (node, target, keyTag, keyVal) => {
+        const streamHandle = this.#allocHandle();
+        const watcherId = streamHandle;
+        const initial = this.#platform.watchProperty(
+          node,
+          target,
+          watcherId,
+          keyTag,
+          keyVal,
+        );
+        this.#streams.set(streamHandle, {
+          id: watcherId,
+          kind: 'property',
+          queue: [initial],
+          pendingRead: null,
+          closed: false,
+          droppedByGuest: false,
+        });
+        this.#watcherToStream.set(watcherId, streamHandle);
+        return streamHandle;
+      },
+    };
+  }
+
   #eventsImports() {
     return {
       '[method]reply.stop-propagation': (replyHandle) => {
         const entry = this.#replies.get(replyHandle);
-        if (entry) {
-          entry.stopPropagation = true;
-        }
+        if (entry) entry.stopPropagation = true;
       },
       '[method]reply.prevent-default': (replyHandle) => {
         const entry = this.#replies.get(replyHandle);
-        if (entry) {
-          entry.preventDefault = true;
-        }
+        if (entry) entry.preventDefault = true;
       },
       '[method]reply.capture': (replyHandle) => {
         const entry = this.#replies.get(replyHandle);
-        if (entry) {
-          entry.capture = true;
-        }
+        if (entry) entry.capture = true;
       },
     };
   }
@@ -518,10 +689,6 @@ export class ZenaFxComponentRunner {
     return (handle << 4) | SUBTASK_STATE_STARTED;
   }
 
-  /**
-   * Resolve a `"canon"` Component Model Async builtin by name.
-   * @param {string} name
-   */
   #resolveCanonBuiltin(name) {
     if (name === 'waitable-set.new') {
       return () => {
@@ -579,9 +746,8 @@ export class ZenaFxComponentRunner {
           }
         };
       }
-      // `resource.drop#...#node`: frees guest-owned nodes (`create-node`), no-op for slot-owned ones.
       return (nodeHandle) => {
-        if (this.#engine.dropNode(nodeHandle)) {
+        if (this.#platform.dropNode(nodeHandle)) {
           this.#afterSceneMutation();
         }
       };
@@ -591,8 +757,8 @@ export class ZenaFxComponentRunner {
         const stream = this.#streams.get(streamHandle);
         if (!stream) return COPY_DROPPED;
         if (stream.queue.length > 0 && len > 0) {
-          const offered = stream.queue.shift();
-          this.#writeOfferedToGuest(stream, ptr, offered);
+          const item = stream.queue.shift();
+          this.#writeStreamItemToGuest(stream, ptr, item);
           return (1 << 4) | COPY_COMPLETED;
         }
         if (stream.closed) {
@@ -607,15 +773,19 @@ export class ZenaFxComponentRunner {
         const stream = this.#streams.get(streamHandle);
         if (!stream) return;
         stream.droppedByGuest = true;
-        // Any queued events will never be read; unblock awaiting deliveries.
-        for (const item of stream.queue) {
-          if (item.answered) item.answered(DEFAULT_ANSWER);
+        if (stream.kind === 'pointer' || stream.kind === 'key') {
+          for (const item of stream.queue) {
+            if (item.answered) item.answered(DEFAULT_ANSWER);
+          }
+          this.#listenerToStream.delete(stream.id);
+          this.#platform.unlisten(stream.id);
+        } else {
+          this.#watcherToStream.delete(stream.id);
+          this.#platform.unwatch(stream.id);
         }
         stream.queue.length = 0;
         this.#streams.delete(streamHandle);
-        this.#listenerToStream.delete(stream.listenerId);
         this.#removeWaitableFromSets(streamHandle);
-        this.#engine.unlisten(stream.listenerId);
       };
     }
     if (name.startsWith('future.new#')) {
@@ -679,16 +849,32 @@ export class ZenaFxComponentRunner {
     }
   }
 
-  #writeOfferedToGuest(stream, ptr, offered) {
+  #writeStreamItemToGuest(stream, ptr, item) {
     if (this.#guestMemory === null) return;
+    if (stream.kind === 'condition') {
+      new Uint8Array(this.#guestMemory.buffer)[ptr >>> 0] = item ? 1 : 0;
+      return;
+    }
+    if (stream.kind === 'property') {
+      if (this.#guestRealloc === null) {
+        throw new Error('Guest component has no realloc for property stream');
+      }
+      writeSnapshottedOptStyleValue(
+        this.#guestMemory,
+        this.#guestRealloc,
+        ptr >>> 0,
+        item,
+      );
+      return;
+    }
     let replyHandle = null;
-    if (offered.answered !== null) {
+    if (item.answered !== null) {
       replyHandle = this.#allocHandle();
       this.#replies.set(replyHandle, {
         stopPropagation: false,
         preventDefault: false,
         capture: false,
-        answered: offered.answered,
+        answered: item.answered,
       });
     }
     if (stream.kind === 'key') {
@@ -699,19 +885,57 @@ export class ZenaFxComponentRunner {
         this.#guestMemory,
         this.#guestRealloc,
         ptr,
-        offered.event,
+        item.event,
         replyHandle ?? 0,
       );
     } else {
-      writeDelivery(this.#guestMemory, ptr, offered.event, replyHandle);
+      writeDelivery(this.#guestMemory, ptr, item.event, replyHandle);
+    }
+  }
+
+  #flushWatcherUpdates() {
+    if (this.#platform === null) return;
+    const updates = this.#platform.takeWatcherUpdates();
+    for (const u of updates) {
+      const streamHandle = this.#watcherToStream.get(u.watcher);
+      if (streamHandle === undefined) continue;
+      const stream = this.#streams.get(streamHandle);
+      if (!stream || stream.droppedByGuest) continue;
+      if (u.kind === 'ended') {
+        this.#watcherToStream.delete(u.watcher);
+        stream.closed = true;
+        if (stream.pendingRead !== null) {
+          stream.pendingRead = null;
+          this.#enqueueReadyEvent(
+            EVENT_STREAM_READ,
+            streamHandle,
+            COPY_DROPPED,
+          );
+        }
+      } else {
+        const val = u.kind === 'condition' ? u.holds : u.value;
+        if (stream.pendingRead !== null && stream.pendingRead.len > 0) {
+          const {ptr} = stream.pendingRead;
+          stream.pendingRead = null;
+          this.#writeStreamItemToGuest(stream, ptr, val);
+          this.#enqueueReadyEvent(
+            EVENT_STREAM_READ,
+            streamHandle,
+            (1 << 4) | COPY_COMPLETED,
+          );
+        } else {
+          stream.queue.push(val);
+        }
+      }
     }
   }
 
   #afterSceneMutation() {
-    const ended = this.#engine.takeEnded();
+    const ended = this.#platform.takeEndedListeners();
     for (const listenerId of ended) {
       this.#endListener(listenerId);
     }
+    this.#flushWatcherUpdates();
     this.#onWake();
   }
 
@@ -739,7 +963,7 @@ export class ZenaFxComponentRunner {
     if (stream.pendingRead !== null && stream.pendingRead.len > 0) {
       const {ptr} = stream.pendingRead;
       stream.pendingRead = null;
-      this.#writeOfferedToGuest(stream, ptr, offered);
+      this.#writeStreamItemToGuest(stream, ptr, offered);
       this.#enqueueReadyEvent(
         EVENT_STREAM_READ,
         streamHandle,
@@ -808,10 +1032,6 @@ export class ZenaFxComponentRunner {
     }
   }
 
-  /**
-   * Hand deliveries produced by `RenderEngine.pointer()` or `takeOwed()` to
-   * the component's listener streams.
-   */
   handOver(deliveries) {
     if (this.#disposed || deliveries.length === 0) return;
     this.#enqueueDelivery({type: 'pointer', batches: deliveries});
@@ -851,7 +1071,8 @@ export class ZenaFxComponentRunner {
               if (!offered) continue;
               const answer = await answeredPromise;
               if (answer.capture) {
-                if (this.#engine.capture(call.listener)) {
+                if (this.#platform.captureListener(call.listener)) {
+                  this.#flushWatcherUpdates();
                   this.#onWake();
                 }
               }
@@ -877,7 +1098,8 @@ export class ZenaFxComponentRunner {
             if (answer.stopPropagation) break;
           }
           if (!prevented && !this.#disposed && item.defaultAction !== 0) {
-            if (this.#engine.actOnKeyDefault(item.defaultAction)) {
+            if (this.#platform.actOnKeyDefault(item.defaultAction)) {
+              this.#flushWatcherUpdates();
               this.#onWake();
             }
           }
@@ -893,12 +1115,9 @@ export class ZenaFxComponentRunner {
     }
   }
 
-  /**
-   * Feed a pointer input to the scene, delivering any resulting listener events
-   * and returning whether the scene changed and owes a redraw.
-   */
   pointer(input, nowMs = performance.now()) {
-    const {deliveries, dirty} = this.#engine.pointer(input, nowMs);
+    const {deliveries, dirty} = this.#platform.pointer(input, nowMs);
+    this.#flushWatcherUpdates();
     this.handOver(deliveries);
     if (dirty) {
       this.#onWake();
@@ -907,7 +1126,9 @@ export class ZenaFxComponentRunner {
   }
 
   #dispatchKey(event) {
-    const {defaultAction, dirty, listeners} = this.#engine.key(event);
+    const {defaultAction, dirty, listeners} =
+      this.#platform.noticeAndRouteKey(event);
+    this.#flushWatcherUpdates();
     if (listeners.length > 0) {
       this.#enqueueDelivery({
         type: 'key',
@@ -922,14 +1143,6 @@ export class ZenaFxComponentRunner {
     return dirty;
   }
 
-  /**
-   * Feed a keyboard event to the scene, handling host clipboard shortcuts
-   * (`Ctrl/Meta+C`, `Ctrl/Meta+X`, `Ctrl/Meta+V`) just like native `GuestScene::key`.
-   *
-   * @param {{down: boolean, key: string, code: string, modifiers?: {shift?: boolean, control?: boolean, alt?: boolean, meta?: boolean}, repeat?: boolean, text?: string | null}} event
-   * @param {{skipClipboardPaste?: boolean}} [options]
-   * @returns {boolean}
-   */
   key(event, options = {}) {
     const copies = isShortcut(event, 'c') || isShortcut(event, 'x');
     const pasted =
@@ -949,12 +1162,6 @@ export class ZenaFxComponentRunner {
     return owed;
   }
 
-  /**
-   * Deliver pasted text as a synthetic `Paste` key event, matching native
-   * `GuestScene::key`.
-   * @param {string} text
-   * @returns {boolean}
-   */
   pasteText(text) {
     if (!text) return false;
     return this.#dispatchKey({
@@ -967,28 +1174,17 @@ export class ZenaFxComponentRunner {
     });
   }
 
-  /**
-   * Current CSS cursor keyword requested by the scene.
-   * @returns {string}
-   */
   cursor() {
     return this.#engine.cursor();
   }
 
-  /**
-   * Draw one frame at `(width, height)` physical pixels and deliver any owed
-   * `enter`/`leave` events if layout moved nodes under a still pointer.
-   */
   frame(width, height, bg) {
-    const result = this.#engine.drawFrame(width, height, bg);
-    const owed = this.#engine.takeOwed();
+    const {result, owed} = this.#platform.drawWithOwed(width, height, bg);
+    this.#flushWatcherUpdates();
     this.handOver(owed);
     return result;
   }
 
-  /**
-   * Stop all pending timers, unblock awaiting deliveries, and release state.
-   */
   dispose() {
     if (this.#disposed) return;
     this.#disposed = true;
@@ -1001,13 +1197,16 @@ export class ZenaFxComponentRunner {
     }
     this.#replies.clear();
     for (const stream of this.#streams.values()) {
-      for (const item of stream.queue) {
-        if (item.answered) item.answered(DEFAULT_ANSWER);
+      if (stream.kind === 'pointer' || stream.kind === 'key') {
+        for (const item of stream.queue) {
+          if (item.answered) item.answered(DEFAULT_ANSWER);
+        }
       }
       stream.queue.length = 0;
     }
     this.#streams.clear();
     this.#listenerToStream.clear();
+    this.#watcherToStream.clear();
     this.#deliveryQueue.length = 0;
     this.#undelivered = 0;
     const resolvers = this.#deliveryIdleResolvers.splice(0);

@@ -1,0 +1,682 @@
+/**
+ * JS host adapter for the ZenaFX platform component (`platform.wasm` —
+ * `zenafx:platform@0.1.0` over `zenafx:core/render@0.1.0`).
+ *
+ * Mirrors `packages/zenafx/src/loader/platform.rs`: instantiates the compiled
+ * Zena platform component directly in V8/browser WasmGC, binds its
+ * `zenafx:core/render@0.1.0` imports to `RenderEngine` (`RenderCore`), and
+ * exposes synchronous methods for `ZenaFxComponentRunner`.
+ */
+
+import {extractCoreModules} from './component-parser.js';
+import {
+  copyBindingsTo,
+  copyConditionsTo,
+  copyDeclarationsTo,
+  copyHolesTo,
+  copyNodeDefsTo,
+  copyRulesTo,
+  copyU32ListTo,
+  readDeliveriesFromPlatform,
+  readU32ListFromPlatform,
+  readWatcherUpdatesFromPlatform,
+  snapshotOptStyleValue,
+  transcodeRenderOps,
+  writeCoreEventsToPlatform,
+  writeSnapshottedOptStyleValue,
+} from './cabi.js';
+
+/**
+ * A compiled `platform.wasm` component, reusable across many scene instances.
+ */
+export class PlatformModule {
+  #runtimeModule;
+  #platformModule;
+
+  constructor(runtimeModule, platformModule) {
+    this.#runtimeModule = runtimeModule;
+    this.#platformModule = platformModule;
+  }
+
+  /**
+   * Compile `platform.wasm` component bytes once.
+   * @param {Uint8Array | ArrayBuffer} componentBytes
+   */
+  static async compile(componentBytes) {
+    const rawModules = extractCoreModules(componentBytes);
+    if (rawModules.length === 0) {
+      throw new Error(
+        'Platform component contains no embedded core Wasm modules',
+      );
+    }
+    const compiled = await Promise.all(
+      rawModules.map((m) => WebAssembly.compile(m)),
+    );
+    let runtimeModule = null;
+    let platformModule = null;
+    for (const mod of compiled) {
+      const exports = WebAssembly.Module.exports(mod);
+      const exportNames = new Set(exports.map((e) => e.name));
+      const imports = WebAssembly.Module.imports(mod);
+      if (
+        exportNames.has('memory') &&
+        exportNames.has('realloc') &&
+        imports.length === 0 &&
+        runtimeModule === null
+      ) {
+        runtimeModule = mod;
+      } else {
+        platformModule = mod;
+      }
+    }
+    if (platformModule === null) {
+      platformModule = compiled[compiled.length - 1];
+    }
+    return new PlatformModule(runtimeModule, platformModule);
+  }
+
+  /**
+   * Instantiate a fresh platform component connected to `engine` (`RenderCore`).
+   * @param {import('./engine-bridge.js').RenderEngine} engine
+   */
+  async instantiate(engine) {
+    /** @type {Record<string, any>} */
+    const runtimeExports = {};
+    /** @type {WebAssembly.Memory | null} */
+    let memory = null;
+    /** @type {any} */
+    let realloc = null;
+
+    if (this.#runtimeModule !== null) {
+      const rtInst = await WebAssembly.instantiate(this.#runtimeModule, {});
+      Object.assign(runtimeExports, rtInst.exports);
+      memory = /** @type {WebAssembly.Memory} */ (rtInst.exports.memory);
+      realloc = rtInst.exports.realloc;
+    }
+
+    const coreImpl = {
+      apply: (opsPtr, opsLen) => {
+        const payload = transcodeRenderOps(memory, opsPtr, opsLen);
+        engine.coreApply(payload);
+      },
+      selection: (rid, retptr) => {
+        const sel = engine.coreSelection(rid);
+        const view = new DataView(memory.buffer);
+        if (sel === null) {
+          view.setUint32(retptr, 0, true);
+          view.setUint32(retptr + 4, 0, true);
+          view.setUint32(retptr + 8, 0, true);
+        } else {
+          view.setUint32(retptr, 1, true);
+          view.setUint32(retptr + 4, sel.anchor >>> 0, true);
+          view.setUint32(retptr + 8, sel.focus >>> 0, true);
+        }
+      },
+      select: (rid, anchor, focus) => {
+        engine.coreSelect(rid, anchor, focus);
+      },
+      bounds: (rid, retptr) => {
+        const rect = engine.coreBounds(rid);
+        const view = new DataView(memory.buffer);
+        if (rect === null) {
+          view.setUint32(retptr, 0, true);
+        } else {
+          view.setUint32(retptr, 1, true);
+          view.setFloat32(retptr + 4, rect.x, true);
+          view.setFloat32(retptr + 8, rect.y, true);
+          view.setFloat32(retptr + 12, rect.width, true);
+          view.setFloat32(retptr + 16, rect.height, true);
+        }
+      },
+      'capture-pointer': (hasId, rid) => {
+        engine.coreCapturePointer(hasId !== 0 ? rid : null);
+      },
+      focus: (hasId, rid) => {
+        engine.coreFocus(hasId !== 0 ? rid : null);
+      },
+    };
+
+    const imports = {};
+    const ensureNs = (ns) => {
+      if (!imports[ns]) imports[ns] = {};
+      return imports[ns];
+    };
+
+    for (const desc of WebAssembly.Module.imports(this.#platformModule)) {
+      const ns = ensureNs(desc.module);
+      if (desc.module === 'zena:runtime') {
+        ns[desc.name] = runtimeExports[desc.name];
+      } else if (desc.module === 'zenafx:core/render@0.1.0') {
+        if (!(desc.name in coreImpl)) {
+          throw new Error(
+            `Unsupported zenafx:core/render import '${desc.name}'`,
+          );
+        }
+        ns[desc.name] = coreImpl[desc.name];
+      } else if (desc.module === 'canon') {
+        // Platform component is purely synchronous; provide harmless stubs for
+        // unused stdlib async runtime imports.
+        ns[desc.name] = desc.name.startsWith('future.new#')
+          ? () => 0n
+          : () => 0;
+      } else {
+        throw new Error(
+          `Platform component requested unexpected import '${desc.module}'.'${desc.name}'`,
+        );
+      }
+    }
+
+    const inst = await WebAssembly.instantiate(this.#platformModule, imports);
+    return new PlatformRuntime(engine, inst.exports, memory, realloc);
+  }
+}
+
+/**
+ * One live ZenaFX platform component instance running synchronously over
+ * `RenderEngine` (`RenderCore`).
+ */
+export class PlatformRuntime {
+  #engine;
+  #exports;
+  #memory;
+  #realloc;
+
+  constructor(engine, exports, memory, realloc) {
+    this.#engine = engine;
+    this.#exports = exports;
+    this.#memory = memory;
+    this.#realloc = realloc;
+  }
+
+  #postReturn(retptr) {
+    if (this.#exports.cabi_post_return) {
+      this.#exports.cabi_post_return(retptr);
+    }
+  }
+
+  root() {
+    return this.#exports.root() >>> 0;
+  }
+
+  createNode() {
+    return this.#exports.createNode() >>> 0;
+  }
+
+  dropNode(id) {
+    return this.#exports.dropNode(id >>> 0) !== 0;
+  }
+
+  renderFromGuest(
+    guestMemory,
+    node,
+    templateTag,
+    templateId,
+    nodesPtr,
+    nodesLen,
+    bindingsPtr,
+    bindingsLen,
+    holesPtr,
+    holesLen,
+  ) {
+    let pNodes = {ptr: 0, len: 0};
+    let pBindings = {ptr: 0, len: 0};
+    if (templateTag === 1) {
+      pNodes = copyNodeDefsTo(
+        guestMemory,
+        nodesPtr,
+        nodesLen,
+        this.#memory,
+        this.#realloc,
+      );
+      pBindings = copyBindingsTo(
+        guestMemory,
+        bindingsPtr,
+        bindingsLen,
+        this.#memory,
+        this.#realloc,
+      );
+    }
+    const pHoles = copyHolesTo(
+      guestMemory,
+      holesPtr,
+      holesLen,
+      this.#memory,
+      this.#realloc,
+    );
+    this.#exports.render_export_sync$componentLift(
+      node >>> 0,
+      templateTag >>> 0,
+      templateId >>> 0,
+      pNodes.ptr,
+      pNodes.len,
+      pBindings.ptr,
+      pBindings.len,
+      pHoles.ptr,
+      pHoles.len,
+    );
+  }
+
+  content(node, slot, count) {
+    const retptr = this.#exports.content_export_sync$componentLift(
+      node >>> 0,
+      slot >>> 0,
+      count >>> 0,
+    );
+    const view = new DataView(this.#memory.buffer);
+    const has = view.getUint8(retptr) !== 0;
+    let ids = null;
+    if (has) {
+      const ptr = view.getUint32(retptr + 4, true);
+      const len = view.getUint32(retptr + 8, true);
+      ids = new Array(len);
+      for (let i = 0; i < len; i++) {
+        ids[i] = view.getUint32(ptr + i * 4, true);
+      }
+    }
+    this.#postReturn(retptr);
+    return ids;
+  }
+
+  setSlotFromGuest(guestMemory, node, slot, listPtr, listLen) {
+    const copied = copyU32ListTo(
+      guestMemory,
+      listPtr,
+      listLen,
+      this.#memory,
+      this.#realloc,
+    );
+    return (
+      this.#exports.setSlot_export_sync$componentLift(
+        node >>> 0,
+        slot >>> 0,
+        copied.ptr,
+        copied.len,
+      ) !== 0
+    );
+  }
+
+  listenPointer(node, target, listenerId, kind, scope, phase) {
+    return (
+      this.#exports.listenPointer_export_sync$componentLift(
+        node >>> 0,
+        target >>> 0,
+        listenerId >>> 0,
+        kind >>> 0,
+        scope >>> 0,
+        phase >>> 0,
+      ) !== 0
+    );
+  }
+
+  listenKeys(node, target, listenerId, phase) {
+    return (
+      this.#exports.listenKeys_export_sync$componentLift(
+        node >>> 0,
+        target >>> 0,
+        listenerId >>> 0,
+        phase >>> 0,
+      ) !== 0
+    );
+  }
+
+  unlisten(listenerId) {
+    this.#exports.unlisten(listenerId >>> 0);
+  }
+
+  selection(node, target) {
+    const retptr = this.#exports.selection_export_sync$componentLift(
+      node >>> 0,
+      target >>> 0,
+    );
+    const view = new DataView(this.#memory.buffer);
+    const has = view.getUint8(retptr) !== 0;
+    const sel = has
+      ? {
+          anchor: view.getUint32(retptr + 4, true),
+          focus: view.getUint32(retptr + 8, true),
+        }
+      : null;
+    this.#postReturn(retptr);
+    return sel;
+  }
+
+  select(node, target, anchor, focus) {
+    return (
+      this.#exports.select_export_sync$componentLift(
+        node >>> 0,
+        target >>> 0,
+        anchor >>> 0,
+        focus >>> 0,
+      ) !== 0
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // Style engine operations (`zenafx:host/style@0.1.0`)
+  // --------------------------------------------------------------------------
+
+  defineProperty(kind, inherits) {
+    return (
+      this.#exports.defineProperty_export_sync$componentLift(
+        kind >>> 0,
+        inherits ? 1 : 0,
+      ) >>> 0
+    );
+  }
+
+  defineFact(kind) {
+    return this.#exports.defineFact_export_sync$componentLift(kind >>> 0) >>> 0;
+  }
+
+  defineStylesheetFromGuest(
+    guestMemory,
+    id,
+    condsPtr,
+    condsLen,
+    rulesPtr,
+    rulesLen,
+  ) {
+    const conds = copyConditionsTo(
+      guestMemory,
+      condsPtr,
+      condsLen,
+      this.#memory,
+      this.#realloc,
+    );
+    const rules = copyRulesTo(
+      guestMemory,
+      rulesPtr,
+      rulesLen,
+      this.#memory,
+      this.#realloc,
+    );
+    this.#exports.defineStylesheet_export_sync$componentLift(
+      id >>> 0,
+      conds.ptr,
+      conds.len,
+      rules.ptr,
+      rules.len,
+    );
+  }
+
+  attachStylesheet(node, target, sheet, reach) {
+    return (
+      this.#exports.attachStylesheet_export_sync$componentLift(
+        node >>> 0,
+        target >>> 0,
+        sheet >>> 0,
+        reach >>> 0,
+      ) !== 0
+    );
+  }
+
+  detachStylesheet(node, target, sheet) {
+    return (
+      this.#exports.detachStylesheet(node >>> 0, target >>> 0, sheet >>> 0) !==
+      0
+    );
+  }
+
+  setFlag(node, target, key, value) {
+    return (
+      this.#exports.setFlag(
+        node >>> 0,
+        target >>> 0,
+        key >>> 0,
+        value ? 1 : 0,
+      ) !== 0
+    );
+  }
+
+  setNumber(node, target, key, hasVal, val) {
+    return (
+      this.#exports.setNumber_export_sync$componentLift(
+        node >>> 0,
+        target >>> 0,
+        key >>> 0,
+        hasVal ? 1 : 0,
+        val,
+      ) !== 0
+    );
+  }
+
+  setDeclarationsFromGuest(guestMemory, node, target, declsPtr, declsLen) {
+    const decls = copyDeclarationsTo(
+      guestMemory,
+      declsPtr,
+      declsLen,
+      this.#memory,
+      this.#realloc,
+    );
+    return (
+      this.#exports.setDeclarations_export_sync$componentLift(
+        node >>> 0,
+        target >>> 0,
+        decls.ptr,
+        decls.len,
+      ) !== 0
+    );
+  }
+
+  setScopeOwner(node, owner) {
+    return this.#exports.setScopeOwner(node >>> 0, owner >>> 0) !== 0;
+  }
+
+  resolvedPropertyToGuest(
+    guestMemory,
+    guestRealloc,
+    node,
+    target,
+    keyTag,
+    keyVal,
+    retptr,
+  ) {
+    const pRet = this.#exports.resolvedProperty_export_sync$componentLift(
+      node >>> 0,
+      target >>> 0,
+      keyTag >>> 0,
+      keyVal >>> 0,
+    );
+    const snap = snapshotOptStyleValue(this.#memory, pRet);
+    this.#postReturn(pRet);
+    writeSnapshottedOptStyleValue(guestMemory, guestRealloc, retptr, snap);
+  }
+
+  watchConditionFromGuest(
+    guestMemory,
+    node,
+    target,
+    watcherId,
+    condsPtr,
+    condsLen,
+    root,
+  ) {
+    const conds = copyConditionsTo(
+      guestMemory,
+      condsPtr,
+      condsLen,
+      this.#memory,
+      this.#realloc,
+    );
+    const retptr = this.#exports.watchCondition_export_sync$componentLift(
+      node >>> 0,
+      target >>> 0,
+      watcherId >>> 0,
+      conds.ptr,
+      conds.len,
+      root >>> 0,
+    );
+    const view = new DataView(this.#memory.buffer);
+    const has = view.getUint8(retptr) !== 0;
+    const holds = has ? view.getUint8(retptr + 1) !== 0 : null;
+    this.#postReturn(retptr);
+    return holds;
+  }
+
+  watchProperty(node, target, watcherId, keyTag, keyVal) {
+    const retptr = this.#exports.watchProperty_export_sync$componentLift(
+      node >>> 0,
+      target >>> 0,
+      watcherId >>> 0,
+      keyTag >>> 0,
+      keyVal >>> 0,
+    );
+    const snap = snapshotOptStyleValue(this.#memory, retptr);
+    this.#postReturn(retptr);
+    return snap;
+  }
+
+  unwatch(watcherId) {
+    this.#exports.unwatch(watcherId >>> 0);
+  }
+
+  takeEndedListeners() {
+    const retptr = this.#exports.takeEndedListeners_export_sync$componentLift();
+    const list = readU32ListFromPlatform(this.#memory, retptr);
+    this.#postReturn(retptr);
+    return list;
+  }
+
+  takeWatcherUpdates() {
+    const retptr = this.#exports.takeWatcherUpdates_export_sync$componentLift();
+    const updates = readWatcherUpdatesFromPlatform(this.#memory, retptr);
+    this.#postReturn(retptr);
+    return updates;
+  }
+
+  // --------------------------------------------------------------------------
+  // Frame & input orchestration (matching Rust `PlatformRuntime`)
+  // --------------------------------------------------------------------------
+
+  onCoreEvents(events) {
+    if (events.length === 0) return false;
+    const {ptr, len} = writeCoreEventsToPlatform(
+      this.#memory,
+      this.#realloc,
+      events,
+    );
+    return this.#exports.onCoreEvents_export_sync$componentLift(ptr, len) !== 0;
+  }
+
+  routePointer(kind, target, x, y, button, captured) {
+    const retptr = this.#exports.routePointer_export_sync$componentLift(
+      kind >>> 0,
+      target !== null ? 1 : 0,
+      target ?? 0,
+      x,
+      y,
+      button >>> 0,
+      captured ? 1 : 0,
+    );
+    const deliveries = readDeliveriesFromPlatform(this.#memory, retptr);
+    this.#postReturn(retptr);
+    return deliveries;
+  }
+
+  routeKey(focused) {
+    const retptr = this.#exports.routeKey_export_sync$componentLift(
+      focused !== null ? 1 : 0,
+      focused ?? 0,
+    );
+    const listeners = readU32ListFromPlatform(this.#memory, retptr);
+    this.#postReturn(retptr);
+    return listeners;
+  }
+
+  captureTarget(listenerId) {
+    const retptr = this.#exports.captureTarget_export_sync$componentLift(
+      listenerId >>> 0,
+    );
+    const view = new DataView(this.#memory.buffer);
+    const has = view.getUint8(retptr) !== 0;
+    const rid = has ? view.getUint32(retptr + 4, true) : null;
+    this.#postReturn(retptr);
+    return rid;
+  }
+
+  drawWithOwed(width, height, bg) {
+    let result = this.#engine.drawFrame(width, height, bg);
+    const drawHover = result.drawHover;
+    const pos = result.pointerPos;
+    if (result.events.length > 0 && this.onCoreEvents(result.events)) {
+      result = this.#engine.drawFrame(width, height, bg);
+    }
+    const owed =
+      drawHover !== null
+        ? this.routePointer(
+            3 /* Enter */,
+            drawHover.target,
+            pos.x,
+            pos.y,
+            0,
+            false,
+          )
+        : [];
+    return {result, owed};
+  }
+
+  pointer(input, nowMs = performance.now()) {
+    const {wasCaptured, needsRedraw, target, events} = this.#engine.corePointer(
+      input,
+      nowMs,
+    );
+    const restyled = this.onCoreEvents(events);
+    if (input.type === 'wheel') {
+      return {deliveries: [], dirty: needsRedraw || restyled};
+    }
+    let kind;
+    let x = 0;
+    let y = 0;
+    let button = 0;
+    if (input.type === 'moved') {
+      kind = 2; // Move
+      x = input.x;
+      y = input.y;
+    } else if (input.type === 'button') {
+      kind = input.down ? 0 /* Down */ : 1; /* Up */
+      x = input.x;
+      y = input.y;
+      button = input.button;
+    } else {
+      kind = 4; // Leave
+    }
+    const deliveries = this.routePointer(
+      kind,
+      target,
+      x,
+      y,
+      button,
+      wasCaptured,
+    );
+    return {deliveries, dirty: needsRedraw || restyled};
+  }
+
+  captureListener(listenerId) {
+    const target = this.captureTarget(listenerId);
+    const {events, dirty} = this.#engine.coreCapturePointer(target);
+    const restyled = this.onCoreEvents(events);
+    return restyled || dirty || this.#engine.isDirty();
+  }
+
+  noticeAndRouteKey(event) {
+    const {defaultAction, focused} = this.#engine.coreNoticeKey(event);
+    const listeners = this.routeKey(focused);
+    let dirty = this.#engine.isDirty();
+    if (listeners.length === 0 && defaultAction !== 0) {
+      dirty = this.actOnKeyDefault(defaultAction) || dirty;
+    }
+    return {defaultAction, dirty, listeners};
+  }
+
+  actOnKeyDefault(action) {
+    if (action === 1 || action === 2) {
+      const {events, dirty} = this.#engine.coreMoveFocus(action === 2);
+      const restyled = this.onCoreEvents(events);
+      return restyled || dirty || this.#engine.isDirty();
+    }
+    if (action === 3) {
+      return this.#engine.coreSelectAllText();
+    }
+    return false;
+  }
+}

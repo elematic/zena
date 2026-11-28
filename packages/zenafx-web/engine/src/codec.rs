@@ -1,10 +1,11 @@
-//! Compact little-endian binary codec for crossing the JS <-> wasm32 engine boundary.
+//! Compact little-endian binary codec for crossing the JS <-> wasm32 `RenderCore` boundary.
 
-use zenafx_render::events::{Delivery, KeyEvent, Modifiers, PointerKind};
-use zenafx_render::scene::{
-    Binding, BindingTarget, BindingValue, Cursor, Hole, NodeDef, NodeStyle, Restyle, State,
-    StateStyle, TemplateDef, TemplateRef, TextContent,
+use zenafx_render::core::{
+    BoxOp, ChildrenOp, ContentOp, CoreEvent, CreateOp, CursorOp, InteractionOp, LayoutOp,
+    NodeScroll, NodeSize, RenderNodeDef, RenderOp, StyleOp, TextStyleOp, WatchFlags, WatchedOp,
 };
+use zenafx_render::events::{KeyEvent, Modifiers};
+use zenafx_render::scene::{Cursor, NodeStyle, TextContent};
 use zenafx_render::types::{
     Align, Axis, BoxStyle, Color, Edges, Flex, Flow, Justify, Layout, Length, Overflow, OwnBox,
     TextAlign, TextStyle,
@@ -144,7 +145,6 @@ impl<'a> Reader<'a> {
         })
     }
 
-    /// A node's own box, `box` in the interface.
     pub fn own_box(&mut self) -> Option<OwnBox> {
         Some(OwnBox {
             width: self.length()?,
@@ -157,8 +157,6 @@ impl<'a> Reader<'a> {
         })
     }
 
-    /// The alignment of a flow container's lines, then a byte that says
-    /// whether it gives a line height, then the height.
     pub fn flow(&mut self) -> Option<Flow> {
         let align = match self.u8()? {
             0 => TextAlign::Start,
@@ -174,7 +172,6 @@ impl<'a> Reader<'a> {
         Some(Flow { align, line_height })
     }
 
-    /// A byte that says which kind of layout, then that layout.
     pub fn layout(&mut self) -> Option<Layout> {
         match self.u8()? {
             0 => Some(Layout::Flex(self.flex()?)),
@@ -195,114 +192,113 @@ impl<'a> Reader<'a> {
         }
     }
 
-    pub fn opt_cursor(&mut self) -> Option<Option<Cursor>> {
-        match self.u8()? {
-            0 => Some(None),
-            _ => Some(Some(Cursor::from_index(self.u8()? as usize)?)),
-        }
+    pub fn cursor(&mut self) -> Option<Cursor> {
+        Cursor::from_index(self.u8()? as usize)
     }
 
-    pub fn node_def(&mut self) -> Option<NodeDef> {
-        Some(NodeDef {
+    pub fn watch_flags(&mut self) -> Option<WatchFlags> {
+        let bits = self.u8()?;
+        let mut flags = WatchFlags::empty();
+        if (bits & (1 << 0)) != 0 {
+            flags |= WatchFlags::HOVERED;
+        }
+        if (bits & (1 << 1)) != 0 {
+            flags |= WatchFlags::PRESSED;
+        }
+        if (bits & (1 << 2)) != 0 {
+            flags |= WatchFlags::FOCUSED;
+        }
+        if (bits & (1 << 3)) != 0 {
+            flags |= WatchFlags::SIZE;
+        }
+        if (bits & (1 << 4)) != 0 {
+            flags |= WatchFlags::SCROLL;
+        }
+        Some(flags)
+    }
+
+    pub fn render_node_def(&mut self) -> Option<RenderNodeDef> {
+        Some(RenderNodeDef {
             own_box: self.own_box()?,
             layout: self.layout()?,
             style: self.node_style()?,
-            first_child: self.u32()?,
-            child_count: self.u32()?,
-            is_slot: self.bool()?,
-            cursor: self.opt_cursor()?,
+            cursor: self.cursor()?,
             focusable: self.bool()?,
             editable: self.bool()?,
             unselectable: self.bool()?,
+            watched: self.watch_flags()?,
         })
     }
 
-    pub fn binding(&mut self) -> Option<Binding> {
-        let node = self.u32()?;
-        let target = match self.u8()? {
-            0 => BindingTarget::Content,
-            1 => BindingTarget::Style,
-            2 => BindingTarget::Box,
-            3 => BindingTarget::Layout,
-            _ => return None,
-        };
-        Some(Binding { node, target })
-    }
-
-    pub fn state_style(&mut self) -> Option<StateStyle> {
-        let node = self.u32()?;
-        let when = match self.u8()? {
-            0 => State::Hovered,
-            1 => State::Pressed,
-            2 => State::Focused,
-            _ => return None,
-        };
-        let of = self.u32()?;
-        let style = match self.u8()? {
-            0 => Restyle::Fill(self.box_style()?),
-            1 => Restyle::Text(self.text_style()?),
-            _ => return None,
-        };
-        Some(StateStyle {
-            node,
-            when,
-            of,
-            style,
-        })
-    }
-
-    pub fn template_ref(&mut self) -> Option<TemplateRef> {
+    pub fn opt_u32(&mut self) -> Option<Option<u32>> {
         match self.u8()? {
-            0 => Some(TemplateRef::Known(self.u32()?)),
-            1 => {
-                let id = self.u32()?;
-                let n_nodes = self.u32()? as usize;
-                let mut nodes = Vec::with_capacity(n_nodes);
-                for _ in 0..n_nodes {
-                    nodes.push(self.node_def()?);
+            0 => Some(None),
+            _ => Some(Some(self.u32()?)),
+        }
+    }
+
+    pub fn render_op(&mut self) -> Option<RenderOp> {
+        match self.u8()? {
+            0 => Some(RenderOp::Create(CreateOp {
+                id: self.u32()?,
+                def: self.render_node_def()?,
+            })),
+            1 => Some(RenderOp::Remove(self.u32()?)),
+            2 => Some(RenderOp::SetRoot(self.opt_u32()?)),
+            3 => {
+                let parent = self.u32()?;
+                let n = self.u32()? as usize;
+                let mut children = Vec::with_capacity(n);
+                for _ in 0..n {
+                    children.push(self.u32()?);
                 }
-                let n_bindings = self.u32()? as usize;
-                let mut bindings = Vec::with_capacity(n_bindings);
-                for _ in 0..n_bindings {
-                    bindings.push(self.binding()?);
-                }
-                let n_states = self.u32()? as usize;
-                let mut states = Vec::with_capacity(n_states);
-                for _ in 0..n_states {
-                    states.push(self.state_style()?);
-                }
-                Some(TemplateRef::Fresh(TemplateDef {
-                    id,
-                    nodes,
-                    bindings,
-                    states,
-                }))
+                Some(RenderOp::SetChildren(ChildrenOp { parent, children }))
             }
+            4 => Some(RenderOp::SetBox(BoxOp {
+                id: self.u32()?,
+                own_box: self.own_box()?,
+            })),
+            5 => Some(RenderOp::SetLayout(LayoutOp {
+                id: self.u32()?,
+                layout: self.layout()?,
+            })),
+            6 => Some(RenderOp::SetStyle(StyleOp {
+                id: self.u32()?,
+                style: self.node_style()?,
+            })),
+            7 => Some(RenderOp::SetContent(ContentOp {
+                id: self.u32()?,
+                content: self.string()?,
+            })),
+            8 => Some(RenderOp::SetTextStyle(TextStyleOp {
+                id: self.u32()?,
+                style: self.text_style()?,
+            })),
+            9 => Some(RenderOp::SetCursor(CursorOp {
+                id: self.u32()?,
+                cursor: self.cursor()?,
+            })),
+            10 => Some(RenderOp::SetInteraction(InteractionOp {
+                id: self.u32()?,
+                focusable: self.bool()?,
+                editable: self.bool()?,
+                unselectable: self.bool()?,
+            })),
+            11 => Some(RenderOp::SetWatched(WatchedOp {
+                id: self.u32()?,
+                watched: self.watch_flags()?,
+            })),
             _ => None,
         }
     }
 
-    pub fn hole(&mut self) -> Option<Hole> {
-        let binding = self.u32()?;
-        let value = match self.u8()? {
-            0 => BindingValue::Content(self.string()?),
-            1 => BindingValue::Style(self.box_style()?),
-            2 => BindingValue::TextStyle(self.text_style()?),
-            3 => BindingValue::Box(self.own_box()?),
-            4 => BindingValue::Layout(self.layout()?),
-            _ => return None,
-        };
-        Some(Hole { binding, value })
-    }
-
-    pub fn render_payload(&mut self) -> Option<(TemplateRef, Vec<Hole>)> {
-        let template = self.template_ref()?;
-        let n_holes = self.u32()? as usize;
-        let mut holes = Vec::with_capacity(n_holes);
-        for _ in 0..n_holes {
-            holes.push(self.hole()?);
+    pub fn render_ops(&mut self) -> Option<Vec<RenderOp>> {
+        let n = self.u32()? as usize;
+        let mut ops = Vec::with_capacity(n);
+        for _ in 0..n {
+            ops.push(self.render_op()?);
         }
-        Some((template, holes))
+        Some(ops)
     }
 
     pub fn key_event(&mut self) -> Option<KeyEvent> {
@@ -331,41 +327,111 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub fn encode_key_result(default_action: u8, dirty: bool, listeners: &[u32], out: &mut Vec<u8>) {
-    out.clear();
-    out.push(default_action);
-    out.push(u8::from(dirty));
-    out.extend_from_slice(&(listeners.len() as u32).to_le_bytes());
-    for id in listeners {
-        out.extend_from_slice(&id.to_le_bytes());
+pub fn push_opt_u32(val: Option<u32>, out: &mut Vec<u8>) {
+    match val {
+        None => out.push(0),
+        Some(v) => {
+            out.push(1);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
     }
 }
 
-pub fn encode_deliveries(deliveries: &[Delivery], out: &mut Vec<u8>) {
-    out.clear();
-    out.extend_from_slice(&(deliveries.len() as u32).to_le_bytes());
-    for d in deliveries {
-        out.push(u8::from(d.stops_when_handled));
-        out.extend_from_slice(&(d.calls.len() as u32).to_le_bytes());
-        for c in &d.calls {
-            out.extend_from_slice(&c.listener.to_le_bytes());
-            out.push(match c.event.kind {
-                PointerKind::Down => 0,
-                PointerKind::Up => 1,
-                PointerKind::Move => 2,
-                PointerKind::Enter => 3,
-                PointerKind::Leave => 4,
-            });
-            out.extend_from_slice(&c.event.x.to_le_bytes());
-            out.extend_from_slice(&c.event.y.to_le_bytes());
-            out.push(c.event.button);
+pub fn push_core_events(events: &[CoreEvent], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(events.len() as u32).to_le_bytes());
+    for ev in events {
+        match ev {
+            CoreEvent::HoverTarget(id) => {
+                out.push(0);
+                push_opt_u32(*id, out);
+            }
+            CoreEvent::PressTarget(id) => {
+                out.push(1);
+                push_opt_u32(*id, out);
+            }
+            CoreEvent::FocusTarget(id) => {
+                out.push(2);
+                push_opt_u32(*id, out);
+            }
+            CoreEvent::SizesChanged(list) => {
+                out.push(3);
+                out.extend_from_slice(&(list.len() as u32).to_le_bytes());
+                for NodeSize { id, width, height } in list {
+                    out.extend_from_slice(&id.to_le_bytes());
+                    out.extend_from_slice(&width.to_le_bytes());
+                    out.extend_from_slice(&height.to_le_bytes());
+                }
+            }
+            CoreEvent::ScrollChanged(list) => {
+                out.push(4);
+                out.extend_from_slice(&(list.len() as u32).to_le_bytes());
+                for NodeScroll {
+                    id,
+                    scroll_x,
+                    scroll_y,
+                    reach_x,
+                    reach_y,
+                } in list
+                {
+                    out.extend_from_slice(&id.to_le_bytes());
+                    out.extend_from_slice(&scroll_x.to_le_bytes());
+                    out.extend_from_slice(&scroll_y.to_le_bytes());
+                    out.extend_from_slice(&reach_x.to_le_bytes());
+                    out.extend_from_slice(&reach_y.to_le_bytes());
+                }
+            }
         }
     }
+}
+
+pub fn encode_core_events(events: &[CoreEvent], out: &mut Vec<u8>) {
+    out.clear();
+    push_core_events(events, out);
+}
+
+pub fn encode_pointer_outcome(
+    was_captured: bool,
+    needs_redraw: bool,
+    target: Option<u32>,
+    events: &[CoreEvent],
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    out.push(u8::from(was_captured));
+    out.push(u8::from(needs_redraw));
+    push_opt_u32(target, out);
+    push_core_events(events, out);
+}
+
+pub fn encode_draw_outcome(
+    events: &[CoreEvent],
+    draw_hover: Option<Option<u32>>,
+    pointer_pos: (f32, f32),
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    push_core_events(events, out);
+    match draw_hover {
+        None => out.push(0),
+        Some(target) => {
+            out.push(1);
+            push_opt_u32(target, out);
+        }
+    }
+    out.extend_from_slice(&pointer_pos.0.to_le_bytes());
+    out.extend_from_slice(&pointer_pos.1.to_le_bytes());
 }
 
 pub fn encode_u32_slice(items: &[u32], out: &mut Vec<u8>) {
     out.clear();
     out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    for item in items {
+        out.extend_from_slice(&item.to_le_bytes());
+    }
+}
+
+pub fn encode_f32_slice(items: &[f32], out: &mut Vec<u8>) {
+    out.clear();
     for item in items {
         out.extend_from_slice(&item.to_le_bytes());
     }

@@ -28,6 +28,10 @@ const pkgRoot = path.resolve(__dirname, '..');
 const repoRoot = path.resolve(pkgRoot, '../..');
 
 const engineWasmPath = path.join(pkgRoot, 'out/zenafx_web_engine.wasm');
+const platformWasmPath = path.join(
+  repoRoot,
+  'packages/zenafx/out/platform.wasm',
+);
 const examplePath = (name) =>
   path.join(repoRoot, `packages/zenafx/out/${name}.wasm`);
 
@@ -74,8 +78,13 @@ before(async () => {
     fs.existsSync(engineWasmPath),
     `Missing ${engineWasmPath}; build packages/zenafx-web/engine first`,
   );
+  assert.ok(
+    fs.existsSync(platformWasmPath),
+    `Missing ${platformWasmPath}; build packages/zenafx:build:platform first`,
+  );
   engineModule = await RenderEngineModule.compile(
     fs.readFileSync(engineWasmPath),
+    fs.readFileSync(platformWasmPath),
   );
   fontBytes = new Uint8Array(fs.readFileSync(findTestFont()));
 });
@@ -1000,3 +1009,85 @@ suite('zenafx-web: richtext.wasm component (flow containers)', () => {
     }
   });
 });
+
+suite(
+  'zenafx-web: styles.wasm component (platform style engine + watchers)',
+  () => {
+    const approxColor = (actual, expected) =>
+      actual && expected.every((v, i) => Math.abs(actual[i] - v) < 0.01);
+
+    const ACCENT = [0.18, 0.42, 0.92, 1.0];
+    const SELECTED = [0.12, 0.72, 0.36, 1.0];
+
+    test('resolves custom properties, scoped stylesheets, reactive tags, and watch-condition streams', async () => {
+      const {engine, runner} = await loadComponent('styles');
+      try {
+        // Wide viewport (>= 600px): panel lays tiles in a row and watchCondition updates text to "Wide".
+        runner.frame(800, 400);
+        // Pump microtasks so the guest's `for await` watcher stream reads "Wide".
+        await new Promise((r) => setTimeout(r, 10));
+        runner.frame(800, 400);
+
+        const wide = engine.inspectFrame();
+        const wideQuads = wide.commands.filter((c) => c.type === 'quad');
+        const wideGlyphs = wide.commands.filter((c) => c.type === 'glyphs');
+        assert.equal(wideGlyphs[0].text, 'Wide');
+        // Tiles sit side-by-side in a row (same y, second tile to the right).
+        const tile1 = wideQuads[1];
+        const tile2 = wideQuads[2];
+        assert.ok(approxColor(tile1.bg, ACCENT));
+        assert.ok(approxColor(tile2.bg, ACCENT));
+        assert.equal(tile1.y, tile2.y);
+        assert.ok(tile2.x > tile1.x);
+
+        // Hover tile 1 -> border appears without waking guest.
+        assert.equal(
+          runner.pointer({
+            type: 'moved',
+            x: tile1.x + tile1.w / 2,
+            y: tile1.y + tile1.h / 2,
+          }),
+          true,
+        );
+        runner.frame(800, 400);
+        assert.equal(
+          engine.inspectFrame().commands.filter((c) => c.type === 'quad')[1]
+            .borderWidth,
+          2,
+        );
+        assert.equal(runner.eventsDelivered, 0);
+
+        // Click tile 1 -> toggles `selected` tag -> background switches to SELECTED.
+        runner.pointer({
+          type: 'button',
+          x: tile1.x + tile1.w / 2,
+          y: tile1.y + tile1.h / 2,
+          button: 0,
+          down: true,
+        });
+        await runner.waitForDeliveries();
+        runner.frame(800, 400);
+        assert.ok(
+          approxColor(
+            engine.inspectFrame().commands.filter((c) => c.type === 'quad')[1]
+              .bg,
+            SELECTED,
+          ),
+        );
+
+        // Narrow viewport (< 600px) -> tiles stack vertically and watcher updates text to "Narrow".
+        runner.frame(400, 400);
+        await new Promise((r) => setTimeout(r, 10));
+        runner.frame(400, 400);
+        const narrow = engine.inspectFrame();
+        const narrowQuads = narrow.commands.filter((c) => c.type === 'quad');
+        const narrowGlyphs = narrow.commands.filter((c) => c.type === 'glyphs');
+        assert.equal(narrowGlyphs[0].text, 'Narrow');
+        assert.ok(narrowQuads[2].y > narrowQuads[1].y);
+      } finally {
+        runner.dispose();
+        engine.dispose();
+      }
+    });
+  },
+);
