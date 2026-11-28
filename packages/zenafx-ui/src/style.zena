@@ -7,7 +7,7 @@
  * constructing immutable values in a single constructor call with zero mutable
  * fields or setter boilerplate.
  *
- * Custom properties (`PropertyKey<T>`), custom facts (`FlagKey`, `NumberKey`),
+ * Custom properties (`PropertyKey<T>`), custom facts (`FlagAttribute`, `NumberAttribute`),
  * and stylesheets (`Style`, `Stylesheet`) lazily register themselves once with
  * the Zena platform component (`zenafx:host/style@0.1.0`) and cache their host
  * IDs so every instance shares the same definitions.
@@ -31,8 +31,8 @@ import {Cursor} from 'zenafx:host/scene';
 import {
   ValueType,
   PropertyDef,
-  FactKind,
-  HostFact,
+  AttributeKind,
+  HostAttribute,
   BuiltinProperty,
   StyleKey,
   StyleKeyHost,
@@ -46,7 +46,7 @@ import {
   StyleValueKeyword,
   StyleValueText,
   StyleValueUseProp,
-  StyleValueUseFact,
+  StyleValueUseAttribute,
   Declaration,
   RangeTest,
   Condition as WitCondition,
@@ -60,7 +60,7 @@ import {
   Rule as WitRule,
   StylesheetDef,
   defineProperty,
-  defineFact,
+  defineAttribute,
   defineStylesheet,
 } from 'zenafx:host/style';
 import {Builder, Option, Some, some, none} from 'zena:core';
@@ -266,20 +266,20 @@ export function useProp<T>(dst: PropertyKey<T>, src: PropertyKey<T>, isDefault: 
   );
 }
 
-/** Declare numeric property `dst` to read live numeric fact `src` (`use-fact`). */
-export function useFact(dst: PropertyKey<f32>, src: NumberKey, isDefault: boolean = false): CustomDecl {
+/** Declare numeric property `dst` to read live numeric fact `src` (`use-attribute`). */
+export function useAttr(dst: PropertyKey<f32>, src: NumberAttribute, isDefault: boolean = false): CustomDecl {
   return new CustomDecl(
     () => dst.hostKey(),
-    () => new StyleValueUseFact(src.hostKey()),
+    () => new StyleValueUseAttribute(src.hostKey()),
     isDefault
   );
 }
 
-/** Declare boolean property `dst` to read live flag fact `src` (`use-fact`). */
-export function useFlagFact(dst: PropertyKey<boolean>, src: FlagKey, isDefault: boolean = false): CustomDecl {
+/** Declare boolean property `dst` to read live flag fact `src` (`use-attribute`). */
+export function useFlagAttr(dst: PropertyKey<boolean>, src: FlagAttribute, isDefault: boolean = false): CustomDecl {
   return new CustomDecl(
     () => dst.hostKey(),
-    () => new StyleValueUseFact(src.hostKey()),
+    () => new StyleValueUseAttribute(src.hostKey()),
     isDefault
   );
 }
@@ -304,7 +304,7 @@ function propValueToWit(v: PropertyValue): StyleValue {
   };
 }
 
-/** One custom or `useProp`/`useFact`/`setDefault` property declaration. */
+/** One custom or `useProp`/`useAttr`/`setDefault` property declaration. */
 export final class CustomDecl {
   key: () => StyleKey;
   toValue: () => StyleValue;
@@ -331,103 +331,112 @@ function makeCustomDecl<T>(key: PropertyKey<T>, value: T) {
 // ---------------------------------------------------------------------------
 
 /** Identity of a boolean fact or tag tested by style conditions. */
-export final class FlagKey {
+export final class FlagAttribute {
   name: String;
-  hostFact: Option<HostFact>;
+  hostAttr: Option<HostAttribute>;
   var #hostId: u32 = 0 as u32;
 
-  new(this.name, this.hostFact = none) {}
+  new(this.name, this.hostAttr = none) {}
 
   /** Register custom flag fact with `zenafx:host/style` once and return its ID (`0` for host facts). */
-  factId(): u32 {
-    if (this.hostFact is Some<HostFact>) {
+  attrId(): u32 {
+    if (this.hostAttr is Some<HostAttribute>) {
       return 0 as u32;
     }
     if (this.#hostId == 0 as u32) {
-      this.#hostId = defineFact(FactKind.Flag);
+      this.#hostId = defineAttribute(AttributeKind.Flag);
     }
     return this.#hostId;
   }
 
-  /** Return the wire `StyleKey` for conditions and `use-fact`. */
+  /** Return the wire `StyleKey` for conditions and `use-attribute`. */
   hostKey(): StyleKey {
-    if (let Some {value} = this.hostFact) {
+    if (let Some {value} = this.hostAttr) {
       return new StyleKeyHost(value);
     }
-    return new StyleKeyCustom(this.factId());
+    return new StyleKeyCustom(this.attrId());
   }
 }
 
 /** Identity of a numeric fact or inheriting numeric property. */
-export final class NumberKey {
+export final class NumberAttribute {
   name: String;
-  hostFact: Option<HostFact>;
+  hostAttr: Option<HostAttribute>;
   propRef: PropertyKey<f32> | null;
   var #hostId: u32 = 0 as u32;
 
-  new(this.name, this.hostFact = none, this.propRef = null) {}
+  new(this.name, this.hostAttr = none, this.propRef = null) {}
 
-  factId(): u32 {
-    if (this.hostFact is Some<HostFact> || this.propRef != null) {
+  attrId(): u32 {
+    if (this.hostAttr is Some<HostAttribute> || this.propRef != null) {
       return 0 as u32;
     }
     if (this.#hostId == 0 as u32) {
-      this.#hostId = defineFact(FactKind.Number);
+      this.#hostId = defineAttribute(AttributeKind.Number);
     }
     return this.#hostId;
   }
 
   hostKey(): StyleKey {
-    if (let Some {value} = this.hostFact) {
+    if (let Some {value} = this.hostAttr) {
       return new StyleKeyHost(value);
     }
     let pr = this.propRef;
     if (pr != null) {
       return pr.hostKey();
     }
-    return new StyleKeyCustom(this.factId());
+    return new StyleKeyCustom(this.attrId());
   }
 }
 
 /** Built-in host interaction and kind flags. */
-export let hovered = new FlagKey('hovered', some(HostFact.Hovered));
-export let pressed = new FlagKey('pressed', some(HostFact.Pressed));
-export let focused = new FlagKey('focused', some(HostFact.Focused));
-export let isText = new FlagKey('text', some(HostFact.Text));
-export let isBox = new FlagKey('box', some(HostFact.Box));
+export let hovered = new FlagAttribute('hovered', some(HostAttribute.Hovered));
+export let pressed = new FlagAttribute('pressed', some(HostAttribute.Pressed));
+export let focused = new FlagAttribute('focused', some(HostAttribute.Focused));
+export let isText = new FlagAttribute('text', some(HostAttribute.Text));
+export let isBox = new FlagAttribute('box', some(HostAttribute.Box));
 
 /** Built-in host measured numeric facts. */
-export let nodeWidth = new NumberKey('width', some(HostFact.Width));
-export let nodeHeight = new NumberKey('height', some(HostFact.Height));
-export let scrollX = new NumberKey('scroll-x', some(HostFact.ScrollX));
-export let scrollY = new NumberKey('scroll-y', some(HostFact.ScrollY));
-export let scrollRangeX = new NumberKey(
+export let nodeWidth = new NumberAttribute('width', some(HostAttribute.Width));
+export let nodeHeight = new NumberAttribute(
+  'height',
+  some(HostAttribute.Height)
+);
+export let scrollX = new NumberAttribute(
+  'scroll-x',
+  some(HostAttribute.ScrollX)
+);
+export let scrollY = new NumberAttribute(
+  'scroll-y',
+  some(HostAttribute.ScrollY)
+);
+export let scrollRangeX = new NumberAttribute(
   'scroll-range-x',
-  some(HostFact.ScrollRangeX)
+  some(HostAttribute.ScrollRangeX)
 );
-export let scrollRangeY = new NumberKey(
+export let scrollRangeY = new NumberAttribute(
   'scroll-range-y',
-  some(HostFact.ScrollRangeY)
+  some(HostAttribute.ScrollRangeY)
 );
-export let slotIndex = new NumberKey('index', some(HostFact.Index));
+export let slotIndex = new NumberAttribute('index', some(HostAttribute.Index));
 
 /** Create a unique application-owned flag/tag key. */
-export function flagKey(name: String): FlagKey {
-  return new FlagKey(name, none);
+export function flagAttribute(name: String): FlagAttribute {
+  return new FlagAttribute(name, none);
 }
 
 /** Create a unique application-owned numeric fact key. */
-export function numberKey(name: String): NumberKey {
-  return new NumberKey(name, none);
+export function numberAttribute(name: String): NumberAttribute {
+  return new NumberAttribute(name, none);
 }
 
-export type NumberInput = NumberKey | PropertyKey<f32>;
+export type NumberInput = NumberAttribute | PropertyKey<f32>;
 
 function toNumberKey(input: NumberInput) {
-  if (input is NumberKey) {
+  if (input is NumberAttribute) {
     return input;
   }
-  return new NumberKey(input.name, none, input);
+  return new NumberAttribute(input.name, none, input);
 }
 
 /**
@@ -435,8 +444,8 @@ function toNumberKey(input: NumberInput) {
  * `docs/design/zenafx-styles.md`.
  */
 export sealed class Condition {
-  case CondFlag(key: FlagKey)
-  case CondRange(key: NumberKey, min: Option<f32>, minInclusive: boolean, max: Option<f32>, maxInclusive: boolean)
+  case CondFlag(key: FlagAttribute)
+  case CondRange(key: NumberAttribute, min: Option<f32>, minInclusive: boolean, max: Option<f32>, maxInclusive: boolean)
   case CondUnder(inner: Condition)
   case CondWithin(inner: Condition)
   case CondAll(parts: GrowableArray<Condition>)
@@ -444,9 +453,9 @@ export sealed class Condition {
   case CondNot(inner: Condition)
 }
 
-export type CondInput = FlagKey | Condition;
+export type CondInput = FlagAttribute | Condition;
 
-/** Lift a `FlagKey` or existing `Condition` into a `Condition`. */
+/** Lift a `FlagAttribute` or existing `Condition` into a `Condition`. */
 export function toCondition(input: CondInput): Condition {
   if (input is Condition) {
     return input;
@@ -564,8 +573,8 @@ export function between(key: NumberInput, min: f32, max: f32): Condition {
 
 /** One entry in a flat post-order condition table ready for WIT transfer. */
 export sealed class FlatCondition {
-  case FlatFlag(key: FlagKey)
-  case FlatRange(key: NumberKey, min: Option<f32>, minInclusive: boolean, max: Option<f32>, maxInclusive: boolean)
+  case FlatFlag(key: FlagAttribute)
+  case FlatRange(key: NumberAttribute, min: Option<f32>, minInclusive: boolean, max: Option<f32>, maxInclusive: boolean)
   case FlatUnder(index: u32)
   case FlatWithin(index: u32)
   case FlatAll(indices: GrowableArray<u32>)
