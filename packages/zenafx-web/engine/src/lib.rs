@@ -1,8 +1,9 @@
-//! WebAssembly C-ABI bridge around [`zenafx_render`].
+//! WebAssembly C-ABI bridge around [`zenafx_render::core::RenderCore`].
 //!
 //! Compiles to `wasm32-unknown-unknown` so the browser host runs the exact same
-//! retained scene graph, `taffy` flexbox solver, `parley` text shaper, and
-//! `vello_cpu` rasterizer as the native `zfx` binary.
+//! minimal native core (`RenderCore`, `taffy` flexbox solver, `parley` text
+//! shaper, and `vello_cpu` rasterizer) beneath `platform.wasm` as the native
+//! `zfx` binary.
 
 mod codec;
 
@@ -10,18 +11,17 @@ use std::alloc::{Layout, alloc as rust_alloc, dealloc as rust_dealloc};
 use std::cell::RefCell;
 use std::fmt::Write as _;
 
+use zenafx_render::core::RenderCore;
 use zenafx_render::demo::{self, FlatScene};
-use zenafx_render::events::{
-    KeyDefault, KeyListener, Listener, Phase, PointerInput, PointerKind, Scope,
-};
+use zenafx_render::events::{KeyDefault, PointerInput};
 use zenafx_render::paint::Painter;
-use zenafx_render::scene::{Scene, TextSelection};
+use zenafx_render::scene::TextSelection;
 use zenafx_render::text::TextEngine;
 use zenafx_render::types::{Color, Command, Size};
 
 struct EngineInstance {
     text: TextEngine,
-    scene: Scene,
+    core: RenderCore,
     demo_scene: Option<FlatScene>,
     painter: Painter,
     rgba_buf: Vec<u8>,
@@ -33,7 +33,7 @@ impl EngineInstance {
     fn new() -> Self {
         Self {
             text: TextEngine::new(),
-            scene: Scene::new(),
+            core: RenderCore::new(),
             demo_scene: None,
             painter: Painter::new(1, 1),
             rgba_buf: Vec::new(),
@@ -134,168 +134,35 @@ pub extern "C" fn engine_load_hello_demo(handle: u32, ptr: *const u8, len: usize
     });
 }
 
-/// `zenafx:host/scene.root()` -> root node id.
-#[unsafe(no_mangle)]
-pub extern "C" fn scene_root(handle: u32) -> u32 {
-    with_engine(handle, |eng| {
-        eng.demo_scene = None;
-        eng.scene.root()
-    })
-    .unwrap_or(0)
-}
+// ============================================================================
+// `zenafx:core/render@0.1.0` primitives
+// ============================================================================
 
-/// `zenafx:host/scene.create-node()`.
-#[unsafe(no_mangle)]
-pub extern "C" fn scene_create_node(handle: u32) -> u32 {
-    with_engine(handle, |eng| eng.scene.create_node()).unwrap_or(0)
-}
-
-/// `zenafx:host/scene.[method]node.set-slot(node, slot, children)`.
-/// `ptr` points to `len` little-endian `u32` child node ids.
-/// Returns 1 on success, 0 if the slot or any child id is invalid.
-#[unsafe(no_mangle)]
-pub extern "C" fn scene_set_slot(
-    handle: u32,
-    node: u32,
-    slot: u32,
-    ptr: *const u32,
-    len: usize,
-) -> u32 {
-    let children: &[u32] = if len == 0 {
-        &[]
-    } else if ptr.is_null() {
-        return 0;
-    } else {
-        unsafe { std::slice::from_raw_parts(ptr, len) }
-    };
-    with_engine(handle, |eng| {
-        u32::from(eng.scene.set_slot(node, slot, children, &mut eng.text))
-    })
-    .unwrap_or(0)
-}
-
-/// `resource.drop` on `zenafx:host/scene.node`.
-/// Returns 1 if a guest-owned node was freed, 0 otherwise.
-#[unsafe(no_mangle)]
-pub extern "C" fn scene_drop_node(handle: u32, node: u32) -> u32 {
-    with_engine(handle, |eng| u32::from(eng.scene.drop_node(node, &mut eng.text))).unwrap_or(0)
-}
-
-/// `zenafx:host/scene.[method]node.render(...)` with binary-encoded `(TemplateRef, Vec<Hole>)`.
+/// `zenafx:core/render.apply(ops)` with binary-encoded `Vec<RenderOp>`.
 /// Returns 1 on success, 0 on decode failure.
 #[unsafe(no_mangle)]
-pub extern "C" fn scene_render(handle: u32, node: u32, ptr: *const u8, len: usize) -> u32 {
+pub extern "C" fn core_apply(handle: u32, ptr: *const u8, len: usize) -> u32 {
     if ptr.is_null() {
         return 0;
     }
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
     let mut reader = codec::Reader::new(bytes);
-    let Some((template, holes)) = reader.render_payload() else {
+    let Some(ops) = reader.render_ops() else {
         return 0;
     };
     with_engine(handle, |eng| {
-        eng.scene.render(node, &template, &holes, &mut eng.text);
+        eng.demo_scene = None;
+        eng.core.apply(&ops, &mut eng.text);
         1
     })
     .unwrap_or(0)
 }
 
-/// `zenafx:host/scene.[method]node.content(node, slot, count)`.
-/// Writes the resulting child node ids (`len: u32, ids: [u32; len]`) into `out_buf`.
-/// Returns 1 on success, 0 if the slot does not exist.
-#[unsafe(no_mangle)]
-pub extern "C" fn scene_content(handle: u32, node: u32, slot: u32, count: u32) -> u32 {
-    with_engine(handle, |eng| {
-        match eng.scene.content(node, slot, count, &mut eng.text) {
-            Some(ids) => {
-                codec::encode_u32_slice(&ids, &mut eng.out_buf);
-                1
-            }
-            None => 0,
-        }
-    })
-    .unwrap_or(0)
-}
-
-/// `zenafx:host/scene.[method]node.listen-pointer(...)`.
-/// Returns 1 if registered, 0 if `target` is out of range for `node`'s template.
-#[unsafe(no_mangle)]
-pub extern "C" fn scene_listen_pointer(
-    handle: u32,
-    node: u32,
-    target: u32,
-    kind: u32,
-    scope: u32,
-    phase: u32,
-    listener_id: u32,
-) -> u32 {
-    let kind = match kind {
-        0 => PointerKind::Down,
-        1 => PointerKind::Up,
-        2 => PointerKind::Move,
-        3 => PointerKind::Enter,
-        4 => PointerKind::Leave,
-        _ => return 0,
-    };
-    let scope = match scope {
-        0 => Scope::Node,
-        1 => Scope::Subtree,
-        2 => Scope::Captured,
-        _ => return 0,
-    };
-    let phase = match phase {
-        0 => Phase::Bubble,
-        1 => Phase::Intercept,
-        _ => return 0,
-    };
-    with_engine(handle, |eng| {
-        u32::from(eng.scene.listen(
-            node,
-            target,
-            Listener {
-                kind,
-                scope,
-                phase,
-                id: listener_id,
-            },
-        ))
-    })
-    .unwrap_or(0)
-}
-
-/// `zenafx:host/scene.[method]node.listen-keys(...)`.
-/// Returns 1 if registered, 0 if `target` is out of range for `node`'s template.
-#[unsafe(no_mangle)]
-pub extern "C" fn scene_listen_keys(
-    handle: u32,
-    node: u32,
-    target: u32,
-    phase: u32,
-    listener_id: u32,
-) -> u32 {
-    let phase = match phase {
-        0 => Phase::Bubble,
-        1 => Phase::Intercept,
-        _ => return 0,
-    };
-    with_engine(handle, |eng| {
-        u32::from(eng.scene.listen_keys(
-            node,
-            target,
-            KeyListener {
-                phase,
-                id: listener_id,
-            },
-        ))
-    })
-    .unwrap_or(0)
-}
-
-/// `zenafx:host/scene.[method]node.selection(target)`.
+/// `zenafx:core/render.selection(id)`.
 /// Writes `[anchor: u32, focus: u32]` to `out_buf` and returns 1 when present, 0 when none.
 #[unsafe(no_mangle)]
-pub extern "C" fn scene_selection_in(handle: u32, node: u32, target: u32) -> u32 {
-    with_engine(handle, |eng| match eng.scene.selection_in(node, target) {
+pub extern "C" fn core_selection(handle: u32, id: u32) -> u32 {
+    with_engine(handle, |eng| match eng.core.selection_in(id) {
         Some(sel) => {
             codec::encode_u32_slice(&[sel.anchor, sel.focus], &mut eng.out_buf);
             1
@@ -308,47 +175,21 @@ pub extern "C" fn scene_selection_in(handle: u32, node: u32, target: u32) -> u32
     .unwrap_or(0)
 }
 
-/// `zenafx:host/scene.[method]node.select(target, to)`.
-/// Returns 1 if selected, 0 if `target` is not a text node in `node`'s template.
+/// `zenafx:core/render.select(id, to)`.
 #[unsafe(no_mangle)]
-pub extern "C" fn scene_select(
-    handle: u32,
-    node: u32,
-    target: u32,
-    anchor: u32,
-    focus: u32,
-) -> u32 {
+pub extern "C" fn core_select(handle: u32, id: u32, anchor: u32, focus: u32) {
     with_engine(handle, |eng| {
-        u32::from(eng.scene.select(node, target, TextSelection { anchor, focus }))
-    })
-    .unwrap_or(0)
+        eng.core.select(id, TextSelection { anchor, focus });
+    });
 }
 
-/// `zenafx:host/events.[method]reply.capture`: capture the pointer for `listener_id`
-/// and cancel any window selection started by the press. Returns 1 if dirty.
+/// `zenafx:core/render.bounds(id)`.
+/// Writes `[x, y, width, height]` (`f32` little-endian) to `out_buf` and returns 1 if placed.
 #[unsafe(no_mangle)]
-pub extern "C" fn scene_capture(handle: u32, listener_id: u32) -> u32 {
-    with_engine(handle, |eng| {
-        eng.scene.capture(listener_id);
-        eng.scene.cancel_selecting();
-        u32::from(eng.scene.dirty)
-    })
-    .unwrap_or(0)
-}
-
-/// Current cursor enum index (`0..33`, matching `Cursor::ALL`).
-#[unsafe(no_mangle)]
-pub extern "C" fn scene_cursor(handle: u32) -> u32 {
-    with_engine(handle, |eng| eng.scene.cursor() as u32).unwrap_or(0)
-}
-
-/// Currently selected text in the window, written as UTF-8 bytes to `out_buf`.
-/// Returns 1 if text is selected, 0 otherwise.
-#[unsafe(no_mangle)]
-pub extern "C" fn scene_selected_text(handle: u32) -> u32 {
-    with_engine(handle, |eng| match eng.scene.selected_text() {
-        Some(text) => {
-            eng.out_buf = text.into_bytes();
+pub extern "C" fn core_bounds(handle: u32, id: u32) -> u32 {
+    with_engine(handle, |eng| match eng.core.bounds(id) {
+        Some(r) => {
+            codec::encode_f32_slice(&[r.x, r.y, r.width, r.height], &mut eng.out_buf);
             1
         }
         None => {
@@ -359,35 +200,40 @@ pub extern "C" fn scene_selected_text(handle: u32) -> u32 {
     .unwrap_or(0)
 }
 
-/// Remove a pointer or key listener by id.
+/// `zenafx:core/render.capture-pointer(option<id>)`.
+/// Encodes resulting `CoreEvent`s into `out_buf` and returns whether `core.dirty` is set.
 #[unsafe(no_mangle)]
-pub extern "C" fn scene_unlisten(handle: u32, listener_id: u32) {
+pub extern "C" fn core_capture_pointer(handle: u32, has_id: u32, id: u32) -> u32 {
+    let target = if has_id != 0 { Some(id) } else { None };
     with_engine(handle, |eng| {
-        eng.scene.unlisten(listener_id);
-    });
-}
-
-/// Take listener ids whose nodes were removed since the last call.
-/// Encoded into `out_buf` as `(count: u32, ids: [u32; count])`.
-#[unsafe(no_mangle)]
-pub extern "C" fn scene_take_ended(handle: u32) -> u32 {
-    with_engine(handle, |eng| {
-        let ended = eng.scene.take_ended();
-        let count = ended.len() as u32;
-        codec::encode_u32_slice(&ended, &mut eng.out_buf);
-        count
+        eng.core.capture_pointer(target);
+        let events = eng.core.take_events();
+        codec::encode_core_events(&events, &mut eng.out_buf);
+        u32::from(eng.core.dirty)
     })
     .unwrap_or(0)
 }
 
-/// Feed a pointer input into the retained scene (including host text selection
-/// using the caller's monotonic `now_ms`).
+/// `zenafx:core/render.focus(option<id>)`.
+/// Encodes resulting `CoreEvent`s into `out_buf` and returns whether `core.dirty` is set.
+#[unsafe(no_mangle)]
+pub extern "C" fn core_focus(handle: u32, has_id: u32, id: u32) -> u32 {
+    let target = if has_id != 0 { Some(id) } else { None };
+    with_engine(handle, |eng| {
+        let events = eng.core.focus(target);
+        codec::encode_core_events(&events, &mut eng.out_buf);
+        u32::from(eng.core.dirty)
+    })
+    .unwrap_or(0)
+}
+
+/// Process a pointer input natively in `RenderCore`.
 /// `input_kind`: 0 = Moved(x, y), 1 = Button(x, y, button=a as u8, down=b != 0.0),
 /// 2 = Wheel(x, y, dx=a, dy=b), 3 = Left.
-/// Encodes the resulting `Vec<Delivery>` into `out_buf`, and returns 1 if the
-/// scene is dirty and owes a frame, 0 otherwise.
+/// Encodes `(was_captured, needs_redraw, target: Option<u32>, events: Vec<CoreEvent>)`
+/// into `out_buf`.
 #[unsafe(no_mangle)]
-pub extern "C" fn scene_pointer(
+pub extern "C" fn core_pointer(
     handle: u32,
     input_kind: u32,
     x: f32,
@@ -409,10 +255,16 @@ pub extern "C" fn scene_pointer(
         _ => return 0,
     };
     with_engine(handle, |eng| {
-        let deliveries = eng.scene.pointer(input);
-        eng.scene.select_with_at(input, &eng.text, now_ms);
-        codec::encode_deliveries(&deliveries, &mut eng.out_buf);
-        u32::from(eng.scene.dirty)
+        let was_captured = eng.core.captured().is_some();
+        let outcome = eng.core.pointer_at(input, &eng.text, now_ms);
+        codec::encode_pointer_outcome(
+            was_captured,
+            outcome.needs_redraw,
+            outcome.target,
+            &outcome.events,
+            &mut eng.out_buf,
+        );
+        1
     })
     .unwrap_or(0)
 }
@@ -426,30 +278,10 @@ fn encode_default_action(action: KeyDefault) -> u8 {
     }
 }
 
-fn apply_default_action(scene: &mut Scene, action: u8) -> bool {
-    match action {
-        1 => {
-            scene.move_focus(false);
-            scene.dirty
-        }
-        2 => {
-            scene.move_focus(true);
-            scene.dirty
-        }
-        3 => {
-            scene.select_all_text();
-            scene.dirty
-        }
-        _ => false,
-    }
-}
-
-/// Feed a binary-encoded `KeyEvent` into the retained scene.
-/// If no key listeners are reached, applies the default action immediately.
-/// Encodes `[default_action: u8, dirty: u8, listener_count: u32, listeners...]`
-/// into `out_buf`. Returns 1 on success, 0 on decode failure.
+/// Notice a binary-encoded `KeyEvent` (updates Shift state), and write
+/// `[default_action: u8, has_focused: u8, focused?: u32]` into `out_buf`.
 #[unsafe(no_mangle)]
-pub extern "C" fn scene_key(handle: u32, ptr: *const u8, len: usize) -> u32 {
+pub extern "C" fn core_notice_key(handle: u32, ptr: *const u8, len: usize) -> u32 {
     if ptr.is_null() {
         return 0;
     }
@@ -459,61 +291,81 @@ pub extern "C" fn scene_key(handle: u32, ptr: *const u8, len: usize) -> u32 {
         return 0;
     };
     with_engine(handle, |eng| {
-        eng.scene.notice(&event);
+        eng.core.notice_key(&event);
         let default_action = encode_default_action(event.default_action());
-        let delivery = eng.scene.key(event);
-        let dirty = if delivery.listeners.is_empty() {
-            apply_default_action(&mut eng.scene, default_action) || eng.scene.dirty
-        } else {
-            eng.scene.dirty
-        };
-        codec::encode_key_result(default_action, dirty, &delivery.listeners, &mut eng.out_buf);
+        let focused = eng.core.focused();
+        eng.out_buf.clear();
+        eng.out_buf.push(default_action);
+        codec::push_opt_u32(focused, &mut eng.out_buf);
         1
     })
     .unwrap_or(0)
 }
 
-/// Apply a key's default action (`1 = MoveFocus(false)`, `2 = MoveFocus(true)`,
-/// `3 = SelectAll`) after listeners have answered without calling `prevent-default`.
-/// Returns 1 if the scene is dirty and owes a frame.
+/// Move keyboard focus (`backwards != 0` for Shift+Tab).
+/// Encodes resulting `CoreEvent`s into `out_buf` and returns whether `core.dirty` is set.
 #[unsafe(no_mangle)]
-pub extern "C" fn scene_act_on_key_default(handle: u32, action: u32) -> u32 {
+pub extern "C" fn core_move_focus(handle: u32, backwards: u32) -> u32 {
     with_engine(handle, |eng| {
-        u32::from(apply_default_action(&mut eng.scene, action as u8))
+        let events = eng.core.move_focus(backwards != 0);
+        codec::encode_core_events(&events, &mut eng.out_buf);
+        u32::from(eng.core.dirty)
     })
     .unwrap_or(0)
 }
 
-/// Take any `enter`/`leave` deliveries produced during the last frame solve.
-/// Encoded into `out_buf`. Returns number of delivery batches.
+/// Select all text in the active field or window. Returns whether `core.dirty` is set.
 #[unsafe(no_mangle)]
-pub extern "C" fn scene_take_owed(handle: u32) -> u32 {
+pub extern "C" fn core_select_all_text(handle: u32) -> u32 {
     with_engine(handle, |eng| {
-        let owed = eng.scene.take_owed();
-        let count = owed.len() as u32;
-        codec::encode_deliveries(&owed, &mut eng.out_buf);
-        count
+        eng.core.select_all_text();
+        u32::from(eng.core.dirty)
+    })
+    .unwrap_or(0)
+}
+
+/// Current cursor enum index (`0..33`, matching `Cursor::ALL`).
+#[unsafe(no_mangle)]
+pub extern "C" fn core_cursor(handle: u32) -> u32 {
+    with_engine(handle, |eng| eng.core.cursor() as u32).unwrap_or(0)
+}
+
+/// Currently selected text in the window, written as UTF-8 bytes to `out_buf`.
+/// Returns 1 if text is selected, 0 otherwise.
+#[unsafe(no_mangle)]
+pub extern "C" fn core_selected_text(handle: u32) -> u32 {
+    with_engine(handle, |eng| match eng.core.selected_text() {
+        Some(text) => {
+            eng.out_buf = text.into_bytes();
+            1
+        }
+        None => {
+            eng.out_buf.clear();
+            0
+        }
     })
     .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn scene_is_dirty(handle: u32) -> u32 {
-    with_engine(handle, |eng| u32::from(eng.scene.dirty)).unwrap_or(0)
+pub extern "C" fn core_is_dirty(handle: u32) -> u32 {
+    with_engine(handle, |eng| u32::from(eng.core.dirty)).unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn scene_solves(handle: u32) -> u32 {
-    with_engine(handle, |eng| eng.scene.solves).unwrap_or(0)
+pub extern "C" fn core_solves(handle: u32) -> u32 {
+    with_engine(handle, |eng| eng.core.solves).unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn scene_node_count(handle: u32) -> u32 {
-    with_engine(handle, |eng| eng.scene.len() as u32).unwrap_or(0)
+pub extern "C" fn core_node_count(handle: u32) -> u32 {
+    with_engine(handle, |eng| eng.core.len() as u32).unwrap_or(0)
 }
 
 /// Solve layout, build the display list, rasterize with `vello_cpu`, and populate
 /// the unpremultiplied RGBA8 buffer (for Canvas2D `ImageData`).
+/// Also encodes `(events: Vec<CoreEvent>, draw_hover: Option<Option<u32>>, px: f32, py: f32)`
+/// into `out_buf` so the caller can forward watched events to `platform.wasm`.
 /// Returns the number of commands drawn.
 #[unsafe(no_mangle)]
 pub extern "C" fn engine_draw_frame(
@@ -539,9 +391,15 @@ pub extern "C" fn engine_draw_frame(
     };
     with_engine(handle, |eng| {
         let commands = if let Some(demo) = &eng.demo_scene {
+            eng.out_buf.clear();
             demo.display_list(available, &mut eng.text)
         } else {
-            eng.scene.draw(available, &mut eng.text)
+            let cmds = eng.core.draw(available, &mut eng.text);
+            let events = eng.core.take_events();
+            let draw_hover = eng.core.take_draw_hover();
+            let pos = eng.core.pointer_pos();
+            codec::encode_draw_outcome(&events, draw_hover, pos, &mut eng.out_buf);
+            cmds
         };
         eng.painter.resize(w, h);
         eng.painter.draw(&commands, bg, &eng.text);
@@ -575,7 +433,7 @@ pub extern "C" fn engine_premul_ptr(handle: u32) -> *const u8 {
         .unwrap_or(std::ptr::null())
 }
 
-/// Pointer to the engine's scratch output buffer (`scene_pointer`, `scene_content`, etc.).
+/// Pointer to the engine's scratch output buffer.
 #[unsafe(no_mangle)]
 pub extern "C" fn engine_out_ptr(handle: u32) -> *const u8 {
     with_engine(handle, |eng| eng.out_buf.as_ptr()).unwrap_or(std::ptr::null())
@@ -656,9 +514,9 @@ pub extern "C" fn engine_inspect_frame_json(handle: u32) -> u32 {
         let _ = write!(
             s,
             "],\"solves\":{},\"dirty\":{},\"nodes\":{}}}",
-            eng.scene.solves,
-            eng.scene.dirty,
-            eng.scene.len()
+            eng.core.solves,
+            eng.core.dirty,
+            eng.core.len()
         );
         eng.out_buf = s.into_bytes();
         eng.out_buf.len() as u32
