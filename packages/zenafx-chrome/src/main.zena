@@ -1,0 +1,190 @@
+/**
+ * ZenaFX browser chrome component.
+ *
+ * Renders a toolbar with Back/Forward/Reload buttons and a location text field
+ * showing the current root component, above a clipped content viewport that
+ * hosts the loaded application component.
+ */
+import {Node, createNode, root, ready} from 'zenafx:host/scene';
+import {initialLocation, navigate} from 'zenafx:host/browser';
+import {Disposable} from 'zena:core';
+import {GrowableArray} from 'zena:collections';
+import {signal} from 'zena:signals';
+import {
+  ui,
+  View,
+  Box,
+  Text,
+  Toolbar,
+  Button,
+  TextInput,
+  TemplateInstance,
+  Style,
+  Align,
+  Overflow,
+  rgb,
+  px,
+  full,
+  hostNode,
+} from 'zenafx-ui';
+
+let windowBg = rgb(1.0, 1.0, 1.0);
+let errorBg = rgb(0.99, 0.92, 0.92);
+let errorBorder = rgb(0.90, 0.65, 0.65);
+let errorInk = rgb(0.65, 0.12, 0.12);
+
+let rootStyle = Style {
+  width: full,
+  height: full,
+  align: Align.Stretch,
+  background: windowBg
+};
+
+let errorBannerStyle = Style {
+  width: full,
+  shrink: 0.0,
+  background: errorBg,
+  borderColor: errorBorder,
+  borderWidth: 1.0,
+  padding: { x: 12.0, y: 6.0 }
+};
+
+let errorTextStyle = Style { fontSize: 13.0, fontWeight: 500, color: errorInk };
+
+let viewportStyle = Style {
+  width: full,
+  height: px(0.0),
+  grow: 1.0,
+  shrink: 1.0,
+  align: Align.Stretch,
+  overflowX: Overflow.Hidden,
+  overflowY: Overflow.Hidden
+};
+
+function syncText(_seq: i32, text: String) {
+  return text;
+}
+
+export class BrowserView extends View {
+  @signal var #location: String = '';
+  @signal var #navSeq: i32 = 0;
+  @signal var #error: String = '';
+  @signal var #viewport: Node | null = null;
+  #history = new GrowableArray<String>();
+  @signal var #historyIndex: i32 = -1;
+
+  loadInitial(): void {
+    let init = initialLocation();
+    if (!init.isEmpty) {
+      this.#location = init;
+      this.#navSeq += 1;
+      this.#navigateTo(init, true);
+    }
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: rootStyle,
+
+      Toolbar {
+        Button(
+          '←',
+          () => this.#back()
+        ) { disabled: $(this.#historyIndex <= 0) }
+        Button(
+          '→',
+          () => this.#forward()
+        ) {
+          disabled: $(this.#historyIndex < 0
+            || this.#historyIndex + 1 >= this.#history.length)
+        }
+        Button(
+          '↻',
+          () => this.#reload()
+        ) { disabled: $(this.#location.isEmpty) }
+        TextInput(
+          'Path to .wasm component',
+          (v) => {},
+          (v) => {
+            this.#navigateTo(v, true);
+          }
+        ) { grow: 1.0, value: $(syncText(this.#navSeq, this.#location)) }
+      }
+      $(if (!this.#error.isEmpty) {
+        @ui Box {
+          style: errorBannerStyle,
+
+          Text($(this.#error)) { style: errorTextStyle }
+        };
+      } else {
+        null;
+      })
+      Box {
+        style: viewportStyle,
+
+        $(hostNode(this.#viewport))
+      }
+    };
+  }
+
+  #navigateTo(location: String, pushHistory: boolean): boolean {
+    let next = createNode();
+    let res = navigate(next, location);
+    if (let (true, value) = res) {
+      let prev = this.#viewport;
+      this.#viewport = next;
+      if (prev != null) {
+        prev.[Disposable.dispose]();
+      }
+      this.#location = value;
+      this.#error = '';
+      if (pushHistory) {
+        while (this.#history.length > this.#historyIndex + 1) {
+          this.#history.pop();
+        }
+        this.#history.push(value);
+        this.#historyIndex = this.#history.length - 1;
+      }
+      this.#navSeq += 1;
+      return true;
+    }
+    if (let (false, err) = res) {
+      next.[Disposable.dispose]();
+      this.#error = err;
+    }
+    return false;
+  }
+
+  #back(): void {
+    if (this.#historyIndex > 0) {
+      let target = this.#history[this.#historyIndex - 1];
+      if (this.#navigateTo(target, false)) {
+        this.#historyIndex -= 1;
+      }
+    }
+  }
+
+  #forward(): void {
+    if (this.#historyIndex >= 0
+      && this.#historyIndex + 1 < this.#history.length) {
+      let target = this.#history[this.#historyIndex + 1];
+      if (this.#navigateTo(target, false)) {
+        this.#historyIndex += 1;
+      }
+    }
+  }
+
+  #reload(): void {
+    if (!this.#location.isEmpty) {
+      this.#navigateTo(this.#location, false);
+    }
+  }
+}
+
+export function main(): void {
+  let view = new BrowserView();
+  view.placeIn(root());
+  view.refresh();
+  view.loadInitial();
+  ready();
+}

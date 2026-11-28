@@ -39,6 +39,17 @@ use crate::ui::text::TextEngine;
 /// does nothing twice.
 pub struct HostNode;
 
+/// Host capability backing `zenafx:host/browser@0.1.0`, granted only to the
+/// privileged browser chrome component.
+pub trait BrowserHost: Send + Sync {
+    /// The initial component location passed on launch, or empty if none.
+    fn initial_location(&self) -> String;
+
+    /// Load the application component at `location` and mount its root into
+    /// `viewport`, replacing any previously running application component.
+    fn navigate(&self, viewport: u32, location: &str) -> std::result::Result<String, String>;
+}
+
 /// What a ZenaFX window's host functions read and write.
 ///
 /// The tree and the text engine sit behind locks rather than inside the
@@ -50,10 +61,19 @@ pub struct UiHostState {
     pub text: Arc<Mutex<TextEngine>>,
     /// The Zena platform component running synchronously over [`RenderCore`].
     pub platform: Arc<Mutex<PlatformRuntime>>,
-    /// How many times the widget component has written the tree (`render`,
+    /// Unique per-component-instance identifier used to namespace guest-chosen
+    /// template and stylesheet IDs across components sharing one platform.
+    pub instance_id: u32,
+    /// Logical node ID returned by `zenafx:host/scene.root()` for this
+    /// component instance.
+    pub root_node: u32,
+    /// Optional browser navigation host, bound only for the browser chrome
+    /// component.
+    pub browser: Option<Arc<dyn BrowserHost>>,
+    /// How many times any component has written the tree (`render`,
     /// `content`, or `set-slot`).
     pub writes: Arc<AtomicU32>,
-    /// Every entry into the component since the scene was created. A
+    /// Every entry into components since the scene was created. A
     /// retained tree should leave this at one while the window resizes.
     /// Shared for the same reason the scene is: the store it lives in is
     /// held by the entry's task.
@@ -91,11 +111,15 @@ impl WasiClocksView for UiHostState {
 }
 
 impl UiHostState {
-    pub fn new(platform: PlatformRuntime) -> Self {
+    pub fn new(mut platform: PlatformRuntime) -> Result<Self> {
+        let root_node = platform.root()?;
         let text = platform.text().clone();
-        Self {
+        Ok(Self {
             text,
             platform: Arc::new(Mutex::new(platform)),
+            instance_id: 1,
+            root_node,
+            browser: None,
             writes: Arc::new(AtomicU32::new(0)),
             guest_entries: Arc::new(AtomicU32::new(0)),
             ready: Arc::new(AtomicBool::new(false)),
@@ -105,7 +129,46 @@ impl UiHostState {
             replies: Replies::default(),
             clocks: WasiClocksCtx::default(),
             table: ResourceTable::new(),
+        })
+    }
+
+    /// Create per-component host state sharing an existing platform runtime,
+    /// listener registry, watcher registry, and wake hook.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_shared(
+        text: Arc<Mutex<TextEngine>>,
+        platform: Arc<Mutex<PlatformRuntime>>,
+        instance_id: u32,
+        root_node: u32,
+        browser: Option<Arc<dyn BrowserHost>>,
+        writes: Arc<AtomicU32>,
+        guest_entries: Arc<AtomicU32>,
+        wake: Arc<Mutex<Option<Wake>>>,
+        listeners: Listeners,
+        watchers: Watchers,
+    ) -> Self {
+        Self {
+            text,
+            platform,
+            instance_id,
+            root_node,
+            browser,
+            writes,
+            guest_entries,
+            ready: Arc::new(AtomicBool::new(false)),
+            wake,
+            listeners,
+            watchers,
+            replies: Replies::default(),
+            clocks: WasiClocksCtx::default(),
+            table: ResourceTable::new(),
         }
+    }
+
+    /// Namespace a guest-chosen template or stylesheet ID by this component
+    /// instance so multiple components sharing one platform cannot collide.
+    fn scoped_id(&self, local_id: u32) -> u32 {
+        (self.instance_id << 16) | (local_id & 0xffff)
     }
 
     /// What follows from the component having written the tree: the streams
@@ -177,12 +240,17 @@ pub fn add_host_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
 
     // Slot-owned nodes (`root`, `content`) belong to their parent's interior,
     // so dropping a handle to one is a no-op. Detached nodes created with
-    // `create-node` are owned by their handle and freed here.
+    // `create-node` are owned by their handle and freed here, except a
+    // component's own `root_node` (which may be a viewport node owned by an
+    // enclosing host such as the browser chrome).
     scene.resource(
         "node",
         ResourceType::host::<HostNode>(),
         |mut store, rep| {
             let data = store.data_mut();
+            if rep == data.root_node {
+                return Ok(());
+            }
             let dropped = data
                 .platform
                 .lock()
@@ -198,14 +266,8 @@ pub fn add_host_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
 
     scene.func_wrap(
         "root",
-        |mut caller: StoreContextMut<'_, UiHostState>, (): ()| {
-            let id = caller
-                .data_mut()
-                .platform
-                .lock()
-                .unwrap()
-                .root()
-                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+        |caller: StoreContextMut<'_, UiHostState>, (): ()| {
+            let id = caller.data().root_node;
             Ok((Resource::<HostNode>::new_own(id),))
         },
     )?;
@@ -227,6 +289,13 @@ pub fn add_host_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
         |mut caller: StoreContextMut<'_, UiHostState>,
          (node, template, updates): (Resource<HostNode>, TemplateRef, Vec<BindingUpdate>)| {
             let data = caller.data_mut();
+            let template = match template {
+                TemplateRef::Known(id) => TemplateRef::Known(data.scoped_id(id)),
+                TemplateRef::Fresh(mut def) => {
+                    def.id = data.scoped_id(def.id);
+                    TemplateRef::Fresh(def)
+                }
+            };
             data.platform
                 .lock()
                 .unwrap()
@@ -397,8 +466,9 @@ pub fn add_host_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
     )?;
     style.func_wrap(
         "define-stylesheet",
-        |caller: StoreContextMut<'_, UiHostState>, (def,): (StylesheetDef,)| {
+        |caller: StoreContextMut<'_, UiHostState>, (mut def,): (StylesheetDef,)| {
             let data = caller.data();
+            def.id = data.scoped_id(def.id);
             data.platform
                 .lock()
                 .unwrap()
@@ -413,6 +483,7 @@ pub fn add_host_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
         |caller: StoreContextMut<'_, UiHostState>,
          (node, target, sheet, reach): (Resource<HostNode>, u32, u32, Reach)| {
             let data = caller.data();
+            let sheet = data.scoped_id(sheet);
             let ok = data
                 .platform
                 .lock()
@@ -430,6 +501,7 @@ pub fn add_host_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
         |caller: StoreContextMut<'_, UiHostState>,
          (node, target, sheet): (Resource<HostNode>, u32, u32)| {
             let data = caller.data();
+            let sheet = data.scoped_id(sheet);
             let ok = data
                 .platform
                 .lock()
@@ -567,5 +639,39 @@ pub fn add_host_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
         },
     )?;
 
+    Ok(())
+}
+
+/// Bind `zenafx:host/browser@0.1.0` on `linker`.
+///
+/// Granted exclusively to the browser chrome component; untrusted application
+/// components are never linked with this interface.
+pub fn add_browser_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
+    let mut browser = linker.instance("zenafx:host/browser@0.1.0")?;
+    browser.func_wrap(
+        "initial-location",
+        |caller: StoreContextMut<'_, UiHostState>, (): ()| {
+            let loc = caller
+                .data()
+                .browser
+                .as_ref()
+                .map(|b| b.initial_location())
+                .unwrap_or_default();
+            Ok((loc,))
+        },
+    )?;
+    browser.func_wrap(
+        "navigate",
+        |caller: StoreContextMut<'_, UiHostState>,
+         (viewport, location): (Resource<HostNode>, String)| {
+            let host = caller
+                .data()
+                .browser
+                .clone()
+                .ok_or_else(|| wasmtime::Error::msg("browser capability not granted"))?;
+            let res = host.navigate(viewport.rep(), &location);
+            Ok((res,))
+        },
+    )?;
     Ok(())
 }
