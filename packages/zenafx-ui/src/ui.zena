@@ -10,7 +10,7 @@
  *      and flattens everything in breadth-first order via `ui.compile(root)`.
  *
  *   2. Per-instance instantiation (`build()` runs once per widget mount):
- *      creates a `TemplateResult` via `compiled.instantiate()`, applies
+ *      creates a `TemplateInstance` via `compiled.instantiate()`, applies
  *      one-shot dynamic properties and listeners via `Element.patch(inst, i)`,
  *      registers reactive `$(...)` thunks via `inst.react(...)` and
  *      `inst.bindSlot(...)`, and attaches child widgets and projected children.
@@ -57,7 +57,7 @@ import {
   BindingValueTextStyle,
   BindingValueBox,
   BindingValueLayout,
-  Hole,
+  BindingUpdate,
   Cursor,
   createNode,
 } from 'zenafx:host/scene';
@@ -80,7 +80,7 @@ import {Stream} from 'zena:stream';
 import {Disposable, Hashable, Option, Some, some, none} from 'zena:core';
 import {
   Template,
-  WidgetBase,
+  ViewBase,
   Mountable,
   Listener,
   KeyListener,
@@ -98,7 +98,7 @@ import {
   Stylesheet,
   StyleProps,
   StyleInput,
-  FlagKey,
+  FlagAttribute,
   CondInput,
   auto,
   noPadding,
@@ -149,11 +149,11 @@ export {
   widthProp,
   heightProp,
   useProp,
-  useFact,
-  useFlagFact,
+  useAttr,
+  useFlagAttr,
   setDefault,
-  FlagKey,
-  NumberKey,
+  FlagAttribute,
+  NumberAttribute,
   NumberInput,
   Condition,
   CondInput,
@@ -172,8 +172,8 @@ export {
   scrollRangeX,
   scrollRangeY,
   slotIndex,
-  flagKey,
-  numberKey,
+  flagAttribute,
+  numberAttribute,
   toCondition,
   all,
   any,
@@ -214,14 +214,14 @@ async function pumpConditionWatcher(stream: Stream<boolean>, onChange: (holds: b
  * Base class for signal-driven `@ui` widgets.
  *
  * `build()` runs once when the widget is placed in a scene node and returns a
- * `TemplateResult`. All subsequent updates flow through `zena:signals`
+ * `TemplateInstance`. All subsequent updates flow through `zena:signals`
  * `Effect`s directly to the affected bindings without re-running `build()`.
  */
-export abstract class Widget extends WidgetBase {
+export abstract class View extends ViewBase {
   var #node: Node | null = null;
-  var #mounted: TemplateResult | null = null;
+  var #mounted: TemplateInstance | null = null;
 
-  abstract build(): TemplateResult;
+  abstract build(): TemplateInstance;
 
   placeIn(node: Node): void {
     this.dispose();
@@ -323,7 +323,7 @@ export interface DirectiveResult {
 }
 
 /** What a dynamic `$(...)` child expression may evaluate to. */
-export type Child = Widget | TemplateResult | Mountable | DirectiveResult | GrowableArray<Widget> | GrowableArray<TemplateResult> | GrowableArray<Mountable> | Array<Widget> | Array<TemplateResult> | Array<Mountable> | null;
+export type Child = View | TemplateInstance | Mountable | DirectiveResult | GrowableArray<View> | GrowableArray<TemplateInstance> | GrowableArray<Mountable> | Array<View> | Array<TemplateInstance> | Array<Mountable> | null;
 
 final class MountedNode {
   node: Node;
@@ -334,7 +334,7 @@ final class MountedNode {
 
 /**
  * Guest controller for one dynamic `$(...)` child slot on a mounted
- * `TemplateResult`.
+ * `TemplateInstance`.
  *
  * Owns the slot's reactive `Effect`, any active `Directive`, and any
  * guest-owned `Node` handles mounted into the slot.
@@ -473,7 +473,7 @@ export final class SlotPart {
 final class ParkedBranch {
   template: CompiledTemplate;
   node: Node;
-  mounted: TemplateResult;
+  mounted: TemplateInstance;
 
   new(this.template, this.node, this.mounted) {}
 }
@@ -482,7 +482,7 @@ final class CacheDirective implements Directive {
   var #branches = new GrowableArray<ParkedBranch>();
   var #active: ParkedBranch | null = null;
 
-  applyValue(value: TemplateResult | null, part: SlotPart): void {
+  applyValue(value: TemplateInstance | null, part: SlotPart): void {
     if (value == null) {
       let prev = this.#active;
       if (prev != null) {
@@ -543,9 +543,9 @@ final class CacheDirective implements Directive {
 }
 
 final class CacheResult implements DirectiveResult {
-  #value: TemplateResult | null;
+  #value: TemplateInstance | null;
 
-  new(value: TemplateResult | null) : #value = value {}
+  new(value: TemplateInstance | null) : #value = value {}
 
   matches(active: Directive): boolean {
     return active is CacheDirective;
@@ -565,7 +565,7 @@ final class CacheResult implements DirectiveResult {
  * identity so returning to a branch reattaches its host node and shaped text
  * runs with no rebuild and pauses its `Effect`s while parked.
  */
-export function cache(value: TemplateResult | null): DirectiveResult {
+export function cache(value: TemplateInstance | null): DirectiveResult {
   return new CacheResult(value);
 }
 
@@ -771,7 +771,7 @@ final class StaticScopeSheet {
 
 final class StaticTag {
   bfsNode: u32;
-  key: FlagKey;
+  key: FlagAttribute;
 
   new(this.bfsNode, this.key) {}
 }
@@ -904,8 +904,8 @@ export final class CompiledTemplate {
 
   new(this.template, this.preToBfsNode, this.preToBfsSlot, this.projectionSlot, this.nodeBindings, this.initialNodes, this.staticNodeStyles, this.staticScopeSheets, this.staticTags) {}
 
-  instantiate(): TemplateResult {
-    return new TemplateResult(this);
+  instantiate(): TemplateInstance {
+    return new TemplateInstance(this);
   }
 
   bfsNodeIndex(preIndex: i32): i32 {
@@ -934,12 +934,12 @@ export final class CompiledTemplate {
  * `node.render` call, then keeps live `Effect`s to patch individual bindings
  * and dynamic slots on subsequent `@signal` changes.
  */
-export final class TemplateResult implements Mountable {
+export final class TemplateInstance implements Mountable {
   compiled: CompiledTemplate;
   var #node: Node | null = null;
   var #mounting: boolean = true;
   var #batchDepth: i32 = 0;
-  var #pendingHoles = new GrowableArray<Hole>();
+  var #pendingHoles = new GrowableArray<BindingUpdate>();
   #lastSent = new HashMap<i32, BindingValue>();
   var #reactThunks = new GrowableArray<() => void>();
   #liveThunks = new GrowableArray<() => void>();
@@ -957,7 +957,7 @@ export final class TemplateResult implements Mountable {
   #dynamicDecls = new HashMap<i32, GrowableArray<Declaration>>();
   #dynamicScopeSheets = new HashMap<i32, Stylesheet | null>();
   #attachedDynamicScopeSheets = new HashMap<i32, u32>();
-  #dynamicTags = new HashMap<i32, Array<FlagKey>>();
+  #dynamicTags = new HashMap<i32, Array<FlagAttribute>>();
   #activeDynamicFlags = new HashMap<i32, GrowableArray<u32>>();
   #watchers = new GrowableArray<PendingWatcher>();
 
@@ -979,7 +979,7 @@ export final class TemplateResult implements Mountable {
       if (node != null) {
         node.render(this.compiled.template.reference(), this.#pendingHoles);
       }
-      this.#pendingHoles = new GrowableArray<Hole>();
+      this.#pendingHoles = new GrowableArray<BindingUpdate>();
     }
   }
 
@@ -1010,8 +1010,8 @@ export final class TemplateResult implements Mountable {
     }
   }
 
-  /** Set or update dynamic `FlagKey` tags on `bfsNode`, diffing against prior flags. */
-  setDynamicTags(bfsNode: i32, tags: Array<FlagKey>): void {
+  /** Set or update dynamic `FlagAttribute` tags on `bfsNode`, diffing against prior flags. */
+  setDynamicTags(bfsNode: i32, tags: Array<FlagAttribute>): void {
     this.#dynamicTags[bfsNode] = tags;
     let node = this.#node;
     if (!this.#mounting && node != null) {
@@ -1073,10 +1073,10 @@ export final class TemplateResult implements Mountable {
     }
   }
 
-  #syncDynamicTags(node: Node, bfsNode: i32, tags: Array<FlagKey>): void {
+  #syncDynamicTags(node: Node, bfsNode: i32, tags: Array<FlagAttribute>): void {
     let nextIds = new GrowableArray<u32>();
     for (let fk in tags) {
-      let fid = fk.factId();
+      let fid = fk.attrId();
       if (fid != 0 as u32) {
         nextIds.push(fid);
       }
@@ -1120,7 +1120,7 @@ export final class TemplateResult implements Mountable {
     this.#reactThunks.push(fn);
   }
 
-  /** Assign a static child (`Widget` or `TemplateResult`) to a pre-order slot. */
+  /** Assign a static child (`View` or `TemplateInstance`) to a pre-order slot. */
   setSlotChild(preSlotIndex: i32, child: Mountable): void {
     let bfsSlot = this.compiled.bfsSlotIndex(preSlotIndex);
     this.#staticSlots[bfsSlot] = child;
@@ -1133,7 +1133,7 @@ export final class TemplateResult implements Mountable {
   }
 
   /** Attach parent-supplied children to a child widget for `Slot {}` projection. */
-  project(widget: WidgetBase, children: Array<Mountable>): void {
+  project(widget: ViewBase, children: Array<Mountable>): void {
     widget.[projectChildren](GrowableArray.from(children));
   }
 
@@ -1171,12 +1171,12 @@ export final class TemplateResult implements Mountable {
       var i = 0;
       while (i < this.#pendingHoles.length) {
         if (this.#pendingHoles[i].binding == targetId) {
-          this.#pendingHoles[i] = new Hole(targetId, value);
+          this.#pendingHoles[i] = new BindingUpdate(targetId, value);
           return;
         }
         i += 1;
       }
-      this.#pendingHoles.push(new Hole(targetId, value));
+      this.#pendingHoles.push(new BindingUpdate(targetId, value));
       return;
     }
 
@@ -1184,7 +1184,7 @@ export final class TemplateResult implements Mountable {
     if (node != null) {
       node.render(
         this.compiled.template.reference(),
-        [new Hole(bindingIdx as u32, value)]
+        [new BindingUpdate(bindingIdx as u32, value)]
       );
     }
   }
@@ -1205,7 +1205,7 @@ export final class TemplateResult implements Mountable {
     this.#reactThunks = new GrowableArray<() => void>();
 
     node.render(this.compiled.template.reference(), this.#pendingHoles);
-    this.#pendingHoles = new GrowableArray<Hole>();
+    this.#pendingHoles = new GrowableArray<BindingUpdate>();
     this.#mounting = false;
 
     // Attach static style-engine stylesheets & tags from the compiled template.
@@ -1222,7 +1222,7 @@ export final class TemplateResult implements Mountable {
       }
     }
     for (let entry in this.compiled.staticTags) {
-      let fid = entry.key.factId();
+      let fid = entry.key.attrId();
       if (fid != 0 as u32) {
         setFlag(node, entry.bfsNode, fid, true);
       }
@@ -1359,17 +1359,17 @@ function flattenChild(child: Child): GrowableArray<Mountable> {
   if (child == null) {
     return out;
   }
-  if (child is Widget) {
+  if (child is View) {
     out.push(child);
-  } else if (child is TemplateResult) {
+  } else if (child is TemplateInstance) {
     out.push(child);
   } else if (child is Mountable) {
     out.push(child);
-  } else if (child is GrowableArray<Widget>) {
+  } else if (child is GrowableArray<View>) {
     for (let w in child) {
       out.push(w);
     }
-  } else if (child is GrowableArray<TemplateResult>) {
+  } else if (child is GrowableArray<TemplateInstance>) {
     for (let t in child) {
       out.push(t);
     }
@@ -1377,11 +1377,11 @@ function flattenChild(child: Child): GrowableArray<Mountable> {
     for (let m in child) {
       out.push(m);
     }
-  } else if (child is Array<Widget>) {
+  } else if (child is Array<View>) {
     for (let w in child) {
       out.push(w);
     }
-  } else if (child is Array<TemplateResult>) {
+  } else if (child is Array<TemplateInstance>) {
     for (let t in child) {
       out.push(t);
     }
@@ -1475,11 +1475,11 @@ export class HostElement {
 
   var _nodeStyleRule: Style | null = null;
   var _scopedSheet: Stylesheet | null = null;
-  var _staticTags: Array<FlagKey> = [];
+  var _staticTags: Array<FlagAttribute> = [];
   _children = new GrowableArray<HostElement>();
 
   /** Non-null when this object is a Phase 2 per-instance patcher. */
-  var _patchTarget: TemplateResult | null = null;
+  var _patchTarget: TemplateInstance | null = null;
   var _bfsNodeIndex: i32 = -1;
 
   /**
@@ -1498,7 +1498,7 @@ export class HostElement {
     }
   }
 
-  _initPatch(target: TemplateResult, preNodeIndex: i32): void {
+  _initPatch(target: TemplateInstance, preNodeIndex: i32): void {
     let bfsIdx = target.compiled.bfsNodeIndex(preNodeIndex);
     this._patchTarget = target;
     this._bfsNodeIndex = bfsIdx;
@@ -1676,7 +1676,7 @@ export class HostElement {
     }
   }
 
-  _syncDynamicInteractionProps(target: TemplateResult, s: StyleProps): void {
+  _syncDynamicInteractionProps(target: TemplateInstance, s: StyleProps): void {
     let decls = new GrowableArray<Declaration>();
     if (let {cursor} = s) {
       decls.push(
@@ -1731,8 +1731,8 @@ export class HostElement {
     }
   }
 
-  /** Set custom boolean `FlagKey` facts/tags on this node (static or reactive). */
-  tags: Array<FlagKey> {
+  /** Set custom boolean `FlagAttribute` facts/tags on this node (static or reactive). */
+  tags: Array<FlagAttribute> {
     get {
       return this._staticTags;
     }
@@ -1874,7 +1874,7 @@ export class HostElement {
 export final class Box extends HostElement {
   new() : super() {}
 
-  static patch(result: TemplateResult, nodeIndex: i32): Box {
+  static patch(result: TemplateInstance, nodeIndex: i32): Box {
     let b = new Box();
     b._initPatch(result, nodeIndex);
     return b;
@@ -1891,7 +1891,7 @@ export final class Flow extends HostElement {
     this._isFlow = true;
   }
 
-  static patch(result: TemplateResult, nodeIndex: i32): Flow {
+  static patch(result: TemplateInstance, nodeIndex: i32): Flow {
     let f = new Flow();
     f._initPatch(result, nodeIndex);
     return f;
@@ -1909,7 +1909,7 @@ export final class Text extends HostElement {
     this._textContent = content;
   }
 
-  static patch(result: TemplateResult, nodeIndex: i32): Text {
+  static patch(result: TemplateInstance, nodeIndex: i32): Text {
     let t = new Text();
     t._initPatch(result, nodeIndex);
     return t;
@@ -1956,7 +1956,7 @@ export final class Slot extends HostElement {
     return true;
   }
 
-  static patch(result: TemplateResult, nodeIndex: i32): Slot {
+  static patch(result: TemplateInstance, nodeIndex: i32): Slot {
     let s = new Slot();
     s._initPatch(result, nodeIndex);
     return s;
@@ -1984,8 +1984,8 @@ export final class UiTag {
     return root;
   }
 
-  /** Wrap a dynamic `$(...)` projected child in a single-slot `TemplateResult`. */
-  dynamicChild(fn: () => Child): TemplateResult {
+  /** Wrap a dynamic `$(...)` projected child in a single-slot `TemplateInstance`. */
+  dynamicChild(fn: () => Child): TemplateInstance {
     let tpl = dynamicChildTemplate();
     let inst = tpl.instantiate();
     inst.bindSlot(0, fn);

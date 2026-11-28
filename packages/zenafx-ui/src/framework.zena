@@ -1,0 +1,258 @@
+/**
+ * Core view, template, and event-stream primitives for ZenaFX components.
+ *
+ * A view occupies one scene node and mounts a `TemplateInstance` into it.
+ * Event handlers stay inside the guest component: the host returns a stream per
+ * registered listener, and a pump loop reads each stream and invokes the
+ * handler before dropping the reply resource.
+ */
+import {
+  Node,
+  NodeDef,
+  Binding,
+  TemplateDef,
+  TemplateRef,
+  TemplateRefKnown,
+  TemplateRefFresh,
+  root,
+  ready,
+} from 'zenafx:host/scene';
+import {
+  PointerKind,
+  PointerEvent,
+  Delivery,
+  KeyEvent,
+  KeyDelivery,
+  Scope,
+  Phase,
+} from 'zenafx:host/events';
+import {Stream} from 'zena:stream';
+import {Disposable} from 'zena:core';
+
+/**
+ * A view's interior, described once.
+ *
+ * Node 0 of `nodes` is the view's own box — what CSS would reach with `:host`
+ * — and the rest hang beneath it. `bindings` says which node and which property
+ * each binding index writes.
+ */
+export class Template {
+  #id: u32;
+  #nodes: Array<NodeDef>;
+  #bindings: Array<Binding>;
+  /** Whether the host has the definition yet. */
+  var #sent = false;
+
+  new(nodes: Array<NodeDef>, bindings: Array<Binding>) : #nodes = nodes, #bindings = bindings, #id = freshTemplateId() {}
+
+  /**
+   * How to name this template in a render: the definition the first time it is
+   * used, and the id every time after.
+   */
+  reference(): TemplateRef {
+    if (this.#sent) {
+      return new TemplateRefKnown(this.#id);
+    }
+    this.#sent = true;
+    return new TemplateRefFresh(
+      new TemplateDef(this.#id, this.#nodes, this.#bindings)
+    );
+  }
+}
+
+/** Template ids are the guest's, which lets a definition travel with the first render. */
+var lastTemplateId: u32 = 0;
+
+function freshTemplateId(): u32 {
+  lastTemplateId += 1;
+  return lastTemplateId;
+}
+
+/** What a handler says about the pointer event it was given. */
+export enum Answer {
+  /** It was not for this handler. Whoever is next on the path is offered it. */
+  Pass,
+  /** It is dealt with. Nobody further along the path is offered it. */
+  StopPropagation,
+  /**
+   * It is dealt with, and the pointer is captured: its moves, and the button
+   * coming up, go to the node this handler listens at wherever the pointer is
+   * by then.
+   */
+  Capture
+}
+
+/** What a view does with a pointer event. */
+export type Handler = (event: PointerEvent) => Answer;
+
+/**
+ * One pointer listener registered on a node of a template.
+ */
+export class Listener {
+  kind: PointerKind;
+  handler: Handler;
+  position: u32;
+  scope: Scope;
+  phase: Phase;
+
+  new(this.kind, this.handler, this.position = 0, this.scope = Scope.Subtree, this.phase = Phase.Bubble) {}
+}
+
+/**
+ * Something that can be mounted into a host scene node: a `View` or a
+ * `TemplateInstance`.
+ */
+export interface Mountable {
+  mount(node: Node, projected: GrowableArray<Mountable> | null): void;
+  unmount(): void;
+  pause(): void;
+  resume(): void;
+}
+
+/**
+ * Framework-internal symbol used to attach parent-supplied projected children
+ * to a child view without exposing them on the view's public surface.
+ */
+export symbol projectChildren;
+
+/**
+ * Base class for mountable views.
+ */
+export abstract class ViewBase implements Mountable {
+  /** Parent-supplied children projected into this view's `Slot {}`. */
+  var #projected: GrowableArray<Mountable> | null = null;
+
+  /** Framework-internal hook to attach parent-projected children. */
+  [projectChildren](children: GrowableArray<Mountable> | null): void {
+    this.#projected = children;
+  }
+
+  /** Internal helper for subclasses in the framework to read projected children. */
+  _projectedChildren(): GrowableArray<Mountable> | null {
+    return this.#projected;
+  }
+
+  abstract placeIn(node: Node): void;
+  abstract refresh(): void;
+  abstract dispose(): void;
+
+  mount(node: Node, projected: GrowableArray<Mountable> | null): void {
+    if (projected != null) {
+      this.#projected = projected;
+    }
+    this.placeIn(node);
+    this.refresh();
+  }
+
+  unmount(): void {
+    this.dispose();
+  }
+
+  pause(): void {}
+
+  resume(): void {}
+}
+
+/**
+ * What a handler says about the key it was given.
+ */
+export enum KeyAnswer {
+  /** It was not for this handler. Whoever is next on the path is offered it. */
+  Pass,
+  /** Nobody further along the path is offered it. The host still acts on it. */
+  StopPropagation,
+  /**
+   * The host does not act on it: `Tab` does not move the focus. Whoever is
+   * next on the path is still offered it.
+   */
+  PreventDefault,
+  /**
+   * The handler used the key. Nobody further along the path is offered it, and
+   * the host does not act on it.
+   */
+  Used
+}
+
+/** What a view does with a key. */
+export type KeyHandler = (event: KeyEvent) => KeyAnswer;
+
+/**
+ * One keyboard listener registered on a node of a template.
+ */
+export class KeyListener {
+  handler: KeyHandler;
+  position: u32;
+  phase: Phase;
+
+  new(this.handler, this.position = 0, this.phase = Phase.Bubble) {}
+}
+
+class Hearing {
+  handler: Handler;
+
+  new(this.handler) {}
+}
+
+class KeyHearing {
+  handler: KeyHandler;
+
+  new(this.handler) {}
+}
+
+async function pumpKeys(events: Stream<KeyDelivery>, hearing: KeyHearing): Future<void> {
+  for await (let delivery in events) {
+    let answer = hearing.handler(delivery.event);
+    if (answer == KeyAnswer.StopPropagation || answer == KeyAnswer.Used) {
+      delivery.reply.stopPropagation();
+    }
+    if (answer == KeyAnswer.PreventDefault || answer == KeyAnswer.Used) {
+      delivery.reply.preventDefault();
+    }
+    delivery.reply.[Disposable.dispose]();
+  }
+}
+
+async function pump(events: Stream<Delivery>, hearing: Hearing): Future<void> {
+  for await (let delivery in events) {
+    let answer = hearing.handler(delivery.event);
+    if (let Some {value} = delivery.reply) {
+      if (answer != Answer.Pass) {
+        value.stopPropagation();
+      }
+      if (answer == Answer.Capture) {
+        value.capture();
+      }
+      value.[Disposable.dispose]();
+    }
+  }
+}
+
+/** Start pumping a single pointer listener on `node`. */
+export function startPointerListener(node: Node, listener: Listener): void {
+  let hearing = new Hearing(listener.handler);
+  pump(
+    node.listenPointer(
+      listener.position,
+      listener.kind,
+      listener.scope,
+      listener.phase
+    ),
+    hearing
+  );
+}
+
+/** Start pumping a single keyboard listener on `node`. */
+export function startKeyListener(node: Node, listener: KeyListener): void {
+  let hearing = new KeyHearing(listener.handler);
+  pumpKeys(node.listenKeys(listener.position, listener.phase), hearing);
+}
+
+/**
+ * Mount `view` as the application's root and tell the host the tree is ready
+ * to draw.
+ */
+export function runApp(view: ViewBase): void {
+  view.placeIn(root());
+  view.refresh();
+  ready();
+}
