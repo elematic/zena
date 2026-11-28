@@ -36,7 +36,7 @@ pub mod style;
 
 pub use platform::{BindingUpdate, PlatformRuntime, TemplateDef, TemplateRef};
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -44,6 +44,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store};
 
@@ -53,7 +54,7 @@ use crate::ui::scene::Cursor;
 use crate::ui::surface::{Scene, Wake};
 use crate::ui::text::TextEngine;
 use crate::ui::types::{Color, Command, FrameEvent, Size};
-use link::{UiHostState, add_host_to_linker};
+use link::{BrowserHost, UiHostState, add_browser_to_linker, add_host_to_linker};
 use listeners::{Heard, Listeners, Offered};
 use zenafx_render::core::RenderCore;
 
@@ -84,10 +85,167 @@ pub fn engine(debug: bool) -> Result<Engine> {
     Engine::new(&config).map_err(|e| anyhow!("could not create the wasmtime engine: {e}"))
 }
 
-/// The component a window shows, and the tree it installed.
+/// Shared host state across all components (chrome + app) running over one
+/// [`PlatformRuntime`].
+#[derive(Clone)]
+struct SharedHost {
+    platform: Arc<Mutex<PlatformRuntime>>,
+    core: Arc<Mutex<RenderCore>>,
+    text: Arc<Mutex<TextEngine>>,
+    writes: Arc<AtomicU32>,
+    entries: Arc<AtomicU32>,
+    wake: Arc<Mutex<Option<Wake>>>,
+    listeners: Listeners,
+    watchers: style::Watchers,
+    next_instance_id: Arc<AtomicU32>,
+}
+
+impl SharedHost {
+    fn new(platform: PlatformRuntime) -> Self {
+        let core = platform.core().clone();
+        let text = platform.text().clone();
+        Self {
+            platform: Arc::new(Mutex::new(platform)),
+            core,
+            text,
+            writes: Arc::new(AtomicU32::new(0)),
+            entries: Arc::new(AtomicU32::new(0)),
+            wake: Arc::new(Mutex::new(None)),
+            listeners: Listeners::default(),
+            watchers: style::Watchers::default(),
+            next_instance_id: Arc::new(AtomicU32::new(1)),
+        }
+    }
+
+    fn state_for(
+        &self,
+        root_node: u32,
+        browser: Option<Arc<dyn BrowserHost>>,
+    ) -> UiHostState {
+        let instance_id = self.next_instance_id.fetch_add(1, Ordering::Relaxed);
+        UiHostState::from_shared(
+            self.text.clone(),
+            self.platform.clone(),
+            instance_id,
+            root_node,
+            browser,
+            self.writes.clone(),
+            self.entries.clone(),
+            self.wake.clone(),
+            self.listeners.clone(),
+            self.watchers.clone(),
+        )
+    }
+}
+
+/// Live worker thread running one ZenaFX component instance.
 ///
-/// Holds no store for the app component: the worker thread owns it for the
-/// component's lifetime. The Zena platform component runs synchronously over
+/// Dropping `stop` asks the worker's `run_concurrent` loop to exit and drop its
+/// `Store` (closing its listener streams and freeing detached host nodes).
+struct ComponentHandle {
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ComponentHandle {
+    fn signal_stop(&mut self) {
+        self.stop.take();
+    }
+}
+
+impl Drop for ComponentHandle {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(handle) = self.thread.take() {
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+/// Host implementation of `zenafx:host/browser@0.1.0` for the browser chrome
+/// component.
+struct BrowserController {
+    engine: Engine,
+    shared: SharedHost,
+    initial_location: String,
+    base_dir: Mutex<Option<PathBuf>>,
+    active_app: Arc<Mutex<Option<ComponentHandle>>>,
+}
+
+impl BrowserController {
+    fn resolve_path(&self, raw: &str) -> Result<PathBuf, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Enter a path to a .wasm component.".to_owned());
+        }
+        let path = Path::new(trimmed);
+        if path.is_file() {
+            return Ok(path.to_path_buf());
+        }
+        if !path.is_absolute() {
+            if let Some(ref base) = *self.base_dir.lock().unwrap() {
+                let candidate = base.join(path);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+        Err(format!("Component not found: {trimmed}"))
+    }
+}
+
+impl BrowserHost for BrowserController {
+    fn initial_location(&self) -> String {
+        self.initial_location.clone()
+    }
+
+    fn navigate(&self, viewport: u32, location: &str) -> std::result::Result<String, String> {
+        let resolved = self.resolve_path(location)?;
+        let display = resolved.display().to_string();
+        let component = Component::from_file(&self.engine, &resolved)
+            .map_err(|e| format!("Could not load {display}: {e}"))?;
+        let state = self.shared.state_for(viewport, None);
+        let handle = spawn_component(&self.engine, component, display.clone(), state, false)
+            .map_err(|e| format!("{e}"))?;
+
+        let prev = self.active_app.lock().unwrap().replace(handle);
+        drop(prev);
+
+        if let Some(parent) = resolved.parent() {
+            *self.base_dir.lock().unwrap() = Some(parent.to_path_buf());
+        }
+        Ok(display)
+    }
+}
+
+/// Load the default browser chrome component: `ZENAFX_CHROME_WASM` if set,
+/// otherwise the bundled bytes (with `--features bundled`), otherwise
+/// `packages/zenafx/out/chrome.wasm` in the repository.
+fn load_default_chrome(engine: &Engine) -> Result<(Component, String)> {
+    if let Ok(path) = std::env::var("ZENAFX_CHROME_WASM") {
+        let p = Path::new(&path);
+        let component = Component::from_file(engine, p)
+            .map_err(|e| anyhow!("could not load chrome component from {path}: {e:?}"))?;
+        return Ok((component, path));
+    }
+    if let Some(bytes) = platform::bundled_chrome() {
+        let component = Component::from_binary(engine, bytes)
+            .map_err(|e| anyhow!("could not compile bundled chrome component: {e:?}"))?;
+        return Ok((component, "<bundled chrome.wasm>".to_owned()));
+    }
+    let repo_wasm = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("out/chrome.wasm");
+    let display = repo_wasm.display().to_string();
+    let component = Component::from_file(engine, &repo_wasm)
+        .map_err(|e| anyhow!("could not load chrome component from {display}: {e:?}"))?;
+    Ok((component, display))
+}
+
+/// The component(s) a window shows, and the tree they installed.
+///
+/// Holds no store for any component: each component's worker thread owns its
+/// store for its lifetime. The Zena platform component runs synchronously over
 /// [`RenderCore`] behind `platform`.
 pub struct GuestScene {
     /// The Zena platform component sitting above [`RenderCore`].
@@ -98,13 +256,10 @@ pub struct GuestScene {
     writes: Arc<AtomicU32>,
     entries: Arc<AtomicU32>,
     background: Color,
-    /// Where the window thread hands the worker what an input leads to. The
-    /// worker writes each event to its listener's stream and waits for the
-    /// answer, which this thread must not do. Dropping it asks the worker to
-    /// stop, and the component's task is dropped with the store on the way
-    /// out.
-    deliveries: UnboundedSender<Input>,
-    /// Inputs handed to the worker that have not been through all of their
+    /// Where the window thread hands the input dispatcher what an input leads
+    /// to. Dropping it asks the dispatcher thread to stop.
+    deliveries: Option<UnboundedSender<Input>>,
+    /// Inputs handed to the dispatcher that have not been through all of their
     /// listeners yet.
     undelivered: Arc<AtomicU32>,
     /// The host's end of each listener's stream, for counting what was
@@ -112,12 +267,41 @@ pub struct GuestScene {
     listeners: Listeners,
     /// Active condition and property watcher streams (`zenafx:host/style`).
     watchers: style::Watchers,
-    /// Shared with the host functions, which call it when the component
-    /// writes the tree.
+    /// Shared with the host functions, which call it when a component writes
+    /// the tree.
     wake: Arc<Mutex<Option<Wake>>>,
     /// Where copied text goes and pasted text comes from. Only this thread
     /// uses it, and no component is handed it.
     clipboard: Box<dyn Clipboard>,
+    /// Root component worker (either the standalone app or the browser chrome).
+    root_component: Option<ComponentHandle>,
+    /// Active application component mounted inside the browser chrome, if any.
+    active_app: Arc<Mutex<Option<ComponentHandle>>>,
+    /// Dedicated input-delivery dispatcher thread.
+    dispatcher: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for GuestScene {
+    fn drop(&mut self) {
+        // Signal all component workers to exit first so any pending listener
+        // reply is dropped and cannot block the input dispatcher.
+        if let Some(ref mut root) = self.root_component {
+            root.signal_stop();
+        }
+        if let Ok(mut app) = self.active_app.lock() {
+            if let Some(ref mut handle) = *app {
+                handle.signal_stop();
+            }
+        }
+        self.deliveries.take();
+        self.root_component.take();
+        if let Ok(mut app) = self.active_app.lock() {
+            app.take();
+        }
+        if let Some(dispatcher) = self.dispatcher.take() {
+            let _ = dispatcher.join();
+        }
+    }
 }
 
 impl GuestScene {
@@ -140,83 +324,110 @@ impl GuestScene {
         Self::load_with_runtime(engine, app_path, platform)
     }
 
+    /// Launch the default browser chrome component above the default platform
+    /// component, optionally loading `initial_app` into its viewport.
+    pub fn load_browser_default(engine: &Engine, initial_app: Option<&Path>) -> Result<Self> {
+        let platform = PlatformRuntime::load_default(engine)?;
+        let (chrome, display) = load_default_chrome(engine)?;
+        Self::load_browser_runtime(engine, chrome, display, initial_app, platform)
+    }
+
+    /// Launch an explicit browser chrome component above either an explicit or
+    /// default platform component, optionally loading `initial_app` into its
+    /// viewport.
+    pub fn load_browser(
+        engine: &Engine,
+        chrome_path: &Path,
+        initial_app: Option<&Path>,
+        platform_path: Option<&Path>,
+    ) -> Result<Self> {
+        let platform = match platform_path {
+            Some(p) => PlatformRuntime::load(engine, p)?,
+            None => PlatformRuntime::load_default(engine)?,
+        };
+        let display = chrome_path.display().to_string();
+        let chrome = Component::from_file(engine, chrome_path)
+            .map_err(|e| anyhow!("could not load chrome component from {display}: {e:?}"))?;
+        Self::load_browser_runtime(engine, chrome, display, initial_app, platform)
+    }
+
     fn load_with_runtime(
         engine: &Engine,
         path: &Path,
-        platform: PlatformRuntime,
+        mut platform: PlatformRuntime,
     ) -> Result<Self> {
-        let core = platform.core().clone();
-        let state = UiHostState::new(platform);
-        let (platform, text, writes, entries, ready, wake, listeners, watchers) = (
-            state.platform.clone(),
-            state.text.clone(),
-            state.writes.clone(),
-            state.guest_entries.clone(),
-            state.ready.clone(),
-            state.wake.clone(),
-            state.listeners.clone(),
-            state.watchers.clone(),
-        );
-        let undelivered = Arc::new(AtomicU32::new(0));
-
-        let component = Component::from_file(engine, path)
-            .map_err(|e| anyhow!("could not load a component from {}: {e:?}", path.display()))?;
-
-        // `failed` carries a trap back to this thread. Dropping the sending
-        // end of `deliveries` is how dropping the scene ends the worker.
-        let (failed_tx, failed_rx) = mpsc::channel::<anyhow::Error>();
-        let (deliveries_tx, deliveries_rx) = unbounded_channel::<Input>();
-
-        let engine = engine.clone();
+        let root_node = platform.root()?;
+        let shared = SharedHost::new(platform);
+        let state = shared.state_for(root_node, None);
         let display = path.display().to_string();
-        let worker = Worker {
-            display: path.display().to_string(),
-            deliveries: deliveries_rx,
-            undelivered: undelivered.clone(),
-        };
-        std::thread::Builder::new()
-            .name("zenafx-component".into())
-            .spawn(move || {
-                if let Err(e) = run_component(&engine, component, state, worker) {
-                    // Nobody is listening once `load` has returned, so a trap
-                    // after that is said here or nowhere.
-                    log::error!("{display} stopped: {e:?}");
-                    let _ = failed_tx.send(e);
-                }
-            })
-            .map_err(|e| anyhow!("could not start the component thread: {e}"))?;
+        let component = Component::from_file(engine, path)
+            .map_err(|e| anyhow!("could not load a component from {display}: {e:?}"))?;
 
-        let deadline = std::time::Instant::now() + INSTALL_TIMEOUT;
-        loop {
-            if let Ok(e) = failed_rx.try_recv() {
-                return Err(e);
-            }
-            if ready.load(Ordering::Relaxed) {
-                break;
-            }
-            if std::time::Instant::now() > deadline {
-                return Err(anyhow!(
-                    "{} did not call `ready` within {INSTALL_TIMEOUT:?}, so the \
-                     host never learned its tree was complete",
-                    path.display()
-                ));
-            }
-            std::thread::sleep(INSTALL_POLL);
-        }
+        let root_component = spawn_component(engine, component, display, state, false)?;
+        let active_app = Arc::new(Mutex::new(None));
+        Self::finish(shared, root_component, active_app)
+    }
+
+    fn load_browser_runtime(
+        engine: &Engine,
+        chrome: Component,
+        chrome_display: String,
+        initial_app: Option<&Path>,
+        mut platform: PlatformRuntime,
+    ) -> Result<Self> {
+        let root_node = platform.root()?;
+        let shared = SharedHost::new(platform);
+        let active_app = Arc::new(Mutex::new(None));
+        let initial_location = initial_app
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let base_dir = initial_app
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .or_else(|| std::env::current_dir().ok());
+        let controller: Arc<dyn BrowserHost> = Arc::new(BrowserController {
+            engine: engine.clone(),
+            shared: shared.clone(),
+            initial_location,
+            base_dir: Mutex::new(base_dir),
+            active_app: active_app.clone(),
+        });
+        let chrome_state = shared.state_for(root_node, Some(controller));
+        let root_component =
+            spawn_component(engine, chrome, chrome_display, chrome_state, true)?;
+        Self::finish(shared, root_component, active_app)
+    }
+
+    fn finish(
+        shared: SharedHost,
+        root_component: ComponentHandle,
+        active_app: Arc<Mutex<Option<ComponentHandle>>>,
+    ) -> Result<Self> {
+        let undelivered = Arc::new(AtomicU32::new(0));
+        let (deliveries_tx, deliveries_rx) = unbounded_channel::<Input>();
+        let dispatcher = spawn_input_dispatcher(
+            shared.listeners.clone(),
+            shared.platform.clone(),
+            shared.wake.clone(),
+            deliveries_rx,
+            undelivered.clone(),
+        )?;
 
         Ok(Self {
-            platform,
-            core,
-            text,
-            writes,
-            entries,
+            platform: shared.platform,
+            core: shared.core,
+            text: shared.text,
+            writes: shared.writes,
+            entries: shared.entries,
             background: Color::rgb(1.0, 1.0, 1.0),
-            deliveries: deliveries_tx,
+            deliveries: Some(deliveries_tx),
             undelivered,
-            listeners,
-            watchers,
-            wake,
+            listeners: shared.listeners,
+            watchers: shared.watchers,
+            wake: shared.wake,
             clipboard: Box::new(Memory::default()),
+            root_component: Some(root_component),
+            active_app,
+            dispatcher: Some(dispatcher),
         })
     }
 
@@ -245,7 +456,7 @@ impl GuestScene {
         self.clipboard.as_mut()
     }
 
-    /// Every call into the component since this scene was created. `main` is
+    /// Every call into components since this scene was created. `main` is
     /// the only function the host calls, so a retained tree leaves this at
     /// one however often the window is resized. Re-entering the call's task
     /// through its callback, which is how a timer or an event on a
@@ -261,13 +472,13 @@ impl GuestScene {
         self.listeners.offered()
     }
 
-    /// How many times the component has written the tree, with a `render`,
+    /// How many times components have written the tree, with a `render`,
     /// `content`, or `set-slot`.
     pub fn writes(&self) -> u32 {
         self.writes.load(Ordering::Relaxed)
     }
 
-    /// How many inputs have been handed to the component's thread and not
+    /// How many inputs have been handed to the dispatcher thread and not
     /// yet been through all of their listeners.
     ///
     /// An input is delivered some time after [`Scene::pointer`] returns,
@@ -277,59 +488,136 @@ impl GuestScene {
         self.undelivered.load(Ordering::Relaxed)
     }
 
-    /// Give the component's thread the calls an input or a frame led to.
+    /// Give the dispatcher thread the calls an input or a frame led to.
     fn hand_over(&self, deliveries: Vec<Delivery>) {
         if !deliveries.is_empty() {
             self.send(Input::Pointer(deliveries));
         }
     }
 
-    /// Give the component's thread something to deliver.
+    /// Give the dispatcher thread something to deliver.
     fn send(&self, input: Input) {
         self.undelivered.fetch_add(1, Ordering::Relaxed);
-        if self.deliveries.send(input).is_err() {
-            // The component's thread has ended, which it reported when it
-            // did. Nothing will be delivered again.
+        let sent = self
+            .deliveries
+            .as_ref()
+            .is_some_and(|tx| tx.send(input).is_ok());
+        if !sent {
             self.undelivered.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
 
-/// What the component's thread is given besides the component.
-struct Worker {
-    /// What to call the component in a message.
+/// Spawn a worker thread for one component instance and wait until it calls
+/// `ready()` (or fails).
+fn spawn_component(
+    engine: &Engine,
+    component: Component,
     display: String,
-    deliveries: UnboundedReceiver<Input>,
-    undelivered: Arc<AtomicU32>,
+    state: UiHostState,
+    grant_browser: bool,
+) -> Result<ComponentHandle> {
+    let ready = state.ready.clone();
+    let (failed_tx, failed_rx) = mpsc::channel::<anyhow::Error>();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    let engine = engine.clone();
+    let thread_display = display.clone();
+    let thread_name = if grant_browser {
+        "zenafx-chrome"
+    } else {
+        "zenafx-component"
+    };
+    let thread = std::thread::Builder::new()
+        .name(thread_name.into())
+        .spawn(move || {
+            if let Err(e) = run_component(
+                &engine,
+                component,
+                state,
+                &thread_display,
+                grant_browser,
+                stop_rx,
+            ) {
+                log::error!("{thread_display} stopped: {e:?}");
+                let _ = failed_tx.send(e);
+            }
+        })
+        .map_err(|e| anyhow!("could not start the component thread: {e}"))?;
+
+    let mut handle = ComponentHandle {
+        stop: Some(stop_tx),
+        thread: Some(thread),
+    };
+
+    let deadline = std::time::Instant::now() + INSTALL_TIMEOUT;
+    loop {
+        if let Ok(e) = failed_rx.try_recv() {
+            return Err(e);
+        }
+        if ready.load(Ordering::Relaxed) {
+            return Ok(handle);
+        }
+        if std::time::Instant::now() > deadline {
+            handle.signal_stop();
+            return Err(anyhow!(
+                "{display} did not call `ready` within {INSTALL_TIMEOUT:?}, so the \
+                 host never learned its tree was complete"
+            ));
+        }
+        std::thread::sleep(INSTALL_POLL);
+    }
 }
 
-/// Instantiate and run the component.
-///
-/// One `run_concurrent` for the component's whole life: it calls `main` and
-/// then stays, writing each pointer input's events to the streams of the
-/// listeners it reaches. Staying is also what keeps wasmtime delivering
-/// callback re-entries to the work `main` started, a read of a listener's
-/// stream among it. The call to `main` resolves only when its task finishes,
-/// which for a component with a timer armed or a stream being read is never.
+/// Spawn the dedicated thread that offers pointer and keyboard inputs to
+/// listener streams one at a time across all running components.
+fn spawn_input_dispatcher(
+    listeners: Listeners,
+    platform: Arc<Mutex<PlatformRuntime>>,
+    wake: Arc<Mutex<Option<Wake>>>,
+    mut deliveries: UnboundedReceiver<Input>,
+    undelivered: Arc<AtomicU32>,
+) -> Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("zenafx-input".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("could not create input dispatcher runtime");
+            rt.block_on(async move {
+                while let Some(input) = deliveries.recv().await {
+                    match input {
+                        Input::Pointer(input) => {
+                            deliver(&listeners, &platform, &wake, &input).await;
+                        }
+                        Input::Key(key) => {
+                            deliver_key(&listeners, &platform, &wake, key).await;
+                        }
+                    }
+                    undelivered.fetch_sub(1, Ordering::Relaxed);
+                }
+            });
+        })
+        .map_err(|e| anyhow!("could not start the input dispatcher thread: {e}"))
+}
+
+/// Instantiate and run one component until `stop` resolves or `main` traps.
 fn run_component(
     engine: &Engine,
     component: Component,
     state: UiHostState,
-    worker: Worker,
+    display: &str,
+    grant_browser: bool,
+    stop: oneshot::Receiver<()>,
 ) -> Result<()> {
-    let Worker {
-        display,
-        mut deliveries,
-        undelivered,
-    } = worker;
-    let display = display.as_str();
-
     let mut linker: Linker<UiHostState> = Linker::new(engine);
     add_host_to_linker(&mut linker)?;
+    if grant_browser {
+        add_browser_to_linker(&mut linker)?;
+    }
 
     let entries = state.guest_entries.clone();
-    let listeners = state.listeners.clone();
-    let (platform, wake) = (state.platform.clone(), state.wake.clone());
     let mut store = Store::new(engine, state);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -337,9 +625,6 @@ fn run_component(
         .map_err(|e| anyhow!("could not create a tokio runtime: {e}"))?;
 
     rt.block_on(async {
-        // Instantiation is where a missing or mistyped host import surfaces:
-        // the linker typechecks what it defined against what the component
-        // asked for.
         let instance = linker
             .instantiate_async(&mut store, &component)
             .await
@@ -357,10 +642,6 @@ fn run_component(
 
         let trap = store
             .run_concurrent(async |accessor| {
-                // Resolves only if `main` traps. A `main` that finishes has
-                // left nothing outstanding, so there is nothing more for this
-                // thread to drive, and it stays only until the scene is
-                // dropped.
                 let entry = async {
                     entries.fetch_add(1, Ordering::Relaxed);
                     match main.call_concurrent(accessor, ()).await {
@@ -368,25 +649,9 @@ fn run_component(
                         Ok(()) => std::future::pending().await,
                     }
                 };
-                // Resolves when the scene is dropped. One input at a time, in
-                // the order they arrived: a listener sees the tree as the
-                // listeners before it left it.
-                let inputs = async {
-                    while let Some(input) = deliveries.recv().await {
-                        match input {
-                            Input::Pointer(input) => {
-                                deliver(&listeners, &platform, &wake, &input).await
-                            }
-                            Input::Key(key) => {
-                                deliver_key(&listeners, &platform, &wake, key).await
-                            }
-                        }
-                        undelivered.fetch_sub(1, Ordering::Relaxed);
-                    }
-                };
                 tokio::select! {
                     trapped = entry => Some(trapped),
-                    () = inputs => None,
+                    _ = stop => None,
                 }
             })
             .await

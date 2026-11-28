@@ -57,6 +57,11 @@ mod platform_bundle {
     include!(concat!(env!("OUT_DIR"), "/platform_bundle.rs"));
 }
 
+/// Embedded `chrome.wasm` bytes when built with `--features bundled`.
+pub(crate) fn bundled_chrome() -> Option<&'static [u8]> {
+    platform_bundle::BUNDLED_CHROME
+}
+
 const RUNTIME_IFACE: &str = "zenafx:platform/runtime@0.1.0";
 
 /// Host state bound to `zenafx:core/render@0.1.0` inside the platform

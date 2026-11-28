@@ -43,9 +43,24 @@ struct Cli {
     )]
     ui: Option<String>,
 
-    /// Load a ZenaFX application component and open a window on it.
-    #[arg(long, value_name = "FILE")]
+    /// Load a ZenaFX application component and open a window on it (framed by
+    /// the browser chrome unless `--no-chrome` is passed). With no file, opens
+    /// the browser chrome with an empty location field.
+    #[arg(
+        long,
+        value_name = "FILE",
+        num_args = 0..=1,
+        default_missing_value = ""
+    )]
     app: Option<String>,
+
+    /// Run `--app` directly without the browser chrome toolbar.
+    #[arg(long)]
+    no_chrome: bool,
+
+    /// Override the bundled browser chrome component (.wasm) used with `--app`.
+    #[arg(long, value_name = "FILE")]
+    chrome: Option<String>,
 
     /// Override the bundled ZenaFX platform component (.wasm) used with --app.
     #[arg(long, value_name = "FILE")]
@@ -196,20 +211,62 @@ fn main() -> Result<()> {
     }
 
     if let Some(app) = cli.app {
-        let path = Path::new(&app);
-        if !path.exists() {
-            anyhow::bail!("File not found: {app}");
-        }
-        let engine = zenafx::loader::engine(cli.debug)?;
-        let mut scene = match cli.platform {
+        let app_path = if app.is_empty() {
+            None
+        } else {
+            let p = Path::new(&app);
+            if !p.exists() {
+                anyhow::bail!("File not found: {app}");
+            }
+            Some(p)
+        };
+        let plat_path = match cli.platform {
             Some(ref plat) => {
-                let plat_path = Path::new(plat);
-                if !plat_path.exists() {
+                let p = Path::new(plat);
+                if !p.exists() {
                     anyhow::bail!("Platform component not found: {plat}");
                 }
-                zenafx::loader::GuestScene::load_with_platform(&engine, path, plat_path)?
+                Some(p)
             }
-            None => zenafx::loader::GuestScene::load(&engine, path)?,
+            None => None,
+        };
+        let engine = zenafx::loader::engine(cli.debug)?;
+        let mut scene = if cli.no_chrome {
+            let Some(path) = app_path else {
+                anyhow::bail!("--no-chrome requires a .wasm file passed to --app");
+            };
+            match plat_path {
+                Some(plat) => zenafx::loader::GuestScene::load_with_platform(&engine, path, plat)?,
+                None => zenafx::loader::GuestScene::load(&engine, path)?,
+            }
+        } else {
+            match cli.chrome {
+                Some(ref chrome) => {
+                    let chrome_path = Path::new(chrome);
+                    if !chrome_path.exists() {
+                        anyhow::bail!("Chrome component not found: {chrome}");
+                    }
+                    zenafx::loader::GuestScene::load_browser(
+                        &engine,
+                        chrome_path,
+                        app_path,
+                        plat_path,
+                    )?
+                }
+                None => match plat_path {
+                    Some(plat) => {
+                        let default_chrome = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                            .join("out/chrome.wasm");
+                        zenafx::loader::GuestScene::load_browser(
+                            &engine,
+                            &default_chrome,
+                            app_path,
+                            Some(plat),
+                        )?
+                    }
+                    None => zenafx::loader::GuestScene::load_browser_default(&engine, app_path)?,
+                },
+            }
         };
         // A window copies to and pastes from the platform's clipboard. Where
         // there is none to reach, the scene keeps the one it started with,
