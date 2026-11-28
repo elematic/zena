@@ -1,8 +1,9 @@
 //! Two text fields, typed into and pointed at with no window.
 //!
-//! `examples/zenafx/input/` is two text fields written in Zena. The text and
-//! what each key does to it are the component's, and have their own tests in
-//! `input/editing_test.zena`. The selection is the host's: the pointer moves
+//! `examples/zenafx/input/` is two text fields written in Zena using `TextInput`
+//! from `zenafx-ui`. The text and what each key does to it live in
+//! `packages/zenafx-ui/src/editing.zena` (tested in `packages/zenafx-ui/test/editing_test.zena`).
+//! The selection is the host's: the pointer moves
 //! it with no call to the component, the host draws the caret and the
 //! highlight, and it scrolls a field to keep its caret in sight. `ui::scene`
 //! and `ui::text` have unit tests for each of those.
@@ -24,8 +25,8 @@ use zenafx::ui::types::{Color, Command, FrameEvent, Glyphs, Quad, Rect};
 const WIDTH: u32 = 800;
 const HEIGHT: u32 = 600;
 
-/// From `input/text-input.zena`: the colour of the edge of the field with the
-/// focus, and how far inside a field its text starts.
+/// From `packages/zenafx-ui/src/views.zena`: the colour of the edge of the field
+/// with the focus, and how far inside a field its text starts.
 const RING: Color = Color {
     r: 0.20,
     g: 0.38,

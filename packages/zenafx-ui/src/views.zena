@@ -1,0 +1,399 @@
+/**
+ * Reusable ZenaFX UI views (`Toolbar`, `Button`, `TextInput`) and their
+ * inheriting theme properties.
+ *
+ * Every view carries sensible defaults via `setDefault(...)`, so it renders
+ * cleanly without theme setup, while any ancestor can override the theme
+ * custom properties (`toolbarBg`, `controlBg`, `controlFocusBorder`, etc.)
+ * across its subtree.
+ */
+import {KeyEvent} from 'zenafx:host/events';
+import {Some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {Editing, oneLine} from './editing.zena';
+import {
+  ui,
+  View,
+  Box,
+  Text,
+  Slot,
+  TemplateInstance,
+  KeyAnswer,
+  Style,
+  When,
+  colorProperty,
+  numberProperty,
+  backgroundProp,
+  borderColorProp,
+  textColorProp,
+  cornerRadiusProp,
+  useProp,
+  setDefault,
+  flagAttribute,
+  hovered,
+  pressed,
+  focused,
+  Axis,
+  Justify,
+  Align,
+  Overflow,
+  Cursor,
+  rgb,
+  px,
+  full,
+} from './ui.zena';
+
+// ---------------------------------------------------------------------------
+// Inheriting theme properties
+// ---------------------------------------------------------------------------
+
+export let toolbarBg = colorProperty('zenafx-toolbar-bg', true);
+export let toolbarBorder = colorProperty('zenafx-toolbar-border', true);
+export let controlBg = colorProperty('zenafx-control-bg', true);
+export let controlHoverBg = colorProperty('zenafx-control-hover-bg', true);
+export let controlPressBg = colorProperty('zenafx-control-press-bg', true);
+export let controlBorder = colorProperty('zenafx-control-border', true);
+export let controlHoverBorder = colorProperty(
+  'zenafx-control-hover-border',
+  true
+);
+export let controlFocusBorder = colorProperty(
+  'zenafx-control-focus-border',
+  true
+);
+export let controlText = colorProperty('zenafx-control-text', true);
+export let controlMutedText = colorProperty('zenafx-control-muted-text', true);
+export let controlDisabledText = colorProperty(
+  'zenafx-control-disabled-text',
+  true
+);
+export let controlRadius = numberProperty('zenafx-control-radius', true);
+export let inputBg = colorProperty('zenafx-input-bg', true);
+
+/** Custom flag attribute set on disabled controls (`Button`, etc.). */
+export let disabledAttr = flagAttribute('disabled');
+
+let growAttr = flagAttribute('zenafx-ui-grow');
+
+// Default palette.
+let defaultInk = rgb(0.10, 0.11, 0.13);
+let defaultFaint = rgb(0.56, 0.59, 0.65);
+let defaultDisabled = rgb(0.62, 0.65, 0.71);
+let defaultPaper = rgb(1.0, 1.0, 1.0);
+let defaultToolbarBg = rgb(0.95, 0.96, 0.97);
+let defaultToolbarBorder = rgb(0.84, 0.86, 0.90);
+let defaultControlBg = rgb(0.98, 0.98, 0.99);
+let defaultControlHoverBg = rgb(0.92, 0.94, 0.97);
+let defaultControlPressBg = rgb(0.86, 0.89, 0.94);
+let defaultEdge = rgb(0.78, 0.81, 0.87);
+let defaultHoveredEdge = rgb(0.58, 0.62, 0.70);
+let defaultRing = rgb(0.20, 0.38, 0.86);
+
+// ---------------------------------------------------------------------------
+// Toolbar
+// ---------------------------------------------------------------------------
+
+let toolbarOuterStyle = Style {
+  width: full,
+  shrink: 0.0,
+  align: Align.Stretch,
+
+  setDefault(toolbarBg, defaultToolbarBg)
+  useProp(backgroundProp, toolbarBg)
+};
+
+let toolbarRowStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 8.0,
+  width: full,
+  padding: { x: 10.0, y: 8.0 }
+};
+
+let toolbarHairlineStyle = Style {
+  width: full,
+  height: px(1.0),
+  shrink: 0.0,
+
+  setDefault(toolbarBorder, defaultToolbarBorder)
+  useProp(backgroundProp, toolbarBorder)
+};
+
+/**
+ * A horizontal bar for controls such as navigation buttons and a location
+ * field. Projects its children into a centered row above a 1px bottom hairline.
+ */
+export class Toolbar extends View {
+  build(): TemplateInstance {
+    return @ui Box {
+      style: toolbarOuterStyle,
+
+      Box {
+        style: toolbarRowStyle,
+
+        Slot {}
+      }
+      Box { style: toolbarHairlineStyle }
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Button
+// ---------------------------------------------------------------------------
+
+let buttonStyle = Style {
+  borderWidth: 1.0,
+  justify: Justify.Center,
+  align: Align.Center,
+  shrink: 0.0,
+  padding: { x: 12.0, y: 7.0 },
+  cursor: Cursor.Pointer,
+  unselectable: true,
+
+  setDefault(controlBg, defaultControlBg)
+  setDefault(controlHoverBg, defaultControlHoverBg)
+  setDefault(controlPressBg, defaultControlPressBg)
+  setDefault(controlBorder, defaultEdge)
+  setDefault(controlHoverBorder, defaultHoveredEdge)
+  setDefault(controlFocusBorder, defaultRing)
+  setDefault(controlText, defaultInk)
+  setDefault(controlDisabledText, defaultDisabled)
+  setDefault(controlRadius, 6.0)
+  useProp(backgroundProp, controlBg)
+  useProp(borderColorProp, controlBorder)
+  useProp(textColorProp, controlText)
+  useProp(cornerRadiusProp, controlRadius)
+  When(hovered) {
+    useProp(backgroundProp, controlHoverBg)
+    useProp(borderColorProp, controlHoverBorder)
+  }
+  When(pressed) {
+    useProp(backgroundProp, controlPressBg)
+  }
+  When(focused) {
+    borderWidth: 2.0,
+
+    useProp(borderColorProp, controlFocusBorder)
+  }
+  When(disabledAttr) {
+    cursor: Cursor.Default,
+
+    useProp(backgroundProp, controlBg)
+    useProp(borderColorProp, controlBorder)
+    useProp(textColorProp, controlDisabledText)
+  }
+};
+
+let buttonLabelStyle = Style { fontSize: 15.0, fontWeight: 500, shrink: 0.0 };
+
+/** A push button supporting pointer presses, keyboard activation, and disabled state. */
+export class Button extends View {
+  #onPress: () => void;
+  @signal var #label: String;
+  @signal var #disabled: boolean;
+
+  new(label: String, onPress: () => void, disabled: boolean = false) : #label = label, #onPress = onPress, #disabled = disabled, super() {}
+
+  label: String {
+    get {
+      return this.#label;
+    }
+    set(v) {
+      this.#label = v;
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+    }
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: buttonStyle,
+      focusable: true,
+      tags: $(if (this.#disabled) {
+        [disabledAttr];
+      } else {
+        [];
+      }),
+      onDown: () => {
+        if (!this.#disabled) {
+          this.#onPress();
+        }
+      },
+      onKey: (event) => {
+        if (!this.#disabled
+          && event.down
+          && (event.key == 'Enter' || event.key == ' ')) {
+          this.#onPress();
+          return KeyAnswer.Used;
+        }
+        return KeyAnswer.Pass;
+      },
+
+      Text($(this.#label)) { style: buttonLabelStyle }
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// TextInput
+// ---------------------------------------------------------------------------
+
+let fieldStyle = Style {
+  borderWidth: 1.0,
+  axis: Axis.Row,
+  align: Align.Center,
+  padding: { y: 9.0, x: 12.0 },
+  overflowX: Overflow.Hidden,
+  cursor: Cursor.Text,
+
+  setDefault(inputBg, defaultPaper)
+  setDefault(controlBorder, defaultEdge)
+  setDefault(controlHoverBorder, defaultHoveredEdge)
+  setDefault(controlFocusBorder, defaultRing)
+  setDefault(controlRadius, 6.0)
+  useProp(backgroundProp, inputBg)
+  useProp(borderColorProp, controlBorder)
+  useProp(cornerRadiusProp, controlRadius)
+  When(growAttr) { grow: 1.0, shrink: 1.0 }
+  When(hovered) {
+    useProp(borderColorProp, controlHoverBorder)
+  }
+  When(focused) {
+    borderWidth: 2.0,
+
+    useProp(borderColorProp, controlFocusBorder)
+  }
+};
+
+let valueStyle = Style {
+  fontSize: 16.0,
+  fontWeight: 400,
+  shrink: 0.0,
+
+  setDefault(controlText, defaultInk)
+  useProp(textColorProp, controlText)
+};
+
+let placeholderStyle = Style {
+  fontSize: 16.0,
+  fontWeight: 400,
+  shrink: 0.0,
+  unselectable: true,
+
+  setDefault(controlMutedText, defaultFaint)
+  useProp(textColorProp, controlMutedText)
+};
+
+/** BFS position of the editable `Text` child inside `TextInput`'s template. */
+let edited: u32 = 1;
+
+/** A one-line editable text field. */
+export class TextInput extends View {
+  #placeholder: String;
+  #onChange: (text: String) => void;
+  #onSubmit: (text: String) => void;
+  @signal var #text: String;
+  @signal var #grow: f32 = 0.0;
+
+  new(placeholder: String, onChange: (text: String) => void, onSubmit: (text: String) => void, value: String = '') : #placeholder = placeholder, #onChange = onChange, #onSubmit = onSubmit, #text = value, super() {}
+
+  value: String {
+    get {
+      return this.#text;
+    }
+    set(v) {
+      this.#text = v;
+    }
+  }
+
+  grow: f32 {
+    get {
+      return this.#grow;
+    }
+    set(v) {
+      this.#grow = v;
+    }
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: fieldStyle,
+      focusable: true,
+      tags: $(if (this.#grow > 0.0) {
+        [growAttr];
+      } else {
+        [];
+      }),
+      onKey: (event) => this.#key(event),
+
+      Text($(this.#text)) { editable: true, style: valueStyle }
+      Text(
+        $(if (this.#text.isEmpty) {
+          this.#placeholder;
+        } else {
+          '';
+        })
+      ) { style: placeholderStyle }
+    };
+  }
+
+  #editing(): Editing {
+    let end = this.#text.utf8.length;
+    return match (this.selectionAt(edited)) {
+      case (true, let anchor, let focus): new Editing(this.#text, anchor, focus)
+      case (false, _, _): new Editing(this.#text, end, end)
+    };
+  }
+
+  #key(event: KeyEvent): KeyAnswer {
+    if (!event.down) {
+      return KeyAnswer.Pass;
+    }
+    if (event.key == 'Enter') {
+      this.#onSubmit(this.#text);
+      return KeyAnswer.Used;
+    }
+    let held = event.modifiers;
+    let before = this.#editing();
+    var next: Editing | null = null;
+    if (let Some {value} = event.text) {
+      next = before.pressed(
+        {
+          key: event.key,
+          typed: oneLine(value),
+          shift: held.shift,
+          control: held.control,
+          alt: held.alt,
+          meta: held.meta
+        }
+      );
+    } else {
+      next = before.pressed(
+        {
+          key: event.key,
+          shift: held.shift,
+          control: held.control,
+          alt: held.alt,
+          meta: held.meta
+        }
+      );
+    }
+    if (next == null) {
+      return KeyAnswer.Pass;
+    }
+    if (next.text != before.text) {
+      this.#text = next.text;
+      this.#onChange(next.text);
+    }
+    this.selectAt(edited, next.anchor, next.focus);
+    return KeyAnswer.Used;
+  }
+}
