@@ -501,11 +501,11 @@ fields, written in Zena.
 ```
 
 The text is the component's, and so is what each key does to it.
-`input/editing.zena` takes a text and a selection and says what a key makes of
-them: the arrows, by character or by word, `Home` and `End`, Backspace and
-Delete, Shift to extend the selection, and select all. It has no host in it,
-and `input/editing_test.zena` tests it by itself. `input/text-input.zena` is
-the widget.
+`packages/zenafx-ui/src/editing.zena` takes a text and a selection and says what
+a key makes of them: the arrows, by character or by word, `Home` and `End`,
+Backspace and Delete, Shift to extend the selection, and select all. It has no
+host in it, and `packages/zenafx-ui/test/editing_test.zena` tests it by itself.
+`TextInput` in `packages/zenafx-ui/src/views.zena` is the reusable view.
 
 The selection is the host's. A window has one selection, as it has one focus,
 and a text node says whether a person edits it:
