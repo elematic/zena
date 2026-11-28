@@ -1028,9 +1028,9 @@ did:plc:routerrouterrouterrouter 1.4.2 release=bafyrei... source=bafkrei... comp
 ### Labels
 
 The index watches release records. When one changes after the log
-recorded it, the index's labeler labels the release's AT-URI and new CID
-`release-mutated`. The index shows that label, and clients that follow the
-labeler see it.
+recorded it, Zena's labeler labels the release's AT-URI and new CID
+`release-mutated` ([labelers.md](labelers.md)). The index shows that
+label, and clients that follow the labeler see it.
 
 ### The PDS
 
@@ -2549,7 +2549,9 @@ AT-URI. Clients list the labelers they follow and what each label does,
 for example blocking `malware`, warning on `deprecated`, or requiring
 `reviewed`. The Zena project runs one labeler from the start, for
 `release-mutated` and reports of malicious packages, and others can run
-their own.
+their own. [labelers.md](labelers.md) has the design: the labeler service,
+its values, how the App View and `zena` apply labels, and a test labeler
+for trying them on production.
 
 ## Security and supply-chain attacks
 
@@ -2697,8 +2699,9 @@ long as its maintainers answer any recovery reset the attacker starts:
 the log keeps the package's maintainers record, and a release still needs
 those maintainers' attestations. The maintainers cannot publish to it
 either, since they no longer control its repository. They publish under
-a new DID, and a labeler marks the old one `compromised`, naming the new
-DID, so dependents can move.
+a new DID, and a labeler marks the old one `compromised`, so dependents
+know to move. A label holds no DID, so what names the new one is still
+open ([labelers.md](labelers.md), "Open questions").
 
 ### Squatting
 
