@@ -6,14 +6,14 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use wasmtime::{Config, Engine};
-use zenafx::loader::{GuestScene, PlatformRuntime, engine};
+use zenafx::loader::{GuestScene, PlatformRuntime, TemplateDef, TemplateRef, engine};
 use zenafx::loader::style::{
     BuiltinProperty, Condition, ConditionUpdate, Declaration, FactKind, HostFact, PropertyDef,
     PropertyUpdate, RangeTest, Reach, Rule, StyleKey, StyleValue, StylesheetDef, ValueType,
     WatcherUpdate,
 };
 use zenafx::ui::events::PointerInput;
-use zenafx::ui::scene::{Cursor, NodeDef, NodeStyle, TemplateDef, TemplateRef, TextContent};
+use zenafx::ui::scene::{Cursor, NodeDef, NodeStyle, TextContent};
 use zenafx::ui::surface::Scene;
 use zenafx::ui::types::{
     Align, Axis, BoxStyle, Color, Command, Flex, FrameEvent, Justify, Layout, Length, Overflow,
@@ -123,7 +123,6 @@ fn combining_conditional_properties_and_dynamic_cursor() {
             id: 1,
             nodes: vec![plain_box(Length::Px(120.0), Length::Px(48.0))],
             bindings: vec![],
-            states: vec![],
         }),
         vec![],
     )
@@ -273,7 +272,6 @@ fn custom_properties_defaults_inheritance_and_cycle_safety() {
             id: 1,
             nodes: vec![page_box, slot_def()],
             bindings: vec![],
-            states: vec![],
         }),
         vec![],
     )
@@ -289,7 +287,6 @@ fn custom_properties_defaults_inheritance_and_cycle_safety() {
             id: 2,
             nodes: vec![card_box, slot_def()],
             bindings: vec![],
-            states: vec![],
         }),
         vec![],
     )
@@ -301,7 +298,6 @@ fn custom_properties_defaults_inheritance_and_cycle_safety() {
             id: 3,
             nodes: vec![plain_box(Length::Px(100.0), Length::Px(40.0))],
             bindings: vec![],
-            states: vec![],
         }),
         vec![],
     )
@@ -408,7 +404,6 @@ fn text_properties_and_user_select_inherit_through_slots() {
             id: 1,
             nodes: vec![root_box, slot_def()],
             bindings: vec![],
-            states: vec![],
         }),
         vec![],
     )
@@ -420,7 +415,6 @@ fn text_properties_and_user_select_inherit_through_slots() {
             id: 2,
             nodes: vec![text_def("Inherited")],
             bindings: vec![],
-            states: vec![],
         }),
         vec![],
     )
@@ -491,7 +485,6 @@ fn custom_facts_boolean_combinators_and_scoped_under_within() {
             id: 1,
             nodes: vec![n0, n1, n2, n3],
             bindings: vec![],
-            states: vec![],
         }),
         vec![],
     )
@@ -588,7 +581,6 @@ fn widget_boundary_isolation_and_projected_slot_scope() {
             id: 1,
             nodes: vec![page_box, slot_def()],
             bindings: vec![],
-            states: vec![],
         }),
         vec![],
     )
@@ -609,7 +601,6 @@ fn widget_boundary_isolation_and_projected_slot_scope() {
                 slot_def(),
             ],
             bindings: vec![],
-            states: vec![],
         }),
         vec![],
     )
@@ -623,7 +614,6 @@ fn widget_boundary_isolation_and_projected_slot_scope() {
             id: 3,
             nodes: vec![text_def("Projected")],
             bindings: vec![],
-            states: vec![],
         }),
         vec![],
     )
@@ -775,7 +765,6 @@ fn responsive_size_fact_inheritance_and_single_frame_relayout() {
             id: 1,
             nodes: vec![n0, n1, n2, n3],
             bindings: vec![],
-            states: vec![],
         }),
         vec![],
     )
@@ -864,7 +853,6 @@ fn scroll_fact_and_slot_index_fact() {
             id: 1,
             nodes: vec![scroller, slot_def()],
             bindings: vec![],
-            states: vec![],
         }),
         vec![],
     )
@@ -930,7 +918,6 @@ fn scroll_fact_and_slot_index_fact() {
                 id: 100 + i,
                 nodes: vec![plain_box(Length::Px(200.0), Length::Px(100.0))],
                 bindings: vec![],
-                states: vec![],
             }),
             vec![],
         )
@@ -1035,7 +1022,6 @@ fn condition_and_property_watchers_fire_only_on_transitions() {
             id: 1,
             nodes: vec![root_box, slot_def()],
             bindings: vec![],
-            states: vec![],
         }),
         vec![],
     )
@@ -1048,7 +1034,6 @@ fn condition_and_property_watchers_fire_only_on_transitions() {
             id: 2,
             nodes: vec![plain_box(Length::Px(50.0), Length::Px(50.0))],
             bindings: vec![],
-            states: vec![],
         }),
         vec![],
     )

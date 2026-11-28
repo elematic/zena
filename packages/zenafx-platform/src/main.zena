@@ -4,51 +4,131 @@
  * Implements the logical UI scene graph above the minimal Rust native core
  * (`zenafx:core/render@0.1.0`): templates, bindings, holes, slots (flattened
  * into concrete render-tree child lists), detached nodes, the full property /
- * fact / condition / stylesheet engine (`style.zena`), legacy `state-style`
- * compatibility, and logical pointer/keyboard event routing.
+ * fact / condition / stylesheet engine (`style.zena`), and logical
+ * pointer/keyboard event routing.
  */
 import {
-  Cursor, LayoutFlex, LayoutFlow, NodeStyleFill, NodeStyleText,
-  TextContent, TextSelection, WatchFlags,
-  CreateOp, BoxOp, LayoutOp, StyleOp, ContentOp, TextStyleOp, CursorOp,
-  InteractionOp, WatchedOp,
-  RenderOp, RenderOpCreate, RenderOpRemove, RenderOpSetRoot,
-  RenderOpSetBox, RenderOpSetLayout, RenderOpSetStyle, RenderOpSetContent,
-  RenderOpSetTextStyle, RenderOpSetCursor, RenderOpSetInteraction,
+  Cursor,
+  LayoutFlex,
+  LayoutFlow,
+  NodeStyleFill,
+  NodeStyleText,
+  TextContent,
+  TextSelection,
+  WatchFlags,
+  CreateOp,
+  BoxOp,
+  LayoutOp,
+  StyleOp,
+  ContentOp,
+  TextStyleOp,
+  CursorOp,
+  InteractionOp,
+  WatchedOp,
+  RenderOp,
+  RenderOpCreate,
+  RenderOpRemove,
+  RenderOpSetRoot,
+  RenderOpSetBox,
+  RenderOpSetLayout,
+  RenderOpSetStyle,
+  RenderOpSetContent,
+  RenderOpSetTextStyle,
+  RenderOpSetCursor,
+  RenderOpSetInteraction,
   RenderOpSetWatched,
-  CoreEvent, CoreEventHoverTarget, CoreEventPressTarget, CoreEventFocusTarget,
-  CoreEventSizesChanged, CoreEventScrollChanged,
-  selection as coreSelection, select as coreSelect,
+  CoreEvent,
+  CoreEventHoverTarget,
+  CoreEventPressTarget,
+  CoreEventFocusTarget,
+  CoreEventSizesChanged,
+  CoreEventScrollChanged,
+  selection as coreSelection,
+  select as coreSelect,
 } from 'zenafx:core/render';
 import {
-  BindingValueContent, BindingValueStyle, BindingValueTextStyle,
-  BindingValueBox, BindingValueLayout,
-  Condition, Declaration, FactKind, Hole, NodeDef, Phase, PointerEvent,
-  PointerKind, PropertyDef, Reach, Scope, StyleKey, StyleValue, StylesheetDef,
-  TemplateDef, TemplateRef, TemplateRefKnown, TemplateRefFresh,
-  Call, Delivery, WatcherUpdate,
+  BindingValueContent,
+  BindingValueStyle,
+  BindingValueTextStyle,
+  BindingValueBox,
+  BindingValueLayout,
+  Condition,
+  Declaration,
+  FactKind,
+  Hole,
+  NodeDef,
+  Phase,
+  PointerEvent,
+  PointerKind,
+  PropertyDef,
+  Reach,
+  Scope,
+  StyleKey,
+  StyleValue,
+  StylesheetDef,
+  TemplateDef,
+  TemplateRef,
+  TemplateRefKnown,
+  TemplateRefFresh,
+  Call,
+  Delivery,
+  WatcherUpdate,
 } from 'zenafx:platform/runtime';
-import { GrowableArray, HashMap } from 'zena:collections';
-import { Option, Some, some, none } from 'zena:core';
+import {GrowableArray, HashMap} from 'zena:collections';
+import {Option, Some, some, none} from 'zena:core';
 import {
-  Interior, LogicalNode, ResolvedStateOverride, PointerListenerReg,
-  KeyListenerReg, rootLogicalId, hoveredLogical, pressedLogical,
-  focusedLogical, lastHoverLogical, nodes, renderToLogical, templates,
-  listenerOwner, endedListeners, styledNodes,
-  setHoveredLogical, setPressedLogical, setFocusedLogical,
-  setLastHoverLogical, setRootLogicalId,
-  allocLogicalId, allocRenderId, getNode, resolveTarget, logicalForRender,
-  logicalForRenderId, flushOps, makeRenderDef, nearestRenderLogical,
-  isAtOrBeneath, stateBit, addWatchFlag, computeLegacyActiveStyle,
-  emitFlatChildren, localCoords, copyU32Array, nodeStyleEqual,
+  Interior,
+  LogicalNode,
+  PointerListenerReg,
+  KeyListenerReg,
+  rootLogicalId,
+  hoveredLogical,
+  pressedLogical,
+  focusedLogical,
+  lastHoverLogical,
+  nodes,
+  renderToLogical,
+  templates,
+  listenerOwner,
+  endedListeners,
+  setHoveredLogical,
+  setPressedLogical,
+  setFocusedLogical,
+  setLastHoverLogical,
+  setRootLogicalId,
+  allocLogicalId,
+  allocRenderId,
+  getNode,
+  resolveTarget,
+  logicalForRender,
+  logicalForRenderId,
+  flushOps,
+  makeRenderDef,
+  nearestRenderLogical,
+  isAtOrBeneath,
+  addWatchFlag,
+  emitFlatChildren,
+  localCoords,
+  copyU32Array,
 } from './tree.zena';
 import {
-  styleEngineActive, markStyleEngineActive, definePropertyDef, defineFactKind,
-  defineStylesheetDef, declsWatchBits, attachStylesheetToNode,
-  detachStylesheetFromNode, refreshStyleTree, refreshFromNode,
-  applyInheritedScopeWatchBits, queryResolvedProperty,
-  registerConditionWatcher, registerPropertyWatcher, removeWatcher,
-  recordEndedWatchersForNode, drainWatcherUpdates,
+  styleEngineActive,
+  markStyleEngineActive,
+  definePropertyDef,
+  defineFactKind,
+  defineStylesheetDef,
+  declsWatchBits,
+  attachStylesheetToNode,
+  detachStylesheetFromNode,
+  refreshStyleTree,
+  refreshFromNode,
+  applyInheritedScopeWatchBits,
+  queryResolvedProperty,
+  registerConditionWatcher,
+  registerPropertyWatcher,
+  removeWatcher,
+  recordEndedWatchersForNode,
+  drainWatcherUpdates,
 } from './style.zena';
 
 // ============================================================================
@@ -66,10 +146,10 @@ function inheritedUnselectable(parentId: u32): boolean {
 }
 
 function updateLegacyInherited(node: LogicalNode, ops: GrowableArray<RenderOp>): void {
-  let nextCursor = if (let Some { value } = node.ownCursor) {
-    value
+  let nextCursor = if (let Some {value} = node.ownCursor) {
+    value;
   } else {
-    inheritedCursor(node.parent)
+    inheritedCursor(node.parent);
   };
   let nextUnsel = node.ownUnselectable || inheritedUnselectable(node.parent);
   let cursorChanged = nextCursor != node.resolvedCursor;
@@ -77,17 +157,21 @@ function updateLegacyInherited(node: LogicalNode, ops: GrowableArray<RenderOp>):
   node.resolvedCursor = nextCursor;
   node.resolvedUnselectable = nextUnsel;
 
-  if (!node.isSlot && node.renderId != (0 as u32)) {
+  if (!node.isSlot && node.renderId != 0 as u32) {
     if (cursorChanged) {
       ops.push(new RenderOpSetCursor(new CursorOp(node.renderId, nextCursor)));
     }
     if (unselChanged) {
-      ops.push(new RenderOpSetInteraction(new InteractionOp(
-        node.renderId,
-        node.focusable,
-        node.editable,
-        nextUnsel,
-      )));
+      ops.push(
+        new RenderOpSetInteraction(
+          new InteractionOp(
+            node.renderId,
+            node.focusable,
+            node.editable,
+            nextUnsel
+          )
+        )
+      );
     }
   }
   if (cursorChanged || unselChanged) {
@@ -98,36 +182,6 @@ function updateLegacyInherited(node: LogicalNode, ops: GrowableArray<RenderOp>):
       }
     }
   }
-}
-
-function refreshLegacyStyledNodes(ops: GrowableArray<RenderOp>) {
-  var changed = false;
-  let live = new GrowableArray<u32>();
-  for (let id in styledNodes) {
-    let n = getNode(id);
-    if (n == null) {
-      continue;
-    }
-    let node = n;
-    if (node.stateStyles.length == 0) {
-      continue;
-    }
-    live.push(id);
-    if (node.isSlot || node.renderId == (0 as u32)) {
-      continue;
-    }
-    let next = computeLegacyActiveStyle(node);
-    if (!nodeStyleEqual(next, node.activeStyle)) {
-      node.activeStyle = next;
-      ops.push(new RenderOpSetStyle(new StyleOp(node.renderId, next)));
-      changed = true;
-    }
-  }
-  styledNodes.clear();
-  for (let id in live) {
-    styledNodes.push(id);
-  }
-  return changed;
 }
 
 function recordEndedListeners(node: LogicalNode) {
@@ -163,7 +217,7 @@ function dropSubtree(id: u32, forceDropGuestOwned: boolean, ops: GrowableArray<R
   }
   recordEndedListeners(node);
   recordEndedWatchersForNode(id);
-  if (node.renderId != (0 as u32)) {
+  if (node.renderId != 0 as u32) {
     renderToLogical.delete(node.renderId);
     ops.push(new RenderOpRemove(node.renderId));
   }
@@ -176,11 +230,12 @@ function clearInterior(host: LogicalNode, ops: GrowableArray<RenderOp>) {
     dropSubtree(kid, false, ops);
   }
   host.children.clear();
-  host.stateStyles.clear();
-  if (host.watchedFlags != (0 as u32)) {
+  if (host.watchedFlags != 0 as u32) {
     host.watchedFlags = 0 as u32;
-    if (!host.isSlot && host.renderId != (0 as u32)) {
-      ops.push(new RenderOpSetWatched(new WatchedOp(host.renderId, 0 as WatchFlags)));
+    if (!host.isSlot && host.renderId != 0 as u32) {
+      ops.push(
+        new RenderOpSetWatched(new WatchedOp(host.renderId, 0 as WatchFlags))
+      );
     }
   }
   recordEndedListeners(host);
@@ -198,33 +253,39 @@ function applyNodeDef(node: LogicalNode, def: NodeDef, ops: GrowableArray<Render
   node.focusable = def.focusable;
   node.editable = def.editable;
   node.ownUnselectable = def.unselectable;
-  node.resolvedCursor = if (let Some { value } = def.cursor) {
-    value
+  node.resolvedCursor = if (let Some {value} = def.cursor) {
+    value;
   } else {
-    inheritedCursor(node.parent)
+    inheritedCursor(node.parent);
   };
-  node.resolvedUnselectable = def.unselectable || inheritedUnselectable(node.parent);
+  node.resolvedUnselectable = def.unselectable
+    || inheritedUnselectable(node.parent);
 
-  if (!node.isSlot && node.renderId != (0 as u32)) {
+  if (!node.isSlot && node.renderId != 0 as u32) {
     ops.push(new RenderOpSetBox(new BoxOp(node.renderId, node.flushedBox)));
-    ops.push(new RenderOpSetLayout(new LayoutOp(node.renderId, node.flushedLayout)));
-    ops.push(new RenderOpSetStyle(new StyleOp(node.renderId, node.activeStyle)));
-    ops.push(new RenderOpSetCursor(new CursorOp(node.renderId, node.resolvedCursor)));
-    ops.push(new RenderOpSetInteraction(new InteractionOp(
-      node.renderId,
-      node.focusable,
-      node.editable,
-      node.resolvedUnselectable,
-    )));
+    ops.push(
+      new RenderOpSetLayout(new LayoutOp(node.renderId, node.flushedLayout))
+    );
+    ops.push(
+      new RenderOpSetStyle(new StyleOp(node.renderId, node.activeStyle))
+    );
+    ops.push(
+      new RenderOpSetCursor(new CursorOp(node.renderId, node.resolvedCursor))
+    );
+    ops.push(
+      new RenderOpSetInteraction(
+        new InteractionOp(
+          node.renderId,
+          node.focusable,
+          node.editable,
+          node.resolvedUnselectable
+        )
+      )
+    );
   }
 }
 
-function applyHole(
-  interior: Interior,
-  tpl: TemplateDef,
-  hole: Hole,
-  ops: GrowableArray<RenderOp>,
-) {
+function applyHole(interior: Interior, tpl: TemplateDef, hole: Hole, ops: GrowableArray<RenderOp>) {
   let bIdx = hole.binding as i32;
   if (bIdx < 0 || bIdx >= tpl.bindings.length) {
     return;
@@ -245,16 +306,18 @@ function applyHole(
       let old = (node.baseStyle as NodeStyleText).value;
       node.baseStyle = new NodeStyleText(new TextContent(text, old.style));
     }
-    node.activeStyle = computeLegacyActiveStyle(node);
-    if (!node.isSlot && node.renderId != (0 as u32)) {
+    node.activeStyle = node.baseStyle;
+    if (!node.isSlot && node.renderId != 0 as u32) {
       ops.push(new RenderOpSetContent(new ContentOp(node.renderId, text)));
     }
   } else if (hole.value is BindingValueStyle) {
     let bs = (hole.value as BindingValueStyle).value;
     node.baseStyle = new NodeStyleFill(bs);
-    node.activeStyle = computeLegacyActiveStyle(node);
-    if (!node.isSlot && node.renderId != (0 as u32)) {
-      ops.push(new RenderOpSetStyle(new StyleOp(node.renderId, node.activeStyle)));
+    node.activeStyle = node.baseStyle;
+    if (!node.isSlot && node.renderId != 0 as u32) {
+      ops.push(
+        new RenderOpSetStyle(new StyleOp(node.renderId, node.activeStyle))
+      );
     }
   } else if (hole.value is BindingValueTextStyle) {
     let ts = (hole.value as BindingValueTextStyle).value;
@@ -262,25 +325,25 @@ function applyHole(
       let old = (node.baseStyle as NodeStyleText).value;
       node.baseStyle = new NodeStyleText(new TextContent(old.content, ts));
     }
-    node.activeStyle = computeLegacyActiveStyle(node);
-    if (!node.isSlot && node.renderId != (0 as u32)) {
+    node.activeStyle = node.baseStyle;
+    if (!node.isSlot && node.renderId != 0 as u32) {
       ops.push(new RenderOpSetTextStyle(new TextStyleOp(node.renderId, ts)));
     }
   } else if (hole.value is BindingValueBox) {
     let bx = (hole.value as BindingValueBox).value;
     node.ownBox = bx;
     node.flushedBox = bx;
-    if (!node.isSlot && node.renderId != (0 as u32)) {
+    if (!node.isSlot && node.renderId != 0 as u32) {
       ops.push(new RenderOpSetBox(new BoxOp(node.renderId, bx)));
     }
   } else if (hole.value is BindingValueLayout) {
     let lay = (hole.value as BindingValueLayout).value;
-    let sameKind = (node.layout is LayoutFlex && lay is LayoutFlex)
-      || (node.layout is LayoutFlow && lay is LayoutFlow);
+    let sameKind = node.layout is LayoutFlex && lay is LayoutFlex
+      || node.layout is LayoutFlow && lay is LayoutFlow;
     if (sameKind) {
       node.layout = lay;
       node.flushedLayout = lay;
-      if (!node.isSlot && node.renderId != (0 as u32)) {
+      if (!node.isSlot && node.renderId != 0 as u32) {
         ops.push(new RenderOpSetLayout(new LayoutOp(node.renderId, lay)));
       }
     }
@@ -309,7 +372,7 @@ function findSlot(host: LogicalNode, slotIndex: u32): LogicalNode | null {
 function logicalPath(leafId: u32) {
   let rev = new GrowableArray<u32>();
   var cur = leafId;
-  while (cur != (0 as u32)) {
+  while (cur != 0 as u32) {
     rev.push(cur);
     let n = getNode(cur);
     if (n == null) {
@@ -331,7 +394,7 @@ function logicalPath(leafId: u32) {
 // ============================================================================
 
 export function root(): u32 {
-  if (rootLogicalId != (0 as u32)) {
+  if (rootLogicalId != 0 as u32) {
     return rootLogicalId;
   }
   let id = allocLogicalId();
@@ -372,7 +435,7 @@ export function dropNode(id: u32): boolean {
   }
   let ops = new GrowableArray<RenderOp>();
   let parentId = node.parent;
-  if (parentId != (0 as u32)) {
+  if (parentId != 0 as u32) {
     let p = getNode(parentId);
     if (p != null) {
       let parent = p;
@@ -458,7 +521,11 @@ export function render(id: u32, template: TemplateRef, holes: Array<Hole>): void
   for (var i = 1; i < count; i += 1) {
     let def = tplDef.nodes[i];
     let lid = allocLogicalId();
-    let rid = if (def.isSlot) { 0 as u32 } else { allocRenderId() };
+    let rid = if (def.isSlot) {
+      0 as u32;
+    } else {
+      allocRenderId();
+    };
     let child = new LogicalNode(lid, rid, def.isSlot, false);
     child.interiorOwner = host.id;
     nodes[lid] = child;
@@ -482,15 +549,19 @@ export function render(id: u32, template: TemplateRef, holes: Array<Hole>): void
       parent.focusable = def.focusable;
       parent.editable = def.editable;
       parent.ownUnselectable = def.unselectable;
-      parent.resolvedCursor = if (let Some { value } = def.cursor) {
-        value
+      parent.resolvedCursor = if (let Some {value} = def.cursor) {
+        value;
       } else {
-        inheritedCursor(parent.parent)
+        inheritedCursor(parent.parent);
       };
-      parent.resolvedUnselectable =
-        def.unselectable || inheritedUnselectable(parent.parent);
+      parent.resolvedUnselectable = def.unselectable
+        || inheritedUnselectable(parent.parent);
       if (!parent.isSlot) {
-        ops.push(new RenderOpCreate(new CreateOp(parent.renderId, makeRenderDef(parent))));
+        ops.push(
+          new RenderOpCreate(
+            new CreateOp(parent.renderId, makeRenderDef(parent))
+          )
+        );
       }
     }
     let first = def.firstChild as i32;
@@ -515,20 +586,6 @@ export function render(id: u32, template: TemplateRef, holes: Array<Hole>): void
 
   let interior = new Interior(tplId, intNodes);
   host.interior = interior;
-
-  for (let ss in tplDef.states) {
-    let nIdx = ss.node as i32;
-    let ofIdx = ss.of as i32;
-    if (nIdx >= 0 && nIdx < count && ofIdx >= 0 && ofIdx < count) {
-      let target = getNode(intNodes[nIdx]) as LogicalNode;
-      let ofId = intNodes[ofIdx];
-      if (target.stateStyles.length == 0) {
-        styledNodes.push(target.id);
-      }
-      target.stateStyles.push(new ResolvedStateOverride(ss.when, ofId, ss.style));
-      addWatchFlag(ofId, stateBit(ss.when), ops);
-    }
-  }
 
   for (var i = 0; i < holes.length; i += 1) {
     applyHole(interior, tplDef, holes[i], ops);
@@ -633,7 +690,7 @@ export function setSlot(id: u32, slot: u32, children: Array<u32>): boolean {
   let dirtyParents = new GrowableArray<u32>();
   for (let cid in children) {
     let child = getNode(cid) as LogicalNode;
-    if (child.parent != (0 as u32) && child.parent != slotNode.id) {
+    if (child.parent != 0 as u32 && child.parent != slotNode.id) {
       let prev = getNode(child.parent);
       if (prev != null) {
         let pp = prev;
@@ -693,14 +750,7 @@ export function takeEndedListeners(): Array<u32> {
   return out;
 }
 
-export function listenPointer(
-  id: u32,
-  target: u32,
-  listenerId: u32,
-  kind: PointerKind,
-  inScope: Scope,
-  at: Phase,
-): boolean {
+export function listenPointer(id: u32, target: u32, listenerId: u32, kind: PointerKind, inScope: Scope, at: Phase): boolean {
   let hostOpt = getNode(id);
   if (hostOpt == null) {
     return false;
@@ -719,17 +769,14 @@ export function listenPointer(
     return false;
   }
   let tn = targetNode;
-  tn.pointerListeners.push(new PointerListenerReg(listenerId, kind, inScope, at));
+  tn.pointerListeners.push(
+    new PointerListenerReg(listenerId, kind, inScope, at)
+  );
   listenerOwner[listenerId] = tn.id;
   return true;
 }
 
-export function listenKeys(
-  id: u32,
-  target: u32,
-  listenerId: u32,
-  at: Phase,
-): boolean {
+export function listenKeys(id: u32, target: u32, listenerId: u32, at: Phase): boolean {
   let hostOpt = getNode(id);
   if (hostOpt == null) {
     return false;
@@ -794,7 +841,7 @@ export function selection(id: u32, target: u32): Option<TextSelection> {
     return none;
   }
   let tn = getNode(intNodes[idx]);
-  if (tn == null || tn.renderId == (0 as u32)) {
+  if (tn == null || tn.renderId == 0 as u32) {
     return none;
   }
   return coreSelection(tn.renderId);
@@ -815,7 +862,9 @@ export function select(id: u32, target: u32, to: TextSelection): boolean {
     return false;
   }
   let tn = getNode(intNodes[idx]);
-  if (tn == null || tn.renderId == (0 as u32) || !(tn.baseStyle is NodeStyleText)) {
+  if (tn == null
+    || tn.renderId == 0 as u32
+    || !(tn.baseStyle is NodeStyleText)) {
     return false;
   }
   coreSelect(tn.renderId, to);
@@ -848,7 +897,9 @@ export function onCoreEvents(events: Array<CoreEvent>): boolean {
         let lid = logicalForRenderId(ns.id);
         let n = getNode(lid);
         if (n != null) {
-          if (!n.hasSize || n.measuredWidth != ns.width || n.measuredHeight != ns.height) {
+          if (!n.hasSize
+            || n.measuredWidth != ns.width
+            || n.measuredHeight != ns.height) {
             n.hasSize = true;
             n.measuredWidth = ns.width;
             n.measuredHeight = ns.height;
@@ -861,13 +912,11 @@ export function onCoreEvents(events: Array<CoreEvent>): boolean {
         let lid = logicalForRenderId(sc.id);
         let n = getNode(lid);
         if (n != null) {
-          if (
-            !n.hasScroll
+          if (!n.hasScroll
             || n.scrollX != sc.scrollX
             || n.scrollY != sc.scrollY
             || n.scrollRangeX != sc.reachX
-            || n.scrollRangeY != sc.reachY
-          ) {
+            || n.scrollRangeY != sc.reachY) {
             n.hasScroll = true;
             n.scrollX = sc.scrollX;
             n.scrollY = sc.scrollY;
@@ -879,27 +928,16 @@ export function onCoreEvents(events: Array<CoreEvent>): boolean {
       }
     }
   }
-  if (!stateChanged) {
+  if (!stateChanged || !styleEngineActive) {
     return false;
   }
   let ops = new GrowableArray<RenderOp>();
-  let changed = if (styleEngineActive) {
-    refreshStyleTree(ops)
-  } else {
-    refreshLegacyStyledNodes(ops)
-  };
+  let changed = refreshStyleTree(ops);
   flushOps(ops);
   return changed;
 }
 
-export function routePointer(
-  kind: PointerKind,
-  target: Option<u32>,
-  x: f32,
-  y: f32,
-  button: u8,
-  captured: boolean,
-): Array<Delivery> {
+export function routePointer(kind: PointerKind, target: Option<u32>, x: f32, y: f32, button: u8, captured: boolean): Array<Delivery> {
   let deliveries = new GrowableArray<Delivery>();
   let nextLogical = logicalForRender(target);
 
@@ -907,11 +945,9 @@ export function routePointer(
     let oldPath = logicalPath(lastHoverLogical);
     let newPath = logicalPath(nextLogical);
     var common = 0;
-    while (
-      common < oldPath.length
+    while (common < oldPath.length
       && common < newPath.length
-      && oldPath[common] == newPath[common]
-    ) {
+      && oldPath[common] == newPath[common]) {
       common += 1;
     }
 
@@ -925,10 +961,15 @@ export function routePointer(
         let (lx, ly) = localCoords(nid, x, y);
         for (let l in node.pointerListeners) {
           if (l.kind == PointerKind.Leave) {
-            let matches = (l.inScope == Scope.Subtree)
-              || (l.inScope == Scope.Node && nid == lastHoverLogical);
+            let matches = l.inScope == Scope.Subtree
+              || l.inScope == Scope.Node && nid == lastHoverLogical;
             if (matches) {
-              crossingCalls.push(new Call(l.id, new PointerEvent(PointerKind.Leave, lx, ly, 0 as u8)));
+              crossingCalls.push(
+                new Call(
+                  l.id,
+                  new PointerEvent(PointerKind.Leave, lx, ly, 0 as u8)
+                )
+              );
             }
           }
         }
@@ -943,10 +984,15 @@ export function routePointer(
         let (lx, ly) = localCoords(nid, x, y);
         for (let l in node.pointerListeners) {
           if (l.kind == PointerKind.Enter) {
-            let matches = (l.inScope == Scope.Subtree)
-              || (l.inScope == Scope.Node && nid == nextLogical);
+            let matches = l.inScope == Scope.Subtree
+              || l.inScope == Scope.Node && nid == nextLogical;
             if (matches) {
-              crossingCalls.push(new Call(l.id, new PointerEvent(PointerKind.Enter, lx, ly, 0 as u8)));
+              crossingCalls.push(
+                new Call(
+                  l.id,
+                  new PointerEvent(PointerKind.Enter, lx, ly, 0 as u8)
+                )
+              );
             }
           }
         }
@@ -958,7 +1004,9 @@ export function routePointer(
     setLastHoverLogical(nextLogical);
   }
 
-  if (kind == PointerKind.Enter || kind == PointerKind.Leave || nextLogical == (0 as u32)) {
+  if (kind == PointerKind.Enter
+    || kind == PointerKind.Leave
+    || nextLogical == 0 as u32) {
     return deliveries;
   }
 
@@ -974,9 +1022,9 @@ export function routePointer(
     let (lx, ly) = localCoords(nid, x, y);
     for (let l in node.pointerListeners) {
       if (l.kind == kind && l.at == Phase.Intercept) {
-        let matches = (l.inScope == Scope.Subtree)
-          || (l.inScope == Scope.Node && nid == nextLogical)
-          || (l.inScope == Scope.Captured && captured);
+        let matches = l.inScope == Scope.Subtree
+          || l.inScope == Scope.Node && nid == nextLogical
+          || l.inScope == Scope.Captured && captured;
         if (matches) {
           calls.push(new Call(l.id, new PointerEvent(kind, lx, ly, button)));
         }
@@ -993,9 +1041,9 @@ export function routePointer(
       let (lx, ly) = localCoords(nid, x, y);
       for (let l in node.pointerListeners) {
         if (l.kind == kind && l.at == Phase.Bubble) {
-          let matches = (l.inScope == Scope.Subtree)
-            || (l.inScope == Scope.Node && nid == nextLogical)
-            || (l.inScope == Scope.Captured && captured);
+          let matches = l.inScope == Scope.Subtree
+            || l.inScope == Scope.Node && nid == nextLogical
+            || l.inScope == Scope.Captured && captured;
           if (matches) {
             calls.push(new Call(l.id, new PointerEvent(kind, lx, ly, button)));
           }
@@ -1013,7 +1061,11 @@ export function routePointer(
 
 export function routeKey(focused: Option<u32>): Array<u32> {
   let target = logicalForRender(focused);
-  let leaf = if (target != (0 as u32)) { target } else { rootLogicalId };
+  let leaf = if (target != 0 as u32) {
+    target;
+  } else {
+    rootLogicalId;
+  };
   let path = logicalPath(leaf);
   let out = new GrowableArray<u32>();
 
@@ -1074,12 +1126,7 @@ export function defineStylesheet(def: StylesheetDef): void {
   flushOps(ops);
 }
 
-export function attachStylesheet(
-  node: u32,
-  target: u32,
-  stylesheet: u32,
-  reach: Reach,
-): boolean {
+export function attachStylesheet(node: u32, target: u32, stylesheet: u32, reach: Reach): boolean {
   let tn = resolveTarget(node, target);
   if (tn == null) {
     return false;
@@ -1090,11 +1137,7 @@ export function attachStylesheet(
   return ok;
 }
 
-export function detachStylesheet(
-  node: u32,
-  target: u32,
-  stylesheet: u32,
-): boolean {
+export function detachStylesheet(node: u32, target: u32, stylesheet: u32): boolean {
   let tn = resolveTarget(node, target);
   if (tn == null) {
     return false;
@@ -1128,7 +1171,7 @@ export function setNumber(node: u32, target: u32, key: u32, value: Option<f32>):
     return false;
   }
   markStyleEngineActive();
-  if (let Some { value as n } = value) {
+  if (let Some {value as n} = value) {
     tn.numbers[key] = n;
   } else {
     tn.numbers.delete(key);
@@ -1139,11 +1182,7 @@ export function setNumber(node: u32, target: u32, key: u32, value: Option<f32>):
   return true;
 }
 
-export function setDeclarations(
-  node: u32,
-  target: u32,
-  decls: Array<Declaration>,
-): boolean {
+export function setDeclarations(node: u32, target: u32, decls: Array<Declaration>): boolean {
   let tn = resolveTarget(node, target);
   if (tn == null) {
     return false;
@@ -1167,7 +1206,7 @@ export function setScopeOwner(node: u32, owner: u32): boolean {
   if (tn == null) {
     return false;
   }
-  if (owner != (0 as u32) && getNode(owner) == null) {
+  if (owner != 0 as u32 && getNode(owner) == null) {
     return false;
   }
   markStyleEngineActive();
@@ -1179,11 +1218,7 @@ export function setScopeOwner(node: u32, owner: u32): boolean {
   return true;
 }
 
-export function resolvedProperty(
-  node: u32,
-  target: u32,
-  key: StyleKey,
-): Option<StyleValue> {
+export function resolvedProperty(node: u32, target: u32, key: StyleKey): Option<StyleValue> {
   let tn = resolveTarget(node, target);
   if (tn == null) {
     return none;
@@ -1191,13 +1226,7 @@ export function resolvedProperty(
   return queryResolvedProperty(tn, key);
 }
 
-export function watchCondition(
-  node: u32,
-  target: u32,
-  watcherId: u32,
-  conditions: Array<Condition>,
-  root: u32,
-): Option<boolean> {
+export function watchCondition(node: u32, target: u32, watcherId: u32, conditions: Array<Condition>, root: u32): Option<boolean> {
   let tn = resolveTarget(node, target);
   if (tn == null) {
     return none;
@@ -1208,12 +1237,7 @@ export function watchCondition(
   return some(holds);
 }
 
-export function watchProperty(
-  node: u32,
-  target: u32,
-  watcherId: u32,
-  key: StyleKey,
-): Option<StyleValue> {
+export function watchProperty(node: u32, target: u32, watcherId: u32, key: StyleKey): Option<StyleValue> {
   let tn = resolveTarget(node, target);
   if (tn == null) {
     return none;

@@ -4,11 +4,14 @@
 
 use std::path::PathBuf;
 
-use zenafx::loader::{PlatformRuntime, engine};
+use zenafx::loader::style::{
+    BuiltinProperty, Condition, Declaration, HostFact, Reach, Rule, StyleKey, StyleValue,
+    StylesheetDef,
+};
+use zenafx::loader::{PlatformRuntime, TemplateDef, TemplateRef, engine};
 use zenafx_render::events::{Phase, PointerInput, PointerKind, Scope};
 use zenafx_render::scene::{
-    Binding, BindingTarget, BindingValue, Cursor, Hole, NodeDef, NodeStyle, Restyle, State,
-    StateStyle, TemplateDef, TemplateRef, TextContent,
+    Binding, BindingTarget, BindingValue, Cursor, Hole, NodeDef, NodeStyle, TextContent,
 };
 use zenafx_render::types::{
     Align, Axis, BoxStyle, Color, Command, Edges, Flex, Justify, Layout, Length, OwnBox, Quad,
@@ -122,7 +125,6 @@ fn templates_slots_and_hole_patching_flatten_into_render_core() {
                 node: 0,
                 target: BindingTarget::Style,
             }],
-            states: vec![],
         }),
         vec![],
     )
@@ -141,7 +143,6 @@ fn templates_slots_and_hole_patching_flatten_into_render_core() {
             id: 2,
             nodes: vec![box_node(Length::Px(50.0), Length::Px(40.0), green)],
             bindings: vec![],
-            states: vec![],
         }),
         vec![],
     )
@@ -152,7 +153,6 @@ fn templates_slots_and_hole_patching_flatten_into_render_core() {
             id: 3,
             nodes: vec![box_node(Length::Px(60.0), Length::Px(40.0), blue)],
             bindings: vec![],
-            states: vec![],
         }),
         vec![],
     )
@@ -234,7 +234,6 @@ fn detached_nodes_and_set_slot_reorder_and_drop_cleanly() {
             id: 1,
             nodes: vec![container, slot_node()],
             bindings: vec![],
-            states: vec![],
         }),
         vec![],
     )
@@ -251,7 +250,6 @@ fn detached_nodes_and_set_slot_reorder_and_drop_cleanly() {
             id: 2,
             nodes: vec![box_node(Length::Px(50.0), Length::Px(30.0), red)],
             bindings: vec![],
-            states: vec![],
         }),
         vec![],
     )
@@ -262,7 +260,6 @@ fn detached_nodes_and_set_slot_reorder_and_drop_cleanly() {
             id: 3,
             nodes: vec![box_node(Length::Px(80.0), Length::Px(30.0), blue)],
             bindings: vec![],
-            states: vec![],
         }),
         vec![],
     )
@@ -306,7 +303,7 @@ fn hover_and_press_restyle_and_logical_event_routing_across_slots() {
     let hover = Color::rgb(0.4, 0.4, 0.9);
     let pressed = Color::rgb(0.9, 0.2, 0.2);
 
-    // Button (node 0) contains a slot (node 1); state styles restyle node 0 when hovered/pressed.
+    // Button (node 0) contains a slot (node 1); stylesheet restyles node 0 when hovered/pressed.
     let mut btn = box_node(Length::Px(120.0), Length::Px(40.0), idle);
     btn.first_child = 1;
     btn.child_count = 1;
@@ -317,32 +314,38 @@ fn hover_and_press_restyle_and_logical_event_routing_across_slots() {
             id: 1,
             nodes: vec![btn, slot_node()],
             bindings: vec![],
-            states: vec![
-                StateStyle {
-                    node: 0,
-                    when: State::Hovered,
-                    of: 0,
-                    style: Restyle::Fill(BoxStyle {
-                        background: Some(hover),
-                        opacity: 1.0,
-                        ..BoxStyle::default()
-                    }),
-                },
-                StateStyle {
-                    node: 0,
-                    when: State::Pressed,
-                    of: 0,
-                    style: Restyle::Fill(BoxStyle {
-                        background: Some(pressed),
-                        opacity: 1.0,
-                        ..BoxStyle::default()
-                    }),
-                },
-            ],
         }),
         vec![],
     )
     .unwrap();
+
+    rt.define_stylesheet(StylesheetDef {
+        id: 1,
+        conditions: vec![
+            Condition::Flag(StyleKey::Host(HostFact::Hovered)),
+            Condition::Flag(StyleKey::Host(HostFact::Pressed)),
+        ],
+        rules: vec![
+            Rule {
+                when: Some(0),
+                then: vec![Declaration {
+                    property: StyleKey::Builtin(BuiltinProperty::Background),
+                    value: StyleValue::Color(hover),
+                    is_default: false,
+                }],
+            },
+            Rule {
+                when: Some(1),
+                then: vec![Declaration {
+                    property: StyleKey::Builtin(BuiltinProperty::Background),
+                    value: StyleValue::Color(pressed),
+                    is_default: false,
+                }],
+            },
+        ],
+    })
+    .unwrap();
+    assert!(rt.attach_stylesheet(root, 0, 1, Reach::Node).unwrap());
 
     let kids = rt.content(root, 0, 1).unwrap().unwrap();
     rt.render(
@@ -351,7 +354,6 @@ fn hover_and_press_restyle_and_logical_event_routing_across_slots() {
             id: 2,
             nodes: vec![text_node("Click me")],
             bindings: vec![],
-            states: vec![],
         }),
         vec![],
     )
@@ -407,7 +409,6 @@ fn hover_and_press_restyle_and_logical_event_routing_across_slots() {
             id: 99,
             nodes: vec![box_node(Length::Px(50.0), Length::Px(50.0), idle)],
             bindings: vec![],
-            states: vec![],
         }),
         vec![],
     )

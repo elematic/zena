@@ -19,13 +19,31 @@
  * stream, and a loop here reads each stream and calls the handler with what
  * arrives on it.
  */
-import { Node, NodeDef, Binding, BindingValue, Hole, StateStyle, TemplateDef,
-         TemplateRef, TemplateRefKnown, TemplateRefFresh, TextSelection, root,
-         ready } from 'zenafx:host/scene';
-import { PointerKind, PointerEvent, Delivery, KeyEvent, KeyDelivery, Scope,
-         Phase } from 'zenafx:host/events';
-import { Stream } from 'zena:stream';
-import { Disposable } from 'zena:core';
+import {
+  Node,
+  NodeDef,
+  Binding,
+  BindingValue,
+  Hole,
+  TemplateDef,
+  TemplateRef,
+  TemplateRefKnown,
+  TemplateRefFresh,
+  TextSelection,
+  root,
+  ready,
+} from 'zenafx:host/scene';
+import {
+  PointerKind,
+  PointerEvent,
+  Delivery,
+  KeyEvent,
+  KeyDelivery,
+  Scope,
+  Phase,
+} from 'zenafx:host/events';
+import {Stream} from 'zena:stream';
+import {Disposable} from 'zena:core';
 
 /**
  * A widget's interior, described once.
@@ -43,18 +61,10 @@ export class Template {
   #id: u32;
   #nodes: Array<NodeDef>;
   #bindings: Array<Binding>;
-  /**
-   * State styles for nodes while the pointer is over something or pressing
-   * it. Part
-   * of the template because it is the same for every instance, and because
-   * the host applies it: a widget is not told the pointer came or went.
-   */
-  #states: Array<StateStyle>;
   /** Whether the host has the definition yet. */
   var #sent = false;
 
-  new(nodes: Array<NodeDef>, bindings: Array<Binding>, states: Array<StateStyle> = [])
-      : #nodes = nodes, #bindings = bindings, #states = states, #id = freshTemplateId();
+  new(nodes: Array<NodeDef>, bindings: Array<Binding>) : #nodes = nodes, #bindings = bindings, #id = freshTemplateId() {}
 
   /**
    * How to name this template in a render: the definition the first time it is
@@ -70,7 +80,8 @@ export class Template {
     }
     this.#sent = true;
     return new TemplateRefFresh(
-        new TemplateDef(this.#id, this.#nodes, this.#bindings, this.#states));
+      new TemplateDef(this.#id, this.#nodes, this.#bindings)
+    );
   }
 }
 
@@ -78,10 +89,10 @@ export class Template {
  *  the first render that uses it instead of needing a round trip. */
 var lastTemplateId: u32 = 0;
 
-let freshTemplateId = (): u32 => {
+function freshTemplateId(): u32 {
   lastTemplateId += 1;
   return lastTemplateId;
-};
+}
 
 /** What a handler says about the event it was given. */
 export enum Answer {
@@ -96,7 +107,7 @@ export enum Answer {
    * while the button is down, and the same as `StopPropagation` to anything
    * else.
    */
-  Capture,
+  Capture
 }
 
 /** What a widget does with a pointer event. */
@@ -118,8 +129,7 @@ export class Listener {
   scope: Scope;
   phase: Phase;
 
-  new(this.kind, this.handler, this.position = 0, this.scope = Scope.Subtree,
-      this.phase = Phase.Bubble);
+  new(this.kind, this.handler, this.position = 0, this.scope = Scope.Subtree, this.phase = Phase.Bubble) {}
 }
 
 /**
@@ -128,10 +138,13 @@ export class Listener {
  * up is offered it.
  */
 export function on(kind: PointerKind, handler: () => void): Listener {
-  return new Listener(kind, (event) => {
-    handler();
-    return Answer.StopPropagation;
-  });
+  return new Listener(
+    kind,
+    (event) => {
+      handler();
+      return Answer.StopPropagation;
+    }
+  );
 }
 
 /**
@@ -139,12 +152,15 @@ export function on(kind: PointerKind, handler: () => void): Listener {
  * pointer is in that node's box, and which button. The handler has handled the
  * event when it returns.
  */
-export function at(position: u32, kind: PointerKind,
-                   handler: (event: PointerEvent) => void): Listener {
-  return new Listener(kind, (event) => {
-    handler(event);
-    return Answer.StopPropagation;
-  }, position);
+export function at(position: u32, kind: PointerKind, handler: (event: PointerEvent) => void): Listener {
+  return new Listener(
+    kind,
+    (event) => {
+      handler(event);
+      return Answer.StopPropagation;
+    },
+    position
+  );
 }
 
 /**
@@ -153,12 +169,16 @@ export function at(position: u32, kind: PointerKind,
  * button coming up at the end of one. The pointer crossing the node at any
  * other time is not heard, and so does not wake the component.
  */
-export function whileCaptured(position: u32, kind: PointerKind,
-                              handler: (event: PointerEvent) => void): Listener {
-  return new Listener(kind, (event) => {
-    handler(event);
-    return Answer.StopPropagation;
-  }, position, Scope.Captured);
+export function whileCaptured(position: u32, kind: PointerKind, handler: (event: PointerEvent) => void): Listener {
+  return new Listener(
+    kind,
+    (event) => {
+      handler(event);
+      return Answer.StopPropagation;
+    },
+    position,
+    Scope.Captured
+  );
 }
 
 /**
@@ -168,10 +188,14 @@ export function whileCaptured(position: u32, kind: PointerKind,
  * wherever the pointer goes.
  */
 export function grab(position: u32, handler: (event: PointerEvent) => void): Listener {
-  return new Listener(PointerKind.Down, (event) => {
-    handler(event);
-    return Answer.Capture;
-  }, position);
+  return new Listener(
+    PointerKind.Down,
+    (event) => {
+      handler(event);
+      return Answer.Capture;
+    },
+    position
+  );
 }
 
 /**
@@ -252,16 +276,28 @@ export class Rendering {
   /** What it hears of the keyboard, matched by place as `listeners` are. */
   keys: Array<KeyListener>;
 
-  new(this.template, this.values, this.content, this.listeners, this.keys = []);
+  new(this.template, this.values, this.content, this.listeners, this.keys = []) {}
 
   /** The same rendering, hearing `listeners`. */
   hearing(listeners: Array<Listener>): Rendering {
-    return new Rendering(this.template, this.values, this.content, listeners, this.keys);
+    return new Rendering(
+      this.template,
+      this.values,
+      this.content,
+      listeners,
+      this.keys
+    );
   }
 
   /** The same rendering, hearing `keys` while the focus is in the widget. */
   hearingKeys(keys: Array<KeyListener>): Rendering {
-    return new Rendering(this.template, this.values, this.content, this.listeners, keys);
+    return new Rendering(
+      this.template,
+      this.values,
+      this.content,
+      this.listeners,
+      keys
+    );
   }
 }
 
@@ -288,7 +324,7 @@ export function holds(template: Template, content: Array<Array<Widget>>): Render
 class Hearing {
   var handler: Handler;
 
-  new(this.handler);
+  new(this.handler) {}
 }
 
 /**
@@ -310,7 +346,7 @@ export enum KeyAnswer {
    * The handler used the key. Nobody further along the path is offered it, and
    * the host does not act on it.
    */
-  Used,
+  Used
 }
 
 /** What a widget does with a key. */
@@ -325,7 +361,7 @@ export class KeyListener {
   position: u32;
   phase: Phase;
 
-  new(this.handler, this.position = 0, this.phase = Phase.Bubble);
+  new(this.handler, this.position = 0, this.phase = Phase.Bubble) {}
 }
 
 /**
@@ -334,20 +370,22 @@ export class KeyListener {
  * path, and the host after them, still get it.
  */
 export function onKey(key: String, handler: () => void): KeyListener {
-  return new KeyListener((event) => {
-    if (event.down && event.key == key) {
-      handler();
-      return KeyAnswer.Used;
+  return new KeyListener(
+    (event) => {
+      if (event.down && event.key == key) {
+        handler();
+        return KeyAnswer.Used;
+      }
+      return KeyAnswer.Pass;
     }
-    return KeyAnswer.Pass;
-  });
+  );
 }
 
 /** The handler one keyboard listener's events go to. */
 class KeyHearing {
   var handler: KeyHandler;
 
-  new(this.handler);
+  new(this.handler) {}
 }
 
 /**
@@ -401,9 +439,15 @@ async function pump(events: Stream<Delivery>, hearing: Hearing): Future<void> {
 /** Start pumping a single pointer listener on `node`. */
 export function startPointerListener(node: Node, listener: Listener): void {
   let hearing = new Hearing(listener.handler);
-  pump(node.listenPointer(listener.position, listener.kind, listener.scope,
-                          listener.phase),
-       hearing);
+  pump(
+    node.listenPointer(
+      listener.position,
+      listener.kind,
+      listener.scope,
+      listener.phase
+    ),
+    hearing
+  );
 }
 
 /** Start pumping a single keyboard listener on `node`. */
@@ -414,10 +458,10 @@ export function startKeyListener(node: Node, listener: KeyListener): void {
 
 /** What a widget last hung in one slot: the widgets, and the nodes they got. */
 class Hung {
-  var children: Array<Widget>;
-  var nodes: Array<Node>;
+  children: Array<Widget>;
+  nodes: Array<Node>;
 
-  new(this.children, this.nodes);
+  new(this.children, this.nodes) {}
 }
 
 /**
@@ -514,9 +558,15 @@ export abstract class Widget extends WidgetBase {
       for (let listener in listeners) {
         let hearing = new Hearing(listener.handler);
         this.#listening.push(hearing);
-        pump(node.listenPointer(listener.position, listener.kind, listener.scope,
-                                listener.phase),
-             hearing);
+        pump(
+          node.listenPointer(
+            listener.position,
+            listener.kind,
+            listener.scope,
+            listener.phase
+          ),
+          hearing
+        );
       }
       return;
     }
@@ -611,23 +661,26 @@ export abstract class Widget extends WidgetBase {
       // The host hands back the same nodes when the count has not changed, so a
       // slot whose children are the same is left entirely alone — the children
       // keep their nodes and the diffing each one does still holds.
-      var before: Hung | null = null;
-      if (slot < this.#hung.length) {
-        before = this.#hung[slot];
-      }
-      let remade = rebuilt || before == null ||
-          before.children.length != children.length;
+      let before: Hung | null = if (slot < this.#hung.length) {
+        this.#hung[slot];
+      } else {
+        null;
+      };
+      let remade = rebuilt
+        || before == null
+        || before.children.length != children.length;
 
-      var nodes: Array<Node> = [];
-      if (remade) {
-        nodes = node.content(slot as u32, children.length as u32);
-      } else if (before != null) {
-        nodes = before.nodes;
-      }
+      let nodes: Array<Node> = if (remade) {
+        node.content(slot as u32, children.length as u32);
+      } else {
+        before?.nodes ?? [];
+      };
 
       var position = 0;
       for (let child in children) {
-        let moved = remade || before == null || before.children[position] != child;
+        let moved = remade
+          || before == null
+          || before.children[position] != child;
         if (moved) {
           child.placeIn(nodes[position]);
         }
