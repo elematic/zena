@@ -16,12 +16,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::listeners::{DeliveryRecord, HostReply, KeyDeliveryRecord, Listeners, Replies};
-use super::platform::PlatformRuntime;
+use super::platform::{PlatformRuntime, TemplateRef};
 use super::style::{
     Condition, Declaration, FactKind, PropertyDef, Reach, StyleKey, StylesheetDef, Watchers,
 };
 use crate::ui::events::{Phase, PointerKind, Scope};
-use crate::ui::scene::{Hole, TemplateRef, TextSelection};
+use crate::ui::scene::{Hole, TextSelection};
 use crate::ui::surface::Wake;
 use crate::ui::text::TextEngine;
 use crate::ui::types::{Content, Measured, Node, Rect, Size, TextStyle};

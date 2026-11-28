@@ -2,22 +2,58 @@
  * Shared logical scene graph state and helpers for the ZenaFX platform component.
  */
 import {
-  Box, BoxStyle, Color, Cursor, Edges, Flex, Flow, Layout, LayoutFlex, LayoutFlow,
-  Length, LengthAuto, LengthPx, LengthPercent, NodeStyle, NodeStyleNothing,
-  NodeStyleFill, NodeStyleText, Overflow, Axis, Justify, Align, TextAlign,
-  Rect, TextContent, TextStyle, WatchFlags,
-  watchFlagsHovered, watchFlagsPressed, watchFlagsFocused,
-  RenderNodeDef, ChildrenOp, WatchedOp, RenderOp, RenderOpSetChildren,
-  RenderOpSetWatched, apply, bounds as coreBounds,
+  Box,
+  BoxStyle,
+  Color,
+  Cursor,
+  Edges,
+  Flex,
+  Flow,
+  Layout,
+  LayoutFlex,
+  LayoutFlow,
+  Length,
+  LengthAuto,
+  LengthPx,
+  LengthPercent,
+  NodeStyle,
+  NodeStyleNothing,
+  NodeStyleFill,
+  NodeStyleText,
+  Overflow,
+  Axis,
+  Justify,
+  Align,
+  TextAlign,
+  Rect,
+  TextStyle,
+  WatchFlags,
+  RenderNodeDef,
+  ChildrenOp,
+  WatchedOp,
+  RenderOp,
+  RenderOpSetChildren,
+  RenderOpSetWatched,
+  apply,
+  bounds as coreBounds,
 } from 'zenafx:core/render';
 import {
-  Declaration, Reach, Restyle, RestyleFill, RestyleText, State,
-  StyleValue, StyleValueFlag, StyleValueNumber, StyleValueLength,
-  StyleValueColor, StyleValueKeyword, StyleValueText,
-  TemplateDef, PointerKind, Scope, Phase,
+  Declaration,
+  Reach,
+  StyleValue,
+  StyleValueFlag,
+  StyleValueNumber,
+  StyleValueLength,
+  StyleValueColor,
+  StyleValueKeyword,
+  StyleValueText,
+  TemplateDef,
+  PointerKind,
+  Scope,
+  Phase,
 } from 'zenafx:platform/runtime';
-import { GrowableArray, HashMap } from 'zena:collections';
-import { Option, Some, none } from 'zena:core';
+import {GrowableArray, HashMap} from 'zena:collections';
+import {Option, Some, none} from 'zena:core';
 
 export let defaultBox = new Box(
   new LengthAuto(),
@@ -26,11 +62,11 @@ export let defaultBox = new Box(
   1.0,
   new Edges(0.0, 0.0, 0.0, 0.0),
   Overflow.Clip,
-  Overflow.Clip,
+  Overflow.Clip
 );
 
 export let defaultLayout: Layout = new LayoutFlex(
-  new Flex(Axis.Column, Justify.Start, Align.Start, 0.0),
+  new Flex(Axis.Column, Justify.Start, Align.Start, 0.0)
 );
 
 export let defaultColor = new Color(0.0, 0.0, 0.0, 1.0);
@@ -39,15 +75,7 @@ export final class Interior {
   templateId: u32;
   /** Logical node IDs parallel to `TemplateDef.nodes`. `nodes[0]` is self. */
   nodes: FixedArray<u32>;
-  new(this.templateId, this.nodes);
-}
-
-export final class ResolvedStateOverride {
-  when: State;
-  /** Logical node ID whose state is tested. */
-  ofNode: u32;
-  style: Restyle;
-  new(this.when, this.ofNode, this.style);
+  new(this.templateId, this.nodes) {}
 }
 
 export final class PointerListenerReg {
@@ -55,19 +83,19 @@ export final class PointerListenerReg {
   kind: PointerKind;
   inScope: Scope;
   at: Phase;
-  new(this.id, this.kind, this.inScope, this.at);
+  new(this.id, this.kind, this.inScope, this.at) {}
 }
 
 export final class KeyListenerReg {
   id: u32;
   at: Phase;
-  new(this.id, this.at);
+  new(this.id, this.at) {}
 }
 
 export final class AttachedSheet {
   sheetId: u32;
   reach: Reach;
-  new(this.sheetId, this.reach);
+  new(this.sheetId, this.reach) {}
 }
 
 export final class LogicalNode {
@@ -104,9 +132,6 @@ export final class LogicalNode {
   var resolvedUnselectable: boolean;
   var watchedFlags: u32;
 
-  // Legacy stopgap state-style overrides
-  stateStyles: GrowableArray<ResolvedStateOverride>;
-
   // Style engine per-node state (`docs/design/zenafx-styles.md`)
   flags: HashMap<u32, boolean>;
   numbers: HashMap<u32, f32>;
@@ -135,45 +160,7 @@ export final class LogicalNode {
   var pointerListeners: GrowableArray<PointerListenerReg>;
   var keyListeners: GrowableArray<KeyListenerReg>;
 
-  new(this.id, this.renderId, this.isSlot, this.guestOwned)
-    : parent = 0 as u32,
-      interiorOwner = 0 as u32,
-      scopeOwner = 0 as u32,
-      slotIndex = -1,
-      children = new GrowableArray<u32>(),
-      interior = null,
-      ownBox = defaultBox,
-      layout = defaultLayout,
-      baseStyle = new NodeStyleNothing(),
-      ownCursor = none,
-      focusable = false,
-      editable = false,
-      ownUnselectable = false,
-      flushedBox = defaultBox,
-      flushedLayout = defaultLayout,
-      activeStyle = new NodeStyleNothing(),
-      resolvedCursor = Cursor.Default,
-      resolvedUnselectable = false,
-      watchedFlags = 0 as u32,
-      stateStyles = new GrowableArray<ResolvedStateOverride>(),
-      flags = new HashMap<u32, boolean>(),
-      numbers = new HashMap<u32, f32>(),
-      attachedSheets = new GrowableArray<AttachedSheet>(),
-      inlineDecls = new GrowableArray<Declaration>(),
-      hasSize = false,
-      measuredWidth = 0.0,
-      measuredHeight = 0.0,
-      hasScroll = false,
-      scrollX = 0.0,
-      scrollY = 0.0,
-      scrollRangeX = 0.0,
-      scrollRangeY = 0.0,
-      ownOrdinary = new HashMap<u32, StyleValue>(),
-      ownDefault = new HashMap<u32, StyleValue>(),
-      effectiveOrdinary = new HashMap<u32, StyleValue>(),
-      effectiveDefault = new HashMap<u32, StyleValue>(),
-      pointerListeners = new GrowableArray<PointerListenerReg>(),
-      keyListeners = new GrowableArray<KeyListenerReg>();
+  new(this.id, this.renderId, this.isSlot, this.guestOwned) : parent = 0 as u32, interiorOwner = 0 as u32, scopeOwner = 0 as u32, slotIndex = -1, children = new GrowableArray<u32>(), interior = null, ownBox = defaultBox, layout = defaultLayout, baseStyle = new NodeStyleNothing(), ownCursor = none, focusable = false, editable = false, ownUnselectable = false, flushedBox = defaultBox, flushedLayout = defaultLayout, activeStyle = new NodeStyleNothing(), resolvedCursor = Cursor.Default, resolvedUnselectable = false, watchedFlags = 0 as u32, flags = new HashMap<u32, boolean>(), numbers = new HashMap<u32, f32>(), attachedSheets = new GrowableArray<AttachedSheet>(), inlineDecls = new GrowableArray<Declaration>(), hasSize = false, measuredWidth = 0.0, measuredHeight = 0.0, hasScroll = false, scrollX = 0.0, scrollY = 0.0, scrollRangeX = 0.0, scrollRangeY = 0.0, ownOrdinary = new HashMap<u32, StyleValue>(), ownDefault = new HashMap<u32, StyleValue>(), effectiveOrdinary = new HashMap<u32, StyleValue>(), effectiveDefault = new HashMap<u32, StyleValue>(), pointerListeners = new GrowableArray<PointerListenerReg>(), keyListeners = new GrowableArray<KeyListenerReg>() {}
 }
 
 // ============================================================================
@@ -189,9 +176,6 @@ export let renderToLogical = new HashMap<u32, u32>();
 export let templates = new HashMap<u32, TemplateDef>();
 export let listenerOwner = new HashMap<u32, u32>();
 export let endedListeners = new GrowableArray<u32>();
-
-/** Nodes that carry at least one legacy `StateOverride`, for fast restyle checks. */
-export let styledNodes = new GrowableArray<u32>();
 
 /** Current target logical node IDs tracked from `CoreEvent`s (`0` = none). */
 export var hoveredLogical = 0 as u32;
@@ -238,7 +222,7 @@ export function allocRenderId() {
 }
 
 export function getNode(id: u32): LogicalNode | null {
-  if (id == (0 as u32)) {
+  if (id == 0 as u32) {
     return null;
   }
   if (let (true, found) = nodes.get(id)) {
@@ -252,7 +236,7 @@ export function resolveTarget(hostId: u32, target: u32): LogicalNode | null {
   if (host == null) {
     return null;
   }
-  if (target == (0 as u32)) {
+  if (target == 0 as u32) {
     return host;
   }
   let interior = host.interior;
@@ -297,7 +281,7 @@ export function makeRenderDef(node: LogicalNode) {
     node.focusable,
     node.editable,
     node.resolvedUnselectable,
-    node.watchedFlags as WatchFlags,
+    node.watchedFlags as WatchFlags
   );
 }
 
@@ -306,7 +290,7 @@ export function nearestRenderLogical(id: u32): LogicalNode | null {
   var cur = getNode(id);
   while (cur != null) {
     let n = cur;
-    if (!n.isSlot && n.renderId != (0 as u32)) {
+    if (!n.isSlot && n.renderId != 0 as u32) {
       return n;
     }
     cur = getNode(n.parent);
@@ -328,11 +312,11 @@ export function effectiveParent(node: LogicalNode): LogicalNode | null {
 }
 
 export function isAtOrBeneath(leafId: u32, ancestorId: u32): boolean {
-  if (leafId == (0 as u32) || ancestorId == (0 as u32)) {
+  if (leafId == 0 as u32 || ancestorId == 0 as u32) {
     return false;
   }
   var cur = leafId;
-  while (cur != (0 as u32)) {
+  while (cur != 0 as u32) {
     if (cur == ancestorId) {
       return true;
     }
@@ -345,18 +329,8 @@ export function isAtOrBeneath(leafId: u32, ancestorId: u32): boolean {
   return false;
 }
 
-export function stateBit(s: State) {
-  if (s == State.Hovered) {
-    return watchFlagsHovered as u32;
-  }
-  if (s == State.Pressed) {
-    return watchFlagsPressed as u32;
-  }
-  return watchFlagsFocused as u32;
-}
-
 export function addWatchFlag(targetId: u32, bit: u32, ops: GrowableArray<RenderOp>) {
-  if (bit == (0 as u32)) {
+  if (bit == 0 as u32) {
     return;
   }
   let renderNode = nearestRenderLogical(targetId);
@@ -367,39 +341,10 @@ export function addWatchFlag(targetId: u32, bit: u32, ops: GrowableArray<RenderO
   let next = rn.watchedFlags | bit;
   if (next != rn.watchedFlags) {
     rn.watchedFlags = next;
-    ops.push(new RenderOpSetWatched(new WatchedOp(rn.renderId, next as WatchFlags)));
+    ops.push(
+      new RenderOpSetWatched(new WatchedOp(rn.renderId, next as WatchFlags))
+    );
   }
-}
-
-export function stateHolds(when: State, ofNode: u32) {
-  if (when == State.Hovered) {
-    return isAtOrBeneath(hoveredLogical, ofNode);
-  }
-  if (when == State.Pressed) {
-    return isAtOrBeneath(pressedLogical, ofNode);
-  }
-  return isAtOrBeneath(focusedLogical, ofNode);
-}
-
-export function computeLegacyActiveStyle(node: LogicalNode): NodeStyle {
-  var i = node.stateStyles.length - 1;
-  while (i >= 0) {
-    let ov = node.stateStyles[i];
-    if (stateHolds(ov.when, ov.ofNode)) {
-      if (ov.style is RestyleFill) {
-        return new NodeStyleFill((ov.style as RestyleFill).value);
-      }
-      if (ov.style is RestyleText) {
-        let ts = (ov.style as RestyleText).value;
-        if (node.baseStyle is NodeStyleText) {
-          let tc = (node.baseStyle as NodeStyleText).value;
-          return new NodeStyleText(new TextContent(tc.content, ts));
-        }
-      }
-    }
-    i -= 1;
-  }
-  return node.baseStyle;
 }
 
 /** Collect flattened concrete render IDs for all children of `node`, splicing slots. */
@@ -412,14 +357,14 @@ export function collectFlatRenderChildren(node: LogicalNode, out: GrowableArray<
     let child = c;
     if (child.isSlot) {
       collectFlatRenderChildren(child, out);
-    } else if (child.renderId != (0 as u32)) {
+    } else if (child.renderId != 0 as u32) {
       out.push(child.renderId);
     }
   }
 }
 
 export function emitFlatChildren(boxNode: LogicalNode, ops: GrowableArray<RenderOp>) {
-  if (boxNode.isSlot || boxNode.renderId == (0 as u32)) {
+  if (boxNode.isSlot || boxNode.renderId == 0 as u32) {
     return;
   }
   let flat = new GrowableArray<u32>();
@@ -540,7 +485,8 @@ export function nodeStyleEqual(a: NodeStyle, b: NodeStyle): boolean {
     return boxStyleEqual(a.value, b.value);
   }
   if (a is NodeStyleText && b is NodeStyleText) {
-    return a.value.content == b.value.content && textStyleEqual(a.value.style, b.value.style);
+    return a.value.content == b.value.content
+      && textStyleEqual(a.value.style, b.value.style);
   }
   return false;
 }

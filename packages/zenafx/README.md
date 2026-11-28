@@ -256,35 +256,25 @@ The handlers run on the component's thread, after the window's thread has moved
 on. When one changes the tree, the `render` that changes it wakes the window for
 a frame.
 
-### State styles under the pointer
+### Interactive styles under the pointer
 
 The button has no handler for the pointer arriving or leaving, and no field
-saying whether it is hovered. Its template declares its state styles for each
-case, beside its bindings:
+saying whether it is hovered. Its style rules declare conditional overrides with
+`When(hovered)` and `When(pressed)` via `zenafx:host/style`:
 
 ```zena
-[new StateStyle(0 as u32, State.Hovered, 0 as u32, new RestyleFill(hoveredStyle)),
- new StateStyle(0 as u32, State.Pressed, 0 as u32, new RestyleFill(pressedStyle))]
-```
-
-```wit
-record state-style {
-  node: u32,      // the node that changes
-  when: state,    // hovered, pressed
-  of: u32,        // the node whose state is read
-  style: restyle, // a box-style, or a text-style
+Style {
+  background: buttonIdle,
+  When(hovered) { background: buttonHover }
+  When(pressed) { background: buttonPressed }
 }
 ```
 
-The host already knows which node the pointer is over, since it is what finds
-it, so it draws whichever state style holds. A hover or a press that only
-changes a node's style costs a frame and wakes nobody: `tests/button.rs` takes
-the button from resting to hovered to pressed and back, and the only event
-written to the component is the `down` it listens for.
-
-`node` and `of` are separate because a label can change while the button round
-it is hovered. A state holds for a node when the pointer is over it or anything
-beneath it, so the button stays hovered while the pointer is on its label.
+The platform component derives watch flags for the native core from the active
+stylesheets, and recomputes styles when hover, press, or focus changes. A hover
+or a press that only changes a node's style costs a frame and wakes nobody:
+`tests/button.rs` takes the button from resting to hovered to pressed and back,
+and the only event written to the component is the `down` it listens for.
 
 A frame also notices when the tree moved and the pointer did not. If a layout
 change slides a different node under a still pointer, the frame that solves the

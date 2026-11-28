@@ -34,7 +34,7 @@ pub mod listeners;
 pub mod platform;
 pub mod style;
 
-pub use platform::PlatformRuntime;
+pub use platform::{PlatformRuntime, TemplateDef, TemplateRef};
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -600,7 +600,7 @@ mod tests {
 
     use super::*;
     use crate::ui::events::Modifiers;
-    use crate::ui::scene::{NodeDef, NodeStyle, TemplateDef, TemplateRef};
+    use crate::ui::scene::{NodeDef, NodeStyle};
     use crate::ui::types::{Layout, OwnBox};
     use listeners::{Answer, KeyDeliveryRecord};
 
@@ -626,7 +626,6 @@ mod tests {
                     unselectable: false,
                 }],
                 bindings: vec![],
-                states: vec![],
             }),
             vec![],
         )

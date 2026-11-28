@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
-use wasmtime::component::{Component, Instance, Linker, TypedFunc};
+use wasmtime::component::{Component, ComponentType, Instance, Lift, Linker, Lower, TypedFunc};
 use wasmtime::{Engine, Store, StoreContextMut};
 
 use super::style::{
@@ -21,9 +21,29 @@ use super::style::{
 };
 use zenafx_render::core::{CoreEvent, RenderCore, RenderOp};
 use zenafx_render::events::{Delivery, KeyDefault, KeyEvent, Phase, PointerInput, PointerKind, Scope};
-use zenafx_render::scene::{Hole, TemplateRef, TextSelection};
+use zenafx_render::scene::{Binding, Hole, NodeDef, TextSelection};
 use zenafx_render::text::TextEngine;
 use zenafx_render::types::{Command, Rect, Size};
+
+/// A template, the first time it is used (`zenafx:host/scene` and
+/// `zenafx:platform/runtime`).
+#[derive(Clone, Debug, PartialEq, ComponentType, Lift, Lower)]
+#[component(record)]
+pub struct TemplateDef {
+    pub id: u32,
+    pub nodes: Vec<NodeDef>,
+    pub bindings: Vec<Binding>,
+}
+
+/// A template reference: either an already-sent ID or a fresh definition.
+#[derive(Clone, Debug, PartialEq, ComponentType, Lift, Lower)]
+#[component(variant)]
+pub enum TemplateRef {
+    #[component(name = "known")]
+    Known(u32),
+    #[component(name = "fresh")]
+    Fresh(TemplateDef),
+}
 
 mod platform_bundle {
     include!(concat!(env!("OUT_DIR"), "/platform_bundle.rs"));
