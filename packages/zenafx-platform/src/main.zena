@@ -52,10 +52,10 @@ import {
   BindingValueTextStyle,
   BindingValueBox,
   BindingValueLayout,
+  BindingUpdate,
   Condition,
   Declaration,
-  FactKind,
-  Hole,
+  AttributeKind,
   NodeDef,
   Phase,
   PointerEvent,
@@ -115,13 +115,14 @@ import {
   styleEngineActive,
   markStyleEngineActive,
   definePropertyDef,
-  defineFactKind,
+  defineAttributeKind,
   defineStylesheetDef,
   declsWatchBits,
   attachStylesheetToNode,
   detachStylesheetFromNode,
   refreshStyleTree,
   refreshFromNode,
+  refreshDirtyNodes,
   applyInheritedScopeWatchBits,
   queryResolvedProperty,
   registerConditionWatcher,
@@ -285,8 +286,8 @@ function applyNodeDef(node: LogicalNode, def: NodeDef, ops: GrowableArray<Render
   }
 }
 
-function applyHole(interior: Interior, tpl: TemplateDef, hole: Hole, ops: GrowableArray<RenderOp>) {
-  let bIdx = hole.binding as i32;
+function applyBindingUpdate(interior: Interior, tpl: TemplateDef, update: BindingUpdate, ops: GrowableArray<RenderOp>) {
+  let bIdx = update.binding as i32;
   if (bIdx < 0 || bIdx >= tpl.bindings.length) {
     return;
   }
@@ -300,8 +301,8 @@ function applyHole(interior: Interior, tpl: TemplateDef, hole: Hole, ops: Growab
     return;
   }
   let node = target;
-  if (hole.value is BindingValueContent) {
-    let text = (hole.value as BindingValueContent).value;
+  if (update.value is BindingValueContent) {
+    let text = (update.value as BindingValueContent).value;
     if (node.baseStyle is NodeStyleText) {
       let old = (node.baseStyle as NodeStyleText).value;
       node.baseStyle = new NodeStyleText(new TextContent(text, old.style));
@@ -310,8 +311,8 @@ function applyHole(interior: Interior, tpl: TemplateDef, hole: Hole, ops: Growab
     if (!node.isSlot && node.renderId != 0 as u32) {
       ops.push(new RenderOpSetContent(new ContentOp(node.renderId, text)));
     }
-  } else if (hole.value is BindingValueStyle) {
-    let bs = (hole.value as BindingValueStyle).value;
+  } else if (update.value is BindingValueStyle) {
+    let bs = (update.value as BindingValueStyle).value;
     node.baseStyle = new NodeStyleFill(bs);
     node.activeStyle = node.baseStyle;
     if (!node.isSlot && node.renderId != 0 as u32) {
@@ -319,8 +320,8 @@ function applyHole(interior: Interior, tpl: TemplateDef, hole: Hole, ops: Growab
         new RenderOpSetStyle(new StyleOp(node.renderId, node.activeStyle))
       );
     }
-  } else if (hole.value is BindingValueTextStyle) {
-    let ts = (hole.value as BindingValueTextStyle).value;
+  } else if (update.value is BindingValueTextStyle) {
+    let ts = (update.value as BindingValueTextStyle).value;
     if (node.baseStyle is NodeStyleText) {
       let old = (node.baseStyle as NodeStyleText).value;
       node.baseStyle = new NodeStyleText(new TextContent(old.content, ts));
@@ -329,15 +330,15 @@ function applyHole(interior: Interior, tpl: TemplateDef, hole: Hole, ops: Growab
     if (!node.isSlot && node.renderId != 0 as u32) {
       ops.push(new RenderOpSetTextStyle(new TextStyleOp(node.renderId, ts)));
     }
-  } else if (hole.value is BindingValueBox) {
-    let bx = (hole.value as BindingValueBox).value;
+  } else if (update.value is BindingValueBox) {
+    let bx = (update.value as BindingValueBox).value;
     node.ownBox = bx;
     node.flushedBox = bx;
     if (!node.isSlot && node.renderId != 0 as u32) {
       ops.push(new RenderOpSetBox(new BoxOp(node.renderId, bx)));
     }
-  } else if (hole.value is BindingValueLayout) {
-    let lay = (hole.value as BindingValueLayout).value;
+  } else if (update.value is BindingValueLayout) {
+    let lay = (update.value as BindingValueLayout).value;
     let sameKind = node.layout is LayoutFlex && lay is LayoutFlex
       || node.layout is LayoutFlow && lay is LayoutFlow;
     if (sameKind) {
@@ -468,7 +469,7 @@ export function dropNode(id: u32): boolean {
   return true;
 }
 
-export function render(id: u32, template: TemplateRef, holes: Array<Hole>): void {
+export function render(id: u32, template: TemplateRef, updates: Array<BindingUpdate>): void {
   let hostOpt = getNode(id);
   if (hostOpt == null) {
     return;
@@ -499,8 +500,8 @@ export function render(id: u32, template: TemplateRef, holes: Array<Hole>): void
   let existing = host.interior;
   if (existing != null && existing.templateId == tplId) {
     let intObj = existing;
-    for (var i = 0; i < holes.length; i += 1) {
-      applyHole(intObj, tplDef, holes[i], ops);
+    for (var i = 0; i < updates.length; i += 1) {
+      applyBindingUpdate(intObj, tplDef, updates[i], ops);
     }
     if (styleEngineActive) {
       refreshFromNode(host, ops);
@@ -587,8 +588,8 @@ export function render(id: u32, template: TemplateRef, holes: Array<Hole>): void
   let interior = new Interior(tplId, intNodes);
   host.interior = interior;
 
-  for (var i = 0; i < holes.length; i += 1) {
-    applyHole(interior, tplDef, holes[i], ops);
+  for (var i = 0; i < updates.length; i += 1) {
+    applyBindingUpdate(interior, tplDef, updates[i], ops);
   }
 
   if (styleEngineActive) {
@@ -871,26 +872,46 @@ export function select(id: u32, target: u32, to: TextSelection): boolean {
   return true;
 }
 
+function collectBranchDiffRoots(oldId: u32, nextId: u32, out: GrowableArray<u32>) {
+  let oldPath = logicalPath(oldId);
+  let newPath = logicalPath(nextId);
+  var common = 0;
+  while (common < oldPath.length
+    && common < newPath.length
+    && oldPath[common] == newPath[common]) {
+    common += 1;
+  }
+  if (common < oldPath.length) {
+    out.push(oldPath[common]);
+  }
+  if (common < newPath.length) {
+    out.push(newPath[common]);
+  }
+}
+
 export function onCoreEvents(events: Array<CoreEvent>): boolean {
-  var stateChanged = false;
+  let dirty = new GrowableArray<u32>();
   for (let ev in events) {
     if (ev is CoreEventHoverTarget) {
       let next = logicalForRender(ev.value);
       if (next != hoveredLogical) {
+        let prev = hoveredLogical;
         setHoveredLogical(next);
-        stateChanged = true;
+        collectBranchDiffRoots(prev, next, dirty);
       }
     } else if (ev is CoreEventPressTarget) {
       let next = logicalForRender(ev.value);
       if (next != pressedLogical) {
+        let prev = pressedLogical;
         setPressedLogical(next);
-        stateChanged = true;
+        collectBranchDiffRoots(prev, next, dirty);
       }
     } else if (ev is CoreEventFocusTarget) {
       let next = logicalForRender(ev.value);
       if (next != focusedLogical) {
+        let prev = focusedLogical;
         setFocusedLogical(next);
-        stateChanged = true;
+        collectBranchDiffRoots(prev, next, dirty);
       }
     } else if (ev is CoreEventSizesChanged) {
       for (let ns in ev.value) {
@@ -903,7 +924,7 @@ export function onCoreEvents(events: Array<CoreEvent>): boolean {
             n.hasSize = true;
             n.measuredWidth = ns.width;
             n.measuredHeight = ns.height;
-            stateChanged = true;
+            dirty.push(lid);
           }
         }
       }
@@ -922,17 +943,17 @@ export function onCoreEvents(events: Array<CoreEvent>): boolean {
             n.scrollY = sc.scrollY;
             n.scrollRangeX = sc.reachX;
             n.scrollRangeY = sc.reachY;
-            stateChanged = true;
+            dirty.push(lid);
           }
         }
       }
     }
   }
-  if (!stateChanged || !styleEngineActive) {
+  if (dirty.length == 0 || !styleEngineActive) {
     return false;
   }
   let ops = new GrowableArray<RenderOp>();
-  let changed = refreshStyleTree(ops);
+  let changed = refreshDirtyNodes(dirty, ops);
   flushOps(ops);
   return changed;
 }
@@ -1115,8 +1136,8 @@ export function defineProperty(def: PropertyDef): u32 {
   return definePropertyDef(def);
 }
 
-export function defineFact(kind: FactKind): u32 {
-  return defineFactKind(kind);
+export function defineAttribute(kind: AttributeKind): u32 {
+  return defineAttributeKind(kind);
 }
 
 export function defineStylesheet(def: StylesheetDef): void {

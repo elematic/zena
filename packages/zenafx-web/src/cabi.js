@@ -11,7 +11,7 @@ const textEncoder = new TextEncoder();
 // Canonical ABI struct sizes (bytes)
 export const CABI_NODE_DEF_SIZE = 132;
 export const CABI_BINDING_SIZE = 8;
-export const CABI_HOLE_SIZE = 60;
+export const CABI_BINDING_UPDATE_SIZE = 60;
 export const CABI_DELIVERY_SIZE = 24;
 export const CABI_KEY_DELIVERY_SIZE = 44;
 export const CABI_RENDER_OP_SIZE = 132;
@@ -660,15 +660,21 @@ export const copyBindingsTo = (srcMem, srcPtr, count, dstMem, dstRealloc) => {
   return {ptr, len: count >>> 0};
 };
 
-export const copyHolesTo = (srcMem, srcPtr, count, dstMem, dstRealloc) => {
+export const copyBindingUpdatesTo = (
+  srcMem,
+  srcPtr,
+  count,
+  dstMem,
+  dstRealloc,
+) => {
   if (count === 0) return {ptr: 0, len: 0};
-  const byteLen = count * CABI_HOLE_SIZE;
+  const byteLen = count * CABI_BINDING_UPDATE_SIZE;
   const dstPtr = copyRawBytes(srcMem, srcPtr, byteLen, 4, dstMem, dstRealloc);
 
   const srcView = new DataView(srcMem.buffer);
   const patches = [];
   for (let i = 0; i < count; i++) {
-    const sOff = (srcPtr >>> 0) + i * CABI_HOLE_SIZE;
+    const sOff = (srcPtr >>> 0) + i * CABI_BINDING_UPDATE_SIZE;
     const tag = srcView.getUint8(sOff + 4);
     // tag=0: content(string @8..16), tag=2: text-style(family string @8..16)
     if (tag === 0 || tag === 2) {
@@ -681,7 +687,7 @@ export const copyHolesTo = (srcMem, srcPtr, count, dstMem, dstRealloc) => {
   if (patches.length > 0) {
     const dstView = new DataView(dstMem.buffer);
     for (const p of patches) {
-      const dOff = dstPtr + p.i * CABI_HOLE_SIZE;
+      const dOff = dstPtr + p.i * CABI_BINDING_UPDATE_SIZE;
       dstView.setUint32(dOff + 8, p.copied.ptr, true);
       dstView.setUint32(dOff + 12, p.copied.len, true);
     }

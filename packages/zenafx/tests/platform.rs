@@ -5,13 +5,13 @@
 use std::path::PathBuf;
 
 use zenafx::loader::style::{
-    BuiltinProperty, Condition, Declaration, HostFact, Reach, Rule, StyleKey, StyleValue,
+    BuiltinProperty, Condition, Declaration, HostAttribute, Reach, Rule, StyleKey, StyleValue,
     StylesheetDef,
 };
-use zenafx::loader::{PlatformRuntime, TemplateDef, TemplateRef, engine};
+use zenafx::loader::{BindingUpdate, PlatformRuntime, TemplateDef, TemplateRef, engine};
 use zenafx_render::events::{Phase, PointerInput, PointerKind, Scope};
 use zenafx_render::scene::{
-    Binding, BindingTarget, BindingValue, Cursor, Hole, NodeDef, NodeStyle, TextContent,
+    Binding, BindingTarget, BindingValue, Cursor, NodeDef, NodeStyle, TextContent,
 };
 use zenafx_render::types::{
     Align, Axis, BoxStyle, Color, Command, Edges, Flex, Justify, Layout, Length, OwnBox, Quad,
@@ -196,7 +196,7 @@ fn templates_slots_and_hole_patching_flatten_into_render_core() {
     rt.render(
         root,
         TemplateRef::Known(1),
-        vec![Hole {
+        vec![BindingUpdate {
             binding: 0,
             value: BindingValue::Style(BoxStyle {
                 background: Some(yellow),
@@ -322,8 +322,8 @@ fn hover_and_press_restyle_and_logical_event_routing_across_slots() {
     rt.define_stylesheet(StylesheetDef {
         id: 1,
         conditions: vec![
-            Condition::Flag(StyleKey::Host(HostFact::Hovered)),
-            Condition::Flag(StyleKey::Host(HostFact::Pressed)),
+            Condition::Flag(StyleKey::Host(HostAttribute::Hovered)),
+            Condition::Flag(StyleKey::Host(HostAttribute::Pressed)),
         ],
         rules: vec![
             Rule {

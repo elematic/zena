@@ -48,7 +48,7 @@ pub struct PropertyDef {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ComponentType, Lift, Lower)]
 #[component(enum)]
 #[repr(u8)]
-pub enum FactKind {
+pub enum AttributeKind {
     #[component(name = "flag")]
     Flag,
     #[component(name = "number")]
@@ -58,7 +58,7 @@ pub enum FactKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ComponentType, Lift, Lower)]
 #[component(enum)]
 #[repr(u8)]
-pub enum HostFact {
+pub enum HostAttribute {
     #[component(name = "text")]
     Text,
     #[component(name = "box")]
@@ -151,7 +151,7 @@ pub enum BuiltinProperty {
 #[component(variant)]
 pub enum StyleKey {
     #[component(name = "host")]
-    Host(HostFact),
+    Host(HostAttribute),
     #[component(name = "builtin")]
     Builtin(BuiltinProperty),
     #[component(name = "custom")]
@@ -175,8 +175,8 @@ pub enum StyleValue {
     Text(String),
     #[component(name = "use-prop")]
     UseProp(StyleKey),
-    #[component(name = "use-fact")]
-    UseFact(StyleKey),
+    #[component(name = "use-attribute")]
+    UseAttribute(StyleKey),
 }
 
 #[derive(Clone, Debug, PartialEq, ComponentType, Lift, Lower)]

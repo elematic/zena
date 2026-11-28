@@ -503,7 +503,7 @@ export class ZenaFxComponentRunner {
       'define-property': (kind, inherits) =>
         this.#platform.defineProperty(kind, inherits !== 0),
 
-      'define-fact': (kind) => this.#platform.defineFact(kind),
+      'define-attribute': (kind) => this.#platform.defineAttribute(kind),
 
       'define-stylesheet': (id, condsPtr, condsLen, rulesPtr, rulesLen) => {
         if (this.#guestMemory === null) {

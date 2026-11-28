@@ -34,7 +34,7 @@ pub mod listeners;
 pub mod platform;
 pub mod style;
 
-pub use platform::{PlatformRuntime, TemplateDef, TemplateRef};
+pub use platform::{BindingUpdate, PlatformRuntime, TemplateDef, TemplateRef};
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};

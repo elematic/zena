@@ -2,9 +2,9 @@
  * ZenaFX Platform Style Engine (`docs/design/zenafx-styles.md`).
  *
  * Implements unified property resolution (built-in and custom properties,
- * inheritance, default priority, `use-prop`, `use-fact`, cycle detection),
+ * inheritance, default priority, `use-prop`, `use-attribute`, cycle detection),
  * declarative flat post-order conditions (`flag`, `range`, `under`, `within`,
- * `all`, `any`, `negate`), standalone scoped stylesheets with widget-boundary
+ * `all`, `any`, `negate`), standalone scoped stylesheets with view-boundary
  * isolation, automatic `WatchFlags` derivation for `zenafx:core/render`, and
  * condition/property watchers.
  */
@@ -62,8 +62,8 @@ import {
   ConditionNegate,
   ConditionUpdate,
   Declaration,
-  FactKind,
-  HostFact,
+  AttributeKind,
+  HostAttribute,
   PropertyDef,
   PropertyUpdate,
   RangeTest,
@@ -81,7 +81,7 @@ import {
   StyleValueKeyword,
   StyleValueText,
   StyleValueUseProp,
-  StyleValueUseFact,
+  StyleValueUseAttribute,
   StylesheetDef,
   ValueType,
   WatcherUpdate,
@@ -148,11 +148,26 @@ let BP_USER_SELECT = 28 as u32;
 
 var nextCustomKeyId = 1 as u32;
 let customProperties = new HashMap<u32, PropertyDef>();
-let customFacts = new HashMap<u32, FactKind>();
+let customAttributes = new HashMap<u32, AttributeKind>();
 let stylesheets = new HashMap<u32, StylesheetDef>();
 
-/** Set to true once any stylesheet, inline declaration, fact, or watcher is used. */
+/** Set to true once any stylesheet, inline declaration, attribute, or watcher is used. */
 export var styleEngineActive = false;
+
+/** Set to true if any stylesheet or condition watcher uses `within(...)`. */
+var hasWithinRule = false;
+
+function checkConditionsForWithin(conds: Array<Condition>) {
+  if (hasWithinRule) {
+    return;
+  }
+  for (let c in conds) {
+    if (c is ConditionWithin) {
+      hasWithinRule = true;
+      return;
+    }
+  }
+}
 
 export function markStyleEngineActive() {
   styleEngineActive = true;
@@ -166,16 +181,17 @@ export function definePropertyDef(def: PropertyDef): u32 {
   return id;
 }
 
-export function defineFactKind(kind: FactKind): u32 {
+export function defineAttributeKind(kind: AttributeKind): u32 {
   let id = nextCustomKeyId;
   nextCustomKeyId += 1 as u32;
-  customFacts[id] = kind;
+  customAttributes[id] = kind;
   styleEngineActive = true;
   return id;
 }
 
 export function defineStylesheetDef(def: StylesheetDef): void {
   stylesheets[def.id] = def;
+  checkConditionsForWithin(def.conditions);
   styleEngineActive = true;
 }
 
@@ -629,23 +645,23 @@ function encodeCursor(c: Cursor) {
 // Watch-Flag Derivation for `zenafx:core/render`
 // ============================================================================
 
-function hostFactWatchBit(hf: HostFact) {
-  if (hf == HostFact.Hovered) {
+function hostAttrWatchBit(ha: HostAttribute) {
+  if (ha == HostAttribute.Hovered) {
     return watchFlagsHovered as u32;
   }
-  if (hf == HostFact.Pressed) {
+  if (ha == HostAttribute.Pressed) {
     return watchFlagsPressed as u32;
   }
-  if (hf == HostFact.Focused) {
+  if (ha == HostAttribute.Focused) {
     return watchFlagsFocused as u32;
   }
-  if (hf == HostFact.Width || hf == HostFact.Height) {
+  if (ha == HostAttribute.Width || ha == HostAttribute.Height) {
     return watchFlagsSize as u32;
   }
-  if (hf == HostFact.ScrollX
-    || hf == HostFact.ScrollY
-    || hf == HostFact.ScrollRangeX
-    || hf == HostFact.ScrollRangeY) {
+  if (ha == HostAttribute.ScrollX
+    || ha == HostAttribute.ScrollY
+    || ha == HostAttribute.ScrollRangeX
+    || ha == HostAttribute.ScrollRangeY) {
     return watchFlagsScroll as u32;
   }
   return 0 as u32;
@@ -653,7 +669,7 @@ function hostFactWatchBit(hf: HostFact) {
 
 function keyWatchBit(key: StyleKey) {
   if (key is StyleKeyHost) {
-    return hostFactWatchBit(key.value);
+    return hostAttrWatchBit(key.value);
   }
   return 0 as u32;
 }
@@ -673,8 +689,8 @@ export function conditionsWatchBits(conds: Array<Condition>): u32 {
 export function declsWatchBits(decls: Array<Declaration>): u32 {
   var bits = 0 as u32;
   for (let d in decls) {
-    if (d.value is StyleValueUseFact) {
-      bits = bits | keyWatchBit((d.value as StyleValueUseFact).value);
+    if (d.value is StyleValueUseAttribute) {
+      bits = bits | keyWatchBit((d.value as StyleValueUseAttribute).value);
     }
   }
   return bits;
@@ -816,23 +832,23 @@ function collectOwnerScopeSheets(node: LogicalNode, out: GrowableArray<ScopeAtta
 }
 
 // ============================================================================
-// Fact & Inherited Property Reads (for Conditions and `use-fact`)
+// Attribute & Inherited Property Reads (for Conditions and `use-attribute`)
 // ============================================================================
 
-function readHostFlagFact(node: LogicalNode, hf: HostFact): boolean {
-  if (hf == HostFact.Text) {
+function readHostFlagAttr(node: LogicalNode, ha: HostAttribute): boolean {
+  if (ha == HostAttribute.Text) {
     return node.baseStyle is NodeStyleText;
   }
-  if (hf == HostFact.Box) {
+  if (ha == HostAttribute.Box) {
     return !node.isSlot && !(node.baseStyle is NodeStyleText);
   }
-  if (hf == HostFact.Hovered) {
+  if (ha == HostAttribute.Hovered) {
     return isAtOrBeneath(hoveredLogical, node.id);
   }
-  if (hf == HostFact.Pressed) {
+  if (ha == HostAttribute.Pressed) {
     return isAtOrBeneath(pressedLogical, node.id);
   }
-  if (hf == HostFact.Focused) {
+  if (ha == HostAttribute.Focused) {
     return isAtOrBeneath(focusedLogical, node.id);
   }
   return false;
@@ -842,51 +858,51 @@ function someVal(v: StyleValue): Option<StyleValue> {
   return some(v);
 }
 
-function readHostNumberFact(node: LogicalNode, hf: HostFact): Option<f32> {
+function readHostNumberAttr(node: LogicalNode, ha: HostAttribute): Option<f32> {
   let zero: f32 = 0.0;
-  if (hf == HostFact.Width) {
+  if (ha == HostAttribute.Width) {
     return if (node.hasSize) {
       some(node.measuredWidth);
     } else {
       none;
     };
   }
-  if (hf == HostFact.Height) {
+  if (ha == HostAttribute.Height) {
     return if (node.hasSize) {
       some(node.measuredHeight);
     } else {
       none;
     };
   }
-  if (hf == HostFact.ScrollX) {
+  if (ha == HostAttribute.ScrollX) {
     return if (node.hasScroll) {
       some(node.scrollX);
     } else {
       some(zero);
     };
   }
-  if (hf == HostFact.ScrollY) {
+  if (ha == HostAttribute.ScrollY) {
     return if (node.hasScroll) {
       some(node.scrollY);
     } else {
       some(zero);
     };
   }
-  if (hf == HostFact.ScrollRangeX) {
+  if (ha == HostAttribute.ScrollRangeX) {
     return if (node.hasScroll) {
       some(node.scrollRangeX);
     } else {
       some(zero);
     };
   }
-  if (hf == HostFact.ScrollRangeY) {
+  if (ha == HostAttribute.ScrollRangeY) {
     return if (node.hasScroll) {
       some(node.scrollRangeY);
     } else {
       some(zero);
     };
   }
-  if (hf == HostFact.Index) {
+  if (ha == HostAttribute.Index) {
     return if (node.slotIndex >= 0) {
       some(node.slotIndex as f32);
     } else {
@@ -896,17 +912,17 @@ function readHostNumberFact(node: LogicalNode, hf: HostFact): Option<f32> {
   return none;
 }
 
-function readFactAsValue(node: LogicalNode, key: StyleKey): Option<StyleValue> {
+function readAttrAsValue(node: LogicalNode, key: StyleKey): Option<StyleValue> {
   if (key is StyleKeyHost) {
-    let hf = key.value;
-    if (hf == HostFact.Text
-      || hf == HostFact.Box
-      || hf == HostFact.Hovered
-      || hf == HostFact.Pressed
-      || hf == HostFact.Focused) {
-      return someVal(new StyleValueFlag(readHostFlagFact(node, hf)));
+    let ha = key.value;
+    if (ha == HostAttribute.Text
+      || ha == HostAttribute.Box
+      || ha == HostAttribute.Hovered
+      || ha == HostAttribute.Pressed
+      || ha == HostAttribute.Focused) {
+      return someVal(new StyleValueFlag(readHostFlagAttr(node, ha)));
     }
-    let num = readHostNumberFact(node, hf);
+    let num = readHostNumberAttr(node, ha);
     if (let Some {value} = num) {
       return someVal(new StyleValueNumber(value));
     }
@@ -914,8 +930,8 @@ function readFactAsValue(node: LogicalNode, key: StyleKey): Option<StyleValue> {
   }
   if (key is StyleKeyCustom) {
     let cid = key.value;
-    if (let (true, fk) = customFacts.get(cid)) {
-      if (fk == FactKind.Flag) {
+    if (let (true, ak) = customAttributes.get(cid)) {
+      if (ak == AttributeKind.Flag) {
         if (let (true, v) = node.flags.get(cid)) {
           return someVal(new StyleValueFlag(v));
         }
@@ -949,12 +965,12 @@ function readInheritedFromParent(node: LogicalNode, pid: u32): Option<StyleValue
 
 function readConditionFlag(node: LogicalNode, key: StyleKey): boolean {
   if (key is StyleKeyHost) {
-    return readHostFlagFact(node, key.value);
+    return readHostFlagAttr(node, key.value);
   }
   if (key is StyleKeyCustom) {
     let cid = key.value;
-    if (let (true, fk) = customFacts.get(cid)) {
-      if (fk == FactKind.Flag) {
+    if (let (true, ak) = customAttributes.get(cid)) {
+      if (ak == AttributeKind.Flag) {
         if (let (true, v) = node.flags.get(cid)) {
           return v;
         }
@@ -976,12 +992,12 @@ function readConditionFlag(node: LogicalNode, key: StyleKey): boolean {
 
 function readConditionNumber(node: LogicalNode, key: StyleKey): Option<f32> {
   if (key is StyleKeyHost) {
-    return readHostNumberFact(node, key.value);
+    return readHostNumberAttr(node, key.value);
   }
   if (key is StyleKeyCustom) {
     let cid = key.value;
-    if (let (true, fk) = customFacts.get(cid)) {
-      if (fk == FactKind.Number) {
+    if (let (true, ak) = customAttributes.get(cid)) {
+      if (ak == AttributeKind.Number) {
         if (let (true, v) = node.numbers.get(cid)) {
           return some(v);
         }
@@ -1156,8 +1172,8 @@ function evalDeclValue(node: LogicalNode, pid: u32, raw: StyleValue, visiting: H
     if (targetPid != 0 as u32) {
       resolved = resolvePropIdOnNode(node, targetPid, visiting);
     }
-  } else if (raw is StyleValueUseFact) {
-    resolved = readFactAsValue(node, raw.value);
+  } else if (raw is StyleValueUseAttribute) {
+    resolved = readAttrAsValue(node, raw.value);
   } else {
     resolved = some(raw);
   }
@@ -1881,6 +1897,7 @@ let pendingWatcherUpdates = new GrowableArray<WatcherUpdate>();
 
 export function registerConditionWatcher(node: LogicalNode, watcherId: u32, conditions: Array<Condition>, root: u32, ops: GrowableArray<RenderOp>): boolean {
   styleEngineActive = true;
+  checkConditionsForWithin(conditions);
   let bits = conditionsWatchBits(conditions);
   addWatchFlag(node.id, bits, ops);
   let scopeRoot = scopeWidgetOf(node);
@@ -1998,16 +2015,67 @@ export function refreshStyleTree(ops: GrowableArray<RenderOp>): boolean {
   return changed;
 }
 
-/** Re-resolve a single detached subtree (or the rooted tree if attached). */
+/** Re-resolve `node` and its subtree (falling back to the root only when `within` rules exist). */
 export function refreshFromNode(node: LogicalNode, ops: GrowableArray<RenderOp>): boolean {
   if (!styleEngineActive) {
     return false;
   }
-  // If reachable from root, resolve from root so inherited maps stay consistent.
-  if (rootLogicalId != 0 as u32 && isAtOrBeneath(node.id, rootLogicalId)) {
+  if (hasWithinRule
+    && rootLogicalId != 0 as u32
+    && isAtOrBeneath(node.id, rootLogicalId)) {
     return refreshStyleTree(ops);
   }
   let changed = resolveNodeAndSubtree(node, ops);
+  evaluateWatchers();
+  return changed;
+}
+
+/**
+ * Re-resolve only the minimal set of dirty subtrees (pruning any dirty node
+ * already covered by a dirty ancestor). Falls back to a full-tree pass when
+ * any `within(...)` rule is active.
+ */
+export function refreshDirtyNodes(dirtyIds: GrowableArray<u32>, ops: GrowableArray<RenderOp>): boolean {
+  if (!styleEngineActive || dirtyIds.length == 0) {
+    return false;
+  }
+  if (hasWithinRule) {
+    return refreshStyleTree(ops);
+  }
+  // Deduplicate and prune nodes whose ancestor is also dirty.
+  let unique = new GrowableArray<u32>();
+  let seen = new HashMap<u32, boolean>();
+  for (let id in dirtyIds) {
+    if (id != 0 as u32 && !seen.has(id)) {
+      seen[id] = true;
+      unique.push(id);
+    }
+  }
+  var changed = false;
+  for (let id in unique) {
+    var covered = false;
+    let node = getNode(id);
+    if (node == null) {
+      continue;
+    }
+    var anc = node.parent;
+    while (anc != 0 as u32) {
+      if (seen.has(anc)) {
+        covered = true;
+        break;
+      }
+      let p = getNode(anc);
+      if (p == null) {
+        break;
+      }
+      anc = p.parent;
+    }
+    if (!covered) {
+      if (resolveNodeAndSubtree(node, ops)) {
+        changed = true;
+      }
+    }
+  }
   evaluateWatchers();
   return changed;
 }

@@ -16,14 +16,22 @@ use wasmtime::component::{Component, ComponentType, Instance, Lift, Linker, Lowe
 use wasmtime::{Engine, Store, StoreContextMut};
 
 use super::style::{
-    Condition, Declaration, FactKind, PropertyDef, Reach, StyleKey, StyleValue, StylesheetDef,
+    AttributeKind, Condition, Declaration, PropertyDef, Reach, StyleKey, StyleValue, StylesheetDef,
     WatcherUpdate,
 };
 use zenafx_render::core::{CoreEvent, RenderCore, RenderOp};
 use zenafx_render::events::{Delivery, KeyDefault, KeyEvent, Phase, PointerInput, PointerKind, Scope};
-use zenafx_render::scene::{Binding, Hole, NodeDef, TextSelection};
+use zenafx_render::scene::{Binding, BindingValue, NodeDef, TextSelection};
 use zenafx_render::text::TextEngine;
 use zenafx_render::types::{Command, Rect, Size};
+
+/// One sparse binding update sent to `node.render`.
+#[derive(Clone, Debug, PartialEq, ComponentType, Lift, Lower)]
+#[component(record)]
+pub struct BindingUpdate {
+    pub binding: u32,
+    pub value: BindingValue,
+}
 
 /// A template, the first time it is used (`zenafx:host/scene` and
 /// `zenafx:platform/runtime`).
@@ -134,7 +142,7 @@ pub struct PlatformRuntime {
     f_root: TypedFunc<(), (u32,)>,
     f_create_node: TypedFunc<(), (u32,)>,
     f_drop_node: TypedFunc<(u32,), (bool,)>,
-    f_render: TypedFunc<(u32, TemplateRef, Vec<Hole>), ()>,
+    f_render: TypedFunc<(u32, TemplateRef, Vec<BindingUpdate>), ()>,
     f_content: TypedFunc<(u32, u32, u32), (Option<Vec<u32>>,)>,
     f_set_slot: TypedFunc<(u32, u32, Vec<u32>), (bool,)>,
     f_take_ended: TypedFunc<(), (Vec<u32>,)>,
@@ -149,7 +157,7 @@ pub struct PlatformRuntime {
     f_capture_target: TypedFunc<(u32,), (Option<u32>,)>,
     // Style engine exports
     f_define_property: TypedFunc<(PropertyDef,), (u32,)>,
-    f_define_fact: TypedFunc<(FactKind,), (u32,)>,
+    f_define_attribute: TypedFunc<(AttributeKind,), (u32,)>,
     f_define_stylesheet: TypedFunc<(StylesheetDef,), ()>,
     f_attach_stylesheet: TypedFunc<(u32, u32, u32, Reach), (bool,)>,
     f_detach_stylesheet: TypedFunc<(u32, u32, u32), (bool,)>,
@@ -250,7 +258,7 @@ impl PlatformRuntime {
         let f_route_key = export_func(&instance, &mut store, &iface, "route-key")?;
         let f_capture_target = export_func(&instance, &mut store, &iface, "capture-target")?;
         let f_define_property = export_func(&instance, &mut store, &iface, "define-property")?;
-        let f_define_fact = export_func(&instance, &mut store, &iface, "define-fact")?;
+        let f_define_attribute = export_func(&instance, &mut store, &iface, "define-attribute")?;
         let f_define_stylesheet = export_func(&instance, &mut store, &iface, "define-stylesheet")?;
         let f_attach_stylesheet = export_func(&instance, &mut store, &iface, "attach-stylesheet")?;
         let f_detach_stylesheet = export_func(&instance, &mut store, &iface, "detach-stylesheet")?;
@@ -286,7 +294,7 @@ impl PlatformRuntime {
             f_route_key,
             f_capture_target,
             f_define_property,
-            f_define_fact,
+            f_define_attribute,
             f_define_stylesheet,
             f_attach_stylesheet,
             f_detach_stylesheet,
@@ -325,8 +333,13 @@ impl PlatformRuntime {
         Ok(changed)
     }
 
-    pub fn render(&mut self, id: u32, template: TemplateRef, holes: Vec<Hole>) -> Result<()> {
-        self.f_render.call(&mut self.store, (id, template, holes))?;
+    pub fn render(
+        &mut self,
+        id: u32,
+        template: TemplateRef,
+        updates: Vec<BindingUpdate>,
+    ) -> Result<()> {
+        self.f_render.call(&mut self.store, (id, template, updates))?;
         Ok(())
     }
 
@@ -411,8 +424,8 @@ impl PlatformRuntime {
         Ok(id)
     }
 
-    pub fn define_fact(&mut self, kind: FactKind) -> Result<u32> {
-        let (id,) = self.f_define_fact.call(&mut self.store, (kind,))?;
+    pub fn define_attribute(&mut self, kind: AttributeKind) -> Result<u32> {
+        let (id,) = self.f_define_attribute.call(&mut self.store, (kind,))?;
         Ok(id)
     }
 

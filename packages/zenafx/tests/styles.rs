@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use wasmtime::{Config, Engine};
 use zenafx::loader::{GuestScene, PlatformRuntime, TemplateDef, TemplateRef, engine};
 use zenafx::loader::style::{
-    BuiltinProperty, Condition, ConditionUpdate, Declaration, FactKind, HostFact, PropertyDef,
+    AttributeKind, BuiltinProperty, Condition, ConditionUpdate, Declaration, HostAttribute,
+    PropertyDef,
     PropertyUpdate, RangeTest, Reach, Rule, StyleKey, StyleValue, StylesheetDef, ValueType,
     WatcherUpdate,
 };
@@ -132,8 +133,8 @@ fn combining_conditional_properties_and_dynamic_cursor() {
     rt.define_stylesheet(StylesheetDef {
         id: 1,
         conditions: vec![
-            Condition::Flag(StyleKey::Host(HostFact::Hovered)),
-            Condition::Flag(StyleKey::Host(HostFact::Pressed)),
+            Condition::Flag(StyleKey::Host(HostAttribute::Hovered)),
+            Condition::Flag(StyleKey::Host(HostAttribute::Pressed)),
         ],
         rules: vec![
             Rule {
@@ -463,9 +464,9 @@ fn custom_facts_boolean_combinators_and_scoped_under_within() {
     let mut rt = new_runtime();
     let root = rt.root().unwrap();
 
-    let f_card = rt.define_fact(FactKind::Flag).unwrap();
-    let f_selected = rt.define_fact(FactKind::Flag).unwrap();
-    let f_disabled = rt.define_fact(FactKind::Flag).unwrap();
+    let f_card = rt.define_attribute(AttributeKind::Flag).unwrap();
+    let f_selected = rt.define_attribute(AttributeKind::Flag).unwrap();
+    let f_disabled = rt.define_attribute(AttributeKind::Flag).unwrap();
 
     // Interior: root(0) -> card(1) -> inner(2) -> deep(3)
     let mut n0 = plain_box(Length::Px(300.0), Length::Px(200.0));
@@ -568,8 +569,8 @@ fn widget_boundary_isolation_and_projected_slot_scope() {
     let mut rt = new_runtime();
     let page = rt.root().unwrap();
 
-    let f_mark = rt.define_fact(FactKind::Flag).unwrap();
-    let f_card_host = rt.define_fact(FactKind::Flag).unwrap();
+    let f_mark = rt.define_attribute(AttributeKind::Flag).unwrap();
+    let f_card_host = rt.define_attribute(AttributeKind::Flag).unwrap();
 
     // Page -> slot(0) -> Card
     let mut page_box = plain_box(Length::Px(400.0), Length::Px(300.0));
@@ -776,7 +777,7 @@ fn responsive_size_fact_inheritance_and_single_frame_relayout() {
         0,
         vec![decl(
             StyleKey::Custom(panel_width),
-            StyleValue::UseFact(StyleKey::Host(HostFact::Width)),
+            StyleValue::UseAttribute(StyleKey::Host(HostAttribute::Width)),
         )],
     )
     .unwrap();
@@ -865,7 +866,7 @@ fn scroll_fact_and_slot_index_fact() {
     rt.define_stylesheet(StylesheetDef {
         id: 40,
         conditions: vec![Condition::Range(RangeTest {
-            key: StyleKey::Host(HostFact::ScrollY),
+            key: StyleKey::Host(HostAttribute::ScrollY),
             min: Some(20.0),
             min_inclusive: true,
             max: None,
@@ -892,7 +893,7 @@ fn scroll_fact_and_slot_index_fact() {
     rt.define_stylesheet(StylesheetDef {
         id: 41,
         conditions: vec![Condition::Range(RangeTest {
-            key: StyleKey::Host(HostFact::Index),
+            key: StyleKey::Host(HostAttribute::Index),
             min: Some(0.0),
             min_inclusive: true,
             max: Some(0.0),
@@ -1049,7 +1050,7 @@ fn condition_and_property_watchers_fire_only_on_transitions() {
             decl(StyleKey::Custom(accent), StyleValue::Color(c1)),
             decl(
                 StyleKey::Custom(panel_width),
-                StyleValue::UseFact(StyleKey::Host(HostFact::Width)),
+                StyleValue::UseAttribute(StyleKey::Host(HostAttribute::Width)),
             ),
         ],
     )
@@ -1125,7 +1126,7 @@ fn condition_and_property_watchers_fire_only_on_transitions() {
             decl(StyleKey::Custom(accent), StyleValue::Color(c2)),
             decl(
                 StyleKey::Custom(panel_width),
-                StyleValue::UseFact(StyleKey::Host(HostFact::Width)),
+                StyleValue::UseAttribute(StyleKey::Host(HostAttribute::Width)),
             ),
         ],
     )
