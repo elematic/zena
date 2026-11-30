@@ -55,7 +55,9 @@ functions a condition may call.
   solver. Integers are bit-vectors, so a proof is about the arithmetic
   that runs.
 - The solver is a Zena library in the compiler, so the verifier runs
-  wherever the compiler does.
+  wherever the compiler does. Two cheaper provers run before it: an
+  evaluator, and an analysis of integer ranges. See
+  [Provers](#provers).
 - The compiler never relies on a `static` condition it has not
   established. A release build proves each one or fails. A test build
   also runs them. See [Builds](#builds).
@@ -538,6 +540,66 @@ instantiate them by matching patterns, and a small edit to a program
 can change what matches, so a proof that passed can fail after an
 unrelated change. Lemmas and assertions cover many of those cases.
 
+## Provers
+
+An obligation goes to three provers in turn, cheapest first, and stops
+at the first that proves it:
+
+1. **The evaluator** of pure-functions.md runs a condition whose
+   operands are all known at compile time. It needs no lowering, and
+   answers true or false.
+2. **Interval analysis** proves facts about the range of an integer in
+   one pass over a function. It answers "proved" or nothing.
+3. **The solver** decides the rest, and is the only one that produces a
+   counterexample.
+
+### Interval analysis
+
+The analysis computes, for each integer value in a function's ZIR, a
+range the value always lies in:
+
+```zena
+var i = 0;
+while (i < items.length) {
+  total += items[i];
+  i += 1;
+}
+```
+
+`i` starts at 0 and only grows, and inside the body it is below
+`items.length`, which is at most the largest `i32`. So `i` is in
+`0..2147483647` at the top of the loop, `i += 1` cannot wrap, and
+`i >= 0` holds at `items[i]`. An author would otherwise have to write
+`invariant (i >= 0)` for the solver to know that.
+
+The analysis walks the graph once per loop nest:
+
+- a constant, a refinement's predicate and a `requires` such as
+  `n >= 0` give a value its first range;
+- an operation gives its result a range from its operands' ranges, and
+  the full range of the type when the operation could wrap;
+- a branch narrows the ranges on each side by its condition;
+- where paths meet, the range is the smallest that covers both;
+- at a loop header it repeats until the ranges stop changing, and moves
+  a bound that keeps growing straight to the type's limit, so the
+  repetition ends.
+
+This is abstract interpretation over intervals, which compilers use to
+remove bounds checks. Here it does two things:
+
+- **It proves obligations.** A condition that compares a value with a
+  constant, or two values whose ranges do not overlap, is proved from
+  the ranges alone.
+- **It gives the solver loop invariants.** The ranges at a loop header
+  are facts the analysis has proved, and the solver assumes them. The
+  bounds of a counter are the commonest invariant an author has to
+  write, and these need not be written.
+
+A range relates a value to constants. A fact that relates two values,
+such as `lo <= hi`, is beyond it and goes to the solver. Domains that
+track such relations exist, and are a later step if the solver's share
+of the work turns out to be large.
+
 ## The solver
 
 The solver is written in Zena and is part of the compiler. It decides
@@ -580,6 +642,7 @@ design uses.
 - **Arrays and unknown functions.** A read from an array after writes
   to it, and two applications of one function, are constrained by the
   facts that relate them, added as the solver finds it needs them.
+  Which applications must be equal is tracked by congruence closure.
 - **Models.** When a formula can be satisfied, the values of its
   variables, arrays and functions, which become the counterexample in
   a report.
@@ -724,6 +787,7 @@ build relies on proofs, an error in one of these produces wrong code:
   expands them;
 - everything the compiler does after resolution;
 - the translation of ZIR to formulas;
+- interval analysis, whose ranges are not checked by anything else;
 - the solver's rewriter and bit-blaster
   ([Checked answers](#checked-answers) covers the rest of it);
 - purity inference, for what a call may write. It reads the syntax
@@ -760,18 +824,38 @@ faster and with fewer surprises, and add an obligation that no
 operation overflows. In Zena an `i32` addition that wraps is defined
 behavior that hash functions and checksums rely on, so "no overflow"
 would be a new rule that correct programs break. With bit-vectors the
-verifier needs no rule the language does not have. A later version
-could use mathematical integers for a function where it first proves
-that nothing overflows.
+verifier needs no rule the language does not have.
+
+The fast procedures for integer constraints, Simplex and difference
+logic, work on mathematical integers, and would be unsound for
+integers that wrap unless that obligation came with them. A later
+version could use them for a function in which interval analysis has
+shown that nothing wraps.
 
 ### Proofs as terms
 
-Lean, Agda and F\* make a proof a value of a type, built by the author
-with tactics. That reaches properties no SMT solver proves alone. It
-also asks for a pure functional core, dependent types, and a second
-language of tactics. Lemmas give a way to write an inductive argument
-without those, and the conditions contracts state are mostly bounds,
-ranges and relations between fields, which solvers decide.
+Lean, Agda and Idris make a proof a value of a type. The type checker
+decides whether two types are the same by evaluating both to a normal
+form, and everything beyond that is a proof the author writes, by hand
+or with tactics. That reaches properties no solver proves alone. It
+finds no proof itself and gives no counterexample, and it asks for a
+pure, total core language and for types that depend on values. Zena is
+imperative, with a mutable heap and integers that wrap, and the
+conditions its contracts state are mostly bounds, ranges and relations
+between fields, which a solver decides with nothing written.
+
+Two parts of that approach are in this design: the evaluator proves a
+closed condition by running it, and a lemma that calls itself is an
+inductive proof written by the author.
+
+### Equality saturation
+
+An e-graph holds many equal forms of an expression at once, and
+rewriting it until nothing changes proves two expressions equal when
+they end in the same class. It suits an optimizer, and its core,
+congruence closure, is in the solver ([Parts](#parts)). As a prover it
+shows equalities only: it does not split on cases, decide an
+inequality or produce a counterexample.
 
 ### An external verifier
 
@@ -823,6 +907,12 @@ library.
   at each call, and a call through a function value does not know what
   it calls. Either such a function cannot be used as a value, or
   function types carry clauses.
+- **`static type`.** refinement-types.md lets a refinement be marked
+  `static`, which restricts its predicate to what the prover
+  understands, so that a `static` clause can mention the type. With
+  this design any pure predicate is unfolded, and one the solver cannot
+  decide leaves its cast checked at run time. The marker may no longer
+  be needed.
 - **Tuning the SAT solver.** It keeps MiniSat's policies for restarts
   and for deleting learned clauses, and has no preprocessing. The
   instances to tune for are the verifier's own queries, which do not
@@ -871,21 +961,30 @@ library.
    invariants, direct calls by their clauses; reports as text and as
    data. A read of mutable state is an unknown value. `static`
    conditions still affect nothing a build generates.
-5. Casts to refinements as obligations, and predicates as assumptions,
+5. Interval analysis over ZIR, as a prover before the solver and as a
+   source of loop invariants for it.
+6. Casts to refinements as obligations, and predicates as assumptions,
    once refinement types exist.
-6. Mutable state: arrays and unknown functions in the solver; field
+7. Mutable state: arrays and unknown functions in the solver; field
    maps, the set of fields a function may write, objects that have not
    left the body, and `await` in the verifier.
-7. Builds that verify: the rules under [Builds](#builds), the proof
+8. Builds that verify: the rules under [Builds](#builds), the proof
    cache, narrowing from a `static requires`, and proved casts without
    their checks.
-8. Open ZIR as the input: a library verified alone, dispatched calls by
+9. Open ZIR as the input: a library verified alone, dispatched calls by
    their clauses, overrides verified against inherited clauses, `pure`
    as the bound on a dispatched call, one proof per body of a generic
    function, and proofs shared between programs.
-9. Lemmas, `decreases`, proof-only statements, and unfolding of
-   recursive pure functions.
-10. Bounded quantifiers over arrays.
+10. Lemmas, `decreases`, proof-only statements, and unfolding of
+    recursive pure functions.
+11. Bounded quantifiers over arrays.
 
-Steps 1 and 2 need nothing from the compiler. Steps 3 and 8 depend on
+Steps 1 and 2 need nothing from the compiler. Steps 3 and 9 depend on
 work in the compiler's lowering.
+
+Refinement types themselves are a separate piece of work. The first
+three steps of refinement-types.md (the declaration, the checked cast,
+and narrowing from `is`) need nothing from the solver or the verifier,
+and can be built at any point before step 6. A refinement is over
+immutable data, so its obligations need no model of mutable state and
+are provable as soon as step 4 exists.
