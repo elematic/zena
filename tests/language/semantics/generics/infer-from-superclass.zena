@@ -1,0 +1,52 @@
+// @mode: check
+
+class Value<T> {
+  item: T;
+  new(this.item);
+}
+
+class Mid<A, B> extends Value<B> {
+  meta: A;
+  new(this.meta, item: B) : super(item);
+}
+
+final class Label extends Value<String> {
+  new(text: String) : super(text);
+}
+
+final class Leaf extends Mid<i32, String> {
+  new(meta: i32, text: String) : super(meta, text);
+}
+
+mixin Tagged on Value<String> {
+  tag(): String {
+    return this.item;
+  }
+}
+
+final class Mixed extends Value<String> with Tagged {
+  new(text: String) : super(text);
+}
+
+final class Unrelated {
+  item: String;
+  new(this.item);
+}
+
+class Marker {}
+
+function read<T>(value: Value<T>): T {
+  return value.item;
+}
+
+function readMarked<T extends Marker>(value: Value<T>): T {
+  return value.item;
+}
+
+let a: String = read(new Label('ok'));
+let b: String = read(new Leaf(1, 'deep'));
+let c: String = read(new Mixed('mixed'));
+
+let badUnrelated = read(new Unrelated('nope')); // @error: Type mismatch
+let badResult: i32 = read(new Label('ok')); // @error: Type mismatch
+let badBound = readMarked(new Label('ok')); // @error: Type 'String' does not satisfy constraint 'Marker' for type parameter 'T'.
