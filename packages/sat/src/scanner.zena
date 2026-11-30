@@ -1,0 +1,126 @@
+/**
+ * Reading numbers out of the bytes of a text file, for the formats of
+ * this package: white space, decimal numbers, and lines.
+ */
+
+import {Result} from 'zena:core';
+
+/** What is wrong with a file, and the line it is on, counting from 1. */
+export class ParseError(line: i32, message: String)
+
+export let NEWLINE = 10;
+export let SPACE = 32;
+let TAB = 9;
+let CARRIAGE_RETURN = 13;
+let MINUS = 45;
+let ZERO = 48;
+let NINE = 57;
+
+/** A position in a file's bytes, and the number of the line it is on. */
+export final class Scanner {
+  bytes: FixedArray<u8>;
+  var position = 0;
+  var line = 1;
+
+  new(this.bytes) {}
+
+  isAtEnd: boolean {
+    get {
+      return this.position >= this.bytes.length;
+    }
+  }
+
+  /** The byte at the position. */
+  current(): i32 requires (!this.isAtEnd) {
+    return this.bytes[this.position] as i32;
+  }
+
+  /** Whether the bytes at the position are those of `word`, which is ASCII. */
+  startsWith(word: String): boolean {
+    let expected = word.utf8;
+    if (this.position + expected.length > this.bytes.length) {
+      return false;
+    }
+    for (let i in 0..expected.length) {
+      if (this.bytes[this.position + i] != expected[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** Moves past spaces, tabs and line ends. */
+  skipWhiteSpace(): void {
+    while (this.position < this.bytes.length) {
+      let byte = this.bytes[this.position] as i32;
+      if (byte == NEWLINE) {
+        this.line += 1;
+      } else if (byte != SPACE && byte != TAB && byte != CARRIAGE_RETURN) {
+        return;
+      }
+      this.position += 1;
+    }
+  }
+
+  /** Moves past spaces and tabs, staying on the line. */
+  skipBlanks(): void {
+    while (this.position < this.bytes.length) {
+      let byte = this.bytes[this.position] as i32;
+      if (byte != SPACE && byte != TAB) {
+        return;
+      }
+      this.position += 1;
+    }
+  }
+
+  /** Moves to the end of the line. */
+  skipLine(): void {
+    while (this.position < this.bytes.length
+      && this.bytes[this.position] as i32 != NEWLINE) {
+      this.position += 1;
+    }
+  }
+
+  /**
+   * Reads a decimal number with an optional minus sign, which has to be
+   * followed by white space or the end of the file. It reads at most
+   * nine digits, enough for any variable.
+   */
+  number(): inline Result<i32, String> {
+    let bytes = this.bytes;
+    let length = bytes.length;
+    var position = this.position;
+    var negative = false;
+    if (position < length && bytes[position] as i32 == MINUS) {
+      negative = true;
+      position += 1;
+    }
+    let firstDigit = position;
+    var value = 0;
+    while (position < length) {
+      let byte = bytes[position] as i32;
+      if (byte < ZERO || byte > NINE) {
+        break;
+      }
+      if (value > 99999999) {
+        return (false, 'a number too large for a variable');
+      }
+      value = value * 10 + (byte - ZERO);
+      position += 1;
+    }
+    if (position == firstDigit) {
+      return (false, 'expected a number');
+    }
+    if (position < length) {
+      let byte = bytes[position] as i32;
+      if (byte != SPACE
+        && byte != TAB
+        && byte != NEWLINE
+        && byte != CARRIAGE_RETURN) {
+        return (false, 'expected a number');
+      }
+    }
+    this.position = position;
+    return (true, if (negative) -value else value);
+  }
+}

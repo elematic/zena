@@ -1,0 +1,182 @@
+/**
+ * The order in which the solver picks variables to decide: most active
+ * first (VSIDS).
+ */
+
+import {f64_reinterpret_i64} from 'zena:math';
+
+// 1e100 and 1e-100. Zena has no exponent literals yet (#884).
+let RESCALE_LIMIT = f64_reinterpret_i64(0x54b249ad2594c37d);
+let RESCALE_FACTOR = f64_reinterpret_i64(0x2b2bff2ee48e0530);
+
+/**
+ * Every variable's activity, and a binary heap of the variables that may
+ * be decided next, with the most active at the root.
+ *
+ * A variable's activity grows by the current increment each time the
+ * variable takes part in a conflict. The increment itself grows after
+ * every conflict, so recent conflicts count for more than old ones. When
+ * an activity passes 1e100, all of them and the increment are scaled down
+ * together, which keeps their order.
+ *
+ * Between two variables of equal activity, the heap's order depends only
+ * on the sequence of operations, so one input always gives one search.
+ */
+export final class VariableOrder {
+  var #activity = new FixedArray<f64>(0, 0.0);
+  var #heap = new FixedArray<i32>(0, 0);
+  var #heapSize = 0;
+  /** A variable's index in `#heap`, or -1 when it is not there. */
+  var #position = new FixedArray<i32>(0, -1);
+  var #increment: f64 = 1.0;
+
+  /** Makes room for variables below `capacity`, keeping what is stored. */
+  reserve(capacity: i32): void {
+    let activity = new FixedArray<f64>(capacity, 0.0);
+    let heap = new FixedArray<i32>(capacity, 0);
+    let position = new FixedArray<i32>(capacity, -1);
+    for (let i in 0..this.#activity.length) {
+      activity[i] = this.#activity[i];
+      heap[i] = this.#heap[i];
+      position[i] = this.#position[i];
+    }
+    this.#activity = activity;
+    this.#heap = heap;
+    this.#position = position;
+  }
+
+  isEmpty: boolean {
+    get {
+      return this.#heapSize == 0;
+    }
+  }
+
+  contains(variable: i32): boolean {
+    return this.#position[variable] >= 0;
+  }
+
+  /** Puts `variable` in the heap if it is not there. */
+  insert(variable: i32): void {
+    if (this.#position[variable] >= 0) {
+      return;
+    }
+    let index = this.#heapSize;
+    this.#heap[index] = variable;
+    this.#position[variable] = index;
+    this.#heapSize = index + 1;
+    this.#siftUp(index);
+  }
+
+  /** Removes and returns the most active variable in the heap. */
+  removeFirst(): i32 requires (this.#heapSize > 0) {
+    let heap = this.#heap;
+    let first = heap[0];
+    let size = this.#heapSize - 1;
+    let moved = heap[size];
+    heap[0] = moved;
+    this.#position[moved] = 0;
+    this.#position[first] = -1;
+    this.#heapSize = size;
+    if (size > 1) {
+      this.#siftDown(0);
+    }
+    return first;
+  }
+
+  /** Empties the heap. */
+  clear(): void {
+    for (let i in 0..this.#heapSize) {
+      this.#position[this.#heap[i]] = -1;
+    }
+    this.#heapSize = 0;
+  }
+
+  /**
+   * Appends `variable`, which is not in the heap, without restoring the
+   * heap's order. `heapify` restores it after a run of these.
+   */
+  append(variable: i32): void {
+    let index = this.#heapSize;
+    this.#heap[index] = variable;
+    this.#position[variable] = index;
+    this.#heapSize = index + 1;
+  }
+
+  heapify(): void {
+    for (var i = (this.#heapSize >> 1) - 1; i >= 0; i -= 1) {
+      this.#siftDown(i);
+    }
+  }
+
+  /** Adds the current increment to `variable`'s activity. */
+  bump(variable: i32): void {
+    let activity = this.#activity;
+    let raised = activity[variable] + this.#increment;
+    activity[variable] = raised;
+    if (raised > RESCALE_LIMIT) {
+      for (let i in 0..activity.length) {
+        activity[i] *= RESCALE_FACTOR;
+      }
+      this.#increment *= RESCALE_FACTOR;
+    }
+    let index = this.#position[variable];
+    if (index >= 0) {
+      this.#siftUp(index);
+    }
+  }
+
+  /** Makes later bumps count for more: the increment is divided by `decay`. */
+  decay(decay: f64): void {
+    this.#increment *= 1.0 / decay;
+  }
+
+  #siftUp(start: i32): void {
+    let heap = this.#heap;
+    let position = this.#position;
+    let activity = this.#activity;
+    let variable = heap[start];
+    let own = activity[variable];
+    var index = start;
+    while (index != 0) {
+      let parent = index - 1 >> 1;
+      let above = heap[parent];
+      if (!(own > activity[above])) {
+        break;
+      }
+      heap[index] = above;
+      position[above] = index;
+      index = parent;
+    }
+    heap[index] = variable;
+    position[variable] = index;
+  }
+
+  #siftDown(start: i32): void {
+    let heap = this.#heap;
+    let position = this.#position;
+    let activity = this.#activity;
+    let size = this.#heapSize;
+    let variable = heap[start];
+    let own = activity[variable];
+    var index = start;
+    while (true) {
+      let left = index * 2 + 1;
+      if (left >= size) {
+        break;
+      }
+      let right = left + 1;
+      let rightIsFirst = right < size
+        && activity[heap[right]] > activity[heap[left]];
+      let child = if (rightIsFirst) right else left;
+      let below = heap[child];
+      if (!(activity[below] > own)) {
+        break;
+      }
+      heap[index] = below;
+      position[below] = index;
+      index = child;
+    }
+    heap[index] = variable;
+    position[variable] = index;
+  }
+}

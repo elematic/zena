@@ -1,0 +1,153 @@
+/**
+ * A formula in conjunctive normal form, kept apart from any solver: what
+ * the DIMACS reader returns, and what a solver's answer is checked
+ * against.
+ */
+
+import {Literal} from './literal.zena';
+import {Solver} from './solver.zena';
+
+/**
+ * A list of clauses over variables `0` to `variableCount - 1`.
+ *
+ * The clauses are stored as given. A solver simplifies the clauses it is
+ * handed, so checking its assignment against its own clauses would not
+ * show that it satisfies these.
+ */
+export final class Formula {
+  var #variableCount = 0;
+  /** Every clause's literals, one clause after another. */
+  var #literals = new FixedArray<Literal>(64, Literal.positive(0));
+  /** Where the next pushed literal goes. */
+  var #end = 0;
+  /** Clause `i` is `#literals` from `#starts[i]` up to `#starts[i + 1]`. */
+  var #starts = new FixedArray<i32>(16, 0);
+  var #clauseCount = 0;
+
+  variableCount: i32 {
+    get {
+      return this.#variableCount;
+    }
+  }
+
+  clauseCount: i32 {
+    get {
+      return this.#clauseCount;
+    }
+  }
+
+  /** Raises `variableCount` to `count`, for variables that no clause names. */
+  declareVariables(count: i32): void {
+    if (count > this.#variableCount) {
+      this.#variableCount = count;
+    }
+  }
+
+  /** Adds a clause. `variableCount` grows to cover its literals. */
+  add(literals: FixedArray<Literal>): void {
+    for (let literal in literals) {
+      this.push(literal);
+    }
+    this.endClause();
+  }
+
+  /** Adds a literal to the clause that the next `endClause` finishes. */
+  push(literal: Literal): void requires (literal as i32 >= 0) {
+    if (this.#end == this.#literals.length) {
+      let literals = new FixedArray<Literal>(this.#end * 2, literal);
+      for (let i in 0..this.#end) {
+        literals[i] = this.#literals[i];
+      }
+      this.#literals = literals;
+    }
+    this.#literals[this.#end] = literal;
+    this.#end += 1;
+    if (literal.variable >= this.#variableCount) {
+      this.#variableCount = literal.variable + 1;
+    }
+  }
+
+  /** Finishes the clause made of the literals pushed since the last one. */
+  endClause(): void {
+    this.#clauseCount += 1;
+    if (this.#clauseCount == this.#starts.length) {
+      let starts = new FixedArray<i32>(this.#clauseCount * 2, 0);
+      for (let i in 0..this.#clauseCount) {
+        starts[i] = this.#starts[i];
+      }
+      this.#starts = starts;
+    }
+    this.#starts[this.#clauseCount] = this.#end;
+  }
+
+  /** Whether literals were pushed after the last `endClause`. */
+  hasOpenClause: boolean {
+    get {
+      return this.#end > this.#starts[this.#clauseCount];
+    }
+  }
+
+  clauseSize(index: i32): i32
+    requires (index >= 0 && index < this.#clauseCount)
+  {
+    return this.#starts[index + 1] - this.#starts[index];
+  }
+
+  /** Literal `position` of clause `index`. */
+  literal(index: i32, position: i32): Literal
+    requires (index >= 0 && index < this.#clauseCount)
+    requires (position >= 0 && position < this.clauseSize(index))
+  {
+    return this.#literals[this.#starts[index] + position];
+  }
+
+  /**
+   * Makes `solver`'s variables up to `variableCount` and adds every
+   * clause to it. Returns `solver.isConsistent`.
+   */
+  addTo(solver: Solver): boolean {
+    while (solver.variableCount < this.#variableCount) {
+      solver.newVariable();
+    }
+    for (let index in 0..this.#clauseCount) {
+      solver.addClauseFrom(
+        this.#literals,
+        this.#starts[index],
+        this.#starts[index + 1]
+      );
+    }
+    return solver.isConsistent;
+  }
+
+  /**
+   * The first clause that `assignment` does not satisfy, if there is
+   * one. `assignment[v]` is the value of variable `v`.
+   */
+  firstUnsatisfied(assignment: FixedArray<boolean>): inline (true, i32) | (false, _)
+    requires (assignment.length >= this.#variableCount)
+  {
+    let literals = this.#literals;
+    for (let index in 0..this.#clauseCount) {
+      var satisfied = false;
+      for (let i in this.#starts[index]..this.#starts[index + 1]) {
+        let literal = literals[i];
+        if (assignment[literal.variable] != literal.isNegated) {
+          satisfied = true;
+          break;
+        }
+      }
+      if (!satisfied) {
+        return (true, index);
+      }
+    }
+    return (false, _);
+  }
+
+  /** Whether `assignment` makes at least one literal of every clause true. */
+  isSatisfiedBy(assignment: FixedArray<boolean>): boolean {
+    if (let (true, _) = this.firstUnsatisfied(assignment)) {
+      return false;
+    }
+    return true;
+  }
+}

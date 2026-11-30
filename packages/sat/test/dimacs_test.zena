@@ -1,0 +1,138 @@
+import {suite, test} from 'zena:test';
+import {equal, equalText, fail, isFalse, isTrue} from 'zena:assert';
+import {Formula, Literal, parseDimacs, toDimacs} from 'zena-lang:sat';
+
+function parsed(text: String): Formula {
+  return match (parseDimacs(text)) {
+    case (true, let formula): formula
+    case (false, let error): fail(`line ${error.line}: ${error.message}`)
+  };
+}
+
+/** The line of the error that reading `text` gives. */
+function errorLine(text: String): i32 {
+  return match (parseDimacs(text)) {
+    case (true, _): fail('the text was read as a formula')
+    case (false, let error): error.line
+  };
+}
+
+export let tests = suite(
+  'zena-lang:sat/dimacs',
+  () => {
+    test(
+      'literals convert to and from DIMACS numbers',
+      () => {
+        equal(Literal.fromDimacs(1) as i32, 0);
+        equal(Literal.fromDimacs(-1) as i32, 1);
+        equal(Literal.fromDimacs(3).variable, 2);
+        isFalse(Literal.fromDimacs(3).isNegated);
+        isTrue(Literal.fromDimacs(-3).isNegated);
+        equal(Literal.fromDimacs(-3).toDimacs(), -3);
+        equal(Literal.positive(4).toDimacs(), 5);
+        equal(Literal.negative(4).negated() as i32, Literal.positive(4) as i32);
+        equal(Literal.of(4, true) as i32, Literal.negative(4) as i32);
+      }
+    );
+
+    test(
+      'reads a formula',
+      () => {
+        let formula = parsed('c a comment\np cnf 3 2\n1 -3 0\n2 3 -1 0\n');
+        equal(formula.variableCount, 3);
+        equal(formula.clauseCount, 2);
+        equal(formula.clauseSize(0), 2);
+        equal(formula.literal(0, 1).toDimacs(), -3);
+        equal(formula.clauseSize(1), 3);
+        equal(formula.literal(1, 2).toDimacs(), -1);
+      }
+    );
+
+    test(
+      'reads clauses that share or span lines, tabs, and CRLF',
+      () => {
+        let formula = parsed(
+          'p cnf 4 3\r\n1 2 0 -1\r\n\t-2 0\r\nc between clauses\r\n3\n\n4\n0'
+        );
+        equal(formula.clauseCount, 3);
+        equal(formula.clauseSize(1), 2);
+        equal(formula.clauseSize(2), 2);
+        equal(formula.literal(2, 1).toDimacs(), 4);
+      }
+    );
+
+    test(
+      'reads an empty clause and a formula with none',
+      () => {
+        equal(parsed('p cnf 0 0\n').clauseCount, 0);
+        let formula = parsed('p cnf 2 2\n0\n1 2 0\n');
+        equal(formula.clauseCount, 2);
+        equal(formula.clauseSize(0), 0);
+      }
+    );
+
+    test(
+      'stops at the "%" that ends a SATLIB file',
+      () => {
+        let formula = parsed('p cnf 2 1\n1 -2 0\n%\n0\n\n');
+        equal(formula.clauseCount, 1);
+      }
+    );
+
+    test(
+      'takes the counts on the "p" line as a description',
+      () => {
+        let formula = parsed('p cnf 2 5\n1 -7 0\n');
+        equal(formula.variableCount, 7);
+        equal(formula.clauseCount, 1);
+        // Variables no clause names still count.
+        equal(parsed('p cnf 9 1\n1 0\n').variableCount, 9);
+      }
+    );
+
+    test(
+      'names the line of what it cannot read',
+      () => {
+        equal(errorLine(''), 1);
+        equal(errorLine('c only a comment\n'), 2);
+        equal(errorLine('1 2 0\n'), 1);
+        equal(errorLine('p cnf 2 1\n1 x 0\n'), 2);
+        equal(errorLine('p cnf 2 1\n1 2x 0\n'), 2);
+        equal(errorLine('p cnf 2 1\n1 - 0\n'), 2);
+        equal(errorLine('p cnf 2 1\n\n1 2\n'), 4);
+        equal(errorLine('p dnf 2 1\n'), 1);
+        equal(errorLine('p cnf 2\n'), 1);
+        equal(errorLine('p cnf 2 1\np cnf 2 1\n'), 2);
+        equal(errorLine('p cnf 2 1\n99999999999 0\n'), 2);
+      }
+    );
+
+    test(
+      'writes what it reads',
+      () => {
+        let text = 'p cnf 3 3\n1 -3 0\n0\n2 3 -1 0\n';
+        equalText(toDimacs(parsed(text)), text);
+      }
+    );
+
+    test(
+      'checks an assignment against the clauses',
+      () => {
+        let formula = new Formula();
+        let a = Literal.positive(0);
+        let b = Literal.positive(1);
+        formula.add([a, b]);
+        formula.add([a.negated(), b]);
+        formula.add([a, b.negated()]);
+        equal(formula.variableCount, 2);
+        isTrue(formula.isSatisfiedBy([true, true]));
+        equal(formula.firstUnsatisfied([true, false]) ?? -1, 1);
+        equal(formula.firstUnsatisfied([false, true]) ?? -1, 2);
+        equal(formula.firstUnsatisfied([false, false]) ?? -1, 0);
+        // No assignment satisfies an empty clause.
+        formula.endClause();
+        equal(formula.firstUnsatisfied([true, true]) ?? -1, 3);
+      }
+    );
+  }
+);

@@ -1,0 +1,118 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {VariableOrder} from '../src/order.zena';
+
+function bump(order: VariableOrder, variable: i32, times: i32) {
+  for (let i in 0..times) {
+    order.bump(variable);
+  }
+}
+
+function drain(order: VariableOrder) {
+  var text = '';
+  while (!order.isEmpty) {
+    text = `${text}${order.removeFirst()} `;
+  }
+  return text;
+}
+
+export let tests = suite(
+  'zena-lang:sat/order',
+  () => {
+    test(
+      'gives the most active variable first',
+      () => {
+        let order = new VariableOrder();
+        order.reserve(8);
+        for (let variable in 0..6) {
+          order.insert(variable);
+        }
+        bump(order, 4, 6);
+        bump(order, 2, 5);
+        bump(order, 0, 4);
+        bump(order, 3, 3);
+        bump(order, 1, 2);
+        bump(order, 5, 1);
+        equal(order.removeFirst(), 4);
+        equal(order.removeFirst(), 2);
+        isFalse(order.contains(4));
+        isTrue(order.contains(0));
+        // Inserting a variable that is there changes nothing.
+        order.insert(0);
+        order.insert(4);
+        equal(drain(order), '4 0 3 1 5 ');
+      }
+    );
+
+    test(
+      'counts later bumps for more after a decay',
+      () => {
+        let order = new VariableOrder();
+        order.reserve(4);
+        order.insert(0);
+        order.insert(1);
+        order.bump(0);
+        order.decay(0.5);
+        order.bump(1);
+        equal(order.removeFirst(), 1);
+      }
+    );
+
+    test(
+      'keeps the order when activities are scaled down',
+      () => {
+        let order = new VariableOrder();
+        order.reserve(4);
+        for (let variable in 0..4) {
+          order.insert(variable);
+        }
+        order.bump(3);
+        // Each decay multiplies the increment by 2^64, so it passes 1e100
+        // within a few rounds.
+        for (let round in 0..12) {
+          order.decay(1.0 / 18446744073709551616.0);
+          order.bump(round % 3);
+        }
+        equal(drain(order), '2 1 0 3 ');
+      }
+    );
+
+    test(
+      'keeps what it holds when it is given more room',
+      () => {
+        let order = new VariableOrder();
+        order.reserve(2);
+        order.insert(0);
+        order.insert(1);
+        bump(order, 0, 1);
+        bump(order, 1, 3);
+        order.reserve(4);
+        order.insert(2);
+        order.insert(3);
+        bump(order, 3, 4);
+        bump(order, 2, 2);
+        equal(drain(order), '3 1 2 0 ');
+      }
+    );
+
+    test(
+      'rebuilds from a list of variables',
+      () => {
+        let order = new VariableOrder();
+        order.reserve(8);
+        for (let variable in 0..8) {
+          order.insert(variable);
+          bump(order, variable, variable);
+        }
+        order.clear();
+        isTrue(order.isEmpty);
+        isFalse(order.contains(7));
+        order.append(1);
+        order.append(6);
+        order.append(3);
+        order.heapify();
+        equal(drain(order), '6 3 1 ');
+      }
+    );
+  }
+);
