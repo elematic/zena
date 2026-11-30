@@ -34,6 +34,7 @@ pub mod listeners;
 pub mod platform;
 pub mod style;
 
+pub use link::Capabilities;
 pub use platform::{BindingUpdate, PlatformRuntime, TemplateDef, TemplateRef};
 
 use std::path::{Path, PathBuf};
@@ -54,7 +55,10 @@ use crate::ui::scene::Cursor;
 use crate::ui::surface::{Scene, Wake};
 use crate::ui::text::TextEngine;
 use crate::ui::types::{Color, Command, FrameEvent, Size};
-use link::{BrowserHost, UiHostState, add_browser_to_linker, add_host_to_linker};
+use link::{
+    BrowserHost, UiHostState, add_browser_to_linker, add_capabilities_to_linker,
+    add_host_to_linker, build_component_state,
+};
 use listeners::{Heard, Listeners, Offered};
 use zenafx_render::core::RenderCore;
 
@@ -79,8 +83,7 @@ const INSTALL_POLL: Duration = Duration::from_millis(1);
 /// without that the host would never re-enter the component to finish what it
 /// started.
 pub fn engine(debug: bool) -> Result<Engine> {
-    let mut config: Config = zena_runtime::engine::config(debug);
-    config.wasm_component_model(true);
+    let mut config: Config = zena_runtime::engine::component_config(debug);
     config.concurrency_support(true);
     Engine::new(&config).map_err(|e| anyhow!("could not create the wasmtime engine: {e}"))
 }
@@ -119,11 +122,14 @@ impl SharedHost {
 
     fn state_for(
         &self,
+        engine: &Engine,
         root_node: u32,
         browser: Option<Arc<dyn BrowserHost>>,
-    ) -> UiHostState {
+        capabilities: &Capabilities,
+    ) -> Result<UiHostState> {
         let instance_id = self.next_instance_id.fetch_add(1, Ordering::Relaxed);
-        UiHostState::from_shared(
+        let runtime = build_component_state(engine, capabilities)?;
+        Ok(UiHostState::from_shared(
             self.text.clone(),
             self.platform.clone(),
             instance_id,
@@ -134,7 +140,8 @@ impl SharedHost {
             self.wake.clone(),
             self.listeners.clone(),
             self.watchers.clone(),
-        )
+            runtime,
+        ))
     }
 }
 
@@ -172,6 +179,7 @@ struct BrowserController {
     initial_location: String,
     base_dir: Mutex<Option<PathBuf>>,
     active_app: Arc<Mutex<Option<ComponentHandle>>>,
+    app_capabilities: Capabilities,
 }
 
 impl BrowserController {
@@ -206,9 +214,19 @@ impl BrowserHost for BrowserController {
         let display = resolved.display().to_string();
         let component = Component::from_file(&self.engine, &resolved)
             .map_err(|e| format!("Could not load {display}: {e}"))?;
-        let state = self.shared.state_for(viewport, None);
-        let handle = spawn_component(&self.engine, component, display.clone(), state, false)
+        let state = self
+            .shared
+            .state_for(&self.engine, viewport, None, &self.app_capabilities)
             .map_err(|e| format!("{e}"))?;
+        let handle = spawn_component(
+            &self.engine,
+            component,
+            display.clone(),
+            state,
+            false,
+            self.app_capabilities.clone(),
+        )
+        .map_err(|e| format!("{e}"))?;
 
         let prev = self.active_app.lock().unwrap().replace(handle);
         drop(prev);
@@ -309,8 +327,17 @@ impl GuestScene {
     /// platform component, run its entry, and return once it has installed its
     /// tree.
     pub fn load(engine: &Engine, path: &Path) -> Result<Self> {
+        Self::load_with_capabilities(engine, path, Capabilities::default())
+    }
+
+    /// As [`GuestScene::load`], granting explicit non-UI [`Capabilities`].
+    pub fn load_with_capabilities(
+        engine: &Engine,
+        path: &Path,
+        capabilities: Capabilities,
+    ) -> Result<Self> {
         let platform = PlatformRuntime::load_default(engine)?;
-        Self::load_with_runtime(engine, path, platform)
+        Self::load_with_runtime(engine, path, platform, capabilities)
     }
 
     /// As [`GuestScene::load`], using an explicit platform component `.wasm`
@@ -320,16 +347,40 @@ impl GuestScene {
         app_path: &Path,
         platform_path: &Path,
     ) -> Result<Self> {
-        let platform = PlatformRuntime::load(engine, platform_path)?;
-        Self::load_with_runtime(engine, app_path, platform)
+        Self::load_with_options(engine, app_path, Some(platform_path), Capabilities::default())
+    }
+
+    /// As [`GuestScene::load`], with optional explicit platform component and
+    /// explicit non-UI [`Capabilities`].
+    pub fn load_with_options(
+        engine: &Engine,
+        app_path: &Path,
+        platform_path: Option<&Path>,
+        capabilities: Capabilities,
+    ) -> Result<Self> {
+        let platform = match platform_path {
+            Some(p) => PlatformRuntime::load(engine, p)?,
+            None => PlatformRuntime::load_default(engine)?,
+        };
+        Self::load_with_runtime(engine, app_path, platform, capabilities)
     }
 
     /// Launch the default browser chrome component above the default platform
     /// component, optionally loading `initial_app` into its viewport.
     pub fn load_browser_default(engine: &Engine, initial_app: Option<&Path>) -> Result<Self> {
+        Self::load_browser_default_with_capabilities(engine, initial_app, Capabilities::default())
+    }
+
+    /// As [`GuestScene::load_browser_default`], passing explicit non-UI
+    /// [`Capabilities`] to application components loaded in the viewport.
+    pub fn load_browser_default_with_capabilities(
+        engine: &Engine,
+        initial_app: Option<&Path>,
+        capabilities: Capabilities,
+    ) -> Result<Self> {
         let platform = PlatformRuntime::load_default(engine)?;
         let (chrome, display) = load_default_chrome(engine)?;
-        Self::load_browser_runtime(engine, chrome, display, initial_app, platform)
+        Self::load_browser_runtime(engine, chrome, display, initial_app, platform, capabilities)
     }
 
     /// Launch an explicit browser chrome component above either an explicit or
@@ -341,6 +392,24 @@ impl GuestScene {
         initial_app: Option<&Path>,
         platform_path: Option<&Path>,
     ) -> Result<Self> {
+        Self::load_browser_with_capabilities(
+            engine,
+            chrome_path,
+            initial_app,
+            platform_path,
+            Capabilities::default(),
+        )
+    }
+
+    /// As [`GuestScene::load_browser`], passing explicit non-UI
+    /// [`Capabilities`] to application components loaded in the viewport.
+    pub fn load_browser_with_capabilities(
+        engine: &Engine,
+        chrome_path: &Path,
+        initial_app: Option<&Path>,
+        platform_path: Option<&Path>,
+        capabilities: Capabilities,
+    ) -> Result<Self> {
         let platform = match platform_path {
             Some(p) => PlatformRuntime::load(engine, p)?,
             None => PlatformRuntime::load_default(engine)?,
@@ -348,22 +417,24 @@ impl GuestScene {
         let display = chrome_path.display().to_string();
         let chrome = Component::from_file(engine, chrome_path)
             .map_err(|e| anyhow!("could not load chrome component from {display}: {e:?}"))?;
-        Self::load_browser_runtime(engine, chrome, display, initial_app, platform)
+        Self::load_browser_runtime(engine, chrome, display, initial_app, platform, capabilities)
     }
 
     fn load_with_runtime(
         engine: &Engine,
         path: &Path,
         mut platform: PlatformRuntime,
+        capabilities: Capabilities,
     ) -> Result<Self> {
         let root_node = platform.root()?;
         let shared = SharedHost::new(platform);
-        let state = shared.state_for(root_node, None);
+        let state = shared.state_for(engine, root_node, None, &capabilities)?;
         let display = path.display().to_string();
         let component = Component::from_file(engine, path)
             .map_err(|e| anyhow!("could not load a component from {display}: {e:?}"))?;
 
-        let root_component = spawn_component(engine, component, display, state, false)?;
+        let root_component =
+            spawn_component(engine, component, display, state, false, capabilities)?;
         let active_app = Arc::new(Mutex::new(None));
         Self::finish(shared, root_component, active_app)
     }
@@ -374,6 +445,7 @@ impl GuestScene {
         chrome_display: String,
         initial_app: Option<&Path>,
         mut platform: PlatformRuntime,
+        app_capabilities: Capabilities,
     ) -> Result<Self> {
         let root_node = platform.root()?;
         let shared = SharedHost::new(platform);
@@ -390,10 +462,18 @@ impl GuestScene {
             initial_location,
             base_dir: Mutex::new(base_dir),
             active_app: active_app.clone(),
+            app_capabilities,
         });
-        let chrome_state = shared.state_for(root_node, Some(controller));
-        let root_component =
-            spawn_component(engine, chrome, chrome_display, chrome_state, true)?;
+        let chrome_caps = Capabilities::default();
+        let chrome_state = shared.state_for(engine, root_node, Some(controller), &chrome_caps)?;
+        let root_component = spawn_component(
+            engine,
+            chrome,
+            chrome_display,
+            chrome_state,
+            true,
+            chrome_caps,
+        )?;
         Self::finish(shared, root_component, active_app)
     }
 
@@ -516,6 +596,7 @@ fn spawn_component(
     display: String,
     state: UiHostState,
     grant_browser: bool,
+    capabilities: Capabilities,
 ) -> Result<ComponentHandle> {
     let ready = state.ready.clone();
     let (failed_tx, failed_rx) = mpsc::channel::<anyhow::Error>();
@@ -537,6 +618,7 @@ fn spawn_component(
                 state,
                 &thread_display,
                 grant_browser,
+                &capabilities,
                 stop_rx,
             ) {
                 log::error!("{thread_display} stopped: {e:?}");
@@ -609,10 +691,12 @@ fn run_component(
     state: UiHostState,
     display: &str,
     grant_browser: bool,
+    capabilities: &Capabilities,
     stop: oneshot::Receiver<()>,
 ) -> Result<()> {
     let mut linker: Linker<UiHostState> = Linker::new(engine);
     add_host_to_linker(&mut linker)?;
+    add_capabilities_to_linker(&mut linker, capabilities)?;
     if grant_browser {
         add_browser_to_linker(&mut linker)?;
     }

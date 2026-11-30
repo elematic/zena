@@ -543,12 +543,12 @@ impl wit_vfs::HostBridge for ComponentState {
     }
 }
 
-impl wit_vfs::HostBridgeWithStore<ComponentState> for HasSelf<ComponentState> {
+impl<T: 'static> wit_vfs::HostBridgeWithStore<T> for crate::component::ComponentData {
     async fn next_request(
-        accessor: &Accessor<ComponentState, Self>,
+        accessor: &Accessor<T, Self>,
         handle: Resource<VfsBridgeHandle>,
     ) -> wasmtime::Result<Option<wit_vfs::Request>> {
-        let rx = accessor.with(|mut store: Access<'_, ComponentState, Self>| -> wasmtime::Result<_> {
+        let rx = accessor.with(|mut store: Access<'_, T, Self>| -> wasmtime::Result<_> {
             Ok(store.get().table.get(&handle)?.bridge.req_rx())
         })?;
         let next = rx.lock().await.recv().await;

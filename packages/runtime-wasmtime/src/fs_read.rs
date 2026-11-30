@@ -25,10 +25,9 @@ use wasmtime::StoreContextMut;
 use wasmtime::component::{
     Destination, FutureReader, Linker, Resource, StreamProducer, StreamReader, StreamResult,
 };
+use wasmtime_wasi::WasiView;
 use wasmtime_wasi::filesystem::Descriptor;
 use wasmtime_wasi::p3::bindings::filesystem::types::ErrorCode;
-
-use crate::component::ComponentState;
 
 /// The most bytes read from the file per poll.
 const READ_SIZE: usize = 256 * 1024;
@@ -45,14 +44,14 @@ const INSTANCE: &str = "wasi:filesystem/types@0.3.0";
 
 /// Redefines `read-via-stream` in a linker that already holds
 /// wasmtime-wasi's p3 filesystem.
-pub fn add_to_linker(linker: &mut Linker<ComponentState>) -> wasmtime::Result<()> {
+pub fn add_to_linker<T: WasiView + 'static>(linker: &mut Linker<T>) -> wasmtime::Result<()> {
     linker.allow_shadowing(true);
     linker.instance(INSTANCE)?.func_wrap(
         "[method]descriptor.read-via-stream",
-        |mut store: StoreContextMut<'_, ComponentState>,
+        |mut store: StoreContextMut<'_, T>,
          (fd, offset): (Resource<Descriptor>, u64)|
          -> wasmtime::Result<((StreamReader<u8>, FutureReader<Result<(), ErrorCode>>),)> {
-            let file = match store.data().table.get(&fd)? {
+            let file = match store.data_mut().ctx().table.get(&fd)? {
                 Descriptor::File(file) => Arc::clone(&file.file),
                 Descriptor::Dir(_) => {
                     return Ok(((

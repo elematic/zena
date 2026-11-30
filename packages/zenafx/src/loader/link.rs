@@ -6,10 +6,12 @@
 //! wants each instance's imports decided per instance: a component gets the
 //! interfaces the policy grants it and no others.
 
-use anyhow::Result;
-use wasmtime::StoreContextMut;
-use wasmtime::component::{Linker, Resource, ResourceTable, ResourceType, StreamReader};
-use wasmtime_wasi::clocks::{WasiClocksCtx, WasiClocksCtxView, WasiClocksView};
+use anyhow::{Context as _, Result};
+use wasmtime::{Engine, StoreContextMut};
+use wasmtime::component::{Linker, Resource, ResourceType, StreamReader};
+use wasmtime_wasi::{FsPerms, WasiCtxBuilder, WasiCtxView, WasiView};
+use zena_runtime::component::ComponentState;
+use zena_runtime::{DirMapping, Grant};
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,6 +50,59 @@ pub trait BrowserHost: Send + Sync {
     /// Load the application component at `location` and mount its root into
     /// `viewport`, replacing any previously running application component.
     fn navigate(&self, viewport: u32, location: &str) -> std::result::Result<String, String>;
+}
+
+/// Non-UI capabilities granted to a ZenaFX application component.
+///
+/// Ordinary ZenaFX components run with [`Capabilities::default`]: they get the
+/// UI host primitives (`zenafx:host/{events,scene,style}`), `wasi:clocks`,
+/// `wasi:random`, `wasi:cli` (with empty env/stdin and inherited stdout/stderr),
+/// and `zena:host/stack-trace`. Host filesystem access (`wasi:filesystem`) and
+/// child component execution (`zena:wasm/*`, `zena:host/wasm`) are bound only
+/// when explicitly granted here.
+#[derive(Debug, Clone, Default)]
+pub struct Capabilities {
+    /// Allow launching child `.wasm` components via `zena:wasm/*` and
+    /// `zena:host/wasm`, including hosting virtual filesystems via
+    /// `zena:wasm/vfs`.
+    pub allow_wasm: bool,
+    /// Host directories to pre-open for the component (`HOST` or `HOST::GUEST`).
+    pub dirs: Vec<DirMapping>,
+    /// Arguments exposed via `wasi:cli/environment.get-arguments`.
+    pub args: Vec<String>,
+    /// Compile child components with debug (no-inlining) settings.
+    pub debug: bool,
+}
+
+/// Build the [`ComponentState`] backing WASI 0.3 and `zena:wasm` for one
+/// ZenaFX component instance.
+pub fn build_component_state(
+    engine: &Engine,
+    capabilities: &Capabilities,
+) -> Result<ComponentState> {
+    let mut wasi = WasiCtxBuilder::new();
+    wasi.inherit_stdout().inherit_stderr();
+    if !capabilities.args.is_empty() {
+        wasi.args(&capabilities.args);
+    }
+    let mut path_map: zena_runtime::PathMap = Vec::new();
+    for mapping in &capabilities.dirs {
+        let host = std::fs::canonicalize(&mapping.host)
+            .with_context(|| format!("--dir {}: no such directory", mapping.host))?;
+        wasi.preopened_dir(&host, &mapping.guest, FsPerms::ReadWrite)?;
+        path_map.push((mapping.guest.clone(), host));
+    }
+    let grant = if capabilities.allow_wasm {
+        Some(Grant {
+            path_map,
+            debug: capabilities.debug,
+            spawn: true,
+            extensions: false,
+        })
+    } else {
+        None
+    };
+    Ok(ComponentState::new(engine, wasi.build(), grant))
 }
 
 /// What a ZenaFX window's host functions read and write.
@@ -92,28 +147,23 @@ pub struct UiHostState {
     pub watchers: Watchers,
     /// The replies the component holds and has not answered with yet.
     pub replies: Replies,
-    /// `wasi:clocks`, which is what `zena:time`'s `sleep` parks on. A
-    /// component that never sleeps still carries it: the interface is in the
-    /// linker either way, and an unused import costs nothing.
-    clocks: WasiClocksCtx,
-    /// For `wasi:clocks`' own resources. The `node` resource needs none: its
-    /// handles carry a logical node id and nothing else — see [`HostNode`].
-    table: ResourceTable,
+    /// Embedded `zena-runtime` store state backing WASI 0.3 (`cli`, `clocks`,
+    /// `filesystem`, `random`) and, when granted, `zena:wasm/*` /
+    /// `zena:host/wasm`.
+    pub runtime: ComponentState,
 }
 
-impl WasiClocksView for UiHostState {
-    fn clocks(&mut self) -> WasiClocksCtxView<'_> {
-        WasiClocksCtxView {
-            ctx: &mut self.clocks,
-            table: &mut self.table,
-        }
+impl WasiView for UiHostState {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        self.runtime.ctx()
     }
 }
 
 impl UiHostState {
-    pub fn new(mut platform: PlatformRuntime) -> Result<Self> {
+    pub fn new(engine: &Engine, mut platform: PlatformRuntime) -> Result<Self> {
         let root_node = platform.root()?;
         let text = platform.text().clone();
+        let runtime = build_component_state(engine, &Capabilities::default())?;
         Ok(Self {
             text,
             platform: Arc::new(Mutex::new(platform)),
@@ -127,8 +177,7 @@ impl UiHostState {
             listeners: Listeners::default(),
             watchers: Watchers::default(),
             replies: Replies::default(),
-            clocks: WasiClocksCtx::default(),
-            table: ResourceTable::new(),
+            runtime,
         })
     }
 
@@ -146,6 +195,7 @@ impl UiHostState {
         wake: Arc<Mutex<Option<Wake>>>,
         listeners: Listeners,
         watchers: Watchers,
+        runtime: ComponentState,
     ) -> Self {
         Self {
             text,
@@ -160,8 +210,7 @@ impl UiHostState {
             listeners,
             watchers,
             replies: Replies::default(),
-            clocks: WasiClocksCtx::default(),
-            table: ResourceTable::new(),
+            runtime,
         }
     }
 
@@ -235,6 +284,9 @@ pub fn add_host_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
     )?;
 
     wasmtime_wasi::p3::clocks::add_to_linker(linker)?;
+    wasmtime_wasi::p3::random::add_to_linker(linker)?;
+    wasmtime_wasi::p3::cli::add_to_linker(linker)?;
+    zena_runtime::component::add_stack_trace_to_linker(linker)?;
 
     let mut scene = linker.instance("zenafx:host/scene@0.1.0")?;
 
@@ -639,6 +691,26 @@ pub fn add_host_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
         },
     )?;
 
+    Ok(())
+}
+
+/// Bind capability-gated WASI filesystem and `zena:wasm` / `zena:host/wasm`
+/// interfaces onto `linker` according to `capabilities`.
+///
+/// Ordinary ZenaFX components receive [`Capabilities::default`], so none of
+/// these interfaces are bound and a component that imports them fails at
+/// instantiation.
+pub fn add_capabilities_to_linker(
+    linker: &mut Linker<UiHostState>,
+    capabilities: &Capabilities,
+) -> Result<()> {
+    if !capabilities.dirs.is_empty() || capabilities.allow_wasm {
+        wasmtime_wasi::p3::filesystem::add_to_linker(linker)?;
+        zena_runtime::component::add_fs_read_to_linker(linker)?;
+    }
+    if capabilities.allow_wasm {
+        zena_runtime::component::add_wasm_to_linker(linker, |state| &mut state.runtime)?;
+    }
     Ok(())
 }
 

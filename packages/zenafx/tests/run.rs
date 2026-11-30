@@ -24,6 +24,8 @@ fn prints_help_on_flag() {
     let text = stdout(&out);
     assert!(text.contains("Graphical runtime for Zena components"));
     assert!(text.contains("Usage: zfx"));
+    assert!(text.contains("--allow-wasm"));
+    assert!(text.contains("--dir"));
 }
 
 #[test]
