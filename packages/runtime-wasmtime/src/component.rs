@@ -232,6 +232,50 @@ impl wasmtime_wasi_http::WasiHttpView for ComponentState {
     }
 }
 
+/// `HasData` projection for embedding [`ComponentState`] inside another
+/// host's store data (such as ZenaFX's `UiHostState`).
+pub struct ComponentData;
+
+impl wasmtime::component::HasData for ComponentData {
+    type Data<'a> = &'a mut ComponentState;
+}
+
+/// Bind `zena:host/stack-trace@1.0.0` onto `linker`.
+pub fn add_stack_trace_to_linker<T: 'static>(linker: &mut Linker<T>) -> Result<()> {
+    // `capture` needs the store, for the backtrace: linked by hand
+    // rather than through the generated trait.
+    linker
+        .instance("zena:host/stack-trace@1.0.0")?
+        .func_wrap(
+            "capture",
+            |store: StoreContextMut<'_, T>, (): ()| -> Result<(String,)> {
+                Ok((format!("{}", wasmtime::WasmBacktrace::capture(&store)),))
+            },
+        )?;
+    Ok(())
+}
+
+/// Bind `zena:host/wasm@1.0.0` and `zena:wasm/{types,run,run-interactive,vfs}@0.1.0`
+/// onto `linker`, projecting store data `T` to its embedded [`ComponentState`].
+pub fn add_wasm_to_linker<T: Send + 'static>(
+    linker: &mut Linker<T>,
+    get: fn(&mut T) -> &mut ComponentState,
+) -> Result<()> {
+    wasm::add_to_linker::<T, ComponentData>(linker, get)?;
+    linker.instance("zena:wasm/types@0.1.0")?;
+    wasm_run::add_to_linker::<T, ComponentData>(linker, get)?;
+    wasm_interactive::add_to_linker::<T, ComponentData>(linker, get)?;
+    wasm_vfs::add_to_linker::<T, ComponentData>(linker, get)?;
+    Ok(())
+}
+
+/// Redefine `wasi:filesystem/types#[method]descriptor.read-via-stream` with the
+/// larger 256 KiB read size on a linker that already holds wasmtime-wasi's p3
+/// filesystem.
+pub fn add_fs_read_to_linker<T: WasiView + 'static>(linker: &mut Linker<T>) -> Result<()> {
+    crate::fs_read::add_to_linker(linker)
+}
+
 /// A linker with everything a Zena component imports: WASI 0.3 and the
 /// `zena:host` / `zena:wasm` interfaces.
 pub fn linker(engine: &Engine) -> Result<Linker<ComponentState>> {
@@ -252,25 +296,12 @@ fn linker_inner(engine: &Engine, use_vfs: bool) -> Result<Linker<ComponentState>
     }
     wasmtime_wasi_http::p3::add_to_linker(&mut linker)?;
     process::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
-    wasm::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
-    linker.instance("zena:wasm/types@0.1.0")?;
-    wasm_run::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
-    wasm_interactive::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
-    wasm_vfs::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
+    add_wasm_to_linker(&mut linker, |state| state)?;
     http_server::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     secrets::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     terminal::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     extensions::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
-    // `capture` needs the store, for the backtrace: linked by hand
-    // rather than through the generated trait.
-    linker
-        .instance("zena:host/stack-trace@1.0.0")?
-        .func_wrap(
-            "capture",
-            |store: StoreContextMut<'_, ComponentState>, (): ()| -> Result<(String,)> {
-                Ok((format!("{}", wasmtime::WasmBacktrace::capture(&store)),))
-            },
-        )?;
+    add_stack_trace_to_linker(&mut linker)?;
     Ok(linker)
 }
 
@@ -1420,8 +1451,8 @@ fn spawn_batch_run(
         .context("failed to push the run resource")
 }
 
-async fn wait_batch_run(
-    accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
+async fn wait_batch_run<T: 'static>(
+    accessor: &wasmtime::component::Accessor<T, ComponentData>,
     this: Resource<RunState>,
 ) -> Result<RunFinished> {
     let mut rx = accessor.with(|mut access| -> Result<_> {
@@ -1477,9 +1508,9 @@ impl wasm::HostRun for ComponentState {
     }
 }
 
-impl wasm::HostRunWithStore<ComponentState> for HasSelf<ComponentState> {
+impl<T: 'static> wasm::HostRunWithStore<T> for ComponentData {
     async fn wait(
-        accessor: &wasmtime::component::Accessor<ComponentState, Self>,
+        accessor: &wasmtime::component::Accessor<T, Self>,
         this: Resource<RunState>,
     ) -> Result<wasm::RunResult> {
         Ok(wait_batch_run(accessor, this).await?.to_wit())
@@ -1561,9 +1592,9 @@ impl wasm_run::HostRun for ComponentState {
     }
 }
 
-impl wasm_run::HostRunWithStore<ComponentState> for HasSelf<ComponentState> {
+impl<T: 'static> wasm_run::HostRunWithStore<T> for ComponentData {
     async fn wait(
-        accessor: &wasmtime::component::Accessor<ComponentState, Self>,
+        accessor: &wasmtime::component::Accessor<T, Self>,
         this: Resource<RunState>,
     ) -> Result<wasm_run::RunResult> {
         Ok(wait_batch_run(accessor, this).await?.to_wasm_run_wit())
@@ -1962,14 +1993,14 @@ struct BytesChannelProducer {
     queued: Arc<AtomicUsize>,
 }
 
-impl wasmtime::component::StreamProducer<ComponentState> for BytesChannelProducer {
+impl<D> wasmtime::component::StreamProducer<D> for BytesChannelProducer {
     type Item = u8;
     type Buffer = bytes::BytesMut;
 
     fn poll_produce<'a>(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        mut store: StoreContextMut<'a, ComponentState>,
+        mut store: StoreContextMut<'a, D>,
         mut dst: wasmtime::component::Destination<'a, Self::Item, Self::Buffer>,
         finish: bool,
     ) -> Poll<Result<wasmtime::component::StreamResult>> {
@@ -1995,14 +2026,14 @@ struct BoolChannelProducer {
     rx: tokio::sync::mpsc::UnboundedReceiver<bool>,
 }
 
-impl wasmtime::component::StreamProducer<ComponentState> for BoolChannelProducer {
+impl<D> wasmtime::component::StreamProducer<D> for BoolChannelProducer {
     type Item = bool;
     type Buffer = wasmtime::component::VecBuffer<bool>;
 
     fn poll_produce<'a>(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        mut store: StoreContextMut<'a, ComponentState>,
+        mut store: StoreContextMut<'a, D>,
         mut dst: wasmtime::component::Destination<'a, Self::Item, Self::Buffer>,
         finish: bool,
     ) -> Poll<Result<wasmtime::component::StreamResult>> {
@@ -2214,9 +2245,9 @@ impl wasm_interactive::HostSession for ComponentState {
     }
 }
 
-impl wasm_interactive::HostSessionWithStore<ComponentState> for HasSelf<ComponentState> {
+impl<T: 'static> wasm_interactive::HostSessionWithStore<T> for ComponentData {
     fn stdout(
-        mut host: wasmtime::component::Access<'_, ComponentState, Self>,
+        mut host: wasmtime::component::Access<'_, T, Self>,
         this: Resource<SessionState>,
     ) -> Result<wasmtime::component::StreamReader<u8>> {
         let taken = host
@@ -2235,7 +2266,7 @@ impl wasm_interactive::HostSessionWithStore<ComponentState> for HasSelf<Componen
     }
 
     fn stderr(
-        mut host: wasmtime::component::Access<'_, ComponentState, Self>,
+        mut host: wasmtime::component::Access<'_, T, Self>,
         this: Resource<SessionState>,
     ) -> Result<wasmtime::component::StreamReader<u8>> {
         let taken = host
@@ -2254,7 +2285,7 @@ impl wasm_interactive::HostSessionWithStore<ComponentState> for HasSelf<Componen
     }
 
     fn raw_mode_events(
-        mut host: wasmtime::component::Access<'_, ComponentState, Self>,
+        mut host: wasmtime::component::Access<'_, T, Self>,
         this: Resource<SessionState>,
     ) -> Result<wasmtime::component::StreamReader<bool>> {
         let taken = host
@@ -2273,7 +2304,7 @@ impl wasm_interactive::HostSessionWithStore<ComponentState> for HasSelf<Componen
     }
 
     async fn write_stdin(
-        accessor: &wasmtime::component::Accessor<ComponentState, Self>,
+        accessor: &wasmtime::component::Accessor<T, Self>,
         this: Resource<SessionState>,
         data: Vec<u8>,
     ) -> Result<bool> {
@@ -2292,7 +2323,7 @@ impl wasm_interactive::HostSessionWithStore<ComponentState> for HasSelf<Componen
     }
 
     async fn wait(
-        accessor: &wasmtime::component::Accessor<ComponentState, Self>,
+        accessor: &wasmtime::component::Accessor<T, Self>,
         this: Resource<SessionState>,
     ) -> Result<wasm_interactive::SessionResult> {
         let mut rx = accessor.with(|mut access| -> Result<_> {

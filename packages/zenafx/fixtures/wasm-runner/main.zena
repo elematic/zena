@@ -1,0 +1,95 @@
+import {
+  ui,
+  View,
+  Box,
+  Text,
+  TemplateInstance,
+  Style,
+  Justify,
+  Align,
+  rgb,
+  full,
+  runApp,
+} from 'zenafx-ui';
+import {Future} from 'zena:async';
+import {getArguments} from 'zena:cli';
+import {VirtualFilesystem} from 'zena:fs';
+import {AbsolutePath} from 'zena:path';
+import {signal} from 'zena:signals';
+import {readAllText} from 'zena:stream';
+import {SessionOutcome, spawnModule} from 'zena:wasm';
+
+let pageStyle = Style {
+  width: full,
+  height: full,
+  background: rgb(0.98, 0.98, 0.99),
+  justify: Justify.Center,
+  align: Align.Center,
+  gap: 12.0
+};
+
+let statusStyle = Style { fontSize: 18.0, color: rgb(0.10, 0.11, 0.13) };
+
+let buttonStyle = Style {
+  background: rgb(0.20, 0.38, 0.86),
+  cornerRadius: 8.0,
+  padding: { x: 16.0, y: 8.0 },
+  justify: Justify.Center,
+  align: Align.Center
+};
+
+let buttonLabelStyle = Style { fontSize: 14.0, color: rgb(1.0, 1.0, 1.0) };
+
+class RunnerView extends View {
+  @signal var #status: String = 'starting';
+  @signal var #clicks: i32 = 0;
+
+  new() : super() {
+    this.#runChild();
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: pageStyle,
+
+      Text($(`${this.#status}`)) { style: statusStyle }
+      Text($(`clicks:${this.#clicks}`)) { style: statusStyle }
+      Box {
+        style: buttonStyle,
+        onDown: () => {
+          this.#clicks += 1;
+        },
+
+        Text('Ping') { style: buttonLabelStyle }
+      }
+    };
+  }
+
+  #runChild(): void {
+    this.#execute();
+  }
+
+  async #execute(): Future<void> {
+    let args = getArguments();
+    let childPath = if (args.length > 1) args[1] else '/bin/wasm-child.wasm';
+    let vfs = new VirtualFilesystem({cwd: new AbsolutePath('/')});
+    vfs.addFile(new AbsolutePath('/greeting.txt'), 'from-vfs');
+
+    using session = spawnModule(childPath, {
+      args: ['wasm-child', 'zenafx'],
+      fs: vfs,
+    });
+    let out = await readAllText(session.stdout());
+    let res = await session.wait();
+    if (res.outcome == SessionOutcome.Returned) {
+      let reply = await vfs.readFile(new AbsolutePath('/reply.txt'));
+      this.#status = `done:${res.exitCode}:${out.trim()}:${reply}`;
+    } else {
+      this.#status = `failed:${res.message}`;
+    }
+  }
+}
+
+export function main(): void {
+  runApp(new RunnerView());
+}

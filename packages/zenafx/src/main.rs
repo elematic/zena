@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use clap::Parser;
 use frame_buffer_wasmtime::{FrameBufferCtx, FrameBufferCtxView};
 use surface_wasmtime::{
@@ -20,7 +20,7 @@ use wasmtime::{
     Config, Engine, Store,
     component::{Component, Linker},
 };
-use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+use wasmtime_wasi::{FsPerms, ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
@@ -65,6 +65,16 @@ struct Cli {
     /// Override the bundled ZenaFX platform component (.wasm) used with --app.
     #[arg(long, value_name = "FILE")]
     platform: Option<String>,
+
+    /// Allow the application component to launch child .wasm components via
+    /// zena:wasm and zena:host/wasm.
+    #[arg(long = "allow-wasm", alias = "allow-spawn")]
+    allow_wasm: bool,
+
+    /// Directory to pre-open for the component, as HOST or HOST::GUEST
+    /// (repeatable).
+    #[arg(long = "dir", value_name = "HOST[::GUEST]")]
+    dirs: Vec<String>,
 
     /// The .wasm component file to run
     file: Option<String>,
@@ -231,14 +241,27 @@ fn main() -> Result<()> {
             None => None,
         };
         let engine = zenafx::loader::engine(cli.debug)?;
+        let dirs: Vec<zena_runtime::DirMapping> = cli
+            .dirs
+            .iter()
+            .map(|d| zena_runtime::DirMapping::parse(d))
+            .collect();
+        let mut app_args = Vec::new();
+        if let Some(p) = app_path {
+            app_args.push(p.display().to_string());
+        }
+        app_args.extend_from_slice(&cli.args);
+        let capabilities = zenafx::loader::Capabilities {
+            allow_wasm: cli.allow_wasm,
+            dirs,
+            args: app_args,
+            debug: cli.debug,
+        };
         let mut scene = if cli.no_chrome {
             let Some(path) = app_path else {
                 anyhow::bail!("--no-chrome requires a .wasm file passed to --app");
             };
-            match plat_path {
-                Some(plat) => zenafx::loader::GuestScene::load_with_platform(&engine, path, plat)?,
-                None => zenafx::loader::GuestScene::load(&engine, path)?,
-            }
+            zenafx::loader::GuestScene::load_with_options(&engine, path, plat_path, capabilities)?
         } else {
             match cli.chrome {
                 Some(ref chrome) => {
@@ -246,25 +269,31 @@ fn main() -> Result<()> {
                     if !chrome_path.exists() {
                         anyhow::bail!("Chrome component not found: {chrome}");
                     }
-                    zenafx::loader::GuestScene::load_browser(
+                    zenafx::loader::GuestScene::load_browser_with_capabilities(
                         &engine,
                         chrome_path,
                         app_path,
                         plat_path,
+                        capabilities,
                     )?
                 }
                 None => match plat_path {
                     Some(plat) => {
                         let default_chrome = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                             .join("out/chrome.wasm");
-                        zenafx::loader::GuestScene::load_browser(
+                        zenafx::loader::GuestScene::load_browser_with_capabilities(
                             &engine,
                             &default_chrome,
                             app_path,
                             Some(plat),
+                            capabilities,
                         )?
                     }
-                    None => zenafx::loader::GuestScene::load_browser_default(&engine, app_path)?,
+                    None => zenafx::loader::GuestScene::load_browser_default_with_capabilities(
+                        &engine,
+                        app_path,
+                        capabilities,
+                    )?,
                 },
             }
         };
@@ -327,6 +356,12 @@ fn main() -> Result<()> {
     let mut guest_args = vec![file.clone()];
     guest_args.extend_from_slice(&cli.args);
     wasi_builder.args(&guest_args);
+    for dir in &cli.dirs {
+        let mapping = zena_runtime::DirMapping::parse(dir);
+        let host = std::fs::canonicalize(&mapping.host)
+            .with_context(|| format!("--dir {}: no such directory", mapping.host))?;
+        wasi_builder.preopened_dir(&host, &mapping.guest, FsPerms::ReadWrite)?;
+    }
     let wasi_ctx = wasi_builder.build();
 
     let workload_state = host_state.add_workload(wasi_ctx);
