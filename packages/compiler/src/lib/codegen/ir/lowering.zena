@@ -48,7 +48,7 @@ import {
   typeToValType, typeToValTypeWithSub, eraseTypeParameters, substituteTypeParamsInClassContext, substituteTypeParamsInFunctionContext, InlineLayout, inlineLayoutOf, inlineParamLayoutOf, inlineRecordParamOf, inlineRecordResultOf, getInterfaceTypeParameters, substituteTypeParamsInCodegen, nestedInlineTuple, nestedInlineRecord, nestedInlineUnion, inlineRecordUnionMembers, flattenInlineTuple, recordFieldsTuple, recordFieldNames, inlineRecordFieldsLayout, boxedRecordWithFields, boxedFieldType, pathIndex, getClosureStruct, getClosureKey, getNonNullableType, recordWasmFields, sortedOptionalNames, interfaceCallSlotName,
 } from '../type-mapping.zena';
 
-import { IrBody, IrOp, IrRefFunc, IrRefGlobal, IrRefType, IrRefField, IrRefTag } from './ir.zena';
+import { IrBody, IrOp, IrRefFunc, IrRefGlobal, IrRefType, IrRefField, IrRefTag, IrSources } from './ir.zena';
 import {
   getClassKey, getClassMethodKey, getClassPrivateFieldKey, getMemberRootClass, getInterfaceKey, InterfaceKey, getInterfaceConstructorBaseName, getClosureSpecializationKey, getSignatureKey, ClassKey, getTypeKeyForSpecialization, getTypeUniqueKey, collectMixinFields, findMixinDeclaration, mixinScopeOfNode, MixinKey, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getOverloadedFunctionKey, parseFloatLiteral, parseI32WithHex, parseI64OrU64Literal, unwrapAliases, isPresentWordName, presentWordCount, presentWordName,
 } from '../codegen-utils.zena';
@@ -1543,12 +1543,23 @@ export final class FunctionLowerer {
    */
   var #oldValues: HashMap<i32, i32> | null = null;
 
-  new(this.wasm, this.func);
+  new(this.wasm, this.func) {
+    if (this.wasm.loweredBodySink != null) {
+      this.b.body.sources = new IrSources();
+    }
+  }
 
   lower(): IrBody {
+    this.b.sourceNode = this.func.node;
     this.#lowerBody();
     this.#lowerPostconditions();
-    return this.b.finish();
+    let body = this.b.finish();
+    let sink = this.wasm.loweredBodySink;
+    if (sink != null) {
+      // A copy, since the passes after lowering change the body in place.
+      sink.receive(this.func, body.clone());
+    }
+    return body;
   }
 
   /**
@@ -1867,6 +1878,7 @@ export final class FunctionLowerer {
       if (sym != null) {
         this.#cx().env[sym.id] = value;
         this.#cx().symbols[sym.id] = sym;
+        this.#cx().nameValue(value, sym);
       }
       // Destructuring parameters bind their pattern from the same
       // value once the entry block is current (below).
@@ -1888,6 +1900,7 @@ export final class FunctionLowerer {
       let value = this.b.blockParam(entry, vt);
       this.#cx().env[sym.id] = value;
       this.#cx().symbols[sym.id] = sym;
+      this.#cx().nameValue(value, sym);
     }
     this.b.switchTo(entry);
     for (var r = 0; r < leafRecordIndexes.length; r += 1) {
@@ -4338,6 +4351,13 @@ export final class FunctionLowerer {
       // Statically dead statements after return/break/continue: skip.
       return;
     }
+    let outer = this.b.sourceNode;
+    this.b.sourceNode = stmt;
+    this.#lowerStatementAt(stmt);
+    this.b.sourceNode = outer;
+  }
+
+  #lowerStatementAt(stmt: Statement): void {
     match (stmt) {
       case BlockStatement {body}: {
         // Cells for self/forward-referencing closure bindings exist
@@ -4646,6 +4666,7 @@ export final class FunctionLowerer {
       }
       this.#conformToBinding(rawInit, bindingVt)
     };
+    this.#cx().nameValue(value, sym);
     if (this.#isCelled(sym.id)) {
       // The binding lives in a heap cell shared with capturing
       // closures; the environment holds the (invariant) cell ref.
@@ -6651,6 +6672,14 @@ export final class FunctionLowerer {
     if (this.b.recorder != null) {
       this.#templateGate(expr);
     }
+    let outer = this.b.sourceNode;
+    this.b.sourceNode = expr;
+    let value = this.#lowerExpressionAt(expr);
+    this.b.sourceNode = outer;
+    return value;
+  }
+
+  #lowerExpressionAt(expr: Expression): i32 {
     return match (expr) {
       case NumberLiteral as lit: this.#lowerNumberLiteral(lit)
       case BooleanLiteral {value}: this.b.constI32(if (value) 1 else 0, new ValTypeI32())
@@ -12463,6 +12492,7 @@ export final class FunctionLowerer {
           else this.#cx().env[resolved.id];
       emitDrop(this.#cx(), old, dropPlanOf(this.#cx(), bt));
     }
+    this.#cx().nameValue(value, resolved);
     if (celled) {
       // Mutation goes through the heap cell; the env binding (the cell
       // ref) is invariant.
@@ -12509,6 +12539,7 @@ export final class FunctionLowerer {
       if (!isValSubtype(this.#valueType(rhs), resultVt)) {
         this.#bail('nullish assign type');
       }
+      this.#cx().nameValueOf(rhs, symId);
       if (celled) {
         this.#cellWrite(this.#cx().env[symId], rhs);
       } else {

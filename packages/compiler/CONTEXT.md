@@ -78,6 +78,11 @@ Code generation separates semantic discovery from lowering and emission
     templates, intrinsics, scaffold), `gvn.zena`, `verifier.zena`,
     `emit.zena` (SSA destruction, stack scheduling, local coalescing),
     `printer.zena` for WAT-comment dumps.
+- **`verification.zena`**: `lowerForVerification`, the verifier's
+  compile: reachability, then each body lowered from source handed to a
+  `LoweredBodySink` with its `IrBody.sources`, and nothing emitted
+  (`docs/design/ir.md` §4.2). `CompileSession.lowerForVerification` is
+  the driver's entry point to it.
 - **`wasm-emitter.zena`**: `WasmEmitter` interface. The required hooks for
   generating Wasm modules and instructions.
 - **`../simd.zena`** (outside `codegen/`): the fixed-width SIMD instruction

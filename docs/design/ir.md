@@ -366,8 +366,9 @@ final class IrBody {
   var refTable:  Array<IrRef>;     // module entities: functions, globals,
                                    //   structs, fields, string literals
   var constPool: …                 // i64/f64/big payloads
-  // Side tables, populated on demand, invalidated by edit epochs:
-  var srcSpan:  FixedArray<i32>;   // for diagnostics/source maps
+  // Where instructions and values came from, recorded only for the
+  // verifier (§4.2):
+  var sources: IrSources | null;
 }
 ```
 
@@ -458,6 +459,35 @@ which relieves some of the pressure for the language feature; and when
 scalarization machinery ZIR already has (multi-values + parallel scalars),
 so building ZIR first makes the language feature _cheaper_, not harder —
 with this file as its natural first dogfood.
+
+### 4.2 Where instructions came from
+
+A verifier proves the ZIR that codegen compiles, and has to report what
+it finds in source terms. `lowerForVerification`
+(`codegen/verification.zena`) compiles a program for it: reachability
+runs as usual, every body is lowered directly (no templates, no argument
+explosion), and each body lowered from a function's source is handed to
+a `LoweredBodySink` before any pass runs, with `IrBody.sources` filled
+in. A `gen` or `async` body is handed over before the split rewrites it,
+so `yield_` and `await_` are still there. Nothing is emitted.
+
+`IrSources` (`ir/ir.zena`) holds three tables:
+
+- `nodes`, by instruction: the innermost statement or expression being
+  lowered when the instruction was made, a contract clause for its
+  check, and the function's declaration for its prologue and returns.
+  The builder records it in `#newInst` from `IrBuilder.sourceNode`,
+  which statement and expression lowering set and restore.
+- `names`, by value: the source variables the value belongs to. A
+  parameter, the value a declaration, an assignment or a pattern stores,
+  and a block parameter that carries a variable into a join or a loop
+  header are named.
+- `variables`, by mutable variable id: the source variable a `try`'s
+  mirror variable holds.
+
+An ordinary compile records none of it: `sources` stays null, and the
+only cost is the builder's null test per instruction. No pass keeps the
+tables current, which is why the sink receives a copy of the body.
 
 ## 5. Instruction set
 
@@ -671,8 +701,8 @@ once ZIR reached parity.
   `wasm.layout()` assigns indices after pruning, exactly as today. (This
   also kills the documented O(N²) linear scans: ZIR construction gets its
   `WasmFunction` references from RTA's existing maps once, at lowering.)
-- **Scopes, names** — values are numbers; `srcSpan` + a debug-names side
-  table exist only for diagnostics and WAT comments.
+- **Scopes, names** — values are numbers. The `sources` side table
+  (§4.2) maps them back to source for the verifier only.
 
 ## 8. Generics: specialize the IR, not the AST (v2)
 

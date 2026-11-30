@@ -1611,10 +1611,7 @@ function lowerFinallyRegion(cx: LoweringContext, mirrored: GrowableArray<SymbolI
   let ownedVars = new Array<SymbolId>();
   for (let symId in mirrored) {
     if (cx.tryVars.has(symId)) { continue; }
-    let vt = cx.bindingValType(symId);
-    let varId = cx.b.newVar(vt);
-    cx.b.varSet(varId, cx.conformToSlot(cx.env[symId], vt, 'try var type'));
-    cx.tryVars[symId] = varId;
+    cx.newTryVar(symId);
     ownedVars.push(symId);
   }
 
@@ -1673,7 +1670,7 @@ function lowerFinallyRegion(cx: LoweringContext, mirrored: GrowableArray<SymbolI
   cx.reachable = true;
   cx.b.switchTo(dispatchB);
   for (let symId in mirrored) {
-    cx.env[symId] = cx.b.varGet(cx.tryVars[symId]);
+    cx.reloadTryVar(symId);
   }
   // A region whose finalizer serves only the exits that leave early —
   // a `var` owner's release region closed before a statement that
@@ -1908,7 +1905,7 @@ function lowerTryFinally(cx: LoweringContext, expr: TryExpression) {
     cx.reachable = true;
     cx.b.switchTo(catchB);
     for (let symId in bodyAssigned) {
-      cx.env[symId] = cx.b.varGet(cx.tryVars[symId]);
+      cx.reloadTryVar(symId);
     }
     bindCatchParam(cx, handler);
     let catchValue = lowerValueNode(cx, handler.body as Node, isVoid, resultVt);
@@ -2126,10 +2123,7 @@ export function lowerTryExpression(cx: LoweringContext, expr: TryExpression): i3
   let ownedVars = new Array<SymbolId>();
   for (let symId in bodyAssigned) {
     if (cx.tryVars.has(symId)) { continue; }
-    let vt = cx.bindingValType(symId);
-    let varId = cx.b.newVar(vt);
-    cx.b.varSet(varId, cx.conformToSlot(cx.env[symId], vt, 'try var type'));
-    cx.tryVars[symId] = varId;
+    cx.newTryVar(symId);
     ownedVars.push(symId);
   }
 
@@ -2153,7 +2147,7 @@ export function lowerTryExpression(cx: LoweringContext, expr: TryExpression): i3
   // The protected edge carried the entry values; read the body's
   // assignments back out of their variables instead.
   for (let symId in bodyAssigned) {
-    cx.env[symId] = cx.b.varGet(cx.tryVars[symId]);
+    cx.reloadTryVar(symId);
   }
   bindCatchParam(cx, handler);
   let catchValue = lowerValueNode(cx, handler.body as Node, isVoid, resultVt);

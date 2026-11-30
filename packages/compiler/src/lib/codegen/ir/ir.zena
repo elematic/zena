@@ -87,9 +87,12 @@
  * A result type of -1 in `typeId` means the instruction produces no value.
  * Instruction and block ids are plain i32 indices for now; -1 means "none".
  */
-import { Set } from 'zena:collections';
+import { Set, HashMap } from 'zena:collections';
+import { growable } from 'zena:core';
 import { ValType, WasmType, WideArithOpcode } from '../wasm.zena';
 import { WasmStruct, WasmFunction, WasmGlobal, WasmTag } from '../wasm-module.zena';
+import { Node } from '../../ast.zena';
+import { Symbol } from '../../scope/symbol.zena';
 
 export enum IrOp {
   nop,
@@ -733,6 +736,71 @@ export final class IrSuccessor {
   new(this.target, this.argStart, this.argCount);
 }
 
+/**
+ * Where a body's instructions and values come from in the source, for
+ * the verifier. Lowering records it only while a `LoweredBodySink` is
+ * listening (`WasmModule.loweredBodySink`), and no pass keeps it up to
+ * date: it describes the body as lowering made it.
+ */
+export final class IrSources {
+  /**
+   * By instruction id, the innermost statement or expression lowering
+   * was working on when it made the instruction: the function's own
+   * declaration for its prologue and returns, and null for an
+   * instruction made with no node in hand.
+   */
+  nodes = new Array<Node | null>();
+  /**
+   * By value, the source variables it is the value of: a parameter, the
+   * value a declaration or an assignment stores in a variable, a
+   * pattern's binding, and a block parameter that carries a variable
+   * into a join or a loop header. A value stored in two variables
+   * (`let b = a;`) names both.
+   */
+  names = new HashMap<i32, GrowableArray<Symbol>>();
+  /**
+   * By variable id, the source variable a mutable variable (`var_get`,
+   * `var_set`) mirrors.
+   */
+  variables = new HashMap<i32, Symbol>();
+
+  /** Records `node` for instruction `inst`, the next one made. */
+  noteInstruction(inst: i32, node: Node | null): void {
+    // An instruction appended outside the builder has no entry.
+    while (this.nodes.length < inst) {
+      this.nodes.push(null);
+    }
+    this.nodes.push(node);
+  }
+
+  /** Records that `value` is the value of `variable`. */
+  name(value: i32, variable: Symbol): void {
+    // A binding that holds no value (a zero-width one) has no id.
+    if (value < 0) { return; }
+    if (let (true, names) = this.names.get(value)) {
+      if (!names.contains(variable)) {
+        names.push(variable);
+      }
+      return;
+    }
+    this.names[value] = growable<Symbol>([variable]);
+  }
+}
+
+/**
+ * Receives each body lowering makes from a function's source, for the
+ * verifier (`lowerForVerification`, codegen/verification.zena).
+ */
+export interface LoweredBodySink {
+  /**
+   * `body` is `func`'s body as lowering made it, before any pass runs:
+   * a `gen` or `async` function's before the split rewrites it into a
+   * state machine. It carries `sources`, and the compile does not
+   * change it afterwards.
+   */
+  receive(func: WasmFunction, body: IrBody): void;
+}
+
 export final class IrBody {
   // Parallel instruction arrays, indexed by instruction id. These always
   // have identical lengths and grow in lockstep (only the builder's
@@ -796,6 +864,41 @@ export final class IrBody {
    * ids are stable through the split, like `tryJoin`'s.
    */
   adoptReturns = new Set<i32>();
+
+  /** Where the instructions and values came from; see `IrSources`. */
+  var sources: IrSources | null = null;
+
+  /**
+   * A copy that shares nothing a pass changes: the instruction arrays,
+   * the blocks, the constant pools and the side tables. The type and
+   * ref tables' entries are shared, since no pass changes one in place.
+   * `sources` moves to the copy, since a pass would leave it stale.
+   */
+  clone(): IrBody {
+    let copy = new IrBody();
+    for (let v in this.opcode) { copy.opcode.push(v); }
+    for (let v in this.typeId) { copy.typeId.push(v); }
+    for (let v in this.a) { copy.a.push(v); }
+    for (let v in this.b) { copy.b.push(v); }
+    for (let v in this.instBlock) { copy.instBlock.push(v); }
+    for (let v in this.extra) { copy.extra.push(v); }
+    for (let block in this.blocks) {
+      let blockCopy = new IrBlock();
+      for (let p in block.params) { blockCopy.params.push(p); }
+      for (let i in block.insts) { blockCopy.insts.push(i); }
+      copy.blocks.push(blockCopy);
+    }
+    for (let t in this.typeTable) { copy.typeTable.push(t); }
+    for (let r in this.refTable) { copy.refTable.push(r); }
+    for (let c in this.constI64) { copy.constI64.push(c); }
+    for (let c in this.constF64) { copy.constF64.push(c); }
+    for (let t in this.varTypes) { copy.varTypes.push(t); }
+    for (let {key, value} in this.tryJoin) { copy.tryJoin[key] = value; }
+    for (let r in this.adoptReturns) { copy.adoptReturns.add(r); }
+    copy.sources = this.sources;
+    this.sources = null;
+    return copy;
+  }
 
   instCount(): i32 {
     return this.opcode.length;

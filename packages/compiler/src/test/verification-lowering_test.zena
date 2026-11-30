@@ -1,0 +1,265 @@
+/**
+ * Lowering for the verifier (`lowerForVerification`): each body lowered
+ * from source reaches the sink before any pass, once, with the node
+ * each instruction came from and the variables its values belong to.
+ */
+import { suite, test } from 'zena:test';
+import { equal, isTrue } from 'zena:assert';
+import { lowerForVerification } from '../lib/codegen/verification.zena';
+import { IrBody, IrOp, LoweredBodySink } from '../lib/codegen/ir/ir.zena';
+import { WasmFunction } from '../lib/codegen/wasm-module.zena';
+import { BinaryExpression, ContractClause } from '../lib/ast.zena';
+import { Program, CompilationUnit } from '../lib/program.zena';
+import { makeStdlibCompiler, PlainHost, errorDiagnostics, stdlibRoot } from './test-utils.zena';
+import { checkCompilation } from '../lib/compiler.zena';
+import { openCompileSession } from '../lib/compile-file.zena';
+
+type Lowered = {func: WasmFunction, body: IrBody};
+
+/** Keeps every body it receives, in order. */
+final class Collector implements LoweredBodySink {
+  bodies = new Array<Lowered>();
+
+  receive(func: WasmFunction, body: IrBody): void {
+    this.bodies.push({func: func, body: body});
+  }
+
+  /** The bodies received for the function named `name`. */
+  named(name: String): GrowableArray<Lowered> {
+    let found = new Array<Lowered>();
+    for (let entry in this.bodies) {
+      if (entry.func.name == name) {
+        found.push(entry);
+      }
+    }
+    return found;
+  }
+
+  /** The one body received for `name`; fails when there is not exactly one. */
+  only(name: String): IrBody {
+    let found = this.named(name);
+    if (found.length != 1) {
+      var received = '';
+      for (let entry in this.bodies) {
+        received = `${received} ${entry.func.name ?? '<unnamed>'}`;
+      }
+      throw new Error(`${name} arrived ${found.length} times; received:${received}`);
+    }
+    return found[0].body;
+  }
+}
+
+/** Every body lowered for `source`'s program, checked against the standard library on disk. */
+async function lowered(source: String): Future<Collector> {
+  let host = new PlainHost();
+  host.addFile("test.zena", source);
+  let compiler = makeStdlibCompiler(host);
+  let compResult = await compiler.compile({entry: "test.zena", target: 'core'});
+  let checkRes = checkCompilation(compResult);
+  let errors = errorDiagnostics(checkRes.diagnostics);
+  if (errors.length > 0) {
+    throw new Error(`the fixture does not compile: ${errors[0].message}`);
+  }
+  let entryAst = compResult.entry.ast;
+  let units = new Array<CompilationUnit>();
+  var entryUnit: CompilationUnit | null = null;
+  for (let file in compResult.files) {
+    let res = checkRes.results[file.path];
+    if (res != null) {
+      let unit = {ast: file.ast, model: res.model};
+      units.push(unit);
+      if (file.ast.path == entryAst.path) {
+        entryUnit = unit;
+      }
+    }
+  }
+  let collector = new Collector();
+  lowerForVerification(new Program(units, entryUnit), 'core',
+      checkRes.sharedState.interner, collector);
+  return collector;
+}
+
+function sourcesOf(body: IrBody) {
+  let sources = body.sources;
+  if (sources == null) {
+    throw new Error('the body records no sources');
+  }
+  return sources;
+}
+
+/** Whether some value of `body` is named `name`, and in which blocks. */
+function blocksNaming(body: IrBody, name: String) {
+  let blocks = new Array<i32>();
+  for (let {key, value} in sourcesOf(body).names) {
+    for (let variable in value) {
+      if (variable.name == name) {
+        blocks.push(body.instBlock[key]);
+      }
+    }
+  }
+  return blocks;
+}
+
+export let tests = suite('lowering for the verifier', () => {
+  test('hands over each function once, with a node for every instruction', async () => {
+    let collector = await lowered(`
+export function add(n: i32): i32 {
+  let m = n + 1;
+  return m;
+}
+export function run(): i32 {
+  return add(1);
+}
+`);
+    let body = collector.only('add');
+    let sources = sourcesOf(body);
+    equal(sources.nodes.length, body.instCount());
+    var addNodes = 0;
+    for (var inst = 0; inst < body.instCount(); inst += 1) {
+      if (body.op(inst) == IrOp.i32_add) {
+        isTrue(sources.nodes[inst] is BinaryExpression, 'the add came from `n + 1`');
+        addNodes += 1;
+      }
+    }
+    equal(addNodes, 1);
+  });
+
+  test('names parameters, declarations and assignments', async () => {
+    let collector = await lowered(`
+export function add(n: i32): i32 {
+  let m = n + 1;
+  var k = m;
+  k = k * 2;
+  return k;
+}
+export function run(): i32 {
+  return add(1);
+}
+`);
+    let body = collector.only('add');
+    let parameter = body.blocks[0].params[0];
+    let names = sourcesOf(body).names[parameter];
+    equal(names.length, 1);
+    equal(names[0].name, 'n');
+    equal(blocksNaming(body, 'm').length, 1);
+    // `var k = m` names `m`'s value too, and `k = k * 2` a second one.
+    equal(blocksNaming(body, 'k').length, 2);
+  });
+
+  test("names a loop's variable at its header", async () => {
+    let collector = await lowered(`
+export function count(n: i32): i32 {
+  var i = 0;
+  while (i < n) {
+    i = i + 1;
+  }
+  return i;
+}
+export function run(): i32 {
+  return count(3);
+}
+`);
+    let body = collector.only('count');
+    var headerParams = 0;
+    for (var b = 1; b < body.blocks.length; b += 1) {
+      for (let param in body.blocks[b].params) {
+        if (let (true, names) = sourcesOf(body).names.get(param)) {
+          if (names[0].name == 'i') {
+            headerParams += 1;
+          }
+        }
+      }
+    }
+    isTrue(headerParams >= 1, 'a block parameter carries `i`');
+  });
+
+  test("records a clause's check against the clause", async () => {
+    let collector = await lowered(`
+export function half(n: i32): i32
+  requires (n > 0)
+  debug requires (n < 100)
+{
+  return n;
+}
+export function run(): i32 {
+  return half(4);
+}
+`);
+    let body = collector.only('half');
+    let sources = sourcesOf(body);
+    var clauseBranches = 0;
+    for (var inst = 0; inst < body.instCount(); inst += 1) {
+      if (body.op(inst) == IrOp.br_if && sources.nodes[inst] is ContractClause) {
+        clauseBranches += 1;
+      }
+    }
+    equal(clauseBranches, 2);
+  });
+
+  test("hands over a generator's body before the split", async () => {
+    let collector = await lowered(`
+gen function upTo(n: i32): Iterator<i32> {
+  var i = 0;
+  while (i < n) {
+    yield i;
+    i = i + 1;
+  }
+}
+export function run(): i32 {
+  var total = 0;
+  for (let v in upTo(3)) {
+    total = total + v;
+  }
+  return total;
+}
+`);
+    let body = collector.only('upTo');
+    var yields = 0;
+    for (var inst = 0; inst < body.instCount(); inst += 1) {
+      if (body.op(inst) == IrOp.yield_) {
+        yields += 1;
+      }
+    }
+    equal(yields, 1);
+  });
+
+  test('a compile session checks the entry and hands over its bodies', async () => {
+    let session = await openCompileSession({
+      entry: 'packages/compiler/test-files/verification.zena',
+      outPath: '',
+      target: 'core',
+      stdlibRoot,
+    });
+    if (session == null) {
+      throw new Error('the session did not open');
+    }
+    let collector = new Collector();
+    equal(await session.lowerForVerification(
+        'packages/compiler/test-files/verification.zena', collector), 0);
+    let body = collector.only('clamp');
+    equal(sourcesOf(body).nodes.length, body.instCount());
+
+    // An entry that does not check is reported, and nothing is lowered.
+    let failed = new Collector();
+    equal(await session.lowerForVerification(
+        'packages/compiler/test-files/verification-error.zena', failed), 1);
+    equal(failed.bodies.length, 0);
+  });
+
+  test('reaches a function only a static clause calls', async () => {
+    let collector = await lowered(`
+function isPositive(x: i32): boolean {
+  return x > 0;
+}
+export function twice(n: i32): i32
+  static requires (isPositive(n))
+{
+  return n * 2;
+}
+export function run(): i32 {
+  return twice(4);
+}
+`);
+    collector.only('isPositive');
+  });
+});
