@@ -1,0 +1,131 @@
+import {suite, test} from 'zena:test';
+import {equal, isTrue} from 'zena:assert';
+import {fixed} from 'zena:core';
+import {SmtLibWriter, Sort, Terms} from 'zena-lang:smt';
+
+export let tests = suite('zena-lang:smt/smt-lib', () => {
+  test('a script declares, defines and asserts', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(32));
+    let y = terms.variable('y', Sort.bitVector(32));
+    let script = new SmtLibWriter(terms);
+    script.assert(terms.unsignedLess(x, y));
+    script.checkSatisfiable();
+    equal(
+      script.toString(),
+      '(set-logic QF_BV)\n' +
+        '(declare-const x!0 (_ BitVec 32))\n' +
+        '(declare-const y!1 (_ BitVec 32))\n' +
+        '(define-fun t2 () Bool (bvult x!0 y!1))\n' +
+        '(assert t2)\n' +
+        '(check-sat)\n'
+    );
+  });
+
+  test('a shared term is defined once', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(8));
+    let sum = terms.add(x, x);
+    let product = terms.multiply(sum, sum);
+    let script = new SmtLibWriter(terms);
+    script.assert(terms.equal(product, sum));
+    script.assert(terms.distinct(sum, x));
+    equal(
+      script.toString(),
+      '(set-logic QF_BV)\n' +
+        '(declare-const x!0 (_ BitVec 8))\n' +
+        '(define-fun t1 () (_ BitVec 8) (bvadd x!0 x!0))\n' +
+        '(define-fun t2 () (_ BitVec 8) (bvmul t1 t1))\n' +
+        '(define-fun t3 () Bool (= t1 t2))\n' +
+        '(assert t3)\n' +
+        '(define-fun t4 () Bool (= x!0 t1))\n' +
+        '(define-fun t5 () Bool (not t4))\n' +
+        '(assert t5)\n'
+    );
+  });
+
+  test('constants are written as their bits, and booleans by name', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(4));
+    let p = terms.variable('p', Sort.boolean());
+    let script = new SmtLibWriter(terms);
+    script.assert(terms.equal(x, terms.bitVectorConstant(5, 4)));
+    script.assert(terms.or(p, terms.booleanConstant(false)));
+    equal(
+      script.toString(),
+      '(set-logic QF_BV)\n' +
+        '(declare-const x!0 (_ BitVec 4))\n' +
+        '(define-fun t3 () Bool (= x!0 #b0101))\n' +
+        '(assert t3)\n' +
+        '(declare-const p!1 Bool)\n' +
+        '(define-fun t5 () Bool (or p!1 false))\n' +
+        '(assert t5)\n'
+    );
+    let wide = new Terms();
+    let all = wide.bitVectorConstant(-1, 64);
+    let other = new SmtLibWriter(wide);
+    other.assert(wide.equal(wide.variable('v', Sort.bitVector(64)), all));
+    isTrue(
+      other.toString().contains(
+        '#b1111111111111111111111111111111111111111111111111111111111111111'
+      )
+    );
+  });
+
+  test('slices and extensions carry their numbers', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(8));
+    let script = new SmtLibWriter(terms);
+    script.define(terms.extract(x, 6, 2));
+    script.define(terms.zeroExtend(x, 20));
+    script.define(terms.signExtend(x, 9));
+    script.define(terms.ifThenElse(terms.variable('p', Sort.boolean()), x, terms.bitNot(x)));
+    equal(
+      script.toString(),
+      '(set-logic QF_BV)\n' +
+        '(declare-const x!0 (_ BitVec 8))\n' +
+        '(define-fun t1 () (_ BitVec 5) ((_ extract 6 2) x!0))\n' +
+        '(define-fun t2 () (_ BitVec 20) ((_ zero_extend 12) x!0))\n' +
+        '(define-fun t3 () (_ BitVec 9) ((_ sign_extend 1) x!0))\n' +
+        '(declare-const p!1 Bool)\n' +
+        '(define-fun t5 () (_ BitVec 8) (bvnot x!0))\n' +
+        '(define-fun t6 () (_ BitVec 8) (ite p!1 x!0 t5))\n'
+    );
+  });
+
+  test('a variable\'s name is made into a symbol', () => {
+    let terms = new Terms();
+    let odd = terms.variable('this.count (old)', Sort.boolean());
+    let same = terms.variable('this.count (old)', Sort.boolean());
+    let script = new SmtLibWriter(terms);
+    script.define(odd);
+    script.define(same);
+    equal(script.nameOf(odd), 'this.count__old_!0');
+    equal(script.nameOf(same), 'this.count__old_!1');
+  });
+
+  test('a question is asked inside a push and a pop, after its definitions', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(8));
+    let script = new SmtLibWriter(terms);
+    let small = terms.unsignedLess(x, terms.bitVectorConstant(3, 8));
+    script.checkSatisfiableWith(fixed([small, terms.not(small)]));
+    script.checkSatisfiableWith(fixed([small]));
+    equal(
+      script.toString(),
+      '(set-logic QF_BV)\n' +
+        '(declare-const x!0 (_ BitVec 8))\n' +
+        '(define-fun t2 () Bool (bvult x!0 #b00000011))\n' +
+        '(define-fun t3 () Bool (not t2))\n' +
+        '(push 1)\n' +
+        '(assert t2)\n' +
+        '(assert t3)\n' +
+        '(check-sat)\n' +
+        '(pop 1)\n' +
+        '(push 1)\n' +
+        '(assert t2)\n' +
+        '(check-sat)\n' +
+        '(pop 1)\n'
+    );
+  });
+});
