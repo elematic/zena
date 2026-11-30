@@ -18,7 +18,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Virtual terminal state shared between a parent `zena:host/wasm` session
+/// Virtual terminal state shared between a parent `zena:wasm/run-interactive` session
 /// and the child component it runs.
 pub struct VirtualTerminal {
     size: Mutex<(u16, u16)>,

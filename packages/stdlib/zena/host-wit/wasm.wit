@@ -1,0 +1,183 @@
+/// Running other WebAssembly components and core modules.
+///
+/// Split into two interfaces so hosts can implement only what they support:
+/// - `run`: batch non-interactive execution (native and web hosts).
+/// - `run-interactive`: interactive sessions with streaming stdio, writable
+///   stdin, cancellation, and optional virtual terminal emulation.
+package zena:wasm@0.1.0;
+
+interface types {
+  /// A directory of the caller's, `source`, preopened for the child under
+  /// `target`.
+  record dir-mapping {
+    source: string,
+    target: string,
+  }
+}
+
+/// Non-interactive execution of Wasm components and core modules.
+interface run {
+  use types.{dir-mapping};
+
+  /// How to run a component. See `zena:wasm`'s `RunOptions`.
+  record run-options {
+    args: list<string>,
+    env: list<tuple<string, string>>,
+    inherit-env: bool,
+    dirs: list<dir-mapping>,
+    invoke: string,
+    inherit-stdio: bool,
+    /// Pass on the caller's grant to spawn processes and run components.
+    grant: bool,
+    /// Pass on the caller's grant to instantiate components as extensions.
+    grant-extensions: bool,
+    debug: bool,
+    /// A time limit in nanoseconds; none when not positive.
+    timeout-nanos: s64,
+  }
+
+  /// How a run ended.
+  enum outcome {
+    /// The export returned.
+    returned,
+    trapped,
+    timed-out,
+    /// The component could not be read, compiled, linked, or instantiated.
+    failed,
+    /// The component ended itself with `exit(code)`.
+    exited,
+  }
+
+  record run-result {
+    outcome: outcome,
+    exit-code: s32,
+    /// The export's first result as `zena run` prints it; '' without one.
+    result-text: string,
+    message: string,
+    stdout: list<u8>,
+    stderr: list<u8>,
+    /// Nanoseconds the exported call took.
+    call-nanos: s64,
+  }
+
+  /// A batch run in progress.
+  resource run {
+    /// Start a component from `path` in the caller's view of the file system.
+    from-path: static func(path: string, options: run-options) -> run;
+
+    /// Start a component (or core module) directly from in-memory Wasm bytes.
+    from-bytes: static func(bytes: list<u8>, options: run-options) -> run;
+
+    /// Wait for the run to end without blocking this program's other tasks.
+    /// Waiting again returns the same result.
+    wait: async func() -> run-result;
+  }
+
+  /// Write a component's ahead-of-time compiled form beside it; '' on
+  /// success, else why not.
+  precompile: func(path: string, debug: bool) -> string;
+}
+
+/// Interactive execution of Wasm components and core modules with streaming
+/// stdio, writable stdin, cancellation, and optional virtual terminal emulation.
+interface run-interactive {
+  use types.{dir-mapping};
+
+  /// Terminal dimensions for an interactive session, in character cells.
+  record terminal-size {
+    columns: u16,
+    rows: u16,
+  }
+
+  /// How to start an interactive component session.
+  record spawn-options {
+    args: list<string>,
+    env: list<tuple<string, string>>,
+    inherit-env: bool,
+    dirs: list<dir-mapping>,
+    invoke: string,
+    /// Pass on the caller's grant to spawn processes and run components.
+    grant: bool,
+    /// Pass on the caller's grant to load extensions.
+    grant-extensions: bool,
+    debug: bool,
+    /// A time limit in nanoseconds; none when not positive.
+    timeout-nanos: s64,
+    /// Attach a virtual `zena:host/terminal` (and TTY stdio) with this initial
+    /// size; none uses non-TTY pipes and `stdout-size` returns none.
+    terminal: option<terminal-size>,
+  }
+
+  /// How an interactive session ended.
+  enum session-outcome {
+    returned,
+    exited,
+    trapped,
+    timed-out,
+    stopped,
+    failed,
+  }
+
+  /// Final status of an interactive session. Stdout and stderr are read
+  /// from the session's byte streams rather than buffered here.
+  record session-result {
+    outcome: session-outcome,
+    exit-code: s32,
+    result-text: string,
+    message: string,
+    call-nanos: s64,
+  }
+
+  /// An interactive component run with streaming stdio, writable stdin,
+  /// cancellation, and an optional virtual terminal.
+  resource session {
+    /// Start a component from `path` in the caller's view of the file system.
+    from-path: static func(path: string, options: spawn-options) -> session;
+
+    /// Start a component (or core module) directly from in-memory Wasm bytes.
+    from-bytes: static func(bytes: list<u8>, options: spawn-options) -> session;
+
+    /// The child's stdout as a byte stream. Takes the stream on the first call;
+    /// later calls return an already-closed empty stream.
+    stdout: func() -> stream<u8>;
+
+    /// The child's stderr as a byte stream. Takes the stream on the first call;
+    /// later calls return an already-closed empty stream.
+    stderr: func() -> stream<u8>;
+
+    /// Stream of virtual terminal raw-mode transitions (`true` when the child
+    /// enters raw mode, `false` when it leaves or exits). Takes the stream on
+    /// the first call; closed immediately when no virtual terminal was attached.
+    raw-mode-events: func() -> stream<bool>;
+
+    /// Write bytes to the child's stdin. Returns false if stdin is closed or
+    /// the child has already exited.
+    write-stdin: async func(data: list<u8>) -> bool;
+
+    /// Close the child's stdin so further reads see end of input.
+    close-stdin: func();
+
+    /// Update the virtual terminal's dimensions reported by
+    /// `zena:host/terminal.stdout-size`.
+    resize-terminal: func(size: terminal-size);
+
+    /// Whether the child currently holds virtual terminal raw mode.
+    is-raw-mode: func() -> bool;
+
+    /// Stop the running child, interrupting Wasm execution and cancelling
+    /// pending host awaits. Safe to call repeatedly or after exit.
+    stop: func();
+
+    /// Wait for the session to end without blocking other tasks. Waiting again
+    /// returns the same result.
+    wait: async func() -> session-result;
+  }
+}
+
+world runner {
+  import run;
+}
+
+world interactive-runner {
+  import run-interactive;
+}

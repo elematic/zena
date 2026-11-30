@@ -45,11 +45,12 @@ pub(crate) mod bindings {
             "zena:host/process.[method]process.stop": async | trappable | store,
             "zena:host/process.wait-signal": async | trappable | store,
             "zena:host/wasm.[method]run.wait": async | trappable | store,
-            "zena:host/wasm.[method]session.stdout": trappable | store,
-            "zena:host/wasm.[method]session.stderr": trappable | store,
-            "zena:host/wasm.[method]session.raw-mode-events": trappable | store,
-            "zena:host/wasm.[method]session.write-stdin": async | trappable | store,
-            "zena:host/wasm.[method]session.wait": async | trappable | store,
+            "zena:wasm/run.[method]run.wait": async | trappable | store,
+            "zena:wasm/run-interactive.[method]session.stdout": trappable | store,
+            "zena:wasm/run-interactive.[method]session.stderr": trappable | store,
+            "zena:wasm/run-interactive.[method]session.raw-mode-events": trappable | store,
+            "zena:wasm/run-interactive.[method]session.write-stdin": async | trappable | store,
+            "zena:wasm/run-interactive.[method]session.wait": async | trappable | store,
             "zena:host/http-server.[method]server.listen": async | trappable | store,
             "zena:host/http-server.[static]response-writer.respond": trappable | store,
             "zena:host/extensions.load": async | trappable | store,
@@ -60,7 +61,8 @@ pub(crate) mod bindings {
             "zena:host/process.command": super::CommandState,
             "zena:host/process.process": super::ProcessState,
             "zena:host/wasm.run": super::RunState,
-            "zena:host/wasm.session": super::SessionState,
+            "zena:wasm/run.run": super::RunState,
+            "zena:wasm/run-interactive.session": super::SessionState,
             "zena:host/http-server.server": super::ServerState,
             "zena:host/http-server.response-writer": super::ResponseWriterState,
             "zena:host/terminal.raw-mode": crate::terminal::RawMode,
@@ -71,6 +73,7 @@ pub(crate) mod bindings {
 }
 
 use bindings::zena::host::{extensions, http_server, process, secrets, terminal, wasm};
+use bindings::zena::wasm::{run as wasm_run, run_interactive as wasm_interactive};
 
 /// The most output a captured run keeps from each stream.
 const CAPTURE_LIMIT: usize = 64 << 20;
@@ -79,7 +82,7 @@ const CAPTURE_LIMIT: usize = 64 << 20;
 pub(crate) enum TerminalBackend {
     /// The host process's real OS terminal (`crate::terminal`).
     Host,
-    /// A virtual terminal supplied by an interactive `zena:host/wasm` session.
+    /// A virtual terminal supplied by an interactive `zena:wasm/run-interactive` session.
     Virtual(Arc<crate::terminal::VirtualTerminal>),
     /// Non-TTY pipes: `stdout-size` returns `None`, `raw-mode.enter` refuses.
     None,
@@ -204,6 +207,9 @@ pub fn linker(engine: &Engine) -> Result<Linker<ComponentState>> {
     wasmtime_wasi_http::p3::add_to_linker(&mut linker)?;
     process::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     wasm::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
+    linker.instance("zena:wasm/types@0.1.0")?;
+    wasm_run::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
+    wasm_interactive::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     http_server::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     secrets::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     terminal::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
@@ -1049,6 +1055,18 @@ impl From<Outcome> for wasm::Outcome {
     }
 }
 
+impl From<Outcome> for wasm_run::Outcome {
+    fn from(o: Outcome) -> wasm_run::Outcome {
+        match o {
+            Outcome::Returned => wasm_run::Outcome::Returned,
+            Outcome::Trapped => wasm_run::Outcome::Trapped,
+            Outcome::TimedOut => wasm_run::Outcome::TimedOut,
+            Outcome::Failed => wasm_run::Outcome::Failed,
+            Outcome::Exited => wasm_run::Outcome::Exited,
+        }
+    }
+}
+
 /// What a finished run reports.
 #[derive(Clone)]
 pub(crate) struct RunFinished {
@@ -1085,6 +1103,18 @@ impl RunFinished {
             call_nanos: self.call_nanos,
         }
     }
+
+    fn to_wasm_run_wit(&self) -> wasm_run::RunResult {
+        wasm_run::RunResult {
+            outcome: self.outcome.into(),
+            exit_code: self.exit_code,
+            result_text: self.result_text.clone(),
+            message: self.message.clone(),
+            stdout: self.stdout.clone(),
+            stderr: self.stderr.clone(),
+            call_nanos: self.call_nanos,
+        }
+    }
 }
 
 /// A run in progress, then its result.
@@ -1096,6 +1126,7 @@ pub struct RunState {
 /// to the host's.
 pub struct RunConfig {
     pub path: PathBuf,
+    pub bytes: Option<Vec<u8>>,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub inherit_env: bool,
@@ -1112,100 +1143,165 @@ pub struct RunConfig {
     pub debug: bool,
 }
 
-impl wasm::Host for ComponentState {
-    fn precompile(&mut self, path: String, debug: bool) -> Result<String> {
-        let grant = self.granted("running components")?;
-        Ok(match translate(&path, &grant.path_map) {
-            Some(host) => {
-                if crate::core_module::is_core_module_file(&host).unwrap_or(false) {
-                    return Ok(match precompile_core_module(&host, debug) {
-                        Ok(()) => String::new(),
-                        Err(e) => format!("{e:#}"),
-                    });
-                }
-                match precompile_component(&host, debug) {
+fn precompile_path(state: &ComponentState, path: &str, debug: bool) -> Result<String> {
+    let grant = state.granted("running components")?;
+    Ok(match translate(path, &grant.path_map) {
+        Some(host) => {
+            if crate::core_module::is_core_module_file(&host).unwrap_or(false) {
+                return Ok(match precompile_core_module(&host, debug) {
                     Ok(()) => String::new(),
                     Err(e) => format!("{e:#}"),
+                });
+            }
+            match precompile_component(&host, debug) {
+                Ok(()) => String::new(),
+                Err(e) => format!("{e:#}"),
+            }
+        }
+        None => format!("{path} is outside every directory this program can reach"),
+    })
+}
+
+fn spawn_batch_run(
+    state: &mut ComponentState,
+    path: PathBuf,
+    bytes: Option<Vec<u8>>,
+    refused: Option<String>,
+    raw_dirs: &[(String, String)],
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    inherit_env: bool,
+    invoke: String,
+    inherit_stdio: bool,
+    grant_spawn: bool,
+    grant_extensions: bool,
+    debug: bool,
+    timeout_nanos: i64,
+) -> Result<Resource<RunState>> {
+    let grant = state.granted("running components")?;
+    let mut refused = refused;
+    let mut dirs: PathMap = Vec::new();
+    for (source, target) in raw_dirs {
+        match translate(source, &grant.path_map) {
+            Some(host) => dirs.push((target.clone(), host)),
+            None => {
+                refused.get_or_insert_with(|| {
+                    format!(
+                        "directory {} is outside every directory this program can reach",
+                        source
+                    )
+                });
+            }
+        }
+    }
+    let config = RunConfig {
+        path,
+        bytes,
+        args,
+        env,
+        inherit_env,
+        dirs,
+        invoke,
+        inherit_stdio,
+        // A run gets what its caller holds, and only what it asks
+        // to pass on.
+        spawn: grant_spawn && grant.spawn,
+        extensions: grant_extensions && grant.extensions,
+        timeout: if timeout_nanos > 0 {
+            Some(Duration::from_nanos(timeout_nanos as u64))
+        } else {
+            None
+        },
+        debug,
+    };
+    let same_as_caller = config.debug == grant.debug;
+    let engine = state.engine.clone();
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    std::thread::spawn(move || {
+        let finished = match refused {
+            Some(message) => RunFinished::failed(message),
+            None => {
+                // A time limit needs the engine whose code checks the
+                // epoch. Without one, the run shares its caller's
+                // engine, unless it asked for a different debug
+                // setting.
+                let engine = if config.timeout.is_some() {
+                    crate::engine::interruptible_component_engine(config.debug)
+                } else if same_as_caller {
+                    Ok(engine)
+                } else {
+                    crate::engine::shared_component_engine(config.debug)
+                };
+                match engine {
+                    Ok(engine) => run(&engine, &config),
+                    Err(e) => RunFinished::failed(format!("{e:#}")),
                 }
             }
-            None => format!("{path} is outside every directory this program can reach"),
-        })
+        };
+        let _ = tx.send(Some(finished));
+    });
+    state
+        .table
+        .push(RunState { rx })
+        .context("failed to push the run resource")
+}
+
+async fn wait_batch_run(
+    accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
+    this: Resource<RunState>,
+) -> Result<RunFinished> {
+    let mut rx = accessor.with(|mut access| -> Result<_> {
+        Ok(access.get().table.get(&this).context("run")?.rx.clone())
+    })?;
+    loop {
+        if let Some(finished) = rx.borrow_and_update().as_ref() {
+            return Ok(finished.clone());
+        }
+        if rx.changed().await.is_err() {
+            return Ok(RunFinished::failed("the run's thread vanished".to_string()));
+        }
+    }
+}
+
+impl wasm::Host for ComponentState {
+    fn precompile(&mut self, path: String, debug: bool) -> Result<String> {
+        precompile_path(self, &path, debug)
     }
 }
 
 impl wasm::HostRun for ComponentState {
     fn new(&mut self, path: String, options: wasm::RunOptions) -> Result<Resource<RunState>> {
         let grant = self.granted("running components")?;
-        // Paths are translated here, on the caller's side, so a refused
-        // path is reported against the caller's own view of the file
-        // system.
-        let mut refused: Option<String> = None;
-        let module_path = translate(&path, &grant.path_map);
-        if module_path.is_none() {
-            refused = Some(format!("{path} is outside every directory this program can reach"));
-        }
-        let mut dirs: PathMap = Vec::new();
-        for mapping in &options.dirs {
-            match translate(&mapping.source, &grant.path_map) {
-                Some(host) => dirs.push((mapping.target.clone(), host)),
-                None => {
-                    refused.get_or_insert_with(|| {
-                        format!(
-                            "directory {} is outside every directory this program can reach",
-                            mapping.source
-                        )
-                    });
-                }
-            }
-        }
-        let config = RunConfig {
-            path: module_path.unwrap_or_default(),
-            args: options.args,
-            env: options.env,
-            inherit_env: options.inherit_env,
-            dirs,
-            invoke: options.invoke,
-            inherit_stdio: options.inherit_stdio,
-            // A run gets what its caller holds, and only what it asks
-            // to pass on.
-            spawn: options.grant && grant.spawn,
-            extensions: options.grant_extensions && grant.extensions,
-            timeout: if options.timeout_nanos > 0 {
-                Some(Duration::from_nanos(options.timeout_nanos as u64))
-            } else {
-                None
-            },
-            debug: options.debug,
+        let (module_path, refused) = match translate(&path, &grant.path_map) {
+            Some(host) => (host, None),
+            None => (
+                PathBuf::new(),
+                Some(format!(
+                    "{path} is outside every directory this program can reach"
+                )),
+            ),
         };
-        let same_as_caller = config.debug == grant.debug;
-        let engine = self.engine.clone();
-        let (tx, rx) = tokio::sync::watch::channel(None);
-        std::thread::spawn(move || {
-            let finished = match refused {
-                Some(message) => RunFinished::failed(message),
-                None => {
-                    // A time limit needs the engine whose code checks the
-                    // epoch. Without one, the run shares its caller's
-                    // engine, unless it asked for a different debug
-                    // setting.
-                    let engine = if config.timeout.is_some() {
-                        crate::engine::interruptible_component_engine(config.debug)
-                    } else if same_as_caller {
-                        Ok(engine)
-                    } else {
-                        crate::engine::shared_component_engine(config.debug)
-                    };
-                    match engine {
-                        Ok(engine) => run(&engine, &config),
-                        Err(e) => RunFinished::failed(format!("{e:#}")),
-                    }
-                }
-            };
-            let _ = tx.send(Some(finished));
-        });
-        self.table
-            .push(RunState { rx })
-            .context("failed to push the run resource")
+        let dirs: Vec<(String, String)> = options
+            .dirs
+            .into_iter()
+            .map(|d| (d.source, d.target))
+            .collect();
+        spawn_batch_run(
+            self,
+            module_path,
+            None,
+            refused,
+            &dirs,
+            options.args,
+            options.env,
+            options.inherit_env,
+            options.invoke,
+            options.inherit_stdio,
+            options.grant,
+            options.grant_extensions,
+            options.debug,
+            options.timeout_nanos,
+        )
     }
 
     fn drop(&mut self, rep: Resource<RunState>) -> Result<()> {
@@ -1219,40 +1315,129 @@ impl wasm::HostRunWithStore<ComponentState> for HasSelf<ComponentState> {
         accessor: &wasmtime::component::Accessor<ComponentState, Self>,
         this: Resource<RunState>,
     ) -> Result<wasm::RunResult> {
-        let mut rx = accessor.with(|mut access| -> Result<_> {
-            Ok(access.get().table.get(&this).context("run")?.rx.clone())
-        })?;
-        loop {
-            if let Some(finished) = rx.borrow_and_update().as_ref() {
-                return Ok(finished.to_wit());
-            }
-            if rx.changed().await.is_err() {
-                return Ok(
-                    RunFinished::failed("the run's thread vanished".to_string()).to_wit(),
-                );
-            }
-        }
+        Ok(wait_batch_run(accessor, this).await?.to_wit())
+    }
+}
+
+impl wasm_run::Host for ComponentState {
+    fn precompile(&mut self, path: String, debug: bool) -> Result<String> {
+        precompile_path(self, &path, debug)
+    }
+}
+
+impl wasm_run::HostRun for ComponentState {
+    fn from_path(
+        &mut self,
+        path: String,
+        options: wasm_run::RunOptions,
+    ) -> Result<Resource<RunState>> {
+        let grant = self.granted("running components")?;
+        let (module_path, refused) = match translate(&path, &grant.path_map) {
+            Some(host) => (host, None),
+            None => (
+                PathBuf::new(),
+                Some(format!(
+                    "{path} is outside every directory this program can reach"
+                )),
+            ),
+        };
+        let dirs: Vec<(String, String)> = options
+            .dirs
+            .into_iter()
+            .map(|d| (d.source, d.target))
+            .collect();
+        spawn_batch_run(
+            self,
+            module_path,
+            None,
+            refused,
+            &dirs,
+            options.args,
+            options.env,
+            options.inherit_env,
+            options.invoke,
+            options.inherit_stdio,
+            options.grant,
+            options.grant_extensions,
+            options.debug,
+            options.timeout_nanos,
+        )
+    }
+
+    fn from_bytes(
+        &mut self,
+        bytes: Vec<u8>,
+        options: wasm_run::RunOptions,
+    ) -> Result<Resource<RunState>> {
+        let _ = self.granted("running components")?;
+        let dirs: Vec<(String, String)> = options
+            .dirs
+            .into_iter()
+            .map(|d| (d.source, d.target))
+            .collect();
+        spawn_batch_run(
+            self,
+            PathBuf::new(),
+            Some(bytes),
+            None,
+            &dirs,
+            options.args,
+            options.env,
+            options.inherit_env,
+            options.invoke,
+            options.inherit_stdio,
+            options.grant,
+            options.grant_extensions,
+            options.debug,
+            options.timeout_nanos,
+        )
+    }
+
+    fn drop(&mut self, rep: Resource<RunState>) -> Result<()> {
+        self.table.delete(rep).context("run")?;
+        Ok(())
+    }
+}
+
+impl wasm_run::HostRunWithStore<ComponentState> for HasSelf<ComponentState> {
+    async fn wait(
+        accessor: &wasmtime::component::Accessor<ComponentState, Self>,
+        this: Resource<RunState>,
+    ) -> Result<wasm_run::RunResult> {
+        Ok(wait_batch_run(accessor, this).await?.to_wasm_run_wit())
     }
 }
 
 /// Loads, instantiates and calls one component, and reports how it ended.
 fn run(engine: &Engine, config: &RunConfig) -> RunFinished {
-    let path = &config.path;
-    // Checked first because the cache takes a lock file beside the path
-    // before it reads the component, and would leave one next to a
-    // component that does not exist.
-    if !path.is_file() {
-        return RunFinished::failed(format!("no such file: {}", path.display()));
-    }
-    if crate::core_module::is_core_module_file(path).unwrap_or(false) {
-        return crate::core_module::run(engine, config);
-    }
     let interruptible = crate::engine::is_interruptible(engine);
-    let component =
-        match crate::cache::load_component_variant(engine, path, config.debug, interruptible) {
-            Ok(c) => c,
-            Err(e) => return RunFinished::failed(format!("{e:#}")),
-        };
+    let component = match &config.bytes {
+        Some(bytes) => {
+            if crate::core_module::is_core_module_bytes(bytes) {
+                return crate::core_module::run(engine, config);
+            }
+            match Component::new(engine, bytes) {
+                Ok(c) => c,
+                Err(e) => return RunFinished::failed(format!("{e:#}")),
+            }
+        }
+        None => {
+            let path = &config.path;
+            // Checked first because the cache takes a lock file beside the path
+            // before it reads the component, and would leave one next to a
+            // component that does not exist.
+            if !path.is_file() {
+                return RunFinished::failed(format!("no such file: {}", path.display()));
+            }
+            if crate::core_module::is_core_module_file(path).unwrap_or(false) {
+                return crate::core_module::run(engine, config);
+            }
+            match crate::cache::load_component_variant(engine, path, config.debug, interruptible) {
+                Ok(c) => c,
+                Err(e) => return RunFinished::failed(format!("{e:#}")),
+            }
+        }
+    };
     let mut wasi = WasiCtxBuilder::new();
     wasi.args(&config.args);
     if config.inherit_env {
@@ -1356,7 +1541,7 @@ fn run(engine: &Engine, config: &RunConfig) -> RunFinished {
 }
 
 // ============================================================================
-// zena:host/wasm interactive session
+// zena:wasm/run-interactive
 // ============================================================================
 
 /// How an interactive session ended.
@@ -1370,15 +1555,15 @@ pub(crate) enum SessionOutcome {
     Failed,
 }
 
-impl From<SessionOutcome> for wasm::SessionOutcome {
-    fn from(o: SessionOutcome) -> wasm::SessionOutcome {
+impl From<SessionOutcome> for wasm_interactive::SessionOutcome {
+    fn from(o: SessionOutcome) -> wasm_interactive::SessionOutcome {
         match o {
-            SessionOutcome::Returned => wasm::SessionOutcome::Returned,
-            SessionOutcome::Exited => wasm::SessionOutcome::Exited,
-            SessionOutcome::Trapped => wasm::SessionOutcome::Trapped,
-            SessionOutcome::TimedOut => wasm::SessionOutcome::TimedOut,
-            SessionOutcome::Stopped => wasm::SessionOutcome::Stopped,
-            SessionOutcome::Failed => wasm::SessionOutcome::Failed,
+            SessionOutcome::Returned => wasm_interactive::SessionOutcome::Returned,
+            SessionOutcome::Exited => wasm_interactive::SessionOutcome::Exited,
+            SessionOutcome::Trapped => wasm_interactive::SessionOutcome::Trapped,
+            SessionOutcome::TimedOut => wasm_interactive::SessionOutcome::TimedOut,
+            SessionOutcome::Stopped => wasm_interactive::SessionOutcome::Stopped,
+            SessionOutcome::Failed => wasm_interactive::SessionOutcome::Failed,
         }
     }
 }
@@ -1414,8 +1599,8 @@ impl SessionFinished {
         }
     }
 
-    fn to_wit(&self) -> wasm::SessionResult {
-        wasm::SessionResult {
+    fn to_wit(&self) -> wasm_interactive::SessionResult {
+        wasm_interactive::SessionResult {
             outcome: self.outcome.into(),
             exit_code: self.exit_code,
             result_text: self.result_text.clone(),
@@ -1668,7 +1853,7 @@ fn start_session(
     state: &mut ComponentState,
     source: SessionSource,
     refused: Option<String>,
-    options: wasm::SpawnOptions,
+    options: wasm_interactive::SpawnOptions,
 ) -> Result<Resource<SessionState>> {
     let grant = state.granted("running components")?;
     let mut refused = refused;
@@ -1763,11 +1948,13 @@ fn start_session(
         .context("failed to push the session resource")
 }
 
-impl wasm::HostSession for ComponentState {
+impl wasm_interactive::Host for ComponentState {}
+
+impl wasm_interactive::HostSession for ComponentState {
     fn from_path(
         &mut self,
         path: String,
-        options: wasm::SpawnOptions,
+        options: wasm_interactive::SpawnOptions,
     ) -> Result<Resource<SessionState>> {
         let grant = self.granted("running components")?;
         let (module_path, refused) = match translate(&path, &grant.path_map) {
@@ -1785,7 +1972,7 @@ impl wasm::HostSession for ComponentState {
     fn from_bytes(
         &mut self,
         bytes: Vec<u8>,
-        options: wasm::SpawnOptions,
+        options: wasm_interactive::SpawnOptions,
     ) -> Result<Resource<SessionState>> {
         let _ = self.granted("running components")?;
         start_session(self, SessionSource::Bytes(bytes), None, options)
@@ -1804,7 +1991,7 @@ impl wasm::HostSession for ComponentState {
     fn resize_terminal(
         &mut self,
         this: Resource<SessionState>,
-        size: wasm::TerminalSize,
+        size: wasm_interactive::TerminalSize,
     ) -> Result<()> {
         let session = self.table.get(&this).context("session")?;
         if let Some(vt) = &session.virtual_terminal {
@@ -1834,7 +2021,7 @@ impl wasm::HostSession for ComponentState {
     }
 }
 
-impl wasm::HostSessionWithStore<ComponentState> for HasSelf<ComponentState> {
+impl wasm_interactive::HostSessionWithStore<ComponentState> for HasSelf<ComponentState> {
     fn stdout(
         mut host: wasmtime::component::Access<'_, ComponentState, Self>,
         this: Resource<SessionState>,
@@ -1914,7 +2101,7 @@ impl wasm::HostSessionWithStore<ComponentState> for HasSelf<ComponentState> {
     async fn wait(
         accessor: &wasmtime::component::Accessor<ComponentState, Self>,
         this: Resource<SessionState>,
-    ) -> Result<wasm::SessionResult> {
+    ) -> Result<wasm_interactive::SessionResult> {
         let mut rx = accessor.with(|mut access| -> Result<_> {
             Ok(access
                 .get()

@@ -1,12 +1,10 @@
 /**
- * Running other Wasm programs, for programs on `zena-runtime`
- * (`zena-component` target): `zena:host/wasm` as the compiler synthesizes it
- * from the host's WIT. The test runner runs each compiled test this way. The
- * host grants it together with process spawning; anywhere else the
- * imports are stubs that trap.
+ * Running other Wasm programs, over `zena:wasm/run` (batch execution) and
+ * `zena:wasm/run-interactive` (interactive sessions with streaming stdio,
+ * writable stdin, cancellation, and optional virtual terminal emulation).
  *
  * A program is a component or a core module, and the host tells them
- * apart from the file itself. A core module — a `core` target build,
+ * apart from the bytes themselves. A core module — a `core` target build,
  * hand-written `.wat`, another language's output — runs with no
  * imports, so arguments, environment, directories and the grant do not
  * reach it, and it has no output to capture. The rest of this module's
@@ -26,13 +24,16 @@ import { Future } from 'zena:async';
 import { Option, Own, none, some } from 'zena:core';
 import { Stream } from 'zena:stream';
 import { Duration } from 'zena:time';
+import { DirMapping as HostDirMapping } from 'zena:wasm/types';
 import {
-  DirMapping as HostDirMapping, Outcome, Run as HostRun,
-  RunOptions as HostRunOptions, RunResult as HostRunResult,
+  Outcome, Run as HostRun, RunOptions as HostRunOptions,
+  RunResult as HostRunResult, precompile,
+} from 'zena:wasm/run';
+import {
   Session as HostSession, SessionOutcome as HostSessionOutcome,
   SessionResult as HostSessionResult, SpawnOptions as HostSpawnOptions,
-  TerminalSize as HostTerminalSize, precompile,
-} from 'zena:host/wasm';
+  TerminalSize as HostTerminalSize,
+} from 'zena:wasm/run-interactive';
 
 /** How a run ended. */
 export enum RunOutcome {
@@ -227,14 +228,25 @@ export resource class Run {
   }
 }
 
-/** Start a component and return at once. */
+/** Start a component from a file path and return at once. */
 export function startModule(path: String, options: RunOptions = {}): Own<Run> {
-  return new Run(HostRun.create(path, configure(options)));
+  return new Run(HostRun.fromPath(path, configure(options)));
 }
 
-/** Run a component to its end. */
+/** Start a component from in-memory Wasm bytes and return at once. */
+export function startModuleBytes(bytes: FixedArray<u8>, options: RunOptions = {}): Own<Run> {
+  return new Run(HostRun.fromBytes(bytes, configure(options)));
+}
+
+/** Run a component from a file path to its end. */
 export async function runModule(path: String, options: RunOptions = {}): Future<RunResult> {
   let run = startModule(path, options);
+  return await run.wait();
+}
+
+/** Run a component from in-memory Wasm bytes to its end. */
+export async function runModuleBytes(bytes: FixedArray<u8>, options: RunOptions = {}): Future<RunResult> {
+  let run = startModuleBytes(bytes, options);
   return await run.wait();
 }
 
