@@ -458,22 +458,21 @@ The word was chosen for the `--debug` flag that turns it on. `test` and
 and needs no syntax on the clause.** Ada and SPARK work this way: `Pre`
 and `Post` are checked at run time by an Ada compiler and proved by
 SPARK, with the same text. [verifier.md](./verifier.md) is the design:
-`zena verify` attempts an unmarked clause when asked and reports
-whether it holds. A clause the verifier proves needs no check at run
-time, except that a proved `requires` still has to be checked for
-callers the verifier did not see.
+the verifier attempts an unmarked clause when asked and reports whether
+it holds. A clause the verifier proves needs no check at run time,
+except that a proved `requires` still has to be checked for callers the
+verifier did not see.
 
 A property of one value is better written as a type than as a clause,
 so that the type checker carries it across calls and the verifier has
 fewer obligations: [refinement-types.md](./refinement-types.md).
 
 **A clause the compiler must prove at compile time is marked `static`.**
-It is never checked at run time, because it has been shown to hold
-before the program runs; a `static` clause the compiler cannot prove is
-an error. Verification will bring conditions that cannot run at all,
-such as a quantifier over every `i32` or a call to a specification-only
-function, and conditions that could run but are meant to be proved.
-Both take the marker, in the position `debug` takes:
+A release build does not check it at run time, because it has been
+shown to hold before the program runs; a `static` clause the compiler
+cannot prove is an error there. A test or debug build also runs it, as
+it runs a `debug` clause. The marker goes in the position `debug`
+takes:
 
 ```zena
 function search(items: FixedArray<i32>, target: i32): i32
@@ -486,31 +485,30 @@ function search(items: FixedArray<i32>, target: i32): i32
 - **Checking.** A `static` clause is type-checked in every build by the
   rules every clause follows: its names resolve, its condition is a
   boolean, `result` and `old` mean what they mean elsewhere.
-- **Proving.** Two provers show that the condition holds. The checker
-  has constant evaluation: a condition that evaluates to true from
-  literals alone is proved, and one that evaluates to false is an
-  error. A condition over a parameter or a field is beyond it, and is
-  left to `zena verify` ([verifier.md](./verifier.md)), which runs a
-  solver and reports each `static` condition it cannot prove as an
-  error. A build does not run the solver, so the marker means "proved"
-  for a program that passes `zena verify`.
-- **Emission.** Nothing, in any build. Reachability and lowering both
-  ask `WasmModule.runsContractClause`, which answers false for it.
-- **Narrowing.** A proved `static requires` holds on every call, so it
-  can narrow in the body as an unmarked one does. A `debug` clause
-  cannot, because a build may run without it. Narrowing changes the
-  code a build generates, so it waits until a build can read what
-  `zena verify` proved (verifier.md, "Open questions").
-- **What it may contain.** Any expression a clause may contain, that the
-  prover can decide, and that changes nothing: it may read state that
-  can change and call functions that do, and may not have an effect or
-  write to an object ([pure-functions.md](./pure-functions.md)).
-  Quantifiers and specification-only functions arrive with the
-  verifier, and are the reason the marker exists before it does.
+- **Proving.** Two provers show that the condition holds, and both are
+  part of the compiler. The checker has constant evaluation: a
+  condition that evaluates to true from literals alone is proved, and
+  one that evaluates to false is an error. A condition over a parameter
+  or a field goes to the verifier ([verifier.md](./verifier.md)), which
+  runs in every build.
+- **Builds.** A release build needs every `static` condition proved,
+  and emits nothing for it. A test or debug build runs every one, in
+  the builds that run `debug` clauses, and reports one it cannot prove
+  as a warning (verifier.md, "Builds"). In no build does the compiler
+  rely on a condition that was neither proved nor checked.
+- **Narrowing.** A `static requires` holds on every call, proved or
+  checked, so it narrows in the body as an unmarked one does. A `debug`
+  clause cannot, because a release build runs without it and does not
+  prove it.
+- **What it may contain.** Any expression a clause may contain that
+  changes nothing: it may read state that can change and call functions
+  that do, and may not have an effect or write to an object
+  ([pure-functions.md](./pure-functions.md)). Quantifiers are bounded,
+  so that a condition can always be run (verifier.md, "Quantifiers").
 - **Today's compiler** checks that a `static` condition changes
-  nothing, accepts it without proving it, and does not narrow from it.
-  Constant evaluation in the checker and `zena verify` are both still
-  to build.
+  nothing, accepts it without proving it, emits nothing for it in any
+  build, and does not narrow from it. Constant evaluation and the
+  verifier are both still to build.
 - **The word.** `static_assert` is the precedent for `static` meaning
   "at compile time". The position, directly before a clause keyword,
   keeps it apart from a member's `static`, and the parser reads it

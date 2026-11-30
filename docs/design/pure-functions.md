@@ -389,7 +389,7 @@ case.
   may not have an effect or write to an object. A proof is about the
   state at the clause, as it is for a comparison of two `var` fields,
   so a read needs no restriction; a write or an effect would make the
-  program depend on a condition that is never run. The error carries
+  program depend on a condition that a release build does not run. The error carries
   the trace:
 
   ```
@@ -441,7 +441,7 @@ available through lazy body checking
 The evaluator has a fuel limit. A call that runs out of fuel is not
 proved. A `static` clause the evaluator cannot decide, for that reason
 or because an operand is not known, is left to the verifier
-([verifier.md](./verifier.md), "What the compiler does"); one it
+([verifier.md](./verifier.md), "Builds"); one it
 evaluates to false is an error. The limit is a count of steps, generous enough
 for anything a predicate should do and small enough that a compile
 never hangs on a loop that was not meant to end.
