@@ -1,0 +1,139 @@
+// End-to-end tests for WASI 0.3 filesystem interposition from a parent Zena
+// VirtualFilesystem to child and nested grandchild components (`zena:wasm/vfs`).
+
+import { suite, test } from 'zena:test';
+import { equal, isFalse, isTrue } from 'zena:assert';
+import { VirtualFilesystem, readFileBytes } from 'zena:fs';
+import { AbsolutePath, Path } from 'zena:path';
+import { readAllText } from 'zena:stream';
+import {
+  MountedFilesystem, RunOutcome, SessionOutcome, runModule, spawnModule,
+} from 'zena:wasm';
+
+let cliFixture = 'packages/stdlib/tests/wasm/fixtures/cli.wasm';
+
+export let tests = suite('zena:wasm VFS interposition', () => {
+  test('child component reads, writes, lists, stats, globs, renames, and deletes in VirtualFilesystem', async () => {
+    let vfs = new VirtualFilesystem({cwd: new AbsolutePath('/work')});
+    vfs.addFile(new AbsolutePath('/work/seed.txt'), 'from-parent');
+
+    let res = await runModule(cliFixture, {
+      args: ['cli', 'vfs-ops'],
+      fs: vfs,
+    });
+
+    equal(res.outcome, RunOutcome.Returned);
+    equal(res.exitCode, 0);
+    isTrue(res.stdout.contains('seed:from-parent'));
+    isTrue(res.stdout.contains('bin:3:1:255'));
+    isTrue(res.stdout.contains('stat:true:5'));
+    isTrue(res.stdout.contains('entries:3'));
+    isTrue(res.stdout.contains('glob:3'));
+    isTrue(res.stdout.contains('renamed:false:alpha'));
+    isTrue(res.stdout.contains('clean:false:false'));
+    isTrue(res.stdout.contains('errors:nf,ex,isd,nd,ne'));
+
+    // Mutations performed by the child persist in the parent's VirtualFilesystem.
+    equal(await vfs.readFile(new AbsolutePath('/work/sub/renamed.txt')), 'alpha');
+    isFalse(await vfs.exists(new AbsolutePath('/work/sub/a.txt')));
+    isFalse(await vfs.exists(new AbsolutePath('/work/sub/b.txt')));
+    isFalse(await vfs.exists(new AbsolutePath('/work/empty')));
+    let raw = await vfs.readFileBytes(new AbsolutePath('/work/sub/raw.bin'));
+    equal(raw.length, 3);
+    equal(raw[2], 255 as u8);
+  });
+
+  test('interactive session streams output while serving VirtualFilesystem', async () => {
+    let vfs = new VirtualFilesystem({cwd: new AbsolutePath('/work')});
+    vfs.addFile(new AbsolutePath('/work/seed.txt'), 'interactive');
+
+    using session = spawnModule(cliFixture, {
+      args: ['cli', 'vfs-write', 'out.txt', 'streamed'],
+      fs: vfs,
+    });
+    let out = await readAllText(session.stdout());
+    let res = await session.wait();
+
+    equal(res.outcome, SessionOutcome.Returned);
+    equal(res.exitCode, 0);
+    isTrue(out.contains('wrote:out.txt'));
+    equal(await vfs.readFile(new AbsolutePath('/work/out.txt')), 'interactive+streamed');
+  });
+
+  test('read-only VFS mount allows reads and rejects writes with ReadOnlyError', async () => {
+    let vfs = new VirtualFilesystem();
+    vfs.addFile(new AbsolutePath('/assets/info.txt'), 'immutable');
+
+    let res = await runModule(cliFixture, {
+      args: ['cli', 'vfs-ro'],
+      fs: vfs,
+      fsMounts: [{guest: '/ro', root: new AbsolutePath('/assets'), readOnly: true}],
+    });
+
+    equal(res.outcome, RunOutcome.Returned);
+    equal(res.exitCode, 0);
+    isTrue(res.stdout.contains('ro:immutable:true'));
+    isFalse(await vfs.exists(new AbsolutePath('/assets/new.txt')));
+  });
+
+  test('virtual mounts coexist with real host directory mounts', async () => {
+    let vfs = new VirtualFilesystem({cwd: new AbsolutePath('/work')});
+    vfs.addFile(new AbsolutePath('/work/virtual.txt'), 'mem');
+
+    let res = await runModule(cliFixture, {
+      args: ['cli', 'vfs-mixed', '/host/stdlib-manifest.json'],
+      fs: vfs,
+      fsMounts: [{guest: '.', root: new AbsolutePath('/work')}],
+      dirs: [{from: 'packages/stdlib', to: '/host'}],
+    });
+
+    equal(res.outcome, RunOutcome.Returned);
+    equal(res.exitCode, 0);
+    isTrue(res.stdout.contains('mixed:mem:true'));
+  });
+
+  test('reusable MountedFilesystem serves multiple sequential runs', async () => {
+    let vfs = new VirtualFilesystem({cwd: new AbsolutePath('/work')});
+    vfs.addFile(new AbsolutePath('/work/seed.txt'), 'shared');
+
+    using mounted = new MountedFilesystem(vfs);
+    let r1 = await runModule(cliFixture, {
+      args: ['cli', 'vfs-write', 'first.txt', 'one'],
+      mountedFs: mounted.handle,
+    });
+    let r2 = await runModule(cliFixture, {
+      args: ['cli', 'vfs-write', 'second.txt', 'two'],
+      mountedFs: mounted.handle,
+    });
+
+    equal(r1.exitCode, 0);
+    equal(r2.exitCode, 0);
+    equal(await vfs.readFile(new AbsolutePath('/work/first.txt')), 'shared+one');
+    equal(await vfs.readFile(new AbsolutePath('/work/second.txt')), 'shared+two');
+  });
+
+  test('nested child with grant launches grandchild .wasm binary from VFS and shares VFS state', async () => {
+    let vfs = new VirtualFilesystem({cwd: new AbsolutePath('/work')});
+    vfs.addFile(new AbsolutePath('/work/seed.txt'), 'root-seed');
+    let cliBytes = await readFileBytes(cliFixture);
+    vfs.addFileBytes(new AbsolutePath('/bin/cli.wasm'), cliBytes);
+
+    let res = await runModule(cliFixture, {
+      args: ['cli', 'vfs-nested', '/bin/cli.wasm'],
+      fs: vfs,
+      fsMounts: [
+        {guest: '.', root: new AbsolutePath('/work')},
+        {guest: '/bin', root: new AbsolutePath('/bin'), readOnly: true},
+      ],
+      grant: true,
+    });
+
+    equal(res.outcome, RunOutcome.Returned);
+    equal(res.exitCode, 0);
+    isTrue(res.stdout.contains('nested:0:wrote:from-grandchild.txt'));
+    equal(
+      await vfs.readFile(new AbsolutePath('/work/from-grandchild.txt')),
+      'root-seed+nested',
+    );
+  });
+});

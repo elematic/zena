@@ -18,6 +18,7 @@
 //! own ([`crate::Grant`]); without a grant, the guest's calls trap with
 //! an explanation.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -51,6 +52,7 @@ pub(crate) mod bindings {
             "zena:wasm/run-interactive.[method]session.raw-mode-events": trappable | store,
             "zena:wasm/run-interactive.[method]session.write-stdin": async | trappable | store,
             "zena:wasm/run-interactive.[method]session.wait": async | trappable | store,
+            "zena:wasm/vfs.[method]bridge.next-request": async | trappable | store,
             "zena:host/http-server.[method]server.listen": async | trappable | store,
             "zena:host/http-server.[static]response-writer.respond": trappable | store,
             "zena:host/extensions.load": async | trappable | store,
@@ -63,17 +65,20 @@ pub(crate) mod bindings {
             "zena:host/wasm.run": super::RunState,
             "zena:wasm/run.run": super::RunState,
             "zena:wasm/run-interactive.session": super::SessionState,
+            "zena:wasm/vfs.bridge": crate::vfs::VfsBridgeHandle,
             "zena:host/http-server.server": super::ServerState,
             "zena:host/http-server.response-writer": super::ResponseWriterState,
             "zena:host/terminal.raw-mode": crate::terminal::RawMode,
             "wasi:http/types.request": wasmtime_wasi_http::p3::bindings::http::types::Request,
             "wasi:http/types.response": wasmtime_wasi_http::p3::bindings::http::types::Response,
+            "wasi:clocks/system-clock": wasmtime_wasi::p3::bindings::clocks::system_clock,
+            "wasi:filesystem/types": crate::vfs::wasi_fs::wasi::filesystem::types,
         },
     });
 }
 
 use bindings::zena::host::{extensions, http_server, process, secrets, terminal, wasm};
-use bindings::zena::wasm::{run as wasm_run, run_interactive as wasm_interactive};
+use bindings::zena::wasm::{run as wasm_run, run_interactive as wasm_interactive, vfs as wasm_vfs};
 
 /// The most output a captured run keeps from each stream.
 const CAPTURE_LIMIT: usize = 64 << 20;
@@ -125,6 +130,12 @@ pub struct ComponentState {
     pub(crate) signals: Arc<SignalState>,
     /// Terminal backing `zena:host/terminal` for this component instance.
     pub(crate) terminal: TerminalBackend,
+    /// VFS bridges registered by this component (`zena:wasm/vfs`), keyed by id.
+    vfs_bridges: HashMap<u32, Arc<crate::vfs::VfsBridge>>,
+    next_vfs_id: u32,
+    /// When this component runs with a mounted VFS from its parent, the bridge
+    /// and mount table backing `wasi:filesystem@0.3.0` and nested child spawns.
+    pub(crate) mounted_vfs: Option<crate::vfs::MountedVfs>,
 }
 
 impl ComponentState {
@@ -146,12 +157,35 @@ impl ComponentState {
             limits: wasmtime::StoreLimits::default(),
             signals: Arc::new(SignalState::new()),
             terminal: TerminalBackend::Host,
+            vfs_bridges: HashMap::new(),
+            next_vfs_id: 1,
+            mounted_vfs: None,
         }
     }
 
     pub(crate) fn with_terminal(mut self, terminal: TerminalBackend) -> ComponentState {
         self.terminal = terminal;
         self
+    }
+
+    pub(crate) fn with_vfs(mut self, mounted: crate::vfs::MountedVfs) -> ComponentState {
+        self.mounted_vfs = Some(mounted);
+        self
+    }
+
+    pub(crate) fn register_vfs_bridge(&mut self, bridge: Arc<crate::vfs::VfsBridge>) -> u32 {
+        let id = self.next_vfs_id;
+        self.next_vfs_id = self.next_vfs_id.wrapping_add(1).max(1);
+        self.vfs_bridges.insert(id, bridge);
+        id
+    }
+
+    pub(crate) fn unregister_vfs_bridge(&mut self, id: u32) {
+        self.vfs_bridges.remove(&id);
+    }
+
+    pub(crate) fn vfs_bridge(&self, id: u32) -> Option<Arc<crate::vfs::VfsBridge>> {
+        self.vfs_bridges.get(&id).cloned()
     }
 
     /// The grant, when spawning is granted.
@@ -199,17 +233,30 @@ impl wasmtime_wasi_http::WasiHttpView for ComponentState {
 }
 
 /// A linker with everything a Zena component imports: WASI 0.3 and the
-/// `zena:host` interfaces.
+/// `zena:host` / `zena:wasm` interfaces.
 pub fn linker(engine: &Engine) -> Result<Linker<ComponentState>> {
+    linker_inner(engine, false)
+}
+
+fn linker_inner(engine: &Engine, use_vfs: bool) -> Result<Linker<ComponentState>> {
     let mut linker: Linker<ComponentState> = Linker::new(engine);
-    wasmtime_wasi::p3::add_to_linker(&mut linker)?;
-    crate::fs_read::add_to_linker(&mut linker)?;
+    if use_vfs {
+        wasmtime_wasi::p3::cli::add_to_linker(&mut linker)?;
+        wasmtime_wasi::p3::clocks::add_to_linker(&mut linker)?;
+        wasmtime_wasi::p3::random::add_to_linker(&mut linker)?;
+        wasmtime_wasi::p3::sockets::add_to_linker(&mut linker)?;
+        crate::vfs::add_to_linker(&mut linker)?;
+    } else {
+        wasmtime_wasi::p3::add_to_linker(&mut linker)?;
+        crate::fs_read::add_to_linker(&mut linker)?;
+    }
     wasmtime_wasi_http::p3::add_to_linker(&mut linker)?;
     process::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     wasm::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     linker.instance("zena:wasm/types@0.1.0")?;
     wasm_run::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     wasm_interactive::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
+    wasm_vfs::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     http_server::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     secrets::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     terminal::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
@@ -232,7 +279,15 @@ pub fn linker(engine: &Engine) -> Result<Linker<ComponentState>> {
 /// nor this host's, through which a program calls an extension it loaded
 /// with `zena:extensions` ([`crate::extensions`]).
 pub fn linker_for(engine: &Engine, component: &Component) -> Result<Linker<ComponentState>> {
-    let mut linker = linker(engine)?;
+    linker_for_with_vfs(engine, component, false)
+}
+
+fn linker_for_with_vfs(
+    engine: &Engine,
+    component: &Component,
+    use_vfs: bool,
+) -> Result<Linker<ComponentState>> {
+    let mut linker = linker_inner(engine, use_vfs)?;
     crate::extensions::define_extension_imports(&mut linker, engine, component)?;
     Ok(linker)
 }
@@ -1127,11 +1182,14 @@ pub struct RunState {
 pub struct RunConfig {
     pub path: PathBuf,
     pub bytes: Option<Vec<u8>>,
+    pub vfs_binary: Option<(Arc<crate::vfs::VfsBridge>, String)>,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub inherit_env: bool,
     /// (directory in the run's view, host directory)
     pub dirs: PathMap,
+    /// Optional mounted VFS backing `wasi:filesystem@0.3.0` for this run.
+    pub vfs: Option<crate::vfs::MountedVfs>,
     pub invoke: String,
     pub inherit_stdio: bool,
     /// What the run is granted: spawning, and loading extensions.
@@ -1141,6 +1199,132 @@ pub struct RunConfig {
     /// Run on a debug engine: no inlining, so backtraces name every
     /// function.
     pub debug: bool,
+}
+
+/// Resolves a child's `.wasm` binary path against the caller's mounted VFS,
+/// host `path_map`, or explicitly attached `vfs_id`.
+fn resolve_child_binary(
+    state: &ComponentState,
+    path: &str,
+    vfs_id: Option<u32>,
+) -> Result<(PathBuf, Option<(Arc<crate::vfs::VfsBridge>, String)>, Option<String>)> {
+    let grant = state.granted("running components")?;
+    if let Some(parent_vfs) = &state.mounted_vfs {
+        if let Some((vfs_path, _)) = crate::vfs::resolve_guest_path(&parent_vfs.mounts, path) {
+            return Ok((
+                PathBuf::new(),
+                Some((Arc::clone(&parent_vfs.bridge), vfs_path)),
+                None,
+            ));
+        }
+    }
+    if let Some(host) = translate(path, &grant.path_map) {
+        return Ok((host, None, None));
+    }
+    if let Some(id) = vfs_id {
+        if let Some(bridge) = state.vfs_bridge(id) {
+            if let Some((vfs_path, _)) = crate::vfs::resolve_guest_path(bridge.mounts(), path) {
+                return Ok((PathBuf::new(), Some((bridge, vfs_path)), None));
+            }
+        }
+    }
+    Ok((
+        PathBuf::new(),
+        None,
+        Some(format!(
+            "{path} is outside every directory this program can reach"
+        )),
+    ))
+}
+
+/// Resolves a child's host `dirs` and virtual `MountedVfs`, supporting explicit
+/// `vfs_id` attachment, combined host + virtual preopens, and nested propagation.
+fn resolve_child_mounts(
+    state: &ComponentState,
+    raw_dirs: &[(String, String)],
+    vfs_id: Option<u32>,
+    mut refused: Option<String>,
+) -> Result<(PathMap, Option<crate::vfs::MountedVfs>, Option<String>)> {
+    let grant = state.granted("running components")?;
+    if let Some(id) = vfs_id {
+        let mut host_dirs: PathMap = Vec::new();
+        for (source, target) in raw_dirs {
+            match translate(source, &grant.path_map) {
+                Some(host) => host_dirs.push((target.clone(), host)),
+                None => {
+                    refused.get_or_insert_with(|| {
+                        format!(
+                            "directory {} is outside every directory this program can reach",
+                            source
+                        )
+                    });
+                }
+            }
+        }
+        let mounted = match state.vfs_bridge(id) {
+            Some(bridge) => Some(crate::vfs::MountedVfs {
+                mounts: bridge.mounts().to_vec(),
+                bridge,
+                host_dirs: host_dirs.clone(),
+            }),
+            None => {
+                refused.get_or_insert_with(|| format!("unknown VFS bridge id {id}"));
+                None
+            }
+        };
+        return Ok((host_dirs, mounted, refused));
+    }
+
+    if let Some(parent_vfs) = &state.mounted_vfs {
+        let mut vfs_mounts: Vec<crate::vfs::VfsMount> = Vec::new();
+        let mut host_dirs: PathMap = Vec::new();
+        for (source, target) in raw_dirs {
+            if let Some((root, read_only)) =
+                crate::vfs::resolve_guest_path(&parent_vfs.mounts, source)
+            {
+                vfs_mounts.push(crate::vfs::VfsMount {
+                    guest: target.clone(),
+                    root,
+                    read_only,
+                });
+            } else if let Some(host) = translate(source, &grant.path_map) {
+                host_dirs.push((target.clone(), host));
+            } else {
+                refused.get_or_insert_with(|| {
+                    format!(
+                        "directory {} is outside every directory this program can reach",
+                        source
+                    )
+                });
+            }
+        }
+        let mounted = if !vfs_mounts.is_empty() {
+            Some(crate::vfs::MountedVfs {
+                bridge: Arc::clone(&parent_vfs.bridge),
+                mounts: vfs_mounts,
+                host_dirs: host_dirs.clone(),
+            })
+        } else {
+            None
+        };
+        return Ok((host_dirs, mounted, refused));
+    }
+
+    let mut host_dirs: PathMap = Vec::new();
+    for (source, target) in raw_dirs {
+        match translate(source, &grant.path_map) {
+            Some(host) => host_dirs.push((target.clone(), host)),
+            None => {
+                refused.get_or_insert_with(|| {
+                    format!(
+                        "directory {} is outside every directory this program can reach",
+                        source
+                    )
+                });
+            }
+        }
+    }
+    Ok((host_dirs, None, refused))
 }
 
 fn precompile_path(state: &ComponentState, path: &str, debug: bool) -> Result<String> {
@@ -1166,8 +1350,10 @@ fn spawn_batch_run(
     state: &mut ComponentState,
     path: PathBuf,
     bytes: Option<Vec<u8>>,
+    vfs_binary: Option<(Arc<crate::vfs::VfsBridge>, String)>,
     refused: Option<String>,
     raw_dirs: &[(String, String)],
+    vfs_id: Option<u32>,
     args: Vec<String>,
     env: Vec<(String, String)>,
     inherit_env: bool,
@@ -1179,28 +1365,16 @@ fn spawn_batch_run(
     timeout_nanos: i64,
 ) -> Result<Resource<RunState>> {
     let grant = state.granted("running components")?;
-    let mut refused = refused;
-    let mut dirs: PathMap = Vec::new();
-    for (source, target) in raw_dirs {
-        match translate(source, &grant.path_map) {
-            Some(host) => dirs.push((target.clone(), host)),
-            None => {
-                refused.get_or_insert_with(|| {
-                    format!(
-                        "directory {} is outside every directory this program can reach",
-                        source
-                    )
-                });
-            }
-        }
-    }
+    let (dirs, vfs, refused) = resolve_child_mounts(state, raw_dirs, vfs_id, refused)?;
     let config = RunConfig {
         path,
         bytes,
+        vfs_binary,
         args,
         env,
         inherit_env,
         dirs,
+        vfs,
         invoke,
         inherit_stdio,
         // A run gets what its caller holds, and only what it asks
@@ -1271,16 +1445,7 @@ impl wasm::Host for ComponentState {
 
 impl wasm::HostRun for ComponentState {
     fn new(&mut self, path: String, options: wasm::RunOptions) -> Result<Resource<RunState>> {
-        let grant = self.granted("running components")?;
-        let (module_path, refused) = match translate(&path, &grant.path_map) {
-            Some(host) => (host, None),
-            None => (
-                PathBuf::new(),
-                Some(format!(
-                    "{path} is outside every directory this program can reach"
-                )),
-            ),
-        };
+        let (module_path, vfs_binary, refused) = resolve_child_binary(self, &path, None)?;
         let dirs: Vec<(String, String)> = options
             .dirs
             .into_iter()
@@ -1290,8 +1455,10 @@ impl wasm::HostRun for ComponentState {
             self,
             module_path,
             None,
+            vfs_binary,
             refused,
             &dirs,
+            None,
             options.args,
             options.env,
             options.inherit_env,
@@ -1331,16 +1498,7 @@ impl wasm_run::HostRun for ComponentState {
         path: String,
         options: wasm_run::RunOptions,
     ) -> Result<Resource<RunState>> {
-        let grant = self.granted("running components")?;
-        let (module_path, refused) = match translate(&path, &grant.path_map) {
-            Some(host) => (host, None),
-            None => (
-                PathBuf::new(),
-                Some(format!(
-                    "{path} is outside every directory this program can reach"
-                )),
-            ),
-        };
+        let (module_path, vfs_binary, refused) = resolve_child_binary(self, &path, options.vfs)?;
         let dirs: Vec<(String, String)> = options
             .dirs
             .into_iter()
@@ -1350,8 +1508,10 @@ impl wasm_run::HostRun for ComponentState {
             self,
             module_path,
             None,
+            vfs_binary,
             refused,
             &dirs,
+            options.vfs,
             options.args,
             options.env,
             options.inherit_env,
@@ -1380,7 +1540,9 @@ impl wasm_run::HostRun for ComponentState {
             PathBuf::new(),
             Some(bytes),
             None,
+            None,
             &dirs,
+            options.vfs,
             options.args,
             options.env,
             options.inherit_env,
@@ -1411,10 +1573,43 @@ impl wasm_run::HostRunWithStore<ComponentState> for HasSelf<ComponentState> {
 /// Loads, instantiates and calls one component, and reports how it ended.
 fn run(engine: &Engine, config: &RunConfig) -> RunFinished {
     let interruptible = crate::engine::is_interruptible(engine);
-    let component = match &config.bytes {
+    let fetched_bytes = if let Some((bridge, vfs_path)) = &config.vfs_binary {
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(e) => return RunFinished::failed(format!("failed to start a runtime: {e}")),
+        };
+        match rt.block_on(bridge.read_file(vfs_path.clone())) {
+            Ok(bytes) => Some(bytes),
+            Err(code) => return RunFinished::failed(format!("reading {vfs_path}: {code:?}")),
+        }
+    } else {
+        None
+    };
+    let in_memory = config.bytes.as_deref().or(fetched_bytes.as_deref());
+    let component = match in_memory {
         Some(bytes) => {
             if crate::core_module::is_core_module_bytes(bytes) {
-                return crate::core_module::run(engine, config);
+                let mut core_config = RunConfig {
+                    path: config.path.clone(),
+                    bytes: Some(bytes.to_vec()),
+                    vfs_binary: None,
+                    args: config.args.clone(),
+                    env: config.env.clone(),
+                    inherit_env: config.inherit_env,
+                    dirs: config.dirs.clone(),
+                    vfs: None,
+                    invoke: config.invoke.clone(),
+                    inherit_stdio: config.inherit_stdio,
+                    spawn: config.spawn,
+                    extensions: config.extensions,
+                    timeout: config.timeout,
+                    debug: config.debug,
+                };
+                let _ = &mut core_config;
+                return crate::core_module::run(engine, &core_config);
             }
             match Component::new(engine, bytes) {
                 Ok(c) => c,
@@ -1445,9 +1640,11 @@ fn run(engine: &Engine, config: &RunConfig) -> RunFinished {
     } else {
         wasi.envs(&config.env);
     }
-    for (guest, host) in &config.dirs {
-        if let Err(e) = wasi.preopened_dir(host, guest, FsPerms::ReadWrite) {
-            return RunFinished::failed(format!("preopening {}: {e:#}", host.display()));
+    if config.vfs.is_none() {
+        for (guest, host) in &config.dirs {
+            if let Err(e) = wasi.preopened_dir(host, guest, FsPerms::ReadWrite) {
+                return RunFinished::failed(format!("preopening {}: {e:#}", host.display()));
+            }
         }
     }
     let captured = if config.inherit_stdio {
@@ -1470,7 +1667,14 @@ fn run(engine: &Engine, config: &RunConfig) -> RunFinished {
     } else {
         None
     };
-    let mut store = Store::new(engine, ComponentState::new(engine, wasi.build(), grant));
+    let mut state = ComponentState::new(engine, wasi.build(), grant);
+    let use_vfs = if let Some(mounted) = config.vfs.clone() {
+        state = state.with_vfs(mounted);
+        true
+    } else {
+        false
+    };
+    let mut store = Store::new(engine, state);
     if interruptible {
         // A store on the interruptible engine traps at its first call
         // unless it has a deadline.
@@ -1481,7 +1685,7 @@ fn run(engine: &Engine, config: &RunConfig) -> RunFinished {
         store.set_epoch_deadline(ticks);
         store.epoch_deadline_trap();
     }
-    let linker = match linker_for(engine, &component) {
+    let linker = match linker_for_with_vfs(engine, &component, use_vfs) {
         Ok(l) => l,
         Err(e) => return RunFinished::failed(format!("{e:#}")),
     };
@@ -1613,6 +1817,7 @@ impl SessionFinished {
 enum SessionSource {
     Path(PathBuf),
     Bytes(Vec<u8>),
+    VfsPath(Arc<crate::vfs::VfsBridge>, String),
 }
 
 struct SessionConfig {
@@ -1621,6 +1826,7 @@ struct SessionConfig {
     env: Vec<(String, String)>,
     inherit_env: bool,
     dirs: PathMap,
+    vfs: Option<crate::vfs::MountedVfs>,
     invoke: String,
     spawn: bool,
     extensions: bool,
@@ -1856,21 +2062,12 @@ fn start_session(
     options: wasm_interactive::SpawnOptions,
 ) -> Result<Resource<SessionState>> {
     let grant = state.granted("running components")?;
-    let mut refused = refused;
-    let mut dirs: PathMap = Vec::new();
-    for mapping in &options.dirs {
-        match translate(&mapping.source, &grant.path_map) {
-            Some(host) => dirs.push((mapping.target.clone(), host)),
-            None => {
-                refused.get_or_insert_with(|| {
-                    format!(
-                        "directory {} is outside every directory this program can reach",
-                        mapping.source
-                    )
-                });
-            }
-        }
-    }
+    let raw_dirs: Vec<(String, String)> = options
+        .dirs
+        .iter()
+        .map(|m| (m.source.clone(), m.target.clone()))
+        .collect();
+    let (dirs, vfs, refused) = resolve_child_mounts(state, &raw_dirs, options.vfs, refused)?;
     let (virtual_terminal, raw_mode_rx) = match options.terminal {
         Some(size) => {
             let (vt, rx) = crate::terminal::VirtualTerminal::new(size.columns, size.rows);
@@ -1884,6 +2081,7 @@ fn start_session(
         env: options.env,
         inherit_env: options.inherit_env,
         dirs,
+        vfs,
         invoke: options.invoke,
         spawn: options.grant && grant.spawn,
         extensions: options.grant_extensions && grant.extensions,
@@ -1956,17 +2154,12 @@ impl wasm_interactive::HostSession for ComponentState {
         path: String,
         options: wasm_interactive::SpawnOptions,
     ) -> Result<Resource<SessionState>> {
-        let grant = self.granted("running components")?;
-        let (module_path, refused) = match translate(&path, &grant.path_map) {
-            Some(host) => (host, None),
-            None => (
-                PathBuf::new(),
-                Some(format!(
-                    "{path} is outside every directory this program can reach"
-                )),
-            ),
+        let (module_path, vfs_binary, refused) = resolve_child_binary(self, &path, options.vfs)?;
+        let source = match vfs_binary {
+            Some((bridge, vfs_path)) => SessionSource::VfsPath(bridge, vfs_path),
+            None => SessionSource::Path(module_path),
         };
-        start_session(self, SessionSource::Path(module_path), refused, options)
+        start_session(self, source, refused, options)
     }
 
     fn from_bytes(
@@ -2138,6 +2331,13 @@ fn run_session(
     if stop_flag.load(Ordering::Acquire) {
         return SessionFinished::stopped(0);
     }
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => return SessionFinished::failed(format!("failed to start a runtime: {e}")),
+    };
     let component = match &config.source {
         SessionSource::Path(path) => {
             if !path.is_file() {
@@ -2183,6 +2383,30 @@ fn run_session(
                 Err(e) => return SessionFinished::failed(format!("{e:#}")),
             }
         }
+        SessionSource::VfsPath(bridge, vfs_path) => {
+            let bytes = match runtime.block_on(bridge.read_file(vfs_path.clone())) {
+                Ok(b) => b,
+                Err(code) => return SessionFinished::failed(format!("reading {vfs_path}: {code:?}")),
+            };
+            if crate::core_module::is_core_module_bytes(&bytes) {
+                let module = match wasmtime::Module::new(engine, &bytes) {
+                    Ok(m) => m,
+                    Err(e) => return SessionFinished::failed(format!("{e:#}")),
+                };
+                return crate::core_module::run_session_module(
+                    engine,
+                    module,
+                    &config.invoke,
+                    &config.env,
+                    config.timeout,
+                    stop_flag,
+                );
+            }
+            match Component::new(engine, &bytes) {
+                Ok(c) => c,
+                Err(e) => return SessionFinished::failed(format!("{e:#}")),
+            }
+        }
     };
 
     if stop_flag.load(Ordering::Acquire) {
@@ -2196,9 +2420,11 @@ fn run_session(
     } else {
         wasi.envs(&config.env);
     }
-    for (guest, host) in &config.dirs {
-        if let Err(e) = wasi.preopened_dir(host, guest, FsPerms::ReadWrite) {
-            return SessionFinished::failed(format!("preopening {}: {e:#}", host.display()));
+    if config.vfs.is_none() {
+        for (guest, host) in &config.dirs {
+            if let Err(e) = wasi.preopened_dir(host, guest, FsPerms::ReadWrite) {
+                return SessionFinished::failed(format!("preopening {}: {e:#}", host.display()));
+            }
         }
     }
     wasi.stdin(child_stdin);
@@ -2221,24 +2447,20 @@ fn run_session(
         None => TerminalBackend::None,
     };
 
-    let mut store = Store::new(
-        engine,
-        ComponentState::new(engine, wasi.build(), grant).with_terminal(terminal_backend),
-    );
-    let linker = match linker_for(engine, &component) {
+    let mut state = ComponentState::new(engine, wasi.build(), grant).with_terminal(terminal_backend);
+    let use_vfs = if let Some(mounted) = config.vfs {
+        state = state.with_vfs(mounted);
+        true
+    } else {
+        false
+    };
+    let mut store = Store::new(engine, state);
+    let linker = match linker_for_with_vfs(engine, &component, use_vfs) {
         Ok(l) => l,
         Err(e) => return SessionFinished::failed(format!("{e:#}")),
     };
     let _ = crate::engine::reserve_gc_heap(&mut store);
     let _ = crate::engine::reserve_gc_heap_for_run(&mut store, &config.env);
-
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => return SessionFinished::failed(format!("failed to start a runtime: {e}")),
-    };
 
     let t0 = Instant::now();
     let deadline = config.timeout.map(|limit| t0 + limit);

@@ -12,10 +12,16 @@
 import { Future } from 'zena:async';
 import { exit, getArguments, getEnvironment, readStdin } from 'zena:cli';
 import { Some } from 'zena:core';
-import { getPreopens } from 'zena:fs';
+import {
+  AlreadyExistsError, FileType, IsDirectoryError, NotDirectoryError,
+  NotEmptyError, NotFoundError, ReadOnlyError, exists, getPreopens, glob,
+  isDirectory, isFile, listDir, mkdir, readFile, readFileBytes, rename, rmdir,
+  stat, unlink, writeFile, writeFileBytes,
+} from 'zena:fs';
 import { RawMode, Size, stdoutSize } from 'zena:host/terminal';
 import { run } from 'zena:process';
 import { milliseconds, sleep } from 'zena:time';
+import { runModule } from 'zena:wasm';
 
 async function runEcho(): Future<i32> {
   var total = 0;
@@ -65,6 +71,86 @@ async function runHang(): Future<i32> {
   return 0;
 }
 
+async function runVfsOps(): Future<i32> {
+  let seed = await readFile('seed.txt');
+  console.log(`seed:${seed}`);
+
+  await mkdir('sub');
+  await writeFile('sub/a.txt', 'alpha');
+  await writeFile('sub/b.txt', 'beta');
+  let bin = new FixedArray<u8>(3, 0 as u8);
+  bin[0] = 1 as u8;
+  bin[1] = 2 as u8;
+  bin[2] = 255 as u8;
+  await writeFileBytes('sub/raw.bin', bin);
+  let back = await readFileBytes('sub/raw.bin');
+  console.log(`bin:${back.length}:${back[0]}:${back[2]}`);
+
+  let st = await stat('sub/a.txt');
+  console.log(`stat:${st.fileType == FileType.RegularFile}:${st.size}`);
+
+  let entries = await listDir('sub');
+  console.log(`entries:${entries.length}`);
+
+  let matched = await glob('**/*.txt');
+  console.log(`glob:${matched.length}`);
+
+  await rename('sub/a.txt', 'sub/renamed.txt');
+  console.log(`renamed:${await exists('sub/a.txt')}:${await readFile('sub/renamed.txt')}`);
+
+  await unlink('sub/b.txt');
+  await mkdir('empty');
+  await rmdir('empty');
+  console.log(`clean:${await exists('sub/b.txt')}:${await exists('empty')}`);
+
+  // Verify error mapping through WASI 0.3 back to sealed FsError subclasses.
+  var errors = '';
+  try { await readFile('nope.txt'); } catch (e) { if (e is NotFoundError) { errors += 'nf,'; } }
+  try { await mkdir('sub'); } catch (e) { if (e is AlreadyExistsError) { errors += 'ex,'; } }
+  try { await readFile('sub'); } catch (e) { if (e is IsDirectoryError) { errors += 'isd,'; } }
+  try { await listDir('seed.txt'); } catch (e) { if (e is NotDirectoryError) { errors += 'nd,'; } }
+  try { await rmdir('sub'); } catch (e) { if (e is NotEmptyError) { errors += 'ne'; } }
+  console.log(`errors:${errors}`);
+  return 0;
+}
+
+async function runVfsReadOnly(): Future<i32> {
+  let data = await readFile('/ro/info.txt');
+  var blocked = false;
+  try {
+    await writeFile('/ro/new.txt', 'bad');
+  } catch (e) {
+    if (e is ReadOnlyError) {
+      blocked = true;
+    }
+  }
+  console.log(`ro:${data}:${blocked}`);
+  return if (blocked) 0 else 1;
+}
+
+async function runVfsMixed(hostFile: String): Future<i32> {
+  let v = await readFile('virtual.txt');
+  let h = await readFile(hostFile);
+  console.log(`mixed:${v}:${h.length > 0}`);
+  return 0;
+}
+
+async function runVfsWrite(path: String, text: String): Future<i32> {
+  let seed = await readFile('seed.txt');
+  await writeFile(path, `${seed}+${text}`);
+  console.log(`wrote:${path}`);
+  return 0;
+}
+
+async function runVfsNested(binPath: String): Future<i32> {
+  let res = await runModule(binPath, {
+    args: ['cli', 'vfs-write', 'from-grandchild.txt', 'nested'],
+    dirs: [{from: '.', to: '.'}],
+  });
+  console.log(`nested:${res.exitCode}:${res.stdout}`);
+  return res.exitCode;
+}
+
 export async function main(): Future<i32> {
   let args = getArguments();
   if (args.length > 1) {
@@ -80,6 +166,21 @@ export async function main(): Future<i32> {
     }
     if (args[1] == 'hang') {
       return await runHang();
+    }
+    if (args[1] == 'vfs-ops') {
+      return await runVfsOps();
+    }
+    if (args[1] == 'vfs-ro') {
+      return await runVfsReadOnly();
+    }
+    if (args[1] == 'vfs-mixed' && args.length > 2) {
+      return await runVfsMixed(args[2]);
+    }
+    if (args[1] == 'vfs-write' && args.length > 3) {
+      return await runVfsWrite(args[2], args[3]);
+    }
+    if (args[1] == 'vfs-nested' && args.length > 2) {
+      return await runVfsNested(args[2]);
     }
   }
   console.log('hello');

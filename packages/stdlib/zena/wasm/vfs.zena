@@ -1,0 +1,313 @@
+/**
+ * Mounting a Zena `Filesystem` as WASI 0.3 preopened directories for child
+ * components launched through `zena:wasm`.
+ */
+
+import { Future } from 'zena:async';
+import {
+  Disposable, Option, Own, Some, Unmanaged, adopt, disown, none, some,
+} from 'zena:core';
+import {
+  AccessError, AlreadyExistsError, BadDescriptorError, FileStat, FileType,
+  Filesystem, FsError, InvalidArgumentError, InvalidSeekError, IoError,
+  IsDirectoryError, NameTooLongError, NoSpaceError, NotDirectoryError,
+  NotEmptyError, NotFoundError, NotPermittedError, ReadOnlyError,
+  TooManyLinksError, VirtualFilesystem,
+} from 'zena:fs';
+import { div } from 'zena:math';
+import { Path } from 'zena:path';
+import { Instant } from 'wasi:clocks/system-clock';
+import {
+  DescriptorStat, DescriptorType, DescriptorTypeBlockDevice,
+  DescriptorTypeCharacterDevice, DescriptorTypeDirectory, DescriptorTypeOther,
+  DescriptorTypeRegularFile, DescriptorTypeSocket, DescriptorTypeSymbolicLink,
+  DirectoryEntry, ErrorCode, ErrorCodeAccess, ErrorCodeBadDescriptor,
+  ErrorCodeExist, ErrorCodeInsufficientSpace, ErrorCodeInvalid,
+  ErrorCodeInvalidSeek, ErrorCodeIo, ErrorCodeIsDirectory, ErrorCodeNameTooLong,
+  ErrorCodeNoEntry, ErrorCodeNotDirectory, ErrorCodeNotEmpty,
+  ErrorCodeNotPermitted, ErrorCodeReadOnly, ErrorCodeTooManyLinks,
+} from 'wasi:filesystem/types';
+import {
+  Bridge as HostBridge, Mount as HostMount, Request as HostRequest,
+  RequestOpListDir, RequestOpMkdir, RequestOpReadFile, RequestOpRename,
+  RequestOpRmdir, RequestOpStat, RequestOpUnlink, RequestOpWriteFile,
+} from 'zena:wasm/vfs';
+
+/**
+ * Maps a child's WASI preopen `guest` (such as `.` or `/tmp`) to `root`
+ * inside the parent's `Filesystem`.
+ */
+export type VfsMount = {
+  guest: String,
+  root: Path,
+  readOnly?: boolean,
+};
+
+/**
+ * Non-owning reference to a `MountedFilesystem`, passed in
+ * `RunOptions.mountedFs` or `SpawnOptions.mountedFs` when sharing one mount
+ * across multiple child runs.
+ */
+export final class VfsHandle {
+  id: u32;
+
+  new(this.id);
+}
+
+let NANOS_PER_SEC: i64 = 1000000000;
+
+function descriptorTypeOf(ft: FileType): DescriptorType {
+  return match (ft) {
+    case FileType.Unknown: new DescriptorTypeOther(none)
+    case FileType.BlockDevice: new DescriptorTypeBlockDevice()
+    case FileType.CharacterDevice: new DescriptorTypeCharacterDevice()
+    case FileType.Directory: new DescriptorTypeDirectory()
+    case FileType.RegularFile: new DescriptorTypeRegularFile()
+    case FileType.SymbolicLink: new DescriptorTypeSymbolicLink()
+    case FileType.Socket: new DescriptorTypeSocket()
+  };
+}
+
+function errorCodeOf(e: FsError): ErrorCode {
+  return match (e) {
+    case AccessError: new ErrorCodeAccess()
+    case BadDescriptorError: new ErrorCodeBadDescriptor()
+    case AlreadyExistsError: new ErrorCodeExist()
+    case NotFoundError: new ErrorCodeNoEntry()
+    case IsDirectoryError: new ErrorCodeIsDirectory()
+    case NotDirectoryError: new ErrorCodeNotDirectory()
+    case NotEmptyError: new ErrorCodeNotEmpty()
+    case ReadOnlyError: new ErrorCodeReadOnly()
+    case InvalidSeekError: new ErrorCodeInvalidSeek()
+    case IoError: new ErrorCodeIo()
+    case InvalidArgumentError: new ErrorCodeInvalid()
+    case TooManyLinksError: new ErrorCodeTooManyLinks()
+    case NameTooLongError: new ErrorCodeNameTooLong()
+    case NoSpaceError: new ErrorCodeInsufficientSpace()
+    case NotPermittedError: new ErrorCodeNotPermitted()
+  };
+}
+
+function descriptorStatOf(info: FileStat) {
+  var stamp: Option<Instant> = none;
+  if (info.modified > (0 as i64)) {
+    let seconds = div(info.modified, NANOS_PER_SEC);
+    let nanos = (info.modified - seconds * NANOS_PER_SEC) as u32;
+    stamp = some(new Instant(seconds, nanos));
+  }
+  let size = if (info.size > (0 as i64)) info.size as u64 else 0 as u64;
+  return new DescriptorStat(
+    descriptorTypeOf(info.fileType),
+    1 as u64,
+    size,
+    stamp,
+    stamp,
+    stamp,
+  );
+}
+
+final class BridgeState {
+  var host: Unmanaged<HostBridge> | null;
+  id: u32;
+  var closed: boolean = false;
+  var serving: boolean = false;
+
+  new(host: Unmanaged<HostBridge>, this.id) : host = host;
+}
+
+function dropBridge(state: BridgeState) {
+  let host = state.host;
+  if (host == null) {
+    return;
+  }
+  state.host = null;
+  let owner = adopt(host);
+  owner.close();
+}
+
+function closeBridge(state: BridgeState) {
+  if (state.closed) {
+    return;
+  }
+  state.closed = true;
+  let host = state.host;
+  if (host != null) {
+    host.close();
+  }
+  if (!state.serving) {
+    dropBridge(state);
+  }
+}
+
+function buildHostMounts(fs: Filesystem, mounts: Array<VfsMount> | null): Array<HostMount> {
+  let out = new Array<HostMount>();
+  if (mounts != null) {
+    for (let m in mounts) {
+      let {readOnly = false} = m;
+      out.push(new HostMount(m.guest, m.root.value, readOnly));
+    }
+    return out;
+  }
+  if (fs is VirtualFilesystem) {
+    out.push(new HostMount('.', fs.cwd.value, false));
+    out.push(new HostMount('/', '/', false));
+  } else {
+    out.push(new HostMount('.', '.', false));
+  }
+  return out;
+}
+
+function createBridgeState(fs: Filesystem, mounts: Array<VfsMount> | null) {
+  let host = HostBridge.create(buildHostMounts(fs, mounts));
+  let id = host.id();
+  return new BridgeState(disown(host), id);
+}
+
+async function handleRequest(
+  fs: Filesystem,
+  state: BridgeState,
+  req: HostRequest
+): Future<void> {
+  let id = req.id;
+  try {
+    match (req.op) {
+      case RequestOpStat {value}: {
+        let info = await fs.stat(new Path(value));
+        let host = state.host;
+        if (host != null) {
+          host.respondStat(id, descriptorStatOf(info));
+        }
+      }
+      case RequestOpReadFile {value}: {
+        let bytes = await fs.readFileBytes(new Path(value));
+        let host = state.host;
+        if (host != null) {
+          host.respondBytes(id, bytes);
+        }
+      }
+      case RequestOpWriteFile {value}: {
+        let (path, bytes) = value;
+        await fs.writeFileBytes(new Path(path), bytes);
+        let host = state.host;
+        if (host != null) {
+          host.respondOk(id);
+        }
+      }
+      case RequestOpListDir {value}: {
+        let entries = await fs.listDir(new Path(value));
+        let wire = new Array<DirectoryEntry>();
+        for (let entry in entries) {
+          wire.push(new DirectoryEntry(descriptorTypeOf(entry.fileType), entry.name));
+        }
+        let host = state.host;
+        if (host != null) {
+          host.respondEntries(id, wire);
+        }
+      }
+      case RequestOpMkdir {value}: {
+        await fs.mkdir(new Path(value));
+        let host = state.host;
+        if (host != null) {
+          host.respondOk(id);
+        }
+      }
+      case RequestOpUnlink {value}: {
+        await fs.unlink(new Path(value));
+        let host = state.host;
+        if (host != null) {
+          host.respondOk(id);
+        }
+      }
+      case RequestOpRmdir {value}: {
+        await fs.rmdir(new Path(value));
+        let host = state.host;
+        if (host != null) {
+          host.respondOk(id);
+        }
+      }
+      case RequestOpRename {value}: {
+        let (from, to) = value;
+        await fs.rename(new Path(from), new Path(to));
+        let host = state.host;
+        if (host != null) {
+          host.respondOk(id);
+        }
+      }
+    }
+  } catch (e) {
+    let host = state.host;
+    if (host != null) {
+      let code: ErrorCode = if (e is FsError) errorCodeOf(e) else new ErrorCodeIo();
+      host.respondError(id, code);
+    }
+  }
+}
+
+async function serveVfs(fs: Filesystem, state: BridgeState): Future<void> {
+  state.serving = true;
+  try {
+    while (!state.closed) {
+      let host = state.host;
+      if (host == null) {
+        break;
+      }
+      let next = await host.nextRequest();
+      if (next is Some<HostRequest>) {
+        handleRequest(fs, state, next.value);
+      } else {
+        break;
+      }
+    }
+  } finally {
+    state.serving = false;
+    state.closed = true;
+    dropBridge(state);
+  }
+}
+
+/**
+ * A mounted `Filesystem` served to child components over `zena:wasm/vfs`.
+ *
+ * A resource class held as `Own<MountedFilesystem>`: its owner closes it when
+ * leaving scope (`using`), stopping the background request loop. Pass
+ * `mounted.handle` to `RunOptions.mountedFs` or `SpawnOptions.mountedFs` to
+ * share one mount across multiple child runs.
+ */
+export resource class MountedFilesystem {
+  #state: BridgeState;
+
+  new(fs: Filesystem, mounts: Array<VfsMount> | null = null)
+    : #state = createBridgeState(fs, mounts) {
+    serveVfs(fs, this.#state);
+  }
+
+  /** Handle passed in `RunOptions.mountedFs` or `SpawnOptions.mountedFs`. */
+  handle: VfsHandle {
+    get {
+      return new VfsHandle(this.#state.id);
+    }
+  }
+
+  /** True while this mount is open and serving requests. */
+  isOpen: boolean {
+    get {
+      return !this.#state.closed && this.#state.host != null;
+    }
+  }
+
+  /** Closes the mount and stops the background request loop. */
+  close(): void {
+    closeBridge(this.#state);
+  }
+
+  /**
+   * Keeps this mount open past the owner's scope until `close()` is called.
+   */
+  keepOpen(this: Own<this>): Unmanaged<MountedFilesystem> {
+    return disown(this);
+  }
+
+  [Disposable.dispose](this: Own<this>): void {
+    this.close();
+  }
+}

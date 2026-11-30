@@ -1,9 +1,11 @@
 /// Running other WebAssembly components and core modules.
 ///
-/// Split into two interfaces so hosts can implement only what they support:
+/// Split into interfaces so hosts can implement only what they support:
 /// - `run`: batch non-interactive execution (native and web hosts).
 /// - `run-interactive`: interactive sessions with streaming stdio, writable
 ///   stdin, cancellation, and optional virtual terminal emulation.
+/// - `vfs`: host bridge exposing a component's `Filesystem` as WASI 0.3
+///   preopened directories to child components.
 package zena:wasm@0.1.0;
 
 interface types {
@@ -34,6 +36,8 @@ interface run {
     debug: bool,
     /// A time limit in nanoseconds; none when not positive.
     timeout-nanos: s64,
+    /// Optional `zena:wasm/vfs` bridge id backing the child's WASI filesystem.
+    vfs: option<u32>,
   }
 
   /// How a run ended.
@@ -106,6 +110,8 @@ interface run-interactive {
     /// Attach a virtual `zena:host/terminal` (and TTY stdio) with this initial
     /// size; none uses non-TTY pipes and `stdout-size` returns none.
     terminal: option<terminal-size>,
+    /// Optional `zena:wasm/vfs` bridge id backing the child's WASI filesystem.
+    vfs: option<u32>,
   }
 
   /// How an interactive session ended.
@@ -174,10 +180,71 @@ interface run-interactive {
   }
 }
 
+/// Host bridge exposing a component's `Filesystem` as WASI 0.3 preopened
+/// directories to child components launched through `run` or `run-interactive`.
+interface vfs {
+  use wasi:filesystem/types@0.3.0.{
+    descriptor-stat, directory-entry, error-code,
+  };
+
+  /// Maps a child's WASI preopen `guest` (e.g. `.`, `/tmp`) to `root`
+  /// in the parent's filesystem.
+  record mount {
+    guest: string,
+    root: string,
+    read-only: bool,
+  }
+
+  /// One filesystem operation requested by a child component, using canonical
+  /// paths in the parent's filesystem namespace.
+  variant request-op {
+    stat(string),
+    read-file(string),
+    write-file(tuple<string, list<u8>>),
+    list-dir(string),
+    mkdir(string),
+    unlink(string),
+    rmdir(string),
+    rename(tuple<string, string>),
+  }
+
+  /// A numbered request from a child component.
+  record request {
+    id: u64,
+    op: request-op,
+  }
+
+  /// A registered virtual filesystem endpoint served by the calling component.
+  resource bridge {
+    /// Register a new VFS endpoint with `mounts`.
+    create: static func(mounts: list<mount>) -> bridge;
+
+    /// Store-local handle passed in `run-options.vfs` or `spawn-options.vfs`.
+    id: func() -> u32;
+
+    /// Wait for the next request from any child using this bridge. Returns
+    /// none once `close()` is called.
+    next-request: async func() -> option<request>;
+
+    respond-ok: func(id: u64);
+    respond-error: func(id: u64, code: error-code);
+    respond-bytes: func(id: u64, data: list<u8>);
+    respond-stat: func(id: u64, info: descriptor-stat);
+    respond-entries: func(id: u64, entries: list<directory-entry>);
+
+    /// Stop accepting new children and close the request loop.
+    close: func();
+  }
+}
+
 world runner {
   import run;
 }
 
 world interactive-runner {
   import run-interactive;
+}
+
+world vfs-runner {
+  import vfs;
 }
