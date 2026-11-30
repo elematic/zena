@@ -65,6 +65,38 @@ async function expandTestFiles(
   return files;
 }
 
+/**
+ * Collects package directories under `packages/`: each direct child directory,
+ * plus any nested package directories inside a container directory that has no
+ * manifest of its own (such as `packages/watproto/pds`).
+ */
+async function collectPackageDirs(root: String): Future<Array<String>> {
+  let dirs = new GrowableArray<String>();
+  let entries = await listDir(withRoot(root, 'packages'));
+  for (let entry in entries) {
+    if (entry.fileType != FileType.Directory) {
+      continue;
+    }
+    let pkgDir = `packages/${entry.name}`;
+    let hasManifest =
+      await isFile(withRoot(root, `${pkgDir}/zena-package.json`)) ||
+      await isFile(withRoot(root, `${pkgDir}/zebra.json`)) ||
+      await isFile(withRoot(root, `${pkgDir}/package.json`)) ||
+      await isFile(withRoot(root, `${pkgDir}/Cargo.toml`));
+    if (hasManifest) {
+      dirs.push(pkgDir);
+      continue;
+    }
+    let children = await listDir(withRoot(root, pkgDir));
+    for (let child in children) {
+      if (child.fileType == FileType.Directory) {
+        dirs.push(`${pkgDir}/${child.name}`);
+      }
+    }
+  }
+  return dirs;
+}
+
 export let tests = suite('repository Zebra manifests', () => {
   // Under `zena test`, the repository root is preopened at `.`.
   let root = '.';
@@ -79,12 +111,7 @@ export let tests = suite('repository Zebra manifests', () => {
       'root package.json must not depend on wireit',
     );
 
-    let entries = await listDir(withRoot(root, 'packages'));
-    for (let entry in entries) {
-      if (entry.fileType != FileType.Directory) {
-        continue;
-      }
-      let pkgDir = `packages/${entry.name}`;
+    for (let pkgDir in await collectPackageDirs(root)) {
       let pkgJsonPath = withRoot(root, `${pkgDir}/package.json`);
       let hasPkgJson = await isFile(pkgJsonPath);
       let hasZenaManifest = await isFile(withRoot(root, `${pkgDir}/zena-package.json`));
@@ -129,12 +156,7 @@ export let tests = suite('repository Zebra manifests', () => {
       inRootTest.add(refKey(cfg.ref));
     }
 
-    let entries = await listDir(withRoot(root, 'packages'));
-    for (let entry in entries) {
-      if (entry.fileType != FileType.Directory) {
-        continue;
-      }
-      let pkgDir = `packages/${entry.name}`;
+    for (let pkgDir in await collectPackageDirs(root)) {
       let zenaManifest = `${pkgDir}/zena-package.json`;
       let zebraManifest = `${pkgDir}/zebra.json`;
       let manifestPath = if (await isFile(withRoot(root, zenaManifest)))
@@ -169,7 +191,7 @@ export let tests = suite('repository Zebra manifests', () => {
       new ScriptRef('', 'test:smoke'),
       new ScriptRef('', 'build'),
       new ScriptRef('packages/google-cloud', 'test:emulator'),
-      new ScriptRef('packages/pds', 'test:emulator'),
+      new ScriptRef('packages/watproto/pds', 'test:emulator'),
       new ScriptRef('packages/registry', 'test:emulator'),
       new ScriptRef('packages/cli', 'test:pds-js'),
       new ScriptRef('packages/zenafx', 'test:gui'),

@@ -39,8 +39,10 @@ export enum VersionPolicy {
 
 /** A directory under `packages/` that has a changelog. */
 export final class Unit {
-  /** The directory's name, which is how change files name the unit. */
+  /** The unit's name, which is how change files name the unit. */
   name: String;
+  /** The unit's directory, from the repository root (`packages/<name>` by default). */
+  dir: String;
   /** Paths outside the directory whose changes belong in this unit's changelog. */
   paths: GrowableArray<String>;
   /** The group the unit is in, or null for an independent unit. */
@@ -50,14 +52,7 @@ export final class Unit {
   /** False for a unit that is never published and has only a dated changelog. */
   versioned: boolean;
 
-  new(this.name, this.paths, this.group, this.held, this.versioned) {}
-
-  /** The unit's directory, from the repository root. */
-  dir: String {
-    get {
-      return `packages/${this.name}`;
-    }
-  }
+  new(this.name, this.dir, this.paths, this.group, this.held, this.versioned) {}
 }
 
 /** Units that have one version and are released together. */
@@ -118,7 +113,7 @@ export final class Config {
       (name, value) => {
         onlyKeys(
           objectOf(value, `unit '${name}'`),
-          ['paths', 'versioned'],
+          ['dir', 'paths', 'versioned'],
           `unit '${name}'`
         );
       }
@@ -178,6 +173,7 @@ export final class Config {
             }
             units[name] = new Unit(
               name,
+              dirOf(settings, name),
               pathsOf(settings, name),
               groupName,
               held.has(name),
@@ -200,6 +196,7 @@ export final class Config {
         if (!units.has(name)) {
           units[name] = new Unit(
             name,
+            dirOf(settings, name),
             pathsOf(settings, name),
             null,
             false,
@@ -259,6 +256,19 @@ function policyOf(group: JsonObject, what: String): VersionPolicy {
     }
   }
   throw new ConfigError(`${what}: "versions" is not "patch" or "semver"`);
+}
+
+function dirOf(settings: JsonObject, name: String): String {
+  if (settings.has(name)) {
+    let unit = settings[name] as JsonObject;
+    if (unit.has('dir')) {
+      if (let (true, dir) = unit.stringAt('dir')) {
+        return dir;
+      }
+      throw new ConfigError(`unit '${name}': "dir" is not a string`);
+    }
+  }
+  return `packages/${name}`;
 }
 
 function pathsOf(settings: JsonObject, name: String): GrowableArray<String> {

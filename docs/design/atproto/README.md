@@ -16,7 +16,7 @@
 
 Existing documents that remain in `docs/design/` and feed into this architecture:
 
-- **[pds.md](../pds.md)** — The Zena PDS (`packages/pds`), its storage ports, and its milestones.
+- **[pds.md](../pds.md)** — The Zena PDS (`packages/watproto/pds`), its storage ports, and its milestones.
 - **[pds-extensions.md](../pds-extensions.md)** — Host and account extensions on the PDS, write policies, commit events, and extension storage.
 - **[package-manager.md](../package-manager.md)** — On-protocol packages, `component` artifacts, attestations, and the C2SP `tlog-tiles` checksum log.
 - **[runtime-components.md](../runtime-components.md)** — `zena:extensions`, long-lived extension instances, plugin kinds, resource proxies, and isolation in `zena-runtime`.
@@ -24,7 +24,7 @@ Existing documents that remain in `docs/design/` and feed into this architecture
 
 ## Overview
 
-Zena's package manager (`packages/package-manager`, `packages/pds`, `packages/registry`) uses AT Protocol accounts to represent non-human objects: scopes, organizations, teams, packages, and automation bots. Its PDS (`packages/pds`) enforces delegation for managed accounts and restricts which Lexicon collections each account kind may write, preventing package accounts from becoming automated spam vectors.
+Zena's package manager (`packages/package-manager`, `packages/watproto/pds`, `packages/registry`) uses AT Protocol accounts to represent non-human objects: scopes, organizations, teams, packages, and automation bots. Its PDS (`packages/watproto/pds`) enforces delegation for managed accounts and restricts which Lexicon collections each account kind may write, preventing package accounts from becoming automated spam vectors.
 
 Those package-registry rules are one specific policy over a standard PDS. The same split — a general AT Protocol host paired with WebAssembly components that supply domain policy, indexing, filtering, or rendering — applies across the rest of the protocol stack:
 

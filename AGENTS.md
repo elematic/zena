@@ -265,7 +265,8 @@ Directory-level orientation lives in `CONTEXT.md` files. Read the
 - [packages/compiler/src/lib/checker/CONTEXT.md](packages/compiler/src/lib/checker/CONTEXT.md) — the type checker's libraries
 - [packages/compiler/src/lib/codegen/reachability/CONTEXT.md](packages/compiler/src/lib/codegen/reachability/CONTEXT.md) — RTA and specialization
 - [packages/cli/CONTEXT.md](packages/cli/CONTEXT.md) — CLI module and Rust/wasmtime host
-- [packages/pds/CONTEXT.md](packages/pds/CONTEXT.md) — the PDS, ported from pds.js, and its managed accounts
+- [packages/watproto/CONTEXT.md](packages/watproto/CONTEXT.md) — WebAssembly-extensible AT Protocol packages (`watproto`)
+- [packages/watproto/pds/CONTEXT.md](packages/watproto/pds/CONTEXT.md) — the PDS, ported from pds.js, and its managed accounts
 - [packages/registry/CONTEXT.md](packages/registry/CONTEXT.md) — the App View: the registry methods, the site, and the service
 - [packages/pds-web/CONTEXT.md](packages/pds-web/CONTEXT.md) — the App View's server-rendered pages and their assets (Radica)
 - [packages/markdown/CONTEXT.md](packages/markdown/CONTEXT.md) — CommonMark and GFM parser, AST, plugin API, and HTML renderer
@@ -306,7 +307,7 @@ in the root `CLAUDE.md`.
 - **`packages/semver`**: Semantic versions and npm's version ranges (`zena-lang:semver`): parsing, precedence, whether a version is in a range, and the highest or lowest version in one.
 - **`packages/changes`**: The `changes` command (`npm run changes -- status|check`) and its libraries: change files in `.changes/`, the units and groups in `.changes/config.json`, and the version each release would get. (See [change-files.md](docs/design/change-files.md)).
 - **`packages/package-manager`**: The package manager's libraries: records, source archives, fetching, version selection, manifests and workspaces, and the registry's lexicons (`@zena-lang/package-manager`).
-- **`packages/pds`**: An AT Protocol PDS written in Zena, ported from pds.js, with managed accounts for the App Views it trusts (`@zena-lang/pds`). (See [pds.md](docs/design/pds.md)).
+- **`packages/watproto`**: Nested Zena packages for the WebAssembly-extensible AT Protocol stack (see [docs/design/atproto/README.md](docs/design/atproto/README.md)), starting with **`packages/watproto/pds`**: an AT Protocol PDS written in Zena, ported from pds.js, with managed accounts for the App Views it trusts (`pds`). (See [pds.md](docs/design/pds.md)).
 - **`packages/registry`**: The Zena App View, the package manager's service: the registry methods, the site, and the service that runs them with the PDS (`@zena-lang/registry`). (See [package-manager.md](docs/design/package-manager.md)).
 - **`packages/pds-web`**: The stylesheet and script of the App View's web pages, which the App View renders on the server (`packages/registry/src/web`): Radica's design tokens and the few Radica elements the pages use (`@zena-lang/pds-web`).
 - **`packages/language-service`**: Language service library, `lsp.zena` / `lsp.wasm`, and the JS API around it (`@zena-lang/language-service`). Published.

@@ -2,7 +2,7 @@
 
 `packages/registry` is the Zena project's App View, the package manager's
 service ([docs/design/package-manager.md](../../docs/design/package-manager.md)).
-It keeps its accounts on [`packages/pds`](../pds) (padstone) and serves
+It keeps its accounts on [`packages/watproto/pds`](../watproto/pds) (padstone) and serves
 the web assets built by [`packages/pds-web`](../pds-web).
 
 ## Layout

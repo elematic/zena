@@ -184,7 +184,7 @@ Three things happen when the two meet:
 Filesystems assume fast, mostly synchronous metadata queries (`stat`, `readdir`), whereas AT Protocol spans remote PDSes across the internet. Making the VFS feel responsive requires four mechanisms:
 
 - **CAR-level prefetching and MST caching.** Fetching a repository's MST blocks (or syncing via an edge cache like Slingshot) once per account makes subsequent `ls`, `stat`, and `cat` calls inside `/at/<did>/` hit memory or IndexedDB with zero network round trips.
-- **Lazy blob range reads.** Blobs under `.blobs/<cid>` are fetched only when opened and read, using HTTP `Range` requests (`com.atproto.sync.getBlob` with `Range`, already implemented in `packages/pds`) and cached locally by CID forever since CIDs are immutable.
+- **Lazy blob range reads.** Blobs under `.blobs/<cid>` are fetched only when opened and read, using HTTP `Range` requests (`com.atproto.sync.getBlob` with `Range`, already implemented in `packages/watproto/pds`) and cached locally by CID forever since CIDs are immutable.
 - **Explicit freshness boundaries.** By default, an account's cached commit head refreshes on a short TTL or when the user writes `refresh` to `/at/<did>/.meta/head` (or subscribes via a relay cursor). Reading `.cbor` or `.cid` always verifies hashes against the signed commit root so a misbehaving cache cannot forge records.
 - **Write isolation.** All mounts under `/at/` and `/pds/` are read-only unless explicitly authenticated for a specific user DID and collection scope via OAuth. Writing an invalid record or touching a collection outside the granted OAuth scope returns `EACCES` or `EINVAL`, with the detailed XRPC error message readable from `.commit`.
 

@@ -20,7 +20,7 @@ This document designs five Wasm-extensible infrastructure components where a reu
 
 ## Customizable PDS
 
-The PDS extension architecture is designed in [pds-extensions.md](../pds-extensions.md) and builds on `packages/pds` ([pds.md](../pds.md)). The core PDS owns repository commits, MST maintenance, blobs, `com.atproto.sync`/`com.atproto.repo` endpoints, `did:plc` genesis and rotation, DNS handle records, managed accounts, and service-auth verification. Extensions load at two privilege tiers:
+The PDS extension architecture is designed in [pds-extensions.md](../pds-extensions.md) and builds on `packages/watproto/pds` ([pds.md](../pds.md)). The core PDS owns repository commits, MST maintenance, blobs, `com.atproto.sync`/`com.atproto.repo` endpoints, `did:plc` genesis and rotation, DNS handle records, managed accounts, and service-auth verification. Extensions load at two privilege tiers:
 
 - **Host extensions** installed by the server operator see all accounts and may request managed account creation (for example, the Zena package registry App View).
 - **Account extensions** installed by a single account or organization see only that account's writes, requests, and isolated storage quota.
