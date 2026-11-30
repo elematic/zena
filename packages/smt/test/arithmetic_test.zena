@@ -1,0 +1,226 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {fixed} from 'zena:core';
+import {Solver} from 'zena-lang:sat';
+import {Answer, BitBlaster, Evaluation, SmtSolver, Sort, Term, Terms} from 'zena-lang:smt';
+
+/** Whether `formula` is true for every value of its variables. */
+function isValid(terms: Terms, formula: Term) {
+  let solver = new SmtSolver(terms);
+  return solver.check(fixed([terms.not(formula)])) == Answer.Unsatisfiable;
+}
+
+/** The value of a term without variables. */
+function constantValue(terms: Terms, term: Term) {
+  return new Evaluation(terms).value(term);
+}
+
+export let tests = suite('zena-lang:smt/arithmetic', () => {
+  test('division and remainder of constants follow SMT-LIB', () => {
+    let terms = new Terms();
+    let seven = terms.bitVectorConstant(7, 8);
+    let two = terms.bitVectorConstant(2, 8);
+    let zero = terms.bitVectorConstant(0, 8);
+    let minusSeven = terms.bitVectorConstant(-7, 8);
+    let minusTwo = terms.bitVectorConstant(-2, 8);
+    let lowest = terms.bitVectorConstant(-128, 8);
+    let minusOne = terms.bitVectorConstant(-1, 8);
+
+    equal(constantValue(terms, terms.unsignedDivide(seven, two)), 3 as i64);
+    equal(constantValue(terms, terms.unsignedRemainder(seven, two)), 1 as i64);
+    // 249 / 2, since -7 is 249 unsigned.
+    equal(constantValue(terms, terms.unsignedDivide(minusSeven, two)), 124 as i64);
+    equal(constantValue(terms, terms.unsignedDivide(seven, zero)), 255 as i64);
+    equal(constantValue(terms, terms.unsignedRemainder(seven, zero)), 7 as i64);
+
+    // Signed division rounds toward zero: -3, as 253.
+    equal(constantValue(terms, terms.signedDivide(minusSeven, two)), 253 as i64);
+    equal(constantValue(terms, terms.signedDivide(seven, minusTwo)), 253 as i64);
+    equal(constantValue(terms, terms.signedDivide(minusSeven, minusTwo)), 3 as i64);
+    // The remainder has the dividend's sign: -1, as 255.
+    equal(constantValue(terms, terms.signedRemainder(minusSeven, two)), 255 as i64);
+    equal(constantValue(terms, terms.signedRemainder(seven, minusTwo)), 1 as i64);
+    equal(constantValue(terms, terms.signedRemainder(minusSeven, minusTwo)), 255 as i64);
+
+    equal(constantValue(terms, terms.signedDivide(seven, zero)), 255 as i64);
+    equal(constantValue(terms, terms.signedDivide(minusSeven, zero)), 1 as i64);
+    equal(constantValue(terms, terms.signedRemainder(minusSeven, zero)), 249 as i64);
+    equal(constantValue(terms, terms.signedDivide(lowest, minusOne)), 128 as i64);
+    equal(constantValue(terms, terms.signedRemainder(lowest, minusOne)), 0 as i64);
+  });
+
+  test('shifts of constants', () => {
+    let terms = new Terms();
+    let value = terms.bitVectorConstant(178, 8);
+    let three = terms.bitVectorConstant(3, 8);
+    let eight = terms.bitVectorConstant(8, 8);
+    let huge = terms.bitVectorConstant(200, 8);
+    // 178 is 1011_0010.
+    equal(constantValue(terms, terms.shiftLeft(value, three)), 144 as i64);
+    equal(constantValue(terms, terms.logicalShiftRight(value, three)), 22 as i64);
+    equal(constantValue(terms, terms.arithmeticShiftRight(value, three)), 246 as i64);
+    equal(constantValue(terms, terms.shiftLeft(value, eight)), 0 as i64);
+    equal(constantValue(terms, terms.logicalShiftRight(value, huge)), 0 as i64);
+    equal(constantValue(terms, terms.arithmeticShiftRight(value, huge)), 255 as i64);
+    equal(constantValue(terms, terms.arithmeticShiftRight(three, huge)), 0 as i64);
+  });
+
+  test('64-bit division and shifts use every bit', () => {
+    let terms = new Terms();
+    let all = terms.bitVectorConstant(-1, 64);
+    let two = terms.bitVectorConstant(2, 64);
+    let lowest = terms.shiftLeft(terms.bitVectorConstant(1, 64), terms.bitVectorConstant(63, 64));
+    equal(constantValue(terms, terms.unsignedDivide(all, two)), 9223372036854775807 as i64);
+    equal(constantValue(terms, terms.signedDivide(all, two)), 0 as i64);
+    equal(constantValue(terms, terms.signedDivide(lowest, all)), constantValue(terms, lowest));
+    equal(constantValue(terms, terms.logicalShiftRight(all, all)), 0 as i64);
+    equal(constantValue(terms, terms.arithmeticShiftRight(lowest, all)), -1 as i64);
+  });
+
+  test('constant arithmetic needs no gates', () => {
+    let terms = new Terms();
+    let blaster = new BitBlaster(terms, new Solver());
+    let a = terms.bitVectorConstant(201, 8);
+    let b = terms.bitVectorConstant(7, 8);
+    blaster.bitOf(terms.multiply(a, b), 0);
+    blaster.bitOf(terms.unsignedDivide(a, b), 0);
+    blaster.bitOf(terms.signedRemainder(a, b), 0);
+    blaster.bitOf(terms.arithmeticShiftRight(a, b), 0);
+    equal(blaster.gateCount, 0);
+  });
+
+  test('multiplication', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(8));
+    let y = terms.variable('y', Sort.bitVector(8));
+    let zero = terms.bitVectorConstant(0, 8);
+    let one = terms.bitVectorConstant(1, 8);
+    let two = terms.bitVectorConstant(2, 8);
+    isTrue(isValid(terms, terms.equal(terms.multiply(x, one), x)));
+    isTrue(isValid(terms, terms.equal(terms.multiply(x, zero), zero)));
+    isTrue(isValid(terms, terms.equal(terms.multiply(x, two), terms.add(x, x))));
+    // Two multipliers that have to agree. The search for a difference
+    // grows fast with the width (bench/queries.zena), so these are narrow.
+    let a = terms.variable('a', Sort.bitVector(6));
+    let b = terms.variable('b', Sort.bitVector(6));
+    isTrue(isValid(
+      terms,
+      terms.equal(
+        terms.multiply(terms.add(a, terms.bitVectorConstant(1, 6)), b),
+        terms.add(terms.multiply(a, b), b)
+      )
+    ));
+    isTrue(isValid(
+      terms, terms.equal(terms.multiply(terms.negate(a), b), terms.negate(terms.multiply(a, b)))
+    ));
+    // 16 * 16 wraps to 0.
+    isFalse(isValid(
+      terms, terms.implies(terms.distinct(x, zero), terms.distinct(terms.multiply(x, x), zero))
+    ));
+  });
+
+  test('a dividend is the quotient times the divisor plus the remainder', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(8));
+    let y = terms.variable('y', Sort.bitVector(8));
+    let zero = terms.bitVectorConstant(0, 8);
+    let quotient = terms.unsignedDivide(x, y);
+    let remainder = terms.unsignedRemainder(x, y);
+    isTrue(isValid(terms, terms.equal(terms.add(terms.multiply(quotient, y), remainder), x)));
+    isTrue(isValid(
+      terms, terms.implies(terms.distinct(y, zero), terms.unsignedLess(remainder, y))
+    ));
+    isTrue(isValid(terms, terms.unsignedLessOrEqual(remainder, x)));
+    isTrue(isValid(
+      terms,
+      terms.implies(terms.equal(y, zero), terms.equal(quotient, terms.bitVectorConstant(255, 8)))
+    ));
+
+    let a = terms.variable('a', Sort.bitVector(6));
+    let b = terms.variable('b', Sort.bitVector(6));
+    let none = terms.bitVectorConstant(0, 6);
+    let signedQuotient = terms.signedDivide(a, b);
+    let signedRemainder = terms.signedRemainder(a, b);
+    isTrue(isValid(
+      terms, terms.equal(terms.add(terms.multiply(signedQuotient, b), signedRemainder), a)
+    ));
+    // A remainder that is not zero has the dividend's sign.
+    isTrue(isValid(
+      terms,
+      terms.implies(
+        terms.distinct(signedRemainder, none),
+        terms.equal(terms.signedLess(signedRemainder, none), terms.signedLess(a, none))
+      )
+    ));
+  });
+
+  test('shifts', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(8));
+    let amount = terms.variable('amount', Sort.bitVector(8));
+    let zero = terms.bitVectorConstant(0, 8);
+    let one = terms.bitVectorConstant(1, 8);
+    let three = terms.bitVectorConstant(3, 8);
+    let four = terms.bitVectorConstant(4, 8);
+    let seven = terms.bitVectorConstant(7, 8);
+    isTrue(isValid(terms, terms.equal(terms.shiftLeft(x, one), terms.add(x, x))));
+    isTrue(isValid(
+      terms, terms.equal(terms.shiftLeft(x, three), terms.multiply(x, terms.bitVectorConstant(8, 8)))
+    ));
+    isTrue(isValid(
+      terms,
+      terms.equal(
+        terms.logicalShiftRight(x, one), terms.unsignedDivide(x, terms.bitVectorConstant(2, 8))
+      )
+    ));
+    isTrue(isValid(
+      terms,
+      terms.equal(terms.logicalShiftRight(x, four), terms.zeroExtend(terms.extract(x, 7, 4), 8))
+    ));
+    isTrue(isValid(
+      terms,
+      terms.equal(terms.arithmeticShiftRight(x, four), terms.signExtend(terms.extract(x, 7, 4), 8))
+    ));
+    // Past the width, nothing of x is left.
+    isTrue(isValid(
+      terms,
+      terms.implies(
+        terms.unsignedGreater(amount, seven), terms.equal(terms.shiftLeft(x, amount), zero)
+      )
+    ));
+    isTrue(isValid(
+      terms,
+      terms.implies(
+        terms.unsignedGreater(amount, seven),
+        terms.equal(
+          terms.arithmeticShiftRight(x, amount),
+          terms.ifThenElse(terms.signedLess(x, zero), terms.bitVectorConstant(255, 8), zero)
+        )
+      )
+    ));
+    // A shift right never makes an unsigned number larger.
+    isTrue(isValid(terms, terms.unsignedLessOrEqual(terms.logicalShiftRight(x, amount), x)));
+    isFalse(isValid(terms, terms.unsignedLessOrEqual(terms.arithmeticShiftRight(x, amount), x)));
+  });
+
+  test('the midpoint of two 32-bit numbers lies between them', () => {
+    // lo + (hi - lo) / 2, for 0 <= lo <= hi: the form that cannot wrap.
+    let terms = new Terms();
+    let lo = terms.variable('lo', Sort.bitVector(32));
+    let hi = terms.variable('hi', Sort.bitVector(32));
+    let zero = terms.bitVectorConstant(0, 32);
+    let two = terms.bitVectorConstant(2, 32);
+    let middle = terms.add(lo, terms.signedDivide(terms.subtract(hi, lo), two));
+    let solver = new SmtSolver(terms);
+    solver.assert(terms.signedLessOrEqual(zero, lo));
+    solver.assert(terms.signedLessOrEqual(lo, hi));
+    let claim = terms.and(terms.signedLessOrEqual(lo, middle), terms.signedLessOrEqual(middle, hi));
+    isTrue(solver.check(fixed([terms.not(claim)])) == Answer.Unsatisfiable);
+
+    // (lo + hi) / 2 does wrap, and the solver finds where.
+    let naive = terms.signedDivide(terms.add(lo, hi), two);
+    let naiveClaim = terms.signedLessOrEqual(lo, naive);
+    isTrue(solver.check(fixed([terms.not(naiveClaim)])) == Answer.Satisfiable);
+    isTrue(solver.value(terms.add(lo, hi)) > 2147483647);
+  });
+});

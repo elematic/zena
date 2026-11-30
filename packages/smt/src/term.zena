@@ -66,6 +66,22 @@ export enum TermKind {
   Add,
   /** `bvsub` */
   Subtract,
+  /** `bvmul` */
+  Multiply,
+  /** `bvudiv`. Dividing by zero gives all ones. */
+  UnsignedDivide,
+  /** `bvurem`. The remainder of dividing by zero is the dividend. */
+  UnsignedRemainder,
+  /** `bvsdiv`, which rounds toward zero. */
+  SignedDivide,
+  /** `bvsrem`, whose sign is the dividend's. */
+  SignedRemainder,
+  /** `bvshl`. Shifting by the width or more gives zero. */
+  ShiftLeft,
+  /** `bvlshr`. Shifting by the width or more gives zero. */
+  LogicalShiftRight,
+  /** `bvashr`. Shifting by the width or more gives all copies of the highest bit. */
+  ArithmeticShiftRight,
   /** `concat`: the first argument is the high bits. */
   Concat,
   /** `extract` */
@@ -305,6 +321,63 @@ export final class Terms {
   /** `a` minus `b`, wrapping. */
   subtract(a: Term, b: Term): Term requires (this.#sameWidth(a, b)) {
     return this.#intern(TermKind.Subtract, this.sort(a), a as i32, b as i32, NONE, 0);
+  }
+
+  /** The low bits of the product. */
+  multiply(a: Term, b: Term): Term requires (this.#sameWidth(a, b)) {
+    return this.#commutative(TermKind.Multiply, this.sort(a), a, b);
+  }
+
+  /**
+   * The quotient of two unsigned numbers. Dividing by zero gives all
+   * ones, as in SMT-LIB.
+   */
+  unsignedDivide(a: Term, b: Term): Term requires (this.#sameWidth(a, b)) {
+    return this.#intern(TermKind.UnsignedDivide, this.sort(a), a as i32, b as i32, NONE, 0);
+  }
+
+  /** The remainder of two unsigned numbers. Dividing by zero leaves `a`. */
+  unsignedRemainder(a: Term, b: Term): Term requires (this.#sameWidth(a, b)) {
+    return this.#intern(TermKind.UnsignedRemainder, this.sort(a), a as i32, b as i32, NONE, 0);
+  }
+
+  /**
+   * The quotient of two signed numbers, rounded toward zero. Dividing by
+   * zero gives 1 for a negative `a` and all ones for any other, and the
+   * most negative number divided by -1 is itself, as in SMT-LIB.
+   */
+  signedDivide(a: Term, b: Term): Term requires (this.#sameWidth(a, b)) {
+    return this.#intern(TermKind.SignedDivide, this.sort(a), a as i32, b as i32, NONE, 0);
+  }
+
+  /**
+   * The remainder of two signed numbers, with the sign of `a`. Dividing
+   * by zero leaves `a`.
+   */
+  signedRemainder(a: Term, b: Term): Term requires (this.#sameWidth(a, b)) {
+    return this.#intern(TermKind.SignedRemainder, this.sort(a), a as i32, b as i32, NONE, 0);
+  }
+
+  /**
+   * `a` with its bits moved up by `amount`, an unsigned number of `a`'s
+   * width. An amount of the width or more gives zero.
+   */
+  shiftLeft(a: Term, amount: Term): Term requires (this.#sameWidth(a, amount)) {
+    return this.#intern(TermKind.ShiftLeft, this.sort(a), a as i32, amount as i32, NONE, 0);
+  }
+
+  /** `a` with its bits moved down by `amount`, and zeros moved in. */
+  logicalShiftRight(a: Term, amount: Term): Term requires (this.#sameWidth(a, amount)) {
+    return this.#intern(
+      TermKind.LogicalShiftRight, this.sort(a), a as i32, amount as i32, NONE, 0
+    );
+  }
+
+  /** `a` with its bits moved down by `amount`, and copies of its highest bit moved in. */
+  arithmeticShiftRight(a: Term, amount: Term): Term requires (this.#sameWidth(a, amount)) {
+    return this.#intern(
+      TermKind.ArithmeticShiftRight, this.sort(a), a as i32, amount as i32, NONE, 0
+    );
   }
 
   /** The bits of `high` followed by the bits of `low`. */

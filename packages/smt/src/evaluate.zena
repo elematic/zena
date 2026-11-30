@@ -12,6 +12,7 @@
  * ```
  */
 
+import {div} from 'zena:math';
 import {maskOf} from './sort.zena';
 import {Term, TermKind, Terms} from './term.zena';
 
@@ -120,6 +121,14 @@ export final class Evaluation {
       case TermKind.Negate: (0 - a) & maskOf(bits)
       case TermKind.Add: (a + b) & maskOf(bits)
       case TermKind.Subtract: (a - b) & maskOf(bits)
+      case TermKind.Multiply: (a * b) & maskOf(bits)
+      case TermKind.UnsignedDivide: unsignedQuotient(a, b, bits)
+      case TermKind.UnsignedRemainder: unsignedRemainder(a, b)
+      case TermKind.SignedDivide: signedQuotient(signed(a, bits), signed(b, bits)) & maskOf(bits)
+      case TermKind.SignedRemainder: signedRemainder(signed(a, bits), signed(b, bits)) & maskOf(bits)
+      case TermKind.ShiftLeft: if (shiftsEverythingOut(b, bits)) 0 else (a << b) & maskOf(bits)
+      case TermKind.LogicalShiftRight: if (shiftsEverythingOut(b, bits)) 0 else a >>> b
+      case TermKind.ArithmeticShiftRight: shiftedRightSigned(signed(a, bits), b, bits) & maskOf(bits)
       case TermKind.Concat: (a << (terms.width(terms.second(term)) as i64)) | b
       case TermKind.Extract: (a >>> (terms.extractLow(term) as i64)) & maskOf(bits)
       case TermKind.ZeroExtend: a
@@ -136,6 +145,63 @@ export final class Evaluation {
 
 function truth(holds: boolean): i64 {
   return if (holds) 1 else 0;
+}
+
+/** `a` divided by `b`, both unsigned, and all ones of `bits` bits when `b` is zero. */
+function unsignedQuotient(a: i64, b: i64, bits: i32): i64 {
+  if (b == 0) {
+    return maskOf(bits);
+  }
+  return div(a as u64, b as u64) as i64;
+}
+
+function unsignedRemainder(a: i64, b: i64): i64 {
+  if (b == 0) {
+    return a;
+  }
+  return ((a as u64) % (b as u64)) as i64;
+}
+
+/**
+ * Whether a shift by `amount`, read as unsigned, is by `bits` or more. An
+ * amount of 64 bits with its highest bit set is negative as an `i64`.
+ */
+function shiftsEverythingOut(amount: i64, bits: i32): boolean {
+  return amount < 0 || amount >= bits;
+}
+
+/** `value` shifted right with copies of its sign moved in. */
+function shiftedRightSigned(value: i64, amount: i64, bits: i32): i64 {
+  if (shiftsEverythingOut(amount, bits)) {
+    return if (value < 0) -1 else 0;
+  }
+  return value >> amount;
+}
+
+/**
+ * `a` divided by `b`, rounded toward zero, with SMT-LIB's answers where
+ * a machine division has none: by zero, and the most negative number by
+ * -1, which this gets by negating.
+ */
+function signedQuotient(a: i64, b: i64): i64 {
+  if (b == 0) {
+    return if (a < 0) 1 else -1;
+  }
+  if (b == -1) {
+    return 0 - a;
+  }
+  return div(a, b);
+}
+
+/** What is left of `a` after `signedQuotient`: `a` when `b` is zero. */
+function signedRemainder(a: i64, b: i64): i64 {
+  if (b == 0) {
+    return a;
+  }
+  if (b == -1) {
+    return 0;
+  }
+  return a % b;
 }
 
 /** A value of `width` bits read as two's complement. */

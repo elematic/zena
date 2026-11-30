@@ -33,13 +33,20 @@ gives the same `Term`.
 | Constants, variables | `booleanConstant`, `bitVectorConstant`, `variable`                                                    |
 | Booleans             | `not`, `and`, `or`, `xor`, `implies`, `equal`, `distinct`, `ifThenElse`                               |
 | Bitwise              | `bitNot`, `bitAnd`, `bitOr`, `bitXor`                                                                 |
-| Arithmetic, wrapping | `negate`, `add`, `subtract`                                                                           |
+| Arithmetic, wrapping | `negate`, `add`, `subtract`, `multiply`                                                               |
+| Division             | `unsignedDivide`, `unsignedRemainder`, `signedDivide`, `signedRemainder`                              |
+| Shifts               | `shiftLeft`, `logicalShiftRight`, `arithmeticShiftRight`                                              |
 | Comparisons          | `unsignedLess`, `unsignedLessOrEqual`, `signedLess`, `signedLessOrEqual`, and the four with `Greater` |
 | Slicing and widening | `concat`, `extract`, `zeroExtend`, `signExtend`                                                       |
 
 The operations have the meaning SMT-LIB gives its bit-vector functions
-(`bvadd`, `bvult`, …). Multiplication, division and shifts are not built
-yet.
+(`bvadd`, `bvult`, …). Three of those meanings differ from a machine's:
+
+- Dividing by zero is defined. The unsigned quotient is all ones and the
+  remainder is the dividend; the signed ones follow from those.
+- The most negative number divided by -1 is itself.
+- A shift by the width or more shifts everything out. A machine takes
+  the amount modulo the width, so mask the amount first to model one.
 
 ## The solver
 
@@ -68,6 +75,31 @@ does not hold up:
   and every term has to get the value its clauses gave it.
 - An "unsatisfiable" answer comes with the SAT solver's proof, which
   `ProofChecker` of `zena-lang:sat` replays.
+
+## What is fast and what is not
+
+`bench/queries.zena` proves a few claims and prints what each cost.
+Unchecked, at `-O2` on wasmtime:
+
+| Claim                                                    | Width | Conflicts | Time     |
+| -------------------------------------------------------- | ----- | --------- | -------- |
+| `x >> amount <= x`                                       | 64    | 249       | 4 ms     |
+| `x + y == (x ^ y) + 2 * (x & y)`                         | 64    | 2,110     | 12 ms    |
+| `0 <= lo <= hi` implies `lo <= lo + (hi - lo) / 2 <= hi` | 32    | 1,703     | 12 ms    |
+| the same                                                 | 64    | 4,842     | 40 ms    |
+| `(x / y) * y + x % y == x`, unsigned                     | 8     | 6,077     | 83 ms    |
+| the same, signed                                         | 8     | 25,891    | 424 ms   |
+| `(x + 1) * y == x * y + y`                               | 6     | 5,321     | 45 ms    |
+| the same                                                 | 8     | 226,573   | 3,158 ms |
+
+Additions, comparisons, shifts and division by a constant are cheap at
+any width. A claim that two multiplications, or a multiplication and a
+division, agree is a search whose size multiplies with each added bit:
+the last row is seventy times the row above it for two more bits. Such
+claims need rewriting before the search, which is not built yet, or a
+conflict budget and another way to prove them.
+
+Checking the answers roughly doubles the time.
 
 ## How it works
 

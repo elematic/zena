@@ -24,6 +24,10 @@ the compiler.
 - `src/main.zena`: the main library, which re-exports the others.
 - `test/random-terms.zena`: random terms from a fixed seed, shared by
   tests.
+- `bench/queries.zena`: a program that proves a few claims and prints
+  the time and conflicts of each. The README's table of costs comes
+  from it; run it again after a change to a circuit or to the SAT
+  solver's policies. It is not part of the published package.
 
 ## Rules that keep it correct
 

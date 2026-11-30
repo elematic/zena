@@ -17,9 +17,9 @@ let WIDTHS = [1, 2, 3, 5, 8, 13, 32, 64];
  * The solver is a checked one, so each answer is also confirmed by the
  * solver itself.
  */
-function compare(random: Random, width: i32, depth: i32) {
+function compare(random: Random, width: i32, depth: i32, usesArithmetic: boolean) {
   let terms = new Terms();
-  let generator = new TermGenerator(terms, width, random);
+  let generator = new TermGenerator(terms, width, random, usesArithmetic);
   let vector = generator.vector(depth);
   let flag = generator.flag(depth);
 
@@ -69,7 +69,18 @@ export let tests = suite('zena-lang:smt/random', () => {
   test('the solver agrees with evaluation on random terms', () => {
     let random = new Random(20261130);
     for (var trial = 0; trial < 400; trial += 1) {
-      compare(random, WIDTHS[trial % WIDTHS.length], 1 + (trial % 5));
+      compare(random, WIDTHS[trial % WIDTHS.length], 1 + (trial % 5), false);
+    }
+  });
+
+  test('and on terms with multiplication, division and shifts', () => {
+    // These circuits grow with the square of the width, so the wide
+    // terms are kept shallow.
+    let random = new Random(1130);
+    for (var trial = 0; trial < 300; trial += 1) {
+      let width = WIDTHS[trial % WIDTHS.length];
+      let depth = if (width > 13) 1 + (trial % 2) else 1 + (trial % 4);
+      compare(random, width, depth, true);
     }
   });
 
