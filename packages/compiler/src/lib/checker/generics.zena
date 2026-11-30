@@ -321,6 +321,37 @@ export function anyTypeParamConstrained(typeParams: Array<TypeParameterType>): b
   return false;
 }
 
+/** True if any of these type parameters declares a default type. */
+export function anyTypeParamHasDefault(typeParams: Array<TypeParameterType>): boolean {
+  for (let p in typeParams) {
+    if (p.defaultType != null) { return true; }
+  }
+  return false;
+}
+
+/**
+ * Build the type-argument array for an inferred generic call or `new`,
+ * resolving defaults in declaration order so a default can refer to
+ * earlier inferred or defaulted type arguments.
+ */
+export function resolveInferredTypeArguments(
+  typeParams: Array<TypeParameterType>,
+  inferred: HashMap<TypeParameterType, Type>
+): GrowableArray<Type> {
+  let typeArgs = new Array<Type>(typeParams.length);
+  for (let typeParam in typeParams) {
+    let {defaultType} = typeParam;
+    typeArgs.push(if (let (true, inferredType) = inferred.get(typeParam)) {
+      inferredType;
+    } else if (defaultType != null) {
+      substituteTypeParams(typeParams, typeArgs, defaultType);
+    } else {
+      new ErrorType() as Type;
+    });
+  }
+  return typeArgs;
+}
+
 /**
  * Checks the argument of a row parameter `R extends record`: a record
  * type, or another row parameter, with none of the fields written beside
@@ -965,8 +996,8 @@ export function instantiateGenericClass(
     ct.constructorType
   };
   // Without a constructor there are no arguments to infer from; only
-  // the context can still name the type arguments.
-  if (ctor == null && expectedType == null) { return ct; }
+  // the context or parameter defaults can still name the type arguments.
+  if (ctor == null && expectedType == null && !anyTypeParamHasDefault(typeParams)) { return ct; }
 
   // Build a map from type param names to inferred types. The `new`
   // checking re-checks every argument against the instantiated
@@ -988,18 +1019,11 @@ export function instantiateGenericClass(
     inferTypeArgsFromContext(selfTypeOfClass(ct), subtractNullFromType(expectedType), inferred);
   }
 
-  // Build typeArguments array from inferred map.
-  let typeArgs = new Array<Type>();
-  for (let param in typeParams) {
-    if (let (true, t) = inferred.get(param)) {
-      typeArgs.push(t);
-    } else {
-      // No inference possible; use unknown.
-      typeArgs.push(new ErrorType());
-    }
-  }
+  // Build typeArguments array from inferred map, applying defaults for
+  // parameters left unset by arguments and context.
+  let typeArgs = resolveInferredTypeArguments(typeParams, inferred);
 
-  // Apply missing default types and check constraints before instantiating.
+  // Check constraints before instantiating.
   applyAndCheckTypeArguments(ctx, typeParams, typeArgs, loc);
   rejectSecondClassTypeArguments(ctx, typeParams, typeArgs, loc);
 
@@ -1593,14 +1617,7 @@ export function instantiateGenericInterface(
     inferTypeArgsFromContext(selfTypeOfInterface(it) as Type, subtractNullFromType(expectedType), inferred);
   }
 
-  let typeArgs = new Array<Type>();
-  for (let param in typeParams) {
-    if (let (true, t) = inferred.get(param)) {
-      typeArgs.push(t);
-    } else {
-      typeArgs.push(new ErrorType());
-    }
-  }
+  let typeArgs = resolveInferredTypeArguments(typeParams, inferred);
   applyAndCheckTypeArguments(ctx, typeParams, typeArgs, loc);
   rejectSecondClassTypeArguments(ctx, typeParams, typeArgs, loc);
   return instantiateInterfaceType(it, typeArgs);
