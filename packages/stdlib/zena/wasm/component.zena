@@ -21,7 +21,8 @@
  */
 
 import { Future } from 'zena:async';
-import { Option, Own, none, some } from 'zena:core';
+import { Disposable, Option, Own, Unmanaged, adopt, disown, none, some } from 'zena:core';
+import { Filesystem } from 'zena:fs';
 import { Stream } from 'zena:stream';
 import { Duration } from 'zena:time';
 import { DirMapping as HostDirMapping } from 'zena:wasm/types';
@@ -34,6 +35,9 @@ import {
   SessionResult as HostSessionResult, SpawnOptions as HostSpawnOptions,
   TerminalSize as HostTerminalSize,
 } from 'zena:wasm/run-interactive';
+import { MountedFilesystem, VfsHandle, VfsMount } from './vfs.zena';
+
+export { MountedFilesystem, VfsHandle, VfsMount } from './vfs.zena';
 
 /** How a run ended. */
 export enum RunOutcome {
@@ -171,9 +175,47 @@ export type RunOptions = {
    * absent or not positive.
    */
   timeout?: Duration,
+  /**
+   * Expose this `Filesystem` (for example a `VirtualFilesystem`) to the child
+   * as WASI 0.3 preopened directories. Closed automatically when the run ends.
+   */
+  fs?: Filesystem,
+  /**
+   * Mount layout used when `fs` is provided. Defaults to `.` at `fs.cwd` and
+   * `/` at `/` for a `VirtualFilesystem`, or `.` at `.` otherwise.
+   */
+  fsMounts?: Array<VfsMount>,
+  /**
+   * Reuse an existing `MountedFilesystem` across multiple runs instead of
+   * mounting a temporary one via `fs`.
+   */
+  mountedFs?: VfsHandle,
 };
 
-function configure(options: RunOptions) {
+function resolveVfsOption(
+  fs: Filesystem | null,
+  fsMounts: Array<VfsMount> | null,
+  mountedFs: VfsHandle | null,
+): (Option<u32>, Unmanaged<MountedFilesystem> | null) {
+  if (mountedFs != null) {
+    return (some(mountedFs.id), null);
+  }
+  if (fs != null) {
+    let mounted = new MountedFilesystem(fs, fsMounts);
+    let id = mounted.handle.id;
+    return (some(id), mounted.keepOpen());
+  }
+  return (none, null);
+}
+
+function closeOwnedVfs(owned: Unmanaged<MountedFilesystem> | null) {
+  if (owned != null) {
+    let mounted = adopt(owned);
+    mounted.close();
+  }
+}
+
+function configure(options: RunOptions): (HostRunOptions, Unmanaged<MountedFilesystem> | null) {
   let argList = new Array<String>();
   if (let {args} = options) {
     for (let arg in args) {
@@ -202,8 +244,12 @@ function configure(options: RunOptions) {
       timeoutNanos = timeout as i64;
     }
   }
-  return new HostRunOptions(argList, envList, inheritEnv, dirList, invoke,
-      inheritStdio, grant, grantExtensions, debug, timeoutNanos);
+  let optFs: Filesystem | null = if (let {fs} = options) fs else null;
+  let optMounts: Array<VfsMount> | null = if (let {fsMounts} = options) fsMounts else null;
+  let optMounted: VfsHandle | null = if (let {mountedFs} = options) mountedFs else null;
+  let (vfsId, ownedVfs) = resolveVfsOption(optFs, optMounts, optMounted);
+  return (new HostRunOptions(argList, envList, inheritEnv, dirList, invoke,
+      inheritStdio, grant, grantExtensions, debug, timeoutNanos, vfsId), ownedVfs);
 }
 
 /**
@@ -212,9 +258,19 @@ function configure(options: RunOptions) {
  */
 export resource class Run {
   #run: Own<HostRun>;
+  var #ownedVfs: Unmanaged<MountedFilesystem> | null;
   var #result: RunResult | null = null;
 
-  new(run: Own<HostRun>) : #run = run;
+  new(run: Own<HostRun>, ownedVfs: Unmanaged<MountedFilesystem> | null = null)
+    : #run = run, #ownedVfs = ownedVfs;
+
+  #closeVfs(): void {
+    let owned = this.#ownedVfs;
+    if (owned != null) {
+      this.#ownedVfs = null;
+      closeOwnedVfs(owned);
+    }
+  }
 
   /** Wait for the run to end without blocking this program's other tasks. Waiting again returns the same result. */
   async wait(): Future<RunResult> {
@@ -222,20 +278,30 @@ export resource class Run {
     if (cached != null) {
       return cached;
     }
-    let result = resultOf(await this.#run.wait());
-    this.#result = result;
-    return result;
+    try {
+      let result = resultOf(await this.#run.wait());
+      this.#result = result;
+      return result;
+    } finally {
+      this.#closeVfs();
+    }
+  }
+
+  [Disposable.dispose](this: Own<this>): void {
+    this.#closeVfs();
   }
 }
 
 /** Start a component from a file path and return at once. */
 export function startModule(path: String, options: RunOptions = {}): Own<Run> {
-  return new Run(HostRun.fromPath(path, configure(options)));
+  let (hostOpts, ownedVfs) = configure(options);
+  return new Run(HostRun.fromPath(path, hostOpts), ownedVfs);
 }
 
 /** Start a component from in-memory Wasm bytes and return at once. */
 export function startModuleBytes(bytes: FixedArray<u8>, options: RunOptions = {}): Own<Run> {
-  return new Run(HostRun.fromBytes(bytes, configure(options)));
+  let (hostOpts, ownedVfs) = configure(options);
+  return new Run(HostRun.fromBytes(bytes, hostOpts), ownedVfs);
 }
 
 /** Run a component from a file path to its end. */
@@ -340,9 +406,19 @@ export type SpawnOptions = {
    * none.
    */
   terminal?: TerminalSize,
+  /**
+   * Expose this `Filesystem` (for example a `VirtualFilesystem`) to the child
+   * as WASI 0.3 preopened directories. Closed automatically when the session
+   * ends or is disposed.
+   */
+  fs?: Filesystem,
+  /** Mount layout used when `fs` is provided. */
+  fsMounts?: Array<VfsMount>,
+  /** Reuse an existing `MountedFilesystem` across multiple sessions. */
+  mountedFs?: VfsHandle,
 };
 
-function configureSpawn(options: SpawnOptions) {
+function configureSpawn(options: SpawnOptions): (HostSpawnOptions, Unmanaged<MountedFilesystem> | null) {
   let argList = new Array<String>();
   if (let {args} = options) {
     for (let arg in args) {
@@ -375,7 +451,11 @@ function configureSpawn(options: SpawnOptions) {
   if (let {terminal} = options) {
     term = some(new HostTerminalSize(terminal.columns as u16, terminal.rows as u16));
   }
-  return new HostSpawnOptions(
+  let optFs: Filesystem | null = if (let {fs} = options) fs else null;
+  let optMounts: Array<VfsMount> | null = if (let {fsMounts} = options) fsMounts else null;
+  let optMounted: VfsHandle | null = if (let {mountedFs} = options) mountedFs else null;
+  let (vfsId, ownedVfs) = resolveVfsOption(optFs, optMounts, optMounted);
+  return (new HostSpawnOptions(
     argList,
     envList,
     inheritEnv,
@@ -386,7 +466,8 @@ function configureSpawn(options: SpawnOptions) {
     debug,
     timeoutNanos,
     term,
-  );
+    vfsId,
+  ), ownedVfs);
 }
 
 /**
@@ -395,9 +476,19 @@ function configureSpawn(options: SpawnOptions) {
  */
 export resource class Session {
   #session: Own<HostSession>;
+  var #ownedVfs: Unmanaged<MountedFilesystem> | null;
   var #result: SessionResult | null = null;
 
-  new(session: Own<HostSession>) : #session = session;
+  new(session: Own<HostSession>, ownedVfs: Unmanaged<MountedFilesystem> | null = null)
+    : #session = session, #ownedVfs = ownedVfs;
+
+  #closeVfs(): void {
+    let owned = this.#ownedVfs;
+    if (owned != null) {
+      this.#ownedVfs = null;
+      closeOwnedVfs(owned);
+    }
+  }
 
   /** The child's stdout as a byte stream. Takes the stream on the first call. */
   stdout(): Stream<u8> {
@@ -453,18 +544,28 @@ export resource class Session {
     if (cached != null) {
       return cached;
     }
-    let result = sessionResultOf(await this.#session.wait());
-    this.#result = result;
-    return result;
+    try {
+      let result = sessionResultOf(await this.#session.wait());
+      this.#result = result;
+      return result;
+    } finally {
+      this.#closeVfs();
+    }
+  }
+
+  [Disposable.dispose](this: Own<this>): void {
+    this.#closeVfs();
   }
 }
 
 /** Start an interactive component session from a file path. */
 export function spawnModule(path: String, options: SpawnOptions = {}): Own<Session> {
-  return new Session(HostSession.fromPath(path, configureSpawn(options)));
+  let (hostOpts, ownedVfs) = configureSpawn(options);
+  return new Session(HostSession.fromPath(path, hostOpts), ownedVfs);
 }
 
 /** Start an interactive component session from in-memory Wasm bytes. */
 export function spawnModuleBytes(bytes: FixedArray<u8>, options: SpawnOptions = {}): Own<Session> {
-  return new Session(HostSession.fromBytes(bytes, configureSpawn(options)));
+  let (hostOpts, ownedVfs) = configureSpawn(options);
+  return new Session(HostSession.fromBytes(bytes, hostOpts), ownedVfs);
 }
