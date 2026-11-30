@@ -14,3 +14,6 @@
   answer by replaying the SAT solver's proof.
 - `BitBlaster`, which turns terms into clauses, for a caller that drives
   the SAT solver itself.
+- Multiplication, unsigned and signed division and remainder, and the
+  three shifts, with SMT-LIB's meanings for division by zero and for a
+  shift by the width or more.

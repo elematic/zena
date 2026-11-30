@@ -1,0 +1,114 @@
+/**
+ * Times a few proofs, to see what each costs: the time, the conflicts the
+ * SAT solver had, and the size of what it was given.
+ *
+ *   zena -O2 run packages/smt/bench/queries.zena
+ *
+ * Each query is a formula that is true of all values, proved by finding
+ * its negation unsatisfiable. A line is printed for a checked solver and
+ * one for an unchecked solver, so the cost of confirming the answer
+ * shows.
+ */
+
+import {fixed} from 'zena:core';
+import {monotonic} from 'zena:time';
+import {Answer, SmtSolver, Sort, Term, Terms} from 'zena-lang:smt';
+
+function millisecondsSince(start: i64) {
+  return (((monotonic() as i64) - start) as f64) / 1000000.0;
+}
+
+function answerName(answer: Answer) {
+  return match (answer) {
+    case Answer.Satisfiable: 'satisfiable'
+    case Answer.Unsatisfiable: 'unsatisfiable'
+    case Answer.Unknown: 'unknown'
+  };
+}
+
+/** Proves `claim`, which `build` makes from a new `Terms`, with and without checking. */
+function prove(name: String, build: (terms: Terms) => Term) {
+  for (let isChecked in [false, true]) {
+    let terms = new Terms();
+    let claim = build(terms);
+    let solver = new SmtSolver(terms, isChecked);
+    let start = monotonic() as i64;
+    let answer = solver.check(fixed([terms.not(claim)]));
+    let time = millisecondsSince(start);
+    let mode = if (isChecked) 'checked' else 'unchecked';
+    console.log(
+      `${name}\t${mode}\t${answerName(answer)}\t${time} ms\t${solver.conflicts} conflicts\t` +
+        `${solver.satVariableCount} variables\t${solver.satClauseCount} clauses`
+    );
+  }
+}
+
+/** (x + 1) * y == x * y + y */
+function distributes(terms: Terms, width: i32) {
+  let x = terms.variable('x', Sort.bitVector(width));
+  let y = terms.variable('y', Sort.bitVector(width));
+  let one = terms.bitVectorConstant(1, width);
+  return terms.equal(terms.multiply(terms.add(x, one), y), terms.add(terms.multiply(x, y), y));
+}
+
+/** (x / y) * y + x % y == x, unsigned */
+function divides(terms: Terms, width: i32) {
+  let x = terms.variable('x', Sort.bitVector(width));
+  let y = terms.variable('y', Sort.bitVector(width));
+  let quotient = terms.unsignedDivide(x, y);
+  let remainder = terms.unsignedRemainder(x, y);
+  return terms.equal(terms.add(terms.multiply(quotient, y), remainder), x);
+}
+
+/** The same, signed. */
+function dividesSigned(terms: Terms, width: i32) {
+  let x = terms.variable('x', Sort.bitVector(width));
+  let y = terms.variable('y', Sort.bitVector(width));
+  let quotient = terms.signedDivide(x, y);
+  let remainder = terms.signedRemainder(x, y);
+  return terms.equal(terms.add(terms.multiply(quotient, y), remainder), x);
+}
+
+/** 0 <= lo <= hi implies lo <= lo + (hi - lo) / 2 <= hi */
+function midpoint(terms: Terms, width: i32) {
+  let lo = terms.variable('lo', Sort.bitVector(width));
+  let hi = terms.variable('hi', Sort.bitVector(width));
+  let zero = terms.bitVectorConstant(0, width);
+  let two = terms.bitVectorConstant(2, width);
+  let middle = terms.add(lo, terms.signedDivide(terms.subtract(hi, lo), two));
+  return terms.implies(
+    terms.and(terms.signedLessOrEqual(zero, lo), terms.signedLessOrEqual(lo, hi)),
+    terms.and(terms.signedLessOrEqual(lo, middle), terms.signedLessOrEqual(middle, hi))
+  );
+}
+
+/** x + y == (x ^ y) + 2 * (x & y) */
+function addsByCarries(terms: Terms, width: i32) {
+  let x = terms.variable('x', Sort.bitVector(width));
+  let y = terms.variable('y', Sort.bitVector(width));
+  let carries = terms.bitAnd(x, y);
+  return terms.equal(terms.add(x, y), terms.add(terms.bitXor(x, y), terms.add(carries, carries)));
+}
+
+/** x >> amount <= x, unsigned */
+function shiftShrinks(terms: Terms, width: i32) {
+  let x = terms.variable('x', Sort.bitVector(width));
+  let amount = terms.variable('amount', Sort.bitVector(width));
+  return terms.unsignedLessOrEqual(terms.logicalShiftRight(x, amount), x);
+}
+
+export function main(): i32 {
+  prove('adds by carries, 32 bits', (terms) => addsByCarries(terms, 32));
+  prove('adds by carries, 64 bits', (terms) => addsByCarries(terms, 64));
+  prove('midpoint, 32 bits', (terms) => midpoint(terms, 32));
+  prove('midpoint, 64 bits', (terms) => midpoint(terms, 64));
+  prove('shift shrinks, 32 bits', (terms) => shiftShrinks(terms, 32));
+  prove('shift shrinks, 64 bits', (terms) => shiftShrinks(terms, 64));
+  prove('distributes, 6 bits', (terms) => distributes(terms, 6));
+  prove('distributes, 8 bits', (terms) => distributes(terms, 8));
+  prove('divides, 6 bits', (terms) => divides(terms, 6));
+  prove('divides, 8 bits', (terms) => divides(terms, 8));
+  prove('divides signed, 6 bits', (terms) => dividesSigned(terms, 6));
+  prove('divides signed, 8 bits', (terms) => dividesSigned(terms, 8));
+  return 0;
+}

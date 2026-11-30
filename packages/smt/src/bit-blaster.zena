@@ -20,6 +20,10 @@ let AND_GATE = 1;
 let XOR_GATE = 2;
 let CHOICE_GATE = 3;
 
+let SHIFT_LEFT = 0;
+let SHIFT_RIGHT = 1;
+let SHIFT_RIGHT_SIGNED = 2;
+
 /** Turns terms into clauses of a `Solver`, as they are asked for. */
 export final class BitBlaster {
   #terms: Terms;
@@ -236,6 +240,40 @@ export final class BitBlaster {
         // -a is 0 + not(a) + 1.
         this.#adder(-1, a, width, 1, truth);
       }
+      case TermKind.Multiply: {
+        this.#appendAll(this.#product(this.#copy(a, width), this.#copy(b, width)));
+      }
+      case TermKind.UnsignedDivide: {
+        this.#appendAll(this.#divide(this.#copy(a, width), this.#copy(b, width), false));
+      }
+      case TermKind.UnsignedRemainder: {
+        this.#appendAll(this.#divide(this.#copy(a, width), this.#copy(b, width), true));
+      }
+      case TermKind.SignedDivide: {
+        // The quotient of the magnitudes, negated when the signs differ.
+        let x = this.#copy(a, width);
+        let y = this.#copy(b, width);
+        let quotient = this.#divide(this.#magnitude(x), this.#magnitude(y), false);
+        this.#appendAll(this.#negatedWhen(this.#xor(x[width - 1], y[width - 1]), quotient));
+      }
+      case TermKind.SignedRemainder: {
+        // The remainder of the magnitudes, with the dividend's sign.
+        let x = this.#copy(a, width);
+        let y = this.#copy(b, width);
+        let remainder = this.#divide(this.#magnitude(x), this.#magnitude(y), true);
+        this.#appendAll(this.#negatedWhen(x[width - 1], remainder));
+      }
+      case TermKind.ShiftLeft: {
+        this.#appendAll(this.#shifted(this.#copy(a, width), this.#copy(b, width), SHIFT_LEFT));
+      }
+      case TermKind.LogicalShiftRight: {
+        this.#appendAll(this.#shifted(this.#copy(a, width), this.#copy(b, width), SHIFT_RIGHT));
+      }
+      case TermKind.ArithmeticShiftRight: {
+        this.#appendAll(
+          this.#shifted(this.#copy(a, width), this.#copy(b, width), SHIFT_RIGHT_SIGNED)
+        );
+      }
       case TermKind.Concat: {
         let lowWidth = terms.sort(terms.second(term)).bitCount;
         for (var bit = 0; bit < lowWidth; bit += 1) {
@@ -312,6 +350,165 @@ export final class BitBlaster {
       less = this.#choice(this.#xor(x, y), if (smallerHasOne) x else y, less);
     }
     return less;
+  }
+
+  // ---------------------------------------------------------------------
+  // Circuits over numbers held as arrays of literals, lowest bit first
+  // ---------------------------------------------------------------------
+
+  /** The `width` literals from `start`. */
+  #copy(start: i32, width: i32): FixedArray<i32> {
+    let result = new FixedArray<i32>(width, 0);
+    for (var bit = 0; bit < width; bit += 1) {
+      result[bit] = this.#bits[start + bit];
+    }
+    return result;
+  }
+
+  #appendAll(literals: FixedArray<i32>): void {
+    for (let literal in literals) {
+      this.#bits.push(literal);
+    }
+  }
+
+  /** Zero minus `x`. */
+  #negation(x: FixedArray<i32>): FixedArray<i32> {
+    let result = new FixedArray<i32>(x.length, 0);
+    // not(x) + 1: the carry runs up through the bits of not(x) that are 1.
+    var carry = this.#truth;
+    for (var bit = 0; bit < x.length; bit += 1) {
+      let flipped = x[bit] ^ 1;
+      result[bit] = this.#xor(flipped, carry);
+      carry = this.#and(flipped, carry);
+    }
+    return result;
+  }
+
+  /** `x` negated when `condition` is true, and `x` when not. */
+  #negatedWhen(condition: i32, x: FixedArray<i32>): FixedArray<i32> {
+    let negated = this.#negation(x);
+    let result = new FixedArray<i32>(x.length, 0);
+    for (var bit = 0; bit < x.length; bit += 1) {
+      result[bit] = this.#choice(condition, negated[bit], x[bit]);
+    }
+    return result;
+  }
+
+  /**
+   * `x` read as signed, without its sign. The most negative number is its
+   * own magnitude, which is right when the result is read as unsigned.
+   */
+  #magnitude(x: FixedArray<i32>): FixedArray<i32> {
+    return this.#negatedWhen(x[x.length - 1], x);
+  }
+
+  /**
+   * The low bits of `x` times `y`: for each bit of `y` that is 1, `x`
+   * moved up to that bit is added in.
+   */
+  #product(x: FixedArray<i32>, y: FixedArray<i32>): FixedArray<i32> {
+    let width = x.length;
+    let zero = this.#truth ^ 1;
+    let result = new FixedArray<i32>(width, zero);
+    for (var bit = 0; bit < width; bit += 1) {
+      result[bit] = this.#and(x[bit], y[0]);
+    }
+    for (var row = 1; row < width; row += 1) {
+      var carry = zero;
+      for (var bit = row; bit < width; bit += 1) {
+        let partial = this.#and(x[bit - row], y[row]);
+        let different = this.#xor(result[bit], partial);
+        let both = this.#and(result[bit], partial);
+        result[bit] = this.#xor(different, carry);
+        carry = this.#or(both, this.#and(different, carry));
+      }
+    }
+    return result;
+  }
+
+  /**
+   * `x` divided by `y`, both unsigned: the quotient, or the remainder.
+   *
+   * This is long division. The bits of `x` are brought down one at a
+   * time, highest first, into a running remainder. Where `y` fits into
+   * the remainder, it is subtracted and the quotient gets a 1.
+   *
+   * When `y` is zero it always fits and subtracting it changes nothing,
+   * so the quotient is all ones and the remainder is `x`, which is what
+   * SMT-LIB defines.
+   */
+  #divide(x: FixedArray<i32>, y: FixedArray<i32>, wantsRemainder: boolean): FixedArray<i32> {
+    let width = x.length;
+    let truth = this.#truth;
+    let zero = truth ^ 1;
+    let quotient = new FixedArray<i32>(width, zero);
+    let remainder = new FixedArray<i32>(width, zero);
+    // The remainder with the next bit of `x` brought down has one more
+    // bit than `y`, and so does the difference.
+    let extended = new FixedArray<i32>(width + 1, zero);
+    let difference = new FixedArray<i32>(width + 1, zero);
+    for (var row = width - 1; row >= 0; row -= 1) {
+      extended[0] = x[row];
+      for (var bit = 0; bit < width; bit += 1) {
+        extended[bit + 1] = remainder[bit];
+      }
+      // extended - y, as extended + not(y) + 1. The carry out of the top
+      // is 1 exactly when y fits.
+      var carry = truth;
+      for (var bit = 0; bit <= width; bit += 1) {
+        let flipped = if (bit < width) y[bit] ^ 1 else truth;
+        let different = this.#xor(extended[bit], flipped);
+        difference[bit] = this.#xor(different, carry);
+        carry = this.#or(this.#and(extended[bit], flipped), this.#and(different, carry));
+      }
+      quotient[row] = carry;
+      for (var bit = 0; bit < width; bit += 1) {
+        remainder[bit] = this.#choice(carry, difference[bit], extended[bit]);
+      }
+    }
+    return if (wantsRemainder) remainder else quotient;
+  }
+
+  /**
+   * `x` shifted by `amount`, an unsigned number of the same width.
+   *
+   * Bit `k` of the amount shifts by 2 to the `k`, for as many bits as it
+   * takes to count to the width. Any higher bit of the amount shifts
+   * everything out.
+   */
+  #shifted(x: FixedArray<i32>, amount: FixedArray<i32>, direction: i32): FixedArray<i32> {
+    let width = x.length;
+    let zero = this.#truth ^ 1;
+    let fill = if (direction == SHIFT_RIGHT_SIGNED) x[width - 1] else zero;
+    var stages = 0;
+    while ((1 << stages) < width) {
+      stages += 1;
+    }
+    var current = x;
+    for (var stage = 0; stage < stages; stage += 1) {
+      let distance = 1 << stage;
+      let next = new FixedArray<i32>(width, zero);
+      for (var bit = 0; bit < width; bit += 1) {
+        let moved = if (direction == SHIFT_LEFT) {
+          if (bit >= distance) current[bit - distance] else zero
+        } else if (bit + distance < width) {
+          current[bit + distance]
+        } else {
+          fill
+        };
+        next[bit] = this.#choice(amount[stage], moved, current[bit]);
+      }
+      current = next;
+    }
+    var everythingOut = zero;
+    for (var bit = stages; bit < width; bit += 1) {
+      everythingOut = this.#or(everythingOut, amount[bit]);
+    }
+    let result = new FixedArray<i32>(width, zero);
+    for (var bit = 0; bit < width; bit += 1) {
+      result[bit] = this.#choice(everythingOut, fill, current[bit]);
+    }
+    return result;
   }
 
   // ---------------------------------------------------------------------

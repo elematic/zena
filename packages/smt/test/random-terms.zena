@@ -41,13 +41,16 @@ export final class TermGenerator {
   vectors: FixedArray<Term>;
   flags: FixedArray<Term>;
   #random: Random;
+  /** Whether to use multiplication, division, remainders and shifts. */
+  #usesArithmetic: boolean;
 
-  new(terms: Terms, width: i32, random: Random)
+  new(terms: Terms, width: i32, random: Random, usesArithmetic: boolean = false)
     : terms = terms,
       width = width,
       vectors = makeVariables(terms, 'v', 3, Sort.bitVector(width)),
       flags = makeVariables(terms, 'p', 2, Sort.boolean()),
-      #random = random;
+      #random = random,
+      #usesArithmetic = usesArithmetic;
 
   /** A bit-vector term of the generator's width, at most `depth` operations deep. */
   vector(depth: i32): Term {
@@ -60,7 +63,10 @@ export final class TermGenerator {
       }
       return this.vectors[random.below(this.vectors.length)];
     }
-    let choice = random.below(11);
+    let choice = random.below(if (this.#usesArithmetic) 19 else 11);
+    if (choice >= 11) {
+      return this.#arithmetic(choice - 11, depth);
+    }
     if (choice == 0) {
       return terms.bitNot(this.vector(depth - 1));
     }
@@ -102,6 +108,43 @@ export final class TermGenerator {
       return slice;
     }
     return terms.concat(slice, terms.extract(this.vector(depth - 1), width - sliceWidth - 1, 0));
+  }
+
+  /** A multiplication, division, remainder or shift. */
+  #arithmetic(choice: i32, depth: i32): Term {
+    let terms = this.terms;
+    let random = this.#random;
+    let a = this.vector(depth - 1);
+    if (choice >= 5) {
+      // Half the amounts are small constants, so that shifts that keep
+      // some bits are common at every width.
+      let amount = if (random.below(2) == 0) {
+        terms.bitVectorConstant(random.below(this.width + 2) as i64, this.width)
+      } else {
+        this.vector(depth - 1)
+      };
+      if (choice == 5) {
+        return terms.shiftLeft(a, amount);
+      }
+      if (choice == 6) {
+        return terms.logicalShiftRight(a, amount);
+      }
+      return terms.arithmeticShiftRight(a, amount);
+    }
+    let b = this.vector(depth - 1);
+    if (choice == 0) {
+      return terms.multiply(a, b);
+    }
+    if (choice == 1) {
+      return terms.unsignedDivide(a, b);
+    }
+    if (choice == 2) {
+      return terms.unsignedRemainder(a, b);
+    }
+    if (choice == 3) {
+      return terms.signedDivide(a, b);
+    }
+    return terms.signedRemainder(a, b);
   }
 
   /** A boolean term at most `depth` operations deep. */
