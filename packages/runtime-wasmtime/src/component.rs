@@ -19,11 +19,15 @@
 //! an explanation.
 
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use wasmtime::component::{Component, HasSelf, Instance, Linker, Resource, ResourceTable, Val};
 use wasmtime::error::Context as _;
-use wasmtime::{AsContextMut, Engine, Result, Store, StoreContextMut, Trap, format_err};
+use wasmtime::{AsContextMut, Engine, Result, Store, StoreContextMut, Trap, UpdateDeadline, format_err};
+use wasmtime_wasi::cli::{IsTerminal, StdinStream, StdoutStream};
 use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
 use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
@@ -41,6 +45,11 @@ pub(crate) mod bindings {
             "zena:host/process.[method]process.stop": async | trappable | store,
             "zena:host/process.wait-signal": async | trappable | store,
             "zena:host/wasm.[method]run.wait": async | trappable | store,
+            "zena:host/wasm.[method]session.stdout": trappable | store,
+            "zena:host/wasm.[method]session.stderr": trappable | store,
+            "zena:host/wasm.[method]session.raw-mode-events": trappable | store,
+            "zena:host/wasm.[method]session.write-stdin": async | trappable | store,
+            "zena:host/wasm.[method]session.wait": async | trappable | store,
             "zena:host/http-server.[method]server.listen": async | trappable | store,
             "zena:host/http-server.[static]response-writer.respond": trappable | store,
             "zena:host/extensions.load": async | trappable | store,
@@ -51,6 +60,7 @@ pub(crate) mod bindings {
             "zena:host/process.command": super::CommandState,
             "zena:host/process.process": super::ProcessState,
             "zena:host/wasm.run": super::RunState,
+            "zena:host/wasm.session": super::SessionState,
             "zena:host/http-server.server": super::ServerState,
             "zena:host/http-server.response-writer": super::ResponseWriterState,
             "zena:host/terminal.raw-mode": crate::terminal::RawMode,
@@ -64,6 +74,16 @@ use bindings::zena::host::{extensions, http_server, process, secrets, terminal, 
 
 /// The most output a captured run keeps from each stream.
 const CAPTURE_LIMIT: usize = 64 << 20;
+
+/// How a store answers `zena:host/terminal` calls.
+pub(crate) enum TerminalBackend {
+    /// The host process's real OS terminal (`crate::terminal`).
+    Host,
+    /// A virtual terminal supplied by an interactive `zena:host/wasm` session.
+    Virtual(Arc<crate::terminal::VirtualTerminal>),
+    /// Non-TTY pipes: `stdout-size` returns `None`, `raw-mode.enter` refuses.
+    None,
+}
 
 /// The store data of every component this crate runs: the WASI context
 /// and resource table `wasmtime-wasi` reads, the grant the host
@@ -100,6 +120,8 @@ pub struct ComponentState {
     pub(crate) limits: wasmtime::StoreLimits,
     /// Termination signal state (`SIGINT` / `SIGTERM`) shared with spawned child processes.
     pub(crate) signals: Arc<SignalState>,
+    /// Terminal backing `zena:host/terminal` for this component instance.
+    pub(crate) terminal: TerminalBackend,
 }
 
 impl ComponentState {
@@ -120,7 +142,13 @@ impl ComponentState {
             proxies: Default::default(),
             limits: wasmtime::StoreLimits::default(),
             signals: Arc::new(SignalState::new()),
+            terminal: TerminalBackend::Host,
         }
+    }
+
+    pub(crate) fn with_terminal(mut self, terminal: TerminalBackend) -> ComponentState {
+        self.terminal = terminal;
+        self
     }
 
     /// The grant, when spawning is granted.
@@ -1327,6 +1355,810 @@ fn run(engine: &Engine, config: &RunConfig) -> RunFinished {
     }
 }
 
+// ============================================================================
+// zena:host/wasm interactive session
+// ============================================================================
+
+/// How an interactive session ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionOutcome {
+    Returned,
+    Exited,
+    Trapped,
+    TimedOut,
+    Stopped,
+    Failed,
+}
+
+impl From<SessionOutcome> for wasm::SessionOutcome {
+    fn from(o: SessionOutcome) -> wasm::SessionOutcome {
+        match o {
+            SessionOutcome::Returned => wasm::SessionOutcome::Returned,
+            SessionOutcome::Exited => wasm::SessionOutcome::Exited,
+            SessionOutcome::Trapped => wasm::SessionOutcome::Trapped,
+            SessionOutcome::TimedOut => wasm::SessionOutcome::TimedOut,
+            SessionOutcome::Stopped => wasm::SessionOutcome::Stopped,
+            SessionOutcome::Failed => wasm::SessionOutcome::Failed,
+        }
+    }
+}
+
+/// Final status of an interactive session.
+#[derive(Clone, Debug)]
+pub(crate) struct SessionFinished {
+    pub(crate) outcome: SessionOutcome,
+    pub(crate) exit_code: i32,
+    pub(crate) result_text: String,
+    pub(crate) message: String,
+    pub(crate) call_nanos: i64,
+}
+
+impl SessionFinished {
+    pub(crate) fn failed(message: String) -> SessionFinished {
+        SessionFinished {
+            outcome: SessionOutcome::Failed,
+            exit_code: -1,
+            result_text: String::new(),
+            message,
+            call_nanos: 0,
+        }
+    }
+
+    pub(crate) fn stopped(call_nanos: i64) -> SessionFinished {
+        SessionFinished {
+            outcome: SessionOutcome::Stopped,
+            exit_code: -1,
+            result_text: String::new(),
+            message: "stopped".to_string(),
+            call_nanos,
+        }
+    }
+
+    fn to_wit(&self) -> wasm::SessionResult {
+        wasm::SessionResult {
+            outcome: self.outcome.into(),
+            exit_code: self.exit_code,
+            result_text: self.result_text.clone(),
+            message: self.message.clone(),
+            call_nanos: self.call_nanos,
+        }
+    }
+}
+
+enum SessionSource {
+    Path(PathBuf),
+    Bytes(Vec<u8>),
+}
+
+struct SessionConfig {
+    source: SessionSource,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    inherit_env: bool,
+    dirs: PathMap,
+    invoke: String,
+    spawn: bool,
+    extensions: bool,
+    timeout: Option<Duration>,
+    debug: bool,
+    virtual_terminal: Option<Arc<crate::terminal::VirtualTerminal>>,
+}
+
+struct StdinPipeInner {
+    rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+#[derive(Clone)]
+struct ChannelStdin {
+    inner: Arc<Mutex<StdinPipeInner>>,
+    is_tty: bool,
+}
+
+impl ChannelStdin {
+    fn new(rx: tokio::sync::mpsc::Receiver<Vec<u8>>, is_tty: bool) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(StdinPipeInner {
+                rx,
+                buf: Vec::new(),
+                pos: 0,
+            })),
+            is_tty,
+        }
+    }
+}
+
+impl IsTerminal for ChannelStdin {
+    fn is_terminal(&self) -> bool {
+        self.is_tty
+    }
+}
+
+impl StdinStream for ChannelStdin {
+    fn async_stream(&self) -> Box<dyn tokio::io::AsyncRead + Send + Sync> {
+        Box::new(self.clone())
+    }
+}
+
+impl tokio::io::AsyncRead for ChannelStdin {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        dst: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if inner.pos < inner.buf.len() {
+                let avail = &inner.buf[inner.pos..];
+                let n = avail.len().min(dst.remaining());
+                dst.put_slice(&avail[..n]);
+                inner.pos += n;
+                if inner.pos == inner.buf.len() {
+                    inner.buf.clear();
+                    inner.pos = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            match inner.rx.poll_recv(cx) {
+                Poll::Ready(Some(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    inner.buf = chunk;
+                    inner.pos = 0;
+                }
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ChannelStdout {
+    tx: tokio::sync::mpsc::UnboundedSender<bytes::BytesMut>,
+    queued: Arc<AtomicUsize>,
+    is_tty: bool,
+}
+
+impl ChannelStdout {
+    fn new(
+        tx: tokio::sync::mpsc::UnboundedSender<bytes::BytesMut>,
+        queued: Arc<AtomicUsize>,
+        is_tty: bool,
+    ) -> Self {
+        Self { tx, queued, is_tty }
+    }
+}
+
+impl IsTerminal for ChannelStdout {
+    fn is_terminal(&self) -> bool {
+        self.is_tty
+    }
+}
+
+impl StdoutStream for ChannelStdout {
+    fn async_stream(&self) -> Box<dyn tokio::io::AsyncWrite + Send + Sync> {
+        Box::new(self.clone())
+    }
+}
+
+impl tokio::io::AsyncWrite for ChannelStdout {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if !buf.is_empty() && self.queued.load(Ordering::Relaxed) < CAPTURE_LIMIT {
+            self.queued.fetch_add(buf.len(), Ordering::Relaxed);
+            let _ = self.tx.send(bytes::BytesMut::from(buf));
+        }
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+struct BytesChannelProducer {
+    rx: tokio::sync::mpsc::UnboundedReceiver<bytes::BytesMut>,
+    queued: Arc<AtomicUsize>,
+}
+
+impl wasmtime::component::StreamProducer<ComponentState> for BytesChannelProducer {
+    type Item = u8;
+    type Buffer = bytes::BytesMut;
+
+    fn poll_produce<'a>(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut store: StoreContextMut<'a, ComponentState>,
+        mut dst: wasmtime::component::Destination<'a, Self::Item, Self::Buffer>,
+        finish: bool,
+    ) -> Poll<Result<wasmtime::component::StreamResult>> {
+        if dst.remaining(&mut store) == Some(0) {
+            return Poll::Ready(Ok(wasmtime::component::StreamResult::Completed));
+        }
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(chunk)) => {
+                self.queued.fetch_sub(chunk.len(), Ordering::Relaxed);
+                dst.set_buffer(chunk);
+                Poll::Ready(Ok(wasmtime::component::StreamResult::Completed))
+            }
+            Poll::Ready(None) => Poll::Ready(Ok(wasmtime::component::StreamResult::Dropped)),
+            Poll::Pending if finish => {
+                Poll::Ready(Ok(wasmtime::component::StreamResult::Cancelled))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+struct BoolChannelProducer {
+    rx: tokio::sync::mpsc::UnboundedReceiver<bool>,
+}
+
+impl wasmtime::component::StreamProducer<ComponentState> for BoolChannelProducer {
+    type Item = bool;
+    type Buffer = wasmtime::component::VecBuffer<bool>;
+
+    fn poll_produce<'a>(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut store: StoreContextMut<'a, ComponentState>,
+        mut dst: wasmtime::component::Destination<'a, Self::Item, Self::Buffer>,
+        finish: bool,
+    ) -> Poll<Result<wasmtime::component::StreamResult>> {
+        let max_items = dst.remaining(&mut store).unwrap_or(16);
+        if max_items == 0 {
+            return Poll::Ready(Ok(wasmtime::component::StreamResult::Completed));
+        }
+        let first = match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(v)) => v,
+            Poll::Ready(None) => {
+                return Poll::Ready(Ok(wasmtime::component::StreamResult::Dropped));
+            }
+            Poll::Pending if finish => {
+                return Poll::Ready(Ok(wasmtime::component::StreamResult::Cancelled));
+            }
+            Poll::Pending => return Poll::Pending,
+        };
+        let mut batch = Vec::with_capacity(max_items.min(16));
+        batch.push(first);
+        while batch.len() < max_items {
+            match self.rx.try_recv() {
+                Ok(v) => batch.push(v),
+                Err(_) => break,
+            }
+        }
+        dst.set_buffer(batch.into());
+        Poll::Ready(Ok(wasmtime::component::StreamResult::Completed))
+    }
+}
+
+/// An interactive component session in progress.
+pub struct SessionState {
+    result_rx: tokio::sync::watch::Receiver<Option<SessionFinished>>,
+    stdin_tx: Arc<Mutex<Option<tokio::sync::mpsc::Sender<Vec<u8>>>>>,
+    stdout_rx: Option<(tokio::sync::mpsc::UnboundedReceiver<bytes::BytesMut>, Arc<AtomicUsize>)>,
+    stderr_rx: Option<(tokio::sync::mpsc::UnboundedReceiver<bytes::BytesMut>, Arc<AtomicUsize>)>,
+    raw_mode_rx: Option<tokio::sync::mpsc::UnboundedReceiver<bool>>,
+    virtual_terminal: Option<Arc<crate::terminal::VirtualTerminal>>,
+    stop_flag: Arc<AtomicBool>,
+    stop_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+}
+
+impl SessionState {
+    fn stop(&self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(tx) = self.stop_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(());
+        }
+        let _ = self.stdin_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+fn start_session(
+    state: &mut ComponentState,
+    source: SessionSource,
+    refused: Option<String>,
+    options: wasm::SpawnOptions,
+) -> Result<Resource<SessionState>> {
+    let grant = state.granted("running components")?;
+    let mut refused = refused;
+    let mut dirs: PathMap = Vec::new();
+    for mapping in &options.dirs {
+        match translate(&mapping.source, &grant.path_map) {
+            Some(host) => dirs.push((mapping.target.clone(), host)),
+            None => {
+                refused.get_or_insert_with(|| {
+                    format!(
+                        "directory {} is outside every directory this program can reach",
+                        mapping.source
+                    )
+                });
+            }
+        }
+    }
+    let (virtual_terminal, raw_mode_rx) = match options.terminal {
+        Some(size) => {
+            let (vt, rx) = crate::terminal::VirtualTerminal::new(size.columns, size.rows);
+            (Some(vt), Some(rx))
+        }
+        None => (None, None),
+    };
+    let config = SessionConfig {
+        source,
+        args: options.args,
+        env: options.env,
+        inherit_env: options.inherit_env,
+        dirs,
+        invoke: options.invoke,
+        spawn: options.grant && grant.spawn,
+        extensions: options.grant_extensions && grant.extensions,
+        timeout: if options.timeout_nanos > 0 {
+            Some(Duration::from_nanos(options.timeout_nanos as u64))
+        } else {
+            None
+        },
+        debug: options.debug,
+        virtual_terminal: virtual_terminal.clone(),
+    };
+    let (stdin_tx, stdin_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let (stdout_tx, stdout_rx) = tokio::sync::mpsc::unbounded_channel::<bytes::BytesMut>();
+    let (stderr_tx, stderr_rx) = tokio::sync::mpsc::unbounded_channel::<bytes::BytesMut>();
+    let stdout_queued = Arc::new(AtomicUsize::new(0));
+    let stderr_queued = Arc::new(AtomicUsize::new(0));
+    let (result_tx, result_rx) = tokio::sync::watch::channel(None);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let is_tty = virtual_terminal.is_some();
+    let child_stdin = ChannelStdin::new(stdin_rx, is_tty);
+    let child_stdout = ChannelStdout::new(stdout_tx, Arc::clone(&stdout_queued), is_tty);
+    let child_stderr = ChannelStdout::new(stderr_tx, Arc::clone(&stderr_queued), is_tty);
+    let thread_stop_flag = Arc::clone(&stop_flag);
+    let thread_vt = virtual_terminal.clone();
+
+    std::thread::spawn(move || {
+        let finished = match refused {
+            Some(message) => SessionFinished::failed(message),
+            None => match crate::engine::interruptible_component_engine(config.debug) {
+                Ok(engine) => run_session(
+                    &engine,
+                    config,
+                    child_stdin,
+                    child_stdout,
+                    child_stderr,
+                    thread_stop_flag,
+                    stop_rx,
+                ),
+                Err(e) => SessionFinished::failed(format!("{e:#}")),
+            },
+        };
+        if let Some(vt) = thread_vt {
+            vt.close();
+        }
+        let _ = result_tx.send(Some(finished));
+    });
+
+    state
+        .table
+        .push(SessionState {
+            result_rx,
+            stdin_tx: Arc::new(Mutex::new(Some(stdin_tx))),
+            stdout_rx: Some((stdout_rx, stdout_queued)),
+            stderr_rx: Some((stderr_rx, stderr_queued)),
+            raw_mode_rx,
+            virtual_terminal,
+            stop_flag,
+            stop_tx: Arc::new(Mutex::new(Some(stop_tx))),
+        })
+        .context("failed to push the session resource")
+}
+
+impl wasm::HostSession for ComponentState {
+    fn from_path(
+        &mut self,
+        path: String,
+        options: wasm::SpawnOptions,
+    ) -> Result<Resource<SessionState>> {
+        let grant = self.granted("running components")?;
+        let (module_path, refused) = match translate(&path, &grant.path_map) {
+            Some(host) => (host, None),
+            None => (
+                PathBuf::new(),
+                Some(format!(
+                    "{path} is outside every directory this program can reach"
+                )),
+            ),
+        };
+        start_session(self, SessionSource::Path(module_path), refused, options)
+    }
+
+    fn from_bytes(
+        &mut self,
+        bytes: Vec<u8>,
+        options: wasm::SpawnOptions,
+    ) -> Result<Resource<SessionState>> {
+        let _ = self.granted("running components")?;
+        start_session(self, SessionSource::Bytes(bytes), None, options)
+    }
+
+    fn close_stdin(&mut self, this: Resource<SessionState>) -> Result<()> {
+        let session = self.table.get(&this).context("session")?;
+        let _ = session
+            .stdin_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        Ok(())
+    }
+
+    fn resize_terminal(
+        &mut self,
+        this: Resource<SessionState>,
+        size: wasm::TerminalSize,
+    ) -> Result<()> {
+        let session = self.table.get(&this).context("session")?;
+        if let Some(vt) = &session.virtual_terminal {
+            vt.resize(size.columns, size.rows);
+        }
+        Ok(())
+    }
+
+    fn is_raw_mode(&mut self, this: Resource<SessionState>) -> Result<bool> {
+        let session = self.table.get(&this).context("session")?;
+        Ok(session
+            .virtual_terminal
+            .as_ref()
+            .is_some_and(|vt| vt.is_raw_mode()))
+    }
+
+    fn stop(&mut self, this: Resource<SessionState>) -> Result<()> {
+        let session = self.table.get(&this).context("session")?;
+        session.stop();
+        Ok(())
+    }
+
+    fn drop(&mut self, rep: Resource<SessionState>) -> Result<()> {
+        let session = self.table.delete(rep).context("session")?;
+        session.stop();
+        Ok(())
+    }
+}
+
+impl wasm::HostSessionWithStore<ComponentState> for HasSelf<ComponentState> {
+    fn stdout(
+        mut host: wasmtime::component::Access<'_, ComponentState, Self>,
+        this: Resource<SessionState>,
+    ) -> Result<wasmtime::component::StreamReader<u8>> {
+        let taken = host
+            .get()
+            .table
+            .get_mut(&this)
+            .context("session")?
+            .stdout_rx
+            .take();
+        match taken {
+            Some((rx, queued)) => {
+                wasmtime::component::StreamReader::new(&mut host, BytesChannelProducer { rx, queued })
+            }
+            None => wasmtime::component::StreamReader::new(&mut host, std::iter::empty::<u8>()),
+        }
+    }
+
+    fn stderr(
+        mut host: wasmtime::component::Access<'_, ComponentState, Self>,
+        this: Resource<SessionState>,
+    ) -> Result<wasmtime::component::StreamReader<u8>> {
+        let taken = host
+            .get()
+            .table
+            .get_mut(&this)
+            .context("session")?
+            .stderr_rx
+            .take();
+        match taken {
+            Some((rx, queued)) => {
+                wasmtime::component::StreamReader::new(&mut host, BytesChannelProducer { rx, queued })
+            }
+            None => wasmtime::component::StreamReader::new(&mut host, std::iter::empty::<u8>()),
+        }
+    }
+
+    fn raw_mode_events(
+        mut host: wasmtime::component::Access<'_, ComponentState, Self>,
+        this: Resource<SessionState>,
+    ) -> Result<wasmtime::component::StreamReader<bool>> {
+        let taken = host
+            .get()
+            .table
+            .get_mut(&this)
+            .context("session")?
+            .raw_mode_rx
+            .take();
+        match taken {
+            Some(rx) => {
+                wasmtime::component::StreamReader::new(&mut host, BoolChannelProducer { rx })
+            }
+            None => wasmtime::component::StreamReader::new(&mut host, std::iter::empty::<bool>()),
+        }
+    }
+
+    async fn write_stdin(
+        accessor: &wasmtime::component::Accessor<ComponentState, Self>,
+        this: Resource<SessionState>,
+        data: Vec<u8>,
+    ) -> Result<bool> {
+        let tx = accessor.with(|mut access| -> Result<_> {
+            let session = access.get().table.get(&this).context("session")?;
+            let guard = session.stdin_tx.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(guard.clone())
+        })?;
+        let Some(tx) = tx else {
+            return Ok(false);
+        };
+        if data.is_empty() {
+            return Ok(!tx.is_closed());
+        }
+        Ok(tx.send(data).await.is_ok())
+    }
+
+    async fn wait(
+        accessor: &wasmtime::component::Accessor<ComponentState, Self>,
+        this: Resource<SessionState>,
+    ) -> Result<wasm::SessionResult> {
+        let mut rx = accessor.with(|mut access| -> Result<_> {
+            Ok(access
+                .get()
+                .table
+                .get(&this)
+                .context("session")?
+                .result_rx
+                .clone())
+        })?;
+        loop {
+            if let Some(finished) = rx.borrow_and_update().as_ref() {
+                return Ok(finished.to_wit());
+            }
+            if rx.changed().await.is_err() {
+                return Ok(
+                    SessionFinished::failed("the session's thread vanished".to_string()).to_wit(),
+                );
+            }
+        }
+    }
+}
+
+/// Runs an interactive session (component or core module) with streaming stdio,
+/// virtual terminal support, and cooperative + epoch-based cancellation.
+fn run_session(
+    engine: &Engine,
+    config: SessionConfig,
+    child_stdin: ChannelStdin,
+    child_stdout: ChannelStdout,
+    child_stderr: ChannelStdout,
+    stop_flag: Arc<AtomicBool>,
+    mut stop_rx: tokio::sync::oneshot::Receiver<()>,
+) -> SessionFinished {
+    if stop_flag.load(Ordering::Acquire) {
+        return SessionFinished::stopped(0);
+    }
+    let component = match &config.source {
+        SessionSource::Path(path) => {
+            if !path.is_file() {
+                return SessionFinished::failed(format!("no such file: {}", path.display()));
+            }
+            if crate::core_module::is_core_module_file(path).unwrap_or(false) {
+                let module = match crate::cache::load_module_variant(engine, path, config.debug, true)
+                {
+                    Ok(m) => m,
+                    Err(e) => return SessionFinished::failed(format!("{e:#}")),
+                };
+                return crate::core_module::run_session_module(
+                    engine,
+                    module,
+                    &config.invoke,
+                    &config.env,
+                    config.timeout,
+                    stop_flag,
+                );
+            }
+            match crate::cache::load_component_variant(engine, path, config.debug, true) {
+                Ok(c) => c,
+                Err(e) => return SessionFinished::failed(format!("{e:#}")),
+            }
+        }
+        SessionSource::Bytes(bytes) => {
+            if crate::core_module::is_core_module_bytes(bytes) {
+                let module = match wasmtime::Module::new(engine, bytes) {
+                    Ok(m) => m,
+                    Err(e) => return SessionFinished::failed(format!("{e:#}")),
+                };
+                return crate::core_module::run_session_module(
+                    engine,
+                    module,
+                    &config.invoke,
+                    &config.env,
+                    config.timeout,
+                    stop_flag,
+                );
+            }
+            match Component::new(engine, bytes) {
+                Ok(c) => c,
+                Err(e) => return SessionFinished::failed(format!("{e:#}")),
+            }
+        }
+    };
+
+    if stop_flag.load(Ordering::Acquire) {
+        return SessionFinished::stopped(0);
+    }
+
+    let mut wasi = WasiCtxBuilder::new();
+    wasi.args(&config.args);
+    if config.inherit_env {
+        wasi.envs(&crate::inherited_env_with(&config.env));
+    } else {
+        wasi.envs(&config.env);
+    }
+    for (guest, host) in &config.dirs {
+        if let Err(e) = wasi.preopened_dir(host, guest, FsPerms::ReadWrite) {
+            return SessionFinished::failed(format!("preopening {}: {e:#}", host.display()));
+        }
+    }
+    wasi.stdin(child_stdin);
+    wasi.stdout(child_stdout);
+    wasi.stderr(child_stderr);
+
+    let grant = if config.spawn || config.extensions {
+        Some(Grant {
+            path_map: config.dirs.clone(),
+            debug: config.debug,
+            spawn: config.spawn,
+            extensions: config.extensions,
+        })
+    } else {
+        None
+    };
+
+    let terminal_backend = match config.virtual_terminal {
+        Some(vt) => TerminalBackend::Virtual(vt),
+        None => TerminalBackend::None,
+    };
+
+    let mut store = Store::new(
+        engine,
+        ComponentState::new(engine, wasi.build(), grant).with_terminal(terminal_backend),
+    );
+    let linker = match linker_for(engine, &component) {
+        Ok(l) => l,
+        Err(e) => return SessionFinished::failed(format!("{e:#}")),
+    };
+    let _ = crate::engine::reserve_gc_heap(&mut store);
+    let _ = crate::engine::reserve_gc_heap_for_run(&mut store, &config.env);
+
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => return SessionFinished::failed(format!("failed to start a runtime: {e}")),
+    };
+
+    let t0 = Instant::now();
+    let deadline = config.timeout.map(|limit| t0 + limit);
+    let stop_for_cb = Arc::clone(&stop_flag);
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(move |_| {
+        if stop_for_cb.load(Ordering::Acquire)
+            || deadline.is_some_and(|limit| Instant::now() >= limit)
+        {
+            Ok(UpdateDeadline::Interrupt)
+        } else {
+            Ok(UpdateDeadline::Continue(1))
+        }
+    });
+
+    enum CallExit {
+        Completed(Result<Vec<Val>>),
+        Stopped,
+        TimedOut,
+    }
+
+    let exit = runtime.block_on(async {
+        let invoke_fut = async {
+            let instance: Instance = linker.instantiate_async(&mut store, &component).await?;
+            store.data_mut().component = Some(component.clone());
+            store.data_mut().instance = Some(instance);
+            let func = instance
+                .get_func(&mut store, &config.invoke)
+                .ok_or_else(|| format_err!("failed to find `{}` export", config.invoke))?;
+            let count = func.ty(&store).results().len();
+            let mut results = vec![Val::Bool(false); count];
+            func.call_async(&mut store, &[], &mut results).await?;
+            Ok(results)
+        };
+        if let Some(limit) = deadline {
+            let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(limit));
+            tokio::select! {
+                biased;
+                _ = &mut stop_rx => CallExit::Stopped,
+                _ = sleep => CallExit::TimedOut,
+                res = invoke_fut => CallExit::Completed(res),
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = &mut stop_rx => CallExit::Stopped,
+                res = invoke_fut => CallExit::Completed(res),
+            }
+        }
+    });
+
+    let call_nanos = t0.elapsed().as_nanos() as i64;
+    let (outcome, exit_code, result_text, message) = match exit {
+        CallExit::Stopped => (SessionOutcome::Stopped, -1, String::new(), "stopped".to_string()),
+        CallExit::TimedOut => (
+            SessionOutcome::TimedOut,
+            -1,
+            String::new(),
+            "stopped at its time limit".to_string(),
+        ),
+        CallExit::Completed(Ok(results)) => {
+            let code = match results.first() {
+                Some(Val::S32(code)) => *code,
+                Some(Val::U32(code)) => *code as i32,
+                _ => 0,
+            };
+            let text = results.first().map(format_val).unwrap_or_default();
+            (SessionOutcome::Returned, code, text, String::new())
+        }
+        CallExit::Completed(Err(e)) => {
+            if let Some(code) = crate::exit_code(&e) {
+                (SessionOutcome::Exited, code, String::new(), String::new())
+            } else if e.downcast_ref::<Trap>() == Some(&Trap::Interrupt) {
+                if stop_flag.load(Ordering::Acquire) {
+                    (SessionOutcome::Stopped, -1, String::new(), "stopped".to_string())
+                } else {
+                    (
+                        SessionOutcome::TimedOut,
+                        -1,
+                        String::new(),
+                        "stopped at its time limit".to_string(),
+                    )
+                }
+            } else {
+                let mut message = format!("{e:?}");
+                if let Some(bt) = e.downcast_ref::<wasmtime::WasmBacktrace>() {
+                    message.push_str(&format!("\nWasm Backtrace:\n{bt}"));
+                }
+                (SessionOutcome::Trapped, -1, String::new(), message)
+            }
+        }
+    };
+
+    drop(store);
+    drop(linker);
+    drop(component);
+    crate::trim_allocator();
+
+    SessionFinished {
+        outcome,
+        exit_code,
+        result_text,
+        message,
+        call_nanos,
+    }
+}
+
 /// Formats a component value the way `zena run` prints a program's
 /// return value: scalars plainly, anything else in its debug form.
 pub fn format_val(val: &Val) -> String {
@@ -1782,7 +2614,12 @@ fn read_hidden(_prompt: &str) -> std::io::Result<String> {
 
 impl terminal::Host for ComponentState {
     fn stdout_size(&mut self) -> Result<Option<terminal::Size>> {
-        Ok(crate::terminal::stdout_size().map(|(columns, rows)| terminal::Size { columns, rows }))
+        let size = match &self.terminal {
+            TerminalBackend::Host => crate::terminal::stdout_size(),
+            TerminalBackend::Virtual(vt) => Some(vt.size()),
+            TerminalBackend::None => None,
+        };
+        Ok(size.map(|(columns, rows)| terminal::Size { columns, rows }))
     }
 }
 
@@ -1790,7 +2627,12 @@ impl terminal::HostRawMode for ComponentState {
     fn enter(
         &mut self,
     ) -> Result<std::result::Result<Resource<crate::terminal::RawMode>, String>> {
-        Ok(match crate::terminal::RawMode::enter() {
+        let entered = match &self.terminal {
+            TerminalBackend::Host => crate::terminal::RawMode::enter(),
+            TerminalBackend::Virtual(vt) => crate::terminal::RawMode::enter_virtual(Arc::clone(vt)),
+            TerminalBackend::None => Err("stdin is not a terminal".into()),
+        };
+        Ok(match entered {
             Ok(raw) => Ok(self.table.push(raw)?),
             Err(why) => Err(why),
         })

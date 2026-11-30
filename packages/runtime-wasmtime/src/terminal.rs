@@ -15,21 +15,101 @@
 //! end with `std::process::exit` while the store that holds the
 //! resource is still alive.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Virtual terminal state shared between a parent `zena:host/wasm` session
+/// and the child component it runs.
+pub struct VirtualTerminal {
+    size: Mutex<(u16, u16)>,
+    raw_mode: AtomicBool,
+    events_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<bool>>>,
+}
+
+impl VirtualTerminal {
+    /// Creates a virtual terminal with initial `columns` and `rows`, returning
+    /// the shared terminal handle and the receiver of raw-mode transitions.
+    pub fn new(
+        columns: u16,
+        rows: u16,
+    ) -> (Arc<VirtualTerminal>, tokio::sync::mpsc::UnboundedReceiver<bool>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let vt = Arc::new(VirtualTerminal {
+            size: Mutex::new((columns, rows)),
+            raw_mode: AtomicBool::new(false),
+            events_tx: Mutex::new(Some(tx)),
+        });
+        (vt, rx)
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        *self.size.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn resize(&self, columns: u16, rows: u16) {
+        *self.size.lock().unwrap_or_else(|e| e.into_inner()) = (columns, rows);
+    }
+
+    pub fn is_raw_mode(&self) -> bool {
+        self.raw_mode.load(Ordering::Acquire)
+    }
+
+    fn emit_raw_mode(&self, active: bool) {
+        if let Some(tx) = self.events_tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let _ = tx.send(active);
+        }
+    }
+
+    /// Closes the raw-mode event channel when the child session ends.
+    pub fn close(&self) {
+        let _ = self.events_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+enum RawModeInner {
+    Host,
+    Virtual(Arc<VirtualTerminal>),
+}
+
 /// Stdin's terminal in raw mode, until this is dropped.
 pub struct RawMode {
-    _private: (),
+    inner: RawModeInner,
 }
 
 impl RawMode {
     /// Puts stdin's terminal in raw mode.
     pub fn enter() -> Result<RawMode, String> {
-        imp::enter(imp::STDIN).map(|()| RawMode { _private: () })
+        imp::enter(imp::STDIN).map(|()| RawMode {
+            inner: RawModeInner::Host,
+        })
+    }
+
+    /// Puts a virtual terminal in raw mode, notifying its parent session.
+    pub fn enter_virtual(vt: Arc<VirtualTerminal>) -> Result<RawMode, String> {
+        if vt
+            .raw_mode
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err("the terminal is already in raw mode".into());
+        }
+        vt.emit_raw_mode(true);
+        Ok(RawMode {
+            inner: RawModeInner::Virtual(vt),
+        })
     }
 }
 
 impl Drop for RawMode {
     fn drop(&mut self) {
-        imp::leave();
+        match &self.inner {
+            RawModeInner::Host => imp::leave(),
+            RawModeInner::Virtual(vt) => {
+                if vt.raw_mode.swap(false, Ordering::AcqRel) {
+                    vt.emit_raw_mode(false);
+                }
+            }
+        }
     }
 }
 
@@ -235,5 +315,35 @@ mod imp {
 
     pub fn size(_fd: i32) -> Option<(u16, u16)> {
         None
+    }
+}
+
+#[cfg(test)]
+mod virtual_tests {
+    use super::*;
+
+    #[test]
+    fn virtual_terminal_tracks_size_raw_mode_and_events() {
+        let (vt, mut rx) = VirtualTerminal::new(80, 24);
+        assert_eq!(vt.size(), (80, 24));
+        assert!(!vt.is_raw_mode());
+
+        vt.resize(120, 40);
+        assert_eq!(vt.size(), (120, 40));
+
+        let guard = RawMode::enter_virtual(Arc::clone(&vt)).unwrap();
+        assert!(vt.is_raw_mode());
+        assert_eq!(rx.try_recv().unwrap(), true);
+        assert_eq!(
+            RawMode::enter_virtual(Arc::clone(&vt)).err().unwrap(),
+            "the terminal is already in raw mode"
+        );
+
+        drop(guard);
+        assert!(!vt.is_raw_mode());
+        assert_eq!(rx.try_recv().unwrap(), false);
+
+        vt.close();
+        assert!(rx.try_recv().is_err());
     }
 }

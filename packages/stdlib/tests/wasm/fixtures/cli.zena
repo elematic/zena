@@ -1,21 +1,86 @@
 // Exercises what a run passes through WASI, compiled to a component by
 // the stdlib package's `build:fixtures` script:
 // - main writes "hello\n" to stdout and returns its argument count, or
-//   with first argument `spawn` runs a host process and returns its exit
-//   code (which needs the grant);
+//   dispatches on args[1]:
+//   - `spawn`: runs a host process and returns its exit code (needs grant);
+//   - `echo`: streams stdin chunks back on stdout and stderr until EOF;
+//   - `tty`: reports virtual terminal size, enters/exits raw mode, reads stdin;
+//   - `hang`: prints "ready" and sleeps for 60s to test cancellation/timeouts;
 // - `preopen` returns how many directories were handed over;
 // - `env` returns how many environment variables it sees;
 // - `exits` ends the component with exit(3).
 import { Future } from 'zena:async';
-import { exit, getArguments, getEnvironment } from 'zena:cli';
+import { exit, getArguments, getEnvironment, readStdin } from 'zena:cli';
+import { Some } from 'zena:core';
 import { getPreopens } from 'zena:fs';
+import { RawMode, Size, stdoutSize } from 'zena:host/terminal';
 import { run } from 'zena:process';
+import { milliseconds, sleep } from 'zena:time';
+
+async function runEcho(): Future<i32> {
+  var total = 0;
+  while (true) {
+    let chunk = await readStdin();
+    if (chunk == '') {
+      break;
+    }
+    total += chunk.length;
+    console.log(`out:${chunk}`);
+    console.error(`err:${chunk}`);
+  }
+  return total;
+}
+
+async function runTty(): Future<i32> {
+  let initial = stdoutSize();
+  if (initial is Some<Size>) {
+    console.log(`size:${initial.value.columns}x${initial.value.rows}`);
+  } else {
+    console.log('size:none');
+  }
+  match (RawMode.enter()) {
+    case (true, let raw): {
+      console.log('raw:ok');
+      let _ = await readStdin();
+      let after = stdoutSize();
+      if (after is Some<Size>) {
+        console.log(`resized:${after.value.columns}x${after.value.rows}`);
+      } else {
+        console.log('resized:none');
+      }
+    }
+    case (false, let err): {
+      console.log(`raw:err:${err}`);
+      return 1;
+    }
+  };
+  let _ = await readStdin();
+  console.log('done');
+  return 0;
+}
+
+async function runHang(): Future<i32> {
+  console.log('ready');
+  await sleep(milliseconds(60000 as i64));
+  return 0;
+}
 
 export async function main(): Future<i32> {
   let args = getArguments();
-  if (args.length > 1 && args[1] == 'spawn') {
-    let res = await run(['/bin/sh', '-c', 'exit 5']);
-    return res.exitCode;
+  if (args.length > 1) {
+    if (args[1] == 'spawn') {
+      let res = await run(['/bin/sh', '-c', 'exit 5']);
+      return res.exitCode;
+    }
+    if (args[1] == 'echo') {
+      return await runEcho();
+    }
+    if (args[1] == 'tty') {
+      return await runTty();
+    }
+    if (args[1] == 'hang') {
+      return await runHang();
+    }
   }
   console.log('hello');
   return args.length;

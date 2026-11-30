@@ -10,11 +10,24 @@
 //! import it never calls (AssemblyScript's `env.abort`) still runs.
 
 use std::path::Path;
-use std::time::Instant;
-use wasmtime::{Engine, Linker, Module, Store, Trap, Val};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use wasmtime::{Engine, Linker, Module, Store, Trap, UpdateDeadline, Val};
 
-use crate::component::{Outcome, RunConfig, RunFinished};
+use crate::component::{Outcome, RunConfig, RunFinished, SessionFinished, SessionOutcome};
 use crate::engine::{EPOCH_TICK, NO_DEADLINE};
+
+/// Whether `bytes` holds a core module rather than a component.
+pub fn is_core_module_bytes(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"\0asm") {
+        return bytes.len() >= 8 && bytes[6] == 0 && bytes[7] == 0;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => first_form(text) == Some("module"),
+        Err(_) => false,
+    }
+}
 
 /// Whether the file at `path` holds a core module rather than a
 /// component. In the binary format the two share the wasm magic and
@@ -23,13 +36,7 @@ use crate::engine::{EPOCH_TICK, NO_DEADLINE};
 /// `(module` or `(component`.
 pub fn is_core_module_file(path: &Path) -> std::io::Result<bool> {
     let bytes = std::fs::read(path)?;
-    if bytes.starts_with(b"\0asm") {
-        return Ok(bytes.len() >= 8 && bytes[6] == 0 && bytes[7] == 0);
-    }
-    Ok(match std::str::from_utf8(&bytes) {
-        Ok(text) => first_form(text) == Some("module"),
-        Err(_) => false,
-    })
+    Ok(is_core_module_bytes(&bytes))
 }
 
 /// The keyword that opens the first form of a text-format file, skipping
@@ -175,6 +182,78 @@ pub(crate) fn run(engine: &Engine, config: &RunConfig) -> RunFinished {
         message,
         stdout: Vec::new(),
         stderr: Vec::new(),
+        call_nanos,
+    }
+}
+
+/// Runs a compiled core module for an interactive `zena:host/wasm` session,
+/// honoring both explicit `stop_flag` cancellation and an optional `timeout`.
+pub(crate) fn run_session_module(
+    engine: &Engine,
+    module: Module,
+    invoke: &str,
+    env: &[(String, String)],
+    timeout: Option<Duration>,
+    stop_flag: Arc<AtomicBool>,
+) -> SessionFinished {
+    if stop_flag.load(Ordering::Acquire) {
+        return SessionFinished::stopped(0);
+    }
+    let mut store = Store::new(engine, ());
+    let deadline = timeout.map(|limit| Instant::now() + limit);
+    let stop_for_cb = Arc::clone(&stop_flag);
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(move |_| {
+        if stop_for_cb.load(Ordering::Acquire)
+            || deadline.is_some_and(|limit| Instant::now() >= limit)
+        {
+            Ok(UpdateDeadline::Interrupt)
+        } else {
+            Ok(UpdateDeadline::Continue(1))
+        }
+    });
+    let _ = crate::engine::reserve_gc_heap_for_run(&mut store, env);
+    let t0 = Instant::now();
+    let called = call_export(&mut store, &module, invoke);
+    let call_nanos = t0.elapsed().as_nanos() as i64;
+    let (outcome, exit_code, result_text, message) = match called {
+        Ok(results) => {
+            let code = match results.first() {
+                Some(Val::I32(code)) => *code,
+                _ => 0,
+            };
+            let text = results.first().map(format_val).unwrap_or_default();
+            (SessionOutcome::Returned, code, text, String::new())
+        }
+        Err(e) => {
+            if e.downcast_ref::<Trap>() == Some(&Trap::Interrupt) {
+                if stop_flag.load(Ordering::Acquire) {
+                    (SessionOutcome::Stopped, -1, String::new(), "stopped".to_string())
+                } else {
+                    (
+                        SessionOutcome::TimedOut,
+                        -1,
+                        String::new(),
+                        "stopped at its time limit".to_string(),
+                    )
+                }
+            } else {
+                let mut message = format!("{e:?}");
+                if let Some(bt) = e.downcast_ref::<wasmtime::WasmBacktrace>() {
+                    message.push_str(&format!("\nWasm Backtrace:\n{bt}"));
+                }
+                (SessionOutcome::Trapped, -1, String::new(), message)
+            }
+        }
+    };
+    drop(store);
+    drop(module);
+    crate::trim_allocator();
+    SessionFinished {
+        outcome,
+        exit_code,
+        result_text,
+        message,
         call_nanos,
     }
 }
