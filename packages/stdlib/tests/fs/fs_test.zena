@@ -9,8 +9,9 @@ import { equal, isTrue, isFalse, throws } from 'zena:assert';
 import {
   readFile, writeFile, exists, isFile, isDirectory, unlink, listDir, mkdir,
   rmdir, rename, stat, readFileBytes, writeFileBytes, glob, resolvePreopen,
-  DescriptorFlags, FsError, getPreopens, GlobOptions, FileType,
+  DescriptorFlags, FsError, NotFoundError, getPreopens, GlobOptions, FileType,
 } from 'zena:fs';
+import { Path } from 'zena:path';
 
 export let tests = suite('Filesystem', () => {
   test('getPreopens returns preopened directories', (ctx) => {
@@ -53,9 +54,10 @@ export let tests = suite('Filesystem', () => {
     isFalse(await isDirectory('/nowhere'));
   });
 
-  test('a missing file fails with an FsError naming the path', async (ctx) => {
+  test('a missing file fails with a NotFoundError naming the path', async (ctx) => {
     let failure = await readFailure('non-existent-file-12345.txt');
     isTrue(failure is FsError);
+    isTrue(failure is NotFoundError);
     isTrue((failure as FsError).message.contains('non-existent-file-12345.txt'));
   });
 
@@ -105,14 +107,14 @@ export let tests = suite('Filesystem', () => {
 
     // Test with cwd option
     let cwdOpts = new GlobOptions();
-    cwdOpts.cwd = 'packages/stdlib';
+    cwdOpts.cwd = new Path('packages/stdlib');
     let foundCwd = await glob('tests/path/*_test.zena', cwdOpts);
     isTrue(foundCwd.length > 0);
     equal(foundCwd[0], 'tests/path/path_test.zena');
 
     // Test with exclude
     let opts = new GlobOptions();
-    opts.cwd = 'packages/stdlib';
+    opts.cwd = new Path('packages/stdlib');
     let excludes = new GrowableArray<String>();
     excludes.push('**/path_test.zena');
     opts.exclude = excludes;

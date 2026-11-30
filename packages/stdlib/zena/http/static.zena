@@ -11,8 +11,8 @@
 
 import { Borrow, Own, Unmanaged } from 'zena:core';
 import {
-  Descriptor, DescriptorFlags, FileStat, FileType, FsError, FsErrorCode,
-  resolvePreopen
+  Descriptor, DescriptorFlags, FileStat, FileType, FsError, NameTooLongError,
+  NotDirectoryError, NotFoundError, resolvePreopen
 } from 'zena:fs';
 import { div } from 'zena:math';
 import { basename } from 'zena:path';
@@ -449,15 +449,13 @@ async function openFile(base: Unmanaged<Descriptor>, path: String): Future<Own<D
 /** 404 for a path that does not name a file, 500 for anything else;
  * an error that is not the file system's passes through. */
 function httpErrorOf(e: Error): Error {
-  if (!(e is FsError)) {
-    return e;
-  }
-  let code = e.code;
-  if (code == FsErrorCode.NotFound || code == FsErrorCode.NameTooLong ||
-      code == FsErrorCode.NotDirectory) {
+  if (e is NotFoundError || e is NameTooLongError || e is NotDirectoryError) {
     return new HttpError(404);
   }
-  return new HttpError(500);
+  if (e is FsError) {
+    return new HttpError(500);
+  }
+  return e;
 }
 
 /** Every `Accept-Encoding` value of a request, as one list. */

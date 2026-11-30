@@ -105,6 +105,22 @@ export function isAbsolute(path: String): boolean {
 }
 
 /**
+ * Returns true if `path` ends with a trailing '/' separator (excluding the
+ * root path '/').
+ *
+ * @example
+ * ```zena
+ * hasTrailingSlash('/a/b/') // true
+ * hasTrailingSlash('a/')    // true
+ * hasTrailingSlash('/')     // false
+ * hasTrailingSlash('/a/b')  // false
+ * ```
+ */
+export function hasTrailingSlash(path: String): boolean {
+  return path.length > 1 && path.getByteAt(path.length - 1) == 47;
+}
+
+/**
  * Splits `path` by the separator into non-empty segments using a two-pass
  * approach that returns a fixed-size array of PathSegments.
  *
@@ -433,6 +449,23 @@ export function stripPrefix(path: String, prefix: String): String | null {
 }
 
 /**
+ * Returns true if `path` lies strictly beneath `ancestor` at a directory
+ * boundary after normalization. Returns false when both paths normalize to
+ * the same location.
+ *
+ * @example
+ * ```zena
+ * isDescendant('/a/b/c', '/a')  // true
+ * isDescendant('/a/b', '/a/b')  // false
+ * isDescendant('/a/bc', '/a/b') // false
+ * ```
+ */
+export function isDescendant(path: String, ancestor: String): boolean {
+  let rest = stripPrefix(path, ancestor);
+  return rest != null && rest.length > 0;
+}
+
+/**
  * Computes the relative path from `from` to `to`.
  * If both paths resolve to the same location, returns '.'.
  *
@@ -556,6 +589,15 @@ export extension class Path on String {
   }
 
   /**
+   * True if this path ends with a trailing '/' separator (excluding '/').
+   */
+  hasTrailingSlash: boolean {
+    get {
+      return hasTrailingSlash(this as String);
+    }
+  }
+
+  /**
    * Returns a normalized copy of this path, preserving its concrete type.
    */
   normalize(): this {
@@ -634,6 +676,13 @@ export extension class Path on String {
       return new RelativePath.unchecked(result);
     }
     return null;
+  }
+
+  /**
+   * True if this path lies strictly beneath `ancestor` at a directory boundary.
+   */
+  isDescendantOf(ancestor: Path): boolean {
+    return isDescendant(this as String, ancestor as String);
   }
 
   /**

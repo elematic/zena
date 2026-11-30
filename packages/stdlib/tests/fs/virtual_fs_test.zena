@@ -1,0 +1,543 @@
+// VirtualFilesystem and Filesystem interface tests, including shared contract
+// tests executed against both VirtualFilesystem and defaultFilesystem.
+
+import { suite, test } from 'zena:test';
+import { equal, isTrue, isFalse } from 'zena:assert';
+import {
+  AlreadyExistsError, FileType, Filesystem, FsError, GlobOptions,
+  HostFilesystem, InvalidArgumentError, IsDirectoryError, NotDirectoryError,
+  NotEmptyError, NotFoundError, NotPermittedError, VirtualFilesystem,
+  defaultFilesystem,
+} from 'zena:fs';
+import { AbsolutePath, DirectoryPath, Path, RelativePath } from 'zena:path';
+
+async function expectError(
+  check: (e: FsError) => boolean,
+  action: () => Future<void>
+): Future<void> {
+  try {
+    await action();
+  } catch (e) {
+    isTrue(e is FsError);
+    isTrue(check(e as FsError), `unexpected FsError: ${(e as FsError).message}`);
+    return;
+  }
+  throw new Error('Expected FsError to be thrown');
+}
+
+function expectSyncError(check: (e: FsError) => boolean, action: () => void) {
+  try {
+    action();
+  } catch (e) {
+    isTrue(e is FsError);
+    isTrue(check(e as FsError), `unexpected FsError: ${(e as FsError).message}`);
+    return;
+  }
+  throw new Error('Expected FsError to be thrown');
+}
+
+async function removeTree(fs: Filesystem, path: Path): Future<void> {
+  if (!(await fs.exists(path))) {
+    return;
+  }
+  if (await fs.isDirectory(path)) {
+    for (let entry in await fs.listDir(path)) {
+      await removeTree(fs, path.join(new RelativePath(entry.name)));
+    }
+    await fs.rmdir(path);
+  } else {
+    await fs.unlink(path);
+  }
+}
+
+/**
+ * Shared contract verifying that `HostFilesystem` and `VirtualFilesystem`
+ * behave identically through the `Filesystem` interface.
+ */
+async function verifyFilesystemContract(fs: Filesystem, root: DirectoryPath): Future<void> {
+  await removeTree(fs, root);
+  await fs.mkdir(root);
+
+  // Text write / read / stat / overwrite.
+  let txtPath = root.file('hello.txt');
+  await fs.writeFile(txtPath, 'hello\nworld');
+  isTrue(await fs.exists(txtPath));
+  isTrue(await fs.isFile(txtPath));
+  isFalse(await fs.isDirectory(txtPath));
+  equal(await fs.readFile(txtPath), 'hello\nworld');
+
+  let txtStat = await fs.stat(txtPath);
+  equal(txtStat.fileType, FileType.RegularFile);
+  equal(txtStat.size, 11 as i64);
+  isTrue(txtStat.modified > (0 as i64));
+
+  await fs.writeFile(txtPath, 'short');
+  equal(await fs.readFile(txtPath), 'short');
+  equal((await fs.stat(txtPath)).size, 5 as i64);
+
+  // Binary write / read / empty file.
+  let binPath = root.file('data.bin');
+  let payload = new FixedArray<u8>(4, 0 as u8);
+  payload[0] = 0 as u8;
+  payload[1] = 127 as u8;
+  payload[2] = 128 as u8;
+  payload[3] = 255 as u8;
+  await fs.writeFileBytes(binPath, payload);
+  let readBin = await fs.readFileBytes(binPath);
+  equal(readBin.length, 4);
+  equal(readBin[0], 0 as u8);
+  equal(readBin[1], 127 as u8);
+  equal(readBin[2], 128 as u8);
+  equal(readBin[3], 255 as u8);
+
+  let emptyPath = root.file('empty.bin');
+  await fs.writeFileBytes(emptyPath, new FixedArray<u8>(0, 0 as u8));
+  equal((await fs.readFileBytes(emptyPath)).length, 0);
+
+  // Directories and listDir.
+  let subDir = root.dir('sub');
+  await fs.mkdir(subDir);
+  isTrue(await fs.exists(subDir));
+  isFalse(await fs.isFile(subDir));
+  isTrue(await fs.isDirectory(subDir));
+  equal((await fs.stat(subDir)).fileType, FileType.Directory);
+
+  await fs.writeFile(subDir.file('a.zena'), 'a');
+  await fs.writeFile(subDir.file('b.zena'), 'b');
+
+  let entries = await fs.listDir(subDir);
+  equal(entries.length, 2);
+  var sawA = false;
+  var sawB = false;
+  for (let entry in entries) {
+    equal(entry.fileType, FileType.RegularFile);
+    if (entry.name == 'a.zena') { sawA = true; }
+    if (entry.name == 'b.zena') { sawB = true; }
+  }
+  isTrue(sawA);
+  isTrue(sawB);
+
+  // Glob with cwd, braces, exclude, and exact match.
+  let otherDir = root.dir('other');
+  await fs.mkdir(otherDir);
+  await fs.writeFile(otherDir.file('c.zena'), 'c');
+
+  let globOpts = new GlobOptions();
+  globOpts.cwd = root;
+  let allZena = await fs.glob('**/*.zena', globOpts);
+  equal(allZena.length, 3);
+  equal(allZena[0].value, 'other/c.zena');
+  equal(allZena[1].value, 'sub/a.zena');
+  equal(allZena[2].value, 'sub/b.zena');
+
+  let braceMatch = await fs.glob('{sub,other}/*.zena', globOpts);
+  equal(braceMatch.length, 3);
+
+  let exOpts = new GlobOptions();
+  exOpts.cwd = root;
+  exOpts.exclude.push('**/b.zena');
+  let filtered = await fs.glob('**/*.zena', exOpts);
+  equal(filtered.length, 2);
+  equal(filtered[0].value, 'other/c.zena');
+  equal(filtered[1].value, 'sub/a.zena');
+
+  let exactFound = await fs.glob('sub/a.zena', globOpts);
+  equal(exactFound.length, 1);
+  equal(exactFound[0].value, 'sub/a.zena');
+
+  let exactMissing = await fs.glob('sub/missing.zena', globOpts);
+  equal(exactMissing.length, 0);
+
+  // Rename file (including replacing existing target) and directory.
+  await fs.rename(subDir.file('a.zena'), subDir.file('b.zena'));
+  isFalse(await fs.exists(subDir.file('a.zena')));
+  equal(await fs.readFile(subDir.file('b.zena')), 'a');
+
+  let movedDir = root.dir('moved');
+  await fs.rename(otherDir, movedDir);
+  isFalse(await fs.exists(otherDir));
+  isTrue(await fs.isDirectory(movedDir));
+  equal(await fs.readFile(movedDir.file('c.zena')), 'c');
+
+  // Error semantics.
+  await expectError((e) => e is NotFoundError, async () => {
+    await fs.readFile(root.file('does-not-exist.txt'));
+  });
+  await expectError((e) => e is NotFoundError, async () => {
+    await fs.stat(root.file('does-not-exist.txt'));
+  });
+  await expectError((e) => e is NotFoundError, async () => {
+    await fs.unlink(root.file('does-not-exist.txt'));
+  });
+  await expectError((e) => e is NotFoundError, async () => {
+    await fs.rmdir(root.dir('does-not-exist'));
+  });
+  await expectError((e) => e is NotFoundError, async () => {
+    await fs.writeFile(root.dir('no-such-dir').file('file.txt'), 'x');
+  });
+  await expectError((e) => e is AlreadyExistsError, async () => {
+    await fs.mkdir(subDir);
+  });
+  await expectError((e) => e is AlreadyExistsError, async () => {
+    await fs.mkdir(txtPath);
+  });
+  await expectError((e) => e is NotEmptyError, async () => {
+    await fs.rmdir(subDir);
+  });
+  await expectError((e) => e is NotDirectoryError, async () => {
+    await fs.listDir(txtPath);
+  });
+  await expectError((e) => e is NotDirectoryError, async () => {
+    await fs.rmdir(txtPath);
+  });
+  await expectError((e) => e is NotDirectoryError, async () => {
+    await fs.writeFile(txtPath.join(new RelativePath('child.txt')), 'x');
+  });
+  await expectError((e) => e is IsDirectoryError, async () => {
+    await fs.unlink(subDir);
+  });
+  await expectError((e) => e is IsDirectoryError, async () => {
+    await fs.writeFile(subDir, 'x');
+  });
+  await expectError((e) => e is IsDirectoryError, async () => {
+    await fs.readFile(subDir);
+  });
+
+  // Missing nested paths return false for predicates.
+  let nestedUnderFile = txtPath.join(new RelativePath('child.txt'));
+  isFalse(await fs.exists(nestedUnderFile));
+  isFalse(await fs.isFile(nestedUnderFile));
+  isFalse(await fs.isDirectory(nestedUnderFile));
+
+  // Clean up.
+  await removeTree(fs, root);
+  isFalse(await fs.exists(root));
+}
+
+/** Sample consumer accepting any `Filesystem`, defaulting to `defaultFilesystem`. */
+async function readGreeting(path: Path, fs: Filesystem = defaultFilesystem): Future<String> {
+  return await fs.readFile(path);
+}
+
+export let tests = suite('VirtualFilesystem and Filesystem', () => {
+  test('defaultFilesystem is a HostFilesystem satisfying Filesystem', () => {
+    isTrue(defaultFilesystem is HostFilesystem);
+    let fs: Filesystem = defaultFilesystem;
+    isTrue(fs is HostFilesystem);
+  });
+
+  test('shared Filesystem contract on VirtualFilesystem', async () => {
+    let vfs = new VirtualFilesystem();
+    await verifyFilesystemContract(vfs, new DirectoryPath('/contract'));
+  });
+
+  test('shared Filesystem contract on defaultFilesystem', async () => {
+    await verifyFilesystemContract(defaultFilesystem, new DirectoryPath('/tmp/zena-fs-contract-test'));
+  });
+
+  test('functions accepting Filesystem work with VirtualFilesystem', async () => {
+    let vfs = new VirtualFilesystem();
+    let greetingPath = new AbsolutePath('/greeting.txt');
+    vfs.addFile(greetingPath, 'hello from vfs');
+    equal(await readGreeting(greetingPath, vfs), 'hello from vfs');
+  });
+
+  test('cwd, chdir, and relative path resolution', async () => {
+    let vfs = new VirtualFilesystem({cwd: new AbsolutePath('/workspace/app')});
+    equal(vfs.cwd.value, '/workspace/app');
+    isTrue(await vfs.isDirectory(new AbsolutePath('/workspace')));
+    isTrue(await vfs.isDirectory(new AbsolutePath('/workspace/app')));
+
+    await vfs.writeFile(new RelativePath('main.zena'), 'export let answer = 42;');
+    equal(await vfs.readFile(new AbsolutePath('/workspace/app/main.zena')), 'export let answer = 42;');
+    equal(await vfs.readFile(new RelativePath('./main.zena')), 'export let answer = 42;');
+
+    vfs.chdir(new RelativePath('..'));
+    equal(vfs.cwd.value, '/workspace');
+    equal(await vfs.readFile(new RelativePath('app/main.zena')), 'export let answer = 42;');
+
+    vfs.chdir(new AbsolutePath('/workspace/app/../..'));
+    equal(vfs.cwd.value, '/');
+    equal(vfs.resolvePath(new RelativePath('a//b/../c')).value, '/a/c');
+    equal(vfs.resolvePath(new AbsolutePath('/../../x')).value, '/x');
+
+    expectSyncError((e) => e is NotFoundError, () => {
+      vfs.chdir(new AbsolutePath('/no-such-dir'));
+    });
+    expectSyncError((e) => e is NotDirectoryError, () => {
+      vfs.chdir(new AbsolutePath('/workspace/app/main.zena'));
+    });
+  });
+
+  test('synchronous seeding helpers create parents and validate types', async () => {
+    let vfs = new VirtualFilesystem();
+    let file = new AbsolutePath('/a/b/c.txt');
+    vfs.addFile(file, 'seeded');
+    equal(await vfs.readFile(file), 'seeded');
+    isTrue(await vfs.isDirectory(new AbsolutePath('/a')));
+    isTrue(await vfs.isDirectory(new AbsolutePath('/a/b')));
+
+    // Overwriting an existing file succeeds.
+    vfs.addFile(file, 'updated');
+    equal(await vfs.readFile(file), 'updated');
+
+    // Existing directory is idempotent for addDir.
+    vfs.addDir(new AbsolutePath('/a/b'));
+
+    // File in ancestor or target position throws NotDirectoryError / IsDirectoryError.
+    expectSyncError((e) => e is NotDirectoryError, () => {
+      vfs.addDir(new AbsolutePath('/a/b/c.txt/sub'));
+    });
+    expectSyncError((e) => e is NotDirectoryError, () => {
+      vfs.addFile(new AbsolutePath('/a/b/c.txt/sub.txt'), 'bad');
+    });
+    expectSyncError((e) => e is IsDirectoryError, () => {
+      vfs.addFile(new AbsolutePath('/a/b'), 'bad');
+    });
+  });
+
+  test('byte arrays are defensively copied on write and read', async () => {
+    let vfs = new VirtualFilesystem();
+    let input = new FixedArray<u8>(3, 0 as u8);
+    input[0] = 1 as u8;
+    input[1] = 2 as u8;
+    input[2] = 3 as u8;
+
+    let bufPath = new AbsolutePath('/buf.bin');
+    await vfs.writeFileBytes(bufPath, input);
+    input[0] = 99 as u8;
+
+    let firstRead = await vfs.readFileBytes(bufPath);
+    equal(firstRead[0], 1 as u8);
+    firstRead[1] = 88 as u8;
+
+    let secondRead = await vfs.readFileBytes(bufPath);
+    equal(secondRead[0], 1 as u8);
+    equal(secondRead[1], 2 as u8);
+    equal(secondRead[2], 3 as u8);
+
+    // Same for synchronous addFileBytes.
+    let seed = new FixedArray<u8>(2, 0 as u8);
+    seed[0] = 7 as u8;
+    seed[1] = 8 as u8;
+    let seedPath = new AbsolutePath('/seed.bin');
+    vfs.addFileBytes(seedPath, seed);
+    seed[0] = 42 as u8;
+    equal((await vfs.readFileBytes(seedPath))[0], 7 as u8);
+  });
+
+  test('clock option and logical timestamps advance on mutations', async () => {
+    var now = 1000 as i64;
+    let clocked = new VirtualFilesystem({
+      clock: () => {
+        now += 10 as i64;
+        return now;
+      },
+    });
+    let aPath = new AbsolutePath('/a.txt');
+    await clocked.writeFile(aPath, 'v1');
+    let t1 = (await clocked.stat(aPath)).modified;
+    equal(t1, 1020 as i64);
+
+    await clocked.writeFile(aPath, 'v2');
+    let t2 = (await clocked.stat(aPath)).modified;
+    equal(t2, 1030 as i64);
+
+    // Default logical clock monotonically increases.
+    let vfs = new VirtualFilesystem();
+    let xPath = new AbsolutePath('/x.txt');
+    await vfs.writeFile(xPath, '1');
+    let m1 = (await vfs.stat(xPath)).modified;
+    await vfs.writeFile(xPath, '2');
+    let m2 = (await vfs.stat(xPath)).modified;
+    isTrue(m2 > m1);
+  });
+
+  test('path edge cases: empty paths, dots, trailing slashes, and root guards', async () => {
+    let vfs = new VirtualFilesystem();
+    vfs.addFile(new AbsolutePath('/file.txt'), 'hi');
+    vfs.addDir(new AbsolutePath('/dir'));
+
+    // Empty path fails with NotFoundError.
+    await expectError((e) => e is NotFoundError, async () => {
+      await vfs.readFile(new Path(''));
+    });
+    isFalse(await vfs.exists(new Path('')));
+
+    // Traversing through missing or file before `..` fails.
+    await expectError((e) => e is NotFoundError, async () => {
+      await vfs.stat(new AbsolutePath('/missing/../file.txt'));
+    });
+    await expectError((e) => e is NotDirectoryError, async () => {
+      await vfs.stat(new AbsolutePath('/file.txt/../dir'));
+    });
+
+    // Trailing slash allowed on directories, rejected on files.
+    isTrue(await vfs.isDirectory(new AbsolutePath('/dir/')));
+    equal((await vfs.stat(new AbsolutePath('/dir/'))).fileType, FileType.Directory);
+    await expectError((e) => e is NotDirectoryError, async () => {
+      await vfs.readFile(new AbsolutePath('/file.txt/'));
+    });
+    await expectError((e) => e is IsDirectoryError, async () => {
+      await vfs.writeFile(new AbsolutePath('/new.txt/'), 'x');
+    });
+
+    // Root directory guards.
+    let root = new AbsolutePath('/');
+    await expectError((e) => e is AlreadyExistsError, async () => {
+      await vfs.mkdir(root);
+    });
+    await expectError((e) => e is IsDirectoryError, async () => {
+      await vfs.unlink(root);
+    });
+    await expectError((e) => e is NotEmptyError, async () => {
+      await vfs.rmdir(root);
+    });
+
+    let empty = new VirtualFilesystem();
+    await expectError((e) => e is NotPermittedError, async () => {
+      await empty.rmdir(root);
+    });
+  });
+
+  test('rename edge cases', async () => {
+    let vfs = new VirtualFilesystem();
+    let a = new AbsolutePath('/a.txt');
+    let emptyDir = new AbsolutePath('/empty');
+    let fullDir = new AbsolutePath('/full');
+    vfs.addFile(a, 'alpha');
+    vfs.addDir(emptyDir);
+    vfs.addFile(new AbsolutePath('/full/item.txt'), 'inside');
+
+    // Renaming a path to itself is a no-op.
+    await vfs.rename(a, new AbsolutePath('/./a.txt'));
+    equal(await vfs.readFile(a), 'alpha');
+
+    // Cannot rename file over directory or directory over file.
+    await expectError((e) => e is IsDirectoryError, async () => {
+      await vfs.rename(a, emptyDir);
+    });
+    await expectError((e) => e is NotDirectoryError, async () => {
+      await vfs.rename(emptyDir, a);
+    });
+
+    // Cannot rename directory over non-empty directory.
+    await expectError((e) => e is NotEmptyError, async () => {
+      await vfs.rename(emptyDir, fullDir);
+    });
+
+    // Can rename directory over empty directory.
+    await vfs.rename(fullDir, emptyDir);
+    isFalse(await vfs.exists(fullDir));
+    equal(await vfs.readFile(new AbsolutePath('/empty/item.txt')), 'inside');
+
+    // Cannot rename directory into its own subtree.
+    vfs.addDir(new AbsolutePath('/empty/nested'));
+    await expectError((e) => e is InvalidArgumentError, async () => {
+      await vfs.rename(emptyDir, new AbsolutePath('/empty/nested/child'));
+    });
+  });
+
+  test('glob from root directory with absolute and relative patterns', async () => {
+    let vfs = new VirtualFilesystem();
+    vfs.addFile(new AbsolutePath('/root.zena'), '');
+    vfs.addFile(new AbsolutePath('/src/a.zena'), '');
+    vfs.addFile(new AbsolutePath('/src/nested/b.zena'), '');
+    vfs.addFile(new AbsolutePath('/src/readme.md'), '');
+
+    let rootFiles = await vfs.glob('/*.zena');
+    equal(rootFiles.length, 1);
+    equal(rootFiles[0].value, '/root.zena');
+
+    let allFromRoot = await vfs.glob('**/*.zena');
+    equal(allFromRoot.length, 3);
+    equal(allFromRoot[0].value, 'root.zena');
+    equal(allFromRoot[1].value, 'src/a.zena');
+    equal(allFromRoot[2].value, 'src/nested/b.zena');
+
+    let opts = new GlobOptions();
+    opts.onlyFiles = false;
+    let dirsAndFiles = await vfs.glob('src*', opts);
+    equal(dirsAndFiles.length, 1);
+    equal(dirsAndFiles[0].value, 'src');
+  });
+
+  test('preopens option emulates WASI preopened directories', async () => {
+    let vfs = new VirtualFilesystem({
+      cwd: new AbsolutePath('/workspace'),
+      preopens: [new Path('.'), new AbsolutePath('/tmp')],
+    });
+    // Host seeding can write anywhere, including outside preopens.
+    vfs.addFile(new AbsolutePath('/secret/token.txt'), 'shh');
+    vfs.addFile(new AbsolutePath('/tmpfiles/other.txt'), 'not under /tmp');
+    vfs.addFile(new AbsolutePath('/workspace/app.zena'), 'workspace file');
+    vfs.addFile(new AbsolutePath('/tmp/sub/note.txt'), 'temp file');
+
+    // Relative paths resolve against the `.` preopen (`/workspace`).
+    equal(await vfs.readFile(new RelativePath('app.zena')), 'workspace file');
+    equal(await vfs.readFile(new RelativePath('./app.zena')), 'workspace file');
+    await vfs.writeFile(new RelativePath('new.txt'), 'created');
+    equal(await vfs.readFile(new RelativePath('new.txt')), 'created');
+
+    // Absolute preopen `/tmp` works, including `..` that stays inside `/tmp`.
+    equal(await vfs.readFile(new AbsolutePath('/tmp/sub/note.txt')), 'temp file');
+    equal(await vfs.readFile(new AbsolutePath('/tmp/sub/../sub/note.txt')), 'temp file');
+    isTrue(await vfs.isDirectory(new AbsolutePath('/tmp')));
+
+    // Paths outside preopens (and non-boundary prefix matches) do not exist.
+    isFalse(await vfs.exists(new AbsolutePath('/secret/token.txt')));
+    isFalse(await vfs.isFile(new AbsolutePath('/secret/token.txt')));
+    isFalse(await vfs.isDirectory(new AbsolutePath('/secret')));
+    isFalse(await vfs.exists(new AbsolutePath('/tmpfiles/other.txt')));
+    // `/workspace` was preopened as `.`, not as `/workspace`.
+    isFalse(await vfs.exists(new AbsolutePath('/workspace/app.zena')));
+
+    await expectError((e) => e is NotFoundError, async () => {
+      await vfs.readFile(new AbsolutePath('/secret/token.txt'));
+    });
+    await expectError((e) => e is NotFoundError, async () => {
+      await vfs.readFile(new AbsolutePath('/tmpfiles/other.txt'));
+    });
+
+    // `..` cannot climb above the matched preopen.
+    isFalse(await vfs.exists(new RelativePath('../secret/token.txt')));
+    isFalse(await vfs.exists(new AbsolutePath('/tmp/../secret/token.txt')));
+    await expectError((e) => e is NotPermittedError, async () => {
+      await vfs.readFile(new RelativePath('../secret/token.txt'));
+    });
+    await expectError((e) => e is NotPermittedError, async () => {
+      await vfs.readFile(new AbsolutePath('/tmp/../secret/token.txt'));
+    });
+    await expectError((e) => e is NotPermittedError, async () => {
+      await vfs.writeFile(new RelativePath('../escape.txt'), 'bad');
+    });
+    await expectError((e) => e is NotPermittedError, async () => {
+      await vfs.rename(new RelativePath('new.txt'), new RelativePath('../escape.txt'));
+    });
+
+    // Glob respects preopens.
+    let found = await vfs.glob('*.zena');
+    equal(found.length, 1);
+    equal(found[0].value, 'app.zena');
+    equal((await vfs.glob('/secret/*')).length, 0);
+  });
+
+  test('preopens fallback without dot and empty preopens', async () => {
+    // Without `.`, relative paths resolve against the first preopen.
+    let single = new VirtualFilesystem({preopens: [new AbsolutePath('/tmp')]});
+    await single.writeFile(new RelativePath('rel.txt'), 'in tmp');
+    equal(await single.readFile(new AbsolutePath('/tmp/rel.txt')), 'in tmp');
+    await expectError((e) => e is NotPermittedError, async () => {
+      await single.readFile(new RelativePath('../rel.txt'));
+    });
+
+    // Empty preopens deny all paths.
+    let none = new VirtualFilesystem({preopens: new GrowableArray<Path>()});
+    none.addFile(new AbsolutePath('/a.txt'), 'hidden');
+    isFalse(await none.exists(new AbsolutePath('/a.txt')));
+    isFalse(await none.exists(new RelativePath('a.txt')));
+    await expectError((e) => e is NotFoundError, async () => {
+      await none.readFile(new AbsolutePath('/a.txt'));
+    });
+  });
+});

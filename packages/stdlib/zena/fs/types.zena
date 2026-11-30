@@ -1,0 +1,220 @@
+/**
+ * Shared filesystem types, errors, and the `Filesystem` interface.
+ *
+ * Portable across targets: contains no WASI imports so both the host-backed
+ * `HostFilesystem` and the in-memory `VirtualFilesystem` share one contract.
+ */
+
+import { Path } from 'zena:path';
+
+// ============================================================================
+// Error Types
+// ============================================================================
+
+/** A failed file operation. */
+export sealed class FsError extends Error {
+  case AccessError, BadDescriptorError, AlreadyExistsError, NotFoundError,
+       IsDirectoryError, NotDirectoryError, NotEmptyError, ReadOnlyError,
+       InvalidSeekError, IoError, InvalidArgumentError, TooManyLinksError,
+       NameTooLongError, NoSpaceError, NotPermittedError
+
+  /** Short description of the failure kind. */
+  description: String;
+
+  new(what: String, this.description)
+    : super(if (what.length == 0) description else `${what}: ${description}`);
+
+  new withMessage(message: String, this.description) : super(message);
+}
+
+/** Permission denied. */
+export final class AccessError extends FsError {
+  new(what: String = '') : super(what, 'permission denied');
+  new withMessage(message: String) : super.withMessage(message, 'permission denied');
+}
+
+/** Bad file descriptor. */
+export final class BadDescriptorError extends FsError {
+  new(what: String = '') : super(what, 'bad descriptor');
+  new withMessage(message: String) : super.withMessage(message, 'bad descriptor');
+}
+
+/** File or directory already exists. */
+export final class AlreadyExistsError extends FsError {
+  new(what: String = '') : super(what, 'already exists');
+  new withMessage(message: String) : super.withMessage(message, 'already exists');
+}
+
+/** No such file or directory. */
+export final class NotFoundError extends FsError {
+  new(what: String = '') : super(what, 'no such file or directory');
+  new withMessage(message: String) : super.withMessage(message, 'no such file or directory');
+}
+
+/** Path refers to a directory where a non-directory was expected. */
+export final class IsDirectoryError extends FsError {
+  new(what: String = '') : super(what, 'is a directory');
+  new withMessage(message: String) : super.withMessage(message, 'is a directory');
+}
+
+/** Path component or target is not a directory. */
+export final class NotDirectoryError extends FsError {
+  new(what: String = '') : super(what, 'not a directory');
+  new withMessage(message: String) : super.withMessage(message, 'not a directory');
+}
+
+/** Directory is not empty. */
+export final class NotEmptyError extends FsError {
+  new(what: String = '') : super(what, 'directory not empty');
+  new withMessage(message: String) : super.withMessage(message, 'directory not empty');
+}
+
+/** Read-only file system. */
+export final class ReadOnlyError extends FsError {
+  new(what: String = '') : super(what, 'read-only file system');
+  new withMessage(message: String) : super.withMessage(message, 'read-only file system');
+}
+
+/** Invalid seek offset. */
+export final class InvalidSeekError extends FsError {
+  new(what: String = '') : super(what, 'invalid seek');
+  new withMessage(message: String) : super.withMessage(message, 'invalid seek');
+}
+
+/** I/O error. */
+export final class IoError extends FsError {
+  new(what: String = '') : super(what, 'I/O error');
+  new withMessage(message: String) : super.withMessage(message, 'I/O error');
+}
+
+/** Invalid argument. */
+export final class InvalidArgumentError extends FsError {
+  new(what: String = '') : super(what, 'invalid argument');
+  new withMessage(message: String) : super.withMessage(message, 'invalid argument');
+}
+
+/** Too many symbolic links encountered. */
+export final class TooManyLinksError extends FsError {
+  new(what: String = '') : super(what, 'too many links');
+  new withMessage(message: String) : super.withMessage(message, 'too many links');
+}
+
+/** Filename too long. */
+export final class NameTooLongError extends FsError {
+  new(what: String = '') : super(what, 'name too long');
+  new withMessage(message: String) : super.withMessage(message, 'name too long');
+}
+
+/** No space left on device. */
+export final class NoSpaceError extends FsError {
+  new(what: String = '') : super(what, 'no space left on device');
+  new withMessage(message: String) : super.withMessage(message, 'no space left on device');
+}
+
+/** Operation not permitted. */
+export final class NotPermittedError extends FsError {
+  new(what: String = '') : super(what, 'operation not permitted');
+  new withMessage(message: String) : super.withMessage(message, 'operation not permitted');
+}
+
+// ============================================================================
+// File Types
+// ============================================================================
+
+/** The kind of a directory entry or stat'd path. */
+export enum FileType {
+  Unknown,
+  BlockDevice,
+  CharacterDevice,
+  Directory,
+  RegularFile,
+  SymbolicLink,
+  Socket,
+}
+
+/** File metadata. */
+export type FileStat = {
+  fileType: FileType,
+  size: i64,
+  /** When the contents last changed, in nanoseconds since the Unix epoch. */
+  modified: i64,
+};
+
+/** A directory entry. */
+export type DirEntry = {
+  name: String,
+  fileType: FileType,
+};
+
+/** How `Descriptor.openAt` opens a path. */
+export enum DescriptorFlags {
+  Read,
+  Write,
+  ReadWrite,
+  MutateDirectory,
+}
+
+/** How `glob` searches. */
+export class GlobOptions {
+  var cwd: Path = new Path('.');
+  var onlyFiles: boolean = true;
+  var exclude = new GrowableArray<String>();
+}
+
+// ============================================================================
+// Filesystem Interface
+// ============================================================================
+
+/**
+ * Filesystem interface.
+ *
+ * Functions and classes that accept a `Filesystem` can run against the host
+ * WASI filesystem (`defaultFilesystem` / `HostFilesystem`), an in-memory
+ * `VirtualFilesystem`, or any custom implementation.
+ */
+export interface Filesystem {
+  /** The contents of a file, as text. */
+  readFile(path: Path): Future<String>;
+
+  /** The contents of a file, as bytes. */
+  readFileBytes(path: Path): Future<FixedArray<u8>>;
+
+  /** Write text to a file, creating or truncating it. */
+  writeFile(path: Path, content: String): Future<void>;
+
+  /** Write bytes to a file, creating or truncating it. */
+  writeFileBytes(path: Path, content: FixedArray<u8>): Future<void>;
+
+  /** The entries of a directory. `.` and `..` are not among them. */
+  listDir(path: Path): Future<Array<DirEntry>>;
+
+  /** Whether anything exists at a path. */
+  exists(path: Path): Future<boolean>;
+
+  /** Whether a regular file exists at a path. */
+  isFile(path: Path): Future<boolean>;
+
+  /** Whether a directory exists at a path. */
+  isDirectory(path: Path): Future<boolean>;
+
+  /** Create a directory. */
+  mkdir(path: Path): Future<void>;
+
+  /** Remove a file. */
+  unlink(path: Path): Future<void>;
+
+  /** Remove an empty directory. */
+  rmdir(path: Path): Future<void>;
+
+  /** Move a file or directory. */
+  rename(from: Path, to: Path): Future<void>;
+
+  /** The metadata of a path. */
+  stat(path: Path): Future<FileStat>;
+
+  /**
+   * The paths under `options.cwd` matching a glob pattern, sorted. A
+   * pattern with no wildcard names one path, reported if it exists.
+   */
+  glob(pattern: String, options: GlobOptions | null = null): Future<Array<Path>>;
+}
