@@ -1,0 +1,218 @@
+/**
+ * Compares this solver with Z3 on random formulas.
+ *
+ *   z3=$(nix build nixpkgs#z3 --no-link --print-out-paths)/bin/z3
+ *   zena -O2 run --allow-spawn packages/smt/bench/compare.zena --z3 $z3
+ *
+ * Two things are compared, each on formulas from a fixed seed:
+ *
+ * - **Answers.** Whether a random formula can be true, as `SmtSolver`
+ *   answers and as Z3 answers.
+ * - **Rewriting.** A random term and what `Rewriter` makes of it have to
+ *   be equal for every value. Z3 is asked for values where they differ,
+ *   and has to find none. This checks each rewriting for all values,
+ *   where the package's tests try a few.
+ *
+ * Z3 reads everything as one script and prints an answer per question.
+ * The program prints what it compared and exits with 1 if anything
+ * differed.
+ */
+
+import {ArgParser, OptionType} from 'zena:args';
+import {exit, getArguments} from 'zena:cli';
+import {fixed, parseI32} from 'zena:core';
+import {runWith} from 'zena:process';
+import {Answer, Rewriter, SmtLibWriter, SmtSolver, Sort, Term, Terms} from 'zena-lang:smt';
+import {Random, TermGenerator} from '../test/random-terms.zena';
+
+/** Widths for formulas with multiplication and division, which Z3 answers quickly when narrow. */
+let NARROW = [1, 2, 3, 5, 8, 13];
+let WIDTHS = [1, 2, 3, 5, 8, 13, 32, 64];
+
+/** This solver gives up on a formula after this many conflicts, and the formula is not compared. */
+let BUDGET: i64 = 200000;
+
+/** One question put to Z3, and the answer expected. */
+final class Question {
+  label: String;
+  expected: String;
+
+  new(this.label, this.expected);
+}
+
+function answerText(answer: Answer) {
+  return match (answer) {
+    case Answer.Satisfiable: 'sat'
+    case Answer.Unsatisfiable: 'unsat'
+    case Answer.Unknown: 'unknown'
+  };
+}
+
+/**
+ * This solver's answer to whether `formula` can be true, as Z3 would
+ * print it. A checked solver throws when an answer fails its own check;
+ * the error's message is returned then, which no answer of Z3 matches, so
+ * the question is reported.
+ */
+function ownAnswer(terms: Terms, formula: Term): String {
+  try {
+    return answerText(new SmtSolver(terms).check(fixed([formula]), BUDGET));
+  } catch (error) {
+    return `this solver's own check failed (${error.message})`;
+  }
+}
+
+/** Random formulas, answered here and written for Z3. */
+function askAnswers(
+  terms: Terms, script: SmtLibWriter, questions: GrowableArray<Question>, count: i32, seed: i64
+) {
+  let random = new Random(seed);
+  var skipped = 0;
+  for (var trial = 0; trial < count; trial += 1) {
+    let usesArithmetic = trial % 2 == 0;
+    let width = if (usesArithmetic) NARROW[trial % NARROW.length] else WIDTHS[trial % WIDTHS.length];
+    let generator = new TermGenerator(terms, width, random, usesArithmetic);
+    let formula = generator.flag(1 + (trial % 4));
+    let answer = ownAnswer(terms, formula);
+    if (answer == 'unknown') {
+      skipped += 1;
+      continue;
+    }
+    script.checkSatisfiableWith(fixed([formula]));
+    questions.push(new Question(`answer ${trial}, ${width} bits`, answer));
+  }
+  return skipped;
+}
+
+/** Random terms and their rewritings, written for Z3 to tell apart. */
+function askRewritings(
+  terms: Terms, script: SmtLibWriter, questions: GrowableArray<Question>, count: i32, seed: i64
+) {
+  let random = new Random(seed);
+  var unchanged = 0;
+  for (var trial = 0; trial < count; trial += 1) {
+    let usesArithmetic = trial % 2 == 0;
+    let width = if (usesArithmetic) NARROW[trial % NARROW.length] else WIDTHS[trial % WIDTHS.length];
+    let generator = new TermGenerator(terms, width, random, usesArithmetic);
+    let depth = 1 + (trial % 4);
+    let rewriter = new Rewriter(terms);
+    let vector = generator.vector(depth);
+    let simplerVector = rewriter.rewrite(vector);
+    if (simplerVector == vector) {
+      unchanged += 1;
+    } else {
+      script.checkSatisfiableWith(fixed([terms.distinct(vector, simplerVector)]));
+      questions.push(new Question(`rewriting of term ${trial}, ${width} bits`, 'unsat'));
+    }
+    let flag = generator.flag(depth);
+    let simplerFlag = rewriter.rewrite(flag);
+    if (simplerFlag == flag) {
+      unchanged += 1;
+    } else {
+      script.checkSatisfiableWith(fixed([terms.xor(flag, simplerFlag)]));
+      questions.push(new Question(`rewriting of formula ${trial}, ${width} bits`, 'unsat'));
+    }
+  }
+  return unchanged;
+}
+
+/** Equalities the polynomial rule decides, which random terms seldom contain. */
+function askIdentities(terms: Terms, script: SmtLibWriter, questions: GrowableArray<Question>) {
+  for (let width in [4, 8, 12]) {
+    let x = terms.variable('x', Sort.bitVector(width));
+    let y = terms.variable('y', Sort.bitVector(width));
+    let one = terms.bitVectorConstant(1, width);
+    let claims = [
+      terms.equal(terms.multiply(terms.add(x, one), y), terms.add(terms.multiply(x, y), y)),
+      terms.equal(
+        terms.multiply(terms.subtract(x, y), terms.add(x, y)),
+        terms.subtract(terms.multiply(x, x), terms.multiply(y, y))
+      ),
+      terms.equal(
+        terms.add(terms.multiply(terms.unsignedDivide(x, y), y), terms.unsignedRemainder(x, y)), x
+      ),
+      terms.equal(
+        terms.add(terms.multiply(terms.signedDivide(x, y), y), terms.signedRemainder(x, y)), x
+      ),
+      terms.equal(terms.add(x, one), x)
+    ];
+    for (let claim in claims) {
+      // Z3 answers about the claim as written. This solver answers after
+      // rewriting it, and the two have to agree.
+      let answer = ownAnswer(terms, terms.not(claim));
+      script.checkSatisfiableWith(fixed([terms.not(claim)]));
+      questions.push(new Question(`identity, ${width} bits`, answer));
+    }
+  }
+}
+
+/** Runs the comparison and returns the program's exit status. */
+async function compare(): Future<i32> {
+  let parser = new ArgParser(
+    {
+      name: 'compare',
+      help: 'Compare this solver and its rewriter with Z3 on random formulas',
+      options: {
+        'z3' => { help: 'Path of the z3 program' },
+        'count' => { help: 'How many random formulas of each kind (default 400)' },
+        'help' => { type: OptionType.Flag, abbr: 'h', help: 'Print this help' }
+      }
+    }
+  );
+  let args = parser.parse(getArguments(), 1);
+  if (args.getFlag('help') || !args.hasOption('z3')) {
+    console.log(parser.formatHelp());
+    return if (args.getFlag('help')) 0 else 2;
+  }
+  let z3 = args.getOption('z3') ?? 'z3';
+  let count = if (let (true, text) = args.getOption('count')) parseI32(text) ?? 400 else 400;
+
+  let terms = new Terms();
+  let script = new SmtLibWriter(terms);
+  // A question Z3 cannot answer in this time prints `unknown`, and is
+  // counted and not compared.
+  script.raw('(set-option :timeout 10000)');
+  let questions = new GrowableArray<Question>();
+  let skipped = askAnswers(terms, script, questions, count, 20261130);
+  let unchanged = askRewritings(terms, script, questions, count, 1130);
+  askIdentities(terms, script, questions);
+
+  let result = await runWith([z3, '-in'], {input: script.toString()});
+  let lines = new GrowableArray<String>();
+  for (let line in result.stdout.split('\n')) {
+    if (line == 'sat' || line == 'unsat' || line == 'unknown') {
+      lines.push(line);
+    } else if (!line.isEmpty) {
+      console.error(`z3: ${line}`);
+    }
+  }
+  if (lines.length != questions.length) {
+    console.error(`z3 answered ${lines.length} of ${questions.length} questions`);
+    console.error(result.stderr);
+    return 2;
+  }
+  var different = 0;
+  var unanswered = 0;
+  for (var index = 0; index < questions.length; index += 1) {
+    let question = questions[index];
+    if (lines[index] == 'unknown') {
+      unanswered += 1;
+    } else if (lines[index] != question.expected) {
+      different += 1;
+      console.log(`DIFFERENT: ${question.label}: expected ${question.expected}, z3 says ${lines[index]}`);
+    }
+  }
+  console.log(
+    `${questions.length} questions, ${different} answered differently, ` +
+      `${unanswered} that z3 gave up on, ${skipped} that this solver gave up on, ` +
+      `${unchanged} terms the rewriter left as they were`
+  );
+  return if (different == 0) 0 else 1;
+}
+
+export async function main(): Future<void> {
+  let code = await compare();
+  if (code != 0) {
+    exit(code);
+  }
+}

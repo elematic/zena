@@ -25,3 +25,5 @@
   multiplying both sides out as polynomials: `(x + 1) * y == x * y + y`
   and `(x / y) * y + x % y == x` are true without a search, at any
   width.
+- `SmtLibWriter`, which writes formulas as an SMT-LIB 2 script for
+  another solver to read.

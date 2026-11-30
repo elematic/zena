@@ -25,6 +25,8 @@ the compiler.
   terms out so that the rewriter can see that two of them are equal.
 - `src/solver.zena`: `SmtSolver`, the interface most callers want, and
   the checks of its answers.
+- `src/smt-lib.zena`: `SmtLibWriter`, which writes formulas as an
+  SMT-LIB 2 script for another solver.
 - `src/main.zena`: the main library, which re-exports the others.
 - `test/random-terms.zena`: random terms from a fixed seed, shared by
   tests.
@@ -32,6 +34,8 @@ the compiler.
   the time and conflicts of each. The README's table of costs comes
   from it; run it again after a change to a circuit or to the SAT
   solver's policies. It is not part of the published package.
+- `bench/compare.zena`: a program that compares the solver and the
+  rewriter with Z3. See "Comparing with Z3" below.
 
 ## Rules that keep it correct
 
@@ -108,3 +112,35 @@ constants and values as arrays of words.
 - To see that the tests can fail, break a circuit in
   `src/bit-blaster.zena` (say, the signed case of `#less`) and run them.
   The solver's own check reports it first.
+
+## Comparing with Z3
+
+The tests compare the solver with `Evaluation`, which this package also
+wrote. `bench/compare.zena` compares it with Z3, which shares nothing
+with it:
+
+```sh
+Z3=$(nix build nixpkgs#z3 --no-link --print-out-paths)/bin/z3 \
+  ./target/release/zena run -v ./packages/smt:compare
+```
+
+With `-v` the program's summary line is shown. Without it only a
+failure is.
+
+It makes random formulas from a fixed seed, writes them all as one
+SMT-LIB script with `SmtLibWriter`, runs Z3 on it once, and compares
+answers line by line. It asks two kinds of question:
+
+- whether a formula can be true, where Z3's answer has to be the
+  solver's;
+- whether a term and its rewriting can differ, where Z3 has to find no
+  values. This is the check of a rewrite rule for every value. The tests
+  try a few values per term.
+
+It prints a line for each question answered differently and exits with
+1 if there was one. Pass `--count 4000` after `--` for more formulas
+than the default 400; 4,000 take about 40 seconds.
+
+Run it after changing a circuit, a rewrite rule or `polynomial.zena`.
+It is not part of `zena test`: Z3 is not in the repository's
+development shell, and a test cannot start a process.

@@ -1,0 +1,263 @@
+/**
+ * Formulas in SMT-LIB 2, the format other solvers read.
+ *
+ * ```zena
+ * let script = new SmtLibWriter(terms);
+ * script.assert(terms.unsignedLess(x, y));
+ * script.checkSatisfiable();
+ * script.toString();
+ * // (set-logic QF_BV)
+ * // (declare-const x!0 (_ BitVec 32))
+ * // (declare-const y!1 (_ BitVec 32))
+ * // (define-fun t2 () Bool (bvult x!0 y!1))
+ * // (assert t2)
+ * // (check-sat)
+ * ```
+ *
+ * A term that is not a variable or a constant is written once, as a
+ * definition with a name, and named wherever it is used. The terms of a
+ * formula share their parts, and written out in full a formula can be
+ * exponentially longer than it is.
+ */
+
+import {StringBuilder} from 'zena:core';
+import {Sort} from './sort.zena';
+import {Term, TermKind, Terms} from './term.zena';
+
+/**
+ * Writes a script: declarations of the variables used, definitions of
+ * the terms used, and the commands asked for, in order.
+ */
+export final class SmtLibWriter {
+  #terms: Terms;
+  #out = new StringBuilder();
+  /** By term number: whether the term has been declared or defined. */
+  #written = new GrowableArray<boolean>();
+  /** Terms waiting for their arguments to be written. */
+  #pending = new GrowableArray<i32>();
+
+  new(terms: Terms) : #terms = terms {
+    this.#out.append('(set-logic QF_BV)\n');
+  }
+
+  /** `(assert formula)`, after whatever `formula` needs written first. */
+  assert(formula: Term): void requires (this.#terms.sort(formula).isBoolean) {
+    this.#define(formula);
+    this.#out.append('(assert ').append(this.#nameOf(formula)).append(')\n');
+  }
+
+  /** `(check-sat)` */
+  checkSatisfiable(): void {
+    this.#out.append('(check-sat)\n');
+  }
+
+  /**
+   * Asks whether `formulas` can all be true together with what is already
+   * asserted, and forgets them again: their definitions, then
+   * `(push 1)`, an `assert` for each, `(check-sat)` and `(pop 1)`.
+   */
+  checkSatisfiableWith(formulas: FixedArray<Term>): void {
+    for (let formula in formulas) {
+      this.#define(formula);
+    }
+    this.push();
+    for (let formula in formulas) {
+      this.assert(formula);
+    }
+    this.checkSatisfiable();
+    this.pop();
+  }
+
+  /**
+   * `(push 1)`: what is asserted from here on is forgotten at the matching
+   * `pop`. Declarations and definitions are written once and are not
+   * repeated after a `pop`, so write them outside: `define` does that for
+   * a term.
+   */
+  push(): void {
+    this.#out.append('(push 1)\n');
+  }
+
+  /** `(pop 1)` */
+  pop(): void {
+    this.#out.append('(pop 1)\n');
+  }
+
+  /** Declares or defines `term` and what it is built from, if not yet done. */
+  define(term: Term): void {
+    this.#define(term);
+  }
+
+  /** A command or option as text, on a line of its own. */
+  raw(line: String): void {
+    this.#out.append(line).append('\n');
+  }
+
+  /** How `term` is named in the script, once it has been written. */
+  nameOf(term: Term): String requires (this.#isWritten(term.index)) {
+    return this.#nameOf(term);
+  }
+
+  toString(): String {
+    return this.#out.toString();
+  }
+
+  #isWritten(index: i32): boolean {
+    return index < this.#written.length && this.#written[index];
+  }
+
+  #markWritten(index: i32): void {
+    let written = this.#written;
+    while (written.length <= index) {
+      written.push(false);
+    }
+    written[index] = true;
+  }
+
+  /** A variable's symbol, a constant's literal, or the name of a defined term. */
+  #nameOf(term: Term): String {
+    let terms = this.#terms;
+    let kind = terms.kind(term);
+    if (kind == TermKind.Variable) {
+      return variableSymbol(terms, term);
+    }
+    if (kind == TermKind.Constant) {
+      return constantLiteral(terms, term);
+    }
+    return `t${term.index}`;
+  }
+
+  #define(root: Term): void {
+    let terms = this.#terms;
+    let pending = this.#pending;
+    pending.push(root.index);
+    while (pending.length > 0) {
+      let index = pending[pending.length - 1];
+      if (this.#isWritten(index)) {
+        pending.pop();
+        continue;
+      }
+      let term = index as Term;
+      let count = terms.argumentCount(term);
+      var ready = true;
+      // The last argument goes on first, so that the first is written first.
+      if (count == 3 && !this.#isWritten(terms.third(term).index)) {
+        pending.push(terms.third(term).index);
+        ready = false;
+      }
+      if (count >= 2 && !this.#isWritten(terms.second(term).index)) {
+        pending.push(terms.second(term).index);
+        ready = false;
+      }
+      if (count >= 1 && !this.#isWritten(terms.first(term).index)) {
+        pending.push(terms.first(term).index);
+        ready = false;
+      }
+      if (ready) {
+        pending.pop();
+        this.#write(term);
+        this.#markWritten(index);
+      }
+    }
+  }
+
+  #write(term: Term): void {
+    let terms = this.#terms;
+    let out = this.#out;
+    let kind = terms.kind(term);
+    if (kind == TermKind.Constant) {
+      return;
+    }
+    let sort = terms.sort(term).toString();
+    if (kind == TermKind.Variable) {
+      out.append('(declare-const ').append(variableSymbol(terms, term)).append(' ').append(sort).append(')\n');
+      return;
+    }
+    out.append('(define-fun t').appendI32(term.index).append(' () ').append(sort).append(' (');
+    out.append(this.#operator(term));
+    let count = terms.argumentCount(term);
+    out.append(' ').append(this.#nameOf(terms.first(term)));
+    if (count >= 2) {
+      out.append(' ').append(this.#nameOf(terms.second(term)));
+    }
+    if (count == 3) {
+      out.append(' ').append(this.#nameOf(terms.third(term)));
+    }
+    out.append('))\n');
+  }
+
+  /** The SMT-LIB function a term applies, with its indices where it has them. */
+  #operator(term: Term): String {
+    let terms = this.#terms;
+    return match (terms.kind(term)) {
+      case TermKind.Not: 'not'
+      case TermKind.And: 'and'
+      case TermKind.Or: 'or'
+      case TermKind.Xor: 'xor'
+      case TermKind.Equal: '='
+      case TermKind.IfThenElse: 'ite'
+      case TermKind.BitNot: 'bvnot'
+      case TermKind.BitAnd: 'bvand'
+      case TermKind.BitOr: 'bvor'
+      case TermKind.BitXor: 'bvxor'
+      case TermKind.Negate: 'bvneg'
+      case TermKind.Add: 'bvadd'
+      case TermKind.Subtract: 'bvsub'
+      case TermKind.Multiply: 'bvmul'
+      case TermKind.UnsignedDivide: 'bvudiv'
+      case TermKind.UnsignedRemainder: 'bvurem'
+      case TermKind.SignedDivide: 'bvsdiv'
+      case TermKind.SignedRemainder: 'bvsrem'
+      case TermKind.ShiftLeft: 'bvshl'
+      case TermKind.LogicalShiftRight: 'bvlshr'
+      case TermKind.ArithmeticShiftRight: 'bvashr'
+      case TermKind.Concat: 'concat'
+      case TermKind.Extract: `(_ extract ${terms.extractHigh(term)} ${terms.extractLow(term)})`
+      case TermKind.ZeroExtend: `(_ zero_extend ${this.#addedBits(term)})`
+      case TermKind.SignExtend: `(_ sign_extend ${this.#addedBits(term)})`
+      case TermKind.UnsignedLess: 'bvult'
+      case TermKind.UnsignedLessOrEqual: 'bvule'
+      case TermKind.SignedLess: 'bvslt'
+      case TermKind.SignedLessOrEqual: 'bvsle'
+      case _: ''
+    };
+  }
+
+  /** How many bits an extension adds, which is what SMT-LIB's index says. */
+  #addedBits(term: Term): i32 {
+    let terms = this.#terms;
+    return terms.width(term) - terms.width(terms.first(term));
+  }
+}
+
+/**
+ * A variable's symbol: its name, with any character SMT-LIB does not
+ * allow in a symbol replaced, and its number, which keeps two variables
+ * of one name apart.
+ */
+function variableSymbol(terms: Terms, variable: Term): String {
+  let out = new StringBuilder();
+  for (let unit in terms.variableName(variable).utf8) {
+    let byte = unit as i32;
+    let isLetter = (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90);
+    let isDigit = byte >= 48 && byte <= 57;
+    out.appendByte(if (isLetter || isDigit || byte == 95 || byte == 46) byte else 95);
+  }
+  out.append('!').appendI32(terms.variableNumber(variable));
+  return out.toString();
+}
+
+/** `true`, `false`, or a bit-vector as its bits: `#b0101`. */
+function constantLiteral(terms: Terms, constant: Term): String {
+  let value = terms.constantValue(constant);
+  let sort = terms.sort(constant);
+  if (sort.isBoolean) {
+    return if (value != 0) 'true' else 'false';
+  }
+  let out = new StringBuilder();
+  out.append('#b');
+  for (var bit = sort.width - 1; bit >= 0; bit -= 1) {
+    out.append(if (((value >>> (bit as i64)) & 1) != 0) '1' else '0');
+  }
+  return out.toString();
+}
