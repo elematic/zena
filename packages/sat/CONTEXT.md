@@ -27,6 +27,8 @@ package does not depend on the compiler.
 - `src/main.zena`: the main library, which re-exports the others.
 - `test/formulas.zena`: random and pigeonhole formulas from fixed seeds,
   and a brute-force check, shared by the tests.
+- `bench/`: programs for measuring the solver, not part of the package
+  that is published. See "Measuring" below.
 
 ## Data layout
 
@@ -76,6 +78,12 @@ layout) must leave those counts alone. A change to a heuristic moves
 them, and then the test's numbers change with it and the comparison is
 between two different searches.
 
+`minisat_core` calls `simplify()` between reading the file and solving,
+and `bench/solve.zena` does the same. It matters for a file with unit
+clauses: the clauses they satisfy are then gone before `solve` sizes
+its limit on learned clauses from the number of clauses. Without that
+call 16 of the 73 structured benchmark instances searched differently.
+
 `minisat_core` is MiniSat without its preprocessor (variable elimination
 and subsumption), which this package does not have. The `minisat`
 binary with `-no-pre` runs the same search with one difference: before
@@ -84,6 +92,45 @@ first literal it learns at level 0 makes it remove satisfied clauses at
 once, where the core solver waits until it has propagated as many
 literals as the clauses hold. On 26 of SATLIB's 2,000 `uf50` and `uuf50`
 instances that changes the counts.
+
+## Measuring
+
+`bench/solve.zena` solves DIMACS files and prints a line of counts and
+times for each. Given MiniSat's binaries it runs `minisat_core` on the
+same file and says whether the two searches were the same, and with
+`--check` it replays each proof of unsatisfiability with `ProofChecker`.
+Its header comment lists the options and columns.
+
+```sh
+minisat=$(nix build nixpkgs#minisat --no-link --print-out-paths)/bin
+./target/release/zena -O2 run --allow-spawn --dir /path/to/cnf \
+  packages/sat/bench/solve.zena \
+  --minisat-core $minisat/minisat_core --minisat $minisat/minisat \
+  /path/to/cnf/*.cnf
+```
+
+- Build at `-O2`, and check `uptime` first: a timing on a busy machine
+  is noise.
+- MiniSat stops at the `%` line that ends SATLIB's files. Cut the file
+  there before giving it to MiniSat (`sed '/^%/,$d'`); the Zena reader
+  stops at it by itself.
+- `zena run` prints `main`'s result on a last line. `bench/generate.zena`
+  prints a formula, so drop that line when saving its output as a file.
+- `./target/release/zena run ./packages/sat:bench` runs the `zena bench`
+  suite `bench/random-unsat.json`: one fixed solve with no host imports
+  (`bench/random-unsat.zena`), sampled on wasmtime and, built for the
+  `js` target and run by `bench/run-on-node.js`, on Node's V8. It needs
+  `node` on the path, and it is the number to watch when the compiler's
+  code for array loops changes.
+
+No test builds the programs in `bench/`, so build them after changing
+the solver's interface.
+
+`README.md` has the results. The solver does the same work as MiniSat,
+so `perf stat -e instructions:u,cycles:u,branches:u,branch-misses:u` on
+both shows what the compiled code adds: on wasmtime four times the
+instructions with the same branch misses, most of it in the bounds and
+overflow checks of each array access.
 
 ## Proofs
 

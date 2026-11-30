@@ -1,0 +1,66 @@
+/**
+ * Prints one of the formulas of `test/formulas.zena` as DIMACS CNF.
+ * `zena run` prints `main`'s result, a `0`, on a last line of its own:
+ * remove it from a file made from the output, where it would read as an
+ * empty clause.
+ *
+ *   zena run packages/sat/bench/generate.zena random <seed> <variables> <clauses> <width>
+ *   zena run packages/sat/bench/generate.zena units <seed> <variables> <clauses> <units>
+ *   zena run packages/sat/bench/generate.zena pigeonhole <holes>
+ */
+
+import {parseI32, parseI64} from 'zena:core';
+import {getArguments} from 'zena:cli';
+import {toDimacs} from 'zena-lang:sat';
+import {
+  pigeonhole,
+  randomFormula,
+  randomFormulaWithUnits,
+} from '../test/formulas.zena';
+
+function number(text: String): i32 {
+  if (let (true, value) = parseI32(text)) {
+    return value;
+  }
+  throw new Error(`'${text}' is not a number`);
+}
+
+export function main(): i32 {
+  let args = getArguments();
+  try {
+    if (args.length == 6 && args[1] == 'random') {
+      let seed = parseI64(args[2]) ?? 0 as i64;
+      console.log(
+        toDimacs(
+          randomFormula(seed, number(args[3]), number(args[4]), number(args[5]))
+        )
+      );
+      return 0;
+    };
+    if (args.length == 6 && args[1] == 'units') {
+      let seed = parseI64(args[2]) ?? 0 as i64;
+      console.log(
+        toDimacs(
+          randomFormulaWithUnits(
+            seed,
+            number(args[3]),
+            number(args[4]),
+            number(args[5])
+          )
+        )
+      );
+      return 0;
+    };
+    if (args.length == 3 && args[1] == 'pigeonhole') {
+      console.log(toDimacs(pigeonhole(number(args[2]))));
+      return 0;
+    };
+  } catch (e) {
+    console.error(e.message);
+    return 2;
+  };
+  console.error(
+    'usage: generate random <seed> <variables> <clauses> <width> | units <seed> <variables> <clauses> <units> | pigeonhole <holes>'
+  );
+  return 2;
+}

@@ -13,3 +13,5 @@
 - `Proof`, the log of learned and deleted clauses a solver writes, in the
   DRAT format (`toDrat`, `parseDrat`), and `ProofChecker`, which replays
   one to confirm an "unsatisfiable" answer.
+- `Solver.simplify`, which removes the clauses that known literals
+  satisfy.
