@@ -1,0 +1,203 @@
+/**
+ * The log a solver writes while it works, from which its "unsatisfiable"
+ * answers can be checked without trusting the solver.
+ */
+
+import {Result, StringBuilder} from 'zena:core';
+import {Literal} from './literal.zena';
+import {ParseError, Scanner} from './scanner.zena';
+
+let LOWER_D = 100;
+
+/**
+ * A list of steps. Each step adds a clause that follows from the
+ * clauses before it, or deletes a clause.
+ *
+ * A solver given a `Proof` logs every clause it learns, in the order it
+ * learns them. Each has the property that makes it cheap to check:
+ * assume all its literals false, propagate units through the clauses so
+ * far, and a clause comes out all false. `ProofChecker` replays a proof
+ * that way. A deletion tells a checker that the solver no longer uses a
+ * clause, so the checker can stop propagating through it.
+ *
+ * `toDrat` writes the steps in the DRAT format that `drat-trim` and other
+ * checkers read: a clause as DIMACS numbers ended by 0, and a deletion as
+ * the same after `d`.
+ */
+export final class Proof {
+  // A step is a header word, the number of literals shifted left by one
+  // with the low bit set for a deletion, followed by the literals.
+  var #words = new FixedArray<i32>(256, 0);
+  var #size = 0;
+  /** Words dropped by `clear`, so that a position is still one after it. */
+  var #cleared: i64 = 0;
+
+  /** How many steps were logged, cleared ones included. */
+  var(#stepCount) stepCount: i64 = 0;
+  /** How many of the steps add a clause. */
+  var(#lemmaCount) lemmaCount: i64 = 0;
+
+  /** Logs a clause that follows from the clauses and steps before it. */
+  addLemma(literals: FixedArray<Literal>): void {
+    this.#append(false, literals, 0, literals.length);
+  }
+
+  /** Logs as a lemma the literals from index `start` up to `end`. */
+  addLemmaFrom(literals: FixedArray<Literal>, start: i32, end: i32): void {
+    this.#append(false, literals, start, end);
+  }
+
+  /** Logs that a clause with these literals, in any order, is no longer used. */
+  addDeletion(literals: FixedArray<Literal>): void {
+    this.#append(true, literals, 0, literals.length);
+  }
+
+  /** Logs as a deletion the literals from index `start` up to `end`. */
+  addDeletionFrom(literals: FixedArray<Literal>, start: i32, end: i32): void {
+    this.#append(true, literals, start, end);
+  }
+
+  /**
+   * The position after the last step. Positions count words from the
+   * first step ever logged, and `clear` does not move them.
+   */
+  end: i64 {
+    get {
+      return this.#cleared + (this.#size as i64);
+    }
+  }
+
+  /** The position of the oldest step still held. */
+  start: i64 {
+    get {
+      return this.#cleared;
+    }
+  }
+
+  /**
+   * The word at `position`: a step's header, or one of its literals. A
+   * header is the number of literals times two, plus one for a deletion,
+   * and the next step's header follows the literals.
+   */
+  word(position: i64): i32
+    requires (position >= this.#cleared && position < this.end)
+  {
+    return this.#words[position - this.#cleared as i32];
+  }
+
+  /**
+   * Drops the steps held, to free their memory once they have been
+   * written out or replayed. Counts and positions carry on.
+   */
+  clear(): void {
+    this.#cleared += this.#size as i64;
+    this.#size = 0;
+    this.#words = new FixedArray<i32>(256, 0);
+  }
+
+  /** The steps held, in DRAT's text format. */
+  toDrat(): String {
+    let out = new StringBuilder();
+    let words = this.#words;
+    var position = 0;
+    while (position < this.#size) {
+      let header = words[position];
+      let size = header >> 1;
+      if ((header & 1) == 1) {
+        out.append('d ');
+      }
+      for (let i in 1..size + 1) {
+        out.append(`${(words[position + i] as Literal).toDimacs()} `);
+      }
+      out.append('0\n');
+      position += 1 + size;
+    }
+    return out.toString();
+  }
+
+  #append(deletion: boolean, literals: FixedArray<Literal>, start: i32, end: i32): void {
+    let size = end - start;
+    let needed = this.#size + 1 + size;
+    if (needed > this.#words.length) {
+      var capacity = this.#words.length * 2;
+      while (capacity < needed) {
+        capacity *= 2;
+      }
+      let words = new FixedArray<i32>(capacity, 0);
+      for (let i in 0..this.#size) {
+        words[i] = this.#words[i];
+      }
+      this.#words = words;
+    }
+    let words = this.#words;
+    words[this.#size] = size << 1 | (if (deletion) 1 else 0);
+    for (let i in 0..size) {
+      words[this.#size + 1 + i] = literals[start + i] as i32;
+    }
+    this.#size = needed;
+    this.#stepCount += 1;
+    if (!deletion) {
+      this.#lemmaCount += 1;
+    }
+  }
+}
+
+/**
+ * Reads a proof from DRAT text: one step to a line, a clause as DIMACS
+ * numbers ended by 0, with `d` before a deletion.
+ */
+export function parseDrat(text: String): inline Result<Proof, ParseError> {
+  let proof = new Proof();
+  let scanner = new Scanner(text.utf8.toArray());
+  var literals = new FixedArray<Literal>(64, Literal.positive(0));
+  var size = 0;
+  var deletion = false;
+  var inStep = false;
+  while (true) {
+    scanner.skipWhiteSpace();
+    if (scanner.isAtEnd) {
+      break;
+    }
+    if (scanner.current() == LOWER_D && !inStep) {
+      deletion = true;
+      inStep = true;
+      scanner.position += 1;
+      continue;
+    }
+    match (scanner.number()) {
+      case (true, let number): {
+        if (number == 0) {
+          if (deletion) {
+            proof.addDeletionFrom(literals, 0, size);
+          } else {
+            proof.addLemmaFrom(literals, 0, size);
+          };
+          size = 0;
+          deletion = false;
+          inStep = false;
+        } else {
+          if (size == literals.length) {
+            let grown = new FixedArray<Literal>(size * 2, Literal.positive(0));
+            for (let i in 0..size) {
+              grown[i] = literals[i];
+            }
+            literals = grown;
+          };
+          literals[size] = Literal.fromDimacs(number);
+          size += 1;
+          inStep = true;
+        };
+      }
+      case (false, let message): {
+        return (false, new ParseError(scanner.line, message));
+      }
+    };
+  }
+  if (inStep) {
+    return (false, new ParseError(
+      scanner.line,
+      'the last step does not end with 0'
+    ));
+  }
+  return (true, proof);
+}
