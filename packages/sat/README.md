@@ -38,6 +38,10 @@ if (solver.solve() == Answer.Satisfiable) {
   `value(variable)`, `isTrue(literal)` and `model()` read the assignment.
 - Variables and clauses can be added after `solve`, and `solve` called
   again. The solver keeps the clauses it learned.
+- `simplify()` removes the clauses that literals already known satisfy.
+  `solve` does this as it goes; calling it first, after adding clauses
+  that include single literals, lets `solve` size its store of learned
+  clauses from the clauses that are left.
 - `conflicts`, `decisions`, `propagations` and `restarts` count the work
   done so far.
 
@@ -159,6 +163,62 @@ The search follows [MiniSat](http://minisat.se) 2.2 step for step. On
 the same clauses, this solver and MiniSat's `minisat_core` report the
 same numbers of conflicts, decisions and propagations, and the tests
 check that on four formulas.
+
+## Speed
+
+Because the search is MiniSat's, the two solvers do the same work on a
+formula, and the ratio of their times is the cost of running it as Zena
+compiled to WebAssembly GC. Measured on 30 November 2026, built at
+`-O2` and run by `zena` (wasmtime 50), against the `minisat_core` of
+nixpkgs' MiniSat 2.2.1. Times are for solving, without reading the
+file.
+
+| Instances                                | Count | Zena    | MiniSat | Ratio |
+| ---------------------------------------- | ----- | ------- | ------- | ----- |
+| SATLIB `uf200`, satisfiable              | 100   | 8.0 s   | 4.6 s   | 1.72  |
+| SATLIB `uuf200`, unsatisfiable           | 99    | 22.4 s  | 13.0 s  | 1.72  |
+| SATLIB `uf250`, satisfiable              | 100   | 92.6 s  | 53.7 s  | 1.72  |
+| SATLIB `uuf250`, unsatisfiable           | 100   | 414.3 s | 241.1 s | 1.72  |
+| Bit-vector problems                      | 12    | 62.5 s  | 36.0 s  | 1.73  |
+| Bounded model checking, hardware and not | 16    | 144.8 s | 84.2 s  | 1.72  |
+| Hardware verification                    | 17    | 76.2 s  | 44.0 s  | 1.73  |
+| Equivalence checking (miters)            | 17    | 95.0 s  | 53.9 s  | 1.76  |
+| Software verification                    | 11    | 12.9 s  | 6.9 s   | 1.87  |
+
+Every instance was solved, and on every one the two solvers counted the
+same restarts, conflicts, decisions and propagations. The structured
+instances are from the SAT competitions' archive
+(<https://benchmark-database.de>), chosen as those of six families that
+MiniSat solves in under 20 seconds. On the random instances the solver
+does 5 to 6 million propagations a second, and by family 7 to 14
+million on the structured ones.
+
+On V8 the same code is faster. `zena run ./packages/sat:bench` times
+one fixed solve (an unsatisfiable formula of 200 variables, 43,301
+conflicts) on both engines with `zena bench`: 292.6 ms on wasmtime and
+200.2 ms on Node 26's V8, each the mean of 30 samples. MiniSat takes
+171 ms for it, so V8 is at 1.17 times MiniSat and wasmtime at 1.71.
+
+The difference between the engines is in how an array element is read.
+`perf stat` on one instance shows wasmtime running four times MiniSat's
+instructions and seven times its branches, with the same number of
+mispredicted branches and cache misses: the extra instructions are
+checks that never fail. Wasmtime compiles each read or write of an
+array element to about 18 instructions, among them a null check, the
+bounds check, and three overflow checks on the element's address.
+
+Each of the 247 "unsatisfiable" answers in these runs was solved again
+with a proof, and `ProofChecker` accepted every one. Logging the proof
+slows the solver by about 1.5%. Checking a proof takes about four
+fifths of the solving time on the random instances and, at the median,
+1.4 times the solving time on the structured ones. `drat-trim` verified
+the 30 proofs given to it as DRAT files.
+
+Reading a file and adding its clauses is slower than in MiniSat by more:
+13.4 s against 2.9 s over the 73 structured files, the largest of which
+has 4.7 million clauses.
+
+[CONTEXT.md](CONTEXT.md) says how to run the measurements.
 
 ## MiniSat's license
 

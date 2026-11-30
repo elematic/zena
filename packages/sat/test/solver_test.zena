@@ -5,12 +5,14 @@ import {
   bruteForceSatisfiable,
   pigeonhole,
   randomFormula,
+  randomFormulaWithUnits,
 } from './formulas.zena';
 
 /** Solves `formula` in a new solver, and checks a satisfying assignment against it. */
 function solved(formula: Formula) {
   let solver = new Solver();
   formula.addTo(solver);
+  solver.simplify();
   if (solver.solve() == Answer.Satisfiable) {
     isTrue(
       formula.isSatisfiedBy(solver.model()),
@@ -197,6 +199,32 @@ export let tests = suite(
     );
 
     test(
+      'simplify removes what the known literals settle',
+      () => {
+        let solver = new Solver();
+        let a = Literal.positive(solver.newVariable());
+        let b = Literal.positive(solver.newVariable());
+        let c = Literal.positive(solver.newVariable());
+        let d = Literal.positive(solver.newVariable());
+        solver.addTernary(a, b, c);
+        solver.addTernary(a.negated(), b, d);
+        solver.addTernary(b.negated(), c, d);
+        solver.addUnit(a);
+        equal(solver.clauseCount, 3);
+        // With a true, the first clause is satisfied and the second is b or d.
+        isTrue(solver.simplify());
+        equal(solver.clauseCount, 2);
+        isTrue(solver.solve() == Answer.Satisfiable);
+        isTrue(solver.value(a.variable));
+        isTrue(solver.value(b.variable) || solver.value(d.variable));
+        solver.addUnit(b.negated());
+        solver.addUnit(d.negated());
+        isFalse(solver.simplify());
+        isFalse(solver.isConsistent);
+      }
+    );
+
+    test(
       'agrees with trying every assignment',
       () => {
         // 12 variables, from 30 clauses (nearly all satisfiable) to 70
@@ -287,6 +315,32 @@ export let tests = suite(
           13097,
           156631,
           46
+        );
+      }
+    );
+
+    test(
+      'searches as MiniSat does on a formula with unit clauses',
+      () => {
+        // `minisat_core` calls `simplify` between reading a file and
+        // solving it. Units in the file satisfy clauses, and with those
+        // removed first `solve` starts with a lower limit on learned clauses.
+        // Without the call these two take 3,405 and 1,631 conflicts.
+        searchesLikeMiniSat(
+          randomFormulaWithUnits(62, 260, 1000, 10),
+          Answer.Unsatisfiable,
+          3694,
+          4564,
+          178139,
+          19
+        );
+        searchesLikeMiniSat(
+          randomFormulaWithUnits(47, 260, 1000, 10),
+          Answer.Satisfiable,
+          2056,
+          2717,
+          96470,
+          14
         );
       }
     );

@@ -1,0 +1,288 @@
+/**
+ * Solves DIMACS CNF files, optionally next to native MiniSat, and prints
+ * one tab-separated line for each, with a header line first and a
+ * summary on standard error.
+ *
+ *   zena -O2 run --allow-spawn --dir <dir> packages/sat/bench/solve.zena [options] <file.cnf>...
+ *
+ * `--help` lists the options. The columns:
+ *
+ *   file
+ *   answer        SAT, UNSAT or UNKNOWN; WRONG for an assignment that
+ *                 leaves a clause of the file unsatisfied
+ *   load_ms       reading the bytes into a `Formula` and adding its
+ *                 clauses to the solver
+ *   solve_ms      `Solver.simplify` and `Solver.solve`
+ *   conflicts, decisions, propagations, restarts
+ *   lemmas        clauses the proof adds, or 0 without a proof
+ *   check         ok or REJECTED from the checker, or - when it did not run
+ *   check_ms
+ *   native_load_ms, native_solve_ms
+ *                 MiniSat's CPU time reading the file, and the rest of
+ *                 its CPU time (its whole CPU time without --minisat)
+ *   native_conflicts, native_propagations
+ *   search        same when MiniSat's answer, restarts, conflicts,
+ *                 decisions and propagations all equal the solver's,
+ *                 DIFF when they do not, - without --minisat-core
+ *
+ * The program exits with 1 after a WRONG, a REJECTED or a DIFF, and with
+ * 2 for a file it cannot read.
+ */
+
+import {ArgParser, OptionType} from 'zena:args';
+import {parseF64, parseI64} from 'zena:core';
+import {getArguments} from 'zena:cli';
+import {readFileBytes, writeFile} from 'zena:fs';
+import {I64_MAX} from 'zena:math';
+import {basename} from 'zena:path';
+import {run} from 'zena:process';
+import {monotonic} from 'zena:time';
+import {
+  Answer,
+  Proof,
+  ProofChecker,
+  Solver,
+  parseDimacsBytes,
+} from 'zena-lang:sat';
+
+/** A solver's answer for a file, as the `answer` column spells it. */
+enum Verdict {
+  Satisfiable = 'SAT',
+  Unsatisfiable = 'UNSAT',
+  Unknown = 'UNKNOWN',
+  /** An assignment that leaves a clause of the file unsatisfied. */
+  Wrong = 'WRONG'
+}
+
+/** What the proof checker said, as the `check` column spells it. */
+enum Checked {
+  NotRun = '-',
+  Accepted = 'ok',
+  Rejected = 'REJECTED'
+}
+
+/** Whether MiniSat's search was the solver's, as the `search` column spells it. */
+enum Search {
+  NotCompared = '-',
+  Same = 'same',
+  Different = 'DIFF'
+}
+
+/**
+ * What MiniSat printed about one run. A count it did not print is -1.
+ *
+ * A case class and not a record type because an async function cannot
+ * return this record yet (#1368).
+ */
+class NativeRun(verdict: Verdict, cpuMilliseconds: f64, restarts: i64, conflicts: i64, decisions: i64, propagations: i64)
+
+function millisecondsSince(start: i64) {
+  return ((monotonic() as i64) - start as f64) / 1000000.0;
+}
+
+/** The first word after the colon of a line such as `conflicts : 608497 (196603 /sec)`. */
+function wordAfterColon(line: String) {
+  let parts = line.split(':');
+  if (parts.length < 2) {
+    return '';
+  }
+  for (let word in parts[1].trim().split(' ')) {
+    if (!word.isEmpty) {
+      return word;
+    }
+  }
+  return '';
+}
+
+function countAfterColon(line: String) {
+  return parseI64(wordAfterColon(line)) ?? -1 as i64;
+}
+
+async function runMiniSat(argv: FixedArray<String>): Future<NativeRun> {
+  var verdict = Verdict.Unknown;
+  var cpuMilliseconds = 0.0;
+  var restarts: i64 = -1;
+  var conflicts: i64 = -1;
+  var decisions: i64 = -1;
+  var propagations: i64 = -1;
+  let output = await run(argv);
+  for (let line in output.stdout.split('\n')) {
+    if (line.startsWith('restarts')) {
+      restarts = countAfterColon(line);
+    } else if (line.startsWith('conflicts')) {
+      conflicts = countAfterColon(line);
+    } else if (line.startsWith('decisions')) {
+      decisions = countAfterColon(line);
+    } else if (line.startsWith('propagations')) {
+      propagations = countAfterColon(line);
+    } else if (line.startsWith('CPU time')) {
+      cpuMilliseconds = parseF64(wordAfterColon(line)) * 1000.0;
+    } else if (line.startsWith('SATISFIABLE')) {
+      verdict = Verdict.Satisfiable;
+    } else if (line.startsWith('UNSATISFIABLE')) {
+      verdict = Verdict.Unsatisfiable;
+    }
+  }
+  return new NativeRun(
+    verdict,
+    cpuMilliseconds,
+    restarts,
+    conflicts,
+    decisions,
+    propagations
+  );
+}
+
+export async function main(): Future<i32> {
+  let parser = new ArgParser(
+    {
+      name: 'solve',
+      help: 'Solve DIMACS CNF files and print a tab-separated line for each',
+      options: {
+        'check' => {
+          type: OptionType.Flag,
+          help: 'Log a proof and replay it with ProofChecker'
+        },
+        'drat' => {
+          help: 'Log a proof and write it to <dir>/<file name>.drat'
+        },
+        'budget' => { help: 'Give up after this many conflicts' },
+        'minisat-core' => {
+          help: 'Path of MiniSat\'s minisat_core, to run on each file as well'
+        },
+        'minisat' => {
+          help: 'Path of MiniSat\'s minisat, to time its reading of each file alone'
+        },
+        'help' => { type: OptionType.Flag, abbr: 'h', help: 'Print this help' }
+      }
+    }
+  );
+  let args = parser.parse(getArguments(), 1);
+  if (args.getFlag('help')) {
+    console.log(parser.formatHelp());
+    return 0;
+  }
+  let check = args.getFlag('check');
+  let budget = if (let (true, text) = args.getOption(
+    'budget'
+  )) parseI64(text) ?? I64_MAX else I64_MAX;
+
+  console.log(
+    'file\tanswer\tload_ms\tsolve_ms\tconflicts\tdecisions\tpropagations\trestarts\tlemmas\tcheck\tcheck_ms\tnative_load_ms\tnative_solve_ms\tnative_conflicts\tnative_propagations\tsearch'
+  );
+
+  var failed = false;
+  var solved = 0;
+  var differing = 0;
+  var totalSolve = 0.0;
+  var totalNative = 0.0;
+  var totalCheck = 0.0;
+  var totalConflicts: i64 = 0;
+  var totalPropagations: i64 = 0;
+  for (let path in args.rest) {
+    let proof = if (check || args.hasOption('drat')) new Proof() else null;
+
+    let loadStart = monotonic() as i64;
+    let formula = match (parseDimacsBytes(await readFileBytes(path))) {
+      case (true, let formula): formula
+      case (false, let error): {
+        console.error(`${path}:${error.line}: ${error.message}`);
+        return 2;
+      }
+    };
+    let solver = new Solver(proof);
+    formula.addTo(solver);
+    let loadTime = millisecondsSince(loadStart);
+
+    let solveStart = monotonic() as i64;
+    // As MiniSat's program does between reading the file and solving.
+    solver.simplify();
+    let answer = solver.solve([], budget);
+    let solveTime = millisecondsSince(solveStart);
+
+    let verdict = match (answer) {
+      case Answer.Satisfiable: if (formula.isSatisfiedBy(
+        solver.model()
+      )) Verdict.Satisfiable else Verdict.Wrong
+      case Answer.Unsatisfiable: Verdict.Unsatisfiable
+      case Answer.Unknown: Verdict.Unknown
+    };
+
+    var lemmas: i64 = 0;
+    var checked = Checked.NotRun;
+    var checkTime = 0.0;
+    if (proof != null) {
+      lemmas = proof.lemmaCount;
+      if (let (true, directory) = args.getOption('drat')) {
+        await writeFile(`${directory}/${basename(path)}.drat`, proof.toDrat());
+      }
+      if (check && answer == Answer.Unsatisfiable) {
+        let checkStart = monotonic() as i64;
+        let checker = new ProofChecker();
+        checker.addFormula(formula);
+        let accepted = checker.replay(proof) && checker.isRefuted;
+        checkTime = millisecondsSince(checkStart);
+        checked = if (accepted) Checked.Accepted else Checked.Rejected;
+      }
+    }
+
+    var nativeLoad = 0.0;
+    var nativeSolve = 0.0;
+    var nativeConflicts: i64 = 0;
+    var nativePropagations: i64 = 0;
+    var search = Search.NotCompared;
+    if (let (true, miniSatCore) = args.getOption('minisat-core')) {
+      let native = await runMiniSat([miniSatCore, path]);
+      if (let (true, miniSat) = args.getOption('minisat')) {
+        let reading = await runMiniSat([miniSat, '-no-pre', '-no-solve', path]);
+        nativeLoad = reading.cpuMilliseconds;
+      }
+      nativeSolve = native.cpuMilliseconds - nativeLoad;
+      nativeConflicts = native.conflicts;
+      nativePropagations = native.propagations;
+      let same = native.verdict == verdict
+        && native.restarts == solver.restarts
+        && native.conflicts == solver.conflicts
+        && native.decisions == solver.decisions
+        && native.propagations == solver.propagations;
+      search = if (same) Search.Same else Search.Different;
+    }
+
+    if (search == Search.Different) {
+      differing += 1;
+    }
+    failed = failed
+      || verdict == Verdict.Wrong
+      || checked == Checked.Rejected
+      || search == Search.Different;
+    if (answer != Answer.Unknown) {
+      solved += 1;
+    }
+    totalSolve += solveTime;
+    totalNative += nativeSolve;
+    totalCheck += checkTime;
+    totalConflicts += solver.conflicts;
+    totalPropagations += solver.propagations;
+    console.log(
+      `${path}\t${verdict as String}\t${loadTime}\t${solveTime}\t${solver.conflicts}\t${solver.decisions}\t${solver.propagations}\t${solver.restarts}\t${lemmas}\t${checked as String}\t${checkTime}\t${nativeLoad}\t${nativeSolve}\t${nativeConflicts}\t${nativePropagations}\t${search as String}`
+    );
+  }
+
+  let seconds = totalSolve / 1000.0;
+  console.error(
+    `${args.rest.length} files, ${solved} solved, ${seconds} s solving, ${(totalConflicts as f64)
+      / seconds} conflicts/s, ${(totalPropagations as f64)
+      / seconds} propagations/s`
+  );
+  if (args.hasOption('minisat-core')) {
+    console.error(
+      `MiniSat: ${totalNative
+        / 1000.0} s solving, ratio ${totalSolve
+        / totalNative}, ${differing} files with a different search`
+    );
+  }
+  if (check) {
+    console.error(`checking: ${totalCheck / 1000.0} s`);
+  }
+  return if (failed) 1 else 0;
+}
