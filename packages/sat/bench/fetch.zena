@@ -1,0 +1,153 @@
+/**
+ * Downloads the instances the README's measurements were made on, ready
+ * for `solve.zena` and for MiniSat. They are fetched once and shared:
+ *
+ *   zena run ./packages/sat:bench:fetch
+ *
+ * puts them in `$SAT_BENCH_DIR`, or in `~/.cache/zena/sat-bench`, which
+ * is outside every checkout. To name another directory, run the program
+ * from the repository's root:
+ *
+ *   zena run --allow-spawn --dir . --dir <dir> packages/sat/bench/fetch.zena <dir>
+ *
+ * - `<dir>/satlib/<family>/`: SATLIB's uniform random 3-SAT families
+ *   `uf50`, `uuf50`, `uf200`, `uuf200`, `uf250` and `uuf250`, with the
+ *   `%` line and what follows it cut from each file, which MiniSat does
+ *   not read.
+ * - `<dir>/structured/`: the 73 files that `structured.tsv` lists, each
+ *   by its hash in the SAT competitions' archive
+ *   (https://benchmark-database.de) and the name it gets here, which
+ *   starts with its family and its answer.
+ *
+ * About 800 MB in all. It needs `curl`, `tar` and `xz`. It skips what is
+ * already there, so it can be run again after a download fails, and it
+ * keeps SATLIB's archives in `<dir>/archives`.
+ */
+
+import {getArguments} from 'zena:cli';
+import {
+  exists,
+  glob,
+  mkdir,
+  readFile,
+  readFileBytes,
+  rename,
+  writeFileBytes,
+} from 'zena:fs';
+import {basename} from 'zena:path';
+import {run} from 'zena:process';
+
+let SATLIB = 'https://www.cs.ubc.ca/~hoos/SATLIB/Benchmarks/SAT/RND3SAT';
+let ARCHIVE = 'https://benchmark-database.de/file';
+let FAMILIES = [
+  'uf50-218',
+  'uuf50-218',
+  'uf200-860',
+  'uuf200-860',
+  'uf250-1065',
+  'uuf250-1065'
+];
+let NEWLINE = 10;
+let PERCENT = 37;
+
+/** Runs a command, and throws with what it printed if it fails. */
+async function command(argv: FixedArray<String>): Future<void> {
+  let result = await run(argv);
+  if (result.exitCode != 0) {
+    throw new Error(`${argv[0]} failed: ${result.stderr}`);
+  }
+}
+
+async function ensureDirectory(path: String): Future<void> {
+  if (!await exists(path)) {
+    await mkdir(path);
+  }
+}
+
+/** `bytes` up to a line that starts with `%`, or all of them. */
+function withoutTrailer(bytes: FixedArray<u8>) {
+  for (let i in 1..bytes.length) {
+    if (bytes[i] as i32 == PERCENT && bytes[i - 1] as i32 == NEWLINE) {
+      return bytes.slice(0, i);
+    }
+  }
+  return bytes;
+}
+
+async function fetchFamily(directory: String, family: String): Future<i32> {
+  let target = `${directory}/satlib/${family}`;
+  if (await exists(target)) {
+    return 0;
+  }
+  let archive = `${directory}/archives/${family}.tar.gz`;
+  let unpacked = `${directory}/archives/${family}`;
+  if (!await exists(archive)) {
+    await command(
+      ['curl', '-sSfL', '-o', archive, `${SATLIB}/${family}.tar.gz`]
+    );
+  }
+  await ensureDirectory(unpacked);
+  await command(['tar', '-xzf', archive, '-C', unpacked]);
+  await mkdir(target);
+  // Some of the archives hold their files in a directory of their own.
+  let files = await glob(`${unpacked}/**/*.cnf`);
+  for (let file in files) {
+    await writeFileBytes(
+      `${target}/${basename(file)}`,
+      withoutTrailer(await readFileBytes(file))
+    );
+  }
+  return files.length;
+}
+
+async function fetchStructured(directory: String, hash: String, name: String): Future<boolean> {
+  let target = `${directory}/structured/${name}.cnf`;
+  if (await exists(target)) {
+    return false;
+  }
+  let packed = `${directory}/archives/${hash}.cnf.xz`;
+  if (!await exists(packed)) {
+    await command(
+      ['curl', '-sSfL', '-o', packed, `${ARCHIVE}/${hash}?context=cnf`]
+    );
+  }
+  await command(['xz', '-d', '-f', packed]);
+  await rename(`${directory}/archives/${hash}.cnf`, target);
+  return true;
+}
+
+export async function main(): Future<i32> {
+  let args = getArguments();
+  if (args.length != 2) {
+    console.error('usage: fetch <directory>');
+    return 2;
+  }
+  let directory = args[1];
+  try {
+    await ensureDirectory(directory);
+    await ensureDirectory(`${directory}/archives`);
+    await ensureDirectory(`${directory}/satlib`);
+    await ensureDirectory(`${directory}/structured`);
+    for (let family in FAMILIES) {
+      let count = await fetchFamily(directory, family);
+      if (count > 0) {
+        console.log(`${family}: ${count} files`);
+      }
+    }
+    var fetched = 0;
+    for (let line in (await readFile(
+      'packages/sat/bench/structured.tsv'
+    )).split('\n')) {
+      let fields = line.split('\t');
+      if (fields.length == 2
+        && await fetchStructured(directory, fields[0], fields[1])) {
+        fetched += 1;
+      }
+    }
+    console.log(`structured: ${fetched} files fetched`);
+  } catch (e) {
+    console.error(e.message);
+    return 1;
+  };
+  return 0;
+}

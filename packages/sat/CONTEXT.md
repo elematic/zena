@@ -25,8 +25,9 @@ package does not depend on the compiler.
 - `src/scanner.zena`: `Scanner`, which reads numbers and skips white
   space in a file's bytes, and `ParseError`. `Scanner` is not exported.
 - `src/main.zena`: the main library, which re-exports the others.
-- `test/formulas.zena`: random and pigeonhole formulas from fixed seeds,
-  and a brute-force check, shared by the tests.
+- `test/formulas.zena`: formulas from fixed recipes, shared by the tests
+  and the benchmark programs: random clauses, pigeonhole, queens, parity
+  on a grid, adder circuits, and a brute-force check.
 - `bench/`: programs for measuring the solver, not part of the package
   that is published. See "Measuring" below.
 
@@ -109,6 +110,20 @@ minisat=$(nix build nixpkgs#minisat --no-link --print-out-paths)/bin
   /path/to/cnf/*.cnf
 ```
 
+- `./target/release/zena run ./packages/sat:bench:fetch` downloads the
+  instances the README's numbers were measured on: SATLIB's six uniform
+  random families, and the 73 structured files that
+  `bench/structured.tsv` lists by their hash in the SAT competitions'
+  archive, about 800 MB. They go to `$SAT_BENCH_DIR`, or to
+  `~/.cache/zena/sat-bench`, which every checkout and worktree shares,
+  and what is already there is not fetched again. No build or test
+  reads them.
+
+  Then give `solve.zena` the files of `satlib/<family>/` or
+  `structured/` in that directory, as above. With `--minisat-core` it
+  exits with 1 if any search differs from MiniSat's, which is how the
+  equality was established on 2,472 files and how to establish it again.
+
 - Build at `-O2`, and check `uptime` first: a timing on a busy machine
   is noise.
 - MiniSat stops at the `%` line that ends SATLIB's files. Cut the file
@@ -131,6 +146,38 @@ so `perf stat -e instructions:u,cycles:u,branches:u,branch-misses:u` on
 both shows what the compiled code adds: on wasmtime four times the
 instructions with the same branch misses, most of it in the bounds and
 overflow checks of each array access.
+
+## Tests
+
+Three kinds, which fail for different reasons:
+
+- **Pinned counts** (`solver_test.zena`, "searches as MiniSat does"):
+  six generated formulas with MiniSat's numbers of conflicts, decisions,
+  propagations and restarts. Any change to what the search does moves
+  them, a wrong answer or not. They are what protects a change that is
+  meant to keep the search, and they have to be measured again, against
+  MiniSat or not at all, after a change that is meant to alter it.
+- **Checked answers** (`stress_test.zena`, and `verify.zena`, which it
+  shares with `proof_test.zena`): about 700 formulas whose answers are
+  not written down. A satisfying assignment is evaluated against the
+  clauses, and "unsatisfiable" is confirmed by replaying the proof. They
+  are random 3-SAT of 40 to 160 variables, formulas that begin with
+  unit clauses, queens, pigeonhole, parity on a grid, adder circuits,
+  and one solver asked 800 questions under assumptions next to a new
+  solver for each. They do not depend on how the search goes, so they
+  are what is left to say the solver is right once the pinned counts
+  have been changed.
+- **Rejections** (`proof_test.zena`): proofs written by hand that the
+  checker has to refuse. The checked answers above are only as good as
+  the checker, and these are its tests.
+
+Small formulas are also compared with trying every assignment
+(`solver_test.zena`, `assumptions_test.zena`), which needs neither
+MiniSat nor the checker.
+
+The comparison with MiniSat on SATLIB and on the competition files is
+not a test: it needs MiniSat and 800 MB of downloads. "Measuring" above
+says how to repeat it.
 
 ## Proofs
 

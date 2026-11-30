@@ -16,6 +16,7 @@ import {
   pigeonhole,
   randomFormula,
 } from './formulas.zena';
+import {checkerFor, solvedAndChecked} from './verify.zena';
 
 let a = Literal.positive(0);
 let b = Literal.positive(1);
@@ -40,35 +41,6 @@ function proofOf(text: String): Proof {
 /** The four clauses over `a` and `b`, which no assignment satisfies. */
 function square() {
   return formulaOf('p cnf 2 4\n1 2 0\n-1 2 0\n1 -2 0\n-1 -2 0\n');
-}
-
-function checkerFor(formula: Formula) {
-  let checker = new ProofChecker();
-  checker.addFormula(formula);
-  return checker;
-}
-
-/**
- * Solves `formula` with a proof, and checks an "unsatisfiable" answer
- * with a `ProofChecker`. Returns whether the formula is satisfiable.
- */
-function solvedAndChecked(formula: Formula, name: String): boolean {
-  let proof = new Proof();
-  let solver = new Solver(proof);
-  formula.addTo(solver);
-  let checker = checkerFor(formula);
-  if (solver.solve() == Answer.Satisfiable) {
-    isTrue(formula.isSatisfiedBy(solver.model()), name);
-    isTrue(checker.replay(proof), `${name}: replay`);
-    isFalse(checker.isRefuted, `${name}: a satisfiable formula was refuted`);
-    return true;
-  }
-  isTrue(checker.replay(proof), `${name}: replay`);
-  isTrue(checker.isRefuted, `${name}: not refuted`);
-  equal(checker.lemmaCount, proof.lemmaCount, `${name}: lemmas`);
-  // Every clause the solver deletes is one the checker holds.
-  equal(checker.ignoredDeletionCount, 0 as i64, `${name}: deletions`);
-  return false;
 }
 
 export let tests = suite(
