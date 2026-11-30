@@ -28,7 +28,7 @@ import {
   getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeClass, pendingNoneClass, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases,
 } from '../codegen-utils.zena';
 import {
-  typeToValType, typeToStorageValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClosureStruct, getClassTypeParameters, getInterfaceTypeParameters, substituteTypeParamsInClassContext, eraseTypeParameters, findImplementedWellKnownInterface, findImplementedInterfaceType, findExtendedWellKnownInterface, recordWasmFields, sortedOptionalNames, asyncIteratorPendingFuture, getNonNullableType, boxedRecordWithFields, InlineLayout, inlineLayoutOf,
+  typeToValType, typeToStorageValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClosureStruct, getClassTypeParameters, getInterfaceTypeParameters, substituteTypeParamsInClassContext, eraseTypeParameters, findImplementedWellKnownInterface, findImplementedInterfaceType, findExtendedWellKnownInterface, recordWasmFields, sortedOptionalNames, asyncIteratorPendingFuture, getNonNullableType, boxedRecordWithFields, InlineLayout, inlineLayoutOf, unwrapExtensionForEq, unwrapExtensionType,
 } from '../type-mapping.zena';
 
 import { dirName, normalizePath } from '../../module-resolver.zena';
@@ -971,12 +971,16 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     if (bin.operator != "==" && bin.operator != "!=") { return; }
     let lt = model.getNodeType(bin.left);
     let rt = model.getNodeType(bin.right);
+    let rawLt = if (lt != null) resolveType(lt) else null;
+    let rawRt = if (rt != null) resolveType(rt) else null;
+    let eqLt = if (rawLt != null) unwrapExtensionForEq(this.pass.wasm, rawLt) else null;
+    let eqRt = if (rawRt != null) unwrapExtensionForEq(this.pass.wasm, rawRt) else null;
     // An inline operand compares slot by slot (#812): what each slot's
     // type needs to compare is noted, the inline type itself never is.
-    let inlineType = if (lt != null && inlineLayoutOf(this.pass.wasm, resolveType(lt)) != null) {
-      resolveType(lt)
-    } else if (rt != null && inlineLayoutOf(this.pass.wasm, resolveType(rt)) != null) {
-      resolveType(rt)
+    let inlineType = if (eqLt != null && inlineLayoutOf(this.pass.wasm, eqLt) != null) {
+      eqLt
+    } else if (eqRt != null && inlineLayoutOf(this.pass.wasm, eqRt) != null) {
+      eqRt
     } else {
       null
     };
@@ -994,14 +998,15 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
       return;
     }
-    if (lt != null) {
-      this.#noteEqualityOperand(resolveType(lt), model);
+    if (rawLt != null) {
+      this.#noteEqualityOperand(rawLt, model);
     }
-    if (rt != null) {
-      this.#noteEqualityOperand(resolveType(rt), model);
+    if (rawRt != null) {
+      this.#noteEqualityOperand(rawRt, model);
     }
-    if (lt != null && rt != null) {
-      this.noteValueEquality(resolveType(lt), resolveType(rt), model);
+    if (eqLt != null && rawRt != null) {
+      let rtUnwrapped = unwrapExtensionType(this.pass.wasm, rawRt);
+      this.noteValueEquality(eqLt, rtUnwrapped, model);
     }
   }
 
@@ -1012,11 +1017,15 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
    * node or dependency record (the template body says `T == T`), so it is
    * rooted from the use.
    */
-  #noteEqualityOperand(t: Type, model: SemanticModel): void {
+  #noteEqualityOperand(rawT: Type, model: SemanticModel): void {
+    let t = unwrapExtensionForEq(this.pass.wasm, rawT);
     // An operand's type may appear nowhere else, such as a call's record
     // result compared directly (`f() == g()`), and mapping it needs it
     // discovered.
-    this.pass.typeLowerer.discoverType(t, model);
+    this.pass.typeLowerer.discoverType(rawT, model);
+    if (t !== rawT) {
+      this.pass.typeLowerer.discoverType(t, model);
+    }
     let vt = typeToValType(this.pass.wasm, t);
     if (vt is ValTypeAnyRef || vt is ValTypeEqRef || vt is ValTypeStructRef ||
         isInterfaceOperand(t)) {

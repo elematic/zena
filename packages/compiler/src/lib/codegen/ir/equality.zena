@@ -8,7 +8,7 @@
  */
 import { CallExpression } from '../../ast.zena';
 import {
-  BooleanType, ClassType, F32Type, F64Type, FieldInfo, I32Type, I64Type, NullType,
+  BooleanType, ClassType, F32Type, F64Type, FieldInfo, FunctionType, I32Type, I64Type, NullType,
   HoleType, RecordType, TupleType, Type, UnionType, baseType, instantiateClassType,
 } from '../../types.zena';
 import {
@@ -25,7 +25,7 @@ import {
 } from '../codegen-utils.zena';
 import {
   InlineLayout, eraseTypeParameters, getClassTypeParameters, recordWasmFields, sortedOptionalNames,
-  substituteTypeParamsInCodegen,
+  substituteTypeParamsInCodegen, unwrapExtensionForEq,
 } from '../type-mapping.zena';
 import {
   ValueEqField, isExistentialRecord, valueEqFields, valueEqKey, valueEqOperand, valueHashKey,
@@ -463,6 +463,39 @@ export function lowerClassEquality(cx: LoweringContext, a: i32, b2: i32,
 }
 
 /**
+ * `a == b` on an extension class `ct` that declares (or inherits)
+ * `operator ==`, with either operand possibly null when `ct` wraps a
+ * reference type. Two nulls are equal and a null never equals a value;
+ * otherwise `ct`'s `operator ==` answers directly.
+ */
+export function lowerExtensionEquality(cx: LoweringContext, a: i32, b2: i32,
+    ct: ClassType, chosenFt: FunctionType | null): i32 {
+  let aNullable = isNullableRef(cx.valueTypeOf(a));
+  let bNullable = isNullableRef(cx.valueTypeOf(b2));
+  if (!aNullable && !bNullable) {
+    return cx.operatorMemberOn("==", a, b2, ct, chosenFt);
+  }
+  if (cx.b.recorder != null) {
+    throw new TemplateAbandon('nullable extension equality');
+  }
+  let i32vt = new ValTypeI32() as ValType;
+  let aNull = if (aNullable) cx.b.emit(IrOp.ref_is_null, i32vt, a, -1) else cx.b.constI32(0, i32vt);
+  let bNull = if (bNullable) cx.b.emit(IrOp.ref_is_null, i32vt, b2, -1) else cx.b.constI32(0, i32vt);
+  let anyNull = cx.b.binary(IrOp.i32_or, i32vt, aNull, bNull);
+  let nullB = cx.b.newBlock();
+  let valueB = cx.b.newBlock();
+  let mergeB = cx.b.newBlock();
+  let result = cx.b.blockParam(mergeB, i32vt);
+  cx.b.brIf(anyNull, nullB, noValues(), valueB, noValues());
+  cx.b.switchTo(nullB);
+  cx.b.br(mergeB, oneValue(cx.b.binary(IrOp.i32_and, i32vt, aNull, bNull)));
+  cx.b.switchTo(valueB);
+  cx.b.br(mergeB, oneValue(cx.operatorMemberOn("==", a, b2, ct, chosenFt)));
+  cx.b.switchTo(mergeB);
+  return result;
+}
+
+/**
  * The type of the synthesized function's class's field `name`, as the
  * instantiation sees it, when it is a record or tuple; else null. The
  * derived `==` and `hashCode` treat such a field by value, like any `==`
@@ -822,7 +855,7 @@ export function lowerValueEq(cx: LoweringContext, lType: Type, a: i32,
  * laid-out class that is not an extension.
  */
 function fieldClassOf(cx: LoweringContext, t: Type): ClassType | null {
-  var b = baseType(t);
+  var b = baseType(unwrapExtensionForEq(cx.wasm, t));
   if (b is UnionType) {
     var only: Type | null = null;
     var count = 0;
