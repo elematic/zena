@@ -23,11 +23,15 @@
  */
 
 import { Future } from 'zena:async';
-import { Own } from 'zena:core';
+import { Option, Own, none, some } from 'zena:core';
+import { Stream } from 'zena:stream';
 import { Duration } from 'zena:time';
 import {
   DirMapping as HostDirMapping, Outcome, Run as HostRun,
-  RunOptions as HostRunOptions, RunResult as HostRunResult, precompile,
+  RunOptions as HostRunOptions, RunResult as HostRunResult,
+  Session as HostSession, SessionOutcome as HostSessionOutcome,
+  SessionResult as HostSessionResult, SpawnOptions as HostSpawnOptions,
+  TerminalSize as HostTerminalSize, precompile,
 } from 'zena:host/wasm';
 
 /** How a run ended. */
@@ -240,4 +244,215 @@ export async function runModule(path: String, options: RunOptions = {}): Future<
  */
 export function precompileModule(path: String, debug: boolean = false): String {
   return precompile(path, debug);
+}
+
+// ============================================================================
+// Interactive Sessions
+// ============================================================================
+
+/** Terminal dimensions for an interactive session, in character cells. */
+export type TerminalSize = {columns: i32, rows: i32};
+
+/** How an interactive session ended. */
+export enum SessionOutcome {
+  /** The exported function returned. */
+  Returned,
+  /** The component ended itself with `exit(code)`. */
+  Exited,
+  /** The component trapped. `message` holds the trap and backtrace. */
+  Trapped,
+  /** The session exceeded its time limit. */
+  TimedOut,
+  /** The session was stopped via `stop()`. */
+  Stopped,
+  /** The component could not be read, compiled, linked, or instantiated. */
+  Failed,
+}
+
+function sessionOutcomeOf(outcome: HostSessionOutcome) {
+  if (outcome == HostSessionOutcome.Returned) { return SessionOutcome.Returned; }
+  if (outcome == HostSessionOutcome.Exited) { return SessionOutcome.Exited; }
+  if (outcome == HostSessionOutcome.Trapped) { return SessionOutcome.Trapped; }
+  if (outcome == HostSessionOutcome.TimedOut) { return SessionOutcome.TimedOut; }
+  if (outcome == HostSessionOutcome.Stopped) { return SessionOutcome.Stopped; }
+  return SessionOutcome.Failed;
+}
+
+/** Final status of an interactive session. */
+export class SessionResult {
+  outcome: SessionOutcome;
+  exitCode: i32;
+  resultText: String;
+  message: String;
+  callTime: Duration;
+
+  new(
+    this.outcome,
+    this.exitCode,
+    this.resultText,
+    this.message,
+    this.callTime,
+  );
+
+  /** True when the component returned or exited with status 0. */
+  succeeded(): boolean {
+    return (this.outcome == SessionOutcome.Returned || this.outcome == SessionOutcome.Exited) &&
+        this.exitCode == 0;
+  }
+}
+
+function sessionResultOf(r: HostSessionResult) {
+  return new SessionResult(
+    sessionOutcomeOf(r.outcome),
+    r.exitCode,
+    r.resultText,
+    r.message,
+    r.callNanos as Duration,
+  );
+}
+
+/** How to start an interactive component session. Every field is optional. */
+export type SpawnOptions = {
+  args?: Array<String>,
+  env?: Map<String, String>,
+  inheritEnv?: boolean,
+  dirs?: Array<DirMapping>,
+  invoke?: String,
+  grant?: boolean,
+  grantExtensions?: boolean,
+  debug?: boolean,
+  timeout?: Duration,
+  /**
+   * Attach a virtual `zena:host/terminal` (and TTY stdio) with these initial
+   * dimensions. Without it, stdio uses non-TTY pipes and `stdout-size` returns
+   * none.
+   */
+  terminal?: TerminalSize,
+};
+
+function configureSpawn(options: SpawnOptions) {
+  let argList = new Array<String>();
+  if (let {args} = options) {
+    for (let arg in args) {
+      argList.push(arg);
+    }
+  }
+  let envList = new Array<(String, String)>();
+  if (let {env} = options) {
+    for (let entry in env) {
+      envList.push((entry.key, entry.value));
+    }
+  }
+  let dirList = new Array<HostDirMapping>();
+  if (let {dirs} = options) {
+    for (let dir in dirs) {
+      dirList.push(new HostDirMapping(dir.from, dir.to));
+    }
+  }
+  let {
+    inheritEnv = false, invoke = 'main', grant = false,
+    grantExtensions = false, debug = false,
+  } = options;
+  var timeoutNanos = 0 as i64;
+  if (let {timeout} = options) {
+    if (timeout.isPositive()) {
+      timeoutNanos = timeout as i64;
+    }
+  }
+  var term: Option<HostTerminalSize> = none;
+  if (let {terminal} = options) {
+    term = some(new HostTerminalSize(terminal.columns as u16, terminal.rows as u16));
+  }
+  return new HostSpawnOptions(
+    argList,
+    envList,
+    inheritEnv,
+    dirList,
+    invoke,
+    grant,
+    grantExtensions,
+    debug,
+    timeoutNanos,
+    term,
+  );
+}
+
+/**
+ * An interactive component run with streaming stdout/stderr, writable stdin,
+ * cancellation, and an optional virtual terminal.
+ */
+export resource class Session {
+  #session: Own<HostSession>;
+  var #result: SessionResult | null = null;
+
+  new(session: Own<HostSession>) : #session = session;
+
+  /** The child's stdout as a byte stream. Takes the stream on the first call. */
+  stdout(): Stream<u8> {
+    return this.#session.stdout();
+  }
+
+  /** The child's stderr as a byte stream. Takes the stream on the first call. */
+  stderr(): Stream<u8> {
+    return this.#session.stderr();
+  }
+
+  /**
+   * Stream of virtual terminal raw-mode transitions (`true` on enter, `false`
+   * on leave or exit). Takes the stream on the first call.
+   */
+  rawModeEvents(): Stream<boolean> {
+    return this.#session.rawModeEvents();
+  }
+
+  /** Write bytes to stdin. Returns false if stdin is closed or the child exited. */
+  async writeStdin(data: FixedArray<u8>): Future<boolean> {
+    return await this.#session.writeStdin(data);
+  }
+
+  /** Write UTF-8 text to stdin. Returns false if stdin is closed or the child exited. */
+  async writeStdinText(text: String): Future<boolean> {
+    return await this.#session.writeStdin(text.toBytes());
+  }
+
+  /** Close stdin so further reads in the child see end of input. */
+  closeStdin(): void {
+    this.#session.closeStdin();
+  }
+
+  /** Update the virtual terminal's dimensions reported by `zena:host/terminal`. */
+  resizeTerminal(columns: i32, rows: i32): void {
+    this.#session.resizeTerminal(new HostTerminalSize(columns as u16, rows as u16));
+  }
+
+  /** Whether the child currently holds virtual terminal raw mode. */
+  isRawMode(): boolean {
+    return this.#session.isRawMode();
+  }
+
+  /** Stop the running child. Safe to call repeatedly or after exit. */
+  stop(): void {
+    this.#session.stop();
+  }
+
+  /** Wait for the session to end without blocking other tasks. Waiting again returns the same result. */
+  async wait(): Future<SessionResult> {
+    let cached = this.#result;
+    if (cached != null) {
+      return cached;
+    }
+    let result = sessionResultOf(await this.#session.wait());
+    this.#result = result;
+    return result;
+  }
+}
+
+/** Start an interactive component session from a file path. */
+export function spawnModule(path: String, options: SpawnOptions = {}): Own<Session> {
+  return new Session(HostSession.fromPath(path, configureSpawn(options)));
+}
+
+/** Start an interactive component session from in-memory Wasm bytes. */
+export function spawnModuleBytes(bytes: FixedArray<u8>, options: SpawnOptions = {}): Own<Session> {
+  return new Session(HostSession.fromBytes(bytes, configureSpawn(options)));
 }

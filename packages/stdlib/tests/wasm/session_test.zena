@@ -1,0 +1,180 @@
+// Interactive zena:wasm Session tests: streaming stdout/stderr, writable stdin,
+// virtual terminal sizing and raw-mode events, in-memory bytes loading, and
+// stop()/timeout cancellation on both CPU loops and parked async calls.
+
+import { suite, test } from 'zena:test';
+import { equal, isFalse, isTrue } from 'zena:assert';
+import { Some } from 'zena:core';
+import { readFileBytes } from 'zena:fs';
+import { Stream, readAllText } from 'zena:stream';
+import { milliseconds } from 'zena:time';
+import { SessionOutcome, spawnModule, spawnModuleBytes } from 'zena:wasm';
+
+let fixtures = 'packages/stdlib/tests/wasm/fixtures';
+
+function fixture(name: String) {
+  return `${fixtures}/${name}`;
+}
+
+async function readChunkText(stream: Stream<u8>): Future<String> {
+  let buf = new FixedArray<u8>(4096, 0 as u8);
+  let n = await stream.read(buf);
+  if (n == 0) {
+    return '';
+  }
+  return String.fromBytes(buf.slice(0, n));
+}
+
+async function readUntilContains(stream: Stream<u8>, needle: String): Future<String> {
+  var acc = '';
+  while (!acc.contains(needle)) {
+    let chunk = await readChunkText(stream);
+    if (chunk == '') {
+      break;
+    }
+    acc = `${acc}${chunk}`;
+  }
+  return acc;
+}
+
+export let tests = suite('wasm interactive session', () => {
+  test('streams stdout and stderr interactively while writing stdin', async () => {
+    let session = spawnModule(fixture('cli.wasm'), {args: ['cli', 'echo']});
+    let out = session.stdout();
+    let err = session.stderr();
+
+    isTrue(await session.writeStdinText('first'));
+    let out1 = await readUntilContains(out, 'out:first\n');
+    let err1 = await readUntilContains(err, 'err:first\n');
+    isTrue(out1.contains('out:first\n'));
+    isTrue(err1.contains('err:first\n'));
+
+    isTrue(await session.writeStdinText('second'));
+    let out2 = await readUntilContains(out, 'out:second\n');
+    let err2 = await readUntilContains(err, 'err:second\n');
+    isTrue(out2.contains('out:second\n'));
+    isTrue(err2.contains('err:second\n'));
+
+    session.closeStdin();
+    isFalse(await session.writeStdinText('after-close'));
+
+    let result = await session.wait();
+    equal(result.outcome, SessionOutcome.Returned);
+    equal(result.exitCode, 11);
+    equal(await readAllText(out), '');
+    equal(await readAllText(err), '');
+  });
+
+  test('virtual terminal reports size, resize, and raw-mode transitions', async () => {
+    let session = spawnModule(fixture('cli.wasm'), {
+      args: ['cli', 'tty'],
+      terminal: {columns: 80, rows: 24},
+    });
+    let out = session.stdout();
+    let rawEvents = session.rawModeEvents();
+
+    // Wait for child to enter raw mode and emit its initial size.
+    let firstEvent = await rawEvents.readOne();
+    isTrue(firstEvent is Some<boolean>);
+    isTrue((firstEvent as Some<boolean>).value);
+    isTrue(session.isRawMode());
+
+    let before = await readUntilContains(out, 'raw:ok\n');
+    isTrue(before.contains('size:80x24\n'));
+
+    // Resize while running and unblock the first stdin read.
+    session.resizeTerminal(120, 40);
+    isTrue(await session.writeStdinText('a'));
+
+    // Child prints resized dimensions, then drops raw mode.
+    let secondEvent = await rawEvents.readOne();
+    isTrue(secondEvent is Some<boolean>);
+    isFalse((secondEvent as Some<boolean>).value);
+    isFalse(session.isRawMode());
+
+    // Unblock final stdin read so the child finishes cleanly.
+    isTrue(await session.writeStdinText('b'));
+    let rest = await readAllText(out);
+    isTrue(rest.contains('resized:120x40\n'));
+    isTrue(rest.contains('done\n'));
+
+    let result = await session.wait();
+    equal(result.outcome, SessionOutcome.Returned);
+    equal(result.exitCode, 0);
+    isTrue(result.succeeded());
+  });
+
+  test('without a virtual terminal, stdout-size is none and raw-mode fails', async () => {
+    let session = spawnModule(fixture('cli.wasm'), {args: ['cli', 'tty']});
+    let out = session.stdout();
+    let rawEvents = session.rawModeEvents();
+
+    let text = await readAllText(out);
+    isTrue(text.contains('size:none\n'));
+    isTrue(text.contains('raw:err:stdin is not a terminal\n'));
+    isFalse(session.isRawMode());
+    // Event stream is closed immediately when no virtual terminal was attached.
+    isFalse((await rawEvents.readOne()) is Some<boolean>);
+
+    let result = await session.wait();
+    equal(result.outcome, SessionOutcome.Returned);
+    equal(result.exitCode, 1);
+  });
+
+  test('spawnModuleBytes runs both components and core modules from memory', async () => {
+    let componentBytes = await readFileBytes(fixture('cli.wasm'));
+    let compSession = spawnModuleBytes(componentBytes, {args: ['mem', 'x']});
+    let out = await readAllText(compSession.stdout());
+    let compResult = await compSession.wait();
+    equal(compResult.outcome, SessionOutcome.Returned);
+    equal(compResult.exitCode, 2);
+    equal(out, 'hello\n');
+
+    let coreBytes = await readFileBytes(fixture('returns.wat'));
+    let coreSession = spawnModuleBytes(coreBytes);
+    let coreResult = await coreSession.wait();
+    equal(coreResult.outcome, SessionOutcome.Returned);
+    equal(coreResult.exitCode, 7);
+    equal(coreResult.resultText, '7');
+  });
+
+  test('stop cancels a parked async call immediately', async () => {
+    let session = spawnModule(fixture('cli.wasm'), {args: ['cli', 'hang']});
+    let out = session.stdout();
+
+    let ready = await readUntilContains(out, 'ready\n');
+    isTrue(ready.contains('ready\n'));
+
+    session.stop();
+    let result = await session.wait();
+    equal(result.outcome, SessionOutcome.Stopped);
+    equal(result.exitCode, -1);
+    // Stopped well before the 60s sleep would expire.
+    isTrue((result.callTime as i64) < (5000000000 as i64));
+  });
+
+  test('stop cancels a CPU-bound loop', async () => {
+    let session = spawnModule(fixture('loops.wat'));
+    session.stop();
+    let result = await session.wait();
+    equal(result.outcome, SessionOutcome.Stopped);
+    equal(result.exitCode, -1);
+  });
+
+  test('timeout stops a parked async call', async () => {
+    let session = spawnModule(fixture('cli.wasm'), {
+      args: ['cli', 'hang'],
+      timeout: milliseconds(100 as i64),
+    });
+    let result = await session.wait();
+    equal(result.outcome, SessionOutcome.TimedOut);
+    equal(result.exitCode, -1);
+  });
+
+  test('a path outside this program\'s reach fails to start', async () => {
+    let session = spawnModule('/etc/passwd');
+    let result = await session.wait();
+    equal(result.outcome, SessionOutcome.Failed);
+    isTrue(result.message.contains('/etc/passwd'));
+  });
+});
