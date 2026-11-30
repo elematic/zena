@@ -204,7 +204,10 @@ pure, so a call through the interface is a call to a pure function; it
 is the one place the mark is needed rather than optional. A `pure`
 method in a superclass may be overridden only by a pure one, and an
 inferred-pure method may be overridden by an impure one, in which case
-a call through the superclass type is impure.
+a call through the superclass type is impure. The verifier uses the
+mark the same way: after a call that dispatches, it keeps what it knew
+about mutable state only when the method is declared `pure`
+([verifier.md](./verifier.md), "What a call may write").
 
 Arrow functions are not marked. They are values, and a call through a
 function value is a call to code the compiler does not see, so a pure
@@ -436,8 +439,10 @@ available through lazy body checking
 ([lazy-body-checking.md](./lazy-body-checking.md)).
 
 The evaluator has a fuel limit. A call that runs out of fuel is not
-proved, and for a `static` clause that is an error saying the clause
-could not be evaluated. The limit is a count of steps, generous enough
+proved. A `static` clause the evaluator cannot decide, for that reason
+or because an operand is not known, is left to the verifier
+([verifier.md](./verifier.md), "What the compiler does"); one it
+evaluates to false is an error. The limit is a count of steps, generous enough
 for anything a predicate should do and small enough that a compile
 never hangs on a loop that was not meant to end.
 
@@ -472,8 +477,9 @@ refine a type, and may not refine a `static` one. Writing to a fresh
 `GrowableArray` is pure and likewise outside the fragment, so a
 specification function is in practice an expression over its
 arguments, calls to other specification functions, and recursion. The
-fragment itself is the verifier's design and is not fixed here; the
-literal evaluator's subset is its first approximation.
+fragment is the verifier's design ([verifier.md](./verifier.md), "The
+theory" and "Pure functions in conditions"); the literal evaluator's
+subset is its first approximation.
 
 ## Totality
 
@@ -484,11 +490,12 @@ anything. Dafny requires a decreasing measure on every recursive
 function and checks it; Liquid Haskell does the same with a
 termination metric, and both let the author turn the check off.
 
-This design does not decide the totality rule. Until the verifier,
-fuel is the whole story. When it arrives, the choice is between a
-measure the checker can find itself (a structurally decreasing
-argument, which covers most predicates), one the author writes, and
-trusting the mark; see [Open questions](#open-questions).
+Until the verifier, fuel is the whole story. The verifier's rule
+([verifier.md](./verifier.md), "Termination") is a measure the author
+writes: a recursive pure function is unfolded only when it has a
+`decreases (e)` clause, which the verifier proves. Without one a call
+is an unknown function of its arguments. `pure` does not imply that a
+function terminates.
 
 ## Alternatives considered
 
@@ -566,9 +573,10 @@ changing what it means.
   `pure (x: i32) => boolean` as a type would let a pure higher-order
   function (`all`, `any` over an array) exist, and let a predicate pass
   a pure arrow. The cost is purity on every function type and arrow.
-- **Totality.** Whether the verifier requires a measure, finds one, or
-  trusts the mark, and whether `pure` should imply total or a second
-  marker should say so.
+- **Finding a measure.** The verifier requires a `decreases` clause
+  where it needs termination ([Totality](#totality)). Whether the
+  checker can supply one for a structurally decreasing argument, which
+  would cover most predicates, is open.
 - **The standard library's marks.** Inference makes its functions
   usable without any, so the question is only whether to run
   `declare-pure` over it and commit the result. A marked API is a
@@ -602,9 +610,9 @@ changing what it means.
 4. The evaluator: the literal evaluator extended to calls, with fuel;
    `static` clauses proved by evaluation where their operands are
    known, casts to refinements decided at compile time where theirs
-   are, and an error where a `static` clause cannot be evaluated.
-   This closes the gap in which today's compiler accepts a `static`
-   clause without proving it.
+   are, and an error where a `static` clause evaluates to false. A
+   clause the evaluator cannot decide is the verifier's
+   ([verifier.md](./verifier.md)).
 5. The `declare-pure` lint, the hover in the language service, and the
    language reference and website.
 
