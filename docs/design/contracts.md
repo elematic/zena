@@ -269,7 +269,12 @@ The checker reports each of these:
 - An `ensures` clause on an extension class's constructor (#933).
 - `old` in a constructor's `ensures` condition (#934).
 
-What the first would mean is under [Open questions](#open-questions).
+The rule for the first is decided and not yet implemented. A method
+that overrides another, or implements an interface method, takes on
+its clauses. It may add `ensures` clauses of its own and may not add
+`requires` clauses: a caller that holds the supertype has met only the
+supertype's preconditions. [verifier.md](./verifier.md), "Overrides",
+has the reasoning.
 
 Two things a function with `ensures` clauses cannot do are rules and
 not gaps:
@@ -452,10 +457,11 @@ The word was chosen for the `--debug` flag that turns it on. `test` and
 **Static verification is a second way to discharge the same clauses,
 and needs no syntax on the clause.** Ada and SPARK work this way: `Pre`
 and `Post` are checked at run time by an Ada compiler and proved by
-SPARK, with the same text. The opt-in belongs to the function or the
-library, as `@verify` in formal-verification.md. A clause the verifier
-proves needs no check at run time, except that a proved `requires`
-still has to be checked for callers the verifier did not see.
+SPARK, with the same text. [verifier.md](./verifier.md) is the design:
+`zena verify` attempts an unmarked clause when asked and reports
+whether it holds. A clause the verifier proves needs no check at run
+time, except that a proved `requires` still has to be checked for
+callers the verifier did not see.
 
 A property of one value is better written as a type than as a clause,
 so that the type checker carries it across calls and the verifier has
@@ -480,18 +486,21 @@ function search(items: FixedArray<i32>, target: i32): i32
 - **Checking.** A `static` clause is type-checked in every build by the
   rules every clause follows: its names resolve, its condition is a
   boolean, `result` and `old` mean what they mean elsewhere.
-- **Proving.** The compiler has to show the condition holds. What it can
-  show grows with the verifier. Before one exists, the prover is
-  constant evaluation: a condition that evaluates to true from literals
-  alone is proved, and anything over a parameter or a field is refused,
-  since nothing can show it. So a `static` clause is of little use until
-  the verifier, and that is intended: the marker means "proved", and
-  nothing should be able to write it where that is not so.
+- **Proving.** Two provers show that the condition holds. The checker
+  has constant evaluation: a condition that evaluates to true from
+  literals alone is proved, and one that evaluates to false is an
+  error. A condition over a parameter or a field is beyond it, and is
+  left to `zena verify` ([verifier.md](./verifier.md)), which runs a
+  solver and reports each `static` condition it cannot prove as an
+  error. A build does not run the solver, so the marker means "proved"
+  for a program that passes `zena verify`.
 - **Emission.** Nothing, in any build. Reachability and lowering both
   ask `WasmModule.runsContractClause`, which answers false for it.
 - **Narrowing.** A proved `static requires` holds on every call, so it
   can narrow in the body as an unmarked one does. A `debug` clause
-  cannot, because a build may run without it.
+  cannot, because a build may run without it. Narrowing changes the
+  code a build generates, so it waits until a build can read what
+  `zena verify` proved (verifier.md, "Open questions").
 - **What it may contain.** Any expression a clause may contain, that the
   prover can decide, and that changes nothing: it may read state that
   can change and call functions that do, and may not have an effect or
@@ -499,9 +508,9 @@ function search(items: FixedArray<i32>, target: i32): i32
   Quantifiers and specification-only functions arrive with the
   verifier, and are the reason the marker exists before it does.
 - **Today's compiler** checks that a `static` condition changes
-  nothing, accepts it without proving it, and does not narrow from it. That is the gap between this design and
-  #974, and closing it, with constant evaluation as the first prover, is
-  the next piece of work on `static` (#936 follow-up).
+  nothing, accepts it without proving it, and does not narrow from it.
+  Constant evaluation in the checker and `zena verify` are both still
+  to build.
 - **The word.** `static_assert` is the precedent for `static` meaning
   "at compile time". The position, directly before a clause keyword,
   keeps it apart from a member's `static`, and the parser reads it
@@ -583,11 +592,9 @@ loop optimizer uses.
   caller can catch and a test can assert on, and whose message names
   the clause. A trap would be cheaper and could not be caught. Changing
   it means changing the body of `$contractFailed`.
-- **Inheritance.** A method that overrides another, or implements an
-  interface method, takes on its contracts. Whether it may add
-  `requires` clauses of its own, which would break callers that hold
-  the supertype, is open. Until it is decided, a method without a body
-  cannot have clauses.
+- **A clause in statement position.** [verifier.md](./verifier.md),
+  "Intermediate assertions", proposes `assert (c);` with the same three
+  kinds as the clauses here.
 - **A generator's preconditions at the call.** They run at the first
   step today (see [Preconditions](#preconditions)). Running them at the
   call means lowering them into the generator's ramp.

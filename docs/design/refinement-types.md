@@ -340,9 +340,8 @@ what the callee ensures. That is the modular verification SPARK and
 Liquid Haskell do, and refinement types are why it is modular.
 
 The theory is wasm's: `i32` arithmetic wraps, so the solver reasons in
-bit-vectors, and answers questions about the code that runs rather
-than about mathematical integers. That is the main open question for
-the verifier's own design, and this document does not settle it.
+bit-vectors, and answers questions about the code that runs.
+[verifier.md](./verifier.md) is the verifier's design.
 
 ## Alternatives considered
 
