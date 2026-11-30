@@ -1,0 +1,100 @@
+/**
+ * Formulas for the tests and benchmarks, each from a fixed recipe, so a
+ * test that names one always gets the same clauses.
+ */
+
+import {Formula, Literal} from 'zena-lang:sat';
+
+/** A linear congruential generator with Knuth's MMIX constants. */
+export class Random {
+  var #state: i64;
+
+  new(seed: i64) : #state = seed {}
+
+  /** A number from 0 up to `bound`, which is positive. */
+  below(bound: i32): i32 {
+    this.#state = this.#state * 6364136223846793005 + 1442695040888963407;
+    return (this.#state >>> 33) % (bound as i64) as i32;
+  }
+}
+
+/**
+ * A formula of `clauses` clauses, each of `width` literals over distinct
+ * variables chosen uniformly from `variables`, negated or not with equal
+ * chance. With `width` 3, about half of such formulas are satisfiable
+ * when there are 4.26 clauses to a variable.
+ */
+export function randomFormula(seed: i64, variables: i32, clauses: i32, width: i32): Formula
+  requires (width <= variables)
+{
+  let random = new Random(seed);
+  let formula = new Formula();
+  formula.declareVariables(variables);
+  let chosen = new FixedArray<i32>(width, 0);
+  for (let c in 0..clauses) {
+    var size = 0;
+    while (size < width) {
+      let variable = random.below(variables);
+      var repeated = false;
+      for (let i in 0..size) {
+        repeated = repeated || chosen[i] == variable;
+      }
+      if (!repeated) {
+        chosen[size] = variable;
+        size += 1;
+        formula.push(Literal.of(variable, random.below(2) == 1));
+      }
+    }
+    formula.endClause();
+  }
+  return formula;
+}
+
+/**
+ * The pigeonhole formula: `holes + 1` pigeons each sit in one of `holes`
+ * holes, and no hole has two. It is unsatisfiable, and every resolution
+ * proof of that is exponentially long in `holes`.
+ */
+export function pigeonhole(holes: i32): Formula {
+  let formula = new Formula();
+  let pigeons = holes + 1;
+  let sits = (pigeon: i32, hole: i32) => Literal.positive(
+    pigeon * holes + hole
+  );
+  for (let pigeon in 0..pigeons) {
+    for (let hole in 0..holes) {
+      formula.push(sits(pigeon, hole));
+    }
+    formula.endClause();
+  }
+  for (let hole in 0..holes) {
+    for (let first in 0..pigeons) {
+      for (let second in first + 1..pigeons) {
+        formula.push(sits(first, hole).negated());
+        formula.push(sits(second, hole).negated());
+        formula.endClause();
+      }
+    }
+  }
+  return formula;
+}
+
+/**
+ * Whether some assignment satisfies `formula`, found by trying each one.
+ * For formulas of up to 24 variables.
+ */
+export function bruteForceSatisfiable(formula: Formula): boolean
+  requires (formula.variableCount <= 24)
+{
+  let variables = formula.variableCount;
+  let assignment = new FixedArray<boolean>(variables, false);
+  for (let bits in 0..(1 << variables)) {
+    for (let variable in 0..variables) {
+      assignment[variable] = (bits >> variable & 1) == 1;
+    }
+    if (formula.isSatisfiedBy(assignment)) {
+      return true;
+    }
+  }
+  return false;
+}

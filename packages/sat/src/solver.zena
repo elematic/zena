@@ -1,0 +1,1179 @@
+/**
+ * A conflict-driven clause-learning SAT solver.
+ *
+ * The search follows MiniSat 2.2's core solver (Niklas Eén and Niklas
+ * Sörensson, MIT license): its algorithms, its constants, and the order
+ * in which it does things, so that on one input this solver and
+ * MiniSat's `minisat_core` make the same decisions and learn the same
+ * clauses.
+ * `README.md` has MiniSat's copyright notice.
+ *
+ * ```zena
+ * import {Answer, Literal, Solver} from 'zena-lang:sat';
+ *
+ * let solver = new Solver();
+ * let a = Literal.positive(solver.newVariable());
+ * let b = Literal.positive(solver.newVariable());
+ * solver.addBinary(a, b);
+ * solver.addBinary(a.negated(), b);
+ * if (solver.solve() == Answer.Satisfiable) {
+ *   solver.value(b.variable); // true
+ * }
+ * ```
+ *
+ * The solver keeps its state in flat arrays of integers, indexed by
+ * variable, by literal, or by a clause's offset in one array that holds
+ * every clause. Nothing is allocated per clause or per literal.
+ */
+
+import {f32_reinterpret_i32, i32_reinterpret_f32} from 'zena:math';
+import {Answer, Literal} from './literal.zena';
+import {VariableOrder} from './order.zena';
+
+/** Where a clause would be, when there is none: a decision's reason, or no conflict. */
+let NO_CLAUSE = -1;
+
+// A clause is a run of words in the arena: a header, its literals, and
+// for a learned clause one more word, its activity as the bits of an f32.
+// The header is the number of literals shifted left by SIZE_SHIFT, over
+// three flags.
+let LEARNED_BIT = 1;
+let DELETED_BIT = 2;
+/** The clause was copied to a new arena, and its second word is its offset there. */
+let RELOCATED_BIT = 4;
+let SIZE_SHIFT = 3;
+
+// The value of a literal.
+let TRUE = 1 as i8;
+let FALSE = -1 as i8;
+let UNASSIGNED = 0 as i8;
+
+let VARIABLE_DECAY = 0.95;
+let CLAUSE_DECAY = 0.999;
+let CLAUSE_RESCALE_LIMIT = 100000000000000000000.0;
+let CLAUSE_RESCALE_FACTOR = 0.00000000000000000001;
+/** A run of the search ends after this many conflicts, times a term of the Luby sequence. */
+let RESTART_UNIT = 100.0;
+/** The arena is compacted when deleted clauses hold more than this share of it. */
+let GARBAGE_SHARE = 0.2;
+/** Learned clauses are first limited to this share of the number of clauses given. */
+let LEARNED_LIMIT_SHARE = 1.0 / 3.0;
+let LEARNED_LIMIT_GROWTH = 1.1;
+let LEARNED_LIMIT_FIRST_ADJUSTMENT = 100.0;
+let LEARNED_LIMIT_ADJUSTMENT_GROWTH = 1.5;
+
+let EMPTY = new FixedArray<i32>(0, 0);
+
+/** How one run of the search ended. */
+enum SearchEnd {
+  /** Every variable is assigned and no clause is false. */
+  Satisfiable,
+  /** The clauses have no satisfying assignment. */
+  Unsatisfiable,
+  /** The run reached its limit, and backtracked to level 0. */
+  Limit
+}
+
+function grown<T>(old: FixedArray<T>, capacity: i32, fill: T) {
+  let result = new FixedArray<T>(capacity, fill);
+  for (let i in 0..old.length) {
+    result[i] = old[i];
+  }
+  return result;
+}
+
+/**
+ * Term `index` of the Luby sequence in powers of two:
+ * 1, 1, 2, 1, 1, 2, 4, 1, 1, 2, 1, 1, 2, 4, 8, …
+ */
+function luby(index: i32) {
+  var size = 1;
+  var sequence = 0;
+  while (size < index + 1) {
+    sequence += 1;
+    size = 2 * size + 1;
+  }
+  var x = index;
+  while (size - 1 != x) {
+    size = size - 1 >> 1;
+    sequence -= 1;
+    x = x % size;
+  }
+  var term = 1.0;
+  for (let i in 0..sequence) {
+    term *= 2.0;
+  }
+  return term;
+}
+
+/**
+ * A set of clauses over boolean variables, and the search for an
+ * assignment that satisfies them. The library's opening comment has an
+ * example.
+ */
+export final class Solver {
+  var #variableCount = 0;
+  /** How many variables the arrays below have room for. */
+  var #capacity = 0;
+  /** False once the clauses are known to be unsatisfiable. */
+  var #consistent = true;
+
+  // Clauses.
+  var #arena = new FixedArray<i32>(1024, 0);
+  var #arenaSize = 0;
+  /** Words of the arena that belong to deleted clauses. */
+  var #wasted = 0;
+  /** The offsets of the clauses that were given, and of those learned. */
+  var #given = new FixedArray<i32>(64, 0);
+  var #givenCount = 0;
+  var #learned = new FixedArray<i32>(64, 0);
+  var #learnedCount = 0;
+  var #givenLiterals: i64 = 0;
+  var #learnedLiterals: i64 = 0;
+
+  // By literal. A literal's watch list holds pairs: a clause in which the
+  // literal's negation is one of the two watched literals, and another
+  // literal of that clause. When the other literal is true the clause is
+  // satisfied and is not read.
+  var #values = new FixedArray<i8>(0, UNASSIGNED);
+  var #watches = new FixedArray<FixedArray<i32>>(0, EMPTY);
+  var #watchSizes = new FixedArray<i32>(0, 0);
+  /** Whether a literal's watch list may name deleted clauses. */
+  var #dirty = new FixedArray<boolean>(0, false);
+  var #dirtyLiterals = new FixedArray<i32>(16, 0);
+  var #dirtyCount = 0;
+
+  // By variable.
+  var #levels = new FixedArray<i32>(0, 0);
+  var #reasons = new FixedArray<i32>(0, NO_CLAUSE);
+  /** The sign a variable last had: 1 when it was false. A decision repeats it. */
+  var #phases = new FixedArray<i8>(0, 1 as i8);
+  var #seen = new FixedArray<boolean>(0, false);
+  let #order = new VariableOrder();
+
+  // The assigned literals in the order they were assigned, the trail's
+  // length at each decision, and how much of the trail has been propagated.
+  var #trail = new FixedArray<i32>(0, 0);
+  var #trailSize = 0;
+  var #trailLimits = new FixedArray<i32>(0, 0);
+  var #level = 0;
+  var #propagated = 0;
+
+  // Scratch for conflict analysis, each with room for every variable.
+  var #learnt = new FixedArray<i32>(0, 0);
+  var #learntSize = 0;
+  var #toClear = new FixedArray<i32>(0, 0);
+  var #toClearSize = 0;
+  var #stack = new FixedArray<i32>(0, 0);
+
+  /** The clause being added. */
+  var #pending = new FixedArray<i32>(16, 0);
+  var #pendingSize = 0;
+
+  var #clauseIncrement: f64 = 1.0;
+  var #learnedLimit: f64 = 0.0;
+  var #learnedLimitAdjustment: f64 = 0.0;
+  var #learnedLimitCountdown = 0;
+  /** The trail's length when satisfied clauses were last removed. */
+  var #simplifiedAt = -1;
+  /** Propagations left before removing satisfied clauses again is worth it. */
+  var #simplifyCountdown: i64 = 0;
+
+  var #model = new FixedArray<boolean>(0, false);
+  var #hasModel = false;
+
+  var(#conflicts) conflicts: i64 = 0;
+  var(#decisions) decisions: i64 = 0;
+  /** Literals taken from the trail and propagated. */
+  var(#propagations) propagations: i64 = 0;
+  var(#restarts) restarts: i64 = 0;
+
+  variableCount: i32 {
+    get {
+      return this.#variableCount;
+    }
+  }
+
+  /** How many clauses are stored, of those given. Satisfied ones are dropped. */
+  clauseCount: i32 {
+    get {
+      return this.#givenCount;
+    }
+  }
+
+  learnedClauseCount: i32 {
+    get {
+      return this.#learnedCount;
+    }
+  }
+
+  /**
+   * False once the clauses given are known to have no satisfying
+   * assignment. `solve` then answers `Unsatisfiable` without searching.
+   */
+  isConsistent: boolean {
+    get {
+      return this.#consistent;
+    }
+  }
+
+  /** Makes a variable and returns its number: 0, 1, 2, … */
+  newVariable(): i32 {
+    let variable = this.#variableCount;
+    if (variable == this.#capacity) {
+      this.#reserve(if (variable == 0) 16 else variable * 2);
+    }
+    this.#variableCount = variable + 1;
+    this.#order.insert(variable);
+    return variable;
+  }
+
+  /**
+   * Adds a clause: at least one of `literals` has to be true. Returns
+   * `isConsistent`.
+   *
+   * The clause is simplified by what is already known. A clause with a
+   * literal and its negation, or with a literal that is true in every
+   * assignment, is dropped.
+   */
+  addClause(literals: FixedArray<Literal>): boolean {
+    this.#pendingSize = 0;
+    for (let literal in literals) {
+      this.#push(literal as i32);
+    }
+    return this.#commit();
+  }
+
+  /** Adds the clause made of `literals` from index `start` up to `end`. */
+  addClauseFrom(literals: FixedArray<Literal>, start: i32, end: i32): boolean {
+    this.#pendingSize = 0;
+    for (let i in start..end) {
+      this.#push(literals[i] as i32);
+    }
+    return this.#commit();
+  }
+
+  addUnit(a: Literal): boolean {
+    this.#pendingSize = 0;
+    this.#push(a as i32);
+    return this.#commit();
+  }
+
+  addBinary(a: Literal, b: Literal): boolean {
+    this.#pendingSize = 0;
+    this.#push(a as i32);
+    this.#push(b as i32);
+    return this.#commit();
+  }
+
+  addTernary(a: Literal, b: Literal, c: Literal): boolean {
+    this.#pendingSize = 0;
+    this.#push(a as i32);
+    this.#push(b as i32);
+    this.#push(c as i32);
+    return this.#commit();
+  }
+
+  /**
+   * Searches for an assignment that satisfies every clause. More
+   * variables and clauses can be added afterwards and `solve` called
+   * again; it keeps what earlier calls learned.
+   */
+  solve(): Answer {
+    this.#hasModel = false;
+    if (!this.#consistent) {
+      return Answer.Unsatisfiable;
+    }
+    this.#learnedLimit = (this.#givenCount as f64) * LEARNED_LIMIT_SHARE;
+    this.#learnedLimitAdjustment = LEARNED_LIMIT_FIRST_ADJUSTMENT;
+    this.#learnedLimitCountdown = this.#learnedLimitAdjustment as i32;
+
+    var run = 0;
+    while (true) {
+      match (this.#search(luby(run) * RESTART_UNIT as i32)) {
+        case SearchEnd.Satisfiable: {
+          let model = new FixedArray<boolean>(this.#variableCount, false);
+          for (let variable in 0..this.#variableCount) {
+            model[variable] = this.#values[variable << 1] == TRUE;
+          }
+          this.#model = model;
+          this.#hasModel = true;
+          this.#backtrack(0);
+          return Answer.Satisfiable;
+        }
+        case SearchEnd.Unsatisfiable: {
+          this.#consistent = false;
+          this.#backtrack(0);
+          return Answer.Unsatisfiable;
+        }
+        case SearchEnd.Limit: {
+          run += 1;
+        }
+      };
+    }
+  }
+
+  /** The value of `variable` in the assignment the last `solve` found. */
+  value(variable: i32): boolean requires (this.#hasModel) {
+    return this.#model[variable];
+  }
+
+  /** Whether `literal` is true in the assignment the last `solve` found. */
+  isTrue(literal: Literal): boolean requires (this.#hasModel) {
+    return this.#model[literal.variable] != literal.isNegated;
+  }
+
+  /**
+   * The assignment the last `solve` found, by variable. Variables made
+   * since then are not in it.
+   */
+  model(): FixedArray<boolean> requires (this.#hasModel) {
+    return this.#model;
+  }
+
+  #reserve(capacity: i32): void {
+    this.#capacity = capacity;
+    this.#values = grown(this.#values, capacity * 2, UNASSIGNED);
+    this.#watches = grown(this.#watches, capacity * 2, EMPTY);
+    this.#watchSizes = grown(this.#watchSizes, capacity * 2, 0);
+    this.#dirty = grown(this.#dirty, capacity * 2, false);
+    this.#levels = grown(this.#levels, capacity, 0);
+    this.#reasons = grown(this.#reasons, capacity, NO_CLAUSE);
+    this.#phases = grown(this.#phases, capacity, 1 as i8);
+    this.#seen = grown(this.#seen, capacity, false);
+    this.#trail = grown(this.#trail, capacity, 0);
+    this.#trailLimits = grown(this.#trailLimits, capacity + 1, 0);
+    this.#learnt = grown(this.#learnt, capacity + 1, 0);
+    this.#toClear = grown(this.#toClear, capacity + 1, 0);
+    this.#stack = grown(this.#stack, capacity + 1, 0);
+    this.#order.reserve(capacity);
+  }
+
+  #push(literal: i32): void {
+    if (literal >>> 1 >= this.#variableCount) {
+      throw new Error(
+        `Literal ${literal} names a variable the solver does not have`
+      );
+    }
+    if (this.#pendingSize == this.#pending.length) {
+      this.#pending = grown(this.#pending, this.#pendingSize * 2, 0);
+    }
+    this.#pending[this.#pendingSize] = literal;
+    this.#pendingSize += 1;
+  }
+
+  /** Adds the clause in `#pending`. */
+  #commit(): boolean {
+    if (!this.#consistent) {
+      return false;
+    }
+    let pending = this.#pending;
+    let values = this.#values;
+    this.#sortPending();
+    // Drop false literals and repeats. A true literal, or a literal next
+    // to its negation, satisfies the clause.
+    var size = 0;
+    var previous = -1;
+    for (let i in 0..this.#pendingSize) {
+      let literal = pending[i];
+      let value = values[literal];
+      if (value == TRUE || literal == (previous ^ 1)) {
+        return true;
+      }
+      if (value != FALSE && literal != previous) {
+        pending[size] = literal;
+        size += 1;
+        previous = literal;
+      }
+    }
+    if (size == 0) {
+      this.#consistent = false;
+      return false;
+    }
+    if (size == 1) {
+      this.#assign(pending[0], NO_CLAUSE);
+      if (let (true, _) = this.#propagate()) {
+        this.#consistent = false;
+      }
+      return this.#consistent;
+    }
+    let clause = this.#allocate(pending, size, false);
+    if (this.#givenCount == this.#given.length) {
+      this.#given = grown(this.#given, this.#givenCount * 2, 0);
+    }
+    this.#given[this.#givenCount] = clause;
+    this.#givenCount += 1;
+    this.#attach(clause);
+    return true;
+  }
+
+  #sortPending(): void {
+    let pending = this.#pending;
+    let size = this.#pendingSize;
+    if (size > 32) {
+      let sorted = pending.slice(0, size);
+      sorted.sort((a, b) => a - b);
+      for (let i in 0..size) {
+        pending[i] = sorted[i];
+      }
+      return;
+    }
+    for (let i in 1..size) {
+      let literal = pending[i];
+      var j = i;
+      while (j > 0 && pending[j - 1] > literal) {
+        pending[j] = pending[j - 1];
+        j -= 1;
+      }
+      pending[j] = literal;
+    }
+  }
+
+  #allocate(literals: FixedArray<i32>, size: i32, learned: boolean): i32 {
+    let words = 1 + size + (if (learned) 1 else 0);
+    let clause = this.#arenaSize;
+    if (clause + words > this.#arena.length) {
+      var capacity = this.#arena.length * 2;
+      while (capacity < clause + words) {
+        capacity *= 2;
+      }
+      this.#arena = grown(this.#arena, capacity, 0);
+    }
+    let arena = this.#arena;
+    arena[clause] = size << SIZE_SHIFT | (if (learned) LEARNED_BIT else 0);
+    for (let i in 0..size) {
+      arena[clause + 1 + i] = literals[i];
+    }
+    if (learned) {
+      arena[clause + 1 + size] = 0;
+    }
+    this.#arenaSize = clause + words;
+    return clause;
+  }
+
+  #attach(clause: i32): void {
+    let arena = this.#arena;
+    let first = arena[clause + 1];
+    let second = arena[clause + 2];
+    this.#watch(first ^ 1, clause, second);
+    this.#watch(second ^ 1, clause, first);
+    let header = arena[clause];
+    if ((header & LEARNED_BIT) != 0) {
+      this.#learnedLiterals += (header >>> SIZE_SHIFT) as i64;
+    } else {
+      this.#givenLiterals += (header >>> SIZE_SHIFT) as i64;
+    }
+  }
+
+  /** Appends a pair to `literal`'s watch list. */
+  #watch(literal: i32, clause: i32, blocker: i32): void {
+    let size = this.#watchSizes[literal];
+    var list = this.#watches[literal];
+    if (size == list.length) {
+      list = grown(list, if (size == 0) 4 else size * 2, 0);
+      this.#watches[literal] = list;
+    }
+    list[size] = clause;
+    list[size + 1] = blocker;
+    this.#watchSizes[literal] = size + 2;
+  }
+
+  /**
+   * Deletes a clause. Its two watch lists keep naming it until they are
+   * next read, and its words stay in the arena until the arena is
+   * compacted.
+   */
+  #remove(clause: i32): void {
+    let arena = this.#arena;
+    let header = arena[clause];
+    let size = header >>> SIZE_SHIFT;
+    let first = arena[clause + 1];
+    this.#markDirty(first ^ 1);
+    this.#markDirty(arena[clause + 2] ^ 1);
+    if ((header & LEARNED_BIT) != 0) {
+      this.#learnedLiterals -= size as i64;
+    } else {
+      this.#givenLiterals -= size as i64;
+    }
+    if (this.#isReason(clause)) {
+      this.#reasons[first >> 1] = NO_CLAUSE;
+    }
+    arena[clause] = header | DELETED_BIT;
+    this.#wasted += 1 + size + (header & LEARNED_BIT);
+  }
+
+  /** Whether a clause is the reason its first literal is true. */
+  #isReason(clause: i32): boolean {
+    let first = this.#arena[clause + 1];
+    return this.#values[first] == TRUE && this.#reasons[first >> 1] == clause;
+  }
+
+  #markDirty(literal: i32): void {
+    if (this.#dirty[literal]) {
+      return;
+    }
+    this.#dirty[literal] = true;
+    if (this.#dirtyCount == this.#dirtyLiterals.length) {
+      this.#dirtyLiterals = grown(this.#dirtyLiterals, this.#dirtyCount * 2, 0);
+    }
+    this.#dirtyLiterals[this.#dirtyCount] = literal;
+    this.#dirtyCount += 1;
+  }
+
+  /** Drops the deleted clauses from `literal`'s watch list. */
+  #clean(literal: i32): void {
+    let arena = this.#arena;
+    let list = this.#watches[literal];
+    let end = this.#watchSizes[literal];
+    var kept = 0;
+    for (var i = 0; i < end; i += 2) {
+      let clause = list[i];
+      if ((arena[clause] & DELETED_BIT) == 0) {
+        list[kept] = clause;
+        list[kept + 1] = list[i + 1];
+        kept += 2;
+      }
+    }
+    this.#watchSizes[literal] = kept;
+    this.#dirty[literal] = false;
+  }
+
+  #cleanAll(): void {
+    for (let i in 0..this.#dirtyCount) {
+      let literal = this.#dirtyLiterals[i];
+      if (this.#dirty[literal]) {
+        this.#clean(literal);
+      }
+    }
+    this.#dirtyCount = 0;
+  }
+
+  /** Makes `literal` true, because of `reason` or, with no reason, by decision. */
+  #assign(literal: i32, reason: i32): void {
+    let values = this.#values;
+    values[literal] = TRUE;
+    values[literal ^ 1] = FALSE;
+    let variable = literal >> 1;
+    this.#reasons[variable] = reason;
+    this.#levels[variable] = this.#level;
+    this.#trail[this.#trailSize] = literal;
+    this.#trailSize += 1;
+  }
+
+  /**
+   * Assigns every literal that the assignment so far makes the only one
+   * left in some clause. Returns a clause all of whose literals are
+   * false, if it comes to one.
+   *
+   * Each clause is on the watch lists of two of its literals, and is read
+   * only when one of the two becomes false. It then puts another literal
+   * that is not false in that place, if it has one. A clause that has
+   * none is down to its other watched literal.
+   */
+  #propagate(): inline (true, i32) | (false, _) {
+    let values = this.#values;
+    let trail = this.#trail;
+    let watches = this.#watches;
+    let watchSizes = this.#watchSizes;
+    let arena = this.#arena;
+    var conflict = NO_CLAUSE;
+    var count = 0;
+    while (this.#propagated < this.#trailSize) {
+      let assigned = trail[this.#propagated];
+      this.#propagated += 1;
+      count += 1;
+      if (this.#dirty[assigned]) {
+        this.#clean(assigned);
+      }
+      let falsified = assigned ^ 1;
+      let list = watches[assigned];
+      let end = watchSizes[assigned];
+      var read = 0;
+      var kept = 0;
+      while (read < end) {
+        let clause = list[read];
+        let blocker = list[read + 1];
+        read += 2;
+        if (values[blocker] == TRUE) {
+          list[kept] = clause;
+          list[kept + 1] = blocker;
+          kept += 2;
+          continue;
+        }
+
+        // Put the falsified literal second, so the first is the other
+        // watched literal.
+        var first = arena[clause + 1];
+        if (first == falsified) {
+          first = arena[clause + 2];
+          arena[clause + 1] = first;
+          arena[clause + 2] = falsified;
+        }
+        if (first != blocker && values[first] == TRUE) {
+          list[kept] = clause;
+          list[kept + 1] = first;
+          kept += 2;
+          continue;
+        }
+
+        // Watch another literal that is not false, if there is one.
+        let last = clause + (arena[clause] >>> SIZE_SHIFT);
+        var moved = false;
+        for (let k in clause + 3..last + 1) {
+          let candidate = arena[k];
+          if (values[candidate] != FALSE) {
+            arena[clause + 2] = candidate;
+            arena[k] = falsified;
+            this.#watch(candidate ^ 1, clause, first);
+            moved = true;
+            break;
+          }
+        }
+        if (moved) {
+          continue;
+        }
+
+        // Every literal but the first is false.
+        list[kept] = clause;
+        list[kept + 1] = first;
+        kept += 2;
+        if (values[first] == FALSE) {
+          conflict = clause;
+          this.#propagated = this.#trailSize;
+          while (read < end) {
+            list[kept] = list[read];
+            list[kept + 1] = list[read + 1];
+            read += 2;
+            kept += 2;
+          }
+        } else {
+          this.#assign(first, clause);
+        }
+      }
+      watchSizes[assigned] = kept;
+    }
+    this.#propagations += count as i64;
+    this.#simplifyCountdown -= count as i64;
+    return if (conflict == NO_CLAUSE) (false, _) else (true, conflict);
+  }
+
+  /** Undoes every assignment made after decision `level`. */
+  #backtrack(level: i32): void {
+    if (this.#level <= level) {
+      return;
+    }
+    let trail = this.#trail;
+    let values = this.#values;
+    let phases = this.#phases;
+    let order = this.#order;
+    let start = this.#trailLimits[level];
+    for (var i = this.#trailSize - 1; i >= start; i -= 1) {
+      let literal = trail[i];
+      let variable = literal >> 1;
+      values[literal] = UNASSIGNED;
+      values[literal ^ 1] = UNASSIGNED;
+      phases[variable] = (literal & 1) as i8;
+      order.insert(variable);
+    }
+    this.#propagated = start;
+    this.#trailSize = start;
+    this.#level = level;
+  }
+
+  /**
+   * Derives a clause from a conflict, into `#learnt`, and returns the
+   * level to backtrack to.
+   *
+   * Starting from the clause that is all false, it replaces literals
+   * assigned at the current level by the rest of their reasons, latest
+   * first, until one literal of the current level is left (the first
+   * unique implication point). That literal's negation goes first in the
+   * result, which is then all false but becomes unit after backtracking
+   * to the highest level among its other literals. The literal at that
+   * level goes second.
+   */
+  #analyze(conflict: i32): i32 {
+    let seen = this.#seen;
+    let levels = this.#levels;
+    let reasons = this.#reasons;
+    let trail = this.#trail;
+    let learnt = this.#learnt;
+    let order = this.#order;
+    let currentLevel = this.#level;
+
+    // How many literals of the current level are still to be replaced.
+    var open = 0;
+    var size = 1;
+    var index = this.#trailSize - 1;
+    var clause = conflict;
+    var implied = 0;
+    // Every literal of the clause that is all false is read. A reason's
+    // first literal is the one it implied, and is passed over.
+    var skipped = 0;
+    while (true) {
+      let arena = this.#arena;
+      let header = arena[clause];
+      if ((header & LEARNED_BIT) != 0) {
+        this.#bumpClause(clause);
+      }
+      let end = clause + 1 + (header >>> SIZE_SHIFT);
+      for (let k in clause + 1 + skipped..end) {
+        let literal = arena[k];
+        let variable = literal >> 1;
+        if (!seen[variable] && levels[variable] > 0) {
+          order.bump(variable);
+          seen[variable] = true;
+          if (levels[variable] >= currentLevel) {
+            open += 1;
+          } else {
+            learnt[size] = literal;
+            size += 1;
+          }
+        }
+      }
+      while (!seen[trail[index] >> 1]) {
+        index -= 1;
+      }
+      implied = trail[index];
+      skipped = 1;
+      index -= 1;
+      clause = reasons[implied >> 1];
+      seen[implied >> 1] = false;
+      open -= 1;
+      if (open <= 0) {
+        break;
+      }
+    }
+    learnt[0] = implied ^ 1;
+
+    // Drop each literal whose reason is made of literals already in the
+    // clause, or of literals that are dropped for the same cause.
+    let toClear = this.#toClear;
+    for (let i in 0..size) {
+      toClear[i] = learnt[i];
+    }
+    this.#toClearSize = size;
+    var levelSet = 0;
+    for (let i in 1..size) {
+      levelSet = levelSet | 1 << (levels[learnt[i] >> 1] & 31);
+    }
+    var kept = 1;
+    for (let i in 1..size) {
+      let literal = learnt[i];
+      if (reasons[literal >> 1] == NO_CLAUSE
+        || !this.#isRedundant(literal, levelSet)) {
+        learnt[kept] = literal;
+        kept += 1;
+      }
+    }
+    size = kept;
+    this.#learntSize = size;
+
+    var backtrackLevel = 0;
+    if (size > 1) {
+      var highest = 1;
+      for (let i in 2..size) {
+        if (levels[learnt[i] >> 1] > levels[learnt[highest] >> 1]) {
+          highest = i;
+        }
+      }
+      let literal = learnt[highest];
+      learnt[highest] = learnt[1];
+      learnt[1] = literal;
+      backtrackLevel = levels[literal >> 1];
+    }
+
+    for (let i in 0..this.#toClearSize) {
+      seen[toClear[i] >> 1] = false;
+    }
+    return backtrackLevel;
+  }
+
+  /**
+   * Whether `literal`, which has a reason, follows from the other
+   * literals marked seen: every literal of its reason is seen, or has a
+   * reason of which the same holds. `levelSet` has a bit for each level
+   * of the clause being minimized (levels 32 apart share a bit); a
+   * literal from a level outside it cannot follow.
+   */
+  #isRedundant(literal: i32, levelSet: i32): boolean {
+    let arena = this.#arena;
+    let seen = this.#seen;
+    let levels = this.#levels;
+    let reasons = this.#reasons;
+    let stack = this.#stack;
+    let toClear = this.#toClear;
+    let top = this.#toClearSize;
+    stack[0] = literal;
+    var stackSize = 1;
+    while (stackSize > 0) {
+      stackSize -= 1;
+      let clause = reasons[stack[stackSize] >> 1];
+      let last = clause + (arena[clause] >>> SIZE_SHIFT);
+      for (let k in clause + 2..last + 1) {
+        let other = arena[k];
+        let variable = other >> 1;
+        if (!seen[variable] && levels[variable] > 0) {
+          if (reasons[variable] != NO_CLAUSE
+            && (1 << (levels[variable] & 31) & levelSet) != 0) {
+            seen[variable] = true;
+            stack[stackSize] = other;
+            stackSize += 1;
+            toClear[this.#toClearSize] = other;
+            this.#toClearSize += 1;
+          } else {
+            for (let i in top..this.#toClearSize) {
+              seen[toClear[i] >> 1] = false;
+            }
+            this.#toClearSize = top;
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  /** Adds the current increment to a learned clause's activity. */
+  #bumpClause(clause: i32): void {
+    let arena = this.#arena;
+    let slot = clause + 1 + (arena[clause] >>> SIZE_SHIFT);
+    let activity = (f32_reinterpret_i32(arena[slot]) as f64)
+      + this.#clauseIncrement as f32;
+    arena[slot] = i32_reinterpret_f32(activity);
+    if (activity as f64 > CLAUSE_RESCALE_LIMIT) {
+      for (let i in 0..this.#learnedCount) {
+        let other = this.#learned[i];
+        let otherSlot = other + 1 + (arena[other] >>> SIZE_SHIFT);
+        let scaled = (f32_reinterpret_i32(arena[otherSlot]) as f64)
+          * CLAUSE_RESCALE_FACTOR as f32;
+        arena[otherSlot] = i32_reinterpret_f32(scaled);
+      }
+      this.#clauseIncrement *= CLAUSE_RESCALE_FACTOR;
+    }
+  }
+
+  #activity(clause: i32): f32 {
+    let arena = this.#arena;
+    return f32_reinterpret_i32(
+      arena[clause + 1 + (arena[clause] >>> SIZE_SHIFT)]
+    );
+  }
+
+  /** The literal to decide next, unless every variable is assigned. */
+  #pickDecision(): inline (true, i32) | (false, _) {
+    let order = this.#order;
+    let values = this.#values;
+    while (!order.isEmpty) {
+      let variable = order.removeFirst();
+      if (values[variable << 1] == UNASSIGNED) {
+        return (true, variable << 1 | this.#phases[variable] as i32);
+      }
+    }
+    return (false, _);
+  }
+
+  /** Searches until `conflictLimit` conflicts have happened. */
+  #search(conflictLimit: i32): SearchEnd {
+    var conflictCount = 0;
+    this.#restarts += 1;
+    while (true) {
+      if (let (true, conflict) = this.#propagate()) {
+        this.#conflicts += 1;
+        conflictCount += 1;
+        if (this.#level == 0) {
+          return SearchEnd.Unsatisfiable;
+        }
+        let backtrackLevel = this.#analyze(conflict);
+        this.#backtrack(backtrackLevel);
+        let learnt = this.#learnt;
+        if (this.#learntSize == 1) {
+          this.#assign(learnt[0], NO_CLAUSE);
+        } else {
+          let clause = this.#allocate(learnt, this.#learntSize, true);
+          if (this.#learnedCount == this.#learned.length) {
+            this.#learned = grown(this.#learned, this.#learnedCount * 2, 0);
+          }
+          this.#learned[this.#learnedCount] = clause;
+          this.#learnedCount += 1;
+          this.#attach(clause);
+          this.#bumpClause(clause);
+          this.#assign(learnt[0], clause);
+        }
+        this.#order.decay(VARIABLE_DECAY);
+        this.#clauseIncrement *= 1.0 / CLAUSE_DECAY;
+
+        this.#learnedLimitCountdown -= 1;
+        if (this.#learnedLimitCountdown == 0) {
+          this.#learnedLimitAdjustment *= LEARNED_LIMIT_ADJUSTMENT_GROWTH;
+          this.#learnedLimitCountdown = this.#learnedLimitAdjustment as i32;
+          this.#learnedLimit *= LEARNED_LIMIT_GROWTH;
+        }
+      } else {
+        if (conflictCount >= conflictLimit) {
+          this.#backtrack(0);
+          return SearchEnd.Limit;
+        }
+        if (this.#level == 0 && !this.#simplify()) {
+          return SearchEnd.Unsatisfiable;
+        }
+        if (this.#learnedCount - this.#trailSize as f64 >= this.#learnedLimit) {
+          this.#reduceLearned();
+        }
+        this.#decisions += 1;
+        if (let (true, next) = this.#pickDecision()) {
+          this.#trailLimits[this.#level] = this.#trailSize;
+          this.#level += 1;
+          this.#assign(next, NO_CLAUSE);
+        } else {
+          return SearchEnd.Satisfiable;
+        }
+      }
+    }
+  }
+
+  /**
+   * At level 0, removes the clauses that the assignment satisfies. They
+   * stay satisfied, since level 0 is never undone.
+   */
+  #simplify(): boolean {
+    if (this.#consistent) {
+      if (let (true, _) = this.#propagate()) {
+        this.#consistent = false;
+      }
+    }
+    if (!this.#consistent) {
+      return false;
+    }
+    if (this.#trailSize == this.#simplifiedAt || this.#simplifyCountdown > 0) {
+      return true;
+    }
+    this.#learnedCount = this.#removeSatisfied(
+      this.#learned,
+      this.#learnedCount
+    );
+    this.#givenCount = this.#removeSatisfied(this.#given, this.#givenCount);
+    this.#collectGarbageIfWasteful();
+
+    let order = this.#order;
+    order.clear();
+    for (let variable in 0..this.#variableCount) {
+      if (this.#values[variable << 1] == UNASSIGNED) {
+        order.append(variable);
+      }
+    }
+    order.heapify();
+
+    this.#simplifiedAt = this.#trailSize;
+    this.#simplifyCountdown = this.#givenLiterals + this.#learnedLiterals;
+    return true;
+  }
+
+  /** Returns how many of `clauses` are left. */
+  #removeSatisfied(clauses: FixedArray<i32>, count: i32): i32 {
+    var kept = 0;
+    for (let i in 0..count) {
+      let clause = clauses[i];
+      if (this.#isSatisfied(clause)) {
+        this.#remove(clause);
+      } else {
+        this.#trim(clause);
+        clauses[kept] = clause;
+        kept += 1;
+      }
+    }
+    return kept;
+  }
+
+  /**
+   * At level 0, removes a clause's false literals. Its two watched
+   * literals are unassigned, since the clause is not satisfied and
+   * propagation has finished. The words freed stay in the arena until it
+   * is compacted.
+   */
+  #trim(clause: i32): void {
+    let arena = this.#arena;
+    let values = this.#values;
+    let header = arena[clause];
+    var size = header >>> SIZE_SHIFT;
+    var k = 2;
+    while (k < size) {
+      if (values[arena[clause + 1 + k]] == FALSE) {
+        arena[clause + 1 + k] = arena[clause + size];
+        if ((header & LEARNED_BIT) != 0) {
+          // The activity follows the last literal.
+          arena[clause + size] = arena[clause + 1 + size];
+        }
+        size -= 1;
+      } else {
+        k += 1;
+      }
+    }
+    arena[clause] = size << SIZE_SHIFT
+      | header & (LEARNED_BIT | DELETED_BIT | RELOCATED_BIT);
+  }
+
+  #isSatisfied(clause: i32): boolean {
+    let arena = this.#arena;
+    let values = this.#values;
+    let last = clause + (arena[clause] >>> SIZE_SHIFT);
+    for (let k in clause + 1..last + 1) {
+      if (values[arena[k]] == TRUE) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Deletes the less active half of the learned clauses, and any other
+   * whose activity is below the increment divided by their number.
+   * Clauses of two literals, and reasons of current assignments, stay.
+   */
+  #reduceLearned(): void {
+    let learned = this.#learned;
+    let count = this.#learnedCount;
+    let limit = this.#clauseIncrement / (count as f64);
+    this.#sortLearned(0, count);
+    var kept = 0;
+    for (let i in 0..count) {
+      let clause = learned[i];
+      if (this.#arena[clause] >>> SIZE_SHIFT > 2
+        && !this.#isReason(clause)
+        && (i < count >> 1 || (this.#activity(clause) as f64) < limit)) {
+        this.#remove(clause);
+      } else {
+        learned[kept] = clause;
+        kept += 1;
+      }
+    }
+    this.#learnedCount = kept;
+    this.#collectGarbageIfWasteful();
+  }
+
+  /** Whether clause `a` is deleted before clause `b`. */
+  #deletedBefore(a: i32, b: i32): boolean {
+    let arena = this.#arena;
+    return arena[a] >>> SIZE_SHIFT > 2
+      && (arena[b] >>> SIZE_SHIFT == 2
+        || this.#activity(a) < this.#activity(b));
+  }
+
+  /**
+   * Sorts `size` learned clauses from `start` by `#deletedBefore`.
+   *
+   * This is MiniSat's sort and not the standard library's: among clauses
+   * of equal activity, which clauses end up in the deleted half depends
+   * on the sorting algorithm, and the search is meant to match MiniSat's.
+   */
+  #sortLearned(start: i32, size: i32): void {
+    let learned = this.#learned;
+    if (size <= 15) {
+      for (let i in 0..size - 1) {
+        var best = i;
+        for (let j in i + 1..size) {
+          if (this.#deletedBefore(learned[start + j], learned[start + best])) {
+            best = j;
+          }
+        }
+        let clause = learned[start + i];
+        learned[start + i] = learned[start + best];
+        learned[start + best] = clause;
+      }
+      return;
+    }
+    let pivot = learned[start + (size >> 1)];
+    var i = -1;
+    var j = size;
+    while (true) {
+      i += 1;
+      while (this.#deletedBefore(learned[start + i], pivot)) {
+        i += 1;
+      }
+      j -= 1;
+      while (this.#deletedBefore(pivot, learned[start + j])) {
+        j -= 1;
+      }
+      if (i >= j) {
+        break;
+      }
+      let clause = learned[start + i];
+      learned[start + i] = learned[start + j];
+      learned[start + j] = clause;
+    }
+    this.#sortLearned(start, i);
+    tail return this.#sortLearned(start + i, size - i);
+  }
+
+  #collectGarbageIfWasteful(): void {
+    if (this.#wasted as f64 > (this.#arenaSize as f64) * GARBAGE_SHARE) {
+      this.#collectGarbage();
+    }
+  }
+
+  /**
+   * Copies the clauses that are not deleted to a new arena, and rewrites
+   * every offset: in the watch lists, the reasons and the two clause
+   * lists. Clauses are copied in the order the watch lists name them,
+   * which puts clauses that are read together next to each other.
+   */
+  #collectGarbage(): void {
+    let from = this.#arena;
+    let live = this.#arenaSize - this.#wasted;
+    let to = new FixedArray<i32>(live + (live >> 1) + 1024, 0);
+    var size = 0;
+
+    this.#cleanAll();
+    for (let literal in 0..this.#variableCount * 2) {
+      let list = this.#watches[literal];
+      let end = this.#watchSizes[literal];
+      for (var i = 0; i < end; i += 2) {
+        let (clause, next) = relocate(from, to, list[i], size);
+        list[i] = clause;
+        size = next;
+      }
+    }
+    for (let i in 0..this.#trailSize) {
+      let variable = this.#trail[i] >> 1;
+      let reason = this.#reasons[variable];
+      if (reason != NO_CLAUSE
+        && ((from[reason] & RELOCATED_BIT) != 0 || this.#isReason(reason))) {
+        let (clause, next) = relocate(from, to, reason, size);
+        this.#reasons[variable] = clause;
+        size = next;
+      }
+    }
+    for (let i in 0..this.#learnedCount) {
+      let (clause, next) = relocate(from, to, this.#learned[i], size);
+      this.#learned[i] = clause;
+      size = next;
+    }
+    for (let i in 0..this.#givenCount) {
+      let (clause, next) = relocate(from, to, this.#given[i], size);
+      this.#given[i] = clause;
+      size = next;
+    }
+
+    this.#arena = to;
+    this.#arenaSize = size;
+    this.#wasted = 0;
+  }
+}
+
+/**
+ * Copies a clause from one arena to the end of another, unless it was
+ * copied before. Returns its offset in `to` and the new size of `to`.
+ */
+function relocate(from: FixedArray<i32>, to: FixedArray<i32>, clause: i32, size: i32): inline (i32, i32) {
+  let header = from[clause];
+  if ((header & RELOCATED_BIT) != 0) {
+    return (from[clause + 1], size);
+  }
+  let words = 1 + (header >>> SIZE_SHIFT) + (header & LEARNED_BIT);
+  for (let i in 0..words) {
+    to[size + i] = from[clause + i];
+  }
+  from[clause] = header | RELOCATED_BIT;
+  from[clause + 1] = size;
+  return (size, size + words);
+}

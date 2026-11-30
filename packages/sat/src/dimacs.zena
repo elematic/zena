@@ -1,0 +1,131 @@
+/**
+ * The DIMACS CNF format, which SAT benchmarks are published in.
+ *
+ * ```text
+ * c a comment
+ * p cnf 3 2
+ * 1 -3 0
+ * 2 3 -1 0
+ * ```
+ *
+ * The `p` line gives the number of variables and of clauses. Each clause
+ * is a list of numbers ended by 0, where `3` is the third variable and
+ * `-3` its negation. A clause may span lines.
+ */
+
+import {Result, StringBuilder} from 'zena:core';
+import {Formula} from './formula.zena';
+import {Literal} from './literal.zena';
+import {ParseError, Scanner} from './scanner.zena';
+
+let PERCENT = 37;
+let LOWER_C = 99;
+let LOWER_P = 112;
+
+/**
+ * Reads a formula from the bytes of a DIMACS CNF file.
+ *
+ * As other solvers do, it takes the counts on the `p` line as a
+ * description: a clause may name a variable above the count, which
+ * raises the formula's `variableCount`, and the number of clauses is not
+ * checked. A line that starts with `%` ends the input, which is how the
+ * SATLIB files end.
+ */
+export function parseDimacsBytes(bytes: FixedArray<u8>): inline Result<Formula, ParseError> {
+  let formula = new Formula();
+  let scanner = new Scanner(bytes);
+  var hasHeader = false;
+  while (true) {
+    scanner.skipWhiteSpace();
+    if (scanner.isAtEnd) {
+      break;
+    }
+    let byte = scanner.current();
+    if (byte == LOWER_C) {
+      scanner.skipLine();
+    } else if (byte == PERCENT) {
+      break;
+    } else if (byte == LOWER_P) {
+      if (hasHeader) {
+        return (false, new ParseError(scanner.line, 'a second "p" line'));
+      }
+      scanner.position += 1;
+      scanner.skipBlanks();
+      if (!scanner.startsWith('cnf')) {
+        return (false, new ParseError(
+          scanner.line,
+          'expected "p cnf <variables> <clauses>"'
+        ));
+      }
+      scanner.position += 3;
+      // The two counts. Only the first is used.
+      for (let count in 0..2) {
+        scanner.skipBlanks();
+        match (scanner.number()) {
+          case (true, let number): {
+            if (number < 0) {
+              return (false, new ParseError(
+                scanner.line,
+                'a negative count on the "p" line'
+              ));
+            };
+            if (count == 0) {
+              formula.declareVariables(number);
+            };
+          }
+          case (false, let message): {
+            return (false, new ParseError(scanner.line, message));
+          }
+        };
+      }
+      hasHeader = true;
+    } else {
+      if (!hasHeader) {
+        return (false, new ParseError(
+          scanner.line,
+          'a clause before the "p" line'
+        ));
+      }
+      match (scanner.number()) {
+        case (true, let number): {
+          if (number == 0) {
+            formula.endClause();
+          } else {
+            formula.push(Literal.fromDimacs(number));
+          };
+        }
+        case (false, let message): {
+          return (false, new ParseError(scanner.line, message));
+        }
+      };
+    }
+  }
+  if (!hasHeader) {
+    return (false, new ParseError(scanner.line, 'no "p" line'));
+  }
+  if (formula.hasOpenClause) {
+    return (false, new ParseError(
+      scanner.line,
+      'the last clause does not end with 0'
+    ));
+  }
+  return (true, formula);
+}
+
+/** Reads a formula from DIMACS CNF text. */
+export function parseDimacs(text: String): inline Result<Formula, ParseError> {
+  return parseDimacsBytes(text.utf8.toArray());
+}
+
+/** Writes a formula as DIMACS CNF, one clause to a line. */
+export function toDimacs(formula: Formula): String {
+  let out = new StringBuilder();
+  out.append(`p cnf ${formula.variableCount} ${formula.clauseCount}\n`);
+  for (let index in 0..formula.clauseCount) {
+    for (let i in 0..formula.clauseSize(index)) {
+      out.append(`${formula.literal(index, i).toDimacs()} `);
+    }
+    out.append('0\n');
+  }
+  return out.toString();
+}

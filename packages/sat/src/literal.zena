@@ -1,0 +1,64 @@
+/**
+ * Literals and answers, the two types every other library of the package
+ * shares.
+ */
+
+/**
+ * A variable or its negation.
+ *
+ * Variables are numbered from 0. A literal is stored as twice its
+ * variable's number, plus one when it is negated, so a literal indexes an
+ * array with two entries per variable and `negated()` flips one bit.
+ * DIMACS numbers variables from 1 and writes a negation with a minus
+ * sign; `fromDimacs` and `toDimacs` convert.
+ */
+export extension class Literal on i32 {
+  static of(variable: i32, negated: boolean): Literal requires (variable >= 0) {
+    return (variable << 1 | (if (negated) 1 else 0)) as Literal;
+  }
+
+  /** The literal that is true when `variable` is true. */
+  static positive(variable: i32): Literal requires (variable >= 0) {
+    return (variable << 1) as Literal;
+  }
+
+  /** The literal that is true when `variable` is false. */
+  static negative(variable: i32): Literal requires (variable >= 0) {
+    return (variable << 1 | 1) as Literal;
+  }
+
+  /** The literal DIMACS writes as `number`: 3 is variable 2, -3 its negation. */
+  static fromDimacs(number: i32): Literal requires (number != 0) {
+    let literal = if (number > 0) number - 1 << 1 else -number - 1 << 1 | 1;
+    return literal as Literal;
+  }
+
+  variable: i32 {
+    get {
+      return this as i32 >> 1;
+    }
+  }
+
+  isNegated: boolean {
+    get {
+      return (this as i32 & 1) == 1;
+    }
+  }
+
+  negated(): Literal {
+    return (this as i32 ^ 1) as Literal;
+  }
+
+  toDimacs(): i32 {
+    let number = (this as i32 >> 1) + 1;
+    return if ((this as i32 & 1) == 1) -number else number;
+  }
+}
+
+/** What `Solver.solve` found. */
+export enum Answer {
+  /** An assignment satisfies every clause. `Solver.value` reads it. */
+  Satisfiable,
+  /** No assignment satisfies every clause. */
+  Unsatisfiable
+}

@@ -1,0 +1,294 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue, throws} from 'zena:assert';
+import {Answer, Formula, Literal, Solver} from 'zena-lang:sat';
+import {
+  bruteForceSatisfiable,
+  pigeonhole,
+  randomFormula,
+} from './formulas.zena';
+
+/** Solves `formula` in a new solver, and checks a satisfying assignment against it. */
+function solved(formula: Formula) {
+  let solver = new Solver();
+  formula.addTo(solver);
+  if (solver.solve() == Answer.Satisfiable) {
+    isTrue(
+      formula.isSatisfiedBy(solver.model()),
+      'the assignment leaves a clause unsatisfied'
+    );
+  }
+  return solver;
+}
+
+/**
+ * Checks the solver's counts on `formula` against the ones
+ * `minisat_core` (MiniSat 2.2.1) prints for the same clauses, written
+ * to a file with `toDimacs`.
+ */
+function searchesLikeMiniSat(formula: Formula, answer: Answer, conflicts: i64, decisions: i64, propagations: i64, restarts: i64) {
+  let solver = solved(formula);
+  let solverAnswer = if (solver.isConsistent) Answer.Satisfiable else Answer.Unsatisfiable;
+  isTrue(solverAnswer == answer, 'answer');
+  equal(solver.conflicts, conflicts, 'conflicts');
+  equal(solver.decisions, decisions, 'decisions');
+  equal(solver.propagations, propagations, 'propagations');
+  equal(solver.restarts, restarts, 'restarts');
+}
+
+export let tests = suite(
+  'zena-lang:sat/solver',
+  () => {
+    test(
+      'finds an assignment',
+      () => {
+        let solver = new Solver();
+        let a = Literal.positive(solver.newVariable());
+        let b = Literal.positive(solver.newVariable());
+        let c = Literal.positive(solver.newVariable());
+        solver.addBinary(a, b);
+        solver.addBinary(a.negated(), b);
+        solver.addTernary(a, b.negated(), c.negated());
+        solver.addUnit(c);
+        isTrue(solver.solve() == Answer.Satisfiable);
+        isTrue(solver.value(a.variable));
+        isTrue(solver.value(b.variable));
+        isTrue(solver.isTrue(c));
+        isFalse(solver.isTrue(c.negated()));
+        equal(solver.model().length, 3);
+      }
+    );
+
+    test(
+      'a solver with no clauses is satisfiable',
+      () => {
+        let solver = new Solver();
+        isTrue(solver.solve() == Answer.Satisfiable);
+        solver.newVariable();
+        isTrue(solver.solve() == Answer.Satisfiable);
+        // With nothing to go on, a variable is false.
+        isFalse(solver.value(0));
+      }
+    );
+
+    test(
+      'an empty clause is unsatisfiable',
+      () => {
+        let solver = new Solver();
+        isFalse(solver.addClause([]));
+        isFalse(solver.isConsistent);
+        isTrue(solver.solve() == Answer.Unsatisfiable);
+      }
+    );
+
+    test(
+      'contradicting units are found when they are added',
+      () => {
+        let solver = new Solver();
+        let a = Literal.positive(solver.newVariable());
+        let b = Literal.positive(solver.newVariable());
+        isTrue(solver.addBinary(a.negated(), b));
+        isTrue(solver.addUnit(a));
+        // b now follows, so its negation leaves nothing.
+        isFalse(solver.addUnit(b.negated()));
+        isTrue(solver.solve() == Answer.Unsatisfiable);
+        // Nothing more is stored once the clauses are unsatisfiable.
+        isFalse(solver.addUnit(a));
+      }
+    );
+
+    test(
+      'drops repeated literals and clauses that are always true',
+      () => {
+        let solver = new Solver();
+        let a = Literal.positive(solver.newVariable());
+        let b = Literal.positive(solver.newVariable());
+        solver.addClause([a, b, a.negated()]);
+        equal(solver.clauseCount, 0);
+        solver.addClause([b, a, b, a]);
+        equal(solver.clauseCount, 1);
+        // A repeat that leaves one literal is a unit, which is not stored.
+        solver.addClause([a.negated(), a.negated()]);
+        equal(solver.clauseCount, 1);
+        isTrue(solver.solve() == Answer.Satisfiable);
+        isFalse(solver.value(a.variable));
+        isTrue(solver.value(b.variable));
+      }
+    );
+
+    test(
+      'refuses a literal of a variable it does not have',
+      () => {
+        let solver = new Solver();
+        solver.newVariable();
+        throws(
+          () => {
+            solver.addUnit(Literal.positive(1));
+          }
+        );
+        throws(
+          () => {
+            solver.addUnit(-2 as Literal);
+          }
+        );
+      }
+    );
+
+    test(
+      'refuses to read an assignment it has not found',
+      () => {
+        let solver = new Solver();
+        let a = Literal.positive(solver.newVariable());
+        throws(
+          () => {
+            solver.value(0);
+          }
+        );
+        solver.addUnit(a);
+        solver.addUnit(a.negated());
+        solver.solve();
+        throws(
+          () => {
+            solver.model();
+          }
+        );
+      }
+    );
+
+    test(
+      'takes clauses and variables between calls of solve',
+      () => {
+        let solver = new Solver();
+        let a = Literal.positive(solver.newVariable());
+        let b = Literal.positive(solver.newVariable());
+        solver.addBinary(a, b);
+        isTrue(solver.solve() == Answer.Satisfiable);
+        solver.addUnit(a.negated());
+        isTrue(solver.solve() == Answer.Satisfiable);
+        isTrue(solver.value(b.variable));
+        let c = Literal.positive(solver.newVariable());
+        solver.addBinary(b.negated(), c);
+        isTrue(solver.solve() == Answer.Satisfiable);
+        isTrue(solver.value(c.variable));
+        solver.addUnit(c.negated());
+        isTrue(solver.solve() == Answer.Unsatisfiable);
+        isTrue(solver.solve() == Answer.Unsatisfiable);
+      }
+    );
+
+    test(
+      'grows past its first arrays',
+      () => {
+        // An implication chain over 5,000 variables, and one long clause.
+        let solver = new Solver();
+        let count = 5000;
+        let all = new FixedArray<Literal>(count, Literal.positive(0));
+        for (let i in 0..count) {
+          all[i] = Literal.negative(solver.newVariable());
+        }
+        for (let i in 0..count - 1) {
+          solver.addBinary(Literal.negative(i), Literal.positive(i + 1));
+        }
+        solver.addClause(all);
+        isTrue(solver.solve() == Answer.Satisfiable);
+        isFalse(solver.value(0));
+        solver.addUnit(Literal.positive(0));
+        isTrue(solver.solve() == Answer.Unsatisfiable);
+      }
+    );
+
+    test(
+      'agrees with trying every assignment',
+      () => {
+        // 12 variables, from 30 clauses (nearly all satisfiable) to 70
+        // (nearly all not).
+        var satisfiable = 0;
+        var unsatisfiable = 0;
+        for (let round in 0..300) {
+          let formula = randomFormula(round + 1 as i64, 12, 30 + round % 41, 3);
+          let solver = solved(formula);
+          let expected = bruteForceSatisfiable(formula);
+          equal(solver.isConsistent, expected, `formula ${round}`);
+          if (expected) {
+            satisfiable += 1;
+          } else {
+            unsatisfiable += 1;
+          }
+        }
+        isTrue(
+          satisfiable > 60 && unsatisfiable > 60,
+          `${satisfiable} satisfiable, ${unsatisfiable} not`
+        );
+      }
+    );
+
+    test(
+      'agrees with trying every assignment on clauses of mixed widths',
+      () => {
+        for (let round in 0..100) {
+          let formula = randomFormula(1000 + round as i64, 10, 12, 2);
+          let wide = randomFormula(2000 + round as i64, 10, 25, 4);
+          for (let index in 0..wide.clauseCount) {
+            for (let i in 0..wide.clauseSize(index)) {
+              formula.push(wide.literal(index, i));
+            }
+            formula.endClause();
+          }
+          equal(
+            solved(formula).isConsistent,
+            bruteForceSatisfiable(formula),
+            `formula ${round}`
+          );
+        }
+      }
+    );
+
+    test(
+      'refutes pigeonhole formulas',
+      () => {
+        for (let holes in 1..6 + 1) {
+          isFalse(solved(pigeonhole(holes)).isConsistent, `${holes} holes`);
+        }
+      }
+    );
+
+    test(
+      'searches as MiniSat does',
+      () => {
+        // The third formula takes enough conflicts to delete learned clauses
+        // and compact the arena many times.
+        searchesLikeMiniSat(
+          randomFormula(7, 150, 640, 3),
+          Answer.Satisfiable,
+          3280,
+          3912,
+          106082,
+          16
+        );
+        searchesLikeMiniSat(
+          randomFormula(11, 120, 520, 3),
+          Answer.Unsatisfiable,
+          757,
+          920,
+          19647,
+          6
+        );
+        searchesLikeMiniSat(
+          randomFormula(3, 200, 860, 3),
+          Answer.Unsatisfiable,
+          43301,
+          52012,
+          1674443,
+          127
+        );
+        searchesLikeMiniSat(
+          pigeonhole(7),
+          Answer.Unsatisfiable,
+          10483,
+          13097,
+          156631,
+          46
+        );
+      }
+    );
+  }
+);
