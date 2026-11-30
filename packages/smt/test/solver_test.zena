@@ -1,0 +1,240 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue, throws} from 'zena:assert';
+import {fixed} from 'zena:core';
+import {Solver} from 'zena-lang:sat';
+import {Answer, BitBlaster, SmtSolver, Sort, Term, Terms} from 'zena-lang:smt';
+
+/** Whether `formula` is true for every value of its variables. */
+function isValid(terms: Terms, formula: Term) {
+  let solver = new SmtSolver(terms);
+  return solver.check(fixed([terms.not(formula)])) == Answer.Unsatisfiable;
+}
+
+export let tests = suite('zena-lang:smt/solver', () => {
+  test('x + 1 > x fails for the largest signed x, and only there', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(32));
+    let next = terms.add(x, terms.bitVectorConstant(1, 32));
+    let claim = terms.signedGreater(next, x);
+    let solver = new SmtSolver(terms);
+    isTrue(solver.check(fixed([terms.not(claim)])) == Answer.Satisfiable);
+    equal(solver.value(x), 2147483647 as i64);
+    equal(solver.value(next), 2147483648 as i64);
+    isFalse(solver.isTrue(claim));
+
+    // With the largest value ruled out, the claim holds.
+    solver.assert(terms.distinct(x, terms.bitVectorConstant(2147483647, 32)));
+    isTrue(solver.check(fixed([terms.not(claim)])) == Answer.Unsatisfiable);
+    isTrue(solver.check() == Answer.Satisfiable);
+  });
+
+  test('identities of 8-bit arithmetic', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(8));
+    let y = terms.variable('y', Sort.bitVector(8));
+    let zero = terms.bitVectorConstant(0, 8);
+    let one = terms.bitVectorConstant(1, 8);
+    isTrue(isValid(terms, terms.equal(terms.subtract(terms.add(x, y), y), x)));
+    isTrue(isValid(terms, terms.equal(terms.subtract(x, x), zero)));
+    isTrue(isValid(terms, terms.equal(terms.add(x, terms.negate(x)), zero)));
+    isTrue(isValid(terms, terms.equal(terms.negate(terms.negate(x)), x)));
+    isTrue(isValid(terms, terms.equal(terms.add(terms.bitNot(x), one), terms.negate(x))));
+    isTrue(isValid(terms, terms.equal(terms.bitXor(terms.bitXor(x, y), y), x)));
+    isTrue(isValid(
+      terms,
+      terms.equal(terms.bitNot(terms.bitAnd(x, y)), terms.bitOr(terms.bitNot(x), terms.bitNot(y)))
+    ));
+    isTrue(isValid(terms, terms.unsignedLessOrEqual(terms.bitAnd(x, y), x)));
+    // x + y is (x ^ y) plus twice the carries.
+    let carries = terms.bitAnd(x, y);
+    isTrue(isValid(
+      terms, terms.equal(terms.add(x, y), terms.add(terms.bitXor(x, y), terms.add(carries, carries)))
+    ));
+    isFalse(isValid(terms, terms.equal(terms.add(x, one), x)));
+    isFalse(isValid(terms, terms.unsignedLess(x, terms.add(x, one))));
+  });
+
+  test('comparisons agree with each other', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(8));
+    let y = terms.variable('y', Sort.bitVector(8));
+    let one = terms.bitVectorConstant(1, 8);
+    let sign = terms.bitVectorConstant(128, 8);
+    isTrue(isValid(
+      terms, terms.equal(terms.unsignedLess(x, y), terms.not(terms.unsignedLessOrEqual(y, x)))
+    ));
+    isTrue(isValid(
+      terms, terms.equal(terms.signedLess(x, y), terms.not(terms.signedLessOrEqual(y, x)))
+    ));
+    // Flipping the sign bit turns a signed comparison into an unsigned one.
+    isTrue(isValid(
+      terms,
+      terms.equal(
+        terms.signedLess(x, y), terms.unsignedLess(terms.bitXor(x, sign), terms.bitXor(y, sign))
+      )
+    ));
+    // Below y, so adding one cannot wrap and cannot pass y.
+    isTrue(isValid(
+      terms,
+      terms.implies(terms.unsignedLess(x, y), terms.unsignedLessOrEqual(terms.add(x, one), y))
+    ));
+    isFalse(isValid(
+      terms, terms.implies(terms.signedLess(x, y), terms.unsignedLess(x, y))
+    ));
+  });
+
+  test('slicing and widening', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(8));
+    let wide = terms.signExtend(x, 16);
+    isTrue(isValid(
+      terms, terms.equal(terms.concat(terms.extract(x, 7, 4), terms.extract(x, 3, 0)), x)
+    ));
+    isTrue(isValid(
+      terms, terms.unsignedLess(terms.zeroExtend(x, 16), terms.bitVectorConstant(256, 16))
+    ));
+    isTrue(isValid(terms, terms.signedLess(wide, terms.bitVectorConstant(128, 16))));
+    isTrue(isValid(terms, terms.signedGreaterOrEqual(wide, terms.bitVectorConstant(-128, 16))));
+    isTrue(isValid(terms, terms.equal(terms.extract(wide, 7, 0), x)));
+    isFalse(isValid(terms, terms.equal(wide, terms.zeroExtend(x, 16))));
+  });
+
+  test('booleans and choices', () => {
+    let terms = new Terms();
+    let p = terms.variable('p', Sort.boolean());
+    let q = terms.variable('q', Sort.boolean());
+    let x = terms.variable('x', Sort.bitVector(4));
+    let y = terms.variable('y', Sort.bitVector(4));
+    let chosen = terms.ifThenElse(p, x, y);
+    isTrue(isValid(terms, terms.implies(terms.and(terms.implies(p, q), p), q)));
+    isTrue(isValid(terms, terms.equal(terms.xor(p, q), terms.distinct(p, q))));
+    isTrue(isValid(terms, terms.or(terms.equal(chosen, x), terms.equal(chosen, y))));
+    isTrue(isValid(terms, terms.implies(p, terms.equal(chosen, x))));
+    isTrue(isValid(terms, terms.equal(terms.ifThenElse(p, q, terms.not(q)), terms.equal(p, q))));
+    isFalse(isValid(terms, terms.equal(chosen, x)));
+  });
+
+  test('an assertion holds from then on, and an assumption for one check', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(8));
+    let isTwenty = terms.equal(x, terms.bitVectorConstant(20, 8));
+    let isFive = terms.equal(x, terms.bitVectorConstant(5, 8));
+    let solver = new SmtSolver(terms);
+    solver.assert(terms.unsignedLess(x, terms.bitVectorConstant(10, 8)));
+
+    isTrue(solver.check(fixed([isTwenty])) == Answer.Unsatisfiable);
+    let failed = solver.failedAssumptions();
+    equal(failed.length, 1);
+    isTrue(failed[0] == isTwenty);
+
+    isTrue(solver.check(fixed([isFive])) == Answer.Satisfiable);
+    equal(solver.value(x), 5 as i64);
+
+    isTrue(solver.check() == Answer.Satisfiable);
+    isTrue(solver.value(x) < 10);
+
+    solver.assert(isTwenty);
+    isTrue(solver.check() == Answer.Unsatisfiable);
+    equal(solver.failedAssumptions().length, 0);
+  });
+
+  test('only the assumptions that matter are reported as failed', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(8));
+    let y = terms.variable('y', Sort.bitVector(8));
+    let small = terms.unsignedLess(x, terms.bitVectorConstant(4, 8));
+    let large = terms.unsignedGreater(x, terms.bitVectorConstant(9, 8));
+    let other = terms.equal(y, terms.bitVectorConstant(7, 8));
+    let solver = new SmtSolver(terms);
+    isTrue(solver.check(fixed([other, small, large])) == Answer.Unsatisfiable);
+    let failed = solver.failedAssumptions();
+    equal(failed.length, 2);
+    isFalse(failed[0] == other);
+    isFalse(failed[1] == other);
+  });
+
+  test('a variable no formula mentions is zero', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(8));
+    let unused = terms.variable('unused', Sort.bitVector(8));
+    let solver = new SmtSolver(terms);
+    solver.assert(terms.equal(x, terms.bitVectorConstant(3, 8)));
+    isTrue(solver.check() == Answer.Satisfiable);
+    equal(solver.value(unused), 0 as i64);
+    equal(solver.value(terms.add(x, unused)), 3 as i64);
+  });
+
+  test('a value cannot be read without a satisfying assignment', () => {
+    let terms = new Terms();
+    let p = terms.variable('p', Sort.boolean());
+    let solver = new SmtSolver(terms);
+    throws(() => {
+      solver.value(p);
+    });
+    isTrue(solver.check(fixed([p, terms.not(p)])) == Answer.Unsatisfiable);
+    throws(() => {
+      solver.value(p);
+    });
+  });
+
+  test('a budget of no conflicts gives no answer', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(8));
+    let y = terms.variable('y', Sort.bitVector(8));
+    let claim = terms.equal(terms.subtract(terms.add(x, y), y), x);
+    let solver = new SmtSolver(terms);
+    isTrue(solver.check(fixed([terms.not(claim)]), 0) == Answer.Unknown);
+    isTrue(solver.check(fixed([terms.not(claim)])) == Answer.Unsatisfiable);
+  });
+
+  test('an unchecked solver gives the same answers', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(16));
+    let y = terms.variable('y', Sort.bitVector(16));
+    let solver = new SmtSolver(terms, false);
+    let sum = terms.add(x, y);
+    isTrue(
+      solver.check(fixed([terms.equal(sum, terms.bitVectorConstant(7, 16)), terms.equal(x, y)])) ==
+        Answer.Unsatisfiable
+    );
+    isTrue(
+      solver.check(fixed([terms.equal(sum, terms.bitVectorConstant(8, 16)), terms.equal(x, y)])) ==
+        Answer.Satisfiable
+    );
+    // 4 + 4, or 32772 + 32772, which wraps to 8.
+    isTrue(solver.value(x) == 4 || solver.value(x) == 32772);
+  });
+
+  test('16-bit addition is the sum of the differing bits and the carries', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(16));
+    let y = terms.variable('y', Sort.bitVector(16));
+    let carries = terms.bitAnd(x, y);
+    isTrue(isValid(
+      terms, terms.equal(terms.add(x, y), terms.add(terms.bitXor(x, y), terms.add(carries, carries)))
+    ));
+  });
+
+  test('constants need no gates, and a gate is made once', () => {
+    let terms = new Terms();
+    let blaster = new BitBlaster(terms, new Solver());
+    let five = terms.bitVectorConstant(5, 8);
+    let three = terms.bitVectorConstant(3, 8);
+    blaster.literalOf(terms.equal(terms.add(five, three), terms.bitVectorConstant(8, 8)));
+    blaster.literalOf(terms.unsignedLess(three, five));
+    equal(blaster.gateCount, 0);
+
+    let x = terms.variable('x', Sort.bitVector(8));
+    let y = terms.variable('y', Sort.bitVector(8));
+    blaster.bitOf(terms.bitAnd(x, y), 0);
+    equal(blaster.gateCount, 8);
+    // The same gates, asked for through other terms.
+    blaster.bitOf(terms.bitNot(terms.bitOr(terms.bitNot(x), terms.bitNot(y))), 0);
+    equal(blaster.gateCount, 8);
+    // x ^ y and its negation share their gates too.
+    blaster.bitOf(terms.bitXor(x, y), 0);
+    equal(blaster.gateCount, 16);
+    blaster.bitOf(terms.bitXor(terms.bitNot(x), y), 0);
+    equal(blaster.gateCount, 16);
+  });
+});

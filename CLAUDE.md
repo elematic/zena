@@ -16,6 +16,7 @@ read the CONTEXT.md nearest their work before editing:
 - `packages/markdown/CONTEXT.md` — CommonMark and GFM parser, AST, plugin API, and HTML renderer
 - `packages/semver/CONTEXT.md` — semantic versions and npm's version ranges
 - `packages/sat/CONTEXT.md` — the SAT solver: its flat data layout, and the search it shares with MiniSat
+- `packages/smt/CONTEXT.md` — the solver for booleans and bit-vectors: terms, the bit-blaster, and how answers are checked
 - `packages/changes/CONTEXT.md` — change files, units and groups, and release versions
 - `packages/terminal/CONTEXT.md` — colors, Clack-style layout and a spinner for command-line programs
 - `packages/workspace-hack/CONTEXT.md` — generated crate unifying the Rust crates' dependency features

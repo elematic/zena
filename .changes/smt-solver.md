@@ -1,0 +1,16 @@
+## smt
+
+### Added
+
+- The package: a solver for formulas over booleans and bit-vectors of up
+  to 64 bits, on the SAT solver of `zena-lang:sat`. `Terms` builds shared
+  formulas (`Term`, `Sort`, `TermKind`): boolean connectives, bitwise
+  operations, wrapping addition and subtraction, signed and unsigned
+  comparisons, slicing and widening. `SmtSolver` asserts formulas, checks
+  them under assumptions with a conflict budget, and reads the values of
+  a satisfying assignment.
+- Checked answers: a satisfying assignment is confirmed by `Evaluation`,
+  which computes a term's value from its meaning, and an "unsatisfiable"
+  answer by replaying the SAT solver's proof.
+- `BitBlaster`, which turns terms into clauses, for a caller that drives
+  the SAT solver itself.

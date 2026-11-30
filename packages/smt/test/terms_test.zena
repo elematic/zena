@@ -1,0 +1,118 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue, throws} from 'zena:assert';
+import {Sort, Term, TermKind, Terms, maskOf} from 'zena-lang:smt';
+
+export let tests = suite('zena-lang:smt/terms', () => {
+  test('a sort is a boolean or a bit-vector of a width', () => {
+    isTrue(Sort.boolean().isBoolean);
+    isFalse(Sort.boolean().isBitVector);
+    isTrue(Sort.bitVector(32).isBitVector);
+    equal(Sort.bitVector(32).width, 32);
+    equal(Sort.boolean().bitCount, 1);
+    equal(Sort.bitVector(8).bitCount, 8);
+    isFalse(Sort.boolean() == Sort.bitVector(1));
+    equal(Sort.boolean().toString(), 'Bool');
+    equal(Sort.bitVector(32).toString(), '(_ BitVec 32)');
+  });
+
+  test('a mask has one bit per bit of the width', () => {
+    equal(maskOf(1), 1 as i64);
+    equal(maskOf(8), 255 as i64);
+    equal(maskOf(32), 4294967295 as i64);
+    equal(maskOf(64), -1 as i64);
+  });
+
+  test('building a term twice gives one term', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(32));
+    let one = terms.bitVectorConstant(1, 32);
+    let sum = terms.add(x, one);
+    let count = terms.count;
+    isTrue(terms.add(x, one) == sum);
+    isTrue(terms.add(one, x) == sum);
+    equal(terms.count, count);
+    isFalse(terms.subtract(x, one) == terms.subtract(one, x));
+  });
+
+  test('two variables with one name are two terms', () => {
+    let terms = new Terms();
+    let a = terms.variable('x', Sort.boolean());
+    let b = terms.variable('x', Sort.boolean());
+    isFalse(a == b);
+    equal(terms.variableCount, 2);
+    equal(terms.variableName(b), 'x');
+    equal(terms.variableNumber(b), 1);
+    isTrue(terms.variableAt(1) == b);
+  });
+
+  test('a term can be read back', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(16));
+    let y = terms.variable('y', Sort.bitVector(16));
+    let less = terms.signedLess(x, y);
+    isTrue(terms.kind(less) == TermKind.SignedLess);
+    isTrue(terms.sort(less).isBoolean);
+    isTrue(terms.first(less) == x);
+    isTrue(terms.second(less) == y);
+    equal(terms.argumentCount(less), 2);
+
+    let middle = terms.extract(x, 11, 4);
+    equal(terms.width(middle), 8);
+    equal(terms.extractHigh(middle), 11);
+    equal(terms.extractLow(middle), 4);
+    equal(terms.argumentCount(middle), 1);
+
+    equal(terms.width(terms.concat(x, y)), 32);
+    equal(terms.width(terms.zeroExtend(x, 64)), 64);
+    isTrue(terms.signExtend(x, 16) == x);
+  });
+
+  test('a constant keeps the bits of its width', () => {
+    let terms = new Terms();
+    equal(terms.constantValue(terms.bitVectorConstant(-1, 8)), 255 as i64);
+    equal(terms.constantValue(terms.bitVectorConstant(256, 8)), 0 as i64);
+    isTrue(terms.bitVectorConstant(511, 8) == terms.bitVectorConstant(255, 8));
+    isFalse(terms.bitVectorConstant(1, 8) == terms.bitVectorConstant(1, 9));
+    equal(terms.constantValue(terms.booleanConstant(true)), 1 as i64);
+  });
+
+  test('greater is less with the arguments exchanged', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(8));
+    let y = terms.variable('y', Sort.bitVector(8));
+    isTrue(terms.unsignedGreater(x, y) == terms.unsignedLess(y, x));
+    isTrue(terms.signedGreaterOrEqual(x, y) == terms.signedLessOrEqual(y, x));
+  });
+
+  test('arguments of the wrong sort are refused', () => {
+    let terms = new Terms();
+    let flag = terms.variable('flag', Sort.boolean());
+    let x = terms.variable('x', Sort.bitVector(8));
+    let wide = terms.variable('wide', Sort.bitVector(16));
+    throws(() => {
+      terms.add(x, wide);
+    });
+    throws(() => {
+      terms.and(flag, x);
+    });
+    throws(() => {
+      terms.extract(x, 8, 0);
+    });
+  });
+
+  test('many terms stay shared as the table grows', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(32));
+    var sum = x;
+    for (var i = 0; i < 5000; i += 1) {
+      sum = terms.add(sum, terms.bitVectorConstant(i as i64, 32));
+    }
+    let count = terms.count;
+    var again = x;
+    for (var i = 0; i < 5000; i += 1) {
+      again = terms.add(again, terms.bitVectorConstant(i as i64, 32));
+    }
+    isTrue(again == sum);
+    equal(terms.count, count);
+  });
+});

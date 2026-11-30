@@ -1,0 +1,160 @@
+/**
+ * Random terms from a fixed seed, for tests that compare the solver with
+ * `Evaluation`.
+ */
+
+import {Sort, Term, Terms} from 'zena-lang:smt';
+
+/** A linear congruential generator: the same numbers on every run. */
+export final class Random {
+  var #state: i64;
+
+  new(seed: i64) : #state = seed;
+
+  /** The next 31 bits. */
+  next(): i32 {
+    this.#state = this.#state * 6364136223846793005 + 1442695040888963407;
+    return ((this.#state >>> (33 as i64)) as i32) & 2147483647;
+  }
+
+  /** A number from 0 up to, and not including, `bound`. */
+  below(bound: i32): i32 requires (bound > 0) {
+    return this.next() % bound;
+  }
+
+  /** 64 random bits. */
+  bits(): i64 {
+    let high = this.next() as i64;
+    let middle = this.next() as i64;
+    let low = this.next() as i64;
+    return (high << (42 as i64)) ^ (middle << (21 as i64)) ^ low;
+  }
+}
+
+/**
+ * Builds random terms over three bit-vector variables of one width and
+ * two boolean variables.
+ */
+export final class TermGenerator {
+  terms: Terms;
+  width: i32;
+  vectors: FixedArray<Term>;
+  flags: FixedArray<Term>;
+  #random: Random;
+
+  new(terms: Terms, width: i32, random: Random)
+    : terms = terms,
+      width = width,
+      vectors = makeVariables(terms, 'v', 3, Sort.bitVector(width)),
+      flags = makeVariables(terms, 'p', 2, Sort.boolean()),
+      #random = random;
+
+  /** A bit-vector term of the generator's width, at most `depth` operations deep. */
+  vector(depth: i32): Term {
+    let terms = this.terms;
+    let random = this.#random;
+    let width = this.width;
+    if (depth == 0) {
+      if (random.below(4) == 0) {
+        return terms.bitVectorConstant(random.bits(), width);
+      }
+      return this.vectors[random.below(this.vectors.length)];
+    }
+    let choice = random.below(11);
+    if (choice == 0) {
+      return terms.bitNot(this.vector(depth - 1));
+    }
+    if (choice == 1) {
+      return terms.negate(this.vector(depth - 1));
+    }
+    if (choice == 2) {
+      return terms.bitAnd(this.vector(depth - 1), this.vector(depth - 1));
+    }
+    if (choice == 3) {
+      return terms.bitOr(this.vector(depth - 1), this.vector(depth - 1));
+    }
+    if (choice == 4) {
+      return terms.bitXor(this.vector(depth - 1), this.vector(depth - 1));
+    }
+    if (choice == 5) {
+      return terms.add(this.vector(depth - 1), this.vector(depth - 1));
+    }
+    if (choice == 6) {
+      return terms.subtract(this.vector(depth - 1), this.vector(depth - 1));
+    }
+    if (choice == 7) {
+      return terms.ifThenElse(
+        this.flag(depth - 1), this.vector(depth - 1), this.vector(depth - 1)
+      );
+    }
+    // A slice, widened back to the width in one of three ways.
+    let high = random.below(width);
+    let low = random.below(high + 1);
+    let slice = terms.extract(this.vector(depth - 1), high, low);
+    if (choice == 8) {
+      return terms.zeroExtend(slice, width);
+    }
+    if (choice == 9) {
+      return terms.signExtend(slice, width);
+    }
+    let sliceWidth = high - low + 1;
+    if (sliceWidth == width) {
+      return slice;
+    }
+    return terms.concat(slice, terms.extract(this.vector(depth - 1), width - sliceWidth - 1, 0));
+  }
+
+  /** A boolean term at most `depth` operations deep. */
+  flag(depth: i32): Term {
+    let terms = this.terms;
+    let random = this.#random;
+    if (depth == 0) {
+      if (random.below(6) == 0) {
+        return terms.booleanConstant(random.below(2) == 0);
+      }
+      return this.flags[random.below(this.flags.length)];
+    }
+    let choice = random.below(11);
+    if (choice == 0) {
+      return terms.not(this.flag(depth - 1));
+    }
+    if (choice == 1) {
+      return terms.and(this.flag(depth - 1), this.flag(depth - 1));
+    }
+    if (choice == 2) {
+      return terms.or(this.flag(depth - 1), this.flag(depth - 1));
+    }
+    if (choice == 3) {
+      return terms.xor(this.flag(depth - 1), this.flag(depth - 1));
+    }
+    if (choice == 4) {
+      return terms.equal(this.flag(depth - 1), this.flag(depth - 1));
+    }
+    if (choice == 5) {
+      return terms.ifThenElse(this.flag(depth - 1), this.flag(depth - 1), this.flag(depth - 1));
+    }
+    let a = this.vector(depth - 1);
+    let b = this.vector(depth - 1);
+    if (choice == 6) {
+      return terms.equal(a, b);
+    }
+    if (choice == 7) {
+      return terms.unsignedLess(a, b);
+    }
+    if (choice == 8) {
+      return terms.unsignedLessOrEqual(a, b);
+    }
+    if (choice == 9) {
+      return terms.signedLess(a, b);
+    }
+    return terms.signedLessOrEqual(a, b);
+  }
+}
+
+function makeVariables(terms: Terms, prefix: String, count: i32, sort: Sort): FixedArray<Term> {
+  let variables = new FixedArray<Term>(count, 0 as Term);
+  for (var index = 0; index < count; index += 1) {
+    variables[index] = terms.variable(`${prefix}${index}`, sort);
+  }
+  return variables;
+}

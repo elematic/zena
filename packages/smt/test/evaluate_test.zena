@@ -1,0 +1,119 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {Evaluation, Sort, Terms, signed} from 'zena-lang:smt';
+
+export let tests = suite('zena-lang:smt/evaluate', () => {
+  test('boolean terms', () => {
+    let terms = new Terms();
+    let p = terms.variable('p', Sort.boolean());
+    let q = terms.variable('q', Sort.boolean());
+    let evaluation = new Evaluation(terms);
+    evaluation.setBoolean(p, true);
+    isTrue(evaluation.isTrue(p));
+    isFalse(evaluation.isTrue(q));
+    isFalse(evaluation.isTrue(terms.not(p)));
+    isFalse(evaluation.isTrue(terms.and(p, q)));
+    isTrue(evaluation.isTrue(terms.or(p, q)));
+    isTrue(evaluation.isTrue(terms.xor(p, q)));
+    isFalse(evaluation.isTrue(terms.implies(p, q)));
+    isTrue(evaluation.isTrue(terms.implies(q, p)));
+    isFalse(evaluation.isTrue(terms.equal(p, q)));
+    isTrue(evaluation.isTrue(terms.distinct(p, q)));
+    isTrue(evaluation.isTrue(terms.ifThenElse(p, p, q)));
+    isFalse(evaluation.isTrue(terms.ifThenElse(q, p, q)));
+  });
+
+  test('arithmetic wraps at the width', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(8));
+    let y = terms.variable('y', Sort.bitVector(8));
+    let evaluation = new Evaluation(terms);
+    evaluation.set(x, 200);
+    evaluation.set(y, 100);
+    equal(evaluation.value(terms.add(x, y)), 44 as i64);
+    equal(evaluation.value(terms.subtract(y, x)), 156 as i64);
+    equal(evaluation.value(terms.negate(y)), 156 as i64);
+    equal(evaluation.value(terms.bitNot(x)), 55 as i64);
+    equal(evaluation.value(terms.bitAnd(x, y)), 64 as i64);
+    equal(evaluation.value(terms.bitOr(x, y)), 236 as i64);
+    equal(evaluation.value(terms.bitXor(x, y)), 172 as i64);
+  });
+
+  test('64-bit arithmetic uses every bit', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(64));
+    let evaluation = new Evaluation(terms);
+    evaluation.set(x, -1);
+    equal(evaluation.value(terms.add(x, terms.bitVectorConstant(1, 64))), 0 as i64);
+    equal(evaluation.value(terms.bitNot(x)), 0 as i64);
+    isTrue(evaluation.isTrue(terms.unsignedGreater(x, terms.bitVectorConstant(1, 64))));
+    isTrue(evaluation.isTrue(terms.signedLess(x, terms.bitVectorConstant(1, 64))));
+  });
+
+  test('comparisons read the bits as unsigned or as signed', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(8));
+    let y = terms.variable('y', Sort.bitVector(8));
+    let evaluation = new Evaluation(terms);
+    // 200 is -56 as a signed byte.
+    evaluation.set(x, 200);
+    evaluation.set(y, 100);
+    isFalse(evaluation.isTrue(terms.unsignedLess(x, y)));
+    isTrue(evaluation.isTrue(terms.signedLess(x, y)));
+    isTrue(evaluation.isTrue(terms.unsignedLessOrEqual(y, x)));
+    isFalse(evaluation.isTrue(terms.signedLessOrEqual(y, x)));
+    isTrue(evaluation.isTrue(terms.unsignedLessOrEqual(x, x)));
+    isFalse(evaluation.isTrue(terms.signedLess(x, x)));
+  });
+
+  test('slicing and widening', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(8));
+    let y = terms.variable('y', Sort.bitVector(4));
+    let evaluation = new Evaluation(terms);
+    evaluation.set(x, 178);
+    evaluation.set(y, 9);
+    // 178 is 1011_0010.
+    equal(evaluation.value(terms.extract(x, 7, 4)), 11 as i64);
+    equal(evaluation.value(terms.extract(x, 4, 1)), 9 as i64);
+    equal(evaluation.value(terms.concat(x, y)), 2857 as i64);
+    equal(evaluation.value(terms.concat(y, x)), 2482 as i64);
+    equal(evaluation.value(terms.zeroExtend(x, 16)), 178 as i64);
+    equal(evaluation.value(terms.signExtend(x, 16)), 65458 as i64);
+    equal(evaluation.value(terms.signExtend(y, 8)), 249 as i64);
+    equal(evaluation.value(terms.signExtend(terms.bitVectorConstant(5, 4), 8)), 5 as i64);
+  });
+
+  test('a variable can be given a new value', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(8));
+    let twice = terms.add(x, x);
+    let evaluation = new Evaluation(terms);
+    evaluation.set(x, 3);
+    equal(evaluation.value(twice), 6 as i64);
+    evaluation.set(x, 130);
+    equal(evaluation.value(twice), 4 as i64);
+    evaluation.set(x, 1000);
+    equal(evaluation.value(x), 232 as i64);
+  });
+
+  test('terms built after a value was read are computed too', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(32));
+    let evaluation = new Evaluation(terms);
+    evaluation.set(x, 5);
+    equal(evaluation.value(x), 5 as i64);
+    var sum = x;
+    for (var i = 0; i < 200; i += 1) {
+      sum = terms.add(sum, x);
+    }
+    equal(evaluation.value(sum), 1005 as i64);
+  });
+
+  test('signed reads a value as two\'s complement', () => {
+    equal(signed(255, 8), -1 as i64);
+    equal(signed(127, 8), 127 as i64);
+    equal(signed(128, 8), -128 as i64);
+    equal(signed(-1, 64), -1 as i64);
+  });
+});
