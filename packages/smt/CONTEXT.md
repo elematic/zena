@@ -19,6 +19,8 @@ the compiler.
   `TermKind`.
 - `src/bit-blaster.zena`: `BitBlaster`, which gives terms literals of a
   SAT solver and adds the clauses that define them.
+- `src/rewriter.zena`: `Rewriter`, which replaces a term by a simpler
+  one with the same value.
 - `src/solver.zena`: `SmtSolver`, the interface most callers want, and
   the checks of its answers.
 - `src/main.zena`: the main library, which re-exports the others.
@@ -42,6 +44,18 @@ the compiler.
 - **`Evaluation` shares no code with `BitBlaster`.** A checked
   `SmtSolver` uses one to confirm the other, which is worth nothing if a
   helper is common to both.
+- **A rewrite rule holds for every value, at every width.** A wrong
+  rule turns a false claim into a proved one, and the proof checker
+  cannot see it, because the clauses it checks were made from the
+  rewritten term. What catches it: a case for the rule in
+  `test/rewriter_test.zena`, the random test there that evaluates a term
+  and its rewriting on random assignments, and the checked solver, which
+  evaluates the formula as it was given, before rewriting. Rules about
+  comparisons and division are the easy ones to get wrong at the largest
+  and smallest values.
+- **A rule's result is built by other rules.** Inside `Rewriter`, a rule
+  that produces `not(c)` calls `#not`, never `terms.not`, so what it
+  returns is simplified in turn.
 - **Every clause goes through `BitBlaster.#unit`, `#binary` or
   `#ternary`.** They give the clause to the SAT solver and to the proof
   checker. A clause added to the solver alone would make the checker

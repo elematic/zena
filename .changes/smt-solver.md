@@ -17,3 +17,7 @@
 - Multiplication, unsigned and signed division and remainder, and the
   three shifts, with SMT-LIB's meanings for division by zero and for a
   shift by the width or more.
+- `Rewriter`, which replaces a term by a simpler one with the same
+  value, and `SolverOptions`: a solver rewrites formulas before turning
+  them into clauses unless made with `{rewrites: false}`, and is checked
+  unless made with `{isChecked: false}`.

@@ -1,0 +1,566 @@
+/**
+ * Simpler terms with the same value.
+ *
+ * `Rewriter.rewrite` gives a term that has the same value as its
+ * argument under every assignment of the variables, and is no larger:
+ *
+ * ```zena
+ * let rewriter = new Rewriter(terms);
+ * rewriter.rewrite(terms.add(x, terms.bitVectorConstant(0, 32))); // x
+ * rewriter.rewrite(terms.unsignedLess(x, x)); // the constant false
+ * ```
+ *
+ * A term whose arguments are all constants becomes a constant. Apart
+ * from that, every rule looks at one operation and its arguments: an
+ * argument that is zero, one or all ones; two arguments that are the
+ * same term; an argument that is the negation of the other. Rules that
+ * rearrange sums and products are not here.
+ *
+ * Each rule has to hold for every value. `test/rewriter_test.zena` checks
+ * that on random terms, by evaluating a term and what it was rewritten
+ * to on random assignments.
+ */
+
+import {Evaluation} from './evaluate.zena';
+import {maskOf} from './sort.zena';
+import {Term, TermKind, Terms} from './term.zena';
+
+let NOT_REWRITTEN = -1;
+
+/** Rewrites the terms of one `Terms`, and remembers what each became. */
+export final class Rewriter {
+  #terms: Terms;
+  /** By term number: the term it was rewritten to, or NOT_REWRITTEN. */
+  #results = new GrowableArray<i32>();
+  /** Terms waiting for their arguments to be rewritten. */
+  #pending = new GrowableArray<i32>();
+  /** No variable is ever set in it: it is only asked about terms without variables. */
+  #constants: Evaluation;
+
+  new(terms: Terms) : #terms = terms, #constants = new Evaluation(terms);
+
+  /** A term with the same value as `term` under every assignment. */
+  rewrite(term: Term): Term {
+    let terms = this.#terms;
+    let results = this.#results;
+    if (this.#resultOf(term.index) != NOT_REWRITTEN) {
+      return results[term.index] as Term;
+    }
+    let pending = this.#pending;
+    pending.push(term.index);
+    while (pending.length > 0) {
+      let index = pending[pending.length - 1];
+      if (this.#resultOf(index) != NOT_REWRITTEN) {
+        pending.pop();
+        continue;
+      }
+      let current = index as Term;
+      let count = terms.argumentCount(current);
+      var ready = true;
+      if (count >= 1 && this.#resultOf(terms.first(current).index) == NOT_REWRITTEN) {
+        pending.push(terms.first(current).index);
+        ready = false;
+      }
+      if (count >= 2 && this.#resultOf(terms.second(current).index) == NOT_REWRITTEN) {
+        pending.push(terms.second(current).index);
+        ready = false;
+      }
+      if (count == 3 && this.#resultOf(terms.third(current).index) == NOT_REWRITTEN) {
+        pending.push(terms.third(current).index);
+        ready = false;
+      }
+      if (ready) {
+        pending.pop();
+        let result = this.#simplified(current);
+        this.#record(index, result);
+        // What a rule builds is already as simple as the rules make it.
+        this.#record(result.index, result);
+      }
+    }
+    return results[term.index] as Term;
+  }
+
+  #resultOf(index: i32): i32 {
+    return if (index < this.#results.length) this.#results[index] else NOT_REWRITTEN;
+  }
+
+  #record(index: i32, result: Term): void {
+    let results = this.#results;
+    while (results.length <= index) {
+      results.push(NOT_REWRITTEN);
+    }
+    results[index] = result as i32;
+  }
+
+  /** `term` with its arguments replaced by what they were rewritten to, simplified. */
+  #simplified(term: Term): Term {
+    let terms = this.#terms;
+    let kind = terms.kind(term);
+    if (kind == TermKind.Constant || kind == TermKind.Variable) {
+      return term;
+    }
+    let results = this.#results;
+    let count = terms.argumentCount(term);
+    let a = results[terms.first(term).index] as Term;
+    let b = if (count >= 2) results[terms.second(term).index] as Term else a;
+    let c = if (count == 3) results[terms.third(term).index] as Term else a;
+    return match (kind) {
+      case TermKind.Not: this.#not(a)
+      case TermKind.And: this.#and(a, b)
+      case TermKind.Or: this.#or(a, b)
+      case TermKind.Xor: this.#xor(a, b)
+      case TermKind.Equal: this.#equal(a, b)
+      case TermKind.IfThenElse: this.#ifThenElse(a, b, c)
+      case TermKind.BitNot: this.#bitNot(a)
+      case TermKind.BitAnd: this.#bitAnd(a, b)
+      case TermKind.BitOr: this.#bitOr(a, b)
+      case TermKind.BitXor: this.#bitXor(a, b)
+      case TermKind.Negate: this.#negate(a)
+      case TermKind.Add: this.#add(a, b)
+      case TermKind.Subtract: this.#subtract(a, b)
+      case TermKind.Multiply: this.#multiply(a, b)
+      case TermKind.UnsignedDivide: this.#divide(kind, a, b)
+      case TermKind.UnsignedRemainder: this.#divide(kind, a, b)
+      case TermKind.SignedDivide: this.#divide(kind, a, b)
+      case TermKind.SignedRemainder: this.#divide(kind, a, b)
+      case TermKind.ShiftLeft: this.#shift(kind, a, b)
+      case TermKind.LogicalShiftRight: this.#shift(kind, a, b)
+      case TermKind.ArithmeticShiftRight: this.#shift(kind, a, b)
+      case TermKind.Concat: this.#folded(terms.concat(a, b))
+      case TermKind.Extract: this.#extract(a, terms.extractHigh(term), terms.extractLow(term))
+      case TermKind.ZeroExtend: this.#folded(terms.zeroExtend(a, terms.width(term)))
+      case TermKind.SignExtend: this.#folded(terms.signExtend(a, terms.width(term)))
+      case TermKind.UnsignedLess: this.#less(kind, a, b)
+      case TermKind.UnsignedLessOrEqual: this.#less(kind, a, b)
+      case TermKind.SignedLess: this.#less(kind, a, b)
+      case TermKind.SignedLessOrEqual: this.#less(kind, a, b)
+      case _: term
+    };
+  }
+
+  // ---------------------------------------------------------------------
+  // Constants
+  // ---------------------------------------------------------------------
+
+  /** `term` as a constant when all its arguments are constants, and `term` when not. */
+  #folded(term: Term): Term {
+    let terms = this.#terms;
+    let count = terms.argumentCount(term);
+    if (count == 0) {
+      return term;
+    }
+    if (!terms.isConstant(terms.first(term))) {
+      return term;
+    }
+    if (count >= 2 && !terms.isConstant(terms.second(term))) {
+      return term;
+    }
+    if (count == 3 && !terms.isConstant(terms.third(term))) {
+      return term;
+    }
+    let value = this.#constants.value(term);
+    let sort = terms.sort(term);
+    return if (sort.isBoolean) {
+      terms.booleanConstant(value != 0)
+    } else {
+      terms.bitVectorConstant(value, sort.width)
+    };
+  }
+
+  #isTrue(term: Term): boolean {
+    let terms = this.#terms;
+    return terms.isConstant(term) && terms.sort(term).isBoolean && terms.constantValue(term) == 1;
+  }
+
+  #isFalse(term: Term): boolean {
+    let terms = this.#terms;
+    return terms.isConstant(term) && terms.sort(term).isBoolean && terms.constantValue(term) == 0;
+  }
+
+  /** Whether a bit-vector term is the constant `value`. */
+  #isValue(term: Term, value: i64): boolean {
+    let terms = this.#terms;
+    return terms.isConstant(term) && terms.constantValue(term) == value;
+  }
+
+  #isAllOnes(term: Term): boolean {
+    let terms = this.#terms;
+    return terms.isConstant(term) && terms.constantValue(term) == maskOf(terms.width(term));
+  }
+
+  #zero(width: i32): Term {
+    return this.#terms.bitVectorConstant(0, width);
+  }
+
+  /** Whether one of the two terms is `kind` applied to the other. */
+  #isOppositeBy(kind: TermKind, a: Term, b: Term): boolean {
+    let terms = this.#terms;
+    return (terms.kind(a) == kind && terms.first(a) == b) ||
+      (terms.kind(b) == kind && terms.first(b) == a);
+  }
+
+  // ---------------------------------------------------------------------
+  // Booleans
+  // ---------------------------------------------------------------------
+
+  #not(a: Term): Term {
+    let terms = this.#terms;
+    if (terms.kind(a) == TermKind.Not) {
+      return terms.first(a);
+    }
+    return this.#folded(terms.not(a));
+  }
+
+  #and(a: Term, b: Term): Term {
+    let terms = this.#terms;
+    if (this.#isFalse(a) || this.#isFalse(b) || this.#isOppositeBy(TermKind.Not, a, b)) {
+      return terms.booleanConstant(false);
+    }
+    if (this.#isTrue(a) || a == b) {
+      return b;
+    }
+    if (this.#isTrue(b)) {
+      return a;
+    }
+    return terms.and(a, b);
+  }
+
+  #or(a: Term, b: Term): Term {
+    let terms = this.#terms;
+    if (this.#isTrue(a) || this.#isTrue(b) || this.#isOppositeBy(TermKind.Not, a, b)) {
+      return terms.booleanConstant(true);
+    }
+    if (this.#isFalse(a) || a == b) {
+      return b;
+    }
+    if (this.#isFalse(b)) {
+      return a;
+    }
+    return terms.or(a, b);
+  }
+
+  #xor(a: Term, b: Term): Term {
+    let terms = this.#terms;
+    if (a == b) {
+      return terms.booleanConstant(false);
+    }
+    if (this.#isOppositeBy(TermKind.Not, a, b)) {
+      return terms.booleanConstant(true);
+    }
+    if (this.#isFalse(a)) {
+      return b;
+    }
+    if (this.#isFalse(b)) {
+      return a;
+    }
+    if (this.#isTrue(a)) {
+      return this.#not(b);
+    }
+    if (this.#isTrue(b)) {
+      return this.#not(a);
+    }
+    return terms.xor(a, b);
+  }
+
+  #equal(a: Term, b: Term): Term {
+    let terms = this.#terms;
+    if (a == b) {
+      return terms.booleanConstant(true);
+    }
+    if (terms.isConstant(a) && terms.isConstant(b)) {
+      // Two constants of one sort that are different terms differ in value.
+      return terms.booleanConstant(false);
+    }
+    if (terms.sort(a).isBoolean) {
+      if (this.#isOppositeBy(TermKind.Not, a, b)) {
+        return terms.booleanConstant(false);
+      }
+      if (this.#isTrue(a)) {
+        return b;
+      }
+      if (this.#isTrue(b)) {
+        return a;
+      }
+      if (this.#isFalse(a)) {
+        return this.#not(b);
+      }
+      if (this.#isFalse(b)) {
+        return this.#not(a);
+      }
+    }
+    return terms.equal(a, b);
+  }
+
+  #ifThenElse(condition: Term, then: Term, otherwise: Term): Term {
+    let terms = this.#terms;
+    if (this.#isTrue(condition) || then == otherwise) {
+      return then;
+    }
+    if (this.#isFalse(condition)) {
+      return otherwise;
+    }
+    if (terms.kind(condition) == TermKind.Not) {
+      return this.#ifThenElse(terms.first(condition), otherwise, then);
+    }
+    if (terms.sort(then).isBoolean) {
+      if (this.#isTrue(then)) {
+        return this.#or(condition, otherwise);
+      }
+      if (this.#isFalse(then)) {
+        return this.#and(this.#not(condition), otherwise);
+      }
+      if (this.#isTrue(otherwise)) {
+        return this.#or(this.#not(condition), then);
+      }
+      if (this.#isFalse(otherwise)) {
+        return this.#and(condition, then);
+      }
+    }
+    return terms.ifThenElse(condition, then, otherwise);
+  }
+
+  // ---------------------------------------------------------------------
+  // Bitwise
+  // ---------------------------------------------------------------------
+
+  #bitNot(a: Term): Term {
+    let terms = this.#terms;
+    if (terms.kind(a) == TermKind.BitNot) {
+      return terms.first(a);
+    }
+    return this.#folded(terms.bitNot(a));
+  }
+
+  #bitAnd(a: Term, b: Term): Term {
+    let terms = this.#terms;
+    if (this.#isValue(a, 0) || this.#isValue(b, 0) || this.#isOppositeBy(TermKind.BitNot, a, b)) {
+      return this.#zero(terms.width(a));
+    }
+    if (this.#isAllOnes(a) || a == b) {
+      return b;
+    }
+    if (this.#isAllOnes(b)) {
+      return a;
+    }
+    return this.#folded(terms.bitAnd(a, b));
+  }
+
+  #bitOr(a: Term, b: Term): Term {
+    let terms = this.#terms;
+    if (this.#isAllOnes(a) || this.#isAllOnes(b) || this.#isOppositeBy(TermKind.BitNot, a, b)) {
+      return terms.bitVectorConstant(-1, terms.width(a));
+    }
+    if (this.#isValue(a, 0) || a == b) {
+      return b;
+    }
+    if (this.#isValue(b, 0)) {
+      return a;
+    }
+    return this.#folded(terms.bitOr(a, b));
+  }
+
+  #bitXor(a: Term, b: Term): Term {
+    let terms = this.#terms;
+    if (a == b) {
+      return this.#zero(terms.width(a));
+    }
+    if (this.#isOppositeBy(TermKind.BitNot, a, b)) {
+      return terms.bitVectorConstant(-1, terms.width(a));
+    }
+    if (this.#isValue(a, 0)) {
+      return b;
+    }
+    if (this.#isValue(b, 0)) {
+      return a;
+    }
+    if (this.#isAllOnes(a)) {
+      return this.#bitNot(b);
+    }
+    if (this.#isAllOnes(b)) {
+      return this.#bitNot(a);
+    }
+    return this.#folded(terms.bitXor(a, b));
+  }
+
+  // ---------------------------------------------------------------------
+  // Arithmetic
+  // ---------------------------------------------------------------------
+
+  #negate(a: Term): Term {
+    let terms = this.#terms;
+    if (terms.kind(a) == TermKind.Negate) {
+      return terms.first(a);
+    }
+    return this.#folded(terms.negate(a));
+  }
+
+  #add(a: Term, b: Term): Term {
+    let terms = this.#terms;
+    if (this.#isValue(a, 0)) {
+      return b;
+    }
+    if (this.#isValue(b, 0)) {
+      return a;
+    }
+    if (this.#isOppositeBy(TermKind.Negate, a, b)) {
+      return this.#zero(terms.width(a));
+    }
+    // (x + c) + d is x + (c + d), so a chain of constant steps is one step.
+    if (terms.isConstant(b) && terms.kind(a) == TermKind.Add) {
+      let merged = this.#addConstantInto(a, b);
+      if (!(merged == a)) {
+        return merged;
+      }
+    }
+    if (terms.isConstant(a) && terms.kind(b) == TermKind.Add) {
+      let merged = this.#addConstantInto(b, a);
+      if (!(merged == b)) {
+        return merged;
+      }
+    }
+    return this.#folded(terms.add(a, b));
+  }
+
+  /** `sum + constant` with the constant added to a constant of `sum`, or `sum` when it has none. */
+  #addConstantInto(sum: Term, constant: Term): Term {
+    let terms = this.#terms;
+    let first = terms.first(sum);
+    let second = terms.second(sum);
+    if (terms.isConstant(first)) {
+      return this.#add(second, this.#folded(terms.add(first, constant)));
+    }
+    if (terms.isConstant(second)) {
+      return this.#add(first, this.#folded(terms.add(second, constant)));
+    }
+    return sum;
+  }
+
+  #subtract(a: Term, b: Term): Term {
+    let terms = this.#terms;
+    if (a == b) {
+      return this.#zero(terms.width(a));
+    }
+    if (this.#isValue(b, 0)) {
+      return a;
+    }
+    if (this.#isValue(a, 0)) {
+      return this.#negate(b);
+    }
+    // Subtracting a constant is adding its negation, which lets it join
+    // the other constants of a sum.
+    if (terms.isConstant(b)) {
+      return this.#add(a, this.#folded(terms.negate(b)));
+    }
+    return terms.subtract(a, b);
+  }
+
+  #multiply(a: Term, b: Term): Term {
+    let terms = this.#terms;
+    if (this.#isValue(a, 0) || this.#isValue(b, 0)) {
+      return this.#zero(terms.width(a));
+    }
+    if (this.#isValue(a, 1)) {
+      return b;
+    }
+    if (this.#isValue(b, 1)) {
+      return a;
+    }
+    return this.#folded(terms.multiply(a, b));
+  }
+
+  /** The four divisions and remainders, by a divisor of one or zero. */
+  #divide(kind: TermKind, a: Term, b: Term): Term {
+    let terms = this.#terms;
+    let isRemainder = kind == TermKind.UnsignedRemainder || kind == TermKind.SignedRemainder;
+    if (this.#isValue(b, 1)) {
+      return if (isRemainder) this.#zero(terms.width(a)) else a;
+    }
+    if (this.#isValue(b, 0) && isRemainder) {
+      return a;
+    }
+    return this.#folded(match (kind) {
+      case TermKind.UnsignedDivide: terms.unsignedDivide(a, b)
+      case TermKind.UnsignedRemainder: terms.unsignedRemainder(a, b)
+      case TermKind.SignedDivide: terms.signedDivide(a, b)
+      case _: terms.signedRemainder(a, b)
+    });
+  }
+
+  #shift(kind: TermKind, a: Term, amount: Term): Term {
+    let terms = this.#terms;
+    let width = terms.width(a);
+    if (this.#isValue(amount, 0) || this.#isValue(a, 0)) {
+      return a;
+    }
+    if (kind != TermKind.ArithmeticShiftRight && terms.isConstant(amount)) {
+      let distance = terms.constantValue(amount);
+      // A distance of 64 bits with its highest bit set is negative here.
+      if (distance < 0 || distance >= width) {
+        return this.#zero(width);
+      }
+    }
+    return this.#folded(match (kind) {
+      case TermKind.ShiftLeft: terms.shiftLeft(a, amount)
+      case TermKind.LogicalShiftRight: terms.logicalShiftRight(a, amount)
+      case _: terms.arithmeticShiftRight(a, amount)
+    });
+  }
+
+  // ---------------------------------------------------------------------
+  // Slices and comparisons
+  // ---------------------------------------------------------------------
+
+  #extract(a: Term, high: i32, low: i32): Term {
+    let terms = this.#terms;
+    let kind = terms.kind(a);
+    if (low == 0 && high == terms.width(a) - 1) {
+      return a;
+    }
+    if (kind == TermKind.Extract) {
+      // A slice of a slice is a slice of the original.
+      let offset = terms.extractLow(a);
+      return this.#extract(terms.first(a), high + offset, low + offset);
+    }
+    if (kind == TermKind.Concat) {
+      let lowPart = terms.second(a);
+      let lowWidth = terms.width(lowPart);
+      if (high < lowWidth) {
+        return this.#extract(lowPart, high, low);
+      }
+      if (low >= lowWidth) {
+        return this.#extract(terms.first(a), high - lowWidth, low - lowWidth);
+      }
+    }
+    if (kind == TermKind.ZeroExtend || kind == TermKind.SignExtend) {
+      // The bits below the original's width are the original's.
+      let original = terms.first(a);
+      if (high < terms.width(original)) {
+        return this.#extract(original, high, low);
+      }
+    }
+    return this.#folded(terms.extract(a, high, low));
+  }
+
+  /** The four orderings, on equal arguments and against the smallest and largest unsigned numbers. */
+  #less(kind: TermKind, a: Term, b: Term): Term {
+    let terms = this.#terms;
+    let allowsEqual =
+      kind == TermKind.UnsignedLessOrEqual || kind == TermKind.SignedLessOrEqual;
+    if (a == b) {
+      return terms.booleanConstant(allowsEqual);
+    }
+    if (kind == TermKind.UnsignedLess && (this.#isValue(b, 0) || this.#isAllOnes(a))) {
+      // Nothing is below zero, and all ones is below nothing.
+      return terms.booleanConstant(false);
+    }
+    if (kind == TermKind.UnsignedLessOrEqual && (this.#isValue(a, 0) || this.#isAllOnes(b))) {
+      return terms.booleanConstant(true);
+    }
+    return this.#folded(match (kind) {
+      case TermKind.UnsignedLess: terms.unsignedLess(a, b)
+      case TermKind.UnsignedLessOrEqual: terms.unsignedLessOrEqual(a, b)
+      case TermKind.SignedLess: terms.signedLess(a, b)
+      case _: terms.signedLessOrEqual(a, b)
+    });
+  }
+}

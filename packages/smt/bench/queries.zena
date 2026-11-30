@@ -5,9 +5,9 @@
  *   zena -O2 run packages/smt/bench/queries.zena
  *
  * Each query is a formula that is true of all values, proved by finding
- * its negation unsatisfiable. A line is printed for a checked solver and
- * one for an unchecked solver, so the cost of confirming the answer
- * shows.
+ * its negation unsatisfiable. Three lines are printed for each: without
+ * rewriting, with it, and with the answer confirmed as well, so the
+ * effect of each shows.
  */
 
 import {fixed} from 'zena:core';
@@ -26,16 +26,15 @@ function answerName(answer: Answer) {
   };
 }
 
-/** Proves `claim`, which `build` makes from a new `Terms`, with and without checking. */
+/** Proves `claim`, which `build` makes from a new `Terms`, in each of three ways. */
 function prove(name: String, build: (terms: Terms) => Term) {
-  for (let isChecked in [false, true]) {
+  for (let mode in ['plain', 'rewritten', 'checked']) {
     let terms = new Terms();
     let claim = build(terms);
-    let solver = new SmtSolver(terms, isChecked);
+    let solver = new SmtSolver(terms, {isChecked: mode == 'checked', rewrites: mode != 'plain'});
     let start = monotonic() as i64;
     let answer = solver.check(fixed([terms.not(claim)]));
     let time = millisecondsSince(start);
-    let mode = if (isChecked) 'checked' else 'unchecked';
     console.log(
       `${name}\t${mode}\t${answerName(answer)}\t${time} ms\t${solver.conflicts} conflicts\t` +
         `${solver.satVariableCount} variables\t${solver.satClauseCount} clauses`
