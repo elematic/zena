@@ -51,11 +51,14 @@ functions a condition may call.
 - Its input is the compiler's own intermediate representation, ZIR
   ([ir.md](./ir.md)), taken before the compiler specializes it to one
   program. The verifier has no lowering of its own.
-- It translates a function's ZIR to formulas and gives them to an SMT
+- It translates a function's ZIR to formulas and gives them to a
   solver. Integers are bit-vectors, so a proof is about the arithmetic
   that runs.
-- The first version reports and changes no code. Every run-time check
-  stays where it is.
+- The solver is a Zena library in the compiler, so the verifier runs
+  wherever the compiler does.
+- The compiler never relies on a `static` condition it has not
+  established. A release build proves each one or fails. A test build
+  also runs them. See [Builds](#builds).
 - Where the solver cannot find a proof alone, the author adds
   proof-only code: an intermediate assertion, or a lemma. See
   [Proof-only code](#proof-only-code).
@@ -65,11 +68,11 @@ functions a condition may call.
 An obligation is a condition the verifier has to show at a point in a
 body. There are three sources.
 
-| source                        | where the obligation is                   | not proved                 |
-| ----------------------------- | ----------------------------------------- | -------------------------- |
-| a `static` clause             | see below                                 | an error                   |
-| a cast to a refinement        | at the cast                               | the run-time check stays   |
-| an unmarked or `debug` clause | where a `static` one of its kind would be | nothing changes; see below |
+| source                        | where the obligation is                   | not proved                  |
+| ----------------------------- | ----------------------------------------- | --------------------------- |
+| a `static` clause             | see below                                 | an error in a release build |
+| a cast to a refinement        | at the cast                               | the run-time check stays    |
+| an unmarked or `debug` clause | where a `static` one of its kind would be | nothing changes; see below  |
 
 A `static` clause produces obligations by kind:
 
@@ -84,7 +87,7 @@ A `debug ensures` and a `debug invariant` are attempted the same way.
 Proving one lets the verifier assume it ([Assumptions](#assumptions));
 failing to is not an error. An unmarked clause is already checked at
 run time, so the verifier attempts it only when asked, to report which
-checks a later version could remove.
+checks could be removed.
 
 ## Assumptions
 
@@ -198,9 +201,11 @@ once, in ir.md, for both.
 
 A first version can read the ZIR the compiler lowers today, one
 function of one program at a time. Its proofs hold for that program,
-and a generic function is proved once per specialization. That is
-enough to build and test the translation to formulas, the solver
-process and the reports, all of which carry over to open ZIR unchanged.
+and a generic function is proved once per specialization. That is what
+a build of that program needs. It is also enough to build and test the
+translation to formulas and the reports, which carry over to open ZIR
+unchanged. Open ZIR adds a library verified alone, and proofs that one
+program's build can reuse from another's.
 
 ## Verification conditions
 
@@ -402,8 +407,8 @@ report names the instantiation.
 The solver proves many conditions unaided and fails on others that are
 true: ones that need a fact it did not think to derive, or an argument
 by induction. Proof-only code is how an author, or a tool acting for
-one, supplies the missing step. It is type-checked like any code, is
-never run, and compiles to nothing.
+one, supplies the missing step. It is type-checked like any code and
+compiles to nothing in a release build.
 
 The parts below are listed in the order they would be built.
 
@@ -414,7 +419,7 @@ kinds every clause has:
 
 - `assert (c);` is checked at run time and throws a `ContractError`;
 - `debug assert (c);` is checked in test and debug builds;
-- `static assert (c);` is proved, and never run.
+- `static assert (c);` is proved, and a release build does not run it.
 
 After any of them the verifier assumes `c`, by the rule under
 [Assumptions](#assumptions). A `static assert` is the simplest way to
@@ -525,42 +530,156 @@ A quantifier ranges over an integer range or a collection, so a `debug`
 copy of the clause is a loop. Its syntax is not settled; see
 [Open questions](#open-questions).
 
-Quantifiers are the last part to build. A solver instantiates a
-quantified fact by matching patterns, and small changes to a program
+Quantifiers are the last part to build. A quantifier whose bound
+variable only indexes arrays, as above, can be decided by trying it at
+each index the formula mentions, which the solver can do without
+search over patterns. General quantifiers are not planned: solvers
+instantiate them by matching patterns, and a small edit to a program
 can change what matches, so a proof that passed can fail after an
-unrelated edit. Lemmas and assertions cover many cases without that
-risk.
+unrelated change. Lemmas and assertions cover many of those cases.
 
 ## The solver
 
-The verifier writes each query in SMT-LIB 2 and sends it to a solver
-process. The formulas without quantifiers are in a fragment solvers
-decide: bit-vectors, arrays and uninterpreted functions.
+The solver is written in Zena and is part of the compiler. It decides
+formulas over bit-vectors, arrays and uninterpreted functions, without
+general quantifiers, which is the fragment
+[The theory](#the-theory) needs.
 
-- **Which solver.** Z3, at a version the repository's Nix flake pins.
-  The text format keeps the choice open; Bitwuzla and cvc5 read the
-  same queries.
-- **How it runs.** `zena verify` spawns the solver and talks to it over
-  pipes, as Zebra spawns build steps. The compiler module does not link
-  a solver, so the playground and other hosts without processes have
-  no verifier.
-- **Limits.** Each query has a budget in the solver's own resource
-  count, not in seconds, so one solver version gives one answer on any
-  machine. A query that exhausts it is reported as "not proved within
-  the limit", which is a different message from a counterexample.
+### Why the compiler has its own
 
-Bit-vector multiplication and division are slow for solvers. A
-condition that multiplies two unknowns may exhaust the limit where the
-same condition over mathematical integers would be easy. See
-[Integers as mathematical integers](#integers-as-mathematical-integers).
+A build has to prove `static` conditions ([Builds](#builds)), so the
+solver has to be wherever the compiler is: the `zena` command, the
+language service, and the playground in a browser. An external solver
+is a separate program to install, cannot be spawned in a browser, and
+changes its answers between versions on a schedule the compiler does
+not control. See [An external solver](#an-external-solver) and
+[A solver compiled to WebAssembly](#a-solver-compiled-to-webassembly).
 
-## Running the verifier
+A solver for this fragment is small next to a general one. MiniSat,
+the SAT solver many others began from, is 2,200 lines for its core and
+5,300 in all. Bitwuzla, a leading bit-vector solver, is 102,000 lines,
+of which 4,600 turn bit-vector operations into circuits and 13,500
+simplify terms. The parts below come to about 10,000 lines of Zena.
+The rest of a solver like Bitwuzla or Z3 is general quantifiers,
+floats, strings, and heuristics for hard instances, none of which this
+design uses.
 
-`zena verify [paths]` checks the named libraries, lowers their
-functions and verifies each one. It exits with an error when a
-`static` obligation is not proved.
+### Parts
 
-### Reports
+- **Terms.** Formulas as shared nodes with a type: booleans,
+  bit-vectors of a width, arrays, and applications of unknown
+  functions. The verifier builds terms directly.
+- **A rewriter.** Constant folding and simplification, before anything
+  else sees a term.
+- **A bit-blaster.** Each bit-vector operation becomes a circuit of
+  boolean gates: an adder for `+`, a shift-and-add multiplier for `*`,
+  a divider, a barrel shifter, comparators.
+- **A SAT solver.** Conflict-driven clause learning with watched
+  literals, restarts, and deletion of learned clauses. It solves under
+  assumptions, so the obligations of one function share one instance.
+- **Arrays and unknown functions.** A read from an array after writes
+  to it, and two applications of one function, are constrained by the
+  facts that relate them, added as the solver finds it needs them.
+- **Models.** When a formula can be satisfied, the values of its
+  variables, arrays and functions, which become the counterexample in
+  a report.
+- **An SMT-LIB printer and reader.** Standard solvers read SMT-LIB 2.
+  The printer writes any query for one of them, and the reader runs
+  published benchmarks through this solver.
+
+The SAT solver is a package of its own, since it is useful apart from
+the verifier. It is built first, and measured on standard benchmarks
+before the rest is built on it: a SAT solver's inner loop works on flat
+arrays of integers, and how fast Zena runs that is not yet known.
+
+### Checked answers
+
+A solver the compiler's soundness rests on has to be checkable, and
+both of its answers are:
+
+- "Satisfiable" comes with a model. Evaluating the formula on the
+  model confirms it.
+- "Unsatisfiable", which is what proves an obligation, comes with a
+  proof from the SAT solver: the clauses it learned, in order. A small
+  checker replays them. The checker is independent of the solver's
+  search, so a bug in the search cannot make a false proof pass.
+
+The rewriter and the bit-blaster are not covered by either check. They
+are tested by comparison: the test suite prints every query it makes in
+SMT-LIB and runs Z3 on it, and the two solvers have to agree.
+
+### Limits
+
+Each query has a budget counted in SAT conflicts. The count does not
+depend on the machine, so one compiler version gives one answer
+everywhere. A query that exhausts it is reported as "not proved within
+the limit", which is a different message from a counterexample.
+
+Bit-vector multiplication and division make large circuits. A
+condition that multiplies two unknowns may exhaust the limit, and this
+solver will give up on some conditions that Z3 or Bitwuzla would
+prove. `zena verify --solver z3` runs an installed Z3 on the queries
+that were not proved and reports its answers, which tells the author
+whether a condition is false or only needs an intermediate assertion.
+Only the built-in solver's answer counts for a build, so that a build
+does not depend on what is installed.
+
+## Builds
+
+The compiler never relies on a `static` condition it has not
+established. It establishes one in two ways: by proving it, or by
+checking it when the program runs.
+
+| build                                     | a `static` condition                                 | when it is not proved |
+| ----------------------------------------- | ---------------------------------------------------- | --------------------- |
+| release (`zena build`, `zena run`)        | is proved, and not run                               | an error              |
+| test and debug (`zena test`, `zena -g …`) | is run as a `debug` clause is, whether proved or not | a warning             |
+
+- **A release build** has no unproved `static` condition, so the facts
+  it relies on were all proved.
+- **A test or debug build** runs every `static` condition, in the
+  builds that run `debug` clauses. A proof that is broken in the middle
+  of an edit does not stop the tests from running, and the condition is
+  still enforced. A condition can always be run, because it changes
+  nothing and its quantifiers are bounded. Lemmas and proof-only
+  statements other than `assert` are not conditions, and no build runs
+  them.
+- **Running the proved ones too** is a check on the verifier. If a
+  proved condition ever fails in a test, the proof was wrong.
+
+With that in place the compiler can use what a `static` condition
+says:
+
+- a `static requires` narrows in the body, as an unmarked one does;
+- a cast to a refinement that is proved has no check in a release
+  build;
+- an unmarked clause that is proved can lose its check, where the
+  author asks for that.
+
+A build verifies the functions it compiles. `zena verify [paths]`
+verifies every function of the named libraries, reached or not, and
+exits with an error when a `static` obligation is not proved. It is
+what a library's author and its CI run.
+
+Proofs are kept in the compile cache, keyed by the function's ZIR and
+by the clauses and write bounds of what it calls. An edit to one
+function proves that function again and no other.
+
+A new version of the compiler can change the solver's search, and a
+condition that was proved within the limit may then exhaust it. The
+program is still correct, and the build fails until the author adds an
+assertion or the limit is raised. Proofs that sit near the limit are
+the ones at risk, and `zena verify` reports how much of the budget
+each proof used.
+
+The checker also has the evaluator of pure-functions.md, which needs
+no lowering: a `static` condition it finds true is proved, one it
+finds false is an error in every build, and the rest go to the solver.
+
+Until builds verify, a `static` condition affects nothing the compiler
+generates, as today. See [Implementation steps](#implementation-steps).
+
+## Reports
 
 A report names the condition, the values that break it, and the path
 that leads there. When the counterexample depends on something the
@@ -575,45 +694,40 @@ counter.zena:14:3: 'static ensures (this.count > old(this.count))' is not proved
   Path: line 15, line 16, return on line 17.
 ```
 
-`zena verify --json` prints the same facts as data: the clause, the
-function, each value, each step of the path, and each forgotten fact
-with the call that caused it. A person or an agent adding an assertion
-or a lemma works from that output, one failed obligation at a time.
-
-### What the compiler does
-
-`zena build` and `zena test` do not run the solver. The checker keeps
-its own, smaller prover, the evaluator of pure-functions.md:
-
-- a `static` condition the evaluator finds true is proved;
-- one it finds false is an error;
-- one it cannot decide is left to `zena verify`.
-
-The first version changes no generated code. A clause or cast the
-verifier proves keeps its run-time check, and the checker does not
-narrow from a `static requires`. Both wait for builds that can read
-the verifier's results; see [Open questions](#open-questions).
+A build and `zena verify` print the same reports. With `--json` they
+print the same facts as data: the clause, the function, each value,
+each step of the path, and each forgotten fact with the call that
+caused it. A person or an agent adding an assertion or a lemma works
+from that output, one failed obligation at a time.
 
 ## What is trusted
 
-A proof is as good as the things it rests on without checking:
+A proof is as good as the things it rests on without checking. Once a
+build relies on proofs, an error in one of these produces wrong code:
 
 - the lowering to open ZIR;
 - the meaning given to each open operation, and the resolver that
   expands them;
 - everything the compiler does after resolution;
 - the translation of ZIR to formulas;
-- the solver;
+- the solver's rewriter and bit-blaster
+  ([Checked answers](#checked-answers) covers the rest of it);
 - purity inference, for what a call may write. It reads the syntax
   tree today and has known gaps (pure-functions.md, "What the analysis
   does not follow"). Moving it onto open ZIR would remove a second
   reading of the source.
 
-Two things test this. While open ZIR is being introduced, the compiler
-lowers each function both ways and fails the build when resolved ZIR
-differs from today's lowering. And a test build keeps the run-time
-check of every clause the verifier proved, so a wrong proof fails a
-test.
+The damage a wrong proof can do is bounded by WebAssembly's own type
+checks. Narrowing a reference still compiles to a cast or a null check
+that the engine validates, so a wrong proof about a reference traps. A
+wrong proof about a number gives a value a refinement type it does not
+satisfy.
+
+Three things test all this. While open ZIR is being introduced, the
+compiler lowers each function both ways and fails the build when
+resolved ZIR differs from today's lowering. The solver's test suite
+compares its answers with Z3's. And a test build runs every `static`
+condition, so a wrong proof fails a test.
 
 ## Alternatives considered
 
@@ -653,12 +767,32 @@ translation to another language, which has the problem of
 [One lowering](#one-lowering) again, and adds a toolchain. Their
 integers are mathematical by default.
 
-### A solver written in Zena
+### An external solver
 
-A solver in the compiler module would run everywhere the compiler
-does, the playground included. A bit-vector solver that performs
-acceptably is a large project of its own. The evaluator covers the
-conditions that need no search.
+Z3 over a pipe, speaking SMT-LIB, needs no solver to be written, and
+Z3 proves more than a small solver will. A build that has to verify
+cannot depend on it: the solver would have to be installed with the
+toolchain, a browser cannot spawn it, and its answers change between
+versions. It stays as the oracle the built-in solver is tested
+against, and as the second opinion of `zena verify --solver z3`.
+
+### A solver compiled to WebAssembly
+
+Z3 and cvc5 have official WebAssembly builds. Both are made with
+Emscripten and expect its JavaScript runtime, and Z3's needs threads.
+Neither documents a standalone build that a WebAssembly host other
+than a browser could load, and Bitwuzla documents no WebAssembly build
+at all. Such a build would be tens of megabytes beside the compiler,
+loaded separately so that a solver that exhausts memory can be
+dropped.
+
+### No verification in builds
+
+`zena verify` could be the only place proofs happen, with builds
+leaving `static` conditions alone. Then nothing the compiler generates
+could depend on one: no narrowing from a `static requires`, and no
+cast without its check. A `static` condition would be a claim that
+some other command may or may not have checked.
 
 ### Callee bodies
 
@@ -671,12 +805,14 @@ library.
 
 ## Open questions
 
-- **Builds that use proofs.** Removing the check of a proved clause or
-  cast, and narrowing from a `static requires`, need `zena build` to
-  know what `zena verify` proved. A cache keyed by a function's open
-  ZIR, the clauses and write bounds of what it calls, and the solver's
-  version would hold that. A solver bug would then produce wrong code,
-  where today it produces a wrong report.
+- **Functions with a `static requires` as values.** The obligation is
+  at each call, and a call through a function value does not know what
+  it calls. Either such a function cannot be used as a value, or
+  function types carry clauses.
+- **Speed of the solver in Zena.** The SAT solver is measured before
+  the rest is built ([Parts](#parts)). If it is too slow for the
+  queries the verifier makes, the fallbacks are the alternatives above,
+  with their costs.
 - **Finer write bounds.** A dispatched call that is not `pure` forgets
   everything. A method that writes only its receiver's fields is the
   common case, and a declared bound for it (the effect-free grade of
@@ -687,50 +823,55 @@ library.
   the body of a non-recursive function in the same library would avoid
   writing clauses for every helper, at the cost of proofs that depend
   on those bodies.
-- **Quantifier syntax, and patterns.** Whether a quantifier is an
-  expression form, as sketched, or a call of a standard library
-  function over an arrow function. And whether authors write the
-  patterns the solver matches, as in Dafny, or the verifier chooses
-  them.
+- **Quantifier syntax.** Whether a quantifier is an expression form,
+  as sketched, or a call of a standard library function over an arrow
+  function.
 - **Function values.** A call of one forgets everything and promises
   nothing. Clauses and purity on function types would fix both, and
   are a larger change to the type system (pure-functions.md, "Open
   questions").
-- **Floats and strings.** SMT has a theory of IEEE floats and one of
-  strings. Both are slow, and neither is in the first version.
+- **Floats and strings.** Solvers have a theory of IEEE floats and one
+  of strings. Both are large, and neither is planned for the built-in
+  solver.
 - **Absence of traps.** Proving that an index is in bounds, or a cast
   succeeds, would let the compiler remove those checks too.
 - **Class invariants.** A condition that holds of an object between
   its methods (refinement-types.md, "`where` on a class declaration")
   is a clause the verifier would assume at entry to each method and
   prove at each return.
-- **Where else the verifier runs.** The language service could show
-  unproved obligations in an editor on hosts that can spawn a solver.
-- **Which solver.** Z3 is the default choice for its counterexamples
-  and its use in Dafny and Boogie. Bitwuzla specializes in
-  bit-vectors, and may answer the queries without quantifiers faster.
+- **The language service.** It could show unproved obligations in an
+  editor as the author types. That needs lowering and proofs on demand
+  for one function.
 
 ## Implementation steps
 
-1. Clauses in ZIR as obligations and assumptions, `static` ones
+1. The SAT solver, as a package, with its proof checker, measured on
+   standard benchmarks.
+2. The rest of the solver for bit-vectors: terms, the rewriter, the
+   bit-blaster, models, the SMT-LIB printer and reader, and the test
+   suite's comparison with Z3.
+3. Clauses in ZIR as obligations and assumptions, `static` ones
    included, and the `assert` statement in its three kinds.
-2. `zena verify` over the ZIR the compiler lowers today: integers,
+4. `zena verify` over the ZIR the compiler lowers today: integers,
    booleans, enums, immutable records and tuples; branches, loops with
-   invariants, direct calls by their clauses; the solver process;
-   reports as text and as data. A read of mutable state is an unknown
-   value.
-3. Casts to refinements as obligations, and predicates as assumptions,
+   invariants, direct calls by their clauses; reports as text and as
+   data. A read of mutable state is an unknown value. `static`
+   conditions still affect nothing a build generates.
+5. Casts to refinements as obligations, and predicates as assumptions,
    once refinement types exist.
-4. Mutable state: field maps, arrays, the set of fields a function may
-   write, objects that have not left the body, and `await`.
-5. Open ZIR as the input: a library verified alone, dispatched calls by
+6. Mutable state: arrays and unknown functions in the solver; field
+   maps, the set of fields a function may write, objects that have not
+   left the body, and `await` in the verifier.
+7. Builds that verify: the rules under [Builds](#builds), the proof
+   cache, narrowing from a `static requires`, and proved casts without
+   their checks.
+8. Open ZIR as the input: a library verified alone, dispatched calls by
    their clauses, overrides verified against inherited clauses, `pure`
-   as the bound on a dispatched call, and one proof per body of a
-   generic function.
-6. Lemmas, `decreases`, proof-only statements, and unfolding of
+   as the bound on a dispatched call, one proof per body of a generic
+   function, and proofs shared between programs.
+9. Lemmas, `decreases`, proof-only statements, and unfolding of
    recursive pure functions.
-7. Quantifiers.
-8. Builds that use proofs.
+10. Bounded quantifiers over arrays.
 
-Steps 1 and 5 depend on work in the compiler's lowering. The others
-are the verifier's own.
+Steps 1 and 2 need nothing from the compiler. Steps 3 and 8 depend on
+work in the compiler's lowering.

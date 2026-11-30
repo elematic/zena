@@ -732,8 +732,8 @@ AI figures out how, verifier ensures correctness.
 
 4. **Optional static verification**
    - Design: [verifier.md](./verifier.md), which proves `static`
-     clauses with a `zena verify` command in place of the `@verify`
-     annotation sketched here
+     clauses in every build, with a solver written in Zena, in place of
+     the `@verify` annotation and the external solver sketched here
    - `@verify` annotation opts functions into verification
    - Requires loop invariants, termination proofs
    - Use Z3 or similar SMT solver
