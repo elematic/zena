@@ -764,12 +764,11 @@ function checkCallExpressionInner(
             newFt.functionSymbolName = effectiveFt.functionSymbolName;
             effectiveFt = newFt;
           } else {
-            // Infer type arguments from argument types. Deferred closure
-            // arguments hold a placeholder in argTypes, so they are left
-            // out of this first round.
+            // Infer only from caller-written arguments. Deferred closures
+            // hold placeholders in argTypes until the second round.
             let inferred = new Map<TypeParameterType, Type>();
             var anyDeferred = false;
-            for (var i = 0; i < args.length && i < effectiveFt.parameters.length; i += 1) {
+            for (var i = 0; i < callerArgCount && i < effectiveFt.parameters.length; i += 1) {
               if (i < deferredArgs.length && deferredArgs[i]) {
                 anyDeferred = true;
                 continue;
@@ -807,19 +806,19 @@ function checkCallExpressionInner(
               }
               ctx.setFlow(preDeferFlow);
             }
-            // Build type args array from inferred map.
+            // Resolve defaults in declaration order so they can refer to
+            // earlier inferred or defaulted arguments.
             let typeArgs = new Array<Type>(typeParams.length);
             for (let typeParam in typeParams) {
-              typeArgs.push(if (inferred.has(typeParam)) {
-                inferred[typeParam];
+              let {defaultType} = typeParam;
+              typeArgs.push(if (let (true, inferredType) = inferred.get(typeParam)) {
+                inferredType;
+              } else if (defaultType != null) {
+                substituteTypeParams(typeParams, typeArgs, defaultType);
               } else {
                 new ErrorType() as Type;
               });
             }
-            // Same check as the explicit-argument branch above. A parameter
-            // nothing could be inferred for is an ErrorType here, which
-            // satisfies every constraint, so an inference failure reports
-            // itself rather than arriving as a bogus constraint violation.
             if (anyTypeParamConstrained(typeParams)) {
               applyAndCheckTypeArguments(ctx, typeParams, typeArgs, loc);
             }
