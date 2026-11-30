@@ -1,11 +1,12 @@
 # The PDS (For AI Agents)
 
-`packages/pds` is an AT Protocol PDS written in Zena, ported from pds.js:
+`packages/watproto/pds` is an AT Protocol PDS written in Zena, ported from pds.js:
 padstone, the PDS the Zena App View (`packages/registry`) keeps its
-accounts on. Read [docs/design/pds.md](../../docs/design/pds.md) before
-starting work: it pins the pds.js revision being ported and sets the
+accounts on. Read [docs/design/pds.md](../../../docs/design/pds.md) and
+[docs/design/atproto/README.md](../../../docs/design/atproto/README.md) before
+starting work: `pds.md` pins the pds.js revision being ported and sets the
 order of the work. Its managed accounts are in
-[docs/design/package-manager.md](../../docs/design/package-manager.md),
+[docs/design/package-manager.md](../../../docs/design/package-manager.md),
 "Managed accounts".
 
 The package manager's remaining work is listed in #684, the MVP section
@@ -64,8 +65,8 @@ first. When a pull request closes an item there, tick its box.
 - Several servers may share a store. Write through `AccountStore.commit`,
   which checks the head, and take a reserved key with
   `Storage.takeReservedKey`, never with a read and then a write.
-- The emulator run is `npm run test:emulator -w @zena-lang/pds`. It is not
-  part of `npm test`, so run it after changing `pds/firestore`.
+- The emulator run is `./target/release/zena run ./packages/watproto/pds:test:emulator`. It is not
+  part of `./target/release/zena test`, so run it after changing `pds/firestore`.
 
 ## The operations document
 

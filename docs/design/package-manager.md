@@ -10,7 +10,7 @@ OAuth and with app passwords
 App View with the methods for publishing and for changing members,
 teams and maintainers, each held until its threshold has attested it. The
 App View (`packages/registry`) is a service of its own, which keeps its
-accounts on the PDS written in Zena (`packages/pds`), and could keep them
+accounts on the PDS written in Zena (`packages/watproto/pds`), and could keep them
 on other PDSes ([Hosting, keys and maintainers](#hosting-keys-and-maintainers)).
 The checksum log is not built yet, so for now the App View's check of the
 attestations is the only one. Scopes and organizations are separate things,

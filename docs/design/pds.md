@@ -1,6 +1,6 @@
 # A PDS written in Zena
 
-`packages/pds` is a port of an existing AT Protocol PDS (Personal Data
+`packages/watproto/pds` is a port of an existing AT Protocol PDS (Personal Data
 Server) to Zena, and the base of the Zena project's App View
 ([package-manager.md](package-manager.md)). This document records which
 implementation it ports, what is still missing, and the order the work
@@ -288,7 +288,7 @@ key signed, with the operator's offline key, can be rehearsed on staging
 
 ## Tests
 
-- **Unit tests** are `packages/pds/zena/test/*_test.zena`, and use the
+- **Unit tests** are `packages/watproto/pds/test/*_test.zena`, and use the
   interop vectors and vlpds vectors as known answers. The App View's are
   `packages/registry/zena/test/*_test.zena`.
 - **Storage**: `zena/test/storage-conformance.zena` holds the tests every
@@ -300,4 +300,4 @@ key signed, with the operator's offline key, can be rehearsed on staging
   emulator for Cloud Storage's gRPC API, so that run keeps blob bytes in
   memory.
 - **Conformance**: the pds.js e2e suite, run from a pinned pds.js checkout
-  with a `zena` platform helper that starts `packages/pds/zena/main.zena`.
+  with a `zena` platform helper that starts `packages/watproto/pds/src/main.zena`.

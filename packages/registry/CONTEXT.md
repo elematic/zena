@@ -2,7 +2,7 @@
 
 `packages/registry` is the Zena App View: the package manager's service,
 its `dev.zena-lang.registry.*` methods, its site, and the service that
-runs it, with its PDS (`packages/pds`) in the same process or reaching one
+runs it, with its PDS (`packages/watproto/pds`) in the same process or reaching one
 elsewhere. Its protocol is in
 [docs/design/package-manager.md](../../docs/design/package-manager.md),
 "Hosting, keys and maintainers" and "Abuse and moderation", and its
@@ -14,7 +14,7 @@ When a pull request closes an item there, tick its box.
 ## Where code goes
 
 - This package holds what only the App View does. What a PDS does goes in
-  `packages/pds`, which this package imports (`pds:`) and which never
+  `packages/watproto/pds`, which this package imports (`pds:`) and which never
   imports it; general atproto code goes in `packages/atproto`.
 - XRPC routes go in `src/xrpc/`, one module per area of the App View's
   methods, which `xrpc/routes.zena` adds. `server.zena` puts them, the

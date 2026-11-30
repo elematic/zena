@@ -9,7 +9,7 @@
 
 ## Overview
 
-`packages/pds` is an atproto PDS written in Zena (see [pds.md](./pds.md)).
+`packages/watproto/pds` is an atproto PDS written in Zena (see [pds.md](./pds.md)).
 The Zena App View, `packages/registry`, runs in the same server: it
 creates scope and package accounts, takes scope and package
 names, checks the callers of its `dev.zena-lang.registry.*` methods,
@@ -83,7 +83,7 @@ index, an AppView that is a service of its own, outside the PDS
 
 ## The core
 
-The core is `packages/pds`, which no longer holds the App View, plus the
+The core is `packages/watproto/pds`, which no longer holds the App View, plus the
 general pieces from the table above:
 
 - accounts, their repositories and commits, blobs, and `com.atproto.sync`

@@ -28,7 +28,7 @@
 # and a Cloud DNS zone. Everything an environment owns has its name, and
 # staging's are production's with -staging after them.
 #
-# The App View's online rotation key (packages/pds/src/signer.zena) is in
+# The App View's online rotation key (packages/watproto/pds/src/signer.zena) is in
 # Cloud KMS when ROTATION_KMS is 1, which signs with it and never lets it
 # out, and otherwise a Secret Manager secret. The App View's signing key,
 # which its tokens to padstone are checked with, is in Cloud KMS in both:
