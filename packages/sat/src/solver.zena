@@ -26,9 +26,10 @@
  * every clause. Nothing is allocated per clause or per literal.
  */
 
-import {f32_reinterpret_i32, i32_reinterpret_f32} from 'zena:math';
+import {I64_MAX, f32_reinterpret_i32, i32_reinterpret_f32} from 'zena:math';
 import {Answer, Literal} from './literal.zena';
 import {VariableOrder} from './order.zena';
+import {Proof} from './proof.zena';
 
 /** Where a clause would be, when there is none: a decision's reason, or no conflict. */
 let NO_CLAUSE = -1;
@@ -63,6 +64,7 @@ let LEARNED_LIMIT_FIRST_ADJUSTMENT = 100.0;
 let LEARNED_LIMIT_ADJUSTMENT_GROWTH = 1.5;
 
 let EMPTY = new FixedArray<i32>(0, 0);
+let NO_LITERALS: FixedArray<Literal> = [];
 
 /** How one run of the search ended. */
 enum SearchEnd {
@@ -112,6 +114,9 @@ function luby(index: i32) {
  * example.
  */
 export final class Solver {
+  /** Where learned and deleted clauses are logged, if anywhere. */
+  let #proof: Proof | null;
+
   var #variableCount = 0;
   /** How many variables the arrays below have room for. */
   var #capacity = 0;
@@ -182,11 +187,25 @@ export final class Solver {
   var #model = new FixedArray<boolean>(0, false);
   var #hasModel = false;
 
+  /** The literals assumed by the `solve` in progress. */
+  var #assumptions = NO_LITERALS;
+  /** The assumptions that the last `solve` found unsatisfiable together. */
+  var #failed = NO_LITERALS;
+  /** The search stops when `conflicts` reaches this. */
+  var #conflictStop: i64 = I64_MAX;
+
   var(#conflicts) conflicts: i64 = 0;
   var(#decisions) decisions: i64 = 0;
   /** Literals taken from the trail and propagated. */
   var(#propagations) propagations: i64 = 0;
   var(#restarts) restarts: i64 = 0;
+
+  /**
+   * A solver given a `Proof` logs every clause it learns and every clause
+   * it deletes to it, from which a `ProofChecker` that has the same
+   * clauses can confirm an `Unsatisfiable` answer.
+   */
+  new(proof: Proof | null = null) : #proof = proof {}
 
   variableCount: i32 {
     get {
@@ -275,21 +294,58 @@ export final class Solver {
   }
 
   /**
-   * Searches for an assignment that satisfies every clause. More
-   * variables and clauses can be added afterwards and `solve` called
-   * again; it keeps what earlier calls learned.
+   * Searches for an assignment that satisfies every clause and makes
+   * every literal of `assumptions` true.
+   *
+   * The assumptions hold for this call only. After `Unsatisfiable`,
+   * `failedAssumptions` gives the ones that cannot hold together; when it
+   * is empty the clauses are unsatisfiable by themselves, and
+   * `isConsistent` is false from then on.
+   *
+   * The search gives up with `Unknown` once this call has had
+   * `conflictBudget` conflicts. The count does not depend on the machine,
+   * so a budget gives the same answer everywhere.
+   *
+   * More variables and clauses can be added afterwards and `solve` called
+   * again, whatever it answered; it keeps what earlier calls learned.
    */
-  solve(): Answer {
+  solve(assumptions: FixedArray<Literal> = NO_LITERALS, conflictBudget: i64 = I64_MAX): Answer
+    requires (conflictBudget >= 0)
+  {
     this.#hasModel = false;
+    this.#failed = NO_LITERALS;
     if (!this.#consistent) {
       return Answer.Unsatisfiable;
     }
+    for (let literal in assumptions) {
+      if (literal as i32 >>> 1 >= this.#variableCount) {
+        throw new Error(
+          `Literal ${literal as i32} names a variable the solver does not have`
+        );
+      }
+    }
+    // An assumption that is already true takes a decision level with no
+    // decision, so there can be more levels than variables.
+    if (this.#trailLimits.length < this.#capacity + assumptions.length + 1) {
+      this.#trailLimits = grown(
+        this.#trailLimits,
+        this.#capacity + assumptions.length + 1,
+        0
+      );
+    }
+    this.#assumptions = assumptions;
+    // The sum can pass the largest i64 when the budget is "no limit".
+    let unlimited = conflictBudget > I64_MAX - this.#conflicts;
+    this.#conflictStop = if (unlimited) I64_MAX else this.#conflicts
+      + conflictBudget;
     this.#learnedLimit = (this.#givenCount as f64) * LEARNED_LIMIT_SHARE;
     this.#learnedLimitAdjustment = LEARNED_LIMIT_FIRST_ADJUSTMENT;
     this.#learnedLimitCountdown = this.#learnedLimitAdjustment as i32;
 
+    var answer = Answer.Unknown;
     var run = 0;
-    while (true) {
+    var searching = true;
+    while (searching) {
       match (this.#search(luby(run) * RESTART_UNIT as i32)) {
         case SearchEnd.Satisfiable: {
           let model = new FixedArray<boolean>(this.#variableCount, false);
@@ -298,19 +354,34 @@ export final class Solver {
           }
           this.#model = model;
           this.#hasModel = true;
-          this.#backtrack(0);
-          return Answer.Satisfiable;
+          answer = Answer.Satisfiable;
+          searching = false;
         }
         case SearchEnd.Unsatisfiable: {
-          this.#consistent = false;
-          this.#backtrack(0);
-          return Answer.Unsatisfiable;
+          if (this.#failed.length == 0) {
+            this.#refute();
+          };
+          answer = Answer.Unsatisfiable;
+          searching = false;
         }
         case SearchEnd.Limit: {
           run += 1;
+          searching = this.#conflicts < this.#conflictStop;
         }
       };
     }
+    this.#backtrack(0);
+    this.#assumptions = NO_LITERALS;
+    return answer;
+  }
+
+  /**
+   * After `solve` answered `Unsatisfiable`: assumptions of that call
+   * which no assignment satisfying the clauses makes all true. Each
+   * appears once. It is not always the smallest such set.
+   */
+  failedAssumptions(): FixedArray<Literal> {
+    return this.#failed;
   }
 
   /** The value of `variable` in the assignment the last `solve` found. */
@@ -329,6 +400,14 @@ export final class Solver {
    */
   model(): FixedArray<boolean> requires (this.#hasModel) {
     return this.#model;
+  }
+
+  /** Records that the clauses are unsatisfiable by themselves. */
+  #refute(): void {
+    if (this.#consistent) {
+      this.#consistent = false;
+      this.#proof?.addLemma(NO_LITERALS);
+    }
   }
 
   #reserve(capacity: i32): void {
@@ -369,12 +448,13 @@ export final class Solver {
     }
     let pending = this.#pending;
     let values = this.#values;
+    let given = this.#pendingSize;
     this.#sortPending();
     // Drop false literals and repeats. A true literal, or a literal next
     // to its negation, satisfies the clause.
     var size = 0;
     var previous = -1;
-    for (let i in 0..this.#pendingSize) {
+    for (let i in 0..given) {
       let literal = pending[i];
       let value = values[literal];
       if (value == TRUE || literal == (previous ^ 1)) {
@@ -387,13 +467,20 @@ export final class Solver {
       }
     }
     if (size == 0) {
-      this.#consistent = false;
+      this.#refute();
       return false;
+    }
+    if (size < given) {
+      // A checker holds the clause as given. The shorter clause follows
+      // from it and the literals known false. The clause as given is not
+      // logged as deleted: the literals dropped from it were overwritten,
+      // and a checker loses nothing by keeping it.
+      this.#proof?.addLemmaFrom(pending as FixedArray<Literal>, 0, size);
     }
     if (size == 1) {
       this.#assign(pending[0], NO_CLAUSE);
       if (let (true, _) = this.#propagate()) {
-        this.#consistent = false;
+        this.#refute();
       }
       return this.#consistent;
     }
@@ -488,6 +575,11 @@ export final class Solver {
     let header = arena[clause];
     let size = header >>> SIZE_SHIFT;
     let first = arena[clause + 1];
+    this.#proof?.addDeletionFrom(
+      arena as FixedArray<Literal>,
+      clause + 1,
+      clause + 1 + size
+    );
     this.#markDirty(first ^ 1);
     this.#markDirty(arena[clause + 2] ^ 1);
     if ((header & LEARNED_BIT) != 0) {
@@ -834,6 +926,63 @@ export final class Solver {
     return true;
   }
 
+  /**
+   * Finds the assumptions that make `assumed`, an assumption, false, and
+   * sets `#failed` to them and `assumed`.
+   *
+   * It walks the trail backwards from the literals that imply the
+   * negation of `assumed`. A literal with a reason is replaced by the
+   * rest of its reason, and a literal without one is a decision, which
+   * at these levels is an assumption.
+   */
+  #analyzeFinal(assumed: i32): void {
+    let seen = this.#seen;
+    let failed = this.#stack;
+    failed[0] = assumed;
+    var count = 1;
+    if (this.#level > 0) {
+      let arena = this.#arena;
+      let variable = assumed >> 1;
+      seen[variable] = true;
+      for (var i = this.#trailSize - 1; i >= this.#trailLimits[0]; i -= 1) {
+        let literal = this.#trail[i];
+        let implied = literal >> 1;
+        if (seen[implied]) {
+          let reason = this.#reasons[implied];
+          if (reason == NO_CLAUSE) {
+            failed[count] = literal;
+            count += 1;
+          } else {
+            let last = reason + (arena[reason] >>> SIZE_SHIFT);
+            for (let k in reason + 2..last + 1) {
+              let other = arena[k] >> 1;
+              if (this.#levels[other] > 0) {
+                seen[other] = true;
+              }
+            }
+          }
+          seen[implied] = false;
+        }
+      }
+      seen[variable] = false;
+    }
+    let result = new FixedArray<Literal>(count, Literal.positive(0));
+    for (let i in 0..count) {
+      result[i] = failed[i] as Literal;
+    }
+    this.#failed = result;
+
+    // The clause that says the failed assumptions cannot all hold follows
+    // from the clauses, and is what a checker confirms.
+    let proof = this.#proof;
+    if (proof != null) {
+      for (let i in 0..count) {
+        failed[i] = failed[i] ^ 1;
+      }
+      proof.addLemmaFrom(failed as FixedArray<Literal>, 0, count);
+    }
+  }
+
   /** Adds the current increment to a learned clause's activity. */
   #bumpClause(clause: i32): void {
     let arena = this.#arena;
@@ -887,6 +1036,11 @@ export final class Solver {
         let backtrackLevel = this.#analyze(conflict);
         this.#backtrack(backtrackLevel);
         let learnt = this.#learnt;
+        this.#proof?.addLemmaFrom(
+          learnt as FixedArray<Literal>,
+          0,
+          this.#learntSize
+        );
         if (this.#learntSize == 1) {
           this.#assign(learnt[0], NO_CLAUSE);
         } else {
@@ -910,7 +1064,8 @@ export final class Solver {
           this.#learnedLimit *= LEARNED_LIMIT_GROWTH;
         }
       } else {
-        if (conflictCount >= conflictLimit) {
+        if (conflictCount >= conflictLimit
+          || this.#conflicts >= this.#conflictStop) {
           this.#backtrack(0);
           return SearchEnd.Limit;
         }
@@ -920,13 +1075,32 @@ export final class Solver {
         if (this.#learnedCount - this.#trailSize as f64 >= this.#learnedLimit) {
           this.#reduceLearned();
         }
-        this.#decisions += 1;
-        if (let (true, next) = this.#pickDecision()) {
+        // The assumptions are the first decisions, one to a level.
+        let assumptions = this.#assumptions;
+        var assumed = false;
+        while (!assumed && this.#level < assumptions.length) {
+          let literal = assumptions[this.#level] as i32;
+          let value = this.#values[literal];
+          if (value == FALSE) {
+            this.#analyzeFinal(literal);
+            return SearchEnd.Unsatisfiable;
+          }
           this.#trailLimits[this.#level] = this.#trailSize;
           this.#level += 1;
-          this.#assign(next, NO_CLAUSE);
-        } else {
-          return SearchEnd.Satisfiable;
+          if (value == UNASSIGNED) {
+            this.#assign(literal, NO_CLAUSE);
+            assumed = true;
+          }
+        }
+        if (!assumed) {
+          this.#decisions += 1;
+          if (let (true, next) = this.#pickDecision()) {
+            this.#trailLimits[this.#level] = this.#trailSize;
+            this.#level += 1;
+            this.#assign(next, NO_CLAUSE);
+          } else {
+            return SearchEnd.Satisfiable;
+          }
         }
       }
     }
@@ -939,7 +1113,7 @@ export final class Solver {
   #simplify(): boolean {
     if (this.#consistent) {
       if (let (true, _) = this.#propagate()) {
-        this.#consistent = false;
+        this.#refute();
       }
     }
     if (!this.#consistent) {
@@ -995,7 +1169,15 @@ export final class Solver {
     let arena = this.#arena;
     let values = this.#values;
     let header = arena[clause];
-    var size = header >>> SIZE_SHIFT;
+    let before = header >>> SIZE_SHIFT;
+    let proof = this.#proof;
+    if (proof != null) {
+      // Kept until the clause is known to have changed.
+      for (let i in 0..before) {
+        this.#stack[i] = arena[clause + 1 + i];
+      }
+    }
+    var size = before;
     var k = 2;
     while (k < size) {
       if (values[arena[clause + 1 + k]] == FALSE) {
@@ -1011,6 +1193,14 @@ export final class Solver {
     }
     arena[clause] = size << SIZE_SHIFT
       | header & (LEARNED_BIT | DELETED_BIT | RELOCATED_BIT);
+    if (proof != null && size < before) {
+      proof.addLemmaFrom(
+        arena as FixedArray<Literal>,
+        clause + 1,
+        clause + 1 + size
+      );
+      proof.addDeletionFrom(this.#stack as FixedArray<Literal>, 0, before);
+    }
   }
 
   #isSatisfied(clause: i32): boolean {

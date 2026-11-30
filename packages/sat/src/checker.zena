@@ -1,0 +1,531 @@
+/**
+ * A checker for the proofs a solver logs.
+ *
+ * It shares no code with the solver's search: it has its own clause
+ * store and its own unit propagation, written for being read and not for
+ * speed. A bug in the solver that produced a wrong "unsatisfiable"
+ * answer would have to be matched by a bug here for the answer to pass.
+ */
+
+import {Formula} from './formula.zena';
+import {Literal} from './literal.zena';
+import {Proof} from './proof.zena';
+
+let TRUE = 1 as i8;
+let FALSE = -1 as i8;
+let UNASSIGNED = 0 as i8;
+
+// A clause is a run of words in the arena: its number of literals
+// shifted left by one, with the low bit set once it is deleted; the next
+// clause in its hash bucket, or -1; and its literals.
+let LITERALS = 2;
+
+/**
+ * Replays a `Proof` over a set of clauses.
+ *
+ * Give it the clauses with `addClause` or `addFormula`, then the proof
+ * with `replay`. For each clause the proof adds, the checker assumes all
+ * of the clause's literals false and propagates units through the
+ * clauses it holds. If some clause comes out all false, the added clause
+ * follows from the others, and the checker takes it in. If not, the
+ * proof is rejected. A clause that passes is implied by the clauses
+ * given, so every later step may use it.
+ *
+ * ```zena
+ * let proof = new Proof();
+ * let solver = new Solver(proof);
+ * formula.addTo(solver);
+ * if (solver.solve() == Answer.Unsatisfiable) {
+ *   let checker = new ProofChecker();
+ *   checker.addFormula(formula);
+ *   checker.replay(proof) && checker.isRefuted; // true
+ * }
+ * ```
+ *
+ * After `replay` accepts, `isRefuted` says whether the clauses were shown
+ * to have no satisfying assignment, and `implies` whether a given clause
+ * was shown to follow, which is how an answer under assumptions is
+ * confirmed: the clause made of the failed assumptions' negations.
+ *
+ * `replay` can be called again as the proof grows, and clauses can be
+ * added in between, as a solver that is used incrementally needs.
+ */
+export final class ProofChecker {
+  var #arena = new FixedArray<i32>(1024, 0);
+  var #arenaSize = 0;
+  /** Words of the arena that belong to deleted clauses. */
+  var #wasted = 0;
+  /** The first clause of each hash bucket, or -1. The length is a power of two. */
+  var #buckets = new FixedArray<i32>(256, -1);
+  var #clauseCount = 0;
+
+  // By literal. A literal's watch list holds the clauses in which it is
+  // one of the first two literals.
+  var #capacity = 0;
+  var #values = new FixedArray<i8>(0, UNASSIGNED);
+  var #watches = new FixedArray<FixedArray<i32>>(0, new FixedArray<i32>(0, 0));
+  var #watchSizes = new FixedArray<i32>(0, 0);
+  var #marks = new FixedArray<boolean>(0, false);
+
+  // Literals made true, in order. The first `#rootSize` follow from the
+  // clauses and stay. The rest are assumed while one step is checked.
+  var #trail = new FixedArray<i32>(0, 0);
+  var #trailSize = 0;
+  var #rootSize = 0;
+  var #propagated = 0;
+
+  /** The clause being added, deleted or checked, without repeats. */
+  var #scratch = new FixedArray<i32>(16, 0);
+  var #scratchSize = 0;
+
+  /** The position in the proof after the last step replayed. */
+  var #position: i64 = 0;
+
+  /** Whether the clauses held are known to have no satisfying assignment. */
+  var(#isRefuted) isRefuted: boolean = false;
+  /** How many added clauses were checked and accepted. */
+  var(#lemmaCount) lemmaCount: i64 = 0;
+  /** How many deletions named a clause the checker holds. */
+  var(#deletionCount) deletionCount: i64 = 0;
+  /** How many deletions named no clause the checker holds, and did nothing. */
+  var(#ignoredDeletionCount) ignoredDeletionCount: i64 = 0;
+
+  /** Adds a clause that is given, and so is not checked. */
+  addClause(literals: FixedArray<Literal>): void {
+    this.#scratchSize = 0;
+    var tautology = false;
+    for (let literal in literals) {
+      tautology = this.#collect(literal as i32) || tautology;
+    }
+    this.#unmark();
+    if (!tautology) {
+      this.#insert();
+    }
+  }
+
+  /** Adds every clause of `formula`. */
+  addFormula(formula: Formula): void {
+    for (let index in 0..formula.clauseCount) {
+      this.#scratchSize = 0;
+      var tautology = false;
+      for (let i in 0..formula.clauseSize(index)) {
+        tautology = this.#collect(formula.literal(index, i) as i32)
+          || tautology;
+      }
+      this.#unmark();
+      if (!tautology) {
+        this.#insert();
+      }
+    }
+  }
+
+  /**
+   * Checks the steps of `proof` that were not replayed before. Returns
+   * false at the first added clause that does not follow by unit
+   * propagation, and replays nothing after it.
+   *
+   * The proof still has to hold every step this checker has not
+   * replayed: `Proof.clear` is for after `replay`.
+   */
+  replay(proof: Proof): boolean requires (this.#position >= proof.start) {
+    while (this.#position < proof.end) {
+      let header = proof.word(this.#position);
+      let size = header >> 1;
+      this.#scratchSize = 0;
+      var tautology = false;
+      for (let i in 1..size + 1) {
+        tautology = this.#collect(proof.word(this.#position + (i as i64)))
+          || tautology;
+      }
+      this.#unmark();
+      if ((header & 1) == 1) {
+        this.#delete();
+      } else if (!tautology) {
+        if (!this.#follows()) {
+          return false;
+        }
+        this.#lemmaCount += 1;
+        this.#insert();
+      }
+      this.#position += size + 1 as i64;
+    }
+    return true;
+  }
+
+  /**
+   * Whether assuming every literal of `clause` false leads, by unit
+   * propagation through the clauses held, to a clause that is all false.
+   * If so, every assignment that satisfies the clauses given makes one
+   * of the literals true.
+   */
+  implies(clause: FixedArray<Literal>): boolean {
+    this.#scratchSize = 0;
+    var tautology = false;
+    for (let literal in clause) {
+      tautology = this.#collect(literal as i32) || tautology;
+    }
+    this.#unmark();
+    return tautology || this.#follows();
+  }
+
+  /**
+   * Appends `literal` to the scratch clause unless it is there. Returns
+   * true when its negation is there, which makes the clause always true.
+   */
+  #collect(literal: i32): boolean {
+    if (literal < 0) {
+      throw new Error(`${literal} is not a literal`);
+    }
+    this.#reserve((literal >> 1) + 1);
+    if (this.#marks[literal]) {
+      return false;
+    }
+    this.#marks[literal] = true;
+    if (this.#scratchSize == this.#scratch.length) {
+      this.#scratch = grown(this.#scratch, this.#scratchSize * 2);
+    }
+    this.#scratch[this.#scratchSize] = literal;
+    this.#scratchSize += 1;
+    return this.#marks[literal ^ 1];
+  }
+
+  #unmark(): void {
+    for (let i in 0..this.#scratchSize) {
+      this.#marks[this.#scratch[i]] = false;
+    }
+  }
+
+  #reserve(variables: i32): void {
+    if (variables <= this.#capacity) {
+      return;
+    }
+    var capacity = if (this.#capacity == 0) 16 else this.#capacity;
+    while (capacity < variables) {
+      capacity *= 2;
+    }
+    let values = new FixedArray<i8>(capacity * 2, UNASSIGNED);
+    let watches = new FixedArray<FixedArray<i32>>(
+      capacity * 2,
+      new FixedArray<i32>(0, 0)
+    );
+    let marks = new FixedArray<boolean>(capacity * 2, false);
+    for (let i in 0..this.#capacity * 2) {
+      values[i] = this.#values[i];
+      watches[i] = this.#watches[i];
+      marks[i] = this.#marks[i];
+    }
+    this.#values = values;
+    this.#watches = watches;
+    this.#marks = marks;
+    this.#watchSizes = grown(this.#watchSizes, capacity * 2);
+    this.#trail = grown(this.#trail, capacity);
+    this.#capacity = capacity;
+  }
+
+  /**
+   * Whether the scratch clause follows by unit propagation. Leaves the
+   * assignment as it found it.
+   */
+  #follows(): boolean {
+    if (this.#isRefuted) {
+      return true;
+    }
+    var found = false;
+    for (let i in 0..this.#scratchSize) {
+      let literal = this.#scratch[i];
+      let value = this.#values[literal];
+      if (value == TRUE) {
+        // The clause holds a literal that the clauses given make true.
+        found = true;
+        break;
+      }
+      if (value == UNASSIGNED) {
+        this.#assign(literal ^ 1);
+      }
+    }
+    found = found || this.#propagate();
+
+    for (let i in this.#rootSize..this.#trailSize) {
+      let literal = this.#trail[i];
+      this.#values[literal] = UNASSIGNED;
+      this.#values[literal ^ 1] = UNASSIGNED;
+    }
+    this.#trailSize = this.#rootSize;
+    this.#propagated = this.#rootSize;
+    return found;
+  }
+
+  /**
+   * Stores the scratch clause and, if it is not yet satisfied, sets it up
+   * for propagation. Called with nothing assumed.
+   */
+  #insert(): void {
+    let size = this.#scratchSize;
+    let scratch = this.#scratch;
+    let values = this.#values;
+
+    // Put the literals that are not false first.
+    var open = 0;
+    var satisfied = false;
+    for (let i in 0..size) {
+      let literal = scratch[i];
+      satisfied = satisfied || values[literal] == TRUE;
+      if (values[literal] != FALSE) {
+        scratch[i] = scratch[open];
+        scratch[open] = literal;
+        open += 1;
+      }
+    }
+
+    // Before the clause is in the arena: growing the table links every
+    // clause there, and this one is linked below.
+    if (this.#clauseCount == this.#buckets.length) {
+      this.#rehash(this.#buckets.length * 2);
+    }
+    if (this.#arenaSize + LITERALS + size > this.#arena.length) {
+      var capacity = this.#arena.length * 2;
+      while (capacity < this.#arenaSize + LITERALS + size) {
+        capacity *= 2;
+      }
+      this.#arena = grown(this.#arena, capacity);
+    }
+    let arena = this.#arena;
+    let clause = this.#arenaSize;
+    arena[clause] = size << 1;
+    for (let i in 0..size) {
+      arena[clause + LITERALS + i] = scratch[i];
+    }
+    this.#arenaSize = clause + LITERALS + size;
+    let bucket = this.#hash(arena, clause + LITERALS, size)
+      & this.#buckets.length - 1;
+    arena[clause + 1] = this.#buckets[bucket];
+    this.#buckets[bucket] = clause;
+    this.#clauseCount += 1;
+
+    // What is true or false with nothing assumed stays so. A satisfied
+    // clause never takes part again. A clause with every literal false
+    // refutes the clauses, and one with a single literal left makes that
+    // literal true. Only a clause with two or more literals left is
+    // watched, by its first two.
+    if (satisfied || this.#isRefuted) {
+      return;
+    }
+    if (open == 0) {
+      this.#isRefuted = true;
+    } else if (open == 1) {
+      this.#assign(scratch[0]);
+      if (this.#propagate()) {
+        this.#isRefuted = true;
+      }
+      this.#rootSize = this.#trailSize;
+    } else {
+      this.#watch(scratch[0], clause);
+      this.#watch(scratch[1], clause);
+    }
+  }
+
+  /** Deletes one clause with the scratch clause's literals, if there is one. */
+  #delete(): void {
+    let size = this.#scratchSize;
+    let arena = this.#arena;
+    let bucket = this.#hash(this.#scratch, 0, size) & this.#buckets.length - 1;
+    for (let i in 0..size) {
+      this.#marks[this.#scratch[i]] = true;
+    }
+    var previous = -1;
+    var clause = this.#buckets[bucket];
+    while (clause != -1) {
+      if (arena[clause] == size << 1) {
+        // Neither clause repeats a literal, so equal sizes and every
+        // literal marked means the same set.
+        var same = true;
+        for (let i in 0..size) {
+          same = same && this.#marks[arena[clause + LITERALS + i]];
+        }
+        if (same) {
+          break;
+        }
+      }
+      previous = clause;
+      clause = arena[clause + 1];
+    }
+    this.#unmark();
+    if (clause == -1) {
+      this.#ignoredDeletionCount += 1;
+      return;
+    }
+    if (previous == -1) {
+      this.#buckets[bucket] = arena[clause + 1];
+    } else {
+      arena[previous + 1] = arena[clause + 1];
+    }
+    // Its watch lists drop it when they are next read.
+    arena[clause] = arena[clause] | 1;
+    this.#clauseCount -= 1;
+    this.#deletionCount += 1;
+    this.#wasted += LITERALS + size;
+    if (this.#wasted > 4096 && this.#wasted > this.#arenaSize >> 1) {
+      this.#compact();
+    }
+  }
+
+  /** A hash of a set of literals that does not depend on their order. */
+  #hash(words: FixedArray<i32>, start: i32, size: i32): i32 {
+    var sum = 0;
+    var mixed = 0;
+    for (let i in 0..size) {
+      let literal = words[start + i];
+      sum += literal;
+      mixed = mixed ^ (literal + 1) * 0x61c88647;
+    }
+    let hash = sum * 31 + mixed;
+    return hash ^ hash >>> 15;
+  }
+
+  #rehash(bucketCount: i32): void {
+    let arena = this.#arena;
+    let buckets = new FixedArray<i32>(bucketCount, -1);
+    var clause = 0;
+    while (clause < this.#arenaSize) {
+      let header = arena[clause];
+      let size = header >> 1;
+      if ((header & 1) == 0) {
+        let bucket = this.#hash(arena, clause + LITERALS, size)
+          & bucketCount - 1;
+        arena[clause + 1] = buckets[bucket];
+        buckets[bucket] = clause;
+      }
+      clause += LITERALS + size;
+    }
+    this.#buckets = buckets;
+  }
+
+  /**
+   * Copies the clauses that are not deleted to a new arena, and builds
+   * the hash buckets and the watch lists again from them.
+   */
+  #compact(): void {
+    let old = this.#arena;
+    let oldSize = this.#arenaSize;
+    this.#arena = new FixedArray<i32>(old.length, 0);
+    this.#arenaSize = 0;
+    this.#wasted = 0;
+    this.#clauseCount = 0;
+    this.#buckets = new FixedArray<i32>(this.#buckets.length, -1);
+    for (let literal in 0..this.#capacity * 2) {
+      this.#watchSizes[literal] = 0;
+    }
+    var clause = 0;
+    while (clause < oldSize) {
+      let header = old[clause];
+      let size = header >> 1;
+      if ((header & 1) == 0) {
+        if (size > this.#scratch.length) {
+          this.#scratch = new FixedArray<i32>(size, 0);
+        }
+        for (let i in 0..size) {
+          this.#scratch[i] = old[clause + LITERALS + i];
+        }
+        this.#scratchSize = size;
+        this.#insert();
+      }
+      clause += LITERALS + size;
+    }
+  }
+
+  #watch(literal: i32, clause: i32): void {
+    let size = this.#watchSizes[literal];
+    var list = this.#watches[literal];
+    if (size == list.length) {
+      list = grown(list, if (size == 0) 4 else size * 2);
+      this.#watches[literal] = list;
+    }
+    list[size] = clause;
+    this.#watchSizes[literal] = size + 1;
+  }
+
+  #assign(literal: i32): void {
+    this.#values[literal] = TRUE;
+    this.#values[literal ^ 1] = FALSE;
+    this.#trail[this.#trailSize] = literal;
+    this.#trailSize += 1;
+  }
+
+  /**
+   * Makes true every literal that is the last one not false in some
+   * clause, until nothing changes. Returns true when a clause has every
+   * literal false.
+   */
+  #propagate(): boolean {
+    let arena = this.#arena;
+    let values = this.#values;
+    while (this.#propagated < this.#trailSize) {
+      let falsified = this.#trail[this.#propagated] ^ 1;
+      this.#propagated += 1;
+      let list = this.#watches[falsified];
+      let end = this.#watchSizes[falsified];
+      var kept = 0;
+      var conflict = false;
+      for (let read in 0..end) {
+        let clause = list[read];
+        if (conflict) {
+          list[kept] = clause;
+          kept += 1;
+          continue;
+        }
+        let header = arena[clause];
+        if ((header & 1) == 1) {
+          continue;
+        }
+        // Put the falsified literal second.
+        let first = clause + LITERALS;
+        if (arena[first] == falsified) {
+          arena[first] = arena[first + 1];
+          arena[first + 1] = falsified;
+        }
+        let other = arena[first];
+        if (values[other] == TRUE) {
+          list[kept] = clause;
+          kept += 1;
+          continue;
+        }
+        // Watch another literal that is not false, if there is one.
+        let last = first + (header >> 1) - 1;
+        var moved = false;
+        for (let k in first + 2..last + 1) {
+          let candidate = arena[k];
+          if (values[candidate] != FALSE) {
+            arena[first + 1] = candidate;
+            arena[k] = falsified;
+            this.#watch(candidate, clause);
+            moved = true;
+            break;
+          }
+        }
+        if (moved) {
+          continue;
+        }
+        list[kept] = clause;
+        kept += 1;
+        if (values[other] == FALSE) {
+          conflict = true;
+        } else {
+          this.#assign(other);
+        }
+      }
+      this.#watchSizes[falsified] = kept;
+      if (conflict) {
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
+function grown(old: FixedArray<i32>, capacity: i32): FixedArray<i32> {
+  let result = new FixedArray<i32>(capacity, 0);
+  for (let i in 0..old.length) {
+    result[i] = old[i];
+  }
+  return result;
+}

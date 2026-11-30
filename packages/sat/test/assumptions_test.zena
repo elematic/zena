@@ -1,0 +1,269 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue, throws} from 'zena:assert';
+import {Answer, Formula, Literal, Solver} from 'zena-lang:sat';
+import {
+  Random,
+  bruteForceSatisfiable,
+  pigeonhole,
+  randomFormula,
+} from './formulas.zena';
+
+/** `formula` with each of `literals` added as a clause of its own. */
+function withUnits(formula: Formula, literals: FixedArray<Literal>) {
+  let result = new Formula();
+  result.declareVariables(formula.variableCount);
+  for (let index in 0..formula.clauseCount) {
+    for (let i in 0..formula.clauseSize(index)) {
+      result.push(formula.literal(index, i));
+    }
+    result.endClause();
+  }
+  for (let literal in literals) {
+    result.push(literal);
+    result.endClause();
+  }
+  return result;
+}
+
+function contains(literals: FixedArray<Literal>, literal: Literal): boolean {
+  for (let other in literals) {
+    if (other as i32 == literal as i32) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export let tests = suite(
+  'zena-lang:sat/assumptions',
+  () => {
+    test(
+      'assumptions hold for one call',
+      () => {
+        let solver = new Solver();
+        let a = Literal.positive(solver.newVariable());
+        let b = Literal.positive(solver.newVariable());
+        solver.addBinary(a, b);
+        isTrue(solver.solve([a.negated()]) == Answer.Satisfiable);
+        isFalse(solver.value(a.variable));
+        isTrue(solver.value(b.variable));
+        isTrue(solver.solve([b.negated()]) == Answer.Satisfiable);
+        isTrue(solver.value(a.variable));
+        isTrue(
+          solver.solve([a.negated(), b.negated()]) == Answer.Unsatisfiable
+        );
+        // The clauses are still satisfiable without the assumptions.
+        isTrue(solver.isConsistent);
+        isTrue(solver.solve() == Answer.Satisfiable);
+        equal(solver.failedAssumptions().length, 0);
+      }
+    );
+
+    test(
+      'names the assumptions that cannot hold together',
+      () => {
+        let solver = new Solver();
+        let a = Literal.positive(solver.newVariable());
+        let b = Literal.positive(solver.newVariable());
+        let c = Literal.positive(solver.newVariable());
+        let d = Literal.positive(solver.newVariable());
+        let e = Literal.positive(solver.newVariable());
+        // a and b together make e false.
+        solver.addTernary(a.negated(), b.negated(), c);
+        solver.addBinary(c.negated(), e.negated());
+        isTrue(solver.solve([d, a, b, e]) == Answer.Unsatisfiable);
+        let failed = solver.failedAssumptions();
+        equal(failed.length, 3);
+        isTrue(
+          contains(failed, a) && contains(failed, b) && contains(failed, e)
+        );
+        isFalse(contains(failed, d));
+        isTrue(solver.solve([d, a, b]) == Answer.Satisfiable);
+        isFalse(solver.isTrue(e));
+      }
+    );
+
+    test(
+      'an assumption the clauses make false fails alone',
+      () => {
+        let solver = new Solver();
+        let a = Literal.positive(solver.newVariable());
+        let b = Literal.positive(solver.newVariable());
+        solver.addUnit(a.negated());
+        isTrue(solver.solve([b, a]) == Answer.Unsatisfiable);
+        equal(solver.failedAssumptions().length, 1);
+        isTrue(contains(solver.failedAssumptions(), a));
+        isTrue(solver.isConsistent);
+      }
+    );
+
+    test(
+      'an assumption and its negation fail together',
+      () => {
+        let solver = new Solver();
+        let a = Literal.positive(solver.newVariable());
+        let b = Literal.positive(solver.newVariable());
+        solver.addBinary(a, b);
+        isTrue(solver.solve([b, a, a.negated()]) == Answer.Unsatisfiable);
+        let failed = solver.failedAssumptions();
+        equal(failed.length, 2);
+        isTrue(contains(failed, a) && contains(failed, a.negated()));
+      }
+    );
+
+    test(
+      'takes an assumption more than once, and one that is already true',
+      () => {
+        let solver = new Solver();
+        let a = Literal.positive(solver.newVariable());
+        let b = Literal.positive(solver.newVariable());
+        let c = Literal.positive(solver.newVariable());
+        solver.addUnit(a);
+        solver.addBinary(b.negated(), c);
+        isTrue(solver.solve([a, b, a, b, b, a]) == Answer.Satisfiable);
+        isTrue(solver.value(c.variable));
+        isTrue(solver.solve([a, a, b, b, c.negated()]) == Answer.Unsatisfiable);
+        let failed = solver.failedAssumptions();
+        equal(failed.length, 2);
+        isTrue(contains(failed, b) && contains(failed, c.negated()));
+      }
+    );
+
+    test(
+      'no assumption fails when the clauses are unsatisfiable by themselves',
+      () => {
+        let solver = new Solver();
+        pigeonhole(4).addTo(solver);
+        let extra = Literal.positive(solver.newVariable());
+        isTrue(solver.solve([extra]) == Answer.Unsatisfiable);
+        equal(solver.failedAssumptions().length, 0);
+        isFalse(solver.isConsistent);
+      }
+    );
+
+    test(
+      'refuses an assumption about a variable it does not have',
+      () => {
+        let solver = new Solver();
+        solver.newVariable();
+        throws(
+          () => {
+            solver.solve([Literal.positive(3)]);
+          }
+        );
+      }
+    );
+
+    test(
+      'agrees with trying every assignment under assumptions',
+      () => {
+        let random = new Random(99);
+        var failures = 0;
+        for (let round in 0..200) {
+          let formula = randomFormula(500 + round as i64, 12, 40, 3);
+          let solver = new Solver();
+          formula.addTo(solver);
+          // Four solves on one solver, each under up to six assumptions.
+          for (let call in 0..4) {
+            let assumptions = new FixedArray<Literal>(
+              random.below(7),
+              Literal.positive(0)
+            );
+            for (let i in 0..assumptions.length) {
+              assumptions[i] = Literal.of(
+                random.below(12),
+                random.below(2) == 1
+              );
+            }
+            let answer = solver.solve(assumptions);
+            let expected = bruteForceSatisfiable(
+              withUnits(formula, assumptions)
+            );
+            equal(
+              answer == Answer.Satisfiable,
+              expected,
+              `formula ${round}, call ${call}`
+            );
+            if (answer == Answer.Satisfiable) {
+              isTrue(formula.isSatisfiedBy(solver.model()));
+              for (let literal in assumptions) {
+                isTrue(
+                  solver.isTrue(literal),
+                  'an assumption is false in the assignment'
+                );
+              }
+            } else if (solver.isConsistent) {
+              failures += 1;
+              let failed = solver.failedAssumptions();
+              isTrue(failed.length > 0);
+              for (let literal in failed) {
+                isTrue(
+                  contains(assumptions, literal),
+                  'a failed assumption was not assumed'
+                );
+              }
+              isFalse(
+                bruteForceSatisfiable(withUnits(formula, failed)),
+                'the failed assumptions can hold together'
+              );
+            }
+          }
+        }
+        isTrue(failures > 50, `${failures} calls failed assumptions`);
+      }
+    );
+
+    test(
+      'gives up at the conflict budget',
+      () => {
+        let solver = new Solver();
+        pigeonhole(7).addTo(solver);
+        isTrue(solver.solve([], 100) == Answer.Unknown);
+        isTrue(
+          solver.conflicts >= 100 && solver.conflicts < 120,
+          `${solver.conflicts} conflicts`
+        );
+        isTrue(solver.isConsistent);
+        throws(
+          () => {
+            solver.model();
+          }
+        );
+        // Each call has its own budget, and keeps what the last one learned.
+        let before = solver.conflicts;
+        isTrue(solver.solve([], 100) == Answer.Unknown);
+        isTrue(solver.conflicts >= before + 100);
+        isTrue(solver.solve() == Answer.Unsatisfiable);
+      }
+    );
+
+    test(
+      'a budget of no conflicts answers only what is already known',
+      () => {
+        let solver = new Solver();
+        let a = Literal.positive(solver.newVariable());
+        solver.addUnit(a);
+        isTrue(solver.solve([], 0) == Answer.Unknown);
+        solver.addUnit(a.negated());
+        isTrue(solver.solve([], 0) == Answer.Unsatisfiable);
+      }
+    );
+
+    test(
+      'the same budget gives the same search',
+      () => {
+        let first = new Solver();
+        let second = new Solver();
+        let formula = randomFormula(3, 200, 860, 3);
+        formula.addTo(first);
+        formula.addTo(second);
+        isTrue(first.solve([], 5000) == Answer.Unknown);
+        isTrue(second.solve([], 5000) == Answer.Unknown);
+        equal(first.conflicts, second.conflicts);
+        equal(first.decisions, second.decisions);
+        equal(first.propagations, second.propagations);
+        equal(first.learnedClauseCount, second.learnedClauseCount);
+      }
+    );
+  }
+);

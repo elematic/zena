@@ -1,0 +1,89 @@
+/** The examples of `README.md`, with what their comments say checked. */
+
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {
+  Answer,
+  Literal,
+  Proof,
+  ProofChecker,
+  Solver,
+  parseDimacs,
+} from 'zena-lang:sat';
+
+export let tests = suite(
+  'zena-lang:sat/readme',
+  () => {
+    test(
+      'the first example',
+      () => {
+        let solver = new Solver();
+        let rain = Literal.positive(solver.newVariable());
+        let umbrella = Literal.positive(solver.newVariable());
+        let wet = Literal.positive(solver.newVariable());
+
+        // Rain without an umbrella means getting wet. It rains, and we stay dry.
+        solver.addTernary(rain.negated(), umbrella, wet);
+        solver.addUnit(rain);
+        solver.addUnit(wet.negated());
+
+        isTrue(solver.solve() == Answer.Satisfiable);
+        isTrue(solver.value(umbrella.variable));
+      }
+    );
+
+    test(
+      'DIMACS files',
+      () => {
+        var read = false;
+        if (let (true, formula) = parseDimacs('p cnf 2 2\n1 2 0\n-1 0\n')) {
+          let solver = new Solver();
+          formula.addTo(solver);
+          isTrue(solver.solve() == Answer.Satisfiable);
+          isTrue(formula.isSatisfiedBy(solver.model()));
+          read = true;
+        }
+        isTrue(read);
+      }
+    );
+
+    test(
+      'assumptions and budgets',
+      () => {
+        let solver = new Solver();
+        let door = Literal.positive(solver.newVariable());
+        let alarm = Literal.positive(solver.newVariable());
+        let armed = Literal.positive(solver.newVariable());
+        // An open door sets off the alarm when it is armed.
+        solver.addTernary(door.negated(), armed.negated(), alarm);
+
+        // Can the door be open, the alarm armed and silent?
+        let answer = solver.solve([door, armed, alarm.negated()], 10_000);
+        isTrue(answer == Answer.Unsatisfiable);
+        equal(solver.failedAssumptions().length, 3);
+        // The solver has only the clause, and can be asked something else.
+        isTrue(solver.solve([door, alarm.negated()]) == Answer.Satisfiable);
+        isFalse(solver.isTrue(armed));
+      }
+    );
+
+    test(
+      'checked answers',
+      () => {
+        var checked = false;
+        if (let (true, formula) = parseDimacs(
+          'p cnf 2 4\n1 2 0\n-1 2 0\n1 -2 0\n-1 -2 0\n'
+        )) {
+          let proof = new Proof();
+          let solver = new Solver(proof);
+          formula.addTo(solver);
+          isTrue(solver.solve() == Answer.Unsatisfiable);
+          let checker = new ProofChecker();
+          checker.addFormula(formula);
+          checked = checker.replay(proof) && checker.isRefuted;
+        }
+        isTrue(checked);
+      }
+    );
+  }
+);

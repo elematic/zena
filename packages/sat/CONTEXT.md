@@ -17,6 +17,10 @@ package does not depend on the compiler.
   heap the solver picks decisions from. Not exported.
 - `src/formula.zena`: `Formula`, clauses kept as given, with the check of
   an assignment against them.
+- `src/proof.zena`: `Proof`, the log of clauses learned and deleted, and
+  the DRAT text format.
+- `src/checker.zena`: `ProofChecker`, which replays a proof by unit
+  propagation.
 - `src/dimacs.zena`: the DIMACS CNF reader and writer.
 - `src/scanner.zena`: `Scanner`, which reads numbers and skips white
   space in a file's bytes, and `ParseError`. `Scanner` is not exported.
@@ -80,6 +84,35 @@ first literal it learns at level 0 makes it remove satisfied clauses at
 once, where the core solver waits until it has propagated as many
 literals as the clauses hold. On 26 of SATLIB's 2,000 `uf50` and `uuf50`
 instances that changes the counts.
+
+## Proofs
+
+A solver made with a `Proof` appends a step to it in five places:
+
+- a learned clause, after minimization (`#search`);
+- a clause as it is stored, when adding it dropped literals that were
+  false or repeated (`#commit`);
+- a clause shortened at level 0, followed by the deletion of the clause
+  it was (`#trim`);
+- every deleted clause (`#remove`);
+- the empty clause, when the clauses are found unsatisfiable (`#refute`),
+  or after a failed call under assumptions the clause of the failed
+  assumptions' negations (`#analyzeFinal`).
+
+Each added clause follows by unit propagation from the clauses given and
+the steps before it, which is all `ProofChecker` and `drat-trim` check.
+A new way of adding or changing a stored clause has to log a step too,
+or deletions will name clauses a checker does not hold.
+`test/proof_test.zena` checks that the checker ignores no deletion.
+
+`checker.zena` must not import `solver.zena` or `order.zena`. It exists
+to catch the solver's mistakes, so it has its own arena, watch lists and
+propagation, and is written to be read: no blocker literals, no
+activities, clauses found for deletion through a hash of their literals.
+It keeps what unit propagation derives with nothing assumed, and never
+takes it back when a clause is deleted. That is sound, since what was
+derived follows from the clauses given, and it is what `drat-trim` does
+by default.
 
 ## Limits
 

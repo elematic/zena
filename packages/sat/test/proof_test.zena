@@ -1,0 +1,461 @@
+import {suite, test} from 'zena:test';
+import {equal, equalText, fail, isFalse, isTrue, throws} from 'zena:assert';
+import {
+  Answer,
+  Formula,
+  Literal,
+  Proof,
+  ProofChecker,
+  Solver,
+  parseDimacs,
+  parseDrat,
+} from 'zena-lang:sat';
+import {
+  Random,
+  bruteForceSatisfiable,
+  pigeonhole,
+  randomFormula,
+} from './formulas.zena';
+
+let a = Literal.positive(0);
+let b = Literal.positive(1);
+let c = Literal.positive(2);
+
+let NONE: FixedArray<Literal> = [];
+
+function formulaOf(text: String): Formula {
+  return match (parseDimacs(text)) {
+    case (true, let formula): formula
+    case (false, let error): fail(`line ${error.line}: ${error.message}`)
+  };
+}
+
+function proofOf(text: String): Proof {
+  return match (parseDrat(text)) {
+    case (true, let proof): proof
+    case (false, let error): fail(`line ${error.line}: ${error.message}`)
+  };
+}
+
+/** The four clauses over `a` and `b`, which no assignment satisfies. */
+function square() {
+  return formulaOf('p cnf 2 4\n1 2 0\n-1 2 0\n1 -2 0\n-1 -2 0\n');
+}
+
+function checkerFor(formula: Formula) {
+  let checker = new ProofChecker();
+  checker.addFormula(formula);
+  return checker;
+}
+
+/**
+ * Solves `formula` with a proof, and checks an "unsatisfiable" answer
+ * with a `ProofChecker`. Returns whether the formula is satisfiable.
+ */
+function solvedAndChecked(formula: Formula, name: String): boolean {
+  let proof = new Proof();
+  let solver = new Solver(proof);
+  formula.addTo(solver);
+  let checker = checkerFor(formula);
+  if (solver.solve() == Answer.Satisfiable) {
+    isTrue(formula.isSatisfiedBy(solver.model()), name);
+    isTrue(checker.replay(proof), `${name}: replay`);
+    isFalse(checker.isRefuted, `${name}: a satisfiable formula was refuted`);
+    return true;
+  }
+  isTrue(checker.replay(proof), `${name}: replay`);
+  isTrue(checker.isRefuted, `${name}: not refuted`);
+  equal(checker.lemmaCount, proof.lemmaCount, `${name}: lemmas`);
+  // Every clause the solver deletes is one the checker holds.
+  equal(checker.ignoredDeletionCount, 0 as i64, `${name}: deletions`);
+  return false;
+}
+
+export let tests = suite(
+  'zena-lang:sat/proof',
+  () => {
+    test(
+      'accepts a proof written by hand',
+      () => {
+        let proof = new Proof();
+        proof.addLemma([b]);
+        proof.addLemma(NONE);
+        let checker = checkerFor(square());
+        isFalse(checker.isRefuted);
+        isTrue(checker.replay(proof));
+        isTrue(checker.isRefuted);
+        equal(checker.lemmaCount, 2 as i64);
+      }
+    );
+
+    test(
+      'rejects a clause that does not follow',
+      () => {
+        let formula = formulaOf('p cnf 3 2\n1 2 0\n-1 3 0\n');
+        let proof = new Proof();
+        proof.addLemma([b, c]);
+        proof.addLemma([b]);
+        proof.addLemma([c]);
+        let checker = checkerFor(formula);
+        // `b or c` follows. `b` does not, and nothing after it is replayed.
+        isFalse(checker.replay(proof));
+        equal(checker.lemmaCount, 1 as i64);
+        isFalse(checker.replay(proof));
+        isFalse(checker.isRefuted);
+      }
+    );
+
+    test(
+      'rejects an empty clause that was not derived',
+      () => {
+        let proof = new Proof();
+        proof.addLemma(NONE);
+        isFalse(checkerFor(square()).replay(proof));
+        // Unit propagation alone does not refute the four clauses.
+        isFalse(checkerFor(square()).implies(NONE));
+      }
+    );
+
+    test(
+      'does not propagate through a deleted clause',
+      () => {
+        let formula = formulaOf('p cnf 2 2\n1 2 0\n-1 2 0\n');
+        let kept = new Proof();
+        kept.addLemma([b]);
+        isTrue(checkerFor(formula).replay(kept));
+
+        let deleted = new Proof();
+        // The literals of a deletion can come in any order.
+        deleted.addDeletion([b, a]);
+        deleted.addLemma([b]);
+        let checker = checkerFor(formula);
+        isFalse(checker.replay(deleted));
+        equal(checker.deletionCount, 1 as i64);
+      }
+    );
+
+    test(
+      'ignores a deletion of a clause it does not hold',
+      () => {
+        let proof = new Proof();
+        proof.addDeletion([a, c]);
+        proof.addDeletion([a]);
+        proof.addLemma([b]);
+        let checker = checkerFor(square());
+        isTrue(checker.replay(proof));
+        equal(checker.ignoredDeletionCount, 2 as i64);
+        equal(checker.deletionCount, 0 as i64);
+      }
+    );
+
+    test(
+      'finds every clause again after its table of clauses has grown',
+      () => {
+        // 1,000 clauses, which is several times the table's first size, each
+        // deleted afterwards, oldest first.
+        let checker = new ProofChecker();
+        let proof = new Proof();
+        for (let i in 0..1000) {
+          let clause: FixedArray<Literal> = [
+            Literal.positive(i),
+            Literal.negative(i + 1),
+            Literal.positive(i + 2)
+          ];
+          checker.addClause(clause);
+          proof.addDeletion(clause);
+        }
+        isTrue(checker.replay(proof));
+        equal(checker.deletionCount, 1000 as i64);
+        equal(checker.ignoredDeletionCount, 0 as i64);
+
+        // Deletions of clauses it does not hold, enough of them to look in
+        // every part of the table, right after the table has grown.
+        for (let count in 250..270) {
+          let grown = new ProofChecker();
+          for (let i in 0..count) {
+            grown.addClause([Literal.positive(i), Literal.negative(i + 1)]);
+          }
+          let absent = new Proof();
+          for (let i in 0..4000) {
+            absent.addDeletion(
+              [Literal.positive(1000 + i), Literal.positive(1001 + i)]
+            );
+          }
+          isTrue(grown.replay(absent));
+          equal(grown.ignoredDeletionCount, 4000 as i64);
+        }
+      }
+    );
+
+    test(
+      'deletes one copy of a clause that was given twice',
+      () => {
+        let formula = formulaOf('p cnf 2 3\n1 2 0\n2 1 0\n-1 2 0\n');
+        let proof = new Proof();
+        proof.addDeletion([a, b]);
+        proof.addLemma([b]);
+        let checker = checkerFor(formula);
+        isTrue(checker.replay(proof));
+        equal(checker.deletionCount, 1 as i64);
+      }
+    );
+
+    test(
+      'takes clauses with repeated literals and clauses that are always true',
+      () => {
+        let checker = new ProofChecker();
+        checker.addClause([a, a, b]);
+        checker.addClause([a, a.negated()]);
+        checker.addClause([a.negated(), b, a.negated()]);
+        isTrue(checker.implies([b]));
+        isTrue(checker.implies([b, b]));
+        isTrue(checker.implies([c, c.negated()]));
+        isFalse(checker.implies([a]));
+        isFalse(checker.implies([c]));
+        isFalse(checker.isRefuted);
+      }
+    );
+
+    test(
+      'units that are given propagate',
+      () => {
+        let checker = new ProofChecker();
+        checker.addClause([a]);
+        checker.addClause([a.negated(), b]);
+        checker.addClause([b.negated(), c]);
+        isTrue(checker.implies([c]));
+        // A clause that a known literal satisfies needs no propagation.
+        isTrue(checker.implies([c, a.negated()]));
+        isFalse(checker.implies([c.negated()]));
+        checker.addClause([c.negated()]);
+        isTrue(checker.isRefuted);
+        // Everything follows from clauses that cannot be satisfied.
+        isTrue(checker.implies([a.negated()]));
+      }
+    );
+
+    test(
+      'confirms the solver on small formulas',
+      () => {
+        var unsatisfiable = 0;
+        for (let round in 0..200) {
+          let formula = randomFormula(round + 1 as i64, 12, 40 + round % 31, 3);
+          let satisfiable = solvedAndChecked(formula, `formula ${round}`);
+          equal(
+            satisfiable,
+            bruteForceSatisfiable(formula),
+            `formula ${round}`
+          );
+          if (!satisfiable) {
+            unsatisfiable += 1;
+          }
+        }
+        isTrue(unsatisfiable > 60, `${unsatisfiable} unsatisfiable`);
+      }
+    );
+
+    test(
+      'confirms the solver on formulas with units and repeated literals',
+      () => {
+        let random = new Random(5);
+        var unsatisfiable = 0;
+        for (let round in 0..200) {
+          // Units first, so that the solver shortens the clauses after them.
+          let formula = randomFormula(3000 + round as i64, 12, 2, 1);
+          for (let clause in 0..45) {
+            let width = 2 + random.below(4);
+            for (let i in 0..width) {
+              formula.push(Literal.of(random.below(12), random.below(2) == 1));
+            }
+            formula.endClause();
+          }
+          if (!solvedAndChecked(formula, `formula ${round}`)) {
+            unsatisfiable += 1;
+            isFalse(bruteForceSatisfiable(formula), `formula ${round}`);
+          }
+        }
+        isTrue(unsatisfiable > 40, `${unsatisfiable} unsatisfiable`);
+      }
+    );
+
+    test(
+      'confirms the solver on longer proofs',
+      () => {
+        isFalse(solvedAndChecked(pigeonhole(7), 'pigeonhole'));
+        isFalse(solvedAndChecked(randomFormula(11, 120, 520, 3), 'random 120'));
+        // 43,301 conflicts: the solver deletes most of what it learns, and
+        // the checker compacts its clauses several times.
+        isFalse(solvedAndChecked(randomFormula(3, 200, 860, 3), 'random 200'));
+        isTrue(solvedAndChecked(randomFormula(7, 150, 640, 3), 'random 150'));
+      }
+    );
+
+    test(
+      'confirms an answer under assumptions',
+      () => {
+        let random = new Random(17);
+        var failures = 0;
+        for (let round in 0..100) {
+          let formula = randomFormula(700 + round as i64, 30, 110, 3);
+          let proof = new Proof();
+          let solver = new Solver(proof);
+          formula.addTo(solver);
+          let checker = checkerFor(formula);
+          for (let call in 0..5) {
+            let assumptions = new FixedArray<Literal>(2 + random.below(8), a);
+            for (let i in 0..assumptions.length) {
+              assumptions[i] = Literal.of(
+                random.below(30),
+                random.below(2) == 1
+              );
+            }
+            if (solver.solve(assumptions) == Answer.Unsatisfiable
+              && solver.isConsistent) {
+              failures += 1;
+              let failed = solver.failedAssumptions();
+              let negated = new FixedArray<Literal>(failed.length, a);
+              for (let i in 0..failed.length) {
+                negated[i] = failed[i].negated();
+              }
+              // The proof grew, and the checker replays the new steps.
+              isTrue(checker.replay(proof), `formula ${round}`);
+              isTrue(
+                checker.implies(negated),
+                `formula ${round}: the failed assumptions were not refuted`
+              );
+              isFalse(checker.isRefuted);
+            }
+          }
+        }
+        isTrue(failures > 50, `${failures} calls failed assumptions`);
+      }
+    );
+
+    test(
+      'follows a solver that is given clauses between solves',
+      () => {
+        let proof = new Proof();
+        let solver = new Solver(proof);
+        let checker = new ProofChecker();
+        let first = pigeonhole(5);
+        // Leave out the last clause, without which the pigeons fit.
+        let last = first.clauseCount - 1;
+        let partial = new Formula();
+        for (let index in 0..last) {
+          for (let i in 0..first.clauseSize(index)) {
+            partial.push(first.literal(index, i));
+          }
+          partial.endClause();
+        }
+        partial.addTo(solver);
+        checker.addFormula(partial);
+        isTrue(solver.solve() == Answer.Satisfiable);
+        isTrue(checker.replay(proof));
+        isFalse(checker.isRefuted);
+
+        let clause: FixedArray<Literal> = [
+          first.literal(last, 0),
+          first.literal(last, 1)
+        ];
+        solver.addClause(clause);
+        checker.addClause(clause);
+        isTrue(solver.solve() == Answer.Unsatisfiable);
+        isTrue(checker.replay(proof));
+        isTrue(checker.isRefuted);
+      }
+    );
+
+    test(
+      'a proof is no use to a checker with fewer clauses',
+      () => {
+        let formula = pigeonhole(5);
+        let proof = new Proof();
+        let solver = new Solver(proof);
+        formula.addTo(solver);
+        isTrue(solver.solve() == Answer.Unsatisfiable);
+
+        // Without the first clause the formula is satisfiable.
+        let checker = new ProofChecker();
+        for (let index in 1..formula.clauseCount) {
+          let clause = new FixedArray<Literal>(formula.clauseSize(index), a);
+          for (let i in 0..clause.length) {
+            clause[i] = formula.literal(index, i);
+          }
+          checker.addClause(clause);
+        }
+        isFalse(checker.replay(proof) && checker.isRefuted);
+      }
+    );
+
+    test(
+      'writes and reads DRAT',
+      () => {
+        let proof = new Proof();
+        proof.addLemma([b, a.negated()]);
+        proof.addDeletion([a, c.negated()]);
+        proof.addLemma(NONE);
+        equal(proof.stepCount, 3 as i64);
+        equal(proof.lemmaCount, 2 as i64);
+        let text = '2 -1 0\nd 1 -3 0\n0\n';
+        equalText(proof.toDrat(), text);
+        equalText(proofOf(text).toDrat(), text);
+        equalText(proofOf('  2 -1\n 0 d 1\n-3 0 0').toDrat(), text);
+        equal(proofOf('').stepCount, 0 as i64);
+      }
+    );
+
+    test(
+      'names the line of DRAT it cannot read',
+      () => {
+        let line = (text: String): i32 => match (parseDrat(text)) {
+          case (true, _): 0
+          case (false, let error): error.line
+        };
+        equal(line('1 2 0\n'), 0);
+        equal(line('1 2 0\n1 x 0\n'), 2);
+        equal(line('1 2 0\n1 2\n'), 3);
+        equal(line('1 d 2 0\n'), 1);
+        equal(line('1 - 0\n'), 1);
+      }
+    );
+
+    test(
+      'a solver proves what a DRAT file can hold',
+      () => {
+        // The proof of a small formula, written out and read back, passes.
+        let formula = pigeonhole(4);
+        let proof = new Proof();
+        let solver = new Solver(proof);
+        formula.addTo(solver);
+        isTrue(solver.solve() == Answer.Unsatisfiable);
+        let checker = checkerFor(formula);
+        isTrue(checker.replay(proofOf(proof.toDrat())));
+        isTrue(checker.isRefuted);
+      }
+    );
+
+    test(
+      'keeps its place when replayed steps are cleared',
+      () => {
+        let proof = new Proof();
+        proof.addLemma([b]);
+        let checker = checkerFor(square());
+        isTrue(checker.replay(proof));
+        proof.clear();
+        equal(proof.toDrat(), '');
+        proof.addLemma(NONE);
+        equal(proof.stepCount, 2 as i64);
+        isTrue(checker.replay(proof));
+        isTrue(checker.isRefuted);
+
+        // A checker that has not seen the cleared steps cannot go on.
+        let late = checkerFor(square());
+        throws(
+          () => {
+            late.replay(proof);
+          }
+        );
+      }
+    );
+  }
+);
