@@ -1342,6 +1342,9 @@ let identity = <T>(x: T): T => x;
 let result = identity(42); // T inferred as i32
 ```
 
+If a parameter has type `Base<T>` and the argument's class extends `Base<String>`,
+the call infers `T` as `String`. This also applies through intermediate classes.
+
 ### Argument Adaptation
 
 Zena supports passing functions with fewer arguments than expected by the

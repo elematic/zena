@@ -312,6 +312,9 @@ let num = identity<i32>(42); // Explicit type argument
 let str = identity('hello'); // Inferred
 ```
 
+Passing a subclass to a parameter of type `Base<T>` infers `T` from the
+subclass's `Base` type arguments.
+
 ### Constrained Generics
 
 Type parameters can be constrained using `extends` to require certain

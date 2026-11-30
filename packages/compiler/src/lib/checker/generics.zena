@@ -835,18 +835,27 @@ export function inferTypeArgsFromContext(self: Type, expected: Type, inferred: H
       }
     }
     case ClassType as ec: {
-      var c: ClassType | null = if (self is ClassType) self else null;
-      while (c != null) {
-        let cur = c;
-        if (cur.canonical() == ec.canonical()) {
-          inferTypeArgsPairwise(cur.typeArguments, ec.typeArguments, inferred);
-          return;
+      if (self is ClassType) {
+        let matched = matchingClass(self, ec);
+        if (matched != null) {
+          inferTypeArgsPairwise(matched.typeArguments, ec.typeArguments, inferred);
         }
-        c = cur.superType;
       }
     }
     case _: {}
   }
+}
+
+/** The instance of the target declaration in the class's superclass chain, including itself. */
+function matchingClass(source: ClassType, target: ClassType): ClassType | null {
+  let declaration = target.canonical();
+  var current: ClassType | null = source;
+  while (current != null) {
+    let cls = current;
+    if (cls.canonical() == declaration) { return cls; }
+    current = cls.superType;
+  }
+  return null;
 }
 
 function inferTypeArgsPairwise(
@@ -944,16 +953,10 @@ export function inferTypeArg(paramType: Type, argType: Type, inferred: HashMap<T
       }
     }
     case ClassType as pt: {
-      // Box<T> against Box<i32> → infer T = i32.
-      if (argType is ClassType) {
-        if (pt.id == argType.id && pt.typeArguments != null && argType.typeArguments != null) {
-          let ptArgs = pt.typeArguments as Array<Type>;
-          let atArgs = argType.typeArguments as Array<Type>;
-          var i = 0;
-          while (i < ptArgs.length && i < atArgs.length) {
-            inferTypeArg(ptArgs[i], atArgs[i], inferred);
-            i += 1;
-          }
+      if (pt.typeArguments != null && argType is ClassType) {
+        let matched = matchingClass(argType, pt);
+        if (matched != null) {
+          inferTypeArgsPairwise(pt.typeArguments, matched.typeArguments, inferred);
         }
       }
     }
