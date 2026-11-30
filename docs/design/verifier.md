@@ -587,10 +587,21 @@ design uses.
   The printer writes any query for one of them, and the reader runs
   published benchmarks through this solver.
 
-The SAT solver is a package of its own, since it is useful apart from
-the verifier. It is built first, and measured on standard benchmarks
-before the rest is built on it: a SAT solver's inner loop works on flat
-arrays of integers, and how fast Zena runs that is not yet known.
+The SAT solver is a package of its own, `packages/sat`, since it is
+useful apart from the verifier. It was built and measured before the
+rest, because a SAT solver's inner loop works on flat arrays of
+integers and nobody had measured that kind of code in Zena. It is a
+port of MiniSat's core that makes the same search, decision for
+decision, so the two can be timed against each other on equal work:
+
+| engine   | instances                                                     | time against native MiniSat |
+| -------- | ------------------------------------------------------------- | --------------------------- |
+| wasmtime | 399 random 3-SAT from SATLIB and 73 from SAT competitions     | 1.7                         |
+| V8       | one generated instance of 800,000 conflicts (1.7 on wasmtime) | 1.2                         |
+
+The extra time on wasmtime is in how that engine compiles a read or
+write of an array element. The package's README (#1364) has the method
+and the numbers per family.
 
 ### Checked answers
 
@@ -613,7 +624,10 @@ SMT-LIB and runs Z3 on it, and the two solvers have to agree.
 Each query has a budget counted in SAT conflicts. The count does not
 depend on the machine, so one compiler version gives one answer
 everywhere. A query that exhausts it is reported as "not proved within
-the limit", which is a different message from a counterexample.
+the limit", which is a different message from a counterexample. For
+scale, on wasmtime the SAT solver gets through over 100,000 conflicts
+a second on small random instances and about 13,000 on large
+structured ones.
 
 Bit-vector multiplication and division make large circuits. A
 condition that multiplies two unknowns may exhaust the limit, and this
@@ -809,10 +823,10 @@ library.
   at each call, and a call through a function value does not know what
   it calls. Either such a function cannot be used as a value, or
   function types carry clauses.
-- **Speed of the solver in Zena.** The SAT solver is measured before
-  the rest is built ([Parts](#parts)). If it is too slow for the
-  queries the verifier makes, the fallbacks are the alternatives above,
-  with their costs.
+- **Tuning the SAT solver.** It keeps MiniSat's policies for restarts
+  and for deleting learned clauses, and has no preprocessing. The
+  instances to tune for are the verifier's own queries, which do not
+  exist until the bit-blaster does.
 - **Finer write bounds.** A dispatched call that is not `pure` forgets
   everything. A method that writes only its receiver's fields is the
   common case, and a declared bound for it (the effect-free grade of
@@ -846,7 +860,7 @@ library.
 ## Implementation steps
 
 1. The SAT solver, as a package, with its proof checker, measured on
-   standard benchmarks.
+   standard benchmarks (#1359, #1360, #1364).
 2. The rest of the solver for bit-vectors: terms, the rewriter, the
    bit-blaster, models, the SMT-LIB printer and reader, and the test
    suite's comparison with Z3.
