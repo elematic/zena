@@ -77,7 +77,7 @@ Any account can publish a component for any Lexicon — a third-party viewer for
 
 ## Shared `watproto` WIT layer
 
-Lexicons change independently of hosts and runtimes. Encoding individual Lexicon schemas as WIT records would couple every host build to the Lexicons it handles. Following [pds-extensions.md](../pds-extensions.md#loading-extensions), records cross component boundaries as raw DAG-CBOR bytes (`list<u8>`), which AT Protocol hosts already hold because a record's CID is the hash of its DAG-CBOR encoding. Each component decodes the collections it understands with its own AT Protocol library (`packages/atproto` in Zena).
+Lexicons change independently of hosts and runtimes. Encoding individual Lexicon schemas as WIT records would couple every host build to the Lexicons it handles. Following [pds-extensions.md](../pds-extensions.md#loading-extensions), records cross component boundaries as raw DAG-CBOR bytes (`list<u8>`), which AT Protocol hosts already hold because a record's CID is the hash of its DAG-CBOR encoding. Each component decodes the collections it understands with its own AT Protocol library (`packages/watproto/atproto` in Zena).
 
 All WIT packages in these documents use `watproto:` as a working placeholder namespace. Keeping `zena` out of the namespace reflects that the interfaces are language-independent, and using a placeholder avoids prematurely claiming `atproto:`.
 
@@ -221,7 +221,7 @@ Two security invariants hold across every site:
 
 Zena's `zena-runtime` already implements much of the extension host machinery ([runtime-components.md](../runtime-components.md)): long-lived Wasmtime instances in isolated stores, per-extension memory limits via `ResourceLimiter`, epoch-based call timeouts, concurrent async calls, bidirectional typed forwarding through plugin kinds, resource proxies, and compile-time interface checking (`--extension-wit`).
 
-Supporting the full set of services in these documents requires five additions to `zena-runtime` and `packages/atproto`:
+Supporting the full set of services in these documents requires five additions to `zena-runtime` and `packages/watproto/atproto`:
 
 1. **Bridging `stream<T>` and `future<T>` across extensions.** Today `zena:extensions` rejects streams and futures in extension interfaces because the forwarder only maps flat values and same-interface resources ([runtime-components.md](../runtime-components.md#the-programs-side-of-a-shared-interface)). Relay filters (`stream<commit-event>`), blob reads (`stream<u8>`), AppView streaming HTTP responses, and `wasi:filesystem@0.3.0` all depend on forwarding WASI 0.3 streams and futures between the host component and its loaded extensions.
 2. **Fine-grained CPU metering (fuel) alongside epoch timeouts.** Epoch deadlines interrupt runaway calls, which works for coarse request timeouts (hundreds of milliseconds). High-fan-out hosts such as a multi-tenant Relay running untrusted client filters need deterministic per-event instruction budgets (Wasmtime fuel) so one expensive filter cannot starve sibling subscriptions.
@@ -231,10 +231,10 @@ Supporting the full set of services in these documents requires five additions t
 
 ## Relationship to existing Zena work
 
-Because Zena's compiler, standard library, and `packages/atproto` are evolving rapidly, these services share the same monorepo and Workspace build for now. The separation of concerns stays strict so extraction to a dedicated repository is mechanical later:
+Because Zena's compiler, standard library, and `packages/watproto/atproto` are evolving rapidly, these services share the same monorepo and Workspace build for now. The separation of concerns stays strict so extraction to a dedicated repository is mechanical later:
 
-- `packages/atproto` holds protocol primitives (DAG-CBOR, CID, CAR, MST, crypto, identity, XRPC, firehose, C2SP `tlog-tiles`) with no dependency on the Zena compiler or package registry.
-- Shared `watproto:*` WIT definitions live alongside `packages/atproto` and are versioned independently of Zena's language version.
+- `packages/watproto/atproto` holds protocol primitives (DAG-CBOR, CID, CAR, MST, crypto, identity, XRPC, firehose, C2SP `tlog-tiles`) with no dependency on the Zena compiler or package registry.
+- Shared `watproto:*` WIT definitions live alongside `packages/watproto/atproto` and are versioned independently of Zena's language version.
 - Each extensible service (PDS, AppView, Relay, Indexer, Transparency Log) compiles as a standard WASI 0.3 component (or `zena-component` when using `zena:extensions`) that imports only its storage, network, and extension-loading capabilities.
 
 ## Open questions

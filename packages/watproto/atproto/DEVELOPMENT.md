@@ -16,11 +16,11 @@ The known-answer vectors under `test/fixtures/interop` are copied from [bluesky-
 From the repository root:
 
 ```sh
-npm test -w @zena-lang/atproto
+./target/release/zena run ./packages/watproto/atproto:test
 ```
 
 Or run a test file directly with `zena`:
 
 ```sh
-./target/release/zena test packages/atproto/test/cbor_test.zena
+./target/release/zena test packages/watproto/atproto/test/cbor_test.zena
 ```

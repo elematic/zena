@@ -6,4 +6,5 @@ See [docs/design/atproto/README.md](../../docs/design/atproto/README.md) for the
 
 ## Packages
 
+- [`atproto`](./atproto) — AT Protocol core libraries: data model, DAG-CBOR, CIDs, CAR, MST, repositories and proofs, keys and signatures, identity/PLC, OAuth, service auth, sessions, and XRPC (`zena-lang:atproto`).
 - [`pds`](./pds) — Multi-tenant AT Protocol PDS (ported from `pds.js`) with managed accounts, Firestore/Cloud Storage and in-memory backends, and the future host for `watproto:pds` Wasm extensions.

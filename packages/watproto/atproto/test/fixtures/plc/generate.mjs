@@ -1,7 +1,7 @@
 // Writes operations.json: did:plc genesis operations built, signed and
 // hashed by pds.js (its own DAG-CBOR and WebCrypto P-256), for plc_test.
 //
-//   PDS_JS_DIR=<pds.js checkout> node packages/atproto/test/fixtures/plc/generate.mjs
+//   PDS_JS_DIR=<pds.js checkout> node packages/watproto/atproto/test/fixtures/plc/generate.mjs
 //
 // packages/cli/tests/pds-js/setup.mjs prepares a checkout and prints
 // its directory. The signatures are random, so running this again changes

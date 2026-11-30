@@ -303,11 +303,12 @@ in the root `CLAUDE.md`.
 - **`packages/protobuf`**: Protocol Buffers support for Zena (`@zena-lang/protobuf`).
 - **`packages/google-cloud`**: Google Cloud client libraries for Zena (`@zena-lang/google-cloud`).
 - **`packages/runtime-js`**: The Zena runtime for JavaScript hosts (`@zena-lang/runtime`), the counterpart of `packages/runtime-wasmtime`: what a `zena-js` module imports. Published.
-- **`packages/atproto`**: AT Protocol libraries: the data model, DAG-CBOR, CIDs, repositories and their proofs, keys and signatures, identity resolution, XRPC, service auth and sessions (`@zena-lang/atproto`).
 - **`packages/semver`**: Semantic versions and npm's version ranges (`zena-lang:semver`): parsing, precedence, whether a version is in a range, and the highest or lowest version in one.
 - **`packages/changes`**: The `changes` command (`npm run changes -- status|check`) and its libraries: change files in `.changes/`, the units and groups in `.changes/config.json`, and the version each release would get. (See [change-files.md](docs/design/change-files.md)).
 - **`packages/package-manager`**: The package manager's libraries: records, source archives, fetching, version selection, manifests and workspaces, and the registry's lexicons (`@zena-lang/package-manager`).
-- **`packages/watproto`**: Nested Zena packages for the WebAssembly-extensible AT Protocol stack (see [docs/design/atproto/README.md](docs/design/atproto/README.md)), starting with **`packages/watproto/pds`**: an AT Protocol PDS written in Zena, ported from pds.js, with managed accounts for the App Views it trusts (`pds`). (See [pds.md](docs/design/pds.md)).
+- **`packages/watproto`**: Nested Zena packages for the WebAssembly-extensible AT Protocol stack (see [docs/design/atproto/README.md](docs/design/atproto/README.md)):
+  - **`packages/watproto/atproto`**: AT Protocol libraries: the data model, DAG-CBOR, CIDs, repositories and their proofs, keys and signatures, identity resolution, XRPC, service auth and sessions (`zena-lang:atproto`).
+  - **`packages/watproto/pds`**: An AT Protocol PDS written in Zena, ported from pds.js, with managed accounts for the App Views it trusts (`pds`). (See [pds.md](docs/design/pds.md)).
 - **`packages/registry`**: The Zena App View, the package manager's service: the registry methods, the site, and the service that runs them with the PDS (`@zena-lang/registry`). (See [package-manager.md](docs/design/package-manager.md)).
 - **`packages/pds-web`**: The stylesheet and script of the App View's web pages, which the App View renders on the server (`packages/registry/src/web`): Radica's design tokens and the few Radica elements the pages use (`@zena-lang/pds-web`).
 - **`packages/language-service`**: Language service library, `lsp.zena` / `lsp.wasm`, and the JS API around it (`@zena-lang/language-service`). Published.

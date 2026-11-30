@@ -18,7 +18,7 @@ person, created with an email address and password, where that user can write
 almost any kind of record into their repository.
 
 We are building a multi-tenant PDS in Zena (growing out of `packages/watproto/pds` and
-`packages/atproto` in the monorepo) for applications that need to customize how
+`packages/watproto/atproto` in the monorepo) for applications that need to customize how
 accounts are created, how permissions are delegated across accounts, and what
 content each account is allowed to store.
 
@@ -88,7 +88,7 @@ Rust, Go, or any language targeting the Component Model.
 
 ## Current status and roadmap
 
-In the monorepo today, `packages/atproto` implements the core AT Protocol
+In the monorepo today, `packages/watproto/atproto` implements the core AT Protocol
 identity, repository storage, cryptographic signing, and API libraries in Zena,
 and `packages/watproto/pds` implements a working multi-tenant PDS with both in-memory
 storage (for tests and local workflows) and encrypted Firestore + Google Cloud
@@ -108,5 +108,5 @@ configurable server:
   object stores) for single-node and self-hosted deployments.
 
 → Source: [`packages/watproto/pds`](https://github.com/elematic/zena/tree/main/packages/watproto/pds) ·
-[`packages/atproto`](https://github.com/elematic/zena/tree/main/packages/atproto) ·
+[`packages/watproto/atproto`](https://github.com/elematic/zena/tree/main/packages/watproto/atproto) ·
 Design: [`docs/design/pds-extensions.md`](https://github.com/elematic/zena/blob/main/docs/design/pds-extensions.md)
