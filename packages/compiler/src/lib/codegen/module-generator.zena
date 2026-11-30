@@ -44,7 +44,7 @@ import { propagationReport, runPropagationDevirt } from './ir/propagate.zena';
 import { dirName, normalizePath } from '../module-resolver.zena';
 import { lowerFunction, lowerWithTemplates } from './ir/lowering.zena';
 import { TemplateFamilies } from './ir/template.zena';
-import { IrBody, IrScratch } from './ir/ir.zena';
+import { IrBody, IrScratch, LoweredBodySink } from './ir/ir.zena';
 import { verifyIr } from './ir/verifier.zena';
 import { runGvn } from './ir/gvn.zena';
 import { runSimplify } from './ir/simplify.zena';
@@ -167,6 +167,14 @@ export final class ModuleGenerator {
 
   /** After `compile()`: the templates the module's bodies were made from, for tests. */
   var templateFamilies: TemplateFamilies | null = null;
+
+  /**
+   * The verifier's sink (`lowerForVerification`). When it is set, the
+   * compile lowers every body directly, with templates and argument
+   * explosion off, hands each body lowered from source to the sink, and
+   * stops before any pass runs or anything is emitted.
+   */
+  var loweredBodySink: LoweredBodySink | null = null;
 
   /**
    * At `-O2`, make the `call_ref`s whose callee interprocedural type
@@ -435,6 +443,8 @@ export final class ModuleGenerator {
     wasm.wideArithmetic = this.wideArithmetic;
     wasm.debugContracts = this.debugContracts;
     wasm.importedStringConstants = this.importedStringConstants;
+    let sink = this.loweredBodySink;
+    wasm.loweredBodySink = sink;
     let interner = this.interner;
     if (interner != null) {
       wasm.interner = interner;
@@ -707,8 +717,11 @@ export final class ModuleGenerator {
     // stays a plain function. Before layout() locks types, because it
     // interns signatures. It reads only reachability's results, so the
     // callers the passes below synthesize, which call forwarders by
-    // their unchanged signatures, need not exist yet.
-    explodeRecordParameters(wasm, pass);
+    // their unchanged signatures, need not exist yet. Not for the
+    // verifier, which reads each body against its declaration.
+    if (sink == null) {
+      explodeRecordParameters(wasm, pass);
+    }
 
     // Generator split pass (ir/generators.zena): presplit-lowers every
     // generator body (which needs the string-literal registry above)
@@ -761,7 +774,13 @@ export final class ModuleGenerator {
     let bodies = new Array<IrBody>();
     let templateStats = if (this.zirStats) new TemplateStats() else null;
     let discovered = if (this.zirStats) new DiscoveryCounts(wasm) else null;
-    let families = if (this.templates) new TemplateFamilies(wasm, this.templateCheck) else null;
+    // A body made from a template has no `sources`, so the verifier's
+    // compile lowers every body directly.
+    let families = if (this.templates && sink == null) {
+      new TemplateFamilies(wasm, this.templateCheck)
+    } else {
+      null
+    };
     this.templateFamilies = families;
     for (let wasmFunc in wasm.functions) {
       let tLowerStart = if (templateStats != null) nowMs() else 0.0;
@@ -772,6 +791,8 @@ export final class ModuleGenerator {
       } else {
         lowerFunction(wasm, wasmFunc)
       };
+      // Lowering handed the sink its copy.
+      if (sink != null) { continue; }
       let tLowered = if (templateStats != null) nowMs() else 0.0;
       if (templateStats != null) {
         templateStats.compare(wasmFunc, body);
@@ -814,6 +835,7 @@ export final class ModuleGenerator {
       zirLowered += 1;
     }
     performance.end(tLower);
+    if (sink != null) { return; }
     if (templateStats != null) {
       for (let line in templateStats.report()) {
         console.log(line);

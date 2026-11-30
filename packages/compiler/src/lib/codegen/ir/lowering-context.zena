@@ -1846,6 +1846,7 @@ export final class LoweringContext {
       bound = if (packed >= 0) packed else this.b.emit(IrOp.ref_cast,
           bindingVt, value, this.b.internType(bindingVt));
     }
+    this.nameValue(bound, sym);
     if (this.isCelled(sym.id)) {
       this.env[sym.id] = this.cellAlloc(bindingVt, bound);
     } else {
@@ -1922,6 +1923,49 @@ export final class LoweringContext {
       this.b.varSet(varId,
           this.conformToSlot(value, this.b.body.varTypes[varId], 'try var type'));
     }
+  }
+
+  /**
+   * Records that `value` is the value of `variable`, when the body
+   * records its sources (`IrSources.names`).
+   */
+  nameValue(value: i32, variable: Symbol): void {
+    let {sources} = this.b.body;
+    if (sources != null) {
+      sources.name(value, variable);
+    }
+  }
+
+  /** `nameValue` for the variable `symId` names, when it is known. */
+  nameValueOf(value: i32, symId: SymbolId): void {
+    let {sources} = this.b.body;
+    if (sources == null) { return; }
+    if (let (true, variable) = this.symbols.get(symId)) {
+      sources.name(value, variable);
+    }
+  }
+
+  /**
+   * Allocates the mutable variable mirroring `symId` in a protected
+   * region (`tryVars`), holding `symId`'s value now.
+   */
+  newTryVar(symId: SymbolId): i32 {
+    let vt = this.bindingValType(symId);
+    let varId = this.b.newVar(vt);
+    this.b.varSet(varId, this.conformToSlot(this.env[symId], vt, 'try var type'));
+    this.tryVars[symId] = varId;
+    let {sources} = this.b.body;
+    if (sources != null) {
+      sources.variables[varId] = this.symbols[symId];
+    }
+    return varId;
+  }
+
+  /** Reads `symId`'s mirror variable back into the environment. */
+  reloadTryVar(symId: SymbolId): void {
+    let value = this.b.varGet(this.tryVars[symId]);
+    this.env[symId] = value;
+    this.nameValueOf(value, symId);
   }
 
   /**
@@ -2279,6 +2323,7 @@ export final class LoweringContext {
         continue;
       }
       this.env[symId] = params[p];
+      this.nameValueOf(params[p], symId);
       p += 1;
     }
   }

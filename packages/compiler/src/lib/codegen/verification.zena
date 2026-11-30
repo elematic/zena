@@ -1,0 +1,33 @@
+/**
+ * Lowering for the verifier: the program's functions as ZIR, straight
+ * from lowering, with where each instruction and value came from in the
+ * source (`IrSources`). Nothing is emitted.
+ */
+import { ByteBuffer } from 'zena:core';
+import { Program } from '../program.zena';
+import { TypeInterner } from '../types.zena';
+import { BinaryEmitter } from './binary-emitter.zena';
+import { ModuleGenerator } from './module-generator.zena';
+import { LoweredBodySink } from './ir/ir.zena';
+
+/**
+ * Runs reachability over `program` for `target` and lowers what it
+ * reaches, handing `sink` each body lowered from a function's source.
+ * Every body is lowered directly: templates and argument explosion are
+ * off, and a `gen` or `async` function's body arrives before the split
+ * rewrites it. Bodies the compiler synthesizes with no source (a case
+ * class's `==`, a trampoline) are not handed over.
+ *
+ * `debug` clauses are checked in these bodies, as in a test build;
+ * `static` clauses are not lowered yet.
+ */
+export function lowerForVerification(program: Program, target: String,
+    interner: TypeInterner | null, sink: LoweredBodySink): void {
+  // Nothing is emitted, so the emitter's buffer stays empty.
+  let emitter = new BinaryEmitter(new ByteBuffer(), false);
+  let generator = new ModuleGenerator(program, emitter, target);
+  generator.debugContracts = true;
+  generator.interner = interner;
+  generator.loweredBodySink = sink;
+  generator.compile();
+}

@@ -5,6 +5,7 @@ import { IrBody, IrBlock, IrOp, IrRef, isIrTerminator } from './ir.zena';
 import { simdInstruction } from '../../simd.zena';
 import { TemplateRecorder } from './template.zena';
 import { growable } from 'zena:core';
+import { Node } from '../../ast.zena';
 
 /**
  * Compares ref targets by OBJECT IDENTITY, not type-section index:
@@ -58,6 +59,11 @@ export final class IrBuilder {
   var #redirectedReturnTypes: GrowableArray<ValType> | null = null;
   /** The block redirected returns go to, or -1 until one is emitted. */
   var #redirectedReturnBlock: i32 = -1;
+  /**
+   * The statement or expression being lowered, which every instruction
+   * made is recorded against when the body has `sources`.
+   */
+  var sourceNode: Node | null = null;
 
   /** Total blocks created so far. */
   numBlocks(): i32 {
@@ -517,7 +523,12 @@ export final class IrBuilder {
     body.a.push(a);
     body.b.push(b);
     body.instBlock.push(block);
-    return body.opcode.length - 1;
+    let inst = body.opcode.length - 1;
+    let {sources} = body;
+    if (sources != null) {
+      sources.noteInstruction(inst, this.sourceNode);
+    }
+    return inst;
   }
 
   #emitInCurrent(op: IrOp, typeId: i32, a: i32, b: i32): i32 {

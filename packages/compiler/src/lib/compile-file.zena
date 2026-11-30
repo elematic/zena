@@ -32,7 +32,9 @@ import {
 } from './targets.zena';
 import { compileComponentRuntimeModule } from './codegen/component-runtime.zena';
 import { reportCensus } from './census.zena';
-import { markTypes, setCensusEnabled } from './types.zena';
+import { markTypes, setCensusEnabled, TypeInterner } from './types.zena';
+import { LoweredBodySink } from './codegen/ir/ir.zena';
+import { lowerForVerification } from './codegen/verification.zena';
 import { makeImportEncoder } from './codegen/wit-imports.zena';
 import {
   isWitModulePath, synthesizeWitModule, synthesizeExportWrapper,
@@ -675,6 +677,9 @@ export async function openCompileSession(options: CompileFileOptions): Future<Co
       options, host, {stdlibRoot, packages, warnUnnecessaryCasts}, witSource, witDoc);
 }
 
+/** A program that checked, with the interner its types were made through. */
+type CheckedProgram = {program: Program, interner: TypeInterner};
+
 /**
  * Compiles entry points one after another on one compiler, so what they
  * share, the standard library and the packages they import, is loaded,
@@ -685,6 +690,8 @@ export async function openCompileSession(options: CompileFileOptions): Future<Co
  *
  * Every option but `entry` and `outPath` belongs to the session, and
  * `compile` takes those two. `compileFile` is a session of one compile.
+ * `lowerForVerification` checks an entry the same way and hands its
+ * lowered bodies to the verifier instead of emitting them.
  */
 export final class CompileSession {
   #options: CompileFileOptions;
@@ -739,32 +746,10 @@ export final class CompileSession {
   }
 
   /**
-   * Compiles `entry`, a source file relative to the working directory,
-   * and writes its module to `outPath`. Returns 0, or 1 after printing the
-   * diagnostics.
+   * The session's compiler, ready for a compile of `entry`: a fresh one
+   * once the current one has compiled its share of entry points.
    */
-  async compile(entry: String, outPath: String): Future<i32> {
-    let options = this.#options;
-    let {
-      stdlibRoot = "/stdlib",
-      testMode = false,
-      time = false,
-      debugNames = false,
-      compactImports = false,
-      warnUnnecessaryCasts = false,
-      progress = false,
-      witPath = "",
-      worldName = "",
-    } = options;
-    let target = options.target ?? defaultTarget;
-    let runtimeMemoryPath = options.runtimeMemoryPath ?? "";
-    let optLevel = options.optLevel ?? defaultOptLevel;
-    let importedStringConstants =
-        options.importedStringConstants ?? defaultImportedStringConstants;
-    let filename = entry;
-    let witSource = this.#witSource;
-    let witDoc = this.#witDoc;
-
+  #begin(entry: String): Compiler {
     if (this.#compiles == entriesPerCompiler) {
       // Nothing to release selectively: the instantiations a compile
       // adds are interned on the standard library's own types, so the
@@ -776,15 +761,29 @@ export final class CompileSession {
     this.#compiles += 1;
     this.#sources = new GrowableArray<String>();
     let compiler = this.#compiler;
-    let host = this.#host;
-    host.entryPath = filename;
+    this.#host.entryPath = entry;
+    let {testMode = false} = this.#options;
     if (testMode) {
       // Test mode gives the entry a `main`, so its source as an entry
       // differs from its source as another file's import. Dropping it from
       // the compiler's cache before and after keeps either version from
       // serving a compile it does not belong to.
-      compiler.delete(filename);
+      compiler.delete(entry);
     }
+    return compiler;
+  }
+
+  /**
+   * `entry`'s program, checked with `compiler`, after printing its
+   * diagnostics; null when it has errors.
+   */
+  async #check(compiler: Compiler, entry: String): Future<CheckedProgram | null> {
+    let options = this.#options;
+    let {warnUnnecessaryCasts = false, progress = false, worldName = ""} = options;
+    let target = options.target ?? defaultTarget;
+    let filename = entry;
+    let host = this.#host;
+    let witSource = this.#witSource;
 
     // Against a declared world the entry wrapper also implements the
     // world's async exports, which takes the WIT the compiler itself does
@@ -808,61 +807,155 @@ export final class CompileSession {
     if (progress) {
       console.log(`Compiling ${filename}...`);
     }
+    let compResult = await compiler.compile(compileOptions);
+    let sources = new GrowableArray<String>();
+    for (let file in compResult.files) {
+      if (!isWitModulePath(file.path)) {
+        sources.push(host.fileOf(file.path));
+      }
+    }
+    this.#sources = sources;
+
+    let checkResults = checkCompilation(compResult, this.#previous);
+    this.#previous = checkResults;
+    let {diagnostics} = checkResults;
+    var hasError = false;
+    for (let diag in diagnostics) {
+      if (diag.severity == DiagnosticSeverity.Error) {
+        if (diag.location != null) {
+          let loc = diag.location as SourceSpan;
+          reportDiagnosticLine("Error", loc.file, loc.line, loc.column, diag.message);
+        } else {
+          console.error("Error: " + diag.message);
+        }
+        hasError = true;
+      } else if (diag.severity == DiagnosticSeverity.Warning &&
+          (warnUnnecessaryCasts || printsByDefault(diag.code))) {
+        if (diag.location != null) {
+          let loc = diag.location as SourceSpan;
+          reportDiagnosticLine("Warning", loc.file, loc.line, loc.column, diag.message);
+        } else {
+          console.error("Warning: " + diag.message);
+        }
+      }
+    }
+
+    if (hasError) {
+      return null;
+    }
+
+    checkResults.results[filename].model;
+    let entryAst = compResult.entry.ast;
+    let units = new Array<CompilationUnit>();
+    var entryUnit: CompilationUnit | null = null;
+    for (let file in compResult.files) {
+      let res = checkResults.results[file.path];
+      if (res != null) {
+        let unit = {ast: file.ast, model: res.model};
+        units.push(unit);
+        if (file.ast.path == entryAst.path) {
+          entryUnit = unit;
+        }
+      }
+    }
+    markTypes("check");
+    return {
+      program: new Program(units, entryUnit),
+      interner: checkResults.sharedState.interner,
+    };
+  }
+
+  /**
+   * Whether `e`, thrown by a compile, is a fault in its input, which is
+   * reported here. A fault in the compiler itself is reported with its
+   * stack and left for the caller to throw again.
+   */
+  #reportsInputFault(e: Error): boolean {
+    // A syntax error is a fault in the input, and the parser has already
+    // formatted it with its file, line, column and an underline. Report
+    // it the way a type error is reported and fail: the banner and the
+    // wasm backtrace below are for a fault in the compiler itself, and
+    // printing them here says the wrong thing about whose bug it is.
+    if (e is SyntaxError) {
+      console.error(e.message);
+      return true;
+    }
+    // The same for a fault in the declared world's WIT, which the
+    // encoder and the wrapper synthesizer reach only here.
+    if (reportWitFailure(this.#witDoc, e)) {
+      return true;
+    }
+    console.log("Exception caught in CLI compiler!");
+    console.log("Error message: " + e.message);
+    let stack = e.getStackTrace();
+    if (stack != null) {
+      console.log("Stack Trace: \n" + stack);
+    }
+    return false;
+  }
+
+  /**
+   * Checks `entry`, a source file relative to the working directory, and
+   * hands `sink` its functions' bodies as lowering makes them, for the
+   * verifier (`lowerForVerification`, codegen/verification.zena).
+   * Nothing is written. Returns 0, or 1 after printing the diagnostics.
+   */
+  async lowerForVerification(entry: String, sink: LoweredBodySink): Future<i32> {
+    let {testMode = false} = this.#options;
+    let target = this.#options.target ?? defaultTarget;
+    let compiler = this.#begin(entry);
     try {
-      let compResult = await compiler.compile(compileOptions);
-      let sources = new GrowableArray<String>();
-      for (let file in compResult.files) {
-        if (!isWitModulePath(file.path)) {
-          sources.push(host.fileOf(file.path));
-        }
-      }
-      this.#sources = sources;
-
-      let checkResults = checkCompilation(compResult, this.#previous);
-      this.#previous = checkResults;
-      let {diagnostics} = checkResults;
-      var hasError = false;
-      for (let diag in diagnostics) {
-        if (diag.severity == DiagnosticSeverity.Error) {
-          if (diag.location != null) {
-            let loc = diag.location as SourceSpan;
-            reportDiagnosticLine("Error", loc.file, loc.line, loc.column, diag.message);
-          } else {
-            console.error("Error: " + diag.message);
-          }
-          hasError = true;
-        } else if (diag.severity == DiagnosticSeverity.Warning &&
-            (warnUnnecessaryCasts || printsByDefault(diag.code))) {
-          if (diag.location != null) {
-            let loc = diag.location as SourceSpan;
-            reportDiagnosticLine("Warning", loc.file, loc.line, loc.column, diag.message);
-          } else {
-            console.error("Warning: " + diag.message);
-          }
-        }
-      }
-
-      if (hasError) {
+      let checked = await this.#check(compiler, entry);
+      if (checked == null) {
         return 1;
       }
-
-      checkResults.results[filename].model;
-      let entryAst = compResult.entry.ast;
-      let units = new Array<CompilationUnit>();
-      var entryUnit: CompilationUnit | null = null;
-      for (let file in compResult.files) {
-        let res = checkResults.results[file.path];
-        if (res != null) {
-          let unit = {ast: file.ast, model: res.model};
-          units.push(unit);
-          if (file.ast.path == entryAst.path) {
-            entryUnit = unit;
-          }
-        }
+      lowerForVerification(checked.program, target, checked.interner, sink);
+    } catch (e) {
+      if (this.#reportsInputFault(e)) {
+        return 1;
       }
-      markTypes("check");
+      throw e;
+    } finally {
+      if (testMode) {
+        compiler.delete(entry);
+      }
+    }
+    return 0;
+  }
+
+  /**
+   * Compiles `entry`, a source file relative to the working directory,
+   * and writes its module to `outPath`. Returns 0, or 1 after printing the
+   * diagnostics.
+   */
+  async compile(entry: String, outPath: String): Future<i32> {
+    let options = this.#options;
+    let {
+      stdlibRoot = "/stdlib",
+      testMode = false,
+      time = false,
+      debugNames = false,
+      compactImports = false,
+      progress = false,
+      witPath = "",
+      worldName = "",
+    } = options;
+    let target = options.target ?? defaultTarget;
+    let runtimeMemoryPath = options.runtimeMemoryPath ?? "";
+    let optLevel = options.optLevel ?? defaultOptLevel;
+    let importedStringConstants =
+        options.importedStringConstants ?? defaultImportedStringConstants;
+    let filename = entry;
+    let witSource = this.#witSource;
+    let compiler = this.#begin(filename);
+    let host = this.#host;
+    try {
+      let checked = await this.#check(compiler, filename);
+      if (checked == null) {
+        return 1;
+      }
+      let {program, interner} = checked;
       let tCodegen = performance.start("codegen");
-      let program = new Program(units, entryUnit);
 
       // Every compile goes AST -> ZIR -> wasm; a lowering bail is a
       // fatal error. ZENA_ZIR_STATS=1 prints the lowered count.
@@ -896,7 +989,7 @@ export final class CompileSession {
         watOnly.compactImports = compactImports;
         watOnly.templates = templates;
         watOnly.templateCheck = templateCheck;
-        watOnly.interner = checkResults.sharedState.interner;
+        watOnly.interner = interner;
         await writeFile(outPath, watOnly.generate(program));
         performance.end(tCodegen);
         if (progress) {
@@ -915,7 +1008,7 @@ export final class CompileSession {
       generator.propagate = getEnv("ZENA_PROPAGATE") != "0";
       // Codegen builds its unions through the checker's interner, so a
       // union means one object across the whole compile.
-      generator.interner = checkResults.sharedState.interner;
+      generator.interner = interner;
       if (targetEmitsComponent(target)) {
         // The component's second core module, owning linear memory and
         // the allocator. Compiled up front — whether the program needs it
@@ -982,27 +1075,8 @@ export final class CompileSession {
         }
       }
     } catch (e) {
-      // A syntax error is a fault in the input, and the parser has already
-      // formatted it with its file, line, column and an underline. Report
-      // it the way a type error is reported and fail: the banner and the
-      // wasm backtrace below are for a fault in the compiler itself, and
-      // printing them here says the wrong thing about whose bug it is.
-      if (e is SyntaxError) {
-        console.error(e.message);
+      if (this.#reportsInputFault(e)) {
         return 1;
-      }
-      // The same for a fault in the declared world's WIT, which the
-      // encoder and the wrapper synthesizer reach only here.
-      if (e is Error && reportWitFailure(witDoc, e)) {
-        return 1;
-      }
-      console.log("Exception caught in CLI compiler!");
-      if (e is Error) {
-        console.log("Error message: " + e.message);
-        let stack = e.getStackTrace();
-        if (stack != null) {
-          console.log("Stack Trace: \n" + stack);
-        }
       }
       throw e;
     } finally {
