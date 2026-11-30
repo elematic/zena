@@ -1,0 +1,145 @@
+/**
+ * The value of a term when its variables have values.
+ *
+ * This is the meaning of every kind of term, written the short way, on
+ * `i64`s. The bit-blaster is tested against it, and the solver uses it to
+ * confirm that an assignment it found satisfies the formula.
+ *
+ * ```zena
+ * let evaluation = new Evaluation(terms);
+ * evaluation.set(x, 7);
+ * evaluation.value(terms.add(x, one)); // 8
+ * ```
+ */
+
+import {maskOf} from './sort.zena';
+import {Term, TermKind, Terms} from './term.zena';
+
+/** The values of a `Terms`' terms under one assignment of its variables. */
+export final class Evaluation {
+  #terms: Terms;
+  /** By term number, for the terms below `#computed`. */
+  var #values = new FixedArray<i64>(64, 0);
+  var #computed = 0;
+  /** By variable number. A variable past the end has the value 0. */
+  #variableValues = new GrowableArray<i64>();
+
+  new(terms: Terms) : #terms = terms;
+
+  /**
+   * Gives a variable a value: its low bits for a bit-vector, and its
+   * lowest bit for a boolean. A variable that is never given one is 0, or
+   * false.
+   */
+  set(variable: Term, value: i64): void
+    requires (this.#terms.kind(variable) == TermKind.Variable)
+  {
+    let terms = this.#terms;
+    let number = terms.variableNumber(variable);
+    while (this.#variableValues.length <= number) {
+      this.#variableValues.push(0);
+    }
+    this.#variableValues[number] = value & maskOf(terms.sort(variable).bitCount);
+    if (variable.index < this.#computed) {
+      this.#computed = variable.index;
+    }
+  }
+
+  setBoolean(variable: Term, value: boolean): void
+    requires (this.#terms.sort(variable).isBoolean)
+  {
+    this.set(variable, if (value) 1 else 0);
+  }
+
+  /**
+   * A term's value: 0 or 1 for a boolean, and for a bit-vector its bits,
+   * with the bits above its width zero.
+   */
+  value(term: Term): i64 requires (term.index < this.#terms.count) {
+    if (term.index >= this.#computed) {
+      this.#compute(term.index);
+    }
+    return this.#values[term.index];
+  }
+
+  isTrue(term: Term): boolean requires (this.#terms.sort(term).isBoolean) {
+    return this.value(term) != 0;
+  }
+
+  /**
+   * Computes every term up to `last`. A term's arguments have smaller
+   * numbers than it does, so one pass in order is enough.
+   */
+  #compute(last: i32): void {
+    if (this.#values.length <= last) {
+      var capacity = this.#values.length * 2;
+      while (capacity <= last) {
+        capacity *= 2;
+      }
+      let grown = new FixedArray<i64>(capacity, 0);
+      for (var index = 0; index < this.#computed; index += 1) {
+        grown[index] = this.#values[index];
+      }
+      this.#values = grown;
+    }
+    let values = this.#values;
+    for (var index = this.#computed; index <= last; index += 1) {
+      values[index] = this.#valueOf(index as Term);
+    }
+    this.#computed = last + 1;
+  }
+
+  #valueOf(term: Term): i64 {
+    let terms = this.#terms;
+    let values = this.#values;
+    let kind = terms.kind(term);
+    if (kind == TermKind.Constant) {
+      return terms.constantValue(term);
+    }
+    if (kind == TermKind.Variable) {
+      let number = terms.variableNumber(term);
+      return if (number < this.#variableValues.length) this.#variableValues[number] else 0;
+    }
+    let count = terms.argumentCount(term);
+    let first = terms.first(term);
+    let a = values[first.index];
+    let b: i64 = if (count >= 2) values[terms.second(term).index] else 0;
+    let c: i64 = if (count == 3) values[terms.third(term).index] else 0;
+    let bits = terms.sort(term).bitCount;
+    return match (kind) {
+      case TermKind.Not: a ^ 1
+      case TermKind.And: a & b
+      case TermKind.Or: a | b
+      case TermKind.Xor: a ^ b
+      case TermKind.Equal: truth(a == b)
+      case TermKind.IfThenElse: if (a != 0) b else c
+      case TermKind.BitNot: a ^ maskOf(bits)
+      case TermKind.BitAnd: a & b
+      case TermKind.BitOr: a | b
+      case TermKind.BitXor: a ^ b
+      case TermKind.Negate: (0 - a) & maskOf(bits)
+      case TermKind.Add: (a + b) & maskOf(bits)
+      case TermKind.Subtract: (a - b) & maskOf(bits)
+      case TermKind.Concat: (a << (terms.width(terms.second(term)) as i64)) | b
+      case TermKind.Extract: (a >>> (terms.extractLow(term) as i64)) & maskOf(bits)
+      case TermKind.ZeroExtend: a
+      case TermKind.SignExtend: signed(a, terms.width(first)) & maskOf(bits)
+      case TermKind.UnsignedLess: truth((a as u64) < (b as u64))
+      case TermKind.UnsignedLessOrEqual: truth((a as u64) <= (b as u64))
+      case TermKind.SignedLess: truth(signed(a, terms.width(first)) < signed(b, terms.width(first)))
+      case TermKind.SignedLessOrEqual:
+        truth(signed(a, terms.width(first)) <= signed(b, terms.width(first)))
+      case _: 0
+    };
+  }
+}
+
+function truth(holds: boolean): i64 {
+  return if (holds) 1 else 0;
+}
+
+/** A value of `width` bits read as two's complement. */
+export function signed(value: i64, width: i32): i64 {
+  let shift = (64 - width) as i64;
+  return (value << shift) >> shift;
+}

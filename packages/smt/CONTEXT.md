@@ -1,0 +1,82 @@
+# SMT Solver (For AI Agents)
+
+`packages/smt` is the package `zena-lang:smt`: a solver for formulas over
+booleans and bit-vectors, built on the SAT solver of `packages/sat`. It
+is the solver of the static verifier planned for Zena
+(`docs/design/verifier.md`), which will turn a function's obligations
+into terms and ask whether each can fail. The package does not depend on
+the compiler.
+
+## Layout
+
+- `src/sort.zena`: `Sort`, an extension class over `i32`: 0 for a
+  boolean, the width for a bit-vector.
+- `src/term.zena`: `Term` (a term's number), `TermKind`, and `Terms`,
+  which holds the terms of one problem in parallel arrays and shares
+  equal terms through a hash table.
+- `src/evaluate.zena`: `Evaluation`, the value of every term under an
+  assignment of the variables. This is the reference meaning of each
+  `TermKind`.
+- `src/bit-blaster.zena`: `BitBlaster`, which gives terms literals of a
+  SAT solver and adds the clauses that define them.
+- `src/solver.zena`: `SmtSolver`, the interface most callers want, and
+  the checks of its answers.
+- `src/main.zena`: the main library, which re-exports the others.
+- `test/random-terms.zena`: random terms from a fixed seed, shared by
+  tests.
+
+## Rules that keep it correct
+
+- **A term's arguments are built before it**, so they have smaller
+  numbers. `Evaluation` computes values in one pass in number order, and
+  relies on this.
+- **`Evaluation` is the meaning.** A new `TermKind` gets its case in
+  `Evaluation.#valueOf` first, written as plainly as possible on `i64`s.
+  The bit-blaster's circuit is then tested against it by
+  `test/random_test.zena`, whose generator needs a case for the new kind
+  too.
+- **`Evaluation` shares no code with `BitBlaster`.** A checked
+  `SmtSolver` uses one to confirm the other, which is worth nothing if a
+  helper is common to both.
+- **Every clause goes through `BitBlaster.#unit`, `#binary` or
+  `#ternary`.** They give the clause to the SAT solver and to the proof
+  checker. A clause added to the solver alone would make the checker
+  reject correct proofs, or, worse, would not be covered by it.
+- **A gate's clauses define it in both directions.** A gate's literal is
+  used negated as freely as plain, so the clauses have to force the
+  output from the inputs and the inputs' relation from the output.
+
+## The bit-blaster
+
+- Literals are kept as `i32`s (`Literal`'s representation: twice the
+  variable, plus one when negated), so `literal ^ 1` negates.
+- `#truth` is a literal fixed true by a unit clause. A constant bit is
+  `#truth` or its negation, and the three gates (`#and`, `#xor`,
+  `#choice`) simplify when an input is a constant, so constant terms
+  cost no gates.
+- Gates are shared through a hash table keyed by the gate and its
+  inputs. `#xor` strips negations from its inputs first, and `#choice`
+  makes its condition positive, so that forms that differ only in
+  negation share one gate.
+- `#blast` keeps the terms waiting for their arguments on a list of its
+  own. A formula can be deeper than the call stack allows.
+
+## Widths
+
+A bit-vector is at most 64 bits, because a value is an `i64` in
+`Terms`, `Evaluation` and `SmtSolver.value`. Wider values would need
+constants and values as arrays of words.
+
+## Testing
+
+- `test/solver_test.zena`: identities that have to be valid, claims that
+  have to have a counterexample, and the solver's interface.
+- `test/random_test.zena`: random terms with the variables held at
+  random values, where the solver has to agree with `Evaluation`.
+- To see that the tests can fail, break a circuit in
+  `src/bit-blaster.zena` (say, the signed case of `#less`) and run them.
+  The solver's own check reports it first.
+
+`==` on `Term` and on `Sort` is an `operator ==` on each, because `==`
+on an extension class over a number does not compile without one
+(#252).

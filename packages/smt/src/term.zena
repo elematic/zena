@@ -1,0 +1,470 @@
+/**
+ * Terms: formulas over booleans and bit-vectors, as shared nodes.
+ *
+ * A `Terms` holds every term of one problem. Building the same term twice
+ * gives the same `Term`, so two terms are the same formula exactly when
+ * they are equal as values:
+ *
+ * ```zena
+ * let terms = new Terms();
+ * let x = terms.variable('x', Sort.bitVector(32));
+ * let one = terms.bitVectorConstant(1, 32);
+ * terms.add(x, one) == terms.add(one, x); // true
+ * ```
+ */
+
+import {MAX_WIDTH, Sort, maskOf} from './sort.zena';
+
+/**
+ * A term of a `Terms`: its number there, counted from 0 in the order the
+ * terms were built. A term's arguments are always built before it, so
+ * they have smaller numbers.
+ */
+export extension class Term on i32 {
+  index: i32 {
+    get {
+      return this as i32;
+    }
+  }
+
+  // Declared because `==` on an extension class over a number does not
+  // compile without it (#252).
+  operator ==(other: Term): boolean {
+    return (this as i32) == (other as i32);
+  }
+}
+
+/** What a term is. The comments give the SMT-LIB name where there is one. */
+export enum TermKind {
+  /** `true`, `false`, or a bit-vector value. */
+  Constant,
+  /** An unknown of its sort. */
+  Variable,
+  /** `not` */
+  Not,
+  /** `and` */
+  And,
+  /** `or` */
+  Or,
+  /** `xor` */
+  Xor,
+  /** `=`, on two terms of one sort. */
+  Equal,
+  /** `ite`: the second argument when the first is true, or else the third. */
+  IfThenElse,
+  /** `bvnot` */
+  BitNot,
+  /** `bvand` */
+  BitAnd,
+  /** `bvor` */
+  BitOr,
+  /** `bvxor` */
+  BitXor,
+  /** `bvneg` */
+  Negate,
+  /** `bvadd` */
+  Add,
+  /** `bvsub` */
+  Subtract,
+  /** `concat`: the first argument is the high bits. */
+  Concat,
+  /** `extract` */
+  Extract,
+  /** `zero_extend` */
+  ZeroExtend,
+  /** `sign_extend` */
+  SignExtend,
+  /** `bvult` */
+  UnsignedLess,
+  /** `bvule` */
+  UnsignedLessOrEqual,
+  /** `bvslt` */
+  SignedLess,
+  /** `bvsle` */
+  SignedLessOrEqual,
+}
+
+let NONE = -1;
+
+/** The terms of one problem. */
+export final class Terms {
+  #kinds = new GrowableArray<TermKind>();
+  #sorts = new GrowableArray<Sort>();
+  // A term's arguments, or NONE. For `Extract` the second and third hold
+  // the high and low bit numbers, and for `Variable` the first holds the
+  // variable's number.
+  #first = new GrowableArray<i32>();
+  #second = new GrowableArray<i32>();
+  #third = new GrowableArray<i32>();
+  /** A constant's value. 0 for every other term. */
+  #values = new GrowableArray<i64>();
+  /** The variables' terms and names, by variable number. */
+  #variables = new GrowableArray<Term>();
+  #names = new GrowableArray<String>();
+
+  // Open addressing over term numbers, -1 for an empty slot. The length
+  // is a power of two and at least twice the number of terms in it.
+  var #table = new FixedArray<i32>(1024, -1);
+  var #tableCount = 0;
+
+  /** How many terms have been built. */
+  count: i32 {
+    get {
+      return this.#kinds.length;
+    }
+  }
+
+  /** How many variables have been made. */
+  variableCount: i32 {
+    get {
+      return this.#variables.length;
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Reading a term
+  // ---------------------------------------------------------------------
+
+  kind(term: Term): TermKind {
+    return this.#kinds[term as i32];
+  }
+
+  sort(term: Term): Sort {
+    return this.#sorts[term as i32];
+  }
+
+  /** The width of a bit-vector term. */
+  width(term: Term): i32 requires (this.sort(term).isBitVector) {
+    return this.#sorts[term as i32] as i32;
+  }
+
+  first(term: Term): Term {
+    return this.#first[term as i32] as Term;
+  }
+
+  second(term: Term): Term {
+    return this.#second[term as i32] as Term;
+  }
+
+  third(term: Term): Term {
+    return this.#third[term as i32] as Term;
+  }
+
+  /** How many arguments that are terms `term` has. */
+  argumentCount(term: Term): i32 {
+    return match (this.#kinds[term as i32]) {
+      case TermKind.Constant: 0
+      case TermKind.Variable: 0
+      case TermKind.Not: 1
+      case TermKind.BitNot: 1
+      case TermKind.Negate: 1
+      case TermKind.Extract: 1
+      case TermKind.ZeroExtend: 1
+      case TermKind.SignExtend: 1
+      case TermKind.IfThenElse: 3
+      case _: 2
+    };
+  }
+
+  /**
+   * A constant's value: 0 or 1 for a boolean, and for a bit-vector its
+   * bits, with the bits above its width zero.
+   */
+  constantValue(term: Term): i64 requires (this.kind(term) == TermKind.Constant) {
+    return this.#values[term as i32];
+  }
+
+  isConstant(term: Term): boolean {
+    return this.#kinds[term as i32] == TermKind.Constant;
+  }
+
+  /** The highest bit an `Extract` takes. */
+  extractHigh(term: Term): i32 requires (this.kind(term) == TermKind.Extract) {
+    return this.#second[term as i32];
+  }
+
+  /** The lowest bit an `Extract` takes. */
+  extractLow(term: Term): i32 requires (this.kind(term) == TermKind.Extract) {
+    return this.#third[term as i32];
+  }
+
+  /** A variable's number among the variables, counted from 0. */
+  variableNumber(term: Term): i32 requires (this.kind(term) == TermKind.Variable) {
+    return this.#first[term as i32];
+  }
+
+  variableName(term: Term): String requires (this.kind(term) == TermKind.Variable) {
+    return this.#names[this.#first[term as i32]];
+  }
+
+  /** The variable with a number. */
+  variableAt(number: i32): Term requires (number >= 0 && number < this.variableCount) {
+    return this.#variables[number];
+  }
+
+  // ---------------------------------------------------------------------
+  // Constants and variables
+  // ---------------------------------------------------------------------
+
+  booleanConstant(value: boolean): Term {
+    return this.#intern(TermKind.Constant, Sort.boolean(), NONE, NONE, NONE, if (value) 1 else 0);
+  }
+
+  /** The bit-vector of `width` bits whose bits are the low bits of `value`. */
+  bitVectorConstant(value: i64, width: i32): Term requires (width >= 1 && width <= MAX_WIDTH) {
+    return this.#intern(
+      TermKind.Constant, Sort.bitVector(width), NONE, NONE, NONE, value & maskOf(width)
+    );
+  }
+
+  /**
+   * A new unknown. Two variables are different terms even when they have
+   * one name; the name is for reports.
+   */
+  variable(name: String, sort: Sort): Term {
+    let term = this.#append(TermKind.Variable, sort, this.#variables.length, NONE, NONE, 0);
+    this.#variables.push(term);
+    this.#names.push(name);
+    return term;
+  }
+
+  // ---------------------------------------------------------------------
+  // Booleans
+  // ---------------------------------------------------------------------
+
+  not(a: Term): Term requires (this.sort(a).isBoolean) {
+    return this.#intern(TermKind.Not, Sort.boolean(), a as i32, NONE, NONE, 0);
+  }
+
+  and(a: Term, b: Term): Term requires (this.sort(a).isBoolean && this.sort(b).isBoolean) {
+    return this.#commutative(TermKind.And, Sort.boolean(), a, b);
+  }
+
+  or(a: Term, b: Term): Term requires (this.sort(a).isBoolean && this.sort(b).isBoolean) {
+    return this.#commutative(TermKind.Or, Sort.boolean(), a, b);
+  }
+
+  xor(a: Term, b: Term): Term requires (this.sort(a).isBoolean && this.sort(b).isBoolean) {
+    return this.#commutative(TermKind.Xor, Sort.boolean(), a, b);
+  }
+
+  /** `a` is false or `b` is true. */
+  implies(a: Term, b: Term): Term requires (this.sort(a).isBoolean && this.sort(b).isBoolean) {
+    return this.or(this.not(a), b);
+  }
+
+  /** Whether two terms of one sort have the same value. */
+  equal(a: Term, b: Term): Term requires (this.sort(a) == this.sort(b)) {
+    return this.#commutative(TermKind.Equal, Sort.boolean(), a, b);
+  }
+
+  distinct(a: Term, b: Term): Term requires (this.sort(a) == this.sort(b)) {
+    return this.not(this.equal(a, b));
+  }
+
+  /** `then` when `condition` is true, or else `otherwise`. */
+  ifThenElse(condition: Term, then: Term, otherwise: Term): Term
+    requires (this.sort(condition).isBoolean)
+    requires (this.sort(then) == this.sort(otherwise))
+  {
+    return this.#intern(
+      TermKind.IfThenElse, this.sort(then), condition as i32, then as i32, otherwise as i32, 0
+    );
+  }
+
+  // ---------------------------------------------------------------------
+  // Bit-vectors
+  // ---------------------------------------------------------------------
+
+  bitNot(a: Term): Term requires (this.sort(a).isBitVector) {
+    return this.#intern(TermKind.BitNot, this.sort(a), a as i32, NONE, NONE, 0);
+  }
+
+  bitAnd(a: Term, b: Term): Term requires (this.#sameWidth(a, b)) {
+    return this.#commutative(TermKind.BitAnd, this.sort(a), a, b);
+  }
+
+  bitOr(a: Term, b: Term): Term requires (this.#sameWidth(a, b)) {
+    return this.#commutative(TermKind.BitOr, this.sort(a), a, b);
+  }
+
+  bitXor(a: Term, b: Term): Term requires (this.#sameWidth(a, b)) {
+    return this.#commutative(TermKind.BitXor, this.sort(a), a, b);
+  }
+
+  /** Zero minus `a`, wrapping. */
+  negate(a: Term): Term requires (this.sort(a).isBitVector) {
+    return this.#intern(TermKind.Negate, this.sort(a), a as i32, NONE, NONE, 0);
+  }
+
+  /** The sum, wrapping. */
+  add(a: Term, b: Term): Term requires (this.#sameWidth(a, b)) {
+    return this.#commutative(TermKind.Add, this.sort(a), a, b);
+  }
+
+  /** `a` minus `b`, wrapping. */
+  subtract(a: Term, b: Term): Term requires (this.#sameWidth(a, b)) {
+    return this.#intern(TermKind.Subtract, this.sort(a), a as i32, b as i32, NONE, 0);
+  }
+
+  /** The bits of `high` followed by the bits of `low`. */
+  concat(high: Term, low: Term): Term
+    requires (this.sort(high).isBitVector && this.sort(low).isBitVector)
+    requires (this.width(high) + this.width(low) <= MAX_WIDTH)
+  {
+    let sort = Sort.bitVector(this.width(high) + this.width(low));
+    return this.#intern(TermKind.Concat, sort, high as i32, low as i32, NONE, 0);
+  }
+
+  /** Bits `low` to `high` of `a`, counted from 0 at the lowest bit. */
+  extract(a: Term, high: i32, low: i32): Term
+    requires (this.sort(a).isBitVector)
+    requires (0 <= low && low <= high && high < this.width(a))
+  {
+    return this.#intern(TermKind.Extract, Sort.bitVector(high - low + 1), a as i32, high, low, 0);
+  }
+
+  /** `a` widened to `width` bits with zeros. */
+  zeroExtend(a: Term, width: i32): Term
+    requires (this.sort(a).isBitVector)
+    requires (width >= this.width(a) && width <= MAX_WIDTH)
+  {
+    if (width == this.width(a)) {
+      return a;
+    }
+    return this.#intern(TermKind.ZeroExtend, Sort.bitVector(width), a as i32, NONE, NONE, 0);
+  }
+
+  /** `a` widened to `width` bits with copies of its highest bit. */
+  signExtend(a: Term, width: i32): Term
+    requires (this.sort(a).isBitVector)
+    requires (width >= this.width(a) && width <= MAX_WIDTH)
+  {
+    if (width == this.width(a)) {
+      return a;
+    }
+    return this.#intern(TermKind.SignExtend, Sort.bitVector(width), a as i32, NONE, NONE, 0);
+  }
+
+  unsignedLess(a: Term, b: Term): Term requires (this.#sameWidth(a, b)) {
+    return this.#intern(TermKind.UnsignedLess, Sort.boolean(), a as i32, b as i32, NONE, 0);
+  }
+
+  unsignedLessOrEqual(a: Term, b: Term): Term requires (this.#sameWidth(a, b)) {
+    return this.#intern(TermKind.UnsignedLessOrEqual, Sort.boolean(), a as i32, b as i32, NONE, 0);
+  }
+
+  unsignedGreater(a: Term, b: Term): Term requires (this.#sameWidth(a, b)) {
+    return this.unsignedLess(b, a);
+  }
+
+  unsignedGreaterOrEqual(a: Term, b: Term): Term requires (this.#sameWidth(a, b)) {
+    return this.unsignedLessOrEqual(b, a);
+  }
+
+  /** `a` below `b`, reading both as two's complement. */
+  signedLess(a: Term, b: Term): Term requires (this.#sameWidth(a, b)) {
+    return this.#intern(TermKind.SignedLess, Sort.boolean(), a as i32, b as i32, NONE, 0);
+  }
+
+  signedLessOrEqual(a: Term, b: Term): Term requires (this.#sameWidth(a, b)) {
+    return this.#intern(TermKind.SignedLessOrEqual, Sort.boolean(), a as i32, b as i32, NONE, 0);
+  }
+
+  signedGreater(a: Term, b: Term): Term requires (this.#sameWidth(a, b)) {
+    return this.signedLess(b, a);
+  }
+
+  signedGreaterOrEqual(a: Term, b: Term): Term requires (this.#sameWidth(a, b)) {
+    return this.signedLessOrEqual(b, a);
+  }
+
+  // ---------------------------------------------------------------------
+  // Sharing
+  // ---------------------------------------------------------------------
+
+  #sameWidth(a: Term, b: Term): boolean {
+    return this.sort(a).isBitVector && this.sort(a) == this.sort(b);
+  }
+
+  /** A term whose value does not depend on the order of its two arguments. */
+  #commutative(kind: TermKind, sort: Sort, a: Term, b: Term): Term {
+    if ((a as i32) > (b as i32)) {
+      return this.#intern(kind, sort, b as i32, a as i32, NONE, 0);
+    }
+    return this.#intern(kind, sort, a as i32, b as i32, NONE, 0);
+  }
+
+  #append(kind: TermKind, sort: Sort, first: i32, second: i32, third: i32, value: i64): Term {
+    let index = this.#kinds.length;
+    this.#kinds.push(kind);
+    this.#sorts.push(sort);
+    this.#first.push(first);
+    this.#second.push(second);
+    this.#third.push(third);
+    this.#values.push(value);
+    return index as Term;
+  }
+
+  /** The term with these parts, built now if it was not built before. */
+  #intern(kind: TermKind, sort: Sort, first: i32, second: i32, third: i32, value: i64): Term {
+    let table = this.#table;
+    let mask = table.length - 1;
+    var slot = hashOf(kind, sort, first, second, third, value) & mask;
+    while (true) {
+      let found = table[slot];
+      if (found < 0) {
+        break;
+      }
+      if (
+        this.#kinds[found] == kind && this.#sorts[found] == sort && this.#first[found] == first &&
+        this.#second[found] == second &&
+        this.#third[found] == third &&
+        this.#values[found] == value
+      ) {
+        return found as Term;
+      }
+      slot = (slot + 1) & mask;
+    }
+    let term = this.#append(kind, sort, first, second, third, value);
+    table[slot] = term as i32;
+    this.#tableCount += 1;
+    if (this.#tableCount * 2 > table.length) {
+      this.#growTable();
+    }
+    return term;
+  }
+
+  #growTable(): void {
+    let old = this.#table;
+    let table = new FixedArray<i32>(old.length * 2, -1);
+    let mask = table.length - 1;
+    for (let found in old) {
+      if (found >= 0) {
+        var slot = hashOf(
+          this.#kinds[found], this.#sorts[found], this.#first[found], this.#second[found],
+          this.#third[found], this.#values[found]
+        ) & mask;
+        while (table[slot] >= 0) {
+          slot = (slot + 1) & mask;
+        }
+        table[slot] = found;
+      }
+    }
+    this.#table = table;
+  }
+}
+
+function hashOf(
+  kind: TermKind, sort: Sort, first: i32, second: i32, third: i32, value: i64
+): i32 {
+  var hash = (kind as i32) * 31 + (sort as i32);
+  hash = hash * 31 + first;
+  hash = hash * 31 + second;
+  hash = hash * 31 + third;
+  hash = hash * 31 + (value as i32);
+  hash = hash * 31 + ((value >>> (32 as i64)) as i32);
+  hash = hash ^ (hash >>> 15);
+  hash = hash * 1540483477;
+  return hash ^ (hash >>> 13);
+}

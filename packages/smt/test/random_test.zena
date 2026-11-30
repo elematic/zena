@@ -1,0 +1,99 @@
+import {suite, test} from 'zena:test';
+import {equal, isTrue} from 'zena:assert';
+import {Answer, Evaluation, SmtSolver, Term, Terms} from 'zena-lang:smt';
+import {Random, TermGenerator} from './random-terms.zena';
+
+let WIDTHS = [1, 2, 3, 5, 8, 13, 32, 64];
+
+/**
+ * Builds a random bit-vector term and a random boolean term, gives the
+ * variables random values, and asks the solver about them three ways with
+ * the variables held at those values:
+ *
+ * - both terms having the values `Evaluation` computes can be true;
+ * - the bit-vector term having another value cannot;
+ * - the boolean term having the other value cannot.
+ *
+ * The solver is a checked one, so each answer is also confirmed by the
+ * solver itself.
+ */
+function compare(random: Random, width: i32, depth: i32) {
+  let terms = new Terms();
+  let generator = new TermGenerator(terms, width, random);
+  let vector = generator.vector(depth);
+  let flag = generator.flag(depth);
+
+  let evaluation = new Evaluation(terms);
+  let held = new GrowableArray<Term>();
+  for (let variable in generator.vectors) {
+    let value = random.bits();
+    evaluation.set(variable, value);
+    held.push(terms.equal(variable, terms.bitVectorConstant(value, width)));
+  }
+  for (let variable in generator.flags) {
+    let value = random.below(2) == 0;
+    evaluation.setBoolean(variable, value);
+    held.push(if (value) variable else terms.not(variable));
+  }
+  let expected = terms.bitVectorConstant(evaluation.value(vector), width);
+  let expectedFlag = if (evaluation.isTrue(flag)) flag else terms.not(flag);
+
+  let solver = new SmtSolver(terms);
+  isTrue(
+    solver.check(assumptions(held, terms.equal(vector, expected), expectedFlag)) ==
+      Answer.Satisfiable
+  );
+  equal(solver.value(vector), evaluation.value(vector));
+  equal(solver.value(flag), evaluation.value(flag));
+  isTrue(
+    solver.check(assumptions(held, terms.distinct(vector, expected), expectedFlag)) ==
+      Answer.Unsatisfiable
+  );
+  isTrue(
+    solver.check(assumptions(held, terms.equal(vector, expected), terms.not(expectedFlag))) ==
+      Answer.Unsatisfiable
+  );
+}
+
+function assumptions(held: GrowableArray<Term>, first: Term, second: Term): FixedArray<Term> {
+  let result = new FixedArray<Term>(held.length + 2, first);
+  for (var index = 0; index < held.length; index += 1) {
+    result[index] = held[index];
+  }
+  result[held.length] = first;
+  result[held.length + 1] = second;
+  return result;
+}
+
+export let tests = suite('zena-lang:smt/random', () => {
+  test('the solver agrees with evaluation on random terms', () => {
+    let random = new Random(20261130);
+    for (var trial = 0; trial < 400; trial += 1) {
+      compare(random, WIDTHS[trial % WIDTHS.length], 1 + (trial % 5));
+    }
+  });
+
+  test('the solver finds the values of the variables from the terms\' values', () => {
+    // Without the variables held: a satisfying assignment exists, since
+    // the expected values came from one, and whichever the solver finds
+    // has to pass its own check.
+    let random = new Random(7);
+    for (var trial = 0; trial < 100; trial += 1) {
+      let width = WIDTHS[trial % WIDTHS.length];
+      let terms = new Terms();
+      let generator = new TermGenerator(terms, width, random);
+      let vector = generator.vector(4);
+      let flag = generator.flag(4);
+      let evaluation = new Evaluation(terms);
+      for (let variable in generator.vectors) {
+        evaluation.set(variable, random.bits());
+      }
+      let expected = terms.bitVectorConstant(evaluation.value(vector), width);
+      let solver = new SmtSolver(terms);
+      solver.assert(terms.equal(vector, expected));
+      solver.assert(if (evaluation.isTrue(flag)) flag else terms.not(flag));
+      isTrue(solver.check() == Answer.Satisfiable);
+      equal(solver.value(vector), evaluation.value(vector));
+    }
+  });
+});

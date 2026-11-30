@@ -1,0 +1,540 @@
+/**
+ * Terms as clauses for a SAT solver.
+ *
+ * A boolean term becomes one literal of the SAT solver, and a bit-vector
+ * term one literal per bit, lowest bit first. An operation becomes a
+ * circuit of gates over its arguments' literals: an adder for `Add`, a
+ * comparator for `UnsignedLess`. Each gate is a new literal and the few
+ * clauses that make it equal to its function of its inputs, so a gate's
+ * literal can be used wherever its value is wanted, true or false.
+ *
+ * Gates are shared the way terms are: asking for the same gate of the
+ * same inputs twice gives the same literal, and a gate with a constant
+ * input is the simpler gate or the constant.
+ */
+
+import {Literal, ProofChecker, Solver} from 'zena-lang:sat';
+import {Term, TermKind, Terms} from './term.zena';
+
+let AND_GATE = 1;
+let XOR_GATE = 2;
+let CHOICE_GATE = 3;
+
+/** Turns terms into clauses of a `Solver`, as they are asked for. */
+export final class BitBlaster {
+  #terms: Terms;
+  #solver: Solver;
+  /** Given every clause that is added to the solver, when there is one. */
+  #checker: ProofChecker | null;
+
+  /** By term number: where the term's literals start in `#bits`, or -1. */
+  #starts = new GrowableArray<i32>();
+  /** The literals of the terms turned into clauses so far. */
+  #bits = new GrowableArray<i32>();
+  /** A literal that is true in every assignment. */
+  #truth: i32;
+
+  // The gates made so far, and their output literals.
+  #gateKinds = new GrowableArray<i32>();
+  #gateFirst = new GrowableArray<i32>();
+  #gateSecond = new GrowableArray<i32>();
+  #gateThird = new GrowableArray<i32>();
+  #gateOutputs = new GrowableArray<i32>();
+  // Open addressing over gate numbers, -1 for an empty slot.
+  var #gateTable = new FixedArray<i32>(1024, -1);
+
+  /** Terms waiting for their arguments, while one term is turned into clauses. */
+  #pending = new GrowableArray<i32>();
+
+  var(#clauseCount) clauseCount: i64 = 0;
+
+  new(terms: Terms, solver: Solver, checker: ProofChecker | null = null)
+    : #terms = terms,
+      #solver = solver,
+      #checker = checker,
+      #truth = Literal.positive(solver.newVariable()) as i32
+  {
+    this.#unit(this.#truth);
+  }
+
+  /** How many gates have been made. */
+  gateCount: i32 {
+    get {
+      return this.#gateKinds.length;
+    }
+  }
+
+  /** Whether `term` has literals yet. */
+  hasLiterals(term: Term): boolean {
+    return term.index < this.#starts.length && this.#starts[term.index] >= 0;
+  }
+
+  /** The literal that is true exactly when a boolean term is. */
+  literalOf(term: Term): Literal requires (this.#terms.sort(term).isBoolean) {
+    this.#blast(term);
+    return this.#bits[this.#starts[term.index]] as Literal;
+  }
+
+  /** The literal of bit `bit` of a term, counted from 0 at the lowest. */
+  bitOf(term: Term, bit: i32): Literal
+    requires (bit >= 0 && bit < this.#terms.sort(term).bitCount)
+  {
+    this.#blast(term);
+    return this.#bits[this.#starts[term.index] + bit] as Literal;
+  }
+
+  /** Adds the clause that makes a boolean term true. */
+  assert(term: Term): void requires (this.#terms.sort(term).isBoolean) {
+    this.#unit(this.literalOf(term) as i32);
+  }
+
+  /**
+   * The value the solver's assignment gives a term that has literals: 0
+   * or 1 for a boolean, and a bit-vector's bits.
+   */
+  assignedValue(term: Term): i64 requires (this.hasLiterals(term)) {
+    let start = this.#starts[term.index];
+    let count = this.#terms.sort(term).bitCount;
+    var value: i64 = 0;
+    for (var bit = 0; bit < count; bit += 1) {
+      if (this.#solver.isTrue(this.#bits[start + bit] as Literal)) {
+        value = value | ((1 as i64) << (bit as i64));
+      }
+    }
+    return value;
+  }
+
+  // ---------------------------------------------------------------------
+  // Terms
+  // ---------------------------------------------------------------------
+
+  /**
+   * Gives `root` and every term it is built from their literals. The
+   * terms wait on a list of their own, since a formula can be deeper than
+   * the call stack allows.
+   */
+  #blast(root: Term): void {
+    let terms = this.#terms;
+    let starts = this.#starts;
+    while (starts.length < terms.count) {
+      starts.push(-1);
+    }
+    if (starts[root.index] >= 0) {
+      return;
+    }
+    let pending = this.#pending;
+    pending.push(root.index);
+    while (pending.length > 0) {
+      let index = pending[pending.length - 1];
+      if (starts[index] >= 0) {
+        pending.pop();
+        continue;
+      }
+      let term = index as Term;
+      let count = terms.argumentCount(term);
+      var ready = true;
+      if (count >= 1 && starts[terms.first(term).index] < 0) {
+        pending.push(terms.first(term).index);
+        ready = false;
+      }
+      if (count >= 2 && starts[terms.second(term).index] < 0) {
+        pending.push(terms.second(term).index);
+        ready = false;
+      }
+      if (count == 3 && starts[terms.third(term).index] < 0) {
+        pending.push(terms.third(term).index);
+        ready = false;
+      }
+      if (ready) {
+        pending.pop();
+        starts[index] = this.#bits.length;
+        this.#build(term);
+      }
+    }
+  }
+
+  /** Appends the literals of `term`, whose arguments have theirs. */
+  #build(term: Term): void {
+    let terms = this.#terms;
+    let bits = this.#bits;
+    let starts = this.#starts;
+    let truth = this.#truth;
+    let kind = terms.kind(term);
+    let width = terms.sort(term).bitCount;
+    if (kind == TermKind.Constant) {
+      let value = terms.constantValue(term);
+      for (var bit = 0; bit < width; bit += 1) {
+        bits.push(if (((value >>> (bit as i64)) & 1) != 0) truth else truth ^ 1);
+      }
+      return;
+    }
+    if (kind == TermKind.Variable) {
+      for (var bit = 0; bit < width; bit += 1) {
+        bits.push(this.#fresh());
+      }
+      return;
+    }
+    let count = terms.argumentCount(term);
+    let a = starts[terms.first(term).index];
+    let b = if (count >= 2) starts[terms.second(term).index] else -1;
+    let c = if (count == 3) starts[terms.third(term).index] else -1;
+    let argumentWidth = terms.sort(terms.first(term)).bitCount;
+    match (kind) {
+      case TermKind.Not: {
+        bits.push(bits[a] ^ 1);
+      }
+      case TermKind.And: {
+        bits.push(this.#and(bits[a], bits[b]));
+      }
+      case TermKind.Or: {
+        bits.push(this.#or(bits[a], bits[b]));
+      }
+      case TermKind.Xor: {
+        bits.push(this.#xor(bits[a], bits[b]));
+      }
+      case TermKind.Equal: {
+        var same = truth;
+        for (var bit = 0; bit < argumentWidth; bit += 1) {
+          same = this.#and(same, this.#xor(bits[a + bit], bits[b + bit]) ^ 1);
+        }
+        bits.push(same);
+      }
+      case TermKind.IfThenElse: {
+        let condition = bits[a];
+        for (var bit = 0; bit < width; bit += 1) {
+          bits.push(this.#choice(condition, bits[b + bit], bits[c + bit]));
+        }
+      }
+      case TermKind.BitNot: {
+        for (var bit = 0; bit < width; bit += 1) {
+          bits.push(bits[a + bit] ^ 1);
+        }
+      }
+      case TermKind.BitAnd: {
+        for (var bit = 0; bit < width; bit += 1) {
+          bits.push(this.#and(bits[a + bit], bits[b + bit]));
+        }
+      }
+      case TermKind.BitOr: {
+        for (var bit = 0; bit < width; bit += 1) {
+          bits.push(this.#or(bits[a + bit], bits[b + bit]));
+        }
+      }
+      case TermKind.BitXor: {
+        for (var bit = 0; bit < width; bit += 1) {
+          bits.push(this.#xor(bits[a + bit], bits[b + bit]));
+        }
+      }
+      case TermKind.Add: {
+        this.#adder(a, b, width, 0, truth ^ 1);
+      }
+      case TermKind.Subtract: {
+        // a - b is a + not(b) + 1.
+        this.#adder(a, b, width, 1, truth);
+      }
+      case TermKind.Negate: {
+        // -a is 0 + not(a) + 1.
+        this.#adder(-1, a, width, 1, truth);
+      }
+      case TermKind.Concat: {
+        let lowWidth = terms.sort(terms.second(term)).bitCount;
+        for (var bit = 0; bit < lowWidth; bit += 1) {
+          bits.push(bits[b + bit]);
+        }
+        for (var bit = 0; bit < argumentWidth; bit += 1) {
+          bits.push(bits[a + bit]);
+        }
+      }
+      case TermKind.Extract: {
+        let low = terms.extractLow(term);
+        for (var bit = 0; bit < width; bit += 1) {
+          bits.push(bits[a + low + bit]);
+        }
+      }
+      case TermKind.ZeroExtend: {
+        for (var bit = 0; bit < width; bit += 1) {
+          bits.push(if (bit < argumentWidth) bits[a + bit] else truth ^ 1);
+        }
+      }
+      case TermKind.SignExtend: {
+        for (var bit = 0; bit < width; bit += 1) {
+          bits.push(bits[a + (if (bit < argumentWidth) bit else argumentWidth - 1)]);
+        }
+      }
+      case TermKind.UnsignedLess: {
+        bits.push(this.#less(a, b, argumentWidth, false));
+      }
+      case TermKind.UnsignedLessOrEqual: {
+        bits.push(this.#less(b, a, argumentWidth, false) ^ 1);
+      }
+      case TermKind.SignedLess: {
+        bits.push(this.#less(a, b, argumentWidth, true));
+      }
+      case TermKind.SignedLessOrEqual: {
+        bits.push(this.#less(b, a, argumentWidth, true) ^ 1);
+      }
+      case _: {}
+    }
+  }
+
+  /**
+   * Appends the bits of a sum of two numbers of `width` bits and a carry
+   * into the lowest bit. The first number is the literals from `a`, or
+   * zero when `a` is -1. The second is the literals from `b`, each
+   * negated when `flip` is 1.
+   */
+  #adder(a: i32, b: i32, width: i32, flip: i32, carryIn: i32): void {
+    let bits = this.#bits;
+    let zero = this.#truth ^ 1;
+    var carry = carryIn;
+    for (var bit = 0; bit < width; bit += 1) {
+      let x = if (a < 0) zero else bits[a + bit];
+      let y = bits[b + bit] ^ flip;
+      let different = this.#xor(x, y);
+      bits.push(this.#xor(different, carry));
+      carry = this.#or(this.#and(x, y), this.#and(different, carry));
+    }
+  }
+
+  /**
+   * The literal that is true when the number at `a` is below the number
+   * at `b`. From the lowest bit up, the answer so far stands while the two
+   * bits agree. Where they differ, the number with the 0 is the smaller,
+   * or, at the highest bit of signed numbers, the one with the 1.
+   */
+  #less(a: i32, b: i32, width: i32, isSigned: boolean): i32 {
+    let bits = this.#bits;
+    var less = this.#truth ^ 1;
+    for (var bit = 0; bit < width; bit += 1) {
+      let x = bits[a + bit];
+      let y = bits[b + bit];
+      let smallerHasOne = isSigned && bit == width - 1;
+      less = this.#choice(this.#xor(x, y), if (smallerHasOne) x else y, less);
+    }
+    return less;
+  }
+
+  // ---------------------------------------------------------------------
+  // Gates
+  // ---------------------------------------------------------------------
+
+  #fresh(): i32 {
+    return Literal.positive(this.#solver.newVariable()) as i32;
+  }
+
+  /** The literal that is true when both `a` and `b` are. */
+  #and(a: i32, b: i32): i32 {
+    let truth = this.#truth;
+    let falsehood = truth ^ 1;
+    if (a == falsehood || b == falsehood || a == (b ^ 1)) {
+      return falsehood;
+    }
+    if (a == truth || a == b) {
+      return b;
+    }
+    if (b == truth) {
+      return a;
+    }
+    let first = if (a < b) a else b;
+    let second = if (a < b) b else a;
+    let found = this.#findGate(AND_GATE, first, second, 0);
+    if (found >= 0) {
+      return found;
+    }
+    let output = this.#fresh();
+    this.#binary(output ^ 1, first);
+    this.#binary(output ^ 1, second);
+    this.#ternary(output, first ^ 1, second ^ 1);
+    this.#addGate(AND_GATE, first, second, 0, output);
+    return output;
+  }
+
+  /** The literal that is true when `a` or `b` is. */
+  #or(a: i32, b: i32): i32 {
+    return this.#and(a ^ 1, b ^ 1) ^ 1;
+  }
+
+  /** The literal that is true when exactly one of `a` and `b` is. */
+  #xor(a: i32, b: i32): i32 {
+    let truth = this.#truth;
+    let falsehood = truth ^ 1;
+    if (a == falsehood) {
+      return b;
+    }
+    if (b == falsehood) {
+      return a;
+    }
+    if (a == truth) {
+      return b ^ 1;
+    }
+    if (b == truth) {
+      return a ^ 1;
+    }
+    if (a == b) {
+      return falsehood;
+    }
+    if (a == (b ^ 1)) {
+      return truth;
+    }
+    // Negating an input negates the output, so the gate is made over the
+    // two variables and its output negated to match.
+    let negations = (a ^ b) & 1;
+    let x = a & -2;
+    let y = b & -2;
+    let first = if (x < y) x else y;
+    let second = if (x < y) y else x;
+    var output = this.#findGate(XOR_GATE, first, second, 0);
+    if (output < 0) {
+      output = this.#fresh();
+      this.#ternary(output ^ 1, first, second);
+      this.#ternary(output ^ 1, first ^ 1, second ^ 1);
+      this.#ternary(output, first ^ 1, second);
+      this.#ternary(output, first, second ^ 1);
+      this.#addGate(XOR_GATE, first, second, 0, output);
+    }
+    return output ^ negations;
+  }
+
+  /** The literal that equals `then` when `condition` is true, and `otherwise` when not. */
+  #choice(condition: i32, then: i32, otherwise: i32): i32 {
+    let truth = this.#truth;
+    let falsehood = truth ^ 1;
+    if (condition == truth || then == otherwise) {
+      return then;
+    }
+    if (condition == falsehood) {
+      return otherwise;
+    }
+    // With a negated condition the two branches change places.
+    let c = condition & -2;
+    let t = if ((condition & 1) == 0) then else otherwise;
+    let e = if ((condition & 1) == 0) otherwise else then;
+    if (t == (e ^ 1)) {
+      return this.#xor(c, e);
+    }
+    if (t == truth || t == c) {
+      return this.#or(c, e);
+    }
+    if (t == falsehood || t == (c ^ 1)) {
+      return this.#and(c ^ 1, e);
+    }
+    if (e == truth || e == (c ^ 1)) {
+      return this.#or(c ^ 1, t);
+    }
+    if (e == falsehood || e == c) {
+      return this.#and(c, t);
+    }
+    let found = this.#findGate(CHOICE_GATE, c, t, e);
+    if (found >= 0) {
+      return found;
+    }
+    let output = this.#fresh();
+    this.#ternary(c ^ 1, t ^ 1, output);
+    this.#ternary(c ^ 1, t, output ^ 1);
+    this.#ternary(c, e ^ 1, output);
+    this.#ternary(c, e, output ^ 1);
+    // These two follow from the four above. With them the solver sees
+    // the output as soon as both branches agree, before it knows the
+    // condition.
+    this.#ternary(t ^ 1, e ^ 1, output);
+    this.#ternary(t, e, output ^ 1);
+    this.#addGate(CHOICE_GATE, c, t, e, output);
+    return output;
+  }
+
+  /** The output of a gate made before, or -1. */
+  #findGate(kind: i32, first: i32, second: i32, third: i32): i32 {
+    let table = this.#gateTable;
+    let mask = table.length - 1;
+    var slot = gateHash(kind, first, second, third) & mask;
+    while (true) {
+      let gate = table[slot];
+      if (gate < 0) {
+        return -1;
+      }
+      if (
+        this.#gateKinds[gate] == kind && this.#gateFirst[gate] == first &&
+        this.#gateSecond[gate] == second &&
+        this.#gateThird[gate] == third
+      ) {
+        return this.#gateOutputs[gate];
+      }
+      slot = (slot + 1) & mask;
+    }
+    return -1;
+  }
+
+  #addGate(kind: i32, first: i32, second: i32, third: i32, output: i32): void {
+    let gate = this.#gateKinds.length;
+    this.#gateKinds.push(kind);
+    this.#gateFirst.push(first);
+    this.#gateSecond.push(second);
+    this.#gateThird.push(third);
+    this.#gateOutputs.push(output);
+    if ((gate + 1) * 2 > this.#gateTable.length) {
+      let table = new FixedArray<i32>(this.#gateTable.length * 2, -1);
+      this.#gateTable = table;
+      for (var other = 0; other < gate; other += 1) {
+        this.#placeGate(other);
+      }
+    }
+    this.#placeGate(gate);
+  }
+
+  #placeGate(gate: i32): void {
+    let table = this.#gateTable;
+    let mask = table.length - 1;
+    var slot = gateHash(
+      this.#gateKinds[gate], this.#gateFirst[gate], this.#gateSecond[gate], this.#gateThird[gate]
+    ) & mask;
+    while (table[slot] >= 0) {
+      slot = (slot + 1) & mask;
+    }
+    table[slot] = gate;
+  }
+
+  // ---------------------------------------------------------------------
+  // Clauses
+  // ---------------------------------------------------------------------
+
+  #unit(a: i32): void {
+    this.#solver.addUnit(a as Literal);
+    this.#clauseCount += 1;
+    let checker = this.#checker;
+    if (checker != null) {
+      checker.addClause(new FixedArray<Literal>(1, a as Literal));
+    }
+  }
+
+  #binary(a: i32, b: i32): void {
+    this.#solver.addBinary(a as Literal, b as Literal);
+    this.#clauseCount += 1;
+    let checker = this.#checker;
+    if (checker != null) {
+      let clause = new FixedArray<Literal>(2, a as Literal);
+      clause[1] = b as Literal;
+      checker.addClause(clause);
+    }
+  }
+
+  #ternary(a: i32, b: i32, c: i32): void {
+    this.#solver.addTernary(a as Literal, b as Literal, c as Literal);
+    this.#clauseCount += 1;
+    let checker = this.#checker;
+    if (checker != null) {
+      let clause = new FixedArray<Literal>(3, a as Literal);
+      clause[1] = b as Literal;
+      clause[2] = c as Literal;
+      checker.addClause(clause);
+    }
+  }
+}
+
+function gateHash(kind: i32, first: i32, second: i32, third: i32): i32 {
+  var hash = kind * 31 + first;
+  hash = hash * 31 + second;
+  hash = hash * 31 + third;
+  hash = hash ^ (hash >>> 15);
+  hash = hash * 1540483477;
+  return hash ^ (hash >>> 13);
+}

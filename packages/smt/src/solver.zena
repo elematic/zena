@@ -1,0 +1,242 @@
+/**
+ * The solver: whether a formula over booleans and bit-vectors can be
+ * true, and the values that make it so.
+ *
+ * ```zena
+ * import {Answer, SmtSolver, Sort, Terms} from 'zena-lang:smt';
+ * import {fixed} from 'zena:core';
+ *
+ * let terms = new Terms();
+ * let x = terms.variable('x', Sort.bitVector(32));
+ * let next = terms.add(x, terms.bitVectorConstant(1, 32));
+ * let solver = new SmtSolver(terms);
+ *
+ * // Is `x + 1 > x` true of every signed x? Ask for an x where it is not.
+ * solver.check(fixed([terms.not(terms.signedGreater(next, x))])); // Answer.Satisfiable
+ * solver.value(x); // 2147483647
+ * ```
+ *
+ * A formula is proved by asking for its negation: `Unsatisfiable` means
+ * no values make the negation true.
+ */
+
+import {I64_MAX} from 'zena:math';
+import {Answer, Literal, Proof, ProofChecker, Solver} from 'zena-lang:sat';
+import {BitBlaster} from './bit-blaster.zena';
+import {Evaluation} from './evaluate.zena';
+import {Term, Terms} from './term.zena';
+
+let NO_TERMS = new FixedArray<Term>(0, 0 as Term);
+
+/** An answer of the solver failed the check made of it. This is a bug in the solver. */
+export class SolverError extends Error {
+  new(message: String) : super(message);
+}
+
+/** The SAT solver and what turns terms into its clauses. */
+final class Engine {
+  proof: Proof | null;
+  checker: ProofChecker | null;
+  solver: Solver;
+  blaster: BitBlaster;
+
+  new(this.proof, this.checker, this.solver, this.blaster);
+}
+
+function makeEngine(terms: Terms, isChecked: boolean) {
+  let proof = if (isChecked) new Proof() else null;
+  let checker = if (isChecked) new ProofChecker() else null;
+  let solver = new Solver(proof);
+  return new Engine(proof, checker, solver, new BitBlaster(terms, solver, checker));
+}
+
+/**
+ * Decides formulas over the terms of one `Terms`.
+ *
+ * `assert` adds a formula that holds from then on. `check` asks whether
+ * the asserted formulas and some assumed ones can all be true, and the
+ * assumptions hold for that call only, so one solver answers many
+ * questions about the same asserted facts and keeps what it learned.
+ *
+ * A solver made with `isChecked` confirms its own answers and throws a
+ * `SolverError` if one does not hold up:
+ *
+ * - after `Satisfiable`, every asserted and assumed formula is evaluated
+ *   on the values found, by `Evaluation`, which shares nothing with the
+ *   search, and every term's value is compared with the bits the SAT
+ *   solver gave it;
+ * - after `Unsatisfiable`, the SAT solver's proof is replayed by
+ *   `ProofChecker`.
+ */
+export final class SmtSolver {
+  #terms: Terms;
+  #engine: Engine;
+  #asserted = new GrowableArray<Term>();
+  var #assumptions = NO_TERMS;
+  var #assumptionLiterals = new FixedArray<Literal>(0, Literal.positive(0));
+  var #evaluation: Evaluation | null = null;
+
+  new(terms: Terms, isChecked: boolean = true)
+    : #terms = terms,
+      #engine = makeEngine(terms, isChecked);
+
+  /** How many variables the SAT solver has. */
+  satVariableCount: i32 {
+    get {
+      return this.#engine.solver.variableCount;
+    }
+  }
+
+  /** How many clauses have been given to the SAT solver. */
+  satClauseCount: i64 {
+    get {
+      return this.#engine.blaster.clauseCount;
+    }
+  }
+
+  /** How many conflicts the SAT solver has had, over every `check`. */
+  conflicts: i64 {
+    get {
+      return this.#engine.solver.conflicts;
+    }
+  }
+
+  /** Adds a formula that holds in every later `check`. */
+  assert(formula: Term): void requires (this.#terms.sort(formula).isBoolean) {
+    this.#evaluation = null;
+    this.#asserted.push(formula);
+    this.#engine.blaster.assert(formula);
+  }
+
+  /**
+   * Whether the asserted formulas and `assumptions` can all be true.
+   *
+   * After `Satisfiable`, `value` reads the values that make them true.
+   * After `Unsatisfiable`, `failedAssumptions` gives assumptions that
+   * cannot hold together with what is asserted. `Unknown` means the
+   * search had `conflictBudget` conflicts without an answer; the count
+   * does not depend on the machine.
+   */
+  check(assumptions: FixedArray<Term> = NO_TERMS, conflictBudget: i64 = I64_MAX): Answer
+    requires (conflictBudget >= 0)
+  {
+    let engine = this.#engine;
+    this.#evaluation = null;
+    let literals = new FixedArray<Literal>(assumptions.length, Literal.positive(0));
+    for (var index = 0; index < assumptions.length; index += 1) {
+      literals[index] = engine.blaster.literalOf(assumptions[index]);
+    }
+    this.#assumptions = assumptions;
+    this.#assumptionLiterals = literals;
+    let answer = engine.solver.solve(literals, conflictBudget);
+    if (answer == Answer.Satisfiable) {
+      this.#readAssignment();
+    } else if (answer == Answer.Unsatisfiable) {
+      this.#confirmUnsatisfiable();
+    }
+    return answer;
+  }
+
+  /**
+   * After `Satisfiable`: a term's value under the assignment found. 0 or
+   * 1 for a boolean, and a bit-vector's bits. A variable that no asserted
+   * or assumed formula mentions is 0.
+   */
+  value(term: Term): i64 {
+    let evaluation = this.#evaluation;
+    if (evaluation == null) {
+      throw new Error('value: the last check did not answer Satisfiable');
+    }
+    return evaluation.value(term);
+  }
+
+  /** After `Satisfiable`: whether a boolean term is true under the assignment found. */
+  isTrue(term: Term): boolean requires (this.#terms.sort(term).isBoolean) {
+    return this.value(term) != 0;
+  }
+
+  /**
+   * After `Unsatisfiable`: the assumptions that cannot hold together with
+   * the asserted formulas. Empty when the asserted formulas cannot hold
+   * by themselves.
+   */
+  failedAssumptions(): FixedArray<Term> {
+    let failed = this.#engine.solver.failedAssumptions();
+    let result = new FixedArray<Term>(failed.length, 0 as Term);
+    for (var index = 0; index < failed.length; index += 1) {
+      result[index] = this.#assumptionOf(failed[index]);
+    }
+    return result;
+  }
+
+  #assumptionOf(literal: Literal): Term {
+    let literals = this.#assumptionLiterals;
+    for (var index = 0; index < literals.length; index += 1) {
+      if ((literals[index] as i32) == (literal as i32)) {
+        return this.#assumptions[index];
+      }
+    }
+    throw new SolverError('a failed assumption is not one of the assumptions');
+  }
+
+  /** Reads the variables' values from the SAT solver, and confirms them. */
+  #readAssignment(): void {
+    let terms = this.#terms;
+    let blaster = this.#engine.blaster;
+    let evaluation = new Evaluation(terms);
+    for (var number = 0; number < terms.variableCount; number += 1) {
+      let variable = terms.variableAt(number);
+      if (blaster.hasLiterals(variable)) {
+        evaluation.set(variable, blaster.assignedValue(variable));
+      }
+    }
+    this.#evaluation = evaluation;
+    if (this.#engine.checker == null) {
+      return;
+    }
+    for (let formula in this.#asserted) {
+      if (evaluation.value(formula) != 1) {
+        throw new SolverError('the assignment found does not satisfy an asserted formula');
+      }
+    }
+    for (let formula in this.#assumptions) {
+      if (evaluation.value(formula) != 1) {
+        throw new SolverError('the assignment found does not satisfy an assumption');
+      }
+    }
+    for (var index = 0; index < terms.count; index += 1) {
+      let term = index as Term;
+      if (blaster.hasLiterals(term) && blaster.assignedValue(term) != evaluation.value(term)) {
+        throw new SolverError('a term\'s clauses give it a value its meaning does not');
+      }
+    }
+  }
+
+  /** Replays the SAT solver's proof, when the solver is checked. */
+  #confirmUnsatisfiable(): void {
+    let engine = this.#engine;
+    let proof = engine.proof;
+    let checker = engine.checker;
+    if (proof == null || checker == null) {
+      return;
+    }
+    if (!checker.replay(proof)) {
+      throw new SolverError('the proof of an Unsatisfiable answer was rejected');
+    }
+    let failed = engine.solver.failedAssumptions();
+    if (failed.length == 0) {
+      if (!checker.isRefuted) {
+        throw new SolverError('the proof does not show the asserted formulas unsatisfiable');
+      }
+    } else {
+      let clause = new FixedArray<Literal>(failed.length, Literal.positive(0));
+      for (var index = 0; index < failed.length; index += 1) {
+        clause[index] = failed[index].negated();
+      }
+      if (!checker.implies(clause)) {
+        throw new SolverError('the proof does not show the assumptions cannot hold');
+      }
+    }
+    proof.clear();
+  }
+}

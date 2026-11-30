@@ -1,0 +1,68 @@
+/**
+ * The type of a term.
+ */
+
+/** The widest bit-vector a term can have. A value is kept in an `i64`. */
+export let MAX_WIDTH = 64;
+
+/**
+ * The type of a term: a boolean, or a bit-vector of a width from 1 to
+ * `MAX_WIDTH`.
+ *
+ * A sort is stored as the width of the bit-vector, and as 0 for a
+ * boolean. A boolean and a bit-vector of width 1 are different sorts.
+ */
+export extension class Sort on i32 {
+  static boolean(): Sort {
+    return 0 as Sort;
+  }
+
+  static bitVector(width: i32): Sort requires (width >= 1 && width <= MAX_WIDTH) {
+    return width as Sort;
+  }
+
+  isBoolean: boolean {
+    get {
+      return (this as i32) == 0;
+    }
+  }
+
+  isBitVector: boolean {
+    get {
+      return (this as i32) > 0;
+    }
+  }
+
+  /** The width of a bit-vector sort. */
+  width: i32 {
+    get {
+      return this as i32;
+    }
+  }
+
+  /** How many bits a value of the sort takes: 1 for a boolean. */
+  bitCount: i32 {
+    get {
+      return if ((this as i32) == 0) 1 else this as i32;
+    }
+  }
+
+  /** The sort as SMT-LIB writes it: `Bool`, or `(_ BitVec 32)`. */
+  toString(): String {
+    return if ((this as i32) == 0) 'Bool' else `(_ BitVec ${this as i32})`;
+  }
+
+  // Declared because `==` on an extension class over a number does not
+  // compile without it (#252).
+  operator ==(other: Sort): boolean {
+    return (this as i32) == (other as i32);
+  }
+}
+
+/** The bits of a value of `width` bits, as a mask over an `i64`. */
+export function maskOf(width: i32): i64 requires (width >= 1 && width <= MAX_WIDTH) {
+  if (width == 64) {
+    return -1;
+  }
+  return ((1 as i64) << (width as i64)) - 1;
+}
