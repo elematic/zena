@@ -1,0 +1,41 @@
+/**
+ * Solving with both answers checked, for tests that do not know the
+ * answer in advance.
+ */
+
+import {isFalse, isTrue, equal} from 'zena:assert';
+import {Answer, Formula, Proof, ProofChecker, Solver} from 'zena-lang:sat';
+
+export function checkerFor(formula: Formula): ProofChecker {
+  let checker = new ProofChecker();
+  checker.addFormula(formula);
+  return checker;
+}
+
+/**
+ * Solves `formula` with a proof and returns whether it is satisfiable.
+ * A satisfying assignment is checked against the formula's clauses, and
+ * an "unsatisfiable" answer by replaying the proof with a `ProofChecker`,
+ * so a wrong answer of either kind fails the test.
+ */
+export function solvedAndChecked(formula: Formula, name: String): boolean {
+  let proof = new Proof();
+  let solver = new Solver(proof);
+  formula.addTo(solver);
+  let checker = checkerFor(formula);
+  if (solver.solve() == Answer.Satisfiable) {
+    isTrue(
+      formula.isSatisfiedBy(solver.model()),
+      `${name}: the assignment leaves a clause unsatisfied`
+    );
+    isTrue(checker.replay(proof), `${name}: replay`);
+    isFalse(checker.isRefuted, `${name}: a satisfiable formula was refuted`);
+    return true;
+  }
+  isTrue(checker.replay(proof), `${name}: replay`);
+  isTrue(checker.isRefuted, `${name}: not refuted`);
+  equal(checker.lemmaCount, proof.lemmaCount, `${name}: lemmas`);
+  // Every clause the solver deletes is one the checker holds.
+  equal(checker.ignoredDeletionCount, 0 as i64, `${name}: deletions`);
+  return false;
+}

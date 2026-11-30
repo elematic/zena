@@ -1,0 +1,214 @@
+/**
+ * Many formulas whose answers are not written down here. Each answer is
+ * checked on its own: an assignment against the clauses, and
+ * "unsatisfiable" by replaying the solver's proof. These tests hold
+ * whatever the solver's search does, so they still say something after a
+ * change that moves the counts `solver_test.zena` pins.
+ */
+
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {div} from 'zena:math';
+import {
+  Answer,
+  Formula,
+  Literal,
+  Proof,
+  ProofChecker,
+  Solver,
+} from 'zena-lang:sat';
+import {
+  Random,
+  adderReaches,
+  addersDiffer,
+  gridParity,
+  pigeonhole,
+  queens,
+  randomFormula,
+  randomFormulaWithUnits,
+} from './formulas.zena';
+import {checkerFor, solvedAndChecked} from './verify.zena';
+
+export let tests = suite(
+  'zena-lang:sat/stress',
+  () => {
+    test(
+      'random 3-SAT around the threshold, 40 to 160 variables',
+      () => {
+        var satisfiable = 0;
+        var unsatisfiable = 0;
+        for (let round in 0..400) {
+          let variables = 40 + round * 7 % 121;
+          // From 4.0 to 4.5 clauses to a variable.
+          let clauses = variables * 4 + div(variables * (round % 6), 10);
+          let formula = randomFormula(
+            9000 + round as i64,
+            variables,
+            clauses,
+            3
+          );
+          if (solvedAndChecked(formula, `formula ${round}`)) {
+            satisfiable += 1;
+          } else {
+            unsatisfiable += 1;
+          }
+        }
+        isTrue(
+          satisfiable > 100 && unsatisfiable > 100,
+          `${satisfiable} satisfiable, ${unsatisfiable} not`
+        );
+      }
+    );
+
+    test(
+      'random formulas that begin with unit clauses',
+      () => {
+        var unsatisfiable = 0;
+        for (let round in 0..150) {
+          let formula = randomFormulaWithUnits(
+            9500 + round as i64,
+            110,
+            455,
+            3 + round % 6
+          );
+          if (!solvedAndChecked(formula, `formula ${round}`)) {
+            unsatisfiable += 1;
+          }
+        }
+        isTrue(
+          unsatisfiable > 20 && unsatisfiable < 140,
+          `${unsatisfiable} unsatisfiable`
+        );
+      }
+    );
+
+    test(
+      'queens',
+      () => {
+        for (let size in 1..13) {
+          equal(
+            solvedAndChecked(queens(size), `${size} queens`),
+            size != 2 && size != 3,
+            `${size} queens`
+          );
+        }
+      }
+    );
+
+    test(
+      'pigeons',
+      () => {
+        for (let holes in 1..9) {
+          isFalse(solvedAndChecked(pigeonhole(holes), `${holes} holes`));
+        }
+      }
+    );
+
+    test(
+      'parity on a grid',
+      () => {
+        isTrue(solvedAndChecked(gridParity(3, 3, false), 'even 3 by 3'));
+        isTrue(solvedAndChecked(gridParity(4, 4, false), 'even 4 by 4'));
+        isFalse(solvedAndChecked(gridParity(3, 3, true), 'odd 3 by 3'));
+        isFalse(solvedAndChecked(gridParity(3, 4, true), 'odd 3 by 4'));
+        isFalse(solvedAndChecked(gridParity(4, 4, true), 'odd 4 by 4'));
+        isFalse(solvedAndChecked(gridParity(4, 5, true), 'odd 4 by 5'));
+      }
+    );
+
+    test(
+      'adders',
+      () => {
+        for (let width in 1..13) {
+          isFalse(
+            solvedAndChecked(addersDiffer(width), `adders of ${width} bits`)
+          );
+          // The largest sum, and one that needs a carry out of every bit.
+          isTrue(
+            solvedAndChecked(
+              adderReaches(width, (1 << width + 1) - 2),
+              `largest sum of ${width} bits`
+            )
+          );
+          isTrue(
+            solvedAndChecked(
+              adderReaches(width, 1 << width),
+              `carry out of ${width} bits`
+            )
+          );
+        }
+        // Two numbers below 2^width add up to less than 2^(width + 1) - 1.
+        isFalse(solvedAndChecked(adderReaches(6, 127), 'a sum out of reach'));
+      }
+    );
+
+    test(
+      'one solver under changing assumptions agrees with a new solver each time',
+      () => {
+        let random = new Random(424242);
+        var failures = 0;
+        for (let round in 0..100) {
+          let formula = randomFormula(9800 + round as i64, 90, 365, 3);
+          let proof = new Proof();
+          let solver = new Solver(proof);
+          formula.addTo(solver);
+          let checker = checkerFor(formula);
+          for (let call in 0..8) {
+            let assumptions = new FixedArray<Literal>(
+              1 + random.below(6),
+              Literal.positive(0)
+            );
+            for (let i in 0..assumptions.length) {
+              assumptions[i] = Literal.of(
+                random.below(90),
+                random.below(2) == 1
+              );
+            }
+            let name = `formula ${round}, call ${call}`;
+            let answer = solver.solve(assumptions);
+
+            // The same question to a solver that has the assumptions as clauses.
+            let fresh = new Solver();
+            formula.addTo(fresh);
+            for (let literal in assumptions) {
+              fresh.addUnit(literal);
+            }
+            equal(
+              answer == Answer.Satisfiable,
+              fresh.solve() == Answer.Satisfiable,
+              name
+            );
+
+            isTrue(checker.replay(proof), `${name}: replay`);
+            if (answer == Answer.Satisfiable) {
+              isTrue(formula.isSatisfiedBy(solver.model()), name);
+              for (let literal in assumptions) {
+                isTrue(
+                  solver.isTrue(literal),
+                  `${name}: an assumption is false in the assignment`
+                );
+              }
+            } else if (solver.isConsistent) {
+              failures += 1;
+              let failed = solver.failedAssumptions();
+              let negated = new FixedArray<Literal>(
+                failed.length,
+                Literal.positive(0)
+              );
+              for (let i in 0..failed.length) {
+                negated[i] = failed[i].negated();
+              }
+              isTrue(
+                checker.implies(negated),
+                `${name}: the failed assumptions were not refuted`
+              );
+            } else {
+              isTrue(checker.isRefuted, `${name}: not refuted`);
+            }
+          }
+        }
+        isTrue(failures > 100, `${failures} calls failed assumptions`);
+      }
+    );
+  }
+);

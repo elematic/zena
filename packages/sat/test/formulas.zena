@@ -115,3 +115,177 @@ export function bruteForceSatisfiable(formula: Formula): boolean
   }
   return false;
 }
+
+/**
+ * `size` queens on a board of `size` rows and columns, none attacking
+ * another. Satisfiable except for sizes 2 and 3. Most of its clauses
+ * have two literals, and one in each row has `size`.
+ */
+export function queens(size: i32): Formula {
+  let formula = new Formula();
+  let queen = (row: i32, column: i32) => Literal.positive(row * size + column);
+  for (let row in 0..size) {
+    for (let column in 0..size) {
+      formula.push(queen(row, column));
+    }
+    formula.endClause();
+  }
+  // No two queens share a row, a column or a diagonal. Each pair of
+  // squares is visited once, from the square that comes first.
+  for (let row in 0..size) {
+    for (let column in 0..size) {
+      for (let otherRow in row..size) {
+        for (let otherColumn in 0..size) {
+          let later = otherRow > row || otherColumn > column;
+          let attacks = otherRow == row
+            || otherColumn == column
+            || otherRow - row == otherColumn - column
+            || otherRow - row == column - otherColumn;
+          if (later && attacks) {
+            formula.push(queen(row, column).negated());
+            formula.push(queen(otherRow, otherColumn).negated());
+            formula.endClause();
+          }
+        }
+      }
+    }
+  }
+  return formula;
+}
+
+/**
+ * Tseitin's parity formula on a grid that wraps around: a variable for
+ * each edge, and for each square the clauses that say an even number of
+ * its four edges are true, or an odd number for the first square when
+ * `odd` is set. Each edge counts in two squares, so with `odd` set the
+ * formula is unsatisfiable, and its resolution proofs grow quickly with
+ * the grid.
+ */
+export function gridParity(width: i32, height: i32, odd: boolean): Formula {
+  let formula = new Formula();
+  let right = (x: i32, y: i32) => y * width + x;
+  let down = (x: i32, y: i32) => width * height + y * width + x;
+  let edges = new FixedArray<i32>(4, 0);
+  for (let y in 0..height) {
+    for (let x in 0..width) {
+      edges[0] = right(x, y);
+      edges[1] = right((x + width - 1) % width, y);
+      edges[2] = down(x, y);
+      edges[3] = down(x, (y + height - 1) % height);
+      let wanted = if (odd && x == 0 && y == 0) 1 else 0;
+      // One clause against each assignment of the four with the other parity.
+      for (let assignment in 0..16) {
+        let parity = (assignment
+          ^ assignment >> 1
+          ^ assignment >> 2
+          ^ assignment >> 3)
+          & 1;
+        if (parity != wanted) {
+          for (let i in 0..4) {
+            formula.push(Literal.of(edges[i], (assignment >> i & 1) == 1));
+          }
+          formula.endClause();
+        }
+      }
+    }
+  }
+  return formula;
+}
+
+/** Gates over a formula, each with a new variable for its output. */
+class Circuit {
+  formula = new Formula();
+  var #variables = 0;
+
+  input(): Literal {
+    let literal = Literal.positive(this.#variables);
+    this.#variables += 1;
+    this.formula.declareVariables(this.#variables);
+    return literal;
+  }
+
+  #clause(a: Literal, b: Literal, c: Literal): void {
+    this.formula.push(a);
+    this.formula.push(b);
+    this.formula.push(c);
+    this.formula.endClause();
+  }
+
+  and(a: Literal, b: Literal): Literal {
+    let out = this.input();
+    this.formula.add([out.negated(), a]);
+    this.formula.add([out.negated(), b]);
+    this.#clause(out, a.negated(), b.negated());
+    return out;
+  }
+
+  or(a: Literal, b: Literal): Literal {
+    return this.and(a.negated(), b.negated()).negated();
+  }
+
+  xor(a: Literal, b: Literal): Literal {
+    let out = this.input();
+    this.#clause(out.negated(), a, b);
+    this.#clause(out.negated(), a.negated(), b.negated());
+    this.#clause(out, a.negated(), b);
+    this.#clause(out, a, b.negated());
+    return out;
+  }
+
+  /** The bits of `a + b`, lowest first, with the carry out as the last. */
+  add(a: FixedArray<Literal>, b: FixedArray<Literal>): FixedArray<Literal> {
+    let sum = new FixedArray<Literal>(a.length + 1, a[0]);
+    var carry = this.and(a[0], b[0]);
+    sum[0] = this.xor(a[0], b[0]);
+    for (let i in 1..a.length) {
+      let either = this.xor(a[i], b[i]);
+      sum[i] = this.xor(either, carry);
+      carry = this.or(this.and(a[i], b[i]), this.and(either, carry));
+    }
+    sum[a.length] = carry;
+    return sum;
+  }
+}
+
+/**
+ * Two adders of `width` bits, one given its numbers the other way round,
+ * and a clause that says their sums differ in some bit. Unsatisfiable,
+ * and the kind of formula a bit-vector solver hands to this one.
+ */
+export function addersDiffer(width: i32): Formula {
+  let circuit = new Circuit();
+  let a = new FixedArray<Literal>(width, Literal.positive(0));
+  let b = new FixedArray<Literal>(width, Literal.positive(0));
+  for (let i in 0..width) {
+    a[i] = circuit.input();
+    b[i] = circuit.input();
+  }
+  let forward = circuit.add(a, b);
+  let backward = circuit.add(b, a);
+  for (let i in 0..forward.length) {
+    circuit.formula.push(circuit.xor(forward[i], backward[i]));
+  }
+  circuit.formula.endClause();
+  return circuit.formula;
+}
+
+/**
+ * An adder of `width` bits whose sum is fixed to `total`. Satisfiable
+ * when `total` is below 2 to the `width + 1`, by any two numbers that add
+ * up to it.
+ */
+export function adderReaches(width: i32, total: i32): Formula {
+  let circuit = new Circuit();
+  let a = new FixedArray<Literal>(width, Literal.positive(0));
+  let b = new FixedArray<Literal>(width, Literal.positive(0));
+  for (let i in 0..width) {
+    a[i] = circuit.input();
+    b[i] = circuit.input();
+  }
+  let sum = circuit.add(a, b);
+  for (let i in 0..sum.length) {
+    let bit = (total >> i & 1) == 1;
+    circuit.formula.add([if (bit) sum[i] else sum[i].negated()]);
+  }
+  return circuit.formula;
+}
