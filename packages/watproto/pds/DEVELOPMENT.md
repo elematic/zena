@@ -1,6 +1,6 @@
 # Development
 
-`packages/watproto/pds` is padstone, the PDS the Zena project's App View ([`packages/registry`](../../registry)) keeps its accounts on ([docs/design/package-manager.md](../../../docs/design/package-manager.md), "Managed accounts"). [docs/design/pds.md](../../../docs/design/pds.md) describes the reference implementation (`pds.js`, whose license is in `LICENSE-pds-js`), what is still missing, and the order of the work. The atproto libraries it is built on are in [`packages/atproto`](../../atproto).
+`packages/watproto/pds` is padstone, the PDS the Zena project's App View ([`packages/registry`](../../registry)) keeps its accounts on ([docs/design/package-manager.md](../../../docs/design/package-manager.md), "Managed accounts"). [docs/design/pds.md](../../../docs/design/pds.md) describes the reference implementation (`pds.js`, whose license is in `LICENSE-pds-js`), what is still missing, and the order of the work. The atproto libraries it is built on are in [`packages/watproto/atproto`](../atproto).
 
 ## Layout
 

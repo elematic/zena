@@ -29,7 +29,7 @@ first. When a pull request closes an item there, tick its box.
 ## Where code goes
 
 - General atproto code, which a client or another service could use too,
-  goes in `packages/atproto`: encodings, the data model, repositories,
+  goes in `packages/watproto/atproto`: encodings, the data model, repositories,
   identity, service auth, sessions. This package holds what only a PDS
   does: storage, accounts, serving repositories, and managed accounts.
   What only the App View does goes in `packages/registry`, which depends

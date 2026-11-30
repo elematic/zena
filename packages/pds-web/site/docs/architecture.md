@@ -2,7 +2,7 @@
 title: AT Protocol Architecture
 ---
 
-Zena's package manager is built directly on the [AT Protocol](https://atproto.com) (`packages/atproto`, `packages/package-manager`, `packages/registry` and `packages/pds`). Rather than inventing a bespoke registry database and authentication protocol, packages use standard atproto primitives: DIDs, handles, signed Merkle Search Tree (MST) repositories, DAG-CBOR records, and content-addressed blobs.
+Zena's package manager is built directly on the [AT Protocol](https://atproto.com) (`packages/watproto/atproto`, `packages/package-manager`, `packages/registry` and `packages/watproto/pds`). Rather than inventing a bespoke registry database and authentication protocol, packages use standard atproto primitives: DIDs, handles, signed Merkle Search Tree (MST) repositories, DAG-CBOR records, and content-addressed blobs.
 
 For the complete specification, see [`docs/design/package-manager.md`](https://github.com/elematic/zena/blob/main/docs/design/package-manager.md) in the Zena repository.
 

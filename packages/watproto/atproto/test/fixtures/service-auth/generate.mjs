@@ -1,7 +1,7 @@
 // Writes tokens.json: service-auth tokens signed with Node's crypto, an
 // ECDSA implementation independent of zena:crypto, for service-auth_test.
 //
-//   node packages/atproto/test/fixtures/service-auth/generate.mjs
+//   node packages/watproto/atproto/test/fixtures/service-auth/generate.mjs
 //
 // Each key is new, so running it again changes every token.
 import {generateKeyPairSync, sign} from 'node:crypto';

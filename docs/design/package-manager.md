@@ -1,7 +1,7 @@
 # Package Manager
 
 Status: **Proposed**, and partly built: the AT Protocol libraries
-(`packages/atproto`), the package records, source archives and fetching
+(`packages/watproto/atproto`), the package records, source archives and fetching
 (`packages/package-manager`), the compiler's reading of pinned packages,
 `zena pkg add`, `zena pkg update` and `zena pkg fetch`, `zena pkg login` with
 OAuth and with app passwords
@@ -2908,7 +2908,7 @@ across the scopes that belong to it, will join these (#988).
 
 ## What this needs
 
-- **`packages/atproto`**: identifier syntax, base encodings, CIDs,
+- **`packages/watproto/atproto`**: identifier syntax, base encodings, CIDs,
   DAG-CBOR, CAR, MST proofs, commit verification, P-256 and secp256k1
   signature verification, DID and handle resolution, and an XRPC client.
   Creating a `did:plc` package also needs signing.

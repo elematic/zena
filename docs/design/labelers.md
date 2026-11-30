@@ -235,7 +235,7 @@ a build should not wait on the App View.
 
 - **Labels.** `atproto/label` signs and checks labels against vectors made
   with the reference implementation's label signing, whose package and
-  version are recorded beside them, as `packages/atproto/test/fixtures/`
+  version are recorded beside them, as `packages/watproto/atproto/test/fixtures/`
   records its other vectors.
 - **The labeler.** Its tests run it in memory with a software key:
   labeling, negation, expiry, `queryLabels` patterns and paging, and the

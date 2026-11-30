@@ -71,7 +71,7 @@ account's `did:plc` genesis operation), `uploadArtifact`, `publish`,
 checked with a service-auth token and the caller's role, and
 `createAutomationAccount`, whose accounts sign in with their app password.
 The limits on creating accounts, and the other methods, are still to do. The atproto libraries it needs
-are in `packages/atproto`, because the package manager needed them first:
+are in `packages/watproto/atproto`, because the package manager needed them first:
 the data model, DAG-CBOR, CIDs, CAR, the MST, commits and their proofs,
 P-256 and secp256k1 signatures and `did:key`, DID and handle resolution, an
 XRPC client, service-auth tokens and password sessions. Milestones 2 to 4
@@ -171,7 +171,7 @@ and tenants are therefore designed here. Open questions:
 
 ## What Zena is missing
 
-The standard library and `packages/atproto` have what the first endpoints
+The standard library and `packages/watproto/atproto` have what the first endpoints
 need: an HTTP server with streaming bodies, async functions and streams,
 JSON, SHA-256, HMAC and HKDF, ECDSA on both curves, base encodings, random
 bytes, Firestore and Cloud Storage clients (`google-cloud/firestore`,
@@ -192,16 +192,16 @@ Each milestone ends with tests that pass, so the port is checked as it
 grows. Milestones 1 to 4 are done.
 
 1. **Skeleton.** The server answers `/` and `/xrpc/_health`.
-2. **Data model**, in `packages/atproto`: base encodings, varints,
+2. **Data model**, in `packages/watproto/atproto`: base encodings, varints,
    CID, DAG-CBOR, and the syntax of DIDs, handles, NSIDs and AT-URIs.
    Tested with the syntax and data-model vectors in
    [atproto-interop-tests](https://github.com/bluesky-social/atproto-interop-tests).
-3. **Cryptography**, in `packages/atproto`: HMAC-SHA256, P-256 and
+3. **Cryptography**, in `packages/watproto/atproto`: HMAC-SHA256, P-256 and
    secp256k1 ECDSA, `did:key`, and JWT signing and verification. pds.js
    signs with P-256 by default. secp256k1 is needed for accounts that
    bring a secp256k1 signing key and for verifying service-auth tokens
    signed with one. Tested with the interop crypto vectors.
-4. **Repository**, in `packages/atproto`: MST, commits and CAR. Tested with
+4. **Repository**, in `packages/watproto/atproto`: MST, commits and CAR. Tested with
    the interop MST and commit-proof vectors.
 5. **Storage ports and the first endpoints.** An in-memory adapter for the
    storage ports, accounts kept in storage, writing records into an

@@ -15,7 +15,7 @@ When a pull request closes an item there, tick its box.
 
 - This package holds what only the App View does. What a PDS does goes in
   `packages/watproto/pds`, which this package imports (`pds:`) and which never
-  imports it; general atproto code goes in `packages/atproto`.
+  imports it; general atproto code goes in `packages/watproto/atproto`.
 - XRPC routes go in `src/xrpc/`, one module per area of the App View's
   methods, which `xrpc/routes.zena` adds. `server.zena` puts them, the
   PDS's routes and the pages in `src/web/` together. A method's route is
