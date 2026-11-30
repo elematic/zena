@@ -24,6 +24,7 @@ import {I64_MAX} from 'zena:math';
 import {Answer, Literal, Proof, ProofChecker, Solver} from 'zena-lang:sat';
 import {BitBlaster} from './bit-blaster.zena';
 import {Evaluation} from './evaluate.zena';
+import {Rewriter} from './rewriter.zena';
 import {Term, Terms} from './term.zena';
 
 let NO_TERMS = new FixedArray<Term>(0, 0 as Term);
@@ -43,11 +44,26 @@ final class Engine {
   new(this.proof, this.checker, this.solver, this.blaster);
 }
 
-function makeEngine(terms: Terms, isChecked: boolean) {
+/**
+ * How a solver works. Both are on unless turned off.
+ *
+ * - `isChecked`: confirm each answer, as `SmtSolver` describes.
+ * - `rewrites`: simplify each formula with `Rewriter` before it is turned
+ *   into clauses.
+ */
+export type SolverOptions = {isChecked?: boolean, rewrites?: boolean};
+
+function makeEngine(terms: Terms, options: SolverOptions) {
+  let {isChecked = true} = options;
   let proof = if (isChecked) new Proof() else null;
   let checker = if (isChecked) new ProofChecker() else null;
   let solver = new Solver(proof);
   return new Engine(proof, checker, solver, new BitBlaster(terms, solver, checker));
+}
+
+function makeRewriter(terms: Terms, options: SolverOptions): Rewriter | null {
+  let {rewrites = true} = options;
+  return if (rewrites) new Rewriter(terms) else null;
 }
 
 /**
@@ -58,27 +74,29 @@ function makeEngine(terms: Terms, isChecked: boolean) {
  * assumptions hold for that call only, so one solver answers many
  * questions about the same asserted facts and keeps what it learned.
  *
- * A solver made with `isChecked` confirms its own answers and throws a
- * `SolverError` if one does not hold up:
+ * A checked solver, which is what `new SmtSolver(terms)` makes, confirms
+ * its own answers and throws a `SolverError` if one does not hold up:
  *
- * - after `Satisfiable`, every asserted and assumed formula is evaluated
- *   on the values found, by `Evaluation`, which shares nothing with the
- *   search, and every term's value is compared with the bits the SAT
- *   solver gave it;
+ * - after `Satisfiable`, every asserted and assumed formula, as it was
+ *   given and before any rewriting, is evaluated on the values found, by
+ *   `Evaluation`, which shares nothing with the search, and every term's
+ *   value is compared with the bits the SAT solver gave it;
  * - after `Unsatisfiable`, the SAT solver's proof is replayed by
  *   `ProofChecker`.
  */
 export final class SmtSolver {
   #terms: Terms;
   #engine: Engine;
+  #rewriter: Rewriter | null;
   #asserted = new GrowableArray<Term>();
   var #assumptions = NO_TERMS;
   var #assumptionLiterals = new FixedArray<Literal>(0, Literal.positive(0));
   var #evaluation: Evaluation | null = null;
 
-  new(terms: Terms, isChecked: boolean = true)
+  new(terms: Terms, options: SolverOptions = {})
     : #terms = terms,
-      #engine = makeEngine(terms, isChecked);
+      #engine = makeEngine(terms, options),
+      #rewriter = makeRewriter(terms, options);
 
   /** How many variables the SAT solver has. */
   satVariableCount: i32 {
@@ -105,7 +123,13 @@ export final class SmtSolver {
   assert(formula: Term): void requires (this.#terms.sort(formula).isBoolean) {
     this.#evaluation = null;
     this.#asserted.push(formula);
-    this.#engine.blaster.assert(formula);
+    this.#engine.blaster.assert(this.#prepared(formula));
+  }
+
+  /** The formula the clauses are made from: `formula`, simplified when the solver rewrites. */
+  #prepared(formula: Term): Term {
+    let rewriter = this.#rewriter;
+    return if (rewriter != null) rewriter.rewrite(formula) else formula;
   }
 
   /**
@@ -124,7 +148,7 @@ export final class SmtSolver {
     this.#evaluation = null;
     let literals = new FixedArray<Literal>(assumptions.length, Literal.positive(0));
     for (var index = 0; index < assumptions.length; index += 1) {
-      literals[index] = engine.blaster.literalOf(assumptions[index]);
+      literals[index] = engine.blaster.literalOf(this.#prepared(assumptions[index]));
     }
     this.#assumptions = assumptions;
     this.#assumptionLiterals = literals;

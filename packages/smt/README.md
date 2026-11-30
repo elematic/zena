@@ -65,21 +65,41 @@ keeps what it learned between them.
 
 ## Checked answers
 
-A solver is checked unless made with `new SmtSolver(terms, false)`. A
-checked solver confirms each answer and throws a `SolverError` if one
-does not hold up:
+A solver is checked unless made with
+`new SmtSolver(terms, {isChecked: false})`. A checked solver confirms
+each answer and throws a `SolverError` if one does not hold up:
 
 - A satisfying assignment is run through `Evaluation`, which computes
   each term's value directly from its meaning and shares no code with
-  the search. Every asserted and assumed formula has to come out true,
-  and every term has to get the value its clauses gave it.
+  the search. Every asserted and assumed formula, as it was given, has
+  to come out true, and every term has to get the value its clauses gave
+  it.
 - An "unsatisfiable" answer comes with the SAT solver's proof, which
   `ProofChecker` of `zena-lang:sat` replays.
+
+## Rewriting
+
+A solver simplifies each formula before turning it into clauses, unless
+made with `{rewrites: false}`. `Rewriter` does it, and can be used
+alone:
+
+```zena
+let rewriter = new Rewriter(terms);
+rewriter.rewrite(terms.add(terms.add(x, one), one)); // x + 2
+rewriter.rewrite(terms.unsignedLess(x, x)); // false
+```
+
+The rewritten term has the same value as the original under every
+assignment. A term without variables becomes a constant. The other
+rules each look at one operation: an argument that is zero, one or all
+ones, two arguments that are the same term or each other's negation, a
+slice of a slice, constants in a chain of additions.
 
 ## What is fast and what is not
 
 `bench/queries.zena` proves a few claims and prints what each cost.
-Unchecked, at `-O2` on wasmtime:
+Unchecked, at `-O2` on wasmtime, with or without rewriting, which makes
+no difference to these:
 
 | Claim                                                    | Width | Conflicts | Time     |
 | -------------------------------------------------------- | ----- | --------- | -------- |
@@ -95,9 +115,11 @@ Unchecked, at `-O2` on wasmtime:
 Additions, comparisons, shifts and division by a constant are cheap at
 any width. A claim that two multiplications, or a multiplication and a
 division, agree is a search whose size multiplies with each added bit:
-the last row is seventy times the row above it for two more bits. Such
-claims need rewriting before the search, which is not built yet, or a
-conflict budget and another way to prove them.
+the last row is seventy times the row above it for two more bits. The
+rewriter's rules look at one operation at a time and do not see that the
+two sides of such a claim are the same polynomial. A rule that does is
+the next step; until then such claims need a conflict budget and another
+way to prove them.
 
 Checking the answers roughly doubles the time.
 

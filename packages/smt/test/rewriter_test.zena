@@ -1,0 +1,273 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {fixed} from 'zena:core';
+import {Answer, Evaluation, Rewriter, SmtSolver, Sort, Term, TermKind, Terms} from 'zena-lang:smt';
+import {Random, TermGenerator} from './random-terms.zena';
+
+let WIDTHS = [1, 2, 3, 5, 8, 13, 32, 64];
+
+/** Terms to write the rules' cases with: two booleans, two bytes, and constants. */
+final class Fixture {
+  terms = new Terms();
+  rewriter: Rewriter;
+  p: Term;
+  q: Term;
+  x: Term;
+  y: Term;
+  yes: Term;
+  no: Term;
+  zero: Term;
+  one: Term;
+  ones: Term;
+
+  new()
+    : rewriter = new Rewriter(this.terms),
+      p = this.terms.variable('p', Sort.boolean()),
+      q = this.terms.variable('q', Sort.boolean()),
+      x = this.terms.variable('x', Sort.bitVector(8)),
+      y = this.terms.variable('y', Sort.bitVector(8)),
+      yes = this.terms.booleanConstant(true),
+      no = this.terms.booleanConstant(false),
+      zero = this.terms.bitVectorConstant(0, 8),
+      one = this.terms.bitVectorConstant(1, 8),
+      ones = this.terms.bitVectorConstant(255, 8);
+
+  /** Whether `term` is rewritten to `expected`. */
+  gives(term: Term, expected: Term): boolean {
+    return this.rewriter.rewrite(term) == expected;
+  }
+
+  byte(value: i64): Term {
+    return this.terms.bitVectorConstant(value, 8);
+  }
+}
+
+export let tests = suite('zena-lang:smt/rewriter', () => {
+  test('a term without variables becomes a constant', () => {
+    let f = new Fixture();
+    let terms = f.terms;
+    isTrue(f.gives(terms.add(f.byte(200), f.byte(100)), f.byte(44)));
+    isTrue(f.gives(terms.multiply(f.byte(7), f.byte(6)), f.byte(42)));
+    isTrue(f.gives(terms.signedDivide(f.byte(-7), f.byte(2)), f.byte(-3)));
+    isTrue(f.gives(terms.unsignedLess(f.byte(3), f.byte(200)), f.yes));
+    isTrue(f.gives(terms.signedLess(f.byte(3), f.byte(200)), f.no));
+    isTrue(f.gives(terms.extract(f.byte(178), 7, 4), terms.bitVectorConstant(11, 4)));
+    isTrue(f.gives(terms.signExtend(f.byte(178), 16), terms.bitVectorConstant(65458, 16)));
+    isTrue(f.gives(terms.not(terms.equal(f.byte(1), f.byte(2))), f.yes));
+    // Constants deep inside a term fold, and what is left is rewritten.
+    isTrue(f.gives(terms.add(f.x, terms.subtract(f.byte(5), f.byte(5))), f.x));
+  });
+
+  test('boolean rules', () => {
+    let f = new Fixture();
+    let terms = f.terms;
+    let notP = terms.not(f.p);
+    isTrue(f.gives(terms.not(notP), f.p));
+    isTrue(f.gives(terms.and(f.p, f.yes), f.p));
+    isTrue(f.gives(terms.and(f.p, f.no), f.no));
+    isTrue(f.gives(terms.and(f.p, f.p), f.p));
+    isTrue(f.gives(terms.and(f.p, notP), f.no));
+    isTrue(f.gives(terms.or(f.p, f.no), f.p));
+    isTrue(f.gives(terms.or(f.p, f.yes), f.yes));
+    isTrue(f.gives(terms.or(notP, f.p), f.yes));
+    isTrue(f.gives(terms.xor(f.p, f.no), f.p));
+    isTrue(f.gives(terms.xor(f.p, f.yes), notP));
+    isTrue(f.gives(terms.xor(f.p, f.p), f.no));
+    isTrue(f.gives(terms.xor(f.p, notP), f.yes));
+    isTrue(f.gives(terms.implies(f.p, f.p), f.yes));
+    isTrue(f.gives(terms.equal(f.p, f.p), f.yes));
+    isTrue(f.gives(terms.equal(f.p, f.yes), f.p));
+    isTrue(f.gives(terms.equal(f.no, f.p), notP));
+    isTrue(f.gives(terms.equal(f.p, notP), f.no));
+    isTrue(f.gives(terms.and(f.p, f.q), terms.and(f.p, f.q)));
+  });
+
+  test('rules for a choice', () => {
+    let f = new Fixture();
+    let terms = f.terms;
+    isTrue(f.gives(terms.ifThenElse(f.yes, f.x, f.y), f.x));
+    isTrue(f.gives(terms.ifThenElse(f.no, f.x, f.y), f.y));
+    isTrue(f.gives(terms.ifThenElse(f.p, f.x, f.x), f.x));
+    isTrue(f.gives(terms.ifThenElse(terms.not(f.p), f.x, f.y), terms.ifThenElse(f.p, f.y, f.x)));
+    isTrue(f.gives(terms.ifThenElse(f.p, f.yes, f.no), f.p));
+    isTrue(f.gives(terms.ifThenElse(f.p, f.no, f.yes), terms.not(f.p)));
+    isTrue(f.gives(terms.ifThenElse(f.p, f.yes, f.q), terms.or(f.p, f.q)));
+    isTrue(f.gives(terms.ifThenElse(f.p, f.q, f.no), terms.and(f.p, f.q)));
+    isTrue(f.gives(terms.ifThenElse(f.p, f.no, f.q), terms.and(terms.not(f.p), f.q)));
+    isTrue(f.gives(terms.ifThenElse(f.p, f.q, f.yes), terms.or(terms.not(f.p), f.q)));
+  });
+
+  test('bitwise rules', () => {
+    let f = new Fixture();
+    let terms = f.terms;
+    let notX = terms.bitNot(f.x);
+    isTrue(f.gives(terms.bitNot(notX), f.x));
+    isTrue(f.gives(terms.bitAnd(f.x, f.zero), f.zero));
+    isTrue(f.gives(terms.bitAnd(f.x, f.ones), f.x));
+    isTrue(f.gives(terms.bitAnd(f.x, f.x), f.x));
+    isTrue(f.gives(terms.bitAnd(f.x, notX), f.zero));
+    isTrue(f.gives(terms.bitOr(f.x, f.zero), f.x));
+    isTrue(f.gives(terms.bitOr(f.x, f.ones), f.ones));
+    isTrue(f.gives(terms.bitOr(f.x, notX), f.ones));
+    isTrue(f.gives(terms.bitXor(f.x, f.zero), f.x));
+    isTrue(f.gives(terms.bitXor(f.x, f.ones), notX));
+    isTrue(f.gives(terms.bitXor(f.x, f.x), f.zero));
+    isTrue(f.gives(terms.bitXor(notX, f.x), f.ones));
+  });
+
+  test('arithmetic rules', () => {
+    let f = new Fixture();
+    let terms = f.terms;
+    isTrue(f.gives(terms.negate(terms.negate(f.x)), f.x));
+    isTrue(f.gives(terms.add(f.x, f.zero), f.x));
+    isTrue(f.gives(terms.add(f.x, terms.negate(f.x)), f.zero));
+    isTrue(f.gives(terms.subtract(f.x, f.zero), f.x));
+    isTrue(f.gives(terms.subtract(f.x, f.x), f.zero));
+    isTrue(f.gives(terms.subtract(f.zero, f.x), terms.negate(f.x)));
+    isTrue(f.gives(terms.multiply(f.x, f.zero), f.zero));
+    isTrue(f.gives(terms.multiply(f.one, f.x), f.x));
+    isTrue(f.gives(terms.unsignedDivide(f.x, f.one), f.x));
+    isTrue(f.gives(terms.signedDivide(f.x, f.one), f.x));
+    isTrue(f.gives(terms.unsignedRemainder(f.x, f.one), f.zero));
+    isTrue(f.gives(terms.signedRemainder(f.x, f.zero), f.x));
+    isTrue(f.gives(terms.unsignedRemainder(f.x, f.zero), f.x));
+    // Dividing by zero has a value, and it is not the dividend.
+    isFalse(f.gives(terms.unsignedDivide(f.x, f.zero), f.x));
+  });
+
+  test('constant steps of a sum are one step', () => {
+    let f = new Fixture();
+    let terms = f.terms;
+    let plusThree = terms.add(terms.add(terms.add(f.x, f.one), f.one), f.one);
+    isTrue(f.gives(plusThree, terms.add(f.x, f.byte(3))));
+    isTrue(f.gives(terms.subtract(terms.add(f.x, f.byte(5)), f.byte(2)), terms.add(f.x, f.byte(3))));
+    isTrue(f.gives(terms.subtract(terms.add(f.x, f.byte(5)), f.byte(5)), f.x));
+    isTrue(f.gives(terms.add(f.byte(250), terms.add(f.byte(10), f.x)), terms.add(f.x, f.byte(4))));
+    isTrue(f.gives(terms.subtract(f.x, f.one), terms.add(f.x, f.ones)));
+  });
+
+  test('shift rules', () => {
+    let f = new Fixture();
+    let terms = f.terms;
+    isTrue(f.gives(terms.shiftLeft(f.x, f.zero), f.x));
+    isTrue(f.gives(terms.arithmeticShiftRight(f.x, f.zero), f.x));
+    isTrue(f.gives(terms.logicalShiftRight(f.zero, f.y), f.zero));
+    isTrue(f.gives(terms.shiftLeft(f.x, f.byte(8)), f.zero));
+    isTrue(f.gives(terms.logicalShiftRight(f.x, f.byte(200)), f.zero));
+    // An arithmetic shift past the width leaves the sign, which is not a constant.
+    let far = terms.arithmeticShiftRight(f.x, f.byte(8));
+    isTrue(f.gives(far, far));
+    let near = terms.shiftLeft(f.x, f.byte(7));
+    isTrue(f.gives(near, near));
+  });
+
+  test('slice rules', () => {
+    let f = new Fixture();
+    let terms = f.terms;
+    isTrue(f.gives(terms.extract(f.x, 7, 0), f.x));
+    isTrue(f.gives(terms.extract(terms.extract(f.x, 6, 2), 3, 1), terms.extract(f.x, 5, 3)));
+    let joined = terms.concat(f.x, f.y);
+    isTrue(f.gives(terms.extract(joined, 7, 0), f.y));
+    isTrue(f.gives(terms.extract(joined, 15, 8), f.x));
+    isTrue(f.gives(terms.extract(joined, 5, 2), terms.extract(f.y, 5, 2)));
+    isTrue(f.gives(terms.extract(joined, 12, 9), terms.extract(f.x, 4, 1)));
+    let across = terms.extract(joined, 9, 6);
+    isTrue(f.gives(across, across));
+    isTrue(f.gives(terms.extract(terms.zeroExtend(f.x, 16), 7, 0), f.x));
+    isTrue(f.gives(terms.extract(terms.signExtend(f.x, 16), 6, 1), terms.extract(f.x, 6, 1)));
+    let sign = terms.extract(terms.signExtend(f.x, 16), 9, 8);
+    isTrue(f.gives(sign, sign));
+  });
+
+  test('comparison rules', () => {
+    let f = new Fixture();
+    let terms = f.terms;
+    isTrue(f.gives(terms.equal(f.x, f.x), f.yes));
+    isTrue(f.gives(terms.unsignedLess(f.x, f.x), f.no));
+    isTrue(f.gives(terms.unsignedLessOrEqual(f.x, f.x), f.yes));
+    isTrue(f.gives(terms.signedLess(f.x, f.x), f.no));
+    isTrue(f.gives(terms.signedLessOrEqual(f.x, f.x), f.yes));
+    isTrue(f.gives(terms.unsignedLess(f.x, f.zero), f.no));
+    isTrue(f.gives(terms.unsignedLess(f.ones, f.x), f.no));
+    isTrue(f.gives(terms.unsignedLessOrEqual(f.zero, f.x), f.yes));
+    isTrue(f.gives(terms.unsignedLessOrEqual(f.x, f.ones), f.yes));
+    // Signed numbers go below zero.
+    let belowZero = terms.signedLess(f.x, f.zero);
+    isTrue(f.gives(belowZero, belowZero));
+  });
+
+  test('a rewritten term is rewritten to itself', () => {
+    let f = new Fixture();
+    let terms = f.terms;
+    let term = terms.ifThenElse(
+      terms.not(f.p), terms.add(terms.add(f.x, f.one), f.one), terms.bitAnd(f.y, f.ones)
+    );
+    let once = f.rewriter.rewrite(term);
+    isTrue(f.rewriter.rewrite(once) == once);
+    isTrue(terms.kind(once) == TermKind.IfThenElse);
+    isTrue(terms.first(once) == f.p);
+  });
+
+  test('a deep term is rewritten without deep calls', () => {
+    let f = new Fixture();
+    let terms = f.terms;
+    var sum = f.x;
+    for (var i = 0; i < 100000; i += 1) {
+      sum = terms.add(terms.bitXor(sum, f.y), f.one);
+    }
+    let rewritten = f.rewriter.rewrite(sum);
+    isTrue(terms.kind(rewritten) == TermKind.Add);
+  });
+
+  test('random terms keep their values when rewritten', () => {
+    let random = new Random(424242);
+    for (var trial = 0; trial < 3000; trial += 1) {
+      let width = WIDTHS[trial % WIDTHS.length];
+      let terms = new Terms();
+      let generator = new TermGenerator(terms, width, random, true);
+      let depth = 1 + (trial % 4);
+      let vector = generator.vector(depth);
+      let flag = generator.flag(depth);
+      let rewriter = new Rewriter(terms);
+      let simplerVector = rewriter.rewrite(vector);
+      let simplerFlag = rewriter.rewrite(flag);
+      for (var sample = 0; sample < 8; sample += 1) {
+        let evaluation = new Evaluation(terms);
+        for (let variable in generator.vectors) {
+          // Small values and values near the top are where rules go wrong.
+          let kind = random.below(4);
+          let value = if (kind == 0) {
+            (random.below(3) as i64) - 1
+          } else {
+            random.bits()
+          };
+          evaluation.set(variable, value);
+        }
+        for (let variable in generator.flags) {
+          evaluation.setBoolean(variable, random.below(2) == 0);
+        }
+        equal(evaluation.value(simplerVector), evaluation.value(vector));
+        equal(evaluation.value(simplerFlag), evaluation.value(flag));
+      }
+    }
+  });
+
+  test('a solver that rewrites gives the answers of one that does not', () => {
+    let random = new Random(99);
+    for (var trial = 0; trial < 150; trial += 1) {
+      let width = WIDTHS[trial % 6];
+      let terms = new Terms();
+      let generator = new TermGenerator(terms, width, random, true);
+      let flag = generator.flag(1 + (trial % 3));
+      let plain = new SmtSolver(terms, {rewrites: false});
+      let rewriting = new SmtSolver(terms);
+      let expected = plain.check(fixed([flag]));
+      isTrue(rewriting.check(fixed([flag])) == expected);
+      if (expected == Answer.Satisfiable) {
+        // Each solver's assignment makes the formula, as given, true.
+        isTrue(rewriting.isTrue(flag));
+        isTrue(plain.isTrue(flag));
+      }
+    }
+  });
+});
