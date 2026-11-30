@@ -13,7 +13,7 @@ import {
   NumberLiteral, UnaryExpression,
 } from '../../ast.zena';
 import {
-  AnyRefType, BooleanType, ClassType, EqRefType, F32Type, F64Type,
+  AnyRefType, ArrayType, BooleanType, ClassType, EqRefType, F32Type, F64Type,
   I32Type, I64Type, InterfaceType, NullType, RecordType, Type, TypeParameterType,
   TupleType, U32Type, U64Type, UnionType, baseType,
   typeToString, isNarrowIntType, isUnsignedIntType, narrowIntBits,
@@ -25,13 +25,18 @@ import {
   isExternValType, isRefValType, refTargetOf, valTypeEquals,
 } from '../wasm.zena';
 import { WasmStruct } from '../wasm-module.zena';
-import { InlineLayout, eraseTypeParameters, getNonNullableType, inlineLayoutOf, typeToValTypeWithSub } from '../type-mapping.zena';
+import {
+  InlineLayout, eraseTypeParameters, getNonNullableType, inlineLayoutOf,
+  typeToValTypeWithSub, unwrapExtensionForEq, unwrapExtensionType,
+} from '../type-mapping.zena';
 import { getClassKey, parseFloatLiteral, parseI64OrU64Literal, unwrapAliases } from '../codegen-utils.zena';
 import { IrOp } from './ir.zena';
 import {
   LoweringContext, ZirUnsupported, noValues, oneValue, twoValues,
 } from './lowering-context.zena';
-import { lowerClassEquality, lowerErasedEq, lowerInlineEq, lowerValueEq } from './equality.zena';
+import {
+  lowerClassEquality, lowerErasedEq, lowerExtensionEquality, lowerInlineEq, lowerValueEq,
+} from './equality.zena';
 import { valueEqOperand } from '../value-equality.zena';
 import { lowerNullishCoalesce } from './control-flow.zena';
 import { lowerBigIntLiteral } from './templates.zena';
@@ -242,12 +247,45 @@ function refIdentityEqType(tIn: Type): boolean {
     }
     t = baseType(nonNull);
   }
+  if (t is ArrayType) {
+    return true;
+  }
   if (t is ClassType) {
-    return !t.members.has('==');
+    return !t.isExtension && !t.members.has('==');
   }
   // An interface value's class is not known statically: its `==` is the
   // runtime class's, through the erased comparison.
   return false;
+}
+
+/**
+ * The extension class declaring (or inheriting) `operator ==` when `tIn` is
+ * that extension class or `Ext | null`; else null.
+ */
+function extensionEqClassOf(cx: LoweringContext, tIn: Type): ClassType | null {
+  var t = unwrapAliases(tIn);
+  if (t is UnionType) {
+    var nonNull: Type | null = null;
+    var count = 0;
+    for (let m in t.types) {
+      if (!(m is NullType)) {
+        nonNull = m;
+        count += 1;
+      }
+    }
+    if (count != 1 || nonNull == null) {
+      return null;
+    }
+    t = baseType(unwrapAliases(nonNull));
+  }
+  if (!(t is ClassType)) {
+    return null;
+  }
+  let ct = eraseTypeParameters(cx.wasm, t) as ClassType;
+  if (!ct.isExtension || !ct.members.has('==')) {
+    return null;
+  }
+  return ct;
 }
 
 /**
@@ -420,13 +458,39 @@ export function lowerBinary(cx: LoweringContext, bin: BinaryExpression): i32 {
   // virtually there). String concat and String equality are the
   // dominant users.
   let leftBase = substitutedBaseType(cx, bin.left);
+  let isEqOp = bin.operator == "==" || bin.operator == "!=";
+  // Extension classes are erased at runtime: one declaring (or inheriting)
+  // `operator ==` dispatches to it; one without compares as its `on` type.
+  let eqLeft: Type | null = if (isEqOp && leftBase != null) {
+    unwrapExtensionForEq(cx.wasm, leftBase)
+  } else {
+    null
+  };
+  if (isEqOp && eqLeft != null) {
+    let extEqCt = extensionEqClassOf(cx, eqLeft);
+    if (extEqCt != null) {
+      let left = lowerExpr(cx, bin.left, null);
+      let right = lowerExpr(cx, bin.right, null);
+      let chosenFt = cx.func.model.getResolvedOverload(bin);
+      let same = lowerExtensionEquality(cx, left, right, extEqCt, chosenFt);
+      if (bin.operator == "!=") {
+        return cx.b.emit(IrOp.i32_eqz, new ValTypeI32(), same, -1);
+      }
+      return same;
+    }
+  }
+  let eqRight: Type | null = if (isEqOp && eqLeft != null) {
+    let rightBase = substitutedBaseType(cx, bin.right);
+    if (rightBase != null) unwrapExtensionType(cx.wasm, rightBase) else null
+  } else {
+    null
+  };
   // `==` on an inline tuple or union compares slot by slot, both operands
   // in the inline one's layout, so neither is boxed (#812).
-  if ((bin.operator == "==" || bin.operator == "!=") && leftBase != null) {
-    let rightType = substitutedBaseType(cx, bin.right);
-    let leftLayout = inlineLayoutOf(cx.wasm, leftBase);
+  if (isEqOp && eqLeft != null) {
+    let leftLayout = inlineLayoutOf(cx.wasm, eqLeft);
     let layout = leftLayout ??
-        (if (rightType != null) inlineLayoutOf(cx.wasm, rightType) else null);
+        (if (eqRight != null) inlineLayoutOf(cx.wasm, eqRight) else null);
     if (layout != null) {
       let shape = layout;
       let left = lowerIntoSlots(cx, bin.left, shape, shape.slots);
@@ -441,8 +505,8 @@ export function lowerBinary(cx: LoweringContext, bin: BinaryExpression): i32 {
   // `==` on a class is a virtual call whose root default is identity
   // (equality.md, "Virtual equality with an identity default"); null
   // operands compare first.
-  if ((bin.operator == "==" || bin.operator == "!=") && leftBase != null) {
-    let eqCt = equalityClassOf(cx, leftBase);
+  if (isEqOp && eqLeft != null) {
+    let eqCt = equalityClassOf(cx, eqLeft);
     if (eqCt != null) {
       let left = lowerExpr(cx, bin.left, null);
       let right = lowerExpr(cx, bin.right, null);
@@ -458,13 +522,11 @@ export function lowerBinary(cx: LoweringContext, bin: BinaryExpression): i32 {
   }
   // `==` on records and tuples compares them by value, field by field
   // (equality.md, "Structural equality for records and tuples").
-  if ((bin.operator == "==" || bin.operator == "!=") && leftBase != null) {
-    let rightBase = substitutedBaseType(cx, bin.right);
-    if (rightBase != null && valueEqOperand(leftBase) != null &&
-        valueEqOperand(rightBase as Type) != null) {
-      let left = lowerValueEqOperand(cx, bin.left, leftBase);
-      let right = lowerValueEqOperand(cx, bin.right, rightBase as Type);
-      let same = lowerValueEq(cx, leftBase, left, rightBase as Type, right);
+  if (isEqOp && eqLeft != null && eqRight != null) {
+    if (valueEqOperand(eqLeft) != null && valueEqOperand(eqRight) != null) {
+      let left = lowerValueEqOperand(cx, bin.left, eqLeft);
+      let right = lowerValueEqOperand(cx, bin.right, eqRight);
+      let same = lowerValueEq(cx, eqLeft, left, eqRight, right);
       if (bin.operator == "!=") {
         return cx.b.emit(IrOp.i32_eqz, new ValTypeI32(), same, -1);
       }
@@ -508,10 +570,8 @@ export function lowerBinary(cx: LoweringContext, bin: BinaryExpression): i32 {
   // == / != on ERASED operands (an unbounded T, anyref, eqref):
   // streaming's runtime type-dispatch diamond — identity, then
   // null, then String content, then boxed-primitive unwraps.
-  if ((bin.operator == "==" || bin.operator == "!=") &&
-      leftBase != null) {
-    if (leftBase is TypeParameterType || leftBase is AnyRefType ||
-        leftBase is EqRefType) {
+  if (isEqOp && eqLeft != null) {
+    if (eqLeft is TypeParameterType || eqLeft is AnyRefType || eqLeft is EqRefType) {
       let left = lowerExpr(cx, bin.left, null);
       let right = lowerExpr(cx, bin.right, null);
       if (!isRefValType(cx.valueTypeOf(left)) ||
@@ -531,19 +591,16 @@ export function lowerBinary(cx: LoweringContext, bin: BinaryExpression): i32 {
   // unions strip their null before the check, so `Node | null`
   // compares by identity while `String | null` keeps bailing (its
   // non-null member owns an ==).
-  if ((bin.operator == "==" || bin.operator == "!=") &&
-      leftBase != null &&
-      refIdentityEqType(leftBase)) {
+  if (isEqOp && eqLeft != null && refIdentityEqType(eqLeft)) {
     var left = lowerExpr(cx, bin.left, null);
     var right = lowerExpr(cx, bin.right, null);
     if (!isRefValType(cx.valueTypeOf(left)) ||
         !isRefValType(cx.valueTypeOf(right))) {
       bail(cx, 'identity compare on non-refs');
     }
-    left = cx.unwrapFatPointer(leftBase, left);
-    let rBase = substitutedBaseType(cx, bin.right);
-    if (rBase != null) {
-      right = cx.unwrapFatPointer(rBase, right);
+    left = cx.unwrapFatPointer(eqLeft, left);
+    if (eqRight != null) {
+      right = cx.unwrapFatPointer(eqRight, right);
     }
     let same = cx.b.binary(IrOp.ref_eq, new ValTypeI32(), left, right);
     if (bin.operator == "!=") {
@@ -558,9 +615,9 @@ export function lowerBinary(cx: LoweringContext, bin: BinaryExpression): i32 {
   // String (their runtime values ARE Strings, so the diamond's
   // ref.test finds them), records and tuples (identity; records
   // through their instances), ByteArray, and ref-only unions.
-  if (bin.operator == "==" || bin.operator == "!=") {
-    let lb2 = substitutedBaseType(cx, bin.left);
-    let rb2 = substitutedBaseType(cx, bin.right);
+  if (isEqOp) {
+    let lb2 = eqLeft;
+    let rb2 = eqRight;
     let lvt = if (lb2 != null) typeToValTypeWithSub(cx.wasm, lb2, cx.func) else null;
     let rvt = if (rb2 != null) typeToValTypeWithSub(cx.wasm, rb2, cx.func) else null;
     if (lvt is ValTypeV128 && rvt is ValTypeV128) {

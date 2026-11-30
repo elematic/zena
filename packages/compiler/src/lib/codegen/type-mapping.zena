@@ -34,6 +34,64 @@ export function getInterfaceTypeParameters(it: InterfaceType): Array<TypeParamet
 }
 
 /**
+ * Peels extension classes that declare (or inherit) no `operator ==` to
+ * their substituted `on` type, preserving nullable unions. Extension classes
+ * are erased at runtime, so without an `operator ==` of their own, `==`
+ * compares them as their underlying type.
+ */
+export function unwrapExtensionForEq(wasm: WasmModule, tIn: Type): Type {
+  return unwrapExtensionInner(wasm, tIn, true);
+}
+
+/**
+ * Peels extension classes unconditionally to their substituted `on` type,
+ * preserving nullable unions, for representation-level operations like
+ * fat-pointer unwrapping.
+ */
+export function unwrapExtensionType(wasm: WasmModule, tIn: Type): Type {
+  return unwrapExtensionInner(wasm, tIn, false);
+}
+
+function unwrapExtensionInner(wasm: WasmModule, tIn: Type, stopAtEq: boolean): Type {
+  var cur = baseType(unwrapAliases(tIn));
+  var depth = 0;
+  while (depth < 8 && cur is ClassType) {
+    let ct = cur;
+    if (!ct.isExtension || ct.onType == null || (stopAtEq && ct.members.has('=='))) {
+      break;
+    }
+    let subOn = substituteTypeParamsInCodegen(wasm,
+        getClassTypeParameters(ct), ct.typeArguments, ct.onType as Type);
+    cur = baseType(unwrapAliases(subOn));
+    depth += 1;
+  }
+  if (cur is UnionType) {
+    var changed = false;
+    for (let m in cur.types) {
+      if (unwrapExtensionInner(wasm, m, stopAtEq) !== m) {
+        changed = true;
+        break;
+      }
+    }
+    if (changed) {
+      let members = new GrowableArray<Type>();
+      for (let m in cur.types) {
+        let um = unwrapExtensionInner(wasm, m, stopAtEq);
+        if (um is UnionType) {
+          for (let inner in um.types) {
+            members.push(inner);
+          }
+        } else {
+          members.push(um);
+        }
+      }
+      return new UnionType(members);
+    }
+  }
+  return if (depth > 0) cur else tIn;
+}
+
+/**
  * The types of the fields a synthesized `[release]` of `ct` releases
  * (scopedFieldNames), at `ct`'s type arguments.
  */

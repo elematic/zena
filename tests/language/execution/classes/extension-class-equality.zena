@@ -1,0 +1,248 @@
+// @mode: run
+// @result: 1
+// Extension classes are erased at runtime. Without a declared `operator ==`,
+// `==` and `!=` compare using the underlying `on` type's equality (primitives
+// by value, `v128` bit-wise, `String` by content, classes by virtual `==`,
+// records and tuples structurally, arrays by identity, interfaces through
+// erased dispatch). A declared or inherited `operator ==` takes precedence.
+
+import {isTrue, isFalse} from 'zena:assert';
+import {fixed} from 'zena:core';
+import {I32x4} from 'zena:simd';
+
+final extension class Instant on i64 {}
+final extension class Count on i32 {}
+final extension class Unsigned on u32 {}
+final extension class Temp on f64 {}
+final extension class Flag on boolean {}
+final extension class ByteVal on u8 {}
+
+extension class Label on String {
+  new(value: String) : super(value);
+}
+
+extension class SubLabel extends Label {
+  new(value: String) : super(value);
+}
+
+class Point(x: i32, y: i32)
+
+extension class PointView on Point {
+  new(p: Point) : super(p);
+}
+
+extension class PairView on {x: i32, y: i32} {
+  new(p: {x: i32, y: i32}) : super(p);
+}
+
+extension class TupleView on (i32, i32) {
+  new(t: (i32, i32)) : super(t);
+}
+
+final extension class IntSlice on FixedArray<i32> {
+  new(a: FixedArray<i32>) : super(a);
+}
+
+interface Named {
+  name: String;
+}
+
+class Person(name: String) implements Named
+
+extension class NamedView on Named {
+  new(n: Named) : super(n);
+}
+
+// Extension class with its own `operator ==` (modulo 10) and a subclass that
+// inherits it.
+extension class ModTen on i64 {
+  operator ==(other: ModTen): boolean {
+    return ((this as i64) % (10 as i64)) == ((other as i64) % (10 as i64));
+  }
+}
+
+extension class SubModTen extends ModTen {}
+
+// Reference extension class with a custom `operator ==` tested with nullable
+// operands.
+extension class LenTag on String {
+  new(value: String) : super(value);
+
+  operator ==(other: LenTag): boolean {
+    return (this as String).length == (other as String).length;
+  }
+}
+
+// Generic extension class without `operator ==`.
+extension class Wrap<T> on T {}
+
+function testNullableLabel(a: Label | null, b: Label | null): boolean {
+  return a == b;
+}
+
+function testNullableLabelNe(a: Label | null, b: Label | null): boolean {
+  return a != b;
+}
+
+function testNullableLenTag(a: LenTag | null, b: LenTag | null): boolean {
+  return a == b;
+}
+
+function testNullablePair(a: PairView | null, b: PairView | null): boolean {
+  return a == b;
+}
+
+export function main(): i32 {
+  // i64 extension class (issue #252).
+  let t1 = 5 as i64 as Instant;
+  let t2 = 5 as i64 as Instant;
+  let t3 = 9 as i64 as Instant;
+  isTrue(t1 == t2);
+  isFalse(t1 != t2);
+  isFalse(t1 == t3);
+  isTrue(t1 != t3);
+  isTrue(t1 === t2);
+  isFalse(t1 !== t2);
+
+  // Other scalar primitives.
+  isTrue((7 as Count) == (7 as Count));
+  isFalse((7 as Count) == (8 as Count));
+  isTrue((7 as Count) != (8 as Count));
+
+  isTrue((42 as u32 as Unsigned) == (42 as u32 as Unsigned));
+  isFalse((42 as u32 as Unsigned) == (43 as u32 as Unsigned));
+
+  let negZero = (-0.0) as Temp;
+  let posZero = 0.0 as Temp;
+  let nan = (0.0 / 0.0) as Temp;
+  isTrue(negZero == posZero);
+  isFalse(nan == nan);
+  isTrue(nan != nan);
+
+  isTrue((true as Flag) == (true as Flag));
+  isFalse((true as Flag) == (false as Flag));
+  isTrue((true as Flag) != (false as Flag));
+
+  isTrue((255 as u8 as ByteVal) == (255 as u8 as ByteVal));
+  isFalse((255 as u8 as ByteVal) == (1 as u8 as ByteVal));
+
+  // v128 extension class (SIMD).
+  let v1 = I32x4.splat(3);
+  let v2 = I32x4.splat(3);
+  let v3 = I32x4.splat(4);
+  isTrue(v1 == v2);
+  isFalse(v1 != v2);
+  isFalse(v1 == v3);
+  isTrue(v1 != v3);
+
+  // String extension class and subclass: content equality, not identity.
+  let s1 = new Label('hel' + 'lo');
+  let s2 = new Label('hello');
+  let s3 = new Label('world');
+  isTrue(s1 == s2);
+  isFalse(s1 != s2);
+  isFalse(s1 == s3);
+  isTrue(s1 != s3);
+
+  let sub1 = new SubLabel('a' + 'b');
+  let sub2 = new SubLabel('ab');
+  isTrue(sub1 == sub2);
+  isTrue((sub1 as Label) == s1 || sub1 == (sub2 as Label));
+
+  isTrue(testNullableLabel(s1, s2));
+  isFalse(testNullableLabelNe(s1, s2));
+  isFalse(testNullableLabel(s1, null));
+  isFalse(testNullableLabel(null, s2));
+  isTrue(testNullableLabel(null, null));
+  isTrue(testNullableLabelNe(s1, null));
+
+  // Ordinary class with derived `==`.
+  let p1 = new PointView(new Point(1, 2));
+  let p2 = new PointView(new Point(1, 2));
+  let p3 = new PointView(new Point(1, 3));
+  isTrue(p1 == p2);
+  isFalse(p1 != p2);
+  isFalse(p1 == p3);
+  isTrue(p1 != p3);
+
+  // Record and tuple extension classes: structural equality.
+  let r1 = new PairView({x: 1, y: 2});
+  let r2 = new PairView({x: 1, y: 2});
+  let r3 = new PairView({x: 1, y: 9});
+  isTrue(r1 == r2);
+  isFalse(r1 != r2);
+  isFalse(r1 == r3);
+  isTrue(r1 != r3);
+  isTrue(testNullablePair(r1, r2));
+  isFalse(testNullablePair(r1, null));
+  isTrue(testNullablePair(null, null));
+
+  let tup1 = new TupleView((3, 4));
+  let tup2 = new TupleView((3, 4));
+  let tup3 = new TupleView((3, 5));
+  isTrue(tup1 == tup2);
+  isFalse(tup1 != tup2);
+  isFalse(tup1 == tup3);
+  isTrue(tup1 != tup3);
+
+  // Nested extension class over array: identity equality.
+  let arr1 = fixed([1, 2]);
+  let arr2 = fixed([1, 2]);
+  let sl1 = new IntSlice(arr1);
+  let sl1b = new IntSlice(arr1);
+  let sl2 = new IntSlice(arr2);
+  isTrue(sl1 == sl1b);
+  isFalse(sl1 != sl1b);
+  isFalse(sl1 == sl2);
+  isTrue(sl1 != sl2);
+
+  // Extension class over interface: dispatches to runtime class's `==`.
+  let n1 = new NamedView(new Person('ada'));
+  let n2 = new NamedView(new Person('a' + 'da'));
+  let n3 = new NamedView(new Person('grace'));
+  isTrue(n1 == n2);
+  isFalse(n1 != n2);
+  isFalse(n1 == n3);
+  isTrue(n1 != n3);
+
+  // Declared and inherited `operator ==` take precedence.
+  let m1 = 12 as i64 as ModTen;
+  let m2 = 22 as i64 as ModTen;
+  let m3 = 13 as i64 as ModTen;
+  isTrue(m1 == m2);
+  isFalse(m1 != m2);
+  isFalse(m1 == m3);
+  isTrue(m1 != m3);
+
+  let sm1 = 15 as i64 as SubModTen;
+  let sm2 = 25 as i64 as SubModTen;
+  isTrue(sm1 == sm2);
+
+  // Nullable reference extension class with custom `operator ==`.
+  let lt1 = new LenTag('abc');
+  let lt2 = new LenTag('xyz');
+  let lt3 = new LenTag('abcd');
+  isTrue(lt1 == lt2);
+  isFalse(lt1 == lt3);
+  isTrue(testNullableLenTag(lt1, lt2));
+  isFalse(testNullableLenTag(lt1, lt3));
+  isFalse(testNullableLenTag(lt1, null));
+  isFalse(testNullableLenTag(null, lt2));
+  isTrue(testNullableLenTag(null, null));
+  let maybeLt: LenTag | null = null;
+  isFalse(lt1 == maybeLt);
+  isFalse(maybeLt == lt1);
+
+  // Generic extension class without `operator ==`.
+  let wi1 = (10 as i64) as Wrap<i64>;
+  let wi2 = (10 as i64) as Wrap<i64>;
+  let wi3 = (11 as i64) as Wrap<i64>;
+  isTrue(wi1 == wi2);
+  isFalse(wi1 == wi3);
+
+  let ws1 = ('hi' + '!') as Wrap<String>;
+  let ws2 = 'hi!' as Wrap<String>;
+  isTrue(ws1 == ws2);
+
+  return 1;
+}

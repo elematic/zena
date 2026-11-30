@@ -8,28 +8,38 @@
  */
 import { CallExpression, MemberExpression, Node } from '../ast.zena';
 import { SemanticModel, memberKeyOf } from '../semantic-model.zena';
-import { NullType, RecordType, TupleType, Type, UnionType, VoidType } from '../types.zena';
+import { ClassType, NullType, RecordType, TupleType, Type, UnionType, VoidType } from '../types.zena';
 import { compareStrings, getTypeUniqueKey, unwrapAliases } from './codegen-utils.zena';
 
 /**
- * A record or tuple operand's type without `| null` and without an alias,
- * or null for any other type.
+ * A record or tuple operand's type without `| null`, aliases, or
+ * extension classes that declare no `operator ==`, or null for any
+ * other type.
  */
 export function valueEqOperand(t: Type): Type | null {
   var base = unwrapAliases(t);
-  if (base is UnionType) {
-    var only: Type | null = null;
-    var count = 0;
-    for (let m in base.types) {
-      if (!(m is NullType)) {
-        only = m;
-        count += 1;
+  var depth = 0;
+  while (depth < 8) {
+    if (base is UnionType) {
+      var only: Type | null = null;
+      var count = 0;
+      for (let m in base.types) {
+        if (!(m is NullType)) {
+          only = m;
+          count += 1;
+        }
       }
+      if (count != 1 || only == null) {
+        return null;
+      }
+      base = unwrapAliases(only);
     }
-    if (count != 1 || only == null) {
-      return null;
+    if (base is ClassType && base.isExtension && base.onType != null && !base.members.has('==')) {
+      base = unwrapAliases(base.onType as Type);
+      depth += 1;
+      continue;
     }
-    base = unwrapAliases(only);
+    break;
   }
   if (base is RecordType || base is TupleType) {
     return base;
