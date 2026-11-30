@@ -128,11 +128,21 @@ pub fn format_val(val: &Val) -> String {
 /// module has no stdio to write to.
 pub(crate) fn run(engine: &Engine, config: &RunConfig) -> RunFinished {
     let interruptible = crate::engine::is_interruptible(engine);
-    let module =
-        match crate::cache::load_module_variant(engine, &config.path, config.debug, interruptible) {
+    let module = match &config.bytes {
+        Some(bytes) => match Module::new(engine, bytes) {
             Ok(m) => m,
             Err(e) => return RunFinished::failed(format!("{e:#}")),
-        };
+        },
+        None => match crate::cache::load_module_variant(
+            engine,
+            &config.path,
+            config.debug,
+            interruptible,
+        ) {
+            Ok(m) => m,
+            Err(e) => return RunFinished::failed(format!("{e:#}")),
+        },
+    };
     let mut store = Store::new(engine, ());
     if interruptible {
         let ticks = match config.timeout {
@@ -186,7 +196,7 @@ pub(crate) fn run(engine: &Engine, config: &RunConfig) -> RunFinished {
     }
 }
 
-/// Runs a compiled core module for an interactive `zena:host/wasm` session,
+/// Runs a compiled core module for an interactive `zena:wasm/run-interactive` session,
 /// honoring both explicit `stop_flag` cancellation and an optional `timeout`.
 pub(crate) fn run_session_module(
     engine: &Engine,

@@ -87,7 +87,7 @@ use crate::engine::{EPOCH_TICK, NO_DEADLINE};
 
 /// Whether an import's instance name is one the host serves itself.
 pub(crate) fn is_host_interface(name: &str) -> bool {
-    name.starts_with("wasi:") || name.starts_with("zena:host/")
+    name.starts_with("wasi:") || name.starts_with("zena:host/") || name.starts_with("zena:wasm/")
 }
 
 /// Where one of an extension's imports comes from.
