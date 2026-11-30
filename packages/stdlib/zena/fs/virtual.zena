@@ -1,0 +1,729 @@
+/**
+ * In-memory virtual filesystem implementing `Filesystem`.
+ *
+ * Stores a hierarchical tree of directories and byte arrays in memory with
+ * POSIX-like path resolution, optional WASI preopen emulation, and `FsError`
+ * semantics. Intended for unit tests and for the ZenaFX shell.
+ */
+
+import { HashMap } from 'zena:collections';
+import {
+  AbsolutePath, Path, hasTrailingSlash, isAbsolute, isDescendant, join, join2,
+  normalize, split,
+} from 'zena:path';
+import { globWith } from './glob.zena';
+import {
+  AlreadyExistsError, DirEntry, FileStat, FileType, Filesystem, FsError,
+  GlobOptions, InvalidArgumentError, IsDirectoryError, NotDirectoryError,
+  NotEmptyError, NotFoundError, NotPermittedError,
+} from './types.zena';
+
+let SLASH = 0x2F;
+
+/** Splits `path` into non-empty segments, dropping `.` segments. */
+function pathTokens(path: String) {
+  let tokens = new GrowableArray<String>(4);
+  for (let seg in split(path)) {
+    if (seg.value != '.') {
+      tokens.push(seg.value);
+    }
+  }
+  return tokens;
+}
+
+/** Builds a canonical absolute path from normalized directory segments. */
+function canonicalOf(segments: GrowableArray<String>) {
+  if (segments.length == 0) {
+    return '/';
+  }
+  return join2('/', join(segments));
+}
+
+/** A node in the virtual filesystem tree. */
+sealed class VfsNode {
+  case VfsFile(var data: FixedArray<u8>, var modified: i64)
+  case VfsDir(entries: HashMap<String, VfsNode>, var modified: i64)
+}
+
+/** The result of resolving a path to a parent directory and entry name. */
+sealed class ResolvedEntry {
+  case RootEntry
+  case DotEntry(dir: VfsDir)
+  case ChildEntry(parent: VfsDir, name: String, path: String)
+}
+
+/** A preopened directory mapping a guest path (`.` or `/...`) to a VFS root. */
+class PreopenMount(guest: String, root: String)
+
+/** Options for constructing a `VirtualFilesystem`. */
+export type VirtualFilesystemOptions = {
+  /** Initial working directory. Created automatically if absent. Defaults to `'/'`. */
+  cwd?: AbsolutePath,
+  /**
+   * Clock returning nanoseconds since the Unix epoch for `FileStat.modified`.
+   * When omitted, each mutation advances an internal monotonic counter starting at 1.
+   */
+  clock?: () => i64,
+  /**
+   * Optional list of preopened directories to emulate WASI preopen sandboxing
+   * (for example `[new Path('.'), new AbsolutePath('/tmp')]`).
+   *
+   * When set, `'.'` maps relative paths to the initial `cwd` (falling back to
+   * the first preopen when `'.'` is absent), absolute paths must fall under an
+   * absolute preopen at a segment boundary, and `..` cannot escape above the
+   * matched preopen. Preopened directories are created automatically.
+   */
+  preopens?: Array<Path>,
+};
+
+/**
+ * An in-memory `Filesystem` implementation.
+ *
+ * Relative paths resolve against `cwd` (default `'/'`), or against configured
+ * WASI-style `preopens` when `options.preopens` is given. Synchronous seeding
+ * methods (`addDir`, `addFile`, `addFileBytes`) operate directly on the
+ * underlying tree and create parent directories as needed so tests and shell
+ * hosts can populate fixtures before running async code.
+ *
+ * ## Examples
+ *
+ * ```zena
+ * import { VirtualFilesystem } from 'zena:fs';
+ * import { AbsolutePath } from 'zena:path';
+ *
+ * let fs = new VirtualFilesystem();
+ * let file = new AbsolutePath('/src/main.zena');
+ * fs.addFile(file, 'export let answer = 42;');
+ * let source = await fs.readFile(file);
+ * ```
+ */
+export class VirtualFilesystem implements Filesystem {
+  #root: VfsDir;
+  var #cwd: AbsolutePath = new AbsolutePath.unchecked('/');
+  #clock: (() => i64) | null;
+  var #tick: i64 = 0 as i64;
+  #preopens: GrowableArray<PreopenMount> | null;
+
+  new(options: VirtualFilesystemOptions = {})
+    : #root = new VfsDir(new HashMap<String, VfsNode>(), 0 as i64),
+      #clock = if (let {clock} = options) clock else null,
+      #preopens = if (let {preopens} = options) new GrowableArray<PreopenMount>(preopens.length) else null {
+    this.#root.modified = this.#now();
+    let {cwd = new AbsolutePath.unchecked('/')} = options;
+    if (cwd.value != '/') {
+      this.addDir(cwd);
+      this.chdir(cwd);
+    }
+    if (let {preopens} = options) {
+      let mounts = this.#preopens;
+      if (mounts != null) {
+        for (let entryPath in preopens) {
+          let entry = entryPath.value;
+          if (entry == '.') {
+            mounts.push(new PreopenMount('.', this.#cwd.value));
+          } else if (isAbsolute(entry)) {
+            let normalized = normalize(entry);
+            this.addDir(new AbsolutePath.unchecked(normalized));
+            mounts.push(new PreopenMount(normalized, normalized));
+          } else {
+            let normalized = normalize(entry);
+            let target = join2(this.#cwd.value, normalized);
+            this.addDir(new AbsolutePath.unchecked(target));
+            mounts.push(new PreopenMount(normalized, target));
+          }
+        }
+      }
+    }
+  }
+
+  /** The current working directory, always a canonical absolute path. */
+  cwd: AbsolutePath {
+    get {
+      return this.#cwd;
+    }
+  }
+
+  #now(): i64 {
+    let clock = this.#clock;
+    if (clock != null) {
+      return clock();
+    }
+    this.#tick += 1 as i64;
+    return this.#tick;
+  }
+
+  /**
+   * Walks from `/` into `dirPath`, populating `stack` and `names`.
+   */
+  #walkBase(
+    dirPath: String,
+    what: String
+  ): inline (GrowableArray<VfsDir>, GrowableArray<String>) {
+    let stack = new GrowableArray<VfsDir>(4);
+    let names = new GrowableArray<String>(4);
+    stack.push(this.#root);
+    for (let seg in split(dirPath)) {
+      let current = stack[stack.length - 1];
+      if (let (true, child) = current.entries.get(seg.value)) {
+        if (child is VfsDir) {
+          stack.push(child);
+          names.push(seg.value);
+        } else {
+          throw new NotDirectoryError(what);
+        }
+      } else {
+        throw new NotFoundError(what);
+      }
+    }
+    return (stack, names);
+  }
+
+  /**
+   * Selects the starting directory, minimum `..` stack depth, and subpath to
+   * walk for `path`, applying WASI preopen rules when `preopens` is configured.
+   */
+  #startWalk(
+    path: String,
+    what: String
+  ): inline (GrowableArray<VfsDir>, GrowableArray<String>, i32, String) {
+    let preopens = this.#preopens;
+    if (preopens == null) {
+      let base = if (isAbsolute(path)) '/' else this.#cwd.value;
+      let (stack, names) = this.#walkBase(base, what);
+      return (stack, names, 1, path);
+    }
+    if (preopens.length == 0) {
+      throw new NotFoundError.withMessage('No preopened directories available');
+    }
+    let abs = isAbsolute(path);
+    var best = preopens[0];
+    var bestLength = -1;
+    var sub = path;
+    for (let mount in preopens) {
+      if (!abs) {
+        if (mount.guest == '.' && bestLength < 0) {
+          best = mount;
+          bestLength = 0;
+        }
+      } else if (isAbsolute(mount.guest)) {
+        let g = mount.guest;
+        let matches = g == '/' || path == g ||
+            (path.startsWith(g) && path.getByteAt(g.length) == SLASH);
+        if (matches && g.length > bestLength) {
+          best = mount;
+          bestLength = g.length;
+          sub = path.sliceBytes(g.length, path.length);
+        }
+      }
+    }
+    if (abs && bestLength < 0) {
+      throw new NotFoundError.withMessage(`no preopened directory holds '${path}'`);
+    }
+    let (stack, names) = this.#walkBase(best.root, what);
+    return (stack, names, stack.length, sub);
+  }
+
+  /**
+   * Steps one segment in a directory walk, enforcing preopen bounds on `..`.
+   */
+  #stepSegment(
+    stack: GrowableArray<VfsDir>,
+    names: GrowableArray<String>,
+    minDepth: i32,
+    seg: String,
+    what: String
+  ): void {
+    if (seg == '..') {
+      if (stack.length > minDepth) {
+        stack.pop();
+        names.pop();
+      } else if (this.#preopens != null) {
+        throw new NotPermittedError(what);
+      }
+      return;
+    }
+    let current = stack[stack.length - 1];
+    if (let (true, child) = current.entries.get(seg)) {
+      if (child is VfsDir) {
+        stack.push(child);
+        names.push(seg);
+      } else {
+        throw new NotDirectoryError(what);
+      }
+    } else {
+      throw new NotFoundError(what);
+    }
+  }
+
+  /**
+   * Resolves `path` to an existing node and its canonical absolute path.
+   */
+  #lookup(path: String, what: String): inline (VfsNode, String) {
+    if (path.length == 0) {
+      throw new NotFoundError(what);
+    }
+    let trailingSlash = hasTrailingSlash(path);
+    let (stack, names, minDepth, sub) = this.#startWalk(path, what);
+    let tokens = pathTokens(sub);
+    if (tokens.length == 0) {
+      return (stack[stack.length - 1], canonicalOf(names));
+    }
+    for (var i = 0; i < tokens.length - 1; i += 1) {
+      this.#stepSegment(stack, names, minDepth, tokens[i], what);
+    }
+    let last = tokens[tokens.length - 1];
+    if (last == '..') {
+      if (stack.length > minDepth) {
+        stack.pop();
+        names.pop();
+      } else if (this.#preopens != null) {
+        throw new NotPermittedError(what);
+      }
+      return (stack[stack.length - 1], canonicalOf(names));
+    }
+    let parent = stack[stack.length - 1];
+    if (let (true, node) = parent.entries.get(last)) {
+      if (trailingSlash && !(node is VfsDir)) {
+        throw new NotDirectoryError(what);
+      }
+      names.push(last);
+      return (node, canonicalOf(names));
+    }
+    throw new NotFoundError(what);
+  }
+
+  /**
+   * Resolves `path` to its parent directory, entry name, and canonical path,
+   * validating every ancestor directory along the way.
+   */
+  #resolveEntry(path: String, what: String): ResolvedEntry {
+    if (path.length == 0) {
+      throw new NotFoundError(what);
+    }
+    let (stack, names, minDepth, sub) = this.#startWalk(path, what);
+    let tokens = pathTokens(sub);
+    if (tokens.length == 0) {
+      if (names.length == 0) {
+        return new RootEntry();
+      }
+      return new DotEntry(stack[stack.length - 1]);
+    }
+    for (var i = 0; i < tokens.length - 1; i += 1) {
+      this.#stepSegment(stack, names, minDepth, tokens[i], what);
+    }
+    let last = tokens[tokens.length - 1];
+    if (last == '..') {
+      if (stack.length > minDepth) {
+        stack.pop();
+        names.pop();
+      } else if (this.#preopens != null) {
+        throw new NotPermittedError(what);
+      }
+      if (names.length == 0) {
+        return new RootEntry();
+      }
+      return new DotEntry(stack[stack.length - 1]);
+    }
+    let canonical = join2(canonicalOf(names), last);
+    return new ChildEntry(stack[stack.length - 1], last, canonical);
+  }
+
+  /**
+   * Resolves `path` lexically against `cwd` into a canonical absolute path
+   * without checking whether the path exists.
+   */
+  resolvePath(path: Path): AbsolutePath {
+    if (path.length == 0) {
+      return this.#cwd;
+    }
+    return new AbsolutePath.unchecked(join2(this.#cwd.value, path.value));
+  }
+
+  /**
+   * Changes `cwd` to `path`. Throws `NotFoundError` if `path` does not exist
+   * or `NotDirectoryError` if it is not a directory.
+   */
+  chdir(path: Path): void {
+    let raw = path.value;
+    let what = `chdir '${raw}'`;
+    if (raw.length == 0) {
+      throw new NotFoundError(what);
+    }
+    let base = if (isAbsolute(raw)) '/' else this.#cwd.value;
+    let (stack, names) = this.#walkBase(base, what);
+    let tokens = pathTokens(raw);
+    for (let seg in tokens) {
+      if (seg == '..') {
+        if (stack.length > 1) {
+          stack.pop();
+          names.pop();
+        }
+      } else {
+        let current = stack[stack.length - 1];
+        if (let (true, child) = current.entries.get(seg)) {
+          if (child is VfsDir) {
+            stack.push(child);
+            names.push(seg);
+          } else {
+            throw new NotDirectoryError(what);
+          }
+        } else {
+          throw new NotFoundError(what);
+        }
+      }
+    }
+    this.#cwd = new AbsolutePath.unchecked(canonicalOf(names));
+  }
+
+  /**
+   * Synchronously creates `path` and any missing parent directories. Succeeds
+   * if `path` already exists as a directory; throws `NotDirectoryError` if an
+   * ancestor or the target is a regular file.
+   */
+  addDir(path: Path): void {
+    let raw = path.value;
+    let what = `mkdir '${raw}'`;
+    if (raw.length == 0) {
+      throw new NotFoundError(what);
+    }
+    let canonical = this.resolvePath(path);
+    var current = this.#root;
+    for (let seg in canonical.split()) {
+      if (let (true, child) = current.entries.get(seg.value)) {
+        if (child is VfsDir) {
+          current = child;
+        } else {
+          throw new NotDirectoryError(what);
+        }
+      } else {
+        let now = this.#now();
+        let next = new VfsDir(new HashMap<String, VfsNode>(), now);
+        current.entries[seg.value] = next;
+        current.modified = now;
+        current = next;
+      }
+    }
+  }
+
+  /**
+   * Synchronously writes text to `path`, creating missing parent directories
+   * as needed.
+   */
+  addFile(path: Path, content: String): void {
+    this.#seedBytes(path, content.toBytes());
+  }
+
+  /**
+   * Synchronously writes bytes to `path`, creating missing parent directories
+   * as needed.
+   */
+  addFileBytes(path: Path, content: FixedArray<u8>): void {
+    this.#seedBytes(path, FixedArray.from(content));
+  }
+
+  #seedBytes(path: Path, bytes: FixedArray<u8>): void {
+    let raw = path.value;
+    let what = `create '${raw}'`;
+    if (raw.length == 0) {
+      throw new NotFoundError(what);
+    }
+    if (hasTrailingSlash(raw)) {
+      throw new IsDirectoryError(what);
+    }
+    let canonical = this.resolvePath(path);
+    let segments = canonical.split();
+    if (segments.length == 0) {
+      throw new IsDirectoryError(what);
+    }
+    var current = this.#root;
+    for (var i = 0; i < segments.length - 1; i += 1) {
+      let seg = segments[i].value;
+      if (let (true, child) = current.entries.get(seg)) {
+        if (child is VfsDir) {
+          current = child;
+        } else {
+          throw new NotDirectoryError(what);
+        }
+      } else {
+        let now = this.#now();
+        let next = new VfsDir(new HashMap<String, VfsNode>(), now);
+        current.entries[seg] = next;
+        current.modified = now;
+        current = next;
+      }
+    }
+    let name = segments[segments.length - 1].value;
+    if (let (true, existing) = current.entries.get(name)) {
+      if (existing is VfsDir) {
+        throw new IsDirectoryError(what);
+      }
+      if (existing is VfsFile) {
+        existing.data = bytes;
+        existing.modified = this.#now();
+        return;
+      }
+    }
+    let now = this.#now();
+    current.entries[name] = new VfsFile(bytes, now);
+    current.modified = now;
+  }
+
+  // ==========================================================================
+  // Filesystem Implementation
+  // ==========================================================================
+
+  async readFile(path: Path): Future<String> {
+    let raw = path.value;
+    let what = `open '${raw}'`;
+    let (node, _) = this.#lookup(raw, what);
+    return if (let VfsFile {data} = node) {
+      String.fromBytes(data)
+    } else {
+      throw new IsDirectoryError(what)
+    };
+  }
+
+  async readFileBytes(path: Path): Future<FixedArray<u8>> {
+    let raw = path.value;
+    let what = `open '${raw}'`;
+    let (node, _) = this.#lookup(raw, what);
+    return if (let VfsFile {data} = node) {
+      FixedArray.from(data)
+    } else {
+      throw new IsDirectoryError(what)
+    };
+  }
+
+  async writeFile(path: Path, content: String): Future<void> {
+    this.#writeBytesInternal(path.value, content.toBytes());
+  }
+
+  async writeFileBytes(path: Path, content: FixedArray<u8>): Future<void> {
+    this.#writeBytesInternal(path.value, FixedArray.from(content));
+  }
+
+  #writeBytesInternal(path: String, bytes: FixedArray<u8>): void {
+    let what = `create '${path}'`;
+    let trailingSlash = hasTrailingSlash(path);
+    let entry = this.#resolveEntry(path, what);
+    match (entry) {
+      case RootEntry {}: throw new IsDirectoryError(what)
+      case DotEntry {}: throw new IsDirectoryError(what)
+      case ChildEntry {parent, name}: {
+        if (trailingSlash) {
+          throw new IsDirectoryError(what);
+        }
+        if (let (true, existing) = parent.entries.get(name)) {
+          if (existing is VfsDir) {
+            throw new IsDirectoryError(what);
+          }
+          if (existing is VfsFile) {
+            existing.data = bytes;
+            existing.modified = this.#now();
+            return;
+          }
+        }
+        let now = this.#now();
+        parent.entries[name] = new VfsFile(bytes, now);
+        parent.modified = now;
+      }
+    };
+  }
+
+  async listDir(path: Path): Future<Array<DirEntry>> {
+    let raw = path.value;
+    let what = `opendir '${raw}'`;
+    let (node, _) = this.#lookup(raw, what);
+    if (!(node is VfsDir)) {
+      throw new NotDirectoryError(what);
+    }
+    let dir = node;
+    let out = new GrowableArray<DirEntry>();
+    for (let {key, value} in dir.entries) {
+      let fileType = if (value is VfsFile) {
+        FileType.RegularFile
+      } else {
+        FileType.Directory
+      };
+      out.push({name: key, fileType: fileType});
+    }
+    return out;
+  }
+
+  async exists(path: Path): Future<boolean> {
+    return this.#lookupOrNull(path.value) != null;
+  }
+
+  async isFile(path: Path): Future<boolean> {
+    let node = this.#lookupOrNull(path.value);
+    return node != null && node is VfsFile;
+  }
+
+  async isDirectory(path: Path): Future<boolean> {
+    let node = this.#lookupOrNull(path.value);
+    return node != null && node is VfsDir;
+  }
+
+  #lookupOrNull(path: String): VfsNode | null {
+    try {
+      let (node, _) = this.#lookup(path, `stat '${path}'`);
+      return node;
+    } catch (e) {
+      if (e is FsError) {
+        return null;
+      }
+      throw e;
+    }
+  }
+
+  async stat(path: Path): Future<FileStat> {
+    let raw = path.value;
+    let what = `stat '${raw}'`;
+    let (node, _) = this.#lookup(raw, what);
+    return match (node) {
+      case VfsFile {data, modified}: ({
+        fileType: FileType.RegularFile,
+        size: data.length as i64,
+        modified: modified,
+      })
+      case VfsDir {modified}: ({
+        fileType: FileType.Directory,
+        size: 0 as i64,
+        modified: modified,
+      })
+    };
+  }
+
+  async mkdir(path: Path): Future<void> {
+    let raw = path.value;
+    let what = `mkdir '${raw}'`;
+    let entry = this.#resolveEntry(raw, what);
+    match (entry) {
+      case RootEntry {}: throw new AlreadyExistsError(what)
+      case DotEntry {}: throw new AlreadyExistsError(what)
+      case ChildEntry {parent, name}: {
+        if (parent.entries.has(name)) {
+          throw new AlreadyExistsError(what);
+        }
+        let now = this.#now();
+        parent.entries[name] = new VfsDir(new HashMap<String, VfsNode>(), now);
+        parent.modified = now;
+      }
+    };
+  }
+
+  async unlink(path: Path): Future<void> {
+    let raw = path.value;
+    let what = `unlink '${raw}'`;
+    let trailingSlash = hasTrailingSlash(raw);
+    let entry = this.#resolveEntry(raw, what);
+    match (entry) {
+      case RootEntry {}: throw new IsDirectoryError(what)
+      case DotEntry {}: throw new IsDirectoryError(what)
+      case ChildEntry {parent, name}: {
+        if (let (true, existing) = parent.entries.get(name)) {
+          if (existing is VfsDir) {
+            throw new IsDirectoryError(what);
+          }
+          if (trailingSlash) {
+            throw new NotDirectoryError(what);
+          }
+          parent.entries.delete(name);
+          parent.modified = this.#now();
+        } else {
+          throw new NotFoundError(what);
+        }
+      }
+    };
+  }
+
+  async rmdir(path: Path): Future<void> {
+    let raw = path.value;
+    let what = `rmdir '${raw}'`;
+    let entry = this.#resolveEntry(raw, what);
+    match (entry) {
+      case RootEntry {}: {
+        if (this.#root.entries.size > 0) {
+          throw new NotEmptyError(what);
+        }
+        throw new NotPermittedError(what);
+      }
+      case DotEntry {}: throw new InvalidArgumentError(what)
+      case ChildEntry {parent, name}: {
+        if (let (true, existing) = parent.entries.get(name)) {
+          if (existing is VfsDir) {
+            if (existing.entries.size > 0) {
+              throw new NotEmptyError(what);
+            }
+            parent.entries.delete(name);
+            parent.modified = this.#now();
+          } else {
+            throw new NotDirectoryError(what);
+          }
+        } else {
+          throw new NotFoundError(what);
+        }
+      }
+    };
+  }
+
+  async rename(from: Path, to: Path): Future<void> {
+    let fromRaw = from.value;
+    let toRaw = to.value;
+    let what = `rename '${fromRaw}' to '${toRaw}'`;
+    let fromTrailingSlash = hasTrailingSlash(fromRaw);
+    let toTrailingSlash = hasTrailingSlash(toRaw);
+    let fromEntry = this.#resolveEntry(fromRaw, what);
+    if (!(fromEntry is ChildEntry)) {
+      throw new InvalidArgumentError(what);
+    }
+    let srcChild = fromEntry;
+    let srcLookup = srcChild.parent.entries.get(srcChild.name);
+    if (!(srcLookup is (true, VfsNode))) {
+      throw new NotFoundError(what);
+    }
+    let src = srcLookup[1];
+    if (fromTrailingSlash && !(src is VfsDir)) {
+      throw new NotDirectoryError(what);
+    }
+
+    let toEntry = this.#resolveEntry(toRaw, what);
+    if (!(toEntry is ChildEntry)) {
+      throw new IsDirectoryError(what);
+    }
+    let dstChild = toEntry;
+    if (toTrailingSlash && !(src is VfsDir)) {
+      throw new NotDirectoryError(what);
+    }
+
+    if (srcChild.path == dstChild.path) {
+      return;
+    }
+
+    if (src is VfsDir && isDescendant(dstChild.path, srcChild.path)) {
+      throw new InvalidArgumentError(what);
+    }
+
+    if (let (true, existing) = dstChild.parent.entries.get(dstChild.name)) {
+      if (src is VfsFile && existing is VfsDir) {
+        throw new IsDirectoryError(what);
+      }
+      if (src is VfsDir && existing is VfsFile) {
+        throw new NotDirectoryError(what);
+      }
+      if (src is VfsDir && existing is VfsDir && existing.entries.size > 0) {
+        throw new NotEmptyError(what);
+      }
+    }
+
+    srcChild.parent.entries.delete(srcChild.name);
+    dstChild.parent.entries[dstChild.name] = src;
+    let now = this.#now();
+    srcChild.parent.modified = now;
+    dstChild.parent.modified = now;
+  }
+
+  async glob(pattern: String, options: GlobOptions | null = null): Future<Array<Path>> {
+    return await globWith(this, pattern, options);
+  }
+}

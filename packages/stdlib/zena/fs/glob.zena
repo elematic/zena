@@ -1,0 +1,117 @@
+/**
+ * Shared glob traversal built on the `Filesystem` interface.
+ */
+
+import { GlobPattern, hasMagic } from 'zena:glob';
+import { Path, join2 } from 'zena:path';
+import { DirEntry, FileType, Filesystem, GlobOptions } from './types.zena';
+
+/** The directory prefix of a pattern before its first wildcard. */
+function baseDirOf(pattern: String) {
+  var lastSlash = 0 - 1;
+  for (var i = 0; i < pattern.length; i += 1) {
+    let b = pattern.getByteAt(i);
+    if (b == 42 || b == 63 || b == 91 || b == 123) { // '*', '?', '[', '{'
+      break;
+    }
+    if (b == 47) { // '/'
+      lastSlash = i;
+    }
+  }
+  if (lastSlash < 0) {
+    return '.';
+  }
+  if (lastSlash == 0) {
+    return '/';
+  }
+  return pattern.sliceBytes(0, lastSlash);
+}
+
+/** The entries of a directory, or null when it cannot be listed. */
+async function entriesOrNull(fs: Filesystem, path: Path): Future<Array<DirEntry> | null> {
+  try {
+    return await fs.listDir(path);
+  } catch (e) {
+    return null;
+  }
+}
+
+async function scanDir(
+  fs: Filesystem,
+  currentDir: String,
+  relPrefix: String,
+  globPattern: GlobPattern,
+  excludePatterns: GrowableArray<GlobPattern>,
+  onlyFiles: boolean,
+  results: GrowableArray<Path>
+): Future<void> {
+  let entries = await entriesOrNull(fs, new Path(currentDir));
+  if (entries == null) {
+    return;
+  }
+  for (let entry in entries) {
+    if (entry.name == '.' || entry.name == '..') {
+      continue;
+    }
+    let relPath = join2(relPrefix, entry.name);
+    let fullPath = join2(currentDir, entry.name);
+    var excluded = false;
+    for (let exPattern in excludePatterns) {
+      if (exPattern.matches(relPath) || exPattern.matches(fullPath)) {
+        excluded = true;
+        break;
+      }
+    }
+    if (excluded) {
+      continue;
+    }
+    let isDir = entry.fileType == FileType.Directory;
+    if (globPattern.matches(relPath)) {
+      if (!onlyFiles || !isDir) {
+        results.push(new Path(relPath));
+      }
+    }
+    if (isDir) {
+      await scanDir(fs, fullPath, relPath, globPattern, excludePatterns, onlyFiles, results);
+    }
+  }
+}
+
+/**
+ * Searches `fs` for paths under `options.cwd` matching `pattern`, sorted.
+ */
+export async function globWith(
+  fs: Filesystem,
+  pattern: String,
+  options: GlobOptions | null = null
+): Future<Array<Path>> {
+  let opts = options ?? new GlobOptions();
+  let results = new GrowableArray<Path>();
+  let excludePatterns = new GrowableArray<GlobPattern>();
+  for (let ex in opts.exclude) {
+    excludePatterns.push(new GlobPattern(ex));
+  }
+  if (!hasMagic(pattern)) {
+    let target = new Path(join2(opts.cwd.value, pattern));
+    if (await fs.exists(target)) {
+      var excluded = false;
+      for (let exPattern in excludePatterns) {
+        if (exPattern.matches(pattern)) {
+          excluded = true;
+          break;
+        }
+      }
+      if (!excluded) {
+        results.push(new Path(pattern));
+      }
+    }
+    return results;
+  }
+  let baseDir = baseDirOf(pattern);
+  let scanRoot = join2(opts.cwd.value, baseDir);
+  let relPrefix = if (baseDir == '.') '' else baseDir;
+  let globPattern = new GlobPattern(pattern);
+  await scanDir(fs, scanRoot, relPrefix, globPattern, excludePatterns, opts.onlyFiles, results);
+  results.sort((a, b) => a.value.compareTo(b.value));
+  return results;
+}

@@ -58,18 +58,18 @@ classes (`Range`, `BoundedRange`, `FromRange`, `ToRange`, `FullRange`) and
 
 ## Programs and hosts
 
-| Library                                   | Needs                | What it holds                                                                                                  |
-| :---------------------------------------- | :------------------- | :------------------------------------------------------------------------------------------------------------- |
-| `zena:cli`                                | component            | `getArguments`, `getEnv`, `readStdin`, `exit`, `initialCwd`                                                    |
-| `zena:args`                               |                      | `ArgParser`: flags, typed options, subcommands, `--help` text                                                  |
-| `zena:fs`                                 | component            | `readFile`, `writeFile`, `readFileBytes`, `listDir`, `exists`, `mkdir`, `stat`, `glob`. All async              |
-| `zena:fetch`                              | component, `zena-js` | `fetch(url, init)` and `Response`                                                                              |
-| `zena:http`                               |                      | An HTTP server framework over `wasi:http`: `App`, `Router`, `Request`, `Response`, middleware, `cors`, `serve` |
-| `zena:process`                            | host                 | `spawn`, `run`, signals. Needs `zena run --allow-spawn`                                                        |
-| `zena:wasm`                               | host                 | Run another Wasm module: `runModule`, `runModuleBytes`, `startModule`, `spawnModule`, `spawnModuleBytes`       |
-| `zena:extensions`                         | host                 | Load components as extensions of the running program                                                           |
-| `zena:js`                                 | `zena-js`            | Bridge futures to and from JavaScript promises                                                                 |
-| `zena:web-templates`, `zena:web-elements` |                      | `html` templates and custom elements in the shape of Lit                                                       |
+| Library                                   | Needs                | What it holds                                                                                                                                                               |
+| :---------------------------------------- | :------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zena:cli`                                | component            | `getArguments`, `getEnv`, `readStdin`, `exit`, `initialCwd`                                                                                                                 |
+| `zena:args`                               |                      | `ArgParser`: flags, typed options, subcommands, `--help` text                                                                                                               |
+| `zena:fs`                                 | component            | `Filesystem`, `HostFilesystem`, `defaultFilesystem`, `VirtualFilesystem`, `readFile`, `writeFile`, `readFileBytes`, `listDir`, `exists`, `mkdir`, `stat`, `glob`. All async |
+| `zena:fetch`                              | component, `zena-js` | `fetch(url, init)` and `Response`                                                                                                                                           |
+| `zena:http`                               |                      | An HTTP server framework over `wasi:http`: `App`, `Router`, `Request`, `Response`, middleware, `cors`, `serve`                                                              |
+| `zena:process`                            | host                 | `spawn`, `run`, signals. Needs `zena run --allow-spawn`                                                                                                                     |
+| `zena:wasm`                               | host                 | Run another Wasm module: `runModule`, `runModuleBytes`, `startModule`, `spawnModule`, `spawnModuleBytes`                                                                    |
+| `zena:extensions`                         | host                 | Load components as extensions of the running program                                                                                                                        |
+| `zena:js`                                 | `zena-js`            | Bridge futures to and from JavaScript promises                                                                                                                              |
+| `zena:web-templates`, `zena:web-elements` |                      | `html` templates and custom elements in the shape of Lit                                                                                                                    |
 
 ## Testing
 
