@@ -26,14 +26,21 @@ function answerName(answer: Answer) {
   };
 }
 
+let ALL_MODES = ['plain', 'rewritten', 'checked'];
+/** For a claim that the search alone would not finish. */
+let REWRITTEN_ONLY = ['rewritten'];
+
+/** A search that has this many conflicts is given up, and prints `unknown`. */
+let BUDGET: i64 = 2000000;
+
 /** Proves `claim`, which `build` makes from a new `Terms`, in each of three ways. */
-function prove(name: String, build: (terms: Terms) => Term) {
-  for (let mode in ['plain', 'rewritten', 'checked']) {
+function prove(name: String, build: (terms: Terms) => Term, modes: ImmutableArray<String> = ALL_MODES) {
+  for (let mode in modes) {
     let terms = new Terms();
     let claim = build(terms);
     let solver = new SmtSolver(terms, {isChecked: mode == 'checked', rewrites: mode != 'plain'});
     let start = monotonic() as i64;
-    let answer = solver.check(fixed([terms.not(claim)]));
+    let answer = solver.check(fixed([terms.not(claim)]), BUDGET);
     let time = millisecondsSince(start);
     console.log(
       `${name}\t${mode}\t${answerName(answer)}\t${time} ms\t${solver.conflicts} conflicts\t` +
@@ -96,6 +103,28 @@ function shiftShrinks(terms: Terms, width: i32) {
   return terms.unsignedLessOrEqual(terms.logicalShiftRight(x, amount), x);
 }
 
+/** (x + y) * (x + y) == x * x + 2 * x * y + y * y */
+function squareOfSum(terms: Terms, width: i32) {
+  let x = terms.variable('x', Sort.bitVector(width));
+  let y = terms.variable('y', Sort.bitVector(width));
+  let sum = terms.add(x, y);
+  let twice = terms.multiply(terms.bitVectorConstant(2, width), terms.multiply(x, y));
+  return terms.equal(
+    terms.multiply(sum, sum), terms.add(terms.add(terms.multiply(x, x), twice), terms.multiply(y, y))
+  );
+}
+
+/** x <= 15 and y <= 15 implies x * y <= 225, unsigned */
+function productIsBounded(terms: Terms, width: i32) {
+  let x = terms.variable('x', Sort.bitVector(width));
+  let y = terms.variable('y', Sort.bitVector(width));
+  let limit = terms.bitVectorConstant(15, width);
+  return terms.implies(
+    terms.and(terms.unsignedLessOrEqual(x, limit), terms.unsignedLessOrEqual(y, limit)),
+    terms.unsignedLessOrEqual(terms.multiply(x, y), terms.bitVectorConstant(225, width))
+  );
+}
+
 export function main(): i32 {
   prove('adds by carries, 32 bits', (terms) => addsByCarries(terms, 32));
   prove('adds by carries, 64 bits', (terms) => addsByCarries(terms, 64));
@@ -105,8 +134,14 @@ export function main(): i32 {
   prove('shift shrinks, 64 bits', (terms) => shiftShrinks(terms, 64));
   prove('distributes, 6 bits', (terms) => distributes(terms, 6));
   prove('distributes, 8 bits', (terms) => distributes(terms, 8));
+  prove('distributes, 64 bits', (terms) => distributes(terms, 64), REWRITTEN_ONLY);
+  prove('square of a sum, 6 bits', (terms) => squareOfSum(terms, 6));
+  prove('square of a sum, 64 bits', (terms) => squareOfSum(terms, 64), REWRITTEN_ONLY);
+  prove('product is bounded, 16 bits', (terms) => productIsBounded(terms, 16));
+  prove('product is bounded, 32 bits', (terms) => productIsBounded(terms, 32));
   prove('divides, 6 bits', (terms) => divides(terms, 6));
   prove('divides, 8 bits', (terms) => divides(terms, 8));
+  prove('divides, 64 bits', (terms) => divides(terms, 64), REWRITTEN_ONLY);
   prove('divides signed, 6 bits', (terms) => dividesSigned(terms, 6));
   prove('divides signed, 8 bits', (terms) => dividesSigned(terms, 8));
   return 0;

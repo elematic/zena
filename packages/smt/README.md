@@ -95,33 +95,54 @@ rules each look at one operation: an argument that is zero, one or all
 ones, two arguments that are the same term or each other's negation, a
 slice of a slice, constants in a chain of additions.
 
+One rule looks at more. An equality between two sums or products is
+decided by multiplying both sides out as polynomials, with coefficients
+modulo 2 to the width:
+
+```zena
+// true, at any width, with no search
+rewriter.rewrite(terms.equal(terms.multiply(terms.add(x, one), y), terms.add(terms.multiply(x, y), y)));
+```
+
+- Two sides with the same polynomial are equal, and two that differ by
+  a constant are never equal. Anything else is left for the search.
+- A remainder counts as the dividend minus the quotient times the
+  divisor, so `(x / y) * y + x % y == x` is decided too.
+- Anything that is not a sum, product, negation, shift left by a
+  constant or remainder is one unknown of the polynomial.
+- The rule only answers equalities. No term is replaced by its
+  multiplied-out form, which would be a larger circuit.
+
 ## What is fast and what is not
 
-`bench/queries.zena` proves a few claims and prints what each cost.
-Unchecked, at `-O2` on wasmtime, with or without rewriting, which makes
-no difference to these:
+`bench/queries.zena` proves a few claims and prints what each cost, in
+conflicts of the SAT solver and in time. Unchecked, at `-O2` on
+wasmtime:
 
-| Claim                                                    | Width | Conflicts | Time     |
-| -------------------------------------------------------- | ----- | --------- | -------- |
-| `x >> amount <= x`                                       | 64    | 249       | 4 ms     |
-| `x + y == (x ^ y) + 2 * (x & y)`                         | 64    | 2,110     | 12 ms    |
-| `0 <= lo <= hi` implies `lo <= lo + (hi - lo) / 2 <= hi` | 32    | 1,703     | 12 ms    |
-| the same                                                 | 64    | 4,842     | 40 ms    |
-| `(x / y) * y + x % y == x`, unsigned                     | 8     | 6,077     | 83 ms    |
-| the same, signed                                         | 8     | 25,891    | 424 ms   |
-| `(x + 1) * y == x * y + y`                               | 6     | 5,321     | 45 ms    |
-| the same                                                 | 8     | 226,573   | 3,158 ms |
+| Claim                                                    | Width | Search alone      | With rewriting |
+| -------------------------------------------------------- | ----- | ----------------- | -------------- |
+| `x >> amount <= x`                                       | 64    | 249, 4 ms         | the same       |
+| `x + y == (x ^ y) + 2 * (x & y)`                         | 64    | 2,110, 12 ms      | the same       |
+| `0 <= lo <= hi` implies `lo <= lo + (hi - lo) / 2 <= hi` | 64    | 4,842, 40 ms      | the same       |
+| `x <= 15` and `y <= 15` implies `x * y <= 225`           | 32    | 6, 1 ms           | the same       |
+| `(x / y) * y + x % y == x`, unsigned                     | 8     | 6,077, 83 ms      | none           |
+| the same, signed                                         | 8     | 25,891, 424 ms    | none           |
+| `(x + 1) * y == x * y + y`                               | 6     | 5,321, 45 ms      | none           |
+| the same                                                 | 8     | 226,573, 3,158 ms | none           |
+| the last four                                            | 64    | not attempted     | none           |
 
-Additions, comparisons, shifts and division by a constant are cheap at
-any width. A claim that two multiplications, or a multiplication and a
-division, agree is a search whose size multiplies with each added bit:
-the last row is seventy times the row above it for two more bits. The
-rewriter's rules look at one operation at a time and do not see that the
-two sides of such a claim are the same polynomial. A rule that does is
-the next step; until then such claims need a conflict budget and another
-way to prove them.
+Additions, comparisons, shifts, division by a constant and bounds on a
+product are cheap at any width.
 
-Checking the answers roughly doubles the time.
+A claim that two multiplications, or a multiplication and a division,
+agree is expensive by search: the size of the search multiplies with
+each added bit, seventy times for two more bits in the rows above. The
+rewriter decides the ones in the table without a search, at any width,
+by multiplying both sides of the equality out ([Rewriting](#rewriting)).
+A claim about products that is true for another reason is still a
+search.
+
+Checking the answers roughly doubles the time of a search.
 
 ## How it works
 

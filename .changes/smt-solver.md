@@ -21,3 +21,7 @@
   value, and `SolverOptions`: a solver rewrites formulas before turning
   them into clauses unless made with `{rewrites: false}`, and is checked
   unless made with `{isChecked: false}`.
+- The rewriter decides an equality between two sums or products by
+  multiplying both sides out as polynomials: `(x + 1) * y == x * y + y`
+  and `(x / y) * y + x % y == x` are true without a search, at any
+  width.

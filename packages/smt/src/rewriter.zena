@@ -13,8 +13,12 @@
  * A term whose arguments are all constants becomes a constant. Apart
  * from that, every rule looks at one operation and its arguments: an
  * argument that is zero, one or all ones; two arguments that are the
- * same term; an argument that is the negation of the other. Rules that
- * rearrange sums and products are not here.
+ * same term; an argument that is the negation of the other.
+ *
+ * One rule looks further. An equality between two sums or products is
+ * true when both sides multiply out to the same polynomial
+ * (`./polynomial.zena`), and false when they differ by a constant. No
+ * term is replaced by its multiplied-out form, which would be larger.
  *
  * Each rule has to hold for every value. `test/rewriter_test.zena` checks
  * that on random terms, by evaluating a term and what it was rewritten
@@ -22,6 +26,7 @@
  */
 
 import {Evaluation} from './evaluate.zena';
+import {Polynomials} from './polynomial.zena';
 import {maskOf} from './sort.zena';
 import {Term, TermKind, Terms} from './term.zena';
 
@@ -36,8 +41,12 @@ export final class Rewriter {
   #pending = new GrowableArray<i32>();
   /** No variable is ever set in it: it is only asked about terms without variables. */
   #constants: Evaluation;
+  #polynomials: Polynomials;
 
-  new(terms: Terms) : #terms = terms, #constants = new Evaluation(terms);
+  new(terms: Terms)
+    : #terms = terms,
+      #constants = new Evaluation(terms),
+      #polynomials = new Polynomials(terms);
 
   /** A term with the same value as `term` under every assignment. */
   rewrite(term: Term): Term {
@@ -287,8 +296,26 @@ export final class Rewriter {
       if (this.#isFalse(b)) {
         return this.#not(a);
       }
+    } else if (this.#isArithmetic(a) || this.#isArithmetic(b)) {
+      let difference = this.#polynomials.difference(a, b);
+      if (difference.isZero) {
+        return terms.booleanConstant(true);
+      }
+      if (difference.isNonZeroConstant) {
+        return terms.booleanConstant(false);
+      }
     }
     return terms.equal(a, b);
+  }
+
+  /** Whether `term` is an operation that polynomials multiply out. */
+  #isArithmetic(term: Term): boolean {
+    let kind = this.#terms.kind(term);
+    return kind == TermKind.Add || kind == TermKind.Subtract || kind == TermKind.Negate ||
+      kind == TermKind.Multiply ||
+      kind == TermKind.ShiftLeft ||
+      kind == TermKind.UnsignedRemainder ||
+      kind == TermKind.SignedRemainder;
   }
 
   #ifThenElse(condition: Term, then: Term, otherwise: Term): Term {

@@ -1,0 +1,331 @@
+/**
+ * Bit-vector terms as polynomials, to see that two of them are equal.
+ *
+ * `(x + 1) * y` and `x * y + y` are different terms with the same value
+ * for every `x` and `y`. Multiplied out, both are the polynomial
+ * `x*y + y`. Addition, subtraction, negation and multiplication of
+ * bit-vectors obey the laws polynomials are multiplied out by, with
+ * coefficients taken modulo 2 to the width, so two terms that multiply
+ * out to the same polynomial are equal whatever their variables are.
+ *
+ * Anything that is not one of those operations is an _atom_: a variable,
+ * `x & y`, a division. A polynomial treats an atom as an unknown and
+ * knows nothing about what is inside it.
+ *
+ * Two more operations are written in terms of those. A shift left by a
+ * constant is a multiplication by a power of two. A remainder `x % y` is
+ * `x - (x / y) * y`, with the quotient as an atom, which is how
+ * `(x / y) * y + x % y` is seen to be `x`.
+ *
+ * The converse does not hold. Two terms can be equal for every value and
+ * multiply out differently, as `x * x + x` and `0` do at width 1. So a
+ * difference that is not the zero polynomial says nothing, except when
+ * it is a constant: then the two terms differ by that constant, always.
+ */
+
+import {HashMap} from 'zena:collections';
+import {Evaluation} from './evaluate.zena';
+import {maskOf} from './sort.zena';
+import {Term, TermKind, Terms} from './term.zena';
+
+/** A polynomial with more monomials than this is not built; the term is an atom. */
+let MAX_MONOMIALS = 64;
+/** Nor is one with a monomial of more factors than this. */
+let MAX_DEGREE = 16;
+/** A term nested deeper in arithmetic than this is an atom. */
+let MAX_DEPTH = 64;
+
+let NO_ATOMS = new FixedArray<i32>(0, 0);
+
+/**
+ * A sum of monomials. A monomial is a coefficient times a product of
+ * atoms, and is kept as the atoms' term numbers in ascending order, with
+ * a number repeated for a power. The constant's monomial has no atoms.
+ *
+ * The monomials are in the order of `compareMonomials`, each product
+ * appears once, and no coefficient is zero, so two polynomials are the
+ * same exactly when they have the same monomials and coefficients.
+ */
+export final class Polynomial {
+  width: i32;
+  monomials: GrowableArray<FixedArray<i32>>;
+  coefficients: GrowableArray<i64>;
+
+  new(this.width, this.monomials, this.coefficients);
+
+  count: i32 {
+    get {
+      return this.monomials.length;
+    }
+  }
+
+  isZero: boolean {
+    get {
+      return this.monomials.length == 0;
+    }
+  }
+
+  /** Whether the polynomial is a constant other than zero. */
+  isNonZeroConstant: boolean {
+    get {
+      return this.monomials.length == 1 && this.monomials[0].length == 0;
+    }
+  }
+
+  /** The largest number of factors in a monomial. */
+  degree: i32 {
+    get {
+      var degree = 0;
+      for (let monomial in this.monomials) {
+        if (monomial.length > degree) {
+          degree = monomial.length;
+        }
+      }
+      return degree;
+    }
+  }
+}
+
+/** Shorter products first, and products of one length by their atoms. */
+function compareMonomials(a: FixedArray<i32>, b: FixedArray<i32>): i32 {
+  if (a.length != b.length) {
+    return a.length - b.length;
+  }
+  for (var index = 0; index < a.length; index += 1) {
+    if (a[index] != b[index]) {
+      return if (a[index] < b[index]) -1 else 1;
+    }
+  }
+  return 0;
+}
+
+/** The product of two monomials: their atoms, merged in order. */
+function mergedAtoms(a: FixedArray<i32>, b: FixedArray<i32>) {
+  let result = new FixedArray<i32>(a.length + b.length, 0);
+  var i = 0;
+  var j = 0;
+  var size = 0;
+  while (i < a.length || j < b.length) {
+    if (j == b.length || (i < a.length && a[i] <= b[j])) {
+      result[size] = a[i];
+      i += 1;
+    } else {
+      result[size] = b[j];
+      j += 1;
+    }
+    size += 1;
+  }
+  return result;
+}
+
+function constantPolynomial(value: i64, width: i32) {
+  let monomials = new GrowableArray<FixedArray<i32>>();
+  let coefficients = new GrowableArray<i64>();
+  let masked = value & maskOf(width);
+  if (masked != 0) {
+    monomials.push(NO_ATOMS);
+    coefficients.push(masked);
+  }
+  return new Polynomial(width, monomials, coefficients);
+}
+
+function atomPolynomial(atom: Term, width: i32) {
+  let monomials = new GrowableArray<FixedArray<i32>>();
+  let coefficients = new GrowableArray<i64>();
+  monomials.push(new FixedArray<i32>(1, atom.index));
+  coefficients.push(1);
+  return new Polynomial(width, monomials, coefficients);
+}
+
+/** `p` plus `scale` times `q`. */
+function scaledSum(p: Polynomial, q: Polynomial, scale: i64) {
+  let mask = maskOf(p.width);
+  let monomials = new GrowableArray<FixedArray<i32>>();
+  let coefficients = new GrowableArray<i64>();
+  var i = 0;
+  var j = 0;
+  while (i < p.count || j < q.count) {
+    let order = if (i == p.count) {
+      1
+    } else if (j == q.count) {
+      -1
+    } else {
+      compareMonomials(p.monomials[i], q.monomials[j])
+    };
+    var monomial = NO_ATOMS;
+    var coefficient: i64 = 0;
+    if (order < 0) {
+      monomial = p.monomials[i];
+      coefficient = p.coefficients[i];
+      i += 1;
+    } else if (order > 0) {
+      monomial = q.monomials[j];
+      coefficient = (q.coefficients[j] * scale) & mask;
+      j += 1;
+    } else {
+      monomial = p.monomials[i];
+      coefficient = (p.coefficients[i] + q.coefficients[j] * scale) & mask;
+      i += 1;
+      j += 1;
+    }
+    if (coefficient != 0) {
+      monomials.push(monomial);
+      coefficients.push(coefficient);
+    }
+  }
+  return new Polynomial(p.width, monomials, coefficients);
+}
+
+/** One monomial of a product before like monomials are combined. */
+final class Part {
+  atoms: FixedArray<i32>;
+  coefficient: i64;
+
+  new(this.atoms, this.coefficient);
+}
+
+/** `p` times `q`. */
+function product(p: Polynomial, q: Polynomial) {
+  let mask = maskOf(p.width);
+  let parts = new GrowableArray<Part>();
+  for (var i = 0; i < p.count; i += 1) {
+    for (var j = 0; j < q.count; j += 1) {
+      parts.push(
+        new Part(
+          mergedAtoms(p.monomials[i], q.monomials[j]), (p.coefficients[i] * q.coefficients[j]) & mask
+        )
+      );
+    }
+  }
+  parts.sort((a, b) => compareMonomials(a.atoms, b.atoms));
+  let monomials = new GrowableArray<FixedArray<i32>>();
+  let coefficients = new GrowableArray<i64>();
+  var index = 0;
+  while (index < parts.length) {
+    let atoms = parts[index].atoms;
+    var coefficient: i64 = 0;
+    while (index < parts.length && compareMonomials(parts[index].atoms, atoms) == 0) {
+      coefficient = (coefficient + parts[index].coefficient) & mask;
+      index += 1;
+    }
+    if (coefficient != 0) {
+      monomials.push(atoms);
+      coefficients.push(coefficient);
+    }
+  }
+  return new Polynomial(p.width, monomials, coefficients);
+}
+
+/** The polynomials of the terms of one `Terms`. */
+export final class Polynomials {
+  #terms: Terms;
+  /** By term number, for the terms asked about so far. */
+  #known = new HashMap<i32, Polynomial>();
+
+  new(terms: Terms) : #terms = terms;
+
+  /** The polynomial of a bit-vector term. */
+  of(term: Term): Polynomial requires (this.#terms.sort(term).isBitVector) {
+    return this.#of(term, 0);
+  }
+
+  /** The polynomial of `a` minus `b`. It is zero only if the two are equal for every value. */
+  difference(a: Term, b: Term): Polynomial
+    requires (this.#terms.sort(a).isBitVector && this.#terms.sort(a) == this.#terms.sort(b))
+  {
+    return scaledSum(this.#of(a, 0), this.#of(b, 0), -1);
+  }
+
+  /**
+   * The value of a polynomial when its atoms have the values `evaluation`
+   * gives them. For a polynomial made by `of`, this is the term's value.
+   */
+  value(polynomial: Polynomial, evaluation: Evaluation): i64 {
+    let mask = maskOf(polynomial.width);
+    var sum: i64 = 0;
+    for (var index = 0; index < polynomial.count; index += 1) {
+      var term = polynomial.coefficients[index];
+      for (let atom in polynomial.monomials[index]) {
+        term = (term * evaluation.value(atom as Term)) & mask;
+      }
+      sum = (sum + term) & mask;
+    }
+    return sum;
+  }
+
+  #of(term: Term, depth: i32): Polynomial {
+    if (let (true, known) = this.#known.get(term.index)) {
+      return known;
+    }
+    let result = this.#build(term, depth);
+    this.#known[term.index] = result;
+    return result;
+  }
+
+  #build(term: Term, depth: i32): Polynomial {
+    let terms = this.#terms;
+    let width = terms.width(term);
+    let kind = terms.kind(term);
+    if (kind == TermKind.Constant) {
+      return constantPolynomial(terms.constantValue(term), width);
+    }
+    if (depth < MAX_DEPTH) {
+      if (kind == TermKind.Add) {
+        return this.#kept(
+          term, scaledSum(this.#of(terms.first(term), depth + 1), this.#of(terms.second(term), depth + 1), 1)
+        );
+      }
+      if (kind == TermKind.Subtract) {
+        return this.#kept(
+          term, scaledSum(this.#of(terms.first(term), depth + 1), this.#of(terms.second(term), depth + 1), -1)
+        );
+      }
+      if (kind == TermKind.Negate) {
+        return scaledSum(constantPolynomial(0, width), this.#of(terms.first(term), depth + 1), -1);
+      }
+      if (kind == TermKind.Multiply) {
+        let p = this.#of(terms.first(term), depth + 1);
+        let q = this.#of(terms.second(term), depth + 1);
+        // Multiplying out is only worth it while the result stays small.
+        if (p.count * q.count <= MAX_MONOMIALS * 4 && p.degree + q.degree <= MAX_DEGREE) {
+          return this.#kept(term, product(p, q));
+        }
+      }
+      if (kind == TermKind.UnsignedRemainder || kind == TermKind.SignedRemainder) {
+        // x % y is x - (x / y) * y for the division of the same sign. That
+        // holds for every y, zero included, by the values SMT-LIB gives
+        // division by zero. The quotient is an atom.
+        let x = terms.first(term);
+        let y = terms.second(term);
+        let quotient = if (kind == TermKind.UnsignedRemainder) {
+          terms.unsignedDivide(x, y)
+        } else {
+          terms.signedDivide(x, y)
+        };
+        let divisor = this.#of(y, depth + 1);
+        if (divisor.degree < MAX_DEGREE) {
+          let multiple = product(atomPolynomial(quotient, width), divisor);
+          return this.#kept(term, scaledSum(this.#of(x, depth + 1), multiple, -1));
+        }
+      }
+      if (kind == TermKind.ShiftLeft && terms.isConstant(terms.second(term))) {
+        // A shift left by a constant is a multiplication by a power of two.
+        let distance = terms.constantValue(terms.second(term));
+        if (distance >= 0 && distance < width) {
+          return scaledSum(
+            constantPolynomial(0, width), this.#of(terms.first(term), depth + 1), (1 as i64) << distance
+          );
+        }
+      }
+    }
+    return atomPolynomial(term, width);
+  }
+
+  /** `polynomial`, or `term` as an atom when the polynomial is too large to keep. */
+  #kept(term: Term, polynomial: Polynomial): Polynomial {
+    if (polynomial.count > MAX_MONOMIALS) {
+      return atomPolynomial(term, polynomial.width);
+    }
+    return polynomial;
+  }
+}

@@ -1,0 +1,260 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {fixed} from 'zena:core';
+import {Answer, Evaluation, Rewriter, SmtSolver, Sort, Term, TermKind, Terms} from 'zena-lang:smt';
+import {Polynomials} from 'zena-lang:smt/polynomial';
+import {Random, TermGenerator} from './random-terms.zena';
+
+let WIDTHS = [1, 2, 3, 5, 8, 13, 32, 64];
+
+/** What the rewriter makes of `a == b`. */
+function equality(terms: Terms, a: Term, b: Term) {
+  return new Rewriter(terms).rewrite(terms.equal(a, b));
+}
+
+export let tests = suite('zena-lang:smt/polynomial', () => {
+  test('two sides that multiply out alike are equal, at any width', () => {
+    for (let width in [8, 32, 64]) {
+      let terms = new Terms();
+      let yes = terms.booleanConstant(true);
+      let x = terms.variable('x', Sort.bitVector(width));
+      let y = terms.variable('y', Sort.bitVector(width));
+      let one = terms.bitVectorConstant(1, width);
+      let two = terms.bitVectorConstant(2, width);
+      let xy = terms.multiply(x, y);
+
+      isTrue(equality(terms, terms.multiply(terms.add(x, one), y), terms.add(xy, y)) == yes);
+      isTrue(
+        equality(
+          terms,
+          terms.multiply(terms.add(x, y), terms.add(x, y)),
+          terms.add(terms.add(terms.multiply(x, x), terms.multiply(two, xy)), terms.multiply(y, y))
+        ) ==
+          yes
+      );
+      isTrue(
+        equality(
+          terms,
+          terms.multiply(terms.subtract(x, y), terms.add(x, y)),
+          terms.subtract(terms.multiply(x, x), terms.multiply(y, y))
+        ) ==
+          yes
+      );
+      isTrue(equality(terms, terms.multiply(x, two), terms.add(x, x)) == yes);
+      isTrue(equality(terms, terms.subtract(x, y), terms.add(x, terms.negate(y))) == yes);
+      isTrue(
+        equality(terms, terms.multiply(x, terms.bitVectorConstant(-1, width)), terms.negate(x)) ==
+          yes
+      );
+      isTrue(
+        equality(
+          terms,
+          terms.shiftLeft(x, terms.bitVectorConstant(3, width)),
+          terms.multiply(x, terms.bitVectorConstant(8, width))
+        ) ==
+          yes
+      );
+    }
+  });
+
+  test('a dividend is quotient times divisor plus remainder, at any width', () => {
+    for (let width in [8, 32, 64]) {
+      let terms = new Terms();
+      let yes = terms.booleanConstant(true);
+      let x = terms.variable('x', Sort.bitVector(width));
+      let y = terms.variable('y', Sort.bitVector(width));
+      let quotient = terms.unsignedDivide(x, y);
+      let remainder = terms.unsignedRemainder(x, y);
+      isTrue(equality(terms, terms.add(terms.multiply(quotient, y), remainder), x) == yes);
+      isTrue(equality(terms, terms.subtract(x, remainder), terms.multiply(y, quotient)) == yes);
+      let signedQuotient = terms.signedDivide(x, y);
+      let signedRemainder = terms.signedRemainder(x, y);
+      isTrue(
+        equality(terms, terms.add(terms.multiply(signedQuotient, y), signedRemainder), x) == yes
+      );
+      // The signed quotient does not go with the unsigned remainder.
+      let mixed = equality(terms, terms.add(terms.multiply(signedQuotient, y), remainder), x);
+      isTrue(terms.kind(mixed) == TermKind.Equal);
+    }
+  });
+
+  test('coefficients wrap at the width', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(8));
+    let half = terms.multiply(x, terms.bitVectorConstant(128, 8));
+    // 128 * x + 128 * x is 256 * x, which is 0 in 8 bits.
+    isTrue(
+      equality(terms, terms.add(half, half), terms.bitVectorConstant(0, 8)) ==
+        terms.booleanConstant(true)
+    );
+    let quarter = terms.multiply(x, terms.bitVectorConstant(64, 8));
+    let undecided = equality(terms, terms.add(quarter, quarter), terms.bitVectorConstant(0, 8));
+    isTrue(terms.kind(undecided) == TermKind.Equal);
+  });
+
+  test('two sides that differ by a constant are never equal', () => {
+    let terms = new Terms();
+    let no = terms.booleanConstant(false);
+    let x = terms.variable('x', Sort.bitVector(32));
+    let y = terms.variable('y', Sort.bitVector(32));
+    let three = terms.bitVectorConstant(3, 32);
+    isTrue(equality(terms, terms.add(x, three), x) == no);
+    isTrue(equality(terms, terms.subtract(terms.add(x, y), y), terms.add(x, three)) == no);
+    isTrue(
+      equality(terms, terms.multiply(terms.add(x, three), y), terms.add(terms.multiply(x, y), y)) !=
+        no
+    );
+  });
+
+  test('anything else is left for the search', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(8));
+    let y = terms.variable('y', Sort.bitVector(8));
+    let undecided = equality(terms, terms.multiply(x, y), terms.add(x, y));
+    isTrue(terms.kind(undecided) == TermKind.Equal);
+
+    // x * x + x is 0 for both values of one bit, and is not the zero
+    // polynomial. The rule says nothing, and the search proves it.
+    let bit = terms.variable('bit', Sort.bitVector(1));
+    let claim = terms.equal(
+      terms.add(terms.multiply(bit, bit), bit), terms.bitVectorConstant(0, 1)
+    );
+    isTrue(terms.kind(new Rewriter(terms).rewrite(claim)) == TermKind.Equal);
+    let solver = new SmtSolver(terms);
+    isTrue(solver.check(fixed([terms.not(claim)])) == Answer.Unsatisfiable);
+  });
+
+  test('a part that is not arithmetic is one unknown', () => {
+    let terms = new Terms();
+    let a = terms.variable('a', Sort.bitVector(16));
+    let b = terms.variable('b', Sort.bitVector(16));
+    let y = terms.variable('y', Sort.bitVector(16));
+    let masked = terms.bitAnd(a, b);
+    let quotient = terms.unsignedDivide(a, b);
+    let one = terms.bitVectorConstant(1, 16);
+    isTrue(
+      equality(
+        terms,
+        terms.multiply(masked, terms.add(y, one)),
+        terms.add(terms.multiply(masked, y), masked)
+      ) ==
+        terms.booleanConstant(true)
+    );
+    isTrue(
+      equality(
+        terms,
+        terms.subtract(terms.add(quotient, y), quotient),
+        y
+      ) ==
+        terms.booleanConstant(true)
+    );
+  });
+
+  test('the solver proves a multiplied-out equality without searching', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(64));
+    let y = terms.variable('y', Sort.bitVector(64));
+    let one = terms.bitVectorConstant(1, 64);
+    let claim = terms.equal(
+      terms.multiply(terms.add(x, one), y), terms.add(terms.multiply(x, y), y)
+    );
+    let solver = new SmtSolver(terms);
+    isTrue(solver.check(fixed([terms.not(claim)])) == Answer.Unsatisfiable);
+    equal(solver.conflicts, 0 as i64);
+    // The rule applies to an equality wherever it is in a formula.
+    let z = terms.variable('z', Sort.bitVector(64));
+    let guarded = terms.implies(
+      terms.unsignedLess(x, z),
+      terms.equal(
+        terms.multiply(terms.subtract(z, x), y),
+        terms.subtract(terms.multiply(z, y), terms.multiply(x, y))
+      )
+    );
+    isTrue(solver.check(fixed([terms.not(guarded)])) == Answer.Unsatisfiable);
+    equal(solver.conflicts, 0 as i64);
+  });
+
+  test('a product too large to multiply out is one unknown', () => {
+    let terms = new Terms();
+    let one = terms.bitVectorConstant(1, 32);
+    var productOfSums = one;
+    var reversed = one;
+    let factors = new GrowableArray<Term>();
+    for (var index = 0; index < 12; index += 1) {
+      factors.push(terms.add(terms.variable(`x${index}`, Sort.bitVector(32)), one));
+    }
+    for (var index = 0; index < 12; index += 1) {
+      productOfSums = terms.multiply(productOfSums, factors[index]);
+      reversed = terms.multiply(reversed, factors[11 - index]);
+    }
+    // 4,096 monomials multiplied out. The polynomials stay small, and
+    // the equality is left as it is.
+    let polynomials = new Polynomials(terms);
+    isTrue(polynomials.of(productOfSums).count <= 64);
+    isTrue(terms.kind(equality(terms, productOfSums, reversed)) == TermKind.Equal);
+  });
+
+  test('a polynomial has the value of its term', () => {
+    let random = new Random(31337);
+    for (var trial = 0; trial < 2000; trial += 1) {
+      let width = WIDTHS[trial % WIDTHS.length];
+      let terms = new Terms();
+      let generator = new TermGenerator(terms, width, random, true);
+      let term = generator.vector(1 + (trial % 5));
+      let polynomials = new Polynomials(terms);
+      let polynomial = polynomials.of(term);
+      for (var sample = 0; sample < 4; sample += 1) {
+        let evaluation = new Evaluation(terms);
+        for (let variable in generator.vectors) {
+          evaluation.set(variable, random.bits());
+        }
+        for (let variable in generator.flags) {
+          evaluation.setBoolean(variable, random.below(2) == 0);
+        }
+        equal(polynomials.value(polynomial, evaluation), evaluation.value(term));
+      }
+    }
+  });
+
+  test('sums and products of random terms have the values of their terms', () => {
+    // Deeper arithmetic over a few random atoms, so that products of
+    // sums and repeated atoms are common.
+    let random = new Random(2718);
+    for (var trial = 0; trial < 1000; trial += 1) {
+      let width = WIDTHS[trial % WIDTHS.length];
+      let terms = new Terms();
+      let generator = new TermGenerator(terms, width, random, false);
+      let atoms = new GrowableArray<Term>();
+      for (var index = 0; index < 4; index += 1) {
+        atoms.push(generator.vector(index % 2));
+      }
+      var term = atoms[0];
+      for (var step = 0; step < 6 + (trial % 6); step += 1) {
+        let other = if (random.below(3) == 0) {
+          terms.bitVectorConstant(random.bits(), width)
+        } else {
+          atoms[random.below(atoms.length)]
+        };
+        let choice = random.below(5);
+        term = if (choice == 0) {
+          terms.add(term, other)
+        } else if (choice == 1) {
+          terms.subtract(other, term)
+        } else if (choice == 2) {
+          terms.negate(term)
+        } else if (choice == 3) {
+          terms.multiply(term, terms.add(other, atoms[random.below(atoms.length)]))
+        } else {
+          terms.shiftLeft(term, terms.bitVectorConstant(random.below(width + 1) as i64, width))
+        };
+      }
+      let polynomials = new Polynomials(terms);
+      let polynomial = polynomials.of(term);
+      let evaluation = new Evaluation(terms);
+      for (let variable in generator.vectors) {
+        evaluation.set(variable, random.bits());
+      }
+      equal(polynomials.value(polynomial, evaluation), evaluation.value(term));
+    }
+  });
+});

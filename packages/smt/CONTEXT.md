@@ -21,6 +21,8 @@ the compiler.
   SAT solver and adds the clauses that define them.
 - `src/rewriter.zena`: `Rewriter`, which replaces a term by a simpler
   one with the same value.
+- `src/polynomial.zena`: `Polynomials`, which multiplies arithmetic
+  terms out so that the rewriter can see that two of them are equal.
 - `src/solver.zena`: `SmtSolver`, the interface most callers want, and
   the checks of its answers.
 - `src/main.zena`: the main library, which re-exports the others.
@@ -56,6 +58,18 @@ the compiler.
 - **A rule's result is built by other rules.** Inside `Rewriter`, a rule
   that produces `not(c)` calls `#not`, never `terms.not`, so what it
   returns is simplified in turn.
+- **A polynomial has the value of its term.** `Polynomials.of` may
+  treat any term as an atom, at any time, and stay correct: an atom
+  stands for the term's value. What it may never do is build a
+  polynomial whose value differs from the term's. `Polynomials.value`
+  exists so that `test/polynomial_test.zena` can check that on random
+  terms. A new operation written in terms of others, as a remainder is,
+  has to hold for every value under SMT-LIB's meanings, the divisor of
+  zero included.
+- **Polynomials decide equalities only.** `a < b` cannot be decided
+  from `a - b`, because the subtraction wraps. And a term is never
+  replaced by its multiplied-out form: `(a + b) * (c + d)` is one
+  multiplier, and four when multiplied out.
 - **Every clause goes through `BitBlaster.#unit`, `#binary` or
   `#ternary`.** They give the clause to the SAT solver and to the proof
   checker. A clause added to the solver alone would make the checker
@@ -94,7 +108,3 @@ constants and values as arrays of words.
 - To see that the tests can fail, break a circuit in
   `src/bit-blaster.zena` (say, the signed case of `#less`) and run them.
   The solver's own check reports it first.
-
-`==` on `Term` and on `Sort` is an `operator ==` on each, because `==`
-on an extension class over a number does not compile without one
-(#252).
