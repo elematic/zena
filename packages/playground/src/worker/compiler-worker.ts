@@ -154,7 +154,7 @@ function check(request: CheckRequest): void {
     // Gated on *all* errors: an error in an imported module fails the
     // compile too, however far from this document it is.
     if (request.run && !all.some((d) => d.severity === 'error')) {
-      void runProgram(service, request.path, request.source);
+      void runProgram(service, request.path, request.source, request.files);
     }
   });
 }
@@ -250,6 +250,7 @@ async function runProgram(
   service: ZenaCompiler,
   path: string,
   source: string,
+  files?: Record<string, string>,
 ): Promise<void> {
   const bytes = await service.compileToWasm(path, source);
   if (!bytes) {
@@ -270,6 +271,7 @@ async function runProgram(
 
   try {
     const result = await instantiate(bytes, {
+      files,
       console: {
         log_string: logToPane('log'),
         error_string: logToPane('error'),

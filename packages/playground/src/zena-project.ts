@@ -650,7 +650,13 @@ export class ZenaProject extends LitElement {
       }),
     );
 
-    this.scheduleCheck(CHECK_DEBOUNCE_MS, false);
+    if (
+      this.preview ||
+      filename.endsWith('.zena') ||
+      !/\.[a-z0-9]+$/i.test(filename)
+    ) {
+      this.scheduleCheck(CHECK_DEBOUNCE_MS, false);
+    }
   }
 
   /** Selects a file tab as the currently active file. */
