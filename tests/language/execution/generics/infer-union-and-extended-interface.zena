@@ -1,0 +1,53 @@
+// @mode: run
+// @result: 48
+
+import {fixed} from 'zena:core';
+
+gen function yieldTwo(): Iterator<i32> {
+  yield 10;
+  yield 20;
+}
+
+function sumSource<T>(source: Iterable<T> | Iterator<T>, valueOf: (item: T) => i32): i32 {
+  var total = 0;
+  if (source is Iterable<T>) {
+    for (let item in source) {
+      total += valueOf(item);
+    }
+  } else {
+    for (let item in source) {
+      total += valueOf(item);
+    }
+  }
+  return total;
+}
+
+function countIterable<T>(items: Iterable<T>): i32 {
+  var count = 0;
+  for (let _item in items) {
+    count += 1;
+  }
+  return count;
+}
+
+function unboxOnly<T>(box: Box<T> | null): Option<T> {
+  return if (box != null) some(box.value) else none;
+}
+
+export function main(): i32 {
+  // Union param with concrete Iterable (FixedArray), Iterator, and extended Interface (Array).
+  let arrIface: Array<i32> = fixed([1, 2, 3]);
+  let s1 = sumSource(fixed([1, 2]), (x) => x);        // 3
+  let s2 = sumSource(yieldTwo(), (x) => x);           // 30
+  let s3 = sumSource(arrIface, (x) => x);             // 6
+
+  // Extended Interface parameter: Array<i32> extends Iterable<i32>.
+  let c1 = countIterable(arrIface);                   // 3
+
+  // Nullable union parameter with no other parameter mentioning T.
+  let maybeBox: Box<i32> | null = new Box<i32>(4);
+  let u1 = if (let Some {value} = unboxOnly(new Box<i32>(2))) value else 0; // 2
+  let u2 = if (let Some {value} = unboxOnly(maybeBox)) value else 0;        // 4
+
+  return s1 + s2 + s3 + c1 + u1 + u2;                 // 3 + 30 + 6 + 3 + 2 + 4 = 48
+}
