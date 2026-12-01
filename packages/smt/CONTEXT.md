@@ -78,6 +78,17 @@ the compiler.
   from `a - b`, because the subtraction wraps. And a term is never
   replaced by its multiplied-out form: `(a + b) * (c + d)` is one
   multiplier, and four when multiplied out.
+- **A rule may multiply out only what keeps the multipliers as many.**
+  `Rewriter.#multiplyOutConstant` turns `(x + c) * y` into
+  `x * y + c * y`: one multiplier of two unknowns before and after, and
+  a multiplication by a constant, which costs additions. Its point is
+  that the product becomes `x * y`, the term a formula about the step
+  before already holds, so the two share it.
+- **A sum is rebuilt only when something in it cancels**
+  (`Rewriter.#cancelled`). Rebuilding every sum into one order would
+  change the shape of every formula for no gain a test has shown. What
+  remains is put back with the rules, added terms first, and since
+  nothing in it cancels, that does not come back to `#cancelled`.
 - **Every clause goes through `BitBlaster.#unit`, `#binary` or
   `#ternary`.** They give the clause to the SAT solver and to the proof
   checker. A clause added to the solver alone would make the checker
