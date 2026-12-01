@@ -1945,4 +1945,29 @@ world only {
     isTrue(isKebabName('wait--for') == false, 'a doubled dash is an empty word');
     isTrue(isKebabName('wait-') == false, 'a trailing dash is an empty word');
   });
+
+  test('synthesizes nested result returns and result parameters', async () => {
+    let host = new MockHost();
+    host.addFile('/mem/wit/ext.wit', `
+      package mem:ext@1.0.0;
+      interface policy {
+        record domain-err { code: u16, message: string }
+        check: async func(input: result<s32, string>) -> result<result<_, domain-err>, string>;
+        check-sync: func() -> result<result<s32, domain-err>, string>;
+      }
+    `);
+    let source = await synthesizeWitModule(host, 'wit:/mem/wit#mem:ext/policy');
+    isTrue(source.contains('export async function check('),
+      `nested result async import was not synthesized:\n${source}`);
+    isTrue(source.contains('Result<Result<void, DomainErr>, String>'),
+      `nested result return type missing:\n${source}`);
+    isTrue(source.contains('input: Result<i32, String>'),
+      `result parameter type missing:\n${source}`);
+    isTrue(source.contains('export function checkSync('),
+      `nested result sync import was not synthesized:\n${source}`);
+    isTrue(source.contains('inline Result<Result<i32, DomainErr>, String>'),
+      `nested sync result return type missing:\n${source}`);
+    isFalse(source.contains('waits on the interop stages'),
+      `nested result still blocked:\n${source}`);
+  });
 });

@@ -32,8 +32,9 @@
  *   there with our `realloc`, and generated lift code reads it out at
  *   the canonical offsets — records, variants, options, tuples and
  *   lists of all of these, recursively, freeing every host-written
- *   buffer as it goes. A top-level `result<T, E>` lifts into the
- *   inline `Result<T, E>`; a nested one waits.
+ *   buffer as it goes. A top-level synchronous `result<T, E>` lifts
+ *   into `inline Result<T, E>`, and a nested or parameter `result<T, E>`
+ *   lifts and lowers as a stored `Result<T, E>`.
  * - Parameters spill the other way: past sixteen core values on a
  *   synchronous call, or four on an asynchronous one (a method's
  *   `self` handle counts), the wrapper stages one buffer laid out
@@ -1030,6 +1031,9 @@ function zenaTypeOf(ty: Ty, uses: SynthUses): String {
     uses.option = true;
     return `Option<${zenaTypeOf(ty.children[0], uses)}>`;
   }
+  if (ty.kind == TyKind.ResultT) {
+    return storedResultType(ty, uses);
+  }
   if (ty.kind == TyKind.TupleT) {
     var out = "(";
     for (var i = 0; i < ty.children.length; i += 1) {
@@ -1057,9 +1061,7 @@ function zenaTypeOf(ty: Ty, uses: SynthUses): String {
     uses.ownHandle = true;
     return `Own<${ty.typeName}>`;
   }
-  // Enumeration, Flags, RecordT, VariantT — all named. ResultT never
-  // reaches here: top-level results are handled in renderFunc, and
-  // nested ones are refused before rendering.
+  // Enumeration, Flags, RecordT, VariantT — all named.
   return ty.typeName;
 }
 
@@ -1117,9 +1119,6 @@ function resultArmBinding(arm: Ty, prefix: String, uses: SynthUses) {
 function liftBlocker(ty: Ty, nested: boolean): String {
   if (ty.kind == TyKind.Unsupported) {
     return ty.reason;
-  }
-  if (ty.kind == TyKind.ResultT && nested) {
-    return "a nested result waits on the interop stages";
   }
   if (ty.kind == TyKind.FutureH) {
     // The payload lifts inside the generated helper. A result payload
@@ -1414,10 +1413,6 @@ function lowerBlocker(ty: Ty): String {
     return "a borrow of the program's own resource cannot be lowered " +
         "yet: it would need a handle minted for the call and dropped " +
         "after it";
-  }
-  if (ty.kind == TyKind.ResultT) {
-    return "a result parameter waits on the interop stages (the " +
-        "inline Result is return-position-only)";
   }
   if (ty.kind == TyKind.FutureH) {
     // The generated helper moves the payload both ways; the lift
@@ -1970,6 +1965,28 @@ function emitLiftHelper(entry: LiftEntry, uses: SynthUses) {
           return none;
         }
         return some(${inner});
+      }
+    `;
+  }
+  if (ty.kind == TyKind.ResultT) {
+    storedResultType(ty, uses);
+    let payoff = payloadOffset(ty);
+    let disc = discLoad(1, "ptr", uses);
+    let arm = (child: Ty) => {
+      if (isVoid(child)) {
+        uses.unit = true;
+        return "witUnit()";
+      }
+      return liftExprOf(child, `ptr + ${payoff}`, uses);
+    };
+    let okArm = arm(ty.children[0]);
+    let errArm = arm(ty.children[1]);
+    return zena`
+      function ${entry.name}(ptr: i32): ${retType} {
+        if (${disc} == 0) {
+          return ${okResultExpr(okArm)};
+        }
+        return ${errResultExpr(errArm)};
       }
     `;
   }
