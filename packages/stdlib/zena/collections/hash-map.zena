@@ -86,13 +86,20 @@ export class HashMap<K extends Hashable, V> with IterableUtils<MapEntry<K, V>> i
     return null;
   }
 
-  operator []=(key: K, value: V): void {
+  #insert(key: K, h: i32, value: V): V {
     var buckets = this.#buckets;
     if (this.#size * 4 >= buckets.length * 3) {
       this.#resize();
       buckets = this.#buckets;
     }
 
+    let index = h & (buckets.length - 1);
+    buckets[index] = this.[newEntry](key, value, buckets[index]);
+    this.#size += 1;
+    return value;
+  }
+
+  operator []=(key: K, value: V): void {
     let h = hash(key);
     let existing = this.#findEntry(key, h);
     if (existing != null) {
@@ -100,9 +107,22 @@ export class HashMap<K extends Hashable, V> with IterableUtils<MapEntry<K, V>> i
       return;
     }
 
-    let index = h & (buckets.length - 1);
-    buckets[index] = this.[newEntry](key, value, buckets[index]);
-    this.#size += 1;
+    this.#insert(key, h, value);
+  }
+
+  /**
+   * Updates the value for `key` with `updater` if present, or inserts the
+   * result of `ifAbsent` if absent. Returns the new value.
+   */
+  update(key: K, updater: (value: V) => V, ifAbsent: () => V): V {
+    let h = hash(key);
+    let existing = this.#findEntry(key, h);
+    if (existing != null) {
+      let value = updater(existing.value);
+      existing.value = value;
+      return value;
+    }
+    return this.#insert(key, h, ifAbsent());
   }
 
   /** The value for `key`. Throws KeyNotFoundError if the key is absent. */
