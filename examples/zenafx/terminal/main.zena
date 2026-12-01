@@ -1,0 +1,191 @@
+/**
+ * Interactive ZenaFX terminal widget demo.
+ *
+ * Demonstrates `TerminalView` from `zenafx-ui`:
+ * - ANSI SGR styling (16-color, 256-color, 24-bit RGB, bold, dim, italic,
+ *   underline, inverse) and Clack-style rail output.
+ * - Live `(columns x rows)` measurement from the viewport via `onResize`.
+ * - Cooked-mode line editing with history (`ArrowUp`/`ArrowDown`), paste,
+ *   `clear`, `raw` (to test raw-mode VT key encoding), `redraw` (in-place
+ *   CUU + ED redraw), and `echo <text>`.
+ */
+import {
+  ui,
+  View,
+  Box,
+  Text,
+  Button,
+  TerminalView,
+  TemplateInstance,
+  Style,
+  Axis,
+  Align,
+  Justify,
+  Overflow,
+  rgb,
+  px,
+  full,
+  runApp,
+} from 'zenafx-ui';
+import {StringBuilder} from 'zena:core';
+import {signal} from 'zena:signals';
+
+function esc() {
+  let sb = new StringBuilder(1);
+  sb.appendByte(27);
+  return sb.toString();
+}
+
+let E = esc();
+
+let pageStyle = Style {
+  width: full,
+  height: full,
+  background: rgb(0.055, 0.063, 0.090),
+  align: Align.Stretch,
+  padding: { all: 12.0 },
+  gap: 8.0
+};
+
+let statusBarStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  width: full,
+  shrink: 0.0,
+  gap: 12.0
+};
+
+let terminalSlotStyle = Style {
+  width: full,
+  height: px(0.0),
+  grow: 1.0,
+  shrink: 1.0,
+  align: Align.Stretch,
+  overflow: Overflow.Hidden
+};
+
+let statusTextStyle = Style {
+  fontFamily: 'monospace',
+  fontSize: 13.0,
+  color: rgb(0.75, 0.79, 0.88),
+  shrink: 0.0
+};
+
+function hexByte(b: i32) {
+  let hex = '0123456789abcdef';
+  let hi = (b >> 4) & 15;
+  let lo = b & 15;
+  return `${hex.sliceBytes(hi, hi + 1)}${hex.sliceBytes(lo, lo + 1)}`;
+}
+
+function formatVtBytes(data: String) {
+  let sb = new StringBuilder(data.length * 3);
+  var i = 0;
+  while (i < data.length) {
+    if (i > 0) {
+      sb.append(' ');
+    }
+    sb.append(hexByte(data.getByteAt(i)));
+    i += 1;
+  }
+  return sb.toString();
+}
+
+class TerminalPage extends View {
+  #terminal: TerminalView;
+  @signal var #sizeLabel: String = '80x24';
+  @signal var #modeLabel: String = 'cooked';
+  @signal var #lastRaw: String = '';
+
+  new() : #terminal = new TerminalView(), super() {
+    this.#terminal.onResize = (cols, rows) => {
+      this.#sizeLabel = `${cols}x${rows}`;
+    };
+    this.#terminal.onLine = (line) => {
+      this.#handleCommand(line);
+    };
+    this.#terminal.onInterrupt = () => {
+      this.#terminal.writeLine('^C');
+      this.#prompt();
+    };
+    this.#terminal.onData = (data) => {
+      let hex = formatVtBytes(data);
+      this.#lastRaw = `raw:${hex}`;
+      if (data.length == 1 && data.getByteAt(0) == 3) {
+        this.#terminal.rawMode = false;
+        this.#modeLabel = 'cooked';
+        this.#terminal.writeLine('\n^C (exited raw mode)');
+        this.#prompt();
+      } else {
+        this.#terminal.writeLine(`[raw ${hex}]`);
+      }
+    };
+
+    // Initial Clack-style styled banner covering 16-color, 256-color, 24-bit,
+    // bold, dim, italic, underline, and inverse attributes.
+    this.#terminal.write(
+      `${E}[36m┌${E}[39m  ${E}[46m${E}[30m zenafx-terminal ${E}[39m${E}[49m\n`
+        + `${E}[90m│${E}[39m\n`
+        + `${E}[32m◇${E}[39m  ${E}[1mBold${E}[22m ${E}[2mDim${E}[22m ${E}[3mItalic${E}[23m ${E}[4mUnderline${E}[24m ${E}[7mInverse${E}[27m\n`
+        + `${E}[90m│${E}[39m  ${E}[38;5;214m256-color${E}[39m ${E}[38;2;120;220;180mtruecolor${E}[0m\n`
+        + `${E}[90m└${E}[39m  ready\n`
+    );
+    this.#prompt();
+  }
+
+  #prompt(): void {
+    this.#terminal.write(`${E}[36m$${E}[39m `);
+  }
+
+  #handleCommand(line: String): void {
+    let trimmed = line.trim();
+    if (trimmed.length > 0) {
+      this.#terminal.pushHistory(trimmed);
+    }
+    if (trimmed == 'clear') {
+      this.#terminal.clear();
+    } else if (trimmed == 'raw') {
+      this.#terminal.rawMode = true;
+      this.#modeLabel = 'raw';
+      this.#terminal.writeLine('Raw mode active (press Ctrl+C to exit)');
+      return;
+    } else if (trimmed == 'redraw') {
+      this.#terminal.write(`${E}[35m◒${E}[39m  step one\n`);
+      this.#terminal.write(`${E}[35m◐${E}[39m  step two`);
+      this.#terminal.write(`\r${E}[1A${E}[J${E}[32m◇${E}[39m  redrawn cleanly\n`);
+    } else if (trimmed.length > 0) {
+      this.#terminal.writeLine(`echo:${trimmed}`);
+    }
+    this.#prompt();
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: pageStyle,
+
+      Box {
+        style: statusBarStyle,
+
+        Text($(`size:${this.#sizeLabel} mode:${this.#modeLabel} ${this.#lastRaw}`)) { style: statusTextStyle }
+        Button(
+          'Toggle raw',
+          () => {
+            let next = !this.#terminal.rawMode;
+            this.#terminal.rawMode = next;
+            this.#modeLabel = if (next) 'raw' else 'cooked';
+          }
+        )
+      }
+      Box {
+        style: terminalSlotStyle,
+
+        $(this.#terminal)
+      }
+    };
+  }
+}
+
+export function main(): void {
+  runApp(new TerminalPage());
+}

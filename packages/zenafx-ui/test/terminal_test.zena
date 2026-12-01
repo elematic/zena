@@ -1,0 +1,360 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isNull, isTrue} from 'zena:assert';
+import {StringBuilder} from 'zena:core';
+import {
+  COLOR_DEFAULT,
+  LineEditorKind,
+  TerminalBuffer,
+  TerminalLineEditor,
+  ansiColor,
+  color256,
+  encodeVtKey,
+  rgbColor,
+} from '../src/terminal_buffer.zena';
+
+function esc() {
+  let sb = new StringBuilder(1);
+  sb.appendByte(27);
+  return sb.toString();
+}
+
+function byteStr(b: i32) {
+  let sb = new StringBuilder(1);
+  sb.appendByte(b);
+  return sb.toString();
+}
+
+let E = esc();
+
+export let tests = suite(
+  'terminal buffer, VT parser, and key encoder',
+  () => {
+    test(
+      'parses 16-color, 256-color, and 24-bit SGR attributes with selective resets',
+      () => {
+        let buf = new TerminalBuffer(80, 24);
+        // Composable nested SGR matching `zena-lang:terminal`'s `Colors`:
+        // bgCyan(black(' zebra ')) + bold + dim + italic + underline + inverse + 256 + truecolor
+        buf.write(
+          `${E}[46m${E}[30m zebra ${E}[39m!${E}[49m `
+            + `${E}[1;3;4;7mB${E}[22;23;24;27mP`
+            + `${E}[2mD${E}[22m`
+            + `${E}[90mG${E}[39m`
+            + `${E}[38;5;196;48;5;236mX${E}[0m`
+            + `${E}[38;2;12;34;56;48;2;200;150;100mT${E}[m`
+        );
+
+        let line = buf.lineAt(0);
+        // ' zebra ' has black fg (0) and cyan bg (6)
+        equal(line.charAt(1), 'z');
+        equal(line.styleAt(1).fg, ansiColor(0));
+        equal(line.styleAt(1).bg, ansiColor(6));
+
+        // '!' after 39m resets fg to default while preserving cyan bg (6)
+        equal(line.charAt(7), '!');
+        equal(line.styleAt(7).fg, COLOR_DEFAULT);
+        equal(line.styleAt(7).bg, ansiColor(6));
+
+        // 'B' has bold, italic, underline, inverse
+        let bStyle = line.styleAt(9);
+        equal(line.charAt(9), 'B');
+        isTrue(bStyle.bold);
+        isTrue(bStyle.italic);
+        isTrue(bStyle.underline);
+        isTrue(bStyle.inverse);
+
+        // 'P' has all cleared
+        let pStyle = line.styleAt(10);
+        equal(line.charAt(10), 'P');
+        isTrue(pStyle.isDefault);
+
+        // 'D' is dim
+        equal(line.charAt(11), 'D');
+        isTrue(line.styleAt(11).dim);
+
+        // 'G' is bright black (gray = ANSI index 8)
+        equal(line.charAt(12), 'G');
+        equal(line.styleAt(12).fg, ansiColor(8));
+
+        // 'X' is 256-color fg=196 (255,0,0) bg=236 (grayscale 8 + 4*10 = 48)
+        equal(line.charAt(13), 'X');
+        equal(line.styleAt(13).fg, color256(196));
+        equal(line.styleAt(13).fg, rgbColor(255, 0, 0));
+        equal(line.styleAt(13).bg, rgbColor(48, 48, 48));
+
+        // 'T' is 24-bit RGB
+        equal(line.charAt(14), 'T');
+        equal(line.styleAt(14).fg, rgbColor(12, 34, 56));
+        equal(line.styleAt(14).bg, rgbColor(200, 150, 100));
+
+        // Final empty CSI m resets style
+        isTrue(buf.currentStyle.isDefault);
+      }
+    );
+
+    test(
+      'handles cursor movement, erase line, erase display, and cursor show/hide',
+      () => {
+        let buf = new TerminalBuffer(20, 10);
+        buf.write('abcdef');
+        buf.write(`${E}[3D`); // back 3 -> col 3
+        buf.write('XY');
+        equal(buf.lineAt(0).plainText(), 'abcXYf');
+
+        // CHA (1-based column 2 -> col 1) and EL 0 (erase to end)
+        buf.write(`${E}[2G${E}[K`);
+        equal(buf.lineAt(0).plainText(), 'a');
+
+        // CUP to row 3, col 5 and write
+        buf.write(`${E}[3;5Hhi`);
+        equal(buf.cursorRow, 2);
+        equal(buf.cursorCol, 6);
+        equal(buf.lineAt(2).plainText(), '    hi');
+
+        // CUF, CUB, CUU, CUD
+        buf.write(`${E}[1A${E}[2D*`);
+        equal(buf.lineAt(1).plainText(), '    *');
+
+        // EL 1 erases from start of line through cursor
+        buf.write(`${E}[1K`);
+        equal(buf.lineAt(1).plainText(), '');
+
+        // DECTCEM hide/show cursor
+        isTrue(buf.cursorVisible);
+        buf.write(`${E}[?25l`);
+        isFalse(buf.cursorVisible);
+        buf.write(`${E}[?25h`);
+        isTrue(buf.cursorVisible);
+
+        // ED 2 clears active screen and moves cursor home
+        buf.write(`${E}[2J`);
+        equal(buf.screenText(), '');
+        equal(buf.cursorRow, 0);
+        equal(buf.cursorCol, 0);
+      }
+    );
+
+    test(
+      'replays zena-lang:terminal Spinner frames and permanent log lines',
+      () => {
+        let buf = new TerminalBuffer(80, 24);
+        let hide = `${E}[?25l`;
+        let show = `${E}[?25h`;
+        let clearLine = `\r${E}[2K`;
+
+        buf.write(`${E}[36m┌${E}[39m  zebra\n`);
+        buf.write(`${E}[90m│${E}[39m\n`);
+        // Spinner.start('building')
+        buf.write(`${hide}${clearLine}${E}[35m◒${E}[39m  building`);
+        isFalse(buf.cursorVisible);
+        equal(buf.lineAt(2).plainText(), '◒  building');
+
+        // Spinner.tick() -> second frame overwrites in place
+        buf.write(`${clearLine}${E}[35m◐${E}[39m  building`);
+        equal(buf.lineCount, 3);
+        equal(buf.lineAt(2).plainText(), '◐  building');
+
+        // Spinner.writeLine('◇  step 1') clears spinner, prints permanent line, redraws spinner
+        buf.write(`${clearLine}${E}[32m◇${E}[39m  step 1\n${E}[35m◐${E}[39m  building`);
+        equal(buf.lineCount, 4);
+        equal(buf.lineAt(2).plainText(), '◇  step 1');
+        equal(buf.lineAt(3).plainText(), '◐  building');
+
+        // Spinner.stop() clears spinner line and restores cursor
+        buf.write(`${clearLine}${show}`);
+        isTrue(buf.cursorVisible);
+        equal(buf.lineAt(3).plainText(), '');
+        equal(buf.lineAt(2).plainText(), '◇  step 1');
+      }
+    );
+
+    test(
+      'replays zena-lang:terminal Prompts.#redraw with CUU and ED 0 including shrinking frames',
+      () => {
+        let buf = new TerminalBuffer(40, 10);
+        // Push some prior scrollback past the 10-row screen so screenTop > 0.
+        for (var i = 0; i < 12; i += 1) {
+          buf.write(`log ${i}\n`);
+        }
+        let logTop = buf.screenTop;
+        isTrue(logTop > 0);
+
+        // Initial 4-line prompt frame (3 newlines -> rowsAbove = 3)
+        let frame1 =
+          `${E}[?25l`
+            + `${E}[36m◆${E}[39m  Pick a target\n`
+            + `${E}[36m│${E}[39m  ${E}[32m●${E}[39m native\n`
+            + `${E}[36m│${E}[39m  ○ web\n`
+            + `${E}[36m└${E}[39m`;
+        buf.write(frame1);
+        equal(buf.lineAt(buf.cursorAbsRow - 3).plainText(), '◆  Pick a target');
+        equal(buf.lineAt(buf.cursorAbsRow - 2).plainText(), '│  ● native');
+        equal(buf.lineAt(buf.cursorAbsRow - 1).plainText(), '│  ○ web');
+
+        // User presses Down: Prompts.#redraw sends `\r ESC[3A ESC[J <frame2>`
+        let frame2 =
+          `${E}[36m◆${E}[39m  Pick a target\n`
+            + `${E}[36m│${E}[39m  ○ native\n`
+            + `${E}[36m│${E}[39m  ${E}[32m●${E}[39m web\n`
+            + `${E}[36m└${E}[39m`;
+        buf.write(`\r${E}[3A${E}[J${frame2}`);
+        equal(buf.lineAt(buf.cursorAbsRow - 2).plainText(), '│  ○ native');
+        equal(buf.lineAt(buf.cursorAbsRow - 1).plainText(), '│  ● web');
+
+        // User presses Enter: final submitted frame shrinks from 4 lines to 2 lines
+        let submitted =
+          `${E}[32m◇${E}[39m  Pick a target\n`
+            + `${E}[90m│${E}[39m  web`;
+        buf.write(`\r${E}[3A${E}[J${submitted}\n${E}[?25h`);
+        isTrue(buf.cursorVisible);
+        // No leaked trailing prompt lines after the 2-line collapsed result.
+        equal(buf.lineAt(buf.cursorAbsRow - 2).plainText(), '◇  Pick a target');
+        equal(buf.lineAt(buf.cursorAbsRow - 1).plainText(), '│  web');
+        equal(buf.lineAt(buf.cursorAbsRow).plainText(), '');
+      }
+    );
+
+    test(
+      'implements VT100 deferred wrap on exact-width lines without double-wrapping',
+      () => {
+        let buf = new TerminalBuffer(5, 5);
+        buf.write('12345\nabc');
+        equal(buf.lineCount, 2);
+        equal(buf.lineAt(0).plainText(), '12345');
+        equal(buf.lineAt(1).plainText(), 'abc');
+
+        // A 6th printable character wraps onto the next row automatically.
+        let buf2 = new TerminalBuffer(5, 5);
+        buf2.write('123456');
+        equal(buf2.lineCount, 2);
+        equal(buf2.lineAt(0).plainText(), '12345');
+        equal(buf2.lineAt(1).plainText(), '6');
+        equal(buf2.cursorRow, 1);
+        equal(buf2.cursorCol, 1);
+      }
+    );
+
+    test(
+      'handles split UTF-8 characters and split CSI/OSC sequences across chunks',
+      () => {
+        let buf = new TerminalBuffer(80, 24);
+        // Split a 3-byte UTF-8 glyph (`◇` = E2 97 87) and a CSI color sequence across writes.
+        let diamond = '◇';
+        let colored = `${E}[32m${diamond}${E}[39m`;
+        for (var i = 0; i < colored.length; i += 1) {
+          buf.write(colored.sliceBytes(i, i + 1));
+        }
+        // OSC window title terminated by BEL and ST should be ignored cleanly.
+        buf.write(`${E}]0;My Title${byteStr(7)} ok`);
+        buf.write(`${E}]8;;https://example.com${E}\\!`);
+
+        equal(buf.lineAt(0).plainText(), '◇ ok!');
+        equal(buf.lineAt(0).styleAt(0).fg, ansiColor(2));
+        equal(buf.lineAt(0).styleAt(2).fg, COLOR_DEFAULT);
+      }
+    );
+
+    test(
+      'retains bounded scrollback and merges spans with optional cursor cell',
+      () => {
+        let buf = new TerminalBuffer(40, 3, 5);
+        for (var i = 0; i < 12; i += 1) {
+          buf.write(`line ${i}\n`);
+        }
+        // At most maxScrollback (5) lines above screenTop.
+        isTrue(buf.screenTop <= 5);
+        equal(buf.lineAt(buf.cursorAbsRow - 1).plainText(), 'line 11');
+
+        // Span merging + cursor splitting
+        let buf2 = new TerminalBuffer(40, 5);
+        buf2.write(`hi ${E}[31mred${E}[0m!`);
+        let spans = buf2.lineAt(0).toSpans(4); // cursor on 'e' of 'red'
+        equal(spans.length, 5);
+        equal(spans[0].text, 'hi ');
+        equal(spans[1].text, 'r');
+        equal(spans[1].style.fg, ansiColor(1));
+        equal(spans[2].text, 'e');
+        isTrue(spans[2].isCursor);
+        equal(spans[3].text, 'd');
+        equal(spans[4].text, '!');
+      }
+    );
+
+    test(
+      'encodes ZenaFX keys to VT sequences matching zena-lang:terminal KeyDecoder',
+      () => {
+        equal(encodeVtKey({key: 'Enter'}), '\r');
+        equal(encodeVtKey({key: 'Escape'}), E);
+        equal(encodeVtKey({key: 'Backspace'}), byteStr(127));
+        equal(encodeVtKey({key: 'Delete'}), `${E}[3~`);
+        equal(encodeVtKey({key: 'Tab'}), '\t');
+        equal(encodeVtKey({key: 'Tab', shift: true}), `${E}[Z`);
+        equal(encodeVtKey({key: 'ArrowUp'}), `${E}[A`);
+        equal(encodeVtKey({key: 'ArrowDown'}), `${E}[B`);
+        equal(encodeVtKey({key: 'ArrowRight'}), `${E}[C`);
+        equal(encodeVtKey({key: 'ArrowLeft'}), `${E}[D`);
+        equal(encodeVtKey({key: 'Home'}), `${E}[H`);
+        equal(encodeVtKey({key: 'End'}), `${E}[F`);
+        equal(encodeVtKey({key: 'c', control: true}), byteStr(3));
+        equal(encodeVtKey({key: 'd', control: true}), byteStr(4));
+        equal(encodeVtKey({key: 'l', control: true}), byteStr(12));
+        equal(encodeVtKey({key: 'a', text: 'a'}), 'a');
+        equal(encodeVtKey({key: 'é', text: 'é'}), 'é');
+        equal(encodeVtKey({key: 'Paste', text: 'hello world'}), 'hello world');
+
+        // Clipboard shortcuts & modifier-only keys return null.
+        isNull(encodeVtKey({key: 'c', control: true, shift: true}));
+        isNull(encodeVtKey({key: 'c', meta: true}));
+        isNull(encodeVtKey({key: 'Shift'}));
+      }
+    );
+
+    test(
+      'cooked-mode line editor supports editing, kill shortcuts, paste, and history',
+      () => {
+        let ed = new TerminalLineEditor();
+        ed.pushHistory('ls -la');
+        ed.pushHistory('cat notes.txt');
+
+        ed.handleKey({key: 'e', text: 'e'});
+        ed.handleKey({key: 'c', text: 'c'});
+        ed.handleKey({key: 'h', text: 'h'});
+        ed.handleKey({key: 'o', text: 'o'});
+        equal(ed.text, 'echo');
+        equal(ed.cursor, 4);
+
+        // Navigate history up twice, then back down to restore draft 'echo'.
+        equal(ed.handleKey({key: 'ArrowUp'}).kind, LineEditorKind.Updated);
+        equal(ed.text, 'cat notes.txt');
+        equal(ed.handleKey({key: 'ArrowUp'}).kind, LineEditorKind.Updated);
+        equal(ed.text, 'ls -la');
+        equal(ed.handleKey({key: 'ArrowDown'}).kind, LineEditorKind.Updated);
+        equal(ed.text, 'cat notes.txt');
+        equal(ed.handleKey({key: 'ArrowDown'}).kind, LineEditorKind.Updated);
+        equal(ed.text, 'echo');
+
+        // Paste and edit with Home, ArrowRight, Backspace, Ctrl+W, Ctrl+K.
+        ed.handleKey({key: 'Paste', text: ' hello world'});
+        equal(ed.text, 'echo hello world');
+        ed.handleKey({key: 'w', control: true});
+        equal(ed.text, 'echo hello ');
+        ed.handleKey({key: 'a', control: true});
+        equal(ed.cursor, 0);
+        ed.handleKey({key: 'ArrowRight'});
+        ed.handleKey({key: 'k', control: true});
+        equal(ed.text, 'e');
+
+        // Enter submits and clears buffer.
+        let sub = ed.handleKey({key: 'Enter'});
+        equal(sub.kind, LineEditorKind.Submit);
+        equal(sub.line, 'e');
+        equal(ed.text, '');
+
+        // Empty Ctrl+D emits Eof; Ctrl+C emits Interrupt; Ctrl+L emits ClearScreen.
+        equal(ed.handleKey({key: 'd', control: true}).kind, LineEditorKind.Eof);
+        equal(ed.handleKey({key: 'c', control: true}).kind, LineEditorKind.Interrupt);
+        equal(ed.handleKey({key: 'l', control: true}).kind, LineEditorKind.ClearScreen);
+      }
+    );
+  }
+);

@@ -65,16 +65,22 @@ import {PointerKind, PointerEvent, KeyEvent, Scope} from 'zenafx:host/events';
 import {
   BuiltinProperty,
   Declaration,
+  HostAttribute,
   Reach,
+  StyleKey,
   StyleKeyBuiltin,
+  StyleKeyHost,
+  StyleValue,
   StyleValueKeyword,
+  StyleValueNumber,
   attachStylesheet,
   detachStylesheet,
   setDeclarations,
   setFlag,
   watchCondition as hostWatchCondition,
+  watchProperty as hostWatchProperty,
 } from 'zenafx:host/style';
-import {Effect, hasSources, untrack} from 'zena:signals';
+import {Effect, hasSources, unowned} from 'zena:signals';
 import {HashMap} from 'zena:collections';
 import {Stream} from 'zena:stream';
 import {Disposable, Hashable, Option, Some, some, none} from 'zena:core';
@@ -210,6 +216,16 @@ async function pumpConditionWatcher(stream: Stream<boolean>, onChange: (holds: b
   }
 }
 
+async function pumpNumberWatcher(stream: Stream<Option<StyleValue>>, onChange: (value: f32) => void): Future<void> {
+  for await (let opt in stream) {
+    if (let Some {value} = opt) {
+      if (value is StyleValueNumber) {
+        onChange(value.value);
+      }
+    }
+  }
+}
+
 /**
  * Base class for signal-driven `@ui` widgets.
  *
@@ -288,6 +304,14 @@ export abstract class View extends ViewBase {
       mounted.watchCondition(target, cond, onChange);
     }
   }
+
+  /** Watch the laid-out pixel width and height of BFS position `target`. */
+  watchSize(target: u32, onResize: (width: f32, height: f32) => void): void {
+    let mounted = this.#mounted;
+    if (mounted != null) {
+      mounted.watchSize(target, onResize);
+    }
+  }
 }
 
 let defaultInk = new Color(0.0, 0.0, 0.0, 1.0);
@@ -364,7 +388,7 @@ export final class SlotPart {
     let eff = new Effect(
       () => {
         let next = this.#thunk();
-        untrack(
+        unowned(
           () => {
             this.#apply(next);
           }
@@ -826,6 +850,14 @@ final class PendingWatcher {
   new(this.target, this.cond, this.onChange) {}
 }
 
+final class PendingNumberWatcher {
+  target: u32;
+  key: StyleKey;
+  onChange: (value: f32) => void;
+
+  new(this.target, this.key, this.onChange) {}
+}
+
 final class NodeBindings {
   content: i32;
   style: i32;
@@ -1002,6 +1034,7 @@ export final class TemplateInstance implements Mountable {
   #dynamicTags = new HashMap<i32, Array<FlagAttribute>>();
   #activeDynamicFlags = new HashMap<i32, GrowableArray<u32>>();
   #watchers = new GrowableArray<PendingWatcher>();
+  #numberWatchers = new GrowableArray<PendingNumberWatcher>();
 
   new(this.compiled) {}
 
@@ -1071,6 +1104,47 @@ export final class TemplateInstance implements Mountable {
       return;
     }
     this.#watchers.push(new PendingWatcher(target, cond, onChange));
+  }
+
+  /** Watch a numeric style/host property on `target` (starts immediately if mounted, or on mount). */
+  watchNumber(target: u32, key: StyleKey, onChange: (value: f32) => void): void {
+    let node = this.#node;
+    if (!this.#mounting && node != null) {
+      let stream = hostWatchProperty(node, target, key);
+      pumpNumberWatcher(stream, onChange);
+      return;
+    }
+    this.#numberWatchers.push(new PendingNumberWatcher(target, key, onChange));
+  }
+
+  /** Watch the laid-out pixel width and height of `target`. */
+  watchSize(target: u32, onResize: (width: f32, height: f32) => void): void {
+    var lastW: f32 = 0.0;
+    var lastH: f32 = 0.0;
+    var hasW = false;
+    var hasH = false;
+    this.watchNumber(
+      target,
+      new StyleKeyHost(HostAttribute.Width),
+      (w) => {
+        lastW = w;
+        hasW = true;
+        if (hasH && lastW > 0.0 && lastH > 0.0) {
+          onResize(lastW, lastH);
+        }
+      }
+    );
+    this.watchNumber(
+      target,
+      new StyleKeyHost(HostAttribute.Height),
+      (h) => {
+        lastH = h;
+        hasH = true;
+        if (hasW && lastW > 0.0 && lastH > 0.0) {
+          onResize(lastW, lastH);
+        }
+      }
+    );
   }
 
   #syncDynamicNodeStyle(node: Node, bfsNode: i32, style: Style): void {
@@ -1292,11 +1366,15 @@ export final class TemplateInstance implements Mountable {
       this.#syncDynamicTags(node, bfsNode, this.#dynamicTags[bfsNode]);
     }
 
-    // Start registered condition watchers.
+    // Start registered condition and property watchers.
     for (let w in this.#watchers) {
       let (witConds, root) = compileWitCondition(w.cond);
       let stream = hostWatchCondition(node, w.target, witConds, root);
       pumpConditionWatcher(stream, w.onChange);
+    }
+    for (let w in this.#numberWatchers) {
+      let stream = hostWatchProperty(node, w.target, w.key);
+      pumpNumberWatcher(stream, w.onChange);
     }
 
     for (let listener in this.#listeners) {
