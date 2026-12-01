@@ -252,8 +252,9 @@ let list = new Array<String>();
 // With explicit initial capacity:
 let preallocated = new Array<i32>(64);
 
-// Copied from an existing array:
+// Copied from an existing array, iterable, or iterator:
 let cloned = GrowableArray.from([1, 2, 3]);
+let fromRange = new Array.from(0..5);
 
 // Built from a literal without copying backing storage:
 let ready = growable([10, 20, 30]);
