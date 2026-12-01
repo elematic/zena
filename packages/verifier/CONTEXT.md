@@ -59,14 +59,48 @@ block that calls `$contractFailed`. The `br_if`'s source node is the
 `ContractClause`. The translation recognizes that shape:
 
 - the edge to the failing block is never followed;
-- an `ensures` is recorded as a check: the formula for reaching the
-  `br_if`, and the formula for the condition;
+- an `ensures` is recorded as a check with one question: a formula that
+  is true when execution reaches the `br_if` with the condition false;
+- an `invariant` is recorded as a check whose questions are made once
+  every block is translated (next section);
 - after an unmarked clause the condition is assumed, because the program
   checks it when it runs. After a `debug` one nothing is assumed,
   because a release build does not check it.
 
-`Verifier` then asks the solver for values that reach the check with
-the condition false. `Unsatisfiable` proves the clause.
+`Verifier` then asks the solver each question of a check. A clause is
+proved when every one is `Unsatisfiable`, and the first one with an
+answer is the failure reported.
+
+## How an invariant is proved
+
+By induction over the turns of its loop (`#askAboutInvariants`). The
+check sits where the loop is about to test its condition, and its
+formulas are over the header's parameters, which stand for the loop's
+variables at the start of any turn. There is a question for each edge
+into the header: the check's failure, with the header's parameters
+replaced by that edge's arguments (`Terms.substitute`).
+
+- For an edge that enters the loop, that asks whether the invariant
+  holds when the loop begins (`Stage.OnEntry`).
+- For an edge that comes back, it asks whether a turn keeps it
+  (`Stage.AfterTurn`). The edge's own formula says how the turn went.
+  What is supposed of the turn's start is this invariant, and the
+  loop's other invariants where the program checks them.
+
+Three things this rests on:
+
+- **The loop of a check is the smallest loop its block is in**
+  (`#innermostLoop`, from the back edges `#orderBlocks` finds). With the
+  wrong loop the questions would be about another header's edges and
+  could all be `Unsatisfiable` for a false invariant.
+- **Every variable belongs to the block that computes its value**
+  (`#variableBlocks`), not to the block being translated when it was
+  made: an unknown is made where a value is first read.
+- **An unknown computed inside the loop is replaced by a new one** in a
+  question (`#afterEdge`). The call that returned it in the turn before
+  need not return the same in this turn. Left shared, a proof could rest
+  on the two being equal. `test/verify_test.zena` checks this on
+  `sampled`.
 
 This shape is temporary. Lowering is to get clause operations of its
 own (the design's "open ZIR"), which will carry `static` clauses and the
@@ -76,8 +110,9 @@ clauses at call sites, and the recognizer above goes away when it does.
 
 - **Unknown means free.** Whatever the translation does not model has to
   be a new unknown, never a guess. A proof then holds whatever the
-  unknown is. The cost is a clause reported as not proved, and
-  `Translation.unknownCount` is how a report knows to say so.
+  unknown is. The cost is a clause reported as not proved. A report
+  knows to say so when the question it answered mentions a variable
+  that is not one of `Translation.arguments`.
 - **Exactly one edge out of a block is taken.** A branch the translation
   cannot read gets an unknown boolean per edge
   (`#translateUnknownBranch`). Giving both edges the block's own formula
@@ -95,9 +130,10 @@ clauses at call sites, and the recognizer above goes away when it does.
 
 ## Testing
 
-`test/verify_test.zena` verifies `test-files/ensures.zena` and checks
-each function's verdict, and for failures that the example really
-breaks the clause. A file is compiled once and shared by the tests.
+`test/verify_test.zena` verifies `test-files/ensures.zena` and
+`test-files/loops.zena` and checks each clause's verdict, and for
+failures that the example really breaks the clause. A file is compiled
+once and shared by the tests.
 
 The test program links the whole compiler, so compiling it takes most
 of a minute. Running it takes under a second.

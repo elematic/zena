@@ -1,0 +1,85 @@
+// Loops with invariants, verified by test/verify_test.zena.
+
+// The invariant and the loop's test together give `i == limit` when the
+// loop is left.
+export function countExactly(limit: i32): i32
+  requires (limit >= 0)
+  ensures (result == limit)
+{
+  var i = 0;
+  while (i < limit) invariant (i <= limit) {
+    i += 1;
+  }
+  return i;
+}
+
+// The invariant relates two variables.
+export function sumOfOnes(count: i32): i32
+  requires (count >= 0)
+  ensures (result == count)
+{
+  var i = 0;
+  var sum = 0;
+  while (i < count) invariant (sum == i && i <= count) {
+    sum += 1;
+    i += 1;
+  }
+  return sum;
+}
+
+// The invariant is false: `i` passes `limit` when `limit` is odd.
+export function countByTwos(limit: i32): i32
+  requires (limit >= 0 && limit < 1000)
+  ensures (result == limit)
+{
+  var i = 0;
+  while (i < limit) invariant (i <= limit) {
+    i += 2;
+  }
+  return i;
+}
+
+// The invariant is false before the first turn when `limit` is below 1.
+export function startsTooHigh(limit: i32): i32 {
+  var i = 1;
+  while (i < limit) invariant (i <= limit) {
+    i += 1;
+  }
+  return i;
+}
+
+var readings = 0;
+
+function sample() {
+  readings += 1;
+  return 5 - readings;
+}
+
+// What a call returns in one turn says nothing about the next turn.
+export function sampled(limit: i32): i32 {
+  var i = 0;
+  while (i < limit) invariant (i == 0 || sample() >= 0) {
+    i += 1;
+  }
+  return i;
+}
+
+// Division by repeated subtraction. The invariant is true, and keeping
+// it takes `(q + 1) * b == q * b + b`, which the solver does not see (#1388).
+export function quotient(a: i32, b: i32): i32
+  requires (a >= 0 && b > 0)
+  ensures (result * b <= a && a - result * b < b)
+{
+  var q = 0;
+  var rest = a;
+  while (rest >= b) invariant (q * b + rest == a && rest >= 0) {
+    rest -= b;
+    q += 1;
+  }
+  return q;
+}
+
+export function main(): i32 {
+  return countExactly(3) + sumOfOnes(3) + countByTwos(4) + startsTooHigh(3) + sampled(2) +
+    quotient(7, 2);
+}

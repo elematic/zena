@@ -1,5 +1,6 @@
 import {suite, test} from 'zena:test';
 import {equal, isFalse, isTrue, throws} from 'zena:assert';
+import {growable} from 'zena:core';
 import {Sort, Term, TermKind, Terms, maskOf} from 'zena-lang:smt';
 
 export let tests = suite('zena-lang:smt/terms', () => {
@@ -98,6 +99,65 @@ export let tests = suite('zena-lang:smt/terms', () => {
     throws(() => {
       terms.extract(x, 8, 0);
     });
+  });
+
+  test('substituting replaces variables by terms, all at once', () => {
+    let terms = new Terms();
+    let word = Sort.bitVector(32);
+    let x = terms.variable('x', word);
+    let y = terms.variable('y', word);
+    let z = terms.variable('z', word);
+    let one = terms.bitVectorConstant(1, 32);
+
+    // (x + 1 <= y) and (extract of x is zero), with x := y * z and y := x.
+    let low = terms.equal(terms.extract(x, 7, 0), terms.bitVectorConstant(0, 8));
+    let formula = terms.and(terms.signedLessOrEqual(terms.add(x, one), y), low);
+    let product = terms.multiply(y, z);
+    let replaced = terms.substitute(formula, growable([x, y]), growable([product, x]));
+    let expected = terms.and(
+      terms.signedLessOrEqual(terms.add(product, one), x),
+      terms.equal(terms.extract(product, 7, 0), terms.bitVectorConstant(0, 8)),
+    );
+    isTrue(replaced == expected);
+
+    // A term without the variables is the same term, and nothing is built.
+    let count = terms.count;
+    isTrue(terms.substitute(formula, growable([z]), growable([one])) == formula);
+    equal(terms.count, count);
+
+    // A variable is replaced by a term of its sort only.
+    throws(() => {
+      terms.substitute(formula, growable([x]), growable([terms.booleanConstant(true)]));
+    });
+  });
+
+  test('the variables a term is made of are found once each', () => {
+    let terms = new Terms();
+    let word = Sort.bitVector(32);
+    let x = terms.variable('x', word);
+    let y = terms.variable('y', word);
+    let z = terms.variable('z', word);
+    let formula = terms.signedLess(terms.add(z, x), terms.multiply(x, terms.extract(z, 31, 0)));
+    let found = terms.variablesIn(formula);
+    equal(found.length, 2);
+    isTrue(found[0] == x);
+    isTrue(found[1] == z);
+    equal(terms.variablesIn(terms.bitVectorConstant(3, 32)).length, 0);
+    isTrue(terms.variablesIn(y)[0] == y);
+  });
+
+  test('substituting in a deep term does not recurse', () => {
+    let terms = new Terms();
+    let word = Sort.bitVector(32);
+    let x = terms.variable('x', word);
+    let y = terms.variable('y', word);
+    var sum = x;
+    var expected = y;
+    for (var i = 0; i < 20000; i += 1) {
+      sum = terms.add(sum, terms.bitVectorConstant(i as i64, 32));
+      expected = terms.add(expected, terms.bitVectorConstant(i as i64, 32));
+    }
+    isTrue(terms.substitute(sum, growable([x]), growable([y])) == expected);
   });
 
   test('many terms stay shared as the table grows', () => {

@@ -1,7 +1,12 @@
 import {suite, test} from 'zena:test';
+import {HashMap} from 'zena:collections';
 import {equal, isFalse, isTrue} from 'zena:assert';
 import {openCompileSession} from 'compiler/compile-file';
-import {ClauseResult, Verdict, Verifier} from 'zena-lang:verifier';
+import {IrBody, LoweredBodySink} from 'compiler/codegen/ir/ir';
+import {WasmFunction} from 'compiler/codegen/wasm-module';
+import {
+  ClauseResult, ExampleValue, Stage, Translation, Verdict, Verifier, translate,
+} from 'zena-lang:verifier';
 
 /** What the verifier found in each file asked about so far. A file is compiled once. */
 let found = new Map<String, Verifier>();
@@ -20,6 +25,17 @@ async function verify(
   file: String,
   includes: ((path: String) => boolean)? = null,
 ): Future<Verifier> {
+  // Every clause the tests expect an answer for takes a few hundred
+  // conflicts at most. The one the solver gives up on is given up on
+  // sooner with this limit than with the default.
+  let verifier = new Verifier(3000);
+  verifier.includes = includes;
+  await lower(file, verifier);
+  return verifier;
+}
+
+/** Hands `sink` the bodies of a file of `test-files`. */
+async function lower(file: String, sink: LoweredBodySink): Future<void> {
   let entry = `packages/verifier/test-files/${file}`;
   let session = await openCompileSession({
     entry: entry,
@@ -30,31 +46,44 @@ async function verify(
   if (session == null) {
     throw new Error('the compile session did not open');
   }
-  let verifier = new Verifier();
-  verifier.includes = includes;
-  equal(await session.lowerForVerification(entry, verifier), 0);
-  return verifier;
+  equal(await session.lowerForVerification(entry, sink), 0);
 }
 
-/** The one result for the function named `name`. */
-function resultFor(verifier: Verifier, name: String) {
+/** Keeps the translation of each function it is handed, by the function's name. */
+class Translations implements LoweredBodySink {
+  byName = new HashMap<String, Translation>();
+
+  receive(func: WasmFunction, body: IrBody): void {
+    let name = func.name;
+    if (name != null && func.model.sourcePath.contains('test-files')) {
+      this.byName[name] = translate(body);
+    }
+  }
+}
+
+/** The one result for the clause of the function named `name` that starts with `keyword`. */
+function resultFor(verifier: Verifier, name: String, keyword: String = 'ensures') {
   var found: ClauseResult | null = null;
   var count = 0;
   for (let result in verifier.results) {
-    if (result.functionName == name) {
+    if (result.functionName == name && result.clause.text.startsWith(keyword)) {
       found = result;
       count += 1;
     }
   }
   if (found == null || count != 1) {
-    throw new Error(`${name} has ${count} results`);
+    throw new Error(`${name} has ${count} results for ${keyword}`);
   }
   return found;
 }
 
 /** The value `name` has in a result's example. */
-function exampleValue(result: ClauseResult, name: String): i64 {
-  for (let entry in result.example) {
+function exampleValue(result: ClauseResult, name: String) {
+  return valueIn(result.example, name);
+}
+
+function valueIn(values: GrowableArray<ExampleValue>, name: String): i64 {
+  for (let entry in values) {
     if (entry.name == name) {
       return entry.value;
     }
@@ -142,6 +171,91 @@ export let tests = suite('zena-lang:verifier', () => {
     // The clause is true. The report says the example may not be real.
     isFalse(result.isExact);
     isTrue(result.describe().contains('does not know what a loop leaves in its variables'));
+  });
+
+  test('an invariant that holds on entry and after every turn is proved', async () => {
+    let verifier = await verified('loops.zena');
+    for (let skipped in verifier.skipped) {
+      throw new Error(`${skipped.functionName} was not read: ${skipped.reason}`);
+    }
+    isTrue(resultFor(verifier, 'countExactly', 'invariant').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'sumOfOnes', 'invariant').verdict == Verdict.Proved);
+    // With the invariant, what the loop leaves in its variables is known.
+    isTrue(resultFor(verifier, 'countExactly').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'sumOfOnes').verdict == Verdict.Proved);
+  });
+
+  test('an invariant that a turn breaks comes with the turn', async () => {
+    let result = resultFor(await verified('loops.zena'), 'countByTwos', 'invariant');
+    isTrue(result.verdict == Verdict.NotProved);
+    isTrue(result.stage == Stage.AfterTurn);
+    // The turn starts with the invariant true and the loop's test true,
+    // and adding 2 passes the limit.
+    let i = valueIn(result.turnStart, 'i');
+    let limit = exampleValue(result, 'limit');
+    equal(result.turnStart.length, 1);
+    isTrue(i < limit);
+    isTrue(i + 2 > limit);
+    isTrue(result.describe().contains(`A turn of the loop that starts with i = ${i} does not keep it`));
+    isTrue(result.describe().contains('does not know whether the loop gets there'));
+  });
+
+  test('an invariant that is false when the loop begins is found there', async () => {
+    let result = resultFor(await verified('loops.zena'), 'startsTooHigh', 'invariant');
+    isTrue(result.verdict == Verdict.NotProved);
+    isTrue(result.stage == Stage.OnEntry);
+    // Nothing unknown comes before the loop, so the example is a real run.
+    isTrue(result.isExact);
+    let limit = exampleValue(result, 'limit');
+    isTrue(limit < 1);
+    equal(
+      result.describe(),
+      "startsTooHigh: 'invariant (i <= limit)' is not proved. " +
+        `It fails when the loop is entered for limit = ${limit}.`,
+    );
+  });
+
+  test('what a call returns in a turn is a new unknown in the next', async () => {
+    let translations = new Translations();
+    await lower('loops.zena', translations);
+    let translation = translations.byName['sampled'];
+    let terms = translation.terms;
+    var turns = 0;
+    for (let check in translation.checks) {
+      for (let question in check.questions) {
+        if (question.stage == Stage.AfterTurn) {
+          turns += 1;
+          // The question holds the call's result twice: the one of the
+          // turn before, which the invariant was true of, and under a
+          // marked name the one of this turn.
+          let variables = terms.variablesIn(question.fails);
+          var marked = 0;
+          for (let variable in variables) {
+            let name = terms.variableName(variable);
+            if (name.endsWith("'")) {
+              marked += 1;
+              var hasTwin = false;
+              for (let other in variables) {
+                if (`${terms.variableName(other)}'` == name) {
+                  hasTwin = true;
+                }
+              }
+              isTrue(hasTwin, `${name} has no variable of the turn before`);
+            }
+          }
+          isTrue(marked >= 1);
+        }
+      }
+    }
+    equal(turns, 1);
+  });
+
+  test('an invariant that takes a product apart is given up on', async () => {
+    // True, and out of the solver's reach (#1388).
+    let verifier = await verified('loops.zena');
+    isTrue(resultFor(verifier, 'quotient', 'invariant').verdict == Verdict.GaveUp);
+    // The program checks the invariant, so what follows may rely on it.
+    isTrue(resultFor(verifier, 'quotient').verdict == Verdict.Proved);
   });
 
   test('a result knows where its clause is written', async () => {
