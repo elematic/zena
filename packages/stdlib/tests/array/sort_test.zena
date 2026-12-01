@@ -166,4 +166,71 @@ export let tests = suite('sort', () => {
     items.push(0);
     equal(text(items), '1,2,3,0');
   });
+
+  test('sorted returns a sorted FixedArray without mutating an ImmutableArray', (ctx) => {
+    let original = ['Lin', 'Ada', 'Kay'];
+    let result = original.sorted((a, b) => a.compareTo(b));
+    equal(result[0], 'Ada');
+    equal(result[1], 'Kay');
+    equal(result[2], 'Lin');
+    equal(original[0], 'Lin');
+    equal(original[1], 'Ada');
+    equal(original[2], 'Kay');
+  });
+
+  test('sorted returns a sorted copy of a FixedArray without mutating it', (ctx) => {
+    let original = fixed([5, 3, 9, 1, 7]);
+    let ascending = original.sorted((a, b) => a - b);
+    let top3 = original.sorted((a, b) => b - a)[..3];
+    equal(text(ascending), '1,3,5,7,9');
+    equal(text(top3), '9,7,5');
+    equal(text(original), '5,3,9,1,7');
+  });
+
+  test('sorted returns a sorted GrowableArray without mutating the original', (ctx) => {
+    let original = new GrowableArray<i32>(8);
+    original.push(3);
+    original.push(1);
+    original.push(4);
+    original.push(1);
+    original.push(5);
+    original.pop();
+
+    let result = original.sorted((a, b) => a - b);
+    equal(text(result), '1,1,3,4');
+    equal(text(original), '3,1,4,1');
+
+    // Mutating the returned GrowableArray does not affect the original.
+    result.push(9);
+    equal(text(result), '1,1,3,4,9');
+    equal(text(original), '3,1,4,1');
+  });
+
+  test('sorted handles empty and single-element arrays', (ctx) => {
+    let empty = new FixedArray<i32>(0, 0).sorted((a, b) => a - b);
+    equal(empty.length, 0);
+    let one = [42].sorted((a, b) => a - b);
+    equal(text(one), '42');
+  });
+
+  test('sorted keeps equal elements in order', (ctx) => {
+    let items = randomItems(40, 4);
+    let result = items.sorted((a, b) => a.key - b.key);
+    isTrue(sortedStably(result));
+    // Original order is untouched.
+    equal(items[0].order, 0);
+    equal(items[39].order, 39);
+  });
+
+  test('sorted dispatches through the Array interface', (ctx) => {
+    let sortDesc = (xs: Array<i32>) => xs.sorted((a, b) => b - a);
+    equal(text(sortDesc([2, 5, 1])), '5,2,1');
+    equal(text(sortDesc(fixed([2, 5, 1]))), '5,2,1');
+    let g = new GrowableArray<i32>();
+    g.push(2);
+    g.push(5);
+    g.push(1);
+    equal(text(sortDesc(g)), '5,2,1');
+    equal(text(g), '2,5,1');
+  });
 });
