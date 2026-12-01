@@ -47,17 +47,20 @@ reaches, which for a library are its exports and what they call.
 
 What it calls a fault depends on the clause:
 
-- **An unmarked or `debug` clause** is checked when the program runs,
-  so it does not have to be proved. It is a fault when the verifier
-  shows that it fails: there are arguments, allowed by the function's
-  `requires` clauses, with which the program stops at the check. The
-  report gives them.
+- **An unmarked or `debug` clause** does not have to be proved. An
+  unmarked one is checked whenever the program runs, and a `debug` one
+  in test and debug builds; where a `debug` clause is not checked,
+  nothing relies on it unless it is proved. Either is a fault when the
+  verifier shows that it fails: there are arguments, allowed by the
+  function's `requires` clauses, with which the program stops at the
+  check, or would in a build that runs it. The report gives them.
 - **A `static` clause** is never checked, so it is a fault unless it is
   proved. (The compiler does not lower `static` clauses yet, so none
   reaches the verifier today.)
 
-The command prints the faults and exits with 1 when there is one. A
-checked clause it could neither prove nor show to fail is counted in
+The command prints the faults and exits with 1 when there is one. An
+unmarked or `debug` clause it could neither prove nor show to fail is
+counted in
 the last line and printed only with `--verbose`, as the proved ones
 are. `ClauseResult.canFail`, `isObligation` and `isFault` are the same
 distinctions for a caller of `Verifier`.
@@ -121,8 +124,8 @@ report says when that may be the case.
   a loop, a variable the loop changes can be anything its unmarked
   invariants and its own test allow: after `while (i < n)`, `i >= n`.
   An unmarked invariant is relied on whether or not it was proved,
-  because the program checks it. A `debug` one is not relied on, even
-  when it is proved.
+  because the program checks it. A `debug` one is relied on once it is
+  proved, and not before.
 - **What a call returns.** A callee's clauses are not used yet.
 - **Fields, array elements, strings, floats, references.**
 

@@ -56,8 +56,17 @@ export final class Question {
 export final class ClauseCheck {
   clause: ContractClause;
   questions: GrowableArray<Question>;
+  /**
+   * What makes the code past the check rely on the clause. For a clause
+   * the program checks when it runs this is the constant `true`: the
+   * formulas past the check suppose the condition. For any other clause
+   * it is a variable of its own, and the formulas suppose the condition
+   * only where the variable is true. A caller that has proved the clause
+   * asks its later questions with the variable supposed true.
+   */
+  established: Term;
 
-  new(this.clause, this.questions);
+  new(this.clause, this.questions, this.established);
 }
 
 /** A value of the body that a source variable names, for reports. */
@@ -457,11 +466,13 @@ final class Translator {
    * not followed, and what the passing edge may rely on depends on the
    * clause:
    *
-   * - an unmarked `requires` or `invariant` is checked when the program
-   *   runs, so it holds from there on;
-   * - a `debug` one is not checked in a release build, so nothing is
-   *   known after it;
-   * - an `ensures` is recorded as a check to prove.
+   * - an unmarked clause is checked when the program runs, so it holds
+   *   from there on;
+   * - any other `ensures` or `invariant` holds from there on once it is
+   *   proved, which `ClauseCheck.established` stands for;
+   * - a `requires` that is not checked is never relied on.
+   *
+   * An `ensures` and an `invariant` are recorded as checks to prove.
    */
   #translateBranch(inst: i32, reached: Term): void {
     let body = this.#body;
@@ -475,22 +486,42 @@ final class Translator {
       let failsWhenTrue = this.#isFailure[taken.target];
       let holds = if (failsWhenTrue) terms.not(condition) else condition;
       let passing = if (failsWhenTrue) other else taken;
+      let isChecked = clause.mode == ContractMode.Checked;
+      if (clause.kind == ContractKind.Requires) {
+        // The function's own precondition is for its callers to
+        // establish. Nothing in this body can prove it, so a `debug`
+        // one is never relied on here.
+        this.#addEdge(
+          passing.target, if (isChecked) terms.and(reached, holds) else reached, passing.argStart
+        );
+        return;
+      }
+      // A variable made for a question (block -1) is the same in every
+      // turn of a loop: whether a clause is proved does not change.
+      let established = if (isChecked) {
+        terms.booleanConstant(true)
+      } else {
+        this.#unknown(`proved %${inst}`, Sort.boolean(), -1)
+      };
+      let questions = new GrowableArray<Question>();
+      this.#result.checks.push(new ClauseCheck(clause, questions, established));
       if (clause.kind == ContractKind.Ensures) {
-        let questions = new GrowableArray<Question>();
         questions.push(
           new Question(Stage.AtCheck, terms.and(reached, terms.not(holds)), new GrowableArray<Term>())
         );
-        this.#result.checks.push(new ClauseCheck(clause, questions));
-      } else if (clause.kind == ContractKind.Invariant) {
-        // The clause takes its place among the checks now, and gets its
-        // questions when the loop's edges are all known.
-        let questions = new GrowableArray<Question>();
-        this.#result.checks.push(new ClauseCheck(clause, questions));
+      } else {
+        // An invariant gets its questions when the loop's edges are all
+        // known.
         this.#invariants.push(new InvariantCheck(clause, this.#block, reached, holds, questions));
       }
-      let isAssumed = clause.mode == ContractMode.Checked;
       this.#addEdge(
-        passing.target, if (isAssumed) terms.and(reached, holds) else reached, passing.argStart
+        passing.target,
+        if (isChecked) {
+          terms.and(reached, holds)
+        } else {
+          terms.and(reached, terms.implies(established, holds))
+        },
+        passing.argStart,
       );
       return;
     }

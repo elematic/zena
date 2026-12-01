@@ -450,8 +450,8 @@ Subcommands (`./target/release/zena <subcommand>`):
   the functions written in `.zena` files can fail. A clause it shows to
   fail prints as `path:line:column: message`, with the arguments that
   break it, and the command then exits 1. An unmarked or `debug` clause
-  it can neither prove nor break is no fault, since the program checks
-  it: `--verbose` prints those and the proved ones. A first version: it
+  it can neither prove nor break is no fault, since the builds that run
+  it check it: `--verbose` prints those and the proved ones. A first version: it
   knows integer arithmetic, branches and loops by their invariants, and
   not what a call leaves behind (see the package's README).
 - **`pkg <command>`**: The package commands, under one noun.
