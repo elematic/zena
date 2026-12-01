@@ -417,6 +417,13 @@ A summary depends only on a file's AST and its checker results, not on
 which specializations the program has, so a per-file cache could hold
 summaries as it would hold templates (ir.md §13).
 
+Status: #1312 built the first half. A body's first walk collects the
+nodes the walk acts on, and later walks visit only those. The
+substitution-free entries, the memoized resolution and the check mode
+are not built. Summaries are also the part of reachability that a
+program's compile and a library's compile for the verifier share
+([library-proofs.md](./library-proofs.md), "Reachability summaries").
+
 ### Templates without representatives
 
 With constructors and extension classes in, templates make 13,452
@@ -448,6 +455,13 @@ If per-file caching comes, a template without representatives needs:
   prunes the slots nothing dispatches through per specialization; that
   is already a recorded decision (does the vtable have this slot) and
   would become a generic operation like the rest.
+
+Proving a library for every program needs the generic operations but
+not the symbolic type table. [library-proofs.md](./library-proofs.md)
+specializes a public generic with a stand-in class or interface per
+pin, so lowering runs as it does now and only the operations that
+depend on the type argument are left open. The symbolic table remains
+this section's design for a cache of lowered code.
 
 ### Smaller items
 
