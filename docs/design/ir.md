@@ -512,6 +512,12 @@ An ordinary compile records none of it: `sources` stays null, and the
 only cost is the builder's null test per instruction. No pass keeps the
 tables current, which is why the sink receives a copy of the body.
 
+This compile's ZIR depends on the program it was given, so its proofs
+hold for that program. [library-proofs.md](./library-proofs.md)
+designs the compile that proves a library for every program: roots at
+the package's public API, open operations where lowering would decide
+from classes a client can add, and stand-in type arguments.
+
 ## 5. Instruction set
 
 Grouped inventory; the exact opcode list will live with the implementation.
