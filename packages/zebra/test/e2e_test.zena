@@ -262,6 +262,36 @@ export let tests = suite('zebra end to end', () => {
     equal(await readFile(withRoot(root, 'packages/app/out/app.txt')), 'lib-v2\nhello-v2\n');
   });
 
+  test('a state file cut short is reported and its scripts come from the cache', async () => {
+    let root = '/tmp/zebra-e2e-state-' + i64ToString(monotonic() as i64);
+    await mkFixture(root);
+    let entry = new ScriptRef('', 'build');
+    let first = await buildTarget(root, entry);
+    isTrue(first.result.allSucceeded);
+
+    // What a write leaves behind when the disk fills up.
+    let statePath = withRoot(root, 'packages/lib/.zebra/state.json');
+    await writeFile(statePath, '{"version":1,"steps":{"packages/lib:bu');
+
+    let warnings = new GrowableArray<String>();
+    let second = await buildTarget(root, entry, {
+      onCacheWarning: (message) => {
+        warnings.push(message);
+      },
+    });
+    isTrue(second.result.allSucceeded);
+    isTrue(sourceOf(second.result, 'packages/lib:build') == StepSource.Cache);
+    isTrue(sourceOf(second.result, 'packages/app:build') == StepSource.Fresh);
+    equal(warnings.length, 1);
+    isTrue(warnings[0].contains('packages/lib/.zebra/state.json'));
+
+    // The run wrote the file again, whole, through a temporary file.
+    isFalse(await isFile(statePath + '.tmp'));
+    let third = await buildTarget(root, entry);
+    isTrue(third.result.allSucceeded);
+    isTrue(sourceOf(third.result, 'packages/lib:build') == StepSource.Fresh);
+  });
+
   test('untracked scripts always run and poison dependents', async () => {
     let root = '/tmp/zebra-untracked-' + i64ToString(monotonic() as i64);
     await write(root, 'package.json', `{
