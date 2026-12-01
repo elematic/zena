@@ -1,0 +1,153 @@
+/**
+ * Proving the clauses a function checks.
+ *
+ * `Verifier` is a `LoweredBodySink`: give it to the compiler's
+ * `lowerForVerification` and it is handed each function's ZIR. It turns
+ * the body into formulas (`translate.zena`) and asks the solver, for each
+ * clause the body checks, whether execution can reach the check with the
+ * clause's condition false. If no values do that, the clause is proved.
+ * If some do, they are the counterexample.
+ *
+ * ```zena
+ * let verifier = new Verifier();
+ * await session.lowerForVerification('main.zena', verifier);
+ * for (let result in verifier.results) {
+ *   console.log(result.describe());
+ * }
+ * ```
+ */
+
+import {ContractClause} from 'compiler/ast';
+import {IrBody, LoweredBodySink} from 'compiler/codegen/ir/ir';
+import {WasmFunction} from 'compiler/codegen/wasm-module';
+import {Answer, SmtSolver, signed} from 'zena-lang:smt';
+import {translate} from './translate.zena';
+
+/** What the verifier found out about a clause. */
+export enum Verdict {
+  /** No values reach the check with the condition false. */
+  Proved,
+  /** Some values do, as far as the verifier knows the body. `example` holds them. */
+  NotProved,
+  /** The solver reached its limit without an answer. */
+  GaveUp,
+}
+
+/** The value a variable has in a counterexample. */
+export final class ExampleValue {
+  name: String;
+  /** The value read as a signed number of its width. */
+  value: i64;
+
+  new(this.name, this.value);
+}
+
+/** The outcome for one place where a function checks a clause. */
+export final class ClauseResult {
+  functionName: String;
+  clause: ContractClause;
+  verdict: Verdict;
+  /** With `NotProved`: the function's parameters, and its result when there is one. */
+  example: GrowableArray<ExampleValue>;
+  /**
+   * Whether the verifier knew everything the body computes. When it did,
+   * the example is a real failure: calling the function with those
+   * arguments breaks the clause. When it did not, the example may rest on
+   * a value the body could never produce.
+   */
+  isExact: boolean;
+
+  new(this.functionName, this.clause, this.verdict, this.example, this.isExact);
+
+  /** The outcome as a sentence or two. */
+  describe(): String {
+    let subject = `${this.functionName}: '${this.clause.text}'`;
+    if (this.verdict == Verdict.Proved) {
+      return `${subject} is proved.`;
+    }
+    if (this.verdict == Verdict.GaveUp) {
+      return `${subject} is not proved within the limit.`;
+    }
+    var values = '';
+    var result = '';
+    for (let entry in this.example) {
+      if (entry.name == 'result') {
+        result = `, where result = ${entry.value}`;
+      } else {
+        let separator = if (values.isEmpty) '' else ', ';
+        values = `${values}${separator}${entry.name} = ${entry.value}`;
+      }
+    }
+    let detail = if (values.isEmpty) `can fail${result}` else `fails for ${values}${result}`;
+    if (this.isExact) {
+      return `${subject} is not proved. It ${detail}.`;
+    }
+    return `${subject} is not proved. The verifier does not know what a loop leaves in its ` +
+      `variables or what a call returns, and with those unknown it ${detail}.`;
+  }
+}
+
+/** A function the verifier could not read, and why. */
+export final class Skipped {
+  functionName: String;
+  reason: String;
+
+  new(this.functionName, this.reason);
+}
+
+/** Verifies each body it is handed, and keeps what it found. */
+export final class Verifier implements LoweredBodySink {
+  results = new GrowableArray<ClauseResult>();
+  skipped = new GrowableArray<Skipped>();
+  /** How many conflicts the solver may have on one clause before giving up. */
+  conflictBudget: i64;
+
+  new(conflictBudget: i64 = 100000) : conflictBudget = conflictBudget;
+
+  receive(func: WasmFunction, body: IrBody): void {
+    let name = func.name ?? '<unnamed>';
+    try {
+      this.#verify(name, body);
+    } catch (error) {
+      this.skipped.push(new Skipped(name, error.message));
+    }
+  }
+
+  #verify(name: String, body: IrBody): void {
+    let translation = translate(body);
+    if (translation.checks.length == 0) {
+      return;
+    }
+    let terms = translation.terms;
+    // One solver for the function: its clauses are asked about the same
+    // formulas, and what the solver learns for one helps the next.
+    let solver = new SmtSolver(terms);
+    for (let check in translation.checks) {
+      let answer = solver.check([check.reached, terms.not(check.holds)], this.conflictBudget);
+      let example = new GrowableArray<ExampleValue>();
+      var verdict = Verdict.GaveUp;
+      if (answer == Answer.Unsatisfiable) {
+        verdict = Verdict.Proved;
+      } else if (answer == Answer.Satisfiable) {
+        verdict = Verdict.NotProved;
+        var results = 0;
+        for (let named in translation.named) {
+          if (named.name == 'result') {
+            results += 1;
+          }
+        }
+        for (let named in translation.named) {
+          // A variable other than a parameter can name several values,
+          // and which of them a path used is not known here.
+          if (named.isParameter || (named.name == 'result' && results == 1)) {
+            let value = signed(solver.value(named.term), terms.width(named.term));
+            example.push(new ExampleValue(named.name, value));
+          }
+        }
+      }
+      this.results.push(
+        new ClauseResult(name, check.clause, verdict, example, translation.unknownCount == 0)
+      );
+    }
+  }
+}

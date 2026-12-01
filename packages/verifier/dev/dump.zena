@@ -1,0 +1,58 @@
+/**
+ * Prints the ZIR the verifier receives for the functions of a file, as
+ * lowering made it, with the source node and variable names of each
+ * instruction. For working on `src/translate.zena`.
+ *
+ *   zena run --dir . packages/verifier/dev/dump.zena packages/verifier/test-files/ensures.zena [function]
+ */
+
+import {getArguments} from 'zena:cli';
+import {openCompileSession} from 'compiler/compile-file';
+import {IrBody, LoweredBodySink} from 'compiler/codegen/ir/ir';
+import {printIr} from 'compiler/codegen/ir/printer';
+import {WasmFunction} from 'compiler/codegen/wasm-module';
+
+/** Prints each body it is handed, or the one of the function wanted. */
+final class Printer implements LoweredBodySink {
+  #wanted: String | null;
+
+  new(wanted: String | null) : #wanted = wanted;
+
+  receive(func: WasmFunction, body: IrBody): void {
+    let name = func.name ?? '<unnamed>';
+    let wanted = this.#wanted;
+    if (wanted != null && name != wanted) {
+      return;
+    }
+    console.log(printIr(body, name));
+    let sources = body.sources;
+    if (sources == null) {
+      return;
+    }
+    for (let {key, value} in sources.names) {
+      for (let variable in value) {
+        console.log(`  ; %${key} is ${variable.name}`);
+      }
+    }
+  }
+}
+
+export async function main(): Future<void> {
+  let args = getArguments();
+  if (args.length < 2) {
+    console.error('usage: dump.zena <file.zena> [function]');
+    return;
+  }
+  let entry = args[1];
+  let session = await openCompileSession({
+    entry: entry,
+    outPath: '',
+    target: 'core',
+    stdlibRoot: 'packages/stdlib/zena',
+  });
+  if (session == null) {
+    console.error('the compile session did not open');
+    return;
+  }
+  await session.lowerForVerification(entry, new Printer(if (args.length > 2) args[2] else null));
+}
