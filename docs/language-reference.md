@@ -6180,6 +6180,9 @@ if (let (true, value) = map.get("one")) {
 
 `getOr(key, default)` returns the value, or `default` when the key is absent.
 
+`update(key, updater, ifAbsent)` updates the entry for `key` with `updater(value)`
+when present, or inserts `ifAbsent()` when absent, returning the new value.
+
 The index operator `map[key]` throws `KeyNotFoundError` if the key doesn't exist.
 
 ### Box<T>

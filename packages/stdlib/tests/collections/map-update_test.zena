@@ -1,0 +1,154 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue, throws} from 'zena:assert';
+import {HashMap, OrderedHashMap} from 'zena:collections';
+
+function incrementViaInterface(m: Map<String, i32>, key: String) {
+  return m.update(key, (n) => n + 1, () => 1);
+}
+
+export let tests = suite('Map.update', () => {
+  test('inserts using ifAbsent when key is missing', () => {
+    let counts = new HashMap<String, i32>();
+    var updaterCalls = 0;
+    var absentCalls = 0;
+
+    let result = counts.update(
+      'apple',
+      (n) => {
+        updaterCalls += 1;
+        return n + 1;
+      },
+      () => {
+        absentCalls += 1;
+        return 1;
+      }
+    );
+
+    equal(result, 1);
+    equal(counts['apple'], 1);
+    equal(counts.size, 1);
+    equal(updaterCalls, 0);
+    equal(absentCalls, 1);
+  });
+
+  test('updates using updater without calling ifAbsent when key is present', () => {
+    let counts: HashMap<String, i32> = {'apple' => 5};
+    var updaterCalls = 0;
+    var absentCalls = 0;
+
+    let result = counts.update(
+      'apple',
+      (n) => {
+        updaterCalls += 1;
+        return n + 3;
+      },
+      () => {
+        absentCalls += 1;
+        return 0;
+      }
+    );
+
+    equal(result, 8);
+    equal(counts['apple'], 8);
+    equal(counts.size, 1);
+    equal(updaterCalls, 1);
+    equal(absentCalls, 0);
+  });
+
+  test('counts frequencies across repeated keys and resizes', () => {
+    let counts = new HashMap<i32, i32>();
+    for (let round in 0..3) {
+      for (let i in 0..40) {
+        let key = i + round * 0;
+        counts.update(key, (n) => n + 1, () => 1);
+      }
+    }
+
+    equal(counts.size, 40);
+    for (let i in 0..40) {
+      equal(counts[i], 3);
+    }
+  });
+
+  test('groups values lazily without allocating on hit', () => {
+    let groups = new HashMap<String, GrowableArray<i32>>();
+    var allocations = 0;
+
+    let add = (k: String, v: i32) => {
+      groups.update(
+        k,
+        (items) => {
+          items.push(v);
+          return items;
+        },
+        () => {
+          allocations += 1;
+          let items = new GrowableArray<i32>();
+          items.push(v);
+          return items;
+        }
+      );
+    };
+
+    add('even', 2);
+    add('odd', 1);
+    add('even', 4);
+    add('even', 6);
+    add('odd', 3);
+
+    equal(allocations, 2);
+    equal(groups['even'].length, 3);
+    equal(groups['even'][2], 6);
+    equal(groups['odd'].length, 2);
+    equal(groups['odd'][1], 3);
+  });
+
+  test('preserves insertion order on OrderedHashMap', () => {
+    let m = new OrderedHashMap<String, i32>();
+    m.update('first', (n) => n + 1, () => 1);
+    m.update('second', (n) => n + 1, () => 1);
+    m.update('third', (n) => n + 1, () => 1);
+    // Updating an existing key keeps its position.
+    let updated = m.update('first', (n) => n + 10, () => 0);
+
+    equal(updated, 11);
+    equal(m.size, 3);
+
+    let keys = new GrowableArray<String>();
+    for (let {key} in m) {
+      keys.push(key);
+    }
+    equal(keys.length, 3);
+    equal(keys[0], 'first');
+    equal(keys[1], 'second');
+    equal(keys[2], 'third');
+  });
+
+  test('dispatches through the Map interface', () => {
+    let m: Map<String, i32> = new Map<String, i32>();
+    equal(incrementViaInterface(m, 'k'), 1);
+    equal(incrementViaInterface(m, 'k'), 2);
+    equal(m['k'], 2);
+
+    let ordered: Map<String, i32> = new Map<String, i32>.ordered();
+    equal(incrementViaInterface(ordered, 'k'), 1);
+    equal(incrementViaInterface(ordered, 'k'), 2);
+    equal(ordered['k'], 2);
+  });
+
+  test('leaves the map unchanged when callbacks throw', () => {
+    let m: HashMap<String, i32> = {'existing' => 10};
+
+    throws(() => {
+      m.update('missing', (n) => n + 1, () => throw new Error('boom'));
+    });
+    isFalse(m.has('missing'));
+    equal(m.size, 1);
+
+    throws(() => {
+      m.update('existing', (_n) => throw new Error('boom'), () => 0);
+    });
+    isTrue(m.has('existing'));
+    equal(m['existing'], 10);
+  });
+});

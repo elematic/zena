@@ -223,6 +223,16 @@ cache['hits'] = 2;      // Updates 'hits' => 2
 cache['misses'] = 0;    // Inserts 'misses' => 0
 ```
 
+Use `update(key, updater, ifAbsent)` to modify an existing value or insert a
+computed default in a single lookup. `ifAbsent` runs only when the key is
+missing, so constructing a default value allocates nothing on a hit:
+
+```zena
+let counts = new Map<String, i32>();
+counts.update('hits', (n) => n + 1, () => 1); // Inserts 'hits' => 1, returns 1
+counts.update('hits', (n) => n + 1, () => 1); // Updates 'hits' => 2, returns 2
+```
+
 #### Removing entries
 
 The `delete(key)` method removes the entry associated with `key` and returns
