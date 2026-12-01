@@ -1,14 +1,20 @@
 /**
  * Lowering for the verifier (`lowerForVerification`): each body lowered
  * from source reaches the sink before any pass, once, with the node
- * each instruction came from and the variables its values belong to.
+ * each instruction came from, the variables its values belong to, and
+ * every contract clause's check.
  */
 import { suite, test } from 'zena:test';
 import { equal, isTrue } from 'zena:assert';
 import { lowerForVerification } from '../lib/codegen/verification.zena';
-import { IrBody, IrOp, LoweredBodySink } from '../lib/codegen/ir/ir.zena';
+import {
+  IrBody, IrClauseCheck, IrOp, IrRefFunc, LoweredBodySink,
+} from '../lib/codegen/ir/ir.zena';
+import { HashSet } from 'zena:collections';
 import { WasmFunction } from '../lib/codegen/wasm-module.zena';
-import { BinaryExpression, ContractClause } from '../lib/ast.zena';
+import {
+  BinaryExpression, ContractClause, ContractKind, ContractMode,
+} from '../lib/ast.zena';
 import { Program, CompilationUnit } from '../lib/program.zena';
 import { makeStdlibCompiler, PlainHost, errorDiagnostics, stdlibRoot } from './test-utils.zena';
 import { checkCompilation } from '../lib/compiler.zena';
@@ -98,6 +104,74 @@ function blocksNaming(body: IrBody, name: String) {
     }
   }
   return blocks;
+}
+
+/** `check`'s kind and mode, as `requires static`. */
+function describe(check: IrClauseCheck) {
+  let kind = match (check.clause.kind) {
+    case ContractKind.Requires: 'requires'
+    case ContractKind.Ensures: 'ensures'
+    case ContractKind.Invariant: 'invariant'
+  };
+  let mode = match (check.clause.mode) {
+    case ContractMode.Checked: 'checked'
+    case ContractMode.Debug: 'debug'
+    case ContractMode.Static: 'static'
+  };
+  return `${kind} ${mode}`;
+}
+
+/** Whether a parameter of `block` is the value of the variable `name`. */
+function carries(body: IrBody, block: i32, name: String) {
+  for (let param in body.blocks[block].params) {
+    if (let (true, names) = sourcesOf(body).names.get(param)) {
+      for (let variable in names) {
+        if (variable.name == name) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/** By block, the blocks that branch to it. */
+function predecessors(body: IrBody) {
+  let preds = new Array<GrowableArray<i32>>();
+  for (var b = 0; b < body.blocks.length; b += 1) {
+    preds.push(new Array<i32>());
+  }
+  for (var b = 0; b < body.blocks.length; b += 1) {
+    let insts = body.blocks[b].insts;
+    for (let successor in body.successors(insts[insts.length - 1])) {
+      preds[successor.target].push(b);
+    }
+  }
+  return preds;
+}
+
+/**
+ * Asserts what `IrClauseCheck` promises: the `br_if` on the condition
+ * goes to `passes` first, and the check's blocks are entered only at
+ * the block holding its first instruction.
+ */
+function expectCheckShape(body: IrBody, check: IrClauseCheck) {
+  equal(body.op(check.check), IrOp.br_if);
+  equal(body.a[check.check], check.condition);
+  isTrue(check.first <= check.check, 'the check starts before its branch');
+  equal(body.successors(check.check)[0].target, check.passes);
+  let entry = body.instBlock[check.first];
+  let region = new HashSet<i32>();
+  for (var inst = check.first; inst <= check.check; inst += 1) {
+    region.add(body.instBlock[inst]);
+  }
+  let preds = predecessors(body);
+  for (let block in region) {
+    if (block == entry) { continue; }
+    for (let pred in preds[block]) {
+      isTrue(region.has(pred), `block ${block} of the check is entered from outside it`);
+    }
+  }
 }
 
 export let tests = suite('lowering for the verifier', () => {
@@ -194,6 +268,180 @@ export function run(): i32 {
       }
     }
     equal(clauseBranches, 2);
+  });
+
+  test('records every clause as a check, static and debug ones included', async () => {
+    let collector = await lowered(`
+function never(n: i32): boolean {
+  return n != n;
+}
+export function first(items: FixedArray<i32>, n: i32): i32
+  requires (items.length > 0)
+  debug requires (n >= 0)
+  static requires (never(items.length))
+  static ensures (result == old(items[0]))
+{
+  var i = 0;
+  while (i < n) static invariant (i <= n) {
+    i += 1;
+  }
+  return items[0];
+}
+export function run(): i32 {
+  return first([1, 2], 2);
+}
+`);
+    let body = collector.only('first');
+    let sources = sourcesOf(body);
+    let described = new Array<String>();
+    for (let check in sources.clauses) {
+      described.push(describe(check));
+      expectCheckShape(body, check);
+    }
+    equal(described.length, 5);
+    equal(described[0], 'requires checked');
+    equal(described[1], 'requires debug');
+    equal(described[2], 'requires static');
+    equal(described[3], 'invariant static');
+    equal(described[4], 'ensures static');
+    // The invariant is checked at the loop's header, which carries `i`;
+    // the `ensures` in the block every return reaches, which carries
+    // `result`.
+    let invariant = sources.clauses[3];
+    equal(body.instBlock[invariant.first], invariant.header);
+    isTrue(carries(body, invariant.header, 'i'), 'the header carries `i`');
+    equal(sources.clauses[0].header, -1);
+    isTrue(carries(body, body.instBlock[sources.clauses[4].first], 'result'),
+        'the ensures clause is checked where `result` is bound');
+    // `old(items[0])` is read on entry: after the `requires` checks and
+    // before the loop.
+    equal(sources.olds.length, 1);
+    isTrue(sources.olds[0].first > sources.clauses[2].check,
+        'the old value is read after the requires checks');
+    isTrue(sources.olds[0].value < sources.clauses[3].first,
+        'the old value is read before the body');
+  });
+
+  test('a condition that branches is a region with one entry', async () => {
+    let collector = await lowered(`
+export function regions(a: i32, b: i32, s: String | null): i32
+  requires (a > 0 && b > 0)
+  requires (a > 0 || b > 0)
+  requires ((s ?? 'x') == 'x' || a > 1)
+  requires (if (a > b) a > 0 else b > 0)
+  requires (match (a) {
+    case 0: false
+    case _: true
+  })
+{
+  return a + b;
+}
+export function run(): i32 {
+  return regions(1, 2, null);
+}
+`);
+    let body = collector.only('regions');
+    let sources = sourcesOf(body);
+    equal(sources.clauses.length, 5);
+    for (let check in sources.clauses) {
+      expectCheckShape(body, check);
+      // Each of these conditions branches, so it spans blocks.
+      isTrue(body.instBlock[check.condition] != body.instBlock[check.first],
+          'the condition is joined in a block of its own');
+    }
+  });
+
+  test("a direct call's arguments are its callee's entry parameters", async () => {
+    let collector = await lowered(`
+class Counter {
+  var count: i32 = 0;
+  bump(by: i32): i32 requires (by > 0) {
+    this.count = this.count + by;
+    return this.count;
+  }
+}
+function area(p: {x: i32, y: i32}, scale: f64): f64 requires (p.x >= 0) {
+  return ((p.x * p.y) as f64) * scale;
+}
+export function run(): f64 {
+  let counter = new Counter();
+  return (counter.bump(2) as f64) + area({x: 1, y: 2}, 0.5);
+}
+`);
+    var compared = 0;
+    for (let caller in collector.bodies) {
+      let body = caller.body;
+      for (var inst = 0; inst < body.instCount(); inst += 1) {
+        if (body.op(inst) != IrOp.call) { continue; }
+        if (let IrRefFunc {target} = body.refTable[body.b[inst]]) {
+          for (let other in collector.bodies) {
+            if (other.func === target) {
+              let entryParams = other.body.blocks[0].params;
+              equal(body.extra[body.a[inst]], entryParams.length);
+              compared += 1;
+            }
+          }
+        }
+      }
+    }
+    // `bump` with its receiver, and `area`, at least.
+    isTrue(compared >= 2, 'the fixture makes direct calls');
+  });
+
+  test("records an invariant's loop header", async () => {
+    let collector = await lowered(`
+export function sum(n: i32): i32 {
+  var total = 0;
+  for (var i = 0; i < n; i += 1)
+    static invariant (i >= 0)
+    static invariant (total >= 0)
+  {
+    if (i == 2) {
+      continue;
+    }
+    total += i;
+  }
+  return total;
+}
+export function run(): i32 {
+  return sum(4);
+}
+`);
+    let body = collector.only('sum');
+    let sources = sourcesOf(body);
+    equal(sources.clauses.length, 2);
+    let header = sources.clauses[0].header;
+    for (let check in sources.clauses) {
+      expectCheckShape(body, check);
+      equal(check.header, header);
+    }
+    // The first check starts the header; the second follows it.
+    equal(body.instBlock[sources.clauses[0].first], header);
+    equal(body.instBlock[sources.clauses[1].first], sources.clauses[0].passes);
+    isTrue(carries(body, header, 'i'), 'the header carries `i`');
+    isTrue(carries(body, header, 'total'), 'the header carries `total`');
+  });
+
+  test("lowers a library's static clauses through a compile session", async () => {
+    let entry = 'packages/compiler/test-files/verification-static.zena';
+    let session = await openCompileSession({entry, outPath: '', target: 'core', stdlibRoot});
+    if (session == null) {
+      throw new Error('the session did not open');
+    }
+    let collector = new Collector();
+    equal(await session.lowerForVerification(entry, collector), 0);
+    let described = new Array<String>();
+    for (let name in ['half', 'root', 'shortest']) {
+      for (let check in sourcesOf(collector.only(name)).clauses) {
+        described.push(`${name} ${describe(check)}`);
+      }
+    }
+    equal(described.length, 5);
+    equal(described[0], 'half requires static');
+    equal(described[1], 'root requires static');
+    equal(described[2], 'root ensures static');
+    equal(described[3], 'shortest requires static');
+    equal(described[4], 'shortest invariant static');
   });
 
   test("hands over a generator's body before the split", async () => {
