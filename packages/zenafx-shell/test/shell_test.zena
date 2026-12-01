@@ -1,0 +1,203 @@
+import {Future} from 'zena:async';
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isNotNull, isNull, isTrue} from 'zena:assert';
+import {StringBuilder} from 'zena:core';
+import {VirtualFilesystem} from 'zena:fs';
+import {AbsolutePath} from 'zena:path';
+import {ListConnector, RedirectKind, parseCommandLine} from '../src/parser.zena';
+import {
+  CommandRunner,
+  RunCommandRequest,
+  RunCommandResult,
+  Shell,
+} from '../src/shell.zena';
+
+final class MockRunner implements CommandRunner {
+  var lastProgram: String = '';
+  var lastArgs: Array<String> = [];
+  var lastStdin: String? = null;
+  var lastCwd: String = '';
+
+  async run(req: RunCommandRequest): Future<RunCommandResult> {
+    this.lastProgram = req.programPath.value;
+    this.lastArgs = req.args;
+    this.lastStdin = req.stdin;
+    this.lastCwd = req.cwd.value;
+    let payload = if (req.stdin != null) {
+      `mock(${req.args[0]}):${req.stdin}`;
+    } else {
+      `mock(${req.args[0]}:${req.args.length})\n`;
+    };
+    if (req.captureStdout) {
+      return new RunCommandResult(0, payload);
+    }
+    let write = req.writeOut;
+    write(payload);
+    return new RunCommandResult(0, '');
+  }
+}
+
+export let tests = suite(
+  'zenafx-shell parser and builtin engine',
+  () => {
+    test(
+      'parses quoting, escapes, env expansion, pipelines, lists, and redirects',
+      () => {
+        let lookup = (name: String): String? => {
+          if (name == 'USER') {
+            return 'dev';
+          }
+          if (name == '?') {
+            return '0';
+          }
+          return null;
+        };
+
+        let res = parseCommandLine(
+          'echo "hi $USER" \'$USER\' ${USER}_ok $? < in.txt | cat >> out.txt && ls # comment',
+        );
+        isNull(res.error);
+        equal(res.pipelines.length, 2);
+
+        let p0 = res.pipelines[0];
+        equal(p0.connector, ListConnector.Always);
+        equal(p0.commands.length, 2);
+
+        let c0 = p0.commands[0];
+        equal(c0.args.length, 5);
+        equal(c0.args[0].expand(lookup), 'echo');
+        equal(c0.args[1].expand(lookup), 'hi dev');
+        equal(c0.args[2].expand(lookup), '$USER');
+        equal(c0.args[3].expand(lookup), 'dev_ok');
+        equal(c0.args[4].expand(lookup), '0');
+        equal(c0.redirects.length, 1);
+        equal(c0.redirects[0].kind, RedirectKind.In);
+        equal(c0.redirects[0].target.expand(lookup), 'in.txt');
+
+        let c1 = p0.commands[1];
+        equal(c1.args[0].expand(lookup), 'cat');
+        equal(c1.redirects.length, 1);
+        equal(c1.redirects[0].kind, RedirectKind.OutAppend);
+        equal(c1.redirects[0].target.expand(lookup), 'out.txt');
+
+        let p1 = res.pipelines[1];
+        equal(p1.connector, ListConnector.And);
+        equal(p1.commands[0].args[0].expand(lookup), 'ls');
+      }
+    );
+
+    test(
+      'reports syntax errors for unterminated quotes and trailing pipes',
+      () => {
+        isNotNull(parseCommandLine('echo "unterminated').error);
+        isNotNull(parseCommandLine("echo 'unterminated").error);
+        isNotNull(parseCommandLine('echo hi |').error);
+        isNotNull(parseCommandLine('echo hi >').error);
+      }
+    );
+
+    test(
+      'builtins operate on VirtualFilesystem with redirects and pipelines',
+      async () => {
+        let vfs = new VirtualFilesystem({cwd: new AbsolutePath('/work')});
+        let out = new StringBuilder(128);
+        let err = new StringBuilder(64);
+        var cleared = false;
+        var exited = -1;
+
+        let sh = new Shell(
+          {
+            fs: vfs,
+            writeOut: (s) => {
+              out.append(s);
+            },
+            writeErr: (s) => {
+              err.append(s);
+            },
+            onClear: () => {
+              cleared = true;
+            },
+            onExit: (code) => {
+              exited = code;
+            },
+          }
+        );
+
+        // mkdir, cd, pwd, echo > / >>, cat <
+        equal(await sh.executeLine('mkdir -p /work/sub/nested'), 0);
+        equal(await sh.executeLine('cd sub/nested && pwd'), 0);
+        isTrue(out.toString().contains('/work/sub/nested'));
+
+        equal(await sh.executeLine('echo line1 > notes.txt && echo line2 >> notes.txt'), 0);
+        equal(await vfs.readFile(new AbsolutePath('/work/sub/nested/notes.txt')), 'line1\nline2\n');
+
+        // Pipeline + input/output redirection
+        equal(await sh.executeLine('cat < notes.txt | cat > copy.txt'), 0);
+        equal(await vfs.readFile(new AbsolutePath('/work/sub/nested/copy.txt')), 'line1\nline2\n');
+
+        // cp, mv, ls, rm
+        equal(await sh.executeLine('cp copy.txt backup.txt && mv backup.txt moved.txt'), 0);
+        isTrue(await vfs.exists(new AbsolutePath('/work/sub/nested/moved.txt')));
+        isFalse(await vfs.exists(new AbsolutePath('/work/sub/nested/backup.txt')));
+
+        equal(await sh.executeLine('rm copy.txt && cd -'), 0);
+        equal(vfs.cwd.value, '/work');
+        isFalse(await vfs.exists(new AbsolutePath('/work/sub/nested/copy.txt')));
+
+        // export, env, $VAR, && / ||
+        equal(await sh.executeLine('export GREET=hello && echo "$GREET world" > greet.txt'), 0);
+        equal(await vfs.readFile(new AbsolutePath('/work/greet.txt')), 'hello world\n');
+
+        equal(await sh.executeLine('false || echo recovered > ok.txt'), 0);
+        equal(await vfs.readFile(new AbsolutePath('/work/ok.txt')), 'recovered\n');
+
+        // rm -rf
+        equal(await sh.executeLine('rm -rf /work/sub'), 0);
+        isFalse(await vfs.exists(new AbsolutePath('/work/sub')));
+
+        // clear & exit callbacks
+        equal(await sh.executeLine('clear'), 0);
+        isTrue(cleared);
+        equal(await sh.executeLine('exit 7'), 7);
+        equal(exited, 7);
+        equal(err.toString(), '');
+      }
+    );
+
+    test(
+      'resolves .wasm executables via PATH and explicit paths and pipes through runner',
+      async () => {
+        let vfs = new VirtualFilesystem({cwd: new AbsolutePath('/work')});
+        vfs.addFile(new AbsolutePath('/bin/hello.wasm'), 'wasm-bytes');
+        vfs.addFile(new AbsolutePath('/work/local.wasm'), 'local-bytes');
+
+        let runner = new MockRunner();
+        let out = new StringBuilder(64);
+        let sh = new Shell(
+          {
+            fs: vfs,
+            runner: runner,
+            writeOut: (s) => {
+              out.append(s);
+            },
+          }
+        );
+
+        // PATH resolution without `.wasm` suffix
+        equal(await sh.executeLine('which hello'), 0);
+        isTrue(out.toString().contains('/bin/hello.wasm'));
+
+        // Pipeline feeding builtin stdout into a Wasm executable and redirecting to a file
+        equal(await sh.executeLine('echo payload | hello arg1 > result.txt'), 0);
+        equal(runner.lastProgram, '/bin/hello.wasm');
+        equal(runner.lastCwd, '/work');
+        equal(runner.lastStdin, 'payload\n');
+        equal(await vfs.readFile(new AbsolutePath('/work/result.txt')), 'mock(hello):payload\n');
+
+        // Explicit relative path
+        equal(await sh.executeLine('./local.wasm'), 0);
+        equal(runner.lastProgram, '/work/local.wasm');
+      }
+    );
+  }
+);

@@ -205,6 +205,10 @@ export class RenderEngine {
     );
   }
 
+  coreSetScroll(renderId, x, y) {
+    this.#exports.core_set_scroll(this.#handle, renderId >>> 0, x, y);
+  }
+
   coreBounds(renderId) {
     const ok = this.#exports.core_bounds(this.#handle, renderId >>> 0);
     if (!ok) return null;

@@ -482,6 +482,26 @@ pub fn add_host_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
         },
     )?;
     scene.func_wrap(
+        "[method]node.set-scroll",
+        |mut caller: StoreContextMut<'_, UiHostState>,
+         (node, target, x, y): (Resource<HostNode>, u32, f32, f32)| {
+            let data = caller.data_mut();
+            let ok = data
+                .platform
+                .lock()
+                .unwrap()
+                .set_scroll(node.rep(), target, x, y)
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            if !ok {
+                return Err(wasmtime::Error::msg(format!(
+                    "a node shows no template position {target} to scroll"
+                )));
+            }
+            data.changed();
+            Ok(())
+        },
+    )?;
+    scene.func_wrap(
         "ready",
         |mut caller: StoreContextMut<'_, UiHostState>, (): ()| {
             caller.data_mut().ready.store(true, Ordering::Relaxed);

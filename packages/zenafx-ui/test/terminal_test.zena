@@ -235,6 +235,57 @@ export let tests = suite(
     );
 
     test(
+      'reflows soft-wrapped lines on horizontal resize while preserving hard newlines and cursor',
+      () => {
+        let buf = new TerminalBuffer(20, 10);
+        buf.write('abcdefghij0123456789XYZ\n');
+        buf.write('short\n');
+        buf.write('/work$ ');
+
+        // Initially 20 cols: line 0 wraps across 2 rows (20 + 3), then 'short', then '/work$ '.
+        equal(buf.lineCount, 4);
+        equal(buf.lineAt(0).plainText(), 'abcdefghij0123456789');
+        isTrue(buf.lineAt(0).softWrapped);
+        equal(buf.lineAt(1).plainText(), 'XYZ');
+        isFalse(buf.lineAt(1).softWrapped);
+        equal(buf.lineAt(2).plainText(), 'short');
+        equal(buf.lineAt(3).plainText(), '/work$');
+        equal(buf.cursorAbsRow, 3);
+        equal(buf.cursorCol, 7);
+        let shortId = buf.lineAt(2).id;
+        let shortVer = buf.lineAt(2).version;
+        let promptId = buf.lineAt(3).id;
+        let promptVer = buf.lineAt(3).version;
+
+        // Widen to 40 cols: soft-wrapped paragraph merges back onto one line,
+        // while untouched short lines keep their exact id and version.
+        buf.resize(40, 10);
+        equal(buf.lineCount, 3);
+        equal(buf.lineAt(0).plainText(), 'abcdefghij0123456789XYZ');
+        isFalse(buf.lineAt(0).softWrapped);
+        equal(buf.lineAt(1).plainText(), 'short');
+        equal(buf.lineAt(1).id, shortId);
+        equal(buf.lineAt(1).version, shortVer);
+        equal(buf.lineAt(2).plainText(), '/work$');
+        equal(buf.lineAt(2).id, promptId);
+        equal(buf.lineAt(2).version, promptVer);
+        equal(buf.cursorAbsRow, 2);
+        equal(buf.cursorCol, 7);
+
+        // Narrow to 10 cols: 23-char line wraps into 3 rows (10 + 10 + 3).
+        buf.resize(10, 10);
+        equal(buf.lineCount, 5);
+        equal(buf.lineAt(0).plainText(), 'abcdefghij');
+        equal(buf.lineAt(1).plainText(), '0123456789');
+        equal(buf.lineAt(2).plainText(), 'XYZ');
+        equal(buf.lineAt(3).plainText(), 'short');
+        equal(buf.lineAt(4).plainText(), '/work$');
+        equal(buf.cursorAbsRow, 4);
+        equal(buf.cursorCol, 7);
+      }
+    );
+
+    test(
       'handles split UTF-8 characters and split CSI/OSC sequences across chunks',
       () => {
         let buf = new TerminalBuffer(80, 24);

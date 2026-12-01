@@ -405,46 +405,62 @@ export final class SlotPart {
 
   #apply(value: Child): void {
     if (value is DirectiveResult) {
-      this.#clearPlain();
+      let prevPlain = this.#plainEntries;
+      this.#plainEntries = new GrowableArray<MountedNode>();
       var active = this.#activeDirective;
+      var replacedDir: Directive | null = null;
       if (active == null || !value.matches(active)) {
-        if (active != null) {
-          active.dispose();
-        }
+        replacedDir = active;
         active = value.create();
         this.#activeDirective = active;
       }
       value.apply(active, this);
+      if (replacedDir != null) {
+        replacedDir.dispose();
+      }
+      this.#disposePlain(prevPlain);
       return;
     }
 
     let prevDir = this.#activeDirective;
-    if (prevDir != null) {
-      this.#activeDirective = null;
-      prevDir.dispose();
-    }
-    this.#clearPlain();
+    this.#activeDirective = null;
+    let prevPlain = this.#plainEntries;
 
+    // Mount all replacement nodes while detached, swap them into the slot in a
+    // single atomic `setSlot`, and only then unmount/dispose the old nodes so
+    // the visible tree never renders a partially empty frame.
     let next = flattenChild(value);
-    let handles = new GrowableArray<Node>();
+    let nextEntries = new GrowableArray<MountedNode>(next.length);
+    let handles = new GrowableArray<Node>(next.length);
     for (let child in next) {
       let n = createNode();
       child.mount(n, null);
-      this.#plainEntries.push(new MountedNode(n, child));
+      nextEntries.push(new MountedNode(n, child));
       handles.push(n);
     }
+    this.#plainEntries = nextEntries;
     this.#parentNode.setSlot(this.#bfsSlot as u32, handles);
+
+    if (prevDir != null) {
+      prevDir.dispose();
+    }
+    this.#disposePlain(prevPlain);
+  }
+
+  #disposePlain(entries: GrowableArray<MountedNode>): void {
+    for (let entry in entries) {
+      entry.child.unmount();
+      entry.node.[Disposable.dispose]();
+    }
   }
 
   #clearPlain(): void {
     if (this.#plainEntries.length == 0) {
       return;
     }
-    for (let entry in this.#plainEntries) {
-      entry.child.unmount();
-      entry.node.[Disposable.dispose]();
-    }
+    let prev = this.#plainEntries;
     this.#plainEntries = new GrowableArray<MountedNode>();
+    this.#disposePlain(prev);
   }
 
   pause(): void {
@@ -1143,6 +1159,36 @@ export final class TemplateInstance implements Mountable {
         if (hasW && lastW > 0.0 && lastH > 0.0) {
           onResize(lastW, lastH);
         }
+      }
+    );
+  }
+
+  /** Set the scroll offset of `target` (clamped to reach on the next layout pass). */
+  setScroll(target: u32, x: f32, y: f32): void {
+    let node = this.#node;
+    if (!this.#mounting && node != null) {
+      node.setScroll(target, x, y);
+    }
+  }
+
+  /** Watch the vertical scroll offset and scroll reach of `target`. */
+  watchScroll(target: u32, onScroll: (scrollY: f32, reachY: f32) => void): void {
+    var lastY: f32 = 0.0;
+    var lastReachY: f32 = 0.0;
+    this.watchNumber(
+      target,
+      new StyleKeyHost(HostAttribute.ScrollY),
+      (y) => {
+        lastY = y;
+        onScroll(lastY, lastReachY);
+      }
+    );
+    this.watchNumber(
+      target,
+      new StyleKeyHost(HostAttribute.ScrollRangeY),
+      (r) => {
+        lastReachY = r;
+        onScroll(lastY, lastReachY);
       }
     );
   }

@@ -473,6 +473,16 @@ export class ZenaFxComponentRunner {
         }
         this.#afterSceneMutation();
       },
+
+      '[method]node.set-scroll': (node, target, x, y) => {
+        const ok = this.#platform.setScroll(node, target, x, y);
+        if (!ok) {
+          throw new Error(
+            `a node shows no template position ${target} to scroll`,
+          );
+        }
+        this.#afterSceneMutation();
+      },
     };
   }
 

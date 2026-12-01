@@ -183,6 +183,14 @@ pub extern "C" fn core_select(handle: u32, id: u32, anchor: u32, focus: u32) {
     });
 }
 
+/// `zenafx:core/render.set-scroll(id, x, y)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn core_set_scroll(handle: u32, id: u32, x: f32, y: f32) {
+    with_engine(handle, |eng| {
+        eng.core.set_scroll(id, x, y);
+    });
+}
+
 /// `zenafx:core/render.bounds(id)`.
 /// Writes `[x, y, width, height]` (`f32` little-endian) to `out_buf` and returns 1 if placed.
 #[unsafe(no_mangle)]

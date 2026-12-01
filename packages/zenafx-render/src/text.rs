@@ -343,15 +343,69 @@ impl TextEngine {
         let Some(run) = self.get(id) else {
             return Vec::new();
         };
-        let (anchor, focus) = (cursor(&run.layout, anchor), cursor(&run.layout, focus));
-        if anchor.index() == focus.index() {
+        let (sel_start, sel_end) = if anchor <= focus {
+            (anchor as usize, focus as usize)
+        } else {
+            (focus as usize, anchor as usize)
+        };
+        if sel_start == sel_end {
             return Vec::new();
         }
-        Selection::new(anchor, focus)
-            .geometry(&run.layout)
-            .into_iter()
-            .map(|(bounds, _line)| rect_of(bounds))
-            .collect()
+        let (anchor_c, focus_c) = (cursor(&run.layout, anchor), cursor(&run.layout, focus));
+        let mut out: Vec<Rect> = if anchor_c.index() != focus_c.index() {
+            Selection::new(anchor_c, focus_c)
+                .geometry(&run.layout)
+                .into_iter()
+                .map(|(bounds, line_idx)| {
+                    let mut r = rect_of(bounds);
+                    if let Some(line) = run.layout.get(line_idx) {
+                        let metrics = line.metrics();
+                        let range = line.text_range();
+                        if metrics.trailing_whitespace > 0.0 && sel_end >= range.end {
+                            let full_end = metrics.offset + metrics.advance + metrics.trailing_whitespace;
+                            if full_end > r.x + r.width {
+                                r.width = full_end - r.x;
+                            }
+                        }
+                    }
+                    r
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Parley collapses selection geometry to empty/0-width on whitespace-only
+        // runs (since `advance` excludes trailing whitespace). Cover the run's
+        // full advance so selected spaces highlight visually.
+        if out.iter().all(|r| r.width <= 0.0) {
+            out.clear();
+            for line in run.layout.lines() {
+                let range = line.text_range();
+                let overlap_start = sel_start.max(range.start);
+                let overlap_end = sel_end.min(range.end);
+                if overlap_start >= overlap_end {
+                    continue;
+                }
+                let metrics = line.metrics();
+                let full_w = metrics.advance + metrics.trailing_whitespace;
+                let line_len = range.end.saturating_sub(range.start);
+                if full_w > 0.0 && line_len > 0 {
+                    let frac_start = (overlap_start - range.start) as f32 / line_len as f32;
+                    let frac_end = (overlap_end - range.start) as f32 / line_len as f32;
+                    let x0 = metrics.offset + full_w * frac_start;
+                    let x1 = metrics.offset + full_w * frac_end;
+                    let y0 = (metrics.baseline - metrics.ascent).max(0.0);
+                    out.push(Rect {
+                        x: x0,
+                        y: y0,
+                        width: (x1 - x0).max(0.0),
+                        height: metrics.line_height.max(0.0),
+                    });
+                }
+            }
+        }
+        out
     }
 }
 
