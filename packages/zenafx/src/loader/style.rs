@@ -371,7 +371,12 @@ impl<T: ComponentType + Lift + Lower + Send + Sync + Unpin + 'static> StreamProd
         match self.rx.poll_recv(cx) {
             Poll::Pending if finish => Poll::Ready(Ok(StreamResult::Cancelled)),
             Poll::Pending => Poll::Pending,
-            Poll::Ready(Some(val)) => {
+            Poll::Ready(Some(mut val)) => {
+                // Coalesce queued watcher updates to the latest value so fast
+                // window drags or scroll gestures do not replay stale frames.
+                while let Ok(newer) = self.rx.try_recv() {
+                    val = newer;
+                }
                 destination.set_buffer(Some(val));
                 Poll::Ready(Ok(StreamResult::Completed))
             }

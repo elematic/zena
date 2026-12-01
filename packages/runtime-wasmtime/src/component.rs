@@ -84,6 +84,7 @@ use bindings::zena::wasm::{run as wasm_run, run_interactive as wasm_interactive,
 const CAPTURE_LIMIT: usize = 64 << 20;
 
 /// How a store answers `zena:host/terminal` calls.
+#[derive(Clone)]
 pub(crate) enum TerminalBackend {
     /// The host process's real OS terminal (`crate::terminal`).
     Host,
@@ -91,6 +92,14 @@ pub(crate) enum TerminalBackend {
     Virtual(Arc<crate::terminal::VirtualTerminal>),
     /// Non-TTY pipes: `stdout-size` returns `None`, `raw-mode.enter` refuses.
     None,
+}
+
+/// Interactive session stdio channels inherited by nested `inherit_stdio` runs.
+#[derive(Clone)]
+pub(crate) struct InheritedStdio {
+    stdin: ChannelStdin,
+    stdout: ChannelStdout,
+    stderr: ChannelStdout,
 }
 
 /// The store data of every component this crate runs: the WASI context
@@ -130,6 +139,9 @@ pub struct ComponentState {
     pub(crate) signals: Arc<SignalState>,
     /// Terminal backing `zena:host/terminal` for this component instance.
     pub(crate) terminal: TerminalBackend,
+    /// Redirected stdio channels from an enclosing interactive session, forwarded
+    /// to nested `zena:wasm/run` children started with `inherit_stdio: true`.
+    pub(crate) inherited_stdio: Option<InheritedStdio>,
     /// VFS bridges registered by this component (`zena:wasm/vfs`), keyed by id.
     vfs_bridges: HashMap<u32, Arc<crate::vfs::VfsBridge>>,
     next_vfs_id: u32,
@@ -157,6 +169,7 @@ impl ComponentState {
             limits: wasmtime::StoreLimits::default(),
             signals: Arc::new(SignalState::new()),
             terminal: TerminalBackend::Host,
+            inherited_stdio: None,
             vfs_bridges: HashMap::new(),
             next_vfs_id: 1,
             mounted_vfs: None,
@@ -165,6 +178,11 @@ impl ComponentState {
 
     pub(crate) fn with_terminal(mut self, terminal: TerminalBackend) -> ComponentState {
         self.terminal = terminal;
+        self
+    }
+
+    pub(crate) fn with_inherited_stdio(mut self, stdio: InheritedStdio) -> ComponentState {
+        self.inherited_stdio = Some(stdio);
         self
     }
 
@@ -1223,6 +1241,10 @@ pub struct RunConfig {
     pub vfs: Option<crate::vfs::MountedVfs>,
     pub invoke: String,
     pub inherit_stdio: bool,
+    /// Parent interactive session stdio channels when `inherit_stdio` is set.
+    pub(crate) inherited_stdio: Option<InheritedStdio>,
+    /// Parent terminal backend when `inherit_stdio` is set.
+    pub(crate) terminal: Option<TerminalBackend>,
     /// What the run is granted: spawning, and loading extensions.
     pub spawn: bool,
     pub extensions: bool,
@@ -1408,6 +1430,16 @@ fn spawn_batch_run(
         vfs,
         invoke,
         inherit_stdio,
+        inherited_stdio: if inherit_stdio {
+            state.inherited_stdio.clone()
+        } else {
+            None
+        },
+        terminal: if inherit_stdio {
+            Some(state.terminal.clone())
+        } else {
+            None
+        },
         // A run gets what its caller holds, and only what it asks
         // to pass on.
         spawn: grant_spawn && grant.spawn,
@@ -1634,6 +1666,8 @@ fn run(engine: &Engine, config: &RunConfig) -> RunFinished {
                     vfs: None,
                     invoke: config.invoke.clone(),
                     inherit_stdio: config.inherit_stdio,
+                    inherited_stdio: None,
+                    terminal: None,
                     spawn: config.spawn,
                     extensions: config.extensions,
                     timeout: config.timeout,
@@ -1679,7 +1713,13 @@ fn run(engine: &Engine, config: &RunConfig) -> RunFinished {
         }
     }
     let captured = if config.inherit_stdio {
-        wasi.inherit_stdio();
+        if let Some(stdio) = &config.inherited_stdio {
+            wasi.stdin(stdio.stdin.clone());
+            wasi.stdout(stdio.stdout.clone());
+            wasi.stderr(stdio.stderr.clone());
+        } else {
+            wasi.inherit_stdio();
+        }
         None
     } else {
         let out = MemoryOutputPipe::new(CAPTURE_LIMIT);
@@ -1699,6 +1739,12 @@ fn run(engine: &Engine, config: &RunConfig) -> RunFinished {
         None
     };
     let mut state = ComponentState::new(engine, wasi.build(), grant);
+    if let Some(stdio) = config.inherited_stdio.clone() {
+        state = state.with_inherited_stdio(stdio);
+    }
+    if let Some(terminal) = config.terminal.clone() {
+        state = state.with_terminal(terminal);
+    }
     let use_vfs = if let Some(mounted) = config.vfs.clone() {
         state = state.with_vfs(mounted);
         true
@@ -2458,6 +2504,11 @@ fn run_session(
             }
         }
     }
+    let inherited_stdio = InheritedStdio {
+        stdin: child_stdin.clone(),
+        stdout: child_stdout.clone(),
+        stderr: child_stderr.clone(),
+    };
     wasi.stdin(child_stdin);
     wasi.stdout(child_stdout);
     wasi.stderr(child_stderr);
@@ -2478,7 +2529,9 @@ fn run_session(
         None => TerminalBackend::None,
     };
 
-    let mut state = ComponentState::new(engine, wasi.build(), grant).with_terminal(terminal_backend);
+    let mut state = ComponentState::new(engine, wasi.build(), grant)
+        .with_terminal(terminal_backend)
+        .with_inherited_stdio(inherited_stdio);
     let use_vfs = if let Some(mounted) = config.vfs {
         state = state.with_vfs(mounted);
         true

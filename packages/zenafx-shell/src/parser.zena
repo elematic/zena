@@ -1,0 +1,437 @@
+/**
+ * Shell command-line lexer and parser.
+ *
+ * Supports single/double quoting, backslash escapes, `$VAR` / `${VAR}` / `$?`
+ * environment expansion, pipelines (`|`), command lists (`;`, `&&`, `||`),
+ * and I/O redirection (`<`, `>`, `>>`, `2>`, `2>>`).
+ */
+
+import {StringBuilder} from 'zena:core';
+
+export enum ListConnector {
+  Always,
+  And,
+  Or,
+}
+
+export enum RedirectKind {
+  In,
+  OutTruncate,
+  OutAppend,
+  ErrTruncate,
+  ErrAppend,
+}
+
+export enum WordPartKind {
+  Literal,
+  Var,
+}
+
+export final class WordPart {
+  kind: WordPartKind;
+  value: String;
+
+  new(this.kind, this.value);
+}
+
+export final class Word {
+  parts: Array<WordPart>;
+
+  new(this.parts);
+
+  expand(lookupEnv: (name: String) => String?): String {
+    let sb = new StringBuilder(16);
+    for (let part in this.parts) {
+      if (part.kind == WordPartKind.Literal) {
+        sb.append(part.value);
+      } else {
+        let val = lookupEnv(part.value);
+        if (val != null) {
+          sb.append(val);
+        }
+      }
+    }
+    return sb.toString();
+  }
+}
+
+export final class Redirect {
+  kind: RedirectKind;
+  target: Word;
+
+  new(this.kind, this.target);
+}
+
+export final class CommandSpec {
+  args: Array<Word>;
+  redirects: Array<Redirect>;
+
+  new(this.args, this.redirects);
+}
+
+export final class PipelineSpec {
+  commands: Array<CommandSpec>;
+  connector: ListConnector;
+
+  new(this.commands, this.connector);
+}
+
+export final class ParseResult {
+  pipelines: Array<PipelineSpec>;
+  error: String?;
+
+  new(this.pipelines, this.error = null);
+}
+
+enum TokenKind {
+  Word,
+  Pipe,
+  Or,
+  And,
+  Semi,
+  RedirIn,
+  RedirOut,
+  RedirAppend,
+  RedirErr,
+  RedirErrAppend,
+}
+
+final class Token {
+  kind: TokenKind;
+  word: Word | null;
+
+  new(this.kind, this.word = null);
+}
+
+function isSpace(b: i32) {
+  return b == 32 || b == 9 || b == 13 || b == 10;
+}
+
+function isVarStart(b: i32) {
+  return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+}
+
+function isVarChar(b: i32) {
+  return isVarStart(b) || (b >= 48 && b <= 57);
+}
+
+function isOperatorChar(b: i32) {
+  return b == 124 || b == 38 || b == 59 || b == 60 || b == 62;
+}
+
+/** Parse `$VAR`, `${VAR}`, or `$?` starting at `$` index `pos`, emitting parts. */
+function parseVarRef(
+  line: String,
+  pos: i32,
+  parts: GrowableArray<WordPart>,
+  lit: StringBuilder,
+): (i32, String?) {
+  let flushLit = () => {
+    if (lit.length > 0) {
+      parts.push(new WordPart(WordPartKind.Literal, lit.toString()));
+    }
+  };
+  let next = pos + 1;
+  if (next >= line.length) {
+    lit.appendByte(36);
+    return (next, null);
+  }
+  let c = line.getByteAt(next);
+  if (c == 63) {
+    flushLit();
+    parts.push(new WordPart(WordPartKind.Var, '?'));
+    return (next + 1, null);
+  }
+  if (c == 123) {
+    var j = next + 1;
+    while (j < line.length && line.getByteAt(j) != 125) {
+      j += 1;
+    }
+    if (j >= line.length) {
+      return (j, 'unterminated variable expansion `${...}`');
+    }
+    flushLit();
+    parts.push(new WordPart(WordPartKind.Var, line.sliceBytes(next + 1, j)));
+    return (j + 1, null);
+  }
+  if (isVarStart(c)) {
+    var j = next + 1;
+    while (j < line.length && isVarChar(line.getByteAt(j))) {
+      j += 1;
+    }
+    flushLit();
+    parts.push(new WordPart(WordPartKind.Var, line.sliceBytes(next, j)));
+    return (j, null);
+  }
+  lit.appendByte(36);
+  return (next, null);
+}
+
+function tokenize(line: String): (Array<Token>, String?) {
+  let tokens = new GrowableArray<Token>();
+  var i = 0;
+  let len = line.length;
+
+  while (i < len) {
+    while (i < len && isSpace(line.getByteAt(i))) {
+      i += 1;
+    }
+    if (i >= len) {
+      break;
+    }
+    let b = line.getByteAt(i);
+
+    // Comment outside quotes at start of token.
+    if (b == 35) {
+      break;
+    }
+
+    // Operators: |, ||, &&, ;, <, >, >>, 2>, 2>>
+    if (b == 124) {
+      if (i + 1 < len && line.getByteAt(i + 1) == 124) {
+        tokens.push(new Token(TokenKind.Or));
+        i += 2;
+      } else {
+        tokens.push(new Token(TokenKind.Pipe));
+        i += 1;
+      }
+      continue;
+    }
+    if (b == 38 && i + 1 < len && line.getByteAt(i + 1) == 38) {
+      tokens.push(new Token(TokenKind.And));
+      i += 2;
+      continue;
+    }
+    if (b == 59) {
+      tokens.push(new Token(TokenKind.Semi));
+      i += 1;
+      continue;
+    }
+    if (b == 60) {
+      tokens.push(new Token(TokenKind.RedirIn));
+      i += 1;
+      continue;
+    }
+    if (b == 62) {
+      if (i + 1 < len && line.getByteAt(i + 1) == 62) {
+        tokens.push(new Token(TokenKind.RedirAppend));
+        i += 2;
+      } else {
+        tokens.push(new Token(TokenKind.RedirOut));
+        i += 1;
+      }
+      continue;
+    }
+    if (b == 50 && i + 1 < len && line.getByteAt(i + 1) == 62) {
+      if (i + 2 < len && line.getByteAt(i + 2) == 62) {
+        tokens.push(new Token(TokenKind.RedirErrAppend));
+        i += 3;
+      } else {
+        tokens.push(new Token(TokenKind.RedirErr));
+        i += 2;
+      }
+      continue;
+    }
+
+    // Word token (may combine unquoted, single-quoted, and double-quoted segments).
+    let parts = new GrowableArray<WordPart>();
+    var lit = new StringBuilder(16);
+    var hadQuotes = false;
+    while (i < len) {
+      let ch = line.getByteAt(i);
+      if (isSpace(ch) || isOperatorChar(ch)) {
+        break;
+      }
+      if (ch == 39) {
+        // Single-quoted literal
+        hadQuotes = true;
+        i += 1;
+        let start = i;
+        while (i < len && line.getByteAt(i) != 39) {
+          i += 1;
+        }
+        if (i >= len) {
+          return (tokens, 'unterminated single quote');
+        }
+        lit.append(line.sliceBytes(start, i));
+        i += 1;
+      } else if (ch == 34) {
+        // Double-quoted with `$VAR` expansion and escapes
+        hadQuotes = true;
+        i += 1;
+        while (i < len && line.getByteAt(i) != 34) {
+          let dc = line.getByteAt(i);
+          if (dc == 92 && i + 1 < len) {
+            let esc = line.getByteAt(i + 1);
+            if (esc == 34 || esc == 92 || esc == 36) {
+              lit.appendByte(esc);
+              i += 2;
+            } else if (esc == 110) {
+              lit.appendByte(10);
+              i += 2;
+            } else if (esc == 116) {
+              lit.appendByte(9);
+              i += 2;
+            } else {
+              lit.appendByte(92);
+              lit.appendByte(esc);
+              i += 2;
+            }
+          } else if (dc == 36) {
+            let prevCount = parts.length;
+            let (nextIdx, err) = parseVarRef(line, i, parts, lit);
+            if (err != null) {
+              return (tokens, err);
+            }
+            if (parts.length > prevCount) {
+              lit = new StringBuilder(16);
+            }
+            i = nextIdx;
+          } else {
+            lit.appendByte(dc);
+            i += 1;
+          }
+        }
+        if (i >= len) {
+          return (tokens, 'unterminated double quote');
+        }
+        i += 1;
+      } else if (ch == 92) {
+        // Unquoted backslash escape
+        if (i + 1 < len) {
+          lit.appendByte(line.getByteAt(i + 1));
+          i += 2;
+        } else {
+          i += 1;
+        }
+      } else if (ch == 36) {
+        let prevCount = parts.length;
+        let (nextIdx, err) = parseVarRef(line, i, parts, lit);
+        if (err != null) {
+          return (tokens, err);
+        }
+        if (parts.length > prevCount) {
+          lit = new StringBuilder(16);
+        }
+        i = nextIdx;
+      } else {
+        lit.appendByte(ch);
+        i += 1;
+      }
+    }
+
+    if (lit.length > 0) {
+      parts.push(new WordPart(WordPartKind.Literal, lit.toString()));
+    }
+    if (parts.length > 0 || hadQuotes) {
+      tokens.push(new Token(TokenKind.Word, new Word(parts)));
+    }
+  }
+
+  return (tokens, null);
+}
+
+function redirectKindOf(kind: TokenKind): (boolean, RedirectKind) {
+  return match (kind) {
+    case TokenKind.RedirIn: (true, RedirectKind.In)
+    case TokenKind.RedirOut: (true, RedirectKind.OutTruncate)
+    case TokenKind.RedirAppend: (true, RedirectKind.OutAppend)
+    case TokenKind.RedirErr: (true, RedirectKind.ErrTruncate)
+    case TokenKind.RedirErrAppend: (true, RedirectKind.ErrAppend)
+    case _: (false, RedirectKind.In)
+  };
+}
+
+/**
+ * Parse a shell command line into sequential pipelines connected by `;`,
+ * `&&`, or `||`. Variable references stay unexpanded in `Word`s until
+ * execution so earlier commands (such as `export`) take effect for later ones.
+ */
+export function parseCommandLine(line: String): ParseResult {
+  let (tokens, tokErr) = tokenize(line);
+  if (tokErr != null) {
+    return new ParseResult([], tokErr);
+  }
+  if (tokens.length == 0) {
+    return new ParseResult([], null);
+  }
+
+  let pipelines = new GrowableArray<PipelineSpec>();
+  var connector = ListConnector.Always;
+  var commands = new GrowableArray<CommandSpec>();
+  var args = new GrowableArray<Word>();
+  var redirects = new GrowableArray<Redirect>();
+
+  var i = 0;
+  while (i < tokens.length) {
+    let tok = tokens[i];
+    if (tok.kind == TokenKind.Word) {
+      let w = tok.word;
+      if (w != null) {
+        args.push(w);
+      }
+      i += 1;
+    } else if (tok.kind == TokenKind.Pipe) {
+      if (args.length == 0 && redirects.length == 0) {
+        return new ParseResult([], 'syntax error near unexpected token `|`');
+      }
+      commands.push(new CommandSpec(args, redirects));
+      args = new GrowableArray<Word>();
+      redirects = new GrowableArray<Redirect>();
+      i += 1;
+    } else if (tok.kind == TokenKind.Semi
+      || tok.kind == TokenKind.And
+      || tok.kind == TokenKind.Or) {
+      if (args.length > 0 || redirects.length > 0) {
+        commands.push(new CommandSpec(args, redirects));
+        args = new GrowableArray<Word>();
+        redirects = new GrowableArray<Redirect>();
+      }
+      if (commands.length == 0) {
+        if (tok.kind == TokenKind.Semi) {
+          i += 1;
+          continue;
+        }
+        return new ParseResult([], 'syntax error near unexpected operator');
+      }
+      pipelines.push(new PipelineSpec(commands, connector));
+      commands = new GrowableArray<CommandSpec>();
+      connector = if (tok.kind == TokenKind.And) {
+        ListConnector.And;
+      } else if (tok.kind == TokenKind.Or) {
+        ListConnector.Or;
+      } else {
+        ListConnector.Always;
+      };
+      i += 1;
+    } else {
+      let (isRedir, rk) = redirectKindOf(tok.kind);
+      if (isRedir) {
+        if (i + 1 >= tokens.length || tokens[i + 1].kind != TokenKind.Word) {
+          return new ParseResult([], 'syntax error: expected file name after redirection');
+        }
+        let targetWord = tokens[i + 1].word;
+        if (targetWord != null) {
+          redirects.push(new Redirect(rk, targetWord));
+        }
+        i += 2;
+      } else {
+        i += 1;
+      }
+    }
+  }
+
+  if (args.length > 0 || redirects.length > 0) {
+    commands.push(new CommandSpec(args, redirects));
+  } else if (commands.length > 0) {
+    return new ParseResult([], 'syntax error: expected command after `|`');
+  }
+
+  if (commands.length > 0) {
+    pipelines.push(new PipelineSpec(commands, connector));
+  } else if (connector != ListConnector.Always) {
+    return new ParseResult([], 'syntax error: expected command after operator');
+  }
+
+  return new ParseResult(pipelines, null);
+}

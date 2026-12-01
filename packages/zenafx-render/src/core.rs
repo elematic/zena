@@ -30,11 +30,17 @@ use super::types::{
 /// Scrollbar thumb geometry and colours, matching `scene.rs`.
 const THUMB_WIDTH: f32 = 6.0;
 const THUMB_INSET: f32 = 3.0;
-const THUMB: Color = Color {
+const THUMB_DARK: Color = Color {
     r: 0.0,
     g: 0.0,
     b: 0.0,
     a: 0.28,
+};
+const THUMB_LIGHT: Color = Color {
+    r: 1.0,
+    g: 1.0,
+    b: 1.0,
+    a: 0.34,
 };
 const CARET_WIDTH: f32 = 1.5;
 const SELECTION: Color = Color {
@@ -1136,13 +1142,14 @@ impl RenderCore {
             if thumbs.is_empty() {
                 continue;
             }
+            let thumb_color = self.scrollbar_thumb_color(id);
             if let Some(c) = clip {
                 commands.push(Command::PushClip(c));
             }
             commands.extend(thumbs.into_iter().map(|bounds| {
                 Command::Quad(Quad {
                     bounds,
-                    background: Some(THUMB),
+                    background: Some(thumb_color),
                     border_color: None,
                     border_width: 0.0,
                     corner_radius: THUMB_WIDTH / 2.0,
@@ -1343,23 +1350,57 @@ impl RenderCore {
         changed
     }
 
+    /// Set the scroll offset of render node `id`. The offset is clamped to the
+    /// node's laid-out scroll reach on the next `draw` pass, so passing a large
+    /// value (such as `f32::MAX` or `1e9`) scrolls cleanly to the bottom even
+    /// before newly appended children have been measured.
+    pub fn set_scroll(&mut self, id: u32, x: f32, y: f32) {
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        let nx = if x.is_finite() { x.max(0.0) } else { 0.0 };
+        let ny = if y.is_finite() { y.max(0.0) } else { 0.0 };
+        if node.scroll != (nx, ny) {
+            node.scroll = (nx, ny);
+            self.dirty = true;
+        }
+    }
+
     pub fn selected_text(&self) -> Option<String> {
         let ranges = self.selected_ranges();
         if ranges.is_empty() {
             return None;
         }
         let mut out = String::new();
-        for (idx, (id, from, to, _)) in ranges.iter().enumerate() {
-            if idx > 0 {
-                out.push('\n');
+        let mut prev_rect: Option<Rect> = None;
+        let mut emitted = false;
+        for (id, from, to, _) in &ranges {
+            let Some(content) = self.content_of(*id) else {
+                continue;
+            };
+            let start = (*from as usize).min(content.len());
+            let end = (*to as usize).min(content.len());
+            if start >= end {
+                continue;
             }
-            if let Some(content) = self.content_of(*id) {
-                let start = (*from as usize).min(content.len());
-                let end = (*to as usize).min(content.len());
-                if start < end {
-                    out.push_str(&content[start..end]);
+            let curr_rect = self.rects.get(id).copied();
+            if emitted {
+                let same_line = match (prev_rect, curr_rect) {
+                    (Some(prev), Some(curr)) => {
+                        let prev_mid = prev.y + prev.height * 0.5;
+                        let curr_mid = curr.y + curr.height * 0.5;
+                        let tol = prev.height.max(curr.height).max(4.0) * 0.5;
+                        (curr_mid - prev_mid).abs() <= tol && curr.x >= prev.x - 1.0
+                    }
+                    _ => false,
+                };
+                if !same_line {
+                    out.push('\n');
                 }
             }
+            out.push_str(&content[start..end]);
+            emitted = true;
+            prev_rect = curr_rect;
         }
         (!out.is_empty()).then_some(out)
     }
@@ -1496,6 +1537,28 @@ impl RenderCore {
             current = node.parent;
         }
         None
+    }
+
+    fn scrollbar_thumb_color(&self, id: u32) -> Color {
+        let mut cur = Some(id);
+        while let Some(nid) = cur {
+            let Some(node) = self.nodes.get(&nid) else {
+                break;
+            };
+            if let NodeStyle::Fill(fill) = &node.style
+                && let Some(bg) = fill.background
+                && bg.a > 0.05
+            {
+                let luma = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b;
+                return if luma < 0.45 {
+                    THUMB_LIGHT
+                } else {
+                    THUMB_DARK
+                };
+            }
+            cur = node.parent;
+        }
+        THUMB_DARK
     }
 
     fn focus_order(&self) -> Vec<u32> {

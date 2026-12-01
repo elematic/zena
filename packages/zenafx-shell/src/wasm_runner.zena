@@ -1,0 +1,549 @@
+/**
+ * `CommandRunner` backed by `zena:wasm` interactive sessions and
+ * `VirtualFilesystem` WASI 0.3 preopen mounts.
+ *
+ * Bridges a running `.wasm` child component to the shell's `TerminalView`:
+ * - Streams `stdout` and `stderr` chunk-by-chunk with UTF-8 boundary buffering
+ *   so multi-byte glyphs are never split across reads.
+ * - Tracks `rawModeEvents()` so `TerminalView` switches between cooked line
+ *   editing and raw VT keystroke forwarding automatically.
+ * - Routes `Ctrl+C` as `0x03` on stdin when the child holds raw mode, and
+ *   cancels the session via `stop()` when in cooked mode.
+ * - Uses host preopen paths (`spawnModule`) for unmodified seeded binaries so
+ *   `wasmtime` reuses precompiled `.cwasm` artifacts, falling back to
+ *   `spawnModuleBytes` for user-built or modified binaries in the VFS.
+ */
+
+import {Future, TaskGroup} from 'zena:async';
+import {HashMap} from 'zena:collections';
+import {
+  Some,
+  StringBuilder,
+  Unmanaged,
+  adopt,
+  disown,
+} from 'zena:core';
+import {VirtualFilesystem} from 'zena:fs';
+import {AbsolutePath} from 'zena:path';
+import {Stream} from 'zena:stream';
+import {
+  DirMapping,
+  Session,
+  SessionOutcome,
+  SpawnOptions,
+  TerminalSize,
+  VfsMount,
+  spawnModule,
+  spawnModuleBytes,
+} from 'zena:wasm';
+import {
+  CommandRunner,
+  RunCommandRequest,
+  RunCommandResult,
+} from './shell.zena';
+
+function utf8SequenceLength(lead: i32) {
+  if (lead < 0x80) {
+    return 1;
+  }
+  if ((lead & 0xE0) == 0xC0) {
+    return 2;
+  }
+  if ((lead & 0xF0) == 0xE0) {
+    return 3;
+  }
+  if ((lead & 0xF8) == 0xF0) {
+    return 4;
+  }
+  return 1;
+}
+
+/**
+ * Incremental UTF-8 decoder that buffers trailing incomplete multi-byte
+ * sequences across arbitrary `Stream<u8>` read chunks.
+ */
+final class Utf8StreamDecoder {
+  var #pending = new FixedArray<u8>(0, 0 as u8);
+
+  decode(chunk: FixedArray<u8>, length: i32): String {
+    if (length <= 0) {
+      return '';
+    }
+    let pLen = this.#pending.length;
+    let total = pLen + length;
+    let combined = new FixedArray<u8>(total, 0 as u8);
+    var i = 0;
+    while (i < pLen) {
+      combined[i] = this.#pending[i];
+      i += 1;
+    }
+    var j = 0;
+    while (j < length) {
+      combined[pLen + j] = chunk[j];
+      j += 1;
+    }
+
+    // Check up to the last 3 bytes for an incomplete UTF-8 multi-byte sequence.
+    var splitAt = total;
+    var scan = total - 1;
+    var stepped = 0;
+    while (scan >= 0 && stepped < 4) {
+      let b = combined[scan] as i32;
+      if ((b & 0xC0) == 0x80) {
+        scan -= 1;
+        stepped += 1;
+      } else {
+        let need = utf8SequenceLength(b);
+        let have = total - scan;
+        if (have < need) {
+          splitAt = scan;
+        }
+        break;
+      }
+    }
+
+    let rem = total - splitAt;
+    if (rem > 0) {
+      let nextPending = new FixedArray<u8>(rem, 0 as u8);
+      var k = 0;
+      while (k < rem) {
+        nextPending[k] = combined[splitAt + k];
+        k += 1;
+      }
+      this.#pending = nextPending;
+    } else if (pLen > 0) {
+      this.#pending = new FixedArray<u8>(0, 0 as u8);
+    }
+
+    if (splitAt == 0) {
+      return '';
+    }
+    return String.fromBytes(combined.slice(0, splitAt));
+  }
+
+  flush(): String {
+    if (this.#pending.length == 0) {
+      return '';
+    }
+    let out = String.fromBytes(this.#pending);
+    this.#pending = new FixedArray<u8>(0, 0 as u8);
+    return out;
+  }
+}
+
+export type WasmRunnerOptions = {
+  fs: VirtualFilesystem,
+  hasStdlib?: boolean,
+  getTerminalSize?: () => TerminalSize,
+  onRawModeChange?: (raw: boolean) => void,
+};
+
+/**
+ * Interactive `CommandRunner` that executes `.wasm` components from a
+ * `VirtualFilesystem` via `zena:wasm`.
+ */
+export final class WasmCommandRunner implements CommandRunner {
+  #fs: VirtualFilesystem;
+  var #hasStdlib: boolean;
+  #getTerminalSize: () => TerminalSize;
+  #onRawModeChange: (raw: boolean) => void;
+  /** Maps VFS binary path -> (host preopen path, seeded byte length). */
+  #hostBinaries = new HashMap<String, (String, i32)>();
+
+  var #activeSession: Unmanaged<Session> | null = null;
+  var #activeRawMode: boolean = false;
+  var #stdinQueue = new GrowableArray<FixedArray<u8>>();
+  var #stdinCloseRequested: boolean = false;
+  var #stdinDraining: boolean = false;
+
+  new(options: WasmRunnerOptions) : #fs = options.fs,
+      #hasStdlib = options.hasStdlib ?? false,
+      #getTerminalSize = options.getTerminalSize ?? (() => ({columns: 80, rows: 24})),
+      #onRawModeChange = options.onRawModeChange ?? ((_: boolean) => {}) {}
+
+  hasStdlib: boolean {
+    get {
+      return this.#hasStdlib;
+    }
+    set(value) {
+      this.#hasStdlib = value;
+    }
+  }
+
+  /**
+   * Record that `vfsPath` was seeded verbatim from `hostPath` with `byteLength`
+   * bytes so unchanged launches can hit `wasmtime`'s `.cwasm` cache.
+   */
+  registerHostBinary(vfsPath: String, hostPath: String, byteLength: i32): void {
+    this.#hostBinaries[vfsPath] = (hostPath, byteLength);
+  }
+
+  isActive: boolean {
+    get {
+      return this.#activeSession != null;
+    }
+  }
+
+  isRawMode: boolean {
+    get {
+      return this.#activeRawMode;
+    }
+  }
+
+  /** Forward raw VT key bytes to the foreground child's stdin. */
+  sendRawInput(data: String): void {
+    if (this.#activeSession == null || data.length == 0) {
+      return;
+    }
+    this.#enqueueStdin(data.toBytes());
+  }
+
+  /** Forward a cooked line (terminated with `\n`) to the foreground child's stdin. */
+  sendCookedLine(line: String): void {
+    if (this.#activeSession == null) {
+      return;
+    }
+    this.#enqueueStdin(`${line}\n`.toBytes());
+  }
+
+  /** Close the foreground child's stdin stream (`Ctrl+D` in cooked mode). */
+  sendEof(): void {
+    if (this.#activeSession == null) {
+      return;
+    }
+    this.#stdinCloseRequested = true;
+    this.#pumpStdin();
+  }
+
+  /**
+   * Handle `Ctrl+C` for the foreground child: send `0x03` when raw mode is
+   * active (so interactive TUIs handle cancellation themselves), or stop the
+   * session when in cooked mode.
+   */
+  interrupt(): void {
+    let session = this.#activeSession;
+    if (session == null) {
+      return;
+    }
+    if (this.#activeRawMode) {
+      let etx = new FixedArray<u8>(1, 3 as u8);
+      this.#enqueueStdin(etx);
+    } else {
+      session.stop();
+    }
+  }
+
+  /** Notify the foreground child of a virtual terminal resize. */
+  resize(columns: i32, rows: i32): void {
+    let session = this.#activeSession;
+    if (session != null && columns > 0 && rows > 0) {
+      session.resizeTerminal(columns, rows);
+    }
+  }
+
+  #enqueueStdin(bytes: FixedArray<u8>): void {
+    this.#stdinQueue.push(bytes);
+    this.#pumpStdin();
+  }
+
+  #pumpStdin(): void {
+    if (this.#stdinDraining) {
+      return;
+    }
+    this.#drainStdin();
+  }
+
+  async #drainStdin(): Future<void> {
+    this.#stdinDraining = true;
+    try {
+      while (true) {
+        let session = this.#activeSession;
+        if (session == null) {
+          this.#stdinQueue = new GrowableArray<FixedArray<u8>>();
+          this.#stdinCloseRequested = false;
+          return;
+        }
+        if (this.#stdinQueue.length > 0) {
+          let chunk = this.#stdinQueue[0];
+          let rest = new GrowableArray<FixedArray<u8>>(this.#stdinQueue.length);
+          var i = 1;
+          while (i < this.#stdinQueue.length) {
+            rest.push(this.#stdinQueue[i]);
+            i += 1;
+          }
+          this.#stdinQueue = rest;
+          let ok = await session.writeStdin(chunk);
+          if (!ok) {
+            this.#stdinQueue = new GrowableArray<FixedArray<u8>>();
+            this.#stdinCloseRequested = false;
+            return;
+          }
+          continue;
+        }
+        if (this.#stdinCloseRequested) {
+          this.#stdinCloseRequested = false;
+          session.closeStdin();
+        }
+        return;
+      }
+    } finally {
+      this.#stdinDraining = false;
+    }
+  }
+
+  async run(req: RunCommandRequest): Future<RunCommandResult> {
+    var bytes: FixedArray<u8> | null = null;
+    try {
+      bytes = await this.#fs.readFileBytes(req.programPath);
+    } catch (e) {
+      req.writeErr(`${req.programPath.value}: ${e.message}\n`);
+      return new RunCommandResult(127);
+    }
+    let wasmBytes = bytes;
+
+    var hostPath: String | null = null;
+    if (let (true, entry) = this.#hostBinaries.get(req.programPath.value)) {
+      let (path, expectedLen) = entry;
+      if (wasmBytes.length == expectedLen) {
+        hostPath = path;
+      }
+    }
+
+    // Build child environment, adding Zena CLI defaults when stdlib is mounted.
+    let childEnv = new HashMap<String, String>();
+    for (let entry in req.env) {
+      childEnv[entry.key] = entry.value;
+    }
+    childEnv['PWD'] = req.cwd.value;
+    if (!childEnv.has('ZENA_CWD')) {
+      childEnv['ZENA_CWD'] = req.cwd.value;
+    }
+    if (!childEnv.has('ZENA_WORKSPACE_ROOT')) {
+      childEnv['ZENA_WORKSPACE_ROOT'] = req.cwd.value;
+    }
+    if (!childEnv.has('ZENA_CLI_MODULE')) {
+      childEnv['ZENA_CLI_MODULE'] = req.programPath.value;
+    }
+    if (!childEnv.has('ZENA_AVAILABLE_PARALLELISM')) {
+      childEnv['ZENA_AVAILABLE_PARALLELISM'] = '1';
+    }
+    if (!childEnv.has('ZENA_CACHE_DIR')) {
+      childEnv['ZENA_CACHE_DIR'] = '/tmp/zena-cache';
+    }
+    if (this.#hasStdlib && !childEnv.has('ZENA_STDLIB_DIR')) {
+      childEnv['ZENA_STDLIB_DIR'] = '/stdlib';
+    }
+
+    let fsMounts: Array<VfsMount> = [
+      {guest: '.', root: req.cwd},
+      {guest: '/', root: new AbsolutePath('/')},
+    ];
+
+    let isInteractive = !req.captureStdout && req.stdin == null;
+    let spawnOpts = this.#buildSpawnOptions(
+      req.args,
+      childEnv,
+      fsMounts,
+      isInteractive
+    );
+
+    let ownedSession = if (hostPath != null) {
+      spawnModule(hostPath, spawnOpts)
+    } else {
+      spawnModuleBytes(wasmBytes, spawnOpts)
+    };
+    let rawSession = disown(ownedSession);
+
+    this.#activeSession = rawSession;
+    this.#activeRawMode = false;
+    this.#stdinQueue = new GrowableArray<FixedArray<u8>>();
+    this.#stdinCloseRequested = false;
+
+    let capturedOut = new StringBuilder();
+    try {
+      let outStream = rawSession.stdout();
+      let errStream = rawSession.stderr();
+      let rawStream = rawSession.rawModeEvents();
+
+      let group = new TaskGroup();
+      group.spawn(
+        () => this.#pumpOutput(
+          outStream,
+          req.captureStdout,
+          capturedOut,
+          req.writeOut
+        )
+      );
+      group.spawn(() => this.#pumpError(errStream, req.writeErr));
+      if (isInteractive) {
+        group.spawn(() => this.#pumpRawMode(rawStream));
+      }
+      if (req.stdin != null) {
+        let stdinText = req.stdin;
+        group.spawn(() => this.#feedPipedStdin(rawSession, stdinText));
+      }
+
+      let result = await rawSession.wait();
+      await group.join();
+
+      if (result.outcome == SessionOutcome.Returned || result.outcome == SessionOutcome.Exited) {
+        return new RunCommandResult(result.exitCode, capturedOut.toString());
+      }
+      if (result.outcome == SessionOutcome.Stopped) {
+        req.writeErr('^C\n');
+        return new RunCommandResult(130, capturedOut.toString());
+      }
+      if (result.outcome == SessionOutcome.TimedOut) {
+        req.writeErr('timed out\n');
+        return new RunCommandResult(124, capturedOut.toString());
+      }
+      if (result.outcome == SessionOutcome.Trapped) {
+        let msg = if (result.message.length > 0) result.message else 'wasm trap';
+        req.writeErr(`${msg}\n`);
+        return new RunCommandResult(1, capturedOut.toString());
+      }
+      let failMsg = if (result.message.length > 0) result.message else 'failed to run module';
+      req.writeErr(`${failMsg}\n`);
+      return new RunCommandResult(127, capturedOut.toString());
+    } finally {
+      this.#activeSession = null;
+      if (this.#activeRawMode) {
+        this.#activeRawMode = false;
+        this.#onRawModeChange(false);
+      }
+      this.#stdinQueue = new GrowableArray<FixedArray<u8>>();
+      this.#stdinCloseRequested = false;
+      using cleanup = adopt(rawSession);
+    }
+  }
+
+  #buildSpawnOptions(
+    args: Array<String>,
+    env: HashMap<String, String>,
+    fsMounts: Array<VfsMount>,
+    isInteractive: boolean,
+  ): SpawnOptions {
+    let dirs = new GrowableArray<DirMapping>();
+    if (this.#hasStdlib) {
+      dirs.push({from: '/stdlib', to: '/stdlib'});
+    }
+    if (isInteractive) {
+      let size = this.#getTerminalSize();
+      let safeCols = if (size.columns > 0) size.columns else 80;
+      let safeRows = if (size.rows > 0) size.rows else 24;
+      if (dirs.length > 0) {
+        return {
+          args: args,
+          env: env,
+          dirs: dirs,
+          grant: true,
+          terminal: {columns: safeCols, rows: safeRows},
+          fs: this.#fs,
+          fsMounts: fsMounts,
+        };
+      }
+      return {
+        args: args,
+        env: env,
+        grant: true,
+        terminal: {columns: safeCols, rows: safeRows},
+        fs: this.#fs,
+        fsMounts: fsMounts,
+      };
+    }
+    if (dirs.length > 0) {
+      return {
+        args: args,
+        env: env,
+        dirs: dirs,
+        grant: true,
+        fs: this.#fs,
+        fsMounts: fsMounts,
+      };
+    }
+    return {
+      args: args,
+      env: env,
+      grant: true,
+      fs: this.#fs,
+      fsMounts: fsMounts,
+    };
+  }
+
+  async #pumpOutput(
+    stream: Stream<u8>,
+    capture: boolean,
+    captured: StringBuilder,
+    writeOut: (chunk: String) => void,
+  ): Future<void> {
+    let decoder = new Utf8StreamDecoder();
+    let buf = new FixedArray<u8>(4096, 0 as u8);
+    while (true) {
+      let n = await stream.read(buf);
+      if (n <= 0) {
+        break;
+      }
+      let text = decoder.decode(buf, n);
+      if (text.length > 0) {
+        if (capture) {
+          captured.append(text);
+        } else {
+          writeOut(text);
+        }
+      }
+    }
+    let tail = decoder.flush();
+    if (tail.length > 0) {
+      if (capture) {
+        captured.append(tail);
+      } else {
+        writeOut(tail);
+      }
+    }
+  }
+
+  async #pumpError(
+    stream: Stream<u8>,
+    writeErr: (chunk: String) => void,
+  ): Future<void> {
+    let decoder = new Utf8StreamDecoder();
+    let buf = new FixedArray<u8>(4096, 0 as u8);
+    while (true) {
+      let n = await stream.read(buf);
+      if (n <= 0) {
+        break;
+      }
+      let text = decoder.decode(buf, n);
+      if (text.length > 0) {
+        writeErr(text);
+      }
+    }
+    let tail = decoder.flush();
+    if (tail.length > 0) {
+      writeErr(tail);
+    }
+  }
+
+  async #pumpRawMode(stream: Stream<boolean>): Future<void> {
+    while (true) {
+      let ev = await stream.readOne();
+      if (ev is Some<boolean>) {
+        let raw = ev.value;
+        this.#activeRawMode = raw;
+        this.#onRawModeChange(raw);
+      } else {
+        break;
+      }
+    }
+  }
+
+  async #feedPipedStdin(
+    session: Unmanaged<Session>,
+    stdinText: String,
+  ): Future<void> {
+    if (stdinText.length > 0) {
+      await session.writeStdin(stdinText.toBytes());
+    }
+    session.closeStdin();
+  }
+}

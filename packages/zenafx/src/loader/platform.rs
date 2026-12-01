@@ -115,6 +115,13 @@ pub fn add_core_to_linker(linker: &mut Linker<CoreHostState>) -> Result<()> {
         },
     )?;
     render.func_wrap(
+        "set-scroll",
+        |caller: StoreContextMut<'_, CoreHostState>, (id, x, y): (u32, f32, f32)| {
+            caller.data().core.lock().unwrap().set_scroll(id, x, y);
+            Ok(())
+        },
+    )?;
+    render.func_wrap(
         "capture-pointer",
         |caller: StoreContextMut<'_, CoreHostState>, (id,): (Option<u32>,)| {
             caller.data().core.lock().unwrap().capture_pointer(id);
@@ -156,6 +163,7 @@ pub struct PlatformRuntime {
     f_unlisten: TypedFunc<(u32,), ()>,
     f_selection: TypedFunc<(u32, u32), (Option<TextSelection>,)>,
     f_select: TypedFunc<(u32, u32, TextSelection), (bool,)>,
+    f_set_scroll: TypedFunc<(u32, u32, f32, f32), (bool,)>,
     f_on_core_events: TypedFunc<(Vec<CoreEvent>,), (bool,)>,
     f_route_pointer: TypedFunc<(PointerKind, Option<u32>, f32, f32, u8, bool), (Vec<Delivery>,)>,
     f_route_key: TypedFunc<(Option<u32>,), (Vec<u32>,)>,
@@ -258,6 +266,7 @@ impl PlatformRuntime {
         let f_unlisten = export_func(&instance, &mut store, &iface, "unlisten")?;
         let f_selection = export_func(&instance, &mut store, &iface, "selection")?;
         let f_select = export_func(&instance, &mut store, &iface, "select")?;
+        let f_set_scroll = export_func(&instance, &mut store, &iface, "set-scroll")?;
         let f_on_core_events = export_func(&instance, &mut store, &iface, "on-core-events")?;
         let f_route_pointer = export_func(&instance, &mut store, &iface, "route-pointer")?;
         let f_route_key = export_func(&instance, &mut store, &iface, "route-key")?;
@@ -294,6 +303,7 @@ impl PlatformRuntime {
             f_unlisten,
             f_selection,
             f_select,
+            f_set_scroll,
             f_on_core_events,
             f_route_pointer,
             f_route_key,
@@ -404,6 +414,11 @@ impl PlatformRuntime {
 
     pub fn select(&mut self, id: u32, target: u32, to: TextSelection) -> Result<bool> {
         let (ok,) = self.f_select.call(&mut self.store, (id, target, to))?;
+        Ok(ok)
+    }
+
+    pub fn set_scroll(&mut self, id: u32, target: u32, x: f32, y: f32) -> Result<bool> {
+        let (ok,) = self.f_set_scroll.call(&mut self.store, (id, target, x, y))?;
         Ok(ok)
     }
 

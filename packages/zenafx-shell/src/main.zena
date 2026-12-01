@@ -1,0 +1,634 @@
+/**
+ * Interactive ZenaFX shell application (`packages/zenafx-shell`).
+ *
+ * Mounts an in-memory `VirtualFilesystem`, seeds a starter `/work` workspace
+ * plus any prebuilt `.wasm` CLIs provided on host preopens (`/host-bin`,
+ * `/host-cli/zena.wasm`, `/stdlib`), and connects `TerminalView` from
+ * `zenafx-ui` to `Shell` + `WasmCommandRunner`.
+ */
+
+import {
+  Align,
+  Axis,
+  Box,
+  Button,
+  Justify,
+  Overflow,
+  Style,
+  TemplateInstance,
+  TerminalView,
+  Text,
+  View,
+  full,
+  px,
+  rgb,
+  runApp,
+  ui,
+} from 'zenafx-ui';
+import {Future} from 'zena:async';
+import {getArguments} from 'zena:cli';
+import {StringBuilder} from 'zena:core';
+import {FileType, VirtualFilesystem, defaultFilesystem} from 'zena:fs';
+import {AbsolutePath} from 'zena:path';
+import {signal} from 'zena:signals';
+import {Shell} from './shell.zena';
+import {WasmCommandRunner} from './wasm_runner.zena';
+
+function makeEsc() {
+  let sb = new StringBuilder(1);
+  sb.appendByte(27);
+  return sb.toString();
+}
+
+let ESC = makeEsc();
+
+let pageStyle = Style {
+  width: full,
+  height: full,
+  background: rgb(0.055, 0.063, 0.090),
+  align: Align.Stretch,
+  padding: { all: 10.0 },
+  gap: 8.0
+};
+
+let statusBarStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  width: full,
+  shrink: 0.0,
+  gap: 12.0
+};
+
+let statusGroupStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 10.0,
+  shrink: 0.0
+};
+
+let badgeStyle = Style {
+  background: rgb(0.141, 0.220, 0.349),
+  cornerRadius: 4.0,
+  padding: { x: 8.0, y: 3.0 },
+  shrink: 0.0
+};
+
+let badgeTextStyle = Style {
+  fontFamily: 'monospace',
+  fontSize: 12.0,
+  fontWeight: 700,
+  color: rgb(0.588, 0.878, 1.000),
+  shrink: 0.0
+};
+
+let cwdTextStyle = Style {
+  fontFamily: 'monospace',
+  fontSize: 13.0,
+  color: rgb(0.75, 0.81, 0.92),
+  shrink: 0.0
+};
+
+let dimTextStyle = Style {
+  fontFamily: 'monospace',
+  fontSize: 12.0,
+  color: rgb(0.54, 0.60, 0.72),
+  shrink: 0.0
+};
+
+let terminalSlotStyle = Style {
+  width: full,
+  height: px(0.0),
+  grow: 1.0,
+  shrink: 1.0,
+  align: Align.Stretch,
+  overflow: Overflow.Hidden
+};
+
+let SAMPLE_README =
+  '# ZenaFX Shell Workspace\n'
+    + '\n'
+    + 'This directory lives inside an in-memory `VirtualFilesystem`.\n'
+    + 'Try these commands:\n'
+    + '  help\n'
+    + '  ls /bin\n'
+    + '  cat hello.zena\n'
+    + '  prompts\n'
+    + '  changes status\n'
+    + '  zena build hello.zena -o /bin/hello.wasm && hello ZenaFX\n';
+
+let SAMPLE_HELLO_ZENA =
+  "import {getArguments} from 'zena:cli';\n"
+    + '\n'
+    + 'export function main(): i32 {\n'
+    + '  let args = getArguments();\n'
+    + "  let who = if (args.length > 1) args[1] else 'ZenaFX Shell';\n"
+    + '  console.log(`Hello from ${who}!`);\n'
+    + '  return 0;\n'
+    + '}\n';
+
+let SAMPLE_NOTES =
+  'line 1: virtual filesystem\n'
+    + 'line 2: wasi 0.3 preopens\n'
+    + 'line 3: interactive wasm cli\n';
+
+let SAMPLE_PACKAGE_JSON = '{\n  "name": "demo",\n  "version": "0.1.0"\n}\n';
+
+let SAMPLE_CHANGES_CONFIG = '{\n  "units": {\n    "demo": {"dir": "."}\n  }\n}\n';
+
+let SAMPLE_CHANGE_FILE = '## demo\n\n### Added\n\n- Initial demo CLI in the ZenaFX shell workspace.\n';
+
+let BUILTIN_COMPLETIONS = [
+  'cat',
+  'cd',
+  'clear',
+  'cp',
+  'echo',
+  'env',
+  'exit',
+  'export',
+  'false',
+  'help',
+  'ls',
+  'mkdir',
+  'mv',
+  'pwd',
+  'rm',
+  'true',
+  'unset',
+  'which',
+];
+
+function lastSlashIndex(s: String) {
+  var i = s.length - 1;
+  while (i >= 0) {
+    if (s.getByteAt(i) == 47) {
+      return i;
+    }
+    i -= 1;
+  }
+  return -1;
+}
+
+function compareLex(a: String, b: String) {
+  let limit = if (a.length < b.length) a.length else b.length;
+  var i = 0;
+  while (i < limit) {
+    let ca = a.getByteAt(i);
+    let cb = b.getByteAt(i);
+    if (ca != cb) {
+      return ca - cb;
+    }
+    i += 1;
+  }
+  return a.length - b.length;
+}
+
+function sortCandidates(items: GrowableArray<String>) {
+  let out = new GrowableArray<String>(items.length);
+  for (let item in items) {
+    out.push(item);
+  }
+  var k = 1;
+  while (k < out.length) {
+    let key = out[k];
+    var j = k - 1;
+    while (j >= 0 && compareLex(out[j], key) > 0) {
+      out[j + 1] = out[j];
+      j -= 1;
+    }
+    out[j + 1] = key;
+    k += 1;
+  }
+  return out;
+}
+
+function commonPrefix(items: GrowableArray<String>) {
+  if (items.length == 0) {
+    return '';
+  }
+  var prefix = items[0];
+  var i = 1;
+  while (i < items.length && prefix.length > 0) {
+    let next = items[i];
+    let limit = if (prefix.length < next.length) prefix.length else next.length;
+    var k = 0;
+    while (k < limit && prefix.getByteAt(k) == next.getByteAt(k)) {
+      k += 1;
+    }
+    prefix = prefix.sliceBytes(0, k);
+    i += 1;
+  }
+  return prefix;
+}
+
+/** Seed starter workspace files in the in-memory `VirtualFilesystem`. */
+function seedStaticWorkspace(fs: VirtualFilesystem) {
+  fs.addDir(new AbsolutePath('/work'));
+  fs.addDir(new AbsolutePath('/bin'));
+  fs.addDir(new AbsolutePath('/tmp'));
+  fs.chdir(new AbsolutePath('/work'));
+
+  fs.addFile(new AbsolutePath('/work/README.md'), SAMPLE_README);
+  fs.addFile(new AbsolutePath('/work/hello.zena'), SAMPLE_HELLO_ZENA);
+  fs.addFile(new AbsolutePath('/work/notes.txt'), SAMPLE_NOTES);
+  fs.addFile(new AbsolutePath('/work/zena-package.json'), SAMPLE_PACKAGE_JSON);
+  fs.addFile(new AbsolutePath('/work/.changes/config.json'), SAMPLE_CHANGES_CONFIG);
+  fs.addFile(new AbsolutePath('/work/.changes/demo.md'), SAMPLE_CHANGE_FILE);
+}
+
+/**
+ * Load prebuilt `.wasm` CLIs from optional host preopens (`/host-bin`,
+ * `/host-cli/zena.wasm`) into `/bin/` in the VFS, and detect `/stdlib`.
+ */
+async function loadHostBinaries(
+  fs: VirtualFilesystem,
+  runner: WasmCommandRunner,
+  shell: Shell,
+): Future<GrowableArray<String>> {
+  let loaded = new GrowableArray<String>();
+
+  // 1. Scan `/host-bin/*.wasm` (prompts, changes, zenadoc, zebra, etc.).
+  try {
+    let hostBin = new AbsolutePath('/host-bin');
+    if (await defaultFilesystem.isDirectory(hostBin)) {
+      let entries = await defaultFilesystem.listDir(hostBin);
+      for (let entry in entries) {
+        if (entry.fileType == FileType.RegularFile && entry.name.endsWith('.wasm')) {
+          let hostPath = `/host-bin/${entry.name}`;
+          let vfsPath = `/bin/${entry.name}`;
+          try {
+            let bytes = await defaultFilesystem.readFileBytes(new AbsolutePath(hostPath));
+            fs.addFileBytes(new AbsolutePath(vfsPath), bytes);
+            runner.registerHostBinary(vfsPath, hostPath, bytes.length);
+            loaded.push(entry.name.sliceBytes(0, entry.name.length - 5));
+          } catch (e) {}
+        }
+      }
+    }
+  } catch (e) {}
+
+  // 2. Load `/host-cli/zena.wasm` as `/bin/zena.wasm` if mounted.
+  try {
+    let hostZena = new AbsolutePath('/host-cli/zena.wasm');
+    if (await defaultFilesystem.exists(hostZena)) {
+      let bytes = await defaultFilesystem.readFileBytes(hostZena);
+      fs.addFileBytes(new AbsolutePath('/bin/zena.wasm'), bytes);
+      runner.registerHostBinary('/bin/zena.wasm', '/host-cli/zena.wasm', bytes.length);
+      loaded.push('zena');
+    }
+  } catch (e) {}
+
+  // 3. Detect `/stdlib` so `zena` and `zenadoc` can resolve standard library modules.
+  try {
+    if (await defaultFilesystem.isDirectory(new AbsolutePath('/stdlib'))) {
+      runner.hasStdlib = true;
+      shell.env['ZENA_STDLIB_DIR'] = '/stdlib';
+    }
+  } catch (e) {}
+
+  return loaded;
+}
+
+class ShellApp extends View {
+  #terminal: TerminalView;
+  #fs: VirtualFilesystem;
+  var #shell: Shell;
+  var #runner: WasmCommandRunner;
+  var #exited: boolean = false;
+
+  @signal var #cwdLabel: String = '/work';
+  @signal var #statusLabel: String = 'booting';
+  @signal var #sizeLabel: String = '80x24';
+
+  new() : #terminal = new TerminalView({inputEnabled: false}),
+      #fs = new VirtualFilesystem({cwd: new AbsolutePath('/work')}),
+      #shell = new Shell(),
+      #runner = new WasmCommandRunner({fs: new VirtualFilesystem()}),
+      super() {
+    seedStaticWorkspace(this.#fs);
+
+    this.#runner = new WasmCommandRunner({
+      fs: this.#fs,
+      getTerminalSize: () => ({
+        columns: this.#terminal.columns,
+        rows: this.#terminal.rows,
+      }),
+      onRawModeChange: (raw) => {
+        this.#terminal.rawMode = raw;
+        if (raw) {
+          this.#statusLabel = 'raw';
+        } else if (this.#shell.isRunning) {
+          this.#statusLabel = 'running';
+        } else {
+          this.#statusLabel = 'ready';
+        }
+      },
+    });
+
+    this.#shell = new Shell({
+      fs: this.#fs,
+      runner: this.#runner,
+      writeOut: (chunk) => {
+        this.#terminal.write(chunk);
+      },
+      writeErr: (chunk) => {
+        this.#terminal.write(chunk);
+      },
+      onClear: () => {
+        this.#terminal.clear();
+      },
+      onExit: (code) => {
+        this.#exited = true;
+        this.#terminal.inputEnabled = false;
+        this.#statusLabel = `exited:${code}`;
+        this.#terminal.writeLine(`[session exited with code ${code}]`);
+      },
+    });
+
+    this.#terminal.onResize = (cols, rows) => {
+      this.#sizeLabel = `${cols}x${rows}`;
+      this.#runner.resize(cols, rows);
+    };
+
+    this.#terminal.onLine = (line) => {
+      if (this.#exited) {
+        return;
+      }
+      if (this.#shell.isRunning) {
+        this.#runner.sendCookedLine(line);
+      } else {
+        this.#runUserLine(line);
+      }
+    };
+
+    this.#terminal.onData = (data) => {
+      if (this.#runner.isActive) {
+        this.#runner.sendRawInput(data);
+      }
+    };
+
+    this.#terminal.onInterrupt = () => {
+      if (this.#runner.isActive) {
+        this.#runner.interrupt();
+      } else if (!this.#exited && !this.#shell.isRunning) {
+        this.#terminal.writeLine('^C');
+        this.#terminal.write(this.#shell.prompt());
+      }
+    };
+
+    this.#terminal.onEof = () => {
+      if (this.#runner.isActive) {
+        this.#runner.sendEof();
+      }
+    };
+
+    this.#terminal.onTab = (line, cursor) => {
+      if (!this.#shell.isRunning && !this.#exited) {
+        this.#completeTab(line, cursor);
+      }
+    };
+
+    this.#boot();
+  }
+
+  #boot(): void {
+    this.#bootAsync();
+  }
+
+  async #bootAsync(): Future<void> {
+    let loaded = await loadHostBinaries(this.#fs, this.#runner, this.#shell);
+
+    let sb = new StringBuilder(256);
+    sb.append(
+      `${ESC}[90m┌${ESC}[39m  ${ESC}[46m${ESC}[30m ZenaFX Shell ${ESC}[39m${ESC}[49m  ${ESC}[2mVirtualFilesystem + WASI 0.3${ESC}[22m\n`
+    );
+    if (loaded.length > 0) {
+      sb.append(`${ESC}[90m│${ESC}[39m  ${ESC}[36m/bin:${ESC}[39m `);
+      var i = 0;
+      while (i < loaded.length) {
+        if (i > 0) {
+          sb.append(', ');
+        }
+        sb.append(`${ESC}[32m${loaded[i]}${ESC}[39m`);
+        i += 1;
+      }
+      sb.appendByte(10);
+    }
+    sb.append(`${ESC}[90m└${ESC}[39m  Type ${ESC}[1mhelp${ESC}[22m or ${ESC}[1mls${ESC}[22m to get started.\n`);
+    this.#terminal.write(sb.toString());
+
+    // Optional startup command passed via `-c <cmd>` CLI arguments.
+    let startupCmd = this.#readStartupCommand();
+    if (startupCmd != null) {
+      this.#terminal.write(`${this.#shell.prompt()}${startupCmd}\n`);
+      this.#statusLabel = 'running';
+      await this.#shell.executeLine(startupCmd);
+      this.#cwdLabel = this.#fs.cwd.value;
+    }
+
+    if (!this.#exited) {
+      this.#statusLabel = 'ready';
+      this.#terminal.inputEnabled = true;
+      this.#terminal.write(this.#shell.prompt());
+    }
+  }
+
+  #readStartupCommand(): String? {
+    try {
+      let args = getArguments();
+      var i = 1;
+      while (i + 1 < args.length) {
+        if (args[i] == '-c') {
+          return args[i + 1];
+        }
+        i += 1;
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  #runUserLine(line: String): void {
+    this.#runUserLineAsync(line);
+  }
+
+  async #runUserLineAsync(line: String): Future<void> {
+    let trimmed = line.trim();
+    if (trimmed.length > 0) {
+      this.#terminal.pushHistory(trimmed);
+    }
+    this.#statusLabel = 'running';
+    try {
+      await this.#shell.executeLine(line);
+    } catch (e) {
+      this.#terminal.writeLine(`shell: ${e.message}`);
+    }
+    this.#cwdLabel = this.#fs.cwd.value;
+    if (!this.#exited) {
+      this.#terminal.rawMode = false;
+      this.#statusLabel = 'ready';
+      this.#terminal.write(this.#shell.prompt());
+    }
+  }
+
+  #completeTab(line: String, cursor: i32): void {
+    this.#completeTabAsync(line, cursor);
+  }
+
+  async #completeTabAsync(line: String, cursor: i32): Future<void> {
+    let clamped = if (cursor > line.length) line.length else cursor;
+    let before = line.sliceBytes(0, clamped);
+    let after = line.sliceBytes(clamped, line.length);
+
+    // Find start of current whitespace-delimited token.
+    var start = before.length;
+    while (start > 0 && before.getByteAt(start - 1) != 32 && before.getByteAt(start - 1) != 9) {
+      start -= 1;
+    }
+    let token = before.sliceBytes(start, before.length);
+    let isFirstWord = before.sliceBytes(0, start).trim().length == 0;
+    let slashIdx = lastSlashIndex(token);
+
+    let matches = new GrowableArray<String>();
+    let displayNames = new GrowableArray<String>();
+    if (slashIdx >= 0) {
+      let dirPrefix = token.sliceBytes(0, slashIdx + 1);
+      let namePrefix = token.sliceBytes(slashIdx + 1, token.length);
+      let showHidden = namePrefix.startsWith('.');
+      let targetDir = this.#shell.resolvePath(dirPrefix);
+      if (await this.#fs.isDirectory(targetDir)) {
+        let entries = await this.#fs.listDir(targetDir);
+        let names = new GrowableArray<String>();
+        for (let e in entries) {
+          if (!showHidden && e.name.startsWith('.')) {
+            continue;
+          }
+          if (e.name.startsWith(namePrefix)) {
+            let suffix = if (e.fileType == FileType.Directory) '/' else '';
+            names.push(`${e.name}${suffix}`);
+          }
+        }
+        let sorted = sortCandidates(names);
+        for (let name in sorted) {
+          matches.push(`${dirPrefix}${name}`);
+          displayNames.push(name);
+        }
+      }
+    } else if (isFirstWord) {
+      let names = new GrowableArray<String>();
+      for (let b in BUILTIN_COMPLETIONS) {
+        if (b.startsWith(token)) {
+          names.push(b);
+        }
+      }
+      let binDir = new AbsolutePath('/bin');
+      if (await this.#fs.isDirectory(binDir)) {
+        let entries = await this.#fs.listDir(binDir);
+        for (let e in entries) {
+          if (e.name.endsWith('.wasm')) {
+            let cmd = e.name.sliceBytes(0, e.name.length - 5);
+            if (cmd.startsWith(token)) {
+              names.push(cmd);
+            }
+          }
+        }
+      }
+      let sorted = sortCandidates(names);
+      for (let name in sorted) {
+        matches.push(name);
+        displayNames.push(name);
+      }
+    } else {
+      // Complete files/directories in the current working directory.
+      let showHidden = token.startsWith('.');
+      if (await this.#fs.isDirectory(this.#fs.cwd)) {
+        let entries = await this.#fs.listDir(this.#fs.cwd);
+        let names = new GrowableArray<String>();
+        for (let e in entries) {
+          if (!showHidden && e.name.startsWith('.')) {
+            continue;
+          }
+          if (e.name.startsWith(token)) {
+            let suffix = if (e.fileType == FileType.Directory) '/' else '';
+            names.push(`${e.name}${suffix}`);
+          }
+        }
+        let sorted = sortCandidates(names);
+        for (let name in sorted) {
+          matches.push(name);
+          displayNames.push(name);
+        }
+      }
+    }
+
+    if (matches.length == 0) {
+      return;
+    }
+    let replacement = if (matches.length == 1) {
+      let only = matches[0];
+      if (only.endsWith('/')) only else `${only} `
+    } else {
+      commonPrefix(matches)
+    };
+    if (replacement.length > token.length) {
+      let nextLine = `${before.sliceBytes(0, start)}${replacement}${after}`;
+      this.#terminal.setInputText(nextLine);
+    } else if (displayNames.length > 1) {
+      let sb = new StringBuilder(64);
+      var i = 0;
+      while (i < displayNames.length) {
+        if (i > 0) {
+          sb.append('  ');
+        }
+        sb.append(displayNames[i]);
+        i += 1;
+      }
+      this.#terminal.write(`${line}\n${sb.toString()}\n${this.#shell.prompt()}`);
+    }
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: pageStyle,
+
+      Box {
+        style: statusBarStyle,
+
+        Box {
+          style: statusGroupStyle,
+
+          Box {
+            style: badgeStyle,
+
+            Text('zfx-shell') { style: badgeTextStyle }
+          }
+          Text($(`${this.#cwdLabel}`)) { style: cwdTextStyle }
+          Text($(`[${this.#statusLabel}]`)) { style: dimTextStyle }
+        }
+        Box {
+          style: statusGroupStyle,
+
+          Text($(`${this.#sizeLabel}`)) { style: dimTextStyle }
+          Button(
+            'Clear',
+            () => {
+              this.#terminal.clear();
+              if (!this.#shell.isRunning && !this.#exited) {
+                this.#terminal.write(this.#shell.prompt());
+              }
+            }
+          )
+        }
+      }
+      Box {
+        style: terminalSlotStyle,
+
+        $(this.#terminal)
+      }
+    };
+  }
+}
+
+export function main(): void {
+  runApp(new ShellApp());
+}

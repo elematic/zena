@@ -1,0 +1,1076 @@
+/**
+ * Host-independent interactive shell engine operating over a Zena
+ * `VirtualFilesystem`.
+ *
+ * Implements builtins (`cd`, `pwd`, `ls`, `cat`, `mkdir`, `rm`, `mv`, `cp`,
+ * `echo`, `env`, `export`, `unset`, `clear`, `help`, `exit`, `which`, `true`,
+ * `false`), pipelines (`|`), I/O redirection (`<`, `>`, `>>`, `2>`, `2>>`),
+ * `PATH` resolution for `.wasm` executables, and tab completion.
+ */
+
+import {Future} from 'zena:async';
+import {HashMap} from 'zena:collections';
+import {StringBuilder} from 'zena:core';
+import {FileType, FsError, VirtualFilesystem} from 'zena:fs';
+import {AbsolutePath} from 'zena:path';
+import {
+  CommandSpec,
+  ListConnector,
+  RedirectKind,
+  parseCommandLine,
+} from './parser.zena';
+
+function makeEsc() {
+  let sb = new StringBuilder(1);
+  sb.appendByte(27);
+  return sb.toString();
+}
+
+let ESC = makeEsc();
+
+/** Arguments handed to an external executable runner (such as `zena:wasm`). */
+export type RunCommandRequest = {
+  programPath: AbsolutePath,
+  args: Array<String>,
+  cwd: AbsolutePath,
+  env: HashMap<String, String>,
+  stdin: String?,
+  captureStdout: boolean,
+  writeOut: (chunk: String) => void,
+  writeErr: (chunk: String) => void,
+};
+
+export final class RunCommandResult {
+  exitCode: i32;
+  stdout: String;
+
+  new(this.exitCode, this.stdout = '');
+}
+
+/** Pluggable backend for running non-builtin executables (e.g. `.wasm` CLIs). */
+export interface CommandRunner {
+  run(req: RunCommandRequest): Future<RunCommandResult>;
+}
+
+export type ShellOptions = {
+  fs?: VirtualFilesystem,
+  runner?: CommandRunner,
+  writeOut?: (chunk: String) => void,
+  writeErr?: (chunk: String) => void,
+  onClear?: () => void,
+  onExit?: (code: i32) => void,
+};
+
+function sortStrings(items: GrowableArray<String>) {
+  let arr = new FixedArray<String>(items.length, '');
+  var i = 0;
+  while (i < items.length) {
+    arr[i] = items[i];
+    i += 1;
+  }
+  // Simple insertion sort (lexicographical UTF-8 order).
+  var k = 1;
+  while (k < arr.length) {
+    let key = arr[k];
+    var j = k - 1;
+    while (j >= 0 && compareStrings(arr[j], key) > 0) {
+      arr[j + 1] = arr[j];
+      j -= 1;
+    }
+    arr[j + 1] = key;
+    k += 1;
+  }
+  return arr;
+}
+
+function compareStrings(a: String, b: String) {
+  let minLen = if (a.length < b.length) a.length else b.length;
+  var i = 0;
+  while (i < minLen) {
+    let ca = a.getByteAt(i);
+    let cb = b.getByteAt(i);
+    if (ca != cb) {
+      return ca - cb;
+    }
+    i += 1;
+  }
+  return a.length - b.length;
+}
+
+function normalizeAbsolute(raw: String) {
+  let parts = raw.split('/');
+  let stack = new GrowableArray<String>();
+  for (let p in parts) {
+    if (p.length == 0 || p == '.') {
+      continue;
+    }
+    if (p == '..') {
+      if (stack.length > 0) {
+        stack.pop();
+      }
+    } else {
+      stack.push(p);
+    }
+  }
+  if (stack.length == 0) {
+    return new AbsolutePath('/');
+  }
+  let sb = new StringBuilder(raw.length);
+  for (let seg in stack) {
+    sb.appendByte(47);
+    sb.append(seg);
+  }
+  return new AbsolutePath(sb.toString());
+}
+
+function basenameOf(path: AbsolutePath) {
+  let raw = path.value;
+  if (raw == '/') {
+    return '/';
+  }
+  var i = raw.length - 1;
+  while (i >= 0 && raw.getByteAt(i) != 47) {
+    i -= 1;
+  }
+  return raw.sliceBytes(i + 1, raw.length);
+}
+
+function joinAbs(dir: AbsolutePath, name: String) {
+  if (dir.value == '/') {
+    return normalizeAbsolute(`/${name}`);
+  }
+  return normalizeAbsolute(`${dir.value}/${name}`);
+}
+
+function formatError(cmd: String, err: Error) {
+  if (err is FsError) {
+    return `${cmd}: ${err.message}\n`;
+  }
+  return `${cmd}: ${err.message}\n`;
+}
+
+function parseExitCode(raw: String): i32 {
+  var sign = 1;
+  var i = 0;
+  if (raw.length > 0 && raw.getByteAt(0) == 45) {
+    sign = -1;
+    i = 1;
+  }
+  var val = 0;
+  while (i < raw.length) {
+    let b = raw.getByteAt(i);
+    if (b < 48 || b > 57) {
+      return 2;
+    }
+    val = val * 10 + (b - 48);
+    i += 1;
+  }
+  return sign * val;
+}
+
+let BUILTIN_NAMES = [
+  'cat',
+  'cd',
+  'clear',
+  'cp',
+  'echo',
+  'env',
+  'exit',
+  'export',
+  'false',
+  'help',
+  'ls',
+  'mkdir',
+  'mv',
+  'pwd',
+  'rm',
+  'true',
+  'unset',
+  'which',
+];
+
+function isBuiltinName(name: String) {
+  for (let b in BUILTIN_NAMES) {
+    if (b == name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Interactive shell state and execution engine over a `VirtualFilesystem`. */
+export class Shell {
+  fs: VirtualFilesystem;
+  env = new HashMap<String, String>();
+  var lastExitCode: i32 = 0;
+  var #running: boolean = false;
+  var #runner: CommandRunner | null;
+  #writeOut: (chunk: String) => void;
+  #writeErr: (chunk: String) => void;
+  #onClear: (() => void) | null;
+  #onExit: ((code: i32) => void) | null;
+
+  new(options: ShellOptions = {}) : fs = options.fs ?? new VirtualFilesystem({cwd: new AbsolutePath('/work')}),
+      #runner = options.runner ?? null,
+      #writeOut = options.writeOut ?? ((_: String) => {}),
+      #writeErr = options.writeErr ?? ((_: String) => {}),
+      #onClear = options.onClear ?? null,
+      #onExit = options.onExit ?? null {
+    this.env['HOME'] = '/work';
+    this.env['PWD'] = this.fs.cwd.value;
+    this.env['OLDPWD'] = this.fs.cwd.value;
+    this.env['PATH'] = '/bin';
+    this.env['TERM'] = 'xterm-256color';
+    this.env['COLORTERM'] = 'truecolor';
+  }
+
+  isRunning: boolean {
+    get {
+      return this.#running;
+    }
+  }
+
+  runner: CommandRunner | null {
+    get {
+      return this.#runner;
+    }
+    set(r) {
+      this.#runner = r;
+    }
+  }
+
+  /** Format the styled interactive prompt showing the current working directory. */
+  prompt(): String {
+    let cwd = this.fs.cwd.value;
+    let glyphColor = if (this.lastExitCode == 0) '32' else '31';
+    return `${ESC}[36m${cwd}${ESC}[39m${ESC}[${glyphColor}m$${ESC}[39m `;
+  }
+
+  /** Look up an environment variable (or `$?` for the last exit status). */
+  lookupEnv(name: String): String? {
+    if (name == '?') {
+      return `${this.lastExitCode}`;
+    }
+    if (let (true, val) = this.env.get(name)) {
+      return val;
+    }
+    return null;
+  }
+
+  /** Resolve a user path (supporting `~`, absolute, and relative) against `fs.cwd`. */
+  resolvePath(raw: String): AbsolutePath {
+    if (raw == '~') {
+      let home = this.lookupEnv('HOME') ?? '/work';
+      return normalizeAbsolute(home);
+    }
+    if (raw.startsWith('~/')) {
+      let home = this.lookupEnv('HOME') ?? '/work';
+      return normalizeAbsolute(`${home}${raw.sliceBytes(1, raw.length)}`);
+    }
+    if (raw.startsWith('/')) {
+      return normalizeAbsolute(raw);
+    }
+    if (this.fs.cwd.value == '/') {
+      return normalizeAbsolute(`/${raw}`);
+    }
+    return normalizeAbsolute(`${this.fs.cwd.value}/${raw}`);
+  }
+
+  /** Resolve a command name via explicit path or `$PATH` (checking `.wasm` suffix). */
+  async resolveExecutable(name: String): Future<AbsolutePath | null> {
+    if (name.length == 0) {
+      return null;
+    }
+    if (name.contains('/')) {
+      let direct = this.resolvePath(name);
+      if (await this.fs.isFile(direct)) {
+        return direct;
+      }
+      if (!name.endsWith('.wasm')) {
+        let withExt = this.resolvePath(`${name}.wasm`);
+        if (await this.fs.isFile(withExt)) {
+          return withExt;
+        }
+      }
+      return null;
+    }
+
+    let pathVar = this.lookupEnv('PATH') ?? '/bin';
+    let dirs = pathVar.split(':');
+    for (let dirRaw in dirs) {
+      if (dirRaw.length == 0) {
+        continue;
+      }
+      let dir = this.resolvePath(dirRaw);
+      let exact = joinAbs(dir, name);
+      if (await this.fs.isFile(exact)) {
+        return exact;
+      }
+      if (!name.endsWith('.wasm')) {
+        let wasmPath = joinAbs(dir, `${name}.wasm`);
+        if (await this.fs.isFile(wasmPath)) {
+          return wasmPath;
+        }
+      }
+    }
+    return null;
+  }
+
+  /** Parse and execute one command line, updating `lastExitCode`. */
+  async executeLine(line: String): Future<i32> {
+    let parsed = parseCommandLine(line);
+    if (parsed.error != null) {
+      let writeErr = this.#writeErr;
+      writeErr(`sh: ${parsed.error}\n`);
+      this.lastExitCode = 2;
+      return 2;
+    }
+    if (parsed.pipelines.length == 0) {
+      return this.lastExitCode;
+    }
+
+    this.#running = true;
+    try {
+      for (let pipeline in parsed.pipelines) {
+        if (pipeline.connector == ListConnector.And && this.lastExitCode != 0) {
+          continue;
+        }
+        if (pipeline.connector == ListConnector.Or && this.lastExitCode == 0) {
+          continue;
+        }
+        this.lastExitCode = await this.#runPipeline(pipeline.commands);
+      }
+    } finally {
+      this.#running = false;
+    }
+    return this.lastExitCode;
+  }
+
+  async #runPipeline(commands: Array<CommandSpec>): Future<i32> {
+    var pipeIn: String? = null;
+    var exitCode = 0;
+    var idx = 0;
+    while (idx < commands.length) {
+      let cmd = commands[idx];
+      let isLast = idx == commands.length - 1;
+
+      var stdinData = pipeIn;
+      var outFile: AbsolutePath | null = null;
+      var outAppend = false;
+      var errFile: AbsolutePath | null = null;
+      var errAppend = false;
+      var redirFailed = false;
+
+      let lookup = (name: String) => this.lookupEnv(name);
+      let expandedArgs = new GrowableArray<String>();
+      for (let w in cmd.args) {
+        expandedArgs.push(w.expand(lookup));
+      }
+
+      for (let r in cmd.redirects) {
+        let target = this.resolvePath(r.target.expand(lookup));
+        if (r.kind == RedirectKind.In) {
+          try {
+            stdinData = await this.fs.readFile(target);
+          } catch (e) {
+            let writeErr = this.#writeErr;
+            writeErr(formatError('sh', e));
+            exitCode = 1;
+            redirFailed = true;
+            break;
+          }
+        } else if (r.kind == RedirectKind.OutTruncate) {
+          outFile = target;
+          outAppend = false;
+        } else if (r.kind == RedirectKind.OutAppend) {
+          outFile = target;
+          outAppend = true;
+        } else if (r.kind == RedirectKind.ErrTruncate) {
+          errFile = target;
+          errAppend = false;
+        } else if (r.kind == RedirectKind.ErrAppend) {
+          errFile = target;
+          errAppend = true;
+        }
+      }
+
+      if (redirFailed) {
+        return exitCode;
+      }
+
+      let captureStdout = !isLast || outFile != null;
+      let errBuf = new StringBuilder(64);
+      let stageWriteErr = if (errFile != null) {
+        (chunk: String) => {
+          errBuf.append(chunk);
+        };
+      } else {
+        this.#writeErr;
+      };
+
+      let result = await this.#runCommand(
+        expandedArgs,
+        stdinData,
+        captureStdout,
+        stageWriteErr,
+      );
+      exitCode = result.exitCode;
+
+      if (errFile != null) {
+        try {
+          await this.#writeRedirectFile(errFile, errBuf.toString(), errAppend);
+        } catch (e) {
+          let writeErr = this.#writeErr;
+          writeErr(formatError('sh', e));
+          exitCode = 1;
+        }
+      }
+
+      if (outFile != null) {
+        try {
+          await this.#writeRedirectFile(outFile, result.stdout, outAppend);
+        } catch (e) {
+          let writeErr = this.#writeErr;
+          writeErr(formatError('sh', e));
+          exitCode = 1;
+        }
+        pipeIn = null;
+      } else if (!isLast) {
+        pipeIn = result.stdout;
+      } else {
+        pipeIn = null;
+      }
+
+      idx += 1;
+    }
+    return exitCode;
+  }
+
+  async #writeRedirectFile(path: AbsolutePath, content: String, append: boolean): Future<void> {
+    if (append && await this.fs.isFile(path)) {
+      let existing = await this.fs.readFile(path);
+      await this.fs.writeFile(path, `${existing}${content}`);
+    } else {
+      await this.fs.writeFile(path, content);
+    }
+  }
+
+  async #runCommand(
+    args: Array<String>,
+    stdinData: String?,
+    captureStdout: boolean,
+    writeErr: (chunk: String) => void,
+  ): Future<RunCommandResult> {
+    if (args.length == 0) {
+      return new RunCommandResult(0, '');
+    }
+    let name = args[0];
+
+    if (isBuiltinName(name)) {
+      let outBuf = new StringBuilder(64);
+      let writeOut = if (captureStdout) {
+        (chunk: String) => {
+          outBuf.append(chunk);
+        };
+      } else {
+        this.#writeOut;
+      };
+      let code = await this.#runBuiltin(args, stdinData, writeOut, writeErr);
+      return new RunCommandResult(code, outBuf.toString());
+    }
+
+    let resolved = await this.resolveExecutable(name);
+    if (resolved == null) {
+      writeErr(`sh: ${name}: command not found\n`);
+      return new RunCommandResult(127, '');
+    }
+
+    let runner = this.#runner;
+    if (runner == null) {
+      writeErr(`sh: ${name}: no Wasm runner configured\n`);
+      return new RunCommandResult(126, '');
+    }
+
+    return await runner.run(
+      {
+        programPath: resolved,
+        args: args,
+        cwd: this.fs.cwd,
+        env: this.env,
+        stdin: stdinData,
+        captureStdout: captureStdout,
+        writeOut: this.#writeOut,
+        writeErr: writeErr,
+      }
+    );
+  }
+
+  async #runBuiltin(
+    args: Array<String>,
+    stdinData: String?,
+    writeOut: (chunk: String) => void,
+    writeErr: (chunk: String) => void,
+  ): Future<i32> {
+    let cmd = args[0];
+    if (cmd == 'true') {
+      return 0;
+    }
+    if (cmd == 'false') {
+      return 1;
+    }
+    if (cmd == 'pwd') {
+      writeOut(`${this.fs.cwd.value}\n`);
+      return 0;
+    }
+    if (cmd == 'echo') {
+      return this.#builtinEcho(args, writeOut);
+    }
+    if (cmd == 'cd') {
+      return await this.#builtinCd(args, writeOut, writeErr);
+    }
+    if (cmd == 'ls') {
+      return await this.#builtinLs(args, writeOut, writeErr);
+    }
+    if (cmd == 'cat') {
+      return await this.#builtinCat(args, stdinData, writeOut, writeErr);
+    }
+    if (cmd == 'mkdir') {
+      return await this.#builtinMkdir(args, writeErr);
+    }
+    if (cmd == 'rm') {
+      return await this.#builtinRm(args, writeErr);
+    }
+    if (cmd == 'mv') {
+      return await this.#builtinMv(args, writeErr);
+    }
+    if (cmd == 'cp') {
+      return await this.#builtinCp(args, writeErr);
+    }
+    if (cmd == 'env') {
+      return this.#builtinEnv(writeOut);
+    }
+    if (cmd == 'export') {
+      return this.#builtinExport(args, writeOut);
+    }
+    if (cmd == 'unset') {
+      var i = 1;
+      while (i < args.length) {
+        this.env.delete(args[i]);
+        i += 1;
+      }
+      return 0;
+    }
+    if (cmd == 'clear') {
+      let cb = this.#onClear;
+      if (cb != null) {
+        cb();
+      } else {
+        writeOut(`${ESC}[2J${ESC}[H`);
+      }
+      return 0;
+    }
+    if (cmd == 'which') {
+      return await this.#builtinWhich(args, writeOut, writeErr);
+    }
+    if (cmd == 'help') {
+      return await this.#builtinHelp(writeOut);
+    }
+    if (cmd == 'exit') {
+      let code = if (args.length > 1) parseExitCode(args[1]) else this.lastExitCode;
+      let cb = this.#onExit;
+      if (cb != null) {
+        cb(code);
+      }
+      return code;
+    }
+    writeErr(`sh: ${cmd}: unknown builtin\n`);
+    return 1;
+  }
+
+  #builtinEcho(args: Array<String>, writeOut: (chunk: String) => void): i32 {
+    var start = 1;
+    var newline = true;
+    if (args.length > 1 && args[1] == '-n') {
+      newline = false;
+      start = 2;
+    }
+    let sb = new StringBuilder(32);
+    var i = start;
+    while (i < args.length) {
+      if (i > start) {
+        sb.appendByte(32);
+      }
+      sb.append(args[i]);
+      i += 1;
+    }
+    if (newline) {
+      sb.appendByte(10);
+    }
+    writeOut(sb.toString());
+    return 0;
+  }
+
+  async #builtinCd(
+    args: Array<String>,
+    writeOut: (chunk: String) => void,
+    writeErr: (chunk: String) => void,
+  ): Future<i32> {
+    var printNew = false;
+    let targetRaw = if (args.length <= 1) {
+      this.lookupEnv('HOME') ?? '/work';
+    } else if (args[1] == '-') {
+      printNew = true;
+      this.lookupEnv('OLDPWD') ?? this.fs.cwd.value;
+    } else {
+      args[1];
+    };
+    let target = this.resolvePath(targetRaw);
+    try {
+      let info = await this.fs.stat(target);
+      if (info.fileType != FileType.Directory) {
+        writeErr(`cd: not a directory: ${targetRaw}\n`);
+        return 1;
+      }
+      let prev = this.fs.cwd.value;
+      this.fs.chdir(target);
+      this.env['OLDPWD'] = prev;
+      this.env['PWD'] = target.value;
+      if (printNew) {
+        writeOut(`${target.value}\n`);
+      }
+      return 0;
+    } catch (e) {
+      writeErr(formatError('cd', e));
+      return 1;
+    }
+  }
+
+  async #builtinLs(
+    args: Array<String>,
+    writeOut: (chunk: String) => void,
+    writeErr: (chunk: String) => void,
+  ): Future<i32> {
+    var showAll = false;
+    var longFormat = false;
+    let targets = new GrowableArray<String>();
+    var i = 1;
+    while (i < args.length) {
+      let a = args[i];
+      if (a.startsWith('-') && a.length > 1) {
+        var j = 1;
+        while (j < a.length) {
+          let f = a.getByteAt(j);
+          if (f == 97) {
+            showAll = true;
+          } else if (f == 108) {
+            longFormat = true;
+          }
+          j += 1;
+        }
+      } else {
+        targets.push(a);
+      }
+      i += 1;
+    }
+    if (targets.length == 0) {
+      targets.push('.');
+    }
+
+    var status = 0;
+    var t = 0;
+    while (t < targets.length) {
+      let raw = targets[t];
+      let resolved = this.resolvePath(raw);
+      if (targets.length > 1) {
+        if (t > 0) {
+          writeOut('\n');
+        }
+        writeOut(`${raw}:\n`);
+      }
+      try {
+        let st = await this.fs.stat(resolved);
+        if (st.fileType != FileType.Directory) {
+          if (longFormat) {
+            writeOut(`- ${st.size} ${raw}\n`);
+          } else {
+            writeOut(`${raw}\n`);
+          }
+        } else {
+          let entries = await this.fs.listDir(resolved);
+          let names = new GrowableArray<String>();
+          let types = new HashMap<String, FileType>();
+          for (let e in entries) {
+            if (!showAll && e.name.startsWith('.')) {
+              continue;
+            }
+            names.push(e.name);
+            types[e.name] = e.fileType;
+          }
+          let sorted = sortStrings(names);
+          if (longFormat) {
+            let kinds = new GrowableArray<String>(sorted.length);
+            let sizes = new GrowableArray<String>(sorted.length);
+            let labels = new GrowableArray<String>(sorted.length);
+            var maxSizeWidth = 0;
+            for (let name in sorted) {
+              let ft = types[name];
+              let child = joinAbs(resolved, name);
+              let cst = await this.fs.stat(child);
+              let sizeStr = `${cst.size}`;
+              if (sizeStr.length > maxSizeWidth) {
+                maxSizeWidth = sizeStr.length;
+              }
+              kinds.push(if (ft == FileType.Directory) 'd' else '-');
+              sizes.push(sizeStr);
+              if (ft == FileType.Directory) {
+                labels.push(`${ESC}[34m${name}/${ESC}[39m`);
+              } else if (name.endsWith('.wasm')) {
+                labels.push(`${ESC}[32m${name}${ESC}[39m`);
+              } else {
+                labels.push(name);
+              }
+            }
+            var idx = 0;
+            while (idx < sorted.length) {
+              let sizeStr = sizes[idx];
+              let sb = new StringBuilder(maxSizeWidth + labels[idx].length + 4);
+              sb.append(kinds[idx]);
+              sb.appendByte(32);
+              var pad = maxSizeWidth - sizeStr.length;
+              while (pad > 0) {
+                sb.appendByte(32);
+                pad -= 1;
+              }
+              sb.append(sizeStr);
+              sb.appendByte(32);
+              sb.append(labels[idx]);
+              sb.appendByte(10);
+              writeOut(sb.toString());
+              idx += 1;
+            }
+          } else {
+            for (let name in sorted) {
+              let ft = types[name];
+              if (ft == FileType.Directory) {
+                writeOut(`${ESC}[34m${name}/${ESC}[39m\n`);
+              } else if (name.endsWith('.wasm')) {
+                writeOut(`${ESC}[32m${name}${ESC}[39m\n`);
+              } else {
+                writeOut(`${name}\n`);
+              }
+            }
+          }
+        }
+      } catch (e) {
+        writeErr(formatError('ls', e));
+        status = 1;
+      }
+      t += 1;
+    }
+    return status;
+  }
+
+  async #builtinCat(
+    args: Array<String>,
+    stdinData: String?,
+    writeOut: (chunk: String) => void,
+    writeErr: (chunk: String) => void,
+  ): Future<i32> {
+    if (args.length <= 1) {
+      if (stdinData != null) {
+        writeOut(stdinData);
+      }
+      return 0;
+    }
+    var status = 0;
+    var i = 1;
+    while (i < args.length) {
+      let arg = args[i];
+      if (arg == '-') {
+        if (stdinData != null) {
+          writeOut(stdinData);
+        }
+      } else {
+        let target = this.resolvePath(arg);
+        try {
+          let content = await this.fs.readFile(target);
+          writeOut(content);
+        } catch (e) {
+          writeErr(formatError('cat', e));
+          status = 1;
+        }
+      }
+      i += 1;
+    }
+    return status;
+  }
+
+  async #builtinMkdir(args: Array<String>, writeErr: (chunk: String) => void): Future<i32> {
+    var recursive = false;
+    let paths = new GrowableArray<String>();
+    var i = 1;
+    while (i < args.length) {
+      if (args[i] == '-p') {
+        recursive = true;
+      } else {
+        paths.push(args[i]);
+      }
+      i += 1;
+    }
+    if (paths.length == 0) {
+      writeErr('mkdir: missing operand\n');
+      return 1;
+    }
+    var status = 0;
+    for (let raw in paths) {
+      let target = this.resolvePath(raw);
+      try {
+        if (recursive) {
+          this.fs.addDir(target);
+        } else {
+          await this.fs.mkdir(target);
+        }
+      } catch (e) {
+        writeErr(formatError('mkdir', e));
+        status = 1;
+      }
+    }
+    return status;
+  }
+
+  async #removeRecursive(path: AbsolutePath): Future<void> {
+    let info = await this.fs.stat(path);
+    if (info.fileType == FileType.Directory) {
+      let entries = await this.fs.listDir(path);
+      for (let e in entries) {
+        await this.#removeRecursive(joinAbs(path, e.name));
+      }
+      await this.fs.rmdir(path);
+    } else {
+      await this.fs.unlink(path);
+    }
+  }
+
+  async #builtinRm(args: Array<String>, writeErr: (chunk: String) => void): Future<i32> {
+    var recursive = false;
+    var force = false;
+    let paths = new GrowableArray<String>();
+    var i = 1;
+    while (i < args.length) {
+      let a = args[i];
+      if (a.startsWith('-') && a.length > 1) {
+        var j = 1;
+        while (j < a.length) {
+          let f = a.getByteAt(j);
+          if (f == 114 || f == 82) {
+            recursive = true;
+          } else if (f == 102) {
+            force = true;
+          }
+          j += 1;
+        }
+      } else {
+        paths.push(a);
+      }
+      i += 1;
+    }
+    if (paths.length == 0) {
+      if (force) {
+        return 0;
+      }
+      writeErr('rm: missing operand\n');
+      return 1;
+    }
+    var status = 0;
+    for (let raw in paths) {
+      let target = this.resolvePath(raw);
+      try {
+        if (recursive) {
+          await this.#removeRecursive(target);
+        } else {
+          await this.fs.unlink(target);
+        }
+      } catch (e) {
+        if (!force) {
+          writeErr(formatError('rm', e));
+          status = 1;
+        }
+      }
+    }
+    return status;
+  }
+
+  async #builtinMv(args: Array<String>, writeErr: (chunk: String) => void): Future<i32> {
+    if (args.length < 3) {
+      writeErr('mv: expected source and destination\n');
+      return 1;
+    }
+    let src = this.resolvePath(args[1]);
+    var dst = this.resolvePath(args[2]);
+    try {
+      if (await this.fs.isDirectory(dst)) {
+        dst = joinAbs(dst, basenameOf(src));
+      }
+      await this.fs.rename(src, dst);
+      return 0;
+    } catch (e) {
+      writeErr(formatError('mv', e));
+      return 1;
+    }
+  }
+
+  async #copyRecursive(src: AbsolutePath, dst: AbsolutePath): Future<void> {
+    let info = await this.fs.stat(src);
+    if (info.fileType == FileType.Directory) {
+      this.fs.addDir(dst);
+      let entries = await this.fs.listDir(src);
+      for (let e in entries) {
+        await this.#copyRecursive(joinAbs(src, e.name), joinAbs(dst, e.name));
+      }
+    } else {
+      let bytes = await this.fs.readFileBytes(src);
+      await this.fs.writeFileBytes(dst, bytes);
+    }
+  }
+
+  async #builtinCp(args: Array<String>, writeErr: (chunk: String) => void): Future<i32> {
+    var recursive = false;
+    let paths = new GrowableArray<String>();
+    var i = 1;
+    while (i < args.length) {
+      if (args[i] == '-r' || args[i] == '-R') {
+        recursive = true;
+      } else {
+        paths.push(args[i]);
+      }
+      i += 1;
+    }
+    if (paths.length < 2) {
+      writeErr('cp: expected source and destination\n');
+      return 1;
+    }
+    let src = this.resolvePath(paths[0]);
+    var dst = this.resolvePath(paths[1]);
+    try {
+      let info = await this.fs.stat(src);
+      if (info.fileType == FileType.Directory && !recursive) {
+        writeErr(`cp: omitting directory '${paths[0]}' (use -r)\n`);
+        return 1;
+      }
+      if (await this.fs.isDirectory(dst)) {
+        dst = joinAbs(dst, basenameOf(src));
+      }
+      if (info.fileType == FileType.Directory) {
+        await this.#copyRecursive(src, dst);
+      } else {
+        let bytes = await this.fs.readFileBytes(src);
+        await this.fs.writeFileBytes(dst, bytes);
+      }
+      return 0;
+    } catch (e) {
+      writeErr(formatError('cp', e));
+      return 1;
+    }
+  }
+
+  #builtinEnv(writeOut: (chunk: String) => void): i32 {
+    let keys = new GrowableArray<String>();
+    for (let k in this.env.keys()) {
+      keys.push(k);
+    }
+    let sorted = sortStrings(keys);
+    for (let k in sorted) {
+      writeOut(`${k}=${this.env[k]}\n`);
+    }
+    return 0;
+  }
+
+  #builtinExport(args: Array<String>, writeOut: (chunk: String) => void): i32 {
+    if (args.length <= 1) {
+      return this.#builtinEnv(writeOut);
+    }
+    var i = 1;
+    while (i < args.length) {
+      let item = args[i];
+      var eq = -1;
+      var j = 0;
+      while (j < item.length) {
+        if (item.getByteAt(j) == 61) {
+          eq = j;
+          break;
+        }
+        j += 1;
+      }
+      if (eq > 0) {
+        let key = item.sliceBytes(0, eq);
+        let val = item.sliceBytes(eq + 1, item.length);
+        this.env[key] = val;
+      }
+      i += 1;
+    }
+    return 0;
+  }
+
+  async #builtinWhich(
+    args: Array<String>,
+    writeOut: (chunk: String) => void,
+    writeErr: (chunk: String) => void,
+  ): Future<i32> {
+    if (args.length <= 1) {
+      return 1;
+    }
+    var status = 0;
+    var i = 1;
+    while (i < args.length) {
+      let name = args[i];
+      if (isBuiltinName(name)) {
+        writeOut(`${name}: shell builtin\n`);
+      } else {
+        let found = await this.resolveExecutable(name);
+        if (found != null) {
+          writeOut(`${found.value}\n`);
+        } else {
+          writeErr(`which: ${name}: not found\n`);
+          status = 1;
+        }
+      }
+      i += 1;
+    }
+    return status;
+  }
+
+  async #builtinHelp(writeOut: (chunk: String) => void): Future<i32> {
+    writeOut(
+      `${ESC}[1mZenaFX Shell${ESC}[22m — VirtualFilesystem + WASI 0.3 / zena-component runner\n`
+        + `\n`
+        + `${ESC}[36mBuiltins:${ESC}[39m cd, pwd, ls, cat, mkdir, rm, mv, cp, echo, env, export, unset, clear, which, help, exit\n`
+        + `${ESC}[36mSyntax:${ESC}[39m   pipelines (|), redirects (<, >, >>, 2>), lists (;, &&, ||), quotes ('...' "..."), $VAR / $?\n`
+    );
+    let binDir = new AbsolutePath('/bin');
+    if (await this.fs.isDirectory(binDir)) {
+      let entries = await this.fs.listDir(binDir);
+      let cmds = new GrowableArray<String>();
+      for (let e in entries) {
+        if (e.name.endsWith('.wasm')) {
+          cmds.push(e.name.sliceBytes(0, e.name.length - 5));
+        }
+      }
+      if (cmds.length > 0) {
+        let sorted = sortStrings(cmds);
+        let sb = new StringBuilder(64);
+        sb.append(`${ESC}[36mCommands in /bin:${ESC}[39m `);
+        var i = 0;
+        while (i < sorted.length) {
+          if (i > 0) {
+            sb.append(', ');
+          }
+          sb.append(`${ESC}[32m${sorted[i]}${ESC}[39m`);
+          i += 1;
+        }
+        sb.appendByte(10);
+        writeOut(sb.toString());
+      }
+    }
+    return 0;
+  }
+}

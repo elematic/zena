@@ -28,9 +28,10 @@
         "../runtime-wasmtime/src/**/*.rs",
         "../../Cargo.toml",
         "../../Cargo.lock",
-        "out/*.wasm"
+        "out/*.wasm",
+        "out/shell-bin/*.wasm"
       ],
-      "dependencies": ["build", "build:examples", "test:editing"]
+      "dependencies": ["build", "build:examples", "test:editing", "test:shell"]
     },
     "test:gui": {
       "command": "cargo test --release -p zenafx -- --ignored",
@@ -54,6 +55,17 @@
       "command": "../../target/release/zfx",
       "dependencies": ["build"]
     },
+    "shell": {
+      "#": "Launch the interactive ZenaFX shell backed by a VirtualFilesystem and prebuilt Wasm CLIs.",
+      "command": "../../target/release/zfx --app out/shell.wasm --allow-wasm --dir out/shell-bin::/host-bin --dir ../cli/out::/host-cli --dir ../stdlib/zena::/stdlib",
+      "dependencies": [
+        "build",
+        "build:platform",
+        "build:chrome",
+        "build:shell",
+        "build:shell-bins"
+      ]
+    },
     "build:examples": {
       "#": "Every example component plus the Zena platform and browser chrome components. Each also has a script of its own, so that editing one does not rebuild the others.",
       "dependencies": [
@@ -72,6 +84,8 @@
         "build:directives",
         "build:styles",
         "build:terminal",
+        "build:shell",
+        "build:shell-bins",
         "build:wasm-child",
         "build:wasm-runner"
       ]
@@ -306,6 +320,73 @@
       "output": ["out/wasm-runner.wasm"],
       "dependencies": ["../stdlib:lib", "../cli:build"]
     },
+    "build:shell": {
+      "#": "Interactive ZenaFX shell application (`packages/zenafx-shell`) over VirtualFilesystem and zena:wasm.",
+      "command": "mkdir -p out && cd ../.. && ./target/release/zena build packages/zenafx-shell/src/main.zena -o packages/zenafx/out/shell.wasm --target component --wit packages/zenafx-shell/shell.wit --world shell",
+      "files": [
+        "../zenafx-shell/src/**/*.zena",
+        "../zenafx-shell/shell.wit",
+        "../zenafx-shell/zena-package.json",
+        "../zenafx-ui/src/**/*.zena",
+        "../zenafx-ui/zena-package.json",
+        "wit/*.wit",
+        "../../zena-package.json"
+      ],
+      "output": ["out/shell.wasm"],
+      "dependencies": ["../stdlib:lib", "../cli:build"]
+    },
+    "build:shell-bins": {
+      "#": "Prebuilt first-party Zena Wasm CLIs seeded into /bin inside the ZenaFX shell.",
+      "dependencies": [
+        "build:shell-bin:prompts",
+        "build:shell-bin:changes",
+        "build:shell-bin:zenadoc",
+        "build:shell-bin:zebra"
+      ]
+    },
+    "build:shell-bin:prompts": {
+      "command": "mkdir -p out/shell-bin && cd ../.. && ./target/release/zena build packages/terminal/examples/prompts.zena -o packages/zenafx/out/shell-bin/prompts.wasm --target zena-component",
+      "files": [
+        "../terminal/examples/prompts.zena",
+        "../terminal/src/**/*.zena",
+        "../terminal/zena-package.json",
+        "../../zena-package.json"
+      ],
+      "output": ["out/shell-bin/prompts.wasm"],
+      "dependencies": ["../stdlib:lib", "../cli:build"]
+    },
+    "build:shell-bin:changes": {
+      "command": "mkdir -p out/shell-bin && cd ../.. && ./target/release/zena build packages/changes/bin/changes.zena -o packages/zenafx/out/shell-bin/changes.wasm --target zena-component",
+      "files": [
+        "../changes/bin/**/*.zena",
+        "../changes/src/**/*.zena",
+        "../changes/zena-package.json",
+        "../../zena-package.json"
+      ],
+      "output": ["out/shell-bin/changes.wasm"],
+      "dependencies": ["../stdlib:lib", "../cli:build"]
+    },
+    "build:shell-bin:zenadoc": {
+      "command": "mkdir -p out/shell-bin && cd ../.. && ./target/release/zena build packages/zenadoc/dev/main.zena -o packages/zenafx/out/shell-bin/zenadoc.wasm --target zena-component",
+      "files": [
+        "../zenadoc/dev/**/*.zena",
+        "../zenadoc/src/**/*.zena",
+        "../zenadoc/zena-package.json",
+        "../../zena-package.json"
+      ],
+      "output": ["out/shell-bin/zenadoc.wasm"],
+      "dependencies": ["../stdlib:lib", "../cli:build"]
+    },
+    "build:shell-bin:zebra": {
+      "command": "mkdir -p out/shell-bin && cd ../.. && ./target/release/zena build packages/zebra/src/main.zena -o packages/zenafx/out/shell-bin/zebra.wasm --target zena-component",
+      "files": [
+        "../zebra/src/**/*.zena",
+        "../zebra/zena-package.json",
+        "../../zena-package.json"
+      ],
+      "output": ["out/shell-bin/zebra.wasm"],
+      "dependencies": ["../stdlib:lib", "../cli:build"]
+    },
     "test:editing": {
       "#": "Host-independent zenafx-ui models (`editing.zena`, `terminal_buffer.zena`).",
       "type": "zena:test",
@@ -314,6 +395,17 @@
         "../zenafx-ui/src/editing.zena",
         "../zenafx-ui/src/terminal_buffer.zena",
         "../zenafx-ui/test/*_test.zena"
+      ],
+      "dependencies": ["../cli:build"]
+    },
+    "test:shell": {
+      "#": "Host-independent zenafx-shell parser and engine unit tests.",
+      "type": "zena:test",
+      "tests": "../zenafx-shell/test/*_test.zena",
+      "files": [
+        "../zenafx-shell/src/parser.zena",
+        "../zenafx-shell/src/shell.zena",
+        "../zenafx-shell/test/*_test.zena"
       ],
       "dependencies": ["../cli:build"]
     }

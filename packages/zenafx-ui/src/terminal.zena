@@ -229,6 +229,16 @@ final class TerminalSpanView extends View {
     let leadSpaces = countLeadingSpaces(span.text);
     let allSpaces = leadSpaces == span.text.length;
     let trailSpaces = if (allSpaces) 0 else countTrailingSpaces(span.text);
+    let leadText = if (!allSpaces && leadSpaces > 0) {
+      span.text.sliceBytes(0, leadSpaces);
+    } else {
+      '';
+    };
+    let trailText = if (!allSpaces && trailSpaces > 0) {
+      span.text.sliceBytes(span.text.length - trailSpaces, span.text.length);
+    } else {
+      '';
+    };
     let coreText = if (allSpaces) {
       span.text;
     } else if (leadSpaces > 0 || trailSpaces > 0) {
@@ -291,11 +301,15 @@ final class TerminalSpanView extends View {
       };
       if (!allSpaces && (leadSpaces > 0 || trailSpaces > 0)) {
         let leadStyle = Style {
+          axis: Axis.Row,
+          align: Align.Center,
           width: px(leadWidth),
           height: px(this.#rowHeight),
           shrink: 0.0
         };
         let trailStyle = Style {
+          axis: Axis.Row,
+          align: Align.Center,
           width: px(trailWidth),
           height: px(this.#rowHeight),
           shrink: 0.0
@@ -309,9 +323,17 @@ final class TerminalSpanView extends View {
             Box {
               style: padRow,
 
-              Box { style: leadStyle }
+              Box {
+                style: leadStyle,
+
+                Text(leadText) { style: textStyle }
+              }
               Text(coreText) { style: textStyle }
-              Box { style: trailStyle }
+              Box {
+                style: trailStyle,
+
+                Text(trailText) { style: textStyle }
+              }
             }
             Box { style: barStyle }
           }
@@ -354,11 +376,15 @@ final class TerminalSpanView extends View {
       };
       if (leadSpaces > 0 || trailSpaces > 0) {
         let leadStyle = Style {
+          axis: Axis.Row,
+          align: Align.Center,
           width: px(leadWidth),
           height: px(this.#rowHeight),
           shrink: 0.0
         };
         let trailStyle = Style {
+          axis: Axis.Row,
+          align: Align.Center,
           width: px(trailWidth),
           height: px(this.#rowHeight),
           shrink: 0.0
@@ -366,9 +392,17 @@ final class TerminalSpanView extends View {
         return @ui Box {
           style: bgBoxStyle,
 
-          Box { style: leadStyle }
+          Box {
+            style: leadStyle,
+
+            Text(leadText) { style: textStyle }
+          }
           Text(coreText) { style: textStyle }
-          Box { style: trailStyle }
+          Box {
+            style: trailStyle,
+
+            Text(trailText) { style: textStyle }
+          }
         };
       }
       return @ui Box {
@@ -401,11 +435,15 @@ final class TerminalSpanView extends View {
         shrink: 0.0
       };
       let leadStyle = Style {
+        axis: Axis.Row,
+        align: Align.Center,
         width: px(leadWidth),
         height: px(this.#rowHeight),
         shrink: 0.0
       };
       let trailStyle = Style {
+        axis: Axis.Row,
+        align: Align.Center,
         width: px(trailWidth),
         height: px(this.#rowHeight),
         shrink: 0.0
@@ -413,9 +451,17 @@ final class TerminalSpanView extends View {
       return @ui Box {
         style: rowWrapStyle,
 
-        Box { style: leadStyle }
+        Box {
+          style: leadStyle,
+
+          Text(leadText) { style: textStyle }
+        }
         Text(coreText) { style: textStyle }
-        Box { style: trailStyle }
+        Box {
+          style: trailStyle,
+
+          Text(trailText) { style: textStyle }
+        }
       };
     }
 
@@ -574,6 +620,9 @@ export class TerminalView extends View {
 
   var #viewportWidth: f32 = 0.0;
   var #viewportHeight: f32 = 0.0;
+  var #template: TemplateInstance | null = null;
+  var #pinnedToBottom: boolean = true;
+  var #lastScrollY: f32 = 0.0;
   var #rawMode: boolean;
   var #inputEnabled: boolean;
   var #echoInput: boolean;
@@ -722,12 +771,27 @@ export class TerminalView extends View {
   write(chunk: String): void {
     this.#buffer.write(chunk);
     this.#syncRows();
+    if (this.#pinnedToBottom) {
+      this.scrollToBottom();
+    }
   }
 
   /** Write `text` followed by a newline to the terminal screen. */
   writeLine(text: String): void {
     this.#buffer.write(`${text}\n`);
     this.#syncRows();
+    if (this.#pinnedToBottom) {
+      this.scrollToBottom();
+    }
+  }
+
+  /** Scroll the terminal viewport to the bottom of the scrollback buffer. */
+  scrollToBottom(): void {
+    this.#pinnedToBottom = true;
+    let inst = this.#template;
+    if (inst != null) {
+      inst.setScroll(1 as u32, 0.0, 1000000000.0);
+    }
   }
 
   /** Clear screen and scrollback history. */
@@ -811,12 +875,26 @@ export class TerminalView extends View {
     };
 
     // BFS position 1 is the scrollable viewport Box.
+    this.#template = result;
     result.watchSize(
       1 as u32,
       (w, h) => {
         this.#viewportWidth = w;
         this.#viewportHeight = h;
         this.#recomputeSize();
+      }
+    );
+    result.watchScroll(
+      1 as u32,
+      (scrollY, reachY) => {
+        if (reachY <= 1.0 || (reachY - scrollY) <= 8.0) {
+          this.#pinnedToBottom = true;
+        } else if (scrollY < this.#lastScrollY) {
+          this.#pinnedToBottom = false;
+        } else if (this.#pinnedToBottom && (reachY - scrollY) > 1.0) {
+          this.scrollToBottom();
+        }
+        this.#lastScrollY = scrollY;
       }
     );
 
@@ -855,6 +933,9 @@ export class TerminalView extends View {
         cb(clampedCols, clampedRows);
       }
     }
+    if (this.#pinnedToBottom) {
+      this.scrollToBottom();
+    }
   }
 
   #handleKey(event: KeyEvent): KeyAnswer {
@@ -868,6 +949,7 @@ export class TerminalView extends View {
       if (encoded == null) {
         return KeyAnswer.Pass;
       }
+      this.scrollToBottom();
       let cb = this.#onData;
       if (cb != null) {
         cb(encoded);
@@ -895,6 +977,7 @@ export class TerminalView extends View {
     }
     if (action.kind == LineEditorKind.Updated) {
       this.#syncRows();
+      this.scrollToBottom();
       return KeyAnswer.Used;
     }
     if (action.kind == LineEditorKind.Submit) {
@@ -902,6 +985,7 @@ export class TerminalView extends View {
         this.#buffer.write(`${action.line}\n`);
       }
       this.#syncRows();
+      this.scrollToBottom();
       let cb = this.#onLine;
       if (cb != null) {
         cb(action.line);

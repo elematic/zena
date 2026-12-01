@@ -115,6 +115,9 @@ export class PlatformModule {
       select: (rid, anchor, focus) => {
         engine.coreSelect(rid, anchor, focus);
       },
+      'set-scroll': (rid, x, y) => {
+        engine.coreSetScroll(rid, x, y);
+      },
       bounds: (rid, retptr) => {
         const rect = engine.coreBounds(rid);
         const view = new DataView(memory.buffer);
@@ -347,6 +350,17 @@ export class PlatformRuntime {
         target >>> 0,
         anchor >>> 0,
         focus >>> 0,
+      ) !== 0
+    );
+  }
+
+  setScroll(node, target, x, y) {
+    return (
+      this.#exports.setScroll_export_sync$componentLift(
+        node >>> 0,
+        target >>> 0,
+        x,
+        y,
       ) !== 0
     );
   }
