@@ -117,11 +117,10 @@ caller, so the ambient scope at frame creation is the caller's, and
 the frame stores it in one field. After creation, nothing consults the
 ambient — delivery is a frame-field test. Code that starts before any
 scope exists belongs to the root scope, which cannot be cancelled.
-The ambient should be a context record with the scope as its first
-field rather than a lone variable: the signals library needs a
-dependency-tracking cell propagated across suspensions the same way
-(see "Integration with planned systems"), and one record at the same
-two sites serves every such consumer.
+The signals library needs the consumer that is recording reads to
+follow an async call across suspensions the same way. The scope carries
+it, in a field a child scope copies from its parent (see "Signals and
+async computeds" below).
 
 A group with no parent scope, wherever it is created, comes from
 `TaskGroup.detached()`: cancelling any other scope never reaches its
@@ -494,12 +493,14 @@ problem this design already solves for the cancel scope: an ambient
 value that must follow a logical task across suspensions. The solution
 transfers wholesale, and soundly, for the same reasons: Zena owns its
 executor, execution runs to completion between suspensions, and a
-frame captures its context at creation. The consequence for this
-design is small and worth taking now: the two save/restore sites
-should carry a **context record** rather than a lone scope variable,
-so the cancel scope is the first field of a structure the signals
-library later adds a tracking cell to — frame-propagated ambients as
-one mechanism, not one mechanism per consumer.
+frame captures its scope at creation. The scope has a field, `reads`,
+that holds a `ReadObserver` or null. A child scope copies it from its
+parent, and `TaskGroup.observing(reads)` creates a group whose scope
+has a given one. The signals library reads `currentScope().reads` to
+find the computed that a read made after an `await` belongs to
+([signals.md](signals.md), "Reads after an await"). A separate context
+record holding the scope and the observer was considered; it is under
+"Alternatives considered" there.
 
 An `AsyncComputed` in the
 [signal-utils](https://github.com/proposal-signals/signal-utils#asynccomputed)
