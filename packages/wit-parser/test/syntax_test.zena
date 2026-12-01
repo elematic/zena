@@ -459,4 +459,28 @@ export let tests = suite('WIT syntax', () => {
       `${PROBE} interface i {\n  record r {\n    /// a field\n    a: u64,\n  }\n}`,
     );
   });
+
+  test('resolves an outer use of a nested package interface with a local sibling use', () => {
+    let ast = parse(`
+      package outer:app@0.1.0;
+
+      interface consumer {
+        use nested:core/reader@0.1.0.{reader};
+        make: func() -> own<reader>;
+      }
+
+      package nested:core@0.1.0 {
+        interface types {
+          type id = string;
+        }
+        interface reader {
+          use types.{id};
+          resource reader {
+            get: func(k: id) -> string;
+          }
+        }
+      }
+    `);
+    isNotNull(interfaceNamed(ast, 'consumer'));
+  });
 });
