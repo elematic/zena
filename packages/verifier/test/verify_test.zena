@@ -258,6 +258,26 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'quotient').verdict == Verdict.Proved);
   });
 
+  test('a checked clause is a fault only when it is shown to fail', async () => {
+    let verifier = await verified('ensures.zena');
+    // A real run breaks the clause: the program would stop at its check.
+    let broken = resultFor(verifier, 'next');
+    isTrue(broken.canFail);
+    isTrue(broken.isFault);
+    // Not proved for want of knowing what a call returns. The clause is
+    // unmarked, so the program checks it, and nothing is wrong.
+    let unknown = resultFor(verifier, 'twiceIsEven');
+    isFalse(unknown.canFail);
+    isFalse(unknown.isObligation);
+    isFalse(unknown.isFault);
+    isFalse(resultFor(verifier, 'clamp').isFault);
+    // An invariant a turn may break is not shown to fail: the turn may
+    // start where the loop never is.
+    let turn = resultFor(await verified('loops.zena'), 'countByTwos', 'invariant');
+    isFalse(turn.isFault);
+    isTrue(resultFor(await verified('loops.zena'), 'startsTooHigh', 'invariant').isFault);
+  });
+
   test('a result knows where its clause is written', async () => {
     let result = resultFor(await verified('ensures.zena'), 'next');
     equal(result.path, 'packages/verifier/test-files/ensures.zena');

@@ -17,7 +17,7 @@
  * ```
  */
 
-import {ContractClause} from 'compiler/ast';
+import {ContractClause, ContractMode} from 'compiler/ast';
 import {IrBody, LoweredBodySink} from 'compiler/codegen/ir/ir';
 import {WasmFunction} from 'compiler/codegen/wasm-module';
 import {columnAt, lineAt} from 'compiler/line-index';
@@ -74,6 +74,35 @@ export final class ClauseResult {
     this.stage = Stage.AtCheck,
     turnStart: GrowableArray<ExampleValue>? = null,
   ) : turnStart = turnStart ?? new GrowableArray<ExampleValue>();
+
+  /**
+   * Whether the clause was shown to fail: the example is a run of the
+   * function, with arguments its `requires` clauses allow, that breaks
+   * it. For a clause the program checks, that run stops at the check.
+   */
+  canFail: boolean {
+    get {
+      return this.verdict == Verdict.NotProved && this.isExact;
+    }
+  }
+
+  /**
+   * Whether the clause has to be proved: a `static` one, which no build
+   * checks when the program runs. An unmarked or `debug` clause that is
+   * not proved is still checked, so only `canFail` is a fault in one.
+   */
+  isObligation: boolean {
+    get {
+      return this.clause.mode == ContractMode.Static;
+    }
+  }
+
+  /** Whether the result is a fault in the program: a clause that can fail, or an obligation not proved. */
+  isFault: boolean {
+    get {
+      return this.canFail || (this.isObligation && this.verdict != Verdict.Proved);
+    }
+  }
 
   /** The file the clause is written in, as the compiler read it, or '' when it is not known. */
   path: String {

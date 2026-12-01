@@ -32,6 +32,18 @@ let PROVED = `export function next(n: i32): i32
 }
 `;
 
+/** A clause that is true, and that depends on what a call returns. */
+let UNKNOWN = `function twice(n: i32) {
+  return n + n;
+}
+
+export function twiceIsEven(n: i32): i32
+  ensures ((result & 1) == 0)
+{
+  return twice(n);
+}
+`;
+
 async function workspace(scratch: Scratch): Future<void> {
   await write(scratch.at('ws/zena-package.json'), '{"name": "verify", "version": "0.1.0"}\n');
 }
@@ -55,7 +67,7 @@ export let tests = suite('zena verify', () => {
       );
       // A proved clause is counted and not listed.
       isFalse(result.stdout.contains('clamp'), described(result));
-      isTrue(result.stdout.contains('2 clauses in 1 file: 1 proved, 1 not proved'), described(result));
+      isTrue(result.stdout.contains('2 clauses in 1 file: 1 proved, 1 fault'), described(result));
 
       let verbose = await zena.run(['verify', '--verbose', 'src/numbers.zena']);
       isTrue(
@@ -79,7 +91,38 @@ export let tests = suite('zena verify', () => {
 
       let result = await zena.run(['verify', 'src']);
       equal(result.exitCode, 0, described(result));
-      isTrue(result.stdout.contains('1 clause in 2 files: 1 proved, 0 not proved'), described(result));
+      isTrue(result.stdout.contains('1 clause in 2 files: 1 proved, 0 faults'), described(result));
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('a checked clause it can neither prove nor break is no fault', async (ctx) => {
+    let scratch = await Scratch.create('verify');
+    try {
+      await workspace(scratch);
+      await write(scratch.at('ws/src/twice.zena'), UNKNOWN);
+      let zena = zenaIn(scratch, 'ws');
+
+      // The clause is true, and the verifier does not know what the call
+      // returns. The program checks the clause when it runs, so nothing
+      // is wrong, and the clause is only counted.
+      let result = await zena.run(['verify', 'src/twice.zena']);
+      equal(result.exitCode, 0, described(result));
+      isFalse(result.stdout.contains('twiceIsEven'), described(result));
+      isTrue(
+        result.stdout.contains(
+          '1 clause in 1 file: 0 proved, 0 faults, 1 checked when the program runs and not proved',
+        ),
+        described(result),
+      );
+
+      let verbose = await zena.run(['verify', '--verbose', 'src/twice.zena']);
+      equal(verbose.exitCode, 0, described(verbose));
+      isTrue(
+        verbose.stdout.contains("twiceIsEven: 'ensures ((result & 1) == 0)' is not proved."),
+        described(verbose),
+      );
     } finally {
       await scratch.remove();
     }
