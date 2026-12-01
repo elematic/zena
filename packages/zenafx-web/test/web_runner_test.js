@@ -1091,3 +1091,36 @@ suite(
     });
   },
 );
+
+suite('zenafx-web: directives.wasm component', () => {
+  test('loads and renders without waking the guest on resize', async () => {
+    const {engine, runner} = await loadComponent('directives');
+    try {
+      runner.frame(800, 600);
+      const info = engine.inspectFrame();
+      assert.ok(
+        info.commands.filter((c) => c.type === 'glyphs').length > 0,
+        'expected text runs in directives demo',
+      );
+      assert.equal(runner.guestEntries, 1);
+    } finally {
+      runner.dispose();
+      engine.dispose();
+    }
+  });
+});
+
+suite('zenafx-web: browser bundle compatibility', () => {
+  test('src/ modules contain no node: builtin imports', () => {
+    const srcDir = path.join(pkgRoot, 'src');
+    for (const name of fs.readdirSync(srcDir)) {
+      if (!name.endsWith('.js')) continue;
+      const content = fs.readFileSync(path.join(srcDir, name), 'utf8');
+      assert.doesNotMatch(
+        content,
+        /['"]node:/,
+        `packages/zenafx-web/src/${name} must stay browser-compatible (no node: imports)`,
+      );
+    }
+  });
+});

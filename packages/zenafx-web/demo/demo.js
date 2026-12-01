@@ -57,6 +57,9 @@ const DEMO_URLS = {
   disclosure: '/packages/zenafx/out/disclosure.wasm',
   input: '/packages/zenafx/out/input.wasm',
   selection: '/packages/zenafx/out/selection.wasm',
+  richtext: '/packages/zenafx/out/richtext.wasm',
+  directives: '/packages/zenafx/out/directives.wasm',
+  styles: '/packages/zenafx/out/styles.wasm',
 };
 
 let engineModule = null;

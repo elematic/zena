@@ -46,32 +46,6 @@ const createMemoryClipboard = () => {
   };
 };
 
-/** @type {Promise<PlatformModule> | null} */
-let defaultNodePlatformPromise = null;
-
-const loadDefaultPlatformModule = async () => {
-  if (
-    typeof process === 'undefined' ||
-    !process.versions ||
-    !process.versions.node
-  ) {
-    throw new Error(
-      'Missing platform.wasm: pass `platformBytes` to `RenderEngineModule.compile(engineBytes, platformBytes)` or `platformModule` to `ZenaFxComponentRunner`',
-    );
-  }
-  if (defaultNodePlatformPromise === null) {
-    defaultNodePlatformPromise = (async () => {
-      const fs = await import('node:fs');
-      const path = await import('node:path');
-      const url = await import('node:url');
-      const here = path.dirname(url.fileURLToPath(import.meta.url));
-      const platformPath = path.resolve(here, '../../zenafx/out/platform.wasm');
-      return PlatformModule.compile(fs.readFileSync(platformPath));
-    })();
-  }
-  return defaultNodePlatformPromise;
-};
-
 // Component Model Async canonical ABI constants (matches `zena:wasi/async.zena`)
 const CALLBACK_EXIT = 0;
 const CALLBACK_WAIT = 2;
@@ -206,8 +180,12 @@ export class ZenaFxComponentRunner {
    */
   async load(componentBytes) {
     // 0. Instantiate the platform component over `RenderEngine` (`RenderCore`).
-    const platformMod =
-      this.#platformModule ?? (await loadDefaultPlatformModule());
+    const platformMod = this.#platformModule;
+    if (platformMod === null) {
+      throw new Error(
+        'Missing platform.wasm: pass `platformBytes` to `RenderEngineModule.compile(engineBytes, platformBytes)` or `platformModule` to `ZenaFxComponentRunner`',
+      );
+    }
     this.#platform = await platformMod.instantiate(this.#engine);
 
     const parsed = await parseZenaFxComponent(componentBytes);
