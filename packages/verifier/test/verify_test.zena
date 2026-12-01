@@ -258,6 +258,19 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'quotient').verdict == Verdict.Proved);
   });
 
+  test('a clause the program does not check is relied on once it is proved', async () => {
+    let verifier = await verified('loops.zena');
+    // The `debug` invariant is proved, so the postcondition after the
+    // loop may use it, as it may use an invariant the program checks.
+    isTrue(resultFor(verifier, 'countWithDebugInvariant', 'debug invariant').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'countWithDebugInvariant').verdict == Verdict.Proved);
+    // This one is not proved, and a release build does not check it:
+    // the postcondition that would follow from it is not proved either.
+    let unproved = resultFor(verifier, 'countByTwosWithDebugInvariant', 'debug invariant');
+    isTrue(unproved.verdict == Verdict.NotProved);
+    isTrue(resultFor(verifier, 'countByTwosWithDebugInvariant').verdict == Verdict.NotProved);
+  });
+
   test('a checked clause is a fault only when it is shown to fail', async () => {
     let verifier = await verified('ensures.zena');
     // A real run breaks the clause: the program would stop at its check.

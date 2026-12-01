@@ -64,12 +64,26 @@ block that calls `$contractFailed`. The `br_if`'s source node is the
 - an `invariant` is recorded as a check whose questions are made once
   every block is translated (next section);
 - after an unmarked clause the condition is assumed, because the program
-  checks it when it runs. After a `debug` one nothing is assumed,
-  because a release build does not check it.
+  checks it when it runs;
+- after any other `ensures` or `invariant` the condition is assumed
+  where the clause's own boolean variable is true
+  (`ClauseCheck.established`), and that variable says "this clause is
+  proved". A release build does not check a `debug` clause, so nothing
+  may rest on one that is not proved;
+- a `requires` that is not checked is never assumed: the function's own
+  body cannot prove it.
 
 `Verifier` then asks the solver each question of a check. A clause is
 proved when every one is `Unsatisfiable`, and the first one with an
 answer is the failure reported.
+
+Each question is asked with the variables of the clauses proved so far
+supposed true. A proof may need a clause that comes later in the body,
+as one invariant of a loop may need another, so the clauses not yet
+proved are asked about again while a round proves one. Nothing is
+circular in that: a clause joins the supposed ones only after its own
+proof, which used only clauses proved before it. A `static` clause will
+take the same road when lowering hands them over.
 
 ## How an invariant is proved
 

@@ -22,7 +22,8 @@ import {IrBody, LoweredBodySink} from 'compiler/codegen/ir/ir';
 import {WasmFunction} from 'compiler/codegen/wasm-module';
 import {columnAt, lineAt} from 'compiler/line-index';
 import {Answer, SmtSolver, signed} from 'zena-lang:smt';
-import {Question, Stage, translate} from './translate.zena';
+import {ClauseCheck, Question, Stage, Translation, translate} from './translate.zena';
+import {Term} from 'zena-lang:smt';
 
 /** What the verifier found out about a clause. */
 export enum Verdict {
@@ -237,57 +238,111 @@ export final class Verifier implements LoweredBodySink {
         results += 1;
       }
     }
+    // What the questions may suppose: that each clause proved so far
+    // holds past its check. A clause the program checks needs no such
+    // supposition, since the formulas past its check have it built in.
+    let supposed = new GrowableArray<Term>();
+    let marks = new GrowableArray<Term>();
     for (let check in translation.checks) {
-      // The clause is proved when no question has an answer. The first
-      // answer found is the one reported.
-      var verdict = Verdict.Proved;
-      var failed: Question | null = null;
-      for (let question in check.questions) {
-        let answer = solver.check([question.fails], this.conflictBudget);
-        if (answer == Answer.Satisfiable) {
-          verdict = Verdict.NotProved;
-          failed = question;
-          break;
-        }
-        if (answer != Answer.Unsatisfiable) {
-          verdict = Verdict.GaveUp;
-        }
+      if (!terms.isConstant(check.established)) {
+        marks.push(check.established);
       }
-      if (failed == null) {
-        this.results.push(
-          new ClauseResult(name, check.clause, verdict, new GrowableArray<ExampleValue>(), true)
-        );
-        continue;
-      }
-      let example = new GrowableArray<ExampleValue>();
-      let turnStart = new GrowableArray<ExampleValue>();
-      for (let named in translation.named) {
-        let value = signed(solver.value(named.term), terms.width(named.term));
-        // A variable other than a parameter can name several values,
-        // and which of them a path used is not known here.
-        let isResult = failed.stage == Stage.AtCheck && named.name == 'result' && results == 1;
-        if (named.isParameter || isResult) {
-          example.push(new ExampleValue(named.name, value));
-        } else if (
-          failed.turnStart.contains(named.term) && named.name != 'result' &&
-          !hasName(turnStart, named.name)
-        ) {
-          // A loop's variable names its value in the header and in each
-          // block the header hands it to: one term under one name, once.
-          turnStart.push(new ExampleValue(named.name, value));
-        }
-      }
-      // The example is a real run when the question is about the
-      // function's arguments and nothing the translation did not know.
-      var isExact = true;
-      for (let variable in terms.variablesIn(failed.fails)) {
-        if (!translation.arguments.contains(variable)) {
-          isExact = false;
-        }
-      }
-      this.results.push(
-        new ClauseResult(name, check.clause, verdict, example, isExact, failed.stage, turnStart)
-      );
     }
+    // A proof can need a clause that comes after it in the body: a loop's
+    // invariant, one that a later statement of the same loop keeps. So
+    // the clauses not yet proved are asked about again while a round
+    // proves anything that later questions may suppose.
+    let found = new GrowableArray<ClauseResult | null>();
+    for (let check in translation.checks) {
+      found.push(null);
+    }
+    var hasNews = true;
+    while (hasNews) {
+      hasNews = false;
+      for (var index = 0; index < translation.checks.length; index += 1) {
+        let before = found[index];
+        if (before != null && before.verdict == Verdict.Proved) {
+          continue;
+        }
+        let check = translation.checks[index];
+        let result = this.#ask(name, check, translation, solver, supposed, marks, results);
+        found[index] = result;
+        if (result.verdict == Verdict.Proved && !terms.isConstant(check.established)) {
+          supposed.push(check.established);
+          hasNews = true;
+        }
+      }
+    }
+    for (let result in found) {
+      if (result != null) {
+        this.results.push(result);
+      }
+    }
+  }
+
+  /**
+   * Asks the solver a clause's questions, supposing `supposed`. The
+   * clause is proved when no question has an answer. The first answer
+   * found is the one reported.
+   */
+  #ask(
+    name: String,
+    check: ClauseCheck,
+    translation: Translation,
+    solver: SmtSolver,
+    supposed: GrowableArray<Term>,
+    marks: GrowableArray<Term>,
+    results: i32,
+  ): ClauseResult {
+    let terms = translation.terms;
+    var verdict = Verdict.Proved;
+    var failed: Question | null = null;
+    for (let question in check.questions) {
+      let asked = new FixedArray<Term>(supposed.length + 1, question.fails);
+      for (var index = 0; index < supposed.length; index += 1) {
+        asked[index + 1] = supposed[index];
+      }
+      let answer = solver.check(asked, this.conflictBudget);
+      if (answer == Answer.Satisfiable) {
+        verdict = Verdict.NotProved;
+        failed = question;
+        break;
+      }
+      if (answer != Answer.Unsatisfiable) {
+        verdict = Verdict.GaveUp;
+      }
+    }
+    if (failed == null) {
+      return new ClauseResult(name, check.clause, verdict, new GrowableArray<ExampleValue>(), true);
+    }
+    let example = new GrowableArray<ExampleValue>();
+    let turnStart = new GrowableArray<ExampleValue>();
+    for (let named in translation.named) {
+      let value = signed(solver.value(named.term), terms.width(named.term));
+      // A variable other than a parameter can name several values,
+      // and which of them a path used is not known here.
+      let isResult = failed.stage == Stage.AtCheck && named.name == 'result' && results == 1;
+      if (named.isParameter || isResult) {
+        example.push(new ExampleValue(named.name, value));
+      } else if (
+        failed.turnStart.contains(named.term) && named.name != 'result' &&
+        !hasName(turnStart, named.name)
+      ) {
+        // A loop's variable names its value in the header and in each
+        // block the header hands it to: one term under one name, once.
+        turnStart.push(new ExampleValue(named.name, value));
+      }
+    }
+    // The example is a real run when the question is about the
+    // function's arguments and nothing the translation did not know.
+    // A clause's mark is not an unknown of the run: with it true or
+    // false, the values are ones the body computes.
+    var isExact = true;
+    for (let variable in terms.variablesIn(failed.fails)) {
+      if (!translation.arguments.contains(variable) && !marks.contains(variable)) {
+        isExact = false;
+      }
+    }
+    return new ClauseResult(name, check.clause, verdict, example, isExact, failed.stage, turnStart);
   }
 }
