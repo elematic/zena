@@ -1752,6 +1752,9 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
 
 /** Query the current resolved value of `key` on `node` (including built-in fallbacks). */
 export function queryResolvedProperty(node: LogicalNode, key: StyleKey): Option<StyleValue> {
+  if (key is StyleKeyHost) {
+    return readAttrAsValue(node, key);
+  }
   let pid = propertyIdOf(key);
   if (pid == 0 as u32) {
     return none;
@@ -1912,8 +1915,14 @@ export function registerConditionWatcher(node: LogicalNode, watcherId: u32, cond
   return holds;
 }
 
-export function registerPropertyWatcher(node: LogicalNode, watcherId: u32, key: StyleKey): Option<StyleValue> {
+export function registerPropertyWatcher(node: LogicalNode, watcherId: u32, key: StyleKey, ops: GrowableArray<RenderOp>): Option<StyleValue> {
   styleEngineActive = true;
+  if (key is StyleKeyHost) {
+    let bits = hostAttrWatchBit(key.value);
+    if (bits != (0 as u32)) {
+      addWatchFlag(node.id, bits, ops);
+    }
+  }
   let val = queryResolvedProperty(node, key);
   propertyWatchers[watcherId] = new PropertyWatcher(
     watcherId,

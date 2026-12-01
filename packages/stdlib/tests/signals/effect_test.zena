@@ -1,6 +1,6 @@
 import {suite, test, TestContext} from 'zena:test';
 import {equal, isTrue, isFalse, throws} from 'zena:assert';
-import {State, Computed, Effect, Watcher, SignalErrors, effect, onCleanup, batch, untrack, hasSinks} from 'zena:signals';
+import {State, Computed, Effect, Watcher, SignalErrors, effect, onCleanup, batch, untrack, unowned, hasSinks} from 'zena:signals';
 
 export let tests = suite('Signals: Effect', () => {
   test('runs now and after each change', (ctx) => {
@@ -228,6 +228,35 @@ export let tests = suite('Signals: Effect', () => {
     equal(runs, 1);
     a.set(2);
     equal(runs, 2);
+  });
+
+  test('unowned detaches nested effects from the enclosing owner', (ctx) => {
+    let outer = new State(1);
+    let inner = new State(1);
+    var innerRuns = 0;
+    var detached: Effect | null = null;
+    let parent = effect(() => {
+      outer.get();
+      if (detached == null) {
+        detached = unowned<Effect>(() => effect(() => {
+          inner.get();
+          innerRuns += 1;
+        }));
+      }
+    });
+    equal(innerRuns, 1);
+    // Re-running or disposing the outer effect must not dispose the unowned inner effect.
+    outer.set(2);
+    inner.set(2);
+    equal(innerRuns, 2);
+    parent.dispose();
+    inner.set(3);
+    equal(innerRuns, 3);
+    if (detached != null) {
+      detached.dispose();
+    }
+    inner.set(4);
+    equal(innerRuns, 3);
   });
 
   test('a subclass overrides execute', (ctx) => {

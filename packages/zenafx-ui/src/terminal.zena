@@ -1,0 +1,1048 @@
+/**
+ * Reusable ZenaFX terminal widget (`TerminalView`) with scoped ANSI/VT
+ * rendering, scrollback history, text selection, clipboard copy/paste,
+ * viewport column/row measurement, raw-mode VT key encoding, and cooked-mode
+ * line editing.
+ */
+
+import {KeyEvent} from 'zenafx:host/events';
+import {HashMap} from 'zena:collections';
+import {Some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  COLOR_ANSI_TAG,
+  COLOR_DEFAULT,
+  COLOR_RGB_TAG,
+  CellStyle,
+  LineEditorKind,
+  TerminalBuffer,
+  TerminalLine,
+  TerminalLineEditor,
+  TerminalSpan,
+  VtKeyInput,
+  defaultCellStyle,
+  encodeVtKey,
+} from './terminal_buffer.zena';
+import {
+  Align,
+  Axis,
+  Box,
+  Color,
+  Cursor,
+  Justify,
+  KeyAnswer,
+  Overflow,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  backgroundProp,
+  borderColorProp,
+  colorProperty,
+  focused,
+  full,
+  px,
+  repeat,
+  rgb,
+  rgba,
+  setDefault,
+  ui,
+  useProp,
+} from './ui.zena';
+
+// ---------------------------------------------------------------------------
+// Inheriting theme properties & 16-color ANSI palette
+// ---------------------------------------------------------------------------
+
+export let terminalBg = colorProperty('zenafx-terminal-bg', true);
+export let terminalBorder = colorProperty('zenafx-terminal-border', true);
+export let terminalFocusBorder = colorProperty(
+  'zenafx-terminal-focus-border',
+  true
+);
+
+/** Color theme for `TerminalView` (background, foreground, cursor, 16 ANSI colors). */
+export final class TerminalTheme {
+  background: Color;
+  foreground: Color;
+  cursorBg: Color;
+  cursorFg: Color;
+  border: Color;
+  focusBorder: Color;
+  palette: Array<Color>;
+
+  new(
+    this.background,
+    this.foreground,
+    this.cursorBg,
+    this.cursorFg,
+    this.border,
+    this.focusBorder,
+    this.palette,
+  );
+}
+
+/** Default high-contrast dark terminal theme. */
+export let defaultTerminalTheme = new TerminalTheme(
+  rgb(0.078, 0.086, 0.118), // background (#14161e)
+  rgb(0.863, 0.878, 0.925), // foreground (#dce0ec)
+  rgb(0.478, 0.635, 0.969), // cursorBg (#7aa2f7)
+  rgb(0.078, 0.086, 0.118), // cursorFg (#14161e)
+  rgb(0.161, 0.180, 0.259), // border (#292e42)
+  rgb(0.322, 0.467, 0.878), // focusBorder (#5277e0)
+  [
+    rgb(0.082, 0.086, 0.118), // 0: black
+    rgb(0.969, 0.463, 0.557), // 1: red
+    rgb(0.620, 0.808, 0.416), // 2: green
+    rgb(0.878, 0.686, 0.408), // 3: yellow
+    rgb(0.478, 0.635, 0.969), // 4: blue
+    rgb(0.733, 0.604, 0.969), // 5: magenta
+    rgb(0.490, 0.812, 1.000), // 6: cyan
+    rgb(0.663, 0.694, 0.839), // 7: white
+    rgb(0.337, 0.373, 0.537), // 8: bright black / gray
+    rgb(1.000, 0.537, 0.620), // 9: bright red
+    rgb(0.686, 0.871, 0.486), // 10: bright green
+    rgb(0.941, 0.761, 0.490), // 11: bright yellow
+    rgb(0.569, 0.714, 1.000), // 12: bright blue
+    rgb(0.808, 0.694, 1.000), // 13: bright magenta
+    rgb(0.588, 0.878, 1.000), // 14: bright cyan
+    rgb(0.949, 0.957, 0.988), // 15: bright white
+  ]
+);
+
+/** Resolve a packed `CellStyle` color integer against `theme`. */
+export function resolvePackedColor(packed: i32, fallback: Color, theme: TerminalTheme): Color {
+  if (packed == COLOR_DEFAULT) {
+    return fallback;
+  }
+  if ((packed & COLOR_ANSI_TAG) != 0) {
+    let idx = packed & 15;
+    return theme.palette[idx];
+  }
+  if ((packed & COLOR_RGB_TAG) != 0) {
+    let r = (((packed >> 16) & 255) as f32) / 255.0;
+    let g = (((packed >> 8) & 255) as f32) / 255.0;
+    let b = ((packed & 255) as f32) / 255.0;
+    return rgb(r, g, b);
+  }
+  return fallback;
+}
+
+function dimColor(c: Color) {
+  return rgba(c.r, c.g, c.b, c.a * 0.58);
+}
+
+function countLeadingSpaces(s: String) {
+  var n = 0;
+  while (n < s.length && s.getByteAt(n) == 32) {
+    n += 1;
+  }
+  return n;
+}
+
+function countTrailingSpaces(s: String) {
+  var n = 0;
+  var i = s.length - 1;
+  while (i >= 0 && s.getByteAt(i) == 32) {
+    n += 1;
+    i -= 1;
+  }
+  return n;
+}
+
+// ---------------------------------------------------------------------------
+// Internal reactive row & span views
+// ---------------------------------------------------------------------------
+
+final class TerminalRowState {
+  id: i32;
+  @signal var spans: Array<TerminalSpan>;
+  var lastLineVersion: i32 = -1;
+  var lastCursorCol: i32 = -2;
+  var lastOverlayKey: String = '';
+
+  new(this.id, spans: Array<TerminalSpan>) : spans = spans;
+}
+
+let rowContainerBase = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  shrink: 0.0,
+  width: full
+};
+
+/** Renders one styled span inside a `TerminalRowView`. */
+final class TerminalSpanView extends View {
+  #span: TerminalSpan;
+  #theme: TerminalTheme;
+  #fontSize: f32;
+  #cellWidth: f32;
+  #rowHeight: f32;
+
+  new(
+    span: TerminalSpan,
+    theme: TerminalTheme,
+    fontSize: f32,
+    cellWidth: f32,
+    rowHeight: f32,
+  ) : #span = span,
+      #theme = theme,
+      #fontSize = fontSize,
+      #cellWidth = cellWidth,
+      #rowHeight = rowHeight,
+      super() {}
+
+  build(): TemplateInstance {
+    let span = this.#span;
+    let st = span.style;
+    let theme = this.#theme;
+
+    var fg = resolvePackedColor(st.fg, theme.foreground, theme);
+    var bg: Color | null = if (st.bg != COLOR_DEFAULT) {
+      resolvePackedColor(st.bg, theme.background, theme);
+    } else {
+      null;
+    };
+    if (st.inverse) {
+      let prevFg = fg;
+      fg = bg ?? theme.background;
+      bg = prevFg;
+    }
+    if (span.isCursor) {
+      fg = theme.cursorFg;
+      bg = theme.cursorBg;
+    } else if (st.dim) {
+      fg = dimColor(fg);
+    }
+
+    let weight = if (st.bold) 700 else 400;
+    let textStyle = Style {
+      fontFamily: 'monospace',
+      fontSize: this.#fontSize,
+      fontWeight: weight,
+      italic: st.italic,
+      color: fg,
+      shrink: 0.0
+    };
+
+    let leadSpaces = countLeadingSpaces(span.text);
+    let allSpaces = leadSpaces == span.text.length;
+    let trailSpaces = if (allSpaces) 0 else countTrailingSpaces(span.text);
+    let coreText = if (allSpaces) {
+      span.text;
+    } else if (leadSpaces > 0 || trailSpaces > 0) {
+      span.text.sliceBytes(leadSpaces, span.text.length - trailSpaces);
+    } else {
+      span.text;
+    };
+    let spanWidth = (span.cols as f32) * this.#cellWidth;
+    let leadWidth = (leadSpaces as f32) * this.#cellWidth;
+    let trailWidth = (trailSpaces as f32) * this.#cellWidth;
+    let padRow = Style { axis: Axis.Row, align: Align.Center, shrink: 0.0 };
+
+    if (st.underline) {
+      let innerColStyle = Style {
+        axis: Axis.Column,
+        justify: Justify.Center,
+        align: Align.Stretch,
+        shrink: 0.0
+      };
+      let barStyle = Style {
+        width: full,
+        height: px(1.0),
+        background: fg,
+        shrink: 0.0
+      };
+      let wrapStyle = if (bg != null) {
+        if (allSpaces) {
+          Style {
+            axis: Axis.Row,
+            align: Align.Center,
+            background: bg,
+            width: px(spanWidth),
+            height: px(this.#rowHeight),
+            shrink: 0.0
+          };
+        } else {
+          Style {
+            axis: Axis.Row,
+            align: Align.Center,
+            background: bg,
+            height: px(this.#rowHeight),
+            shrink: 0.0
+          };
+        };
+      } else if (allSpaces) {
+        Style {
+          axis: Axis.Row,
+          align: Align.Center,
+          width: px(spanWidth),
+          height: px(this.#rowHeight),
+          shrink: 0.0
+        };
+      } else {
+        Style {
+          axis: Axis.Row,
+          align: Align.Center,
+          height: px(this.#rowHeight),
+          shrink: 0.0
+        };
+      };
+      if (!allSpaces && (leadSpaces > 0 || trailSpaces > 0)) {
+        let leadStyle = Style {
+          width: px(leadWidth),
+          height: px(this.#rowHeight),
+          shrink: 0.0
+        };
+        let trailStyle = Style {
+          width: px(trailWidth),
+          height: px(this.#rowHeight),
+          shrink: 0.0
+        };
+        return @ui Box {
+          style: wrapStyle,
+
+          Box {
+            style: innerColStyle,
+
+            Box {
+              style: padRow,
+
+              Box { style: leadStyle }
+              Text(coreText) { style: textStyle }
+              Box { style: trailStyle }
+            }
+            Box { style: barStyle }
+          }
+        };
+      }
+      return @ui Box {
+        style: wrapStyle,
+
+        Box {
+          style: innerColStyle,
+
+          Text(coreText) { style: textStyle }
+          Box { style: barStyle }
+        }
+      };
+    }
+
+    if (bg != null) {
+      if (allSpaces) {
+        let bgSpaceStyle = Style {
+          axis: Axis.Row,
+          align: Align.Center,
+          background: bg,
+          width: px(spanWidth),
+          height: px(this.#rowHeight),
+          shrink: 0.0
+        };
+        return @ui Box {
+          style: bgSpaceStyle,
+
+          Text(span.text) { style: textStyle }
+        };
+      }
+      let bgBoxStyle = Style {
+        axis: Axis.Row,
+        align: Align.Center,
+        background: bg,
+        height: px(this.#rowHeight),
+        shrink: 0.0
+      };
+      if (leadSpaces > 0 || trailSpaces > 0) {
+        let leadStyle = Style {
+          width: px(leadWidth),
+          height: px(this.#rowHeight),
+          shrink: 0.0
+        };
+        let trailStyle = Style {
+          width: px(trailWidth),
+          height: px(this.#rowHeight),
+          shrink: 0.0
+        };
+        return @ui Box {
+          style: bgBoxStyle,
+
+          Box { style: leadStyle }
+          Text(coreText) { style: textStyle }
+          Box { style: trailStyle }
+        };
+      }
+      return @ui Box {
+        style: bgBoxStyle,
+
+        Text(coreText) { style: textStyle }
+      };
+    }
+
+    if (allSpaces) {
+      let spacerStyle = Style {
+        axis: Axis.Row,
+        align: Align.Center,
+        width: px(spanWidth),
+        height: px(this.#rowHeight),
+        shrink: 0.0
+      };
+      return @ui Box {
+        style: spacerStyle,
+
+        Text(span.text) { style: textStyle }
+      };
+    }
+
+    if (leadSpaces > 0 || trailSpaces > 0) {
+      let rowWrapStyle = Style {
+        axis: Axis.Row,
+        align: Align.Center,
+        height: px(this.#rowHeight),
+        shrink: 0.0
+      };
+      let leadStyle = Style {
+        width: px(leadWidth),
+        height: px(this.#rowHeight),
+        shrink: 0.0
+      };
+      let trailStyle = Style {
+        width: px(trailWidth),
+        height: px(this.#rowHeight),
+        shrink: 0.0
+      };
+      return @ui Box {
+        style: rowWrapStyle,
+
+        Box { style: leadStyle }
+        Text(coreText) { style: textStyle }
+        Box { style: trailStyle }
+      };
+    }
+
+    return @ui Text(coreText) { style: textStyle };
+  }
+}
+
+/** Renders one row of the terminal buffer, updating only when its own spans change. */
+final class TerminalRowView extends View {
+  #state: TerminalRowState;
+  #theme: TerminalTheme;
+  #fontSize: f32;
+  #cellWidth: () => f32;
+  #rowHeight: () => f32;
+
+  new(
+    state: TerminalRowState,
+    theme: TerminalTheme,
+    fontSize: f32,
+    cellWidth: () => f32,
+    rowHeight: () => f32,
+  ) : #state = state,
+      #theme = theme,
+      #fontSize = fontSize,
+      #cellWidth = cellWidth,
+      #rowHeight = rowHeight,
+      super() {}
+
+  build(): TemplateInstance {
+    let getCellW = this.#cellWidth;
+    let getRowH = this.#rowHeight;
+    return @ui Box {
+      style: $(Style { ...rowContainerBase, height: px(getRowH()) }),
+
+      $(this.#renderSpans(this.#state.spans, getCellW(), getRowH()))
+    };
+  }
+
+  #renderSpans(spans: Array<TerminalSpan>, cellW: f32, rowH: f32): Array<View> {
+    let views = new GrowableArray<View>();
+    for (let span in spans) {
+      views.push(
+        new TerminalSpanView(span, this.#theme, this.#fontSize, cellW, rowH)
+      );
+    }
+    return views;
+  }
+}
+
+/** Hidden 10-character monospace probe measuring the host font's exact cell size. */
+final class MonospaceProbe extends View {
+  #fontSize: f32;
+  #onMeasure: (cellWidth: f32, rowHeight: f32) => void;
+
+  new(fontSize: f32, onMeasure: (cellWidth: f32, rowHeight: f32) => void) : #fontSize = fontSize, #onMeasure = onMeasure, super() {}
+
+  build(): TemplateInstance {
+    let probeStyle = Style {
+      fontFamily: 'monospace',
+      fontSize: this.#fontSize,
+      fontWeight: 400,
+      shrink: 0.0,
+      unselectable: true
+    };
+    let result = @ui Text('0000000000') { style: probeStyle };
+    result.watchSize(
+      0 as u32,
+      (w, h) => {
+        if (w > 0.0 && h > 0.0) {
+          this.#onMeasure(w / 10.0, h);
+        }
+      }
+    );
+    return result;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// TerminalView options & main widget
+// ---------------------------------------------------------------------------
+
+export type TerminalOptions = {
+  columns?: i32,
+  rows?: i32,
+  maxScrollback?: i32,
+  fontSize?: f32,
+  theme?: TerminalTheme,
+  rawMode?: boolean,
+  inputEnabled?: boolean,
+  echoInput?: boolean,
+  onData?: (data: String) => void,
+  onLine?: (line: String) => void,
+  onInterrupt?: () => void,
+  onEof?: () => void,
+  onTab?: (line: String, cursor: i32) => void,
+  onResize?: (columns: i32, rows: i32) => void,
+};
+
+let probeWrapStyle = Style {
+  height: px(0.0),
+  width: full,
+  overflow: Overflow.Hidden,
+  shrink: 0.0
+};
+
+let viewportStyle = Style {
+  width: full,
+  height: px(0.0),
+  grow: 1.0,
+  shrink: 1.0,
+  align: Align.Stretch,
+  overflowX: Overflow.Hidden,
+  overflowY: Overflow.Scroll
+};
+
+function toVtKeyInput(event: KeyEvent): VtKeyInput {
+  let held = event.modifiers;
+  if (let Some {value} = event.text) {
+    return {
+      key: event.key,
+      text: value,
+      shift: held.shift,
+      control: held.control,
+      alt: held.alt,
+      meta: held.meta,
+    };
+  }
+  return {
+    key: event.key,
+    shift: held.shift,
+    control: held.control,
+    alt: held.alt,
+    meta: held.meta,
+  };
+}
+
+/**
+ * Interactive terminal widget rendered in ZenaFX.
+ *
+ * Feeds ANSI/VT output into a `TerminalBuffer`, renders styled spans with
+ * native scrolling, text selection, and clipboard support, measures its
+ * viewport to emit `(columns, rows)` resize callbacks, and handles keyboard
+ * input in both raw mode (VT byte sequences via `onData`) and cooked mode
+ * (inline `TerminalLineEditor` submitting lines via `onLine`).
+ */
+export class TerminalView extends View {
+  #buffer: TerminalBuffer;
+  #editor = new TerminalLineEditor();
+  #theme: TerminalTheme;
+  #fontSize: f32;
+  #rowMap = new HashMap<i32, TerminalRowState>();
+
+  @signal var #rowStates: Array<TerminalRowState> = [];
+  @signal var #cellWidth: f32;
+  @signal var #rowHeight: f32;
+
+  var #viewportWidth: f32 = 0.0;
+  var #viewportHeight: f32 = 0.0;
+  var #rawMode: boolean;
+  var #inputEnabled: boolean;
+  var #echoInput: boolean;
+
+  var #onData: ((data: String) => void) | null;
+  var #onLine: ((line: String) => void) | null;
+  var #onInterrupt: (() => void) | null;
+  var #onEof: (() => void) | null;
+  var #onTab: ((line: String, cursor: i32) => void) | null;
+  var #onResize: ((columns: i32, rows: i32) => void) | null;
+
+  new(options: TerminalOptions = {}) : #buffer = new TerminalBuffer(
+        options.columns ?? 80,
+        options.rows ?? 24,
+        options.maxScrollback ?? 2000,
+      ),
+      #theme = options.theme ?? defaultTerminalTheme,
+      #fontSize = options.fontSize ?? 14.0,
+      #cellWidth = (options.fontSize ?? 14.0) * 0.6,
+      #rowHeight = (options.fontSize ?? 14.0) * 1.4,
+      #rawMode = options.rawMode ?? false,
+      #inputEnabled = options.inputEnabled ?? true,
+      #echoInput = options.echoInput ?? true,
+      #onData = options.onData ?? null,
+      #onLine = options.onLine ?? null,
+      #onInterrupt = options.onInterrupt ?? null,
+      #onEof = options.onEof ?? null,
+      #onTab = options.onTab ?? null,
+      #onResize = options.onResize ?? null,
+      super() {
+    this.#syncRows();
+  }
+
+  buffer: TerminalBuffer {
+    get {
+      return this.#buffer;
+    }
+  }
+
+  editor: TerminalLineEditor {
+    get {
+      return this.#editor;
+    }
+  }
+
+  columns: i32 {
+    get {
+      return this.#buffer.columns;
+    }
+  }
+
+  rows: i32 {
+    get {
+      return this.#buffer.rows;
+    }
+  }
+
+  rawMode: boolean {
+    get {
+      return this.#rawMode;
+    }
+    set(v) {
+      if (this.#rawMode != v) {
+        this.#rawMode = v;
+        this.#syncRows();
+      }
+    }
+  }
+
+  inputEnabled: boolean {
+    get {
+      return this.#inputEnabled;
+    }
+    set(v) {
+      if (this.#inputEnabled != v) {
+        this.#inputEnabled = v;
+        this.#syncRows();
+      }
+    }
+  }
+
+  echoInput: boolean {
+    get {
+      return this.#echoInput;
+    }
+    set(v) {
+      this.#echoInput = v;
+    }
+  }
+
+  onData: ((data: String) => void) | null {
+    get {
+      return this.#onData;
+    }
+    set(fn) {
+      this.#onData = fn;
+    }
+  }
+
+  onLine: ((line: String) => void) | null {
+    get {
+      return this.#onLine;
+    }
+    set(fn) {
+      this.#onLine = fn;
+    }
+  }
+
+  onInterrupt: (() => void) | null {
+    get {
+      return this.#onInterrupt;
+    }
+    set(fn) {
+      this.#onInterrupt = fn;
+    }
+  }
+
+  onEof: (() => void) | null {
+    get {
+      return this.#onEof;
+    }
+    set(fn) {
+      this.#onEof = fn;
+    }
+  }
+
+  onTab: ((line: String, cursor: i32) => void) | null {
+    get {
+      return this.#onTab;
+    }
+    set(fn) {
+      this.#onTab = fn;
+    }
+  }
+
+  onResize: ((columns: i32, rows: i32) => void) | null {
+    get {
+      return this.#onResize;
+    }
+    set(fn) {
+      this.#onResize = fn;
+    }
+  }
+
+  /** Write a chunk of UTF-8 / ANSI output to the terminal screen. */
+  write(chunk: String): void {
+    this.#buffer.write(chunk);
+    this.#syncRows();
+  }
+
+  /** Write `text` followed by a newline to the terminal screen. */
+  writeLine(text: String): void {
+    this.#buffer.write(`${text}\n`);
+    this.#syncRows();
+  }
+
+  /** Clear screen and scrollback history. */
+  clear(): void {
+    this.#buffer.clear();
+    this.#syncRows();
+  }
+
+  /** Reset parser state, styles, screen buffer, and cooked line editor. */
+  reset(): void {
+    this.#editor.clear();
+    this.#buffer.reset();
+    this.#syncRows();
+  }
+
+  /** Replace the cooked-mode line editor's current input text. */
+  setInputText(text: String): void {
+    this.#editor.setText(text);
+    this.#syncRows();
+  }
+
+  /** Append a command to the cooked-mode line editor's history. */
+  pushHistory(line: String): void {
+    this.#editor.pushHistory(line);
+  }
+
+  build(): TemplateInstance {
+    let theme = this.#theme;
+    let frameStyle = Style {
+      width: full,
+      height: full,
+      grow: 1.0,
+      shrink: 1.0,
+      borderWidth: 1.0,
+      cornerRadius: 6.0,
+      padding: { x: 10.0, y: 8.0 },
+      align: Align.Stretch,
+      overflow: Overflow.Hidden,
+      cursor: Cursor.Text,
+
+      setDefault(terminalBg, theme.background)
+      setDefault(terminalBorder, theme.border)
+      setDefault(terminalFocusBorder, theme.focusBorder)
+      useProp(backgroundProp, terminalBg)
+      useProp(borderColorProp, terminalBorder)
+      When(focused) {
+        useProp(borderColorProp, terminalFocusBorder)
+      }
+    };
+
+    let result = @ui Box {
+      style: frameStyle,
+      focusable: true,
+      onKey: (event) => this.#handleKey(event),
+
+      Box {
+        style: viewportStyle,
+
+        $(repeat(
+          this.#rowStates,
+          (row) => row.id,
+          (row) => new TerminalRowView(
+            row,
+            this.#theme,
+            this.#fontSize,
+            () => this.#cellWidth,
+            () => this.#rowHeight,
+          )
+        ))
+      }
+      Box {
+        style: probeWrapStyle,
+
+        MonospaceProbe(
+          this.#fontSize,
+          (cellW, rowH) => {
+            this.#updateFontMetrics(cellW, rowH);
+          }
+        )
+      }
+    };
+
+    // BFS position 1 is the scrollable viewport Box.
+    result.watchSize(
+      1 as u32,
+      (w, h) => {
+        this.#viewportWidth = w;
+        this.#viewportHeight = h;
+        this.#recomputeSize();
+      }
+    );
+
+    return result;
+  }
+
+  #updateFontMetrics(cellW: f32, rowH: f32): void {
+    let minRowH = this.#fontSize * 1.4;
+    let paddedRowH = rowH + 3.0;
+    let nextRowH = if (paddedRowH > minRowH) paddedRowH else minRowH;
+    let diffW = cellW - this.#cellWidth;
+    let diffH = nextRowH - this.#rowHeight;
+    if ((diffW > 0.2 || diffW < -0.2) || (diffH > 0.2 || diffH < -0.2)) {
+      this.#cellWidth = cellW;
+      this.#rowHeight = nextRowH;
+      this.#recomputeSize();
+    }
+  }
+
+  #recomputeSize(): void {
+    if (this.#viewportWidth <= 0.0 || this.#viewportHeight <= 0.0) {
+      return;
+    }
+    if (this.#cellWidth <= 0.0 || this.#rowHeight <= 0.0) {
+      return;
+    }
+    let cols = (this.#viewportWidth / this.#cellWidth) as i32;
+    let rows = (this.#viewportHeight / this.#rowHeight) as i32;
+    let clampedCols = if (cols < 1) 1 else cols;
+    let clampedRows = if (rows < 1) 1 else rows;
+    if (clampedCols != this.#buffer.columns || clampedRows != this.#buffer.rows) {
+      this.#buffer.resize(clampedCols, clampedRows);
+      this.#syncRows();
+      let cb = this.#onResize;
+      if (cb != null) {
+        cb(clampedCols, clampedRows);
+      }
+    }
+  }
+
+  #handleKey(event: KeyEvent): KeyAnswer {
+    if (!event.down) {
+      return KeyAnswer.Pass;
+    }
+    let input = toVtKeyInput(event);
+
+    if (this.#rawMode) {
+      let encoded = encodeVtKey(input);
+      if (encoded == null) {
+        return KeyAnswer.Pass;
+      }
+      let cb = this.#onData;
+      if (cb != null) {
+        cb(encoded);
+      }
+      return KeyAnswer.Used;
+    }
+
+    // Cooked mode: even if input echo/editing is paused, honor Ctrl+C interrupt.
+    if (!this.#inputEnabled) {
+      let ctrl = event.modifiers.control;
+      let shift = event.modifiers.shift;
+      if (ctrl && !shift && (event.key == 'c' || event.key == 'C')) {
+        let cb = this.#onInterrupt;
+        if (cb != null) {
+          cb();
+        }
+        return KeyAnswer.Used;
+      }
+      return KeyAnswer.Pass;
+    }
+
+    let action = this.#editor.handleKey(input);
+    if (action.kind == LineEditorKind.Ignored) {
+      return KeyAnswer.Pass;
+    }
+    if (action.kind == LineEditorKind.Updated) {
+      this.#syncRows();
+      return KeyAnswer.Used;
+    }
+    if (action.kind == LineEditorKind.Submit) {
+      if (this.#echoInput) {
+        this.#buffer.write(`${action.line}\n`);
+      }
+      this.#syncRows();
+      let cb = this.#onLine;
+      if (cb != null) {
+        cb(action.line);
+      }
+      return KeyAnswer.Used;
+    }
+    if (action.kind == LineEditorKind.Interrupt) {
+      this.#syncRows();
+      let cb = this.#onInterrupt;
+      if (cb != null) {
+        cb();
+      }
+      return KeyAnswer.Used;
+    }
+    if (action.kind == LineEditorKind.Eof) {
+      let cb = this.#onEof;
+      if (cb != null) {
+        cb();
+      }
+      return KeyAnswer.Used;
+    }
+    if (action.kind == LineEditorKind.ClearScreen) {
+      this.#buffer.clear();
+      this.#syncRows();
+      return KeyAnswer.Used;
+    }
+    if (action.kind == LineEditorKind.Tab) {
+      let cb = this.#onTab;
+      if (cb != null) {
+        cb(this.#editor.text, this.#editor.cursor);
+      }
+      return KeyAnswer.Used;
+    }
+    return KeyAnswer.Pass;
+  }
+
+  #buildCookedRowSpans(line: TerminalLine): Array<TerminalSpan> {
+    let prefixCols = this.#buffer.cursorCol;
+    let cookedText = this.#editor.text;
+    let cookedCursor = this.#editor.cursor;
+
+    // Build a temporary line combining the buffer's prefix before cursorCol
+    // with the cooked line editor's text, then emit spans with cursor highlight.
+    let tmp = new TerminalLine(line.id);
+    var c = 0;
+    while (c < prefixCols && c < line.length) {
+      tmp.setCell(c, line.charAt(c), line.styleAt(c));
+      c += 1;
+    }
+    var col = prefixCols;
+    var i = 0;
+    while (i < cookedText.length) {
+      let b = cookedText.getByteAt(i);
+      let seqLen = if (b >= 0xF0) 4 else if (b >= 0xE0) 3 else if (b >= 0xC0) 2 else 1;
+      let end = if (i + seqLen > cookedText.length) cookedText.length else i + seqLen;
+      tmp.setCell(col, cookedText.sliceBytes(i, end), defaultCellStyle);
+      col += 1;
+      i = end;
+    }
+    let showCursor = this.#buffer.cursorVisible;
+    let cursorAt = if (showCursor) prefixCols + cookedCursor else -1;
+    return tmp.toSpans(cursorAt);
+  }
+
+  #syncRows(): void {
+    let bufLines = this.#buffer.lines();
+    let activeAbsRow = this.#buffer.cursorAbsRow;
+    let showBufferCursor = this.#buffer.cursorVisible && this.#rawMode;
+    let useCookedOverlay = !this.#rawMode && this.#inputEnabled;
+    let overlayKey = if (useCookedOverlay) {
+      `${this.#buffer.cursorCol}:${this.#editor.cursor}:${this.#editor.text}`;
+    } else {
+      '';
+    };
+
+    let nextRows = new GrowableArray<TerminalRowState>();
+    let liveIds = new HashMap<i32, boolean>();
+    var orderChanged = bufLines.length != this.#rowStates.length;
+
+    var i = 0;
+    while (i < bufLines.length) {
+      let line = bufLines[i];
+      let id = line.id;
+      liveIds[id] = true;
+
+      let isCursorRow = i == activeAbsRow;
+      let cursorCol = if (isCursorRow && showBufferCursor) {
+        this.#buffer.cursorCol;
+      } else {
+        -1;
+      };
+      let rowOverlay = if (isCursorRow && useCookedOverlay) overlayKey else '';
+
+      if (let (true, existing) = this.#rowMap.get(id)) {
+        if (existing.lastLineVersion != line.version
+          || existing.lastCursorCol != cursorCol
+          || existing.lastOverlayKey != rowOverlay) {
+          existing.spans = if (isCursorRow && useCookedOverlay) {
+            this.#buildCookedRowSpans(line);
+          } else {
+            line.toSpans(cursorCol);
+          };
+          existing.lastLineVersion = line.version;
+          existing.lastCursorCol = cursorCol;
+          existing.lastOverlayKey = rowOverlay;
+        }
+        nextRows.push(existing);
+      } else {
+        let initialSpans = if (isCursorRow && useCookedOverlay) {
+          this.#buildCookedRowSpans(line);
+        } else {
+          line.toSpans(cursorCol);
+        };
+        let state = new TerminalRowState(id, initialSpans);
+        state.lastLineVersion = line.version;
+        state.lastCursorCol = cursorCol;
+        state.lastOverlayKey = rowOverlay;
+        this.#rowMap[id] = state;
+        nextRows.push(state);
+        orderChanged = true;
+      }
+
+      if (!orderChanged && this.#rowStates[i].id != id) {
+        orderChanged = true;
+      }
+      i += 1;
+    }
+
+    // Evict rows dropped from scrollback or cleared.
+    let stale = new GrowableArray<i32>();
+    for (let id in this.#rowMap.keys()) {
+      if (!liveIds.has(id)) {
+        stale.push(id);
+      }
+    }
+    for (let id in stale) {
+      this.#rowMap.delete(id);
+    }
+
+    if (orderChanged) {
+      this.#rowStates = nextRows;
+    }
+  }
+}

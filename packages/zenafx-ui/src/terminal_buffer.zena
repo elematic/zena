@@ -1,0 +1,1415 @@
+/**
+ * Host-independent VT/ANSI terminal screen buffer, SGR style model,
+ * cooked-mode line editor, and VT key encoder for ZenaFX.
+ *
+ * Covers the ANSI/VT subset emitted by `zena-lang:terminal` (`Colors`,
+ * `Spinner`, `Output`, `Prompts`) and standard CLIs:
+ * - SGR attributes: 16-color, 256-color, 24-bit RGB foreground/background,
+ *   bold, dim, italic, underline, inverse, strikethrough, and selective/full reset.
+ * - Cursor movement and redraws: CR, LF, BS, TAB, CUU, CUD, CUF, CUB, CNL, CPL,
+ *   CHA, CUP/HVP, EL (0/1/2), ED (0/1/2/3), and DECTCEM cursor show/hide.
+ * - VT100 deferred wrap (`pendingWrap`) matching `Prompts.rowsAbove` so
+ *   exact-width lines do not double-wrap on redraw.
+ * - Chunk-safe UTF-8 and CSI/OSC parsing across arbitrary streaming reads.
+ */
+
+import {StringBuilder} from 'zena:core';
+import {div} from 'zena:math';
+
+// ---------------------------------------------------------------------------
+// Packed color and SGR cell style model
+// ---------------------------------------------------------------------------
+
+/** Sentinel meaning "use the terminal theme's default foreground/background". */
+export let COLOR_DEFAULT: i32 = -1;
+
+/** Tag bit for 16-color ANSI palette indices (`0..15`). */
+export let COLOR_ANSI_TAG: i32 = 0x01000000;
+
+/** Tag bit for 24-bit RGB colors (`0x02RRGGBB`). */
+export let COLOR_RGB_TAG: i32 = 0x02000000;
+
+export let STYLE_BOLD: i32 = 1;
+export let STYLE_DIM: i32 = 2;
+export let STYLE_ITALIC: i32 = 4;
+export let STYLE_UNDERLINE: i32 = 8;
+export let STYLE_INVERSE: i32 = 16;
+export let STYLE_STRIKETHROUGH: i32 = 32;
+
+/** Encode an ANSI 16-color palette index (`0..15`). */
+export function ansiColor(index: i32): i32 {
+  let clamped = if (index < 0) 0 else if (index > 15) 15 else index;
+  return COLOR_ANSI_TAG | clamped;
+}
+
+/** Encode a 24-bit RGB color (`0..255` per channel). */
+export function rgbColor(r: i32, g: i32, b: i32): i32 {
+  let cr = if (r < 0) 0 else if (r > 255) 255 else r;
+  let cg = if (g < 0) 0 else if (g > 255) 255 else g;
+  let cb = if (b < 0) 0 else if (b > 255) 255 else b;
+  return COLOR_RGB_TAG | (cr << 16) | (cg << 8) | cb;
+}
+
+let CUBE_LEVELS = [0, 95, 135, 175, 215, 255];
+
+/** Encode an xterm 256-color index (`0..15` ANSI, `16..231` 6x6x6 cube, `232..255` grayscale). */
+export function color256(index: i32): i32 {
+  if (index < 0) {
+    return COLOR_DEFAULT;
+  }
+  if (index < 16) {
+    return ansiColor(index);
+  }
+  if (index < 232) {
+    let offset = index - 16;
+    let r = div(offset, 36);
+    let rem = offset - r * 36;
+    let g = div(rem, 6);
+    let b = rem - g * 6;
+    return rgbColor(CUBE_LEVELS[r], CUBE_LEVELS[g], CUBE_LEVELS[b]);
+  }
+  if (index <= 255) {
+    let gray = 8 + (index - 232) * 10;
+    return rgbColor(gray, gray, gray);
+  }
+  return COLOR_DEFAULT;
+}
+
+/** Immutable style of a terminal cell or merged span. */
+export final class CellStyle {
+  flags: i32;
+  fg: i32;
+  bg: i32;
+
+  new(this.flags, this.fg, this.bg);
+
+  bold: boolean {
+    get {
+      return (this.flags & STYLE_BOLD) != 0;
+    }
+  }
+
+  dim: boolean {
+    get {
+      return (this.flags & STYLE_DIM) != 0;
+    }
+  }
+
+  italic: boolean {
+    get {
+      return (this.flags & STYLE_ITALIC) != 0;
+    }
+  }
+
+  underline: boolean {
+    get {
+      return (this.flags & STYLE_UNDERLINE) != 0;
+    }
+  }
+
+  inverse: boolean {
+    get {
+      return (this.flags & STYLE_INVERSE) != 0;
+    }
+  }
+
+  strikethrough: boolean {
+    get {
+      return (this.flags & STYLE_STRIKETHROUGH) != 0;
+    }
+  }
+
+  isDefault: boolean {
+    get {
+      return this.flags == 0
+        && this.fg == COLOR_DEFAULT
+        && this.bg == COLOR_DEFAULT;
+    }
+  }
+
+  equals(other: CellStyle): boolean {
+    return this.flags == other.flags
+      && this.fg == other.fg
+      && this.bg == other.bg;
+  }
+}
+
+export let defaultCellStyle = new CellStyle(0, COLOR_DEFAULT, COLOR_DEFAULT);
+
+/** Contiguous run of cells sharing one style (or a single-cell cursor). */
+export final class TerminalSpan {
+  text: String;
+  cols: i32;
+  style: CellStyle;
+  isCursor: boolean;
+
+  new(this.text, this.cols, this.style, this.isCursor = false);
+}
+
+// ---------------------------------------------------------------------------
+// Terminal line
+// ---------------------------------------------------------------------------
+
+/** One logical row of styled character cells in the terminal buffer. */
+export final class TerminalLine {
+  id: i32;
+  var version: i32 = 0;
+  var #chars = new GrowableArray<String>();
+  var #styles = new GrowableArray<CellStyle>();
+
+  new(this.id);
+
+  length: i32 {
+    get {
+      return this.#chars.length;
+    }
+  }
+
+  charAt(col: i32): String {
+    if (col < 0 || col >= this.#chars.length) {
+      return ' ';
+    }
+    return this.#chars[col];
+  }
+
+  styleAt(col: i32): CellStyle {
+    if (col < 0 || col >= this.#styles.length) {
+      return defaultCellStyle;
+    }
+    return this.#styles[col];
+  }
+
+  setCell(col: i32, ch: String, style: CellStyle): void {
+    if (col < 0) {
+      return;
+    }
+    while (this.#chars.length <= col) {
+      this.#chars.push(' ');
+      this.#styles.push(defaultCellStyle);
+    }
+    if (this.#chars[col] != ch || !this.#styles[col].equals(style)) {
+      this.#chars[col] = ch;
+      this.#styles[col] = style;
+      this.version += 1;
+    }
+  }
+
+  eraseToEnd(fromCol: i32): void {
+    let start = if (fromCol < 0) 0 else fromCol;
+    if (start >= this.#chars.length) {
+      return;
+    }
+    while (this.#chars.length > start) {
+      this.#chars.pop();
+      this.#styles.pop();
+    }
+    this.version += 1;
+  }
+
+  eraseFromStart(throughCol: i32): void {
+    let limit = if (throughCol + 1 < this.#chars.length) {
+      throughCol + 1;
+    } else {
+      this.#chars.length;
+    };
+    var changed = false;
+    var i = 0;
+    while (i < limit) {
+      if (this.#chars[i] != ' ' || !this.#styles[i].isDefault) {
+        this.#chars[i] = ' ';
+        this.#styles[i] = defaultCellStyle;
+        changed = true;
+      }
+      i += 1;
+    }
+    if (changed) {
+      this.version += 1;
+    }
+  }
+
+  clear(): void {
+    if (this.#chars.length > 0) {
+      this.#chars = new GrowableArray<String>();
+      this.#styles = new GrowableArray<CellStyle>();
+      this.version += 1;
+    }
+  }
+
+  /** Visible text of this line with trailing default spaces trimmed. */
+  plainText(): String {
+    var end = this.#chars.length;
+    while (end > 0 && this.#chars[end - 1] == ' ' && this.#styles[end - 1].isDefault) {
+      end -= 1;
+    }
+    if (end == 0) {
+      return '';
+    }
+    let sb = new StringBuilder(end);
+    var i = 0;
+    while (i < end) {
+      sb.append(this.#chars[i]);
+      i += 1;
+    }
+    return sb.toString();
+  }
+
+  /**
+   * Merge contiguous identically styled cells into spans for rendering.
+   *
+   * When `cursorCol >= 0`, the cell at `cursorCol` is emitted as its own
+   * single-column span with `isCursor = true` (extending the row with spaces if
+   * the cursor sits past the last written cell).
+   */
+  toSpans(cursorCol: i32 = -1): Array<TerminalSpan> {
+    var end = this.#chars.length;
+    while (end > 0 && this.#chars[end - 1] == ' ' && this.#styles[end - 1].isDefault) {
+      end -= 1;
+    }
+    if (cursorCol >= 0 && cursorCol + 1 > end) {
+      end = cursorCol + 1;
+    }
+    let spans = new GrowableArray<TerminalSpan>();
+    if (end == 0) {
+      return spans;
+    }
+
+    var i = 0;
+    while (i < end) {
+      if (i == cursorCol) {
+        spans.push(
+          new TerminalSpan(this.charAt(i), 1, this.styleAt(i), true)
+        );
+        i += 1;
+        continue;
+      }
+      let runStyle = this.styleAt(i);
+      let sb = new StringBuilder(16);
+      var cols = 0;
+      while (i < end && i != cursorCol && this.styleAt(i).equals(runStyle)) {
+        sb.append(this.charAt(i));
+        cols += 1;
+        i += 1;
+      }
+      spans.push(new TerminalSpan(sb.toString(), cols, runStyle, false));
+    }
+    return spans;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 & CSI helpers
+// ---------------------------------------------------------------------------
+
+function utf8SequenceLength(b: i32): i32 {
+  if (b >= 0xF0) {
+    return 4;
+  }
+  if (b >= 0xE0) {
+    return 3;
+  }
+  if (b >= 0xC0) {
+    return 2;
+  }
+  return 1;
+}
+
+function parseIntOr(s: String, fallback: i32) {
+  if (s.length == 0) {
+    return fallback;
+  }
+  var value = 0;
+  var i = 0;
+  while (i < s.length) {
+    let b = s.getByteAt(i);
+    if (b < 48 || b > 57) {
+      return fallback;
+    }
+    value = value * 10 + (b - 48);
+    i += 1;
+  }
+  return value;
+}
+
+function splitCsiParams(raw: String) {
+  let result = new GrowableArray<i32>();
+  if (raw.length == 0) {
+    return result;
+  }
+  var start = 0;
+  var i = 0;
+  while (i <= raw.length) {
+    let atEnd = i == raw.length;
+    let isSep = !atEnd && (raw.getByteAt(i) == 59 || raw.getByteAt(i) == 58);
+    if (atEnd || isSep) {
+      let part = raw.sliceBytes(start, i);
+      result.push(parseIntOr(part, 0));
+      start = i + 1;
+    }
+    i += 1;
+  }
+  return result;
+}
+
+let PARSE_GROUND: i32 = 0;
+let PARSE_ESC: i32 = 1;
+let PARSE_CSI: i32 = 2;
+let PARSE_OSC: i32 = 3;
+let PARSE_OSC_ESC: i32 = 4;
+
+// ---------------------------------------------------------------------------
+// TerminalBuffer
+// ---------------------------------------------------------------------------
+
+/**
+ * Stateful terminal screen buffer with scrollback history and streaming
+ * ANSI/VT parser.
+ */
+export final class TerminalBuffer {
+  var #columns: i32;
+  var #rows: i32;
+  #maxScrollback: i32;
+  var #lines = new GrowableArray<TerminalLine>();
+  var #screenTop: i32 = 0;
+  var #cursorRow: i32 = 0;
+  var #cursorCol: i32 = 0;
+  var #pendingWrap: boolean = false;
+  var #cursorVisible: boolean = true;
+  var #style: CellStyle = defaultCellStyle;
+  var #nextLineId: i32 = 1;
+  var #version: i32 = 0;
+
+  var #parseState: i32 = PARSE_GROUND;
+  var #csiBuf = new StringBuilder(32);
+  var #utf8Carry: String = '';
+
+  new(columns: i32 = 80, rows: i32 = 24, maxScrollback: i32 = 2000) : #columns = if (columns > 0) columns else 80, #rows = if (rows > 0) rows else 24, #maxScrollback = if (maxScrollback >= 0) maxScrollback else 0 {
+    this.#lines.push(this.#allocLine());
+  }
+
+  columns: i32 {
+    get {
+      return this.#columns;
+    }
+  }
+
+  rows: i32 {
+    get {
+      return this.#rows;
+    }
+  }
+
+  cursorRow: i32 {
+    get {
+      return this.#cursorRow;
+    }
+  }
+
+  cursorCol: i32 {
+    get {
+      return this.#cursorCol;
+    }
+  }
+
+  cursorAbsRow: i32 {
+    get {
+      return this.#screenTop + this.#cursorRow;
+    }
+  }
+
+  cursorVisible: boolean {
+    get {
+      return this.#cursorVisible;
+    }
+  }
+
+  screenTop: i32 {
+    get {
+      return this.#screenTop;
+    }
+  }
+
+  lineCount: i32 {
+    get {
+      return this.#lines.length;
+    }
+  }
+
+  version: i32 {
+    get {
+      return this.#version;
+    }
+  }
+
+  currentStyle: CellStyle {
+    get {
+      return this.#style;
+    }
+  }
+
+  lineAt(index: i32): TerminalLine {
+    return this.#lines[index];
+  }
+
+  /** All lines from oldest scrollback through the active screen. */
+  lines(): Array<TerminalLine> {
+    return this.#lines;
+  }
+
+  /** Lines in the active viewport (`screenTop .. lineCount`). */
+  visibleLines(): Array<TerminalLine> {
+    let out = new GrowableArray<TerminalLine>();
+    var i = this.#screenTop;
+    while (i < this.#lines.length) {
+      out.push(this.#lines[i]);
+      i += 1;
+    }
+    return out;
+  }
+
+  /** Plain text of all lines (scrollback + active screen), joined by `\n`. */
+  plainText(): String {
+    let sb = new StringBuilder(this.#lines.length * 32);
+    var i = 0;
+    while (i < this.#lines.length) {
+      if (i > 0) {
+        sb.appendByte(10);
+      }
+      sb.append(this.#lines[i].plainText());
+      i += 1;
+    }
+    return sb.toString();
+  }
+
+  /** Plain text of the active viewport (`screenTop..`), joined by `\n`. */
+  screenText(): String {
+    let sb = new StringBuilder(this.#rows * 32);
+    var i = this.#screenTop;
+    while (i < this.#lines.length) {
+      if (i > this.#screenTop) {
+        sb.appendByte(10);
+      }
+      sb.append(this.#lines[i].plainText());
+      i += 1;
+    }
+    return sb.toString();
+  }
+
+  /** Resize the active viewport, clamping cursor position inside bounds. */
+  resize(columns: i32, rows: i32): void {
+    let nextCols = if (columns > 0) columns else 1;
+    let nextRows = if (rows > 0) rows else 1;
+    if (nextCols == this.#columns && nextRows == this.#rows) {
+      return;
+    }
+    let absRow = this.#screenTop + this.#cursorRow;
+    this.#columns = nextCols;
+    this.#rows = nextRows;
+    if (absRow >= this.#screenTop + this.#rows) {
+      this.#screenTop = absRow - this.#rows + 1;
+    }
+    if (this.#screenTop < 0) {
+      this.#screenTop = 0;
+    }
+    this.#cursorRow = absRow - this.#screenTop;
+    if (this.#cursorRow < 0) {
+      this.#cursorRow = 0;
+    }
+    if (this.#cursorRow >= this.#rows) {
+      this.#cursorRow = this.#rows - 1;
+    }
+    if (this.#cursorCol >= this.#columns) {
+      this.#cursorCol = this.#columns - 1;
+    }
+    this.#pendingWrap = false;
+    this.#version += 1;
+  }
+
+  /** Clear scrollback and active screen, moving cursor to (0, 0). */
+  clear(): void {
+    this.#lines = new GrowableArray<TerminalLine>();
+    this.#lines.push(this.#allocLine());
+    this.#screenTop = 0;
+    this.#cursorRow = 0;
+    this.#cursorCol = 0;
+    this.#pendingWrap = false;
+    this.#version += 1;
+  }
+
+  /** Reset parser state, SGR style, cursor visibility, and clear the buffer. */
+  reset(): void {
+    this.#style = defaultCellStyle;
+    this.#cursorVisible = true;
+    this.#parseState = PARSE_GROUND;
+    this.#csiBuf = new StringBuilder(32);
+    this.#utf8Carry = '';
+    this.clear();
+  }
+
+  /** Write a chunk of UTF-8 / ANSI output into the terminal buffer. */
+  write(chunk: String): void {
+    if (chunk.length == 0) {
+      return;
+    }
+    let data = if (this.#utf8Carry.length > 0) {
+      let combined = this.#utf8Carry + chunk;
+      this.#utf8Carry = '';
+      combined;
+    } else {
+      chunk;
+    };
+
+    var i = 0;
+    while (i < data.length) {
+      let b = data.getByteAt(i);
+      if (this.#parseState == PARSE_GROUND) {
+        if (b == 27) {
+          this.#parseState = PARSE_ESC;
+          i += 1;
+        } else if (b == 13) {
+          this.#cursorCol = 0;
+          this.#pendingWrap = false;
+          i += 1;
+        } else if (b == 10 || b == 11 || b == 12) {
+          // Implicit ONLCR: WASI streams emit bare `\n`, so LF also resets column 0.
+          this.#pendingWrap = false;
+          this.#cursorCol = 0;
+          this.#lineFeed();
+          i += 1;
+        } else if (b == 8) {
+          this.#pendingWrap = false;
+          if (this.#cursorCol > 0) {
+            this.#cursorCol -= 1;
+          }
+          i += 1;
+        } else if (b == 9) {
+          this.#pendingWrap = false;
+          let nextTab = (div(this.#cursorCol, 8) + 1) * 8;
+          this.#cursorCol = if (nextTab >= this.#columns) {
+            this.#columns - 1;
+          } else {
+            nextTab;
+          };
+          i += 1;
+        } else if (b < 32 || b == 127) {
+          // Ignore BEL (0x07) and other unhandled C0 controls.
+          i += 1;
+        } else {
+          let seqLen = utf8SequenceLength(b);
+          if (i + seqLen > data.length) {
+            this.#utf8Carry = data.sliceBytes(i, data.length);
+            break;
+          }
+          let ch = data.sliceBytes(i, i + seqLen);
+          this.#putChar(ch);
+          i += seqLen;
+        }
+      } else if (this.#parseState == PARSE_ESC) {
+        if (b == 91) {
+          // '[' -> CSI
+          this.#parseState = PARSE_CSI;
+          this.#csiBuf = new StringBuilder(32);
+        } else if (b == 93) {
+          // ']' -> OSC
+          this.#parseState = PARSE_OSC;
+        } else if (b == 99) {
+          // ESC c -> full reset (RIS)
+          this.#parseState = PARSE_GROUND;
+          this.reset();
+        } else {
+          // Ignore other 2-byte ESC sequences cleanly.
+          this.#parseState = PARSE_GROUND;
+        }
+        i += 1;
+      } else if (this.#parseState == PARSE_CSI) {
+        if (b >= 0x40 && b <= 0x7E) {
+          let params = this.#csiBuf.toString();
+          this.#csiBuf = new StringBuilder(32);
+          this.#parseState = PARSE_GROUND;
+          this.#dispatchCsi(params, b);
+        } else if (b == 27) {
+          // Aborted CSI starting a new ESC.
+          this.#csiBuf = new StringBuilder(32);
+          this.#parseState = PARSE_ESC;
+        } else if (b >= 0x20 && b <= 0x3F) {
+          this.#csiBuf.appendByte(b);
+        } else if (b == 13) {
+          this.#cursorCol = 0;
+          this.#pendingWrap = false;
+        } else if (b == 10) {
+          this.#cursorCol = 0;
+          this.#pendingWrap = false;
+          this.#lineFeed();
+        }
+        i += 1;
+      } else if (this.#parseState == PARSE_OSC) {
+        if (b == 7) {
+          this.#parseState = PARSE_GROUND;
+        } else if (b == 27) {
+          this.#parseState = PARSE_OSC_ESC;
+        }
+        i += 1;
+      } else {
+        // PARSE_OSC_ESC: expecting '\' (ST) to terminate OSC.
+        this.#parseState = PARSE_GROUND;
+        i += 1;
+      }
+    }
+    this.#version += 1;
+  }
+
+  #allocLine(): TerminalLine {
+    let id = this.#nextLineId;
+    this.#nextLineId += 1;
+    return new TerminalLine(id);
+  }
+
+  #ensureCurrentLine(): TerminalLine {
+    let abs = this.#screenTop + this.#cursorRow;
+    while (this.#lines.length <= abs) {
+      this.#lines.push(this.#allocLine());
+    }
+    return this.#lines[abs];
+  }
+
+  #lineFeed(): void {
+    if (this.#cursorRow + 1 < this.#rows) {
+      this.#cursorRow += 1;
+    } else {
+      this.#screenTop += 1;
+      this.#trimScrollback();
+    }
+    this.#ensureCurrentLine();
+  }
+
+  #trimScrollback(): void {
+    if (this.#screenTop <= this.#maxScrollback) {
+      return;
+    }
+    let drop = this.#screenTop - this.#maxScrollback;
+    let kept = new GrowableArray<TerminalLine>();
+    var i = drop;
+    while (i < this.#lines.length) {
+      kept.push(this.#lines[i]);
+      i += 1;
+    }
+    this.#lines = kept;
+    this.#screenTop -= drop;
+  }
+
+  #putChar(ch: String): void {
+    if (this.#pendingWrap) {
+      this.#pendingWrap = false;
+      this.#cursorCol = 0;
+      this.#lineFeed();
+    }
+    let line = this.#ensureCurrentLine();
+    line.setCell(this.#cursorCol, ch, this.#style);
+    if (this.#cursorCol + 1 >= this.#columns) {
+      this.#pendingWrap = true;
+    } else {
+      this.#cursorCol += 1;
+    }
+  }
+
+  #dispatchCsi(rawParams: String, final: i32): void {
+    // Private mode sequences (`CSI ? ... h/l`).
+    if (rawParams.length > 0 && rawParams.getByteAt(0) == 63) {
+      let body = rawParams.sliceBytes(1, rawParams.length);
+      let params = splitCsiParams(body);
+      for (let p in params) {
+        if (p == 25) {
+          if (final == 104) {
+            // 'h' -> DECTCEM show cursor
+            this.#cursorVisible = true;
+          } else if (final == 108) {
+            // 'l' -> DECTCEM hide cursor
+            this.#cursorVisible = false;
+          }
+        }
+      }
+      return;
+    }
+
+    let params = splitCsiParams(rawParams);
+    let p0 = if (params.length > 0) params[0] else 0;
+    let p1 = if (params.length > 1) params[1] else 0;
+
+    if (final == 109) {
+      // 'm' -> SGR
+      this.#applySgr(params);
+    } else if (final == 65) {
+      // 'A' -> CUU (cursor up)
+      this.#pendingWrap = false;
+      let n = if (p0 <= 0) 1 else p0;
+      this.#cursorRow = if (this.#cursorRow - n < 0) 0 else this.#cursorRow - n;
+    } else if (final == 66) {
+      // 'B' -> CUD (cursor down)
+      this.#pendingWrap = false;
+      let n = if (p0 <= 0) 1 else p0;
+      let next = this.#cursorRow + n;
+      this.#cursorRow = if (next >= this.#rows) this.#rows - 1 else next;
+      this.#ensureCurrentLine();
+    } else if (final == 67) {
+      // 'C' -> CUF (cursor forward)
+      this.#pendingWrap = false;
+      let n = if (p0 <= 0) 1 else p0;
+      let next = this.#cursorCol + n;
+      this.#cursorCol = if (next >= this.#columns) this.#columns - 1 else next;
+    } else if (final == 68) {
+      // 'D' -> CUB (cursor back)
+      this.#pendingWrap = false;
+      let n = if (p0 <= 0) 1 else p0;
+      this.#cursorCol = if (this.#cursorCol - n < 0) 0 else this.#cursorCol - n;
+    } else if (final == 69) {
+      // 'E' -> CNL (cursor next line)
+      this.#pendingWrap = false;
+      let n = if (p0 <= 0) 1 else p0;
+      let next = this.#cursorRow + n;
+      this.#cursorRow = if (next >= this.#rows) this.#rows - 1 else next;
+      this.#cursorCol = 0;
+      this.#ensureCurrentLine();
+    } else if (final == 70) {
+      // 'F' -> CPL (cursor previous line)
+      this.#pendingWrap = false;
+      let n = if (p0 <= 0) 1 else p0;
+      this.#cursorRow = if (this.#cursorRow - n < 0) 0 else this.#cursorRow - n;
+      this.#cursorCol = 0;
+    } else if (final == 71) {
+      // 'G' -> CHA (cursor horizontal absolute, 1-based)
+      this.#pendingWrap = false;
+      let target = (if (p0 <= 0) 1 else p0) - 1;
+      this.#cursorCol = if (target < 0) 0 else if (target >= this.#columns) this.#columns - 1 else target;
+    } else if (final == 72 || final == 102) {
+      // 'H' / 'f' -> CUP / HVP (1-based row;col)
+      this.#pendingWrap = false;
+      let row = (if (p0 <= 0) 1 else p0) - 1;
+      let col = (if (p1 <= 0) 1 else p1) - 1;
+      this.#cursorRow = if (row < 0) 0 else if (row >= this.#rows) this.#rows - 1 else row;
+      this.#cursorCol = if (col < 0) 0 else if (col >= this.#columns) this.#columns - 1 else col;
+      this.#ensureCurrentLine();
+    } else if (final == 75) {
+      // 'K' -> EL (erase in line)
+      this.#pendingWrap = false;
+      let line = this.#ensureCurrentLine();
+      if (p0 == 0) {
+        line.eraseToEnd(this.#cursorCol);
+      } else if (p0 == 1) {
+        line.eraseFromStart(this.#cursorCol);
+      } else if (p0 == 2) {
+        line.clear();
+      }
+    } else if (final == 74) {
+      // 'J' -> ED (erase in display)
+      this.#pendingWrap = false;
+      let abs = this.#screenTop + this.#cursorRow;
+      if (p0 == 0) {
+        // Erase from cursor to end of display (used by `Prompts.#redraw`).
+        let line = this.#ensureCurrentLine();
+        line.eraseToEnd(this.#cursorCol);
+        while (this.#lines.length > abs + 1) {
+          this.#lines.pop();
+        }
+      } else if (p0 == 1) {
+        // Erase from start of screen through cursor.
+        var r = this.#screenTop;
+        while (r < abs && r < this.#lines.length) {
+          this.#lines[r].clear();
+          r += 1;
+        }
+        let line = this.#ensureCurrentLine();
+        line.eraseFromStart(this.#cursorCol);
+      } else if (p0 == 2) {
+        // Erase entire active screen (preserving prior scrollback).
+        var r = this.#screenTop;
+        while (r < this.#lines.length) {
+          this.#lines[r].clear();
+          r += 1;
+        }
+        while (this.#lines.length > this.#screenTop + 1) {
+          this.#lines.pop();
+        }
+        this.#cursorRow = 0;
+        this.#cursorCol = 0;
+      } else if (p0 == 3) {
+        // Erase entire screen and scrollback.
+        this.clear();
+      }
+    }
+  }
+
+  #applySgr(params: Array<i32>): void {
+    if (params.length == 0) {
+      this.#style = defaultCellStyle;
+      return;
+    }
+    var flags = this.#style.flags;
+    var fg = this.#style.fg;
+    var bg = this.#style.bg;
+
+    var i = 0;
+    while (i < params.length) {
+      let code = params[i];
+      if (code == 0) {
+        flags = 0;
+        fg = COLOR_DEFAULT;
+        bg = COLOR_DEFAULT;
+      } else if (code == 1) {
+        flags = flags | STYLE_BOLD;
+      } else if (code == 2) {
+        flags = flags | STYLE_DIM;
+      } else if (code == 3) {
+        flags = flags | STYLE_ITALIC;
+      } else if (code == 4) {
+        flags = flags | STYLE_UNDERLINE;
+      } else if (code == 7) {
+        flags = flags | STYLE_INVERSE;
+      } else if (code == 9) {
+        flags = flags | STYLE_STRIKETHROUGH;
+      } else if (code == 22) {
+        flags = flags & ((STYLE_BOLD | STYLE_DIM) ^ -1);
+      } else if (code == 23) {
+        flags = flags & (STYLE_ITALIC ^ -1);
+      } else if (code == 24) {
+        flags = flags & (STYLE_UNDERLINE ^ -1);
+      } else if (code == 27) {
+        flags = flags & (STYLE_INVERSE ^ -1);
+      } else if (code == 29) {
+        flags = flags & (STYLE_STRIKETHROUGH ^ -1);
+      } else if (code >= 30 && code <= 37) {
+        fg = ansiColor(code - 30);
+      } else if (code == 39) {
+        fg = COLOR_DEFAULT;
+      } else if (code >= 40 && code <= 47) {
+        bg = ansiColor(code - 40);
+      } else if (code == 49) {
+        bg = COLOR_DEFAULT;
+      } else if (code >= 90 && code <= 97) {
+        fg = ansiColor(code - 90 + 8);
+      } else if (code >= 100 && code <= 107) {
+        bg = ansiColor(code - 100 + 8);
+      } else if (code == 38 || code == 48) {
+        let isFg = code == 38;
+        if (i + 1 < params.length) {
+          let mode = params[i + 1];
+          if (mode == 5 && i + 2 < params.length) {
+            let c = color256(params[i + 2]);
+            if (isFg) {
+              fg = c;
+            } else {
+              bg = c;
+            }
+            i += 2;
+          } else if (mode == 2 && i + 4 < params.length) {
+            let c = rgbColor(params[i + 2], params[i + 3], params[i + 4]);
+            if (isFg) {
+              fg = c;
+            } else {
+              bg = c;
+            }
+            i += 4;
+          }
+        }
+      }
+      i += 1;
+    }
+    this.#style = new CellStyle(flags, fg, bg);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// VT key encoder (matching `zena-lang:terminal`'s `KeyDecoder`)
+// ---------------------------------------------------------------------------
+
+/** Host-independent keyboard event input for VT encoding and cooked editing. */
+export type VtKeyInput = {
+  key: String,
+  text?: String,
+  shift?: boolean,
+  control?: boolean,
+  alt?: boolean,
+  meta?: boolean,
+};
+
+function makeEsc() {
+  let sb = new StringBuilder(1);
+  sb.appendByte(27);
+  return sb.toString();
+}
+
+function makeByteString(b: i32) {
+  let sb = new StringBuilder(1);
+  sb.appendByte(b);
+  return sb.toString();
+}
+
+let VT_ESC = makeEsc();
+let VT_DEL = makeByteString(127);
+
+/**
+ * Convert a ZenaFX keyboard event into the VT byte sequence expected by
+ * raw-mode terminal applications (including `zena-lang:terminal`'s `KeyDecoder`).
+ *
+ * Returns `null` for modifier-only keys or events with no VT representation.
+ */
+export function encodeVtKey(input: VtKeyInput): String? {
+  let key = input.key;
+  let shift = input.shift ?? false;
+  let control = input.control ?? false;
+  let alt = input.alt ?? false;
+  let meta = input.meta ?? false;
+
+  if (key == 'Paste') {
+    if (let {text} = input) {
+      return if (text.length > 0) text else null;
+    }
+    return null;
+  }
+
+  // Let OS/window Meta shortcuts (Cmd+C, Cmd+V, Cmd+Q, etc.) pass through.
+  if (meta) {
+    return null;
+  }
+
+  // Ctrl+Shift+C / Ctrl+Shift+V are terminal clipboard shortcuts, not VT input.
+  if (control && shift && (key == 'c' || key == 'C' || key == 'v' || key == 'V')) {
+    return null;
+  }
+
+  if (key == 'Enter') {
+    return '\r';
+  }
+  if (key == 'Escape') {
+    return VT_ESC;
+  }
+  if (key == 'Backspace') {
+    return if (alt) `${VT_ESC}${VT_DEL}` else VT_DEL;
+  }
+  if (key == 'Delete') {
+    return `${VT_ESC}[3~`;
+  }
+  if (key == 'Tab') {
+    return if (shift) `${VT_ESC}[Z` else '\t';
+  }
+  if (key == 'ArrowUp') {
+    return `${VT_ESC}[A`;
+  }
+  if (key == 'ArrowDown') {
+    return `${VT_ESC}[B`;
+  }
+  if (key == 'ArrowRight') {
+    return `${VT_ESC}[C`;
+  }
+  if (key == 'ArrowLeft') {
+    return `${VT_ESC}[D`;
+  }
+  if (key == 'Home') {
+    return `${VT_ESC}[H`;
+  }
+  if (key == 'End') {
+    return `${VT_ESC}[F`;
+  }
+  if (key == 'PageUp') {
+    return `${VT_ESC}[5~`;
+  }
+  if (key == 'PageDown') {
+    return `${VT_ESC}[6~`;
+  }
+
+  // Ctrl+<letter> -> ASCII control byte 1..26 (Ctrl+C = 0x03, Ctrl+D = 0x04, ...).
+  if (control && key.length == 1) {
+    let b = key.getByteAt(0);
+    if (b >= 97 && b <= 122) {
+      return makeByteString(b - 96);
+    }
+    if (b >= 65 && b <= 90) {
+      return makeByteString(b - 64);
+    }
+    if (b == 91) {
+      // Ctrl+[ -> ESC
+      return VT_ESC;
+    }
+  }
+
+  if (!control) {
+    if (let {text} = input) {
+      if (text.length > 0) {
+        return if (alt) `${VT_ESC}${text}` else text;
+      }
+    }
+    // Single-character key fallback when `text` was omitted (e.g. Alt+x).
+    if (key.length == 1) {
+      let b = key.getByteAt(0);
+      if (b >= 32 && b < 127) {
+        return if (alt) `${VT_ESC}${key}` else key;
+      }
+    }
+  }
+
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Cooked-mode line editor
+// ---------------------------------------------------------------------------
+
+/** Outcome of feeding a key into `TerminalLineEditor`. */
+export enum LineEditorKind {
+  Ignored,
+  Updated,
+  Submit,
+  Interrupt,
+  Eof,
+  ClearScreen,
+  Tab,
+}
+
+export final class LineEditorAction {
+  kind: LineEditorKind;
+  line: String;
+
+  new(this.kind, this.line = '');
+}
+
+function splitCodepoints(s: String) {
+  let chars = new GrowableArray<String>();
+  var i = 0;
+  while (i < s.length) {
+    let len = utf8SequenceLength(s.getByteAt(i));
+    let end = if (i + len > s.length) s.length else i + len;
+    chars.push(s.sliceBytes(i, end));
+    i = end;
+  }
+  return chars;
+}
+
+function isWordChar(ch: String): boolean {
+  if (ch.length == 0) {
+    return false;
+  }
+  let b = ch.getByteAt(0);
+  if (b >= 48 && b <= 57) {
+    return true;
+  }
+  if (b >= 65 && b <= 90) {
+    return true;
+  }
+  if (b >= 97 && b <= 122) {
+    return true;
+  }
+  return b == 95 || b >= 128;
+}
+
+/**
+ * Line editor for cooked terminal mode with cursor movement, word deletion,
+ * kill-line shortcuts (Ctrl+A/E/U/K/W), paste, and command history.
+ */
+export final class TerminalLineEditor {
+  var #chars = new GrowableArray<String>();
+  var #cursor: i32 = 0;
+  #history = new GrowableArray<String>();
+  var #historyIndex: i32 = -1;
+  var #draft: String = '';
+
+  text: String {
+    get {
+      let sb = new StringBuilder(this.#chars.length);
+      for (let ch in this.#chars) {
+        sb.append(ch);
+      }
+      return sb.toString();
+    }
+  }
+
+  /** Cursor position in Unicode codepoints (matching monospace cell columns). */
+  cursor: i32 {
+    get {
+      return this.#cursor;
+    }
+  }
+
+  length: i32 {
+    get {
+      return this.#chars.length;
+    }
+  }
+
+  history: Array<String> {
+    get {
+      return this.#history;
+    }
+  }
+
+  setText(value: String): void {
+    this.#chars = splitCodepoints(value);
+    this.#cursor = this.#chars.length;
+  }
+
+  clear(): void {
+    this.#chars = new GrowableArray<String>();
+    this.#cursor = 0;
+    this.#historyIndex = -1;
+    this.#draft = '';
+  }
+
+  pushHistory(line: String): void {
+    if (line.length == 0) {
+      return;
+    }
+    if (this.#history.length == 0 || this.#history[this.#history.length - 1] != line) {
+      this.#history.push(line);
+    }
+    this.#historyIndex = -1;
+    this.#draft = '';
+  }
+
+  insert(s: String): boolean {
+    if (s.length == 0) {
+      return false;
+    }
+    let added = splitCodepoints(s);
+    let next = new GrowableArray<String>();
+    var i = 0;
+    while (i < this.#cursor) {
+      next.push(this.#chars[i]);
+      i += 1;
+    }
+    for (let ch in added) {
+      if (ch != '\r' && ch != '\n') {
+        next.push(ch);
+        this.#cursor += 1;
+      }
+    }
+    while (i < this.#chars.length) {
+      next.push(this.#chars[i]);
+      i += 1;
+    }
+    this.#chars = next;
+    return true;
+  }
+
+  #deleteRange(start: i32, end: i32): boolean {
+    if (start >= end || start < 0 || end > this.#chars.length) {
+      return false;
+    }
+    let next = new GrowableArray<String>();
+    var i = 0;
+    while (i < start) {
+      next.push(this.#chars[i]);
+      i += 1;
+    }
+    i = end;
+    while (i < this.#chars.length) {
+      next.push(this.#chars[i]);
+      i += 1;
+    }
+    this.#chars = next;
+    this.#cursor = start;
+    return true;
+  }
+
+  #prevWordBoundary(): i32 {
+    var i = this.#cursor;
+    while (i > 0 && !isWordChar(this.#chars[i - 1])) {
+      i -= 1;
+    }
+    while (i > 0 && isWordChar(this.#chars[i - 1])) {
+      i -= 1;
+    }
+    return i;
+  }
+
+  #nextWordBoundary(): i32 {
+    var i = this.#cursor;
+    while (i < this.#chars.length && !isWordChar(this.#chars[i])) {
+      i += 1;
+    }
+    while (i < this.#chars.length && isWordChar(this.#chars[i])) {
+      i += 1;
+    }
+    return i;
+  }
+
+  historyPrev(): boolean {
+    if (this.#history.length == 0) {
+      return false;
+    }
+    if (this.#historyIndex == -1) {
+      this.#draft = this.text;
+      this.#historyIndex = this.#history.length - 1;
+    } else if (this.#historyIndex > 0) {
+      this.#historyIndex -= 1;
+    } else {
+      return false;
+    }
+    this.setText(this.#history[this.#historyIndex]);
+    return true;
+  }
+
+  historyNext(): boolean {
+    if (this.#historyIndex == -1) {
+      return false;
+    }
+    if (this.#historyIndex + 1 < this.#history.length) {
+      this.#historyIndex += 1;
+      this.setText(this.#history[this.#historyIndex]);
+    } else {
+      this.#historyIndex = -1;
+      this.setText(this.#draft);
+    }
+    return true;
+  }
+
+  handleKey(input: VtKeyInput): LineEditorAction {
+    let key = input.key;
+    let control = input.control ?? false;
+    let alt = input.alt ?? false;
+    let meta = input.meta ?? false;
+
+    if (key == 'Paste') {
+      if (let {text} = input) {
+        if (this.insert(text)) {
+          return new LineEditorAction(LineEditorKind.Updated);
+        }
+      }
+      return new LineEditorAction(LineEditorKind.Ignored);
+    }
+
+    if (meta) {
+      return new LineEditorAction(LineEditorKind.Ignored);
+    }
+
+    if (control) {
+      if (key == 'c' || key == 'C') {
+        if (input.shift ?? false) {
+          return new LineEditorAction(LineEditorKind.Ignored);
+        }
+        this.clear();
+        return new LineEditorAction(LineEditorKind.Interrupt);
+      }
+      if (key == 'd' || key == 'D') {
+        if (this.#chars.length == 0) {
+          return new LineEditorAction(LineEditorKind.Eof);
+        }
+        if (this.#cursor < this.#chars.length) {
+          this.#deleteRange(this.#cursor, this.#cursor + 1);
+          return new LineEditorAction(LineEditorKind.Updated);
+        }
+        return new LineEditorAction(LineEditorKind.Ignored);
+      }
+      if (key == 'a' || key == 'A') {
+        this.#cursor = 0;
+        return new LineEditorAction(LineEditorKind.Updated);
+      }
+      if (key == 'e' || key == 'E') {
+        this.#cursor = this.#chars.length;
+        return new LineEditorAction(LineEditorKind.Updated);
+      }
+      if (key == 'u' || key == 'U') {
+        if (this.#deleteRange(0, this.#cursor)) {
+          return new LineEditorAction(LineEditorKind.Updated);
+        }
+        return new LineEditorAction(LineEditorKind.Ignored);
+      }
+      if (key == 'k' || key == 'K') {
+        if (this.#deleteRange(this.#cursor, this.#chars.length)) {
+          return new LineEditorAction(LineEditorKind.Updated);
+        }
+        return new LineEditorAction(LineEditorKind.Ignored);
+      }
+      if (key == 'w' || key == 'W') {
+        let start = this.#prevWordBoundary();
+        if (this.#deleteRange(start, this.#cursor)) {
+          return new LineEditorAction(LineEditorKind.Updated);
+        }
+        return new LineEditorAction(LineEditorKind.Ignored);
+      }
+      if (key == 'l' || key == 'L') {
+        return new LineEditorAction(LineEditorKind.ClearScreen);
+      }
+      if (key == 'ArrowLeft') {
+        this.#cursor = this.#prevWordBoundary();
+        return new LineEditorAction(LineEditorKind.Updated);
+      }
+      if (key == 'ArrowRight') {
+        this.#cursor = this.#nextWordBoundary();
+        return new LineEditorAction(LineEditorKind.Updated);
+      }
+      return new LineEditorAction(LineEditorKind.Ignored);
+    }
+
+    if (key == 'Enter') {
+      let submitted = this.text;
+      this.clear();
+      return new LineEditorAction(LineEditorKind.Submit, submitted);
+    }
+    if (key == 'Tab') {
+      return new LineEditorAction(LineEditorKind.Tab);
+    }
+    if (key == 'Backspace') {
+      if (alt) {
+        let start = this.#prevWordBoundary();
+        if (this.#deleteRange(start, this.#cursor)) {
+          return new LineEditorAction(LineEditorKind.Updated);
+        }
+        return new LineEditorAction(LineEditorKind.Ignored);
+      }
+      if (this.#cursor > 0) {
+        this.#deleteRange(this.#cursor - 1, this.#cursor);
+        return new LineEditorAction(LineEditorKind.Updated);
+      }
+      return new LineEditorAction(LineEditorKind.Ignored);
+    }
+    if (key == 'Delete') {
+      if (this.#cursor < this.#chars.length) {
+        this.#deleteRange(this.#cursor, this.#cursor + 1);
+        return new LineEditorAction(LineEditorKind.Updated);
+      }
+      return new LineEditorAction(LineEditorKind.Ignored);
+    }
+    if (key == 'ArrowLeft') {
+      if (alt) {
+        this.#cursor = this.#prevWordBoundary();
+      } else if (this.#cursor > 0) {
+        this.#cursor -= 1;
+      }
+      return new LineEditorAction(LineEditorKind.Updated);
+    }
+    if (key == 'ArrowRight') {
+      if (alt) {
+        this.#cursor = this.#nextWordBoundary();
+      } else if (this.#cursor < this.#chars.length) {
+        this.#cursor += 1;
+      }
+      return new LineEditorAction(LineEditorKind.Updated);
+    }
+    if (key == 'Home') {
+      this.#cursor = 0;
+      return new LineEditorAction(LineEditorKind.Updated);
+    }
+    if (key == 'End') {
+      this.#cursor = this.#chars.length;
+      return new LineEditorAction(LineEditorKind.Updated);
+    }
+    if (key == 'ArrowUp') {
+      if (this.historyPrev()) {
+        return new LineEditorAction(LineEditorKind.Updated);
+      }
+      return new LineEditorAction(LineEditorKind.Ignored);
+    }
+    if (key == 'ArrowDown') {
+      if (this.historyNext()) {
+        return new LineEditorAction(LineEditorKind.Updated);
+      }
+      return new LineEditorAction(LineEditorKind.Ignored);
+    }
+
+    if (!alt) {
+      if (let {text} = input) {
+        if (this.insert(text)) {
+          return new LineEditorAction(LineEditorKind.Updated);
+        }
+      }
+    }
+    return new LineEditorAction(LineEditorKind.Ignored);
+  }
+}
