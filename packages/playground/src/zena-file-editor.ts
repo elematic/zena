@@ -548,7 +548,10 @@ export class ZenaFileEditor extends PlaygroundConnectedElement {
     if (file.endsWith('.json')) {
       return html`<cm-lang-json></cm-lang-json>`;
     }
-    return html`<cm-lang-zena></cm-lang-zena>`;
+    if (file.endsWith('.zena') || !/\.[a-z0-9]+$/i.test(file)) {
+      return html`<cm-lang-zena></cm-lang-zena>`;
+    }
+    return nothing;
   }
 
   override render() {

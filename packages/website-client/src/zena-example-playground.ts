@@ -9,6 +9,9 @@ interface ExampleItem {
   id: string;
   title: string;
   category?: string;
+  description?: string;
+  href?: string;
+  linkLabel?: string;
   files: Record<string, string>;
   currentFiles: Record<string, string>;
   allowUnused?: boolean;
@@ -86,6 +89,57 @@ export class ZenaExamplePlayground extends BehaviorElement {
     const signal = this.disconnectedSignal;
     const id = `example-pg-${examplePlaygroundCount++}`;
     const isFullpage = this.hasAttribute('fullpage');
+    const storageKey = this.getAttribute('storage-key') || undefined;
+    const customSidebarTitle = this.getAttribute('sidebar-title') || 'Examples';
+
+    const loadSavedFiles = (
+      slug: string,
+      defaults: Record<string, string>,
+    ): Record<string, string> => {
+      if (!storageKey) return {...defaults};
+      try {
+        const raw = window.localStorage.getItem(
+          `zena-playground:${storageKey}:${slug}`,
+        );
+        if (!raw) return {...defaults};
+        const parsed: unknown = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const merged: Record<string, string> = {...defaults};
+          for (const [k, v] of Object.entries(
+            parsed as Record<string, unknown>,
+          )) {
+            if (typeof v === 'string') {
+              merged[k] = v;
+            }
+          }
+          return merged;
+        }
+      } catch {
+        // Ignore storage errors (private mode, quota, invalid JSON).
+      }
+      return {...defaults};
+    };
+
+    const saveFiles = (slug: string, files: Record<string, string>) => {
+      if (!storageKey) return;
+      try {
+        window.localStorage.setItem(
+          `zena-playground:${storageKey}:${slug}`,
+          JSON.stringify(files),
+        );
+      } catch {
+        // Ignore storage errors.
+      }
+    };
+
+    const clearSavedFiles = (slug: string) => {
+      if (!storageKey) return;
+      try {
+        window.localStorage.removeItem(`zena-playground:${storageKey}:${slug}`);
+      } catch {
+        // Ignore storage errors.
+      }
+    };
 
     // Extract all example definitions
     this.examples = figures.map((figure, i) => {
@@ -93,6 +147,11 @@ export class ZenaExamplePlayground extends BehaviorElement {
       const title = caption?.textContent?.trim() || `Example ${i + 1}`;
       const slug = figure.id || `example-${slugify(title)}`;
       const category = figure.getAttribute('category') || undefined;
+      const href = figure.getAttribute('data-href') || undefined;
+      const linkLabel =
+        figure.getAttribute('data-link-label') || 'Open challenge';
+      const descEl = figure.querySelector(':scope > p');
+      const description = descEl?.textContent?.trim() || undefined;
       const allowUnused =
         figure.hasAttribute('allow-unused') ||
         figure.hasAttribute('allow-unused-variables') ||
@@ -113,7 +172,8 @@ export class ZenaExamplePlayground extends BehaviorElement {
           const rawText = (script.textContent ?? '')
             .replace(/<\\\/script>/gi, '</script>')
             .replace(/&lt;\\?\/script(?:>|&gt;)/gi, '</script>');
-          files[filename] = unindent(rawText);
+          const preserveWhitespace = script.hasAttribute('preserve-whitespace');
+          files[filename] = preserveWhitespace ? rawText : unindent(rawText);
         }
       } else {
         const codeEl =
@@ -137,8 +197,11 @@ export class ZenaExamplePlayground extends BehaviorElement {
         id: slug,
         title,
         category,
+        description,
+        href,
+        linkLabel,
         files: {...files},
-        currentFiles: {...files},
+        currentFiles: loadSavedFiles(slug, files),
         allowUnused,
         preview,
       };
@@ -149,6 +212,11 @@ export class ZenaExamplePlayground extends BehaviorElement {
     let tabs: HTMLButtonElement[] = [];
     let select: HTMLSelectElement | undefined;
     let playground: ZenaPlayground;
+    let headerBar: HTMLElement | undefined;
+    let headerTitle: HTMLElement | undefined;
+    let headerDesc: HTMLElement | undefined;
+    let headerLink: HTMLAnchorElement | undefined;
+    let resetBtn: HTMLButtonElement | undefined;
 
     if (isFullpage) {
       wrapper.className = 'example-playground-wrapper is-fullpage';
@@ -168,7 +236,7 @@ export class ZenaExamplePlayground extends BehaviorElement {
 
       const sidebarTitle = document.createElement('span');
       sidebarTitle.className = 'example-sidebar-title';
-      sidebarTitle.textContent = 'Examples';
+      sidebarTitle.textContent = customSidebarTitle;
 
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
@@ -247,6 +315,42 @@ export class ZenaExamplePlayground extends BehaviorElement {
       toggleBtn.setAttribute('title', 'Open examples');
       toggleBtn.setAttribute('aria-label', 'Open examples');
 
+      // Optional per-example header bar (shown when an example has a link,
+      // description, or persistent storage).
+      headerBar = document.createElement('div');
+      headerBar.className = 'example-header-bar';
+      headerBar.hidden = true;
+
+      const headerInfo = document.createElement('div');
+      headerInfo.className = 'example-header-info';
+
+      headerTitle = document.createElement('span');
+      headerTitle.className = 'example-header-title';
+
+      headerDesc = document.createElement('span');
+      headerDesc.className = 'example-header-description';
+
+      headerInfo.append(headerTitle, headerDesc);
+
+      const headerActions = document.createElement('div');
+      headerActions.className = 'example-header-actions';
+
+      headerLink = document.createElement('a');
+      headerLink.className = 'example-header-link';
+      headerLink.target = '_blank';
+      headerLink.rel = 'noopener noreferrer';
+      headerLink.hidden = true;
+
+      resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.className = 'example-header-reset';
+      resetBtn.textContent = 'Reset';
+      resetBtn.title = 'Restore starter files for this puzzle';
+      resetBtn.hidden = !storageKey;
+
+      headerActions.append(headerLink, resetBtn);
+      headerBar.append(headerInfo, headerActions);
+
       playground = document.createElement('zena-playground') as ZenaPlayground;
       playground.id = `${id}-playground`;
       playground.setAttribute('tabs', 'always');
@@ -256,7 +360,7 @@ export class ZenaExamplePlayground extends BehaviorElement {
       }
       playground.append(toggleBtn);
 
-      playgroundPane.append(playground);
+      playgroundPane.append(headerBar, playground);
       wrapper.append(backdrop, sidebar, playgroundPane);
 
       const toggleSidebar = (open: boolean) => {
@@ -448,6 +552,22 @@ export class ZenaExamplePlayground extends BehaviorElement {
 
       const activeExample = this.examples[index];
       if (activeExample) {
+        if (headerBar && headerTitle && headerDesc && headerLink) {
+          const showHeader = Boolean(
+            activeExample.href || activeExample.description || storageKey,
+          );
+          headerBar.hidden = !showHeader;
+          headerTitle.textContent = activeExample.title;
+          headerDesc.textContent = activeExample.description ?? '';
+          headerDesc.hidden = !activeExample.description;
+          if (activeExample.href) {
+            headerLink.href = activeExample.href;
+            headerLink.textContent = `${activeExample.linkLabel ?? 'Open challenge'} ↗`;
+            headerLink.hidden = false;
+          } else {
+            headerLink.hidden = true;
+          }
+        }
         playground.preview = !!activeExample.preview;
         playground.files = {...activeExample.currentFiles};
         playground.allowUnusedVariables = !!activeExample.allowUnused;
@@ -493,7 +613,21 @@ export class ZenaExamplePlayground extends BehaviorElement {
             fileMap[f.name] = f.content;
           }
           currentExample.currentFiles = fileMap;
+          saveFiles(currentExample.id, fileMap);
         }
+      },
+      {signal},
+    );
+
+    resetBtn?.addEventListener(
+      'click',
+      () => {
+        const currentExample = this.examples[this.activeIndex];
+        if (!currentExample) return;
+        clearSavedFiles(currentExample.id);
+        currentExample.currentFiles = {...currentExample.files};
+        playground.files = {...currentExample.files};
+        playground.clearConsole();
       },
       {signal},
     );

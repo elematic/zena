@@ -119,6 +119,11 @@ export interface ZenaImports {
       }
     >
   >;
+  /**
+   * Initial files for `zena:fs` on the `zena-js` target, mapping virtual paths
+   * (such as `'input.txt'`) to their UTF-8 text contents.
+   */
+  files?: Record<string, string>;
   [key: string]: any;
 }
 
@@ -1272,6 +1277,12 @@ export function createImports(userImports: ZenaImports = {}): ZenaImportObject {
     fetch: userImports.fetch,
     overrides: webOverrides,
   });
+  const fsEntries = Object.entries(userImports.files ?? {});
+  const fsImports = {
+    count: () => fsEntries.length,
+    path: (index: number) => fsEntries[index]?.[0] ?? '',
+    content: (index: number) => fsEntries[index]?.[1] ?? '',
+  };
   const promiseHost = createPromiseHost(() => instanceExports, pending);
   const defaultImports: Record<string, Record<string, unknown>> = {
     env: envImports,
@@ -1283,6 +1294,7 @@ export function createImports(userImports: ZenaImports = {}): ZenaImportObject {
     'zena:host:number': numberImports,
     'zena:host:url': urlImports,
     'zena:host:random': randomImports,
+    'zena:host:fs': fsImports,
   };
   if (userImports.web !== false) {
     defaultImports.web = webHost.imports;
@@ -1291,6 +1303,7 @@ export function createImports(userImports: ZenaImports = {}): ZenaImportObject {
   const {
     asyncImports,
     fetch: _fetch,
+    files: _files,
     web: _web,
     // Read by `instantiate` when it compiles; not an import module.
     importedStringConstants: _importedStringConstants,
@@ -1324,6 +1337,10 @@ export function createImports(userImports: ZenaImports = {}): ZenaImportObject {
     'zena:host:random': {
       ...defaultImports['zena:host:random'],
       ...userImports['zena:host:random'],
+    },
+    'zena:host:fs': {
+      ...defaultImports['zena:host:fs'],
+      ...userImports['zena:host:fs'],
     },
   };
   if (userImports.web !== false) {

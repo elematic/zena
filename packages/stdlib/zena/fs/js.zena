@@ -1,0 +1,139 @@
+/**
+ * File system access for the `zena-js` target, backed by an in-memory
+ * `VirtualFilesystem` seeded from the host's `zena:host:fs` imports.
+ *
+ * Exposes the same `Filesystem` interface, `FsError` hierarchy,
+ * `VirtualFilesystem`, `defaultFilesystem`, and top-level convenience
+ * functions as `fs/component.zena`, so programs using `readFile('input.txt')`
+ * run identically in the browser playground and on the CLI.
+ */
+
+import { Path } from 'zena:path';
+import {
+  AccessError, AlreadyExistsError, BadDescriptorError, DescriptorFlags,
+  DirEntry, FileStat, FileType, Filesystem, FsError, GlobOptions,
+  InvalidArgumentError, InvalidSeekError, IoError, IsDirectoryError,
+  NameTooLongError, NoSpaceError, NotDirectoryError, NotEmptyError,
+  NotFoundError, NotPermittedError, ReadOnlyError, TooManyLinksError,
+} from './types.zena';
+import { VirtualFilesystem, VirtualFilesystemOptions } from './virtual.zena';
+
+export {
+  AccessError, AlreadyExistsError, BadDescriptorError, DescriptorFlags,
+  DirEntry, FileStat, FileType, Filesystem, FsError, GlobOptions,
+  InvalidArgumentError, InvalidSeekError, IoError, IsDirectoryError,
+  NameTooLongError, NoSpaceError, NotDirectoryError, NotEmptyError,
+  NotFoundError, NotPermittedError, ReadOnlyError, TooManyLinksError,
+} from './types.zena';
+export { VirtualFilesystem, VirtualFilesystemOptions } from './virtual.zena';
+
+@external("zena:host:fs", "count")
+declare function __fs_count(): i32;
+
+@external("zena:host:fs", "path")
+declare function __fs_path(index: i32): externref;
+
+@external("zena:host:fs", "content")
+declare function __fs_content(index: i32): externref;
+
+function createHostFilesystem(): VirtualFilesystem {
+  let fs = new VirtualFilesystem();
+  let count = __fs_count();
+  for (let i in 0..count) {
+    let path = String.fromHandle(__fs_path(i));
+    let content = String.fromHandle(__fs_content(i));
+    fs.addFile(new Path(path), content);
+  }
+  return fs;
+}
+
+/**
+ * The default `Filesystem`, backed by a `VirtualFilesystem` populated from
+ * the host's initial file map.
+ */
+export let defaultFilesystem = createHostFilesystem();
+
+// ============================================================================
+// High-Level Convenience Functions
+// ============================================================================
+
+/** The contents of a file, as text. */
+export async function readFile(path: String): Future<String> {
+  return await defaultFilesystem.readFile(new Path(path));
+}
+
+/** The contents of a file, as bytes. */
+export async function readFileBytes(path: String): Future<FixedArray<u8>> {
+  return await defaultFilesystem.readFileBytes(new Path(path));
+}
+
+/** Write text to a file, creating or truncating it. */
+export async function writeFile(path: String, content: String): Future<void> {
+  await defaultFilesystem.writeFile(new Path(path), content);
+}
+
+/** Write bytes to a file, creating or truncating it. */
+export async function writeFileBytes(path: String, content: FixedArray<u8>): Future<void> {
+  await defaultFilesystem.writeFileBytes(new Path(path), content);
+}
+
+/** The entries of a directory. */
+export async function listDir(path: String): Future<Array<DirEntry>> {
+  return await defaultFilesystem.listDir(new Path(path));
+}
+
+/** Whether anything exists at a path. */
+export async function exists(path: String): Future<boolean> {
+  return await defaultFilesystem.exists(new Path(path));
+}
+
+/** Whether a regular file exists at a path. */
+export async function isFile(path: String): Future<boolean> {
+  return await defaultFilesystem.isFile(new Path(path));
+}
+
+/** Whether a directory exists at a path. */
+export async function isDirectory(path: String): Future<boolean> {
+  return await defaultFilesystem.isDirectory(new Path(path));
+}
+
+/** Create a directory. */
+export async function mkdir(path: String): Future<void> {
+  await defaultFilesystem.mkdir(new Path(path));
+}
+
+/** Remove a file. */
+export async function unlink(path: String): Future<void> {
+  await defaultFilesystem.unlink(new Path(path));
+}
+
+/** Move a file or directory. */
+export async function rename(from: String, to: String): Future<void> {
+  await defaultFilesystem.rename(new Path(from), new Path(to));
+}
+
+/** The metadata of a path. */
+export async function stat(path: String): Future<FileStat> {
+  return await defaultFilesystem.stat(new Path(path));
+}
+
+/** Remove an empty directory. */
+export async function rmdir(path: String): Future<void> {
+  await defaultFilesystem.rmdir(new Path(path));
+}
+
+/**
+ * The paths under `options.cwd` matching a glob pattern, sorted. A
+ * pattern with no wildcard names one path, reported if it exists.
+ */
+export async function glob(
+  pattern: String,
+  options: GlobOptions | null = null
+): Future<Array<String>> {
+  let matched = await defaultFilesystem.glob(pattern, options);
+  let out = new GrowableArray<String>(matched.length);
+  for (let p in matched) {
+    out.push(p.value);
+  }
+  return out;
+}

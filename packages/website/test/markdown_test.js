@@ -114,4 +114,25 @@ describe('markdown custom element parsing', async () => {
       `Expected at least ${figureMatches.length} code blocks or sample scripts, but found ${codeBlockMatches.length}`,
     );
   });
+
+  it('parses all figures in aoc-2026-puzzles.njk with main.zena and input.txt scripts', async () => {
+    const {readFile} = await import('node:fs/promises');
+    const puzzlesPath = new URL(
+      '../src/_includes/aoc-2026-puzzles.njk',
+      import.meta.url,
+    );
+    const content = await readFile(puzzlesPath, 'utf8');
+    const html = md.render(
+      `<zena-example-playground fullpage sidebar-title="Advent of Code 2026" storage-key="aoc-2026">\n${content}\n</zena-example-playground>`,
+    );
+
+    assert.doesNotMatch(html, /```zena/);
+    const figureMatches = html.match(/<figure[^>]*>/g) || [];
+    assert.ok(
+      figureMatches.length >= 2,
+      'Expected puzzle figures in aoc-2026-puzzles.njk',
+    );
+    assert.match(html, /filename="main\.zena"/);
+    assert.match(html, /filename="input\.txt"/);
+  });
 });
