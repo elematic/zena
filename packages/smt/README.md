@@ -95,6 +95,22 @@ rules each look at one operation: an argument that is zero, one or all
 ones, two arguments that are the same term or each other's negation, a
 slice of a slice, constants in a chain of additions.
 
+Two rules are there for formulas about a loop that counts, where one
+side is the other a step later:
+
+```zena
+// x * y + y: the product of the two unknowns is `x * y` again
+rewriter.rewrite(terms.multiply(terms.add(x, one), y));
+// x + z: what a sum adds and subtracts cancels
+rewriter.rewrite(terms.add(terms.add(x, y), terms.subtract(z, y)));
+```
+
+- A constant added to one factor of a product is multiplied out. A sum
+  of two unknowns is not: `(a + b) * (c + d)` is one multiplier, and
+  four when multiplied out.
+- A sum of up to sixteen terms drops each term it both adds and
+  subtracts, and keeps one constant.
+
 One rule looks at more. An equality between two sums or products is
 decided by multiplying both sides out as polynomials, with coefficients
 modulo 2 to the width:
@@ -110,7 +126,7 @@ rewriter.rewrite(terms.equal(terms.multiply(terms.add(x, one), y), terms.add(ter
   divisor, so `(x / y) * y + x % y == x` is decided too.
 - Anything that is not a sum, product, negation, shift left by a
   constant or remainder is one unknown of the polynomial.
-- The rule only answers equalities. No term is replaced by its
+- The rule only answers equalities. It replaces no term by its
   multiplied-out form, which would be a larger circuit.
 
 ## What is fast and what is not

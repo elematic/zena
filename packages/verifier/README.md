@@ -108,9 +108,6 @@ report says when that may be the case.
   An unmarked invariant is relied on whether or not it was proved,
   because the program checks it. A `debug` one is not relied on, even
   when it is proved.
-- **Products taken apart.** An invariant like `q * b + rest == a` is
-  kept by `q += 1; rest -= b;` because `(q + 1) * b` is `q * b + b`.
-  The solver does not multiply that out, and gives up at its limit.
 - **What a call returns.** A callee's clauses are not used yet.
 - **Fields, array elements, strings, floats, references.**
 

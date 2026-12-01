@@ -32,6 +32,9 @@ import {Term, TermKind, Terms} from './term.zena';
 
 let NOT_REWRITTEN = -1;
 
+/** How many terms a sum may have for `#cancelled` to look at it, and how deep it may nest. */
+let SUM_LIMIT = 16;
+
 /** Rewrites the terms of one `Terms`, and remembers what each became. */
 export final class Rewriter {
   #terms: Terms;
@@ -432,6 +435,9 @@ export final class Rewriter {
     if (this.#isOppositeBy(TermKind.Negate, a, b)) {
       return this.#zero(terms.width(a));
     }
+    if (let (true, sum) = this.#cancelled(a, b, false)) {
+      return sum;
+    }
     // (x + c) + d is x + (c + d), so a chain of constant steps is one step.
     if (terms.isConstant(b) && terms.kind(a) == TermKind.Add) {
       let merged = this.#addConstantInto(a, b);
@@ -478,7 +484,108 @@ export final class Rewriter {
     if (terms.isConstant(b)) {
       return this.#add(a, this.#folded(terms.negate(b)));
     }
+    if (let (true, sum) = this.#cancelled(a, b, true)) {
+      return sum;
+    }
     return terms.subtract(a, b);
+  }
+
+  /**
+   * `a + b`, or `a - b` when `subtracts`, with what cancels left out: a
+   * term that the sum both adds and subtracts, as `b` in
+   * `(m + b) + (rest - b)`, and all constants but one. Nothing, when
+   * the sum has no such terms or more than `SUM_LIMIT` terms.
+   *
+   * Without this a solver compares the adders bit by bit: the sum above
+   * equal to `m + rest` took 12,000 conflicts at 32 bits.
+   */
+  #cancelled(a: Term, b: Term, subtracts: boolean): inline (true, Term) | (false, _) {
+    let terms = this.#terms;
+    let parts = new GrowableArray<Term>();
+    let isSubtracted = new GrowableArray<boolean>();
+    if (
+      !this.#flattenSum(a, false, 0, parts, isSubtracted) ||
+      !this.#flattenSum(b, subtracts, 0, parts, isSubtracted)
+    ) {
+      return (false, _);
+    }
+    let isKept = new FixedArray<boolean>(parts.length, true);
+    var constant = 0 as i64;
+    var constants = 0;
+    var hasCancelled = false;
+    for (var i = 0; i < parts.length; i += 1) {
+      if (terms.isConstant(parts[i])) {
+        let value = terms.constantValue(parts[i]);
+        constant = if (isSubtracted[i]) constant - value else constant + value;
+        constants += 1;
+        isKept[i] = false;
+      }
+    }
+    for (var i = 0; i < parts.length; i += 1) {
+      for (var j = i + 1; isKept[i] && j < parts.length; j += 1) {
+        if (isKept[j] && parts[i] == parts[j] && isSubtracted[i] != isSubtracted[j]) {
+          isKept[i] = false;
+          isKept[j] = false;
+          hasCancelled = true;
+        }
+      }
+    }
+    if (!hasCancelled && constants < 2) {
+      return (false, _);
+    }
+    // What is left: the added terms, the constant, then the subtracted
+    // terms. None of them cancel, so building the sum with the rules
+    // does not come back here.
+    let width = terms.width(a);
+    var sum = this.#zero(width);
+    for (var i = 0; i < parts.length; i += 1) {
+      if (isKept[i] && !isSubtracted[i]) {
+        sum = this.#add(sum, parts[i]);
+      }
+    }
+    sum = this.#add(sum, terms.bitVectorConstant(constant, width));
+    for (var i = 0; i < parts.length; i += 1) {
+      if (isKept[i] && isSubtracted[i]) {
+        sum = this.#subtract(sum, parts[i]);
+      }
+    }
+    return (true, sum);
+  }
+
+  /**
+   * Adds to `parts` the terms `term` is a sum of, each with whether the
+   * sum subtracts it. False when there are more than `SUM_LIMIT`, or
+   * the sum is nested deeper than that.
+   */
+  #flattenSum(
+    term: Term,
+    subtracts: boolean,
+    depth: i32,
+    parts: GrowableArray<Term>,
+    isSubtracted: GrowableArray<boolean>,
+  ): boolean {
+    let terms = this.#terms;
+    if (depth > SUM_LIMIT) {
+      return false;
+    }
+    let kind = terms.kind(term);
+    if (kind == TermKind.Add) {
+      return this.#flattenSum(terms.first(term), subtracts, depth + 1, parts, isSubtracted) &&
+        this.#flattenSum(terms.second(term), subtracts, depth + 1, parts, isSubtracted);
+    }
+    if (kind == TermKind.Subtract) {
+      return this.#flattenSum(terms.first(term), subtracts, depth + 1, parts, isSubtracted) &&
+        this.#flattenSum(terms.second(term), !subtracts, depth + 1, parts, isSubtracted);
+    }
+    if (kind == TermKind.Negate) {
+      return this.#flattenSum(terms.first(term), !subtracts, depth + 1, parts, isSubtracted);
+    }
+    if (parts.length >= SUM_LIMIT) {
+      return false;
+    }
+    parts.push(term);
+    isSubtracted.push(subtracts);
+    return true;
   }
 
   #multiply(a: Term, b: Term): Term {
@@ -492,7 +599,38 @@ export final class Rewriter {
     if (this.#isValue(b, 1)) {
       return a;
     }
+    // (x + c) * y is x * y + c * y. The one multiplier of two unknowns
+    // stays one, and it becomes `x * y`, the product a formula about `x`
+    // and `y` is likely to hold already: a loop that counts `x` up by
+    // one keeps an invariant about `x * y`.
+    if (!terms.isConstant(b)) {
+      if (let (true, multiplied) = this.#multiplyOutConstant(a, b)) {
+        return multiplied;
+      }
+    }
+    if (!terms.isConstant(a)) {
+      if (let (true, multiplied) = this.#multiplyOutConstant(b, a)) {
+        return multiplied;
+      }
+    }
     return this.#folded(terms.multiply(a, b));
+  }
+
+  /** `sum * factor` multiplied out, when `sum` is `x + c` for a constant `c`. */
+  #multiplyOutConstant(sum: Term, factor: Term): inline (true, Term) | (false, _) {
+    let terms = this.#terms;
+    if (terms.kind(sum) != TermKind.Add) {
+      return (false, _);
+    }
+    let first = terms.first(sum);
+    let second = terms.second(sum);
+    if (terms.isConstant(first)) {
+      return (true, this.#add(this.#multiply(second, factor), this.#multiply(first, factor)));
+    }
+    if (terms.isConstant(second)) {
+      return (true, this.#add(this.#multiply(first, factor), this.#multiply(second, factor)));
+    }
+    return (false, _);
   }
 
   /** The four divisions and remainders, by a divisor of one or zero. */

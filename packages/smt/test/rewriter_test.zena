@@ -135,6 +135,85 @@ export let tests = suite('zena-lang:smt/rewriter', () => {
     isFalse(f.gives(terms.unsignedDivide(f.x, f.zero), f.x));
   });
 
+  test('an added constant is multiplied out of a product', () => {
+    let f = new Fixture();
+    let terms = f.terms;
+    let product = terms.multiply(f.x, f.y);
+    // (x + 1) * y is x * y + y, on either side of the product.
+    isTrue(f.gives(terms.multiply(terms.add(f.x, f.one), f.y), terms.add(product, f.y)));
+    isTrue(f.gives(terms.multiply(f.y, terms.add(f.one, f.x)), terms.add(product, f.y)));
+    // (x + 3) * y is x * y + 3 * y: still one product of two unknowns.
+    isTrue(
+      f.gives(
+        terms.multiply(terms.add(f.x, f.byte(3)), f.y),
+        terms.add(product, terms.multiply(f.byte(3), f.y)),
+      ),
+    );
+    // A sum of two unknowns is left alone: multiplied out it is two products.
+    let twoUnknowns = terms.multiply(terms.add(f.x, f.y), f.y);
+    isTrue(f.gives(twoUnknowns, twoUnknowns));
+    // So is a sum times a constant, which is one multiplication by a constant.
+    let scaled = terms.multiply(f.byte(3), terms.add(f.x, f.one));
+    isTrue(f.gives(scaled, scaled));
+  });
+
+  test('what a sum adds and subtracts cancels', () => {
+    let f = new Fixture();
+    let terms = f.terms;
+    let z = terms.variable('z', Sort.bitVector(8));
+    // (x + y) + (z - y) is x + z.
+    isTrue(f.gives(terms.add(terms.add(f.x, f.y), terms.subtract(z, f.y)), terms.add(f.x, z)));
+    // (x + y) - y is x, and x - (x + y) is -y.
+    isTrue(f.gives(terms.subtract(terms.add(f.x, f.y), f.y), f.x));
+    isTrue(f.gives(terms.subtract(f.x, terms.add(f.x, f.y)), terms.negate(f.y)));
+    // (x - y) + (y - x) is zero.
+    isTrue(f.gives(terms.add(terms.subtract(f.x, f.y), terms.subtract(f.y, f.x)), f.zero));
+    // Constants on both sides become one: (x + 1) + (y - 1) is x + y.
+    isTrue(
+      f.gives(
+        terms.add(terms.add(f.x, f.one), terms.subtract(f.y, f.one)),
+        terms.add(f.x, f.y),
+      ),
+    );
+    isTrue(
+      f.gives(
+        terms.add(terms.add(f.x, f.byte(3)), terms.add(f.y, f.byte(4))),
+        terms.add(terms.add(f.x, f.y), f.byte(7)),
+      ),
+    );
+    // A term added twice stays: x + x is not zero.
+    let twice = terms.add(f.x, f.x);
+    isTrue(f.gives(twice, twice));
+    // A sum with nothing to cancel is left as it was written.
+    let plain = terms.add(terms.add(f.x, f.y), z);
+    isTrue(f.gives(plain, plain));
+  });
+
+  test('a counting loop keeps what is known about a product', () => {
+    // The question a verifier asks about a loop that divides by
+    // subtracting: with q * b + rest == a, is (q + 1) * b + (rest - b)
+    // equal to a too? By search this is two 32-bit multipliers to
+    // compare. Multiplied out, both sides hold the one product q * b.
+    let terms = new Terms();
+    let word = Sort.bitVector(32);
+    let q = terms.variable('q', word);
+    let b = terms.variable('b', word);
+    let rest = terms.variable('rest', word);
+    let a = terms.variable('a', word);
+    let before = terms.equal(terms.add(terms.multiply(q, b), rest), a);
+    let next = terms.add(q, terms.bitVectorConstant(1, 32));
+    let after = terms.equal(terms.add(terms.multiply(next, b), terms.subtract(rest, b)), a);
+    let solver = new SmtSolver(terms);
+    let kept = solver.check(fixed([before, terms.not(after)]), 100);
+    isTrue(kept == Answer.Unsatisfiable, 'the step is not proved');
+    // Rewritten, the two equalities are one term, so nothing is searched.
+    equal(solver.conflicts, 0 as i64);
+    // And it is a property of the step: without the supposition the
+    // second equality can be false.
+    let alone = solver.check(fixed([terms.not(after)]), 3000);
+    isTrue(alone == Answer.Satisfiable, 'the second equality alone has no counterexample');
+  });
+
   test('constant steps of a sum are one step', () => {
     let f = new Fixture();
     let terms = f.terms;
