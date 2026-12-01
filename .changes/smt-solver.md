@@ -27,3 +27,6 @@
   width.
 - `SmtLibWriter`, which writes formulas as an SMT-LIB 2 script for
   another solver to read.
+- The `clauses` option of `SmtSolver`, and the matching argument of
+  `BitBlaster`: a `Formula` of `zena-lang:sat` that is given a copy of
+  every clause made, to write as a DIMACS file.

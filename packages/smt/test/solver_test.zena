@@ -1,7 +1,7 @@
 import {suite, test} from 'zena:test';
 import {equal, isFalse, isTrue, throws} from 'zena:assert';
 import {fixed} from 'zena:core';
-import {Solver} from 'zena-lang:sat';
+import {Formula, Solver} from 'zena-lang:sat';
 import {Answer, BitBlaster, SmtSolver, Sort, Term, Terms} from 'zena-lang:smt';
 
 /** Whether `formula` is true for every value of its variables. */
@@ -203,6 +203,29 @@ export let tests = suite('zena-lang:smt/solver', () => {
     );
     // 4 + 4, or 32772 + 32772, which wraps to 8.
     isTrue(solver.value(x) == 4 || solver.value(x) == 32772);
+  });
+
+  test('a solver can keep a copy of the clauses it makes', () => {
+    let terms = new Terms();
+    let x = terms.variable('x', Sort.bitVector(8));
+    let y = terms.variable('y', Sort.bitVector(8));
+    let clauses = new Formula();
+    let solver = new SmtSolver(terms, {clauses: clauses});
+    solver.assert(terms.unsignedLess(x, y));
+    equal(clauses.clauseCount as i64, solver.satClauseCount);
+
+    // The copy has the same answers as the solver it came from.
+    let alone = new Solver();
+    clauses.addTo(alone);
+    isTrue(alone.solve() == Answer.Satisfiable);
+    isTrue(clauses.isSatisfiedBy(alone.model()));
+
+    solver.assert(terms.unsignedLess(y, x));
+    equal(clauses.clauseCount as i64, solver.satClauseCount);
+    isTrue(solver.check() == Answer.Unsatisfiable);
+    let again = new Solver();
+    clauses.addTo(again);
+    isTrue(again.solve() == Answer.Unsatisfiable);
   });
 
   test('16-bit addition is the sum of the differing bits and the carries', () => {

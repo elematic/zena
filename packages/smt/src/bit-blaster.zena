@@ -13,7 +13,7 @@
  * input is the simpler gate or the constant.
  */
 
-import {Literal, ProofChecker, Solver} from 'zena-lang:sat';
+import {Formula, Literal, ProofChecker, Solver} from 'zena-lang:sat';
 import {Term, TermKind, Terms} from './term.zena';
 
 let AND_GATE = 1;
@@ -30,6 +30,8 @@ export final class BitBlaster {
   #solver: Solver;
   /** Given every clause that is added to the solver, when there is one. */
   #checker: ProofChecker | null;
+  /** A copy of every clause that is added to the solver, when one is wanted. */
+  #clauses: Formula | null;
 
   /** By term number: where the term's literals start in `#bits`, or -1. */
   #starts = new GrowableArray<i32>();
@@ -52,10 +54,21 @@ export final class BitBlaster {
 
   var(#clauseCount) clauseCount: i64 = 0;
 
-  new(terms: Terms, solver: Solver, checker: ProofChecker | null = null)
+  /**
+   * `checker` and `clauses` are each given every clause that is added to
+   * `solver`: a checker to replay the solver's proofs against, and a
+   * formula to keep the clauses as they were given, for a DIMACS file.
+   */
+  new(
+    terms: Terms,
+    solver: Solver,
+    checker: ProofChecker | null = null,
+    clauses: Formula | null = null
+  )
     : #terms = terms,
       #solver = solver,
       #checker = checker,
+      #clauses = clauses,
       #truth = Literal.positive(solver.newVariable()) as i32
   {
     this.#unit(this.#truth);
@@ -701,6 +714,11 @@ export final class BitBlaster {
     if (checker != null) {
       checker.addClause(new FixedArray<Literal>(1, a as Literal));
     }
+    let clauses = this.#clauses;
+    if (clauses != null) {
+      clauses.push(a as Literal);
+      clauses.endClause();
+    }
   }
 
   #binary(a: i32, b: i32): void {
@@ -711,6 +729,12 @@ export final class BitBlaster {
       let clause = new FixedArray<Literal>(2, a as Literal);
       clause[1] = b as Literal;
       checker.addClause(clause);
+    }
+    let clauses = this.#clauses;
+    if (clauses != null) {
+      clauses.push(a as Literal);
+      clauses.push(b as Literal);
+      clauses.endClause();
     }
   }
 
@@ -723,6 +747,13 @@ export final class BitBlaster {
       clause[1] = b as Literal;
       clause[2] = c as Literal;
       checker.addClause(clause);
+    }
+    let clauses = this.#clauses;
+    if (clauses != null) {
+      clauses.push(a as Literal);
+      clauses.push(b as Literal);
+      clauses.push(c as Literal);
+      clauses.endClause();
     }
   }
 }
