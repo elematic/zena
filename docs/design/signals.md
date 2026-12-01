@@ -320,6 +320,283 @@ these runtime calls; with it, about 30%. Typing the method-table fields
 with the methods' function types would remove the cast from every
 virtual call in Zena.
 
+## Async computeds
+
+Status: **Proposed.** Nothing in this section is implemented yet.
+
+### Overview
+
+An `AsyncComputed<T>` is a computed whose function returns a
+`Future<T>`. It records every signal the function reads, including reads
+made after an `await` and reads made by async functions it calls, and
+runs the function again when one of them changes.
+
+```zena
+import {State, AsyncComputed, AsyncStatus, effect, isPending} from 'zena:signals';
+
+let userId = new State<i32>(1);
+let showPosts = new State<boolean>(false);
+
+let profile = new AsyncComputed<Profile>(async () => {
+  let user = await fetchUser(userId.get());
+  // Read after an await, and still a dependency.
+  if (showPosts.get()) {
+    return new Profile(user, await fetchPosts(user));
+  }
+  return new Profile(user, []);
+});
+
+effect(() => {
+  if (profile.hasValue) {
+    render(profile.get(), isPending(profile));
+  }
+});
+```
+
+Setting `userId` while a fetch is in flight cancels that run and starts
+another. Setting `showPosts` after the first `await` has passed does the
+same, because the read on the fourth line of the function was recorded.
+
+The shape follows `AsyncComputed` in
+[signal-utils](https://github.com/proposal-signals/signal-utils#asynccomputed).
+That class records only the reads made before the first `await`, and it
+is built from four `State`s, a `Computed` and a `Watcher`. This one is a
+single graph node.
+
+### The API
+
+| Name                         | What it is                                                                                                                             |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `new AsyncComputed<T>(fn)`   | `fn` is `() => Future<T>`. `AsyncComputedOptions<T>` is `{initial?, equals?}`.                                                         |
+| `status`                     | `AsyncStatus.Initial` before the first run, `Pending` while a run is in flight, then `Complete` or `Errored`.                          |
+| `get()`                      | The value of the last run that completed, also while a newer run is pending. Throws the last run's error, or `NotReady` with no value. |
+| `hasValue`, `error`          | Whether `get()` would return, and the error it would throw after a failed run.                                                         |
+| `complete`                   | A `Future<T>` for the outcome of the latest run, carried over to the run that supersedes it.                                           |
+| `isPending(signal)`          | Whether any `AsyncComputed` that `signal` depends on, directly or through other computeds, is pending.                                 |
+| `NotReady`                   | The error `get()` throws before any run has completed and no `initial` was given.                                                      |
+| `TaskGroup.observing(reads)` | In `zena:async`: a group whose members report signal reads to `reads`. `AsyncComputed` uses it; see below.                             |
+
+Every member of `AsyncComputed` brings it up to date first, as
+`Computed.get()` does: if a source changed, the read cancels the run in
+flight and starts another. Nothing runs until something reads.
+
+`status` is not a `TaskState<T>` from `zena:task`
+([task.md](task.md)). `TaskState`'s `Pending` carries no value, and a
+pending `AsyncComputed` still has the value of its last completed run.
+
+### Reads after an await
+
+A synchronous computed records reads through a global, `activeConsumer`,
+which is set while its function runs. An async function returns at its
+first `await`, and the rest of it runs later, from the executor, when
+`activeConsumer` is null or belongs to something else.
+
+`zena:async` already carries one value across suspensions: the
+`CancelScope` ([cancellation.md](cancellation.md)). An async frame stores
+the scope that is current when the frame is created, and the frame's
+`run()` makes it current again around each step. Async calls start
+eagerly, so a callee's frame is created inside its caller's step and
+gets the caller's scope.
+
+The scope gains one field, `reads`, of type `ReadObserver | null`.
+`ReadObserver` is an abstract class in `zena:async` with no members. A
+child scope copies `reads` from its parent, and
+`TaskGroup.observing(reads)` creates a group whose scope has the given
+value. No frame field is added and the cancellation checkpoint is
+unchanged.
+
+Each run of an `AsyncComputed` creates an `AsyncRun`, a `ReadObserver`
+that names the computed, and starts the function as the one member of
+`TaskGroup.observing(run)`. When a signal is read and `activeConsumer`
+is null, `track` reads `currentScope().reads`. If it is an `AsyncRun`
+that is still open, the read is recorded against that run's computed.
+
+Three properties follow from rules the scope already has:
+
+- **Callees are tracked.** An async function called from the computed's
+  function binds to the same scope, so its reads after its own awaits
+  are recorded. So are the members of a `TaskGroup` created inside the
+  function, whose scope is a child.
+- **Shared work is not tracked.** `TaskGroup.detached()` has no parent
+  scope, so a cache fill another caller started records nothing against
+  a computed that awaits it. `shielded` installs the root scope, so reads
+  in cleanup code are not recorded either.
+- **A superseded run records nothing.** Starting a new run cancels the
+  old run's group. A cancelled scope raises at the resume checkpoint,
+  before the function's code runs again. A run that is inside `shielded`
+  at that point keeps running, so the old `AsyncRun` is also marked
+  closed, and `track` ignores it.
+
+`untrack(fn)` turns off both kinds of recording while `fn` runs. It
+covers the synchronous part of an async function called inside it, and
+not the part after that function's first `await`.
+
+#### Cost for programs without an `AsyncComputed`
+
+The check in `track` is a load of a module variable that holds a
+function, null until the first `AsyncComputed` is constructed. `track`
+does not name `currentScope`, so a program with signals and no
+`AsyncComputed` links none of `zena:async`.
+
+The compiler emits the scope field in async frames only when the program
+can cancel something ([cancellation.md](cancellation.md), "The
+whole-program gate"). `AsyncComputed` cancels superseded runs, so a
+program that uses it has the field, and nothing else about the gate
+changes.
+
+#### Links across steps
+
+`track` reuses the links of the previous run in order, with a cursor
+(see [Recording reads](#recording-reads)). For an async run the cursor
+is kept from one step to the next, and the links past it are removed
+when the run settles.
+
+A synchronous run skips a source it has already read by comparing a
+number stored on the source with the run's number. An async run has one
+number for all its steps. Another consumer's run between two steps can
+overwrite the number on a source, and a second read of that source then
+adds a second link. Both links are reused in the same positions on the
+next run, and a consumer marked twice is marked once, so the only cost
+is the extra link.
+
+Members of a group inside the function can read in a different order on
+each run. That allocates new links and removes old ones, as it does for
+a synchronous computed that reads in a different order.
+
+### Runs
+
+An `AsyncComputed` is a `Consumer`, like `Computed`: writes mark it
+`DIRTY` or `CHECK`, it is collected when nothing reads it, and its
+consumers link to it the way they link to a computed.
+
+**Starting.** Bringing a stale `AsyncComputed` up to date closes and
+cancels the run in flight and starts the function again. The synchronous
+part of the function runs inside that read, with `activeConsumer` set,
+as a computed's function does. The status becomes `Pending` before the
+read returns.
+
+**Settling.** When the function's future completes, the run stores the
+value and removes the links it did not reach. If the value is not
+`equals` to the previous one, the node's version increases and its
+consumers are marked, as for `State.set`. A failed run stores the error
+and drops the value. A cancelled run changes nothing. Settling happens
+in the executor, outside any other consumer's run, so effects run before
+it returns.
+
+**A source that changes during a run.** The node is marked `DIRTY` and
+its live consumers are marked `CHECK`. The next read of any member
+starts a new run. If the old run settles before anything reads, its
+value is stored, and the node is still `DIRTY`, so the next read
+restarts it. A reader therefore never sees `Complete` for a value
+computed from a source that has since changed.
+
+**Before the first value.** `get()` throws `NotReady` unless the
+constructor was given `initial`. A `Computed` that calls `get()` stores
+the thrown error as its value and rethrows it to its own readers
+([Reads](#reads-bringing-a-computed-up-to-date)), so "not ready" reaches
+everything downstream with no new mechanism, and each of them runs again
+when the value arrives. Code that wants to show something meanwhile
+tests `hasValue` or `status`.
+
+### Pending
+
+A signal is _pending_ when an `AsyncComputed` it depends on is running,
+so its value may be about to change. A derived signal is pending for as
+long as that run takes, also when the run ends with the value it already
+had: the status goes from `Complete` to `Pending` and back while the
+value stays the same, and a consumer that shows a spinner needs both
+changes.
+
+Consumers that read only the value should not run for those changes. So
+the status is a separate source:
+
+- An `AsyncComputed` has a `Tracker` for its status, created on the
+  first tracked read of `status`. Reading `status` records a read of the
+  node and of the tracker. A status change with an equal value changes
+  only the tracker, so only consumers that read the status run.
+- `isPending(signal)` brings `signal` up to date and walks its sources.
+  For each `AsyncComputed` it reaches, it reads `status`. The caller is
+  then a direct consumer of those statuses. The computeds between the
+  caller and the `AsyncComputed` store nothing and do not run when the
+  status changes.
+
+A graph with no caller of `isPending` or `status` creates no trackers
+and does no walk. A caller pays one walk of its sources each time it
+runs. Wrapping the call in a `Computed<boolean>` stops consumers further
+down from running when the answer is unchanged.
+
+**Becoming pending needs no notification of its own.** A run starts
+because a source of the `AsyncComputed` changed, and that write already
+marked the node's consumers, the status readers among them. When one of
+them checks its sources, it brings the `AsyncComputed` up to date, which
+starts the run and increases the tracker's version, and then finds the
+tracker changed. The tracker's consumers are marked only when a run
+settles.
+
+**A changed set of sources.** Suppose `c` is
+`if (useCache.get()) cached.get() else profile.get()`, and an effect
+shows a spinner from `isPending(c)`. `useCache` becomes false while
+`profile` is pending and happens to hold the value `cached` had. `c`
+runs, now reads `profile`, and returns an equal value, so its version
+does not change and the effect is not told to walk again. To close this,
+the walk sets a flag on each computed it passes through, and a flagged
+computed whose run added or removed a link increases its version even
+when its value is equal. That costs the computed's other consumers one
+extra run, only for computeds something asked about, and only when their
+sources change.
+
+**Diamonds.** The walk visits a computed once per path to it. A graph in
+which many paths lead to the same computed makes the walk slow, and a
+visited mark would fix that at the cost of a field or a second pass to
+clear it. This is left until a graph shows the problem.
+
+### Limits
+
+- An async function started inside a synchronous `Computed`'s function
+  binds to whatever scope is current. Its reads after an `await` go to
+  the enclosing `AsyncComputed`'s run if there is one, and are otherwise
+  not recorded. A computed's function should not start async work; the
+  purity inference ([pure-functions.md](pure-functions.md)) can report
+  it.
+- Two reads of a source in different steps can see different values only
+  if the source changed in between, and that change supersedes the run.
+  A completed run therefore read each source at a value it still had
+  when the run completed, unless the node was not live, in which case
+  the next read restarts it.
+- Effects cannot be async. The same `ReadObserver` would serve an effect
+  whose function awaits.
+
+### Alternatives considered
+
+**A context record beside the scope.** `{scope, reads}`, immutable, with
+frames storing the record. Recording and cancellation could then nest
+independently: `untrack` could cover a whole async call without a new
+scope. It costs an allocation for each `TaskGroup` and a second load at
+each checkpoint. The scope's rules for `detached` and `shielded` are the
+ones recording wants, so the field is on the scope.
+
+**A pending flag stored on every node.** Each computed would keep a bit,
+set when it reads a pending source. The bit changes without the value
+changing, so either every consumer downstream runs at the start and the
+end of each fetch, or each node needs a second version for the bit.
+Reading the statuses directly gives the same answer and costs only the
+consumers that ask.
+
+**Throwing `NotReady` for a pending value, as Solid 2.0 does.** There a
+read of a pending value throws also when an older value exists, and
+writes whose consequences are loading are held back until they resolve.
+Holding writes gives one consistent screen across several async sources.
+It needs a second value for each written signal and a record of which
+pending change owns it, in every graph. Here a read of a pending
+`AsyncComputed` returns the older value, and `set` stays synchronous.
+
+**Building on `Task`.** [task.md](task.md) expects an async computed to
+own a `Task`. `Task` reports changes through a microtask, restores the
+previous state when cancelled, and creates its own group. `AsyncComputed`
+needs the status to be `Pending` before the read that started the run
+returns, and needs to create the group itself to set `reads`. It uses
+`TaskGroup` directly, which is what `Task` is built from.
+
 ## Signals as class fields
 
 ### What a field decorator would generate
@@ -478,5 +755,10 @@ their own scheduling, such as running effects once per frame.
   the outermost operation. A UI that wants them once per frame can use
   a `Watcher` today; a scheduler hook on `Effect` would let effects use
   the same queue.
-- **Async.** Neither the proposal nor this module has async computeds.
-  A computed whose function returns a `Future` caches the future.
+- **Renaming `CancelScope`.** With `reads` it carries more than
+  cancellation. The compiler finds `currentScope` and the scope's
+  methods by name, and the bootstrap compiles `zena:async`, so a rename
+  takes a reseed.
+- **A loading boundary in ZenaFX.** A hole that reads a computed whose
+  value is `NotReady` could show a fallback. That belongs to the widget
+  design ([zenafx-widget-authoring.md](zenafx-widget-authoring.md)).
