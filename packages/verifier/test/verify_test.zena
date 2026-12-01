@@ -1,0 +1,149 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {openCompileSession} from 'compiler/compile-file';
+import {ClauseResult, Verdict, Verifier} from 'zena-lang:verifier';
+
+/** What the verifier found in each file asked about so far. A file is compiled once. */
+let found = new Map<String, Verifier>();
+
+/** What the verifier finds in a file of `test-files`. */
+async function verified(file: String): Future<Verifier> {
+  if (let (true, verifier) = found.get(file)) {
+    return verifier;
+  }
+  let verifier = await verify(file);
+  found[file] = verifier;
+  return verifier;
+}
+
+async function verify(file: String): Future<Verifier> {
+  let entry = `packages/verifier/test-files/${file}`;
+  let session = await openCompileSession({
+    entry: entry,
+    outPath: '',
+    target: 'core',
+    stdlibRoot: 'packages/stdlib/zena',
+  });
+  if (session == null) {
+    throw new Error('the compile session did not open');
+  }
+  let verifier = new Verifier();
+  equal(await session.lowerForVerification(entry, verifier), 0);
+  return verifier;
+}
+
+/** The one result for the function named `name`. */
+function resultFor(verifier: Verifier, name: String) {
+  var found: ClauseResult | null = null;
+  var count = 0;
+  for (let result in verifier.results) {
+    if (result.functionName == name) {
+      found = result;
+      count += 1;
+    }
+  }
+  if (found == null || count != 1) {
+    throw new Error(`${name} has ${count} results`);
+  }
+  return found;
+}
+
+/** The value `name` has in a result's example. */
+function exampleValue(result: ClauseResult, name: String): i64 {
+  for (let entry in result.example) {
+    if (entry.name == name) {
+      return entry.value;
+    }
+  }
+  throw new Error(`the example has no ${name}`);
+}
+
+export let tests = suite('zena-lang:verifier', () => {
+  test('every function of the file is read', async () => {
+    let verifier = await verified('ensures.zena');
+    for (let skipped in verifier.skipped) {
+      throw new Error(`${skipped.functionName} was not read: ${skipped.reason}`);
+    }
+    // One clause each, in eleven functions.
+    equal(verifier.results.length, 11);
+  });
+
+  test('a postcondition that holds on every path is proved', async () => {
+    let verifier = await verified('ensures.zena');
+    let clamp = resultFor(verifier, 'clamp');
+    isTrue(clamp.verdict == Verdict.Proved);
+    equal(clamp.describe(), "clamp: 'ensures (result >= 0 && result <= hi)' is proved.");
+    isTrue(resultFor(verifier, 'midpoint').verdict == Verdict.Proved);
+  });
+
+  test('one that fails comes with the arguments that break it', async () => {
+    let verifier = await verified('ensures.zena');
+    let next = resultFor(verifier, 'next');
+    isTrue(next.verdict == Verdict.NotProved);
+    isTrue(next.isExact);
+    equal(
+      next.describe(),
+      "next: 'ensures (result > n)' is not proved. It fails for n = 2147483647, " +
+        'where result = -2147483648.'
+    );
+  });
+
+  test('64-bit arithmetic wraps at 64 bits', async () => {
+    let verifier = await verified('ensures.zena');
+    let result = resultFor(verifier, 'absoluteOfAnything');
+    isTrue(result.verdict == Verdict.NotProved);
+    isTrue(result.isExact);
+    // The most negative number is the only one whose negation is negative.
+    let lowest = (1 as i64) << 63;
+    equal(exampleValue(result, 'n'), lowest);
+    equal(exampleValue(result, 'result'), lowest);
+  });
+
+  test('a sum that wraps is found', async () => {
+    let verifier = await verified('ensures.zena');
+    let result = resultFor(verifier, 'naiveMidpoint');
+    isTrue(result.verdict == Verdict.NotProved);
+    isTrue(result.isExact);
+    // The example satisfies the precondition, and its sum is past the largest i32.
+    let lo = exampleValue(result, 'lo');
+    let hi = exampleValue(result, 'hi');
+    isTrue(0 <= lo && lo <= hi);
+    isTrue(lo + hi > 2147483647);
+    let middle = exampleValue(result, 'result');
+    isFalse(lo <= middle && middle <= hi);
+  });
+
+  test('a precondition is assumed', async () => {
+    let verifier = await verified('ensures.zena');
+    isTrue(resultFor(verifier, 'nextBelowLimit').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'absolute').verdict == Verdict.Proved);
+  });
+
+  test('a debug precondition is not', async () => {
+    let verifier = await verified('ensures.zena');
+    let result = resultFor(verifier, 'nextWithDebugLimit');
+    isTrue(result.verdict == Verdict.NotProved);
+    equal(exampleValue(result, 'n'), 2147483647 as i64);
+  });
+
+  test('what a loop\'s test says is known when the loop is left', async () => {
+    let verifier = await verified('ensures.zena');
+    isTrue(resultFor(verifier, 'countTo').verdict == Verdict.Proved);
+  });
+
+  test('what a loop leaves in a variable is not', async () => {
+    let verifier = await verified('ensures.zena');
+    let result = resultFor(verifier, 'countExactly');
+    isTrue(result.verdict == Verdict.NotProved);
+    // The clause is true. The report says the example may not be real.
+    isFalse(result.isExact);
+    isTrue(result.describe().contains('does not know what a loop leaves in its variables'));
+  });
+
+  test('a call is known by nothing when the callee has no clause', async () => {
+    let verifier = await verified('ensures.zena');
+    let result = resultFor(verifier, 'twiceIsEven');
+    isTrue(result.verdict == Verdict.NotProved);
+    isFalse(result.isExact);
+  });
+});

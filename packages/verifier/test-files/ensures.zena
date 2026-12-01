@@ -1,0 +1,110 @@
+// Functions with postconditions, verified by test/verify_test.zena.
+
+export function clamp(n: i32, hi: i32): i32
+  requires (hi >= 0)
+  ensures (result >= 0 && result <= hi)
+{
+  if (n < 0) {
+    return 0;
+  }
+  if (n > hi) {
+    return hi;
+  }
+  return n;
+}
+
+export function next(n: i32): i32
+  ensures (result > n)
+{
+  return n + 1;
+}
+
+export function nextBelowLimit(n: i32): i32
+  requires (n < 2147483647)
+  ensures (result > n)
+{
+  return n + 1;
+}
+
+export function absolute(n: i64): i64
+  requires (n > -1000000)
+  ensures (result >= 0)
+{
+  return if (n < 0) 0 - n else n;
+}
+
+// The most negative number is its own negation.
+export function absoluteOfAnything(n: i64): i64
+  ensures (result >= 0)
+{
+  return if (n < 0) 0 - n else n;
+}
+
+export function midpoint(lo: i32, hi: i32): i32
+  requires (0 <= lo && lo <= hi)
+  ensures (lo <= result && result <= hi)
+{
+  return lo + ((hi - lo) >> 1);
+}
+
+export function naiveMidpoint(lo: i32, hi: i32): i32
+  requires (0 <= lo && lo <= hi)
+  ensures (lo <= result && result <= hi)
+{
+  return (lo + hi) >> 1;
+}
+
+// On leaving the loop `i >= limit`, and `limit >= 0` was required.
+export function countTo(limit: i32): i32
+  requires (limit >= 0)
+  ensures (result >= 0)
+{
+  var i = 0;
+  while (i < limit) {
+    i += 1;
+  }
+  return i;
+}
+
+// True, and it needs to be known that `i <= limit` while the loop runs.
+export function countExactly(limit: i32): i32
+  requires (limit >= 0)
+  ensures (result == limit)
+{
+  var i = 0;
+  while (i < limit) {
+    i += 1;
+  }
+  return i;
+}
+
+// A debug precondition is not checked in a release build, so the body
+// cannot rely on it.
+export function nextWithDebugLimit(n: i32): i32
+  debug requires (n < 2147483647)
+  ensures (result > n)
+{
+  return n + 1;
+}
+
+function twice(n: i32) {
+  return n + n;
+}
+
+// A call is known by its clauses only, and `twice` has none.
+export function twiceIsEven(n: i32): i32
+  ensures ((result & 1) == 0)
+{
+  return twice(n);
+}
+
+export function main(): i32 {
+  return clamp(5, 3) + next(1) + nextBelowLimit(1) + (absolute(-4) as i32) +
+    (absoluteOfAnything(-4) as i32) +
+    midpoint(1, 9) +
+    naiveMidpoint(1, 9) +
+    countTo(3) +
+    countExactly(3) +
+    nextWithDebugLimit(1) +
+    twiceIsEven(2);
+}

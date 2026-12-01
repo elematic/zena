@@ -273,6 +273,7 @@ Directory-level orientation lives in `CONTEXT.md` files. Read the
 - [packages/semver/CONTEXT.md](packages/semver/CONTEXT.md) — semantic versions and npm's version ranges
 - [packages/sat/CONTEXT.md](packages/sat/CONTEXT.md) — the SAT solver: its flat data layout, and the search it shares with MiniSat
 - [packages/smt/CONTEXT.md](packages/smt/CONTEXT.md) — the solver for booleans and bit-vectors: terms, the bit-blaster, and how answers are checked
+- [packages/verifier/CONTEXT.md](packages/verifier/CONTEXT.md) — the static verifier: ZIR as formulas, and which clauses it proves
 - [packages/changes/CONTEXT.md](packages/changes/CONTEXT.md) — change files, units and groups, and release versions
 - [packages/terminal/CONTEXT.md](packages/terminal/CONTEXT.md) — colors, Clack-style layout and a spinner for command-line programs
 - [packages/workspace-hack/CONTEXT.md](packages/workspace-hack/CONTEXT.md) — the generated crate that gives the Rust crates one set of dependency features
@@ -307,7 +308,8 @@ in the root `CLAUDE.md`.
 - **`packages/runtime-js`**: The Zena runtime for JavaScript hosts (`@zena-lang/runtime`), the counterpart of `packages/runtime-wasmtime`: what a `zena-js` module imports. Published.
 - **`packages/semver`**: Semantic versions and npm's version ranges (`zena-lang:semver`): parsing, precedence, whether a version is in a range, and the highest or lowest version in one.
 - **`packages/sat`**: A SAT solver (`zena-lang:sat`): conflict-driven clause learning with the search of MiniSat 2.2, over flat integer arrays; a DIMACS CNF reader; and a check of a satisfying assignment against the clauses.
-- **`packages/smt`**: A solver for formulas over booleans and bit-vectors (`zena-lang:smt`): shared typed terms, a bit-blaster that turns them into clauses for `zena-lang:sat`, counterexample values, and checks of both answers. The solver of the planned static verifier.
+- **`packages/smt`**: A solver for formulas over booleans and bit-vectors (`zena-lang:smt`): shared typed terms, a bit-blaster that turns them into clauses for `zena-lang:sat`, counterexample values, and checks of both answers. The solver of the static verifier.
+- **`packages/verifier`**: The static verifier (`zena-lang:verifier`): turns a function's ZIR into formulas and asks `zena-lang:smt` whether a contract clause can fail, with the values that break it when it can. (See [verifier.md](docs/design/verifier.md)).
 - **`packages/changes`**: The `changes` command (`npm run changes -- status|check`) and its libraries: change files in `.changes/`, the units and groups in `.changes/config.json`, and the version each release would get. (See [change-files.md](docs/design/change-files.md)).
 - **`packages/package-manager`**: The package manager's libraries: records, source archives, fetching, version selection, manifests and workspaces, and the registry's lexicons (`@zena-lang/package-manager`).
 - **`packages/watproto`**: Nested Zena packages for the WebAssembly-extensible AT Protocol stack (see [docs/design/atproto/README.md](docs/design/atproto/README.md)):

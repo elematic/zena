@@ -1,0 +1,626 @@
+/**
+ * A function's ZIR as formulas.
+ *
+ * `translate` walks a body's blocks from the entry and gives each one a
+ * formula that says when execution reaches it, and each integer value a
+ * term for what it is. A branch splits the formula between its two
+ * successors by its condition. Where several edges meet, a block
+ * parameter is the argument of whichever edge was taken.
+ *
+ * What comes back is the list of clause checks the body makes, each with
+ * the formula for reaching the check and the formula for its condition.
+ * A clause is proved when no values make the first true and the second
+ * false, which is `verify.zena`'s question to ask.
+ *
+ * This is the first version, and it knows integers only. See
+ * "What it does not know" in the package's CONTEXT.md.
+ */
+
+import {HashMap} from 'zena:collections';
+import {ContractClause, ContractKind, ContractMode} from 'compiler/ast';
+import {IrBody, IrOp, IrRef, IrRefFunc, isIrTerminator} from 'compiler/codegen/ir/ir';
+import {ValTypeI32, ValTypeI64} from 'compiler/codegen/wasm';
+import {Sort, Term, Terms} from 'zena-lang:smt';
+
+/** The standard library function a failed clause calls. */
+let CONTRACT_FAILED = '$contractFailed';
+
+/** One place where a body checks a clause that the verifier is to prove. */
+export final class ClauseCheck {
+  clause: ContractClause;
+  /** True when execution reaches the check. */
+  reached: Term;
+  /** True when the clause's condition holds there. */
+  holds: Term;
+
+  new(this.clause, this.reached, this.holds);
+}
+
+/** A value of the body that a source variable names, for reports. */
+export final class NamedValue {
+  name: String;
+  term: Term;
+  /** Whether the value is one of the function's parameters. */
+  isParameter: boolean;
+
+  new(this.name, this.term, this.isParameter);
+}
+
+/** What `translate` makes of one body. */
+export final class Translation {
+  terms: Terms;
+  checks = new GrowableArray<ClauseCheck>();
+  named = new GrowableArray<NamedValue>();
+  /**
+   * How many values and branches the translation knows nothing about: a
+   * call's result, a field read, a variable a loop changes, a branch on
+   * a cast. With none, the formulas say exactly what the body computes.
+   */
+  var unknownCount: i32 = 0;
+
+  new(this.terms);
+}
+
+/** The formulas of `body`, in a new `Terms`. */
+export function translate(body: IrBody): Translation {
+  return new Translator(body).run();
+}
+
+/** What an integer instruction computes, whatever its width. */
+enum Operation {
+  None,
+  Add,
+  Subtract,
+  Multiply,
+  DivideSigned,
+  DivideUnsigned,
+  RemainderSigned,
+  RemainderUnsigned,
+  And,
+  Or,
+  Xor,
+  ShiftLeft,
+  ShiftRightSigned,
+  ShiftRightUnsigned,
+  IsZero,
+  Equal,
+  NotEqual,
+  LessSigned,
+  LessOrEqualSigned,
+  GreaterSigned,
+  GreaterOrEqualSigned,
+  LessUnsigned,
+  LessOrEqualUnsigned,
+  GreaterUnsigned,
+  GreaterOrEqualUnsigned,
+}
+
+function operationOf(op: IrOp) {
+  return match (op) {
+    case IrOp.i32_add: Operation.Add
+    case IrOp.i64_add: Operation.Add
+    case IrOp.i32_sub: Operation.Subtract
+    case IrOp.i64_sub: Operation.Subtract
+    case IrOp.i32_mul: Operation.Multiply
+    case IrOp.i64_mul: Operation.Multiply
+    case IrOp.i32_div_s: Operation.DivideSigned
+    case IrOp.i64_div_s: Operation.DivideSigned
+    case IrOp.i32_div_u: Operation.DivideUnsigned
+    case IrOp.i64_div_u: Operation.DivideUnsigned
+    case IrOp.i32_rem_s: Operation.RemainderSigned
+    case IrOp.i64_rem_s: Operation.RemainderSigned
+    case IrOp.i32_rem_u: Operation.RemainderUnsigned
+    case IrOp.i64_rem_u: Operation.RemainderUnsigned
+    case IrOp.i32_and: Operation.And
+    case IrOp.i64_and: Operation.And
+    case IrOp.i32_or: Operation.Or
+    case IrOp.i64_or: Operation.Or
+    case IrOp.i32_xor: Operation.Xor
+    case IrOp.i64_xor: Operation.Xor
+    case IrOp.i32_shl: Operation.ShiftLeft
+    case IrOp.i64_shl: Operation.ShiftLeft
+    case IrOp.i32_shr_s: Operation.ShiftRightSigned
+    case IrOp.i64_shr_s: Operation.ShiftRightSigned
+    case IrOp.i32_shr_u: Operation.ShiftRightUnsigned
+    case IrOp.i64_shr_u: Operation.ShiftRightUnsigned
+    case IrOp.i32_eqz: Operation.IsZero
+    case IrOp.i64_eqz: Operation.IsZero
+    case IrOp.i32_eq: Operation.Equal
+    case IrOp.i64_eq: Operation.Equal
+    case IrOp.i32_ne: Operation.NotEqual
+    case IrOp.i64_ne: Operation.NotEqual
+    case IrOp.i32_lt_s: Operation.LessSigned
+    case IrOp.i64_lt_s: Operation.LessSigned
+    case IrOp.i32_le_s: Operation.LessOrEqualSigned
+    case IrOp.i64_le_s: Operation.LessOrEqualSigned
+    case IrOp.i32_gt_s: Operation.GreaterSigned
+    case IrOp.i64_gt_s: Operation.GreaterSigned
+    case IrOp.i32_ge_s: Operation.GreaterOrEqualSigned
+    case IrOp.i64_ge_s: Operation.GreaterOrEqualSigned
+    case IrOp.i32_lt_u: Operation.LessUnsigned
+    case IrOp.i64_lt_u: Operation.LessUnsigned
+    case IrOp.i32_le_u: Operation.LessOrEqualUnsigned
+    case IrOp.i64_le_u: Operation.LessOrEqualUnsigned
+    case IrOp.i32_gt_u: Operation.GreaterUnsigned
+    case IrOp.i64_gt_u: Operation.GreaterUnsigned
+    case IrOp.i32_ge_u: Operation.GreaterOrEqualUnsigned
+    case IrOp.i64_ge_u: Operation.GreaterOrEqualUnsigned
+    case _: Operation.None
+  };
+}
+
+final class Translator {
+  #body: IrBody;
+  #terms = new Terms();
+  #result: Translation;
+
+  /** By value: its term as a bit-vector, for the values that have one. */
+  #bits = new HashMap<i32, Term>();
+  /** By value: its term as a boolean, for values that comparisons made. */
+  #truths = new HashMap<i32, Term>();
+
+  // By block.
+  /** Whether the block reports a failed clause. */
+  #isFailure: FixedArray<boolean>;
+  /** Whether some edge comes back to the block from inside a loop. */
+  #isLoopHeader: FixedArray<boolean>;
+  /** The formulas of the forward edges into the block, and where each edge's arguments start. */
+  #edgeConditions = new GrowableArray<GrowableArray<Term>>();
+  #edgeArguments = new GrowableArray<GrowableArray<i32>>();
+
+  new(body: IrBody)
+    : #body = body,
+      #result = new Translation(this.#terms),
+      #isFailure = new FixedArray<boolean>(body.blocks.length, false),
+      #isLoopHeader = new FixedArray<boolean>(body.blocks.length, false);
+
+  run(): Translation {
+    let body = this.#body;
+    for (var block = 0; block < body.blocks.length; block += 1) {
+      this.#edgeConditions.push(new GrowableArray<Term>());
+      this.#edgeArguments.push(new GrowableArray<i32>());
+      this.#isFailure[block] = this.#callsContractFailed(block);
+    }
+    for (let block in this.#orderBlocks()) {
+      this.#translateBlock(block);
+    }
+    this.#collectNames();
+    return this.#result;
+  }
+
+  // ---------------------------------------------------------------------
+  // The order of the blocks
+  // ---------------------------------------------------------------------
+
+  /**
+   * The blocks reachable from the entry, each after every block with a
+   * forward edge to it. An edge to a block that is still being walked
+   * comes back from inside a loop, and marks that block as a loop header.
+   */
+  #orderBlocks(): GrowableArray<i32> {
+    let body = this.#body;
+    // 0 not seen, 1 being walked, 2 done.
+    let state = new FixedArray<i32>(body.blocks.length, 0);
+    let postOrder = new GrowableArray<i32>();
+    // The blocks being walked, and how many successors of each have been taken.
+    let walking = new GrowableArray<i32>();
+    let taken = new GrowableArray<i32>();
+    walking.push(0);
+    taken.push(0);
+    state[0] = 1;
+    while (walking.length > 0) {
+      let block = walking[walking.length - 1];
+      let next = taken[taken.length - 1];
+      let successors = body.successors(this.#terminatorOf(block));
+      if (next < successors.length) {
+        taken[taken.length - 1] = next + 1;
+        let target = successors[next].target;
+        if (state[target] == 1) {
+          this.#isLoopHeader[target] = true;
+        } else if (state[target] == 0) {
+          state[target] = 1;
+          walking.push(target);
+          taken.push(0);
+        }
+      } else {
+        state[block] = 2;
+        postOrder.push(block);
+        walking.pop();
+        taken.pop();
+      }
+    }
+    let order = new GrowableArray<i32>();
+    for (var index = postOrder.length - 1; index >= 0; index -= 1) {
+      order.push(postOrder[index]);
+    }
+    return order;
+  }
+
+  #terminatorOf(block: i32): i32 {
+    let insts = this.#body.blocks[block].insts;
+    return insts[insts.length - 1];
+  }
+
+  #callsContractFailed(block: i32): boolean {
+    let body = this.#body;
+    for (let inst in body.blocks[block].insts) {
+      if (body.op(inst) == IrOp.call && this.#calleeName(inst) == CONTRACT_FAILED) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #calleeName(inst: i32): String {
+    let body = this.#body;
+    let reference = body.refTable[body.b[inst]];
+    if (let IrRefFunc {target} = reference) {
+      return target.name ?? '';
+    }
+    return '';
+  }
+
+  // ---------------------------------------------------------------------
+  // Blocks
+  // ---------------------------------------------------------------------
+
+  #translateBlock(block: i32): void {
+    let body = this.#body;
+    let terms = this.#terms;
+    let conditions = this.#edgeConditions[block];
+    if (block != 0 && conditions.length == 0) {
+      // Nothing reaches the block by an edge the translation kept.
+      return;
+    }
+    if (this.#isFailure[block]) {
+      // A clause's failure is asked about where the clause is checked.
+      return;
+    }
+    var reached = if (block == 0) terms.booleanConstant(true) else conditions[0];
+    for (var edge = 1; edge < conditions.length; edge += 1) {
+      reached = terms.or(reached, conditions[edge]);
+    }
+    this.#bindParameters(block);
+    for (let inst in body.blocks[block].insts) {
+      let op = body.op(inst);
+      if (op == IrOp.br) {
+        let successor = body.successors(inst)[0];
+        this.#addEdge(successor.target, reached, successor.argStart);
+      } else if (op == IrOp.br_if) {
+        this.#translateBranch(inst, reached);
+      } else if (isIrTerminator(op)) {
+        // A return, a throw and `unreachable` have no successors, and
+        // the path ends there.
+        this.#translateUnknownBranch(inst, reached);
+      } else {
+        reached = this.#translateInstruction(inst, op, reached);
+      }
+    }
+  }
+
+  /**
+   * Gives a block's parameters their terms. A parameter of the entry is
+   * an argument of the function, and a parameter of a loop header may
+   * hold what any number of turns of the loop left in it: both are
+   * unknowns. Any other parameter is the argument of the edge that was
+   * taken.
+   */
+  #bindParameters(block: i32): void {
+    let body = this.#body;
+    let terms = this.#terms;
+    let parameters = body.blocks[block].params;
+    let conditions = this.#edgeConditions[block];
+    let starts = this.#edgeArguments[block];
+    for (var index = 0; index < parameters.length; index += 1) {
+      let parameter = parameters[index];
+      let width = this.#widthOf(parameter);
+      if (width == 0) {
+        continue;
+      }
+      if (block == 0 || this.#isLoopHeader[block]) {
+        this.#bits[parameter] = terms.variable(`%${parameter}`, Sort.bitVector(width));
+        if (block != 0) {
+          this.#result.unknownCount += 1;
+        }
+        continue;
+      }
+      var value = this.#bitsOf(body.extra[starts[0] + index]);
+      for (var edge = 1; edge < conditions.length; edge += 1) {
+        value = terms.ifThenElse(
+          conditions[edge], this.#bitsOf(body.extra[starts[edge] + index]), value
+        );
+      }
+      this.#bits[parameter] = value;
+    }
+  }
+
+  #addEdge(target: i32, condition: Term, argumentStart: i32): void {
+    this.#edgeConditions[target].push(condition);
+    this.#edgeArguments[target].push(argumentStart);
+  }
+
+  /**
+   * A `br_if`. When it is a clause's check, the edge to the failure is
+   * not followed, and what the passing edge may rely on depends on the
+   * clause:
+   *
+   * - an unmarked `requires` or `invariant` is checked when the program
+   *   runs, so it holds from there on;
+   * - a `debug` one is not checked in a release build, so nothing is
+   *   known after it;
+   * - an `ensures` is recorded as a check to prove.
+   */
+  #translateBranch(inst: i32, reached: Term): void {
+    let body = this.#body;
+    let terms = this.#terms;
+    let condition = this.#truthOf(body.a[inst]);
+    let successors = body.successors(inst);
+    let taken = successors[0];
+    let other = successors[1];
+    let clause = this.#clauseOf(inst);
+    if (clause != null && (this.#isFailure[taken.target] || this.#isFailure[other.target])) {
+      let failsWhenTrue = this.#isFailure[taken.target];
+      let holds = if (failsWhenTrue) terms.not(condition) else condition;
+      let passing = if (failsWhenTrue) other else taken;
+      if (clause.kind == ContractKind.Ensures) {
+        this.#result.checks.push(new ClauseCheck(clause, reached, holds));
+      }
+      let isAssumed = clause.mode == ContractMode.Checked;
+      this.#addEdge(
+        passing.target, if (isAssumed) terms.and(reached, holds) else reached, passing.argStart
+      );
+      return;
+    }
+    this.#addEdge(taken.target, terms.and(reached, condition), taken.argStart);
+    this.#addEdge(other.target, terms.and(reached, terms.not(condition)), other.argStart);
+  }
+
+  /** The clause a branch checks, when lowering made the branch for one. */
+  #clauseOf(inst: i32): ContractClause | null {
+    let sources = this.#body.sources;
+    if (sources == null || inst >= sources.nodes.length) {
+      return null;
+    }
+    let node = sources.nodes[inst];
+    if (node is ContractClause) {
+      return node;
+    }
+    return null;
+  }
+
+  /**
+   * A branch on something the translation does not know: a cast, a
+   * `try`, a table. Which edge is taken is an unknown of its own, so that
+   * exactly one is.
+   */
+  #translateUnknownBranch(inst: i32, reached: Term): void {
+    let terms = this.#terms;
+    let successors = this.#body.successors(inst);
+    var remaining = reached;
+    for (var index = 0; index < successors.length; index += 1) {
+      let successor = successors[index];
+      if (index == successors.length - 1) {
+        this.#addEdge(successor.target, remaining, successor.argStart);
+      } else {
+        let choice = terms.variable(`%${inst}.${index}`, Sort.boolean());
+        this.#result.unknownCount += 1;
+        this.#addEdge(successor.target, terms.and(remaining, choice), successor.argStart);
+        remaining = terms.and(remaining, terms.not(choice));
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Instructions
+  // ---------------------------------------------------------------------
+
+  /**
+   * Gives the value of `inst` its term, when it is one the translation
+   * knows. Returns the formula for reaching the next instruction, which
+   * is narrower than `reached` after an instruction that traps for some
+   * operands: past a division, the divisor was not zero.
+   */
+  #translateInstruction(inst: i32, op: IrOp, reached: Term): Term {
+    let body = this.#body;
+    let terms = this.#terms;
+    let a = body.a[inst];
+    if (op == IrOp.const_i32) {
+      this.#bits[inst] = terms.bitVectorConstant(a as i64, 32);
+      return reached;
+    }
+    if (op == IrOp.const_i64) {
+      this.#bits[inst] = terms.bitVectorConstant(body.constI64[a], 64);
+      return reached;
+    }
+    if (op == IrOp.i32_wrap_i64) {
+      this.#bits[inst] = terms.extract(this.#bitsOf(a), 31, 0);
+      return reached;
+    }
+    if (op == IrOp.i64_extend_i32_s) {
+      this.#bits[inst] = terms.signExtend(this.#bitsOf(a), 64);
+      return reached;
+    }
+    if (op == IrOp.i64_extend_i32_u) {
+      this.#bits[inst] = terms.zeroExtend(this.#bitsOf(a), 64);
+      return reached;
+    }
+    let operation = operationOf(op);
+    if (operation == Operation.None) {
+      // A call, a field read, a float: its value, if it is an integer,
+      // becomes an unknown where something reads it.
+      return reached;
+    }
+    if (operation == Operation.IsZero) {
+      this.#truths[inst] = terms.not(this.#truthOf(a));
+      return reached;
+    }
+    let x = this.#bitsOf(a);
+    let y = this.#bitsOf(body.b[inst]);
+    let width = terms.width(x);
+    let zero = terms.bitVectorConstant(0, width);
+    match (operation) {
+      case Operation.Add: {
+        this.#bits[inst] = terms.add(x, y);
+      }
+      case Operation.Subtract: {
+        this.#bits[inst] = terms.subtract(x, y);
+      }
+      case Operation.Multiply: {
+        this.#bits[inst] = terms.multiply(x, y);
+      }
+      case Operation.And: {
+        this.#bits[inst] = terms.bitAnd(x, y);
+      }
+      case Operation.Or: {
+        this.#bits[inst] = terms.bitOr(x, y);
+      }
+      case Operation.Xor: {
+        this.#bits[inst] = terms.bitXor(x, y);
+      }
+      case Operation.ShiftLeft: {
+        this.#bits[inst] = terms.shiftLeft(x, this.#shiftAmount(y, width));
+      }
+      case Operation.ShiftRightSigned: {
+        this.#bits[inst] = terms.arithmeticShiftRight(x, this.#shiftAmount(y, width));
+      }
+      case Operation.ShiftRightUnsigned: {
+        this.#bits[inst] = terms.logicalShiftRight(x, this.#shiftAmount(y, width));
+      }
+      case Operation.DivideUnsigned: {
+        this.#bits[inst] = terms.unsignedDivide(x, y);
+        return terms.and(reached, terms.distinct(y, zero));
+      }
+      case Operation.RemainderUnsigned: {
+        this.#bits[inst] = terms.unsignedRemainder(x, y);
+        return terms.and(reached, terms.distinct(y, zero));
+      }
+      case Operation.RemainderSigned: {
+        this.#bits[inst] = terms.signedRemainder(x, y);
+        return terms.and(reached, terms.distinct(y, zero));
+      }
+      case Operation.DivideSigned: {
+        // A signed division traps on a zero divisor, and on the most
+        // negative number divided by -1.
+        this.#bits[inst] = terms.signedDivide(x, y);
+        let lowest = terms.bitVectorConstant((1 as i64) << ((width - 1) as i64), width);
+        let overflows = terms.and(
+          terms.equal(x, lowest), terms.equal(y, terms.bitVectorConstant(-1, width))
+        );
+        return terms.and(reached, terms.and(terms.distinct(y, zero), terms.not(overflows)));
+      }
+      case Operation.Equal: {
+        this.#truths[inst] = terms.equal(x, y);
+      }
+      case Operation.NotEqual: {
+        this.#truths[inst] = terms.distinct(x, y);
+      }
+      case Operation.LessSigned: {
+        this.#truths[inst] = terms.signedLess(x, y);
+      }
+      case Operation.LessOrEqualSigned: {
+        this.#truths[inst] = terms.signedLessOrEqual(x, y);
+      }
+      case Operation.GreaterSigned: {
+        this.#truths[inst] = terms.signedGreater(x, y);
+      }
+      case Operation.GreaterOrEqualSigned: {
+        this.#truths[inst] = terms.signedGreaterOrEqual(x, y);
+      }
+      case Operation.LessUnsigned: {
+        this.#truths[inst] = terms.unsignedLess(x, y);
+      }
+      case Operation.LessOrEqualUnsigned: {
+        this.#truths[inst] = terms.unsignedLessOrEqual(x, y);
+      }
+      case Operation.GreaterUnsigned: {
+        this.#truths[inst] = terms.unsignedGreater(x, y);
+      }
+      case Operation.GreaterOrEqualUnsigned: {
+        this.#truths[inst] = terms.unsignedGreaterOrEqual(x, y);
+      }
+      case _: {}
+    }
+    return reached;
+  }
+
+  /** A machine takes a shift's amount modulo the width; a term does not. */
+  #shiftAmount(amount: Term, width: i32): Term {
+    return this.#terms.bitAnd(amount, this.#terms.bitVectorConstant((width - 1) as i64, width));
+  }
+
+  // ---------------------------------------------------------------------
+  // Values
+  // ---------------------------------------------------------------------
+
+  /** 32 or 64 for a value of an integer type, and 0 for any other. */
+  #widthOf(value: i32): i32 {
+    let type = this.#body.resultType(value);
+    if (type is ValTypeI32) {
+      return 32;
+    }
+    if (type is ValTypeI64) {
+      return 64;
+    }
+    return 0;
+  }
+
+  /**
+   * A value as a bit-vector. A value the translation made no term for,
+   * such as a call's result or a field read, becomes an unknown here.
+   */
+  #bitsOf(value: i32): Term {
+    let terms = this.#terms;
+    if (let (true, known) = this.#bits.get(value)) {
+      return known;
+    }
+    let width = this.#widthOf(value);
+    if (width == 0) {
+      throw new Error(`the verifier has no integer for %${value}`);
+    }
+    if (let (true, truth) = this.#truths.get(value)) {
+      // A comparison's result as a number is 1 or 0.
+      let number = terms.ifThenElse(
+        truth, terms.bitVectorConstant(1, width), terms.bitVectorConstant(0, width)
+      );
+      this.#bits[value] = number;
+      return number;
+    }
+    this.#result.unknownCount += 1;
+    let unknown = terms.variable(`%${value}`, Sort.bitVector(width));
+    this.#bits[value] = unknown;
+    return unknown;
+  }
+
+  /** A value as a condition: true when it is not zero. */
+  #truthOf(value: i32): Term {
+    let terms = this.#terms;
+    if (let (true, known) = this.#truths.get(value)) {
+      return known;
+    }
+    let bits = this.#bitsOf(value);
+    let truth = terms.distinct(bits, terms.bitVectorConstant(0, terms.width(bits)));
+    this.#truths[value] = truth;
+    return truth;
+  }
+
+  /** The values that source variables name and that have a term, in the order of the values. */
+  #collectNames(): void {
+    let body = this.#body;
+    let sources = body.sources;
+    if (sources == null) {
+      return;
+    }
+    let parameters = body.blocks[0].params;
+    for (var value = 0; value < body.instCount(); value += 1) {
+      if (let (true, variables) = sources.names.get(value)) {
+        if (let (true, term) = this.#bits.get(value)) {
+          for (let variable in variables) {
+            this.#result.named.push(
+              new NamedValue(variable.name, term, parameters.contains(value))
+            );
+          }
+        }
+      }
+    }
+  }
+}

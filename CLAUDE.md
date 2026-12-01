@@ -17,6 +17,7 @@ read the CONTEXT.md nearest their work before editing:
 - `packages/semver/CONTEXT.md` — semantic versions and npm's version ranges
 - `packages/sat/CONTEXT.md` — the SAT solver: its flat data layout, and the search it shares with MiniSat
 - `packages/smt/CONTEXT.md` — the solver for booleans and bit-vectors: terms, the bit-blaster, and how answers are checked
+- `packages/verifier/CONTEXT.md` — the static verifier: ZIR as formulas, and which clauses it proves
 - `packages/changes/CONTEXT.md` — change files, units and groups, and release versions
 - `packages/terminal/CONTEXT.md` — colors, Clack-style layout and a spinner for command-line programs
 - `packages/workspace-hack/CONTEXT.md` — generated crate unifying the Rust crates' dependency features
