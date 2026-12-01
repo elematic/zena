@@ -16,7 +16,10 @@ async function verified(file: String): Future<Verifier> {
   return verifier;
 }
 
-async function verify(file: String): Future<Verifier> {
+async function verify(
+  file: String,
+  includes: ((path: String) => boolean)? = null,
+): Future<Verifier> {
   let entry = `packages/verifier/test-files/${file}`;
   let session = await openCompileSession({
     entry: entry,
@@ -28,6 +31,7 @@ async function verify(file: String): Future<Verifier> {
     throw new Error('the compile session did not open');
   }
   let verifier = new Verifier();
+  verifier.includes = includes;
   equal(await session.lowerForVerification(entry, verifier), 0);
   return verifier;
 }
@@ -138,6 +142,23 @@ export let tests = suite('zena-lang:verifier', () => {
     // The clause is true. The report says the example may not be real.
     isFalse(result.isExact);
     isTrue(result.describe().contains('does not know what a loop leaves in its variables'));
+  });
+
+  test('a result knows where its clause is written', async () => {
+    let result = resultFor(await verified('ensures.zena'), 'next');
+    equal(result.path, 'packages/verifier/test-files/ensures.zena');
+    equal(result.line, 17);
+    equal(result.column, 3);
+  });
+
+  test('only the files it is told to are verified', async () => {
+    let none = await verify('ensures.zena', (path) => false);
+    equal(none.results.length, 0);
+    let own = await verify(
+      'ensures.zena',
+      (path) => path == 'packages/verifier/test-files/ensures.zena',
+    );
+    equal(own.results.length, 11);
   });
 
   test('a call is known by nothing when the callee has no clause', async () => {

@@ -19,8 +19,9 @@ use the language as it is now.
   `ClauseResult`, what it found.
 - `src/main.zena`: the main library, which re-exports the others.
 - `test-files/`: Zena programs the tests verify.
-- `dev/verify.zena`: runs the verifier on a file and prints the results,
-  until there is a `zena verify`.
+- `packages/cli/zena/verify.zena`, outside this package: the
+  `zena verify` command, which runs a `Verifier` over the files it is
+  given and prints the results.
 - `dev/dump.zena`: prints the ZIR the verifier receives for a file,
   with the variable names of its values. Start here when the translation
   of a function looks wrong.
@@ -101,5 +102,6 @@ breaks the clause. A file is compiled once and shared by the tests.
 The test program links the whole compiler, so compiling it takes most
 of a minute. Running it takes under a second.
 
-To check a new example by hand, run `dev/verify.zena` on it, and
-`dev/dump.zena` to see the ZIR.
+To check a new example by hand, run `./target/release/zena verify -v`
+on it, after `./target/release/zena build ./packages/cli:build` when
+this package has changed, and `dev/dump.zena` to see the ZIR.

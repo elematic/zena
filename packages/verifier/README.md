@@ -32,14 +32,20 @@ midpoint: 'ensures (lo <= result && result <= hi)' is proved.
 
 ## Running it
 
-There is no `zena verify` command yet. Until there is:
-
 ```sh
-./target/release/zena run --dir . packages/verifier/dev/verify.zena path/to/file.zena
+zena verify path/to/file.zena
 ```
 
-It prints a line for each `ensures` clause of the functions the file's
-program reaches, and exits with 1 if any is not proved.
+```
+src/numbers.zena:15:3: next: 'ensures (result > n)' is not proved. It fails for n = 2147483647, where result = -2147483648.
+2 clauses in 1 file: 1 proved, 1 not proved
+```
+
+The command takes files and directories. It compiles each file as an
+entry point and verifies the functions written in it that its program
+reaches, which for a library are its exports and what they call. It
+prints the `ensures` clauses that are not proved, with `--verbose` the
+proved ones too, and exits with 1 if any is not proved.
 
 From Zena, `Verifier` is a sink for the compiler's
 `lowerForVerification`:

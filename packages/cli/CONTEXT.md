@@ -16,7 +16,10 @@ the `zena` command. The design is in
      variants, `lsp.zena`, which connects the language server
      (`language-service/server`) to stdin and stdout, `lint.zena`,
      which runs lint's rules (`lint`) over files and
-     prints the findings or, with `--fix`, applies them.
+     prints the findings or, with `--fix`, applies them, and
+     `verify.zena`, which hands each file's lowered functions to the
+     static verifier (`zena-lang:verifier`) and prints the clauses it
+     does not prove.
    - `zena/pkg/` holds the `zena pkg` commands. `command.zena` describes
      their options (`describePkg`, which `main.zena`'s description
      includes) and runs the one given (`pkgCommand`). Beside it:

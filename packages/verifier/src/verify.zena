@@ -20,6 +20,7 @@
 import {ContractClause} from 'compiler/ast';
 import {IrBody, LoweredBodySink} from 'compiler/codegen/ir/ir';
 import {WasmFunction} from 'compiler/codegen/wasm-module';
+import {columnAt, lineAt} from 'compiler/line-index';
 import {Answer, SmtSolver, signed} from 'zena-lang:smt';
 import {translate} from './translate.zena';
 
@@ -58,6 +59,29 @@ export final class ClauseResult {
   isExact: boolean;
 
   new(this.functionName, this.clause, this.verdict, this.example, this.isExact);
+
+  /** The file the clause is written in, as the compiler read it, or '' when it is not known. */
+  path: String {
+    get {
+      return this.clause.loc?.path ?? '';
+    }
+  }
+
+  /** The clause's line in `path`, counted from 1, or 0 when it is not known. */
+  line: i32 {
+    get {
+      let loc = this.clause.loc;
+      return if (loc == null) 0 else lineAt(loc.path, loc.start);
+    }
+  }
+
+  /** The clause's column in its line, in bytes and counted from 1, or 0 when it is not known. */
+  column: i32 {
+    get {
+      let loc = this.clause.loc;
+      return if (loc == null) 0 else columnAt(loc.path, loc.start);
+    }
+  }
 
   /** The outcome as a sentence or two. */
   describe(): String {
@@ -101,10 +125,20 @@ export final class Verifier implements LoweredBodySink {
   skipped = new GrowableArray<Skipped>();
   /** How many conflicts the solver may have on one clause before giving up. */
   conflictBudget: i64;
+  /**
+   * Which files' functions to verify, asked with the path the compiler
+   * read the file by. Null verifies every function handed over, the
+   * standard library's included.
+   */
+  var includes: ((path: String) => boolean)? = null;
 
   new(conflictBudget: i64 = 100000) : conflictBudget = conflictBudget;
 
   receive(func: WasmFunction, body: IrBody): void {
+    let includes = this.includes;
+    if (includes != null && !includes(func.model.sourcePath)) {
+      return;
+    }
     let name = func.name ?? '<unnamed>';
     try {
       this.#verify(name, body);
