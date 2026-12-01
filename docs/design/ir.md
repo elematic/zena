@@ -304,6 +304,8 @@ Core properties:
   `ret_call_ref`, `try_br`, `throw`, `unreachable`. The two `ret_call`
   forms are `call`/`call_ref` with no result — a `tail return` lowers
   the call and rewrites it in place ([tail-calls.md](tail-calls.md) §4).
+  `br_if %c, then, else` goes to its first successor when `%c` is
+  nonzero and to its second when it is zero.
 - **Instructions are typed** with the existing `ValType` from
   `codegen/wasm.zena` — i.e. ZIR types are _lowered wasm-GC types_
   (`i32`/`i64`/`f32`/`f64`, `ref $Struct`, `ref null $Sig`, `anyref`, …), not
@@ -471,7 +473,7 @@ a `LoweredBodySink` before any pass runs, with `IrBody.sources` filled
 in. A `gen` or `async` body is handed over before the split rewrites it,
 so `yield_` and `await_` are still there. Nothing is emitted.
 
-`IrSources` (`ir/ir.zena`) holds three tables:
+`IrSources` (`ir/ir.zena`) holds five tables:
 
 - `nodes`, by instruction: the innermost statement or expression being
   lowered when the instruction was made, a contract clause for its
@@ -484,6 +486,27 @@ so `yield_` and `await_` are still there. Nothing is emitted.
   header are named.
 - `variables`, by mutable variable id: the source variable a `try`'s
   mirror variable holds.
+- `clauses`: every contract clause's check (`IrClauseCheck`). A check is
+  the clause's condition, a `br_if` on it, and a block that calls
+  `$contractFailed`; the record holds the clause node, the check's first
+  instruction, the condition, the `br_if`, the block it goes to when
+  the condition holds, and for an invariant its loop's header. Lowering
+  only appends, so the instructions from the first to the `br_if` are
+  the condition's, and the blocks among them form a region entered only
+  at the first. The verifier's compile lowers every clause this way,
+  `static` and `debug` ones included (`WasmModule.lowersEveryClause`),
+  so a `requires` is a check after the prologue, an `ensures` one in the
+  block every return reaches (its parameters are the returned values),
+  and an `invariant` one at its loop's header. An ordinary build lowers
+  only the clauses it runs, the same instructions, so nothing has to be
+  removed from its bodies.
+- `olds`: each `old(e)` value an `ensures` clause reads, made on entry,
+  after the `requires` checks (`IrOldValue`). At a call, the verifier
+  evaluates the callee's `requires` checks with the call's arguments as
+  its parameters, and its `old` values against the state before the
+  call. A direct call's arguments are its callee's entry block
+  parameters, one to one and in order: the receiver or a closure's
+  context first, and an inline tuple as one argument per lane.
 
 An ordinary compile records none of it: `sources` stays null, and the
 only cost is the builder's null test per instruction. No pass keeps the

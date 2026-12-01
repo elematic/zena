@@ -80,7 +80,8 @@ Code generation separates semantic discovery from lowering and emission
     `printer.zena` for WAT-comment dumps.
 - **`verification.zena`**: `lowerForVerification`, the verifier's
   compile: reachability, then each body lowered from source handed to a
-  `LoweredBodySink` with its `IrBody.sources`, and nothing emitted
+  `LoweredBodySink` with its `IrBody.sources`, every contract clause
+  lowered as a check and recorded, and nothing emitted
   (`docs/design/ir.md` §4.2). `CompileSession.lowerForVerification` is
   the driver's entry point to it.
 - **`wasm-emitter.zena`**: `WasmEmitter` interface. The required hooks for

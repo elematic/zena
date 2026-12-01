@@ -7,31 +7,45 @@
  * clause. That function does not return, so what a violated contract
  * does is the library's to decide, and a check costs the function it
  * sits in one branch and one call.
+ *
+ * The verifier's compile lowers every clause as a check, `static` ones
+ * included, and records each (`IrSources.clauses`).
  */
 import { ContractClause, StringLiteral, contractFailureMessage } from '../../ast.zena';
-import { IrRefFunc } from './ir.zena';
+import { IrClauseCheck, IrRefFunc } from './ir.zena';
 import { lowerExpr } from './lowering.zena';
 import { LoweringContext, noValues, oneValue } from './lowering-context.zena';
 import { lowerStringLiteral } from './templates.zena';
 
-/** Emits the check for one clause at the current position. */
-export function lowerContractClause(cx: LoweringContext, clause: ContractClause): void {
+/**
+ * Emits the check for one clause at the current position. `header` is
+ * the header of the loop an `invariant` belongs to, for the record of
+ * the check (`IrClauseCheck`), and -1 for a function's clause.
+ */
+export function lowerContractClause(cx: LoweringContext, clause: ContractClause,
+    header: i32 = -1): void {
   // A `debug` clause in a build that leaves them out emits nothing.
   if (!cx.wasm.runsContractClause(clause)) { return; }
   if (!cx.reachable) { return; }
   let outer = cx.b.sourceNode;
   cx.b.sourceNode = clause;
-  lowerCheck(cx, clause);
+  lowerCheck(cx, clause, header);
   cx.b.sourceNode = outer;
 }
 
-function lowerCheck(cx: LoweringContext, clause: ContractClause): void {
+function lowerCheck(cx: LoweringContext, clause: ContractClause, header: i32): void {
+  let first = cx.b.body.instCount();
   let condition = lowerExpr(cx, clause.condition, null);
   if (!cx.reachable) { return; }
 
   let holds = cx.b.newBlock();
   let fails = cx.b.newBlock();
   cx.b.brIf(condition, holds, noValues(), fails, noValues());
+  let {sources} = cx.b.body;
+  if (sources != null) {
+    sources.clauses.push(new IrClauseCheck(clause, first, condition,
+        cx.b.body.instCount() - 1, holds, header));
+  }
 
   cx.b.switchTo(fails);
   // Reachability roots the function and registers the message for
@@ -48,13 +62,17 @@ function lowerCheck(cx: LoweringContext, clause: ContractClause): void {
   cx.b.switchTo(holds);
 }
 
-/** Emits the checks for a function's or a loop's clauses, in source order. */
-export function lowerContractClauses(
+/**
+ * Emits the checks for a loop's invariants, in source order, at the
+ * start of its `header`.
+ */
+export function lowerLoopInvariants(
   cx: LoweringContext,
-  clauses: GrowableArray<ContractClause> | null
+  clauses: GrowableArray<ContractClause> | null,
+  header: i32
 ): void {
   if (clauses == null) { return; }
   for (let clause in clauses) {
-    lowerContractClause(cx, clause);
+    lowerContractClause(cx, clause, header);
   }
 }

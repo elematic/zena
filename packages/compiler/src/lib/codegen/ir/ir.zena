@@ -91,7 +91,7 @@ import { Set, HashMap } from 'zena:collections';
 import { growable } from 'zena:core';
 import { ValType, WasmType, WideArithOpcode } from '../wasm.zena';
 import { WasmStruct, WasmFunction, WasmGlobal, WasmTag } from '../wasm-module.zena';
-import { Node } from '../../ast.zena';
+import { CallExpression, ContractClause, Node } from '../../ast.zena';
 import { Symbol } from '../../scope/symbol.zena';
 
 export enum IrOp {
@@ -737,6 +737,70 @@ export final class IrSuccessor {
 }
 
 /**
+ * A contract clause's check, as lowering made it (`IrSources.clauses`):
+ * the condition, then a `br_if` that goes to `passes` when it holds and
+ * otherwise to a block calling `$contractFailed`.
+ *
+ * The check's instructions are the ones from `first` to `check`, since
+ * lowering only appends. A condition can span blocks (`a && b` branches
+ * and joins), and those blocks form a region with one entry: every
+ * block the check made is reached only from the check's own blocks,
+ * and the check is entered in the block holding `first`. A condition
+ * that throws leaves the region the way any call does.
+ *
+ * Beyond its own instructions, a check reads values defined before it:
+ * the function's entry parameters and what the prologue made from them
+ * (a capture read from a closure's context, say); for an `ensures`, the
+ * parameters of the block every return reaches, which are the returned
+ * values in order (one per lane of an inline tuple, none for `void`),
+ * and the `old` values (`IrSources.olds`); for an `invariant`, its
+ * loop header's parameters and anything defined before the loop.
+ */
+export final class IrClauseCheck {
+  /** The clause: its kind and mode, and where it is written. */
+  clause: ContractClause;
+  /**
+   * The check's first instruction: its condition's first, or the
+   * `br_if` when the condition made none (`requires (flag)`).
+   */
+  first: i32;
+  /** The condition's value. */
+  condition: i32;
+  /** The `br_if` on the condition. */
+  check: i32;
+  /** The block the `br_if` goes to when the condition holds. */
+  passes: i32;
+  /**
+   * For an `invariant`, its loop's header: the block every turn of the
+   * loop enters, after a `continue` and a `for` loop's update too, and
+   * whose parameters carry the variables the loop assigns. A variable a
+   * closure captures and assigns lives in a heap cell instead, so its
+   * value reaches the header through the heap and the header carries
+   * the cell. -1 for a function's clause.
+   */
+  header: i32;
+
+  new(this.clause, this.first, this.condition, this.check, this.passes,
+      this.header);
+}
+
+/**
+ * The value of one `old(e)` in an `ensures` clause, made from the
+ * instructions `first` to `value` on entry: after the `requires` checks
+ * and before the body (`IrSources.olds`).
+ */
+export final class IrOldValue {
+  /** The `old(e)` call. */
+  call: CallExpression;
+  /** The first instruction made for `e`, or `value` when it made none. */
+  first: i32;
+  /** `e`'s value on entry. */
+  value: i32;
+
+  new(this.call, this.first, this.value);
+}
+
+/**
  * Where a body's instructions and values come from in the source, for
  * the verifier. Lowering records it only while a `LoweredBodySink` is
  * listening (`WasmModule.loweredBodySink`), and no pass keeps it up to
@@ -763,6 +827,14 @@ export final class IrSources {
    * `var_set`) mirrors.
    */
   variables = new HashMap<i32, Symbol>();
+  /**
+   * Every contract clause's check, in the order lowering made them. The
+   * verifier's compile lowers every clause as a check, `static` and
+   * `debug` ones included (`WasmModule.lowersEveryClause`).
+   */
+  clauses = new Array<IrClauseCheck>();
+  /** Every `old(e)` value the function's `ensures` clauses read. */
+  olds = new Array<IrOldValue>();
 
   /** Records `node` for instruction `inst`, the next one made. */
   noteInstruction(inst: i32, node: Node | null): void {
