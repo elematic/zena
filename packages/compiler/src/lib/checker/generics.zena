@@ -5,7 +5,7 @@ import {
   ArrayType, BoolLiteralType, BooleanType, ClassType, EnumType, ErrorType,
   F32Type, F64Type, FunctionType, I16Type, I32Type, I64Type, I8Type,
   InlineParamType, InlineRecordType, InlineTupleType as InlineTupleT, InterfaceType, MixinType,
-  NumLiteralType, RecordType as RecordT, StringLiteralType, ThisType,
+  NullType, NumLiteralType, RecordType as RecordT, StringLiteralType, ThisType,
   TupleType as TupleT, Type, TypeAliasType, TypeId, TypeParameterType, U16Type,
   U32Type, U64Type, U8Type, UnionType as UnionT, applyTypeIntrinsic,
   inlineOf, instantiateClassType, instantiateFunctionType,
@@ -926,7 +926,7 @@ export function inferTypeArg(paramType: Type, argType: Type, inferred: HashMap<T
       // the call was then rejected against its own parameter.
       var matched: InterfaceType | null = null;
       if (argType is InterfaceType) {
-        if (sameInterfaceDeclaration(argType, pt)) { matched = argType; }
+        matched = findExtendedInterfaceTransitive(argType, pt);
       } else if (argType is ClassType) {
         matched = findImplementedInterfaceTransitiveInChecker(argType, pt);
       }
@@ -1060,15 +1060,40 @@ export function inferTypeArg(paramType: Type, argType: Type, inferred: HashMap<T
       }
     }
     case UnionT as pt: {
+      // A nullable parameter `P | null` strips null from both sides and
+      // infers from the non-null remainder — e.g. `value: T | null` against
+      // `String | FixedArray<u8> | null` binds `T = String | FixedArray<u8>`.
+      let nonNullParam = subtractNullFromType(pt);
+      if (nonNullParam !== pt && !(nonNullParam is UnionT)) {
+        let nonNullArg = subtractNullFromType(argType);
+        if (!(nonNullArg is NullType)) {
+          inferTypeArg(nonNullParam, nonNullArg, inferred);
+        }
+        return;
+      }
       // (true, T) | (false, E) against (true, i32) | (false, String) →
       // T = i32, E = String. Each tuple in the argument pairs with the
       // parameter's tuple that starts with the same literal, which the
       // union rule makes unique (checkTupleUnionMembers).
+      // For other non-tuple unions (such as `Iterable<T> | Iterator<T>`),
+      // match each non-null argument arm against the structured arms of the
+      // parameter union.
       let argMembers = if (argType is UnionT) argType.types else growable<Type>([argType]);
       for (let argMember in argMembers) {
+        if (argMember is NullType) {
+          continue;
+        }
         let paramMember = tupleWithSameTag(pt.types, argMember);
         if (paramMember != null) {
           inferTypeArg(paramMember, argMember, inferred);
+        } else {
+          for (let candidate in pt.types) {
+            if (candidate is NullType || candidate is TupleT ||
+                candidate is InlineTupleT || candidate is TypeParameterType) {
+              continue;
+            }
+            inferTypeArg(candidate, argMember, inferred);
+          }
         }
       }
     }
