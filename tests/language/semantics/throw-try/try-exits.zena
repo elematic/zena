@@ -1,0 +1,80 @@
+// @mode: check
+// A `try` whose blocks all leave the function ends the path, as an
+// `if` whose two branches return does. The functions here leave their
+// return type to be inferred: with a declared one a `try` in tail
+// position is the function's result, of type `never`, and was accepted
+// before this rule.
+
+let parse = (text: String): i32 => {
+  if (text == '') {
+    throw new Error('empty');
+  }
+  return 1;
+};
+
+export function bothReturn(text: String) {
+  try {
+    return parse(text);
+  } catch (e) {
+    return 0;
+  }
+}
+
+export function handlerThrows(text: String) {
+  try {
+    return parse(text);
+  } catch (e) {
+    throw new Error('not a number');
+  }
+}
+
+// A finalizer runs on the way out and changes nothing about where the
+// other blocks go.
+export function withFinally(text: String) {
+  try {
+    return parse(text);
+  } catch (e) {
+    return 0;
+  } finally {
+    parse('after');
+  }
+}
+
+// Without a handler an error leaves the function, so the body decides.
+export function finallyOnly(text: String) {
+  try {
+    return parse(text);
+  } finally {
+    parse('after');
+  }
+}
+
+// The handler completes, so the function can fall off its end.
+// @error: A function with a non-void return type must return a value.
+export function handlerCompletes(text: String) {
+  try {
+    return parse(text);
+  } catch (e) {
+    parse('after');
+  }
+}
+
+// The body completes.
+// @error: A function with a non-void return type must return a value.
+export function bodyCompletes(text: String) {
+  try {
+    parse(text);
+  } catch (e) {
+    return 0;
+  }
+}
+
+export function deadCode(text: String): i32 {
+  try {
+    return parse(text);
+  } catch (e) {
+    return 0;
+  }
+  // @error: Unreachable code detected.
+  return 2;
+}

@@ -8,7 +8,8 @@ import {
   FunctionExpression, Identifier, IfExpression, IfStatement, IsExpression,
   MatchExpression, MemberExpression, Node, NullLiteral, NumberLiteral, ReturnStatement,
   StringLiteral,
-  ShieldedStatement, Statement, ThisExpression, ThrowExpression, UnaryExpression,
+  ShieldedStatement, Statement, ThisExpression, ThrowExpression, TryExpression,
+  UnaryExpression,
   WhileStatement, getMemberPropertyName
 } from '../ast.zena';
 import {
@@ -81,6 +82,14 @@ function exprDefinitelyExits(expr: Expression, model: SemanticModel | null = nul
       };
       consExits && altExits
     }
+    // A `try` exits when its body does and its handler does. Without a
+    // handler an error leaves the function, so the body decides alone.
+    // A finalizer and a `cancel` block run on the way out and change
+    // nothing about where the other blocks go.
+    case TryExpression {body, handler}:
+      branchDefinitelyExits(body, model, neverCompletingLoops) &&
+          (handler == null ||
+              branchDefinitelyExits(handler.body, model, neverCompletingLoops))
     case _: false
   };
 }
