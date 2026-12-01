@@ -6125,8 +6125,10 @@ See `docs/design/array-mutability.md`.
 `GrowableArray<T>` is a growable array that automatically resizes its backing
 storage. (`Array<T>` is the read-only interface every array implements.)
 `growable([...])` builds one from a literal without copying — the literal
-becomes the backing storage; `GrowableArray.from(seq)` copies from any array,
-and `new Array<T>()` makes an empty one.
+becomes the backing storage; `GrowableArray.from(items)`, `FixedArray.from(items)`,
+and `new Array.from(items)` copy from any `Iterable` (and `fromIterator` drains
+an `Iterator`), `iterable.toArray()` collects any `Iterable` into an array, and
+`new Array<T>()` makes an empty one.
 
 ```zena
 let grow = growable([1, 2, 3]);     // GrowableArray<i32>, no copy

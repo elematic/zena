@@ -1,0 +1,151 @@
+import {suite, test} from 'zena:test';
+import {equal, isTrue} from 'zena:assert';
+import {HashMap, HashSet, MapEntry, OrderedHashMap, zip} from 'zena:collections';
+import {fixed, growable} from 'zena:core';
+
+gen function range3(): Iterator<i32> {
+  yield 10;
+  yield 20;
+  yield 30;
+}
+
+export let tests = suite('Iterable.toArray and Array.from', () => {
+  test('Map.toArray chains cleanly into sorted and slice', () => {
+    let counts = new OrderedHashMap<i32, i32>();
+    for (let id in [57, 43, 57, 76, 43, 57]) {
+      counts.update(id, (n) => n + 1, () => 1);
+    }
+
+    let entries = counts.toArray();
+    isTrue(entries is GrowableArray<MapEntry<i32, i32>>);
+    let top = entries.sorted((a, b) => b.value - a.value)[..2];
+    equal(top.length, 2);
+    equal(top[0].key, 57);
+    equal(top[0].value, 3);
+    equal(top[1].key, 43);
+    equal(top[1].value, 2);
+  });
+
+  test('filter().toArray() collects matching elements', () => {
+    let evens = [1, 2, 3, 4, 5, 6].filter((n) => n % 2 == 0).toArray();
+    equal(evens.length, 3);
+    equal(evens[0], 2);
+    equal(evens[1], 4);
+    equal(evens[2], 6);
+  });
+
+  test('BoundedRange.toArray() collects the range', () => {
+    let nums = (2..6).toArray();
+    equal(nums.length, 4);
+    equal(nums[0], 2);
+    equal(nums[3], 5);
+
+    let empty = (5..2).toArray();
+    equal(empty.length, 0);
+  });
+
+  test('String.toArray() collects graphemes', () => {
+    let chars = 'abc'.toArray();
+    isTrue(chars is FixedArray<String>);
+    equal(chars.length, 3);
+    equal(chars[0], 'a');
+    equal(chars[2], 'c');
+  });
+
+  test('Set and zip toArray()', () => {
+    let s = new HashSet<i32>();
+    s.add(10);
+    s.add(20);
+    let arr = s.toArray().sorted((a, b) => a - b);
+    equal(arr.length, 2);
+    equal(arr[0], 10);
+    equal(arr[1], 20);
+
+    let pairs = zip([1, 2], ['a', 'b']).toArray();
+    equal(pairs.length, 2);
+    equal(pairs[0][0], 1);
+    equal(pairs[0][1], 'a');
+    equal(pairs[1][0], 2);
+    equal(pairs[1][1], 'b');
+  });
+
+  test('GrowableArray.toArray() returns an independent copy', () => {
+    let orig = growable([1, 2, 3]);
+    let copy = orig.toArray();
+    copy.push(4);
+    equal(orig.length, 3);
+    equal(copy.length, 4);
+  });
+
+  test('GrowableArray.from accepts Array, Iterable, and Iterator', () => {
+    let fromImm = GrowableArray.from([1, 2, 3]);
+    equal(fromImm.length, 3);
+    equal(fromImm[2], 3);
+
+    let fromFixed = GrowableArray.from(fixed([4, 5]));
+    equal(fromFixed.length, 2);
+    equal(fromFixed[1], 5);
+
+    let fromRange = GrowableArray.from(1..4);
+    equal(fromRange.length, 3);
+    equal(fromRange[0], 1);
+    equal(fromRange[2], 3);
+
+    let m = new OrderedHashMap<String, i32>();
+    m['a'] = 1;
+    m['b'] = 2;
+    let fromMap = GrowableArray.from(m);
+    equal(fromMap.length, 2);
+    equal(fromMap[0].key, 'a');
+    equal(fromMap[1].value, 2);
+
+    let fromKeys = GrowableArray.fromIterator(m.keys());
+    equal(fromKeys.length, 2);
+    equal(fromKeys[0], 'a');
+    equal(fromKeys[1], 'b');
+
+    let fromGen = GrowableArray.fromIterator(range3());
+    equal(fromGen.length, 3);
+    equal(fromGen[0], 10);
+    equal(fromGen[2], 30);
+  });
+
+  test('FixedArray.from accepts Array and Iterable, fromIterator accepts Iterator', () => {
+    let fromImm = FixedArray.from([1, 2, 3]);
+    isTrue(fromImm is FixedArray<i32>);
+    equal(fromImm.length, 3);
+    equal(fromImm[1], 2);
+
+    let fromRange = FixedArray.from(3..6);
+    isTrue(fromRange is FixedArray<i32>);
+    equal(fromRange.length, 3);
+    equal(fromRange[0], 3);
+    equal(fromRange[2], 5);
+
+    let fromGen = FixedArray.fromIterator(range3());
+    isTrue(fromGen is FixedArray<i32>);
+    equal(fromGen.length, 3);
+    equal(fromGen[1], 20);
+  });
+
+  test('new Array.from accepts Array and Iterable, fromIterator accepts Iterator', () => {
+    let fromArr = new Array.from([1, 2, 3]);
+    isTrue(fromArr is GrowableArray<i32>);
+    equal(fromArr.length, 3);
+
+    let m: HashMap<i32, i32> = {1 => 10, 2 => 20};
+    let fromMap = new Array.from(m);
+    isTrue(fromMap is GrowableArray<MapEntry<i32, i32>>);
+    equal(fromMap.length, 2);
+
+    let fromIter = new Array.fromIterator(range3());
+    isTrue(fromIter is GrowableArray<i32>);
+    equal(fromIter.length, 3);
+    equal(fromIter[2], 30);
+
+    let arrIface: Array<i32> = fixed([7, 8]);
+    let fromIface = new Array.from(arrIface);
+    equal(fromIface.length, 2);
+    equal(fromIface[1], 8);
+  });
+});
