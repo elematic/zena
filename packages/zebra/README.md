@@ -85,7 +85,7 @@ Zena packages configure scripts and filesets directly in `zena-package.json`. No
 
 Each package's `<pkg>/.zebra/` directory stores:
 
-- `state.json` — freshness records for that package's scripts (the last cache key and output manifest).
+- `state.json` — freshness records for that package's scripts (the last cache key and output manifest). A run that finds one it cannot read prints a warning naming it and goes on without its records, so those scripts are restored from the cache or run again.
 - `cache/<key>.json` — cache key to output manifest.
 - `blobs/` — content-addressed output bytes (`sha256`).
 

@@ -2,7 +2,7 @@ import {Future} from 'zena:async';
 import {getEnv} from 'zena:cli';
 import {HashSet} from 'zena:collections';
 import {StringBuilder} from 'zena:core';
-import {isFile, readFile, writeFile} from 'zena:fs';
+import {isFile, readFile, rename, writeFile} from 'zena:fs';
 import {div} from 'zena:math';
 import {checkSignal, listenSignals, waitSignalFor} from 'zena:process';
 import {monotonic} from 'zena:time';
@@ -88,14 +88,37 @@ function packageStatePath(root: String, stateDir: String) {
   return withRoot(root, stateDir + '/state.json');
 }
 
-async function loadState(root: String, stateDirs: Array<String>) {
+/**
+ * The records in one package's state file, or none when there is no
+ * file or it cannot be read as one.
+ *
+ * A file that cannot be read is what an interrupted write leaves, from
+ * a Zebra that wrote the file in place. Without its records the
+ * package's scripts are restored from the cache or run again, so the
+ * run goes on and `warn` is told which file it was.
+ */
+async function readPackageState(root: String, stateDir: String, warn: (message: String) => void) {
+  let path = packageStatePath(root, stateDir);
+  if (!(await isFile(path))) {
+    return EngineState.empty();
+  }
+  let text = await readFile(path);
+  return try {
+    stateFromJson(text)
+  } catch (e) {
+    warn(`ignoring ${stateDir}/state.json, which is not a state file (${e.message})`);
+    EngineState.empty()
+  };
+}
+
+async function loadState(
+  root: String,
+  stateDirs: Array<String>,
+  warn: (message: String) => void,
+) {
   let state = new EngineState();
   for (let stateDir in stateDirs) {
-    let path = packageStatePath(root, stateDir);
-    if (!(await isFile(path))) {
-      continue;
-    }
-    stateFromJson(await readFile(path)).forEach((key, record) => {
+    (await readPackageState(root, stateDir, warn)).forEach((key, record) => {
       state.setRecord(new StepKey(key), record);
     });
   }
@@ -106,6 +129,9 @@ async function loadState(root: String, stateDirs: Array<String>) {
  * Writes each package's records back, merged over what its state file
  * already holds — a run of one target must not drop a package's
  * records for scripts outside the run's closure.
+ *
+ * Each file is written beside itself and renamed into place, so a write
+ * that fails part way leaves the file as it was.
  */
 async function saveState(root: String, result: RunResult, skipKey: String? = null) {
   let entries = new GrowableArray<(String, StepRecord)>();
@@ -123,11 +149,8 @@ async function saveState(root: String, result: RunResult, skipKey: String? = nul
   });
   let byDir = new HashMap<String, EngineState>();
   for (let stateDir in dirs) {
-    let path = packageStatePath(root, stateDir);
-    byDir[stateDir] = if (await isFile(path))
-      stateFromJson(await readFile(path))
-    else
-      EngineState.empty();
+    // `loadState` has already warned about a file that cannot be read.
+    byDir[stateDir] = await readPackageState(root, stateDir, (message) => {});
   }
   for (let (key, record) in entries) {
     let stateDir = stateDirOf(key);
@@ -139,7 +162,9 @@ async function saveState(root: String, result: RunResult, skipKey: String? = nul
     if (let (true, packageState) = byDir.get(stateDir)) {
       let path = packageStatePath(root, stateDir);
       await ensureParentDir(path);
-      await writeFile(path, stateToJson(packageState));
+      let temporary = path + '.tmp';
+      await writeFile(temporary, stateToJson(packageState));
+      await rename(temporary, path);
     }
   }
 }
@@ -509,7 +534,7 @@ export type BuildOptions = {
   remoteCache?: StepCache?,
   /** Optional environment lookup override (`getEnv` if absent). */
   lookupEnv?: ((name: String) => String?)?,
-  /** Optional sink for non-fatal remote cache warnings (`console.error` if absent). */
+  /** Optional sink for warnings about the remote cache and unreadable state files (`console.error` if absent). */
   onCacheWarning?: ((message: String) => void)?,
   /** Optional caller-supplied `FileHasher` for inspecting hash and stat counters. */
   hasherOut?: FileHasher?,
@@ -535,7 +560,7 @@ export type WatchOptions = {
   remoteCache?: StepCache?,
   /** Optional environment lookup override (`getEnv` if absent). */
   lookupEnv?: ((name: String) => String?)?,
-  /** Optional sink for non-fatal remote cache warnings (`console.error` if absent). */
+  /** Optional sink for warnings about the remote cache and unreadable state files (`console.error` if absent). */
   onCacheWarning?: ((message: String) => void)?,
   /** Polling interval between file-snapshot checks in milliseconds (`150` if absent). */
   pollIntervalMs?: i64,
@@ -700,6 +725,9 @@ async function runTargetOnce(
   if (hasExtraArgs) {
     uncachedSteps.add(entryKey);
   }
+  let warn = onCacheWarning ?? ((msg: String) => {
+    console.error(`zebra: ${msg}`);
+  });
   var cache: StepCache = new NullCache();
   if (useCache) {
     let mode = if (remoteCache != null)
@@ -719,9 +747,6 @@ async function runTargetOnce(
         cache = new TieredCache(diskCache, remoteCache, uncachedSteps);
       } else if (mode == CacheMode.GitHub) {
         let ghConfig = await resolveGitHubCacheConfig(envLookup);
-        let warn = onCacheWarning ?? ((msg: String) => {
-          console.error(`zebra: ${msg}`);
-        });
         let ghCache = new GitHubActionsCache(root, diskCache, ghConfig, warn);
         cache = new TieredCache(diskCache, ghCache, uncachedSteps);
       } else {
@@ -749,7 +774,7 @@ async function runTargetOnce(
     result = await engine.run(
       plan.graph,
       plan.leaves,
-      await loadState(root, stateDirs),
+      await loadState(root, stateDirs, warn),
       new RunOptions(
         jobs,
         force,
