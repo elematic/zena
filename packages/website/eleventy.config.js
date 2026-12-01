@@ -140,6 +140,7 @@ export default async function (eleventyConfig) {
   eleventyConfig.addPassthroughCopy({
     '../zenafx-web/out/zenafx_web_engine.wasm':
       'demos/zenafx/zenafx_web_engine.wasm',
+    '../zenafx/out/platform.wasm': 'demos/zenafx/platform.wasm',
     '../zenafx/out/button.wasm': 'demos/zenafx/examples/button.wasm',
     '../zenafx/out/widgets.wasm': 'demos/zenafx/examples/widgets.wasm',
     '../zenafx/out/counter.wasm': 'demos/zenafx/examples/counter.wasm',
@@ -149,6 +150,9 @@ export default async function (eleventyConfig) {
     '../zenafx/out/disclosure.wasm': 'demos/zenafx/examples/disclosure.wasm',
     '../zenafx/out/input.wasm': 'demos/zenafx/examples/input.wasm',
     '../zenafx/out/selection.wasm': 'demos/zenafx/examples/selection.wasm',
+    '../zenafx/out/richtext.wasm': 'demos/zenafx/examples/richtext.wasm',
+    '../zenafx/out/directives.wasm': 'demos/zenafx/examples/directives.wasm',
+    '../zenafx/out/styles.wasm': 'demos/zenafx/examples/styles.wasm',
     '../../node_modules/@radica/base/fonts/Open Sans/Open_Sans/OpenSans-VariableFont_wdth,wght.ttf':
       'demos/zenafx/font.ttf',
   });

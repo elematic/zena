@@ -61,6 +61,9 @@ const DEMO_URLS = {
   disclosure: `${ASSET_BASE}/examples/disclosure.wasm`,
   input: `${ASSET_BASE}/examples/input.wasm`,
   selection: `${ASSET_BASE}/examples/selection.wasm`,
+  richtext: `${ASSET_BASE}/examples/richtext.wasm`,
+  directives: `${ASSET_BASE}/examples/directives.wasm`,
+  styles: `${ASSET_BASE}/examples/styles.wasm`,
 };
 
 let engineModule = null;
@@ -78,9 +81,10 @@ const boot = async () => {
     if (opt) opt.textContent = 'WebGPU (unavailable)';
   }
 
-  setStatus('Loading zenafx_web_engine.wasm + font…');
-  const [engineRes, fontRes] = await Promise.all([
+  setStatus('Loading zenafx_web_engine.wasm + platform.wasm + font…');
+  const [engineRes, platformRes, fontRes] = await Promise.all([
     fetch(`${ASSET_BASE}/zenafx_web_engine.wasm`),
+    fetch(`${ASSET_BASE}/platform.wasm`),
     fetch(`${ASSET_BASE}/font.ttf`),
   ]);
   if (!engineRes.ok) {
@@ -88,17 +92,21 @@ const boot = async () => {
       `Failed to fetch zenafx_web_engine.wasm (${engineRes.status})`,
     );
   }
+  if (!platformRes.ok) {
+    throw new Error(`Failed to fetch platform.wasm (${platformRes.status})`);
+  }
   if (!fontRes.ok) {
     throw new Error(`Failed to fetch font.ttf (${fontRes.status})`);
   }
 
-  const [engineBuf, fontBuf] = await Promise.all([
+  const [engineBuf, platformBuf, fontBuf] = await Promise.all([
     engineRes.arrayBuffer(),
+    platformRes.arrayBuffer(),
     fontRes.arrayBuffer(),
   ]);
   statEls.engineSize.textContent = formatKb(engineBuf.byteLength);
 
-  engineModule = await RenderEngineModule.compile(engineBuf);
+  engineModule = await RenderEngineModule.compile(engineBuf, platformBuf);
   fontBytes = new Uint8Array(fontBuf);
 
   await mountDemo(currentDemo);
