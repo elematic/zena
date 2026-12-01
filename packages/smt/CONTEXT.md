@@ -34,6 +34,10 @@ the compiler.
   the time and conflicts of each. The README's table of costs comes
   from it; run it again after a change to a circuit or to the SAT
   solver's policies. It is not part of the published package.
+  `./target/release/zena run ./packages/smt:bench:clauses` also writes
+  each query's clauses as DIMACS files in `bench/out/`, which
+  `packages/sat/bench/solve.zena` reads. They are the SAT solver's
+  instances that come from formulas shaped like the verifier's.
 - `bench/compare.zena`: a program that compares the solver and the
   rewriter with Z3. See "Comparing with Z3" below.
 

@@ -8,10 +8,23 @@
  * its negation unsatisfiable. Three lines are printed for each: without
  * rewriting, with it, and with the answer confirmed as well, so the
  * effect of each shows.
+ *
+ * With `--dimacs <dir>` the clauses of each query are also written as
+ * DIMACS CNF files, without and with rewriting, for a SAT solver to be
+ * measured on (`packages/sat/bench/solve.zena`):
+ *
+ *   zena -O2 run --dir . packages/smt/bench/queries.zena --dimacs packages/smt/bench/out
+ *
+ * The directory has to exist and be inside one that `--dir` grants. The
+ * package's `bench:clauses` script runs exactly that.
  */
 
-import {fixed} from 'zena:core';
+import {ArgParser, OptionType} from 'zena:args';
+import {getArguments} from 'zena:cli';
+import {StringBuilder, fixed} from 'zena:core';
+import {writeFile} from 'zena:fs';
 import {monotonic} from 'zena:time';
+import {Formula, toDimacs} from 'zena-lang:sat';
 import {Answer, SmtSolver, Sort, Term, Terms} from 'zena-lang:smt';
 
 function millisecondsSince(start: i64) {
@@ -33,20 +46,75 @@ let REWRITTEN_ONLY = ['rewritten'];
 /** A search that has this many conflicts is given up, and prints `unknown`. */
 let BUDGET: i64 = 2000000;
 
-/** Proves `claim`, which `build` makes from a new `Terms`, in each of three ways. */
-function prove(name: String, build: (terms: Terms) => Term, modes: ImmutableArray<String> = ALL_MODES) {
-  for (let mode in modes) {
-    let terms = new Terms();
-    let claim = build(terms);
-    let solver = new SmtSolver(terms, {isChecked: mode == 'checked', rewrites: mode != 'plain'});
-    let start = monotonic() as i64;
-    let answer = solver.check(fixed([terms.not(claim)]), BUDGET);
-    let time = millisecondsSince(start);
-    console.log(
-      `${name}\t${mode}\t${answerName(answer)}\t${time} ms\t${solver.conflicts} conflicts\t` +
-        `${solver.satVariableCount} variables\t${solver.satClauseCount} clauses`
-    );
+/** The clauses of one query, to be written as a DIMACS file. */
+final class ClauseFile {
+  name: String;
+  text: String;
+
+  new(this.name, this.text);
+}
+
+/** Runs the queries, and keeps their clauses when they are to be written. */
+final class Bench {
+  keepsClauses: boolean;
+  files = new GrowableArray<ClauseFile>();
+
+  new(this.keepsClauses);
+
+  /** Proves `claim`, which `build` makes from a new `Terms`, in each of `modes`. */
+  prove(name: String, build: (terms: Terms) => Term, modes: ImmutableArray<String> = ALL_MODES): void {
+    for (let mode in modes) {
+      let terms = new Terms();
+      let claim = build(terms);
+      let solver = new SmtSolver(terms, {isChecked: mode == 'checked', rewrites: mode != 'plain'});
+      let start = monotonic() as i64;
+      let answer = solver.check(fixed([terms.not(claim)]), BUDGET);
+      let time = millisecondsSince(start);
+      console.log(
+        `${name}\t${mode}\t${answerName(answer)}\t${time} ms\t${solver.conflicts} conflicts\t` +
+          `${solver.satVariableCount} variables\t${solver.satClauseCount} clauses`
+      );
+      if (this.keepsClauses && mode != 'checked') {
+        this.files.push(new ClauseFile(`${fileName(name)}.${mode}.cnf`, clausesOf(build, mode != 'plain')));
+      }
+    }
   }
+}
+
+/**
+ * The clauses of the question "can `claim` be false", as DIMACS. The
+ * negated claim is asserted here, so that it is a clause of the file,
+ * where the timed runs assume it.
+ */
+function clausesOf(build: (terms: Terms) => Term, rewrites: boolean): String {
+  let terms = new Terms();
+  let claim = build(terms);
+  let clauses = new Formula();
+  let solver = new SmtSolver(terms, {isChecked: false, rewrites: rewrites, clauses: clauses});
+  solver.assert(terms.not(claim));
+  clauses.declareVariables(solver.satVariableCount);
+  return toDimacs(clauses);
+}
+
+/** A query's name as a file name: its letters and digits, with a dash for anything else. */
+function fileName(name: String): String {
+  let out = new StringBuilder();
+  var needsDash = false;
+  for (let unit in name.utf8) {
+    let byte = unit as i32;
+    let isLetter = (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90);
+    let isDigit = byte >= 48 && byte <= 57;
+    if (isLetter || isDigit) {
+      if (needsDash) {
+        out.appendByte(45);
+      }
+      out.appendByte(byte);
+      needsDash = false;
+    } else {
+      needsDash = true;
+    }
+  }
+  return out.toString();
 }
 
 /** (x + 1) * y == x * y + y */
@@ -125,24 +193,47 @@ function productIsBounded(terms: Terms, width: i32) {
   );
 }
 
-export function main(): i32 {
-  prove('adds by carries, 32 bits', (terms) => addsByCarries(terms, 32));
-  prove('adds by carries, 64 bits', (terms) => addsByCarries(terms, 64));
-  prove('midpoint, 32 bits', (terms) => midpoint(terms, 32));
-  prove('midpoint, 64 bits', (terms) => midpoint(terms, 64));
-  prove('shift shrinks, 32 bits', (terms) => shiftShrinks(terms, 32));
-  prove('shift shrinks, 64 bits', (terms) => shiftShrinks(terms, 64));
-  prove('distributes, 6 bits', (terms) => distributes(terms, 6));
-  prove('distributes, 8 bits', (terms) => distributes(terms, 8));
-  prove('distributes, 64 bits', (terms) => distributes(terms, 64), REWRITTEN_ONLY);
-  prove('square of a sum, 6 bits', (terms) => squareOfSum(terms, 6));
-  prove('square of a sum, 64 bits', (terms) => squareOfSum(terms, 64), REWRITTEN_ONLY);
-  prove('product is bounded, 16 bits', (terms) => productIsBounded(terms, 16));
-  prove('product is bounded, 32 bits', (terms) => productIsBounded(terms, 32));
-  prove('divides, 6 bits', (terms) => divides(terms, 6));
-  prove('divides, 8 bits', (terms) => divides(terms, 8));
-  prove('divides, 64 bits', (terms) => divides(terms, 64), REWRITTEN_ONLY);
-  prove('divides signed, 6 bits', (terms) => dividesSigned(terms, 6));
-  prove('divides signed, 8 bits', (terms) => dividesSigned(terms, 8));
-  return 0;
+export async function main(): Future<void> {
+  let parser = new ArgParser(
+    {
+      name: 'queries',
+      help: 'Prove a few claims and print what each cost',
+      options: {
+        'dimacs' => { help: 'Also write each query\'s clauses to <dir>/<query>.<mode>.cnf' },
+        'help' => { type: OptionType.Flag, abbr: 'h', help: 'Print this help' }
+      }
+    }
+  );
+  let args = parser.parse(getArguments(), 1);
+  if (args.getFlag('help')) {
+    console.log(parser.formatHelp());
+    return;
+  }
+  let bench = new Bench(args.hasOption('dimacs'));
+  bench.prove('adds by carries, 32 bits', (terms) => addsByCarries(terms, 32));
+  bench.prove('adds by carries, 64 bits', (terms) => addsByCarries(terms, 64));
+  bench.prove('midpoint, 32 bits', (terms) => midpoint(terms, 32));
+  bench.prove('midpoint, 64 bits', (terms) => midpoint(terms, 64));
+  bench.prove('shift shrinks, 32 bits', (terms) => shiftShrinks(terms, 32));
+  bench.prove('shift shrinks, 64 bits', (terms) => shiftShrinks(terms, 64));
+  bench.prove('distributes, 6 bits', (terms) => distributes(terms, 6));
+  bench.prove('distributes, 8 bits', (terms) => distributes(terms, 8));
+  bench.prove('distributes, 64 bits', (terms) => distributes(terms, 64), REWRITTEN_ONLY);
+  bench.prove('square of a sum, 6 bits', (terms) => squareOfSum(terms, 6));
+  bench.prove('square of a sum, 64 bits', (terms) => squareOfSum(terms, 64), REWRITTEN_ONLY);
+  bench.prove('product is bounded, 16 bits', (terms) => productIsBounded(terms, 16));
+  bench.prove('product is bounded, 32 bits', (terms) => productIsBounded(terms, 32));
+  bench.prove('divides, 6 bits', (terms) => divides(terms, 6));
+  bench.prove('divides, 8 bits', (terms) => divides(terms, 8));
+  bench.prove('divides, 64 bits', (terms) => divides(terms, 64), REWRITTEN_ONLY);
+  bench.prove('divides signed, 6 bits', (terms) => dividesSigned(terms, 6));
+  bench.prove('divides signed, 8 bits', (terms) => dividesSigned(terms, 8));
+
+  let directory = args.getOption('dimacs') ?? '.';
+  for (let file in bench.files) {
+    await writeFile(`${directory}/${file.name}`, file.text);
+  }
+  if (bench.keepsClauses) {
+    console.log(`wrote ${bench.files.length} files to ${directory}`);
+  }
 }

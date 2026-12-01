@@ -21,7 +21,7 @@
  */
 
 import {I64_MAX} from 'zena:math';
-import {Answer, Literal, Proof, ProofChecker, Solver} from 'zena-lang:sat';
+import {Answer, Formula, Literal, Proof, ProofChecker, Solver} from 'zena-lang:sat';
 import {BitBlaster} from './bit-blaster.zena';
 import {Evaluation} from './evaluate.zena';
 import {Rewriter} from './rewriter.zena';
@@ -45,20 +45,29 @@ final class Engine {
 }
 
 /**
- * How a solver works. Both are on unless turned off.
+ * How a solver works.
  *
- * - `isChecked`: confirm each answer, as `SmtSolver` describes.
+ * - `isChecked`: confirm each answer, as `SmtSolver` describes. On unless
+ *   turned off.
  * - `rewrites`: simplify each formula with `Rewriter` before it is turned
- *   into clauses.
+ *   into clauses. On unless turned off.
+ * - `clauses`: a formula that is given a copy of every clause the SAT
+ *   solver is given, which `toDimacs` of `zena-lang:sat` can then write
+ *   as a file. An assumption of `check` is not a clause and is not in
+ *   it.
  */
-export type SolverOptions = {isChecked?: boolean, rewrites?: boolean};
+export type SolverOptions = {isChecked?: boolean, rewrites?: boolean, clauses?: Formula};
 
 function makeEngine(terms: Terms, options: SolverOptions) {
   let {isChecked = true} = options;
   let proof = if (isChecked) new Proof() else null;
   let checker = if (isChecked) new ProofChecker() else null;
   let solver = new Solver(proof);
-  return new Engine(proof, checker, solver, new BitBlaster(terms, solver, checker));
+  var copy: Formula | null = null;
+  if (let {clauses} = options) {
+    copy = clauses;
+  }
+  return new Engine(proof, checker, solver, new BitBlaster(terms, solver, checker, copy));
 }
 
 function makeRewriter(terms: Terms, options: SolverOptions): Rewriter | null {
