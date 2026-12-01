@@ -1,0 +1,131 @@
+/**
+ * `zena verify`: asks the static verifier (`zena-lang:verifier`) whether
+ * the `ensures` clauses in `.zena` files can fail.
+ *
+ * Each file is compiled as an entry point, and the functions it reaches
+ * that are written in it are verified. A clause that is not proved
+ * prints as `path:line:column: message`, the way `zena lint` prints a
+ * finding, and with `--verbose` a proved one prints too. The command
+ * exits 1 when a clause is not proved or a file does not compile.
+ *
+ * Nothing is compiled differently for what this finds: it reports.
+ */
+
+import { ParsedArgs } from 'zena:args';
+import { exists } from 'zena:fs';
+import { CompileSession, defaultTarget, openCompileSession } from 'compiler/compile-file';
+import { collectZenaFiles } from 'lint/files';
+import { ClauseResult, Verdict, Verifier } from 'zena-lang:verifier';
+import { packageCacheDir } from './compile.zena';
+import { Options, repoRelative, resolveUserPath, stdlibDir, workspaceRoot } from './env.zena';
+
+/**
+ * How many files share a compiler. A compiler keeps what it checked, so
+ * the standard library is checked once for them, and it grows with each
+ * entry point (`packages/compiler/CONTEXT.md`, "Portable Tests").
+ */
+let FILES_PER_SESSION = 16;
+
+/** What the command counted over every file. */
+class Totals {
+  var proved = 0;
+  var notProved = 0;
+  var notRead = 0;
+  var notCompiled = 0;
+}
+
+export async function verifyCommand(args: ParsedArgs, options: Options): Future<i32> {
+  if (args.rest.length == 0) {
+    console.error('Error: verify needs a file or directory');
+    return 2;
+  }
+  let files = new Array<String>();
+  for (let argument in args.rest) {
+    let path = resolveUserPath(argument);
+    if (!(await exists(path.value))) {
+      console.error(`Error: no such path: ${argument}`);
+      return 2;
+    }
+    await collectZenaFiles(repoRelative(path), files);
+  }
+  let target = args.getOption('target') ?? defaultTarget;
+  let listProved = options.verbose || args.getFlag('verbose');
+
+  let totals = new Totals();
+  var session: CompileSession | null = null;
+  for (var i = 0; i < files.length; i += 1) {
+    let file = files[i];
+    if (i % FILES_PER_SESSION == 0) {
+      session = await openCompileSession({
+        entry: file,
+        outPath: '',
+        stdlibRoot: stdlibDir().value,
+        projectRoot: workspaceRoot().value,
+        packageCache: packageCacheDir(),
+        target,
+      });
+    }
+    if (session == null) {
+      // The session printed why it did not open.
+      return 1;
+    }
+    await verifyFile(session, file, listProved, totals);
+  }
+
+  let clauses = totals.proved + totals.notProved;
+  var summary = `${counted(clauses, 'clause')} in ${counted(files.length, 'file')}: ` +
+    `${totals.proved} proved, ${totals.notProved} not proved`;
+  if (totals.notRead > 0) {
+    summary = `${summary}, ${counted(totals.notRead, 'function')} not read`;
+  }
+  if (totals.notCompiled > 0) {
+    summary = `${summary}, ${counted(totals.notCompiled, 'file')} did not compile`;
+  }
+  console.log(summary);
+  return if (totals.notProved > 0 || totals.notRead > 0 || totals.notCompiled > 0) 1 else 0;
+}
+
+/** `1 file`, `2 files`. */
+function counted(count: i32, noun: String) {
+  return if (count == 1) `1 ${noun}` else `${count} ${noun}s`;
+}
+
+/** Verifies the functions written in `file`, prints what was found, and adds it to `totals`. */
+async function verifyFile(
+  session: CompileSession,
+  file: String,
+  listProved: boolean,
+  totals: Totals,
+): Future<void> {
+  let verifier = new Verifier();
+  // The functions of the libraries `file` imports are verified when
+  // those files are named.
+  verifier.includes = (path) => path == file;
+  if ((await session.lowerForVerification(file, verifier)) != 0) {
+    totals.notCompiled += 1;
+    return;
+  }
+  for (let result in verifier.results) {
+    if (result.verdict == Verdict.Proved) {
+      totals.proved += 1;
+      if (listProved) {
+        console.log(`${placeOf(result, file)}: ${result.describe()}`);
+      }
+    } else {
+      totals.notProved += 1;
+      console.log(`${placeOf(result, file)}: ${result.describe()}`);
+    }
+  }
+  for (let skipped in verifier.skipped) {
+    totals.notRead += 1;
+    console.error(`${file}: ${skipped.functionName}: not read (${skipped.reason})`);
+  }
+}
+
+/** `path:line:column` of a result's clause, or `file` when the clause has no place. */
+function placeOf(result: ClauseResult, file: String): String {
+  if (result.line == 0) {
+    return file;
+  }
+  return `${result.path}:${result.line}:${result.column}`;
+}

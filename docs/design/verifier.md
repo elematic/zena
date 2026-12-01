@@ -3,8 +3,9 @@
 Status: **Partly implemented.** The solver for bit-vectors exists
 (`packages/sat`, `packages/smt`), and so does a first verifier
 (`packages/verifier`), which proves `ensures` clauses of functions over
-integers and whose README lists what it does not do yet. Everything
-else in this document is still to build.
+integers and whose README lists what it does not do yet. `zena verify`
+runs it on files and prints what it finds. Everything else in this
+document is still to build.
 
 The verifier proves, before a program runs, that conditions written in
 it hold on every execution:

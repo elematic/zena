@@ -1,0 +1,116 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {Scratch, described, write, zenaIn} from './cli-support.zena';
+
+/** A library with one clause that holds and one that an overflow breaks. */
+let LIBRARY = `export function clamp(n: i32, hi: i32): i32
+  requires (hi >= 0)
+  ensures (result >= 0 && result <= hi)
+{
+  if (n < 0) {
+    return 0;
+  }
+  if (n > hi) {
+    return hi;
+  }
+  return n;
+}
+
+export function next(n: i32): i32
+  ensures (result > n)
+{
+  return n + 1;
+}
+`;
+
+/** The same library with the overflow ruled out. */
+let PROVED = `export function next(n: i32): i32
+  requires (n < 2147483647)
+  ensures (result > n)
+{
+  return n + 1;
+}
+`;
+
+async function workspace(scratch: Scratch): Future<void> {
+  await write(scratch.at('ws/zena-package.json'), '{"name": "verify", "version": "0.1.0"}\n');
+}
+
+export let tests = suite('zena verify', () => {
+  test('prints a clause that can fail, where it is, and exits 1', async (ctx) => {
+    let scratch = await Scratch.create('verify');
+    try {
+      await workspace(scratch);
+      await write(scratch.at('ws/src/numbers.zena'), LIBRARY);
+      let zena = zenaIn(scratch, 'ws');
+
+      let result = await zena.run(['verify', 'src/numbers.zena']);
+      equal(result.exitCode, 1, described(result));
+      isTrue(
+        result.stdout.contains(
+          "src/numbers.zena:15:3: next: 'ensures (result > n)' is not proved. " +
+            'It fails for n = 2147483647, where result = -2147483648.',
+        ),
+        described(result),
+      );
+      // A proved clause is counted and not listed.
+      isFalse(result.stdout.contains('clamp'), described(result));
+      isTrue(result.stdout.contains('2 clauses in 1 file: 1 proved, 1 not proved'), described(result));
+
+      let verbose = await zena.run(['verify', '--verbose', 'src/numbers.zena']);
+      isTrue(
+        verbose.stdout.contains(
+          "src/numbers.zena:3:3: clamp: 'ensures (result >= 0 && result <= hi)' is proved.",
+        ),
+        described(verbose),
+      );
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('exits 0 when every clause is proved, over a directory', async (ctx) => {
+    let scratch = await Scratch.create('verify');
+    try {
+      await workspace(scratch);
+      await write(scratch.at('ws/src/next.zena'), PROVED);
+      await write(scratch.at('ws/src/plain.zena'), 'export function one(): i32 {\n  return 1;\n}\n');
+      let zena = zenaIn(scratch, 'ws');
+
+      let result = await zena.run(['verify', 'src']);
+      equal(result.exitCode, 0, described(result));
+      isTrue(result.stdout.contains('1 clause in 2 files: 1 proved, 0 not proved'), described(result));
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('reports a file that does not compile and exits 1', async (ctx) => {
+    let scratch = await Scratch.create('verify');
+    try {
+      await workspace(scratch);
+      await write(scratch.at('ws/src/broken.zena'), 'export function one(): i32 {\n  return true;\n}\n');
+      let zena = zenaIn(scratch, 'ws');
+
+      let result = await zena.run(['verify', 'src/broken.zena']);
+      equal(result.exitCode, 1, described(result));
+      isTrue(result.stdout.contains('1 file did not compile'), described(result));
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('needs a path', async (ctx) => {
+    let scratch = await Scratch.create('verify');
+    try {
+      await workspace(scratch);
+      let zena = zenaIn(scratch, 'ws');
+      let result = await zena.run(['verify']);
+      equal(result.exitCode, 2, described(result));
+      let missing = await zena.run(['verify', 'src/none.zena']);
+      equal(missing.exitCode, 2, described(missing));
+    } finally {
+      await scratch.remove();
+    }
+  });
+});
