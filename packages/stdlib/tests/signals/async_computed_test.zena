@@ -1,0 +1,389 @@
+import {suite, test, TestContext} from 'zena:test';
+import {equal, isTrue, isFalse, throws} from 'zena:assert';
+import {Completer, TaskGroup, drainMicrotasks} from 'zena:async';
+import {
+  State, Computed, AsyncComputed, AsyncStatus, NotReady, effect, isPending, untrack,
+} from 'zena:signals';
+
+/** Reads `signal` after waiting for `gate`, in a frame of its own. */
+async function readAfter(gate: Future<void>, signal: State<i32>): Future<i32> {
+  await gate;
+  return signal.get();
+}
+
+export let tests = suite('AsyncComputed', () => {
+  test('runs when first read and gives the value when the run completes', (ctx: TestContext) => {
+    var runs = 0;
+    let gate = new Completer<i32>();
+    let c = new AsyncComputed<i32>(async () => {
+      runs += 1;
+      return (await gate.future) + 1;
+    });
+    equal(runs, 0);
+    equal(c.status, AsyncStatus.Pending);
+    equal(runs, 1);
+    isFalse(c.hasValue);
+    throws(() => {
+      c.get();
+    });
+    gate.complete(41);
+    drainMicrotasks();
+    equal(c.status, AsyncStatus.Complete);
+    equal(c.get(), 42);
+    equal(runs, 1);
+  });
+
+  test('get() throws NotReady before the first value, and gives initial when there is one', (ctx: TestContext) => {
+    let gate = new Completer<i32>();
+    let bare = new AsyncComputed<i32>(() => gate.future);
+    var notReady = false;
+    try {
+      bare.get();
+    } catch (e) {
+      notReady = e is NotReady;
+    }
+    isTrue(notReady);
+
+    let seeded = new AsyncComputed<i32>(() => gate.future, {initial: 7});
+    equal(seeded.get(), 7);
+    isTrue(seeded.hasValue);
+    equal(seeded.status, AsyncStatus.Pending);
+    gate.complete(8);
+    drainMicrotasks();
+    equal(seeded.get(), 8);
+    equal(bare.get(), 8);
+  });
+
+  test('a signal read after an await is a dependency', (ctx: TestContext) => {
+    let a = new State<i32>(1);
+    let b = new State<i32>(10);
+    var runs = 0;
+    var gate = new Completer<void>();
+    let c = new AsyncComputed<i32>(async () => {
+      runs += 1;
+      let first = a.get();
+      await gate.future;
+      return first + b.get();
+    });
+    c.status;
+    gate.complete();
+    drainMicrotasks();
+    equal(c.get(), 11);
+    equal(runs, 1);
+
+    gate = new Completer<void>();
+    b.set(20);
+    equal(c.status, AsyncStatus.Pending);
+    equal(runs, 2);
+    // The value of the last completed run stays readable.
+    equal(c.get(), 11);
+    gate.complete();
+    drainMicrotasks();
+    equal(c.status, AsyncStatus.Complete);
+    equal(c.get(), 21);
+  });
+
+  test('a signal read by an async function the computed calls is a dependency', (ctx: TestContext) => {
+    let a = new State<i32>(1);
+    var runs = 0;
+    var gate = new Completer<void>();
+    let c = new AsyncComputed<i32>(async () => {
+      runs += 1;
+      return (await readAfter(gate.future, a)) * 2;
+    });
+    c.status;
+    gate.complete();
+    drainMicrotasks();
+    equal(c.get(), 2);
+
+    gate = new Completer<void>();
+    a.set(5);
+    c.status;
+    gate.complete();
+    drainMicrotasks();
+    equal(c.get(), 10);
+    equal(runs, 2);
+  });
+
+  test('signals read by members of a group inside the function are dependencies', (ctx: TestContext) => {
+    let a = new State<i32>(1);
+    let b = new State<i32>(2);
+    var runs = 0;
+    var gate = new Completer<void>();
+    let c = new AsyncComputed<i32>(async () => {
+      runs += 1;
+      let group = new TaskGroup();
+      let left = group.spawn(() => readAfter(gate.future, a));
+      let right = group.spawn(() => readAfter(gate.future, b));
+      await group.join();
+      return (await left) + (await right);
+    });
+    c.status;
+    gate.complete();
+    drainMicrotasks();
+    equal(c.get(), 3);
+
+    gate = new Completer<void>();
+    b.set(20);
+    c.status;
+    gate.complete();
+    drainMicrotasks();
+    equal(c.get(), 21);
+    equal(runs, 2);
+  });
+
+  test('a read in a detached group is not a dependency', (ctx: TestContext) => {
+    let a = new State<i32>(1);
+    var runs = 0;
+    let gate = new Completer<void>();
+    gate.complete();
+    let c = new AsyncComputed<i32>(async () => {
+      runs += 1;
+      return await TaskGroup.detached().spawn(() => readAfter(gate.future, a));
+    });
+    c.status;
+    drainMicrotasks();
+    equal(c.get(), 1);
+    a.set(2);
+    equal(c.status, AsyncStatus.Complete);
+    equal(c.get(), 1);
+    equal(runs, 1);
+  });
+
+  test('a source that changes during a run replaces the run', (ctx: TestContext) => {
+    let a = new State<i32>(1);
+    let gates = [new Completer<i32>(), new Completer<i32>()];
+    var runs = 0;
+    var cancelled = 0;
+    let c = new AsyncComputed<i32>(async () => {
+      let mine = gates[runs];
+      runs += 1;
+      let base = a.get();
+      try {
+        return base + (await mine.future);
+      } cancel {
+        cancelled += 1;
+      }
+    });
+    let outcome = c.complete;
+    equal(runs, 1);
+    a.set(100);
+    equal(c.status, AsyncStatus.Pending);
+    equal(runs, 2);
+    drainMicrotasks();
+    equal(cancelled, 1);
+
+    // The first run's answer arrives late and is dropped.
+    gates[0].complete(1000);
+    drainMicrotasks();
+    isFalse(c.hasValue);
+    isFalse(outcome.isCompleted);
+
+    gates[1].complete(5);
+    drainMicrotasks();
+    equal(c.get(), 105);
+    // `complete` was carried over to the run that replaced the first.
+    isTrue(outcome.isCompleted);
+  });
+
+  test('a failed run gives Errored, and get() throws its error', (ctx: TestContext) => {
+    let a = new State<i32>(0);
+    let c = new AsyncComputed<i32>(async () => {
+      let n = a.get();
+      await Future.of(0);
+      if (n == 0) {
+        throw new Error('zero');
+      }
+      return n;
+    });
+    c.status;
+    drainMicrotasks();
+    equal(c.status, AsyncStatus.Errored);
+    equal((c.error as Error).message, 'zero');
+    isFalse(c.hasValue);
+    var message = '';
+    try {
+      c.get();
+    } catch (e) {
+      message = e.message;
+    }
+    equal(message, 'zero');
+
+    a.set(3);
+    c.status;
+    drainMicrotasks();
+    equal(c.status, AsyncStatus.Complete);
+    equal(c.get(), 3);
+    isTrue(c.error == null);
+  });
+
+  test('a computed that reads it throws NotReady until the value arrives', (ctx: TestContext) => {
+    let gate = new Completer<i32>();
+    let c = new AsyncComputed<i32>(() => gate.future);
+    let doubled = new Computed<i32>(() => c.get() * 2);
+    var notReady = false;
+    try {
+      doubled.get();
+    } catch (e) {
+      notReady = e is NotReady;
+    }
+    isTrue(notReady);
+    gate.complete(4);
+    drainMicrotasks();
+    equal(doubled.get(), 8);
+  });
+
+  test('an effect that reads the value runs when a run completes', (ctx: TestContext) => {
+    let a = new State<i32>(1);
+    let c = new AsyncComputed<i32>(async () => {
+      let n = a.get();
+      await Future.of(0);
+      return n * 10;
+    }, {initial: 0});
+    let seen = new GrowableArray<i32>();
+    let e = effect(() => {
+      seen.push(c.get());
+    });
+    equal(seen.length, 1);
+    drainMicrotasks();
+    equal(seen.length, 2);
+    equal(seen[1], 10);
+    a.set(2);
+    drainMicrotasks();
+    equal(seen[seen.length - 1], 20);
+    e.dispose();
+  });
+
+  test('a run that ends with an equal value runs status readers and not value readers', (ctx: TestContext) => {
+    let a = new State<i32>(1);
+    // Odd and even inputs give the same value.
+    let c = new AsyncComputed<i32>(async () => {
+      let n = a.get();
+      await Future.of(0);
+      return if (n > 0) 1 else 0;
+    }, {initial: 1});
+    var valueRuns = 0;
+    let statuses = new GrowableArray<AsyncStatus>();
+    let valueEffect = effect(() => {
+      c.get();
+      valueRuns += 1;
+    });
+    let statusEffect = effect(() => {
+      statuses.push(c.status);
+    });
+    drainMicrotasks();
+    equal(valueRuns, 1);
+    equal(statuses[statuses.length - 1], AsyncStatus.Complete);
+    let before = statuses.length;
+
+    a.set(2);
+    equal(statuses[statuses.length - 1], AsyncStatus.Pending);
+    drainMicrotasks();
+    equal(statuses[statuses.length - 1], AsyncStatus.Complete);
+    equal(statuses.length, before + 2);
+    equal(valueRuns, 1);
+    valueEffect.dispose();
+    statusEffect.dispose();
+  });
+
+  test('untrack stops reads before the first await from being recorded', (ctx: TestContext) => {
+    let a = new State<i32>(1);
+    var runs = 0;
+    let c = new AsyncComputed<i32>(async () => {
+      runs += 1;
+      let n = untrack<i32>(() => a.get());
+      await Future.of(0);
+      return n;
+    });
+    c.status;
+    drainMicrotasks();
+    a.set(2);
+    equal(c.status, AsyncStatus.Complete);
+    equal(c.get(), 1);
+    equal(runs, 1);
+  });
+
+  test('isPending is false for a state and for a computed with no async source', (ctx: TestContext) => {
+    let a = new State<i32>(1);
+    let doubled = new Computed<i32>(() => a.get() * 2);
+    isFalse(isPending(a));
+    isFalse(isPending(doubled));
+  });
+
+  test('isPending follows an async computed through the computeds that read it', (ctx: TestContext) => {
+    let a = new State<i32>(1);
+    var gate = new Completer<void>();
+    let c = new AsyncComputed<i32>(async () => {
+      let n = a.get();
+      await gate.future;
+      return n;
+    }, {initial: 0});
+    let doubled = new Computed<i32>(() => c.get() * 2);
+    let label = new Computed<String>(() => `value ${doubled.get()}`);
+    isTrue(isPending(label));
+    gate.complete();
+    drainMicrotasks();
+    isFalse(isPending(label));
+    equal(label.get(), 'value 2');
+
+    gate = new Completer<void>();
+    a.set(2);
+    isTrue(isPending(label));
+    equal(label.get(), 'value 2');
+    gate.complete();
+    drainMicrotasks();
+    isFalse(isPending(label));
+    equal(label.get(), 'value 4');
+  });
+
+  test('an effect that calls isPending runs when a run starts and settles with an equal value', (ctx: TestContext) => {
+    let a = new State<i32>(1);
+    let c = new AsyncComputed<i32>(async () => {
+      a.get();
+      await Future.of(0);
+      return 1;
+    }, {initial: 1});
+    var doubledRuns = 0;
+    let doubled = new Computed<i32>(() => {
+      doubledRuns += 1;
+      return c.get() * 2;
+    });
+    let seen = new GrowableArray<boolean>();
+    let e = effect(() => {
+      seen.push(isPending(doubled));
+    });
+    drainMicrotasks();
+    isFalse(seen[seen.length - 1]);
+    let before = seen.length;
+    let runsBefore = doubledRuns;
+
+    a.set(2);
+    isTrue(seen[seen.length - 1]);
+    drainMicrotasks();
+    isFalse(seen[seen.length - 1]);
+    equal(seen.length, before + 2);
+    // The computed between the effect and the async computed did not run.
+    equal(doubledRuns, runsBefore);
+    e.dispose();
+  });
+
+  test('isPending walks again when a computed starts reading an async computed with an equal value', (ctx: TestContext) => {
+    let useCache = new State<boolean>(true);
+    let cached = new State<i32>(5);
+    let gate = new Completer<i32>();
+    let fresh = new AsyncComputed<i32>(() => gate.future, {initial: 5});
+    let chosen = new Computed<i32>(() => if (useCache.get()) cached.get() else fresh.get());
+    let seen = new GrowableArray<boolean>();
+    let e = effect(() => {
+      seen.push(isPending(chosen));
+    });
+    isFalse(seen[seen.length - 1]);
+    // `chosen` still gives 5, from a source that is pending.
+    useCache.set(false);
+    isTrue(seen[seen.length - 1]);
+    gate.complete(5);
+    drainMicrotasks();
+    isFalse(seen[seen.length - 1]);
+    e.dispose();
+  });
+});

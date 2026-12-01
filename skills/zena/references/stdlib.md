@@ -41,7 +41,7 @@ classes (`Range`, `BoundedRange`, `FromRange`, `ToRange`, `FullRange`) and
 | `zena:task`    | Policies over an operation `() => Future<T>`: `timeout`, `deadline`, `retry`, `fallback`, `hedge`; `Task` with observable state |
 | `zena:stream`  | `Stream<T>` and `StreamWriter<T>` with backpressure, `readAllBytes`, `readAllText`, `Multicast`                                 |
 | `zena:time`    | `sleep`, `monotonic`, `Instant`, `Duration`, `milliseconds`                                                                     |
-| `zena:signals` | `State`, `Computed`, `effect`, `batch`, `Watcher`: the TC39 signals proposal                                                    |
+| `zena:signals` | `State`, `Computed`, `effect`, `batch`, `Watcher`: the TC39 signals proposal. `AsyncComputed`, `isPending` for async values     |
 
 ## Data and text
 
