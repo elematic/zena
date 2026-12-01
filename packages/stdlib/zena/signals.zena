@@ -26,6 +26,8 @@
  * nodes themselves.
  */
 
+import {Completer, ReadObserver, TaskGroup, currentScope} from 'zena:async';
+
 // ---------------------------------------------------------------------------
 // Node fields
 //
@@ -55,6 +57,10 @@ symbol refresh;
 symbol run;
 symbol watchedChanged;
 symbol addCleanup;
+symbol readPending;
+symbol runCompleted;
+symbol runFailed;
+symbol runCancelled;
 
 // State bits. The kind bits are set once, by the constructor.
 
@@ -80,6 +86,12 @@ let HAS_HOOKS = 256;
 let IS_COMPUTED = 512;
 let IS_EFFECT = 1024;
 let IS_WATCHER = 2048;
+/** An `AsyncComputed`, which also has IS_COMPUTED. */
+let IS_ASYNC = 4096;
+/** A computed that `isPending` walked through. It counts a change to
+ * the set of sources it reads as a change to its value, so that the
+ * caller of `isPending` walks again. */
+let PENDING_OBSERVED = 8192;
 
 let STALE = 3; // DIRTY | CHECK
 
@@ -112,6 +124,19 @@ var flushing = false;
 /** The effect that owns effects created now, and `onCleanup` callbacks.
  * Unlike `activeConsumer`, `untrack` does not clear it. */
 var currentOwner: Effect | null = null;
+/** Nesting depth of `untrack` and `unowned` calls. Reads made after an
+ * `await` are not recorded while it is above zero. */
+var untrackDepth = 0;
+/** Set when a run adds or removes a link. Read by computeds that
+ * `isPending` walked through. */
+var depsChanged = false;
+/** Records a read made while no consumer's function is running, and
+ * tells whether such a read would be recorded: `trackLate` and
+ * `isTrackingLate`, set when the first `AsyncComputed` is constructed.
+ * They are held in variables so that a program with no `AsyncComputed`
+ * links nothing of `zena:async`. */
+var lateTracker: ((dep: ReactiveNode, depComputed: Consumer | null) => void) | null = null;
+var lateTracking: (() => boolean) | null = null;
 
 var effectHead: Consumer | null = null;
 var effectTail: Consumer | null = null;
@@ -175,6 +200,10 @@ final class Link {
 function track(dep: ReactiveNode, depComputed: Consumer | null) {
   let sub = activeConsumer;
   if (sub == null) {
+    let late = lateTracker;
+    if (late != null) {
+      late(dep, depComputed);
+    }
     return;
   }
   // Already read in this run: one link per source is enough.
@@ -182,6 +211,64 @@ function track(dep: ReactiveNode, depComputed: Consumer | null) {
     return;
   }
   dep.[readStamp] = activeRun;
+  addLink(sub, dep, depComputed);
+}
+
+/**
+ * The open run of an `AsyncComputed` that the current scope reports
+ * reads to, if there is one and `untrack` is not in effect.
+ */
+function openRun(): AsyncRun | null {
+  if (untrackDepth != 0) {
+    return null;
+  }
+  let reads = currentScope().reads;
+  if (reads is AsyncRun) {
+    if (reads.open) {
+      return reads;
+    }
+  }
+  return null;
+}
+
+/**
+ * Records a read made after an `await` in the function of an
+ * `AsyncComputed`, or in an async function it called
+ * (docs/design/signals.md, "Reads after an await").
+ */
+function trackLate(dep: ReactiveNode, depComputed: Consumer | null) {
+  let run = openRun();
+  if (run == null) {
+    return;
+  }
+  let sub = run.owner;
+  // The run's number is the same in every step, and another consumer's
+  // run between two steps can overwrite it on `dep`. A second link to
+  // `dep` is then added, which costs only the link.
+  if (dep.[readStamp] == run.stamp || dep === sub) {
+    return;
+  }
+  dep.[readStamp] = run.stamp;
+  addLink(sub, dep, depComputed);
+}
+
+function isTrackingLate() {
+  return openRun() != null;
+}
+
+/** Called by the constructor of `AsyncComputed`. A function of its own
+ * because the constructor cannot name `trackLate` as a value
+ * (https://github.com/elematic/zena/issues/1403). */
+function enableLateTracking() {
+  if (lateTracker == null) {
+    lateTracker = trackLate;
+    lateTracking = isTrackingLate;
+  }
+}
+
+/** Moves `sub`'s cursor onto a link to `dep`, adding one if the next
+ * link names another source. */
+function addLink(sub: Consumer, dep: ReactiveNode, depComputed: Consumer | null): void {
   let tail = sub.[depsTail];
   let next = if (tail == null) sub.[deps] else tail.nextDep;
   if (next != null && next.dep === dep) {
@@ -190,6 +277,7 @@ function track(dep: ReactiveNode, depComputed: Consumer | null) {
     return;
   }
   let link = new Link(dep, depComputed, sub, dep.[version], next);
+  depsChanged = true;
   if (tail == null) {
     sub.[deps] = link;
   } else {
@@ -211,6 +299,9 @@ function finishRun(sub: Consumer) {
   } else {
     stale = tail.nextDep;
     tail.nextDep = null;
+  }
+  if (stale != null) {
+    depsChanged = true;
   }
   let live = isLive(sub);
   while (stale != null) {
@@ -610,6 +701,12 @@ abstract class Consumer extends ReactiveNode {
   /** Runs the consumer's function, recording what it reads. */
   [run](): void {}
 
+  /** Whether this is an `AsyncComputed` with a run in flight, read as
+   * `AsyncComputed.status` reads it. */
+  [readPending](): boolean {
+    return false;
+  }
+
   /** Brings the consumer up to date, running it only if a source
    * changed. */
   [refresh](): void {
@@ -801,10 +898,22 @@ export class Computed<T> extends Consumer implements Signal<T> {
     activeConsumer = this;
     activeRun = runCounter;
     this.[depsTail] = null;
+    let observed = (this.[flags] & PENDING_OBSERVED) != 0;
+    let outerChanged = depsChanged;
+    if (observed) {
+      depsChanged = false;
+    }
     this.[flags] = without(this.[flags], STALE) | COMPUTING;
     batchDepth += 1;
     if (this.#computeAndStore(prevConsumer, prevRun)) {
       this.[version] = this.[version] + 1;
+    } else if (observed && depsChanged) {
+      // The value is equal and the sources are different. A caller of
+      // `isPending` reached its answer through the old sources.
+      this.[version] = this.[version] + 1;
+    }
+    if (observed) {
+      depsChanged = outerChanged || depsChanged;
     }
     this.[seenEpoch] = epoch;
     batchDepth -= 1;
@@ -871,6 +980,387 @@ export class Computed<T> extends Consumer implements Signal<T> {
   [watchedChanged](watched: boolean): void {
     callHook<T>(this.#options, watched);
   }
+}
+
+/** Where the latest run of an `AsyncComputed` stands. */
+export enum AsyncStatus {
+  /** Nothing has read it yet, so no run has started. */
+  Initial,
+  /** A run is in flight. `get()` still gives the last completed value. */
+  Pending,
+  /** The latest run completed with the value `get()` returns. */
+  Complete,
+  /** The latest run failed with the error `get()` throws. */
+  Errored,
+}
+
+/** Thrown by `AsyncComputed.get()` before any run has completed, when
+ * no initial value was given. */
+export class NotReady extends Error {
+  new() : super('AsyncComputed: no run has completed yet');
+}
+
+/**
+ * Options for `AsyncComputed`.
+ *
+ * `initial` is what `get()` returns before the first run completes;
+ * without it, `get()` throws `NotReady` until then. `equals` decides
+ * whether a run's value is the same as the previous one, as for
+ * `SignalOptions`.
+ */
+export type AsyncComputedOptions<T> = {
+  initial?: T,
+  equals?: (a: T, b: T) => boolean,
+};
+
+/**
+ * One run of an `AsyncComputed`'s function. The run's `TaskGroup` has
+ * it as its read observer, so the scope of every frame the function
+ * starts leads back here, and `trackLate` finds the computed to record
+ * a read against.
+ */
+final class AsyncRun extends ReadObserver {
+  owner: Consumer;
+  /** What `readStamp` is set to on the sources this run read. */
+  stamp: i64;
+  /** False once the run has settled or a newer run has replaced it.
+   * Reads reported to a closed run are dropped. */
+  var open: boolean = true;
+  new(this.owner, this.stamp) : super();
+}
+
+function equalsOf<T>(options: AsyncComputedOptions<T> | null): ((a: T, b: T) => boolean) | null {
+  if (options == null) {
+    return null;
+  }
+  return (options as AsyncComputedOptions<T>).equals ?? null;
+}
+
+/**
+ * A value computed by an async function from other signals.
+ *
+ * The function runs the first time the computed is read. Every signal
+ * it reads is recorded, also after an `await` and in async functions
+ * it calls. When it is read after one of them has changed, the run in
+ * flight is cancelled and the function starts again.
+ *
+ * `get()` returns the value of the last run that completed, also while
+ * a newer run is in flight; `status` and `isPending` tell the two
+ * apart. See docs/design/signals.md, "Async computeds".
+ */
+export class AsyncComputed<T> extends Consumer implements Signal<T> {
+  #fn: () => Future<T>;
+  #equals: ((a: T, b: T) => boolean) | null;
+  /** The value, in a one-element array as in `Computed`. */
+  #value: FixedArray<T>;
+  var #error: Error | null = null;
+  var #status: AsyncStatus = AsyncStatus.Initial;
+  /** What readers of the status subscribe to, so that a change of
+   * status with an equal value reaches only them. Created by the first
+   * tracked read of the status. */
+  var #statusTracker: Tracker | null = null;
+  var #run: AsyncRun | null = null;
+  /** The group whose one member is the run in flight. */
+  var #group: TaskGroup | null = null;
+  /** Settles `complete`. Kept from a run to the one that replaces it. */
+  var #complete: Completer<T> | null = null;
+
+  new(fn: () => Future<T>, options: AsyncComputedOptions<T> | null = null)
+    : #fn = fn,
+      #equals = equalsOf<T>(options),
+      #value = __array_new_empty<T>(1) as FixedArray<T>,
+      super(IS_COMPUTED | IS_ASYNC | DIRTY) {
+    enableLateTracking();
+    if (options != null) {
+      if (let {initial} = options as AsyncComputedOptions<T>) {
+        this.#value[0] = initial;
+        this.[flags] = this.[flags] | HAS_VALUE;
+      }
+    }
+  }
+
+  /**
+   * The value of the last run that completed, or the initial value.
+   * Throws the error of the last run if it failed, and `NotReady` if
+   * there is no value yet.
+   */
+  get(): T {
+    this.#read();
+    let f = this.[flags];
+    if ((f & HAS_ERROR) != 0) {
+      throw this.#error as Error;
+    }
+    if ((f & HAS_VALUE) == 0) {
+      throw new NotReady();
+    }
+    return this.#value[0];
+  }
+
+  /** Whether `get()` would return a value. */
+  hasValue: boolean {
+    get {
+      this.#read();
+      return (this.[flags] & (HAS_VALUE | HAS_ERROR)) == HAS_VALUE;
+    }
+  }
+
+  /** The error of the last run, if it failed. */
+  error: Error | null {
+    get {
+      this.#read();
+      return this.#error;
+    }
+  }
+
+  /** Where the latest run stands. A consumer that reads it runs again
+   * when a run starts or settles, also when the value stays the same. */
+  status: AsyncStatus {
+    get {
+      this.#read();
+      this.#trackStatus();
+      return this.#status;
+    }
+  }
+
+  /**
+   * The outcome of the latest run. If a newer run replaces the one in
+   * flight, the future settles with the newer run's outcome.
+   */
+  complete: Future<T> {
+    get {
+      this.#read();
+      let existing = this.#complete;
+      if (existing != null) {
+        return existing.future;
+      }
+      let c = new Completer<T>();
+      this.#complete = c;
+      if (this.#status == AsyncStatus.Complete) {
+        c.complete(this.#value[0]);
+      } else if (this.#status == AsyncStatus.Errored) {
+        c.fail(this.#error as Error);
+      }
+      return c.future;
+    }
+  }
+
+  /** Brings the computed up to date, which starts a run if a source
+   * changed, and records the read. */
+  #read(): void {
+    if (frozen) {
+      throw frozenError();
+    }
+    this.[refresh]();
+    track(this, this);
+  }
+
+  #trackStatus(): void {
+    if (!isTracking()) {
+      return;
+    }
+    let tracker = this.#statusTracker ??= new Tracker();
+    track(tracker, null);
+  }
+
+  [readPending](): boolean {
+    this.#trackStatus();
+    return this.#status == AsyncStatus.Pending;
+  }
+
+  /** Replaces the run in flight, if any, with a new one. The part of
+   * the function before its first `await` runs here. */
+  [run](): void {
+    let old = this.#run;
+    if (old != null) {
+      old.open = false;
+    }
+    let oldGroup = this.#group;
+    if (oldGroup != null) {
+      oldGroup.cancel();
+    }
+    let settled = this.#complete;
+    if (settled != null && settled.future.isCompleted) {
+      this.#complete = null;
+    }
+    runCounter += 1;
+    let run = new AsyncRun(this, runCounter);
+    let group = TaskGroup.observing(run);
+    this.#run = run;
+    this.#group = group;
+    this.#status = AsyncStatus.Pending;
+    // The write that made this run necessary already marked the status
+    // readers, through the node, so the tracker's version is all that
+    // has to change for them to find the status different.
+    let tracker = this.#statusTracker;
+    if (tracker != null) {
+      tracker.[version] = tracker.[version] + 1;
+    }
+    let prevConsumer = activeConsumer;
+    let prevRun = activeRun;
+    activeConsumer = this;
+    activeRun = run.stamp;
+    this.[depsTail] = null;
+    this.[flags] = without(this.[flags], STALE) | COMPUTING;
+    this.[seenEpoch] = epoch;
+    batchDepth += 1;
+    let self = this;
+    let fn = this.#fn;
+    try {
+      group.spawn(() => driveRun<T>(self, run, fn));
+    } finally {
+      activeConsumer = prevConsumer;
+      activeRun = prevRun;
+      this.[flags] = without(this.[flags], COMPUTING);
+      batchDepth -= 1;
+    }
+    settle();
+  }
+
+  [runCompleted](run: AsyncRun, value: T): void {
+    if (!run.open) {
+      return;
+    }
+    this.#close(run);
+    let f = this.[flags];
+    var valueChanged = true;
+    if ((f & (HAS_VALUE | HAS_ERROR)) == HAS_VALUE && this.#equal(this.#value[0], value)) {
+      valueChanged = false;
+    } else {
+      this.#value[0] = value;
+      this.#error = null;
+      this.[flags] = without(f, HAS_ERROR) | HAS_VALUE;
+    }
+    let c = this.#complete;
+    if (c != null) {
+      c.complete(value);
+    }
+    this.#settled(AsyncStatus.Complete, valueChanged);
+  }
+
+  [runFailed](run: AsyncRun, error: Error): void {
+    if (!run.open) {
+      return;
+    }
+    this.#close(run);
+    this.#error = error;
+    this.[flags] = without(this.[flags], HAS_VALUE) | HAS_ERROR;
+    let c = this.#complete;
+    if (c != null) {
+      c.fail(error);
+    }
+    this.#settled(AsyncStatus.Errored, true);
+  }
+
+  /** The run was cancelled. A run a newer one replaced is closed by
+   * then and changes nothing. Otherwise a scope outside the computed
+   * was cancelled, and the next read starts the function again. */
+  [runCancelled](run: AsyncRun): void {
+    if (!run.open) {
+      return;
+    }
+    run.open = false;
+    this.#run = null;
+    this.#group = null;
+    this.[flags] = this.[flags] | DIRTY;
+  }
+
+  #close(run: AsyncRun): void {
+    run.open = false;
+    this.#run = null;
+    this.#group = null;
+    finishRun(this);
+  }
+
+  /** Tells the consumers of the value, if it changed, and of the
+   * status, then runs the effects among them once. */
+  #settled(status: AsyncStatus, valueChanged: boolean): void {
+    this.#status = status;
+    batchDepth += 1;
+    try {
+      if (valueChanged) {
+        changed(this);
+      }
+      let tracker = this.#statusTracker;
+      if (tracker != null) {
+        changed(tracker);
+      }
+    } finally {
+      batchDepth -= 1;
+    }
+    settle();
+  }
+
+  #equal(a: T, b: T): boolean {
+    let eq = this.#equals;
+    if (eq != null) {
+      return eq(a, b);
+    }
+    return a == b;
+  }
+}
+
+/**
+ * Runs the function of an `AsyncComputed` as the member of the run's
+ * group, and reports how it ended. The value is passed on without
+ * being bound to a local, as in `zena:task`.
+ */
+async function driveRun<T>(c: AsyncComputed<T>, run: AsyncRun, fn: () => Future<T>): Future<void> {
+  var started: Future<T> | null = null;
+  try {
+    let f = fn();
+    started = f;
+    await f;
+  } cancel {
+    c.[runCancelled](run);
+  } catch (e) {
+    c.[runFailed](run, e);
+    return;
+  }
+  c.[runCompleted](run, await started);
+}
+
+/**
+ * Whether the value of `signal` may be about to change because an
+ * `AsyncComputed` it depends on, directly or through other computeds,
+ * has a run in flight.
+ *
+ * Called inside a computed or an effect, it records a read of the
+ * status of each `AsyncComputed` it finds, so the caller runs again
+ * when one of them starts or settles a run, also when no value changes.
+ */
+export function isPending(signal: ReactiveNode): boolean {
+  if (frozen) {
+    throw frozenError();
+  }
+  if ((signal.[flags] & IS_COMPUTED) == 0) {
+    return false;
+  }
+  return pendingOf(signal as Consumer);
+}
+
+function pendingOf(c: Consumer): boolean {
+  if ((c.[flags] & COMPUTING) != 0) {
+    return false;
+  }
+  c.[refresh]();
+  track(c, c);
+  if ((c.[flags] & IS_ASYNC) != 0) {
+    if (c.[readPending]()) {
+      return true;
+    }
+  } else {
+    c.[flags] = c.[flags] | PENDING_OBSERVED;
+  }
+  var each = c.[deps];
+  while (each != null) {
+    let link = each;
+    let source = link.depComputed;
+    if (source != null && pendingOf(source)) {
+      return true;
+    }
+    each = link.nextDep;
+  }
+  return false;
 }
 
 /**
@@ -1278,9 +1768,11 @@ export function batch<R>(fn: () => R): R {
 export function untrack<R>(fn: () => R): R {
   let prev = activeConsumer;
   activeConsumer = null;
+  untrackDepth += 1;
   try {
     return fn();
   } finally {
+    untrackDepth -= 1;
     activeConsumer = prev;
   }
 }
@@ -1295,17 +1787,25 @@ export function unowned<R>(fn: () => R): R {
   let prevOwner = currentOwner;
   activeConsumer = null;
   currentOwner = null;
+  untrackDepth += 1;
   try {
     return fn();
   } finally {
+    untrackDepth -= 1;
     activeConsumer = prevConsumer;
     currentOwner = prevOwner;
   }
 }
 
-/** Whether a computed or effect is running and recording what it reads. */
+/** Whether a read made now would be recorded: a computed or effect is
+ * running, or this is the function of an `AsyncComputed` after an
+ * `await`. */
 export function isTracking(): boolean {
-  return activeConsumer != null;
+  if (activeConsumer != null) {
+    return true;
+  }
+  let late = lateTracking;
+  return late != null && late();
 }
 
 /** The computed or effect that is recording reads, if any. */

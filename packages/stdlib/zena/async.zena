@@ -62,6 +62,7 @@ export {
  * methods compiler-emitted code calls. */
 symbol childSettled;
 symbol childScope;
+symbol observingScope;
 symbol detachedScope;
 symbol cancelScope;
 symbol withScope;
@@ -124,8 +125,20 @@ function getRootScope() {
  * whose creator handed it the reference (docs/design/cancellation.md,
  * "The cancel capability").
  */
+/**
+ * What a scope reports signal reads to. `zena:signals` extends it to
+ * record the reads an async computed's function makes after an
+ * `await`; this library only carries it from a scope to its children.
+ */
+export abstract class ReadObserver {}
+
+function currentReads() {
+  return current?.reads;
+}
+
 export class CancelScope {
   #parent: CancelScope | null;
+  #reads: ReadObserver | null;
   var #cancelled: boolean = false;
   #children = new Array<CancelScope>();
   /** The frames bound to this scope, registered by their ramps so
@@ -139,8 +152,19 @@ export class CancelScope {
    * it cannot be cancelled, so uncancellable work pays no tracking. */
   #tasks = new Array<Waiter>();
 
-  /** A child of the current scope, sharing its cancelled level. */
-  new [childScope]() : #parent = current {
+  /** A child of the current scope, sharing its cancelled level and
+   * its read observer. */
+  new [childScope]() : #parent = current, #reads = currentReads() {
+    this.#joinParent();
+  }
+
+  /** A child of the current scope whose read observer is `reads`. */
+  new [observingScope](reads: ReadObserver | null)
+    : #parent = current, #reads = reads {
+    this.#joinParent();
+  }
+
+  #joinParent(): void {
     let p = this.#parent;
     if (p != null) {
       let parent = p;
@@ -152,7 +176,7 @@ export class CancelScope {
   /** A scope with no parent, wherever it is created: cancelling any
    * other scope never reaches it. The root scope is one, and so is
    * the scope of a group made with `TaskGroup.detached()`. */
-  new [detachedScope]() : #parent = null;
+  new [detachedScope]() : #parent = null, #reads = null;
 
   isCancelled: boolean {
     get {
@@ -167,6 +191,15 @@ export class CancelScope {
    * only caller; the root scope belongs to no group, so nothing can
    * cancel it.
    */
+  /** What signal reads made by work in this scope are reported to,
+   * or null. Set by `TaskGroup.observing` and copied by child scopes
+   * (docs/design/signals.md, "Reads after an await"). */
+  reads: ReadObserver | null {
+    get {
+      return this.#reads;
+    }
+  }
+
   [cancelScope](): void {
     if (this.#cancelled) {
       return;
@@ -314,6 +347,15 @@ export class TaskGroup {
   new() : #scope = new CancelScope.[childScope]();
 
   new [withScope](scope: CancelScope) : #scope = scope;
+
+  /**
+   * A group whose scope is a child of the current one and reports the
+   * signal reads of its members, and of the work they start, to
+   * `reads`. With null, those reads are reported to nothing.
+   */
+  static observing(reads: ReadObserver | null): TaskGroup {
+    return new TaskGroup.[withScope](new CancelScope.[observingScope](reads));
+  }
 
   /**
    * A group whose scope has no parent, wherever it is created:

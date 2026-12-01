@@ -53,7 +53,8 @@ value in an ordinary field.
 | `isTracking()`, `currentComputed()`                              | Whether a computed or effect is recording reads, and which.                                                                                                                              |
 | `introspectSources`, `introspectSinks`, `hasSources`, `hasSinks` | As in the proposal.                                                                                                                                                                      |
 | `SignalOptions<T>`                                               | `{equals?, watched?, unwatched?}`, the second argument of `State` and `Computed`.                                                                                                        |
-| `Signal<T>`                                                      | An interface with `get()`, implemented by `State` and `Computed`.                                                                                                                        |
+| `Signal<T>`                                                      | An interface with `get()`, implemented by `State`, `Computed` and `AsyncComputed`.                                                                                                       |
+| `AsyncComputed<T>`, `isPending(signal)`                          | A computed whose function is async, and whether a signal depends on one that is running. See [Async computeds](#async-computeds).                                                        |
 | `ReactiveNode`                                                   | The base class of all of the above, the type the introspection functions take and return.                                                                                                |
 
 `import * as Signal from 'zena:signals'` gives the proposal's spelling,
@@ -322,8 +323,6 @@ virtual call in Zena.
 
 ## Async computeds
 
-Status: **Proposed.** Nothing in this section is implemented yet.
-
 ### Overview
 
 An `AsyncComputed<T>` is a computed whose function returns a
@@ -436,7 +435,10 @@ not the part after that function's first `await`.
 The check in `track` is a load of a module variable that holds a
 function, null until the first `AsyncComputed` is constructed. `track`
 does not name `currentScope`, so a program with signals and no
-`AsyncComputed` links none of `zena:async`.
+`AsyncComputed` links none of `zena:async`. The benchmark under
+[Measured costs](#measured-costs), which has no `AsyncComputed`, is
+1,228 bytes larger at `-O2` with these checks (76,869 to 78,097), and
+its timings did not change in three interleaved runs of the two builds.
 
 The compiler emits the scope field in async frames only when the program
 can cancel something ([cancellation.md](cancellation.md), "The
