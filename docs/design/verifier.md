@@ -81,7 +81,7 @@ body. There are three sources.
 | ----------------------------- | ----------------------------------------- | --------------------------- |
 | a `static` clause             | see below                                 | an error in a release build |
 | a cast to a refinement        | at the cast                               | the run-time check stays    |
-| an unmarked or `debug` clause | where a `static` one of its kind would be | nothing changes; see below  |
+| an unmarked or `debug` clause | where a `static` one of its kind would be | no error; see below         |
 
 A `static` clause produces obligations by kind:
 
@@ -92,11 +92,20 @@ A `static` clause produces obligations by kind:
 - `static assert`: at the statement
   ([Intermediate assertions](#intermediate-assertions)).
 
-A `debug ensures` and a `debug invariant` are attempted the same way.
-Proving one lets the verifier assume it ([Assumptions](#assumptions));
-failing to is not an error. An unmarked clause is already checked at
-run time, so the verifier attempts it only when asked, to report which
-checks could be removed.
+An unmarked or `debug` clause is attempted the same way, and does not
+have to be proved: the builds that run it check it, and where a `debug`
+clause is not checked nothing rests on it. Proving a `debug` one lets
+the verifier assume it ([Assumptions](#assumptions)), and proving an
+unmarked one shows that its check could be removed.
+
+What such a clause must not be is shown to fail. When the verifier
+finds arguments, allowed by the function's `requires` clauses, with
+which the body reaches the check and the condition is false, the
+program stops there for those arguments, or would in a build that runs
+the clause. That is a fault in the program whatever the clause's
+marker. A failure the verifier can only show by giving a value to
+something it does not know, such as a call's result, is not one: the
+clause is then simply not proved.
 
 ## Assumptions
 
@@ -127,6 +136,11 @@ is verified, and is assumed at every call.
 
 ## Input
 
+What lowering produces, and what each instruction means, is written in
+[ir.md](./ir.md) and [library-proofs.md](./library-proofs.md). This
+section says what the verifier reads of it, and links there for the
+rest.
+
 ### One lowering
 
 The compiler lowers a checked syntax tree to ZIR, a control-flow graph
@@ -140,10 +154,37 @@ the compiler's, the verifier would prove a property of a program that
 is not the one that runs. So the verifier reads ZIR, and what a
 construct means is decided in one place.
 
-### ZIR before whole-program decisions
+### What the ZIR carries
 
-Today's lowering runs after reachability analysis has seen the whole
-program, and uses what it found. For example:
+The verifier's compile is `lowerForVerification` ([ir.md](./ir.md)
+§4.2). It hands over each function's body as lowering made it, before
+any pass, with where the body's parts came from (`IrSources`):
+
+- **Every clause, as a recorded check.** In this compile lowering makes
+  a check of every clause, `static` and `debug` ones included, and
+  records each one (`IrSources.clauses`): the clause, the branch on its
+  condition, the edge taken when it holds, and for an invariant its
+  loop's header. The values of `old(e)` are recorded with them
+  (`IrSources.olds`). Whether a check is something to prove or something
+  to suppose at that point is the verifier's to decide, from the
+  clause's kind and marker ([Obligations](#obligations),
+  [Assumptions](#assumptions)). An ordinary build lowers the clauses it
+  runs, as before.
+- **Source nodes and variable names** (`IrSources.nodes`, `names` and
+  `variables`), to report a path and the values that break a condition
+  in the program's own terms.
+- **Declarations behind WebAssembly types.** A parameter of type
+  `Positive` is an `i32` in ZIR. A body comes with its function's
+  declaration and the checked model of its library, and a call names
+  its callee, so the verifier can find a value's source type and its
+  predicate.
+- **`await` and `yield` in place.** A body arrives before the compiler
+  rewrites an `async` function or a generator into a state machine.
+
+### A program's ZIR, and a library's
+
+Lowering runs after reachability analysis has seen the whole program,
+and uses what it found. For example:
 
 ```zena
 class Counter {
@@ -160,61 +201,54 @@ function twice(c: Counter): void {
 In a program where nothing extends `Counter`, `c.bump()` is lowered as
 a direct call of `Counter.bump`. In a program with a subclass that
 overrides `bump`, it is a call through the vtable. A proof built on
-ZIR that depends on the program holds for that program only, and a
-library could not be verified without a program around it.
+ZIR that depends on the program holds for that program only.
 
-The verifier's input is therefore ZIR lowered without those answers.
-Wherever lowering uses a whole-program fact today, it emits an
-operation that leaves the question open, and a later pass resolves each
-one for the program at hand. This document calls the two stages _open
-ZIR_ and _resolved ZIR_. The same lowering serves a per-library
-compile cache and parallel compilation; it is planned with template ZIR
-([template-zir.md](./template-zir.md), #595).
+That is the ZIR the verifier reads today: one program's, one function
+at a time. Its proofs hold for that program, and a generic function is
+proved once per specialization. That is what a build of the program
+needs.
 
-The verifier gives each open operation a meaning from declarations:
+A package's author wants more: proofs that hold in every program that
+uses the package. For those the verifier reads the ZIR of a _library
+compile_ ([library-proofs.md](./library-proofs.md)), which differs from
+a program's in three ways:
 
-| open operation                                   | what the verifier takes it to mean                              |
-| ------------------------------------------------ | --------------------------------------------------------------- |
-| a call of a method, accessor or interface method | the clauses of the declaration the call names ([Calls](#calls)) |
-| `==` on a record, tuple or case class            | equal field by field                                            |
-| `==` on a `String`                               | equal contents                                                  |
-| `==` on a class that declares `operator ==`      | a call of that operator                                         |
-| `==` on any other class                          | the same object                                                 |
-| `is` and `as` on a class or interface            | a test of the object's class; a failed `as` ends the path       |
-| a record field read through a wider record type  | the field's value                                               |
-| `hashCode`, conversion to a string               | a value the verifier knows nothing about                        |
+- reachability starts from the package's public API;
+- where lowering would decide something from a class a client can
+  extend, or from a type parameter, it emits an _open operation_ that
+  leaves the question open;
+- a public generic is specialized with stand-in type arguments
+  ([Generic code](#generic-code)).
 
-The resolver expands the same operations into instructions. Those two
-readings have to agree, so each operation's meaning is written down
-once, in ir.md, for both.
+This document calls a body with open operations _open ZIR_. Which
+classes and members are open, the list of operations, and the check
+that an open operation resolves to what an ordinary build lowers are
+in library-proofs.md. Each operation's meaning is written once, in
+ir.md, for the verifier and the resolver both.
 
-### What open ZIR has to carry
+What the verifier makes of them:
 
-- **Every clause, in every build**, as its own operation with the
-  clause's kind (unmarked, `debug`, `static`) and whether it is an
-  assumption or an obligation at that point. Resolution drops the
-  clauses a build does not run. A clause's condition is lowered once,
-  as a function of the values it names, and each use calls it.
-- **Declarations behind WebAssembly types.** A parameter of type
-  `Positive` is an `i32` in ZIR. A parameter, a field read, an element
-  read and a call's result each have to lead back to the declaration
-  they came from, so the verifier can find the source type and its
-  predicate.
-- **Source positions and variable names**, to report a path and the
-  values that break a condition in the program's own terms.
-- **`await` and `yield` as operations.** The verifier reads a body
-  before the compiler rewrites an `async` function or a generator into
-  a state machine.
+- **A call that is left open** is known by the declaration it names:
+  that declaration's clauses ([Calls](#calls)), and its write bound
+  ([What a call may write](#what-a-call-may-write)).
+- **A read or write of an open member** is the field or a call of an
+  accessor a subclass declares, so it is known by no more than a call
+  of that accessor would be.
+- **`is` and `as`** test the object's class, and a failed `as` ends the
+  path.
+- **`==`, `hashCode` and conversion to a string** on a value of an open
+  class or of a type parameter are calls of whatever the value's class
+  declares, and their results are values the verifier knows nothing
+  about.
 
-### Before open ZIR exists
+Equality on values without an open class does not depend on the
+program. `==` on a record, a tuple, a case class or a `String` is a
+call of a generated function, and the call's source node says which
+`==` it came from: equal field by field, or equal contents.
 
-A first version can read the ZIR the compiler lowers today, one
-function of one program at a time. Its proofs hold for that program,
-and a generic function is proved once per specialization. That is what
-a build of that program needs. It is also enough to build and test the
-translation to formulas and the reports, which carry over to open ZIR
-unchanged. Open ZIR adds a library verified alone, and proofs that one
-program's build can reuse from another's.
+The translation to formulas and the reports are the same for both
+kinds of ZIR. A library compile adds meanings for the open operations
+and nothing else.
 
 ## Verification conditions
 
@@ -393,22 +427,28 @@ a function cannot trap or throw.
 
 ## Generic code
 
-Open ZIR has one body of a generic function for each way its type
-parameters can be represented: one for every class argument, one for
-every interface argument, and one for each primitive or structural
-type used (template-zir.md calls these pins). The verifier proves each
-body it is given.
+A generic function has one body for each way its type parameters can
+be represented: one for every class argument, one for every interface
+argument, and one for each primitive or structural type used
+(template-zir.md calls these pins). The verifier proves each body it is
+given.
 
-In the body for class arguments, a value of type `T` is a reference
-the verifier knows nothing more about, and every operation that depends
-on `T` is an open operation. A proof of that body holds for every
+A library compile makes the body for class arguments by specializing
+the function with a stand-in class, and the one for interface
+arguments with a stand-in interface
+([library-proofs.md](./library-proofs.md), "Stand-in type arguments").
+In those bodies a value of type `T` is a reference the verifier knows
+nothing more about, and every operation that depends on `T` is an open
+operation. A proof of the body for class arguments holds for every
 class.
 
-A library verified alone proves the bodies for class and interface
-arguments, and for the primitive types its own code uses. A program
-that instantiates the function at another primitive or structural type
+A package verified alone proves the bodies for class and interface
+arguments, and for the primitive and structural types its own code
+uses. A nullable class, `Foo | null`, is one of the structural types:
+the body for class arguments does not cover it. A program that
+instantiates the function at another primitive or structural type
 proves that body then. An obligation in a generic body can therefore
-fail in a program for a type argument the library never used, and the
+fail in a program for a type argument the package never used, and the
 report names the instantiation.
 
 ## Proof-only code
@@ -740,10 +780,23 @@ says:
 - an unmarked clause that is proved can lose its check, where the
   author asks for that.
 
-A build verifies the functions it compiles. `zena verify [paths]`
-verifies every function of the named libraries, reached or not, and
-exits with an error when a `static` obligation is not proved. It is
-what a library's author and its CI run.
+A build verifies the functions it compiles. `zena verify` is what a
+package's author and its CI run:
+
+- `zena verify <paths>` verifies every function of the named
+  libraries, reached or not;
+- `zena verify` with no paths verifies the package it is run in, from
+  its public API ([A verified package](#a-verified-package)).
+
+It exits with an error when there is a fault: a `static` obligation
+that is not proved, or a clause of any kind that is shown to fail
+([Obligations](#obligations)).
+
+Today the command takes paths only, and verifies the functions each
+named file's exports reach. Both forms above need reachability from a
+set of roots (library-proofs.md, "Roots"), and a generic function with
+no instantiation has no body to verify until stand-in type arguments
+exist.
 
 Proofs are kept in the compile cache, keyed by the function's ZIR and
 by the clauses and write bounds of what it calls. An edit to one
@@ -762,6 +815,58 @@ finds false is an error in every build, and the rest go to the solver.
 
 Until builds verify, a `static` condition affects nothing the compiler
 generates, as today. See [Implementation steps](#implementation-steps).
+
+## A verified package
+
+With a library compile, `zena verify` can say something about a
+package that holds in every program that uses it, and a registry can
+show it. This section says what that statement is. None of it is
+built.
+
+A package is _verified_ when `zena verify`, run in it, finds no fault:
+
+- every `static` clause of the functions its public API reaches is
+  proved;
+- no clause of those functions, of any kind, is shown to fail.
+
+It is not a claim that every clause is proved. A clause the program
+checks may be left unproved, and the program then checks it.
+
+The statement holds for:
+
+- **every class and interface argument** of the package's generic
+  functions and classes, and the primitive and structural type
+  arguments the package's own code uses ([Generic code](#generic-code));
+- **every subclass a client writes** of a class the package lets it
+  extend, since the proofs read such a class only through open
+  operations.
+
+It is relative to:
+
+- **the compiler's version**, since a new one can change the solver's
+  search ([Builds](#builds)) and the lowering;
+- **the target**, since a virtual library is a different file on each;
+- **the versions of the package's dependencies**. See
+  [Open questions](#open-questions) for how much of a dependency a
+  proof may read.
+
+It does not say:
+
+- **that a client calls the package correctly.** A `static requires`
+  of a public function is each caller's to prove, in the caller's own
+  build;
+- **anything about a generic at a type argument the package never
+  uses** when that argument is a primitive or structural type. A
+  client that makes such an instantiation proves it in its own build;
+- **that a function returns.** The verifier does not prove that a
+  function ends, or that it cannot trap or throw
+  ([Exceptions and traps](#exceptions-and-traps));
+- **anything about the host.** A function the host provides is known
+  by its declaration, and the statement supposes the host keeps to it.
+
+How a registry records the statement, and whether it runs the command
+or accepts the publisher's word, are for
+[package-manager.md](./package-manager.md).
 
 ## Reports
 
@@ -789,18 +894,20 @@ from that output, one failed obligation at a time.
 A proof is as good as the things it rests on without checking. Once a
 build relies on proofs, an error in one of these produces wrong code:
 
-- the lowering to open ZIR;
-- the meaning given to each open operation, and the resolver that
-  expands them;
-- everything the compiler does after resolution;
+- the lowering to ZIR;
+- for a proof made in a library compile: the rule for which classes
+  and members are open, the meaning given to each open operation, and
+  that a stand-in type argument lowers as any type of its kind does
+  (library-proofs.md, "Soundness");
+- everything the compiler does after lowering;
 - the translation of ZIR to formulas;
 - interval analysis, whose ranges are not checked by anything else;
 - the solver's rewriter and bit-blaster
   ([Checked answers](#checked-answers) covers the rest of it);
 - purity inference, for what a call may write. It reads the syntax
   tree today and has known gaps (pure-functions.md, "What the analysis
-  does not follow"). Moving it onto open ZIR would remove a second
-  reading of the source.
+  does not follow"). Moving it onto ZIR would remove a second reading
+  of the source.
 
 The damage a wrong proof can do is bounded by WebAssembly's own type
 checks. Narrowing a reference still compiles to a cast or a null check
@@ -808,11 +915,13 @@ that the engine validates, so a wrong proof about a reference traps. A
 wrong proof about a number gives a value a refinement type it does not
 satisfy.
 
-Three things test all this. While open ZIR is being introduced, the
-compiler lowers each function both ways and fails the build when
-resolved ZIR differs from today's lowering. The solver's test suite
-compares its answers with Z3's. And a test build runs every `static`
-condition, so a wrong proof fails a test.
+Four things test all this. The compiler's own builds lower each
+function with its operations open, resolve them, and compare the
+result with the ordinary lowering (library-proofs.md, "Open
+operations"). The verifier's tests check that a clause proved in a
+library compile is not shown to fail in a program's own compile. The
+solver's test suite compares its answers with Z3's. And a test build
+runs every `static` condition, so a wrong proof fails a test.
 
 ## Alternatives considered
 
@@ -910,6 +1019,32 @@ library.
 
 ## Open questions
 
+- **What an accessor, `==` and `hashCode` may write.** A read of a
+  member a subclass can override is a call of an accessor, and `==` and
+  `hashCode` on a value of an open class are calls of what its class
+  declares. A dispatched call that is not `pure` may write anything
+  ([What a call may write](#what-a-call-may-write)), so each of these
+  would make the verifier forget every mutable field. Proofs about
+  open classes need a rule that bounds them: a getter, `operator ==`
+  and `hashCode` have to be pure, checked where each is declared. That
+  is a change to the language, and it is not decided.
+- **How much of a dependency a proof may read.** A proof can read a
+  dependency's declarations only (clauses and `pure`), or also the
+  bodies of its functions that cannot be overridden, as it does within
+  a package for inferred write bounds. With bodies, a release of the
+  dependency that changes no declaration can still break the proof, so
+  a verified package would be verified for exact versions of its
+  dependencies. With declarations only, it is verified for any version
+  with the same declarations, and a dependency's helpers have to state
+  what they write. The second is the better statement for a registry.
+- **Clauses of a declaration without a body.** A call that is left
+  open is known by the clauses of the declaration it names, and an
+  interface method, an abstract method and a host function have none
+  today: the checker rejects clauses on a method without a body (#929).
+  They need the checker's rule for overrides
+  ([Overrides](#overrides)), and from lowering a place where such a
+  declaration's clauses are recorded for the verifier, and the
+  inherited clauses recorded in each override's body.
 - **Functions with a `static requires` as values.** The obligation is
   at each call, and a call through a function value does not know what
   it calls. Either such a function cannot be used as a value, or
@@ -961,8 +1096,9 @@ library.
 2. The rest of the solver for bit-vectors: terms, the rewriter, the
    bit-blaster, models, the SMT-LIB printer and reader, and the test
    suite's comparison with Z3.
-3. Clauses in ZIR as obligations and assumptions, `static` ones
-   included, and the `assert` statement in its three kinds.
+3. Every clause recorded as a check in the verifier's compile, `static`
+   ones included (#1392), and the `assert` statement in its three
+   kinds.
 4. `zena verify` over the ZIR the compiler lowers today: integers,
    booleans, enums, immutable records and tuples; branches, loops with
    invariants, direct calls by their clauses; reports as text and as
@@ -978,10 +1114,11 @@ library.
 8. Builds that verify: the rules under [Builds](#builds), the proof
    cache, narrowing from a `static requires`, and proved casts without
    their checks.
-9. Open ZIR as the input: a library verified alone, dispatched calls by
-   their clauses, overrides verified against inherited clauses, `pure`
-   as the bound on a dispatched call, one proof per body of a generic
-   function, and proofs shared between programs.
+9. A library compile as the input (library-proofs.md): a package
+   verified alone, open operations read as they land, dispatched calls
+   by their clauses, overrides verified against inherited clauses,
+   `pure` as the bound on a dispatched call, one proof per body of a
+   generic function, and proofs shared between programs.
 10. Lemmas, `decreases`, proof-only statements, and unfolding of
     recursive pure functions.
 11. Bounded quantifiers over arrays.
