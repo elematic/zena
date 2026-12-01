@@ -38,14 +38,29 @@ zena verify path/to/file.zena
 
 ```
 src/numbers.zena:15:3: next: 'ensures (result > n)' is not proved. It fails for n = 2147483647, where result = -2147483648.
-2 clauses in 1 file: 1 proved, 1 not proved
+2 clauses in 1 file: 1 proved, 1 fault
 ```
 
 The command takes files and directories. It compiles each file as an
 entry point and verifies the functions written in it that its program
-reaches, which for a library are its exports and what they call. It
-prints the `ensures` clauses that are not proved, with `--verbose` the
-proved ones too, and exits with 1 if any is not proved.
+reaches, which for a library are its exports and what they call.
+
+What it calls a fault depends on the clause:
+
+- **An unmarked or `debug` clause** is checked when the program runs,
+  so it does not have to be proved. It is a fault when the verifier
+  shows that it fails: there are arguments, allowed by the function's
+  `requires` clauses, with which the program stops at the check. The
+  report gives them.
+- **A `static` clause** is never checked, so it is a fault unless it is
+  proved. (The compiler does not lower `static` clauses yet, so none
+  reaches the verifier today.)
+
+The command prints the faults and exits with 1 when there is one. A
+checked clause it could neither prove nor show to fail is counted in
+the last line and printed only with `--verbose`, as the proved ones
+are. `ClauseResult.canFail`, `isObligation` and `isFault` are the same
+distinctions for a caller of `Verifier`.
 
 From Zena, `Verifier` is a sink for the compiler's
 `lowerForVerification`:
