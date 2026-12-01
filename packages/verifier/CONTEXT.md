@@ -54,9 +54,13 @@ variables each value belongs to.
 
 ## How a clause is found
 
-Lowering compiles a checked clause to a condition, a `br_if`, and a
-block that calls `$contractFailed`. The `br_if`'s source node is the
-`ContractClause`. The translation recognizes that shape:
+In the verifier's compile, lowering makes every clause a check, `static`
+and `debug` ones included: a condition, a `br_if`, and a block that
+reports the failure. It records each in `IrSources.clauses`
+(`IrClauseCheck`, `packages/compiler/src/lib/codegen/ir/ir.zena`): the
+clause, the `br_if`, the block the `br_if` goes to when the condition
+holds, and for an invariant its loop's header. The translation reads
+the records (`#readClauseChecks`):
 
 - the edge to the failing block is never followed;
 - an `ensures` is recorded as a check with one question: a formula that
@@ -68,10 +72,13 @@ block that calls `$contractFailed`. The `br_if`'s source node is the
 - after any other `ensures` or `invariant` the condition is assumed
   where the clause's own boolean variable is true
   (`ClauseCheck.established`), and that variable says "this clause is
-  proved". A release build does not check a `debug` clause, so nothing
-  may rest on one that is not proved;
-- a `requires` that is not checked is never assumed: the function's own
-  body cannot prove it.
+  proved". No build checks a `static` clause and a release build does
+  not check a `debug` one, so nothing may rest on one that is not
+  proved;
+- a `static requires` is assumed in the body: each caller has to prove
+  it. (Checking that at the call is not built yet.) A `debug requires`
+  is never assumed: a release build does not check it, and the
+  function's own body cannot prove it.
 
 `Verifier` then asks the solver each question of a check. A clause is
 proved when every one is `Unsatisfiable`, and the first one with an
@@ -82,8 +89,7 @@ supposed true. A proof may need a clause that comes later in the body,
 as one invariant of a loop may need another, so the clauses not yet
 proved are asked about again while a round proves one. Nothing is
 circular in that: a clause joins the supposed ones only after its own
-proof, which used only clauses proved before it. A `static` clause will
-take the same road when lowering hands them over.
+proof, which used only clauses proved before it.
 
 ## How an invariant is proved
 
@@ -101,12 +107,18 @@ replaced by that edge's arguments (`Terms.substitute`).
   What is supposed of the turn's start is this invariant, and the
   loop's other invariants where the program checks them.
 
-Three things this rests on:
+Four things this rests on:
 
-- **The loop of a check is the smallest loop its block is in**
-  (`#innermostLoop`, from the back edges `#orderBlocks` finds). With the
-  wrong loop the questions would be about another header's edges and
-  could all be `Unsatisfiable` for a false invariant.
+- **The loop of a check is the one lowering recorded for it**
+  (`IrClauseCheck.header`). With the wrong loop the questions would be
+  about another header's edges and could all be `Unsatisfiable` for a
+  false invariant. Lowering puts a loop's invariants first thing in its
+  header, for all five kinds of loop, and a `continue` or a `for` loop's
+  update comes back to the header, so every turn passes the check.
+- **A loop's variable reaches a turn as a parameter of the header.** A
+  variable that a closure captures and assigns lives in a heap cell
+  instead. The verifier does not model the heap, so a read of it is an
+  unknown, and an invariant about it is not proved.
 - **Every variable belongs to the block that computes its value**
   (`#variableBlocks`), not to the block being translated when it was
   made: an unknown is made where a value is first read.
@@ -115,10 +127,6 @@ Three things this rests on:
   need not return the same in this turn. Left shared, a proof could rest
   on the two being equal. `test/verify_test.zena` checks this on
   `sampled`.
-
-This shape is temporary. Lowering is to get clause operations of its
-own (the design's "open ZIR"), which will carry `static` clauses and the
-clauses at call sites, and the recognizer above goes away when it does.
 
 ## Rules that keep it sound
 

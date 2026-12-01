@@ -1,0 +1,72 @@
+// `static` clauses, verified by test/verify_test.zena. No build checks
+// one when the program runs, so each has to be proved.
+
+export function clamp(n: i32, hi: i32): i32
+  requires (hi >= 0)
+  static ensures (result >= 0 && result <= hi)
+{
+  if (n < 0) {
+    return 0;
+  }
+  if (n > hi) {
+    return hi;
+  }
+  return n;
+}
+
+// False for the largest `i32`.
+export function next(n: i32): i32
+  static ensures (result > n)
+{
+  return n + 1;
+}
+
+// A `static requires` is for each caller to prove, so the body may
+// suppose it.
+export function nextBelowLimit(n: i32): i32
+  static requires (n < 2147483647)
+  static ensures (result > n)
+{
+  return n + 1;
+}
+
+function twice(n: i32) {
+  return n + n;
+}
+
+// True, and the verifier does not know what the call returns. A clause
+// that has to be proved and is not is a fault all the same.
+export function twiceIsEven(n: i32): i32
+  static ensures ((result & 1) == 0)
+{
+  return twice(n);
+}
+
+// A `static` invariant is proved, and what follows the loop relies on it.
+export function countExactly(limit: i32): i32
+  requires (limit >= 0)
+  static ensures (result == limit)
+{
+  var i = 0;
+  while (i < limit) static invariant (i <= limit) {
+    i += 1;
+  }
+  return i;
+}
+
+// One that a turn does not keep is not relied on.
+export function countByTwos(limit: i32): i32
+  requires (limit >= 0 && limit < 1000)
+  static ensures (result >= limit && result <= limit)
+{
+  var i = 0;
+  while (i < limit) static invariant (i <= limit) {
+    i += 2;
+  }
+  return i;
+}
+
+export function main(): i32 {
+  return clamp(5, 3) + next(1) + nextBelowLimit(1) + twiceIsEven(2) + countExactly(3) +
+    countByTwos(4);
+}
