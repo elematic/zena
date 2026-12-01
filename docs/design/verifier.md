@@ -2,9 +2,11 @@
 
 Status: **Partly implemented.** The solver for bit-vectors exists
 (`packages/sat`, `packages/smt`), and so does a first verifier
-(`packages/verifier`), which proves `ensures` clauses of functions over
-integers and whose README lists what it does not do yet. `zena verify`
-runs it on files and prints what it finds. Everything else in this
+(`packages/verifier`), which proves `ensures` and `invariant` clauses,
+`static` ones included, of functions over integers, and whose README
+lists what it does not do yet. `zena verify` runs it on files and
+prints what it finds. No build runs it, so a `static` condition still
+affects nothing the compiler generates. Everything else in this
 document is still to build.
 
 The verifier proves, before a program runs, that conditions written in

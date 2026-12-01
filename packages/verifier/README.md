@@ -55,8 +55,10 @@ What it calls a fault depends on the clause:
   function's `requires` clauses, with which the program stops at the
   check, or would in a build that runs it. The report gives them.
 - **A `static` clause** is never checked, so it is a fault unless it is
-  proved. (The compiler does not lower `static` clauses yet, so none
-  reaches the verifier today.)
+  proved, also when the verifier fails to prove it only for want of
+  knowing something. A `static requires` is the exception inside its
+  own function: the body supposes it, and proving it is each caller's
+  part, which the verifier does not do yet.
 
 The command prints the faults and exits with 1 when there is one. An
 unmarked or `debug` clause it could neither prove nor show to fail is
@@ -78,11 +80,11 @@ for (let result in verifier.results) {
 
 ## What it proves today
 
-An `ensures` clause, unmarked or `debug`, of a function whose body
-works on `i32` and `i64` values: arithmetic, comparisons, bitwise
+An `ensures` clause, unmarked, `debug` or `static`, of a function whose
+body works on `i32` and `i64` values: arithmetic, comparisons, bitwise
 operations, shifts, conversions between the two widths, `if`, `&&` and
-`||`, and early returns. The function's unmarked `requires` clauses are
-assumed.
+`||`, and early returns. The function's unmarked and `static`
+`requires` clauses are assumed.
 
 A clause is proved for every argument at once, with arithmetic that
 wraps as the program's does. When it is not proved, the report gives
@@ -124,14 +126,13 @@ report says when that may be the case.
   a loop, a variable the loop changes can be anything its unmarked
   invariants and its own test allow: after `while (i < n)`, `i >= n`.
   An unmarked invariant is relied on whether or not it was proved,
-  because the program checks it. A `debug` one is relied on once it is
-  proved, and not before.
+  because the program checks it. A `debug` or `static` one is relied on
+  once it is proved, and not before.
 - **What a call returns.** A callee's clauses are not used yet.
 - **Fields, array elements, strings, floats, references.**
 
 And these are not looked at:
 
-- **`static` clauses.** The compiler does not lower them yet, so the
-  verifier never sees one.
 - **`requires` at a call.** A caller is not checked against its callee's
-  preconditions.
+  preconditions, a `static requires` included. Until it is, a function
+  with a `static requires` is verified on the word of its callers.

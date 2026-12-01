@@ -271,6 +271,45 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'countByTwosWithDebugInvariant').verdict == Verdict.NotProved);
   });
 
+  test('a static clause is a fault unless it is proved', async () => {
+    let verifier = await verified('static.zena');
+    for (let skipped in verifier.skipped) {
+      throw new Error(`${skipped.functionName} was not read: ${skipped.reason}`);
+    }
+    let proved = resultFor(verifier, 'clamp', 'static ensures');
+    isTrue(proved.isObligation);
+    isTrue(proved.verdict == Verdict.Proved);
+    isFalse(proved.isFault);
+    // One that fails, with the run that breaks it.
+    let broken = resultFor(verifier, 'next', 'static ensures');
+    isTrue(broken.canFail);
+    isTrue(broken.isFault);
+    equal(exampleValue(broken, 'n'), 2147483647 as i64);
+    // One that is true, and that the verifier cannot prove: no build
+    // checks it, so that is a fault too.
+    let unknown = resultFor(verifier, 'twiceIsEven', 'static ensures');
+    isTrue(unknown.verdict == Verdict.NotProved);
+    isFalse(unknown.canFail);
+    isTrue(unknown.isFault);
+  });
+
+  test('a static precondition is supposed in the body', async () => {
+    // Each caller has to prove it. Without it the sum could wrap.
+    let verifier = await verified('static.zena');
+    isTrue(resultFor(verifier, 'nextBelowLimit', 'static ensures').verdict == Verdict.Proved);
+  });
+
+  test('a static invariant is relied on once proved, and not before', async () => {
+    let verifier = await verified('static.zena');
+    isTrue(resultFor(verifier, 'countExactly', 'static invariant').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'countExactly', 'static ensures').verdict == Verdict.Proved);
+    let turn = resultFor(verifier, 'countByTwos', 'static invariant');
+    isTrue(turn.verdict == Verdict.NotProved);
+    isTrue(turn.stage == Stage.AfterTurn);
+    isTrue(turn.isFault);
+    isTrue(resultFor(verifier, 'countByTwos', 'static ensures').verdict == Verdict.NotProved);
+  });
+
   test('a checked clause is a fault only when it is shown to fail', async () => {
     let verifier = await verified('ensures.zena');
     // A real run breaks the clause: the program would stop at its check.

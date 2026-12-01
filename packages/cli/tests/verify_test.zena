@@ -32,17 +32,22 @@ let PROVED = `export function next(n: i32): i32
 }
 `;
 
-/** A clause that is true, and that depends on what a call returns. */
-let UNKNOWN = `function twice(n: i32) {
+/**
+ * A library with a clause that is true and depends on what a call
+ * returns. `keyword` is the clause's: `ensures`, or `static ensures`.
+ */
+function twiceLibrary(keyword: String) {
+  return `function twice(n: i32) {
   return n + n;
 }
 
 export function twiceIsEven(n: i32): i32
-  ensures ((result & 1) == 0)
+  ${keyword} ((result & 1) == 0)
 {
   return twice(n);
 }
 `;
+}
 
 async function workspace(scratch: Scratch): Future<void> {
   await write(scratch.at('ws/zena-package.json'), '{"name": "verify", "version": "0.1.0"}\n');
@@ -101,7 +106,7 @@ export let tests = suite('zena verify', () => {
     let scratch = await Scratch.create('verify');
     try {
       await workspace(scratch);
-      await write(scratch.at('ws/src/twice.zena'), UNKNOWN);
+      await write(scratch.at('ws/src/twice.zena'), twiceLibrary('ensures'));
       let zena = zenaIn(scratch, 'ws');
 
       // The clause is true, and the verifier does not know what the call
@@ -123,6 +128,27 @@ export let tests = suite('zena verify', () => {
         verbose.stdout.contains("twiceIsEven: 'ensures ((result & 1) == 0)' is not proved."),
         described(verbose),
       );
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('a static clause it cannot prove is a fault', async (ctx) => {
+    let scratch = await Scratch.create('verify');
+    try {
+      await workspace(scratch);
+      // The clause of the test before, marked `static`: no build checks
+      // it, so it has to be proved.
+      await write(scratch.at('ws/src/twice.zena'), twiceLibrary('static ensures'));
+      let zena = zenaIn(scratch, 'ws');
+
+      let result = await zena.run(['verify', 'src/twice.zena']);
+      equal(result.exitCode, 1, described(result));
+      isTrue(
+        result.stdout.contains("twiceIsEven: 'static ensures ((result & 1) == 0)' is not proved."),
+        described(result),
+      );
+      isTrue(result.stdout.contains('1 clause in 1 file: 0 proved, 1 fault'), described(result));
     } finally {
       await scratch.remove();
     }

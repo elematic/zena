@@ -7,23 +7,21 @@
  * successors by its condition. Where several edges meet, a block
  * parameter is the argument of whichever edge was taken.
  *
- * What comes back is the list of clause checks the body makes, each with
- * the formula for reaching the check and the formula for its condition.
- * A clause is proved when no values make the first true and the second
- * false, which is `verify.zena`'s question to ask.
+ * What comes back is the list of clause checks the body makes
+ * (lowering records them in `IrSources.clauses`), each with its
+ * questions: formulas that are true for values with which the clause
+ * fails. A clause is proved when none of them has an answer, which is
+ * `verify.zena`'s to ask.
  *
  * This is the first version, and it knows integers only. See
- * "What it does not know" in the package's CONTEXT.md.
+ * "What it does not know" in the package's README.
  */
 
 import {HashMap} from 'zena:collections';
 import {ContractClause, ContractKind, ContractMode} from 'compiler/ast';
-import {IrBody, IrOp, IrRef, IrRefFunc, isIrTerminator} from 'compiler/codegen/ir/ir';
+import {IrBody, IrClauseCheck, IrOp, isIrTerminator} from 'compiler/codegen/ir/ir';
 import {ValTypeI32, ValTypeI64} from 'compiler/codegen/wasm';
 import {Sort, Term, Terms} from 'zena-lang:smt';
-
-/** The standard library function a failed clause calls. */
-let CONTRACT_FAILED = '$contractFailed';
 
 /** The point in a function's run that a question about a clause is asked of. */
 export enum Stage {
@@ -192,22 +190,20 @@ final class Loop {
    * the blocks that reach an edge back to it without passing it.
    */
   isMember: FixedArray<boolean>;
-  /** How many blocks are in the loop. A loop inside another has fewer. */
-  size: i32;
   /** The header's integer parameters: their variables, and their places among its parameters. */
   variables = new GrowableArray<Term>();
   parameterIndexes = new GrowableArray<i32>();
   /** How many of the header's edges enter the loop. The others come back to it. */
   var entryEdgeCount = 0;
 
-  new(this.header, this.isMember, this.size);
+  new(this.header, this.isMember);
 }
 
 /** Where a body checks a loop's invariant, kept until every edge of the loop is known. */
 final class InvariantCheck {
   clause: ContractClause;
-  /** The block that branches on the condition. */
-  block: i32;
+  /** The loop's header, as lowering recorded it (`IrClauseCheck.header`). */
+  header: i32;
   /** True when execution reaches the check, in a turn of the loop. */
   reached: Term;
   /** True when the condition holds there. */
@@ -215,7 +211,7 @@ final class InvariantCheck {
   /** The questions of the clause's `ClauseCheck`, to fill. */
   questions: GrowableArray<Question>;
 
-  new(this.clause, this.block, this.reached, this.holds, this.questions);
+  new(this.clause, this.header, this.reached, this.holds, this.questions);
 }
 
 final class Translator {
@@ -231,6 +227,8 @@ final class Translator {
   // By block.
   /** Whether the block reports a failed clause. */
   #isFailure: FixedArray<boolean>;
+  /** The clause checks lowering recorded, by their `br_if`. */
+  #clauseChecks = new HashMap<i32, IrClauseCheck>();
   /** Whether some edge comes back to the block from inside a loop. */
   #isLoopHeader: FixedArray<boolean>;
   /**
@@ -277,7 +275,6 @@ final class Translator {
       this.#edgeArguments.push(new GrowableArray<i32>());
       this.#predecessors.push(new GrowableArray<i32>());
       this.#backEdgeSources.push(new GrowableArray<i32>());
-      this.#isFailure[block] = this.#callsContractFailed(block);
       for (let parameter in body.blocks[block].params) {
         this.#definingBlock[parameter] = block;
       }
@@ -285,6 +282,7 @@ final class Translator {
         this.#definingBlock[inst] = block;
       }
     }
+    this.#readClauseChecks();
     for (let block in this.#orderBlocks()) {
       this.#block = block;
       this.#translateBlock(block);
@@ -355,23 +353,25 @@ final class Translator {
     return insts[insts.length - 1];
   }
 
-  #callsContractFailed(block: i32): boolean {
+  /**
+   * Reads the clause checks lowering recorded (`IrSources.clauses`): each
+   * by its `br_if`, and the block its `br_if` goes to when the condition
+   * is false, which reports the failure.
+   */
+  #readClauseChecks(): void {
     let body = this.#body;
-    for (let inst in body.blocks[block].insts) {
-      if (body.op(inst) == IrOp.call && this.#calleeName(inst) == CONTRACT_FAILED) {
-        return true;
+    let sources = body.sources;
+    if (sources == null) {
+      return;
+    }
+    for (let record in sources.clauses) {
+      this.#clauseChecks[record.check] = record;
+      for (let successor in body.successors(record.check)) {
+        if (successor.target != record.passes) {
+          this.#isFailure[successor.target] = true;
+        }
       }
     }
-    return false;
-  }
-
-  #calleeName(inst: i32): String {
-    let body = this.#body;
-    let reference = body.refTable[body.b[inst]];
-    if (let IrRefFunc {target} = reference) {
-      return target.name ?? '';
-    }
-    return '';
   }
 
   // ---------------------------------------------------------------------
@@ -470,7 +470,10 @@ final class Translator {
    *   from there on;
    * - any other `ensures` or `invariant` holds from there on once it is
    *   proved, which `ClauseCheck.established` stands for;
-   * - a `requires` that is not checked is never relied on.
+   * - a `static requires` holds in the body: every caller has to prove
+   *   it, and no build compiles a call that has not;
+   * - a `debug requires` is never relied on. A release build does not
+   *   check it, and nothing in this body can prove it.
    *
    * An `ensures` and an `invariant` are recorded as checks to prove.
    */
@@ -481,18 +484,18 @@ final class Translator {
     let successors = body.successors(inst);
     let taken = successors[0];
     let other = successors[1];
-    let clause = this.#clauseOf(inst);
-    if (clause != null && (this.#isFailure[taken.target] || this.#isFailure[other.target])) {
-      let failsWhenTrue = this.#isFailure[taken.target];
+    if (let (true, record) = this.#clauseChecks.get(inst)) {
+      let clause = record.clause;
+      // ir.md has the passing edge first. Read it from the record all
+      // the same, since everything proved here turns on it.
+      let failsWhenTrue = taken.target != record.passes;
       let holds = if (failsWhenTrue) terms.not(condition) else condition;
       let passing = if (failsWhenTrue) other else taken;
       let isChecked = clause.mode == ContractMode.Checked;
       if (clause.kind == ContractKind.Requires) {
-        // The function's own precondition is for its callers to
-        // establish. Nothing in this body can prove it, so a `debug`
-        // one is never relied on here.
+        let isSupposed = isChecked || clause.mode == ContractMode.Static;
         this.#addEdge(
-          passing.target, if (isChecked) terms.and(reached, holds) else reached, passing.argStart
+          passing.target, if (isSupposed) terms.and(reached, holds) else reached, passing.argStart
         );
         return;
       }
@@ -512,7 +515,7 @@ final class Translator {
       } else {
         // An invariant gets its questions when the loop's edges are all
         // known.
-        this.#invariants.push(new InvariantCheck(clause, this.#block, reached, holds, questions));
+        this.#invariants.push(new InvariantCheck(clause, record.header, reached, holds, questions));
       }
       this.#addEdge(
         passing.target,
@@ -527,19 +530,6 @@ final class Translator {
     }
     this.#addEdge(taken.target, terms.and(reached, condition), taken.argStart);
     this.#addEdge(other.target, terms.and(reached, terms.not(condition)), other.argStart);
-  }
-
-  /** The clause a branch checks, when lowering made the branch for one. */
-  #clauseOf(inst: i32): ContractClause | null {
-    let sources = this.#body.sources;
-    if (sources == null || inst >= sources.nodes.length) {
-      return null;
-    }
-    let node = sources.nodes[inst];
-    if (node is ContractClause) {
-      return node;
-    }
-    return null;
   }
 
   /**
@@ -574,14 +564,12 @@ final class Translator {
     }
     let isMember = new FixedArray<boolean>(this.#body.blocks.length, false);
     isMember[header] = true;
-    var size = 1;
     // Walk back from the edges that return to the header. The header is
     // marked already, so the walk stops there.
     let waiting = new GrowableArray<i32>();
     for (let source in this.#backEdgeSources[header]) {
       if (!isMember[source]) {
         isMember[source] = true;
-        size += 1;
         waiting.push(source);
       }
     }
@@ -590,28 +578,13 @@ final class Translator {
       for (let predecessor in this.#predecessors[block]) {
         if (!isMember[predecessor]) {
           isMember[predecessor] = true;
-          size += 1;
           waiting.push(predecessor);
         }
       }
     }
-    let loop = new Loop(header, isMember, size);
+    let loop = new Loop(header, isMember);
     this.#loops[header] = loop;
     return loop;
-  }
-
-  /** The smallest loop `block` is in, or null when it is in none. */
-  #innermostLoop(block: i32): Loop | null {
-    var innermost: Loop | null = null;
-    for (var header = 0; header < this.#isLoopHeader.length; header += 1) {
-      if (this.#isLoopHeader[header]) {
-        let loop = this.#loopOf(header);
-        if (loop.isMember[block] && (innermost == null || loop.size < innermost.size)) {
-          innermost = loop;
-        }
-      }
-    }
-    return innermost;
   }
 
   /**
@@ -636,12 +609,14 @@ final class Translator {
     let none = new GrowableArray<Term>();
     for (let check in this.#invariants) {
       let fails = terms.and(check.reached, terms.not(check.holds));
-      let loop = this.#innermostLoop(check.block);
-      if (loop == null) {
-        // Not in a loop the translation found: ask as about any check.
+      if (check.header < 0 || !this.#isLoopHeader[check.header]) {
+        // No edge comes back to the header, as in a loop whose body
+        // always leaves it. Its parameters are then the entry edge's
+        // arguments, and the check is asked about like any other.
         check.questions.push(new Question(Stage.AtCheck, fails, none));
         continue;
       }
+      let loop = this.#loopOf(check.header);
       // What the induction may suppose of the turn before: this
       // invariant. The loop's other invariants are supposed only where
       // the program checks them, and then the edge's formula says so.
