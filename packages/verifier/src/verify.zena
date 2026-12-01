@@ -22,7 +22,7 @@ import {IrBody, LoweredBodySink} from 'compiler/codegen/ir/ir';
 import {WasmFunction} from 'compiler/codegen/wasm-module';
 import {columnAt, lineAt} from 'compiler/line-index';
 import {Answer, SmtSolver, signed} from 'zena-lang:smt';
-import {translate} from './translate.zena';
+import {Question, Stage, translate} from './translate.zena';
 
 /** What the verifier found out about a clause. */
 export enum Verdict {
@@ -51,14 +51,29 @@ export final class ClauseResult {
   /** With `NotProved`: the function's parameters, and its result when there is one. */
   example: GrowableArray<ExampleValue>;
   /**
-   * Whether the verifier knew everything the body computes. When it did,
-   * the example is a real failure: calling the function with those
+   * Whether the verifier knew everything the failure depends on. When it
+   * did, the example is a real failure: calling the function with those
    * arguments breaks the clause. When it did not, the example may rest on
    * a value the body could never produce.
    */
   isExact: boolean;
+  /** With `NotProved`: where the clause fails. `AtCheck` for every clause but a loop's invariant. */
+  stage: Stage;
+  /**
+   * With `NotProved` at `Stage.AfterTurn`: the loop's variables at the
+   * start of the turn that breaks the invariant.
+   */
+  turnStart: GrowableArray<ExampleValue>;
 
-  new(this.functionName, this.clause, this.verdict, this.example, this.isExact);
+  new(
+    this.functionName,
+    this.clause,
+    this.verdict,
+    this.example,
+    this.isExact,
+    this.stage = Stage.AtCheck,
+    turnStart: GrowableArray<ExampleValue>? = null,
+  ) : turnStart = turnStart ?? new GrowableArray<ExampleValue>();
 
   /** The file the clause is written in, as the compiler read it, or '' when it is not known. */
   path: String {
@@ -98,17 +113,48 @@ export final class ClauseResult {
       if (entry.name == 'result') {
         result = `, where result = ${entry.value}`;
       } else {
-        let separator = if (values.isEmpty) '' else ', ';
-        values = `${values}${separator}${entry.name} = ${entry.value}`;
+        values = listed(values, entry);
       }
     }
-    let detail = if (values.isEmpty) `can fail${result}` else `fails for ${values}${result}`;
+    if (this.stage == Stage.AfterTurn) {
+      // The turn's start is any state the invariant allows, so the loop
+      // may never get there.
+      var start = '';
+      for (let entry in this.turnStart) {
+        start = listed(start, entry);
+      }
+      let turn = if (start.isEmpty) 'A turn of the loop' else `A turn of the loop that starts with ${start}`;
+      let given = if (values.isEmpty) '' else `, for ${values}`;
+      return `${subject} is not proved. ${turn} does not keep it${given}. ` +
+        'The verifier does not know whether the loop gets there.';
+    }
+    let place = if (this.stage == Stage.OnEntry) ' when the loop is entered' else '';
+    let detail = if (values.isEmpty) {
+      `can fail${place}${result}`
+    } else {
+      `fails${place} for ${values}${result}`
+    };
     if (this.isExact) {
       return `${subject} is not proved. It ${detail}.`;
     }
     return `${subject} is not proved. The verifier does not know what a loop leaves in its ` +
       `variables or what a call returns, and with those unknown it ${detail}.`;
   }
+}
+
+function hasName(values: GrowableArray<ExampleValue>, name: String) {
+  for (let entry in values) {
+    if (entry.name == name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** `list` with `entry` added as `name = value`. */
+function listed(list: String, entry: ExampleValue) {
+  let separator = if (list.isEmpty) '' else ', ';
+  return `${list}${separator}${entry.name} = ${entry.value}`;
 }
 
 /** A function the verifier could not read, and why. */
@@ -156,31 +202,62 @@ export final class Verifier implements LoweredBodySink {
     // One solver for the function: its clauses are asked about the same
     // formulas, and what the solver learns for one helps the next.
     let solver = new SmtSolver(terms);
+    var results = 0;
+    for (let named in translation.named) {
+      if (named.name == 'result') {
+        results += 1;
+      }
+    }
     for (let check in translation.checks) {
-      let answer = solver.check([check.reached, terms.not(check.holds)], this.conflictBudget);
-      let example = new GrowableArray<ExampleValue>();
-      var verdict = Verdict.GaveUp;
-      if (answer == Answer.Unsatisfiable) {
-        verdict = Verdict.Proved;
-      } else if (answer == Answer.Satisfiable) {
-        verdict = Verdict.NotProved;
-        var results = 0;
-        for (let named in translation.named) {
-          if (named.name == 'result') {
-            results += 1;
-          }
+      // The clause is proved when no question has an answer. The first
+      // answer found is the one reported.
+      var verdict = Verdict.Proved;
+      var failed: Question | null = null;
+      for (let question in check.questions) {
+        let answer = solver.check([question.fails], this.conflictBudget);
+        if (answer == Answer.Satisfiable) {
+          verdict = Verdict.NotProved;
+          failed = question;
+          break;
         }
-        for (let named in translation.named) {
-          // A variable other than a parameter can name several values,
-          // and which of them a path used is not known here.
-          if (named.isParameter || (named.name == 'result' && results == 1)) {
-            let value = signed(solver.value(named.term), terms.width(named.term));
-            example.push(new ExampleValue(named.name, value));
-          }
+        if (answer != Answer.Unsatisfiable) {
+          verdict = Verdict.GaveUp;
+        }
+      }
+      if (failed == null) {
+        this.results.push(
+          new ClauseResult(name, check.clause, verdict, new GrowableArray<ExampleValue>(), true)
+        );
+        continue;
+      }
+      let example = new GrowableArray<ExampleValue>();
+      let turnStart = new GrowableArray<ExampleValue>();
+      for (let named in translation.named) {
+        let value = signed(solver.value(named.term), terms.width(named.term));
+        // A variable other than a parameter can name several values,
+        // and which of them a path used is not known here.
+        let isResult = failed.stage == Stage.AtCheck && named.name == 'result' && results == 1;
+        if (named.isParameter || isResult) {
+          example.push(new ExampleValue(named.name, value));
+        } else if (
+          failed.turnStart.contains(named.term) && named.name != 'result' &&
+          !hasName(turnStart, named.name)
+        ) {
+          // A loop's variable names its value in the header and in each
+          // block the header hands it to: one term under one name, once.
+          turnStart.push(new ExampleValue(named.name, value));
+        }
+      }
+      // The example is a real run when the question is about the
+      // function's arguments and nothing the translation did not know.
+      var isExact = true;
+      for (let variable in terms.variablesIn(failed.fails)) {
+        if (!translation.arguments.contains(variable)) {
+          isExact = false;
         }
       }
       this.results.push(
-        new ClauseResult(name, check.clause, verdict, example, translation.unknownCount == 0)
+        new ClauseResult(name, check.clause, verdict, example, isExact, failed.stage, turnStart)
       );
     }
   }

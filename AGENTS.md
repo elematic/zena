@@ -446,12 +446,13 @@ Subcommands (`./target/release/zena <subcommand>`):
   `--fix` rewrites the files, keeping each fix the type checker accepts.
   `--list-rules` prints the rules.
 - **`verify [--verbose] <paths...>`**: Ask the static verifier
-  (`packages/verifier`) whether the `ensures` clauses of the functions
-  written in `.zena` files can fail. A clause that is not proved prints as
-  `path:line:column: message`, with the arguments that break it, and the
-  command then exits 1; `--verbose` prints the proved ones too. A first
-  version: it knows integer arithmetic and branches, and not what a loop
-  or a call leaves behind (see the package's README).
+  (`packages/verifier`) whether the `ensures` and `invariant` clauses of
+  the functions written in `.zena` files can fail. A clause that is not
+  proved prints as `path:line:column: message`, with the arguments that
+  break it, and the command then exits 1; `--verbose` prints the proved
+  ones too. A first version: it knows integer arithmetic, branches and
+  loops by their invariants, and not what a call leaves behind (see the
+  package's README).
 - **`pkg <command>`**: The package commands, under one noun.
   - **`pkg init [dir] [--name <name>] [--scope <scope>]`**: Make the
     current directory, or `dir` (made if need be), a package: write its

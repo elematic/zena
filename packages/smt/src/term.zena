@@ -450,6 +450,119 @@ export final class Terms {
   // Sharing
   // ---------------------------------------------------------------------
 
+  // ---------------------------------------------------------------------
+  // Substitution
+  // ---------------------------------------------------------------------
+
+  /**
+   * `term` with each of `variables` replaced by the term at the same
+   * place in `replacements`. The replacements happen at once: a
+   * replacement is not searched for variables in turn, so two variables
+   * can be exchanged.
+   */
+  substitute(
+    term: Term,
+    variables: GrowableArray<Term>,
+    replacements: GrowableArray<Term>,
+  ): Term requires (variables.length == replacements.length) {
+    for (var i = 0; i < variables.length; i += 1) {
+      if (this.kind(variables[i]) != TermKind.Variable) {
+        throw new Error('substitute: only a variable can be replaced');
+      }
+      if (this.sort(variables[i]) != this.sort(replacements[i])) {
+        throw new Error(
+          `substitute: ${this.variableName(variables[i])} is replaced by a term of another sort`
+        );
+      }
+    }
+    // An argument is built before the term that takes it, so it has a
+    // smaller number. One pass down the numbers finds what `term` is
+    // made of, and one pass up rebuilds it, with no recursion.
+    let limit = (term as i32) + 1;
+    let isPart = this.#partsOf(term);
+    let rebuilt = new FixedArray<i32>(limit, NONE);
+    for (var i = 0; i < limit; i += 1) {
+      if (isPart[i]) {
+        rebuilt[i] = this.#substituted(i, rebuilt, variables, replacements);
+      }
+    }
+    return rebuilt[limit - 1] as Term;
+  }
+
+  /** The variables `term` is made of, in the order they were made. */
+  variablesIn(term: Term): GrowableArray<Term> {
+    let isPart = this.#partsOf(term);
+    let variables = new GrowableArray<Term>();
+    for (var i = 0; i < isPart.length; i += 1) {
+      if (isPart[i] && this.#kinds[i] == TermKind.Variable) {
+        variables.push(i as Term);
+      }
+    }
+    return variables;
+  }
+
+  /**
+   * By term number up to `term`'s: whether the term is `term` or one of
+   * the terms it is made of.
+   */
+  #partsOf(term: Term): FixedArray<boolean> {
+    let limit = (term as i32) + 1;
+    let isPart = new FixedArray<boolean>(limit, false);
+    isPart[limit - 1] = true;
+    for (var i = limit - 1; i >= 0; i -= 1) {
+      if (isPart[i]) {
+        let count = this.argumentCount(i as Term);
+        if (count >= 1) {
+          isPart[this.#first[i]] = true;
+        }
+        if (count >= 2) {
+          isPart[this.#second[i]] = true;
+        }
+        if (count >= 3) {
+          isPart[this.#third[i]] = true;
+        }
+      }
+    }
+    return isPart;
+  }
+
+  /** Term `index` over its rebuilt arguments, or itself when none of them changed. */
+  #substituted(
+    index: i32,
+    rebuilt: FixedArray<i32>,
+    variables: GrowableArray<Term>,
+    replacements: GrowableArray<Term>,
+  ): i32 {
+    let kind = this.#kinds[index];
+    if (kind == TermKind.Constant) {
+      return index;
+    }
+    if (kind == TermKind.Variable) {
+      for (var i = 0; i < variables.length; i += 1) {
+        if ((variables[i] as i32) == index) {
+          return replacements[i] as i32;
+        }
+      }
+      return index;
+    }
+    // `second` and `third` are not terms for every kind: an `Extract`
+    // keeps its bit numbers there.
+    let count = this.argumentCount(index as Term);
+    let first = rebuilt[this.#first[index]];
+    let second = if (count >= 2) rebuilt[this.#second[index]] else this.#second[index];
+    let third = if (count >= 3) rebuilt[this.#third[index]] else this.#third[index];
+    if (
+      first == this.#first[index] && second == this.#second[index] && third == this.#third[index]
+    ) {
+      return index;
+    }
+    let sort = this.#sorts[index];
+    if (isCommutative(kind)) {
+      return this.#commutative(kind, sort, first as Term, second as Term) as i32;
+    }
+    return this.#intern(kind, sort, first, second, third, 0) as i32;
+  }
+
   #sameWidth(a: Term, b: Term): boolean {
     return this.sort(a).isBitVector && this.sort(a) == this.sort(b);
   }
@@ -520,6 +633,26 @@ export final class Terms {
     }
     this.#table = table;
   }
+}
+
+/**
+ * Whether a term of `kind` is kept with its two arguments in number
+ * order (`Terms.#commutative`). The constructors of these kinds and this
+ * list have to agree, or a rebuilt term is not shared with a built one.
+ */
+function isCommutative(kind: TermKind): boolean {
+  return match (kind) {
+    case TermKind.And: true
+    case TermKind.Or: true
+    case TermKind.Xor: true
+    case TermKind.Equal: true
+    case TermKind.BitAnd: true
+    case TermKind.BitOr: true
+    case TermKind.BitXor: true
+    case TermKind.Add: true
+    case TermKind.Multiply: true
+    case _: false
+  };
 }
 
 function hashOf(

@@ -25,15 +25,39 @@ import {Sort, Term, Terms} from 'zena-lang:smt';
 /** The standard library function a failed clause calls. */
 let CONTRACT_FAILED = '$contractFailed';
 
-/** One place where a body checks a clause that the verifier is to prove. */
+/** The point in a function's run that a question about a clause is asked of. */
+export enum Stage {
+  /** The clause's check, for whatever reaches it. */
+  AtCheck,
+  /** A loop's invariant, when the loop is entered. */
+  OnEntry,
+  /** A loop's invariant, after a turn of the loop that began with the invariant true. */
+  AfterTurn,
+}
+
+/** A formula for the solver: values that make it true break a clause. */
+export final class Question {
+  stage: Stage;
+  /** True for values with which the clause fails at this stage. */
+  fails: Term;
+  /**
+   * With `AfterTurn`: the loop's variables as the turn began, which the
+   * example of a failure shows. Empty otherwise.
+   */
+  turnStart: GrowableArray<Term>;
+
+  new(this.stage, this.fails, this.turnStart);
+}
+
+/**
+ * One place where a body checks a clause that the verifier is to prove.
+ * The clause is proved when no question has an answer.
+ */
 export final class ClauseCheck {
   clause: ContractClause;
-  /** True when execution reaches the check. */
-  reached: Term;
-  /** True when the clause's condition holds there. */
-  holds: Term;
+  questions: GrowableArray<Question>;
 
-  new(this.clause, this.reached, this.holds);
+  new(this.clause, this.questions);
 }
 
 /** A value of the body that a source variable names, for reports. */
@@ -52,11 +76,13 @@ export final class Translation {
   checks = new GrowableArray<ClauseCheck>();
   named = new GrowableArray<NamedValue>();
   /**
-   * How many values and branches the translation knows nothing about: a
-   * call's result, a field read, a variable a loop changes, a branch on
-   * a cast. With none, the formulas say exactly what the body computes.
+   * The function's integer arguments. Every other variable of `terms`
+   * stands for something the translation knows nothing about: a call's
+   * result, a field read, a variable a loop changes, a branch on a cast.
+   * A formula made of the arguments alone says exactly what the body
+   * computes.
    */
-  var unknownCount: i32 = 0;
+  arguments = new GrowableArray<Term>();
 
   new(this.terms);
 }
@@ -149,6 +175,40 @@ function operationOf(op: IrOp) {
   };
 }
 
+/** A loop, known by its header: the block its back edges return to. */
+final class Loop {
+  header: i32;
+  /**
+   * By block: whether the block is in the loop. Those are the header and
+   * the blocks that reach an edge back to it without passing it.
+   */
+  isMember: FixedArray<boolean>;
+  /** How many blocks are in the loop. A loop inside another has fewer. */
+  size: i32;
+  /** The header's integer parameters: their variables, and their places among its parameters. */
+  variables = new GrowableArray<Term>();
+  parameterIndexes = new GrowableArray<i32>();
+  /** How many of the header's edges enter the loop. The others come back to it. */
+  var entryEdgeCount = 0;
+
+  new(this.header, this.isMember, this.size);
+}
+
+/** Where a body checks a loop's invariant, kept until every edge of the loop is known. */
+final class InvariantCheck {
+  clause: ContractClause;
+  /** The block that branches on the condition. */
+  block: i32;
+  /** True when execution reaches the check, in a turn of the loop. */
+  reached: Term;
+  /** True when the condition holds there. */
+  holds: Term;
+  /** The questions of the clause's `ClauseCheck`, to fill. */
+  questions: GrowableArray<Question>;
+
+  new(this.clause, this.block, this.reached, this.holds, this.questions);
+}
+
 final class Translator {
   #body: IrBody;
   #terms = new Terms();
@@ -164,28 +224,71 @@ final class Translator {
   #isFailure: FixedArray<boolean>;
   /** Whether some edge comes back to the block from inside a loop. */
   #isLoopHeader: FixedArray<boolean>;
-  /** The formulas of the forward edges into the block, and where each edge's arguments start. */
+  /**
+   * The formulas of the edges into the block, and where each edge's
+   * arguments start. The edges that enter a loop come before the edges
+   * that come back to its header, since a block is translated after the
+   * blocks with forward edges to it.
+   */
   #edgeConditions = new GrowableArray<GrowableArray<Term>>();
   #edgeArguments = new GrowableArray<GrowableArray<i32>>();
+  /** The blocks with an edge to the block. */
+  #predecessors = new GrowableArray<GrowableArray<i32>>();
+  /** For a loop header: the blocks whose edge to it comes back from inside the loop. */
+  #backEdgeSources = new GrowableArray<GrowableArray<i32>>();
+
+  // By value.
+  /** The block the value is a parameter or an instruction of. */
+  #definingBlock: FixedArray<i32>;
+
+  /**
+   * By variable number: the block whose run gives the variable its value,
+   * or -1 for a variable made for a question.
+   */
+  #variableBlocks = new GrowableArray<i32>();
+
+  // Loops, by header.
+  #loops = new HashMap<i32, Loop>();
+  /** The invariant checks found, to turn into questions when every edge is known. */
+  #invariants = new GrowableArray<InvariantCheck>();
+  /** The block being translated. */
+  var #block = 0;
 
   new(body: IrBody)
     : #body = body,
       #result = new Translation(this.#terms),
       #isFailure = new FixedArray<boolean>(body.blocks.length, false),
-      #isLoopHeader = new FixedArray<boolean>(body.blocks.length, false);
+      #isLoopHeader = new FixedArray<boolean>(body.blocks.length, false),
+      #definingBlock = new FixedArray<i32>(body.instCount(), 0);
 
   run(): Translation {
     let body = this.#body;
     for (var block = 0; block < body.blocks.length; block += 1) {
       this.#edgeConditions.push(new GrowableArray<Term>());
       this.#edgeArguments.push(new GrowableArray<i32>());
+      this.#predecessors.push(new GrowableArray<i32>());
+      this.#backEdgeSources.push(new GrowableArray<i32>());
       this.#isFailure[block] = this.#callsContractFailed(block);
+      for (let parameter in body.blocks[block].params) {
+        this.#definingBlock[parameter] = block;
+      }
+      for (let inst in body.blocks[block].insts) {
+        this.#definingBlock[inst] = block;
+      }
     }
     for (let block in this.#orderBlocks()) {
+      this.#block = block;
       this.#translateBlock(block);
     }
+    this.#askAboutInvariants();
     this.#collectNames();
     return this.#result;
+  }
+
+  /** A new variable for a value that `block` computes, or for a question when `block` is -1. */
+  #unknown(name: String, sort: Sort, block: i32): Term {
+    this.#variableBlocks.push(block);
+    return this.#terms.variable(name, sort);
   }
 
   // ---------------------------------------------------------------------
@@ -215,8 +318,10 @@ final class Translator {
       if (next < successors.length) {
         taken[taken.length - 1] = next + 1;
         let target = successors[next].target;
+        this.#predecessors[target].push(block);
         if (state[target] == 1) {
           this.#isLoopHeader[target] = true;
+          this.#backEdgeSources[target].push(block);
         } else if (state[target] == 0) {
           state[target] = 1;
           walking.push(target);
@@ -311,6 +416,9 @@ final class Translator {
     let parameters = body.blocks[block].params;
     let conditions = this.#edgeConditions[block];
     let starts = this.#edgeArguments[block];
+    if (this.#isLoopHeader[block]) {
+      this.#loopOf(block).entryEdgeCount = conditions.length;
+    }
     for (var index = 0; index < parameters.length; index += 1) {
       let parameter = parameters[index];
       let width = this.#widthOf(parameter);
@@ -318,9 +426,14 @@ final class Translator {
         continue;
       }
       if (block == 0 || this.#isLoopHeader[block]) {
-        this.#bits[parameter] = terms.variable(`%${parameter}`, Sort.bitVector(width));
-        if (block != 0) {
-          this.#result.unknownCount += 1;
+        let variable = this.#unknown(`%${parameter}`, Sort.bitVector(width), block);
+        this.#bits[parameter] = variable;
+        if (block == 0) {
+          this.#result.arguments.push(variable);
+        } else {
+          let loop = this.#loopOf(block);
+          loop.variables.push(variable);
+          loop.parameterIndexes.push(index);
         }
         continue;
       }
@@ -363,7 +476,17 @@ final class Translator {
       let holds = if (failsWhenTrue) terms.not(condition) else condition;
       let passing = if (failsWhenTrue) other else taken;
       if (clause.kind == ContractKind.Ensures) {
-        this.#result.checks.push(new ClauseCheck(clause, reached, holds));
+        let questions = new GrowableArray<Question>();
+        questions.push(
+          new Question(Stage.AtCheck, terms.and(reached, terms.not(holds)), new GrowableArray<Term>())
+        );
+        this.#result.checks.push(new ClauseCheck(clause, questions));
+      } else if (clause.kind == ContractKind.Invariant) {
+        // The clause takes its place among the checks now, and gets its
+        // questions when the loop's edges are all known.
+        let questions = new GrowableArray<Question>();
+        this.#result.checks.push(new ClauseCheck(clause, questions));
+        this.#invariants.push(new InvariantCheck(clause, this.#block, reached, holds, questions));
       }
       let isAssumed = clause.mode == ContractMode.Checked;
       this.#addEdge(
@@ -402,12 +525,150 @@ final class Translator {
       if (index == successors.length - 1) {
         this.#addEdge(successor.target, remaining, successor.argStart);
       } else {
-        let choice = terms.variable(`%${inst}.${index}`, Sort.boolean());
-        this.#result.unknownCount += 1;
+        let choice = this.#unknown(`%${inst}.${index}`, Sort.boolean(), this.#block);
         this.#addEdge(successor.target, terms.and(remaining, choice), successor.argStart);
         remaining = terms.and(remaining, terms.not(choice));
       }
     }
+  }
+
+  // ---------------------------------------------------------------------
+  // Loops and their invariants
+  // ---------------------------------------------------------------------
+
+  /** The loop whose header is `header`. */
+  #loopOf(header: i32): Loop {
+    if (let (true, loop) = this.#loops.get(header)) {
+      return loop;
+    }
+    let isMember = new FixedArray<boolean>(this.#body.blocks.length, false);
+    isMember[header] = true;
+    var size = 1;
+    // Walk back from the edges that return to the header. The header is
+    // marked already, so the walk stops there.
+    let waiting = new GrowableArray<i32>();
+    for (let source in this.#backEdgeSources[header]) {
+      if (!isMember[source]) {
+        isMember[source] = true;
+        size += 1;
+        waiting.push(source);
+      }
+    }
+    while (waiting.length > 0) {
+      let block = waiting.pop();
+      for (let predecessor in this.#predecessors[block]) {
+        if (!isMember[predecessor]) {
+          isMember[predecessor] = true;
+          size += 1;
+          waiting.push(predecessor);
+        }
+      }
+    }
+    let loop = new Loop(header, isMember, size);
+    this.#loops[header] = loop;
+    return loop;
+  }
+
+  /** The smallest loop `block` is in, or null when it is in none. */
+  #innermostLoop(block: i32): Loop | null {
+    var innermost: Loop | null = null;
+    for (var header = 0; header < this.#isLoopHeader.length; header += 1) {
+      if (this.#isLoopHeader[header]) {
+        let loop = this.#loopOf(header);
+        if (loop.isMember[block] && (innermost == null || loop.size < innermost.size)) {
+          innermost = loop;
+        }
+      }
+    }
+    return innermost;
+  }
+
+  /**
+   * Gives each invariant its questions, by induction over the turns of
+   * its loop. The check sits where the loop is about to test its
+   * condition, and its formulas are over the header's parameters, which
+   * stand for the loop's variables at the start of any turn. For each
+   * edge into the header the question is whether the check can fail
+   * with the header's parameters replaced by that edge's arguments:
+   *
+   * - for an edge that enters the loop, that is the invariant when the
+   *   loop begins;
+   * - for an edge that comes back, it is the invariant after a turn. The
+   *   turn began with the invariant true, and that is all that is known
+   *   about the loop's variables then.
+   *
+   * With no answer to any of them the invariant holds each time the
+   * check is reached.
+   */
+  #askAboutInvariants(): void {
+    let terms = this.#terms;
+    let none = new GrowableArray<Term>();
+    for (let check in this.#invariants) {
+      let fails = terms.and(check.reached, terms.not(check.holds));
+      let loop = this.#innermostLoop(check.block);
+      if (loop == null) {
+        // Not in a loop the translation found: ask as about any check.
+        check.questions.push(new Question(Stage.AtCheck, fails, none));
+        continue;
+      }
+      // What the induction may suppose of the turn before: this
+      // invariant. The loop's other invariants are supposed only where
+      // the program checks them, and then the edge's formula says so.
+      let held = terms.implies(check.reached, check.holds);
+      let conditions = this.#edgeConditions[loop.header];
+      let starts = this.#edgeArguments[loop.header];
+      for (var edge = 0; edge < conditions.length; edge += 1) {
+        let failsAfter = terms.and(conditions[edge], this.#afterEdge(fails, loop, starts[edge]));
+        if (edge < loop.entryEdgeCount) {
+          check.questions.push(new Question(Stage.OnEntry, failsAfter, none));
+        } else {
+          check.questions.push(
+            new Question(Stage.AfterTurn, terms.and(held, failsAfter), loop.variables)
+          );
+        }
+      }
+    }
+  }
+
+  /**
+   * `formula`, which is about a turn of `loop`, as it reads for the turn
+   * that begins by the edge whose arguments start at `argumentStart`.
+   * The header's parameters become the edge's arguments. Every other
+   * unknown the loop's blocks compute becomes a new one: a call inside
+   * the loop need not return in one turn what it returned in the turn
+   * before.
+   */
+  #afterEdge(formula: Term, loop: Loop, argumentStart: i32): Term {
+    let body = this.#body;
+    let terms = this.#terms;
+    // The arguments first, since reading one can make a variable.
+    let arguments = new GrowableArray<Term>();
+    for (let index in loop.parameterIndexes) {
+      arguments.push(this.#bitsOf(body.extra[argumentStart + index]));
+    }
+    let variables = new GrowableArray<Term>();
+    let replacements = new GrowableArray<Term>();
+    for (let variable in terms.variablesIn(formula)) {
+      let block = this.#variableBlocks[terms.variableNumber(variable)];
+      if (block < 0 || !loop.isMember[block]) {
+        continue;
+      }
+      variables.push(variable);
+      var place = -1;
+      for (var index = 0; index < loop.variables.length; index += 1) {
+        if (loop.variables[index] == variable) {
+          place = index;
+        }
+      }
+      if (place >= 0) {
+        replacements.push(arguments[place]);
+      } else {
+        replacements.push(
+          this.#unknown(`${terms.variableName(variable)}'`, terms.sort(variable), -1)
+        );
+      }
+    }
+    return terms.substitute(formula, variables, replacements);
   }
 
   // ---------------------------------------------------------------------
@@ -585,8 +846,9 @@ final class Translator {
       this.#bits[value] = number;
       return number;
     }
-    this.#result.unknownCount += 1;
-    let unknown = terms.variable(`%${value}`, Sort.bitVector(width));
+    // The variable belongs to the block that computes the value, which
+    // need not be the block that reads it first.
+    let unknown = this.#unknown(`%${value}`, Sort.bitVector(width), this.#definingBlock[value]);
     this.#bits[value] = unknown;
     return unknown;
   }
