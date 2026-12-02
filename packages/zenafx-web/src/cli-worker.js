@@ -213,6 +213,10 @@ export const attachCliWorkerPort = (port) => {
             },
           },
           useWorker: false,
+          httpRegistry: localHttpRegistry,
+          httpBindPort,
+          httpUnbindPort,
+          httpClientSend,
         });
         runner.setExtraImports(nestedHost.allImports());
       }

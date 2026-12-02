@@ -4,6 +4,7 @@ import {
   MemoryFileSystem,
   RenderEngineModule,
   ZenaFxCanvasSurface,
+  encodeLazyWasmStub,
   normalizeAbsPath,
 } from '../../../zenafx-web/src/index.js';
 
@@ -536,10 +537,22 @@ const mountShell = async ({resetWorkspace = false} = {}) => {
     },
   ];
 
+  const lazyBinCache = new Map();
+  const loadLazyBin = (name) => {
+    let promise = lazyBinCache.get(name);
+    if (!promise) {
+      promise = fetchBytes(`${SHELL_BASE}/bin/${name}.wasm`);
+      promise.catch(() => lazyBinCache.delete(name));
+      lazyBinCache.set(name, promise);
+    }
+    return promise;
+  };
+
   const nextRunner = await surface.loadComponent(shellBytes, {
     allowWasm: true,
     mounts,
     useWorker: true,
+    lazyBinaryLoader: loadLazyBin,
   });
   if (seq !== mountSeq) return;
   runner = nextRunner;
@@ -562,31 +575,22 @@ const boot = async () => {
   resetWorkFs();
   renderLocalMountStatus();
 
-  const totalAssets = 5 + HOST_BINS.length + 1;
+  const totalAssets = 5;
   let loaded = 0;
   const tick = () => {
     loaded += 1;
-    setStatus(`Loading ZenaFX Shell & Wasm CLIs (${loaded}/${totalAssets})…`);
+    setStatus(`Loading ZenaFX Shell (${loaded}/${totalAssets})…`);
   };
-  setStatus(`Loading ZenaFX Shell & Wasm CLIs (0/${totalAssets})…`);
+  setStatus(`Loading ZenaFX Shell (0/${totalAssets})…`);
 
-  const [
-    engineBuf,
-    platformBuf,
-    fontData,
-    monoFontData,
-    shellData,
-    zenaCliData,
-    ...hostBinData
-  ] = await Promise.all([
-    fetchBytes(`${ZENAFX_BASE}/zenafx_web_engine.wasm`, tick),
-    fetchBytes(`${ZENAFX_BASE}/platform.wasm`, tick),
-    fetchBytes(`${ZENAFX_BASE}/font.ttf`, tick),
-    fetchBytes(`${ZENAFX_BASE}/font-mono.ttf`, tick),
-    fetchBytes(`${SHELL_BASE}/shell.wasm`, tick),
-    fetchBytes(`${SHELL_BASE}/bin/zena.wasm`, tick),
-    ...HOST_BINS.map((name) => fetchBytes(`${SHELL_BASE}/bin/${name}`, tick)),
-  ]);
+  const [engineBuf, platformBuf, fontData, monoFontData, shellData] =
+    await Promise.all([
+      fetchBytes(`${ZENAFX_BASE}/zenafx_web_engine.wasm`, tick),
+      fetchBytes(`${ZENAFX_BASE}/platform.wasm`, tick),
+      fetchBytes(`${ZENAFX_BASE}/font.ttf`, tick),
+      fetchBytes(`${ZENAFX_BASE}/font-mono.ttf`, tick),
+      fetchBytes(`${SHELL_BASE}/shell.wasm`, tick),
+    ]);
 
   setStatus('Compiling ZenaFX render engine…');
   engineModule = await RenderEngineModule.compile(engineBuf, platformBuf);
@@ -595,11 +599,15 @@ const boot = async () => {
   shellBytes = shellData;
 
   hostBinFs = new MemoryFileSystem();
-  for (let i = 0; i < HOST_BINS.length; i++) {
-    hostBinFs.writeFileSync(`/host-bin/${HOST_BINS[i]}`, hostBinData[i]);
+  for (const filename of HOST_BINS) {
+    const toolName = filename.replace(/\.wasm$/, '');
+    hostBinFs.writeFileSync(
+      `/host-bin/${filename}`,
+      encodeLazyWasmStub(toolName),
+    );
   }
   hostCliFs = new MemoryFileSystem({
-    '/host-cli/zena.wasm': zenaCliData,
+    '/host-cli/zena.wasm': encodeLazyWasmStub('zena'),
   });
 
   statEls.stdlib.textContent = 'on demand';

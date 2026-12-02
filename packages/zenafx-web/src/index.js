@@ -24,7 +24,12 @@ export {
   createWorkerHttpBridge,
 } from './wasi-http.js';
 export {WasiCliRunner, runWasiCli} from './wasi-cli-runner.js';
-export {WasmHost, createVfsBridgeBackend} from './wasm-host.js';
+export {
+  WasmHost,
+  createVfsBridgeBackend,
+  encodeLazyWasmStub,
+  decodeLazyWasmStub,
+} from './wasm-host.js';
 export {attachCliWorkerPort} from './cli-worker.js';
 export {
   RenderEngineModule,

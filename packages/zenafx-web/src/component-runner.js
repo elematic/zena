@@ -196,6 +196,8 @@ export class ZenaFxComponentRunner {
         parentEnv: this.#env,
         workerFactory: options.workerFactory ?? null,
         useWorker: options.useWorker ?? true,
+        httpRegistry: options.httpRegistry ?? null,
+        lazyBinaryLoader: options.lazyBinaryLoader ?? null,
       });
     }
   }
