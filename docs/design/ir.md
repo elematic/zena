@@ -465,9 +465,11 @@ with this file as its natural first dogfood.
 ### 4.2 Where instructions came from
 
 A verifier proves the ZIR that codegen compiles, and has to report what
-it finds in source terms. `lowerForVerification`
-(`codegen/verification.zena`) compiles a program for it: reachability
-runs as usual, every body is lowered directly (no templates, no argument
+it finds in source terms. `compileForVerification`
+(`codegen/verification.zena`) compiles a program for it, with a build's
+pipeline stopped after lowering: reachability runs as usual, from `main`
+or from a compile's `LibraryRoots` ([library-proofs.md](./library-proofs.md),
+"Roots"), every body is lowered directly (no templates, no argument
 explosion), and each body lowered from a function's source is handed to
 a `LoweredBodySink` before any pass runs, with `IrBody.sources` filled
 in. A `gen` or `async` body is handed over before the split rewrites it,

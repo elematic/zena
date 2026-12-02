@@ -1,9 +1,13 @@
 # Library proofs
 
-Status: **Design.** The verifier's input today
-(`lowerForVerification`, [ir.md](./ir.md) §4.2) is one program's ZIR,
-so its proofs hold for that program. Nothing in this document is built
-yet, except the part of reachability summaries that #1312 made.
+Status: **Partly built.** The library compile's roots are: a package is
+checked on each of its targets (`Compiler.checkPackage`), and
+reachability starts from its public API (`LibraryRoots`,
+`CompileSession.compilePackageForVerification`). Open operations and
+stand-in type arguments are not, so the ZIR the verifier reads
+(`compileForVerification`, [ir.md](./ir.md) §4.2) still depends on the
+program in the ways [Background](#background) describes. Of
+reachability summaries, the part #1312 made is built.
 
 A package's author should be able to run `zena verify` once and have
 its proofs hold in every program that uses the package, so that the
@@ -73,7 +77,7 @@ differences:
   one for each way a type argument can be represented
   ([Stand-in type arguments](#stand-in-type-arguments)).
 
-Its ZIR reaches the verifier through `lowerForVerification`, with
+Its ZIR reaches the verifier through `compileForVerification`, with
 `IrSources` and the clause checks as today. Nothing is emitted.
 
 ### Roots
@@ -89,17 +93,34 @@ to prove:
 - **A package**, for its verified mark: the package's public API. For
   a closed package, one whose manifest lists `exports`
   ([package-manifest.md](./package-manifest.md)), that is the exported
-  functions, classes and globals of the listed libraries. A library the
+  functions, classes and globals of the listed libraries, including
+  what they re-export from the package's other libraries: a main
+  library that only re-exports is a common layout. A library the
   package keeps private is proved where public code reaches it, and an
   export that no public code reaches is not proved, since no client can
   run it. An open package, one without `exports`, lets clients import
   every file, so every export of every library is a root.
-- **Named libraries** (`zena verify <paths>`): every function of those
-  libraries, reached or not, as [verifier.md](./verifier.md) ("Builds")
-  describes for an author's own checks.
+- **Named libraries** (`zena verify <paths>`): every function and class
+  of those libraries, reached or not, as [verifier.md](./verifier.md)
+  ("Builds") describes for an author's own checks.
 
 For a root class, every member a client can call is a root: its public
-methods, accessors and constructors.
+methods, accessors and constructors. A member with no body, an
+abstract or `declare` method, has nothing to prove. A class that
+declares no constructor has one the compiler synthesizes, which is not
+handed to the verifier, as no body without source is.
+
+Some declarations with source bodies are not lowered yet, and a
+compile's caller reports them as not verified (it gets each target's
+`LibraryCheck`, whose program holds every declaration):
+
+- a generic function or class, which waits for stand-in type
+  arguments ([Stand-in type arguments](#stand-in-type-arguments));
+- a mixin's methods, which need a host class to be applied to. A
+  stand-in host, a class that applies the mixin and nothing else, would
+  root them, as a stand-in argument roots a generic;
+- an interface's constructor (`interface Maker { new(n: i32): Maker
+{ … } }`), which reachability does not root yet.
 
 ### Open classes and members
 

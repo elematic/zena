@@ -68,11 +68,11 @@ are. `ClauseResult.canFail`, `isObligation` and `isFault` are the same
 distinctions for a caller of `Verifier`.
 
 From Zena, `Verifier` is a sink for the compiler's
-`lowerForVerification`:
+`compileForVerification`:
 
 ```zena
 let verifier = new Verifier();
-await session.lowerForVerification('main.zena', verifier);
+await session.compileForVerification('main.zena', verifier);
 for (let result in verifier.results) {
   console.log(result.describe());
 }

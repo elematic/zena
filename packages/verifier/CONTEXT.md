@@ -28,7 +28,7 @@ use the language as it is now.
 
 ## How a body becomes formulas
 
-The compiler's `lowerForVerification`
+The compiler's `compileForVerification`
 (`packages/compiler/src/lib/codegen/verification.zena`, ir.md §4.2)
 hands over each function's ZIR before any pass has run, with
 `IrBody.sources`: the source node each instruction came from, and the

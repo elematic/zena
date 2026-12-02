@@ -18,9 +18,12 @@ import { PackageConfig, stdlibIdToRelativeFile } from './module-resolver.zena';
 import { loadWorkspace } from './package-manifest.zena';
 import {
   Compiler, CompilerOptions, ProgramCheckResult, createCompiler, CompileOptions,
-  checkCompilation, withBuiltinPackages, buildStdlibConfig, setCheckAllBodies
+  checkCompilation, withBuiltinPackages, buildStdlibConfig, setCheckAllBodies,
+  checkLibraryCompilation, LibraryCheck
 } from './compiler.zena';
-import { DiagnosticCode, DiagnosticSeverity, SourceSpan, SyntaxError } from './diagnostics.zena';
+import {
+  Diagnostic, DiagnosticCode, DiagnosticSeverity, SourceSpan, SyntaxError
+} from './diagnostics.zena';
 import { BinaryGenerator } from './codegen/binary-generator.zena';
 import { WatGenerator } from './codegen/wat-generator.zena';
 import { Program, CompilationUnit } from './program.zena';
@@ -34,7 +37,7 @@ import { compileComponentRuntimeModule } from './codegen/component-runtime.zena'
 import { reportCensus } from './census.zena';
 import { markTypes, setCensusEnabled, TypeInterner } from './types.zena';
 import { LoweredBodySink } from './codegen/ir/ir.zena';
-import { lowerForVerification } from './codegen/verification.zena';
+import { compileForVerification, LibraryRoots } from './codegen/verification.zena';
 import { makeImportEncoder } from './codegen/wit-imports.zena';
 import {
   isWitModulePath, synthesizeWitModule, synthesizeExportWrapper,
@@ -690,7 +693,7 @@ type CheckedProgram = {program: Program, interner: TypeInterner};
  *
  * Every option but `entry` and `outPath` belongs to the session, and
  * `compile` takes those two. `compileFile` is a session of one compile.
- * `lowerForVerification` checks an entry the same way and hands its
+ * `compileForVerification` checks an entry the same way and hands its
  * lowered bodies to the verifier instead of emitting them.
  */
 export final class CompileSession {
@@ -779,7 +782,7 @@ export final class CompileSession {
    */
   async #check(compiler: Compiler, entry: String): Future<CheckedProgram | null> {
     let options = this.#options;
-    let {warnUnnecessaryCasts = false, progress = false, worldName = ""} = options;
+    let {progress = false, worldName = ""} = options;
     let target = options.target ?? defaultTarget;
     let filename = entry;
     let host = this.#host;
@@ -818,29 +821,7 @@ export final class CompileSession {
 
     let checkResults = checkCompilation(compResult, this.#previous);
     this.#previous = checkResults;
-    let {diagnostics} = checkResults;
-    var hasError = false;
-    for (let diag in diagnostics) {
-      if (diag.severity == DiagnosticSeverity.Error) {
-        if (diag.location != null) {
-          let loc = diag.location as SourceSpan;
-          reportDiagnosticLine("Error", loc.file, loc.line, loc.column, diag.message);
-        } else {
-          console.error("Error: " + diag.message);
-        }
-        hasError = true;
-      } else if (diag.severity == DiagnosticSeverity.Warning &&
-          (warnUnnecessaryCasts || printsByDefault(diag.code))) {
-        if (diag.location != null) {
-          let loc = diag.location as SourceSpan;
-          reportDiagnosticLine("Warning", loc.file, loc.line, loc.column, diag.message);
-        } else {
-          console.error("Warning: " + diag.message);
-        }
-      }
-    }
-
-    if (hasError) {
+    if (this.#printDiagnostics(checkResults.diagnostics)) {
       return null;
     }
 
@@ -863,6 +844,35 @@ export final class CompileSession {
       program: new Program(units, entryUnit),
       interner: checkResults.sharedState.interner,
     };
+  }
+
+  /**
+   * Prints `diagnostics`' errors, and the warnings that print, as a
+   * compile does. Returns whether there was an error.
+   */
+  #printDiagnostics(diagnostics: GrowableArray<Diagnostic>): boolean {
+    let {warnUnnecessaryCasts = false} = this.#options;
+    var hasError = false;
+    for (let diag in diagnostics) {
+      if (diag.severity == DiagnosticSeverity.Error) {
+        if (diag.location != null) {
+          let loc = diag.location as SourceSpan;
+          reportDiagnosticLine("Error", loc.file, loc.line, loc.column, diag.message);
+        } else {
+          console.error("Error: " + diag.message);
+        }
+        hasError = true;
+      } else if (diag.severity == DiagnosticSeverity.Warning &&
+          (warnUnnecessaryCasts || printsByDefault(diag.code))) {
+        if (diag.location != null) {
+          let loc = diag.location as SourceSpan;
+          reportDiagnosticLine("Warning", loc.file, loc.line, loc.column, diag.message);
+        } else {
+          console.error("Warning: " + diag.message);
+        }
+      }
+    }
+    return hasError;
   }
 
   /**
@@ -896,11 +906,12 @@ export final class CompileSession {
 
   /**
    * Checks `entry`, a source file relative to the working directory, and
-   * hands `sink` its functions' bodies as lowering makes them, for the
-   * verifier (`lowerForVerification`, codegen/verification.zena).
-   * Nothing is written. Returns 0, or 1 after printing the diagnostics.
+   * hands `sink` the bodies of the functions its `main` and exports
+   * reach, as lowering makes them, for the verifier
+   * (`compileForVerification`, codegen/verification.zena). Nothing is
+   * written. Returns 0, or 1 after printing the diagnostics.
    */
-  async lowerForVerification(entry: String, sink: LoweredBodySink): Future<i32> {
+  async compileForVerification(entry: String, sink: LoweredBodySink): Future<i32> {
     let {testMode = false} = this.#options;
     let target = this.#options.target ?? defaultTarget;
     let compiler = this.#begin(entry);
@@ -909,7 +920,7 @@ export final class CompileSession {
       if (checked == null) {
         return 1;
       }
-      lowerForVerification(checked.program, target, checked.interner, sink);
+      compileForVerification(checked.program, target, checked.interner, sink);
     } catch (e) {
       if (this.#reportsInputFault(e)) {
         return 1;
@@ -921,6 +932,79 @@ export final class CompileSession {
       }
     }
     return 0;
+  }
+
+  /**
+   * Checks `libraries`, source files relative to the working directory,
+   * on the session's target, and hands `sink` the body of every function
+   * and class member written in them, reached from elsewhere or not, and
+   * of everything those reach (`zena verify <paths>`).
+   *
+   * Returns the check, whose program holds every declaration, so a caller
+   * can tell what was not lowered (a generic waits for stand-in type
+   * arguments); or null after printing the diagnostics.
+   */
+  async compileLibrariesForVerification(libraries: GrowableArray<String>,
+      sink: LoweredBodySink): Future<LibraryCheck | null> {
+    let target = this.#options.target ?? defaultTarget;
+    let compiler = this.#begin("");
+    try {
+      let compilation = await compiler.compileLibraries({libraries, target});
+      let checked = checkLibraryCompilation(compilation);
+      if (this.#printDiagnostics(checked.diagnostics)) {
+        return null;
+      }
+      let check = new LibraryCheck(target, compilation, checked);
+      compileForVerification(check.program(), target,
+          checked.sharedState.interner, sink, new LibraryRoots(check.libraries, true));
+      return check;
+    } catch (e) {
+      if (this.#reportsInputFault(e)) {
+        return null;
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * Checks the package `packageName`, a package of the session's
+   * workspace, on each of `targets` (`Compiler.checkPackage`), and hands
+   * the sink `sinkFor` gives each target the bodies of the functions and
+   * class members its public API reaches: the proofs a verified package
+   * rests on (docs/design/library-proofs.md).
+   *
+   * Returns the checks, one per target, so a caller can tell what was not
+   * lowered and which files are the package's own
+   * (`LibraryCheck.localDirectory`); or null after printing the
+   * diagnostics of a target that does not check.
+   */
+  async compilePackageForVerification(packageName: String,
+      targets: GrowableArray<String>,
+      sinkFor: (target: String) => LoweredBodySink): Future<GrowableArray<LibraryCheck> | null> {
+    let compiler = this.#begin("");
+    try {
+      let checks = await compiler.checkPackage({package: packageName, targets});
+      var failed = false;
+      for (let check in checks) {
+        if (this.#printDiagnostics(check.checked.diagnostics)) {
+          failed = true;
+        }
+      }
+      if (failed) {
+        return null;
+      }
+      for (let check in checks) {
+        compileForVerification(check.program(), check.target,
+            check.checked.sharedState.interner, sinkFor(check.target),
+            new LibraryRoots(check.libraries, false));
+      }
+      return checks;
+    } catch (e) {
+      if (this.#reportsInputFault(e)) {
+        return null;
+      }
+      throw e;
+    }
   }
 
   /**

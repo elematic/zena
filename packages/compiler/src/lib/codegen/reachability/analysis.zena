@@ -31,6 +31,7 @@ import { Specializer, applyMixinPrivateScope } from './specialization.zena';
 import { ReachabilityVisitor, TypeLowerer } from './visitor.zena';
 import { walkEnter } from '../../visitor.zena';
 import { performance } from '../../time.zena';
+import { collectValueExports } from '../lookup.zena';
 import {
   componentAbiUnitId, componentDriverUnitId
 } from '../component-emitter.zena';
@@ -177,11 +178,41 @@ function unwrapPlainAlias(t: Type): Type {
   return u;
 }
 
+/**
+ * What a compile of libraries for the verifier roots reachability at, in
+ * place of `main` and the entry's exports
+ * (docs/design/library-proofs.md, "Roots").
+ */
+export final class LibraryRoots {
+  #libraries = new HashSet<String>();
+
+  /**
+   * Root every function and class of the libraries, exported or not, as
+   * `zena verify <paths>` does. Otherwise only their exports are roots:
+   * a package's public API.
+   */
+  everyFunction: boolean;
+
+  /** `libraries` are the root libraries, by canonical path. */
+  new(libraries: GrowableArray<String>, this.everyFunction) {
+    for (let path in libraries) {
+      this.#libraries.add(path);
+    }
+  }
+
+  /** Whether the library at `path` is a root. */
+  has(path: String): boolean {
+    return this.#libraries.has(path);
+  }
+}
+
 export final class ReachabilityAnalysis implements ReachabilityContext {
   program: Program;
   wasm: WasmModule;
   target: String;
 
+  /** The roots of a compile of libraries for the verifier; null in a program's compile. */
+  var libraryRoots: LibraryRoots | null = null;
 
   var #chaBacking: ClassHierarchyAnalysis | null = null;
   var #specializerBacking: SpecializerInterface | null = null;
@@ -1484,14 +1515,23 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       // calls its `run` from outside the program, and only exists when
       // the driver does.
       let isHostBoundary = isHostBoundaryLibrary(unit.ast.path);
+      // A compile of libraries for the verifier has no entry: its roots
+      // are the libraries it was given (`libraryRoots`).
+      let roots = this.libraryRoots;
+      let isRootLibrary = roots != null && roots.has(unit.ast.path);
+      let rootsEverything = isRootLibrary && (roots as LibraryRoots).everyFunction;
       // The root set is `main` plus the exports of those two units.
       // Every other unit is a library: its globals are roots only if
       // something reaches them. Queuing them all — which is what this
       // did — made the checkable traversal walk the entire stdlib, and
       // walking it instantiates.
-      let rootsExports = isEntry || isHostBoundary;
+      let rootsExports = isEntry || isHostBoundary || isRootLibrary;
       if (!rootsExports) {
         continue;
+      }
+      if (isRootLibrary) {
+        this.#rootLibraryClasses(unit, rootsEverything);
+        this.#rootReexports(unit);
       }
       let gKeys = model.globalDeclarations.keys();
       for (let id in gKeys) {
@@ -1502,7 +1542,8 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         var declName = "";
         if (decl is VariableDeclaration) {
           let isFunction = decl.init is FunctionExpression;
-          isExported = rootsExports && (decl.exported || (isEntry && !isFunction));
+          isExported = rootsExports &&
+              (decl.exported || (isEntry && !isFunction) || rootsEverything);
           if (decl.pattern is IdentifierPattern) {
             declName = (decl.pattern as IdentifierPattern).name;
           }
@@ -1510,7 +1551,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
             isMain = true;
           }
         } else if (decl is FunctionDeclaration) {
-          isExported = rootsExports && decl.exported;
+          isExported = rootsExports && (decl.exported || rootsEverything);
           declName = decl.name.name;
           if (isEntry && declName == "main") {
             isMain = true;
@@ -5502,6 +5543,104 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     let tps = mDef.typeParameters;
     if (tps == null) { return true; }
     return tps.length == 0;
+  }
+
+  /**
+   * Roots the classes of a root library (`libraryRoots`): each exported
+   * one, or each one when `everything`.
+   */
+  #rootLibraryClasses(unit: CompilationUnit, everything: boolean): void {
+    for (let stmt in unit.ast.body) {
+      if (stmt is ClassDeclaration && (stmt.exported || everything)) {
+        this.#rootClass(stmt, unit.model, everything);
+      }
+    }
+  }
+
+  /**
+   * Roots what a root library re-exports from other libraries of the
+   * compile (`export { f } from './helpers.zena'`, `export * from …`):
+   * a function or variable as an export of its own would be, and a class
+   * as `#rootClass` roots one. A declaration of the root library itself
+   * is the root loop's.
+   */
+  #rootReexports(unit: CompilationUnit): void {
+    // Functions and variables: `collectValueExports` follows re-exports
+    // to the symbols they name, and leaves types out.
+    let exports = new HashMap<String, Symbol>();
+    collectValueExports(this.program, unit, exports);
+    for (let {value} in exports) {
+      let target = value.resolveTarget();
+      if (target.modulePath == unit.ast.path) { continue; }
+      if (let (true, declaring) = this.program.unitsByPath.get(target.modulePath)) {
+        let {model} = declaring;
+        if (model.globalDeclarations.has(target.id)) {
+          this.queueReferrer(new Referrer(true, target.id, -1, model, null, true));
+        }
+      }
+    }
+    // Classes: the checker records each exported type by name, a
+    // re-exported one as its origin's type.
+    for (let {value} in unit.model.exportTypes) {
+      if (!(value is ClassType)) { continue; }
+      let symId = value.symbolId;
+      if (let (true, cd) = this.classDecls.get(symId)) {
+        let model = this.classModels[symId];
+        if (cd is ClassDeclaration && model.sourcePath != unit.ast.path) {
+          this.#rootClass(cd, model, false);
+        }
+      }
+    }
+  }
+
+  /**
+   * Roots one class of a library compile: it is constructed as a client
+   * may construct it, and its constructors, methods and accessors are
+   * reached. A `#` member is reached through the public ones that use
+   * it, unless `everything`. A member with no body (an abstract or
+   * `declare` method) has nothing to lower. A generic class waits for
+   * stand-in type arguments (library-proofs.md), and an abstract one is
+   * not constructed, though its members are reached.
+   */
+  #rootClass(cd: ClassDeclaration, model: SemanticModel, everything: boolean): void {
+    let {typeParameters} = cd;
+    if (typeParameters != null && typeParameters.length > 0) { return; }
+    let ct = this.getClassDeclType(cd, model);
+    if (ct == null) { return; }
+    if (!cd.isAbstract) {
+      this.specializer.instantiateClassType(ct, model);
+    }
+    var declaresConstructor = false;
+    for (let member in cd.body) {
+      if (member is MethodDefinition) {
+        let name = getMethodName(model, member);
+        if (member.isConstructor) {
+          declaresConstructor = true;
+        }
+        if (!everything && name.startsWith("#")) { continue; }
+        if (member.isConstructor) {
+          if (!cd.isAbstract) {
+            this.visitor.queueExplicitCtor(ct,
+                if (name == "<constructor>") name else `<constructor>.${name}`);
+          }
+        } else if (!member.isAbstract && !member.isDeclare) {
+          this.queueReferrer(
+              new Referrer(false, noSymbolId, member.id as i32, model, ct, true));
+        }
+      } else if (member is AccessorDeclaration) {
+        if (!everything && memberKeyOf(model, member.name).startsWith("#")) {
+          continue;
+        }
+        if (member.getter != null || member.setter != null) {
+          this.queueReferrer(
+              new Referrer(false, noSymbolId, member.id as i32, model, ct, true));
+        }
+      }
+    }
+    // A class that declares no constructor has a synthesized one.
+    if (!cd.isAbstract && !declaresConstructor) {
+      this.visitor.queueExplicitCtor(ct, "<constructor>");
+    }
   }
 
   processQueues(): void {

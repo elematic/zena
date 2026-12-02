@@ -10,7 +10,7 @@ import {
   WasmModule, WasmFunction, WasmSignature, WasmExport, WasmGlobal, WasmStruct, VTableInit, WasmArray, StringLiteralLocation,
 } from './wasm-module.zena';
 import { ByteBuffer, growable } from 'zena:core';
-import { ReachabilityAnalysis } from './reachability/analysis.zena';
+import { LibraryRoots, ReachabilityAnalysis } from './reachability/analysis.zena';
 import { rowInstantiationCounts, rowInstantiationReport } from './row-stats.zena';
 import { prepareGenerators } from './ir/generators.zena';
 import { prepareAsyncFunctions } from './ir/async.zena';
@@ -169,12 +169,19 @@ export final class ModuleGenerator {
   var templateFamilies: TemplateFamilies | null = null;
 
   /**
-   * The verifier's sink (`lowerForVerification`). When it is set, the
+   * The verifier's sink (`compileForVerification`). When it is set, the
    * compile lowers every body directly, with templates and argument
    * explosion off, hands each body lowered from source to the sink, and
    * stops before any pass runs or anything is emitted.
    */
   var loweredBodySink: LoweredBodySink | null = null;
+
+  /**
+   * Where reachability starts in a compile of libraries for the verifier
+   * (`compileForVerification`), in place of `main` and the entry's
+   * exports; null in a program's compile.
+   */
+  var libraryRoots: LibraryRoots | null = null;
 
   /**
    * At `-O2`, make the `call_ref`s whose callee interprocedural type
@@ -457,6 +464,7 @@ export final class ModuleGenerator {
     // before discovery maps any of them (#1137).
     wasm.noteTupleJoins(this.program.units);
     let pass = new ReachabilityAnalysis(this.program, wasm, this.target);
+    pass.libraryRoots = this.libraryRoots;
     pass.run();
     if (this.zirStats) {
       // Before explosion splits functions, so each counts once.
