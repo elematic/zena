@@ -1,3 +1,41 @@
+{% set timerZena %}
+// Timing helper for Advent of Code compute functions.
+import {monotonic, Duration} from 'zena:time';
+import {div} from 'zena:math';
+
+export function formatDuration(d: Duration): String {
+  let ns = d as i64;
+  if (ns <= (0 as i64)) {
+    return '0 µs';
+  }
+  if (ns < (1000 as i64)) {
+    return `${ns} ns`;
+  }
+  if (ns < (1000000 as i64)) {
+    let us = div(ns, 1000 as i64);
+    return `${us} µs`;
+  }
+  if (ns < (1000000000 as i64)) {
+    let tenths = div(ns, 100000 as i64);
+    let whole = div(tenths, 10 as i64);
+    let frac = tenths % (10 as i64);
+    return `${whole}.${frac} ms`;
+  }
+  let hundredths = div(ns, 10000000 as i64);
+  let whole = div(hundredths, 100 as i64);
+  let frac = hundredths % (100 as i64);
+  let pad = if (frac < (10 as i64)) '0' else '';
+  return `${whole}.${pad}${frac} s`;
+}
+
+export let time = <T>(fn: () => T): (T, String) => {
+  let start = monotonic();
+  let result = fn();
+  let elapsed = monotonic() - start;
+  return (result, formatDuration(elapsed));
+};
+{% endset %}
+
 <figure id="day-01" category="Puzzles" data-href="https://adventofcode.com/2026/day/1" data-link-label="Advent of Code Day 1" allow-unused>
 <figcaption>Day 1: Dusty Shed</figcaption>
 <p>Paste your puzzle input into input.txt, write your solution in main.zena, and press Run.</p>
@@ -8,10 +46,22 @@
 //
 // Paste your puzzle input into `input.txt` (pre-filled with the example).
 import {readFile} from 'zena:fs';
+import {time} from './timer.zena';
+
+function part1(input: String): i32 {
+  return 0;
+}
+
+function part2(input: String): i32 {
+  return 0;
+}
 
 export async function main() {
   let input = await readFile('input.txt');
-  console.log(`Loaded ${input.length} bytes`);
+  let (p1, t1) = time(() => part1(input));
+  let (p2, t2) = time(() => part2(input));
+  console.log(`Part 1: ${p1} (${t1})`);
+  console.log(`Part 2: ${p2} (${t2})`);
 }
 </script>
 <script type="sample/text" filename="input.txt">
@@ -37,32 +87,47 @@ export async function main() {
 43
 76
 </script>
+<script type="sample/zena" filename="timer.zena">
+{{ timerZena | safe }}
+</script>
 <script type="sample/zena" filename="main.zena" data-solution>
 // Advent of Code 2026 — Day 1: Dusty Shed
 // https://adventofcode.com/2026/day/1
 import {readFile} from 'zena:fs';
+import {time} from './timer.zena';
 
-export async function main() {
-  let input = await readFile('input.txt');
+let sortedIds = (input: String): GrowableArray<i32> => {
   let ids = input.split('\n').filterMap((line) => parseI32(line.trim()));
 
   let counts = new Map<i32, i32>();
   for (let id in ids) {
     counts.update(id, (n) => n + 1, () => 1);
   }
-  let sorted = counts
+  return counts
     .toArray()
     .sorted((a, b) => b.value - a.value)
     .map(({key}) => key);
+};
 
-  let top3 = sorted[..3];
-  let bottom3 = sorted[sorted.length - 3..];
-  let multiply = (ints: Array<i32>) => ints.fold(1, (p, x) => p * x);
+let multiply = (ints: Array<i32>) => ints.fold(1, (p, x) => p * x);
 
-  console.log(`Part 1: ${multiply(top3)}`);
-  console.log(`Part 1: ${multiply(bottom3)}`);
+function part1(sorted: GrowableArray<i32>): i32 {
+  return multiply(sorted[..3]);
 }
 
+function part2(sorted: GrowableArray<i32>): i32 {
+  return multiply(sorted[sorted.length - 3..]);
+}
+
+export async function main() {
+  let input = await readFile('input.txt');
+  let (sorted, parseTime) = time(() => sortedIds(input));
+  let (p1, t1) = time(() => part1(sorted));
+  let (p2, t2) = time(() => part2(sorted));
+  console.log(`Parse: ${parseTime}`);
+  console.log(`Part 1: ${p1} (${t1})`);
+  console.log(`Part 2: ${p2} (${t2})`);
+}
 </script>
 
 </figure>
@@ -77,19 +142,35 @@ export async function main() {
 //
 // Paste your puzzle input into `input.txt` (pre-filled with the example).
 import {readFile} from 'zena:fs';
+import {time} from './timer.zena';
+
+function part1(input: String): i32 {
+  return 0;
+}
+
+function part2(input: String): i32 {
+  return 0;
+}
 
 export async function main() {
   let input = await readFile('input.txt');
-  console.log(`Loaded ${input.trim().length} instructions`);
+  let (p1, t1) = time(() => part1(input));
+  let (p2, t2) = time(() => part2(input));
+  console.log(`Part 1: ${p1} (${t1})`);
+  console.log(`Part 2: ${p2} (${t2})`);
 }
 </script>
 <script type="sample/text" filename="input.txt">
 obbvb
 </script>
+<script type="sample/zena" filename="timer.zena">
+{{ timerZena | safe }}
+</script>
 <script type="sample/zena" filename="main.zena" data-solution>
 // Advent of Code 2026 — Day 2: Fulminating Farmland (Part 1 & 2 Solution)
 // https://adventofcode.com/2026/day/2
 import {readFile} from 'zena:fs';
+import {time} from './timer.zena';
 
 let colors = {'r' => 0, 'o' => 1, 'y' => 2, 'g' => 3, 'b' => 4, 'v' => 5};
 
@@ -132,9 +213,14 @@ function part2(steps: GrowableArray<i32>): i32 {
 
 export async function main() {
   let input = await readFile('input.txt');
-  let steps = input.toArray().filterMap((ch) => colors.get(ch));
-  console.log(`Part 1: ${part1(steps)}`);
-  console.log(`Part 2: ${part2(steps)}`);
+  let (steps, parseTime) = time(() =>
+    input.toArray().filterMap((ch) => colors.get(ch)),
+  );
+  let (p1, t1) = time(() => part1(steps));
+  let (p2, t2) = time(() => part2(steps));
+  console.log(`Parse: ${parseTime}`);
+  console.log(`Part 1: ${p1} (${t1})`);
+  console.log(`Part 2: ${p2} (${t2})`);
 }
 </script>
 
@@ -148,15 +234,29 @@ export async function main() {
 // Advent of Code 2026 — Scratchpad
 // https://adventofcode.com/2026
 import {readFile} from 'zena:fs';
+import {time} from './timer.zena';
+
+function part1(input: String): i32 {
+  return 0;
+}
+
+function part2(input: String): i32 {
+  return 0;
+}
 
 export async function main() {
   let input = await readFile('input.txt');
-  let lines = input.trim().split('\n');
-  console.log(`Read ${lines.length} lines from input.txt`);
+  let (p1, t1) = time(() => part1(input));
+  let (p2, t2) = time(() => part2(input));
+  console.log(`Part 1: ${p1} (${t1})`);
+  console.log(`Part 2: ${p2} (${t2})`);
 }
 </script>
 <script type="sample/text" filename="input.txt">
 paste your puzzle input here
+</script>
+<script type="sample/zena" filename="timer.zena">
+{{ timerZena | safe }}
 </script>
 
 </figure>

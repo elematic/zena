@@ -159,6 +159,8 @@ const server = createServer(async (req, res) => {
     'last-modified': found.mtime.toUTCString(),
     vary: 'Accept-Encoding',
     'x-content-type-options': 'nosniff',
+    'cross-origin-opener-policy': 'same-origin',
+    'cross-origin-embedder-policy': 'credentialless',
   };
   if (urlPath.startsWith('/sandbox/')) {
     headers['origin-agent-cluster'] = '?1';

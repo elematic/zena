@@ -20,6 +20,11 @@ const runPlaygroundSnippet = async (
     readFile: createVirtualFileReader(STDLIB_FILES as Record<string, string>),
   });
 
+  for (const [path, fileSource] of Object.entries(files)) {
+    if (path.endsWith('.zena')) {
+      compiler.openDocument(path, fileSource);
+    }
+  }
   compiler.openDocument('main.zena', source);
   const diagnostics = (await compiler.check('main.zena', source)).filter(
     (d) => d.severity === 'error',
@@ -208,5 +213,65 @@ export async function main() {
       });
       assert.strictEqual(logs[1], expectedPart2);
     }
+  });
+
+  it('runs AoC solutions with imported timer.zena helper', async () => {
+    const timerSource = `
+import {monotonic, Duration} from 'zena:time';
+import {div} from 'zena:math';
+
+export function formatDuration(d: Duration): String {
+  let ns = d as i64;
+  if (ns <= (0 as i64)) {
+    return '0 µs';
+  }
+  if (ns < (1000 as i64)) {
+    return \`\${ns} ns\`;
+  }
+  if (ns < (1000000 as i64)) {
+    let us = div(ns, 1000 as i64);
+    return \`\${us} µs\`;
+  }
+  if (ns < (1000000000 as i64)) {
+    let tenths = div(ns, 100000 as i64);
+    let whole = div(tenths, 10 as i64);
+    let frac = tenths % (10 as i64);
+    return \`\${whole}.\${frac} ms\`;
+  }
+  let hundredths = div(ns, 10000000 as i64);
+  let whole = div(hundredths, 100 as i64);
+  let frac = hundredths % (100 as i64);
+  let pad = if (frac < (10 as i64)) '0' else '';
+  return \`\${whole}.\${pad}\${frac} s\`;
+}
+
+export let time = <T>(fn: () => T): (T, String) => {
+  let start = monotonic();
+  let result = fn();
+  let elapsed = monotonic() - start;
+  return (result, formatDuration(elapsed));
+};
+`;
+    const mainSource = `
+import {readFile} from 'zena:fs';
+import {time} from './timer.zena';
+
+function part1(input: String): i32 {
+  return input.trim().length;
+}
+
+export async function main() {
+  let input = await readFile('input.txt');
+  let (p1, t1) = time(() => part1(input));
+  console.log(\`Part 1: \${p1} (\${t1})\`);
+}
+`;
+    const logs = await runPlaygroundSnippet(mainSource, {
+      'main.zena': mainSource,
+      'timer.zena': timerSource,
+      'input.txt': 'obbvb\n',
+    });
+    assert.strictEqual(logs.length, 1);
+    assert.match(logs[0], /^Part 1: 5 \(.+\)$/);
   });
 });
