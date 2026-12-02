@@ -468,10 +468,10 @@ so that the type checker carries it across calls and the verifier has
 fewer obligations: [refinement-types.md](./refinement-types.md).
 
 **A clause the compiler must prove at compile time is marked `static`.**
-A release build does not check it at run time, because it has been
-shown to hold before the program runs; a `static` clause the compiler
-cannot prove is an error there. A test or debug build also runs it, as
-it runs a `debug` clause. The marker goes in the position `debug`
+No build checks it at run time, because it has been shown to hold
+before the program runs; a `static` clause the compiler cannot prove
+is an error, in a test build as in a release build. A condition to run
+in tests is a `debug` one. The marker goes in the position `debug`
 takes:
 
 ```zena
@@ -491,20 +491,23 @@ function search(items: FixedArray<i32>, target: i32): i32
   one that evaluates to false is an error. A condition over a parameter
   or a field goes to the verifier ([verifier.md](./verifier.md)), which
   runs in every build.
-- **Builds.** A release build needs every `static` condition proved,
-  and emits nothing for it. A test or debug build runs every one, in
-  the builds that run `debug` clauses, and reports one it cannot prove
-  as a warning (verifier.md, "Builds"). In no build does the compiler
-  rely on a condition that was neither proved nor checked.
-- **Narrowing.** A `static requires` holds on every call, proved or
-  checked, so it narrows in the body as an unmarked one does. A `debug`
+- **Builds.** Every build needs every `static` condition proved, a
+  test build as much as a release build, and emits nothing for it. A
+  flag lets a build in the author's own loop go on with unproved
+  conditions supposed true, and says which (verifier.md, "Builds"). In
+  no other build does the compiler rely on a condition that was not
+  proved.
+- **Narrowing.** A `static requires` is proved at every call, so it
+  narrows in the body as an unmarked one does. A `debug`
   clause cannot, because a release build runs without it and does not
   prove it.
 - **What it may contain.** Any expression a clause may contain that
   changes nothing: it may read state that can change and call functions
   that do, and may not have an effect or write to an object
-  ([pure-functions.md](./pure-functions.md)). Quantifiers are bounded,
-  so that a condition can always be run (verifier.md, "Quantifiers").
+  ([pure-functions.md](./pure-functions.md)). Its quantifiers are
+  bounded (verifier.md, "Quantifiers"). No build runs it: every build
+  proves it, and conditions that cannot be run at all may come later
+  (verifier.md, "Builds").
 - **Today's compiler** checks that a `static` condition changes
   nothing, accepts it without proving it, emits nothing for it in any
   build, and does not narrow from it. Constant evaluation and the
