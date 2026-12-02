@@ -94,7 +94,7 @@ answer @lit/task gives with its `args` callback, minus the reactive
 host that makes an implicit-args protocol pay for itself.
 
 Each run starts its op as the one member of a fresh `TaskGroup`, so
-it runs inside that group's `CancelScope`. That is what
+it runs inside that group's `AsyncScope`. That is what
 makes supersession real: `run()` while pending cancels the previous
 attempt's whole subtree — timers, spawned children — rather than
 letting it race the new run for the state cell (the abandoned-promise

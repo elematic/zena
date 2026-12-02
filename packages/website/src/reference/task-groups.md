@@ -28,7 +28,7 @@ let group = new TaskGroup();
 
 When a `TaskGroup` is instantiated:
 
-1. It creates an internal `CancelScope` parented to whichever cancellation scope
+1. It creates an internal `AsyncScope` parented to whichever cancellation scope
    is currently ambient (`currentScope()`). `TaskGroup.detached()` creates a
    group whose scope has no parent instead.
 2. If an ancestor scope cancels, the cancellation automatically cascades down to
@@ -148,7 +148,7 @@ When any task spawned within a group fails with an unhandled exception:
 
 1. **Error capture**: The group records the first error that occurred.
 2. **Immediate sibling cancellation**: The group immediately cancels its internal
-   `CancelScope`.
+   `AsyncScope`.
 3. **Cooperative termination**: All sibling tasks in the group are interrupted at
    their next checkpoint (`await`) and unwind without executing remaining statements.
 4. **Surface at join**: When `await group.join()` is called, the captured error

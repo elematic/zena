@@ -37,7 +37,7 @@ classes (`Range`, `BoundedRange`, `FromRange`, `ToRange`, `FullRange`) and
 
 | Library        | What it holds                                                                                                                   |
 | :------------- | :------------------------------------------------------------------------------------------------------------------------------ |
-| `zena:async`   | `Future`, `Completer`, `TaskGroup`, `CancelScope`, `currentScope`, `checkCancellation`, `AsyncIterator`, `AsyncIterable`        |
+| `zena:async`   | `Future`, `Completer`, `TaskGroup`, `AsyncScope`, `currentScope`, `checkCancellation`, `AsyncIterator`, `AsyncIterable`         |
 | `zena:task`    | Policies over an operation `() => Future<T>`: `timeout`, `deadline`, `retry`, `fallback`, `hedge`; `Task` with observable state |
 | `zena:stream`  | `Stream<T>` and `StreamWriter<T>` with backpressure, `readAllBytes`, `readAllText`, `Multicast`                                 |
 | `zena:time`    | `sleep`, `monotonic`, `Instant`, `Duration`, `milliseconds`                                                                     |

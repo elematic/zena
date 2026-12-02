@@ -5,7 +5,7 @@
  * `Future<T>` represents a value delivered asynchronously, produced through a
  * `Completer<T>`. Callbacks attached via `then` run asynchronously through the
  * FIFO microtask queue. `TaskGroup` coordinates concurrent tasks with structured
- * lifetime, error propagation, and cancellation; `CancelScope` is the
+ * lifetime, error propagation, and cancellation; `AsyncScope` is the
  * read-only view of a group's cancellation that the work inside it sees.
  *
  * ## Examples
@@ -57,7 +57,7 @@ export {
 
 /** The members only this module may call, symbol-keyed so user code
  * cannot name them (docs/design/classes.md §9.4): TaskGroup's
- * child-settlement report and scope-taking constructor, CancelScope's
+ * child-settlement report and scope-taking constructor, AsyncScope's
  * two constructors and the cancel that marks a scope, and the scope
  * methods compiler-emitted code calls. */
 symbol childSettled;
@@ -99,32 +99,18 @@ declare function raiseCancellation(): never;
  * around the synchronous start of a spawned body. Null until the root
  * is constructed; `currentScope` resolves null to the root.
  */
-var current: CancelScope | null = null;
-var rootScope: CancelScope | null = null;
+var current: AsyncScope | null = null;
+var rootScope: AsyncScope | null = null;
 function getRootScope() {
   let s = rootScope;
   if (s != null) {
     return s;
   }
-  let newScope = new CancelScope.[detachedScope]();
+  let newScope = new AsyncScope.[detachedScope]();
   rootScope = newScope;
   return newScope;
 }
 
-/**
- * A cancellation scope: a level-triggered cancelled flag and a parent
- * link. Cancelling a scope marks it and every descendant, and every
- * checkpoint in a cancelled scope raises — however many already have.
- * Async frames bind to the current scope at creation and test it at
- * each checkpoint; sync code that wants to stop early polls
- * `currentScope()` explicitly.
- *
- * Seen from inside the work, a scope is read-only: `isCancelled` is
- * its only public member. A `TaskGroup` creates its scope and holds
- * the cancel for it, so code can cancel work only through a group
- * whose creator handed it the reference (docs/design/cancellation.md,
- * "The cancel capability").
- */
 /**
  * What a scope reports signal reads to. `zena:signals` extends it to
  * record the reads an async computed's function makes after an
@@ -136,11 +122,26 @@ function currentReads() {
   return current?.reads;
 }
 
-export class CancelScope {
-  #parent: CancelScope | null;
+/**
+ * What an async call carries across its suspensions: a level-triggered
+ * cancelled flag, a parent link, and the observer of signal reads.
+ * Cancelling a scope marks it and every descendant, and every
+ * checkpoint in a cancelled scope raises — however many already have.
+ * Async frames bind to the current scope at creation and test it at
+ * each checkpoint; sync code that wants to stop early polls
+ * `currentScope()` explicitly.
+ *
+ * Seen from inside the work, a scope is read-only: `isCancelled` and
+ * `reads` are its only public members. A `TaskGroup` creates its scope
+ * and holds the cancel for it, so code can cancel work only through a
+ * group whose creator handed it the reference
+ * (docs/design/cancellation.md, "The cancel capability").
+ */
+export class AsyncScope {
+  #parent: AsyncScope | null;
   #reads: ReadObserver | null;
   var #cancelled: boolean = false;
-  #children = new Array<CancelScope>();
+  #children = new Array<AsyncScope>();
   /** The frames bound to this scope, registered by their ramps so
    * `cancel` can WAKE them: a parked frame's next checkpoint only
    * runs when something schedules it, and the future it awaits may
@@ -242,7 +243,7 @@ export class CancelScope {
    * scopes on the callers' stacks are the stack; no separate
    * structure is needed.
    */
-  [install](): CancelScope {
+  [install](): AsyncScope {
     let p = current;
     current = this;
     return p ?? getRootScope();
@@ -266,14 +267,14 @@ export class CancelScope {
    * run to completion. Level-triggering resumes at the region's
    * closing brace.
    */
-  [shieldScope](): CancelScope {
+  [shieldScope](): AsyncScope {
     return getRootScope();
   }
 }
 
 /** The scope new async work would bind to; sync code polls this to
  * stop early without any signature change. */
-export function currentScope(): CancelScope {
+export function currentScope(): AsyncScope {
   let s = current;
   return s ?? getRootScope();
 }
@@ -322,7 +323,7 @@ class GroupWaiter<scoped T> implements Waiter {
  * A group of async calls that are cancelled and awaited together.
  *
  * `spawn` starts a call and makes it a member: the group holds one
- * `CancelScope`, each member's frame binds to that scope, and the
+ * `AsyncScope`, each member's frame binds to that scope, and the
  * group watches each member's future. `cancel` cancels every member;
  * one member's failure cancels the rest; and `join` gives a future
  * that completes once every member has settled — failing with the
@@ -336,7 +337,7 @@ class GroupWaiter<scoped T> implements Waiter {
  */
 export class TaskGroup {
   /** The group's scope, which every member's frame binds to. */
-  #scope: CancelScope;
+  #scope: AsyncScope;
   var #outstanding: i32 = 0;
   var #firstError: Error | null = null;
   var #joinWaiter: Completer<void> | null = null;
@@ -344,9 +345,9 @@ export class TaskGroup {
   /** A group whose scope is a child of the scope current at
    * construction, so cancelling an ancestor cancels the group's
    * members too. */
-  new() : #scope = new CancelScope.[childScope]();
+  new() : #scope = new AsyncScope.[childScope]();
 
-  new [withScope](scope: CancelScope) : #scope = scope;
+  new [withScope](scope: AsyncScope) : #scope = scope;
 
   /**
    * A group whose scope is a child of the current one and reports the
@@ -354,7 +355,7 @@ export class TaskGroup {
    * `reads`. With null, those reads are reported to nothing.
    */
   static observing(reads: ReadObserver | null): TaskGroup {
-    return new TaskGroup.[withScope](new CancelScope.[observingScope](reads));
+    return new TaskGroup.[withScope](new AsyncScope.[observingScope](reads));
   }
 
   /**
@@ -366,7 +367,7 @@ export class TaskGroup {
    * whichever scope happens to be current at construction.
    */
   static detached(): TaskGroup {
-    return new TaskGroup.[withScope](new CancelScope.[detachedScope]());
+    return new TaskGroup.[withScope](new AsyncScope.[detachedScope]());
   }
 
   isCancelled: boolean {

@@ -391,7 +391,7 @@ first `await`, and the rest of it runs later, from the executor, when
 `activeConsumer` is null or belongs to something else.
 
 `zena:async` already carries one value across suspensions: the
-`CancelScope` ([cancellation.md](cancellation.md)). An async frame stores
+`AsyncScope` ([cancellation.md](cancellation.md)). An async frame stores
 the scope that is current when the frame is created, and the frame's
 `run()` makes it current again around each step. Async calls start
 eagerly, so a callee's frame is created inside its caller's step and
@@ -757,10 +757,6 @@ their own scheduling, such as running effects once per frame.
   the outermost operation. A UI that wants them once per frame can use
   a `Watcher` today; a scheduler hook on `Effect` would let effects use
   the same queue.
-- **Renaming `CancelScope`.** With `reads` it carries more than
-  cancellation. The compiler finds `currentScope` and the scope's
-  methods by name, and the bootstrap compiles `zena:async`, so a rename
-  takes a reseed.
 - **A loading boundary in ZenaFX.** A hole that reads a computed whose
   value is `NotReady` could show a fallback. That belongs to the widget
   design ([zenafx-widget-authoring.md](zenafx-widget-authoring.md)).

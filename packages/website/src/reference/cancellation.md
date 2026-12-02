@@ -41,7 +41,7 @@ Cancellation in Zena is managed through two classes from `zena:async`:
 - `TaskGroup` creates a cancel scope, starts work inside it with `spawn`, and
   holds the `cancel()` for it. The group is the cancel capability: code can
   cancel the group's work only if the group's creator passed it the group.
-- `CancelScope` is the read-only view of a scope that the work inside it sees.
+- `AsyncScope` is the read-only view of a scope that the work inside it sees.
   Its only public member is `isCancelled`. Code obtains the current scope with
   `currentScope()`, and nothing on it can cancel anything.
 

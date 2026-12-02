@@ -395,7 +395,7 @@ The full inventory:
 | `TemplateStringsArray` at `zena:template-strings-array`                                         | `visitor.zena:274`, `analysis.zena:791`                                                 |
 | `Box` at `zena:box`                                                                             | `analysis.zena:793`                                                                     |
 | `Future` at a `zena:async` prefix                                                               | `types.zena:1324`                                                                       |
-| `CancelScope` at exactly `zena:async`                                                           | `checker.zena:17154`                                                                    |
+| `AsyncScope` at exactly `zena:async`                                                            | `checker.zena:17154`                                                                    |
 | `__concat<N>` in `zena:string`                                                                  | `visitor.zena:1373`, `ir/templates.zena:91`                                             |
 | `zena:string-convert` conversion functions                                                      | `visitor.zena:1369`                                                                     |
 | `currentScope` in `zena:async`; `scheduleTask`, `drainMicrotasks` in `zena:async/executor.zena` | `visitor.zena:1084,1138,1205,1232`                                                      |
@@ -413,8 +413,8 @@ which matches both a shim and its implementation once they share a
 basename, and picks whichever comes first in `program.units`.
 
 `Future`'s check survived the `async/` split because it uses
-`startsWith('zena:async')`, while `CancelScope`'s neighbouring check
-compares for equality and would break the moment `CancelScope` left
+`startsWith('zena:async')`, while `AsyncScope`'s neighbouring check
+compares for equality and would break the moment `AsyncScope` left
 `async.zena`. Neither is the right shape. A prefix match accepts anything
 under a path, so `zena:async-experiments` would satisfy it, and it encodes
 the file layout in the compiler rather than the library boundary.
