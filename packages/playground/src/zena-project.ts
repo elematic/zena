@@ -15,6 +15,8 @@ import type {
 } from './types.js';
 import type {
   HttpError,
+  SerializedHttpRequest,
+  SerializedHttpResponse,
   VirtualFile,
 } from './preview-shared/service-worker-api.js';
 import {unindent} from './util.js';
@@ -213,11 +215,34 @@ export class ZenaProject extends LitElement {
   @state()
   consoleLogs: ConsoleEntry[] = [];
 
+  /** Active virtual HTTP server ports bound by this project's server/shell. */
+  @state()
+  activePorts: number[] = [];
+
   private _files: SampleFile[] = [];
   private _fileMap: Record<string, string> = {};
   private _isUserProvidedFiles = false;
 
   private worker?: Worker;
+  private serverWorker?: Worker;
+  private serverHttpBridge?: {
+    handleMessage(msg: unknown): boolean;
+    dispose(): void;
+  };
+  private serverRunSeq = 0;
+  private httpRegistry?: {
+    ports(): number[];
+    onChange(cb: (ports: number[]) => void): () => void;
+    dispatch(
+      port: number,
+      req: SerializedHttpRequest,
+    ): Promise<SerializedHttpResponse>;
+    closeAll(): void;
+  };
+  private httpRegistryUnsub?: () => void;
+  private httpRegistryPromise?: Promise<
+    NonNullable<ZenaProject['httpRegistry']>
+  >;
   private checkDebounceTimer?: ReturnType<typeof setTimeout>;
   private nextRequestId = 1;
   private mutationObserver?: MutationObserver;
@@ -250,6 +275,10 @@ export class ZenaProject extends LitElement {
     if (this.checkDebounceTimer) {
       clearTimeout(this.checkDebounceTimer);
     }
+    this.stopServer();
+    this.httpRegistryUnsub?.();
+    this.httpRegistryUnsub = undefined;
+    this.httpRegistry?.closeAll();
     this.worker?.terminate();
     this.worker = undefined;
     this.workerInitialized = false;
@@ -1029,6 +1058,242 @@ export class ZenaProject extends LitElement {
     };
   }
 
+  /**
+   * Lazily loads `{zenafxBaseUrl}runtime.js` and returns the shared
+   * `HttpServerRegistry` for this project (shared across server runs and shell).
+   */
+  async ensureHttpRegistry() {
+    if (this.httpRegistry) return this.httpRegistry;
+    if (this.httpRegistryPromise) return this.httpRegistryPromise;
+    this.httpRegistryPromise = (async () => {
+      const runtimeUrl = new URL('runtime.js', this.#normalizedZenafxBaseUrl())
+        .href;
+      const runtime = (await import(/* @vite-ignore */ runtimeUrl)) as {
+        HttpServerRegistry: new () => NonNullable<ZenaProject['httpRegistry']>;
+      };
+      const registry = new runtime.HttpServerRegistry();
+      this.httpRegistry = registry;
+      this.httpRegistryUnsub = registry.onChange((ports) => {
+        this.activePorts = [...ports];
+        this.dispatchEvent(
+          new CustomEvent('ports-changed', {
+            bubbles: true,
+            composed: true,
+            detail: {ports: this.activePorts},
+          }),
+        );
+      });
+      return registry;
+    })();
+    return this.httpRegistryPromise;
+  }
+
+  /**
+   * Dispatches an incoming HTTP request from the preview Service Worker to the
+   * virtual server bound on `port`.
+   */
+  async handleHttpRequest(
+    port: number,
+    request: SerializedHttpRequest,
+  ): Promise<SerializedHttpResponse> {
+    if (!this.httpRegistry) {
+      return {
+        status: 502,
+        headers: [['content-type', 'text/plain; charset=utf-8']],
+        body: new TextEncoder().encode(`No server listening on port ${port}\n`),
+      };
+    }
+    return this.httpRegistry.dispatch(port, request);
+  }
+
+  /** Stops any currently running server component worker. */
+  stopServer() {
+    this.serverRunSeq++;
+    this.serverHttpBridge?.dispose();
+    this.serverHttpBridge = undefined;
+    this.serverWorker?.terminate();
+    this.serverWorker = undefined;
+  }
+
+  /**
+   * Compiles the entry `.zena` file to `zena-component` and starts it in a
+   * `cli-worker.js` worker bridged to the project's `HttpServerRegistry`.
+   */
+  async startServer(): Promise<void> {
+    const seq = ++this.serverRunSeq;
+    this.serverHttpBridge?.dispose();
+    this.serverHttpBridge = undefined;
+    this.serverWorker?.terminate();
+    this.serverWorker = undefined;
+
+    const wasmBytes = await this.compileComponent(undefined, {
+      target: 'zena-component',
+    });
+    if (seq !== this.serverRunSeq || !this.isConnected) return;
+    if (!wasmBytes) {
+      this.#addLog('error', 'Server failed to compile.');
+      return;
+    }
+
+    const baseUrl = this.#normalizedZenafxBaseUrl();
+    const runtimeUrl = new URL('runtime.js', baseUrl).href;
+    const workerUrl = new URL('cli-worker.js', baseUrl).href;
+
+    const [runtime, registry] = await Promise.all([
+      import(/* @vite-ignore */ runtimeUrl) as Promise<{
+        MemoryFileSystem: new (initial?: Record<string, string>) => {
+          stat(p: string): unknown;
+          readDir(p: string): unknown;
+          readFile(p: string): Uint8Array;
+          writeFile(p: string, b: Uint8Array): void;
+          writeAt(p: string, o: number, b: Uint8Array): void;
+          setSize(p: string, s: number): void;
+          mkdir(p: string): void;
+          unlink(p: string): void;
+          rmdir(p: string): void;
+          rename(a: string, b: string): void;
+        };
+        createWorkerHttpBridge: (
+          w: Worker,
+          r: unknown,
+        ) => {handleMessage(msg: unknown): boolean; dispose(): void};
+      }>,
+      this.ensureHttpRegistry(),
+    ]);
+    if (seq !== this.serverRunSeq || !this.isConnected) return;
+
+    const initialFiles: Record<string, string> = {};
+    for (const [name, content] of Object.entries(this.getAllFiles())) {
+      const clean = name.replace(/^\.?\//, '');
+      initialFiles[`/work/${clean}`] = content;
+    }
+    const workFs = new runtime.MemoryFileSystem(initialFiles);
+
+    const worker = new Worker(workerUrl, {type: 'module'});
+    const bridge = runtime.createWorkerHttpBridge(worker, registry);
+    this.serverWorker = worker;
+    this.serverHttpBridge = bridge;
+
+    const stdoutDecoder = new TextDecoder();
+    const stderrDecoder = new TextDecoder();
+
+    worker.onmessage = async (ev: MessageEvent) => {
+      if (seq !== this.serverRunSeq) return;
+      const msg = ev.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (bridge.handleMessage(msg)) return;
+
+      if (msg.type === 'vfs-req') {
+        try {
+          let value: unknown = null;
+          switch (msg.op) {
+            case 'stat':
+              value = workFs.stat(msg.args[0]);
+              break;
+            case 'readDir':
+              value = workFs.readDir(msg.args[0]);
+              break;
+            case 'readFile':
+              value = workFs.readFile(msg.args[0]);
+              break;
+            case 'writeFile':
+              workFs.writeFile(msg.args[0], msg.args[1]);
+              break;
+            case 'writeAt':
+              workFs.writeAt(msg.args[0], msg.args[1], msg.args[2]);
+              break;
+            case 'setSize':
+              workFs.setSize(msg.args[0], msg.args[1]);
+              break;
+            case 'mkdir':
+              workFs.mkdir(msg.args[0]);
+              break;
+            case 'unlink':
+              workFs.unlink(msg.args[0]);
+              break;
+            case 'rmdir':
+              workFs.rmdir(msg.args[0]);
+              break;
+            case 'rename':
+              workFs.rename(msg.args[0], msg.args[1]);
+              break;
+          }
+          worker.postMessage({
+            type: 'vfs-res',
+            reqId: msg.reqId,
+            ok: true,
+            value,
+          });
+        } catch (err: any) {
+          worker.postMessage({
+            type: 'vfs-res',
+            reqId: msg.reqId,
+            ok: false,
+            code: typeof err?.code === 'number' ? err.code : 29,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return;
+      }
+
+      if (msg.type === 'stdout') {
+        const text = stdoutDecoder.decode(msg.bytes, {stream: true});
+        for (const line of text.split('\n')) {
+          if (line.length > 0) this.#addLog('log', line);
+        }
+      } else if (msg.type === 'stderr') {
+        const text = stderrDecoder.decode(msg.bytes, {stream: true});
+        for (const line of text.split('\n')) {
+          if (line.length > 0) this.#addLog('error', line);
+        }
+      } else if (msg.type === 'done') {
+        bridge.dispose();
+        if (this.serverWorker === worker) {
+          this.serverWorker = undefined;
+          this.serverHttpBridge = undefined;
+        }
+        if (
+          msg.result?.outcome === 'trapped' ||
+          msg.result?.outcome === 'failed'
+        ) {
+          this.#addLog(
+            'error',
+            `Server stopped (${msg.result.outcome}): ${msg.result.message || 'unknown error'}`,
+          );
+        }
+      }
+    };
+
+    worker.onerror = (err) => {
+      if (seq !== this.serverRunSeq) return;
+      this.#addLog('error', `Server worker error: ${err.message}`);
+    };
+
+    worker.postMessage({
+      type: 'start',
+      wasmBytes,
+      options: {
+        args: ['server'],
+        env: [['PWD', '/work']],
+        mounts: [
+          {
+            mountIndex: 0,
+            guestPath: '.',
+            rootPath: '/work',
+            readOnly: false,
+          },
+          {
+            mountIndex: 1,
+            guestPath: '/work',
+            rootPath: '/work',
+            readOnly: false,
+          },
+        ],
+        allowHttp: true,
+      },
+    });
+  }
+
   /** Compiles and runs the current source (or reloads the preview / ZenaFX / server). */
   run() {
     if (this.zenafx) {
@@ -1041,6 +1306,7 @@ export class ZenaProject extends LitElement {
       return;
     }
     if (this.server) {
+      void this.startServer();
       this.dispatchEvent(
         new CustomEvent('reload-server', {
           bubbles: true,

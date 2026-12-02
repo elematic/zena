@@ -14,6 +14,21 @@ export interface HttpError {
   body: string;
 }
 
+export interface SerializedHttpRequest {
+  method: string;
+  pathWithQuery: string;
+  scheme?: string;
+  authority?: string;
+  headers: Array<[string, string]>;
+  body?: Uint8Array | null;
+}
+
+export interface SerializedHttpResponse {
+  status: number;
+  headers: Array<[string, string]>;
+  body: Uint8Array;
+}
+
 /**
  * Received by the service worker with a MessagePort for further messages.
  */
@@ -51,4 +66,8 @@ export interface ServiceWorkerAPI {
 
 export interface FileAPI {
   getFile(name: string): Promise<VirtualFile | HttpError>;
+  handleHttpRequest?(
+    port: number,
+    request: SerializedHttpRequest,
+  ): Promise<SerializedHttpResponse>;
 }
