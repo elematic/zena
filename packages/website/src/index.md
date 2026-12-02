@@ -330,6 +330,32 @@ irm https://zena-lang.dev/install.ps1 | iex
   </div>
 </div>
 
+<div class="home-section home-news">
+  <div class="container prose">
+
+## News
+
+<div class="news-cards">
+  <a class="news-card" href="/advent-of-code/2026/">
+    <article class="news-card-box">
+      <div class="news-card-header">
+        <div class="news-card-icon" aria-hidden="true">🎄</div>
+        <div class="news-card-heading">
+          <span class="news-card-date">December 2026</span>
+          <h3 class="news-card-title">Advent of Code 2026</h3>
+        </div>
+      </div>
+      <p class="news-card-desc">Solve this year's Advent of Code puzzles in Zena right in the browser. Each day comes with a starter file, pre-loaded example input you can read with <code>readFile('input.txt')</code>, and a toggleable example solution.</p>
+      <div class="news-card-link">
+        <span class="news-card-link-value">Open the Advent of Code playground <span class="icon-arrow-right news-card-link-icon"></span></span>
+      </div>
+    </article>
+  </a>
+</div>
+
+  </div>
+</div>
+
 <div class="home-section">
   <div class="container prose">
 
