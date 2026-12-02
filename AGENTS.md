@@ -277,6 +277,7 @@ Directory-level orientation lives in `CONTEXT.md` files. Read the
 - [packages/changes/CONTEXT.md](packages/changes/CONTEXT.md) — change files, units and groups, and release versions
 - [packages/terminal/CONTEXT.md](packages/terminal/CONTEXT.md) — colors, Clack-style layout and a spinner for command-line programs
 - [packages/workspace-hack/CONTEXT.md](packages/workspace-hack/CONTEXT.md) — the generated crate that gives the Rust crates one set of dependency features
+- [packages/website/CONTEXT.md](packages/website/CONTEXT.md) — the Eleventy website, blog posts, social-card image rules, and playground includes
 - [packages/zenafx-render/CONTEXT.md](packages/zenafx-render/CONTEXT.md) — platform-independent ZenaFX rendering engine (retained scene, taffy, parley, vello_cpu)
 - [packages/zenafx-web/CONTEXT.md](packages/zenafx-web/CONTEXT.md) — ZenaFX web runtime (wasm32 engine + JS Component Model Async host + Canvas2D/WebGPU surface)
 
