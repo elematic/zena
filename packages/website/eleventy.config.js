@@ -153,8 +153,10 @@ export default async function (eleventyConfig) {
     '../zenafx/out/richtext.wasm': 'demos/zenafx/examples/richtext.wasm',
     '../zenafx/out/directives.wasm': 'demos/zenafx/examples/directives.wasm',
     '../zenafx/out/styles.wasm': 'demos/zenafx/examples/styles.wasm',
+    '../zenafx/out/terminal.wasm': 'demos/zenafx/examples/terminal.wasm',
     '../../node_modules/@radica/base/fonts/Open Sans/Open_Sans/OpenSans-VariableFont_wdth,wght.ttf':
       'demos/zenafx/font.ttf',
+    '../zenafx-web/fonts/DejaVuSansMono.ttf': 'demos/zenafx/font-mono.ttf',
   });
 
   /* Search index & precompression ---------------------------------------- */

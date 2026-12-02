@@ -125,25 +125,58 @@ impl TextEngine {
                 GenericFamily::UiSansSerif,
                 GenericFamily::Serif,
                 GenericFamily::Monospace,
+                GenericFamily::UiMonospace,
             ] {
                 self.font_cx
                     .collection
                     .append_generic_families(generic, families.iter().copied());
             }
-            // Reshape any runs that were registered before fonts arrived.
-            for slot in self.runs.iter_mut().flatten() {
-                slot.layout = shape(
-                    &mut self.font_cx,
-                    &mut self.layout_cx,
-                    &slot.content,
-                    &slot.parts,
-                    &slot.flow,
-                    self.scale,
-                );
-                slot.broken_at = Some(f32::NAN);
-            }
+            self.reshape_all();
         }
         faces
+    }
+
+    /// Register raw TTF/OTF font bytes specifically for `monospace` and
+    /// `ui-monospace` generic families, taking priority over any previously
+    /// registered proportional fallback fonts while keeping them as fallback
+    /// for missing glyphs.
+    pub fn register_monospace_font(&mut self, bytes: Vec<u8>) -> usize {
+        let registered = self
+            .font_cx
+            .collection
+            .register_fonts(Blob::from(bytes), None);
+        let faces: usize = registered.iter().map(|(_, fonts)| fonts.len()).sum();
+        let families: Vec<_> = registered.iter().map(|(id, _)| *id).collect();
+        if !families.is_empty() {
+            for generic in [GenericFamily::Monospace, GenericFamily::UiMonospace] {
+                let existing: Vec<_> = self
+                    .font_cx
+                    .collection
+                    .generic_families(generic)
+                    .filter(|id| !families.contains(id))
+                    .collect();
+                self.font_cx.collection.set_generic_families(
+                    generic,
+                    families.iter().copied().chain(existing),
+                );
+            }
+            self.reshape_all();
+        }
+        faces
+    }
+
+    fn reshape_all(&mut self) {
+        for slot in self.runs.iter_mut().flatten() {
+            slot.layout = shape(
+                &mut self.font_cx,
+                &mut self.layout_cx,
+                &slot.content,
+                &slot.parts,
+                &slot.flow,
+                self.scale,
+            );
+            slot.broken_at = Some(f32::NAN);
+        }
     }
 
     /// Set the scale factor new and re-shaped runs are built at. Existing
@@ -500,6 +533,7 @@ fn font_family(family: &str) -> FontFamily<'_> {
         "serif" => Some(GenericFamily::Serif),
         "sans-serif" => Some(GenericFamily::SansSerif),
         "monospace" => Some(GenericFamily::Monospace),
+        "ui-monospace" => Some(GenericFamily::UiMonospace),
         "cursive" => Some(GenericFamily::Cursive),
         "fantasy" => Some(GenericFamily::Fantasy),
         _ => None,
@@ -778,5 +812,30 @@ mod tests {
 
         let measured = text.measure_run(id, None);
         assert!((measured.height - 40.0).abs() < 1.0, "{measured:?}");
+    }
+
+    #[test]
+    fn register_monospace_font_gives_uniform_character_advance() {
+        let font_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../zenafx-web/fonts/DejaVuSansMono.ttf");
+        let bytes = std::fs::read(&font_path).expect("bundled DejaVuSansMono.ttf");
+        let mut text = TextEngine::new();
+        assert!(text.register_monospace_font(bytes) > 0);
+        for family in ["monospace", "ui-monospace"] {
+            let mono = TextStyle {
+                family: family.to_owned(),
+                size: 14.0,
+                ..TextStyle::default()
+            };
+            let narrow = text.register_run("iiii", &mono);
+            let wide = text.register_run("WWWW", &mono);
+            let w_i = text.measure_run(narrow, None).width;
+            let w_w = text.measure_run(wide, None).width;
+            assert!(w_i > 0.0, "{family} measured zero width");
+            assert!(
+                (w_i - w_w).abs() < 0.1,
+                "expected equal {family} widths for iiii ({w_i}) and WWWW ({w_w})"
+            );
+        }
     }
 }

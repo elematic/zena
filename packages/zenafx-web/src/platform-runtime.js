@@ -355,14 +355,7 @@ export class PlatformRuntime {
   }
 
   setScroll(node, target, x, y) {
-    return (
-      this.#exports.setScroll_export_sync$componentLift(
-        node >>> 0,
-        target >>> 0,
-        x,
-        y,
-      ) !== 0
-    );
+    return this.#exports.setScroll(node >>> 0, target >>> 0, x, y) !== 0;
   }
 
   // --------------------------------------------------------------------------

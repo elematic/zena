@@ -111,6 +111,17 @@ pub extern "C" fn engine_register_font(handle: u32, ptr: *const u8, len: usize) 
     with_engine(handle, |eng| eng.text.register_font(bytes) as u32).unwrap_or(0)
 }
 
+/// Register raw TTF/OTF font bytes as the priority `monospace` / `ui-monospace` font.
+/// Returns the number of font faces registered.
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_register_monospace_font(handle: u32, ptr: *const u8, len: usize) -> u32 {
+    if ptr.is_null() || len == 0 {
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+    with_engine(handle, |eng| eng.text.register_monospace_font(bytes) as u32).unwrap_or(0)
+}
+
 /// Set physical pixels per logical pixel (devicePixelRatio).
 #[unsafe(no_mangle)]
 pub extern "C" fn engine_set_scale(handle: u32, scale: f32) {
