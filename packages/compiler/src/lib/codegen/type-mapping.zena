@@ -3135,20 +3135,12 @@ export function mapReturnTypeToWasmResults(wasm: WasmModule, type: Type, returns
     return;
   }
   if (type is InlineTupleType) {
-    // A nested inline union makes it a union of members (#811): its
-    // results are the layout's slots.
-    if (distributeInlineUnions(type).length > 1) {
-      let layout = inlineLayoutOf(wasm, type) as InlineLayout;
-      for (let vt in layout.slots) {
-        returns.push(vt);
-      }
-      return;
-    }
-    for (let el in flattenInlineTuple(type).elementTypes) {
-      let vt = typeToValType(wasm, el);
-      if (!(vt is ValTypeVoid)) {
-        returns.push(vt);
-      }
+    // Route every inline tuple through `inlineLayoutOf` so single tuples
+    // and inline unions agree on slot types (in particular `_` holes map to
+    // `nullref` in both the signature and lowering).
+    let layout = inlineLayoutOf(wasm, type) as InlineLayout;
+    for (let vt in layout.slots) {
+      returns.push(vt);
     }
     return;
   }

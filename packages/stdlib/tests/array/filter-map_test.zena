@@ -1,0 +1,66 @@
+import {suite, test} from 'zena:test';
+import {equal, isTrue} from 'zena:assert';
+import {fixed, growable, parseI64} from 'zena:core';
+
+export let tests = suite('Array.filterMap', () => {
+  test('ImmutableArray.filterMap transforms kept values and drops skipped ones', () => {
+    let doubledPositives = [-2, 0, 3, -1, 5].filterMap((n) =>
+      if (n > 0) (true, n * 2) else (false, _),
+    );
+    isTrue(doubledPositives is GrowableArray<i32>);
+    equal(doubledPositives.length, 2);
+    equal(doubledPositives[0], 6);
+    equal(doubledPositives[1], 10);
+  });
+
+  test('FixedArray.filterMap parses lines with parseI64 in one pass', () => {
+    let input = '57\n  \n43\nnot-a-number\n76\n';
+    let ids = input.split('\n').filterMap((line) => parseI64(line.trim()));
+    isTrue(ids is GrowableArray<i64>);
+    equal(ids.length, 3);
+    equal(ids[0], 57 as i64);
+    equal(ids[1], 43 as i64);
+    equal(ids[2], 76 as i64);
+  });
+
+  test('GrowableArray.filterMap only visits live elements', () => {
+    let items = growable([1, 2, 3, 4]);
+    let _ = items.pop();
+
+    let kept = items.filterMap((n) =>
+      if (n % 2 == 1) (true, `${n}!`) else (false, _),
+    );
+    isTrue(kept is GrowableArray<String>);
+    equal(kept.length, 2);
+    equal(kept[0], '1!');
+    equal(kept[1], '3!');
+  });
+
+  test('Array<T> interface dispatch', () => {
+    let arr: Array<i32> = fixed([10, 15, 20, 25]);
+    let result = arr.filterMap((n) =>
+      if (n >= 20) (true, n / 5) else (false, _),
+    );
+    equal(result.length, 2);
+    equal(result[0], 4);
+    equal(result[1], 5);
+  });
+
+  test('empty, all-kept, and none-kept arrays', () => {
+    let empty = ([] as ImmutableArray<i32>).filterMap((n) => (true, n));
+    equal(empty.length, 0);
+
+    let allKept = [1, 2, 3].filterMap((n) => (true, n + 10));
+    equal(allKept.length, 3);
+    equal(allKept[0], 11);
+    equal(allKept[2], 13);
+
+    let allKeptRefs = ['a', 'b'].filterMap((s) => (true, s));
+    equal(allKeptRefs.length, 2);
+    equal(allKeptRefs[0], 'a');
+    equal(allKeptRefs[1], 'b');
+
+    let noneKept = [1, 2, 3].filterMap<i32>((_) => (false, _));
+    equal(noneKept.length, 0);
+  });
+});

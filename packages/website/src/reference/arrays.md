@@ -301,6 +301,7 @@ export interface Array<T> extends Iterable<T> {
   length: i32 { get; }
   operator [](index: i32): T;
   map<U>(f: (item: T, index: i32, seq: this) => U): Array<U>;
+  filterMap<U>(f: (item: T) => inline (true, U) | inline (false, _)): GrowableArray<U>;
 }
 
 export interface MutableArray<T> extends Array<T> {

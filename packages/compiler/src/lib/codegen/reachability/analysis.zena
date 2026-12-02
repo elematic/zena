@@ -3924,13 +3924,16 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
    * gets no pack, and lowering refuses it.
    */
   #adaptationPack(index: i32, from: Type, to: Type): AdaptationPack | null {
-    if (this.#sameLoweredType(from, to)) {
-      return null;
-    }
     let fromType = unwrapPlainAlias(from);
     let nonNull = getNonNullableType(fromType);
     let nullable = nonNull !== fromType;
     let source = unwrapPlainAlias(nonNull);
+    if (!(source is ClassType) && !(source is InterfaceType)) {
+      return null;
+    }
+    if (this.#sameLoweredType(from, to)) {
+      return null;
+    }
     let target = unwrapPlainAlias(to);
     let members = new Array<Type>();
     if (let UnionType {types} = target) {
@@ -5324,9 +5327,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
                   mapParamTypeToWasmParams(this.wasm, p, paramValTypes);
                 }
                 let returnValTypes = new Array<ValType>();
-                if (!isVoidOrNeverType(paramType.returnType)) {
-                  returnValTypes.push(typeToValType(this.wasm, paramType.returnType));
-                }
+                mapReturnTypeToWasmResults(this.wasm, paramType.returnType, returnValTypes);
                 expectedWasmSig = this.wasm.getSignature(paramValTypes, returnValTypes);
               }
             }
