@@ -135,4 +135,38 @@ export async function main() {
     });
     assert.deepStrictEqual(logs, ['57: 6, 43: 5, 76: 4', 'Part 1: 186276']);
   });
+
+  it('runs the Day 2 Fulminating Farmland solution against all examples', async () => {
+    const source = `
+import {readFile} from 'zena:fs';
+
+let colors = {'r' => 0, 'o' => 1, 'y' => 2, 'g' => 3, 'b' => 4, 'v' => 5};
+
+export async function main() {
+  let program = (await readFile('input.txt')).trim();
+  var pos = 0;
+  var distance = 0 as i64;
+  for (let ch in program) {
+    if (let (true, next) = colors.get(ch)) {
+      let step = (next - pos + 6) % 6;
+      distance += (if (step == 0) 6 else step) as i64;
+      pos = next;
+    }
+  }
+  console.log(\`Part 1: \${distance}\`);
+}
+`;
+    for (const [input, expected] of [
+      ['obbvb\n', 'Part 1: 16'],
+      ['roygbv', 'Part 1: 11'],
+      ['vbgyor', 'Part 1: 30'],
+      ['vvvvvv', 'Part 1: 35'],
+    ]) {
+      const logs = await runPlaygroundSnippet(source, {
+        'main.zena': source,
+        'input.txt': input,
+      });
+      assert.deepStrictEqual(logs, [expected]);
+    }
+  });
 });
