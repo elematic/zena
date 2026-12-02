@@ -23,12 +23,14 @@ import {
   ImportDeclaration, ImportSpecifier, StringLiteral, ExportFromDeclaration,
   ExportAllDeclaration, Node, SourceLocation,
 } from './ast.zena';
-import { CompileOptions, CompilerOptions } from './compiler-options.zena';
+import {
+  CompileOptions, CompilerOptions, LibraryCompileOptions
+} from './compiler-options.zena';
 import {
   ComponentEntryWrapper, componentEntryWrapperFor
 } from './component-entry.zena';
 import {
-  CompilerHost, LibraryLoader, SourceFile, moduleStatements
+  CompilerHost, LibraryLoader, SourceFile, SourceFileGraph, moduleStatements
 } from './library-loader.zena';
 import { ModuleResolver, ResolvedModule } from './module-resolver.zena';
 import {
@@ -65,6 +67,28 @@ export final class CompilationResult(
    * they are the compiler's for the whole of its life, so every result
    * it produces is checked the same way and can be carried forward.
    */
+  compilerOptions: CompilerOptions
+)
+
+/**
+ * The result of a compile of a set of libraries
+ * (`CompilerTarget.compileLibraries`): what a `CompilationResult` holds,
+ * with the libraries in place of an entry point.
+ */
+export final class LibraryCompilationResult(
+  /** All source files in topological order (dependencies before dependents). */
+  files: GrowableArray<SourceFile>,
+
+  /** The libraries the compile was asked for, in the order it was given them. */
+  libraries: GrowableArray<SourceFile>,
+
+  /** Whether a circular dependency was detected. */
+  hasCycle: boolean,
+
+  /** The request this is the result of. */
+  options: LibraryCompileOptions,
+
+  /** The options of the compiler that produced it; see `CompilationResult`. */
   compilerOptions: CompilerOptions
 )
 
@@ -154,20 +178,8 @@ export final class CompilerTarget {
     // time it gets here it names this one. Reaching a target's library
     // set directly with another target's request would compile the
     // wrong libraries and say it had compiled the right ones.
-    if (options.target != this.target) {
-      throw new Error(
-          `Cannot compile for '${options.target}' on the '${this.target}' ` +
-          `library set; call Compiler.compile, which routes by target.`);
-    }
-
-    let entries = new Array<SourceFile>();
-
-    // Load prelude modules first.
-    let prelude = getStandardPrelude(this.target);
-    for (let specifier in prelude.keys()) {
-      let resolved = this.#resolver.resolve(specifier, "");
-      entries.push(await this.#loader.load(resolved.path, null));
-    }
+    this.#checkTarget(options.target);
+    let entries = await this.#loadPrelude();
 
     // Load the entry point and all transitive dependencies.
     let entry = await this.#loader.load(options.entry, options.version ?? null);
@@ -192,6 +204,64 @@ export final class CompilerTarget {
       }
     }
 
+    let graph = await this.#finishLoading(entries);
+    return new CompilationResult(
+        graph.files, entry, graph.hasCycle, options, this.options);
+  }
+
+  /**
+   * Compile a set of libraries with no entry point, as `compile` does an
+   * entry: load and parse each with everything it imports, run scope
+   * analysis and wire imports, and compute the dependency graph. Nothing
+   * is synthesized beside them, since there is no `main` to wrap.
+   */
+  async compileLibraries(options: LibraryCompileOptions): Future<LibraryCompilationResult> {
+    this.#checkTarget(options.target);
+    if (options.libraries.length == 0) {
+      throw new Error('A compile of libraries needs at least one library.');
+    }
+    let entries = await this.#loadPrelude();
+    let libraries = new Array<SourceFile>();
+    for (let path in options.libraries) {
+      let library = await this.#loader.load(path, null);
+      libraries.push(library);
+      entries.push(library);
+    }
+    let graph = await this.#finishLoading(entries);
+    return new LibraryCompilationResult(
+        graph.files, libraries, graph.hasCycle, options, this.options);
+  }
+
+  /**
+   * The request's target is the `Compiler`'s routing key, so by the time
+   * it gets here it names this one. Reaching a target's library set
+   * directly with another target's request would compile the wrong
+   * libraries and say it had compiled the right ones.
+   */
+  #checkTarget(target: String): void {
+    if (target != this.target) {
+      throw new Error(
+          `Cannot compile for '${target}' on the '${this.target}' ` +
+          `library set; call Compiler.compile, which routes by target.`);
+    }
+  }
+
+  /** The prelude's libraries, loaded first in every compile. */
+  async #loadPrelude(): Future<GrowableArray<SourceFile>> {
+    let entries = new Array<SourceFile>();
+    let prelude = getStandardPrelude(this.target);
+    for (let specifier in prelude.keys()) {
+      let resolved = this.#resolver.resolve(specifier, "");
+      entries.push(await this.#loader.load(resolved.path, null));
+    }
+    return entries;
+  }
+
+  /**
+   * Loads the target's own runtime modules after `entries`, runs scope
+   * analysis over everything loaded, and orders it.
+   */
+  async #finishLoading(entries: GrowableArray<SourceFile>): Future<SourceFileGraph> {
     // The target's own runtime modules, after the entry so that they
     // cannot shift its symbol ids — see getTargetRuntimeModules.
     for (let specifier in getTargetRuntimeModules(this.target)) {
@@ -207,10 +277,7 @@ export final class CompilerTarget {
     performance.end(tScope);
 
     // Compute topological order, over explicit and implicit imports alike.
-    let graph = this.#loader.computeGraph(entries);
-
-    return new CompilationResult(
-        graph.files, entry, graph.hasCycle, options, this.options);
+    return this.#loader.computeGraph(entries);
   }
 
   /**

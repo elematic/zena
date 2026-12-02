@@ -156,7 +156,7 @@ construct means is decided in one place.
 
 ### What the ZIR carries
 
-The verifier's compile is `lowerForVerification` ([ir.md](./ir.md)
+The verifier's compile is `compileForVerification` ([ir.md](./ir.md)
 §4.2). It hands over each function's body as lowering made it, before
 any pass, with where the body's parts came from (`IrSources`):
 

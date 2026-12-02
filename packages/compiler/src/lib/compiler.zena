@@ -18,11 +18,15 @@
 import { Set, HashMap, HashSet, OrderedHashMap } from 'zena:collections';
 
 import {
-  CheckSettings, CompileOptions, CompilerOptions, sameCheckSettings
+  CheckSettings, CompileOptions, CompilerOptions, LibraryCompileOptions,
+  PackageCheckOptions, sameCheckSettings
 } from './compiler-options.zena';
 import {
-  CompilationResult, CompilerTarget, makeCompilerTarget
+  CompilationResult, CompilerTarget, LibraryCompilationResult,
+  makeCompilerTarget
 } from './compiler-target.zena';
+import { Program, CompilationUnit } from './program.zena';
+import { PackageConfig } from './module-resolver.zena';
 import {
   CompilerHost, SourceFile, moduleStatements
 } from './library-loader.zena';
@@ -49,9 +53,12 @@ import { growable } from 'zena:core';
 /** Re-export types used by consumers. */
 export { CompilerHost } from './library-loader.zena';
 export {
-  CompilerOptions, CompileOptions, CheckSettings
+  CompilerOptions, CompileOptions, CheckSettings, LibraryCompileOptions,
+  PackageCheckOptions
 } from './compiler-options.zena';
-export { CompilationResult, CompilerTarget } from './compiler-target.zena';
+export {
+  CompilationResult, CompilerTarget, LibraryCompilationResult
+} from './compiler-target.zena';
 export { PackageConfig, ModuleExport, ResolvedModule } from './module-resolver.zena';
 export { SourceFile, SourceFileGraph } from './library-loader.zena';
 export {
@@ -124,7 +131,10 @@ export final class ProgramCheckResult {
   /** Aggregated diagnostics from all modules. */
   diagnostics = new Array<Diagnostic>();
 
-  /** The entry module's check result (convenience accessor). */
+  /**
+   * The entry module's check result (convenience accessor). A check of
+   * libraries has no entry, and this is its first library's.
+   */
   entry: CheckResult;
 
   /** Shared checker state containing ID counters and prelude types. */
@@ -156,6 +166,53 @@ export final class ProgramCheckResult {
         this.diagnostics.push(diagnostic);
       }
     }
+  }
+}
+
+/** One target's check of a package (`Compiler.checkPackage`). */
+export final class LibraryCheck {
+  /** The target it was checked on. */
+  target: String;
+
+  /** What was compiled: the package's public libraries and everything they import. */
+  compilation: LibraryCompilationResult;
+
+  /** The check of those files. */
+  checked: ProgramCheckResult;
+
+  new(this.target, this.compilation, this.checked);
+
+  /**
+   * The directory whose every file was checked in full: the package's
+   * root for a check of a package, or null.
+   */
+  localDirectory: String | null {
+    get { return this.compilation.options.localDirectory ?? null; }
+  }
+
+  /** The package's public libraries on this target, by canonical path. */
+  libraries: GrowableArray<String> {
+    get {
+      let paths = new Array<String>();
+      for (let library in this.compilation.libraries) {
+        paths.push(library.path);
+      }
+      return paths;
+    }
+  }
+
+  /**
+   * The checked files as a program with no entry point, for the
+   * verifier's compile (`compileForVerification`).
+   */
+  program(): Program {
+    let units = new Array<CompilationUnit>();
+    for (let file in this.compilation.files) {
+      if (let (true, result) = this.checked.results.get(file.path)) {
+        units.push({ast: file.ast, model: result.model});
+      }
+    }
+    return new Program(units, null);
   }
 }
 
@@ -248,6 +305,97 @@ export final class Compiler {
     } finally {
       this.#inFlight = null;
     }
+  }
+
+  /**
+   * Compile a set of libraries with no entry point on one target, as
+   * `compile` does an entry: load, parse, scope and order them with
+   * everything they import. Type checking is
+   * `checkLibraryCompilation`'s.
+   */
+  async compileLibraries(options: LibraryCompileOptions): Future<LibraryCompilationResult> {
+    this.#begin("compileLibraries");
+    try {
+      return await this.forTarget(options.target).compileLibraries(options);
+    } finally {
+      this.#inFlight = null;
+    }
+  }
+
+  /**
+   * The libraries of the package `packageName` that other packages may
+   * import on `target`, as canonical paths in order: each of a closed
+   * package's `exports` that is not `internal` and has an entry for the
+   * target, or, for an open package, every library under its source
+   * directory except tests. Throws on a package the compiler has no
+   * configuration for.
+   */
+  async publicLibraries(packageName: String, target: String): Future<GrowableArray<String>> {
+    let compilerTarget = this.forTarget(target);
+    let config = this.#packageNamed(packageName, target);
+    let libraries = new Array<String>();
+    let {exports} = config;
+    if (exports != null) {
+      for (let {key, value} in exports) {
+        if (value.internal) { continue; }
+        let {virtual} = value;
+        if (virtual != null && !virtual.has(target) && !virtual.has("default")) {
+          continue;
+        }
+        libraries.push(compilerTarget.resolve(`${packageName}/${key}`, "").path);
+      }
+    } else {
+      await this.#collectLibraries(config.libraryRoot, libraries);
+    }
+    libraries.sort((a, b) => a.compareTo(b));
+    return libraries;
+  }
+
+  /** The configuration of the package `name` on `target`; throws when there is none. */
+  #packageNamed(name: String, target: String): PackageConfig {
+    let config = this.forTarget(target).resolver.packageNamed(name);
+    if (config == null) {
+      throw new Error(`Unknown package: '${name}'`);
+    }
+    return config;
+  }
+
+  /** Every library under `directory`, except tests, added to `out`. */
+  async #collectLibraries(directory: String, out: GrowableArray<String>): Future<void> {
+    let names = await this.#host.listDir(directory);
+    if (names == null) { return; }
+    for (let name in names) {
+      let path = `${directory}/${name}`;
+      if (name.endsWith(".zena")) {
+        if (!name.endsWith("_test.zena")) {
+          out.push(path);
+        }
+      } else if (!name.startsWith(".")) {
+        await this.#collectLibraries(path, out);
+      }
+    }
+  }
+
+  /**
+   * Checks the package `options.package` on each of `options.targets`:
+   * on each, its public libraries (`publicLibraries`) with everything
+   * they import. Every library under the package's root is checked in
+   * full, and a dependency's bodies where something reaches them, as a
+   * compile's are. One result per target, in the order given.
+   *
+   * Nothing is lowered or emitted. A library the public libraries do not
+   * import is not checked: no other package can run it.
+   */
+  async checkPackage(options: PackageCheckOptions): Future<GrowableArray<LibraryCheck>> {
+    let checks = new Array<LibraryCheck>();
+    for (let target in options.targets) {
+      let libraries = await this.publicLibraries(options.package, target);
+      let localDirectory = this.#packageNamed(options.package, target).root;
+      let compilation = await this.compileLibraries({libraries, target, localDirectory});
+      checks.push(new LibraryCheck(target, compilation,
+          checkLibraryCompilation(compilation)));
+    }
+    return checks;
   }
 
   /** Time spent reading source, across every target. */
@@ -1386,8 +1534,63 @@ export function checkCompilation(
   result: CompilationResult,
   carried: ProgramCheckResult | null = null
 ): ProgramCheckResult {
-  let settings = {
+  return checkFiles({
+    files: result.files,
+    hasCycle: result.hasCycle,
     target: result.options.target,
+    compilerOptions: result.compilerOptions,
+    roots: growable<String>([result.entry.path]),
+    localDirectory: null,
+  }, carried);
+}
+
+/**
+ * Type-check the files of a compile of libraries, as `checkCompilation`
+ * does a program's. Each library is checked in full with what it
+ * imports relatively, as an entry point is, and so is every file under
+ * the compile's `localDirectory`.
+ */
+export function checkLibraryCompilation(
+  result: LibraryCompilationResult,
+  carried: ProgramCheckResult | null = null
+): ProgramCheckResult {
+  let roots = new Array<String>();
+  for (let library in result.libraries) {
+    roots.push(library.path);
+  }
+  return checkFiles({
+    files: result.files,
+    hasCycle: result.hasCycle,
+    target: result.options.target,
+    compilerOptions: result.compilerOptions,
+    roots,
+    localDirectory: result.options.localDirectory ?? null,
+  }, carried);
+}
+
+/** What `checkFiles` checks, from either kind of compile. */
+type FilesToCheck = {
+  /** All source files in topological order. */
+  files: GrowableArray<SourceFile>,
+  hasCycle: boolean,
+  target: String,
+  compilerOptions: CompilerOptions,
+  /**
+   * The files the local project starts from, checked in full with what
+   * they import relatively: the entry, or each library of the compile.
+   * The first one's result is the check's `entry`.
+   */
+  roots: GrowableArray<String>,
+  /** A directory whose every file is local too, or null. */
+  localDirectory: String | null,
+};
+
+function checkFiles(
+  result: FilesToCheck,
+  carried: ProgramCheckResult | null
+): ProgramCheckResult {
+  let settings = {
+    target: result.target,
     emitLocations: result.compilerOptions.emitLocations ?? false,
     warnUnnecessaryCasts: result.compilerOptions.warnUnnecessaryCasts ?? false,
   };
@@ -1467,20 +1670,33 @@ export function checkCompilation(
     }
   }
 
-  // The local project: the entry point and everything it reaches by
-  // relative import. A package specifier ('zena:core',
-  // 'zena-lang:wit-parser/parser') crosses out of the project, and what lies
-  // beyond it is a dependency. A local file is checked in full — a
-  // typo in a function nobody calls yet is still the author's to fix —
-  // and a dependency has its function and class bodies checked only
-  // where reachability reaches them.
+  // The local project: the entry point (or each library of a compile of
+  // libraries) and everything it reaches by relative import, and every
+  // file under the compile's local directory. A package specifier
+  // ('zena:core', 'zena-lang:wit-parser/parser') crosses out of the
+  // project, and what lies beyond it is a dependency. A local file is
+  // checked in full — a typo in a function nobody calls yet is still the
+  // author's to fix — and a dependency has its function and class bodies
+  // checked only where reachability reaches them.
   let localPaths = new Set<String>();
   let byPath = new Map<String, SourceFile>();
+  let {localDirectory} = result;
   for (let f in result.files) {
     byPath[f.path] = f;
+    if (localDirectory != null && f.path.startsWith(`${localDirectory}/`)) {
+      localPaths.add(f.path);
+    }
   }
-  let localQueue = growable<String>([result.entry.path]);
-  localPaths.add(result.entry.path);
+  let localQueue = new Array<String>();
+  for (let root in result.roots) {
+    localQueue.push(root);
+    localPaths.add(root);
+  }
+  for (let path in localPaths) {
+    if (!localQueue.contains(path)) {
+      localQueue.push(path);
+    }
+  }
   var lq = 0;
   while (lq < localQueue.length) {
     let path = localQueue[lq];
@@ -1774,8 +1990,9 @@ export function checkCompilation(
   checkPurityObligations(checkedNow, sharedState);
   performance.add("check-purity", nowMs() - tPurity);
 
-  // The entry module's result is always the last in topo order.
-  let entryResult = allResults[result.entry.path];
+  // The entry module's result is always the last in topo order. A check
+  // of libraries reports its first library's.
+  let entryResult = allResults[result.roots[0]];
   let checked = new ProgramCheckResult(settings, allResults, allSources,
       allAsts, allSignatures, entryResult, sharedState);
   checked.scopes = allScopes;

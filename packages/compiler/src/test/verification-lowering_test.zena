@@ -1,23 +1,28 @@
 /**
- * Lowering for the verifier (`lowerForVerification`): each body lowered
+ * The verifier's compile (`compileForVerification`): each body lowered
  * from source reaches the sink before any pass, once, with the node
  * each instruction came from, the variables its values belong to, and
- * every contract clause's check.
+ * every contract clause's check; and a compile of libraries starts
+ * reachability at their API (`LibraryRoots`, `Compiler.checkPackage`).
  */
 import { suite, test } from 'zena:test';
-import { equal, isTrue } from 'zena:assert';
-import { lowerForVerification } from '../lib/codegen/verification.zena';
+import { equal, isTrue, isFalse } from 'zena:assert';
+import { compileForVerification, LibraryRoots } from '../lib/codegen/verification.zena';
 import {
   IrBody, IrClauseCheck, IrOp, IrRefFunc, LoweredBodySink,
 } from '../lib/codegen/ir/ir.zena';
-import { HashSet } from 'zena:collections';
+import { HashMap, HashSet } from 'zena:collections';
+import { growable } from 'zena:core';
 import { WasmFunction } from '../lib/codegen/wasm-module.zena';
 import {
   BinaryExpression, ContractClause, ContractKind, ContractMode,
 } from '../lib/ast.zena';
 import { Program, CompilationUnit } from '../lib/program.zena';
 import { makeStdlibCompiler, PlainHost, errorDiagnostics, stdlibRoot } from './test-utils.zena';
-import { checkCompilation } from '../lib/compiler.zena';
+import {
+  checkCompilation, checkLibraryCompilation, LibraryCheck, ModuleExport,
+  PackageConfig,
+} from '../lib/compiler.zena';
 import { openCompileSession } from '../lib/compile-file.zena';
 
 type Lowered = {func: WasmFunction, body: IrBody};
@@ -39,6 +44,46 @@ final class Collector implements LoweredBodySink {
       }
     }
     return found;
+  }
+
+  /** The names received: a method's own name, or a function's. */
+  names(): HashSet<String> {
+    let names = new HashSet<String>();
+    for (let entry in this.bodies) {
+      names.add(entry.func.methodName ?? entry.func.name ?? '<unnamed>');
+    }
+    return names;
+  }
+
+  /** The names received, for a failure message. */
+  listed(): String {
+    var listed = '';
+    for (let name in this.names()) {
+      listed = `${listed} ${name}`;
+    }
+    return listed;
+  }
+
+  /** Whether some function received has a name containing `text`. */
+  hasNameContaining(text: String): boolean {
+    for (let entry in this.bodies) {
+      if ((entry.func.name ?? '').contains(text)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Whether a constructor of the class `className` was received. */
+  constructs(className: String): boolean {
+    for (let entry in this.bodies) {
+      let {classType, methodName} = entry.func;
+      if (classType != null && classType.name == className &&
+          methodName != null && methodName.startsWith('<constructor>')) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** The one body received for `name`; fails when there is not exactly one. */
@@ -80,9 +125,109 @@ async function lowered(source: String): Future<Collector> {
     }
   }
   let collector = new Collector();
-  lowerForVerification(new Program(units, entryUnit), 'core',
+  compileForVerification(new Program(units, entryUnit), 'core',
       checkRes.sharedState.interner, collector);
   return collector;
+}
+
+/**
+ * A closed package, `acct`, held in memory: an exported class with
+ * public and private members, an exported function and a generic one,
+ * a private helper library, a library nothing imports, a `log` library
+ * with a file per target, and an `internal` library.
+ */
+function accountHost() {
+  let host = new PlainHost();
+  host.addFile('pkgs/acct/api.zena', `
+import { audit } from './helpers.zena';
+
+export class Account {
+  var #balance: i32;
+
+  new(opening: i32) : #balance = opening;
+
+  balance: i32 {
+    get {
+      return this.#balance;
+    }
+  }
+
+  deposit(amount: i32): void requires (amount > 0) {
+    this.#credit(audit(amount));
+  }
+
+  #credit(amount: i32): void {
+    this.#balance = this.#balance + amount;
+  }
+
+  #reset(): void {
+    this.#balance = 0;
+  }
+}
+
+export function solvent(account: Account): boolean {
+  return account.balance >= 0;
+}
+
+function unused(n: i32): i32 {
+  return n;
+}
+
+export function identity<T>(value: T): T {
+  return value;
+}
+`);
+  host.addFile('pkgs/acct/helpers.zena', `
+export function audit(n: i32): i32 {
+  return n;
+}
+export function neverCalled(): i32 {
+  return 1;
+}
+`);
+  host.addFile('pkgs/acct/scratch.zena', `
+export function scratch(): i32 {
+  return 2;
+}
+`);
+  host.addFile('pkgs/acct/log-core.zena', `
+export function log(code: i32): i32 {
+  return code;
+}
+`);
+  host.addFile('pkgs/acct/log-js.zena', `
+export function log(code: i32): i32 {
+  return code + 1;
+}
+`);
+  host.addFile('pkgs/acct/internal.zena', `
+export function internalOnly(): i32 {
+  return 3;
+}
+`);
+  return host;
+}
+
+/** The package map that names `acct`. */
+function accountPackages() {
+  let logFiles: HashMap<String, String> = {
+    'core' => 'log-core.zena',
+    'js' => 'log-js.zena',
+  };
+  let exports: HashMap<String, ModuleExport> = {
+    'api' => new ModuleExport(null),
+    'log' => new ModuleExport(logFiles),
+    'internal' => new ModuleExport(null, null, true),
+  };
+  let packages: HashMap<String, PackageConfig> = {
+    'acct' => new PackageConfig('pkgs/acct', exports),
+  };
+  return packages;
+}
+
+/** A compiler that knows `acct`. */
+function accountPackage() {
+  return makeStdlibCompiler(accountHost(), accountPackages());
 }
 
 function sourcesOf(body: IrBody) {
@@ -429,7 +574,7 @@ export function run(): i32 {
       throw new Error('the session did not open');
     }
     let collector = new Collector();
-    equal(await session.lowerForVerification(entry, collector), 0);
+    equal(await session.compileForVerification(entry, collector), 0);
     let described = new Array<String>();
     for (let name in ['half', 'root', 'shortest']) {
       for (let check in sourcesOf(collector.only(name)).clauses) {
@@ -482,16 +627,237 @@ export function run(): i32 {
       throw new Error('the session did not open');
     }
     let collector = new Collector();
-    equal(await session.lowerForVerification(
+    equal(await session.compileForVerification(
         'packages/compiler/test-files/verification.zena', collector), 0);
     let body = collector.only('clamp');
     equal(sourcesOf(body).nodes.length, body.instCount());
 
     // An entry that does not check is reported, and nothing is lowered.
     let failed = new Collector();
-    equal(await session.lowerForVerification(
+    equal(await session.compileForVerification(
         'packages/compiler/test-files/verification-error.zena', failed), 1);
     equal(failed.bodies.length, 0);
+  });
+
+  test("a package's compile reaches what its public API reaches", async () => {
+    let collector = new Collector();
+    let check = (await accountPackage().checkPackage(
+        {package: 'acct', targets: growable(['core'])}))[0];
+    equal(errorDiagnostics(check.checked.diagnostics).length, 0);
+    compileForVerification(check.program(), 'core',
+        check.checked.sharedState.interner, collector,
+        new LibraryRoots(check.libraries, false));
+    let names = collector.names();
+    // The exported function, the exported class's public members and
+    // constructor, and the private helper and member they call. Nothing
+    // in the package constructs an `Account`, so the class itself is
+    // what reaches its constructor.
+    for (let name in ['solvent', 'deposit', 'get#balance', 'audit', '#credit']) {
+      isTrue(names.has(name), `${name} is reached; received: ${collector.listed()}`);
+    }
+    isTrue(collector.constructs('Account'), "Account's constructor is reached");
+    // An unexported function nothing calls, an export no public code
+    // calls, a private member nothing calls, a library no public one
+    // imports, and a generic function, which waits for stand-ins.
+    for (let name in ['unused', 'neverCalled', '#reset', 'scratch', 'identity']) {
+      isFalse(names.has(name), `${name} is not reached; received: ${collector.listed()}`);
+    }
+  });
+
+  test('every function of named libraries is a root', async () => {
+    let compiler = accountPackage();
+    let compilation = await compiler.compileLibraries(
+        {libraries: growable(['pkgs/acct/api.zena']), target: 'core'});
+    let checked = checkLibraryCompilation(compilation);
+    equal(errorDiagnostics(checked.diagnostics).length, 0);
+    let check = new LibraryCheck('core', compilation, checked);
+    let collector = new Collector();
+    compileForVerification(check.program(), 'core', checked.sharedState.interner,
+        collector, new LibraryRoots(check.libraries, true));
+    let names = collector.names();
+    // What a package compile reaches, and the named library's
+    // unexported function and private member too.
+    for (let name in ['solvent', 'deposit', 'audit', 'unused', '#reset']) {
+      isTrue(names.has(name), `${name} is reached; received: ${collector.listed()}`);
+    }
+    // A library that is not named is still reached only where called.
+    isFalse(names.has('neverCalled'), `neverCalled is not reached; received: ${collector.listed()}`);
+  });
+
+  test('a compile session compiles named libraries on the component target', async () => {
+    let entry = 'packages/compiler/test-files/verification-static.zena';
+    let session = await openCompileSession(
+        {entry, outPath: '', target: 'zena-component', stdlibRoot});
+    if (session == null) {
+      throw new Error('the session did not open');
+    }
+    let collector = new Collector();
+    let check = await session.compileLibrariesForVerification(growable([entry]), collector);
+    if (check == null) {
+      throw new Error('the libraries did not check');
+    }
+    equal(check.libraries[0], entry);
+    for (let name in ['half', 'root', 'shortest']) {
+      collector.only(name);
+    }
+  });
+
+  test('every function of a named library, whatever kind of declaration holds it', async () => {
+    let host = new PlainHost();
+    host.addFile('lib/kinds.zena', `
+export abstract class Shape {
+  abstract sides(): i32;
+
+  describe(): i32 {
+    return this.sides() + 6;
+  }
+}
+
+export class Counter {
+  static zero(): i32 {
+    return 0;
+  }
+}
+
+export mixin Counting {
+  bump(n: i32): i32 {
+    return n + 1;
+  }
+}
+
+export interface Maker {
+  size(): i32;
+
+  new(n: i32): Maker {
+    return new Made(n);
+  }
+}
+
+class Made implements Maker {
+  #n: i32;
+
+  new(n: i32) : #n = n;
+
+  size(): i32 {
+    return this.#n;
+  }
+}
+`);
+    let compiler = makeStdlibCompiler(host);
+    let compilation = await compiler.compileLibraries(
+        {libraries: growable(['lib/kinds.zena']), target: 'core'});
+    let checked = checkLibraryCompilation(compilation);
+    equal(errorDiagnostics(checked.diagnostics).length, 0);
+    let check = new LibraryCheck('core', compilation, checked);
+    let collector = new Collector();
+    compileForVerification(check.program(), 'core', checked.sharedState.interner,
+        collector, new LibraryRoots(check.libraries, true));
+    let names = collector.names();
+    // An abstract class's concrete method (its abstract one has no body),
+    // a static method, and an unexported class's members.
+    for (let name in ['describe', 'zero', 'size']) {
+      isTrue(names.has(name), `${name} is reached; received: ${collector.listed()}`);
+    }
+    // Not reached yet (library-proofs.md, "Roots"): a mixin's method needs
+    // a host to be applied to, and an interface's constructor is not
+    // rooted. When either is, this fails, and the assertion should go.
+    isFalse(names.has('bump'), `bump is not reached yet; received: ${collector.listed()}`);
+    isFalse(collector.hasNameContaining('Maker'),
+        `Maker's constructor is not reached yet; received: ${collector.listed()}`);
+  });
+
+  test("a package's compile reaches what its public libraries re-export", async () => {
+    let host = new PlainHost();
+    host.addFile('pkgs/shapes/main.zena', `
+export { area } from './geometry.zena';
+export { Square } from './square.zena';
+export * from './more.zena';
+`);
+    host.addFile('pkgs/shapes/geometry.zena', `
+export function area(side: i32): i32 {
+  return side * side;
+}
+export function perimeter(side: i32): i32 {
+  return 4 * side;
+}
+`);
+    host.addFile('pkgs/shapes/square.zena', `
+export class Square {
+  edge(): i32 {
+    return 2;
+  }
+}
+`);
+    host.addFile('pkgs/shapes/more.zena', `
+export function more(): i32 {
+  return 5;
+}
+`);
+    let exports: HashMap<String, ModuleExport> = {'main' => new ModuleExport(null)};
+    let packages: HashMap<String, PackageConfig> = {
+      'shapes' => new PackageConfig('pkgs/shapes', exports),
+    };
+    let check = (await makeStdlibCompiler(host, packages).checkPackage(
+        {package: 'shapes', targets: growable(['core'])}))[0];
+    equal(errorDiagnostics(check.checked.diagnostics).length, 0);
+    equal(check.localDirectory ?? '', 'pkgs/shapes');
+    let collector = new Collector();
+    compileForVerification(check.program(), 'core',
+        check.checked.sharedState.interner, collector,
+        new LibraryRoots(check.libraries, false));
+    let names = collector.names();
+    for (let name in ['area', 'edge', 'more']) {
+      isTrue(names.has(name), `${name} is reached; received: ${collector.listed()}`);
+    }
+    isFalse(names.has('perimeter'), `perimeter is not reached; received: ${collector.listed()}`);
+  });
+
+  test("a closed package's public libraries are its exports on each target", async () => {
+    let compiler = accountPackage();
+    let core = await compiler.publicLibraries('acct', 'core');
+    let js = await compiler.publicLibraries('acct', 'js');
+    // `internal` is left out, and `log` has a file of its own per target.
+    equal(core.length, 2);
+    equal(core[0], 'pkgs/acct/api.zena');
+    equal(core[1], 'pkgs/acct/log-core.zena');
+    equal(js.length, 2);
+    equal(js[1], 'pkgs/acct/log-js.zena');
+
+    let checks = await compiler.checkPackage(
+        {package: 'acct', targets: growable(['core', 'js'])});
+    equal(checks.length, 2);
+    equal(checks[0].target, 'core');
+    equal(checks[1].target, 'js');
+    equal(checks[1].libraries[1], 'pkgs/acct/log-js.zena');
+  });
+
+  test("an open package's public libraries are every library under its source", async () => {
+    let packages: HashMap<String, PackageConfig> = {
+      'open' => new PackageConfig('packages/compiler/test-files/verification-open', null),
+    };
+    let compiler = makeStdlibCompiler(new PlainHost(), packages);
+    let libraries = await compiler.publicLibraries('open', 'core');
+    // Tests are left out.
+    equal(libraries.length, 2);
+    equal(libraries[0], 'packages/compiler/test-files/verification-open/alpha.zena');
+    equal(libraries[1], 'packages/compiler/test-files/verification-open/nested/beta.zena');
+  });
+
+  test('a package check reports the errors of the libraries it reaches', async () => {
+    let host = accountHost();
+    host.addFile('pkgs/acct/helpers.zena', `
+export function audit(n: i32): i32 {
+  return missing;
+}
+export function neverCalled(): i32 {
+  return 1;
+}
+`);
+    let check = (await makeStdlibCompiler(host, accountPackages()).checkPackage(
+        {package: 'acct', targets: growable(['core'])}))[0];
+    let errors = errorDiagnostics(check.checked.diagnostics);
+    equal(errors.length, 1);
+    isTrue(errors[0].message.contains('missing'), errors[0].message);
   });
 
   test('reaches a function only a static clause calls', async () => {

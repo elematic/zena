@@ -1,7 +1,8 @@
 /**
- * Lowering for the verifier: the program's functions as ZIR, straight
- * from lowering, with where each instruction and value came from in the
- * source (`IrSources`). Nothing is emitted.
+ * The verifier's compile: the program's functions as ZIR, straight from
+ * lowering, with where each instruction and value came from in the
+ * source (`IrSources`). It is a build's pipeline stopped after lowering,
+ * not a lowering of its own. Nothing is emitted.
  */
 import { ByteBuffer } from 'zena:core';
 import { Program } from '../program.zena';
@@ -9,10 +10,17 @@ import { TypeInterner } from '../types.zena';
 import { BinaryEmitter } from './binary-emitter.zena';
 import { ModuleGenerator } from './module-generator.zena';
 import { LoweredBodySink } from './ir/ir.zena';
+import { LibraryRoots } from './reachability/analysis.zena';
+
+export { LibraryRoots } from './reachability/analysis.zena';
 
 /**
  * Runs reachability over `program` for `target` and lowers what it
  * reaches, handing `sink` each body lowered from a function's source.
+ * Reachability starts at `roots` when they are given, a compile of
+ * libraries (docs/design/library-proofs.md, "Roots"), and otherwise at
+ * the program's `main` and its entry's exports, as a build's does.
+ *
  * Every body is lowered directly: templates and argument explosion are
  * off, and a `gen` or `async` function's body arrives before the split
  * rewrites it. Bodies the compiler synthesizes with no source (a case
@@ -24,12 +32,14 @@ import { LoweredBodySink } from './ir/ir.zena';
  * in the block every return goes to, an `invariant` at its loop's
  * header.
  */
-export function lowerForVerification(program: Program, target: String,
-    interner: TypeInterner | null, sink: LoweredBodySink): void {
+export function compileForVerification(program: Program, target: String,
+    interner: TypeInterner | null, sink: LoweredBodySink,
+    roots: LibraryRoots | null = null): void {
   // Nothing is emitted, so the emitter's buffer stays empty.
   let emitter = new BinaryEmitter(new ByteBuffer(), false);
   let generator = new ModuleGenerator(program, emitter, target);
   generator.interner = interner;
   generator.loweredBodySink = sink;
+  generator.libraryRoots = roots;
   generator.compile();
 }
