@@ -3,6 +3,17 @@ export {
   extractCoreModules,
   parseZenaFxComponent,
 } from './component-parser.js';
+export {CmAsyncRuntime, WasiExit} from './cm-async.js';
+export {
+  FsError,
+  DescriptorType,
+  WasiFsError,
+  MemoryFileSystem,
+  WasiFilesystemHost,
+  normalizeAbsPath,
+  resolveSandboxedPath,
+} from './wasi-fs.js';
+export {WasiCliRunner, runWasiCli} from './wasi-cli-runner.js';
 export {
   RenderEngineModule,
   RenderEngine,
