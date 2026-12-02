@@ -201,6 +201,32 @@ console.log(`Remaining: ${acct.withdraw(35)}`);
   </div>
 </div>
 
+<div class="home-section home-news">
+  <div class="container prose">
+
+## News
+
+<div class="news-cards">
+  <a class="news-card" href="/advent-of-code/2026/">
+    <article class="news-card-box">
+      <div class="news-card-header">
+        <div class="news-card-icon" aria-hidden="true">🎄</div>
+        <div class="news-card-heading">
+          <span class="news-card-date">December 2026</span>
+          <h3 class="news-card-title">Advent of Code 2026</h3>
+        </div>
+      </div>
+      <p class="news-card-desc">Solve this year's Advent of Code puzzles in Zena right in the browser, with starter files, sample inputs, and our solutions when you want a peek.</p>
+      <div class="news-card-link">
+        <span class="news-card-link-value">Open the Advent of Code playground <span class="icon-arrow-right news-card-link-icon"></span></span>
+      </div>
+    </article>
+  </a>
+</div>
+
+  </div>
+</div>
+
 <!-- `grid-3` on each item gives three across; `grid-2` and `grid-4` also exist. -->
 <div class="features">
   <div class="container">
@@ -326,32 +352,6 @@ irm https://zena-lang.dev/install.ps1 | iex
 
 [More ways to install](/guide/install/), including the VS Code extension, or
 [get started](/guide/getting-started/).
-
-  </div>
-</div>
-
-<div class="home-section home-news">
-  <div class="container prose">
-
-## News
-
-<div class="news-cards">
-  <a class="news-card" href="/advent-of-code/2026/">
-    <article class="news-card-box">
-      <div class="news-card-header">
-        <div class="news-card-icon" aria-hidden="true">🎄</div>
-        <div class="news-card-heading">
-          <span class="news-card-date">December 2026</span>
-          <h3 class="news-card-title">Advent of Code 2026</h3>
-        </div>
-      </div>
-      <p class="news-card-desc">Solve this year's Advent of Code puzzles in Zena right in the browser. Each day comes with a starter file, pre-loaded example input you can read with <code>readFile('input.txt')</code>, and a toggleable example solution.</p>
-      <div class="news-card-link">
-        <span class="news-card-link-value">Open the Advent of Code playground <span class="icon-arrow-right news-card-link-icon"></span></span>
-      </div>
-    </article>
-  </a>
-</div>
 
   </div>
 </div>
