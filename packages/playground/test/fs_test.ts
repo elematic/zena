@@ -136,27 +136,55 @@ export async function main() {
     assert.deepStrictEqual(logs, ['57: 6, 43: 5, 76: 4', 'Part 1: 186276']);
   });
 
-  it('runs the Day 2 Fulminating Farmland solution against all examples', async () => {
+  it('runs the Day 2 Fulminating Farmland Part 1 and Part 2 solutions against all examples', async () => {
     const source = `
 import {readFile} from 'zena:fs';
 
 let colors = {'r' => 0, 'o' => 1, 'y' => 2, 'g' => 3, 'b' => 4, 'v' => 5};
 
-export async function main() {
-  let program = (await readFile('input.txt')).trim();
+function part1(steps: GrowableArray<i32>): i32 {
   var pos = 0;
-  var distance = 0 as i64;
-  for (let ch in program) {
-    if (let (true, next) = colors.get(ch)) {
-      let step = (next - pos + 6) % 6;
-      distance += (if (step == 0) 6 else step) as i64;
-      pos = next;
-    }
+  var distance = 0;
+  for (let next in steps) {
+    let step = (next - pos + 6) % 6;
+    distance += if (step == 0) 6 else step;
+    pos = next;
   }
-  console.log(\`Part 1: \${distance}\`);
+  return distance;
+}
+
+function part2(steps: GrowableArray<i32>): i32 {
+  let counts = new FixedArray<i32>(6, 0);
+  for (let color in steps) {
+    counts[color] += 1;
+  }
+  var pos = 0;
+  var distance = 0;
+  while (true) {
+    var moved = false;
+    for (var d = 6; d >= 1; d -= 1) {
+      let next = (pos + d) % 6;
+      if (counts[next] > 0) {
+        distance += d + (counts[next] - 1) * 6;
+        counts[next] = 0;
+        pos = next;
+        moved = true;
+        break;
+      }
+    }
+    if (!moved) { break; }
+  }
+  return distance;
+}
+
+export async function main() {
+  let input = await readFile('input.txt');
+  let steps = input.toArray().filterMap((ch) => colors.get(ch));
+  console.log(\`Part 1: \${part1(steps)}\`);
+  console.log(\`Part 2: \${part2(steps)}\`);
 }
 `;
-    for (const [input, expected] of [
+    for (const [input, expectedPart1] of [
       ['obbvb\n', 'Part 1: 16'],
       ['roygbv', 'Part 1: 11'],
       ['vbgyor', 'Part 1: 30'],
@@ -166,7 +194,20 @@ export async function main() {
         'main.zena': source,
         'input.txt': input,
       });
-      assert.deepStrictEqual(logs, [expected]);
+      assert.strictEqual(logs[0], expectedPart1);
+    }
+
+    for (const [input, expectedPart2] of [
+      ['rybryb\n', 'Part 2: 32'],
+      ['vrvbvg', 'Part 2: 33'],
+      ['groovyyoyo', 'Part 2: 55'],
+      ['roygbvroygbvroygbv', 'Part 2: 103'],
+    ]) {
+      const logs = await runPlaygroundSnippet(source, {
+        'main.zena': source,
+        'input.txt': input,
+      });
+      assert.strictEqual(logs[1], expectedPart2);
     }
   });
 });
