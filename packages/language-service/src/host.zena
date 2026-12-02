@@ -4,7 +4,8 @@
  */
 
 import { CompilerHost, buildStdlibConfig } from 'compiler/compiler';
-import { ModuleExport, stdlibIdToRelativeFile } from 'compiler/module-resolver';
+import { ModuleExport, PackageConfig, stdlibIdToRelativeFile } from 'compiler/module-resolver';
+import { withBuiltinPackages } from 'compiler/package-manifest';
 import { isWitModulePath, synthesizeWitModule } from 'compiler/wit-module-synth';
 import { readWitSource } from 'compiler/wit-source';
 
@@ -51,14 +52,25 @@ export class DocumentHost implements CompilerHost {
   #stdlibExports: HashMap<String, ModuleExport> | null;
   #readFile: FileReader;
   #listDir: DirReader | null;
-  var #wasiWitLoaded = false;
-  var #wasiWit = '';
+  #packages: Map<String, PackageConfig>;
+  var #packagesWitLoaded = false;
+  var #packagesWit = '';
 
-  new(stdlibRoot: String, readFile: FileReader, listDir: DirReader | null = null)
+  new(
+    stdlibRoot: String,
+    readFile: FileReader,
+    listDir: DirReader | null = null,
+    packages: Map<String, PackageConfig> | null = null,
+  )
     : #stdlibRoot = trimTrailingSlash(stdlibRoot),
       #stdlibExports = buildStdlibConfig(trimTrailingSlash(stdlibRoot)).exports,
       #readFile = readFile,
-      #listDir = listDir;
+      #listDir = listDir,
+      #packages = packages ?? new Map<String, PackageConfig>();
+
+  stdlibRoot: String {
+    get { return this.#stdlibRoot; }
+  }
 
   /**
    * Maps a path inside `#stdlibRoot` to its canonical `zena:` module id
@@ -124,23 +136,53 @@ export class DocumentHost implements CompilerHost {
     }
   }
 
-  async #ensureWasiWit(): Future<String> {
-    if (this.#wasiWitLoaded) {
-      return this.#wasiWit;
+  async ensurePackagesWit(): Future<String> {
+    if (this.#packagesWitLoaded) {
+      return this.#packagesWit;
     }
-    this.#wasiWitLoaded = true;
-    try {
-      this.#wasiWit = await readWitSource(this, `${this.#stdlibRoot}/wit`);
-    } catch (e) {
-      this.#wasiWit = '';
+    this.#packagesWitLoaded = true;
+    let allPackages = withBuiltinPackages(this.#stdlibRoot, this.#packages);
+    allPackages['zena'] = buildStdlibConfig(this.#stdlibRoot);
+    let witPackages = new Array<String>();
+    for (let packageName in allPackages.keys()) {
+      if (allPackages[packageName].witRoot != null) {
+        witPackages.push(packageName);
+      }
     }
-    return this.#wasiWit;
+    let byteLess = (x: String, y: String) => {
+      let n = if (x.length < y.length) { x.length } else { y.length };
+      for (var i = 0; i < n; i += 1) {
+        let d = x.getByteAt(i) - y.getByteAt(i);
+        if (d != 0) { return d < 0; }
+      }
+      return x.length < y.length;
+    };
+    for (var a = 0; a < witPackages.length; a += 1) {
+      for (var b = a + 1; b < witPackages.length; b += 1) {
+        if (byteLess(witPackages[b], witPackages[a])) {
+          let t = witPackages[a];
+          witPackages[a] = witPackages[b];
+          witPackages[b] = t;
+        }
+      }
+    }
+    var combined = '';
+    for (let packageName in witPackages) {
+      let root = allPackages[packageName].witRoot as String;
+      try {
+        combined = `${combined}${await readWitSource(this, root)}\n`;
+      } catch (e) {
+        // Ignore missing optional WIT roots (for example in JS-only stdlib bundles).
+      }
+    }
+    this.#packagesWit = combined;
+    return combined;
   }
 
   async readFile(path: String): Future<String> {
     if (isWitModulePath(path)) {
-      let wasiWit = await this.#ensureWasiWit();
-      return await synthesizeWitModule(this, path, wasiWit);
+      let packagesWit = await this.ensurePackagesWit();
+      return await synthesizeWitModule(this, path, packagesWit);
     }
     if (let (true, source) = this.#openDocuments.get(path)) {
       return source;

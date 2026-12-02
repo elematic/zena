@@ -26,6 +26,14 @@ export interface InitRequest {
   wasmUrl?: string;
   /** Pre-fetched Wasm, for hosts that would rather do the fetching. */
   wasmBytes?: ArrayBuffer;
+  /** Compilation target (`'zena-js'`, `'component'`, `'zena-component'`). */
+  target?: string;
+  /** Optional virtual workspace root containing `zena-package.json`. */
+  workspaceRoot?: string;
+  /** Optional URL to a JSON map of additional virtual files (for example `zenafx-ui.json`). */
+  extraFilesUrl?: string;
+  /** Optional inline map of additional virtual files. */
+  extraFiles?: Record<string, string>;
 }
 
 /** Checks a document, and runs it too if `run` is set and it has no errors. */
@@ -62,6 +70,12 @@ export interface CompileRequest {
   path: string;
   source: string;
   files?: Record<string, string>;
+  /** Optional explicit compilation target (`'component'`, `'zena-component'`, etc.). */
+  target?: string;
+  /** Optional WIT document source for component builds against a declared world. */
+  witSource?: string;
+  /** Optional world name inside `witSource`. */
+  worldName?: string;
 }
 
 /** Formats a `.zena` document. */

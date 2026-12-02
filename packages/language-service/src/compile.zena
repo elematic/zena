@@ -5,22 +5,46 @@
  */
 
 import { BinaryGenerator } from 'compiler/codegen/binary-generator';
+import { compileComponentRuntimeModule } from 'compiler/codegen/component-runtime';
+import { makeImportEncoder } from 'compiler/codegen/wit-imports';
+import { targetEmitsComponent } from 'compiler/targets';
 import { LanguageService } from './service.zena';
 
-/** A document compiled to a module, or null when it does not compile. */
+/** A document compiled to a module or component, or null when it does not compile. */
 export async function compileToWasm(
   service: LanguageService,
   path: String,
   source: String,
-  target: String | null = null
+  target: String | null = null,
+  witSource: String = '',
+  worldName: String = '',
 ): Future<ByteArray | null> {
   try {
     let effectiveTarget = target ?? service.targetName;
-    let program = await service.checkProgramForTarget(path, source, effectiveTarget);
-    if (program == null) {
+    let checked = await service.checkProgramForComponent(
+      path,
+      source,
+      effectiveTarget,
+      witSource,
+      worldName,
+    );
+    if (checked == null) {
       return null;
     }
-    return new BinaryGenerator(effectiveTarget, false, true).generate(program).toByteArray();
+    let generator = new BinaryGenerator(effectiveTarget, false, true);
+    generator.interner = checked.interner;
+    if (targetEmitsComponent(effectiveTarget)) {
+      generator.runtimeMemoryModule = await compileComponentRuntimeModule(
+        service.compiler,
+        service.stdlibRoot,
+      );
+      generator.importEncoder = if (witSource != '') {
+        makeImportEncoder(witSource, worldName, checked.packagesWit)
+      } else {
+        makeImportEncoder(null, '', checked.packagesWit)
+      };
+    }
+    return generator.generate(checked.program).toByteArray();
   } catch (e) {
     console.error(`compileToWasm failed: ${e.message}\n${e.getStackTrace() ?? ''}`);
     return null;

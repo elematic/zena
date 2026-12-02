@@ -21,6 +21,9 @@ import {
   Compiler, CompilerTarget, createCompiler, checkCompilation, ProgramCheckResult, findNodeAtOffset, resolveMemberDefinition, CompilationResult,
   CheckResult,
 } from 'compiler/compiler';
+import { CompileOptions } from 'compiler/compiler-options';
+import { TypeInterner } from 'compiler/types';
+import { synthesizeExportWrapper } from 'compiler/wit-module-synth';
 import {
   Module, ImportDeclaration, ExportAllDeclaration, ExportFromDeclaration,
 } from 'compiler/ast';
@@ -51,6 +54,13 @@ export { DirReader, FileReader } from './host.zena';
 export { HoverResult } from './hover.zena';
 export { CompletionItem, CompletionItemKind } from './completion.zena';
 export { DocumentSymbol, SymbolKind } from './symbols.zena';
+
+/** A checked program together with the type interner and WIT source needed for codegen. */
+export type CheckedProgramResult = {
+  program: Program,
+  interner: TypeInterner,
+  packagesWit: String,
+};
 
 /**
  * The 0-based byte offset of a 1-based line and column in `source`, the
@@ -243,6 +253,14 @@ export class LanguageService {
 
   targetName: String {
     get { return this.#targetName; }
+  }
+
+  compiler: Compiler {
+    get { return this.#compiler; }
+  }
+
+  stdlibRoot: String {
+    get { return this.#host.stdlibRoot; }
   }
 
   /** The compiler's library set for this service's target. */
@@ -537,11 +555,41 @@ export class LanguageService {
    * Like `checkProgram`, but against an explicit `target`.
    */
   async checkProgramForTarget(path: String, source: String, target: String): Future<Program | null> {
+    let checked = await this.checkProgramForComponent(path, source, target);
+    return checked?.program;
+  }
+
+  /**
+   * Checks a document for compilation, returning the program, type interner,
+   * and combined package WIT source. When `witSource` is non-empty,
+   * synthesizes the declared world's export wrapper around `path`.
+   */
+  async checkProgramForComponent(
+    path: String,
+    source: String,
+    target: String,
+    witSource: String = '',
+    worldName: String = '',
+  ): Future<CheckedProgramResult | null> {
     let turn = await this.#takeTurn();
     try {
       this.#host.setDocument(path, source);
       await this.#compiler.invalidate(path);
-      let compiled = await this.#compiler.compile({entry: path, target});
+      let packagesWit = await this.#host.ensurePackagesWit();
+      let declaredWit = witSource;
+      let declaredWorld = worldName;
+      let compileOptions: CompileOptions = if (declaredWit == '') {
+        {entry: path, target}
+      } else {
+        {
+          entry: path,
+          target,
+          componentWrapperSynth:
+              (entryPath: String, ast: Module) =>
+                  synthesizeExportWrapper(declaredWit, declaredWorld, entryPath, ast, packagesWit),
+        }
+      };
+      let compiled = await this.#compiler.compile(compileOptions);
 
       // A recovered AST holds stand-ins where the user has not finished
       // typing, so it must not reach codegen. Check here rather than
@@ -580,7 +628,11 @@ export class LanguageService {
       if (entryUnit == null && units.length > 0) {
         entryUnit = units[units.length - 1];
       }
-      return new Program(units, entryUnit);
+      return {
+        program: new Program(units, entryUnit),
+        interner: checked.sharedState.interner,
+        packagesWit,
+      };
     } finally {
       this.#endTurn(turn);
     }
@@ -794,8 +846,8 @@ export function createLanguageService(
   packageMap: Map<String, PackageConfig> | null = null,
   listDir: DirReader | null = null,
 ): LanguageService {
-  let host = new DocumentHost(stdlibRoot, readFile, listDir);
   let packages = packageMap ?? new Map<String, PackageConfig>();
+  let host = new DocumentHost(stdlibRoot, readFile, listDir, packages);
   // Source in an editor is source mid-edit: recover from what can be
   // recovered from, so an unfinished import still yields an AST to
   // answer completions and symbols against. The errors are still

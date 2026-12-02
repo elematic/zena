@@ -65,7 +65,8 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
       border: 1px solid var(--rad-neutral-stroke-faint);
     }
 
-    :host([preview]) {
+    :host([preview]),
+    :host([zenafx]) {
       --zena-output-width: 45%;
     }
 
@@ -245,7 +246,9 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
     }
 
     :host([vertical][preview]),
-    :host([layout='vertical'][preview]) {
+    :host([layout='vertical'][preview]),
+    :host([vertical][zenafx]),
+    :host([layout='vertical'][zenafx]) {
       --zena-output-height: 45%;
     }
 
@@ -364,9 +367,17 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
   @property({type: Boolean, reflect: true})
   preview = false;
 
+  /** Whether to compile and render a ZenaFX UI component on a canvas preview. */
+  @property({type: Boolean, reflect: true})
+  zenafx = false;
+
   /** Base URL for the preview sandbox origin and service worker files. */
   @property({type: String, attribute: 'sandbox-base-url'})
   sandboxBaseUrl = '/sandbox/';
+
+  /** Base URL for ZenaFX runtime assets (`runtime.js`, engine Wasm, fonts). */
+  @property({type: String, attribute: 'zenafx-base-url'})
+  zenafxBaseUrl = '/demos/zenafx/';
 
   @query('zena-project')
   private internalProjectEl?: ZenaProject;
@@ -419,6 +430,12 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
       if (changedProperties.has('preview')) {
         target.preview = this.preview;
       }
+      if (changedProperties.has('zenafx')) {
+        target.zenafx = this.zenafx;
+      }
+      if (changedProperties.has('zenafxBaseUrl')) {
+        target.zenafxBaseUrl = this.zenafxBaseUrl;
+      }
       if (changedProperties.has('files') && this.files) {
         target.files = this.files;
       } else if (changedProperties.has('value') && this.value !== undefined) {
@@ -431,8 +448,10 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
         target.allowUnusedVariables = this.allowUnusedVariables;
       }
       if (
-        this.preview &&
-        (changedProperties.has('files') || changedProperties.has('preview'))
+        (this.preview || this.zenafx) &&
+        (changedProperties.has('files') ||
+          changedProperties.has('preview') ||
+          changedProperties.has('zenafx'))
       ) {
         target.run();
       }
@@ -739,7 +758,9 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
         <zena-output
           .project=${project}
           ?preview=${this.preview}
+          ?zenafx=${this.zenafx}
           .sandboxBaseUrl=${this.sandboxBaseUrl}
+          .zenafxBaseUrl=${this.zenafxBaseUrl}
         >
           <slot name="output-actions" slot="actions"></slot>
         </zena-output>
@@ -758,6 +779,8 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
                 .wasmUrl=${this.wasmUrl}
                 ?allow-unused-variables=${this.allowUnusedVariables}
                 ?preview=${this.preview}
+                ?zenafx=${this.zenafx}
+                .zenafxBaseUrl=${this.zenafxBaseUrl}
               >
                 <slot></slot>
               </zena-project>

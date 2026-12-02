@@ -10,6 +10,7 @@
 import {createStringReader, instantiate, run} from '@zena-lang/runtime';
 import {
   createCompiler,
+  createVirtualDirReader,
   createVirtualFileReader,
   type ZenaCompiler,
 } from '@zena-lang/compiler';
@@ -68,9 +69,31 @@ async function init(request: InitRequest): Promise<void> {
   }
 
   try {
+    let virtualFiles: Record<string, string> = STDLIB_FILES;
+    if (request.extraFilesUrl || request.extraFiles) {
+      virtualFiles = {...STDLIB_FILES};
+      if (request.extraFilesUrl) {
+        const res = await fetch(request.extraFilesUrl);
+        if (!res.ok) {
+          throw new Error(
+            `Failed to fetch ${request.extraFilesUrl}: ${res.status} ${res.statusText}`,
+          );
+        }
+        const loaded = (await res.json()) as Record<string, string>;
+        Object.assign(virtualFiles, loaded);
+      }
+      if (request.extraFiles) {
+        Object.assign(virtualFiles, request.extraFiles);
+      }
+    }
+
     service = await createCompiler({
       wasm: request.wasmBytes ?? request.wasmUrl!,
-      readFile: createVirtualFileReader(STDLIB_FILES),
+      readFile: createVirtualFileReader(virtualFiles),
+      listDir: createVirtualDirReader(virtualFiles),
+      stdlibUrl: null,
+      target: request.target,
+      workspaceRoot: request.workspaceRoot,
       console: {
         log: (message) => sendLog('log', message),
         warn: (message) => sendLog('warn', message),
@@ -201,9 +224,21 @@ function compile(request: CompileRequest): void {
       (d) => !d.file?.startsWith('zena:') || d.severity === 'error',
     );
     const hasErrors = all.some((d) => d.severity === 'error');
+    const isComponent =
+      request.target === 'component' || request.target === 'zena-component';
     const wasm = hasErrors
       ? null
-      : await service.compileToWasm(request.path, request.source);
+      : isComponent
+        ? await service.compileToComponent(request.path, request.source, {
+            target: request.target,
+            witSource: request.witSource,
+            worldName: request.worldName,
+          })
+        : await service.compileToWasm(
+            request.path,
+            request.source,
+            request.target,
+          );
     post({
       type: 'compile',
       id: request.id,
