@@ -216,7 +216,7 @@ console.log(`Remaining: ${acct.withdraw(35)}`);
           <h3 class="news-card-title"><a class="news-card-title-link" href="/blog/2026/12/zena-0-0-2-preview-2/">Zena 0.0.2-preview.2</a></h3>
         </div>
       </div>
-      <p class="news-card-desc">Our second preview release adds static verification with zena verify, faster compiles, new standard library APIs, and a full move to Zebra.</p>
+      <p class="news-card-desc">Our second preview release brings faster compiles, a full move to Zebra, new standard library APIs, and an early preview of zena verify.</p>
       <div class="news-card-links">
         <a class="news-card-link-value" href="/blog/2026/12/zena-0-0-2-preview-2/">Read the post <span class="icon-arrow-right news-card-link-icon"></span></a>
         <a class="news-card-link-value" href="/guide/install/">Install Zena <span class="icon-arrow-right news-card-link-icon"></span></a>
