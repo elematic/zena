@@ -1,24 +1,23 @@
 ---
-title: 'Zena 0.0.2-preview.2: Static Verification, Faster Compiles, and Zebra'
-description: 'Our second CLI and package preview release adds zena verify with built-in SAT and SMT solvers, faster compiles, new standard library APIs, a full move to Zebra, and an in-browser CLI shell.'
+title: 'Zena 0.0.2-preview.2: Faster Compiles, Zebra, and Stdlib Additions'
+description: 'Our second CLI and package preview release brings faster compiles and lower memory usage, a full move to Zebra, new standard library APIs, an in-browser CLI shell, and an early preview of zena verify.'
 date: 2026-12-02T18:30:00Z
 author: justinfagnani
 tags:
   - announcements
 hero:
   image: '/images/blog/zena-0-0-2-preview-2.svg'
-  alt: 'Terminal preview showing zena verify and zena test for Zena 0.0.2-preview.2'
+  alt: 'Terminal preview for Zena 0.0.2-preview.2 showing Zebra builds and an early zena verify preview'
 ---
 
 Today we're publishing **Zena 0.0.2-preview.2**, our second prebuilt release of
 the `zena` CLI and its companion packages, two weeks after our
 [first preview release](/blog/2026/11/cli-and-package-manager/).
 
-This release introduces a first static contract verifier (`zena verify`) backed
-by SAT and SMT solvers written in Zena, cuts compile and test times roughly in
-half with GC heap reservation and compiler speedups, expands the standard
-library, and finishes moving the entire Zena repository onto Zebra for builds
-and scripts.
+This release cuts compile and test times roughly in half with GC heap
+reservation and compiler speedups, expands the standard library, finishes moving
+the entire Zena repository onto Zebra for builds and scripts, and includes an
+early preview of static contract verification (`zena verify`).
 
 ## Installing or updating
 
@@ -70,52 +69,6 @@ zena run hello.zena
 ZenaFX itself is still experimental and is held out of this release, so treat
 `/demos/shell/` as an early look at both the CLI and our work on browser-hosted
 Wasm components.
-
-## Static verification with `zena verify`
-
-Zena has runtime contract clauses (`requires`, `ensures`, and loop
-`invariant`s). In `0.0.2-preview.2`, `zena verify <paths...>` checks those
-clauses statically and reports concrete counterexample arguments when a clause
-can fail.
-
-Take the classic integer-overflow midpoint bug:
-
-```zena
-export function midpoint(lo: i32, hi: i32): i32
-  requires (0 <= lo && lo <= hi)
-  ensures (lo <= result && result <= hi)
-{
-  return lo + ((hi - lo) >> 1);
-}
-
-export function naiveMidpoint(lo: i32, hi: i32): i32
-  requires (0 <= lo && lo <= hi)
-  ensures (lo <= result && result <= hi)
-{
-  return (lo + hi) >> 1;
-}
-```
-
-`zena verify` proves `midpoint`'s postcondition for every 32-bit integer input
-and reports an overflowing pair `(lo, hi)` that breaks `naiveMidpoint`.
-
-This first version proves `ensures` clauses, loop `invariant`s by induction, and
-`static` contract clauses over `i32` and `i64` arithmetic, bit operations, and
-branches. Once a clause is proved, the verifier relies on it for subsequent
-checks. An unproved `static` clause fails verification, while an unproved
-runtime clause is left to its runtime check (`--verbose` prints proved and
-unproved clauses too).
-
-The verifier is built on three new packages written in Zena:
-
-- **`zena-lang:sat`**: A conflict-driven clause-learning SAT solver in the shape
-  of MiniSat 2.2, with assumptions, conflict budgets, DIMACS I/O, and checked
-  DRAT proofs.
-- **`zena-lang:smt`**: A solver for boolean and bit-vector formulas (up to 64
-  bits) with algebraic and polynomial rewriting, SMT-LIB 2 output, and checked
-  answers.
-- **`zena-lang:verifier`**: Translates a function's lowered ZIR into formulas
-  and queries `zena-lang:smt`.
 
 ## Faster compiles and lower memory usage
 
@@ -193,6 +146,68 @@ files and toggleable solutions. Solving the daily puzzles has already paid off
 in this release—`Array.filterMap`, `Array.sorted`, `Map.update`,
 `Iterable.toArray()`, and several inference and formatter fixes all came
 directly from writing Days 1 and 2.
+
+## Early preview: static verification (`zena verify`)
+
+Zena's **runtime and `debug` contracts** (`requires`, `ensures`, and loop
+`invariant`s) are usable today: unmarked clauses are checked at runtime, and
+`debug` clauses run in tests and debug builds.
+
+This release also includes the first version of **`zena verify`**, our static
+contract verifier. **It is still very early and not ready for real-world use**,
+since it currently models integer (`i32`/`i64`) arithmetic, bit operations,
+branches, and loop invariants, while treating function calls, mutable fields,
+and arrays as unknown values. Even so, you can try it out today on small
+self-contained functions.
+
+For example, take the classic integer-overflow midpoint bug:
+
+```zena
+export function midpoint(lo: i32, hi: i32): i32
+  requires (0 <= lo && lo <= hi)
+  ensures (lo <= result && result <= hi)
+{
+  return lo + ((hi - lo) >> 1);
+}
+
+export function naiveMidpoint(lo: i32, hi: i32): i32
+  requires (0 <= lo && lo <= hi)
+  ensures (lo <= result && result <= hi)
+{
+  return (lo + hi) >> 1;
+}
+```
+
+Running `zena verify --verbose` proves `midpoint`'s postcondition for every
+32-bit integer input and catches the overflow in `naiveMidpoint`:
+
+```text
+midpoint.zena:3:3: midpoint: 'ensures (lo <= result && result <= hi)' is proved.
+midpoint.zena:11:3: naiveMidpoint: 'ensures (lo <= result && result <= hi)' is not proved. It fails for lo = 2, hi = 2147483646, where result = -1073741824.
+```
+
+An unproved `static` clause fails verification, while an unproved runtime clause
+falls back to its runtime check (and a clause shown to fail on concrete inputs
+always fails verification).
+
+Under the hood, the verifier is built on three new packages written in Zena:
+
+- **`zena-lang:sat`**: A conflict-driven clause-learning SAT solver in the shape
+  of MiniSat 2.2, with assumptions, conflict budgets, DIMACS I/O, and checked
+  DRAT proofs.
+- **`zena-lang:smt`**: A solver for boolean and bit-vector formulas (up to 64
+  bits) with algebraic and polynomial rewriting, SMT-LIB 2 output, and checked
+  answers.
+- **`zena-lang:verifier`**: Translates a function's lowered ZIR into formulas
+  and queries `zena-lang:smt`.
+
+This is the first piece of a larger formal verification roadmap. Ahead on that
+plan are **refinement types** (`type Positive = i32 where (self > 0)`) so
+invariants travel with types across calls and collections, call-site contract
+checking, interval analysis, models for mutable fields and arrays, library-level
+proofs, and eventually **lemmas**, termination (`decreases`), and bounded
+quantifiers. We hope to have formal verification much more ready to try very
+early next year.
 
 ## Get started
 
