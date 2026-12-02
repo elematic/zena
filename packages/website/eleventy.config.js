@@ -119,6 +119,13 @@ export default async function (eleventyConfig) {
   const highlighter = await createZenaHighlighter();
   const svgSocialImages = new Set();
 
+  eleventyConfig.setServerOptions({
+    headers: {
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'credentialless',
+    },
+  });
+
   /* Markdown ------------------------------------------------------------- */
 
   eleventyConfig.amendLibrary('md', (md) => configureMarkdown(md, highlighter));
