@@ -1003,6 +1003,19 @@ export function inferTypeArg(paramType: Type, argType: Type, inferred: HashMap<T
         case _: {}
       }
     }
+    case InlineTupleT as pt: {
+      // inline (true, T) against inline (true, i32) or (true, i32) → infer T = i32.
+      let argElems = match (argType) {
+        case InlineTupleT {elementTypes}: elementTypes
+        case TupleT {elementTypes}: elementTypes
+        case _: null
+      };
+      if (argElems != null && pt.elementTypes.length == argElems.length) {
+        for (var i = 0; i < pt.elementTypes.length; i += 1) {
+          inferTypeArg(pt.elementTypes[i], argElems[i], inferred);
+        }
+      }
+    }
     case TupleT as pt: {
       // An inline argument converts to its boxed form, element by element.
       if (let InlineTupleT {elementTypes} = argType) {

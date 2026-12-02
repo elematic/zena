@@ -6095,6 +6095,14 @@ scores.sort((a, b) => b - a);                       // 95, 88, 70
 let names = ["Lin", "Ada", "Kay"].sorted((a, b) => a.compareTo(b)); // Ada, Kay, Lin
 ```
 
+`filterMap(f)` maps each element with a function returning
+`inline (true, U) | inline (false, _)` and collects the kept values into a
+`GrowableArray<U>` in one pass:
+
+```zena
+let ids = input.split('\n').filterMap((line) => parseI64(line.trim()));
+```
+
 #### The builtin `array` type
 
 `array<T>` is the builtin WASM-GC array type that `FixedArray<T>` and
