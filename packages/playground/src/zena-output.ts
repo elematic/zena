@@ -223,6 +223,17 @@ export class ZenaOutput extends PlaygroundConnectedElement {
       background: transparent;
     }
 
+    .output-body.split zena-preview,
+    .output-body.split zena-fx-preview {
+      flex: 3 1 0;
+    }
+
+    .output-body.split zena-console {
+      flex: 1.5 1 0;
+      border-top: 1px solid
+        var(--rad-neutral-stroke-faint, rgba(255, 255, 255, 0.12));
+    }
+
     .output-body [hidden] {
       display: none !important;
     }
@@ -240,6 +251,14 @@ export class ZenaOutput extends PlaygroundConnectedElement {
   @property({type: Boolean, reflect: true})
   zenafx = false;
 
+  /** If true, runs a virtual HTTP server and shows Preview + Console with URL bar. */
+  @property({type: Boolean, reflect: true})
+  server = false;
+
+  /** Whether to show the URL bar on `<zena-preview>`. */
+  @property({type: Boolean, attribute: 'url-bar'})
+  urlBar = false;
+
   /** Base URL for the preview sandbox origin and service worker files. */
   @property({type: String, attribute: 'sandbox-base-url'})
   sandboxBaseUrl = '/sandbox/';
@@ -249,7 +268,16 @@ export class ZenaOutput extends PlaygroundConnectedElement {
   zenafxBaseUrl = '/demos/zenafx/';
 
   @state()
-  private activeTab: 'preview' | 'console' = 'preview';
+  private activeTab: 'preview' | 'console' | 'split' = 'preview';
+
+  #initializedTab = false;
+
+  override willUpdate() {
+    if (!this.#initializedTab && this.server) {
+      this.#initializedTab = true;
+      this.activeTab = 'split';
+    }
+  }
 
   private get isMac(): boolean {
     return (
@@ -278,7 +306,11 @@ export class ZenaOutput extends PlaygroundConnectedElement {
     ).length;
     const status = project?.status ?? 'loading';
     const shortcutLabel = this.isMac ? '⌘↵' : 'Ctrl+Enter';
-    const hasPreview = this.preview || this.zenafx;
+    const hasPreview = this.preview || this.zenafx || this.server;
+    const showPreviewPane =
+      this.activeTab === 'preview' || this.activeTab === 'split';
+    const showConsolePane =
+      this.activeTab === 'console' || this.activeTab === 'split';
 
     return html`
       ${
@@ -301,6 +333,25 @@ export class ZenaOutput extends PlaygroundConnectedElement {
                             >
                               Preview
                             </button>
+                            ${
+                              this.server
+                                ? html`
+                                    <button
+                                      type="button"
+                                      role="tab"
+                                      class="mode-tab"
+                                      aria-selected=${
+                                        this.activeTab === 'split'
+                                          ? 'true'
+                                          : 'false'
+                                      }
+                                      @click=${() => (this.activeTab = 'split')}
+                                    >
+                                      Split
+                                    </button>
+                                  `
+                                : nothing
+                            }
                             <button
                               type="button"
                               role="tab"
@@ -376,7 +427,7 @@ export class ZenaOutput extends PlaygroundConnectedElement {
                   </rad-button>
 
                   ${
-                    !hasPreview || this.activeTab === 'console'
+                    !hasPreview || showConsolePane
                       ? html`
                           <rad-button
                             size="small"
@@ -397,30 +448,32 @@ export class ZenaOutput extends PlaygroundConnectedElement {
           : ''
       }
 
-      <div class="output-body">
+      <div class="output-body ${this.activeTab === 'split' ? 'split' : ''}">
         ${
           this.zenafx
             ? html`
                 <zena-fx-preview
                   .project=${project}
                   .zenafxBaseUrl=${this.zenafxBaseUrl}
-                  ?hidden=${this.activeTab !== 'preview'}
+                  ?hidden=${!showPreviewPane}
                 ></zena-fx-preview>
                 <zena-console
                   .project=${project}
-                  ?hidden=${this.activeTab !== 'console'}
+                  ?hidden=${!showConsolePane}
                 ></zena-console>
               `
-            : this.preview
+            : this.preview || this.server
               ? html`
                   <zena-preview
                     .project=${project}
                     .sandboxBaseUrl=${this.sandboxBaseUrl}
-                    ?hidden=${this.activeTab !== 'preview'}
+                    ?server=${this.server}
+                    ?url-bar=${this.urlBar}
+                    ?hidden=${!showPreviewPane}
                   ></zena-preview>
                   <zena-console
                     .project=${project}
-                    ?hidden=${this.activeTab !== 'console'}
+                    ?hidden=${!showConsolePane}
                   ></zena-console>
                 `
               : html`<zena-console .project=${project}></zena-console>`

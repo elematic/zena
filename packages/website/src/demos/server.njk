@@ -1,0 +1,165 @@
+---
+title: 'Zena HTTP Server Playground'
+layout: playground.njk
+permalink: '/demos/server/'
+description: 'Write, compile, and run a live Zena HTTP server inside your browser via WASI 0.3 and a Service Worker.'
+---
+
+<style>
+  .server-pg {
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    display: grid;
+    grid-template-rows: auto 1fr;
+    background: var(--rad-surface-inset);
+    color: var(--rad-neutral-text-normal);
+  }
+  .server-pg-toolbar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 10px 18px;
+    background: var(--rad-surface-chrome);
+    border-bottom: 1px solid var(--rad-neutral-stroke-faint);
+  }
+  .server-pg-brand {
+    font-weight: 700;
+    font-size: 14px;
+    letter-spacing: -0.01em;
+    color: var(--rad-neutral-text-emphasis);
+    margin-right: 6px;
+  }
+  .server-pg-brand span {
+    color: var(--zena-c-brand-2);
+  }
+  .server-pg-note {
+    font-size: 12px;
+    color: var(--rad-neutral-text-muted);
+  }
+  .server-pg-spacer {
+    flex: 1;
+  }
+  .server-pg-link {
+    font: inherit;
+    font-size: 13px;
+    line-height: 1.2;
+    padding: 6px 12px;
+    border-radius: 7px;
+    border: 1px solid var(--rad-neutral-stroke-subtle);
+    background: var(--rad-surface-raised);
+    color: var(--rad-neutral-text-emphasis);
+    text-decoration: none;
+  }
+  .server-pg-link:hover {
+    border-color: var(--zena-c-brand-2);
+  }
+  .server-pg zena-playground {
+    height: 100%;
+    border-radius: 0;
+    border: none;
+  }
+</style>
+
+<div class="server-pg">
+  <div class="server-pg-toolbar">
+    <div class="server-pg-brand">Zena <span>HTTP Server</span> Playground</div>
+    <span class="server-pg-note">
+      Runs <code>zena:http</code> as a Wasm component in a Web Worker, routed through the preview Service Worker.
+    </span>
+    <div class="server-pg-spacer"></div>
+    <a class="server-pg-link" href="/demos/zenafx/playground/">ZenaFX Playground</a>
+    <a class="server-pg-link" href="/demos/shell/">Shell Demo</a>
+  </div>
+
+  <zena-playground id="server-playground" server zenafx-base-url="/demos/zenafx/">
+    <script type="sample/zena" filename="main.zena">
+import { App, Router } from 'zena:http';
+
+export async function main(): Future<void> {
+  let app = new App();
+  let router = new Router();
+  var visits = 0;
+
+  // Request logger middleware
+  app.use(async (req, res, next) => {
+    let method = req.method;
+    let path = req.path;
+    await next(req);
+    console.log(`${method} ${path} -> ${res.statusCode}`);
+  });
+
+  router.get('/', async (req, res, next, params) => {
+    visits += 1;
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.body = `<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Zena HTTP Server</title>
+    <style>
+      body { font-family: system-ui, sans-serif; max-width: 560px; margin: 2rem auto; padding: 0 1rem; color: #0f172a; }
+      code { background: #f1f5f9; padding: 2px 6px; border-radius: 4px; }
+      a { color: #2563eb; }
+      .card { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 1rem 1.25rem; margin: 1rem 0; }
+      button { background: #2563eb; color: #fff; border: none; border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+      input { padding: 6px 8px; border: 1px solid #cbd5e1; border-radius: 6px; }
+    </style>
+  </head>
+  <body>
+    <h1>Hello from Zena HTTP!</h1>
+    <p>This page was rendered by a WebAssembly component running inside your browser. Page visits: <strong>${visits}</strong>.</p>
+    <div class="card">
+      <h3>Try routes</h3>
+      <ul>
+        <li><a href="/greet?name=Zena">/greet?name=Zena</a></li>
+        <li><a href="/api/info">/api/info</a> (JSON)</li>
+      </ul>
+      <form method="POST" action="/echo">
+        <input name="message" value="Hello from form POST" />
+        <button type="submit">POST /echo</button>
+      </form>
+    </div>
+  </body>
+</html>`;
+  });
+
+  router.get('/greet', async (req, res, next, params) => {
+    let name = req.url.searchParams().get('name') ?? 'world';
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.body = `<!doctype html>
+<html>
+  <body style="font-family: system-ui, sans-serif; max-width: 560px; margin: 2rem auto;">
+    <h1>Hello, ${name}!</h1>
+    <p><a href="/">← Back home</a></p>
+  </body>
+</html>`;
+  });
+
+  router.get('/api/info', async (req, res, next, params) => {
+    res.setHeader('content-type', 'application/json; charset=utf-8');
+    res.body = `{"runtime":"zena-component","visits":${visits}}`;
+  });
+
+  router.post('/echo', async (req, res, next, params) => {
+    let body = await req.text();
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.body = `<!doctype html>
+<html>
+  <body style="font-family: system-ui, sans-serif; max-width: 560px; margin: 2rem auto;">
+    <h2>POST /echo received</h2>
+    <pre style="background:#f1f5f9;padding:12px;border-radius:8px;">${body}</pre>
+    <p><a href="/">← Back home</a></p>
+  </body>
+</html>`;
+  });
+
+  app.use(router.routes());
+  let server = await app.listen(3000 as u16);
+  console.log(`Zena HTTP server listening on http://localhost:${server.port}`);
+  await server.done;
+}
+    </script>
+  </zena-playground>
+</div>

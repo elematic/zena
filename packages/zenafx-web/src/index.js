@@ -17,6 +17,12 @@ export {
   FileSystemAccessBackend,
   DynamicFsBackend,
 } from './fs-access-backend.js';
+export {
+  HttpServerRegistry,
+  WasiHttpHost,
+  parseLoopbackPort,
+  createWorkerHttpBridge,
+} from './wasi-http.js';
 export {WasiCliRunner, runWasiCli} from './wasi-cli-runner.js';
 export {WasmHost, createVfsBridgeBackend} from './wasm-host.js';
 export {attachCliWorkerPort} from './cli-worker.js';

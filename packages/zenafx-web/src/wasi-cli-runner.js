@@ -10,6 +10,7 @@
 import {parseZenaFxComponent} from './component-parser.js';
 import {CmAsyncRuntime, WasiExit} from './cm-async.js';
 import {MemoryFileSystem, WasiFilesystemHost} from './wasi-fs.js';
+import {WasiHttpHost} from './wasi-http.js';
 
 const textEncoder = new TextEncoder();
 
@@ -106,6 +107,8 @@ export class WasiCliRunner {
   #cm;
   /** @type {WasiFilesystemHost} */
   #fsHost;
+  /** @type {WasiHttpHost} */
+  #httpHost;
 
   /** @type {string[]} */
   #args;
@@ -173,6 +176,13 @@ export class WasiCliRunner {
 
     const mounts = normalizeMounts(options);
     this.#fsHost = new WasiFilesystemHost(this.#cm, mounts);
+    this.#httpHost = new WasiHttpHost(this.#cm, {
+      registry: options.httpRegistry ?? null,
+      bindPort: options.httpBindPort ?? null,
+      unbindPort: options.httpUnbindPort ?? null,
+      clientSend: options.httpClientSend ?? null,
+      allowExternalFetch: options.allowExternalFetch ?? false,
+    });
   }
 
   get isRawMode() {
@@ -249,10 +259,12 @@ export class WasiCliRunner {
    * Stop execution cleanly (and exit raw mode if held).
    */
   stop() {
+    this.#httpHost.dispose();
     this.#cm.stop();
   }
 
   dispose() {
+    this.#httpHost.dispose();
     this.#cm.dispose();
   }
 
@@ -304,7 +316,11 @@ export class WasiCliRunner {
       : null;
 
     this.#cm.bindInstance(guestMemory, guestRealloc, callbackFn);
-    return this.#cm.startEntry(entryFn);
+    try {
+      return await this.#cm.startEntry(entryFn);
+    } finally {
+      this.#httpHost.dispose();
+    }
   }
 
   #buildImports(appImports, runtimeExports) {
@@ -335,9 +351,9 @@ export class WasiCliRunner {
       'zena:host/stack-trace@1.0.0': this.#stackTraceImports(),
       'zena:host/terminal@1.0.0': this.#terminalImports(),
       'zena:host/process@1.0.0': this.#processStubImports(),
-      'wasi:http/types@0.3.0': this.#httpTypesStubImports(),
-      'wasi:http/client@0.3.0': this.#httpClientStubImports(),
-      'zena:host/http-server@1.0.0': this.#httpServerStubImports(),
+      'wasi:http/types@0.3.0': this.#httpHost.typesImports(),
+      'wasi:http/client@0.3.0': this.#httpHost.clientImports(),
+      'zena:host/http-server@1.0.0': this.#httpHost.serverImports(),
       'zena:host/secrets@1.0.0': this.#secretsStubImports(),
       'zena:wasm/run@0.1.0': this.#wasmRunStubImports(),
       'zena:wasm/vfs@0.1.0': this.#wasmVfsStubImports(),
@@ -352,7 +368,11 @@ export class WasiCliRunner {
         }
         ns[desc.name] = runtimeExports[desc.name];
       } else if (desc.module === 'canon') {
-        ns[desc.name] = this.#cm.resolveCanonBuiltin(desc.name);
+        ns[desc.name] = this.#cm.resolveCanonBuiltin(desc.name, {
+          onResourceDrop: (name, handle) => {
+            this.#httpHost.onResourceDrop(name, handle);
+          },
+        });
       } else if (desc.module in providers) {
         const impl = providers[desc.module];
         if (!(desc.name in impl)) {
@@ -684,130 +704,6 @@ export class WasiCliRunner {
         cm.startSubtask(Promise.resolve(), () => {
           new DataView(cm.memory.buffer).setUint32(resultsPtr >>> 0, 0, true);
         }),
-    };
-  }
-
-  #httpTypesStubImports() {
-    const cm = this.#cm;
-    return {
-      '[constructor]fields': () => cm.registerResource('http-fields', []),
-      '[method]fields.append': () => {},
-      '[method]fields.get': (_self, _kPtr, _kLen, retptr) => {
-        const view = new DataView(cm.memory.buffer);
-        view.setUint32(retptr >>> 0, 0, true);
-        view.setUint32((retptr >>> 0) + 4, 0, true);
-      },
-      '[method]fields.has': () => 0,
-      '[static]request.new': (
-        _headers,
-        _contentsTag,
-        _contents,
-        _trailers,
-        _optionsTag,
-        _options,
-        retptr,
-      ) => {
-        const req = cm.registerResource('http-request', {});
-        const fut = cm.createHostFuture((mem, _r, ptr) => {
-          new DataView(mem.buffer).setUint8(ptr >>> 0, 0);
-        });
-        cm.resolveHostFuture(fut, null);
-        const view = new DataView(cm.memory.buffer);
-        view.setUint32(retptr >>> 0, req >>> 0, true);
-        view.setUint32((retptr >>> 0) + 4, fut >>> 0, true);
-      },
-      '[method]request.set-method': () => 0,
-      '[method]request.set-scheme': () => 0,
-      '[method]request.set-authority': () => 0,
-      '[method]request.set-path-with-query': () => 0,
-      '[method]request.get-scheme': (_self, retptr) => {
-        new DataView(cm.memory.buffer).setUint8(retptr >>> 0, 0);
-      },
-      '[method]request.get-authority': (_self, retptr) => {
-        new DataView(cm.memory.buffer).setUint8(retptr >>> 0, 0);
-      },
-      '[method]request.get-path-with-query': (_self, retptr) => {
-        new DataView(cm.memory.buffer).setUint8(retptr >>> 0, 0);
-      },
-      '[static]response.new': (
-        _headers,
-        _contentsTag,
-        _contents,
-        _trailers,
-        retptr,
-      ) => {
-        const res = cm.registerResource('http-response', {});
-        const fut = cm.createHostFuture((mem, _r, ptr) => {
-          new DataView(mem.buffer).setUint8(ptr >>> 0, 0);
-        });
-        cm.resolveHostFuture(fut, null);
-        const view = new DataView(cm.memory.buffer);
-        view.setUint32(retptr >>> 0, res >>> 0, true);
-        view.setUint32((retptr >>> 0) + 4, fut >>> 0, true);
-      },
-      '[method]response.get-status-code': () => 0,
-      '[method]response.set-status-code': () => 0,
-      '[method]response.get-headers': () =>
-        cm.registerResource('http-fields', []),
-      '[static]response.consume-body': (_res, _fut, retptr) => {
-        const stream = cm.createHostByteReadableStream();
-        cm.closeHostByteStream(stream);
-        const fut = cm.createHostFuture((mem, _r, ptr) => {
-          new DataView(mem.buffer).setUint8(ptr >>> 0, 0);
-        });
-        cm.resolveHostFuture(fut, null);
-        const view = new DataView(cm.memory.buffer);
-        view.setUint32(retptr >>> 0, stream >>> 0, true);
-        view.setUint32((retptr >>> 0) + 4, fut >>> 0, true);
-      },
-    };
-  }
-
-  #httpClientStubImports() {
-    const cm = this.#cm;
-    return {
-      send: (_reqHandle, resultsPtr) =>
-        cm.startSubtask(Promise.resolve(), () => {
-          const {ptr, len} = cm.writeString(
-            'wasi:http/client is not supported in this runner',
-          );
-          const view = new DataView(cm.memory.buffer);
-          const p = resultsPtr >>> 0;
-          // result<response, error-code>: tag=1 (err), error-code::internal-error (36)
-          view.setUint8(p, 1);
-          view.setUint8(p + 4, 36);
-          view.setUint8(p + 8, 1);
-          view.setUint32(p + 12, ptr, true);
-          view.setUint32(p + 16, len, true);
-        }),
-    };
-  }
-
-  #httpServerStubImports() {
-    const cm = this.#cm;
-    const unsupportedErr = (retptr) => {
-      const {ptr, len} = cm.writeString(
-        'http-server is not supported in the browser runtime',
-      );
-      const view = new DataView(cm.memory.buffer);
-      const p = retptr >>> 0;
-      view.setUint8(p, 1);
-      view.setUint32(p + 4, ptr, true);
-      view.setUint32(p + 8, len, true);
-    };
-    return {
-      '[static]server.create': (_addrPtr, _addrLen, _port, retptr) => {
-        unsupportedErr(retptr);
-      },
-      '[method]server.port': () => 0,
-      '[method]server.close': () => {},
-      '[method]server.listen': () => {
-        const s = cm.createHostTypedReadableStream(8, () => {});
-        cm.closeHostTypedStream(s);
-        return s;
-      },
-      '[static]response-writer.respond': () => {},
-      '[static]response-writer.complete-text': () => {},
     };
   }
 

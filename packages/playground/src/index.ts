@@ -10,7 +10,7 @@ export {ZenaPlayground} from './zena-playground.js';
 export {ZenaFileEditor} from './zena-file-editor.js';
 export {ZenaConsole} from './zena-console.js';
 export {ZenaOutput} from './zena-output.js';
-export {ZenaPreview} from './zena-preview.js';
+export {ZenaPreview, parsePreviewAddress} from './zena-preview.js';
 export {ZenaFxPreview} from './zena-fx-preview.js';
 export {ZenaTabBar} from './zena-tab-bar.js';
 export {ZenaCodeExportDialog} from './zena-code-export-dialog.js';

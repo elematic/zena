@@ -10,6 +10,7 @@
 import {parseZenaFxComponent} from './component-parser.js';
 import {WasiCliRunner} from './wasi-cli-runner.js';
 import {FsError, WasiFsError} from './wasi-fs.js';
+import {HttpServerRegistry} from './wasi-http.js';
 import {WasmHost} from './wasm-host.js';
 
 /**
@@ -27,6 +28,10 @@ export const attachCliWorkerPort = (port) => {
   let nextReqId = 1;
   /** @type {Map<number, {resolve: (v: any) => void, reject: (e: any) => void}>} */
   const pendingVfs = new Map();
+  /** @type {Map<number, {resolve: (v: any) => void, reject: (e: any) => void}>} */
+  const pendingHttpClient = new Map();
+  /** @type {HttpServerRegistry} */
+  const localHttpRegistry = new HttpServerRegistry();
   /** @type {WasiCliRunner | null} */
   let runner = null;
   /** @type {WasmHost | null} */
@@ -99,8 +104,31 @@ export const attachCliWorkerPort = (port) => {
       return;
     }
 
+    if (msg.type === 'http-req') {
+      const response = await localHttpRegistry.dispatch(msg.port, msg.request);
+      port.postMessage({
+        type: 'http-res',
+        reqId: msg.reqId,
+        response,
+      });
+      return;
+    }
+
+    if (msg.type === 'http-client-res') {
+      const pending = pendingHttpClient.get(msg.reqId);
+      if (!pending) return;
+      pendingHttpClient.delete(msg.reqId);
+      if (msg.ok) {
+        pending.resolve(msg.response);
+      } else {
+        pending.reject(new Error(msg.message || 'HTTP client error'));
+      }
+      return;
+    }
+
     if (msg.type === 'stop') {
       nestedHost?.dispose();
+      localHttpRegistry.closeAll();
       runner?.stop();
       return;
     }
@@ -128,6 +156,29 @@ export const attachCliWorkerPort = (port) => {
         port.postMessage({type: 'raw-mode', raw});
       };
 
+      const httpEnabled = opts.allowHttp !== false;
+      const httpBindPort = httpEnabled
+        ? (requestedPort, handler) => {
+            const bound = localHttpRegistry.bind(requestedPort, handler);
+            port.postMessage({type: 'http-bind', port: bound});
+            return bound;
+          }
+        : null;
+      const httpUnbindPort = httpEnabled
+        ? (boundPort) => {
+            localHttpRegistry.unbind(boundPort);
+            port.postMessage({type: 'http-unbind', port: boundPort});
+          }
+        : null;
+      const httpClientSend = httpEnabled
+        ? (request) =>
+            new Promise((resolve, reject) => {
+              const reqId = nextReqId++;
+              pendingHttpClient.set(reqId, {resolve, reject});
+              port.postMessage({type: 'http-client-req', reqId, request});
+            })
+        : null;
+
       runner = new WasiCliRunner({
         args: opts.args ?? [],
         env: opts.env ?? [],
@@ -138,6 +189,11 @@ export const attachCliWorkerPort = (port) => {
         onStdout,
         onStderr,
         onRawModeChange,
+        httpRegistry: localHttpRegistry,
+        httpBindPort,
+        httpUnbindPort,
+        httpClientSend,
+        allowExternalFetch: Boolean(opts.allowExternalFetch),
       });
 
       if (opts.allowWasm) {

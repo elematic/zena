@@ -66,7 +66,8 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
     }
 
     :host([preview]),
-    :host([zenafx]) {
+    :host([zenafx]),
+    :host([server]) {
       --zena-output-width: 45%;
     }
 
@@ -248,7 +249,9 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
     :host([vertical][preview]),
     :host([layout='vertical'][preview]),
     :host([vertical][zenafx]),
-    :host([layout='vertical'][zenafx]) {
+    :host([layout='vertical'][zenafx]),
+    :host([vertical][server]),
+    :host([layout='vertical'][server]) {
       --zena-output-height: 45%;
     }
 
@@ -371,6 +374,14 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
   @property({type: Boolean, reflect: true})
   zenafx = false;
 
+  /** Whether to compile and run a `zena:http` server component with live preview. */
+  @property({type: Boolean, reflect: true})
+  server = false;
+
+  /** Whether to show the URL bar on the web preview pane. */
+  @property({type: Boolean, attribute: 'url-bar'})
+  urlBar = false;
+
   /** Base URL for the preview sandbox origin and service worker files. */
   @property({type: String, attribute: 'sandbox-base-url'})
   sandboxBaseUrl = '/sandbox/';
@@ -433,6 +444,9 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
       if (changedProperties.has('zenafx')) {
         target.zenafx = this.zenafx;
       }
+      if (changedProperties.has('server')) {
+        target.server = this.server;
+      }
       if (changedProperties.has('zenafxBaseUrl')) {
         target.zenafxBaseUrl = this.zenafxBaseUrl;
       }
@@ -448,10 +462,11 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
         target.allowUnusedVariables = this.allowUnusedVariables;
       }
       if (
-        (this.preview || this.zenafx) &&
+        (this.preview || this.zenafx || this.server) &&
         (changedProperties.has('files') ||
           changedProperties.has('preview') ||
-          changedProperties.has('zenafx'))
+          changedProperties.has('zenafx') ||
+          changedProperties.has('server'))
       ) {
         target.run();
       }
@@ -759,6 +774,8 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
           .project=${project}
           ?preview=${this.preview}
           ?zenafx=${this.zenafx}
+          ?server=${this.server}
+          ?url-bar=${this.urlBar}
           .sandboxBaseUrl=${this.sandboxBaseUrl}
           .zenafxBaseUrl=${this.zenafxBaseUrl}
         >
@@ -780,6 +797,7 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
                 ?allow-unused-variables=${this.allowUnusedVariables}
                 ?preview=${this.preview}
                 ?zenafx=${this.zenafx}
+                ?server=${this.server}
                 .zenafxBaseUrl=${this.zenafxBaseUrl}
               >
                 <slot></slot>

@@ -92,6 +92,7 @@ const bundleAssets = async () => {
       {in: LIT_HTML_ENTRY, out: 'sandbox/vendor/lit-html'},
       {in: './src/demos/zenafx-client.js', out: 'demos/zenafx/demo'},
       {in: '../zenafx-web/src/index.js', out: 'demos/zenafx/runtime'},
+      {in: '../zenafx-web/src/cli-worker.js', out: 'demos/zenafx/cli-worker'},
       {in: './src/demos/shell-client.js', out: 'demos/shell/demo'},
       {in: '../zenafx-web/src/cli-worker.js', out: 'demos/shell/cli-worker'},
       {in: CSS_ENTRY, out: 'css/style'},
