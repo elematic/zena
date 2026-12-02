@@ -160,19 +160,18 @@ function part2(steps: GrowableArray<i32>): i32 {
   }
   var pos = 0;
   var distance = 0;
-  while (true) {
-    var moved = false;
+  var remaining = steps.length;
+  while (remaining > 0) {
     for (var d = 6; d >= 1; d -= 1) {
       let next = (pos + d) % 6;
       if (counts[next] > 0) {
         distance += d + (counts[next] - 1) * 6;
+        remaining -= counts[next];
         counts[next] = 0;
         pos = next;
-        moved = true;
         break;
       }
     }
-    if (!moved) { break; }
   }
   return distance;
 }
