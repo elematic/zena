@@ -56,6 +56,10 @@ warning on destructured closure parameters, generic type inference gaps for
 inline tuples and unions, and a formatter bug that printed synthetic
 `$$destruct_0` names for destructured parameters.
 
+[Day 2: Fulminating Farmland](https://adventofcode.com/2026/day/2) is up in the
+playground too (with both Part 1 and Part 2 solutions), and Day 1's `toArray()`
+and `filterMap()` additions already came right in handy for parsing its input.
+
 ## A playground built for daily puzzles
 
 To make trying the challenges easy with zero downloads, we built a dedicated
@@ -76,9 +80,10 @@ terminal.
 
 ## Join in
 
-Give Day 1 a try in the [Advent of Code 2026 playground](/advent-of-code/2026/),
-and if you want to share solutions, compare approaches, or point out rough edges
-in Zena, drop by the [Zena Discord](https://discord.gg/ucRZz8VHy) or open an
-issue on [GitHub](https://github.com/elematic/zena).
+Give Days 1 and 2 a try in the
+[Advent of Code 2026 playground](/advent-of-code/2026/), and if you want to
+share solutions, compare approaches, or point out rough edges in Zena, drop by
+the [Zena Discord](https://discord.gg/ucRZz8VHy) or open an issue on
+[GitHub](https://github.com/elematic/zena).
 
 Have fun with the puzzles, and keep up the spirit of learning!
