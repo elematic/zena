@@ -721,6 +721,98 @@ export class WasiFilesystemHost {
   }
 
   /**
+   * Resolve a guest path (e.g. `/host-bin/prompts.wasm`, `/stdlib`, or
+   * relative `./hello.wasm`) against this host's preopened mounts.
+   * Picks the longest matching mount prefix.
+   *
+   * @param {string} guestPath
+   * @returns {{backend: any, path: string, rootPath: string, readOnly: boolean} | null}
+   */
+  resolveGuestPath(guestPath) {
+    if (this.#preopens.length === 0) return null;
+    const isAbs = guestPath.startsWith('/');
+    if (!isAbs) {
+      const dot = this.#preopens.find(
+        (p) => p.guestPath === '.' || p.guestPath === './',
+      );
+      if (!dot) return null;
+      const resolved = resolveSandboxedPath(
+        dot.rootPath,
+        dot.rootPath,
+        guestPath,
+      );
+      return {
+        backend: dot.backend,
+        path: resolved,
+        rootPath: dot.rootPath,
+        readOnly: dot.readOnly,
+      };
+    }
+
+    const normGuest = normalizeAbsPath(guestPath);
+    let best = null;
+    let bestLen = -1;
+    for (const p of this.#preopens) {
+      if (!p.guestPath.startsWith('/')) continue;
+      const mp = normalizeAbsPath(p.guestPath);
+      if (mp === '/') {
+        if (bestLen < 1) {
+          best = p;
+          bestLen = 1;
+        }
+      } else if (normGuest === mp || normGuest.startsWith(mp + '/')) {
+        if (mp.length > bestLen) {
+          best = p;
+          bestLen = mp.length;
+        }
+      }
+    }
+    if (!best) return null;
+    const mp = normalizeAbsPath(best.guestPath);
+    const rel =
+      mp === '/'
+        ? normGuest.slice(1)
+        : normGuest.length === mp.length
+          ? ''
+          : normGuest.slice(mp.length + 1);
+    const resolved = rel
+      ? resolveSandboxedPath(best.rootPath, best.rootPath, rel)
+      : best.rootPath;
+    return {
+      backend: best.backend,
+      path: resolved,
+      rootPath: best.rootPath,
+      readOnly: best.readOnly,
+    };
+  }
+
+  /**
+   * Read a file's raw bytes from a guest path across this host's preopens.
+   * @param {string} guestPath
+   * @returns {Promise<Uint8Array>}
+   */
+  async readFileByGuestPath(guestPath) {
+    const resolved = this.resolveGuestPath(guestPath);
+    if (!resolved) {
+      throw new WasiFsError(
+        FsError.NO_ENTRY,
+        `No preopen matches ${guestPath}`,
+      );
+    }
+    return resolved.backend.readFile(resolved.path);
+  }
+
+  /** Return shallow descriptors of all preopen mounts on this host. */
+  get mounts() {
+    return this.#preopens.map((p) => ({
+      guestPath: p.guestPath,
+      rootPath: p.rootPath,
+      backend: p.backend,
+      readOnly: p.readOnly,
+    }));
+  }
+
+  /**
    * Build the `wasi:filesystem/preopens@0.3.0` import map.
    */
   preopensImports() {
@@ -775,7 +867,7 @@ export class WasiFilesystemHost {
 
           const wantsMutate =
             (openFlags & (OPEN_FLAG_CREATE | OPEN_FLAG_TRUNCATE)) !== 0 ||
-            (descFlags & (DESC_FLAG_WRITE | DESC_FLAG_MUTATE_DIRECTORY)) !== 0;
+            (descFlags & DESC_FLAG_WRITE) !== 0;
           if (wantsMutate && base.readOnly) {
             throw new WasiFsError(FsError.READ_ONLY);
           }

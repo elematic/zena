@@ -281,8 +281,9 @@ export class ZenaFxCanvasSurface {
   /**
    * Load an unmodified ZenaFX `.wasm` component onto this surface.
    * @param {Uint8Array | ArrayBuffer} componentBytes
+   * @param {ConstructorParameters<typeof ZenaFxComponentRunner>[1]} [runnerOptions]
    */
-  async loadComponent(componentBytes) {
+  async loadComponent(componentBytes, runnerOptions = {}) {
     this.#runner?.dispose();
     this.#syncCanvasSize();
     let memoryClipboard = null;
@@ -300,8 +301,10 @@ export class ZenaFxCanvasSurface {
       },
     };
     const runner = new ZenaFxComponentRunner(this.#engine, {
-      clipboard,
+      ...runnerOptions,
+      clipboard: runnerOptions.clipboard ?? clipboard,
       onWake: () => {
+        runnerOptions.onWake?.();
         this.#syncCursor();
         this.requestRedraw();
       },
