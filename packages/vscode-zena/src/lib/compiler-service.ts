@@ -12,9 +12,16 @@ import {
 } from '@zena-lang/compiler';
 import type {WorkerMessage, WorkerRequest} from '../compiler-worker.js';
 
-type CompilerBackend = Omit<
+type CompilerBackend = Pick<
   ZenaCompiler,
-  'exports' | 'compileToWasm' | 'compileToWat' | 'checkForTarget' | 'format'
+  | 'check'
+  | 'lint'
+  | 'definition'
+  | 'hover'
+  | 'completions'
+  | 'documentSymbols'
+  | 'openDocument'
+  | 'closeDocument'
 > & {
   format(source: string): string | null | Promise<string | null>;
   dispose?(): Promise<void>;
