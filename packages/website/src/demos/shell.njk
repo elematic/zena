@@ -1,0 +1,201 @@
+---
+title: 'ZenaFX Shell Demo'
+layout: playground.njk
+permalink: '/demos/shell/'
+description: 'Interactive ZenaFX shell running unmodified WebAssembly CLI components (prompts, changes, zenadoc, zebra, and the self-hosted zena compiler) over an in-memory VirtualFilesystem and WASI 0.3 in Web Workers.'
+---
+
+<style>
+  .shell-demo {
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    display: grid;
+    grid-template-rows: auto 1fr auto;
+    background: var(--rad-surface-inset);
+    color: var(--rad-neutral-text-normal);
+  }
+  .shell-toolbar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 10px 18px;
+    background: var(--rad-surface-chrome);
+    border-bottom: 1px solid var(--rad-neutral-stroke-faint);
+  }
+  .shell-brand {
+    font-weight: 700;
+    font-size: 14px;
+    letter-spacing: -0.01em;
+    color: var(--rad-neutral-text-emphasis);
+    margin-right: 4px;
+  }
+  .shell-brand span {
+    color: var(--zena-c-brand-2);
+  }
+  .shell-try-label {
+    font-size: 12px;
+    color: var(--rad-neutral-text-muted);
+  }
+  .shell-controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .shell-demo button,
+  .shell-demo select,
+  .shell-link-btn {
+    font: inherit;
+    font-size: 12.5px;
+    line-height: 1.2;
+    padding: 5px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--rad-neutral-stroke-subtle);
+    background: var(--rad-surface-raised);
+    color: var(--rad-neutral-text-emphasis);
+    cursor: pointer;
+    text-decoration: none;
+  }
+  .shell-controls button {
+    font-family: var(--zena-font-family-mono, ui-monospace, monospace);
+    font-size: 12px;
+  }
+  .shell-demo button:hover,
+  .shell-link-btn:hover {
+    border-color: var(--zena-c-brand-2);
+  }
+  .shell-spacer {
+    flex: 1;
+  }
+  .shell-presenter-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--rad-neutral-text-muted);
+  }
+  .shell-stage {
+    position: relative;
+    display: flex;
+    align-items: stretch;
+    justify-content: center;
+    min-height: 0;
+    padding: 16px;
+    overflow: hidden;
+  }
+  .shell-viewport-frame {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    max-width: 1280px;
+    overflow: hidden;
+    border-radius: 12px;
+    border: 1px solid var(--rad-neutral-stroke-subtle);
+    background: #0e1017;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
+  }
+  .shell-viewport-frame canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+    outline: none;
+  }
+  .shell-status-overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(14, 16, 23, 0.86);
+    color: #e6edf3;
+    font-size: 14px;
+    pointer-events: none;
+    transition: opacity 0.15s ease;
+  }
+  .shell-status-overlay.hidden {
+    opacity: 0;
+  }
+  .shell-stats {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 16px;
+    padding: 8px 18px;
+    background: var(--rad-surface-chrome);
+    border-top: 1px solid var(--rad-neutral-stroke-faint);
+    font-size: 12px;
+    color: var(--rad-neutral-text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .shell-stat strong {
+    color: var(--rad-neutral-text-emphasis);
+    font-weight: 600;
+  }
+  .shell-stats-note {
+    margin-left: auto;
+    font-size: 12px;
+  }
+</style>
+
+<div class="shell-demo">
+  <div class="shell-toolbar">
+    <div class="shell-brand">Zena<span>FX</span> Shell</div>
+    <span class="shell-try-label">Try:</span>
+    <div class="shell-controls" id="shell-quick-buttons">
+      <button type="button" data-cmd="ls /bin">ls /bin</button>
+      <button type="button" data-cmd="prompts">prompts</button>
+      <button type="button" data-cmd="changes status">changes status</button>
+      <button type="button" data-cmd="zenadoc hello.zena -o docs.json --stdlib-root /stdlib && cat docs.json">zenadoc</button>
+      <button type="button" data-cmd="zena build hello.zena -o /bin/hello.wasm && hello ZenaFX">zena build</button>
+      <button type="button" data-cmd="zena run hello.zena">zena run</button>
+    </div>
+    <button type="button" id="shell-reset-btn">Reset</button>
+    <div class="shell-spacer"></div>
+    <label class="shell-presenter-label">
+      Presenter:
+      <select id="shell-backend-select">
+        <option value="canvas2d">Canvas 2D</option>
+        <option value="webgpu">WebGPU</option>
+      </select>
+    </label>
+    <a class="shell-link-btn" href="/demos/zenafx/">GUI Demos</a>
+  </div>
+
+  <div class="shell-stage">
+    <div class="shell-viewport-frame">
+      <canvas id="shell-canvas"></canvas>
+      <div class="shell-status-overlay" id="shell-status">
+        Loading ZenaFX Shell…
+      </div>
+    </div>
+  </div>
+
+  <div class="shell-stats">
+    <div class="shell-stat">
+      Runtime: <strong>WASI 0.3 + Web Worker VFS</strong>
+    </div>
+    <div class="shell-stat">
+      Stdlib: <strong id="shell-stat-stdlib">on demand</strong>
+    </div>
+    <div class="shell-stat">
+      Frames: <strong id="shell-stat-frames">0</strong>
+    </div>
+    <div class="shell-stat">
+      Solves: <strong id="shell-stat-solves">0</strong>
+    </div>
+    <div class="shell-stat">
+      Frame: <strong id="shell-stat-ms">—</strong>
+    </div>
+    <div class="shell-stat">
+      Backend: <strong id="shell-stat-backend">—</strong>
+    </div>
+    <div class="shell-stats-note">
+      Unmodified Wasm components compiled with Zena — runs entirely in your browser.
+    </div>
+  </div>
+</div>
+
+<script type="module" src="/demos/shell/demo.js"></script>

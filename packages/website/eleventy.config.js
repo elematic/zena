@@ -6,6 +6,7 @@ import {createZenaHighlighter, renderCodeBlock} from './lib/highlight.js';
 import {configureMarkdown} from './lib/markdown.js';
 import {writeSearchIndex} from './lib/search-index.js';
 import {compressSite} from './lib/compress.js';
+import {writeShellStdlibManifest} from './lib/shell-stdlib.js';
 import {extractOutline} from './lib/toc.js';
 import {containsActive, flattenSidebar, sidebarFor} from './lib/sidebar.js';
 import {
@@ -84,6 +85,8 @@ const bundleAssets = async () => {
       {in: WEB_UI_ENTRY, out: 'sandbox/vendor/wasm-web-ui'},
       {in: LIT_HTML_ENTRY, out: 'sandbox/vendor/lit-html'},
       {in: './src/demos/zenafx-client.js', out: 'demos/zenafx/demo'},
+      {in: './src/demos/shell-client.js', out: 'demos/shell/demo'},
+      {in: '../zenafx-web/src/cli-worker.js', out: 'demos/shell/cli-worker'},
       {in: CSS_ENTRY, out: 'css/style'},
     ],
     outdir: '_site',
@@ -116,17 +119,26 @@ export default async function (eleventyConfig) {
 
   /* Assets --------------------------------------------------------------- */
 
-  eleventyConfig.on('eleventy.before', bundleAssets);
+  eleventyConfig.on('eleventy.before', async () => {
+    await bundleAssets();
+    const count = await writeShellStdlibManifest(
+      '../stdlib/zena',
+      '_site/demos/shell/stdlib.json',
+    );
+    console.log(`[zena] shell stdlib manifest: ${count} files`);
+  });
 
   // Inside this package, so it doesn't move chokidar's watch root (see
   // bundleAssets). esbuild does the rebuild; this is what triggers the reload.
   eleventyConfig.addWatchTarget('./src/css/');
 
-  // esbuild owns the stylesheet tree and demo client script; Eleventy would
+  // esbuild owns the stylesheet tree and demo client scripts; Eleventy would
   // otherwise turn docs/scripts in there into pages.
   eleventyConfig.ignores.add('src/css/**');
   eleventyConfig.ignores.add('src/demos/zenafx-client.js');
+  eleventyConfig.ignores.add('src/demos/shell-client.js');
   eleventyConfig.addWatchTarget('./src/demos/zenafx-client.js');
+  eleventyConfig.addWatchTarget('./src/demos/shell-client.js');
 
   eleventyConfig.addPassthroughCopy({'src/public': '.'});
   // The playground resolves the compiler with `new URL('./compiler.wasm',
@@ -157,6 +169,15 @@ export default async function (eleventyConfig) {
     '../../node_modules/@radica/base/fonts/Open Sans/Open_Sans/OpenSans-VariableFont_wdth,wght.ttf':
       'demos/zenafx/font.ttf',
     '../zenafx-web/fonts/DejaVuSansMono.ttf': 'demos/zenafx/font-mono.ttf',
+  });
+  // Interactive ZenaFX Shell CLI demo assets at `/demos/shell/`.
+  eleventyConfig.addPassthroughCopy({
+    '../zenafx/out/shell.wasm': 'demos/shell/shell.wasm',
+    '../zenafx/out/shell-bin/prompts.wasm': 'demos/shell/bin/prompts.wasm',
+    '../zenafx/out/shell-bin/changes.wasm': 'demos/shell/bin/changes.wasm',
+    '../zenafx/out/shell-bin/zenadoc.wasm': 'demos/shell/bin/zenadoc.wasm',
+    '../zenafx/out/shell-bin/zebra.wasm': 'demos/shell/bin/zebra.wasm',
+    '../cli/out/zena.wasm': 'demos/shell/bin/zena.wasm',
   });
 
   /* Search index & precompression ---------------------------------------- */
