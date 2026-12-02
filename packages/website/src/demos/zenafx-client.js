@@ -64,10 +64,12 @@ const DEMO_URLS = {
   richtext: `${ASSET_BASE}/examples/richtext.wasm`,
   directives: `${ASSET_BASE}/examples/directives.wasm`,
   styles: `${ASSET_BASE}/examples/styles.wasm`,
+  terminal: `${ASSET_BASE}/examples/terminal.wasm`,
 };
 
 let engineModule = null;
 let fontBytes = null;
+let monoFontBytes = null;
 let surface = null;
 let engine = null;
 let currentDemo = 'button';
@@ -81,11 +83,12 @@ const boot = async () => {
     if (opt) opt.textContent = 'WebGPU (unavailable)';
   }
 
-  setStatus('Loading zenafx_web_engine.wasm + platform.wasm + font…');
-  const [engineRes, platformRes, fontRes] = await Promise.all([
+  setStatus('Loading zenafx_web_engine.wasm + platform.wasm + fonts…');
+  const [engineRes, platformRes, fontRes, monoFontRes] = await Promise.all([
     fetch(`${ASSET_BASE}/zenafx_web_engine.wasm`),
     fetch(`${ASSET_BASE}/platform.wasm`),
     fetch(`${ASSET_BASE}/font.ttf`),
+    fetch(`${ASSET_BASE}/font-mono.ttf`),
   ]);
   if (!engineRes.ok) {
     throw new Error(
@@ -98,16 +101,21 @@ const boot = async () => {
   if (!fontRes.ok) {
     throw new Error(`Failed to fetch font.ttf (${fontRes.status})`);
   }
+  if (!monoFontRes.ok) {
+    throw new Error(`Failed to fetch font-mono.ttf (${monoFontRes.status})`);
+  }
 
-  const [engineBuf, platformBuf, fontBuf] = await Promise.all([
+  const [engineBuf, platformBuf, fontBuf, monoFontBuf] = await Promise.all([
     engineRes.arrayBuffer(),
     platformRes.arrayBuffer(),
     fontRes.arrayBuffer(),
+    monoFontRes.arrayBuffer(),
   ]);
   statEls.engineSize.textContent = formatKb(engineBuf.byteLength);
 
   engineModule = await RenderEngineModule.compile(engineBuf, platformBuf);
   fontBytes = new Uint8Array(fontBuf);
+  monoFontBytes = new Uint8Array(monoFontBuf);
 
   await mountDemo(currentDemo);
 };
@@ -127,6 +135,7 @@ const mountDemo = async (name, overrideBytes = null) => {
     return;
   }
   nextEngine.registerFont(fontBytes);
+  nextEngine.registerMonospaceFont(monoFontBytes);
 
   const nextSurface = await ZenaFxCanvasSurface.create(
     targetCanvas,

@@ -159,6 +159,19 @@ export class RenderEngine {
     }
   }
 
+  registerMonospaceFont(fontBytes) {
+    const ptr = this.#copyIn(fontBytes);
+    try {
+      return this.#exports.engine_register_monospace_font(
+        this.#handle,
+        ptr,
+        fontBytes.length,
+      );
+    } finally {
+      this.#exports.dealloc(ptr, fontBytes.length);
+    }
+  }
+
   setScale(scale) {
     this.#exports.engine_set_scale(this.#handle, scale);
   }

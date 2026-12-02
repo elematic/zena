@@ -60,10 +60,12 @@ const DEMO_URLS = {
   richtext: '/packages/zenafx/out/richtext.wasm',
   directives: '/packages/zenafx/out/directives.wasm',
   styles: '/packages/zenafx/out/styles.wasm',
+  terminal: '/packages/zenafx/out/terminal.wasm',
 };
 
 let engineModule = null;
 let fontBytes = null;
+let monoFontBytes = null;
 let surface = null;
 let engine = null;
 let currentDemo = 'button';
@@ -77,11 +79,12 @@ const boot = async () => {
     if (opt) opt.textContent = 'WebGPU (unavailable)';
   }
 
-  setStatus('Loading zenafx_web_engine.wasm + platform.wasm + font…');
-  const [engineRes, platformRes, fontRes] = await Promise.all([
+  setStatus('Loading zenafx_web_engine.wasm + platform.wasm + fonts…');
+  const [engineRes, platformRes, fontRes, monoFontRes] = await Promise.all([
     fetch('/packages/zenafx-web/out/zenafx_web_engine.wasm'),
     fetch('/packages/zenafx/out/platform.wasm'),
     fetch('/packages/zenafx-web/demo/font.ttf'),
+    fetch('/packages/zenafx-web/fonts/DejaVuSansMono.ttf'),
   ]);
   if (!engineRes.ok) {
     throw new Error(
@@ -94,16 +97,23 @@ const boot = async () => {
   if (!fontRes.ok) {
     throw new Error(`Failed to fetch font.ttf (${fontRes.status})`);
   }
+  if (!monoFontRes.ok) {
+    throw new Error(
+      `Failed to fetch DejaVuSansMono.ttf (${monoFontRes.status})`,
+    );
+  }
 
-  const [engineBuf, platformBuf, fontBuf] = await Promise.all([
+  const [engineBuf, platformBuf, fontBuf, monoFontBuf] = await Promise.all([
     engineRes.arrayBuffer(),
     platformRes.arrayBuffer(),
     fontRes.arrayBuffer(),
+    monoFontRes.arrayBuffer(),
   ]);
   statEls.engineSize.textContent = formatKb(engineBuf.byteLength);
 
   engineModule = await RenderEngineModule.compile(engineBuf, platformBuf);
   fontBytes = new Uint8Array(fontBuf);
+  monoFontBytes = new Uint8Array(monoFontBuf);
 
   await mountDemo(currentDemo);
 };
@@ -123,6 +133,7 @@ const mountDemo = async (name, overrideBytes = null) => {
     return;
   }
   nextEngine.registerFont(fontBytes);
+  nextEngine.registerMonospaceFont(monoFontBytes);
 
   const nextSurface = await ZenaFxCanvasSurface.create(
     targetCanvas,

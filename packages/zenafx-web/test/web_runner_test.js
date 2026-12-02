@@ -39,6 +39,7 @@ const OPEN_SANS_FONT = path.join(
   repoRoot,
   'node_modules/@radica/base/fonts/Open Sans/Open_Sans/OpenSans-VariableFont_wdth,wght.ttf',
 );
+const MONO_FONT = path.join(pkgRoot, 'fonts/DejaVuSansMono.ttf');
 
 const findTestFont = () => {
   if (
@@ -72,6 +73,7 @@ const findTestFont = () => {
 
 let engineModule;
 let fontBytes;
+let monoFontBytes;
 
 before(async () => {
   assert.ok(
@@ -82,17 +84,24 @@ before(async () => {
     fs.existsSync(platformWasmPath),
     `Missing ${platformWasmPath}; build packages/zenafx:build:platform first`,
   );
+  assert.ok(fs.existsSync(MONO_FONT), `Missing ${MONO_FONT}`);
   engineModule = await RenderEngineModule.compile(
     fs.readFileSync(engineWasmPath),
     fs.readFileSync(platformWasmPath),
   );
   fontBytes = new Uint8Array(fs.readFileSync(findTestFont()));
+  monoFontBytes = new Uint8Array(fs.readFileSync(MONO_FONT));
 });
 
 const createEngine = async () => {
   const engine = await engineModule.instantiate();
   const faces = engine.registerFont(fontBytes);
   assert.ok(faces > 0, `expected registered font faces, got ${faces}`);
+  const monoFaces = engine.registerMonospaceFont(monoFontBytes);
+  assert.ok(
+    monoFaces > 0,
+    `expected registered monospace font faces, got ${monoFaces}`,
+  );
   return engine;
 };
 
@@ -1103,6 +1112,106 @@ suite('zenafx-web: directives.wasm component', () => {
         'expected text runs in directives demo',
       );
       assert.equal(runner.guestEntries, 1);
+    } finally {
+      runner.dispose();
+      engine.dispose();
+    }
+  });
+});
+
+suite('zenafx-web: terminal.wasm component', () => {
+  test('renders ANSI banner with monospace font, measures resize, edits cooked lines, and encodes raw VT keys', async () => {
+    const {engine, runner} = await loadComponent('terminal');
+    try {
+      runner.frame(800, 600);
+      await runner.waitForDeliveries();
+      await new Promise((r) => setTimeout(r, 20));
+      runner.frame(800, 600);
+
+      const getTexts = () =>
+        engine
+          .inspectFrame()
+          .commands.filter((c) => c.type === 'glyphs')
+          .map((c) => c.text);
+
+      const initialTexts = getTexts();
+      for (const expected of [
+        '┌',
+        'zenafx-terminal',
+        'Bold',
+        'Dim',
+        'Italic',
+        'Underline',
+        'Inverse',
+        '256-color',
+        'truecolor',
+        'ready',
+      ]) {
+        assert.ok(
+          initialTexts.some((t) => t.includes(expected)),
+          `expected ${expected} in terminal runs: ${JSON.stringify(initialTexts)}`,
+        );
+      }
+
+      // Focus the terminal viewport by clicking inside it.
+      runner.pointer({type: 'button', x: 400, y: 300, button: 0, down: true});
+      await runner.waitForDeliveries();
+      runner.pointer({type: 'button', x: 400, y: 300, button: 0, down: false});
+      await runner.waitForDeliveries();
+      runner.frame(800, 600);
+
+      const sendKey = async (key, text = null, modifiers = {}) => {
+        runner.key({
+          down: true,
+          key,
+          code: key,
+          modifiers: {
+            shift: false,
+            control: false,
+            alt: false,
+            meta: false,
+            ...modifiers,
+          },
+          repeat: false,
+          text,
+        });
+        await runner.waitForDeliveries();
+        runner.frame(800, 600);
+      };
+
+      // Type a cooked command and submit.
+      for (const ch of 'echo web-ok') {
+        await sendKey(ch, ch);
+      }
+      await sendKey('Enter');
+      assert.ok(
+        getTexts().some((t) => t.includes('echo:echo web-ok')),
+        `expected echo output, got: ${JSON.stringify(getTexts())}`,
+      );
+
+      // Enter raw mode, verify VT key encoding (`ArrowUp` -> `1b 5b 41`), then exit via Ctrl+C.
+      for (const ch of 'raw') {
+        await sendKey(ch, ch);
+      }
+      await sendKey('Enter');
+      await sendKey('ArrowUp');
+      assert.ok(
+        getTexts().some((t) => t.includes('[raw 1b 5b 41]')),
+        `expected raw VT ArrowUp sequence, got: ${JSON.stringify(getTexts())}`,
+      );
+      await sendKey('c', null, {control: true});
+      assert.ok(
+        getTexts().some((t) => t.includes('exited raw mode')),
+        `expected Ctrl+C to exit raw mode, got: ${JSON.stringify(getTexts())}`,
+      );
+
+      // Verify resize updates the `(cols x rows)` status label.
+      runner.frame(500, 320);
+      await runner.waitForDeliveries();
+      await new Promise((r) => setTimeout(r, 20));
+      runner.frame(500, 320);
+      const statusAfter = getTexts().find((t) => t.startsWith('size:')) ?? '';
+      assert.match(statusAfter, /^size:\d+x\d+ /);
     } finally {
       runner.dispose();
       engine.dispose();
