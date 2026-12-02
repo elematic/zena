@@ -154,7 +154,7 @@ function part1(steps: GrowableArray<i32>): i32 {
 }
 
 function part2(steps: GrowableArray<i32>): i32 {
-  let counts = new FixedArray<i32>(6, 0);
+  let counts = new Array.fixed(6, 0);
   for (let color in steps) {
     counts[color] += 1;
   }
