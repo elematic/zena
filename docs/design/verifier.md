@@ -77,11 +77,11 @@ functions a condition may call.
 An obligation is a condition the verifier has to show at a point in a
 body. There are three sources.
 
-| source                        | where the obligation is                   | not proved                  |
-| ----------------------------- | ----------------------------------------- | --------------------------- |
-| a `static` clause             | see below                                 | an error in a release build |
-| a cast to a refinement        | at the cast                               | the run-time check stays    |
-| an unmarked or `debug` clause | where a `static` one of its kind would be | no error; see below         |
+| source                        | where the obligation is                   | not proved               |
+| ----------------------------- | ----------------------------------------- | ------------------------ |
+| a `static` clause             | see below                                 | an error in every build  |
+| a cast to a refinement        | at the cast                               | the run-time check stays |
+| an unmarked or `debug` clause | where a `static` one of its kind would be | no error; see below      |
 
 A `static` clause produces obligations by kind:
 
@@ -585,25 +585,28 @@ what is true if the function returns.
 ### Quantifiers
 
 A condition such as "every item is at most `max`" ranges over a
-collection. The verifier needs it as a quantified formula, and a test
-build needs to run it. Both are possible when the quantifier is
-bounded:
+collection. The verifier needs it as a quantified formula, and an
+unmarked or `debug` clause needs to run it. Both are possible when the
+quantifier is bounded:
 
 ```zena
 static ensures (forall (i in 0..items.length) (items[i] <= result))
 ```
 
-A quantifier ranges over an integer range or a collection, so a `debug`
-copy of the clause is a loop. Its syntax is not settled; see
+A quantifier ranges over an integer range or a collection, so in a
+clause that runs it is a loop. Its syntax is not settled; see
 [Open questions](#open-questions).
 
 Quantifiers are the last part to build. A quantifier whose bound
 variable only indexes arrays, as above, can be decided by trying it at
 each index the formula mentions, which the solver can do without
-search over patterns. General quantifiers are not planned: solvers
-instantiate them by matching patterns, and a small edit to a program
-can change what matches, so a proof that passed can fail after an
-unrelated change. Lemmas and assertions cover many of those cases.
+search over patterns. Quantifiers over everything are not planned for
+the built-in solver: solvers instantiate them by matching patterns,
+and a small edit to a program can change what matches, so a proof that
+passed can fail after an unrelated change. Lemmas and assertions cover
+many of those cases. A condition that needs one is of the second kind
+in [Two kinds of condition](#two-kinds-of-condition): it cannot be
+run, and its proof is for a proof assistant.
 
 ## Provers
 
@@ -768,47 +771,70 @@ does not depend on what is installed.
 
 ## Builds
 
-The compiler never relies on a `static` condition it has not
-established. It establishes one in two ways: by proving it, or by
-checking it when the program runs.
+The compiler never relies on a `static` condition it has not proved,
+and no build runs one. This section is decided (2026-12-02) and not
+built: no build runs the verifier yet.
 
-| build                                     | a `static` condition                                 | when it is not proved |
-| ----------------------------------------- | ---------------------------------------------------- | --------------------- |
-| release (`zena build`, `zena run`)        | is proved, and not run                               | an error              |
-| test and debug (`zena test`, `zena -g …`) | is run as a `debug` clause is, whether proved or not | a warning             |
+### What each marker means
 
-- **A release build** has no unproved `static` condition, so the facts
-  it relies on were all proved.
-- **A test or debug build** runs every `static` condition, in the
-  builds that run `debug` clauses. A proof that is broken in the middle
-  of an edit does not stop the tests from running, and the condition is
-  still enforced. A condition can always be run, because it changes
-  nothing and its quantifiers are bounded. Lemmas and proof-only
-  statements other than `assert` are not conditions, and no build runs
-  them.
-- **Running the proved ones too** is a check on the verifier. If a
-  proved condition ever fails in a test, the proof was wrong.
+| marker   | when the program runs            | proof                                                  |
+| -------- | -------------------------------- | ------------------------------------------------------ |
+| unmarked | checked, in every build          | attempted by `zena verify`; never required             |
+| `debug`  | checked in test and debug builds | attempted; never required; relied on when it is proved |
+| `static` | never                            | required, in every build                               |
 
-With that in place the compiler can use what a `static` condition
-says:
+`static` means "prove this", and `debug` means "run this in tests".
+An earlier version of this section had test builds run every `static`
+condition in place of proving it. That works only while every
+condition can be run, and a condition will not always be: one may hold
+an unbounded quantifier or a value that exists only for proofs
+([Two kinds of condition](#two-kinds-of-condition)), and one that can
+be run may cost a pass over an array at every call.
+
+### What a build proves
+
+Every build proves the `static` conditions of the functions it
+compiles, and fails when one is not proved: `zena build`, `zena run`
+and `zena test` alike. A test build is no exception, because it relies
+on the same facts a release build does.
+
+A proof that is broken in the middle of an edit would then stop the
+tests from running. For that there is a flag (its name is open) that
+lets a build go on with the unproved conditions supposed true. It
+prints each one, and it is for the author's own loop, not for CI or a
+release. A supposition that is false can give a wrong value or a trap.
+It cannot break memory safety: WebAssembly still checks every cast and
+every index.
+
+With its `static` conditions proved, the compiler can use what they
+say:
 
 - a `static requires` narrows in the body, as an unmarked one does;
-- a cast to a refinement that is proved has no check in a release
-  build;
+- a cast to a refinement that is proved has no check;
 - an unmarked clause that is proved can lose its check, where the
   author asks for that.
 
-A build verifies the functions it compiles. `zena verify` is what a
-package's author and its CI run:
+A build attempts the `debug` clauses too, since a proved one is a fact
+that the proof of a `static` condition may need
+([Assumptions](#assumptions)). Failing to prove one is not an error.
+It does not attempt unmarked clauses: the program checks them, so what
+follows them supposes them already, and whether one could fail is
+`zena verify`'s to report.
+
+### `zena verify`
+
+`zena verify` is what a package's author and its CI run. It covers
+more than a build does: every clause, and code no program reaches yet.
+
+|               | proves                                                                      | fails when                                                                   |
+| ------------- | --------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| a build       | each `static` condition of what it compiles, and the `debug` clauses it can | a `static` condition is not proved                                           |
+| `zena verify` | every clause of what it is given, unmarked and `debug` ones included        | a `static` condition is not proved, or a clause of any kind is shown to fail |
 
 - `zena verify <paths>` verifies every function of the named
   libraries, reached or not;
 - `zena verify` with no paths verifies the package it is run in, from
   its public API ([A verified package](#a-verified-package)).
-
-It exits with an error when there is a fault: a `static` obligation
-that is not proved, or a clause of any kind that is shown to fail
-([Obligations](#obligations)).
 
 Today the command takes paths only, and verifies the functions each
 named file's exports reach. Both forms above need reachability from a
@@ -816,9 +842,29 @@ set of roots (library-proofs.md, "Roots"), and a generic function with
 no instantiation has no body to verify until stand-in type arguments
 exist.
 
-Proofs are kept in the compile cache, keyed by the function's ZIR and
-by the clauses and write bounds of what it calls. An edit to one
-function proves that function again and no other.
+### Cost, the cache and parallel proofs
+
+Most conditions cost little. The first verifier proves or breaks
+nearly every clause of its test files in milliseconds, and the whole
+command takes a fifth of a second on one of them, the compile
+included. The cost is in the rare condition the solver cannot settle,
+which runs to the limit. The limit counts the solver's conflicts, not
+time, so a build gives the same answer on a slow machine as on a fast
+one.
+
+**The cache.** A proof is kept in the compile cache under a key made
+from what it depends on: the function's ZIR, the clauses and write
+bounds of what it calls, the compiler's version and the limit. An edit
+to one function proves that function again, and its callers only when
+its clauses or what it writes changed. A condition that was not proved
+is kept too, with its report, so a second build does not run the
+solver to its limit again.
+
+**Parallel proofs.** The questions about one function do not depend on
+those about another, and each is a formula that stands by itself. The
+compile translates every body to formulas, which is cheap, and hands
+the formulas to worker copies of the command, as `zena test` runs test
+files. How formulas travel to a worker is not designed.
 
 A new version of the compiler can change the solver's search, and a
 condition that was proved within the limit may then exhaust it. The
@@ -826,6 +872,36 @@ program is still correct, and the build fails until the author adds an
 assertion or the limit is raised. Proofs that sit near the limit are
 the ones at risk, and `zena verify` reports how much of the budget
 each proof used.
+
+### Two kinds of condition
+
+A condition is ordinary Zena: an expression that reads the program's
+state with the program's own arithmetic, and that could be run. That
+is the common kind, and the built-in solver proves it. Because it can
+run, it can be tested before anyone tries to prove it, and a wrong
+specification is as common as wrong code.
+
+Later a condition may also use things that exist only for proofs:
+unbounded `forall` and `exists`, mathematical integers, sets and
+sequences as values. Such a condition cannot be run, and the built-in
+solver, which reasons about machine integers bit by bit, cannot prove
+it either. Frama-C draws the same line between its logic and the
+subset of it that can be run. Where the line falls in Zena's syntax is
+not designed ([Proof-only code](#proof-only-code)).
+
+For that second kind, and for any obligation the solver gives up on,
+the plan is to hand the obligation to a proof assistant instead of
+building a second, stronger solver. Each question is a formula with a
+meaning of its own, so it can be written out as a theorem for Lean,
+proved there by a person or an agent, and accepted by a build as a
+checked result under the same cache key. SPARK does this with Coq. A
+proof checked by a small kernel also stays proved, where a solver's
+search can time out after an unrelated change.
+
+**A cross-check.** Running a proved condition and seeing it hold is a
+test of the verifier. `zena test` can have a mode that runs the
+`static` conditions that can be run. What a `static` condition means
+does not depend on that mode.
 
 The checker also has the evaluator of pure-functions.md, which needs
 no lowering: a `static` condition it finds true is proved, one it
@@ -940,8 +1016,9 @@ function with its operations open, resolve them, and compare the
 result with the ordinary lowering (library-proofs.md, "Open
 operations"). The verifier's tests check that a clause proved in a
 library compile is not shown to fail in a program's own compile. The
-solver's test suite compares its answers with Z3's. And a test build
-runs every `static` condition, so a wrong proof fails a test.
+solver's test suite compares its answers with Z3's. And `zena test`
+can run the `static` conditions that can be run, so a wrong proof of
+one fails a test ([Two kinds of condition](#two-kinds-of-condition)).
 
 ## Alternatives considered
 
