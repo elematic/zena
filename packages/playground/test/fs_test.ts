@@ -92,18 +92,17 @@ import {join} from 'zena:string';
 
 export async function main() {
   let input = await readFile('input.txt');
+  let ids = input.split('\\n').filterMap((line) => parseI64(line.trim()));
+
   let counts = new Map<i64, i32>();
-  for (let line in input.split('\\n')) {
-    let trimmed = line.trim();
-    if (!trimmed.isEmpty) {
-      if (let (true, id) = parseI64(trimmed)) {
-        counts.update(id, (n) => n + 1, () => 1);
-      }
-    }
+  for (let id in ids) {
+    counts.update(id, (n) => n + 1, () => 1);
   }
   let top = counts.toArray().sorted((a, b) => b.value - a.value)[..3];
+  let product = top.fold(1 as i64, (product, {key}) => product * key);
+
   console.log(top.map((e) => \`\${e.key}: \${e.value}\`) |> join($, ', '));
-  console.log(\`Part 1: \${top.fold(1 as i64, (p, {key}) => p * key)}\`);
+  console.log(\`Part 1: \${product}\`);
 }
 `;
     const input = [
