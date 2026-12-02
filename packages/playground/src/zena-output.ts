@@ -8,6 +8,7 @@ import {PlaygroundConnectedElement} from './connected-element.js';
 import './zena-console.js';
 import './zena-preview.js';
 import './zena-fx-preview.js';
+import './zena-terminal.js';
 
 /**
  * An output console pane element with integrated status indicator and Run/Clear controls.
@@ -216,7 +217,8 @@ export class ZenaOutput extends PlaygroundConnectedElement {
 
     .output-body zena-console,
     .output-body zena-preview,
-    .output-body zena-fx-preview {
+    .output-body zena-fx-preview,
+    .output-body zena-terminal {
       flex: 1;
       height: 100%;
       min-height: 0;
@@ -256,6 +258,10 @@ export class ZenaOutput extends PlaygroundConnectedElement {
   @property({type: Boolean, reflect: true})
   server = false;
 
+  /** If true, enables an interactive ZenaFX shell tab (`<zena-terminal>`). */
+  @property({type: Boolean, reflect: true})
+  terminal = false;
+
   /** Whether to show the URL bar on `<zena-preview>`. */
   @property({type: Boolean, attribute: 'url-bar'})
   urlBar = false;
@@ -268,15 +274,27 @@ export class ZenaOutput extends PlaygroundConnectedElement {
   @property({type: String, attribute: 'zenafx-base-url'})
   zenafxBaseUrl = '/demos/zenafx/';
 
+  /** Base URL for `shell.wasm` and lazy `/bin/*.wasm` tools. */
+  @property({type: String, attribute: 'shell-base-url'})
+  shellBaseUrl = '/demos/shell/';
+
   @state()
-  private activeTab: 'preview' | 'console' | 'split' = 'preview';
+  private activeTab: 'preview' | 'console' | 'split' | 'terminal' = 'preview';
 
   #initializedTab = false;
 
   override willUpdate() {
-    if (!this.#initializedTab && this.server) {
-      this.#initializedTab = true;
-      this.activeTab = 'split';
+    if (!this.#initializedTab) {
+      if (this.server) {
+        this.#initializedTab = true;
+        this.activeTab = 'split';
+      } else if (this.terminal && !this.preview && !this.zenafx) {
+        this.#initializedTab = true;
+        this.activeTab = 'terminal';
+      } else if (this.preview || this.zenafx) {
+        this.#initializedTab = true;
+        this.activeTab = 'preview';
+      }
     }
   }
 
@@ -304,7 +322,12 @@ export class ZenaOutput extends PlaygroundConnectedElement {
   #onModeTabClick = (e: MouseEvent) => {
     const tab = (e.target as HTMLElement).closest('rad-tab');
     const panel = tab?.panel;
-    if (panel === 'preview' || panel === 'split' || panel === 'console') {
+    if (
+      panel === 'preview' ||
+      panel === 'split' ||
+      panel === 'terminal' ||
+      panel === 'console'
+    ) {
       this.activeTab = panel;
     }
   };
@@ -337,10 +360,15 @@ export class ZenaOutput extends PlaygroundConnectedElement {
     const status = project?.status ?? 'loading';
     const shortcutLabel = this.isMac ? '⌘↵' : 'Ctrl+Enter';
     const hasPreview = this.preview || this.zenafx || this.server;
+    const hasModeTabs = hasPreview || this.terminal;
     const showPreviewPane =
-      this.activeTab === 'preview' || this.activeTab === 'split';
+      hasPreview &&
+      (this.activeTab === 'preview' || this.activeTab === 'split');
     const showConsolePane =
-      this.activeTab === 'console' || this.activeTab === 'split';
+      !hasModeTabs ||
+      this.activeTab === 'console' ||
+      this.activeTab === 'split';
+    const showTerminalPane = this.terminal && this.activeTab === 'terminal';
 
     return html`
       ${
@@ -349,19 +377,25 @@ export class ZenaOutput extends PlaygroundConnectedElement {
               <div class="output-header">
                 <div class="output-title">
                   ${
-                    hasPreview
+                    hasModeTabs
                       ? html`
                           <rad-tab-group
                             class="mode-tabs"
                             @click=${this.#onModeTabClick}
                           >
-                            <rad-tab
-                              slot="tabs"
-                              panel="preview"
-                              ?active=${this.activeTab === 'preview'}
-                            >
-                              Preview
-                            </rad-tab>
+                            ${
+                              hasPreview
+                                ? html`
+                                    <rad-tab
+                                      slot="tabs"
+                                      panel="preview"
+                                      ?active=${this.activeTab === 'preview'}
+                                    >
+                                      Preview
+                                    </rad-tab>
+                                  `
+                                : nothing
+                            }
                             ${
                               this.server
                                 ? html`
@@ -375,6 +409,19 @@ export class ZenaOutput extends PlaygroundConnectedElement {
                                   `
                                 : nothing
                             }
+                            ${
+                              this.terminal
+                                ? html`
+                                    <rad-tab
+                                      slot="tabs"
+                                      panel="terminal"
+                                      ?active=${this.activeTab === 'terminal'}
+                                    >
+                                      Terminal
+                                    </rad-tab>
+                                  `
+                                : nothing
+                            }
                             <rad-tab
                               slot="tabs"
                               panel="console"
@@ -382,11 +429,24 @@ export class ZenaOutput extends PlaygroundConnectedElement {
                             >
                               Console
                             </rad-tab>
-                            <rad-tab-panel name="preview"></rad-tab-panel>
+                            ${
+                              hasPreview
+                                ? html`<rad-tab-panel
+                                    name="preview"
+                                  ></rad-tab-panel>`
+                                : nothing
+                            }
                             ${
                               this.server
                                 ? html`<rad-tab-panel
                                     name="split"
+                                  ></rad-tab-panel>`
+                                : nothing
+                            }
+                            ${
+                              this.terminal
+                                ? html`<rad-tab-panel
+                                    name="terminal"
                                   ></rad-tab-panel>`
                                 : nothing
                             }
@@ -485,10 +545,6 @@ export class ZenaOutput extends PlaygroundConnectedElement {
                   .zenafxBaseUrl=${this.zenafxBaseUrl}
                   ?hidden=${!showPreviewPane}
                 ></zena-fx-preview>
-                <zena-console
-                  .project=${project}
-                  ?hidden=${!showConsolePane}
-                ></zena-console>
               `
             : this.preview || this.server
               ? html`
@@ -499,13 +555,26 @@ export class ZenaOutput extends PlaygroundConnectedElement {
                     ?url-bar=${this.urlBar}
                     ?hidden=${!showPreviewPane}
                   ></zena-preview>
-                  <zena-console
-                    .project=${project}
-                    ?hidden=${!showConsolePane}
-                  ></zena-console>
                 `
-              : html`<zena-console .project=${project}></zena-console>`
+              : nothing
         }
+        ${
+          this.terminal
+            ? html`
+                <zena-terminal
+                  .project=${project}
+                  .zenafxBaseUrl=${this.zenafxBaseUrl}
+                  .shellBaseUrl=${this.shellBaseUrl}
+                  ?active=${showTerminalPane}
+                  ?hidden=${!showTerminalPane}
+                ></zena-terminal>
+              `
+            : nothing
+        }
+        <zena-console
+          .project=${project}
+          ?hidden=${!showConsolePane}
+        ></zena-console>
       </div>
     `;
   }

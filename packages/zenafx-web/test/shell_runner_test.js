@@ -25,6 +25,7 @@ import {
   MemoryFileSystem,
   RenderEngineModule,
   ZenaFxComponentRunner,
+  encodeLazyWasmStub,
 } from '../src/index.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -392,6 +393,51 @@ describe('zenafx-web: shell.wasm interactive ZenaFX shell', () => {
         localFolder.readTextSync('/local/touched.txt'),
         'written-live\n',
       );
+    } finally {
+      shell.runner.dispose();
+      shell.engine.dispose();
+    }
+  });
+
+  it('lazily resolves /bin/*.wasm stub binaries on first invocation', async () => {
+    const lazyBinFs = new MemoryFileSystem({
+      '/host-bin/changes.wasm': encodeLazyWasmStub('changes'),
+    });
+    const loadedNames = [];
+    const lazyBinaryLoader = async (name) => {
+      loadedNames.push(name);
+      return new Uint8Array(
+        fs.readFileSync(path.join(shellBinDir, `${name}.wasm`)),
+      );
+    };
+
+    const shell = await bootShell({
+      mounts: [
+        {
+          guestPath: '/host-bin',
+          rootPath: '/host-bin',
+          backend: lazyBinFs,
+          readOnly: true,
+        },
+      ],
+      lazyBinaryLoader,
+      workerFactory: createNodeWorkerFactory(),
+      useWorker: true,
+    });
+    try {
+      // Before invoking `changes`, zero binaries were fetched.
+      assert.deepEqual(loadedNames, []);
+
+      await shell.runLine('changes status');
+      await shell.waitForText(
+        (t) => t.includes('demo'),
+        'lazy changes status output',
+      );
+      await shell.waitForText(
+        (t) => t === '[ready]',
+        'ready after lazy changes run',
+      );
+      assert.deepEqual(loadedNames, ['changes']);
     } finally {
       shell.runner.dispose();
       shell.engine.dispose();

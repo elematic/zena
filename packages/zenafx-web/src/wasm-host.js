@@ -19,6 +19,43 @@
 import {isWasmComponent, parseZenaFxComponent} from './component-parser.js';
 import {WasiCliRunner} from './wasi-cli-runner.js';
 import {DescriptorType, FsError, WasiFsError} from './wasi-fs.js';
+import {createWorkerHttpBridge} from './wasi-http.js';
+
+const LAZY_WASM_PREFIX = 'ZFX_LAZY_WASM:';
+const lazyTextEncoder = new TextEncoder();
+const lazyTextDecoder = new TextDecoder();
+
+/**
+ * Encodes a lightweight stub payload representing a lazy-loaded `/bin/<name>.wasm`
+ * binary. Shell commands like `ls /bin` and tab-completion see the file immediately,
+ * while `WasmHost` fetches the real `.wasm` bytes only on first invocation.
+ *
+ * @param {string} name
+ * @returns {Uint8Array}
+ */
+export const encodeLazyWasmStub = (name) =>
+  lazyTextEncoder.encode(`${LAZY_WASM_PREFIX}${name}\n`);
+
+/**
+ * Returns the lazy binary name if `bytes` is a stub created by
+ * `encodeLazyWasmStub`, or `null` for ordinary Wasm binaries.
+ *
+ * @param {Uint8Array} bytes
+ * @returns {string | null}
+ */
+export const decodeLazyWasmStub = (bytes) => {
+  if (
+    !(bytes instanceof Uint8Array) ||
+    bytes.byteLength <= LAZY_WASM_PREFIX.length ||
+    bytes.byteLength > 256
+  ) {
+    return null;
+  }
+  const text = lazyTextDecoder.decode(bytes);
+  if (!text.startsWith(LAZY_WASM_PREFIX)) return null;
+  const name = text.slice(LAZY_WASM_PREFIX.length).trim();
+  return name.length > 0 ? name : null;
+};
 
 const SESSION_OUTCOME = Object.freeze({
   returned: 0,
@@ -514,6 +551,16 @@ export class WasmHost {
   #workerFactory;
   /** @type {boolean} */
   #useWorker;
+  /** @type {import('./wasi-http.js').HttpServerRegistry | null} */
+  #httpRegistry;
+  /** @type {((port: number, handler: any) => number) | null} */
+  #httpBindPort;
+  /** @type {((port: number) => void) | null} */
+  #httpUnbindPort;
+  /** @type {((req: any) => Promise<any>) | null} */
+  #httpClientSend;
+  /** @type {((name: string) => Promise<Uint8Array>) | null} */
+  #lazyBinaryLoader;
 
   #nextBridgeId = 1;
   /** @type {Map<number, any>} bridgeId -> bridge state */
@@ -529,6 +576,11 @@ export class WasmHost {
    *   parentStdio?: {onStdout?: (b: Uint8Array) => void, onStderr?: (b: Uint8Array) => void, onRawModeChange?: (r: boolean) => void, tty?: boolean, columns?: number, rows?: number} | null,
    *   workerFactory?: (() => any) | null,
    *   useWorker?: boolean,
+   *   httpRegistry?: import('./wasi-http.js').HttpServerRegistry | null,
+   *   httpBindPort?: ((port: number, handler: any) => number) | null,
+   *   httpUnbindPort?: ((port: number) => void) | null,
+   *   httpClientSend?: ((req: any) => Promise<any>) | null,
+   *   lazyBinaryLoader?: ((name: string) => Promise<Uint8Array>) | null,
    * }} [options]
    */
   constructor(cm, options = {}) {
@@ -538,6 +590,11 @@ export class WasmHost {
     this.#parentStdio = options.parentStdio ?? null;
     this.#workerFactory = options.workerFactory ?? null;
     this.#useWorker = options.useWorker ?? true;
+    this.#httpRegistry = options.httpRegistry ?? null;
+    this.#httpBindPort = options.httpBindPort ?? null;
+    this.#httpUnbindPort = options.httpUnbindPort ?? null;
+    this.#httpClientSend = options.httpClientSend ?? null;
+    this.#lazyBinaryLoader = options.lazyBinaryLoader ?? null;
   }
 
   /** Return all `zena:wasm/*` import namespaces for wiring into a component. */
@@ -898,13 +955,30 @@ export class WasmHost {
     const startTime = performance.now();
 
     const loadBytes = async () => {
-      if (source.kind === 'bytes') return source.bytes;
-      if (this.#fsHost === null) {
-        throw new Error(
-          `Cannot load '${source.path}': parent has no filesystem preopens`,
-        );
+      let raw;
+      if (source.kind === 'bytes') {
+        raw = source.bytes;
+      } else {
+        if (this.#fsHost === null) {
+          throw new Error(
+            `Cannot load '${source.path}': parent has no filesystem preopens`,
+          );
+        }
+        raw = await this.#fsHost.readFileByGuestPath(source.path);
       }
-      return this.#fsHost.readFileByGuestPath(source.path);
+      const lazyName = decodeLazyWasmStub(raw);
+      if (lazyName !== null) {
+        if (!this.#lazyBinaryLoader) {
+          throw new Error(
+            `Lazy binary '${lazyName}' requested, but no lazyBinaryLoader was configured`,
+          );
+        }
+        const fetched = await this.#lazyBinaryLoader(lazyName);
+        return fetched instanceof Uint8Array
+          ? fetched
+          : new Uint8Array(fetched);
+      }
+      return raw;
     };
 
     loadBytes().then(
@@ -920,7 +994,11 @@ export class WasmHost {
         const worker = this.#createWorker();
         if (worker !== null) {
           // Run in a dedicated Web Worker (or Node worker_threads adapter).
+          const httpBridge = this.#httpRegistry
+            ? createWorkerHttpBridge(worker, this.#httpRegistry)
+            : null;
           const terminateWorker = () => {
+            httpBridge?.dispose();
             try {
               worker.terminate();
             } catch {
@@ -948,6 +1026,7 @@ export class WasmHost {
           const handleMessage = (event) => {
             const msg = event && 'data' in event ? event.data : event;
             if (!msg || typeof msg !== 'object') return;
+            if (httpBridge?.handleMessage(msg)) return;
             if (msg.type === 'stdout') {
               onStdout(
                 msg.bytes instanceof Uint8Array
@@ -1047,6 +1126,10 @@ export class WasmHost {
           onStdout,
           onStderr,
           onRawModeChange: setRaw,
+          httpRegistry: this.#httpRegistry,
+          httpBindPort: this.#httpBindPort,
+          httpUnbindPort: this.#httpUnbindPort,
+          httpClientSend: this.#httpClientSend,
         });
 
         if (options.grant) {
@@ -1066,6 +1149,11 @@ export class WasmHost {
               },
             },
             useWorker: false,
+            httpRegistry: this.#httpRegistry,
+            httpBindPort: this.#httpBindPort,
+            httpUnbindPort: this.#httpUnbindPort,
+            httpClientSend: this.#httpClientSend,
+            lazyBinaryLoader: this.#lazyBinaryLoader,
           });
           runner.setExtraImports(nestedHost.allImports());
         }

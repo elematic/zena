@@ -67,7 +67,8 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
 
     :host([preview]),
     :host([zenafx]),
-    :host([server]) {
+    :host([server]),
+    :host([terminal]) {
       --zena-output-width: 45%;
     }
 
@@ -251,7 +252,9 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
     :host([vertical][zenafx]),
     :host([layout='vertical'][zenafx]),
     :host([vertical][server]),
-    :host([layout='vertical'][server]) {
+    :host([layout='vertical'][server]),
+    :host([vertical][terminal]),
+    :host([layout='vertical'][terminal]) {
       --zena-output-height: 45%;
     }
 
@@ -378,6 +381,10 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
   @property({type: Boolean, reflect: true})
   server = false;
 
+  /** Whether to enable the interactive ZenaFX shell tab (`<zena-terminal>`). */
+  @property({type: Boolean, reflect: true})
+  terminal = false;
+
   /** Whether to show the URL bar on the web preview pane. */
   @property({type: Boolean, attribute: 'url-bar'})
   urlBar = false;
@@ -389,6 +396,10 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
   /** Base URL for ZenaFX runtime assets (`runtime.js`, engine Wasm, fonts). */
   @property({type: String, attribute: 'zenafx-base-url'})
   zenafxBaseUrl = '/demos/zenafx/';
+
+  /** Base URL for `shell.wasm` and lazy `/bin/*.wasm` tools. */
+  @property({type: String, attribute: 'shell-base-url'})
+  shellBaseUrl = '/demos/shell/';
 
   @query('zena-project')
   private internalProjectEl?: ZenaProject;
@@ -775,9 +786,11 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
           ?preview=${this.preview}
           ?zenafx=${this.zenafx}
           ?server=${this.server}
+          ?terminal=${this.terminal}
           ?url-bar=${this.urlBar}
           .sandboxBaseUrl=${this.sandboxBaseUrl}
           .zenafxBaseUrl=${this.zenafxBaseUrl}
+          .shellBaseUrl=${this.shellBaseUrl}
         >
           <slot name="output-actions" slot="actions"></slot>
         </zena-output>

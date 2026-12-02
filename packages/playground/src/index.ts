@@ -12,6 +12,11 @@ export {ZenaConsole} from './zena-console.js';
 export {ZenaOutput} from './zena-output.js';
 export {ZenaPreview, parsePreviewAddress} from './zena-preview.js';
 export {ZenaFxPreview} from './zena-fx-preview.js';
+export {
+  ZenaTerminal,
+  syncProjectFilesToWorkFs,
+  collectWorkFsTextChanges,
+} from './zena-terminal.js';
 export {ZenaTabBar} from './zena-tab-bar.js';
 export {ZenaCodeExportDialog} from './zena-code-export-dialog.js';
 export {ZenaThemeSelector, THEME_OPTIONS} from './zena-theme-selector.js';
