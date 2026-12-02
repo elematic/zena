@@ -1,0 +1,47 @@
+/**
+ * Which clauses a compile left out.
+ *
+ * The verifier is handed the bodies a compile lowers, and some functions
+ * have none in a compile of libraries: a generic function waits for a
+ * type argument, a mixin's method for a class to apply it, an
+ * interface's constructor for a call. Their clauses are in the source
+ * and in no body. A caller that reports what was proved has to say what
+ * was not looked at, and `clausesWithoutBody` finds it.
+ */
+
+import {ContractClause, ContractKind} from 'compiler/ast';
+import {Program} from 'compiler/program';
+import {walkEnter} from 'compiler/visitor';
+import {Verifier} from './verify.zena';
+
+/**
+ * The `ensures` and `invariant` clauses written in `files` that no body
+ * handed to `verifier` holds, in the order of the files and of the
+ * source. `files` are paths as the compiler read them, and `program` is
+ * the program whose compile fed the verifier.
+ *
+ * A `requires` clause is left out: it is for callers to establish, and
+ * the verifier does not report on one even when it has the body.
+ */
+export function clausesWithoutBody(
+  program: Program,
+  files: GrowableArray<String>,
+  verifier: Verifier,
+): GrowableArray<ContractClause> {
+  let missing = new GrowableArray<ContractClause>();
+  for (let file in files) {
+    let unit = program.unitFor(file);
+    if (unit == null) {
+      continue;
+    }
+    walkEnter(unit.ast, (node) => {
+      if (
+        node is ContractClause && node.kind != ContractKind.Requires &&
+        !verifier.clausesSeen.has(node.id)
+      ) {
+        missing.push(node);
+      }
+    });
+  }
+  return missing;
+}

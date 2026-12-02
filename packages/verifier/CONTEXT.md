@@ -17,6 +17,8 @@ use the language as it is now.
 - `src/verify.zena`: `Verifier`, the `LoweredBodySink` that translates
   each body it is handed and asks the solver about each check, and
   `ClauseResult`, what it found.
+- `src/coverage.zena`: `clausesWithoutBody`, the clauses that are in the
+  source of the files verified and in no body the verifier was handed.
 - `src/main.zena`: the main library, which re-exports the others.
 - `test-files/`: Zena programs the tests verify.
 - `packages/cli/zena/verify.zena`, outside this package: the

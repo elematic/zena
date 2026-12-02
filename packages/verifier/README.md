@@ -41,9 +41,14 @@ src/numbers.zena:15:3: next: 'ensures (result > n)' is not proved. It fails for 
 2 clauses in 1 file: 1 proved, 1 fault
 ```
 
-The command takes files and directories. It compiles each file as an
-entry point and verifies the functions written in it that its program
-reaches, which for a library are its exports and what they call.
+The command takes files and directories. It compiles the files
+together, with no entry point, and verifies every function and class
+member written in them, whether anything calls it or not.
+
+Some functions have no body in such a compile: a generic function, a
+method of a mixin that nothing applies, and an interface's constructor.
+The command reports their clauses as not verified. They are verified
+where a program uses them.
 
 What it calls a fault depends on the clause:
 

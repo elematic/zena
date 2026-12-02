@@ -836,11 +836,11 @@ more than a build does: every clause, and code no program reaches yet.
 - `zena verify` with no paths verifies the package it is run in, from
   its public API ([A verified package](#a-verified-package)).
 
-Today the command takes paths only, and verifies the functions each
-named file's exports reach. Both forms above need reachability from a
-set of roots (library-proofs.md, "Roots"), and a generic function with
-no instantiation has no body to verify until stand-in type arguments
-exist.
+Today the command takes paths only. A function with no body in a
+compile of libraries is reported as not verified: a generic function
+until stand-in type arguments exist, and likewise a mixin's method and
+an interface's constructor (library-proofs.md, "Roots"). The form with
+no paths is not built.
 
 ### Cost, the cache and parallel proofs
 
