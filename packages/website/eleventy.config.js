@@ -6,6 +6,11 @@ import {createZenaHighlighter, renderCodeBlock} from './lib/highlight.js';
 import {configureMarkdown} from './lib/markdown.js';
 import {writeSearchIndex} from './lib/search-index.js';
 import {compressSite} from './lib/compress.js';
+import {
+  localSvgSocialPath,
+  rasterizeSocialImages,
+  socialImageUrlPath,
+} from './lib/social-images.js';
 import {writeShellStdlibManifest} from './lib/shell-stdlib.js';
 import {extractOutline} from './lib/toc.js';
 import {containsActive, flattenSidebar, sidebarFor} from './lib/sidebar.js';
@@ -112,6 +117,7 @@ const bundleAssets = async () => {
 
 export default async function (eleventyConfig) {
   const highlighter = await createZenaHighlighter();
+  const svgSocialImages = new Set();
 
   /* Markdown ------------------------------------------------------------- */
 
@@ -183,6 +189,14 @@ export default async function (eleventyConfig) {
   /* Search index & precompression ---------------------------------------- */
 
   eleventyConfig.on('eleventy.after', async ({dir, results}) => {
+    if (svgSocialImages.size > 0) {
+      const written = await rasterizeSocialImages(
+        svgSocialImages,
+        'src/public',
+        dir.output,
+      );
+      console.log(`[zena] rasterized social images: ${written.length} png`);
+    }
     const count = await writeSearchIndex(dir.output, results);
     console.log(`[zena] search index: ${count} sections`);
     if (process.env.ELEVENTY_RUN_MODE === 'build') {
@@ -246,6 +260,18 @@ export default async function (eleventyConfig) {
     'isoDate',
     (value) => new Date(value).toISOString().split('T')[0],
   );
+
+  /**
+   * Rewrites local `.svg` hero/social images to `.png` for Open Graph / Twitter
+   * meta tags and queues them for rasterization during the Eleventy build.
+   */
+  eleventyConfig.addFilter('socialImage', (url) => {
+    const svgPath = localSvgSocialPath(url);
+    if (svgPath) {
+      svgSocialImages.add(svgPath);
+    }
+    return socialImageUrlPath(url);
+  });
 
   /** Resolves a URL to an absolute URL using the site base URL if relative. */
   eleventyConfig.addFilter(
