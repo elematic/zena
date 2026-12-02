@@ -148,7 +148,7 @@ This document tracks completed work and planned features. For project instructio
     checkpoints, completed-as-cancelled, the `cancel` clause,
     `shielded`, cancel-wakes-parked-frames, the `TaskGroup` core
     (spawn/join, first failure cancels siblings),
-    `CancelScope.detached()`, the whole-program gate (async without a
+    `AsyncScope.detached()`, the whole-program gate (async without a
     way to cancel carries none of the machinery), `TaskGroup.race`
     (loser-cancelling), `FutureClaim` (counted consumer interest), and
     generator disposal.
@@ -221,7 +221,7 @@ await x` pays the bare-value queue hop for nothing — return
     the remainder through a settable handler, loud by default. 8. **`async { ... }` blocks** — an expression of type `Future<T>`
     desugaring to an immediately-called async function expression,
     for awaiting inside sync contexts. 9. **JS interop**: Zena async exports surfacing as Promises, and
-    the `AbortSignal` ↔ `CancelScope` bridge in both directions
+    the `AbortSignal` ↔ `AsyncScope` bridge in both directions
     (a signal cancels a scope; a scope hands `fetch` a signal). 10. ~~WASI p3 as the
     primary parker, retiring `poll_oneoff`~~ — done: `time/component.zena` arms a
     `wasi:clocks` `wait-for`, and preview 1 and `Parker` are gone.

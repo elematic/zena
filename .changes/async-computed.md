@@ -1,4 +1,4 @@
-## stdlib
+## compiler
 
 ### Added
 
@@ -12,7 +12,7 @@
   `signal` depends on has a run in flight. A computed or effect that
   calls it runs again when such a run starts or settles, also when no
   value changes.
-- `TaskGroup.observing(reads)` and `CancelScope.reads` in `zena:async`:
+- `TaskGroup.observing(reads)` and `AsyncScope.reads` in `zena:async`:
   a group whose members report signal reads to a `ReadObserver`.
 
 ### Changed

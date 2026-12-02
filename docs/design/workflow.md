@@ -146,7 +146,7 @@ uses, made explicit as a datatype.
 host capabilities; it schedules steps in dependency order with bounded
 parallelism on a `TaskGroup`, consults the cache before running anything,
 and returns a result carrying the new state. Cancellation uses the
-standard `CancelScope` machinery: cancelling the run cancels in-flight
+standard `AsyncScope` machinery: cancelling the run cancels in-flight
 callbacks and stops services in reverse dependency order. Failure policy
 (fail fast vs. build as much as possible) is a run option.
 

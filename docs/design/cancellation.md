@@ -98,9 +98,11 @@ enforce by hierarchy or convention.
 
 ## Scopes
 
-`CancelScope` is a class in `zena:async`. A scope holds a
+`AsyncScope` is a class in `zena:async`. A scope holds a
 level-triggered cancelled flag and a parent link; cancelling a scope
-marks it and every descendant. Code running inside a scope can read it
+marks it and every descendant. It also holds `reads`, the observer of
+signal reads described under "Signals and async computeds", which is why
+its name does not say "cancel". Code running inside a scope can read it
 and nothing more: `isCancelled` is its only public member. Creating a
 scope and cancelling it are operations of `TaskGroup`, described under
 "The cancel capability" below.
@@ -167,7 +169,7 @@ settling ([async-runtime-shape.md](async-runtime-shape.md)): the
 object that flows down to the work is read-only, and the object that
 can act on the work stays with whoever created it.
 
-- `CancelScope` is read-only. Its public surface is `isCancelled`.
+- `AsyncScope` is read-only. Its public surface is `isCancelled`.
   `cancel`, `run`, `detached`, and the public constructor are removed;
   the constructors become symbol-keyed, with symbols `zena:async` does
   not export, so only the library creates scopes. The symbol-keyed
@@ -547,10 +549,8 @@ value.
 That asks one thing of the scope design: a queue per scope. Frames
 bound to a scope would schedule their continuations onto that scope's
 queue, and the synchronous call would create a scope, start the body
-under it, and drain that queue. The ambient record installed at the
-two sites already carries the scope, so a queue is one more field on
-it, and `CancelScope` would then want a broader name such as
-`AsyncScope`. Creating the scope and running the drain is an operation
+under it, and drain that queue. A queue is one more field on the
+scope, beside `reads`. Creating the scope and running the drain is an operation
 of whatever creates scopes, which is one more reason to keep scope
 creation on the group. Such a program also needs the scope machinery
 installed without any cancel cause, so the gate would gain a second
@@ -598,7 +598,7 @@ the caller, not a directive to unwind.
 1. **The tag.** A second exception tag; finalizer and `using` regions
    catch both; `step()`'s failure capture distinguishes them.
    Compiler-internal, no syntax.
-2. **Scopes and delivery.** `CancelScope`, the two ambient
+2. **Scopes and delivery.** `AsyncScope`, the two ambient
    save/restore sites, the frame's scope field, checkpoint tests,
    completed-as-cancelled at the boundary. Stdlib plus the split
    passes.
@@ -612,7 +612,7 @@ the caller, not a directive to unwind.
    scope machinery, the `for`-in exit finalizer drives a suspended
    frame's delivery, and `yield` inside `finally` became an error so
    finalizers always run to completion.
-6. **The cancel capability.** `CancelScope` loses `cancel`, `run`,
+6. **The cancel capability.** `AsyncScope` loses `cancel`, `run`,
    `detached`, and its public constructor; `TaskGroup` gains
    `detached()` and becomes the only creator of scopes;
    `raiseCancellation` stops being exported; `Task.run` and
@@ -646,8 +646,8 @@ the caller, not a directive to unwind.
   public creator of scopes is a second surface to keep sound. If a
   consumer appears that needs a cancellable scope and cannot afford a
   group, that class can be split out of `TaskGroup` without changing
-  `CancelScope`.
-- **A child-scope method on `CancelScope`.** `scope.child()` returning
+  `AsyncScope`.
+- **A child-scope method on `AsyncScope`.** `scope.child()` returning
   a controller would let code parent new work to any scope it holds a
   reference to. It grants nothing dangerous, since the new scope is
   cancelled only when its parent is, but it is a second creation path
