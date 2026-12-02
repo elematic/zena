@@ -1,0 +1,253 @@
+/**
+ * Composite `Filesystem` that layers mounted host `Filesystem` prefixes
+ * (such as `/work` or `/local` from WASI 0.3 preopens) over an in-memory
+ * `VirtualFilesystem`.
+ *
+ * Works identically under native `zfx --dir <host>::/local` and in the browser
+ * (e.g. a `MemoryFileSystem` for `/work` upload/download or a
+ * `FileSystemAccessBackend` for `/local` via `showDirectoryPicker()`).
+ */
+
+import {Future} from 'zena:async';
+import {HashSet} from 'zena:collections';
+import {
+  DirEntry,
+  FileStat,
+  FileType,
+  Filesystem,
+  GlobOptions,
+  VirtualFilesystem,
+} from 'zena:fs';
+import {AbsolutePath, Path} from 'zena:path';
+
+type MountEntry = {
+  prefix: String,
+  fs: Filesystem,
+};
+
+function matchesPrefix(abs: String, prefix: String): boolean {
+  if (abs == prefix) {
+    return true;
+  }
+  if (prefix == '/') {
+    return true;
+  }
+  return abs.length > prefix.length
+    && abs.startsWith(prefix)
+    && abs.getByteAt(prefix.length) == 47;
+}
+
+function topLevelName(prefix: String): String? {
+  if (prefix.length <= 1 || prefix.getByteAt(0) != 47) {
+    return null;
+  }
+  let rest = prefix.sliceBytes(1, prefix.length);
+  var i = 0;
+  while (i < rest.length) {
+    if (rest.getByteAt(i) == 47) {
+      return null;
+    }
+    i += 1;
+  }
+  return rest;
+}
+
+/**
+ * Shell filesystem combining an in-memory `VirtualFilesystem` base with
+ * optional host-mounted subtrees (longest-prefix routing).
+ */
+export final class MountedFilesystem implements Filesystem {
+  #base: VirtualFilesystem;
+  #mounts = new GrowableArray<MountEntry>();
+  var #cwd: AbsolutePath;
+
+  new(base: VirtualFilesystem = new VirtualFilesystem({cwd: new AbsolutePath('/work')}))
+    : #base = base,
+      #cwd = base.cwd {}
+
+  /** Direct access to the underlying in-memory base (for `/bin`, `/tmp`, etc.). */
+  base: VirtualFilesystem {
+    get {
+      return this.#base;
+    }
+  }
+
+  /** Current working directory of the shell. */
+  cwd: AbsolutePath {
+    get {
+      return this.#cwd;
+    }
+  }
+
+  /** Change the current working directory. */
+  chdir(dir: AbsolutePath): void {
+    this.#cwd = dir;
+  }
+
+  /**
+   * Mount `fs` at absolute prefix `prefix` (e.g. `/work` or `/local`).
+   * Operations on `prefix` and any path under `prefix/` delegate to `fs`.
+   */
+  mount(prefix: String, fs: Filesystem): void {
+    var i = 0;
+    while (i < this.#mounts.length) {
+      if (this.#mounts[i].prefix == prefix) {
+        this.#mounts[i] = {prefix, fs};
+        return;
+      }
+      i += 1;
+    }
+    this.#mounts.push({prefix, fs});
+  }
+
+  /** Whether `prefix` is currently mounted to an external `Filesystem`. */
+  hasMount(prefix: String): boolean {
+    for (let m in this.#mounts) {
+      if (m.prefix == prefix) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #resolvePath(path: Path): AbsolutePath {
+    if (path is AbsolutePath) {
+      return path;
+    }
+    if (path.value.startsWith('/')) {
+      return new AbsolutePath(path.value);
+    }
+    if (this.#cwd.value == '/') {
+      return new AbsolutePath(`/${path.value}`);
+    }
+    return new AbsolutePath(`${this.#cwd.value}/${path.value}`);
+  }
+
+  #targetFor(abs: AbsolutePath): Filesystem {
+    var best: MountEntry? = null;
+    var bestLen = -1;
+    for (let m in this.#mounts) {
+      if (matchesPrefix(abs.value, m.prefix) && m.prefix.length > bestLen) {
+        best = m;
+        bestLen = m.prefix.length;
+      }
+    }
+    return best?.fs ?? this.#base;
+  }
+
+  /** Create `dir` and any missing parent directories on its owning mount. */
+  async mkdirp(dir: AbsolutePath): Future<void> {
+    if (dir.value == '/' || await this.isDirectory(dir)) {
+      return;
+    }
+    let parts = dir.value.split('/');
+    var cur = '';
+    for (let seg in parts) {
+      if (seg.length == 0) {
+        continue;
+      }
+      cur = `${cur}/${seg}`;
+      let p = new AbsolutePath(cur);
+      if (!await this.isDirectory(p)) {
+        await this.mkdir(p);
+      }
+    }
+  }
+
+  async readFile(path: Path): Future<String> {
+    let abs = this.#resolvePath(path);
+    return await this.#targetFor(abs).readFile(abs);
+  }
+
+  async readFileBytes(path: Path): Future<FixedArray<u8>> {
+    let abs = this.#resolvePath(path);
+    return await this.#targetFor(abs).readFileBytes(abs);
+  }
+
+  async writeFile(path: Path, content: String): Future<void> {
+    let abs = this.#resolvePath(path);
+    await this.#targetFor(abs).writeFile(abs, content);
+  }
+
+  async writeFileBytes(path: Path, content: FixedArray<u8>): Future<void> {
+    let abs = this.#resolvePath(path);
+    await this.#targetFor(abs).writeFileBytes(abs, content);
+  }
+
+  async listDir(path: Path): Future<Array<DirEntry>> {
+    let abs = this.#resolvePath(path);
+    let entries = await this.#targetFor(abs).listDir(abs);
+    if (abs.value != '/' || this.#mounts.length == 0) {
+      return entries;
+    }
+    let seen = new HashSet<String>();
+    let merged = new GrowableArray<DirEntry>(entries.length + this.#mounts.length);
+    for (let e in entries) {
+      seen.add(e.name);
+      merged.push(e);
+    }
+    for (let m in this.#mounts) {
+      let name = topLevelName(m.prefix);
+      if (name != null && !seen.has(name)) {
+        seen.add(name);
+        merged.push({name: name, fileType: FileType.Directory});
+      }
+    }
+    return merged;
+  }
+
+  async exists(path: Path): Future<boolean> {
+    let abs = this.#resolvePath(path);
+    return await this.#targetFor(abs).exists(abs);
+  }
+
+  async isFile(path: Path): Future<boolean> {
+    let abs = this.#resolvePath(path);
+    return await this.#targetFor(abs).isFile(abs);
+  }
+
+  async isDirectory(path: Path): Future<boolean> {
+    let abs = this.#resolvePath(path);
+    return await this.#targetFor(abs).isDirectory(abs);
+  }
+
+  async mkdir(path: Path): Future<void> {
+    let abs = this.#resolvePath(path);
+    await this.#targetFor(abs).mkdir(abs);
+  }
+
+  async unlink(path: Path): Future<void> {
+    let abs = this.#resolvePath(path);
+    await this.#targetFor(abs).unlink(abs);
+  }
+
+  async rmdir(path: Path): Future<void> {
+    let abs = this.#resolvePath(path);
+    await this.#targetFor(abs).rmdir(abs);
+  }
+
+  async rename(from: Path, to: Path): Future<void> {
+    let absFrom = this.#resolvePath(from);
+    let absTo = this.#resolvePath(to);
+    let srcFs = this.#targetFor(absFrom);
+    let dstFs = this.#targetFor(absTo);
+    if (srcFs === dstFs) {
+      await srcFs.rename(absFrom, absTo);
+      return;
+    }
+    // Cross-mount move: copy regular file bytes then unlink source.
+    let bytes = await srcFs.readFileBytes(absFrom);
+    await dstFs.writeFileBytes(absTo, bytes);
+    await srcFs.unlink(absFrom);
+  }
+
+  async stat(path: Path): Future<FileStat> {
+    let abs = this.#resolvePath(path);
+    return await this.#targetFor(abs).stat(abs);
+  }
+
+  async glob(pattern: String, options: GlobOptions | null = null): Future<Array<Path>> {
+    let base = if (options != null) this.#resolvePath(options.cwd) else this.#cwd;
+    return await this.#targetFor(base).glob(pattern, options);
+  }
+}

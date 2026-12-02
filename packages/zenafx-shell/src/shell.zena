@@ -13,6 +13,7 @@ import {HashMap} from 'zena:collections';
 import {StringBuilder} from 'zena:core';
 import {FileType, FsError, VirtualFilesystem} from 'zena:fs';
 import {AbsolutePath} from 'zena:path';
+import {MountedFilesystem} from './mounted_fs.zena';
 import {
   CommandSpec,
   ListConnector,
@@ -53,13 +54,23 @@ export interface CommandRunner {
 }
 
 export type ShellOptions = {
-  fs?: VirtualFilesystem,
+  fs?: MountedFilesystem | VirtualFilesystem,
   runner?: CommandRunner,
   writeOut?: (chunk: String) => void,
   writeErr?: (chunk: String) => void,
   onClear?: () => void,
   onExit?: (code: i32) => void,
 };
+
+function wrapShellFs(fs: MountedFilesystem | VirtualFilesystem | null) {
+  if (fs == null) {
+    return new MountedFilesystem();
+  }
+  if (fs is MountedFilesystem) {
+    return fs;
+  }
+  return new MountedFilesystem(fs);
+}
 
 function sortStrings(items: GrowableArray<String>) {
   let arr = new FixedArray<String>(items.length, '');
@@ -198,9 +209,9 @@ function isBuiltinName(name: String) {
   return false;
 }
 
-/** Interactive shell state and execution engine over a `VirtualFilesystem`. */
+/** Interactive shell state and execution engine over a `MountedFilesystem`. */
 export class Shell {
-  fs: VirtualFilesystem;
+  fs: MountedFilesystem;
   env = new HashMap<String, String>();
   var lastExitCode: i32 = 0;
   var #running: boolean = false;
@@ -210,7 +221,7 @@ export class Shell {
   #onClear: (() => void) | null;
   #onExit: ((code: i32) => void) | null;
 
-  new(options: ShellOptions = {}) : fs = options.fs ?? new VirtualFilesystem({cwd: new AbsolutePath('/work')}),
+  new(options: ShellOptions = {}) : fs = wrapShellFs(options.fs ?? null),
       #runner = options.runner ?? null,
       #writeOut = options.writeOut ?? ((_: String) => {}),
       #writeErr = options.writeErr ?? ((_: String) => {}),
@@ -826,7 +837,7 @@ export class Shell {
       let target = this.resolvePath(raw);
       try {
         if (recursive) {
-          this.fs.addDir(target);
+          await this.fs.mkdirp(target);
         } else {
           await this.fs.mkdir(target);
         }
@@ -922,7 +933,7 @@ export class Shell {
   async #copyRecursive(src: AbsolutePath, dst: AbsolutePath): Future<void> {
     let info = await this.fs.stat(src);
     if (info.fileType == FileType.Directory) {
-      this.fs.addDir(dst);
+      await this.fs.mkdirp(dst);
       let entries = await this.fs.listDir(src);
       for (let e in entries) {
         await this.#copyRecursive(joinAbs(src, e.name), joinAbs(dst, e.name));
