@@ -810,4 +810,60 @@ suite('@zena-lang/compiler primary exports and bundled stdlib', () => {
       `expected recovery check to complete quickly, took ${elapsedMs.toFixed(1)}ms`,
     );
   });
+
+  test('compiles a zena-component binary via compileToComponent', async () => {
+    const compCompiler = await createCompiler({target: 'zena-component'});
+    const bytes = await compCompiler.compileToComponent(
+      '/hello_comp.zena',
+      'export function main(): void {\n  console.log("hi");\n}\n',
+      {target: 'zena-component'},
+    );
+    assert.ok(bytes, 'expected component bytes');
+    // Wasm Component header: \0asm + version 0x0d 0x00 + layer 0x01 0x00
+    assert.deepStrictEqual(
+      [...bytes.slice(0, 8)],
+      [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00],
+    );
+  });
+
+  test('compiles a ZenaFX component against a declared WIT world', async () => {
+    const repoRoot = resolve(__dirname, '../../..');
+    const stdlibRoot = resolve(repoRoot, 'packages/stdlib/zena');
+    const fxCompiler = await createCompiler({
+      target: 'component',
+      stdlibRoot,
+      stdlibUrl: null,
+      workspaceRoot: repoRoot,
+      readFile: (path) => {
+        try {
+          return readFileSync(path, 'utf8');
+        } catch {
+          return undefined;
+        }
+      },
+      listDir: (path) => {
+        try {
+          return readdirSync(path);
+        } catch {
+          return undefined;
+        }
+      },
+    });
+    const buttonPath = resolve(repoRoot, 'examples/zenafx/button/main.zena');
+    const buttonSrc = readFileSync(buttonPath, 'utf8');
+    const buttonWit = readFileSync(
+      resolve(repoRoot, 'examples/zenafx/button.wit'),
+      'utf8',
+    );
+    const bytes = await fxCompiler.compileToComponent(buttonPath, buttonSrc, {
+      target: 'component',
+      witSource: buttonWit,
+      worldName: 'app',
+    });
+    assert.ok(bytes, 'expected ZenaFX component bytes');
+    assert.deepStrictEqual(
+      [...bytes.slice(0, 8)],
+      [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00],
+    );
+  });
 });

@@ -21,6 +21,23 @@ import {unindent} from './util.js';
 
 const CHECK_DEBOUNCE_MS = 250;
 
+/**
+ * Default WIT world used when compiling a ZenaFX playground that does not
+ * provide its own `.wit` file.
+ */
+export const DEFAULT_ZENAFX_WIT = `package zenafx:playground@0.1.0;
+
+world app {
+  import zenafx:host/scene@0.1.0;
+  import zenafx:host/style@0.1.0;
+  import wasi:clocks/monotonic-clock@0.3.0;
+  import wasi:cli/stdout@0.3.0;
+  import wasi:cli/stderr@0.3.0;
+
+  export zenafx:host/app@0.1.0;
+}
+`;
+
 const extensionToMimeType = (filename: string): string | undefined => {
   const dotIndex = filename.lastIndexOf('.');
   const ext =
@@ -168,6 +185,18 @@ export class ZenaProject extends LitElement {
   @property({type: Boolean})
   preview = false;
 
+  /** Whether this project compiles and renders a ZenaFX UI component. */
+  @property({type: Boolean})
+  zenafx = false;
+
+  /** Whether this project compiles and runs a `zena:http` server component. */
+  @property({type: Boolean})
+  server = false;
+
+  /** Base URL for ZenaFX runtime assets (`runtime.js`, engine Wasm, fonts, `zenafx-ui.json`). */
+  @property({type: String, attribute: 'zenafx-base-url'})
+  zenafxBaseUrl = '/demos/zenafx/';
+
   /** Current execution / compilation status. */
   @state()
   status: PlaygroundStatus = 'loading';
@@ -208,11 +237,11 @@ export class ZenaProject extends LitElement {
     Promise<Uint8Array<ArrayBuffer> | null>
   >();
   private workerReadyDeferred = Promise.withResolvers<void>();
+  private workerInitialized = false;
 
   override connectedCallback() {
     super.connectedCallback();
     this.#initMutationObserver();
-    this.#initWorker();
   }
 
   override disconnectedCallback() {
@@ -223,6 +252,7 @@ export class ZenaProject extends LitElement {
     }
     this.worker?.terminate();
     this.worker = undefined;
+    this.workerInitialized = false;
   }
 
   override firstUpdated(_changedProperties: PropertyValues) {
@@ -230,6 +260,7 @@ export class ZenaProject extends LitElement {
     if (!this._isUserProvidedFiles && this._files.length === 0) {
       this.#parseScriptsFromDom();
     }
+    this.#initWorker();
   }
 
   override updated(changedProperties: PropertyValues) {
@@ -242,6 +273,19 @@ export class ZenaProject extends LitElement {
           detail: {diagnostics: this.diagnostics},
         }),
       );
+    }
+    if (
+      this.workerInitialized &&
+      (changedProperties.has('zenafx') ||
+        changedProperties.has('server') ||
+        changedProperties.has('zenafxBaseUrl'))
+    ) {
+      this.worker?.terminate();
+      this.worker = undefined;
+      this.compiledWasmCache.clear();
+      this.status = 'loading';
+      this.#dispatchStatusChanged();
+      this.#initWorker();
     }
   }
 
@@ -439,8 +483,24 @@ export class ZenaProject extends LitElement {
     this.scheduleCheck(0, false);
   }
 
+  #normalizedZenafxBaseUrl(): URL {
+    const base =
+      typeof window !== 'undefined'
+        ? window.location.href
+        : 'http://localhost/';
+    const url = new URL(this.zenafxBaseUrl, base);
+    if (!url.pathname.endsWith('/')) {
+      url.pathname += '/';
+    }
+    return url;
+  }
+
   #initWorker() {
+    this.workerInitialized = true;
     this.workerReadyDeferred = Promise.withResolvers<void>();
+    if (typeof Worker === 'undefined') {
+      return;
+    }
     try {
       this.worker = new Worker(
         new URL('./worker/compiler-worker.js', import.meta.url),
@@ -456,10 +516,21 @@ export class ZenaProject extends LitElement {
         this.#dispatchStatusChanged();
       };
 
-      this.worker.postMessage({
+      const initRequest: WorkerRequest = {
         type: 'init',
         wasmUrl: this.wasmUrl,
-      } satisfies WorkerRequest);
+      };
+      if (this.zenafx) {
+        initRequest.target = 'component';
+        initRequest.workspaceRoot = '/workspace';
+        initRequest.extraFilesUrl = new URL(
+          'zenafx-ui.json',
+          this.#normalizedZenafxBaseUrl(),
+        ).href;
+      } else if (this.server) {
+        initRequest.target = 'zena-component';
+      }
+      this.worker.postMessage(initRequest);
     } catch (err) {
       this.status = 'error';
       this.#addLog(
@@ -814,6 +885,67 @@ export class ZenaProject extends LitElement {
     } satisfies WorkerRequest);
   }
 
+  /** Returns the entry `.zena` filename for this project. */
+  getEntryFilename(): string | undefined {
+    return this.getEntryFile();
+  }
+
+  /**
+   * Returns a project-supplied `.wit` document if one exists, or
+   * {@link DEFAULT_ZENAFX_WIT} when in ZenaFX mode.
+   */
+  getWitSource(): string | undefined {
+    const witFile = this._files.find((f) => f.name.endsWith('.wit'));
+    if (witFile) return witFile.content;
+    return this.zenafx ? DEFAULT_ZENAFX_WIT : undefined;
+  }
+
+  /**
+   * Compiles a `.zena` file to a WebAssembly component (`component` or
+   * `zena-component`), optionally against a WIT world.
+   */
+  async compileComponent(
+    filename?: string,
+    options?: {target?: string; witSource?: string; worldName?: string},
+  ): Promise<Uint8Array<ArrayBuffer> | null> {
+    const entry = filename ?? this.getEntryFile();
+    if (!entry) return null;
+    const target =
+      options?.target ?? (this.zenafx ? 'component' : 'zena-component');
+    const witSource =
+      options?.witSource ?? (this.zenafx ? this.getWitSource() : undefined);
+    const worldName = options?.worldName ?? (witSource ? 'app' : undefined);
+    const cacheKey = `${target}::${worldName ?? ''}::${entry}`;
+    const cached = this.compiledWasmCache.get(cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const promise = (async () => {
+      await this.workerReadyDeferred.promise;
+      if (!this.worker) return null;
+      const files = this.getAllFiles();
+      const source = files[entry];
+      if (source === undefined) return null;
+
+      const id = this.nextRequestId++;
+      return new Promise<Uint8Array<ArrayBuffer> | null>((resolve) => {
+        this.pendingCompiles.set(id, resolve);
+        this.worker!.postMessage({
+          type: 'compile',
+          id,
+          path: entry,
+          source,
+          files,
+          target,
+          witSource,
+          worldName,
+        } satisfies WorkerRequest);
+      });
+    })();
+    this.compiledWasmCache.set(cacheKey, promise);
+    return promise;
+  }
+
   /**
    * Compiles a `.zena` file in the project to a WebAssembly binary (`Uint8Array`).
    */
@@ -897,8 +1029,26 @@ export class ZenaProject extends LitElement {
     };
   }
 
-  /** Compiles and runs the current source (or reloads the preview iframe). */
+  /** Compiles and runs the current source (or reloads the preview / ZenaFX / server). */
   run() {
+    if (this.zenafx) {
+      this.dispatchEvent(
+        new CustomEvent('reload-zenafx', {
+          bubbles: true,
+          composed: true,
+        }),
+      );
+      return;
+    }
+    if (this.server) {
+      this.dispatchEvent(
+        new CustomEvent('reload-server', {
+          bubbles: true,
+          composed: true,
+        }),
+      );
+      return;
+    }
     if (this.preview) {
       this.scheduleCheck(0, false);
       this.dispatchEvent(

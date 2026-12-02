@@ -91,6 +91,9 @@ export class ZenaFxComponentRunner {
   /** @type {import('./platform-runtime.js').PlatformRuntime | null} */
   #platform = null;
   #onWake;
+  #onStdout;
+  #onStderr;
+  #onTrap;
   #clipboard;
   #disposed = false;
 
@@ -152,6 +155,9 @@ export class ZenaFxComponentRunner {
     this.#platformModule =
       options.platformModule ?? engine.platformModule ?? null;
     this.#onWake = options.onWake ?? (() => {});
+    this.#onStdout = options.onStdout ?? null;
+    this.#onStderr = options.onStderr ?? null;
+    this.#onTrap = options.onTrap ?? null;
     this.#clipboard = options.clipboard ?? createMemoryClipboard();
 
     this.#readyPromise = new Promise((resolve, reject) => {
@@ -163,11 +169,11 @@ export class ZenaFxComponentRunner {
 
     this.#cm = new CmAsyncRuntime({
       onTrap: (err) => {
+        const error = err instanceof Error ? err : new Error(String(err));
         if (!this.#ready) {
-          this.#readyReject(
-            err instanceof Error ? err : new Error(String(err)),
-          );
+          this.#readyReject(error);
         }
+        this.#onTrap?.(error);
       },
     });
 
@@ -313,6 +319,20 @@ export class ZenaFxComponentRunner {
       'zenafx:host/style@0.1.0': this.#styleImports(),
       'zenafx:host/events@0.1.0': this.#eventsImports(),
       'wasi:clocks/monotonic-clock@0.3.0': this.#clockImports(),
+      'wasi:cli/stdout@0.3.0': this.#outputImports((bytes) => {
+        if (this.#onStdout) {
+          this.#onStdout(bytes);
+        } else {
+          console.log(new TextDecoder().decode(bytes));
+        }
+      }),
+      'wasi:cli/stderr@0.3.0': this.#outputImports((bytes) => {
+        if (this.#onStderr) {
+          this.#onStderr(bytes);
+        } else {
+          console.error(new TextDecoder().decode(bytes));
+        }
+      }),
     };
 
     if (this.#allowEnv) {
@@ -787,6 +807,27 @@ export class ZenaFxComponentRunner {
       'wait-until': (whenNs) => {
         const diffMs = Number(BigInt.asUintN(64, whenNs) - nowNs()) / 1_000_000;
         return cm.startTimerSubtask(Math.max(0, diffMs));
+      },
+    };
+  }
+
+  #outputImports(onChunk) {
+    const cm = this.#cm;
+    return {
+      'write-via-stream': (dataStreamHandle) => {
+        const futureHandle = cm.createHostFuture((mem, _realloc, ptr) => {
+          new DataView(mem.buffer).setUint8(ptr >>> 0, 0);
+        });
+        cm.attachGuestByteStreamConsumer(
+          dataStreamHandle,
+          (bytes) => {
+            onChunk(bytes);
+          },
+          () => {
+            cm.resolveHostFuture(futureHandle, null);
+          },
+        );
+        return futureHandle;
       },
     };
   }

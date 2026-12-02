@@ -225,6 +225,13 @@ export interface CompilerExports extends WebAssembly.Exports {
     source: unknown,
     target: unknown,
   ): Promise<unknown>;
+  compileToComponent?(
+    path: unknown,
+    source: unknown,
+    target: unknown,
+    witSource: unknown,
+    worldName: unknown,
+  ): Promise<unknown>;
   format(source: unknown): unknown;
   getByteArrayLength(bytes: unknown): number;
   getByteArrayByte(bytes: unknown, index: number): number;
@@ -826,6 +833,44 @@ export class ZenaCompiler {
             this.#writeString(path),
             this.#writeString(srcText),
           );
+    return this.#readByteArray(handle);
+  }
+
+  /**
+   * Compiles a document to a WebAssembly component binary (`component` or
+   * `zena-component`), optionally against an explicit WIT document and world.
+   */
+  async compileToComponent(
+    path: string,
+    source?: string,
+    options?: {target?: string; witSource?: string; worldName?: string},
+  ): Promise<Uint8Array<ArrayBuffer> | null> {
+    if (source !== undefined) {
+      this.openDocument(path, source);
+    }
+    const srcText = await this.#sourceOf(path);
+    const target = options?.target ?? 'zena-component';
+    const witSource = options?.witSource ?? '';
+    const worldName = options?.worldName ?? '';
+    const handle = this.#exports.compileToComponent
+      ? await this.#exports.compileToComponent(
+          this.#writeString(path),
+          this.#writeString(srcText),
+          this.#writeString(target),
+          this.#writeString(witSource),
+          this.#writeString(worldName),
+        )
+      : this.#exports.compileToWasmForTarget
+        ? await this.#exports.compileToWasmForTarget(
+            this.#writeString(path),
+            this.#writeString(srcText),
+            this.#writeString(target),
+          )
+        : null;
+    return this.#readByteArray(handle);
+  }
+
+  #readByteArray(handle: unknown): Uint8Array<ArrayBuffer> | null {
     if (!handle) {
       return null;
     }

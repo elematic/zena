@@ -12,6 +12,7 @@ import {
   socialImageUrlPath,
 } from './lib/social-images.js';
 import {writeShellStdlibManifest} from './lib/shell-stdlib.js';
+import {writeZenaFxUiManifest} from './lib/zenafx-ui-manifest.js';
 import {extractOutline} from './lib/toc.js';
 import {containsActive, flattenSidebar, sidebarFor} from './lib/sidebar.js';
 import {
@@ -90,6 +91,7 @@ const bundleAssets = async () => {
       {in: WEB_UI_ENTRY, out: 'sandbox/vendor/wasm-web-ui'},
       {in: LIT_HTML_ENTRY, out: 'sandbox/vendor/lit-html'},
       {in: './src/demos/zenafx-client.js', out: 'demos/zenafx/demo'},
+      {in: '../zenafx-web/src/index.js', out: 'demos/zenafx/runtime'},
       {in: './src/demos/shell-client.js', out: 'demos/shell/demo'},
       {in: '../zenafx-web/src/cli-worker.js', out: 'demos/shell/cli-worker'},
       {in: CSS_ENTRY, out: 'css/style'},
@@ -139,6 +141,11 @@ export default async function (eleventyConfig) {
       '_site/demos/shell/stdlib.json',
     );
     console.log(`[zena] shell stdlib manifest: ${count} files`);
+    const fxCount = await writeZenaFxUiManifest(
+      '..',
+      '_site/demos/zenafx/zenafx-ui.json',
+    );
+    console.log(`[zena] zenafx-ui manifest: ${fxCount} files`);
   });
 
   // Inside this package, so it doesn't move chokidar's watch root (see

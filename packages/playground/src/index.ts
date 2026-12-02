@@ -5,12 +5,13 @@
  * `<zena-file-editor>`, `<zena-console>`, and `<zena-tab-bar>`.
  */
 
-export {ZenaProject} from './zena-project.js';
+export {ZenaProject, DEFAULT_ZENAFX_WIT} from './zena-project.js';
 export {ZenaPlayground} from './zena-playground.js';
 export {ZenaFileEditor} from './zena-file-editor.js';
 export {ZenaConsole} from './zena-console.js';
 export {ZenaOutput} from './zena-output.js';
 export {ZenaPreview} from './zena-preview.js';
+export {ZenaFxPreview} from './zena-fx-preview.js';
 export {ZenaTabBar} from './zena-tab-bar.js';
 export {ZenaCodeExportDialog} from './zena-code-export-dialog.js';
 export {ZenaThemeSelector, THEME_OPTIONS} from './zena-theme-selector.js';

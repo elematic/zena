@@ -4,6 +4,7 @@ import '@radica/ui/components/button/button.js';
 import {PlaygroundConnectedElement} from './connected-element.js';
 import './zena-console.js';
 import './zena-preview.js';
+import './zena-fx-preview.js';
 
 /**
  * An output console pane element with integrated status indicator and Run/Clear controls.
@@ -213,7 +214,8 @@ export class ZenaOutput extends PlaygroundConnectedElement {
     }
 
     .output-body zena-console,
-    .output-body zena-preview {
+    .output-body zena-preview,
+    .output-body zena-fx-preview {
       flex: 1;
       height: 100%;
       min-height: 0;
@@ -234,9 +236,17 @@ export class ZenaOutput extends PlaygroundConnectedElement {
   @property({type: Boolean, reflect: true})
   preview = false;
 
+  /** If true, shows the live ZenaFX canvas preview with a Preview/Console toggle. */
+  @property({type: Boolean, reflect: true})
+  zenafx = false;
+
   /** Base URL for the preview sandbox origin and service worker files. */
   @property({type: String, attribute: 'sandbox-base-url'})
   sandboxBaseUrl = '/sandbox/';
+
+  /** Base URL for ZenaFX runtime assets (`runtime.js`, engine Wasm, fonts). */
+  @property({type: String, attribute: 'zenafx-base-url'})
+  zenafxBaseUrl = '/demos/zenafx/';
 
   @state()
   private activeTab: 'preview' | 'console' = 'preview';
@@ -268,6 +278,7 @@ export class ZenaOutput extends PlaygroundConnectedElement {
     ).length;
     const status = project?.status ?? 'loading';
     const shortcutLabel = this.isMac ? '⌘↵' : 'Ctrl+Enter';
+    const hasPreview = this.preview || this.zenafx;
 
     return html`
       ${
@@ -276,7 +287,7 @@ export class ZenaOutput extends PlaygroundConnectedElement {
               <div class="output-header">
                 <div class="output-title">
                   ${
-                    this.preview
+                    hasPreview
                       ? html`
                           <div class="mode-tabs" role="tablist">
                             <button
@@ -352,7 +363,7 @@ export class ZenaOutput extends PlaygroundConnectedElement {
                     variant="success"
                     @click=${() => this.runProgram()}
                     title="${
-                      this.preview ? 'Reload Preview' : 'Run Program'
+                      hasPreview ? 'Reload Preview' : 'Run Program'
                     } (${shortcutLabel})"
                   >
                     <svg slot="prefix" class="run-icon" viewBox="0 0 24 24">
@@ -365,7 +376,7 @@ export class ZenaOutput extends PlaygroundConnectedElement {
                   </rad-button>
 
                   ${
-                    !this.preview || this.activeTab === 'console'
+                    !hasPreview || this.activeTab === 'console'
                       ? html`
                           <rad-button
                             size="small"
@@ -388,19 +399,31 @@ export class ZenaOutput extends PlaygroundConnectedElement {
 
       <div class="output-body">
         ${
-          this.preview
+          this.zenafx
             ? html`
-                <zena-preview
+                <zena-fx-preview
                   .project=${project}
-                  .sandboxBaseUrl=${this.sandboxBaseUrl}
+                  .zenafxBaseUrl=${this.zenafxBaseUrl}
                   ?hidden=${this.activeTab !== 'preview'}
-                ></zena-preview>
+                ></zena-fx-preview>
                 <zena-console
                   .project=${project}
                   ?hidden=${this.activeTab !== 'console'}
                 ></zena-console>
               `
-            : html`<zena-console .project=${project}></zena-console>`
+            : this.preview
+              ? html`
+                  <zena-preview
+                    .project=${project}
+                    .sandboxBaseUrl=${this.sandboxBaseUrl}
+                    ?hidden=${this.activeTab !== 'preview'}
+                  ></zena-preview>
+                  <zena-console
+                    .project=${project}
+                    ?hidden=${this.activeTab !== 'console'}
+                  ></zena-console>
+                `
+              : html`<zena-console .project=${project}></zena-console>`
         }
       </div>
     `;

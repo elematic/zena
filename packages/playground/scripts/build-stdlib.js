@@ -22,7 +22,7 @@ function scanDir(dir) {
     const full = join(dir, entry.name);
     if (entry.isDirectory()) {
       scanDir(full);
-    } else if (entry.name.endsWith('.zena')) {
+    } else if (entry.name.endsWith('.zena') || entry.name.endsWith('.wit')) {
       const rel = relative(stdlibDir, full).replaceAll('\\', '/');
       stdlibFiles[`/stdlib/${rel}`] = readFileSync(full, 'utf8');
     }
