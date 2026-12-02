@@ -14,6 +14,8 @@ export {
   resolveSandboxedPath,
 } from './wasi-fs.js';
 export {WasiCliRunner, runWasiCli} from './wasi-cli-runner.js';
+export {WasmHost, createVfsBridgeBackend} from './wasm-host.js';
+export {attachCliWorkerPort} from './cli-worker.js';
 export {
   RenderEngineModule,
   RenderEngine,

@@ -142,12 +142,15 @@ export class CmAsyncRuntime {
 
   /** @type {(() => void) | null} */
   #onIdle = null;
+  /** @type {((err: unknown) => void) | null} */
+  #onTrap = null;
 
   /**
-   * @param {{onIdle?: () => void}} [options]
+   * @param {{onIdle?: () => void, onTrap?: (err: unknown) => void}} [options]
    */
   constructor(options = {}) {
     this.#onIdle = options.onIdle ?? null;
+    this.#onTrap = options.onTrap ?? null;
   }
 
   /**
@@ -783,7 +786,8 @@ export class CmAsyncRuntime {
         if (!stream) return COPY_DROPPED;
         const maxItems = len >>> 0;
         if (stream.queue.length > 0 && maxItems > 0) {
-          const count = Math.min(stream.queue.length, maxItems);
+          const limit = stream.itemSize > 0 ? maxItems : 1;
+          const count = Math.min(stream.queue.length, limit);
           for (let i = 0; i < count; i++) {
             const item = stream.queue.shift();
             stream.writeItem(
@@ -1019,6 +1023,9 @@ export class CmAsyncRuntime {
       this.#finish({outcome: 'exited', exitCode: err.code});
     } else {
       this.#waitingSet = 0;
+      if (this.#onTrap) {
+        this.#onTrap(err);
+      }
       this.#finish({
         outcome: 'trapped',
         exitCode: 1,

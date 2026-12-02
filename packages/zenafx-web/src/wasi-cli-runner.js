@@ -183,6 +183,18 @@ export class WasiCliRunner {
     return this.#cm;
   }
 
+  get fsHost() {
+    return this.#fsHost;
+  }
+
+  /**
+   * Merge additional import namespaces before calling `run()`.
+   * @param {Record<string, Record<string, Function>>} extraImports
+   */
+  setExtraImports(extraImports) {
+    Object.assign(this.#extraImports, extraImports);
+  }
+
   /**
    * Push bytes into the running component's stdin stream.
    * @param {Uint8Array | string} data
