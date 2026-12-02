@@ -31,6 +31,7 @@ import {StringBuilder} from 'zena:core';
 import {FileType, VirtualFilesystem, defaultFilesystem} from 'zena:fs';
 import {AbsolutePath} from 'zena:path';
 import {signal} from 'zena:signals';
+import {MountedFilesystem} from './mounted_fs.zena';
 import {Shell} from './shell.zena';
 import {WasmCommandRunner} from './wasm_runner.zena';
 
@@ -222,31 +223,55 @@ function commonPrefix(items: GrowableArray<String>) {
   return prefix;
 }
 
-/** Seed starter workspace files in the in-memory `VirtualFilesystem`. */
-function seedStaticWorkspace(fs: VirtualFilesystem) {
-  fs.addDir(new AbsolutePath('/work'));
-  fs.addDir(new AbsolutePath('/bin'));
-  fs.addDir(new AbsolutePath('/tmp'));
+/** Seed starter workspace files in `/work` if it is empty. */
+async function seedWorkspaceIfEmpty(fs: MountedFilesystem): Future<void> {
+  fs.base.addDir(new AbsolutePath('/work'));
+  fs.base.addDir(new AbsolutePath('/bin'));
+  fs.base.addDir(new AbsolutePath('/tmp'));
   fs.chdir(new AbsolutePath('/work'));
 
-  fs.addFile(new AbsolutePath('/work/README.md'), SAMPLE_README);
-  fs.addFile(new AbsolutePath('/work/hello.zena'), SAMPLE_HELLO_ZENA);
-  fs.addFile(new AbsolutePath('/work/notes.txt'), SAMPLE_NOTES);
-  fs.addFile(new AbsolutePath('/work/zena-package.json'), SAMPLE_PACKAGE_JSON);
-  fs.addFile(new AbsolutePath('/work/.changes/config.json'), SAMPLE_CHANGES_CONFIG);
-  fs.addFile(new AbsolutePath('/work/.changes/demo.md'), SAMPLE_CHANGE_FILE);
+  var hasEntries = false;
+  try {
+    let existing = await fs.listDir(new AbsolutePath('/work'));
+    hasEntries = existing.length > 0;
+  } catch (e) {}
+
+  if (!hasEntries) {
+    await fs.writeFile(new AbsolutePath('/work/README.md'), SAMPLE_README);
+    await fs.writeFile(new AbsolutePath('/work/hello.zena'), SAMPLE_HELLO_ZENA);
+    await fs.writeFile(new AbsolutePath('/work/notes.txt'), SAMPLE_NOTES);
+    await fs.writeFile(new AbsolutePath('/work/zena-package.json'), SAMPLE_PACKAGE_JSON);
+    await fs.mkdirp(new AbsolutePath('/work/.changes'));
+    await fs.writeFile(new AbsolutePath('/work/.changes/config.json'), SAMPLE_CHANGES_CONFIG);
+    await fs.writeFile(new AbsolutePath('/work/.changes/demo.md'), SAMPLE_CHANGE_FILE);
+  }
 }
 
 /**
  * Load prebuilt `.wasm` CLIs from optional host preopens (`/host-bin`,
- * `/host-cli/zena.wasm`) into `/bin/` in the VFS, and detect `/stdlib`.
+ * `/host-cli/zena.wasm`) into `/bin/` in the VFS, detect `/stdlib`, and mount
+ * optional host `/work` and `/local` directories.
  */
 async function loadHostBinaries(
-  fs: VirtualFilesystem,
+  fs: MountedFilesystem,
   runner: WasmCommandRunner,
   shell: Shell,
 ): Future<GrowableArray<String>> {
   let loaded = new GrowableArray<String>();
+
+  // 0. Mount optional host `/work` and `/local` preopens when provided.
+  try {
+    if (await defaultFilesystem.isDirectory(new AbsolutePath('/work'))) {
+      fs.mount('/work', defaultFilesystem);
+    }
+  } catch (e) {}
+  try {
+    if (await defaultFilesystem.isDirectory(new AbsolutePath('/local'))) {
+      fs.mount('/local', defaultFilesystem);
+    }
+  } catch (e) {}
+
+  await seedWorkspaceIfEmpty(fs);
 
   // 1. Scan `/host-bin/*.wasm` (prompts, changes, zenadoc, zebra, etc.).
   try {
@@ -259,7 +284,7 @@ async function loadHostBinaries(
           let vfsPath = `/bin/${entry.name}`;
           try {
             let bytes = await defaultFilesystem.readFileBytes(new AbsolutePath(hostPath));
-            fs.addFileBytes(new AbsolutePath(vfsPath), bytes);
+            fs.base.addFileBytes(new AbsolutePath(vfsPath), bytes);
             runner.registerHostBinary(vfsPath, hostPath, bytes.length);
             loaded.push(entry.name.sliceBytes(0, entry.name.length - 5));
           } catch (e) {}
@@ -273,7 +298,7 @@ async function loadHostBinaries(
     let hostZena = new AbsolutePath('/host-cli/zena.wasm');
     if (await defaultFilesystem.exists(hostZena)) {
       let bytes = await defaultFilesystem.readFileBytes(hostZena);
-      fs.addFileBytes(new AbsolutePath('/bin/zena.wasm'), bytes);
+      fs.base.addFileBytes(new AbsolutePath('/bin/zena.wasm'), bytes);
       runner.registerHostBinary('/bin/zena.wasm', '/host-cli/zena.wasm', bytes.length);
       loaded.push('zena');
     }
@@ -292,7 +317,7 @@ async function loadHostBinaries(
 
 class ShellApp extends View {
   #terminal: TerminalView;
-  #fs: VirtualFilesystem;
+  #fs: MountedFilesystem;
   var #shell: Shell;
   var #runner: WasmCommandRunner;
   var #exited: boolean = false;
@@ -302,11 +327,13 @@ class ShellApp extends View {
   @signal var #sizeLabel: String = '80x24';
 
   new() : #terminal = new TerminalView({inputEnabled: false}),
-      #fs = new VirtualFilesystem({cwd: new AbsolutePath('/work')}),
+      #fs = new MountedFilesystem(new VirtualFilesystem({cwd: new AbsolutePath('/work')})),
       #shell = new Shell(),
       #runner = new WasmCommandRunner({fs: new VirtualFilesystem()}),
       super() {
-    seedStaticWorkspace(this.#fs);
+    this.#fs.base.addDir(new AbsolutePath('/work'));
+    this.#fs.base.addDir(new AbsolutePath('/bin'));
+    this.#fs.base.addDir(new AbsolutePath('/tmp'));
 
     this.#runner = new WasmCommandRunner({
       fs: this.#fs,
@@ -414,6 +441,11 @@ class ShellApp extends View {
         i += 1;
       }
       sb.appendByte(10);
+    }
+    if (this.#fs.hasMount('/local')) {
+      sb.append(
+        `${ESC}[90m│${ESC}[39m  ${ESC}[36m/local:${ESC}[39m ${ESC}[2mmounted host directory${ESC}[22m\n`
+      );
     }
     sb.append(`${ESC}[90m└${ESC}[39m  Type ${ESC}[1mhelp${ESC}[22m or ${ESC}[1mls${ESC}[22m to get started.\n`);
     this.#terminal.write(sb.toString());

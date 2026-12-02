@@ -198,6 +198,8 @@ export class MemoryFileSystem {
   #files = new Map();
   /** @type {Map<string, number>} */
   #dirMtimes = new Map([['/', Date.now()]]);
+  /** @type {Set<() => void>} */
+  #listeners = new Set();
 
   /**
    * Create a `MemoryFileSystem` populated from an object or iterable of
@@ -215,6 +217,37 @@ export class MemoryFileSystem {
         this.writeFileSync(path, content);
       }
     }
+  }
+
+  /**
+   * Subscribe to filesystem mutations (writes, mkdir, unlink, rmdir, rename).
+   * Returns an unsubscribe function.
+   * @param {() => void} listener
+   */
+  onChange(listener) {
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  }
+
+  #notifyChange() {
+    for (const listener of this.#listeners) {
+      listener();
+    }
+  }
+
+  /**
+   * Return sorted file metadata entries for UI file browsers / downloads.
+   * @returns {Array<{path: string, size: number, mtimeMs: number}>}
+   */
+  listFileEntries() {
+    const out = [];
+    for (const [path, rec] of this.#files) {
+      out.push({path, size: rec.bytes.length, mtimeMs: rec.mtimeMs});
+    }
+    out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    return out;
   }
 
   /**
@@ -255,6 +288,7 @@ export class MemoryFileSystem {
         ? textEncoder.encode(content)
         : new Uint8Array(content).slice();
     this.#files.set(norm, {bytes, mtimeMs: Date.now()});
+    this.#notifyChange();
   }
 
   /**
@@ -359,6 +393,7 @@ export class MemoryFileSystem {
       bytes: new Uint8Array(bytes).slice(),
       mtimeMs: Date.now(),
     });
+    this.#notifyChange();
   }
 
   async writeAt(path, offset, bytes) {
@@ -379,6 +414,7 @@ export class MemoryFileSystem {
     next.set(existing, 0);
     next.set(bytes, offset);
     this.#files.set(norm, {bytes: next, mtimeMs: Date.now()});
+    this.#notifyChange();
   }
 
   async setSize(path, size) {
@@ -393,6 +429,7 @@ export class MemoryFileSystem {
     const next = new Uint8Array(size);
     next.set(rec.bytes.subarray(0, Math.min(rec.bytes.length, size)), 0);
     this.#files.set(norm, {bytes: next, mtimeMs: Date.now()});
+    this.#notifyChange();
   }
 
   async mkdir(path) {
@@ -415,6 +452,7 @@ export class MemoryFileSystem {
     }
     this.#dirs.add(norm);
     this.#dirMtimes.set(norm, Date.now());
+    this.#notifyChange();
   }
 
   async unlink(path) {
@@ -425,6 +463,7 @@ export class MemoryFileSystem {
     if (!this.#files.delete(norm)) {
       throw new WasiFsError(FsError.NO_ENTRY, `No such file: ${norm}`);
     }
+    this.#notifyChange();
   }
 
   async rmdir(path) {
@@ -457,6 +496,7 @@ export class MemoryFileSystem {
     }
     this.#dirs.delete(norm);
     this.#dirMtimes.delete(norm);
+    this.#notifyChange();
   }
 
   async rename(oldPath, newPath) {
@@ -480,6 +520,7 @@ export class MemoryFileSystem {
       const rec = this.#files.get(from);
       this.#files.delete(from);
       this.#files.set(to, rec);
+      this.#notifyChange();
       return;
     }
     if (this.#dirs.has(from)) {
@@ -517,6 +558,7 @@ export class MemoryFileSystem {
         this.#files.delete(f);
         this.#files.set(to + f.slice(from.length), rec);
       }
+      this.#notifyChange();
       return;
     }
     throw new WasiFsError(FsError.NO_ENTRY, `No such entry: ${from}`);

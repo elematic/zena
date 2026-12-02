@@ -2,7 +2,7 @@
 title: 'ZenaFX Shell Demo'
 layout: playground.njk
 permalink: '/demos/shell/'
-description: 'Interactive ZenaFX shell running unmodified WebAssembly CLI components (prompts, changes, zenadoc, zebra, and the self-hosted zena compiler) over an in-memory VirtualFilesystem and WASI 0.3 in Web Workers.'
+description: 'Interactive ZenaFX shell running unmodified WebAssembly CLI components (prompts, changes, zenadoc, zebra, and the self-hosted zena compiler) over an in-memory VirtualFilesystem and WASI 0.3 in Web Workers, with file upload/download and local folder mounting.'
 ---
 
 <style>
@@ -19,7 +19,7 @@ description: 'Interactive ZenaFX shell running unmodified WebAssembly CLI compon
     display: flex;
     align-items: center;
     flex-wrap: wrap;
-    gap: 10px;
+    gap: 8px;
     padding: 10px 18px;
     background: var(--rad-surface-chrome);
     border-bottom: 1px solid var(--rad-neutral-stroke-faint);
@@ -46,6 +46,7 @@ description: 'Interactive ZenaFX shell running unmodified WebAssembly CLI compon
   }
   .shell-demo button,
   .shell-demo select,
+  .shell-file-btn,
   .shell-link-btn {
     font: inherit;
     font-size: 12.5px;
@@ -57,14 +58,26 @@ description: 'Interactive ZenaFX shell running unmodified WebAssembly CLI compon
     color: var(--rad-neutral-text-emphasis);
     cursor: pointer;
     text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
   }
   .shell-controls button {
     font-family: var(--zena-font-family-mono, ui-monospace, monospace);
     font-size: 12px;
   }
   .shell-demo button:hover,
+  .shell-file-btn:hover,
   .shell-link-btn:hover {
     border-color: var(--zena-c-brand-2);
+  }
+  .shell-demo button.active {
+    background: var(--zena-c-brand-3);
+    border-color: var(--zena-c-brand-3);
+    color: #fff;
+  }
+  .shell-file-btn input {
+    display: none;
   }
   .shell-spacer {
     flex: 1;
@@ -81,13 +94,15 @@ description: 'Interactive ZenaFX shell running unmodified WebAssembly CLI compon
     display: flex;
     align-items: stretch;
     justify-content: center;
+    gap: 14px;
     min-height: 0;
     padding: 16px;
     overflow: hidden;
   }
   .shell-viewport-frame {
     position: relative;
-    width: 100%;
+    flex: 1;
+    min-width: 0;
     height: 100%;
     max-width: 1280px;
     overflow: hidden;
@@ -96,12 +111,35 @@ description: 'Interactive ZenaFX shell running unmodified WebAssembly CLI compon
     background: #0e1017;
     box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
   }
+  .shell-viewport-frame.drag-over {
+    border-color: var(--zena-c-brand-2);
+    box-shadow: 0 0 0 2px var(--zena-c-brand-2), 0 18px 48px rgba(0, 0, 0, 0.28);
+  }
   .shell-viewport-frame canvas {
     display: block;
     width: 100%;
     height: 100%;
     touch-action: none;
     outline: none;
+  }
+  .shell-drop-overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(14, 16, 23, 0.82);
+    border: 2px dashed var(--zena-c-brand-2);
+    border-radius: 12px;
+    color: #e6edf3;
+    font-size: 15px;
+    font-weight: 600;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.12s ease;
+  }
+  .shell-viewport-frame.drag-over .shell-drop-overlay {
+    opacity: 1;
   }
   .shell-status-overlay {
     position: absolute;
@@ -117,6 +155,128 @@ description: 'Interactive ZenaFX shell running unmodified WebAssembly CLI compon
   }
   .shell-status-overlay.hidden {
     opacity: 0;
+  }
+  .shell-toast {
+    position: absolute;
+    right: 14px;
+    bottom: 14px;
+    padding: 7px 12px;
+    border-radius: 8px;
+    background: rgba(20, 26, 38, 0.94);
+    border: 1px solid rgba(150, 224, 255, 0.35);
+    color: #e6edf3;
+    font-size: 12px;
+    font-family: var(--zena-font-family-mono, ui-monospace, monospace);
+    pointer-events: none;
+    opacity: 0;
+    transform: translateY(4px);
+    transition: opacity 0.16s ease, transform 0.16s ease;
+  }
+  .shell-toast.visible {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  .shell-files-drawer {
+    width: 300px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    border-radius: 12px;
+    border: 1px solid var(--rad-neutral-stroke-subtle);
+    background: var(--rad-surface-chrome);
+    overflow: hidden;
+  }
+  .shell-files-drawer.hidden {
+    display: none;
+  }
+  .shell-drawer-section {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    padding: 12px;
+    gap: 8px;
+  }
+  .shell-drawer-section + .shell-drawer-section {
+    border-top: 1px solid var(--rad-neutral-stroke-faint);
+  }
+  .shell-drawer-section.grow {
+    flex: 1;
+  }
+  .shell-drawer-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .shell-drawer-title {
+    font-size: 12px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--rad-neutral-text-muted);
+  }
+  .shell-drawer-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .shell-drawer-actions button,
+  .shell-drawer-actions .shell-file-btn {
+    font-size: 11.5px;
+    padding: 4px 8px;
+  }
+  .shell-file-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .shell-file-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px;
+    border-radius: 6px;
+    font-family: var(--zena-font-family-mono, ui-monospace, monospace);
+    font-size: 11.5px;
+  }
+  .shell-file-row:hover {
+    background: var(--rad-surface-raised);
+  }
+  .shell-file-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--rad-neutral-text-emphasis);
+  }
+  .shell-file-size {
+    font-size: 11px;
+    color: var(--rad-neutral-text-muted);
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+  .shell-file-row button {
+    font-size: 11px;
+    padding: 2px 7px;
+    flex-shrink: 0;
+  }
+  .shell-local-meta {
+    font-size: 12px;
+    color: var(--rad-neutral-text-muted);
+    line-height: 1.4;
+  }
+  .shell-local-meta code {
+    font-family: var(--zena-font-family-mono, ui-monospace, monospace);
+    font-size: 11.5px;
+    color: var(--rad-neutral-text-emphasis);
   }
   .shell-stats {
     display: flex;
@@ -152,6 +312,17 @@ description: 'Interactive ZenaFX shell running unmodified WebAssembly CLI compon
       <button type="button" data-cmd="zena build hello.zena -o /bin/hello.wasm && hello ZenaFX">zena build</button>
       <button type="button" data-cmd="zena run hello.zena">zena run</button>
     </div>
+    <label class="shell-file-btn" title="Upload files into /work (or drag & drop onto the terminal)">
+      Upload…
+      <input id="shell-upload-input" type="file" multiple />
+    </label>
+    <button type="button" id="shell-mount-btn" title="Mount a folder from your computer at /local">
+      Mount Folder…
+    </button>
+    <input id="shell-folder-fallback-input" type="file" webkitdirectory multiple hidden />
+    <button type="button" id="shell-files-toggle">
+      Files (<span id="shell-files-count">0</span>)
+    </button>
     <button type="button" id="shell-reset-btn">Reset</button>
     <div class="shell-spacer"></div>
     <label class="shell-presenter-label">
@@ -165,17 +336,51 @@ description: 'Interactive ZenaFX shell running unmodified WebAssembly CLI compon
   </div>
 
   <div class="shell-stage">
-    <div class="shell-viewport-frame">
+    <div class="shell-viewport-frame" id="shell-viewport-frame">
       <canvas id="shell-canvas"></canvas>
+      <div class="shell-drop-overlay">Drop files to upload to /work</div>
       <div class="shell-status-overlay" id="shell-status">
         Loading ZenaFX Shell…
       </div>
+      <div class="shell-toast" id="shell-toast"></div>
     </div>
+
+    <aside class="shell-files-drawer hidden" id="shell-files-drawer" aria-label="Workspace files">
+      <div class="shell-drawer-section grow">
+        <div class="shell-drawer-header">
+          <span class="shell-drawer-title">/work Workspace</span>
+          <div class="shell-drawer-actions">
+            <label class="shell-file-btn">
+              Upload files
+              <input id="shell-drawer-upload-input" type="file" multiple />
+            </label>
+          </div>
+        </div>
+        <ul class="shell-file-list" id="shell-file-list"></ul>
+      </div>
+
+      <div class="shell-drawer-section">
+        <div class="shell-drawer-header">
+          <span class="shell-drawer-title">/local Mount</span>
+        </div>
+        <div class="shell-local-meta" id="shell-local-meta">
+          Mount a folder from your computer to read and write files at <code>/local</code>.
+        </div>
+        <div class="shell-drawer-actions">
+          <button type="button" id="shell-drawer-mount-btn">Mount Folder…</button>
+          <button type="button" id="shell-unmount-btn" hidden>Unmount</button>
+          <button type="button" id="shell-cd-local-btn" hidden>cd /local</button>
+        </div>
+      </div>
+    </aside>
   </div>
 
   <div class="shell-stats">
     <div class="shell-stat">
       Runtime: <strong>WASI 0.3 + Web Worker VFS</strong>
+    </div>
+    <div class="shell-stat">
+      Local: <strong id="shell-stat-local">not mounted</strong>
     </div>
     <div class="shell-stat">
       Stdlib: <strong id="shell-stat-stdlib">on demand</strong>

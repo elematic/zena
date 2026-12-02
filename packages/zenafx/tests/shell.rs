@@ -679,3 +679,56 @@ fn shell_copies_banner_and_help_preserving_whitespace() {
         "selection highlight on line 0 should cover text AND spaces, got total width {line0_sel_width}"
     );
 }
+
+#[test]
+fn shell_mounts_host_local_directory_natively() {
+    let temp = std::env::temp_dir().join(format!(
+        "zenafx-shell-local-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).expect("create temp dir");
+    std::fs::write(temp.join("from_host.txt"), "hello-from-disk\n").expect("write host file");
+
+    let shell_wasm = out_dir().join("shell.wasm");
+    let shell_bin = out_dir().join("shell-bin");
+    let eng = engine(false).expect("engine");
+    let mut scene = GuestScene::load_with_capabilities(
+        &eng,
+        &shell_wasm,
+        Capabilities {
+            allow_wasm: true,
+            dirs: vec![
+                DirMapping {
+                    host: shell_bin.to_string_lossy().into_owned(),
+                    guest: "/host-bin".to_owned(),
+                },
+                DirMapping {
+                    host: temp.to_string_lossy().into_owned(),
+                    guest: "/local".to_owned(),
+                },
+            ],
+            ..Capabilities::default()
+        },
+    )
+    .expect("load shell.wasm with /local mount");
+
+    wait_for_text(&mut scene, |s| s == "[ready]", "shell [ready] status", 60);
+    click(&mut scene, WIDTH as f32 * 0.5, HEIGHT as f32 * 0.5);
+
+    run_command(
+        &mut scene,
+        "cat /local/from_host.txt && echo written-from-shell > /local/out.txt",
+    );
+    wait_for_text(
+        &mut scene,
+        |s| s.contains("hello-from-disk"),
+        "cat /local/from_host.txt output",
+        30,
+    );
+    wait_for_text(&mut scene, |s| s == "[ready]", "ready after /local write", 30);
+
+    let written = std::fs::read_to_string(temp.join("out.txt")).expect("read out.txt from host");
+    assert_eq!(written, "written-from-shell\n");
+    let _ = std::fs::remove_dir_all(&temp);
+}

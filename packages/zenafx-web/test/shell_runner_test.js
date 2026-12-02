@@ -21,6 +21,7 @@ import {fileURLToPath, pathToFileURL} from 'node:url';
 import {Worker as NodeWorker} from 'node:worker_threads';
 
 import {
+  DynamicFsBackend,
   MemoryFileSystem,
   RenderEngineModule,
   ZenaFxComponentRunner,
@@ -317,6 +318,79 @@ describe('zenafx-web: shell.wasm interactive ZenaFX shell', () => {
       await shell.waitForText(
         (t) => t === '[ready]',
         'ready after worker zena build',
+      );
+    } finally {
+      shell.runner.dispose();
+      shell.engine.dispose();
+    }
+  });
+
+  it('mounts host /work for upload/download and hot-mounts /local live via DynamicFsBackend', async () => {
+    const workFs = new MemoryFileSystem();
+    workFs.mkdirpSync('/work');
+    const dynamicLocal = new DynamicFsBackend('/local');
+
+    const mounts = [
+      ...createShellMounts(),
+      {guestPath: '/work', rootPath: '/work', backend: workFs, readOnly: false},
+      {
+        guestPath: '/local',
+        rootPath: '/local',
+        backend: dynamicLocal,
+        readOnly: false,
+      },
+    ];
+
+    const shell = await bootShell({
+      mounts,
+      workerFactory: createNodeWorkerFactory(),
+      useWorker: true,
+    });
+    try {
+      // Starter workspace was seeded directly into host-owned `workFs`.
+      assert.ok(
+        workFs.readTextSync('/work/hello.zena') !== null,
+        'expected shell.wasm to seed starter files into mounted /work',
+      );
+
+      // Simulate browser file upload into `/work`.
+      workFs.writeFileSync('/work/uploaded.txt', 'from-browser-upload\n');
+      await shell.runLine(
+        'cat uploaded.txt && echo "download-payload" > out.txt',
+      );
+      await shell.waitForText(
+        (t) => t.includes('from-browser-upload'),
+        'cat uploaded.txt',
+      );
+      await shell.waitForText(
+        (t) => t === '[ready]',
+        'ready after upload/write',
+      );
+
+      // Verify file written in the shell is immediately readable for download.
+      assert.equal(workFs.readTextSync('/work/out.txt'), 'download-payload\n');
+
+      // Hot-mount a local project folder at `/local` mid-session (no restart).
+      const localFolder = new MemoryFileSystem({
+        '/local/package.json': '{"name":"mounted-proj","version":"0.1.0"}\n',
+        '/local/.changes/config.json':
+          '{"units":{"mounted-proj":{"dir":"."}}}\n',
+        '/local/.changes/note.md':
+          '## mounted-proj\n\n### Added\n\n- Live local mount.\n',
+      });
+      dynamicLocal.mount(localFolder, 'mounted-proj');
+
+      await shell.runLine(
+        'cd /local && changes status && echo "written-live" > touched.txt',
+      );
+      await shell.waitForText(
+        (t) => t.includes('mounted-proj'),
+        'changes status inside hot-mounted /local',
+      );
+      await shell.waitForText((t) => t === '[ready]', 'ready after /local run');
+      assert.equal(
+        localFolder.readTextSync('/local/touched.txt'),
+        'written-live\n',
       );
     } finally {
       shell.runner.dispose();

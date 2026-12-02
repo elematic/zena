@@ -13,6 +13,10 @@ export {
   normalizeAbsPath,
   resolveSandboxedPath,
 } from './wasi-fs.js';
+export {
+  FileSystemAccessBackend,
+  DynamicFsBackend,
+} from './fs-access-backend.js';
 export {WasiCliRunner, runWasiCli} from './wasi-cli-runner.js';
 export {WasmHost, createVfsBridgeBackend} from './wasm-host.js';
 export {attachCliWorkerPort} from './cli-worker.js';
