@@ -210,6 +210,22 @@ console.log(`Remaining: ${acct.withdraw(35)}`);
   <article class="news-card">
     <div class="news-card-box">
       <div class="news-card-header">
+        <div class="news-card-icon" aria-hidden="true">📦</div>
+        <div class="news-card-heading">
+          <span class="news-card-date">December 2026</span>
+          <h3 class="news-card-title"><a class="news-card-title-link" href="/blog/2026/12/zena-0-0-2-preview-2/">Zena 0.0.2-preview.2</a></h3>
+        </div>
+      </div>
+      <p class="news-card-desc">Our second preview release adds static verification with zena verify, faster compiles, new standard library APIs, and a full move to Zebra.</p>
+      <div class="news-card-links">
+        <a class="news-card-link-value" href="/blog/2026/12/zena-0-0-2-preview-2/">Read the post <span class="icon-arrow-right news-card-link-icon"></span></a>
+        <a class="news-card-link-value" href="/guide/install/">Install Zena <span class="icon-arrow-right news-card-link-icon"></span></a>
+      </div>
+    </div>
+  </article>
+  <article class="news-card">
+    <div class="news-card-box">
+      <div class="news-card-header">
         <div class="news-card-icon" aria-hidden="true">🎄</div>
         <div class="news-card-heading">
           <span class="news-card-date">December 2026</span>
