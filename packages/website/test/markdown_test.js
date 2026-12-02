@@ -134,5 +134,6 @@ describe('markdown custom element parsing', async () => {
     );
     assert.match(html, /filename="main\.zena"/);
     assert.match(html, /filename="input\.txt"/);
+    assert.match(html, /data-solution/);
   });
 });

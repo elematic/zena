@@ -14,6 +14,9 @@ interface ExampleItem {
   linkLabel?: string;
   files: Record<string, string>;
   currentFiles: Record<string, string>;
+  solutionFiles?: Record<string, string>;
+  savedUserFiles?: Record<string, string>;
+  showingSolution?: boolean;
   allowUnused?: boolean;
   preview?: boolean;
 }
@@ -163,6 +166,7 @@ export class ZenaExamplePlayground extends BehaviorElement {
       );
 
       const files: Record<string, string> = {};
+      const solutionFiles: Record<string, string> = {};
       if (sampleScripts.length > 0) {
         for (let sIdx = 0; sIdx < sampleScripts.length; sIdx++) {
           const script = sampleScripts[sIdx];
@@ -173,7 +177,12 @@ export class ZenaExamplePlayground extends BehaviorElement {
             .replace(/<\\\/script>/gi, '</script>')
             .replace(/&lt;\\?\/script(?:>|&gt;)/gi, '</script>');
           const preserveWhitespace = script.hasAttribute('preserve-whitespace');
-          files[filename] = preserveWhitespace ? rawText : unindent(rawText);
+          const content = preserveWhitespace ? rawText : unindent(rawText);
+          if (script.hasAttribute('data-solution')) {
+            solutionFiles[filename] = content;
+          } else {
+            files[filename] = content;
+          }
         }
       } else {
         const codeEl =
@@ -202,6 +211,8 @@ export class ZenaExamplePlayground extends BehaviorElement {
         linkLabel,
         files: {...files},
         currentFiles: loadSavedFiles(slug, files),
+        solutionFiles:
+          Object.keys(solutionFiles).length > 0 ? solutionFiles : undefined,
         allowUnused,
         preview,
       };
@@ -216,6 +227,7 @@ export class ZenaExamplePlayground extends BehaviorElement {
     let headerTitle: HTMLElement | undefined;
     let headerDesc: HTMLElement | undefined;
     let headerLink: HTMLAnchorElement | undefined;
+    let solutionBtn: HTMLButtonElement | undefined;
     let resetBtn: HTMLButtonElement | undefined;
 
     if (isFullpage) {
@@ -341,6 +353,13 @@ export class ZenaExamplePlayground extends BehaviorElement {
       headerLink.rel = 'noopener noreferrer';
       headerLink.hidden = true;
 
+      solutionBtn = document.createElement('button');
+      solutionBtn.type = 'button';
+      solutionBtn.className = 'example-header-solution';
+      solutionBtn.textContent = 'Show Solution';
+      solutionBtn.title = 'Fill in the example solution (keeps input.txt)';
+      solutionBtn.hidden = true;
+
       resetBtn = document.createElement('button');
       resetBtn.type = 'button';
       resetBtn.className = 'example-header-reset';
@@ -348,7 +367,7 @@ export class ZenaExamplePlayground extends BehaviorElement {
       resetBtn.title = 'Restore starter files for this puzzle';
       resetBtn.hidden = !storageKey;
 
-      headerActions.append(headerLink, resetBtn);
+      headerActions.append(headerLink, solutionBtn, resetBtn);
       headerBar.append(headerInfo, headerActions);
 
       playground = document.createElement('zena-playground') as ZenaPlayground;
@@ -535,6 +554,20 @@ export class ZenaExamplePlayground extends BehaviorElement {
 
     this.append(wrapper);
 
+    const syncSolutionButton = (example: ExampleItem) => {
+      if (!solutionBtn) return;
+      const hasSolution = Boolean(example.solutionFiles);
+      solutionBtn.hidden = !hasSolution;
+      if (!hasSolution) return;
+      const showing = Boolean(example.showingSolution);
+      solutionBtn.textContent = showing ? 'Back to My Code' : 'Show Solution';
+      solutionBtn.title = showing
+        ? 'Restore your code (keeps input.txt)'
+        : 'Fill in the example solution (keeps input.txt)';
+      solutionBtn.setAttribute('aria-pressed', String(showing));
+      solutionBtn.classList.toggle('is-active', showing);
+    };
+
     const selectExample = (index: number, updateUrl = false) => {
       if (index < 0 || index >= this.examples.length) return;
       this.activeIndex = index;
@@ -554,7 +587,10 @@ export class ZenaExamplePlayground extends BehaviorElement {
       if (activeExample) {
         if (headerBar && headerTitle && headerDesc && headerLink) {
           const showHeader = Boolean(
-            activeExample.href || activeExample.description || storageKey,
+            activeExample.href ||
+            activeExample.description ||
+            activeExample.solutionFiles ||
+            storageKey,
           );
           headerBar.hidden = !showHeader;
           headerTitle.textContent = activeExample.title;
@@ -567,6 +603,7 @@ export class ZenaExamplePlayground extends BehaviorElement {
           } else {
             headerLink.hidden = true;
           }
+          syncSolutionButton(activeExample);
         }
         playground.preview = !!activeExample.preview;
         playground.files = {...activeExample.currentFiles};
@@ -613,8 +650,63 @@ export class ZenaExamplePlayground extends BehaviorElement {
             fileMap[f.name] = f.content;
           }
           currentExample.currentFiles = fileMap;
-          saveFiles(currentExample.id, fileMap);
+          if (currentExample.showingSolution) {
+            // Keep non-solution edits (such as pasted input.txt) in storage
+            // without overwriting the user's stashed code with the solution.
+            saveFiles(currentExample.id, {
+              ...fileMap,
+              ...(currentExample.savedUserFiles ?? {}),
+            });
+          } else {
+            saveFiles(currentExample.id, fileMap);
+          }
         }
+      },
+      {signal},
+    );
+
+    solutionBtn?.addEventListener(
+      'click',
+      () => {
+        const currentExample = this.examples[this.activeIndex];
+        if (!currentExample?.solutionFiles) return;
+        if (!currentExample.showingSolution) {
+          const saved: Record<string, string> = {};
+          for (const name of Object.keys(currentExample.solutionFiles)) {
+            if (name in currentExample.currentFiles) {
+              saved[name] = currentExample.currentFiles[name];
+            }
+          }
+          currentExample.savedUserFiles = saved;
+          currentExample.showingSolution = true;
+          currentExample.currentFiles = {
+            ...currentExample.currentFiles,
+            ...currentExample.solutionFiles,
+          };
+        } else {
+          const restored: Record<string, string> = {
+            ...currentExample.currentFiles,
+          };
+          for (const name of Object.keys(currentExample.solutionFiles)) {
+            if (
+              currentExample.savedUserFiles &&
+              name in currentExample.savedUserFiles
+            ) {
+              restored[name] = currentExample.savedUserFiles[name];
+            } else if (name in currentExample.files) {
+              restored[name] = currentExample.files[name];
+            } else {
+              delete restored[name];
+            }
+          }
+          currentExample.savedUserFiles = undefined;
+          currentExample.showingSolution = false;
+          currentExample.currentFiles = restored;
+          saveFiles(currentExample.id, restored);
+        }
+        syncSolutionButton(currentExample);
+        playground.files = {...currentExample.currentFiles};
+        playground.clearConsole();
       },
       {signal},
     );
@@ -625,7 +717,10 @@ export class ZenaExamplePlayground extends BehaviorElement {
         const currentExample = this.examples[this.activeIndex];
         if (!currentExample) return;
         clearSavedFiles(currentExample.id);
+        currentExample.showingSolution = false;
+        currentExample.savedUserFiles = undefined;
         currentExample.currentFiles = {...currentExample.files};
+        syncSolutionButton(currentExample);
         playground.files = {...currentExample.files};
         playground.clearConsole();
       },
