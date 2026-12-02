@@ -17,7 +17,8 @@
  * ```
  */
 
-import {ContractClause, ContractMode} from 'compiler/ast';
+import {HashSet} from 'zena:collections';
+import {ContractClause, ContractMode, NodeId} from 'compiler/ast';
 import {IrBody, LoweredBodySink} from 'compiler/codegen/ir/ir';
 import {WasmFunction} from 'compiler/codegen/wasm-module';
 import {columnAt, lineAt} from 'compiler/line-index';
@@ -207,6 +208,12 @@ export final class Verifier implements LoweredBodySink {
    * standard library's included.
    */
   var includes: ((path: String) => boolean)? = null;
+  /**
+   * The clauses of the bodies it was handed and did not leave out, by
+   * node id. A clause that is in the source and not here was in no body
+   * of the compile (`coverage.zena`).
+   */
+  clausesSeen = new HashSet<NodeId>();
 
   new(conflictBudget: i64 = 100000) : conflictBudget = conflictBudget;
 
@@ -214,6 +221,12 @@ export final class Verifier implements LoweredBodySink {
     let includes = this.includes;
     if (includes != null && !includes(func.model.sourcePath)) {
       return;
+    }
+    let sources = body.sources;
+    if (sources != null) {
+      for (let record in sources.clauses) {
+        this.clausesSeen.add(record.clause.id);
+      }
     }
     let name = func.name ?? '<unnamed>';
     try {

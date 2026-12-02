@@ -154,7 +154,88 @@ export let tests = suite('zena verify', () => {
     }
   });
 
-  test('reports a file that does not compile and exits 1', async (ctx) => {
+  test('verifies every function of a file, called or not', async (ctx) => {
+    let scratch = await Scratch.create('verify');
+    try {
+      await workspace(scratch);
+      // Nothing exports or calls `next`, and a class's method is not
+      // called either.
+      await write(scratch.at('ws/src/hidden.zena'), `function next(n: i32): i32
+  ensures (result > n)
+{
+  return n + 1;
+}
+
+class Counter {
+  var count: i32 = 0;
+
+  bumped(by: i32): i32
+    requires (by > 0 && by < 100)
+    ensures (result != by - 1)
+  {
+    return by;
+  }
+}
+`);
+      let zena = zenaIn(scratch, 'ws');
+
+      let result = await zena.run(['verify', '--verbose', 'src/hidden.zena']);
+      equal(result.exitCode, 1, described(result));
+      isTrue(
+        result.stdout.contains("src/hidden.zena:2:3: next: 'ensures (result > n)' is not proved."),
+        described(result),
+      );
+      isTrue(result.stdout.contains("'ensures (result != by - 1)' is proved."), described(result));
+      isTrue(result.stdout.contains('2 clauses in 1 file: 1 proved, 1 fault'), described(result));
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('says which clauses it could not verify for want of a body', async (ctx) => {
+    let scratch = await Scratch.create('verify');
+    try {
+      await workspace(scratch);
+      // A generic function has a body only where something uses it.
+      await write(scratch.at('ws/src/generic.zena'), `export function first<T>(value: T, n: i32): i32
+  requires (n >= 0)
+  ensures (result >= 0)
+{
+  return n;
+}
+
+export function second<T>(value: T, n: i32): i32
+  static ensures (result == n)
+{
+  return n;
+}
+`);
+      let zena = zenaIn(scratch, 'ws');
+
+      let result = await zena.run(['verify', 'src/generic.zena']);
+      // The `static` clause has to be proved, and it was not looked at.
+      equal(result.exitCode, 1, described(result));
+      isTrue(
+        result.stdout.contains("src/generic.zena:9:3: 'static ensures (result == n)' is not verified"),
+        described(result),
+      );
+      // The unmarked ones are counted, and listed with `--verbose`.
+      isFalse(result.stdout.contains("'ensures (result >= 0)'"), described(result));
+      isTrue(
+        result.stdout.contains('2 clauses in 1 file: 0 proved, 1 fault, 1 not proved'),
+        described(result),
+      );
+      let verbose = await zena.run(['verify', '--verbose', 'src/generic.zena']);
+      isTrue(
+        verbose.stdout.contains("src/generic.zena:3:3: 'ensures (result >= 0)' is not verified"),
+        described(verbose),
+      );
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('reports files that do not compile and exits 1', async (ctx) => {
     let scratch = await Scratch.create('verify');
     try {
       await workspace(scratch);
@@ -163,7 +244,8 @@ export let tests = suite('zena verify', () => {
 
       let result = await zena.run(['verify', 'src/broken.zena']);
       equal(result.exitCode, 1, described(result));
-      isTrue(result.stdout.contains('1 file did not compile'), described(result));
+      isTrue(result.stderr.contains('src/broken.zena'), described(result));
+      isTrue(result.stdout.contains('did not compile'), described(result));
     } finally {
       await scratch.remove();
     }

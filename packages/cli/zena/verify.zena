@@ -2,8 +2,9 @@
  * `zena verify`: asks the static verifier (`zena-lang:verifier`) whether
  * the `ensures` and `invariant` clauses in `.zena` files can fail.
  *
- * Each file is compiled as an entry point, and the functions it reaches
- * that are written in it are verified.
+ * The named files are compiled together, with no entry point, and every
+ * function and class member written in them is verified, called from
+ * anywhere or not.
  *
  * What is a fault depends on the clause. An unmarked or `debug` clause
  * is checked by the builds that run it, and nothing relies on it where
@@ -12,37 +13,39 @@
  * `static` clause is never checked, so it is a fault unless it is
  * proved. A fault prints as `path:line:column: message`, the way
  * `zena lint` prints a finding, and the command exits 1 when there is
- * one or a file does not compile. With `--verbose` the other clauses
+ * one or the files do not compile. With `--verbose` the other clauses
  * print too: the proved ones, and the ones the verifier could neither
  * prove nor show to fail.
+ *
+ * Some functions have no body in a compile of libraries: a generic
+ * function, a method of a mixin nothing applies, an interface's
+ * constructor. Their clauses are reported as not verified, and a
+ * `static` one among them is a fault like any other that is not proved.
  *
  * Nothing is compiled differently for what this finds: it reports.
  */
 
 import { ParsedArgs } from 'zena:args';
+import { HashSet } from 'zena:collections';
 import { exists } from 'zena:fs';
-import { CompileSession, defaultTarget, openCompileSession } from 'compiler/compile-file';
+import { ContractClause, ContractMode } from 'compiler/ast';
+import { defaultTarget, openCompileSession } from 'compiler/compile-file';
+import { columnAt, lineAt } from 'compiler/line-index';
 import { collectZenaFiles } from 'lint/files';
-import { ClauseResult, Verdict, Verifier } from 'zena-lang:verifier';
+import { Verdict, Verifier, clausesWithoutBody } from 'zena-lang:verifier';
 import { packageCacheDir } from './compile.zena';
 import { Options, repoRelative, resolveUserPath, stdlibDir, workspaceRoot } from './env.zena';
 
-/**
- * How many files share a compiler. A compiler keeps what it checked, so
- * the standard library is checked once for them, and it grows with each
- * entry point (`packages/compiler/CONTEXT.md`, "Portable Tests").
- */
-let FILES_PER_SESSION = 16;
+/** A line of the report about one clause, with where the clause is. */
+class ReportLine {
+  path: String;
+  line: i32;
+  column: i32;
+  text: String;
+  /** Whether the line is printed without `--verbose`. */
+  isFault: boolean;
 
-/** What the command counted over every file. */
-class Totals {
-  var proved = 0;
-  /** Clauses shown to fail, and `static` clauses not proved. */
-  var faults = 0;
-  /** Unmarked and `debug` clauses neither proved nor shown to fail. */
-  var notProved = 0;
-  var notRead = 0;
-  var notCompiled = 0;
+  new(this.path, this.line, this.column, this.text, this.isFault);
 }
 
 export async function verifyCommand(args: ParsedArgs, options: Options): Future<i32> {
@@ -59,44 +62,89 @@ export async function verifyCommand(args: ParsedArgs, options: Options): Future<
     }
     await collectZenaFiles(repoRelative(path), files);
   }
+  if (files.length == 0) {
+    console.log('0 clauses in 0 files: 0 proved, 0 faults');
+    return 0;
+  }
   let target = args.getOption('target') ?? defaultTarget;
   let listAll = options.verbose || args.getFlag('verbose');
 
-  let totals = new Totals();
-  var session: CompileSession | null = null;
-  for (var i = 0; i < files.length; i += 1) {
-    let file = files[i];
-    if (i % FILES_PER_SESSION == 0) {
-      session = await openCompileSession({
-        entry: file,
-        outPath: '',
-        stdlibRoot: stdlibDir().value,
-        projectRoot: workspaceRoot().value,
-        packageCache: packageCacheDir(),
-        target,
-      });
-    }
-    if (session == null) {
-      // The session printed why it did not open.
-      return 1;
-    }
-    await verifyFile(session, file, listAll, totals);
+  let session = await openCompileSession({
+    entry: files[0],
+    outPath: '',
+    stdlibRoot: stdlibDir().value,
+    projectRoot: workspaceRoot().value,
+    packageCache: packageCacheDir(),
+    target,
+  });
+  if (session == null) {
+    // The session printed why it did not open.
+    return 1;
+  }
+  let named = new HashSet<String>();
+  for (let file in files) {
+    named.add(file);
+  }
+  let verifier = new Verifier();
+  // The compile hands over the bodies of everything the files reach, the
+  // standard library's included. Those are verified when they are named.
+  verifier.includes = (path) => named.has(path);
+  let check = await session.compileLibrariesForVerification(files, verifier);
+  if (check == null) {
+    // The compile printed the errors.
+    console.log(`${counted(files.length, 'file')}: did not compile`);
+    return 1;
   }
 
-  let clauses = totals.proved + totals.faults + totals.notProved;
-  var summary = `${counted(clauses, 'clause')} in ${counted(files.length, 'file')}: ` +
-    `${totals.proved} proved, ${counted(totals.faults, 'fault')}`;
-  if (totals.notProved > 0) {
-    summary = `${summary}, ${totals.notProved} not proved`;
+  let lines = new GrowableArray<ReportLine>();
+  var proved = 0;
+  var faults = 0;
+  var notProved = 0;
+  for (let result in verifier.results) {
+    if (result.isFault) {
+      faults += 1;
+    } else if (result.verdict == Verdict.Proved) {
+      proved += 1;
+    } else {
+      notProved += 1;
+    }
+    lines.push(
+      new ReportLine(result.path, result.line, result.column, result.describe(), result.isFault)
+    );
   }
-  if (totals.notRead > 0) {
-    summary = `${summary}, ${counted(totals.notRead, 'function')} not read`;
+  for (let clause in clausesWithoutBody(check.program(), files, verifier)) {
+    // A clause that has to be proved and was not looked at is not proved.
+    let isFault = clause.mode == ContractMode.Static;
+    if (isFault) {
+      faults += 1;
+    } else {
+      notProved += 1;
+    }
+    lines.push(lineForMissing(clause, isFault));
   }
-  if (totals.notCompiled > 0) {
-    summary = `${summary}, ${counted(totals.notCompiled, 'file')} did not compile`;
+
+  for (let file in files) {
+    for (let line in sorted(lines, file)) {
+      if (line.isFault || listAll) {
+        let place = if (line.line == 0) file else `${line.path}:${line.line}:${line.column}`;
+        console.log(`${place}: ${line.text}`);
+      }
+    }
+  }
+  for (let skipped in verifier.skipped) {
+    console.error(`${skipped.functionName}: not read (${skipped.reason})`);
+  }
+
+  var summary = `${counted(proved + faults + notProved, 'clause')} in ` +
+    `${counted(files.length, 'file')}: ${proved} proved, ${counted(faults, 'fault')}`;
+  if (notProved > 0) {
+    summary = `${summary}, ${notProved} not proved`;
+  }
+  if (verifier.skipped.length > 0) {
+    summary = `${summary}, ${counted(verifier.skipped.length, 'function')} not read`;
   }
   console.log(summary);
-  return if (totals.faults > 0 || totals.notRead > 0 || totals.notCompiled > 0) 1 else 0;
+  return if (faults > 0 || verifier.skipped.length > 0) 1 else 0;
 }
 
 /** `1 file`, `2 files`. */
@@ -104,43 +152,40 @@ function counted(count: i32, noun: String) {
   return if (count == 1) `1 ${noun}` else `${count} ${noun}s`;
 }
 
-/** Verifies the functions written in `file`, prints what was found, and adds it to `totals`. */
-async function verifyFile(
-  session: CompileSession,
-  file: String,
-  listAll: boolean,
-  totals: Totals,
-): Future<void> {
-  let verifier = new Verifier();
-  // The functions of the libraries `file` imports are verified when
-  // those files are named.
-  verifier.includes = (path) => path == file;
-  if ((await session.compileForVerification(file, verifier)) != 0) {
-    totals.notCompiled += 1;
-    return;
-  }
-  for (let result in verifier.results) {
-    if (result.isFault) {
-      totals.faults += 1;
-    } else if (result.verdict == Verdict.Proved) {
-      totals.proved += 1;
-    } else {
-      totals.notProved += 1;
-    }
-    if (result.isFault || listAll) {
-      console.log(`${placeOf(result, file)}: ${result.describe()}`);
-    }
-  }
-  for (let skipped in verifier.skipped) {
-    totals.notRead += 1;
-    console.error(`${file}: ${skipped.functionName}: not read (${skipped.reason})`);
-  }
+/** The report's line for a clause that was in no body of the compile. */
+function lineForMissing(clause: ContractClause, isFault: boolean) {
+  let loc = clause.loc;
+  let path = loc?.path ?? '';
+  let line = if (loc == null) 0 else lineAt(loc.path, loc.start);
+  let column = if (loc == null) 0 else columnAt(loc.path, loc.start);
+  let text = `'${clause.text}' is not verified: its function has no body here. A generic ` +
+    "function, a mixin's method and an interface's constructor are verified where a program " +
+    'uses them.';
+  return new ReportLine(path, line, column, text, isFault);
 }
 
-/** `path:line:column` of a result's clause, or `file` when the clause has no place. */
-function placeOf(result: ClauseResult, file: String): String {
-  if (result.line == 0) {
-    return file;
+/** The lines about clauses of `file`, in the order of the source. */
+function sorted(lines: GrowableArray<ReportLine>, file: String) {
+  let own = new GrowableArray<ReportLine>();
+  for (let line in lines) {
+    if (line.path != file) {
+      continue;
+    }
+    // Insert after every line that comes before it in the source.
+    var place = own.length;
+    while (place > 0 && comesAfter(own[place - 1], line)) {
+      place -= 1;
+    }
+    own.push(line);
+    for (var index = own.length - 1; index > place; index -= 1) {
+      own[index] = own[index - 1];
+    }
+    own[place] = line;
   }
-  return `${result.path}:${result.line}:${result.column}`;
+  return own;
+}
+
+/** Whether `a` is written after `b`. */
+function comesAfter(a: ReportLine, b: ReportLine) {
+  return a.line > b.line || (a.line == b.line && a.column > b.column);
 }
