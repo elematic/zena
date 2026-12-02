@@ -207,21 +207,22 @@ console.log(`Remaining: ${acct.withdraw(35)}`);
 ## News
 
 <div class="news-cards">
-  <a class="news-card" href="/advent-of-code/2026/">
-    <article class="news-card-box">
+  <article class="news-card">
+    <div class="news-card-box">
       <div class="news-card-header">
         <div class="news-card-icon" aria-hidden="true">🎄</div>
         <div class="news-card-heading">
           <span class="news-card-date">December 2026</span>
-          <h3 class="news-card-title">Advent of Code 2026</h3>
+          <h3 class="news-card-title"><a class="news-card-title-link" href="/blog/2026/12/advent-of-code-2026/">Advent of Code 2026</a></h3>
         </div>
       </div>
       <p class="news-card-desc">Solve this year's Advent of Code puzzles in Zena right in the browser, with starter files, sample inputs, and our solutions when you want a peek.</p>
-      <div class="news-card-link">
-        <span class="news-card-link-value">Open the Advent of Code playground <span class="icon-arrow-right news-card-link-icon"></span></span>
+      <div class="news-card-links">
+        <a class="news-card-link-value" href="/blog/2026/12/advent-of-code-2026/">Read the post <span class="icon-arrow-right news-card-link-icon"></span></a>
+        <a class="news-card-link-value" href="/advent-of-code/2026/">Open the playground <span class="icon-arrow-right news-card-link-icon"></span></a>
       </div>
-    </article>
-  </a>
+    </div>
+  </article>
 </div>
 
   </div>
