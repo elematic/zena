@@ -402,11 +402,12 @@ are either foreign or taken. `self` is contextual inside `where` only.
   a refinement can also appear inside a record or tuple pattern
   (`case {lo: Positive}`) is open.
 - **Pure methods.** Allowing a class method in a predicate needs the
-  compiler to know it reads nothing mutable. The `pure` modifier of
-  [pure-functions.md](./pure-functions.md) is that notion; what is open
-  here is only whether a predicate may call an unmarked method on an
-  immutable value, as the first version allows, once the modifier
-  exists.
+  compiler to know it reads nothing mutable. Purity as
+  [pure-functions.md](./pure-functions.md) infers it is that notion,
+  and it has no modifier: a method with one body is inferred, and a
+  method called through an interface is never pure. What is open here
+  is whether predicates need a way to declare such a method pure
+  (pure-functions.md, "Open questions").
 - **Interaction with `inline`.** An `inline (i32, i32)` is a tuple with
   a representation; whether `type Sorted = inline (i32, i32) where (…)`
   keeps the inline representation, or whether `inline` applies to a

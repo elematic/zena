@@ -49,7 +49,9 @@ clauses on ([verifier.md](./verifier.md), "Overrides"), so a direct call
 of a method and a call of it through the vtable have the same contract.
 What a call may write is different: purity inference reads the body the
 program's lowering calls, and an override's body can write more, unless
-the declaration bounds it with `pure`.
+the declaration bounds it: a `readonly` member, a getter, `operator ==`
+and `hashCode` are read-only in every implementation
+([pure-functions.md](./pure-functions.md), "Declaration").
 
 A generic function has no ZIR of its own at all. Lowering makes one
 body per specialization the program creates, `Box<Foo>.get` and
@@ -172,7 +174,7 @@ operation that leaves it open:
 | open operation                                                                         | what the verifier takes it to mean                                                                        |
 | -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | read or write an open member of a value of an open class                               | the field, or a call of an accessor a subclass declares, known by the member's declaration                |
-| call an open method of a value of an open class, or a method through an open interface | a call known by the clauses and the write bound (`pure`) of the declaration the call names                |
+| call an open method of a value of an open class, or a method through an open interface | a call known by the clauses and the write bound (`readonly`) of the declaration the call names            |
 | `==` or `hashCode` on a value of an open class or of type `T`                          | a call of the `operator ==` or `hashCode` of the value's class, or identity when that class declares none |
 | `is` and `as` against an interface, or involving `T`                                   | a test of the value's class                                                                               |
 | read a field of a record through a wider record type                                   | the field's value                                                                                         |
@@ -182,6 +184,18 @@ Each operation's meaning is written once, in [ir.md](./ir.md), when it
 is built, with the list of resolutions it can have in some program; the
 verifier's reading has to hold for each of them, and the resolver
 produces one of them.
+
+A read of an open member and an `==` or `hashCode` on an open class
+can run code a client wrote. The language bounds what that code may
+do: a getter is read-only unless it is `mutating`, and `operator ==`
+and `hashCode` always are ([pure-functions.md](./pure-functions.md),
+"Declaration"). So a read of an open getter, an `==` and a `hashCode`
+change nothing the verifier knew.
+
+A read of an open field is the exception. A subclass may override a
+field with a `mutating` getter, and the verifier reads the field as
+read-only all the same. A proof that rests on that does not hold for
+such a subclass ([verifier.md](./verifier.md), "A verified package").
 
 These lists are where an audit starts, not its result. Lowering reads
 about sixty members of the `WasmModule` that RTA fills in, and each one
@@ -330,7 +344,7 @@ statement:
 - what it depends on besides the package's source: the compiler's
   version, the target, and the versions of the dependencies whose
   declarations the proofs read. A proof that relies across a package
-  boundary only on declarations (clauses and `pure`), never on a
+  boundary only on declarations (clauses and `readonly`), never on a
   dependency's body, survives a release of the dependency that changes
   no declaration.
 
@@ -394,15 +408,6 @@ guarantee on the compiler's own builds.
 
 ## Open questions
 
-- **What an open member read or `==` may write.** By the table, a read
-  of an open member is the field or an accessor a subclass declares,
-  and `==` or `hashCode` on an open class is whatever `operator ==` or
-  `hashCode` a subclass declares. A dispatched call that is not `pure`
-  may write anything ([verifier.md](./verifier.md), "What a call may
-  write"), so without a rule the verifier forgets every mutable field
-  at each such read or comparison. A language rule that a getter,
-  `operator ==` and `hashCode` are pure, checked where each is
-  declared, would bound them. That is a decision for the language.
 - **Nullable class arguments.** A pin for "any nullable class", with a
   stand-in, would let `Box<Foo | null>` be proved once
   ([Stand-in type arguments](#stand-in-type-arguments)).

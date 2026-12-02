@@ -381,14 +381,32 @@ the verifier forgets those maps and keeps the rest.
 For a call that dispatches, the function that runs is not known when a
 library is verified alone, so the bound has to be declared:
 
-- A method declared `pure` writes nothing, and every override has to
-  be pure (pure-functions.md, "Declaration"). The verifier forgets
-  nothing.
+- A member that is read-only writes nothing, and every implementation
+  and override has to be read-only too (pure-functions.md,
+  "Declaration"). That is a method or accessor declared `readonly`, a
+  getter that is not `mutating`, `operator ==` and `hashCode`. The
+  verifier forgets nothing.
 - Any other dispatched call may write any mutable field, array or
   module variable. The verifier forgets them all.
 
+So reading a getter through an interface, or of a class a client can
+extend, costs the verifier nothing, and neither does `==`. A call of a
+method that is not marked does.
+
+A field is read as read-only too. A subclass may override a field with
+a `mutating` getter (pure-functions.md, "Members that are read-only
+without saying so"). In a program's own compile the read is then a
+call of that getter, and the verifier forgets what it has to. In a
+library compile the verifier does not know of the subclass, and a
+proof that kept a fact across the read does not hold for it.
+
 A call of a function value is treated as a dispatched call that is not
-pure.
+read-only.
+
+A bound that is inferred comes from the callee's body, in another
+package as much as in this one. A proof can therefore depend on a body
+in a dependency, and that is accepted for now (pure-functions.md,
+"Across packages").
 
 Two things are never forgotten. Immutable fields cannot change. And an
 object the body allocated and has not yet stored in a field, passed to
@@ -839,16 +857,18 @@ The statement holds for:
   arguments the package's own code uses ([Generic code](#generic-code));
 - **every subclass a client writes** of a class the package lets it
   extend, since the proofs read such a class only through open
-  operations.
+  operations. One kind of subclass is excepted: one that overrides a
+  field with a `mutating` getter
+  ([What a call may write](#what-a-call-may-write)).
 
 It is relative to:
 
 - **the compiler's version**, since a new one can change the solver's
   search ([Builds](#builds)) and the lowering;
 - **the target**, since a virtual library is a different file on each;
-- **the versions of the package's dependencies**. See
-  [Open questions](#open-questions) for how much of a dependency a
-  proof may read.
+- **the exact versions of the package's dependencies**, since a proof
+  can rest on what a dependency's function is inferred to write, which
+  comes from its body ([Open questions](#open-questions)).
 
 It does not say:
 
@@ -1019,32 +1039,24 @@ library.
 
 ## Open questions
 
-- **What an accessor, `==` and `hashCode` may write.** A read of a
-  member a subclass can override is a call of an accessor, and `==` and
-  `hashCode` on a value of an open class are calls of what its class
-  declares. A dispatched call that is not `pure` may write anything
-  ([What a call may write](#what-a-call-may-write)), so each of these
-  would make the verifier forget every mutable field. Proofs about
-  open classes need a rule that bounds them: a getter, `operator ==`
-  and `hashCode` have to be pure, checked where each is declared. That
-  is a change to the language, and it is not decided.
-- **How much of a dependency a proof may read.** A proof can read a
-  dependency's declarations only (clauses and `pure`), or also the
-  bodies of its functions that cannot be overridden, as it does within
-  a package for inferred write bounds. With bodies, a release of the
-  dependency that changes no declaration can still break the proof, so
-  a verified package would be verified for exact versions of its
-  dependencies. With declarations only, it is verified for any version
-  with the same declarations, and a dependency's helpers have to state
-  what they write. The second is the better statement for a registry.
+- **Proofs that depend on a dependency's bodies.** A write bound that
+  is inferred reads the callee's body, so a release of a dependency
+  that changes no declaration can still break a proof, and a verified
+  package is verified for exact versions of its dependencies
+  ([A verified package](#a-verified-package)). That is accepted for now
+  (decided 2026-12-02). Relying across a package boundary only on what
+  is declared would make the statement hold for any version with the
+  same declarations. pure-functions.md ("Open questions") has the two
+  ways to get there.
 - **Clauses of a declaration without a body.** A call that is left
   open is known by the clauses of the declaration it names, and an
   interface method, an abstract method and a host function have none
   today: the checker rejects clauses on a method without a body (#929).
   They need the checker's rule for overrides
-  ([Overrides](#overrides)), and from lowering a place where such a
-  declaration's clauses are recorded for the verifier, and the
-  inherited clauses recorded in each override's body.
+  ([Overrides](#overrides)). Lowering then records such a
+  declaration's clauses in a body made only of them, and the inherited
+  clauses in each override's body (library-proofs.md, "Clauses without
+  a body").
 - **Functions with a `static requires` as values.** The obligation is
   at each call, and a call through a function value does not know what
   it calls. Either such a function cannot be used as a value, or
@@ -1059,11 +1071,10 @@ library.
   and for deleting learned clauses, and has no preprocessing. The
   instances to tune for are the verifier's own queries, which do not
   exist until the bit-blaster does.
-- **Finer write bounds.** A dispatched call that is not `pure` forgets
-  everything. A method that writes only its receiver's fields is the
-  common case, and a declared bound for it (the effect-free grade of
-  pure-functions.md, or a list of what the method modifies) would keep
-  most facts.
+- **Finer write bounds.** A dispatched call that is not read-only
+  forgets everything. A method that writes only its receiver's fields
+  is the common case, and a declared bound for it (a list of what the
+  method modifies, say) would keep most facts.
 - **Helpers without clauses.** A private function called from one
   place gives its caller nothing unless it has an `ensures`. Reading
   the body of a non-recursive function in the same library would avoid
@@ -1117,7 +1128,7 @@ library.
 9. A library compile as the input (library-proofs.md): a package
    verified alone, open operations read as they land, dispatched calls
    by their clauses, overrides verified against inherited clauses,
-   `pure` as the bound on a dispatched call, one proof per body of a
+   `readonly` as the bound on a dispatched call, one proof per body of a
    generic function, and proofs shared between programs.
 10. Lemmas, `decreases`, proof-only statements, and unfolding of
     recursive pure functions.
