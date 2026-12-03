@@ -1,0 +1,272 @@
+/**
+ * In-process Zena UI test harness (`TestHost`) over `zenafx:host/driver@0.1.0`.
+ *
+ * Run test suites compiled against `ui_test.wit` with `zfx --test <suite.wasm>`.
+ * Mounted views execute live on the same component store so tests can mutate
+ * `@signal` state, assert callbacks, drive pointer/keyboard/wheel events, and
+ * verify deterministic scene snapshots or golden PNG screenshots.
+ */
+
+import {root, ready} from 'zenafx:host/scene';
+import {
+  NodeRect,
+  FrameMetrics,
+  DiffResult,
+  frame as hostFrame,
+  settle as hostSettle,
+  pointerMove as hostPointerMove,
+  pointerDown as hostPointerDown,
+  pointerUp as hostPointerUp,
+  click as hostClick,
+  wheel as hostWheel,
+  keyDown as hostKeyDown,
+  keyUp as hostKeyUp,
+  typeText as hostTypeText,
+  findText as hostFindText,
+  inspectJson as hostInspectJson,
+  sceneSnapshot as hostSceneSnapshot,
+  screenshot as hostScreenshot,
+  compareScreenshot as hostCompareScreenshot,
+  metrics as hostMetrics,
+  reset as hostReset,
+  setExitCode as hostSetExitCode,
+} from 'zenafx:host/driver';
+import {some, none} from 'zena:core';
+import {Suite, runAndReport} from 'zena:test';
+import {ViewBase} from '../framework.zena';
+
+export {NodeRect, FrameMetrics, DiffResult} from 'zenafx:host/driver';
+
+/** Viewport options for `TestHost.mount`. */
+export type MountOptions = {width?: u32, height?: u32, scale?: f32};
+
+/** Modifier flags for keyboard helpers. */
+export type KeyMods = {shift?: boolean, control?: boolean, alt?: boolean, meta?: boolean};
+
+/**
+ * Mounted UI test harness driving a live `View` inside `zfx --test`.
+ */
+export final class TestHost {
+  #view: ViewBase;
+  var #width: u32;
+  var #height: u32;
+  var #scale: f32;
+  var #mounted: boolean = true;
+
+  new(view: ViewBase, width: u32, height: u32, scale: f32) : #view = view, #width = width, #height = height, #scale = scale {}
+
+  /**
+   * Mount `view` onto the scene root, render the initial frame, and wait for
+   * all startup effects to settle.
+   */
+  static async mount(view: ViewBase, options: MountOptions = {}): Future<TestHost> {
+    let {width = 800 as u32, height = 600 as u32, scale = 1.0 as f32} = options;
+    hostReset();
+    view.placeIn(root());
+    view.refresh();
+    ready();
+    let host = new TestHost(view, width, height, scale);
+    hostFrame(width, height, scale);
+    await hostSettle();
+    return host;
+  }
+
+  /** Render one frame immediately at the current (or updated) viewport. */
+  frame(options: MountOptions = {}): FrameMetrics {
+    if (let {width} = options) {
+      this.#width = width;
+    }
+    if (let {height} = options) {
+      this.#height = height;
+    }
+    if (let {scale} = options) {
+      this.#scale = scale;
+    }
+    return hostFrame(this.#width, this.#height, this.#scale);
+  }
+
+  /** Resize the viewport, re-solve layout, and settle. */
+  async resize(width: u32, height: u32, scale: f32 = 1.0 as f32): Future<FrameMetrics> {
+    this.#width = width;
+    this.#height = height;
+    this.#scale = scale;
+    hostFrame(width, height, scale);
+    return await hostSettle();
+  }
+
+  /** Wait until all in-flight input deliveries and reactive updates settle. */
+  async settle(): Future<FrameMetrics> {
+    return await hostSettle();
+  }
+
+  async move(x: f32, y: f32): Future<void> {
+    await hostPointerMove(x, y);
+  }
+
+  async pointerDown(x: f32, y: f32, button: u8 = 0 as u8): Future<void> {
+    await hostPointerDown(x, y, button);
+  }
+
+  async pointerUp(x: f32, y: f32, button: u8 = 0 as u8): Future<void> {
+    await hostPointerUp(x, y, button);
+  }
+
+  async click(x: f32, y: f32): Future<void> {
+    await hostClick(x, y);
+  }
+
+  /** Click the center of `rect`. */
+  async clickRect(rect: NodeRect): Future<void> {
+    await hostClick(
+      rect.x + rect.width / (2.0 as f32),
+      rect.y + rect.height / (2.0 as f32)
+    );
+  }
+
+  /** Hover the center of `rect`. */
+  async hoverRect(rect: NodeRect): Future<void> {
+    await hostPointerMove(
+      rect.x + rect.width / (2.0 as f32),
+      rect.y + rect.height / (2.0 as f32)
+    );
+  }
+
+  /** Find the first placed node matching `text` and click its center. */
+  async clickText(text: String, exact: boolean = false): Future<void> {
+    let rect = this.getByText(text, exact);
+    await this.clickRect(rect);
+  }
+
+  /** Find the first placed node matching `text` and hover its center. */
+  async hoverText(text: String, exact: boolean = false): Future<void> {
+    let rect = this.getByText(text, exact);
+    await this.hoverRect(rect);
+  }
+
+  /** Drag smoothly from `(x0, y0)` to `(x1, y1)` across `steps` pointer moves. */
+  async drag(x0: f32, y0: f32, x1: f32, y1: f32, steps: i32 = 6): Future<void> {
+    let n = if (steps < 1) 1 else steps;
+    await hostPointerMove(x0, y0);
+    await hostPointerDown(x0, y0, 0 as u8);
+    for (let i in 1..n + 1) {
+      let t = (i as f32) / (n as f32);
+      await hostPointerMove(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+    }
+    await hostPointerUp(x1, y1, 0 as u8);
+  }
+
+  async wheel(x: f32, y: f32, dx: f32, dy: f32): Future<void> {
+    await hostWheel(x, y, dx, dy);
+  }
+
+  async keyDown(key: String, mods: KeyMods = {}, text: String | null = null, code: String = ''): Future<void> {
+    let {shift = false, control = false, alt = false, meta = false} = mods;
+    let typed = if (text != null) some(text) else none;
+    await hostKeyDown(key, code, shift, control, alt, meta, typed);
+  }
+
+  async keyUp(key: String, mods: KeyMods = {}, code: String = ''): Future<void> {
+    let {shift = false, control = false, alt = false, meta = false} = mods;
+    await hostKeyUp(key, code, shift, control, alt, meta);
+  }
+
+  /** Press and release a key (such as `'Enter'`, `'Tab'`, `'Escape'`, `'ArrowDown'`). */
+  async pressKey(key: String, mods: KeyMods = {}, code: String = ''): Future<void> {
+    let {shift = false, control = false, alt = false, meta = false} = mods;
+    await hostKeyDown(key, code, shift, control, alt, meta, none);
+    await hostKeyUp(key, code, shift, control, alt, meta);
+  }
+
+  /** Type a string into the currently focused editable field. */
+  async typeText(text: String): Future<void> {
+    await hostTypeText(text);
+  }
+
+  /** Return bounding boxes of all placed nodes whose text matches `needle`. */
+  findText(needle: String, exact: boolean = false): Array<NodeRect> {
+    return hostFindText(needle, exact);
+  }
+
+  /** Return the first placed node matching `needle`, throwing if none is found. */
+  getByText(needle: String, exact: boolean = false): NodeRect {
+    let matches = hostFindText(needle, exact);
+    if (matches.length == 0) {
+      throw new Error(
+        `TestHost.getByText: no placed node found matching "${needle}"\n${hostSceneSnapshot()}`
+      );
+    }
+    return matches[0];
+  }
+
+  /** Return the deterministic text snapshot of the current render tree. */
+  sceneSnapshot(): String {
+    return hostSceneSnapshot();
+  }
+
+  /** Return the full inspected render tree as JSON. */
+  inspectJson(): String {
+    return hostInspectJson();
+  }
+
+  /** Save a PNG screenshot of the current frame to `path`. */
+  screenshot(path: String): String {
+    let res = hostScreenshot(path);
+    if (let (true, saved) = res) {
+      return saved;
+    }
+    if (let (false, err) = res) {
+      throw new Error(`TestHost.screenshot failed: ${err}`);
+    }
+    return path;
+  }
+
+  /**
+   * Compare the current frame against `goldenPath`, throwing if the pixel
+   * difference ratio exceeds `maxDiffRatio`.
+   */
+  expectScreenshot(goldenPath: String, maxDiffRatio: f32 = 0.0 as f32): DiffResult {
+    let res = hostCompareScreenshot(goldenPath, maxDiffRatio);
+    if (let (true, diff) = res) {
+      if (!diff.matched) {
+        throw new Error(diff.message);
+      }
+      return diff;
+    }
+    if (let (false, err) = res) {
+      throw new Error(`TestHost.expectScreenshot failed: ${err}`);
+    }
+    throw new Error('TestHost.expectScreenshot: unexpected result');
+  }
+
+  /** Return the most recent frame's render metrics and counters. */
+  metrics(): FrameMetrics {
+    return hostMetrics();
+  }
+
+  /** Dispose the mounted view and reset host interaction state. */
+  unmount(): void {
+    if (this.#mounted) {
+      this.#mounted = false;
+      this.#view.dispose();
+      hostReset();
+    }
+  }
+}
+
+/**
+ * Run one or more `zena:test` suites inside `zfx --test`, printing a summary
+ * and reporting exit code `1` on any failure.
+ */
+export async function runUiTests(suites: Array<Suite>): Future<void> {
+  var totalFailed = 0;
+  for (let s in suites) {
+    let failed = await runAndReport(
+      s,
+      (line) => {
+        console.log(line);
+      }
+    );
+    totalFailed += failed;
+  }
+  hostSetExitCode(if (totalFailed > 0) 1 else 0);
+}

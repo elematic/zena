@@ -23,8 +23,8 @@ use super::layout::{Placed, measure_text, place_with};
 use super::scene::{Cursor, NodeStyle, TextSelection};
 use super::text::TextEngine;
 use super::types::{
-    Color, Command, Content, Flex, Glyphs, Layout, Measured, Node as FlatNode, Overflow, OwnBox,
-    Quad, Rect, Size, TextStyle,
+    Color, Command, Content, Edges, Flex, Glyphs, Layout, Measured, Node as FlatNode, Overflow,
+    OwnBox, Quad, Rect, Size, TextStyle,
 };
 
 /// Scrollbar thumb geometry and colours, matching `scene.rs`.
@@ -52,6 +52,25 @@ const SELECTION: Color = Color {
 const PRESS_AGAIN_WITHIN_MS: f64 = 500.0;
 const PRESS_AGAIN_NEAR: f32 = 4.0;
 
+const INSPECT_CONTENT: Color = Color {
+    r: 0.24,
+    g: 0.56,
+    b: 0.94,
+    a: 0.28,
+};
+const INSPECT_PADDING: Color = Color {
+    r: 0.28,
+    g: 0.72,
+    b: 0.38,
+    a: 0.30,
+};
+const INSPECT_OUTLINE: Color = Color {
+    r: 0.16,
+    g: 0.48,
+    b: 0.95,
+    a: 0.95,
+};
+
 #[cfg(not(target_arch = "wasm32"))]
 fn now_ms() -> f64 {
     use std::sync::OnceLock;
@@ -63,6 +82,57 @@ fn now_ms() -> f64 {
 #[cfg(target_arch = "wasm32")]
 fn now_ms() -> f64 {
     0.0
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn now_us() -> u64 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+#[cfg(target_arch = "wasm32")]
+fn now_us() -> u64 {
+    0
+}
+
+/// Per-frame timing and node-count telemetry captured by [`RenderCore::draw`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DrawStats {
+    pub total_nodes: u32,
+    pub visible_nodes: u32,
+    pub quads: u32,
+    pub glyph_runs: u32,
+    pub did_solve: bool,
+    pub solve_us: u64,
+    pub display_list_us: u64,
+}
+
+/// Full layout, box-model, and interaction snapshot for one render node.
+#[derive(Clone, Debug)]
+pub struct RenderNodeInspect {
+    pub id: u32,
+    pub parent: Option<u32>,
+    pub children: Vec<u32>,
+    pub kind: &'static str,
+    pub bounds: Option<Rect>,
+    pub clip: Option<Rect>,
+    pub padding: Edges,
+    pub scroll: (f32, f32),
+    pub reach: Option<Size>,
+    pub overflow_x: Overflow,
+    pub overflow_y: Overflow,
+    pub style: NodeStyle,
+    pub text: Option<String>,
+    pub cursor: Cursor,
+    pub focusable: bool,
+    pub editable: bool,
+    pub unselectable: bool,
+    pub hovered: bool,
+    pub pressed: bool,
+    pub focused: bool,
+    pub spilled: bool,
 }
 
 // Which host-driven state transitions on a render node should emit a
@@ -426,6 +496,8 @@ pub struct RenderCore {
     reveal: bool,
     pending_events: Vec<CoreEvent>,
     draw_hover: Option<Option<u32>>,
+    last_draw_stats: DrawStats,
+    inspect_highlight: Option<u32>,
 }
 
 impl RenderCore {
@@ -467,6 +539,116 @@ impl RenderCore {
 
     pub fn has_focus(&self) -> bool {
         self.focused.is_some()
+    }
+
+    pub fn last_draw_stats(&self) -> DrawStats {
+        self.last_draw_stats
+    }
+
+    pub fn inspect_highlight(&self) -> Option<u32> {
+        self.inspect_highlight
+    }
+
+    /// Highlight render node `id` with a translucent DevTools box-model overlay
+    /// (content rect, padding bands, and outline) on the next paint. Returns
+    /// whether the highlighted node changed.
+    pub fn set_inspect_highlight(&mut self, id: Option<u32>) -> bool {
+        if self.inspect_highlight == id {
+            return false;
+        }
+        self.inspect_highlight = id;
+        self.dirty = true;
+        true
+    }
+
+    /// Hit-test a point in window coordinates against the last painted tree.
+    pub fn hit_test(&self, x: f32, y: f32) -> Option<u32> {
+        self.hit(x, y)
+    }
+
+    /// Inspect a single render node's box model, layout, and interaction state.
+    pub fn inspect_node(&self, id: u32) -> Option<RenderNodeInspect> {
+        let node = self.nodes.get(&id)?;
+        let kind = match (&node.style, node.layout) {
+            (NodeStyle::Text(_), _) => "text",
+            (_, Layout::Flow(_)) => "flow",
+            _ => "box",
+        };
+        let text = match &node.style {
+            NodeStyle::Text(tc) => Some(tc.content.clone()),
+            _ if node.layout.flow().is_some() && !node.joined.is_empty() => {
+                Some(node.joined.clone())
+            }
+            _ => None,
+        };
+        Some(RenderNodeInspect {
+            id,
+            parent: node.parent,
+            children: node.children.clone(),
+            kind,
+            bounds: self.rects.get(&id).copied(),
+            clip: self.clips.get(&id).copied().flatten(),
+            padding: node.own_box.padding,
+            scroll: node.scroll,
+            reach: self.reaches.get(&id).copied(),
+            overflow_x: node.own_box.overflow_x,
+            overflow_y: node.own_box.overflow_y,
+            style: node.style.clone(),
+            text,
+            cursor: node.cursor,
+            focusable: node.focusable,
+            editable: node.editable,
+            unselectable: node.unselectable,
+            hovered: self.hovered == Some(id),
+            pressed: self.pressed == Some(id),
+            focused: self.focused == Some(id),
+            spilled: node.spilled,
+        })
+    }
+
+    /// Inspect all live nodes reachable from the root in breadth-first order.
+    pub fn inspect_tree(&self) -> Vec<RenderNodeInspect> {
+        let Some(root) = self.root else {
+            return Vec::new();
+        };
+        if !self.nodes.contains_key(&root) {
+            return Vec::new();
+        }
+        let mut order = vec![root];
+        let mut i = 0;
+        while i < order.len() {
+            let id = order[i];
+            if let Some(node) = self.nodes.get(&id) {
+                for &child in &node.children {
+                    if self.nodes.contains_key(&child) {
+                        order.push(child);
+                    }
+                }
+            }
+            i += 1;
+        }
+        order
+            .into_iter()
+            .filter_map(|id| self.inspect_node(id))
+            .collect()
+    }
+
+    /// Clear transient interaction and inspect state (hover, press, capture,
+    /// focus, selection, inspect highlight, and solve counter).
+    pub fn reset_interaction(&mut self) {
+        self.hovered = None;
+        self.pressed = None;
+        self.captured = None;
+        self.focused = None;
+        self.selection = None;
+        self.selecting = None;
+        self.selected_before = None;
+        self.inside = false;
+        self.inspect_highlight = None;
+        self.pending_events.clear();
+        self.draw_hover = None;
+        self.solves = 0;
+        self.dirty = true;
     }
 
     pub fn pointer_pos(&self) -> (f32, f32) {
@@ -882,6 +1064,8 @@ impl RenderCore {
                 .solved
                 .as_ref()
                 .is_some_and(|s| s.available == available && s.scale == text.scale());
+        let did_solve = !stands;
+        let solve_start = now_us();
         if !stands {
             let flat: Vec<FlatNode> = order
                 .iter()
@@ -920,6 +1104,12 @@ impl RenderCore {
             self.unsolved = false;
             self.solves += 1;
         }
+        let solve_us = if did_solve {
+            now_us().saturating_sub(solve_start)
+        } else {
+            0
+        };
+        let list_start = now_us();
         let placed = self.solved.as_ref().expect("solved above").placed.clone();
 
         if std::mem::take(&mut self.reveal) {
@@ -1046,12 +1236,14 @@ impl RenderCore {
         let selected = self.selected_ranges();
         let mut commands = Vec::new();
         let mut open: Option<Rect> = None;
+        let mut visible_nodes: u32 = 0;
 
         for (idx, &id) in self.painted.iter().enumerate() {
             let (rect, clip) = (rects[idx], clips[idx]);
             if clip.is_some_and(|c| !overlaps(c, rect)) {
                 continue;
             }
+            visible_nodes += 1;
             let node = &self.nodes[&id];
             let mut drawn: Vec<Command> = Vec::new();
             if let NodeStyle::Fill(style) = &node.style {
@@ -1159,6 +1351,31 @@ impl RenderCore {
                 commands.push(Command::PopClip);
             }
         }
+
+        if let Some(hid) = self.inspect_highlight
+            && let (Some(&rect), Some(node)) = (self.rects.get(&hid), self.nodes.get(&hid))
+        {
+            emit_inspect_overlay(&mut commands, rect, node.own_box.padding);
+        }
+
+        let mut quads: u32 = 0;
+        let mut glyph_runs: u32 = 0;
+        for cmd in &commands {
+            match cmd {
+                Command::Quad(_) => quads += 1,
+                Command::Glyphs(_) => glyph_runs += 1,
+                Command::PushClip(_) | Command::PopClip => {}
+            }
+        }
+        self.last_draw_stats = DrawStats {
+            total_nodes: self.nodes.len() as u32,
+            visible_nodes,
+            quads,
+            glyph_runs,
+            did_solve,
+            solve_us,
+            display_list_us: now_us().saturating_sub(list_start),
+        };
 
         self.dirty = false;
         commands
@@ -2028,6 +2245,77 @@ fn plain(bounds: Rect, color: Color) -> Command {
         border_width: 0.0,
         corner_radius: 0.0,
     })
+}
+
+/// Emit DevTools box-model quads for an inspected node: padding bands (green),
+/// content rect (blue), and crisp outer outline.
+fn emit_inspect_overlay(commands: &mut Vec<Command>, rect: Rect, padding: Edges) {
+    let pt = padding.top.clamp(0.0, rect.height);
+    let pb = padding.bottom.clamp(0.0, (rect.height - pt).max(0.0));
+    let pl = padding.left.clamp(0.0, rect.width);
+    let pr = padding.right.clamp(0.0, (rect.width - pl).max(0.0));
+
+    let content = Rect {
+        x: rect.x + pl,
+        y: rect.y + pt,
+        width: (rect.width - pl - pr).max(0.0),
+        height: (rect.height - pt - pb).max(0.0),
+    };
+
+    if pt > 0.0 {
+        commands.push(plain(
+            Rect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: pt,
+            },
+            INSPECT_PADDING,
+        ));
+    }
+    if pb > 0.0 {
+        commands.push(plain(
+            Rect {
+                x: rect.x,
+                y: rect.y + rect.height - pb,
+                width: rect.width,
+                height: pb,
+            },
+            INSPECT_PADDING,
+        ));
+    }
+    if pl > 0.0 && content.height > 0.0 {
+        commands.push(plain(
+            Rect {
+                x: rect.x,
+                y: content.y,
+                width: pl,
+                height: content.height,
+            },
+            INSPECT_PADDING,
+        ));
+    }
+    if pr > 0.0 && content.height > 0.0 {
+        commands.push(plain(
+            Rect {
+                x: rect.x + rect.width - pr,
+                y: content.y,
+                width: pr,
+                height: content.height,
+            },
+            INSPECT_PADDING,
+        ));
+    }
+    if content.width > 0.0 && content.height > 0.0 {
+        commands.push(plain(content, INSPECT_CONTENT));
+    }
+    commands.push(Command::Quad(Quad {
+        bounds: rect,
+        background: None,
+        border_color: Some(INSPECT_OUTLINE),
+        border_width: 1.5,
+        corner_radius: 0.0,
+    }));
 }
 
 fn contains(outer: Rect, inner: Rect) -> bool {

@@ -346,6 +346,17 @@ impl Watchers {
         self.cond_streams.lock().unwrap().remove(&id);
         self.prop_streams.lock().unwrap().remove(&id);
     }
+
+    /// Close every active watcher stream and return the IDs that were open.
+    pub fn end_all(&self) -> Vec<u32> {
+        let mut conds = self.cond_streams.lock().unwrap();
+        let mut props = self.prop_streams.lock().unwrap();
+        let mut ids: Vec<u32> = conds.keys().copied().collect();
+        ids.extend(props.keys().copied());
+        conds.clear();
+        props.clear();
+        ids
+    }
 }
 
 pub struct WatcherStream<T> {

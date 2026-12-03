@@ -55,6 +55,13 @@ impl Painter {
     /// Draw `commands` over `background` and rasterize. The result is
     /// readable through [`Painter::pixels`] until the next call.
     pub fn draw(&mut self, commands: &[Command], background: Color, text: &TextEngine) {
+        let _ = self.draw_timed(commands, background, text);
+    }
+
+    /// As [`Painter::draw`], returning the rasterization duration in microseconds.
+    pub fn draw_timed(&mut self, commands: &[Command], background: Color, text: &TextEngine) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        let started = std::time::Instant::now();
         self.ctx.reset();
         self.ctx.set_paint(alpha(background));
         self.ctx.fill_rect(&KRect::new(
@@ -110,6 +117,14 @@ impl Painter {
         self.ctx.set_transform(Affine::IDENTITY);
         self.ctx.flush();
         self.ctx.render(&mut self.pixmap, &mut self.resources);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            started.elapsed().as_micros() as u64
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
     }
 
     /// Paint one registered run with its top-left at `(x, y)`.

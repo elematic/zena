@@ -214,6 +214,14 @@ impl Listeners {
         }
     }
 
+    /// Close every active listener stream and return the IDs that were open.
+    pub fn end_all(&self) -> Vec<u32> {
+        let mut streams = self.streams.lock().unwrap();
+        let ids: Vec<u32> = streams.keys().copied().collect();
+        streams.clear();
+        ids
+    }
+
     /// Write an event to a listener's stream. Returns whether the listener
     /// still had one.
     pub fn offer(&self, listener: u32, offered: Offered) -> bool {
