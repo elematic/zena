@@ -226,9 +226,9 @@ export class ZenaProject extends LitElement {
   private worker?: Worker;
   private serverWorker?: Worker;
   private serverWorkFs?: {
-    writeFile(p: string, b: Uint8Array): void;
-    unlink(p: string): void;
-    rename(a: string, b: string): void;
+    writeFileSync(p: string, b: Uint8Array | string): void;
+    unlink(p: string): Promise<void>;
+    rename(a: string, b: string): Promise<void>;
   };
   private serverHttpBridge?: {
     handleMessage(msg: unknown): boolean;
@@ -778,10 +778,7 @@ export class ZenaProject extends LitElement {
       const clean = filename.replace(/^\.?\//, '');
       if (clean) {
         try {
-          this.serverWorkFs.writeFile(
-            `/work/${clean}`,
-            new TextEncoder().encode(content),
-          );
+          this.serverWorkFs.writeFileSync(`/work/${clean}`, content);
         } catch {
           // Best-effort live VFS sync.
         }
@@ -844,10 +841,7 @@ export class ZenaProject extends LitElement {
       const clean = candidate.replace(/^\.?\//, '');
       if (clean) {
         try {
-          this.serverWorkFs.writeFile(
-            `/work/${clean}`,
-            new TextEncoder().encode(content),
-          );
+          this.serverWorkFs.writeFileSync(`/work/${clean}`, content);
         } catch {
           // Best-effort live VFS sync.
         }
@@ -885,11 +879,9 @@ export class ZenaProject extends LitElement {
       const oldClean = oldFilename.replace(/^\.?\//, '');
       const newClean = newFilename.replace(/^\.?\//, '');
       if (oldClean && newClean) {
-        try {
-          this.serverWorkFs.rename(`/work/${oldClean}`, `/work/${newClean}`);
-        } catch {
-          // Best-effort live VFS sync.
-        }
+        void this.serverWorkFs
+          .rename(`/work/${oldClean}`, `/work/${newClean}`)
+          .catch(() => {});
       }
     }
 
@@ -920,11 +912,7 @@ export class ZenaProject extends LitElement {
     if (this.serverWorkFs) {
       const clean = filename.replace(/^\.?\//, '');
       if (clean) {
-        try {
-          this.serverWorkFs.unlink(`/work/${clean}`);
-        } catch {
-          // Best-effort live VFS sync.
-        }
+        void this.serverWorkFs.unlink(`/work/${clean}`).catch(() => {});
       }
     }
 
@@ -1246,16 +1234,17 @@ export class ZenaProject extends LitElement {
     const [runtime, registry] = await Promise.all([
       import(/* @vite-ignore */ runtimeUrl) as Promise<{
         MemoryFileSystem: new (initial?: Record<string, string>) => {
-          stat(p: string): unknown;
-          readDir(p: string): unknown;
-          readFile(p: string): Uint8Array;
-          writeFile(p: string, b: Uint8Array): void;
-          writeAt(p: string, o: number, b: Uint8Array): void;
-          setSize(p: string, s: number): void;
-          mkdir(p: string): void;
-          unlink(p: string): void;
-          rmdir(p: string): void;
-          rename(a: string, b: string): void;
+          writeFileSync(p: string, b: Uint8Array | string): void;
+          stat(p: string): Promise<unknown>;
+          readDir(p: string): Promise<unknown>;
+          readFile(p: string): Promise<Uint8Array>;
+          writeFile(p: string, b: Uint8Array): Promise<void>;
+          writeAt(p: string, o: number, b: Uint8Array): Promise<void>;
+          setSize(p: string, s: number): Promise<void>;
+          mkdir(p: string): Promise<void>;
+          unlink(p: string): Promise<void>;
+          rmdir(p: string): Promise<void>;
+          rename(a: string, b: string): Promise<void>;
         };
         createWorkerHttpBridge: (
           w: Worker,
@@ -1293,34 +1282,34 @@ export class ZenaProject extends LitElement {
           let value: unknown = null;
           switch (msg.op) {
             case 'stat':
-              value = workFs.stat(msg.args[0]);
+              value = await workFs.stat(msg.args[0]);
               break;
             case 'readDir':
-              value = workFs.readDir(msg.args[0]);
+              value = await workFs.readDir(msg.args[0]);
               break;
             case 'readFile':
-              value = workFs.readFile(msg.args[0]);
+              value = await workFs.readFile(msg.args[0]);
               break;
             case 'writeFile':
-              workFs.writeFile(msg.args[0], msg.args[1]);
+              await workFs.writeFile(msg.args[0], msg.args[1]);
               break;
             case 'writeAt':
-              workFs.writeAt(msg.args[0], msg.args[1], msg.args[2]);
+              await workFs.writeAt(msg.args[0], msg.args[1], msg.args[2]);
               break;
             case 'setSize':
-              workFs.setSize(msg.args[0], msg.args[1]);
+              await workFs.setSize(msg.args[0], msg.args[1]);
               break;
             case 'mkdir':
-              workFs.mkdir(msg.args[0]);
+              await workFs.mkdir(msg.args[0]);
               break;
             case 'unlink':
-              workFs.unlink(msg.args[0]);
+              await workFs.unlink(msg.args[0]);
               break;
             case 'rmdir':
-              workFs.rmdir(msg.args[0]);
+              await workFs.rmdir(msg.args[0]);
               break;
             case 'rename':
-              workFs.rename(msg.args[0], msg.args[1]);
+              await workFs.rename(msg.args[0], msg.args[1]);
               break;
           }
           worker.postMessage({
