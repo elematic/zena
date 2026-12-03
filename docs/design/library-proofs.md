@@ -3,13 +3,14 @@
 Status: **Partly built.** A package is checked on each of its targets
 (`Compiler.checkPackage`), and reachability starts from its public API
 (`LibraryRoots`, `CompileSession.compilePackageForVerification`). Of
-the open operations, member reads and writes are recorded
-(`IrSources.members`). Calls, `==` and `hashCode`, type tests, record
-reads and the operations on a type parameter are not, and neither are
-stand-in type arguments, so the ZIR the verifier reads
+the open operations, member reads and writes (`IrSources.members`) and
+method calls (`IrSources.calls`) are recorded. The other calls that
+dispatch (operators, protocols), `==` and `hashCode`, type tests,
+record reads and the operations on a type parameter are not, and
+neither are stand-in type arguments, so the ZIR the verifier reads
 (`compileForVerification`, [ir.md](./ir.md) §4.2) still depends on the
-program in those ways. The verifier does not read the member records
-yet. Of reachability summaries, the part #1312 made is built.
+program in those ways. The verifier does not read the records yet. Of
+reachability summaries, the part #1312 made is built.
 
 A package's author should be able to run `zena verify` once and have
 its proofs hold in every program that uses the package, so that the
@@ -209,14 +210,14 @@ with another subclass can make other instructions there, and lowers
 the rest of the body the same way. So the verifier reads a recorded
 operation by its meaning, below, and every other instruction as it is.
 
-| open operation                                                                         | recorded as    | what the verifier takes it to mean                                                                        |
-| -------------------------------------------------------------------------------------- | -------------- | --------------------------------------------------------------------------------------------------------- |
-| read or write an open member of a value of an open class                               | `IrMemberSite` | the field, or a call of an accessor a subclass declares, known by the member's declaration                |
-| call an open method of a value of an open class, or a method through an open interface | not yet        | a call known by the clauses and the write bound (`readonly`) of the declaration the call names            |
-| `==` or `hashCode` on a value of an open class or of type `T`                          | not yet        | a call of the `operator ==` or `hashCode` of the value's class, or identity when that class declares none |
-| `is` and `as` against an interface, or involving `T`                                   | not yet        | a test of the value's class                                                                               |
-| read a field of a record through a wider record type                                   | not yet        | the field's value                                                                                         |
-| `toString`, a template literal or `match` on a value of type `T`                       | not yet        | as its declaration says, or nothing known                                                                 |
+| open operation                                                                         | recorded as                              | what the verifier takes it to mean                                                                        |
+| -------------------------------------------------------------------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| read or write an open member of a value of an open class                               | `IrMemberSite`                           | the field, or a call of an accessor a subclass declares, known by the member's declaration                |
+| call an open method of a value of an open class, or a method through an open interface | `IrCallSite`, for a method call `a.f(x)` | a call known by the clauses and the write bound (`readonly`) of the declaration the call names            |
+| `==` or `hashCode` on a value of an open class or of type `T`                          | not yet                                  | a call of the `operator ==` or `hashCode` of the value's class, or identity when that class declares none |
+| `is` and `as` against an interface, or involving `T`                                   | not yet                                  | a test of the value's class                                                                               |
+| read a field of a record through a wider record type                                   | not yet                                  | the field's value                                                                                         |
+| `toString`, a template literal or `match` on a value of type `T`                       | not yet                                  | as its declaration says, or nothing known                                                                 |
 
 Each operation's meaning is written once, in [ir.md](./ir.md), when it
 is built, with the ways a program can lower it; the verifier's reading
@@ -266,19 +267,34 @@ whose answer depends on classes or shapes a client can add has to be
 recorded, or be shown not to matter, before the library compile relies
 on it. For member reads and writes the audit found:
 
-- A read of a class member goes through `#readClassMember`, from a
-  plain read, an optional chain, a call of a field that holds a
-  function, `??=`, a class pattern's property (`case Account
-{balance}`) and an object pattern's property over a class value
-  (`let {balance} = account`). A write goes through
-  `#lowerMemberWriteOn` and its field, setter and dispatching forms,
-  from `=`, a compound assignment and `??=`. Each records the access. A
-  `super` access, an extension class's member and a static member are
-  resolved without the program's subclasses.
+- A read of a class member goes through `#readClassMember`: a plain
+  read, an optional chain, a call of a field that holds a function,
+  `??=`, and a pattern's property, as in `case Account {balance}` and
+  `let {balance} = account`. A write goes through `#lowerMemberWriteOn`
+  and its field, setter and dispatching forms, from `=`, a compound
+  assignment and `??=`. Each records the access. A `super` access, an
+  extension class's member and a static member are resolved without
+  the program's subclasses.
 - A read that moves an owner field out (ownership.md, "Affine fields")
   also leaves null in the field, inside the read's instructions. A
   subclass's getter would leave the field as it is. A proof that reads
   such a site as a plain read is not yet sound.
+
+For calls:
+
+- A method call, `a.f(x)`, goes through `#lowerMethodCallOn`, which
+  records it unless the receiver's class is known exactly, as for the
+  value of a `new`. A `super` call and a static call never dispatch.
+- These calls also dispatch when this compile has a subclass that
+  overrides the method, and are not recorded yet: a class's operator
+  (`a + b`, `compareTo`; `LoweringContext.operatorMemberOn`), the
+  `dispose` a `using` calls, the `subscribe` an `await` calls, a
+  template's `:toString` on a class value, and `hashCode` and `==`.
+- A call through an interface dispatches in every program, so its
+  instructions do not depend on the program: an interface method call,
+  and the iteration protocol's `:iterator` and `next`, which a `for`
+  loop calls on the value packed as `Iterable`. It is not recorded, and
+  the verifier would need a record to know the declaration it names.
 
 Not checked yet: anything lowering decides from a class never being
 constructed in the program, such as a type test it folds to false.

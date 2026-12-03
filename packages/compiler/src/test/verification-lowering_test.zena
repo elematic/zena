@@ -9,7 +9,7 @@ import { suite, test } from 'zena:test';
 import { equal, isTrue, isFalse } from 'zena:assert';
 import { compileForVerification, LibraryRoots } from '../lib/codegen/verification.zena';
 import {
-  IrBody, IrClauseCheck, IrMemberSite, IrOp, IrRefFunc, LoweredBodySink,
+  IrBody, IrCallSite, IrClauseCheck, IrMemberSite, IrOp, IrRefFunc, LoweredBodySink,
 } from '../lib/codegen/ir/ir.zena';
 import { HashMap, HashSet } from 'zena:collections';
 import { growable } from 'zena:core';
@@ -273,6 +273,14 @@ let bankSource = `
 export class Account {
   var balance: i32 = 0;
   var title: String | null = null;
+
+  fee(amount: i32): i32 {
+    return 1;
+  }
+}
+
+export function charge(account: Account, amount: i32): i32 {
+  return account.fee(amount) + amount;
 }
 
 export function deposit(account: Account, amount: i32): void {
@@ -303,6 +311,37 @@ function sitesOf(body: IrBody) {
     sites.push(`${kind} ${site.receiverClass.name}.${site.key}`);
   }
   return sites;
+}
+
+/** Each method call recorded in `body`, as `call Account.fee`. */
+function callsOf(body: IrBody) {
+  let calls = new Array<String>();
+  for (let site in sourcesOf(body).calls) {
+    calls.push(`call ${site.receiverClass.name}.${site.method.methodName ?? '?'}`);
+  }
+  return calls;
+}
+
+/**
+ * Asserts what `IrCallSite` promises: the receiver and the arguments are
+ * made before the call, and of the values its instructions define, only
+ * its results are read after them.
+ */
+function expectCallShape(body: IrBody, site: IrCallSite) {
+  for (let arg in site.args) {
+    isTrue(arg < site.first, 'the receiver and the arguments are made before the call');
+  }
+  for (let result in site.results) {
+    isTrue(site.first <= result && result <= site.last, "a call's results are made by the call");
+  }
+  for (var inst = site.last + 1; inst < body.instCount(); inst += 1) {
+    for (let operand in operandsOf(body, inst)) {
+      if (operand >= site.first && operand <= site.last) {
+        isTrue(site.results.contains(operand),
+            `instruction ${inst} reads a value inside the call`);
+      }
+    }
+  }
 }
 
 /** `sites` as one line, for a failure message. */
@@ -344,13 +383,21 @@ function expectSiteShape(body: IrBody, site: IrMemberSite) {
   }
 }
 
-/** The instructions of `body` in no member site, in the order lowering made them. */
+/**
+ * The instructions of `body` in no member site and no call site, in the
+ * order lowering made them.
+ */
 function outsideSites(body: IrBody) {
   let outside = new Array<i32>();
-  let sites = sourcesOf(body).members;
+  let sources = sourcesOf(body);
   for (var inst = 0; inst < body.instCount(); inst += 1) {
     var inside = false;
-    for (let site in sites) {
+    for (let site in sources.members) {
+      if (inst >= site.first && inst <= site.last) {
+        inside = true;
+      }
+    }
+    for (let site in sources.calls) {
       if (inst >= site.first && inst <= site.last) {
         inside = true;
       }
@@ -363,9 +410,10 @@ function outsideSites(body: IrBody) {
 }
 
 /**
- * Asserts that `a` and `b` are one body outside their member sites: the
- * same instructions in the same order, reading the same values, where a
- * site's result stands for the same site's result in the other body.
+ * Asserts that `a` and `b` are one body outside their member and call
+ * sites: the same instructions in the same order, reading the same
+ * values, where a site's results stand for the same site's results in
+ * the other body.
  */
 function expectSameOutsideSites(a: IrBody, b: IrBody) {
   let sitesA = sourcesOf(a).members;
@@ -374,6 +422,17 @@ function expectSameOutsideSites(a: IrBody, b: IrBody) {
   let toB = new HashMap<i32, i32>();
   for (var index = 0; index < sitesA.length; index += 1) {
     toB[sitesA[index].result] = sitesB[index].result;
+  }
+  let callsA = sourcesOf(a).calls;
+  let callsB = sourcesOf(b).calls;
+  equal(callsA.length, callsB.length);
+  for (var index = 0; index < callsA.length; index += 1) {
+    let resultsA = callsA[index].results;
+    let resultsB = callsB[index].results;
+    equal(resultsA.length, resultsB.length);
+    for (var result = 0; result < resultsA.length; result += 1) {
+      toB[resultsA[result]] = resultsB[result];
+    }
   }
   let outsideA = outsideSites(a);
   let outsideB = outsideSites(b);
@@ -1090,6 +1149,20 @@ export function run(): i32 {
     }
   });
 
+  test("records each call of a method a client's subclass could override", async () => {
+    let collector = await loweredPackage(bankSource);
+    let charge = collector.only('charge');
+    equal(joined(callsOf(charge)), 'call Account.fee');
+    let site = sourcesOf(charge).calls[0];
+    expectCallShape(charge, site);
+    // In this compile no subclass overrides `fee`, so the call is direct,
+    // and it passes the receiver and `amount`.
+    isTrue(makes(charge, site.first, site.last, IrOp.call), 'the call is direct');
+    equal(site.args.length, 2);
+    equal(site.results.length, 1);
+    isTrue(site.method.node != null, "the method's declaration is known");
+  });
+
   test("records no access a client's subclass cannot change", async () => {
     let collector = await loweredPackage(`
 import { Box } from 'zena:core';
@@ -1107,31 +1180,60 @@ export class Account {
   }
 
   charge(amount: i32): void {
-    this.#fees = this.#fees + amount;
+    this.#fees = this.#fees + amount + this.#audit();
     this.#count = this.count + 1;
+  }
+
+  final rate(): i32 {
+    return 2;
+  }
+
+  bonus(): i32 {
+    return 4;
+  }
+
+  #audit(): i32 {
+    return 3;
   }
 }
 
 export function levelOf(account: Account): i32 {
-  return account.level;
+  return account.level + account.rate();
+}
+
+export function fresh(): i32 {
+  let account = new Account();
+  return account.bonus();
 }
 
 export final class Tally {
   var total: i32 = 0;
+
+  step(): i32 {
+    return 1;
+  }
 }
 
 export function tally(t: Tally): void {
-  t.total = t.total + 1;
+  t.total = t.total + t.step();
 }
 
 class Hidden {
   var size: i32 = 0;
+
+  step(): i32 {
+    return 1;
+  }
 }
 
 export function grow(): i32 {
   let hidden = new Hidden();
-  hidden.size = hidden.size + 1;
+  hidden.size = hidden.size + stepOf(hidden);
   return hidden.size;
+}
+
+function stepOf(hidden: Hidden): i32 {
+  return hidden.step();
 }
 
 export function unbox(box: Box<i32>): i32 {
@@ -1139,12 +1241,17 @@ export function unbox(box: Box<i32>): i32 {
 }
 `);
     // A `#` member and a private setter: only the public getter of
-    // `count` can be overridden.
-    equal(joined(sitesOf(collector.onlyMethod('charge'))), 'read Account.count');
-    // A final accessor, a final class, and a class no client can name.
-    equal(sitesOf(collector.only('levelOf')).length, 0);
-    equal(sitesOf(collector.only('tally')).length, 0);
-    equal(sitesOf(collector.only('grow')).length, 0);
+    // `count` can be overridden. A `#` method is never.
+    let charge = collector.onlyMethod('charge');
+    equal(joined(sitesOf(charge)), 'read Account.count');
+    equal(callsOf(charge).length, 0);
+    // A final accessor and method, a final class, a class no client can
+    // name, and a receiver whose class is known exactly.
+    for (let name in ['levelOf', 'tally', 'grow', 'stepOf', 'fresh']) {
+      let body = collector.only(name);
+      equal(joined(sitesOf(body)), '', name);
+      equal(joined(callsOf(body)), '', name);
+    }
     // A class of another package is open unless it cannot be extended.
     equal(joined(sitesOf(collector.only('unbox'))), 'read Box.value');
   });
@@ -1174,22 +1281,31 @@ export class FeeAccount extends Account {
       this.#title = value;
     }
   }
+
+  fee(amount: i32): i32 {
+    return amount;
+  }
 }
 `);
-    for (let name in ['deposit', 'add', 'name', 'balanceOf']) {
+    for (let name in ['deposit', 'add', 'name', 'balanceOf', 'charge']) {
       let before = plain.only(name);
       let after = overridden.only(name);
-      // Here the accesses dispatch through the vtable.
+      // Here the accesses and calls dispatch through the vtable.
       for (let site in sourcesOf(after).members) {
         expectSiteShape(after, site);
         isTrue(makes(after, site.first, site.last, IrOp.call_ref),
             `${name}: an access calls the subclass's accessor`);
       }
+      for (let site in sourcesOf(after).calls) {
+        expectCallShape(after, site);
+        isTrue(makes(after, site.first, site.last, IrOp.call_ref),
+            `${name}: a call dispatches to the subclass's method`);
+      }
       expectSameOutsideSites(before, after);
     }
   });
 
-  test("a program's compile records no member access", async () => {
+  test("a program's compile records no member access or call", async () => {
     let collector = await lowered(`${bankSource}
 export function open(): i32 {
   let account = new Account();
@@ -1197,8 +1313,9 @@ export function open(): i32 {
   return account.balance;
 }
 `);
-    for (let name in ['deposit', 'add', 'name', 'open']) {
+    for (let name in ['deposit', 'add', 'name', 'charge', 'open']) {
       equal(sitesOf(collector.only(name)).length, 0);
+      equal(callsOf(collector.only(name)).length, 0);
     }
   });
 });

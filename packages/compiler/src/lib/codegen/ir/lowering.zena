@@ -48,7 +48,7 @@ import {
   typeToValType, typeToValTypeWithSub, eraseTypeParameters, substituteTypeParamsInClassContext, substituteTypeParamsInFunctionContext, InlineLayout, inlineLayoutOf, inlineParamLayoutOf, inlineRecordParamOf, inlineRecordResultOf, getInterfaceTypeParameters, substituteTypeParamsInCodegen, nestedInlineTuple, nestedInlineRecord, nestedInlineUnion, inlineRecordUnionMembers, flattenInlineTuple, recordFieldsTuple, recordFieldNames, inlineRecordFieldsLayout, boxedRecordWithFields, boxedFieldType, pathIndex, getClosureStruct, getClosureKey, getNonNullableType, recordWasmFields, sortedOptionalNames, interfaceCallSlotName,
 } from '../type-mapping.zena';
 
-import { IrBody, IrOp, IrRefFunc, IrRefGlobal, IrRefType, IrRefField, IrRefTag, IrSources, IrOldValue, IrMemberSite } from './ir.zena';
+import { IrBody, IrCallSite, IrOp, IrRefFunc, IrRefGlobal, IrRefType, IrRefField, IrRefTag, IrSources, IrOldValue, IrMemberSite } from './ir.zena';
 import {
   getClassKey, getClassMethodKey, getClassPrivateFieldKey, getMemberRootClass, getInterfaceKey, InterfaceKey, getInterfaceConstructorBaseName, getClosureSpecializationKey, getSignatureKey, ClassKey, getTypeKeyForSpecialization, getTypeUniqueKey, collectMixinFields, findMixinDeclaration, mixinScopeOfNode, MixinKey, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getOverloadedFunctionKey, parseFloatLiteral, parseI32WithHex, parseI64OrU64Literal, unwrapAliases, isPresentWordName, presentWordCount, presentWordName,
 } from '../codegen-utils.zena';
@@ -10270,7 +10270,8 @@ export final class FunctionLowerer {
     // reference specifies. Without this the call tried to dispatch and
     // hit the missing slot as an internal error.
     var isVirtual = false;
-    if (!isPrivate && !ct.isExtension && !this.#cx().exactValues.has(receiver) &&
+    let receiverIsExact = this.#cx().exactValues.has(receiver);
+    if (!isPrivate && !ct.isExtension && !receiverIsExact &&
         this.#cx().memberProvidedBySubclass(classInfo, slotName)) {
       if (this.#vtableSlotIndex(classInfo, slotName) < 0) {
         this.#bail('overridden method without vtable slot');
@@ -10348,6 +10349,11 @@ export final class FunctionLowerer {
       value = this.#conformToSlot(value, paramVt, 'method argument type');
       args.push(value);
     }
+    // In a compile of libraries, whether the call dispatches is a fact
+    // about this compile's subclasses: from here to the call's last
+    // instruction is what another program can lower differently. A
+    // receiver whose class is known exactly dispatches in no program.
+    let first = if (receiverIsExact) -1 else this.#callSiteStart(ct, propName);
     if (sig.returns.length > 1) {
       for (let r in sig.returns) {
         this.#requireSupported(r, 'method result type');
@@ -10357,6 +10363,7 @@ export final class FunctionLowerer {
       } else {
         this.b.callFuncMulti(this.b.addRef(new IrRefFunc(method)), args, sig.returns)
       };
+      this.#noteCallSite(first, call, method, ct, args, projs);
       let outs = multiOut as GrowableArray<i32>;
       this.#pushMultiResults(call, projs, outs);
       return projs[0];
@@ -10365,7 +10372,7 @@ export final class FunctionLowerer {
     if (resultType != null) {
       this.#requireSupported(resultType, 'method result type');
     }
-    let result = if (isVirtual) {
+    var result = if (isVirtual) {
       this.#lowerVtableCall(receiver, classInfo, slotName, sig, args, resultType)
     } else {
       this.b.callFunc(this.b.addRef(new IrRefFunc(method)), args, resultType)
@@ -10375,14 +10382,45 @@ export final class FunctionLowerer {
       if (nodeType != null) {
         let want = typeToValTypeWithSub(this.wasm, nodeType, this.func);
         if (want is ValTypeRef && resultType is ValTypeRefNull) {
-          return this.b.emit(IrOp.ref_as_non_null, want, result, -1);
-        }
-        if (want is ValTypeRefExtern && resultType is ValTypeExternRef) {
-          return this.b.emit(IrOp.ref_as_non_null, want, result, -1);
+          result = this.b.emit(IrOp.ref_as_non_null, want, result, -1);
+        } else if (want is ValTypeRefExtern && resultType is ValTypeExternRef) {
+          result = this.b.emit(IrOp.ref_as_non_null, want, result, -1);
         }
       }
     }
+    let results = if (resultType != null) growable<i32>([result]) else new GrowableArray<i32>();
+    this.#noteCallSite(first, call, method, ct, args, results);
     return result;
+  }
+
+  /**
+   * The id the next instruction gets, when a call of the method `key` on
+   * a value of `ct` is one a client's subclass could make run another
+   * body and the body records it (`IrSources.calls`); otherwise -1.
+   */
+  #callSiteStart(ct: ClassType, key: String): i32 {
+    let world = this.wasm.openWorld;
+    if (world == null || this.b.body.sources == null) {
+      return -1;
+    }
+    if (!world.isOpenMethod(ct, key)) {
+      return -1;
+    }
+    return this.b.body.instCount();
+  }
+
+  /**
+   * Records the call that `#callSiteStart` returned `first` for, whose
+   * instructions are the ones made since.
+   */
+  #noteCallSite(first: i32, call: CallExpression, method: WasmFunction,
+      ct: ClassType, args: GrowableArray<i32>, results: GrowableArray<i32>): void {
+    if (first < 0) {
+      return;
+    }
+    let sources = this.b.body.sources as IrSources;
+    sources.calls.push(new IrCallSite(call, method, ct, args, results, first,
+        this.b.body.instCount() - 1));
   }
 
   /**

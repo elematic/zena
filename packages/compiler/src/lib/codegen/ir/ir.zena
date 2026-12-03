@@ -854,6 +854,40 @@ export final class IrMemberSite {
 }
 
 /**
+ * A call of a class method that a client's subclass could override
+ * (`IrSources.calls`): the receiver's class and the method are open
+ * (docs/design/library-proofs.md, "Open classes and members"). Lowering
+ * made it a direct call, or a call through the vtable when a subclass in
+ * this compile overrides the method, and a program with another
+ * subclass can make the other. The instructions from `first` to `last`
+ * are that call and nothing else: the receiver and the arguments are
+ * made before them, and only the results are read after them.
+ */
+export final class IrCallSite {
+  /** The call: `a.charge(fee)`. */
+  call: CallExpression;
+  /**
+   * The method the call names, as lowering resolved it in the receiver's
+   * class: its declaration (`WasmFunction.node`) has the clauses every
+   * override keeps.
+   */
+  method: WasmFunction;
+  /** The class the method was looked up in: the receiver's, as lowering knows it. */
+  receiverClass: ClassType;
+  /** The values passed: the receiver, then the arguments as the call passes them. */
+  args: GrowableArray<i32>;
+  /** The call's values: none, one, or one per lane of an inline tuple. */
+  results: GrowableArray<i32>;
+  /** The call's first instruction. */
+  first: i32;
+  /** The call's last instruction. */
+  last: i32;
+
+  new(this.call, this.method, this.receiverClass, this.args, this.results,
+      this.first, this.last);
+}
+
+/**
  * Where a body's instructions and values come from in the source, for
  * the verifier. Lowering records it only while a `LoweredBodySink` is
  * listening (`WasmModule.loweredBodySink`), and no pass keeps it up to
@@ -894,6 +928,11 @@ export final class IrSources {
    * (`WasmModule.openWorld`). Empty in a program's compile.
    */
   members = new Array<IrMemberSite>();
+  /**
+   * In a compile of libraries, every call of a class method a client's
+   * subclass could override, in the order lowering made them.
+   */
+  calls = new Array<IrCallSite>();
 
   /** Records `node` for instruction `inst`, the next one made. */
   noteInstruction(inst: i32, node: Node | null): void {
