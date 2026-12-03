@@ -1,16 +1,17 @@
 # SMT Solver (For AI Agents)
 
 `packages/smt` is the package `zena-lang:smt`: a solver for formulas over
-booleans and bit-vectors, built on the SAT solver of `packages/sat`. It
-is the solver of the static verifier planned for Zena
-(`docs/design/verifier.md`), which will turn a function's obligations
-into terms and ask whether each can fail. The package does not depend on
-the compiler.
+booleans, bit-vectors and arrays of bit-vectors, built on the SAT solver
+of `packages/sat`. It is the solver of the static verifier
+(`packages/verifier`, `docs/design/verifier.md`), which turns a
+function's obligations into terms and asks whether each can fail. The
+package does not depend on the compiler.
 
 ## Layout
 
 - `src/sort.zena`: `Sort`, an extension class over `i32`: 0 for a
-  boolean, the width for a bit-vector.
+  boolean, the width for a bit-vector, and for an array a flag and the
+  widths of its indexes and elements.
 - `src/term.zena`: `Term` (a term's number), `TermKind`, and `Terms`,
   which holds the terms of one problem in parallel arrays and shares
   equal terms through a hash table.
@@ -112,6 +113,42 @@ the compiler.
 - `#blast` keeps the terms waiting for their arguments on a list of its
   own. A formula can be deeper than the call stack allows.
 
+## Arrays
+
+An array-sorted term is a `Variable`, a `Store` or an `IfThenElse` of
+two arrays. `Select` reads one and is a bit-vector. There is no
+equality of arrays, so every array a formula holds is under a `Select`,
+and deciding a formula needs only elements.
+
+- **In `Evaluation` an array's value is a table.** The `i64` kept for an
+  array term is the number of the term whose table it is: its own for a
+  variable or a `Store`, and the chosen one's for an `IfThenElse`. A
+  `Store` copies the table it stores into. That is slow and plain, which
+  is what the reference meaning is for.
+- **In `BitBlaster` an array has no literals.** A `Select` of a `Store`
+  or of an `IfThenElse` shares the literals of a term that reads the
+  arrays underneath (`#readThrough`), and that term is built in `Terms`,
+  not as gates. So a checked solver compares it with what `Evaluation`
+  gives the `Select`, and reading through a store is covered by the same
+  check as every circuit. The term waits on `#pending` like any other, so
+  a long chain of stores needs no deep calls.
+- **A read of an array variable is new literals** (`#buildRead`), with
+  clauses against every earlier read of the same variable: where the
+  indexes are equal, the elements are. Nothing else is true of an
+  unknown array. A missing pair would let one array have two values at
+  one index, and the solver would then call a provable formula
+  satisfiable. The solver's own check catches that, since `Evaluation`
+  cannot give one element two values.
+- **The assignment of an array variable is its reads** (`readsOf`):
+  `SmtSolver` gives `Evaluation` the element at each index read. A read
+  the rewriter removed has no literals and constrains nothing.
+- **The rewriter reads only past stores it can tell apart**
+  (`Rewriter.#select`): at an index equal to the read's it takes the
+  stored value, and at an index that differs it goes on to the array
+  underneath. It does not make the choice for an index it cannot
+  decide. That would repeat `#readThrough`, and without a table of
+  results it would do the work of a shared array once per path to it.
+
 ## Widths
 
 A bit-vector is at most 64 bits, because a value is an `i64` in
@@ -124,6 +161,9 @@ constants and values as arrays of words.
   have to have a counterexample, and the solver's interface.
 - `test/random_test.zena`: random terms with the variables held at
   random values, where the solver has to agree with `Evaluation`.
+- `test/array_test.zena`: arrays in each layer, from sorts to the
+  SMT-LIB script. The random generator's arrays have indexes of at most
+  two bits, so that random indexes are often equal.
 - To see that the tests can fail, break a circuit in
   `src/bit-blaster.zena` (say, the signed case of `#less`) and run them.
   The solver's own check reports it first.

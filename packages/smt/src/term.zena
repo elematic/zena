@@ -1,5 +1,6 @@
 /**
- * Terms: formulas over booleans and bit-vectors, as shared nodes.
+ * Terms: formulas over booleans, bit-vectors and arrays of bit-vectors,
+ * as shared nodes.
  *
  * A `Terms` holds every term of one problem. Building the same term twice
  * gives the same `Term`, so two terms are the same formula exactly when
@@ -92,6 +93,10 @@ export enum TermKind {
   SignedLess,
   /** `bvsle` */
   SignedLessOrEqual,
+  /** `select`: the element of an array at an index. */
+  Select,
+  /** `store`: an array with one element replaced. */
+  Store,
 }
 
 let NONE = -1;
@@ -172,6 +177,7 @@ export final class Terms {
       case TermKind.ZeroExtend: 1
       case TermKind.SignExtend: 1
       case TermKind.IfThenElse: 3
+      case TermKind.Store: 3
       case _: 2
     };
   }
@@ -263,12 +269,21 @@ export final class Terms {
     return this.or(this.not(a), b);
   }
 
-  /** Whether two terms of one sort have the same value. */
-  equal(a: Term, b: Term): Term requires (this.sort(a) == this.sort(b)) {
+  /**
+   * Whether two terms of one sort have the same value. Two arrays cannot
+   * be compared: compare the elements a formula is about.
+   */
+  equal(a: Term, b: Term): Term
+    requires (this.sort(a) == this.sort(b))
+    requires (!this.sort(a).isArray)
+  {
     return this.#commutative(TermKind.Equal, Sort.boolean(), a, b);
   }
 
-  distinct(a: Term, b: Term): Term requires (this.sort(a) == this.sort(b)) {
+  distinct(a: Term, b: Term): Term
+    requires (this.sort(a) == this.sort(b))
+    requires (!this.sort(a).isArray)
+  {
     return this.not(this.equal(a, b));
   }
 
@@ -447,8 +462,32 @@ export final class Terms {
   }
 
   // ---------------------------------------------------------------------
-  // Sharing
+  // Arrays
   // ---------------------------------------------------------------------
+
+  /**
+   * The element of `array` at `index`. An array is a variable of an
+   * array sort, a `store` into an array, or an `ifThenElse` of two.
+   */
+  select(array: Term, index: Term): Term
+    requires (this.sort(array).isArray)
+    requires (this.sort(index) == this.sort(array).index)
+  {
+    return this.#intern(
+      TermKind.Select, this.sort(array).element, array as i32, index as i32, NONE, 0
+    );
+  }
+
+  /** The array that has `value` at `index` and the elements of `array` everywhere else. */
+  store(array: Term, index: Term, value: Term): Term
+    requires (this.sort(array).isArray)
+    requires (this.sort(index) == this.sort(array).index)
+    requires (this.sort(value) == this.sort(array).element)
+  {
+    return this.#intern(
+      TermKind.Store, this.sort(array), array as i32, index as i32, value as i32, 0
+    );
+  }
 
   // ---------------------------------------------------------------------
   // Substitution

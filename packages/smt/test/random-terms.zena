@@ -33,30 +33,75 @@ export final class Random {
 
 /**
  * Builds random terms over three bit-vector variables of one width and
- * two boolean variables.
+ * two boolean variables, and with `usesArrays` over two array variables
+ * too.
+ *
+ * An array's elements have the generator's width. Its indexes have at
+ * most two bits, so that an array has few enough elements for a test to
+ * give each a value, and so that two random indexes are often equal.
  */
 export final class TermGenerator {
   terms: Terms;
   width: i32;
   vectors: FixedArray<Term>;
   flags: FixedArray<Term>;
+  /** Empty unless the generator uses arrays. */
+  arrays: FixedArray<Term>;
+  indexWidth: i32;
   #random: Random;
   /** Whether to use multiplication, division, remainders and shifts. */
   #usesArithmetic: boolean;
+  #usesArrays: boolean;
 
-  new(terms: Terms, width: i32, random: Random, usesArithmetic: boolean = false)
+  new(
+    terms: Terms,
+    width: i32,
+    random: Random,
+    usesArithmetic: boolean = false,
+    usesArrays: boolean = false
+  )
     : terms = terms,
       width = width,
       vectors = makeVariables(terms, 'v', 3, Sort.bitVector(width)),
       flags = makeVariables(terms, 'p', 2, Sort.boolean()),
+      arrays = makeVariables(
+        terms,
+        'm',
+        if (usesArrays) 2 else 0,
+        Sort.array(Sort.bitVector(indexWidthFor(width)), Sort.bitVector(width)),
+      ),
+      indexWidth = indexWidthFor(width),
       #random = random,
-      #usesArithmetic = usesArithmetic;
+      #usesArithmetic = usesArithmetic,
+      #usesArrays = usesArrays;
+
+  /** An array term at most `depth` operations deep. */
+  array(depth: i32): Term requires (this.arrays.length > 0) {
+    let terms = this.terms;
+    let random = this.#random;
+    let choice = if (depth == 0) 0 else random.below(4);
+    if (choice == 0) {
+      return this.arrays[random.below(this.arrays.length)];
+    }
+    if (choice == 1) {
+      return terms.ifThenElse(this.flag(depth - 1), this.array(depth - 1), this.array(depth - 1));
+    }
+    return terms.store(this.array(depth - 1), this.index(depth - 1), this.vector(depth - 1));
+  }
+
+  /** An index of the generator's arrays: the low bits of a bit-vector term. */
+  index(depth: i32): Term {
+    return this.terms.extract(this.vector(depth), this.indexWidth - 1, 0);
+  }
 
   /** A bit-vector term of the generator's width, at most `depth` operations deep. */
   vector(depth: i32): Term {
     let terms = this.terms;
     let random = this.#random;
     let width = this.width;
+    if (this.#usesArrays && depth > 0 && random.below(4) == 0) {
+      return terms.select(this.array(depth - 1), this.index(depth - 1));
+    }
     if (depth == 0) {
       if (random.below(4) == 0) {
         // Zero, one and all ones are the constants that operations treat
@@ -198,6 +243,10 @@ export final class TermGenerator {
     }
     return terms.signedLessOrEqual(a, b);
   }
+}
+
+function indexWidthFor(width: i32): i32 {
+  return if (width < 2) width else 2;
 }
 
 function makeVariables(terms: Terms, prefix: String, count: i32, sort: Sort): FixedArray<Term> {

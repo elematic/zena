@@ -11,6 +11,11 @@
  * Gates are shared the way terms are: asking for the same gate of the
  * same inputs twice gives the same literal, and a gate with a constant
  * input is the simpler gate or the constant.
+ *
+ * An array has no literals. Only its elements are ever asked for, by a
+ * `Select`, and a `Select` is turned into a term that has none of the
+ * stores in it (`#readThrough`), down to reads of array variables, which
+ * are new literals (`#buildRead`).
  */
 
 import {Formula, Literal, ProofChecker, Solver} from 'zena-lang:sat';
@@ -51,6 +56,12 @@ export final class BitBlaster {
 
   /** Terms waiting for their arguments, while one term is turned into clauses. */
   #pending = new GrowableArray<i32>();
+
+  /**
+   * By the number of an array variable: the `Select` terms that read it
+   * and have literals.
+   */
+  #reads = new HashMap<i32, GrowableArray<Term>>();
 
   var(#clauseCount) clauseCount: i64 = 0;
 
@@ -148,6 +159,29 @@ export final class BitBlaster {
         continue;
       }
       let term = index as Term;
+      if (terms.kind(term) == TermKind.Select) {
+        // An array has no literals to wait for. A read of a variable
+        // waits for its index, and any other read for the term that says
+        // what it reads, whose literals it shares.
+        let readsVariable = terms.kind(terms.first(term)) == TermKind.Variable;
+        let waitsFor = if (readsVariable) terms.second(term) else this.#readThrough(term);
+        // `#readThrough` may have built terms.
+        while (starts.length < terms.count) {
+          starts.push(-1);
+        }
+        if (starts[waitsFor.index] < 0) {
+          pending.push(waitsFor.index);
+          continue;
+        }
+        pending.pop();
+        if (readsVariable) {
+          starts[index] = this.#bits.length;
+          this.#buildRead(term);
+        } else {
+          starts[index] = starts[waitsFor.index];
+        }
+        continue;
+      }
       let count = terms.argumentCount(term);
       var ready = true;
       if (count >= 1 && starts[terms.first(term).index] < 0) {
@@ -168,6 +202,99 @@ export final class BitBlaster {
         this.#build(term);
       }
     }
+  }
+
+  /**
+   * A term with the value of `read`, a `Select` of an array that is not
+   * a variable, that reads the arrays that array is made from:
+   *
+   * - an element of `store(array, index, value)` is `value` at `index`
+   *   and the element of `array` everywhere else;
+   * - an element of `ifThenElse(condition, a, b)` is the element of `a`
+   *   or of `b`.
+   *
+   * The term is built in `Terms`, so a checked solver compares its value
+   * with the value `Evaluation` gives `read`.
+   */
+  #readThrough(read: Term): Term {
+    let terms = this.#terms;
+    let array = terms.first(read);
+    let index = terms.second(read);
+    if (terms.kind(array) == TermKind.Store) {
+      return terms.ifThenElse(
+        terms.equal(index, terms.second(array)),
+        terms.third(array),
+        terms.select(terms.first(array), index),
+      );
+    }
+    if (terms.kind(array) != TermKind.IfThenElse) {
+      throw new Error('an array is a variable, a store or a choice of two arrays');
+    }
+    return terms.ifThenElse(
+      terms.first(array),
+      terms.select(terms.second(array), index),
+      terms.select(terms.third(array), index),
+    );
+  }
+
+  /**
+   * Appends the literals of `read`, a `Select` of an array variable whose
+   * index has its literals. They are new variables, and the clauses say
+   * the one thing known of an unknown array: two reads of it at equal
+   * indexes give equal elements.
+   */
+  #buildRead(read: Term): void {
+    let terms = this.#terms;
+    let bits = this.#bits;
+    let starts = this.#starts;
+    let truth = this.#truth;
+    let width = terms.sort(read).bitCount;
+    let start = bits.length;
+    for (var bit = 0; bit < width; bit += 1) {
+      bits.push(this.#fresh());
+    }
+    let index = starts[terms.second(read).index];
+    let indexWidth = terms.sort(terms.second(read)).bitCount;
+    let variable = terms.first(read).index;
+    var reads = new GrowableArray<Term>();
+    if (let (true, found) = this.#reads.get(variable)) {
+      reads = found;
+    } else {
+      this.#reads[variable] = reads;
+    }
+    for (let earlier in reads) {
+      let other = starts[terms.second(earlier).index];
+      var same = truth;
+      for (var bit = 0; bit < indexWidth; bit += 1) {
+        same = this.#and(same, this.#xor(bits[index + bit], bits[other + bit]) ^ 1);
+      }
+      if (same == (truth ^ 1)) {
+        continue;
+      }
+      let element = starts[earlier.index];
+      for (var bit = 0; bit < width; bit += 1) {
+        if (same == truth) {
+          this.#binary(bits[start + bit] ^ 1, bits[element + bit]);
+          this.#binary(bits[start + bit], bits[element + bit] ^ 1);
+        } else {
+          this.#ternary(same ^ 1, bits[start + bit] ^ 1, bits[element + bit]);
+          this.#ternary(same ^ 1, bits[start + bit], bits[element + bit] ^ 1);
+        }
+      }
+    }
+    reads.push(read);
+  }
+
+  /**
+   * The `Select` terms that read an array variable and have literals.
+   * After `Satisfiable`, their indexes and values are what is known of
+   * the array.
+   */
+  readsOf(variable: Term): GrowableArray<Term>
+    requires (this.#terms.kind(variable) == TermKind.Variable)
+    requires (this.#terms.sort(variable).isArray)
+  {
+    return this.#reads.get(variable.index) ?? new GrowableArray<Term>();
   }
 
   /** Appends the literals of `term`, whose arguments have theirs. */

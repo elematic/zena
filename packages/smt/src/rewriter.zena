@@ -146,6 +146,8 @@ export final class Rewriter {
       case TermKind.UnsignedLessOrEqual: this.#less(kind, a, b)
       case TermKind.SignedLess: this.#less(kind, a, b)
       case TermKind.SignedLessOrEqual: this.#less(kind, a, b)
+      case TermKind.Select: this.#select(a, b)
+      case TermKind.Store: terms.store(a, b, c)
       case _: term
     };
   }
@@ -347,6 +349,28 @@ export final class Rewriter {
       }
     }
     return terms.ifThenElse(condition, then, otherwise);
+  }
+
+  /**
+   * The element of `array` at `index`, read past the stores that are
+   * known to be at this index or at another. A store at this index gives
+   * its value. A store at an index that may or may not be this one stays,
+   * with what is under it: the bit-blaster makes that a choice.
+   */
+  #select(array: Term, index: Term): Term {
+    let terms = this.#terms;
+    var current = array;
+    while (terms.kind(current) == TermKind.Store) {
+      let same = this.#equal(index, terms.second(current));
+      if (this.#isTrue(same)) {
+        return terms.third(current);
+      }
+      if (!this.#isFalse(same)) {
+        break;
+      }
+      current = terms.first(current);
+    }
+    return terms.select(current, index);
   }
 
   // ---------------------------------------------------------------------

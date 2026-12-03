@@ -1,7 +1,7 @@
 # zena-lang:smt
 
-A solver for formulas over booleans and fixed-width integers. It answers
-whether a formula can be true, and with which values.
+A solver for formulas over booleans, fixed-width integers and arrays of
+them. It answers whether a formula can be true, and with which values.
 
 ```zena
 import {fixed} from 'zena:core';
@@ -25,8 +25,9 @@ values make the negation true, so the formula holds for all of them.
 ## Terms
 
 A `Terms` holds the formulas of one problem. A term has a `Sort`: a
-boolean, or a bit-vector of 1 to 64 bits. Building the same term twice
-gives the same `Term`.
+boolean, a bit-vector of 1 to 64 bits, or an array of bit-vectors
+([Arrays](#arrays)). Building the same term twice gives the same
+`Term`.
 
 | Kind                 | Methods of `Terms`                                                                                    |
 | -------------------- | ----------------------------------------------------------------------------------------------------- |
@@ -38,6 +39,7 @@ gives the same `Term`.
 | Shifts               | `shiftLeft`, `logicalShiftRight`, `arithmeticShiftRight`                                              |
 | Comparisons          | `unsignedLess`, `unsignedLessOrEqual`, `signedLess`, `signedLessOrEqual`, and the four with `Greater` |
 | Slicing and widening | `concat`, `extract`, `zeroExtend`, `signExtend`                                                       |
+| Arrays               | `select`, `store`, and `ifThenElse` of two arrays                                                     |
 
 The operations have the meaning SMT-LIB gives its bit-vector functions
 (`bvadd`, `bvult`, …). Three of those meanings differ from a machine's:
@@ -47,6 +49,39 @@ The operations have the meaning SMT-LIB gives its bit-vector functions
 - The most negative number divided by -1 is itself.
 - A shift by the width or more shifts everything out. A machine takes
   the amount modulo the width, so mask the amount first to model one.
+
+## Arrays
+
+An array has a bit-vector element at every bit-vector index. Its sort is
+`Sort.array(index, element)`, SMT-LIB's `(Array index element)`. An
+array is a variable, which stands for an unknown array, or one of two
+terms over arrays:
+
+- `store(array, index, value)` is `array` with one element replaced;
+- `ifThenElse(condition, a, b)` is one array or the other.
+
+`select(array, index)` is the element at an index, a bit-vector. A
+formula is about elements: two arrays cannot be compared with `equal`.
+
+```zena
+// A field `count` of every object, as an array from object to value,
+// and what `this.count += 1` makes of it.
+let count = terms.variable('count', Sort.array(Sort.bitVector(32), Sort.bitVector(32)));
+let self = terms.variable('this', Sort.bitVector(32));
+let other = terms.variable('other', Sort.bitVector(32));
+let before = terms.select(count, self);
+let after = terms.store(count, self, terms.add(before, terms.bitVectorConstant(1, 32)));
+
+// Is `other.count` what it was? Not if `other` is `this`:
+let kept = terms.equal(terms.select(after, other), terms.select(count, other));
+solver.check(fixed([terms.not(kept)])); // Satisfiable, with other == this
+solver.check(fixed([terms.distinct(self, other), terms.not(kept)])); // Unsatisfiable
+```
+
+What is known of an unknown array is that it is a function: two reads at
+equal indexes give equal elements. After `Answer.Satisfiable`,
+`element(array, index)` reads an element of any array term. An element
+of an array variable that no formula read is 0.
 
 ## The solver
 
@@ -179,10 +214,11 @@ script.toString();
 ```
 
 Each term is written once, as a definition, and named where it is used.
+A script with an array in it sets the logic `QF_ABV`.
 
 `bench/compare.zena` uses it to compare this solver and its rewriter
-with Z3 on random formulas. On 9,488 questions the two gave the same
-answer to every one that both answered.
+with Z3 on random formulas, a third of them over arrays. On 9,619
+questions the two gave the same answer to every one.
 
 ## How it works
 
@@ -191,3 +227,11 @@ bit-vector term one literal per bit. Each operation becomes a circuit of
 gates over its arguments' literals: an adder for `add`, a comparator for
 `unsignedLess`. `zena-lang:sat` then searches for an assignment of the
 literals.
+
+An array has no literals. A `select` of a `store` becomes a choice: the
+stored value where the two indexes are equal, and the element of the
+array stored into where they are not. That leaves reads of array
+variables, each of which gets new literals, and for every two reads of
+one variable the clauses that make equal indexes give equal elements.
+The clauses grow with the square of the number of reads of one
+variable.

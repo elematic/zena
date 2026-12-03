@@ -17,9 +17,15 @@ let WIDTHS = [1, 2, 3, 5, 8, 13, 32, 64];
  * The solver is a checked one, so each answer is also confirmed by the
  * solver itself.
  */
-function compare(random: Random, width: i32, depth: i32, usesArithmetic: boolean) {
+function compare(
+  random: Random,
+  width: i32,
+  depth: i32,
+  usesArithmetic: boolean,
+  usesArrays: boolean = false
+) {
   let terms = new Terms();
-  let generator = new TermGenerator(terms, width, random, usesArithmetic);
+  let generator = new TermGenerator(terms, width, random, usesArithmetic, usesArrays);
   let vector = generator.vector(depth);
   let flag = generator.flag(depth);
 
@@ -29,6 +35,17 @@ function compare(random: Random, width: i32, depth: i32, usesArithmetic: boolean
     let value = random.bits();
     evaluation.set(variable, value);
     held.push(terms.equal(variable, terms.bitVectorConstant(value, width)));
+  }
+  // An array is held by holding each of its elements.
+  for (let variable in generator.arrays) {
+    for (var index = 0; index < (1 << generator.indexWidth); index += 1) {
+      let value = random.bits();
+      evaluation.setElement(variable, index as i64, value);
+      let element = terms.select(
+        variable, terms.bitVectorConstant(index as i64, generator.indexWidth)
+      );
+      held.push(terms.equal(element, terms.bitVectorConstant(value, width)));
+    }
   }
   for (let variable in generator.flags) {
     let value = random.below(2) == 0;
@@ -81,6 +98,42 @@ export let tests = suite('zena-lang:smt/random', () => {
       let width = WIDTHS[trial % WIDTHS.length];
       let depth = if (width > 13) 1 + (trial % 2) else 1 + (trial % 4);
       compare(random, width, depth, true);
+    }
+  });
+
+  test('and on terms that read and store into arrays', () => {
+    let random = new Random(20261203);
+    for (var trial = 0; trial < 400; trial += 1) {
+      compare(random, WIDTHS[trial % WIDTHS.length], 1 + (trial % 5), false, true);
+    }
+  });
+
+  test('an array\'s elements are found from the terms\' values', () => {
+    // Without the variables held. The elements the solver finds for an
+    // array variable have to give every term the value its clauses gave
+    // it, which the solver's own check compares.
+    let random = new Random(1203);
+    for (var trial = 0; trial < 200; trial += 1) {
+      let width = WIDTHS[trial % WIDTHS.length];
+      let terms = new Terms();
+      let generator = new TermGenerator(terms, width, random, false, true);
+      let vector = generator.vector(4);
+      let flag = generator.flag(4);
+      let evaluation = new Evaluation(terms);
+      for (let variable in generator.vectors) {
+        evaluation.set(variable, random.bits());
+      }
+      for (let variable in generator.arrays) {
+        for (var index = 0; index < (1 << generator.indexWidth); index += 1) {
+          evaluation.setElement(variable, index as i64, random.bits());
+        }
+      }
+      let expected = terms.bitVectorConstant(evaluation.value(vector), width);
+      let solver = new SmtSolver(terms);
+      solver.assert(terms.equal(vector, expected));
+      solver.assert(if (evaluation.isTrue(flag)) flag else terms.not(flag));
+      isTrue(solver.check() == Answer.Satisfiable);
+      equal(solver.value(vector), evaluation.value(vector));
     }
   });
 

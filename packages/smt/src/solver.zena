@@ -1,6 +1,6 @@
 /**
- * The solver: whether a formula over booleans and bit-vectors can be
- * true, and the values that make it so.
+ * The solver: whether a formula over booleans, bit-vectors and arrays
+ * can be true, and the values that make it so.
  *
  * ```zena
  * import {Answer, SmtSolver, Sort, Terms} from 'zena-lang:smt';
@@ -175,12 +175,25 @@ export final class SmtSolver {
    * 1 for a boolean, and a bit-vector's bits. A variable that no asserted
    * or assumed formula mentions is 0.
    */
-  value(term: Term): i64 {
+  value(term: Term): i64 requires (!this.#terms.sort(term).isArray) {
     let evaluation = this.#evaluation;
     if (evaluation == null) {
       throw new Error('value: the last check did not answer Satisfiable');
     }
     return evaluation.value(term);
+  }
+
+  /**
+   * After `Satisfiable`: the element of an array term at `index` under
+   * the assignment found. An element of an array variable that no
+   * asserted or assumed formula reads is 0.
+   */
+  element(array: Term, index: i64): i64 requires (this.#terms.sort(array).isArray) {
+    let evaluation = this.#evaluation;
+    if (evaluation == null) {
+      throw new Error('element: the last check did not answer Satisfiable');
+    }
+    return evaluation.element(array, index);
   }
 
   /** After `Satisfiable`: whether a boolean term is true under the assignment found. */
@@ -219,7 +232,14 @@ export final class SmtSolver {
     let evaluation = new Evaluation(terms);
     for (var number = 0; number < terms.variableCount; number += 1) {
       let variable = terms.variableAt(number);
-      if (blaster.hasLiterals(variable)) {
+      if (terms.sort(variable).isArray) {
+        // What the assignment says of an array is the elements read.
+        for (let read in blaster.readsOf(variable)) {
+          evaluation.setElement(
+            variable, blaster.assignedValue(terms.second(read)), blaster.assignedValue(read)
+          );
+        }
+      } else if (blaster.hasLiterals(variable)) {
         evaluation.set(variable, blaster.assignedValue(variable));
       }
     }
