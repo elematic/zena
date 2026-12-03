@@ -475,7 +475,7 @@ a `LoweredBodySink` before any pass runs, with `IrBody.sources` filled
 in. A `gen` or `async` body is handed over before the split rewrites it,
 so `yield_` and `await_` are still there. Nothing is emitted.
 
-`IrSources` (`ir/ir.zena`) holds seven tables:
+`IrSources` (`ir/ir.zena`) holds eight tables:
 
 - `nodes`, by instruction: the innermost statement or expression being
   lowered when the instruction was made, a contract clause for its
@@ -538,7 +538,18 @@ so `yield_` and `await_` are still there. Nothing is emitted.
   call, or a call through the vtable when a subclass in the compile
   overrides the method. The receiver and the arguments are made before
   them, and only the results are read after them. A template's direct
-  call converts its receiver among its instructions.
+  call, and the `hash` of a class value, convert the receiver among
+  their instructions.
+- `equalities`, in a compile of libraries: each `==` between values of
+  a class that a client's class could give an `operator ==`
+  (`IrEqualitySite`), from `==`, `!=` and the `eq` intrinsic. The
+  record holds the class, the two operands, the result (an `i32` that
+  is 0 or 1), and the first and last instructions of the comparison:
+  an identity test when no class in the compile declares `operator ==`,
+  else the null tests and a call of the operator, which is not also
+  recorded in `calls`. They can span blocks, entered at the first and
+  left at the last; the operands are made before them, and only the
+  result is read after them.
 
 An ordinary compile records none of it: `sources` stays null, and the
 only cost is the builder's null test per instruction. No pass keeps the

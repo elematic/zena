@@ -420,6 +420,21 @@ function classEqNonNull(cx: LoweringContext, a: i32, b2: i32, ct: ClassType): i3
  */
 export function lowerClassEquality(cx: LoweringContext, a: i32, b2: i32,
     ct: ClassType): i32 {
+  // Whether a class declares `operator ==` is a fact about this
+  // compile's classes, which a client's can change (`IrSources.equalities`).
+  let first = cx.equalitySiteStart(ct);
+  if (first >= 0) {
+    cx.recordedSiteDepth += 1;
+  }
+  let same = classEquality(cx, a, b2, ct);
+  if (first >= 0) {
+    cx.recordedSiteDepth -= 1;
+  }
+  cx.noteEqualitySite(first, ct, a, b2, same);
+  return same;
+}
+
+function classEquality(cx: LoweringContext, a: i32, b2: i32, ct: ClassType): i32 {
   let i32vt = new ValTypeI32() as ValType;
   let recorder = cx.b.recorder;
   if (recorder != null) {
@@ -1753,9 +1768,15 @@ function hashClassValue(cx: LoweringContext, ctV: ClassType, v: i32): i32 {
   if (isNullableRef(vv)) {
     bail(cx, 'nullable hash operand');
   }
+  // A client's subclass can override `hashCode` of an open class: the
+  // call, and the receiver's conversion before it, are what another
+  // program can lower differently (`IrSources.calls`).
+  let first = cx.callSiteStart(ctV, 'hashCode');
   let hashMethod = cx.resolveDevirtualizedMethod(ctV, "hashCode");
   if (hashMethod != null) {
-    return callUnary(cx, hashMethod, v);
+    let direct = callUnary(cx, hashMethod, v);
+    cx.noteCallSite(first, null, 'hashCode', hashMethod, ctV, oneValue(v), oneValue(direct));
+    return direct;
   }
   if (cx.b.recorder != null) {
     // The dispatch below finds its slot's signature by its own walk of
@@ -1786,6 +1807,8 @@ function hashClassValue(cx: LoweringContext, ctV: ClassType, v: i32): i32 {
   }
   let hsig = resolvedOpt.signature;
   let recv = cx.conformReceiver(v, hsig.params[0], 'hash receiver type');
-  return cx.lowerVtableCall(recv, ci, 'hashCode', hsig,
+  let dispatched = cx.lowerVtableCall(recv, ci, 'hashCode', hsig,
       oneValue(recv), hsig.returns[0]);
+  cx.noteCallSite(first, null, 'hashCode', resolvedOpt, ctV, oneValue(v), oneValue(dispatched));
+  return dispatched;
 }

@@ -9,7 +9,8 @@ import { suite, test } from 'zena:test';
 import { equal, isTrue, isFalse } from 'zena:assert';
 import { compileForVerification, LibraryRoots } from '../lib/codegen/verification.zena';
 import {
-  IrBody, IrCallSite, IrClauseCheck, IrMemberSite, IrOp, IrRefFunc, LoweredBodySink,
+  IrBody, IrCallSite, IrClauseCheck, IrEqualitySite, IrMemberSite, IrOp, IrRefFunc,
+  LoweredBodySink,
 } from '../lib/codegen/ir/ir.zena';
 import { HashMap, HashSet } from 'zena:collections';
 import { growable } from 'zena:core';
@@ -270,7 +271,7 @@ async function loweredPackage(source: String): Future<Collector> {
 
 /** The bank's accounts, which a client can extend, and functions that use them. */
 let bankSource = `
-import { Disposable } from 'zena:core';
+import { Disposable, hash } from 'zena:core';
 
 export class Account implements Stringable {
   var balance: i32 = 0;
@@ -278,6 +279,14 @@ export class Account implements Stringable {
 
   fee(amount: i32): i32 {
     return 1;
+  }
+
+  operator ==(other: Account): boolean {
+    return this.balance == other.balance;
+  }
+
+  hashCode(): i32 {
+    return this.balance;
   }
 
   operator +(amount: i32): i32 {
@@ -307,6 +316,18 @@ export class Guard implements Disposable {
 
 export function close(guard: Guard): void {
   using held = guard;
+}
+
+export function same(a: Account, b: Account): boolean {
+  return a == b;
+}
+
+export function sameGuard(a: Guard, b: Guard): boolean {
+  return a == b;
+}
+
+export function hashOf(account: Account): i32 {
+  return hash(account);
 }
 
 export function deposit(account: Account, amount: i32): void {
@@ -346,6 +367,34 @@ function callsOf(body: IrBody) {
     calls.push(`call ${site.receiverClass.name}.${site.key}`);
   }
   return calls;
+}
+
+/** Each `==` recorded in `body`, as `equal Account`. */
+function equalitiesOf(body: IrBody) {
+  let sites = new Array<String>();
+  for (let site in sourcesOf(body).equalities) {
+    sites.push(`equal ${site.operandClass.name}`);
+  }
+  return sites;
+}
+
+/**
+ * Asserts what `IrEqualitySite` promises: the operands are made before
+ * the comparison, and of the values its instructions define, only its
+ * result is read after them.
+ */
+function expectEqualityShape(body: IrBody, site: IrEqualitySite) {
+  isTrue(site.left < site.first && site.right < site.first,
+      'the operands are made before the comparison');
+  isTrue(site.first <= site.result && site.result <= site.last,
+      'the result is made by the comparison');
+  for (var inst = site.last + 1; inst < body.instCount(); inst += 1) {
+    for (let operand in operandsOf(body, inst)) {
+      if (operand >= site.first && operand <= site.last) {
+        equal(operand, site.result, `instruction ${inst} reads a value inside the comparison`);
+      }
+    }
+  }
 }
 
 /**
@@ -428,6 +477,11 @@ function outsideSites(body: IrBody) {
         inside = true;
       }
     }
+    for (let site in sources.equalities) {
+      if (inst >= site.first && inst <= site.last) {
+        inside = true;
+      }
+    }
     if (!inside) {
       outside.push(inst);
     }
@@ -459,6 +513,12 @@ function expectSameOutsideSites(a: IrBody, b: IrBody) {
     for (var result = 0; result < resultsA.length; result += 1) {
       toB[resultsA[result]] = resultsB[result];
     }
+  }
+  let equalitiesA = sourcesOf(a).equalities;
+  let equalitiesB = sourcesOf(b).equalities;
+  equal(equalitiesA.length, equalitiesB.length);
+  for (var index = 0; index < equalitiesA.length; index += 1) {
+    toB[equalitiesA[index].result] = equalitiesB[index].result;
   }
   let outsideA = outsideSites(a);
   let outsideB = outsideSites(b);
@@ -1194,11 +1254,31 @@ export function run(): i32 {
       {name: 'plus', call: 'call Account.+'},
       {name: 'label', call: 'call Account.:toString'},
       {name: 'close', call: 'call Guard.:dispose'},
+      {name: 'hashOf', call: 'call Account.hashCode'},
     ]) {
       let body = collector.only(name);
       equal(joined(callsOf(body)), call, name);
       expectCallShape(body, sourcesOf(body).calls[0]);
     }
+  });
+
+  test("records each == a client's class could change", async () => {
+    let collector = await loweredPackage(bankSource);
+    // `Account` declares `operator ==`, which the comparison calls; no
+    // class in this compile declares one for `Guard`, so its values are
+    // compared by identity. The call is part of the comparison's record.
+    let same = collector.only('same');
+    equal(joined(equalitiesOf(same)), 'equal Account');
+    equal(callsOf(same).length, 0);
+    let site = sourcesOf(same).equalities[0];
+    expectEqualityShape(same, site);
+    isTrue(makes(same, site.first, site.last, IrOp.call), "Account's operator is called");
+    let sameGuard = collector.only('sameGuard');
+    equal(joined(equalitiesOf(sameGuard)), 'equal Guard');
+    let guardSite = sourcesOf(sameGuard).equalities[0];
+    expectEqualityShape(sameGuard, guardSite);
+    isTrue(makes(sameGuard, guardSite.first, guardSite.last, IrOp.ref_eq),
+        'Guards compare by identity');
   });
 
   test("records no access a client's subclass cannot change", async () => {
@@ -1331,13 +1411,26 @@ export class FeeAccount extends Account {
   [Stringable.toString](): String {
     return 'fee account';
   }
+
+  operator ==(other: Account): boolean {
+    return false;
+  }
+
+  hashCode(): i32 {
+    return 0;
+  }
 }
 
 export class LoudGuard extends Guard {
   [Disposable.dispose](): void {}
+
+  operator ==(other: Guard): boolean {
+    return true;
+  }
 }
 `);
-    for (let name in ['deposit', 'add', 'name', 'balanceOf', 'charge', 'plus', 'label', 'close']) {
+    for (let name in ['deposit', 'add', 'name', 'balanceOf', 'charge', 'plus', 'label',
+        'close', 'same', 'sameGuard', 'hashOf']) {
       let before = plain.only(name);
       let after = overridden.only(name);
       // Here the accesses and calls dispatch through the vtable.
@@ -1351,6 +1444,15 @@ export class LoudGuard extends Guard {
         isTrue(makes(after, site.first, site.last, IrOp.call_ref),
             `${name}: a call dispatches to the subclass's method`);
       }
+      // `==` calls the subclass's operator: through the vtable when the
+      // class's own is overridden, or after a test for the subclass when
+      // the subclass is the first to declare one.
+      for (let site in sourcesOf(after).equalities) {
+        expectEqualityShape(after, site);
+        isTrue(makes(after, site.first, site.last, IrOp.call_ref) ||
+            makes(after, site.first, site.last, IrOp.ref_test),
+            `${name}: == reaches the subclass's operator`);
+      }
       expectSameOutsideSites(before, after);
     }
   });
@@ -1363,9 +1465,11 @@ export function open(): i32 {
   return account.balance;
 }
 `);
-    for (let name in ['deposit', 'add', 'name', 'charge', 'plus', 'label', 'close', 'open']) {
+    for (let name in ['deposit', 'add', 'name', 'charge', 'plus', 'label', 'close', 'same',
+        'hashOf', 'open']) {
       equal(sitesOf(collector.only(name)).length, 0);
       equal(callsOf(collector.only(name)).length, 0);
+      equal(equalitiesOf(collector.only(name)).length, 0);
     }
   });
 });
