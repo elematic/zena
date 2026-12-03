@@ -315,6 +315,42 @@ export let tests = suite('zebra-config and plan-cache', () => {
     equal(b.packageLocks.length, 0);
   });
 
+  test('cache: "local" enables local caching and disables remote caching on scripts and rules', async () => {
+    let ws = new ZebraWorkspace(async (path: String): Future<String?> => {
+      if (path == 'zebra.json') {
+        return `{
+          "scripts": {
+            "default": {"command": "true", "files": [], "output": []},
+            "local-only": {"command": "true", "files": [], "output": [], "cache": "local"},
+            "disabled": {"command": "true", "files": [], "output": [], "cache": false},
+            "rule-local": {"type": "zena:test", "tests": "test/*_test.zena", "cache": "local"}
+          }
+        }`;
+      }
+      return null;
+    });
+
+    let defCfg = await ws.scriptConfig(new ScriptRef('', 'default'));
+    isTrue(defCfg.cacheEnabled);
+    isTrue(defCfg.remoteCacheEnabled);
+    isTrue(defCfg.fingerprintable);
+
+    let localCfg = await ws.scriptConfig(new ScriptRef('', 'local-only'));
+    isTrue(localCfg.cacheEnabled);
+    isFalse(localCfg.remoteCacheEnabled);
+    isTrue(localCfg.fingerprintable);
+
+    let offCfg = await ws.scriptConfig(new ScriptRef('', 'disabled'));
+    isFalse(offCfg.cacheEnabled);
+    isFalse(offCfg.remoteCacheEnabled);
+    isFalse(offCfg.fingerprintable);
+
+    let ruleCfg = await ws.scriptConfig(new ScriptRef('', 'rule-local'));
+    isTrue(ruleCfg.cacheEnabled);
+    isFalse(ruleCfg.remoteCacheEnabled);
+    isTrue(ruleCfg.fingerprintable);
+  });
+
   test('invalid zebra.json / zena-package.json shapes fail with ConfigError', async () => {
     let checkZebraThrows = async (json: String) => {
       let ws = new ZebraWorkspace(async (path: String): Future<String?> => {
@@ -331,8 +367,12 @@ export let tests = suite('zebra-config and plan-cache', () => {
     await checkZebraThrows(`{"filesets": {"x": ["a"]}, "scripts": {"x": {"command": "true"}}}`);
     // Unknown script key.
     await checkZebraThrows(`{"scripts": {"x": {"command": "true", "packageLocks": []}}}`);
-    // Explicit cache: true without files, output, or fileset dep.
+    // Explicit cache: true or "local" without files, output, or fileset dep.
     await checkZebraThrows(`{"scripts": {"x": {"command": "true", "cache": true}}}`);
+    await checkZebraThrows(`{"scripts": {"x": {"command": "true", "cache": "local"}}}`);
+    // Invalid cache values.
+    await checkZebraThrows(`{"scripts": {"x": {"command": "true", "files": [], "cache": "remote"}}}`);
+    await checkZebraThrows(`{"scripts": {"x": {"command": "true", "files": [], "cache": 1}}}`);
     // Invalid lock path.
     await checkZebraThrows(`{"locks": ["sub/lock.json"], "scripts": {"x": {"command": "true"}}}`);
     // Service declaring output.
@@ -667,6 +707,7 @@ export let tests = suite('zebra-config and plan-cache', () => {
           '../compiler/out/cli.wasm',
         ),
         'compile',
+        false,
       ),
     ];
 
@@ -719,6 +760,8 @@ export let tests = suite('zebra-config and plan-cache', () => {
     isNull(c3.command);
     equal(c3.ruleType, ZENA_TEST_RULE_TYPE);
     equal(c3.concurrencyGroup, 'heavy-test');
+    isTrue(c3.cacheEnabled);
+    isTrue(c3.remoteCacheEnabled);
     isTrue(c3.testDebug);
     let c3Tests = c3.tests ?? new GrowableArray<String>();
     equal(c3Tests.length, 1);
@@ -728,6 +771,8 @@ export let tests = suite('zebra-config and plan-cache', () => {
     isNull(c4.command);
     equal(c4.ruleType, ZENA_BUILD_RULE_TYPE);
     equal(c4.concurrencyGroup, 'compile');
+    isTrue(c4.cacheEnabled);
+    isFalse(c4.remoteCacheEnabled);
     let c4Rule = c4.rule;
     if (c4Rule is ZenaBuildRule) {
       equal(c4Rule.compiler, '../compiler/out/cli.wasm');

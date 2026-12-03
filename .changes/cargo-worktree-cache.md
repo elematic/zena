@@ -3,6 +3,7 @@
 ### Added
 
 - Output manifests record whether an output file is executable (`"executable": true`) and `DiskCache` restores the executable permission bit before renaming restored outputs into place.
+- Scripts and declarative rules accept `"cache": "local"` to use the local or shared-worktree `DiskCache` while skipping remote caches.
 
 ## cli
 

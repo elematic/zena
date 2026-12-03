@@ -718,6 +718,7 @@ async function runTargetOnce(
   let stateDirs = new GrowableArray<String>();
   let seenDirs = new HashSet<String>();
   let uncachedSteps = new HashSet<String>();
+  let localOnlySteps = new HashSet<String>();
   for (let config in configs) {
     let k = refKey(config.ref);
     let stateDir = stateDirOf(k);
@@ -726,6 +727,8 @@ async function runTargetOnce(
     }
     if (!config.fingerprintable || config.isFileset) {
       uncachedSteps.add(k);
+    } else if (!config.remoteCacheEnabled) {
+      localOnlySteps.add(k);
     }
   }
   if (foregroundServiceKey != null) {
@@ -755,11 +758,21 @@ async function runTargetOnce(
         sharedCacheDir,
       );
       if (remoteCache != null) {
-        cache = new TieredCache(diskCache, remoteCache, uncachedSteps);
+        cache = new TieredCache(
+          diskCache,
+          remoteCache,
+          uncachedSteps,
+          localOnlySteps,
+        );
       } else if (mode == CacheMode.GitHub) {
         let ghConfig = await resolveGitHubCacheConfig(envLookup);
         let ghCache = new GitHubActionsCache(root, diskCache, ghConfig, warn);
-        cache = new TieredCache(diskCache, ghCache, uncachedSteps);
+        cache = new TieredCache(
+          diskCache,
+          ghCache,
+          uncachedSteps,
+          localOnlySteps,
+        );
       } else {
         cache = diskCache;
       }
