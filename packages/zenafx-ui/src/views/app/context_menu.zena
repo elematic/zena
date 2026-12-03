@@ -1,0 +1,431 @@
+/**
+ * Context menu wrapper (`ContextMenu`) opening an anchored `MenuPanel` at
+ * pointer coordinates on right-click (`button == 2`), macOS `Ctrl+click`, or
+ * keyboard `Shift+F10` / `ContextMenu` key.
+ */
+
+import {Option, none, some} from 'zena:core';
+import {Effect, signal, unowned} from 'zena:signals';
+import {
+  Answer,
+  Box,
+  KeyAnswer,
+  KeyEvent,
+  OverlayAnchor,
+  OverlayDismissReason,
+  OverlayHandle,
+  OverlaySpec,
+  OverlayTier,
+  Placement,
+  PointerEvent,
+  Position,
+  Role,
+  Slot,
+  Style,
+  TemplateInstance,
+  View,
+  openOverlay,
+  px,
+  ui,
+} from '../../ui.zena';
+import {Platform} from '../../interaction.zena';
+import {Density} from '../../tokens/density.zena';
+import {systemTheme} from '../../tokens/theme.zena';
+import {MenuEntry, MenuPanel} from './menu.zena';
+
+final class ContextAnchorMarker extends View {
+  @signal var x: f32 = 0.0;
+  @signal var y: f32 = 0.0;
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(Style {
+        position: Position.Absolute,
+        left: px(this.x),
+        top: px(this.y),
+        width: px(0.0),
+        height: px(0.0),
+        shrink: 0.0
+      })
+    };
+  }
+}
+
+/**
+ * Wrapper view opening a floating `MenuPanel` at pointer coordinates on
+ * right-click (`button == 2`), macOS `Ctrl+click`, or `Shift+F10`.
+ */
+export class ContextMenu extends View {
+  @signal var #items: Array<MenuEntry>;
+  @signal var #open: boolean = false;
+  @signal var #disabled: boolean;
+  @signal var #theme: Style | null;
+  @signal var #density: Option<Density>;
+  @signal var #style: Style | null;
+  @signal var #ariaLabel: String;
+
+  var #allowCtrlClick: boolean;
+  var #focusable: boolean;
+  var #platform: Platform;
+  var #restoreFocus: View | null;
+  var #onSelect: ((id: String) => void) | null;
+  var #onOpenChange: ((open: boolean) => void) | null;
+
+  var #marker = new ContextAnchorMarker();
+  var #boxWidth: f32 = 0.0;
+  var #boxHeight: f32 = 0.0;
+  var #syncEffect: Effect | null = null;
+  var #handle: OverlayHandle | null = null;
+  var #activePanel: MenuPanel | null = null;
+  var #isShowing: boolean = false;
+  var #showToken: i32 = 0;
+
+  new(items: Array<MenuEntry> = [], onSelect: ((id: String) => void) | null = null, onOpenChange: ((open: boolean) => void) | null = null, disabled: boolean = false, allowCtrlClick: boolean = true, focusable: boolean = false, restoreFocus: View | null = null, theme: Style | null = systemTheme, density: Option<Density> = none, style: Style | null = null, ariaLabel: String = 'Context menu', platform: Platform = Platform.Mac) : #items = items, #onSelect = onSelect, #onOpenChange = onOpenChange, #disabled = disabled, #allowCtrlClick = allowCtrlClick, #focusable = focusable, #restoreFocus = restoreFocus, #theme = theme, #density = density, #style = style, #ariaLabel = ariaLabel, #platform = platform, super() {}
+
+  items: Array<MenuEntry> {
+    get {
+      return this.#items;
+    }
+    set(v) {
+      this.#items = v;
+    }
+  }
+
+  open: boolean {
+    get {
+      return this.#open;
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+    }
+  }
+
+  allowCtrlClick: boolean {
+    get {
+      return this.#allowCtrlClick;
+    }
+    set(v) {
+      this.#allowCtrlClick = v;
+    }
+  }
+
+  focusable: boolean {
+    get {
+      return this.#focusable;
+    }
+    set(v) {
+      this.#focusable = v;
+    }
+  }
+
+  restoreFocus: View | null {
+    get {
+      return this.#restoreFocus;
+    }
+    set(v) {
+      this.#restoreFocus = v;
+    }
+  }
+
+  onSelect: ((id: String) => void) | null {
+    get {
+      return this.#onSelect;
+    }
+    set(v) {
+      this.#onSelect = v;
+    }
+  }
+
+  onOpenChange: ((open: boolean) => void) | null {
+    get {
+      return this.#onOpenChange;
+    }
+    set(v) {
+      this.#onOpenChange = v;
+    }
+  }
+
+  theme: Style | null {
+    get {
+      return this.#theme;
+    }
+    set(v) {
+      this.#theme = v;
+    }
+  }
+
+  density: Option<Density> {
+    get {
+      return this.#density;
+    }
+    set(v) {
+      this.#density = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  ariaLabel: String {
+    get {
+      return this.#ariaLabel;
+    }
+    set(v) {
+      this.#ariaLabel = v;
+    }
+  }
+
+  platform: Platform {
+    get {
+      return this.#platform;
+    }
+    set(v) {
+      this.#platform = v;
+    }
+  }
+
+  /** Programmatically open the context menu at local `(x, y)` coordinates. */
+  openAt(x: f32, y: f32): void {
+    if (this.#disabled || this.#items.length == 0) {
+      return;
+    }
+    this.#marker.x = x;
+    this.#marker.y = y;
+    if (this.#isShowing) {
+      this.#hideCurrent();
+    }
+    this.#setOpen(true);
+  }
+
+  close(): void {
+    this.#setOpen(false);
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchSize(
+      0 as u32,
+      (w, h) => {
+        this.#boxWidth = w;
+        this.#boxHeight = h;
+      }
+    );
+    if (this.#syncEffect == null) {
+      this.#syncEffect = new Effect(
+        () => {
+          this.#syncOverlay();
+        }
+      );
+    }
+  }
+
+  dispose(): void {
+    let eff = this.#syncEffect;
+    if (eff != null) {
+      this.#syncEffect = null;
+      eff.dispose();
+    }
+    this.#hideCurrent();
+    super.dispose();
+  }
+
+  #setOpen(next: boolean): void {
+    if (this.#open == next) {
+      return;
+    }
+    this.#open = next;
+    let cb = this.#onOpenChange;
+    if (cb != null) {
+      cb(next);
+    }
+  }
+
+  #restoreTargetFocus(): void {
+    let rf = this.#restoreFocus;
+    if (rf != null) {
+      rf.focusAt(0 as u32);
+      return;
+    }
+    if (this.#focusable) {
+      this.focusAt(0 as u32);
+    }
+  }
+
+  #handlePointerDown(event: PointerEvent): Answer {
+    if (this.#disabled) {
+      return Answer.Pass;
+    }
+    let isRightClick = event.button == 2 as u8;
+    let isMacCtrlClick = this.#allowCtrlClick
+      && event.button == 0 as u8
+      && event.modifiers.control;
+    if (!isRightClick && !isMacCtrlClick) {
+      return Answer.Pass;
+    }
+    this.openAt(event.x, event.y);
+    return Answer.StopPropagation;
+  }
+
+  #handleKey(event: KeyEvent): KeyAnswer {
+    if (this.#disabled || !event.down) {
+      return KeyAnswer.Pass;
+    }
+    let isShiftF10 = event.modifiers.shift && event.key == 'F10';
+    let isContextKey = event.key == 'ContextMenu';
+    if (isShiftF10 || isContextKey) {
+      let ax: f32 = if (this.#boxWidth > 0.0) this.#boxWidth * 0.5 else 16.0;
+      let ay: f32 = if (this.#boxHeight > 0.0) this.#boxHeight * 0.5 else 16.0;
+      this.openAt(ax, ay);
+      return KeyAnswer.Used;
+    }
+    return KeyAnswer.Pass;
+  }
+
+  #hideCurrent(): void {
+    this.#showToken += 1;
+    this.#isShowing = false;
+    let h = this.#handle;
+    if (h != null) {
+      this.#handle = null;
+      this.#activePanel = null;
+      h.close();
+    }
+  }
+
+  #syncOverlay(): void {
+    let wantOpen = this.#open && !this.#disabled;
+    let curItems = this.#items;
+    let themeVal = this.#theme ?? systemTheme;
+    let densityVal = this.#density;
+    let labelVal = this.#ariaLabel;
+    let anchor = this.#marker.hostNode() ?? this.hostNode();
+
+    unowned(
+      () => {
+        let existing = this.#activePanel;
+        if (existing != null) {
+          existing.items = curItems;
+          existing.theme = themeVal;
+          existing.density = densityVal;
+          existing.ariaLabel = labelVal;
+        }
+
+        if (!wantOpen) {
+          if (this.#isShowing) {
+            this.#hideCurrent();
+          }
+          return;
+        }
+
+        if (this.#isShowing) {
+          return;
+        }
+
+        this.#showToken += 1;
+        let token = this.#showToken;
+        this.#isShowing = true;
+
+        let panel = new MenuPanel(
+          curItems,
+          themeVal,
+          densityVal,
+          null,
+          labelVal,
+          this.#platform,
+          true,
+          false,
+          false,
+          false,
+          this.#onSelect,
+          (restoreFocus) => {
+            if (token != this.#showToken) {
+              return;
+            }
+            this.#setOpen(false);
+            if (restoreFocus) {
+              this.#restoreTargetFocus();
+            }
+          },
+          () => {
+            if (token != this.#showToken) {
+              return;
+            }
+            this.#setOpen(false);
+            this.#restoreTargetFocus();
+          },
+          null
+        );
+        this.#activePanel = panel;
+
+        let spec = new OverlaySpec(
+          OverlayTier.Menu,
+          some(
+            new OverlayAnchor(
+              0 as u32,
+              Placement.BottomStart,
+              0.0,
+              0.0,
+              true,
+              true
+            )
+          ),
+          false,
+          none,
+          true,
+          true
+        );
+
+        this.#handle = openOverlay(
+          panel,
+          spec,
+          anchor,
+          (reason) => {
+            if (token != this.#showToken) {
+              return;
+            }
+            this.#hideCurrent();
+            this.#setOpen(false);
+            if (reason == OverlayDismissReason.Escape) {
+              this.#restoreTargetFocus();
+            }
+          }
+        );
+        panel.focusMenu();
+      }
+    );
+  }
+
+  #effectiveWrapperStyle(): Style {
+    let base = Style { shrink: 0.0 };
+    let extra = this.#style;
+    if (extra != null) {
+      return Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#effectiveWrapperStyle()),
+      focusable: $(this.#focusable),
+      role: Role.Generic,
+      onPointerDown: (e) => this.#handlePointerDown(e),
+      onKey: (e) => this.#handleKey(e),
+
+      Slot {}
+      $(this.#marker)
+    };
+  }
+}

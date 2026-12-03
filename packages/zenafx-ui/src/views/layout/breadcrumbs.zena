@@ -1,0 +1,278 @@
+/**
+ * Chevron path navigation bar (`Breadcrumbs`) with clickable ancestor segments,
+ * optional icons, and a non-interactive current-location tail segment.
+ */
+
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  Cursor,
+  KeyAnswer,
+  Role,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  WhiteSpace,
+  backgroundProp,
+  cornerRadiusProp,
+  hovered,
+  pressed,
+  repeat,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {
+  focusRingStyle,
+  fontSizeSm,
+  itemBgActive,
+  itemBgHover,
+  radiusSm,
+  textMuted,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {iconChevronRight} from '../../icons/paths.zena';
+import {Icon, IconSize, IconSource} from '../media/icon.zena';
+import {mergeLayoutStyle, renderOptionalIcon} from './common.zena';
+
+/** Single segment in a `Breadcrumbs` path. */
+export class BreadcrumbItem(id: String, label: String, icon: IconSource | null = null, isDisabled: boolean = false)
+
+let breadcrumbsRowStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 2.0,
+  shrink: 0.0
+};
+
+let crumbButtonStyle = Style {
+  ...focusRingStyle,
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 4.0,
+  padding: { x: 6.0, y: 3.0 },
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  shrink: 0.0,
+
+  useProp(cornerRadiusProp, radiusSm)
+  useProp(textColorProp, textMuted)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+    useProp(textColorProp, textPrimary)
+  }
+  When(pressed) {
+    useProp(backgroundProp, itemBgActive)
+  }
+};
+
+let crumbCurrentStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 4.0,
+  padding: { x: 6.0, y: 3.0 },
+  shrink: 0.0,
+
+  useProp(textColorProp, textPrimary)
+};
+
+let crumbTextStyle = Style {
+  fontWeight: 500,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let crumbCurrentTextStyle = Style {
+  fontWeight: 600,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let sepColorStyle = Style {
+  padding: { x: 1.0, y: 0.0 },
+  shrink: 0.0,
+
+  useProp(textColorProp, textMuted)
+};
+
+final class CrumbNode {
+  item: BreadcrumbItem;
+  index: i32;
+  isLast: boolean;
+
+  new(this.item, this.index, this.isLast) {}
+}
+
+final class CrumbSegmentView extends View {
+  #node: CrumbNode;
+  #onSelect: (id: String, index: i32) => void;
+
+  new(node: CrumbNode, onSelect: (id: String, index: i32) => void) : #node = node, #onSelect = onSelect, super() {}
+
+  #renderSeparator(): TemplateInstance | null {
+    if (this.#node.index <= 0) {
+      return null;
+    }
+    return @ui Box {
+      style: sepColorStyle,
+
+      Icon(iconChevronRight, IconSize.Xs) {}
+    };
+  }
+
+  #renderSegmentInner(): TemplateInstance {
+    let item = this.#node.item;
+    return @ui Box {
+      style: Style {
+        axis: Axis.Row,
+        align: Align.Center,
+        gap: 4.0,
+        shrink: 0.0
+      },
+
+      $(renderOptionalIcon(item.icon, IconSize.Xs))
+      Text(
+        item.label
+      ) {
+        style: if (this.#node.isLast) crumbCurrentTextStyle else crumbTextStyle
+      }
+    };
+  }
+
+  #renderCrumbBox(isInteractive: boolean): TemplateInstance {
+    let item = this.#node.item;
+    if (!isInteractive) {
+      return @ui Box {
+        style: crumbCurrentStyle,
+        focusable: false,
+        role: Role.Generic,
+        ariaLabel: item.label,
+
+        $(this.#renderSegmentInner())
+      };
+    }
+    return @ui Box {
+      style: crumbButtonStyle,
+      focusable: true,
+      role: Role.Link,
+      ariaLabel: item.label,
+      onDown: () => {
+        this.#onSelect(item.id, this.#node.index);
+      },
+      onKey: (event) => {
+        if (event.down && (event.key == 'Enter' || event.key == ' ')) {
+          this.#onSelect(item.id, this.#node.index);
+          return KeyAnswer.Used;
+        }
+        return KeyAnswer.Pass;
+      },
+
+      $(this.#renderSegmentInner())
+    };
+  }
+
+  build(): TemplateInstance {
+    let item = this.#node.item;
+    let isInteractive = !this.#node.isLast && !item.isDisabled;
+    return @ui Box {
+      style: Style {
+        axis: Axis.Row,
+        align: Align.Center,
+        gap: 2.0,
+        shrink: 0.0
+      },
+
+      $(this.#renderSeparator())
+      $(this.#renderCrumbBox(isInteractive))
+    };
+  }
+}
+
+/**
+ * Horizontal breadcrumb trail with chevron separators and clickable ancestor
+ * segments.
+ */
+export class Breadcrumbs extends View {
+  @signal var #items: Array<BreadcrumbItem>;
+  @signal var #ariaLabel: String;
+  @signal var #style: Style | null;
+
+  var #onSelect: ((id: String, index: i32) => void) | null;
+
+  new(items: Array<BreadcrumbItem> = [], onSelect: ((id: String, index: i32) => void) | null = null, ariaLabel: String = 'Breadcrumb', style: Style | null = null) : #items = items, #onSelect = onSelect, #ariaLabel = ariaLabel, #style = style, super() {}
+
+  ariaLabel: String {
+    get {
+      return this.#ariaLabel;
+    }
+    set(v) {
+      this.#ariaLabel = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  items: Array<BreadcrumbItem> {
+    get {
+      return this.#items;
+    }
+    set(v) {
+      this.#items = v;
+    }
+  }
+
+  onSelect: ((id: String, index: i32) => void) | null {
+    get {
+      return this.#onSelect;
+    }
+    set(v) {
+      this.#onSelect = v;
+    }
+  }
+
+  #buildNodes(): GrowableArray<CrumbNode> {
+    let nodes = new GrowableArray<CrumbNode>(this.#items.length);
+    for (let i in 0..this.#items.length) {
+      nodes.push(new CrumbNode(this.#items[i], i, i == this.#items.length - 1));
+    }
+    return nodes;
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(mergeLayoutStyle(breadcrumbsRowStyle, this.#style)),
+      role: Role.Navigation,
+      ariaLabel: $(this.#ariaLabel),
+
+      $(repeat(
+        this.#buildNodes(),
+        (n) => `${n.index}:${n.item.id}:${n.item.label}:${if (n.isLast) '1' else '0'}`,
+        (n) => new CrumbSegmentView(
+          n,
+          (id, idx) => {
+            let cb = this.#onSelect;
+            if (cb != null) {
+              cb(id, idx);
+            }
+          }
+        )
+      ))
+    };
+  }
+}

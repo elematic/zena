@@ -1,0 +1,1529 @@
+/**
+ * Obsidian-style Markdown workspace section (`ObsidianSection`) inside
+ * `packages/zenafx-showcase`:
+ * - Left `ActivityBar` (Files, Search, Tags, Inspector toggle) + collapsible
+ *   Vault `TreeView` & live Vault Search (`SearchInput` + `ListView`).
+ * - Center nested `SplitView` with multi-note document `Tabs`, `Breadcrumbs`,
+ *   live `TextArea` source editor + `MarkdownView` preview, and view-mode
+ *   switcher (`Live Split` / `Preview` / `Source`).
+ * - Right `Panel` with `Tabs` for `Outline` (`extractHeadings`), `Backlinks`
+ *   (`extractWikiLinks`), and `#tags` (`extractTags`).
+ * - `CommandPalette` quick-switcher (`Cmd/Ctrl+K` / `Cmd/Ctrl+P` / button)
+ *   and `StatusBar`.
+ */
+
+import {Option, none} from 'zena:core';
+import {signal, untrack} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  CommandItem,
+  CommandRegistry,
+  FlexWrap,
+  Justify,
+  KeyAnswer,
+  KeyEvent,
+  Orientation,
+  Overflow,
+  Role,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  backgroundProp,
+  black,
+  borderColorProp,
+  borderSubtle,
+  cacheBy,
+  fontSizeXs,
+  full,
+  px,
+  surfaceCanvas,
+  surfaceChrome,
+  surfaceRaised,
+  surfaceSunken,
+  systemTheme,
+  textColorProp,
+  textMuted,
+  textSecondary,
+  textSizeProp,
+  ui,
+  useProp,
+  withAlpha,
+} from 'zenafx-ui';
+import {Density} from 'zenafx-ui/tokens/density';
+import {Mountable} from 'zenafx-ui/framework';
+import {SelectionSet} from 'zenafx-ui/code_editing';
+import {SelectionMode, TreeNode} from 'zenafx-ui/data_model';
+import {
+  iconBookmark,
+  iconCommand,
+  iconFileMarkdown,
+  iconFolder,
+  iconFolderOpen,
+  iconLink,
+  iconMarkdown,
+  iconSearch,
+  iconSettings,
+  iconSidebarRight,
+  iconSplitHorizontal,
+} from 'zenafx-ui/icons/paths';
+import {HeadingOutline} from 'zenafx-ui/markdown';
+import {CommandPalette} from 'zenafx-ui/views/app/command_palette';
+import {
+  Button,
+  ButtonVariant,
+  SegmentOption,
+  SegmentedControl,
+} from 'zenafx-ui/views/controls/button';
+import {ControlSize} from 'zenafx-ui/views/controls/common';
+import {TextArea} from 'zenafx-ui/views/controls/text_area';
+import {SearchInput} from 'zenafx-ui/views/controls/text_input';
+import {TreeView} from 'zenafx-ui/views/data/tree_view';
+import {
+  ActivityBar,
+  ActivityBarItem,
+} from 'zenafx-ui/views/layout/activity_bar';
+import {BreadcrumbItem, Breadcrumbs} from 'zenafx-ui/views/layout/breadcrumbs';
+import {ListItem, ListView} from 'zenafx-ui/views/layout/list_view';
+import {Panel} from 'zenafx-ui/views/layout/panel';
+import {ScrollAxis, ScrollView} from 'zenafx-ui/views/layout/scroll_view';
+import {SplitPane, SplitView} from 'zenafx-ui/views/layout/split_view';
+import {HStack, VStack} from 'zenafx-ui/views/layout/stack';
+import {
+  StatusBar,
+  StatusSegment,
+  StatusTone,
+} from 'zenafx-ui/views/layout/status_bar';
+import {
+  TabActivation,
+  TabItem,
+  TabVariant,
+  Tabs,
+} from 'zenafx-ui/views/layout/tabs';
+import {
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  SemanticTone,
+  Tag,
+} from 'zenafx-ui/views/text/callout';
+import {MarkdownView} from 'zenafx-ui/views/text/markdown_view';
+import {Divider, DividerOrientation} from 'zenafx-ui/views/text/prose';
+import {ObsidianVault, VaultNote, countLines, countWords} from './vault.zena';
+
+/** Editor/preview display layout inside the center workspace pane. */
+export enum ObsidianViewMode {
+  Split,
+  Preview,
+  Source
+}
+
+let rootFrameStyle = Style {
+  width: full,
+  height: full,
+  minWidth: px(0.0),
+  minHeight: px(0.0),
+  overflow: Overflow.Hidden,
+  axis: Axis.Column,
+  align: Align.Stretch,
+
+  useProp(backgroundProp, surfaceCanvas)
+};
+
+let workspaceRowStyle = Style {
+  width: full,
+  grow: 1.0,
+  shrink: 1.0,
+  minWidth: px(0.0),
+  minHeight: px(0.0),
+  overflow: Overflow.Hidden,
+  axis: Axis.Row,
+  align: Align.Stretch
+};
+
+let splitFillStyle = Style {
+  width: full,
+  height: full,
+  grow: 1.0,
+  minWidth: px(0.0),
+  minHeight: px(0.0),
+  overflow: Overflow.Hidden,
+  align: Align.Stretch
+};
+
+let sidebarPaneStyle = Style {
+  width: full,
+  height: full,
+  minWidth: px(0.0),
+  minHeight: px(0.0),
+  overflow: Overflow.Hidden,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { all: 10.0 },
+  gap: 8.0,
+
+  useProp(backgroundProp, surfaceChrome)
+};
+
+let sidebarHeaderRowStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  shrink: 0.0
+};
+
+let sidebarHeadingStyle = Style {
+  fontWeight: 600,
+
+  useProp(textSizeProp, fontSizeXs)
+  useProp(textColorProp, textMuted)
+};
+
+let treeWrapStyle = Style {
+  width: full,
+  grow: 1.0,
+  shrink: 1.0,
+  minWidth: px(0.0),
+  minHeight: px(0.0),
+  overflow: Overflow.Hidden,
+  align: Align.Stretch
+};
+
+let centerColumnStyle = Style {
+  width: full,
+  height: full,
+  minWidth: px(0.0),
+  minHeight: px(0.0),
+  overflow: Overflow.Hidden,
+  axis: Axis.Column,
+  align: Align.Stretch,
+
+  useProp(backgroundProp, surfaceCanvas)
+};
+
+let docToolbarStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  padding: { x: 12.0, y: 6.0 },
+  gap: 8.0,
+  shrink: 0.0,
+  borderWidths: { bottom: 1.0 },
+
+  useProp(backgroundProp, surfaceChrome)
+  useProp(borderColorProp, borderSubtle)
+};
+
+let paneSplitBodyStyle = Style {
+  width: full,
+  grow: 1.0,
+  shrink: 1.0,
+  minHeight: px(0.0),
+  minWidth: px(0.0),
+  overflow: Overflow.Hidden,
+  align: Align.Stretch
+};
+
+let previewOuterStyle = Style {
+  width: full,
+  height: full,
+  minWidth: px(0.0),
+  minHeight: px(0.0),
+  overflow: Overflow.Hidden,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let editorPaneWrapStyle = Style {
+  width: full,
+  height: full,
+  minWidth: px(0.0),
+  minHeight: px(0.0),
+  overflow: Overflow.Hidden,
+  padding: { all: 10.0 },
+  axis: Axis.Column,
+  align: Align.Stretch,
+
+  useProp(backgroundProp, surfaceSunken)
+};
+
+let editorFillStyle = Style {
+  width: full,
+  height: full,
+  grow: 1.0,
+  shrink: 1.0,
+  minWidth: px(0.0),
+  minHeight: px(120.0),
+  overflow: Overflow.Clip
+};
+
+let previewScrollStyle = Style {
+  width: full,
+  height: full,
+  maxHeight: px(710.0),
+  grow: 1.0,
+  shrink: 1.0,
+  minWidth: px(0.0),
+  minHeight: px(0.0),
+  padding: { x: 20.0, y: 16.0 }
+};
+
+let previewContainerStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 10.0
+};
+
+let jumpBannerStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  padding: { x: 10.0, y: 6.0 },
+  borderWidth: 1.0,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderSubtle)
+};
+
+let jumpTextStyle = Style {
+  fontWeight: 500,
+
+  useProp(textSizeProp, fontSizeXs)
+  useProp(textColorProp, textSecondary)
+};
+
+let inspectorOuterStyle = Style {
+  width: full,
+  height: full,
+  minWidth: px(0.0),
+  minHeight: px(0.0),
+  overflow: Overflow.Hidden,
+  axis: Axis.Column,
+  align: Align.Stretch,
+
+  useProp(backgroundProp, surfaceChrome)
+};
+
+let inspectorInnerStyle = Style {
+  width: full,
+  grow: 1.0,
+  shrink: 1.0,
+  minWidth: px(0.0),
+  minHeight: px(0.0),
+  overflow: Overflow.Hidden,
+  padding: { all: 10.0 },
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 8.0
+};
+
+let mutedHintStyle = Style {
+  fontWeight: 400,
+
+  useProp(textSizeProp, fontSizeXs)
+  useProp(textColorProp, textMuted)
+};
+
+function viewModeId(mode: ObsidianViewMode) {
+  return match (mode) {
+    case ObsidianViewMode.Split: 'split'
+    case ObsidianViewMode.Preview: 'preview'
+    case ObsidianViewMode.Source: 'source'
+  };
+}
+
+function viewModeLabel(mode: ObsidianViewMode) {
+  return match (mode) {
+    case ObsidianViewMode.Split: 'Live Split'
+    case ObsidianViewMode.Preview: 'Preview'
+    case ObsidianViewMode.Source: 'Source'
+  };
+}
+
+function headingPrefix(level: i32) {
+  if (level <= 1) {
+    return 'H1';
+  }
+  if (level == 2) {
+    return 'H2';
+  }
+  if (level == 3) {
+    return 'H3';
+  }
+  return `H${level}`;
+}
+
+function indentHeadingText(h: HeadingOutline) {
+  var pad = '';
+  for (var i = 1; i < h.level; i += 1) {
+    pad = pad + '  ';
+  }
+  return `${pad}${h.text}`;
+}
+
+function computeLineCol(text: String, offset: i32) {
+  let limit = if (offset < 0) {
+    0;
+  } else if (offset > text.length) {
+    text.length;
+  } else {
+    offset;
+  };
+  var line = 1;
+  var col = 1;
+  for (var i = 0; i < limit; i += 1) {
+    if (text.getByteAt(i) == 10) {
+      line += 1;
+      col = 1;
+    } else {
+      col += 1;
+    }
+  }
+  return (line, col);
+}
+
+/** Obsidian-style Markdown vault workspace section view. */
+export class ObsidianSection extends View {
+  #vault = new ObsidianVault();
+  #paletteTheme: Style | null;
+  #paletteDensity: Option<Density>;
+
+  @signal var #sidebarTab: String = 'files';
+  @signal var #inspectorTab: String = 'outline';
+  @signal var #viewMode: ObsidianViewMode = ObsidianViewMode.Split;
+  @signal var #openTabIds: Array<String> = [
+    'home',
+    'architecture-overview',
+    'markdown-pipeline'
+  ];
+  @signal var #activeNoteId: String = 'home';
+  @signal var #searchQuery: String = '';
+  @signal var #activeTagFilter: String | null = null;
+  @signal var #activeHeadingLabel: String | null = null;
+  @signal var #cursorLine: i32 = 1;
+  @signal var #cursorCol: i32 = 1;
+  @signal var #statusNotice: String = '';
+  @signal var #paletteOpen: boolean = false;
+  @signal var #outlineItems: Array<ListItem> = [];
+  @signal var #backlinkItems: Array<ListItem> = [];
+  @signal var #searchItems: Array<ListItem> = [];
+  @signal var #tagNoteItems: Array<ListItem> = [];
+
+  var #tree: TreeView<String>;
+  var #editor: TextArea;
+  var #docTabs: Tabs;
+  var #inspectorTabsView: Tabs;
+  var #activityBar: ActivityBar;
+  var #outerSplit: SplitView;
+  var #commands: CommandRegistry;
+
+  new(paletteTheme: Style | null = null, paletteDensity: Option<Density> = none) : #paletteTheme = paletteTheme, #paletteDensity = paletteDensity, #tree = new TreeView<String>(
+    new GrowableArray<TreeNode<String>>(),
+    (id) => id,
+    null,
+    SelectionMode.Single,
+    28.0,
+    4,
+    true,
+    'Vault files',
+    'No notes'
+  ), #editor = new TextArea(
+    '',
+    'Write Markdown here...',
+    20,
+    true,
+    null,
+    null,
+    ControlSize.Sm,
+    false,
+    false,
+    false,
+    'Markdown source editor'
+  ), #docTabs = new Tabs(), #inspectorTabsView = new Tabs(), #activityBar = new ActivityBar(), #outerSplit = new SplitView(), #commands = new CommandRegistry(), super() {
+    this.#initTree();
+    this.#initEditor();
+    this.#initCommands();
+    this.#initChrome();
+    this.#syncEditorToActiveNote();
+    this.#refreshDerivedLists();
+  }
+
+  #initTree(): void {
+    let roots = this.#vault.buildTreeRoots();
+    this.#tree = new TreeView<String>(
+      roots,
+      (id) => this.#vault.entryForId(id).name,
+      (row) => {
+        if (this.#vault.entryForId(row.item).isFolder) {
+          return if (row.expanded) iconFolderOpen else iconFolder;
+        }
+        return iconFileMarkdown;
+      },
+      SelectionMode.Single,
+      28.0,
+      4,
+      true,
+      'Vault explorer',
+      'No notes in vault',
+      (ids) => {
+        if (ids.length > 0) {
+          let chosen = ids[0];
+          if (!chosen.startsWith('folder:')) {
+            this.openNote(chosen);
+          }
+        }
+      },
+      (row) => {
+        if (this.#vault.entryForId(row.item).isFolder) {
+          this.#tree.toggle(row.id);
+        } else {
+          this.openNote(row.item);
+        }
+      }
+    );
+    this.#tree.expand('folder:01-Architecture');
+    this.#tree.expand('folder:02-Design-System');
+    this.#tree.expand('folder:03-Guides');
+    this.#tree.selection.click(this.#activeNoteId);
+  }
+
+  #openFirstSelected(ids: GrowableArray<String>): void {
+    if (ids.length > 0) {
+      this.openNote(ids[0]);
+    }
+  }
+
+  #activateOutlineItem(item: ListItem): void {
+    let label = (item.description ?? item.label).trim();
+    this.#activeHeadingLabel = label;
+    this.#statusNotice = `Jumped to ${label}`;
+  }
+
+  #buildNoteListView(items: Array<ListItem>, rowHeight: f32, ariaLabel: String): ListView {
+    return untrack(
+      () => new ListView(
+        items,
+        rowHeight,
+        null,
+        SelectionMode.Single,
+        (ids) => {
+          this.#openFirstSelected(ids);
+        },
+        (item, _idx) => {
+          this.openNote(item.id);
+        },
+        ariaLabel
+      )
+    );
+  }
+
+  #buildOutlineListView(items: Array<ListItem>): ListView {
+    return untrack(
+      () => new ListView(
+        items,
+        30.0,
+        null,
+        SelectionMode.Single,
+        (ids) => {
+          if (ids.length == 0) {
+            return;
+          }
+          let targetId = ids[0];
+          for (let item in items) {
+            if (item.id == targetId) {
+              this.#activateOutlineItem(item);
+              return;
+            }
+          }
+        },
+        (item, _idx) => {
+          this.#activateOutlineItem(item);
+        },
+        'Note outline headings'
+      )
+    );
+  }
+
+  #initEditor(): void {
+    this.#editor = new TextArea(
+      '',
+      'Write Markdown here...',
+      16,
+      true,
+      (nextText) => {
+        this.#vault.updateContent(this.#activeNoteId, nextText);
+        this.#refreshDerivedLists();
+      },
+      (sel: SelectionSet) => {
+        let note = this.#activeNote();
+        let (ln, col) = computeLineCol(note.content, sel.primary.focus);
+        this.#cursorLine = ln;
+        this.#cursorCol = col;
+      },
+      ControlSize.Sm,
+      false,
+      false,
+      false,
+      'Markdown source editor',
+      null,
+      editorFillStyle
+    );
+  }
+
+  #initCommands(): void {
+    let reg = new CommandRegistry();
+    for (let note in this.#vault.notes()) {
+      reg.register(
+        new CommandItem(`open:${note.id}`, `Open ${note.title}`, note.path)
+      );
+    }
+    reg.register(
+      new CommandItem('mode:split', 'View: Live Split Editor & Preview', 'View')
+    );
+    reg.register(
+      new CommandItem('mode:preview', 'View: Rendered Preview', 'View')
+    );
+    reg.register(
+      new CommandItem('mode:source', 'View: Markdown Source', 'View')
+    );
+    reg.register(
+      new CommandItem('panel:outline', 'Inspector: Heading Outline', 'Panels')
+    );
+    reg.register(
+      new CommandItem('panel:backlinks', 'Inspector: Backlinks', 'Panels')
+    );
+    reg.register(new CommandItem('panel:tags', 'Inspector: Tags', 'Panels'));
+    reg.register(
+      new CommandItem(
+        'sidebar:toggle-explorer',
+        'Toggle Vault Explorer',
+        'Panels'
+      )
+    );
+    reg.register(
+      new CommandItem(
+        'sidebar:toggle-inspector',
+        'Toggle Right Inspector',
+        'Panels'
+      )
+    );
+    reg.register(
+      new CommandItem('sidebar:search', 'Search Vault Notes', 'Navigation')
+    );
+    this.#commands = reg;
+  }
+
+  #initChrome(): void {
+    this.#docTabs = new Tabs(
+      this.#buildDocumentTabs(),
+      this.#activeNoteId,
+      TabVariant.Document,
+      TabActivation.Automatic,
+      (id) => {
+        this.openNote(id);
+      },
+      (id) => {
+        this.closeTab(id);
+      },
+      'Open notes'
+    );
+
+    this.#inspectorTabsView = new Tabs(
+      this.#inspectorTabs(),
+      this.#inspectorTab,
+      TabVariant.Underline,
+      TabActivation.Automatic,
+      (id) => {
+        this.#inspectorTab = id;
+        this.#syncChrome();
+      },
+      null,
+      'Note inspector sections'
+    );
+
+    let footerTrigger = new Button(
+      '',
+      () => {
+        this.openCommandPalette();
+      },
+      ButtonVariant.Ghost,
+      ControlSize.Sm,
+      iconSettings,
+      null,
+      true,
+      false,
+      false,
+      'Open vault commands'
+    );
+
+    this.#activityBar = new ActivityBar(
+      this.#buildActivityItems(),
+      this.#sidebarTab,
+      (id) => {
+        if (id == 'inspector') {
+          this.#outerSplit.toggleCollapse(2);
+          return;
+        }
+        if (this.#sidebarTab == id) {
+          this.#outerSplit.toggleCollapse(0);
+        } else {
+          this.#sidebarTab = id;
+          this.#outerSplit.expand(0);
+          this.#refreshDerivedLists();
+        }
+      },
+      footerTrigger,
+      'Obsidian workspace tools'
+    );
+  }
+
+  #syncChrome(): void {
+    this.#docTabs.items = this.#buildDocumentTabs();
+    this.#docTabs.activeId = this.#activeNoteId;
+    this.#inspectorTabsView.items = this.#inspectorTabs();
+    this.#inspectorTabsView.activeId = this.#inspectorTab;
+    this.#activityBar.items = this.#buildActivityItems();
+    this.#activityBar.activeId = this.#sidebarTab;
+  }
+
+  #activeNote(): VaultNote {
+    let _rev = this.#vault.revision;
+    return this.#vault.getNote(this.#activeNoteId) ?? this.#vault.notes()[0];
+  }
+
+  #activeNoteContent(): String {
+    return this.#activeNote().content;
+  }
+
+  #activeNoteFilename(): String {
+    return `${this.#activeNote().title}.md`;
+  }
+
+  /** Identifier of the currently open note tab. */
+  activeNoteId: String {
+    get {
+      return this.#activeNoteId;
+    }
+  }
+
+  /** Current center editor/preview mode. */
+  viewMode: ObsidianViewMode {
+    get {
+      return this.#viewMode;
+    }
+  }
+
+  /** Active right inspector tab (`'outline'`, `'backlinks'`, or `'tags'`). */
+  inspectorTab: String {
+    get {
+      return this.#inspectorTab;
+    }
+  }
+
+  /** Programmatically open a note by `id` (adding a tab if not yet open). */
+  openNote(id: String): void {
+    let target = this.#vault.getNote(id);
+    if (target == null) {
+      return;
+    }
+    var alreadyOpen = false;
+    for (let tabId in this.#openTabIds) {
+      if (tabId == id) {
+        alreadyOpen = true;
+        break;
+      }
+    }
+    if (alreadyOpen && this.#activeNoteId == id) {
+      return;
+    }
+    if (!alreadyOpen) {
+      let nextTabs = new GrowableArray<String>(this.#openTabIds.length + 1);
+      for (let tabId in this.#openTabIds) {
+        nextTabs.push(tabId);
+      }
+      nextTabs.push(id);
+      this.#openTabIds = nextTabs.toArray();
+    }
+    this.#activeNoteId = id;
+    this.#activeHeadingLabel = null;
+    this.#cursorLine = 1;
+    this.#cursorCol = 1;
+    this.#tree.selection.click(id);
+    this.#syncEditorToActiveNote();
+    this.#refreshDerivedLists();
+  }
+
+  /** Close an open tab by `id`, switching to an adjacent tab if active. */
+  closeTab(id: String): void {
+    if (this.#openTabIds.length <= 1) {
+      return;
+    }
+    let next = new GrowableArray<String>();
+    var closedIdx = 0;
+    for (var i = 0; i < this.#openTabIds.length; i += 1) {
+      let tabId = this.#openTabIds[i];
+      if (tabId == id) {
+        closedIdx = i;
+      } else {
+        next.push(tabId);
+      }
+    }
+    this.#openTabIds = next.toArray();
+    if (this.#activeNoteId == id && this.#openTabIds.length > 0) {
+      let fallbackIdx = if (closedIdx >= this.#openTabIds.length) {
+        this.#openTabIds.length - 1;
+      } else {
+        closedIdx;
+      };
+      this.openNote(this.#openTabIds[fallbackIdx]);
+    } else {
+      this.#syncChrome();
+    }
+  }
+
+  /** Set active note Markdown content directly and refresh derived panes. */
+  setActiveNoteContent(nextContent: String): void {
+    this.#vault.updateContent(this.#activeNoteId, nextContent);
+    this.#syncEditorToActiveNote();
+    this.#refreshDerivedLists();
+  }
+
+  /** Switch center editor/preview layout mode. */
+  setViewMode(mode: ObsidianViewMode): void {
+    this.#viewMode = mode;
+  }
+
+  /** Open the Quick Switcher / Command Palette overlay. */
+  openCommandPalette(): void {
+    this.#paletteOpen = true;
+  }
+
+  #syncEditorToActiveNote(): void {
+    let note = this.#activeNote();
+    this.#editor.value = note.content;
+  }
+
+  #refreshDerivedLists(): void {
+    let activeId = this.#activeNoteId;
+
+    let headings = this.#vault.headingsFor(activeId);
+    let outlineItems = new GrowableArray<ListItem>(headings.length);
+    for (var i = 0; i < headings.length; i += 1) {
+      let h = headings[i];
+      outlineItems.push(
+        new ListItem(
+          `h:${i}:${h.text}`,
+          indentHeadingText(h),
+          null,
+          null,
+          headingPrefix(h.level)
+        )
+      );
+    }
+    this.#outlineItems = outlineItems.toArray();
+
+    let backlinks = this.#vault.backlinksFor(activeId);
+    let backlinkItems = new GrowableArray<ListItem>(backlinks.length);
+    for (let b in backlinks) {
+      backlinkItems.push(
+        new ListItem(
+          b.sourceId,
+          b.sourceTitle,
+          b.context,
+          iconLink,
+          b.sourcePath
+        )
+      );
+    }
+    this.#backlinkItems = backlinkItems.toArray();
+
+    if (this.#sidebarTab == 'search') {
+      let matches = this.#vault.searchNotes(this.#searchQuery, null);
+      let searchItems = new GrowableArray<ListItem>(matches.length);
+      for (let m in matches) {
+        searchItems.push(new ListItem(m.id, m.title, m.path, iconFileMarkdown));
+      }
+      this.#searchItems = searchItems.toArray();
+    }
+
+    if (this.#sidebarTab == 'tags') {
+      let taggedMatches = this.#vault.searchNotes('', this.#activeTagFilter);
+      let tagItems = new GrowableArray<ListItem>(taggedMatches.length);
+      for (let m in taggedMatches) {
+        tagItems.push(new ListItem(m.id, m.title, m.path, iconFileMarkdown));
+      }
+      this.#tagNoteItems = tagItems.toArray();
+    }
+    this.#syncChrome();
+  }
+
+  #openWikiTarget(target: String): void {
+    let resolved = this.#vault.resolveWikiLink(target);
+    if (resolved != null) {
+      this.openNote(resolved.id);
+      this.#statusNotice = `Opened [[${resolved.title}]]`;
+    } else {
+      this.#statusNotice = `Note not found: [[${target}]]`;
+    }
+  }
+
+  #filterByTag(tagName: String): void {
+    let clean = tagName.trim().toLowerCase();
+    this.#activeTagFilter = clean;
+    this.#sidebarTab = 'tags';
+    this.#refreshDerivedLists();
+    this.#statusNotice = `Filtered by #${clean}`;
+  }
+
+  #executePaletteCommand(cmd: CommandItem): void {
+    let id = cmd.id;
+    if (id.startsWith('open:')) {
+      this.openNote(id.sliceBytes(5, id.length));
+      return;
+    }
+    if (id == 'mode:split') {
+      this.#viewMode = ObsidianViewMode.Split;
+      return;
+    }
+    if (id == 'mode:preview') {
+      this.#viewMode = ObsidianViewMode.Preview;
+      return;
+    }
+    if (id == 'mode:source') {
+      this.#viewMode = ObsidianViewMode.Source;
+      return;
+    }
+    if (id == 'panel:outline') {
+      this.#inspectorTab = 'outline';
+      this.#syncChrome();
+      return;
+    }
+    if (id == 'panel:backlinks') {
+      this.#inspectorTab = 'backlinks';
+      this.#syncChrome();
+      return;
+    }
+    if (id == 'panel:tags') {
+      this.#inspectorTab = 'tags';
+      this.#syncChrome();
+      return;
+    }
+    if (id == 'sidebar:toggle-explorer') {
+      this.#outerSplit.toggleCollapse(0);
+      return;
+    }
+    if (id == 'sidebar:toggle-inspector') {
+      this.#outerSplit.toggleCollapse(2);
+      return;
+    }
+    if (id == 'sidebar:search') {
+      this.#sidebarTab = 'search';
+      if (this.#outerSplit.sizesPx()[0] <= 1.0) {
+        this.#outerSplit.expand(0);
+      }
+      this.#refreshDerivedLists();
+    }
+  }
+
+  #sidebarTitle(): String {
+    if (this.#sidebarTab == 'search') {
+      return 'VAULT SEARCH';
+    }
+    if (this.#sidebarTab == 'tags') {
+      return 'TAGS & FILTERS';
+    }
+    return 'VAULT EXPLORER';
+  }
+
+  #renderSidebarBody(): TemplateInstance {
+    let tab = this.#sidebarTab;
+    if (tab == 'search') {
+      return @ui Box {
+        style: treeWrapStyle,
+
+        VStack(8.0, Align.Stretch) {
+          SearchInput(
+            this.#searchQuery,
+            'Search vault notes...',
+            (q) => {
+              this.#searchQuery = q;
+              this.#refreshDerivedLists();
+            },
+            null,
+            () => {
+              this.#searchQuery = '';
+              this.#refreshDerivedLists();
+            },
+            ControlSize.Sm
+          ) { value: $(this.#searchQuery) }
+          Box {
+            style: treeWrapStyle,
+
+            $(this.#buildNoteListView(
+              this.#searchItems,
+              44.0,
+              'Vault search results'
+            ))
+          }
+        }
+      };
+    }
+    if (tab == 'tags') {
+      let summaries = this.#vault.allTagSummaries();
+      let chips = new GrowableArray<Mountable>(summaries.length);
+      for (let sum in summaries) {
+        let isActive = this.#activeTagFilter == sum.tag;
+        chips.push(
+          new Tag(
+            `#${sum.tag} (${sum.count})`,
+            if (isActive) SemanticTone.Accent else SemanticTone.Neutral,
+            if (isActive) BadgeVariant.Solid else BadgeVariant.Soft,
+            BadgeSize.Sm,
+            null,
+            false,
+            null,
+            () => {
+              if (this.#activeTagFilter == sum.tag) {
+                this.#activeTagFilter = null;
+              } else {
+                this.#activeTagFilter = sum.tag;
+              }
+              this.#refreshDerivedLists();
+            }
+          )
+        );
+      }
+      return @ui Box {
+        style: treeWrapStyle,
+
+        VStack(8.0, Align.Stretch) {
+          HStack(6.0, Align.Center, Justify.Start, FlexWrap.Wrap) {
+            $(chips)
+          }
+          Divider(DividerOrientation.Horizontal) {}
+          Box {
+            style: treeWrapStyle,
+
+            $(this.#buildNoteListView(
+              this.#tagNoteItems,
+              40.0,
+              'Notes matching tag'
+            ))
+          }
+        }
+      };
+    }
+    return @ui Box {
+      style: treeWrapStyle,
+
+      $(this.#tree)
+    };
+  }
+
+  #buildDocumentTabs(): Array<TabItem> {
+    let _rev = this.#vault.revision;
+    let tabs = new GrowableArray<TabItem>(this.#openTabIds.length);
+    for (let id in this.#openTabIds) {
+      let note = this.#vault.getNote(id);
+      if (note != null) {
+        tabs.push(
+          new TabItem(
+            note.id,
+            note.title,
+            null,
+            iconFileMarkdown,
+            note.isDirty,
+            this.#openTabIds.length > 1
+          )
+        );
+      }
+    }
+    return tabs.toArray();
+  }
+
+  #buildBreadcrumbs(): Array<BreadcrumbItem> {
+    let note = this.#activeNote();
+    let crumbs = new GrowableArray<BreadcrumbItem>();
+    crumbs.push(new BreadcrumbItem('vault', 'ZenaFX Vault', iconMarkdown));
+    if (!note.folder.isEmpty) {
+      crumbs.push(
+        new BreadcrumbItem(`folder:${note.folder}`, note.folder, iconFolder)
+      );
+    }
+    crumbs.push(
+      new BreadcrumbItem(note.id, `${note.title}.md`, iconFileMarkdown)
+    );
+    return crumbs.toArray();
+  }
+
+  #renderPreviewPane(): TemplateInstance {
+    return @ui Box {
+      style: previewOuterStyle,
+
+      $(if (this.#activeHeadingLabel != null) {
+        @ui Box {
+          style: jumpBannerStyle,
+
+          Text(
+            $(`Outline focus: ${this.#activeHeadingLabel ?? ''}`)
+          ) { style: jumpTextStyle }
+          Button {
+            label: 'Clear',
+            variant: ButtonVariant.Ghost,
+            size: ControlSize.Sm,
+            onPress: () => {
+              this.#activeHeadingLabel = null;
+            }
+          }
+        };
+      } else {
+        null;
+      })
+      ScrollView(
+        ScrollAxis.Vertical,
+        null,
+        null,
+        null,
+        Role.Region,
+        'Markdown preview',
+        previewScrollStyle
+      ) {
+        Box {
+          style: previewContainerStyle,
+
+          MarkdownView {
+            source: $(this.#activeNoteContent()),
+            onWikiLinkActivate: (target, _alias, _newTab) => {
+              this.#openWikiTarget(target);
+            },
+            onTagClick: (tagName) => {
+              this.#filterByTag(tagName);
+            },
+            onCopyCode: (_code) => {
+              this.#statusNotice = 'Copied code block';
+            }
+          }
+        }
+      }
+    };
+  }
+
+  #renderCenterBody(mode: ObsidianViewMode): Mountable {
+    if (mode == ObsidianViewMode.Split) {
+      return new SplitView(
+        [
+          new SplitPane(
+            'editor',
+            @ui Box {
+              style: editorPaneWrapStyle,
+
+              $(this.#editor)
+            },
+            0.46,
+            220.0
+          ),
+          new SplitPane('preview', this.#renderPreviewPane(), 0.54, 240.0)
+        ],
+        Orientation.Horizontal,
+        5.0,
+        null,
+        null,
+        paneSplitBodyStyle
+      );
+    }
+    if (mode == ObsidianViewMode.Source) {
+      return @ui Box {
+        style: editorPaneWrapStyle,
+
+        $(this.#editor)
+      };
+    }
+    return this.#renderPreviewPane();
+  }
+
+  #inspectorTabs(): Array<TabItem> {
+    let _rev = this.#vault.revision;
+    let note = this.#activeNote();
+    let headings = this.#vault.headingsFor(note.id);
+    let backlinks = this.#vault.backlinksFor(note.id);
+    let noteTags = this.#vault.tagsFor(note.id);
+    return [
+      new TabItem('outline', `Outline (${headings.length})`),
+      new TabItem('backlinks', `Links (${backlinks.length})`),
+      new TabItem('tags', `Tags (${noteTags.length})`)
+    ];
+  }
+
+  #activeNoteTagChips(): GrowableArray<Mountable> {
+    let _rev = this.#vault.revision;
+    let note = this.#activeNote();
+    let noteTags = this.#vault.tagsFor(note.id);
+    if (noteTags.length == 0) {
+      let emptyOut = new GrowableArray<Mountable>(1);
+      emptyOut.push(
+        @ui Text('No inline #tags found.') { style: mutedHintStyle }
+      );
+      return emptyOut;
+    }
+    let noteTagChips = new GrowableArray<Mountable>(noteTags.length);
+    for (let t in noteTags) {
+      noteTagChips.push(
+        new Tag(
+          `#${t}`,
+          SemanticTone.Accent,
+          BadgeVariant.Soft,
+          BadgeSize.Sm,
+          null,
+          false,
+          null,
+          () => {
+            this.#filterByTag(t);
+          }
+        )
+      );
+    }
+    return noteTagChips;
+  }
+
+  #renderInspectorBody(): TemplateInstance {
+    let tab = this.#inspectorTab;
+
+    if (tab == 'outline') {
+      return @ui Box {
+        style: treeWrapStyle,
+
+        $(this.#buildOutlineListView(this.#outlineItems))
+      };
+    }
+    if (tab == 'backlinks') {
+      return @ui Box {
+        style: treeWrapStyle,
+
+        $(this.#buildNoteListView(this.#backlinkItems, 44.0, 'Note backlinks'))
+      };
+    }
+
+    return @ui Box {
+      style: treeWrapStyle,
+
+      VStack(8.0, Align.Stretch) {
+        Text('Tags in active note') { style: sidebarHeadingStyle }
+        HStack(6.0, Align.Center, Justify.Start, FlexWrap.Wrap) {
+          $(this.#activeNoteTagChips())
+        }
+        Divider(DividerOrientation.Horizontal, 'Quick Hint') {}
+        Text('Click any #tag to filter vault notes.') { style: mutedHintStyle }
+      }
+    };
+  }
+
+  #statusLeft(): Array<StatusSegment> {
+    let _rev = this.#vault.revision;
+    let note = this.#activeNote();
+    let backlinkCount = this.#vault.backlinksFor(note.id).length;
+
+    let left = new GrowableArray<StatusSegment>();
+    left.push(
+      new StatusSegment(
+        'vault',
+        'ZenaFX Vault',
+        iconMarkdown,
+        StatusTone.Accent
+      )
+    );
+    left.push(new StatusSegment('path', note.path, null, StatusTone.Neutral));
+    left.push(
+      new StatusSegment(
+        'backlinks',
+        `${backlinkCount} backlinks`,
+        iconLink,
+        StatusTone.Neutral
+      )
+    );
+    if (note.isDirty) {
+      left.push(
+        new StatusSegment('dirty', 'Unsaved', null, StatusTone.Warning)
+      );
+    }
+    if (!this.#statusNotice.isEmpty) {
+      left.push(
+        new StatusSegment(
+          'notice',
+          this.#statusNotice,
+          null,
+          StatusTone.Success
+        )
+      );
+    }
+    return left.toArray();
+  }
+
+  #statusRight(): Array<StatusSegment> {
+    let note = this.#activeNote();
+    let words = countWords(note.content);
+    let lines = countLines(note.content);
+    return [
+      new StatusSegment(
+        'cursor',
+        `Ln ${this.#cursorLine}, Col ${this.#cursorCol}`,
+        null,
+        StatusTone.Neutral
+      ),
+      new StatusSegment(
+        'words',
+        `${words} words · ${lines} lines`,
+        null,
+        StatusTone.Neutral
+      ),
+      new StatusSegment(
+        'mode',
+        viewModeLabel(this.#viewMode),
+        null,
+        StatusTone.Neutral
+      ),
+      new StatusSegment(
+        'palette',
+        'Cmd/Ctrl+K',
+        iconCommand,
+        StatusTone.Neutral
+      )
+    ];
+  }
+
+  #buildActivityItems(): Array<ActivityBarItem> {
+    let _rev = this.#vault.revision;
+    return [
+      new ActivityBarItem('files', iconFolder, 'Vault Explorer'),
+      new ActivityBarItem('search', iconSearch, 'Search Vault'),
+      new ActivityBarItem(
+        'tags',
+        iconBookmark,
+        'Tags & Filters',
+        this.#vault.allTagSummaries().length
+      ),
+      new ActivityBarItem('inspector', iconSidebarRight, 'Toggle Inspector')
+    ];
+  }
+
+  build(): TemplateInstance {
+    let modeOptions: Array<SegmentOption> = [
+      { value: 'split', label: 'Split', icon: iconSplitHorizontal },
+      { value: 'preview', label: 'Preview' },
+      { value: 'source', label: 'Source' }
+    ];
+
+    let explorerPane = @ui Box {
+      style: sidebarPaneStyle,
+
+      Box {
+        style: sidebarHeaderRowStyle,
+
+        Text($(this.#sidebarTitle())) { style: sidebarHeadingStyle }
+        Badge(
+          untrack(() => `${this.#vault.notes().length} notes`),
+          SemanticTone.Neutral,
+          BadgeVariant.Soft,
+          BadgeSize.Sm
+        ) {}
+      }
+      $(this.#renderSidebarBody())
+    };
+
+    let centerPane = @ui Box {
+      style: centerColumnStyle,
+
+      $(this.#docTabs)
+      Box {
+        style: docToolbarStyle,
+
+        Breadcrumbs(
+          untrack(() => this.#buildBreadcrumbs()),
+          (id, _idx) => {
+            if (id == 'vault') {
+              this.#sidebarTab = 'files';
+              this.#outerSplit.expand(0);
+              this.#syncChrome();
+            } else if (id.startsWith('folder:')) {
+              this.#sidebarTab = 'files';
+              this.#outerSplit.expand(0);
+              this.#tree.expand(id);
+              this.#syncChrome();
+            }
+          },
+          'Note path'
+        ) { items: $(this.#buildBreadcrumbs()) }
+        HStack(6.0, Align.Center) {
+          $(if (this.#activeNote().isDirty) {
+            @ui Button {
+              label: 'Save',
+              variant: ButtonVariant.Subtle,
+              size: ControlSize.Sm,
+              onPress: () => {
+                let note = this.#activeNote();
+                this.#vault.markSaved(note.id);
+                this.#statusNotice = `Saved ${note.title}.md`;
+                this.#syncChrome();
+              }
+            };
+          } else {
+            null;
+          })
+          SegmentedControl(
+            modeOptions,
+            untrack(() => viewModeId(this.#viewMode)),
+            [],
+            false,
+            (next) => {
+              if (next == 'split') {
+                this.#viewMode = ObsidianViewMode.Split;
+              } else if (next == 'preview') {
+                this.#viewMode = ObsidianViewMode.Preview;
+              } else if (next == 'source') {
+                this.#viewMode = ObsidianViewMode.Source;
+              }
+            },
+            null,
+            ControlSize.Sm,
+            false,
+            'Editor view mode'
+          ) { value: $(viewModeId(this.#viewMode)) }
+          Button(
+            'Quick Open',
+            () => {
+              this.openCommandPalette();
+            },
+            ButtonVariant.Outline,
+            ControlSize.Sm,
+            iconCommand
+          )
+        }
+      }
+      Box {
+        style: paneSplitBodyStyle,
+
+        $(cacheBy(
+          viewModeId(this.#viewMode),
+          () => this.#renderCenterBody(this.#viewMode)
+        ))
+      }
+    };
+
+    let inspectorPane = @ui Box {
+      style: inspectorOuterStyle,
+
+      Panel(
+        'Inspector',
+        untrack(() => this.#activeNoteFilename()),
+        iconSidebarRight,
+        false,
+        false,
+        null,
+        null,
+        inspectorInnerStyle,
+        splitFillStyle
+      ) {
+        subtitle: $(this.#activeNoteFilename()),
+
+        $(this.#inspectorTabsView)
+        $(this.#renderInspectorBody())
+      }
+    };
+
+    this.#outerSplit = new SplitView(
+      [
+        new SplitPane('explorer', explorerPane, 0.21, 210.0, 320.0, true),
+        new SplitPane('center', centerPane, 0.53, 340.0),
+        new SplitPane('inspector', inspectorPane, 0.26, 235.0, 360.0, true)
+      ],
+      Orientation.Horizontal,
+      5.0,
+      null,
+      null,
+      splitFillStyle
+    );
+
+    return @ui Box {
+      style: rootFrameStyle,
+      role: Role.Region,
+      ariaLabel: 'Obsidian Workspace section',
+      onKey: (event: KeyEvent) => {
+        let mod = event.modifiers.meta || event.modifiers.control;
+        if (event.down
+          && mod
+          && (event.key == 'k'
+            || event.key == 'K'
+            || event.key == 'p'
+            || event.key == 'P')) {
+          this.#paletteOpen = !this.#paletteOpen;
+          return KeyAnswer.Used;
+        }
+        return KeyAnswer.Pass;
+      },
+
+      Box {
+        style: workspaceRowStyle,
+
+        $(this.#activityBar)
+        $(this.#outerSplit)
+      }
+      StatusBar(
+        untrack(() => this.#statusLeft()),
+        untrack(() => this.#statusRight()),
+        (segId) => {
+          if (segId == 'backlinks') {
+            this.#inspectorTab = 'backlinks';
+            this.#outerSplit.expand(2);
+            this.#syncChrome();
+          } else if (segId == 'palette') {
+            this.openCommandPalette();
+          } else if (segId == 'mode') {
+            this.#viewMode = if (this.#viewMode == ObsidianViewMode.Split) {
+              ObsidianViewMode.Preview;
+            } else if (this.#viewMode == ObsidianViewMode.Preview) {
+              ObsidianViewMode.Source;
+            } else {
+              ObsidianViewMode.Split;
+            };
+          } else if (segId == 'vault') {
+            this.#outerSplit.toggleCollapse(0);
+          }
+        },
+        'Obsidian workspace status bar'
+      ) { leftItems: $(this.#statusLeft()), rightItems: $(this.#statusRight()) }
+      CommandPalette(
+        this.#commands,
+        untrack(() => this.#paletteOpen),
+        (isOpen) => {
+          this.#paletteOpen = isOpen;
+        },
+        (cmd) => {
+          this.#executePaletteCommand(cmd);
+        },
+        'Mod+K',
+        'Quick open vault note or workspace command...',
+        'No matching note or command',
+        true,
+        true,
+        true,
+        false,
+        null,
+        0 as u32,
+        none,
+        withAlpha(black, 0.45 as f32),
+        this.#paletteTheme ?? systemTheme,
+        this.#paletteDensity
+      ) {
+        open: $(this.#paletteOpen),
+        theme: $(this.#paletteTheme ?? systemTheme),
+        density: $(this.#paletteDensity)
+      }
+    };
+  }
+}

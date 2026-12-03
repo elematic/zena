@@ -1,0 +1,411 @@
+/**
+ * Workspace containers (`Panel` and `Pane`): `Pane` provides a named region
+ * wrapper, while `Panel` adds a compact chrome header bar with title, icon,
+ * optional trailing actions, and a collapsible body.
+ */
+
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  Cursor,
+  DirectiveResult,
+  Justify,
+  KeyAnswer,
+  Role,
+  Slot,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  WhiteSpace,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  expanded,
+  full,
+  gte,
+  hovered,
+  lte,
+  prefersHighContrast,
+  pressed,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+  hostNode,
+} from '../../ui.zena';
+import {controlHeightMd} from '../../tokens/density.zena';
+import {
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  focusRingStyle,
+  fontSizeSm,
+  fontSizeXs,
+  itemBgActive,
+  itemBgHover,
+  radiusMd,
+  radiusSm,
+  surfaceCanvas,
+  surfaceChrome,
+  textMuted,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {iconChevronDown, iconChevronRight} from '../../icons/paths.zena';
+import {Icon, IconSize, IconSource} from '../media/icon.zena';
+import {
+  DetachedSlot,
+  HairlineRule,
+  LayoutContent,
+  mergeLayoutStyle,
+  renderOptionalIcon,
+  resolveLayoutContent,
+} from './common.zena';
+
+let paneBaseStyle = Style {
+  axis: Axis.Column,
+  align: Align.Stretch,
+  grow: 1.0,
+  shrink: 1.0
+};
+
+/** Named workspace region container (`Role.Region`). */
+export class Pane extends View {
+  @signal var #title: String;
+  @signal var #role: Role;
+  @signal var #style: Style | null;
+
+  new(title: String = '', role: Role = Role.Region, style: Style | null = null) : #title = title, #role = role, #style = style, super() {}
+
+  title: String {
+    get {
+      return this.#title;
+    }
+    set(v) {
+      this.#title = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(mergeLayoutStyle(paneBaseStyle, this.#style)),
+      role: $(this.#role),
+      ariaLabel: $(this.#title),
+
+      Slot {}
+    };
+  }
+}
+
+let panelOuterStyle = Style {
+  axis: Axis.Column,
+  align: Align.Stretch,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceCanvas)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let panelHeaderBaseStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  gap: 6.0,
+  padding: { x: 10.0, y: 6.0 },
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceChrome)
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 8.0, y: 4.0 }, gap: 4.0 }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 12.0, y: 8.0 }, gap: 8.0 }
+};
+
+let panelToggleStyle = Style {
+  ...focusRingStyle,
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 6.0,
+  grow: 1.0,
+  shrink: 1.0,
+  padding: { x: 4.0, y: 2.0 },
+  cursor: Cursor.Pointer,
+  unselectable: true,
+
+  useProp(cornerRadiusProp, radiusSm)
+  useProp(textColorProp, textPrimary)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+  }
+  When(pressed) {
+    useProp(backgroundProp, itemBgActive)
+  }
+};
+
+let panelStaticHeaderLeftStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 6.0,
+  grow: 1.0,
+  shrink: 1.0,
+  padding: { x: 4.0, y: 2.0 }
+};
+
+let panelTitleStyle = Style {
+  fontWeight: 600,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let panelSubtitleStyle = Style {
+  fontWeight: 400,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 1.0,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let panelActionsStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 4.0,
+  shrink: 0.0
+};
+
+let panelBodyBaseStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { all: 10.0 },
+
+  When(lte(controlHeightMd, 30.0)) { padding: { all: 8.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { all: 14.0 } }
+};
+
+/**
+ * IDE/workspace panel with a compact header bar, title, optional icon and
+ * trailing actions, and a collapsible body.
+ */
+export class Panel extends View {
+  @signal var #title: String;
+  @signal var #subtitle: String | null;
+  @signal var #icon: IconSource | null;
+  @signal var #collapsible: boolean;
+  @signal var #collapsed: boolean;
+  @signal var #actions: LayoutContent | null;
+  @signal var #style: Style | null;
+  @signal var #bodyStyle: Style | null;
+
+  var #onCollapsedChange: ((collapsed: boolean) => void) | null;
+  var #detachedBody = new DetachedSlot(panelBodyBaseStyle);
+
+  new(title: String = '', subtitle: String | null = null, icon: IconSource | null = null, collapsible: boolean = true, collapsed: boolean = false, onCollapsedChange: ((collapsed: boolean) => void) | null = null, actions: LayoutContent | null = null, style: Style | null = null, bodyStyle: Style | null = null) : #title = title, #subtitle = subtitle, #icon = icon, #collapsible = collapsible, #collapsed = collapsed, #onCollapsedChange = onCollapsedChange, #actions = actions, #style = style, #bodyStyle = bodyStyle, super() {}
+
+  title: String {
+    get {
+      return this.#title;
+    }
+    set(v) {
+      this.#title = v;
+    }
+  }
+
+  subtitle: String | null {
+    get {
+      return this.#subtitle;
+    }
+    set(v) {
+      this.#subtitle = v;
+    }
+  }
+
+  collapsible: boolean {
+    get {
+      return this.#collapsible;
+    }
+    set(v) {
+      this.#collapsible = v;
+    }
+  }
+
+  collapsed: boolean {
+    get {
+      return this.#collapsed;
+    }
+    set(v) {
+      this.#collapsed = v;
+    }
+  }
+
+  onCollapsedChange: ((collapsed: boolean) => void) | null {
+    get {
+      return this.#onCollapsedChange;
+    }
+    set(v) {
+      this.#onCollapsedChange = v;
+    }
+  }
+
+  actions: LayoutContent | null {
+    get {
+      return this.#actions;
+    }
+    set(v) {
+      this.#actions = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  bodyStyle: Style | null {
+    get {
+      return this.#bodyStyle;
+    }
+    set(v) {
+      this.#bodyStyle = v;
+    }
+  }
+
+  /** Toggle the collapsed state (no-op when `collapsible` is false). */
+  toggle(): void {
+    if (!this.#collapsible) {
+      return;
+    }
+    let next = !this.#collapsed;
+    let cb = this.#onCollapsedChange;
+    if (cb != null) {
+      cb(next);
+    } else {
+      this.#collapsed = next;
+    }
+  }
+
+  #bodySlotNode(): DirectiveResult {
+    if (this.#collapsed) {
+      this.#detachedBody.pause();
+      return hostNode(null);
+    }
+    let node = this.#detachedBody.ensureNode(this._projectedChildren());
+    this.#detachedBody.resume();
+    return hostNode(node);
+  }
+
+  #renderSubtitle(): TemplateInstance | null {
+    let sub = this.#subtitle;
+    if (sub == null) {
+      return null;
+    }
+    return @ui Text(sub) { style: panelSubtitleStyle };
+  }
+
+  #renderActions(): TemplateInstance | null {
+    let acts = this.#actions;
+    if (acts == null) {
+      return null;
+    }
+    return @ui Box {
+      style: panelActionsStyle,
+
+      $(resolveLayoutContent(acts))
+    };
+  }
+
+  build(): TemplateInstance {
+    let bodyBoxStyle = mergeLayoutStyle(panelBodyBaseStyle, this.#bodyStyle);
+    this.#detachedBody = new DetachedSlot(bodyBoxStyle);
+
+    return @ui Box {
+      style: $(mergeLayoutStyle(panelOuterStyle, this.#style)),
+      role: Role.Region,
+      ariaLabel: $(this.#title),
+
+      Box {
+        style: panelHeaderBaseStyle,
+
+        Box {
+          style: $(if (this.#collapsible) {
+            panelToggleStyle;
+          } else {
+            panelStaticHeaderLeftStyle;
+          }),
+          focusable: true,
+          role: $(if (this.#collapsible) Role.Button else Role.Heading),
+          ariaLabel: $(this.#title),
+          tags: $(if (this.#collapsible && !this.#collapsed) {
+            [expanded];
+          } else {
+            [];
+          }),
+          onDown: () => {
+            this.toggle();
+          },
+          onKey: (event) => {
+            if (this.#collapsible
+              && event.down
+              && (event.key == 'Enter' || event.key == ' ')) {
+              this.toggle();
+              return KeyAnswer.Used;
+            }
+            return KeyAnswer.Pass;
+          },
+
+          $(if (this.#collapsible) {
+            @ui Icon(
+              if (this.#collapsed) iconChevronRight else iconChevronDown,
+              IconSize.Sm
+            ) {};
+          } else {
+            null;
+          })
+          $(renderOptionalIcon(this.#icon, IconSize.Sm))
+          Text($(this.#title)) { style: panelTitleStyle }
+          $(this.#renderSubtitle())
+        }
+        $(this.#renderActions())
+      }
+      $(if (!this.#collapsed) {
+        @ui HairlineRule {};
+      } else {
+        null;
+      })
+      Box {
+        style: Style { width: full, axis: Axis.Column, align: Align.Stretch },
+
+        $(this.#bodySlotNode())
+      }
+    };
+  }
+
+  dispose(): void {
+    this.#detachedBody.dispose();
+    super.dispose();
+  }
+}

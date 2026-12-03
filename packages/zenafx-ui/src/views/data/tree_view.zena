@@ -1,0 +1,759 @@
+/**
+ * Virtualized hierarchical `TreeView<T>` backed by `TreeModel<T>`,
+ * `SelectionModel<String>`, `VirtualRange`, and Tier 2 theme and density tokens.
+ *
+ * Renders indentation guides, twisty chevrons (`Icon`), file/folder icons,
+ * double-click (`clickCount >= 2`) branch toggle / leaf activation, lazy child
+ * expansion hooks, WAI-ARIA APG keyboard navigation (`ArrowUp`/`ArrowDown`/
+ * `ArrowRight`/`ArrowLeft`/`Home`/`End`), single/multi selection, `VirtualRange`
+ * flat-row windowing, and `Role.Tree` / `Role.TreeItem` semantics with
+ * 1-based `ariaLevel`, `expanded`, and `selected` states.
+ */
+
+import {KeyEvent, PointerEvent} from 'zenafx:host/events';
+import {HashMap} from 'zena:collections';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  Cursor,
+  Justify,
+  KeyAnswer,
+  Overflow,
+  Role,
+  Style,
+  TemplateInstance,
+  Text,
+  TextOverflow,
+  View,
+  When,
+  WhiteSpace,
+  all,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  expanded,
+  flagAttribute,
+  focused,
+  full,
+  gte,
+  hovered,
+  lte,
+  prefersHighContrast,
+  px,
+  repeat,
+  selected,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+  within,
+} from '../../ui.zena';
+import {
+  FlatTreeRow,
+  SelectionMode,
+  SelectionModel,
+  TreeKey,
+  TreeModel,
+  TreeNode,
+  VirtualRange,
+  computeVirtualRange,
+} from '../../data_model.zena';
+import {itemHeight, controlHeightMd} from '../../tokens/density.zena';
+import {
+  borderFocus,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  fontSizeSm,
+  focusRingStyle,
+  itemBgHover,
+  itemBgSelected,
+  itemBgSelectedUnfocused,
+  itemTextSelected,
+  radiusMd,
+  surfaceCanvas,
+  textMuted,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {
+  iconChevronDown,
+  iconChevronRight,
+  iconFile,
+  iconFolder,
+  iconFolderOpen,
+} from '../../icons/paths.zena';
+import {Icon, IconSize, IconSource} from '../media/icon.zena';
+
+let focusedItemAttr = flagAttribute('zenafx-tree-focused-item');
+
+let treeScrollStyle = Style {
+  width: full,
+  minWidth: px(0.0),
+  height: full,
+  minHeight: px(0.0),
+  grow: 1.0,
+  shrink: 1.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  overflow: Overflow.Hidden,
+  ...focusRingStyle,
+
+  useProp(backgroundProp, surfaceCanvas)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let treeBodyStyle = Style {
+  width: full,
+  height: px(0.0),
+  minHeight: px(0.0),
+  grow: 1.0,
+  shrink: 1.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  overflowY: Overflow.Scroll,
+  overflowX: Overflow.Hidden,
+  padding: { y: 4.0 }
+};
+
+let treeRowBaseStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 6.0,
+  padding: { x: 8.0, y: 2.0 },
+  shrink: 0.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+
+  useProp(backgroundProp, surfaceCanvas)
+  useProp(textColorProp, textPrimary)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+  }
+  When(selected) {
+    useProp(backgroundProp, itemBgSelectedUnfocused)
+  }
+  When(all([selected, within(focused)])) {
+    useProp(backgroundProp, itemBgSelected)
+    useProp(textColorProp, itemTextSelected)
+  }
+  When(all([focusedItemAttr, within(focused)])) {
+    borderWidth: 1.0,
+
+    useProp(borderColorProp, borderFocus)
+  }
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 6.0, y: 1.0 }, gap: 4.0 }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 10.0, y: 4.0 }, gap: 8.0 }
+};
+
+let guideSlotStyle = Style {
+  width: px(16.0),
+  height: full,
+  align: Align.Center,
+  justify: Justify.Center,
+  shrink: 0.0
+};
+
+let guideLineStyle = Style {
+  width: px(1.0),
+  height: full,
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+let twistyBoxStyle = Style {
+  width: px(16.0),
+  height: px(16.0),
+  align: Align.Center,
+  justify: Justify.Center,
+  shrink: 0.0,
+  cursor: Cursor.Pointer
+};
+
+let rowLabelStyle = Style {
+  fontWeight: 400,
+  whiteSpace: WhiteSpace.NoWrap,
+  textOverflow: TextOverflow.Ellipsis,
+  grow: 1.0,
+  shrink: 1.0,
+
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let emptyBoxStyle = Style {
+  width: full,
+  grow: 1.0,
+  padding: { all: 20.0 },
+  align: Align.Center,
+  justify: Justify.Center
+};
+
+let emptyLabelStyle = Style {
+  useProp(textSizeProp, fontSizeSm)
+  useProp(textColorProp, textMuted)
+};
+
+/** Reactive state for one materialized visible row in `TreeView`. */
+final class TreeRowState {
+  id: String;
+  @signal var depth: i32;
+  @signal var hasChildren: boolean;
+  @signal var expanded: boolean;
+  @signal var label: String;
+  @signal var icon: IconSource;
+  @signal var isSelected: boolean;
+  @signal var isFocused: boolean;
+  @signal var rowHeight: f64;
+
+  new(this.id, this.depth, this.hasChildren, this.expanded, this.label, this.icon, this.isSelected, this.isFocused, this.rowHeight) {}
+}
+
+final class TreeItemRowView extends View {
+  #state: TreeRowState;
+  #showGuides: boolean;
+  #onToggle: (id: String) => void;
+  #onRowPress: (state: TreeRowState, event: PointerEvent) => Answer;
+
+  new(state: TreeRowState, showGuides: boolean, onToggle: (id: String) => void, onRowPress: (state: TreeRowState, event: PointerEvent) => Answer) : #state = state, #showGuides = showGuides, #onToggle = onToggle, #onRowPress = onRowPress, super() {}
+
+  build(): TemplateInstance {
+    let buildGuides = (depth: i32) => {
+      let out = new GrowableArray<TemplateInstance>(depth);
+      for (let i in 0..depth) {
+        if (this.#showGuides) {
+          out.push(
+            @ui Box {
+              style: guideSlotStyle,
+
+              Box { style: guideLineStyle }
+            }
+          );
+        } else {
+          out.push(@ui Box { style: guideSlotStyle });
+        }
+      }
+      return out;
+    };
+
+    return @ui Box {
+      style: $(Style {
+        ...treeRowBaseStyle,
+        height: px(this.#state.rowHeight as f32)
+      }),
+      role: Role.TreeItem,
+      ariaLabel: $(this.#state.label),
+      ariaLevel: $(this.#state.depth + 1 as u8),
+      tags: $(if (this.#state.expanded
+        && this.#state.isSelected
+        && this.#state.isFocused) {
+        [expanded, selected, focusedItemAttr];
+      } else if (this.#state.expanded && this.#state.isSelected) {
+        [expanded, selected];
+      } else if (this.#state.expanded && this.#state.isFocused) {
+        [expanded, focusedItemAttr];
+      } else if (this.#state.expanded) {
+        [expanded];
+      } else if (this.#state.isSelected && this.#state.isFocused) {
+        [selected, focusedItemAttr];
+      } else if (this.#state.isSelected) {
+        [selected];
+      } else if (this.#state.isFocused) {
+        [focusedItemAttr];
+      } else {
+        [];
+      }),
+      onPointerDown: (e: PointerEvent) => this.#onRowPress(this.#state, e),
+
+      $(buildGuides(this.#state.depth))
+      $(if (this.#state.hasChildren) {
+        let chevron = if (this.#state.expanded) {
+          iconChevronDown;
+        } else {
+          iconChevronRight;
+        };
+        @ui Box {
+          style: twistyBoxStyle,
+          onPointerDown: (e: PointerEvent) => {
+            if (e.button == 0 as u8) {
+              this.#onToggle(this.#state.id);
+              return Answer.StopPropagation;
+            }
+            return Answer.Pass;
+          },
+
+          Icon(chevron, IconSize.Xs) {}
+        };
+      } else {
+        @ui Box { style: twistyBoxStyle };
+      })
+      Icon { icon: $(this.#state.icon), size: IconSize.Sm }
+      Text($(this.#state.label)) { style: rowLabelStyle }
+    };
+  }
+}
+
+/**
+ * Virtualized hierarchical tree view backed by `TreeModel<T>` and
+ * `SelectionModel<String>`.
+ */
+export class TreeView<T> extends View {
+  #model: TreeModel<T>;
+  #selection: SelectionModel<String>;
+  #itemLabel: (item: T) => String;
+  #itemIcon: ((row: FlatTreeRow<T>) => IconSource | null) | null;
+  #explicitRowHeight: f64;
+  #overscan: i32;
+  #showGuides: boolean;
+  #ariaLabel: String;
+  #emptyText: String;
+
+  #onSelectionChange: ((ids: GrowableArray<String>) => void) | null;
+  #onActivate: ((row: FlatTreeRow<T>) => void) | null;
+  #onLoadChildren: ((nodeId: String, item: T, model: TreeModel<T>) => void) | null;
+
+  var #template: TemplateInstance | null = null;
+  var #viewportHeight: f64 = 320.0;
+  var #scrollY: f64 = 0.0;
+  @signal var #resolvedRowHeight: f64 = 30.0;
+  @signal var #topSpacerPx: f64 = 0.0;
+  @signal var #bottomSpacerPx: f64 = 0.0;
+  @signal var #visibleRowStates: Array<TreeRowState> = [];
+  @signal var #isEmpty: boolean = false;
+  var #rowStateCache = new HashMap<String, TreeRowState>();
+  var #nodeById = new HashMap<String, TreeNode<T>>();
+
+  new(roots: GrowableArray<TreeNode<T>> = new GrowableArray<TreeNode<T>>(), itemLabel: (item: T) => String, itemIcon: ((row: FlatTreeRow<T>) => IconSource | null) | null = null, selectionMode: SelectionMode = SelectionMode.Single, rowHeight: f64 = 0.0, overscan: i32 = 4, showGuides: boolean = true, ariaLabel: String = 'Tree view', emptyText: String = 'Empty', onSelectionChange: ((ids: GrowableArray<String>) => void) | null = null, onActivate: ((row: FlatTreeRow<T>) => void) | null = null, onLoadChildren: ((nodeId: String, item: T, model: TreeModel<T>) => void) | null = null) : #model = new TreeModel<T>(
+    roots
+  ), #selection = new SelectionModel<String>(
+    selectionMode
+  ), #itemLabel = itemLabel, #itemIcon = itemIcon, #explicitRowHeight = rowHeight, #overscan = if (overscan
+    >= 0) overscan else 0, #showGuides = showGuides, #ariaLabel = ariaLabel, #emptyText = emptyText, #onSelectionChange = onSelectionChange, #onActivate = onActivate, #onLoadChildren = onLoadChildren, super() {
+    if (rowHeight > 0.0) {
+      this.#resolvedRowHeight = rowHeight;
+    }
+    this.#indexNodes(roots);
+    this.#syncVisibleWindow();
+  }
+
+  /** Underlying `TreeModel<T>` holding expansion, focus, and flattened rows. */
+  model: TreeModel<T> {
+    get {
+      return this.#model;
+    }
+  }
+
+  /** Underlying `SelectionModel<String>` holding selected node IDs. */
+  selection: SelectionModel<String> {
+    get {
+      return this.#selection;
+    }
+  }
+
+  /** Number of currently visible flattened rows across all expanded branches. */
+  rowCount: i32 {
+    get {
+      return this.#model.rowCount;
+    }
+  }
+
+  /** Number of row nodes currently materialized in the virtual window. */
+  renderedRowCount: i32 {
+    get {
+      return this.#visibleRowStates.length;
+    }
+  }
+
+  /** Replaces root nodes and refreshes the visible window. */
+  setRoots(roots: GrowableArray<TreeNode<T>>): void {
+    this.#model.setRoots(roots);
+    this.#nodeById.clear();
+    this.#rowStateCache.clear();
+    this.#indexNodes(roots);
+    this.#syncVisibleWindow();
+  }
+
+  /** Provides children for a lazy node and refreshes the visible window. */
+  setChildren(parentId: String, children: GrowableArray<TreeNode<T>>): boolean {
+    let ok = this.#model.setChildren(parentId, children);
+    if (ok) {
+      this.#indexNodes(children);
+      this.#syncVisibleWindow();
+    }
+    return ok;
+  }
+
+  /** Expands `id`, invoking `onLoadChildren` if the node has unloaded lazy children. */
+  expand(id: String): boolean {
+    let changed = this.#model.expand(id);
+    if (changed) {
+      this.#maybeTriggerLazyLoad(id);
+      this.#syncVisibleWindow();
+    }
+    return changed;
+  }
+
+  /** Collapses `id` and updates the visible window. */
+  collapse(id: String): boolean {
+    let changed = this.#model.collapse(id);
+    if (changed) {
+      this.#syncVisibleWindow();
+    }
+    return changed;
+  }
+
+  /** Toggles expansion of `id`, triggering lazy child loading when opening. */
+  toggle(id: String): boolean {
+    if (this.#model.isExpanded(id)) {
+      return this.collapse(id);
+    }
+    return this.expand(id);
+  }
+
+  /** Expands all branches and refreshes the visible window. */
+  expandAll(): void {
+    this.#model.expandAll();
+    this.#syncVisibleWindow();
+  }
+
+  /** Collapses all branches and refreshes the visible window. */
+  collapseAll(): void {
+    this.#model.collapseAll();
+    this.#syncVisibleWindow();
+  }
+
+  /** Expands all ancestors of `id`, focuses and selects it, and scrolls it into view. */
+  reveal(id: String): boolean {
+    let ok = this.#model.reveal(id);
+    if (ok) {
+      this.#selection.click(id);
+      this.scrollToRow(this.#model.focusedIndex);
+      this.#syncVisibleWindow();
+      this.#emitSelectionChange();
+    }
+    return ok;
+  }
+
+  /** Computes the current `VirtualRange` over flattened visible rows. */
+  virtualRange(): VirtualRange {
+    return computeVirtualRange(
+      this.#model.rowCount,
+      this.#resolvedRowHeight,
+      this.#scrollY,
+      this.#viewportHeight,
+      this.#overscan
+    );
+  }
+
+  /** Scrolls vertically so `visibleIndex` sits within the viewport. */
+  scrollToRow(visibleIndex: i32): void {
+    if (visibleIndex < 0 || visibleIndex >= this.#model.rowCount) {
+      return;
+    }
+    let rh = this.#resolvedRowHeight;
+    let top = (visibleIndex as f64) * rh;
+    let bottom = top + rh;
+    let nextY = if (top < this.#scrollY) {
+      top;
+    } else if (bottom > this.#scrollY + this.#viewportHeight) {
+      bottom - this.#viewportHeight;
+    } else {
+      this.#scrollY;
+    };
+    if (nextY != this.#scrollY) {
+      this.#scrollY = nextY;
+      let inst = this.#template;
+      if (inst != null) {
+        inst.setScroll(1 as u32, 0.0, nextY as f32);
+      }
+      this.#syncVisibleWindow();
+    }
+  }
+
+  build(): TemplateInstance {
+    let result = @ui Box {
+      style: treeScrollStyle,
+      focusable: true,
+      role: Role.Tree,
+      ariaLabel: this.#ariaLabel,
+      onKey: (e) => this.#handleKey(e),
+
+      Box {
+        style: treeBodyStyle,
+
+        Box {
+          style: $(Style {
+            width: full,
+            height: px(this.#topSpacerPx as f32),
+            shrink: 0.0
+          })
+        }
+        $(repeat(
+          this.#visibleRowStates,
+          (item) => item.id,
+          (item) => new TreeItemRowView(
+            item,
+            this.#showGuides,
+            (id) => {
+              this.focusAt(0 as u32);
+              this.toggle(id);
+            },
+            (st, ev) => this.#handleRowPointerDown(st, ev)
+          )
+        ))
+        Box {
+          style: $(Style {
+            width: full,
+            height: px(this.#bottomSpacerPx as f32),
+            shrink: 0.0
+          })
+        }
+        $(if (!this.#isEmpty) {
+          null;
+        } else {
+          @ui Box {
+            style: emptyBoxStyle,
+
+            Text(this.#emptyText) { style: emptyLabelStyle }
+          };
+        })
+      }
+    };
+
+    // BFS 0 is Role.Tree root; BFS 1 is the scrollable treeBodyStyle Box.
+    this.#template = result;
+    if (this.#explicitRowHeight <= 0.0) {
+      result.watchNumber(
+        0 as u32,
+        itemHeight.hostKey(),
+        (val) => {
+          let nextH = val as f64;
+          if (nextH > 0.0 && nextH != this.#resolvedRowHeight) {
+            this.#resolvedRowHeight = nextH;
+            this.#syncVisibleWindow();
+          }
+        }
+      );
+    }
+    result.watchSize(
+      1 as u32,
+      (_w, h) => {
+        let nextH = h as f64;
+        if (nextH > 0.0 && nextH != this.#viewportHeight) {
+          this.#viewportHeight = nextH;
+          this.#syncVisibleWindow();
+        }
+      }
+    );
+    result.watchScroll(
+      1 as u32,
+      (scrollY, _reachY) => {
+        let nextY = scrollY as f64;
+        if (nextY != this.#scrollY) {
+          this.#scrollY = nextY;
+          this.#syncVisibleWindow();
+        }
+      }
+    );
+
+    return result;
+  }
+
+  #indexNodes(nodes: GrowableArray<TreeNode<T>>): void {
+    for (let node in nodes) {
+      this.#nodeById[node.id] = node;
+      this.#indexNodes(node.children);
+    }
+  }
+
+  #maybeTriggerLazyLoad(id: String): void {
+    if (let (true, node) = this.#nodeById.get(id)) {
+      if (node.hasLazyChildren && node.children.length == 0) {
+        let loader = this.#onLoadChildren;
+        if (loader != null) {
+          loader(node.id, node.item, this.#model);
+        }
+      }
+    }
+  }
+
+  #resolveIcon(row: FlatTreeRow<T>): IconSource {
+    let custom = this.#itemIcon;
+    if (custom !== null) {
+      let maybe = custom(row);
+      if (maybe !== null) {
+        return maybe;
+      }
+    }
+    if (row.hasChildren) {
+      return if (row.expanded) iconFolderOpen else iconFolder;
+    }
+    return iconFile;
+  }
+
+  #orderedVisibleIds(): GrowableArray<String> {
+    let rows = this.#model.rows;
+    let ids = new GrowableArray<String>(rows.length);
+    for (let r in rows) {
+      ids.push(r.id);
+    }
+    return ids;
+  }
+
+  #handleRowPointerDown(state: TreeRowState, event: PointerEvent): Answer {
+    if (event.button != 0 as u8) {
+      return Answer.Pass;
+    }
+    this.focusAt(0 as u32);
+    this.#model.focus(state.id);
+
+    if (event.modifiers.meta || event.modifiers.control) {
+      this.#selection.toggle(state.id);
+    } else if (event.modifiers.shift) {
+      this.#selection.rangeTo(state.id, this.#orderedVisibleIds());
+    } else {
+      this.#selection.click(state.id);
+    }
+
+    if (event.clickCount >= 2 as u8) {
+      if (state.hasChildren) {
+        this.toggle(state.id);
+      }
+      let cb = this.#onActivate;
+      let row = this.#model.focusedRow();
+      if (cb !== null && row !== null) {
+        cb(row);
+      }
+    }
+
+    this.#syncVisibleWindow();
+    this.#emitSelectionChange();
+    return Answer.StopPropagation;
+  }
+
+  #handleKey(event: KeyEvent): KeyAnswer {
+    if (!event.down) {
+      return KeyAnswer.Pass;
+    }
+    if (this.#model.rowCount == 0) {
+      return KeyAnswer.Pass;
+    }
+
+    if ((event.modifiers.control || event.modifiers.meta)
+      && (event.key == 'a' || event.key == 'A')) {
+      if (this.#selection.mode == SelectionMode.Multiple) {
+        this.#selection.selectAll(this.#orderedVisibleIds());
+        this.#syncVisibleWindow();
+        this.#emitSelectionChange();
+        return KeyAnswer.Used;
+      }
+    }
+
+    if (event.key == 'Enter' || event.key == ' ') {
+      let row = this.#model.focusedRow();
+      if (row !== null) {
+        if (row.hasChildren && event.key == ' ') {
+          this.toggle(row.id);
+        }
+        let cb = this.#onActivate;
+        if (cb !== null) {
+          cb(row);
+        }
+        return KeyAnswer.Used;
+      }
+    }
+
+    let focusedBefore = this.#model.focusedRow();
+    let wasExpanded = focusedBefore?.expanded ?? false;
+
+    if (let (true, nextId) = this.#model.handleKeyName(event.key)) {
+      if (nextId !== null) {
+        if (event.key == 'ArrowRight'
+          && !wasExpanded
+          && this.#model.isExpanded(nextId)) {
+          this.#maybeTriggerLazyLoad(nextId);
+        }
+        if (event.modifiers.shift
+          && this.#selection.mode == SelectionMode.Multiple
+          && (event.key == 'ArrowUp' || event.key == 'ArrowDown')) {
+          this.#selection.rangeTo(nextId, this.#orderedVisibleIds());
+        } else {
+          this.#selection.click(nextId);
+        }
+        this.scrollToRow(this.#model.focusedIndex);
+        this.#syncVisibleWindow();
+        this.#emitSelectionChange();
+      }
+      return KeyAnswer.Used;
+    }
+
+    return KeyAnswer.Pass;
+  }
+
+  #emitSelectionChange(): void {
+    let cb = this.#onSelectionChange;
+    if (cb != null) {
+      cb(this.#selection.selectedKeys());
+    }
+  }
+
+  #syncVisibleWindow(): void {
+    let rows = this.#model.rows;
+    let total = rows.length;
+    this.#isEmpty = total == 0;
+    let range = computeVirtualRange(
+      total,
+      this.#resolvedRowHeight,
+      this.#scrollY,
+      this.#viewportHeight,
+      this.#overscan
+    );
+    this.#topSpacerPx = range.topSpacerPx;
+    this.#bottomSpacerPx = range.bottomSpacerPx;
+
+    let focusedId = this.#model.focusedId;
+    let nextVisible = new GrowableArray<TreeRowState>(range.visibleCount);
+    for (let idx in range.startIndex..range.endIndex) {
+      let row = rows[idx];
+      let label = this.#itemLabel(row.item);
+      let icon = this.#resolveIcon(row);
+      let isSel = this.#selection.isSelected(row.id);
+      let isFoc = focusedId !== null && focusedId == row.id;
+
+      if (let (true, existing) = this.#rowStateCache.get(row.id)) {
+        existing.depth = row.depth;
+        existing.hasChildren = row.hasChildren;
+        existing.expanded = row.expanded;
+        existing.label = label;
+        existing.icon = icon;
+        existing.isSelected = isSel;
+        existing.isFocused = isFoc;
+        existing.rowHeight = this.#resolvedRowHeight;
+        nextVisible.push(existing);
+      } else {
+        let created = new TreeRowState(
+          row.id,
+          row.depth,
+          row.hasChildren,
+          row.expanded,
+          label,
+          icon,
+          isSel,
+          isFoc,
+          this.#resolvedRowHeight
+        );
+        this.#rowStateCache[row.id] = created;
+        nextVisible.push(created);
+      }
+    }
+    this.#visibleRowStates = nextVisible;
+  }
+}

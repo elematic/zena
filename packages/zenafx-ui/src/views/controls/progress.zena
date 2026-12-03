@@ -1,0 +1,653 @@
+/**
+ * Progress and activity indicator views (`ProgressBar`, `Spinner`) wired to Tier 2
+ * semantic tokens, `Role.ProgressBar`/`Role.Status`, `valueNow`/`valueMin`/`valueMax`,
+ * `busy`, and `prefersReducedMotion`.
+ */
+
+import {Duration, milliseconds, sleep} from 'zena:time';
+import {Option, none, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  Color,
+  FillRule,
+  Justify,
+  LineCap,
+  LineJoin,
+  LiveRegion,
+  Overflow,
+  Position,
+  PropertyKey,
+  Rect,
+  Role,
+  Style,
+  TemplateInstance,
+  Text,
+  Vector,
+  VectorGraphic,
+  VectorLayer,
+  VectorPaint,
+  VectorStroke,
+  View,
+  When,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  busy,
+  cornerRadiusProp,
+  currentColor,
+  full,
+  pathSvg,
+  pct,
+  prefersHighContrast,
+  prefersReducedMotion,
+  px,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+  vectorGraphic,
+} from '../../ui.zena';
+import {
+  accentFillSolid,
+  accentText,
+  borderStrong,
+  dangerFillSolid,
+  fontSizeSm,
+  neutralFillSoft,
+  neutralFillSolid,
+  radiusFull,
+  successFillSolid,
+  textMuted,
+  textPrimary,
+  warningFillSolid,
+} from '../../tokens/theme.zena';
+import {
+  ControlSize,
+  buildStateTags,
+  clampF32,
+  formatFloat,
+} from './common.zena';
+
+/** Semantic color tone for `ProgressBar` and `Spinner`. */
+export enum ProgressTone {
+  Accent,
+  Neutral,
+  Success,
+  Warning,
+  Danger
+}
+
+function toneFillProp(tone: ProgressTone) {
+  return match (tone) {
+    case ProgressTone.Accent: accentFillSolid
+    case ProgressTone.Neutral: neutralFillSolid
+    case ProgressTone.Success: successFillSolid
+    case ProgressTone.Warning: warningFillSolid
+    case ProgressTone.Danger: dangerFillSolid
+  };
+}
+
+function trackHeightPx(size: ControlSize) {
+  return match (size) {
+    case ControlSize.Sm: 4.0 as f32
+    case ControlSize.Md: 6.0 as f32
+    case ControlSize.Lg: 10.0 as f32
+  };
+}
+
+let progressHeaderStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  gap: 8.0
+};
+
+let progressLabelStyle = Style {
+  fontWeight: 500,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let progressReadoutStyle = Style {
+  fontWeight: 500,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+/**
+ * Horizontal determinate or indeterminate progress indicator.
+ *
+ * Exposes `Role.ProgressBar`, `valueNow`/`valueMin`/`valueMax` in determinate
+ * mode, `busy` in indeterminate mode, and collapses indeterminate motion when
+ * `prefersReducedMotion` is active.
+ */
+export class ProgressBar extends View {
+  @signal var #currentValue: f32;
+  @signal var #min: f32;
+  @signal var #max: f32;
+  @signal var #indeterminate: boolean;
+  @signal var #size: ControlSize;
+  @signal var #tone: ProgressTone;
+  @signal var #label: String | null;
+  @signal var #showValue: boolean;
+  @signal var #style: Style | null;
+  @signal var #reducedMotion: boolean = false;
+  @signal var #phase: i32 = 0;
+
+  #animate: boolean;
+  var #disposed: boolean = false;
+  var #timerStarted: boolean = false;
+
+  new(value: f32 = 0.0, min: f32 = 0.0, max: f32 = 100.0, indeterminate: boolean = false, size: ControlSize = ControlSize.Md, tone: ProgressTone = ProgressTone.Accent, label: String | null = null, showValue: boolean = false, animate: boolean = false, style: Style | null = null) : #currentValue = value, #min = min, #max = max, #indeterminate = indeterminate, #size = size, #tone = tone, #label = label, #showValue = showValue, #animate = animate, #style = style, super() {}
+
+  value: f32 {
+    get {
+      return this.#currentValue;
+    }
+    set(v) {
+      this.#currentValue = v;
+    }
+  }
+
+  min: f32 {
+    get {
+      return this.#min;
+    }
+    set(v) {
+      this.#min = v;
+    }
+  }
+
+  max: f32 {
+    get {
+      return this.#max;
+    }
+    set(v) {
+      this.#max = v;
+    }
+  }
+
+  indeterminate: boolean {
+    get {
+      return this.#indeterminate;
+    }
+    set(v) {
+      this.#indeterminate = v;
+      if (v && this.#animate && !this.#timerStarted && !this.#disposed) {
+        this.#startLoop();
+      }
+    }
+  }
+
+  size: ControlSize {
+    get {
+      return this.#size;
+    }
+    set(v) {
+      this.#size = v;
+    }
+  }
+
+  tone: ProgressTone {
+    get {
+      return this.#tone;
+    }
+    set(v) {
+      this.#tone = v;
+    }
+  }
+
+  label: String | null {
+    get {
+      return this.#label;
+    }
+    set(v) {
+      this.#label = v;
+    }
+  }
+
+  showValue: boolean {
+    get {
+      return this.#showValue;
+    }
+    set(v) {
+      this.#showValue = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  reducedMotion: boolean {
+    get {
+      return this.#reducedMotion;
+    }
+  }
+
+  /** Advance indeterminate animation by one step (useful in deterministic tests). */
+  step(): void {
+    this.#phase = (this.#phase + 1) % 12;
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchCondition(
+      0 as u32,
+      prefersReducedMotion,
+      (holds) => {
+        this.#reducedMotion = holds;
+      }
+    );
+    if (this.#animate && this.#indeterminate && !this.#timerStarted) {
+      this.#startLoop();
+    }
+  }
+
+  dispose(): void {
+    this.#disposed = true;
+    super.dispose();
+  }
+
+  #startLoop(): void {
+    if (this.#timerStarted || this.#disposed) {
+      return;
+    }
+    this.#timerStarted = true;
+    this.#tick();
+  }
+
+  #tick(): void {
+    if (this.#disposed || !this.#animate) {
+      this.#timerStarted = false;
+      return;
+    }
+    sleep(milliseconds(90)).then(
+      () => {
+        if (this.#disposed || !this.#animate) {
+          this.#timerStarted = false;
+          return;
+        }
+        if (this.#indeterminate && !this.#reducedMotion) {
+          this.#phase = (this.#phase + 1) % 12;
+        }
+        this.#tick();
+      }
+    );
+  }
+
+  #clampedValue(): f32 {
+    let lo = this.#min;
+    let hi = if (this.#max > lo) this.#max else lo + 1.0;
+    return clampF32(this.#currentValue, lo, hi);
+  }
+
+  #fraction(): f32 {
+    let lo = this.#min;
+    let hi = if (this.#max > lo) this.#max else lo + 1.0;
+    let v = clampF32(this.#currentValue, lo, hi);
+    return (v - lo) / (hi - lo);
+  }
+
+  #outerStyle(): Style {
+    let base = Style {
+      width: full,
+      axis: Axis.Column,
+      align: Align.Stretch,
+      gap: 4.0
+    };
+    let extra = this.#style;
+    if (extra != null) {
+      return Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  #trackStyle(): Style {
+    let h = trackHeightPx(this.#size);
+    return Style {
+      width: full,
+      height: px(h),
+      overflow: Overflow.Hidden,
+      shrink: 0.0,
+
+      useProp(backgroundProp, neutralFillSoft)
+      useProp(cornerRadiusProp, radiusFull)
+      When(prefersHighContrast) {
+        borderWidth: 1.0,
+
+        useProp(borderColorProp, borderStrong)
+      }
+    };
+  }
+
+  #fillStyle(): Style {
+    let fillProp = toneFillProp(this.#tone);
+    if (this.#indeterminate) {
+      let leftPct: f32 = if (this.#reducedMotion) {
+        32.5;
+      } else {
+        let p = this.#phase;
+        let ping = if (p <= 6) p else 12 - p;
+        (ping as f32) * 10.8;
+      };
+      return Style {
+        position: Position.Absolute,
+        top: px(0.0),
+        left: pct(leftPct),
+        width: pct(35.0),
+        height: full,
+
+        useProp(backgroundProp, fillProp)
+        useProp(cornerRadiusProp, radiusFull)
+      };
+    }
+    let widthPct = this.#fraction() * 100.0;
+    return Style {
+      width: pct(widthPct),
+      height: full,
+
+      useProp(backgroundProp, fillProp)
+      useProp(cornerRadiusProp, radiusFull)
+    };
+  }
+
+  #hasHeader(): boolean {
+    let lbl = this.#label;
+    return lbl != null && !lbl.isEmpty
+      || this.#showValue && !this.#indeterminate;
+  }
+
+  #readoutText(): String {
+    if (!this.#showValue || this.#indeterminate) {
+      return '';
+    }
+    let pctNum = this.#fraction() * 100.0;
+    return `${formatFloat(pctNum as f64, 0)}%`;
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#outerStyle()),
+
+      Box {
+        style: $(if (this.#hasHeader()) {
+          progressHeaderStyle;
+        } else {
+          Style { height: px(0.0), overflow: Overflow.Hidden };
+        }),
+
+        Text($(this.#label ?? '')) { style: progressLabelStyle }
+        Text($(this.#readoutText())) { style: progressReadoutStyle }
+      }
+      Box {
+        style: $(this.#trackStyle()),
+        role: Role.ProgressBar,
+        ariaLabel: $(this.#label ?? 'Progress'),
+        valueMin: $(this.#min),
+        valueMax: $(this.#max),
+        valueNow: $(if (this.#indeterminate) 0.0 else this.#clampedValue()),
+        valueText: $(if (this.#indeterminate) {
+          'In progress';
+        } else {
+          `${formatFloat(this.#fraction() * 100.0 as f64, 0)}%`;
+        }),
+        tags: $(buildStateTags(
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          this.#indeterminate
+        )),
+
+        Box { style: $(this.#fillStyle()) }
+      }
+    };
+  }
+}
+
+// 8 rotated 90-degree arc SVG paths around center (12, 12) with radius 9.
+let spinnerArcs: Array<String> = [
+  'M 12 3 A 9 9 0 0 1 21 12',
+  'M 18.36 5.64 A 9 9 0 0 1 18.36 18.36',
+  'M 21 12 A 9 9 0 0 1 12 21',
+  'M 18.36 18.36 A 9 9 0 0 1 5.64 18.36',
+  'M 12 21 A 9 9 0 0 1 3 12',
+  'M 5.64 18.36 A 9 9 0 0 1 5.64 5.64',
+  'M 3 12 A 9 9 0 0 1 12 3',
+  'M 5.64 5.64 A 9 9 0 0 1 18.36 5.64'
+];
+
+let spinnerReducedArc = 'M 12 3 A 9 9 0 1 1 3 12';
+let spinnerRingPath = 'M 12 3 A 9 9 0 1 1 11.99 3';
+let spinnerViewBox = new Rect(0.0, 0.0, 24.0, 24.0);
+
+function spinnerSizePx(size: ControlSize, customPx: f32) {
+  if (customPx > 0.0) {
+    return customPx;
+  }
+  return match (size) {
+    case ControlSize.Sm: 14.0 as f32
+    case ControlSize.Md: 18.0 as f32
+    case ControlSize.Lg: 24.0 as f32
+  };
+}
+
+function buildSpinnerGraphic(phase: i32, reducedMotion: boolean) {
+  let trackStroke = new VectorStroke(
+    currentColor(0.22),
+    2.5,
+    LineCap.Round,
+    LineJoin.Round
+  );
+  let activeStroke = new VectorStroke(
+    currentColor(1.0),
+    2.5,
+    LineCap.Round,
+    LineJoin.Round
+  );
+  let arcPath = if (reducedMotion) {
+    spinnerReducedArc;
+  } else {
+    spinnerArcs[phase % 8];
+  };
+  let layers: Array<VectorLayer> = [
+    new VectorLayer(
+      pathSvg(spinnerRingPath),
+      none,
+      some(trackStroke),
+      FillRule.NonZero
+    ),
+    new VectorLayer(
+      pathSvg(arcPath),
+      none,
+      some(activeStroke),
+      FillRule.NonZero
+    )
+  ];
+  return vectorGraphic(
+    spinnerViewBox,
+    layers,
+    new Color(0.0, 0.0, 0.0, 1.0),
+    1.0
+  );
+}
+
+/**
+ * Circular vector activity spinner honoring `prefersReducedMotion`.
+ *
+ * Exposes `Role.Status`, `LiveRegion.Polite`, and the `busy` state flag.
+ * When `prefersReducedMotion` holds, stops rotation and renders a steady
+ * three-quarter indicator arc.
+ */
+export class Spinner extends View {
+  @signal var #size: ControlSize;
+  @signal var #sizePx: f32;
+  @signal var #color: Color | null;
+  @signal var #label: String;
+  @signal var #style: Style | null;
+  @signal var #reducedMotion: boolean = false;
+  @signal var #phase: i32 = 0;
+
+  #animate: boolean;
+  var #disposed: boolean = false;
+  var #timerStarted: boolean = false;
+
+  new(size: ControlSize = ControlSize.Md, label: String = 'Loading', color: Color | null = null, sizePx: f32 = 0.0, animate: boolean = false, style: Style | null = null) : #size = size, #label = label, #color = color, #sizePx = sizePx, #animate = animate, #style = style, super() {}
+
+  size: ControlSize {
+    get {
+      return this.#size;
+    }
+    set(v) {
+      this.#size = v;
+    }
+  }
+
+  sizePx: f32 {
+    get {
+      return this.#sizePx;
+    }
+    set(v) {
+      this.#sizePx = v;
+    }
+  }
+
+  color: Color | null {
+    get {
+      return this.#color;
+    }
+    set(v) {
+      this.#color = v;
+    }
+  }
+
+  label: String {
+    get {
+      return this.#label;
+    }
+    set(v) {
+      this.#label = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  phase: i32 {
+    get {
+      return this.#phase;
+    }
+  }
+
+  reducedMotion: boolean {
+    get {
+      return this.#reducedMotion;
+    }
+  }
+
+  /** Advance rotation by one 45-degree step (useful in deterministic tests). */
+  step(): void {
+    if (!this.#reducedMotion) {
+      this.#phase = (this.#phase + 1) % 8;
+    }
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchCondition(
+      0 as u32,
+      prefersReducedMotion,
+      (holds) => {
+        this.#reducedMotion = holds;
+      }
+    );
+    if (this.#animate && !this.#timerStarted) {
+      this.#startLoop();
+    }
+  }
+
+  dispose(): void {
+    this.#disposed = true;
+    super.dispose();
+  }
+
+  #startLoop(): void {
+    if (this.#timerStarted || this.#disposed) {
+      return;
+    }
+    this.#timerStarted = true;
+    this.#tick();
+  }
+
+  #tick(): void {
+    if (this.#disposed || !this.#animate) {
+      this.#timerStarted = false;
+      return;
+    }
+    sleep(milliseconds(90)).then(
+      () => {
+        if (this.#disposed || !this.#animate) {
+          this.#timerStarted = false;
+          return;
+        }
+        if (!this.#reducedMotion) {
+          this.#phase = (this.#phase + 1) % 8;
+        }
+        this.#tick();
+      }
+    );
+  }
+
+  #vectorStyle(): Style {
+    let sz = spinnerSizePx(this.#size, this.#sizePx);
+    let col = this.#color;
+    var base = if (col != null) {
+      Style { width: px(sz), height: px(sz), shrink: 0.0, color: col };
+    } else {
+      Style {
+        width: px(sz),
+        height: px(sz),
+        shrink: 0.0,
+
+        useProp(textColorProp, accentText)
+      };
+    };
+    let extra = this.#style;
+    if (extra != null) {
+      base = Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  build(): TemplateInstance {
+    return @ui Vector {
+      style: $(this.#vectorStyle()),
+      graphic: $(buildSpinnerGraphic(this.#phase, this.#reducedMotion)),
+      role: Role.Status,
+      ariaLive: LiveRegion.Polite,
+      ariaLabel: $(this.#label),
+      tags: $([busy])
+    };
+  }
+}

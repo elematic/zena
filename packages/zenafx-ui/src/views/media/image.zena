@@ -1,0 +1,303 @@
+/**
+ * Retained image view (`Image`) wrapping Phase 1D host image decoding
+ * (`createImage`/`dropImage`) and layout sizing (`ImageFit`, `aspectRatio`,
+ * `cornerRadius`, `cornerRadii`), accessible `alt` semantics (`Role.Image`),
+ * and customizable fallback/placeholder content.
+ */
+
+import {Option, none} from 'zena:core';
+import {signal} from 'zena:signals';
+import {Mountable} from '../../framework.zena';
+import {
+  Align,
+  Box,
+  Corners,
+  Image as HostImage,
+  ImageFit,
+  Justify,
+  Overflow,
+  Role,
+  Size,
+  Style,
+  TemplateInstance,
+  View,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  createImage,
+  dropImage,
+  full,
+  imageSize,
+  textColorProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {
+  borderSubtle,
+  borderWidth,
+  surfaceSunken,
+  textMuted,
+} from '../../tokens/theme.zena';
+import {iconImage} from '../../icons/paths.zena';
+import {Icon, IconSize} from './icon.zena';
+
+/** Fallback content accepted when `Image` has no decoded image handle. */
+export type ImageFallback = (() => Mountable) | Mountable;
+
+function resolveFallback(source: ImageFallback) {
+  if (source is () => Mountable) {
+    return source();
+  }
+  return source;
+}
+
+let placeholderBoxStyle = Style {
+  width: full,
+  height: full,
+  align: Align.Center,
+  justify: Justify.Center,
+
+  useProp(backgroundProp, surfaceSunken)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(textColorProp, textMuted)
+};
+
+let innerImageStyle = Style { width: full, height: full };
+
+/**
+ * Displays a raster image from raw encoded bytes (`src`) or a pre-loaded
+ * `imageId`, supporting `ImageFit`, `aspectRatio`, `cornerRadius`/`cornerRadii`,
+ * accessible `alt` labels, automatic handle cleanup, and fallback content.
+ */
+export class Image extends View {
+  @signal var #src: FixedArray<u8> | null;
+  @signal var #imageId: u32;
+  @signal var #fit: ImageFit;
+  @signal var #alt: String;
+  @signal var #aspectRatio: f32;
+  @signal var #cornerRadius: f32;
+  @signal var #cornerRadii: Option<Corners>;
+  @signal var #opacity: f32;
+  @signal var #fallback: ImageFallback | null;
+  @signal var #style: Style | null;
+
+  var #decodedForSrc: FixedArray<u8> | null = null;
+  var #ownedImageId: u32 = 0 as u32;
+
+  new(src: FixedArray<u8> | null = null, imageId: u32 = 0 as u32, fit: ImageFit = ImageFit.Contain, alt: String = '', aspectRatio: f32 = 0.0, cornerRadius: f32 = 0.0, cornerRadii: Option<Corners> = none, opacity: f32 = 1.0, fallback: ImageFallback | null = null, style: Style | null = null) : #src = src, #imageId = imageId, #fit = fit, #alt = alt, #aspectRatio = aspectRatio, #cornerRadius = cornerRadius, #cornerRadii = cornerRadii, #opacity = opacity, #fallback = fallback, #style = style, super() {}
+
+  /** Optional encoded image bytes (PNG/JPEG/WebP/RGBA); decoded and owned by `Image`. */
+  src: FixedArray<u8> | null {
+    get {
+      return this.#src;
+    }
+    set(v) {
+      this.#src = v;
+    }
+  }
+
+  /** Optional caller-owned host image handle (`0` = none), used when `src` is `null`. */
+  imageId: u32 {
+    get {
+      return this.#imageId;
+    }
+    set(v) {
+      this.#imageId = v;
+    }
+  }
+
+  /** Object-fit scaling mode (`Contain`, `Cover`, `Fill`, `None`). */
+  fit: ImageFit {
+    get {
+      return this.#fit;
+    }
+    set(v) {
+      this.#fit = v;
+    }
+  }
+
+  /** Accessible description; non-empty `alt` exposes `Role.Image` and `ariaLabel`. */
+  alt: String {
+    get {
+      return this.#alt;
+    }
+    set(v) {
+      this.#alt = v;
+    }
+  }
+
+  /** Optional target aspect ratio (`width / height`) when > 0.0. */
+  aspectRatio: f32 {
+    get {
+      return this.#aspectRatio;
+    }
+    set(v) {
+      this.#aspectRatio = v;
+    }
+  }
+
+  /** Uniform corner radius applied to both container clip and rendered image. */
+  cornerRadius: f32 {
+    get {
+      return this.#cornerRadius;
+    }
+    set(v) {
+      this.#cornerRadius = v;
+    }
+  }
+
+  /** Per-corner radii overriding `cornerRadius` on the image node when `Some`. */
+  cornerRadii: Option<Corners> {
+    get {
+      return this.#cornerRadii;
+    }
+    set(v) {
+      this.#cornerRadii = v;
+    }
+  }
+
+  /** Image opacity in `0.0..1.0`. */
+  opacity: f32 {
+    get {
+      return this.#opacity;
+    }
+    set(v) {
+      this.#opacity = v;
+    }
+  }
+
+  /** Custom fallback content shown when no valid image handle is available. */
+  fallback: ImageFallback | null {
+    get {
+      return this.#fallback;
+    }
+    set(v) {
+      this.#fallback = v;
+    }
+  }
+
+  /** Optional container layout `Style` (`width`, `height`, margins, etc.). */
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  /** Query intrinsic pixel dimensions of the active image, if loaded. */
+  naturalSize(): Option<Size> {
+    let id = this.#resolveImageId();
+    if (id == 0 as u32) {
+      return none;
+    }
+    return imageSize(id);
+  }
+
+  /** Whether a valid image handle is currently active. */
+  isLoaded(): boolean {
+    return this.#resolveImageId() != 0 as u32;
+  }
+
+  dispose(): void {
+    if (this.#ownedImageId != 0 as u32) {
+      dropImage(this.#ownedImageId);
+      this.#ownedImageId = 0 as u32;
+    }
+    this.#decodedForSrc = null;
+    super.dispose();
+  }
+
+  #resolveImageId(): u32 {
+    let bytes = this.#src;
+    let extId = this.#imageId;
+    if (bytes != null) {
+      let cached = this.#decodedForSrc;
+      if (cached == null || !(bytes === cached)) {
+        if (this.#ownedImageId != 0 as u32) {
+          dropImage(this.#ownedImageId);
+          this.#ownedImageId = 0 as u32;
+        }
+        if (let (true, newId) = createImage(bytes)) {
+          this.#ownedImageId = newId;
+        } else {
+          this.#ownedImageId = 0 as u32;
+        }
+        this.#decodedForSrc = bytes;
+      }
+      return this.#ownedImageId;
+    }
+    if (this.#ownedImageId != 0 as u32) {
+      dropImage(this.#ownedImageId);
+      this.#ownedImageId = 0 as u32;
+      this.#decodedForSrc = null;
+    }
+    return extId;
+  }
+
+  #hasAlt(): boolean {
+    return !this.#alt.isEmpty;
+  }
+
+  #containerStyle(): Style {
+    let r = this.#cornerRadius;
+    let ar = this.#aspectRatio;
+    var base = if (ar > 0.0) {
+      Style {
+        aspectRatio: ar,
+        cornerRadius: r,
+        overflow: Overflow.Clip,
+        align: Align.Stretch,
+        justify: Justify.Center
+      };
+    } else {
+      Style {
+        cornerRadius: r,
+        overflow: Overflow.Clip,
+        align: Align.Stretch,
+        justify: Justify.Center
+      };
+    };
+    let extra = this.#style;
+    if (extra != null) {
+      base = Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  #renderMedia(): Mountable {
+    let id = this.#resolveImageId();
+    if (id != 0 as u32) {
+      return @ui HostImage {
+        style: innerImageStyle,
+        image: $(this.#resolveImageId()),
+        fit: $(this.#fit),
+        opacity: $(this.#opacity),
+        cornerRadius: $(this.#cornerRadius),
+        cornerRadii: $(this.#cornerRadii),
+        role: Role.None
+      };
+    }
+    let fb = this.#fallback;
+    if (fb != null) {
+      return resolveFallback(fb);
+    }
+    return @ui Box {
+      style: placeholderBoxStyle,
+
+      Icon(iconImage, IconSize.Lg) {}
+    };
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#containerStyle()),
+      role: $(if (this.#hasAlt()) Role.Image else Role.None),
+      ariaLabel: $(this.#alt),
+
+      $(this.#renderMedia())
+    };
+  }
+}

@@ -1,0 +1,427 @@
+/**
+ * Horizontal slide container (`Carousel`) with previous/next navigation buttons,
+ * clickable indicator dots, `ArrowLeft`/`ArrowRight` keyboard controls, and
+ * `cacheBy` slide state preservation.
+ */
+
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  Cursor,
+  Justify,
+  KeyAnswer,
+  Overflow,
+  Role,
+  Style,
+  TemplateInstance,
+  View,
+  When,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cacheBy,
+  cornerRadiusProp,
+  disabled,
+  full,
+  hovered,
+  prefersHighContrast,
+  pressed,
+  px,
+  repeat,
+  selected,
+  textColorProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {
+  accentFillSolid,
+  borderDefault,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  focusRingStyle,
+  itemBgActive,
+  itemBgHover,
+  radiusFull,
+  radiusLg,
+  surfaceRaised,
+  surfaceSunken,
+  textDisabled,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {iconChevronLeft, iconChevronRight} from '../../icons/paths.zena';
+import {Icon, IconSize} from '../media/icon.zena';
+import {
+  LayoutContent,
+  mergeLayoutStyle,
+  resolveLayoutContent,
+} from './common.zena';
+
+/** Slide entry displayed inside a `Carousel`. */
+export class CarouselSlide(id: String, label: String, content: LayoutContent)
+
+let carouselOuterStyle = Style {
+  ...focusRingStyle,
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 8.0,
+  padding: { all: 10.0 },
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusLg)
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let stageRowStyle = Style {
+  width: full,
+  grow: 1.0,
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 8.0
+};
+
+let viewportBaseStyle = Style {
+  grow: 1.0,
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  justify: Justify.Center,
+  overflow: Overflow.Hidden,
+
+  useProp(backgroundProp, surfaceSunken)
+  useProp(cornerRadiusProp, radiusLg)
+};
+
+let navBtnStyle = Style {
+  ...focusRingStyle,
+  width: px(32.0),
+  height: px(32.0),
+  justify: Justify.Center,
+  align: Align.Center,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderDefault)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusFull)
+  useProp(textColorProp, textPrimary)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+  }
+  When(pressed) {
+    useProp(backgroundProp, itemBgActive)
+  }
+  When(disabled) {
+    cursor: Cursor.Default,
+
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let dotsRowStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  justify: Justify.Center,
+  align: Align.Center,
+  gap: 6.0,
+  shrink: 0.0
+};
+
+let dotStyle = Style {
+  ...focusRingStyle,
+  width: px(8.0),
+  height: px(8.0),
+  cursor: Cursor.Pointer,
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderDefault)
+  useProp(cornerRadiusProp, radiusFull)
+  When(hovered) {
+    useProp(backgroundProp, textPrimary)
+  }
+  When(selected) {
+    width: px(18.0),
+
+    useProp(backgroundProp, accentFillSolid)
+  }
+};
+
+final class DotEntry {
+  index: i32;
+  slide: CarouselSlide;
+
+  new(this.index, this.slide) {}
+}
+
+/**
+ * Horizontal slide carousel with prev/next buttons, clickable indicator dots,
+ * keyboard arrow controls, and `cacheBy`-preserved slide state.
+ */
+export class Carousel extends View {
+  @signal var #slides: Array<CarouselSlide>;
+  @signal var #activeIndex: i32;
+  @signal var #loop: boolean;
+  @signal var #ariaLabel: String;
+  @signal var #style: Style | null;
+  @signal var #viewportStyle: Style | null;
+
+  var #onIndexChange: ((index: i32) => void) | null;
+
+  new(slides: Array<CarouselSlide> = [], activeIndex: i32 = 0, loop: boolean = true, onIndexChange: ((index: i32) => void) | null = null, ariaLabel: String = 'Carousel', style: Style | null = null, viewportStyle: Style | null = null) : #slides = slides, #activeIndex = if (slides.length
+    > 0
+    && activeIndex >= 0
+    && activeIndex
+      < slides.length) activeIndex else 0, #loop = loop, #onIndexChange = onIndexChange, #ariaLabel = ariaLabel, #style = style, #viewportStyle = viewportStyle, super() {}
+
+  loop: boolean {
+    get {
+      return this.#loop;
+    }
+    set(v) {
+      this.#loop = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  viewportStyle: Style | null {
+    get {
+      return this.#viewportStyle;
+    }
+    set(v) {
+      this.#viewportStyle = v;
+    }
+  }
+
+  slides: Array<CarouselSlide> {
+    get {
+      return this.#slides;
+    }
+    set(v) {
+      this.#slides = v;
+      if (this.#activeIndex >= v.length) {
+        this.#activeIndex = if (v.length > 0) v.length - 1 else 0;
+      }
+    }
+  }
+
+  activeIndex: i32 {
+    get {
+      return this.#activeIndex;
+    }
+    set(v) {
+      if (v >= 0 && v < this.#slides.length) {
+        this.#activeIndex = v;
+      }
+    }
+  }
+
+  onIndexChange: ((index: i32) => void) | null {
+    get {
+      return this.#onIndexChange;
+    }
+    set(v) {
+      this.#onIndexChange = v;
+    }
+  }
+
+  /** Advance or step back to slide `index`. */
+  goTo(index: i32): void {
+    let n = this.#slides.length;
+    if (n == 0) {
+      return;
+    }
+    var target = index;
+    if (this.#loop) {
+      target = (index % n + n) % n;
+    } else if (target < 0 || target >= n) {
+      return;
+    }
+    if (target == this.#activeIndex) {
+      return;
+    }
+    this.#activeIndex = target;
+    let cb = this.#onIndexChange;
+    if (cb != null) {
+      cb(target);
+    }
+  }
+
+  prev(): void {
+    this.goTo(this.#activeIndex - 1);
+  }
+
+  next(): void {
+    this.goTo(this.#activeIndex + 1);
+  }
+
+  #canPrev(): boolean {
+    if (this.#slides.length <= 1) {
+      return false;
+    }
+    return this.#loop || this.#activeIndex > 0;
+  }
+
+  #canNext(): boolean {
+    if (this.#slides.length <= 1) {
+      return false;
+    }
+    return this.#loop || this.#activeIndex < this.#slides.length - 1;
+  }
+
+  #activeSlide(): CarouselSlide | null {
+    let idx = this.#activeIndex;
+    if (idx >= 0 && idx < this.#slides.length) {
+      return this.#slides[idx];
+    }
+    return null;
+  }
+
+  #activeSlideId(): String {
+    return this.#activeSlide()?.id ?? '';
+  }
+
+  build(): TemplateInstance {
+    let dotEntries = new GrowableArray<DotEntry>(this.#slides.length);
+    for (let i in 0..this.#slides.length) {
+      dotEntries.push(new DotEntry(i, this.#slides[i]));
+    }
+
+    return @ui Box {
+      style: $(mergeLayoutStyle(carouselOuterStyle, this.#style)),
+      focusable: true,
+      role: Role.Region,
+      ariaLabel: $(this.#ariaLabel),
+      onKey: (event) => {
+        if (!event.down) {
+          return KeyAnswer.Pass;
+        }
+        if (event.key == 'ArrowLeft') {
+          this.prev();
+          return KeyAnswer.Used;
+        }
+        if (event.key == 'ArrowRight') {
+          this.next();
+          return KeyAnswer.Used;
+        }
+        if (event.key == 'Home') {
+          this.goTo(0);
+          return KeyAnswer.Used;
+        }
+        if (event.key == 'End' && this.#slides.length > 0) {
+          this.goTo(this.#slides.length - 1);
+          return KeyAnswer.Used;
+        }
+        return KeyAnswer.Pass;
+      },
+
+      Box {
+        style: stageRowStyle,
+
+        Box {
+          style: navBtnStyle,
+          focusable: true,
+          role: Role.Button,
+          ariaLabel: 'Previous slide',
+          tags: $(if (this.#canPrev()) [] else [disabled]),
+          onDown: () => {
+            if (this.#canPrev()) {
+              this.prev();
+            }
+          },
+          onKey: (event) => {
+            if (this.#canPrev()
+              && event.down
+              && (event.key == 'Enter' || event.key == ' ')) {
+              this.prev();
+              return KeyAnswer.Used;
+            }
+            return KeyAnswer.Pass;
+          },
+
+          Icon(iconChevronLeft, IconSize.Sm) {}
+        }
+        Box {
+          style: $(mergeLayoutStyle(viewportBaseStyle, this.#viewportStyle)),
+
+          $(cacheBy(
+            this.#activeSlideId(),
+            () => {
+              let s = this.#activeSlide();
+              if (s == null) {
+                return null;
+              }
+              return resolveLayoutContent(s.content);
+            }
+          ))
+        }
+        Box {
+          style: navBtnStyle,
+          focusable: true,
+          role: Role.Button,
+          ariaLabel: 'Next slide',
+          tags: $(if (this.#canNext()) [] else [disabled]),
+          onDown: () => {
+            if (this.#canNext()) {
+              this.next();
+            }
+          },
+          onKey: (event) => {
+            if (this.#canNext()
+              && event.down
+              && (event.key == 'Enter' || event.key == ' ')) {
+              this.next();
+              return KeyAnswer.Used;
+            }
+            return KeyAnswer.Pass;
+          },
+
+          Icon(iconChevronRight, IconSize.Sm) {}
+        }
+      }
+      Box {
+        style: dotsRowStyle,
+        role: Role.TabList,
+        ariaLabel: 'Slide indicators',
+
+        $(repeat(
+          dotEntries,
+          (d) => `${d.index}:${d.slide.id}`,
+          (d) => @ui Box {
+            style: dotStyle,
+            focusable: true,
+            role: Role.Tab,
+            ariaLabel: d.slide.label,
+            tags: $(if (this.#activeIndex == d.index) [selected] else []),
+            onDown: () => {
+              this.goTo(d.index);
+            },
+            onKey: (event) => {
+              if (event.down && (event.key == 'Enter' || event.key == ' ')) {
+                this.goTo(d.index);
+                return KeyAnswer.Used;
+              }
+              return KeyAnswer.Pass;
+            }
+          }
+        ))
+      }
+    };
+  }
+}

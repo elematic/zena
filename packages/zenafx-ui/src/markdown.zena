@@ -1,0 +1,942 @@
+/**
+ * Host-independent Markdown AST, parser, and document outline/link/tag
+ * extractors for prose views and Obsidian-style notes workspaces.
+ */
+
+import {OrderedHashSet} from 'zena:collections';
+import {StringBuilder, parseI32} from 'zena:core';
+
+let B_TAB = 0x09 as u8;
+let B_LF = 0x0A as u8;
+let B_CR = 0x0D as u8;
+let B_SPACE = 0x20 as u8;
+let B_HASH = 0x23 as u8;
+let B_LPAREN = 0x28 as u8;
+let B_RPAREN = 0x29 as u8;
+let B_STAR = 0x2A as u8;
+let B_PLUS = 0x2B as u8;
+let B_MINUS = 0x2D as u8;
+let B_DOT = 0x2E as u8;
+let B_SLASH = 0x2F as u8;
+let B_0 = 0x30 as u8;
+let B_9 = 0x39 as u8;
+let B_GT = 0x3E as u8;
+let B_A = 0x41 as u8;
+let B_Z = 0x5A as u8;
+let B_LBRACKET = 0x5B as u8;
+let B_BACKSLASH = 0x5C as u8;
+let B_RBRACKET = 0x5D as u8;
+let B_UNDER = 0x5F as u8;
+let B_BACKTICK = 0x60 as u8;
+let B_a = 0x61 as u8;
+let B_z = 0x7A as u8;
+let B_PIPE = 0x7C as u8;
+let B_TILDE = 0x7E as u8;
+
+/** Inline Markdown AST node. */
+export sealed class MarkdownInline {
+  case Text(value: String)
+  case Strong(inlines: GrowableArray<MarkdownInline>)
+  case Emphasis(inlines: GrowableArray<MarkdownInline>)
+  case Strike(inlines: GrowableArray<MarkdownInline>)
+  case InlineCode(code: String)
+  case Link(label: String, url: String)
+  case WikiLink(target: String, alias: String | null)
+  case Tag(name: String)
+}
+
+/** Block-level Markdown AST node. */
+export sealed class MarkdownBlock {
+  case Heading(level: i32, inlines: GrowableArray<MarkdownInline>)
+  case Paragraph(inlines: GrowableArray<MarkdownInline>)
+  case Blockquote(blocks: GrowableArray<MarkdownBlock>)
+  case CodeBlock(language: String, code: String)
+  case BulletList(items: GrowableArray<MarkdownBlock>)
+  case OrderedList(start: i32, items: GrowableArray<MarkdownBlock>)
+  case ListItem(blocks: GrowableArray<MarkdownBlock>)
+  case TaskListItem(checked: boolean, blocks: GrowableArray<MarkdownBlock>)
+  case Divider
+}
+
+/** Parsed Markdown document containing top-level blocks. */
+export final class MarkdownDocument {
+  blocks: GrowableArray<MarkdownBlock>;
+
+  new(this.blocks) {}
+}
+
+/** An extracted heading entry for table-of-contents / outline views. */
+export class HeadingOutline(level: i32, text: String)
+
+/** An extracted wiki-link target and optional display alias for backlink graphs. */
+export class WikiLinkRef(target: String, alias: String | null)
+
+function sliceUtf8(text: String, start: i32, end: i32) {
+  let sIdx = text.utf8.indexAt(start) ?? text.startIndex;
+  let eIdx = text.utf8.indexAt(end) ?? text.endIndex;
+  return text.slice(sIdx, eIdx);
+}
+
+function isDigitByte(b: u8) {
+  return b >= B_0 && b <= B_9;
+}
+
+function isTagStart(b: u8) {
+  return b >= B_A && b <= B_Z || b >= B_a && b <= B_z || b == B_UNDER;
+}
+
+function isTagPart(b: u8) {
+  return isTagStart(b) || isDigitByte(b) || b == B_MINUS || b == B_SLASH;
+}
+
+function isIdentByte(b: u8) {
+  return isTagStart(b) || isDigitByte(b);
+}
+
+function splitLines(source: String) {
+  let lines = new GrowableArray<String>();
+  let bytes = source.utf8;
+  let len = bytes.length;
+  var pos = 0;
+  while (pos < len) {
+    let start = pos;
+    while (pos < len && bytes[pos] != B_LF && bytes[pos] != B_CR) {
+      pos += 1;
+    }
+    lines.push(sliceUtf8(source, start, pos));
+    if (pos < len && bytes[pos] == B_CR) {
+      pos += 1;
+    }
+    if (pos < len && bytes[pos] == B_LF) {
+      pos += 1;
+    }
+  }
+  return lines;
+}
+
+function leadingSpaces(line: String) {
+  let bytes = line.utf8;
+  var i = 0;
+  while (i < bytes.length && bytes[i] == B_SPACE) {
+    i += 1;
+  }
+  return i;
+}
+
+function isBlankLine(line: String) {
+  return line.trim().isEmpty;
+}
+
+/** Checks whether `line` is a thematic break (`---`, `***`, `___`). */
+function isDividerLine(line: String) {
+  let trimmed = line.trim();
+  let bytes = trimmed.utf8;
+  if (bytes.length < 3) {
+    return false;
+  }
+  let first = bytes[0];
+  if (first != B_MINUS && first != B_STAR && first != B_UNDER) {
+    return false;
+  }
+  var count = 0;
+  for (let i in 0..bytes.length) {
+    let b = bytes[i];
+    if (b == first) {
+      count += 1;
+    } else if (b != B_SPACE && b != B_TAB) {
+      return false;
+    }
+  }
+  return count >= 3;
+}
+
+/** Checks whether `line` opens a fenced code block, returning `(char, count, language)`. */
+function parseFenceOpen(line: String): inline (true, u8, i32, String) | inline (false, _, _, _) {
+  let bytes = line.utf8;
+  let len = bytes.length;
+  var i = 0;
+  while (i < len && bytes[i] == B_SPACE && i < 3) {
+    i += 1;
+  }
+  if (i >= len) {
+    return (false, _, _, _);
+  }
+  let ch = bytes[i];
+  if (ch != B_BACKTICK && ch != B_TILDE) {
+    return (false, _, _, _);
+  }
+  var count = 0;
+  while (i < len && bytes[i] == ch) {
+    i += 1;
+    count += 1;
+  }
+  if (count < 3) {
+    return (false, _, _, _);
+  }
+  let info = sliceUtf8(line, i, len).trim();
+  // Take first token as language identifier.
+  let infoBytes = info.utf8;
+  var langEnd = 0;
+  while (langEnd < infoBytes.length
+    && infoBytes[langEnd] != B_SPACE
+    && infoBytes[langEnd] != B_TAB) {
+    langEnd += 1;
+  }
+  return (true, ch, count, sliceUtf8(info, 0, langEnd));
+}
+
+function isFenceClose(line: String, ch: u8, minCount: i32) {
+  let bytes = line.utf8;
+  let len = bytes.length;
+  var i = 0;
+  while (i < len && bytes[i] == B_SPACE && i < 3) {
+    i += 1;
+  }
+  var count = 0;
+  while (i < len && bytes[i] == ch) {
+    i += 1;
+    count += 1;
+  }
+  if (count < minCount) {
+    return false;
+  }
+  while (i < len) {
+    if (bytes[i] != B_SPACE && bytes[i] != B_TAB) {
+      return false;
+    }
+    i += 1;
+  }
+  return true;
+}
+
+/** Parses an ATX heading line into `(level, content)`. */
+function parseHeadingLine(line: String): inline (true, i32, String) | inline (false, _, _) {
+  let bytes = line.utf8;
+  let len = bytes.length;
+  var i = 0;
+  while (i < len && bytes[i] == B_SPACE && i < 3) {
+    i += 1;
+  }
+  var level = 0;
+  while (i < len && bytes[i] == B_HASH && level < 7) {
+    i += 1;
+    level += 1;
+  }
+  if (level == 0 || level > 6) {
+    return (false, _, _);
+  }
+  if (i < len && bytes[i] != B_SPACE && bytes[i] != B_TAB) {
+    return (false, _, _);
+  }
+  var content = sliceUtf8(line, i, len).trim();
+  // Strip optional closing `#` sequence preceded by space.
+  let cBytes = content.utf8;
+  var end = cBytes.length;
+  while (end > 0 && cBytes[end - 1] == B_HASH) {
+    end -= 1;
+  }
+  if (end < cBytes.length
+    && (end == 0 || cBytes[end - 1] == B_SPACE || cBytes[end - 1] == B_TAB)) {
+    content = sliceUtf8(content, 0, end).trim();
+  }
+  return (true, level, content);
+}
+
+function isBlockquoteLine(line: String) {
+  let bytes = line.utf8;
+  var i = 0;
+  while (i < bytes.length && bytes[i] == B_SPACE && i < 3) {
+    i += 1;
+  }
+  return i < bytes.length && bytes[i] == B_GT;
+}
+
+function stripBlockquotePrefix(line: String) {
+  let bytes = line.utf8;
+  let len = bytes.length;
+  var i = 0;
+  while (i < len && bytes[i] == B_SPACE && i < 3) {
+    i += 1;
+  }
+  if (i < len && bytes[i] == B_GT) {
+    i += 1;
+    if (i < len && bytes[i] == B_SPACE) {
+      i += 1;
+    }
+  }
+  return sliceUtf8(line, i, len);
+}
+
+/** Parses a bullet list marker (`- `, `* `, `+ `), returning `(indent, contentIndent, text)`. */
+function parseBulletStart(line: String): inline (true, i32, i32, String) | inline (false, _, _, _) {
+  let bytes = line.utf8;
+  let len = bytes.length;
+  let indent = leadingSpaces(line);
+  if (indent >= len) {
+    return (false, _, _, _);
+  }
+  let ch = bytes[indent];
+  if (ch != B_MINUS && ch != B_STAR && ch != B_PLUS) {
+    return (false, _, _, _);
+  }
+  if (indent + 1 >= len
+    || bytes[indent + 1] != B_SPACE && bytes[indent + 1] != B_TAB) {
+    return (false, _, _, _);
+  }
+  let contentStart = indent + 2;
+  return (true, indent, contentStart, sliceUtf8(line, contentStart, len));
+}
+
+/** Parses an ordered list marker (`1. `, `2) `), returning `(indent, startNum, contentIndent, text)`. */
+function parseOrderedStart(line: String): inline (true, i32, i32, i32, String) | inline (false, _, _, _, _) {
+  let bytes = line.utf8;
+  let len = bytes.length;
+  let indent = leadingSpaces(line);
+  var i = indent;
+  while (i < len && isDigitByte(bytes[i]) && i - indent < 9) {
+    i += 1;
+  }
+  if (i == indent || i >= len) {
+    return (false, _, _, _, _);
+  }
+  let delim = bytes[i];
+  if (delim != B_DOT && delim != B_RPAREN) {
+    return (false, _, _, _, _);
+  }
+  if (i + 1 >= len || bytes[i + 1] != B_SPACE && bytes[i + 1] != B_TAB) {
+    return (false, _, _, _, _);
+  }
+  let numStr = sliceUtf8(line, indent, i);
+  let num = parseI32(numStr) ?? 1;
+  let contentStart = i + 2;
+  return (true, indent, num, contentStart, sliceUtf8(line, contentStart, len));
+}
+
+/** Parses a GFM task prefix (`[ ] `, `[x] `, `[X] `). */
+function parseTaskPrefix(text: String): inline (true, boolean, String) | inline (false, _, _) {
+  let bytes = text.utf8;
+  let len = bytes.length;
+  if (len < 3 || bytes[0] != B_LBRACKET || bytes[2] != B_RBRACKET) {
+    return (false, _, _);
+  }
+  let mark = bytes[1];
+  var checked = false;
+  if (mark == 0x78 as u8 || mark == 0x58 as u8) {
+    checked = true;
+  } else if (mark != B_SPACE) {
+    return (false, _, _);
+  }
+  if (len == 3) {
+    return (true, checked, '');
+  }
+  if (bytes[3] != B_SPACE && bytes[3] != B_TAB) {
+    return (false, _, _);
+  }
+  return (true, checked, sliceUtf8(text, 4, len));
+}
+
+function startsBlock(line: String) {
+  if (isBlankLine(line) || isDividerLine(line) || isBlockquoteLine(line)) {
+    return true;
+  }
+  if (let (true, _, _, _) = parseFenceOpen(line)) {
+    return true;
+  }
+  if (let (true, _, _) = parseHeadingLine(line)) {
+    return true;
+  }
+  if (let (true, _, _, _) = parseBulletStart(line)) {
+    return true;
+  }
+  if (let (true, _, _, _, _) = parseOrderedStart(line)) {
+    return true;
+  }
+  return false;
+}
+
+function dedentBy(line: String, spaces: i32) {
+  let bytes = line.utf8;
+  var strip = 0;
+  while (strip < spaces && strip < bytes.length && bytes[strip] == B_SPACE) {
+    strip += 1;
+  }
+  return sliceUtf8(line, strip, bytes.length);
+}
+
+/** Parses a list of lines into block nodes. */
+function parseBlocks(lines: GrowableArray<String>): GrowableArray<MarkdownBlock> {
+  let blocks = new GrowableArray<MarkdownBlock>();
+  let total = lines.length;
+  var i = 0;
+
+  while (i < total) {
+    let line = lines[i];
+    if (isBlankLine(line)) {
+      i += 1;
+      continue;
+    }
+
+    // Fenced code block
+    if (let (true, ch, count, lang) = parseFenceOpen(line)) {
+      i += 1;
+      let codeOut = new StringBuilder();
+      var first = true;
+      while (i < total) {
+        if (isFenceClose(lines[i], ch, count)) {
+          i += 1;
+          break;
+        }
+        if (!first) {
+          codeOut.append('\n');
+        }
+        codeOut.append(lines[i]);
+        first = false;
+        i += 1;
+      }
+      blocks.push(new CodeBlock(lang, codeOut.toString()));
+      continue;
+    }
+
+    // Divider (checked before bullet list because `---` and `***` start with `-`/`*`)
+    if (isDividerLine(line)) {
+      blocks.push(new Divider());
+      i += 1;
+      continue;
+    }
+
+    // ATX Heading
+    if (let (true, level, content) = parseHeadingLine(line)) {
+      blocks.push(new Heading(level, parseInlines(content)));
+      i += 1;
+      continue;
+    }
+
+    // Blockquote
+    if (isBlockquoteLine(line)) {
+      let inner = new GrowableArray<String>();
+      while (i < total && isBlockquoteLine(lines[i])) {
+        inner.push(stripBlockquotePrefix(lines[i]));
+        i += 1;
+      }
+      blocks.push(new Blockquote(parseBlocks(inner)));
+      continue;
+    }
+
+    // Bullet list (with optional GFM TaskListItem entries and nested lists)
+    if (let (true, listIndent, _, _) = parseBulletStart(line)) {
+      let items = new GrowableArray<MarkdownBlock>();
+      while (i < total) {
+        if (isDividerLine(lines[i])) {
+          break;
+        }
+        if (let (true, itemIndent, contentIndent, firstText) = parseBulletStart(
+          lines[i]
+        )) {
+          if (itemIndent != listIndent) {
+            break;
+          }
+          let itemLines = new GrowableArray<String>();
+          var isTask = false;
+          var checked = false;
+          if (let (true, c, rest) = parseTaskPrefix(firstText)) {
+            isTask = true;
+            checked = c;
+            itemLines.push(rest);
+          } else {
+            itemLines.push(firstText);
+          }
+          i += 1;
+          while (i < total) {
+            if (isBlankLine(lines[i])) {
+              if (i + 1 < total
+                && leadingSpaces(lines[i + 1]) >= contentIndent) {
+                itemLines.push('');
+                i += 1;
+                continue;
+              }
+              break;
+            }
+            let ind = leadingSpaces(lines[i]);
+            if (ind >= contentIndent) {
+              itemLines.push(dedentBy(lines[i], contentIndent));
+              i += 1;
+              continue;
+            }
+            break;
+          }
+          let itemBlocks = parseBlocks(itemLines);
+          if (isTask) {
+            items.push(new TaskListItem(checked, itemBlocks));
+          } else {
+            items.push(new ListItem(itemBlocks));
+          }
+        } else {
+          break;
+        }
+      }
+      blocks.push(new BulletList(items));
+      continue;
+    }
+
+    // Ordered list
+    if (let (true, listIndent, startNum, _, _) = parseOrderedStart(line)) {
+      let items = new GrowableArray<MarkdownBlock>();
+      while (i < total) {
+        if (let (true, itemIndent, _, contentIndent, firstText) = parseOrderedStart(
+          lines[i]
+        )) {
+          if (itemIndent != listIndent) {
+            break;
+          }
+          let itemLines = new GrowableArray<String>();
+          itemLines.push(firstText);
+          i += 1;
+          while (i < total) {
+            if (isBlankLine(lines[i])) {
+              if (i + 1 < total
+                && leadingSpaces(lines[i + 1]) >= contentIndent) {
+                itemLines.push('');
+                i += 1;
+                continue;
+              }
+              break;
+            }
+            let ind = leadingSpaces(lines[i]);
+            if (ind >= contentIndent) {
+              itemLines.push(dedentBy(lines[i], contentIndent));
+              i += 1;
+              continue;
+            }
+            break;
+          }
+          items.push(new ListItem(parseBlocks(itemLines)));
+        } else {
+          break;
+        }
+      }
+      blocks.push(new OrderedList(startNum, items));
+      continue;
+    }
+
+    // Paragraph: collect contiguous non-block-starter lines
+    let para = new StringBuilder();
+    para.append(line.trim());
+    i += 1;
+    while (i < total && !startsBlock(lines[i])) {
+      para.append(' ');
+      para.append(lines[i].trim());
+      i += 1;
+    }
+    blocks.push(new Paragraph(parseInlines(para.toString())));
+  }
+
+  return blocks;
+}
+
+/** Appends a plain text fragment, merging into the trailing `Text` node when present. */
+function appendText(out: GrowableArray<MarkdownInline>, buf: StringBuilder) {
+  let s = buf.toString();
+  if (s.isEmpty) {
+    return;
+  }
+  buf.clear();
+  if (out.length > 0) {
+    if (let Text {value} = out[out.length - 1]) {
+      out[out.length - 1] = new Text(`${value}${s}`);
+      return;
+    }
+  }
+  out.push(new Text(s));
+}
+
+/** Parses inline Markdown formatting, links, Obsidian wiki-links, and `#tags`. */
+export function parseInlines(text: String): GrowableArray<MarkdownInline> {
+  let out = new GrowableArray<MarkdownInline>();
+  let bytes = text.utf8;
+  let len = bytes.length;
+  let plain = new StringBuilder();
+  var i = 0;
+
+  while (i < len) {
+    let b = bytes[i];
+
+    // Backslash escape
+    if (b == B_BACKSLASH && i + 1 < len) {
+      let nextIdx = text.utf8.indexAt(i + 1) ?? text.endIndex;
+      let after = text.scalarIndexAfter(nextIdx);
+      plain.append(text.slice(nextIdx, after));
+      i = after as i32;
+      continue;
+    }
+
+    // Inline code `` `...` ``
+    if (b == B_BACKTICK) {
+      let openStart = i;
+      var ticks = 0;
+      while (i < len && bytes[i] == B_BACKTICK) {
+        i += 1;
+        ticks += 1;
+      }
+      var closeStart = -1;
+      var scan = i;
+      while (scan < len) {
+        if (bytes[scan] == B_BACKTICK) {
+          var run = 0;
+          while (scan + run < len && bytes[scan + run] == B_BACKTICK) {
+            run += 1;
+          }
+          if (run == ticks) {
+            closeStart = scan;
+            break;
+          }
+          scan += run;
+        } else {
+          scan += 1;
+        }
+      }
+      if (closeStart >= 0) {
+        appendText(out, plain);
+        var code = sliceUtf8(text, i, closeStart);
+        let cBytes = code.utf8;
+        if (cBytes.length >= 2
+          && cBytes[0] == B_SPACE
+          && cBytes[cBytes.length - 1] == B_SPACE
+          && !code.trim().isEmpty) {
+          code = sliceUtf8(code, 1, cBytes.length - 1);
+        }
+        out.push(new InlineCode(code));
+        i = closeStart + ticks;
+      } else {
+        plain.append(sliceUtf8(text, openStart, i));
+      }
+      continue;
+    }
+
+    // Obsidian WikiLink `[[Target]]` or `[[Target|Alias]]`
+    if (b == B_LBRACKET && i + 1 < len && bytes[i + 1] == B_LBRACKET) {
+      var scan = i + 2;
+      var closePos = -1;
+      while (scan + 1 < len) {
+        if (bytes[scan] == B_RBRACKET && bytes[scan + 1] == B_RBRACKET) {
+          closePos = scan;
+          break;
+        }
+        scan += 1;
+      }
+      if (closePos > i + 2) {
+        let inner = sliceUtf8(text, i + 2, closePos);
+        let iBytes = inner.utf8;
+        var pipePos = -1;
+        for (let p in 0..iBytes.length) {
+          if (iBytes[p] == B_PIPE) {
+            pipePos = p;
+            break;
+          }
+        }
+        let target = if (pipePos >= 0) {
+          sliceUtf8(inner, 0, pipePos).trim();
+        } else {
+          inner.trim();
+        };
+        let alias = if (pipePos >= 0) {
+          let rawAlias = sliceUtf8(inner, pipePos + 1, iBytes.length).trim();
+          if (rawAlias.isEmpty) null else rawAlias;
+        } else {
+          null;
+        };
+        if (!target.isEmpty) {
+          appendText(out, plain);
+          out.push(new WikiLink(target, alias));
+          i = closePos + 2;
+          continue;
+        }
+      }
+    }
+
+    // Standard Markdown Link `[label](url)`
+    if (b == B_LBRACKET) {
+      var scan = i + 1;
+      var closeBracket = -1;
+      while (scan < len) {
+        if (bytes[scan] == B_BACKSLASH && scan + 1 < len) {
+          scan += 2;
+          continue;
+        }
+        if (bytes[scan] == B_RBRACKET) {
+          closeBracket = scan;
+          break;
+        }
+        scan += 1;
+      }
+      if (closeBracket > i + 1
+        && closeBracket + 1 < len
+        && bytes[closeBracket + 1] == B_LPAREN) {
+        var urlScan = closeBracket + 2;
+        var closeParen = -1;
+        while (urlScan < len) {
+          if (bytes[urlScan] == B_BACKSLASH && urlScan + 1 < len) {
+            urlScan += 2;
+            continue;
+          }
+          if (bytes[urlScan] == B_RPAREN) {
+            closeParen = urlScan;
+            break;
+          }
+          urlScan += 1;
+        }
+        if (closeParen > closeBracket + 1) {
+          appendText(out, plain);
+          let label = sliceUtf8(text, i + 1, closeBracket);
+          let url = sliceUtf8(text, closeBracket + 2, closeParen).trim();
+          out.push(new Link(label, url));
+          i = closeParen + 1;
+          continue;
+        }
+      }
+    }
+
+    // Strikethrough `~~...~~`
+    if (b == B_TILDE && i + 1 < len && bytes[i + 1] == B_TILDE) {
+      var scan = i + 2;
+      var closePos = -1;
+      while (scan + 1 < len) {
+        if (bytes[scan] == B_BACKSLASH && scan + 1 < len) {
+          scan += 2;
+          continue;
+        }
+        if (bytes[scan] == B_TILDE && bytes[scan + 1] == B_TILDE) {
+          if (scan > i + 2) {
+            closePos = scan;
+          }
+          break;
+        }
+        scan += 1;
+      }
+      if (closePos > 0) {
+        appendText(out, plain);
+        out.push(new Strike(parseInlines(sliceUtf8(text, i + 2, closePos))));
+        i = closePos + 2;
+        continue;
+      }
+    }
+
+    // Strong `**...**` or `__...__`
+    if ((b == B_STAR || b == B_UNDER) && i + 1 < len && bytes[i + 1] == b) {
+      var scan = i + 2;
+      var closePos = -1;
+      while (scan + 1 < len) {
+        if (bytes[scan] == B_BACKSLASH && scan + 1 < len) {
+          scan += 2;
+          continue;
+        }
+        if (bytes[scan] == b && bytes[scan + 1] == b) {
+          if (scan > i + 2) {
+            closePos = scan;
+          }
+          break;
+        }
+        scan += 1;
+      }
+      if (closePos > 0) {
+        appendText(out, plain);
+        out.push(new Strong(parseInlines(sliceUtf8(text, i + 2, closePos))));
+        i = closePos + 2;
+        continue;
+      }
+    }
+
+    // Emphasis `*...*` or `_..._`
+    if (b == B_STAR || b == B_UNDER) {
+      let intraword = b == B_UNDER && i > 0 && isIdentByte(bytes[i - 1]);
+      if (!intraword) {
+        var scan = i + 1;
+        var closePos = -1;
+        while (scan < len) {
+          if (bytes[scan] == B_BACKSLASH && scan + 1 < len) {
+            scan += 2;
+            continue;
+          }
+          if (bytes[scan] == b) {
+            let closeIntraword = b == B_UNDER
+              && scan + 1 < len
+              && isIdentByte(bytes[scan + 1]);
+            if (!closeIntraword && scan > i + 1) {
+              closePos = scan;
+              break;
+            }
+          }
+          scan += 1;
+        }
+        if (closePos > 0) {
+          appendText(out, plain);
+          out.push(
+            new Emphasis(parseInlines(sliceUtf8(text, i + 1, closePos)))
+          );
+          i = closePos + 1;
+          continue;
+        }
+      }
+    }
+
+    // Obsidian `#tag` preceded by start of string or whitespace
+    if (b == B_HASH
+      && (i == 0 || bytes[i - 1] == B_SPACE || bytes[i - 1] == B_TAB)
+      && i + 1 < len
+      && isTagStart(bytes[i + 1])) {
+      var end = i + 2;
+      while (end < len && isTagPart(bytes[end])) {
+        end += 1;
+      }
+      appendText(out, plain);
+      out.push(new Tag(sliceUtf8(text, i + 1, end)));
+      i = end;
+      continue;
+    }
+
+    // Plain UTF-8 scalar
+    let curIdx = text.utf8.indexAt(i) ?? text.endIndex;
+    let nextIdx = text.scalarIndexAfter(curIdx);
+    plain.append(text.slice(curIdx, nextIdx));
+    i = nextIdx as i32;
+  }
+
+  appendText(out, plain);
+  return out;
+}
+
+/** Parses Markdown text into a `MarkdownDocument` AST. */
+export function parseMarkdown(source: String): MarkdownDocument {
+  return new MarkdownDocument(parseBlocks(splitLines(source)));
+}
+
+/** Flattens a sequence of inline nodes into plain display text. */
+export function inlinePlainText(inlines: GrowableArray<MarkdownInline>): String {
+  let out = new StringBuilder();
+  appendInlinePlainText(inlines, out);
+  return out.toString();
+}
+
+function appendInlinePlainText(inlines: GrowableArray<MarkdownInline>, out: StringBuilder): void {
+  for (let node in inlines) {
+    match (node) {
+      case Text {value}: out.append(value)
+      case Strong {inlines as inner}: appendInlinePlainText(inner, out)
+      case Emphasis {inlines as inner}: appendInlinePlainText(inner, out)
+      case Strike {inlines as inner}: appendInlinePlainText(inner, out)
+      case InlineCode {code}: out.append(code)
+      case Link {label}: out.append(label)
+      case WikiLink {target, alias}: out.append(alias ?? target)
+      case Tag {name}: out.append(`#${name}`)
+    };
+  }
+}
+
+/** Extracts all headings in document order for outline / TOC views. */
+export function extractHeadings(doc: MarkdownDocument): GrowableArray<HeadingOutline> {
+  let out = new GrowableArray<HeadingOutline>();
+  collectHeadings(doc.blocks, out);
+  return out;
+}
+
+function collectHeadings(blocks: GrowableArray<MarkdownBlock>, out: GrowableArray<HeadingOutline>): void {
+  for (let block in blocks) {
+    match (block) {
+      case Heading {level, inlines}: out.push(
+        new HeadingOutline(level, inlinePlainText(inlines))
+      )
+      case Blockquote {blocks as inner}: collectHeadings(inner, out)
+      case BulletList {items}: collectHeadings(items, out)
+      case OrderedList {items}: collectHeadings(items, out)
+      case ListItem {blocks as inner}: collectHeadings(inner, out)
+      case TaskListItem {blocks as inner}: collectHeadings(inner, out)
+      case Paragraph: {}
+      case CodeBlock: {}
+      case Divider: {}
+    };
+  }
+}
+
+/** Extracts all Obsidian `[[WikiLink]]` references in document order. */
+export function extractWikiLinks(doc: MarkdownDocument): GrowableArray<WikiLinkRef> {
+  let out = new GrowableArray<WikiLinkRef>();
+  collectWikiLinksFromBlocks(doc.blocks, out);
+  return out;
+}
+
+function collectWikiLinksFromBlocks(blocks: GrowableArray<MarkdownBlock>, out: GrowableArray<WikiLinkRef>): void {
+  for (let block in blocks) {
+    match (block) {
+      case Heading {inlines}: collectWikiLinksFromInlines(inlines, out)
+      case Paragraph {inlines}: collectWikiLinksFromInlines(inlines, out)
+      case Blockquote {blocks as inner}: collectWikiLinksFromBlocks(inner, out)
+      case BulletList {items}: collectWikiLinksFromBlocks(items, out)
+      case OrderedList {items}: collectWikiLinksFromBlocks(items, out)
+      case ListItem {blocks as inner}: collectWikiLinksFromBlocks(inner, out)
+      case TaskListItem {blocks as inner}: collectWikiLinksFromBlocks(
+        inner,
+        out
+      )
+      case CodeBlock: {}
+      case Divider: {}
+    };
+  }
+}
+
+function collectWikiLinksFromInlines(inlines: GrowableArray<MarkdownInline>, out: GrowableArray<WikiLinkRef>): void {
+  for (let node in inlines) {
+    match (node) {
+      case WikiLink {target, alias}: out.push(new WikiLinkRef(target, alias))
+      case Strong {inlines as inner}: collectWikiLinksFromInlines(inner, out)
+      case Emphasis {inlines as inner}: collectWikiLinksFromInlines(inner, out)
+      case Strike {inlines as inner}: collectWikiLinksFromInlines(inner, out)
+      case Text: {}
+      case InlineCode: {}
+      case Link: {}
+      case Tag: {}
+    };
+  }
+}
+
+/** Extracts unique `#tag` names in order of first appearance. */
+export function extractTags(doc: MarkdownDocument): GrowableArray<String> {
+  let seen = new OrderedHashSet<String>();
+  collectTagsFromBlocks(doc.blocks, seen);
+  let out = new GrowableArray<String>(seen.size);
+  for (let tag in seen) {
+    out.push(tag);
+  }
+  return out;
+}
+
+function collectTagsFromBlocks(blocks: GrowableArray<MarkdownBlock>, seen: OrderedHashSet<String>): void {
+  for (let block in blocks) {
+    match (block) {
+      case Heading {inlines}: collectTagsFromInlines(inlines, seen)
+      case Paragraph {inlines}: collectTagsFromInlines(inlines, seen)
+      case Blockquote {blocks as inner}: collectTagsFromBlocks(inner, seen)
+      case BulletList {items}: collectTagsFromBlocks(items, seen)
+      case OrderedList {items}: collectTagsFromBlocks(items, seen)
+      case ListItem {blocks as inner}: collectTagsFromBlocks(inner, seen)
+      case TaskListItem {blocks as inner}: collectTagsFromBlocks(inner, seen)
+      case CodeBlock: {}
+      case Divider: {}
+    };
+  }
+}
+
+function collectTagsFromInlines(inlines: GrowableArray<MarkdownInline>, seen: OrderedHashSet<String>): void {
+  for (let node in inlines) {
+    match (node) {
+      case Tag {name}: {
+        seen.add(name);
+      }
+      case Strong {inlines as inner}: collectTagsFromInlines(inner, seen)
+      case Emphasis {inlines as inner}: collectTagsFromInlines(inner, seen)
+      case Strike {inlines as inner}: collectTagsFromInlines(inner, seen)
+      case Text: {}
+      case InlineCode: {}
+      case Link: {}
+      case WikiLink: {}
+    };
+  }
+}

@@ -1,0 +1,247 @@
+/**
+ * Upgraded `Toolbar`, `ToolbarGroup`, `ToolbarSeparator`, and `ToolbarSpacer`
+ * supporting horizontal and vertical orientations, Tier 2 surface/border
+ * tokens, and density-aware padding and gaps.
+ */
+
+import {signal} from 'zena:signals';
+import {Orientation} from '../../interaction.zena';
+import {
+  Align,
+  Axis,
+  Box,
+  Justify,
+  Role,
+  Slot,
+  Style,
+  TemplateInstance,
+  View,
+  When,
+  backgroundProp,
+  full,
+  gte,
+  lte,
+  px,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {controlHeightMd} from '../../tokens/density.zena';
+import {borderSubtle, surfaceChrome} from '../../tokens/theme.zena';
+import {mergeLayoutStyle} from './common.zena';
+
+let toolbarHorizOuterStyle = Style {
+  width: full,
+  shrink: 0.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+
+  useProp(backgroundProp, surfaceChrome)
+};
+
+let toolbarVertOuterStyle = Style {
+  height: full,
+  shrink: 0.0,
+  axis: Axis.Row,
+  align: Align.Stretch,
+
+  useProp(backgroundProp, surfaceChrome)
+};
+
+let toolbarHorizInnerStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 8.0,
+  padding: { x: 10.0, y: 6.0 },
+
+  When(lte(controlHeightMd, 30.0)) { gap: 4.0, padding: { x: 8.0, y: 4.0 } }
+  When(gte(controlHeightMd, 38.0)) { gap: 12.0, padding: { x: 12.0, y: 8.0 } }
+};
+
+let toolbarVertInnerStyle = Style {
+  height: full,
+  axis: Axis.Column,
+  align: Align.Center,
+  gap: 8.0,
+  padding: { x: 6.0, y: 10.0 },
+
+  When(lte(controlHeightMd, 30.0)) { gap: 4.0, padding: { x: 4.0, y: 8.0 } }
+  When(gte(controlHeightMd, 38.0)) { gap: 12.0, padding: { x: 8.0, y: 12.0 } }
+};
+
+let toolbarHorizHairlineStyle = Style {
+  width: full,
+  height: px(1.0),
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+let toolbarVertHairlineStyle = Style {
+  width: px(1.0),
+  height: full,
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+/**
+ * Horizontal or vertical toolbar container styled with Tier 2 chrome surface,
+ * hairline border, and density-aware spacing.
+ */
+export class Toolbar extends View {
+  @signal var #orientation: Orientation;
+  @signal var #showBorder: boolean;
+  @signal var #ariaLabel: String;
+  @signal var #style: Style | null;
+
+  new(orientation: Orientation = Orientation.Horizontal, showBorder: boolean = true, ariaLabel: String = 'Toolbar', style: Style | null = null) : #orientation = if (orientation
+    == Orientation.Vertical) Orientation.Vertical else Orientation.Horizontal, #showBorder = showBorder, #ariaLabel = ariaLabel, #style = style, super() {}
+
+  orientation: Orientation {
+    get {
+      return this.#orientation;
+    }
+    set(v) {
+      this.#orientation = if (v == Orientation.Vertical) {
+        Orientation.Vertical;
+      } else {
+        Orientation.Horizontal;
+      };
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  #isHorizontal(): boolean {
+    return this.#orientation != Orientation.Vertical;
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(mergeLayoutStyle(
+        if (this.#isHorizontal()) {
+          toolbarHorizOuterStyle;
+        } else {
+          toolbarVertOuterStyle;
+        },
+        this.#style
+      )),
+      role: Role.Toolbar,
+      ariaLabel: $(this.#ariaLabel),
+
+      Box {
+        style: $(if (this.#isHorizontal()) {
+          toolbarHorizInnerStyle;
+        } else {
+          toolbarVertInnerStyle;
+        }),
+
+        Slot {}
+      }
+      $(if (this.#showBorder) {
+        @ui Box {
+          style: $(if (this.#isHorizontal()) {
+            toolbarHorizHairlineStyle;
+          } else {
+            toolbarVertHairlineStyle;
+          })
+        };
+      } else {
+        null;
+      })
+    };
+  }
+}
+
+/** Semantic cluster of related controls inside a `Toolbar`. */
+export class ToolbarGroup extends View {
+  @signal var #orientation: Orientation;
+  @signal var #gap: f32;
+  @signal var #ariaLabel: String;
+  @signal var #style: Style | null;
+
+  new(orientation: Orientation = Orientation.Horizontal, gap: f32 = 4.0, ariaLabel: String = '', style: Style | null = null) : #orientation = if (orientation
+    == Orientation.Vertical) Orientation.Vertical else Orientation.Horizontal, #gap = gap, #ariaLabel = ariaLabel, #style = style, super() {}
+
+  #effectiveStyle(): Style {
+    let isVert = this.#orientation == Orientation.Vertical;
+    let base = Style {
+      axis: if (isVert) Axis.Column else Axis.Row,
+      align: Align.Center,
+      justify: Justify.Start,
+      gap: this.#gap,
+      shrink: 0.0
+    };
+    return mergeLayoutStyle(base, this.#style);
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#effectiveStyle()),
+      role: Role.Group,
+      ariaLabel: $(this.#ariaLabel),
+
+      Slot {}
+    };
+  }
+}
+
+let sepInHorizToolbarStyle = Style {
+  width: px(1.0),
+  height: px(18.0),
+  margin: { x: 2.0 },
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+let sepInVertToolbarStyle = Style {
+  width: px(18.0),
+  height: px(1.0),
+  margin: { y: 2.0 },
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+/** Visual 1px hairline separator for dividing `Toolbar` groups. */
+export class ToolbarSeparator extends View {
+  @signal var #orientation: Orientation;
+  @signal var #style: Style | null;
+
+  new(orientation: Orientation = Orientation.Horizontal, style: Style | null = null) : #orientation = if (orientation
+    == Orientation.Vertical) Orientation.Vertical else Orientation.Horizontal, #style = style, super() {}
+
+  build(): TemplateInstance {
+    let base = if (this.#orientation == Orientation.Vertical) {
+      sepInVertToolbarStyle;
+    } else {
+      sepInHorizToolbarStyle;
+    };
+    return @ui Box {
+      style: $(mergeLayoutStyle(base, this.#style)),
+      role: Role.Separator
+    };
+  }
+}
+
+/** Flexible spacer pushing trailing `Toolbar` items to the far end. */
+export class ToolbarSpacer extends View {
+  @signal var #style: Style | null;
+
+  new(style: Style | null = null) : #style = style, super() {}
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(mergeLayoutStyle(Style { grow: 1.0, shrink: 1.0 }, this.#style))
+    };
+  }
+}

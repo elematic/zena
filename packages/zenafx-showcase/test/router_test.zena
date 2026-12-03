@@ -1,0 +1,77 @@
+/**
+ * Host-independent unit tests for `zenafx-showcase` route/theme CLI parsing
+ * and reactive `ShowcaseState` transitions.
+ */
+
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {Density} from 'zenafx-ui/tokens/density';
+import {
+  ShowcaseAccent,
+  ShowcaseRoute,
+  ShowcaseState,
+  ShowcaseThemeKind,
+  accentId,
+  densityId,
+  parseShowcaseArgs,
+  routeId,
+  themeKindId,
+} from '../src/router.zena';
+
+export let tests = suite(
+  'zenafx-showcase router',
+  () => {
+    test(
+      'parses defaults when no flags are provided',
+      () => {
+        let cfg = parseShowcaseArgs([]);
+        isTrue(cfg.route == ShowcaseRoute.Catalog);
+        isTrue(cfg.themeKind == ShowcaseThemeKind.System);
+        isTrue(cfg.accent == ShowcaseAccent.Blue);
+        isTrue(cfg.density == Density.Comfortable);
+      }
+    );
+
+    test(
+      'parses --key=value and --key value flags plus positional route',
+      () => {
+        let cfg = parseShowcaseArgs(
+          [
+            'showcase.wasm',
+            '--route=obsidian',
+            '--theme',
+            'dark',
+            '--accent=teal',
+            '--density=compact'
+          ]
+        );
+        equal(routeId(cfg.route), 'obsidian');
+        equal(themeKindId(cfg.themeKind), 'dark');
+        equal(accentId(cfg.accent), 'teal');
+        equal(densityId(cfg.density), 'compact');
+
+        let posCfg = parseShowcaseArgs(['zed', '--theme=hc-dark']);
+        equal(routeId(posCfg.route), 'zed');
+        equal(themeKindId(posCfg.themeKind), 'hc-dark');
+      }
+    );
+
+    test(
+      'ShowcaseState validates and updates route, theme, accent, and density',
+      () => {
+        let state = new ShowcaseState();
+        isTrue(state.setRouteById('zed'));
+        equal(routeId(state.route), 'zed');
+        isFalse(state.setRouteById('unknown'));
+        equal(routeId(state.route), 'zed');
+
+        isTrue(state.setThemeById('light'));
+        equal(themeKindId(state.themeKind), 'light');
+        isTrue(state.setAccentById('purple'));
+        equal(accentId(state.accent), 'purple');
+        isTrue(state.setDensityById('spacious'));
+        equal(densityId(state.density), 'spacious');
+      }
+    );
+  }
+);

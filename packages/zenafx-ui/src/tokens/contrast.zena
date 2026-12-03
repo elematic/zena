@@ -1,0 +1,761 @@
+/**
+ * WCAG 2.1 contrast ratio calculations and semantic light, dark, and
+ * high-contrast palette verification for the ZenaFX design system.
+ *
+ * Every surface/text, link, selection, intent, and solid-button pair produced
+ * by `buildSemanticPalette` is checked against WCAG 2.1 AA (`>= 4.5:1` normal
+ * text, `>= 3.0:1` large text and UI components) in standard light and dark
+ * modes, and against WCAG 2.1 AAA (`>= 7.0:1` normal text, `>= 4.5:1` large
+ * text and UI components) in high-contrast modes.
+ */
+
+import {Color} from 'zenafx:ui/style';
+import {
+  ColorScale,
+  amber,
+  black,
+  blendOver,
+  blue,
+  green,
+  mix,
+  neutral,
+  red,
+  relativeLuminance,
+  white,
+  withAlpha,
+} from './palette.zena';
+
+export {relativeLuminance} from './palette.zena';
+
+/** Minimum WCAG 2.1 AA contrast ratio for normal body text. */
+export let WCAG_AA_NORMAL: f64 = 4.5;
+
+/** Minimum WCAG 2.1 AA contrast ratio for large text and non-text UI elements. */
+export let WCAG_AA_LARGE: f64 = 3.0;
+
+/** Minimum WCAG 2.1 AAA contrast ratio for normal body text. */
+export let WCAG_AAA_NORMAL: f64 = 7.0;
+
+/** Minimum WCAG 2.1 AAA contrast ratio for large text. */
+export let WCAG_AAA_LARGE: f64 = 4.5;
+
+/**
+ * Compute the WCAG 2.1 contrast ratio between `foreground` and `background`,
+ * returning a value in `[1.0, 21.0]`.
+ *
+ * When `foreground` is translucent (`a < 1.0`), it is composited over
+ * `background` via `blendOver` before measuring relative luminance.
+ */
+export function contrastRatio(foreground: Color, background: Color): f64 {
+  let effectiveFg = if (foreground.a < 1.0) {
+    blendOver(foreground, background);
+  } else {
+    foreground;
+  };
+  let l1 = relativeLuminance(effectiveFg);
+  let l2 = relativeLuminance(background);
+  let lighter = if (l1 >= l2) l1 else l2;
+  let darker = if (l1 >= l2) l2 else l1;
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+/** Whether `foreground` on `background` meets WCAG 2.1 AA for normal text (`>= 4.5:1`). */
+export function meetsAA(foreground: Color, background: Color): boolean {
+  return contrastRatio(foreground, background) >= WCAG_AA_NORMAL;
+}
+
+/** Whether `foreground` on `background` meets WCAG 2.1 AA for large text or UI (`>= 3.0:1`). */
+export function meetsAALarge(foreground: Color, background: Color): boolean {
+  return contrastRatio(foreground, background) >= WCAG_AA_LARGE;
+}
+
+/** Whether `foreground` on `background` meets WCAG 2.1 AAA for normal text (`>= 7.0:1`). */
+export function meetsAAA(foreground: Color, background: Color): boolean {
+  return contrastRatio(foreground, background) >= WCAG_AAA_NORMAL;
+}
+
+/** Whether `foreground` on `background` meets WCAG 2.1 AAA for large text (`>= 4.5:1`). */
+export function meetsAAALarge(foreground: Color, background: Color): boolean {
+  return contrastRatio(foreground, background) >= WCAG_AAA_LARGE;
+}
+
+/** Target WCAG 2.1 conformance tier for a semantic foreground/background pair. */
+export enum ContrastLevel {
+  AALarge,
+  AA,
+  AAALarge,
+  AAA
+}
+
+/** Return the minimum contrast ratio required by `level`. */
+export function minRatioFor(level: ContrastLevel): f64 {
+  return match (level) {
+    case ContrastLevel.AALarge: WCAG_AA_LARGE
+    case ContrastLevel.AA: WCAG_AA_NORMAL
+    case ContrastLevel.AAALarge: WCAG_AAA_LARGE
+    case ContrastLevel.AAA: WCAG_AAA_NORMAL
+  };
+}
+
+/** Whether `foreground` on `background` satisfies `level`. */
+export function meetsLevel(foreground: Color, background: Color, level: ContrastLevel): boolean {
+  return contrastRatio(foreground, background) >= minRatioFor(level);
+}
+
+/** A named semantic foreground/background pair with its required WCAG tier. */
+export class ColorPair(name: String, foreground: Color, background: Color, required: ContrastLevel)
+
+/** Details of a `ColorPair` whose measured contrast ratio fell below its target. */
+export class ContrastFailure(name: String, ratio: f64, required: f64)
+
+/** Theme appearance mode for generating semantic color tables. */
+export enum ThemeMode {
+  Light,
+  Dark,
+  HighContrastLight,
+  HighContrastDark
+}
+
+/** Semantic fill, stroke, and text roles for one intent (`accent`, `neutral`, `success`, `warning`, `danger`). */
+export class IntentColors(fillGhost: Color, fillSubtle: Color, fillSoft: Color, fillSolid: Color, fillSolidHover: Color, fillSolidActive: Color, strokeSubtle: Color, strokeStrong: Color, text: Color, textOnSolid: Color)
+
+/** Complete set of resolved Tier 2 semantic colors for one theme mode. */
+export class SemanticPalette(mode: ThemeMode, surfaceCanvas: Color, surfaceChrome: Color, surfaceRaised: Color, surfaceSunken: Color, surfaceOverlay: Color, surfaceScrim: Color, textPrimary: Color, textSecondary: Color, textMuted: Color, textDisabled: Color, textInverse: Color, textLink: Color, textLinkHover: Color, borderSubtle: Color, borderDefault: Color, borderStrong: Color, borderFocus: Color, itemBgHover: Color, itemBgSelected: Color, itemBgSelectedUnfocused: Color, itemBgActive: Color, itemTextSelected: Color, accent: IntentColors, neutral: IntentColors, success: IntentColors, warning: IntentColors, danger: IntentColors)
+
+function buildStandardLightIntent(scale: ColorScale, sunken: Color) {
+  let solidIsS600 = contrastRatio(white, scale.s600) >= WCAG_AA_NORMAL;
+  let fillSolid = if (solidIsS600) scale.s600 else scale.s700;
+  let fillSolidHover = if (solidIsS600) scale.s700 else scale.s800;
+  let fillSolidActive = if (solidIsS600) scale.s800 else scale.s900;
+  let fillSoft = scale.s100;
+  let text = if (contrastRatio(scale.s700, sunken) >= WCAG_AA_NORMAL
+    && contrastRatio(scale.s700, fillSoft) >= WCAG_AA_NORMAL) {
+    scale.s700;
+  } else {
+    scale.s800;
+  };
+  let strokeStrong = if (contrastRatio(scale.s600, sunken) >= WCAG_AA_LARGE) {
+    scale.s600;
+  } else {
+    scale.s700;
+  };
+  return new IntentColors(
+    withAlpha(scale.s500, 0.08),
+    withAlpha(scale.s500, 0.14),
+    fillSoft,
+    fillSolid,
+    fillSolidHover,
+    fillSolidActive,
+    scale.s300,
+    strokeStrong,
+    text,
+    white
+  );
+}
+
+function buildStandardDarkIntent(scale: ColorScale, raised: Color) {
+  let solidIsS600 = contrastRatio(white, scale.s600) >= WCAG_AA_NORMAL;
+  let fillSolid = if (solidIsS600) scale.s600 else scale.s700;
+  let fillSolidHover = if (solidIsS600) scale.s700 else scale.s800;
+  let fillSolidActive = if (solidIsS600) scale.s800 else scale.s900;
+  let fillSoft = scale.s900;
+  let text = if (contrastRatio(scale.s300, raised) >= WCAG_AA_NORMAL
+    && contrastRatio(scale.s300, fillSoft) >= WCAG_AA_NORMAL) {
+    scale.s300;
+  } else {
+    scale.s200;
+  };
+  let strokeStrong = if (contrastRatio(scale.s400, raised) >= WCAG_AA_LARGE) {
+    scale.s400;
+  } else {
+    scale.s300;
+  };
+  return new IntentColors(
+    withAlpha(scale.s400, 0.10),
+    withAlpha(scale.s400, 0.16),
+    fillSoft,
+    fillSolid,
+    fillSolidHover,
+    fillSolidActive,
+    scale.s700,
+    strokeStrong,
+    text,
+    white
+  );
+}
+
+function buildHighContrastLightIntent(scale: ColorScale, sunken: Color) {
+  let fillSoft = scale.s50;
+  let fillSolid = if (contrastRatio(white, scale.s800) >= WCAG_AAA_NORMAL) {
+    scale.s800;
+  } else {
+    scale.s900;
+  };
+  let fillSolidHover = if (contrastRatio(white, scale.s800)
+    >= WCAG_AAA_NORMAL) {
+    scale.s900;
+  } else {
+    scale.s950;
+  };
+  let fillSolidActive = scale.s950;
+  let text = if (contrastRatio(scale.s800, sunken) >= WCAG_AAA_NORMAL
+    && contrastRatio(scale.s800, fillSoft) >= WCAG_AAA_NORMAL) {
+    scale.s800;
+  } else if (contrastRatio(scale.s900, sunken) >= WCAG_AAA_NORMAL
+    && contrastRatio(scale.s900, fillSoft) >= WCAG_AAA_NORMAL) {
+    scale.s900;
+  } else {
+    scale.s950;
+  };
+  let strokeStrong = if (contrastRatio(scale.s700, sunken) >= WCAG_AAA_LARGE) {
+    scale.s700;
+  } else {
+    scale.s800;
+  };
+  return new IntentColors(
+    withAlpha(scale.s700, 0.10),
+    withAlpha(scale.s700, 0.16),
+    fillSoft,
+    fillSolid,
+    fillSolidHover,
+    fillSolidActive,
+    scale.s600,
+    strokeStrong,
+    text,
+    white
+  );
+}
+
+function buildHighContrastDarkIntent(scale: ColorScale, overlay: Color) {
+  let fillSoft = scale.s950;
+  let fillSolid = scale.s200;
+  let fillSolidHover = scale.s100;
+  let fillSolidActive = scale.s300;
+  let text = if (contrastRatio(scale.s200, overlay) >= WCAG_AAA_NORMAL
+    && contrastRatio(scale.s200, fillSoft) >= WCAG_AAA_NORMAL) {
+    scale.s200;
+  } else {
+    scale.s100;
+  };
+  let strokeStrong = if (contrastRatio(scale.s300, overlay) >= WCAG_AAA_LARGE) {
+    scale.s300;
+  } else {
+    scale.s200;
+  };
+  return new IntentColors(
+    withAlpha(scale.s300, 0.14),
+    withAlpha(scale.s300, 0.22),
+    fillSoft,
+    fillSolid,
+    fillSolidHover,
+    fillSolidActive,
+    scale.s400,
+    strokeStrong,
+    text,
+    black
+  );
+}
+
+/**
+ * Construct a complete `SemanticPalette` for `mode` using `accentScale` and
+ * `neutralScale`.
+ */
+export function buildSemanticPalette(mode: ThemeMode, accentScale: ColorScale = blue, neutralScale: ColorScale = neutral): SemanticPalette {
+  return match (mode) {
+    case ThemeMode.Light: {
+      let canvas = neutralScale.s0;
+      let chrome = neutralScale.s50;
+      let raised = neutralScale.s0;
+      let sunken = neutralScale.s100;
+      let overlay = neutralScale.s0;
+      let accentIntent = buildStandardLightIntent(accentScale, sunken);
+      let neutralIntent = new IntentColors(
+        withAlpha(neutralScale.s900, 0.05),
+        withAlpha(neutralScale.s900, 0.09),
+        neutralScale.s100,
+        neutralScale.s800,
+        neutralScale.s900,
+        neutralScale.s950,
+        neutralScale.s300,
+        neutralScale.s600,
+        neutralScale.s800,
+        white
+      );
+      let successIntent = buildStandardLightIntent(green, sunken);
+      let warningIntent = buildStandardLightIntent(amber, sunken);
+      let dangerIntent = buildStandardLightIntent(red, sunken);
+      let itemSelected = accentScale.s100;
+      let itemActive = accentScale.s200;
+      let itemTextSelected = if (contrastRatio(accentIntent.text, itemSelected)
+        >= WCAG_AA_NORMAL
+        && contrastRatio(accentIntent.text, itemActive) >= WCAG_AA_NORMAL) {
+        accentIntent.text;
+      } else if (contrastRatio(accentScale.s800, itemSelected) >= WCAG_AA_NORMAL
+        && contrastRatio(accentScale.s800, itemActive) >= WCAG_AA_NORMAL) {
+        accentScale.s800;
+      } else {
+        accentScale.s900;
+      };
+      new SemanticPalette(
+        ThemeMode.Light,
+        canvas,
+        chrome,
+        raised,
+        sunken,
+        overlay,
+        withAlpha(black, 0.36),
+        neutralScale.s900,
+        neutralScale.s700,
+        neutralScale.s600,
+        neutralScale.s400,
+        white,
+        accentIntent.text,
+        accentScale.s800,
+        neutralScale.s200,
+        neutralScale.s300,
+        neutralScale.s500,
+        accentIntent.strokeStrong,
+        neutralScale.s100,
+        itemSelected,
+        neutralScale.s200,
+        itemActive,
+        itemTextSelected,
+        accentIntent,
+        neutralIntent,
+        successIntent,
+        warningIntent,
+        dangerIntent
+      );
+    }
+    case ThemeMode.Dark: {
+      let sunken = neutralScale.s950;
+      let chrome = mix(neutralScale.s950, neutralScale.s900, 0.45);
+      let canvas = neutralScale.s900;
+      let raised = neutralScale.s800;
+      let overlay = neutralScale.s800;
+      let accentIntent = buildStandardDarkIntent(accentScale, raised);
+      let neutralIntent = new IntentColors(
+        withAlpha(neutralScale.s100, 0.06),
+        withAlpha(neutralScale.s100, 0.11),
+        neutralScale.s800,
+        neutralScale.s200,
+        neutralScale.s100,
+        neutralScale.s300,
+        neutralScale.s700,
+        neutralScale.s400,
+        neutralScale.s200,
+        neutralScale.s950
+      );
+      let successIntent = buildStandardDarkIntent(green, raised);
+      let warningIntent = buildStandardDarkIntent(amber, raised);
+      let dangerIntent = buildStandardDarkIntent(red, raised);
+      let itemSelected = accentScale.s900;
+      let borderStrong = if (contrastRatio(neutralScale.s500, raised)
+        >= WCAG_AA_LARGE) {
+        neutralScale.s500;
+      } else {
+        neutralScale.s400;
+      };
+      new SemanticPalette(
+        ThemeMode.Dark,
+        canvas,
+        chrome,
+        raised,
+        sunken,
+        overlay,
+        withAlpha(black, 0.60),
+        neutralScale.s50,
+        neutralScale.s200,
+        neutralScale.s400,
+        neutralScale.s500,
+        neutralScale.s950,
+        accentIntent.text,
+        accentScale.s200,
+        neutralScale.s800,
+        neutralScale.s700,
+        borderStrong,
+        accentIntent.strokeStrong,
+        neutralScale.s800,
+        itemSelected,
+        neutralScale.s800,
+        accentScale.s800,
+        accentScale.s100,
+        accentIntent,
+        neutralIntent,
+        successIntent,
+        warningIntent,
+        dangerIntent
+      );
+    }
+    case ThemeMode.HighContrastLight: {
+      let canvas = white;
+      let chrome = neutralScale.s50;
+      let raised = white;
+      let sunken = neutralScale.s100;
+      let overlay = white;
+      let accentIntent = buildHighContrastLightIntent(accentScale, sunken);
+      let neutralIntent = new IntentColors(
+        withAlpha(black, 0.08),
+        withAlpha(black, 0.14),
+        neutralScale.s100,
+        black,
+        neutralScale.s900,
+        neutralScale.s800,
+        neutralScale.s700,
+        black,
+        black,
+        white
+      );
+      let successIntent = buildHighContrastLightIntent(green, sunken);
+      let warningIntent = buildHighContrastLightIntent(amber, sunken);
+      let dangerIntent = buildHighContrastLightIntent(red, sunken);
+      let itemSelected = accentScale.s50;
+      let itemActive = accentScale.s100;
+      let itemTextSelected = if (contrastRatio(accentIntent.text, itemSelected)
+        >= WCAG_AAA_NORMAL
+        && contrastRatio(accentIntent.text, itemActive) >= WCAG_AAA_NORMAL) {
+        accentIntent.text;
+      } else if (contrastRatio(accentScale.s900, itemSelected)
+        >= WCAG_AAA_NORMAL
+        && contrastRatio(accentScale.s900, itemActive) >= WCAG_AAA_NORMAL) {
+        accentScale.s900;
+      } else {
+        accentScale.s950;
+      };
+      new SemanticPalette(
+        ThemeMode.HighContrastLight,
+        canvas,
+        chrome,
+        raised,
+        sunken,
+        overlay,
+        withAlpha(black, 0.55),
+        black,
+        neutralScale.s900,
+        neutralScale.s800,
+        neutralScale.s600,
+        white,
+        accentIntent.text,
+        accentScale.s950,
+        neutralScale.s600,
+        neutralScale.s700,
+        black,
+        accentIntent.strokeStrong,
+        neutralScale.s100,
+        itemSelected,
+        neutralScale.s100,
+        itemActive,
+        itemTextSelected,
+        accentIntent,
+        neutralIntent,
+        successIntent,
+        warningIntent,
+        dangerIntent
+      );
+    }
+    case ThemeMode.HighContrastDark: {
+      let sunken = black;
+      let chrome = neutralScale.s950;
+      let canvas = black;
+      let raised = neutralScale.s950;
+      let overlay = neutralScale.s900;
+      let accentIntent = buildHighContrastDarkIntent(accentScale, overlay);
+      let neutralIntent = new IntentColors(
+        withAlpha(white, 0.12),
+        withAlpha(white, 0.18),
+        neutralScale.s950,
+        white,
+        neutralScale.s100,
+        neutralScale.s200,
+        neutralScale.s400,
+        white,
+        white,
+        black
+      );
+      let successIntent = buildHighContrastDarkIntent(green, overlay);
+      let warningIntent = buildHighContrastDarkIntent(amber, overlay);
+      let dangerIntent = buildHighContrastDarkIntent(red, overlay);
+      let itemSelected = accentScale.s950;
+      new SemanticPalette(
+        ThemeMode.HighContrastDark,
+        canvas,
+        chrome,
+        raised,
+        sunken,
+        overlay,
+        withAlpha(black, 0.78),
+        white,
+        neutralScale.s50,
+        neutralScale.s200,
+        neutralScale.s400,
+        black,
+        accentIntent.text,
+        accentScale.s100,
+        neutralScale.s400,
+        neutralScale.s300,
+        white,
+        accentIntent.strokeStrong,
+        neutralScale.s900,
+        itemSelected,
+        neutralScale.s900,
+        accentScale.s900,
+        accentScale.s100,
+        accentIntent,
+        neutralIntent,
+        successIntent,
+        warningIntent,
+        dangerIntent
+      );
+    }
+  };
+}
+
+/** Default light semantic palette (`blue` accent over `neutral` grays). */
+export let lightPalette = buildSemanticPalette(ThemeMode.Light);
+
+/** Default dark semantic palette (`blue` accent over `neutral` grays). */
+export let darkPalette = buildSemanticPalette(ThemeMode.Dark);
+
+/** Default high-contrast light semantic palette targeting WCAG AAA. */
+export let highContrastLightPalette = buildSemanticPalette(
+  ThemeMode.HighContrastLight
+);
+
+/** Default high-contrast dark semantic palette targeting WCAG AAA. */
+export let highContrastDarkPalette = buildSemanticPalette(
+  ThemeMode.HighContrastDark
+);
+
+function isHighContrast(mode: ThemeMode): boolean {
+  return match (mode) {
+    case ThemeMode.HighContrastLight: true
+    case ThemeMode.HighContrastDark: true
+    case ThemeMode.Light: false
+    case ThemeMode.Dark: false
+  };
+}
+
+function pushIntentPairs(out: GrowableArray<ColorPair>, prefix: String, intent: IntentColors, palette: SemanticPalette, textLevel: ContrastLevel, uiLevel: ContrastLevel) {
+  out.push(
+    new ColorPair(
+      `${prefix}.textOnSolid on ${prefix}.fillSolid`,
+      intent.textOnSolid,
+      intent.fillSolid,
+      textLevel
+    )
+  );
+  out.push(
+    new ColorPair(
+      `${prefix}.textOnSolid on ${prefix}.fillSolidHover`,
+      intent.textOnSolid,
+      intent.fillSolidHover,
+      textLevel
+    )
+  );
+  out.push(
+    new ColorPair(
+      `${prefix}.textOnSolid on ${prefix}.fillSolidActive`,
+      intent.textOnSolid,
+      intent.fillSolidActive,
+      textLevel
+    )
+  );
+  out.push(
+    new ColorPair(
+      `${prefix}.text on surfaceCanvas`,
+      intent.text,
+      palette.surfaceCanvas,
+      textLevel
+    )
+  );
+  out.push(
+    new ColorPair(
+      `${prefix}.text on surfaceChrome`,
+      intent.text,
+      palette.surfaceChrome,
+      textLevel
+    )
+  );
+  out.push(
+    new ColorPair(
+      `${prefix}.text on surfaceRaised`,
+      intent.text,
+      palette.surfaceRaised,
+      textLevel
+    )
+  );
+  out.push(
+    new ColorPair(
+      `${prefix}.text on surfaceSunken`,
+      intent.text,
+      palette.surfaceSunken,
+      textLevel
+    )
+  );
+  out.push(
+    new ColorPair(
+      `${prefix}.text on surfaceOverlay`,
+      intent.text,
+      palette.surfaceOverlay,
+      textLevel
+    )
+  );
+  out.push(
+    new ColorPair(
+      `${prefix}.text on ${prefix}.fillSoft`,
+      intent.text,
+      intent.fillSoft,
+      textLevel
+    )
+  );
+  out.push(
+    new ColorPair(
+      `${prefix}.strokeStrong on surfaceCanvas`,
+      intent.strokeStrong,
+      palette.surfaceCanvas,
+      uiLevel
+    )
+  );
+  out.push(
+    new ColorPair(
+      `${prefix}.strokeStrong on surfaceSunken`,
+      intent.strokeStrong,
+      palette.surfaceSunken,
+      uiLevel
+    )
+  );
+}
+
+/**
+ * Enumerate every foreground/background pair in `palette` that must meet
+ * WCAG 2.1 contrast requirements (AA for standard modes, AAA for high-contrast).
+ */
+export function semanticColorPairs(palette: SemanticPalette): GrowableArray<ColorPair> {
+  let hc = isHighContrast(palette.mode);
+  let textLevel = if (hc) ContrastLevel.AAA else ContrastLevel.AA;
+  let uiLevel = if (hc) ContrastLevel.AAALarge else ContrastLevel.AALarge;
+  let out = new GrowableArray<ColorPair>();
+
+  let surfaces: ImmutableArray<(String, Color)> = [
+    ('surfaceCanvas', palette.surfaceCanvas),
+    ('surfaceChrome', palette.surfaceChrome),
+    ('surfaceRaised', palette.surfaceRaised),
+    ('surfaceSunken', palette.surfaceSunken),
+    ('surfaceOverlay', palette.surfaceOverlay)
+  ];
+
+  for (let (surfaceName, bg) in surfaces) {
+    out.push(
+      new ColorPair(
+        `textPrimary on ${surfaceName}`,
+        palette.textPrimary,
+        bg,
+        textLevel
+      )
+    );
+    out.push(
+      new ColorPair(
+        `textSecondary on ${surfaceName}`,
+        palette.textSecondary,
+        bg,
+        textLevel
+      )
+    );
+    out.push(
+      new ColorPair(
+        `textMuted on ${surfaceName}`,
+        palette.textMuted,
+        bg,
+        textLevel
+      )
+    );
+    out.push(
+      new ColorPair(
+        `textLink on ${surfaceName}`,
+        palette.textLink,
+        bg,
+        textLevel
+      )
+    );
+    out.push(
+      new ColorPair(
+        `textLinkHover on ${surfaceName}`,
+        palette.textLinkHover,
+        bg,
+        textLevel
+      )
+    );
+    out.push(
+      new ColorPair(
+        `borderStrong on ${surfaceName}`,
+        palette.borderStrong,
+        bg,
+        uiLevel
+      )
+    );
+    out.push(
+      new ColorPair(
+        `borderFocus on ${surfaceName}`,
+        palette.borderFocus,
+        bg,
+        uiLevel
+      )
+    );
+  }
+
+  // List, tab, and tree item states
+  out.push(
+    new ColorPair(
+      'textPrimary on itemBgHover',
+      palette.textPrimary,
+      palette.itemBgHover,
+      textLevel
+    )
+  );
+  out.push(
+    new ColorPair(
+      'itemTextSelected on itemBgSelected',
+      palette.itemTextSelected,
+      palette.itemBgSelected,
+      textLevel
+    )
+  );
+  out.push(
+    new ColorPair(
+      'textPrimary on itemBgSelectedUnfocused',
+      palette.textPrimary,
+      palette.itemBgSelectedUnfocused,
+      textLevel
+    )
+  );
+  out.push(
+    new ColorPair(
+      'itemTextSelected on itemBgActive',
+      palette.itemTextSelected,
+      palette.itemBgActive,
+      textLevel
+    )
+  );
+
+  // Semantic intents
+  pushIntentPairs(out, 'accent', palette.accent, palette, textLevel, uiLevel);
+  pushIntentPairs(out, 'neutral', palette.neutral, palette, textLevel, uiLevel);
+  pushIntentPairs(out, 'success', palette.success, palette, textLevel, uiLevel);
+  pushIntentPairs(out, 'warning', palette.warning, palette, textLevel, uiLevel);
+  pushIntentPairs(out, 'danger', palette.danger, palette, textLevel, uiLevel);
+
+  return out;
+}
+
+/** Return all pairs from `pairs` that fail their required WCAG contrast threshold. */
+export function verifyContrastPairs(pairs: GrowableArray<ColorPair>): GrowableArray<ContrastFailure> {
+  let failures = new GrowableArray<ContrastFailure>();
+  for (let pair in pairs) {
+    let ratio = contrastRatio(pair.foreground, pair.background);
+    let required = minRatioFor(pair.required);
+    if (ratio < required) {
+      failures.push(new ContrastFailure(pair.name, ratio, required));
+    }
+  }
+  return failures;
+}

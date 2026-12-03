@@ -1,0 +1,204 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isNull, isTrue} from 'zena:assert';
+import {
+  Blockquote,
+  BulletList,
+  CodeBlock,
+  Divider,
+  Emphasis,
+  Heading,
+  HeadingOutline,
+  InlineCode,
+  Link,
+  ListItem,
+  OrderedList,
+  Paragraph,
+  Strike,
+  Strong,
+  Tag,
+  TaskListItem,
+  Text,
+  WikiLink,
+  WikiLinkRef,
+  extractHeadings,
+  extractTags,
+  extractWikiLinks,
+  inlinePlainText,
+  parseInlines,
+  parseMarkdown,
+} from '../src/markdown.zena';
+
+export let tests = suite(
+  'markdown AST, parser, and extractors',
+  () => {
+    test(
+      'parses headings, paragraphs, code blocks, blockquotes, dividers, and lists',
+      () => {
+        let src = '# Welcome to **ZenaFX**\n\nA paragraph with *italic*, ~~strike~~, and `code`.\n\n---\n\n> Quoted line\n> ## Nested Heading\n\n```zena\nlet x = 1;\n```\n\n- [x] Done task\n- [ ] Open task\n- Plain item\n\n3. Third\n4. Fourth';
+        let doc = parseMarkdown(src);
+        equal(doc.blocks.length, 7);
+
+        // 0: Heading
+        if (let Heading {level, inlines} = doc.blocks[0]) {
+          equal(level, 1);
+          equal(inlinePlainText(inlines), 'Welcome to ZenaFX');
+        } else {
+          isTrue(false);
+        }
+
+        // 1: Paragraph
+        if (let Paragraph {inlines} = doc.blocks[1]) {
+          equal(
+            inlinePlainText(inlines),
+            'A paragraph with italic, strike, and code.'
+          );
+          var hasEmphasis = false;
+          var hasStrike = false;
+          var hasCode = false;
+          for (let node in inlines) {
+            match (node) {
+              case Emphasis: {
+                hasEmphasis = true;
+              }
+              case Strike: {
+                hasStrike = true;
+              }
+              case InlineCode {code}: {
+                equal(code, 'code');
+                hasCode = true;
+              }
+              case _: {}
+            };
+          }
+          isTrue(hasEmphasis);
+          isTrue(hasStrike);
+          isTrue(hasCode);
+        } else {
+          isTrue(false);
+        }
+
+        // 2: Divider
+        isTrue(doc.blocks[2] is Divider);
+
+        // 3: Blockquote
+        if (let Blockquote {blocks} = doc.blocks[3]) {
+          equal(blocks.length, 2);
+          isTrue(blocks[0] is Paragraph);
+          isTrue(blocks[1] is Heading);
+        } else {
+          isTrue(false);
+        }
+
+        // 4: CodeBlock
+        if (let CodeBlock {language, code} = doc.blocks[4]) {
+          equal(language, 'zena');
+          equal(code, 'let x = 1;');
+        } else {
+          isTrue(false);
+        }
+
+        // 5: BulletList with TaskListItem + ListItem
+        if (let BulletList {items} = doc.blocks[5]) {
+          equal(items.length, 3);
+          if (let TaskListItem {checked} = items[0]) {
+            isTrue(checked);
+          } else {
+            isTrue(false);
+          }
+          if (let TaskListItem {checked} = items[1]) {
+            isFalse(checked);
+          } else {
+            isTrue(false);
+          }
+          isTrue(items[2] is ListItem);
+        } else {
+          isTrue(false);
+        }
+
+        // 6: OrderedList starting at 3
+        if (let OrderedList {start, items} = doc.blocks[6]) {
+          equal(start, 3);
+          equal(items.length, 2);
+        } else {
+          isTrue(false);
+        }
+      }
+    );
+
+    test(
+      'parses links, Obsidian wiki-links, tags, and intraword underscores accurately',
+      () => {
+        let inlines = parseInlines(
+          'See [[Architecture]] and [[Design System|Tokens]] plus [Docs](https://zena-lang.dev) #design #ui/tokens foo_bar_baz'
+        );
+        var wikiCount = 0;
+        var linkCount = 0;
+        var tagCount = 0;
+        for (let node in inlines) {
+          match (node) {
+            case WikiLink {target, alias}: {
+              if (wikiCount == 0) {
+                equal(target, 'Architecture');
+                isNull(alias);
+              } else {
+                equal(target, 'Design System');
+                equal(alias, 'Tokens');
+              };
+              wikiCount += 1;
+            }
+            case Link {label, url}: {
+              equal(label, 'Docs');
+              equal(url, 'https://zena-lang.dev');
+              linkCount += 1;
+            }
+            case Tag {name}: {
+              if (tagCount == 0) {
+                equal(name, 'design');
+              } else {
+                equal(name, 'ui/tokens');
+              };
+              tagCount += 1;
+            }
+            case Emphasis: {
+              // foo_bar_baz must not be parsed as Emphasis
+              isTrue(false);
+            }
+            case Strong: {}
+            case Strike: {}
+            case InlineCode: {}
+            case Text: {}
+          };
+        }
+        equal(wikiCount, 2);
+        equal(linkCount, 1);
+        equal(tagCount, 2);
+      }
+    );
+
+    test(
+      'extractHeadings, extractWikiLinks, and extractTags walk nested blocks and dedupe tags',
+      () => {
+        let src = '# Root #design\n\nIntro referencing [[Note A]] and **[[Note B|Alias B]]** with #design and #notes/daily.\n\n## Details\n\n- [ ] Check [[Note C]] #todo\n\n> ### Quoted Subheading';
+        let doc = parseMarkdown(src);
+
+        let headings = extractHeadings(doc);
+        equal(headings.length, 3);
+        equal(headings[0], new HeadingOutline(1, 'Root #design'));
+        equal(headings[1], new HeadingOutline(2, 'Details'));
+        equal(headings[2], new HeadingOutline(3, 'Quoted Subheading'));
+
+        let links = extractWikiLinks(doc);
+        equal(links.length, 3);
+        equal(links[0], new WikiLinkRef('Note A', null));
+        equal(links[1], new WikiLinkRef('Note B', 'Alias B'));
+        equal(links[2], new WikiLinkRef('Note C', null));
+
+        let tags = extractTags(doc);
+        equal(tags.length, 3);
+        equal(tags[0], 'design');
+        equal(tags[1], 'notes/daily');
+        equal(tags[2], 'todo');
+      }
+    );
+  }
+);

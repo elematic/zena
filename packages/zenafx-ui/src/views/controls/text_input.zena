@@ -1,0 +1,1391 @@
+/**
+ * Single-line text, search, and numeric input controls: `TextInput`,
+ * `SearchInput`, and `NumberInput`, wired to Tier 2 tokens, density metrics,
+ * `Editing`, `Icon`, and WAI-ARIA `TextInput`/`SearchBox`/`SpinButton` roles.
+ */
+
+import {Option, Some, none, parseF64} from 'zena:core';
+import {isNaN} from 'zena:math';
+import {signal, untrack} from 'zena:signals';
+import {Editing, oneLine} from '../../editing.zena';
+import {Mountable} from '../../framework.zena';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  Cursor,
+  Justify,
+  KeyAnswer,
+  KeyEvent,
+  Overflow,
+  Role,
+  SemanticsProps,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  WhiteSpace,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  disabled as disabledAttr,
+  focused,
+  hovered,
+  invalid as invalidAttr,
+  outlineColorProp,
+  outlineOffsetProp,
+  outlineWidthProp,
+  prefersHighContrast,
+  px,
+  readonly as readonlyAttr,
+  textColorProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {
+  iconClose,
+  iconMinus,
+  iconPlus,
+  iconSearch,
+} from '../../icons/paths.zena';
+import {transparent} from '../../tokens/palette.zena';
+import {
+  borderDefault,
+  borderFocus,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  dangerStrokeStrong,
+  focusRingOffset,
+  focusRingStyle,
+  focusRingWidth,
+  neutralFillGhost,
+  neutralFillSoft,
+  neutralFillSubtle,
+  radiusMd,
+  radiusSm,
+  surfaceCanvas,
+  surfaceSunken,
+  textDisabled,
+  textMuted,
+  textPrimary,
+  textSecondary,
+} from '../../tokens/theme.zena';
+import {Icon, IconSize, IconSource} from '../media/icon.zena';
+import {
+  ControlSize,
+  ancestorDisabledCond,
+  buildStateTags,
+  byteOffsetToGraphemeIndex,
+  clampF64,
+  controlHeightStyle,
+  controlPaddingStyle,
+  controlTextSizeStyle,
+  formatFloat,
+  graphemeCount,
+  graphemeIndexToByteOffset,
+  repeatString,
+} from './common.zena';
+
+/** Slot content accepted by `TextInput` leading/trailing slots. */
+export type InputSlotContent = (() => Mountable) | Mountable;
+
+function resolveSlot(src: InputSlotContent | null): Mountable | null {
+  if (src == null) {
+    return null;
+  }
+  if (src is Mountable) {
+    return src;
+  }
+  return src();
+}
+
+let inputContainerBaseStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 6.0,
+  cursor: Cursor.Text,
+  overflowX: Overflow.Hidden,
+
+  useProp(backgroundProp, surfaceCanvas)
+  useProp(borderColorProp, borderDefault)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+  When(hovered) {
+    useProp(borderColorProp, borderStrong)
+  }
+  When(focused) {
+    useProp(borderColorProp, borderFocus)
+    useProp(outlineWidthProp, focusRingWidth)
+    useProp(outlineColorProp, borderFocus)
+    useProp(outlineOffsetProp, focusRingOffset)
+  }
+  When(invalidAttr) {
+    useProp(borderColorProp, dangerStrokeStrong)
+  }
+  When(readonlyAttr) {
+    useProp(backgroundProp, surfaceSunken)
+  }
+  When(disabledAttr) {
+    cursor: Cursor.Default,
+
+    useProp(backgroundProp, neutralFillSubtle)
+    useProp(borderColorProp, borderSubtle)
+  }
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let inputInnerRowStyle = Style {
+  grow: 1.0,
+  shrink: 1.0,
+  axis: Axis.Row,
+  align: Align.Center,
+  overflowX: Overflow.Hidden
+};
+
+let inputTextBaseStyle = Style {
+  fontWeight: 400,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+
+  useProp(textColorProp, textPrimary)
+  When(disabledAttr) {
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let inputPlaceholderBaseStyle = Style {
+  fontWeight: 400,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+  unselectable: true,
+
+  useProp(textColorProp, textMuted)
+  When(disabledAttr) {
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let clearButtonStyle = Style {
+  width: px(20.0),
+  height: px(20.0),
+  justify: Justify.Center,
+  align: Align.Center,
+  shrink: 0.0,
+  cursor: Cursor.Pointer,
+  background: transparent,
+
+  useProp(cornerRadiusProp, radiusSm)
+  useProp(textColorProp, textMuted)
+  When(hovered) {
+    useProp(backgroundProp, neutralFillGhost)
+    useProp(textColorProp, textPrimary)
+  }
+  When(focused) {
+    useProp(outlineWidthProp, focusRingWidth)
+    useProp(outlineColorProp, borderFocus)
+  }
+};
+
+function inputIconSize(size: ControlSize) {
+  return match (size) {
+    case ControlSize.Sm: IconSize.Xs
+    case ControlSize.Md: IconSize.Sm
+    case ControlSize.Lg: IconSize.Sm
+  };
+}
+
+/** BFS index of the editable `Text` child inside `EditableLine`. */
+let LINE_TEXT_BFS = 1 as u32;
+
+/**
+ * Isolated single-line text + placeholder row so the editable `Text` node
+ * always resides at BFS position `1`.
+ */
+final class EditableLine extends View {
+  @signal var displayText: String;
+  @signal var placeholder: String;
+  @signal var showPlaceholder: boolean;
+  @signal var isEditable: boolean;
+  @signal var isDisabled: boolean;
+  @signal var size: ControlSize;
+
+  new(displayText: String, placeholder: String, showPlaceholder: boolean, isEditable: boolean, isDisabled: boolean, size: ControlSize) : displayText = displayText, placeholder = placeholder, showPlaceholder = showPlaceholder, isEditable = isEditable, isDisabled = isDisabled, size = size, super() {}
+
+  currentSelection(): (boolean, i32, i32) {
+    return this.selectionAt(LINE_TEXT_BFS);
+  }
+
+  setSelection(anchor: i32, focus: i32): void {
+    this.selectAt(LINE_TEXT_BFS, anchor, focus);
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: inputInnerRowStyle,
+
+      Text(
+        $(this.displayText)
+      ) {
+        editable: true,
+        style: $(Style {
+          ...inputTextBaseStyle,
+          ...controlTextSizeStyle(this.size)
+        }),
+        tags: $(buildStateTags(this.isDisabled))
+      }
+      Text(
+        $(if (this.showPlaceholder) this.placeholder else '')
+      ) {
+        style: $(Style {
+          ...inputPlaceholderBaseStyle,
+          ...controlTextSizeStyle(this.size)
+        }),
+        tags: $(buildStateTags(this.isDisabled))
+      }
+    };
+  }
+}
+
+/**
+ * Single-line design-system text input with optional leading/trailing slots,
+ * clear button, password masking, invalid/readonly/disabled states, and
+ * density-aware sizing.
+ */
+export class TextInput extends View {
+  @signal var #text: String;
+  @signal var #placeholder: String;
+  @signal var #size: ControlSize;
+  @signal var #clearable: boolean;
+  @signal var #password: boolean;
+  @signal var #invalid: boolean;
+  @signal var #readonly: boolean;
+  @signal var #disabled: boolean;
+  @signal var #ancestorDisabled: boolean = false;
+  @signal var #leadingIcon: IconSource | null;
+  @signal var #trailingIcon: IconSource | null;
+  @signal var #leading: InputSlotContent | null;
+  @signal var #trailing: InputSlotContent | null;
+  @signal var #ariaLabel: String | null;
+  @signal var #ariaDescription: String | null;
+  @signal var #style: Style | null;
+
+  var #onChange: ((value: String) => void) | null;
+  var #onSubmit: ((value: String) => void) | null;
+  var #onClear: (() => void) | null;
+  var #onBlur: (() => void) | null;
+  #role: Role;
+  #line = new EditableLine('', '', true, true, false, ControlSize.Md);
+
+  new(value: String = '', placeholder: String = '', onChange: ((value: String) => void) | null = null, onSubmit: ((value: String) => void) | null = null, onClear: (() => void) | null = null, onBlur: (() => void) | null = null, size: ControlSize = ControlSize.Md, leadingIcon: IconSource | null = null, trailingIcon: IconSource | null = null, leading: InputSlotContent | null = null, trailing: InputSlotContent | null = null, clearable: boolean = false, password: boolean = false, invalid: boolean = false, readonly: boolean = false, disabled: boolean = false, ariaLabel: String | null = null, ariaDescription: String | null = null, role: Role = Role.TextInput, style: Style | null = null) : #text = value, #placeholder = placeholder, #onChange = onChange, #onSubmit = onSubmit, #onClear = onClear, #onBlur = onBlur, #size = size, #leadingIcon = leadingIcon, #trailingIcon = trailingIcon, #leading = leading, #trailing = trailing, #clearable = clearable, #password = password, #invalid = invalid, #readonly = readonly, #disabled = disabled, #ariaLabel = ariaLabel, #ariaDescription = ariaDescription, #role = role, #style = style, super() {
+    this.#syncLine();
+  }
+
+  value: String {
+    get {
+      return this.#text;
+    }
+    set(v) {
+      this.#text = v;
+      this.#syncLine();
+    }
+  }
+
+  placeholder: String {
+    get {
+      return this.#placeholder;
+    }
+    set(v) {
+      this.#placeholder = v;
+      this.#syncLine();
+    }
+  }
+
+  size: ControlSize {
+    get {
+      return this.#size;
+    }
+    set(v) {
+      this.#size = v;
+      this.#syncLine();
+    }
+  }
+
+  clearable: boolean {
+    get {
+      return this.#clearable;
+    }
+    set(v) {
+      this.#clearable = v;
+    }
+  }
+
+  password: boolean {
+    get {
+      return this.#password;
+    }
+    set(v) {
+      this.#password = v;
+      this.#syncLine();
+    }
+  }
+
+  invalid: boolean {
+    get {
+      return this.#invalid;
+    }
+    set(v) {
+      this.#invalid = v;
+    }
+  }
+
+  readonly: boolean {
+    get {
+      return this.#readonly;
+    }
+    set(v) {
+      this.#readonly = v;
+      this.#syncLine();
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+      this.#syncLine();
+    }
+  }
+
+  leadingIcon: IconSource | null {
+    get {
+      return this.#leadingIcon;
+    }
+    set(v) {
+      this.#leadingIcon = v;
+    }
+  }
+
+  trailingIcon: IconSource | null {
+    get {
+      return this.#trailingIcon;
+    }
+    set(v) {
+      this.#trailingIcon = v;
+    }
+  }
+
+  leading: InputSlotContent | null {
+    get {
+      return this.#leading;
+    }
+    set(v) {
+      this.#leading = v;
+    }
+  }
+
+  trailing: InputSlotContent | null {
+    get {
+      return this.#trailing;
+    }
+    set(v) {
+      this.#trailing = v;
+    }
+  }
+
+  ariaLabel: String | null {
+    get {
+      return this.#ariaLabel;
+    }
+    set(v) {
+      this.#ariaLabel = v;
+    }
+  }
+
+  ariaDescription: String | null {
+    get {
+      return this.#ariaDescription;
+    }
+    set(v) {
+      this.#ariaDescription = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  onChange: ((value: String) => void) | null {
+    get {
+      return this.#onChange;
+    }
+    set(v) {
+      this.#onChange = v;
+    }
+  }
+
+  onSubmit: ((value: String) => void) | null {
+    get {
+      return this.#onSubmit;
+    }
+    set(v) {
+      this.#onSubmit = v;
+    }
+  }
+
+  onClear: (() => void) | null {
+    get {
+      return this.#onClear;
+    }
+    set(v) {
+      this.#onClear = v;
+    }
+  }
+
+  onBlur: (() => void) | null {
+    get {
+      return this.#onBlur;
+    }
+    set(v) {
+      this.#onBlur = v;
+    }
+  }
+
+  /** Programmatically focus this input field. */
+  focus(): boolean {
+    if (this.#effectiveDisabled()) {
+      return false;
+    }
+    return this.focusAt(0 as u32);
+  }
+
+  #effectiveDisabled(): boolean {
+    return this.#disabled || this.#ancestorDisabled;
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchCondition(
+      0 as u32,
+      ancestorDisabledCond,
+      (holds) => {
+        this.#ancestorDisabled = holds;
+        this.#syncLine();
+      }
+    );
+  }
+
+  /** Clear the input value and notify `onChange` / `onClear`. */
+  clear(): void {
+    if (this.#effectiveDisabled() || this.#readonly || this.#text.isEmpty) {
+      return;
+    }
+    this.#text = '';
+    this.#syncLine();
+    this.#line.setSelection(0, 0);
+    let chg = this.#onChange;
+    if (chg != null) {
+      chg('');
+    }
+    let clr = this.#onClear;
+    if (clr != null) {
+      clr();
+    }
+  }
+
+  #displayText(): String {
+    if (!this.#password) {
+      return this.#text;
+    }
+    return repeatString('•', graphemeCount(this.#text));
+  }
+
+  #syncLine(): void {
+    untrack(
+      () => {
+        let effDisabled = this.#effectiveDisabled();
+        this.#line.displayText = this.#displayText();
+        this.#line.placeholder = this.#placeholder;
+        this.#line.showPlaceholder = this.#text.isEmpty;
+        this.#line.isEditable = !effDisabled && !this.#readonly;
+        this.#line.isDisabled = effDisabled;
+        this.#line.size = this.#size;
+      }
+    );
+  }
+
+  #editing(): Editing {
+    let text = this.#text;
+    let end = text.utf8.length;
+    return match (this.#line.currentSelection()) {
+      case (true, let dispAnchor, let dispFocus): {
+        if (!this.#password) {
+          new Editing(text, dispAnchor, dispFocus);
+        } else {
+          let masked = this.#displayText();
+          let anchorG = byteOffsetToGraphemeIndex(masked, dispAnchor);
+          let focusG = byteOffsetToGraphemeIndex(masked, dispFocus);
+          new Editing(
+            text,
+            graphemeIndexToByteOffset(text, anchorG),
+            graphemeIndexToByteOffset(text, focusG)
+          );
+        };
+      }
+      case (false, _, _): new Editing(text, end, end)
+    };
+  }
+
+  #setPlainSelection(anchor: i32, focus: i32): void {
+    if (!this.#password) {
+      this.#line.setSelection(anchor, focus);
+      return;
+    }
+    let masked = this.#displayText();
+    let anchorG = byteOffsetToGraphemeIndex(this.#text, anchor);
+    let focusG = byteOffsetToGraphemeIndex(this.#text, focus);
+    this.#line.setSelection(
+      graphemeIndexToByteOffset(masked, anchorG),
+      graphemeIndexToByteOffset(masked, focusG)
+    );
+  }
+
+  #containerStyle(): Style {
+    let h = controlHeightStyle(this.#size);
+    let p = controlPaddingStyle(this.#size);
+    var base = Style { ...inputContainerBaseStyle, ...h, ...p };
+    let extra = this.#style;
+    if (extra != null) {
+      base = Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  #semantics(): SemanticsProps {
+    let lbl = this.#ariaLabel ?? this.#placeholder;
+    let desc = this.#ariaDescription;
+    if (desc != null && !desc.isEmpty) {
+      return { role: this.#role, name: lbl, description: desc };
+    }
+    return { role: this.#role, name: lbl };
+  }
+
+  #renderLeading(): Mountable | null {
+    let custom = resolveSlot(this.#leading);
+    if (custom != null) {
+      return custom;
+    }
+    let iconSrc = this.#leadingIcon;
+    if (iconSrc != null) {
+      let col = if (this.#effectiveDisabled()) textDisabled else textMuted;
+      return @ui Box {
+        style: Style {
+          shrink: 0.0,
+
+          useProp(textColorProp, col)
+        },
+
+        $(new Icon(iconSrc, inputIconSize(this.#size)))
+      };
+    }
+    return null;
+  }
+
+  #renderClear(): Mountable | null {
+    if (!this.#clearable
+      || this.#effectiveDisabled()
+      || this.#readonly
+      || this.#text.isEmpty) {
+      return null;
+    }
+    return @ui Box {
+      style: clearButtonStyle,
+      focusable: true,
+      role: Role.Button,
+      ariaLabel: 'Clear',
+      onPointerDown: (e) => {
+        if (e.button == 0 as u8) {
+          this.clear();
+          this.focus();
+          return Answer.StopPropagation;
+        }
+        return Answer.Pass;
+      },
+      onKey: (e) => {
+        if (e.down && (e.key == 'Enter' || e.key == ' ')) {
+          this.clear();
+          this.focus();
+          return KeyAnswer.Used;
+        }
+        return KeyAnswer.Pass;
+      },
+
+      Icon { icon: iconClose, size: IconSize.Xs }
+    };
+  }
+
+  #renderTrailing(): Mountable | null {
+    let custom = resolveSlot(this.#trailing);
+    if (custom != null) {
+      return custom;
+    }
+    let iconSrc = this.#trailingIcon;
+    if (iconSrc != null) {
+      let col = if (this.#effectiveDisabled()) textDisabled else textMuted;
+      return @ui Box {
+        style: Style {
+          shrink: 0.0,
+
+          useProp(textColorProp, col)
+        },
+
+        $(new Icon(iconSrc, inputIconSize(this.#size)))
+      };
+    }
+    return null;
+  }
+
+  #onKey(event: KeyEvent): KeyAnswer {
+    if (!event.down || this.#effectiveDisabled()) {
+      return KeyAnswer.Pass;
+    }
+    if (this.#role == Role.SearchBox
+      && event.key == 'Escape'
+      && !this.#readonly
+      && !this.#text.isEmpty) {
+      this.clear();
+      return KeyAnswer.Used;
+    }
+    if (event.key == 'Enter') {
+      let sub = this.#onSubmit;
+      if (sub != null) {
+        sub(this.#text);
+      }
+      return KeyAnswer.Used;
+    }
+    let held = event.modifiers;
+    let before = this.#editing();
+    var next: Editing | null = null;
+    if (let Some {value} = event.text) {
+      if (this.#readonly) {
+        return KeyAnswer.Pass;
+      }
+      next = before.pressed(
+        {
+          key: event.key,
+          typed: oneLine(value),
+          shift: held.shift,
+          control: held.control,
+          alt: held.alt,
+          meta: held.meta
+        }
+      );
+    } else {
+      next = before.pressed(
+        {
+          key: event.key,
+          shift: held.shift,
+          control: held.control,
+          alt: held.alt,
+          meta: held.meta
+        }
+      );
+    }
+    if (next == null) {
+      return KeyAnswer.Pass;
+    }
+    if (this.#readonly && next.text != before.text) {
+      return KeyAnswer.Pass;
+    }
+    if (next.text != before.text) {
+      this.#text = next.text;
+      this.#syncLine();
+      let chg = this.#onChange;
+      if (chg != null) {
+        chg(next.text);
+      }
+    }
+    this.#setPlainSelection(next.anchor, next.focus);
+    return KeyAnswer.Used;
+  }
+
+  build(): TemplateInstance {
+    let effDisabled = this.#effectiveDisabled();
+    return @ui Box {
+      style: $(this.#containerStyle()),
+      focusable: true,
+      semantics: $(this.#semantics()),
+      tags: $(buildStateTags(effDisabled, this.#invalid, this.#readonly)),
+      onPointerDown: (e) => {
+        if (e.button == 0 as u8 && !this.#effectiveDisabled()) {
+          this.focusAt(0 as u32);
+        }
+        return Answer.Pass;
+      },
+      onBlur: () => {
+        let cb = this.#onBlur;
+        if (cb != null) {
+          cb();
+        }
+      },
+      onKey: (e) => this.#onKey(e),
+
+      $(this.#renderLeading())
+      $(this.#line)
+      $(this.#renderClear())
+      $(this.#renderTrailing())
+    };
+  }
+}
+
+/**
+ * Search field (`Role.SearchBox`) with leading search icon, clear button, and
+ * Escape-to-clear keyboard behavior.
+ */
+export class SearchInput extends View {
+  #input: TextInput;
+
+  new(value: String = '', placeholder: String = 'Search...', onChange: ((value: String) => void) | null = null, onSubmit: ((value: String) => void) | null = null, onClear: (() => void) | null = null, size: ControlSize = ControlSize.Md, disabled: boolean = false, readonly: boolean = false, invalid: boolean = false, ariaLabel: String | null = null, ariaDescription: String | null = null, style: Style | null = null) : #input = new TextInput(
+    value,
+    placeholder,
+    onChange,
+    onSubmit,
+    onClear,
+    null,
+    size,
+    iconSearch,
+    null,
+    null,
+    null,
+    true,
+    false,
+    invalid,
+    readonly,
+    disabled,
+    ariaLabel ?? placeholder,
+    ariaDescription,
+    Role.SearchBox,
+    style
+  ), super() {}
+
+  value: String {
+    get {
+      return this.#input.value;
+    }
+    set(v) {
+      this.#input.value = v;
+    }
+  }
+
+  placeholder: String {
+    get {
+      return this.#input.placeholder;
+    }
+    set(v) {
+      this.#input.placeholder = v;
+    }
+  }
+
+  size: ControlSize {
+    get {
+      return this.#input.size;
+    }
+    set(v) {
+      this.#input.size = v;
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#input.disabled;
+    }
+    set(v) {
+      this.#input.disabled = v;
+    }
+  }
+
+  readonly: boolean {
+    get {
+      return this.#input.readonly;
+    }
+    set(v) {
+      this.#input.readonly = v;
+    }
+  }
+
+  invalid: boolean {
+    get {
+      return this.#input.invalid;
+    }
+    set(v) {
+      this.#input.invalid = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#input.style;
+    }
+    set(v) {
+      this.#input.style = v;
+    }
+  }
+
+  focus(): boolean {
+    return this.#input.focus();
+  }
+
+  clear(): void {
+    this.#input.clear();
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style { align: Align.Stretch },
+
+      $(this.#input)
+    };
+  }
+}
+
+let stepperColumnStyle = Style {
+  axis: Axis.Column,
+  align: Align.Stretch,
+  justify: Justify.Center,
+  shrink: 0.0,
+  height: px(28.0),
+  width: px(24.0),
+  overflow: Overflow.Clip,
+
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusSm)
+};
+
+let stepperButtonStyle = Style {
+  grow: 1.0,
+  width: px(24.0),
+  justify: Justify.Center,
+  align: Align.Center,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+
+  useProp(backgroundProp, neutralFillSubtle)
+  useProp(textColorProp, textSecondary)
+  When(hovered) {
+    useProp(backgroundProp, neutralFillSoft)
+    useProp(textColorProp, textPrimary)
+  }
+  When(disabledAttr) {
+    cursor: Cursor.Default,
+
+    useProp(backgroundProp, neutralFillSubtle)
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let stepperSeamStyle = Style {
+  height: px(1.0),
+  width: px(24.0),
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+function parseStrictF64(text: String): inline (true, f64) | inline (false, _) {
+  let trimmed = text.trim();
+  if (trimmed.isEmpty) {
+    return (false, _);
+  }
+  let parsed = parseF64(trimmed);
+  if (isNaN(parsed)) {
+    return (false, _);
+  }
+  return (true, parsed);
+}
+
+/**
+ * Numeric spin-button input (`Role.SpinButton`) with stepper buttons,
+ * `ArrowUp`/`ArrowDown` stepping (`Shift` for `10 * step`), min/max clamping,
+ * and `valueNow`/`valueMin`/`valueMax`/`valueText` accessibility attributes.
+ */
+export class NumberInput extends View {
+  @signal var #currentValue: f64;
+  @signal var #min: Option<f64>;
+  @signal var #max: Option<f64>;
+  @signal var #step: f64;
+  @signal var #precision: i32;
+  @signal var #text: String;
+  @signal var #placeholder: String;
+  @signal var #size: ControlSize;
+  @signal var #disabled: boolean;
+  @signal var #ancestorDisabled: boolean = false;
+  @signal var #readonly: boolean;
+  @signal var #invalid: boolean;
+  @signal var #ariaLabel: String;
+  @signal var #ariaDescription: String | null;
+  @signal var #style: Style | null;
+
+  var #onChange: ((value: f64) => void) | null;
+  var #onSubmit: ((value: f64) => void) | null;
+  #line = new EditableLine('0', '', true, true, false, ControlSize.Md);
+
+  new(value: f64 = 0.0, min: Option<f64> = none, max: Option<f64> = none, step: f64 = 1.0, precision: i32 = 2, placeholder: String = '', onChange: ((value: f64) => void) | null = null, onSubmit: ((value: f64) => void) | null = null, size: ControlSize = ControlSize.Md, disabled: boolean = false, readonly: boolean = false, invalid: boolean = false, ariaLabel: String = 'Number input', ariaDescription: String | null = null, style: Style | null = null) : #currentValue = value, #min = min, #max = max, #step = if (step
+    > 0.0) step else 1.0, #precision = precision, #text = formatFloat(
+    value,
+    precision
+  ), #placeholder = placeholder, #onChange = onChange, #onSubmit = onSubmit, #size = size, #disabled = disabled, #readonly = readonly, #invalid = invalid, #ariaLabel = ariaLabel, #ariaDescription = ariaDescription, #style = style, super() {
+    untrack(
+      () => {
+        this.#currentValue = this.#clamp(value);
+        this.#text = formatFloat(this.#currentValue, this.#precision);
+        this.#syncLine();
+      }
+    );
+  }
+
+  value: f64 {
+    get {
+      return this.#currentValue;
+    }
+    set(v) {
+      let target = v;
+      untrack(
+        () => {
+          let clamped = this.#clamp(target);
+          this.#currentValue = clamped;
+          this.#text = formatFloat(clamped, this.#precision);
+          this.#syncLine();
+        }
+      );
+    }
+  }
+
+  min: Option<f64> {
+    get {
+      return this.#min;
+    }
+    set(v) {
+      this.#min = v;
+    }
+  }
+
+  max: Option<f64> {
+    get {
+      return this.#max;
+    }
+    set(v) {
+      this.#max = v;
+    }
+  }
+
+  step: f64 {
+    get {
+      return this.#step;
+    }
+    set(v) {
+      if (v > 0.0) {
+        this.#step = v;
+      }
+    }
+  }
+
+  precision: i32 {
+    get {
+      return this.#precision;
+    }
+    set(v) {
+      let nextPrec = v;
+      this.#precision = nextPrec;
+      untrack(
+        () => {
+          this.#text = formatFloat(this.#currentValue, nextPrec);
+          this.#syncLine();
+        }
+      );
+    }
+  }
+
+  size: ControlSize {
+    get {
+      return this.#size;
+    }
+    set(v) {
+      this.#size = v;
+      this.#syncLine();
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+      this.#syncLine();
+    }
+  }
+
+  readonly: boolean {
+    get {
+      return this.#readonly;
+    }
+    set(v) {
+      this.#readonly = v;
+      this.#syncLine();
+    }
+  }
+
+  invalid: boolean {
+    get {
+      return this.#invalid;
+    }
+    set(v) {
+      this.#invalid = v;
+    }
+  }
+
+  ariaLabel: String {
+    get {
+      return this.#ariaLabel;
+    }
+    set(v) {
+      this.#ariaLabel = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  onChange: ((value: f64) => void) | null {
+    get {
+      return this.#onChange;
+    }
+    set(v) {
+      this.#onChange = v;
+    }
+  }
+
+  onSubmit: ((value: f64) => void) | null {
+    get {
+      return this.#onSubmit;
+    }
+    set(v) {
+      this.#onSubmit = v;
+    }
+  }
+
+  focus(): boolean {
+    if (this.#effectiveDisabled()) {
+      return false;
+    }
+    return this.focusAt(0 as u32);
+  }
+
+  #effectiveDisabled(): boolean {
+    return this.#disabled || this.#ancestorDisabled;
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchCondition(
+      0 as u32,
+      ancestorDisabledCond,
+      (holds) => {
+        this.#ancestorDisabled = holds;
+        this.#syncLine();
+      }
+    );
+  }
+
+  #clamp(raw: f64): f64 {
+    var v = raw;
+    if (let Some {value as lo} = this.#min) {
+      if (v < lo) {
+        v = lo;
+      }
+    }
+    if (let Some {value as hi} = this.#max) {
+      if (v > hi) {
+        v = hi;
+      }
+    }
+    return v;
+  }
+
+  #syncLine(): void {
+    untrack(
+      () => {
+        let effDisabled = this.#effectiveDisabled();
+        this.#line.displayText = this.#text;
+        this.#line.placeholder = this.#placeholder;
+        this.#line.showPlaceholder = this.#text.isEmpty;
+        this.#line.isEditable = !effDisabled && !this.#readonly;
+        this.#line.isDisabled = effDisabled;
+        this.#line.size = this.#size;
+      }
+    );
+  }
+
+  #commitValue(nextVal: f64, notify: boolean = true): void {
+    let clamped = this.#clamp(nextVal);
+    let formatted = formatFloat(clamped, this.#precision);
+    let changed = clamped != this.#currentValue;
+    this.#currentValue = clamped;
+    this.#text = formatted;
+    this.#syncLine();
+    let end = formatted.utf8.length;
+    this.#line.setSelection(end, end);
+    if (notify && changed) {
+      let chg = this.#onChange;
+      if (chg != null) {
+        chg(clamped);
+      }
+    }
+  }
+
+  #commitText(): void {
+    if (let (true, parsed) = parseStrictF64(this.#text)) {
+      this.#commitValue(parsed, true);
+    } else {
+      this.#text = formatFloat(this.#currentValue, this.#precision);
+      this.#syncLine();
+    }
+  }
+
+  /** Step the numeric value by `deltaSteps * step` (clamped to `[min, max]`). */
+  stepBy(deltaSteps: f64): void {
+    if (this.#effectiveDisabled() || this.#readonly) {
+      return;
+    }
+    if (let (true, parsed) = parseStrictF64(this.#text)) {
+      this.#currentValue = this.#clamp(parsed);
+    }
+    this.#commitValue(this.#currentValue + deltaSteps * this.#step, true);
+  }
+
+  #editing(): Editing {
+    let end = this.#text.utf8.length;
+    return match (this.#line.currentSelection()) {
+      case (true, let anchor, let focus): new Editing(this.#text, anchor, focus)
+      case (false, _, _): new Editing(this.#text, end, end)
+    };
+  }
+
+  #onKey(event: KeyEvent): KeyAnswer {
+    if (!event.down || this.#effectiveDisabled()) {
+      return KeyAnswer.Pass;
+    }
+    let mult = if (event.modifiers.shift) 10.0 else 1.0;
+    if (event.key == 'ArrowUp') {
+      if (!this.#readonly) {
+        this.stepBy(mult);
+        return KeyAnswer.Used;
+      }
+      return KeyAnswer.Pass;
+    }
+    if (event.key == 'ArrowDown') {
+      if (!this.#readonly) {
+        this.stepBy(-mult);
+        return KeyAnswer.Used;
+      }
+      return KeyAnswer.Pass;
+    }
+    if (event.key == 'Enter') {
+      this.#commitText();
+      let sub = this.#onSubmit;
+      if (sub != null) {
+        sub(this.#currentValue);
+      }
+      return KeyAnswer.Used;
+    }
+    let held = event.modifiers;
+    let before = this.#editing();
+    var next: Editing | null = null;
+    if (let Some {value} = event.text) {
+      if (this.#readonly) {
+        return KeyAnswer.Pass;
+      }
+      next = before.pressed(
+        {
+          key: event.key,
+          typed: oneLine(value),
+          shift: held.shift,
+          control: held.control,
+          alt: held.alt,
+          meta: held.meta
+        }
+      );
+    } else {
+      next = before.pressed(
+        {
+          key: event.key,
+          shift: held.shift,
+          control: held.control,
+          alt: held.alt,
+          meta: held.meta
+        }
+      );
+    }
+    if (next == null) {
+      return KeyAnswer.Pass;
+    }
+    if (this.#readonly && next.text != before.text) {
+      return KeyAnswer.Pass;
+    }
+    if (next.text != before.text) {
+      this.#text = next.text;
+      this.#syncLine();
+      if (let (true, parsed) = parseStrictF64(next.text)) {
+        let clamped = this.#clamp(parsed);
+        if (clamped != this.#currentValue) {
+          this.#currentValue = clamped;
+          let chg = this.#onChange;
+          if (chg != null) {
+            chg(clamped);
+          }
+        }
+      }
+    }
+    this.#line.setSelection(next.anchor, next.focus);
+    return KeyAnswer.Used;
+  }
+
+  #containerStyle(): Style {
+    let h = controlHeightStyle(this.#size);
+    var base = Style {
+      ...inputContainerBaseStyle,
+      ...h,
+      padding: { left: 10.0, right: 4.0, y: 2.0 }
+    };
+    let extra = this.#style;
+    if (extra != null) {
+      base = Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  #semantics(): SemanticsProps {
+    let desc = this.#ariaDescription;
+    let valText = formatFloat(this.#currentValue, this.#precision);
+    if (let Some {value as lo} = this.#min) {
+      if (let Some {value as hi} = this.#max) {
+        if (desc != null) {
+          return {
+            role: Role.SpinButton,
+            name: this.#ariaLabel,
+            description: desc,
+            valueNow: this.#currentValue as f32,
+            valueMin: lo as f32,
+            valueMax: hi as f32,
+            valueText: valText
+          };
+        }
+        return {
+          role: Role.SpinButton,
+          name: this.#ariaLabel,
+          valueNow: this.#currentValue as f32,
+          valueMin: lo as f32,
+          valueMax: hi as f32,
+          valueText: valText
+        };
+      }
+    }
+    if (desc != null) {
+      return {
+        role: Role.SpinButton,
+        name: this.#ariaLabel,
+        description: desc,
+        valueNow: this.#currentValue as f32,
+        valueText: valText
+      };
+    }
+    return {
+      role: Role.SpinButton,
+      name: this.#ariaLabel,
+      valueNow: this.#currentValue as f32,
+      valueText: valText
+    };
+  }
+
+  build(): TemplateInstance {
+    let effDisabled = this.#effectiveDisabled();
+    return @ui Box {
+      style: $(this.#containerStyle()),
+      focusable: true,
+      semantics: $(this.#semantics()),
+      tags: $(buildStateTags(effDisabled, this.#invalid, this.#readonly)),
+      onPointerDown: (e) => {
+        if (e.button == 0 as u8 && !this.#effectiveDisabled()) {
+          this.focusAt(0 as u32);
+        }
+        return Answer.Pass;
+      },
+      onBlur: () => {
+        this.#commitText();
+      },
+      onKey: (e) => this.#onKey(e),
+
+      $(this.#line)
+      Box {
+        style: stepperColumnStyle,
+
+        Box {
+          style: stepperButtonStyle,
+          role: Role.Button,
+          ariaLabel: 'Increment',
+          tags: $(buildStateTags(effDisabled || this.#readonly)),
+          onPointerDown: (e) => {
+            if (e.button == 0 as u8
+              && !this.#effectiveDisabled()
+              && !this.#readonly) {
+              this.stepBy(1.0);
+              this.focusAt(0 as u32);
+              return Answer.StopPropagation;
+            }
+            return Answer.Pass;
+          },
+
+          Icon { icon: iconPlus, size: IconSize.Xs }
+        }
+        Box { style: stepperSeamStyle }
+        Box {
+          style: stepperButtonStyle,
+          role: Role.Button,
+          ariaLabel: 'Decrement',
+          tags: $(buildStateTags(effDisabled || this.#readonly)),
+          onPointerDown: (e) => {
+            if (e.button == 0 as u8
+              && !this.#effectiveDisabled()
+              && !this.#readonly) {
+              this.stepBy(-1.0);
+              this.focusAt(0 as u32);
+              return Answer.StopPropagation;
+            }
+            return Answer.Pass;
+          },
+
+          Icon { icon: iconMinus, size: IconSize.Xs }
+        }
+      }
+    };
+  }
+}

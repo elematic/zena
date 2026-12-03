@@ -1,0 +1,1264 @@
+/**
+ * Host-independent state and virtualization models for layout and data views:
+ * virtualized row windowing, single/multi selection, hierarchical tree
+ * flattening and WAI-ARIA APG keyboard navigation, sortable/filterable table
+ * projections, and Finder-style Miller column navigation.
+ */
+
+import {HashMap, HashSet, OrderedHashSet} from 'zena:collections';
+import {Hashable} from 'zena:core';
+import {ceil, floor} from 'zena:math';
+
+/** Clamps `value` into `[low, high]`. */
+function clampI32(value: i32, low: i32, high: i32): i32 {
+  return if (value < low) {
+    low;
+  } else if (value > high) {
+    high;
+  } else {
+    value;
+  };
+}
+
+/** Clamps `value` into `[low, high]`. */
+function clampF64(value: f64, low: f64, high: f64): f64 {
+  return if (value < low) {
+    low;
+  } else if (value > high) {
+    high;
+  } else {
+    value;
+  };
+}
+
+/**
+ * Visible index window and spacer heights for a fixed-height virtualized list.
+ *
+ * `startIndex` is inclusive and `endIndex` is exclusive (`0 <= startIndex <= endIndex <= itemCount`).
+ * `topSpacerPx + (endIndex - startIndex) * itemHeight + bottomSpacerPx == totalHeightPx`.
+ */
+export class VirtualRange(startIndex: i32, endIndex: i32, topSpacerPx: f64, bottomSpacerPx: f64, totalHeightPx: f64) {
+  /** Number of rendered items in `[startIndex, endIndex)`. */
+  visibleCount: i32 {
+    get {
+      return this.endIndex - this.startIndex;
+    }
+  }
+
+  /** Whether no items fall in the visible window. */
+  isEmpty: boolean {
+    get {
+      return this.startIndex >= this.endIndex;
+    }
+  }
+
+  /**
+   * Computes the visible item slice and spacer heights for `itemCount` rows of
+   * uniform `itemHeight` scrolled to `scrollY` inside a `viewportHeight` box.
+   */
+  static compute(itemCount: i32, itemHeight: f64, scrollY: f64, viewportHeight: f64, overscan: i32 = 2): VirtualRange {
+    return computeVirtualRange(
+      itemCount,
+      itemHeight,
+      scrollY,
+      viewportHeight,
+      overscan
+    );
+  }
+}
+
+/**
+ * Computes a `VirtualRange` from `(itemCount, itemHeight, scrollY, viewportHeight, overscan)`.
+ *
+ * Negative `scrollY`, `viewportHeight`, or `overscan` values clamp to zero, and
+ * non-positive `itemCount` or `itemHeight` yields an empty zero-height range.
+ */
+export function computeVirtualRange(itemCount: i32, itemHeight: f64, scrollY: f64, viewportHeight: f64, overscan: i32 = 2): VirtualRange {
+  if (itemCount <= 0 || itemHeight <= 0.0) {
+    return new VirtualRange(0, 0, 0.0, 0.0, 0.0);
+  }
+
+  let totalHeightPx = (itemCount as f64) * itemHeight;
+  let clampedScroll = clampF64(scrollY, 0.0, totalHeightPx);
+  let clampedViewport = if (viewportHeight > 0.0) viewportHeight else 0.0;
+  let clampedOverscan = if (overscan > 0) overscan else 0;
+
+  let rawStart = floor(clampedScroll / itemHeight) as i32;
+  let rawEnd = ceil((clampedScroll + clampedViewport) / itemHeight) as i32;
+
+  let startIndex = clampI32(rawStart - clampedOverscan, 0, itemCount);
+  let endIndex = if (clampedViewport == 0.0 && clampedOverscan == 0) {
+    startIndex;
+  } else {
+    clampI32(rawEnd + clampedOverscan, startIndex, itemCount);
+  };
+
+  let topSpacerPx = (startIndex as f64) * itemHeight;
+  let bottomSpacerPx = (itemCount - endIndex as f64) * itemHeight;
+  return new VirtualRange(
+    startIndex,
+    endIndex,
+    topSpacerPx,
+    bottomSpacerPx,
+    totalHeightPx
+  );
+}
+
+/** Selection cardinality policy for `SelectionModel`. */
+export enum SelectionMode {
+  Single,
+  Multiple
+}
+
+/**
+ * Single- and multi-select state with active focus and Shift-range anchor tracking.
+ *
+ * Preserves insertion order of selected keys via `OrderedHashSet`.
+ */
+export final class SelectionModel<K extends Hashable> {
+  mode: SelectionMode;
+  #selected = new OrderedHashSet<K>();
+  var #active: Option<K> = none;
+  var #anchor: Option<K> = none;
+
+  new(this.mode = SelectionMode.Multiple) {}
+
+  /** Number of currently selected keys. */
+  count: i32 {
+    get {
+      return this.#selected.size;
+    }
+  }
+
+  /** Whether no keys are selected. */
+  isEmpty: boolean {
+    get {
+      return this.#selected.size == 0;
+    }
+  }
+
+  /** The most recently focused or interacted key, if any. */
+  active: Option<K> {
+    get {
+      return this.#active;
+    }
+  }
+
+  /** The starting key for `rangeTo` (Shift+click) selection, if any. */
+  anchor: Option<K> {
+    get {
+      return this.#anchor;
+    }
+  }
+
+  /** Whether `key` is currently selected. */
+  isSelected(key: K): boolean {
+    return this.#selected.has(key);
+  }
+
+  /** Returns a snapshot of selected keys in insertion order. */
+  selectedKeys(): GrowableArray<K> {
+    let out = new GrowableArray<K>(this.#selected.size);
+    for (let key in this.#selected) {
+      out.push(key);
+    }
+    return out;
+  }
+
+  /** Moves the active indicator without modifying the selected set. */
+  setActive(key: Option<K>): void {
+    this.#active = key;
+  }
+
+  /** Replaces the selection with `key` and sets both `active` and `anchor` to `key`. */
+  click(key: K): void {
+    this.#selected.clear();
+    this.#selected.add(key);
+    this.#active = some(key);
+    this.#anchor = some(key);
+  }
+
+  /**
+   * Toggles `key` (Cmd/Ctrl+click).
+   *
+   * In `Single` mode, toggling an unselected key replaces the current selection;
+   * toggling the selected key clears the selection.
+   */
+  toggle(key: K): void {
+    if (this.mode == SelectionMode.Single) {
+      if (this.#selected.has(key)) {
+        this.#selected.delete(key);
+      } else {
+        this.#selected.clear();
+        this.#selected.add(key);
+      }
+      this.#active = some(key);
+      this.#anchor = some(key);
+      return;
+    }
+
+    if (this.#selected.has(key)) {
+      this.#selected.delete(key);
+    } else {
+      this.#selected.add(key);
+    }
+    this.#active = some(key);
+    this.#anchor = some(key);
+  }
+
+  /**
+   * Selects the contiguous range between `anchor` and `target` in `orderedKeys`
+   * (Shift+click). Keeps `anchor` fixed so subsequent `rangeTo` calls adjust
+   * from the same origin, and moves `active` to `target`.
+   *
+   * When `additive` is true (Cmd/Ctrl+Shift+click), existing selections outside
+   * the range are preserved. In `Single` mode this behaves like `click(target)`.
+   */
+  rangeTo(target: K, orderedKeys: Array<K>, additive: boolean = false): void {
+    if (this.mode == SelectionMode.Single) {
+      this.click(target);
+      return;
+    }
+
+    var targetIdx = -1;
+    var anchorIdx = -1;
+    let hasAnchor = if (let Some {value} = this.#anchor) {
+      for (let i in 0..orderedKeys.length) {
+        if (orderedKeys[i] == value) {
+          anchorIdx = i;
+          break;
+        }
+      }
+      anchorIdx >= 0;
+    } else {
+      false;
+    };
+
+    for (let i in 0..orderedKeys.length) {
+      if (orderedKeys[i] == target) {
+        targetIdx = i;
+        break;
+      }
+    }
+    if (targetIdx < 0) {
+      return;
+    }
+
+    if (!hasAnchor) {
+      if (!additive) {
+        this.#selected.clear();
+      }
+      this.#selected.add(target);
+      this.#anchor = some(target);
+      this.#active = some(target);
+      return;
+    }
+
+    let low = if (anchorIdx < targetIdx) anchorIdx else targetIdx;
+    let high = if (anchorIdx < targetIdx) targetIdx else anchorIdx;
+    if (!additive) {
+      this.#selected.clear();
+    }
+    for (let i in low..high + 1) {
+      this.#selected.add(orderedKeys[i]);
+    }
+    this.#active = some(target);
+  }
+
+  /**
+   * Selects every key in `orderedKeys`. No-op in `Single` mode so single-select
+   * models never hold multiple keys.
+   */
+  selectAll(orderedKeys: Array<K>): void {
+    if (this.mode == SelectionMode.Single) {
+      return;
+    }
+    this.#selected.clear();
+    for (let key in orderedKeys) {
+      this.#selected.add(key);
+    }
+    if (orderedKeys.length > 0) {
+      this.#anchor = some(orderedKeys[0]);
+      this.#active = some(orderedKeys[orderedKeys.length - 1]);
+    } else {
+      this.#anchor = none;
+      this.#active = none;
+    }
+  }
+
+  /** Clears all selected keys along with `active` and `anchor`. */
+  clear(): void {
+    this.#selected.clear();
+    this.#active = none;
+    this.#anchor = none;
+  }
+
+  /** Removes any selected, active, or anchor keys absent from `validKeys`. */
+  prune(validKeys: HashSet<K>): void {
+    let toRemove = new GrowableArray<K>();
+    for (let key in this.#selected) {
+      if (!validKeys.has(key)) {
+        toRemove.push(key);
+      }
+    }
+    for (let key in toRemove) {
+      this.#selected.delete(key);
+    }
+    if (let Some {value} = this.#active) {
+      if (!validKeys.has(value)) {
+        this.#active = none;
+      }
+    }
+    if (let Some {value} = this.#anchor) {
+      if (!validKeys.has(value)) {
+        this.#anchor = none;
+      }
+    }
+  }
+}
+
+/**
+ * A node in a hierarchical data structure shared by `TreeModel` and `MillerModel`.
+ *
+ * Set `hasLazyChildren` to true when a branch's children will be loaded on
+ * demand via `setChildren`.
+ */
+export final class TreeNode<T> {
+  id: String;
+  item: T;
+  var children: GrowableArray<TreeNode<T>>;
+  var hasLazyChildren: boolean;
+
+  new(this.id, this.item, children: GrowableArray<TreeNode<T>> | null = null, this.hasLazyChildren = false) : children = if (children
+    != null) children.toArray() else new GrowableArray<TreeNode<T>>() {}
+
+  /** Whether this node represents a branch (has loaded or lazy children). */
+  hasChildren: boolean {
+    get {
+      return this.children.length > 0 || this.hasLazyChildren;
+    }
+  }
+}
+
+/** A visible flattened row emitted by `TreeModel`. */
+export final class FlatTreeRow<T> {
+  id: String;
+  depth: i32;
+  hasChildren: boolean;
+  expanded: boolean;
+  item: T;
+  parentId: String | null;
+
+  new(this.id, this.depth, this.hasChildren, this.expanded, this.item, this.parentId = null) {}
+}
+
+/** WAI-ARIA APG navigation keys handled by `TreeModel`. */
+export enum TreeKey {
+  ArrowDown,
+  ArrowUp,
+  ArrowRight,
+  ArrowLeft,
+  Home,
+  End
+}
+
+/**
+ * Hierarchical tree state flattened into visible `FlatTreeRow<T>` entries with
+ * expansion management and WAI-ARIA APG keyboard navigation.
+ */
+export final class TreeModel<T> {
+  var #roots: GrowableArray<TreeNode<T>>;
+  #expanded = new HashSet<String>();
+  var #focusedId: String | null = null;
+  #rows = new GrowableArray<FlatTreeRow<T>>();
+  #rowIndexById = new HashMap<String, i32>();
+  #nodeById = new HashMap<String, TreeNode<T>>();
+  #parentById = new HashMap<String, String | null>();
+
+  new(roots: GrowableArray<TreeNode<T>> | null = null) : #roots = if (roots
+    != null) roots.toArray() else new GrowableArray<TreeNode<T>>() {
+    this.#rebuildIndex();
+    this.#rebuildRows();
+  }
+
+  /** Flattened visible rows in pre-order traversal order. */
+  rows: GrowableArray<FlatTreeRow<T>> {
+    get {
+      return this.#rows;
+    }
+  }
+
+  /** Number of currently visible flattened rows. */
+  rowCount: i32 {
+    get {
+      return this.#rows.length;
+    }
+  }
+
+  /** ID of the currently focused row, or `null` when none is focused. */
+  focusedId: String | null {
+    get {
+      return this.#focusedId;
+    }
+  }
+
+  /** Visible row index of `focusedId`, or `-1` if no row is focused. */
+  focusedIndex: i32 {
+    get {
+      let id = this.#focusedId;
+      if (id == null) {
+        return -1;
+      }
+      return this.#rowIndexById.get(id) ?? -1;
+    }
+  }
+
+  /** Returns the currently focused `FlatTreeRow`, or `null` if none is focused. */
+  focusedRow(): FlatTreeRow<T> | null {
+    let idx = this.focusedIndex;
+    if (idx < 0) {
+      return null;
+    }
+    return this.#rows[idx];
+  }
+
+  /** Replaces the root nodes while keeping expansion and focus for nodes still present. */
+  setRoots(roots: GrowableArray<TreeNode<T>>): void {
+    this.#roots = roots.toArray();
+    this.#rebuildIndex();
+    this.#pruneExpanded();
+    this.#rebuildRows();
+    this.#ensureFocusVisible(null);
+  }
+
+  /**
+   * Replaces the children of node `parentId` (used for lazy branch loading) and
+   * clears its `hasLazyChildren` flag. Returns false if `parentId` is not found.
+   */
+  setChildren(parentId: String, children: GrowableArray<TreeNode<T>>): boolean {
+    if (let (true, node) = this.#nodeById.get(parentId)) {
+      node.children = children.toArray();
+      node.hasLazyChildren = false;
+      this.#rebuildIndex();
+      this.#pruneExpanded();
+      this.#rebuildRows();
+      this.#ensureFocusVisible(parentId);
+      return true;
+    }
+    return false;
+  }
+
+  /** Whether node `id` is currently expanded. */
+  isExpanded(id: String): boolean {
+    return this.#expanded.has(id);
+  }
+
+  /** Expands `id` if it exists, has children, and is currently collapsed. */
+  expand(id: String): boolean {
+    if (let (true, node) = this.#nodeById.get(id)) {
+      if (!node.hasChildren || this.#expanded.has(id)) {
+        return false;
+      }
+      this.#expanded.add(id);
+      this.#rebuildRows();
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Collapses `id` if expanded. If the focused node was a hidden descendant of
+   * `id`, focus moves to `id`.
+   */
+  collapse(id: String): boolean {
+    if (!this.#expanded.delete(id)) {
+      return false;
+    }
+    this.#rebuildRows();
+    this.#ensureFocusVisible(id);
+    return true;
+  }
+
+  /** Toggles expansion of `id`. Returns true if the expansion state changed. */
+  toggle(id: String): boolean {
+    if (this.#expanded.has(id)) {
+      return this.collapse(id);
+    }
+    return this.expand(id);
+  }
+
+  /** Expands every branch node in the tree. */
+  expandAll(): void {
+    for (let {key, value} in this.#nodeById) {
+      if (value.hasChildren) {
+        this.#expanded.add(key);
+      }
+    }
+    this.#rebuildRows();
+  }
+
+  /** Collapses every branch node in the tree, lifting focus to a visible root ancestor if needed. */
+  collapseAll(): void {
+    if (this.#expanded.size == 0) {
+      return;
+    }
+    this.#expanded.clear();
+    this.#rebuildRows();
+    this.#ensureFocusVisible(null);
+  }
+
+  /** Sets focus to `id` if it is currently visible (or clears focus when `null`). */
+  focus(id: String | null): boolean {
+    if (id == null) {
+      this.#focusedId = null;
+      return true;
+    }
+    if (this.#rowIndexById.has(id)) {
+      this.#focusedId = id;
+      return true;
+    }
+    return false;
+  }
+
+  /** Expands all ancestors of `id` and focuses `id`. Returns false if `id` is unknown. */
+  reveal(id: String): boolean {
+    if (!this.#nodeById.has(id)) {
+      return false;
+    }
+    var cur: String | null = this.#parentById.get(id) ?? null;
+    var changed = false;
+    while (cur != null) {
+      if (this.#expanded.add(cur)) {
+        changed = true;
+      }
+      cur = this.#parentById.get(cur) ?? null;
+    }
+    if (changed) {
+      this.#rebuildRows();
+    }
+    this.#focusedId = id;
+    return true;
+  }
+
+  /**
+   * Handles a WAI-ARIA APG tree navigation key and returns the resulting `focusedId`.
+   *
+   * - `ArrowDown` / `ArrowUp`: move to next / previous visible row.
+   * - `ArrowRight`: on a closed parent, expand it; on an open parent with loaded
+   *   children, move focus to its first child; on a leaf, do nothing.
+   * - `ArrowLeft`: on an open parent, collapse it; on a closed parent or leaf
+   *   with a parent, move focus to the parent.
+   * - `Home` / `End`: move focus to the first / last visible row.
+   */
+  handleKey(key: TreeKey): String | null {
+    if (this.#rows.length == 0) {
+      this.#focusedId = null;
+      return null;
+    }
+
+    let idx = this.focusedIndex;
+    if (idx < 0) {
+      let initial = if (key == TreeKey.End) {
+        this.#rows[this.#rows.length - 1].id;
+      } else {
+        this.#rows[0].id;
+      };
+      this.#focusedId = initial;
+      return initial;
+    }
+
+    match (key) {
+      case TreeKey.ArrowDown: {
+        if (idx + 1 < this.#rows.length) {
+          this.#focusedId = this.#rows[idx + 1].id;
+        };
+      }
+      case TreeKey.ArrowUp: {
+        if (idx > 0) {
+          this.#focusedId = this.#rows[idx - 1].id;
+        };
+      }
+      case TreeKey.Home: {
+        this.#focusedId = this.#rows[0].id;
+      }
+      case TreeKey.End: {
+        this.#focusedId = this.#rows[this.#rows.length - 1].id;
+      }
+      case TreeKey.ArrowRight: {
+        let row = this.#rows[idx];
+        if (row.hasChildren) {
+          if (!row.expanded) {
+            this.expand(row.id);
+          } else if (idx + 1 < this.#rows.length
+            && this.#rows[idx + 1].depth > row.depth) {
+            this.#focusedId = this.#rows[idx + 1].id;
+          };
+        };
+      }
+      case TreeKey.ArrowLeft: {
+        let row = this.#rows[idx];
+        if (row.hasChildren && row.expanded) {
+          this.collapse(row.id);
+        } else {
+          let parent = row.parentId;
+          if (parent != null && this.#rowIndexById.has(parent)) {
+            this.#focusedId = parent;
+          };
+        };
+      }
+    };
+    return this.#focusedId;
+  }
+
+  /** Dispatches a DOM/host key name (`'ArrowDown'`, `'Home'`, etc.) to `handleKey`. */
+  handleKeyName(keyName: String): inline (true, String | null) | inline (false, _) {
+    return match (keyName) {
+      case 'ArrowDown': (true, this.handleKey(TreeKey.ArrowDown))
+      case 'ArrowUp': (true, this.handleKey(TreeKey.ArrowUp))
+      case 'ArrowRight': (true, this.handleKey(TreeKey.ArrowRight))
+      case 'ArrowLeft': (true, this.handleKey(TreeKey.ArrowLeft))
+      case 'Home': (true, this.handleKey(TreeKey.Home))
+      case 'End': (true, this.handleKey(TreeKey.End))
+      case _: (false, _)
+    };
+  }
+
+  #rebuildIndex(): void {
+    this.#nodeById.clear();
+    this.#parentById.clear();
+    for (let root in this.#roots) {
+      this.#indexSubtree(root, null);
+    }
+  }
+
+  #indexSubtree(node: TreeNode<T>, parentId: String | null): void {
+    this.#nodeById[node.id] = node;
+    this.#parentById[node.id] = parentId;
+    for (let child in node.children) {
+      this.#indexSubtree(child, node.id);
+    }
+  }
+
+  #pruneExpanded(): void {
+    let stale = new GrowableArray<String>();
+    for (let id in this.#expanded) {
+      if (let (true, node) = this.#nodeById.get(id)) {
+        if (!node.hasChildren) {
+          stale.push(id);
+        }
+      } else {
+        stale.push(id);
+      }
+    }
+    for (let id in stale) {
+      this.#expanded.delete(id);
+    }
+  }
+
+  #rebuildRows(): void {
+    this.#rows.clear();
+    this.#rowIndexById.clear();
+    for (let root in this.#roots) {
+      this.#appendVisible(root, 0, null);
+    }
+  }
+
+  #appendVisible(node: TreeNode<T>, depth: i32, parentId: String | null): void {
+    let hasChildren = node.hasChildren;
+    let expanded = hasChildren && this.#expanded.has(node.id);
+    this.#rowIndexById[node.id] = this.#rows.length;
+    this.#rows.push(
+      new FlatTreeRow<T>(
+        node.id,
+        depth,
+        hasChildren,
+        expanded,
+        node.item,
+        parentId
+      )
+    );
+    if (expanded) {
+      for (let child in node.children) {
+        this.#appendVisible(child, depth + 1, node.id);
+      }
+    }
+  }
+
+  #ensureFocusVisible(fallbackId: String | null): void {
+    let focused = this.#focusedId;
+    if (focused == null || this.#rowIndexById.has(focused)) {
+      return;
+    }
+    if (fallbackId != null && this.#rowIndexById.has(fallbackId)) {
+      this.#focusedId = fallbackId;
+      return;
+    }
+    var cur: String | null = this.#parentById.get(focused) ?? null;
+    while (cur != null) {
+      if (this.#rowIndexById.has(cur)) {
+        this.#focusedId = cur;
+        return;
+      }
+      cur = this.#parentById.get(cur) ?? null;
+    }
+    this.#focusedId = if (this.#rows.length > 0) this.#rows[0].id else null;
+  }
+}
+
+/** Sort order for a table column. */
+export enum SortDirection {
+  None,
+  Asc,
+  Desc
+}
+
+/** An active sort entry pairing a column ID with its direction. */
+export class SortSpec(columnId: String, direction: SortDirection)
+
+/** Clamps `minWidth` to be non-negative. */
+function normalizedMinWidth(minWidth: f64): f64 {
+  return if (minWidth < 0.0) 0.0 else minWidth;
+}
+
+/** Clamps `maxWidth` to be at least the non-negative `minWidth`. */
+function normalizedMaxWidth(minWidth: f64, maxWidth: f64) {
+  let minW = normalizedMinWidth(minWidth);
+  return if (maxWidth < minW) minW else maxWidth;
+}
+
+/** Column configuration and mutable width state for `TableModel`. */
+export final class TableColumn<T> {
+  id: String;
+  var width: f64;
+  minWidth: f64;
+  maxWidth: f64;
+  sortable: boolean;
+  resizable: boolean;
+  compare: ((a: T, b: T) => i32) | null;
+
+  new(this.id, width: f64 = 120.0, minWidth: f64 = 48.0, maxWidth: f64 = 1000.0, this.sortable = true, this.resizable = true, this.compare = null) : minWidth = normalizedMinWidth(
+    minWidth
+  ), maxWidth = normalizedMaxWidth(
+    minWidth,
+    maxWidth
+  ), width = clampF64(
+    width,
+    normalizedMinWidth(minWidth),
+    normalizedMaxWidth(minWidth, maxWidth)
+  ) {}
+}
+
+/**
+ * Sortable, filterable, and column-resizable table projection model.
+ *
+ * Maintains original row data untouched and exposes `visibleIndices` (a stable
+ * filtered and sorted projection of original row indices) so views can
+ * virtualize over `visibleRowCount` without copying row objects.
+ */
+export final class TableModel<T> {
+  #columns: GrowableArray<TableColumn<T>>;
+  #columnById = new HashMap<String, TableColumn<T>>();
+  var #rows: GrowableArray<T>;
+  #sorts = new GrowableArray<SortSpec>();
+  var #filter: ((row: T, originalIndex: i32) => boolean) | null = null;
+  #projectedIndices = new GrowableArray<i32>();
+
+  new(columns: GrowableArray<TableColumn<T>>, rows: GrowableArray<T> | null = null) : #columns = columns.toArray(), #rows = if (rows
+    != null) rows.toArray() else new GrowableArray<T>() {
+    for (let col in this.#columns) {
+      this.#columnById[col.id] = col;
+    }
+    this.#recomputeProjection();
+  }
+
+  /** Configured columns in display order. */
+  columns: GrowableArray<TableColumn<T>> {
+    get {
+      return this.#columns;
+    }
+  }
+
+  /** Underlying unfiltered rows. */
+  rows: GrowableArray<T> {
+    get {
+      return this.#rows;
+    }
+  }
+
+  /** Total number of unfiltered rows. */
+  rowCount: i32 {
+    get {
+      return this.#rows.length;
+    }
+  }
+
+  /** Number of rows visible after filtering. */
+  visibleRowCount: i32 {
+    get {
+      return this.#projectedIndices.length;
+    }
+  }
+
+  /** Filtered and sorted indices into `rows`. */
+  visibleIndices: GrowableArray<i32> {
+    get {
+      return this.#projectedIndices;
+    }
+  }
+
+  /** Active sort specifications in priority order. */
+  sorts: GrowableArray<SortSpec> {
+    get {
+      return this.#sorts;
+    }
+  }
+
+  /** Sum of all current column widths in pixels. */
+  totalWidth: f64 {
+    get {
+      var sum = 0.0;
+      for (let col in this.#columns) {
+        sum += col.width;
+      }
+      return sum;
+    }
+  }
+
+  /** Returns the row at `visibleIndex` in the filtered/sorted projection. */
+  rowAt(visibleIndex: i32): T {
+    return this.#rows[this.#projectedIndices[visibleIndex]];
+  }
+
+  /** Returns the original index in `rows` corresponding to `visibleIndex`. */
+  originalIndexAt(visibleIndex: i32): i32 {
+    return this.#projectedIndices[visibleIndex];
+  }
+
+  /** Replaces the backing rows and recomputes the filtered/sorted projection. */
+  setRows(rows: GrowableArray<T>): void {
+    this.#rows = rows.toArray();
+    this.#recomputeProjection();
+  }
+
+  /** Sets or clears (`null`) the row filter predicate and recomputes the projection. */
+  setFilter(predicate: ((row: T, originalIndex: i32) => boolean) | null): void {
+    this.#filter = predicate;
+    this.#recomputeProjection();
+  }
+
+  /** Returns the active `SortDirection` for `columnId`, or `SortDirection.None`. */
+  sortDirection(columnId: String): SortDirection {
+    for (let spec in this.#sorts) {
+      if (spec.columnId == columnId) {
+        return spec.direction;
+      }
+    }
+    return SortDirection.None;
+  }
+
+  /**
+   * Cycles `columnId` through `None -> Asc -> Desc -> None`.
+   *
+   * When `multi` is false, clears other columns' sorts. When `multi` is true,
+   * preserves other active sort columns in priority order.
+   */
+  toggleSort(columnId: String, multi: boolean = false): SortDirection {
+    let col = this.#columnById.get(columnId) ?? null;
+    if (col == null || !col.sortable) {
+      return SortDirection.None;
+    }
+
+    let current = this.sortDirection(columnId);
+    let next = match (current) {
+      case SortDirection.None: SortDirection.Asc
+      case SortDirection.Asc: SortDirection.Desc
+      case SortDirection.Desc: SortDirection.None
+    };
+
+    if (!multi) {
+      this.#sorts.clear();
+      if (next != SortDirection.None) {
+        this.#sorts.push(new SortSpec(columnId, next));
+      }
+    } else {
+      var foundIdx = -1;
+      for (let i in 0..this.#sorts.length) {
+        if (this.#sorts[i].columnId == columnId) {
+          foundIdx = i;
+          break;
+        }
+      }
+      if (next == SortDirection.None) {
+        if (foundIdx >= 0) {
+          let kept = new GrowableArray<SortSpec>(this.#sorts.length - 1);
+          for (let i in 0..this.#sorts.length) {
+            if (i != foundIdx) {
+              kept.push(this.#sorts[i]);
+            }
+          }
+          this.#sorts.clear();
+          for (let spec in kept) {
+            this.#sorts.push(spec);
+          }
+        }
+      } else if (foundIdx >= 0) {
+        this.#sorts[foundIdx] = new SortSpec(columnId, next);
+      } else {
+        this.#sorts.push(new SortSpec(columnId, next));
+      }
+    }
+
+    this.#recomputeProjection();
+    return next;
+  }
+
+  /** Sets the active sort stack explicitly and recomputes the projection. */
+  setSort(specs: Array<SortSpec>): void {
+    this.#sorts.clear();
+    let seen = new HashSet<String>();
+    for (let spec in specs) {
+      if (spec.direction == SortDirection.None || seen.has(spec.columnId)) {
+        continue;
+      }
+      if (let (true, col) = this.#columnById.get(spec.columnId)) {
+        if (col.sortable) {
+          this.#sorts.push(spec);
+          seen.add(spec.columnId);
+        }
+      }
+    }
+    this.#recomputeProjection();
+  }
+
+  /** Clears all active sorts and restores original filtered row order. */
+  clearSort(): void {
+    if (this.#sorts.length == 0) {
+      return;
+    }
+    this.#sorts.clear();
+    this.#recomputeProjection();
+  }
+
+  /**
+   * Resizes `columnId` to `requestedWidth`, clamping into `[minWidth, maxWidth]`.
+   * Returns the resulting width (unchanged if non-resizable, or `0.0` if unknown).
+   */
+  resizeColumn(columnId: String, requestedWidth: f64): f64 {
+    if (let (true, col) = this.#columnById.get(columnId)) {
+      if (!col.resizable) {
+        return col.width;
+      }
+      col.width = clampF64(requestedWidth, col.minWidth, col.maxWidth);
+      return col.width;
+    }
+    return 0.0;
+  }
+
+  /** Returns the current width of `columnId`, or `0.0` if unknown. */
+  columnWidth(columnId: String): f64 {
+    if (let (true, col) = this.#columnById.get(columnId)) {
+      return col.width;
+    }
+    return 0.0;
+  }
+
+  #recomputeProjection(): void {
+    this.#projectedIndices.clear();
+    let filter = this.#filter;
+    for (let i in 0..this.#rows.length) {
+      if (filter == null || filter(this.#rows[i], i)) {
+        this.#projectedIndices.push(i);
+      }
+    }
+    if (this.#sorts.length == 0 || this.#projectedIndices.length <= 1) {
+      return;
+    }
+    this.#projectedIndices.sort(
+      (idxA, idxB) => {
+        let rowA = this.#rows[idxA];
+        let rowB = this.#rows[idxB];
+        for (let spec in this.#sorts) {
+          if (let (true, col) = this.#columnById.get(spec.columnId)) {
+            let cmp = col.compare;
+            if (cmp != null) {
+              let order = cmp(rowA, rowB);
+              if (order != 0) {
+                return if (spec.direction
+                  == SortDirection.Desc) 0 - order else order;
+              }
+            }
+          }
+        }
+        return idxA - idxB;
+      }
+    );
+  }
+}
+
+/** A single visible column inside `MillerModel`. */
+export final class MillerColumn<T> {
+  depth: i32;
+  parentId: String | null;
+  var items: GrowableArray<TreeNode<T>>;
+  var selectedIndex: i32;
+
+  new(this.depth, this.parentId, items: GrowableArray<TreeNode<T>>, this.selectedIndex = -1) : items = items {}
+
+  /** Currently selected node in this column, or `null` when nothing is selected. */
+  selectedNode: TreeNode<T> | null {
+    get {
+      if (this.selectedIndex < 0 || this.selectedIndex >= this.items.length) {
+        return null;
+      }
+      return this.items[this.selectedIndex];
+    }
+  }
+}
+
+/** Directional keys handled by `MillerModel`. */
+export enum MillerKey {
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  ArrowDown
+}
+
+/**
+ * macOS Finder-style multi-column browser state.
+ *
+ * Selecting a branch node pushes or replaces the subsequent column with that
+ * branch's children; selecting a leaf node truncates subsequent columns and
+ * exposes the leaf via `previewNode`.
+ */
+export final class MillerModel<T> {
+  #columns = new GrowableArray<MillerColumn<T>>();
+  var #activeColumnIndex = 0;
+  var #previewNode: TreeNode<T> | null = null;
+
+  new(roots: GrowableArray<TreeNode<T>> | null = null) {
+    let items = if (roots
+      != null) roots.toArray() else new GrowableArray<TreeNode<T>>();
+    this.#columns.push(new MillerColumn<T>(0, null, items, -1));
+  }
+
+  /** Visible columns from root (depth 0) to deepest open branch. */
+  columns: GrowableArray<MillerColumn<T>> {
+    get {
+      return this.#columns;
+    }
+  }
+
+  /** Number of currently open columns (always at least 1). */
+  columnCount: i32 {
+    get {
+      return this.#columns.length;
+    }
+  }
+
+  /** Index of the column holding keyboard focus. */
+  activeColumnIndex: i32 {
+    get {
+      return this.#activeColumnIndex;
+    }
+  }
+
+  /** The currently focused column. */
+  activeColumn: MillerColumn<T> {
+    get {
+      return this.#columns[this.#activeColumnIndex];
+    }
+  }
+
+  /** The selected leaf node to show in a preview pane, or `null` when none or a branch is selected. */
+  previewNode: TreeNode<T> | null {
+    get {
+      return this.#previewNode;
+    }
+  }
+
+  /** Chain of selected nodes from column 0 through the deepest column with a selection. */
+  selectedPath(): GrowableArray<TreeNode<T>> {
+    let path = new GrowableArray<TreeNode<T>>(this.#columns.length);
+    for (let col in this.#columns) {
+      let node = col.selectedNode;
+      if (node == null) {
+        break;
+      }
+      path.push(node);
+    }
+    return path;
+  }
+
+  /** Replaces the root items and resets to a single unselected root column. */
+  setRoots(roots: GrowableArray<TreeNode<T>>): void {
+    this.#columns.clear();
+    this.#columns.push(new MillerColumn<T>(0, null, roots.toArray(), -1));
+    this.#activeColumnIndex = 0;
+    this.#previewNode = null;
+  }
+
+  /**
+   * Selects `itemIndex` inside `columnIndex`, truncating all columns after
+   * `columnIndex`. Branches open a new child column; leaves set `previewNode`.
+   */
+  select(columnIndex: i32, itemIndex: i32): boolean {
+    if (columnIndex < 0 || columnIndex >= this.#columns.length) {
+      return false;
+    }
+    let col = this.#columns[columnIndex];
+    if (itemIndex < 0 || itemIndex >= col.items.length) {
+      return false;
+    }
+
+    this.#truncateAfter(columnIndex);
+    col.selectedIndex = itemIndex;
+    this.#activeColumnIndex = columnIndex;
+
+    let node = col.items[itemIndex];
+    if (node.hasChildren) {
+      this.#previewNode = null;
+      this.#columns.push(
+        new MillerColumn<T>(columnIndex + 1, node.id, node.children, -1)
+      );
+    } else {
+      this.#previewNode = node;
+    }
+    return true;
+  }
+
+  /** Selects the item with matching `id` inside `columnIndex`. */
+  selectById(columnIndex: i32, id: String): boolean {
+    if (columnIndex < 0 || columnIndex >= this.#columns.length) {
+      return false;
+    }
+    let items = this.#columns[columnIndex].items;
+    for (let i in 0..items.length) {
+      if (items[i].id == id) {
+        return this.select(columnIndex, i);
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Updates the children of a branch node currently open in the column path
+   * (for lazy child loading). Returns true if a matching open branch was found.
+   */
+  setChildren(parentId: String, children: GrowableArray<TreeNode<T>>): boolean {
+    let nextItems = children.toArray();
+    for (let i in 0..this.#columns.length) {
+      let col = this.#columns[i];
+      if (col.parentId == parentId) {
+        col.items = nextItems;
+        col.selectedIndex = -1;
+        this.#truncateAfter(i);
+        if (this.#activeColumnIndex > i) {
+          this.#activeColumnIndex = i;
+        }
+        this.#previewNode = null;
+        if (i > 0) {
+          let parentNode = this.#columns[i - 1].selectedNode;
+          if (parentNode != null && parentNode.id == parentId) {
+            parentNode.children = nextItems;
+            parentNode.hasLazyChildren = false;
+          }
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Handles directional keyboard navigation across columns and items.
+   *
+   * - `ArrowDown` / `ArrowUp`: move selection within the active column.
+   * - `ArrowRight`: enter the open child column and select its first item if any.
+   * - `ArrowLeft`: return focus to the parent column, clearing the child column's selection.
+   */
+  handleKey(key: MillerKey): boolean {
+    return match (key) {
+      case MillerKey.ArrowDown: {
+        let col = this.#columns[this.#activeColumnIndex];
+        if (col.items.length == 0) {
+          false;
+        } else {
+          let nextIdx = if (col.selectedIndex < 0) {
+            0;
+          } else if (col.selectedIndex + 1 < col.items.length) {
+            col.selectedIndex + 1;
+          } else {
+            col.selectedIndex;
+          };
+          if (nextIdx == col.selectedIndex) {
+            false;
+          } else {
+            this.select(this.#activeColumnIndex, nextIdx);
+          };
+        };
+      }
+      case MillerKey.ArrowUp: {
+        let col = this.#columns[this.#activeColumnIndex];
+        if (col.items.length == 0) {
+          false;
+        } else {
+          let nextIdx = if (col.selectedIndex < 0) {
+            0;
+          } else if (col.selectedIndex > 0) {
+            col.selectedIndex - 1;
+          } else {
+            0;
+          };
+          if (nextIdx == col.selectedIndex) {
+            false;
+          } else {
+            this.select(this.#activeColumnIndex, nextIdx);
+          };
+        };
+      }
+      case MillerKey.ArrowRight: {
+        if (this.#activeColumnIndex + 1 >= this.#columns.length) {
+          false;
+        } else {
+          let nextColIdx = this.#activeColumnIndex + 1;
+          let nextCol = this.#columns[nextColIdx];
+          this.#activeColumnIndex = nextColIdx;
+          if (nextCol.items.length > 0 && nextCol.selectedIndex < 0) {
+            this.select(nextColIdx, 0);
+          } else {
+            true;
+          };
+        };
+      }
+      case MillerKey.ArrowLeft: {
+        if (this.#activeColumnIndex <= 0) {
+          false;
+        } else {
+          let childCol = this.#columns[this.#activeColumnIndex];
+          childCol.selectedIndex = -1;
+          this.#truncateAfter(this.#activeColumnIndex);
+          this.#activeColumnIndex -= 1;
+          this.#previewNode = null;
+          true;
+        };
+      }
+    };
+  }
+
+  /** Dispatches a DOM/host key name (`'ArrowLeft'`, `'ArrowRight'`, `'ArrowUp'`, `'ArrowDown'`). */
+  handleKeyName(keyName: String): boolean {
+    return match (keyName) {
+      case 'ArrowLeft': this.handleKey(MillerKey.ArrowLeft)
+      case 'ArrowRight': this.handleKey(MillerKey.ArrowRight)
+      case 'ArrowUp': this.handleKey(MillerKey.ArrowUp)
+      case 'ArrowDown': this.handleKey(MillerKey.ArrowDown)
+      case _: false
+    };
+  }
+
+  #truncateAfter(columnIndex: i32): void {
+    while (this.#columns.length > columnIndex + 1) {
+      this.#columns.pop();
+    }
+  }
+}

@@ -1,0 +1,604 @@
+/**
+ * Project file dataset, workspace diagnostics, and Explorer/Mail hierarchy
+ * backing the Wave 4 Track C Zed Workbench and MillerColumns Explorer modes.
+ */
+
+import {Option, none, some} from 'zena:core';
+import {TreeNode} from 'zenafx-ui/data_model';
+import {
+  CodeDiagnostic,
+  DiagnosticSeverity,
+  FlatTreeRow,
+  IconSource,
+  LineIndex,
+  SyntaxLanguage,
+  iconBell,
+  iconFileCode,
+  iconFileJson,
+  iconFileMarkdown,
+  iconFileZena,
+  iconFolder,
+  iconFolderOpen,
+  iconSettings,
+} from 'zenafx-ui';
+
+/** Top-level sub-mode rendered inside `ZedSection`. */
+export enum ZedWorkspaceMode {
+  Ide,
+  Explorer
+}
+
+/** Editable project file displayed in the IDE `TreeView`, `Tabs`, and `CodeEditor`. */
+export class ProjectFile {
+  id: String;
+  name: String;
+  path: String;
+  isFolder: boolean;
+  language: Option<SyntaxLanguage>;
+  languageLabel: String;
+  initialText: String;
+  var text: String;
+  var dirty: boolean = false;
+  diagnostics: Array<CodeDiagnostic>;
+
+  new(this.id, this.name, this.path, this.isFolder, this.language, this.languageLabel, this.initialText, this.diagnostics = []) : text = initialText {}
+}
+
+/** Diagnostic row displayed in the Problems `DataTable` and jumpable in `CodeEditor`. */
+export final class WorkspaceDiagnostic {
+  id: String;
+  fileId: String;
+  filePath: String;
+  severity: DiagnosticSeverity;
+  severityLabel: String;
+  line: i32;
+  col: i32;
+  startOffset: i32;
+  endOffset: i32;
+  code: String;
+  message: String;
+
+  new(this.id, this.fileId, this.filePath, this.severity, this.severityLabel, this.line, this.col, this.startOffset, this.endOffset, this.code, this.message) {}
+}
+
+/** Item displayed in the `MillerColumns` desktop Explorer & Mail workspace. */
+export class ExplorerItem {
+  id: String;
+  name: String;
+  kind: String;
+  path: String;
+  sizeLabel: String;
+  modifiedAt: String;
+  summary: String;
+  fileId: String | null;
+  previewLines: Array<String>;
+
+  new(this.id, this.name, this.kind, this.path, this.sizeLabel, this.modifiedAt, this.summary, this.fileId = null, this.previewLines = []) {}
+}
+
+/** Mutable preferences backed by the Preferences `Dialog` form. */
+export final class ZedPreferences {
+  var workspaceName: String = 'zena-fx-app';
+  var keymap: String = 'zed';
+  var fontSize: f64 = 13.0;
+  var tabSize: f64 = 2.0;
+  var wordWrap: boolean = false;
+  var formatOnSave: boolean = true;
+  var lineNumbers: boolean = true;
+}
+
+/** Locate the UTF-8 byte `(start, end)` span of `needle` inside `haystack`. */
+export function findTokenSpan(haystack: String, needle: String): (i32, i32) {
+  let hb = haystack.utf8;
+  let nb = needle.utf8;
+  if (nb.length == 0 || nb.length > hb.length) {
+    return (0, 0);
+  }
+  let limit = hb.length - nb.length;
+  var i = 0;
+  while (i <= limit) {
+    var matched = true;
+    var j = 0;
+    while (j < nb.length) {
+      if (hb[i + j] != nb[j]) {
+        matched = false;
+        break;
+      }
+      j += 1;
+    }
+    if (matched) {
+      return (i, i + nb.length);
+    }
+    i += 1;
+  }
+  return (0, 0);
+}
+
+/** Compute 1-based `(line, col)` for a UTF-8 byte `offset` in `text`. */
+export function computeLineCol(text: String, offset: i32): (i32, i32) {
+  let idx = new LineIndex(text);
+  let clamped = if (offset < 0) {
+    0;
+  } else if (offset > text.utf8.length) {
+    text.utf8.length;
+  } else {
+    offset;
+  };
+  let lc = idx.lineColAt(clamped);
+  return (lc.line + 1, lc.col + 1);
+}
+
+/** Icon for a project file tree row. */
+export function iconForProjectFile(row: FlatTreeRow<String>): IconSource {
+  if (row.hasChildren) {
+    return if (row.expanded) iconFolderOpen else iconFolder;
+  }
+  let name = row.item;
+  if (name.endsWith('.zena')) {
+    return iconFileZena;
+  }
+  if (name.endsWith('.json')) {
+    return iconFileJson;
+  }
+  if (name.endsWith('.md')) {
+    return iconFileMarkdown;
+  }
+  return iconFileCode;
+}
+
+/** Icon for an Explorer `ExplorerItem`. */
+export function iconForExplorerItem(item: ExplorerItem): IconSource {
+  let k = item.kind;
+  if (k == 'folder') {
+    return iconFolder;
+  }
+  if (k == 'zena') {
+    return iconFileZena;
+  }
+  if (k == 'json') {
+    return iconFileJson;
+  }
+  if (k == 'md') {
+    return iconFileMarkdown;
+  }
+  if (k == 'mail') {
+    return iconBell;
+  }
+  return iconSettings;
+}
+
+function makeFileDiagnostics(fileId: String, filePath: String, text: String, specs: Array<(String, DiagnosticSeverity, String, String)>): (Array<CodeDiagnostic>, GrowableArray<WorkspaceDiagnostic>) {
+  let codeDiags = new GrowableArray<CodeDiagnostic>(specs.length);
+  let wsDiags = new GrowableArray<WorkspaceDiagnostic>(specs.length);
+  for (let i in 0..specs.length) {
+    let (needle, sev, code, msg) = specs[i];
+    let (start, end) = findTokenSpan(text, needle);
+    if (end > start) {
+      let (line, col) = computeLineCol(text, start);
+      let sevLabel = match (sev) {
+        case DiagnosticSeverity.Error: 'Error'
+        case DiagnosticSeverity.Warning: 'Warning'
+        case DiagnosticSeverity.Info: 'Info'
+        case DiagnosticSeverity.Hint: 'Hint'
+      };
+      codeDiags.push(new CodeDiagnostic(start, end, sev, msg));
+      wsDiags.push(
+        new WorkspaceDiagnostic(
+          `${fileId}:d${i}`,
+          fileId,
+          filePath,
+          sev,
+          sevLabel,
+          line,
+          col,
+          start,
+          end,
+          code,
+          msg
+        )
+      );
+    }
+  }
+  return (codeDiags, wsDiags);
+}
+
+/** Bundle of preloaded project files, tree roots, and workspace diagnostics. */
+export final class ProjectDataset {
+  files: GrowableArray<ProjectFile>;
+  treeRoots: GrowableArray<TreeNode<String>>;
+  diagnostics: GrowableArray<WorkspaceDiagnostic>;
+
+  new(this.files, this.treeRoots, this.diagnostics) {}
+
+  findFile(id: String): ProjectFile | null {
+    for (let f in this.files) {
+      if (f.id == id) {
+        return f;
+      }
+    }
+    return null;
+  }
+}
+
+/** Construct realistic Zena, JSON, and Markdown workspace files with diagnostics. */
+export function createProjectDataset(): ProjectDataset {
+  let mainSrc = 'import {createTheme, ThemeMode} from \'zenafx-ui\';\nlet appName = \'Zena Workbench\';\nlet unusedCache = true;\nlet activeTheme = createTheme({ mode: legacyMode });\nexport function runWorkbench() {\n  let port = resolvePort(appName);\n  return port;\n}';
+  let (mainCodeDiags, mainWsDiags) = makeFileDiagnostics(
+    'src/main.zena',
+    'src/main.zena',
+    mainSrc,
+    [
+      ('unusedCache', DiagnosticSeverity.Warning, 'Z104', 'Unused binding `unusedCache`'),
+      ('legacyMode', DiagnosticSeverity.Error, 'Z201', 'Unknown identifier `legacyMode`'),
+      ('resolvePort', DiagnosticSeverity.Error, 'Z208', 'Cannot find symbol `resolvePort` in scope')
+    ]
+  );
+
+  let themeSrc = 'import {blue, indigo, teal} from \'zenafx-ui\';\nexport let paletteAccent = blue;\nexport let deprecatedGap = 6.0;\nexport function pickScale(name: String) {\n  if (name == \'indigo\') { return indigo; }\n  return teal;\n}';
+  let (themeCodeDiags, themeWsDiags) = makeFileDiagnostics(
+    'src/theme.zena',
+    'src/theme.zena',
+    themeSrc,
+    [
+      ('deprecatedGap', DiagnosticSeverity.Warning, 'Z118', 'Deprecated spacing token; prefer gapDefault')
+    ]
+  );
+
+  let pkgJson = '{\n  "name": "zena-fx-app",\n  "version": "0.4.0",\n  "main": "src/main.zena",\n  "targets": {\n    "desktop": "zenafx",\n    "web": "zenafx-web"\n  },\n  "experimentalFlags": true\n}';
+  let (pkgCodeDiags, pkgWsDiags) = makeFileDiagnostics(
+    'zena-package.json',
+    'zena-package.json',
+    pkgJson,
+    [
+      ('"experimentalFlags"', DiagnosticSeverity.Warning, 'J012', 'Unknown manifest key `experimentalFlags`')
+    ]
+  );
+
+  let readmeMd = '# Zena Workbench\n\nLightweight IDE shell powered by `zenafx-ui`.\n\n- Multi-cursor `CodeEditor` (`Mod+D`, `Escape`)\n- Live diagnostic `RangeDecoration` wavy underlines\n- Virtualized `TerminalView` & sortable `DataTable`\n';
+
+  let mainFile = new ProjectFile(
+    'src/main.zena',
+    'main.zena',
+    'src/main.zena',
+    false,
+    some(SyntaxLanguage.Zena),
+    'Zena',
+    mainSrc,
+    mainCodeDiags
+  );
+  let themeFile = new ProjectFile(
+    'src/theme.zena',
+    'theme.zena',
+    'src/theme.zena',
+    false,
+    some(SyntaxLanguage.Zena),
+    'Zena',
+    themeSrc,
+    themeCodeDiags
+  );
+  let pkgFile = new ProjectFile(
+    'zena-package.json',
+    'zena-package.json',
+    'zena-package.json',
+    false,
+    some(SyntaxLanguage.Json),
+    'JSON',
+    pkgJson,
+    pkgCodeDiags
+  );
+  let readmeFile = new ProjectFile(
+    'README.md',
+    'README.md',
+    'README.md',
+    false,
+    some(SyntaxLanguage.Markdown),
+    'Markdown',
+    readmeMd,
+    []
+  );
+  let srcFolder = new ProjectFile(
+    'dir:src',
+    'src',
+    'src',
+    true,
+    none,
+    'Folder',
+    ''
+  );
+
+  let files = new GrowableArray<ProjectFile>(4);
+  files.push(mainFile);
+  files.push(themeFile);
+  files.push(pkgFile);
+  files.push(readmeFile);
+
+  let srcChildren = new GrowableArray<TreeNode<String>>(2);
+  srcChildren.push(new TreeNode<String>(mainFile.id, mainFile.name));
+  srcChildren.push(new TreeNode<String>(themeFile.id, themeFile.name));
+
+  let roots = new GrowableArray<TreeNode<String>>(3);
+  roots.push(new TreeNode<String>(srcFolder.id, srcFolder.name, srcChildren));
+  roots.push(new TreeNode<String>(pkgFile.id, pkgFile.name));
+  roots.push(new TreeNode<String>(readmeFile.id, readmeFile.name));
+
+  let allDiags = new GrowableArray<WorkspaceDiagnostic>();
+  for (let d in mainWsDiags) {
+    allDiags.push(d);
+  }
+  for (let d in themeWsDiags) {
+    allDiags.push(d);
+  }
+  for (let d in pkgWsDiags) {
+    allDiags.push(d);
+  }
+
+  return new ProjectDataset(files, roots, allDiags);
+}
+
+/** Bundle of `ExplorerItem` entries and `TreeNode<String>` column hierarchy. */
+export final class ExplorerDataset {
+  items: GrowableArray<ExplorerItem>;
+  roots: GrowableArray<TreeNode<String>>;
+
+  new(this.items, this.roots) {}
+
+  findItem(id: String): ExplorerItem | null {
+    for (let it in this.items) {
+      if (it.id == id) {
+        return it;
+      }
+    }
+    return null;
+  }
+}
+
+/** Build the desktop Explorer & Mail hierarchy for `MillerColumns`. */
+export function createExplorerDataset(): ExplorerDataset {
+  let allItems = new GrowableArray<ExplorerItem>();
+  let addItem = (it: ExplorerItem) => {
+    allItems.push(it);
+    return it;
+  };
+
+  let mainItem = addItem(
+    new ExplorerItem(
+      'exp:main',
+      'main.zena',
+      'zena',
+      'Projects / zena-fx-app / src / main.zena',
+      '4.2 KB',
+      'Today, 11:20',
+      'Workbench entrypoint with theme setup and port resolution (2 errors, 1 warning).',
+      'src/main.zena',
+      [
+        'import {createTheme, ThemeMode} from \'zenafx-ui\';',
+        'export function runWorkbench() {',
+        '  let port = resolvePort(appName);',
+        '}'
+      ]
+    )
+  );
+  let themeItem = addItem(
+    new ExplorerItem(
+      'exp:theme',
+      'theme.zena',
+      'zena',
+      'Projects / zena-fx-app / src / theme.zena',
+      '2.1 KB',
+      'Today, 10:45',
+      'Semantic accent palette helper and scale selector.',
+      'src/theme.zena',
+      [
+        'import {blue, indigo, teal} from \'zenafx-ui\';',
+        'export let paletteAccent = blue;',
+        'export function pickScale(name: String) { ... }'
+      ]
+    )
+  );
+
+  let srcLeaves = new GrowableArray<TreeNode<String>>(2);
+  srcLeaves.push(new TreeNode<String>(mainItem.id, mainItem.name));
+  srcLeaves.push(new TreeNode<String>(themeItem.id, themeItem.name));
+
+  let srcDirItem = addItem(
+    new ExplorerItem(
+      'exp:dir:src',
+      'src',
+      'folder',
+      'Projects / zena-fx-app / src',
+      '2 items',
+      'Today, 11:20',
+      'Zena source modules'
+    )
+  );
+  let pkgItem = addItem(
+    new ExplorerItem(
+      'exp:pkg',
+      'zena-package.json',
+      'json',
+      'Projects / zena-fx-app / zena-package.json',
+      '0.6 KB',
+      'Yesterday',
+      'Package manifest and desktop/web build targets.',
+      'zena-package.json',
+      [
+        '{',
+        '  "name": "zena-fx-app",',
+        '  "targets": { "desktop": "zenafx", "web": "zenafx-web" }',
+        '}'
+      ]
+    )
+  );
+  let readmeItem = addItem(
+    new ExplorerItem(
+      'exp:readme',
+      'README.md',
+      'md',
+      'Projects / zena-fx-app / README.md',
+      '1.4 KB',
+      'Yesterday',
+      'Workspace overview and keyboard shortcut reference.',
+      'README.md',
+      [
+        '# Zena Workbench',
+        '- Multi-cursor CodeEditor (Mod+D, Escape)',
+        '- Virtualized TerminalView & Problems DataTable'
+      ]
+    )
+  );
+
+  let appChildren = new GrowableArray<TreeNode<String>>(3);
+  appChildren.push(
+    new TreeNode<String>(srcDirItem.id, srcDirItem.name, srcLeaves)
+  );
+  appChildren.push(new TreeNode<String>(pkgItem.id, pkgItem.name));
+  appChildren.push(new TreeNode<String>(readmeItem.id, readmeItem.name));
+
+  let appDirItem = addItem(
+    new ExplorerItem(
+      'exp:app',
+      'zena-fx-app',
+      'folder',
+      'Projects / zena-fx-app',
+      '4 items',
+      'Today, 11:20',
+      'Active Wave 4 desktop workspace'
+    )
+  );
+  let projectsChildren = new GrowableArray<TreeNode<String>>(1);
+  projectsChildren.push(
+    new TreeNode<String>(appDirItem.id, appDirItem.name, appChildren)
+  );
+
+  let mailReview = addItem(
+    new ExplorerItem(
+      'exp:mail:review',
+      'PR #418: Wave 3 Controls Ready',
+      'mail',
+      'Mail / Inbox / PR #418',
+      '1.8 KB',
+      '10:53 AM',
+      'Reviewer sign-off for Category 3 controls, multi-cursor CodeEditor, and FormField accessibility.',
+      null,
+      [
+        'From: verifier@zena.dev',
+        'Subject: [zenafx-ui] Wave 3 Controls verified',
+        'Status: 11/11 unit tests & 6/6 UI test suites green.'
+      ]
+    )
+  );
+  let mailRelease = addItem(
+    new ExplorerItem(
+      'exp:mail:release',
+      'Build Alert: Showcase Wave 4',
+      'mail',
+      'Mail / Inbox / Build Alert',
+      '0.9 KB',
+      '11:26 AM',
+      'Unified integration branch zenafx/wave4-base ready for Showcase Track C.',
+      null,
+      [
+        'From: ci-bot@zena.dev',
+        'Branch: zenafx/wave4-base @ 40e54aa10',
+        'Notes: 0 errors, 0 warnings across 73 zenafx-ui exports.'
+      ]
+    )
+  );
+  let mailInbox = new GrowableArray<TreeNode<String>>(2);
+  mailInbox.push(new TreeNode<String>(mailReview.id, mailReview.name));
+  mailInbox.push(new TreeNode<String>(mailRelease.id, mailRelease.name));
+
+  let inboxItem = addItem(
+    new ExplorerItem(
+      'exp:mail:inbox',
+      'Inbox',
+      'folder',
+      'Mail / Inbox',
+      '2 messages',
+      '11:26 AM',
+      'Unread engineering reviews and build alerts'
+    )
+  );
+  let mailFolders = new GrowableArray<TreeNode<String>>(1);
+  mailFolders.push(
+    new TreeNode<String>(inboxItem.id, inboxItem.name, mailInbox)
+  );
+
+  let setEditor = addItem(
+    new ExplorerItem(
+      'exp:set:editor',
+      'Editor & Typography',
+      'setting',
+      'Settings / Editor & Typography',
+      'Profile',
+      'Active',
+      'Configure font size, tab width, word wrap, and keymap bindings.',
+      null,
+      [
+        'Font Size: 13 px  |  Tab Width: 2 spaces',
+        'Format on Save: enabled  |  Keymap: Zed Default'
+      ]
+    )
+  );
+  let setDiags = addItem(
+    new ExplorerItem(
+      'exp:set:diagnostics',
+      'Diagnostics & Lint',
+      'setting',
+      'Settings / Diagnostics & Lint',
+      'Profile',
+      'Active',
+      'Inline wavy underlines, Problems DataTable filters, and strict lint rules.',
+      null,
+      [
+        'Inline Wavy Underlines: enabled',
+        'Problems Filter: All (Errors + Warnings)'
+      ]
+    )
+  );
+  let settingsNodes = new GrowableArray<TreeNode<String>>(2);
+  settingsNodes.push(new TreeNode<String>(setEditor.id, setEditor.name));
+  settingsNodes.push(new TreeNode<String>(setDiags.id, setDiags.name));
+
+  let projRoot = addItem(
+    new ExplorerItem(
+      'exp:projects',
+      'Projects',
+      'folder',
+      'Projects',
+      '1 workspace',
+      'Today',
+      'Local Zena repositories'
+    )
+  );
+  let mailRoot = addItem(
+    new ExplorerItem(
+      'exp:mail',
+      'Mail',
+      'folder',
+      'Mail',
+      '1 folder',
+      '11:26 AM',
+      'Workspace notifications & PR inbox'
+    )
+  );
+  let setRoot = addItem(
+    new ExplorerItem(
+      'exp:settings',
+      'Settings',
+      'folder',
+      'Settings',
+      '2 profiles',
+      'Active',
+      'Desktop workbench preferences'
+    )
+  );
+
+  let roots = new GrowableArray<TreeNode<String>>(3);
+  roots.push(
+    new TreeNode<String>(projRoot.id, projRoot.name, projectsChildren)
+  );
+  roots.push(new TreeNode<String>(mailRoot.id, mailRoot.name, mailFolders));
+  roots.push(new TreeNode<String>(setRoot.id, setRoot.name, settingsNodes));
+  return new ExplorerDataset(allItems, roots);
+}

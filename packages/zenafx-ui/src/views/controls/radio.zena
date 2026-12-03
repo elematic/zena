@@ -1,0 +1,679 @@
+/**
+ * Radio button (`Radio`) and arrow-navigable group (`RadioGroup`) built on
+ * `RovingFocus` (`interaction.zena`), Tier 2 tokens, and WAI-ARIA
+ * `Role.RadioGroup` / `Role.Radio`.
+ */
+
+import {HashMap} from 'zena:collections';
+import {State, signal, untrack} from 'zena:signals';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  Cursor,
+  Justify,
+  KeyAnswer,
+  KeyEvent,
+  FlagAttribute,
+  Role,
+  SemanticsProps,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  all,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  checked as checkedAttr,
+  cornerRadiusProp,
+  disabled as disabledAttr,
+  focused,
+  hovered,
+  invalid as invalidAttr,
+  outlineColorProp,
+  outlineOffsetProp,
+  outlineWidthProp,
+  prefersHighContrast,
+  px,
+  repeat,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {Mountable} from '../../framework.zena';
+import {Orientation, RovingFocus} from '../../interaction.zena';
+import {white} from '../../tokens/palette.zena';
+import {
+  accentFillSolid,
+  accentFillSolidHover,
+  borderDefault,
+  borderFocus,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  dangerStrokeStrong,
+  focusRingOffset,
+  focusRingWidth,
+  fontSizeSm,
+  neutralFillSubtle,
+  radiusFull,
+  surfaceCanvas,
+  textDisabled,
+  textMuted,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {
+  ControlSize,
+  ancestorDisabledCond,
+  buildStateTags,
+  controlTextSizeStyle,
+  maybeChild,
+} from './common.zena';
+
+/** Option descriptor for `RadioGroup`. */
+export type RadioOption = {value: String, label: String, description?: String | null, disabled?: boolean};
+
+function radioDims(size: ControlSize): (f32, f32) {
+  return match (size) {
+    case ControlSize.Sm: (15.0 as f32, 7.0 as f32)
+    case ControlSize.Md: (18.0 as f32, 8.0 as f32)
+    case ControlSize.Lg: (21.0 as f32, 9.0 as f32)
+  };
+}
+
+let radioRowStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 8.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  shrink: 0.0,
+
+  When(disabledAttr) { cursor: Cursor.Default }
+};
+
+let radioOuterBaseStyle = Style {
+  justify: Justify.Center,
+  align: Align.Center,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceCanvas)
+  useProp(borderColorProp, borderDefault)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusFull)
+  When(hovered) {
+    useProp(borderColorProp, borderStrong)
+  }
+  When(invalidAttr) {
+    useProp(borderColorProp, dangerStrokeStrong)
+  }
+  When(checkedAttr) {
+    useProp(backgroundProp, accentFillSolid)
+    useProp(borderColorProp, accentFillSolid)
+  }
+  When(all([checkedAttr, hovered])) {
+    useProp(backgroundProp, accentFillSolidHover)
+    useProp(borderColorProp, accentFillSolidHover)
+  }
+  When(focused) {
+    useProp(outlineWidthProp, focusRingWidth)
+    useProp(outlineColorProp, borderFocus)
+    useProp(outlineOffsetProp, focusRingOffset)
+  }
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+  When(disabledAttr) {
+    useProp(backgroundProp, neutralFillSubtle)
+    useProp(borderColorProp, borderSubtle)
+  }
+};
+
+let radioDotStyle = Style {
+  background: white,
+  shrink: 0.0,
+
+  useProp(cornerRadiusProp, radiusFull)
+  When(disabledAttr) {
+    useProp(backgroundProp, textDisabled)
+  }
+};
+
+let radioLabelBaseStyle = Style {
+  fontWeight: 400,
+  unselectable: true,
+
+  useProp(textColorProp, textPrimary)
+  When(disabledAttr) {
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let radioDescStyle = Style {
+  fontWeight: 400,
+  unselectable: true,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeSm)
+  When(disabledAttr) {
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+/**
+ * Single radio item (`Role.Radio`) with circular indicator, optional
+ * description, and `checked`/`disabled`/`invalid` accessibility states.
+ */
+export class Radio extends View {
+  @signal var #currentValue: String;
+  @signal var #label: String;
+  @signal var #description: String | null;
+  @signal var #checked: boolean;
+  @signal var #size: ControlSize;
+  @signal var #disabled: boolean;
+  @signal var #ancestorDisabled: boolean = false;
+  @signal var #invalid: boolean;
+  @signal var #focusable: boolean;
+  @signal var #style: Style | null;
+  #onSelect: ((value: String) => void) | null;
+  #onKeyDown: ((event: KeyEvent) => KeyAnswer) | null;
+
+  new(value: String = '', label: String = '', description: String | null = null, checked: boolean = false, onSelect: ((value: String) => void) | null = null, onKeyDown: ((event: KeyEvent) => KeyAnswer) | null = null, size: ControlSize = ControlSize.Md, disabled: boolean = false, invalid: boolean = false, focusable: boolean = true, style: Style | null = null) : #currentValue = value, #label = label, #description = description, #checked = checked, #onSelect = onSelect, #onKeyDown = onKeyDown, #size = size, #disabled = disabled, #invalid = invalid, #focusable = focusable, #style = style, super() {}
+
+  value: String {
+    get {
+      return this.#currentValue;
+    }
+    set(v) {
+      this.#currentValue = v;
+    }
+  }
+
+  checked: boolean {
+    get {
+      return this.#checked;
+    }
+    set(v) {
+      this.#checked = v;
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+    }
+  }
+
+  invalid: boolean {
+    get {
+      return this.#invalid;
+    }
+    set(v) {
+      this.#invalid = v;
+    }
+  }
+
+  focusable: boolean {
+    get {
+      return this.#focusable;
+    }
+    set(v) {
+      this.#focusable = v;
+    }
+  }
+
+  focus(): boolean {
+    if (this.#effectiveDisabled()) {
+      return false;
+    }
+    return this.focusAt(0 as u32);
+  }
+
+  #effectiveDisabled(): boolean {
+    return this.#disabled || this.#ancestorDisabled;
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchCondition(
+      0 as u32,
+      ancestorDisabledCond,
+      (holds) => {
+        this.#ancestorDisabled = holds;
+      }
+    );
+  }
+
+  #rowStyle(): Style {
+    let extra = this.#style;
+    if (extra != null) {
+      return Style { ...radioRowStyle, ...extra };
+    }
+    return radioRowStyle;
+  }
+
+  #outerCircleStyle(): Style {
+    let (outer, _inner) = radioDims(this.#size);
+    return Style {
+      ...radioOuterBaseStyle,
+      width: px(outer),
+      height: px(outer)
+    };
+  }
+
+  #innerDotStyle(): Style {
+    let (_outer, inner) = radioDims(this.#size);
+    return Style { ...radioDotStyle, width: px(inner), height: px(inner) };
+  }
+
+  #tags(): Array<FlagAttribute> {
+    return buildStateTags(
+      this.#effectiveDisabled(),
+      this.#invalid,
+      false,
+      this.#checked
+    );
+  }
+
+  #semantics(): SemanticsProps {
+    let desc = this.#description;
+    if (desc != null && !desc.isEmpty) {
+      return { role: Role.Radio, name: this.#label, description: desc };
+    }
+    return { role: Role.Radio, name: this.#label };
+  }
+
+  #renderDescription(effDisabled: boolean): Mountable | null {
+    let d = this.#description;
+    if (d != null && !d.isEmpty) {
+      return @ui Text(
+        d
+      ) { style: radioDescStyle, tags: $(buildStateTags(effDisabled)) };
+    }
+    return null;
+  }
+
+  build(): TemplateInstance {
+    let effDisabled = this.#effectiveDisabled();
+    return @ui Box {
+      style: $(this.#rowStyle()),
+      focusable: true,
+      semantics: $(this.#semantics()),
+      tags: $(this.#tags()),
+      onPointerDown: (e) => {
+        if (e.button == 0 as u8 && !this.#effectiveDisabled()) {
+          this.focusAt(0 as u32);
+          let cb = this.#onSelect;
+          if (cb != null) {
+            cb(this.#currentValue);
+          } else {
+            this.#checked = true;
+          }
+          return Answer.StopPropagation;
+        }
+        return Answer.Pass;
+      },
+      onKey: (e) => {
+        if (this.#effectiveDisabled()) {
+          return KeyAnswer.Pass;
+        }
+        let kh = this.#onKeyDown;
+        if (kh != null) {
+          let ans = kh(e);
+          if (ans == KeyAnswer.Used) {
+            return KeyAnswer.Used;
+          }
+        }
+        if (e.down && (e.key == ' ' || e.key == 'Enter')) {
+          let cb = this.#onSelect;
+          if (cb != null) {
+            cb(this.#currentValue);
+          } else {
+            this.#checked = true;
+          }
+          return KeyAnswer.Used;
+        }
+        return KeyAnswer.Pass;
+      },
+
+      Box {
+        style: $(this.#outerCircleStyle()),
+        tags: $(this.#tags()),
+
+        $(maybeChild(
+          this.#checked,
+          () => @ui Box {
+            style: $(this.#innerDotStyle()),
+            tags: $(this.#tags())
+          }
+        ))
+      }
+      Box {
+        style: Style { axis: Axis.Column, align: Align.Start, gap: 2.0 },
+
+        Text(
+          $(this.#label)
+        ) {
+          style: $(Style {
+            ...radioLabelBaseStyle,
+            ...controlTextSizeStyle(this.#size)
+          }),
+          tags: $(buildStateTags(effDisabled))
+        }
+        $(this.#renderDescription(effDisabled))
+      }
+    };
+  }
+}
+
+final class IndexedRadioOption {
+  index: i32;
+  option: RadioOption;
+
+  new(this.index, this.option) {}
+}
+
+/**
+ * Arrow-navigable radio group (`Role.RadioGroup`) using `RovingFocus` in
+ * vertical or horizontal orientation.
+ */
+export class RadioGroup extends View {
+  #options: State<Array<RadioOption>>;
+  @signal var #currentValue: String;
+  @signal var #orientation: Orientation;
+  @signal var #size: ControlSize;
+  @signal var #disabled: boolean;
+  @signal var #ancestorDisabled: boolean = false;
+  @signal var #invalid: boolean;
+  @signal var #ariaLabel: String;
+  @signal var #style: Style | null;
+  @signal var #focusedIndex: i32 = 0;
+
+  var #onChange: ((value: String) => void) | null;
+  var #roving: RovingFocus;
+  #itemViews = new HashMap<i32, Radio>();
+
+  new(options: Array<RadioOption> = [], value: String = '', orientation: Orientation = Orientation.Vertical, onChange: ((value: String) => void) | null = null, size: ControlSize = ControlSize.Md, disabled: boolean = false, invalid: boolean = false, ariaLabel: String = 'Radio group', style: Style | null = null) : #options = new State(
+    options
+  ), #currentValue = value, #orientation = orientation, #onChange = onChange, #size = size, #disabled = disabled, #invalid = invalid, #ariaLabel = ariaLabel, #style = style, #roving = new RovingFocus(
+    options.length,
+    orientation,
+    true,
+    0
+  ), super() {
+    this.#syncRoving();
+  }
+
+  options: Array<RadioOption> {
+    get {
+      return this.#options.get();
+    }
+    set(v) {
+      this.#options.set(v);
+      this.#itemViews.clear();
+      this.#syncRoving();
+    }
+  }
+
+  value: String {
+    get {
+      return this.#currentValue;
+    }
+    set(v) {
+      this.#currentValue = v;
+      this.#syncRoving();
+      this.#syncItemStates();
+    }
+  }
+
+  orientation: Orientation {
+    get {
+      return this.#orientation;
+    }
+    set(v) {
+      let nextOrient = v;
+      this.#orientation = nextOrient;
+      untrack(
+        () => {
+          this.#roving = new RovingFocus(
+            this.#options.get().length,
+            nextOrient,
+            true,
+            this.#focusedIndex
+          );
+        }
+      );
+      this.#syncRoving();
+    }
+  }
+
+  size: ControlSize {
+    get {
+      return this.#size;
+    }
+    set(v) {
+      this.#size = v;
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+      this.#syncRoving();
+      this.#syncItemStates();
+    }
+  }
+
+  invalid: boolean {
+    get {
+      return this.#invalid;
+    }
+    set(v) {
+      this.#invalid = v;
+      this.#syncItemStates();
+    }
+  }
+
+  ariaLabel: String {
+    get {
+      return this.#ariaLabel;
+    }
+    set(v) {
+      this.#ariaLabel = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  onChange: ((value: String) => void) | null {
+    get {
+      return this.#onChange;
+    }
+    set(v) {
+      this.#onChange = v;
+    }
+  }
+
+  #effectiveDisabled(): boolean {
+    return this.#disabled || this.#ancestorDisabled;
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchCondition(
+      0 as u32,
+      ancestorDisabledCond,
+      (holds) => {
+        this.#ancestorDisabled = holds;
+        this.#syncRoving();
+        this.#syncItemStates();
+      }
+    );
+  }
+
+  #syncRoving(): void {
+    untrack(
+      () => {
+        let opts = this.#options.get();
+        let groupDis = this.#effectiveDisabled();
+        this.#roving.setCount(opts.length);
+        var selectedIdx = -1;
+        for (let i in 0..opts.length) {
+          let {disabled as itemDisabled = false} = opts[i];
+          this.#roving.setDisabled(i, groupDis || itemDisabled);
+          if (opts[i].value == this.#currentValue && selectedIdx < 0) {
+            selectedIdx = i;
+          }
+        }
+        if (selectedIdx >= 0 && !this.#roving.isDisabled(selectedIdx)) {
+          this.#roving.setActive(selectedIdx);
+        }
+        this.#focusedIndex = this.#roving.activeIndex;
+      }
+    );
+  }
+
+  #syncItemStates(): void {
+    untrack(
+      () => {
+        let opts = this.#options.get();
+        let groupDis = this.#effectiveDisabled();
+        for (let i in 0..opts.length) {
+          if (let (true, rv) = this.#itemViews.get(i)) {
+            let {disabled as itemDisabled = false} = opts[i];
+            let isDis = groupDis || itemDisabled;
+            rv.checked = opts[i].value == this.#currentValue;
+            rv.disabled = isDis;
+            rv.invalid = this.#invalid;
+            rv.focusable = !isDis
+              && (i == this.#focusedIndex || this.#focusedIndex < 0);
+          }
+        }
+      }
+    );
+  }
+
+  #selectIndex(idx: i32, focusItem: boolean): void {
+    let opts = this.#options.get();
+    if (idx < 0 || idx >= opts.length) {
+      return;
+    }
+    let opt = opts[idx];
+    let {disabled as itemDisabled = false} = opt;
+    if (this.#effectiveDisabled() || itemDisabled) {
+      return;
+    }
+    this.#roving.setActive(idx);
+    this.#focusedIndex = this.#roving.activeIndex;
+    this.#currentValue = opt.value;
+    this.#syncItemStates();
+    if (focusItem) {
+      if (let (true, rv) = this.#itemViews.get(idx)) {
+        rv.focus();
+      }
+    }
+    let cb = this.#onChange;
+    if (cb != null) {
+      cb(opt.value);
+    }
+  }
+
+  #onItemKey(idx: i32, e: KeyEvent): KeyAnswer {
+    if (!e.down || this.#effectiveDisabled()) {
+      return KeyAnswer.Pass;
+    }
+    this.#syncRoving();
+    this.#roving.setActive(idx);
+    if (let (true, nextIdx) = this.#roving.handleKeyName(e.key)) {
+      this.#selectIndex(nextIdx, true);
+      return KeyAnswer.Used;
+    }
+    if (e.key == ' ' || e.key == 'Enter') {
+      this.#selectIndex(idx, false);
+      return KeyAnswer.Used;
+    }
+    return KeyAnswer.Pass;
+  }
+
+  #groupStyle(): Style {
+    let isHoriz = this.#orientation == Orientation.Horizontal;
+    var base = Style {
+      axis: if (isHoriz) Axis.Row else Axis.Column,
+      align: Align.Start,
+      gap: if (isHoriz) 16.0 else 10.0,
+      shrink: 0.0
+    };
+    let extra = this.#style;
+    if (extra != null) {
+      base = Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  #indexedOptions(): GrowableArray<IndexedRadioOption> {
+    let opts = this.#options.get();
+    let out = new GrowableArray<IndexedRadioOption>(opts.length);
+    for (let i in 0..opts.length) {
+      out.push(new IndexedRadioOption(i, opts[i]));
+    }
+    return out;
+  }
+
+  #renderOption(entry: IndexedRadioOption): Radio {
+    let idx = entry.index;
+    let opt = entry.option;
+    let description: String | null = if (let {description as d} = opt) d else null;
+    let {disabled as itemDisabled = false} = opt;
+    let isDis = this.#effectiveDisabled() || itemDisabled;
+    let isFocusTarget = !isDis
+      && (idx == this.#focusedIndex || this.#focusedIndex < 0);
+    let rv = new Radio(
+      opt.value,
+      opt.label,
+      description,
+      opt.value == this.#currentValue,
+      (_v) => {
+        this.#selectIndex(idx, false);
+      },
+      (e) => this.#onItemKey(idx, e),
+      this.#size,
+      isDis,
+      this.#invalid,
+      isFocusTarget
+    );
+    this.#itemViews[idx] = rv;
+    return rv;
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#groupStyle()),
+      role: Role.RadioGroup,
+      ariaLabel: $(this.#ariaLabel),
+      tags: $(buildStateTags(this.#effectiveDisabled(), this.#invalid)),
+
+      $(repeat(
+        this.#indexedOptions(),
+        (entry) => `${entry.index}:${entry.option.value}`,
+        (entry) => this.#renderOption(entry)
+      ))
+    };
+  }
+}

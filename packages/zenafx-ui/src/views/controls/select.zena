@@ -1,0 +1,827 @@
+/**
+ * Anchored dropdown selector (`Select` / `Dropdown`) built on `Popover`
+ * (`views/layout/popover.zena`), `TypeaheadMatcher` (`interaction.zena`),
+ * Tier 2 semantic tokens, density metrics, and WAI-ARIA `Role.ComboBox` /
+ * `Role.ListBox` / `Role.ListOption`.
+ */
+
+import {div} from 'zena:math';
+import {monotonic} from 'zena:time';
+import {State, signal, untrack} from 'zena:signals';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  Cursor,
+  Justify,
+  KeyAnswer,
+  KeyEvent,
+  Overflow,
+  OverlayTier,
+  Placement,
+  Role,
+  SemanticsProps,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  WhiteSpace,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  disabled as disabledAttr,
+  expanded as expandedAttr,
+  focused,
+  hovered,
+  invalid as invalidAttr,
+  outlineColorProp,
+  outlineOffsetProp,
+  outlineWidthProp,
+  prefersHighContrast,
+  px,
+  repeat,
+  selected as selectedAttr,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {TypeaheadMatcher} from '../../interaction.zena';
+import {iconCheck, iconChevronDown} from '../../icons/paths.zena';
+import {transparent} from '../../tokens/palette.zena';
+import {
+  accentText,
+  borderDefault,
+  borderFocus,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  dangerStrokeStrong,
+  focusRingOffset,
+  focusRingWidth,
+  fontSizeSm,
+  fontSizeXs,
+  itemBgHover,
+  itemBgSelected,
+  itemTextSelected,
+  neutralFillSubtle,
+  radiusMd,
+  radiusSm,
+  surfaceCanvas,
+  surfaceRaised,
+  systemTheme,
+  textDisabled,
+  textMuted,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {Icon, IconSize} from '../media/icon.zena';
+import {Popover} from '../layout/popover.zena';
+import {
+  ControlSize,
+  ancestorDisabledCond,
+  buildStateTags,
+  controlHeightStyle,
+  controlPaddingStyle,
+  controlTextSizeStyle,
+  maybeChild,
+} from './common.zena';
+
+/** Option or separator entry for `Select` / `Dropdown`. */
+export type SelectOption = {value: String, label: String, disabled?: boolean, group?: String, separator?: boolean};
+
+final class RenderedSelectRow {
+  key: String;
+  optionIndex: i32;
+  kind: i32; // 0 = option, 1 = group header, 2 = separator
+  label: String;
+  value: String;
+  disabled: boolean;
+
+  new(this.key, this.optionIndex, this.kind, this.label, this.value, this.disabled) {}
+}
+
+let selectTriggerBaseStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  gap: 8.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  minWidth: px(140.0),
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderDefault)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+  useProp(textColorProp, textPrimary)
+  When(hovered) {
+    useProp(borderColorProp, borderStrong)
+  }
+  When(expandedAttr) {
+    useProp(borderColorProp, borderFocus)
+  }
+  When(focused) {
+    useProp(borderColorProp, borderFocus)
+    useProp(outlineWidthProp, focusRingWidth)
+    useProp(outlineColorProp, borderFocus)
+    useProp(outlineOffsetProp, focusRingOffset)
+  }
+  When(invalidAttr) {
+    useProp(borderColorProp, dangerStrokeStrong)
+  }
+  When(disabledAttr) {
+    cursor: Cursor.Default,
+
+    useProp(backgroundProp, neutralFillSubtle)
+    useProp(borderColorProp, borderSubtle)
+    useProp(textColorProp, textDisabled)
+  }
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let selectPopupPanelStyle = Style {
+  padding: { all: 4.0 },
+  minWidth: px(180.0),
+  maxHeight: px(260.0),
+  overflowY: Overflow.Scroll,
+  gap: 2.0
+};
+
+let selectGroupHeaderStyle = Style {
+  padding: { x: 8.0, y: 4.0 },
+  fontWeight: 600,
+  unselectable: true,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let selectSeparatorStyle = Style {
+  height: px(1.0),
+  margin: { y: 4.0, x: 4.0 },
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+let selectRowBaseStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  gap: 8.0,
+  padding: { x: 8.0, y: 6.0 },
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  background: transparent,
+
+  useProp(cornerRadiusProp, radiusSm)
+  useProp(textColorProp, textPrimary)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+  }
+  When(disabledAttr) {
+    cursor: Cursor.Default,
+    background: transparent,
+
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let selectRowHighlightedStyle = Style {
+  ...selectRowBaseStyle,
+
+  useProp(backgroundProp, itemBgHover)
+};
+
+let selectRowSelectedStyle = Style {
+  ...selectRowBaseStyle,
+
+  useProp(backgroundProp, itemBgSelected)
+  useProp(textColorProp, itemTextSelected)
+};
+
+let checkSlotStyle = Style {
+  width: px(14.0),
+  height: px(14.0),
+  justify: Justify.Center,
+  align: Align.Center,
+  shrink: 0.0
+};
+
+final class SelectPopupView extends View {
+  #owner: Select;
+
+  new(owner: Select) : #owner = owner, super() {}
+
+  build(): TemplateInstance {
+    let owner = this.#owner;
+    return @ui Box {
+      style: Style { axis: Axis.Column, align: Align.Stretch, gap: 2.0 },
+
+      $(repeat(
+        owner._renderedRows(),
+        (row) => row.key,
+        (row) => {
+          if (row.kind == 2) {
+            return @ui Box { style: selectSeparatorStyle };
+          }
+          if (row.kind == 1) {
+            return @ui Box {
+              style: Style { padding: { top: 4.0 } },
+
+              Text(row.label) { style: selectGroupHeaderStyle }
+            };
+          }
+          let idx = row.optionIndex;
+          return @ui Box {
+            style: $(owner._rowStyle(idx, row.value, row.disabled)),
+            role: Role.ListOption,
+            ariaLabel: row.label,
+            tags: $(buildStateTags(
+              row.disabled,
+              false,
+              false,
+              false,
+              false,
+              owner._isOptionSelected(row.value)
+            )),
+            onPointerDown: (e) => {
+              if (e.button == 0 as u8 && !row.disabled) {
+                owner._commitIndex(idx);
+                return Answer.StopPropagation;
+              }
+              return Answer.Pass;
+            },
+
+            Text(row.label) {
+              style: Style {
+                fontWeight: 400,
+                whiteSpace: WhiteSpace.NoWrap,
+                unselectable: true,
+
+                useProp(textSizeProp, fontSizeSm)
+              }
+            }
+            Box {
+              style: checkSlotStyle,
+
+              $(maybeChild(
+                owner._isOptionSelected(row.value),
+                () => new Icon(iconCheck, IconSize.Xs)
+              ))
+            }
+          };
+        }
+      ))
+    };
+  }
+}
+
+final class SelectTriggerView extends View {
+  #owner: Select;
+
+  new(owner: Select) : #owner = owner, super() {}
+
+  build(): TemplateInstance {
+    let owner = this.#owner;
+    let effDisabled = owner._effectiveDisabled();
+    return @ui Box {
+      style: $(owner._triggerStyle()),
+      focusable: true,
+      semantics: $(owner._semantics()),
+      tags: $(buildStateTags(
+        effDisabled,
+        owner.invalid,
+        false,
+        false,
+        false,
+        false,
+        owner.open
+      )),
+      onPointerDown: (e) => {
+        if (e.button == 0 as u8 && !owner._effectiveDisabled()) {
+          this.focusAt(0 as u32);
+          if (owner.open) {
+            owner.open = false;
+          } else {
+            owner.open = true;
+          }
+          return Answer.StopPropagation;
+        }
+        return Answer.Pass;
+      },
+      onKey: (e) => owner._onKey(e),
+
+      Text($(owner._displayText())) { style: $(owner._displayTextStyle()) }
+      Icon { icon: iconChevronDown, size: IconSize.Sm }
+    };
+  }
+}
+
+/**
+ * Anchored dropdown selector (`Role.ComboBox` trigger + `Popover` `Role.ListBox`)
+ * supporting keyboard arrow/Home/End/Enter/Escape navigation, `TypeaheadMatcher`
+ * incremental prefix jump, option groups, and separators.
+ */
+export class Select extends View {
+  #options: State<Array<SelectOption>>;
+  @signal var #currentValue: String;
+  @signal var #placeholder: String;
+  @signal var #open: boolean = false;
+  @signal var #highlightedIndex: i32 = -1;
+  @signal var #size: ControlSize;
+  @signal var #disabled: boolean;
+  @signal var #ancestorDisabled: boolean = false;
+  @signal var #invalid: boolean;
+  @signal var #ariaLabel: String;
+  @signal var #ariaDescription: String | null;
+  @signal var #theme: Style | null;
+  @signal var #style: Style | null;
+
+  var #onChange: ((value: String) => void) | null;
+  #typeahead = new TypeaheadMatcher(600);
+  var #popupView: SelectPopupView | null = null;
+  var #triggerView: SelectTriggerView | null = null;
+
+  new(options: Array<SelectOption> = [], value: String = '', placeholder: String = 'Select...', onChange: ((value: String) => void) | null = null, size: ControlSize = ControlSize.Md, disabled: boolean = false, invalid: boolean = false, ariaLabel: String = 'Select', ariaDescription: String | null = null, theme: Style | null = null, style: Style | null = null) : #options = new State(
+    options
+  ), #currentValue = value, #placeholder = placeholder, #onChange = onChange, #size = size, #disabled = disabled, #invalid = invalid, #ariaLabel = ariaLabel, #ariaDescription = ariaDescription, #theme = theme, #style = style, super() {
+    this.#popupView = new SelectPopupView(this);
+    this.#triggerView = new SelectTriggerView(this);
+    this.#highlightedIndex = untrack(() => this.#selectedOptionIndex());
+  }
+
+  options: Array<SelectOption> {
+    get {
+      return this.#options.get();
+    }
+    set(v) {
+      this.#options.set(v);
+      this.#highlightedIndex = untrack(() => this.#selectedOptionIndex());
+    }
+  }
+
+  value: String {
+    get {
+      return this.#currentValue;
+    }
+    set(v) {
+      this.#currentValue = v;
+      this.#highlightedIndex = untrack(() => this.#selectedOptionIndex());
+    }
+  }
+
+  _effectiveDisabled(): boolean {
+    return this.#disabled || this.#ancestorDisabled;
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchCondition(
+      0 as u32,
+      ancestorDisabledCond,
+      (holds) => {
+        this.#ancestorDisabled = holds;
+        if (holds) {
+          this.#closePopup();
+        }
+      }
+    );
+  }
+
+  open: boolean {
+    get {
+      return this.#open;
+    }
+    set(v) {
+      if (v && !this._effectiveDisabled()) {
+        this.#openPopup();
+      } else {
+        this.#closePopup();
+      }
+    }
+  }
+
+  placeholder: String {
+    get {
+      return this.#placeholder;
+    }
+    set(v) {
+      this.#placeholder = v;
+    }
+  }
+
+  size: ControlSize {
+    get {
+      return this.#size;
+    }
+    set(v) {
+      this.#size = v;
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+      if (v) {
+        this.#closePopup();
+      }
+    }
+  }
+
+  invalid: boolean {
+    get {
+      return this.#invalid;
+    }
+    set(v) {
+      this.#invalid = v;
+    }
+  }
+
+  ariaLabel: String {
+    get {
+      return this.#ariaLabel;
+    }
+    set(v) {
+      this.#ariaLabel = v;
+    }
+  }
+
+  theme: Style | null {
+    get {
+      return this.#theme;
+    }
+    set(v) {
+      this.#theme = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  onChange: ((value: String) => void) | null {
+    get {
+      return this.#onChange;
+    }
+    set(v) {
+      this.#onChange = v;
+    }
+  }
+
+  /** Currently highlighted option index during keyboard navigation, or `-1`. */
+  highlightedIndex: i32 {
+    get {
+      return this.#highlightedIndex;
+    }
+  }
+
+  focus(): boolean {
+    if (this._effectiveDisabled()) {
+      return false;
+    }
+    let tv = this.#triggerView;
+    if (tv != null) {
+      return tv.focusAt(0 as u32);
+    }
+    return false;
+  }
+
+  #isOptionInteractive(opt: SelectOption): boolean {
+    let {separator = false, disabled as itemDis = false} = opt;
+    return !separator && !itemDis;
+  }
+
+  #selectedOptionIndex(): i32 {
+    let opts = this.#options.get();
+    for (let i in 0..opts.length) {
+      if (this.#isOptionInteractive(opts[i])
+        && opts[i].value == this.#currentValue) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  #firstInteractiveIndex(): i32 {
+    let opts = this.#options.get();
+    for (let i in 0..opts.length) {
+      if (this.#isOptionInteractive(opts[i])) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  #lastInteractiveIndex(): i32 {
+    let opts = this.#options.get();
+    var i = opts.length - 1;
+    while (i >= 0) {
+      if (this.#isOptionInteractive(opts[i])) {
+        return i;
+      }
+      i -= 1;
+    }
+    return -1;
+  }
+
+  #stepInteractive(from: i32, delta: i32): i32 {
+    let opts = this.#options.get();
+    let count = opts.length;
+    if (count == 0) {
+      return -1;
+    }
+    if (from < 0 || from >= count) {
+      return if (delta
+        >= 0) this.#firstInteractiveIndex() else this.#lastInteractiveIndex();
+    }
+    var cur = from;
+    var step = 0;
+    while (step < count) {
+      step += 1;
+      cur = cur + delta;
+      if (cur < 0) {
+        cur = count - 1;
+      } else if (cur >= count) {
+        cur = 0;
+      }
+      if (this.#isOptionInteractive(opts[cur])) {
+        return cur;
+      }
+    }
+    return from;
+  }
+
+  #openPopup(): void {
+    if (this.#disabled) {
+      return;
+    }
+    let sel = this.#selectedOptionIndex();
+    this.#highlightedIndex = if (sel
+      >= 0) sel else this.#firstInteractiveIndex();
+    this.#open = true;
+  }
+
+  #closePopup(): void {
+    this.#open = false;
+  }
+
+  _isOptionSelected(optionValue: String): boolean {
+    return !this.#currentValue.isEmpty && this.#currentValue == optionValue;
+  }
+
+  _rowStyle(idx: i32, optionValue: String, isDisabled: boolean): Style {
+    if (!isDisabled && this._isOptionSelected(optionValue)) {
+      return selectRowSelectedStyle;
+    }
+    if (!isDisabled && idx == this.#highlightedIndex) {
+      return selectRowHighlightedStyle;
+    }
+    return selectRowBaseStyle;
+  }
+
+  _commitIndex(idx: i32): void {
+    let opts = this.#options.get();
+    if (idx < 0 || idx >= opts.length) {
+      return;
+    }
+    let opt = opts[idx];
+    if (!this.#isOptionInteractive(opt)) {
+      return;
+    }
+    this.#currentValue = opt.value;
+    this.#highlightedIndex = idx;
+    this.#open = false;
+    let cb = this.#onChange;
+    if (cb != null) {
+      cb(opt.value);
+    }
+  }
+
+  _renderedRows(): GrowableArray<RenderedSelectRow> {
+    let opts = this.#options.get();
+    let out = new GrowableArray<RenderedSelectRow>();
+    var lastGroup = '';
+    for (let i in 0..opts.length) {
+      let opt = opts[i];
+      let {separator = false, group = '', disabled as itemDis = false} = opt;
+      if (separator) {
+        out.push(new RenderedSelectRow(`sep:${i}`, i, 2, '', '', true));
+        continue;
+      }
+      if (!group.isEmpty && group != lastGroup) {
+        out.push(
+          new RenderedSelectRow(`grp:${i}:${group}`, i, 1, group, '', true)
+        );
+        lastGroup = group;
+      }
+      out.push(
+        new RenderedSelectRow(
+          `opt:${i}:${opt.value}`,
+          i,
+          0,
+          opt.label,
+          opt.value,
+          itemDis
+        )
+      );
+    }
+    return out;
+  }
+
+  #selectedLabel(): String {
+    let idx = this.#selectedOptionIndex();
+    if (idx >= 0) {
+      return this.#options.get()[idx].label;
+    }
+    return '';
+  }
+
+  _displayText(): String {
+    let lbl = this.#selectedLabel();
+    return if (lbl.isEmpty) this.#placeholder else lbl;
+  }
+
+  _displayTextStyle(): Style {
+    return Style {
+      fontWeight: 400,
+      whiteSpace: WhiteSpace.NoWrap,
+      unselectable: true,
+      grow: 1.0,
+      ...controlTextSizeStyle(this.#size),
+
+      useProp(
+        textColorProp,
+        if (this._effectiveDisabled()) {
+          textDisabled;
+        } else if (this.#selectedLabel().isEmpty) {
+          textMuted;
+        } else {
+          textPrimary;
+        }
+      )
+    };
+  }
+
+  _triggerStyle(): Style {
+    let h = controlHeightStyle(this.#size);
+    let p = controlPaddingStyle(this.#size);
+    var base = Style { ...selectTriggerBaseStyle, ...h, ...p };
+    let extra = this.#style;
+    if (extra != null) {
+      base = Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  _semantics(): SemanticsProps {
+    let curLabel = this.#selectedLabel();
+    let valText = if (curLabel.isEmpty) this.#placeholder else curLabel;
+    let desc = this.#ariaDescription;
+    if (desc != null && !desc.isEmpty) {
+      return {
+        role: Role.ComboBox,
+        name: this.#ariaLabel,
+        description: desc,
+        valueText: valText
+      };
+    }
+    return { role: Role.ComboBox, name: this.#ariaLabel, valueText: valText };
+  }
+
+  #handleTypeahead(typed: String): boolean {
+    let opts = this.#options.get();
+    if (opts.length == 0) {
+      return false;
+    }
+    let labels = new GrowableArray<String>(opts.length);
+    for (let opt in opts) {
+      labels.push(opt.label);
+    }
+    let nowMs = div(monotonic() as i64, 1_000_000 as i64);
+    let start = if (this.#highlightedIndex >= 0) this.#highlightedIndex else -1;
+    let matched = this.#typeahead.matchIndex(
+      typed,
+      nowMs,
+      labels,
+      start,
+      (idx) => !this.#isOptionInteractive(opts[idx])
+    );
+    if (matched >= 0) {
+      this.#highlightedIndex = matched;
+      if (!this.#open) {
+        this._commitIndex(matched);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  _onKey(event: KeyEvent): KeyAnswer {
+    if (!event.down || this._effectiveDisabled()) {
+      return KeyAnswer.Pass;
+    }
+    if (!this.#open) {
+      if (event.key == 'Enter'
+        || event.key == ' '
+        || event.key == 'ArrowDown'
+        || event.key == 'ArrowUp') {
+        this.#openPopup();
+        if (event.key == 'ArrowUp' && this.#highlightedIndex < 0) {
+          this.#highlightedIndex = this.#lastInteractiveIndex();
+        }
+        return KeyAnswer.Used;
+      }
+      if (let Some {value as typed} = event.text) {
+        if (!event.modifiers.control && !event.modifiers.meta) {
+          if (this.#handleTypeahead(typed)) {
+            return KeyAnswer.Used;
+          }
+        }
+      }
+      return KeyAnswer.Pass;
+    }
+
+    if (event.key == 'Escape') {
+      this.#closePopup();
+      return KeyAnswer.Used;
+    }
+    if (event.key == 'ArrowDown') {
+      this.#highlightedIndex = this.#stepInteractive(this.#highlightedIndex, 1);
+      return KeyAnswer.Used;
+    }
+    if (event.key == 'ArrowUp') {
+      this.#highlightedIndex = this.#stepInteractive(
+        this.#highlightedIndex,
+        -1
+      );
+      return KeyAnswer.Used;
+    }
+    if (event.key == 'Home') {
+      this.#highlightedIndex = this.#firstInteractiveIndex();
+      return KeyAnswer.Used;
+    }
+    if (event.key == 'End') {
+      this.#highlightedIndex = this.#lastInteractiveIndex();
+      return KeyAnswer.Used;
+    }
+    if (event.key == 'Enter' || event.key == ' ') {
+      if (this.#highlightedIndex >= 0) {
+        this._commitIndex(this.#highlightedIndex);
+      } else {
+        this.#closePopup();
+      }
+      return KeyAnswer.Used;
+    }
+    if (let Some {value as typed} = event.text) {
+      if (!event.modifiers.control && !event.modifiers.meta) {
+        if (this.#handleTypeahead(typed)) {
+          return KeyAnswer.Used;
+        }
+      }
+    }
+    return KeyAnswer.Pass;
+  }
+
+  build(): TemplateInstance {
+    let popup = this.#popupView as View;
+    let trigger = this.#triggerView as View;
+    return @ui Box {
+      style: Style { align: Align.Stretch },
+
+      Popover {
+        open: $(this.#open),
+        placement: Placement.BottomStart,
+        tier: OverlayTier.Menu,
+        role: Role.ListBox,
+        ariaLabel: $(this.#ariaLabel),
+        theme: $(this.#theme ?? systemTheme),
+        panelStyle: selectPopupPanelStyle,
+        onOpenChange: (next) => {
+          this.#open = next;
+        },
+        content: () => popup,
+
+        $(trigger)
+      }
+    };
+  }
+}
+
+/** Alias for `Select` supporting dropdown selector ergonomics. */
+export class Dropdown extends Select {
+  new(options: Array<SelectOption> = [], value: String = '', placeholder: String = 'Select...', onChange: ((value: String) => void) | null = null, size: ControlSize = ControlSize.Md, disabled: boolean = false, invalid: boolean = false, ariaLabel: String = 'Dropdown', ariaDescription: String | null = null, theme: Style | null = null, style: Style | null = null) : super(options, value, placeholder, onChange, size, disabled, invalid, ariaLabel, ariaDescription, theme, style) {}
+}

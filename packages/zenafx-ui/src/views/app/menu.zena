@@ -1,0 +1,1534 @@
+/**
+ * Floating menu (`Menu`, `MenuPanel`) and menu item model (`MenuEntry`)
+ * built on Phase 1C top-layer overlays (`OverlayTier.Menu`), `Icon`, `Kbd`,
+ * `RovingFocus`, and `TypeaheadMatcher`.
+ *
+ * Implements WAI-ARIA `Role.Menu`, `Role.MenuItem`, `Role.MenuItemCheckbox`,
+ * `Role.MenuItemRadio`, and `Role.Separator` with full APG keyboard navigation
+ * (`ArrowUp`/`ArrowDown`/`Home`/`End`/`Enter`/`Space`/`ArrowRight`/`ArrowLeft`/
+ * `Escape` and incremental typeahead) plus hover and keyboard submenus.
+ */
+
+import {HashMap} from 'zena:collections';
+import {Option, none, some} from 'zena:core';
+import {div} from 'zena:math';
+import {Effect, signal, unowned} from 'zena:signals';
+import {monotonic} from 'zena:time';
+import {Node} from 'zenafx:host/scene';
+import {
+  Align,
+  Axis,
+  Box,
+  Cursor,
+  FlagAttribute,
+  Justify,
+  KeyAnswer,
+  KeyEvent,
+  Overflow,
+  OverlayAnchor,
+  OverlayDismissReason,
+  OverlayHandle,
+  OverlaySpec,
+  OverlayTier,
+  Placement,
+  Role,
+  Style,
+  TemplateInstance,
+  Text,
+  TextOverflow,
+  View,
+  When,
+  WhiteSpace,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  disabled,
+  expanded,
+  gte,
+  hovered,
+  lte,
+  openOverlay,
+  prefersHighContrast,
+  px,
+  repeat,
+  selected,
+  Slot,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+  checked as checkedAttr,
+} from '../../ui.zena';
+import {
+  Orientation,
+  Platform,
+  RovingFocus,
+  RovingKey,
+  TypeaheadMatcher,
+  formatShortcutKeys,
+  parseShortcut,
+} from '../../interaction.zena';
+import {
+  Density,
+  controlHeightMd,
+  densityStyle,
+} from '../../tokens/density.zena';
+import {transparent} from '../../tokens/palette.zena';
+import {
+  accentFillSolid,
+  accentStrokeSubtle,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  dangerText,
+  fontSizeSm,
+  fontSizeXs,
+  itemBgHover,
+  radiusMd,
+  radiusSm,
+  shadowMd,
+  surfaceOverlay,
+  systemTheme,
+  textDisabled,
+  textInverse,
+  textMuted,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {iconCheck, iconChevronRight} from '../../icons/paths.zena';
+import {Icon, IconSize, IconSource} from '../media/icon.zena';
+import {Kbd, KbdInput, KbdSize} from '../text/kbd.zena';
+
+/** Menu entry discriminated union rendered inside `Menu` and `MenuPanel`. */
+export sealed class MenuEntry {
+  case MenuAction(id: String, label: String, icon: IconSource | null, shortcut: String | null, disabled: boolean, danger: boolean, onSelect: (() => void) | null)
+  case MenuCheckbox(id: String, label: String, checked: boolean, icon: IconSource | null, shortcut: String | null, disabled: boolean, onToggle: ((checked: boolean) => void) | null)
+  case MenuRadio(id: String, label: String, group: String, value: String, selected: boolean, shortcut: String | null, disabled: boolean, onSelect: ((value: String) => void) | null)
+  case MenuSubmenu(id: String, label: String, items: Array<MenuEntry>, icon: IconSource | null, disabled: boolean)
+  case MenuSeparator()
+  case MenuSection(label: String)
+}
+
+/** Construct a standard actionable `MenuEntry`. */
+export function menuItem(id: String, label: String, onSelect: (() => void) | null = null, icon: IconSource | null = null, shortcut: String | null = null, disabled: boolean = false, danger: boolean = false): MenuEntry {
+  return new MenuAction(id, label, icon, shortcut, disabled, danger, onSelect);
+}
+
+/** Construct a checkable `MenuEntry` (`Role.MenuItemCheckbox`). */
+export function menuCheckbox(id: String, label: String, checked: boolean = false, onToggle: ((checked: boolean) => void) | null = null, icon: IconSource | null = null, shortcut: String | null = null, disabled: boolean = false): MenuEntry {
+  return new MenuCheckbox(
+    id,
+    label,
+    checked,
+    icon,
+    shortcut,
+    disabled,
+    onToggle
+  );
+}
+
+/** Construct a radio-group `MenuEntry` (`Role.MenuItemRadio`). */
+export function menuRadio(id: String, label: String, group: String, value: String, selected: boolean = false, onSelect: ((value: String) => void) | null = null, shortcut: String | null = null, disabled: boolean = false): MenuEntry {
+  return new MenuRadio(
+    id,
+    label,
+    group,
+    value,
+    selected,
+    shortcut,
+    disabled,
+    onSelect
+  );
+}
+
+/** Construct a submenu trigger `MenuEntry` opening a nested `MenuPanel`. */
+export function menuSubmenu(id: String, label: String, items: Array<MenuEntry>, icon: IconSource | null = null, disabled: boolean = false): MenuEntry {
+  return new MenuSubmenu(id, label, items, icon, disabled);
+}
+
+/** Construct a horizontal hairline `MenuEntry` (`Role.Separator`). */
+export function menuSeparator(): MenuEntry {
+  return new MenuSeparator();
+}
+
+/** Construct a non-interactive section heading `MenuEntry`. */
+export function menuSection(label: String): MenuEntry {
+  return new MenuSection(label);
+}
+
+/**
+ * Format a shortcut string for `Kbd`. Strings using the `'Mod'` modifier are
+ * resolved to platform keycaps (`⌘` on Mac, `Ctrl` elsewhere) while explicit
+ * keycap strings like `'Cmd+S'` preserve their keycap tokens.
+ */
+export function resolveMenuShortcutKeys(shortcut: String, platform: Platform = Platform.Mac): KbdInput {
+  if (shortcut.toLowerCase().contains('mod')) {
+    if (let (true, sc) = parseShortcut(shortcut)) {
+      return formatShortcutKeys(sc, platform);
+    }
+  }
+  return shortcut;
+}
+
+function nowMs() {
+  return div(monotonic() as i64, 1000000 as i64);
+}
+
+let menuPanelBaseStyle = Style {
+  ...shadowMd,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  minWidth: px(192.0),
+  maxWidth: px(340.0),
+  padding: { all: 5.0 },
+  gap: 1.0,
+  shrink: 0.0,
+  overflowY: Overflow.Scroll,
+
+  useProp(backgroundProp, surfaceOverlay)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+  useProp(textColorProp, textPrimary)
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+  When(lte(controlHeightMd, 30.0)) { padding: { all: 3.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { all: 6.0 } }
+};
+
+let menuRowBaseStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  gap: 14.0,
+  padding: { x: 8.0, y: 6.0 },
+  shrink: 0.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+
+  useProp(cornerRadiusProp, radiusSm)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+  }
+  When(selected) {
+    useProp(backgroundProp, itemBgHover)
+  }
+  When(disabled) { cursor: Cursor.Default, background: transparent }
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 6.0, y: 4.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 10.0, y: 8.0 } }
+};
+
+let menuRowLeftStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 8.0,
+  grow: 1.0,
+  shrink: 1.0,
+  overflowX: Overflow.Hidden
+};
+
+let menuRowRightStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 6.0,
+  shrink: 0.0
+};
+
+let menuGutterStyle = Style {
+  width: px(16.0),
+  height: px(16.0),
+  align: Align.Center,
+  justify: Justify.Center,
+  shrink: 0.0
+};
+
+let menuLabelStyle = Style {
+  fontWeight: 400,
+  whiteSpace: WhiteSpace.NoWrap,
+  textOverflow: TextOverflow.Ellipsis,
+  shrink: 1.0,
+  unselectable: true,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let menuDangerLabelStyle = Style {
+  ...menuLabelStyle,
+
+  useProp(textColorProp, dangerText)
+};
+
+let menuDisabledLabelStyle = Style {
+  ...menuLabelStyle,
+
+  useProp(textColorProp, textDisabled)
+};
+
+let menuSeparatorWrapStyle = Style {
+  padding: { x: 6.0, y: 4.0 },
+  align: Align.Stretch,
+  shrink: 0.0
+};
+
+let menuSeparatorLineStyle = Style {
+  height: px(1.0),
+  grow: 1.0,
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+let menuSectionStyle = Style {
+  padding: { left: 8.0, right: 8.0, top: 6.0, bottom: 3.0 },
+  shrink: 0.0,
+  unselectable: true
+};
+
+let menuSectionTextStyle = Style {
+  fontWeight: 600,
+  letterSpacing: 0.4,
+  whiteSpace: WhiteSpace.NoWrap,
+  unselectable: true,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let radioDotOuterStyle = Style {
+  width: px(12.0),
+  height: px(12.0),
+  align: Align.Center,
+  justify: Justify.Center,
+  borderWidth: 1.0,
+  cornerRadius: 9999.0,
+  shrink: 0.0,
+
+  useProp(borderColorProp, accentStrokeSubtle)
+};
+
+let radioDotInnerStyle = Style {
+  width: px(6.0),
+  height: px(6.0),
+  cornerRadius: 9999.0,
+  shrink: 0.0,
+
+  useProp(backgroundProp, accentFillSolid)
+};
+
+let radioDotUnselectedStyle = Style {
+  width: px(12.0),
+  height: px(12.0),
+  borderWidth: 1.0,
+  cornerRadius: 9999.0,
+  shrink: 0.0,
+
+  useProp(borderColorProp, borderStrong)
+};
+
+function entryId(entry: MenuEntry, idx: i32) {
+  return match (entry) {
+    case MenuAction {id}: id
+    case MenuCheckbox {id}: id
+    case MenuRadio {id}: id
+    case MenuSubmenu {id}: id
+    case MenuSeparator: `sep:${idx}`
+    case MenuSection {label}: `sec:${idx}:${label}`
+  };
+}
+
+function entryIsNavigable(entry: MenuEntry): boolean {
+  return match (entry) {
+    case MenuSeparator: false
+    case MenuSection: false
+    case _: true
+  };
+}
+
+function entryIsDisabled(entry: MenuEntry): boolean {
+  return match (entry) {
+    case MenuAction {disabled}: disabled
+    case MenuCheckbox {disabled}: disabled
+    case MenuRadio {disabled}: disabled
+    case MenuSubmenu {disabled}: disabled
+    case MenuSeparator: true
+    case MenuSection: true
+  };
+}
+
+function entryLabel(entry: MenuEntry) {
+  return match (entry) {
+    case MenuAction {label}: label
+    case MenuCheckbox {label}: label
+    case MenuRadio {label}: label
+    case MenuSubmenu {label}: label
+    case MenuSeparator: ''
+    case MenuSection {label}: label
+  };
+}
+
+function entryNeedsGutter(items: Array<MenuEntry>): boolean {
+  for (let item in items) {
+    let needs = match (item) {
+      case MenuAction {icon}: icon != null
+      case MenuCheckbox: true
+      case MenuRadio: true
+      case MenuSubmenu {icon}: icon != null
+      case _: false
+    };
+    if (needs) {
+      return true;
+    }
+  }
+  return false;
+}
+
+final class IndexedMenuRow {
+  entryIndex: i32;
+  navIndex: i32;
+  key: String;
+  entry: MenuEntry;
+
+  new(this.entryIndex, this.navIndex, this.key, this.entry) {}
+}
+
+final class MenuItemRow extends View {
+  @signal var entry: MenuEntry;
+  @signal var isActive: boolean;
+  @signal var isChecked: boolean;
+  @signal var isExpanded: boolean;
+  @signal var showGutter: boolean;
+  var #platform: Platform;
+  var #onHover: (() => void) | null;
+  var #onActivate: (() => void) | null;
+  var #onRegister: ((row: MenuItemRow) => void) | null;
+
+  new(entry: MenuEntry = new MenuSeparator(), isActive: boolean = false, isChecked: boolean = false, isExpanded: boolean = false, showGutter: boolean = false, platform: Platform = Platform.Mac, onHover: (() => void) | null = null, onActivate: (() => void) | null = null, onRegister: ((row: MenuItemRow) => void) | null = null) : entry = entry, isActive = isActive, isChecked = isChecked, isExpanded = isExpanded, showGutter = showGutter, #platform = platform, #onHover = onHover, #onActivate = onActivate, #onRegister = onRegister, super() {
+    if (onRegister != null) {
+      onRegister(this);
+    }
+  }
+
+  platform: Platform {
+    get {
+      return this.#platform;
+    }
+    set(v) {
+      this.#platform = v;
+    }
+  }
+
+  onHover: (() => void) | null {
+    get {
+      return this.#onHover;
+    }
+    set(v) {
+      this.#onHover = v;
+    }
+  }
+
+  onActivate: (() => void) | null {
+    get {
+      return this.#onActivate;
+    }
+    set(v) {
+      this.#onActivate = v;
+    }
+  }
+
+  onRegister: ((row: MenuItemRow) => void) | null {
+    get {
+      return this.#onRegister;
+    }
+    set(v) {
+      this.#onRegister = v;
+      if (v != null) {
+        v(this);
+      }
+    }
+  }
+
+  #role(): Role {
+    return match (this.entry) {
+      case MenuCheckbox: Role.MenuItemCheckbox
+      case MenuRadio: Role.MenuItemRadio
+      case _: Role.MenuItem
+    };
+  }
+
+  #ariaLabel(): String {
+    let e = this.entry;
+    return match (e) {
+      case MenuAction {label, shortcut}: if (shortcut
+        != null) `${label} (${shortcut})` else label
+      case MenuCheckbox {label, shortcut}: if (shortcut
+        != null) `${label} (${shortcut})` else label
+      case MenuRadio {label, shortcut}: if (shortcut
+        != null) `${label} (${shortcut})` else label
+      case MenuSubmenu {label}: label
+      case _: ''
+    };
+  }
+
+  #tags(): Array<FlagAttribute> {
+    let e = this.entry;
+    let isDis = entryIsDisabled(e);
+    let out = new GrowableArray<FlagAttribute>();
+    if (this.isActive && !isDis) {
+      out.push(selected);
+    }
+    if (isDis) {
+      out.push(disabled);
+    }
+    if ((e is MenuCheckbox || e is MenuRadio) && this.isChecked) {
+      out.push(checkedAttr);
+    }
+    if (e is MenuSubmenu && this.isExpanded) {
+      out.push(expanded);
+    }
+    return out;
+  }
+
+  #labelStyle(): Style {
+    let e = this.entry;
+    if (entryIsDisabled(e)) {
+      return menuDisabledLabelStyle;
+    }
+    if (e is MenuAction && e.danger) {
+      return menuDangerLabelStyle;
+    }
+    return menuLabelStyle;
+  }
+
+  #renderLeading(): TemplateInstance | null {
+    let e = this.entry;
+    let isDis = entryIsDisabled(e);
+    if (e is MenuCheckbox) {
+      if (this.isChecked) {
+        return @ui Box {
+          style: menuGutterStyle,
+
+          Icon(iconCheck, IconSize.Sm) {}
+        };
+      }
+      return @ui Box { style: menuGutterStyle };
+    }
+    if (e is MenuRadio) {
+      if (this.isChecked) {
+        return @ui Box {
+          style: menuGutterStyle,
+
+          Box {
+            style: radioDotOuterStyle,
+
+            Box { style: radioDotInnerStyle }
+          }
+        };
+      }
+      return @ui Box {
+        style: menuGutterStyle,
+
+        Box { style: radioDotUnselectedStyle }
+      };
+    }
+    let ic: IconSource | null = match (e) {
+      case MenuAction {icon}: icon
+      case MenuSubmenu {icon}: icon
+      case _: null
+    };
+    if (ic != null) {
+      return @ui Box {
+        style: menuGutterStyle,
+
+        Icon { icon: ic, size: IconSize.Sm, opacity: if (isDis) 0.45 else 1.0 }
+      };
+    }
+    if (this.showGutter) {
+      return @ui Box { style: menuGutterStyle };
+    }
+    return null;
+  }
+
+  #renderTrailing(): TemplateInstance | null {
+    let e = this.entry;
+    if (e is MenuSubmenu) {
+      return @ui Box {
+        style: menuRowRightStyle,
+
+        Icon(iconChevronRight, IconSize.Xs) {}
+      };
+    }
+    let sc: String | null = match (e) {
+      case MenuAction {shortcut}: shortcut
+      case MenuCheckbox {shortcut}: shortcut
+      case MenuRadio {shortcut}: shortcut
+      case _: null
+    };
+    if (sc != null) {
+      let keys = resolveMenuShortcutKeys(sc, this.#platform);
+      return @ui Box {
+        style: menuRowRightStyle,
+
+        Kbd(keys, KbdSize.Sm) {}
+      };
+    }
+    return null;
+  }
+
+  build(): TemplateInstance {
+    let e = this.entry;
+    let text = entryLabel(e);
+    return @ui Box {
+      style: menuRowBaseStyle,
+      role: $(this.#role()),
+      ariaLabel: $(this.#ariaLabel()),
+      tags: $(this.#tags()),
+      onEnter: () => {
+        let cb = this.#onHover;
+        if (cb != null) {
+          cb();
+        }
+      },
+      onDown: () => {
+        if (!entryIsDisabled(this.entry)) {
+          let cb = this.#onActivate;
+          if (cb != null) {
+            cb();
+          }
+        }
+      },
+
+      Box {
+        style: menuRowLeftStyle,
+
+        $(this.#renderLeading())
+        Text(text) { style: $(this.#labelStyle()) }
+      }
+      $(this.#renderTrailing())
+    };
+  }
+}
+
+/**
+ * Interactive floating menu surface (`Role.Menu`) supporting actions, icons,
+ * right-aligned `Kbd` hints, checkable & radio items, nested submenus,
+ * separators, section headers, disabled items, `TypeaheadMatcher`, and APG
+ * keyboard navigation.
+ */
+export class MenuPanel extends View {
+  @signal var items: Array<MenuEntry>;
+  @signal var theme: Style | null;
+  @signal var density: Option<Density>;
+  @signal var panelStyle: Style | null;
+  @signal var ariaLabel: String;
+  @signal var activeNavIndex: i32 = -1;
+  @signal var openSubmenuId: String | null = null;
+  @signal var overrideVersion: i32 = 0;
+
+  var #platform: Platform;
+  var #closeOnSelect: boolean;
+  var #closeOnToggle: boolean;
+  #isSubmenu: boolean;
+  var #onSelect: ((id: String) => void) | null;
+  #onCloseSelf: ((restoreFocus: boolean) => void) | null;
+  #onCloseTree: (() => void) | null;
+  var #onNavigateBar: ((delta: i32) => void) | null;
+
+  var #roving = new RovingFocus(0, Orientation.Vertical, true, -1);
+  #typeahead = new TypeaheadMatcher(500);
+  #navEntries = new GrowableArray<MenuEntry>();
+  var #checkedOverrides = new HashMap<String, boolean>();
+  var #radioOverrides = new HashMap<String, String>();
+  var #rowViews = new HashMap<String, MenuItemRow>();
+  var #lastItemsRef: Array<MenuEntry> | null = null;
+
+  var #submenuHandle: OverlayHandle | null = null;
+  var #submenuPanel: MenuPanel | null = null;
+  var #submenuToken: i32 = 0;
+
+  new(items: Array<MenuEntry> = [], theme: Style | null = null, density: Option<Density> = none, panelStyle: Style | null = null, ariaLabel: String = 'Menu', platform: Platform = Platform.Mac, closeOnSelect: boolean = true, closeOnToggle: boolean = false, isSubmenu: boolean = false, initialFocusLast: boolean = false, onSelect: ((id: String) => void) | null = null, onCloseSelf: ((restoreFocus: boolean) => void) | null = null, onCloseTree: (() => void) | null = null, onNavigateBar: ((delta: i32) => void) | null = null) : items = items, theme = theme, density = density, panelStyle = panelStyle, ariaLabel = ariaLabel, #platform = platform, #closeOnSelect = closeOnSelect, #closeOnToggle = closeOnToggle, #isSubmenu = isSubmenu, #onSelect = onSelect, #onCloseSelf = onCloseSelf, #onCloseTree = onCloseTree, #onNavigateBar = onNavigateBar, super() {
+    this.#rebuildNav(initialFocusLast);
+  }
+
+  /** Programmatically focus the menu panel container so keyboard navigation works immediately. */
+  focusMenu(): boolean {
+    return this.focusAt(0 as u32);
+  }
+
+  /** Close any currently open child submenu overlay. */
+  closeSubmenu(): void {
+    this.#submenuToken += 1;
+    this.openSubmenuId = null;
+    this.#submenuPanel = null;
+    let h = this.#submenuHandle;
+    if (h != null) {
+      this.#submenuHandle = null;
+      h.close();
+    }
+  }
+
+  dispose(): void {
+    this.closeSubmenu();
+    this.#rowViews.clear();
+    super.dispose();
+  }
+
+  #rebuildNav(selectLast: boolean = false): void {
+    let curItems = this.items;
+    let hadPrev = this.#lastItemsRef != null;
+    var prevId: String | null = null;
+    let prevIdx = this.#roving.activeIndex;
+    if (hadPrev && prevIdx >= 0 && prevIdx < this.#navEntries.length) {
+      prevId = entryId(this.#navEntries[prevIdx], prevIdx);
+    }
+    if (!(this.#lastItemsRef === curItems)) {
+      this.#lastItemsRef = curItems;
+      this.#checkedOverrides.clear();
+      this.#radioOverrides.clear();
+    }
+    this.#navEntries.clear();
+    for (let e in curItems) {
+      if (entryIsNavigable(e)) {
+        this.#navEntries.push(e);
+      }
+    }
+    var initialIdx = 0;
+    if (hadPrev && !selectLast) {
+      let targetId = prevId;
+      var matched = -1;
+      if (targetId != null) {
+        for (let i in 0..this.#navEntries.length) {
+          if (entryId(this.#navEntries[i], i) == targetId) {
+            matched = i;
+            break;
+          }
+        }
+      }
+      if (matched >= 0) {
+        initialIdx = matched;
+      } else if (prevIdx >= 0 && prevIdx < this.#navEntries.length) {
+        initialIdx = prevIdx;
+      }
+    }
+    this.#roving = new RovingFocus(
+      this.#navEntries.length,
+      Orientation.Vertical,
+      true,
+      initialIdx
+    );
+    for (let i in 0..this.#navEntries.length) {
+      if (entryIsDisabled(this.#navEntries[i])) {
+        this.#roving.setDisabled(i, true);
+      }
+    }
+    if (selectLast) {
+      this.#roving.move(RovingKey.End);
+    } else if (this.#roving.activeIndex >= 0
+      && this.#roving.isDisabled(this.#roving.activeIndex)) {
+      this.#roving.move(RovingKey.Home);
+    }
+    this.activeNavIndex = this.#roving.activeIndex;
+  }
+
+  #ensureNavSynced(): void {
+    if (!(this.#lastItemsRef === this.items)) {
+      this.#rebuildNav(false);
+    }
+  }
+
+  #effectiveStyle(): Style {
+    let explicitTheme = this.theme;
+    var composed = explicitTheme ?? Style {};
+    if (let Some {value} = this.density) {
+      let dens = densityStyle(value);
+      composed = Style { ...composed, ...dens };
+    }
+    composed = Style { ...composed, ...menuPanelBaseStyle };
+    let extra = this.panelStyle;
+    if (extra != null) {
+      composed = Style { ...composed, ...extra };
+    }
+    return composed;
+  }
+
+  #isEntryChecked(itemKey: String, fallbackEntry: MenuEntry): boolean {
+    let _v = this.overrideVersion;
+    let curItems = this.items;
+    var entry = fallbackEntry;
+    for (let i in 0..curItems.length) {
+      let candidate = curItems[i];
+      if (entryId(candidate, i) == itemKey) {
+        entry = candidate;
+        break;
+      }
+    }
+    return match (entry) {
+      case MenuCheckbox {id, checked}: this.#checkedOverrides.get(id) ?? checked
+      case MenuRadio {group, value, selected}: {
+        if (let (true, chosen) = this.#radioOverrides.get(group)) {
+          chosen == value;
+        } else {
+          selected;
+        };
+      }
+      case _: false
+    };
+  }
+
+  #indexedRows(): GrowableArray<IndexedMenuRow> {
+    this.#ensureNavSynced();
+    let curItems = this.items;
+    let out = new GrowableArray<IndexedMenuRow>(curItems.length);
+    var nav = 0;
+    for (let i in 0..curItems.length) {
+      let e = curItems[i];
+      let k = entryId(e, i);
+      if (entryIsNavigable(e)) {
+        out.push(new IndexedMenuRow(i, nav, k, e));
+        nav += 1;
+      } else {
+        out.push(new IndexedMenuRow(i, -1, k, e));
+      }
+    }
+    return out;
+  }
+
+  #closeTree(): void {
+    this.closeSubmenu();
+    let cb = this.#onCloseTree;
+    if (cb != null) {
+      cb();
+    } else {
+      let selfCb = this.#onCloseSelf;
+      if (selfCb != null) {
+        selfCb(false);
+      }
+    }
+  }
+
+  #openSubmenuFor(id: String, subItems: Array<MenuEntry>, focusSubmenu: boolean): void {
+    if (this.openSubmenuId == id && this.#submenuHandle != null) {
+      if (focusSubmenu) {
+        let p = this.#submenuPanel;
+        if (p != null) {
+          p.focusMenu();
+        }
+      }
+      return;
+    }
+    this.closeSubmenu();
+    let rowOpt = this.#rowViews.get(id);
+    var anchorNode: Node | null = null;
+    if (let (true, rowView) = rowOpt) {
+      anchorNode = rowView.hostNode();
+    }
+    anchorNode = anchorNode ?? this.hostNode();
+
+    this.#submenuToken += 1;
+    let token = this.#submenuToken;
+    this.openSubmenuId = id;
+
+    let childPanel = new MenuPanel(
+      subItems,
+      this.theme ?? systemTheme,
+      this.density,
+      this.panelStyle,
+      id,
+      this.#platform,
+      this.#closeOnSelect,
+      this.#closeOnToggle,
+      true,
+      false,
+      this.#onSelect,
+      (restoreFocus) => {
+        this.closeSubmenu();
+        if (restoreFocus) {
+          this.focusMenu();
+        }
+      },
+      () => {
+        this.#closeTree();
+      },
+      null
+    );
+    this.#submenuPanel = childPanel;
+    let spec = new OverlaySpec(
+      OverlayTier.Menu,
+      some(
+        new OverlayAnchor(0 as u32, Placement.RightStart, 2.0, -5.0, true, true)
+      ),
+      false,
+      none,
+      true,
+      true
+    );
+    this.#submenuHandle = openOverlay(
+      childPanel,
+      spec,
+      anchorNode,
+      (reason) => {
+        if (token != this.#submenuToken) {
+          return;
+        }
+        this.closeSubmenu();
+        if (reason == OverlayDismissReason.Escape) {
+          this.focusMenu();
+        }
+      }
+    );
+    if (focusSubmenu) {
+      childPanel.focusMenu();
+    }
+  }
+
+  #activateNavIndex(navIdx: i32, fromKeyboard: boolean): void {
+    if (navIdx < 0 || navIdx >= this.#navEntries.length) {
+      return;
+    }
+    let entry = this.#navEntries[navIdx];
+    if (entryIsDisabled(entry)) {
+      return;
+    }
+    match (entry) {
+      case MenuAction {id, onSelect}: {
+        if (onSelect != null) {
+          onSelect();
+        };
+        let globalCb = this.#onSelect;
+        if (globalCb != null) {
+          globalCb(id);
+        };
+        if (this.#closeOnSelect) {
+          this.#closeTree();
+        };
+      }
+      case MenuCheckbox {id, onToggle}: {
+        let next = !this.#isEntryChecked(id, entry);
+        this.#checkedOverrides[id] = next;
+        this.overrideVersion += 1;
+        if (onToggle != null) {
+          onToggle(next);
+        };
+        let globalCb = this.#onSelect;
+        if (globalCb != null) {
+          globalCb(id);
+        };
+        if (this.#closeOnToggle) {
+          this.#closeTree();
+        };
+      }
+      case MenuRadio {id, group, value, onSelect}: {
+        this.#radioOverrides[group] = value;
+        this.overrideVersion += 1;
+        if (onSelect != null) {
+          onSelect(value);
+        };
+        let globalCb = this.#onSelect;
+        if (globalCb != null) {
+          globalCb(id);
+        };
+        if (this.#closeOnToggle) {
+          this.#closeTree();
+        };
+      }
+      case MenuSubmenu {id, items}: {
+        this.#openSubmenuFor(id, items, fromKeyboard);
+      }
+      case _: {}
+    };
+  }
+
+  #handleHoverNav(navIdx: i32, entry: MenuEntry): void {
+    if (entryIsDisabled(entry)) {
+      this.closeSubmenu();
+      return;
+    }
+    if (this.#roving.setActive(navIdx)) {
+      this.activeNavIndex = navIdx;
+    }
+    if (entry is MenuSubmenu) {
+      this.#openSubmenuFor(entry.id, entry.items, false);
+    } else {
+      this.closeSubmenu();
+    }
+  }
+
+  #handleKey(event: KeyEvent): KeyAnswer {
+    if (!event.down) {
+      return KeyAnswer.Pass;
+    }
+    this.#ensureNavSynced();
+    let key = event.key;
+
+    if (key == 'ArrowDown'
+      || key == 'ArrowUp'
+      || key == 'Home'
+      || key == 'End') {
+      if (let (true, next) = this.#roving.handleKeyName(key)) {
+        this.activeNavIndex = next;
+        this.closeSubmenu();
+      }
+      return KeyAnswer.Used;
+    }
+
+    if (key == 'Enter' || key == ' ') {
+      this.#activateNavIndex(this.activeNavIndex, true);
+      return KeyAnswer.Used;
+    }
+
+    if (key == 'ArrowRight') {
+      let idx = this.activeNavIndex;
+      if (idx >= 0 && idx < this.#navEntries.length) {
+        let entry = this.#navEntries[idx];
+        if (entry is MenuSubmenu && !entry.disabled) {
+          this.#openSubmenuFor(entry.id, entry.items, true);
+          return KeyAnswer.Used;
+        }
+      }
+      let navBar = this.#onNavigateBar;
+      if (navBar != null) {
+        navBar(1);
+        return KeyAnswer.Used;
+      }
+      return KeyAnswer.Pass;
+    }
+
+    if (key == 'ArrowLeft') {
+      if (this.#isSubmenu) {
+        let selfCb = this.#onCloseSelf;
+        if (selfCb != null) {
+          selfCb(true);
+        }
+        return KeyAnswer.Used;
+      }
+      let navBar = this.#onNavigateBar;
+      if (navBar != null) {
+        navBar(-1);
+        return KeyAnswer.Used;
+      }
+      return KeyAnswer.Pass;
+    }
+
+    if (key == 'Escape') {
+      let selfCb = this.#onCloseSelf;
+      if (selfCb != null) {
+        selfCb(true);
+        return KeyAnswer.Used;
+      }
+      return KeyAnswer.Pass;
+    }
+
+    if (key == 'Tab') {
+      return KeyAnswer.Used;
+    }
+
+    // Incremental typeahead on printable text without modifier keys.
+    let mods = event.modifiers;
+    if (!mods.control && !mods.meta && !mods.alt) {
+      if (let Some {value as typed} = event.text) {
+        let labels = new GrowableArray<String>(this.#navEntries.length);
+        for (let e in this.#navEntries) {
+          labels.push(entryLabel(e));
+        }
+        let matched = this.#typeahead.matchIndex(
+          typed,
+          nowMs(),
+          labels,
+          this.activeNavIndex,
+          (i) => entryIsDisabled(this.#navEntries[i])
+        );
+        if (matched >= 0 && this.#roving.setActive(matched)) {
+          this.activeNavIndex = matched;
+          this.closeSubmenu();
+        }
+        return KeyAnswer.Used;
+      }
+    }
+
+    return KeyAnswer.Pass;
+  }
+
+  build(): TemplateInstance {
+    let needsGutter = entryNeedsGutter(this.items);
+    return @ui Box {
+      style: $(this.#effectiveStyle()),
+      focusable: true,
+      role: Role.Menu,
+      ariaLabel: $(this.ariaLabel),
+      onKey: (e) => this.#handleKey(e),
+
+      $(repeat(
+        this.#indexedRows(),
+        (row) => row.key,
+        (row) => {
+          let e = row.entry;
+          if (e is MenuSeparator) {
+            return @ui Box {
+              style: menuSeparatorWrapStyle,
+              role: Role.Separator,
+
+              Box { style: menuSeparatorLineStyle }
+            };
+          }
+          if (e is MenuSection) {
+            return @ui Box {
+              style: menuSectionStyle,
+              role: Role.Generic,
+              ariaLabel: e.label,
+
+              Text(e.label.asciiUpperCase()) { style: menuSectionTextStyle }
+            };
+          }
+          let navIdx = row.navIndex;
+          let itemKey = row.key;
+          return @ui MenuItemRow {
+            entry: e,
+            isActive: $(this.activeNavIndex == navIdx),
+            isChecked: $(this.#isEntryChecked(itemKey, e)),
+            isExpanded: $(this.openSubmenuId == itemKey),
+            showGutter: needsGutter,
+            platform: this.#platform,
+            onHover: () => {
+              this.#handleHoverNav(navIdx, e);
+            },
+            onActivate: () => {
+              this.#activateNavIndex(navIdx, false);
+            },
+            onRegister: (rowView) => {
+              this.#rowViews[itemKey] = rowView;
+            }
+          };
+        }
+      ))
+    };
+  }
+}
+
+/**
+ * Anchored floating menu view (`OverlayTier.Menu`) wrapping a trigger slot or
+ * anchoring to `anchorView`/`anchorNode`.
+ */
+export class Menu extends View {
+  @signal var #open: boolean;
+  @signal var #items: Array<MenuEntry>;
+  @signal var #placement: Placement;
+  @signal var #mainOffset: f32;
+  @signal var #crossOffset: f32;
+  @signal var #flip: boolean;
+  @signal var #shift: boolean;
+  @signal var #anchorView: View | null;
+  @signal var #anchorNode: Node | null;
+  @signal var #anchorTarget: u32;
+  @signal var #theme: Style | null;
+  @signal var #density: Option<Density>;
+  @signal var #panelStyle: Style | null;
+  @signal var #ariaLabel: String;
+
+  var #platform: Platform;
+  var #closeOnSelect: boolean;
+  var #closeOnToggle: boolean;
+  var #initialFocusLast: boolean;
+  var #onOpenChange: ((open: boolean) => void) | null;
+  var #onDismiss: ((reason: OverlayDismissReason) => void) | null;
+  var #onSelect: ((id: String) => void) | null;
+  var #onNavigateBar: ((delta: i32) => void) | null;
+
+  var #syncEffect: Effect | null = null;
+  var #handle: OverlayHandle | null = null;
+  var #activePanel: MenuPanel | null = null;
+  var #isShowing: boolean = false;
+  var #suppressedForTrue: boolean = false;
+  var #showToken: i32 = 0;
+
+  new(open: boolean = false, items: Array<MenuEntry> = [], onOpenChange: ((open: boolean) => void) | null = null, onDismiss: ((reason: OverlayDismissReason) => void) | null = null, onSelect: ((id: String) => void) | null = null, placement: Placement = Placement.BottomStart, mainOffset: f32 = 4.0, crossOffset: f32 = 0.0, flip: boolean = true, shift: boolean = true, anchorView: View | null = null, anchorNode: Node | null = null, anchorTarget: u32 = 0 as u32, theme: Style | null = null, density: Option<Density> = none, panelStyle: Style | null = null, ariaLabel: String = 'Menu', platform: Platform = Platform.Mac, closeOnSelect: boolean = true, closeOnToggle: boolean = false, initialFocusLast: boolean = false, onNavigateBar: ((delta: i32) => void) | null = null) : #open = open, #items = items, #onOpenChange = onOpenChange, #onDismiss = onDismiss, #onSelect = onSelect, #placement = placement, #mainOffset = mainOffset, #crossOffset = crossOffset, #flip = flip, #shift = shift, #anchorView = anchorView, #anchorNode = anchorNode, #anchorTarget = anchorTarget, #theme = theme, #density = density, #panelStyle = panelStyle, #ariaLabel = ariaLabel, #platform = platform, #closeOnSelect = closeOnSelect, #closeOnToggle = closeOnToggle, #initialFocusLast = initialFocusLast, #onNavigateBar = onNavigateBar, super() {}
+
+  open: boolean {
+    get {
+      return this.#open;
+    }
+    set(v) {
+      if (v) {
+        this.#suppressedForTrue = false;
+      }
+      this.#open = v;
+    }
+  }
+
+  items: Array<MenuEntry> {
+    get {
+      return this.#items;
+    }
+    set(v) {
+      this.#items = v;
+    }
+  }
+
+  placement: Placement {
+    get {
+      return this.#placement;
+    }
+    set(v) {
+      this.#placement = v;
+    }
+  }
+
+  theme: Style | null {
+    get {
+      return this.#theme;
+    }
+    set(v) {
+      this.#theme = v;
+    }
+  }
+
+  density: Option<Density> {
+    get {
+      return this.#density;
+    }
+    set(v) {
+      this.#density = v;
+    }
+  }
+
+  anchorNode: Node | null {
+    get {
+      return this.#anchorNode;
+    }
+    set(v) {
+      this.#anchorNode = v;
+    }
+  }
+
+  anchorView: View | null {
+    get {
+      return this.#anchorView;
+    }
+    set(v) {
+      this.#anchorView = v;
+    }
+  }
+
+  anchorTarget: u32 {
+    get {
+      return this.#anchorTarget;
+    }
+    set(v) {
+      this.#anchorTarget = v;
+    }
+  }
+
+  mainOffset: f32 {
+    get {
+      return this.#mainOffset;
+    }
+    set(v) {
+      this.#mainOffset = v;
+    }
+  }
+
+  crossOffset: f32 {
+    get {
+      return this.#crossOffset;
+    }
+    set(v) {
+      this.#crossOffset = v;
+    }
+  }
+
+  flip: boolean {
+    get {
+      return this.#flip;
+    }
+    set(v) {
+      this.#flip = v;
+    }
+  }
+
+  shift: boolean {
+    get {
+      return this.#shift;
+    }
+    set(v) {
+      this.#shift = v;
+    }
+  }
+
+  panelStyle: Style | null {
+    get {
+      return this.#panelStyle;
+    }
+    set(v) {
+      this.#panelStyle = v;
+    }
+  }
+
+  ariaLabel: String {
+    get {
+      return this.#ariaLabel;
+    }
+    set(v) {
+      this.#ariaLabel = v;
+    }
+  }
+
+  platform: Platform {
+    get {
+      return this.#platform;
+    }
+    set(v) {
+      this.#platform = v;
+    }
+  }
+
+  closeOnSelect: boolean {
+    get {
+      return this.#closeOnSelect;
+    }
+    set(v) {
+      this.#closeOnSelect = v;
+    }
+  }
+
+  closeOnToggle: boolean {
+    get {
+      return this.#closeOnToggle;
+    }
+    set(v) {
+      this.#closeOnToggle = v;
+    }
+  }
+
+  initialFocusLast: boolean {
+    get {
+      return this.#initialFocusLast;
+    }
+    set(v) {
+      this.#initialFocusLast = v;
+    }
+  }
+
+  onOpenChange: ((open: boolean) => void) | null {
+    get {
+      return this.#onOpenChange;
+    }
+    set(v) {
+      this.#onOpenChange = v;
+    }
+  }
+
+  onDismiss: ((reason: OverlayDismissReason) => void) | null {
+    get {
+      return this.#onDismiss;
+    }
+    set(v) {
+      this.#onDismiss = v;
+    }
+  }
+
+  onSelect: ((id: String) => void) | null {
+    get {
+      return this.#onSelect;
+    }
+    set(v) {
+      this.#onSelect = v;
+    }
+  }
+
+  onNavigateBar: ((delta: i32) => void) | null {
+    get {
+      return this.#onNavigateBar;
+    }
+    set(v) {
+      this.#onNavigateBar = v;
+    }
+  }
+
+  isShowing: boolean {
+    get {
+      return this.#isShowing;
+    }
+  }
+
+  /** Programmatically focus the open `MenuPanel`. */
+  focusMenu(): boolean {
+    let panel = this.#activePanel;
+    if (panel != null) {
+      return panel.focusMenu();
+    }
+    return false;
+  }
+
+  /** Programmatically close the menu and notify `onOpenChange`. */
+  close(): void {
+    this.#hideCurrent();
+    if (this.#open) {
+      this.#suppressedForTrue = true;
+      let cb = this.#onOpenChange;
+      if (cb != null) {
+        cb(false);
+      } else {
+        this.#open = false;
+      }
+    }
+  }
+
+  refresh(): void {
+    super.refresh();
+    if (this.#syncEffect == null) {
+      this.#syncEffect = new Effect(
+        () => {
+          this.#syncOverlay();
+        }
+      );
+    }
+  }
+
+  dispose(): void {
+    let eff = this.#syncEffect;
+    if (eff != null) {
+      this.#syncEffect = null;
+      eff.dispose();
+    }
+    this.#hideCurrent();
+    super.dispose();
+  }
+
+  #resolveAnchorNode(): Node | null {
+    let explicit = this.#anchorNode;
+    if (explicit != null) {
+      return explicit;
+    }
+    let viewRef = this.#anchorView;
+    if (viewRef != null) {
+      return viewRef.hostNode() ?? this.hostNode();
+    }
+    return this.hostNode();
+  }
+
+  #hideCurrent(): void {
+    this.#showToken += 1;
+    this.#isShowing = false;
+    let h = this.#handle;
+    if (h != null) {
+      this.#handle = null;
+      this.#activePanel = null;
+      h.close();
+    }
+  }
+
+  #handleDismiss(reason: OverlayDismissReason, token: i32): void {
+    if (token != this.#showToken || !this.#isShowing) {
+      return;
+    }
+    this.#hideCurrent();
+    if (this.#open) {
+      this.#suppressedForTrue = true;
+    }
+    let onDis = this.#onDismiss;
+    if (onDis != null) {
+      onDis(reason);
+    }
+    let onChg = this.#onOpenChange;
+    if (onChg != null) {
+      onChg(false);
+    } else {
+      this.#open = false;
+    }
+  }
+
+  #syncOverlay(): void {
+    let wantOpen = this.#open;
+    let curItems = this.#items;
+    let themeVal = this.#theme ?? systemTheme;
+    let densityVal = this.#density;
+    let panelStyleVal = this.#panelStyle;
+    let labelVal = this.#ariaLabel;
+    let anchor = this.#resolveAnchorNode();
+    let spec = new OverlaySpec(
+      OverlayTier.Menu,
+      some(
+        new OverlayAnchor(
+          this.#anchorTarget,
+          this.#placement,
+          this.#mainOffset,
+          this.#crossOffset,
+          this.#flip,
+          this.#shift
+        )
+      ),
+      false,
+      none,
+      true,
+      true
+    );
+
+    unowned(
+      () => {
+        let existing = this.#activePanel;
+        if (existing != null) {
+          existing.items = curItems;
+          existing.theme = themeVal;
+          existing.density = densityVal;
+          existing.panelStyle = panelStyleVal;
+          existing.ariaLabel = labelVal;
+        }
+
+        if (!wantOpen) {
+          this.#suppressedForTrue = false;
+          if (this.#isShowing) {
+            this.#hideCurrent();
+          }
+          return;
+        }
+
+        if (this.#suppressedForTrue || this.#isShowing) {
+          return;
+        }
+
+        this.#showToken += 1;
+        let token = this.#showToken;
+        this.#isShowing = true;
+
+        let panel = new MenuPanel(
+          curItems,
+          themeVal,
+          densityVal,
+          panelStyleVal,
+          labelVal,
+          this.#platform,
+          this.#closeOnSelect,
+          this.#closeOnToggle,
+          false,
+          this.#initialFocusLast,
+          this.#onSelect,
+          (_restoreFocus) => {
+            this.close();
+          },
+          () => {
+            this.close();
+          },
+          this.#onNavigateBar
+        );
+        this.#activePanel = panel;
+        this.#handle = openOverlay(
+          panel,
+          spec,
+          anchor,
+          (reason) => {
+            this.#handleDismiss(reason, token);
+          }
+        );
+        panel.focusMenu();
+      }
+    );
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style { shrink: 0.0 },
+
+      Slot {}
+    };
+  }
+}

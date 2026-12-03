@@ -1,0 +1,889 @@
+/**
+ * Range and single-thumb `Slider` control with pointer capture drag,
+ * `PointerKind::Cancel` rollback, keyboard stepping, optional tick marks and
+ * value readout, Tier 2 tokens, and WAI-ARIA `Role.Slider` (`valueNow`,
+ * `valueMin`, `valueMax`, `valueText`).
+ */
+
+import {Option, Some, none, some} from 'zena:core';
+import {signal, untrack} from 'zena:signals';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  Cursor,
+  Justify,
+  KeyAnswer,
+  KeyEvent,
+  Position,
+  Role,
+  SemanticsProps,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  disabled as disabledAttr,
+  focused,
+  full,
+  hovered,
+  outlineColorProp,
+  outlineOffsetProp,
+  outlineWidthProp,
+  pct,
+  prefersHighContrast,
+  px,
+  repeat,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {white} from '../../tokens/palette.zena';
+import {
+  accentFillSolid,
+  accentFillSolidHover,
+  borderDefault,
+  borderFocus,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  focusRingOffset,
+  focusRingWidth,
+  fontSizeSm,
+  neutralFillSoft,
+  neutralFillSubtle,
+  radiusFull,
+  shadowSm,
+  textDisabled,
+  textMuted,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {
+  ControlSize,
+  ancestorDisabledCond,
+  buildStateTags,
+  clampF64,
+  formatFloat,
+  maybeChild,
+  roundF64,
+} from './common.zena';
+
+function thumbDimPx(size: ControlSize) {
+  return match (size) {
+    case ControlSize.Sm: 14.0 as f32
+    case ControlSize.Md: 18.0 as f32
+    case ControlSize.Lg: 22.0 as f32
+  };
+}
+
+function railHeightPx(size: ControlSize) {
+  return match (size) {
+    case ControlSize.Sm: 4.0 as f32
+    case ControlSize.Md: 6.0 as f32
+    case ControlSize.Lg: 8.0 as f32
+  };
+}
+
+let sliderHeaderStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  gap: 8.0
+};
+
+let sliderLabelStyle = Style {
+  fontWeight: 500,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeSm)
+  When(disabledAttr) {
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let sliderReadoutStyle = Style {
+  fontWeight: 500,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeSm)
+  When(disabledAttr) {
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let sliderThumbBaseStyle = Style {
+  ...shadowSm,
+  position: Position.Absolute,
+  background: white,
+  borderWidth: 2.0,
+  cursor: Cursor.Pointer,
+  shrink: 0.0,
+
+  useProp(borderColorProp, accentFillSolid)
+  useProp(cornerRadiusProp, radiusFull)
+  When(hovered) {
+    useProp(borderColorProp, accentFillSolidHover)
+  }
+  When(focused) {
+    useProp(outlineWidthProp, focusRingWidth)
+    useProp(outlineColorProp, borderFocus)
+    useProp(outlineOffsetProp, focusRingOffset)
+  }
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+  When(disabledAttr) {
+    cursor: Cursor.Default,
+
+    useProp(backgroundProp, neutralFillSubtle)
+    useProp(borderColorProp, borderSubtle)
+  }
+};
+
+let sliderTickRowStyle = Style {
+  width: full,
+  height: px(8.0),
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween
+};
+
+let sliderTickStyle = Style {
+  width: px(1.5),
+  height: px(5.0),
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderDefault)
+  When(disabledAttr) {
+    useProp(backgroundProp, borderSubtle)
+  }
+};
+
+final class SliderThumbView extends View {
+  #owner: Slider;
+  #isHigh: boolean;
+
+  new(owner: Slider, isHigh: boolean) : #owner = owner, #isHigh = isHigh, super() {}
+
+  focus(): boolean {
+    return this.focusAt(0 as u32);
+  }
+
+  build(): TemplateInstance {
+    let owner = this.#owner;
+    let effDisabled = owner._effectiveDisabled();
+    return @ui Box {
+      style: $(owner._thumbStyle(this.#isHigh)),
+      focusable: true,
+      semantics: $(owner._thumbSemantics(this.#isHigh)),
+      tags: $(buildStateTags(effDisabled)),
+      onKey: (e) => owner._onThumbKey(this.#isHigh, e)
+    };
+  }
+}
+
+final class SliderTrackArea extends View {
+  #owner: Slider;
+  #lowThumb: SliderThumbView;
+  #highThumb: SliderThumbView;
+
+  new(owner: Slider) : #owner = owner, #lowThumb = new SliderThumbView(
+    owner,
+    false
+  ), #highThumb = new SliderThumbView(owner, true), super() {}
+
+  refresh(): void {
+    super.refresh();
+    this.watchSize(
+      0 as u32,
+      (w, _h) => {
+        this.#owner._setTrackWidth(w);
+      }
+    );
+  }
+
+  focusLow(): boolean {
+    return this.#lowThumb.focus();
+  }
+
+  focusHigh(): boolean {
+    return this.#highThumb.focus();
+  }
+
+  build(): TemplateInstance {
+    let owner = this.#owner;
+    let effDisabled = owner._effectiveDisabled();
+    return @ui Box {
+      style: $(owner._trackHitStyle()),
+      onPointerDown: (e) => {
+        if (e.button == 0 as u8 && !owner._effectiveDisabled()) {
+          let activeIsHigh = owner._beginDrag(e.x);
+          if (activeIsHigh) {
+            this.focusHigh();
+          } else {
+            this.focusLow();
+          }
+          return Answer.Capture;
+        }
+        return Answer.Pass;
+      },
+      onCapturedMove: (e) => {
+        owner._moveDrag(e.x);
+      },
+      onCapturedUp: (_e) => {
+        owner._endDrag();
+      },
+      onCapturedCancel: (_e) => {
+        owner._cancelDrag();
+      },
+      onCancel: (_e) => {
+        owner._cancelDrag();
+      },
+
+      Box {
+        style: $(owner._railStyle()),
+        tags: $(buildStateTags(effDisabled)),
+
+        Box {
+          style: $(owner._fillStyle()),
+          tags: $(buildStateTags(effDisabled))
+        }
+      }
+      $(this.#lowThumb)
+      $(maybeChild(owner.range, () => this.#highThumb))
+    };
+  }
+}
+
+/**
+ * Single-thumb or dual-thumb range slider (`Role.Slider`) supporting pointer
+ * capture drag, `PointerKind::Cancel` rollback, keyboard stepping, optional
+ * tick marks, and value readout.
+ */
+export class Slider extends View {
+  @signal var #currentValue: f64;
+  @signal var #low: f64;
+  @signal var #high: f64;
+  @signal var #range: boolean;
+  @signal var #min: f64;
+  @signal var #max: f64;
+  @signal var #step: f64;
+  @signal var #precision: i32;
+  @signal var #showTicks: boolean;
+  @signal var #tickCount: i32;
+  @signal var #showValue: boolean;
+  @signal var #label: String | null;
+  @signal var #size: ControlSize;
+  @signal var #disabled: boolean;
+  @signal var #ancestorDisabled: boolean = false;
+  @signal var #ariaLabel: String | null;
+  @signal var #style: Style | null;
+  @signal var #trackWidth: f32 = 200.0;
+
+  #onChange: ((value: f64) => void) | null;
+  #onCommit: ((value: f64) => void) | null;
+  #onRangeChange: ((low: f64, high: f64) => void) | null;
+  #onRangeCommit: ((low: f64, high: f64) => void) | null;
+
+  var #dragging: boolean = false;
+  var #dragIsHigh: boolean = false;
+  var #dragStartValue: f64 = 0.0;
+  var #dragStartLow: f64 = 0.0;
+  var #dragStartHigh: f64 = 0.0;
+  var #trackArea: SliderTrackArea | null = null;
+
+  new(value: f64 = 0.0, low: f64 = 20.0, high: f64 = 80.0, range: boolean = false, min: f64 = 0.0, max: f64 = 100.0, step: f64 = 1.0, precision: i32 = 0, showTicks: boolean = false, tickCount: i32 = 5, showValue: boolean = false, label: String | null = null, onChange: ((value: f64) => void) | null = null, onCommit: ((value: f64) => void) | null = null, onRangeChange: ((low: f64, high: f64) => void) | null = null, onRangeCommit: ((low: f64, high: f64) => void) | null = null, size: ControlSize = ControlSize.Md, disabled: boolean = false, ariaLabel: String | null = null, style: Style | null = null) : #min = min, #max = if (max
+    > min) max else min
+    + 100.0, #step = if (step
+    > 0.0) step else 1.0, #precision = precision, #currentValue = value, #low = low, #high = high, #range = range, #showTicks = showTicks, #tickCount = if (tickCount
+    >= 2) tickCount else 2, #showValue = showValue, #label = label, #onChange = onChange, #onCommit = onCommit, #onRangeChange = onRangeChange, #onRangeCommit = onRangeCommit, #size = size, #disabled = disabled, #ariaLabel = ariaLabel, #style = style, super() {
+    untrack(
+      () => {
+        this.#currentValue = this.#snapAndClamp(value);
+        let lo = this.#snapAndClamp(low);
+        let hi = this.#snapAndClamp(high);
+        this.#low = if (lo <= hi) lo else hi;
+        this.#high = if (hi >= lo) hi else lo;
+      }
+    );
+    this.#trackArea = new SliderTrackArea(this);
+  }
+
+  value: f64 {
+    get {
+      return this.#currentValue;
+    }
+    set(v) {
+      let target = v;
+      this.#currentValue = untrack(() => this.#snapAndClamp(target));
+    }
+  }
+
+  low: f64 {
+    get {
+      return this.#low;
+    }
+    set(v) {
+      let target = v;
+      untrack(
+        () => {
+          let snapped = this.#snapAndClamp(target);
+          this.#low = if (snapped <= this.#high) snapped else this.#high;
+        }
+      );
+    }
+  }
+
+  high: f64 {
+    get {
+      return this.#high;
+    }
+    set(v) {
+      let target = v;
+      untrack(
+        () => {
+          let snapped = this.#snapAndClamp(target);
+          this.#high = if (snapped >= this.#low) snapped else this.#low;
+        }
+      );
+    }
+  }
+
+  range: boolean {
+    get {
+      return this.#range;
+    }
+    set(v) {
+      this.#range = v;
+    }
+  }
+
+  min: f64 {
+    get {
+      return this.#min;
+    }
+    set(v) {
+      this.#min = v;
+    }
+  }
+
+  max: f64 {
+    get {
+      return this.#max;
+    }
+    set(v) {
+      this.#max = v;
+    }
+  }
+
+  step: f64 {
+    get {
+      return this.#step;
+    }
+    set(v) {
+      if (v > 0.0) {
+        this.#step = v;
+      }
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+    }
+  }
+
+  showTicks: boolean {
+    get {
+      return this.#showTicks;
+    }
+    set(v) {
+      this.#showTicks = v;
+    }
+  }
+
+  tickCount: i32 {
+    get {
+      return this.#tickCount;
+    }
+    set(v) {
+      this.#tickCount = if (v >= 2) v else 2;
+    }
+  }
+
+  showValue: boolean {
+    get {
+      return this.#showValue;
+    }
+    set(v) {
+      this.#showValue = v;
+    }
+  }
+
+  label: String | null {
+    get {
+      return this.#label;
+    }
+    set(v) {
+      this.#label = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  dragging: boolean {
+    get {
+      return this.#dragging;
+    }
+  }
+
+  focus(): boolean {
+    if (this._effectiveDisabled()) {
+      return false;
+    }
+    let ta = this.#trackArea;
+    if (ta != null) {
+      return ta.focusLow();
+    }
+    return false;
+  }
+
+  _effectiveDisabled(): boolean {
+    return this.#disabled || this.#ancestorDisabled;
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchCondition(
+      0 as u32,
+      ancestorDisabledCond,
+      (holds) => {
+        this.#ancestorDisabled = holds;
+        if (holds) {
+          this._cancelDrag();
+        }
+      }
+    );
+  }
+
+  _setTrackWidth(w: f32): void {
+    if (w > 0.0) {
+      this.#trackWidth = w;
+    }
+  }
+
+  #snapAndClamp(raw: f64): f64 {
+    let lo = this.#min;
+    let hi = if (this.#max > lo) this.#max else lo + 1.0;
+    let clamped = clampF64(raw, lo, hi);
+    let steps = roundF64((clamped - lo) / this.#step);
+    let snapped = clampF64(lo + steps * this.#step, lo, hi);
+    return snapped;
+  }
+
+  #fractionFor(val: f64): f32 {
+    let lo = this.#min;
+    let hi = if (this.#max > lo) this.#max else lo + 1.0;
+    return (clampF64(val, lo, hi) - lo) / (hi - lo) as f32;
+  }
+
+  #valueFromLocalX(localX: f32): f64 {
+    let thumb = thumbDimPx(this.#size);
+    let half = thumb / 2.0;
+    let w = this.#trackWidth;
+    let travel = w - thumb;
+    let frac: f64 = if (travel > 1.0) {
+      clampF64((localX - half) / travel as f64, 0.0, 1.0);
+    } else if (w > 0.0) {
+      clampF64(localX / w as f64, 0.0, 1.0);
+    } else {
+      0.0;
+    };
+    let lo = this.#min;
+    let hi = if (this.#max > lo) this.#max else lo + 1.0;
+    return this.#snapAndClamp(lo + frac * (hi - lo));
+  }
+
+  _beginDrag(localX: f32): boolean {
+    this.#dragging = true;
+    this.#dragStartValue = this.#currentValue;
+    this.#dragStartLow = this.#low;
+    this.#dragStartHigh = this.#high;
+    let targetVal = this.#valueFromLocalX(localX);
+    if (!this.#range) {
+      this.#dragIsHigh = false;
+      this.#applySingle(targetVal, true);
+      return false;
+    }
+    let dLow = if (targetVal
+      >= this.#low) targetVal - this.#low else this.#low - targetVal;
+    let dHigh = if (targetVal
+      >= this.#high) targetVal - this.#high else this.#high - targetVal;
+    let pickHigh = dHigh < dLow || dHigh == dLow && targetVal > this.#low;
+    this.#dragIsHigh = pickHigh;
+    this.#applyRange(pickHigh, targetVal, true);
+    return pickHigh;
+  }
+
+  _moveDrag(localX: f32): void {
+    if (!this.#dragging || this._effectiveDisabled()) {
+      return;
+    }
+    let targetVal = this.#valueFromLocalX(localX);
+    if (!this.#range) {
+      this.#applySingle(targetVal, true);
+    } else {
+      this.#applyRange(this.#dragIsHigh, targetVal, true);
+    }
+  }
+
+  _endDrag(): void {
+    if (!this.#dragging) {
+      return;
+    }
+    this.#dragging = false;
+    if (!this.#range) {
+      let cb = this.#onCommit;
+      if (cb != null) {
+        cb(this.#currentValue);
+      }
+    } else {
+      let cb = this.#onRangeCommit;
+      if (cb != null) {
+        cb(this.#low, this.#high);
+      }
+    }
+  }
+
+  _cancelDrag(): void {
+    if (!this.#dragging) {
+      return;
+    }
+    this.#dragging = false;
+    if (!this.#range) {
+      if (this.#currentValue != this.#dragStartValue) {
+        this.#currentValue = this.#dragStartValue;
+        let cb = this.#onChange;
+        if (cb != null) {
+          cb(this.#dragStartValue);
+        }
+      }
+    } else {
+      let changed = this.#low != this.#dragStartLow
+        || this.#high != this.#dragStartHigh;
+      this.#low = this.#dragStartLow;
+      this.#high = this.#dragStartHigh;
+      if (changed) {
+        let cb = this.#onRangeChange;
+        if (cb != null) {
+          cb(this.#dragStartLow, this.#dragStartHigh);
+        }
+      }
+    }
+  }
+
+  #applySingle(nextVal: f64, notify: boolean): void {
+    let snapped = this.#snapAndClamp(nextVal);
+    if (snapped == this.#currentValue) {
+      return;
+    }
+    this.#currentValue = snapped;
+    if (notify) {
+      let cb = this.#onChange;
+      if (cb != null) {
+        cb(snapped);
+      }
+    }
+  }
+
+  #applyRange(isHigh: boolean, nextVal: f64, notify: boolean): void {
+    let snapped = this.#snapAndClamp(nextVal);
+    let prevLow = this.#low;
+    let prevHigh = this.#high;
+    if (isHigh) {
+      this.#high = if (snapped >= this.#low) snapped else this.#low;
+    } else {
+      this.#low = if (snapped <= this.#high) snapped else this.#high;
+    }
+    if (notify && (this.#low != prevLow || this.#high != prevHigh)) {
+      let cb = this.#onRangeChange;
+      if (cb != null) {
+        cb(this.#low, this.#high);
+      }
+    }
+  }
+
+  _onThumbKey(isHigh: boolean, event: KeyEvent): KeyAnswer {
+    if (!event.down || this._effectiveDisabled()) {
+      return KeyAnswer.Pass;
+    }
+    let cur = if (!this.#range) {
+      this.#currentValue;
+    } else if (isHigh) {
+      this.#high;
+    } else {
+      this.#low;
+    };
+    let next: Option<f64> = if (event.key == 'ArrowRight'
+      || event.key == 'ArrowUp') {
+      some(cur + this.#step);
+    } else if (event.key == 'ArrowLeft' || event.key == 'ArrowDown') {
+      some(cur - this.#step);
+    } else if (event.key == 'PageUp') {
+      some(cur + this.#step * 10.0);
+    } else if (event.key == 'PageDown') {
+      some(cur - this.#step * 10.0);
+    } else if (event.key == 'Home') {
+      some(if (this.#range && isHigh) this.#low else this.#min);
+    } else if (event.key == 'End') {
+      some(if (this.#range && !isHigh) this.#high else this.#max);
+    } else {
+      none;
+    };
+
+    if (let Some {value as nextVal} = next) {
+      if (!this.#range) {
+        this.#applySingle(nextVal, true);
+        let ccb = this.#onCommit;
+        if (ccb != null) {
+          ccb(this.#currentValue);
+        }
+      } else {
+        this.#applyRange(isHigh, nextVal, true);
+        let rccb = this.#onRangeCommit;
+        if (rccb != null) {
+          rccb(this.#low, this.#high);
+        }
+      }
+      return KeyAnswer.Used;
+    }
+    return KeyAnswer.Pass;
+  }
+
+  _trackHitStyle(): Style {
+    let thumb = thumbDimPx(this.#size);
+    let minH = 24.0 as f32;
+    let padH = thumb + (8.0 as f32);
+    let h = if (padH > minH) padH else minH;
+    return Style {
+      width: full,
+      height: px(h),
+      justify: Justify.Center,
+      align: Align.Stretch,
+      cursor: if (this._effectiveDisabled()) Cursor.Default else Cursor.Pointer,
+      shrink: 0.0
+    };
+  }
+
+  _railStyle(): Style {
+    let rh = railHeightPx(this.#size);
+    let half = thumbDimPx(this.#size) / 2.0;
+    return Style {
+      height: px(rh),
+      margin: { x: half },
+      align: Align.Stretch,
+
+      useProp(backgroundProp, neutralFillSoft)
+      useProp(cornerRadiusProp, radiusFull)
+      When(prefersHighContrast) {
+        borderWidth: 1.0,
+
+        useProp(borderColorProp, borderStrong)
+      }
+      When(disabledAttr) {
+        useProp(backgroundProp, neutralFillSubtle)
+      }
+    };
+  }
+
+  _fillStyle(): Style {
+    if (!this.#range) {
+      let f = this.#fractionFor(this.#currentValue);
+      return Style {
+        position: Position.Absolute,
+        top: px(0.0),
+        left: px(0.0),
+        width: pct(f * 100.0),
+        height: full,
+
+        useProp(backgroundProp, accentFillSolid)
+        useProp(cornerRadiusProp, radiusFull)
+        When(disabledAttr) {
+          useProp(backgroundProp, borderSubtle)
+        }
+      };
+    }
+    let fLo = this.#fractionFor(this.#low);
+    let fHi = this.#fractionFor(this.#high);
+    let wPct = if (fHi >= fLo) (fHi - fLo) * (100.0 as f32) else 0.0 as f32;
+    return Style {
+      position: Position.Absolute,
+      top: px(0.0),
+      left: pct(fLo * 100.0),
+      width: pct(wPct),
+      height: full,
+
+      useProp(backgroundProp, accentFillSolid)
+      useProp(cornerRadiusProp, radiusFull)
+      When(disabledAttr) {
+        useProp(backgroundProp, borderSubtle)
+      }
+    };
+  }
+
+  _thumbStyle(isHigh: boolean): Style {
+    let thumb = thumbDimPx(this.#size);
+    let val = if (!this.#range) {
+      this.#currentValue;
+    } else if (isHigh) {
+      this.#high;
+    } else {
+      this.#low;
+    };
+    let frac = this.#fractionFor(val);
+    let travel = if (this.#trackWidth > thumb) {
+      this.#trackWidth - thumb;
+    } else {
+      0.0 as f32;
+    };
+    let leftPx = frac * travel;
+    return Style {
+      ...sliderThumbBaseStyle,
+      width: px(thumb),
+      height: px(thumb),
+      left: px(leftPx)
+    };
+  }
+
+  _thumbSemantics(isHigh: boolean): SemanticsProps {
+    let baseName = this.#ariaLabel ?? this.#label ?? 'Slider';
+    if (!this.#range) {
+      let vt = formatFloat(this.#currentValue, this.#precision);
+      return {
+        role: Role.Slider,
+        name: baseName,
+        valueNow: this.#currentValue as f32,
+        valueMin: this.#min as f32,
+        valueMax: this.#max as f32,
+        valueText: vt
+      };
+    }
+    if (isHigh) {
+      return {
+        role: Role.Slider,
+        name: `${baseName} maximum`,
+        valueNow: this.#high as f32,
+        valueMin: this.#low as f32,
+        valueMax: this.#max as f32,
+        valueText: formatFloat(this.#high, this.#precision)
+      };
+    }
+    return {
+      role: Role.Slider,
+      name: `${baseName} minimum`,
+      valueNow: this.#low as f32,
+      valueMin: this.#min as f32,
+      valueMax: this.#high as f32,
+      valueText: formatFloat(this.#low, this.#precision)
+    };
+  }
+
+  #outerStyle(): Style {
+    var base = Style {
+      width: full,
+      axis: Axis.Column,
+      align: Align.Stretch,
+      gap: 4.0
+    };
+    let extra = this.#style;
+    if (extra != null) {
+      base = Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  #hasHeader(): boolean {
+    let lbl = this.#label;
+    return lbl != null && !lbl.isEmpty || this.#showValue;
+  }
+
+  #readoutText(): String {
+    if (!this.#showValue) {
+      return '';
+    }
+    if (!this.#range) {
+      return formatFloat(this.#currentValue, this.#precision);
+    }
+    return `${formatFloat(
+      this.#low,
+      this.#precision
+    )} – ${formatFloat(this.#high, this.#precision)}`;
+  }
+
+  #tickIndices(): GrowableArray<i32> {
+    let out = new GrowableArray<i32>();
+    if (!this.#showTicks) {
+      return out;
+    }
+    for (let i in 0..this.#tickCount) {
+      out.push(i);
+    }
+    return out;
+  }
+
+  build(): TemplateInstance {
+    let track = this.#trackArea as View;
+    let half = thumbDimPx(this.#size) / 2.0;
+    let effDisabled = this._effectiveDisabled();
+    return @ui Box {
+      style: $(this.#outerStyle()),
+
+      $(maybeChild(
+        this.#hasHeader(),
+        () => @ui Box {
+          style: sliderHeaderStyle,
+
+          Text(
+            $(this.#label ?? '')
+          ) { style: sliderLabelStyle, tags: $(buildStateTags(effDisabled)) }
+          Text(
+            $(this.#readoutText())
+          ) { style: sliderReadoutStyle, tags: $(buildStateTags(effDisabled)) }
+        }
+      ))
+      $(track)
+      $(maybeChild(
+        this.#showTicks,
+        () => @ui Box {
+          style: Style { ...sliderTickRowStyle, padding: { x: half } },
+
+          $(repeat(
+            this.#tickIndices(),
+            (idx) => `tick:${idx}`,
+            (_idx) => @ui Box {
+              style: sliderTickStyle,
+              tags: $(buildStateTags(effDisabled))
+            }
+          ))
+        }
+      ))
+    };
+  }
+}

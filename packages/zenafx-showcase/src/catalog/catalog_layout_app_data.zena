@@ -1,0 +1,1340 @@
+/**
+ * Interactive View Catalog tabs for Category 4 (`Layout`), Category 5 (`App`),
+ * and Category 6 (`Data`).
+ */
+
+import {GrowableArray, none} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Accordion,
+  AccordionItem,
+  ActivityBar,
+  ActivityBarItem,
+  AlertDialog,
+  Align,
+  Axis,
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  Box,
+  BreadcrumbItem,
+  Breadcrumbs,
+  ButtonVariant,
+  ButtonView,
+  Card,
+  CardVariant,
+  Carousel,
+  CarouselSlide,
+  ColumnAlign,
+  CommandItem,
+  CommandPalette,
+  CommandRegistry,
+  ContextMenu,
+  ControlSize,
+  DataColumn,
+  DataTable,
+  Dialog,
+  DialogIntent,
+  DialogSize,
+  Disclosure,
+  Drawer,
+  DrawerSide,
+  HStack,
+  Justify,
+  ListItem,
+  ListView,
+  Menu,
+  MenuBar,
+  MenuBarMenu,
+  MenuButton,
+  MenuButtonVariant,
+  MenuEntry,
+  MillerColumns,
+  Orientation,
+  OverlayTier,
+  Panel,
+  Placement,
+  Popover,
+  Role,
+  SelectionMode,
+  SemanticTone,
+  SplitPane,
+  SplitView,
+  StatusBar,
+  StatusSegment,
+  StatusTone,
+  Style,
+  TabActivation,
+  TabItem,
+  Tabs,
+  TabVariant,
+  TemplateInstance,
+  Text,
+  ToastHost,
+  ToastItem,
+  ToastPlacement,
+  ToastTone,
+  ToolbarGroup,
+  ToolbarSeparator,
+  ToolbarSpacer,
+  ToolbarView,
+  Tooltip,
+  TreeNode,
+  TreeView,
+  View,
+  backgroundProp,
+  borderColorProp,
+  borderSubtle,
+  borderWidth,
+  borderWidthProp,
+  cornerRadiusProp,
+  full,
+  iconBell,
+  iconCode,
+  iconCopy,
+  iconEdit,
+  iconFile,
+  iconFileZena,
+  iconFolder,
+  iconFolderOpen,
+  iconGitBranch,
+  iconHome,
+  iconPlay,
+  iconPlus,
+  iconSave,
+  iconSearch,
+  iconSettings,
+  iconSparkles,
+  iconTerminal,
+  iconTrash,
+  menuBarItem,
+  menuCheckbox,
+  menuItem,
+  menuRadio,
+  menuSection,
+  menuSeparator,
+  menuSubmenu,
+  px,
+  radiusLg,
+  radiusMd,
+  surfaceSunken,
+  systemTheme,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {
+  captionTextStyle,
+  insetStripStyle,
+  monoReadoutStyle,
+  pageIntro,
+  pageStackStyle,
+  specimenCard,
+  wrapRowStyle,
+} from './styles.zena';
+
+/** Helper tree item record shared across Data catalog and Kitchen Sink 4. */
+export final class ExplorerNode {
+  name: String;
+  kind: String;
+  sizeLabel: String;
+
+  new(this.name, this.kind, this.sizeLabel) {}
+}
+
+/** Sample table row for the Data category catalog specimen. */
+final class CatalogPackageRow {
+  pkg: String;
+  version: String;
+  status: String;
+  sizeKb: i32;
+
+  new(this.pkg, this.version, this.status, this.sizeKb) {}
+}
+
+/** Helper to build a small hierarchical tree used by `TreeView` and `MillerColumns`. */
+export function buildSampleWorkspaceRoots(): GrowableArray<TreeNode<ExplorerNode>> {
+  let tokensChildren = new GrowableArray<TreeNode<ExplorerNode>>();
+  tokensChildren.push(
+    new TreeNode('tok-pal', new ExplorerNode('palette.zena', 'file', '14 KB'))
+  );
+  tokensChildren.push(
+    new TreeNode('tok-con', new ExplorerNode('contrast.zena', 'file', '19 KB'))
+  );
+  tokensChildren.push(
+    new TreeNode('tok-thm', new ExplorerNode('theme.zena', 'file', '22 KB'))
+  );
+
+  let viewsChildren = new GrowableArray<TreeNode<ExplorerNode>>();
+  viewsChildren.push(
+    new TreeNode('vw-btn', new ExplorerNode('button.zena', 'file', '31 KB'))
+  );
+  viewsChildren.push(
+    new TreeNode('vw-dlg', new ExplorerNode('dialog.zena', 'file', '28 KB'))
+  );
+  viewsChildren.push(
+    new TreeNode('vw-tbl', new ExplorerNode('data_table.zena', 'file', '34 KB'))
+  );
+
+  let srcChildren = new GrowableArray<TreeNode<ExplorerNode>>();
+  srcChildren.push(
+    new TreeNode(
+      'dir-tokens',
+      new ExplorerNode('tokens', 'folder', '3 files'),
+      tokensChildren
+    )
+  );
+  srcChildren.push(
+    new TreeNode(
+      'dir-views',
+      new ExplorerNode('views', 'folder', '3 files'),
+      viewsChildren
+    )
+  );
+  srcChildren.push(
+    new TreeNode('src-idx', new ExplorerNode('index.zena', 'file', '24 KB'))
+  );
+
+  let docsChildren = new GrowableArray<TreeNode<ExplorerNode>>();
+  docsChildren.push(
+    new TreeNode(
+      'doc-guide',
+      new ExplorerNode('writing-style.md', 'doc', '6 KB')
+    )
+  );
+  docsChildren.push(
+    new TreeNode(
+      'doc-plan',
+      new ExplorerNode('architecture.md', 'doc', '11 KB')
+    )
+  );
+
+  let roots = new GrowableArray<TreeNode<ExplorerNode>>();
+  roots.push(
+    new TreeNode(
+      'root-src',
+      new ExplorerNode('src', 'folder', '2 dirs'),
+      srcChildren
+    )
+  );
+  roots.push(
+    new TreeNode(
+      'root-docs',
+      new ExplorerNode('docs', 'folder', '2 files'),
+      docsChildren
+    )
+  );
+  roots.push(
+    new TreeNode(
+      'root-pkg',
+      new ExplorerNode('zena-package.json', 'file', '1 KB')
+    )
+  );
+  return roots;
+}
+
+/** Interactive Layout category view covering stacks, cards, panels, tabs, carousel, and live overlay triggers. */
+export class LayoutCatalogView extends View {
+  @signal var #layoutNote: String = 'Interact with Tabs, Accordion, Carousel, or overlay triggers.';
+  @signal var #cardClicks: i32 = 0;
+  @signal var #popoverOpen: boolean = false;
+  @signal var #dialogOpen: boolean = false;
+  @signal var #alertOpen: boolean = false;
+  @signal var #drawerOpen: boolean = false;
+  @signal var #activeRailId: String = 'files';
+
+  var #overlayTheme: Style | null;
+
+  new(overlayTheme: Style | null = systemTheme) : #overlayTheme = overlayTheme, super() {}
+
+  overlayTheme: Style | null {
+    get {
+      return this.#overlayTheme;
+    }
+    set(v) {
+      this.#overlayTheme = v;
+    }
+  }
+
+  build(): TemplateInstance {
+    let tabItems: Array<TabItem> = [
+      new TabItem(
+        'overview',
+        'Overview',
+        () => @ui Text(
+          'Overview panel: built with pure-Zena TabPanel projection.'
+        ) { style: captionTextStyle },
+        iconSparkles
+      ),
+      new TabItem(
+        'metrics',
+        'Metrics',
+        () => @ui Text(
+          'Metrics panel: 60fps reactive updates without tree teardown.'
+        ) { style: captionTextStyle },
+        iconCode,
+        true,
+        false
+      ),
+      new TabItem(
+        'settings',
+        'Settings',
+        () => @ui Text(
+          'Settings panel: closable document tab specimen.'
+        ) { style: captionTextStyle },
+        iconSettings,
+        false,
+        true
+      )
+    ];
+
+    let carouselSlides: Array<CarouselSlide> = [
+      new CarouselSlide(
+        's1',
+        'Design Tokens',
+        () => @ui Box {
+          style: Style { padding: { all: 12.0 }, axis: Axis.Column, gap: 4.0 },
+
+          Text(
+            'Slide 1 · Perceptual Palette & WCAG Matrix'
+          ) { style: captionTextStyle }
+          Badge(
+            'Light / Dark / High Contrast',
+            SemanticTone.Accent,
+            BadgeVariant.Soft,
+            BadgeSize.Sm
+          )
+        }
+      ),
+      new CarouselSlide(
+        's2',
+        'Adaptive Density',
+        () => @ui Box {
+          style: Style { padding: { all: 12.0 }, axis: Axis.Column, gap: 4.0 },
+
+          Text(
+            'Slide 2 · Comfortable & Compact Density Modes'
+          ) { style: captionTextStyle }
+          Badge(
+            'Inherited ThemeProvider',
+            SemanticTone.Success,
+            BadgeVariant.Soft,
+            BadgeSize.Sm
+          )
+        }
+      ),
+      new CarouselSlide(
+        's3',
+        'Virtualization',
+        () => @ui Box {
+          style: Style { padding: { all: 12.0 }, axis: Axis.Column, gap: 4.0 },
+
+          Text(
+            'Slide 3 · O(viewport) VirtualList & DataTable'
+          ) { style: captionTextStyle }
+          Badge(
+            '1,000+ rows at 60fps',
+            SemanticTone.Warning,
+            BadgeVariant.Soft,
+            BadgeSize.Sm
+          )
+        }
+      )
+    ];
+
+    let railItems: Array<ActivityBarItem> = [
+      new ActivityBarItem('files', iconFolder, 'Explorer', 0),
+      new ActivityBarItem('search', iconSearch, 'Search', 0),
+      new ActivityBarItem('git', iconGitBranch, 'Source Control', 3)
+    ];
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(pageIntro(
+        'Category 4 · Layout Containers, Navigation & Overlays',
+        'Stacks, Cards, SplitView, Chrome bars, Tabs, Accordion, Carousel, ListView, and live Popover/Dialog/Drawer/Tooltip triggers.'
+      ))
+      Box {
+        style: insetStripStyle,
+
+        Text('Status:') { style: captionTextStyle }
+        Text($(this.#layoutNote)) { style: monoReadoutStyle }
+      }
+      $(specimenCard(
+        'Live Overlay Triggers (Popover, Dialog, AlertDialog, Drawer & Tooltip)',
+        'Every overlay renders on its respective OverlayTier with Escape and outside-press dismissal.',
+        @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 10.0
+          },
+
+          Box {
+            style: wrapRowStyle,
+
+            Popover {
+              open: $(this.#popoverOpen),
+              placement: Placement.BottomStart,
+              tier: OverlayTier.Popover,
+              mainOffset: 6.0,
+              role: Role.Dialog,
+              ariaLabel: 'Specimen Popover',
+              theme: this.#overlayTheme,
+              onOpenChange: (next) => {
+                this.#popoverOpen = next;
+              },
+              content: () => @ui Box {
+                style: Style {
+                  padding: { all: 12.0 },
+                  axis: Axis.Column,
+                  gap: 8.0,
+                  width: px(220.0)
+                },
+
+                Text('Popover Specimen') { style: captionTextStyle }
+                Text(
+                  'Anchored cleanly to the trigger button with flip/shift.'
+                ) { style: monoReadoutStyle }
+                ButtonView(
+                  'Close Popover',
+                  () => {
+                    this.#popoverOpen = false;
+                  },
+                  ButtonVariant.Solid,
+                  ControlSize.Sm
+                )
+              },
+
+              ButtonView(
+                'Open Popover',
+                () => {
+                  this.#popoverOpen = !this.#popoverOpen;
+                },
+                ButtonVariant.Outline,
+                ControlSize.Sm
+              )
+            }
+            ButtonView(
+              'Open Dialog',
+              () => {
+                this.#dialogOpen = true;
+              },
+              ButtonVariant.Solid,
+              ControlSize.Sm
+            )
+            ButtonView(
+              'Open AlertDialog',
+              () => {
+                this.#alertOpen = true;
+              },
+              ButtonVariant.Outline,
+              ControlSize.Sm
+            )
+            ButtonView(
+              'Open Drawer',
+              () => {
+                this.#drawerOpen = true;
+              },
+              ButtonVariant.Outline,
+              ControlSize.Sm
+            )
+            Tooltip(
+              'Save workspace changes',
+              'Mod+S',
+              Placement.TopCenter,
+              6.0,
+              200,
+              false,
+              this.#overlayTheme
+            ) {
+              ButtonView(
+                'Hover for Tooltip',
+                () => {
+                  this.#layoutNote = 'Tooltip target pressed.';
+                },
+                ButtonVariant.Ghost,
+                ControlSize.Sm,
+                iconSave
+              )
+            }
+          }
+          Dialog {
+            open: $(this.#dialogOpen),
+            title: 'Specimen Dialog',
+            description: 'Centered modal surface with Escape handling and footer actions.',
+            size: DialogSize.Md,
+            theme: this.#overlayTheme,
+            content: () => @ui Text(
+              'Dialog body content supports arbitrary interactive views.'
+            ) { style: captionTextStyle },
+            footer: () => @ui Box {
+              style: Style { axis: Axis.Row, justify: Justify.End, gap: 8.0 },
+
+              ButtonView(
+                'Cancel',
+                () => {
+                  this.#dialogOpen = false;
+                },
+                ButtonVariant.Ghost,
+                ControlSize.Sm
+              )
+              ButtonView(
+                'Confirm',
+                () => {
+                  this.#dialogOpen = false;
+                  this.#layoutNote = 'Dialog confirmed.';
+                },
+                ButtonVariant.Solid,
+                ControlSize.Sm
+              )
+            },
+            onOpenChange: (next) => {
+              this.#dialogOpen = next;
+            }
+          }
+          AlertDialog {
+            open: $(this.#alertOpen),
+            title: 'Discard Draft Changes?',
+            message: 'Unsaved buffer edits will be lost if you continue.',
+            intent: DialogIntent.Warning,
+            confirmLabel: 'Discard',
+            cancelLabel: 'Keep Editing',
+            theme: this.#overlayTheme,
+            onConfirm: () => {
+              this.#alertOpen = false;
+              this.#layoutNote = 'AlertDialog confirmed discard.';
+            },
+            onCancel: () => {
+              this.#alertOpen = false;
+              this.#layoutNote = 'AlertDialog cancelled.';
+            },
+            onOpenChange: (next) => {
+              this.#alertOpen = next;
+            }
+          }
+          Drawer {
+            open: $(this.#drawerOpen),
+            side: DrawerSide.Right,
+            size: 320.0,
+            title: 'Inspector Drawer',
+            subtitle: 'Edge-docked detail sheet',
+            theme: this.#overlayTheme,
+            content: () => @ui Box {
+              style: Style { axis: Axis.Column, gap: 8.0 },
+
+              Text(
+                'Drawer panels dock to Left, Right, Top, or Bottom.'
+              ) { style: captionTextStyle }
+              Badge(
+                'OverlayTier.Modal',
+                SemanticTone.Accent,
+                BadgeVariant.Soft,
+                BadgeSize.Sm
+              )
+            },
+            footer: () => @ui ButtonView(
+              'Done',
+              () => {
+                this.#drawerOpen = false;
+              },
+              ButtonVariant.Solid,
+              ControlSize.Sm
+            ),
+            onOpenChange: (next) => {
+              this.#drawerOpen = next;
+            }
+          }
+        }
+      ))
+      $(specimenCard(
+        'Card Variants, Disclosure, Accordion & Tabs',
+        'Flat, Raised, and Interactive Cards alongside Disclosure, multi-expand Accordion, and Tabs.',
+        @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 10.0
+          },
+
+          HStack(10.0, Align.Stretch) {
+            Card(
+              CardVariant.Outlined,
+              () => @ui Text('CardVariant.Outlined') { style: captionTextStyle }
+            ) {
+              Text('Flat surface bordered card.') { style: monoReadoutStyle }
+            }
+            Card(
+              CardVariant.Raised,
+              () => @ui Text('CardVariant.Raised') { style: captionTextStyle }
+            ) {
+              Text(
+                'Raised card with subtle shadow.'
+              ) { style: monoReadoutStyle }
+            }
+            Card(
+              CardVariant.Raised,
+              () => @ui Text('Interactive Card') { style: captionTextStyle },
+              null,
+              -1.0,
+              true,
+              () => {
+                this.#cardClicks += 1;
+                this.#layoutNote = `Interactive card clicks: ${this.#cardClicks}`;
+              }
+            ) {
+              Text(
+                $(`Clicked ${this.#cardClicks} time(s)`)
+              ) { style: monoReadoutStyle }
+            }
+          }
+          Disclosure('Single Disclosure Section', true) {
+            Text(
+              'Expandable summary block with rotating chevron icon.'
+            ) { style: captionTextStyle }
+          }
+          Accordion(
+            [
+              new AccordionItem(
+                'a1',
+                'Architecture Principles',
+                () => @ui Text(
+                  'Opaque layered surfaces with 1px hairlines.'
+                ) { style: captionTextStyle }
+              ),
+              new AccordionItem(
+                'a2',
+                'Keyboard Navigation',
+                () => @ui Text(
+                  'Roving focus across TabList, Accordion, and ListView.'
+                ) { style: captionTextStyle }
+              )
+            ],
+            true,
+            ['a1']
+          )
+          Tabs(
+            tabItems,
+            'overview',
+            TabVariant.Document,
+            TabActivation.Automatic,
+            (id) => {
+              this.#layoutNote = `Selected tab "${id}".`;
+            }
+          )
+        }
+      ))
+      $(specimenCard(
+        'Toolbar, Breadcrumbs, SplitView, ActivityBar, StatusBar, ListView & Carousel',
+        'Application chrome building blocks and scrollable/slideable containers.',
+        @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 10.0
+          },
+
+          ToolbarView(Orientation.Horizontal, true, 'Demo toolbar') {
+            ToolbarGroup(Orientation.Horizontal, 4.0) {
+              ButtonView(
+                'Run',
+                () => {
+                  this.#layoutNote = 'Toolbar Run';
+                },
+                ButtonVariant.Solid,
+                ControlSize.Sm,
+                iconPlay
+              )
+              ButtonView(
+                'Edit',
+                () => {
+                  this.#layoutNote = 'Toolbar Edit';
+                },
+                ButtonVariant.Ghost,
+                ControlSize.Sm,
+                iconEdit
+              )
+            }
+            ToolbarSeparator(Orientation.Horizontal)
+            ToolbarSpacer()
+            Breadcrumbs(
+              [
+                new BreadcrumbItem('root', 'zenafx', iconHome),
+                new BreadcrumbItem('ui', 'zenafx-ui'),
+                new BreadcrumbItem('layout', 'layout'),
+                new BreadcrumbItem('file', 'split_view.zena')
+              ],
+              (id, _idx) => {
+                this.#layoutNote = `Breadcrumb selected: ${id}`;
+              }
+            )
+          }
+          Box {
+            style: Style {
+              width: full,
+              height: px(160.0),
+
+              useProp(borderColorProp, borderSubtle)
+              useProp(borderWidthProp, borderWidth)
+              useProp(cornerRadiusProp, radiusMd)
+            },
+
+            SplitView(
+              [
+                new SplitPane(
+                  'left',
+                  () => @ui Box {
+                    style: Style {
+                      width: full,
+                      height: full,
+                      axis: Axis.Row,
+                      align: Align.Stretch
+                    },
+
+                    ActivityBar {
+                      items: railItems,
+                      activeId: $(this.#activeRailId),
+                      onSelect: (id) => {
+                        this.#activeRailId = id;
+                        this.#layoutNote = `Activity rail -> ${id}`;
+                      }
+                    }
+                    Panel('Files Panel', 'Sidebar', iconFolderOpen, false) {
+                      Text('Resizable SplitPane A') { style: captionTextStyle }
+                    }
+                  },
+                  0.42,
+                  120.0
+                ),
+                new SplitPane(
+                  'right',
+                  () => @ui ListView(
+                    [
+                      new ListItem(
+                        'r1',
+                        'tokens/palette.zena',
+                        '13-stop color scales',
+                        iconFileZena,
+                        '14 KB'
+                      ),
+                      new ListItem(
+                        'r2',
+                        'tokens/theme.zena',
+                        'Light/Dark/HC styles',
+                        iconFileZena,
+                        '22 KB'
+                      ),
+                      new ListItem(
+                        'r3',
+                        'views/layout/tabs.zena',
+                        'Underline/Pill/Document',
+                        iconFileZena,
+                        '18 KB'
+                      )
+                    ],
+                    34.0,
+                    null,
+                    SelectionMode.Single,
+                    (ids) => {
+                      if (ids.length > 0) {
+                        this.#layoutNote = `ListView selected: ${ids[0]}`;
+                      }
+                    }
+                  ),
+                  0.58,
+                  160.0
+                )
+              ],
+              Orientation.Horizontal
+            )
+          }
+          Carousel(
+            carouselSlides,
+            0,
+            true,
+            (idx) => {
+              this.#layoutNote = `Carousel slide index -> ${idx}`;
+            }
+          )
+          StatusBar(
+            [
+              new StatusSegment(
+                'branch',
+                'zenafx/wave4-catalog',
+                iconGitBranch,
+                StatusTone.Info
+              ),
+              new StatusSegment(
+                'ready',
+                'Build passing',
+                iconSparkles,
+                StatusTone.Success
+              )
+            ],
+            [
+              new StatusSegment('utf8', 'UTF-8', null, StatusTone.Neutral),
+              new StatusSegment(
+                'notif',
+                '0 alerts',
+                iconBell,
+                StatusTone.Neutral
+              )
+            ],
+            (id) => {
+              this.#layoutNote = `Status segment pressed: ${id}`;
+            }
+          )
+        }
+      ))
+    };
+  }
+}
+
+/** Interactive App Chrome category view for MenuBar, MenuButton, Menu, ContextMenu, Toast, and CommandPalette. */
+export class AppCatalogView extends View {
+  @signal var #appNote: String = 'Trigger MenuBar, popup Menu, ContextMenu, Toasts, or CommandPalette.';
+  @signal var #menuOpen: boolean = false;
+  @signal var #paletteOpen: boolean = false;
+  @signal var #checkFormatOnSave: boolean = true;
+
+  var #overlayTheme: Style | null;
+  #menuAnchorBtn: ButtonView;
+  #toastHost: ToastHost;
+  #registry = new CommandRegistry();
+  var #toastCounter: i32 = 0;
+
+  new(overlayTheme: Style | null = systemTheme) : #overlayTheme = overlayTheme, #menuAnchorBtn = new ButtonView(
+    'Open Popup Menu',
+    null,
+    ButtonVariant.Outline,
+    ControlSize.Sm,
+    iconPlus
+  ), #toastHost = new ToastHost(
+    ToastPlacement.BottomRight,
+    4,
+    16.0,
+    overlayTheme
+  ), super() {
+    this.#menuAnchorBtn.onPress = () => {
+      this.#menuOpen = !this.#menuOpen;
+    };
+    this.#registry.register(
+      new CommandItem('cmd.build', 'Run Workspace Build', 'Build', 'Mod+B')
+    );
+    this.#registry.register(
+      new CommandItem('cmd.test', 'Execute UI Test Suite', 'Test', 'Mod+T')
+    );
+    this.#registry.register(
+      new CommandItem(
+        'cmd.format',
+        'Format Active File',
+        'Editor',
+        'Mod+Shift+F'
+      )
+    );
+    this.#registry.register(
+      new CommandItem(
+        'cmd.theme',
+        'Inspect Contrast Matrix',
+        'Tokens',
+        'Mod+Shift+C'
+      )
+    );
+  }
+
+  overlayTheme: Style | null {
+    get {
+      return this.#overlayTheme;
+    }
+    set(v) {
+      this.#overlayTheme = v;
+      this.#toastHost.theme = v;
+    }
+  }
+
+  #pushToast(tone: ToastTone, title: String, desc: String): void {
+    this.#toastCounter += 1;
+    this.#toastHost.push(
+      new ToastItem(`app-toast-${this.#toastCounter}`, title, desc, tone, 3500)
+    );
+    this.#appNote = `Dispatched toast: ${title}`;
+  }
+
+  #buildEntries(checked: boolean): Array<MenuEntry> {
+    return [
+      menuSection('Actions'),
+      menuItem(
+        'new-file',
+        'New Zena File',
+        () => {
+          this.#appNote = 'Selected: New Zena File';
+        },
+        iconFile,
+        'Mod+N'
+      ),
+      menuItem(
+        'copy-path',
+        'Copy Path',
+        () => {
+          this.#appNote = 'Selected: Copy Path';
+        },
+        iconCopy,
+        'Mod+Shift+C'
+      ),
+      menuCheckbox(
+        'fmt-save',
+        'Format on Save',
+        checked,
+        (v) => {
+          this.#checkFormatOnSave = v;
+          this.#appNote = `Format on Save = ${v}`;
+        }
+      ),
+      menuSeparator(),
+      menuSubmenu(
+        'export',
+        'Export As',
+        [
+          menuItem(
+            'exp-wasm',
+            'WASI Component (.wasm)',
+            () => {
+              this.#appNote = 'Export WASI';
+            }
+          ),
+          menuItem(
+            'exp-png',
+            'Screenshot (.png)',
+            () => {
+              this.#appNote = 'Export PNG';
+            }
+          )
+        ]
+      ),
+      menuSeparator(),
+      menuItem(
+        'delete',
+        'Delete Specimen',
+        () => {
+          this.#appNote = 'Danger item invoked';
+        },
+        iconTrash,
+        null,
+        false,
+        true
+      )
+    ];
+  }
+
+  #demoEntries(): Array<MenuEntry> {
+    return this.#buildEntries(this.#checkFormatOnSave);
+  }
+
+  build(): TemplateInstance {
+    let menubarItems: Array<MenuBarMenu> = [
+      menuBarItem(
+        'file',
+        'File',
+        [
+          menuItem('new', 'New File', null, iconFile, 'Mod+N'),
+          menuItem('save', 'Save', null, iconSave, 'Mod+S')
+        ]
+      ),
+      menuBarItem(
+        'edit',
+        'Edit',
+        [
+          menuItem('copy', 'Copy', null, iconCopy, 'Mod+C'),
+          menuRadio('indent-2', '2 Spaces', 'indent', '2', true),
+          menuRadio('indent-4', '4 Spaces', 'indent', '4', false)
+        ]
+      ),
+      menuBarItem(
+        'view',
+        'View',
+        [menuItem('term', 'Toggle Terminal', null, iconTerminal, 'Ctrl+`')]
+      )
+    ];
+
+    let staticEntries = this.#buildEntries(true);
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(pageIntro(
+        'Category 5 · App Chrome, Menus, Toasts & CommandPalette',
+        'MenuBar, MenuButton, anchored Menu, ContextMenu, Toast notifications, and fuzzy-searchable CommandPalette.'
+      ))
+      Box {
+        style: insetStripStyle,
+
+        Text('Event:') { style: captionTextStyle }
+        Text($(this.#appNote)) { style: monoReadoutStyle }
+      }
+      $(specimenCard(
+        'MenuBar, MenuButton & Anchored Popup Menu',
+        'Keyboard-navigable menus with submenus, checkboxes, radio groups, and shortcut keycaps.',
+        @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 10.0
+          },
+
+          MenuBar(
+            menubarItems,
+            (menuId, itemId) => {
+              this.#appNote = `MenuBar: ${menuId} -> ${itemId}`;
+            },
+            this.#overlayTheme
+          )
+          Box {
+            style: wrapRowStyle,
+
+            MenuButton(
+              'Actions',
+              staticEntries,
+              (id) => {
+                this.#appNote = `MenuButton selected: ${id}`;
+              },
+              null,
+              false,
+              iconSettings,
+              MenuButtonVariant.Default,
+              Placement.BottomStart,
+              false,
+              null,
+              false,
+              this.#overlayTheme
+            )
+            MenuButton(
+              'Deploy',
+              staticEntries,
+              (id) => {
+                this.#appNote = `Split MenuButton -> ${id}`;
+              },
+              () => {
+                this.#appNote = 'Split primary Deploy clicked!';
+              },
+              true,
+              iconPlay,
+              MenuButtonVariant.Primary,
+              Placement.BottomStart,
+              false,
+              null,
+              false,
+              this.#overlayTheme
+            )
+            $(this.#menuAnchorBtn)
+            Menu {
+              open: $(this.#menuOpen),
+              items: $(this.#demoEntries()),
+              anchorView: this.#menuAnchorBtn,
+              theme: this.#overlayTheme,
+              onOpenChange: (next) => {
+                this.#menuOpen = next;
+              },
+              onSelect: (id) => {
+                this.#appNote = `Popup Menu selected: ${id}`;
+              }
+            }
+          }
+        }
+      ))
+      $(specimenCard(
+        'ContextMenu, ToastHost & CommandPalette',
+        'Right-click or Ctrl+Click the target box, fire semantic Toasts, or launch CommandPalette.',
+        @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 10.0
+          },
+
+          ContextMenu {
+            focusable: true,
+            items: staticEntries,
+            theme: this.#overlayTheme,
+            onSelect: (id) => {
+              this.#appNote = `ContextMenu zone -> ${id}`;
+            },
+
+            Box {
+              style: Style {
+                width: full,
+                padding: { x: 14.0, y: 16.0 },
+                axis: Axis.Row,
+                align: Align.Center,
+                justify: Justify.SpaceBetween,
+
+                useProp(backgroundProp, surfaceSunken)
+                useProp(borderColorProp, borderSubtle)
+                useProp(borderWidthProp, borderWidth)
+                useProp(cornerRadiusProp, radiusLg)
+              },
+
+              Text(
+                'Right-click, Ctrl+Click, or press Shift+F10 inside this ContextMenu zone.'
+              ) { style: captionTextStyle }
+              Badge(
+                'ContextMenu Target',
+                SemanticTone.Neutral,
+                BadgeVariant.Soft,
+                BadgeSize.Sm
+              )
+            }
+          }
+          Box {
+            style: wrapRowStyle,
+
+            ButtonView(
+              'Toast Info',
+              () => this.#pushToast(
+                ToastTone.Info,
+                'Sync Complete',
+                '34 packages indexed.'
+              ),
+              ButtonVariant.Outline,
+              ControlSize.Sm
+            )
+            ButtonView(
+              'Toast Success',
+              () => this.#pushToast(
+                ToastTone.Success,
+                'Checks Passed',
+                'WCAG contrast verified.'
+              ),
+              ButtonVariant.Outline,
+              ControlSize.Sm
+            )
+            ButtonView(
+              'Toast Warning',
+              () => this.#pushToast(
+                ToastTone.Warning,
+                'Cache Stale',
+                'Rebuild platform.wasm recommended.'
+              ),
+              ButtonVariant.Outline,
+              ControlSize.Sm
+            )
+            ButtonView(
+              'Toast Danger',
+              () => this.#pushToast(
+                ToastTone.Danger,
+                'Deploy Blocked',
+                'Check failing unit tests.'
+              ),
+              ButtonVariant.Outline,
+              ControlSize.Sm
+            )
+            ButtonView(
+              'Open CommandPalette',
+              () => {
+                this.#paletteOpen = true;
+              },
+              ButtonVariant.Solid,
+              ControlSize.Sm,
+              iconSearch
+            )
+          }
+          CommandPalette {
+            registry: this.#registry,
+            open: $(this.#paletteOpen),
+            theme: this.#overlayTheme,
+            onOpenChange: (next) => {
+              this.#paletteOpen = next;
+            },
+            onExecute: (cmd) => {
+              this.#paletteOpen = false;
+              this.#appNote = `Executed command: ${cmd.label}`;
+            }
+          }
+          $(this.#toastHost)
+        }
+      ))
+    };
+  }
+}
+
+/** Interactive Data category view showcasing `DataTable`, `TreeView`, and `MillerColumns`. */
+export class DataCatalogView extends View {
+  @signal var #dataNote: String = 'Sort columns, expand TreeView nodes, or drill through MillerColumns.';
+
+  new() : super() {}
+
+  build(): TemplateInstance {
+    let columns = new GrowableArray<DataColumn<CatalogPackageRow>>();
+    columns.push(
+      new DataColumn<CatalogPackageRow>(
+        'pkg',
+        'Package',
+        (r) => r.pkg,
+        180.0,
+        100.0,
+        360.0,
+        1.0
+      )
+    );
+    columns.push(
+      new DataColumn<CatalogPackageRow>(
+        'version',
+        'Version',
+        (r) => r.version,
+        100.0
+      )
+    );
+    columns.push(
+      new DataColumn<CatalogPackageRow>(
+        'status',
+        'Status',
+        (r) => r.status,
+        110.0
+      )
+    );
+    columns.push(
+      new DataColumn<CatalogPackageRow>(
+        'size',
+        'Bundle KB',
+        (r) => `${r.sizeKb} KB`,
+        100.0,
+        70.0,
+        200.0,
+        0.0,
+        ColumnAlign.End,
+        true,
+        true,
+        null,
+        (a, b) => a.sizeKb - b.sizeKb
+      )
+    );
+
+    let rows = new GrowableArray<CatalogPackageRow>();
+    rows.push(new CatalogPackageRow('zenafx-ui', '0.4.0', 'Ready', 148));
+    rows.push(new CatalogPackageRow('zenafx-render', '0.4.0', 'Ready', 212));
+    rows.push(new CatalogPackageRow('zenafx-platform', '0.4.0', 'Ready', 162));
+    rows.push(new CatalogPackageRow('zenafx-showcase', '0.4.0', 'Active', 96));
+    rows.push(new CatalogPackageRow('zena:signals', '0.1.2', 'Core', 18));
+    rows.push(new CatalogPackageRow('zena:collections', '0.1.2', 'Core', 26));
+
+    let roots = buildSampleWorkspaceRoots();
+    let millerRoots = buildSampleWorkspaceRoots();
+
+    let treeView = new TreeView<ExplorerNode>(
+      roots,
+      (n) => n.name,
+      (row) => if (row.item.kind
+        == 'folder') if (row.expanded) iconFolderOpen else iconFolder else iconFileZena,
+      SelectionMode.Single,
+      28.0,
+      4,
+      true,
+      'Workspace Tree',
+      'Empty tree',
+      (ids) => {
+        if (ids.length > 0) {
+          this.#dataNote = `Tree selected: ${ids[0]}`;
+        }
+      }
+    );
+    treeView.expand('root-src');
+    treeView.expand('dir-tokens');
+
+    let millerView = new MillerColumns<ExplorerNode>(
+      millerRoots,
+      (n) => n.name,
+      (node) => if (node.item.kind == 'folder') iconFolder else iconFileZena,
+      (n) => n.sizeLabel,
+      (node) => @ui Box {
+        style: Style { padding: { all: 12.0 }, axis: Axis.Column, gap: 6.0 },
+
+        Text(node.item.name) { style: captionTextStyle }
+        Text(
+          `${node.item.kind} · ${node.item.sizeLabel}`
+        ) { style: monoReadoutStyle }
+      },
+      165.0,
+      190.0,
+      'Miller workspace browser',
+      (path, _preview) => {
+        if (path.length > 0) {
+          this.#dataNote = `Miller path depth=${path.length}`;
+        }
+      }
+    );
+    millerView.select(0, 0);
+    millerView.select(1, 0);
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(pageIntro(
+        'Category 6 · Data Containers (`DataTable`, `TreeView`, `MillerColumns`)',
+        'Virtualized multi-column tables, expandable workspace trees, and column-drilling asset browsers.'
+      ))
+      Box {
+        style: insetStripStyle,
+
+        Text('Selection:') { style: captionTextStyle }
+        Text($(this.#dataNote)) { style: monoReadoutStyle }
+      }
+      $(specimenCard(
+        'Sortable Multi-Select DataTable',
+        'Click column headers to sort ascending/descending; rows support Shift/Cmd multi-select.',
+        @ui Box {
+          style: Style { width: full, height: px(220.0) },
+
+          DataTable<CatalogPackageRow>(
+            columns,
+            rows,
+            (r, _i) => r.pkg,
+            SelectionMode.Multiple,
+            32.0,
+            4,
+            'Package table',
+            'No packages',
+            null,
+            (keys) => {
+              this.#dataNote = `Table selected ${keys.length} row(s)`;
+            },
+            (row, _i) => {
+              this.#dataNote = `Activated package: ${row.pkg}`;
+            },
+            (sorts) => {
+              if (sorts.length > 0) {
+                this.#dataNote = `Sorted by ${sorts[0].columnId}`;
+              }
+            }
+          )
+        }
+      ))
+      $(specimenCard(
+        'Hierarchical TreeView & MillerColumns',
+        'Shared tree node hierarchy rendered both as an indented guide tree and Mac-style Miller columns.',
+        @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Row,
+            align: Align.Stretch,
+            gap: 12.0
+          },
+
+          Box {
+            style: Style { width: px(260.0), height: px(210.0) },
+
+            $(treeView)
+          }
+          Box {
+            style: Style { grow: 1.0, height: px(210.0) },
+
+            $(millerView)
+          }
+        }
+      ))
+    };
+  }
+}

@@ -1,0 +1,1029 @@
+/**
+ * Semantic markers and callout views (`Badge`, `Tag`, `Callout`, and `Alert`)
+ * wired to Tier 2 `IntentTokens`, density tokens, `Icon`, and accessibility
+ * live-region semantics.
+ */
+
+import {Option, Some, none, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  Cursor,
+  Justify,
+  KeyAnswer,
+  LiveRegion,
+  Role,
+  Slot,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  WhiteSpace,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  disabled,
+  focused,
+  full,
+  gte,
+  hovered,
+  lte,
+  pressed,
+  px,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {controlHeightMd} from '../../tokens/density.zena';
+import {transparent} from '../../tokens/palette.zena';
+import {
+  IntentTokens,
+  accentTokens,
+  borderWidth,
+  dangerTokens,
+  focusRingStyle,
+  fontSizeMd,
+  fontSizeSm,
+  fontSizeXs,
+  itemBgActive,
+  itemBgHover,
+  neutralTokens,
+  radiusFull,
+  radiusLg,
+  radiusMd,
+  radiusSm,
+  successTokens,
+  textDisabled,
+  textPrimary,
+  warningTokens,
+} from '../../tokens/theme.zena';
+import {Icon, IconSize, IconSource} from '../media/icon.zena';
+import {
+  iconClose,
+  iconError,
+  iconInfo,
+  iconSuccess,
+  iconWarning,
+} from '../../icons/paths.zena';
+
+/** Semantic color intent shared by `Badge` and `Tag`. */
+export enum SemanticTone {
+  Neutral,
+  Accent,
+  Success,
+  Warning,
+  Danger
+}
+
+/** Visual fill treatment for `Badge` and `Tag`. */
+export enum BadgeVariant {
+  Solid,
+  Soft,
+  Outline
+}
+
+/** Compact pill size preset for `Badge` and `Tag`. */
+export enum BadgeSize {
+  Sm,
+  Md
+}
+
+function intentTokensForTone(tone: SemanticTone) {
+  return match (tone) {
+    case SemanticTone.Neutral: neutralTokens
+    case SemanticTone.Accent: accentTokens
+    case SemanticTone.Success: successTokens
+    case SemanticTone.Warning: warningTokens
+    case SemanticTone.Danger: dangerTokens
+  };
+}
+
+function buildPillToneStyle(tone: SemanticTone, variant: BadgeVariant) {
+  let tokens = intentTokensForTone(tone);
+  return match (variant) {
+    case BadgeVariant.Solid: Style {
+      useProp(backgroundProp, tokens.fillSolid)
+      useProp(borderColorProp, tokens.fillSolid)
+      useProp(borderWidthProp, borderWidth)
+      useProp(textColorProp, tokens.textOnSolid)
+    }
+    case BadgeVariant.Soft: Style {
+      useProp(backgroundProp, tokens.fillSoft)
+      useProp(borderColorProp, tokens.strokeSubtle)
+      useProp(borderWidthProp, borderWidth)
+      useProp(textColorProp, tokens.text)
+    }
+    case BadgeVariant.Outline: Style {
+      background: transparent,
+
+      useProp(borderColorProp, tokens.strokeStrong)
+      useProp(borderWidthProp, borderWidth)
+      useProp(textColorProp, tokens.text)
+    }
+  };
+}
+
+let pillLayoutSmStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.Center,
+  shrink: 0.0,
+  gap: 4.0,
+  padding: { x: 7.0, y: 2.0 },
+  unselectable: true,
+
+  useProp(cornerRadiusProp, radiusFull)
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 6.0, y: 1.5 }, gap: 3.0 }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 9.0, y: 3.0 }, gap: 5.0 }
+};
+
+let pillLayoutMdStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.Center,
+  shrink: 0.0,
+  gap: 5.0,
+  padding: { x: 9.0, y: 3.5 },
+  unselectable: true,
+
+  useProp(cornerRadiusProp, radiusFull)
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 7.5, y: 2.5 }, gap: 4.0 }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 11.0, y: 4.5 }, gap: 6.0 }
+};
+
+let tagLayoutSmStyle = Style {
+  ...pillLayoutSmStyle,
+
+  useProp(cornerRadiusProp, radiusMd)
+};
+
+let tagLayoutMdStyle = Style {
+  ...pillLayoutMdStyle,
+
+  useProp(cornerRadiusProp, radiusMd)
+};
+
+let pillLabelSmStyle = Style {
+  fontWeight: 500,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+  unselectable: true,
+
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let pillLabelMdStyle = Style {
+  fontWeight: 500,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+  unselectable: true,
+
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let tagInteractiveStyle = Style {
+  cursor: Cursor.Pointer,
+
+  When(focused) { ...focusRingStyle }
+  When(disabled) {
+    cursor: Cursor.Default,
+    opacity: 0.6,
+
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let tagDisabledStyle = Style {
+  opacity: 0.6,
+
+  useProp(textColorProp, textDisabled)
+};
+
+let tagRemoveButtonStyle = Style {
+  width: px(16.0),
+  height: px(16.0),
+  justify: Justify.Center,
+  align: Align.Center,
+  shrink: 0.0,
+  cursor: Cursor.Pointer,
+  margin: { left: 1.0 },
+
+  useProp(cornerRadiusProp, radiusFull)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+  }
+  When(pressed) {
+    useProp(backgroundProp, itemBgActive)
+  }
+  When(focused) { ...focusRingStyle }
+  When(disabled) { cursor: Cursor.Default }
+};
+
+function mergeStyle(base: Style, extra: Style | null) {
+  if (extra != null) {
+    return Style { ...base, ...extra };
+  }
+  return base;
+}
+
+/**
+ * Compact status pill or counter marker (`Role.Status`) supporting semantic
+ * tones (`Neutral`, `Accent`, `Success`, `Warning`, `Danger`) and `Solid` /
+ * `Soft` / `Outline` visual treatments.
+ */
+export class Badge extends View {
+  @signal var #label: String;
+  @signal var #tone: SemanticTone;
+  @signal var #variant: BadgeVariant;
+  @signal var #size: BadgeSize;
+  @signal var #icon: IconSource | null;
+  @signal var #role: Role;
+  @signal var #style: Style | null;
+
+  new(label: String = '', tone: SemanticTone = SemanticTone.Neutral, variant: BadgeVariant = BadgeVariant.Soft, size: BadgeSize = BadgeSize.Sm, icon: IconSource | null = null, role: Role = Role.Status, style: Style | null = null) : #label = label, #tone = tone, #variant = variant, #size = size, #icon = icon, #role = role, #style = style, super() {}
+
+  /** Badge text label. */
+  label: String {
+    get {
+      return this.#label;
+    }
+    set(v) {
+      this.#label = v;
+    }
+  }
+
+  /** Semantic color tone. */
+  tone: SemanticTone {
+    get {
+      return this.#tone;
+    }
+    set(v) {
+      this.#tone = v;
+    }
+  }
+
+  /** Visual treatment (`Solid`, `Soft`, or `Outline`). */
+  variant: BadgeVariant {
+    get {
+      return this.#variant;
+    }
+    set(v) {
+      this.#variant = v;
+    }
+  }
+
+  /** Pill size preset (`Sm` or `Md`). */
+  size: BadgeSize {
+    get {
+      return this.#size;
+    }
+    set(v) {
+      this.#size = v;
+    }
+  }
+
+  /** Optional leading icon rendered with `CurrentColor` inheritance. */
+  icon: IconSource | null {
+    get {
+      return this.#icon;
+    }
+    set(v) {
+      this.#icon = v;
+    }
+  }
+
+  /** Accessible role (defaults to `Role.Status`). */
+  role: Role {
+    get {
+      return this.#role;
+    }
+    set(v) {
+      this.#role = v;
+    }
+  }
+
+  /** Optional extra `Style` merged onto the badge pill. */
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  #effectiveStyle(): Style {
+    let layout = if (this.#size == BadgeSize.Md) {
+      pillLayoutMdStyle;
+    } else {
+      pillLayoutSmStyle;
+    };
+    let toneStyle = buildPillToneStyle(this.#tone, this.#variant);
+    let combined = Style { ...layout, ...toneStyle };
+    return mergeStyle(combined, this.#style);
+  }
+
+  #renderIcon(): TemplateInstance | null {
+    let ic = this.#icon;
+    if (ic != null) {
+      return @ui Icon(ic, IconSize.Xs) {};
+    }
+    return null;
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#effectiveStyle()),
+      role: $(this.#role),
+      ariaLabel: $(this.#label),
+
+      $(this.#renderIcon())
+      Text($(this.#label)) {
+        style: $(if (this.#size == BadgeSize.Md) {
+          pillLabelMdStyle;
+        } else {
+          pillLabelSmStyle;
+        })
+      }
+    };
+  }
+}
+
+/**
+ * Interactive and optionally removable tag pill supporting tones, variants,
+ * leading icon, click activation, and an accessible remove button (`Role.Button`).
+ */
+export class Tag extends View {
+  @signal var #label: String;
+  @signal var #tone: SemanticTone;
+  @signal var #variant: BadgeVariant;
+  @signal var #size: BadgeSize;
+  @signal var #icon: IconSource | null;
+  @signal var #removable: boolean;
+  @signal var #disabled: boolean;
+  @signal var #style: Style | null;
+  var #onRemove: (() => void) | null;
+  var #onPress: (() => void) | null;
+
+  new(label: String = '', tone: SemanticTone = SemanticTone.Neutral, variant: BadgeVariant = BadgeVariant.Soft, size: BadgeSize = BadgeSize.Sm, icon: IconSource | null = null, removable: boolean = false, onRemove: (() => void) | null = null, onPress: (() => void) | null = null, disabled: boolean = false, style: Style | null = null) : #label = label, #tone = tone, #variant = variant, #size = size, #icon = icon, #removable = removable, #onRemove = onRemove, #onPress = onPress, #disabled = disabled, #style = style, super() {}
+
+  /** Tag text label. */
+  label: String {
+    get {
+      return this.#label;
+    }
+    set(v) {
+      this.#label = v;
+    }
+  }
+
+  /** Semantic color tone. */
+  tone: SemanticTone {
+    get {
+      return this.#tone;
+    }
+    set(v) {
+      this.#tone = v;
+    }
+  }
+
+  /** Visual treatment (`Solid`, `Soft`, or `Outline`). */
+  variant: BadgeVariant {
+    get {
+      return this.#variant;
+    }
+    set(v) {
+      this.#variant = v;
+    }
+  }
+
+  /** Pill size preset (`Sm` or `Md`). */
+  size: BadgeSize {
+    get {
+      return this.#size;
+    }
+    set(v) {
+      this.#size = v;
+    }
+  }
+
+  /** Optional leading icon. */
+  icon: IconSource | null {
+    get {
+      return this.#icon;
+    }
+    set(v) {
+      this.#icon = v;
+    }
+  }
+
+  /** Whether to display a trailing remove button (also enabled automatically when `onRemove` is set). */
+  removable: boolean {
+    get {
+      return this.#removable;
+    }
+    set(v) {
+      this.#removable = v;
+    }
+  }
+
+  /** Whether interactions on the tag and its remove button are disabled. */
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+    }
+  }
+
+  /** Optional callback invoked when the remove button is activated. */
+  onRemove: (() => void) | null {
+    get {
+      return this.#onRemove;
+    }
+    set(v) {
+      this.#onRemove = v;
+    }
+  }
+
+  /** Optional callback invoked when the tag body itself is clicked or pressed. */
+  onPress: (() => void) | null {
+    get {
+      return this.#onPress;
+    }
+    set(v) {
+      this.#onPress = v;
+    }
+  }
+
+  /** Optional extra `Style` merged onto the tag pill. */
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  #hasRemove(): boolean {
+    return this.#removable || this.#onRemove != null;
+  }
+
+  #triggerRemove(): void {
+    if (this.#disabled) {
+      return;
+    }
+    let cb = this.#onRemove;
+    if (cb != null) {
+      cb();
+    }
+  }
+
+  #triggerPress(): void {
+    if (this.#disabled) {
+      return;
+    }
+    let cb = this.#onPress;
+    if (cb != null) {
+      cb();
+    }
+  }
+
+  #effectiveStyle(): Style {
+    let layout = if (this.#size == BadgeSize.Md) {
+      tagLayoutMdStyle;
+    } else {
+      tagLayoutSmStyle;
+    };
+    let toneStyle = buildPillToneStyle(this.#tone, this.#variant);
+    let interactive = if (this.#onPress != null) {
+      tagInteractiveStyle;
+    } else {
+      tagDisabledStyle;
+    };
+    let base = if (this.#onPress != null || this.#disabled) {
+      Style { ...layout, ...toneStyle, ...interactive };
+    } else {
+      Style { ...layout, ...toneStyle };
+    };
+    return mergeStyle(base, this.#style);
+  }
+
+  #renderIcon(): TemplateInstance | null {
+    let ic = this.#icon;
+    if (ic != null) {
+      return @ui Icon(ic, IconSize.Xs) {};
+    }
+    return null;
+  }
+
+  build(): TemplateInstance {
+    let clickable = this.#onPress != null;
+    return @ui Box {
+      style: $(this.#effectiveStyle()),
+      focusable: clickable,
+      role: if (clickable) Role.Button else Role.Generic,
+      ariaLabel: $(this.#label),
+      tags: $(if (this.#disabled) {
+        [disabled];
+      } else {
+        [];
+      }),
+      onPointerDown: (event) => {
+        if (!clickable || this.#disabled || event.button != 0 as u8) {
+          return Answer.Pass;
+        }
+        this.#triggerPress();
+        return Answer.StopPropagation;
+      },
+      onKey: (event) => {
+        if (clickable
+          && !this.#disabled
+          && event.down
+          && (event.key == 'Enter' || event.key == ' ')) {
+          this.#triggerPress();
+          return KeyAnswer.Used;
+        }
+        return KeyAnswer.Pass;
+      },
+
+      $(this.#renderIcon())
+      Text($(this.#label)) {
+        style: $(if (this.#size == BadgeSize.Md) {
+          pillLabelMdStyle;
+        } else {
+          pillLabelSmStyle;
+        })
+      }
+      $(if (this.#hasRemove()) {
+        @ui Box {
+          style: tagRemoveButtonStyle,
+          focusable: true,
+          role: Role.Button,
+          ariaLabel: $(`Remove ${this.#label}`),
+          tags: $(if (this.#disabled) {
+            [disabled];
+          } else {
+            [];
+          }),
+          onPointerDown: (event) => {
+            if (this.#disabled || event.button != 0 as u8) {
+              return Answer.Pass;
+            }
+            this.#triggerRemove();
+            return Answer.StopPropagation;
+          },
+          onKey: (event) => {
+            if (!this.#disabled
+              && event.down
+              && (event.key == 'Enter' || event.key == ' ')) {
+              this.#triggerRemove();
+              return KeyAnswer.Used;
+            }
+            return KeyAnswer.Pass;
+          },
+
+          Icon(iconClose, IconSize.Xs) {}
+        };
+      } else {
+        null;
+      })
+    };
+  }
+}
+
+/** Semantic severity tone for `Callout` and `Alert`. */
+export enum CalloutTone {
+  Info,
+  Success,
+  Warning,
+  Danger,
+  Neutral
+}
+
+function tokensForCalloutTone(tone: CalloutTone) {
+  return match (tone) {
+    case CalloutTone.Info: accentTokens
+    case CalloutTone.Success: successTokens
+    case CalloutTone.Warning: warningTokens
+    case CalloutTone.Danger: dangerTokens
+    case CalloutTone.Neutral: neutralTokens
+  };
+}
+
+function defaultIconForCalloutTone(tone: CalloutTone): IconSource {
+  return match (tone) {
+    case CalloutTone.Info: iconInfo
+    case CalloutTone.Success: iconSuccess
+    case CalloutTone.Warning: iconWarning
+    case CalloutTone.Danger: iconError
+    case CalloutTone.Neutral: iconInfo
+  };
+}
+
+let calloutLayoutStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Start,
+  gap: 10.0,
+  padding: { x: 14.0, y: 12.0 },
+  borderWidths: { top: 1.0, right: 1.0, bottom: 1.0, left: 3.0 },
+  shrink: 0.0,
+
+  useProp(cornerRadiusProp, radiusLg)
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 10.0, y: 9.0 }, gap: 8.0 }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 16.0, y: 14.0 }, gap: 12.0 }
+};
+
+function calloutContainerStyle(tone: CalloutTone) {
+  let tokens = tokensForCalloutTone(tone);
+  return Style {
+    ...calloutLayoutStyle,
+
+    useProp(backgroundProp, tokens.fillSoft)
+    useProp(borderColorProp, tokens.strokeStrong)
+  };
+}
+
+function calloutAccentStyle(tone: CalloutTone) {
+  let tokens = tokensForCalloutTone(tone);
+  return Style {
+    shrink: 0.0,
+    padding: { top: 1.0 },
+
+    useProp(textColorProp, tokens.text)
+  };
+}
+
+function calloutTitleStyle(tone: CalloutTone) {
+  let tokens = tokensForCalloutTone(tone);
+  return Style {
+    width: full,
+    fontWeight: 600,
+    lineHeight: 1.35,
+    shrink: 0.0,
+
+    useProp(textSizeProp, fontSizeMd)
+    useProp(textColorProp, tokens.text)
+  };
+}
+
+let calloutBodyColumnStyle = Style {
+  grow: 1.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 4.0
+};
+
+let calloutBodyTextStyle = Style {
+  width: full,
+  fontWeight: 400,
+  lineHeight: 1.45,
+  shrink: 0.0,
+
+  useProp(textSizeProp, fontSizeSm)
+  useProp(textColorProp, textPrimary)
+};
+
+let calloutDismissStyle = Style {
+  width: px(22.0),
+  height: px(22.0),
+  justify: Justify.Center,
+  align: Align.Center,
+  shrink: 0.0,
+  cursor: Cursor.Pointer,
+
+  useProp(cornerRadiusProp, radiusSm)
+  useProp(textColorProp, textPrimary)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+  }
+  When(pressed) {
+    useProp(backgroundProp, itemBgActive)
+  }
+  When(focused) { ...focusRingStyle }
+};
+
+function resolveCalloutRole(explicit: Option<Role>, live: LiveRegion) {
+  if (let Some {value} = explicit) {
+    return value;
+  }
+  return match (live) {
+    case LiveRegion.Assertive: Role.Alert
+    case LiveRegion.Polite: Role.Status
+    case LiveRegion.Off: Role.Region
+  };
+}
+
+/**
+ * Semantic callout container with tone icon, optional title, body text or
+ * slotted content, optional dismiss button, and live-region announcement.
+ */
+export class Callout extends View {
+  @signal var #tone: CalloutTone;
+  @signal var #title: String | null;
+  @signal var #body: String;
+  @signal var #icon: IconSource | null;
+  @signal var #live: LiveRegion;
+  @signal var #role: Option<Role>;
+  @signal var #style: Style | null;
+  var #onDismiss: (() => void) | null;
+
+  new(title: String | null = null, body: String = '', tone: CalloutTone = CalloutTone.Info, icon: IconSource | null = null, live: LiveRegion = LiveRegion.Off, role: Option<Role> = none, onDismiss: (() => void) | null = null, style: Style | null = null) : #title = title, #body = body, #tone = tone, #icon = icon, #live = live, #role = role, #onDismiss = onDismiss, #style = style, super() {}
+
+  /** Semantic severity tone (`Info`, `Success`, `Warning`, `Danger`, `Neutral`). */
+  tone: CalloutTone {
+    get {
+      return this.#tone;
+    }
+    set(v) {
+      this.#tone = v;
+    }
+  }
+
+  /** Optional callout heading line. */
+  title: String | null {
+    get {
+      return this.#title;
+    }
+    set(v) {
+      this.#title = v;
+    }
+  }
+
+  /** Optional plain-text body message. */
+  body: String {
+    get {
+      return this.#body;
+    }
+    set(v) {
+      this.#body = v;
+    }
+  }
+
+  /** Optional custom icon overriding the tone's default icon. */
+  icon: IconSource | null {
+    get {
+      return this.#icon;
+    }
+    set(v) {
+      this.#icon = v;
+    }
+  }
+
+  /** Accessibility live-region politeness (`Off`, `Polite`, or `Assertive`). */
+  live: LiveRegion {
+    get {
+      return this.#live;
+    }
+    set(v) {
+      this.#live = v;
+    }
+  }
+
+  /** Explicit accessibility role override; `none` infers from `live`. */
+  role: Option<Role> {
+    get {
+      return this.#role;
+    }
+    set(v) {
+      this.#role = v;
+    }
+  }
+
+  /** Optional dismiss callback; when non-null, renders a close button. */
+  onDismiss: (() => void) | null {
+    get {
+      return this.#onDismiss;
+    }
+    set(v) {
+      this.#onDismiss = v;
+    }
+  }
+
+  /** Optional extra `Style` merged onto the outer callout container. */
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  #effectiveContainerStyle(): Style {
+    return mergeStyle(calloutContainerStyle(this.#tone), this.#style);
+  }
+
+  #triggerDismiss(): void {
+    let cb = this.#onDismiss;
+    if (cb != null) {
+      cb();
+    }
+  }
+
+  #renderTitle(): TemplateInstance | null {
+    let t = this.#title;
+    if (t != null && !t.isEmpty) {
+      return @ui Text(t) { style: $(calloutTitleStyle(this.#tone)) };
+    }
+    return null;
+  }
+
+  build(): TemplateInstance {
+    let proj = this._projectedChildren();
+    let hasProjected = proj != null && proj.length > 0;
+    let hasDismiss = this.#onDismiss != null;
+    return @ui Box {
+      style: $(this.#effectiveContainerStyle()),
+      role: $(resolveCalloutRole(this.#role, this.#live)),
+      ariaLive: $(this.#live),
+      ariaLabel: $(this.#title ?? this.#body),
+
+      Box {
+        style: $(calloutAccentStyle(this.#tone)),
+
+        Icon {
+          icon: $(this.#icon ?? defaultIconForCalloutTone(this.#tone)),
+          size: IconSize.Md
+        }
+      }
+      Box {
+        style: calloutBodyColumnStyle,
+
+        $(this.#renderTitle())
+        $(if (!this.#body.isEmpty) {
+          @ui Text($(this.#body)) { style: calloutBodyTextStyle };
+        } else {
+          null;
+        })
+        $(if (hasProjected) {
+          @ui Slot {};
+        } else {
+          null;
+        })
+      }
+      $(if (hasDismiss) {
+        @ui Box {
+          style: calloutDismissStyle,
+          focusable: true,
+          role: Role.Button,
+          ariaLabel: 'Dismiss alert',
+          onPointerDown: (event) => {
+            if (event.button == 0 as u8) {
+              this.#triggerDismiss();
+              return Answer.StopPropagation;
+            }
+            return Answer.Pass;
+          },
+          onKey: (event) => {
+            if (event.down && (event.key == 'Enter' || event.key == ' ')) {
+              this.#triggerDismiss();
+              return KeyAnswer.Used;
+            }
+            return KeyAnswer.Pass;
+          },
+
+          Icon(iconClose, IconSize.Sm) {}
+        };
+      } else {
+        null;
+      })
+    };
+  }
+}
+
+function defaultAlertLive(tone: CalloutTone) {
+  if (tone == CalloutTone.Danger || tone == CalloutTone.Warning) {
+    return LiveRegion.Assertive;
+  }
+  return LiveRegion.Polite;
+}
+
+/**
+ * Live-region alert banner (`Role.Alert`) built on `Callout`, defaulting `live`
+ * to `Assertive` for `Danger`/`Warning` and `Polite` for `Info`/`Success`/`Neutral`.
+ */
+export class Alert extends View {
+  @signal var #tone: CalloutTone;
+  @signal var #title: String | null;
+  @signal var #body: String;
+  @signal var #icon: IconSource | null;
+  @signal var #live: Option<LiveRegion>;
+  @signal var #style: Style | null;
+  var #onDismiss: (() => void) | null;
+
+  new(title: String | null = null, body: String = '', tone: CalloutTone = CalloutTone.Info, icon: IconSource | null = null, live: Option<LiveRegion> = none, onDismiss: (() => void) | null = null, style: Style | null = null) : #title = title, #body = body, #tone = tone, #icon = icon, #live = live, #onDismiss = onDismiss, #style = style, super() {}
+
+  /** Semantic severity tone. */
+  tone: CalloutTone {
+    get {
+      return this.#tone;
+    }
+    set(v) {
+      this.#tone = v;
+    }
+  }
+
+  /** Optional alert heading line. */
+  title: String | null {
+    get {
+      return this.#title;
+    }
+    set(v) {
+      this.#title = v;
+    }
+  }
+
+  /** Alert body message. */
+  body: String {
+    get {
+      return this.#body;
+    }
+    set(v) {
+      this.#body = v;
+    }
+  }
+
+  /** Optional custom icon overriding the tone's default icon. */
+  icon: IconSource | null {
+    get {
+      return this.#icon;
+    }
+    set(v) {
+      this.#icon = v;
+    }
+  }
+
+  /** Optional live-region politeness override; `none` infers from `tone`. */
+  live: Option<LiveRegion> {
+    get {
+      return this.#live;
+    }
+    set(v) {
+      this.#live = v;
+    }
+  }
+
+  /** Optional dismiss callback. */
+  onDismiss: (() => void) | null {
+    get {
+      return this.#onDismiss;
+    }
+    set(v) {
+      this.#onDismiss = v;
+    }
+  }
+
+  /** Optional extra `Style`. */
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  build(): TemplateInstance {
+    let proj = this._projectedChildren();
+    let hasProjected = proj != null && proj.length > 0;
+    let resolvedLive = if (let Some {value} = this.#live) {
+      value;
+    } else {
+      defaultAlertLive(this.#tone);
+    };
+    if (hasProjected) {
+      return @ui Callout {
+        title: $(this.#title),
+        body: $(this.#body),
+        tone: $(this.#tone),
+        icon: $(this.#icon),
+        live: $(resolvedLive),
+        role: $(some(Role.Alert)),
+        onDismiss: this.#onDismiss,
+        style: $(this.#style),
+
+        Slot {}
+      };
+    }
+    return @ui Callout {
+      title: $(this.#title),
+      body: $(this.#body),
+      tone: $(this.#tone),
+      icon: $(this.#icon),
+      live: $(resolvedLive),
+      role: $(some(Role.Alert)),
+      onDismiss: this.#onDismiss,
+      style: $(this.#style)
+    };
+  }
+}

@@ -1,0 +1,1323 @@
+/**
+ * Top-layer modal overlay containers (`Dialog`, `Modal`, and `AlertDialog`)
+ * built on `OverlayTier.Dialog` with modal scrim backdrop, host-enforced
+ * `Tab` focus trapping, initial focus + restore on close, size presets,
+ * header/body/footer slots, and Escape/outside-click dismissal.
+ */
+
+import {Node, createNode} from 'zenafx:host/scene';
+import {Disposable, Option, Some, none, some} from 'zena:core';
+import {Effect, signal, unowned} from 'zena:signals';
+import {Stream} from 'zena:stream';
+import {Mountable} from '../../framework.zena';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  Color,
+  Cursor,
+  Justify,
+  KeyAnswer,
+  Overflow,
+  OverlayDismissReason,
+  OverlayHandle,
+  OverlaySpec,
+  OverlayTier,
+  Role,
+  Slot,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  full,
+  gte,
+  hovered,
+  lte,
+  openOverlay,
+  pct,
+  prefersHighContrast,
+  pressed,
+  px,
+  rgba,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {
+  Density,
+  controlHeightMd,
+  densityStyle,
+} from '../../tokens/density.zena';
+import {
+  accentFillSolid,
+  accentFillSolidActive,
+  accentFillSolidHover,
+  accentTextOnSolid,
+  borderDefault,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  dangerFillSolid,
+  dangerFillSolidActive,
+  dangerFillSolidHover,
+  dangerTextOnSolid,
+  focusRingStyle,
+  fontSizeLg,
+  fontSizeMd,
+  fontSizeSm,
+  itemBgActive,
+  itemBgHover,
+  neutralFillGhost,
+  radiusLg,
+  radiusMd,
+  radiusSm,
+  shadowLg,
+  surfaceOverlay,
+  systemTheme,
+  textMuted,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {
+  iconClose,
+  iconStatusError,
+  iconStatusInfo,
+  iconStatusWarning,
+} from '../../icons/paths.zena';
+import {Icon, IconSize, IconSource} from '../media/icon.zena';
+import {
+  HairlineRule,
+  LayoutContent,
+  mergeLayoutStyle,
+  resolveLayoutContent,
+} from './common.zena';
+
+/** Width/layout preset for `Dialog`. */
+export enum DialogSize {
+  Sm,
+  Md,
+  Lg,
+  Xl,
+  Full
+}
+
+/** Semantic intent for `AlertDialog` icon and primary confirm button. */
+export enum DialogIntent {
+  Neutral,
+  Info,
+  Warning,
+  Danger
+}
+
+let defaultDialogScrim = rgba(0.0, 0.0, 0.0, 0.45 as f32);
+
+let backdropWrapperStyle = Style {
+  width: full,
+  height: full,
+  justify: Justify.Center,
+  align: Align.Center,
+  padding: { all: 16.0 }
+};
+
+function sizeCardStyle(size: DialogSize) {
+  return match (size) {
+    case DialogSize.Sm: Style { width: px(360.0), maxWidth: pct(92.0) }
+    case DialogSize.Md: Style { width: px(480.0), maxWidth: pct(92.0) }
+    case DialogSize.Lg: Style { width: px(640.0), maxWidth: pct(92.0) }
+    case DialogSize.Xl: Style { width: px(800.0), maxWidth: pct(92.0) }
+    case DialogSize.Full: Style { width: pct(90.0), height: pct(90.0) }
+  };
+}
+
+let cardBaseStyle = Style {
+  ...shadowLg,
+  ...focusRingStyle,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  maxHeight: pct(90.0),
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceOverlay)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusLg)
+  useProp(textColorProp, textPrimary)
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let headerRowStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Start,
+  justify: Justify.SpaceBetween,
+  gap: 10.0,
+  padding: { x: 18.0, y: 14.0 },
+  shrink: 0.0,
+
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 14.0, y: 10.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 22.0, y: 18.0 } }
+};
+
+let headerTextColStyle = Style {
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 4.0,
+  grow: 1.0,
+  shrink: 1.0
+};
+
+let titleStyle = Style {
+  fontWeight: 600,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeLg)
+};
+
+let descriptionStyle = Style {
+  fontWeight: 400,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let closeIconBtnStyle = Style {
+  ...focusRingStyle,
+  width: px(28.0),
+  height: px(28.0),
+  justify: Justify.Center,
+  align: Align.Center,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  shrink: 0.0,
+
+  useProp(cornerRadiusProp, radiusSm)
+  useProp(textColorProp, textMuted)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+    useProp(textColorProp, textPrimary)
+  }
+  When(pressed) {
+    useProp(backgroundProp, itemBgActive)
+  }
+};
+
+let bodySlotStyle = Style {
+  width: full,
+  grow: 1.0,
+  shrink: 1.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { x: 18.0, y: 14.0 },
+  overflowX: Overflow.Hidden,
+  overflowY: Overflow.Scroll,
+
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 14.0, y: 10.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 22.0, y: 18.0 } }
+};
+
+let footerSlotStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.End,
+  gap: 8.0,
+  padding: { x: 18.0, y: 12.0 },
+  shrink: 0.0,
+
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 14.0, y: 8.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 22.0, y: 16.0 } }
+};
+
+final class DialogPanel extends View {
+  @signal var theme: Style;
+  @signal var density: Option<Density>;
+  @signal var title: String | null;
+  @signal var description: String | null;
+  @signal var header: LayoutContent | null;
+  @signal var footer: LayoutContent | null;
+  @signal var size: DialogSize;
+  @signal var showCloseButton: boolean;
+  @signal var panelRole: Role;
+  @signal var ariaLabel: String | null;
+  @signal var panelStyle: Style | null;
+  #content: Mountable | null;
+  #onRequestClose: () => void;
+  #onBackdropPress: () => void;
+
+  new(theme: Style, density: Option<Density>, title: String | null, description: String | null, header: LayoutContent | null, footer: LayoutContent | null, size: DialogSize, showCloseButton: boolean, panelRole: Role, ariaLabel: String | null, panelStyle: Style | null, content: Mountable | null, onRequestClose: () => void, onBackdropPress: () => void) : theme = theme, density = density, title = title, description = description, header = header, footer = footer, size = size, showCloseButton = showCloseButton, panelRole = panelRole, ariaLabel = ariaLabel, panelStyle = panelStyle, #content = content, #onRequestClose = onRequestClose, #onBackdropPress = onBackdropPress, super() {}
+
+  #effectiveCardStyle(): Style {
+    var composed = this.theme;
+    if (let Some {value} = this.density) {
+      let dens = densityStyle(value);
+      composed = Style { ...composed, ...dens };
+    }
+    composed = Style {
+      ...composed,
+      ...cardBaseStyle,
+      ...sizeCardStyle(this.size)
+    };
+    return mergeLayoutStyle(composed, this.panelStyle);
+  }
+
+  #hasHeader(): boolean {
+    return this.header != null
+      || this.title != null
+      || this.description != null
+      || this.showCloseButton;
+  }
+
+  #renderHeaderLeft(): TemplateInstance {
+    let customHeader = this.header;
+    if (customHeader != null) {
+      return @ui Box {
+        style: headerTextColStyle,
+
+        $(resolveLayoutContent(customHeader))
+      };
+    }
+    let t = this.title;
+    let d = this.description;
+    return @ui Box {
+      style: headerTextColStyle,
+
+      $(if (t != null) {
+        @ui Text(t) { style: titleStyle, role: Role.Heading };
+      } else {
+        null;
+      })
+      $(if (d != null) {
+        @ui Text(d) { style: descriptionStyle };
+      } else {
+        null;
+      })
+    };
+  }
+
+  #renderFooter(): TemplateInstance | null {
+    let f = this.footer;
+    if (f == null) {
+      return null;
+    }
+    return @ui Box {
+      style: Style {
+        width: full,
+        axis: Axis.Column,
+        align: Align.Stretch,
+        shrink: 0.0
+      },
+
+      HairlineRule {}
+      Box {
+        style: footerSlotStyle,
+
+        $(resolveLayoutContent(f))
+      }
+    };
+  }
+
+  #renderHeaderSection(): TemplateInstance | null {
+    if (!this.#hasHeader()) {
+      return null;
+    }
+    return @ui Box {
+      style: Style {
+        width: full,
+        axis: Axis.Column,
+        align: Align.Stretch,
+        shrink: 0.0
+      },
+
+      Box {
+        style: headerRowStyle,
+
+        $(this.#renderHeaderLeft())
+        $(if (this.showCloseButton) {
+          @ui Box {
+            style: closeIconBtnStyle,
+            focusable: true,
+            role: Role.Button,
+            ariaLabel: 'Close dialog',
+            onDown: () => {
+              this.#onRequestClose();
+            },
+            onKey: (event) => {
+              if (event.down && (event.key == 'Enter' || event.key == ' ')) {
+                this.#onRequestClose();
+                return KeyAnswer.Used;
+              }
+              return KeyAnswer.Pass;
+            },
+
+            Icon(iconClose, IconSize.Sm) {}
+          };
+        } else {
+          null;
+        })
+      }
+      HairlineRule {}
+    };
+  }
+
+  build(): TemplateInstance {
+    let fixedContent = this.#content;
+    if (fixedContent != null) {
+      return @ui Box {
+        style: backdropWrapperStyle,
+        onPointerDown: (e) => {
+          if (e.button == 0 as u8) {
+            this.#onBackdropPress();
+            return Answer.StopPropagation;
+          }
+          return Answer.Pass;
+        },
+
+        Box {
+          style: $(this.#effectiveCardStyle()),
+          focusable: true,
+          role: $(this.panelRole),
+          ariaLabel: $(this.ariaLabel ?? this.title ?? 'Dialog'),
+          onPointerDown: (_e) => Answer.StopPropagation,
+
+          $(this.#renderHeaderSection())
+          Box {
+            style: bodySlotStyle,
+
+            $(fixedContent)
+          }
+          $(this.#renderFooter())
+        }
+      };
+    }
+    return @ui Box {
+      style: backdropWrapperStyle,
+      onPointerDown: (e) => {
+        if (e.button == 0 as u8) {
+          this.#onBackdropPress();
+          return Answer.StopPropagation;
+        }
+        return Answer.Pass;
+      },
+
+      Box {
+        style: $(this.#effectiveCardStyle()),
+        focusable: true,
+        role: $(this.panelRole),
+        ariaLabel: $(this.ariaLabel ?? this.title ?? 'Dialog'),
+        onPointerDown: (_e) => Answer.StopPropagation,
+
+        $(this.#renderHeaderSection())
+        Box {
+          style: bodySlotStyle,
+
+          Slot {}
+        }
+        $(this.#renderFooter())
+      }
+    };
+  }
+}
+
+/**
+ * Top-layer modal dialog (`OverlayTier.Dialog`) with scrim backdrop, centered
+ * card, host-trapped `Tab` navigation, initial focus + restore on close,
+ * header/body/footer slots, and Escape/outside-click dismissal.
+ */
+export class Dialog extends View {
+  @signal var #open: boolean;
+  @signal var #title: String | null;
+  @signal var #description: String | null;
+  @signal var #header: LayoutContent | null;
+  @signal var #footer: LayoutContent | null;
+  @signal var #content: LayoutContent | null;
+  @signal var #size: DialogSize;
+  @signal var #showCloseButton: boolean;
+  @signal var #modal: boolean;
+  @signal var #scrimColor: Option<Color>;
+  @signal var #dismissOnOutside: boolean;
+  @signal var #dismissOnEscape: boolean;
+  @signal var #role: Role;
+  @signal var #ariaLabel: String | null;
+  @signal var #theme: Style | null;
+  @signal var #density: Option<Density>;
+  @signal var #panelStyle: Style | null;
+
+  var #onOpenChange: ((open: boolean) => void) | null;
+  var #onDismiss: ((reason: OverlayDismissReason) => void) | null;
+  var #initialFocus: View | null;
+  var #initialFocusTarget: u32;
+  var #returnFocusTo: View | null;
+  var #returnFocusTarget: u32;
+
+  var #syncEffect: Effect | null = null;
+  var #handle: OverlayHandle | null = null;
+  var #activePanel: DialogPanel | null = null;
+  var #projectedNode: Node | null = null;
+  var #projectedPanel: DialogPanel | null = null;
+  var #isShowing: boolean = false;
+  var #suppressedForTrue: boolean = false;
+  var #showToken: i32 = 0;
+
+  new(open: boolean = false, onOpenChange: ((open: boolean) => void) | null = null, onDismiss: ((reason: OverlayDismissReason) => void) | null = null, title: String | null = null, description: String | null = null, header: LayoutContent | null = null, footer: LayoutContent | null = null, content: LayoutContent | null = null, size: DialogSize = DialogSize.Md, showCloseButton: boolean = true, modal: boolean = true, scrimColor: Option<Color> = some(
+    defaultDialogScrim
+  ), dismissOnOutside: boolean = true, dismissOnEscape: boolean = true, role: Role = Role.Dialog, ariaLabel: String | null = null, initialFocus: View | null = null, initialFocusTarget: u32 = 0 as u32, returnFocusTo: View | null = null, returnFocusTarget: u32 = 0 as u32, theme: Style | null = systemTheme, density: Option<Density> = none, panelStyle: Style | null = null) : #open = open, #onOpenChange = onOpenChange, #onDismiss = onDismiss, #title = title, #description = description, #header = header, #footer = footer, #content = content, #size = size, #showCloseButton = showCloseButton, #modal = modal, #scrimColor = scrimColor, #dismissOnOutside = dismissOnOutside, #dismissOnEscape = dismissOnEscape, #role = role, #ariaLabel = ariaLabel, #initialFocus = initialFocus, #initialFocusTarget = initialFocusTarget, #returnFocusTo = returnFocusTo, #returnFocusTarget = returnFocusTarget, #theme = theme, #density = density, #panelStyle = panelStyle, super() {}
+
+  open: boolean {
+    get {
+      return this.#open;
+    }
+    set(v) {
+      if (v) {
+        this.#suppressedForTrue = false;
+      }
+      this.#open = v;
+    }
+  }
+
+  onOpenChange: ((open: boolean) => void) | null {
+    get {
+      return this.#onOpenChange;
+    }
+    set(v) {
+      this.#onOpenChange = v;
+    }
+  }
+
+  onDismiss: ((reason: OverlayDismissReason) => void) | null {
+    get {
+      return this.#onDismiss;
+    }
+    set(v) {
+      this.#onDismiss = v;
+    }
+  }
+
+  title: String | null {
+    get {
+      return this.#title;
+    }
+    set(v) {
+      this.#title = v;
+      this.#syncMountedPanels();
+    }
+  }
+
+  description: String | null {
+    get {
+      return this.#description;
+    }
+    set(v) {
+      this.#description = v;
+      this.#syncMountedPanels();
+    }
+  }
+
+  header: LayoutContent | null {
+    get {
+      return this.#header;
+    }
+    set(v) {
+      this.#header = v;
+      this.#syncMountedPanels();
+    }
+  }
+
+  footer: LayoutContent | null {
+    get {
+      return this.#footer;
+    }
+    set(v) {
+      this.#footer = v;
+      this.#syncMountedPanels();
+    }
+  }
+
+  content: LayoutContent | null {
+    get {
+      return this.#content;
+    }
+    set(v) {
+      this.#content = v;
+    }
+  }
+
+  size: DialogSize {
+    get {
+      return this.#size;
+    }
+    set(v) {
+      this.#size = v;
+      this.#syncMountedPanels();
+    }
+  }
+
+  showCloseButton: boolean {
+    get {
+      return this.#showCloseButton;
+    }
+    set(v) {
+      this.#showCloseButton = v;
+      this.#syncMountedPanels();
+    }
+  }
+
+  modal: boolean {
+    get {
+      return this.#modal;
+    }
+    set(v) {
+      this.#modal = v;
+    }
+  }
+
+  scrimColor: Option<Color> {
+    get {
+      return this.#scrimColor;
+    }
+    set(v) {
+      this.#scrimColor = v;
+    }
+  }
+
+  dismissOnOutside: boolean {
+    get {
+      return this.#dismissOnOutside;
+    }
+    set(v) {
+      this.#dismissOnOutside = v;
+    }
+  }
+
+  dismissOnEscape: boolean {
+    get {
+      return this.#dismissOnEscape;
+    }
+    set(v) {
+      this.#dismissOnEscape = v;
+    }
+  }
+
+  role: Role {
+    get {
+      return this.#role;
+    }
+    set(v) {
+      this.#role = v;
+      this.#syncMountedPanels();
+    }
+  }
+
+  ariaLabel: String | null {
+    get {
+      return this.#ariaLabel;
+    }
+    set(v) {
+      this.#ariaLabel = v;
+      this.#syncMountedPanels();
+    }
+  }
+
+  initialFocusTarget: u32 {
+    get {
+      return this.#initialFocusTarget;
+    }
+    set(v) {
+      this.#initialFocusTarget = v;
+    }
+  }
+
+  returnFocusTarget: u32 {
+    get {
+      return this.#returnFocusTarget;
+    }
+    set(v) {
+      this.#returnFocusTarget = v;
+    }
+  }
+
+  theme: Style | null {
+    get {
+      return this.#theme;
+    }
+    set(v) {
+      this.#theme = v;
+      this.#syncMountedPanels();
+    }
+  }
+
+  density: Option<Density> {
+    get {
+      return this.#density;
+    }
+    set(v) {
+      this.#density = v;
+      this.#syncMountedPanels();
+    }
+  }
+
+  panelStyle: Style | null {
+    get {
+      return this.#panelStyle;
+    }
+    set(v) {
+      this.#panelStyle = v;
+      this.#syncMountedPanels();
+    }
+  }
+
+  returnFocusTo: View | null {
+    get {
+      return this.#returnFocusTo;
+    }
+    set(v) {
+      this.#returnFocusTo = v;
+    }
+  }
+
+  initialFocus: View | null {
+    get {
+      return this.#initialFocus;
+    }
+    set(v) {
+      this.#initialFocus = v;
+    }
+  }
+
+  isShowing: boolean {
+    get {
+      return this.#isShowing;
+    }
+  }
+
+  /** Close the dialog programmatically, restoring focus to `returnFocusTo`. */
+  close(): void {
+    let wasShowing = this.#isShowing;
+    this.#hideOrCloseCurrent();
+    if (wasShowing) {
+      this.#restoreFocus();
+    }
+    if (this.#open) {
+      this.#suppressedForTrue = true;
+      let cb = this.#onOpenChange;
+      if (cb != null) {
+        cb(false);
+      } else {
+        this.#open = false;
+      }
+    }
+  }
+
+  refresh(): void {
+    super.refresh();
+    if (this.#syncEffect == null) {
+      this.#syncEffect = new Effect(
+        () => {
+          this.#syncOverlay();
+        }
+      );
+    }
+  }
+
+  dispose(): void {
+    let eff = this.#syncEffect;
+    if (eff != null) {
+      this.#syncEffect = null;
+      eff.dispose();
+    }
+    this.#teardownOverlay();
+    super.dispose();
+  }
+
+  #buildSpec(): OverlaySpec {
+    return new OverlaySpec(
+      OverlayTier.Dialog,
+      none,
+      this.#modal,
+      this.#scrimColor,
+      this.#dismissOnOutside,
+      this.#dismissOnEscape
+    );
+  }
+
+  #syncMountedPanels(): void {
+    let active = this.#activePanel;
+    if (active != null) {
+      this.#syncPanelSignals(active);
+    }
+    let proj = this.#projectedPanel;
+    if (proj != null) {
+      this.#syncPanelSignals(proj);
+    }
+  }
+
+  #syncPanelSignals(panel: DialogPanel): void {
+    panel.theme = this.#theme ?? systemTheme;
+    panel.density = this.#density;
+    panel.title = this.#title;
+    panel.description = this.#description;
+    panel.header = this.#header;
+    panel.footer = this.#footer;
+    panel.size = this.#size;
+    panel.showCloseButton = this.#showCloseButton;
+    panel.panelRole = this.#role;
+    panel.ariaLabel = this.#ariaLabel;
+    panel.panelStyle = this.#panelStyle;
+  }
+
+  #makePanel(body: Mountable | null): DialogPanel {
+    return new DialogPanel(
+      this.#theme ?? systemTheme,
+      this.#density,
+      this.#title,
+      this.#description,
+      this.#header,
+      this.#footer,
+      this.#size,
+      this.#showCloseButton,
+      this.#role,
+      this.#ariaLabel,
+      this.#panelStyle,
+      body,
+      () => this.close(),
+      () => {
+        if (this.#dismissOnOutside) {
+          this.#handleHostDismiss(
+            OverlayDismissReason.OutsideClick,
+            this.#showToken
+          );
+        }
+      }
+    );
+  }
+
+  #focusOnOpen(panel: DialogPanel): void {
+    let initView = this.#initialFocus;
+    if (initView != null) {
+      if (initView.focusAt(this.#initialFocusTarget)) {
+        return;
+      }
+    }
+    // BFS 1 inside `DialogPanel` is the dialog card (`role: Dialog`/`AlertDialog`).
+    panel.focusAt(1 as u32);
+  }
+
+  #restoreFocus(): void {
+    let target = this.#returnFocusTo;
+    if (target != null) {
+      target.focusAt(this.#returnFocusTarget);
+    }
+  }
+
+  async #pumpDismiss(stream: Stream<OverlayDismissReason>, token: i32): Future<void> {
+    for await (let reason in stream) {
+      if (token != this.#showToken || !this.#isShowing) {
+        break;
+      }
+      this.#handleHostDismiss(reason, token);
+    }
+  }
+
+  #handleHostDismiss(reason: OverlayDismissReason, token: i32): void {
+    if (token != this.#showToken || !this.#isShowing) {
+      return;
+    }
+    this.#hideOrCloseCurrent();
+    this.#restoreFocus();
+    if (this.#open) {
+      this.#suppressedForTrue = true;
+    }
+    let onDis = this.#onDismiss;
+    if (onDis != null) {
+      onDis(reason);
+    }
+    let onChg = this.#onOpenChange;
+    if (onChg != null) {
+      onChg(false);
+    } else {
+      this.#open = false;
+    }
+  }
+
+  #hideOrCloseCurrent(): void {
+    this.#showToken += 1;
+    this.#isShowing = false;
+
+    let h = this.#handle;
+    if (h != null) {
+      this.#handle = null;
+      this.#activePanel = null;
+      h.close();
+    }
+
+    let pNode = this.#projectedNode;
+    if (pNode != null) {
+      pNode.hideOverlay();
+    }
+  }
+
+  #teardownOverlay(): void {
+    this.#hideOrCloseCurrent();
+    let pNode = this.#projectedNode;
+    let pPanel = this.#projectedPanel;
+    this.#projectedNode = null;
+    this.#projectedPanel = null;
+    if (pPanel != null) {
+      pPanel.unmount();
+    }
+    if (pNode != null) {
+      pNode.[Disposable.dispose]();
+    }
+  }
+
+  #openProjectedOverlay(spec: OverlaySpec, token: i32): void {
+    var pNode = this.#projectedNode;
+    var pPanel = this.#projectedPanel;
+    if (pNode == null || pPanel == null) {
+      let created = createNode();
+      let newPanel = this.#makePanel(null);
+      newPanel.mount(created, this._projectedChildren());
+      this.#projectedNode = created;
+      this.#projectedPanel = newPanel;
+      pNode = created;
+      pPanel = newPanel;
+    } else {
+      this.#syncPanelSignals(pPanel);
+    }
+
+    if (pNode != null && pPanel != null) {
+      let stream = pNode.showOverlay(none, spec);
+      this.#pumpDismiss(stream, token);
+      this.#focusOnOpen(pPanel);
+    }
+  }
+
+  #syncOverlay(): void {
+    let wantOpen = this.#open;
+    let spec = this.#buildSpec();
+    let contentSource = this.#content;
+
+    unowned(
+      () => {
+        let active = this.#activePanel;
+        if (active != null) {
+          this.#syncPanelSignals(active);
+        }
+        let proj = this.#projectedPanel;
+        if (proj != null) {
+          this.#syncPanelSignals(proj);
+        }
+
+        if (!wantOpen) {
+          this.#suppressedForTrue = false;
+          if (this.#isShowing) {
+            this.#hideOrCloseCurrent();
+            this.#restoreFocus();
+          }
+          return;
+        }
+
+        if (this.#suppressedForTrue || this.#isShowing) {
+          return;
+        }
+
+        this.#showToken += 1;
+        let token = this.#showToken;
+        this.#isShowing = true;
+
+        if (contentSource != null) {
+          let body = resolveLayoutContent(contentSource);
+          let panel = this.#makePanel(body);
+          this.#activePanel = panel;
+          this.#handle = openOverlay(
+            panel,
+            spec,
+            null,
+            (reason) => {
+              this.#handleHostDismiss(reason, token);
+            }
+          );
+          this.#focusOnOpen(panel);
+        } else {
+          this.#openProjectedOverlay(spec, token);
+        }
+      }
+    );
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {};
+  }
+}
+
+/** Semantic alias class for `Dialog` (`Modal`). */
+export class Modal extends Dialog {
+  new(open: boolean = false, onOpenChange: ((open: boolean) => void) | null = null, onDismiss: ((reason: OverlayDismissReason) => void) | null = null, title: String | null = null, description: String | null = null, header: LayoutContent | null = null, footer: LayoutContent | null = null, content: LayoutContent | null = null, size: DialogSize = DialogSize.Md, showCloseButton: boolean = true, modal: boolean = true, scrimColor: Option<Color> = some(
+    defaultDialogScrim
+  ), dismissOnOutside: boolean = true, dismissOnEscape: boolean = true, role: Role = Role.Dialog, ariaLabel: String | null = null, initialFocus: View | null = null, initialFocusTarget: u32 = 0 as u32, returnFocusTo: View | null = null, returnFocusTarget: u32 = 0 as u32, theme: Style | null = systemTheme, density: Option<Density> = none, panelStyle: Style | null = null) : super(open, onOpenChange, onDismiss, title, description, header, footer, content, size, showCloseButton, modal, scrimColor, dismissOnOutside, dismissOnEscape, role, ariaLabel, initialFocus, initialFocusTarget, returnFocusTo, returnFocusTarget, theme, density, panelStyle) {}
+}
+
+let cancelBtnStyle = Style {
+  ...focusRingStyle,
+  padding: { x: 14.0, y: 7.0 },
+  justify: Justify.Center,
+  align: Align.Center,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  shrink: 0.0,
+
+  useProp(backgroundProp, neutralFillGhost)
+  useProp(borderColorProp, borderDefault)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+  useProp(textColorProp, textPrimary)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+  }
+  When(pressed) {
+    useProp(backgroundProp, itemBgActive)
+  }
+};
+
+function makeConfirmBtnStyle(intent: DialogIntent) {
+  if (intent == DialogIntent.Danger) {
+    return Style {
+      ...focusRingStyle,
+      padding: { x: 14.0, y: 7.0 },
+      justify: Justify.Center,
+      align: Align.Center,
+      cursor: Cursor.Pointer,
+      unselectable: true,
+      shrink: 0.0,
+
+      useProp(backgroundProp, dangerFillSolid)
+      useProp(cornerRadiusProp, radiusMd)
+      useProp(textColorProp, dangerTextOnSolid)
+      When(hovered) {
+        useProp(backgroundProp, dangerFillSolidHover)
+      }
+      When(pressed) {
+        useProp(backgroundProp, dangerFillSolidActive)
+      }
+    };
+  }
+  return Style {
+    ...focusRingStyle,
+    padding: { x: 14.0, y: 7.0 },
+    justify: Justify.Center,
+    align: Align.Center,
+    cursor: Cursor.Pointer,
+    unselectable: true,
+    shrink: 0.0,
+
+    useProp(backgroundProp, accentFillSolid)
+    useProp(cornerRadiusProp, radiusMd)
+    useProp(textColorProp, accentTextOnSolid)
+    When(hovered) {
+      useProp(backgroundProp, accentFillSolidHover)
+    }
+    When(pressed) {
+      useProp(backgroundProp, accentFillSolidActive)
+    }
+  };
+}
+
+let actionBtnLabelStyle = Style {
+  fontWeight: 500,
+
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let alertMessageStyle = Style {
+  fontWeight: 400,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeMd)
+};
+
+final class AlertDialogActionBtn extends View {
+  #label: String;
+  #style: Style;
+  #onPress: () => void;
+
+  new(label: String, style: Style, onPress: () => void) : #label = label, #style = style, #onPress = onPress, super() {}
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: this.#style,
+      focusable: true,
+      role: Role.Button,
+      ariaLabel: this.#label,
+      onDown: () => {
+        this.#onPress();
+      },
+      onKey: (event) => {
+        if (event.down && (event.key == 'Enter' || event.key == ' ')) {
+          this.#onPress();
+          return KeyAnswer.Used;
+        }
+        return KeyAnswer.Pass;
+      },
+
+      Text(this.#label) { style: actionBtnLabelStyle }
+    };
+  }
+}
+
+/**
+ * Confirmation modal (`Role.AlertDialog`) with semantic status icon,
+ * non-outside-dismiss default, and Cancel/Confirm action buttons.
+ */
+export class AlertDialog extends View {
+  @signal var #open: boolean;
+  @signal var #title: String;
+  @signal var #message: String;
+  @signal var #intent: DialogIntent;
+  @signal var #confirmLabel: String;
+  @signal var #cancelLabel: String;
+  @signal var #dismissOnOutside: boolean;
+  @signal var #dismissOnEscape: boolean;
+  @signal var #size: DialogSize;
+  @signal var #theme: Style | null;
+  @signal var #density: Option<Density>;
+
+  var #onConfirm: (() => void) | null;
+  var #onCancel: (() => void) | null;
+  var #onOpenChange: ((open: boolean) => void) | null;
+  var #returnFocusTo: View | null;
+  var #returnFocusTarget: u32;
+
+  new(open: boolean = false, title: String = 'Confirm', message: String = '', intent: DialogIntent = DialogIntent.Warning, confirmLabel: String = 'Confirm', cancelLabel: String = 'Cancel', onConfirm: (() => void) | null = null, onCancel: (() => void) | null = null, onOpenChange: ((open: boolean) => void) | null = null, dismissOnOutside: boolean = false, dismissOnEscape: boolean = true, size: DialogSize = DialogSize.Sm, returnFocusTo: View | null = null, returnFocusTarget: u32 = 0 as u32, theme: Style | null = systemTheme, density: Option<Density> = none) : #open = open, #title = title, #message = message, #intent = intent, #confirmLabel = confirmLabel, #cancelLabel = cancelLabel, #onConfirm = onConfirm, #onCancel = onCancel, #onOpenChange = onOpenChange, #dismissOnOutside = dismissOnOutside, #dismissOnEscape = dismissOnEscape, #size = size, #returnFocusTo = returnFocusTo, #returnFocusTarget = returnFocusTarget, #theme = theme, #density = density, super() {}
+
+  open: boolean {
+    get {
+      return this.#open;
+    }
+    set(v) {
+      this.#open = v;
+    }
+  }
+
+  returnFocusTo: View | null {
+    get {
+      return this.#returnFocusTo;
+    }
+    set(v) {
+      this.#returnFocusTo = v;
+    }
+  }
+
+  title: String {
+    get {
+      return this.#title;
+    }
+    set(v) {
+      this.#title = v;
+    }
+  }
+
+  message: String {
+    get {
+      return this.#message;
+    }
+    set(v) {
+      this.#message = v;
+    }
+  }
+
+  intent: DialogIntent {
+    get {
+      return this.#intent;
+    }
+    set(v) {
+      this.#intent = v;
+    }
+  }
+
+  confirmLabel: String {
+    get {
+      return this.#confirmLabel;
+    }
+    set(v) {
+      this.#confirmLabel = v;
+    }
+  }
+
+  cancelLabel: String {
+    get {
+      return this.#cancelLabel;
+    }
+    set(v) {
+      this.#cancelLabel = v;
+    }
+  }
+
+  dismissOnOutside: boolean {
+    get {
+      return this.#dismissOnOutside;
+    }
+    set(v) {
+      this.#dismissOnOutside = v;
+    }
+  }
+
+  dismissOnEscape: boolean {
+    get {
+      return this.#dismissOnEscape;
+    }
+    set(v) {
+      this.#dismissOnEscape = v;
+    }
+  }
+
+  size: DialogSize {
+    get {
+      return this.#size;
+    }
+    set(v) {
+      this.#size = v;
+    }
+  }
+
+  theme: Style | null {
+    get {
+      return this.#theme;
+    }
+    set(v) {
+      this.#theme = v;
+    }
+  }
+
+  density: Option<Density> {
+    get {
+      return this.#density;
+    }
+    set(v) {
+      this.#density = v;
+    }
+  }
+
+  onConfirm: (() => void) | null {
+    get {
+      return this.#onConfirm;
+    }
+    set(v) {
+      this.#onConfirm = v;
+    }
+  }
+
+  onCancel: (() => void) | null {
+    get {
+      return this.#onCancel;
+    }
+    set(v) {
+      this.#onCancel = v;
+    }
+  }
+
+  onOpenChange: ((open: boolean) => void) | null {
+    get {
+      return this.#onOpenChange;
+    }
+    set(v) {
+      this.#onOpenChange = v;
+    }
+  }
+
+  returnFocusTarget: u32 {
+    get {
+      return this.#returnFocusTarget;
+    }
+    set(v) {
+      this.#returnFocusTarget = v;
+    }
+  }
+
+  #closeWithOpenChange(next: boolean): void {
+    let cb = this.#onOpenChange;
+    if (cb != null) {
+      cb(next);
+    } else {
+      this.#open = next;
+    }
+  }
+
+  #handleCancel(): void {
+    let cb = this.#onCancel;
+    if (cb != null) {
+      cb();
+    }
+    this.#closeWithOpenChange(false);
+  }
+
+  #handleConfirm(): void {
+    let cb = this.#onConfirm;
+    if (cb != null) {
+      cb();
+    }
+    this.#closeWithOpenChange(false);
+  }
+
+  #headerIcon(): IconSource {
+    return match (this.#intent) {
+      case DialogIntent.Danger: iconStatusError
+      case DialogIntent.Warning: iconStatusWarning
+      case DialogIntent.Info: iconStatusInfo
+      case DialogIntent.Neutral: iconStatusInfo
+    };
+  }
+
+  build(): TemplateInstance {
+    let cancelBtn = new AlertDialogActionBtn(
+      this.#cancelLabel,
+      cancelBtnStyle,
+      () => this.#handleCancel()
+    );
+    let confirmBtn = new AlertDialogActionBtn(
+      this.#confirmLabel,
+      makeConfirmBtnStyle(this.#intent),
+      () => this.#handleConfirm()
+    );
+    return @ui Dialog {
+      open: $(this.#open),
+      onOpenChange: (next) => {
+        if (!next) {
+          this.#handleCancel();
+        } else {
+          this.#closeWithOpenChange(true);
+        }
+      },
+      size: $(this.#size),
+      showCloseButton: false,
+      dismissOnOutside: $(this.#dismissOnOutside),
+      dismissOnEscape: $(this.#dismissOnEscape),
+      role: Role.AlertDialog,
+      ariaLabel: $(this.#title),
+      initialFocus: cancelBtn,
+      returnFocusTo: this.#returnFocusTo,
+      returnFocusTarget: this.#returnFocusTarget,
+      theme: $(this.#theme),
+      density: $(this.#density),
+      header: () => @ui Box {
+        style: Style { axis: Axis.Row, align: Align.Center, gap: 10.0 },
+
+        Icon(this.#headerIcon(), IconSize.Md) {}
+        Text(this.#title) { style: titleStyle, role: Role.Heading }
+      },
+      content: () => @ui Text(this.#message) { style: alertMessageStyle },
+      footer: () => @ui Box {
+        style: Style { axis: Axis.Row, align: Align.Center, gap: 8.0 },
+
+        $(cancelBtn)
+        $(confirmBtn)
+      }
+    };
+  }
+}

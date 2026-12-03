@@ -1,0 +1,376 @@
+/**
+ * In-process Zena UI tests for the `Popover` anchored overlay container over
+ * `TestHost`, verifying controlled `open` state, `onOpenChange`/`onDismiss`,
+ * Escape and outside-click dismissal, reopening, viewport edge `flip`/`shift`,
+ * both `content` and projected-`Slot` modes, accessibility (`Role.Dialog`),
+ * and a PNG screenshot.
+ */
+
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {none, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  Button,
+  Justify,
+  OverlayDismissReason,
+  Placement,
+  Role,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  full,
+  px,
+  rgba,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {
+  borderSubtle,
+  borderWidth,
+  darkTheme,
+  fontSizeMd,
+  fontSizeSm,
+  lightTheme,
+  radiusMd,
+  surfaceCanvas,
+  surfaceRaised,
+  textMuted,
+  textPrimary,
+} from 'zenafx-ui/tokens/theme';
+import {ThemeProvider} from 'zenafx-ui/tokens/provider';
+import {Popover} from 'zenafx-ui/views/layout/popover';
+import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
+
+let pageStyle = Style {
+  width: full,
+  height: full,
+  padding: { all: 24.0 },
+  gap: 16.0,
+  axis: Axis.Column,
+  align: Align.Start
+};
+
+let titleStyle = Style {
+  fontWeight: 600,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeMd)
+};
+
+let bodyTextStyle = Style {
+  fontWeight: 400,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let cardStyle = Style {
+  width: px(210.0),
+  gap: 6.0,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let previewPanelBoxStyle = Style {
+  width: px(190.0),
+  gap: 4.0,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+final class PopoverContentHarness extends View {
+  @signal var open: boolean = false;
+  @signal var placement: Placement = Placement.BottomStart;
+  @signal var activeTheme: Style = lightTheme;
+  @signal var status: String = 'Closed';
+  var openChangeCount: i32 = 0;
+  var lastDismiss: String = '';
+  var bgClicks: i32 = 0;
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style { width: full, height: full },
+
+      ThemeProvider {
+        theme: $(this.activeTheme),
+        style: pageStyle,
+
+        Box {
+          style: Style {
+            width: full,
+            padding: { all: 10.0 },
+            axis: Axis.Row,
+            align: Align.Center,
+            justify: Justify.SpaceBetween,
+
+            useProp(backgroundProp, surfaceRaised)
+            useProp(borderColorProp, borderSubtle)
+            useProp(borderWidthProp, borderWidth)
+            useProp(cornerRadiusProp, radiusMd)
+          },
+          onPointerDown: (_e) => {
+            this.bgClicks += 1;
+            return Answer.Pass;
+          },
+
+          Text($(this.status)) { style: bodyTextStyle }
+          Popover {
+            open: $(this.open),
+            placement: $(this.placement),
+            theme: $(this.activeTheme),
+            ariaLabel: 'Filter options',
+            panelStyle: cardStyle,
+            onOpenChange: (next) => {
+              this.openChangeCount += 1;
+              this.open = next;
+              this.status = if (next) 'Open' else 'Closed';
+            },
+            onDismiss: (reason) => {
+              if (reason == OverlayDismissReason.Escape) {
+                this.lastDismiss = 'escape';
+              } else if (reason == OverlayDismissReason.OutsideClick) {
+                this.lastDismiss = 'outside';
+              }
+            },
+            content: () => @ui Box {
+              style: Style {
+                gap: 6.0,
+                axis: Axis.Column,
+                align: Align.Stretch
+              },
+
+              Text('Filter Options') { style: titleStyle }
+              Text(
+                'Show only modified files in workspace'
+              ) { style: bodyTextStyle }
+            },
+
+            Button(
+              'Toggle Filter',
+              () => {
+                this.open = !this.open;
+                this.status = if (this.open) 'Open' else 'Closed';
+              }
+            ) {}
+          }
+        }
+      }
+    };
+  }
+}
+
+final class EdgeAnchorBadge extends View {
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        padding: { x: 12.0, y: 8.0 },
+
+        useProp(backgroundProp, surfaceRaised)
+        useProp(borderColorProp, borderSubtle)
+        useProp(borderWidthProp, borderWidth)
+        useProp(cornerRadiusProp, radiusMd)
+      },
+
+      Text('Edge Anchor') { style: titleStyle }
+    };
+  }
+}
+
+final class PopoverSlotHarness extends View {
+  @signal var open: boolean = false;
+  @signal var count: i32 = 0;
+  var dismissedCount: i32 = 0;
+  anchorBadge = new EdgeAnchorBadge();
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style { width: full, height: full },
+
+      ThemeProvider {
+        theme: darkTheme,
+        style: Style {
+          width: full,
+          height: full,
+          padding: { all: 20.0 },
+          axis: Axis.Column,
+          align: Align.End,
+          justify: Justify.End
+        },
+
+        $(this.anchorBadge)
+        Popover {
+          open: $(this.open),
+          anchorView: this.anchorBadge,
+          placement: Placement.BottomStart,
+          flip: true,
+          shift: true,
+          modal: true,
+          scrimColor: some(rgba(0.0, 0.0, 0.0, 0.25 as f32)),
+          theme: darkTheme,
+          ariaLabel: 'Edge Inspector',
+          panelStyle: previewPanelBoxStyle,
+          onOpenChange: (next) => {
+            this.open = next;
+          },
+          onDismiss: (_) => {
+            this.dismissedCount += 1;
+          },
+
+          Text('Inspector Overlay') { style: titleStyle }
+          Text($(`Updates: ${this.count}`)) { style: bodyTextStyle }
+        }
+      }
+    };
+  }
+}
+
+let tests = suite(
+  'Popover view',
+  () => {
+    test(
+      'opens anchored to trigger, dismisses on Escape and OutsideClick, and reopens',
+      async () => {
+        let view = new PopoverContentHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 640 as u32, height: 360 as u32 }
+        );
+
+        equal(host.findRole('dialog').length, 0);
+        equal(host.findText('Filter Options', true).length, 0);
+
+        // Click trigger button to open Popover
+        await host.clickText('Toggle Filter', true);
+        await host.settle();
+
+        isTrue(view.open, 'click Toggle Filter should open popover');
+        isTrue(
+          host.findText('Filter Options', true).length == 1,
+          'overlay text Filter Options should be mounted'
+        );
+        let dialogs = host.findRole('dialog');
+        equal(dialogs.length, 1);
+
+        // Popover should be anchored below the trigger button
+        let trigger = host.getByText('Toggle Filter', true);
+        isTrue(
+          dialogs[0].y >= trigger.y + trigger.height,
+          `popover y (${dialogs[0].y}) should sit below trigger bottom (${trigger.y
+            + trigger.height})`
+        );
+        isTrue(
+          host.inspectJson().contains('"name":"Filter options"'),
+          'inspectJson should contain Filter options ariaLabel'
+        );
+
+        // Capture Light mode popover screenshot
+        let saved = host.screenshot('out/popover_preview.png');
+        isTrue(saved.contains('popover_preview.png'));
+
+        // Escape dismisses and fires onDismiss + onOpenChange(false)
+        await host.pressKey('Escape');
+        await host.settle();
+        isFalse(view.open);
+        equal(view.lastDismiss, 'escape');
+        equal(view.openChangeCount, 1);
+        equal(host.findRole('dialog').length, 0);
+
+        // Reopen via trigger click
+        await host.clickText('Toggle Filter', true);
+        await host.settle();
+        isTrue(view.open);
+        equal(host.findRole('dialog').length, 1);
+
+        // Outside click dismisses and fires OutsideClick
+        await host.click(12.0, 320.0);
+        await host.settle();
+        isFalse(view.open);
+        equal(view.lastDismiss, 'outside');
+        equal(view.openChangeCount, 2);
+        equal(host.findRole('dialog').length, 0);
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'supports projected Slot body, live signal updates, modal scrim, and flip near viewport bottom',
+      async () => {
+        let view = new PopoverSlotHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 480 as u32, height: 240 as u32 }
+        );
+
+        // Open popover anchored to bottom-right Edge Anchor (Placement.BottomStart flips upward)
+        view.open = true;
+        await host.settle();
+
+        let dialogs = host.findRole('dialog');
+        equal(dialogs.length, 1);
+        isTrue(
+          host.findText('Updates: 0', true).length == 1,
+          'missing Updates: 0'
+        );
+
+        // Verify popover flipped above Edge Anchor instead of overflowing bottom edge
+        let anchor = host.getByText('Edge Anchor', true);
+        isTrue(
+          dialogs[0].y < anchor.y,
+          `bottom-edge popover y (${dialogs[0].y}) must flip above anchor y (${anchor.y})`
+        );
+        isTrue(
+          dialogs[0].x + dialogs[0].width <= 480.0,
+          `popover right edge must shift inside viewport 480 (got ${dialogs[0].x
+            + dialogs[0].width})`
+        );
+
+        // Live reactive update inside projected Slot while open
+        view.count = 42;
+        await host.settle();
+        isTrue(
+          host.findText('Updates: 42', true).length == 1,
+          'missing Updates: 42'
+        );
+
+        // Close and reopen while keeping projected children intact
+        view.open = false;
+        await host.settle();
+        equal(host.findRole('dialog').length, 0);
+
+        view.count = 99;
+        view.open = true;
+        await host.settle();
+        equal(host.findRole('dialog').length, 1);
+        isTrue(
+          host.findText('Updates: 99', true).length == 1,
+          'missing Updates: 99'
+        );
+
+        // Outside click over modal scrim dismisses
+        await host.click(16.0, 16.0);
+        await host.settle();
+        isFalse(view.open);
+        equal(view.dismissedCount, 1);
+
+        host.unmount();
+      }
+    );
+  }
+);
+
+export async function main(): Future<void> {
+  await runUiTests([tests]);
+}

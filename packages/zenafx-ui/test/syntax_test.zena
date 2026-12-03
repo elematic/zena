@@ -1,0 +1,163 @@
+import {suite, test} from 'zena:test';
+import {equal, isTrue} from 'zena:assert';
+import {
+  SyntaxLanguage,
+  SyntaxSpan,
+  SyntaxTokenKind,
+  tokenize,
+  tokenizeByName,
+  tokenizeJson,
+  tokenizeMarkdown,
+  tokenizeZena,
+} from '../src/syntax.zena';
+
+function sliceSpan(source: String, span: SyntaxSpan) {
+  let sIdx = source.utf8.indexAt(span.start) ?? source.startIndex;
+  let eIdx = source.utf8.indexAt(span.end) ?? source.endIndex;
+  return source.slice(sIdx, eIdx);
+}
+
+/** Verifies every span is in bounds, non-empty, and strictly non-overlapping. */
+function assertFlatNonOverlapping(source: String, spans: GrowableArray<SyntaxSpan>) {
+  let len = source.utf8.length;
+  var prevEnd = 0;
+  for (let span in spans) {
+    isTrue(span.start >= prevEnd);
+    isTrue(span.end > span.start);
+    isTrue(span.end <= len);
+    prevEnd = span.end;
+  }
+}
+
+function findSpan(source: String, spans: GrowableArray<SyntaxSpan>, text: String, kind: SyntaxTokenKind) {
+  for (let span in spans) {
+    if (span.kind == kind && sliceSpan(source, span) == text) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export let tests = suite(
+  'syntax tokenizer',
+  () => {
+    suite(
+      'Zena tokenizer',
+      () => {
+        test(
+          'tokenizes keywords, types, comments, numbers, strings, operators, and punctuation',
+          () => {
+            let src = '// header\n@ui\nexport final class Counter(var #count: i32 = 0x10) {\n  /* body */\n  step(): f64 { return (this.#count as f64) + 1.5; }\n}';
+            let spans = tokenize(src, SyntaxLanguage.Zena);
+            assertFlatNonOverlapping(src, spans);
+
+            isTrue(findSpan(src, spans, '// header', SyntaxTokenKind.Comment));
+            isTrue(findSpan(src, spans, '/* body */', SyntaxTokenKind.Comment));
+            isTrue(findSpan(src, spans, '@ui', SyntaxTokenKind.Keyword));
+            isTrue(findSpan(src, spans, 'export', SyntaxTokenKind.Keyword));
+            isTrue(findSpan(src, spans, 'final', SyntaxTokenKind.Keyword));
+            isTrue(findSpan(src, spans, 'class', SyntaxTokenKind.Keyword));
+            isTrue(findSpan(src, spans, 'Counter', SyntaxTokenKind.Type));
+            isTrue(findSpan(src, spans, '#count', SyntaxTokenKind.Identifier));
+            isTrue(findSpan(src, spans, 'i32', SyntaxTokenKind.Type));
+            isTrue(findSpan(src, spans, '0x10', SyntaxTokenKind.Number));
+            isTrue(findSpan(src, spans, '1.5', SyntaxTokenKind.Number));
+            isTrue(findSpan(src, spans, 'f64', SyntaxTokenKind.Type));
+            isTrue(findSpan(src, spans, '+', SyntaxTokenKind.Operator));
+            isTrue(findSpan(src, spans, ';', SyntaxTokenKind.Punctuation));
+          }
+        );
+
+        test(
+          'tokenizes template literals with nested expressions and range operators',
+          () => {
+            let src = 'let msg = `hi ${name} (${1 + 2})`;\nfor (let i in 0..10) {}';
+            let spans = tokenizeZena(src);
+            assertFlatNonOverlapping(src, spans);
+
+            isTrue(findSpan(src, spans, '`hi ', SyntaxTokenKind.String));
+            isTrue(findSpan(src, spans, '${', SyntaxTokenKind.Punctuation));
+            isTrue(findSpan(src, spans, 'name', SyntaxTokenKind.Identifier));
+            isTrue(findSpan(src, spans, '1', SyntaxTokenKind.Number));
+            isTrue(findSpan(src, spans, '2', SyntaxTokenKind.Number));
+            isTrue(findSpan(src, spans, ')`', SyntaxTokenKind.String));
+            // 0..10 keeps '0', '..', '10' distinct
+            isTrue(findSpan(src, spans, '0', SyntaxTokenKind.Number));
+            isTrue(findSpan(src, spans, '..', SyntaxTokenKind.Operator));
+            isTrue(findSpan(src, spans, '10', SyntaxTokenKind.Number));
+          }
+        );
+      }
+    );
+
+    suite(
+      'JSON tokenizer',
+      () => {
+        test(
+          'distinguishes object property keys from string values and handles escapes/numbers/keywords',
+          () => {
+            let src = '{"name": "zena\\nfx", "count": -42.5e2, "ok": true, "extra": null}';
+            let spans = tokenizeJson(src);
+            assertFlatNonOverlapping(src, spans);
+
+            isTrue(findSpan(src, spans, '"name"', SyntaxTokenKind.Property));
+            isTrue(findSpan(src, spans, '"zena\\nfx"', SyntaxTokenKind.String));
+            isTrue(findSpan(src, spans, '"count"', SyntaxTokenKind.Property));
+            isTrue(findSpan(src, spans, '-42.5e2', SyntaxTokenKind.Number));
+            isTrue(findSpan(src, spans, 'true', SyntaxTokenKind.Keyword));
+            isTrue(findSpan(src, spans, 'null', SyntaxTokenKind.Keyword));
+            isTrue(findSpan(src, spans, ':', SyntaxTokenKind.Punctuation));
+          }
+        );
+      }
+    );
+
+    suite(
+      'Markdown tokenizer',
+      () => {
+        test(
+          'tokenizes headings, bold, italic, inline code, links, and fenced code blocks',
+          () => {
+            let src = '# Title\nA **bold** and *italic* `code` [Zena](https://zena-lang.dev) foo_bar_baz\n```zena\nlet x = 1;\n```\n## Sub';
+            let spans = tokenizeMarkdown(src);
+            assertFlatNonOverlapping(src, spans);
+
+            isTrue(findSpan(src, spans, '# Title', SyntaxTokenKind.Heading));
+            isTrue(findSpan(src, spans, '**bold**', SyntaxTokenKind.Bold));
+            isTrue(findSpan(src, spans, '*italic*', SyntaxTokenKind.Italic));
+            isTrue(findSpan(src, spans, '`code`', SyntaxTokenKind.Code));
+            isTrue(
+              findSpan(
+                src,
+                spans,
+                '[Zena](https://zena-lang.dev)',
+                SyntaxTokenKind.Link
+              )
+            );
+            isTrue(
+              findSpan(
+                src,
+                spans,
+                '```zena\nlet x = 1;\n```',
+                SyntaxTokenKind.Code
+              )
+            );
+            isTrue(findSpan(src, spans, '## Sub', SyntaxTokenKind.Heading));
+            // Intraword underscores in foo_bar_baz are not treated as italic
+            isTrue(!findSpan(src, spans, '_bar_', SyntaxTokenKind.Italic));
+          }
+        );
+
+        test(
+          'tokenizeByName resolves aliases and returns empty for unknown languages',
+          () => {
+            equal(tokenizeByName('# Hi', 'MD').length, 1);
+            equal(tokenizeByName('{"a": 1}', 'json').length, 5);
+            equal(tokenizeByName('let x = 1;', 'zena').length, 5);
+            equal(tokenizeByName('plain text', 'unknown').length, 0);
+          }
+        );
+      }
+    );
+  }
+);

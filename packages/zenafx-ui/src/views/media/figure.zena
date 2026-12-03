@@ -1,0 +1,246 @@
+/**
+ * Semantic media figure and caption views (`Figure`, `Figcaption`, `Caption`)
+ * pairing visual media (`Image` or arbitrary slotted content) with a styled
+ * caption using design system spacing and muted typography tokens.
+ */
+
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  Role,
+  Slot,
+  Style,
+  TemplateInstance,
+  Text,
+  TextAlign,
+  View,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {fontSizeSm, textSecondary} from '../../tokens/theme.zena';
+import {controlHeightMd} from '../../tokens/density.zena';
+import {When, lte} from '../../style.zena';
+
+/** Horizontal alignment of `Figure` media and caption content. */
+export enum FigureAlign {
+  Start,
+  Center,
+  End
+}
+
+let captionBaseStyle = Style {
+  fontWeight: 400,
+  lineHeight: 1.4,
+
+  useProp(textColorProp, textSecondary)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+function figureAlignToAlign(align: FigureAlign) {
+  return match (align) {
+    case FigureAlign.Start: Align.Start
+    case FigureAlign.Center: Align.Center
+    case FigureAlign.End: Align.End
+  };
+}
+
+function figureAlignToTextAlign(align: FigureAlign) {
+  return match (align) {
+    case FigureAlign.Start: TextAlign.Start
+    case FigureAlign.Center: TextAlign.Center
+    case FigureAlign.End: TextAlign.End
+  };
+}
+
+/**
+ * Semantic caption text block (`Figcaption`) with muted secondary styling and
+ * configurable alignment.
+ */
+export class Figcaption extends View {
+  @signal var #text: String;
+  @signal var #align: FigureAlign;
+  @signal var #style: Style | null;
+
+  new(text: String = '', align: FigureAlign = FigureAlign.Start, style: Style | null = null) : #text = text, #align = align, #style = style, super() {}
+
+  /** Caption text displayed beneath the figure's media. */
+  text: String {
+    get {
+      return this.#text;
+    }
+    set(v) {
+      this.#text = v;
+    }
+  }
+
+  /** Horizontal text alignment (`Start`, `Center`, `End`). */
+  align: FigureAlign {
+    get {
+      return this.#align;
+    }
+    set(v) {
+      this.#align = v;
+    }
+  }
+
+  /** Optional extra `Style` merged onto the caption text. */
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  #effectiveStyle(): Style {
+    var base = Style {
+      ...captionBaseStyle,
+      textAlign: figureAlignToTextAlign(this.#align)
+    };
+    let extra = this.#style;
+    if (extra != null) {
+      base = Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  build(): TemplateInstance {
+    return @ui Text(
+      $(this.#text)
+    ) { style: $(this.#effectiveStyle()), role: Role.Label };
+  }
+}
+
+/** Alias of `Figcaption` for callers using `Caption`. */
+export class Caption extends Figcaption {
+  new(text: String = '', align: FigureAlign = FigureAlign.Start, style: Style | null = null) : super(text, align, style) {}
+}
+
+let figureBaseStyle = Style {
+  axis: Axis.Column,
+  gap: 8.0,
+
+  When(lte(controlHeightMd, 30.0)) { gap: 6.0 }
+};
+
+/**
+ * Semantic container pairing slotted media (`Image`, `Vector`, etc.) with an
+ * optional `caption` prop (or explicit slotted `Figcaption` / `Caption`).
+ */
+export class Figure extends View {
+  @signal var #caption: String | null;
+  @signal var #align: FigureAlign;
+  @signal var #gap: f32;
+  @signal var #role: Role;
+  @signal var #label: String | null;
+  @signal var #style: Style | null;
+
+  new(caption: String | null = null, align: FigureAlign = FigureAlign.Start, gap: f32 = 0.0, role: Role = Role.Group, label: String | null = null, style: Style | null = null) : #caption = caption, #align = align, #gap = gap, #role = role, #label = label, #style = style, super() {}
+
+  /** Optional inline caption string rendered below slotted media. */
+  caption: String | null {
+    get {
+      return this.#caption;
+    }
+    set(v) {
+      this.#caption = v;
+    }
+  }
+
+  /** Horizontal alignment for figure children and inline caption. */
+  align: FigureAlign {
+    get {
+      return this.#align;
+    }
+    set(v) {
+      this.#align = v;
+    }
+  }
+
+  /** Optional custom gap in logical pixels overriding density default when > 0. */
+  gap: f32 {
+    get {
+      return this.#gap;
+    }
+    set(v) {
+      this.#gap = v;
+    }
+  }
+
+  /** Accessible role (`Role.Group` by default). */
+  role: Role {
+    get {
+      return this.#role;
+    }
+    set(v) {
+      this.#role = v;
+    }
+  }
+
+  /** Explicit accessible label; falls back to `caption` when set. */
+  label: String | null {
+    get {
+      return this.#label;
+    }
+    set(v) {
+      this.#label = v;
+    }
+  }
+
+  /** Optional extra `Style` merged onto the figure container. */
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  #effectiveStyle(): Style {
+    var base = Style {
+      ...figureBaseStyle,
+      align: figureAlignToAlign(this.#align)
+    };
+    if (this.#gap > 0.0) {
+      base = Style { ...base, gap: this.#gap };
+    }
+    let extra = this.#style;
+    if (extra != null) {
+      base = Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  #resolvedLabel(): String {
+    let explicit = this.#label;
+    return explicit ?? this.#caption ?? '';
+  }
+
+  #renderCaption(): TemplateInstance | null {
+    let cap = this.#caption;
+    if (cap == null || cap.isEmpty) {
+      return null;
+    }
+    return @ui Figcaption {
+      text: $(this.#caption ?? ''),
+      align: $(this.#align)
+    };
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#effectiveStyle()),
+      role: $(this.#role),
+      ariaLabel: $(this.#resolvedLabel()),
+
+      Slot {}
+      $(this.#renderCaption())
+    };
+  }
+}

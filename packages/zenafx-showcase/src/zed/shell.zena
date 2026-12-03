@@ -1,0 +1,396 @@
+/**
+ * Shared pure-UI Zed Workbench & Desktop Explorer shell (`ZedWorkbenchShell`)
+ * hosting Mode 1 (`IdeWorkspace`), Mode 2 (`ExplorerWorkspace`), modal
+ * `PreferencesDialog`, local `CommandPalette` (`Mod+Shift+P`), and `ToastHost`.
+ */
+
+import {none} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  ButtonVariant,
+  ButtonView,
+  CommandItem,
+  CommandPalette,
+  CommandRegistry,
+  ControlSize,
+  HStack,
+  Justify,
+  Kbd,
+  KbdSize,
+  Role,
+  SegmentOption,
+  SegmentedControl,
+  Style,
+  TemplateInstance,
+  ToastHost,
+  ToastPlacement,
+  ToastTone,
+  View,
+  backgroundProp,
+  black,
+  borderColorProp,
+  borderSubtle,
+  full,
+  iconCode,
+  iconColumns,
+  iconCommand,
+  iconSliders,
+  px,
+  surfaceChrome,
+  ui,
+  useProp,
+  withAlpha,
+} from 'zenafx-ui';
+import {
+  ZedPreferences,
+  ZedWorkspaceMode,
+  createProjectDataset,
+} from './data.zena';
+import {IdeWorkspace} from './ide_workspace.zena';
+import {ExplorerWorkspace, PreferencesDialog} from './explorer_workspace.zena';
+
+let sectionFrameStyle = Style {
+  width: full,
+  height: full,
+  grow: 1.0,
+  shrink: 1.0,
+  minHeight: px(0.0),
+  minWidth: px(0.0),
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let modeBarStyle = Style {
+  width: full,
+  padding: { x: 12.0, y: 6.0 },
+  borderWidths: { bottom: 1.0 },
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  gap: 8.0,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceChrome)
+  useProp(borderColorProp, borderSubtle)
+};
+
+let outletStyle = Style {
+  width: full,
+  height: full,
+  grow: 1.0,
+  shrink: 1.0,
+  minHeight: px(0.0),
+  minWidth: px(0.0),
+  align: Align.Stretch
+};
+
+function buildZedCommands() {
+  let reg = new CommandRegistry();
+  reg.register(
+    new CommandItem('zed:mode-ide', 'Switch to IDE Workbench', 'Workspace')
+  );
+  reg.register(
+    new CommandItem(
+      'zed:mode-explorer',
+      'Switch to Explorer & Settings',
+      'Workspace'
+    )
+  );
+  reg.register(
+    new CommandItem('zed:open-main', 'Open src/main.zena', 'Go to File')
+  );
+  reg.register(
+    new CommandItem('zed:open-theme', 'Open src/theme.zena', 'Go to File')
+  );
+  reg.register(
+    new CommandItem('zed:open-pkg', 'Open zena-package.json', 'Go to File')
+  );
+  reg.register(
+    new CommandItem('zed:open-readme', 'Open README.md', 'Go to File')
+  );
+  reg.register(
+    new CommandItem('zed:problems', 'Focus Problems DataTable', 'Panels')
+  );
+  reg.register(
+    new CommandItem('zed:terminal', 'Focus Console Terminal', 'Panels')
+  );
+  reg.register(
+    new CommandItem('zed:toggle-sidebar', 'Toggle IDE Sidebar', 'View')
+  );
+  reg.register(
+    new CommandItem('zed:toggle-bottom', 'Toggle Bottom Panel', 'View')
+  );
+  reg.register(
+    new CommandItem('zed:save', 'Save Active File', 'File', 'Mod+S')
+  );
+  reg.register(
+    new CommandItem('zed:prefs', 'Open Workbench Preferences...', 'Settings')
+  );
+  return reg;
+}
+
+/**
+ * Pure UI shell for Wave 4 Track C Zed Workbench & Desktop Explorer.
+ */
+export class ZedWorkbenchShell extends View {
+  @signal var #mode: ZedWorkspaceMode;
+  @signal var #paletteOpen: boolean = false;
+
+  #dataset = createProjectDataset();
+  #prefs = new ZedPreferences();
+  #commands = buildZedCommands();
+  #toasts = new ToastHost(ToastPlacement.BottomRight);
+  var #modeSwitcher: SegmentedControl | null = null;
+  var #prefsDialog: PreferencesDialog | null = null;
+  var #ide: IdeWorkspace | null = null;
+  var #explorer: ExplorerWorkspace | null = null;
+
+  new(initialMode: ZedWorkspaceMode = ZedWorkspaceMode.Ide) : #mode = initialMode, super() {
+    this.#prefsDialog = new PreferencesDialog(
+      this.#prefs,
+      (updated) => {
+        (this.#ide as IdeWorkspace).applyPreferences(updated);
+        (this.#explorer as ExplorerWorkspace).applyPreferences(updated);
+      },
+      (title, desc) => {
+        this.#showToast(title, desc, ToastTone.Success);
+      }
+    );
+
+    this.#ide = new IdeWorkspace(
+      this.#dataset,
+      this.#prefs,
+      (title, desc) => {
+        this.#showToast(title, desc, ToastTone.Info);
+      },
+      () => {
+        this.#paletteOpen = true;
+      },
+      () => {
+        (this.#prefsDialog as PreferencesDialog).open();
+      },
+      () => {
+        this.setMode(ZedWorkspaceMode.Explorer);
+      }
+    );
+
+    this.#explorer = new ExplorerWorkspace(
+      this.#prefs,
+      (title, desc) => {
+        this.#showToast(title, desc, ToastTone.Info);
+      },
+      (fileId) => {
+        this.setMode(ZedWorkspaceMode.Ide);
+        (this.#ide as IdeWorkspace).openFile(fileId);
+      },
+      () => {
+        (this.#prefsDialog as PreferencesDialog).open();
+      }
+    );
+
+    let modeOptions: Array<SegmentOption> = [
+      { value: 'ide', label: 'IDE Workbench', icon: iconCode },
+      { value: 'explorer', label: 'Explorer & Settings', icon: iconColumns }
+    ];
+
+    let modeStr = if (this.#mode
+      == ZedWorkspaceMode.Explorer) 'explorer' else 'ide';
+    this.#modeSwitcher = new SegmentedControl(
+      modeOptions,
+      modeStr,
+      [],
+      false,
+      (next) => {
+        if (next == 'explorer') {
+          this.setMode(ZedWorkspaceMode.Explorer);
+        } else {
+          this.setMode(ZedWorkspaceMode.Ide);
+        }
+      },
+      null,
+      ControlSize.Sm,
+      false,
+      'Zed workspace mode'
+    );
+  }
+
+  mode: ZedWorkspaceMode {
+    get {
+      return this.#mode;
+    }
+  }
+
+  ide: IdeWorkspace {
+    get {
+      return this.#ide as IdeWorkspace;
+    }
+  }
+
+  explorer: ExplorerWorkspace {
+    get {
+      return this.#explorer as ExplorerWorkspace;
+    }
+  }
+
+  preferencesDialog: PreferencesDialog {
+    get {
+      return this.#prefsDialog as PreferencesDialog;
+    }
+  }
+
+  toasts: ToastHost {
+    get {
+      return this.#toasts;
+    }
+  }
+
+  /** Switch active sub-workspace between `Ide` and `Explorer`. */
+  setMode(next: ZedWorkspaceMode): void {
+    this.#mode = next;
+    (this.#modeSwitcher as SegmentedControl).value = if (next
+      == ZedWorkspaceMode.Explorer) 'explorer' else 'ide';
+  }
+
+  /** Open the local Zed CommandPalette overlay. */
+  openCommandPalette(): void {
+    this.#paletteOpen = true;
+  }
+
+  #showToast(title: String, desc: String | null, tone: ToastTone): void {
+    this.#toasts.show(title, desc, tone, 2600);
+  }
+
+  #executeCommand(cmd: CommandItem): void {
+    let ide = this.#ide as IdeWorkspace;
+    let id = cmd.id;
+    if (id == 'zed:mode-ide') {
+      this.setMode(ZedWorkspaceMode.Ide);
+      return;
+    }
+    if (id == 'zed:mode-explorer') {
+      this.setMode(ZedWorkspaceMode.Explorer);
+      return;
+    }
+    if (id == 'zed:open-main') {
+      this.setMode(ZedWorkspaceMode.Ide);
+      ide.openFile('src/main.zena');
+      return;
+    }
+    if (id == 'zed:open-theme') {
+      this.setMode(ZedWorkspaceMode.Ide);
+      ide.openFile('src/theme.zena');
+      return;
+    }
+    if (id == 'zed:open-pkg') {
+      this.setMode(ZedWorkspaceMode.Ide);
+      ide.openFile('zena-package.json');
+      return;
+    }
+    if (id == 'zed:open-readme') {
+      this.setMode(ZedWorkspaceMode.Ide);
+      ide.openFile('README.md');
+      return;
+    }
+    if (id == 'zed:problems') {
+      this.setMode(ZedWorkspaceMode.Ide);
+      ide.showProblemsTab();
+      return;
+    }
+    if (id == 'zed:terminal') {
+      this.setMode(ZedWorkspaceMode.Ide);
+      ide.showTerminalTab();
+      return;
+    }
+    if (id == 'zed:toggle-sidebar') {
+      this.setMode(ZedWorkspaceMode.Ide);
+      ide.toggleSidebar();
+      return;
+    }
+    if (id == 'zed:toggle-bottom') {
+      this.setMode(ZedWorkspaceMode.Ide);
+      ide.toggleBottomPanel();
+      return;
+    }
+    if (id == 'zed:save') {
+      ide.saveActiveFile();
+      return;
+    }
+    if (id == 'zed:prefs') {
+      (this.#prefsDialog as PreferencesDialog).open();
+    }
+  }
+
+  build(): TemplateInstance {
+    let switcher = this.#modeSwitcher as SegmentedControl;
+    let prefsDlg = this.#prefsDialog as PreferencesDialog;
+    let ide = this.#ide as IdeWorkspace;
+    let explorer = this.#explorer as ExplorerWorkspace;
+    return @ui Box {
+      style: sectionFrameStyle,
+      role: Role.Region,
+      ariaLabel: 'Zed Workbench section',
+
+      Box {
+        style: modeBarStyle,
+
+        $(switcher)
+        HStack(8.0, Align.Center) {
+          ButtonView(
+            'Preferences',
+            () => {
+              prefsDlg.open();
+            },
+            ButtonVariant.Outline,
+            ControlSize.Sm,
+            iconSliders
+          )
+          ButtonView(
+            'Commands',
+            () => {
+              this.#paletteOpen = true;
+            },
+            ButtonVariant.Outline,
+            ControlSize.Sm,
+            iconCommand
+          )
+          Kbd('Mod+Shift+P', KbdSize.Sm)
+        }
+      }
+      Box {
+        style: outletStyle,
+
+        $(if (this.#mode == ZedWorkspaceMode.Ide) {
+          ide;
+        } else {
+          explorer;
+        })
+      }
+      $(prefsDlg)
+      CommandPalette(
+        this.#commands,
+        this.#paletteOpen,
+        (isOpen) => {
+          this.#paletteOpen = isOpen;
+        },
+        (cmd) => {
+          this.#executeCommand(cmd);
+        },
+        'Mod+Shift+P',
+        'Run Zed workspace or Explorer command...',
+        'No matching command',
+        true,
+        true,
+        true,
+        false,
+        null,
+        0 as u32,
+        none,
+        withAlpha(black, 0.45 as f32)
+      ) { open: $(this.#paletteOpen) }
+      $(this.#toasts)
+    };
+  }
+}

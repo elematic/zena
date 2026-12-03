@@ -1,0 +1,681 @@
+/**
+ * Collapsible containers: `Disclosure` (summary + chevron + collapsible body)
+ * and `Accordion` (single- or multi-expand coordinated group with keyboard
+ * arrow traversal).
+ */
+
+import {HashMap, HashSet} from 'zena:collections';
+import {signal} from 'zena:signals';
+import {Orientation, RovingFocus} from '../../interaction.zena';
+import {
+  Align,
+  Axis,
+  Box,
+  Cursor,
+  DirectiveResult,
+  Justify,
+  KeyAnswer,
+  Role,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  WhiteSpace,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cacheBy,
+  cornerRadiusProp,
+  disabled,
+  expanded,
+  full,
+  gte,
+  hovered,
+  lte,
+  prefersHighContrast,
+  pressed,
+  repeat,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+  hostNode,
+} from '../../ui.zena';
+import {controlHeightMd} from '../../tokens/density.zena';
+import {
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  focusRingStyle,
+  fontSizeMd,
+  fontSizeSm,
+  itemBgActive,
+  itemBgHover,
+  radiusMd,
+  surfaceCanvas,
+  surfaceRaised,
+  textDisabled,
+  textMuted,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {iconChevronDown, iconChevronRight} from '../../icons/paths.zena';
+import {Icon, IconSize, IconSource} from '../media/icon.zena';
+import {
+  DetachedSlot,
+  HairlineRule,
+  LayoutContent,
+  mergeLayoutStyle,
+  renderOptionalIcon,
+  resolveLayoutContent,
+  resolveOptionalContent,
+} from './common.zena';
+
+let disclosureOuterStyle = Style {
+  axis: Axis.Column,
+  align: Align.Stretch,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let summaryTriggerStyle = Style {
+  ...focusRingStyle,
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  gap: 8.0,
+  padding: { x: 12.0, y: 10.0 },
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  shrink: 0.0,
+
+  useProp(textColorProp, textPrimary)
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 8.0, y: 6.0 }, gap: 6.0 }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 16.0, y: 12.0 }, gap: 10.0 }
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+  }
+  When(pressed) {
+    useProp(backgroundProp, itemBgActive)
+  }
+  When(disabled) {
+    cursor: Cursor.Default,
+
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let summaryLeftStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 8.0,
+  grow: 1.0,
+  shrink: 1.0
+};
+
+let summaryTitleStyle = Style {
+  fontWeight: 600,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 1.0,
+
+  useProp(textSizeProp, fontSizeMd)
+};
+
+let disclosureBodyStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { x: 12.0, y: 10.0 },
+
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 8.0, y: 8.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 16.0, y: 14.0 } }
+};
+
+/**
+ * Collapsible section with a focusable summary row, chevron indicator, and
+ * slotted body whose state persists across collapse/expand transitions.
+ */
+export class Disclosure extends View {
+  @signal var #summary: String;
+  @signal var #open: boolean;
+  @signal var #icon: IconSource | null;
+  @signal var #trailing: LayoutContent | null;
+  @signal var #disabled: boolean;
+  @signal var #style: Style | null;
+
+  var #onOpenChange: ((open: boolean) => void) | null;
+  #detachedBody = new DetachedSlot(disclosureBodyStyle);
+
+  new(summary: String = '', open: boolean = false, onOpenChange: ((open: boolean) => void) | null = null, icon: IconSource | null = null, trailing: LayoutContent | null = null, disabled: boolean = false, style: Style | null = null) : #summary = summary, #open = open, #onOpenChange = onOpenChange, #icon = icon, #trailing = trailing, #disabled = disabled, #style = style, super() {}
+
+  icon: IconSource | null {
+    get {
+      return this.#icon;
+    }
+    set(v) {
+      this.#icon = v;
+    }
+  }
+
+  trailing: LayoutContent | null {
+    get {
+      return this.#trailing;
+    }
+    set(v) {
+      this.#trailing = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  summary: String {
+    get {
+      return this.#summary;
+    }
+    set(v) {
+      this.#summary = v;
+    }
+  }
+
+  open: boolean {
+    get {
+      return this.#open;
+    }
+    set(v) {
+      this.#open = v;
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+    }
+  }
+
+  onOpenChange: ((open: boolean) => void) | null {
+    get {
+      return this.#onOpenChange;
+    }
+    set(v) {
+      this.#onOpenChange = v;
+    }
+  }
+
+  /** Toggle open state unless disabled. */
+  toggle(): void {
+    if (this.#disabled) {
+      return;
+    }
+    let next = !this.#open;
+    let cb = this.#onOpenChange;
+    if (cb != null) {
+      cb(next);
+    } else {
+      this.#open = next;
+    }
+  }
+
+  #bodySlotNode(): DirectiveResult {
+    if (!this.#open) {
+      this.#detachedBody.pause();
+      return hostNode(null);
+    }
+    let node = this.#detachedBody.ensureNode(this._projectedChildren());
+    this.#detachedBody.resume();
+    return hostNode(node);
+  }
+
+  #renderSummaryInner(): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        width: full,
+        axis: Axis.Row,
+        align: Align.Center,
+        justify: Justify.SpaceBetween,
+        gap: 8.0
+      },
+
+      Box {
+        style: summaryLeftStyle,
+
+        Icon {
+          icon: $(if (this.#open) iconChevronDown else iconChevronRight),
+          size: IconSize.Sm
+        }
+        $(renderOptionalIcon(this.#icon, IconSize.Sm))
+        Text($(this.#summary)) { style: summaryTitleStyle }
+      }
+      $(resolveOptionalContent(this.#trailing))
+    };
+  }
+
+  #renderSummaryTrigger(): TemplateInstance {
+    if (this.#disabled) {
+      return @ui Box {
+        style: summaryTriggerStyle,
+        focusable: false,
+        role: Role.Button,
+        ariaLabel: $(this.#summary),
+        tags: $(if (this.#open) [disabled, expanded] else [disabled]),
+
+        $(this.#renderSummaryInner())
+      };
+    }
+    return @ui Box {
+      style: summaryTriggerStyle,
+      focusable: true,
+      role: Role.Button,
+      ariaLabel: $(this.#summary),
+      tags: $(if (this.#open) [expanded] else []),
+      onDown: () => {
+        this.toggle();
+      },
+      onKey: (event) => {
+        if (event.down && (event.key == 'Enter' || event.key == ' ')) {
+          this.toggle();
+          return KeyAnswer.Used;
+        }
+        return KeyAnswer.Pass;
+      },
+
+      $(this.#renderSummaryInner())
+    };
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(mergeLayoutStyle(disclosureOuterStyle, this.#style)),
+
+      $(this.#renderSummaryTrigger())
+      $(if (this.#open) {
+        @ui HairlineRule {};
+      } else {
+        null;
+      })
+      Box {
+        style: Style { width: full, axis: Axis.Column, align: Align.Stretch },
+
+        $(this.#bodySlotNode())
+      }
+    };
+  }
+
+  dispose(): void {
+    this.#detachedBody.dispose();
+    super.dispose();
+  }
+}
+
+/** Section item inside an `Accordion`. */
+export class AccordionItem(id: String, title: String, content: LayoutContent, icon: IconSource | null = null, isDisabled: boolean = false)
+
+let accordionOuterStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let accordionHeaderTextStyle = Style {
+  fontWeight: 600,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 1.0,
+
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let accordionBodyStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { x: 12.0, y: 10.0 },
+
+  useProp(backgroundProp, surfaceCanvas)
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 8.0, y: 8.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 16.0, y: 12.0 } }
+};
+
+final class AccordionSectionView extends View {
+  #item: AccordionItem;
+  #index: i32;
+  #isFirst: boolean;
+  #isOpen: () => boolean;
+  #onToggle: (id: String, index: i32) => void;
+  #onKeyNav: (index: i32, key: String) => boolean;
+
+  new(item: AccordionItem, index: i32, isFirst: boolean, isOpen: () => boolean, onToggle: (id: String, index: i32) => void, onKeyNav: (index: i32, key: String) => boolean) : #item = item, #index = index, #isFirst = isFirst, #isOpen = isOpen, #onToggle = onToggle, #onKeyNav = onKeyNav, super() {}
+
+  #renderHeaderInner(item: AccordionItem): TemplateInstance {
+    return @ui Box {
+      style: summaryLeftStyle,
+
+      Icon {
+        icon: $(if (this.#isOpen()) iconChevronDown else iconChevronRight),
+        size: IconSize.Sm
+      }
+      $(renderOptionalIcon(item.icon, IconSize.Sm))
+      Text(item.title) { style: accordionHeaderTextStyle }
+    };
+  }
+
+  #renderSectionTrigger(item: AccordionItem): TemplateInstance {
+    if (item.isDisabled) {
+      return @ui Box {
+        style: summaryTriggerStyle,
+        focusable: false,
+        role: Role.Button,
+        ariaLabel: item.title,
+        tags: $(if (this.#isOpen()) [disabled, expanded] else [disabled]),
+
+        $(this.#renderHeaderInner(item))
+      };
+    }
+    return @ui Box {
+      style: summaryTriggerStyle,
+      focusable: true,
+      role: Role.Button,
+      ariaLabel: item.title,
+      tags: $(if (this.#isOpen()) [expanded] else []),
+      onDown: () => {
+        this.#onToggle(item.id, this.#index);
+      },
+      onKey: (event) => {
+        if (!event.down) {
+          return KeyAnswer.Pass;
+        }
+        if (event.key == 'Enter' || event.key == ' ') {
+          this.#onToggle(item.id, this.#index);
+          return KeyAnswer.Used;
+        }
+        if (this.#onKeyNav(this.#index, event.key)) {
+          return KeyAnswer.Used;
+        }
+        return KeyAnswer.Pass;
+      },
+
+      $(this.#renderHeaderInner(item))
+    };
+  }
+
+  build(): TemplateInstance {
+    let item = this.#item;
+    return @ui Box {
+      style: Style {
+        width: full,
+        axis: Axis.Column,
+        align: Align.Stretch,
+        shrink: 0.0
+      },
+
+      $(if (!this.#isFirst) {
+        @ui HairlineRule {};
+      } else {
+        null;
+      })
+      $(this.#renderSectionTrigger(item))
+      $(cacheBy(
+        if (this.#isOpen()) 1 else 0,
+        () => {
+          if (!this.#isOpen()) {
+            return null;
+          }
+          return @ui Box {
+            style: Style {
+              width: full,
+              axis: Axis.Column,
+              align: Align.Stretch
+            },
+
+            HairlineRule {}
+            Box {
+              style: accordionBodyStyle,
+
+              $(resolveLayoutContent(item.content))
+            }
+          };
+        }
+      ))
+    };
+  }
+}
+
+/**
+ * Coordinated group of collapsible sections supporting single-expand
+ * (`allowMultiple = false`) or multi-expand mode and `RovingFocus` keyboard
+ * navigation across section headers.
+ */
+export class Accordion extends View {
+  @signal var #items: Array<AccordionItem>;
+  @signal var #allowMultiple: boolean;
+  @signal var #version: i32 = 0;
+  @signal var #style: Style | null;
+
+  #expanded = new HashSet<String>();
+  var #controlledIds: Array<String> | null;
+  var #onChange: ((expandedIds: Array<String>) => void) | null;
+  #roving = new RovingFocus(0, Orientation.Vertical, true, 0);
+  #sections = new HashMap<String, AccordionSectionView>();
+
+  new(items: Array<AccordionItem> = [], allowMultiple: boolean = false, defaultExpanded: Array<String> = [], expandedIds: Array<String> | null = null, onChange: ((expandedIds: Array<String>) => void) | null = null, style: Style | null = null) : #items = items, #allowMultiple = allowMultiple, #controlledIds = expandedIds, #onChange = onChange, #style = style, super() {
+    if (expandedIds != null) {
+      for (let id in expandedIds) {
+        this.#expanded.add(id);
+      }
+    } else {
+      for (let id in defaultExpanded) {
+        this.#expanded.add(id);
+        if (!allowMultiple) {
+          break;
+        }
+      }
+    }
+    this.#syncRoving();
+  }
+
+  allowMultiple: boolean {
+    get {
+      return this.#allowMultiple;
+    }
+    set(v) {
+      this.#allowMultiple = v;
+    }
+  }
+
+  defaultExpanded: Array<String> {
+    get {
+      return this.#snapshotExpanded();
+    }
+    set(v) {
+      this.#expanded.clear();
+      for (let id in v) {
+        this.#expanded.add(id);
+        if (!this.#allowMultiple) {
+          break;
+        }
+      }
+      this.#version += 1;
+    }
+  }
+
+  onChange: ((expandedIds: Array<String>) => void) | null {
+    get {
+      return this.#onChange;
+    }
+    set(v) {
+      this.#onChange = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  items: Array<AccordionItem> {
+    get {
+      return this.#items;
+    }
+    set(v) {
+      this.#items = v;
+      this.#syncRoving();
+    }
+  }
+
+  expandedIds: Array<String> | null {
+    get {
+      return this.#controlledIds;
+    }
+    set(v) {
+      this.#controlledIds = v;
+      this.#expanded.clear();
+      if (v != null) {
+        for (let id in v) {
+          this.#expanded.add(id);
+        }
+      }
+      this.#version += 1;
+    }
+  }
+
+  /** Whether section `id` is currently expanded. */
+  isExpanded(id: String): boolean {
+    let _v = this.#version;
+    return this.#expanded.has(id);
+  }
+
+  #syncRoving(): void {
+    this.#roving.setCount(this.#items.length);
+    for (let i in 0..this.#items.length) {
+      this.#roving.setDisabled(i, this.#items[i].isDisabled);
+    }
+  }
+
+  #snapshotExpanded(): Array<String> {
+    let out = new GrowableArray<String>();
+    for (let item in this.#items) {
+      if (this.#expanded.has(item.id)) {
+        out.push(item.id);
+      }
+    }
+    return out.toArray();
+  }
+
+  #toggle(id: String, index: i32): void {
+    this.#roving.setActive(index);
+    let wasOpen = this.#expanded.has(id);
+    if (this.#controlledIds != null) {
+      let next = new GrowableArray<String>();
+      if (this.#allowMultiple) {
+        for (let item in this.#items) {
+          let keep = if (item.id
+            == id) !wasOpen else this.#expanded.has(item.id);
+          if (keep) {
+            next.push(item.id);
+          }
+        }
+      } else if (!wasOpen) {
+        next.push(id);
+      }
+      let cb = this.#onChange;
+      if (cb != null) {
+        cb(next.toArray());
+      }
+      return;
+    }
+
+    if (!this.#allowMultiple) {
+      this.#expanded.clear();
+      if (!wasOpen) {
+        this.#expanded.add(id);
+      }
+    } else if (wasOpen) {
+      this.#expanded.delete(id);
+    } else {
+      this.#expanded.add(id);
+    }
+    this.#version += 1;
+    let cb = this.#onChange;
+    if (cb != null) {
+      cb(this.#snapshotExpanded());
+    }
+  }
+
+  #handleKeyNav(index: i32, key: String): boolean {
+    this.#syncRoving();
+    this.#roving.setActive(index);
+    if (let (true, nextIdx) = this.#roving.handleKeyName(key)) {
+      if (nextIdx >= 0 && nextIdx < this.#items.length) {
+        let nextItem = this.#items[nextIdx];
+        if (let (true, sec) = this.#sections.get(nextItem.id)) {
+          sec.focusAt(
+            if (this.#items.length > 0 && nextIdx > 0) 2 as u32 else 1 as u32
+          );
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  build(): TemplateInstance {
+    this.#syncRoving();
+    return @ui Box {
+      style: $(mergeLayoutStyle(accordionOuterStyle, this.#style)),
+      role: Role.Region,
+
+      $(repeat(
+        this.#items,
+        (item) => item.id,
+        (item) => {
+          var idx = 0;
+          for (let k in 0..this.#items.length) {
+            if (this.#items[k].id == item.id) {
+              idx = k;
+              break;
+            }
+          }
+          let sec = new AccordionSectionView(
+            item,
+            idx,
+            idx == 0,
+            () => this.isExpanded(item.id),
+            (id, i) => this.#toggle(id, i),
+            (i, k) => this.#handleKeyNav(i, k)
+          );
+          this.#sections[item.id] = sec;
+          return sec;
+        }
+      ))
+    };
+  }
+}

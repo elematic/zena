@@ -1,0 +1,1056 @@
+/**
+ * Block prose views (`Heading`, `Paragraph`, `Blockquote`, `BulletList`,
+ * `OrderedList`, `ListItem`, `DescriptionList`, `DescriptionTerm`,
+ * `DescriptionDetails`, and `Divider`) wired to Tier 2 theme and density
+ * tokens.
+ */
+
+import {None, Option, Some, none} from 'zena:core';
+import {Effect, signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  Flow,
+  Justify,
+  Role,
+  Slot,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  full,
+  gapProp,
+  gte,
+  lte,
+  px,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {controlHeightMd, gapTight} from '../../tokens/density.zena';
+import {
+  accentFillSolid,
+  accentStrokeStrong,
+  accentTextOnSolid,
+  borderDefault,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  fontSize2xl,
+  fontSize3xl,
+  fontSizeLg,
+  fontSizeMd,
+  fontSizeSm,
+  fontSizeXl,
+  fontSizeXs,
+  radiusSm,
+  surfaceRaised,
+  surfaceSunken,
+  textMuted,
+  textPrimary,
+  textSecondary,
+} from '../../tokens/theme.zena';
+import {Icon, IconSize} from '../media/icon.zena';
+import {iconCheck} from '../../icons/paths.zena';
+
+function mergeStyles(base: Style, extra: Style | null) {
+  if (extra != null) {
+    return Style { ...base, ...extra };
+  }
+  return base;
+}
+
+function clampHeadingLevel(level: i32): i32 {
+  if (level < 1) {
+    return 1;
+  }
+  if (level > 6) {
+    return 6;
+  }
+  return level;
+}
+
+let h1Style = Style {
+  width: full,
+  fontWeight: 700,
+  lineHeight: 1.2,
+  shrink: 0.0,
+
+  useProp(textSizeProp, fontSize3xl)
+  useProp(textColorProp, textPrimary)
+};
+
+let h2Style = Style {
+  width: full,
+  fontWeight: 700,
+  lineHeight: 1.25,
+  shrink: 0.0,
+
+  useProp(textSizeProp, fontSize2xl)
+  useProp(textColorProp, textPrimary)
+};
+
+let h3Style = Style {
+  width: full,
+  fontWeight: 600,
+  lineHeight: 1.3,
+  shrink: 0.0,
+
+  useProp(textSizeProp, fontSizeXl)
+  useProp(textColorProp, textPrimary)
+};
+
+let h4Style = Style {
+  width: full,
+  fontWeight: 600,
+  lineHeight: 1.35,
+  shrink: 0.0,
+
+  useProp(textSizeProp, fontSizeLg)
+  useProp(textColorProp, textPrimary)
+};
+
+let h5Style = Style {
+  width: full,
+  fontWeight: 600,
+  lineHeight: 1.4,
+  shrink: 0.0,
+
+  useProp(textSizeProp, fontSizeMd)
+  useProp(textColorProp, textPrimary)
+};
+
+let h6Style = Style {
+  width: full,
+  fontWeight: 600,
+  lineHeight: 1.4,
+  shrink: 0.0,
+
+  useProp(textSizeProp, fontSizeSm)
+  useProp(textColorProp, textSecondary)
+};
+
+function headingBaseStyle(level: i32) {
+  return match (clampHeadingLevel(level)) {
+    case 1: h1Style
+    case 2: h2Style
+    case 3: h3Style
+    case 4: h4Style
+    case 5: h5Style
+    case _: h6Style
+  };
+}
+
+/**
+ * Semantic heading (`Role.Heading`, `ariaLevel` 1..6) accepting either plain
+ * `text` or slotted inline flow children (`Strong`, `Emphasis`, `Link`).
+ */
+export class Heading extends View {
+  @signal var #text: String;
+  @signal var #level: i32;
+  @signal var #style: Style | null;
+
+  new(text: String = '', level: i32 = 1, style: Style | null = null) : #text = text, #level = level, #style = style, super() {}
+
+  /** Heading text when not projecting inline children. */
+  text: String {
+    get {
+      return this.#text;
+    }
+    set(v) {
+      this.#text = v;
+    }
+  }
+
+  /** Heading outline level in `1..6` (clamped). */
+  level: i32 {
+    get {
+      return this.#level;
+    }
+    set(v) {
+      this.#level = v;
+    }
+  }
+
+  /** Optional extra `Style` merged onto the heading element. */
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  #effectiveStyle(): Style {
+    return mergeStyles(headingBaseStyle(this.#level), this.#style);
+  }
+
+  build(): TemplateInstance {
+    let proj = this._projectedChildren();
+    if (proj != null && proj.length > 0 && this.#text.isEmpty) {
+      return @ui Flow {
+        style: $(this.#effectiveStyle()),
+        role: Role.Heading,
+        ariaLevel: $(clampHeadingLevel(this.#level) as u8),
+
+        Slot {}
+      };
+    }
+    return @ui Text(
+      $(this.#text)
+    ) {
+      style: $(this.#effectiveStyle()),
+      role: Role.Heading,
+      ariaLevel: $(clampHeadingLevel(this.#level) as u8)
+    };
+  }
+}
+
+let paragraphBaseStyle = Style {
+  width: full,
+  fontWeight: 400,
+  lineHeight: 1.55,
+  shrink: 0.0,
+
+  useProp(textSizeProp, fontSizeMd)
+  useProp(textColorProp, textPrimary)
+};
+
+/**
+ * Body prose paragraph accepting either plain `text` or slotted inline flow
+ * children (`Strong`, `Emphasis`, `InlineCode`, `Link`, etc.).
+ */
+export class Paragraph extends View {
+  @signal var #text: String;
+  @signal var #style: Style | null;
+
+  new(text: String = '', style: Style | null = null) : #text = text, #style = style, super() {}
+
+  /** Plain paragraph text when not projecting inline children. */
+  text: String {
+    get {
+      return this.#text;
+    }
+    set(v) {
+      this.#text = v;
+    }
+  }
+
+  /** Optional extra `Style` merged onto the paragraph element. */
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  build(): TemplateInstance {
+    let proj = this._projectedChildren();
+    if (proj != null && proj.length > 0 && this.#text.isEmpty) {
+      return @ui Flow {
+        style: $(mergeStyles(paragraphBaseStyle, this.#style)),
+
+        Slot {}
+      };
+    }
+    return @ui Text(
+      $(this.#text)
+    ) { style: $(mergeStyles(paragraphBaseStyle, this.#style)) };
+  }
+}
+
+/** Border stripe tone for `Blockquote`. */
+export enum BlockquoteTone {
+  Accent,
+  Neutral
+}
+
+let blockquoteAccentStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  shrink: 0.0,
+  gap: 6.0,
+  padding: { x: 14.0, y: 10.0 },
+  borderWidths: { top: 0.0, right: 0.0, bottom: 0.0, left: 3.0 },
+  cornerRadii: {
+    topLeft: 0.0,
+    bottomLeft: 0.0,
+    topRight: 6.0,
+    bottomRight: 6.0
+  },
+
+  useProp(backgroundProp, surfaceSunken)
+  useProp(borderColorProp, accentStrokeStrong)
+  useProp(textColorProp, textSecondary)
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 10.0, y: 7.0 }, gap: 4.0 }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 18.0, y: 12.0 }, gap: 8.0 }
+};
+
+let blockquoteNeutralStyle = Style {
+  ...blockquoteAccentStyle,
+
+  useProp(borderColorProp, borderStrong)
+};
+
+let blockquoteTextStyle = Style {
+  width: full,
+  fontWeight: 400,
+  lineHeight: 1.5,
+  shrink: 0.0,
+
+  useProp(textSizeProp, fontSizeMd)
+  useProp(textColorProp, textSecondary)
+};
+
+/**
+ * Quoted prose block with a 3px left border stripe, sunken surface tint, and
+ * secondary text hierarchy. Accepts either plain `text` or slotted blocks.
+ */
+export class Blockquote extends View {
+  @signal var #text: String;
+  @signal var #tone: BlockquoteTone;
+  @signal var #style: Style | null;
+
+  new(text: String = '', tone: BlockquoteTone = BlockquoteTone.Accent, style: Style | null = null) : #text = text, #tone = tone, #style = style, super() {}
+
+  /** Quoted text when not projecting child blocks. */
+  text: String {
+    get {
+      return this.#text;
+    }
+    set(v) {
+      this.#text = v;
+    }
+  }
+
+  /** Left border stripe tone (`Accent` or `Neutral`). */
+  tone: BlockquoteTone {
+    get {
+      return this.#tone;
+    }
+    set(v) {
+      this.#tone = v;
+    }
+  }
+
+  /** Optional extra `Style` merged onto the blockquote container. */
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  #effectiveStyle(): Style {
+    let base = if (this.#tone == BlockquoteTone.Neutral) {
+      blockquoteNeutralStyle;
+    } else {
+      blockquoteAccentStyle;
+    };
+    return mergeStyles(base, this.#style);
+  }
+
+  build(): TemplateInstance {
+    let proj = this._projectedChildren();
+    if (proj != null && proj.length > 0 && this.#text.isEmpty) {
+      return @ui Box {
+        style: $(this.#effectiveStyle()),
+
+        Slot {}
+      };
+    }
+    return @ui Box {
+      style: $(this.#effectiveStyle()),
+
+      Text($(this.#text)) { style: blockquoteTextStyle }
+    };
+  }
+}
+
+let listContainerStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  shrink: 0.0,
+  gap: 6.0,
+
+  useProp(gapProp, gapTight)
+};
+
+let listItemMarkerStyle = Style {
+  width: px(20.0),
+  shrink: 0.0,
+  fontWeight: 500,
+  lineHeight: 1.5,
+
+  useProp(textSizeProp, fontSizeMd)
+  useProp(textColorProp, textMuted)
+};
+
+let taskCheckboxCheckedStyle = Style {
+  width: px(15.0),
+  height: px(15.0),
+  margin: { top: 3.0, right: 5.0 },
+  justify: Justify.Center,
+  align: Align.Center,
+  shrink: 0.0,
+
+  useProp(backgroundProp, accentFillSolid)
+  useProp(borderColorProp, accentFillSolid)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusSm)
+  useProp(textColorProp, accentTextOnSolid)
+};
+
+let taskCheckboxUncheckedStyle = Style {
+  width: px(15.0),
+  height: px(15.0),
+  margin: { top: 3.0, right: 5.0 },
+  justify: Justify.Center,
+  align: Align.Center,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderDefault)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusSm)
+};
+
+let listItemBodyStyle = Style {
+  grow: 1.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 4.0
+};
+
+let listItemTextStyle = Style {
+  width: full,
+  fontWeight: 400,
+  lineHeight: 1.5,
+  shrink: 0.0,
+
+  useProp(textSizeProp, fontSizeMd)
+  useProp(textColorProp, textPrimary)
+};
+
+function defaultBulletForDepth(depth: i32) {
+  let d = if (depth < 0) 0 else depth;
+  let mod = d % 3;
+  if (mod == 1) {
+    return '◦';
+  }
+  if (mod == 2) {
+    return '▪';
+  }
+  return '•';
+}
+
+let listItemRowDepth0Style = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Start,
+  gap: 6.0,
+  shrink: 0.0,
+  padding: { left: 0.0 }
+};
+
+let listItemRowDepth1Style = Style {
+  ...listItemRowDepth0Style,
+  padding: { left: 18.0 }
+};
+
+let listItemRowDepth2Style = Style {
+  ...listItemRowDepth0Style,
+  padding: { left: 36.0 }
+};
+
+let listItemRowDepth3Style = Style {
+  ...listItemRowDepth0Style,
+  padding: { left: 54.0 }
+};
+
+let listItemRowDepth4Style = Style {
+  ...listItemRowDepth0Style,
+  padding: { left: 72.0 }
+};
+
+let listItemRowDepth5Style = Style {
+  ...listItemRowDepth0Style,
+  padding: { left: 90.0 }
+};
+
+function listItemRowStyleForDepth(depth: i32) {
+  let d = if (depth <= 0) 0 else if (depth >= 5) 5 else depth;
+  return match (d) {
+    case 0: listItemRowDepth0Style
+    case 1: listItemRowDepth1Style
+    case 2: listItemRowDepth2Style
+    case 3: listItemRowDepth3Style
+    case 4: listItemRowDepth4Style
+    case _: listItemRowDepth5Style
+  };
+}
+
+/**
+ * List item (`Role.ListItem`) supporting nested `depth` indentation, explicit or
+ * parent-assigned ordered `marker`s, GFM task-list checkboxes (`checked`), and
+ * either plain `text` or slotted rich/nested children.
+ */
+export class ListItem extends View {
+  @signal var #text: String;
+  @signal var #marker: String | null;
+  @signal var #autoMarker: String | null = null;
+  @signal var #depth: i32;
+  @signal var #checked: Option<boolean>;
+  @signal var #style: Style | null;
+
+  new(text: String = '', marker: String | null = null, depth: i32 = 0, checked: Option<boolean> = none, style: Style | null = null) : #text = text, #marker = marker, #depth = depth, #checked = checked, #style = style, super() {}
+
+  /** Item text when not projecting child blocks/inlines. */
+  text: String {
+    get {
+      return this.#text;
+    }
+    set(v) {
+      this.#text = v;
+    }
+  }
+
+  /** Explicit marker override (e.g. `'•'` or `'1.'`); `null` uses auto/default. */
+  marker: String | null {
+    get {
+      return this.#marker;
+    }
+    set(v) {
+      this.#marker = v;
+    }
+  }
+
+  /** Zero-based nesting depth controlling left indentation and `ariaLevel`. */
+  depth: i32 {
+    get {
+      return this.#depth;
+    }
+    set(v) {
+      this.#depth = v;
+    }
+  }
+
+  /** Optional GFM task checkbox state (`some(true)` checked, `some(false)` open, `none` normal item). */
+  checked: Option<boolean> {
+    get {
+      return this.#checked;
+    }
+    set(v) {
+      this.#checked = v;
+    }
+  }
+
+  /** Optional extra `Style` merged onto the item row. */
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  /** Internal helper called by `OrderedList` to assign sequential markers. */
+  setAutoMarker(value: String | null): void {
+    this.#autoMarker = value;
+  }
+
+  #effectiveMarker(): String {
+    return this.#marker
+      ?? this.#autoMarker
+      ?? defaultBulletForDepth(this.#depth);
+  }
+
+  #effectiveRowStyle(): Style {
+    return mergeStyles(listItemRowStyleForDepth(this.#depth), this.#style);
+  }
+
+  #ariaLevel(): u8 {
+    let lvl = if (this.#depth < 0) 1 else this.#depth + 1;
+    return lvl as u8;
+  }
+
+  build(): TemplateInstance {
+    let proj = this._projectedChildren();
+    let hasProjected = proj != null && proj.length > 0 && this.#text.isEmpty;
+
+    if (let Some {value as isChecked} = this.#checked) {
+      if (hasProjected) {
+        return @ui Box {
+          style: $(this.#effectiveRowStyle()),
+          role: Role.ListItem,
+          ariaLevel: $(this.#ariaLevel()),
+
+          Box {
+            style: $(if (isChecked) {
+              taskCheckboxCheckedStyle;
+            } else {
+              taskCheckboxUncheckedStyle;
+            }),
+
+            $(if (isChecked) {
+              @ui Icon(iconCheck, IconSize.Xs) {};
+            } else {
+              null;
+            })
+          }
+          Box {
+            style: listItemBodyStyle,
+
+            Slot {}
+          }
+        };
+      }
+      return @ui Box {
+        style: $(this.#effectiveRowStyle()),
+        role: Role.ListItem,
+        ariaLevel: $(this.#ariaLevel()),
+
+        Box {
+          style: $(if (isChecked) {
+            taskCheckboxCheckedStyle;
+          } else {
+            taskCheckboxUncheckedStyle;
+          }),
+
+          $(if (isChecked) {
+            @ui Icon(iconCheck, IconSize.Xs) {};
+          } else {
+            null;
+          })
+        }
+        Box {
+          style: listItemBodyStyle,
+
+          Text($(this.#text)) { style: listItemTextStyle }
+        }
+      };
+    }
+
+    if (hasProjected) {
+      return @ui Box {
+        style: $(this.#effectiveRowStyle()),
+        role: Role.ListItem,
+        ariaLevel: $(this.#ariaLevel()),
+
+        Text($(this.#effectiveMarker())) { style: listItemMarkerStyle }
+        Box {
+          style: listItemBodyStyle,
+
+          Slot {}
+        }
+      };
+    }
+
+    return @ui Box {
+      style: $(this.#effectiveRowStyle()),
+      role: Role.ListItem,
+      ariaLevel: $(this.#ariaLevel()),
+
+      Text($(this.#effectiveMarker())) { style: listItemMarkerStyle }
+      Box {
+        style: listItemBodyStyle,
+
+        Text($(this.#text)) { style: listItemTextStyle }
+      }
+    };
+  }
+}
+
+/** Unordered bullet list container (`Role.ItemList`). */
+export class BulletList extends View {
+  @signal var #style: Style | null;
+
+  new(style: Style | null = null) : #style = style, super() {}
+
+  /** Optional extra `Style` merged onto the list container. */
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(mergeStyles(listContainerStyle, this.#style)),
+      role: Role.ItemList,
+
+      Slot {}
+    };
+  }
+}
+
+/**
+ * Numbered list container (`Role.ItemList`) with customizable `start` index.
+ *
+ * Automatically numbers projected `ListItem` children whose `marker` is `null`.
+ */
+export class OrderedList extends View {
+  @signal var #start: i32;
+  @signal var #style: Style | null;
+  var #syncEffect: Effect | null = null;
+
+  new(start: i32 = 1, style: Style | null = null) : #start = start, #style = style, super() {}
+
+  /** Starting ordinal number for the first item (default `1`). */
+  start: i32 {
+    get {
+      return this.#start;
+    }
+    set(v) {
+      this.#start = v;
+    }
+  }
+
+  /** Optional extra `Style` merged onto the list container. */
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  #syncMarkers(): void {
+    let proj = this._projectedChildren();
+    if (proj == null) {
+      return;
+    }
+    var nextNum = this.#start;
+    for (let child in proj) {
+      if (child is ListItem) {
+        if (child.marker == null && child.checked is None) {
+          child.setAutoMarker(`${nextNum}.`);
+        }
+        nextNum += 1;
+      }
+    }
+  }
+
+  refresh(): void {
+    super.refresh();
+    if (this.#syncEffect == null) {
+      this.#syncEffect = new Effect(
+        () => {
+          this.#syncMarkers();
+        }
+      );
+    }
+  }
+
+  dispose(): void {
+    let eff = this.#syncEffect;
+    if (eff != null) {
+      this.#syncEffect = null;
+      eff.dispose();
+    }
+    super.dispose();
+  }
+
+  build(): TemplateInstance {
+    this.#syncMarkers();
+    return @ui Box {
+      style: $(mergeStyles(listContainerStyle, this.#style)),
+      role: Role.ItemList,
+
+      Slot {}
+    };
+  }
+}
+
+let descriptionListStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  shrink: 0.0,
+  gap: 6.0,
+
+  useProp(gapProp, gapTight)
+};
+
+let descriptionTermStyle = Style {
+  width: full,
+  fontWeight: 600,
+  lineHeight: 1.4,
+  shrink: 0.0,
+
+  useProp(textSizeProp, fontSizeSm)
+  useProp(textColorProp, textPrimary)
+};
+
+let descriptionDetailsContainerStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { left: 16.0, bottom: 4.0 },
+  gap: 4.0,
+  shrink: 0.0
+};
+
+let descriptionDetailsTextStyle = Style {
+  width: full,
+  fontWeight: 400,
+  lineHeight: 1.5,
+  shrink: 0.0,
+
+  useProp(textSizeProp, fontSizeSm)
+  useProp(textColorProp, textSecondary)
+};
+
+/** Term/definition list container (`Role.ItemList`). */
+export class DescriptionList extends View {
+  @signal var #style: Style | null;
+
+  new(style: Style | null = null) : #style = style, super() {}
+
+  /** Optional extra `Style` merged onto the description list container. */
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(mergeStyles(descriptionListStyle, this.#style)),
+      role: Role.ItemList,
+
+      Slot {}
+    };
+  }
+}
+
+/** Definition term header (`Role.Label`) inside a `DescriptionList`. */
+export class DescriptionTerm extends View {
+  @signal var #text: String;
+  @signal var #style: Style | null;
+
+  new(text: String = '', style: Style | null = null) : #text = text, #style = style, super() {}
+
+  /** Term label when not projecting inline children. */
+  text: String {
+    get {
+      return this.#text;
+    }
+    set(v) {
+      this.#text = v;
+    }
+  }
+
+  /** Optional extra `Style` merged onto the term node. */
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  build(): TemplateInstance {
+    let proj = this._projectedChildren();
+    if (proj != null && proj.length > 0 && this.#text.isEmpty) {
+      return @ui Flow {
+        style: $(mergeStyles(descriptionTermStyle, this.#style)),
+        role: Role.Label,
+
+        Slot {}
+      };
+    }
+    return @ui Text(
+      $(this.#text)
+    ) {
+      style: $(mergeStyles(descriptionTermStyle, this.#style)),
+      role: Role.Label
+    };
+  }
+}
+
+/** Indented definition details container inside a `DescriptionList`. */
+export class DescriptionDetails extends View {
+  @signal var #text: String;
+  @signal var #style: Style | null;
+
+  new(text: String = '', style: Style | null = null) : #text = text, #style = style, super() {}
+
+  /** Plain detail text when not projecting child blocks. */
+  text: String {
+    get {
+      return this.#text;
+    }
+    set(v) {
+      this.#text = v;
+    }
+  }
+
+  /** Optional extra `Style` merged onto the details container. */
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  build(): TemplateInstance {
+    let proj = this._projectedChildren();
+    if (proj != null && proj.length > 0 && this.#text.isEmpty) {
+      return @ui Box {
+        style: $(mergeStyles(descriptionDetailsContainerStyle, this.#style)),
+
+        Slot {}
+      };
+    }
+    return @ui Box {
+      style: $(mergeStyles(descriptionDetailsContainerStyle, this.#style)),
+
+      Text($(this.#text)) { style: descriptionDetailsTextStyle }
+    };
+  }
+}
+
+/** Orientation of a `Divider` separator. */
+export enum DividerOrientation {
+  Horizontal,
+  Vertical
+}
+
+let horizontalDividerStyle = Style {
+  width: full,
+  height: px(1.0),
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+let verticalDividerStyle = Style {
+  width: px(1.0),
+  minHeight: px(16.0),
+  alignSelf: Align.Stretch,
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+let labeledDividerRowStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 10.0,
+  shrink: 0.0
+};
+
+let labeledDividerRuleStyle = Style {
+  grow: 1.0,
+  height: px(1.0),
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+let labeledDividerTextStyle = Style {
+  fontWeight: 500,
+  shrink: 0.0,
+
+  useProp(textSizeProp, fontSizeXs)
+  useProp(textColorProp, textMuted)
+};
+
+/**
+ * Horizontal or vertical hairline separator (`Role.Separator`), with an
+ * optional centered `label` for horizontal section dividers.
+ */
+export class Divider extends View {
+  @signal var #orientation: DividerOrientation;
+  @signal var #label: String | null;
+  @signal var #style: Style | null;
+
+  new(orientation: DividerOrientation = DividerOrientation.Horizontal, label: String | null = null, style: Style | null = null) : #orientation = orientation, #label = label, #style = style, super() {}
+
+  /** Axis orientation (`Horizontal` or `Vertical`). */
+  orientation: DividerOrientation {
+    get {
+      return this.#orientation;
+    }
+    set(v) {
+      this.#orientation = v;
+    }
+  }
+
+  /** Optional centered label rendered between hairlines when horizontal. */
+  label: String | null {
+    get {
+      return this.#label;
+    }
+    set(v) {
+      this.#label = v;
+    }
+  }
+
+  /** Optional extra `Style` merged onto the divider root node. */
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  #hasLabel(): boolean {
+    let lbl = this.#label;
+    return this.#orientation == DividerOrientation.Horizontal
+      && lbl != null
+      && !lbl.isEmpty;
+  }
+
+  build(): TemplateInstance {
+    if (this.#hasLabel()) {
+      return @ui Box {
+        style: $(mergeStyles(labeledDividerRowStyle, this.#style)),
+        role: Role.Separator,
+        ariaLabel: $(this.#label ?? ''),
+
+        Box { style: labeledDividerRuleStyle }
+        Text($(this.#label ?? '')) { style: labeledDividerTextStyle }
+        Box { style: labeledDividerRuleStyle }
+      };
+    }
+    if (this.#orientation == DividerOrientation.Vertical) {
+      return @ui Box {
+        style: $(mergeStyles(verticalDividerStyle, this.#style)),
+        role: Role.Separator
+      };
+    }
+    return @ui Box {
+      style: $(mergeStyles(horizontalDividerStyle, this.#style)),
+      role: Role.Separator
+    };
+  }
+}

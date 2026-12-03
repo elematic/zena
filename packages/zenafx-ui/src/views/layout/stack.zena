@@ -1,0 +1,190 @@
+/**
+ * Flex stack layout containers (`Stack`, `HStack`, `VStack`, `Spacer`) wired
+ * to Tier 2 density spacing (`gapDefault`) when an explicit gap is omitted.
+ */
+
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  FlexWrap,
+  Justify,
+  Slot,
+  Style,
+  TemplateInstance,
+  View,
+  gapProp,
+  px,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {gapDefault} from '../../tokens/density.zena';
+import {mergeLayoutStyle} from './common.zena';
+
+let densityGapStyle = Style {
+  useProp(gapProp, gapDefault)
+};
+
+/**
+ * Configurable flex container arranging slotted children along `axis` with
+ * density-aware default spacing (`gap < 0.0` inherits `gapDefault`).
+ */
+export class Stack extends View {
+  @signal var #axis: Axis;
+  @signal var #gap: f32;
+  @signal var #align: Align;
+  @signal var #justify: Justify;
+  @signal var #wrap: FlexWrap;
+  @signal var #style: Style | null;
+
+  new(axis: Axis = Axis.Column, gap: f32 = -1.0, align: Align = Align.Stretch, justify: Justify = Justify.Start, wrap: FlexWrap = FlexWrap.NoWrap, style: Style | null = null) : #axis = axis, #gap = gap, #align = align, #justify = justify, #wrap = wrap, #style = style, super() {}
+
+  axis: Axis {
+    get {
+      return this.#axis;
+    }
+    set(v) {
+      this.#axis = v;
+    }
+  }
+
+  gap: f32 {
+    get {
+      return this.#gap;
+    }
+    set(v) {
+      this.#gap = v;
+    }
+  }
+
+  align: Align {
+    get {
+      return this.#align;
+    }
+    set(v) {
+      this.#align = v;
+    }
+  }
+
+  justify: Justify {
+    get {
+      return this.#justify;
+    }
+    set(v) {
+      this.#justify = v;
+    }
+  }
+
+  wrap: FlexWrap {
+    get {
+      return this.#wrap;
+    }
+    set(v) {
+      this.#wrap = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  #effectiveStyle(): Style {
+    let base = if (this.#gap >= 0.0) {
+      Style {
+        axis: this.#axis,
+        align: this.#align,
+        justify: this.#justify,
+        flexWrap: this.#wrap,
+        gap: this.#gap
+      };
+    } else {
+      Style {
+        ...densityGapStyle,
+        axis: this.#axis,
+        align: this.#align,
+        justify: this.#justify,
+        flexWrap: this.#wrap
+      };
+    };
+    return mergeLayoutStyle(base, this.#style);
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#effectiveStyle()),
+
+      Slot {}
+    };
+  }
+}
+
+/** Horizontal flex stack (`Axis.Row`, centered cross-axis by default). */
+export class HStack extends Stack {
+  new(gap: f32 = -1.0, align: Align = Align.Center, justify: Justify = Justify.Start, wrap: FlexWrap = FlexWrap.NoWrap, style: Style | null = null) : super(Axis.Row, gap, align, justify, wrap, style) {}
+}
+
+/** Vertical flex stack (`Axis.Column`, stretched cross-axis by default). */
+export class VStack extends Stack {
+  new(gap: f32 = -1.0, align: Align = Align.Stretch, justify: Justify = Justify.Start, wrap: FlexWrap = FlexWrap.NoWrap, style: Style | null = null) : super(Axis.Column, gap, align, justify, wrap, style) {}
+}
+
+/** Flexible empty spacer that expands along its parent stack's main axis. */
+export class Spacer extends View {
+  @signal var #minSize: f32;
+  @signal var #grow: f32;
+  @signal var #shrink: f32;
+  @signal var #style: Style | null;
+
+  new(minSize: f32 = 0.0, grow: f32 = 1.0, shrink: f32 = 1.0, style: Style | null = null) : #minSize = minSize, #grow = grow, #shrink = shrink, #style = style, super() {}
+
+  minSize: f32 {
+    get {
+      return this.#minSize;
+    }
+    set(v) {
+      this.#minSize = v;
+    }
+  }
+
+  grow: f32 {
+    get {
+      return this.#grow;
+    }
+    set(v) {
+      this.#grow = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  #effectiveStyle(): Style {
+    let base = if (this.#minSize > 0.0) {
+      Style {
+        grow: this.#grow,
+        shrink: this.#shrink,
+        minWidth: px(this.#minSize),
+        minHeight: px(this.#minSize)
+      };
+    } else {
+      Style { grow: this.#grow, shrink: this.#shrink };
+    };
+    return mergeLayoutStyle(base, this.#style);
+  }
+
+  build(): TemplateInstance {
+    return @ui Box { style: $(this.#effectiveStyle()) };
+  }
+}

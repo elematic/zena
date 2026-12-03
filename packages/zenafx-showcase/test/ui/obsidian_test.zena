@@ -1,0 +1,294 @@
+/**
+ * End-to-end UI and visual tests for the Obsidian-style Markdown workspace
+ * (`packages/zenafx-showcase/src/obsidian/`).
+ */
+
+import {some} from 'zena:core';
+import {equal, isTrue} from 'zena:assert';
+import {suite, test} from 'zena:test';
+import {Future} from 'zena:async';
+import {
+  Align,
+  Axis,
+  Overflow,
+  Style,
+  TemplateInstance,
+  View,
+  darkTheme,
+  lightTheme,
+  px,
+  ui,
+} from 'zenafx-ui';
+import {Density} from 'zenafx-ui/tokens/density';
+import {ThemeProvider} from 'zenafx-ui/tokens/provider';
+import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
+import {ObsidianSection, ObsidianViewMode} from '../../src/obsidian/mod.zena';
+import {ObsidianVault} from '../../src/obsidian/vault.zena';
+
+class ThemedObsidianHarness extends View {
+  #theme: Style;
+  #section: ObsidianSection;
+  #width: f32;
+  #height: f32;
+
+  new(theme: Style, section: ObsidianSection, width: f32 = 1440.0, height: f32 = 900.0) : #theme = theme, #section = section, #width = width, #height = height, super() {}
+
+  build(): TemplateInstance {
+    let boxStyle = Style {
+      width: px(this.#width),
+      height: px(this.#height),
+      minWidth: px(0.0),
+      minHeight: px(0.0),
+      overflow: Overflow.Hidden,
+      axis: Axis.Column,
+      align: Align.Stretch
+    };
+    return @ui ThemeProvider(this.#theme, some(Density.Comfortable), boxStyle) {
+      $(this.#section)
+    };
+  }
+}
+
+async function clickRightmostText(host: TestHost, needle: String, exact: boolean = false): Future<void> {
+  let matches = host.findText(needle, exact);
+  isTrue(matches.length > 0, `expected text match for "${needle}"`);
+  var chosen = matches[0];
+  for (let m in matches) {
+    if (m.x > chosen.x) {
+      chosen = m;
+    }
+  }
+  await host.clickRect(chosen);
+}
+
+let obsidianSuite = suite(
+  'Obsidian Notes Workspace',
+  () => {
+    test(
+      'ObsidianVault builds multi-folder tree, wiki-links, backlinks, and tag index',
+      async () => {
+        let vault = new ObsidianVault();
+        let roots = vault.buildTreeRoots();
+        isTrue(roots.length >= 4, 'expected folder and root nodes');
+
+        let arch = vault.resolveWikiLink('Architecture-Overview');
+        isTrue(arch != null && arch.id == 'architecture-overview');
+        let aliasCase = vault.resolveWikiLink('token architecture.md');
+        isTrue(aliasCase != null && aliasCase.id == 'token-architecture');
+
+        let headings = vault.headingsFor('home');
+        isTrue(headings.length >= 3, 'expected headings for Home');
+        let backlinks = vault.backlinksFor('home');
+        isTrue(backlinks.length >= 4, 'expected incoming backlinks for Home');
+
+        let tags = vault.allTagSummaries();
+        isTrue(tags.length >= 5, 'expected aggregated vault tags');
+        let markdownMatches = vault.searchNotes('MarkdownView');
+        isTrue(
+          markdownMatches.length >= 2,
+          'expected full-text search matches'
+        );
+      }
+    );
+
+    test(
+      'Vault TreeView opens notes and updates active tab, breadcrumbs, and preview',
+      async () => {
+        let section = new ObsidianSection(
+          lightTheme,
+          some(Density.Comfortable)
+        );
+        let host = await TestHost.mount(
+          new ThemedObsidianHarness(lightTheme, section, 1360.0, 840.0),
+          { width: 1360 as u32, height: 840 as u32, scale: 1.0 as f32 }
+        );
+        try {
+          await host.settle();
+          equal(section.activeNoteId, 'home');
+          isTrue(host.findText('ZenaFX Design System Vault').length > 0);
+
+          await host.clickText('Token-Architecture.md');
+          await host.settle();
+          equal(section.activeNoteId, 'token-architecture');
+          isTrue(
+            host.findText('Tier 2 Semantic Tokens').length > 0,
+            'expected preview to render Token-Architecture heading'
+          );
+          isTrue(
+            host.findText('02-Design-System/Token-Architecture.md').length > 0,
+            'expected status bar to reflect new active note path'
+          );
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'SplitView live Markdown editing updates MarkdownView preview, Outline, and dirty state',
+      async () => {
+        let section = new ObsidianSection(
+          lightTheme,
+          some(Density.Comfortable)
+        );
+        let host = await TestHost.mount(
+          new ThemedObsidianHarness(lightTheme, section, 1360.0, 840.0),
+          { width: 1360 as u32, height: 840 as u32, scale: 1.0 as f32 }
+        );
+        try {
+          await host.settle();
+
+          let editorRect = host.getByText('# ZenaFX Design System Vault');
+          await host.click(
+            editorRect.x + (24.0 as f32),
+            editorRect.y + (12.0 as f32)
+          );
+          await host.typeText('\n## Live Edit\n');
+          await host.settle();
+
+          isTrue(
+            host.findText('Live Edit').length > 0,
+            'expected typed heading to render in MarkdownView and Outline'
+          );
+          isTrue(
+            host.findText('Unsaved').length > 0,
+            'expected dirty indicator in status bar after editing'
+          );
+
+          section.setActiveNoteContent(
+            '# Replaced Title\n\n## Fresh Section\n\nBody with [[Token-Architecture]]. #live\n'
+          );
+          await host.settle();
+          isTrue(host.findText('Replaced Title').length > 0);
+          isTrue(host.findText('Fresh Section').length > 0);
+          isTrue(host.findText('Outline (2)').length > 0);
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'WikiLink navigation and Inspector Outline / Backlinks / Tags switching work end-to-end',
+      async () => {
+        let section = new ObsidianSection(
+          lightTheme,
+          some(Density.Comfortable)
+        );
+        let host = await TestHost.mount(
+          new ThemedObsidianHarness(lightTheme, section, 1360.0, 840.0),
+          { width: 1360 as u32, height: 840 as u32, scale: 1.0 as f32 }
+        );
+        try {
+          await host.settle();
+
+          await host.clickText('Component Model Architecture', true);
+          await host.settle();
+          equal(section.activeNoteId, 'architecture-overview');
+          isTrue(host.findText('Platform & Core Boundary').length > 0);
+
+          await clickRightmostText(host, 'Fine-Grained Signals');
+          await host.settle();
+          isTrue(
+            host.findText('Outline focus:').length > 0,
+            'expected Outline selection to show heading focus banner'
+          );
+
+          await host.clickText('Links (');
+          await host.settle();
+          equal(section.inspectorTab, 'backlinks');
+          await clickRightmostText(host, 'Release-Checklist', true);
+          await host.settle();
+          equal(section.activeNoteId, 'release-checklist');
+
+          await host.clickText('Tags (');
+          await host.settle();
+          equal(section.inspectorTab, 'tags');
+          await clickRightmostText(host, '#release', true);
+          await host.settle();
+          isTrue(host.findText('TAGS & FILTERS').length > 0);
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'CommandPalette (Mod+K) switches notes and view modes',
+      async () => {
+        let section = new ObsidianSection(
+          lightTheme,
+          some(Density.Comfortable)
+        );
+        let host = await TestHost.mount(
+          new ThemedObsidianHarness(lightTheme, section, 1360.0, 840.0),
+          { width: 1360 as u32, height: 840 as u32, scale: 1.0 as f32 }
+        );
+        try {
+          await host.settle();
+
+          await host.clickText('Home.md', true);
+          await host.settle();
+          await host.pressKey('k', { meta: true });
+          await host.settle();
+          isTrue(
+            host.findText('Open Token-Architecture').length > 0,
+            'expected CommandPalette list to show note commands'
+          );
+
+          await host.clickText('Open Token-Architecture');
+          await host.settle();
+          equal(section.activeNoteId, 'token-architecture');
+
+          await host.clickText('Preview');
+          await host.settle();
+          equal(section.viewMode, ObsidianViewMode.Preview);
+          await host.clickText('Split');
+          await host.settle();
+          equal(section.viewMode, ObsidianViewMode.Split);
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'renders Light and Dark Obsidian workspace screenshots',
+      async () => {
+        let lightSection = new ObsidianSection(
+          lightTheme,
+          some(Density.Comfortable)
+        );
+        let lightHost = await TestHost.mount(
+          new ThemedObsidianHarness(lightTheme, lightSection, 1440.0, 900.0),
+          { width: 1440 as u32, height: 900 as u32, scale: 1.0 as f32 }
+        );
+        try {
+          await lightHost.settle();
+          lightHost.screenshot('out/obsidian_light_test.png');
+        } finally {
+          lightHost.unmount();
+        };
+
+        let darkSection = new ObsidianSection(
+          darkTheme,
+          some(Density.Comfortable)
+        );
+        let darkHost = await TestHost.mount(
+          new ThemedObsidianHarness(darkTheme, darkSection, 1440.0, 900.0),
+          { width: 1440 as u32, height: 900 as u32, scale: 1.0 as f32 }
+        );
+        try {
+          await darkHost.settle();
+          darkHost.screenshot('out/obsidian_dark_test.png');
+        } finally {
+          darkHost.unmount();
+        };
+      }
+    );
+  }
+);
+
+export async function main(): Future<void> {
+  await runUiTests([obsidianSuite]);
+}

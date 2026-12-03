@@ -1,0 +1,714 @@
+/**
+ * Multi-line text area (`TextArea`) backed by `CodeDocument` (`code_editing.zena`)
+ * and `parley` text geometry (`textIndexAt`, `textCaretRect`, `textMoveLine`),
+ * supporting newline editing, soft wrapping, scrolling, selection highlights,
+ * undo/redo, and WAI-ARIA `Role.TextInput` states.
+ */
+
+import {Option, Some, none, some} from 'zena:core';
+import {signal, untrack} from 'zena:signals';
+import {
+  CodeDocument,
+  DeleteStep,
+  MoveDirection,
+  SelectionRange,
+  SelectionSet,
+} from '../../code_editing.zena';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  CaretStyle,
+  Color,
+  Cursor,
+  DecorationLayer,
+  DecorationUnderline,
+  KeyAnswer,
+  KeyEvent,
+  Overflow,
+  Position,
+  RangeDecoration,
+  Role,
+  SemanticsProps,
+  Style,
+  TemplateInstance,
+  Text,
+  TextCaret,
+  View,
+  When,
+  WhiteSpace,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  disabled as disabledAttr,
+  focused,
+  full,
+  hovered,
+  invalid as invalidAttr,
+  outlineColorProp,
+  outlineOffsetProp,
+  outlineWidthProp,
+  prefersDark,
+  prefersHighContrast,
+  px,
+  readonly as readonlyAttr,
+  rgb,
+  rgba,
+  textColorProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {
+  borderDefault,
+  borderFocus,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  dangerStrokeStrong,
+  focusRingOffset,
+  focusRingWidth,
+  neutralFillSubtle,
+  radiusMd,
+  surfaceCanvas,
+  surfaceSunken,
+  textDisabled,
+  textMuted,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {
+  ControlSize,
+  ancestorDisabledCond,
+  buildStateTags,
+  controlTextSizeStyle,
+} from './common.zena';
+
+let TEXT_AREA_SCROLL_BFS = 1 as u32;
+let TEXT_AREA_TEXT_BFS = 2 as u32;
+
+let textAreaContainerStyle = Style {
+  axis: Axis.Column,
+  align: Align.Stretch,
+  cursor: Cursor.Text,
+  overflow: Overflow.Clip,
+
+  useProp(backgroundProp, surfaceCanvas)
+  useProp(borderColorProp, borderDefault)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+  When(hovered) {
+    useProp(borderColorProp, borderStrong)
+  }
+  When(focused) {
+    useProp(borderColorProp, borderFocus)
+    useProp(outlineWidthProp, focusRingWidth)
+    useProp(outlineColorProp, borderFocus)
+    useProp(outlineOffsetProp, focusRingOffset)
+  }
+  When(invalidAttr) {
+    useProp(borderColorProp, dangerStrokeStrong)
+  }
+  When(readonlyAttr) {
+    useProp(backgroundProp, surfaceSunken)
+  }
+  When(disabledAttr) {
+    cursor: Cursor.Default,
+
+    useProp(backgroundProp, neutralFillSubtle)
+    useProp(borderColorProp, borderSubtle)
+  }
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let textAreaScrollStyle = Style {
+  width: full,
+  grow: 1.0,
+  shrink: 1.0,
+  overflowY: Overflow.Scroll,
+  overflowX: Overflow.Hidden,
+  align: Align.Stretch
+};
+
+let textAreaContentBaseStyle = Style {
+  width: full,
+  padding: { x: 12.0, y: 8.0 },
+  fontWeight: 400,
+  lineHeight: 20.0,
+  whiteSpace: WhiteSpace.Normal,
+  shrink: 0.0,
+
+  useProp(textColorProp, textPrimary)
+  When(disabledAttr) {
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let textAreaPlaceholderBaseStyle = Style {
+  position: Position.Absolute,
+  top: px(8.0),
+  left: px(12.0),
+  fontWeight: 400,
+  lineHeight: 20.0,
+  unselectable: true,
+
+  useProp(textColorProp, textMuted)
+  When(disabledAttr) {
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+/**
+ * Multi-line text input backed by `CodeDocument` and `parley` text geometry.
+ */
+export class TextArea extends View {
+  var #doc: CodeDocument;
+  @signal var #text: String;
+  @signal var #selections: SelectionSet;
+  @signal var #placeholder: String;
+  @signal var #rows: i32;
+  @signal var #autoIndent: boolean;
+  @signal var #size: ControlSize;
+  @signal var #disabled: boolean;
+  @signal var #ancestorDisabled: boolean = false;
+  @signal var #readonly: boolean;
+  @signal var #invalid: boolean;
+  @signal var #ariaLabel: String;
+  @signal var #ariaDescription: String | null;
+  @signal var #style: Style | null;
+  @signal var #isFocused: boolean = false;
+  @signal var #isDark: boolean = false;
+
+  var #onChange: ((value: String) => void) | null;
+  var #onSelectionChange: ((selections: SelectionSet) => void) | null;
+  var #dragAnchor: i32 = 0;
+  var #dragging: boolean = false;
+  var #viewportHeight: f32 = 0.0;
+  var #scrollY: f32 = 0.0;
+  #scrollReachY: f32 = 0.0;
+
+  new(value: String = '', placeholder: String = '', rows: i32 = 4, autoIndent: boolean = false, onChange: ((value: String) => void) | null = null, onSelectionChange: ((selections: SelectionSet) => void) | null = null, size: ControlSize = ControlSize.Md, disabled: boolean = false, readonly: boolean = false, invalid: boolean = false, ariaLabel: String = 'Text area', ariaDescription: String | null = null, style: Style | null = null) : #doc = new CodeDocument(
+    value
+  ), #text = value, #selections = SelectionSet.caret(
+    0
+  ), #placeholder = placeholder, #rows = if (rows
+    > 0) rows else 4, #autoIndent = autoIndent, #onChange = onChange, #onSelectionChange = onSelectionChange, #size = size, #disabled = disabled, #readonly = readonly, #invalid = invalid, #ariaLabel = ariaLabel, #ariaDescription = ariaDescription, #style = style, super() {
+    this.#selections = this.#doc.selections;
+  }
+
+  value: String {
+    get {
+      return this.#text;
+    }
+    set(v) {
+      let nextVal = v;
+      untrack(
+        () => {
+          if (nextVal == this.#text) {
+            return;
+          }
+          this.#doc = new CodeDocument(nextVal);
+          this.#text = this.#doc.text;
+          this.#selections = this.#doc.selections;
+        }
+      );
+    }
+  }
+
+  document: CodeDocument {
+    get {
+      return this.#doc;
+    }
+  }
+
+  selections: SelectionSet {
+    get {
+      return this.#selections;
+    }
+  }
+
+  placeholder: String {
+    get {
+      return this.#placeholder;
+    }
+    set(v) {
+      this.#placeholder = v;
+    }
+  }
+
+  rows: i32 {
+    get {
+      return this.#rows;
+    }
+    set(v) {
+      if (v > 0) {
+        this.#rows = v;
+      }
+    }
+  }
+
+  size: ControlSize {
+    get {
+      return this.#size;
+    }
+    set(v) {
+      this.#size = v;
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+    }
+  }
+
+  readonly: boolean {
+    get {
+      return this.#readonly;
+    }
+    set(v) {
+      this.#readonly = v;
+    }
+  }
+
+  invalid: boolean {
+    get {
+      return this.#invalid;
+    }
+    set(v) {
+      this.#invalid = v;
+    }
+  }
+
+  ariaLabel: String {
+    get {
+      return this.#ariaLabel;
+    }
+    set(v) {
+      this.#ariaLabel = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  onChange: ((value: String) => void) | null {
+    get {
+      return this.#onChange;
+    }
+    set(v) {
+      this.#onChange = v;
+    }
+  }
+
+  onSelectionChange: ((selections: SelectionSet) => void) | null {
+    get {
+      return this.#onSelectionChange;
+    }
+    set(v) {
+      this.#onSelectionChange = v;
+    }
+  }
+
+  focus(): boolean {
+    if (this.#effectiveDisabled()) {
+      return false;
+    }
+    return this.focusAt(0 as u32);
+  }
+
+  #effectiveDisabled(): boolean {
+    return this.#disabled || this.#ancestorDisabled;
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchCondition(
+      0 as u32,
+      prefersDark,
+      (holds) => {
+        this.#isDark = holds;
+      }
+    );
+    this.watchCondition(
+      0 as u32,
+      ancestorDisabledCond,
+      (holds) => {
+        this.#ancestorDisabled = holds;
+      }
+    );
+    this.watchSize(
+      TEXT_AREA_SCROLL_BFS,
+      (_w, h) => {
+        this.#viewportHeight = h;
+      }
+    );
+  }
+
+  #caretColor(): Color {
+    if (this.#isDark) {
+      return rgb(0.42, 0.65, 1.0);
+    }
+    return rgb(0.15, 0.39, 0.92);
+  }
+
+  #selectionBg(): Color {
+    if (this.#isDark) {
+      return rgba(0.35, 0.60, 1.0, 0.30 as f32);
+    }
+    return rgba(0.18, 0.45, 0.95, 0.20 as f32);
+  }
+
+  #carets(): Array<TextCaret> {
+    if (!this.#isFocused || this.#effectiveDisabled() || this.#readonly) {
+      return [];
+    }
+    let primary = this.#selections.primary;
+    return [
+      new TextCaret(primary.focus as u32, CaretStyle.Bar, this.#caretColor())
+    ];
+  }
+
+  #decorations(): Array<RangeDecoration> {
+    let sel = this.#selections.primary;
+    if (sel.isEmpty) {
+      return [];
+    }
+    return [
+      new RangeDecoration(
+        sel.start as u32,
+        sel.end as u32,
+        some(this.#selectionBg()),
+        none,
+        0.0,
+        2.0,
+        DecorationUnderline.None,
+        none,
+        DecorationLayer.BehindText
+      )
+    ];
+  }
+
+  #syncFromDoc(prevText: String, prevSel: SelectionSet): void {
+    let nextText = this.#doc.text;
+    let nextSel = this.#doc.selections;
+    if (nextText != prevText) {
+      this.#text = nextText;
+      let chg = this.#onChange;
+      if (chg != null) {
+        chg(nextText);
+      }
+    }
+    if (nextSel != prevSel) {
+      this.#selections = nextSel;
+      let schg = this.#onSelectionChange;
+      if (schg != null) {
+        schg(nextSel);
+      }
+    }
+    this.#revealCaret();
+  }
+
+  #revealCaret(): void {
+    untrack(
+      () => {
+        if (this.#viewportHeight <= 0.0) {
+          return;
+        }
+        let focusOff = this.#selections.primary.focus as u32;
+        if (let Some {value as rect} = this.textCaretRect(
+          TEXT_AREA_TEXT_BFS,
+          focusOff
+        )) {
+          var nextY = this.#scrollY;
+          let topPad: f32 = 4.0;
+          let botPad: f32 = 6.0;
+          if (rect.y < nextY + topPad) {
+            nextY = if (rect.y > topPad) rect.y - topPad else 0.0;
+          } else if (rect.y + rect.height
+            > nextY + this.#viewportHeight - botPad) {
+            nextY = rect.y + rect.height - this.#viewportHeight + botPad;
+          }
+          if (nextY != this.#scrollY) {
+            this.#scrollY = nextY;
+            let node = this.hostNode();
+            if (node != null) {
+              node.setScroll(TEXT_AREA_SCROLL_BFS, 0.0, nextY);
+            }
+          }
+        }
+      }
+    );
+  }
+
+  #moveVerticalVisual(delta: i32, extending: boolean): void {
+    let cur = this.#selections.primary;
+    let baseOff = if (!extending && !cur.isEmpty) {
+      if (delta < 0) cur.start else cur.end;
+    } else {
+      cur.focus;
+    };
+    let nextU32 = this.textMoveLine(
+      TEXT_AREA_TEXT_BFS,
+      baseOff as u32,
+      delta,
+      none
+    );
+    let nextOff = nextU32 as i32;
+    if (nextOff != baseOff) {
+      let nextAnchor = if (extending) cur.anchor else nextOff;
+      this.#doc.setSelections(
+        SelectionSet.single(new SelectionRange(nextAnchor, nextOff, none))
+      );
+      return;
+    }
+    let dir = if (delta < 0) MoveDirection.Up else MoveDirection.Down;
+    if (extending) {
+      this.#doc.extendAll(dir);
+    } else {
+      this.#doc.moveAll(dir);
+    }
+  }
+
+  #onKey(event: KeyEvent): KeyAnswer {
+    if (!event.down || this.#effectiveDisabled()) {
+      return KeyAnswer.Pass;
+    }
+    let prevText = this.#doc.text;
+    let prevSel = this.#doc.selections;
+    let held = event.modifiers;
+    let mod = held.control || held.meta;
+    let step = if (held.meta) {
+      DeleteStep.Line;
+    } else if (held.control || held.alt) {
+      DeleteStep.Word;
+    } else {
+      DeleteStep.Character;
+    };
+
+    if (mod && (event.key == 'a' || event.key == 'A')) {
+      this.#doc.selectAll();
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+    if (!this.#readonly && mod && (event.key == 'z' || event.key == 'Z')) {
+      if (held.shift) {
+        this.#doc.redo();
+      } else {
+        this.#doc.undo();
+      }
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+    if (!this.#readonly && mod && (event.key == 'y' || event.key == 'Y')) {
+      this.#doc.redo();
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+    if (!this.#readonly && mod && (event.key == 'x' || event.key == 'X')) {
+      this.#doc.insertText('');
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+
+    if (let Some {value} = event.text) {
+      if (this.#readonly) {
+        return KeyAnswer.Pass;
+      }
+      this.#doc.insertText(value);
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+
+    if (event.key == 'Enter') {
+      if (this.#readonly) {
+        return KeyAnswer.Pass;
+      }
+      this.#doc.insertNewline(this.#autoIndent);
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+    if (event.key == 'Backspace') {
+      if (this.#readonly) {
+        return KeyAnswer.Pass;
+      }
+      this.#doc.backspace(step);
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+    if (event.key == 'Delete') {
+      if (this.#readonly) {
+        return KeyAnswer.Pass;
+      }
+      this.#doc.deleteForward(step);
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+    if (event.key == 'ArrowUp') {
+      this.#moveVerticalVisual(-1, held.shift);
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+    if (event.key == 'ArrowDown') {
+      this.#moveVerticalVisual(1, held.shift);
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+
+    let dir: Option<MoveDirection> = if (event.key == 'ArrowLeft') {
+      some(
+        if (held.meta) {
+          MoveDirection.LineStart;
+        } else if (held.control || held.alt) {
+          MoveDirection.WordLeft;
+        } else {
+          MoveDirection.Left;
+        }
+      );
+    } else if (event.key == 'ArrowRight') {
+      some(
+        if (held.meta) {
+          MoveDirection.LineEnd;
+        } else if (held.control || held.alt) {
+          MoveDirection.WordRight;
+        } else {
+          MoveDirection.Right;
+        }
+      );
+    } else if (event.key == 'Home') {
+      some(if (mod) MoveDirection.DocumentStart else MoveDirection.LineStart);
+    } else if (event.key == 'End') {
+      some(if (mod) MoveDirection.DocumentEnd else MoveDirection.LineEnd);
+    } else {
+      none;
+    };
+
+    if (let Some {value as moveDir} = dir) {
+      if (held.shift) {
+        this.#doc.extendAll(moveDir);
+      } else {
+        this.#doc.moveAll(moveDir);
+      }
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+    return KeyAnswer.Pass;
+  }
+
+  #outerStyle(): Style {
+    let defaultH = (this.#rows as f32) * 20.0 + 18.0;
+    var base = Style { ...textAreaContainerStyle, height: px(defaultH) };
+    let extra = this.#style;
+    if (extra != null) {
+      base = Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  #semantics(): SemanticsProps {
+    let desc = this.#ariaDescription;
+    if (desc != null && !desc.isEmpty) {
+      return { role: Role.TextInput, name: this.#ariaLabel, description: desc };
+    }
+    return { role: Role.TextInput, name: this.#ariaLabel };
+  }
+
+  build(): TemplateInstance {
+    let effDisabled = this.#effectiveDisabled();
+    return @ui Box {
+      style: $(this.#outerStyle()),
+      focusable: true,
+      semantics: $(this.#semantics()),
+      tags: $(buildStateTags(effDisabled, this.#invalid, this.#readonly)),
+      onFocus: () => {
+        this.#isFocused = true;
+      },
+      onBlur: () => {
+        this.#isFocused = false;
+      },
+      onKey: (e) => this.#onKey(e),
+
+      Box {
+        style: textAreaScrollStyle,
+        onPointerDown: (e) => {
+          if (e.button != 0 as u8 || this.#effectiveDisabled()) {
+            return Answer.Pass;
+          }
+          this.focusAt(0 as u32);
+          let idx = this.textIndexAt(
+            TEXT_AREA_TEXT_BFS,
+            e.x,
+            e.y + this.#scrollY
+          ) as i32;
+          let prevSel = this.#doc.selections;
+          if (e.modifiers.shift) {
+            let anchor = prevSel.primary.anchor;
+            this.#doc.setSelections(
+              SelectionSet.single(new SelectionRange(anchor, idx, none))
+            );
+            this.#dragAnchor = anchor;
+          } else {
+            this.#doc.setCursor(idx);
+            this.#dragAnchor = idx;
+          }
+          this.#dragging = true;
+          this.#syncFromDoc(this.#doc.text, prevSel);
+          return Answer.Capture;
+        },
+        onCapturedMove: (e) => {
+          if (!this.#dragging || this.#effectiveDisabled()) {
+            return;
+          }
+          let idx = this.textIndexAt(
+            TEXT_AREA_TEXT_BFS,
+            e.x,
+            e.y + this.#scrollY
+          ) as i32;
+          let prevSel = this.#doc.selections;
+          this.#doc.setSelections(
+            SelectionSet.single(new SelectionRange(this.#dragAnchor, idx, none))
+          );
+          this.#syncFromDoc(this.#doc.text, prevSel);
+        },
+        onCapturedUp: (_e) => {
+          this.#dragging = false;
+        },
+        onCancel: (_e) => {
+          this.#dragging = false;
+        },
+
+        Text(
+          $(this.#text)
+        ) {
+          style: $(Style {
+            ...textAreaContentBaseStyle,
+            ...controlTextSizeStyle(this.#size)
+          }),
+          tags: $(buildStateTags(effDisabled)),
+          decorations: $(this.#decorations()),
+          carets: $(this.#carets())
+        }
+        Text(
+          $(if (this.#text.isEmpty) this.#placeholder else '')
+        ) {
+          style: $(Style {
+            ...textAreaPlaceholderBaseStyle,
+            ...controlTextSizeStyle(this.#size)
+          }),
+          tags: $(buildStateTags(effDisabled))
+        }
+      }
+    };
+  }
+}

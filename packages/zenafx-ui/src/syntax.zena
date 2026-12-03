@@ -1,0 +1,986 @@
+/**
+ * Lightweight, host-independent syntax tokenizer producing flat non-overlapping
+ * UTF-8 byte-offset spans for Zena, JSON, and Markdown.
+ *
+ * Designed to feed single-node inline style spans in `CodeBlock` and `CodeEditor`
+ * without allocating child boxes per token.
+ */
+
+import {HashSet} from 'zena:collections';
+
+/** Languages supported by the built-in syntax tokenizer. */
+export enum SyntaxLanguage {
+  Zena,
+  Json,
+  Markdown
+}
+
+/** Semantic token categories emitted by `tokenize`. */
+export enum SyntaxTokenKind {
+  Keyword,
+  Type,
+  String,
+  Number,
+  Comment,
+  Identifier,
+  Operator,
+  Punctuation,
+  Property,
+  Heading,
+  Bold,
+  Italic,
+  Code,
+  Link
+}
+
+/** A non-empty UTF-8 byte range `[start, end)` tagged with a token category. */
+export class SyntaxSpan(start: i32, end: i32, kind: SyntaxTokenKind)
+
+// ASCII byte constants.
+let B_TAB = 0x09 as u8;
+let B_LF = 0x0A as u8;
+let B_CR = 0x0D as u8;
+let B_SPACE = 0x20 as u8;
+let B_BANG = 0x21 as u8;
+let B_DQUOTE = 0x22 as u8;
+let B_HASH = 0x23 as u8;
+let B_DOLLAR = 0x24 as u8;
+let B_PERCENT = 0x25 as u8;
+let B_AMP = 0x26 as u8;
+let B_SQUOTE = 0x27 as u8;
+let B_LPAREN = 0x28 as u8;
+let B_RPAREN = 0x29 as u8;
+let B_STAR = 0x2A as u8;
+let B_PLUS = 0x2B as u8;
+let B_COMMA = 0x2C as u8;
+let B_MINUS = 0x2D as u8;
+let B_DOT = 0x2E as u8;
+let B_SLASH = 0x2F as u8;
+let B_0 = 0x30 as u8;
+let B_9 = 0x39 as u8;
+let B_COLON = 0x3A as u8;
+let B_SEMI = 0x3B as u8;
+let B_LT = 0x3C as u8;
+let B_EQ = 0x3D as u8;
+let B_GT = 0x3E as u8;
+let B_QUESTION = 0x3F as u8;
+let B_AT = 0x40 as u8;
+let B_A = 0x41 as u8;
+let B_Z = 0x5A as u8;
+let B_LBRACKET = 0x5B as u8;
+let B_BACKSLASH = 0x5C as u8;
+let B_RBRACKET = 0x5D as u8;
+let B_CARET = 0x5E as u8;
+let B_UNDER = 0x5F as u8;
+let B_BACKTICK = 0x60 as u8;
+let B_a = 0x61 as u8;
+let B_z = 0x7A as u8;
+let B_LBRACE = 0x7B as u8;
+let B_PIPE = 0x7C as u8;
+let B_RBRACE = 0x7D as u8;
+let B_TILDE = 0x7E as u8;
+
+function isSpaceByte(b: u8) {
+  return b == B_SPACE || b == B_TAB || b == B_LF || b == B_CR;
+}
+
+function isDigitByte(b: u8) {
+  return b >= B_0 && b <= B_9;
+}
+
+function isHexByte(b: u8) {
+  return isDigitByte(b)
+    || b >= B_A && b <= 0x46 as u8
+    || b >= B_a && b <= 0x66 as u8;
+}
+
+function isIdentStart(b: u8) {
+  return b >= B_A && b <= B_Z
+    || b >= B_a && b <= B_z
+    || b == B_UNDER
+    || b == B_DOLLAR
+    || b as i32 >= 0x80;
+}
+
+function isIdentPart(b: u8) {
+  return isIdentStart(b) || isDigitByte(b);
+}
+
+function sliceUtf8(source: String, start: i32, end: i32) {
+  let sIdx = source.utf8.indexAt(start) ?? source.startIndex;
+  let eIdx = source.utf8.indexAt(end) ?? source.endIndex;
+  return source.slice(sIdx, eIdx);
+}
+
+/** Builds the set of Zena language keywords. */
+function zenaKeywords() {
+  let set = new HashSet<String>();
+  let words = [
+    'let',
+    'var',
+    'function',
+    'class',
+    'final',
+    'sealed',
+    'case',
+    'abstract',
+    'mixin',
+    'with',
+    'extends',
+    'implements',
+    'interface',
+    'enum',
+    'type',
+    'distinct',
+    'opaque',
+    'extension',
+    'resource',
+    'import',
+    'export',
+    'from',
+    'as',
+    'is',
+    'in',
+    'new',
+    'this',
+    'super',
+    'return',
+    'if',
+    'else',
+    'match',
+    'for',
+    'while',
+    'do',
+    'break',
+    'continue',
+    'try',
+    'catch',
+    'finally',
+    'cancel',
+    'throw',
+    'using',
+    'async',
+    'await',
+    'gen',
+    'yield',
+    'static',
+    'operator',
+    'symbol',
+    'get',
+    'set',
+    'requires',
+    'ensures',
+    'invariant',
+    'debug',
+    'old',
+    'true',
+    'false',
+    'null',
+    'declare',
+    'scoped',
+    'shielded',
+    'inline',
+    'tail'
+  ];
+  for (let w in words) {
+    set.add(w);
+  }
+  return set;
+}
+
+/** Builds the set of Zena primitive type keywords. */
+function zenaPrimitiveTypes() {
+  let set = new HashSet<String>();
+  let names = [
+    'i8',
+    'u8',
+    'i16',
+    'u16',
+    'i32',
+    'u32',
+    'i64',
+    'u64',
+    'f32',
+    'f64',
+    'boolean',
+    'void',
+    'never',
+    'v128'
+  ];
+  for (let n in names) {
+    set.add(n);
+  }
+  return set;
+}
+
+/**
+ * Tokenizes `source` using `language` into flat, strictly non-overlapping
+ * UTF-8 byte-offset `SyntaxSpan`s.
+ */
+export function tokenize(source: String, language: SyntaxLanguage): GrowableArray<SyntaxSpan> {
+  return match (language) {
+    case SyntaxLanguage.Zena: tokenizeZena(source)
+    case SyntaxLanguage.Json: tokenizeJson(source)
+    case SyntaxLanguage.Markdown: tokenizeMarkdown(source)
+  };
+}
+
+/**
+ * Tokenizes `source` by language name (`'zena'`, `'json'`, `'markdown'`, `'md'`).
+ * Unknown language names return an empty array.
+ */
+export function tokenizeByName(source: String, languageName: String): GrowableArray<SyntaxSpan> {
+  return match (languageName.trim().toLowerCase()) {
+    case 'zena': tokenizeZena(source)
+    case 'json': tokenizeJson(source)
+    case 'markdown': tokenizeMarkdown(source)
+    case 'md': tokenizeMarkdown(source)
+    case _: new GrowableArray<SyntaxSpan>()
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Zena tokenizer
+// ---------------------------------------------------------------------------
+
+/** Advances past a quoted string literal starting at `start` (`'` or `"`). */
+function scanQuotedString(source: String, start: i32, quote: u8) {
+  let bytes = source.utf8;
+  let len = bytes.length;
+  var i = start + 1;
+  while (i < len) {
+    let b = bytes[i];
+    if (b == B_BACKSLASH) {
+      i = if (i + 2 <= len) i + 2 else len;
+      continue;
+    }
+    if (b == quote) {
+      return i + 1;
+    }
+    if (b == B_LF || b == B_CR) {
+      return i;
+    }
+    i += 1;
+  }
+  return len;
+}
+
+/** Scans a Zena numeric literal starting at `start`. */
+function scanZenaNumber(source: String, start: i32) {
+  let bytes = source.utf8;
+  let len = bytes.length;
+  var i = start;
+  if (bytes[i] == B_0 && i + 1 < len) {
+    let next = bytes[i + 1];
+    if (next == 0x78 as u8 || next == 0x58 as u8) {
+      i += 2;
+      while (i < len && (isHexByte(bytes[i]) || bytes[i] == B_UNDER)) {
+        i += 1;
+      }
+      if (i < len && bytes[i] == 0x6E as u8) {
+        i += 1;
+      }
+      return i;
+    }
+    if (next == 0x62 as u8
+      || next == 0x42 as u8
+      || next == 0x6F as u8
+      || next == 0x4F as u8) {
+      i += 2;
+      while (i < len && (isDigitByte(bytes[i]) || bytes[i] == B_UNDER)) {
+        i += 1;
+      }
+      if (i < len && bytes[i] == 0x6E as u8) {
+        i += 1;
+      }
+      return i;
+    }
+  }
+  while (i < len && (isDigitByte(bytes[i]) || bytes[i] == B_UNDER)) {
+    i += 1;
+  }
+  // Fractional part only when '.' is followed by a digit (avoids eating range '..').
+  if (i + 1 < len && bytes[i] == B_DOT && isDigitByte(bytes[i + 1])) {
+    i += 1;
+    while (i < len && (isDigitByte(bytes[i]) || bytes[i] == B_UNDER)) {
+      i += 1;
+    }
+  }
+  if (i < len && (bytes[i] == 0x65 as u8 || bytes[i] == 0x45 as u8)) {
+    var exp = i + 1;
+    if (exp < len && (bytes[exp] == B_PLUS || bytes[exp] == B_MINUS)) {
+      exp += 1;
+    }
+    if (exp < len && isDigitByte(bytes[exp])) {
+      i = exp;
+      while (i < len && (isDigitByte(bytes[i]) || bytes[i] == B_UNDER)) {
+        i += 1;
+      }
+    }
+  }
+  if (i < len && bytes[i] == 0x6E as u8) {
+    i += 1;
+  }
+  return i;
+}
+
+/**
+ * Tokenizes a Zena source string into flat non-overlapping `SyntaxSpan`s.
+ *
+ * Handles line/block comments, single/double-quoted strings, template literals
+ * with `${...}` interpolations, numeric literals, `@decorators`, `#private`
+ * identifiers, keywords, primitive and PascalCase types, operators, and punctuation.
+ */
+export function tokenizeZena(source: String): GrowableArray<SyntaxSpan> {
+  let spans = new GrowableArray<SyntaxSpan>();
+  let bytes = source.utf8;
+  let len = bytes.length;
+  let keywords = zenaKeywords();
+  let primTypes = zenaPrimitiveTypes();
+
+  // Stack of open brace depths for nested template literal `${...}` interpolations.
+  let templateDepths = new GrowableArray<i32>();
+  var braceDepth = 0;
+  var i = 0;
+
+  while (i < len) {
+    let b = bytes[i];
+    if (isSpaceByte(b)) {
+      i += 1;
+      continue;
+    }
+
+    // Line comment `//...`
+    if (b == B_SLASH && i + 1 < len && bytes[i + 1] == B_SLASH) {
+      let start = i;
+      i += 2;
+      while (i < len && bytes[i] != B_LF && bytes[i] != B_CR) {
+        i += 1;
+      }
+      spans.push(new SyntaxSpan(start, i, SyntaxTokenKind.Comment));
+      continue;
+    }
+
+    // Block comment `/*...*/`
+    if (b == B_SLASH && i + 1 < len && bytes[i + 1] == B_STAR) {
+      let start = i;
+      i += 2;
+      while (i < len) {
+        if (bytes[i] == B_STAR && i + 1 < len && bytes[i + 1] == B_SLASH) {
+          i += 2;
+          break;
+        }
+        i += 1;
+      }
+      spans.push(new SyntaxSpan(start, i, SyntaxTokenKind.Comment));
+      continue;
+    }
+
+    // Single- or double-quoted strings
+    if (b == B_SQUOTE || b == B_DQUOTE) {
+      let end = scanQuotedString(source, i, b);
+      spans.push(new SyntaxSpan(i, end, SyntaxTokenKind.String));
+      i = end;
+      continue;
+    }
+
+    // Template literal start `` `... ``
+    if (b == B_BACKTICK) {
+      i = scanTemplateSegment(
+        source,
+        i,
+        true,
+        spans,
+        templateDepths,
+        braceDepth
+      );
+      if (templateDepths.length > 0
+        && templateDepths[templateDepths.length - 1] == braceDepth) {
+        braceDepth += 1;
+      }
+      continue;
+    }
+
+    // Closing brace: either resumes a template literal or emits punctuation.
+    if (b == B_RBRACE) {
+      if (templateDepths.length > 0
+        && braceDepth == templateDepths[templateDepths.length - 1] + 1) {
+        templateDepths.pop();
+        braceDepth -= 1;
+        spans.push(new SyntaxSpan(i, i + 1, SyntaxTokenKind.Punctuation));
+        i = scanTemplateSegment(
+          source,
+          i + 1,
+          false,
+          spans,
+          templateDepths,
+          braceDepth
+        );
+        if (templateDepths.length > 0
+          && templateDepths[templateDepths.length - 1] == braceDepth) {
+          braceDepth += 1;
+        }
+        continue;
+      }
+      if (braceDepth > 0) {
+        braceDepth -= 1;
+      }
+      spans.push(new SyntaxSpan(i, i + 1, SyntaxTokenKind.Punctuation));
+      i += 1;
+      continue;
+    }
+
+    if (b == B_LBRACE) {
+      braceDepth += 1;
+      spans.push(new SyntaxSpan(i, i + 1, SyntaxTokenKind.Punctuation));
+      i += 1;
+      continue;
+    }
+
+    // Numeric literal
+    if (isDigitByte(b)) {
+      let end = scanZenaNumber(source, i);
+      spans.push(new SyntaxSpan(i, end, SyntaxTokenKind.Number));
+      i = end;
+      continue;
+    }
+
+    // Decorator `@name`
+    if (b == B_AT && i + 1 < len && isIdentStart(bytes[i + 1])) {
+      let start = i;
+      i += 1;
+      while (i < len && isIdentPart(bytes[i])) {
+        i += 1;
+      }
+      spans.push(new SyntaxSpan(start, i, SyntaxTokenKind.Keyword));
+      continue;
+    }
+
+    // Private member `#name`
+    if (b == B_HASH && i + 1 < len && isIdentStart(bytes[i + 1])) {
+      let start = i;
+      i += 1;
+      while (i < len && isIdentPart(bytes[i])) {
+        i += 1;
+      }
+      spans.push(new SyntaxSpan(start, i, SyntaxTokenKind.Identifier));
+      continue;
+    }
+
+    // Identifier, keyword, or type
+    if (isIdentStart(b)) {
+      let start = i;
+      i += 1;
+      while (i < len && isIdentPart(bytes[i])) {
+        i += 1;
+      }
+      let word = sliceUtf8(source, start, i);
+      let kind = if (keywords.has(word)) {
+        SyntaxTokenKind.Keyword;
+      } else if (primTypes.has(word) || b >= B_A && b <= B_Z) {
+        SyntaxTokenKind.Type;
+      } else {
+        SyntaxTokenKind.Identifier;
+      };
+      spans.push(new SyntaxSpan(start, i, kind));
+      continue;
+    }
+
+    // Multi-character operators
+    if (i + 2 < len
+      && (b == B_EQ || b == B_BANG)
+      && bytes[i + 1] == B_EQ
+      && bytes[i + 2] == B_EQ) {
+      spans.push(new SyntaxSpan(i, i + 3, SyntaxTokenKind.Operator));
+      i += 3;
+      continue;
+    }
+    if (i + 1 < len) {
+      let b2 = bytes[i + 1];
+      let isTwoOp = b == B_EQ && (b2 == B_EQ || b2 == B_GT)
+        || b == B_BANG && b2 == B_EQ
+        || b == B_LT && (b2 == B_EQ || b2 == B_LT)
+        || b == B_GT && (b2 == B_EQ || b2 == B_GT)
+        || b == B_AMP && b2 == B_AMP
+        || b == B_PIPE && (b2 == B_PIPE || b2 == B_GT)
+        || b == B_QUESTION && (b2 == B_QUESTION || b2 == B_DOT)
+        || b == B_DOT && b2 == B_DOT
+        || (b == B_PLUS || b == B_MINUS || b == B_STAR || b == B_SLASH)
+          && b2 == B_EQ;
+      if (isTwoOp) {
+        spans.push(new SyntaxSpan(i, i + 2, SyntaxTokenKind.Operator));
+        i += 2;
+        continue;
+      }
+    }
+
+    // Single-character punctuation
+    if (b == B_LPAREN
+      || b == B_RPAREN
+      || b == B_LBRACKET
+      || b == B_RBRACKET
+      || b == B_COMMA
+      || b == B_SEMI
+      || b == B_DOT) {
+      spans.push(new SyntaxSpan(i, i + 1, SyntaxTokenKind.Punctuation));
+      i += 1;
+      continue;
+    }
+
+    // Single-character operator
+    if (b == B_PLUS
+      || b == B_MINUS
+      || b == B_STAR
+      || b == B_SLASH
+      || b == B_PERCENT
+      || b == B_EQ
+      || b == B_LT
+      || b == B_GT
+      || b == B_BANG
+      || b == B_AMP
+      || b == B_PIPE
+      || b == B_CARET
+      || b == B_TILDE
+      || b == B_QUESTION
+      || b == B_COLON) {
+      spans.push(new SyntaxSpan(i, i + 1, SyntaxTokenKind.Operator));
+      i += 1;
+      continue;
+    }
+
+    // Advance past any other single byte cleanly.
+    i += 1;
+  }
+
+  return spans;
+}
+
+/**
+ * Scans a template literal segment from `start` until closing backtick,
+ * interpolation `${`, or EOF. Emits the string segment and (if `${` is hit)
+ * the `${` punctuation span and pushes `braceDepth` onto `templateDepths`.
+ */
+function scanTemplateSegment(source: String, start: i32, includesOpeningBacktick: boolean, spans: GrowableArray<SyntaxSpan>, templateDepths: GrowableArray<i32>, braceDepth: i32) {
+  let bytes = source.utf8;
+  let len = bytes.length;
+  var i = if (includesOpeningBacktick) start + 1 else start;
+  while (i < len) {
+    let b = bytes[i];
+    if (b == B_BACKSLASH) {
+      i = if (i + 2 <= len) i + 2 else len;
+      continue;
+    }
+    if (b == B_BACKTICK) {
+      spans.push(new SyntaxSpan(start, i + 1, SyntaxTokenKind.String));
+      return i + 1;
+    }
+    if (b == B_DOLLAR && i + 1 < len && bytes[i + 1] == B_LBRACE) {
+      if (i > start) {
+        spans.push(new SyntaxSpan(start, i, SyntaxTokenKind.String));
+      }
+      spans.push(new SyntaxSpan(i, i + 2, SyntaxTokenKind.Punctuation));
+      templateDepths.push(braceDepth);
+      return i + 2;
+    }
+    i += 1;
+  }
+  if (len > start) {
+    spans.push(new SyntaxSpan(start, len, SyntaxTokenKind.String));
+  }
+  return len;
+}
+
+// ---------------------------------------------------------------------------
+// JSON tokenizer
+// ---------------------------------------------------------------------------
+
+/** Tokenizes JSON source into property keys, strings, numbers, keywords, and punctuation. */
+export function tokenizeJson(source: String): GrowableArray<SyntaxSpan> {
+  let spans = new GrowableArray<SyntaxSpan>();
+  let bytes = source.utf8;
+  let len = bytes.length;
+  var i = 0;
+
+  while (i < len) {
+    let b = bytes[i];
+    if (isSpaceByte(b)) {
+      i += 1;
+      continue;
+    }
+
+    // String or object property key
+    if (b == B_DQUOTE) {
+      let end = scanQuotedString(source, i, B_DQUOTE);
+      var look = end;
+      while (look < len && isSpaceByte(bytes[look])) {
+        look += 1;
+      }
+      let kind = if (look < len && bytes[look] == B_COLON) {
+        SyntaxTokenKind.Property;
+      } else {
+        SyntaxTokenKind.String;
+      };
+      spans.push(new SyntaxSpan(i, end, kind));
+      i = end;
+      continue;
+    }
+
+    // Number (including optional leading '-')
+    if (isDigitByte(b)
+      || b == B_MINUS && i + 1 < len && isDigitByte(bytes[i + 1])) {
+      let start = i;
+      if (b == B_MINUS) {
+        i += 1;
+      }
+      while (i < len && isDigitByte(bytes[i])) {
+        i += 1;
+      }
+      if (i + 1 < len && bytes[i] == B_DOT && isDigitByte(bytes[i + 1])) {
+        i += 1;
+        while (i < len && isDigitByte(bytes[i])) {
+          i += 1;
+        }
+      }
+      if (i < len && (bytes[i] == 0x65 as u8 || bytes[i] == 0x45 as u8)) {
+        var exp = i + 1;
+        if (exp < len && (bytes[exp] == B_PLUS || bytes[exp] == B_MINUS)) {
+          exp += 1;
+        }
+        if (exp < len && isDigitByte(bytes[exp])) {
+          i = exp;
+          while (i < len && isDigitByte(bytes[i])) {
+            i += 1;
+          }
+        }
+      }
+      spans.push(new SyntaxSpan(start, i, SyntaxTokenKind.Number));
+      continue;
+    }
+
+    // Keywords: true, false, null
+    if (b >= B_a && b <= B_z) {
+      let start = i;
+      while (i < len && bytes[i] >= B_a && bytes[i] <= B_z) {
+        i += 1;
+      }
+      let word = sliceUtf8(source, start, i);
+      if (word == 'true' || word == 'false' || word == 'null') {
+        spans.push(new SyntaxSpan(start, i, SyntaxTokenKind.Keyword));
+      } else {
+        spans.push(new SyntaxSpan(start, i, SyntaxTokenKind.Identifier));
+      }
+      continue;
+    }
+
+    // Punctuation
+    if (b == B_LBRACE
+      || b == B_RBRACE
+      || b == B_LBRACKET
+      || b == B_RBRACKET
+      || b == B_COLON
+      || b == B_COMMA) {
+      spans.push(new SyntaxSpan(i, i + 1, SyntaxTokenKind.Punctuation));
+      i += 1;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  return spans;
+}
+
+// ---------------------------------------------------------------------------
+// Markdown tokenizer
+// ---------------------------------------------------------------------------
+
+/** Checks whether the line `[lineStart, lineEnd)` opens a fenced code block. */
+function fencePrefix(source: String, lineStart: i32, lineEnd: i32): inline (true, u8, i32) | inline (false, _, _) {
+  let bytes = source.utf8;
+  var i = lineStart;
+  var spaces = 0;
+  while (i < lineEnd && bytes[i] == B_SPACE && spaces < 3) {
+    i += 1;
+    spaces += 1;
+  }
+  if (i >= lineEnd) {
+    return (false, _, _);
+  }
+  let ch = bytes[i];
+  if (ch != B_BACKTICK && ch != B_TILDE) {
+    return (false, _, _);
+  }
+  var count = 0;
+  while (i < lineEnd && bytes[i] == ch) {
+    i += 1;
+    count += 1;
+  }
+  if (count < 3) {
+    return (false, _, _);
+  }
+  return (true, ch, count);
+}
+
+/** Checks whether `[lineStart, lineEnd)` is a valid closing fence for `(fenceChar, minCount)`. */
+function isClosingFence(source: String, lineStart: i32, lineEnd: i32, fenceChar: u8, minCount: i32) {
+  let bytes = source.utf8;
+  var i = lineStart;
+  var spaces = 0;
+  while (i < lineEnd && bytes[i] == B_SPACE && spaces < 3) {
+    i += 1;
+    spaces += 1;
+  }
+  var count = 0;
+  while (i < lineEnd && bytes[i] == fenceChar) {
+    i += 1;
+    count += 1;
+  }
+  if (count < minCount) {
+    return false;
+  }
+  while (i < lineEnd) {
+    if (bytes[i] != B_SPACE && bytes[i] != B_TAB) {
+      return false;
+    }
+    i += 1;
+  }
+  return true;
+}
+
+/** Whether `[lineStart, lineEnd)` is an ATX heading (`#`..`######` + space/EOL). */
+function isAtxHeading(source: String, lineStart: i32, lineEnd: i32) {
+  let bytes = source.utf8;
+  var i = lineStart;
+  var spaces = 0;
+  while (i < lineEnd && bytes[i] == B_SPACE && spaces < 3) {
+    i += 1;
+    spaces += 1;
+  }
+  var hashes = 0;
+  while (i < lineEnd && bytes[i] == B_HASH && hashes < 7) {
+    i += 1;
+    hashes += 1;
+  }
+  if (hashes == 0 || hashes > 6) {
+    return false;
+  }
+  return i == lineEnd || bytes[i] == B_SPACE || bytes[i] == B_TAB;
+}
+
+/** Scans inline Markdown elements (code, links, bold, italic) on `[lineStart, lineEnd)`. */
+function tokenizeMarkdownInline(source: String, lineStart: i32, lineEnd: i32, spans: GrowableArray<SyntaxSpan>) {
+  let bytes = source.utf8;
+  var i = lineStart;
+  while (i < lineEnd) {
+    let b = bytes[i];
+
+    // Escaped character
+    if (b == B_BACKSLASH && i + 1 < lineEnd) {
+      i += 2;
+      continue;
+    }
+
+    // Inline code `` `...` ``
+    if (b == B_BACKTICK) {
+      let openStart = i;
+      var ticks = 0;
+      while (i < lineEnd && bytes[i] == B_BACKTICK) {
+        i += 1;
+        ticks += 1;
+      }
+      var closePos = -1;
+      var scan = i;
+      while (scan < lineEnd) {
+        if (bytes[scan] == B_BACKTICK) {
+          var run = 0;
+          while (scan + run < lineEnd && bytes[scan + run] == B_BACKTICK) {
+            run += 1;
+          }
+          if (run == ticks) {
+            closePos = scan + run;
+            break;
+          }
+          scan += run;
+        } else {
+          scan += 1;
+        }
+      }
+      if (closePos > 0) {
+        spans.push(new SyntaxSpan(openStart, closePos, SyntaxTokenKind.Code));
+        i = closePos;
+      }
+      continue;
+    }
+
+    // Link `[label](url)`
+    if (b == B_LBRACKET) {
+      let linkStart = i;
+      var scan = i + 1;
+      var closeBracket = -1;
+      while (scan < lineEnd) {
+        if (bytes[scan] == B_BACKSLASH && scan + 1 < lineEnd) {
+          scan += 2;
+          continue;
+        }
+        if (bytes[scan] == B_RBRACKET) {
+          closeBracket = scan;
+          break;
+        }
+        scan += 1;
+      }
+      if (closeBracket > linkStart + 1
+        && closeBracket + 1 < lineEnd
+        && bytes[closeBracket + 1] == B_LPAREN) {
+        var urlScan = closeBracket + 2;
+        var closeParen = -1;
+        while (urlScan < lineEnd) {
+          if (bytes[urlScan] == B_BACKSLASH && urlScan + 1 < lineEnd) {
+            urlScan += 2;
+            continue;
+          }
+          if (bytes[urlScan] == B_RPAREN) {
+            closeParen = urlScan;
+            break;
+          }
+          urlScan += 1;
+        }
+        if (closeParen > closeBracket + 1) {
+          spans.push(
+            new SyntaxSpan(linkStart, closeParen + 1, SyntaxTokenKind.Link)
+          );
+          i = closeParen + 1;
+          continue;
+        }
+      }
+      i += 1;
+      continue;
+    }
+
+    // Bold `**...**` or `__...__`
+    if ((b == B_STAR || b == B_UNDER) && i + 1 < lineEnd && bytes[i + 1] == b) {
+      let openStart = i;
+      var scan = i + 2;
+      var closePos = -1;
+      while (scan + 1 < lineEnd) {
+        if (bytes[scan] == B_BACKSLASH && scan + 1 < lineEnd) {
+          scan += 2;
+          continue;
+        }
+        if (bytes[scan] == b && bytes[scan + 1] == b) {
+          if (scan > openStart + 2) {
+            closePos = scan + 2;
+          }
+          break;
+        }
+        scan += 1;
+      }
+      if (closePos > 0) {
+        spans.push(new SyntaxSpan(openStart, closePos, SyntaxTokenKind.Bold));
+        i = closePos;
+        continue;
+      }
+      i += 2;
+      continue;
+    }
+
+    // Italic `*...*` or `_..._`
+    if (b == B_STAR || b == B_UNDER) {
+      let intraword = b == B_UNDER
+        && i > lineStart
+        && isIdentPart(bytes[i - 1]);
+      if (!intraword) {
+        let openStart = i;
+        var scan = i + 1;
+        var closePos = -1;
+        while (scan < lineEnd) {
+          if (bytes[scan] == B_BACKSLASH && scan + 1 < lineEnd) {
+            scan += 2;
+            continue;
+          }
+          if (bytes[scan] == b) {
+            let closeIntraword = b == B_UNDER
+              && scan + 1 < lineEnd
+              && isIdentPart(bytes[scan + 1]);
+            if (!closeIntraword && scan > openStart + 1) {
+              closePos = scan + 1;
+              break;
+            }
+          }
+          scan += 1;
+        }
+        if (closePos > 0) {
+          spans.push(
+            new SyntaxSpan(openStart, closePos, SyntaxTokenKind.Italic)
+          );
+          i = closePos;
+          continue;
+        }
+      }
+      i += 1;
+      continue;
+    }
+
+    i += 1;
+  }
+}
+
+/**
+ * Tokenizes Markdown into headings, fenced code blocks, inline code, links,
+ * bold, and italic spans.
+ */
+export function tokenizeMarkdown(source: String): GrowableArray<SyntaxSpan> {
+  let spans = new GrowableArray<SyntaxSpan>();
+  let bytes = source.utf8;
+  let len = bytes.length;
+
+  var inFence = false;
+  var fenceStart = 0;
+  var fenceChar = B_BACKTICK;
+  var fenceCount = 0;
+
+  var pos = 0;
+  while (pos < len) {
+    let lineStart = pos;
+    var lineEnd = pos;
+    while (lineEnd < len && bytes[lineEnd] != B_LF && bytes[lineEnd] != B_CR) {
+      lineEnd += 1;
+    }
+    var nextPos = lineEnd;
+    if (nextPos < len && bytes[nextPos] == B_CR) {
+      nextPos += 1;
+    }
+    if (nextPos < len && bytes[nextPos] == B_LF) {
+      nextPos += 1;
+    }
+
+    if (inFence) {
+      if (isClosingFence(source, lineStart, lineEnd, fenceChar, fenceCount)) {
+        spans.push(new SyntaxSpan(fenceStart, lineEnd, SyntaxTokenKind.Code));
+        inFence = false;
+      }
+    } else if (let (true, ch, count) = fencePrefix(
+      source,
+      lineStart,
+      lineEnd
+    )) {
+      inFence = true;
+      fenceStart = lineStart;
+      fenceChar = ch;
+      fenceCount = count;
+    } else if (lineEnd > lineStart
+      && isAtxHeading(source, lineStart, lineEnd)) {
+      spans.push(new SyntaxSpan(lineStart, lineEnd, SyntaxTokenKind.Heading));
+    } else if (lineEnd > lineStart) {
+      tokenizeMarkdownInline(source, lineStart, lineEnd, spans);
+    }
+
+    pos = nextPos;
+  }
+
+  // Unclosed fenced code block spans through EOF.
+  if (inFence && len > fenceStart) {
+    spans.push(new SyntaxSpan(fenceStart, len, SyntaxTokenKind.Code));
+  }
+
+  return spans;
+}

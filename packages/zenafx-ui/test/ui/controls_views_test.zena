@@ -1,0 +1,1521 @@
+/**
+ * In-process Zena UI test suite and Light/Dark visual specimen board for
+ * Wave 3 Category 3 controls (`packages/zenafx-ui/src/views/controls/`).
+ */
+
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {none, some} from 'zena:core';
+import {
+  Align,
+  Axis,
+  Box,
+  Overflow,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  full,
+  px,
+  rgb,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {
+  FieldValidator,
+  FormModel,
+  minLength,
+  required,
+} from 'zenafx-ui/form_model';
+import {
+  iconCheck,
+  iconPlus,
+  iconSearch,
+  iconSettings,
+} from 'zenafx-ui/icons/paths';
+import {Orientation} from 'zenafx-ui/interaction';
+import {SyntaxLanguage} from 'zenafx-ui/syntax';
+import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
+import {Density} from 'zenafx-ui/tokens/density';
+import {ThemeProvider} from 'zenafx-ui/tokens/provider';
+import {
+  borderSubtle,
+  borderWidth,
+  darkTheme,
+  fontSizeLg,
+  fontSizeSm,
+  fontSizeXs,
+  lightTheme,
+  radiusLg,
+  surfaceCanvas,
+  surfaceChrome,
+  surfaceRaised,
+  textMuted,
+  textPrimary,
+} from 'zenafx-ui/tokens/theme';
+import {
+  Button,
+  ButtonGroup,
+  ButtonVariant,
+  SegmentedControl,
+  ToggleButton,
+} from 'zenafx-ui/views/controls/button';
+import {Checkbox} from 'zenafx-ui/views/controls/checkbox';
+import {
+  CodeDiagnostic,
+  CodeEditor,
+  CodeView,
+  DiagnosticSeverity,
+  buildCodeDecorations,
+  buildSyntaxTextSpans,
+} from 'zenafx-ui/views/controls/code_editor';
+import {Combobox} from 'zenafx-ui/views/controls/combobox';
+import {ControlSize} from 'zenafx-ui/views/controls/common';
+import {
+  Fieldset,
+  FieldsetVariant,
+  Form,
+  FormField,
+  FormFieldLayout,
+  Label,
+} from 'zenafx-ui/views/controls/form';
+import {
+  ProgressBar,
+  ProgressTone,
+  Spinner,
+} from 'zenafx-ui/views/controls/progress';
+import {RadioGroup} from 'zenafx-ui/views/controls/radio';
+import {Dropdown, Select} from 'zenafx-ui/views/controls/select';
+import {Slider} from 'zenafx-ui/views/controls/slider';
+import {Switch} from 'zenafx-ui/views/controls/switch';
+import {TextArea} from 'zenafx-ui/views/controls/text_area';
+import {
+  NumberInput,
+  SearchInput,
+  TextInput,
+} from 'zenafx-ui/views/controls/text_input';
+
+let pageStyle = Style {
+  width: full,
+  height: full,
+  padding: { all: 16.0 },
+  gap: 12.0,
+  axis: Axis.Column,
+  align: Align.Start,
+
+  useProp(backgroundProp, surfaceCanvas)
+};
+
+final class WrapView extends View {
+  #buildFn: () => TemplateInstance;
+
+  new(buildFn: () => TemplateInstance) : #buildFn = buildFn, super() {}
+
+  build(): TemplateInstance {
+    return this.#buildFn();
+  }
+}
+
+function makeActionsHarness(onPress: () => void, onToggle: (pressed: boolean) => void, onSegSingle: (v: String) => void, onSegMulti: (vs: Array<String>) => void) {
+  let solidBtn = new Button(
+    'Save',
+    onPress,
+    ButtonVariant.Solid,
+    ControlSize.Md,
+    iconCheck
+  );
+  let ghostBtn = new Button(
+    'Skip',
+    onPress,
+    ButtonVariant.Ghost,
+    ControlSize.Sm
+  );
+  let iconBtn = new Button(
+    '',
+    onPress,
+    ButtonVariant.Outline,
+    ControlSize.Md,
+    iconSettings,
+    null,
+    true,
+    false,
+    false,
+    'Settings'
+  );
+  let loadingBtn = new Button(
+    'Saving',
+    onPress,
+    ButtonVariant.Solid,
+    ControlSize.Md,
+    null,
+    null,
+    false,
+    true
+  );
+  let disabledBtn = new Button(
+    'Disabled',
+    onPress,
+    ButtonVariant.Danger,
+    ControlSize.Md,
+    null,
+    null,
+    false,
+    false,
+    true
+  );
+  let toggleBtn = new ToggleButton(
+    'Pin',
+    false,
+    onToggle,
+    ButtonVariant.Outline,
+    ControlSize.Md,
+    iconPlus
+  );
+  let group = new ButtonGroup(
+    [
+      { id: 'cut', label: 'Cut', onPress: onPress },
+      { id: 'copy', label: 'Copy', onPress: onPress },
+      { id: 'paste', label: 'Paste', disabled: true, onPress: onPress }
+    ]
+  );
+  let singleSeg = new SegmentedControl(
+    [
+      { value: 'day', label: 'Day' },
+      { value: 'week', label: 'Week' },
+      { value: 'month', label: 'Month', disabled: true },
+      { value: 'year', label: 'Year' }
+    ],
+    'day',
+    [],
+    false,
+    onSegSingle
+  );
+  let multiSeg = new SegmentedControl(
+    [
+      { value: 'bold', label: 'Bold' },
+      { value: 'italic', label: 'Italic' },
+      { value: 'code', label: 'Code' }
+    ],
+    '',
+    ['bold'],
+    true,
+    null,
+    onSegMulti
+  );
+  let root = new WrapView(
+    () => @ui Box {
+      style: pageStyle,
+
+      Box {
+        style: Style { axis: Axis.Row, align: Align.Center, gap: 8.0 },
+
+        $(solidBtn)
+        $(ghostBtn)
+        $(iconBtn)
+        $(loadingBtn)
+        $(disabledBtn)
+        $(toggleBtn)
+      }
+      $(group)
+      $(singleSeg)
+      $(multiSeg)
+    }
+  );
+  return (root, solidBtn, loadingBtn, disabledBtn, toggleBtn, singleSeg, multiSeg);
+}
+
+let actionTests = suite(
+  'Category 3: Actions (Button, ToggleButton, ButtonGroup, SegmentedControl)',
+  () => {
+    test(
+      'button variants, loading/disabled states, ToggleButton, ButtonGroup, and SegmentedControl',
+      async () => {
+        var presses = 0;
+        var toggleVal = false;
+        var singleVal = 'day';
+        var multiVals: Array<String> = ['bold'];
+
+        let (root, solidBtn, _loadingBtn, _disabledBtn, toggleBtn, singleSeg, multiSeg) = makeActionsHarness(
+          () => {
+            presses += 1;
+          },
+          (p) => {
+            toggleVal = p;
+          },
+          (v) => {
+            singleVal = v;
+          },
+          (vs) => {
+            multiVals = vs;
+          }
+        );
+
+        let host = await TestHost.mount(
+          root,
+          { width: 720 as u32, height: 320 as u32 }
+        );
+        let json = host.inspectJson();
+        isTrue(json.contains('"role":"button"'), 'btn role');
+        isTrue(json.contains('"busy"'), 'btn busy');
+        isTrue(json.contains('"disabled"'), 'btn disabled');
+        isTrue(json.contains('"role":"group"'), 'group role');
+        isTrue(json.contains('"role":"radiogroup"'), 'radiogroup role');
+
+        // Click Solid button + keyboard Enter
+        await host.clickText('Save');
+        await host.settle();
+        equal(presses, 1);
+
+        isTrue(solidBtn.focus(), 'solidBtn.focus');
+        await host.settle();
+        await host.pressKey('Enter');
+        await host.settle();
+        equal(presses, 2);
+
+        // Disabled and loading buttons ignore clicks
+        await host.clickText('Disabled');
+        await host.clickText('Saving');
+        await host.settle();
+        equal(presses, 2);
+
+        // ToggleButton click + Space
+        await host.clickText('Pin');
+        await host.settle();
+        isTrue(toggleVal, 'toggleVal');
+        isTrue(toggleBtn.pressed, 'toggleBtn.pressed');
+        isTrue(host.inspectJson().contains('"checked"'), 'toggle checked');
+        await host.pressKey(' ');
+        await host.settle();
+        isFalse(toggleVal, 'toggleVal off');
+
+        // ButtonGroup active vs disabled items
+        await host.clickText('Cut');
+        await host.clickText('Copy');
+        await host.clickText('Paste');
+        await host.settle();
+        equal(presses, 4);
+
+        // SegmentedControl single-select skips disabled 'Month' on ArrowRight
+        await host.clickText('Day');
+        await host.settle();
+        await host.pressKey('ArrowRight');
+        await host.settle();
+        equal(singleVal, 'week');
+        equal(singleSeg.value, 'week');
+        await host.pressKey('ArrowRight');
+        await host.settle();
+        equal(singleVal, 'year');
+
+        // SegmentedControl multi-select toggles multiple values
+        await host.clickText('Italic');
+        await host.settle();
+        equal(multiVals.length, 2);
+        equal(multiSeg.values[0], 'bold');
+        equal(multiSeg.values[1], 'italic');
+
+        host.unmount();
+      }
+    );
+  }
+);
+
+let textNumericTests = suite(
+  'Category 3: Text & Numeric Controls',
+  () => {
+    test(
+      'TextInput slots, clear, password masking, invalid/readonly/disabled, and density sizing',
+      async () => {
+        var latest = '';
+        var cleared = 0;
+        var submitted = '';
+
+        let textIn = new TextInput(
+          '',
+          'Username',
+          (v) => {
+            latest = v;
+          },
+          (v) => {
+            submitted = v;
+          },
+          () => {
+            cleared += 1;
+          },
+          null,
+          ControlSize.Md,
+          iconSearch,
+          null,
+          null,
+          null,
+          true
+        );
+        let passIn = new TextInput(
+          'abc',
+          'Secret',
+          null,
+          null,
+          null,
+          null,
+          ControlSize.Md,
+          null,
+          null,
+          null,
+          null,
+          false,
+          true
+        );
+        let invalidRoIn = new TextInput(
+          'fixed',
+          '',
+          null,
+          null,
+          null,
+          null,
+          ControlSize.Md,
+          null,
+          null,
+          null,
+          null,
+          false,
+          false,
+          true,
+          true
+        );
+        let compactIn = new TextInput(
+          '',
+          'Compact',
+          null,
+          null,
+          null,
+          null,
+          ControlSize.Md
+        );
+        let comfyIn = new TextInput(
+          '',
+          'Comfy',
+          null,
+          null,
+          null,
+          null,
+          ControlSize.Md
+        );
+
+        let root = new WrapView(
+          () => @ui Box {
+            style: pageStyle,
+
+            $(textIn)
+            $(passIn)
+            $(invalidRoIn)
+            ThemeProvider {
+              theme: lightTheme,
+              density: some(Density.Compact),
+
+              $(compactIn)
+            }
+            ThemeProvider {
+              theme: lightTheme,
+              density: some(Density.Spacious),
+
+              $(comfyIn)
+            }
+          }
+        );
+
+        let host = await TestHost.mount(
+          root,
+          { width: 640 as u32, height: 360 as u32 }
+        );
+
+        // Density sizing checks
+        let compactRect = host.getByText('Compact');
+        let comfyRect = host.getByText('Comfy');
+        isTrue(comfyRect.y > compactRect.y);
+
+        // Password masking renders bullets, keeps plaintext internally
+        equal(passIn.value, 'abc');
+        isTrue(host.findText('•••', false).length == 1);
+        isTrue(host.findText('abc', false).length == 0);
+
+        // Invalid + readonly tags + blocks edits
+        let json0 = host.inspectJson();
+        isTrue(json0.contains('"invalid"'));
+        isTrue(json0.contains('"readonly"'));
+        isTrue(invalidRoIn.focus());
+        await host.settle();
+        await host.typeText('xyz');
+        await host.settle();
+        equal(invalidRoIn.value, 'fixed');
+
+        // Type into TextInput, submit, then clear via Clear button
+        isTrue(textIn.focus());
+        await host.settle();
+        await host.typeText('alice');
+        await host.settle();
+        equal(latest, 'alice');
+        equal(textIn.value, 'alice');
+        await host.pressKey('Enter');
+        await host.settle();
+        equal(submitted, 'alice');
+
+        let clearRects = host.findRole('button');
+        isTrue(clearRects.length >= 1);
+        await host.clickRect(clearRects[0]);
+        await host.settle();
+        equal(textIn.value, '');
+        equal(cleared, 1);
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'SearchInput Escape-to-clear, NumberInput steppers & keyboard clamping, TextArea multi-line',
+      async () => {
+        var searchCleared = 0;
+        var numVal = 5.0;
+        var areaVal = 'line1';
+
+        let search = new SearchInput(
+          'query',
+          'Filter...',
+          null,
+          null,
+          () => {
+            searchCleared += 1;
+          }
+        );
+        let number = new NumberInput(
+          5.0,
+          some(0.0),
+          some(20.0),
+          2.0,
+          1,
+          '',
+          (v) => {
+            numVal = v;
+          }
+        );
+        let area = new TextArea(
+          'line1',
+          'Notes',
+          3,
+          false,
+          (v) => {
+            areaVal = v;
+          }
+        );
+
+        let root = new WrapView(
+          () => @ui Box {
+            style: pageStyle,
+
+            $(search)
+            $(number)
+            $(area)
+          }
+        );
+
+        let host = await TestHost.mount(
+          root,
+          { width: 640 as u32, height: 360 as u32 }
+        );
+        let json = host.inspectJson();
+        isTrue(json.contains('"role":"searchbox"'));
+        isTrue(json.contains('"role":"spinbutton"'));
+        isTrue(json.contains('"value_now":5'));
+        isTrue(json.contains('"value_min":0'));
+        isTrue(json.contains('"value_max":20'));
+
+        // SearchInput Escape-to-clear
+        isTrue(search.focus());
+        await host.settle();
+        await host.pressKey('Escape');
+        await host.settle();
+        equal(search.value, '');
+        equal(searchCleared, 1);
+
+        // NumberInput ArrowUp, Shift+ArrowUp (clamped at 20), and Decrement button
+        isTrue(number.focus());
+        await host.settle();
+        await host.pressKey('ArrowUp');
+        await host.settle();
+        equal(numVal, 7.0);
+        await host.pressKey('ArrowUp', { shift: true });
+        await host.settle();
+        equal(numVal, 20.0);
+
+        let btns = host.findRole('button');
+        // Decrement button is the second stepper button (Increment is first)
+        isTrue(btns.length >= 2);
+        await host.clickRect(btns[1]);
+        await host.settle();
+        equal(numVal, 18.0);
+
+        // TextArea multi-line Enter + typing + Backspace
+        isTrue(area.focus());
+        await host.settle();
+        await host.pressKey('End');
+        await host.pressKey('Enter');
+        await host.typeText('line2');
+        await host.settle();
+        equal(areaVal, 'line1\nline2');
+        await host.pressKey('Backspace');
+        await host.settle();
+        equal(areaVal, 'line1\nline');
+
+        host.unmount();
+      }
+    );
+  }
+);
+
+let codeEditorTests = suite(
+  'Category 3: CodeView & CodeEditor',
+  () => {
+    test(
+      'multi-cursor editing, syntax TextSpans, wavy diagnostics, and Escape collapse',
+      async () => {
+        var codeText = 'let x = 1;\nlet y = 2;';
+        let diags = [
+          new CodeDiagnostic(4, 5, DiagnosticSeverity.Error, 'unused x'),
+          new CodeDiagnostic(15, 16, DiagnosticSeverity.Warning, 'unused y')
+        ];
+        let editor = new CodeEditor(
+          codeText,
+          some(SyntaxLanguage.Zena),
+          diags,
+          '',
+          true,
+          false,
+          true,
+          2,
+          (v) => {
+            codeText = v;
+          }
+        );
+        let viewer = new CodeView(
+          'let ok = true;',
+          some(SyntaxLanguage.Zena),
+          [new CodeDiagnostic(9, 13, DiagnosticSeverity.Info, 'literal')]
+        );
+
+        let root = new WrapView(
+          () => @ui Box {
+            style: pageStyle,
+
+            $(editor)
+            $(viewer)
+          }
+        );
+
+        let host = await TestHost.mount(
+          root,
+          { width: 680 as u32, height: 360 as u32 }
+        );
+        let spans = buildSyntaxTextSpans(
+          codeText,
+          some(SyntaxLanguage.Zena),
+          false
+        );
+        isTrue(spans.length >= 2);
+        let decs = buildCodeDecorations(
+          null,
+          diags,
+          codeText.utf8.length,
+          false
+        );
+        equal(decs.length, 2);
+        isTrue(host.findText('let x = 1;', false).length == 1);
+        isTrue(host.findText('let ok = true;', false).length == 1);
+
+        // Multi-cursor: place primary caret at start of line 1 ('let'), add second cursor on line 2
+        isTrue(editor.focus());
+        await host.settle();
+        editor.document.setCursor(0);
+        editor.addCursorAt(11);
+        await host.settle();
+        equal(editor.selections.length, 2);
+        isTrue(host.sceneSnapshot().contains(':focused'));
+
+        // Simultaneous edit at both cursors ("let" -> "var" via Cmd/Ctrl+D or typing prefix)
+        await host.typeText('/*c*/ ');
+        await host.settle();
+        equal(codeText, '/*c*/ let x = 1;\n/*c*/ let y = 2;');
+
+        // Escape collapses multi-cursor back to primary cursor
+        await host.pressKey('Escape');
+        await host.settle();
+        equal(editor.selections.length, 1);
+
+        // Cmd/Ctrl+D selects next matching occurrence ("let")
+        editor.document.setCursor(7);
+        await host.settle();
+        await host.keyDown('d', { control: true });
+        await host.settle();
+        await host.keyDown('d', { control: true });
+        await host.settle();
+        equal(editor.selections.length, 2);
+
+        host.unmount();
+      }
+    );
+  }
+);
+
+let selectionRangeTests = suite(
+  'Category 3: Selection, Range & Feedback Controls',
+  () => {
+    test(
+      'Checkbox, Switch, RadioGroup roving focus, ProgressBar & Spinner reduced motion',
+      async () => {
+        var cbChecked = false;
+        var radioVal = 'a';
+        var switched = false;
+
+        let cbMixed = new Checkbox(false, true, 'Select all');
+        let cb = new Checkbox(
+          false,
+          false,
+          'Accept terms',
+          (c) => {
+            cbChecked = c;
+          }
+        );
+        let sw = new Switch(
+          false,
+          'Notifications',
+          (c) => {
+            switched = c;
+          }
+        );
+        let rg = new RadioGroup(
+          [
+            { value: 'a', label: 'Alpha' },
+            { value: 'b', label: 'Beta', disabled: true },
+            { value: 'c', label: 'Gamma' }
+          ],
+          'a',
+          Orientation.Horizontal,
+          (v) => {
+            radioVal = v;
+          }
+        );
+        let progDet = new ProgressBar(
+          45.0,
+          0.0,
+          100.0,
+          false,
+          ControlSize.Md,
+          ProgressTone.Success,
+          'Upload',
+          true
+        );
+        let progInd = new ProgressBar(
+          0.0,
+          0.0,
+          100.0,
+          true,
+          ControlSize.Md,
+          ProgressTone.Accent,
+          'Syncing'
+        );
+        let spin = new Spinner(ControlSize.Md, 'Working');
+
+        let root = new WrapView(
+          () => @ui Box {
+            style: pageStyle,
+
+            $(cbMixed)
+            $(cb)
+            $(sw)
+            $(rg)
+            $(progDet)
+            $(progInd)
+            $(spin)
+          }
+        );
+
+        let host = await TestHost.mount(
+          root,
+          { width: 680 as u32, height: 420 as u32 }
+        );
+        let json = host.inspectJson();
+        isTrue(json.contains('"role":"checkbox"'));
+        isTrue(json.contains('"mixed"'));
+        isTrue(json.contains('"role":"switch"'));
+        isTrue(json.contains('"role":"radiogroup"'));
+        isTrue(json.contains('"role":"progressbar"'));
+        isTrue(json.contains('"role":"status"'));
+
+        // Checkbox mixed -> checked on click, unchecked on Space
+        await host.clickText('Select all');
+        await host.settle();
+        isFalse(cbMixed.indeterminate);
+        isTrue(cbMixed.checked);
+
+        isTrue(cb.focus());
+        await host.settle();
+        await host.pressKey(' ');
+        await host.settle();
+        isTrue(cbChecked);
+
+        // Switch toggle
+        await host.clickText('Notifications');
+        await host.settle();
+        isTrue(switched);
+        isTrue(sw.checked);
+
+        // RadioGroup horizontal ArrowRight skips disabled 'Beta' -> 'Gamma'
+        await host.clickText('Alpha');
+        await host.settle();
+        await host.pressKey('ArrowRight');
+        await host.settle();
+        equal(radioVal, 'c');
+
+        // Reduced motion affects Spinner vector path
+        let normalJson = host.inspectJson();
+        host.setEnv(false, true, false, 1.0);
+        await host.settle();
+        isTrue(spin.reducedMotion);
+        let reducedJson = host.inspectJson();
+        isTrue(normalJson != reducedJson);
+        host.setEnv(false, false, false, 1.0);
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'Select/Dropdown Popover keyboard + typeahead, and Combobox filter + activeDescendant',
+      async () => {
+        var selVal = 'apple';
+        var comboVal = '';
+
+        let select = new Dropdown(
+          [
+            { value: 'apple', label: 'Apple', group: 'Fruits' },
+            { value: 'banana', label: 'Banana', group: 'Fruits' },
+            { value: '_sep', label: '', separator: true },
+            { value: 'cherry', label: 'Cherry', group: 'Berries' }
+          ],
+          'apple',
+          'Pick fruit...',
+          (v) => {
+            selVal = v;
+          },
+          ControlSize.Md,
+          false,
+          false,
+          'Fruit select',
+          null,
+          lightTheme
+        );
+        let combo = new Combobox(
+          [
+            { value: 'al', label: 'Alabama' },
+            { value: 'ak', label: 'Alaska' },
+            { value: 'az', label: 'Arizona' }
+          ],
+          '',
+          'State...',
+          (v) => {
+            comboVal = v;
+          },
+          null,
+          ControlSize.Md,
+          false,
+          false,
+          'State combobox',
+          null,
+          lightTheme
+        );
+
+        let root = new WrapView(
+          () => @ui Box {
+            style: Style { ...pageStyle, gap: 16.0 },
+
+            $(select)
+            $(combo)
+          }
+        );
+
+        let host = await TestHost.mount(
+          root,
+          { width: 640 as u32, height: 420 as u32 }
+        );
+
+        // Open Select via trigger click, verify Popover ListBox + groups + options
+        isTrue(select.focus());
+        await host.settle();
+        await host.pressKey('Enter');
+        await host.settle();
+        isTrue(select.open);
+        isTrue(host.findText('Fruits', false).length == 1);
+        isTrue(host.findRole('listbox').length >= 1);
+
+        // ArrowDown -> Banana, Enter commits
+        await host.pressKey('ArrowDown');
+        await host.settle();
+        await host.pressKey('Enter');
+        await host.settle();
+        isFalse(select.open);
+        equal(selVal, 'banana');
+
+        // Typeahead when closed jumps to Cherry
+        await host.keyDown('c', {}, 'c');
+        await host.settle();
+        equal(selVal, 'cherry');
+
+        // Reopen and Escape dismisses without changing selection
+        await host.pressKey(' ');
+        await host.settle();
+        isTrue(select.open);
+        await host.pressKey('Escape');
+        await host.settle();
+        isFalse(select.open);
+        equal(selVal, 'cherry');
+
+        // Combobox filter typing + ArrowDown + activeDescendant + Enter
+        isTrue(combo.focus());
+        await host.settle();
+        await host.typeText('al');
+        await host.settle();
+        isTrue(combo.open);
+        equal(combo.activeDescendantValue ?? '', 'al');
+        await host.pressKey('ArrowDown');
+        await host.settle();
+        equal(combo.activeDescendantValue ?? '', 'ak');
+        await host.pressKey('Enter');
+        await host.settle();
+        isFalse(combo.open);
+        equal(comboVal, 'ak');
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'Slider single & range mode, pointer capture drag + PointerKind::Cancel rollback, keyboard stepping',
+      async () => {
+        var singleVal = 20.0;
+        var committedVal = -1.0;
+        var lowVal = 20.0;
+        var highVal = 80.0;
+
+        let slider = new Slider(
+          20.0,
+          20.0,
+          80.0,
+          false,
+          0.0,
+          100.0,
+          5.0,
+          0,
+          true,
+          5,
+          true,
+          'Volume',
+          (v) => {
+            singleVal = v;
+          },
+          (v) => {
+            committedVal = v;
+          },
+          null,
+          null,
+          ControlSize.Md,
+          false,
+          'Volume slider',
+          Style { width: px(240.0) }
+        );
+        let rangeSlider = new Slider(
+          0.0,
+          20.0,
+          80.0,
+          true,
+          0.0,
+          100.0,
+          5.0,
+          0,
+          false,
+          5,
+          true,
+          'Price',
+          null,
+          null,
+          (lo, hi) => {
+            lowVal = lo;
+            highVal = hi;
+          },
+          null,
+          ControlSize.Md,
+          false,
+          'Price range',
+          Style { width: px(240.0) }
+        );
+
+        let root = new WrapView(
+          () => @ui Box {
+            style: Style { ...pageStyle, gap: 20.0 },
+
+            $(slider)
+            $(rangeSlider)
+          }
+        );
+
+        let host = await TestHost.mount(
+          root,
+          { width: 400 as u32, height: 320 as u32 }
+        );
+        let json = host.inspectJson();
+        isTrue(json.contains('"role":"slider"'));
+        isTrue(json.contains('"value_now":20'));
+
+        // Keyboard stepping
+        isTrue(slider.focus());
+        await host.settle();
+        await host.pressKey('ArrowRight');
+        await host.settle();
+        equal(singleVal, 25.0);
+        equal(committedVal, 25.0);
+
+        // Pointer capture drag + PointerKind::Cancel rolls back to dragStartValue (25.0)
+        let thumbs = host.findRole('slider');
+        isTrue(thumbs.length >= 1);
+        let trackY = thumbs[0].y + thumbs[0].height / 2.0;
+        // Start near current thumb (~75px along 240px track with padding 16px)
+        await host.pointerDown(76.0, trackY);
+        await host.settle();
+        isTrue(slider.dragging);
+        let startVal = slider.value;
+        await host.move(210.0, trackY);
+        await host.settle();
+        isTrue(slider.value > startVal);
+        await host.pointerCancel();
+        await host.settle();
+        isFalse(slider.dragging);
+        equal(slider.value, startVal);
+
+        // Complete drag commits final value
+        await host.drag(76.0, trackY, 196.0, trackY, 4);
+        await host.settle();
+        isTrue(committedVal > startVal);
+
+        // Range slider low/high bounds clamp safely
+        isTrue(rangeSlider.focus());
+        await host.settle();
+        await host.pressKey('End');
+        await host.settle();
+        equal(lowVal, 80.0);
+        equal(highVal, 80.0);
+
+        host.unmount();
+      }
+    );
+  }
+);
+
+let formTests = suite(
+  'Category 3: Forms, Fieldset & Validation',
+  () => {
+    test(
+      'Form, Fieldset cascading disabled, Label focus activation, and FormField validation a11y',
+      async () => {
+        let model = new FormModel();
+        let emailValidators = new GrowableArray<FieldValidator>();
+        emailValidators.push(required('Email is required'));
+        emailValidators.push(minLength(4, 'Too short'));
+        model.registerField('email', '', emailValidators);
+        var submittedCount = 0;
+        var invalidCount = 0;
+
+        let emailInput = new TextInput(
+          '',
+          'user@example.com',
+          (v) => {
+            model.setValue('email', v);
+          }
+        );
+        let nestedInput = new TextInput('locked', 'Locked');
+        var nestedBtnPresses = 0;
+        let nestedBtn = new Button(
+          'Nested',
+          () => {
+            nestedBtnPresses += 1;
+          }
+        );
+
+        let emailField = new FormField(
+          'email',
+          'Email address',
+          true,
+          'We never share your email',
+          null,
+          model,
+          FormFieldLayout.Vertical,
+          140.0,
+          false,
+          ControlSize.Md,
+          () => {
+            emailInput.focus();
+          }
+        );
+        let directForm = new Form(
+          model,
+          (_m) => {
+            submittedCount += 1;
+          },
+          (_m) => {
+            invalidCount += 1;
+          }
+        );
+
+        let directHost = await TestHost.mount(
+          new WrapView(
+            () => @ui Box {
+              style: pageStyle,
+
+              Box {
+                style: Style {
+                  axis: Axis.Column,
+                  align: Align.Stretch,
+                  gap: 12.0,
+                  width: full
+                },
+
+                Fieldset {
+                  legend: 'Account',
+                  description: 'Primary credentials',
+                  variant: FieldsetVariant.Bordered,
+
+                  $(emailField)
+                  $(emailInput)
+                }
+                Fieldset {
+                  legend: 'Locked group',
+                  variant: FieldsetVariant.Carded,
+                  disabled: true,
+
+                  $(nestedInput)
+                  $(nestedBtn)
+                }
+              }
+            }
+          ),
+          { width: 640 as u32, height: 480 as u32 }
+        );
+
+        // LabelledBy / describedBy strings & click-label focus
+        equal(emailField.labelledBy, 'Email address (required)');
+        isTrue(emailField.describedBy.contains('We never share your email'));
+
+        // Click Label -> activates onLabelActivate and focuses emailInput
+        await directHost.clickText('Email address');
+        await directHost.settle();
+        await directHost.typeText('hi');
+        await directHost.settle();
+        equal(emailInput.value, 'hi');
+        model.setValue('email', '');
+
+        // Cascading Fieldset disabled blocks nested Button & TextInput
+        await directHost.clickText('Nested');
+        await directHost.settle();
+        equal(nestedBtnPresses, 0);
+        isFalse(nestedInput.focus());
+
+        // Submit empty invalid model -> syncFormFields shows Role.Alert error + invalid state
+        isFalse(model.validateAll());
+        emailField.touchAndValidate();
+        await directHost.settle();
+        let errJson = directHost.inspectJson();
+        isTrue(errJson.contains('"role":"alert"'));
+        isTrue(directHost.sceneSnapshot().contains('Email is required'));
+        isTrue(emailField.hasError);
+
+        // Fix value, revalidate, and submit via Form
+        model.setValue('email', 'dev@zena.org');
+        emailField.syncFromModel();
+        await directHost.settle();
+        isFalse(emailField.hasError);
+        isTrue(directForm.submit());
+        equal(submittedCount, 1);
+
+        // Invalid form submission increments invalidCount
+        model.setValue('email', '');
+        isFalse(directForm.submit());
+        equal(invalidCount, 1);
+
+        directHost.unmount();
+      }
+    );
+  }
+);
+
+let specimenTests = suite(
+  'Category 3: Light/Dark Specimen Board',
+  () => {
+    test(
+      'renders Light and Dark Category 3 specimen board screenshot',
+      async () => {
+        let sampleCode = 'import {Button} from \'zenafx-ui\';\nlet count = 42;\nlet unused = bogus;';
+        let specimenDiags = [
+          new CodeDiagnostic(
+            54,
+            60,
+            DiagnosticSeverity.Warning,
+            'unused variable'
+          ),
+          new CodeDiagnostic(
+            63,
+            68,
+            DiagnosticSeverity.Error,
+            'unknown identifier'
+          )
+        ];
+        let specimenForm = new FormModel();
+        let handleValidators = new GrowableArray<FieldValidator>();
+        handleValidators.push(required('Handle is required'));
+        specimenForm.registerField('handle', '', handleValidators);
+        specimenForm.validateAll();
+
+        let makeSpecimenCode = () => {
+          let ed = new CodeEditor(
+            sampleCode,
+            some(SyntaxLanguage.Zena),
+            specimenDiags,
+            '',
+            true,
+            false,
+            true,
+            2,
+            null,
+            null,
+            false,
+            false,
+            false,
+            'Code specimen'
+          );
+          ed.document.setCursor(46);
+          ed.addCursorAt(68);
+          return ed;
+        };
+        let lightCodeEd = makeSpecimenCode();
+        let darkCodeEd = makeSpecimenCode();
+
+        let buildColumn = (dark: boolean, codeEd: CodeEditor) => {
+          let colTheme = if (dark) darkTheme else lightTheme;
+          let panelTitle = if (dark) 'Dark Theme — Category 3 Controls' else 'Light Theme — Category 3 Controls';
+
+          return @ui ThemeProvider {
+            theme: colTheme,
+
+            Box {
+              style: Style {
+                width: px(608.0),
+                padding: { all: 18.0 },
+                gap: 12.0,
+                axis: Axis.Column,
+                align: Align.Stretch,
+
+                useProp(backgroundProp, surfaceChrome)
+                useProp(borderColorProp, borderSubtle)
+                useProp(borderWidthProp, borderWidth)
+                useProp(cornerRadiusProp, radiusLg)
+              },
+
+              Text(panelTitle) {
+                style: Style {
+                  fontWeight: 700,
+
+                  useProp(textColorProp, textPrimary)
+                  useProp(textSizeProp, fontSizeLg)
+                }
+              }
+              // Actions row
+              Box {
+                style: Style {
+                  padding: { all: 12.0 },
+                  gap: 8.0,
+                  axis: Axis.Column,
+                  align: Align.Start,
+
+                  useProp(backgroundProp, surfaceRaised)
+                  useProp(borderColorProp, borderSubtle)
+                  useProp(borderWidthProp, borderWidth)
+                  useProp(cornerRadiusProp, radiusLg)
+                },
+
+                Box {
+                  style: Style {
+                    axis: Axis.Row,
+                    align: Align.Center,
+                    gap: 8.0
+                  },
+
+                  Button {
+                    label: 'Solid',
+                    variant: ButtonVariant.Solid,
+                    leadingIcon: iconCheck
+                  }
+                  Button { label: 'Subtle', variant: ButtonVariant.Subtle }
+                  Button { label: 'Outline', variant: ButtonVariant.Outline }
+                  Button { label: 'Ghost', variant: ButtonVariant.Ghost }
+                  Button { label: 'Danger', variant: ButtonVariant.Danger }
+                  ToggleButton {
+                    label: 'Pin',
+                    pressed: true,
+                    leadingIcon: iconPlus
+                  }
+                }
+                Box {
+                  style: Style {
+                    axis: Axis.Row,
+                    align: Align.Center,
+                    gap: 10.0
+                  },
+
+                  ButtonGroup {
+                    items: [
+                      { id: 'left', label: 'Left' },
+                      { id: 'center', label: 'Center' },
+                      { id: 'right', label: 'Right' }
+                    ]
+                  }
+                  SegmentedControl {
+                    options: [
+                      { value: 'list', label: 'List' },
+                      { value: 'grid', label: 'Grid' },
+                      { value: 'board', label: 'Board' }
+                    ],
+                    value: 'grid'
+                  }
+                  Button {
+                    label: 'Busy',
+                    variant: ButtonVariant.Solid,
+                    loading: true
+                  }
+                }
+              }
+              // Text & numeric row
+              Box {
+                style: Style {
+                  padding: { all: 12.0 },
+                  gap: 8.0,
+                  axis: Axis.Column,
+                  align: Align.Stretch,
+
+                  useProp(backgroundProp, surfaceRaised)
+                  useProp(borderColorProp, borderSubtle)
+                  useProp(borderWidthProp, borderWidth)
+                  useProp(cornerRadiusProp, radiusLg)
+                },
+
+                Box {
+                  style: Style {
+                    axis: Axis.Row,
+                    align: Align.Center,
+                    gap: 8.0
+                  },
+
+                  Box {
+                    style: Style { width: px(185.0) },
+
+                    TextInput {
+                      value: 'hello@zena.dev',
+                      clearable: true,
+                      leadingIcon: iconCheck
+                    }
+                  }
+                  Box {
+                    style: Style { width: px(175.0) },
+
+                    SearchInput { placeholder: 'Search files...' }
+                  }
+                  Box {
+                    style: Style { width: px(120.0) },
+
+                    NumberInput {
+                      value: 42.0,
+                      min: some(0.0),
+                      max: some(100.0)
+                    }
+                  }
+                }
+                TextArea {
+                  value: 'Multi-line TextArea\nLine 2 editing',
+                  rows: 2
+                }
+              }
+              // Selection & range row
+              Box {
+                style: Style {
+                  padding: { all: 12.0 },
+                  gap: 10.0,
+                  axis: Axis.Column,
+                  align: Align.Stretch,
+
+                  useProp(backgroundProp, surfaceRaised)
+                  useProp(borderColorProp, borderSubtle)
+                  useProp(borderWidthProp, borderWidth)
+                  useProp(cornerRadiusProp, radiusLg)
+                },
+
+                Box {
+                  style: Style {
+                    axis: Axis.Row,
+                    align: Align.Center,
+                    gap: 14.0
+                  },
+
+                  Checkbox { label: 'Checked', checked: true }
+                  Checkbox { label: 'Mixed', indeterminate: true }
+                  Switch { label: 'Enabled', checked: true }
+                  RadioGroup {
+                    options: [
+                      { value: 'a', label: 'Opt A' },
+                      { value: 'b', label: 'Opt B' }
+                    ],
+                    value: 'a',
+                    orientation: Orientation.Horizontal
+                  }
+                }
+                Box {
+                  style: Style {
+                    axis: Axis.Row,
+                    align: Align.Center,
+                    gap: 12.0
+                  },
+
+                  Box {
+                    style: Style { width: px(160.0) },
+
+                    Select {
+                      options: [
+                        { value: 'ts', label: 'Zena' },
+                        { value: 'rs', label: 'Rust' }
+                      ],
+                      value: 'ts',
+                      theme: colTheme
+                    }
+                  }
+                  Box {
+                    style: Style { width: px(170.0) },
+
+                    Combobox {
+                      options: [{ value: 'one', label: 'Option One' }],
+                      value: 'one',
+                      theme: colTheme
+                    }
+                  }
+                  Spinner { size: ControlSize.Md }
+                  Box {
+                    style: Style { grow: 1.0 },
+
+                    ProgressBar { value: 68.0, showValue: true, label: 'Build' }
+                  }
+                }
+                Box {
+                  style: Style {
+                    axis: Axis.Row,
+                    align: Align.Start,
+                    gap: 14.0
+                  },
+
+                  Box {
+                    style: Style { grow: 1.0 },
+
+                    Slider {
+                      value: 60.0,
+                      showTicks: true,
+                      tickCount: 5,
+                      showValue: true,
+                      label: 'Gain'
+                    }
+                  }
+                  Box {
+                    style: Style { grow: 1.0 },
+
+                    Slider {
+                      low: 25.0,
+                      high: 75.0,
+                      range: true,
+                      showValue: true,
+                      label: 'Range'
+                    }
+                  }
+                }
+              }
+              // CodeEditor + Form/Fieldset
+              $(codeEd)
+              Fieldset {
+                legend: 'Validation & Fieldset',
+                description: 'FormField error state & required label',
+                variant: FieldsetVariant.Bordered,
+
+                FormField {
+                  name: 'handle',
+                  label: 'Handle',
+                  required: true,
+                  helperText: 'Lowercase ASCII identifier',
+                  error: 'Handle is required',
+                  layout: FormFieldLayout.Horizontal,
+                  labelWidth: 80.0,
+
+                  TextInput { value: '', placeholder: '@name', invalid: true }
+                }
+              }
+            }
+          };
+        };
+
+        let board = new WrapView(
+          () => @ui Box {
+            style: Style {
+              width: full,
+              height: full,
+              padding: { all: 16.0 },
+              gap: 16.0,
+              axis: Axis.Row,
+              align: Align.Start,
+              overflow: Overflow.Clip,
+
+              useProp(backgroundProp, surfaceCanvas)
+            },
+
+            $(buildColumn(false, lightCodeEd))
+            $(buildColumn(true, darkCodeEd))
+          }
+        );
+
+        let host = await TestHost.mount(
+          board,
+          { width: 1264 as u32, height: 960 as u32 }
+        );
+        isTrue(lightCodeEd.focus());
+        await host.settle();
+        host.screenshot('out/controls_views.png');
+        host.unmount();
+      }
+    );
+  }
+);
+
+export async function main(): Future<void> {
+  await runUiTests(
+    [
+      actionTests,
+      textNumericTests,
+      codeEditorTests,
+      selectionRangeTests,
+      formTests,
+      specimenTests
+    ]
+  );
+}

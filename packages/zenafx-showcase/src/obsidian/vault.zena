@@ -1,0 +1,437 @@
+/**
+ * Host-independent Obsidian-style Markdown vault dataset, search index,
+ * backlink resolver, tag aggregator, and document statistics helpers.
+ */
+
+import {HashMap} from 'zena:collections';
+import {signal} from 'zena:signals';
+import {
+  HeadingOutline,
+  MarkdownDocument,
+  extractHeadings,
+  extractTags,
+  extractWikiLinks,
+  parseMarkdown,
+} from 'zenafx-ui/markdown';
+import {TreeNode} from 'zenafx-ui/data_model';
+
+/** A note or folder node displayed inside the vault explorer `TreeView`. */
+export final class VaultEntry(id: String, name: String, path: String, isFolder: boolean, folder: String = '')
+
+/** A mutable Markdown note in the Obsidian workspace vault. */
+export class VaultNote {
+  id: String;
+  title: String;
+  path: String;
+  folder: String;
+  var initialContent: String;
+  @signal var content: String;
+
+  new(id: String, title: String, path: String, folder: String, content: String) : id = id, title = title, path = path, folder = folder, initialContent = content, content = content {}
+
+  /** Whether the note has unsaved edits relative to its initial vault source. */
+  isDirty: boolean {
+    get {
+      return this.content != this.initialContent;
+    }
+  }
+}
+
+/** A backlink match pointing from another vault note to the active note. */
+export class BacklinkMatch(sourceId: String, sourceTitle: String, sourcePath: String, context: String)
+
+/** Aggregated tag usage count across all vault notes. */
+export class TagSummary(tag: String, count: i32)
+
+/** Counts space-delimited words in `text`. */
+export function countWords(text: String): i32 {
+  var count = 0;
+  var inWord = false;
+  for (var i = 0; i < text.length; i += 1) {
+    let b = text.getByteAt(i);
+    let ws = b == 32 || b == 10 || b == 13 || b == 9;
+    if (ws) {
+      inWord = false;
+    } else if (!inWord) {
+      inWord = true;
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/** Counts newline-separated lines in `text` (at least 1). */
+export function countLines(text: String): i32 {
+  if (text.isEmpty) {
+    return 1;
+  }
+  var lines = 1;
+  for (var i = 0; i < text.length; i += 1) {
+    if (text.getByteAt(i) == 10) {
+      lines += 1;
+    }
+  }
+  return lines;
+}
+
+function normalizeLinkKey(raw: String) {
+  var s = raw.trim().toLowerCase();
+  if (s.endsWith('.md')) {
+    s = s.sliceBytes(0, s.length - 3);
+  }
+  var out = '';
+  for (var i = 0; i < s.length; i += 1) {
+    let b = s.getByteAt(i);
+    if (b == 32 || b == 95) {
+      out = out + '-';
+    } else {
+      out = out + s.sliceBytes(i, i + 1);
+    }
+  }
+  return out;
+}
+
+function buildSnippet(content: String, needleLower: String): String {
+  let lines = content.split('\n');
+  for (let line in lines) {
+    let trimmed = line.trim();
+    if (!trimmed.isEmpty && trimmed.toLowerCase().contains(needleLower)) {
+      return if (trimmed.length > 72) {
+        trimmed.sliceBytes(0, 72) + '...';
+      } else {
+        trimmed;
+      };
+    }
+  }
+  for (let line in lines) {
+    let trimmed = line.trim();
+    if (!trimmed.isEmpty) {
+      return if (trimmed.length > 72) {
+        trimmed.sliceBytes(0, 72) + '...';
+      } else {
+        trimmed;
+      };
+    }
+  }
+  return '';
+}
+
+function createInitialNotes() {
+  let notes = new GrowableArray<VaultNote>();
+
+  notes.push(
+    new VaultNote(
+      'home',
+      'Home',
+      'Home.md',
+      '',
+      '# ZenaFX Design System Vault\n\nWelcome to the **Obsidian-style** Markdown workspace inside `zenafx-showcase`. Edit notes in the left source pane to watch the rendered `MarkdownView`, heading outline, backlinks, and `#tags` update live.\n\n> Every component renders directly through WasmGC, `taffy`, `parley`, and `vello_cpu` with zero DOM overhead.\n\n## Core Architecture Notes\n\n- Explore [[Architecture-Overview|Component Model Architecture]]\n- Inspect [[Token-Architecture|Tier 2 Semantic Tokens]]\n- Review [[Render-Pipeline|Retained Scene & Render Pipeline]]\n- Check [[Markdown-Pipeline|Markdown AST & Live Preview]]\n- Track progress in [[Release-Checklist]]\n\n## Wave 4 Status\n\n- [x] Tier 1 & Tier 2 theme/density tokens\n- [x] Single-node `TextSpan` syntax highlighting\n- [x] Interactive `Flow` links, wiki-links, and inline `#tags`\n- [ ] Complete Showcase workspaces and golden captures\n\n```zena\nlet note = parseMarkdown("# Hello Vault\\n\\nSee [[Architecture-Overview]].");\nlet headings = extractHeadings(note);\n```\n\nTags: #obsidian #zenafx #design-system\n'
+    )
+  );
+
+  notes.push(
+    new VaultNote(
+      'architecture-overview',
+      'Architecture-Overview',
+      '01-Architecture/Architecture-Overview.md',
+      '01-Architecture',
+      '# Component Model Architecture\n\nZenaFX separates guest application state from retained scene layout through a clean WIT boundary (`zenafx:host/scene` and `zenafx:core/render`). See [[Home]] and [[Render-Pipeline]] for context.\n\n## Platform & Core Boundary\n\nThe Wasm platform component owns template instantiation, slot projection, and CSS-like cascading style rules, emitting batched `RenderOp` deltas to Rust.\n\n## Fine-Grained Signals\n\n1. `@signal` fields track fine-grained property reads inside `Effect` closures.\n2. Only mutated bindings re-evaluate without re-running `View.build()`.\n3. Nested layouts stay crisp across `Compact`, `Comfortable`, and `Spacious` presets.\n\n```zena\nexport class Counter extends View {\n  @signal var count: i32 = 0;\n}\n```\n\nRelated: [[Token-Architecture]] and [[Release-Checklist]]. #architecture #wasm #zenafx\n'
+    )
+  );
+
+  notes.push(
+    new VaultNote(
+      'render-pipeline',
+      'Render-Pipeline',
+      '01-Architecture/Render-Pipeline.md',
+      '01-Architecture',
+      '# Retained Scene & Render Pipeline\n\nBuilt on **taffy** for Flexbox layout, **parley** for bidirectional text shaping, and **vello_cpu** for anti-aliased rasterization. Linked from [[Architecture-Overview]] and [[Home]].\n\n## Layout with Taffy\n\n`SplitView`, `ScrollView`, and virtualized `TreeView` windows settle deterministically in one layout pass.\n\n## Text Shaping with Parley\n\nInline `Flow` containers join child `Text` runs (`Strong`, `Emphasis`, `Link`) into a single shaped paragraph while preserving per-span hit rects.\n\n## Raster Paint & Overlays\n\n- Modal scrims and anchored `Popover` / `CommandPalette` layers render in top `OverlayTier` lanes.\n- Screenshots capture deterministic frames via `zfx screenshot`.\n\nSee [[Text-Views-Spec]] and [[Markdown-Pipeline]]. #render #zenafx\n'
+    )
+  );
+
+  notes.push(
+    new VaultNote(
+      'token-architecture',
+      'Token-Architecture',
+      '02-Design-System/Token-Architecture.md',
+      '02-Design-System',
+      '# Tier 2 Semantic Tokens\n\nTheme tokens cascade from `ThemeProvider` down to every view without per-component overrides. Referenced in [[Home]] and [[Architecture-Overview]].\n\n## Surface Hierarchy\n\n- `surfaceCanvas` — primary document workspace background\n- `surfaceChrome` — explorer sidebar, tab strip, and status chrome\n- `surfaceSunken` — code blocks, inputs, and quote wells\n- `surfaceRaised` — cards, inspector panels, and popovers\n\n## Accent & Contrast\n\n`createTheme({ mode, accent, density })` regenerates semantic roles for `Light`, `Dark`, `HighContrastLight`, and `HighContrastDark` while verifying WCAG AA/AAA ratios.\n\n```json\n{\n  "theme": "dark",\n  "accent": "teal",\n  "density": "compact"\n}\n```\n\nAlso read [[Text-Views-Spec]]. #tokens #design-system\n'
+    )
+  );
+
+  notes.push(
+    new VaultNote(
+      'text-views-spec',
+      'Text-Views-Spec',
+      '02-Design-System/Text-Views-Spec.md',
+      '02-Design-System',
+      '# Text & Prose Views\n\nCategory 1 prose primitives (`Heading`, `Paragraph`, `Blockquote`, `CodeBlock`, `BulletList`, `OrderedList`, `Callout`) power [[Markdown-Pipeline]] and [[Home]].\n\n## Single-Node Syntax Spans\n\n`CodeBlock` maps `syntax.zena` tokens onto `TextSpan` ranges on one `Text` node — zero extra layout boxes per token.\n\n## Interactive Flow Links\n\n`Link` elements inside `Flow` wrap naturally across lines and dispatch `Cmd/Ctrl+click` vs plain click.\n\n> Tip: External references like [Zena Docs](https://zena-lang.dev) include a trailing indicator.\n\nBack to [[Token-Architecture]] and [[Render-Pipeline]]. #typography #zenafx\n'
+    )
+  );
+
+  notes.push(
+    new VaultNote(
+      'markdown-pipeline',
+      'Markdown-Pipeline',
+      '03-Guides/Markdown-Pipeline.md',
+      '03-Guides',
+      '# Markdown AST & Live Preview\n\n`MarkdownView` translates `parseMarkdown(source)` blocks directly into design-system prose views with `[projectChildren]` projection inside `Flow` containers. Linked from [[Home]].\n\n## GFM Parsing & WikiLinks\n\n- Task checkboxes (`- [x]` / `- [ ]`) render interactive visual status indicators.\n- Wiki-links like `[[Architecture-Overview|Architecture]]` open the target note in the active tab strip.\n- Inline `#tags` filter vault notes in the Tag Explorer.\n\n## Outline & Tag Extraction\n\nThe right inspector panel runs `extractHeadings(doc)`, `extractWikiLinks(doc)`, and `extractTags(doc)` reactively on every keystroke.\n\nSee [[Text-Views-Spec]] and [[Keyboard-Shortcuts]]. #markdown #obsidian\n'
+    )
+  );
+
+  notes.push(
+    new VaultNote(
+      'keyboard-shortcuts',
+      'Keyboard-Shortcuts',
+      '03-Guides/Keyboard-Shortcuts.md',
+      '03-Guides',
+      '# Workspace Shortcuts\n\nNavigate the Obsidian workspace quickly without leaving the keyboard. Back to [[Home]] or [[Markdown-Pipeline]].\n\n## Global Actions\n\n- `Mod+K` / `Mod+P` — Open Quick Switcher & Command Palette\n- `ArrowUp` / `ArrowDown` — Move focus in Vault Tree, Outline, or Search results\n- `Enter` — Open focused note or execute palette command\n\n```json\n{\n  "quickOpen": "Mod+P",\n  "commandPalette": "Mod+K",\n  "toggleMode": "Live Split / Preview / Source"\n}\n```\n\n#shortcuts #obsidian\n'
+    )
+  );
+
+  notes.push(
+    new VaultNote(
+      'release-checklist',
+      'Release-Checklist',
+      'Release-Checklist.md',
+      '',
+      '# Wave 4 Release Checklist\n\nTracking milestones for `packages/zenafx-showcase`. Linked from [[Home]] and [[Architecture-Overview]].\n\n## Showcase Milestones\n\n- [x] Route & theme/density top chrome in `main.zena`\n- [x] Multi-folder Markdown vault with `TreeView` explorer\n- [x] Nested `SplitView` live editor + `MarkdownView` preview\n- [x] Outline, Backlinks, and Tag inspector panel\n- [ ] Capture Light and Dark screenshots with `zfx screenshot`\n\n---\n\nFinal sign-off links to [[Token-Architecture]] and [[Text-Views-Spec]]. #release #zenafx\n'
+    )
+  );
+
+  return notes;
+}
+
+/** Reactive vault store powering the Obsidian-style notes workspace. */
+export final class ObsidianVault {
+  #notes: GrowableArray<VaultNote>;
+  #byId = new HashMap<String, VaultNote>();
+  @signal var revision: i32 = 0;
+
+  new() : #notes = createInitialNotes() {
+    for (let note in this.#notes) {
+      this.#byId[note.id] = note;
+    }
+  }
+
+  /** All notes in deterministic display order. */
+  notes(): GrowableArray<VaultNote> {
+    let _rev = this.revision;
+    return this.#notes;
+  }
+
+  /** Look up a note by canonical `id`. */
+  getNote(id: String): VaultNote | null {
+    let _rev = this.revision;
+    return this.#byId.get(id) ?? null;
+  }
+
+  /** Update note content and bump vault revision so backlinks/tags refresh. */
+  updateContent(id: String, nextContent: String): void {
+    let note = this.#byId.get(id) ?? null;
+    if (note != null && note.content != nextContent) {
+      note.content = nextContent;
+      this.revision += 1;
+    }
+  }
+
+  /** Mark a note clean (saved snapshot). */
+  markSaved(id: String): void {
+    let note = this.#byId.get(id) ?? null;
+    if (note != null) {
+      note.initialContent = note.content;
+      this.revision += 1;
+    }
+  }
+
+  /** Resolve a `[[target]]` reference by id, filename, or title. */
+  resolveWikiLink(target: String): VaultNote | null {
+    let key = normalizeLinkKey(target);
+    for (let note in this.#notes) {
+      if (normalizeLinkKey(note.id) == key
+        || normalizeLinkKey(note.title) == key) {
+        return note;
+      }
+      if (normalizeLinkKey(note.path) == key) {
+        return note;
+      }
+    }
+    return null;
+  }
+
+  /** Resolve a tree node `id` into its `VaultEntry` metadata. */
+  entryForId(id: String): VaultEntry {
+    if (id.startsWith('folder:')) {
+      let folderName = id.sliceBytes(7, id.length);
+      return new VaultEntry(id, folderName, folderName, true, folderName);
+    }
+    let note = this.getNote(id);
+    if (note != null) {
+      return new VaultEntry(
+        note.id,
+        `${note.title}.md`,
+        note.path,
+        false,
+        note.folder
+      );
+    }
+    return new VaultEntry(id, id, id, false, '');
+  }
+
+  /** Build hierarchical `TreeNode<String>` roots for the Vault `TreeView`. */
+  buildTreeRoots(): GrowableArray<TreeNode<String>> {
+    let folderMap = new HashMap<String, GrowableArray<TreeNode<String>>>();
+    let folderOrder = new GrowableArray<String>();
+    let roots = new GrowableArray<TreeNode<String>>();
+
+    for (let note in this.#notes) {
+      let leaf = new TreeNode<String>(note.id, note.id);
+      if (note.folder.isEmpty) {
+        roots.push(leaf);
+      } else {
+        if (!folderMap.has(note.folder)) {
+          folderMap[note.folder] = new GrowableArray<TreeNode<String>>();
+          folderOrder.push(note.folder);
+        }
+        folderMap[note.folder].push(leaf);
+      }
+    }
+
+    let ordered = new GrowableArray<TreeNode<String>>();
+    for (let folderName in folderOrder) {
+      let folderId = `folder:${folderName}`;
+      let folderNode = new TreeNode<String>(folderId, folderId);
+      folderNode.children = folderMap[folderName];
+      ordered.push(folderNode);
+    }
+    for (let rootLeaf in roots) {
+      ordered.push(rootLeaf);
+    }
+    return ordered;
+  }
+
+  /** Parse the active note's Markdown AST. */
+  parseNote(id: String): MarkdownDocument {
+    let _rev = this.revision;
+    let note = this.#byId.get(id) ?? null;
+    if (note == null) {
+      return parseMarkdown('');
+    }
+    return parseMarkdown(note.content);
+  }
+
+  /** Extract heading outline entries for `noteId`. */
+  headingsFor(id: String): GrowableArray<HeadingOutline> {
+    return extractHeadings(this.parseNote(id));
+  }
+
+  /** Find all other vault notes whose wiki-links resolve to `targetId`. */
+  backlinksFor(targetId: String): GrowableArray<BacklinkMatch> {
+    let _rev = this.revision;
+    let out = new GrowableArray<BacklinkMatch>();
+    let targetNote = this.#byId.get(targetId) ?? null;
+    if (targetNote == null) {
+      return out;
+    }
+    for (let candidate in this.#notes) {
+      if (candidate.id == targetId) {
+        continue;
+      }
+      let doc = parseMarkdown(candidate.content);
+      let links = extractWikiLinks(doc);
+      var linked = false;
+      var matchedTarget = '';
+      for (let wl in links) {
+        let resolved = this.resolveWikiLink(wl.target);
+        if (resolved != null && resolved.id == targetId) {
+          linked = true;
+          matchedTarget = wl.target;
+          break;
+        }
+      }
+      if (linked) {
+        let snippet = buildSnippet(
+          candidate.content,
+          matchedTarget.toLowerCase()
+        );
+        out.push(
+          new BacklinkMatch(
+            candidate.id,
+            candidate.title,
+            candidate.path,
+            snippet
+          )
+        );
+      }
+    }
+    return out;
+  }
+
+  /** Extract normalized tags in `noteId`. */
+  tagsFor(id: String): GrowableArray<String> {
+    return extractTags(this.parseNote(id));
+  }
+
+  /** Aggregate all unique `#tags` and note counts across the entire vault. */
+  allTagSummaries(): GrowableArray<TagSummary> {
+    let _rev = this.revision;
+    let counts = new HashMap<String, i32>();
+    let order = new GrowableArray<String>();
+    for (let note in this.#notes) {
+      let tags = extractTags(parseMarkdown(note.content));
+      let seenInNote = new HashMap<String, boolean>();
+      for (let t in tags) {
+        let low = t.toLowerCase();
+        if (!seenInNote.has(low)) {
+          seenInNote[low] = true;
+          if (!counts.has(low)) {
+            counts[low] = 1;
+            order.push(low);
+          } else {
+            counts[low] = counts[low] + 1;
+          }
+        }
+      }
+    }
+    let out = new GrowableArray<TagSummary>(order.length);
+    for (let tag in order) {
+      out.push(new TagSummary(tag, counts[tag]));
+    }
+    return out;
+  }
+
+  /** Find notes matching a search query (in title, path, or content) or tag filter. */
+  searchNotes(query: String, tagFilter: String | null = null): GrowableArray<VaultNote> {
+    let _rev = this.revision;
+    let q = query.trim().toLowerCase();
+    let tf = if (tagFilter != null) tagFilter.trim().toLowerCase() else null;
+    let out = new GrowableArray<VaultNote>();
+
+    for (let note in this.#notes) {
+      if (tf != null && !tf.isEmpty) {
+        let tags = extractTags(parseMarkdown(note.content));
+        var hasTag = false;
+        for (let t in tags) {
+          if (t.toLowerCase() == tf) {
+            hasTag = true;
+            break;
+          }
+        }
+        if (!hasTag) {
+          continue;
+        }
+      }
+      if (q.isEmpty) {
+        out.push(note);
+        continue;
+      }
+      let inTitle = note.title.toLowerCase().contains(q);
+      let inPath = note.path.toLowerCase().contains(q);
+      let inBody = note.content.toLowerCase().contains(q);
+      if (inTitle || inPath || inBody) {
+        out.push(note);
+      }
+    }
+    return out;
+  }
+}

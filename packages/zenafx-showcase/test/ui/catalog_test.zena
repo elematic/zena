@@ -1,0 +1,336 @@
+/**
+ * In-process Zena UI integration tests for Wave 4 Track A (`CatalogSection`):
+ *   - Design Tokens (`Palette`, `Surfaces & Contrast`, `Typography & Density`, searchable `Icons`)
+ *   - All 6 View Categories (`Text`, `Media`, `Controls`, `Layout`, `App`, `Data`) + live overlays
+ *   - All 4 Dense Kitchen Sink Pages (Prose, Forms w/ validation, Chrome w/ Toasts, 1000-row virtualized DataTable + 4-column MillerColumns)
+ */
+
+import {none, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {equal, greater, isFalse, isTrue} from 'zena:assert';
+import {suite, test} from 'zena:test';
+import {
+  Align,
+  Axis,
+  Box,
+  Density,
+  Style,
+  TemplateInstance,
+  ThemeProvider,
+  View,
+  darkTheme,
+  full,
+  lightTheme,
+  ui,
+} from 'zenafx-ui';
+import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
+import {CatalogSection} from '../../src/catalog/mod.zena';
+
+final class CatalogHarness extends View {
+  @signal var #theme: Style;
+  @signal var #density: Density;
+  catalog: CatalogSection;
+
+  new(theme: Style = lightTheme, density: Density = Density.Comfortable, initialMode: String = 'tokens', initialSubTab: String = 'palette') : #theme = theme, #density = density, catalog = new CatalogSection(
+    initialMode,
+    initialSubTab,
+    theme
+  ), super() {}
+
+  setAppearance(theme: Style, density: Density): void {
+    this.#theme = theme;
+    this.#density = density;
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        width: full,
+        height: full,
+        axis: Axis.Column,
+        align: Align.Stretch
+      },
+
+      ThemeProvider {
+        theme: $(this.#theme),
+        density: $(some(this.#density)),
+        style: Style {
+          width: full,
+          height: full,
+          axis: Axis.Column,
+          align: Align.Stretch
+        },
+
+        $(this.catalog)
+      }
+    };
+  }
+}
+
+export let tests = suite(
+  'CatalogSection & Kitchen Sinks',
+  () => {
+    test(
+      'navigates Design Tokens tabs and filters 110+ icons live',
+      async () => {
+        let harness = new CatalogHarness(
+          lightTheme,
+          Density.Comfortable,
+          'tokens',
+          'palette'
+        );
+        let host = await TestHost.mount(
+          harness,
+          { width: 1120 as u32, height: 760 as u32 }
+        );
+        try {
+          let snapPalette = host.sceneSnapshot();
+          isTrue(snapPalette.contains('13-Stop Perceptual Color Scales'));
+          isTrue(snapPalette.contains('neutral'));
+          isTrue(snapPalette.contains('purple'));
+
+          await host.clickText('Surfaces & Contrast', true);
+          await host.settle();
+          let snapSurfaces = host.sceneSnapshot();
+          isTrue(
+            snapSurfaces.contains(
+              'Semantic Surfaces, Intents & WCAG 2.1 Contrast'
+            )
+          );
+          isTrue(snapSurfaces.contains('AA/AAA pass'));
+
+          await host.clickText('Typography & Density', true);
+          await host.settle();
+          let snapType = host.sceneSnapshot();
+          isTrue(snapType.contains('controlHeightSm'));
+          isTrue(snapType.contains('radiusMd'));
+
+          await host.clickText('Icons (110+)', true);
+          await host.settle();
+          let snapIcons = host.sceneSnapshot();
+          isTrue(snapIcons.contains('Pure-Zena Vector Icon Catalog'));
+          isTrue(snapIcons.contains('git-branch'));
+
+          let searchRects = host.findText('Filter icons');
+          greater(searchRects.length, 0);
+          await host.clickRect(searchRects[0]);
+          await host.typeText('git');
+          await host.settle();
+          let filteredSnap = host.sceneSnapshot();
+          isTrue(filteredSnap.contains('git-branch'));
+          isTrue(filteredSnap.contains('git-commit'));
+          isFalse(filteredSnap.contains('arrow-left'));
+
+          harness.setAppearance(darkTheme, Density.Compact);
+          await host.settle();
+          host.screenshot('out/catalog_icons_dark.png');
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'navigates all 6 View Categories and exercises interactive controls and overlays',
+      async () => {
+        let harness = new CatalogHarness(
+          lightTheme,
+          Density.Comfortable,
+          'components',
+          'text'
+        );
+        let host = await TestHost.mount(
+          harness,
+          { width: 1120 as u32, height: 780 as u32 }
+        );
+        try {
+          let textSnap = host.sceneSnapshot();
+          isTrue(textSnap.contains('Heading Level 1'));
+          isTrue(textSnap.contains('Accessibility Verified'));
+
+          await host.clickText('Media', true);
+          await host.settle();
+          let mediaSnap = host.sceneSnapshot();
+          isTrue(mediaSnap.contains('Vector Icons'));
+          isTrue(mediaSnap.contains('AL'));
+          greater(host.findRole('img').length, 0);
+
+          await host.clickText('Controls', true);
+          await host.settle();
+          await host.clickText('Primary', true);
+          await host.settle();
+          isTrue(host.sceneSnapshot().contains('presses=1'));
+
+          host.screenshot('out/catalog_controls_light.png');
+
+          await host.wheel(560.0, 400.0, 0.0, 1200.0);
+          await host.settle();
+          await host.clickText('Validate Form', true);
+          await host.settle();
+          isTrue(host.sceneSnapshot().contains('All fields valid!'));
+
+          await host.clickText('Layout', true);
+          await host.settle();
+          isTrue(host.sceneSnapshot().contains('Live Overlay Triggers'));
+
+          await host.clickText('Open Dialog', true);
+          await host.settle();
+          let dialogJson = host.inspectJson();
+          isTrue(dialogJson.contains('Specimen Dialog'));
+          greater(host.findRole('dialog').length, 0);
+          await host.clickText('Confirm', true);
+          await host.settle();
+          isTrue(host.sceneSnapshot().contains('Dialog confirmed.'));
+
+          await host.clickText('Open Popover', true);
+          await host.settle();
+          isTrue(host.inspectJson().contains('Popover Specimen'));
+          await host.clickText('Close Popover', true);
+          await host.settle();
+
+          await host.clickText('Open Drawer', true);
+          await host.settle();
+          isTrue(host.inspectJson().contains('Inspector Drawer'));
+          await host.clickText('Done', true);
+          await host.settle();
+
+          await host.clickText('App', true);
+          await host.settle();
+          await host.clickText('Toast Info', true);
+          await host.settle();
+          isTrue(host.inspectJson().contains('Sync Complete'));
+
+          await host.clickText('Open CommandPalette', true);
+          await host.settle();
+          isTrue(host.inspectJson().contains('Run Workspace Build'));
+          await host.pressKey('Escape');
+          await host.settle();
+
+          await host.clickText('Data', true);
+          await host.settle();
+          let dataSnap = host.sceneSnapshot();
+          isTrue(dataSnap.contains('zenafx-ui'));
+          isTrue(dataSnap.contains('palette.zena'));
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'renders Kitchen Sink 1 (Prose) and Kitchen Sink 2 (Forms validation)',
+      async () => {
+        let harness = new CatalogHarness(
+          lightTheme,
+          Density.Comfortable,
+          'sink-prose',
+          'palette'
+        );
+        let host = await TestHost.mount(
+          harness,
+          { width: 1120 as u32, height: 800 as u32 }
+        );
+        try {
+          let proseSnap = host.sceneSnapshot();
+          isTrue(proseSnap.contains('ZenaFX Design Language & Prose System'));
+          isTrue(proseSnap.contains('Design Contract'));
+          greater(host.findRole('img').length, 0);
+          host.screenshot('out/catalog_sink1_prose.png');
+
+          await host.clickText('Sink 2: Forms', true);
+          await host.settle();
+          await host.wheel(560.0, 400.0, 0.0, 900.0);
+          await host.settle();
+          await host.clickText('Simulate Errors', true);
+          await host.settle();
+
+          let errSnap = host.sceneSnapshot();
+          isTrue(errSnap.contains('Service ID requires at least 4 characters'));
+          isTrue(
+            errSnap.contains('Port 8443 conflicts with existing listener')
+          );
+          host.screenshot('out/catalog_sink2_forms_errors.png');
+
+          await host.clickText('Reset Form', true);
+          await host.settle();
+          isTrue(host.sceneSnapshot().contains('Form reset to defaults.'));
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'renders Kitchen Sink 3 (Dark + Compact Chrome)',
+      async () => {
+        let harness = new CatalogHarness(
+          darkTheme,
+          Density.Compact,
+          'sink-chrome',
+          'palette'
+        );
+        let host = await TestHost.mount(
+          harness,
+          { width: 1160 as u32, height: 800 as u32 }
+        );
+        try {
+          let chromeSnap = host.sceneSnapshot();
+          isTrue(chromeSnap.contains('Kitchen Sink 3'));
+          isTrue(chromeSnap.contains('Compile Pipeline'));
+          isTrue(chromeSnap.contains('Build Graph'));
+
+          await host.clickText('Send Toast', true);
+          await host.settle();
+          isTrue(host.inspectJson().contains('Snapshot Ready'));
+          host.screenshot('out/catalog_sink3_chrome_dark.png');
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'renders Kitchen Sink 4 (1000-row virtualized DataTable + TreeView + 4-column MillerColumns)',
+      async () => {
+        let harness = new CatalogHarness(
+          lightTheme,
+          Density.Comfortable,
+          'sink-data',
+          'palette'
+        );
+        let host = await TestHost.mount(
+          harness,
+          { width: 1160 as u32, height: 800 as u32 }
+        );
+        try {
+          let dataSnap = host.sceneSnapshot();
+          isTrue(dataSnap.contains('1,000 Rows Virtualized'));
+          isTrue(dataSnap.contains('svc-0001'));
+          isTrue(dataSnap.contains('4-Column Miller Browser'));
+
+          isTrue(dataSnap.contains('zena-workspace'));
+          isTrue(dataSnap.contains('packages'));
+          isTrue(dataSnap.contains('zenafx-ui'));
+          isTrue(dataSnap.contains('tokens'));
+          isTrue(dataSnap.contains('palette.zena'));
+
+          let rowRects = host.findRole('row');
+          greater(rowRects.length, 4);
+          isTrue(rowRects.length <= 45);
+
+          await host.clickText('P95 ms', true);
+          await host.settle();
+          isTrue(host.sceneSnapshot().contains('sorted by latency'));
+
+          host.screenshot('out/catalog_sink4_data.png');
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+  }
+);
+
+export async function main(): Future<void> {
+  await runUiTests([tests]);
+}

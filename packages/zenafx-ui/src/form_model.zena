@@ -1,0 +1,354 @@
+/**
+ * Host-independent form state and validation model for `Form` and `FormField`.
+ *
+ * Tracks per-field value, initial value, dirty/touched flags, and inline error
+ * messages with composable validator functions.
+ */
+
+import {HashMap} from 'zena:collections';
+import {parseF64} from 'zena:core';
+import {isNaN} from 'zena:math';
+
+/** Validation callback returning an error message string, or `null` when valid. */
+export type FieldValidator = (value: String) => String | null;
+
+let B_PLUS = 0x2B as u8;
+let B_MINUS = 0x2D as u8;
+let B_DOT = 0x2E as u8;
+let B_0 = 0x30 as u8;
+let B_9 = 0x39 as u8;
+let B_E = 0x45 as u8;
+let B_e = 0x65 as u8;
+
+function isDigitByte(b: u8) {
+  return b >= B_0 && b <= B_9;
+}
+
+/** Counts extended grapheme clusters in `text`. */
+function graphemeCount(text: String) {
+  var count = 0;
+  for (let g in text) {
+    count += 1;
+  }
+  return count;
+}
+
+/** Strict finite decimal number check before `parseF64` (rejects trailing junk). */
+function isStrictNumber(trimmed: String) {
+  let bytes = trimmed.utf8;
+  let len = bytes.length;
+  if (len == 0) {
+    return false;
+  }
+  var i = 0;
+  if (bytes[i] == B_PLUS || bytes[i] == B_MINUS) {
+    i += 1;
+    if (i >= len) {
+      return false;
+    }
+  }
+  var intDigits = 0;
+  while (i < len && isDigitByte(bytes[i])) {
+    i += 1;
+    intDigits += 1;
+  }
+  var fracDigits = 0;
+  if (i < len && bytes[i] == B_DOT) {
+    i += 1;
+    while (i < len && isDigitByte(bytes[i])) {
+      i += 1;
+      fracDigits += 1;
+    }
+  }
+  if (intDigits == 0 && fracDigits == 0) {
+    return false;
+  }
+  if (i < len && (bytes[i] == B_e || bytes[i] == B_E)) {
+    i += 1;
+    if (i < len && (bytes[i] == B_PLUS || bytes[i] == B_MINUS)) {
+      i += 1;
+    }
+    var expDigits = 0;
+    while (i < len && isDigitByte(bytes[i])) {
+      i += 1;
+      expDigits += 1;
+    }
+    if (expDigits == 0) {
+      return false;
+    }
+  }
+  return i == len;
+}
+
+/** Fails when `value` is empty or whitespace-only. */
+export function required(message: String = 'This field is required'): FieldValidator {
+  return (value: String) => if (value.trim().isEmpty) message else null;
+}
+
+/** Fails when `value` has fewer than `min` grapheme clusters. */
+export function minLength(min: i32, message: String | null = null): FieldValidator {
+  let msg = message ?? `Must be at least ${min} characters`;
+  return (value: String) => if (graphemeCount(value) < min) msg else null;
+}
+
+/** Fails when `value` has more than `max` grapheme clusters. */
+export function maxLength(max: i32, message: String | null = null): FieldValidator {
+  let msg = message ?? `Must be at most ${max} characters`;
+  return (value: String) => if (graphemeCount(value) > max) msg else null;
+}
+
+/** Fails when `value` is not a valid finite number within `[min, max]`. */
+export function numberRange(min: f64, max: f64, message: String | null = null): FieldValidator {
+  let msg = message ?? `Must be between ${min} and ${max}`;
+  return (value: String) => {
+    let trimmed = value.trim();
+    if (!isStrictNumber(trimmed)) {
+      return msg;
+    }
+    let parsed = parseF64(trimmed);
+    if (isNaN(parsed) || parsed < min || parsed > max) {
+      return msg;
+    }
+    return null;
+  };
+}
+
+/** Fails with `message` whenever `check(value)` returns false. */
+export function predicate(check: (value: String) => boolean, message: String): FieldValidator {
+  return (value: String) => if (check(value)) null else message;
+}
+
+/** Runs `validators` in order and returns the first error message or `null`. */
+export function composeValidators(validators: GrowableArray<FieldValidator>): FieldValidator {
+  let list = validators.toArray();
+  return (value: String) => {
+    for (let v in list) {
+      let err = v(value);
+      if (err != null) {
+        return err;
+      }
+    }
+    return null;
+  };
+}
+
+/** Mutable state for a single registered form field. */
+export final class FormFieldState {
+  name: String;
+  initialValue: String;
+  var value: String;
+  var touched: boolean = false;
+  var error: String | null = null;
+  #validators: GrowableArray<FieldValidator>;
+
+  new(this.name, this.initialValue = '', validators: GrowableArray<FieldValidator> | null = null) : value = initialValue, #validators = validators?.toArray()
+    ?? new GrowableArray<FieldValidator>() {}
+
+  /** Whether `value` differs from `initialValue`. */
+  dirty: boolean {
+    get {
+      return this.value != this.initialValue;
+    }
+  }
+
+  /** Whether this field currently has no validation error. */
+  isValid: boolean {
+    get {
+      return this.error == null;
+    }
+  }
+
+  /** Runs this field's validators in order, updating and returning `error`. */
+  validate(): String | null {
+    for (let v in this.#validators) {
+      let err = v(this.value);
+      if (err != null) {
+        this.error = err;
+        return err;
+      }
+    }
+    this.error = null;
+    return null;
+  }
+
+  /** Resets `value` to `initialValue` and clears `touched` and `error`. */
+  reset(): void {
+    this.value = this.initialValue;
+    this.touched = false;
+    this.error = null;
+  }
+}
+
+/** Coordinates field values, dirty/touched flags, and validation for a form. */
+export final class FormModel {
+  #fields = new HashMap<String, FormFieldState>();
+  #order = new GrowableArray<String>();
+
+  /** Number of registered fields. */
+  fieldCount: i32 {
+    get {
+      return this.#order.length;
+    }
+  }
+
+  /** Whether any registered field has been modified from its initial value. */
+  dirty: boolean {
+    get {
+      for (let name in this.#order) {
+        if (let (true, f) = this.#fields.get(name)) {
+          if (f.dirty) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+  }
+
+  /** Whether any registered field has been touched. */
+  touched: boolean {
+    get {
+      for (let name in this.#order) {
+        if (let (true, f) = this.#fields.get(name)) {
+          if (f.touched) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+  }
+
+  /** Whether every registered field currently has `error == null`. */
+  isValid: boolean {
+    get {
+      for (let name in this.#order) {
+        if (let (true, f) = this.#fields.get(name)) {
+          if (!f.isValid) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+  }
+
+  /** Registers or replaces field `name` with its initial value and validators. */
+  registerField(name: String, initialValue: String = '', validators: GrowableArray<FieldValidator> | null = null): FormFieldState {
+    if (!this.#fields.has(name)) {
+      this.#order.push(name);
+    }
+    let state = new FormFieldState(name, initialValue, validators);
+    this.#fields[name] = state;
+    return state;
+  }
+
+  /** Looks up the `FormFieldState` for `name`. */
+  field(name: String): inline (true, FormFieldState) | inline (false, _) {
+    return this.#fields.get(name);
+  }
+
+  /** Returns registered field names in registration order. */
+  fieldNames(): GrowableArray<String> {
+    return this.#order.toArray();
+  }
+
+  /** Returns the current value of `name`, or `''` if unknown. */
+  value(name: String): String {
+    if (let (true, f) = this.#fields.get(name)) {
+      return f.value;
+    }
+    return '';
+  }
+
+  /**
+   * Updates the value of field `name`. When `validateIfTouched` is true and the
+   * field is already touched (or had an error), re-validates immediately.
+   */
+  setValue(name: String, value: String, validateIfTouched: boolean = true): boolean {
+    if (let (true, f) = this.#fields.get(name)) {
+      f.value = value;
+      if (validateIfTouched && (f.touched || f.error != null)) {
+        f.validate();
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /** Marks field `name` touched (or untouched) and optionally runs validation. */
+  setTouched(name: String, touched: boolean = true, validate: boolean = true): boolean {
+    if (let (true, f) = this.#fields.get(name)) {
+      f.touched = touched;
+      if (touched && validate) {
+        f.validate();
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /** Sets or clears a manual error (for example from server-side validation). */
+  setError(name: String, error: String | null): boolean {
+    if (let (true, f) = this.#fields.get(name)) {
+      f.error = error;
+      return true;
+    }
+    return false;
+  }
+
+  /** Returns the current error of field `name`, or `null` if valid or unknown. */
+  error(name: String): String | null {
+    if (let (true, f) = this.#fields.get(name)) {
+      return f.error;
+    }
+    return null;
+  }
+
+  /** Whether field `name` differs from its initial value. */
+  isDirty(name: String): boolean {
+    if (let (true, f) = this.#fields.get(name)) {
+      return f.dirty;
+    }
+    return false;
+  }
+
+  /** Whether field `name` has been touched. */
+  isTouched(name: String): boolean {
+    if (let (true, f) = this.#fields.get(name)) {
+      return f.touched;
+    }
+    return false;
+  }
+
+  /** Validates a single field by `name`, returning its error message or `null`. */
+  validateField(name: String): String | null {
+    if (let (true, f) = this.#fields.get(name)) {
+      return f.validate();
+    }
+    return null;
+  }
+
+  /** Marks every field touched, validates all fields, and returns true if all pass. */
+  validateAll(): boolean {
+    var allValid = true;
+    for (let name in this.#order) {
+      if (let (true, f) = this.#fields.get(name)) {
+        f.touched = true;
+        if (f.validate() != null) {
+          allValid = false;
+        }
+      }
+    }
+    return allValid;
+  }
+
+  /** Resets all fields back to their initial values with cleared touched and error flags. */
+  reset(): void {
+    for (let name in this.#order) {
+      if (let (true, f) = this.#fields.get(name)) {
+        f.reset();
+      }
+    }
+  }
+}

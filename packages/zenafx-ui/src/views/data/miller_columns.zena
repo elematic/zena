@@ -1,0 +1,634 @@
+/**
+ * macOS Finder-style multi-column browser (`MillerColumns<T>`) backed by
+ * `MillerModel<T>` and Tier 2 theme and density tokens.
+ *
+ * Selecting a branch node opens or replaces the next column with its children;
+ * selecting a leaf node truncates deeper columns and shows a preview pane on
+ * the right. Automatically scrolls horizontally when new columns or the
+ * preview pane open, and supports `ArrowLeft`/`ArrowRight`/`ArrowUp`/`ArrowDown`
+ * and `Enter` keyboard navigation.
+ */
+
+import {HostAttribute, StyleKeyHost} from 'zenafx:host/style';
+import {KeyEvent, PointerEvent} from 'zenafx:host/events';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  Cursor,
+  Justify,
+  KeyAnswer,
+  Overflow,
+  Role,
+  Style,
+  TemplateInstance,
+  Text,
+  TextOverflow,
+  View,
+  When,
+  WhiteSpace,
+  all,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  flagAttribute,
+  focused,
+  full,
+  gte,
+  hovered,
+  lte,
+  prefersHighContrast,
+  px,
+  repeat,
+  selected,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+  within,
+} from '../../ui.zena';
+import {Mountable} from '../../framework.zena';
+import {MillerKey, MillerModel, TreeNode} from '../../data_model.zena';
+import {controlHeightMd} from '../../tokens/density.zena';
+import {
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  fontSizeMd,
+  fontSizeSm,
+  fontSizeXs,
+  focusRingStyle,
+  itemBgHover,
+  itemBgSelected,
+  itemBgSelectedUnfocused,
+  itemTextSelected,
+  radiusMd,
+  surfaceCanvas,
+  surfaceChrome,
+  surfaceRaised,
+  textMuted,
+  textPrimary,
+  textSecondary,
+} from '../../tokens/theme.zena';
+import {iconChevronRight, iconFile, iconFolder} from '../../icons/paths.zena';
+import {Icon, IconSize, IconSource} from '../media/icon.zena';
+
+let activeColAttr = flagAttribute('zenafx-miller-active-col');
+
+let millerOuterStyle = Style {
+  width: full,
+  minWidth: px(0.0),
+  height: full,
+  minHeight: px(0.0),
+  grow: 1.0,
+  shrink: 1.0,
+  axis: Axis.Row,
+  align: Align.Stretch,
+  overflowX: Overflow.Scroll,
+  overflowY: Overflow.Hidden,
+  ...focusRingStyle,
+
+  useProp(backgroundProp, surfaceCanvas)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let columnBoxBaseStyle = Style {
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  overflowY: Overflow.Scroll,
+  overflowX: Overflow.Hidden,
+  shrink: 0.0,
+  padding: { y: 4.0 },
+  borderWidths: { right: 1.0 },
+
+  useProp(backgroundProp, surfaceCanvas)
+  useProp(borderColorProp, borderSubtle)
+};
+
+let millerRowBaseStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 8.0,
+  padding: { x: 10.0, y: 6.0 },
+  shrink: 0.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+
+  useProp(backgroundProp, surfaceCanvas)
+  useProp(textColorProp, textPrimary)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+  }
+  When(selected) {
+    useProp(backgroundProp, itemBgSelectedUnfocused)
+  }
+  When(all([selected, activeColAttr, within(focused)])) {
+    useProp(backgroundProp, itemBgSelected)
+    useProp(textColorProp, itemTextSelected)
+  }
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 8.0, y: 4.0 }, gap: 6.0 }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 12.0, y: 8.0 }, gap: 10.0 }
+};
+
+let millerLabelStyle = Style {
+  fontWeight: 400,
+  whiteSpace: WhiteSpace.NoWrap,
+  textOverflow: TextOverflow.Ellipsis,
+  minWidth: px(0.0),
+  grow: 1.0,
+  shrink: 1.0,
+
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let previewPaneBaseStyle = Style {
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { all: 16.0 },
+  gap: 10.0,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceChrome)
+};
+
+let previewCardStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Start,
+  padding: { all: 14.0 },
+  gap: 8.0,
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+};
+
+let previewTitleStyle = Style {
+  fontWeight: 600,
+
+  useProp(textSizeProp, fontSizeMd)
+  useProp(textColorProp, textPrimary)
+};
+
+let previewMetaStyle = Style {
+  useProp(textSizeProp, fontSizeXs)
+  useProp(textColorProp, textSecondary)
+};
+
+let emptyColumnTextStyle = Style {
+  padding: { all: 12.0 },
+
+  useProp(textSizeProp, fontSizeSm)
+  useProp(textColorProp, textMuted)
+};
+
+/** Immutable display descriptor for one row inside a `MillerColumnState`. */
+final class MillerItemState {
+  id: String;
+  label: String;
+  icon: IconSource;
+  hasChildren: boolean;
+
+  new(this.id, this.label, this.icon, this.hasChildren) {}
+}
+
+/** Reactive descriptor for one rendered column in `MillerColumns`. */
+final class MillerColumnState {
+  key: String;
+  depth: i32;
+  columnWidth: f64;
+  @signal var items: Array<MillerItemState>;
+  @signal var selectedIndex: i32;
+  @signal var isActiveColumn: boolean;
+
+  new(this.key, this.depth, this.columnWidth, this.items, this.selectedIndex, this.isActiveColumn) {}
+}
+
+final class MillerColumnView extends View {
+  #state: MillerColumnState;
+  #onSelectItem: (colIndex: i32, itemIndex: i32, event: PointerEvent) => void;
+
+  new(state: MillerColumnState, onSelectItem: (colIndex: i32, itemIndex: i32, event: PointerEvent) => void) : #state = state, #onSelectItem = onSelectItem, super() {}
+
+  build(): TemplateInstance {
+    let colStyle = Style {
+      ...columnBoxBaseStyle,
+      width: px(this.#state.columnWidth as f32)
+    };
+
+    let buildRows = () => {
+      let items = this.#state.items;
+      if (items.length == 0) {
+        let empty = new GrowableArray<Mountable>(1);
+        empty.push(@ui Text('Empty folder') { style: emptyColumnTextStyle });
+        return empty;
+      }
+      let selIdx = this.#state.selectedIndex;
+      let isActive = this.#state.isActiveColumn;
+      let rows = new GrowableArray<Mountable>(items.length);
+      for (let i in 0..items.length) {
+        let item = items[i];
+        let isSel = i == selIdx;
+        let idxCopy = i;
+        rows.push(
+          @ui Box {
+            style: millerRowBaseStyle,
+            role: Role.ListOption,
+            ariaLabel: item.label,
+            tags: if (isSel && isActive) {
+              [selected, activeColAttr];
+            } else if (isSel) {
+              [selected];
+            } else {
+              [];
+            },
+            onPointerDown: (e: PointerEvent) => {
+              if (e.button == 0 as u8) {
+                this.#onSelectItem(this.#state.depth, idxCopy, e);
+                return Answer.StopPropagation;
+              }
+              return Answer.Pass;
+            },
+
+            Icon(item.icon, IconSize.Sm) {}
+            Text(item.label) { style: millerLabelStyle }
+            $(if (item.hasChildren) {
+              new Icon(iconChevronRight, IconSize.Xs);
+            } else {
+              null;
+            })
+          }
+        );
+      }
+      return rows;
+    };
+
+    return @ui Box {
+      style: colStyle,
+      role: Role.ListBox,
+      ariaLabel: $(`Column ${this.#state.depth + 1}`),
+
+      $(buildRows())
+    };
+  }
+}
+
+/**
+ * macOS Finder-style horizontal multi-column browser backed by `MillerModel<T>`.
+ */
+export class MillerColumns<T> extends View {
+  #model: MillerModel<T>;
+  #itemLabel: (item: T) => String;
+  #itemIcon: ((node: TreeNode<T>) => IconSource | null) | null;
+  #itemSubtitle: ((item: T) => String) | null;
+  #previewBuilder: ((node: TreeNode<T>) => Mountable) | null;
+  #columnWidth: f64;
+  #previewWidth: f64;
+  #ariaLabel: String;
+
+  #onSelect: ((path: GrowableArray<TreeNode<T>>, preview: TreeNode<T> | null) => void) | null;
+  #onActivate: ((node: TreeNode<T>) => void) | null;
+  #onLoadChildren: ((node: TreeNode<T>, model: MillerModel<T>) => void) | null;
+
+  var #template: TemplateInstance | null = null;
+  var #viewportWidth: f64 = 640.0;
+  var #scrollX: f64 = 0.0;
+  @signal var #columnStates: Array<MillerColumnState> = [];
+  @signal var #previewNode: TreeNode<T> | null = null;
+
+  new(roots: GrowableArray<TreeNode<T>> = new GrowableArray<TreeNode<T>>(), itemLabel: (item: T) => String, itemIcon: ((node: TreeNode<T>) => IconSource | null) | null = null, itemSubtitle: ((item: T) => String) | null = null, previewBuilder: ((node: TreeNode<T>) => Mountable) | null = null, columnWidth: f64 = 200.0, previewWidth: f64 = 260.0, ariaLabel: String = 'Miller columns', onSelect: ((path: GrowableArray<TreeNode<T>>, preview: TreeNode<T> | null) => void) | null = null, onActivate: ((node: TreeNode<T>) => void) | null = null, onLoadChildren: ((node: TreeNode<T>, model: MillerModel<T>) => void) | null = null) : #model = new MillerModel<T>(
+    roots
+  ), #itemLabel = itemLabel, #itemIcon = itemIcon, #itemSubtitle = itemSubtitle, #previewBuilder = previewBuilder, #columnWidth = if (columnWidth
+    > 80.0) columnWidth else 200.0, #previewWidth = if (previewWidth
+    > 120.0) previewWidth else 260.0, #ariaLabel = ariaLabel, #onSelect = onSelect, #onActivate = onActivate, #onLoadChildren = onLoadChildren, super() {
+    this.#syncColumns();
+  }
+
+  /** Underlying `MillerModel<T>` managing the open column path and preview leaf. */
+  model: MillerModel<T> {
+    get {
+      return this.#model;
+    }
+  }
+
+  /** Number of currently open columns. */
+  columnCount: i32 {
+    get {
+      return this.#model.columnCount;
+    }
+  }
+
+  /** Currently focused column index. */
+  activeColumnIndex: i32 {
+    get {
+      return this.#model.activeColumnIndex;
+    }
+  }
+
+  /** Currently previewed leaf node, or `null` when none or a branch is selected. */
+  previewNode: TreeNode<T> | null {
+    get {
+      return this.#model.previewNode;
+    }
+  }
+
+  /** Replaces the root items and resets to a single column. */
+  setRoots(roots: GrowableArray<TreeNode<T>>): void {
+    this.#model.setRoots(roots);
+    this.#syncColumns();
+    this.#autoScrollColumns();
+  }
+
+  /** Populates children for an open lazy branch and refreshes columns. */
+  setChildren(parentId: String, children: GrowableArray<TreeNode<T>>): boolean {
+    let ok = this.#model.setChildren(parentId, children);
+    if (ok) {
+      this.#syncColumns();
+      this.#autoScrollColumns();
+    }
+    return ok;
+  }
+
+  /** Selects item `itemIndex` inside `columnIndex`, opening child columns or leaf preview. */
+  select(columnIndex: i32, itemIndex: i32): boolean {
+    let ok = this.#model.select(columnIndex, itemIndex);
+    if (ok) {
+      this.#maybeTriggerLazyLoad(columnIndex, itemIndex);
+      this.#syncColumns();
+      this.#autoScrollColumns();
+      this.#emitSelect();
+    }
+    return ok;
+  }
+
+  /** Selects the item matching `id` inside `columnIndex`. */
+  selectById(columnIndex: i32, id: String): boolean {
+    let ok = this.#model.selectById(columnIndex, id);
+    if (ok) {
+      let col = this.#model.columns[columnIndex];
+      this.#maybeTriggerLazyLoad(columnIndex, col.selectedIndex);
+      this.#syncColumns();
+      this.#autoScrollColumns();
+      this.#emitSelect();
+    }
+    return ok;
+  }
+
+  /** Current measured viewport width in logical pixels. */
+  viewportWidth: f64 {
+    get {
+      return this.#viewportWidth;
+    }
+  }
+
+  /** Current horizontal scroll offset in pixels. */
+  scrollX: f64 {
+    get {
+      return this.#scrollX;
+    }
+  }
+
+  build(): TemplateInstance {
+    let previewStyle = Style {
+      ...previewPaneBaseStyle,
+      width: px(this.#previewWidth as f32)
+    };
+
+    let renderPreview = (node: TreeNode<T>) => {
+      let builder = this.#previewBuilder;
+      if (builder != null) {
+        return @ui Box {
+          style: previewStyle,
+          role: Role.Region,
+          ariaLabel: `Preview ${this.#itemLabel(node.item)}`,
+
+          $(builder(node))
+        };
+      }
+      let title = this.#itemLabel(node.item);
+      let subFn = this.#itemSubtitle;
+      let subtitle = if (subFn != null) subFn(node.item) else `ID: ${node.id}`;
+      let customIcon = this.#itemIcon;
+      let icon = if (customIcon != null) {
+        customIcon(node) ?? iconFile;
+      } else {
+        iconFile;
+      };
+      return @ui Box {
+        style: previewStyle,
+        role: Role.Region,
+        ariaLabel: `Preview ${title}`,
+
+        Box {
+          style: previewCardStyle,
+
+          Icon(icon, IconSize.Xl) {}
+          Text(title) { style: previewTitleStyle }
+          Text(subtitle) { style: previewMetaStyle }
+        }
+      };
+    };
+
+    let result = @ui Box {
+      style: millerOuterStyle,
+      focusable: true,
+      role: Role.Group,
+      ariaLabel: this.#ariaLabel,
+      onKey: (e) => this.#handleKey(e),
+
+      $(repeat(
+        this.#columnStates,
+        (col) => col.key,
+        (col) => new MillerColumnView(
+          col,
+          (colIdx, itemIdx, ev) => {
+            this.focusAt(0 as u32);
+            this.select(colIdx, itemIdx);
+            if (ev.clickCount >= 2 as u8) {
+              let node = this.#model.columns[colIdx].selectedNode;
+              let cb = this.#onActivate;
+              if (node !== null && cb !== null) {
+                cb(node);
+              }
+            }
+          }
+        )
+      ))
+      $(if (this.#previewNode !== null) {
+        renderPreview(this.#previewNode as TreeNode<T>);
+      } else {
+        null;
+      })
+    };
+
+    this.#template = result;
+    result.watchSize(
+      0 as u32,
+      (w, _h) => {
+        let nextW = w as f64;
+        if (nextW > 0.0 && nextW != this.#viewportWidth) {
+          this.#viewportWidth = nextW;
+          this.#autoScrollColumns();
+        }
+      }
+    );
+    result.watchNumber(
+      0 as u32,
+      new StyleKeyHost(HostAttribute.ScrollX),
+      (x) => {
+        this.#scrollX = x as f64;
+      }
+    );
+
+    return result;
+  }
+
+  #maybeTriggerLazyLoad(columnIndex: i32, itemIndex: i32): void {
+    let col = this.#model.columns[columnIndex];
+    if (itemIndex >= 0 && itemIndex < col.items.length) {
+      let node = col.items[itemIndex];
+      if (node.hasLazyChildren && node.children.length == 0) {
+        let loader = this.#onLoadChildren;
+        if (loader != null) {
+          loader(node, this.#model);
+        }
+      }
+    }
+  }
+
+  #handleKey(event: KeyEvent): KeyAnswer {
+    if (!event.down) {
+      return KeyAnswer.Pass;
+    }
+    if (event.key == 'Enter') {
+      let node = this.#model.previewNode
+        ?? this.#model.activeColumn.selectedNode;
+      let cb = this.#onActivate;
+      if (node !== null && cb !== null) {
+        cb(node);
+        return KeyAnswer.Used;
+      }
+      return KeyAnswer.Pass;
+    }
+
+    if (this.#model.handleKeyName(event.key)) {
+      let colIdx = this.#model.activeColumnIndex;
+      let selIdx = this.#model.activeColumn.selectedIndex;
+      if (selIdx >= 0) {
+        this.#maybeTriggerLazyLoad(colIdx, selIdx);
+      }
+      this.#syncColumns();
+      this.#autoScrollColumns();
+      this.#emitSelect();
+      return KeyAnswer.Used;
+    }
+    return KeyAnswer.Pass;
+  }
+
+  #emitSelect(): void {
+    let cb = this.#onSelect;
+    if (cb != null) {
+      cb(this.#model.selectedPath(), this.#model.previewNode);
+    }
+  }
+
+  #resolveIcon(node: TreeNode<T>): IconSource {
+    let custom = this.#itemIcon;
+    if (custom !== null) {
+      let maybe = custom(node);
+      if (maybe !== null) {
+        return maybe;
+      }
+    }
+    return if (node.hasChildren) iconFolder else iconFile;
+  }
+
+  #syncColumns(): void {
+    let cols = this.#model.columns;
+    let activeIdx = this.#model.activeColumnIndex;
+    let next = new GrowableArray<MillerColumnState>(cols.length);
+    for (let i in 0..cols.length) {
+      let c = cols[i];
+      let parentKey = c.parentId ?? '__root__';
+      let itemStates = new GrowableArray<MillerItemState>(c.items.length);
+      for (let node in c.items) {
+        itemStates.push(
+          new MillerItemState(
+            node.id,
+            this.#itemLabel(node.item),
+            this.#resolveIcon(node),
+            node.hasChildren
+          )
+        );
+      }
+      next.push(
+        new MillerColumnState(
+          `${i}:${parentKey}`,
+          c.depth,
+          this.#columnWidth,
+          itemStates,
+          c.selectedIndex,
+          i == activeIdx
+        )
+      );
+    }
+    this.#columnStates = next;
+    this.#previewNode = this.#model.previewNode;
+  }
+
+  #autoScrollColumns(): void {
+    let hasPreview = this.#model.previewNode !== null;
+    let colCount = this.#model.columnCount;
+    let totalContentWidth = (colCount as f64) * this.#columnWidth
+      + (if (hasPreview) this.#previewWidth else 0.0);
+
+    // Ensure the active column and any opened child/preview to its right stay visible.
+    let activeLeft = (this.#model.activeColumnIndex as f64) * this.#columnWidth;
+    let rightTarget = if (hasPreview) {
+      totalContentWidth;
+    } else if (this.#model.activeColumnIndex + 1 < colCount) {
+      (this.#model.activeColumnIndex + 2 as f64) * this.#columnWidth;
+    } else {
+      (this.#model.activeColumnIndex + 1 as f64) * this.#columnWidth;
+    };
+
+    var nextX = this.#scrollX;
+    if (rightTarget > nextX + this.#viewportWidth) {
+      nextX = rightTarget - this.#viewportWidth;
+    }
+    if (activeLeft < nextX) {
+      nextX = activeLeft;
+    }
+    let maxScroll = if (totalContentWidth > this.#viewportWidth) {
+      totalContentWidth - this.#viewportWidth;
+    } else {
+      0.0;
+    };
+    if (nextX > maxScroll) {
+      nextX = maxScroll;
+    }
+    if (nextX < 0.0) {
+      nextX = 0.0;
+    }
+
+    if (nextX != this.#scrollX) {
+      this.#scrollX = nextX;
+      let inst = this.#template;
+      if (inst != null) {
+        inst.setScroll(0 as u32, nextX as f32, 0.0);
+      }
+    }
+  }
+}

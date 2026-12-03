@@ -1,0 +1,597 @@
+import {HashSet} from 'zena:collections';
+import {growable} from 'zena:core';
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isNull, isTrue} from 'zena:assert';
+import {
+  MillerKey,
+  MillerModel,
+  SelectionMode,
+  SelectionModel,
+  SortDirection,
+  SortSpec,
+  TableColumn,
+  TableModel,
+  TreeKey,
+  TreeModel,
+  TreeNode,
+  VirtualRange,
+  computeVirtualRange,
+} from '../src/data_model.zena';
+
+class Person(name: String, age: i32, role: String)
+
+function expectSomeString(opt: Option<String>, expected: String) {
+  if (let Some {value} = opt) {
+    equal(value, expected);
+  } else {
+    isTrue(false);
+  }
+}
+
+function expectNoneString(opt: Option<String>) {
+  isTrue(opt is None);
+}
+
+function sampleTree(): GrowableArray<TreeNode<String>> {
+  return growable(
+    [
+      new TreeNode<String>(
+        'src',
+        'src',
+        growable(
+          [
+            new TreeNode<String>(
+              'src/views',
+              'views',
+              growable(
+                [
+                  new TreeNode<String>('src/views/button.zena', 'button.zena'),
+                  new TreeNode<String>('src/views/tree.zena', 'tree.zena')
+                ]
+              )
+            ),
+            new TreeNode<String>('src/index.zena', 'index.zena')
+          ]
+        )
+      ),
+      new TreeNode<String>('README.md', 'README.md')
+    ]
+  );
+}
+
+export let tests = suite(
+  'data container state and virtualization models',
+  () => {
+    suite(
+      'VirtualRange',
+      () => {
+        test(
+          'handles empty, zero-height, and negative inputs safely',
+          () => {
+            let empty = computeVirtualRange(0, 24.0, 0.0, 480.0, 3);
+            equal(empty, new VirtualRange(0, 0, 0.0, 0.0, 0.0));
+            isTrue(empty.isEmpty);
+            equal(empty.visibleCount, 0);
+
+            let badHeight = VirtualRange.compute(100, 0.0, 100.0, 400.0, 2);
+            equal(badHeight, new VirtualRange(0, 0, 0.0, 0.0, 0.0));
+
+            // Negative scrollY (overscroll bounce) clamps to 0
+            let negScroll = computeVirtualRange(50, 20.0, -80.0, 100.0, 2);
+            equal(negScroll.startIndex, 0);
+            equal(negScroll.endIndex, 7);
+            equal(negScroll.topSpacerPx, 0.0);
+            equal(negScroll.bottomSpacerPx, 43.0 * 20.0);
+            equal(negScroll.totalHeightPx, 1000.0);
+          }
+        );
+
+        test(
+          'computes exact window and spacer invariants for 100k rows',
+          () => {
+            let count = 100_000;
+            let height = 24.0;
+            let viewport = 480.0;
+            let overscan = 5;
+
+            // Top of list
+            let top = computeVirtualRange(
+              count,
+              height,
+              0.0,
+              viewport,
+              overscan
+            );
+            equal(top.startIndex, 0);
+            equal(top.endIndex, 25);
+            equal(top.topSpacerPx, 0.0);
+            equal(top.bottomSpacerPx, 99_975.0 * height);
+            equal(top.totalHeightPx, 2_400_000.0);
+
+            // Middle of 100k list
+            let mid = computeVirtualRange(
+              count,
+              height,
+              1_200_000.0,
+              viewport,
+              overscan
+            );
+            equal(mid.startIndex, 49_995);
+            equal(mid.endIndex, 50_025);
+            equal(mid.visibleCount, 30);
+            equal(mid.topSpacerPx, 49_995.0 * height);
+            equal(mid.bottomSpacerPx, 49_975.0 * height);
+            equal(
+              mid.topSpacerPx
+                + (mid.visibleCount as f64) * height
+                + mid.bottomSpacerPx,
+              mid.totalHeightPx
+            );
+
+            // Bottom of list
+            let end = computeVirtualRange(
+              count,
+              height,
+              2_399_520.0,
+              viewport,
+              overscan
+            );
+            equal(end.startIndex, 99_975);
+            equal(end.endIndex, 100_000);
+            equal(end.bottomSpacerPx, 0.0);
+            equal(
+              end.topSpacerPx
+                + (end.visibleCount as f64) * height
+                + end.bottomSpacerPx,
+              end.totalHeightPx
+            );
+
+            // Fractional scroll offset rounds start down and end up
+            let frac = computeVirtualRange(count, height, 12.0, 24.0, 0);
+            equal(frac.startIndex, 0);
+            equal(frac.endIndex, 2);
+
+            // Overscroll past bottom clamps cleanly
+            let pastEnd = computeVirtualRange(
+              count,
+              height,
+              9_999_999.0,
+              viewport,
+              overscan
+            );
+            equal(pastEnd.startIndex, 99_995);
+            equal(pastEnd.endIndex, 100_000);
+            equal(pastEnd.bottomSpacerPx, 0.0);
+          }
+        );
+      }
+    );
+
+    suite(
+      'SelectionModel',
+      () => {
+        test(
+          'supports click, toggle, rangeTo, selectAll, clear, and prune in multi-select mode',
+          () => {
+            let keys = ['a', 'b', 'c', 'd', 'e'];
+            let sel = new SelectionModel<String>(SelectionMode.Multiple);
+            isTrue(sel.isEmpty);
+
+            sel.click('b');
+            equal(sel.count, 1);
+            isTrue(sel.isSelected('b'));
+            expectSomeString(sel.active, 'b');
+            expectSomeString(sel.anchor, 'b');
+
+            // Shift+click down to 'd'
+            sel.rangeTo('d', keys);
+            equal(sel.count, 3);
+            isTrue(sel.isSelected('b'));
+            isTrue(sel.isSelected('c'));
+            isTrue(sel.isSelected('d'));
+            expectSomeString(sel.anchor, 'b');
+            expectSomeString(sel.active, 'd');
+
+            // Shift+click upward to 'a' re-anchors from 'b'
+            sel.rangeTo('a', keys);
+            equal(sel.count, 2);
+            isTrue(sel.isSelected('a'));
+            isTrue(sel.isSelected('b'));
+            isFalse(sel.isSelected('d'));
+            expectSomeString(sel.anchor, 'b');
+            expectSomeString(sel.active, 'a');
+
+            // Cmd/Ctrl+click toggles 'e' on and 'a' off
+            sel.toggle('e');
+            isTrue(sel.isSelected('e'));
+            equal(sel.count, 3);
+            sel.toggle('a');
+            isFalse(sel.isSelected('a'));
+            equal(sel.count, 2);
+
+            // selectAll
+            sel.selectAll(keys);
+            equal(sel.count, 5);
+            expectSomeString(sel.anchor, 'a');
+            expectSomeString(sel.active, 'e');
+
+            // prune drops removed keys
+            let valid = new HashSet<String>();
+            valid.add('b');
+            valid.add('c');
+            sel.prune(valid);
+            equal(sel.count, 2);
+            isTrue(sel.isSelected('b'));
+            isTrue(sel.isSelected('c'));
+            expectNoneString(sel.active);
+            expectNoneString(sel.anchor);
+
+            sel.clear();
+            isTrue(sel.isEmpty);
+          }
+        );
+
+        test(
+          'enforces single-item cardinality in Single mode',
+          () => {
+            let keys = [1, 2, 3];
+            let sel = new SelectionModel<i32>(SelectionMode.Single);
+            sel.click(1);
+            equal(sel.count, 1);
+
+            sel.rangeTo(3, keys);
+            equal(sel.count, 1);
+            isTrue(sel.isSelected(3));
+            isFalse(sel.isSelected(1));
+
+            sel.toggle(2);
+            equal(sel.count, 1);
+            isTrue(sel.isSelected(2));
+
+            sel.toggle(2);
+            isTrue(sel.isEmpty);
+
+            sel.selectAll(keys);
+            isTrue(sel.isEmpty);
+          }
+        );
+      }
+    );
+
+    suite(
+      'TreeModel',
+      () => {
+        test(
+          'flattens visible rows and supports expand, collapse, expandAll, collapseAll',
+          () => {
+            let tree = new TreeModel<String>(sampleTree());
+            equal(tree.rowCount, 2);
+            equal(tree.rows[0].id, 'src');
+            equal(tree.rows[0].depth, 0);
+            isTrue(tree.rows[0].hasChildren);
+            isFalse(tree.rows[0].expanded);
+            equal(tree.rows[1].id, 'README.md');
+            isFalse(tree.rows[1].hasChildren);
+
+            isTrue(tree.expand('src'));
+            equal(tree.rowCount, 4);
+            equal(tree.rows[1].id, 'src/views');
+            equal(tree.rows[1].depth, 1);
+            equal(tree.rows[2].id, 'src/index.zena');
+
+            tree.expandAll();
+            equal(tree.rowCount, 6);
+            equal(tree.rows[2].id, 'src/views/button.zena');
+            equal(tree.rows[2].depth, 2);
+            equal(tree.rows[3].id, 'src/views/tree.zena');
+
+            // Focusing a deep child then collapsing its ancestor lifts focus to ancestor
+            isTrue(tree.focus('src/views/button.zena'));
+            isTrue(tree.collapse('src/views'));
+            equal(tree.focusedId, 'src/views');
+            equal(tree.rowCount, 4);
+
+            tree.expandAll();
+            isTrue(tree.focus('src/views/tree.zena'));
+            tree.collapseAll();
+            equal(tree.rowCount, 2);
+            equal(tree.focusedId, 'src');
+
+            // reveal expands all ancestors and focuses target
+            isTrue(tree.reveal('src/views/tree.zena'));
+            equal(tree.focusedId, 'src/views/tree.zena');
+            isTrue(tree.isExpanded('src'));
+            isTrue(tree.isExpanded('src/views'));
+          }
+        );
+
+        test(
+          'follows WAI-ARIA APG keyboard navigation across deep branches',
+          () => {
+            let tree = new TreeModel<String>(sampleTree());
+
+            // First ArrowDown focuses first row
+            equal(tree.handleKey(TreeKey.ArrowDown), 'src');
+            // ArrowRight on closed branch expands it without moving focus
+            equal(tree.handleKey(TreeKey.ArrowRight), 'src');
+            isTrue(tree.isExpanded('src'));
+            // Second ArrowRight enters first child
+            equal(tree.handleKey(TreeKey.ArrowRight), 'src/views');
+            // ArrowRight expands nested branch, then enters first grandchild
+            equal(tree.handleKey(TreeKey.ArrowRight), 'src/views');
+            equal(tree.handleKey(TreeKey.ArrowRight), 'src/views/button.zena');
+            // ArrowRight on leaf does nothing
+            equal(tree.handleKey(TreeKey.ArrowRight), 'src/views/button.zena');
+            // ArrowDown moves to sibling
+            equal(tree.handleKey(TreeKey.ArrowDown), 'src/views/tree.zena');
+            // ArrowLeft on leaf moves to parent
+            equal(tree.handleKey(TreeKey.ArrowLeft), 'src/views');
+            // ArrowLeft on open parent collapses it
+            equal(tree.handleKey(TreeKey.ArrowLeft), 'src/views');
+            isFalse(tree.isExpanded('src/views'));
+            // ArrowLeft on closed child moves to its parent
+            equal(tree.handleKey(TreeKey.ArrowLeft), 'src');
+            // End and Home jump to extremes
+            equal(tree.handleKey(TreeKey.End), 'README.md');
+            equal(tree.handleKey(TreeKey.Home), 'src');
+            // ArrowUp at top stays at top
+            equal(tree.handleKey(TreeKey.ArrowUp), 'src');
+
+            // Key-name dispatch
+            let handled = tree.handleKeyName('End');
+            if (let (true, id) = handled) {
+              equal(id, 'README.md');
+            } else {
+              isTrue(false);
+            }
+          }
+        );
+
+        test(
+          'supports lazy children loading via setChildren',
+          () => {
+            let lazy = new TreeNode<String>('pkg', 'pkg', null, true);
+            let tree = new TreeModel<String>(
+              growable([lazy, new TreeNode<String>('other', 'other')])
+            );
+            isTrue(tree.rows[0].hasChildren);
+            tree.focus('pkg');
+            tree.handleKey(TreeKey.ArrowRight);
+            isTrue(tree.isExpanded('pkg'));
+            // Second ArrowRight on unloaded lazy node must stay on 'pkg' (not jump to 'other')
+            equal(tree.handleKey(TreeKey.ArrowRight), 'pkg');
+
+            isTrue(
+              tree.setChildren(
+                'pkg',
+                growable([new TreeNode<String>('pkg/a', 'a')])
+              )
+            );
+            equal(tree.rowCount, 3);
+            equal(tree.handleKey(TreeKey.ArrowRight), 'pkg/a');
+          }
+        );
+      }
+    );
+
+    suite(
+      'TableModel',
+      () => {
+        test(
+          'toggles single and multi-column sorting, filters rows, and clamps column resizes',
+          () => {
+            let cols = growable(
+              [
+                new TableColumn<Person>(
+                  'role',
+                  100.0,
+                  60.0,
+                  240.0,
+                  true,
+                  true,
+                  (a, b) => a.role.compareTo(b.role)
+                ),
+                new TableColumn<Person>(
+                  'age',
+                  80.0,
+                  50.0,
+                  150.0,
+                  true,
+                  true,
+                  (a, b) => a.age - b.age
+                ),
+                new TableColumn<Person>(
+                  'name',
+                  140.0,
+                  80.0,
+                  300.0,
+                  true,
+                  false,
+                  (a, b) => a.name.compareTo(b.name)
+                )
+              ]
+            );
+            let people = growable(
+              [
+                new Person('Zoe', 30, 'eng'),
+                new Person('Ada', 40, 'eng'),
+                new Person('Bob', 25, 'design'),
+                new Person('Cal', 30, 'design')
+              ]
+            );
+            let table = new TableModel<Person>(cols, people);
+
+            equal(table.rowCount, 4);
+            equal(table.visibleRowCount, 4);
+            equal(table.totalWidth, 320.0);
+
+            // Single-column sort cycle: None -> Asc -> Desc -> None
+            equal(table.toggleSort('age'), SortDirection.Asc);
+            equal(table.rowAt(0).name, 'Bob');
+            // Tie at age 30 preserves original order (Zoe before Cal)
+            equal(table.rowAt(1).name, 'Zoe');
+            equal(table.rowAt(2).name, 'Cal');
+            equal(table.rowAt(3).name, 'Ada');
+
+            equal(table.toggleSort('age'), SortDirection.Desc);
+            equal(table.rowAt(0).name, 'Ada');
+            equal(table.rowAt(3).name, 'Bob');
+
+            equal(table.toggleSort('age'), SortDirection.None);
+            equal(table.rowAt(0).name, 'Zoe');
+
+            // Multi-column sort: role Asc, then age Desc
+            equal(table.toggleSort('role', true), SortDirection.Asc);
+            equal(table.toggleSort('age', true), SortDirection.Asc);
+            equal(table.toggleSort('age', true), SortDirection.Desc);
+            equal(table.sorts.length, 2);
+            equal(table.sorts[0], new SortSpec('role', SortDirection.Asc));
+            equal(table.sorts[1], new SortSpec('age', SortDirection.Desc));
+            equal(table.rowAt(0).name, 'Cal'); // design, 30
+            equal(table.rowAt(1).name, 'Bob'); // design, 25
+            equal(table.rowAt(2).name, 'Ada'); // eng, 40
+            equal(table.rowAt(3).name, 'Zoe'); // eng, 30
+
+            // Filter composes with active sort
+            table.setFilter((p, _) => p.age >= 30);
+            equal(table.visibleRowCount, 3);
+            equal(table.rowAt(0).name, 'Cal');
+            equal(table.rowAt(1).name, 'Ada');
+            equal(table.rowAt(2).name, 'Zoe');
+            equal(table.originalIndexAt(0), 3);
+
+            // Column resize clamping & non-resizable column protection
+            equal(table.resizeColumn('role', 10.0), 60.0);
+            equal(table.resizeColumn('role', 999.0), 240.0);
+            equal(table.resizeColumn('role', 180.0), 180.0);
+            equal(table.columnWidth('role'), 180.0);
+            equal(table.resizeColumn('name', 200.0), 140.0); // resizable == false
+
+            // Negative minWidth and maxWidth clamp against normalized minWidth (>= 0.0)
+            let clampedCol = new TableColumn<Person>('neg', 20.0, -10.0, -5.0);
+            equal(clampedCol.minWidth, 0.0);
+            equal(clampedCol.maxWidth, 0.0);
+            equal(clampedCol.width, 0.0);
+          }
+        );
+      }
+    );
+
+    suite(
+      'MillerModel',
+      () => {
+        test(
+          'pushes/replaces columns for branches, previews leaves, and navigates with arrows',
+          () => {
+            let miller = new MillerModel<String>(sampleTree());
+            equal(miller.columnCount, 1);
+            equal(miller.activeColumnIndex, 0);
+            isNull(miller.previewNode);
+
+            // Selecting branch 'src' pushes column 1
+            isTrue(miller.select(0, 0));
+            equal(miller.columnCount, 2);
+            equal(miller.columns[1].parentId, 'src');
+            equal(miller.columns[1].items.length, 2);
+            isNull(miller.previewNode);
+
+            // ArrowRight enters column 1 and auto-selects item 0 ('src/views', a branch), pushing column 2
+            isTrue(miller.handleKey(MillerKey.ArrowRight));
+            equal(miller.activeColumnIndex, 1);
+            equal(miller.columnCount, 3);
+            equal(miller.columns[2].parentId, 'src/views');
+            isNull(miller.previewNode);
+
+            // ArrowRight enters column 2 and auto-selects leaf 'src/views/button.zena' -> previewNode set
+            isTrue(miller.handleKey(MillerKey.ArrowRight));
+            equal(miller.activeColumnIndex, 2);
+            equal(miller.columnCount, 3);
+            let preview1 = miller.previewNode;
+            isTrue(preview1 != null);
+            if (preview1 != null) {
+              equal(preview1.id, 'src/views/button.zena');
+            }
+
+            // ArrowRight on leaf does nothing
+            isFalse(miller.handleKey(MillerKey.ArrowRight));
+
+            // ArrowDown moves to 'src/views/tree.zena' and updates preview
+            isTrue(miller.handleKey(MillerKey.ArrowDown));
+            let preview2 = miller.previewNode;
+            isTrue(preview2 != null);
+            if (preview2 != null) {
+              equal(preview2.id, 'src/views/tree.zena');
+            }
+            let path = miller.selectedPath();
+            equal(path.length, 3);
+            equal(path[0].id, 'src');
+            equal(path[1].id, 'src/views');
+            equal(path[2].id, 'src/views/tree.zena');
+
+            // ArrowLeft returns to column 1, clears column 2 selection, clears preview
+            isTrue(miller.handleKey(MillerKey.ArrowLeft));
+            equal(miller.activeColumnIndex, 1);
+            equal(miller.columnCount, 3);
+            equal(miller.columns[2].selectedIndex, -1);
+            isNull(miller.previewNode);
+
+            // Selecting sibling leaf 'src/index.zena' in column 1 replaces/truncates column 2 and sets preview
+            isTrue(miller.handleKey(MillerKey.ArrowDown));
+            equal(miller.columnCount, 2);
+            let preview3 = miller.previewNode;
+            isTrue(preview3 != null);
+            if (preview3 != null) {
+              equal(preview3.id, 'src/index.zena');
+            }
+
+            // Selecting root leaf 'README.md' in column 0 truncates all deeper columns
+            isTrue(miller.selectById(0, 'README.md'));
+            equal(miller.columnCount, 1);
+            equal(miller.activeColumnIndex, 0);
+            let preview4 = miller.previewNode;
+            isTrue(preview4 != null);
+            if (preview4 != null) {
+              equal(preview4.id, 'README.md');
+            }
+
+            // ArrowLeft at column 0 is a no-op
+            isFalse(miller.handleKey(MillerKey.ArrowLeft));
+            isTrue(miller.handleKeyName('ArrowUp'));
+            equal(miller.columnCount, 2);
+          }
+        );
+
+        test(
+          'handles lazy branch children in MillerModel',
+          () => {
+            let lazyRoot = new TreeNode<String>('remote', 'remote', null, true);
+            let miller = new MillerModel<String>(growable([lazyRoot]));
+            isTrue(miller.select(0, 0));
+            equal(miller.columnCount, 2);
+            equal(miller.columns[1].items.length, 0);
+
+            // Entering empty lazy column moves activeColumnIndex without crashing
+            isTrue(miller.handleKey(MillerKey.ArrowRight));
+            equal(miller.activeColumnIndex, 1);
+            isNull(miller.previewNode);
+
+            // Populating children updates the open column
+            isTrue(
+              miller.setChildren(
+                'remote',
+                growable([new TreeNode<String>('remote/file.txt', 'file.txt')])
+              )
+            );
+            equal(miller.columns[1].items.length, 1);
+            isTrue(miller.handleKey(MillerKey.ArrowDown));
+            let preview = miller.previewNode;
+            isTrue(preview != null);
+            if (preview != null) {
+              equal(preview.id, 'remote/file.txt');
+            }
+          }
+        );
+      }
+    );
+  }
+);

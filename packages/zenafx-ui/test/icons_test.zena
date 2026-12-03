@@ -1,0 +1,174 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {HashSet} from 'zena:collections';
+import {None, Some} from 'zena:core';
+import {
+  CurrentColor,
+  IconDef,
+  IconPaint,
+  IconStroke,
+  Solid,
+  allIcons,
+  iconByName,
+  iconChevronRight,
+  iconClose,
+  iconFileRust,
+  iconFileTypeScript,
+  iconFileZena,
+  iconGitBranch,
+  iconSearch,
+  iconSettings,
+  iconStatusError,
+  iconStatusSuccess,
+  isValidPathData,
+} from '../src/icons/paths.zena';
+
+function isKebabAscii(name: String): boolean {
+  let bytes = name.utf8;
+  if (bytes.length == 0) {
+    return false;
+  }
+  for (let i in 0..bytes.length) {
+    let c = bytes[i] as i32;
+    let isLower = c >= 97 && c <= 122;
+    let isNum = c >= 48 && c <= 57;
+    let isDash = c == 45;
+    if (!isLower && !isNum && !isDash) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export let tests = suite(
+  'vector icon catalog and path validation',
+  () => {
+    test(
+      'catalog contains ~90-110 uniquely named 24x24 icons with valid path layers',
+      () => {
+        let icons = allIcons();
+        isTrue(
+          icons.length >= 90 && icons.length <= 120,
+          `expected 90..120 icons, got ${icons.length}`
+        );
+
+        let seen = new HashSet<String>();
+        var monoCount = 0;
+        var multiColorCount = 0;
+
+        for (let icon in icons) {
+          isTrue(isKebabAscii(icon.name), `invalid icon name: ${icon.name}`);
+          isFalse(seen.has(icon.name), `duplicate icon name: ${icon.name}`);
+          seen.add(icon.name);
+
+          equal(icon.viewBoxWidth, 24.0 as f32);
+          equal(icon.viewBoxHeight, 24.0 as f32);
+          isTrue(icon.layers.length > 0, `icon ${icon.name} has no layers`);
+
+          for (let layer in icon.layers) {
+            isTrue(
+              isValidPathData(layer.path),
+              `icon ${icon.name} has invalid path: ${layer.path}`
+            );
+
+            let hasFill = layer.fill is Some<IconPaint>;
+            let hasStroke = layer.stroke is Some<IconStroke>;
+            isTrue(
+              hasFill || hasStroke,
+              `icon ${icon.name} has layer with neither fill nor stroke`
+            );
+
+            if (let Some {value} = layer.fill) {
+              if (let CurrentColor {opacity} = value) {
+                isTrue(opacity > 0.0 && opacity <= 1.0);
+              }
+            }
+            if (let Some {value} = layer.stroke) {
+              isTrue(value.width > 0.0);
+              if (let CurrentColor {opacity} = value.paint) {
+                isTrue(opacity > 0.0 && opacity <= 1.0);
+              }
+            }
+          }
+
+          if (icon.isMultiColor) {
+            multiColorCount += 1;
+          } else {
+            monoCount += 1;
+          }
+        }
+
+        isTrue(
+          monoCount >= 80,
+          `expected >= 80 monochrome icons, got ${monoCount}`
+        );
+        isTrue(
+          multiColorCount >= 10,
+          `expected >= 10 multi-color icons, got ${multiColorCount}`
+        );
+      }
+    );
+
+    test(
+      'iconByName resolves every catalog icon and returns none for missing names',
+      () => {
+        for (let icon in allIcons()) {
+          let lookedUp = iconByName(icon.name);
+          isTrue(lookedUp is Some<IconDef>, `iconByName missed ${icon.name}`);
+          if (let Some {value} = lookedUp) {
+            equal(value.name, icon.name);
+          }
+        }
+
+        isTrue(iconByName('does-not-exist') is None);
+        isTrue(iconByName('') is None);
+
+        // Spot check representative monochrome and multi-color icons
+        isFalse(iconClose.isMultiColor);
+        isFalse(iconChevronRight.isMultiColor);
+        isFalse(iconSearch.isMultiColor);
+        isFalse(iconGitBranch.isMultiColor);
+        isFalse(iconSettings.isMultiColor);
+
+        isTrue(iconFileZena.isMultiColor);
+        isTrue(iconFileRust.isMultiColor);
+        isTrue(iconFileTypeScript.isMultiColor);
+        isTrue(iconStatusSuccess.isMultiColor);
+        isTrue(iconStatusError.isMultiColor);
+
+        // Multi-color icon layers carry Solid paint
+        var sawSolid = false;
+        for (let layer in iconFileZena.layers) {
+          if (let Some {value} = layer.fill) {
+            if (value is Solid) {
+              sawSolid = true;
+            }
+          }
+        }
+        isTrue(sawSolid);
+      }
+    );
+
+    test(
+      'isValidPathData validates SVG path grammar strictly',
+      () => {
+        isTrue(isValidPathData('M 0 0 L 24 24'));
+        isTrue(isValidPathData('M 12 3 C 16.97 3 21 7.03 21 12 Z'));
+        isTrue(isValidPathData('m 4,6 h 16 v 12 h -16 z'));
+        isTrue(isValidPathData('M 2 12 Q 12 2 22 12'));
+        isTrue(isValidPathData('M 4 4 H 20 V 20 H 4 Z'));
+
+        isFalse(isValidPathData(''));
+        isFalse(isValidPathData('   '));
+        isFalse(isValidPathData('L 10 10')); // must start with M/m
+        isFalse(isValidPathData('M 10')); // odd coord count for M
+        isFalse(isValidPathData('M 0 0 C 1 2 3 4 5')); // C needs 6 params
+        isFalse(isValidPathData('M 0 0 Q 1 2 3')); // Q needs 4 params
+        isFalse(isValidPathData('M 0 0 X 5 5')); // unknown command X
+        isFalse(isValidPathData('M 0 0 L 10 .')); // bare decimal point
+        isFalse(isValidPathData('M 0 0 L +')); // bare sign
+        isFalse(isValidPathData('M 0 0 H')); // missing param for H
+      }
+    );
+  }
+);

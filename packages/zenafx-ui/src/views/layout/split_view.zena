@@ -1,0 +1,649 @@
+/**
+ * Resizable, nestable split container (`SplitView`) backed by
+ * `SplitLayoutModel`, supporting min/max pixel constraints, pointer-captured
+ * handle drag with `pointerCancel` rollback, double-click (`clickCount == 2`)
+ * reset, keyboard resizing, and collapsible panes.
+ */
+
+import {signal, unowned} from 'zena:signals';
+import {
+  Orientation,
+  SplitLayoutModel,
+  SplitPaneSpec,
+} from '../../interaction.zena';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  Cursor,
+  Justify,
+  KeyAnswer,
+  Overflow,
+  Role,
+  Style,
+  TemplateInstance,
+  View,
+  When,
+  backgroundProp,
+  borderColorProp,
+  cacheBy,
+  focused,
+  full,
+  hovered,
+  pressed,
+  px,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {
+  accentFillSoft,
+  accentFillSolid,
+  borderDefault,
+  borderFocus,
+  borderSubtle,
+  surfaceChrome,
+} from '../../tokens/theme.zena';
+import {
+  LayoutContent,
+  mergeLayoutStyle,
+  resolveLayoutContent,
+} from './common.zena';
+
+/** Definition of one pane inside a `SplitView`. */
+export final class SplitPane {
+  id: String;
+  content: LayoutContent;
+  initialRatio: f64;
+  minPx: f64;
+  maxPx: f64;
+  collapsible: boolean;
+  initiallyCollapsed: boolean;
+
+  new(this.id, this.content, this.initialRatio = 1.0, this.minPx = 40.0, this.maxPx = 1000000000.0, this.collapsible = false, this.initiallyCollapsed = false) {}
+
+  toSpec(): SplitPaneSpec {
+    return new SplitPaneSpec(
+      this.id,
+      this.initialRatio,
+      this.minPx,
+      this.maxPx,
+      this.collapsible
+    );
+  }
+}
+
+let horizontalSplitStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Row,
+  align: Align.Stretch
+};
+
+let verticalSplitStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let horizontalDividerGripStyle = Style {
+  width: px(1.0),
+  height: full,
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+let verticalDividerGripStyle = Style {
+  width: full,
+  height: px(1.0),
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+function makeDividerStyle(isHorizontal: boolean, handlePx: f32) {
+  let cursor = if (isHorizontal) Cursor.ColResize else Cursor.RowResize;
+  let sizeStyle = if (isHorizontal) {
+    Style { width: px(handlePx), height: full };
+  } else {
+    Style { width: full, height: px(handlePx) };
+  };
+  return Style {
+    ...sizeStyle,
+    justify: Justify.Center,
+    align: Align.Center,
+    shrink: 0.0,
+    cursor: cursor,
+    unselectable: true,
+
+    useProp(backgroundProp, surfaceChrome)
+    When(hovered) {
+      useProp(backgroundProp, accentFillSoft)
+      useProp(borderColorProp, borderDefault)
+    }
+    When(pressed) {
+      useProp(backgroundProp, accentFillSolid)
+    }
+    When(focused) {
+      borderWidth: 1.0,
+
+      useProp(backgroundProp, accentFillSoft)
+      useProp(borderColorProp, borderFocus)
+    }
+  };
+}
+
+function buildSplitModel(panes: Array<SplitPane>) {
+  let specs = new GrowableArray<SplitPaneSpec>(panes.length);
+  for (let p in panes) {
+    specs.push(p.toSpec());
+  }
+  let m = new SplitLayoutModel(specs);
+  for (let i in 0..panes.length) {
+    if (panes[i].initiallyCollapsed && panes[i].collapsible) {
+      m.collapse(i);
+    }
+  }
+  return m;
+}
+
+final class SplitPaneBox extends View {
+  #pane: SplitPane;
+  #index: i32;
+  #isHorizontal: () => boolean;
+  #sizeAt: (index: i32) => f64;
+  #isCollapsedAt: (index: i32) => boolean;
+  #ratioAt: (index: i32) => f64;
+
+  new(pane: SplitPane, index: i32, isHorizontal: () => boolean, sizeAt: (index: i32) => f64, isCollapsedAt: (index: i32) => boolean, ratioAt: (index: i32) => f64) : #pane = pane, #index = index, #isHorizontal = isHorizontal, #sizeAt = sizeAt, #isCollapsedAt = isCollapsedAt, #ratioAt = ratioAt, super() {}
+
+  #paneBoxStyle(): Style {
+    let horiz = this.#isHorizontal();
+    let collapsed = this.#isCollapsedAt(this.#index);
+    if (collapsed) {
+      return if (horiz) {
+        Style {
+          width: px(0.0),
+          height: full,
+          grow: 0.0,
+          shrink: 0.0,
+          overflow: Overflow.Hidden
+        };
+      } else {
+        Style {
+          width: full,
+          height: px(0.0),
+          grow: 0.0,
+          shrink: 0.0,
+          overflow: Overflow.Hidden
+        };
+      };
+    }
+
+    let pxSize = this.#sizeAt(this.#index);
+    if (pxSize >= 0.0) {
+      return if (horiz) {
+        Style {
+          width: px(pxSize as f32),
+          height: full,
+          grow: 0.0,
+          shrink: 0.0,
+          axis: Axis.Column,
+          align: Align.Stretch,
+          overflow: Overflow.Hidden
+        };
+      } else {
+        Style {
+          width: full,
+          height: px(pxSize as f32),
+          grow: 0.0,
+          shrink: 0.0,
+          axis: Axis.Column,
+          align: Align.Stretch,
+          overflow: Overflow.Hidden
+        };
+      };
+    }
+
+    let ratio = this.#ratioAt(this.#index) as f32;
+    let minVal = this.#pane.minPx as f32;
+    return if (horiz) {
+      Style {
+        height: full,
+        minWidth: px(minVal),
+        grow: ratio,
+        shrink: 1.0,
+        axis: Axis.Column,
+        align: Align.Stretch,
+        overflow: Overflow.Hidden
+      };
+    } else {
+      Style {
+        width: full,
+        minHeight: px(minVal),
+        grow: ratio,
+        shrink: 1.0,
+        axis: Axis.Column,
+        align: Align.Stretch,
+        overflow: Overflow.Hidden
+      };
+    };
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#paneBoxStyle()),
+      role: Role.Region,
+      ariaLabel: this.#pane.id,
+
+      $(cacheBy(
+        if (this.#isCollapsedAt(this.#index)) 0 else 1,
+        () => {
+          if (this.#isCollapsedAt(this.#index)) {
+            return null;
+          }
+          return resolveLayoutContent(this.#pane.content);
+        }
+      ))
+    };
+  }
+}
+
+final class SplitDividerView extends View {
+  #handleIndex: i32;
+  #isHorizontal: () => boolean;
+  #handlePx: () => f32;
+  #onStartDrag: (handleIndex: i32, localPos: f64) => void;
+  #onDoubleClick: () => void;
+  #onKeyboardStep: (handleIndex: i32, deltaPx: f64) => void;
+
+  new(handleIndex: i32, isHorizontal: () => boolean, handlePx: () => f32, onStartDrag: (handleIndex: i32, localPos: f64) => void, onDoubleClick: () => void, onKeyboardStep: (handleIndex: i32, deltaPx: f64) => void) : #handleIndex = handleIndex, #isHorizontal = isHorizontal, #handlePx = handlePx, #onStartDrag = onStartDrag, #onDoubleClick = onDoubleClick, #onKeyboardStep = onKeyboardStep, super() {}
+
+  build(): TemplateInstance {
+    let horiz = this.#isHorizontal();
+    return @ui Box {
+      style: $(makeDividerStyle(this.#isHorizontal(), this.#handlePx())),
+      focusable: true,
+      role: Role.Separator,
+      ariaLabel: `Resize handle ${this.#handleIndex + 1}`,
+      onPointerDown: (event) => {
+        if (event.clickCount == 2 as u8) {
+          this.#onDoubleClick();
+          return Answer.StopPropagation;
+        }
+        if (event.button == 0 as u8) {
+          let localPos = if (this.#isHorizontal()) {
+            event.x as f64;
+          } else {
+            event.y as f64;
+          };
+          this.#onStartDrag(this.#handleIndex, localPos);
+          return Answer.Capture;
+        }
+        return Answer.Pass;
+      },
+      onKey: (event) => {
+        if (!event.down) {
+          return KeyAnswer.Pass;
+        }
+        let h = this.#isHorizontal();
+        let step: f64 = if (event.modifiers.shift) 48.0 else 16.0;
+        if (h && event.key == 'ArrowRight') {
+          this.#onKeyboardStep(this.#handleIndex, step);
+          return KeyAnswer.Used;
+        }
+        if (h && event.key == 'ArrowLeft') {
+          this.#onKeyboardStep(this.#handleIndex, -step);
+          return KeyAnswer.Used;
+        }
+        if (!h && event.key == 'ArrowDown') {
+          this.#onKeyboardStep(this.#handleIndex, step);
+          return KeyAnswer.Used;
+        }
+        if (!h && event.key == 'ArrowUp') {
+          this.#onKeyboardStep(this.#handleIndex, -step);
+          return KeyAnswer.Used;
+        }
+        if (event.key == 'Home') {
+          this.#onDoubleClick();
+          return KeyAnswer.Used;
+        }
+        return KeyAnswer.Pass;
+      },
+
+      Box {
+        style: if (horiz) {
+          horizontalDividerGripStyle;
+        } else {
+          verticalDividerGripStyle;
+        }
+      }
+    };
+  }
+}
+
+/**
+ * Multi-pane resizable split container backed by `SplitLayoutModel`.
+ *
+ * Supports horizontal and vertical nesting, min/max pixel constraints,
+ * pointer-captured divider dragging, `pointerCancel` rollback, double-click
+ * (`clickCount == 2`) reset, keyboard arrow resizing, and collapsible panes.
+ */
+export class SplitView extends View {
+  @signal var #panes: Array<SplitPane>;
+  var #model: SplitLayoutModel;
+  @signal var #orientation: Orientation;
+  @signal var #handlePx: f64;
+  @signal var #style: Style | null;
+  @signal var #version: i32 = 0;
+  @signal var #totalPx: f64 = 0.0;
+
+  var #onLayoutChange: ((sizes: GrowableArray<f64>) => void) | null;
+  var #draggingHandle: i32 = -1;
+  var #dragStartCoord: f64 = 0.0;
+  var #appliedDelta: f64 = 0.0;
+  var #isDragging: boolean = false;
+
+  new(panes: Array<SplitPane> = [], orientation: Orientation = Orientation.Horizontal, handlePx: f64 = 6.0, model: SplitLayoutModel | null = null, onLayoutChange: ((sizes: GrowableArray<f64>) => void) | null = null, style: Style | null = null) : #panes = panes, #model = model
+    ?? buildSplitModel(
+      panes
+    ), #orientation = if (orientation
+    == Orientation.Vertical) Orientation.Vertical else Orientation.Horizontal, #handlePx = if (handlePx
+    >= 1.0) handlePx else 1.0, #onLayoutChange = onLayoutChange, #style = style, super() {}
+
+  panes: Array<SplitPane> {
+    get {
+      return this.#panes;
+    }
+    set(v) {
+      this.#panes = v;
+      this.#model = buildSplitModel(v);
+      this.#version += 1;
+    }
+  }
+
+  handlePx: f64 {
+    get {
+      return this.#handlePx;
+    }
+    set(v) {
+      this.#handlePx = if (v >= 1.0) v else 1.0;
+    }
+  }
+
+  /** Underlying `SplitLayoutModel`. */
+  model: SplitLayoutModel {
+    get {
+      return this.#model;
+    }
+  }
+
+  orientation: Orientation {
+    get {
+      return this.#orientation;
+    }
+    set(v) {
+      this.#orientation = if (v == Orientation.Vertical) {
+        Orientation.Vertical;
+      } else {
+        Orientation.Horizontal;
+      };
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  onLayoutChange: ((sizes: GrowableArray<f64>) => void) | null {
+    get {
+      return this.#onLayoutChange;
+    }
+    set(v) {
+      this.#onLayoutChange = v;
+    }
+  }
+
+  /** Collapse pane `index` if collapsible and not the last visible pane. */
+  collapse(index: i32): boolean {
+    if (this.#model.collapse(index)) {
+      this.#version += 1;
+      this.#notifyChange();
+      return true;
+    }
+    return false;
+  }
+
+  /** Expand previously collapsed pane `index`. */
+  expand(index: i32): boolean {
+    if (this.#model.expand(index)) {
+      this.#version += 1;
+      this.#notifyChange();
+      return true;
+    }
+    return false;
+  }
+
+  /** Toggle collapse state of pane `index`. */
+  toggleCollapse(index: i32): boolean {
+    if (this.#model.toggleCollapse(index)) {
+      this.#version += 1;
+      this.#notifyChange();
+      return true;
+    }
+    return false;
+  }
+
+  /** Reset all panes to their initial ratios and uncollapsed state. */
+  reset(): void {
+    this.#model.reset();
+    this.#isDragging = false;
+    this.#draggingHandle = -1;
+    this.#appliedDelta = 0.0;
+    this.#version += 1;
+    this.#notifyChange();
+  }
+
+  /** Current pixel sizes of all panes using the latest measured container size. */
+  sizesPx(): GrowableArray<f64> {
+    let _v = this.#version;
+    return this.#model.sizesPx(this.#totalPx, this.#handlePx);
+  }
+
+  #notifyChange(): void {
+    let cb = this.#onLayoutChange;
+    if (cb != null && this.#totalPx > 0.0) {
+      cb(this.#model.sizesPx(this.#totalPx, this.#handlePx));
+    }
+  }
+
+  #isHorizontal(): boolean {
+    return this.#orientation == Orientation.Horizontal;
+  }
+
+  #sizeAt(index: i32): f64 {
+    let _v = this.#version;
+    let total = this.#totalPx;
+    if (total <= 0.0) {
+      return -1.0;
+    }
+    let sizes = this.#model.sizesPx(total, this.#handlePx);
+    return sizes[index];
+  }
+
+  #isCollapsedAt(index: i32): boolean {
+    let _v = this.#version;
+    return this.#model.isCollapsed(index);
+  }
+
+  #ratioAt(index: i32): f64 {
+    let _v = this.#version;
+    return this.#model.ratio(index);
+  }
+
+  #leftUncollapsedIndex(handleIndex: i32): i32 {
+    var idx = handleIndex;
+    while (idx >= 0 && this.#model.isCollapsed(idx)) {
+      idx -= 1;
+    }
+    return idx;
+  }
+
+  #startDrag(handleIndex: i32, localPos: f64): void {
+    let total = this.#totalPx;
+    var dividerOffset = 0.0;
+    if (total > 0.0) {
+      let sizes = this.#model.sizesPx(total, this.#handlePx);
+      for (let k in 0..handleIndex + 1) {
+        dividerOffset += sizes[k];
+      }
+      dividerOffset += (handleIndex as f64) * this.#handlePx;
+    }
+    this.#draggingHandle = handleIndex;
+    this.#dragStartCoord = dividerOffset + localPos;
+    this.#appliedDelta = 0.0;
+    this.#isDragging = true;
+  }
+
+  #applyDragStep(handleIndex: i32, stepDelta: f64): void {
+    let total = this.#totalPx;
+    if (total <= 0.0 || stepDelta == 0.0) {
+      return;
+    }
+    let leftIdx = this.#leftUncollapsedIndex(handleIndex);
+    if (leftIdx < 0) {
+      return;
+    }
+    let beforeSizes = this.#model.sizesPx(total, this.#handlePx);
+    let beforeLeft = beforeSizes[leftIdx];
+    if (this.#model.dragHandle(handleIndex, stepDelta, total, this.#handlePx)) {
+      let afterSizes = this.#model.sizesPx(total, this.#handlePx);
+      let actualDelta = afterSizes[leftIdx] - beforeLeft;
+      this.#appliedDelta += actualDelta;
+      this.#version += 1;
+      this.#notifyChange();
+    }
+  }
+
+  #cancelDrag(): void {
+    if (!this.#isDragging) {
+      return;
+    }
+    let handle = this.#draggingHandle;
+    let applied = this.#appliedDelta;
+    this.#isDragging = false;
+    this.#draggingHandle = -1;
+    this.#appliedDelta = 0.0;
+    if (handle >= 0 && applied != 0.0 && this.#totalPx > 0.0) {
+      if (this.#model.dragHandle(
+        handle,
+        -applied,
+        this.#totalPx,
+        this.#handlePx
+      )) {
+        this.#version += 1;
+        this.#notifyChange();
+      }
+    }
+  }
+
+  #effectiveStyle(): Style {
+    let base = if (this.#isHorizontal()) {
+      horizontalSplitStyle;
+    } else {
+      verticalSplitStyle;
+    };
+    return mergeLayoutStyle(base, this.#style);
+  }
+
+  build(): TemplateInstance {
+    let children = new GrowableArray<View>();
+    for (let i in 0..this.#panes.length) {
+      if (i > 0) {
+        children.push(
+          new SplitDividerView(
+            i - 1,
+            () => this.#isHorizontal(),
+            () => this.#handlePx as f32,
+            (h, pos) => this.#startDrag(h, pos),
+            () => this.reset(),
+            (h, delta) => {
+              if (this.#totalPx > 0.0) {
+                if (this.#model.dragHandle(
+                  h,
+                  delta,
+                  this.#totalPx,
+                  this.#handlePx
+                )) {
+                  this.#version += 1;
+                  this.#notifyChange();
+                }
+              }
+            }
+          )
+        );
+      }
+      children.push(
+        new SplitPaneBox(
+          this.#panes[i],
+          i,
+          () => this.#isHorizontal(),
+          (idx) => this.#sizeAt(idx),
+          (idx) => this.#isCollapsedAt(idx),
+          (idx) => this.#ratioAt(idx)
+        )
+      );
+    }
+
+    let inst = @ui Box {
+      style: $(this.#effectiveStyle()),
+      onCapturedMove: (event) => {
+        if (!this.#isDragging || this.#draggingHandle < 0) {
+          return;
+        }
+        let coord = if (this.#isHorizontal()) {
+          event.x as f64;
+        } else {
+          event.y as f64;
+        };
+        let desiredTotal = coord - this.#dragStartCoord;
+        let step = desiredTotal - this.#appliedDelta;
+        this.#applyDragStep(this.#draggingHandle, step);
+      },
+      onCapturedUp: (_event) => {
+        this.#isDragging = false;
+        this.#draggingHandle = -1;
+        this.#appliedDelta = 0.0;
+      },
+      onCapturedCancel: (_event) => {
+        this.#cancelDrag();
+      },
+      onCancel: (_event) => {
+        this.#cancelDrag();
+      },
+
+      $(children)
+    };
+    inst.watchSize(
+      0 as u32,
+      (w, h) => {
+        unowned(
+          () => {
+            let nextTotal = if (this.#isHorizontal()) w as f64 else h as f64;
+            if (nextTotal > 0.0 && nextTotal != this.#totalPx) {
+              this.#totalPx = nextTotal;
+            }
+          }
+        );
+      }
+    );
+    return inst;
+  }
+}

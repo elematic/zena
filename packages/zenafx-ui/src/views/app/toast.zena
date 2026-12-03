@@ -1,0 +1,852 @@
+/**
+ * Top-layer notification queue (`Toast`, `ToastHost`) on `OverlayTier.Toast`
+ * with corner placement, semantic tones, `Role.Status`/`Role.Alert` live
+ * regions, optional action button, manual close, and cancellable auto-dismiss.
+ */
+
+import {HashMap} from 'zena:collections';
+import {TaskGroup} from 'zena:async';
+import {Option, Some, none} from 'zena:core';
+import {Effect, signal, unowned} from 'zena:signals';
+import {milliseconds, sleep} from 'zena:time';
+import {
+  Align,
+  Axis,
+  Box,
+  Cursor,
+  Justify,
+  LiveRegion,
+  OverlayHandle,
+  OverlaySpec,
+  OverlayTier,
+  Position,
+  Role,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  focused,
+  hovered,
+  openOverlay,
+  outlineColorProp,
+  outlineOffsetProp,
+  outlineWidthProp,
+  prefersHighContrast,
+  pressed,
+  px,
+  repeat,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {Density, densityStyle} from '../../tokens/density.zena';
+import {
+  accentFillSubtle,
+  accentStrokeSubtle,
+  accentText,
+  borderDefault,
+  borderFocus,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  dangerFillSubtle,
+  dangerStrokeSubtle,
+  dangerText,
+  fontSizeSm,
+  neutralFillSubtle,
+  neutralStrokeSubtle,
+  radiusMd,
+  radiusSm,
+  shadowMd,
+  successFillSubtle,
+  successStrokeSubtle,
+  successText,
+  surfaceOverlay,
+  surfaceRaised,
+  systemTheme,
+  textPrimary,
+  textSecondary,
+  warningFillSubtle,
+  warningStrokeSubtle,
+  warningText,
+} from '../../tokens/theme.zena';
+import {
+  iconBell,
+  iconClose,
+  iconError,
+  iconInfo,
+  iconSuccess,
+  iconWarning,
+} from '../../icons/paths.zena';
+import {Icon, IconSize, IconSource} from '../media/icon.zena';
+
+/** Semantic severity tone for a `Toast` notification. */
+export enum ToastTone {
+  Neutral,
+  Info,
+  Success,
+  Warning,
+  Danger
+}
+
+/** Corner or edge placement for `ToastHost` on `OverlayTier.Toast`. */
+export enum ToastPlacement {
+  TopRight,
+  TopLeft,
+  BottomRight,
+  BottomLeft,
+  TopCenter,
+  BottomCenter
+}
+
+/** Data model for a single notification inside `ToastHost`. */
+export final class ToastItem {
+  id: String;
+  title: String;
+  description: String | null;
+  tone: ToastTone;
+  durationMs: i64;
+  dismissible: boolean;
+  actionLabel: String | null;
+  dismissOnAction: boolean;
+  onAction: (() => void) | null;
+  onDismiss: (() => void) | null;
+  live: LiveRegion;
+
+  new(this.id, this.title, this.description = null, this.tone = ToastTone.Neutral, this.durationMs = 5000, this.dismissible = true, this.actionLabel = null, this.dismissOnAction = false, this.onAction = null, this.onDismiss = null, live: Option<LiveRegion> = none) : live = if (let Some {value} = live) value else defaultLiveForTone(
+    tone
+  ) {}
+}
+
+function defaultLiveForTone(tone: ToastTone): LiveRegion {
+  return match (tone) {
+    case ToastTone.Warning: LiveRegion.Assertive
+    case ToastTone.Danger: LiveRegion.Assertive
+    case _: LiveRegion.Polite
+  };
+}
+
+function iconForTone(tone: ToastTone): IconSource {
+  return match (tone) {
+    case ToastTone.Info: iconInfo
+    case ToastTone.Success: iconSuccess
+    case ToastTone.Warning: iconWarning
+    case ToastTone.Danger: iconError
+    case ToastTone.Neutral: iconBell
+  };
+}
+
+let toastCardBaseStyle = Style {
+  ...shadowMd,
+  axis: Axis.Row,
+  align: Align.Start,
+  gap: 10.0,
+  width: px(312.0),
+  padding: { x: 12.0, y: 10.0 },
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceOverlay)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+  useProp(textColorProp, textPrimary)
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let toastInfoStyle = Style {
+  ...toastCardBaseStyle,
+
+  useProp(borderColorProp, accentStrokeSubtle)
+};
+
+let toastSuccessStyle = Style {
+  ...toastCardBaseStyle,
+
+  useProp(borderColorProp, successStrokeSubtle)
+};
+
+let toastWarningStyle = Style {
+  ...toastCardBaseStyle,
+
+  useProp(borderColorProp, warningStrokeSubtle)
+};
+
+let toastDangerStyle = Style {
+  ...toastCardBaseStyle,
+
+  useProp(borderColorProp, dangerStrokeSubtle)
+};
+
+function cardStyleForTone(tone: ToastTone) {
+  return match (tone) {
+    case ToastTone.Info: toastInfoStyle
+    case ToastTone.Success: toastSuccessStyle
+    case ToastTone.Warning: toastWarningStyle
+    case ToastTone.Danger: toastDangerStyle
+    case ToastTone.Neutral: toastCardBaseStyle
+  };
+}
+
+let toastBadgeBaseStyle = Style {
+  width: px(24.0),
+  height: px(24.0),
+  align: Align.Center,
+  justify: Justify.Center,
+  shrink: 0.0,
+
+  useProp(cornerRadiusProp, radiusSm)
+};
+
+let toastNeutralBadgeStyle = Style {
+  ...toastBadgeBaseStyle,
+
+  useProp(backgroundProp, neutralFillSubtle)
+  useProp(textColorProp, textSecondary)
+};
+
+let toastInfoBadgeStyle = Style {
+  ...toastBadgeBaseStyle,
+
+  useProp(backgroundProp, accentFillSubtle)
+  useProp(textColorProp, accentText)
+};
+
+let toastSuccessBadgeStyle = Style {
+  ...toastBadgeBaseStyle,
+
+  useProp(backgroundProp, successFillSubtle)
+  useProp(textColorProp, successText)
+};
+
+let toastWarningBadgeStyle = Style {
+  ...toastBadgeBaseStyle,
+
+  useProp(backgroundProp, warningFillSubtle)
+  useProp(textColorProp, warningText)
+};
+
+let toastDangerBadgeStyle = Style {
+  ...toastBadgeBaseStyle,
+
+  useProp(backgroundProp, dangerFillSubtle)
+  useProp(textColorProp, dangerText)
+};
+
+function badgeStyleForTone(tone: ToastTone) {
+  return match (tone) {
+    case ToastTone.Info: toastInfoBadgeStyle
+    case ToastTone.Success: toastSuccessBadgeStyle
+    case ToastTone.Warning: toastWarningBadgeStyle
+    case ToastTone.Danger: toastDangerBadgeStyle
+    case ToastTone.Neutral: toastNeutralBadgeStyle
+  };
+}
+
+let toastBodyStyle = Style {
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 3.0,
+  grow: 1.0,
+  shrink: 1.0
+};
+
+let toastTitleStyle = Style {
+  fontWeight: 600,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let toastDescriptionStyle = Style {
+  fontWeight: 400,
+
+  useProp(textColorProp, textSecondary)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let toastActionsRowStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 8.0,
+  padding: { top: 4.0 },
+  shrink: 0.0
+};
+
+let toastActionButtonStyle = Style {
+  padding: { x: 8.0, y: 4.0 },
+  shrink: 0.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderDefault)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusSm)
+  useProp(textColorProp, textPrimary)
+  When(hovered) {
+    useProp(backgroundProp, neutralFillSubtle)
+  }
+  When(pressed) {
+    useProp(backgroundProp, neutralStrokeSubtle)
+  }
+  When(focused) {
+    outlineWidth: 2.0,
+    outlineOffset: 1.0,
+
+    useProp(outlineColorProp, borderFocus)
+  }
+};
+
+let toastActionLabelStyle = Style {
+  fontWeight: 500,
+  unselectable: true,
+
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let toastCloseButtonStyle = Style {
+  width: px(22.0),
+  height: px(22.0),
+  align: Align.Center,
+  justify: Justify.Center,
+  shrink: 0.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+
+  useProp(cornerRadiusProp, radiusSm)
+  useProp(textColorProp, textSecondary)
+  When(hovered) {
+    useProp(backgroundProp, neutralFillSubtle)
+    useProp(textColorProp, textPrimary)
+  }
+  When(focused) {
+    outlineWidth: 2.0,
+
+    useProp(outlineColorProp, borderFocus)
+  }
+};
+
+/**
+ * Single semantic notification card (`Role.Status` or `Role.Alert` with
+ * configurable `LiveRegion`, optional action button, and close button).
+ */
+export class Toast extends View {
+  @signal var item: ToastItem;
+  var #onRequestDismiss: (() => void) | null;
+
+  new(item: ToastItem = new ToastItem(
+    '',
+    ''
+  ), onRequestDismiss: (() => void) | null = null) : item = item, #onRequestDismiss = onRequestDismiss, super() {}
+
+  onRequestDismiss: (() => void) | null {
+    get {
+      return this.#onRequestDismiss;
+    }
+    set(v) {
+      this.#onRequestDismiss = v;
+    }
+  }
+
+  #role(): Role {
+    return if (this.item.live == LiveRegion.Assertive) {
+      Role.Alert;
+    } else {
+      Role.Status;
+    };
+  }
+
+  #ariaLabel(): String {
+    let it = this.item;
+    let desc = it.description;
+    if (desc != null && !desc.isEmpty) {
+      return `${it.title}. ${desc}`;
+    }
+    return it.title;
+  }
+
+  #renderDescription(): TemplateInstance | null {
+    let desc = this.item.description;
+    if (desc != null && !desc.isEmpty) {
+      return @ui Text(desc) { style: toastDescriptionStyle };
+    }
+    return null;
+  }
+
+  #renderAction(): TemplateInstance | null {
+    let it = this.item;
+    let label = it.actionLabel;
+    if (label != null && !label.isEmpty) {
+      return @ui Box {
+        style: toastActionsRowStyle,
+
+        Box {
+          style: toastActionButtonStyle,
+          focusable: true,
+          role: Role.Button,
+          ariaLabel: label,
+          onDown: () => {
+            let act = it.onAction;
+            if (act != null) {
+              act();
+            }
+            if (it.dismissOnAction) {
+              let req = this.#onRequestDismiss;
+              if (req != null) {
+                req();
+              }
+            }
+          },
+
+          Text(label) { style: toastActionLabelStyle }
+        }
+      };
+    }
+    return null;
+  }
+
+  #renderClose(): TemplateInstance | null {
+    if (!this.item.dismissible) {
+      return null;
+    }
+    return @ui Box {
+      style: toastCloseButtonStyle,
+      focusable: true,
+      role: Role.Button,
+      ariaLabel: 'Dismiss notification',
+      onDown: () => {
+        let req = this.#onRequestDismiss;
+        if (req != null) {
+          req();
+        }
+      },
+
+      Icon(iconClose, IconSize.Xs) {}
+    };
+  }
+
+  build(): TemplateInstance {
+    let it = this.item;
+    return @ui Box {
+      style: $(cardStyleForTone(it.tone)),
+      role: $(this.#role()),
+      ariaLive: $(it.live),
+      ariaLabel: $(this.#ariaLabel()),
+
+      Box {
+        style: $(badgeStyleForTone(it.tone)),
+
+        Icon(iconForTone(it.tone), IconSize.Sm) {}
+      }
+      Box {
+        style: toastBodyStyle,
+
+        Text($(it.title)) { style: toastTitleStyle }
+        $(this.#renderDescription())
+        $(this.#renderAction())
+      }
+      $(this.#renderClose())
+    };
+  }
+}
+
+final class ToastStackOverlay extends View {
+  @signal var items: Array<ToastItem>;
+  @signal var placement: ToastPlacement;
+  @signal var margin: f32;
+  @signal var theme: Style;
+  @signal var density: Option<Density>;
+  #onDismissId: (id: String) => void;
+
+  new(items: Array<ToastItem>, placement: ToastPlacement, margin: f32, theme: Style, density: Option<Density>, onDismissId: (id: String) => void) : items = items, placement = placement, margin = margin, theme = theme, density = density, #onDismissId = onDismissId, super() {}
+
+  #containerStyle(): Style {
+    var composed = this.theme;
+    if (let Some {value} = this.density) {
+      let dens = densityStyle(value);
+      composed = Style { ...composed, ...dens };
+    }
+    let m = px(this.margin);
+    let posStyle = match (this.placement) {
+      case ToastPlacement.TopRight: Style {
+        position: Position.Absolute,
+        top: m,
+        right: m,
+        axis: Axis.Column,
+        align: Align.End,
+        gap: 8.0,
+        shrink: 0.0
+      }
+      case ToastPlacement.TopLeft: Style {
+        position: Position.Absolute,
+        top: m,
+        left: m,
+        axis: Axis.Column,
+        align: Align.Start,
+        gap: 8.0,
+        shrink: 0.0
+      }
+      case ToastPlacement.BottomRight: Style {
+        position: Position.Absolute,
+        bottom: m,
+        right: m,
+        axis: Axis.Column,
+        align: Align.End,
+        gap: 8.0,
+        shrink: 0.0
+      }
+      case ToastPlacement.BottomLeft: Style {
+        position: Position.Absolute,
+        bottom: m,
+        left: m,
+        axis: Axis.Column,
+        align: Align.Start,
+        gap: 8.0,
+        shrink: 0.0
+      }
+      case ToastPlacement.TopCenter: Style {
+        position: Position.Absolute,
+        top: m,
+        left: px(0.0),
+        right: px(0.0),
+        axis: Axis.Column,
+        align: Align.Center,
+        gap: 8.0,
+        shrink: 0.0
+      }
+      case ToastPlacement.BottomCenter: Style {
+        position: Position.Absolute,
+        bottom: m,
+        left: px(0.0),
+        right: px(0.0),
+        axis: Axis.Column,
+        align: Align.Center,
+        gap: 8.0,
+        shrink: 0.0
+      }
+    };
+    return Style { ...composed, ...posStyle };
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#containerStyle()),
+      role: Role.Region,
+      ariaLabel: 'Notifications',
+
+      $(repeat(
+        this.items,
+        (it) => it.id,
+        (it) => {
+          let toastId = it.id;
+          return @ui Toast {
+            item: it,
+            onRequestDismiss: () => {
+              this.#onDismissId(toastId);
+            }
+          };
+        }
+      ))
+    };
+  }
+}
+
+/**
+ * Top-layer (`OverlayTier.Toast`) notification queue host managing toast
+ * ordering, corner placement, manual dismissal, and auto-dismiss timers.
+ */
+export class ToastHost extends View {
+  @signal var #placement: ToastPlacement;
+  @signal var #margin: f32;
+  @signal var #maxVisible: i32;
+  @signal var #theme: Style | null;
+  @signal var #density: Option<Density>;
+  @signal var #queue: Array<ToastItem> = [];
+
+  var #items = new GrowableArray<ToastItem>();
+  var #timers = new HashMap<String, TaskGroup>();
+  var #nextId: i32 = 0;
+  var #disposed: boolean = false;
+  var #syncEffect: Effect | null = null;
+  var #handle: OverlayHandle | null = null;
+  var #overlayView: ToastStackOverlay | null = null;
+
+  new(placement: ToastPlacement = ToastPlacement.BottomRight, maxVisible: i32 = 5, margin: f32 = 16.0, theme: Style | null = systemTheme, density: Option<Density> = none) : #placement = placement, #maxVisible = if (maxVisible
+    > 0) maxVisible else 1, #margin = margin, #theme = theme, #density = density, super() {}
+
+  placement: ToastPlacement {
+    get {
+      return this.#placement;
+    }
+    set(v) {
+      this.#placement = v;
+    }
+  }
+
+  margin: f32 {
+    get {
+      return this.#margin;
+    }
+    set(v) {
+      this.#margin = v;
+    }
+  }
+
+  theme: Style | null {
+    get {
+      return this.#theme;
+    }
+    set(v) {
+      this.#theme = v;
+    }
+  }
+
+  density: Option<Density> {
+    get {
+      return this.#density;
+    }
+    set(v) {
+      this.#density = v;
+    }
+  }
+
+  count: i32 {
+    get {
+      return this.#items.length;
+    }
+  }
+
+  isShowing: boolean {
+    get {
+      return this.#handle != null;
+    }
+  }
+
+  /**
+   * Enqueue a notification toast and return its assigned id.
+   *
+   * When `durationMs > 0`, schedules an auto-dismiss timer cancelled
+   * automatically if the toast is manually dismissed or `ToastHost` disposes.
+   */
+  show(title: String, description: String | null = null, tone: ToastTone = ToastTone.Neutral, durationMs: i64 = 5000, dismissible: boolean = true, actionLabel: String | null = null, onAction: (() => void) | null = null, onDismiss: (() => void) | null = null, dismissOnAction: boolean = false, live: Option<LiveRegion> = none, id: String | null = null): String {
+    let assignedId = id ?? this.#allocateId();
+    return this.push(
+      new ToastItem(
+        assignedId,
+        title,
+        description,
+        tone,
+        durationMs,
+        dismissible,
+        actionLabel,
+        dismissOnAction,
+        onAction,
+        onDismiss,
+        live
+      )
+    );
+  }
+
+  /** Enqueue a pre-built `ToastItem` (replacing any existing toast with the same `id`). */
+  push(item: ToastItem): String {
+    if (this.#disposed) {
+      return item.id;
+    }
+    this.#cancelTimer(item.id);
+    var next = new GrowableArray<ToastItem>();
+    for (let existing in this.#items) {
+      if (existing.id != item.id) {
+        next.push(existing);
+      }
+    }
+    next.push(item);
+    while (next.length > this.#maxVisible) {
+      let dropped = next[0];
+      next = next.slice(1, next.length);
+      this.#cancelTimer(dropped.id);
+      let cb = dropped.onDismiss;
+      if (cb != null) {
+        cb();
+      }
+    }
+    this.#items = next;
+    this.#publishQueue();
+
+    if (item.durationMs > 0 as i64) {
+      this.#startTimer(item.id, item.durationMs);
+    }
+    return item.id;
+  }
+
+  /** Dismiss the toast matching `id`, cancelling any pending auto-dismiss timer. */
+  dismiss(id: String): boolean {
+    this.#cancelTimer(id);
+    var removed: ToastItem | null = null;
+    let kept = new GrowableArray<ToastItem>(this.#items.length);
+    for (let it in this.#items) {
+      if (it.id == id && removed == null) {
+        removed = it;
+      } else {
+        kept.push(it);
+      }
+    }
+    if (removed == null) {
+      return false;
+    }
+    this.#items = kept;
+    this.#publishQueue();
+    let cb = removed.onDismiss;
+    if (cb != null) {
+      cb();
+    }
+    return true;
+  }
+
+  /** Dismiss all active toasts and cancel every pending timer. */
+  clear(): void {
+    for (let {value} in this.#timers) {
+      value.cancel();
+    }
+    this.#timers.clear();
+    let prev = this.#items;
+    this.#items = new GrowableArray<ToastItem>();
+    this.#publishQueue();
+    for (let it in prev) {
+      let cb = it.onDismiss;
+      if (cb != null) {
+        cb();
+      }
+    }
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.#disposed = false;
+    if (this.#syncEffect == null) {
+      this.#syncEffect = new Effect(
+        () => {
+          this.#syncOverlay();
+        }
+      );
+    }
+  }
+
+  dispose(): void {
+    this.#disposed = true;
+    for (let {value} in this.#timers) {
+      value.cancel();
+    }
+    this.#timers.clear();
+    let eff = this.#syncEffect;
+    if (eff != null) {
+      this.#syncEffect = null;
+      eff.dispose();
+    }
+    this.#closeOverlay();
+    super.dispose();
+  }
+
+  #allocateId(): String {
+    this.#nextId += 1;
+    return `toast-${this.#nextId}`;
+  }
+
+  #cancelTimer(id: String): void {
+    if (let (true, group) = this.#timers.get(id)) {
+      this.#timers.delete(id);
+      group.cancel();
+    }
+  }
+
+  #startTimer(id: String, durationMs: i64): void {
+    let group = TaskGroup.detached();
+    this.#timers[id] = group;
+    group.spawn(
+      async () => {
+        await sleep(milliseconds(durationMs));
+        if (!this.#disposed) {
+          this.dismiss(id);
+        }
+      }
+    );
+  }
+
+  #publishQueue(): void {
+    let snapshot = new GrowableArray<ToastItem>(this.#items.length);
+    for (let it in this.#items) {
+      snapshot.push(it);
+    }
+    this.#queue = snapshot;
+  }
+
+  #closeOverlay(): void {
+    let h = this.#handle;
+    if (h != null) {
+      this.#handle = null;
+      this.#overlayView = null;
+      h.close();
+    }
+  }
+
+  #syncOverlay(): void {
+    let items = this.#queue;
+    let place = this.#placement;
+    let marginVal = this.#margin;
+    let themeVal = this.#theme ?? systemTheme;
+    let densityVal = this.#density;
+
+    unowned(
+      () => {
+        if (items.length == 0 || this.#disposed) {
+          this.#closeOverlay();
+          return;
+        }
+
+        let existing = this.#overlayView;
+        if (existing != null && this.#handle != null) {
+          existing.items = items;
+          existing.placement = place;
+          existing.margin = marginVal;
+          existing.theme = themeVal;
+          existing.density = densityVal;
+          return;
+        }
+
+        let stack = new ToastStackOverlay(
+          items,
+          place,
+          marginVal,
+          themeVal,
+          densityVal,
+          (id) => {
+            this.dismiss(id);
+          }
+        );
+        this.#overlayView = stack;
+        let spec = new OverlaySpec(
+          OverlayTier.Toast,
+          none,
+          false,
+          none,
+          false,
+          false
+        );
+        this.#handle = openOverlay(stack, spec, null, null);
+      }
+    );
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style { width: px(0.0), height: px(0.0), shrink: 0.0 }
+    };
+  }
+}

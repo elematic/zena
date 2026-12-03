@@ -1,0 +1,252 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {abs} from 'zena:math';
+import {
+  ColorStop,
+  accentScales,
+  allScales,
+  amber,
+  black,
+  blendOver,
+  blue,
+  fromHex,
+  fromRgb8,
+  green,
+  indigo,
+  mix,
+  neutral,
+  neutralScales,
+  purple,
+  red,
+  relativeLuminance,
+  slate,
+  teal,
+  transparent,
+  white,
+  withAlpha,
+  zinc,
+} from '../src/tokens/palette.zena';
+import {
+  ContrastLevel,
+  ThemeMode,
+  WCAG_AA_LARGE,
+  WCAG_AA_NORMAL,
+  WCAG_AAA_NORMAL,
+  buildSemanticPalette,
+  contrastRatio,
+  darkPalette,
+  highContrastDarkPalette,
+  highContrastLightPalette,
+  lightPalette,
+  meetsAA,
+  meetsAAALarge,
+  meetsAAA,
+  meetsAALarge,
+  meetsLevel,
+  semanticColorPairs,
+  verifyContrastPairs,
+} from '../src/tokens/contrast.zena';
+
+function assertNear(actual: f64, expected: f64, tolerance: f64) {
+  let diff = abs(actual - expected);
+  isTrue(
+    diff <= tolerance,
+    `expected ${actual} to be within ${tolerance} of ${expected}`
+  );
+}
+
+function assertNearF32(actual: f32, expected: f64, tolerance: f64) {
+  assertNear(actual as f64, expected, tolerance);
+}
+
+export let tests = suite(
+  'design tokens palette and WCAG contrast',
+  () => {
+    test(
+      'color constructors and channel helpers preserve bounds',
+      () => {
+        let c = fromHex(0x2563EB);
+        assertNearF32(c.r, 37.0 / 255.0, 0.0001);
+        assertNearF32(c.g, 99.0 / 255.0, 0.0001);
+        assertNearF32(c.b, 235.0 / 255.0, 0.0001);
+        assertNearF32(c.a, 1.0, 0.0001);
+
+        let clamped = fromRgb8(-10, 300, 128, 2.0);
+        assertNearF32(clamped.r, 0.0, 0.0001);
+        assertNearF32(clamped.g, 1.0, 0.0001);
+        assertNearF32(clamped.b, 128.0 / 255.0, 0.0001);
+        assertNearF32(clamped.a, 1.0, 0.0001);
+
+        let half = withAlpha(blue.s600, 0.5);
+        assertNearF32(half.r, blue.s600.r as f64, 0.0001);
+        assertNearF32(half.a, 0.5, 0.0001);
+
+        let mid = mix(black, white, 0.5);
+        assertNearF32(mid.r, 0.5, 0.0001);
+        assertNearF32(mid.g, 0.5, 0.0001);
+        assertNearF32(mid.b, 0.5, 0.0001);
+        assertNearF32(mid.a, 1.0, 0.0001);
+
+        let overWhite = blendOver(withAlpha(black, 0.5), white);
+        assertNearF32(overWhite.r, 0.5, 0.0001);
+        assertNearF32(overWhite.g, 0.5, 0.0001);
+        assertNearF32(overWhite.b, 0.5, 0.0001);
+        assertNearF32(overWhite.a, 1.0, 0.0001);
+
+        let clear = blendOver(transparent, transparent);
+        assertNearF32(clear.a, 0.0, 0.0001);
+      }
+    );
+
+    test(
+      'every palette scale has 13 opaque stops with strictly decreasing luminance',
+      () => {
+        let scales = allScales();
+        equal(scales.length, 11);
+
+        let allStops: ImmutableArray<ColorStop> = [
+          ColorStop.S0,
+          ColorStop.S50,
+          ColorStop.S100,
+          ColorStop.S200,
+          ColorStop.S300,
+          ColorStop.S400,
+          ColorStop.S500,
+          ColorStop.S600,
+          ColorStop.S700,
+          ColorStop.S800,
+          ColorStop.S900,
+          ColorStop.S950,
+          ColorStop.S1000
+        ];
+
+        for (let named in scales) {
+          let stops = named.scale.stops();
+          equal(stops.length, 13);
+          assertNear(relativeLuminance(named.scale.s0), 1.0, 0.0001);
+          assertNear(relativeLuminance(named.scale.s1000), 0.0, 0.0001);
+
+          var prevLum = 2.0;
+          for (let i in 0..stops.length) {
+            let color = stops[i];
+            let byEnum = named.scale.at(allStops[i]);
+            assertNearF32(color.r, byEnum.r as f64, 0.00001);
+            assertNearF32(color.g, byEnum.g as f64, 0.00001);
+            assertNearF32(color.b, byEnum.b as f64, 0.00001);
+            assertNearF32(color.a, 1.0, 0.00001);
+            isTrue(color.r >= 0.0 && color.r <= 1.0);
+            isTrue(color.g >= 0.0 && color.g <= 1.0);
+            isTrue(color.b >= 0.0 && color.b <= 1.0);
+
+            let lum = relativeLuminance(color);
+            isTrue(
+              lum < prevLum,
+              `scale ${named.name} stop index ${i} luminance ${lum} must be < previous ${prevLum}`
+            );
+            prevLum = lum;
+          }
+        }
+      }
+    );
+
+    test(
+      'WCAG 2.1 luminance and contrast ratio match reference bounds',
+      () => {
+        assertNear(relativeLuminance(black), 0.0, 0.00001);
+        assertNear(relativeLuminance(white), 1.0, 0.00001);
+        assertNear(contrastRatio(black, white), 21.0, 0.001);
+        assertNear(contrastRatio(white, black), 21.0, 0.001);
+        assertNear(contrastRatio(blue.s600, blue.s600), 1.0, 0.0001);
+
+        // Symmetry for opaque pairs
+        let ab = contrastRatio(indigo.s700, slate.s100);
+        let ba = contrastRatio(slate.s100, indigo.s700);
+        assertNear(ab, ba, 0.0001);
+
+        // Blue-600 on white is ~5.17:1 (passes AA, fails AAA)
+        let blueOnWhite = contrastRatio(blue.s600, white);
+        isTrue(blueOnWhite >= WCAG_AA_NORMAL && blueOnWhite < WCAG_AAA_NORMAL);
+        isTrue(meetsAA(blue.s600, white));
+        isTrue(meetsAALarge(blue.s600, white));
+        isTrue(meetsAAALarge(blue.s600, white));
+        isFalse(meetsAAA(blue.s600, white));
+
+        // Translucent foreground composites over background before contrast check
+        let faintBlackOnWhite = withAlpha(black, 0.15);
+        isFalse(meetsAALarge(faintBlackOnWhite, white));
+        isTrue(contrastRatio(faintBlackOnWhite, white) < WCAG_AA_LARGE);
+
+        // Level helper agrees with predicate helpers
+        isTrue(meetsLevel(black, white, ContrastLevel.AAA));
+        isTrue(meetsLevel(neutral.s600, white, ContrastLevel.AA));
+        isFalse(meetsLevel(zinc.s300, white, ContrastLevel.AALarge));
+      }
+    );
+
+    test(
+      'default light, dark, and high-contrast presets pass all WCAG pairs',
+      () => {
+        let presets = [
+          lightPalette,
+          darkPalette,
+          highContrastLightPalette,
+          highContrastDarkPalette
+        ];
+        for (let preset in presets) {
+          let pairs = semanticColorPairs(preset);
+          isTrue(pairs.length >= 80);
+          let failures = verifyContrastPairs(pairs);
+          if (failures.length > 0) {
+            let f = failures[0];
+            isTrue(
+              false,
+              `contrast failure in preset: ${f.name} got ${f.ratio}, need ${f.required}`
+            );
+          }
+          equal(failures.length, 0);
+        }
+      }
+    );
+
+    test(
+      'every accent and neutral scale combination meets AA (and AAA in high contrast)',
+      () => {
+        let modes: ImmutableArray<ThemeMode> = [
+          ThemeMode.Light,
+          ThemeMode.Dark,
+          ThemeMode.HighContrastLight,
+          ThemeMode.HighContrastDark
+        ];
+        let accents = accentScales();
+        let neutrals = neutralScales();
+
+        // Confirm all expected semantic scales are registered
+        equal(accents.length, 7);
+        equal(neutrals.length, 4);
+        isTrue(
+          relativeLuminance(teal.s600) > relativeLuminance(purple.s700)
+            && relativeLuminance(amber.s500) > relativeLuminance(red.s600)
+            && relativeLuminance(green.s500) > relativeLuminance(green.s700)
+        );
+
+        for (let mode in modes) {
+          for (let acc in accents) {
+            for (let neu in neutrals) {
+              let palette = buildSemanticPalette(mode, acc.scale, neu.scale);
+              let pairs = semanticColorPairs(palette);
+              let failures = verifyContrastPairs(pairs);
+              if (failures.length > 0) {
+                let f = failures[0];
+                isTrue(
+                  false,
+                  `contrast failure (${acc.name}/${neu.name}): ${f.name} got ${f.ratio}, need ${f.required}`
+                );
+              }
+              equal(failures.length, 0);
+            }
+          }
+        }
+      }
+    );
+  }
+);

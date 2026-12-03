@@ -1,0 +1,116 @@
+import {growable} from 'zena:core';
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isNull, isTrue} from 'zena:assert';
+import {
+  FormModel,
+  composeValidators,
+  maxLength,
+  minLength,
+  numberRange,
+  predicate,
+  required,
+} from '../src/form_model.zena';
+
+export let tests = suite(
+  'form state and validation model',
+  () => {
+    test(
+      'tracks dirty/touched state, runs composable validators, and resets cleanly',
+      () => {
+        let form = new FormModel();
+        form.registerField(
+          'username',
+          '',
+          growable(
+            [
+              required('Username required'),
+              minLength(3, 'Too short'),
+              maxLength(8, 'Too long')
+            ]
+          )
+        );
+        form.registerField(
+          'port',
+          '8080',
+          growable([numberRange(1.0, 65535.0, 'Invalid port')])
+        );
+        form.registerField(
+          'email',
+          '',
+          growable(
+            [predicate((v) => v.isEmpty || v.contains('@'), 'Must contain @')]
+          )
+        );
+
+        equal(form.fieldCount, 3);
+        isFalse(form.dirty);
+        isFalse(form.touched);
+        isTrue(form.isValid);
+
+        // Editing before touch marks dirty without eagerly showing error
+        isTrue(form.setValue('username', 'ab'));
+        isTrue(form.dirty);
+        isTrue(form.isDirty('username'));
+        isFalse(form.isTouched('username'));
+        isNull(form.error('username'));
+
+        // Touching validates immediately
+        isTrue(form.setTouched('username'));
+        equal(form.error('username'), 'Too short');
+        isFalse(form.isValid);
+
+        // Updating a touched field re-validates live
+        isTrue(form.setValue('username', 'alice'));
+        isNull(form.error('username'));
+        isTrue(form.isValid);
+
+        // Grapheme-aware maxLength: 8 accented letters pass, 9 fail
+        isTrue(form.setValue('username', 'éééééééé'));
+        isNull(form.error('username'));
+        isTrue(form.setValue('username', 'ééééééééé'));
+        equal(form.error('username'), 'Too long');
+
+        // numberRange rejects trailing junk and out-of-range numbers
+        isTrue(form.setValue('port', '80abc'));
+        equal(form.validateField('port'), 'Invalid port');
+        isTrue(form.setValue('port', '70000'));
+        equal(form.validateField('port'), 'Invalid port');
+        isTrue(form.setValue('port', '443'));
+        isNull(form.validateField('port'));
+
+        // validateAll marks all fields touched and reports aggregate validity
+        isTrue(form.setValue('email', 'not-an-email'));
+        isFalse(form.validateAll());
+        isTrue(form.isTouched('email'));
+        equal(form.error('email'), 'Must contain @');
+
+        isTrue(form.setValue('username', 'alice'));
+        isTrue(form.setValue('email', 'alice@example.com'));
+        isTrue(form.validateAll());
+        isTrue(form.isValid);
+
+        // Manual error and reset
+        isTrue(form.setError('username', 'Already taken'));
+        isFalse(form.isValid);
+        form.reset();
+        equal(form.value('username'), '');
+        equal(form.value('port'), '8080');
+        isFalse(form.dirty);
+        isFalse(form.touched);
+        isTrue(form.isValid);
+      }
+    );
+
+    test(
+      'composeValidators stops at first failure and returns null when all pass',
+      () => {
+        let v = composeValidators(
+          growable([required('empty'), minLength(4, 'short')])
+        );
+        equal(v('   '), 'empty');
+        equal(v('abc'), 'short');
+        isNull(v('abcd'));
+      }
+    );
+  }
+);

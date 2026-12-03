@@ -1,0 +1,384 @@
+/**
+ * Checkbox control (`Checkbox`) supporting checked, unchecked, and
+ * indeterminate (`mixed`) states, Tier 2 tokens, density-aware hit targets,
+ * and WAI-ARIA `Role.Checkbox` (`checked`, `mixed`, `disabled`, `invalid`).
+ */
+
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  Cursor,
+  Justify,
+  KeyAnswer,
+  KeyEvent,
+  FlagAttribute,
+  Role,
+  SemanticsProps,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  all,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  checked as checkedAttr,
+  cornerRadiusProp,
+  disabled as disabledAttr,
+  focused,
+  hovered,
+  invalid as invalidAttr,
+  mixed as mixedAttr,
+  outlineColorProp,
+  outlineOffsetProp,
+  outlineWidthProp,
+  prefersHighContrast,
+  px,
+  textColorProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {iconCheck, iconMinus} from '../../icons/paths.zena';
+import {
+  accentFillSolid,
+  accentFillSolidHover,
+  accentTextOnSolid,
+  borderDefault,
+  borderFocus,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  dangerStrokeStrong,
+  focusRingOffset,
+  focusRingWidth,
+  neutralFillSoft,
+  neutralFillSubtle,
+  radiusSm,
+  surfaceCanvas,
+  textDisabled,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {Icon, IconSize} from '../media/icon.zena';
+import {
+  ControlSize,
+  ancestorDisabledCond,
+  buildStateTags,
+  controlTextSizeStyle,
+  maybeChild,
+} from './common.zena';
+
+function boxDimPx(size: ControlSize) {
+  return match (size) {
+    case ControlSize.Sm: 15.0 as f32
+    case ControlSize.Md: 18.0 as f32
+    case ControlSize.Lg: 21.0 as f32
+  };
+}
+
+let checkboxRowStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 8.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  shrink: 0.0,
+
+  When(disabledAttr) { cursor: Cursor.Default }
+};
+
+let checkboxBoxBaseStyle = Style {
+  justify: Justify.Center,
+  align: Align.Center,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceCanvas)
+  useProp(borderColorProp, borderDefault)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusSm)
+  useProp(textColorProp, accentTextOnSolid)
+  When(hovered) {
+    useProp(borderColorProp, borderStrong)
+  }
+  When(invalidAttr) {
+    useProp(borderColorProp, dangerStrokeStrong)
+  }
+  When(checkedAttr) {
+    useProp(backgroundProp, accentFillSolid)
+    useProp(borderColorProp, accentFillSolid)
+  }
+  When(all([checkedAttr, hovered])) {
+    useProp(backgroundProp, accentFillSolidHover)
+    useProp(borderColorProp, accentFillSolidHover)
+  }
+  When(mixedAttr) {
+    useProp(backgroundProp, accentFillSolid)
+    useProp(borderColorProp, accentFillSolid)
+  }
+  When(all([mixedAttr, hovered])) {
+    useProp(backgroundProp, accentFillSolidHover)
+    useProp(borderColorProp, accentFillSolidHover)
+  }
+  When(focused) {
+    useProp(outlineWidthProp, focusRingWidth)
+    useProp(outlineColorProp, borderFocus)
+    useProp(outlineOffsetProp, focusRingOffset)
+  }
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+  When(disabledAttr) {
+    useProp(backgroundProp, neutralFillSubtle)
+    useProp(borderColorProp, borderSubtle)
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let checkboxLabelBaseStyle = Style {
+  fontWeight: 400,
+  unselectable: true,
+
+  useProp(textColorProp, textPrimary)
+  When(disabledAttr) {
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+/**
+ * Accessible checkbox control (`Role.Checkbox`) with checked, unchecked, and
+ * indeterminate (`mixed`) states.
+ */
+export class Checkbox extends View {
+  @signal var #checked: boolean;
+  @signal var #indeterminate: boolean;
+  @signal var #label: String;
+  @signal var #size: ControlSize;
+  @signal var #disabled: boolean;
+  @signal var #invalid: boolean;
+  @signal var #ariaLabel: String | null;
+  @signal var #ariaDescription: String | null;
+  @signal var #style: Style | null;
+  @signal var #ancestorDisabled: boolean = false;
+  var #onChange: ((checked: boolean) => void) | null;
+
+  new(checked: boolean = false, indeterminate: boolean = false, label: String = '', onChange: ((checked: boolean) => void) | null = null, size: ControlSize = ControlSize.Md, disabled: boolean = false, invalid: boolean = false, ariaLabel: String | null = null, ariaDescription: String | null = null, style: Style | null = null) : #checked = checked, #indeterminate = indeterminate, #label = label, #onChange = onChange, #size = size, #disabled = disabled, #invalid = invalid, #ariaLabel = ariaLabel, #ariaDescription = ariaDescription, #style = style, super() {}
+
+  checked: boolean {
+    get {
+      return this.#checked;
+    }
+    set(v) {
+      this.#checked = v;
+    }
+  }
+
+  indeterminate: boolean {
+    get {
+      return this.#indeterminate;
+    }
+    set(v) {
+      this.#indeterminate = v;
+    }
+  }
+
+  label: String {
+    get {
+      return this.#label;
+    }
+    set(v) {
+      this.#label = v;
+    }
+  }
+
+  size: ControlSize {
+    get {
+      return this.#size;
+    }
+    set(v) {
+      this.#size = v;
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+    }
+  }
+
+  invalid: boolean {
+    get {
+      return this.#invalid;
+    }
+    set(v) {
+      this.#invalid = v;
+    }
+  }
+
+  ariaLabel: String | null {
+    get {
+      return this.#ariaLabel;
+    }
+    set(v) {
+      this.#ariaLabel = v;
+    }
+  }
+
+  ariaDescription: String | null {
+    get {
+      return this.#ariaDescription;
+    }
+    set(v) {
+      this.#ariaDescription = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  onChange: ((checked: boolean) => void) | null {
+    get {
+      return this.#onChange;
+    }
+    set(v) {
+      this.#onChange = v;
+    }
+  }
+
+  focus(): boolean {
+    return this.focusAt(0 as u32);
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchCondition(
+      0 as u32,
+      ancestorDisabledCond,
+      (holds) => {
+        this.#ancestorDisabled = holds;
+      }
+    );
+  }
+
+  #effectiveDisabled(): boolean {
+    return this.#disabled || this.#ancestorDisabled;
+  }
+
+  /** Toggle checked state (indeterminate transitions to checked = true). */
+  toggle(): void {
+    if (this.#effectiveDisabled()) {
+      return;
+    }
+    let next = if (this.#indeterminate) true else !this.#checked;
+    this.#indeterminate = false;
+    this.#checked = next;
+    let cb = this.#onChange;
+    if (cb != null) {
+      cb(next);
+    }
+  }
+
+  /** Programmatically focus this checkbox. */
+  focus(): boolean {
+    if (this.#effectiveDisabled()) {
+      return false;
+    }
+    return this.focusAt(0 as u32);
+  }
+
+  #rowStyle(): Style {
+    let extra = this.#style;
+    if (extra != null) {
+      return Style { ...checkboxRowStyle, ...extra };
+    }
+    return checkboxRowStyle;
+  }
+
+  #indicatorStyle(): Style {
+    let dim = boxDimPx(this.#size);
+    return Style { ...checkboxBoxBaseStyle, width: px(dim), height: px(dim) };
+  }
+
+  #semantics(): SemanticsProps {
+    let lbl = this.#ariaLabel ?? this.#label;
+    let desc = this.#ariaDescription;
+    if (desc != null && !desc.isEmpty) {
+      return { role: Role.Checkbox, name: lbl, description: desc };
+    }
+    return { role: Role.Checkbox, name: lbl };
+  }
+
+  #tags(): Array<FlagAttribute> {
+    return buildStateTags(
+      this.#effectiveDisabled(),
+      this.#invalid,
+      false,
+      this.#checked && !this.#indeterminate,
+      this.#indeterminate
+    );
+  }
+
+  #renderGlyph(): Icon | null {
+    if (this.#indeterminate) {
+      return new Icon(iconMinus, IconSize.Xs);
+    }
+    if (this.#checked) {
+      return new Icon(iconCheck, IconSize.Xs);
+    }
+    return null;
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#rowStyle()),
+      focusable: true,
+      semantics: $(this.#semantics()),
+      tags: $(this.#tags()),
+      onPointerDown: (e) => {
+        if (e.button == 0 as u8 && !this.#effectiveDisabled()) {
+          this.focusAt(0 as u32);
+          this.toggle();
+          return Answer.StopPropagation;
+        }
+        return Answer.Pass;
+      },
+      onKey: (e) => {
+        if (!this.#effectiveDisabled() && e.down && e.key == ' ') {
+          this.toggle();
+          return KeyAnswer.Used;
+        }
+        return KeyAnswer.Pass;
+      },
+
+      Box {
+        style: $(this.#indicatorStyle()),
+        tags: $(this.#tags()),
+
+        $(this.#renderGlyph())
+      }
+      $(maybeChild(
+        !this.#label.isEmpty,
+        () => @ui Text(
+          $(this.#label)
+        ) {
+          style: $(Style {
+            ...checkboxLabelBaseStyle,
+            ...controlTextSizeStyle(this.#size)
+          }),
+          tags: $(buildStateTags(this.#effectiveDisabled()))
+        }
+      ))
+    };
+  }
+}

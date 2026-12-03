@@ -1,0 +1,1083 @@
+/**
+ * Virtualized, sortable, column-resizable `DataTable<T>` view built on
+ * `TableModel<T>`, `SelectionModel<String>`, `VirtualRange`, and Tier 2
+ * theme and density tokens.
+ *
+ * Renders a sticky header row above a windowed scroll viewport (`O(viewport)`
+ * row nodes for 10,000+ rows) with single / `Shift+click` / `Cmd+click`
+ * multi-row selection, drag-capture column resizing with `Cancel` handling,
+ * keyboard navigation (`ArrowUp`/`ArrowDown`/`Home`/`End`/`PageUp`/`PageDown`),
+ * density-aware row height, and `Role.Table` / `Role.Row` / `Role.Cell` /
+ * `Role.ColumnHeader` accessibility semantics.
+ */
+
+import {StyleKeyHost, HostAttribute} from 'zenafx:host/style';
+import {KeyEvent, PointerEvent} from 'zenafx:host/events';
+import {HashMap} from 'zena:collections';
+import {floor} from 'zena:math';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  Cursor,
+  Justify,
+  KeyAnswer,
+  Overflow,
+  Role,
+  Style,
+  TemplateInstance,
+  Text,
+  TextAlign,
+  TextOverflow,
+  View,
+  When,
+  WhiteSpace,
+  all,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  flagAttribute,
+  focused,
+  full,
+  gte,
+  hovered,
+  lte,
+  prefersHighContrast,
+  pressed,
+  px,
+  repeat,
+  selected,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+  within,
+} from '../../ui.zena';
+import {Mountable} from '../../framework.zena';
+import {
+  SelectionMode,
+  SelectionModel,
+  SortDirection,
+  SortSpec,
+  TableColumn,
+  TableModel,
+  VirtualRange,
+  computeVirtualRange,
+} from '../../data_model.zena';
+import {itemHeight, controlHeightMd} from '../../tokens/density.zena';
+import {
+  accentStrokeStrong,
+  borderDefault,
+  borderFocus,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  fontSizeSm,
+  fontSizeXs,
+  focusRingStyle,
+  itemBgHover,
+  itemBgSelected,
+  itemBgSelectedUnfocused,
+  itemTextSelected,
+  radiusMd,
+  surfaceCanvas,
+  surfaceChrome,
+  surfaceRaised,
+  textMuted,
+  textPrimary,
+  textSecondary,
+} from '../../tokens/theme.zena';
+import {
+  iconArrowUpDown,
+  iconSortAsc,
+  iconSortDesc,
+} from '../../icons/paths.zena';
+import {Icon, IconSize} from '../media/icon.zena';
+
+/** Horizontal alignment for table column headers and cells. */
+export enum ColumnAlign {
+  Start,
+  Center,
+  End
+}
+
+/** Column definition for `DataTable<T>`. */
+export final class DataColumn<T> {
+  id: String;
+  header: String;
+  width: f64;
+  minWidth: f64;
+  maxWidth: f64;
+  flex: f64;
+  align: ColumnAlign;
+  sortable: boolean;
+  resizable: boolean;
+  cellText: (row: T) => String;
+  cellView: ((row: T, rowIndex: i32) => Mountable) | null;
+  compare: ((a: T, b: T) => i32) | null;
+
+  new(this.id, this.header, this.cellText, width: f64 = 140.0, minWidth: f64 = 60.0, maxWidth: f64 = 1000.0, flex: f64 = 0.0, this.align = ColumnAlign.Start, this.sortable = true, this.resizable = true, this.cellView = null, this.compare = null) : width = if (width
+    > 0.0) width else 140.0, minWidth = if (minWidth
+    > 0.0) minWidth else 40.0, maxWidth = if (maxWidth
+    > minWidth) maxWidth else if (minWidth
+    > 0.0) minWidth else 40.0, flex = if (flex > 0.0) flex else 0.0 {}
+}
+
+let activeRowAttr = flagAttribute('zenafx-table-active-row');
+
+let tableOuterStyle = Style {
+  width: full,
+  minWidth: px(0.0),
+  height: full,
+  minHeight: px(0.0),
+  grow: 1.0,
+  shrink: 1.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  overflowX: Overflow.Scroll,
+  overflowY: Overflow.Hidden,
+  ...focusRingStyle,
+
+  useProp(backgroundProp, surfaceCanvas)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let headerRowStyle = Style {
+  axis: Axis.Row,
+  align: Align.Stretch,
+  shrink: 0.0,
+  minWidth: full,
+
+  useProp(backgroundProp, surfaceChrome)
+};
+
+let headerHairlineStyle = Style {
+  width: full,
+  height: px(1.0),
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+let bodyScrollStyle = Style {
+  width: full,
+  height: px(0.0),
+  minHeight: px(0.0),
+  grow: 1.0,
+  shrink: 1.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  overflowY: Overflow.Scroll,
+  overflowX: Overflow.Hidden
+};
+
+let rowBaseStyle = Style {
+  axis: Axis.Row,
+  align: Align.Stretch,
+  shrink: 0.0,
+  minWidth: full,
+  borderWidths: { bottom: 1.0 },
+  cursor: Cursor.Pointer,
+  unselectable: true,
+
+  useProp(backgroundProp, surfaceCanvas)
+  useProp(borderColorProp, borderSubtle)
+  useProp(textColorProp, textPrimary)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+  }
+  When(selected) {
+    useProp(backgroundProp, itemBgSelectedUnfocused)
+  }
+  When(all([selected, within(focused)])) {
+    useProp(backgroundProp, itemBgSelected)
+    useProp(textColorProp, itemTextSelected)
+  }
+  When(all([activeRowAttr, within(focused)])) {
+    useProp(borderColorProp, borderFocus)
+  }
+};
+
+let headerTitleStyle = Style {
+  fontWeight: 600,
+  whiteSpace: WhiteSpace.NoWrap,
+  textOverflow: TextOverflow.Ellipsis,
+  grow: 1.0,
+  shrink: 1.0,
+
+  useProp(textSizeProp, fontSizeXs)
+  useProp(textColorProp, textSecondary)
+};
+
+let cellTextStyle = Style {
+  fontWeight: 400,
+  whiteSpace: WhiteSpace.NoWrap,
+  textOverflow: TextOverflow.Ellipsis,
+  grow: 1.0,
+  shrink: 1.0,
+
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let resizeHandleStyle = Style {
+  width: px(6.0),
+  height: full,
+  shrink: 0.0,
+  align: Align.Center,
+  justify: Justify.Center,
+  cursor: Cursor.ColResize,
+
+  When(hovered) {
+    useProp(backgroundProp, borderDefault)
+  }
+  When(pressed) {
+    useProp(backgroundProp, accentStrokeStrong)
+  }
+};
+
+let resizeHandleBarStyle = Style {
+  width: px(1.0),
+  height: px(14.0),
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+let emptyStateBoxStyle = Style {
+  width: full,
+  grow: 1.0,
+  padding: { all: 24.0 },
+  align: Align.Center,
+  justify: Justify.Center
+};
+
+let emptyStateTextStyle = Style {
+  useProp(textSizeProp, fontSizeSm)
+  useProp(textColorProp, textMuted)
+};
+
+function alignToJustify(align: ColumnAlign) {
+  return match (align) {
+    case ColumnAlign.Start: Justify.Start
+    case ColumnAlign.Center: Justify.Center
+    case ColumnAlign.End: Justify.End
+  };
+}
+
+function alignToTextAlign(align: ColumnAlign) {
+  return match (align) {
+    case ColumnAlign.Start: TextAlign.Start
+    case ColumnAlign.Center: TextAlign.Center
+    case ColumnAlign.End: TextAlign.End
+  };
+}
+
+function columnContainerStyle(width: f64, minWidth: f64, maxWidth: f64, flex: f64, isManuallySized: boolean, align: ColumnAlign, isHeader: boolean) {
+  let justify = alignToJustify(align);
+  let padY: f32 = if (isHeader) 6.0 else 4.0;
+  if (flex > 0.0 && !isManuallySized) {
+    return Style {
+      grow: flex as f32,
+      shrink: 1.0,
+      minWidth: px(minWidth as f32),
+      maxWidth: px(maxWidth as f32),
+      axis: Axis.Row,
+      align: Align.Center,
+      justify: justify,
+      gap: 4.0,
+      padding: { left: 10.0, right: if (isHeader) 0.0 else 10.0, y: padY },
+      overflow: Overflow.Hidden,
+
+      When(
+        lte(controlHeightMd, 30.0)
+      ) { padding: { left: 8.0, right: if (isHeader) 0.0 else 8.0, y: 2.0 } }
+      When(
+        gte(controlHeightMd, 38.0)
+      ) { padding: { left: 12.0, right: if (isHeader) 0.0 else 12.0, y: 6.0 } }
+    };
+  }
+  return Style {
+    width: px(width as f32),
+    minWidth: px(minWidth as f32),
+    maxWidth: px(maxWidth as f32),
+    shrink: 0.0,
+    axis: Axis.Row,
+    align: Align.Center,
+    justify: justify,
+    gap: 4.0,
+    padding: { left: 10.0, right: if (isHeader) 0.0 else 10.0, y: padY },
+    overflow: Overflow.Hidden,
+
+    When(
+      lte(controlHeightMd, 30.0)
+    ) { padding: { left: 8.0, right: if (isHeader) 0.0 else 8.0, y: 2.0 } }
+    When(
+      gte(controlHeightMd, 38.0)
+    ) { padding: { left: 12.0, right: if (isHeader) 0.0 else 12.0, y: 6.0 } }
+  };
+}
+
+/** Reactive state for one header column in `DataTable`. */
+final class ColumnHeaderState {
+  id: String;
+  header: String;
+  minWidth: f64;
+  maxWidth: f64;
+  flex: f64;
+  align: ColumnAlign;
+  sortable: boolean;
+  resizable: boolean;
+  hasCustomCell: boolean;
+  @signal var width: f64;
+  @signal var manuallySized: boolean;
+  @signal var sortDir: SortDirection = SortDirection.None;
+
+  new(this.id, this.header, width: f64, this.minWidth, this.maxWidth, this.flex, this.align, this.sortable, this.resizable, this.hasCustomCell) : width = width, manuallySized = flex
+    <= 0.0 {}
+}
+
+final class DataTableHeaderCell extends View {
+  #state: ColumnHeaderState;
+  #onSort: (colId: String, multi: boolean) => void;
+  #onResizeStart: (colId: String, pointerX: f32) => void;
+  #onResizeMove: (pointerX: f32) => void;
+  #onResizeEnd: () => void;
+  #onResizeCancel: () => void;
+
+  new(state: ColumnHeaderState, onSort: (colId: String, multi: boolean) => void, onResizeStart: (colId: String, pointerX: f32) => void, onResizeMove: (pointerX: f32) => void, onResizeEnd: () => void, onResizeCancel: () => void) : #state = state, #onSort = onSort, #onResizeStart = onResizeStart, #onResizeMove = onResizeMove, #onResizeEnd = onResizeEnd, #onResizeCancel = onResizeCancel, super() {}
+
+  build(): TemplateInstance {
+    let colId = this.#state.id;
+    let headerText = this.#state.header;
+    let isSortable = this.#state.sortable;
+    let isResizable = this.#state.resizable;
+    let textStyle = Style {
+      ...headerTitleStyle,
+      textAlign: alignToTextAlign(this.#state.align)
+    };
+    let headerLabel = () => {
+      let suffix = match (this.#state.sortDir) {
+        case SortDirection.None: ''
+        case SortDirection.Asc: ' (sorted ascending)'
+        case SortDirection.Desc: ' (sorted descending)'
+      };
+      return `${headerText}${suffix}`;
+    };
+
+    return @ui Box {
+      style: $(Style {
+        ...columnContainerStyle(
+          this.#state.width,
+          this.#state.minWidth,
+          this.#state.maxWidth,
+          this.#state.flex,
+          this.#state.manuallySized,
+          this.#state.align,
+          true
+        ),
+        unselectable: true,
+        cursor: if (isSortable) Cursor.Pointer else Cursor.Default
+      }),
+      role: Role.ColumnHeader,
+      ariaLabel: $(headerLabel()),
+      onPointerDown: (e: PointerEvent) => {
+        if (isSortable && e.button == 0 as u8) {
+          this.#onSort(colId, e.modifiers.shift);
+          return Answer.StopPropagation;
+        }
+        return Answer.Pass;
+      },
+
+      Text(headerText) { style: textStyle }
+      $(if (!isSortable) {
+        null;
+      } else {
+        let iconDef = match (this.#state.sortDir) {
+          case SortDirection.Asc: iconSortAsc
+          case SortDirection.Desc: iconSortDesc
+          case SortDirection.None: iconArrowUpDown
+        };
+        let mutedOpacity: f32 = if (this.#state.sortDir == SortDirection.None) {
+          0.35;
+        } else {
+          0.95;
+        };
+        new Icon(iconDef, IconSize.Xs, null, null, mutedOpacity);
+      })
+      $(if (!isResizable) {
+        null;
+      } else {
+        @ui Box {
+          style: resizeHandleStyle,
+          onPointerDown: (e: PointerEvent) => {
+            if (e.button == 0 as u8) {
+              this.#onResizeStart(colId, e.x);
+              return Answer.Capture;
+            }
+            return Answer.Pass;
+          },
+          onCapturedMove: (e: PointerEvent) => {
+            this.#onResizeMove(e.x);
+          },
+          onCapturedUp: (_e: PointerEvent) => {
+            this.#onResizeEnd();
+          },
+          onCapturedCancel: (_e: PointerEvent) => {
+            this.#onResizeCancel();
+          },
+
+          Box { style: resizeHandleBarStyle }
+        };
+      })
+    };
+  }
+}
+
+/** Reactive state for one materialized virtualized row in `DataTable`. */
+final class DataRowState {
+  key: String;
+  @signal var originalIndex: i32;
+  @signal var visibleIndex: i32;
+  @signal var cellTexts: Array<String>;
+  @signal var isSelected: boolean;
+  @signal var isActive: boolean;
+  @signal var rowHeight: f64;
+  @signal var version: i32 = 0;
+
+  new(this.key, this.originalIndex, this.visibleIndex, this.cellTexts, this.isSelected, this.isActive, this.rowHeight) {}
+}
+
+final class DataTableRowView extends View {
+  #state: DataRowState;
+  #columns: GrowableArray<ColumnHeaderState>;
+  #onRowPress: (state: DataRowState, event: PointerEvent) => Answer;
+  #renderCustomCell: (colIndex: i32, originalIndex: i32) => Mountable;
+
+  new(state: DataRowState, columns: GrowableArray<ColumnHeaderState>, onRowPress: (state: DataRowState, event: PointerEvent) => Answer, renderCustomCell: (colIndex: i32, originalIndex: i32) => Mountable) : #state = state, #columns = columns, #onRowPress = onRowPress, #renderCustomCell = renderCustomCell, super() {}
+
+  build(): TemplateInstance {
+    let cells = new GrowableArray<Mountable>(this.#columns.length);
+    for (let colIdx in 0..this.#columns.length) {
+      let colState = this.#columns[colIdx];
+      let cellAlignStyle = Style {
+        ...cellTextStyle,
+        textAlign: alignToTextAlign(colState.align)
+      };
+      let colIndex = colIdx;
+      let hasCustom = colState.hasCustomCell;
+      cells.push(
+        @ui Box {
+          style: $(columnContainerStyle(
+            colState.width,
+            colState.minWidth,
+            colState.maxWidth,
+            colState.flex,
+            colState.manuallySized,
+            colState.align,
+            false
+          )),
+          role: Role.Cell,
+
+          $(if (hasCustom) {
+            let _ver = this.#state.version;
+            this.#renderCustomCell(colIndex, this.#state.originalIndex);
+          } else {
+            @ui Text(
+              $(this.#state.cellTexts[colIndex])
+            ) { style: cellAlignStyle };
+          })
+        }
+      );
+    }
+
+    return @ui Box {
+      style: $(Style {
+        ...rowBaseStyle,
+        height: px(this.#state.rowHeight as f32)
+      }),
+      role: Role.Row,
+      tags: $(if (this.#state.isSelected && this.#state.isActive) {
+        [selected, activeRowAttr];
+      } else if (this.#state.isSelected) {
+        [selected];
+      } else if (this.#state.isActive) {
+        [activeRowAttr];
+      } else {
+        [];
+      }),
+      onPointerDown: (e: PointerEvent) => this.#onRowPress(this.#state, e),
+
+      $(cells)
+    };
+  }
+}
+
+/**
+ * Virtualized, sortable, column-resizable table view backed by `TableModel<T>`
+ * and `SelectionModel<String>`.
+ */
+export class DataTable<T> extends View {
+  #columns: GrowableArray<DataColumn<T>>;
+  #colStates = new GrowableArray<ColumnHeaderState>();
+  #colStateById = new HashMap<String, ColumnHeaderState>();
+  #rowKey: (row: T, originalIndex: i32) => String;
+  #model: TableModel<T>;
+  #selection: SelectionModel<String>;
+  #explicitRowHeight: f64;
+  #overscan: i32;
+  #ariaLabel: String;
+
+  #onSelectionChange: ((keys: GrowableArray<String>) => void) | null;
+  #onActivate: ((row: T, originalIndex: i32) => void) | null;
+  #onSortChange: ((sorts: GrowableArray<SortSpec>) => void) | null;
+  #onColumnResize: ((columnId: String, width: f64) => void) | null;
+  #emptyText: String;
+  #emptyView: (() => Mountable) | null;
+
+  var #template: TemplateInstance | null = null;
+  var #viewportHeight: f64 = 320.0;
+  var #scrollY: f64 = 0.0;
+  @signal var #resolvedRowHeight: f64 = 30.0;
+  @signal var #topSpacerPx: f64 = 0.0;
+  @signal var #bottomSpacerPx: f64 = 0.0;
+  @signal var #visibleRowStates: Array<DataRowState> = [];
+  @signal var #isEmpty: boolean = false;
+  var #rowStateCache = new HashMap<String, DataRowState>();
+
+  // Active column-resize drag tracking (reset on pointer up or cancel).
+  var #resizingColId: String | null = null;
+  var #resizeStartX: f32 = 0.0;
+  var #resizeStartWidth: f64 = 0.0;
+
+  new(columns: GrowableArray<DataColumn<T>>, rows: GrowableArray<T> = new GrowableArray<T>(), rowKey: (row: T, originalIndex: i32) => String, selectionMode: SelectionMode = SelectionMode.Multiple, rowHeight: f64 = 0.0, overscan: i32 = 4, ariaLabel: String = 'Data table', emptyText: String = 'No matching rows', emptyView: (() => Mountable) | null = null, onSelectionChange: ((keys: GrowableArray<String>) => void) | null = null, onActivate: ((row: T, originalIndex: i32) => void) | null = null, onSortChange: ((sorts: GrowableArray<SortSpec>) => void) | null = null, onColumnResize: ((columnId: String, width: f64) => void) | null = null) : #columns = columns.toArray(), #rowKey = rowKey, #model = DataTable.#buildModel(
+    columns,
+    rows
+  ), #selection = new SelectionModel<String>(
+    selectionMode
+  ), #explicitRowHeight = rowHeight, #overscan = if (overscan
+    >= 0) overscan else 0, #ariaLabel = ariaLabel, #emptyText = emptyText, #emptyView = emptyView, #onSelectionChange = onSelectionChange, #onActivate = onActivate, #onSortChange = onSortChange, #onColumnResize = onColumnResize, super() {
+    if (rowHeight > 0.0) {
+      this.#resolvedRowHeight = rowHeight;
+    }
+    for (let col in this.#columns) {
+      let st = new ColumnHeaderState(
+        col.id,
+        col.header,
+        col.width,
+        col.minWidth,
+        col.maxWidth,
+        col.flex,
+        col.align,
+        col.sortable,
+        col.resizable,
+        col.cellView !== null
+      );
+      this.#colStates.push(st);
+      this.#colStateById[col.id] = st;
+    }
+    this.#syncVisibleWindow();
+  }
+
+  static #buildModel<R>(columns: GrowableArray<DataColumn<R>>, rows: GrowableArray<R>): TableModel<R> {
+    let modelCols = new GrowableArray<TableColumn<R>>(columns.length);
+    for (let col in columns) {
+      let cellText = col.cellText;
+      let cmp = col.compare
+        ?? ((a: R, b: R) => {
+          let sa = cellText(a);
+          let sb = cellText(b);
+          return if (sa < sb) -1 else if (sa > sb) 1 else 0;
+        });
+      modelCols.push(
+        new TableColumn<R>(
+          col.id,
+          col.width,
+          col.minWidth,
+          col.maxWidth,
+          col.sortable,
+          col.resizable,
+          cmp
+        )
+      );
+    }
+    return new TableModel<R>(modelCols, rows);
+  }
+
+  /** Underlying `TableModel<T>` backing sort, filter, and column resize state. */
+  model: TableModel<T> {
+    get {
+      return this.#model;
+    }
+  }
+
+  /** Underlying `SelectionModel<String>` backing single/multi selection. */
+  selection: SelectionModel<String> {
+    get {
+      return this.#selection;
+    }
+  }
+
+  /** Total unfiltered row count. */
+  rowCount: i32 {
+    get {
+      return this.#model.rowCount;
+    }
+  }
+
+  /** Number of rows visible after filtering. */
+  visibleRowCount: i32 {
+    get {
+      return this.#model.visibleRowCount;
+    }
+  }
+
+  /** Number of row nodes currently materialized in the virtual window. */
+  renderedRowCount: i32 {
+    get {
+      return this.#visibleRowStates.length;
+    }
+  }
+
+  /** Current effective row height in logical pixels. */
+  rowHeight: f64 {
+    get {
+      return this.#resolvedRowHeight;
+    }
+  }
+
+  /** Replaces the backing rows, prunes stale selection keys, and refreshes the window. */
+  setRows(rows: GrowableArray<T>): void {
+    this.#model.setRows(rows);
+    this.#rowStateCache.clear();
+    this.#syncVisibleWindow();
+  }
+
+  /** Sets or clears (`null`) the row filter predicate and refreshes the window. */
+  setFilter(predicate: ((row: T, originalIndex: i32) => boolean) | null): void {
+    this.#model.setFilter(predicate);
+    this.#syncVisibleWindow();
+  }
+
+  /** Toggles sort on `columnId` (`multi` preserves other sort columns). */
+  toggleSort(columnId: String, multi: boolean = false): SortDirection {
+    let dir = this.#model.toggleSort(columnId, multi);
+    this.#syncHeaderSorts();
+    this.#syncVisibleWindow();
+    let cb = this.#onSortChange;
+    if (cb != null) {
+      cb(this.#model.sorts.toArray());
+    }
+    return dir;
+  }
+
+  /** Resizes `columnId` to `width` (clamped to `[minWidth, maxWidth]`). */
+  resizeColumn(columnId: String, width: f64): f64 {
+    let next = this.#model.resizeColumn(columnId, width);
+    if (let (true, st) = this.#colStateById.get(columnId)) {
+      st.manuallySized = true;
+      st.width = next;
+    }
+    let cb = this.#onColumnResize;
+    if (cb != null) {
+      cb(columnId, next);
+    }
+    return next;
+  }
+
+  /** Computes the current `VirtualRange` for the active scroll offset and viewport height. */
+  virtualRange(): VirtualRange {
+    return computeVirtualRange(
+      this.#model.visibleRowCount,
+      this.#resolvedRowHeight,
+      this.#scrollY,
+      this.#viewportHeight,
+      this.#overscan
+    );
+  }
+
+  /** Scrolls vertically so `visibleIndex` sits within the viewport. */
+  scrollToRow(visibleIndex: i32): void {
+    if (visibleIndex < 0 || visibleIndex >= this.#model.visibleRowCount) {
+      return;
+    }
+    let rh = this.#resolvedRowHeight;
+    let top = (visibleIndex as f64) * rh;
+    let bottom = top + rh;
+    let nextY = if (top < this.#scrollY) {
+      top;
+    } else if (bottom > this.#scrollY + this.#viewportHeight) {
+      bottom - this.#viewportHeight;
+    } else {
+      this.#scrollY;
+    };
+    if (nextY != this.#scrollY) {
+      this.#scrollY = nextY;
+      let inst = this.#template;
+      if (inst != null) {
+        inst.setScroll(3 as u32, 0.0, nextY as f32);
+      }
+      this.#syncVisibleWindow();
+    }
+  }
+
+  /** Refreshes the virtualized row slice and spacer heights from the model. */
+  refreshRows(): void {
+    this.#syncVisibleWindow();
+  }
+
+  build(): TemplateInstance {
+    let headers = new GrowableArray<Mountable>(this.#colStates.length);
+    for (let st in this.#colStates) {
+      headers.push(
+        new DataTableHeaderCell(
+          st,
+          (colId, multi) => {
+            this.toggleSort(colId, multi);
+          },
+          (colId, pointerX) => {
+            this.#beginResize(colId, pointerX);
+          },
+          (pointerX) => {
+            this.#updateResize(pointerX);
+          },
+          () => {
+            this.#finishResize();
+          },
+          () => {
+            this.#cancelResize();
+          }
+        )
+      );
+    }
+
+    let emptyBuilder = this.#emptyView;
+
+    let result = @ui Box {
+      style: tableOuterStyle,
+      focusable: true,
+      role: Role.Table,
+      ariaLabel: this.#ariaLabel,
+      onKey: (e) => this.#handleKey(e),
+
+      Box {
+        style: headerRowStyle,
+        role: Role.Row,
+
+        $(headers)
+      }
+      Box { style: headerHairlineStyle }
+      Box {
+        style: bodyScrollStyle,
+
+        Box {
+          style: $(Style {
+            width: full,
+            height: px(this.#topSpacerPx as f32),
+            shrink: 0.0
+          })
+        }
+        $(repeat(
+          this.#visibleRowStates,
+          (item) => item.key,
+          (item) => new DataTableRowView(
+            item,
+            this.#colStates,
+            (st, ev) => this.#handleRowPointerDown(st, ev),
+            (colIdx, origIdx) => {
+              let col = this.#columns[colIdx];
+              let builder = col.cellView;
+              let row = this.#model.rows[origIdx];
+              if (builder !== null) {
+                return builder(row, origIdx);
+              }
+              return @ui Text(col.cellText(row)) { style: cellTextStyle };
+            }
+          )
+        ))
+        Box {
+          style: $(Style {
+            width: full,
+            height: px(this.#bottomSpacerPx as f32),
+            shrink: 0.0
+          })
+        }
+        $(if (!this.#isEmpty) {
+          null;
+        } else if (emptyBuilder != null) {
+          emptyBuilder();
+        } else {
+          @ui Box {
+            style: emptyStateBoxStyle,
+
+            Text(this.#emptyText) { style: emptyStateTextStyle }
+          };
+        })
+      }
+    };
+
+    // BFS 3 is the scrollable body Box; BFS 0 is the Role.Table root.
+    this.#template = result;
+    if (this.#explicitRowHeight <= 0.0) {
+      result.watchNumber(
+        0 as u32,
+        itemHeight.hostKey(),
+        (val) => {
+          let nextH = val as f64;
+          if (nextH > 0.0 && nextH != this.#resolvedRowHeight) {
+            this.#resolvedRowHeight = nextH;
+            this.#syncVisibleWindow();
+          }
+        }
+      );
+    }
+    result.watchSize(
+      3 as u32,
+      (_w, h) => {
+        let nextH = h as f64;
+        if (nextH > 0.0 && nextH != this.#viewportHeight) {
+          this.#viewportHeight = nextH;
+          this.#syncVisibleWindow();
+        }
+      }
+    );
+    result.watchScroll(
+      3 as u32,
+      (scrollY, _reachY) => {
+        let nextY = scrollY as f64;
+        if (nextY != this.#scrollY) {
+          this.#scrollY = nextY;
+          this.#syncVisibleWindow();
+        }
+      }
+    );
+
+    return result;
+  }
+
+  #orderedVisibleKeys(): GrowableArray<String> {
+    let count = this.#model.visibleRowCount;
+    let keys = new GrowableArray<String>(count);
+    for (let visIdx in 0..count) {
+      let origIdx = this.#model.originalIndexAt(visIdx);
+      let row = this.#model.rows[origIdx];
+      keys.push(this.#rowKey(row, origIdx));
+    }
+    return keys;
+  }
+
+  #handleRowPointerDown(state: DataRowState, event: PointerEvent): Answer {
+    if (event.button != 0 as u8) {
+      return Answer.Pass;
+    }
+    this.focusAt(0 as u32);
+    if (event.modifiers.meta || event.modifiers.control) {
+      this.#selection.toggle(state.key);
+    } else if (event.modifiers.shift) {
+      this.#selection.rangeTo(state.key, this.#orderedVisibleKeys());
+    } else {
+      this.#selection.click(state.key);
+    }
+    this.#syncRowSelectionFlags();
+    this.#emitSelectionChange();
+
+    if (event.clickCount >= 2 as u8) {
+      let cb = this.#onActivate;
+      if (cb !== null) {
+        let origIdx = state.originalIndex;
+        cb(this.#model.rows[origIdx], origIdx);
+      }
+    }
+    return Answer.StopPropagation;
+  }
+
+  #handleKey(event: KeyEvent): KeyAnswer {
+    if (!event.down) {
+      return KeyAnswer.Pass;
+    }
+    let count = this.#model.visibleRowCount;
+    if (count == 0) {
+      return KeyAnswer.Pass;
+    }
+
+    if ((event.modifiers.control || event.modifiers.meta)
+      && (event.key == 'a' || event.key == 'A')) {
+      if (this.#selection.mode == SelectionMode.Multiple) {
+        this.#selection.selectAll(this.#orderedVisibleKeys());
+        this.#syncRowSelectionFlags();
+        this.#emitSelectionChange();
+        return KeyAnswer.Used;
+      }
+    }
+
+    if (event.key == 'Enter' || event.key == ' ') {
+      let activeIdx = this.#activeVisibleIndex();
+      if (activeIdx >= 0) {
+        let origIdx = this.#model.originalIndexAt(activeIdx);
+        let row = this.#model.rows[origIdx];
+        let cb = this.#onActivate;
+        if (cb != null) {
+          cb(row, origIdx);
+        }
+        return KeyAnswer.Used;
+      }
+    }
+
+    let rawPage = floor(this.#viewportHeight / this.#resolvedRowHeight) as i32;
+    let pageStep = if (rawPage > 1) rawPage else 1;
+    let cur = this.#activeVisibleIndex();
+    var target = -1;
+    if (event.key == 'ArrowDown') {
+      target = if (cur < 0) 0 else if (cur + 1 < count) cur + 1 else count - 1;
+    } else if (event.key == 'ArrowUp') {
+      target = if (cur < 0) count - 1 else if (cur > 0) cur - 1 else 0;
+    } else if (event.key == 'Home') {
+      target = 0;
+    } else if (event.key == 'End') {
+      target = count - 1;
+    } else if (event.key == 'PageDown') {
+      target = if (cur
+        < 0) 0 else if (cur + pageStep < count) cur + pageStep else count - 1;
+    } else if (event.key == 'PageUp') {
+      target = if (cur
+        < 0) 0 else if (cur - pageStep > 0) cur - pageStep else 0;
+    } else {
+      return KeyAnswer.Pass;
+    }
+
+    let origIdx = this.#model.originalIndexAt(target);
+    let key = this.#rowKey(this.#model.rows[origIdx], origIdx);
+    if (event.modifiers.shift
+      && this.#selection.mode == SelectionMode.Multiple) {
+      this.#selection.rangeTo(key, this.#orderedVisibleKeys());
+    } else {
+      this.#selection.click(key);
+    }
+    this.scrollToRow(target);
+    this.#syncRowSelectionFlags();
+    this.#emitSelectionChange();
+    return KeyAnswer.Used;
+  }
+
+  #activeVisibleIndex(): i32 {
+    if (let Some {value as activeKey} = this.#selection.active) {
+      let count = this.#model.visibleRowCount;
+      for (let visIdx in 0..count) {
+        let origIdx = this.#model.originalIndexAt(visIdx);
+        if (this.#rowKey(this.#model.rows[origIdx], origIdx) == activeKey) {
+          return visIdx;
+        }
+      }
+    }
+    return -1;
+  }
+
+  #beginResize(colId: String, pointerX: f32): void {
+    if (let (true, st) = this.#colStateById.get(colId)) {
+      this.#resizingColId = colId;
+      this.#resizeStartX = pointerX;
+      this.#resizeStartWidth = this.#model.columnWidth(colId);
+      st.manuallySized = true;
+    }
+  }
+
+  #updateResize(pointerX: f32): void {
+    let colId = this.#resizingColId;
+    if (colId === null) {
+      return;
+    }
+    let dx = pointerX - this.#resizeStartX as f64;
+    this.resizeColumn(colId, this.#resizeStartWidth + dx);
+  }
+
+  #finishResize(): void {
+    this.#resizingColId = null;
+  }
+
+  #cancelResize(): void {
+    let colId = this.#resizingColId;
+    if (colId !== null) {
+      this.resizeColumn(colId, this.#resizeStartWidth);
+      this.#resizingColId = null;
+    }
+  }
+
+  #syncHeaderSorts(): void {
+    for (let st in this.#colStates) {
+      st.sortDir = this.#model.sortDirection(st.id);
+    }
+  }
+
+  #syncRowSelectionFlags(): void {
+    let activeKey = this.#selection.active;
+    for (let st in this.#visibleRowStates) {
+      st.isSelected = this.#selection.isSelected(st.key);
+      st.isActive = if (let Some {value} = activeKey) value
+        == st.key else false;
+    }
+  }
+
+  #emitSelectionChange(): void {
+    let cb = this.#onSelectionChange;
+    if (cb != null) {
+      cb(this.#selection.selectedKeys());
+    }
+  }
+
+  #syncVisibleWindow(): void {
+    let total = this.#model.visibleRowCount;
+    this.#isEmpty = total == 0;
+    let range = computeVirtualRange(
+      total,
+      this.#resolvedRowHeight,
+      this.#scrollY,
+      this.#viewportHeight,
+      this.#overscan
+    );
+    this.#topSpacerPx = range.topSpacerPx;
+    this.#bottomSpacerPx = range.bottomSpacerPx;
+
+    let activeKey = this.#selection.active;
+    let nextVisible = new GrowableArray<DataRowState>(range.visibleCount);
+    for (let visIdx in range.startIndex..range.endIndex) {
+      let origIdx = this.#model.originalIndexAt(visIdx);
+      let row = this.#model.rows[origIdx];
+      let key = this.#rowKey(row, origIdx);
+      let isSel = this.#selection.isSelected(key);
+      let isAct = if (let Some {value} = activeKey) value == key else false;
+      let texts = new GrowableArray<String>(this.#columns.length);
+      for (let col in this.#columns) {
+        texts.push(col.cellText(row));
+      }
+      if (let (true, existing) = this.#rowStateCache.get(key)) {
+        existing.originalIndex = origIdx;
+        existing.visibleIndex = visIdx;
+        existing.cellTexts = texts;
+        existing.isSelected = isSel;
+        existing.isActive = isAct;
+        existing.rowHeight = this.#resolvedRowHeight;
+        existing.version += 1;
+        nextVisible.push(existing);
+      } else {
+        let created = new DataRowState(
+          key,
+          origIdx,
+          visIdx,
+          texts,
+          isSel,
+          isAct,
+          this.#resolvedRowHeight
+        );
+        this.#rowStateCache[key] = created;
+        nextVisible.push(created);
+      }
+    }
+    this.#visibleRowStates = nextVisible;
+  }
+}

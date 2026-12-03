@@ -1,0 +1,434 @@
+/**
+ * Vertical IDE icon rail (`ActivityBar`) with active edge indicator, optional
+ * notification badge counts, keyboard `RovingFocus` navigation, and a bottom
+ * utility slot.
+ */
+
+import {HashMap} from 'zena:collections';
+import {signal} from 'zena:signals';
+import {Orientation, RovingFocus} from '../../interaction.zena';
+import {
+  Align,
+  Axis,
+  Box,
+  Cursor,
+  Justify,
+  KeyAnswer,
+  Position,
+  Role,
+  Slot,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  WhiteSpace,
+  backgroundProp,
+  cornerRadiusProp,
+  disabled,
+  full,
+  gte,
+  hovered,
+  lte,
+  pressed,
+  px,
+  repeat,
+  selected,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {controlHeightMd} from '../../tokens/density.zena';
+import {
+  accentFillSolid,
+  accentTextOnSolid,
+  borderSubtle,
+  focusRingStyle,
+  itemBgActive,
+  itemBgHover,
+  itemBgSelected,
+  radiusFull,
+  radiusMd,
+  surfaceChrome,
+  textDisabled,
+  textMuted,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {Icon, IconSize, IconSource} from '../media/icon.zena';
+import {
+  HairlineRule,
+  LayoutContent,
+  mergeLayoutStyle,
+  resolveOptionalContent,
+} from './common.zena';
+
+/** Navigation item rendered inside an `ActivityBar`. */
+export class ActivityBarItem(id: String, icon: IconSource, label: String, badge: i32 = 0, badgeText: String | null = null, isDisabled: boolean = false)
+
+let railOuterStyle = Style {
+  height: full,
+  axis: Axis.Row,
+  align: Align.Stretch,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceChrome)
+};
+
+let railColStyle = Style {
+  width: px(48.0),
+  height: full,
+  axis: Axis.Column,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  padding: { y: 8.0, x: 4.0 },
+  shrink: 0.0,
+
+  When(
+    lte(controlHeightMd, 30.0)
+  ) { width: px(42.0), padding: { y: 6.0, x: 3.0 } }
+  When(
+    gte(controlHeightMd, 38.0)
+  ) { width: px(54.0), padding: { y: 10.0, x: 5.0 } }
+};
+
+let railTopGroupStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Center,
+  gap: 4.0,
+  shrink: 0.0
+};
+
+let railBottomGroupStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Center,
+  gap: 4.0,
+  shrink: 0.0
+};
+
+let activityBtnStyle = Style {
+  ...focusRingStyle,
+  width: px(40.0),
+  height: px(40.0),
+  justify: Justify.Center,
+  align: Align.Center,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  shrink: 0.0,
+
+  useProp(cornerRadiusProp, radiusMd)
+  useProp(textColorProp, textMuted)
+  When(lte(controlHeightMd, 30.0)) { width: px(36.0), height: px(36.0) }
+  When(gte(controlHeightMd, 38.0)) { width: px(44.0), height: px(44.0) }
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+    useProp(textColorProp, textPrimary)
+  }
+  When(pressed) {
+    useProp(backgroundProp, itemBgActive)
+  }
+  When(selected) {
+    useProp(backgroundProp, itemBgSelected)
+    useProp(textColorProp, textPrimary)
+  }
+  When(disabled) {
+    cursor: Cursor.Default,
+
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let activeIndicatorStyle = Style {
+  position: Position.Absolute,
+  left: px(0.0),
+  top: px(8.0),
+  bottom: px(8.0),
+  width: px(3.0),
+
+  useProp(backgroundProp, accentFillSolid)
+  useProp(cornerRadiusProp, radiusFull)
+};
+
+let badgePillStyle = Style {
+  position: Position.Absolute,
+  top: px(3.0),
+  right: px(3.0),
+  minWidth: px(16.0),
+  height: px(16.0),
+  padding: { x: 4.0, y: 0.0 },
+  justify: Justify.Center,
+  align: Align.Center,
+
+  useProp(backgroundProp, accentFillSolid)
+  useProp(cornerRadiusProp, radiusFull)
+};
+
+let badgeTextStyle = Style {
+  fontSize: 10.0,
+  fontWeight: 600,
+  whiteSpace: WhiteSpace.NoWrap,
+  unselectable: true,
+
+  useProp(textColorProp, accentTextOnSolid)
+};
+
+function formatBadge(item: ActivityBarItem): String | null {
+  let txt = item.badgeText;
+  if (txt != null && !txt.isEmpty) {
+    return txt;
+  }
+  if (item.badge > 0) {
+    if (item.badge > 99) {
+      return '99+';
+    }
+    return `${item.badge}`;
+  }
+  return null;
+}
+
+final class ActivityItemButton extends View {
+  #item: ActivityBarItem;
+  #index: i32;
+  #isActive: () => boolean;
+  #onActivate: (id: String, index: i32) => void;
+  #onKeyNav: (index: i32, key: String) => boolean;
+
+  new(item: ActivityBarItem, index: i32, isActive: () => boolean, onActivate: (id: String, index: i32) => void, onKeyNav: (index: i32, key: String) => boolean) : #item = item, #index = index, #isActive = isActive, #onActivate = onActivate, #onKeyNav = onKeyNav, super() {}
+
+  #renderItemInner(badgeStr: String | null): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        width: full,
+        height: full,
+        align: Align.Center,
+        justify: Justify.Center
+      },
+
+      $(if (this.#isActive()) {
+        @ui Box { style: activeIndicatorStyle };
+      } else {
+        null;
+      })
+      Icon(this.#item.icon, IconSize.Lg) {}
+      $(if (badgeStr != null) {
+        @ui Box {
+          style: badgePillStyle,
+
+          Text(badgeStr) { style: badgeTextStyle }
+        };
+      } else {
+        null;
+      })
+    };
+  }
+
+  build(): TemplateInstance {
+    let badgeStr = formatBadge(this.#item);
+    if (this.#item.isDisabled) {
+      return @ui Box {
+        style: activityBtnStyle,
+        focusable: false,
+        role: Role.Tab,
+        ariaLabel: this.#item.label,
+        tags: [disabled],
+
+        $(this.#renderItemInner(badgeStr))
+      };
+    }
+    return @ui Box {
+      style: activityBtnStyle,
+      focusable: true,
+      role: Role.Tab,
+      ariaLabel: this.#item.label,
+      tags: $(if (this.#isActive()) {
+        [selected];
+      } else {
+        [];
+      }),
+      onDown: () => {
+        this.#onActivate(this.#item.id, this.#index);
+      },
+      onKey: (event) => {
+        if (!event.down) {
+          return KeyAnswer.Pass;
+        }
+        if (event.key == 'Enter' || event.key == ' ') {
+          this.#onActivate(this.#item.id, this.#index);
+          return KeyAnswer.Used;
+        }
+        if (this.#onKeyNav(this.#index, event.key)) {
+          return KeyAnswer.Used;
+        }
+        return KeyAnswer.Pass;
+      },
+
+      $(this.#renderItemInner(badgeStr))
+    };
+  }
+}
+
+/**
+ * Vertical icon rail with active edge indicator, badge count pills, keyboard
+ * arrow traversal, and a bottom utility slot (`footer` and/or slotted children).
+ */
+export class ActivityBar extends View {
+  @signal var #items: Array<ActivityBarItem>;
+  @signal var #activeId: String;
+  @signal var #footer: LayoutContent | null;
+  @signal var #ariaLabel: String;
+  @signal var #style: Style | null;
+
+  var #onSelect: ((id: String) => void) | null;
+  #roving = new RovingFocus(0, Orientation.Vertical, true, 0);
+  #buttons = new HashMap<String, ActivityItemButton>();
+
+  new(items: Array<ActivityBarItem> = [], activeId: String = '', onSelect: ((id: String) => void) | null = null, footer: LayoutContent | null = null, ariaLabel: String = 'Activity Bar', style: Style | null = null) : #items = items, #activeId = activeId, #onSelect = onSelect, #footer = footer, #ariaLabel = ariaLabel, #style = style, super() {
+    this.#syncRoving();
+  }
+
+  footer: LayoutContent | null {
+    get {
+      return this.#footer;
+    }
+    set(v) {
+      this.#footer = v;
+    }
+  }
+
+  ariaLabel: String {
+    get {
+      return this.#ariaLabel;
+    }
+    set(v) {
+      this.#ariaLabel = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  items: Array<ActivityBarItem> {
+    get {
+      return this.#items;
+    }
+    set(v) {
+      this.#items = v;
+      this.#syncRoving();
+    }
+  }
+
+  activeId: String {
+    get {
+      return this.#activeId;
+    }
+    set(v) {
+      this.#activeId = v;
+      this.#syncRoving();
+    }
+  }
+
+  onSelect: ((id: String) => void) | null {
+    get {
+      return this.#onSelect;
+    }
+    set(v) {
+      this.#onSelect = v;
+    }
+  }
+
+  #syncRoving(): void {
+    this.#roving.setCount(this.#items.length);
+    for (let i in 0..this.#items.length) {
+      this.#roving.setDisabled(i, this.#items[i].isDisabled);
+      if (this.#items[i].id == this.#activeId) {
+        this.#roving.setActive(i);
+      }
+    }
+  }
+
+  #activate(id: String, index: i32): void {
+    this.#roving.setActive(index);
+    let cb = this.#onSelect;
+    if (cb != null) {
+      cb(id);
+    } else {
+      this.#activeId = id;
+    }
+  }
+
+  #handleKeyNav(index: i32, key: String): boolean {
+    this.#syncRoving();
+    this.#roving.setActive(index);
+    if (let (true, nextIdx) = this.#roving.handleKeyName(key)) {
+      if (nextIdx >= 0 && nextIdx < this.#items.length) {
+        let nextItem = this.#items[nextIdx];
+        if (let (true, btn) = this.#buttons.get(nextItem.id)) {
+          btn.focusAt(0 as u32);
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  build(): TemplateInstance {
+    this.#syncRoving();
+    let indexed = new GrowableArray<i32>(this.#items.length);
+    for (let i in 0..this.#items.length) {
+      indexed.push(i);
+    }
+
+    return @ui Box {
+      style: $(mergeLayoutStyle(railOuterStyle, this.#style)),
+      role: Role.Navigation,
+      ariaLabel: $(this.#ariaLabel),
+
+      Box {
+        style: railColStyle,
+
+        Box {
+          style: railTopGroupStyle,
+          role: Role.TabList,
+
+          $(repeat(
+            this.#items,
+            (item) => item.id,
+            (item) => {
+              var idx = 0;
+              for (let k in 0..this.#items.length) {
+                if (this.#items[k].id == item.id) {
+                  idx = k;
+                  break;
+                }
+              }
+              let btn = new ActivityItemButton(
+                item,
+                idx,
+                () => this.#activeId == item.id,
+                (id, i) => this.#activate(id, i),
+                (i, k) => this.#handleKeyNav(i, k)
+              );
+              this.#buttons[item.id] = btn;
+              return btn;
+            }
+          ))
+        }
+        Box {
+          style: railBottomGroupStyle,
+
+          $(resolveOptionalContent(this.#footer))
+          Slot {}
+        }
+      }
+      HairlineRule(Axis.Column) {}
+    };
+  }
+}

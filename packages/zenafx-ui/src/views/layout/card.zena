@@ -1,0 +1,384 @@
+/**
+ * Surface container (`Card`) with `Raised`, `Outlined`, and `Subtle` variants,
+ * optional `header` and `footer` slots, density-aware padding, and optional
+ * interactive button mode.
+ */
+
+import {Option, none} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  Cursor,
+  KeyAnswer,
+  Role,
+  Slot,
+  Style,
+  TemplateInstance,
+  View,
+  When,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  focused,
+  full,
+  gte,
+  hovered,
+  lte,
+  prefersHighContrast,
+  pressed,
+  textColorProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {controlHeightMd} from '../../tokens/density.zena';
+import {
+  borderDefault,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  focusRingStyle,
+  itemBgActive,
+  itemBgHover,
+  radiusLg,
+  shadowSm,
+  surfaceCanvas,
+  surfaceRaised,
+  surfaceSunken,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {
+  HairlineRule,
+  LayoutContent,
+  mergeLayoutStyle,
+  resolveLayoutContent,
+} from './common.zena';
+
+/** Visual surface treatment for `Card`. */
+export enum CardVariant {
+  /** Elevated `surfaceRaised` container with subtle drop shadow and hairline border. */
+  Raised,
+  /** Flat `surfaceCanvas` container with crisp `borderDefault` outline. */
+  Outlined,
+  /** Recessed `surfaceSunken` container with subtle hairline border. */
+  Subtle
+}
+
+let cardBaseStyle = Style {
+  axis: Axis.Column,
+  align: Align.Stretch,
+  shrink: 0.0,
+
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusLg)
+  useProp(textColorProp, textPrimary)
+};
+
+let cardRaisedStyle = Style {
+  ...cardBaseStyle,
+  ...shadowSm,
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderSubtle)
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let cardOutlinedStyle = Style {
+  ...cardBaseStyle,
+
+  useProp(backgroundProp, surfaceCanvas)
+  useProp(borderColorProp, borderDefault)
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let cardSubtleStyle = Style {
+  ...cardBaseStyle,
+
+  useProp(backgroundProp, surfaceSunken)
+  useProp(borderColorProp, borderSubtle)
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let cardInteractiveStyle = Style {
+  ...focusRingStyle,
+  cursor: Cursor.Pointer,
+
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+    useProp(borderColorProp, borderDefault)
+  }
+  When(pressed) {
+    useProp(backgroundProp, itemBgActive)
+  }
+};
+
+let densitySlotPadStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { all: 12.0 },
+
+  When(lte(controlHeightMd, 30.0)) { padding: { all: 8.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { all: 16.0 } }
+};
+
+let densityEdgePadStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { x: 12.0, y: 10.0 },
+
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 8.0, y: 6.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 16.0, y: 12.0 } }
+};
+
+/**
+ * Versatile surface container supporting `Raised`, `Outlined`, and `Subtle`
+ * variants, optional `header`/`footer` slots separated by hairlines, and
+ * optional interactive click/keyboard activation.
+ */
+export class Card extends View {
+  @signal var #variant: CardVariant;
+  @signal var #header: LayoutContent | null;
+  @signal var #footer: LayoutContent | null;
+  @signal var #padding: f32;
+  @signal var #interactive: boolean;
+  @signal var #role: Option<Role>;
+  @signal var #ariaLabel: String | null;
+  @signal var #style: Style | null;
+
+  var #onPress: (() => void) | null;
+
+  new(variant: CardVariant = CardVariant.Raised, header: LayoutContent | null = null, footer: LayoutContent | null = null, padding: f32 = -1.0, interactive: boolean = false, onPress: (() => void) | null = null, role: Option<Role> = none, ariaLabel: String | null = null, style: Style | null = null) : #variant = variant, #header = header, #footer = footer, #padding = padding, #interactive = interactive, #onPress = onPress, #role = role, #ariaLabel = ariaLabel, #style = style, super() {}
+
+  variant: CardVariant {
+    get {
+      return this.#variant;
+    }
+    set(v) {
+      this.#variant = v;
+    }
+  }
+
+  header: LayoutContent | null {
+    get {
+      return this.#header;
+    }
+    set(v) {
+      this.#header = v;
+    }
+  }
+
+  footer: LayoutContent | null {
+    get {
+      return this.#footer;
+    }
+    set(v) {
+      this.#footer = v;
+    }
+  }
+
+  padding: f32 {
+    get {
+      return this.#padding;
+    }
+    set(v) {
+      this.#padding = v;
+    }
+  }
+
+  interactive: boolean {
+    get {
+      return this.#interactive;
+    }
+    set(v) {
+      this.#interactive = v;
+    }
+  }
+
+  role: Option<Role> {
+    get {
+      return this.#role;
+    }
+    set(v) {
+      this.#role = v;
+    }
+  }
+
+  ariaLabel: String | null {
+    get {
+      return this.#ariaLabel;
+    }
+    set(v) {
+      this.#ariaLabel = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  onPress: (() => void) | null {
+    get {
+      return this.#onPress;
+    }
+    set(v) {
+      this.#onPress = v;
+    }
+  }
+
+  #effectiveOuterStyle(): Style {
+    let variantBase = match (this.#variant) {
+      case CardVariant.Raised: cardRaisedStyle
+      case CardVariant.Outlined: cardOutlinedStyle
+      case CardVariant.Subtle: cardSubtleStyle
+    };
+    let withInteractive = if (this.#interactive || this.#onPress != null) {
+      Style { ...variantBase, ...cardInteractiveStyle };
+    } else {
+      variantBase;
+    };
+    return mergeLayoutStyle(withInteractive, this.#style);
+  }
+
+  #bodyStyle(): Style {
+    if (this.#padding >= 0.0) {
+      return Style {
+        width: full,
+        axis: Axis.Column,
+        align: Align.Stretch,
+        padding: { all: this.#padding }
+      };
+    }
+    return densitySlotPadStyle;
+  }
+
+  #edgeStyle(): Style {
+    if (this.#padding >= 0.0) {
+      return Style {
+        width: full,
+        axis: Axis.Column,
+        align: Align.Stretch,
+        padding: { x: this.#padding, y: this.#padding * 0.75 }
+      };
+    }
+    return densityEdgePadStyle;
+  }
+
+  #effectiveRole(): Role {
+    if (let Some {value} = this.#role) {
+      return value;
+    }
+    if (this.#interactive || this.#onPress != null) {
+      return Role.Button;
+    }
+    return Role.Region;
+  }
+
+  #renderHeader(): TemplateInstance | null {
+    let h = this.#header;
+    if (h == null) {
+      return null;
+    }
+    return @ui Box {
+      style: Style {
+        width: full,
+        axis: Axis.Column,
+        align: Align.Stretch,
+        shrink: 0.0
+      },
+
+      Box {
+        style: $(this.#edgeStyle()),
+
+        $(resolveLayoutContent(h))
+      }
+      HairlineRule {}
+    };
+  }
+
+  #renderFooter(): TemplateInstance | null {
+    let f = this.#footer;
+    if (f == null) {
+      return null;
+    }
+    return @ui Box {
+      style: Style {
+        width: full,
+        axis: Axis.Column,
+        align: Align.Stretch,
+        shrink: 0.0
+      },
+
+      HairlineRule {}
+      Box {
+        style: $(this.#edgeStyle()),
+
+        $(resolveLayoutContent(f))
+      }
+    };
+  }
+
+  build(): TemplateInstance {
+    let canFocus = this.#interactive || this.#onPress != null;
+    if (!canFocus) {
+      return @ui Box {
+        style: $(this.#effectiveOuterStyle()),
+        focusable: false,
+        role: $(this.#effectiveRole()),
+        ariaLabel: $(this.#ariaLabel ?? ''),
+
+        $(this.#renderHeader())
+        Box {
+          style: $(this.#bodyStyle()),
+
+          Slot {}
+        }
+        $(this.#renderFooter())
+      };
+    }
+    return @ui Box {
+      style: $(this.#effectiveOuterStyle()),
+      focusable: true,
+      role: $(this.#effectiveRole()),
+      ariaLabel: $(this.#ariaLabel ?? ''),
+      onDown: () => {
+        let cb = this.#onPress;
+        if (cb != null) {
+          cb();
+        }
+      },
+      onKey: (event) => {
+        let cb = this.#onPress;
+        if (cb != null
+          && event.down
+          && (event.key == 'Enter' || event.key == ' ')) {
+          cb();
+          return KeyAnswer.Used;
+        }
+        return KeyAnswer.Pass;
+      },
+
+      $(this.#renderHeader())
+      Box {
+        style: $(this.#bodyStyle()),
+
+        Slot {}
+      }
+      $(this.#renderFooter())
+    };
+  }
+}

@@ -1,0 +1,890 @@
+/**
+ * Selection-capable list containers (`ListView` and `VirtualList`) backed by
+ * `VirtualRange` and `SelectionModel` from `data_model.zena`, supporting single,
+ * `Shift+click` range, and `Cmd/Ctrl+click` multi-select, keyboard arrow
+ * navigation, leading icons, and trailing accessories.
+ */
+
+import {Some} from 'zena:core';
+import {signal, unowned} from 'zena:signals';
+import {
+  SelectionMode,
+  SelectionModel,
+  VirtualRange,
+  computeVirtualRange,
+} from '../../data_model.zena';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  Cursor,
+  Justify,
+  KeyAnswer,
+  Overflow,
+  Role,
+  Style,
+  TemplateInstance,
+  Text,
+  TextOverflow,
+  View,
+  When,
+  WhiteSpace,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  disabled,
+  full,
+  hovered,
+  prefersHighContrast,
+  px,
+  repeat,
+  selected,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {
+  borderDefault,
+  borderFocus,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  focusRingStyle,
+  fontSizeMd,
+  fontSizeXs,
+  itemBgActive,
+  itemBgHover,
+  itemBgSelected,
+  itemTextSelected,
+  radiusMd,
+  radiusSm,
+  surfaceCanvas,
+  surfaceSunken,
+  textDisabled,
+  textMuted,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {IconSize, IconSource} from '../media/icon.zena';
+import {
+  LayoutContent,
+  mergeLayoutStyle,
+  renderOptionalIcon,
+  resolveLayoutContent,
+} from './common.zena';
+
+/** Trailing accessory accepted by a `ListItem`: text badge or custom view. */
+export type ListTrailing = String | LayoutContent;
+
+/** Data entry rendered in a `ListView` or `VirtualList`. */
+export class ListItem(id: String, label: String, description: String | null = null, icon: IconSource | null = null, trailing: ListTrailing | null = null, isDisabled: boolean = false)
+
+let listBoxOuterStyle = Style {
+  ...focusRingStyle,
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  overflowX: Overflow.Hidden,
+  overflowY: Overflow.Scroll,
+
+  useProp(backgroundProp, surfaceCanvas)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let rowBaseStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  gap: 8.0,
+  padding: { x: 10.0, y: 4.0 },
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  shrink: 0.0,
+
+  useProp(textColorProp, textPrimary)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+  }
+  When(selected) {
+    useProp(backgroundProp, itemBgSelected)
+    useProp(textColorProp, itemTextSelected)
+  }
+  When(disabled) {
+    cursor: Cursor.Default,
+
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let activeRowOutlineStyle = Style {
+  borderWidth: 1.0,
+
+  useProp(borderColorProp, borderFocus)
+};
+
+let rowLeftStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 8.0,
+  minWidth: px(0.0),
+  grow: 1.0,
+  shrink: 1.0,
+  overflow: Overflow.Hidden
+};
+
+let rowTextColStyle = Style {
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 1.0,
+  minWidth: px(0.0),
+  grow: 1.0,
+  shrink: 1.0,
+  overflow: Overflow.Hidden
+};
+
+let rowLabelStyle = Style {
+  fontWeight: 500,
+  whiteSpace: WhiteSpace.NoWrap,
+  textOverflow: TextOverflow.Ellipsis,
+  shrink: 1.0,
+
+  useProp(textSizeProp, fontSizeMd)
+};
+
+let rowDescStyle = Style {
+  fontWeight: 400,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let trailingBadgeStyle = Style {
+  padding: { x: 6.0, y: 2.0 },
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceSunken)
+  useProp(borderColorProp, borderDefault)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusSm)
+};
+
+let trailingBadgeTextStyle = Style {
+  fontWeight: 500,
+  whiteSpace: WhiteSpace.NoWrap,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+final class ListRowView extends View {
+  #item: ListItem;
+  #index: i32;
+  #heightPx: f32;
+  #isSelected: () => boolean;
+  #isActive: () => boolean;
+  #onRowDown: (index: i32, shift: boolean, mod: boolean, clickCount: u8) => void;
+
+  new(item: ListItem, index: i32, heightPx: f32, isSelected: () => boolean, isActive: () => boolean, onRowDown: (index: i32, shift: boolean, mod: boolean, clickCount: u8) => void) : #item = item, #index = index, #heightPx = heightPx, #isSelected = isSelected, #isActive = isActive, #onRowDown = onRowDown, super() {}
+
+  #rowStyle(): Style {
+    let sized = if (this.#heightPx > 0.0) {
+      Style { ...rowBaseStyle, height: px(this.#heightPx) };
+    } else {
+      rowBaseStyle;
+    };
+    if (this.#isActive()) {
+      return Style { ...sized, ...activeRowOutlineStyle };
+    }
+    return sized;
+  }
+
+  build(): TemplateInstance {
+    let item = this.#item;
+    let tr = item.trailing;
+    return @ui Box {
+      style: $(this.#rowStyle()),
+      role: Role.ListOption,
+      ariaLabel: item.label,
+      tags: $(if (item.isDisabled) {
+        if (this.#isSelected()) [disabled, selected] else [disabled];
+      } else if (this.#isSelected()) {
+        [selected];
+      } else {
+        [];
+      }),
+      onPointerDown: (event) => {
+        if (event.button == 0 as u8 && !item.isDisabled) {
+          let mod = event.modifiers.meta || event.modifiers.control;
+          this.#onRowDown(
+            this.#index,
+            event.modifiers.shift,
+            mod,
+            event.clickCount
+          );
+        }
+        return if (event.button == 0 as u8) {
+          Answer.StopPropagation;
+        } else {
+          Answer.Pass;
+        };
+      },
+
+      Box {
+        style: rowLeftStyle,
+
+        $(renderOptionalIcon(item.icon, IconSize.Sm))
+        Box {
+          style: rowTextColStyle,
+
+          Text(item.label) { style: rowLabelStyle }
+          $(if (item.description != null) {
+            @ui Text(item.description as String) { style: rowDescStyle };
+          } else {
+            null;
+          })
+        }
+      }
+      $(if (tr != null) {
+        if (tr is String) {
+          @ui Box {
+            style: trailingBadgeStyle,
+
+            Text(tr) { style: trailingBadgeTextStyle }
+          };
+        } else {
+          resolveLayoutContent(tr);
+        };
+      } else {
+        null;
+      })
+    };
+  }
+}
+
+final class IndexedListEntry {
+  index: i32;
+  item: ListItem;
+
+  new(this.index, this.item) {}
+}
+
+/**
+ * Shared selection + keyboard navigation helper for `VirtualList` and
+ * `ListView`.
+ */
+final class ListSelectionController {
+  var selection: SelectionModel<String>;
+  var items: Array<ListItem>;
+  var onSelect: ((selectedIds: GrowableArray<String>) => void) | null;
+  var onActivate: ((item: ListItem, index: i32) => void) | null;
+
+  new(this.selection, this.items, this.onSelect, this.onActivate) {}
+
+  static placeholder(): ListSelectionController {
+    let emptyItems: Array<ListItem> = [];
+    return new ListSelectionController(
+      new SelectionModel<String>(SelectionMode.Single),
+      emptyItems,
+      null,
+      null
+    );
+  }
+
+  orderedIds(): Array<String> {
+    let ids = new GrowableArray<String>(this.items.length);
+    for (let item in this.items) {
+      ids.push(item.id);
+    }
+    return ids.toArray();
+  }
+
+  activeIndex(): i32 {
+    if (let Some {value} = this.selection.active) {
+      for (let i in 0..this.items.length) {
+        if (this.items[i].id == value) {
+          return i;
+        }
+      }
+    }
+    return -1;
+  }
+
+  firstEnabledIndex(): i32 {
+    for (let i in 0..this.items.length) {
+      if (!this.items[i].isDisabled) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  lastEnabledIndex(): i32 {
+    var i = this.items.length - 1;
+    while (i >= 0) {
+      if (!this.items[i].isDisabled) {
+        return i;
+      }
+      i -= 1;
+    }
+    return -1;
+  }
+
+  stepEnabled(from: i32, delta: i32): i32 {
+    if (this.items.length == 0) {
+      return -1;
+    }
+    if (from < 0) {
+      return if (delta
+        >= 0) this.firstEnabledIndex() else this.lastEnabledIndex();
+    }
+    var cur = from + delta;
+    let step = if (delta >= 0) 1 else -1;
+    while (cur >= 0 && cur < this.items.length) {
+      if (!this.items[cur].isDisabled) {
+        return cur;
+      }
+      cur += step;
+    }
+    return from;
+  }
+
+  handlePointerSelect(index: i32, shift: boolean, mod: boolean, clickCount: u8): void {
+    if (index < 0 || index >= this.items.length) {
+      return;
+    }
+    let item = this.items[index];
+    if (item.isDisabled) {
+      return;
+    }
+    if (shift && this.selection.mode == SelectionMode.Multiple) {
+      this.selection.rangeTo(item.id, this.orderedIds(), mod);
+    } else if (mod) {
+      this.selection.toggle(item.id);
+    } else {
+      this.selection.click(item.id);
+    }
+    let cb = this.onSelect;
+    if (cb != null) {
+      cb(this.selection.selectedKeys());
+    }
+    if (clickCount == 2 as u8) {
+      let act = this.onActivate;
+      if (act != null) {
+        act(item, index);
+      }
+    }
+  }
+
+  handleKey(key: String, shift: boolean, mod: boolean, pageStep: i32): inline (true, i32) | inline (false, _) {
+    if (mod
+      && (key == 'a' || key == 'A')
+      && this.selection.mode == SelectionMode.Multiple) {
+      this.selection.selectAll(this.orderedIds());
+      let cb = this.onSelect;
+      if (cb != null) {
+        cb(this.selection.selectedKeys());
+      }
+      return (true, this.activeIndex());
+    }
+
+    if (key == 'Enter') {
+      let idx = this.activeIndex();
+      if (idx >= 0 && idx < this.items.length && !this.items[idx].isDisabled) {
+        let act = this.onActivate;
+        if (act != null) {
+          act(this.items[idx], idx);
+        }
+        return (true, idx);
+      }
+      return (false, _);
+    }
+
+    if (key == ' ') {
+      let idx = this.activeIndex();
+      if (idx >= 0 && idx < this.items.length && !this.items[idx].isDisabled) {
+        if (mod) {
+          this.selection.toggle(this.items[idx].id);
+        } else {
+          this.selection.click(this.items[idx].id);
+        }
+        let cb = this.onSelect;
+        if (cb != null) {
+          cb(this.selection.selectedKeys());
+        }
+        return (true, idx);
+      }
+      return (false, _);
+    }
+
+    let cur = this.activeIndex();
+    var target = -1;
+    if (key == 'ArrowDown') {
+      target = this.stepEnabled(cur, 1);
+    } else if (key == 'ArrowUp') {
+      target = this.stepEnabled(cur, -1);
+    } else if (key == 'Home') {
+      target = this.firstEnabledIndex();
+    } else if (key == 'End') {
+      target = this.lastEnabledIndex();
+    } else if (key == 'PageDown') {
+      let raw = if (cur < 0) 0 else cur + pageStep;
+      let clamped = if (raw
+        >= this.items.length) this.items.length - 1 else raw;
+      target = this.stepEnabled(clamped - 1, 1);
+    } else if (key == 'PageUp') {
+      let raw = if (cur < 0) 0 else cur - pageStep;
+      let clamped = if (raw < 0) 0 else raw;
+      target = this.stepEnabled(clamped + 1, -1);
+    } else {
+      return (false, _);
+    }
+
+    if (target < 0 || target >= this.items.length) {
+      return (true, -1);
+    }
+    let nextItem = this.items[target];
+    if (shift && this.selection.mode == SelectionMode.Multiple) {
+      this.selection.rangeTo(nextItem.id, this.orderedIds(), mod);
+    } else {
+      this.selection.click(nextItem.id);
+    }
+    let cb = this.onSelect;
+    if (cb != null) {
+      cb(this.selection.selectedKeys());
+    }
+    return (true, target);
+  }
+}
+
+function resolveSelectionModel(selection: SelectionModel<String> | null, mode: SelectionMode) {
+  return selection ?? new SelectionModel<String>(mode);
+}
+
+/**
+ * Windowed fixed-height scrollable list backed by `VirtualRange` and
+ * `SelectionModel`, rendering only visible rows + overscan between top and
+ * bottom spacer boxes.
+ */
+export class VirtualList extends View {
+  @signal var #items: Array<ListItem>;
+  @signal var #itemHeight: f64;
+  @signal var #viewportHeight: f64;
+  @signal var #overscan: i32;
+  @signal var #scrollY: f64 = 0.0;
+  @signal var #version: i32 = 0;
+  @signal var #ariaLabel: String;
+  @signal var #style: Style | null;
+
+  var #selection: SelectionModel<String>;
+  var #ctrl: ListSelectionController;
+  var #mountedInstance: TemplateInstance | null = null;
+
+  new(items: Array<ListItem> = [], itemHeight: f64 = 32.0, viewportHeight: f64 = 240.0, overscan: i32 = 2, selection: SelectionModel<String> | null = null, selectionMode: SelectionMode = SelectionMode.Multiple, onSelect: ((selectedIds: GrowableArray<String>) => void) | null = null, onActivate: ((item: ListItem, index: i32) => void) | null = null, ariaLabel: String = 'List', style: Style | null = null) : #items = items, #itemHeight = if (itemHeight
+    > 0.0) itemHeight else 32.0, #viewportHeight = if (viewportHeight
+    > 0.0) viewportHeight else 240.0, #overscan = if (overscan
+    >= 0) overscan else 0, #selection = resolveSelectionModel(
+    selection,
+    selectionMode
+  ), #ctrl = ListSelectionController.placeholder(), #ariaLabel = ariaLabel, #style = style, super() {
+    this.#ctrl = new ListSelectionController(
+      this.#selection,
+      this.#items,
+      onSelect,
+      onActivate
+    );
+  }
+
+  items: Array<ListItem> {
+    get {
+      return this.#items;
+    }
+    set(v) {
+      this.#items = v;
+      this.#ctrl.items = v;
+      this.#version += 1;
+    }
+  }
+
+  itemHeight: f64 {
+    get {
+      return this.#itemHeight;
+    }
+    set(v) {
+      if (v > 0.0) {
+        this.#itemHeight = v;
+      }
+    }
+  }
+
+  viewportHeight: f64 {
+    get {
+      return this.#viewportHeight;
+    }
+    set(v) {
+      if (v > 0.0) {
+        this.#viewportHeight = v;
+      }
+    }
+  }
+
+  overscan: i32 {
+    get {
+      return this.#overscan;
+    }
+    set(v) {
+      this.#overscan = if (v >= 0) v else 0;
+    }
+  }
+
+  /** Selection model governing single or multi-selection state. */
+  selection: SelectionModel<String> {
+    get {
+      return this.#selection;
+    }
+    set(v) {
+      this.#selection = v;
+      this.#ctrl.selection = v;
+      this.#version += 1;
+    }
+  }
+
+  onSelect: ((selectedIds: GrowableArray<String>) => void) | null {
+    get {
+      return this.#ctrl.onSelect;
+    }
+    set(v) {
+      this.#ctrl.onSelect = v;
+    }
+  }
+
+  onActivate: ((item: ListItem, index: i32) => void) | null {
+    get {
+      return this.#ctrl.onActivate;
+    }
+    set(v) {
+      this.#ctrl.onActivate = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  /** Latest `VirtualRange` window computed for the current scroll offset. */
+  currentRange(): VirtualRange {
+    return computeVirtualRange(
+      this.#items.length,
+      this.#itemHeight,
+      this.#scrollY,
+      this.#viewportHeight,
+      this.#overscan
+    );
+  }
+
+  /** Scroll to pixel offset `(0, y)` (clamped by host on next layout pass). */
+  scrollTo(y: f32): void {
+    let inst = this.#mountedInstance;
+    if (inst != null) {
+      inst.setScroll(0 as u32, 0.0, y);
+    } else {
+      let node = this.hostNode();
+      if (node != null) {
+        node.setScroll(0 as u32, 0.0, y);
+      }
+    }
+  }
+
+  #ensureIndexVisible(index: i32): void {
+    if (index < 0 || index >= this.#items.length) {
+      return;
+    }
+    let itemTop = (index as f64) * this.#itemHeight;
+    let itemBottom = itemTop + this.#itemHeight;
+    if (itemTop < this.#scrollY) {
+      this.scrollTo(itemTop as f32);
+      this.#scrollY = itemTop;
+    } else if (itemBottom > this.#scrollY + this.#viewportHeight) {
+      let nextY = itemBottom - this.#viewportHeight;
+      this.scrollTo(nextY as f32);
+      this.#scrollY = nextY;
+    }
+  }
+
+  #visibleEntries(range: VirtualRange): GrowableArray<IndexedListEntry> {
+    let out = new GrowableArray<IndexedListEntry>(range.visibleCount);
+    for (let i in range.startIndex..range.endIndex) {
+      out.push(new IndexedListEntry(i, this.#items[i]));
+    }
+    return out;
+  }
+
+  #effectiveOuterStyle(): Style {
+    let sized = Style {
+      ...listBoxOuterStyle,
+      height: px(this.#viewportHeight as f32)
+    };
+    return mergeLayoutStyle(sized, this.#style);
+  }
+
+  build(): TemplateInstance {
+    let inst = @ui Box {
+      style: $(this.#effectiveOuterStyle()),
+      focusable: true,
+      role: Role.ListBox,
+      ariaLabel: $(this.#ariaLabel),
+      onKey: (event) => {
+        if (!event.down) {
+          return KeyAnswer.Pass;
+        }
+        let mod = event.modifiers.meta || event.modifiers.control;
+        let pageRows = this.#viewportHeight / this.#itemHeight as i32;
+        let pageStep = if (pageRows > 1) pageRows else 1;
+        if (let (true, nextIdx) = this.#ctrl.handleKey(
+          event.key,
+          event.modifiers.shift,
+          mod,
+          pageStep
+        )) {
+          this.#version += 1;
+          if (nextIdx >= 0) {
+            this.#ensureIndexVisible(nextIdx);
+          }
+          return KeyAnswer.Used;
+        }
+        return KeyAnswer.Pass;
+      },
+
+      Box {
+        style: $(Style {
+          width: full,
+          height: px(this.currentRange().topSpacerPx as f32),
+          shrink: 0.0
+        })
+      }
+      $(repeat(
+        this.#visibleEntries(this.currentRange()),
+        (entry) => `${entry.index}:${entry.item.id}:${entry.item.label}`,
+        (entry) => new ListRowView(
+          entry.item,
+          entry.index,
+          this.#itemHeight as f32,
+          () => {
+            let _v = this.#version;
+            return this.#selection.isSelected(entry.item.id);
+          },
+          () => {
+            let _v = this.#version;
+            return if (let Some {value} = this.#selection.active) {
+              value == entry.item.id;
+            } else {
+              false;
+            };
+          },
+          (idx, shift, mod, clicks) => {
+            this.focusAt(0 as u32);
+            this.#ctrl.handlePointerSelect(idx, shift, mod, clicks);
+            this.#version += 1;
+          }
+        )
+      ))
+      Box {
+        style: $(Style {
+          width: full,
+          height: px(this.currentRange().bottomSpacerPx as f32),
+          shrink: 0.0
+        })
+      }
+    };
+    this.#mountedInstance = inst;
+    inst.watchScroll(
+      0 as u32,
+      (y, _reach) => {
+        unowned(
+          () => {
+            let yd = y as f64;
+            if (yd != this.#scrollY) {
+              this.#scrollY = yd;
+            }
+          }
+        );
+      }
+    );
+    inst.watchSize(
+      0 as u32,
+      (_w, h) => {
+        unowned(
+          () => {
+            let hd = h as f64;
+            if (hd > 0.0 && hd != this.#viewportHeight) {
+              this.#viewportHeight = hd;
+            }
+          }
+        );
+      }
+    );
+    return inst;
+  }
+
+  dispose(): void {
+    this.#mountedInstance = null;
+    super.dispose();
+  }
+}
+
+/**
+ * Scrollable selection list rendering all items directly with `SelectionModel`
+ * single/multi-selection and keyboard navigation.
+ */
+export class ListView extends View {
+  @signal var #items: Array<ListItem>;
+  @signal var #itemHeight: f32;
+  @signal var #version: i32 = 0;
+  @signal var #ariaLabel: String;
+  @signal var #style: Style | null;
+
+  var #selection: SelectionModel<String>;
+  var #ctrl: ListSelectionController;
+
+  new(items: Array<ListItem> = [], itemHeight: f32 = 32.0, selection: SelectionModel<String> | null = null, selectionMode: SelectionMode = SelectionMode.Multiple, onSelect: ((selectedIds: GrowableArray<String>) => void) | null = null, onActivate: ((item: ListItem, index: i32) => void) | null = null, ariaLabel: String = 'List', style: Style | null = null) : #items = items, #itemHeight = itemHeight, #selection = resolveSelectionModel(
+    selection,
+    selectionMode
+  ), #ctrl = ListSelectionController.placeholder(), #ariaLabel = ariaLabel, #style = style, super() {
+    this.#ctrl = new ListSelectionController(
+      this.#selection,
+      this.#items,
+      onSelect,
+      onActivate
+    );
+  }
+
+  items: Array<ListItem> {
+    get {
+      return this.#items;
+    }
+    set(v) {
+      this.#items = v;
+      this.#ctrl.items = v;
+      this.#version += 1;
+    }
+  }
+
+  itemHeight: f32 {
+    get {
+      return this.#itemHeight;
+    }
+    set(v) {
+      if (v > 0.0) {
+        this.#itemHeight = v;
+      }
+    }
+  }
+
+  selection: SelectionModel<String> {
+    get {
+      return this.#selection;
+    }
+    set(v) {
+      this.#selection = v;
+      this.#ctrl.selection = v;
+      this.#version += 1;
+    }
+  }
+
+  onSelect: ((selectedIds: GrowableArray<String>) => void) | null {
+    get {
+      return this.#ctrl.onSelect;
+    }
+    set(v) {
+      this.#ctrl.onSelect = v;
+    }
+  }
+
+  onActivate: ((item: ListItem, index: i32) => void) | null {
+    get {
+      return this.#ctrl.onActivate;
+    }
+    set(v) {
+      this.#ctrl.onActivate = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  build(): TemplateInstance {
+    let entries = new GrowableArray<IndexedListEntry>(this.#items.length);
+    for (let i in 0..this.#items.length) {
+      entries.push(new IndexedListEntry(i, this.#items[i]));
+    }
+    return @ui Box {
+      style: $(mergeLayoutStyle(listBoxOuterStyle, this.#style)),
+      focusable: true,
+      role: Role.ListBox,
+      ariaLabel: $(this.#ariaLabel),
+      onKey: (event) => {
+        if (!event.down) {
+          return KeyAnswer.Pass;
+        }
+        let mod = event.modifiers.meta || event.modifiers.control;
+        if (let (true, _) = this.#ctrl.handleKey(
+          event.key,
+          event.modifiers.shift,
+          mod,
+          5
+        )) {
+          this.#version += 1;
+          return KeyAnswer.Used;
+        }
+        return KeyAnswer.Pass;
+      },
+
+      $(repeat(
+        entries,
+        (entry) => `${entry.index}:${entry.item.id}:${entry.item.label}`,
+        (entry) => new ListRowView(
+          entry.item,
+          entry.index,
+          this.#itemHeight,
+          () => {
+            let _v = this.#version;
+            return this.#selection.isSelected(entry.item.id);
+          },
+          () => {
+            let _v = this.#version;
+            return if (let Some {value} = this.#selection.active) {
+              value == entry.item.id;
+            } else {
+              false;
+            };
+          },
+          (idx, shift, mod, clicks) => {
+            this.focusAt(0 as u32);
+            this.#ctrl.handlePointerSelect(idx, shift, mod, clicks);
+            this.#version += 1;
+          }
+        )
+      ))
+    };
+  }
+}

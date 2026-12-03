@@ -1,0 +1,327 @@
+import {growable} from 'zena:core';
+import {abs} from 'zena:math';
+import {suite, test} from 'zena:test';
+import {equal, greater, isFalse, isTrue} from 'zena:assert';
+import {
+  HighlightSpan,
+  Orientation,
+  Platform,
+  RovingFocus,
+  RovingKey,
+  Shortcut,
+  SplitLayoutModel,
+  SplitPaneSpec,
+  TypeaheadMatcher,
+  formatShortcutKeys,
+  fuzzyFilter,
+  fuzzyScore,
+  matchesShortcut,
+  parseShortcut,
+} from '../src/interaction.zena';
+
+function approx(a: f64, b: f64) {
+  isTrue(abs(a - b) < 0.001);
+}
+
+export let tests = suite(
+  'interaction models',
+  () => {
+    suite(
+      'RovingFocus',
+      () => {
+        test(
+          'wraps, skips disabled items, and enforces orientation',
+          () => {
+            let roving = new RovingFocus(5, Orientation.Horizontal, true, 0);
+            equal(roving.activeIndex, 0);
+            equal(roving.tabIndex(0), 0);
+            equal(roving.tabIndex(1), -1);
+
+            roving.setDisabled(1, true);
+            roving.setDisabled(4, true);
+
+            // Next skips disabled index 1 -> lands on 2
+            equal(roving.move(RovingKey.Next), 2);
+            equal(roving.move(RovingKey.Next), 3);
+            // Wraps past disabled 4 -> lands on 0
+            equal(roving.move(RovingKey.Next), 0);
+            // Prev wraps back past disabled 4 -> lands on 3
+            equal(roving.move(RovingKey.Prev), 3);
+            equal(roving.move(RovingKey.Home), 0);
+            equal(roving.move(RovingKey.End), 3);
+
+            // Disabling active item advances focus automatically
+            roving.setDisabled(3, true);
+            equal(roving.activeIndex, 0);
+
+            // Horizontal orientation ignores ArrowDown, handles ArrowRight
+            let ignored = roving.handleKeyName('ArrowDown');
+            if (let (true, _) = ignored) {
+              isTrue(false);
+            }
+            if (let (true, next) = roving.handleKeyName('ArrowRight')) {
+              equal(next, 2);
+            } else {
+              isTrue(false);
+            }
+          }
+        );
+
+        test(
+          'non-wrapping mode stops at boundaries and handles all-disabled groups',
+          () => {
+            let roving = new RovingFocus(3, Orientation.Vertical, false, 0);
+            roving.setDisabled(2, true);
+            equal(roving.move(RovingKey.Prev), 0);
+            equal(roving.move(RovingKey.Next), 1);
+            equal(roving.move(RovingKey.Next), 1);
+
+            roving.setDisabled(0, true);
+            roving.setDisabled(1, true);
+            equal(roving.activeIndex, -1);
+            equal(roving.move(RovingKey.Next), -1);
+
+            // Re-enabling an item restores focus
+            roving.setDisabled(1, false);
+            equal(roving.activeIndex, 1);
+          }
+        );
+      }
+    );
+
+    suite(
+      'TypeaheadMatcher',
+      () => {
+        test(
+          'refines incremental prefix, resets on timeout, cycles repeated chars, and skips disabled',
+          () => {
+            let labels = growable(
+              ['Apple', 'Apricot', 'Banana', 'Blueberry', 'Berry']
+            );
+            let matcher = new TypeaheadMatcher(500);
+
+            equal(matcher.matchIndex('a', 100, labels, -1), 0);
+            equal(matcher.buffer, 'a');
+
+            // Refining prefix keeps current item while it matches, then jumps to Apricot
+            equal(matcher.matchIndex('p', 200, labels, 0), 0);
+            equal(matcher.matchIndex('r', 300, labels, 0), 1);
+            equal(matcher.buffer, 'apr');
+
+            // After > 500ms timeout, buffer resets
+            equal(matcher.matchIndex('b', 900, labels, 1), 2);
+            equal(matcher.buffer, 'b');
+
+            // Repeated 'b' cycles across B* items, skipping disabled index 3
+            let isDisabled = (idx: i32) => idx == 3;
+            equal(matcher.matchIndex('b', 1000, labels, 2, isDisabled), 4);
+            equal(matcher.matchIndex('b', 1100, labels, 4, isDisabled), 2);
+
+            // Leading space on empty buffer does not trigger typeahead
+            matcher.reset();
+            equal(matcher.matchIndex(' ', 2000, labels, 0), -1);
+          }
+        );
+      }
+    );
+
+    suite(
+      'Shortcut parsing, matching, and formatting',
+      () => {
+        test(
+          'parses Mod/Ctrl/Alt/Shift/Meta shortcuts and rejects invalid specs',
+          () => {
+            if (let (true, s) = parseShortcut('Mod+Shift+P')) {
+              equal(s, new Shortcut('p', true, false, false, true, false));
+              isTrue(
+                matchesShortcut(
+                  s,
+                  { key: 'P', meta: true, shift: true },
+                  Platform.Mac
+                )
+              );
+              isFalse(
+                matchesShortcut(
+                  s,
+                  { key: 'P', control: true, shift: true },
+                  Platform.Mac
+                )
+              );
+              isTrue(
+                matchesShortcut(
+                  s,
+                  { key: 'p', control: true, shift: true },
+                  Platform.Other
+                )
+              );
+
+              let macCaps = formatShortcutKeys(s, Platform.Mac);
+              equal(macCaps.length, 3);
+              equal(macCaps[0], '⇧');
+              equal(macCaps[1], '⌘');
+              equal(macCaps[2], 'P');
+
+              let otherCaps = formatShortcutKeys(s, Platform.Other);
+              equal(otherCaps.length, 3);
+              equal(otherCaps[0], 'Ctrl');
+              equal(otherCaps[1], 'Shift');
+              equal(otherCaps[2], 'P');
+            } else {
+              isTrue(false);
+            }
+
+            // Literal '+' key and special keys
+            if (let (true, plus) = parseShortcut('Mod++')) {
+              equal(plus.key, '+');
+              isTrue(plus.mod);
+            } else {
+              isTrue(false);
+            }
+
+            if (let (true, esc) = parseShortcut('Esc')) {
+              equal(esc.key, 'Escape');
+              equal(formatShortcutKeys(esc, Platform.Mac)[0], '⎋');
+              equal(formatShortcutKeys(esc, Platform.Other)[0], 'Esc');
+            } else {
+              isTrue(false);
+            }
+
+            // Invalid specs
+            if (let (true, _) = parseShortcut('')) {
+              isTrue(false);
+            }
+            if (let (true, _) = parseShortcut('Mod+Shift')) {
+              isTrue(false);
+            }
+            if (let (true, _) = parseShortcut('Bogus+K')) {
+              isTrue(false);
+            }
+          }
+        );
+      }
+    );
+
+    suite(
+      'FuzzyMatch, fuzzyScore, and fuzzyFilter',
+      () => {
+        test(
+          'computes optimal scores, prefers word boundaries/contiguous runs, and emits UTF-8 spans',
+          () => {
+            if (let (true, m) = fuzzyScore('cp', 'CommandPalette')) {
+              equal(m.spans.length, 2);
+              equal(m.spans[0], new HighlightSpan(0, 1));
+              equal(m.spans[1], new HighlightSpan(7, 8));
+            } else {
+              isTrue(false);
+            }
+
+            // Contiguous prefix 'com' merges into one HighlightSpan(0, 3)
+            if (let (true, m) = fuzzyScore('com', 'CommandPalette')) {
+              equal(m.spans.length, 1);
+              equal(m.spans[0], new HighlightSpan(0, 3));
+            } else {
+              isTrue(false);
+            }
+
+            // Optimal alignment prefers contiguous 'open' in 'reopen file'
+            if (let (true, m) = fuzzyScore('open', 'reopen file')) {
+              equal(m.spans.length, 1);
+              equal(m.spans[0], new HighlightSpan(2, 6));
+            } else {
+              isTrue(false);
+            }
+
+            // Unicode candidate preserves exact UTF-8 byte offsets ('é' = 2 bytes)
+            if (let (true, m) = fuzzyScore('éx', 'caféx')) {
+              equal(m.spans.length, 1);
+              equal(m.spans[0], new HighlightSpan(3, 6));
+            } else {
+              isTrue(false);
+            }
+
+            // Word-boundary match ranks higher than scattered match
+            let items = growable(
+              ['x_f_x_o_x_o', 'foo_bar_baz', 'src/foo.zena', 'unrelated']
+            );
+            let ranked = fuzzyFilter('foo', items, (s) => s);
+            equal(ranked.length, 3);
+            equal(ranked[0].item, 'foo_bar_baz');
+            greater(ranked[0].score, ranked[2].score);
+            equal(ranked[2].item, 'x_f_x_o_x_o');
+
+            // Empty query returns all items in original order
+            let all = fuzzyFilter('', items, (s) => s);
+            equal(all.length, 4);
+            equal(all[0].item, 'x_f_x_o_x_o');
+          }
+        );
+      }
+    );
+
+    suite(
+      'SplitLayoutModel',
+      () => {
+        test(
+          'computes constrained sizes, redistributes drags, remembers collapsed ratios, and resets',
+          () => {
+            let model = new SplitLayoutModel(
+              growable(
+                [
+                  new SplitPaneSpec('sidebar', 1.0, 120.0, 400.0, true),
+                  new SplitPaneSpec('editor', 3.0, 200.0, 10000.0, false),
+                  new SplitPaneSpec('panel', 1.0, 100.0, 400.0, true)
+                ]
+              )
+            );
+
+            equal(model.paneCount, 3);
+            approx(model.ratio(0), 0.2);
+            approx(model.ratio(1), 0.6);
+            approx(model.ratio(2), 0.2);
+
+            let sizes = model.sizesPx(1008.0, 4.0);
+            // 1008 - 2*4 = 1000 available -> 200, 600, 200
+            approx(sizes[0], 200.0);
+            approx(sizes[1], 600.0);
+            approx(sizes[2], 200.0);
+
+            // Drag handle 0 right by 100px -> sidebar becomes 300, editor 500
+            isTrue(model.dragHandle(0, 100.0, 1008.0, 4.0));
+            let afterDrag = model.sizesPx(1008.0, 4.0);
+            approx(afterDrag[0], 300.0);
+            approx(afterDrag[1], 500.0);
+            approx(afterDrag[2], 200.0);
+
+            // Drag past maxPx (400) clamps sidebar to 400
+            isTrue(model.dragHandle(0, 500.0, 1008.0, 4.0));
+            let clamped = model.sizesPx(1008.0, 4.0);
+            approx(clamped[0], 400.0);
+            approx(clamped[1], 400.0);
+
+            // Non-collapsible pane refuses collapse
+            isFalse(model.collapse(1));
+
+            // Collapse sidebar remembers its ratio (0.4), frees space to editor & panel
+            isTrue(model.collapse(0));
+            isTrue(model.isCollapsed(0));
+            approx(model.ratio(0), 0.0);
+            let collapsedSizes = model.sizesPx(1008.0, 4.0);
+            approx(collapsedSizes[0], 0.0);
+            approx(collapsedSizes[1] + collapsedSizes[2], 1000.0);
+
+            // Expand sidebar restores its remembered 0.4 ratio
+            isTrue(model.expand(0));
+            isFalse(model.isCollapsed(0));
+            approx(model.ratio(0), 0.4);
+
+            // Reset restores initial 0.2 / 0.6 / 0.2 ratios
+            model.reset();
+            approx(model.ratio(0), 0.2);
+            approx(model.ratio(1), 0.6);
+            approx(model.ratio(2), 0.2);
+          }
+        );
+      }
+    );
+  }
+);

@@ -1,0 +1,1189 @@
+/**
+ * Host-independent UI interaction models for controls, menus, command palettes,
+ * and split-pane layouts: roving-tabindex focus, incremental typeahead search,
+ * keyboard shortcut parsing/matching/formatting, fuzzy scoring with highlight
+ * spans, and constrained multi-pane split sizing.
+ */
+
+import {HashSet} from 'zena:collections';
+import {StringIndex} from 'zena:core';
+import {isUnicodeWhitespace} from 'zena:string';
+
+/** Clamps `value` into `[low, high]`. */
+function clampF64(value: f64, low: f64, high: f64) {
+  return if (value < low) {
+    low;
+  } else if (value > high) {
+    high;
+  } else {
+    value;
+  };
+}
+
+/** Clamps `value` into `[low, high]`. */
+function clampI32(value: i32, low: i32, high: i32) {
+  return if (value < low) {
+    low;
+  } else if (value > high) {
+    high;
+  } else {
+    value;
+  };
+}
+
+// ---------------------------------------------------------------------------
+// RovingFocus
+// ---------------------------------------------------------------------------
+
+/** Axis along which arrow keys move roving focus. */
+export enum Orientation {
+  Horizontal,
+  Vertical,
+  Both
+}
+
+/** Logical navigation commands for `RovingFocus`. */
+export enum RovingKey {
+  Next,
+  Prev,
+  Home,
+  End
+}
+
+/**
+ * WAI-ARIA APG roving-tabindex navigation model for composite widgets such as
+ * toolbars, tab lists, radio groups, and menus.
+ */
+export final class RovingFocus {
+  orientation: Orientation;
+  wrap: boolean;
+  var #count: i32;
+  var #activeIndex: i32;
+  #disabled = new HashSet<i32>();
+
+  new(count: i32, this.orientation = Orientation.Vertical, this.wrap = true, initialIndex: i32 = 0) : #count = if (count
+    > 0) count else 0, #activeIndex = -1 {
+    if (this.#count > 0) {
+      this.#activeIndex = clampI32(initialIndex, 0, this.#count - 1);
+    }
+  }
+
+  /** Total number of items in the group. */
+  count: i32 {
+    get {
+      return this.#count;
+    }
+  }
+
+  /** Index of the currently active item, or `-1` when all items are disabled or empty. */
+  activeIndex: i32 {
+    get {
+      return this.#activeIndex;
+    }
+  }
+
+  /** Whether item `index` is disabled. */
+  isDisabled(index: i32): boolean {
+    return this.#disabled.has(index);
+  }
+
+  /** Returns `0` for the active roving item and `-1` for all other items. */
+  tabIndex(index: i32): i32 {
+    return if (index == this.#activeIndex && index >= 0) 0 else -1;
+  }
+
+  /** Updates the item count, pruning out-of-range disabled flags and repairing focus. */
+  setCount(count: i32): void {
+    this.#count = if (count > 0) count else 0;
+    let stale = new GrowableArray<i32>();
+    for (let idx in this.#disabled) {
+      if (idx < 0 || idx >= this.#count) {
+        stale.push(idx);
+      }
+    }
+    for (let idx in stale) {
+      this.#disabled.delete(idx);
+    }
+    if (this.#count == 0) {
+      this.#activeIndex = -1;
+      return;
+    }
+    if (this.#activeIndex < 0
+      || this.#activeIndex >= this.#count
+      || this.#disabled.has(this.#activeIndex)) {
+      this.#activeIndex = this.#firstEnabled();
+    }
+  }
+
+  /** Marks `index` disabled or enabled, advancing active focus if the active item was disabled. */
+  setDisabled(index: i32, disabled: boolean): void {
+    if (index < 0 || index >= this.#count) {
+      return;
+    }
+    if (disabled) {
+      this.#disabled.add(index);
+      if (this.#activeIndex == index) {
+        let next = this.#stepFrom(index, 1, true);
+        this.#activeIndex = if (next != index && !this.#disabled.has(next)) {
+          next;
+        } else {
+          -1;
+        };
+      }
+    } else {
+      this.#disabled.delete(index);
+      if (this.#activeIndex < 0) {
+        this.#activeIndex = index;
+      }
+    }
+  }
+
+  /** Focuses `index` directly if it is in range and enabled. */
+  setActive(index: i32): boolean {
+    if (index < 0 || index >= this.#count || this.#disabled.has(index)) {
+      return false;
+    }
+    this.#activeIndex = index;
+    return true;
+  }
+
+  /** Applies a roving navigation key and returns the resulting `activeIndex`. */
+  move(key: RovingKey): i32 {
+    if (this.#count == 0) {
+      this.#activeIndex = -1;
+      return -1;
+    }
+    let next = match (key) {
+      case RovingKey.Home: this.#firstEnabled()
+      case RovingKey.End: this.#lastEnabled()
+      case RovingKey.Next: {
+        if (this.#activeIndex < 0) {
+          this.#firstEnabled();
+        } else {
+          this.#stepFrom(this.#activeIndex, 1, this.wrap);
+        };
+      }
+      case RovingKey.Prev: {
+        if (this.#activeIndex < 0) {
+          this.#lastEnabled();
+        } else {
+          this.#stepFrom(this.#activeIndex, -1, this.wrap);
+        };
+      }
+    };
+    this.#activeIndex = next;
+    return next;
+  }
+
+  /** Maps a DOM/host key name (`'ArrowDown'`, `'Home'`, etc.) according to `orientation`. */
+  handleKeyName(keyName: String): inline (true, i32) | inline (false, _) {
+    if (keyName == 'Home') {
+      return (true, this.move(RovingKey.Home));
+    }
+    if (keyName == 'End') {
+      return (true, this.move(RovingKey.End));
+    }
+    let isHoriz = this.orientation == Orientation.Horizontal
+      || this.orientation == Orientation.Both;
+    let isVert = this.orientation == Orientation.Vertical
+      || this.orientation == Orientation.Both;
+    if (isHoriz && keyName == 'ArrowRight') {
+      return (true, this.move(RovingKey.Next));
+    }
+    if (isHoriz && keyName == 'ArrowLeft') {
+      return (true, this.move(RovingKey.Prev));
+    }
+    if (isVert && keyName == 'ArrowDown') {
+      return (true, this.move(RovingKey.Next));
+    }
+    if (isVert && keyName == 'ArrowUp') {
+      return (true, this.move(RovingKey.Prev));
+    }
+    return (false, _);
+  }
+
+  #firstEnabled(): i32 {
+    for (let i in 0..this.#count) {
+      if (!this.#disabled.has(i)) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  #lastEnabled(): i32 {
+    var i = this.#count - 1;
+    while (i >= 0) {
+      if (!this.#disabled.has(i)) {
+        return i;
+      }
+      i -= 1;
+    }
+    return -1;
+  }
+
+  #stepFrom(from: i32, delta: i32, allowWrap: boolean): i32 {
+    var cur = from;
+    for (let step in 0..this.#count) {
+      var candidate = cur + delta;
+      if (candidate < 0 || candidate >= this.#count) {
+        if (!allowWrap) {
+          return if (this.#disabled.has(from)) -1 else from;
+        }
+        candidate = if (candidate < 0) this.#count - 1 else 0;
+      }
+      cur = candidate;
+      if (!this.#disabled.has(cur)) {
+        return cur;
+      }
+    }
+    return if (this.#disabled.has(from)) -1 else from;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// TypeaheadMatcher
+// ---------------------------------------------------------------------------
+
+/** Whether every grapheme in `text` equals `first`. */
+function isAllSameChar(text: String, single: String) {
+  if (text.isEmpty || single.isEmpty) {
+    return false;
+  }
+  for (let g in text) {
+    if (g != single) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Whether every code point in `text` is Unicode whitespace. */
+function isAllWhitespace(text: String) {
+  for (let cp in text.codePoints) {
+    if (!isUnicodeWhitespace(cp)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Incremental prefix typeahead buffer with monotonic timestamp timeout reset
+ * for `Select`, `Menu`, `ListView`, and `TreeView`.
+ */
+export final class TypeaheadMatcher {
+  timeoutMs: i64;
+  var #buffer = '';
+  var #lastInputMs: i64 = -1;
+
+  new(timeoutMs: i64 = 500) : timeoutMs = if (timeoutMs
+    > 0) timeoutMs else 500 {}
+
+  /** Current lowercase prefix buffer. */
+  buffer: String {
+    get {
+      return this.#buffer;
+    }
+  }
+
+  /** Clears the buffered prefix and timestamp. */
+  reset(): void {
+    this.#buffer = '';
+    this.#lastInputMs = -1;
+  }
+
+  /** Appends `typed` to the buffer (clearing first if `timeoutMs` has elapsed). */
+  push(typed: String, nowMs: i64): String {
+    if (this.#lastInputMs >= 0 && nowMs - this.#lastInputMs > this.timeoutMs) {
+      this.#buffer = '';
+    }
+    this.#buffer = `${this.#buffer}${typed.toLowerCase()}`;
+    this.#lastInputMs = nowMs;
+    return this.#buffer;
+  }
+
+  /**
+   * Finds the next enabled label index matching the incremental prefix after
+   * typing `typed` at timestamp `nowMs`.
+   *
+   * Repeating the same single character cycles through subsequent items with
+   * that prefix; typing distinct characters refines the prefix from `startIndex`
+   * so the current item remains selected while it continues to match.
+   */
+  matchIndex(typed: String, nowMs: i64, labels: GrowableArray<String>, startIndex: i32 = -1, isDisabled: ((index: i32) => boolean) | null = null): i32 {
+    if (typed.isEmpty || labels.length == 0) {
+      return -1;
+    }
+    if (this.#lastInputMs >= 0 && nowMs - this.#lastInputMs > this.timeoutMs) {
+      this.#buffer = '';
+    }
+    if (this.#buffer.isEmpty && isAllWhitespace(typed)) {
+      return -1;
+    }
+
+    let lowerTyped = typed.toLowerCase();
+    let prevBuffer = this.#buffer;
+    this.#buffer = `${prevBuffer}${lowerTyped}`;
+    this.#lastInputMs = nowMs;
+
+    let repeatedSingle = !prevBuffer.isEmpty
+      && lowerTyped.indexAfter(lowerTyped.startIndex) == lowerTyped.endIndex
+      && isAllSameChar(this.#buffer, lowerTyped);
+
+    let prefix = if (repeatedSingle) lowerTyped else this.#buffer;
+    let count = labels.length;
+    let firstProbe = if (startIndex < 0) {
+      0;
+    } else if (repeatedSingle) {
+      (startIndex + 1) % count;
+    } else {
+      startIndex % count;
+    };
+
+    for (let offset in 0..count) {
+      let idx = (firstProbe + offset) % count;
+      if (isDisabled != null && isDisabled(idx)) {
+        continue;
+      }
+      if (labels[idx].toLowerCase().startsWith(prefix)) {
+        return idx;
+      }
+    }
+    return -1;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard Shortcuts
+// ---------------------------------------------------------------------------
+
+/** Target platform for resolving `Mod` and formatting shortcut keycaps. */
+export enum Platform {
+  Mac,
+  Other
+}
+
+/** Key event fields matched against a parsed `Shortcut`. */
+export type ShortcutKeyEvent = {key: String, shift?: boolean, control?: boolean, alt?: boolean, meta?: boolean};
+
+/**
+ * Parsed keyboard shortcut specification.
+ *
+ * `mod` represents the platform's primary command modifier (`meta` on macOS,
+ * `control` on Windows/Linux).
+ */
+export class Shortcut(key: String, mod: boolean = false, control: boolean = false, alt: boolean = false, shift: boolean = false, meta: boolean = false)
+
+/** Normalizes a key name or alias into a canonical form for matching. */
+function canonicalKeyName(raw: String) {
+  let lower = raw.toLowerCase();
+  return match (lower) {
+    case 'esc': 'Escape'
+    case 'escape': 'Escape'
+    case 'enter': 'Enter'
+    case 'return': 'Enter'
+    case 'tab': 'Tab'
+    case 'space': 'Space'
+    case 'spacebar': 'Space'
+    case ' ': 'Space'
+    case 'backspace': 'Backspace'
+    case 'bs': 'Backspace'
+    case 'del': 'Delete'
+    case 'delete': 'Delete'
+    case 'up': 'ArrowUp'
+    case 'arrowup': 'ArrowUp'
+    case 'down': 'ArrowDown'
+    case 'arrowdown': 'ArrowDown'
+    case 'left': 'ArrowLeft'
+    case 'arrowleft': 'ArrowLeft'
+    case 'right': 'ArrowRight'
+    case 'arrowright': 'ArrowRight'
+    case 'home': 'Home'
+    case 'end': 'End'
+    case 'pageup': 'PageUp'
+    case 'pgup': 'PageUp'
+    case 'pagedown': 'PageDown'
+    case 'pgdn': 'PageDown'
+    case 'plus': '+'
+    case 'minus': '-'
+    case _: {
+      // Canonicalize F1..F12 to uppercase and single ASCII letters to lowercase.
+      let bytes = lower.utf8;
+      if (bytes.length == 1) {
+        lower;
+      } else if (bytes.length >= 2
+        && bytes.length <= 3
+        && bytes[0] == 0x66 as u8
+        && bytes[1] >= 0x31 as u8
+        && bytes[1] <= 0x39 as u8) {
+        lower.asciiUpperCase();
+      } else {
+        raw;
+      };
+    }
+  };
+}
+
+/** Formats a canonical key name for display on a keycap (`Kbd` / `Menu`). */
+function displayKeycap(key: String, platform: Platform) {
+  let isMac = platform == Platform.Mac;
+  return match (key) {
+    case 'Enter': if (isMac) '↵' else 'Enter'
+    case 'Escape': if (isMac) '⎋' else 'Esc'
+    case 'Backspace': if (isMac) '⌫' else 'Backspace'
+    case 'Delete': if (isMac) '⌦' else 'Del'
+    case 'Tab': if (isMac) '⇥' else 'Tab'
+    case 'ArrowUp': '↑'
+    case 'ArrowDown': '↓'
+    case 'ArrowLeft': '←'
+    case 'ArrowRight': '→'
+    case 'Space': if (isMac) '␣' else 'Space'
+    case _: {
+      if (key.utf8.length == 1) {
+        key.asciiUpperCase();
+      } else {
+        key;
+      };
+    }
+  };
+}
+
+/**
+ * Parses a shortcut string such as `'Mod+K'`, `'Mod+Shift+P'`, `'Ctrl+Alt+Delete'`,
+ * `'Mod++'`, or `'Escape'`. Returns `(false, _)` if the specification is empty
+ * or lacks a key.
+ */
+export function parseShortcut(spec: String): inline (true, Shortcut) | inline (false, _) {
+  let trimmed = spec.trim();
+  if (trimmed.isEmpty) {
+    return (false, _);
+  }
+
+  // Split on '+' while allowing a literal '+' key at the end (e.g. 'Mod++' or '+').
+  let tokens = new GrowableArray<String>();
+  let bytes = trimmed.utf8;
+  let len = bytes.length;
+  var start = 0;
+  var i = 0;
+  while (i < len) {
+    if (bytes[i] == 0x2B as u8) {
+      if (i == start && i == len - 1) {
+        tokens.push('+');
+        start = len;
+        break;
+      }
+      if (i > start) {
+        let sIdx = trimmed.utf8.indexAt(start) ?? trimmed.startIndex;
+        let eIdx = trimmed.utf8.indexAt(i) ?? trimmed.endIndex;
+        tokens.push(trimmed.slice(sIdx, eIdx).trim());
+      }
+      start = i + 1;
+    }
+    i += 1;
+  }
+  if (start < len) {
+    let sIdx = trimmed.utf8.indexAt(start) ?? trimmed.startIndex;
+    tokens.push(trimmed.slice(sIdx, trimmed.endIndex).trim());
+  }
+
+  if (tokens.length == 0) {
+    return (false, _);
+  }
+
+  var mod = false;
+  var control = false;
+  var alt = false;
+  var shift = false;
+  var meta = false;
+  var key = '';
+
+  for (let idx in 0..tokens.length) {
+    let token = tokens[idx];
+    if (token.isEmpty) {
+      return (false, _);
+    }
+    let lower = token.toLowerCase();
+    let isLast = idx == tokens.length - 1;
+    if (!isLast) {
+      if (lower == 'mod' || lower == 'cmdorctrl' || lower == 'primary') {
+        mod = true;
+      } else if (lower == 'ctrl' || lower == 'control') {
+        control = true;
+      } else if (lower == 'alt' || lower == 'opt' || lower == 'option') {
+        alt = true;
+      } else if (lower == 'shift') {
+        shift = true;
+      } else if (lower == 'meta'
+        || lower == 'cmd'
+        || lower == 'command'
+        || lower == 'super') {
+        meta = true;
+      } else {
+        return (false, _);
+      }
+    } else {
+      // Last token must be a key, not a bare modifier.
+      if (lower == 'mod'
+        || lower == 'cmdorctrl'
+        || lower == 'primary'
+        || lower == 'ctrl'
+        || lower == 'control'
+        || lower == 'alt'
+        || lower == 'opt'
+        || lower == 'option'
+        || lower == 'shift'
+        || lower == 'meta'
+        || lower == 'cmd'
+        || lower == 'command'
+        || lower == 'super') {
+        return (false, _);
+      }
+      key = canonicalKeyName(token);
+    }
+  }
+
+  if (key.isEmpty) {
+    return (false, _);
+  }
+  return (true, new Shortcut(key, mod, control, alt, shift, meta));
+}
+
+/** Whether `event` matches `shortcut` on `platform`. */
+export function matchesShortcut(shortcut: Shortcut, event: ShortcutKeyEvent, platform: Platform = Platform.Mac): boolean {
+  let {shift = false, control = false, alt = false, meta = false} = event;
+  let needMeta = shortcut.meta || shortcut.mod && platform == Platform.Mac;
+  let needControl = shortcut.control
+    || shortcut.mod && platform != Platform.Mac;
+  if (shift != shortcut.shift
+    || control != needControl
+    || alt != shortcut.alt
+    || meta != needMeta) {
+    return false;
+  }
+  return canonicalKeyName(event.key) == shortcut.key;
+}
+
+/**
+ * Formats `shortcut` into display keycap tokens ordered for `platform`
+ * (e.g. `['⇧', '⌘', 'P']` on macOS, `['Ctrl', 'Shift', 'P']` elsewhere).
+ */
+export function formatShortcutKeys(shortcut: Shortcut, platform: Platform = Platform.Mac): GrowableArray<String> {
+  let out = new GrowableArray<String>();
+  let isMac = platform == Platform.Mac;
+  let hasMeta = shortcut.meta || shortcut.mod && isMac;
+  let hasControl = shortcut.control || shortcut.mod && !isMac;
+  if (isMac) {
+    if (hasControl) {
+      out.push('⌃');
+    }
+    if (shortcut.alt) {
+      out.push('⌥');
+    }
+    if (shortcut.shift) {
+      out.push('⇧');
+    }
+    if (hasMeta) {
+      out.push('⌘');
+    }
+  } else {
+    if (hasControl) {
+      out.push('Ctrl');
+    }
+    if (shortcut.alt) {
+      out.push('Alt');
+    }
+    if (shortcut.shift) {
+      out.push('Shift');
+    }
+    if (hasMeta) {
+      out.push('Meta');
+    }
+  }
+  out.push(displayKeycap(shortcut.key, platform));
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Fuzzy Matching
+// ---------------------------------------------------------------------------
+
+/** A matched UTF-8 byte offset span `[start, end)` in a candidate string. */
+export class HighlightSpan(start: i32, end: i32)
+
+/** Fuzzy match score and merged UTF-8 highlight spans for a candidate string. */
+export final class FuzzyMatch {
+  score: i32;
+  spans: GrowableArray<HighlightSpan>;
+
+  new(this.score, this.spans) {}
+}
+
+/** A matched item paired with its original index, score, and highlight spans. */
+export final class FuzzyResult<T> {
+  item: T;
+  index: i32;
+  score: i32;
+  spans: GrowableArray<HighlightSpan>;
+
+  new(this.item, this.index, this.score, this.spans) {}
+}
+
+/** A single Unicode scalar inside a string with its UTF-8 byte range and lowercase code point. */
+final class CharSlot {
+  start: i32;
+  end: i32;
+  cp: i32;
+  lowerCp: i32;
+
+  new(this.start, this.end, this.cp, this.lowerCp) {}
+}
+
+/** Whether `cp` is an ASCII uppercase letter. */
+function isAsciiUpper(cp: i32) {
+  return cp >= 0x41 && cp <= 0x5A;
+}
+
+/** Whether `cp` is an ASCII lowercase letter. */
+function isAsciiLower(cp: i32) {
+  return cp >= 0x61 && cp <= 0x7A;
+}
+
+/** Whether `cp` is a path/word separator that grants a fuzzy boundary bonus. */
+function isBoundarySeparator(cp: i32) {
+  return cp == 0x20
+    || cp == 0x2F
+    || cp == 0x5C
+    || cp == 0x5F
+    || cp == 0x2D
+    || cp == 0x2E
+    || cp == 0x3A;
+}
+
+/** Extracts scalar slots with exact UTF-8 byte offsets and lowercase code points. */
+function extractSlots(text: String) {
+  let slots = new GrowableArray<CharSlot>();
+  var cur = text.startIndex;
+  let end = text.endIndex;
+  while (cur != end) {
+    let next = text.scalarIndexAfter(cur);
+    let startByte = cur as i32;
+    let endByte = next as i32;
+    let cp = text.codePointAt(cur);
+    let lowerCp = if (isAsciiUpper(cp)) {
+      cp + 0x20;
+    } else if (cp >= 0x80) {
+      let lowered = text.slice(cur, next).toLowerCase();
+      lowered.codePointAt(lowered.startIndex);
+    } else {
+      cp;
+    };
+    slots.push(new CharSlot(startByte, endByte, cp, lowerCp));
+    cur = next;
+  }
+  return slots;
+}
+
+/** Merges contiguous matched slot indices into UTF-8 `HighlightSpan`s. */
+function buildSpans(slots: GrowableArray<CharSlot>, matchedIndices: GrowableArray<i32>) {
+  let spans = new GrowableArray<HighlightSpan>();
+  for (let slotIdx in matchedIndices) {
+    let slot = slots[slotIdx];
+    if (spans.length > 0 && spans[spans.length - 1].end == slot.start) {
+      let prev = spans[spans.length - 1];
+      spans[spans.length - 1] = new HighlightSpan(prev.start, slot.end);
+    } else {
+      spans.push(new HighlightSpan(slot.start, slot.end));
+    }
+  }
+  return spans;
+}
+
+/** Bonus score for matching `querySlot` at `candidateSlots[pos]`. */
+function positionBonus(qSlot: CharSlot, cSlots: GrowableArray<CharSlot>, pos: i32) {
+  var bonus = 16;
+  let cSlot = cSlots[pos];
+  if (pos == 0) {
+    bonus += 24;
+  } else {
+    let prev = cSlots[pos - 1];
+    if (isBoundarySeparator(prev.cp)) {
+      bonus += 20;
+    } else if (isAsciiLower(prev.cp) && isAsciiUpper(cSlot.cp)) {
+      bonus += 18;
+    }
+  }
+  if (qSlot.cp == cSlot.cp) {
+    bonus += 2;
+  }
+  return bonus;
+}
+
+/**
+ * Scores `query` against `candidate` using Zed/Obsidian-style fuzzy subsequence
+ * matching with word-boundary, camelCase, start-of-string, and consecutive-run
+ * bonuses. Returns `(false, _)` if `query` is not a subsequence of `candidate`.
+ */
+export function fuzzyScore(query: String, candidate: String): inline (true, FuzzyMatch) | inline (false, _) {
+  let trimmed = query.trim();
+  if (trimmed.isEmpty) {
+    return (true, new FuzzyMatch(0, new GrowableArray<HighlightSpan>()));
+  }
+
+  let qSlots = extractSlots(trimmed);
+  let cSlots = extractSlots(candidate);
+  let qLen = qSlots.length;
+  let cLen = cSlots.length;
+  if (qLen > cLen) {
+    return (false, _);
+  }
+
+  // Fast subsequence existence check before DP.
+  var checkQ = 0;
+  for (let i in 0..cLen) {
+    if (cSlots[i].lowerCp == qSlots[checkQ].lowerCp) {
+      checkQ += 1;
+      if (checkQ == qLen) {
+        break;
+      }
+    }
+  }
+  if (checkQ < qLen) {
+    return (false, _);
+  }
+
+  // Greedy fallback for very large strings to keep worst-case time linear.
+  if (qLen * cLen > 16384) {
+    let matched = new GrowableArray<i32>(qLen);
+    var score = 0;
+    var prevPos = -2;
+    var qi = 0;
+    for (let ci in 0..cLen) {
+      if (qi < qLen && cSlots[ci].lowerCp == qSlots[qi].lowerCp) {
+        score += positionBonus(qSlots[qi], cSlots, ci);
+        if (ci == prevPos + 1) {
+          score += 24;
+        } else if (prevPos >= 0) {
+          score -= (ci - prevPos - 1) * 3;
+        }
+        matched.push(ci);
+        prevPos = ci;
+        qi += 1;
+      }
+    }
+    score -= cLen;
+    return (true, new FuzzyMatch(score, buildSpans(cSlots, matched)));
+  }
+
+  // Optimal alignment DP over (qIdx, cIdx).
+  let negInf = -1000000000;
+  let totalCells = qLen * cLen;
+  let dp = new FixedArray<i32>(totalCells, negInf);
+  let parent = new FixedArray<i32>(totalCells, -1);
+
+  for (let c in 0..cLen) {
+    if (cSlots[c].lowerCp == qSlots[0].lowerCp) {
+      dp[c] = positionBonus(qSlots[0], cSlots, c) - c;
+    }
+  }
+
+  for (let q in 1..qLen) {
+    let rowBase = q * cLen;
+    let prevRowBase = (q - 1) * cLen;
+    var bestGapScore = negInf;
+    var bestGapCol = -1;
+
+    for (let c in q..cLen) {
+      let prevCol = c - 1;
+      let prevVal = dp[prevRowBase + prevCol];
+      if (prevVal > negInf) {
+        // Track best non-consecutive predecessor adjusted by gap distance (-3 per skipped char).
+        let candidateGap = prevVal + prevCol * 3;
+        if (candidateGap > bestGapScore) {
+          bestGapScore = candidateGap;
+          bestGapCol = prevCol;
+        }
+      }
+
+      if (cSlots[c].lowerCp == qSlots[q].lowerCp) {
+        let base = positionBonus(qSlots[q], cSlots, c);
+        var best = negInf;
+        var bestFrom = -1;
+
+        // Consecutive transition from (q - 1, c - 1).
+        if (prevVal > negInf) {
+          let consec = prevVal + base + 24;
+          best = consec;
+          bestFrom = prevCol;
+        }
+
+        // Non-consecutive transition with -3 per skipped char.
+        if (bestGapCol >= 0) {
+          let gapped = bestGapScore - (c - 1) * 3 + base;
+          if (gapped > best) {
+            best = gapped;
+            bestFrom = bestGapCol;
+          }
+        }
+
+        dp[rowBase + c] = best;
+        parent[rowBase + c] = bestFrom;
+      }
+    }
+  }
+
+  let lastRowBase = (qLen - 1) * cLen;
+  var bestScore = negInf;
+  var bestEnd = -1;
+  for (let c in qLen - 1..cLen) {
+    let val = dp[lastRowBase + c];
+    if (val > bestScore) {
+      bestScore = val;
+      bestEnd = c;
+    }
+  }
+  if (bestEnd < 0) {
+    return (false, _);
+  }
+
+  let reversed = new GrowableArray<i32>(qLen);
+  var curCol = bestEnd;
+  var curRow = qLen - 1;
+  while (curRow >= 0) {
+    reversed.push(curCol);
+    curCol = parent[curRow * cLen + curCol];
+    curRow -= 1;
+  }
+
+  let matched = new GrowableArray<i32>(qLen);
+  var k = reversed.length - 1;
+  while (k >= 0) {
+    matched.push(reversed[k]);
+    k -= 1;
+  }
+
+  // Penalize candidate length slightly so shorter exact matches rank highest.
+  let finalScore = bestScore - cLen;
+  return (true, new FuzzyMatch(finalScore, buildSpans(cSlots, matched)));
+}
+
+/**
+ * Filters and ranks `items` by `fuzzyScore(query, textOf(item))` in descending
+ * score order, preserving original order on ties.
+ */
+export function fuzzyFilter<T>(query: String, items: GrowableArray<T>, textOf: (item: T) => String): GrowableArray<FuzzyResult<T>> {
+  let raw = new GrowableArray<FuzzyResult<T>>();
+  let order = new GrowableArray<i32>();
+  for (let i in 0..items.length) {
+    let item = items[i];
+    if (let (true, m) = fuzzyScore(query, textOf(item))) {
+      order.push(raw.length);
+      raw.push(new FuzzyResult<T>(item, i, m.score, m.spans));
+    }
+  }
+  order.sort(
+    (a, b) => {
+      let ra = raw[a];
+      let rb = raw[b];
+      if (ra.score != rb.score) {
+        return rb.score - ra.score;
+      }
+      return ra.index - rb.index;
+    }
+  );
+  let sorted = new GrowableArray<FuzzyResult<T>>(order.length);
+  for (let idx in order) {
+    sorted.push(raw[idx]);
+  }
+  return sorted;
+}
+
+// ---------------------------------------------------------------------------
+// SplitLayoutModel
+// ---------------------------------------------------------------------------
+
+/** Clamps `minPx` to be non-negative. */
+function normalizedMinPx(minPx: f64) {
+  return if (minPx < 0.0) 0.0 else minPx;
+}
+
+/** Clamps `maxPx` to be at least the non-negative `minPx`. */
+function normalizedMaxPx(minPx: f64, maxPx: f64) {
+  let lo = normalizedMinPx(minPx);
+  return if (maxPx < lo) lo else maxPx;
+}
+
+/** Configuration for one pane inside a `SplitLayoutModel`. */
+export final class SplitPaneSpec {
+  id: String;
+  initialRatio: f64;
+  minPx: f64;
+  maxPx: f64;
+  collapsible: boolean;
+
+  new(this.id, initialRatio: f64 = 1.0, minPx: f64 = 40.0, maxPx: f64 = 1000000000.0, this.collapsible = false) : initialRatio = if (initialRatio
+    > 0.0) initialRatio else 1.0, minPx = normalizedMinPx(
+    minPx
+  ), maxPx = normalizedMaxPx(minPx, maxPx) {}
+}
+
+/**
+ * Multi-pane split layout sizing model supporting proportional ratios, min/max
+ * pixel constraints, handle drag redistribution, pane collapse/restore memory,
+ * and reset to defaults.
+ */
+export final class SplitLayoutModel {
+  #specs: GrowableArray<SplitPaneSpec>;
+  #ratios = new GrowableArray<f64>();
+  #collapsed = new GrowableArray<boolean>();
+  #restoreRatios = new GrowableArray<f64>();
+
+  new(specs: GrowableArray<SplitPaneSpec>) : #specs = specs.toArray() {
+    this.#initFromSpecs();
+  }
+
+  /** Number of panes in this split container. */
+  paneCount: i32 {
+    get {
+      return this.#specs.length;
+    }
+  }
+
+  /** Current normalized ratio of pane `index` (`0.0` when collapsed). */
+  ratio(index: i32): f64 requires (index >= 0 && index < this.paneCount) {
+    return this.#ratios[index];
+  }
+
+  /** Whether pane `index` is currently collapsed. */
+  isCollapsed(index: i32): boolean
+    requires (index >= 0 && index < this.paneCount)
+  {
+    return this.#collapsed[index];
+  }
+
+  /**
+   * Computes pixel sizes for all panes inside `totalPx`, subtracting
+   * `handlePx` for each splitter gap between adjacent panes.
+   *
+   * Collapsed panes receive `0.0`. Visible panes honor `[minPx, maxPx]` while
+   * distributing remaining space proportionally to their ratios.
+   */
+  sizesPx(totalPx: f64, handlePx: f64 = 0.0): GrowableArray<f64> {
+    let n = this.#specs.length;
+    let sizes = new GrowableArray<f64>(n);
+    if (n == 0) {
+      return sizes;
+    }
+    let gapTotal = if (n > 1 && handlePx > 0.0) {
+      (n - 1 as f64) * handlePx;
+    } else {
+      0.0;
+    };
+    let available = if (totalPx > gapTotal) totalPx - gapTotal else 0.0;
+
+    let locked = new GrowableArray<boolean>(n);
+    for (let i in 0..n) {
+      sizes.push(0.0);
+      locked.push(this.#collapsed[i]);
+    }
+
+    // Iteratively clamp panes that hit minPx or maxPx and redistribute the remainder.
+    for (let pass in 0..n) {
+      var lockedSum = 0.0;
+      var freeRatioSum = 0.0;
+      for (let i in 0..n) {
+        if (locked[i]) {
+          lockedSum += sizes[i];
+        } else {
+          freeRatioSum += this.#ratios[i];
+        }
+      }
+      let remaining = if (available > lockedSum) available - lockedSum else 0.0;
+      if (freeRatioSum <= 0.0) {
+        break;
+      }
+
+      var clampedAny = false;
+      for (let i in 0..n) {
+        if (locked[i]) {
+          continue;
+        }
+        let spec = this.#specs[i];
+        let raw = remaining * (this.#ratios[i] / freeRatioSum);
+        if (raw < spec.minPx) {
+          sizes[i] = spec.minPx;
+          locked[i] = true;
+          clampedAny = true;
+        } else if (raw > spec.maxPx) {
+          sizes[i] = spec.maxPx;
+          locked[i] = true;
+          clampedAny = true;
+        } else {
+          sizes[i] = raw;
+        }
+      }
+      if (!clampedAny) {
+        break;
+      }
+    }
+    return sizes;
+  }
+
+  /**
+   * Redistributes pixel space across the splitter handle at `handleIndex`
+   * (between pane `handleIndex` and pane `handleIndex + 1`, skipping collapsed
+   * neighbors) by `deltaPx`. Returns true if pane ratios changed.
+   */
+  dragHandle(handleIndex: i32, deltaPx: f64, totalPx: f64, handlePx: f64 = 0.0): boolean {
+    let n = this.#specs.length;
+    if (handleIndex < 0 || handleIndex >= n - 1 || deltaPx == 0.0) {
+      return false;
+    }
+
+    var leftIdx = handleIndex;
+    while (leftIdx >= 0 && this.#collapsed[leftIdx]) {
+      leftIdx -= 1;
+    }
+    var rightIdx = handleIndex + 1;
+    while (rightIdx < n && this.#collapsed[rightIdx]) {
+      rightIdx += 1;
+    }
+    if (leftIdx < 0 || rightIdx >= n) {
+      return false;
+    }
+
+    let sizes = this.sizesPx(totalPx, handlePx);
+    let leftSize = sizes[leftIdx];
+    let rightSize = sizes[rightIdx];
+    let pairTotal = leftSize + rightSize;
+    if (pairTotal <= 0.0) {
+      return false;
+    }
+
+    let leftSpec = this.#specs[leftIdx];
+    let rightSpec = this.#specs[rightIdx];
+
+    let minLeft = if (leftSpec.minPx > pairTotal - rightSpec.maxPx) {
+      leftSpec.minPx;
+    } else {
+      pairTotal - rightSpec.maxPx;
+    };
+    let maxLeft = if (leftSpec.maxPx < pairTotal - rightSpec.minPx) {
+      leftSpec.maxPx;
+    } else {
+      pairTotal - rightSpec.minPx;
+    };
+    if (minLeft > maxLeft) {
+      return false;
+    }
+
+    let nextLeft = clampF64(leftSize + deltaPx, minLeft, maxLeft);
+    let nextRight = pairTotal - nextLeft;
+    if (nextLeft == leftSize) {
+      return false;
+    }
+
+    let pairRatio = this.#ratios[leftIdx] + this.#ratios[rightIdx];
+    this.#ratios[leftIdx] = pairRatio * (nextLeft / pairTotal);
+    this.#ratios[rightIdx] = pairRatio * (nextRight / pairTotal);
+    this.#normalizeVisibleRatios();
+    return true;
+  }
+
+  /**
+   * Collapses pane `index`, remembering its pre-collapse ratio for `expand`.
+   * Fails if the pane is not collapsible, already collapsed, or is the last visible pane.
+   */
+  collapse(index: i32): boolean {
+    if (index < 0 || index >= this.#specs.length) {
+      return false;
+    }
+    if (!this.#specs[index].collapsible || this.#collapsed[index]) {
+      return false;
+    }
+    var visibleCount = 0;
+    for (let i in 0..this.#specs.length) {
+      if (!this.#collapsed[i]) {
+        visibleCount += 1;
+      }
+    }
+    if (visibleCount <= 1) {
+      return false;
+    }
+
+    this.#restoreRatios[index] = this.#ratios[index];
+    this.#collapsed[index] = true;
+    this.#ratios[index] = 0.0;
+    this.#normalizeVisibleRatios();
+    return true;
+  }
+
+  /** Restores a collapsed pane to its remembered ratio, scaling other visible panes down. */
+  expand(index: i32): boolean {
+    if (index < 0 || index >= this.#specs.length || !this.#collapsed[index]) {
+      return false;
+    }
+    let saved = clampF64(this.#restoreRatios[index], 0.05, 0.9);
+    let otherScale = 1.0 - saved;
+    for (let i in 0..this.#specs.length) {
+      if (!this.#collapsed[i]) {
+        this.#ratios[i] = this.#ratios[i] * otherScale;
+      }
+    }
+    this.#collapsed[index] = false;
+    this.#ratios[index] = saved;
+    this.#normalizeVisibleRatios();
+    return true;
+  }
+
+  /** Toggles collapse state of pane `index`. */
+  toggleCollapse(index: i32): boolean {
+    if (index < 0 || index >= this.#specs.length) {
+      return false;
+    }
+    return if (this.#collapsed[index]) {
+      this.expand(index);
+    } else {
+      this.collapse(index);
+    };
+  }
+
+  /** Resets all panes to uncollapsed state with their normalized initial ratios. */
+  reset(): void {
+    this.#initFromSpecs();
+  }
+
+  #initFromSpecs(): void {
+    this.#ratios.clear();
+    this.#collapsed.clear();
+    this.#restoreRatios.clear();
+    var sum = 0.0;
+    for (let spec in this.#specs) {
+      sum += spec.initialRatio;
+    }
+    let denom = if (sum > 0.0) sum else 1.0;
+    for (let spec in this.#specs) {
+      let r = spec.initialRatio / denom;
+      this.#ratios.push(r);
+      this.#collapsed.push(false);
+      this.#restoreRatios.push(r);
+    }
+  }
+
+  #normalizeVisibleRatios(): void {
+    var sum = 0.0;
+    for (let i in 0..this.#specs.length) {
+      if (!this.#collapsed[i]) {
+        sum += this.#ratios[i];
+      }
+    }
+    if (sum <= 0.0) {
+      return;
+    }
+    for (let i in 0..this.#specs.length) {
+      if (!this.#collapsed[i]) {
+        this.#ratios[i] = this.#ratios[i] / sum;
+      }
+    }
+  }
+}

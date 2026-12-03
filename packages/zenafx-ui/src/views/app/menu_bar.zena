@@ -1,0 +1,747 @@
+/**
+ * Horizontal application menu bar (`MenuBar`) with click-to-open,
+ * hover-to-switch while open, `ArrowLeft`/`ArrowRight` bar traversal, and
+ * `MenuPanel` dropdowns on `OverlayTier.Menu`.
+ */
+
+import {HashMap} from 'zena:collections';
+import {Option, none} from 'zena:core';
+import {Effect, signal, unowned} from 'zena:signals';
+import {Node} from 'zenafx:host/scene';
+import {
+  Align,
+  Axis,
+  Box,
+  Cursor,
+  FlagAttribute,
+  KeyAnswer,
+  KeyEvent,
+  OverlayAnchor,
+  OverlayDismissReason,
+  OverlayHandle,
+  OverlaySpec,
+  OverlayTier,
+  Placement,
+  Role,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  WhiteSpace,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  disabled,
+  expanded,
+  full,
+  gte,
+  hovered,
+  lte,
+  openOverlay,
+  prefersHighContrast,
+  px,
+  repeat,
+  selected,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {
+  Orientation,
+  Platform,
+  RovingFocus,
+  RovingKey,
+} from '../../interaction.zena';
+import {
+  Density,
+  controlHeightMd,
+  densityStyle,
+} from '../../tokens/density.zena';
+import {transparent} from '../../tokens/palette.zena';
+import {
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  fontSizeSm,
+  itemBgActive,
+  itemBgHover,
+  radiusSm,
+  surfaceChrome,
+  systemTheme,
+  textDisabled,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {MenuEntry, MenuPanel} from './menu.zena';
+
+/** Top-level menu entry inside a `MenuBar`. */
+export final class MenuBarMenu {
+  id: String;
+  label: String;
+  items: Array<MenuEntry>;
+  disabled: boolean;
+
+  new(this.id, this.label, this.items, this.disabled = false) {}
+}
+
+/** Construct a top-level `MenuBarMenu` entry. */
+export function menuBarItem(id: String, label: String, items: Array<MenuEntry>, disabled: boolean = false): MenuBarMenu {
+  return new MenuBarMenu(id, label, items, disabled);
+}
+
+let menuBarContainerStyle = Style {
+  axis: Axis.Column,
+  align: Align.Stretch,
+  width: full,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceChrome)
+  useProp(textColorProp, textPrimary)
+};
+
+let menuBarRowStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 2.0,
+  padding: { x: 8.0, y: 4.0 },
+  shrink: 0.0,
+
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 6.0, y: 2.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 10.0, y: 6.0 } }
+};
+
+let menuBarHairlineStyle = Style {
+  width: full,
+  height: px(1.0),
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderSubtle)
+  When(prefersHighContrast) {
+    useProp(backgroundProp, borderStrong)
+  }
+};
+
+let menuBarTriggerStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  padding: { x: 10.0, y: 5.0 },
+  shrink: 0.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+
+  useProp(cornerRadiusProp, radiusSm)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+  }
+  When(selected) {
+    useProp(backgroundProp, itemBgHover)
+  }
+  When(expanded) {
+    useProp(backgroundProp, itemBgActive)
+  }
+  When(disabled) { cursor: Cursor.Default, background: transparent }
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 8.0, y: 3.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 12.0, y: 7.0 } }
+};
+
+let menuBarTriggerTextStyle = Style {
+  fontWeight: 500,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+  unselectable: true,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let menuBarTriggerDisabledStyle = Style {
+  ...menuBarTriggerTextStyle,
+
+  useProp(textColorProp, textDisabled)
+};
+
+final class IndexedBarMenu {
+  index: i32;
+  menu: MenuBarMenu;
+
+  new(this.index, this.menu) {}
+}
+
+final class MenuBarTrigger extends View {
+  @signal var menu: MenuBarMenu;
+  @signal var isOpen: boolean;
+  @signal var isFocusedItem: boolean;
+  var #onEnterTrigger: (() => void) | null;
+  var #onLeaveTrigger: (() => void) | null;
+  var #onDownTrigger: (() => void) | null;
+  var #onFocusTrigger: (() => void) | null;
+  var #onRegister: ((v: MenuBarTrigger) => void) | null;
+
+  new(menu: MenuBarMenu = new MenuBarMenu(
+    '',
+    '',
+    []
+  ), isOpen: boolean = false, isFocusedItem: boolean = false, onEnterTrigger: (() => void) | null = null, onLeaveTrigger: (() => void) | null = null, onDownTrigger: (() => void) | null = null, onFocusTrigger: (() => void) | null = null, onRegister: ((v: MenuBarTrigger) => void) | null = null) : menu = menu, isOpen = isOpen, isFocusedItem = isFocusedItem, #onEnterTrigger = onEnterTrigger, #onLeaveTrigger = onLeaveTrigger, #onDownTrigger = onDownTrigger, #onFocusTrigger = onFocusTrigger, #onRegister = onRegister, super() {
+    if (onRegister != null) {
+      onRegister(this);
+    }
+  }
+
+  onEnterTrigger: (() => void) | null {
+    get {
+      return this.#onEnterTrigger;
+    }
+    set(v) {
+      this.#onEnterTrigger = v;
+    }
+  }
+
+  onLeaveTrigger: (() => void) | null {
+    get {
+      return this.#onLeaveTrigger;
+    }
+    set(v) {
+      this.#onLeaveTrigger = v;
+    }
+  }
+
+  onDownTrigger: (() => void) | null {
+    get {
+      return this.#onDownTrigger;
+    }
+    set(v) {
+      this.#onDownTrigger = v;
+    }
+  }
+
+  onFocusTrigger: (() => void) | null {
+    get {
+      return this.#onFocusTrigger;
+    }
+    set(v) {
+      this.#onFocusTrigger = v;
+    }
+  }
+
+  onRegister: ((v: MenuBarTrigger) => void) | null {
+    get {
+      return this.#onRegister;
+    }
+    set(v) {
+      this.#onRegister = v;
+      if (v != null) {
+        v(this);
+      }
+    }
+  }
+
+  focusTrigger(): boolean {
+    return this.focusAt(0 as u32);
+  }
+
+  #tags(): Array<FlagAttribute> {
+    let out = new GrowableArray<FlagAttribute>();
+    if (this.menu.disabled) {
+      out.push(disabled);
+    }
+    if (this.isOpen) {
+      out.push(expanded);
+    }
+    if (this.isFocusedItem && !this.menu.disabled) {
+      out.push(selected);
+    }
+    return out;
+  }
+
+  build(): TemplateInstance {
+    let m = this.menu;
+    return @ui Box {
+      style: menuBarTriggerStyle,
+      focusable: !m.disabled,
+      role: Role.MenuItem,
+      ariaLabel: $(m.label),
+      tags: $(this.#tags()),
+      onEnter: () => {
+        let cb = this.#onEnterTrigger;
+        if (cb != null) {
+          cb();
+        }
+      },
+      onLeave: () => {
+        let cb = this.#onLeaveTrigger;
+        if (cb != null) {
+          cb();
+        }
+      },
+      onDown: () => {
+        if (!this.menu.disabled) {
+          let cb = this.#onDownTrigger;
+          if (cb != null) {
+            cb();
+          }
+        }
+      },
+      onFocus: () => {
+        let cb = this.#onFocusTrigger;
+        if (cb != null) {
+          cb();
+        }
+      },
+
+      Text(
+        $(m.label)
+      ) {
+        style: $(if (m.disabled) menuBarTriggerDisabledStyle else menuBarTriggerTextStyle)
+      }
+    };
+  }
+}
+
+/**
+ * Horizontal menu strip (`Role.MenuBar`) with click-to-open dropdowns,
+ * hover-to-switch while open, and full WAI-ARIA APG keyboard traversal.
+ */
+export class MenuBar extends View {
+  @signal var #menus: Array<MenuBarMenu>;
+  @signal var #theme: Style | null;
+  @signal var #density: Option<Density>;
+  @signal var #style: Style | null;
+  @signal var #ariaLabel: String;
+  @signal var #activeMenuIndex: i32 = -1;
+  @signal var #focusedBarIndex: i32 = 0;
+
+  var #platform: Platform;
+  var #onSelect: ((menuId: String, itemId: String) => void) | null;
+  var #roving = new RovingFocus(0, Orientation.Horizontal, true, 0);
+  var #lastMenusRef: Array<MenuBarMenu> | null = null;
+  var #triggers = new HashMap<i32, MenuBarTrigger>();
+
+  var #hoveredIndex: i32 = -1;
+  var #suppressedIndex: i32 = -1;
+  var #openLastOnMount: boolean = false;
+  var #syncEffect: Effect | null = null;
+  var #handle: OverlayHandle | null = null;
+  var #activePanel: MenuPanel | null = null;
+  var #renderedMenuIndex: i32 = -1;
+  var #showToken: i32 = 0;
+
+  new(menus: Array<MenuBarMenu> = [], onSelect: ((menuId: String, itemId: String) => void) | null = null, theme: Style | null = null, density: Option<Density> = none, style: Style | null = null, ariaLabel: String = 'Application Menu', platform: Platform = Platform.Mac) : #menus = menus, #onSelect = onSelect, #theme = theme, #density = density, #style = style, #ariaLabel = ariaLabel, #platform = platform, super() {
+    this.#syncRoving();
+  }
+
+  menus: Array<MenuBarMenu> {
+    get {
+      return this.#menus;
+    }
+    set(v) {
+      this.#menus = v;
+    }
+  }
+
+  onSelect: ((menuId: String, itemId: String) => void) | null {
+    get {
+      return this.#onSelect;
+    }
+    set(v) {
+      this.#onSelect = v;
+    }
+  }
+
+  theme: Style | null {
+    get {
+      return this.#theme;
+    }
+    set(v) {
+      this.#theme = v;
+    }
+  }
+
+  density: Option<Density> {
+    get {
+      return this.#density;
+    }
+    set(v) {
+      this.#density = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  ariaLabel: String {
+    get {
+      return this.#ariaLabel;
+    }
+    set(v) {
+      this.#ariaLabel = v;
+    }
+  }
+
+  platform: Platform {
+    get {
+      return this.#platform;
+    }
+    set(v) {
+      this.#platform = v;
+    }
+  }
+
+  activeMenuIndex: i32 {
+    get {
+      return this.#activeMenuIndex;
+    }
+  }
+
+  close(): void {
+    this.#activeMenuIndex = -1;
+  }
+
+  refresh(): void {
+    super.refresh();
+    if (this.#syncEffect == null) {
+      this.#syncEffect = new Effect(
+        () => {
+          this.#syncOpenMenu();
+        }
+      );
+    }
+  }
+
+  dispose(): void {
+    let eff = this.#syncEffect;
+    if (eff != null) {
+      this.#syncEffect = null;
+      eff.dispose();
+    }
+    this.#closeCurrentOverlay();
+    this.#triggers.clear();
+    super.dispose();
+  }
+
+  #syncRoving(): void {
+    let cur = this.#menus;
+    if (this.#lastMenusRef === cur) {
+      return;
+    }
+    this.#lastMenusRef = cur;
+    this.#roving = new RovingFocus(cur.length, Orientation.Horizontal, true, 0);
+    for (let i in 0..cur.length) {
+      if (cur[i].disabled) {
+        this.#roving.setDisabled(i, true);
+      }
+    }
+    if (this.#roving.activeIndex >= 0
+      && this.#roving.isDisabled(this.#roving.activeIndex)) {
+      this.#roving.move(RovingKey.Home);
+    }
+    this.#focusedBarIndex = this.#roving.activeIndex;
+  }
+
+  #effectiveBarStyle(): Style {
+    let explicitTheme = this.#theme;
+    var composed = explicitTheme ?? Style {};
+    if (let Some {value} = this.#density) {
+      let dens = densityStyle(value);
+      composed = Style { ...composed, ...dens };
+    }
+    composed = Style { ...composed, ...menuBarContainerStyle };
+    let extra = this.#style;
+    if (extra != null) {
+      composed = Style { ...composed, ...extra };
+    }
+    return composed;
+  }
+
+  #indexedMenus(): GrowableArray<IndexedBarMenu> {
+    this.#syncRoving();
+    let cur = this.#menus;
+    let out = new GrowableArray<IndexedBarMenu>(cur.length);
+    for (let i in 0..cur.length) {
+      out.push(new IndexedBarMenu(i, cur[i]));
+    }
+    return out;
+  }
+
+  #focusTrigger(idx: i32): void {
+    if (let (true, trig) = this.#triggers.get(idx)) {
+      trig.focusTrigger();
+    }
+  }
+
+  #closeCurrentOverlay(): void {
+    this.#showToken += 1;
+    this.#renderedMenuIndex = -1;
+    let h = this.#handle;
+    if (h != null) {
+      this.#handle = null;
+      this.#activePanel = null;
+      h.close();
+    }
+  }
+
+  #openMenuAt(idx: i32, focusLast: boolean = false): void {
+    let cur = this.#menus;
+    if (idx < 0 || idx >= cur.length || cur[idx].disabled) {
+      return;
+    }
+    this.#suppressedIndex = -1;
+    this.#openLastOnMount = focusLast;
+    this.#roving.setActive(idx);
+    this.#focusedBarIndex = idx;
+    this.#activeMenuIndex = idx;
+  }
+
+  #navigateOpenMenu(delta: i32): void {
+    let key = if (delta >= 0) RovingKey.Next else RovingKey.Prev;
+    let next = this.#roving.move(key);
+    if (next >= 0) {
+      this.#openMenuAt(next, false);
+    }
+  }
+
+  #handleTriggerDown(idx: i32): void {
+    if (this.#suppressedIndex == idx) {
+      this.#suppressedIndex = -1;
+      return;
+    }
+    if (this.#activeMenuIndex == idx) {
+      this.#activeMenuIndex = -1;
+      return;
+    }
+    this.#openMenuAt(idx, false);
+  }
+
+  #handleTriggerEnter(idx: i32): void {
+    this.#hoveredIndex = idx;
+    let cur = this.#menus;
+    if (idx < 0 || idx >= cur.length || cur[idx].disabled) {
+      return;
+    }
+    if (this.#activeMenuIndex >= 0 && this.#activeMenuIndex != idx) {
+      this.#openMenuAt(idx, false);
+    }
+  }
+
+  #handleTriggerLeave(idx: i32): void {
+    if (this.#hoveredIndex == idx) {
+      this.#hoveredIndex = -1;
+    }
+  }
+
+  #handleBarKey(event: KeyEvent): KeyAnswer {
+    if (!event.down) {
+      return KeyAnswer.Pass;
+    }
+    this.#syncRoving();
+    let key = event.key;
+
+    if (key == 'ArrowRight'
+      || key == 'ArrowLeft'
+      || key == 'Home'
+      || key == 'End') {
+      if (let (true, next) = this.#roving.handleKeyName(key)) {
+        this.#focusedBarIndex = next;
+        this.#focusTrigger(next);
+        if (this.#activeMenuIndex >= 0) {
+          this.#openMenuAt(next, false);
+        }
+      }
+      return KeyAnswer.Used;
+    }
+
+    if (key == 'ArrowDown' || key == 'Enter' || key == ' ') {
+      let target = if (this.#focusedBarIndex >= 0) this.#focusedBarIndex else 0;
+      this.#openMenuAt(target, false);
+      return KeyAnswer.Used;
+    }
+
+    if (key == 'ArrowUp') {
+      let target = if (this.#focusedBarIndex >= 0) this.#focusedBarIndex else 0;
+      this.#openMenuAt(target, true);
+      return KeyAnswer.Used;
+    }
+
+    if (key == 'Escape' && this.#activeMenuIndex >= 0) {
+      let restoreIdx = this.#activeMenuIndex;
+      this.#activeMenuIndex = -1;
+      this.#focusTrigger(restoreIdx);
+      return KeyAnswer.Used;
+    }
+
+    return KeyAnswer.Pass;
+  }
+
+  #syncOpenMenu(): void {
+    let wantIdx = this.#activeMenuIndex;
+    let curMenus = this.#menus;
+    let themeVal = this.#theme ?? systemTheme;
+    let densityVal = this.#density;
+
+    unowned(
+      () => {
+        if (wantIdx < 0 || wantIdx >= curMenus.length) {
+          this.#closeCurrentOverlay();
+          return;
+        }
+
+        let targetMenu = curMenus[wantIdx];
+        if (targetMenu.disabled) {
+          this.#closeCurrentOverlay();
+          return;
+        }
+
+        if (this.#renderedMenuIndex == wantIdx && this.#handle != null) {
+          let existing = this.#activePanel;
+          if (existing != null) {
+            existing.items = targetMenu.items;
+            existing.theme = themeVal;
+            existing.density = densityVal;
+          }
+          return;
+        }
+
+        this.#closeCurrentOverlay();
+        this.#showToken += 1;
+        let token = this.#showToken;
+        this.#renderedMenuIndex = wantIdx;
+
+        var anchorNode: Node | null = null;
+        if (let (true, trig) = this.#triggers.get(wantIdx)) {
+          anchorNode = trig.hostNode();
+        }
+        anchorNode = anchorNode ?? this.hostNode();
+
+        let focusLast = this.#openLastOnMount;
+        this.#openLastOnMount = false;
+
+        let panel = new MenuPanel(
+          targetMenu.items,
+          themeVal,
+          densityVal,
+          null,
+          targetMenu.label,
+          this.#platform,
+          true,
+          false,
+          false,
+          focusLast,
+          (itemId) => {
+            let cb = this.#onSelect;
+            if (cb != null) {
+              cb(targetMenu.id, itemId);
+            }
+          },
+          (restoreFocus) => {
+            if (token != this.#showToken) {
+              return;
+            }
+            this.#activeMenuIndex = -1;
+            if (restoreFocus) {
+              this.#focusTrigger(wantIdx);
+            }
+          },
+          () => {
+            if (token != this.#showToken) {
+              return;
+            }
+            this.#activeMenuIndex = -1;
+          },
+          (delta) => {
+            this.#navigateOpenMenu(delta);
+          }
+        );
+        this.#activePanel = panel;
+
+        let spec = new OverlaySpec(
+          OverlayTier.Menu,
+          some(
+            new OverlayAnchor(
+              0 as u32,
+              Placement.BottomStart,
+              2.0,
+              0.0,
+              true,
+              true
+            )
+          ),
+          false,
+          none,
+          true,
+          true
+        );
+
+        this.#handle = openOverlay(
+          panel,
+          spec,
+          anchorNode,
+          (reason) => {
+            if (token != this.#showToken) {
+              return;
+            }
+            if (reason == OverlayDismissReason.OutsideClick
+              && this.#hoveredIndex == wantIdx) {
+              this.#suppressedIndex = wantIdx;
+            }
+            this.#closeCurrentOverlay();
+            this.#activeMenuIndex = -1;
+            if (reason == OverlayDismissReason.Escape) {
+              this.#focusTrigger(wantIdx);
+            }
+          }
+        );
+        panel.focusMenu();
+      }
+    );
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#effectiveBarStyle()),
+      role: Role.MenuBar,
+      ariaLabel: $(this.#ariaLabel),
+      onKey: (e) => this.#handleBarKey(e),
+
+      Box {
+        style: menuBarRowStyle,
+
+        $(repeat(
+          this.#indexedMenus(),
+          (item) => `${item.index}:${item.menu.id}`,
+          (item) => {
+            let idx = item.index;
+            return @ui MenuBarTrigger {
+              menu: item.menu,
+              isOpen: $(this.#activeMenuIndex == idx),
+              isFocusedItem: $(this.#focusedBarIndex == idx),
+              onEnterTrigger: () => {
+                this.#handleTriggerEnter(idx);
+              },
+              onLeaveTrigger: () => {
+                this.#handleTriggerLeave(idx);
+              },
+              onDownTrigger: () => {
+                this.#handleTriggerDown(idx);
+              },
+              onFocusTrigger: () => {
+                this.#roving.setActive(idx);
+                this.#focusedBarIndex = idx;
+              },
+              onRegister: (v) => {
+                this.#triggers[idx] = v;
+              }
+            };
+          }
+        ))
+      }
+      Box { style: menuBarHairlineStyle }
+    };
+  }
+}
