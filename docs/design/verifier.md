@@ -301,7 +301,17 @@ After the loop the verifier knows `i <= limit` from the invariant and
 invariant it would know only the second.
 
 A range loop needs no invariant for its index: in the body of
-`for (let i in lo..hi)` the verifier assumes `lo <= i && i < hi`.
+`for (let i in lo..hi)` the verifier assumes `lo <= i && i < hi`. The
+same can hold for a loop over an array, where lowering makes it a
+count from zero to the array's length and not a call of an iterator.
+Where termination is checked ([Termination](#termination)), a loop
+the compiler made as a count needs no `decreases` either: the count
+ends.
+
+A loop forgets only what it may change. A variable the loop does not
+assign is no parameter of the header, so it keeps its value, and a
+field keeps what is known of it unless the loop's body, or a function
+called in it, may write the field.
 
 ### Calls
 
@@ -331,6 +341,13 @@ clause ([Termination](#termination)). Without one the verifier treats
 a call as an unknown function of its arguments: two calls with equal
 arguments are equal, and nothing else is known.
 
+Unfolding a recursive function has to stop somewhere. The verifier
+unfolds a fixed number of levels, and below that the call is the
+unknown function again. Dafny and F\* call the number fuel. A proof
+that needs more levels says so with a lemma or an assertion, which is
+an edit the author can see, where a larger default would make every
+question about the function larger.
+
 ## The theory
 
 The verifier models ZIR's values, which are WebAssembly's.
@@ -345,19 +362,32 @@ The verifier models ZIR's values, which are WebAssembly's.
   version. A condition that depends on a float computation is reported
   as not proved.
 - **References** are members of one unbounded set, with `null`, and a
-  function from each non-null reference to its class.
+  function from each non-null reference to its class. An allocation
+  gives a reference that differs from every reference there was
+  ([Objects the body made](#objects-the-body-made)).
 - **Immutable fields**, and so records, tuples and case classes, are
   functions of the reference. No call or assignment changes them, and
   an allocation produces a reference whose fields are the values
-  given.
+  given. In the solver such a field is a map that is never stored
+  into, which costs what an unknown function costs: a value for each
+  read, and equal values for equal references.
 - **Mutable fields** are one map per field declaration, from reference
   to value. An assignment `a.count = v` produces a new map that differs
   at `a`. A later read of `b.count` then gives `v` if `b` is `a` and
   the old value otherwise, which is how two names for one object are
   handled. The key is the field's declaration, so a read through a
   subclass uses the same map.
-- **Arrays** are a map from reference to contents and a length. An
-  immutable array's contents never change.
+- **Arrays** are a map from reference to contents and a length, and
+  the three kinds of array cost differently:
+  - an `ImmutableArray`'s contents and length are functions of the
+    reference, as an immutable field is;
+  - a `FixedArray`'s length is such a function too, and its contents
+    are one map per element type from a reference and an index to the
+    element. An element assignment changes the map at one place, and
+    a call forgets it as it forgets a mutable field;
+  - a `GrowableArray` is a class over a `FixedArray` and a length
+    field, and is read as that class. What its clauses can say about
+    its contents is open ([Open questions](#open-questions)).
 - **Module variables** declared `var` are one value each, changed by
   assignment and forgotten after a call that may assign them.
 - **Strings** are values with equality. Two different literals are
@@ -425,6 +455,25 @@ A dispatched call is verified against the clauses of the declaration
 the call names. Each override is verified against the inherited
 clauses and its own. Together these make the proof of the caller hold
 whichever override runs.
+
+### Objects the body made
+
+An object the body allocated differs from every object there was
+before, so a write to it changes nothing the function was given, and a
+write to anything else does not change it. The verifier says this at
+the allocation: the new reference is unequal to each reference the
+body holds at that point. A reference the body reads later, out of a
+field that was written before the allocation, is an older object too.
+Saying that needs a record of which objects exist at each point, and
+is left until a proof needs it.
+
+While such an object has not left the body (it has not been stored in
+a field, passed to a call or returned), no callee can reach it, and
+its fields keep their values across calls. The verifier can go
+further for it and keep its fields as plain values, one per field,
+with no map at all. Compilers call this scalar replacement, and the
+optimizer's escape analysis is the same question. It is worth doing
+when the questions about maps become the slow ones, and not before.
 
 ### Other tasks
 
@@ -1107,6 +1156,62 @@ could depend on one: no narrowing from a `static requires`, and no
 cast without its check. A `static` condition would be a claim that
 some other command may or may not have checked.
 
+### An override with clauses of its own
+
+A verifier can let an override state its own `requires` and `ensures`,
+and prove two implications for it: the inherited `requires` implies
+the override's, and the override's `ensures` implies the inherited
+one. Dafny checks a method against the trait method it implements this
+way. That lets an override accept more than the method it overrides.
+
+Here an override takes on the inherited clauses, may add `ensures`,
+and may not add `requires` ([Overrides](#overrides)). The two
+implications then hold by how the clauses are put together, and there
+is nothing to prove beyond the override's body. What is lost is an
+override that accepts more, which a caller holding the base type could
+not use anyway.
+
+### Ghost fields and mathematical collections
+
+Dafny specifies a growable array by a field that exists only for
+proofs, a mathematical sequence of its elements, and writes every
+clause of `push` and `get` about that sequence. The clauses are short,
+and the proof that the buffer and the sequence agree stays inside the
+class.
+
+Two parts of that come apart. A field or a value that exists only for
+proofs is within this design: a `static` condition is never run, so
+nothing in one has to be something a program can compute
+([Proof-only code](#proof-only-code)). What is not taken is how Dafny
+proves conditions about such values: sequences, sets and unbounded
+integers as theories of the solver, with quantifiers instantiated by
+matching patterns, which is what makes a proof fail after an unrelated
+edit ([Quantifiers](#quantifiers)).
+[Two kinds of condition](#two-kinds-of-condition) sends an obligation
+that needs those to a proof assistant.
+
+A collection's clauses cannot be of that second kind, because every
+caller of `push` has an obligation that reads them. They have to be
+written in what the built-in solver decides. See "What a collection's
+clauses can say" under [Open questions](#open-questions).
+
+### A heap split by ownership
+
+Verifiers for Rust, such as Creusot, get most of their framing from
+the type system: a mutable borrow is the only way to reach what it
+borrows, so a write through it changes nothing else, and no map of the
+heap is needed.
+
+Zena's ownership does not replace the maps, since most objects are not
+owned. It can add facts about the ones that are, and the plan is to
+take those facts once fields and calls are done
+([Open questions](#open-questions), "What an `Own` says"). The limits
+are two. A `Borrow<R>` is not exclusive: two borrows of one resource
+can be live at once, which is what ownership.md means by "Zena has no
+exclusivity". And an `Own<R>` is the only reference to its object only
+while the object has never been disowned: `adopt` gives an `Own` back
+and leaves every `Unmanaged<R>` copy where it was.
+
 ### Callee bodies
 
 The verifier could read the body of a callee that cannot be
@@ -1170,7 +1275,120 @@ library.
   of strings. Both are large, and neither is planned for the built-in
   solver.
 - **Absence of traps.** Proving that an index is in bounds, or a cast
-  succeeds, would let the compiler remove those checks too.
+  succeeds, would let the compiler remove those checks too. These
+  would be obligations of their own kind, reported apart from the
+  clauses an author wrote and asked for by a flag, since most code
+  does not want a report for every index. An addition that wraps is
+  not one of them: it is defined behavior
+  ([Integers as mathematical integers](#integers-as-mathematical-integers)).
+- **What a collection's clauses can say.** `push` on a `GrowableArray`
+  should promise that the length grew by one, that the last element is
+  the one pushed, and that the others are as they were. The first two
+  are ordinary conditions. The third is about every index. Three ways
+  to say it:
+  - a field that exists only for proofs and holds the contents as a
+    sequence, with `static` clauses about it:
+    `static ensures (this.view == old(this.view).push(value))`
+    ([Ghost fields and mathematical
+    collections](#ghost-fields-and-mathematical-collections)). The
+    solver can read such a sequence as a map and a length, which it
+    has, as long as a clause only reads an element, takes the length,
+    and replaces, adds or removes one element. Those need no
+    quantifier. Joining two sequences, or saying one is a permutation
+    of another, is of the second kind;
+  - a bounded quantifier ([Quantifiers](#quantifiers)), which is the
+    only one of the three that can also be an unmarked clause that
+    runs;
+  - the verifier knowing the standard collections as it knows fields,
+    with nothing written in their source.
+
+  The first reads best and keeps the proof that the buffer agrees with
+  the sequence inside the class. It needs proof-only fields and a
+  sequence type, which are not designed.
+
+- **What an `Own` says.** An `Own<R>` of an object that was never
+  disowned is the only reference to it, apart from borrows, and a
+  borrow lives in a parameter or a local and nowhere else
+  (ownership.md, "Borrowing"). Two facts follow that the maps do not
+  give. Two `Own` values are two objects. And a call that is handed
+  neither the `Own` nor a borrow of it cannot write the object's
+  fields, whatever its write bound says of other objects, so what was
+  known of them holds after the call. An `await` is the exception,
+  since another task may hold a borrow.
+
+  Both rest on "never disowned", which is a fact about the object's
+  past that a parameter's type does not show. Three ways to have it:
+  - a resource class says whether it can be disowned, and the facts
+    hold for the classes that cannot. This is a declaration, so a
+    package verified alone can rely on it for a class it exports;
+  - the compiler finds the classes that `disown` is ever called with.
+    That is exact for a whole program and for a class a package does
+    not export, and says nothing of an exported class, which a client
+    may disown. It is the same split as open and closed classes
+    (library-proofs.md);
+  - an `Unmanaged<R>` can be used only while its object's flag says
+    `disowned`. A copy left behind by `adopt` is then dead, and an
+    `Own` is the only usable reference whatever the object's past. The
+    flag is an ordinary field, so the verifier can prove such a check
+    and a build can drop the proved ones.
+
+  Decided (2026-12-04): resource classes stay disownable, so the first
+  way is not taken. The third is deferred. It can be built as a
+  wrapper class when something needs it, with no change to
+  `Unmanaged`.
+
+  The direction is the one Rust takes with `unsafe`. `disown` and
+  `adopt` are expected in a few small libraries, such as a cache that
+  takes resources in and lends them, or a utility that keeps a worker
+  running, and each is checked inside and reasoned about at its edge.
+  That sharpens the second way: what matters for a class is not
+  whether it is ever disowned, and is whether an `Unmanaged<R>` of it
+  ever leaves the library that disowned it. Where none does, every
+  reference outside that library is an `Own` or a borrow, and the two
+  facts hold there.
+
+- **Proving a library that disowns.** There are three things to show.
+  - **No `Unmanaged<R>` gets out.** The type is in no exported
+    signature and no public field, and no value of it is passed to a
+    function outside the library. This is a check on types and
+    visibility, for the checker or a lint, and needs no solver.
+  - **`adopt` and release happen once.** `adopt` throws when the flag
+    is not `disowned`. With that written as a `requires` on the flag,
+    and the flag's changes as `ensures`, "this `adopt` cannot throw"
+    is an obligation at each call like any other. A class that keeps
+    one disowned resource in a field can be proved this way. A
+    collection of them needs more: that every element is disowned and
+    that no two are one object are conditions on every index, held
+    between the collection's methods, so they wait for class
+    invariants and bounded quantifiers.
+  - **An `Own` it hands out is the only one.** This is the library's
+    promise, and a client states nothing: it takes the `Own` to mean
+    what the type says. A cache that lends a resource for longer than
+    a call hands out an `Own` of a wrapper, and disposing the wrapper
+    gives the resource back, so the checker's rule that an `Own` is
+    released once is what returns it. Inside, the cache keeps whether
+    the resource is out in a field, hands it out only when it is not,
+    and the wrapper's disposal is the one thing that clears the field.
+    Those are conditions on the cache's own methods, proved in the
+    cache. A second request while the resource is out is the cache's
+    to answer, by waiting, by returning nothing, or by throwing.
+
+  Where the container can itself be a resource whose methods consume
+  a child, as `Resource<C>` is, the checker already enforces all of
+  this and there is nothing to prove. What is left for the verifier is
+  what has no lexical owner: a global cache, a task that runs for the
+  life of the program.
+
+- **Termination measures.** `decreases (e)` takes one integer. Dafny
+  also takes several, compared in order, and orders a sequence by its
+  length and a data structure by its parts. Whether a function over a
+  sealed class needs more than `decreases (depth)` with a depth the
+  author passes is not known until lemmas are written.
+- **Declared write bounds on an open method.** Today's plan for a
+  dispatched call is all or nothing: `readonly`, or forget everything.
+  See "Finer write bounds" above. A `modifies` clause on every open
+  method of a package's API is the other end, and more to write than
+  the language asks for anywhere else.
 - **Class invariants.** A condition that holds of an object between
   its methods (refinement-types.md, "`where` on a class declaration")
   is a clause the verifier would assume at entry to each method and
@@ -1199,8 +1417,11 @@ library.
 6. Casts to refinements as obligations, and predicates as assumptions,
    once refinement types exist.
 7. Mutable state: arrays and unknown functions in the solver; field
-   maps, the set of fields a function may write, objects that have not
-   left the body, and `await` in the verifier.
+   maps, the set of fields a function may write, and `await` in the
+   verifier; then new objects that differ from the ones there were and
+   keep their fields until they leave the body; then the contents and
+   lengths of `ImmutableArray` and `FixedArray`, with the index of a
+   range or array loop known to be in bounds.
 8. Builds that verify: the rules under [Builds](#builds), the proof
    cache, narrowing from a `static requires`, and proved casts without
    their checks.
@@ -1210,7 +1431,7 @@ library.
    `readonly` as the bound on a dispatched call, one proof per body of a
    generic function, and proofs shared between programs.
 10. Lemmas, `decreases`, proof-only statements, and unfolding of
-    recursive pure functions.
+    recursive pure functions to a fixed depth.
 11. Bounded quantifiers over arrays.
 
 Steps 1 and 2 need nothing from the compiler. Steps 3 and 9 depend on
