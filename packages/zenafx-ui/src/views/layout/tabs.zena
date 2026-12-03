@@ -1,0 +1,657 @@
+/**
+ * Tabbed navigation and panel containers (`Tabs`, `TabItem`, `TabPanel`)
+ * supporting `Underline`, `Pill`, and IDE `Document` variants, unsaved dirty
+ * dots, close buttons, `RovingFocus` keyboard arrow traversal, and lazy
+ * subtree preservation via `cacheBy`.
+ */
+
+import {HashMap} from 'zena:collections';
+import {signal} from 'zena:signals';
+import {Orientation, RovingFocus} from '../../interaction.zena';
+import {
+  Align,
+  Axis,
+  Box,
+  Cursor,
+  Justify,
+  KeyAnswer,
+  Role,
+  Slot,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  WhiteSpace,
+  backgroundProp,
+  borderColorProp,
+  cornerRadiusProp,
+  disabled,
+  full,
+  gte,
+  hovered,
+  lte,
+  pressed,
+  px,
+  repeat,
+  selected,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+  cacheBy,
+} from '../../ui.zena';
+import {controlHeightMd} from '../../tokens/density.zena';
+import {
+  accentFillSolid,
+  borderSubtle,
+  focusRingStyle,
+  fontSizeSm,
+  itemBgActive,
+  itemBgHover,
+  radiusFull,
+  radiusMd,
+  radiusSm,
+  shadowSm,
+  surfaceCanvas,
+  surfaceChrome,
+  surfaceRaised,
+  surfaceSunken,
+  textDisabled,
+  textMuted,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {iconClose} from '../../icons/paths.zena';
+import {Icon, IconSize, IconSource} from '../media/icon.zena';
+import {
+  HairlineRule,
+  LayoutContent,
+  mergeLayoutStyle,
+  renderOptionalIcon,
+  resolveLayoutContent,
+} from './common.zena';
+
+/** Visual presentation of a `Tabs` bar. */
+export enum TabVariant {
+  /** Clean line tabs with a bottom 2px accent indicator on the active tab. */
+  Underline,
+  /** Rounded pill segments inside a recessed `surfaceSunken` track. */
+  Pill,
+  /** IDE editor document tabs with top accent bar, dirty dot, and close button. */
+  Document
+}
+
+/** Whether arrow-key traversal activates tabs automatically or requires `Enter`/`Space`. */
+export enum TabActivation {
+  Automatic,
+  Manual
+}
+
+/** Definition of one tab and optional cached panel content inside `Tabs`. */
+export class TabItem(id: String, label: String, content: LayoutContent | null = null, icon: IconSource | null = null, dirty: boolean = false, closable: boolean = false, isDisabled: boolean = false)
+
+let tabsOuterStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let underlineListStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 2.0,
+  padding: { x: 8.0, y: 0.0 },
+  shrink: 0.0
+};
+
+let pillListStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 2.0,
+  padding: { all: 3.0 },
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceSunken)
+  useProp(cornerRadiusProp, radiusMd)
+};
+
+let documentListStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Stretch,
+  gap: 0.0,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceChrome)
+};
+
+let underlineTabStyle = Style {
+  ...focusRingStyle,
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 6.0,
+  padding: { x: 10.0, y: 8.0 },
+  borderWidths: { bottom: 2.0 },
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  shrink: 0.0,
+
+  useProp(textColorProp, textMuted)
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 8.0, y: 6.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 12.0, y: 10.0 } }
+  When(hovered) {
+    useProp(textColorProp, textPrimary)
+    useProp(backgroundProp, itemBgHover)
+  }
+  When(pressed) {
+    useProp(backgroundProp, itemBgActive)
+  }
+  When(selected) {
+    useProp(textColorProp, textPrimary)
+    useProp(borderColorProp, accentFillSolid)
+  }
+  When(disabled) {
+    cursor: Cursor.Default,
+
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let pillTabStyle = Style {
+  ...focusRingStyle,
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 6.0,
+  padding: { x: 10.0, y: 5.0 },
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  shrink: 0.0,
+
+  useProp(cornerRadiusProp, radiusSm)
+  useProp(textColorProp, textMuted)
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 8.0, y: 4.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 12.0, y: 7.0 } }
+  When(hovered) {
+    useProp(textColorProp, textPrimary)
+  }
+  When(selected) {
+    ...shadowSm,
+
+    useProp(backgroundProp, surfaceRaised)
+    useProp(textColorProp, textPrimary)
+  }
+  When(disabled) {
+    cursor: Cursor.Default,
+
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let documentTabStyle = Style {
+  ...focusRingStyle,
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 6.0,
+  padding: { x: 10.0, y: 7.0 },
+  borderWidths: { top: 2.0, right: 1.0 },
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceChrome)
+  useProp(borderColorProp, borderSubtle)
+  useProp(textColorProp, textMuted)
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 8.0, y: 5.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 12.0, y: 9.0 } }
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+    useProp(textColorProp, textPrimary)
+  }
+  When(selected) {
+    borderColors: {},
+    borderWidths: { top: 2.0, right: 1.0 },
+
+    useProp(backgroundProp, surfaceCanvas)
+    useProp(textColorProp, textPrimary)
+    useProp(borderColorProp, accentFillSolid)
+  }
+  When(disabled) {
+    cursor: Cursor.Default,
+
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let tabLabelStyle = Style {
+  fontWeight: 500,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let dirtyDotStyle = Style {
+  width: px(7.0),
+  height: px(7.0),
+  shrink: 0.0,
+
+  useProp(backgroundProp, accentFillSolid)
+  useProp(cornerRadiusProp, radiusFull)
+};
+
+let closeBtnStyle = Style {
+  width: px(18.0),
+  height: px(18.0),
+  justify: Justify.Center,
+  align: Align.Center,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  shrink: 0.0,
+
+  useProp(cornerRadiusProp, radiusSm)
+  useProp(textColorProp, textMuted)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+    useProp(textColorProp, textPrimary)
+  }
+  When(pressed) {
+    useProp(backgroundProp, itemBgActive)
+  }
+};
+
+let tabPanelBaseStyle = Style {
+  width: full,
+  grow: 1.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { all: 12.0 },
+
+  useProp(backgroundProp, surfaceCanvas)
+  When(lte(controlHeightMd, 30.0)) { padding: { all: 8.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { all: 16.0 } }
+};
+
+/** Standalone panel container (`Role.TabPanel`) for custom tab layouts. */
+export class TabPanel extends View {
+  @signal var #ariaLabel: String;
+  @signal var #style: Style | null;
+
+  new(ariaLabel: String = '', style: Style | null = null) : #ariaLabel = ariaLabel, #style = style, super() {}
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(mergeLayoutStyle(tabPanelBaseStyle, this.#style)),
+      role: Role.TabPanel,
+      ariaLabel: $(this.#ariaLabel),
+
+      Slot {}
+    };
+  }
+}
+
+final class TabButtonView extends View {
+  #item: TabItem;
+  #index: i32;
+  #variant: () => TabVariant;
+  #isActive: () => boolean;
+  #onActivate: (id: String, index: i32) => void;
+  #onClose: (id: String) => void;
+  #onKeyNav: (index: i32, key: String) => boolean;
+
+  new(item: TabItem, index: i32, variant: () => TabVariant, isActive: () => boolean, onActivate: (id: String, index: i32) => void, onClose: (id: String) => void, onKeyNav: (index: i32, key: String) => boolean) : #item = item, #index = index, #variant = variant, #isActive = isActive, #onActivate = onActivate, #onClose = onClose, #onKeyNav = onKeyNav, super() {}
+
+  #btnStyle(): Style {
+    return match (this.#variant()) {
+      case TabVariant.Underline: underlineTabStyle
+      case TabVariant.Pill: pillTabStyle
+      case TabVariant.Document: documentTabStyle
+    };
+  }
+
+  #renderTabBody(item: TabItem): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        axis: Axis.Row,
+        align: Align.Center,
+        gap: 6.0,
+        shrink: 0.0
+      },
+
+      $(renderOptionalIcon(item.icon, IconSize.Sm))
+      Text(item.label) { style: tabLabelStyle }
+      $(if (item.dirty) {
+        @ui Box {
+          style: dirtyDotStyle,
+          role: Role.Status,
+          ariaLabel: `Unsaved ${item.label}`
+        };
+      } else {
+        null;
+      })
+      $(if (item.closable) {
+        @ui Box {
+          style: closeBtnStyle,
+          focusable: true,
+          role: Role.Button,
+          ariaLabel: `Close ${item.label}`,
+          onDown: () => {
+            this.#onClose(item.id);
+          },
+          onKey: (event) => {
+            if (event.down && (event.key == 'Enter' || event.key == ' ')) {
+              this.#onClose(item.id);
+              return KeyAnswer.Used;
+            }
+            return KeyAnswer.Pass;
+          },
+
+          Icon(iconClose, IconSize.Xs) {}
+        };
+      } else {
+        null;
+      })
+    };
+  }
+
+  build(): TemplateInstance {
+    let item = this.#item;
+    if (item.isDisabled) {
+      return @ui Box {
+        style: $(this.#btnStyle()),
+        focusable: false,
+        role: Role.Tab,
+        ariaLabel: item.label,
+        tags: [disabled],
+
+        $(this.#renderTabBody(item))
+      };
+    }
+    return @ui Box {
+      style: $(this.#btnStyle()),
+      focusable: true,
+      role: Role.Tab,
+      ariaLabel: item.label,
+      tags: $(if (this.#isActive()) {
+        [selected];
+      } else {
+        [];
+      }),
+      onDown: () => {
+        this.#onActivate(item.id, this.#index);
+      },
+      onKey: (event) => {
+        if (!event.down) {
+          return KeyAnswer.Pass;
+        }
+        if (event.key == 'Enter' || event.key == ' ') {
+          this.#onActivate(item.id, this.#index);
+          return KeyAnswer.Used;
+        }
+        if (this.#onKeyNav(this.#index, event.key)) {
+          return KeyAnswer.Used;
+        }
+        return KeyAnswer.Pass;
+      },
+
+      $(this.#renderTabBody(item))
+    };
+  }
+}
+
+function firstEnabledTabId(items: Array<TabItem>) {
+  for (let item in items) {
+    if (!item.isDisabled) {
+      return item.id;
+    }
+  }
+  return if (items.length > 0) items[0].id else '';
+}
+
+/**
+ * Tabbed navigation bar paired with a `cacheBy`-backed active `TabPanel`.
+ *
+ * Supports `Underline`, `Pill`, and IDE `Document` variants, unsaved dirty
+ * dots, closable tabs, and WAI-ARIA `RovingFocus` keyboard arrow traversal.
+ */
+export class Tabs extends View {
+  @signal var #items: Array<TabItem>;
+  @signal var #activeId: String;
+  @signal var #variant: TabVariant;
+  @signal var #activation: TabActivation;
+  @signal var #ariaLabel: String;
+  @signal var #style: Style | null;
+  @signal var #panelStyle: Style | null;
+
+  var #onSelect: ((id: String) => void) | null;
+  var #onClose: ((id: String) => void) | null;
+  #roving = new RovingFocus(0, Orientation.Horizontal, true, 0);
+  #tabButtons = new HashMap<String, TabButtonView>();
+
+  new(items: Array<TabItem> = [], activeId: String = '', variant: TabVariant = TabVariant.Underline, activation: TabActivation = TabActivation.Automatic, onSelect: ((id: String) => void) | null = null, onClose: ((id: String) => void) | null = null, ariaLabel: String = 'Tabs', style: Style | null = null, panelStyle: Style | null = null) : #items = items, #activeId = if (activeId.isEmpty) firstEnabledTabId(
+    items
+  ) else activeId, #variant = variant, #activation = activation, #onSelect = onSelect, #onClose = onClose, #ariaLabel = ariaLabel, #style = style, #panelStyle = panelStyle, super() {
+    this.#syncRoving();
+  }
+
+  activation: TabActivation {
+    get {
+      return this.#activation;
+    }
+    set(v) {
+      this.#activation = v;
+    }
+  }
+
+  ariaLabel: String {
+    get {
+      return this.#ariaLabel;
+    }
+    set(v) {
+      this.#ariaLabel = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  panelStyle: Style | null {
+    get {
+      return this.#panelStyle;
+    }
+    set(v) {
+      this.#panelStyle = v;
+    }
+  }
+
+  items: Array<TabItem> {
+    get {
+      return this.#items;
+    }
+    set(v) {
+      this.#items = v;
+      this.#syncRoving();
+    }
+  }
+
+  activeId: String {
+    get {
+      return this.#activeId;
+    }
+    set(v) {
+      this.#activeId = v;
+      this.#syncRoving();
+    }
+  }
+
+  variant: TabVariant {
+    get {
+      return this.#variant;
+    }
+    set(v) {
+      this.#variant = v;
+    }
+  }
+
+  onSelect: ((id: String) => void) | null {
+    get {
+      return this.#onSelect;
+    }
+    set(v) {
+      this.#onSelect = v;
+    }
+  }
+
+  onClose: ((id: String) => void) | null {
+    get {
+      return this.#onClose;
+    }
+    set(v) {
+      this.#onClose = v;
+    }
+  }
+
+  #syncRoving(): void {
+    this.#roving.setCount(this.#items.length);
+    for (let i in 0..this.#items.length) {
+      this.#roving.setDisabled(i, this.#items[i].isDisabled);
+      if (this.#items[i].id == this.#activeId) {
+        this.#roving.setActive(i);
+      }
+    }
+  }
+
+  #findActiveTab(): TabItem | null {
+    for (let item in this.#items) {
+      if (item.id == this.#activeId) {
+        return item;
+      }
+    }
+    return if (this.#items.length > 0) this.#items[0] else null;
+  }
+
+  #activate(id: String, index: i32): void {
+    this.#roving.setActive(index);
+    let cb = this.#onSelect;
+    if (cb != null) {
+      cb(id);
+    } else {
+      this.#activeId = id;
+    }
+  }
+
+  #handleClose(id: String): void {
+    let cb = this.#onClose;
+    if (cb != null) {
+      cb(id);
+    }
+  }
+
+  #handleKeyNav(index: i32, key: String): boolean {
+    this.#syncRoving();
+    this.#roving.setActive(index);
+    if (let (true, nextIdx) = this.#roving.handleKeyName(key)) {
+      if (nextIdx >= 0 && nextIdx < this.#items.length) {
+        let nextItem = this.#items[nextIdx];
+        if (let (true, btn) = this.#tabButtons.get(nextItem.id)) {
+          btn.focusAt(0 as u32);
+        }
+        if (this.#activation == TabActivation.Automatic) {
+          this.#activate(nextItem.id, nextIdx);
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #listStyle(): Style {
+    return match (this.#variant) {
+      case TabVariant.Underline: underlineListStyle
+      case TabVariant.Pill: pillListStyle
+      case TabVariant.Document: documentListStyle
+    };
+  }
+
+  #hasAnyContent(): boolean {
+    for (let item in this.#items) {
+      if (item.content != null) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  build(): TemplateInstance {
+    this.#syncRoving();
+    return @ui Box {
+      style: $(mergeLayoutStyle(tabsOuterStyle, this.#style)),
+
+      Box {
+        style: $(this.#listStyle()),
+        role: Role.TabList,
+        ariaLabel: $(this.#ariaLabel),
+
+        $(repeat(
+          this.#items,
+          (item) => `${item.id}:${item.label}:${if (item.dirty) 'd' else ''}:${if (item.closable) 'c' else ''}`,
+          (item) => {
+            var idx = 0;
+            for (let k in 0..this.#items.length) {
+              if (this.#items[k].id == item.id) {
+                idx = k;
+                break;
+              }
+            }
+            let btn = new TabButtonView(
+              item,
+              idx,
+              () => this.#variant,
+              () => this.#activeId == item.id,
+              (id, i) => this.#activate(id, i),
+              (id) => this.#handleClose(id),
+              (i, k) => this.#handleKeyNav(i, k)
+            );
+            this.#tabButtons[item.id] = btn;
+            return btn;
+          }
+        ))
+      }
+      $(if (this.#variant != TabVariant.Pill) {
+        @ui HairlineRule {};
+      } else {
+        null;
+      })
+      $(if (this.#hasAnyContent()) {
+        cacheBy(
+          this.#activeId,
+          () => {
+            let tab = this.#findActiveTab();
+            if (tab == null) {
+              return null;
+            }
+            let content = tab.content;
+            if (content == null) {
+              return null;
+            }
+            return @ui Box {
+              style: mergeLayoutStyle(tabPanelBaseStyle, this.#panelStyle),
+              role: Role.TabPanel,
+              ariaLabel: tab.label,
+
+              $(resolveLayoutContent(content))
+            };
+          }
+        );
+      } else {
+        null;
+      })
+    };
+  }
+}

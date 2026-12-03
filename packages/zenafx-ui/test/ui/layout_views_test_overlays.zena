@@ -1,0 +1,592 @@
+/**
+ * In-process Zena UI tests for Category 4 Phase 1C overlay containers
+ * (`Dialog`, `Modal`, `AlertDialog`, `Drawer`, `Sheet`, `Tooltip`) over
+ * `TestHost`, verifying focus trapping/restoration, scrim hit blocking,
+ * Escape and outside-click dismissal, delayed hover/focus tooltip timing,
+ * and disabled tooltip gating.
+ */
+
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {signal} from 'zena:signals';
+import {milliseconds, sleep} from 'zena:time';
+import {
+  Align,
+  Axis,
+  Box,
+  Button,
+  Justify,
+  OverlayDismissReason,
+  Placement,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  focused,
+  full,
+  px,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {ThemeProvider} from 'zenafx-ui/tokens/provider';
+import {fontSizeSm, lightTheme, textPrimary} from 'zenafx-ui/tokens/theme';
+import {
+  AlertDialog,
+  Dialog,
+  DialogIntent,
+  DialogSize,
+  Modal,
+} from 'zenafx-ui/views/layout/dialog';
+import {Drawer, DrawerSide, Sheet} from 'zenafx-ui/views/layout/drawer';
+import {Tooltip} from 'zenafx-ui/views/layout/tooltip';
+import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
+
+let textSmStyle = Style {
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+// ---------------------------------------------------------------------------
+// Dialog / Modal / AlertDialog harness
+// ---------------------------------------------------------------------------
+
+final class FocusSpyButton extends View {
+  btn: Button;
+  #onFocused: () => void;
+  var #watched: boolean = false;
+
+  new(label: String, onPress: () => void, onFocused: () => void) : btn = new Button(
+    label,
+    onPress
+  ), #onFocused = onFocused, super() {}
+
+  refresh(): void {
+    super.refresh();
+    if (!this.#watched) {
+      this.#watched = true;
+      this.btn.watchCondition(
+        0 as u32,
+        focused,
+        (holds) => {
+          if (holds) {
+            this.#onFocused();
+          }
+        }
+      );
+    }
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      $(this.btn)
+    };
+  }
+}
+
+final class DialogHarness extends View {
+  @signal var open: boolean = false;
+  @signal var alertOpen: boolean = false;
+  @signal var bgClicks: i32 = 0;
+  @signal var confirmCount: i32 = 0;
+  @signal var cancelCount: i32 = 0;
+  var lastDismiss: String = '';
+  var triggerFocusCount: i32 = 0;
+  var dialogInnerFocusCount: i32 = 0;
+  var focusWatched: boolean = false;
+
+  var triggerBtn: Button;
+  var secondBgBtn: Button;
+  var insideFirstSpy: FocusSpyButton;
+  var insideSecondBtn: Button;
+
+  new() : triggerBtn = new Button(
+    'Open Dialog',
+    () => {}
+  ), secondBgBtn = new Button(
+    'Background Action',
+    () => {}
+  ), insideFirstSpy = new FocusSpyButton(
+    'Dialog First',
+    () => {},
+    () => {}
+  ), insideSecondBtn = new Button('Dialog Second', () => {}), super() {
+    this.triggerBtn = new Button(
+      'Open Dialog',
+      () => {
+        this.open = true;
+      }
+    );
+    this.secondBgBtn = new Button(
+      'Background Action',
+      () => {
+        this.bgClicks += 1;
+      }
+    );
+    this.insideFirstSpy = new FocusSpyButton(
+      'Dialog First',
+      () => {},
+      () => {
+        this.dialogInnerFocusCount += 1;
+      }
+    );
+    this.insideSecondBtn = new Button('Dialog Second', () => {});
+  }
+
+  refresh(): void {
+    super.refresh();
+    if (!this.focusWatched) {
+      this.focusWatched = true;
+      this.triggerBtn.watchCondition(
+        0 as u32,
+        focused,
+        (holds) => {
+          if (holds) {
+            this.triggerFocusCount += 1;
+          }
+        }
+      );
+    }
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style { width: full, height: full },
+
+      ThemeProvider {
+        theme: lightTheme,
+        style: Style {
+          width: full,
+          height: full,
+          padding: { all: 20.0 },
+          gap: 12.0,
+          axis: Axis.Column,
+          align: Align.Start
+        },
+
+        Box {
+          style: Style { axis: Axis.Row, gap: 10.0 },
+
+          $(this.triggerBtn)
+          $(this.secondBgBtn)
+          Button(
+            'Open Alert',
+            () => {
+              this.alertOpen = true;
+            }
+          ) {}
+        }
+        Dialog {
+          open: $(this.open),
+          title: 'Edit Settings',
+          description: 'Adjust workspace preferences',
+          size: DialogSize.Md,
+          returnFocusTo: this.triggerBtn,
+          onOpenChange: (next) => {
+            this.open = next;
+          },
+          onDismiss: (reason) => {
+            this.lastDismiss = if (reason == OverlayDismissReason.Escape) {
+              'escape';
+            } else {
+              'outside';
+            };
+          },
+          footer: () => @ui Button(
+            'Save Changes',
+            () => {
+              this.open = false;
+            }
+          ) {},
+
+          Box {
+            style: Style { axis: Axis.Column, gap: 8.0 },
+
+            $(this.insideFirstSpy)
+            $(this.insideSecondBtn)
+          }
+        }
+        AlertDialog {
+          open: $(this.alertOpen),
+          title: 'Delete File',
+          message: 'This action cannot be undone.',
+          intent: DialogIntent.Danger,
+          confirmLabel: 'Delete',
+          cancelLabel: 'Keep',
+          returnFocusTo: this.triggerBtn,
+          onConfirm: () => {
+            this.confirmCount += 1;
+          },
+          onCancel: () => {
+            this.cancelCount += 1;
+          },
+          onOpenChange: (next) => {
+            this.alertOpen = next;
+          }
+        }
+      }
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Drawer / Sheet harness
+// ---------------------------------------------------------------------------
+
+final class DrawerHarness extends View {
+  @signal var open: boolean = false;
+  @signal var side: DrawerSide = DrawerSide.Right;
+  @signal var bgClicks: i32 = 0;
+  var triggerBtn: Button;
+
+  new() : triggerBtn = new Button('Open Drawer', () => {}), super() {
+    this.triggerBtn = new Button(
+      'Open Drawer',
+      () => {
+        this.open = true;
+      }
+    );
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style { width: full, height: full },
+
+      ThemeProvider {
+        theme: lightTheme,
+        style: Style {
+          width: full,
+          height: full,
+          padding: { all: 20.0 },
+          gap: 12.0,
+          axis: Axis.Row,
+          align: Align.Start
+        },
+
+        $(this.triggerBtn)
+        Button(
+          'Outside Button',
+          () => {
+            this.bgClicks += 1;
+          }
+        ) {}
+        Sheet {
+          open: $(this.open),
+          side: $(this.side),
+          size: 240.0,
+          title: 'Navigation Drawer',
+          subtitle: 'Quick links',
+          returnFocusTo: this.triggerBtn,
+          onOpenChange: (next) => {
+            this.open = next;
+          },
+
+          Text('Drawer Body Item') { style: textSmStyle }
+        }
+      }
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tooltip harness
+// ---------------------------------------------------------------------------
+
+final class TooltipHarness extends View {
+  @signal var disabled: boolean = false;
+  @signal var clicks: i32 = 0;
+  delayedTip: Tooltip;
+  instantTip: Tooltip;
+  var triggerBtn: Button;
+
+  new() : delayedTip = new Tooltip(
+    'Save File',
+    'Mod+S',
+    Placement.BottomCenter,
+    6.0,
+    40
+  ), instantTip = new Tooltip(
+    'Instant Tip',
+    null,
+    Placement.TopCenter,
+    6.0,
+    0
+  ), triggerBtn = new Button('Save', () => {}), super() {
+    this.triggerBtn = new Button(
+      'Save',
+      () => {
+        this.clicks += 1;
+      }
+    );
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style { width: full, height: full },
+
+      ThemeProvider {
+        theme: lightTheme,
+        style: Style {
+          width: full,
+          height: full,
+          padding: { all: 60.0 },
+          gap: 24.0,
+          axis: Axis.Row,
+          align: Align.Center,
+          justify: Justify.Center
+        },
+
+        Tooltip {
+          label: 'Save File',
+          shortcut: 'Mod+S',
+          placement: Placement.BottomCenter,
+          delayMs: 40,
+          disabled: $(this.disabled),
+
+          $(this.triggerBtn)
+        }
+        Tooltip {
+          label: 'Help Info',
+          placement: Placement.TopCenter,
+          delayMs: 0,
+          disabled: $(this.disabled),
+
+          Button('Help', () => {}) {}
+        }
+      }
+    };
+  }
+}
+
+export let layoutOverlayTests = suite(
+  'Layout Views: Dialog, AlertDialog, Drawer, Tooltip',
+  () => {
+    test(
+      'Dialog traps Tab focus, blocks background scrim clicks, dismisses on Escape/outside, and restores focus',
+      async () => {
+        let view = new DialogHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 680 as u32, height: 420 as u32 }
+        );
+
+        equal(host.findRole('dialog').length, 0, 'dialog closed initially');
+
+        // Click trigger button -> opens dialog
+        await host.clickText('Open Dialog', true);
+        await host.settle();
+        isTrue(view.open, 'dialog view.open after click');
+        let dialogs = host.findRole('dialog');
+        equal(dialogs.length, 1, 'dialog mounted count');
+
+        // Dialog card should be centered inside 680x420 viewport
+        isTrue(
+          dialogs[0].x > 60.0 && dialogs[0].x < 200.0,
+          `dialog centered x=${dialogs[0].x}`
+        );
+        isTrue(
+          dialogs[0].y > 40.0 && dialogs[0].y < 200.0,
+          `dialog centered y=${dialogs[0].y}`
+        );
+
+        // Background click on scrim blocks Background Action and dismisses Dialog
+        await host.click(12.0, 12.0);
+        await host.settle();
+        equal(view.bgClicks, 0, 'dialog scrim blocked bg clicks');
+        isFalse(view.open, 'dialog closed after outside click');
+        equal(view.lastDismiss, 'outside', 'dialog dismiss reason outside');
+        equal(host.findRole('dialog').length, 0, 'dialog unmounted');
+
+        // Focus was restored to triggerBtn
+        isTrue(
+          view.triggerFocusCount >= 2,
+          `dialog focus restore count=${view.triggerFocusCount}`
+        );
+
+        // Reopen and verify Tab focus trap stays inside Dialog (never hits Background Action)
+        await host.clickText('Open Dialog', true);
+        await host.settle();
+        isTrue(view.open, 'dialog reopened');
+        let beforeTabs = view.dialogInnerFocusCount;
+        await host.pressKey('Tab');
+        await host.pressKey('Tab');
+        await host.pressKey('Tab');
+        await host.pressKey('Tab');
+        await host.settle();
+        isTrue(
+          view.dialogInnerFocusCount > beforeTabs,
+          `dialog Tab trapped count=${view.dialogInnerFocusCount} before=${beforeTabs} snap=${host.sceneSnapshot()}`
+        );
+        equal(view.bgClicks, 0, 'dialog Tab did not hit bg');
+
+        // Escape dismisses and restores focus to triggerBtn
+        let beforeRestore = view.triggerFocusCount;
+        await host.pressKey('Escape');
+        await host.settle();
+        isFalse(view.open, 'dialog closed on Escape');
+        equal(view.lastDismiss, 'escape', 'dialog Escape reason');
+        isTrue(
+          view.triggerFocusCount > beforeRestore,
+          `dialog Escape focus restore count=${view.triggerFocusCount} before=${beforeRestore}`
+        );
+
+        // AlertDialog: outside click does NOT dismiss, Confirm fires onConfirm and closes
+        await host.clickText('Open Alert', true);
+        await host.settle();
+        isTrue(view.alertOpen, 'alertOpen true');
+        equal(host.findRole('alertdialog').length, 1, 'alertdialog role');
+        await host.click(12.0, 12.0);
+        await host.settle();
+        isTrue(view.alertOpen, 'alertOpen stays true on outside click');
+        await host.clickText('Delete', true);
+        await host.settle();
+        isFalse(view.alertOpen, 'alertOpen closes on Delete');
+        equal(view.confirmCount, 1, 'alert confirmCount');
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'Drawer docks to Left/Right/Top/Bottom edges, blocks scrim clicks, and dismisses on outside/Escape',
+      async () => {
+        let view = new DrawerHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 640 as u32, height: 360 as u32 }
+        );
+
+        // Open Right drawer (width 240 -> x == 400..640)
+        await host.clickText('Open Drawer', true);
+        await host.settle();
+        isTrue(view.open, 'drawer view.open after click');
+        let rightRects = host.findRole('dialog');
+        equal(rightRects.length, 1, 'drawer mounted');
+        equal(rightRects[0].width as i32, 240, 'drawer right width');
+        equal(rightRects[0].x as i32, 400, 'drawer right x');
+        equal(rightRects[0].height as i32, 360, 'drawer right height');
+
+        // Switch to Left side while open -> x == 0
+        view.side = DrawerSide.Left;
+        await host.settle();
+        let leftRects = host.findRole('dialog');
+        equal(leftRects[0].x as i32, 0, 'drawer left x');
+        equal(leftRects[0].width as i32, 240, 'drawer left width');
+
+        // Switch to Bottom side -> y == 120, width == 640
+        view.side = DrawerSide.Bottom;
+        await host.settle();
+        let bottomRects = host.findRole('dialog');
+        equal(bottomRects[0].y as i32, 120, 'drawer bottom y');
+        equal(bottomRects[0].width as i32, 640, 'drawer bottom width');
+        equal(bottomRects[0].height as i32, 240, 'drawer bottom height');
+
+        // Outside click over scrim dismisses and does not trigger Outside Button
+        await host.click(300.0, 30.0);
+        await host.settle();
+        isFalse(view.open, 'drawer closed after outside click');
+        equal(view.bgClicks, 0, 'drawer scrim blocked bg clicks');
+        equal(host.findRole('dialog').length, 0, 'drawer unmounted');
+
+        // Reopen and dismiss with Escape
+        view.side = DrawerSide.Top;
+        await host.clickText('Open Drawer', true);
+        await host.settle();
+        equal(host.findRole('dialog')[0].y as i32, 0, 'drawer top y');
+        await host.pressKey('Escape');
+        await host.settle();
+        isFalse(view.open, 'drawer closed on Escape');
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'Tooltip shows after hover delay, cancels on early leave, shows on focus, and respects disabled',
+      async () => {
+        let view = new TooltipHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 480 as u32, height: 240 as u32 }
+        );
+
+        equal(host.findRole('tooltip').length, 0, 'tooltip initially hidden');
+
+        // Hover Save button then leave BEFORE 40ms delay -> tooltip must NOT appear
+        await host.hoverText('Save', true);
+        await host.settle();
+        equal(
+          host.findRole('tooltip').length,
+          0,
+          'tooltip hidden before delay'
+        );
+        await host.move(10.0, 10.0);
+        await sleep(milliseconds(60));
+        await host.settle();
+        equal(
+          host.findRole('tooltip').length,
+          0,
+          'tooltip cancelled on early leave'
+        );
+
+        // Hover Save button and wait past 40ms delay -> tooltip appears anchored below
+        await host.hoverText('Save', true);
+        await sleep(milliseconds(60));
+        await host.settle();
+        let tips = host.findRole('tooltip');
+        equal(
+          tips.length,
+          1,
+          `tooltip visible after delay (inspect=${host.inspectJson()})`
+        );
+        isTrue(
+          host.findText('Save File', true).length == 1,
+          'tooltip text Save File'
+        );
+
+        // Clicking trigger dismisses tooltip without blocking trigger click
+        await host.clickText('Save', true);
+        await host.settle();
+        equal(view.clicks, 1, 'tooltip click reached Save button');
+        equal(
+          host.findRole('tooltip').length,
+          0,
+          'tooltip hidden after pointer down'
+        );
+
+        // Focus Help button (0ms delay) shows Help Info tooltip; Escape dismisses
+        await host.pressKey('Tab');
+        await host.settle();
+        equal(host.findRole('tooltip').length, 1, 'tooltip shown on Tab focus');
+        isTrue(
+          host.findText('Help Info', true).length == 1,
+          'tooltip text Help Info'
+        );
+        await host.pressKey('Escape');
+        await host.settle();
+        equal(
+          host.findRole('tooltip').length,
+          0,
+          'tooltip dismissed on Escape'
+        );
+
+        // Disabled suppresses tooltip completely
+        view.disabled = true;
+        await host.hoverText('Help', true);
+        await host.settle();
+        equal(
+          host.findRole('tooltip').length,
+          0,
+          'tooltip suppressed when disabled'
+        );
+
+        host.unmount();
+      }
+    );
+  }
+);
+
+export async function main(): Future<void> {
+  await runUiTests([layoutOverlayTests]);
+}

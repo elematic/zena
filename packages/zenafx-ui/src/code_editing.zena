@@ -1,0 +1,1455 @@
+/**
+ * Host-independent multi-line and multi-cursor text document editing model.
+ *
+ * Positions are UTF-8 byte offsets from the start of the document text. Every
+ * cursor movement and grapheme step lands on an extended grapheme cluster
+ * boundary, so carets never split combining marks or multi-code-point emoji.
+ */
+
+import {IterableUtils, StringBuilder, StringIndex} from 'zena:core';
+import {div} from 'zena:math';
+import {isUnicodeWhitespace} from 'zena:string';
+
+let BYTE_LF = 0x0A as u8;
+let BYTE_CR = 0x0D as u8;
+let BYTE_SPACE = 0x20 as u8;
+let BYTE_TAB = 0x09 as u8;
+
+/** A 0-based line and grapheme column position within a document. */
+export class LineCol(line: i32, col: i32)
+
+/** A movement or selection extension direction for multi-line editing. */
+export enum MoveDirection {
+  Left,
+  Right,
+  Up,
+  Down,
+  LineStart,
+  LineEnd,
+  DocumentStart,
+  DocumentEnd,
+  WordLeft,
+  WordRight
+}
+
+/** Granularity for backspace and forward delete operations. */
+export enum DeleteStep {
+  Character,
+  Word,
+  Line
+}
+
+/** Internal edit classification used to coalesce consecutive typing into one undo step. */
+enum EditKind {
+  None,
+  InsertChar,
+  Other
+}
+
+/** Clamps `value` into `[low, high]`. */
+function clampI32(value: i32, low: i32, high: i32): i32 {
+  return if (value < low) {
+    low;
+  } else if (value > high) {
+    high;
+  } else {
+    value;
+  };
+}
+
+/** Returns the `StringIndex` at UTF-8 byte `offset`, clamped to `[0, text.utf8.length]`. */
+function indexAt(text: String, offset: i32) {
+  let len = text.utf8.length;
+  if (offset <= 0) {
+    return text.startIndex;
+  }
+  if (offset >= len) {
+    return text.endIndex;
+  }
+  if (let (true, idx) = text.utf8.indexAt(offset)) {
+    return idx;
+  }
+  // If `offset` fell inside a multi-byte UTF-8 sequence, walk back to its lead byte.
+  var pos = offset - 1;
+  while (pos > 0) {
+    if (let (true, idx) = text.utf8.indexAt(pos)) {
+      return idx;
+    }
+    pos -= 1;
+  }
+  return text.startIndex;
+}
+
+/** Returns the UTF-8 byte offset of `index` within `text`. */
+function offsetOf(text: String, index: StringIndex) {
+  return text.slice(text.startIndex, index).utf8.length;
+}
+
+/** Snaps `offset` to a valid extended grapheme boundary within `[0, text.utf8.length]`. */
+function snapOffset(text: String, offset: i32): i32 {
+  let len = text.utf8.length;
+  if (offset <= 0) {
+    return 0;
+  }
+  if (offset >= len) {
+    return len;
+  }
+  let idx = indexAt(text, offset);
+  let after = text.indexAfter(idx);
+  let start = text.indexBefore(after);
+  return offsetOf(text, start);
+}
+
+/** Returns the UTF-8 byte offset one grapheme after `offset`, or end of text. */
+function graphemeAfter(text: String, offset: i32) {
+  let len = text.utf8.length;
+  if (offset >= len) {
+    return len;
+  }
+  return offsetOf(text, text.indexAfter(indexAt(text, offset)));
+}
+
+/** Returns the UTF-8 byte offset one grapheme before `offset`, or 0. */
+function graphemeBefore(text: String, offset: i32): i32 {
+  if (offset <= 0) {
+    return 0;
+  }
+  return offsetOf(text, text.indexBefore(indexAt(text, offset)));
+}
+
+/** Whether `cp` is an identifier/word character (`[A-Za-z0-9_]` or non-ASCII non-whitespace). */
+function isWordCodePoint(cp: i32): boolean {
+  if (cp >= 0x30 && cp <= 0x39) {
+    return true;
+  }
+  if (cp >= 0x41 && cp <= 0x5A) {
+    return true;
+  }
+  if (cp >= 0x61 && cp <= 0x7A) {
+    return true;
+  }
+  if (cp == 0x5F) {
+    return true;
+  }
+  return cp >= 0x80 && !isUnicodeWhitespace(cp);
+}
+
+/** Character class for word movement: 0 = newline, 1 = inline space, 2 = word, 3 = punctuation. */
+function charClassAt(text: String, offset: i32): i32 {
+  let cp = text.codePointAt(indexAt(text, offset));
+  if (cp == 0x0A || cp == 0x0D) {
+    return 0;
+  }
+  if (isUnicodeWhitespace(cp)) {
+    return 1;
+  }
+  if (isWordCodePoint(cp)) {
+    return 2;
+  }
+  return 3;
+}
+
+/** Returns the end of the next word boundary after `offset`. */
+function wordAfter(text: String, offset: i32) {
+  let len = text.utf8.length;
+  if (offset >= len) {
+    return len;
+  }
+  var at = offset;
+  let firstClass = charClassAt(text, at);
+  if (firstClass == 0) {
+    return graphemeAfter(text, at);
+  }
+  if (firstClass == 1) {
+    while (at < len && charClassAt(text, at) == 1) {
+      at = graphemeAfter(text, at);
+    }
+    if (at >= len || charClassAt(text, at) == 0) {
+      return at;
+    }
+  }
+  let runClass = charClassAt(text, at);
+  while (at < len && charClassAt(text, at) == runClass) {
+    at = graphemeAfter(text, at);
+  }
+  return at;
+}
+
+/** Returns the start of the previous word boundary before `offset`. */
+function wordBefore(text: String, offset: i32): i32 {
+  if (offset <= 0) {
+    return 0;
+  }
+  var at = offset;
+  let prev = graphemeBefore(text, at);
+  let lastClass = charClassAt(text, prev);
+  if (lastClass == 0) {
+    return prev;
+  }
+  if (lastClass == 1) {
+    while (at > 0 && charClassAt(text, graphemeBefore(text, at)) == 1) {
+      at = graphemeBefore(text, at);
+    }
+    if (at == 0 || charClassAt(text, graphemeBefore(text, at)) == 0) {
+      return at;
+    }
+  }
+  let runClass = charClassAt(text, graphemeBefore(text, at));
+  while (at > 0 && charClassAt(text, graphemeBefore(text, at)) == runClass) {
+    at = graphemeBefore(text, at);
+  }
+  return at;
+}
+
+/** Finds the word range containing `offset`, or `(false, _)` if not on a word character. */
+function wordBoundsAt(text: String, offset: i32): inline (true, SelectionRange) | inline (false, _) {
+  let len = text.utf8.length;
+  if (len == 0) {
+    return (false, _);
+  }
+  var probe = offset;
+  var targetClass = -1;
+  if (probe < len && charClassAt(text, probe) == 2) {
+    targetClass = 2;
+  } else if (probe > 0 && charClassAt(text, graphemeBefore(text, probe)) == 2) {
+    probe = graphemeBefore(text, probe);
+    targetClass = 2;
+  } else if (probe < len && charClassAt(text, probe) == 3) {
+    targetClass = 3;
+  } else if (probe > 0 && charClassAt(text, graphemeBefore(text, probe)) == 3) {
+    probe = graphemeBefore(text, probe);
+    targetClass = 3;
+  }
+  if (targetClass < 0) {
+    return (false, _);
+  }
+  var start = probe;
+  while (start > 0
+    && charClassAt(text, graphemeBefore(text, start)) == targetClass) {
+    start = graphemeBefore(text, start);
+  }
+  var end = graphemeAfter(text, probe);
+  while (end < len && charClassAt(text, end) == targetClass) {
+    end = graphemeAfter(text, end);
+  }
+  return (true, new SelectionRange(start, end, none));
+}
+
+/** Repeats a single ASCII space `count` times. */
+function repeatSpaces(count: i32) {
+  let out = new StringBuilder();
+  for (let i in 0..count) {
+    out.append(' ');
+  }
+  return out.toString();
+}
+
+/** Whether `text` is a single non-newline grapheme suitable for undo coalescing. */
+function isSingleTypingGrapheme(text: String): boolean {
+  if (text.isEmpty) {
+    return false;
+  }
+  let afterFirst = text.indexAfter(text.startIndex);
+  if (afterFirst != text.endIndex) {
+    return false;
+  }
+  let cp = text.codePointAt(text.startIndex);
+  return cp != 0x0A && cp != 0x0D;
+}
+
+/**
+ * Line-offset index over a document's UTF-8 text.
+ *
+ * Recognizes LF (`\n`), CRLF (`\r\n`), and bare CR (`\r`) line breaks. An empty
+ * string has one empty line; a trailing line break creates a trailing empty line.
+ */
+export final class LineIndex {
+  text: String;
+  #starts: GrowableArray<i32>;
+  #ends: GrowableArray<i32>;
+
+  new(this.text) : #starts = new GrowableArray<i32>(), #ends = new GrowableArray<i32>() {
+    let bytes = this.text.utf8;
+    let len = bytes.length;
+    this.#starts.push(0);
+    var i = 0;
+    while (i < len) {
+      let b = bytes[i];
+      if (b == BYTE_CR) {
+        this.#ends.push(i);
+        if (i + 1 < len && bytes[i + 1] == BYTE_LF) {
+          i += 2;
+        } else {
+          i += 1;
+        }
+        this.#starts.push(i);
+      } else if (b == BYTE_LF) {
+        this.#ends.push(i);
+        i += 1;
+        this.#starts.push(i);
+      } else {
+        i += 1;
+      }
+    }
+    this.#ends.push(len);
+  }
+
+  /** Total UTF-8 byte length of the indexed text. */
+  byteLength: i32 {
+    get {
+      return this.text.utf8.length;
+    }
+  }
+
+  /** Number of lines in the document (always at least 1). */
+  lineCount: i32 {
+    get {
+      return this.#starts.length;
+    }
+  }
+
+  /** UTF-8 byte offset where `line` begins. */
+  lineStart(line: i32): i32 requires (line >= 0 && line < this.lineCount) {
+    return this.#starts[line];
+  }
+
+  /** UTF-8 byte offset where `line`'s content ends, excluding its line break. */
+  lineEnd(line: i32): i32 requires (line >= 0 && line < this.lineCount) {
+    return this.#ends[line];
+  }
+
+  /** UTF-8 byte offset immediately after `line`'s line break, or end of document. */
+  lineEndWithBreak(line: i32): i32
+    requires (line >= 0 && line < this.lineCount)
+  {
+    if (line + 1 < this.#starts.length) {
+      return this.#starts[line + 1];
+    }
+    return this.byteLength;
+  }
+
+  /** Text of `line` without its trailing line break. */
+  lineSlice(line: i32): String requires (line >= 0 && line < this.lineCount) {
+    let start = this.#starts[line];
+    let end = this.#ends[line];
+    return this.text.slice(indexAt(this.text, start), indexAt(this.text, end));
+  }
+
+  /** Number of grapheme clusters on `line` (excluding the line break). */
+  lineGraphemeLength(line: i32): i32
+    requires (line >= 0 && line < this.lineCount)
+  {
+    let slice = this.lineSlice(line);
+    var count = 0;
+    for (let g in slice) {
+      count += 1;
+    }
+    return count;
+  }
+
+  /**
+   * 0-based line index containing UTF-8 byte `offset`.
+   * Offsets outside the document clamp to the first or last line.
+   */
+  lineAt(offset: i32): i32 {
+    let clamped = clampI32(offset, 0, this.byteLength);
+    var low = 0;
+    var high = this.#starts.length - 1;
+    while (low < high) {
+      let mid = low + div(high - low + 1, 2);
+      if (this.#starts[mid] <= clamped) {
+        low = mid;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return low;
+  }
+
+  /**
+   * Converts a UTF-8 byte `offset` to a 0-based `(line, col)` where `col` is
+   * the grapheme count from the start of that line.
+   */
+  lineColAt(offset: i32): LineCol {
+    let clamped = clampI32(offset, 0, this.byteLength);
+    let line = this.lineAt(clamped);
+    let start = this.#starts[line];
+    let end = this.#ends[line];
+    let target = if (clamped > end) end else clamped;
+    var pos = start;
+    var col = 0;
+    while (pos < target) {
+      let next = graphemeAfter(this.text, pos);
+      if (next > target) {
+        break;
+      }
+      pos = next;
+      col += 1;
+    }
+    return new LineCol(line, col);
+  }
+
+  /**
+   * Converts a 0-based `(line, col)` grapheme position to a UTF-8 byte offset.
+   * Out-of-range lines clamp to `[0, lineCount - 1]` and columns clamp to the line's length.
+   */
+  offsetAt(line: i32, col: i32): i32 {
+    let clampedLine = clampI32(line, 0, this.#starts.length - 1);
+    let start = this.#starts[clampedLine];
+    let end = this.#ends[clampedLine];
+    if (col <= 0) {
+      return start;
+    }
+    var pos = start;
+    var remaining = col;
+    while (remaining > 0 && pos < end) {
+      let next = graphemeAfter(this.text, pos);
+      if (next > end) {
+        break;
+      }
+      pos = next;
+      remaining -= 1;
+    }
+    return pos;
+  }
+}
+
+/**
+ * A single directed selection or caret in UTF-8 byte offsets.
+ *
+ * `anchor` is where the selection started and `focus` is where the caret sits.
+ * `preferredCol` remembers the horizontal grapheme column across vertical moves.
+ */
+export class SelectionRange(anchor: i32, focus: i32, preferredCol: Option<i32> = none) {
+  /** Creates a collapsed caret at `offset`. */
+  static caret(offset: i32, preferredCol: Option<i32> = none): SelectionRange {
+    return new SelectionRange(offset, offset, preferredCol);
+  }
+
+  /** The smaller of `anchor` and `focus`. */
+  start: i32 {
+    get {
+      return if (this.anchor < this.focus) this.anchor else this.focus;
+    }
+  }
+
+  /** The larger of `anchor` and `focus`. */
+  end: i32 {
+    get {
+      return if (this.anchor < this.focus) this.focus else this.anchor;
+    }
+  }
+
+  /** Whether nothing is selected (`anchor == focus`). */
+  isEmpty: boolean {
+    get {
+      return this.anchor == this.focus;
+    }
+  }
+
+  /** Whether the selection extends backward (`focus < anchor`). */
+  isReversed: boolean {
+    get {
+      return this.focus < this.anchor;
+    }
+  }
+
+  /** Returns this range collapsed to a caret at `start` (or `end` when `toEnd` is true). */
+  collapsed(toEnd: boolean = false): SelectionRange {
+    let offset = if (toEnd) this.end else this.start;
+    return new SelectionRange(offset, offset, none);
+  }
+
+  /** Returns a copy with `preferredCol` replaced. */
+  withPreferredCol(col: Option<i32>): SelectionRange {
+    return new SelectionRange(this.anchor, this.focus, col);
+  }
+
+  /** Value equality comparing `anchor`, `focus`, and unwrapped `preferredCol`. */
+  operator ==(other: SelectionRange): boolean {
+    if (this.anchor != other.anchor || this.focus != other.focus) {
+      return false;
+    }
+    if (let Some {value as a} = this.preferredCol) {
+      if (let Some {value as b} = other.preferredCol) {
+        return a == b;
+      }
+      return false;
+    }
+    return other.preferredCol is None;
+  }
+
+  /** Hash code consistent with value equality. */
+  hashCode(): i32 {
+    let pref = if (let Some {value} = this.preferredCol) value + 1 else 0;
+    return (this.anchor * 31 + this.focus) * 31 + pref;
+  }
+}
+
+/** Pairs a selection range with a flag marking whether it was the primary selection. */
+final class TaggedRange {
+  range: SelectionRange;
+  isPrimary: boolean;
+
+  new(this.range, this.isPrimary) {}
+}
+
+/**
+ * Whether sorted ranges `a` and `b` (`a.start <= b.start`) should merge.
+ *
+ * Adjacent non-empty selections (`[0, 3]` and `[3, 6]`) stay distinct so
+ * repeated occurrences next to each other remain separate cursors. Duplicate
+ * carets, overlapping selections, and a caret touching a selection merge.
+ */
+function shouldMergeSorted(a: SelectionRange, b: SelectionRange) {
+  if (a.isEmpty && b.isEmpty) {
+    return a.start == b.start;
+  }
+  if (a.isEmpty) {
+    return a.start >= b.start && a.start <= b.end;
+  }
+  if (b.isEmpty) {
+    return b.start >= a.start && b.start <= a.end;
+  }
+  return a.end > b.start;
+}
+
+/** Merges two overlapping ranges while preserving direction when both are reversed. */
+function mergeRanges(a: SelectionRange, b: SelectionRange) {
+  let start = if (a.start < b.start) a.start else b.start;
+  let end = if (a.end > b.end) a.end else b.end;
+  let reversed = a.isReversed && b.isReversed
+    || a.isReversed && b.isEmpty
+    || b.isReversed && a.isEmpty;
+  let pref = if (let Some {value} = b.preferredCol) some(
+    value
+  ) else a.preferredCol;
+  if (reversed) {
+    return new SelectionRange(end, start, pref);
+  }
+  return new SelectionRange(start, end, pref);
+}
+
+/**
+ * Normalized, sorted, non-overlapping collection of one or more selections.
+ *
+ * Always contains at least one `SelectionRange`, with `primaryIndex` pointing
+ * to the active primary selection.
+ */
+export final class SelectionSet with IterableUtils<SelectionRange> implements Iterable<SelectionRange> {
+  #ranges: GrowableArray<SelectionRange>;
+  #primaryIndex: i32;
+
+  new #internal(ranges: GrowableArray<SelectionRange>, primaryIndex: i32) : #ranges = ranges, #primaryIndex = primaryIndex {}
+
+  /** Creates a set with a single selection range. */
+  static single(range: SelectionRange): SelectionSet {
+    let ranges = new GrowableArray<SelectionRange>(1);
+    ranges.push(range);
+    return new SelectionSet.#internal(ranges, 0);
+  }
+
+  /** Creates a set with a single collapsed caret at `offset`. */
+  static caret(offset: i32, preferredCol: Option<i32> = none): SelectionSet {
+    return SelectionSet.single(SelectionRange.caret(offset, preferredCol));
+  }
+
+  /**
+   * Sorts `ranges` by `(start, end)`, merges overlapping selections and
+   * duplicate carets, and tracks where `primaryIndex` lands.
+   * An empty input produces a single caret at offset 0.
+   */
+  static normalize(ranges: Array<SelectionRange>, primaryIndex: i32 = 0): SelectionSet {
+    if (ranges.length == 0) {
+      return SelectionSet.caret(0);
+    }
+    let clampedPrimary = clampI32(primaryIndex, 0, ranges.length - 1);
+    let tagged = new GrowableArray<TaggedRange>(ranges.length);
+    for (let i in 0..ranges.length) {
+      tagged.push(new TaggedRange(ranges[i], i == clampedPrimary));
+    }
+    tagged.sort(
+      (a, b) => {
+        if (a.range.start != b.range.start) {
+          return a.range.start - b.range.start;
+        }
+        return a.range.end - b.range.end;
+      }
+    );
+
+    let merged = new GrowableArray<SelectionRange>(tagged.length);
+    var resolvedPrimary = 0;
+    for (let item in tagged) {
+      if (merged.length == 0) {
+        merged.push(item.range);
+        if (item.isPrimary) {
+          resolvedPrimary = 0;
+        }
+      } else {
+        let lastIdx = merged.length - 1;
+        let prev = merged[lastIdx];
+        if (shouldMergeSorted(prev, item.range)) {
+          merged[lastIdx] = mergeRanges(prev, item.range);
+          if (item.isPrimary) {
+            resolvedPrimary = lastIdx;
+          }
+        } else {
+          merged.push(item.range);
+          if (item.isPrimary) {
+            resolvedPrimary = merged.length - 1;
+          }
+        }
+      }
+    }
+    return new SelectionSet.#internal(merged, resolvedPrimary);
+  }
+
+  /** Number of selections (always >= 1). */
+  length: i32 {
+    get {
+      return this.#ranges.length;
+    }
+  }
+
+  /** Index of the primary selection in this sorted set. */
+  primaryIndex: i32 {
+    get {
+      return this.#primaryIndex;
+    }
+  }
+
+  /** The primary selection range. */
+  primary: SelectionRange {
+    get {
+      return this.#ranges[this.#primaryIndex];
+    }
+  }
+
+  /** Whether there is only one selection. */
+  isSingle: boolean {
+    get {
+      return this.#ranges.length == 1;
+    }
+  }
+
+  /** Whether every selection in this set is collapsed. */
+  allEmpty: boolean {
+    get {
+      for (let r in this.#ranges) {
+        if (!r.isEmpty) {
+          return false;
+        }
+      }
+      return true;
+    }
+  }
+
+  /** Returns the selection at `index`. */
+  operator [](index: i32): SelectionRange {
+    return this.#ranges[index];
+  }
+
+  /** Returns a copy of the normalized selection ranges. */
+  toArray(): GrowableArray<SelectionRange> {
+    return this.#ranges.toArray();
+  }
+
+  /** Adds `range` and re-normalizes the set. */
+  add(range: SelectionRange, makePrimary: boolean = true): SelectionSet {
+    let next = this.#ranges.toArray();
+    next.push(range);
+    let nextPrimary = if (makePrimary) next.length - 1 else this.#primaryIndex;
+    return SelectionSet.normalize(next, nextPrimary);
+  }
+
+  /** Drops secondary cursors, keeping only the primary selection. */
+  collapseToPrimary(): SelectionSet {
+    return SelectionSet.single(this.primary);
+  }
+
+  /** Value equality across ranges and primary index. */
+  operator ==(other: SelectionSet): boolean {
+    if (this.#primaryIndex != other.#primaryIndex) {
+      return false;
+    }
+    if (this.#ranges.length != other.#ranges.length) {
+      return false;
+    }
+    for (let i in 0..this.#ranges.length) {
+      if (this.#ranges[i] != other.#ranges[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  [Iterable.iterator](): Iterator<SelectionRange> {
+    return this.#ranges.[Iterable.iterator]();
+  }
+}
+
+/** Immutable snapshot of a document's text and selections, used by undo/redo. */
+export final class DocumentSnapshot {
+  text: String;
+  selections: SelectionSet;
+
+  new(this.text, this.selections) {}
+
+  operator ==(other: DocumentSnapshot): boolean {
+    return this.text == other.text && this.selections == other.selections;
+  }
+}
+
+/** A single replacement `[start, end) -> replacement` inside a multi-cursor edit transaction. */
+final class TextEdit {
+  start: i32;
+  end: i32;
+  replacement: String;
+
+  new(this.start, this.end, this.replacement) {}
+}
+
+/**
+ * Multi-line, multi-cursor text document with line indexing and undo/redo history.
+ *
+ * All edits are executed as sorted single-pass transactions that adjust every
+ * simultaneous cursor offset consistently. Consecutive single-character
+ * insertions coalesce into a single undo entry until interrupted by a newline,
+ * deletion, cursor move, multi-character insert, or `breakUndoGroup()`.
+ */
+export final class CodeDocument {
+  var #text: String;
+  var #lines: LineIndex;
+  var #selections: SelectionSet;
+  #undoStack = new GrowableArray<DocumentSnapshot>();
+  #redoStack = new GrowableArray<DocumentSnapshot>();
+  var #lastEditKind: EditKind = EditKind.None;
+  #tabSize: i32;
+  #maxHistory: i32;
+
+  new(text: String = '', selections: SelectionSet | null = null, tabSize: i32 = 2, maxHistory: i32 = 200) : #text = text, #lines = new LineIndex(
+    text
+  ), #selections = SelectionSet.caret(
+    0
+  ), #tabSize = if (tabSize
+    > 0) tabSize else 2, #maxHistory = if (maxHistory > 0) maxHistory else 1 {
+    if (selections != null) {
+      this.#selections = this.#clampSelections(selections);
+    }
+  }
+
+  /** Current document text. */
+  text: String {
+    get {
+      return this.#text;
+    }
+  }
+
+  /** Current line index for `text`. */
+  lines: LineIndex {
+    get {
+      return this.#lines;
+    }
+  }
+
+  /** Number of lines in the document. */
+  lineCount: i32 {
+    get {
+      return this.#lines.lineCount;
+    }
+  }
+
+  /** Current normalized multi-cursor selection set. */
+  selections: SelectionSet {
+    get {
+      return this.#selections;
+    }
+  }
+
+  /** Configured spaces-per-indent width. */
+  tabSize: i32 {
+    get {
+      return this.#tabSize;
+    }
+  }
+
+  /** Whether an undo entry is available. */
+  canUndo: boolean {
+    get {
+      return this.#undoStack.length > 0;
+    }
+  }
+
+  /** Whether a redo entry is available. */
+  canRedo: boolean {
+    get {
+      return this.#redoStack.length > 0;
+    }
+  }
+
+  /** Returns an immutable snapshot of the current text and selections. */
+  snapshot(): DocumentSnapshot {
+    return new DocumentSnapshot(this.#text, this.#selections);
+  }
+
+  /** Returns the selected text for each selection in document order. */
+  selectedTexts(): GrowableArray<String> {
+    let out = new GrowableArray<String>(this.#selections.length);
+    for (let r in this.#selections) {
+      out.push(
+        this.#text.slice(
+          indexAt(this.#text, r.start),
+          indexAt(this.#text, r.end)
+        )
+      );
+    }
+    return out;
+  }
+
+  /** Stops consecutive character inserts from coalescing into the previous undo entry. */
+  breakUndoGroup(): void {
+    this.#lastEditKind = EditKind.None;
+  }
+
+  /** Replaces the current selection set, clamping offsets to valid grapheme boundaries. */
+  setSelections(selections: SelectionSet): void {
+    this.#selections = this.#clampSelections(selections);
+    this.#lastEditKind = EditKind.None;
+  }
+
+  /** Sets a single collapsed caret at UTF-8 byte `offset`. */
+  setCursor(offset: i32): void {
+    this.setSelections(SelectionSet.caret(snapOffset(this.#text, offset)));
+  }
+
+  /** Sets a single collapsed caret at 0-based `(line, col)`. */
+  setCursorAt(line: i32, col: i32): void {
+    this.setCursor(this.#lines.offsetAt(line, col));
+  }
+
+  /** Selects the entire document as one selection. */
+  selectAll(): void {
+    this.#selections = SelectionSet.single(
+      new SelectionRange(0, this.#text.utf8.length, none)
+    );
+    this.#lastEditKind = EditKind.None;
+  }
+
+  /** Collapses multi-cursor state down to the primary selection. */
+  collapseToPrimary(): void {
+    this.#selections = this.#selections.collapseToPrimary();
+    this.#lastEditKind = EditKind.None;
+  }
+
+  /** Adds a collapsed caret at UTF-8 byte `offset` and makes it primary. */
+  addCursorAt(offset: i32): void {
+    let snapped = snapOffset(this.#text, offset);
+    this.#selections = this.#selections.add(
+      SelectionRange.caret(snapped),
+      true
+    );
+    this.#lastEditKind = EditKind.None;
+  }
+
+  /**
+   * Adds a caret one line above each existing selection that is not on line 0,
+   * preserving `preferredCol`. Returns true if any new cursor was added.
+   */
+  addCursorAbove(): boolean {
+    let next = new GrowableArray<SelectionRange>(this.#selections.length * 2);
+    var newPrimary = 0;
+    for (let i in 0..this.#selections.length) {
+      let r = this.#selections[i];
+      let lc = this.#lines.lineColAt(r.focus);
+      let pref = if (let Some {value} = r.preferredCol) value else lc.col;
+      next.push(r.withPreferredCol(some(pref)));
+      if (i == this.#selections.primaryIndex) {
+        newPrimary = next.length - 1;
+      }
+      if (lc.line > 0) {
+        let targetOffset = this.#lines.offsetAt(lc.line - 1, pref);
+        next.push(SelectionRange.caret(targetOffset, some(pref)));
+        if (i == this.#selections.primaryIndex) {
+          newPrimary = next.length - 1;
+        }
+      }
+    }
+    let normalized = SelectionSet.normalize(next, newPrimary);
+    let changed = normalized != this.#selections;
+    this.#selections = normalized;
+    this.#lastEditKind = EditKind.None;
+    return changed;
+  }
+
+  /**
+   * Adds a caret one line below each existing selection that is not on the last
+   * line, preserving `preferredCol`. Returns true if any new cursor was added.
+   */
+  addCursorBelow(): boolean {
+    let lastLine = this.#lines.lineCount - 1;
+    let next = new GrowableArray<SelectionRange>(this.#selections.length * 2);
+    var newPrimary = 0;
+    for (let i in 0..this.#selections.length) {
+      let r = this.#selections[i];
+      let lc = this.#lines.lineColAt(r.focus);
+      let pref = if (let Some {value} = r.preferredCol) value else lc.col;
+      next.push(r.withPreferredCol(some(pref)));
+      if (i == this.#selections.primaryIndex) {
+        newPrimary = next.length - 1;
+      }
+      if (lc.line < lastLine) {
+        let targetOffset = this.#lines.offsetAt(lc.line + 1, pref);
+        next.push(SelectionRange.caret(targetOffset, some(pref)));
+        if (i == this.#selections.primaryIndex) {
+          newPrimary = next.length - 1;
+        }
+      }
+    }
+    let normalized = SelectionSet.normalize(next, newPrimary);
+    let changed = normalized != this.#selections;
+    this.#selections = normalized;
+    this.#lastEditKind = EditKind.None;
+    return changed;
+  }
+
+  /**
+   * Selects the word under the primary caret if it is collapsed, or adds the
+   * next unselected occurrence of the primary selection's text (wrapping around
+   * the document). Returns true if the selection set changed.
+   */
+  selectNextOccurrence(): boolean {
+    let primary = this.#selections.primary;
+    if (primary.isEmpty) {
+      if (let (true, word) = wordBoundsAt(this.#text, primary.focus)) {
+        let next = this.#selections.toArray();
+        next[this.#selections.primaryIndex] = word;
+        this.#selections = SelectionSet.normalize(
+          next,
+          this.#selections.primaryIndex
+        );
+        this.#lastEditKind = EditKind.None;
+        return true;
+      }
+      return false;
+    }
+
+    let needle = this.#text.slice(
+      indexAt(this.#text, primary.start),
+      indexAt(this.#text, primary.end)
+    );
+    let needleBytes = needle.utf8.length;
+    if (needleBytes == 0) {
+      return false;
+    }
+
+    // Search forward from the primary selection's end, then wrap from 0.
+    let found = this.#findNextUnselectedOccurrence(
+      needle,
+      needleBytes,
+      primary.end
+    );
+    if (let Some {value} = found) {
+      this.#selections = this.#selections.add(value, true);
+      this.#lastEditKind = EditKind.None;
+      return true;
+    }
+    return false;
+  }
+
+  /** Moves every cursor in `direction`, collapsing any active selections. */
+  moveAll(direction: MoveDirection): void {
+    let next = new GrowableArray<SelectionRange>(this.#selections.length);
+    for (let r in this.#selections) {
+      next.push(this.#moveOne(r, direction, false));
+    }
+    this.#selections = SelectionSet.normalize(
+      next,
+      this.#selections.primaryIndex
+    );
+    this.#lastEditKind = EditKind.None;
+  }
+
+  /** Extends every selection's focus in `direction`, keeping anchors fixed. */
+  extendAll(direction: MoveDirection): void {
+    let next = new GrowableArray<SelectionRange>(this.#selections.length);
+    for (let r in this.#selections) {
+      next.push(this.#moveOne(r, direction, true));
+    }
+    this.#selections = SelectionSet.normalize(
+      next,
+      this.#selections.primaryIndex
+    );
+    this.#lastEditKind = EditKind.None;
+  }
+
+  /** Inserts `inserted` at every cursor, replacing any selected ranges. */
+  insertText(inserted: String): void {
+    if (inserted.isEmpty && this.#selections.allEmpty) {
+      return;
+    }
+    let coalescable = this.#selections.allEmpty
+      && isSingleTypingGrapheme(inserted);
+    let kind = if (coalescable) EditKind.InsertChar else EditKind.Other;
+    this.#recordUndo(kind);
+
+    let edits = new GrowableArray<TextEdit>(this.#selections.length);
+    for (let r in this.#selections) {
+      edits.push(new TextEdit(r.start, r.end, inserted));
+    }
+    this.#applyCursorEdits(edits);
+  }
+
+  /** Inserts a newline at every cursor, optionally preserving each line's leading indentation. */
+  insertNewline(autoIndent: boolean = false): void {
+    this.#recordUndo(EditKind.Other);
+    let edits = new GrowableArray<TextEdit>(this.#selections.length);
+    for (let r in this.#selections) {
+      let replacement = if (autoIndent) {
+        `\n${this.#leadingIndentBefore(r.start)}`;
+      } else {
+        '\n';
+      };
+      edits.push(new TextEdit(r.start, r.end, replacement));
+    }
+    this.#applyCursorEdits(edits);
+  }
+
+  /** Deletes every selection, or one `step` backward from each collapsed caret. */
+  backspace(step: DeleteStep = DeleteStep.Character): void {
+    let edits = new GrowableArray<TextEdit>(this.#selections.length);
+    var prevEnd = 0;
+    var anyChange = false;
+    for (let r in this.#selections) {
+      var delStart = r.start;
+      let delEnd = r.end;
+      if (r.isEmpty) {
+        delStart = match (step) {
+          case DeleteStep.Character: graphemeBefore(this.#text, r.focus)
+          case DeleteStep.Word: wordBefore(this.#text, r.focus)
+          case DeleteStep.Line: this.#lines.lineStart(
+            this.#lines.lineAt(r.focus)
+          )
+        };
+        if (delStart < prevEnd) {
+          delStart = prevEnd;
+        }
+      }
+      if (delStart < delEnd) {
+        anyChange = true;
+      }
+      edits.push(new TextEdit(delStart, delEnd, ''));
+      prevEnd = delEnd;
+    }
+    if (!anyChange) {
+      return;
+    }
+    this.#recordUndo(EditKind.Other);
+    this.#applyCursorEdits(edits);
+  }
+
+  /** Deletes every selection, or one `step` forward from each collapsed caret. */
+  deleteForward(step: DeleteStep = DeleteStep.Character): void {
+    let edits = new GrowableArray<TextEdit>(this.#selections.length);
+    var anyChange = false;
+    let count = this.#selections.length;
+    for (let i in 0..count) {
+      let r = this.#selections[i];
+      let delStart = r.start;
+      var delEnd = r.end;
+      if (r.isEmpty) {
+        let nextBound = if (i + 1
+          < count) this.#selections[i + 1].start else this.#text.utf8.length;
+        delEnd = match (step) {
+          case DeleteStep.Character: graphemeAfter(this.#text, r.focus)
+          case DeleteStep.Word: wordAfter(this.#text, r.focus)
+          case DeleteStep.Line: this.#lines.lineEnd(this.#lines.lineAt(r.focus))
+        };
+        if (delEnd > nextBound) {
+          delEnd = nextBound;
+        }
+      }
+      if (delStart < delEnd) {
+        anyChange = true;
+      }
+      edits.push(new TextEdit(delStart, delEnd, ''));
+    }
+    if (!anyChange) {
+      return;
+    }
+    this.#recordUndo(EditKind.Other);
+    this.#applyCursorEdits(edits);
+  }
+
+  /**
+   * Prepends `indent` (default `tabSize` spaces) to every unique line touched
+   * by the active selections, shifting all anchors and focuses accordingly.
+   */
+  indentLines(indent: String | null = null): void {
+    let prefix = indent ?? repeatSpaces(this.#tabSize);
+    if (prefix.isEmpty) {
+      return;
+    }
+    let touchedLines = this.#touchedLines();
+    if (touchedLines.length == 0) {
+      return;
+    }
+    this.#recordUndo(EditKind.Other);
+    let edits = new GrowableArray<TextEdit>(touchedLines.length);
+    for (let line in touchedLines) {
+      let start = this.#lines.lineStart(line);
+      edits.push(new TextEdit(start, start, prefix));
+    }
+    this.#applyOffsetShiftingEdits(edits);
+  }
+
+  /**
+   * Removes up to `width` leading spaces (default `tabSize`), or one leading tab,
+   * from every unique line touched by the active selections.
+   */
+  dedentLines(width: i32 = -1): void {
+    let maxRemove = if (width > 0) width else this.#tabSize;
+    let touchedLines = this.#touchedLines();
+    if (touchedLines.length == 0) {
+      return;
+    }
+    let bytes = this.#text.utf8;
+    let edits = new GrowableArray<TextEdit>(touchedLines.length);
+    for (let line in touchedLines) {
+      let start = this.#lines.lineStart(line);
+      let end = this.#lines.lineEnd(line);
+      if (start >= end) {
+        continue;
+      }
+      if (bytes[start] == BYTE_TAB) {
+        edits.push(new TextEdit(start, start + 1, ''));
+      } else {
+        var removed = 0;
+        while (removed < maxRemove
+          && start + removed < end
+          && bytes[start + removed] == BYTE_SPACE) {
+          removed += 1;
+        }
+        if (removed > 0) {
+          edits.push(new TextEdit(start, start + removed, ''));
+        }
+      }
+    }
+    if (edits.length == 0) {
+      return;
+    }
+    this.#recordUndo(EditKind.Other);
+    this.#applyOffsetShiftingEdits(edits);
+  }
+
+  /** Restores the previous snapshot from the undo stack. Returns false when empty. */
+  undo(): boolean {
+    if (this.#undoStack.length == 0) {
+      return false;
+    }
+    this.#redoStack.push(this.snapshot());
+    let prev = this.#undoStack.pop();
+    this.#restore(prev);
+    return true;
+  }
+
+  /** Re-applies the next snapshot from the redo stack. Returns false when empty. */
+  redo(): boolean {
+    if (this.#redoStack.length == 0) {
+      return false;
+    }
+    this.#undoStack.push(this.snapshot());
+    let next = this.#redoStack.pop();
+    this.#restore(next);
+    return true;
+  }
+
+  #restore(snap: DocumentSnapshot): void {
+    this.#text = snap.text;
+    this.#lines = new LineIndex(snap.text);
+    this.#selections = snap.selections;
+    this.#lastEditKind = EditKind.None;
+  }
+
+  #recordUndo(kind: EditKind): void {
+    this.#redoStack.clear();
+    if (kind == EditKind.InsertChar
+      && this.#lastEditKind == EditKind.InsertChar
+      && this.#undoStack.length > 0) {
+      return;
+    }
+    if (this.#undoStack.length >= this.#maxHistory) {
+      let trimmed = this.#undoStack.slice(1, this.#undoStack.length);
+      this.#undoStack.clear();
+      for (let entry in trimmed) {
+        this.#undoStack.push(entry);
+      }
+    }
+    this.#undoStack.push(this.snapshot());
+    this.#lastEditKind = kind;
+  }
+
+  #clampSelections(selections: SelectionSet): SelectionSet {
+    let clamped = new GrowableArray<SelectionRange>(selections.length);
+    for (let r in selections) {
+      clamped.push(
+        new SelectionRange(
+          snapOffset(this.#text, r.anchor),
+          snapOffset(this.#text, r.focus),
+          r.preferredCol
+        )
+      );
+    }
+    return SelectionSet.normalize(clamped, selections.primaryIndex);
+  }
+
+  #moveOne(r: SelectionRange, direction: MoveDirection, extending: boolean): SelectionRange {
+    if (!extending && !r.isEmpty) {
+      if (direction == MoveDirection.Left) {
+        return r.collapsed(false);
+      }
+      if (direction == MoveDirection.Right) {
+        return r.collapsed(true);
+      }
+    }
+
+    var newPref: Option<i32> = none;
+    let target = match (direction) {
+      case MoveDirection.Left: graphemeBefore(this.#text, r.focus)
+      case MoveDirection.Right: graphemeAfter(this.#text, r.focus)
+      case MoveDirection.WordLeft: wordBefore(this.#text, r.focus)
+      case MoveDirection.WordRight: wordAfter(this.#text, r.focus)
+      case MoveDirection.LineStart: this.#lines.lineStart(
+        this.#lines.lineAt(r.focus)
+      )
+      case MoveDirection.LineEnd: this.#lines.lineEnd(
+        this.#lines.lineAt(r.focus)
+      )
+      case MoveDirection.DocumentStart: 0
+      case MoveDirection.DocumentEnd: this.#text.utf8.length
+      case MoveDirection.Up: {
+        let baseOffset = if (extending || r.isEmpty) r.focus else r.start;
+        let lc = this.#lines.lineColAt(baseOffset);
+        let pref = if (let Some {value} = r.preferredCol) value else lc.col;
+        newPref = some(pref);
+        if (lc.line > 0) {
+          this.#lines.offsetAt(lc.line - 1, pref);
+        } else {
+          0;
+        };
+      }
+      case MoveDirection.Down: {
+        let baseOffset = if (extending || r.isEmpty) r.focus else r.end;
+        let lc = this.#lines.lineColAt(baseOffset);
+        let pref = if (let Some {value} = r.preferredCol) value else lc.col;
+        newPref = some(pref);
+        if (lc.line + 1 < this.#lines.lineCount) {
+          this.#lines.offsetAt(lc.line + 1, pref);
+        } else {
+          this.#text.utf8.length;
+        };
+      }
+    };
+
+    if (extending) {
+      return new SelectionRange(r.anchor, target, newPref);
+    }
+    return new SelectionRange(target, target, newPref);
+  }
+
+  #findNextUnselectedOccurrence(needle: String, needleBytes: i32, searchFrom: i32): Option<SelectionRange> {
+    let textLen = this.#text.utf8.length;
+    var scanFrom = searchFrom;
+    // Pass 1: from `searchFrom` to end of text.
+    while (scanFrom <= textLen - needleBytes) {
+      if (let (true, idx) = this.#text.indexOf(
+        needle,
+        indexAt(this.#text, scanFrom)
+      )) {
+        let start = offsetOf(this.#text, idx);
+        let end = start + needleBytes;
+        if (!this.#isRangeAlreadySelected(start, end)) {
+          return some(new SelectionRange(start, end, none));
+        }
+        scanFrom = end;
+      } else {
+        break;
+      }
+    }
+    // Pass 2: wrap from 0 up to `searchFrom`.
+    scanFrom = 0;
+    while (scanFrom < searchFrom && scanFrom <= textLen - needleBytes) {
+      if (let (true, idx) = this.#text.indexOf(
+        needle,
+        indexAt(this.#text, scanFrom)
+      )) {
+        let start = offsetOf(this.#text, idx);
+        if (start >= searchFrom) {
+          break;
+        }
+        let end = start + needleBytes;
+        if (!this.#isRangeAlreadySelected(start, end)) {
+          return some(new SelectionRange(start, end, none));
+        }
+        scanFrom = end;
+      } else {
+        break;
+      }
+    }
+    return none;
+  }
+
+  #isRangeAlreadySelected(start: i32, end: i32): boolean {
+    for (let r in this.#selections) {
+      if (r.start == start && r.end == end) {
+        return true;
+      }
+      if (!r.isEmpty && r.start < end && start < r.end) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #leadingIndentBefore(offset: i32): String {
+    let line = this.#lines.lineAt(offset);
+    let start = this.#lines.lineStart(line);
+    let limit = if (offset
+      < this.#lines.lineEnd(line)) offset else this.#lines.lineEnd(line);
+    let bytes = this.#text.utf8;
+    var pos = start;
+    while (pos < limit
+      && (bytes[pos] == BYTE_SPACE || bytes[pos] == BYTE_TAB)) {
+      pos += 1;
+    }
+    return this.#text.slice(
+      indexAt(this.#text, start),
+      indexAt(this.#text, pos)
+    );
+  }
+
+  #touchedLines(): GrowableArray<i32> {
+    let lines = new GrowableArray<i32>();
+    var lastAdded = -1;
+    for (let r in this.#selections) {
+      let startLine = this.#lines.lineAt(r.start);
+      var endLine = this.#lines.lineAt(r.end);
+      // A non-empty selection ending at column 0 does not include the trailing line.
+      if (!r.isEmpty
+        && endLine > startLine
+        && r.end == this.#lines.lineStart(endLine)) {
+        endLine -= 1;
+      }
+      for (let line in startLine..endLine + 1) {
+        if (line > lastAdded) {
+          lines.push(line);
+          lastAdded = line;
+        }
+      }
+    }
+    return lines;
+  }
+
+  /**
+   * Applies one sorted non-overlapping edit per selection, placing each
+   * resulting caret immediately after its edit's replacement text.
+   */
+  #applyCursorEdits(edits: GrowableArray<TextEdit>): void {
+    let out = new StringBuilder();
+    let newRanges = new GrowableArray<SelectionRange>(edits.length);
+    var cursor = 0;
+    var delta = 0;
+
+    for (let edit in edits) {
+      if (edit.start > cursor) {
+        out.append(
+          this.#text.slice(
+            indexAt(this.#text, cursor),
+            indexAt(this.#text, edit.start)
+          )
+        );
+      }
+      out.append(edit.replacement);
+      let repBytes = edit.replacement.utf8.length;
+      let caretPos = edit.start + delta + repBytes;
+      newRanges.push(SelectionRange.caret(caretPos));
+      delta += repBytes - (edit.end - edit.start);
+      cursor = edit.end;
+    }
+    if (cursor < this.#text.utf8.length) {
+      out.append(
+        this.#text.slice(indexAt(this.#text, cursor), this.#text.endIndex)
+      );
+    }
+
+    this.#text = out.toString();
+    this.#lines = new LineIndex(this.#text);
+    this.#selections = SelectionSet.normalize(
+      newRanges,
+      this.#selections.primaryIndex
+    );
+  }
+
+  /**
+   * Applies sorted non-overlapping edits (such as line indents or dedents) and
+   * remaps every selection's anchor and focus across the edits.
+   */
+  #applyOffsetShiftingEdits(edits: GrowableArray<TextEdit>): void {
+    let out = new StringBuilder();
+    var cursor = 0;
+    for (let edit in edits) {
+      if (edit.start > cursor) {
+        out.append(
+          this.#text.slice(
+            indexAt(this.#text, cursor),
+            indexAt(this.#text, edit.start)
+          )
+        );
+      }
+      out.append(edit.replacement);
+      cursor = edit.end;
+    }
+    if (cursor < this.#text.utf8.length) {
+      out.append(
+        this.#text.slice(indexAt(this.#text, cursor), this.#text.endIndex)
+      );
+    }
+
+    let nextRanges = new GrowableArray<SelectionRange>(this.#selections.length);
+    for (let r in this.#selections) {
+      let newAnchor = remapOffset(r.anchor, edits);
+      let newFocus = remapOffset(r.focus, edits);
+      nextRanges.push(new SelectionRange(newAnchor, newFocus, none));
+    }
+
+    this.#text = out.toString();
+    this.#lines = new LineIndex(this.#text);
+    this.#selections = SelectionSet.normalize(
+      nextRanges,
+      this.#selections.primaryIndex
+    );
+  }
+}
+
+/** Maps a pre-edit UTF-8 byte `offset` through a sorted list of non-overlapping edits. */
+function remapOffset(offset: i32, edits: GrowableArray<TextEdit>): i32 {
+  var delta = 0;
+  for (let edit in edits) {
+    let repLen = edit.replacement.utf8.length;
+    if (edit.start == edit.end) {
+      // Pure insertion: shift offsets at or after the insertion point.
+      if (offset >= edit.start) {
+        delta += repLen;
+      } else {
+        break;
+      }
+    } else if (offset >= edit.end) {
+      delta += repLen - (edit.end - edit.start);
+    } else if (offset > edit.start) {
+      // Offset fell inside a deleted prefix: clamp to the end of the replacement.
+      return edit.start + delta + repLen;
+    } else {
+      break;
+    }
+  }
+  return offset + delta;
+}

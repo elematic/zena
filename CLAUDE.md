@@ -24,3 +24,4 @@ read the CONTEXT.md nearest their work before editing:
 - `packages/website/CONTEXT.md` — the Eleventy website, blog posts, social-card image rules, and playground includes
 - `packages/zenafx-render/CONTEXT.md` — platform-independent ZenaFX rendering engine (retained scene, taffy, parley, vello_cpu)
 - `packages/zenafx-web/CONTEXT.md` — ZenaFX web runtime (wasm32 engine + JS Component Model Async host + Canvas2D/WebGPU surface)
+- `packages/zenafx-showcase/CONTEXT.md` — ZenaFX showcase app (Component Catalog, Obsidian workspace, and Zed IDE demos)

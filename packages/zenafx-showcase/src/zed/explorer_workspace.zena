@@ -1,0 +1,785 @@
+/**
+ * Mode 2 — Desktop Settings & File/Mail Explorer:
+ * `MillerColumns` multi-column browser with rich preview pane, `ContextMenu`
+ * (`Open`, `Rename`, `Inspect`, `Delete`), `ToastHost` feedback, and a modal
+ * Preferences `Dialog` built with `Form` / `Fieldset` / `FormField` / `Select`
+ * / `Switch` / `Slider`.
+ */
+
+import {none, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {TreeNode} from 'zenafx-ui/data_model';
+import {
+  Align,
+  Axis,
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  Box,
+  ButtonVariant,
+  ButtonView,
+  Card,
+  CardVariant,
+  ContextMenu,
+  ControlSize,
+  Dialog,
+  DialogSize,
+  FieldValidator,
+  Fieldset,
+  FieldsetVariant,
+  Form,
+  FormField,
+  FormFieldLayout,
+  FormModel,
+  HStack,
+  Icon,
+  IconSize,
+  Justify,
+  MenuEntry,
+  MillerColumns,
+  Role,
+  Select,
+  SelectOption,
+  SemanticTone,
+  Slider,
+  Style,
+  Switch,
+  TemplateInstance,
+  Text,
+  TextInputView,
+  VStack,
+  View,
+  backgroundProp,
+  borderColorProp,
+  borderSubtle,
+  borderWidth,
+  borderWidthProp,
+  cornerRadiusProp,
+  defaultFontMono,
+  fontSizeMd,
+  fontSizeSm,
+  fontSizeXs,
+  full,
+  iconBell,
+  iconCode,
+  iconEdit,
+  iconFolder,
+  iconInfo,
+  iconSettings,
+  iconSliders,
+  iconTrash,
+  menuItem,
+  menuSeparator,
+  minLength,
+  px,
+  radiusMd,
+  required,
+  surfaceChrome,
+  surfaceRaised,
+  surfaceSunken,
+  syncFormFields,
+  textColorProp,
+  textMuted,
+  textPrimary,
+  textSecondary,
+  textSizeProp,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {
+  ExplorerDataset,
+  ExplorerItem,
+  ZedPreferences,
+  createExplorerDataset,
+  iconForExplorerItem,
+} from './data.zena';
+
+let explorerRootStyle = Style {
+  width: full,
+  height: full,
+  grow: 1.0,
+  shrink: 1.0,
+  minHeight: px(0.0),
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let explorerToolbarStyle = Style {
+  width: full,
+  padding: { x: 12.0, y: 8.0 },
+  borderWidths: { bottom: 1.0 },
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  gap: 8.0,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceChrome)
+  useProp(borderColorProp, borderSubtle)
+};
+
+let explorerBodyStyle = Style {
+  width: full,
+  height: full,
+  grow: 1.0,
+  shrink: 1.0,
+  minHeight: px(0.0),
+  padding: { all: 12.0 },
+  gap: 10.0,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let millerHostStyle = Style {
+  width: full,
+  height: full,
+  grow: 1.0,
+  shrink: 1.0,
+  minHeight: px(0.0),
+  minWidth: px(0.0),
+  align: Align.Stretch
+};
+
+let previewTitleStyle = Style {
+  fontWeight: 700,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeMd)
+};
+
+let previewPathStyle = Style {
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let previewSummaryStyle = Style {
+  useProp(textColorProp, textSecondary)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let previewCodeBoxStyle = Style {
+  width: full,
+  padding: { all: 10.0 },
+  gap: 4.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+
+  useProp(backgroundProp, surfaceSunken)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+};
+
+let previewCodeLineStyle = Style {
+  fontFamily: defaultFontMono,
+  fontSize: 11.0,
+  lineHeight: 16.0,
+
+  useProp(textColorProp, textPrimary)
+};
+
+let hintLineStyle = Style {
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let dialogFooterRowStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.End,
+  gap: 8.0
+};
+
+/**
+ * Modal Preferences `Dialog` built with `Form`, `Fieldset`, `FormField`
+ * (`FormModel` validation), `Select`, `Slider`, and `Switch`.
+ */
+export class PreferencesDialog extends View {
+  #prefs: ZedPreferences;
+  #onSave: (prefs: ZedPreferences) => void;
+  #onToast: (title: String, desc: String | null) => void;
+
+  @signal var #open: boolean = false;
+  var #draftKeymap: String;
+  var #draftFontSize: f64;
+  var #draftTabSize: f64;
+  var #draftFormatOnSave: boolean;
+  var #draftLineNumbers: boolean;
+
+  #model = new FormModel();
+  var #form: Form | null = null;
+  var #nameInput: TextInputView | null = null;
+  var #keymapSelect: Select | null = null;
+  var #fontSlider: Slider | null = null;
+  var #tabSlider: Slider | null = null;
+  var #formatSwitch: Switch | null = null;
+  var #lineNumSwitch: Switch | null = null;
+  var #dialog: Dialog | null = null;
+
+  new(prefs: ZedPreferences, onSave: (prefs: ZedPreferences) => void, onToast: (title: String, desc: String | null) => void) : #prefs = prefs, #onSave = onSave, #onToast = onToast, #draftKeymap = prefs.keymap, #draftFontSize = prefs.fontSize, #draftTabSize = prefs.tabSize, #draftFormatOnSave = prefs.formatOnSave, #draftLineNumbers = prefs.lineNumbers, super() {
+    let nameValidators = new GrowableArray<FieldValidator>();
+    nameValidators.push(required('Workspace name is required'));
+    nameValidators.push(minLength(2, 'Use at least 2 characters'));
+    this.#model.registerField(
+      'workspaceName',
+      prefs.workspaceName,
+      nameValidators
+    );
+
+    this.#nameInput = new TextInputView(
+      prefs.workspaceName,
+      'Workspace name',
+      (v) => {
+        this.#model.setValue('workspaceName', v, true);
+        syncFormFields(this.#model);
+      }
+    );
+
+    let keymapOpts: Array<SelectOption> = [
+      { value: 'zed', label: 'Zed Default' },
+      { value: 'vscode', label: 'VS Code' },
+      { value: 'helix', label: 'Helix' }
+    ];
+    this.#keymapSelect = new Select(
+      keymapOpts,
+      this.#draftKeymap,
+      'Choose keymap',
+      (v) => {
+        this.#draftKeymap = v;
+      },
+      ControlSize.Md,
+      false,
+      false,
+      'Editor keymap'
+    );
+
+    this.#fontSlider = new Slider(
+      this.#draftFontSize,
+      11.0,
+      20.0,
+      false,
+      11.0,
+      20.0,
+      1.0,
+      0,
+      true,
+      5,
+      true,
+      'Editor font size (px)',
+      (v) => {
+        this.#draftFontSize = v;
+      },
+      null,
+      null,
+      null,
+      ControlSize.Sm,
+      false,
+      'Editor font size'
+    );
+
+    this.#tabSlider = new Slider(
+      this.#draftTabSize,
+      2.0,
+      8.0,
+      false,
+      2.0,
+      8.0,
+      2.0,
+      0,
+      true,
+      4,
+      true,
+      'Tab width (spaces)',
+      (v) => {
+        this.#draftTabSize = v;
+      },
+      null,
+      null,
+      null,
+      ControlSize.Sm,
+      false,
+      'Tab width'
+    );
+
+    this.#formatSwitch = new Switch(
+      this.#draftFormatOnSave,
+      'Format document on save',
+      (checked) => {
+        this.#draftFormatOnSave = checked;
+      },
+      ControlSize.Md
+    );
+
+    this.#lineNumSwitch = new Switch(
+      this.#draftLineNumbers,
+      'Show gutter line numbers',
+      (checked) => {
+        this.#draftLineNumbers = checked;
+      },
+      ControlSize.Md
+    );
+
+    this.#form = new Form(
+      this.#model,
+      (m) => {
+        this.#prefs.workspaceName = m.value('workspaceName');
+        this.#prefs.keymap = this.#draftKeymap;
+        this.#prefs.fontSize = this.#draftFontSize;
+        this.#prefs.tabSize = this.#draftTabSize;
+        this.#prefs.formatOnSave = this.#draftFormatOnSave;
+        this.#prefs.lineNumbers = this.#draftLineNumbers;
+        this.#onSave(this.#prefs);
+        this.close();
+        this.#onToast(
+          'Preferences saved',
+          `${this.#prefs.workspaceName} · ${this.#prefs.fontSize as i32}px · keymap ${this.#prefs.keymap}`
+        );
+      },
+      (_m) => {
+        this.#onToast('Validation error', 'Please check highlighted fields.');
+      },
+      null,
+      false,
+      14.0,
+      'Workbench preferences form'
+    );
+
+    let nameInput = this.#nameInput as TextInputView;
+    let keymapSelect = this.#keymapSelect as Select;
+    let fontSlider = this.#fontSlider as Slider;
+    let tabSlider = this.#tabSlider as Slider;
+    let formatSwitch = this.#formatSwitch as Switch;
+    let lineNumSwitch = this.#lineNumSwitch as Switch;
+    let formView = this.#form as Form;
+
+    let bodyView = @ui Box {
+      style: Style {
+        width: full,
+        axis: Axis.Column,
+        align: Align.Stretch,
+        gap: 12.0
+      },
+
+      $(formView)
+      Fieldset {
+        legend: 'Workspace & Keymap',
+        description: 'Identifies your project and keyboard bindings',
+        variant: FieldsetVariant.Bordered,
+
+        FormField(
+          'workspaceName',
+          'Workspace',
+          true,
+          'Shown in title bar and breadcrumbs',
+          null,
+          this.#model,
+          FormFieldLayout.Horizontal,
+          110.0,
+          false,
+          ControlSize.Md,
+          () => {
+            nameInput.focus();
+          }
+        ) {
+          $(nameInput)
+        }
+        FormField(
+          'keymap',
+          'Keymap',
+          false,
+          'Shortcut preset for editor navigation',
+          null,
+          null,
+          FormFieldLayout.Horizontal,
+          110.0
+        ) {
+          $(keymapSelect)
+        }
+      }
+      Fieldset {
+        legend: 'Editor Typography & Formatting',
+        variant: FieldsetVariant.Carded,
+
+        $(fontSlider)
+        $(tabSlider)
+        $(formatSwitch)
+        $(lineNumSwitch)
+      }
+    };
+
+    let footerView = @ui Box {
+      style: dialogFooterRowStyle,
+
+      ButtonView(
+        'Cancel',
+        () => {
+          this.close();
+        },
+        ButtonVariant.Outline,
+        ControlSize.Md
+      )
+      ButtonView(
+        'Save Preferences',
+        () => {
+          this.save();
+        },
+        ButtonVariant.Solid,
+        ControlSize.Md
+      )
+    };
+
+    this.#dialog = new Dialog(
+      false,
+      (isOpen) => {
+        this.#open = isOpen;
+      },
+      null,
+      'Workbench Preferences',
+      'Configure workspace name, keymap preset, typography, and formatting.',
+      null,
+      footerView,
+      bodyView,
+      DialogSize.Lg,
+      true,
+      true
+    );
+  }
+
+  isOpen: boolean {
+    get {
+      return this.#open;
+    }
+  }
+
+  /** Open the Preferences modal dialog synchronized to current values. */
+  open(): void {
+    this.#draftKeymap = this.#prefs.keymap;
+    this.#draftFontSize = this.#prefs.fontSize;
+    this.#draftTabSize = this.#prefs.tabSize;
+    this.#draftFormatOnSave = this.#prefs.formatOnSave;
+    this.#draftLineNumbers = this.#prefs.lineNumbers;
+    (this.#nameInput as TextInputView).value = this.#prefs.workspaceName;
+    this.#model.setValue('workspaceName', this.#prefs.workspaceName, false);
+    (this.#keymapSelect as Select).value = this.#draftKeymap;
+    (this.#fontSlider as Slider).value = this.#draftFontSize;
+    (this.#tabSlider as Slider).value = this.#draftTabSize;
+    (this.#formatSwitch as Switch).checked = this.#draftFormatOnSave;
+    (this.#lineNumSwitch as Switch).checked = this.#draftLineNumbers;
+    this.#open = true;
+    (this.#dialog as Dialog).open = true;
+  }
+
+  /** Validate and save preferences through `Form.submit()`. */
+  save(): boolean {
+    return (this.#form as Form).submit();
+  }
+
+  /** Close the Preferences dialog without saving. */
+  close(): void {
+    this.#open = false;
+    (this.#dialog as Dialog).open = false;
+  }
+
+  build(): TemplateInstance {
+    let dlg = this.#dialog as Dialog;
+    return @ui Box {
+      style: Style { width: px(0.0), height: px(0.0) },
+
+      $(dlg)
+    };
+  }
+}
+
+/**
+ * Mode 2 Explorer & Desktop Settings view pairing `MillerColumns<ExplorerItem>`,
+ * rich leaf preview cards, `ContextMenu` actions, and Preferences `Dialog` trigger.
+ */
+export class ExplorerWorkspace extends View {
+  #prefs: ZedPreferences;
+  #explorerData: ExplorerDataset;
+  #onToast: (title: String, desc: String | null) => void;
+  #onOpenFileInIde: (fileId: String) => void;
+  #onOpenPreferences: () => void;
+
+  @signal var #selectedPath: String = 'Projects / zena-fx-app / src / main.zena';
+  @signal var #selectedFileId: String | null = 'src/main.zena';
+  @signal var #lastActionText: String = 'Right-click an item or select columns to browse files, mail, and settings.';
+  @signal var #prefsSummary: String;
+
+  var #miller: MillerColumns<String> | null = null;
+  var #ctxEntries: Array<MenuEntry> = [];
+
+  new(prefs: ZedPreferences, onToast: (title: String, desc: String | null) => void, onOpenFileInIde: (fileId: String) => void, onOpenPreferences: () => void) : #prefs = prefs, #prefsSummary = `${prefs.workspaceName} · ${prefs.keymap}`, #explorerData = createExplorerDataset(), #onToast = onToast, #onOpenFileInIde = onOpenFileInIde, #onOpenPreferences = onOpenPreferences, super() {
+    let ds = this.#explorerData;
+    let m = new MillerColumns<String>(
+      ds.roots,
+      (name: String) => name,
+      (node: TreeNode<String>) => {
+        let it = ds.findItem(node.id);
+        return if (it != null) iconForExplorerItem(it) else iconFolder;
+      },
+      (name: String) => name,
+      (node: TreeNode<String>) => this.#buildPreview(node),
+      148.0,
+      350.0,
+      'Desktop Explorer columns',
+      (path, preview) => {
+        this.#onMillerSelect(path, preview);
+      },
+      (node) => {
+        this.#handleOpenNode(node);
+      }
+    );
+
+    // Pre-open Projects -> zena-fx-app -> src -> main.zena so initial frame is rich.
+    m.select(0, 0);
+    m.select(1, 0);
+    m.select(2, 0);
+    m.select(3, 0);
+    this.#miller = m;
+
+    this.#ctxEntries = [
+      menuItem('ctx:open', 'Open', null, iconFolder),
+      menuItem('ctx:rename', 'Rename', null, iconEdit),
+      menuItem('ctx:inspect', 'Inspect', null, iconInfo),
+      menuSeparator(),
+      menuItem('ctx:delete', 'Delete', null, iconTrash, null, false, true)
+    ];
+  }
+
+  miller: MillerColumns<String> {
+    get {
+      return this.#miller as MillerColumns<String>;
+    }
+  }
+
+  /** Refresh workspace preference badge summary after saving settings. */
+  applyPreferences(prefs: ZedPreferences): void {
+    this.#prefsSummary = `${prefs.workspaceName} · ${prefs.keymap}`;
+  }
+
+  #onMillerSelect(path: GrowableArray<TreeNode<String>>, preview: TreeNode<String> | null): void {
+    if (preview != null) {
+      let it = this.#explorerData.findItem(preview.id);
+      if (it != null) {
+        this.#selectedPath = it.path;
+        this.#selectedFileId = it.fileId;
+      }
+      return;
+    }
+    if (path.length > 0) {
+      let last = path[path.length - 1];
+      let it = this.#explorerData.findItem(last.id);
+      if (it != null) {
+        this.#selectedPath = it.path;
+        this.#selectedFileId = it.fileId;
+      }
+    }
+  }
+
+  #handleOpenNode(node: TreeNode<String>): void {
+    let it = this.#explorerData.findItem(node.id);
+    if (it == null) {
+      return;
+    }
+    if (it.fileId != null) {
+      let fid = it.fileId;
+      this.#onToast('Opening in IDE', it.path);
+      this.#onOpenFileInIde(fid);
+      return;
+    }
+    if (it.kind == 'setting') {
+      this.#onOpenPreferences();
+      return;
+    }
+    this.#lastActionText = `Opened ${it.path}`;
+    this.#onToast('Opened', it.path);
+  }
+
+  #handleContextAction(actionId: String): void {
+    let p = this.#selectedPath;
+    if (actionId == 'ctx:open') {
+      let fid = this.#selectedFileId;
+      if (fid != null) {
+        this.#onToast('Opened in IDE', p);
+        this.#onOpenFileInIde(fid);
+      } else {
+        this.#lastActionText = `Opened ${p}`;
+        this.#onToast('Opened item', p);
+      }
+      return;
+    }
+    if (actionId == 'ctx:rename') {
+      this.#lastActionText = `Rename requested for ${p}`;
+      this.#onToast('Rename', `Ready to rename ${p}`);
+      return;
+    }
+    if (actionId == 'ctx:inspect') {
+      this.#lastActionText = `Inspected ${p} (${this.#prefs.workspaceName})`;
+      this.#onToast('Inspect Item', p);
+      return;
+    }
+    if (actionId == 'ctx:delete') {
+      this.#lastActionText = `Delete cancelled (demo safety) for ${p}`;
+      this.#onToast('Move to Trash', `Simulated delete for ${p}`);
+    }
+  }
+
+  #buildPreview(node: TreeNode<String>): TemplateInstance {
+    let item = this.#explorerData.findItem(node.id)
+      ?? new ExplorerItem(node.id, node.item, 'folder', node.item, '', '', '');
+    let tone = if (item.kind == 'mail') {
+      SemanticTone.Accent;
+    } else if (item.kind == 'setting') {
+      SemanticTone.Success;
+    } else {
+      SemanticTone.Neutral;
+    };
+    let previewLines = item.previewLines;
+
+    return @ui Box {
+      style: Style {
+        width: full,
+        axis: Axis.Column,
+        align: Align.Stretch,
+        gap: 10.0,
+        padding: { all: 10.0 }
+      },
+
+      Card(CardVariant.Outlined, null, null, 12.0) {
+        VStack(8.0, Align.Start) {
+          HStack(8.0, Align.Center) {
+            Icon(iconForExplorerItem(item), IconSize.Md) {}
+            Text(item.name) { style: previewTitleStyle }
+            Badge(
+              item.kind.toUpperCase(),
+              tone,
+              BadgeVariant.Soft,
+              BadgeSize.Sm
+            )
+          }
+          Text(item.path) { style: previewPathStyle }
+          Text(
+            `${item.sizeLabel} · Modified ${item.modifiedAt}`
+          ) { style: previewPathStyle }
+          Text(item.summary) { style: previewSummaryStyle }
+        }
+      }
+      $(if (previewLines.length > 0) {
+        @ui Box {
+          style: previewCodeBoxStyle,
+
+          $(previewLines.map(
+            (ln) => @ui Text(ln) { style: previewCodeLineStyle }
+          ))
+        };
+      } else {
+        null;
+      })
+      HStack(8.0, Align.Center) {
+        $(if (item.fileId != null) {
+          let fid = item.fileId;
+          new ButtonView(
+            'Open in IDE',
+            () => {
+              this.#onOpenFileInIde(fid);
+            },
+            ButtonVariant.Solid,
+            ControlSize.Sm,
+            iconCode
+          );
+        } else {
+          new ButtonView(
+            'Inspect',
+            () => {
+              this.#handleContextAction('ctx:inspect');
+            },
+            ButtonVariant.Outline,
+            ControlSize.Sm,
+            iconInfo
+          );
+        })
+        ButtonView(
+          'Preferences...',
+          () => {
+            this.#onOpenPreferences();
+          },
+          ButtonVariant.Outline,
+          ControlSize.Sm,
+          iconSettings
+        )
+      }
+    };
+  }
+
+  build(): TemplateInstance {
+    let millerView = this.#miller as MillerColumns<String>;
+    return @ui Box {
+      style: explorerRootStyle,
+      role: Role.Region,
+      ariaLabel: 'Desktop Explorer and Settings',
+
+      Box {
+        style: explorerToolbarStyle,
+
+        HStack(8.0, Align.Center) {
+          Icon(iconFolder, IconSize.Sm) {}
+          Text($(this.#selectedPath)) { style: previewPathStyle }
+          Badge(
+            'workspace',
+            SemanticTone.Accent,
+            BadgeVariant.Soft,
+            BadgeSize.Sm
+          ) { label: $(this.#prefsSummary) }
+        }
+        HStack(8.0, Align.Center) {
+          ButtonView(
+            'Inspect',
+            () => {
+              this.#handleContextAction('ctx:inspect');
+            },
+            ButtonVariant.Outline,
+            ControlSize.Sm,
+            iconInfo
+          )
+          ButtonView(
+            'Preferences...',
+            () => {
+              this.#onOpenPreferences();
+            },
+            ButtonVariant.Solid,
+            ControlSize.Sm,
+            iconSliders
+          )
+        }
+      }
+      Box {
+        style: explorerBodyStyle,
+
+        Box {
+          style: millerHostStyle,
+
+          ContextMenu {
+            items: this.#ctxEntries,
+            focusable: true,
+            style: Style {
+              width: full,
+              height: full,
+              grow: 1.0,
+              shrink: 1.0,
+              minHeight: px(0.0)
+            },
+            ariaLabel: 'Explorer context menu',
+            onSelect: (actionId) => {
+              this.#handleContextAction(actionId);
+            },
+
+            $(millerView)
+          }
+        }
+        Text($(this.#lastActionText)) { style: hintLineStyle }
+      }
+    };
+  }
+}

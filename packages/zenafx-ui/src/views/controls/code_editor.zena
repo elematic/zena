@@ -1,0 +1,1122 @@
+/**
+ * Multi-cursor `CodeEditor` and read-only `CodeView` built on `CodeDocument`
+ * (`code_editing.zena`), `tokenize` (`syntax.zena`), single-node `TextSpan`s,
+ * multi-caret `TextCaret`s, `RangeDecoration` wavy diagnostics/selections, and
+ * `parley` text hit-testing.
+ */
+
+import {Option, Some, StringBuilder, none, some} from 'zena:core';
+import {State, signal, untrack} from 'zena:signals';
+import {
+  CodeDocument,
+  DeleteStep,
+  MoveDirection,
+  SelectionRange,
+  SelectionSet,
+} from '../../code_editing.zena';
+import {
+  SyntaxLanguage,
+  SyntaxSpan,
+  SyntaxTokenKind,
+  tokenize,
+} from '../../syntax.zena';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  CaretStyle,
+  Color,
+  Cursor,
+  DecorationLayer,
+  DecorationUnderline,
+  KeyAnswer,
+  KeyEvent,
+  Overflow,
+  Position,
+  RangeDecoration,
+  Rect,
+  Role,
+  SemanticsProps,
+  Style,
+  TemplateInstance,
+  Text,
+  TextAlign,
+  TextCaret,
+  TextSpan,
+  View,
+  When,
+  WhiteSpace,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  disabled as disabledAttr,
+  focused,
+  hovered,
+  invalid as invalidAttr,
+  outlineColorProp,
+  outlineOffsetProp,
+  outlineWidthProp,
+  prefersDark,
+  prefersHighContrast,
+  px,
+  readonly as readonlyAttr,
+  rgb,
+  rgba,
+  textColorProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {
+  borderDefault,
+  borderFocus,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  dangerStrokeStrong,
+  defaultFontMono,
+  focusRingOffset,
+  focusRingWidth,
+  neutralFillSubtle,
+  radiusMd,
+  surfaceCanvas,
+  surfaceChrome,
+  surfaceSunken,
+  textDisabled,
+  textMuted,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {ancestorDisabledCond, buildStateTags, maybeChild} from './common.zena';
+
+/** Diagnostic severity for `CodeEditor` / `CodeView` range underlines. */
+export enum DiagnosticSeverity {
+  Error,
+  Warning,
+  Info,
+  Hint
+}
+
+/** A source-range diagnostic `[start, end)` rendered with a wavy underline. */
+export class CodeDiagnostic(start: i32, end: i32, severity: DiagnosticSeverity, message: String = '')
+
+function spanStyleForKind(kind: SyntaxTokenKind, dark: boolean): (Option<Color>, Option<u16>, Option<boolean>, Option<boolean>) {
+  return match (kind) {
+    case SyntaxTokenKind.Keyword: (some(
+      if (dark) rgb(0.78, 0.52, 0.96) else rgb(0.55, 0.20, 0.72)
+    ), some(600 as u16), none, none)
+    case SyntaxTokenKind.Type: (some(
+      if (dark) rgb(0.35, 0.80, 0.86) else rgb(0.06, 0.45, 0.56)
+    ), none, none, none)
+    case SyntaxTokenKind.String: (some(
+      if (dark) rgb(0.56, 0.86, 0.52) else rgb(0.11, 0.48, 0.24)
+    ), none, none, none)
+    case SyntaxTokenKind.Number: (some(
+      if (dark) rgb(0.92, 0.68, 0.36) else rgb(0.70, 0.36, 0.04)
+    ), none, none, none)
+    case SyntaxTokenKind.Comment: (some(
+      if (dark) rgb(0.54, 0.59, 0.68) else rgb(0.45, 0.49, 0.56)
+    ), none, some(true), none)
+    case SyntaxTokenKind.Property: (some(
+      if (dark) rgb(0.48, 0.72, 0.98) else rgb(0.12, 0.40, 0.76)
+    ), none, none, none)
+    case SyntaxTokenKind.Operator: (some(
+      if (dark) rgb(0.76, 0.80, 0.88) else rgb(0.32, 0.36, 0.44)
+    ), none, none, none)
+    case SyntaxTokenKind.Punctuation: (some(
+      if (dark) rgb(0.66, 0.70, 0.78) else rgb(0.40, 0.44, 0.52)
+    ), none, none, none)
+    case SyntaxTokenKind.Heading: (some(
+      if (dark) rgb(0.48, 0.72, 0.98) else rgb(0.12, 0.38, 0.80)
+    ), some(700 as u16), none, none)
+    case SyntaxTokenKind.Bold: (none, some(700 as u16), none, none)
+    case SyntaxTokenKind.Italic: (none, none, some(true), none)
+    case SyntaxTokenKind.Code: (some(
+      if (dark) rgb(0.90, 0.66, 0.42) else rgb(0.68, 0.30, 0.08)
+    ), none, none, none)
+    case SyntaxTokenKind.Link: (some(
+      if (dark) rgb(0.45, 0.72, 1.0) else rgb(0.12, 0.42, 0.88)
+    ), none, none, some(true))
+    case SyntaxTokenKind.Identifier: (none, none, none, none)
+  };
+}
+
+/** Convert `syntax.zena` tokens into `TextSpan`s for a single `Text` node. */
+export function buildSyntaxTextSpans(source: String, language: Option<SyntaxLanguage>, dark: boolean): Array<TextSpan> {
+  if (source.isEmpty) {
+    return [];
+  }
+  if (let Some {value as lang} = language) {
+    let tokens = tokenize(source, lang);
+    let out = new GrowableArray<TextSpan>(tokens.length);
+    for (let tok in tokens) {
+      if (tok.end <= tok.start) {
+        continue;
+      }
+      let (col, weight, italic, underline) = spanStyleForKind(tok.kind, dark);
+      if (col is None
+        && weight is None
+        && italic is None
+        && underline is None) {
+        continue;
+      }
+      out.push(
+        new TextSpan(
+          tok.start as u32,
+          tok.end as u32,
+          col,
+          weight,
+          italic,
+          none,
+          underline,
+          none
+        )
+      );
+    }
+    return out;
+  }
+  return [];
+}
+
+function diagnosticColor(severity: DiagnosticSeverity, dark: boolean) {
+  return match (severity) {
+    case DiagnosticSeverity.Error: if (dark) rgb(
+      0.98,
+      0.38,
+      0.38
+    ) else rgb(0.85, 0.15, 0.15)
+    case DiagnosticSeverity.Warning: if (dark) rgb(
+      0.96,
+      0.74,
+      0.25
+    ) else rgb(0.82, 0.50, 0.04)
+    case DiagnosticSeverity.Info: if (dark) rgb(
+      0.42,
+      0.70,
+      1.0
+    ) else rgb(0.15, 0.45, 0.90)
+    case DiagnosticSeverity.Hint: if (dark) rgb(
+      0.62,
+      0.67,
+      0.74
+    ) else rgb(0.46, 0.50, 0.56)
+  };
+}
+
+function diagnosticBg(severity: DiagnosticSeverity, dark: boolean): Option<Color> {
+  return match (severity) {
+    case DiagnosticSeverity.Error: some(
+      if (dark) rgba(
+        0.98,
+        0.35,
+        0.35,
+        0.14 as f32
+      ) else rgba(0.92, 0.18, 0.18, 0.10 as f32)
+    )
+    case DiagnosticSeverity.Warning: some(
+      if (dark) rgba(
+        0.95,
+        0.70,
+        0.20,
+        0.12 as f32
+      ) else rgba(0.85, 0.55, 0.06, 0.08 as f32)
+    )
+    case DiagnosticSeverity.Info: none
+    case DiagnosticSeverity.Hint: none
+  };
+}
+
+/** Build `RangeDecoration`s for selections and wavy diagnostics. */
+export function buildCodeDecorations(selections: SelectionSet | null, diagnostics: Array<CodeDiagnostic>, textByteLen: i32, dark: boolean): Array<RangeDecoration> {
+  let out = new GrowableArray<RangeDecoration>();
+  if (selections != null) {
+    let selBg = if (dark) {
+      rgba(0.35, 0.60, 1.0, 0.28 as f32);
+    } else {
+      rgba(0.18, 0.45, 0.95, 0.20 as f32);
+    };
+    for (let sel in selections) {
+      if (!sel.isEmpty) {
+        let s = if (sel.start < 0) 0 else sel.start;
+        let e = if (sel.end > textByteLen) textByteLen else sel.end;
+        if (e > s) {
+          out.push(
+            new RangeDecoration(
+              s as u32,
+              e as u32,
+              some(selBg),
+              none,
+              0.0,
+              2.0,
+              DecorationUnderline.None,
+              none,
+              DecorationLayer.BehindText
+            )
+          );
+        }
+      }
+    }
+  }
+  for (let diag in diagnostics) {
+    let s = if (diag.start < 0) 0 else diag.start;
+    let e = if (diag.end > textByteLen) textByteLen else diag.end;
+    if (e <= s) {
+      continue;
+    }
+    let underlineStyle = if (diag.severity == DiagnosticSeverity.Hint) {
+      DecorationUnderline.Dashed;
+    } else {
+      DecorationUnderline.Wavy;
+    };
+    out.push(
+      new RangeDecoration(
+        s as u32,
+        e as u32,
+        diagnosticBg(diag.severity, dark),
+        none,
+        0.0,
+        2.0,
+        underlineStyle,
+        some(diagnosticColor(diag.severity, dark)),
+        DecorationLayer.BehindText
+      )
+    );
+  }
+  return out;
+}
+
+function buildLineNumbersText(lineCount: i32) {
+  let count = if (lineCount > 0) lineCount else 1;
+  let sb = new StringBuilder();
+  for (let i in 0..count) {
+    if (i > 0) {
+      sb.append('\n');
+    }
+    sb.append(`${i + 1}`);
+  }
+  return sb.toString();
+}
+
+let codeFrameBaseStyle = Style {
+  axis: Axis.Row,
+  align: Align.Stretch,
+  overflow: Overflow.Clip,
+
+  useProp(backgroundProp, surfaceCanvas)
+  useProp(borderColorProp, borderDefault)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+  When(hovered) {
+    useProp(borderColorProp, borderStrong)
+  }
+  When(focused) {
+    useProp(borderColorProp, borderFocus)
+    useProp(outlineWidthProp, focusRingWidth)
+    useProp(outlineColorProp, borderFocus)
+    useProp(outlineOffsetProp, focusRingOffset)
+  }
+  When(invalidAttr) {
+    useProp(borderColorProp, dangerStrokeStrong)
+  }
+  When(readonlyAttr) {
+    useProp(backgroundProp, surfaceSunken)
+  }
+  When(disabledAttr) {
+    cursor: Cursor.Default,
+
+    useProp(backgroundProp, neutralFillSubtle)
+    useProp(borderColorProp, borderSubtle)
+  }
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let codeGutterStyle = Style {
+  padding: { x: 10.0, y: 10.0 },
+  borderWidths: { right: 1.0 },
+  shrink: 0.0,
+  align: Align.End,
+  unselectable: true,
+
+  useProp(backgroundProp, surfaceChrome)
+  useProp(borderColorProp, borderSubtle)
+};
+
+let codeGutterTextStyle = Style {
+  fontFamily: defaultFontMono,
+  fontSize: 13.0,
+  fontWeight: 400,
+  lineHeight: 20.0,
+  textAlign: TextAlign.End,
+  unselectable: true,
+
+  useProp(textColorProp, textMuted)
+};
+
+let codeScrollAreaStyle = Style {
+  grow: 1.0,
+  shrink: 1.0,
+  overflow: Overflow.Scroll,
+  align: Align.Stretch
+};
+
+let codeTextStyle = Style {
+  fontFamily: defaultFontMono,
+  fontSize: 13.0,
+  fontWeight: 400,
+  lineHeight: 20.0,
+  padding: { x: 12.0, y: 10.0 },
+  shrink: 0.0,
+
+  useProp(textColorProp, textPrimary)
+  When(disabledAttr) {
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let codePlaceholderStyle = Style {
+  position: Position.Absolute,
+  top: px(10.0),
+  left: px(12.0),
+  fontFamily: defaultFontMono,
+  fontSize: 13.0,
+  fontWeight: 400,
+  lineHeight: 20.0,
+  unselectable: true,
+
+  useProp(textColorProp, textMuted)
+};
+
+/** BFS index of the code `Text` node inside `CodeTextSurface`. */
+let CODE_TEXT_BFS = 1 as u32;
+
+/**
+ * Isolated single-node text surface so `CODE_TEXT_BFS` is always `1`, regardless
+ * of whether the parent renders a line-number gutter or placeholder.
+ */
+final class CodeTextSurface extends View {
+  @signal var text: String;
+  @signal var spans: Array<TextSpan>;
+  @signal var decorations: Array<RangeDecoration>;
+  @signal var carets: Array<TextCaret>;
+  @signal var isDisabled: boolean;
+  @signal var wordWrap: boolean;
+
+  new(text: String, spans: Array<TextSpan>, decorations: Array<RangeDecoration>, carets: Array<TextCaret>, isDisabled: boolean, wordWrap: boolean) : text = text, spans = spans, decorations = decorations, carets = carets, isDisabled = isDisabled, wordWrap = wordWrap, super() {}
+
+  indexAt(x: f32, y: f32): i32 {
+    return this.textIndexAt(CODE_TEXT_BFS, x, y) as i32;
+  }
+
+  caretRectAt(offset: i32): Option<Rect> {
+    return this.textCaretRect(CODE_TEXT_BFS, offset as u32);
+  }
+
+  moveVisualLine(offset: i32, delta: i32): i32 {
+    return this.textMoveLine(CODE_TEXT_BFS, offset as u32, delta, none) as i32;
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style { align: Align.Stretch, shrink: 0.0 },
+
+      Text(
+        $(this.text)
+      ) {
+        style: $(Style {
+          ...codeTextStyle,
+          whiteSpace: if (this.wordWrap) WhiteSpace.Normal else WhiteSpace.NoWrap
+        }),
+        tags: $(buildStateTags(this.isDisabled)),
+        spans: $(this.spans),
+        decorations: $(this.decorations),
+        carets: $(this.carets)
+      }
+    };
+  }
+}
+
+/**
+ * Read-only syntax-highlighted code viewer (`CodeView`) rendering tokens on a
+ * single `Text` node with optional line numbers and `RangeDecoration`s.
+ */
+export class CodeView extends View {
+  @signal var #code: String;
+  @signal var #language: Option<SyntaxLanguage>;
+  #diagnosticsState: State<Array<CodeDiagnostic>>;
+  @signal var #showLineNumbers: boolean;
+  @signal var #wordWrap: boolean;
+  @signal var #ariaLabel: String;
+  @signal var #style: Style | null;
+  @signal var #isDark: boolean = false;
+
+  #surface = new CodeTextSurface('', [], [], [], false, false);
+
+  new(code: String = '', language: Option<SyntaxLanguage> = some(
+    SyntaxLanguage.Zena
+  ), diagnostics: Array<CodeDiagnostic> = [], showLineNumbers: boolean = true, wordWrap: boolean = false, ariaLabel: String = 'Code block', style: Style | null = null) : #code = code, #language = language, #diagnosticsState = new State<Array<CodeDiagnostic>>(
+    diagnostics
+  ), #showLineNumbers = showLineNumbers, #wordWrap = wordWrap, #ariaLabel = ariaLabel, #style = style, super() {
+    this.#syncSurface();
+  }
+
+  code: String {
+    get {
+      return this.#code;
+    }
+    set(v) {
+      this.#code = v;
+      this.#syncSurface();
+    }
+  }
+
+  language: Option<SyntaxLanguage> {
+    get {
+      return this.#language;
+    }
+    set(v) {
+      this.#language = v;
+      this.#syncSurface();
+    }
+  }
+
+  diagnostics: Array<CodeDiagnostic> {
+    get {
+      return this.#diagnosticsState.get();
+    }
+    set(v) {
+      this.#diagnosticsState.set(v);
+      this.#syncSurface();
+    }
+  }
+
+  showLineNumbers: boolean {
+    get {
+      return this.#showLineNumbers;
+    }
+    set(v) {
+      this.#showLineNumbers = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchCondition(
+      0 as u32,
+      prefersDark,
+      (holds) => {
+        this.#isDark = holds;
+        this.#syncSurface();
+      }
+    );
+  }
+
+  #syncSurface(): void {
+    untrack(
+      () => {
+        let text = this.#code;
+        this.#surface.text = text;
+        this.#surface.spans = buildSyntaxTextSpans(
+          text,
+          this.#language,
+          this.#isDark
+        );
+        this.#surface.decorations = buildCodeDecorations(
+          null,
+          this.#diagnosticsState.get(),
+          text.utf8.length,
+          this.#isDark
+        );
+        this.#surface.wordWrap = this.#wordWrap;
+      }
+    );
+  }
+
+  #lineCount(): i32 {
+    let doc = new CodeDocument(this.#code);
+    return doc.lineCount;
+  }
+
+  #outerStyle(): Style {
+    let extra = this.#style;
+    if (extra != null) {
+      return Style { ...codeFrameBaseStyle, ...extra };
+    }
+    return codeFrameBaseStyle;
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#outerStyle()),
+      role: Role.Generic,
+      ariaLabel: $(this.#ariaLabel),
+
+      $(maybeChild(
+        this.#showLineNumbers,
+        () => @ui Box {
+          style: codeGutterStyle,
+
+          Text(
+            $(buildLineNumbersText(this.#lineCount()))
+          ) { style: codeGutterTextStyle }
+        }
+      ))
+      Box {
+        style: codeScrollAreaStyle,
+
+        $(this.#surface)
+      }
+    };
+  }
+}
+
+/**
+ * Interactive multi-cursor code editor (`CodeEditor`) combining `CodeDocument`
+ * (`code_editing.zena`), `syntax.zena` single-node `TextSpan`s, multi-cursor
+ * `TextCaret`s, and `RangeDecoration` wavy diagnostics and selections.
+ */
+export class CodeEditor extends View {
+  var #doc: CodeDocument;
+  @signal var #text: String;
+  @signal var #selections: SelectionSet;
+  @signal var #lineCount: i32;
+  @signal var #language: Option<SyntaxLanguage>;
+  #diagnosticsState: State<Array<CodeDiagnostic>>;
+  @signal var #placeholder: String;
+  @signal var #showLineNumbers: boolean;
+  @signal var #wordWrap: boolean;
+  @signal var #autoIndent: boolean;
+  @signal var #disabled: boolean;
+  @signal var #ancestorDisabled: boolean = false;
+  @signal var #readonly: boolean;
+  @signal var #invalid: boolean;
+  @signal var #ariaLabel: String;
+  @signal var #ariaDescription: String | null;
+  @signal var #style: Style | null;
+  @signal var #isFocused: boolean = false;
+  @signal var #isDark: boolean = false;
+
+  var #onChange: ((value: String) => void) | null;
+  var #onSelectionChange: ((selections: SelectionSet) => void) | null;
+  var #dragAnchor: i32 = 0;
+  var #dragging: boolean = false;
+  #surface = new CodeTextSurface('', [], [], [], false, false);
+
+  new(value: String = '', language: Option<SyntaxLanguage> = some(
+    SyntaxLanguage.Zena
+  ), diagnostics: Array<CodeDiagnostic> = [], placeholder: String = '', showLineNumbers: boolean = true, wordWrap: boolean = false, autoIndent: boolean = true, tabSize: i32 = 2, onChange: ((value: String) => void) | null = null, onSelectionChange: ((selections: SelectionSet) => void) | null = null, disabled: boolean = false, readonly: boolean = false, invalid: boolean = false, ariaLabel: String = 'Code editor', ariaDescription: String | null = null, style: Style | null = null) : #doc = new CodeDocument(
+    value,
+    null,
+    tabSize
+  ), #text = value, #selections = SelectionSet.caret(
+    0
+  ), #lineCount = 1, #language = language, #diagnosticsState = new State<Array<CodeDiagnostic>>(
+    diagnostics
+  ), #placeholder = placeholder, #showLineNumbers = showLineNumbers, #wordWrap = wordWrap, #autoIndent = autoIndent, #onChange = onChange, #onSelectionChange = onSelectionChange, #disabled = disabled, #readonly = readonly, #invalid = invalid, #ariaLabel = ariaLabel, #ariaDescription = ariaDescription, #style = style, super() {
+    this.#selections = this.#doc.selections;
+    this.#lineCount = this.#doc.lineCount;
+    this.#syncSurface();
+  }
+
+  value: String {
+    get {
+      return this.#text;
+    }
+    set(v) {
+      let nextVal = v;
+      untrack(
+        () => {
+          if (nextVal == this.#text) {
+            return;
+          }
+          this.#doc = new CodeDocument(nextVal, null, this.#doc.tabSize);
+          this.#text = this.#doc.text;
+          this.#selections = this.#doc.selections;
+          this.#lineCount = this.#doc.lineCount;
+          this.#syncSurface();
+        }
+      );
+    }
+  }
+
+  document: CodeDocument {
+    get {
+      return this.#doc;
+    }
+  }
+
+  selections: SelectionSet {
+    get {
+      return this.#selections;
+    }
+  }
+
+  language: Option<SyntaxLanguage> {
+    get {
+      return this.#language;
+    }
+    set(v) {
+      this.#language = v;
+      this.#syncSurface();
+    }
+  }
+
+  diagnostics: Array<CodeDiagnostic> {
+    get {
+      return this.#diagnosticsState.get();
+    }
+    set(v) {
+      this.#diagnosticsState.set(v);
+      this.#syncSurface();
+    }
+  }
+
+  showLineNumbers: boolean {
+    get {
+      return this.#showLineNumbers;
+    }
+    set(v) {
+      this.#showLineNumbers = v;
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+      this.#syncSurface();
+    }
+  }
+
+  readonly: boolean {
+    get {
+      return this.#readonly;
+    }
+    set(v) {
+      this.#readonly = v;
+      this.#syncSurface();
+    }
+  }
+
+  invalid: boolean {
+    get {
+      return this.#invalid;
+    }
+    set(v) {
+      this.#invalid = v;
+    }
+  }
+
+  ariaLabel: String {
+    get {
+      return this.#ariaLabel;
+    }
+    set(v) {
+      this.#ariaLabel = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  onChange: ((value: String) => void) | null {
+    get {
+      return this.#onChange;
+    }
+    set(v) {
+      this.#onChange = v;
+    }
+  }
+
+  onSelectionChange: ((selections: SelectionSet) => void) | null {
+    get {
+      return this.#onSelectionChange;
+    }
+    set(v) {
+      this.#onSelectionChange = v;
+    }
+  }
+
+  focus(): boolean {
+    if (this.#effectiveDisabled()) {
+      return false;
+    }
+    return this.focusAt(0 as u32);
+  }
+
+  /** Programmatically add a cursor at UTF-8 byte `offset` and refresh carets. */
+  addCursorAt(offset: i32): void {
+    let prevSel = this.#doc.selections;
+    this.#doc.addCursorAt(offset);
+    this.#syncFromDoc(this.#doc.text, prevSel);
+  }
+
+  /** Select the word at the primary caret or add the next matching occurrence. */
+  selectNextOccurrence(): boolean {
+    let prevSel = this.#doc.selections;
+    let changed = this.#doc.selectNextOccurrence();
+    this.#syncFromDoc(this.#doc.text, prevSel);
+    return changed;
+  }
+
+  #effectiveDisabled(): boolean {
+    return this.#disabled || this.#ancestorDisabled;
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchCondition(
+      0 as u32,
+      prefersDark,
+      (holds) => {
+        this.#isDark = holds;
+        this.#syncSurface();
+      }
+    );
+    this.watchCondition(
+      0 as u32,
+      ancestorDisabledCond,
+      (holds) => {
+        this.#ancestorDisabled = holds;
+        this.#syncSurface();
+      }
+    );
+  }
+
+  #buildCarets(): Array<TextCaret> {
+    if (!this.#isFocused || this.#effectiveDisabled() || this.#readonly) {
+      return [];
+    }
+    let primaryColor = if (this.#isDark) {
+      rgb(0.42, 0.68, 1.0);
+    } else {
+      rgb(0.15, 0.42, 0.95);
+    };
+    let secondaryColor = if (this.#isDark) {
+      rgb(0.76, 0.56, 0.98);
+    } else {
+      rgb(0.50, 0.30, 0.88);
+    };
+    let sels = this.#selections;
+    let out = new GrowableArray<TextCaret>(sels.length);
+    for (let i in 0..sels.length) {
+      let col = if (i == sels.primaryIndex) primaryColor else secondaryColor;
+      out.push(new TextCaret(sels[i].focus as u32, CaretStyle.Bar, col));
+    }
+    return out;
+  }
+
+  #syncSurface(): void {
+    untrack(
+      () => {
+        let text = this.#text;
+        this.#surface.text = text;
+        this.#surface.spans = buildSyntaxTextSpans(
+          text,
+          this.#language,
+          this.#isDark
+        );
+        this.#surface.decorations = buildCodeDecorations(
+          this.#selections,
+          this.#diagnosticsState.get(),
+          text.utf8.length,
+          this.#isDark
+        );
+        this.#surface.carets = this.#buildCarets();
+        this.#surface.isDisabled = this.#effectiveDisabled();
+        this.#surface.wordWrap = this.#wordWrap;
+      }
+    );
+  }
+
+  #syncFromDoc(prevText: String, prevSel: SelectionSet): void {
+    let nextText = this.#doc.text;
+    let nextSel = this.#doc.selections;
+    if (nextText != prevText) {
+      this.#text = nextText;
+      this.#lineCount = this.#doc.lineCount;
+      let chg = this.#onChange;
+      if (chg != null) {
+        chg(nextText);
+      }
+    }
+    if (nextSel != prevSel) {
+      this.#selections = nextSel;
+      let schg = this.#onSelectionChange;
+      if (schg != null) {
+        schg(nextSel);
+      }
+    }
+    this.#syncSurface();
+  }
+
+  #onKey(event: KeyEvent): KeyAnswer {
+    if (!event.down || this.#effectiveDisabled()) {
+      return KeyAnswer.Pass;
+    }
+    let prevText = this.#doc.text;
+    let prevSel = this.#doc.selections;
+    let held = event.modifiers;
+    let mod = held.control || held.meta;
+    let step = if (held.meta) {
+      DeleteStep.Line;
+    } else if (held.control || held.alt) {
+      DeleteStep.Word;
+    } else {
+      DeleteStep.Character;
+    };
+
+    if (event.key == 'Escape' && this.#selections.length > 1) {
+      this.#doc.collapseToPrimary();
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+    if (mod && (event.key == 'a' || event.key == 'A')) {
+      this.#doc.selectAll();
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+    if (mod && (event.key == 'd' || event.key == 'D')) {
+      this.#doc.selectNextOccurrence();
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+    if (held.alt && event.key == 'ArrowUp') {
+      this.#doc.addCursorAbove();
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+    if (held.alt && event.key == 'ArrowDown') {
+      this.#doc.addCursorBelow();
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+    if (!this.#readonly && mod && (event.key == 'z' || event.key == 'Z')) {
+      if (held.shift) {
+        this.#doc.redo();
+      } else {
+        this.#doc.undo();
+      }
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+    if (!this.#readonly && mod && (event.key == 'y' || event.key == 'Y')) {
+      this.#doc.redo();
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+    if (!this.#readonly && mod && (event.key == 'x' || event.key == 'X')) {
+      this.#doc.insertText('');
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+
+    if (let Some {value} = event.text) {
+      if (this.#readonly) {
+        return KeyAnswer.Pass;
+      }
+      this.#doc.insertText(value);
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+
+    if (event.key == 'Tab') {
+      if (this.#readonly) {
+        return KeyAnswer.Pass;
+      }
+      if (held.shift) {
+        this.#doc.dedentLines();
+      } else {
+        this.#doc.indentLines();
+      }
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+    if (event.key == 'Enter') {
+      if (this.#readonly) {
+        return KeyAnswer.Pass;
+      }
+      this.#doc.insertNewline(this.#autoIndent);
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+    if (event.key == 'Backspace') {
+      if (this.#readonly) {
+        return KeyAnswer.Pass;
+      }
+      this.#doc.backspace(step);
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+    if (event.key == 'Delete') {
+      if (this.#readonly) {
+        return KeyAnswer.Pass;
+      }
+      this.#doc.deleteForward(step);
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+
+    let dir: Option<MoveDirection> = if (event.key == 'ArrowLeft') {
+      some(
+        if (held.meta) {
+          MoveDirection.LineStart;
+        } else if (held.control || held.alt) {
+          MoveDirection.WordLeft;
+        } else {
+          MoveDirection.Left;
+        }
+      );
+    } else if (event.key == 'ArrowRight') {
+      some(
+        if (held.meta) {
+          MoveDirection.LineEnd;
+        } else if (held.control || held.alt) {
+          MoveDirection.WordRight;
+        } else {
+          MoveDirection.Right;
+        }
+      );
+    } else if (event.key == 'ArrowUp') {
+      some(MoveDirection.Up);
+    } else if (event.key == 'ArrowDown') {
+      some(MoveDirection.Down);
+    } else if (event.key == 'Home') {
+      some(if (mod) MoveDirection.DocumentStart else MoveDirection.LineStart);
+    } else if (event.key == 'End') {
+      some(if (mod) MoveDirection.DocumentEnd else MoveDirection.LineEnd);
+    } else {
+      none;
+    };
+
+    if (let Some {value as moveDir} = dir) {
+      if (held.shift) {
+        this.#doc.extendAll(moveDir);
+      } else {
+        this.#doc.moveAll(moveDir);
+      }
+      this.#syncFromDoc(prevText, prevSel);
+      return KeyAnswer.Used;
+    }
+    return KeyAnswer.Pass;
+  }
+
+  #outerStyle(): Style {
+    var base = Style {
+      ...codeFrameBaseStyle,
+      cursor: Cursor.Text,
+      minHeight: px(120.0)
+    };
+    let extra = this.#style;
+    if (extra != null) {
+      base = Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  #semantics(): SemanticsProps {
+    let desc = this.#ariaDescription;
+    if (desc != null && !desc.isEmpty) {
+      return { role: Role.TextInput, name: this.#ariaLabel, description: desc };
+    }
+    return { role: Role.TextInput, name: this.#ariaLabel };
+  }
+
+  build(): TemplateInstance {
+    let effDisabled = this.#effectiveDisabled();
+    return @ui Box {
+      style: $(this.#outerStyle()),
+      focusable: true,
+      semantics: $(this.#semantics()),
+      tags: $(buildStateTags(effDisabled, this.#invalid, this.#readonly)),
+      onFocus: () => {
+        this.#isFocused = true;
+        this.#syncSurface();
+      },
+      onBlur: () => {
+        this.#isFocused = false;
+        this.#syncSurface();
+      },
+      onKey: (e) => this.#onKey(e),
+
+      $(maybeChild(
+        this.#showLineNumbers,
+        () => @ui Box {
+          style: codeGutterStyle,
+
+          Text(
+            $(buildLineNumbersText(this.#lineCount))
+          ) { style: codeGutterTextStyle }
+        }
+      ))
+      Box {
+        style: codeScrollAreaStyle,
+        onPointerDown: (e) => {
+          if (e.button != 0 as u8 || this.#effectiveDisabled()) {
+            return Answer.Pass;
+          }
+          this.focusAt(0 as u32);
+          let idx = this.#surface.indexAt(e.x, e.y);
+          let prevSel = this.#doc.selections;
+          if (e.modifiers.alt) {
+            this.#doc.addCursorAt(idx);
+            this.#dragging = false;
+          } else if (e.modifiers.shift) {
+            let anchor = prevSel.primary.anchor;
+            this.#doc.setSelections(
+              SelectionSet.single(new SelectionRange(anchor, idx, none))
+            );
+            this.#dragAnchor = anchor;
+            this.#dragging = true;
+          } else {
+            this.#doc.setCursor(idx);
+            this.#dragAnchor = idx;
+            this.#dragging = true;
+          }
+          this.#syncFromDoc(this.#doc.text, prevSel);
+          return Answer.Capture;
+        },
+        onCapturedMove: (e) => {
+          if (!this.#dragging || this.#effectiveDisabled()) {
+            return;
+          }
+          let idx = this.#surface.indexAt(e.x, e.y);
+          let prevSel = this.#doc.selections;
+          this.#doc.setSelections(
+            SelectionSet.single(new SelectionRange(this.#dragAnchor, idx, none))
+          );
+          this.#syncFromDoc(this.#doc.text, prevSel);
+        },
+        onCapturedUp: (_e) => {
+          this.#dragging = false;
+        },
+        onCancel: (_e) => {
+          this.#dragging = false;
+        },
+
+        $(this.#surface)
+        Text(
+          $(if (this.#text.isEmpty) this.#placeholder else '')
+        ) { style: codePlaceholderStyle }
+      }
+    };
+  }
+}

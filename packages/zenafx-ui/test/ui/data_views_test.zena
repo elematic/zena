@@ -1,0 +1,1119 @@
+/**
+ * UI and visual tests for Wave 3 Data Views:
+ * `DataTable<T>`, `TreeView<T>`, and `MillerColumns<T>`.
+ */
+
+import {Option, Some, none, some} from 'zena:core';
+import {equal, isTrue} from 'zena:assert';
+import {Suite, suite, test} from 'zena:test';
+import {
+  Align,
+  Axis,
+  Box,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  backgroundProp,
+  borderColorProp,
+  cornerRadiusProp,
+  full,
+  px,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from 'zenafx-ui/ui';
+import {SelectionMode, SortDirection, TreeNode} from 'zenafx-ui/data_model';
+import {Density} from 'zenafx-ui/tokens/density';
+import {fromHex} from 'zenafx-ui/tokens/palette';
+import {ThemeProvider} from 'zenafx-ui/tokens/provider';
+import {
+  borderSubtle,
+  darkTheme,
+  fontSizeMd,
+  fontSizeSm,
+  fontSizeXs,
+  lightTheme,
+  radiusMd,
+  surfaceCanvas,
+  textMuted,
+  textPrimary,
+  textSecondary,
+} from 'zenafx-ui/tokens/theme';
+import {
+  iconCode,
+  iconFile,
+  iconFileText,
+  iconFolder,
+  iconFolderOpen,
+} from 'zenafx-ui/icons/paths';
+import {Mountable} from 'zenafx-ui/framework';
+import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
+import {
+  ColumnAlign,
+  DataColumn,
+  DataTable,
+} from 'zenafx-ui/views/data/data_table';
+import {TreeView} from 'zenafx-ui/views/data/tree_view';
+import {MillerColumns} from 'zenafx-ui/views/data/miller_columns';
+
+class MetricRow(id: String, name: String, category: String, score: i32)
+
+function makeRows(count: i32) {
+  let rows = new GrowableArray<MetricRow>();
+  let cats = ['Core', 'Render', 'Layout', 'Data'];
+  for (let i in 0..count) {
+    let idx = i + 1;
+    let cat = cats[i % cats.length];
+    let padded = if (idx < 10) {
+      `000${idx}`;
+    } else if (idx < 100) {
+      `00${idx}`;
+    } else if (idx < 1000) {
+      `0${idx}`;
+    } else {
+      `${idx}`;
+    };
+    rows.push(
+      new MetricRow(
+        `row-${idx}`,
+        `Module ${padded}`,
+        cat,
+        (count - i) * 3 % 1000
+      )
+    );
+  }
+  return rows;
+}
+
+function makeTableColumns() {
+  let cols = new GrowableArray<DataColumn<MetricRow>>();
+  cols.push(
+    new DataColumn<MetricRow>(
+      'name',
+      'Name',
+      (r) => r.name,
+      160.0,
+      80.0,
+      1000.0,
+      1.0
+    )
+  );
+  cols.push(
+    new DataColumn<MetricRow>(
+      'category',
+      'Category',
+      (r) => r.category,
+      100.0,
+      60.0
+    )
+  );
+  cols.push(
+    new DataColumn<MetricRow>(
+      'score',
+      'Score',
+      (r) => `${r.score}`,
+      80.0,
+      50.0,
+      1000.0,
+      0.0,
+      ColumnAlign.End,
+      true,
+      true,
+      null,
+      (a, b) => a.score - b.score
+    )
+  );
+  return cols;
+}
+
+class FsEntry(name: String, kind: String, detail: String, isDir: boolean = false)
+
+function makeTreeData(extraChildren: i32 = 0) {
+  let srcChildren = new GrowableArray<TreeNode<FsEntry>>();
+  srcChildren.push(
+    new TreeNode<FsEntry>(
+      'ui.zena',
+      new FsEntry('ui.zena', 'Zena Source', '4,077 lines • core view DSL')
+    )
+  );
+  srcChildren.push(
+    new TreeNode<FsEntry>(
+      'data_table.zena',
+      new FsEntry('data_table.zena', 'Zena Source', 'Virtualized table view')
+    )
+  );
+  for (let i in 0..extraChildren) {
+    srcChildren.push(
+      new TreeNode<FsEntry>(
+        `gen-${i}`,
+        new FsEntry(
+          `component_${i}.zena`,
+          'Zena Source',
+          `Generated entry ${i}`
+        )
+      )
+    );
+  }
+
+  let docsChildren = new GrowableArray<TreeNode<FsEntry>>();
+  docsChildren.push(
+    new TreeNode<FsEntry>(
+      'guide.md',
+      new FsEntry('guide.md', 'Markdown', 'Architecture overview')
+    )
+  );
+
+  let lazyFolder = new TreeNode<FsEntry>(
+    'lazy-pkg',
+    new FsEntry('plugins', 'Lazy Folder', 'Loads plugins on demand', true),
+    null,
+    true
+  );
+
+  let rootSrc = new TreeNode<FsEntry>(
+    'src',
+    new FsEntry('src', 'Directory', 'Source files', true),
+    srcChildren
+  );
+  let rootDocs = new TreeNode<FsEntry>(
+    'docs',
+    new FsEntry('docs', 'Directory', 'Documentation', true),
+    docsChildren
+  );
+
+  let roots = new GrowableArray<TreeNode<FsEntry>>();
+  roots.push(rootSrc);
+  roots.push(rootDocs);
+  roots.push(lazyFolder);
+  return roots;
+}
+
+function makeMillerData() {
+  let themeLeaves = new GrowableArray<TreeNode<FsEntry>>();
+  themeLeaves.push(
+    new TreeNode<FsEntry>(
+      'theme.zena',
+      new FsEntry(
+        'theme.zena',
+        'Tokens',
+        'Tier 2 semantic surface & ink tokens'
+      )
+    )
+  );
+  themeLeaves.push(
+    new TreeNode<FsEntry>(
+      'density.zena',
+      new FsEntry(
+        'density.zena',
+        'Tokens',
+        'Compact, Comfortable, Spacious row metrics'
+      )
+    )
+  );
+
+  let dataLeaves = new GrowableArray<TreeNode<FsEntry>>();
+  dataLeaves.push(
+    new TreeNode<FsEntry>(
+      'data_table.zena',
+      new FsEntry(
+        'data_table.zena',
+        'Data View',
+        'Sticky header + virtual scroll table'
+      )
+    )
+  );
+  dataLeaves.push(
+    new TreeNode<FsEntry>(
+      'tree_view.zena',
+      new FsEntry('tree_view.zena', 'Data View', 'Hierarchical disclosure tree')
+    )
+  );
+  dataLeaves.push(
+    new TreeNode<FsEntry>(
+      'miller_columns.zena',
+      new FsEntry(
+        'miller_columns.zena',
+        'Data View',
+        'Multi-column path browser'
+      )
+    )
+  );
+
+  let viewsFolder = new TreeNode<FsEntry>(
+    'views',
+    new FsEntry('views', 'Folder', 'UI component views', true),
+    dataLeaves
+  );
+  let tokensFolder = new TreeNode<FsEntry>(
+    'tokens',
+    new FsEntry('tokens', 'Folder', 'Design system tokens', true),
+    themeLeaves
+  );
+  let lazyBranch = new TreeNode<FsEntry>(
+    'remote',
+    new FsEntry('remote', 'Folder', 'Lazy remote branch', true),
+    null,
+    true
+  );
+
+  let packagesChildren = new GrowableArray<TreeNode<FsEntry>>();
+  packagesChildren.push(viewsFolder);
+  packagesChildren.push(tokensFolder);
+  packagesChildren.push(lazyBranch);
+
+  let roots = new GrowableArray<TreeNode<FsEntry>>();
+  roots.push(
+    new TreeNode<FsEntry>(
+      'zenafx-ui',
+      new FsEntry(
+        'zenafx-ui',
+        'Package',
+        'ZenaFX declarative UI library',
+        true
+      ),
+      packagesChildren
+    )
+  );
+  roots.push(
+    new TreeNode<FsEntry>(
+      'README.md',
+      new FsEntry('README.md', 'Markdown', 'Project quick-start documentation')
+    )
+  );
+  return roots;
+}
+
+function isActiveKey(opt: Option<String>, expected: String): boolean {
+  if (let Some {value} = opt) {
+    return value == expected;
+  }
+  return false;
+}
+
+let frameBoxStyle = Style {
+  axis: Axis.Column,
+  align: Align.Stretch,
+  width: full,
+  height: full
+};
+
+let specimenRootStyle = Style {
+  axis: Axis.Row,
+  align: Align.Stretch,
+  width: px(1120.0),
+  height: px(640.0),
+  gap: 16.0,
+  padding: { all: 16.0 },
+  background: fromHex(0xd8dee9)
+};
+
+let panelStyle = Style {
+  axis: Axis.Column,
+  align: Align.Stretch,
+  width: full,
+  height: full,
+  gap: 8.0,
+  padding: { all: 12.0 },
+  borderWidths: { all: 1.0 },
+
+  useProp(cornerRadiusProp, radiusMd)
+  useProp(borderColorProp, borderSubtle)
+  useProp(backgroundProp, surfaceCanvas)
+};
+
+let panelTitleStyle = Style {
+  fontWeight: 700,
+
+  useProp(textSizeProp, fontSizeMd)
+  useProp(textColorProp, textPrimary)
+};
+
+let sectionLabelStyle = Style {
+  fontWeight: 500,
+
+  useProp(textSizeProp, fontSizeXs)
+  useProp(textColorProp, textMuted)
+};
+
+let previewCardStyle = Style {
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 6.0,
+  padding: { all: 12.0 },
+  height: full
+};
+
+let previewTitleStyle = Style {
+  fontWeight: 600,
+
+  useProp(textSizeProp, fontSizeMd)
+  useProp(textColorProp, textPrimary)
+};
+
+let previewMetaStyle = Style {
+  useProp(textSizeProp, fontSizeSm)
+  useProp(textColorProp, textSecondary)
+};
+
+let specimenProviderStyle = Style {
+  axis: Axis.Column,
+  align: Align.Stretch,
+  width: px(536.0),
+  shrink: 0.0,
+  height: full
+};
+
+let specimenTableBoxStyle = Style { height: px(155.0), width: full };
+
+let specimenTreeBoxStyle = Style { height: px(135.0), width: full };
+
+let specimenMillerBoxStyle = Style { height: px(165.0), width: full };
+
+class TableHarness extends View {
+  table: DataTable<MetricRow>;
+  widthPx: f32;
+  heightPx: f32;
+  density: Density;
+
+  new(this.table, this.widthPx = 520.0, this.heightPx = 280.0, this.density = Density.Comfortable) : super() {}
+
+  build(): TemplateInstance {
+    let rootStyle = Style {
+      axis: Axis.Column,
+      align: Align.Stretch,
+      width: px(this.widthPx),
+      height: px(this.heightPx)
+    };
+    return @ui ThemeProvider {
+      theme: lightTheme,
+      density: some(this.density),
+
+      Box {
+        style: rootStyle,
+
+        $(this.table)
+      }
+    };
+  }
+}
+
+class TreeHarness extends View {
+  tree: TreeView<FsEntry>;
+  widthPx: f32;
+  heightPx: f32;
+
+  new(this.tree, this.widthPx = 420.0, this.heightPx = 240.0) : super() {}
+
+  build(): TemplateInstance {
+    let rootStyle = Style {
+      axis: Axis.Column,
+      align: Align.Stretch,
+      width: px(this.widthPx),
+      height: px(this.heightPx)
+    };
+    return @ui ThemeProvider {
+      theme: lightTheme,
+
+      Box {
+        style: rootStyle,
+
+        $(this.tree)
+      }
+    };
+  }
+}
+
+class MillerHarness extends View {
+  miller: MillerColumns<FsEntry>;
+  widthPx: f32;
+  heightPx: f32;
+
+  new(this.miller, this.widthPx = 340.0, this.heightPx = 240.0) : super() {}
+
+  build(): TemplateInstance {
+    let rootStyle = Style {
+      axis: Axis.Column,
+      align: Align.Stretch,
+      width: px(this.widthPx),
+      height: px(this.heightPx)
+    };
+    return @ui ThemeProvider {
+      theme: lightTheme,
+
+      Box {
+        style: rootStyle,
+
+        $(this.miller)
+      }
+    };
+  }
+}
+
+class SpecimenColumn extends View {
+  title: String;
+  table: DataTable<MetricRow>;
+  tree: TreeView<FsEntry>;
+  miller: MillerColumns<FsEntry>;
+
+  new(this.title, this.table, this.tree, this.miller) : super() {}
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: panelStyle,
+
+      Text(this.title) { style: panelTitleStyle }
+      Text('DataTable (sorted + selected)') { style: sectionLabelStyle }
+      Box {
+        style: specimenTableBoxStyle,
+
+        $(this.table)
+      }
+      Text('TreeView (expanded + guides)') { style: sectionLabelStyle }
+      Box {
+        style: specimenTreeBoxStyle,
+
+        $(this.tree)
+      }
+      Text(
+        'MillerColumns (multi-column + preview)'
+      ) { style: sectionLabelStyle }
+      Box {
+        style: specimenMillerBoxStyle,
+
+        $(this.miller)
+      }
+    };
+  }
+}
+
+class SpecimenGallery extends View {
+  lightCol: SpecimenColumn;
+  darkCol: SpecimenColumn;
+
+  new(this.lightCol, this.darkCol) : super() {}
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: specimenRootStyle,
+
+      ThemeProvider(lightTheme, none, specimenProviderStyle, false) {
+        $(this.lightCol)
+      }
+      ThemeProvider(darkTheme, none, specimenProviderStyle, false) {
+        $(this.darkCol)
+      }
+    };
+  }
+}
+
+class PreviewCard extends View {
+  entry: FsEntry;
+
+  new(this.entry) : super() {}
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: previewCardStyle,
+
+      Text(this.entry.name) { style: previewTitleStyle }
+      Text(this.entry.kind) { style: previewMetaStyle }
+      Text(this.entry.detail) { style: previewMetaStyle }
+    };
+  }
+}
+
+function buildSpecimenColumn(title: String) {
+  let rows = makeRows(120);
+  let table = new DataTable<MetricRow>(
+    makeTableColumns(),
+    rows,
+    (r, _) => r.id,
+    SelectionMode.Multiple,
+    0.0,
+    2
+  );
+  table.toggleSort('score');
+  let keys = new GrowableArray<String>();
+  for (let i in 0..table.visibleRowCount) {
+    let orig = table.model.originalIndexAt(i);
+    keys.push(table.model.rows[orig].id);
+  }
+  if (keys.length >= 3) {
+    table.selection.click(keys[1]);
+    table.selection.rangeTo(keys[2], keys);
+  }
+
+  let tree = new TreeView<FsEntry>(
+    makeTreeData(3),
+    (e) => e.name,
+    (row) => {
+      if (row.hasChildren) {
+        return if (row.expanded) iconFolderOpen else iconFolder;
+      }
+      return if (row.item.name.endsWith('.md')) iconFileText else iconCode;
+    },
+    SelectionMode.Single,
+    0.0,
+    2
+  );
+  tree.expand('src');
+  tree.selection.click('data_table.zena');
+
+  let miller = new MillerColumns<FsEntry>(
+    makeMillerData(),
+    (e) => e.name,
+    (node) => if (node.hasChildren) iconFolder else iconFile,
+    (e) => e.kind,
+    (node) => new PreviewCard(node.item) as Mountable,
+    115.0,
+    165.0
+  );
+  miller.selectById(0, 'zenafx-ui');
+  miller.selectById(1, 'views');
+  miller.selectById(2, 'data_table.zena');
+
+  return new SpecimenColumn(title, table, tree, miller);
+}
+
+let dataViewsSuite = suite(
+  'Wave 3 Data Views',
+  () => {
+    test(
+      'DataTable virtualizes 1,200 rows to O(viewport) nodes and exposes Table ARIA roles',
+      async () => {
+        let table = new DataTable<MetricRow>(
+          makeTableColumns(),
+          makeRows(1200),
+          (r, _) => r.id,
+          SelectionMode.Multiple,
+          0.0,
+          3
+        );
+        let host = await TestHost.mount(
+          new TableHarness(table),
+          { width: 520 as u32, height: 280 as u32, scale: 1.0 as f32 }
+        );
+        try {
+          await host.settle();
+          equal(table.rowCount, 1200, 'rowCount');
+          equal(table.visibleRowCount, 1200, 'visibleRowCount');
+          let vr = table.virtualRange();
+          isTrue(
+            table.renderedRowCount > 0 && table.renderedRowCount < 40,
+            `expected O(viewport) rows, got ${table.renderedRowCount} (rh=${table.rowHeight}, range=${vr.startIndex}..${vr.endIndex}, totalH=${vr.totalHeightPx})`
+          );
+
+          let json = host.inspectJson();
+          isTrue(json.contains('"role":"table"'), 'missing role table');
+          isTrue(
+            json.contains('"role":"columnheader"'),
+            'missing role columnheader'
+          );
+          isTrue(json.contains('"role":"row"'), 'missing role row');
+          isTrue(json.contains('"role":"cell"'), 'missing role cell');
+
+          isTrue(
+            host.findText('Module 0001').length > 0,
+            'missing Module 0001'
+          );
+          isTrue(
+            host.findText('Module 1100').length == 0,
+            'unexpected Module 1100'
+          );
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'DataTable supports single and multi-column sorting via header clicks',
+      async () => {
+        var sortEvents = 0;
+        let table = new DataTable<MetricRow>(
+          makeTableColumns(),
+          makeRows(30),
+          (r, _) => r.id,
+          SelectionMode.Multiple,
+          0.0,
+          4,
+          'Data table',
+          'No matching rows',
+          null,
+          null,
+          null,
+          (_) => {
+            sortEvents += 1;
+          }
+        );
+        let host = await TestHost.mount(
+          new TableHarness(table, 520.0, 320.0),
+          { width: 520 as u32, height: 320 as u32, scale: 1.0 as f32 }
+        );
+        try {
+          await host.settle();
+
+          await host.clickText('Name');
+          await host.settle();
+          equal(
+            table.model.sorts.length,
+            1,
+            'after 1st Name click sorts.length'
+          );
+          equal(
+            table.model.sorts[0].columnId,
+            'name',
+            'after 1st Name click colId'
+          );
+          isTrue(
+            table.model.sorts[0].direction == SortDirection.Asc,
+            'expected Asc'
+          );
+
+          await host.clickText('Name');
+          await host.settle();
+          isTrue(
+            table.model.sorts[0].direction == SortDirection.Desc,
+            'expected Desc'
+          );
+          equal(
+            table.model.rowAt(0).name,
+            'Module 0030',
+            'expected Module 0030 first in Desc'
+          );
+
+          await host.clickText('Name');
+          await host.settle();
+          equal(
+            table.model.sorts.length,
+            0,
+            'after 3rd Name click sorts cleared'
+          );
+
+          await host.clickText('Category');
+          await host.settle();
+          host.setModifiers({ shift: true });
+          await host.clickText('Score');
+          host.setModifiers();
+          await host.settle();
+
+          equal(table.model.sorts.length, 2, 'expected 2 multi-sort columns');
+          equal(
+            table.model.sorts[0].columnId,
+            'category',
+            'multi-sort primary'
+          );
+          equal(table.model.sorts[1].columnId, 'score', 'multi-sort secondary');
+          isTrue(sortEvents >= 5, 'expected >= 5 sort events');
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'DataTable supports selection modes, keyboard navigation, and empty filter state',
+      async () => {
+        var activatedKey = '';
+        let table = new DataTable<MetricRow>(
+          makeTableColumns(),
+          makeRows(40),
+          (r, _) => r.id,
+          SelectionMode.Multiple,
+          0.0,
+          4,
+          'Data table',
+          'No matching rows',
+          null,
+          null,
+          (row, _) => {
+            activatedKey = row.id;
+          }
+        );
+        let host = await TestHost.mount(
+          new TableHarness(table, 520.0, 260.0),
+          { width: 520 as u32, height: 260 as u32, scale: 1.0 as f32 }
+        );
+        try {
+          await host.settle();
+
+          let r1Rect = host.getByText('Module 0001');
+          await host.clickRect(r1Rect);
+          await host.settle();
+          let act1 = if (let Some {value} = table.selection.active) value else '<none>';
+          isTrue(
+            act1 == 'row-1',
+            `active row-1 (got=${act1}, rect=${r1Rect.x},${r1Rect.y},${r1Rect.width}x${r1Rect.height}, rendered=${table.renderedRowCount}, snap=${host.sceneSnapshot()})`
+          );
+          equal(table.selection.count, 1, 'count after row-1');
+
+          host.setModifiers({ shift: true });
+          await host.clickText('Module 0004');
+          host.setModifiers();
+          await host.settle();
+          equal(table.selection.count, 4, 'count after shift row-4');
+
+          host.setModifiers({ meta: true });
+          await host.clickText('Module 0002');
+          host.setModifiers();
+          await host.settle();
+          equal(table.selection.count, 3, 'count after meta row-2');
+          isTrue(!table.selection.isSelected('row-2'), 'row-2 deselected');
+
+          await host.pressKey('ArrowDown');
+          await host.settle();
+          isTrue(
+            isActiveKey(table.selection.active, 'row-3'),
+            'ArrowDown -> row-3'
+          );
+
+          await host.pressKey('End');
+          await host.settle();
+          isTrue(
+            isActiveKey(table.selection.active, 'row-40'),
+            'End -> row-40'
+          );
+
+          await host.pressKey('Enter');
+          await host.settle();
+          equal(activatedKey, 'row-40', 'Enter activated row-40');
+
+          await host.pressKey('Home');
+          await host.settle();
+          isTrue(isActiveKey(table.selection.active, 'row-1'), 'Home -> row-1');
+
+          await host.pressKey('a', { meta: true });
+          await host.settle();
+          equal(table.selection.count, 40, 'Cmd+A count == 40');
+
+          table.setFilter((_r, _idx) => false);
+          await host.settle();
+          equal(table.visibleRowCount, 0, 'empty filter visibleRowCount');
+          isTrue(
+            host.findText('No matching rows').length > 0,
+            'empty text visible'
+          );
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'DataTable handles column resize drag and pointerCancel',
+      async () => {
+        let cols = makeTableColumns();
+        let table = new DataTable<MetricRow>(
+          cols,
+          makeRows(10),
+          (r, _) => r.id
+        );
+        let host = await TestHost.mount(
+          new TableHarness(table, 520.0, 260.0),
+          { width: 520 as u32, height: 260 as u32, scale: 1.0 as f32 }
+        );
+        try {
+          await host.settle();
+          let headers = host.findRole('columnheader');
+          isTrue(headers.length > 0, 'expected columnheader nodes');
+          let rect = headers[0];
+          let startW = table.model.columnWidth('name');
+          let handleX = rect.x + rect.width - (3.0 as f32);
+          let handleY = rect.y + rect.height / (2.0 as f32);
+          await host.drag(handleX, handleY, handleX + (40.0 as f32), handleY);
+          await host.settle();
+          let grownW = table.model.columnWidth('name');
+          isTrue(
+            grownW > startW,
+            `expected grownW (${grownW}) > startW (${startW})`
+          );
+
+          let updatedHeaders = host.findRole('columnheader');
+          isTrue(
+            updatedHeaders.length > 0,
+            'expected updated columnheader nodes'
+          );
+          let uRect = updatedHeaders[0];
+          let hx2 = uRect.x + uRect.width - (3.0 as f32);
+          let hy2 = uRect.y + uRect.height / (2.0 as f32);
+          await host.pointerDown(hx2, hy2);
+          await host.move(hx2 + (60.0 as f32), hy2);
+          await host.pointerCancel();
+          await host.settle();
+          equal(table.model.columnWidth('name'), grownW);
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'DataTable follows ThemeProvider density tokens',
+      async () => {
+        let compactTable = new DataTable<MetricRow>(
+          makeTableColumns(),
+          makeRows(10),
+          (r, _) => r.id
+        );
+        let compactHost = await TestHost.mount(
+          new TableHarness(compactTable, 480.0, 240.0, Density.Compact),
+          { width: 480 as u32, height: 240 as u32, scale: 1.0 as f32 }
+        );
+        try {
+          await compactHost.settle();
+          equal(compactTable.rowHeight, 24.0);
+        } finally {
+          compactHost.unmount();
+        };
+
+        let spaciousTable = new DataTable<MetricRow>(
+          makeTableColumns(),
+          makeRows(10),
+          (r, _) => r.id
+        );
+        let spaciousHost = await TestHost.mount(
+          new TableHarness(spaciousTable, 480.0, 240.0, Density.Spacious),
+          { width: 480 as u32, height: 240 as u32, scale: 1.0 as f32 }
+        );
+        try {
+          await spaciousHost.settle();
+          equal(spaciousTable.rowHeight, 36.0);
+        } finally {
+          spaciousHost.unmount();
+        };
+      }
+    );
+
+    test(
+      'TreeView supports expand/collapse, lazy loading, APG keyboard nav, and ARIA TreeItem metadata',
+      async () => {
+        var lazyLoadedFor = '';
+        var treeRef: TreeView<FsEntry> | null = null;
+        let tree = new TreeView<FsEntry>(
+          makeTreeData(60),
+          (e) => e.name,
+          (row) => if (row.hasChildren) {
+            if (row.expanded) iconFolderOpen else iconFolder;
+          } else {
+            iconFile;
+          },
+          SelectionMode.Multiple,
+          0.0,
+          2,
+          true,
+          'Tree view',
+          'Empty',
+          null,
+          null,
+          (nodeId, _item, _model) => {
+            lazyLoadedFor = nodeId;
+            let lazyKids = new GrowableArray<TreeNode<FsEntry>>();
+            lazyKids.push(
+              new TreeNode<FsEntry>(
+                'plugin-a',
+                new FsEntry('formatter.zena', 'Plugin', 'Loaded lazily')
+              )
+            );
+            let t = treeRef;
+            if (t !== null) {
+              t.setChildren(nodeId, lazyKids);
+            }
+          }
+        );
+        treeRef = tree;
+
+        let host = await TestHost.mount(
+          new TreeHarness(tree),
+          { width: 420 as u32, height: 240 as u32, scale: 1.0 as f32 }
+        );
+        try {
+          await host.settle();
+          equal(tree.rowCount, 3);
+
+          let initialJson = host.inspectJson();
+          isTrue(initialJson.contains('"role":"tree"'), 'missing role tree');
+          isTrue(
+            initialJson.contains('"role":"treeitem"'),
+            'missing role treeitem'
+          );
+          isTrue(initialJson.contains('"level":1'), 'missing level 1');
+
+          let srcRect = host.getByText('src');
+          await host.clickRect(srcRect);
+          await host.clickRect(srcRect);
+          await host.settle();
+          let treeAct = if (let Some {value} = tree.selection.active) value else '<none>';
+          equal(
+            tree.rowCount,
+            65,
+            `expected 65 rows after src expand (got=${tree.rowCount}, active=${treeAct}, srcRect=${srcRect.x},${srcRect.y},${srcRect.width}x${srcRect.height}, snap=${host.sceneSnapshot()})`
+          );
+          let tvr = tree.virtualRange();
+          isTrue(
+            tree.renderedRowCount < 30,
+            `expected <30 rendered tree rows, got ${tree.renderedRowCount} (range=${tvr.startIndex}..${tvr.endIndex})`
+          );
+
+          let expandedJson = host.inspectJson();
+          isTrue(expandedJson.contains('"level":2'), 'missing level 2');
+          isTrue(expandedJson.contains('"expanded"'), 'missing expanded state');
+
+          await host.pressKey('ArrowLeft');
+          await host.settle();
+          equal(tree.rowCount, 3, 'expected 3 rows after collapse');
+
+          await host.pressKey('End');
+          await host.settle();
+          isTrue(
+            isActiveKey(tree.selection.active, 'lazy-pkg'),
+            'expected lazy-pkg active'
+          );
+
+          await host.pressKey('ArrowRight');
+          await host.settle();
+          equal(lazyLoadedFor, 'lazy-pkg', 'expected lazyLoadedFor');
+          equal(tree.rowCount, 4, 'expected 4 rows after lazy load');
+          isTrue(
+            host.findText('formatter.zena').length > 0,
+            'missing formatter.zena'
+          );
+
+          await host.pressKey('ArrowRight');
+          await host.settle();
+          isTrue(
+            isActiveKey(tree.selection.active, 'plugin-a'),
+            'expected plugin-a active'
+          );
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'MillerColumns pushes branches, previews leaves, loads lazy branches, and auto-scrolls',
+      async () => {
+        var lazyId = '';
+        var millerRef: MillerColumns<FsEntry> | null = null;
+        let miller = new MillerColumns<FsEntry>(
+          makeMillerData(),
+          (e) => e.name,
+          (node) => if (node.hasChildren) iconFolder else iconFile,
+          (e) => e.kind,
+          (node) => new PreviewCard(
+            new FsEntry(
+              `Preview: ${node.item.name}`,
+              node.item.kind,
+              node.item.detail
+            )
+          ) as Mountable,
+          160.0,
+          200.0,
+          'Miller columns',
+          null,
+          null,
+          (node, _model) => {
+            lazyId = node.id;
+            let kids = new GrowableArray<TreeNode<FsEntry>>();
+            kids.push(
+              new TreeNode<FsEntry>(
+                'remote-leaf',
+                new FsEntry('manifest.json', 'JSON', 'Remote manifest payload')
+              )
+            );
+            let m = millerRef;
+            if (m !== null) {
+              m.setChildren(node.id, kids);
+            }
+          }
+        );
+        millerRef = miller;
+
+        // Narrow 340px viewport ensures deep columns trigger horizontal auto-scroll.
+        let host = await TestHost.mount(
+          new MillerHarness(miller),
+          { width: 340 as u32, height: 240 as u32, scale: 1.0 as f32 }
+        );
+        try {
+          await host.settle();
+          equal(miller.columnCount, 1);
+
+          await host.clickText('zenafx-ui');
+          await host.settle();
+          equal(miller.columnCount, 2, 'expected 2 columns');
+          isTrue(host.findText('views').length > 0, 'expected views in col 2');
+
+          await host.clickText('views');
+          await host.settle();
+          equal(miller.columnCount, 3, 'expected 3 columns');
+          isTrue(
+            miller.scrollX > 0.0,
+            `expected scrollX > 0, got ${miller.scrollX} (vw=${miller.viewportWidth}, cols=${miller.columnCount})`
+          );
+
+          await host.clickText('data_table.zena');
+          await host.settle();
+          isTrue(miller.previewNode !== null, 'expected previewNode');
+          isTrue(
+            host.findText('Preview: data_table.zena').length > 0,
+            'missing Preview: data_table.zena'
+          );
+
+          await host.pressKey('ArrowLeft');
+          await host.settle();
+          await host.clickText('remote');
+          await host.settle();
+          equal(lazyId, 'remote', 'expected lazyId == remote');
+          equal(miller.columnCount, 3, 'expected 3 columns after lazy load');
+          isTrue(
+            host.findText('manifest.json').length > 0,
+            'missing manifest.json'
+          );
+
+          await host.pressKey('ArrowRight');
+          await host.settle();
+          isTrue(
+            miller.previewNode !== null,
+            'expected previewNode on ArrowRight'
+          );
+          isTrue(
+            host.findText('Preview: manifest.json').length > 0,
+            'missing Preview: manifest.json'
+          );
+
+          await host.pressKey('ArrowLeft');
+          await host.settle();
+          equal(miller.activeColumnIndex, 1, 'expected activeColumnIndex == 1');
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'renders Light and Dark Data Views specimen screenshot',
+      async () => {
+        let gallery = new SpecimenGallery(
+          buildSpecimenColumn('Light Theme — Data Views'),
+          buildSpecimenColumn('Dark Theme — Data Views')
+        );
+        let host = await TestHost.mount(
+          gallery,
+          { width: 1120 as u32, height: 640 as u32, scale: 1.0 as f32 }
+        );
+        try {
+          await host.settle();
+          host.screenshot('out/data_views.png');
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+  }
+);
+
+export async function main(): Future<void> {
+  await runUiTests([dataViewsSuite]);
+}

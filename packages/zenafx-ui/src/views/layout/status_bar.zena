@@ -1,0 +1,303 @@
+/**
+ * Compact IDE/notes footer (`StatusBar`) with clickable left and right
+ * segments, optional icons, and semantic tones.
+ */
+
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  Cursor,
+  Justify,
+  KeyAnswer,
+  Role,
+  Slot,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  WhiteSpace,
+  backgroundProp,
+  cornerRadiusProp,
+  full,
+  gte,
+  hovered,
+  lte,
+  pressed,
+  px,
+  repeat,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {controlHeightMd} from '../../tokens/density.zena';
+import {
+  accentText,
+  dangerText,
+  focusRingStyle,
+  fontSizeXs,
+  itemBgActive,
+  itemBgHover,
+  radiusSm,
+  successText,
+  surfaceChrome,
+  textLink,
+  textPrimary,
+  textSecondary,
+  warningText,
+} from '../../tokens/theme.zena';
+import {IconSize, IconSource} from '../media/icon.zena';
+import {
+  HairlineRule,
+  mergeLayoutStyle,
+  renderOptionalIcon,
+} from './common.zena';
+
+/** Semantic visual tone for a `StatusSegment`. */
+export enum StatusTone {
+  Neutral,
+  Accent,
+  Info,
+  Success,
+  Warning,
+  Danger
+}
+
+/** One status segment rendered in the left or right cluster of a `StatusBar`. */
+export class StatusSegment(id: String, label: String, icon: IconSource | null = null, tone: StatusTone = StatusTone.Neutral, clickable: boolean = true, ariaLabel: String | null = null, onPress: (() => void) | null = null)
+
+let statusOuterStyle = Style {
+  width: full,
+  shrink: 0.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+
+  useProp(backgroundProp, surfaceChrome)
+};
+
+let statusRowStyle = Style {
+  width: full,
+  height: px(24.0),
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  padding: { x: 8.0, y: 0.0 },
+  gap: 8.0,
+
+  When(
+    lte(controlHeightMd, 30.0)
+  ) { height: px(22.0), padding: { x: 6.0, y: 0.0 } }
+  When(
+    gte(controlHeightMd, 38.0)
+  ) { height: px(28.0), padding: { x: 10.0, y: 0.0 } }
+};
+
+let segmentGroupStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 2.0,
+  shrink: 0.0
+};
+
+let segmentTextStyle = Style {
+  fontWeight: 500,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+  unselectable: true,
+
+  useProp(textSizeProp, fontSizeXs)
+};
+
+function toneTextKey(tone: StatusTone) {
+  return match (tone) {
+    case StatusTone.Neutral: textSecondary
+    case StatusTone.Accent: accentText
+    case StatusTone.Info: textLink
+    case StatusTone.Success: successText
+    case StatusTone.Warning: warningText
+    case StatusTone.Danger: dangerText
+  };
+}
+
+function makeSegmentStyle(tone: StatusTone, clickable: boolean) {
+  let colorKey = toneTextKey(tone);
+  if (!clickable) {
+    return Style {
+      axis: Axis.Row,
+      align: Align.Center,
+      gap: 4.0,
+      padding: { x: 6.0, y: 2.0 },
+      shrink: 0.0,
+
+      useProp(textColorProp, colorKey)
+    };
+  }
+  return Style {
+    ...focusRingStyle,
+    axis: Axis.Row,
+    align: Align.Center,
+    gap: 4.0,
+    padding: { x: 6.0, y: 2.0 },
+    cursor: Cursor.Pointer,
+    unselectable: true,
+    shrink: 0.0,
+
+    useProp(cornerRadiusProp, radiusSm)
+    useProp(textColorProp, colorKey)
+    When(hovered) {
+      useProp(backgroundProp, itemBgHover)
+      useProp(textColorProp, textPrimary)
+    }
+    When(pressed) {
+      useProp(backgroundProp, itemBgActive)
+    }
+  };
+}
+
+final class StatusSegmentView extends View {
+  #segment: StatusSegment;
+  #onSelect: (id: String) => void;
+
+  new(segment: StatusSegment, onSelect: (id: String) => void) : #segment = segment, #onSelect = onSelect, super() {}
+
+  #activate(): void {
+    let cb = this.#segment.onPress;
+    if (cb != null) {
+      cb();
+    }
+    this.#onSelect(this.#segment.id);
+  }
+
+  #renderSegmentInner(seg: StatusSegment): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        axis: Axis.Row,
+        align: Align.Center,
+        gap: 4.0,
+        shrink: 0.0
+      },
+
+      $(renderOptionalIcon(seg.icon, IconSize.Xs))
+      Text(seg.label) { style: segmentTextStyle }
+    };
+  }
+
+  build(): TemplateInstance {
+    let seg = this.#segment;
+    let isClickable = seg.clickable || seg.onPress != null;
+    if (!isClickable) {
+      return @ui Box {
+        style: makeSegmentStyle(seg.tone, false),
+        focusable: false,
+        role: Role.Generic,
+        ariaLabel: seg.ariaLabel ?? seg.label,
+
+        $(this.#renderSegmentInner(seg))
+      };
+    }
+    return @ui Box {
+      style: makeSegmentStyle(seg.tone, true),
+      focusable: true,
+      role: Role.Button,
+      ariaLabel: seg.ariaLabel ?? seg.label,
+      onDown: () => {
+        this.#activate();
+      },
+      onKey: (event) => {
+        if (event.down && (event.key == 'Enter' || event.key == ' ')) {
+          this.#activate();
+          return KeyAnswer.Used;
+        }
+        return KeyAnswer.Pass;
+      },
+
+      $(this.#renderSegmentInner(seg))
+    };
+  }
+}
+
+/**
+ * Compact IDE/notes footer displaying left and right clickable status segments
+ * separated by a flexible spacer, topped by a 1px hairline border.
+ */
+export class StatusBar extends View {
+  @signal var #leftItems: Array<StatusSegment>;
+  @signal var #rightItems: Array<StatusSegment>;
+  @signal var #ariaLabel: String;
+  @signal var #style: Style | null;
+
+  var #onSelect: ((id: String) => void) | null;
+
+  new(leftItems: Array<StatusSegment> = [], rightItems: Array<StatusSegment> = [], onSelect: ((id: String) => void) | null = null, ariaLabel: String = 'Status Bar', style: Style | null = null) : #leftItems = leftItems, #rightItems = rightItems, #onSelect = onSelect, #ariaLabel = ariaLabel, #style = style, super() {}
+
+  leftItems: Array<StatusSegment> {
+    get {
+      return this.#leftItems;
+    }
+    set(v) {
+      this.#leftItems = v;
+    }
+  }
+
+  rightItems: Array<StatusSegment> {
+    get {
+      return this.#rightItems;
+    }
+    set(v) {
+      this.#rightItems = v;
+    }
+  }
+
+  onSelect: ((id: String) => void) | null {
+    get {
+      return this.#onSelect;
+    }
+    set(v) {
+      this.#onSelect = v;
+    }
+  }
+
+  #handleSelect(id: String): void {
+    let cb = this.#onSelect;
+    if (cb != null) {
+      cb(id);
+    }
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(mergeLayoutStyle(statusOuterStyle, this.#style)),
+      role: Role.Status,
+      ariaLabel: $(this.#ariaLabel),
+
+      HairlineRule {}
+      Box {
+        style: statusRowStyle,
+
+        Box {
+          style: segmentGroupStyle,
+
+          $(repeat(
+            this.#leftItems,
+            (seg) => `${seg.id}:${seg.label}`,
+            (seg) => new StatusSegmentView(seg, (id) => this.#handleSelect(id))
+          ))
+        }
+        Box { style: Style { grow: 1.0, shrink: 1.0 } }
+        Box {
+          style: segmentGroupStyle,
+
+          $(repeat(
+            this.#rightItems,
+            (seg) => `${seg.id}:${seg.label}`,
+            (seg) => new StatusSegmentView(seg, (id) => this.#handleSelect(id))
+          ))
+          Slot {}
+        }
+      }
+    };
+  }
+}

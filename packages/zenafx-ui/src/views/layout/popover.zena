@@ -1,0 +1,721 @@
+/**
+ * Anchored floating overlay container (`Popover`) built on Phase 1C top-layer
+ * overlays (`showOverlay`, `OverlayTier.Popover`, `Placement`, `flip`, `shift`).
+ *
+ * Supports both trigger-wrapping mode (`content: () => ...` with the trigger
+ * passed as the slotted child) and panel-slotting mode (overlay body passed as
+ * slotted children with `anchorView`/`anchorNode` or `Popover`'s own box).
+ * Styled with Tier 2 `surfaceOverlay`, hairline `borderSubtle`, `shadowMd`,
+ * `radiusMd`, and density-aware `panelPad`.
+ */
+
+import {Node, createNode} from 'zenafx:host/scene';
+import {Disposable, Option, Some, none, some} from 'zena:core';
+import {Effect, signal, unowned} from 'zena:signals';
+import {Stream} from 'zena:stream';
+import {Mountable} from '../../framework.zena';
+import {
+  Align,
+  Axis,
+  Box,
+  Color,
+  OverlayAnchor,
+  OverlayDismissReason,
+  OverlayHandle,
+  OverlaySpec,
+  OverlayTier,
+  Placement,
+  Role,
+  Slot,
+  Style,
+  TemplateInstance,
+  View,
+  When,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  gte,
+  lte,
+  openOverlay,
+  prefersHighContrast,
+  textColorProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {
+  Density,
+  controlHeightMd,
+  densityStyle,
+} from '../../tokens/density.zena';
+import {
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  radiusMd,
+  shadowMd,
+  surfaceOverlay,
+  systemTheme,
+  textPrimary,
+} from '../../tokens/theme.zena';
+
+/** Content accepted by `Popover.content`: a `Mountable` instance or factory closure. */
+export type PopoverContent = (() => Mountable) | Mountable;
+
+let anchorWrapperStyle = Style { align: Align.Stretch, shrink: 0.0 };
+
+let emptyAnchorMarkerStyle = Style { shrink: 0.0 };
+
+let popoverPanelBaseStyle = Style {
+  ...shadowMd,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { all: 12.0 },
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceOverlay)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+  useProp(textColorProp, textPrimary)
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+  When(lte(controlHeightMd, 30.0)) { padding: { all: 8.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { all: 16.0 } }
+};
+
+final class PopoverPanel extends View {
+  @signal var theme: Style;
+  @signal var density: Option<Density>;
+  @signal var panelStyle: Style | null;
+  @signal var panelRole: Role;
+  @signal var panelAriaLabel: String | null;
+  #content: Mountable | null;
+
+  new(theme: Style, density: Option<Density>, panelStyle: Style | null, panelRole: Role, panelAriaLabel: String | null, content: Mountable | null) : theme = theme, density = density, panelStyle = panelStyle, panelRole = panelRole, panelAriaLabel = panelAriaLabel, #content = content, super() {}
+
+  #effectiveStyle(): Style {
+    var composed = this.theme;
+    if (let Some {value} = this.density) {
+      let dens = densityStyle(value);
+      composed = Style { ...composed, ...dens };
+    }
+    composed = Style { ...composed, ...popoverPanelBaseStyle };
+    let extra = this.panelStyle;
+    if (extra != null) {
+      composed = Style { ...composed, ...extra };
+    }
+    return composed;
+  }
+
+  build(): TemplateInstance {
+    let fixedContent = this.#content;
+    if (fixedContent != null) {
+      return @ui Box {
+        style: $(this.#effectiveStyle()),
+        role: $(this.panelRole),
+        ariaLabel: $(this.panelAriaLabel ?? ''),
+
+        $(fixedContent)
+      };
+    }
+    return @ui Box {
+      style: $(this.#effectiveStyle()),
+      role: $(this.panelRole),
+      ariaLabel: $(this.panelAriaLabel ?? ''),
+
+      Slot {}
+    };
+  }
+}
+
+function resolvePopoverBody(source: PopoverContent) {
+  if (source is Mountable) {
+    return source;
+  }
+  return source();
+}
+
+/**
+ * Anchored floating overlay container built on Phase 1C top-layer overlays.
+ *
+ * When `content` is supplied, `Popover` wraps its slotted trigger child and
+ * anchors the floating `content` directly to that trigger box. When `content`
+ * is `null`, `Popover`'s slotted children render inside the floating panel,
+ * anchored to `anchorView`/`anchorNode` (or `Popover`'s own box).
+ */
+export class Popover extends View {
+  @signal var #open: boolean;
+  @signal var #placement: Placement;
+  @signal var #tier: OverlayTier;
+  @signal var #mainOffset: f32;
+  @signal var #crossOffset: f32;
+  @signal var #flip: boolean;
+  @signal var #shift: boolean;
+  @signal var #modal: boolean;
+  @signal var #scrimColor: Option<Color>;
+  @signal var #dismissOnOutside: boolean;
+  @signal var #dismissOnEscape: boolean;
+  @signal var #role: Role;
+  @signal var #ariaLabel: String | null;
+  @signal var #content: PopoverContent | null;
+  @signal var #anchorView: View | null;
+  @signal var #anchorNode: Node | null;
+  @signal var #anchorTarget: u32;
+  @signal var #theme: Style | null;
+  @signal var #density: Option<Density>;
+  @signal var #panelStyle: Style | null;
+  @signal var #anchorStyle: Style | null;
+
+  var #onOpenChange: ((open: boolean) => void) | null;
+  var #onDismiss: ((reason: OverlayDismissReason) => void) | null;
+  var #syncEffect: Effect | null = null;
+  var #handle: OverlayHandle | null = null;
+  var #activePanel: PopoverPanel | null = null;
+  var #projectedNode: Node | null = null;
+  var #projectedPanel: PopoverPanel | null = null;
+  var #isShowing: boolean = false;
+  var #suppressedForTrue: boolean = false;
+  var #showToken: i32 = 0;
+  var #lastSpec: OverlaySpec | null = null;
+
+  new(open: boolean = false, onOpenChange: ((open: boolean) => void) | null = null, onDismiss: ((reason: OverlayDismissReason) => void) | null = null, placement: Placement = Placement.BottomStart, tier: OverlayTier = OverlayTier.Popover, mainOffset: f32 = 4.0, crossOffset: f32 = 0.0, flip: boolean = true, shift: boolean = true, modal: boolean = false, scrimColor: Option<Color> = none, dismissOnOutside: boolean = true, dismissOnEscape: boolean = true, role: Role = Role.Dialog, ariaLabel: String | null = null, content: PopoverContent | null = null, anchorView: View | null = null, anchorNode: Node | null = null, anchorTarget: u32 = 0 as u32, theme: Style | null = systemTheme, density: Option<Density> = none, panelStyle: Style | null = null, style: Style | null = null) : #open = open, #onOpenChange = onOpenChange, #onDismiss = onDismiss, #placement = placement, #tier = tier, #mainOffset = mainOffset, #crossOffset = crossOffset, #flip = flip, #shift = shift, #modal = modal, #scrimColor = scrimColor, #dismissOnOutside = dismissOnOutside, #dismissOnEscape = dismissOnEscape, #role = role, #ariaLabel = ariaLabel, #content = content, #anchorView = anchorView, #anchorNode = anchorNode, #anchorTarget = anchorTarget, #theme = theme, #density = density, #panelStyle = panelStyle, #anchorStyle = style, super() {}
+
+  open: boolean {
+    get {
+      return this.#open;
+    }
+    set(v) {
+      if (v) {
+        this.#suppressedForTrue = false;
+      }
+      this.#open = v;
+    }
+  }
+
+  onOpenChange: ((open: boolean) => void) | null {
+    get {
+      return this.#onOpenChange;
+    }
+    set(v) {
+      this.#onOpenChange = v;
+    }
+  }
+
+  onDismiss: ((reason: OverlayDismissReason) => void) | null {
+    get {
+      return this.#onDismiss;
+    }
+    set(v) {
+      this.#onDismiss = v;
+    }
+  }
+
+  placement: Placement {
+    get {
+      return this.#placement;
+    }
+    set(v) {
+      this.#placement = v;
+    }
+  }
+
+  tier: OverlayTier {
+    get {
+      return this.#tier;
+    }
+    set(v) {
+      this.#tier = v;
+    }
+  }
+
+  mainOffset: f32 {
+    get {
+      return this.#mainOffset;
+    }
+    set(v) {
+      this.#mainOffset = v;
+    }
+  }
+
+  crossOffset: f32 {
+    get {
+      return this.#crossOffset;
+    }
+    set(v) {
+      this.#crossOffset = v;
+    }
+  }
+
+  flip: boolean {
+    get {
+      return this.#flip;
+    }
+    set(v) {
+      this.#flip = v;
+    }
+  }
+
+  shift: boolean {
+    get {
+      return this.#shift;
+    }
+    set(v) {
+      this.#shift = v;
+    }
+  }
+
+  modal: boolean {
+    get {
+      return this.#modal;
+    }
+    set(v) {
+      this.#modal = v;
+    }
+  }
+
+  scrimColor: Option<Color> {
+    get {
+      return this.#scrimColor;
+    }
+    set(v) {
+      this.#scrimColor = v;
+    }
+  }
+
+  dismissOnOutside: boolean {
+    get {
+      return this.#dismissOnOutside;
+    }
+    set(v) {
+      this.#dismissOnOutside = v;
+    }
+  }
+
+  dismissOnEscape: boolean {
+    get {
+      return this.#dismissOnEscape;
+    }
+    set(v) {
+      this.#dismissOnEscape = v;
+    }
+  }
+
+  role: Role {
+    get {
+      return this.#role;
+    }
+    set(v) {
+      this.#role = v;
+    }
+  }
+
+  ariaLabel: String | null {
+    get {
+      return this.#ariaLabel;
+    }
+    set(v) {
+      this.#ariaLabel = v;
+    }
+  }
+
+  content: PopoverContent | null {
+    get {
+      return this.#content;
+    }
+    set(v) {
+      this.#content = v;
+    }
+  }
+
+  anchorView: View | null {
+    get {
+      return this.#anchorView;
+    }
+    set(v) {
+      this.#anchorView = v;
+    }
+  }
+
+  anchorNode: Node | null {
+    get {
+      return this.#anchorNode;
+    }
+    set(v) {
+      this.#anchorNode = v;
+    }
+  }
+
+  anchorTarget: u32 {
+    get {
+      return this.#anchorTarget;
+    }
+    set(v) {
+      this.#anchorTarget = v;
+    }
+  }
+
+  theme: Style | null {
+    get {
+      return this.#theme;
+    }
+    set(v) {
+      this.#theme = v;
+    }
+  }
+
+  density: Option<Density> {
+    get {
+      return this.#density;
+    }
+    set(v) {
+      this.#density = v;
+    }
+  }
+
+  panelStyle: Style | null {
+    get {
+      return this.#panelStyle;
+    }
+    set(v) {
+      this.#panelStyle = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#anchorStyle;
+    }
+    set(v) {
+      this.#anchorStyle = v;
+    }
+  }
+
+  /** Whether the popover overlay is currently shown on the top layer. */
+  isShowing: boolean {
+    get {
+      return this.#isShowing;
+    }
+  }
+
+  /** Programmatically close/hide the popover and notify `onOpenChange`. */
+  close(): void {
+    this.#hideOrCloseCurrent();
+    if (this.#open) {
+      this.#suppressedForTrue = true;
+      let cb = this.#onOpenChange;
+      if (cb != null) {
+        cb(false);
+      } else {
+        this.#open = false;
+      }
+    }
+  }
+
+  refresh(): void {
+    super.refresh();
+    if (this.#syncEffect == null) {
+      this.#syncEffect = new Effect(
+        () => {
+          this.#syncOverlay();
+        }
+      );
+    }
+  }
+
+  dispose(): void {
+    let eff = this.#syncEffect;
+    if (eff != null) {
+      this.#syncEffect = null;
+      eff.dispose();
+    }
+    this.#teardownOverlay();
+    super.dispose();
+  }
+
+  #effectiveAnchorStyle(): Style {
+    let base = if (this.#content != null) {
+      anchorWrapperStyle;
+    } else {
+      emptyAnchorMarkerStyle;
+    };
+    let extra = this.#anchorStyle;
+    if (extra != null) {
+      return Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  #resolveAnchorNode(): Node | null {
+    let explicit = this.#anchorNode;
+    if (explicit != null) {
+      return explicit;
+    }
+    let viewRef = this.#anchorView;
+    if (viewRef != null) {
+      return viewRef.hostNode() ?? this.hostNode();
+    }
+    return this.hostNode();
+  }
+
+  #buildSpec(): OverlaySpec {
+    return new OverlaySpec(
+      this.#tier,
+      some(
+        new OverlayAnchor(
+          this.#anchorTarget,
+          this.#placement,
+          this.#mainOffset,
+          this.#crossOffset,
+          this.#flip,
+          this.#shift
+        )
+      ),
+      this.#modal,
+      this.#scrimColor,
+      this.#dismissOnOutside,
+      this.#dismissOnEscape
+    );
+  }
+
+  #specsEqual(a: OverlaySpec, b: OverlaySpec): boolean {
+    if (a.tier != b.tier
+      || a.modal != b.modal
+      || a.dismissOnOutside != b.dismissOnOutside
+      || a.dismissOnEscape != b.dismissOnEscape) {
+      return false;
+    }
+    let anchorEq = match ((a.anchor, b.anchor)) {
+      case (Some {value as aa}, Some {value as bb}): aa.target == bb.target
+        && aa.placement == bb.placement
+        && aa.mainOffset == bb.mainOffset
+        && aa.crossOffset == bb.crossOffset
+        && aa.flip == bb.flip
+        && aa.shift == bb.shift
+      case (None, None): true
+      case _: false
+    };
+    if (!anchorEq) {
+      return false;
+    }
+    return match ((a.scrimColor, b.scrimColor)) {
+      case (Some {value as ca}, Some {value as cb}): ca.r == cb.r
+        && ca.g == cb.g
+        && ca.b == cb.b
+        && ca.a == cb.a
+      case (None, None): true
+      case _: false
+    };
+  }
+
+  #syncPanelSignals(panel: PopoverPanel): void {
+    panel.theme = this.#theme ?? systemTheme;
+    panel.density = this.#density;
+    panel.panelStyle = this.#panelStyle;
+    panel.panelRole = this.#role;
+    panel.panelAriaLabel = this.#ariaLabel;
+  }
+
+  #openProjectedOverlay(anchorNode: Node | null, spec: OverlaySpec, token: i32): void {
+    var pNode = this.#projectedNode;
+    let existingPanel = this.#projectedPanel;
+    if (pNode == null || existingPanel == null) {
+      let created = createNode();
+      let newPanel = new PopoverPanel(
+        this.#theme ?? systemTheme,
+        this.#density,
+        this.#panelStyle,
+        this.#role,
+        this.#ariaLabel,
+        null
+      );
+      newPanel.mount(created, this._projectedChildren());
+      this.#projectedNode = created;
+      this.#projectedPanel = newPanel;
+      pNode = created;
+    } else {
+      this.#syncPanelSignals(existingPanel);
+    }
+
+    if (pNode != null) {
+      let anchorOpt: Option<Node> = if (anchorNode != null) {
+        some(anchorNode);
+      } else {
+        none;
+      };
+      let stream = pNode.showOverlay(anchorOpt, spec);
+      this.#pumpDismiss(stream, token);
+    }
+  }
+
+  async #pumpDismiss(stream: Stream<OverlayDismissReason>, token: i32): Future<void> {
+    for await (let reason in stream) {
+      if (token != this.#showToken || !this.#isShowing) {
+        break;
+      }
+      this.#handleHostDismiss(reason, token);
+    }
+  }
+
+  #handleHostDismiss(reason: OverlayDismissReason, token: i32): void {
+    if (token != this.#showToken || !this.#isShowing) {
+      return;
+    }
+    this.#hideOrCloseCurrent();
+    if (this.#open) {
+      this.#suppressedForTrue = true;
+    }
+    let onDis = this.#onDismiss;
+    if (onDis != null) {
+      onDis(reason);
+    }
+    let onChg = this.#onOpenChange;
+    if (onChg != null) {
+      onChg(false);
+    } else {
+      this.#open = false;
+    }
+  }
+
+  #hideOrCloseCurrent(): void {
+    this.#showToken += 1;
+    this.#isShowing = false;
+    this.#lastSpec = null;
+
+    let h = this.#handle;
+    if (h != null) {
+      this.#handle = null;
+      this.#activePanel = null;
+      h.close();
+    }
+
+    let pNode = this.#projectedNode;
+    if (pNode != null) {
+      pNode.hideOverlay();
+    }
+  }
+
+  #teardownOverlay(): void {
+    this.#hideOrCloseCurrent();
+    let pNode = this.#projectedNode;
+    let pPanel = this.#projectedPanel;
+    this.#projectedNode = null;
+    this.#projectedPanel = null;
+    if (pPanel != null) {
+      pPanel.unmount();
+    }
+    if (pNode != null) {
+      pNode.[Disposable.dispose]();
+    }
+  }
+
+  #syncOverlay(): void {
+    let wantOpen = this.#open;
+    let spec = this.#buildSpec();
+    let anchor = this.#resolveAnchorNode();
+    let contentSource = this.#content;
+    let themeVal = this.#theme ?? systemTheme;
+    let densityVal = this.#density;
+    let panelStyleVal = this.#panelStyle;
+    let roleVal = this.#role;
+    let ariaLabelVal = this.#ariaLabel;
+
+    unowned(
+      () => {
+        let panel = this.#activePanel;
+        if (panel != null) {
+          panel.theme = themeVal;
+          panel.density = densityVal;
+          panel.panelStyle = panelStyleVal;
+          panel.panelRole = roleVal;
+          panel.panelAriaLabel = ariaLabelVal;
+        }
+        let pPanel = this.#projectedPanel;
+        if (pPanel != null) {
+          pPanel.theme = themeVal;
+          pPanel.density = densityVal;
+          pPanel.panelStyle = panelStyleVal;
+          pPanel.panelRole = roleVal;
+          pPanel.panelAriaLabel = ariaLabelVal;
+        }
+
+        if (!wantOpen) {
+          this.#suppressedForTrue = false;
+          if (this.#isShowing) {
+            this.#hideOrCloseCurrent();
+          }
+          return;
+        }
+
+        if (this.#suppressedForTrue) {
+          return;
+        }
+
+        if (!this.#isShowing) {
+          this.#showToken += 1;
+          let token = this.#showToken;
+          this.#isShowing = true;
+          this.#lastSpec = spec;
+
+          if (contentSource != null) {
+            let body = resolvePopoverBody(contentSource);
+            let panel = new PopoverPanel(
+              themeVal,
+              densityVal,
+              panelStyleVal,
+              roleVal,
+              ariaLabelVal,
+              body
+            );
+            this.#activePanel = panel;
+            this.#handle = openOverlay(
+              panel,
+              spec,
+              anchor,
+              (reason) => {
+                this.#handleHostDismiss(reason, token);
+              }
+            );
+          } else {
+            this.#openProjectedOverlay(anchor, spec, token);
+          }
+          return;
+        }
+
+        // Already showing: update overlay spec in place if placement/options changed.
+        let prev = this.#lastSpec;
+        if (prev == null || !this.#specsEqual(prev, spec)) {
+          this.#lastSpec = spec;
+          this.#showToken += 1;
+          let token = this.#showToken;
+          let anchorOpt: Option<Node> = if (anchor != null) {
+            some(anchor);
+          } else {
+            none;
+          };
+          let pNode = this.#projectedNode;
+          let h = this.#handle;
+          if (pNode != null) {
+            let stream = pNode.showOverlay(anchorOpt, spec);
+            this.#pumpDismiss(stream, token);
+          } else if (h != null) {
+            let stream = h.node.showOverlay(anchorOpt, spec);
+            this.#pumpDismiss(stream, token);
+          }
+        }
+      }
+    );
+  }
+
+  build(): TemplateInstance {
+    if (this.#content != null) {
+      return @ui Box {
+        style: $(this.#effectiveAnchorStyle()),
+
+        Slot {}
+      };
+    }
+    return @ui Box { style: $(this.#effectiveAnchorStyle()) };
+  }
+}

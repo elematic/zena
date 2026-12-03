@@ -1,0 +1,327 @@
+/**
+ * Keyboard shortcut keycap pill view (`Kbd`) for menus, tooltips, command
+ * palettes, and prose documentation.
+ *
+ * Accepts either a `+`-delimited shortcut string (`'Cmd+K'`) or an explicit
+ * key list (`['Cmd', 'Shift', 'P']`), rendering each keycap on `surfaceSunken`
+ * with a 1px hairline border, 2px bottom bevel, subtle drop shadow, monospace
+ * typography, and density-aware spacing.
+ */
+
+import {StringBuilder} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  Justify,
+  Role,
+  ShadowSpec,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  WhiteSpace,
+  backgroundProp,
+  borderColorProp,
+  cornerRadiusProp,
+  gapProp,
+  gte,
+  lte,
+  prefersDark,
+  prefersHighContrast,
+  repeat,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {black, withAlpha} from '../../tokens/palette.zena';
+import {controlHeightMd} from '../../tokens/density.zena';
+import {
+  borderDefault,
+  borderStrong,
+  defaultFontMono,
+  fontSizeSm,
+  fontSizeXs,
+  radiusSm,
+  shadowNone,
+  surfaceSunken,
+  textMuted,
+  textPrimary,
+  textSecondary,
+} from '../../tokens/theme.zena';
+
+/** Keycap size preset for `Kbd`. */
+export enum KbdSize {
+  Sm,
+  Md
+}
+
+/** Input accepted by `Kbd`: either `'Cmd+K'` or `['Cmd', 'K']`. */
+export type KbdInput = String | Array<String>;
+
+final class KbdPart {
+  id: i32;
+  text: String;
+  isSeparator: boolean;
+
+  new(this.id, this.text, this.isSeparator) {}
+}
+
+/**
+ * Split a shortcut specification into individual keycap labels.
+ *
+ * Strings split on `'+'` while preserving literal `'+'` keys (e.g. `'+'` or
+ * `'Cmd++'` -> `['Cmd', '+']`). Array inputs preserve non-empty items in order.
+ */
+export function parseKbdKeys(input: KbdInput): GrowableArray<String> {
+  let out = new GrowableArray<String>();
+  if (input is String) {
+    if (input.isEmpty) {
+      return out;
+    }
+    let buf = new StringBuilder();
+    var lastWasSep = false;
+    for (let g in input) {
+      if (g == '+') {
+        if (buf.length > 0) {
+          out.push(buf.toString());
+          buf.clear();
+          lastWasSep = true;
+        } else if (lastWasSep) {
+          buf.append('+');
+          lastWasSep = false;
+        } else {
+          lastWasSep = true;
+        }
+      } else {
+        buf.append(g);
+        lastWasSep = false;
+      }
+    }
+    if (buf.length > 0) {
+      out.push(buf.toString());
+    } else if (lastWasSep) {
+      out.push('+');
+    }
+    return out;
+  }
+  for (let key in input) {
+    if (!key.isEmpty) {
+      out.push(key);
+    }
+  }
+  return out;
+}
+
+let kbdRowStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  shrink: 0.0,
+  gap: 3.0,
+
+  When(lte(controlHeightMd, 30.0)) { gap: 2.0 }
+  When(gte(controlHeightMd, 38.0)) { gap: 4.0 }
+};
+
+let keycapShadowLight: ShadowSpec = {
+  offsetX: 0.0,
+  offsetY: 1.0,
+  blur: 1.0,
+  spread: 0.0,
+  color: withAlpha(black, 0.08)
+};
+
+let keycapShadowDark: ShadowSpec = {
+  offsetX: 0.0,
+  offsetY: 1.0,
+  blur: 1.0,
+  spread: 0.0,
+  color: withAlpha(black, 0.35)
+};
+
+let keycapMdStyle = Style {
+  justify: Justify.Center,
+  align: Align.Center,
+  shrink: 0.0,
+  unselectable: true,
+  padding: { x: 6.0, y: 2.0 },
+  borderWidths: { top: 1.0, right: 1.0, bottom: 2.0, left: 1.0 },
+  shadow: keycapShadowLight,
+
+  useProp(backgroundProp, surfaceSunken)
+  useProp(borderColorProp, borderDefault)
+  useProp(cornerRadiusProp, radiusSm)
+  When(prefersDark) { shadow: keycapShadowDark }
+  When(prefersHighContrast) {
+    borderWidths: { top: 1.5, right: 1.5, bottom: 2.5, left: 1.5 },
+    shadow: shadowNone,
+
+    useProp(borderColorProp, borderStrong)
+  }
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 4.0, y: 1.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 8.0, y: 3.0 } }
+};
+
+let keycapSmStyle = Style {
+  ...keycapMdStyle,
+  padding: { x: 4.5, y: 1.0 },
+
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 3.5, y: 0.5 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 6.0, y: 2.0 } }
+};
+
+let keycapTextMdStyle = Style {
+  fontFamily: defaultFontMono,
+  fontWeight: 500,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+  unselectable: true,
+
+  useProp(textColorProp, textSecondary)
+  useProp(textSizeProp, fontSizeSm)
+  When(prefersHighContrast) {
+    useProp(textColorProp, textPrimary)
+  }
+};
+
+let keycapTextSmStyle = Style {
+  ...keycapTextMdStyle,
+
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let separatorTextStyle = Style {
+  fontFamily: defaultFontMono,
+  fontWeight: 400,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+  unselectable: true,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+/**
+ * Renders one or more keyboard shortcut keycaps styled with Tier 2 surface,
+ * hairline/bevel border, monospace typography, and density tokens.
+ */
+export class Kbd extends View {
+  @signal var #keys: KbdInput;
+  @signal var #size: KbdSize;
+  @signal var #separator: String | null;
+  @signal var #style: Style | null;
+
+  new(keys: KbdInput = '', size: KbdSize = KbdSize.Md, separator: String | null = null, style: Style | null = null) : #keys = keys, #size = size, #separator = separator, #style = style, super() {}
+
+  /** Key or shortcut specification (`'Cmd+K'` or `['Cmd', 'K']`). */
+  keys: KbdInput {
+    get {
+      return this.#keys;
+    }
+    set(v) {
+      this.#keys = v;
+    }
+  }
+
+  /** Keycap size preset (`KbdSize.Sm` or `KbdSize.Md`). */
+  size: KbdSize {
+    get {
+      return this.#size;
+    }
+    set(v) {
+      this.#size = v;
+    }
+  }
+
+  /** Optional separator glyph rendered between keycaps (for example `'+'`). */
+  separator: String | null {
+    get {
+      return this.#separator;
+    }
+    set(v) {
+      this.#separator = v;
+    }
+  }
+
+  /** Optional outer layout style merged onto the `Kbd` container row. */
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  #effectiveRowStyle(): Style {
+    let extra = this.#style;
+    if (extra != null) {
+      return Style { ...kbdRowStyle, ...extra };
+    }
+    return kbdRowStyle;
+  }
+
+  #ariaSummary(): String {
+    let parsed = parseKbdKeys(this.#keys);
+    let sb = new StringBuilder();
+    for (let i in 0..parsed.length) {
+      if (i > 0) {
+        sb.append('+');
+      }
+      sb.append(parsed[i]);
+    }
+    return sb.toString();
+  }
+
+  #parts(): GrowableArray<KbdPart> {
+    let parsed = parseKbdKeys(this.#keys);
+    let sep = this.#separator;
+    let out = new GrowableArray<KbdPart>();
+    var nextId = 0;
+    for (let i in 0..parsed.length) {
+      if (i > 0 && sep != null) {
+        out.push(new KbdPart(nextId, sep, true));
+        nextId += 1;
+      }
+      out.push(new KbdPart(nextId, parsed[i], false));
+      nextId += 1;
+    }
+    return out;
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#effectiveRowStyle()),
+      role: Role.Generic,
+      ariaLabel: $(this.#ariaSummary()),
+
+      $(repeat(
+        this.#parts(),
+        (part) => `${if (part.isSeparator) 'sep' else 'key'}:${part.id}:${part.text}`,
+        (part) => {
+          if (part.isSeparator) {
+            return @ui Text(part.text) { style: separatorTextStyle };
+          }
+          let pillStyle = if (this.#size == KbdSize.Sm) {
+            keycapSmStyle;
+          } else {
+            keycapMdStyle;
+          };
+          let labelStyle = if (this.#size == KbdSize.Sm) {
+            keycapTextSmStyle;
+          } else {
+            keycapTextMdStyle;
+          };
+          return @ui Box {
+            style: pillStyle,
+
+            Text(part.text) { style: labelStyle }
+          };
+        }
+      ))
+    };
+  }
+}

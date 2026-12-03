@@ -1,0 +1,389 @@
+/**
+ * Composable Markdown document renderer (`MarkdownView`) bridging
+ * `markdown.zena` ASTs to Category 1 prose, code, inline-flow, and callout
+ * views.
+ */
+
+import {some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {Mountable, projectChildren} from '../../framework.zena';
+import {
+  Align,
+  Axis,
+  Box,
+  Style,
+  TemplateInstance,
+  Text,
+  TextDecoration,
+  View,
+  When,
+  full,
+  gapProp,
+  hovered,
+  textColorProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {
+  Blockquote as MdBlockquote,
+  BulletList as MdBulletList,
+  CodeBlock as MdCodeBlock,
+  Divider as MdDivider,
+  Emphasis as MdEmphasis,
+  Heading as MdHeading,
+  InlineCode as MdInlineCode,
+  Link as MdLink,
+  ListItem as MdListItem,
+  MarkdownBlock,
+  MarkdownDocument,
+  MarkdownInline,
+  OrderedList as MdOrderedList,
+  Paragraph as MdParagraph,
+  Strike as MdStrike,
+  Strong as MdStrong,
+  Tag as MdTag,
+  TaskListItem as MdTaskListItem,
+  Text as MdText,
+  WikiLink as MdWikiLink,
+  parseMarkdown,
+} from '../../markdown.zena';
+import {gapDefault} from '../../tokens/density.zena';
+import {
+  accentText,
+  defaultFontMono,
+  textLinkHover,
+} from '../../tokens/theme.zena';
+import {
+  Blockquote,
+  BulletList,
+  Divider,
+  Heading,
+  ListItem,
+  OrderedList,
+  Paragraph,
+} from './prose.zena';
+import {CodeBlock} from './code_block.zena';
+import {Link} from './inline.zena';
+
+let markdownRootStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 10.0,
+  shrink: 0.0,
+
+  useProp(gapProp, gapDefault)
+};
+
+let tagStaticStyle = Style {
+  fontFamily: defaultFontMono,
+  fontWeight: 500,
+
+  useProp(textColorProp, accentText)
+};
+
+let tagInteractiveStyle = Style {
+  fontFamily: defaultFontMono,
+  fontWeight: 500,
+  textDecoration: TextDecoration.None,
+
+  useProp(textColorProp, accentText)
+  When(hovered) {
+    textDecoration: TextDecoration.Underline,
+
+    useProp(textColorProp, textLinkHover)
+  }
+};
+
+function styledInlineStyle(bold: boolean, italic: boolean, strike: boolean): Style | null {
+  if (!bold && !italic && !strike) {
+    return null;
+  }
+  return Style {
+    fontWeight: if (bold) 700 else 400,
+    italic: italic,
+    textDecoration: if (strike) TextDecoration.LineThrough else TextDecoration.None
+  };
+}
+
+/**
+ * Renders a Markdown source string (or pre-parsed `MarkdownDocument`) using
+ * `Heading`, `Paragraph`, `Blockquote`, `CodeBlock`, `BulletList`,
+ * `OrderedList`, `ListItem`, `Divider`, `Strong`, `Emphasis`, `Strike`,
+ * `InlineCode`, and `Link`.
+ */
+export class MarkdownView extends View {
+  @signal var #source: String;
+  @signal var #document: MarkdownDocument | null;
+  @signal var #style: Style | null;
+  var #onLinkActivate: ((url: String, newTab: boolean) => void) | null;
+  var #onWikiLinkActivate: ((target: String, alias: String | null, newTab: boolean) => void) | null;
+  var #onTagClick: ((tag: String) => void) | null;
+  var #onCopyCode: ((code: String) => void) | null;
+
+  new(source: String = '', document: MarkdownDocument | null = null, onLinkActivate: ((url: String, newTab: boolean) => void) | null = null, onWikiLinkActivate: ((target: String, alias: String | null, newTab: boolean) => void) | null = null, onTagClick: ((tag: String) => void) | null = null, onCopyCode: ((code: String) => void) | null = null, style: Style | null = null) : #source = source, #document = document, #onLinkActivate = onLinkActivate, #onWikiLinkActivate = onWikiLinkActivate, #onTagClick = onTagClick, #onCopyCode = onCopyCode, #style = style, super() {}
+
+  /** Markdown source text (ignored when `document` is non-null). */
+  source: String {
+    get {
+      return this.#source;
+    }
+    set(v) {
+      this.#source = v;
+    }
+  }
+
+  /** Optional pre-parsed `MarkdownDocument` overriding `source`. */
+  document: MarkdownDocument | null {
+    get {
+      return this.#document;
+    }
+    set(v) {
+      this.#document = v;
+    }
+  }
+
+  /** Optional extra `Style` merged onto the document container. */
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  /** Callback invoked when a standard `[label](url)` link is activated. */
+  onLinkActivate: ((url: String, newTab: boolean) => void) | null {
+    get {
+      return this.#onLinkActivate;
+    }
+    set(v) {
+      this.#onLinkActivate = v;
+    }
+  }
+
+  /** Callback invoked when an Obsidian `[[target|alias]]` wiki-link is activated. */
+  onWikiLinkActivate: ((target: String, alias: String | null, newTab: boolean) => void) | null {
+    get {
+      return this.#onWikiLinkActivate;
+    }
+    set(v) {
+      this.#onWikiLinkActivate = v;
+    }
+  }
+
+  /** Callback invoked when an inline `#tag` is clicked. */
+  onTagClick: ((tag: String) => void) | null {
+    get {
+      return this.#onTagClick;
+    }
+    set(v) {
+      this.#onTagClick = v;
+    }
+  }
+
+  /** Callback forwarded to rendered `CodeBlock`s for copy actions. */
+  onCopyCode: ((code: String) => void) | null {
+    get {
+      return this.#onCopyCode;
+    }
+    set(v) {
+      this.#onCopyCode = v;
+    }
+  }
+
+  #effectiveStyle(): Style {
+    let extra = this.#style;
+    if (extra != null) {
+      return Style { ...markdownRootStyle, ...extra };
+    }
+    return markdownRootStyle;
+  }
+
+  #appendInlines(inlines: GrowableArray<MarkdownInline>, bold: boolean, italic: boolean, strike: boolean, out: GrowableArray<Mountable>): void {
+    for (let node in inlines) {
+      match (node) {
+        case MdText {value}: {
+          if (!value.isEmpty) {
+            let st = styledInlineStyle(bold, italic, strike);
+            if (st != null) {
+              out.push(@ui Text(' ') { content: $(value), style: st });
+            } else {
+              out.push(@ui Text(' ') { content: $(value) });
+            };
+          };
+        }
+        case MdStrong {inlines as inner}: {
+          this.#appendInlines(inner, true, italic, strike, out);
+        }
+        case MdEmphasis {inlines as inner}: {
+          this.#appendInlines(inner, bold, true, strike, out);
+        }
+        case MdStrike {inlines as inner}: {
+          this.#appendInlines(inner, bold, italic, true, out);
+        }
+        case MdInlineCode {code}: {
+          if (!code.isEmpty) {
+            out.push(
+              @ui Text(' ') {
+                content: $(code),
+                style: Style {
+                  fontFamily: defaultFontMono,
+                  fontWeight: if (bold) 700 else 500,
+                  italic: italic,
+                  textDecoration: if (strike) TextDecoration.LineThrough else TextDecoration.None,
+
+                  useProp(textColorProp, accentText)
+                }
+              }
+            );
+          };
+        }
+        case MdLink {label, url}: {
+          out.push(new Link(label, url, this.#onLinkActivate));
+        }
+        case MdWikiLink {target, alias}: {
+          let display = alias ?? target;
+          out.push(
+            new Link(
+              display,
+              target,
+              (tgt, newTab) => {
+                let cb = this.#onWikiLinkActivate;
+                if (cb != null) {
+                  cb(tgt, alias, newTab);
+                }
+              }
+            )
+          );
+        }
+        case MdTag {name}: {
+          let cb = this.#onTagClick;
+          if (cb != null) {
+            out.push(
+              new Link(
+                `#${name}`,
+                name,
+                (tagName, _) => {
+                  cb(tagName);
+                },
+                null,
+                false,
+                false,
+                tagInteractiveStyle
+              )
+            );
+          } else if (!name.isEmpty) {
+            out.push(
+              @ui Text(' ') { content: $(`#${name}`), style: tagStaticStyle }
+            );
+          };
+        }
+      };
+    }
+  }
+
+  #renderInlines(inlines: GrowableArray<MarkdownInline>): GrowableArray<Mountable> {
+    let out = new GrowableArray<Mountable>();
+    this.#appendInlines(inlines, false, false, false, out);
+    return out;
+  }
+
+  #renderListItems(items: GrowableArray<MarkdownBlock>, depth: i32, orderedStart: i32): GrowableArray<Mountable> {
+    let out = new GrowableArray<Mountable>();
+    var index = 0;
+    for (let item in items) {
+      match (item) {
+        case MdListItem {blocks}: {
+          let marker = if (orderedStart > 0) {
+            `${orderedStart + index}.`;
+          } else {
+            null;
+          };
+          let li = new ListItem('', marker, depth);
+          li.[projectChildren](this.#renderBlocks(blocks, depth + 1));
+          out.push(li);
+        }
+        case MdTaskListItem {checked, blocks}: {
+          let li = new ListItem('', null, depth, some(checked));
+          li.[projectChildren](this.#renderBlocks(blocks, depth + 1));
+          out.push(li);
+        }
+        case _: {
+          out.push(this.#renderBlock(item, depth));
+        }
+      };
+      index += 1;
+    }
+    return out;
+  }
+
+  #renderBlock(block: MarkdownBlock, depth: i32): Mountable {
+    return match (block) {
+      case MdHeading {level, inlines}: {
+        let h = new Heading('', level);
+        h.[projectChildren](this.#renderInlines(inlines));
+        h;
+      }
+      case MdParagraph {inlines}: {
+        let p = new Paragraph();
+        p.[projectChildren](this.#renderInlines(inlines));
+        p;
+      }
+      case MdBlockquote {blocks}: {
+        let bq = new Blockquote();
+        bq.[projectChildren](this.#renderBlocks(blocks, depth));
+        bq;
+      }
+      case MdCodeBlock {language, code}: new CodeBlock(
+        code,
+        language,
+        true,
+        this.#onCopyCode
+      )
+      case MdBulletList {items}: {
+        let ul = new BulletList();
+        ul.[projectChildren](this.#renderListItems(items, depth, -1));
+        ul;
+      }
+      case MdOrderedList {start, items}: {
+        let ol = new OrderedList(start);
+        ol.[projectChildren](this.#renderListItems(items, depth, start));
+        ol;
+      }
+      case MdListItem {blocks}: {
+        let li = new ListItem('', null, depth);
+        li.[projectChildren](this.#renderBlocks(blocks, depth + 1));
+        li;
+      }
+      case MdTaskListItem {checked, blocks}: {
+        let li = new ListItem('', null, depth, some(checked));
+        li.[projectChildren](this.#renderBlocks(blocks, depth + 1));
+        li;
+      }
+      case MdDivider: new Divider()
+    };
+  }
+
+  #renderBlocks(blocks: GrowableArray<MarkdownBlock>, depth: i32): GrowableArray<Mountable> {
+    let out = new GrowableArray<Mountable>(blocks.length);
+    for (let b in blocks) {
+      out.push(this.#renderBlock(b, depth));
+    }
+    return out;
+  }
+
+  #renderDocument(): GrowableArray<Mountable> {
+    let doc = this.#document ?? parseMarkdown(this.#source);
+    return this.#renderBlocks(doc.blocks, 0);
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#effectiveStyle()),
+
+      $(this.#renderDocument())
+    };
+  }
+}

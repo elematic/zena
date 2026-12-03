@@ -1,0 +1,176 @@
+/**
+ * Scrollable viewport container (`ScrollView`) backed by host `Overflow.Scroll`,
+ * with programmatic `scrollTo` and reactive `watchScroll` offset tracking.
+ */
+
+import {signal, unowned} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  Length,
+  Overflow,
+  Role,
+  Slot,
+  Style,
+  TemplateInstance,
+  View,
+  auto,
+  ui,
+} from '../../ui.zena';
+import {mergeLayoutStyle} from './common.zena';
+
+/** Scrollable axes enabled on a `ScrollView`. */
+export enum ScrollAxis {
+  Vertical,
+  Horizontal,
+  Both
+}
+
+/**
+ * Scrollable container with host-driven wheel/trackpad scrolling, optional
+ * `maxHeight`/`maxWidth`, and programmatic `scrollTo(x, y)`.
+ */
+export class ScrollView extends View {
+  @signal var #axis: ScrollAxis;
+  @signal var #maxHeight: Length | null;
+  @signal var #maxWidth: Length | null;
+  @signal var #role: Role;
+  @signal var #ariaLabel: String | null;
+  @signal var #style: Style | null;
+
+  var #onScroll: ((scrollY: f32, reachY: f32) => void) | null;
+  var #scrollY: f32 = 0.0;
+  var #reachY: f32 = 0.0;
+  var #mountedInstance: TemplateInstance | null = null;
+
+  new(axis: ScrollAxis = ScrollAxis.Vertical, maxHeight: Length | null = null, maxWidth: Length | null = null, onScroll: ((scrollY: f32, reachY: f32) => void) | null = null, role: Role = Role.Generic, ariaLabel: String | null = null, style: Style | null = null) : #axis = axis, #maxHeight = maxHeight, #maxWidth = maxWidth, #onScroll = onScroll, #role = role, #ariaLabel = ariaLabel, #style = style, super() {}
+
+  axis: ScrollAxis {
+    get {
+      return this.#axis;
+    }
+    set(v) {
+      this.#axis = v;
+    }
+  }
+
+  maxHeight: Length | null {
+    get {
+      return this.#maxHeight;
+    }
+    set(v) {
+      this.#maxHeight = v;
+    }
+  }
+
+  maxWidth: Length | null {
+    get {
+      return this.#maxWidth;
+    }
+    set(v) {
+      this.#maxWidth = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  onScroll: ((scrollY: f32, reachY: f32) => void) | null {
+    get {
+      return this.#onScroll;
+    }
+    set(v) {
+      this.#onScroll = v;
+    }
+  }
+
+  /** Latest reported vertical scroll offset in logical pixels. */
+  scrollY: f32 {
+    get {
+      return this.#scrollY;
+    }
+  }
+
+  /** Latest reported vertical scroll reach in logical pixels. */
+  scrollReachY: f32 {
+    get {
+      return this.#reachY;
+    }
+  }
+
+  /** Scroll the container to `(x, y)`, clamped by the host to valid scroll reach. */
+  scrollTo(x: f32, y: f32): void {
+    let inst = this.#mountedInstance;
+    if (inst != null) {
+      inst.setScroll(0 as u32, x, y);
+    } else {
+      let node = this.hostNode();
+      if (node != null) {
+        node.setScroll(0 as u32, x, y);
+      }
+    }
+  }
+
+  #effectiveStyle(): Style {
+    let ox = match (this.#axis) {
+      case ScrollAxis.Horizontal: Overflow.Scroll
+      case ScrollAxis.Both: Overflow.Scroll
+      case ScrollAxis.Vertical: Overflow.Hidden
+    };
+    let oy = match (this.#axis) {
+      case ScrollAxis.Vertical: Overflow.Scroll
+      case ScrollAxis.Both: Overflow.Scroll
+      case ScrollAxis.Horizontal: Overflow.Hidden
+    };
+    let mh = this.#maxHeight ?? auto;
+    let mw = this.#maxWidth ?? auto;
+    let base = Style {
+      axis: Axis.Column,
+      align: Align.Stretch,
+      overflowX: ox,
+      overflowY: oy,
+      maxHeight: mh,
+      maxWidth: mw
+    };
+    return mergeLayoutStyle(base, this.#style);
+  }
+
+  build(): TemplateInstance {
+    let inst = @ui Box {
+      style: $(this.#effectiveStyle()),
+      role: $(this.#role),
+      ariaLabel: $(this.#ariaLabel ?? ''),
+
+      Slot {}
+    };
+    this.#mountedInstance = inst;
+    inst.watchScroll(
+      0 as u32,
+      (y, reach) => {
+        unowned(
+          () => {
+            this.#scrollY = y;
+            this.#reachY = reach;
+            let cb = this.#onScroll;
+            if (cb != null) {
+              cb(y, reach);
+            }
+          }
+        );
+      }
+    );
+    return inst;
+  }
+
+  dispose(): void {
+    this.#mountedInstance = null;
+    super.dispose();
+  }
+}

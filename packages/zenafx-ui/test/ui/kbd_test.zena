@@ -1,0 +1,364 @@
+/**
+ * In-process Zena UI tests for the `Kbd` keycap pill component over `TestHost`,
+ * verifying string and array shortcut parsing, reactive updates, density
+ * scaling, Light/Dark themes, and rendering a specimen PNG screenshot.
+ */
+
+import {suite, test} from 'zena:test';
+import {equal, greater, isTrue} from 'zena:assert';
+import {Option, none, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  Justify,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  full,
+  pct,
+  px,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {Density} from 'zenafx-ui/tokens/density';
+import {
+  borderSubtle,
+  borderWidth,
+  darkTheme,
+  fontSizeMd,
+  fontSizeSm,
+  fontSizeXs,
+  lightTheme,
+  radiusLg,
+  surfaceChrome,
+  surfaceRaised,
+  textMuted,
+  textPrimary,
+} from 'zenafx-ui/tokens/theme';
+import {ThemeProvider} from 'zenafx-ui/tokens/provider';
+import {Kbd, KbdInput, KbdSize, parseKbdKeys} from 'zenafx-ui/views/text/kbd';
+import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
+
+let splitBoardStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Row,
+  align: Align.Stretch
+};
+
+let halfPaneStyle = Style {
+  width: pct(50.0),
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let paneHeaderStyle = Style {
+  width: full,
+  padding: { x: 18.0, y: 12.0 },
+  gap: 2.0,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceChrome)
+};
+
+let hairlineStyle = Style {
+  width: full,
+  height: px(1.0),
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+let paneBodyStyle = Style {
+  width: full,
+  grow: 1.0,
+  padding: { x: 18.0, y: 14.0 },
+  gap: 12.0,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let cardStyle = Style {
+  width: full,
+  padding: { x: 14.0, y: 10.0 },
+  gap: 10.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusLg)
+};
+
+let rowBetweenStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  gap: 10.0,
+  shrink: 0.0
+};
+
+let rowLeftStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 8.0,
+  shrink: 0.0
+};
+
+let headingStyle = Style {
+  fontWeight: 600,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeMd)
+};
+
+let labelStyle = Style {
+  fontWeight: 400,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let mutedStyle = Style {
+  fontWeight: 500,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+final class KbdShowcaseColumn extends View {
+  #title: String;
+
+  new(title: String) : #title = title, super() {}
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        width: full,
+        height: full,
+        axis: Axis.Column,
+        align: Align.Stretch
+      },
+
+      Box {
+        style: paneHeaderStyle,
+
+        Text(this.#title) { style: headingStyle }
+        Text(
+          'Kbd keycap pills across sizes, separators, and density'
+        ) { style: mutedStyle }
+      }
+      Box { style: hairlineStyle }
+      Box {
+        style: paneBodyStyle,
+
+        Box {
+          style: cardStyle,
+
+          Text('COMMAND SHORTCUTS') { style: mutedStyle }
+          Box {
+            style: rowBetweenStyle,
+
+            Text('Command Palette') { style: labelStyle }
+            Kbd('Cmd+K') {}
+          }
+          Box {
+            style: rowBetweenStyle,
+
+            Text('Quick Open File') { style: labelStyle }
+            Kbd(['Cmd', 'Shift', 'P']) {}
+          }
+          Box {
+            style: rowBetweenStyle,
+
+            Text('Zoom In (literal +)') { style: labelStyle }
+            Kbd('Cmd++') {}
+          }
+          Box {
+            style: rowBetweenStyle,
+
+            Text('With Separator') { style: labelStyle }
+            Kbd('Ctrl+Alt+Del', KbdSize.Md, '+') {}
+          }
+        }
+        Box {
+          style: cardStyle,
+
+          Text('SIZES & DENSITY') { style: mutedStyle }
+          Box {
+            style: rowBetweenStyle,
+
+            Text('Small Size (Sm)') { style: labelStyle }
+            Kbd('Esc', KbdSize.Sm) {}
+          }
+          Box {
+            style: rowBetweenStyle,
+
+            Text('Compact Density') { style: labelStyle }
+            ThemeProvider(null, some(Density.Compact), null, false) {
+              Kbd('Cmd+S') {}
+            }
+          }
+          Box {
+            style: rowBetweenStyle,
+
+            Text('Spacious Density') { style: labelStyle }
+            ThemeProvider(null, some(Density.Spacious), null, false) {
+              Kbd('Cmd+S') {}
+            }
+          }
+        }
+      }
+    };
+  }
+}
+
+final class KbdSpecimenBoard extends View {
+  build(): TemplateInstance {
+    return @ui Box {
+      style: splitBoardStyle,
+
+      ThemeProvider(lightTheme, none, halfPaneStyle) {
+        KbdShowcaseColumn('Light Theme — Kbd') {}
+      }
+      ThemeProvider(darkTheme, none, halfPaneStyle) {
+        KbdShowcaseColumn('Dark Theme — Kbd') {}
+      }
+    };
+  }
+}
+
+final class ReactiveKbdHarness extends View {
+  @signal var shortcut: KbdInput = 'Cmd+K';
+  @signal var density: Option<Density> = some(Density.Compact);
+
+  build(): TemplateInstance {
+    return @ui ThemeProvider {
+      theme: lightTheme,
+      density: $(this.density),
+      style: Style {
+        width: full,
+        height: full,
+        padding: { all: 16.0 },
+        axis: Axis.Row,
+        align: Align.Center
+      },
+
+      Box {
+        style: rowLeftStyle,
+
+        Kbd { keys: $(this.shortcut), size: KbdSize.Md }
+      }
+    };
+  }
+}
+
+let tests = suite(
+  'Kbd view',
+  () => {
+    test(
+      'parseKbdKeys handles strings, arrays, and literal plus keys',
+      () => {
+        let a = parseKbdKeys('Cmd+K');
+        equal(a.length, 2);
+        equal(a[0], 'Cmd');
+        equal(a[1], 'K');
+
+        let b = parseKbdKeys(['Cmd', 'Shift', 'P']);
+        equal(b.length, 3);
+        equal(b[0], 'Cmd');
+        equal(b[1], 'Shift');
+        equal(b[2], 'P');
+
+        let c = parseKbdKeys('Cmd++');
+        equal(c.length, 2);
+        equal(c[0], 'Cmd');
+        equal(c[1], '+');
+
+        let d = parseKbdKeys('+');
+        equal(d.length, 1);
+        equal(d[0], '+');
+
+        let e = parseKbdKeys('');
+        equal(e.length, 0);
+      }
+    );
+
+    test(
+      'updates Kbd keys and density reactively under TestHost',
+      async () => {
+        let view = new ReactiveKbdHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 320 as u32, height: 120 as u32 }
+        );
+
+        let snap1 = host.sceneSnapshot();
+        isTrue(snap1.contains('Cmd'));
+        isTrue(snap1.contains('K'));
+        let kCompact = host.getByText('K', true);
+
+        view.density = some(Density.Spacious);
+        await host.settle();
+        let kSpacious = host.getByText('K', true);
+        isTrue(
+          kSpacious.x > kCompact.x,
+          `spacious Kbd keycap x (${kSpacious.x}) should shift right vs compact (${kCompact.x})`
+        );
+
+        view.shortcut = ['Ctrl', 'Alt', 'Enter'];
+        await host.settle();
+        let snap2 = host.sceneSnapshot();
+        isTrue(snap2.contains('Ctrl'));
+        isTrue(snap2.contains('Alt'));
+        isTrue(snap2.contains('Enter'));
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'renders Light and Dark Kbd specimen board and captures screenshot',
+      async () => {
+        let board = new KbdSpecimenBoard();
+        let host = await TestHost.mount(
+          board,
+          { width: 820 as u32, height: 420 as u32 }
+        );
+
+        let snap = host.sceneSnapshot();
+        isTrue(snap.contains('Command Palette'));
+        isTrue(snap.contains('Cmd'));
+        isTrue(snap.contains('Shift'));
+        isTrue(snap.contains('Del'));
+        isTrue(snap.contains('Esc'));
+
+        let saved = host.screenshot('out/kbd_specimens.png');
+        isTrue(saved.contains('kbd_specimens.png'));
+
+        let m = host.metrics();
+        greater(m.quads as i32, 20);
+        greater(m.glyphRuns as i32, 20);
+
+        host.unmount();
+      }
+    );
+  }
+);
+
+export async function main(): Future<void> {
+  await runUiTests([tests]);
+}

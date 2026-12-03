@@ -1,0 +1,174 @@
+/**
+ * Shared internal helpers for Category 4 layout container views.
+ */
+
+import {Disposable} from 'zena:core';
+import {Node, createNode} from 'zenafx:host/scene';
+import {Mountable} from '../../framework.zena';
+import {
+  Align,
+  Axis,
+  Box,
+  Slot,
+  Style,
+  TemplateInstance,
+  View,
+  backgroundProp,
+  full,
+  px,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {borderSubtle} from '../../tokens/theme.zena';
+import {Icon, IconSize, IconSource} from '../media/icon.zena';
+
+/** Content accepted by layout slots: a `Mountable` instance or factory closure. */
+export type LayoutContent = (() => Mountable) | Mountable;
+
+/** Resolve a `LayoutContent` union into a concrete `Mountable`. */
+export function resolveLayoutContent(source: LayoutContent): Mountable {
+  if (source is Mountable) {
+    return source;
+  }
+  return source();
+}
+
+/** Resolve an optional `LayoutContent` into `Mountable | null`. */
+export function resolveOptionalContent(source: LayoutContent | null): Mountable | null {
+  if (source == null) {
+    return null;
+  }
+  return resolveLayoutContent(source);
+}
+
+/** Render an optional `IconSource` or `null` inside `@ui` slots. */
+export function renderOptionalIcon(icon: IconSource | null, size: IconSize = IconSize.Sm): TemplateInstance | null {
+  if (icon == null) {
+    return null;
+  }
+  return @ui Icon(icon, size) {};
+}
+
+/** Merge an optional override `Style` onto a `base` `Style`. */
+export function mergeLayoutStyle(base: Style, extra: Style | null): Style {
+  if (extra != null) {
+    return Style { ...base, ...extra };
+  }
+  return base;
+}
+
+/**
+ * Hosts projected children inside a detached `Node` so collapsible containers
+ * (`Disclosure`, `Panel`) can detach and reattach slotted content via
+ * `hostNode(...)` without losing child widget state or shaped text runs.
+ */
+export final class ProjectedSlotHost extends View {
+  #style: Style;
+
+  new(style: Style = Style {
+    width: full,
+    axis: Axis.Column,
+    align: Align.Stretch
+  }) : #style = style, super() {}
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: this.#style,
+
+      Slot {}
+    };
+  }
+}
+
+/** Manages lifecycle of a detached `Node` + `ProjectedSlotHost` pair. */
+export final class DetachedSlot {
+  var #node: Node | null = null;
+  var #host: ProjectedSlotHost | null = null;
+  var #paused: boolean = false;
+  #style: Style;
+
+  new(style: Style = Style {
+    width: full,
+    axis: Axis.Column,
+    align: Align.Stretch
+  }) : #style = style {}
+
+  /** Ensure the detached node is created and mounted with `projected`. */
+  ensureNode(projected: GrowableArray<Mountable> | null): Node {
+    let existing = this.#node;
+    if (existing != null) {
+      return existing;
+    }
+    let created = createNode();
+    let host = new ProjectedSlotHost(this.#style);
+    host.mount(created, projected);
+    this.#node = created;
+    this.#host = host;
+    return created;
+  }
+
+  /** Pause reactive effects when hidden/collapsed. */
+  pause(): void {
+    let host = this.#host;
+    if (host != null && !this.#paused) {
+      this.#paused = true;
+      host.pause();
+    }
+  }
+
+  /** Resume reactive effects when shown/expanded. */
+  resume(): void {
+    let host = this.#host;
+    if (host != null && this.#paused) {
+      this.#paused = false;
+      host.resume();
+    }
+  }
+
+  /** Unmount and dispose the detached node and its projected children. */
+  dispose(): void {
+    let host = this.#host;
+    let node = this.#node;
+    this.#host = null;
+    this.#node = null;
+    this.#paused = false;
+    if (host != null) {
+      host.unmount();
+    }
+    if (node != null) {
+      node.[Disposable.dispose]();
+    }
+  }
+}
+
+let horizontalHairlineStyle = Style {
+  width: full,
+  height: px(1.0),
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+let verticalHairlineStyle = Style {
+  width: px(1.0),
+  height: full,
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+/** 1px hairline divider using Tier 2 `borderSubtle`. */
+export class HairlineRule extends View {
+  #axis: Axis;
+
+  new(axis: Axis = Axis.Row) : #axis = axis, super() {}
+
+  build(): TemplateInstance {
+    let ruleStyle = if (this.#axis == Axis.Row) {
+      horizontalHairlineStyle;
+    } else {
+      verticalHairlineStyle;
+    };
+    return @ui Box { style: ruleStyle };
+  }
+}

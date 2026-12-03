@@ -1,0 +1,497 @@
+/**
+ * In-process Zena UI tests for the `Icon` view over `TestHost`, verifying
+ * monochrome `CurrentColor` theme inheritance, explicit `color` overrides,
+ * multi-color `Solid` palette layers, `IconSize` presets and custom pixel
+ * sizes, custom `VectorGraphic` inputs, accessibility (`Role.None` vs
+ * `Role.Image` + `ariaLabel`), and a Light/Dark icon grid PNG screenshot.
+ */
+
+import {suite, test} from 'zena:test';
+import {equal, greater, isFalse, isTrue} from 'zena:assert';
+import {none, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  Color,
+  Justify,
+  Rect,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  full,
+  pathSvg,
+  pct,
+  px,
+  rgb,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+  vectorGraphic,
+  vectorLayer,
+} from 'zenafx-ui';
+import {
+  borderSubtle,
+  borderWidth,
+  darkTheme,
+  fontSizeMd,
+  fontSizeSm,
+  fontSizeXs,
+  lightTheme,
+  radiusLg,
+  surfaceChrome,
+  surfaceRaised,
+  textMuted,
+  textPrimary,
+} from 'zenafx-ui/tokens/theme';
+import {amber, blue, green, purple, red} from 'zenafx-ui/tokens/palette';
+import {ThemeProvider} from 'zenafx-ui/tokens/provider';
+import {
+  iconArrowRight,
+  iconBell,
+  iconCheck,
+  iconChevronRight,
+  iconClose,
+  iconCode,
+  iconCopy,
+  iconFileImage,
+  iconFileJavaScript,
+  iconFileJson,
+  iconFileMarkdown,
+  iconFileRust,
+  iconFileTypeScript,
+  iconFileWasm,
+  iconFileZena,
+  iconFolderOpen,
+  iconGitBranch,
+  iconGitPullRequest,
+  iconMoon,
+  iconPlus,
+  iconSearch,
+  iconSettings,
+  iconSliders,
+  iconSparkles,
+  iconStatusError,
+  iconStatusInfo,
+  iconStatusSuccess,
+  iconStatusWarning,
+  iconSun,
+  iconTerminal,
+  iconTrash,
+} from 'zenafx-ui/icons/paths';
+import {Icon, IconSize, IconSource} from 'zenafx-ui/views/media/icon';
+import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
+
+let splitStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Row,
+  align: Align.Stretch
+};
+
+let halfStyle = Style {
+  width: pct(50.0),
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let headerStyle = Style {
+  width: full,
+  padding: { x: 18.0, y: 12.0 },
+  gap: 2.0,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceChrome)
+};
+
+let hairlineStyle = Style {
+  width: full,
+  height: px(1.0),
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+let bodyStyle = Style {
+  width: full,
+  grow: 1.0,
+  padding: { x: 18.0, y: 14.0 },
+  gap: 12.0,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let cardStyle = Style {
+  width: full,
+  padding: { x: 12.0, y: 10.0 },
+  gap: 8.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusLg)
+};
+
+let iconRowStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  gap: 8.0,
+  shrink: 0.0
+};
+
+let iconCellStyle = Style {
+  axis: Axis.Column,
+  align: Align.Center,
+  gap: 4.0,
+  shrink: 0.0
+};
+
+let headingStyle = Style {
+  fontWeight: 600,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeMd)
+};
+
+let mutedStyle = Style {
+  fontWeight: 500,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let captionStyle = Style {
+  fontWeight: 400,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+final class IconGridColumn extends View {
+  #title: String;
+
+  new(title: String) : #title = title, super() {}
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        width: full,
+        height: full,
+        axis: Axis.Column,
+        align: Align.Stretch
+      },
+
+      Box {
+        style: headerStyle,
+
+        Text(this.#title) { style: headingStyle }
+        Text(
+          'Monochrome CurrentColor, Semantic Tints & Multi-Color IDE Icons'
+        ) { style: mutedStyle }
+      }
+      Box { style: hairlineStyle }
+      Box {
+        style: bodyStyle,
+
+        Box {
+          style: cardStyle,
+
+          Text('MONOCHROME (CURRENTCOLOR)') { style: mutedStyle }
+          Box {
+            style: iconRowStyle,
+
+            Icon(iconSearch, IconSize.Md) {}
+            Icon(iconFolderOpen, IconSize.Md) {}
+            Icon(iconGitBranch, IconSize.Md) {}
+            Icon(iconGitPullRequest, IconSize.Md) {}
+            Icon(iconTerminal, IconSize.Md) {}
+            Icon(iconCode, IconSize.Md) {}
+            Icon(iconSliders, IconSize.Md) {}
+            Icon(iconSettings, IconSize.Md) {}
+            Icon(iconBell, IconSize.Md) {}
+          }
+          Box {
+            style: iconRowStyle,
+
+            Icon(iconSun, IconSize.Md) {}
+            Icon(iconMoon, IconSize.Md) {}
+            Icon(iconSparkles, IconSize.Md) {}
+            Icon(iconCopy, IconSize.Md) {}
+            Icon(iconPlus, IconSize.Md) {}
+            Icon(iconCheck, IconSize.Md) {}
+            Icon(iconClose, IconSize.Md) {}
+            Icon(iconChevronRight, IconSize.Md) {}
+            Icon(iconArrowRight, IconSize.Md) {}
+          }
+        }
+        Box {
+          style: cardStyle,
+
+          Text('COLOR OVERRIDES & SIZES') { style: mutedStyle }
+          Box {
+            style: iconRowStyle,
+
+            Box {
+              style: iconCellStyle,
+
+              Icon('search', IconSize.Xs, blue.s500) {}
+              Text('Xs 12') { style: captionStyle }
+            }
+            Box {
+              style: iconCellStyle,
+
+              Icon('check', IconSize.Sm, green.s500) {}
+              Text('Sm 16') { style: captionStyle }
+            }
+            Box {
+              style: iconCellStyle,
+
+              Icon('sparkles', IconSize.Md, purple.s500) {}
+              Text('Md 20') { style: captionStyle }
+            }
+            Box {
+              style: iconCellStyle,
+
+              Icon('bell', IconSize.Lg, amber.s500) {}
+              Text('Lg 24') { style: captionStyle }
+            }
+            Box {
+              style: iconCellStyle,
+
+              Icon('trash', IconSize.Xl, red.s500) {}
+              Text('Xl 32') { style: captionStyle }
+            }
+          }
+        }
+        Box {
+          style: cardStyle,
+
+          Text('MULTI-COLOR IDE FILE & STATUS ICONS') { style: mutedStyle }
+          Box {
+            style: iconRowStyle,
+
+            Box {
+              style: iconCellStyle,
+
+              Icon(iconFileZena, IconSize.Lg) {}
+              Text('.zena') { style: captionStyle }
+            }
+            Box {
+              style: iconCellStyle,
+
+              Icon(iconFileRust, IconSize.Lg) {}
+              Text('.rs') { style: captionStyle }
+            }
+            Box {
+              style: iconCellStyle,
+
+              Icon(iconFileTypeScript, IconSize.Lg) {}
+              Text('.ts') { style: captionStyle }
+            }
+            Box {
+              style: iconCellStyle,
+
+              Icon(iconFileJavaScript, IconSize.Lg) {}
+              Text('.js') { style: captionStyle }
+            }
+            Box {
+              style: iconCellStyle,
+
+              Icon(iconFileJson, IconSize.Lg) {}
+              Text('.json') { style: captionStyle }
+            }
+            Box {
+              style: iconCellStyle,
+
+              Icon(iconFileMarkdown, IconSize.Lg) {}
+              Text('.md') { style: captionStyle }
+            }
+            Box {
+              style: iconCellStyle,
+
+              Icon(iconFileWasm, IconSize.Lg) {}
+              Text('.wasm') { style: captionStyle }
+            }
+            Box {
+              style: iconCellStyle,
+
+              Icon(iconFileImage, IconSize.Lg) {}
+              Text('.png') { style: captionStyle }
+            }
+          }
+          Box {
+            style: iconRowStyle,
+
+            Box {
+              style: iconCellStyle,
+
+              Icon(iconStatusSuccess, IconSize.Lg) {}
+              Text('Success') { style: captionStyle }
+            }
+            Box {
+              style: iconCellStyle,
+
+              Icon(iconStatusWarning, IconSize.Lg) {}
+              Text('Warning') { style: captionStyle }
+            }
+            Box {
+              style: iconCellStyle,
+
+              Icon(iconStatusError, IconSize.Lg) {}
+              Text('Error') { style: captionStyle }
+            }
+            Box {
+              style: iconCellStyle,
+
+              Icon(iconStatusInfo, IconSize.Lg) {}
+              Text('Info') { style: captionStyle }
+            }
+          }
+        }
+      }
+    };
+  }
+}
+
+final class IconGridBoard extends View {
+  build(): TemplateInstance {
+    return @ui Box {
+      style: splitStyle,
+
+      ThemeProvider(lightTheme, none, halfStyle) {
+        IconGridColumn('Light Theme — Icons') {}
+      }
+      ThemeProvider(darkTheme, none, halfStyle) {
+        IconGridColumn('Dark Theme — Icons') {}
+      }
+    };
+  }
+}
+
+final class ReactiveIconHarness extends View {
+  @signal var activeTheme: Style = lightTheme;
+  @signal var iconSrc: IconSource = 'search';
+  @signal var iconSize: IconSize = IconSize.Md;
+  @signal var iconColor: Color | null = null;
+  @signal var iconLabel: String | null = null;
+
+  build(): TemplateInstance {
+    let customGraphic = vectorGraphic(
+      new Rect(0.0, 0.0, 24.0, 24.0),
+      [vectorLayer(pathSvg('M 12 3 L 21 20 H 3 Z'))]
+    );
+
+    return @ui ThemeProvider {
+      theme: $(this.activeTheme),
+      style: Style {
+        width: full,
+        height: full,
+        padding: { all: 16.0 },
+        axis: Axis.Row,
+        align: Align.Center,
+        gap: 12.0
+      },
+
+      Icon {
+        icon: $(this.iconSrc),
+        size: $(this.iconSize),
+        color: $(this.iconColor),
+        label: $(this.iconLabel)
+      }
+      Icon {
+        icon: customGraphic,
+        sizePx: 28.0 as f32,
+        label: 'Custom Triangle'
+      }
+    };
+  }
+}
+
+let tests = suite(
+  'Icon view',
+  () => {
+    test(
+      'inherits theme textColor, supports size/color/source changes and a11y roles',
+      async () => {
+        let view = new ReactiveIconHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 320 as u32, height: 120 as u32 }
+        );
+
+        // Custom Triangle has label -> Role.Image, while first Icon is decorative (Role.None)
+        let imgs = host.findRole('img');
+        equal(imgs.length, 1);
+        equal(imgs[0].width as i32, 28);
+        equal(imgs[0].height as i32, 28);
+
+        let lightJson = host.inspectJson();
+        isTrue(lightJson.contains('"kind":"vector"'));
+        isTrue(lightJson.contains('"name":"Custom Triangle"'));
+
+        // Switching theme updates CurrentColor on monochrome icon automatically
+        view.activeTheme = darkTheme;
+        await host.settle();
+        let darkJson = host.inspectJson();
+        isFalse(
+          lightJson == darkJson,
+          'monochrome CurrentColor icon must update when ThemeProvider switches light->dark'
+        );
+
+        // Providing label promotes decorative icon to Role.Image with accessible name
+        view.iconLabel = 'Search workspace';
+        view.iconSize = IconSize.Xl;
+        view.iconColor = rgb(0.95 as f32, 0.25 as f32, 0.25 as f32);
+        view.iconSrc = iconFileZena;
+        await host.settle();
+
+        let imgsAfter = host.findRole('img');
+        equal(imgsAfter.length, 2);
+        equal(imgsAfter[0].width as i32, 32);
+        equal(imgsAfter[0].height as i32, 32);
+        isTrue(host.inspectJson().contains('"name":"Search workspace"'));
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'renders Light and Dark multi-color and monochrome icon grid screenshot',
+      async () => {
+        let board = new IconGridBoard();
+        let host = await TestHost.mount(
+          board,
+          { width: 880 as u32, height: 480 as u32 }
+        );
+
+        let json = host.inspectJson();
+        isTrue(json.contains('"kind":"vector"'));
+
+        let saved = host.screenshot('out/icon_grid.png');
+        isTrue(saved.contains('icon_grid.png'));
+
+        let m = host.metrics();
+        greater(m.totalNodes as i32, 80);
+
+        host.unmount();
+      }
+    );
+  }
+);
+
+export async function main(): Future<void> {
+  await runUiTests([tests]);
+}

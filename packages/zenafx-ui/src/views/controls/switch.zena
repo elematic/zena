@@ -1,0 +1,359 @@
+/**
+ * Opaque pill toggle switch (`Switch`) wired to Tier 2 semantic tokens,
+ * `Role.Switch`, and `checked`/`disabled` accessibility states.
+ */
+
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  Cursor,
+  Justify,
+  KeyAnswer,
+  FlagAttribute,
+  Role,
+  SemanticsProps,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  all,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  checked as checkedAttr,
+  cornerRadiusProp,
+  disabled as disabledAttr,
+  focused,
+  hovered,
+  outlineColorProp,
+  outlineOffsetProp,
+  outlineWidthProp,
+  prefersHighContrast,
+  px,
+  textColorProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {white} from '../../tokens/palette.zena';
+import {
+  accentFillSolid,
+  accentFillSolidHover,
+  borderDefault,
+  borderFocus,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  focusRingOffset,
+  focusRingWidth,
+  neutralFillSoft,
+  neutralFillSubtle,
+  radiusFull,
+  shadowSm,
+  textDisabled,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {
+  ControlSize,
+  ancestorDisabledCond,
+  buildStateTags,
+  controlTextSizeStyle,
+  maybeChild,
+} from './common.zena';
+
+function switchDimensions(size: ControlSize): (f32, f32, f32) {
+  return match (size) {
+    case ControlSize.Sm: (32.0 as f32, 18.0 as f32, 14.0 as f32)
+    case ControlSize.Md: (38.0 as f32, 22.0 as f32, 18.0 as f32)
+    case ControlSize.Lg: (44.0 as f32, 26.0 as f32, 22.0 as f32)
+  };
+}
+
+let switchRowStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 8.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  shrink: 0.0,
+
+  When(disabledAttr) { cursor: Cursor.Default }
+};
+
+let switchTrackBaseStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  padding: { all: 2.0 },
+  shrink: 0.0,
+
+  useProp(backgroundProp, neutralFillSoft)
+  useProp(borderColorProp, borderDefault)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusFull)
+  When(hovered) {
+    useProp(borderColorProp, borderStrong)
+  }
+  When(checkedAttr) {
+    useProp(backgroundProp, accentFillSolid)
+    useProp(borderColorProp, accentFillSolid)
+  }
+  When(all([checkedAttr, hovered])) {
+    useProp(backgroundProp, accentFillSolidHover)
+    useProp(borderColorProp, accentFillSolidHover)
+  }
+  When(focused) {
+    useProp(outlineWidthProp, focusRingWidth)
+    useProp(outlineColorProp, borderFocus)
+    useProp(outlineOffsetProp, focusRingOffset)
+  }
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+  When(disabledAttr) {
+    useProp(backgroundProp, neutralFillSubtle)
+    useProp(borderColorProp, borderSubtle)
+  }
+};
+
+let switchThumbBaseStyle = Style {
+  ...shadowSm,
+  background: white,
+  shrink: 0.0,
+
+  useProp(cornerRadiusProp, radiusFull)
+  When(disabledAttr) {
+    useProp(backgroundProp, borderSubtle)
+  }
+};
+
+let switchLabelBaseStyle = Style {
+  fontWeight: 400,
+  unselectable: true,
+
+  useProp(textColorProp, textPrimary)
+  When(disabledAttr) {
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+/**
+ * Opaque binary toggle switch (`Role.Switch`) supporting pointer clicks,
+ * `Space`/`Enter` toggling, `checked`/`disabled` tags, and optional label.
+ */
+export class Switch extends View {
+  @signal var #checked: boolean;
+  @signal var #label: String;
+  @signal var #size: ControlSize;
+  @signal var #disabled: boolean;
+  @signal var #ariaLabel: String | null;
+  @signal var #ariaDescription: String | null;
+  @signal var #style: Style | null;
+  @signal var #ancestorDisabled: boolean = false;
+  var #onChange: ((checked: boolean) => void) | null;
+
+  new(checked: boolean = false, label: String = '', onChange: ((checked: boolean) => void) | null = null, size: ControlSize = ControlSize.Md, disabled: boolean = false, ariaLabel: String | null = null, ariaDescription: String | null = null, style: Style | null = null) : #checked = checked, #label = label, #onChange = onChange, #size = size, #disabled = disabled, #ariaLabel = ariaLabel, #ariaDescription = ariaDescription, #style = style, super() {}
+
+  checked: boolean {
+    get {
+      return this.#checked;
+    }
+    set(v) {
+      this.#checked = v;
+    }
+  }
+
+  label: String {
+    get {
+      return this.#label;
+    }
+    set(v) {
+      this.#label = v;
+    }
+  }
+
+  size: ControlSize {
+    get {
+      return this.#size;
+    }
+    set(v) {
+      this.#size = v;
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+    }
+  }
+
+  ariaLabel: String | null {
+    get {
+      return this.#ariaLabel;
+    }
+    set(v) {
+      this.#ariaLabel = v;
+    }
+  }
+
+  ariaDescription: String | null {
+    get {
+      return this.#ariaDescription;
+    }
+    set(v) {
+      this.#ariaDescription = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  onChange: ((checked: boolean) => void) | null {
+    get {
+      return this.#onChange;
+    }
+    set(v) {
+      this.#onChange = v;
+    }
+  }
+
+  focus(): boolean {
+    return this.focusAt(0 as u32);
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchCondition(
+      0 as u32,
+      ancestorDisabledCond,
+      (holds) => {
+        this.#ancestorDisabled = holds;
+      }
+    );
+  }
+
+  #effectiveDisabled(): boolean {
+    return this.#disabled || this.#ancestorDisabled;
+  }
+
+  toggle(): void {
+    if (this.#effectiveDisabled()) {
+      return;
+    }
+    let next = !this.#checked;
+    this.#checked = next;
+    let cb = this.#onChange;
+    if (cb != null) {
+      cb(next);
+    }
+  }
+
+  /** Programmatically focus this switch. */
+  focus(): boolean {
+    if (this.#effectiveDisabled()) {
+      return false;
+    }
+    return this.focusAt(0 as u32);
+  }
+
+  #rowStyle(): Style {
+    let extra = this.#style;
+    if (extra != null) {
+      return Style { ...switchRowStyle, ...extra };
+    }
+    return switchRowStyle;
+  }
+
+  #trackStyle(): Style {
+    let (w, h, _thumb) = switchDimensions(this.#size);
+    return Style {
+      ...switchTrackBaseStyle,
+      width: px(w),
+      height: px(h),
+      justify: if (this.#checked) Justify.End else Justify.Start
+    };
+  }
+
+  #thumbStyle(): Style {
+    let (_w, _h, thumb) = switchDimensions(this.#size);
+    return Style {
+      ...switchThumbBaseStyle,
+      width: px(thumb),
+      height: px(thumb)
+    };
+  }
+
+  #semantics(): SemanticsProps {
+    let lbl = this.#ariaLabel ?? this.#label;
+    let desc = this.#ariaDescription;
+    if (desc != null && !desc.isEmpty) {
+      return { role: Role.Switch, name: lbl, description: desc };
+    }
+    return { role: Role.Switch, name: lbl };
+  }
+
+  #tags(): Array<FlagAttribute> {
+    return buildStateTags(
+      this.#effectiveDisabled(),
+      false,
+      false,
+      this.#checked
+    );
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#rowStyle()),
+      focusable: true,
+      semantics: $(this.#semantics()),
+      tags: $(this.#tags()),
+      onPointerDown: (e) => {
+        if (e.button == 0 as u8 && !this.#effectiveDisabled()) {
+          this.focusAt(0 as u32);
+          this.toggle();
+          return Answer.StopPropagation;
+        }
+        return Answer.Pass;
+      },
+      onKey: (e) => {
+        if (!this.#effectiveDisabled()
+          && e.down
+          && (e.key == ' ' || e.key == 'Enter')) {
+          this.toggle();
+          return KeyAnswer.Used;
+        }
+        return KeyAnswer.Pass;
+      },
+
+      Box {
+        style: $(this.#trackStyle()),
+        tags: $(this.#tags()),
+
+        Box { style: $(this.#thumbStyle()), tags: $(this.#tags()) }
+      }
+      $(maybeChild(
+        !this.#label.isEmpty,
+        () => @ui Text(
+          $(this.#label)
+        ) {
+          style: $(Style {
+            ...switchLabelBaseStyle,
+            ...controlTextSizeStyle(this.#size)
+          }),
+          tags: $(buildStateTags(this.#effectiveDisabled()))
+        }
+      ))
+    };
+  }
+}

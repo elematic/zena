@@ -1,0 +1,593 @@
+/**
+ * User avatar view (`Avatar`) supporting circular or rounded shapes, optional
+ * raster image source, deterministic initials fallback on semantic tint
+ * surfaces, named size presets (`Xs`..`Xl`), and optional presence status dot.
+ */
+
+import {Option, StringBuilder, none, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Box,
+  ImageFit,
+  Justify,
+  LineCap,
+  LineJoin,
+  Overflow,
+  Position,
+  Rect,
+  Role,
+  Style,
+  TemplateInstance,
+  Text,
+  VectorGraphic,
+  VectorStroke,
+  View,
+  backgroundProp,
+  borderColorProp,
+  cornerRadiusProp,
+  currentColor,
+  full,
+  pathSvg,
+  px,
+  textColorProp,
+  ui,
+  useProp,
+  vectorGraphic,
+  vectorLayer,
+} from '../../ui.zena';
+import {
+  accentFillSoft,
+  accentFillSubtle,
+  accentText,
+  dangerFillSoft,
+  dangerFillSolid,
+  dangerText,
+  radiusFull,
+  radiusMd,
+  successFillSoft,
+  successFillSolid,
+  successText,
+  surfaceCanvas,
+  surfaceSunken,
+  textMuted,
+  textSecondary,
+  warningFillSoft,
+  warningFillSolid,
+  warningText,
+} from '../../tokens/theme.zena';
+import {neutral} from '../../tokens/palette.zena';
+import {Icon} from './icon.zena';
+import {Image} from './image.zena';
+
+/** Named avatar size presets (`Xs` 20px .. `Xl` 56px). */
+export enum AvatarSize {
+  Xs,
+  Sm,
+  Md,
+  Lg,
+  Xl
+}
+
+/** Avatar frame geometry. */
+export enum AvatarShape {
+  Circle,
+  Rounded
+}
+
+/** Optional presence indicator displayed on the avatar corner. */
+export enum AvatarStatus {
+  None,
+  Online,
+  Away,
+  Busy,
+  Offline
+}
+
+/** Semantic tint palette for initials fallback avatars. */
+export enum AvatarTone {
+  Auto,
+  Accent,
+  Neutral,
+  Info,
+  Success,
+  Warning,
+  Danger
+}
+
+/** Return the pixel diameter for `size`. */
+export function avatarSizePx(size: AvatarSize): f32 {
+  return match (size) {
+    case AvatarSize.Xs: 20.0 as f32
+    case AvatarSize.Sm: 24.0 as f32
+    case AvatarSize.Md: 32.0 as f32
+    case AvatarSize.Lg: 40.0 as f32
+    case AvatarSize.Xl: 56.0 as f32
+  };
+}
+
+function avatarFontSize(size: AvatarSize) {
+  return match (size) {
+    case AvatarSize.Xs: 9.0 as f32
+    case AvatarSize.Sm: 10.0 as f32
+    case AvatarSize.Md: 12.0 as f32
+    case AvatarSize.Lg: 14.0 as f32
+    case AvatarSize.Xl: 18.0 as f32
+  };
+}
+
+function avatarIconPx(size: AvatarSize) {
+  return match (size) {
+    case AvatarSize.Xs: 12.0 as f32
+    case AvatarSize.Sm: 14.0 as f32
+    case AvatarSize.Md: 18.0 as f32
+    case AvatarSize.Lg: 22.0 as f32
+    case AvatarSize.Xl: 28.0 as f32
+  };
+}
+
+function avatarDotPx(size: AvatarSize) {
+  return match (size) {
+    case AvatarSize.Xs: 6.0 as f32
+    case AvatarSize.Sm: 7.0 as f32
+    case AvatarSize.Md: 9.0 as f32
+    case AvatarSize.Lg: 11.0 as f32
+    case AvatarSize.Xl: 14.0 as f32
+  };
+}
+
+function statusLabel(status: AvatarStatus) {
+  return match (status) {
+    case AvatarStatus.None: ''
+    case AvatarStatus.Online: 'online'
+    case AvatarStatus.Away: 'away'
+    case AvatarStatus.Busy: 'busy'
+    case AvatarStatus.Offline: 'offline'
+  };
+}
+
+function isSeparatorByte(b: i32) {
+  // Space, tab, newline, '-', '_', '.'
+  return b == 32 || b == 9 || b == 10 || b == 45 || b == 95 || b == 46;
+}
+
+/**
+ * Compute up to two uppercase initials from `name` (e.g. `"Ada Lovelace"` -> `"AL"`,
+ * `"alice"` -> `"A"`, `"Mary Jane Watson"` -> `"MW"`).
+ */
+export function computeInitials(name: String): String {
+  let trimmed = name.trim();
+  if (trimmed.isEmpty) {
+    return '';
+  }
+  let starts = new GrowableArray<i32>();
+  let ends = new GrowableArray<i32>();
+  var i = 0;
+  while (i < trimmed.length) {
+    while (i < trimmed.length && isSeparatorByte(trimmed.getByteAt(i))) {
+      i += 1;
+    }
+    if (i < trimmed.length) {
+      let start = i;
+      while (i < trimmed.length && !isSeparatorByte(trimmed.getByteAt(i))) {
+        i += 1;
+      }
+      starts.push(start);
+      ends.push(i);
+    }
+  }
+  if (starts.length == 0) {
+    return '';
+  }
+  let firstSlice = trimmed.sliceBytes(starts[0], starts[0] + 1);
+  if (starts.length == 1) {
+    return firstSlice.toUpperCase();
+  }
+  let lastIdx = starts.length - 1;
+  let lastSlice = trimmed.sliceBytes(starts[lastIdx], starts[lastIdx] + 1);
+  let sb = new StringBuilder();
+  sb.append(firstSlice);
+  sb.append(lastSlice);
+  return sb.toString().toUpperCase();
+}
+
+function resolveAutoTone(name: String) {
+  var hash = 2166136261 as u32;
+  for (var i = 0; i < name.length; i += 1) {
+    hash = (hash ^ name.getByteAt(i) as u32) * (16777619 as u32);
+  }
+  let bucket = hash % (5 as u32);
+  return match (bucket) {
+    case 0 as u32: AvatarTone.Accent
+    case 1 as u32: AvatarTone.Info
+    case 2 as u32: AvatarTone.Success
+    case 3 as u32: AvatarTone.Warning
+    case _: AvatarTone.Danger
+  };
+}
+
+let personSilhouette = vectorGraphic(
+  new Rect(0.0, 0.0, 24.0, 24.0),
+  [
+    vectorLayer(
+      pathSvg(
+        'M 12 12 C 14.21 12 16 10.21 16 8 C 16 5.79 14.21 4 12 4 C 9.79 4 8 5.79 8 8 C 8 10.21 9.79 12 12 12 Z'
+      ),
+      none,
+      some(
+        new VectorStroke(currentColor(1.0), 1.75, LineCap.Round, LineJoin.Round)
+      )
+    ),
+    vectorLayer(
+      pathSvg('M 5 20 C 5 16.69 8.13 14 12 14 C 15.87 14 19 16.69 19 20'),
+      none,
+      some(
+        new VectorStroke(currentColor(1.0), 1.75, LineCap.Round, LineJoin.Round)
+      )
+    )
+  ]
+);
+
+let toneAccentStyle = Style {
+  useProp(backgroundProp, accentFillSoft)
+  useProp(textColorProp, accentText)
+};
+
+let toneNeutralStyle = Style {
+  useProp(backgroundProp, surfaceSunken)
+  useProp(textColorProp, textSecondary)
+};
+
+let toneInfoStyle = Style {
+  useProp(backgroundProp, accentFillSubtle)
+  useProp(textColorProp, accentText)
+};
+
+let toneSuccessStyle = Style {
+  useProp(backgroundProp, successFillSoft)
+  useProp(textColorProp, successText)
+};
+
+let toneWarningStyle = Style {
+  useProp(backgroundProp, warningFillSoft)
+  useProp(textColorProp, warningText)
+};
+
+let toneDangerStyle = Style {
+  useProp(backgroundProp, dangerFillSoft)
+  useProp(textColorProp, dangerText)
+};
+
+function toneStyle(tone: AvatarTone, name: String) {
+  let resolved = if (tone == AvatarTone.Auto) {
+    resolveAutoTone(name);
+  } else {
+    tone;
+  };
+  return match (resolved) {
+    case AvatarTone.Auto: toneAccentStyle
+    case AvatarTone.Accent: toneAccentStyle
+    case AvatarTone.Neutral: toneNeutralStyle
+    case AvatarTone.Info: toneInfoStyle
+    case AvatarTone.Success: toneSuccessStyle
+    case AvatarTone.Warning: toneWarningStyle
+    case AvatarTone.Danger: toneDangerStyle
+  };
+}
+
+let statusOnlineStyle = Style {
+  useProp(backgroundProp, successFillSolid)
+};
+
+let statusAwayStyle = Style {
+  useProp(backgroundProp, warningFillSolid)
+};
+
+let statusBusyStyle = Style {
+  useProp(backgroundProp, dangerFillSolid)
+};
+
+let statusOfflineStyle = Style { background: neutral.s400 };
+
+/**
+ * Renders a circular or rounded user avatar with optional image, initials
+ * fallback, anonymous person silhouette, and optional presence status dot.
+ */
+export class Avatar extends View {
+  @signal var #name: String;
+  @signal var #initials: String | null;
+  @signal var #src: FixedArray<u8> | null;
+  @signal var #imageId: u32;
+  @signal var #size: AvatarSize;
+  @signal var #shape: AvatarShape;
+  @signal var #status: AvatarStatus;
+  @signal var #tone: AvatarTone;
+  @signal var #label: String | null;
+  @signal var #style: Style | null;
+
+  new(name: String = '', initials: String | null = null, src: FixedArray<u8> | null = null, imageId: u32 = 0 as u32, size: AvatarSize = AvatarSize.Md, shape: AvatarShape = AvatarShape.Circle, status: AvatarStatus = AvatarStatus.None, tone: AvatarTone = AvatarTone.Auto, label: String | null = null, style: Style | null = null) : #name = name, #initials = initials, #src = src, #imageId = imageId, #size = size, #shape = shape, #status = status, #tone = tone, #label = label, #style = style, super() {}
+
+  /** Full display name used for initials fallback and accessible naming. */
+  name: String {
+    get {
+      return this.#name;
+    }
+    set(v) {
+      this.#name = v;
+    }
+  }
+
+  /** Explicit initials override (e.g. `"ZK"`), or `null` to derive from `name`. */
+  initials: String | null {
+    get {
+      return this.#initials;
+    }
+    set(v) {
+      this.#initials = v;
+    }
+  }
+
+  /** Optional encoded image bytes forwarded to `Image`. */
+  src: FixedArray<u8> | null {
+    get {
+      return this.#src;
+    }
+    set(v) {
+      this.#src = v;
+    }
+  }
+
+  /** Optional pre-loaded host image handle forwarded to `Image`. */
+  imageId: u32 {
+    get {
+      return this.#imageId;
+    }
+    set(v) {
+      this.#imageId = v;
+    }
+  }
+
+  /** Named size preset (`Xs`..`Xl`). */
+  size: AvatarSize {
+    get {
+      return this.#size;
+    }
+    set(v) {
+      this.#size = v;
+    }
+  }
+
+  /** Circular or rounded-square avatar mask. */
+  shape: AvatarShape {
+    get {
+      return this.#shape;
+    }
+    set(v) {
+      this.#shape = v;
+    }
+  }
+
+  /** Optional presence status badge (`Online`, `Away`, `Busy`, `Offline`). */
+  status: AvatarStatus {
+    get {
+      return this.#status;
+    }
+    set(v) {
+      this.#status = v;
+    }
+  }
+
+  /** Semantic tint color for initials fallback. */
+  tone: AvatarTone {
+    get {
+      return this.#tone;
+    }
+    set(v) {
+      this.#tone = v;
+    }
+  }
+
+  /** Explicit accessible label; falls back to `name` (+ status) when non-empty. */
+  label: String | null {
+    get {
+      return this.#label;
+    }
+    set(v) {
+      this.#label = v;
+    }
+  }
+
+  /** Optional extra `Style` merged onto the outer avatar container. */
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  #hasImage(): boolean {
+    return this.#src != null || this.#imageId != 0 as u32;
+  }
+
+  #resolvedInitials(): String {
+    let custom = this.#initials;
+    if (custom != null && !custom.isEmpty) {
+      return custom;
+    }
+    return computeInitials(this.#name);
+  }
+
+  #accessibleName(): String {
+    let explicit = this.#label;
+    if (explicit != null) {
+      return explicit;
+    }
+    let nm = this.#name.trim();
+    let st = statusLabel(this.#status);
+    if (nm.isEmpty) {
+      return st;
+    }
+    if (st.isEmpty) {
+      return nm;
+    }
+    return `${nm}, ${st}`;
+  }
+
+  #outerStyle(): Style {
+    let sz = avatarSizePx(this.#size);
+    var base = Style {
+      width: px(sz),
+      height: px(sz),
+      shrink: 0.0,
+      position: Position.Relative,
+      align: Align.Center,
+      justify: Justify.Center
+    };
+    let extra = this.#style;
+    if (extra != null) {
+      base = Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  #surfaceStyle(): Style {
+    let sz = avatarSizePx(this.#size);
+    let shapeRadius = if (this.#shape == AvatarShape.Circle) {
+      radiusFull;
+    } else {
+      radiusMd;
+    };
+    let base = Style {
+      width: full,
+      height: full,
+      align: Align.Center,
+      justify: Justify.Center,
+      overflow: Overflow.Clip,
+
+      useProp(cornerRadiusProp, shapeRadius)
+    };
+    if (this.#hasImage()) {
+      return Style {
+        ...base,
+
+        useProp(backgroundProp, surfaceSunken)
+      };
+    }
+    let tint = toneStyle(this.#tone, this.#name);
+    return Style { ...base, ...tint };
+  }
+
+  #initialsTextStyle(): Style {
+    return Style {
+      fontSize: avatarFontSize(this.#size),
+      fontWeight: 600,
+      unselectable: true
+    };
+  }
+
+  #dotPosStyle(): Style {
+    let dotPx = avatarDotPx(this.#size);
+    return Style {
+      position: Position.Absolute,
+      right: px(0.0),
+      bottom: px(0.0),
+      width: px(dotPx),
+      height: px(dotPx)
+    };
+  }
+
+  #dotStyle(): Style {
+    let stStyle = match (this.#status) {
+      case AvatarStatus.None: statusOfflineStyle
+      case AvatarStatus.Online: statusOnlineStyle
+      case AvatarStatus.Away: statusAwayStyle
+      case AvatarStatus.Busy: statusBusyStyle
+      case AvatarStatus.Offline: statusOfflineStyle
+    };
+    let base = Style {
+      width: full,
+      height: full,
+      borderWidth: 1.5,
+
+      useProp(cornerRadiusProp, radiusFull)
+      useProp(borderColorProp, surfaceCanvas)
+    };
+    return Style { ...base, ...stStyle };
+  }
+
+  #renderInner(): TemplateInstance {
+    if (this.#hasImage()) {
+      let sz = avatarSizePx(this.#size);
+      let imgRadius = if (this.#shape == AvatarShape.Circle) {
+        sz * 0.5;
+      } else {
+        6.0 as f32;
+      };
+      return @ui Image {
+        src: $(this.#src),
+        imageId: $(this.#imageId),
+        fit: ImageFit.Cover,
+        cornerRadius: $(imgRadius),
+        alt: '',
+        style: $(Style { width: px(sz), height: px(sz) })
+      };
+    }
+    let init = this.#resolvedInitials();
+    if (!init.isEmpty) {
+      return @ui Text(
+        $(this.#resolvedInitials())
+      ) { style: $(this.#initialsTextStyle()) };
+    }
+    return @ui Box {
+      style: Style {
+        width: full,
+        height: full,
+        align: Align.Center,
+        justify: Justify.Center,
+
+        useProp(textColorProp, textMuted)
+      },
+
+      Icon { icon: personSilhouette, sizePx: $(avatarIconPx(this.#size)) }
+    };
+  }
+
+  #renderStatusDot(): TemplateInstance | null {
+    if (this.#status == AvatarStatus.None) {
+      return null;
+    }
+    let fullBox = Style { width: full, height: full };
+    // Match the 4-level nesting depth of Image's HostImage node so BFS paint
+    // draws the status badge after the underlying avatar surface/photo.
+    return @ui Box {
+      style: $(this.#dotPosStyle()),
+
+      Box {
+        style: fullBox,
+
+        Box {
+          style: fullBox,
+
+          Box { style: $(this.#dotStyle()) }
+        }
+      }
+    };
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#outerStyle()),
+      role: $(if (!this.#accessibleName().isEmpty) Role.Image else Role.None),
+      ariaLabel: $(this.#accessibleName()),
+
+      Box {
+        style: $(this.#surfaceStyle()),
+
+        $(this.#renderInner())
+      }
+      $(this.#renderStatusDot())
+    };
+  }
+}

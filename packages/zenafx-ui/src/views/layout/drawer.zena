@@ -1,0 +1,871 @@
+/**
+ * Edge-pinned slide-over panel (`Drawer` / `Sheet`) built on Phase 1C
+ * `OverlayTier.Drawer` with modal scrim backdrop, `Left`/`Right`/`Top`/`Bottom`
+ * edge docking, focus trap, and `returnFocusTo` focus restoration.
+ */
+
+import {Node, createNode} from 'zenafx:host/scene';
+import {Disposable, Option, none, some} from 'zena:core';
+import {Effect, signal, unowned} from 'zena:signals';
+import {Stream} from 'zena:stream';
+import {Mountable} from '../../framework.zena';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  Color,
+  Cursor,
+  Justify,
+  KeyAnswer,
+  Overflow,
+  OverlayDismissReason,
+  OverlayHandle,
+  OverlaySpec,
+  OverlayTier,
+  Position,
+  Role,
+  Slot,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  auto,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  gte,
+  hovered,
+  lte,
+  openOverlay,
+  prefersHighContrast,
+  pressed,
+  px,
+  rgba,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+  full,
+} from '../../ui.zena';
+import {
+  Density,
+  controlHeightMd,
+  densityStyle,
+} from '../../tokens/density.zena';
+import {
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  focusRingStyle,
+  fontSizeLg,
+  fontSizeSm,
+  itemBgActive,
+  itemBgHover,
+  radiusSm,
+  shadowLg,
+  surfaceOverlay,
+  systemTheme,
+  textMuted,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {iconClose} from '../../icons/paths.zena';
+import {Icon, IconSize} from '../media/icon.zena';
+import {
+  HairlineRule,
+  LayoutContent,
+  mergeLayoutStyle,
+  resolveLayoutContent,
+} from './common.zena';
+
+/** Viewport edge to which a `Drawer` or `Sheet` docks. */
+export enum DrawerSide {
+  Left,
+  Right,
+  Top,
+  Bottom
+}
+
+let defaultDrawerScrim = rgba(0.0, 0.0, 0.0, 0.40 as f32);
+
+function sidePositionStyle(side: DrawerSide, sizePx: f32) {
+  return match (side) {
+    case DrawerSide.Left: Style {
+      position: Position.Absolute,
+      top: px(0.0),
+      bottom: px(0.0),
+      left: px(0.0),
+      right: auto,
+      width: px(sizePx),
+      height: auto
+    }
+    case DrawerSide.Right: Style {
+      position: Position.Absolute,
+      top: px(0.0),
+      bottom: px(0.0),
+      left: auto,
+      right: px(0.0),
+      width: px(sizePx),
+      height: auto
+    }
+    case DrawerSide.Top: Style {
+      position: Position.Absolute,
+      top: px(0.0),
+      bottom: auto,
+      left: px(0.0),
+      right: px(0.0),
+      width: auto,
+      height: px(sizePx)
+    }
+    case DrawerSide.Bottom: Style {
+      position: Position.Absolute,
+      top: auto,
+      bottom: px(0.0),
+      left: px(0.0),
+      right: px(0.0),
+      width: auto,
+      height: px(sizePx)
+    }
+  };
+}
+
+let drawerPanelBaseStyle = Style {
+  ...shadowLg,
+  ...focusRingStyle,
+  axis: Axis.Column,
+  align: Align.Stretch,
+
+  useProp(backgroundProp, surfaceOverlay)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(textColorProp, textPrimary)
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let drawerHeaderStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Start,
+  justify: Justify.SpaceBetween,
+  gap: 10.0,
+  padding: { x: 16.0, y: 12.0 },
+  shrink: 0.0,
+
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 12.0, y: 8.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 20.0, y: 16.0 } }
+};
+
+let drawerHeaderTextStyle = Style {
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 2.0,
+  grow: 1.0,
+  shrink: 1.0
+};
+
+let drawerTitleStyle = Style {
+  fontWeight: 600,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeLg)
+};
+
+let drawerSubtitleStyle = Style {
+  fontWeight: 400,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let drawerCloseBtnStyle = Style {
+  ...focusRingStyle,
+  width: px(28.0),
+  height: px(28.0),
+  justify: Justify.Center,
+  align: Align.Center,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  shrink: 0.0,
+
+  useProp(cornerRadiusProp, radiusSm)
+  useProp(textColorProp, textMuted)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+    useProp(textColorProp, textPrimary)
+  }
+  When(pressed) {
+    useProp(backgroundProp, itemBgActive)
+  }
+};
+
+let drawerBodyStyle = Style {
+  width: full,
+  grow: 1.0,
+  shrink: 1.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { all: 16.0 },
+  overflowX: Overflow.Hidden,
+  overflowY: Overflow.Scroll,
+
+  When(lte(controlHeightMd, 30.0)) { padding: { all: 12.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { all: 20.0 } }
+};
+
+let drawerFooterStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.End,
+  gap: 8.0,
+  padding: { x: 16.0, y: 12.0 },
+  shrink: 0.0
+};
+
+final class DrawerPanel extends View {
+  @signal var theme: Style;
+  @signal var density: Option<Density>;
+  @signal var side: DrawerSide;
+  @signal var sizePx: f32;
+  @signal var title: String | null;
+  @signal var subtitle: String | null;
+  @signal var footer: LayoutContent | null;
+  @signal var showCloseButton: boolean;
+  @signal var ariaLabel: String | null;
+  @signal var panelStyle: Style | null;
+  #content: Mountable | null;
+  #onRequestClose: () => void;
+
+  new(theme: Style, density: Option<Density>, side: DrawerSide, sizePx: f32, title: String | null, subtitle: String | null, footer: LayoutContent | null, showCloseButton: boolean, ariaLabel: String | null, panelStyle: Style | null, content: Mountable | null, onRequestClose: () => void) : theme = theme, density = density, side = side, sizePx = sizePx, title = title, subtitle = subtitle, footer = footer, showCloseButton = showCloseButton, ariaLabel = ariaLabel, panelStyle = panelStyle, #content = content, #onRequestClose = onRequestClose, super() {}
+
+  #effectiveStyle(): Style {
+    var composed = this.theme;
+    if (let Some {value} = this.density) {
+      let dens = densityStyle(value);
+      composed = Style { ...composed, ...dens };
+    }
+    composed = Style {
+      ...composed,
+      ...drawerPanelBaseStyle,
+      ...sidePositionStyle(this.side, this.sizePx)
+    };
+    return mergeLayoutStyle(composed, this.panelStyle);
+  }
+
+  #hasHeader(): boolean {
+    return this.title != null || this.subtitle != null || this.showCloseButton;
+  }
+
+  #renderTitle(): TemplateInstance | null {
+    let t = this.title;
+    if (t == null) {
+      return null;
+    }
+    return @ui Text(t) { style: drawerTitleStyle, role: Role.Heading };
+  }
+
+  #renderSubtitle(): TemplateInstance | null {
+    let sub = this.subtitle;
+    if (sub == null) {
+      return null;
+    }
+    return @ui Text(sub) { style: drawerSubtitleStyle };
+  }
+
+  #renderFooter(): TemplateInstance | null {
+    let f = this.footer;
+    if (f == null) {
+      return null;
+    }
+    return @ui Box {
+      style: Style {
+        width: full,
+        axis: Axis.Column,
+        align: Align.Stretch,
+        shrink: 0.0
+      },
+
+      HairlineRule {}
+      Box {
+        style: drawerFooterStyle,
+
+        $(resolveLayoutContent(f))
+      }
+    };
+  }
+
+  #renderHeaderSection(): TemplateInstance | null {
+    if (!this.#hasHeader()) {
+      return null;
+    }
+    return @ui Box {
+      style: Style {
+        width: full,
+        axis: Axis.Column,
+        align: Align.Stretch,
+        shrink: 0.0
+      },
+
+      Box {
+        style: drawerHeaderStyle,
+
+        Box {
+          style: drawerHeaderTextStyle,
+
+          $(this.#renderTitle())
+          $(this.#renderSubtitle())
+        }
+        $(if (this.showCloseButton) {
+          @ui Box {
+            style: drawerCloseBtnStyle,
+            focusable: true,
+            role: Role.Button,
+            ariaLabel: 'Close drawer',
+            onDown: () => {
+              this.#onRequestClose();
+            },
+            onKey: (event) => {
+              if (event.down && (event.key == 'Enter' || event.key == ' ')) {
+                this.#onRequestClose();
+                return KeyAnswer.Used;
+              }
+              return KeyAnswer.Pass;
+            },
+
+            Icon(iconClose, IconSize.Sm) {}
+          };
+        } else {
+          null;
+        })
+      }
+      HairlineRule {}
+    };
+  }
+
+  build(): TemplateInstance {
+    let fixedContent = this.#content;
+    if (fixedContent != null) {
+      return @ui Box {
+        style: $(this.#effectiveStyle()),
+        focusable: true,
+        role: Role.Dialog,
+        ariaLabel: $(this.ariaLabel ?? this.title ?? 'Drawer'),
+        onPointerDown: (_e) => Answer.StopPropagation,
+
+        $(this.#renderHeaderSection())
+        Box {
+          style: drawerBodyStyle,
+
+          $(fixedContent)
+        }
+        $(this.#renderFooter())
+      };
+    }
+    return @ui Box {
+      style: $(this.#effectiveStyle()),
+      focusable: true,
+      role: Role.Dialog,
+      ariaLabel: $(this.ariaLabel ?? this.title ?? 'Drawer'),
+      onPointerDown: (_e) => Answer.StopPropagation,
+
+      $(this.#renderHeaderSection())
+      Box {
+        style: drawerBodyStyle,
+
+        Slot {}
+      }
+      $(this.#renderFooter())
+    };
+  }
+}
+
+/**
+ * Edge-docked slide-over panel (`OverlayTier.Drawer`) supporting `Left`,
+ * `Right`, `Top`, and `Bottom` placement with modal scrim and host outside-click
+ * / Escape dismissal.
+ */
+export class Drawer extends View {
+  @signal var #open: boolean;
+  @signal var #side: DrawerSide;
+  @signal var #size: f32;
+  @signal var #title: String | null;
+  @signal var #subtitle: String | null;
+  @signal var #footer: LayoutContent | null;
+  @signal var #content: LayoutContent | null;
+  @signal var #showCloseButton: boolean;
+  @signal var #modal: boolean;
+  @signal var #scrimColor: Option<Color>;
+  @signal var #dismissOnOutside: boolean;
+  @signal var #dismissOnEscape: boolean;
+  @signal var #ariaLabel: String | null;
+  @signal var #theme: Style | null;
+  @signal var #density: Option<Density>;
+  @signal var #panelStyle: Style | null;
+
+  var #onOpenChange: ((open: boolean) => void) | null;
+  var #onDismiss: ((reason: OverlayDismissReason) => void) | null;
+  var #returnFocusTo: View | null;
+  var #returnFocusTarget: u32;
+
+  var #syncEffect: Effect | null = null;
+  var #handle: OverlayHandle | null = null;
+  var #activePanel: DrawerPanel | null = null;
+  var #projectedNode: Node | null = null;
+  var #projectedPanel: DrawerPanel | null = null;
+  var #isShowing: boolean = false;
+  var #suppressedForTrue: boolean = false;
+  var #showToken: i32 = 0;
+
+  new(open: boolean = false, onOpenChange: ((open: boolean) => void) | null = null, onDismiss: ((reason: OverlayDismissReason) => void) | null = null, side: DrawerSide = DrawerSide.Right, size: f32 = 300.0, title: String | null = null, subtitle: String | null = null, footer: LayoutContent | null = null, content: LayoutContent | null = null, showCloseButton: boolean = true, modal: boolean = true, scrimColor: Option<Color> = some(
+    defaultDrawerScrim
+  ), dismissOnOutside: boolean = true, dismissOnEscape: boolean = true, ariaLabel: String | null = null, returnFocusTo: View | null = null, returnFocusTarget: u32 = 0 as u32, theme: Style | null = systemTheme, density: Option<Density> = none, panelStyle: Style | null = null) : #open = open, #onOpenChange = onOpenChange, #onDismiss = onDismiss, #side = side, #size = if (size
+    > 0.0) size else 300.0, #title = title, #subtitle = subtitle, #footer = footer, #content = content, #showCloseButton = showCloseButton, #modal = modal, #scrimColor = scrimColor, #dismissOnOutside = dismissOnOutside, #dismissOnEscape = dismissOnEscape, #ariaLabel = ariaLabel, #returnFocusTo = returnFocusTo, #returnFocusTarget = returnFocusTarget, #theme = theme, #density = density, #panelStyle = panelStyle, super() {}
+
+  open: boolean {
+    get {
+      return this.#open;
+    }
+    set(v) {
+      if (v) {
+        this.#suppressedForTrue = false;
+      }
+      this.#open = v;
+    }
+  }
+
+  side: DrawerSide {
+    get {
+      return this.#side;
+    }
+    set(v) {
+      this.#side = v;
+      this.#syncMountedPanels();
+    }
+  }
+
+  size: f32 {
+    get {
+      return this.#size;
+    }
+    set(v) {
+      this.#size = v;
+      this.#syncMountedPanels();
+    }
+  }
+
+  title: String | null {
+    get {
+      return this.#title;
+    }
+    set(v) {
+      this.#title = v;
+      this.#syncMountedPanels();
+    }
+  }
+
+  subtitle: String | null {
+    get {
+      return this.#subtitle;
+    }
+    set(v) {
+      this.#subtitle = v;
+      this.#syncMountedPanels();
+    }
+  }
+
+  footer: LayoutContent | null {
+    get {
+      return this.#footer;
+    }
+    set(v) {
+      this.#footer = v;
+      this.#syncMountedPanels();
+    }
+  }
+
+  content: LayoutContent | null {
+    get {
+      return this.#content;
+    }
+    set(v) {
+      this.#content = v;
+    }
+  }
+
+  showCloseButton: boolean {
+    get {
+      return this.#showCloseButton;
+    }
+    set(v) {
+      this.#showCloseButton = v;
+      this.#syncMountedPanels();
+    }
+  }
+
+  modal: boolean {
+    get {
+      return this.#modal;
+    }
+    set(v) {
+      this.#modal = v;
+    }
+  }
+
+  scrimColor: Option<Color> {
+    get {
+      return this.#scrimColor;
+    }
+    set(v) {
+      this.#scrimColor = v;
+    }
+  }
+
+  dismissOnOutside: boolean {
+    get {
+      return this.#dismissOnOutside;
+    }
+    set(v) {
+      this.#dismissOnOutside = v;
+    }
+  }
+
+  dismissOnEscape: boolean {
+    get {
+      return this.#dismissOnEscape;
+    }
+    set(v) {
+      this.#dismissOnEscape = v;
+    }
+  }
+
+  ariaLabel: String | null {
+    get {
+      return this.#ariaLabel;
+    }
+    set(v) {
+      this.#ariaLabel = v;
+      this.#syncMountedPanels();
+    }
+  }
+
+  onOpenChange: ((open: boolean) => void) | null {
+    get {
+      return this.#onOpenChange;
+    }
+    set(v) {
+      this.#onOpenChange = v;
+    }
+  }
+
+  onDismiss: ((reason: OverlayDismissReason) => void) | null {
+    get {
+      return this.#onDismiss;
+    }
+    set(v) {
+      this.#onDismiss = v;
+    }
+  }
+
+  returnFocusTo: View | null {
+    get {
+      return this.#returnFocusTo;
+    }
+    set(v) {
+      this.#returnFocusTo = v;
+    }
+  }
+
+  returnFocusTarget: u32 {
+    get {
+      return this.#returnFocusTarget;
+    }
+    set(v) {
+      this.#returnFocusTarget = v;
+    }
+  }
+
+  theme: Style | null {
+    get {
+      return this.#theme;
+    }
+    set(v) {
+      this.#theme = v;
+      this.#syncMountedPanels();
+    }
+  }
+
+  density: Option<Density> {
+    get {
+      return this.#density;
+    }
+    set(v) {
+      this.#density = v;
+      this.#syncMountedPanels();
+    }
+  }
+
+  panelStyle: Style | null {
+    get {
+      return this.#panelStyle;
+    }
+    set(v) {
+      this.#panelStyle = v;
+      this.#syncMountedPanels();
+    }
+  }
+
+  isShowing: boolean {
+    get {
+      return this.#isShowing;
+    }
+  }
+
+  /** Close the drawer programmatically and restore focus if configured. */
+  close(): void {
+    let wasShowing = this.#isShowing;
+    this.#hideOrCloseCurrent();
+    if (wasShowing) {
+      this.#restoreFocus();
+    }
+    if (this.#open) {
+      this.#suppressedForTrue = true;
+      let cb = this.#onOpenChange;
+      if (cb != null) {
+        cb(false);
+      } else {
+        this.#open = false;
+      }
+    }
+  }
+
+  refresh(): void {
+    super.refresh();
+    if (this.#syncEffect == null) {
+      this.#syncEffect = new Effect(
+        () => {
+          this.#syncOverlay();
+        }
+      );
+    }
+  }
+
+  dispose(): void {
+    let eff = this.#syncEffect;
+    if (eff != null) {
+      this.#syncEffect = null;
+      eff.dispose();
+    }
+    this.#teardownOverlay();
+    super.dispose();
+  }
+
+  #buildSpec(): OverlaySpec {
+    return new OverlaySpec(
+      OverlayTier.Drawer,
+      none,
+      this.#modal,
+      this.#scrimColor,
+      this.#dismissOnOutside,
+      this.#dismissOnEscape
+    );
+  }
+
+  #syncMountedPanels(): void {
+    let active = this.#activePanel;
+    if (active != null) {
+      this.#syncPanelSignals(active);
+    }
+    let proj = this.#projectedPanel;
+    if (proj != null) {
+      this.#syncPanelSignals(proj);
+    }
+  }
+
+  #syncPanelSignals(panel: DrawerPanel): void {
+    panel.theme = this.#theme ?? systemTheme;
+    panel.density = this.#density;
+    panel.side = this.#side;
+    panel.sizePx = this.#size;
+    panel.title = this.#title;
+    panel.subtitle = this.#subtitle;
+    panel.footer = this.#footer;
+    panel.showCloseButton = this.#showCloseButton;
+    panel.ariaLabel = this.#ariaLabel;
+    panel.panelStyle = this.#panelStyle;
+  }
+
+  #makePanel(body: Mountable | null): DrawerPanel {
+    return new DrawerPanel(
+      this.#theme ?? systemTheme,
+      this.#density,
+      this.#side,
+      this.#size,
+      this.#title,
+      this.#subtitle,
+      this.#footer,
+      this.#showCloseButton,
+      this.#ariaLabel,
+      this.#panelStyle,
+      body,
+      () => this.close()
+    );
+  }
+
+  #restoreFocus(): void {
+    let target = this.#returnFocusTo;
+    if (target != null) {
+      target.focusAt(this.#returnFocusTarget);
+    }
+  }
+
+  async #pumpDismiss(stream: Stream<OverlayDismissReason>, token: i32): Future<void> {
+    for await (let reason in stream) {
+      if (token != this.#showToken || !this.#isShowing) {
+        break;
+      }
+      this.#handleHostDismiss(reason, token);
+    }
+  }
+
+  #handleHostDismiss(reason: OverlayDismissReason, token: i32): void {
+    if (token != this.#showToken || !this.#isShowing) {
+      return;
+    }
+    this.#hideOrCloseCurrent();
+    this.#restoreFocus();
+    if (this.#open) {
+      this.#suppressedForTrue = true;
+    }
+    let onDis = this.#onDismiss;
+    if (onDis != null) {
+      onDis(reason);
+    }
+    let onChg = this.#onOpenChange;
+    if (onChg != null) {
+      onChg(false);
+    } else {
+      this.#open = false;
+    }
+  }
+
+  #hideOrCloseCurrent(): void {
+    this.#showToken += 1;
+    this.#isShowing = false;
+
+    let h = this.#handle;
+    if (h != null) {
+      this.#handle = null;
+      this.#activePanel = null;
+      h.close();
+    }
+
+    let pNode = this.#projectedNode;
+    if (pNode != null) {
+      pNode.hideOverlay();
+    }
+  }
+
+  #teardownOverlay(): void {
+    this.#hideOrCloseCurrent();
+    let pNode = this.#projectedNode;
+    let pPanel = this.#projectedPanel;
+    this.#projectedNode = null;
+    this.#projectedPanel = null;
+    if (pPanel != null) {
+      pPanel.unmount();
+    }
+    if (pNode != null) {
+      pNode.[Disposable.dispose]();
+    }
+  }
+
+  #openProjectedOverlay(spec: OverlaySpec, token: i32): void {
+    var pNode = this.#projectedNode;
+    var pPanel = this.#projectedPanel;
+    if (pNode == null || pPanel == null) {
+      let created = createNode();
+      let newPanel = this.#makePanel(null);
+      newPanel.mount(created, this._projectedChildren());
+      this.#projectedNode = created;
+      this.#projectedPanel = newPanel;
+      pNode = created;
+      pPanel = newPanel;
+    } else {
+      this.#syncPanelSignals(pPanel);
+    }
+
+    if (pNode != null && pPanel != null) {
+      let stream = pNode.showOverlay(none, spec);
+      this.#pumpDismiss(stream, token);
+      pPanel.focusAt(0 as u32);
+    }
+  }
+
+  #syncOverlay(): void {
+    let wantOpen = this.#open;
+    let spec = this.#buildSpec();
+    let contentSource = this.#content;
+
+    unowned(
+      () => {
+        let active = this.#activePanel;
+        if (active != null) {
+          this.#syncPanelSignals(active);
+        }
+        let proj = this.#projectedPanel;
+        if (proj != null) {
+          this.#syncPanelSignals(proj);
+        }
+
+        if (!wantOpen) {
+          this.#suppressedForTrue = false;
+          if (this.#isShowing) {
+            this.#hideOrCloseCurrent();
+            this.#restoreFocus();
+          }
+          return;
+        }
+
+        if (this.#suppressedForTrue || this.#isShowing) {
+          return;
+        }
+
+        this.#showToken += 1;
+        let token = this.#showToken;
+        this.#isShowing = true;
+
+        if (contentSource != null) {
+          let body = resolveLayoutContent(contentSource);
+          let panel = this.#makePanel(body);
+          this.#activePanel = panel;
+          this.#handle = openOverlay(
+            panel,
+            spec,
+            null,
+            (reason) => {
+              this.#handleHostDismiss(reason, token);
+            }
+          );
+          panel.focusAt(0 as u32);
+        } else {
+          this.#openProjectedOverlay(spec, token);
+        }
+      }
+    );
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {};
+  }
+}
+
+/** Semantic alias class for `Drawer` (`Sheet`). */
+export class Sheet extends Drawer {
+  new(open: boolean = false, onOpenChange: ((open: boolean) => void) | null = null, onDismiss: ((reason: OverlayDismissReason) => void) | null = null, side: DrawerSide = DrawerSide.Right, size: f32 = 300.0, title: String | null = null, subtitle: String | null = null, footer: LayoutContent | null = null, content: LayoutContent | null = null, showCloseButton: boolean = true, modal: boolean = true, scrimColor: Option<Color> = some(
+    defaultDrawerScrim
+  ), dismissOnOutside: boolean = true, dismissOnEscape: boolean = true, ariaLabel: String | null = null, returnFocusTo: View | null = null, returnFocusTarget: u32 = 0 as u32, theme: Style | null = systemTheme, density: Option<Density> = none, panelStyle: Style | null = null) : super(open, onOpenChange, onDismiss, side, size, title, subtitle, footer, content, showCloseButton, modal, scrimColor, dismissOnOutside, dismissOnEscape, ariaLabel, returnFocusTo, returnFocusTarget, theme, density, panelStyle) {}
+}

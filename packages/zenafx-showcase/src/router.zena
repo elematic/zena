@@ -1,0 +1,275 @@
+/**
+ * Host-independent showcase route, theme-mode, accent, and density state plus
+ * CLI/query argument parsing (`--route=`, `--theme=`, `--accent=`, `--density=`).
+ */
+
+import {Option, Some, none, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {Density} from 'zenafx-ui/tokens/density';
+
+/** Top-level section displayed in the showcase shell. */
+export enum ShowcaseRoute {
+  Catalog,
+  Obsidian,
+  Zed
+}
+
+/** Theme preset selectable from the showcase top bar or CLI flags. */
+export enum ShowcaseThemeKind {
+  System,
+  Light,
+  Dark,
+  HighContrastLight,
+  HighContrastDark
+}
+
+/** Accent hue selectable in the showcase theme bar or CLI flags. */
+export enum ShowcaseAccent {
+  Blue,
+  Indigo,
+  Teal,
+  Purple,
+  Amber
+}
+
+/** Initial showcase configuration parsed from CLI arguments. */
+export class ShowcaseConfig(route: ShowcaseRoute = ShowcaseRoute.Catalog, themeKind: ShowcaseThemeKind = ShowcaseThemeKind.System, accent: ShowcaseAccent = ShowcaseAccent.Blue, density: Density = Density.Comfortable)
+
+/** Convert a `ShowcaseRoute` into its stable route identifier. */
+export function routeId(route: ShowcaseRoute): String {
+  return match (route) {
+    case ShowcaseRoute.Catalog: 'catalog'
+    case ShowcaseRoute.Obsidian: 'obsidian'
+    case ShowcaseRoute.Zed: 'zed'
+  };
+}
+
+/** Convert a `ShowcaseRoute` into its human-readable title. */
+export function routeTitle(route: ShowcaseRoute): String {
+  return match (route) {
+    case ShowcaseRoute.Catalog: 'Component Catalog'
+    case ShowcaseRoute.Obsidian: 'Obsidian Workspace'
+    case ShowcaseRoute.Zed: 'Zed Workbench'
+  };
+}
+
+/** Parse a route string (`'catalog'`, `'obsidian'`, `'zed'`). */
+export function parseRoute(raw: String): Option<ShowcaseRoute> {
+  if (raw == 'catalog') {
+    return some(ShowcaseRoute.Catalog);
+  }
+  if (raw == 'obsidian') {
+    return some(ShowcaseRoute.Obsidian);
+  }
+  if (raw == 'zed') {
+    return some(ShowcaseRoute.Zed);
+  }
+  return none;
+}
+
+/** Convert a `ShowcaseThemeKind` into its identifier string. */
+export function themeKindId(kind: ShowcaseThemeKind): String {
+  return match (kind) {
+    case ShowcaseThemeKind.System: 'system'
+    case ShowcaseThemeKind.Light: 'light'
+    case ShowcaseThemeKind.Dark: 'dark'
+    case ShowcaseThemeKind.HighContrastLight: 'hc-light'
+    case ShowcaseThemeKind.HighContrastDark: 'hc-dark'
+  };
+}
+
+/** Parse a theme kind string (`'system'`, `'light'`, `'dark'`, `'hc-light'`, `'hc-dark'`). */
+export function parseThemeKind(raw: String): Option<ShowcaseThemeKind> {
+  if (raw == 'system') {
+    return some(ShowcaseThemeKind.System);
+  }
+  if (raw == 'light') {
+    return some(ShowcaseThemeKind.Light);
+  }
+  if (raw == 'dark') {
+    return some(ShowcaseThemeKind.Dark);
+  }
+  if (raw == 'hc-light') {
+    return some(ShowcaseThemeKind.HighContrastLight);
+  }
+  if (raw == 'hc-dark') {
+    return some(ShowcaseThemeKind.HighContrastDark);
+  }
+  return none;
+}
+
+/** Convert a `ShowcaseAccent` into its identifier string. */
+export function accentId(accent: ShowcaseAccent): String {
+  return match (accent) {
+    case ShowcaseAccent.Blue: 'blue'
+    case ShowcaseAccent.Indigo: 'indigo'
+    case ShowcaseAccent.Teal: 'teal'
+    case ShowcaseAccent.Purple: 'purple'
+    case ShowcaseAccent.Amber: 'amber'
+  };
+}
+
+/** Parse an accent hue string (`'blue'`, `'indigo'`, `'teal'`, `'purple'`, `'amber'`). */
+export function parseAccent(raw: String): Option<ShowcaseAccent> {
+  if (raw == 'blue') {
+    return some(ShowcaseAccent.Blue);
+  }
+  if (raw == 'indigo') {
+    return some(ShowcaseAccent.Indigo);
+  }
+  if (raw == 'teal') {
+    return some(ShowcaseAccent.Teal);
+  }
+  if (raw == 'purple') {
+    return some(ShowcaseAccent.Purple);
+  }
+  if (raw == 'amber') {
+    return some(ShowcaseAccent.Amber);
+  }
+  return none;
+}
+
+/** Convert a `Density` into its identifier string. */
+export function densityId(density: Density): String {
+  return match (density) {
+    case Density.Compact: 'compact'
+    case Density.Comfortable: 'comfortable'
+    case Density.Spacious: 'spacious'
+  };
+}
+
+/** Parse a density string (`'compact'`, `'comfortable'`, `'comfy'`, `'spacious'`). */
+export function parseDensity(raw: String): Option<Density> {
+  if (raw == 'compact') {
+    return some(Density.Compact);
+  }
+  if (raw == 'comfortable' || raw == 'comfy') {
+    return some(Density.Comfortable);
+  }
+  if (raw == 'spacious') {
+    return some(Density.Spacious);
+  }
+  return none;
+}
+
+function stripPrefix(s: String, prefix: String): String | null {
+  if (s.startsWith(prefix)) {
+    return s.sliceBytes(prefix.length, s.length);
+  }
+  return null;
+}
+
+/**
+ * Parse showcase startup flags (`--route=...`, `--section=...`, `--theme=...`,
+ * `--accent=...`, `--density=...`, or a positional route name).
+ */
+export function parseShowcaseArgs(args: Array<String>): ShowcaseConfig {
+  var route = ShowcaseRoute.Catalog;
+  var themeKind = ShowcaseThemeKind.System;
+  var accent = ShowcaseAccent.Blue;
+  var density = Density.Comfortable;
+
+  var i = 0;
+  while (i < args.length) {
+    let arg = args[i];
+    if ((arg == '--route' || arg == '--section') && i + 1 < args.length) {
+      if (let Some {value} = parseRoute(args[i + 1])) {
+        route = value;
+      }
+      i += 2;
+      continue;
+    }
+    if (arg == '--theme' && i + 1 < args.length) {
+      if (let Some {value} = parseThemeKind(args[i + 1])) {
+        themeKind = value;
+      }
+      i += 2;
+      continue;
+    }
+    if (arg == '--accent' && i + 1 < args.length) {
+      if (let Some {value} = parseAccent(args[i + 1])) {
+        accent = value;
+      }
+      i += 2;
+      continue;
+    }
+    if (arg == '--density' && i + 1 < args.length) {
+      if (let Some {value} = parseDensity(args[i + 1])) {
+        density = value;
+      }
+      i += 2;
+      continue;
+    }
+
+    let rVal = stripPrefix(arg, '--route=') ?? stripPrefix(arg, '--section=');
+    let tVal = stripPrefix(arg, '--theme=');
+    let aVal = stripPrefix(arg, '--accent=');
+    let dVal = stripPrefix(arg, '--density=');
+    if (rVal != null) {
+      if (let Some {value} = parseRoute(rVal)) {
+        route = value;
+      }
+    } else if (tVal != null) {
+      if (let Some {value} = parseThemeKind(tVal)) {
+        themeKind = value;
+      }
+    } else if (aVal != null) {
+      if (let Some {value} = parseAccent(aVal)) {
+        accent = value;
+      }
+    } else if (dVal != null) {
+      if (let Some {value} = parseDensity(dVal)) {
+        density = value;
+      }
+    } else if (!arg.startsWith('-')) {
+      if (let Some {value} = parseRoute(arg)) {
+        route = value;
+      }
+    }
+    i += 1;
+  }
+
+  return new ShowcaseConfig(route, themeKind, accent, density);
+}
+
+/** Reactive navigation and theme state shared across the showcase shell. */
+export final class ShowcaseState {
+  @signal var route: ShowcaseRoute;
+  @signal var themeKind: ShowcaseThemeKind;
+  @signal var accent: ShowcaseAccent;
+  @signal var density: Density;
+
+  new(config: ShowcaseConfig = new ShowcaseConfig()) : route = config.route, themeKind = config.themeKind, accent = config.accent, density = config.density {}
+
+  setRouteById(id: String): boolean {
+    if (let Some {value} = parseRoute(id)) {
+      this.route = value;
+      return true;
+    }
+    return false;
+  }
+
+  setThemeById(id: String): boolean {
+    if (let Some {value} = parseThemeKind(id)) {
+      this.themeKind = value;
+      return true;
+    }
+    return false;
+  }
+
+  setAccentById(id: String): boolean {
+    if (let Some {value} = parseAccent(id)) {
+      this.accent = value;
+      return true;
+    }
+    return false;
+  }
+
+  setDensityById(id: String): boolean {
+    if (let Some {value} = parseDensity(id)) {
+      this.density = value;
+      return true;
+    }
+    return false;
+  }
+}

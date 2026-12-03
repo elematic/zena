@@ -1,0 +1,1129 @@
+/**
+ * In-process Zena UI tests for Category 4 layout containers (`Stack`, `HStack`,
+ * `VStack`, `Spacer`, `ScrollView`, `Card`, `Panel`, `Pane`, `SplitView`,
+ * `Toolbar`, `ActivityBar`, `StatusBar`, `Breadcrumbs`, `Disclosure`,
+ * `Accordion`, `Tabs`, `VirtualList`, `ListView`, `Carousel`) over `TestHost`,
+ * plus a Light/Dark specimen board PNG screenshot (`out/layout_views.png`).
+ */
+
+import {suite, test} from 'zena:test';
+import {equal, greater, isFalse, isTrue} from 'zena:assert';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  Button,
+  Justify,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  backgroundProp,
+  full,
+  pct,
+  px,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {Mountable} from 'zenafx-ui/framework';
+import {SelectionMode, SelectionModel} from 'zenafx-ui/data_model';
+import {Orientation} from 'zenafx-ui/interaction';
+import {
+  iconBell,
+  iconCode,
+  iconFileZena,
+  iconFolder,
+  iconGitBranch,
+  iconPlus,
+  iconSearch,
+  iconSettings,
+  iconTerminal,
+} from 'zenafx-ui/icons/paths';
+import {Density} from 'zenafx-ui/tokens/density';
+import {ThemeProvider} from 'zenafx-ui/tokens/provider';
+import {
+  darkTheme,
+  fontSizeMd,
+  fontSizeSm,
+  fontSizeXs,
+  lightTheme,
+  surfaceCanvas,
+  surfaceChrome,
+  textMuted,
+  textPrimary,
+} from 'zenafx-ui/tokens/theme';
+import {
+  ActivityBar,
+  ActivityBarItem,
+} from 'zenafx-ui/views/layout/activity_bar';
+import {BreadcrumbItem, Breadcrumbs} from 'zenafx-ui/views/layout/breadcrumbs';
+import {Card, CardVariant} from 'zenafx-ui/views/layout/card';
+import {Carousel, CarouselSlide} from 'zenafx-ui/views/layout/carousel';
+import {
+  Accordion,
+  AccordionItem,
+  Disclosure,
+} from 'zenafx-ui/views/layout/disclosure';
+import {
+  ListItem,
+  ListView,
+  VirtualList,
+} from 'zenafx-ui/views/layout/list_view';
+import {Pane, Panel} from 'zenafx-ui/views/layout/panel';
+import {ScrollAxis, ScrollView} from 'zenafx-ui/views/layout/scroll_view';
+import {SplitPane, SplitView} from 'zenafx-ui/views/layout/split_view';
+import {HStack, Spacer, VStack} from 'zenafx-ui/views/layout/stack';
+import {
+  StatusBar,
+  StatusSegment,
+  StatusTone,
+} from 'zenafx-ui/views/layout/status_bar';
+import {TabItem, TabVariant, Tabs} from 'zenafx-ui/views/layout/tabs';
+import {
+  Toolbar,
+  ToolbarGroup,
+  ToolbarSeparator,
+  ToolbarSpacer,
+} from 'zenafx-ui/views/layout/toolbar';
+import {Icon, IconSize} from 'zenafx-ui/views/media/icon';
+import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
+
+let textSmStyle = Style {
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let textXsMutedStyle = Style {
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let headingStyle = Style {
+  fontWeight: 600,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeMd)
+};
+
+let splitHarnessStyle = Style { width: px(606.0), height: px(300.0) };
+
+// ---------------------------------------------------------------------------
+// 1. SplitView tests (drag, min/max, pointerCancel, double-click reset, collapse)
+// ---------------------------------------------------------------------------
+
+final class SplitHarness extends View {
+  split: SplitView;
+
+  new() : split = new SplitView(
+    [
+      new SplitPane(
+        'Sidebar',
+        () => @ui Box {
+          style: Style {
+            padding: { all: 10.0 },
+            height: full,
+
+            useProp(backgroundProp, surfaceChrome)
+          },
+
+          Text('Left Pane') { style: textSmStyle }
+        },
+        1.0,
+        80.0,
+        360.0,
+        true
+      ),
+      new SplitPane(
+        'Editor',
+        () => new SplitView(
+          [
+            new SplitPane(
+              'Code',
+              () => @ui Box {
+                style: Style { padding: { all: 10.0 } },
+
+                Text('Top Editor') { style: textSmStyle }
+              },
+              2.0,
+              60.0
+            ),
+            new SplitPane(
+              'Terminal',
+              () => @ui Box {
+                style: Style { padding: { all: 10.0 } },
+
+                Text('Bottom Terminal') { style: textSmStyle }
+              },
+              1.0,
+              40.0,
+              300.0,
+              true
+            )
+          ],
+          Orientation.Vertical
+        ),
+        2.0,
+        120.0
+      )
+    ],
+    Orientation.Horizontal,
+    6.0,
+    null,
+    null,
+    splitHarnessStyle
+  ), super() {}
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style { width: full, height: full },
+
+      ThemeProvider {
+        theme: lightTheme,
+        style: Style { width: full, height: full },
+
+        $(this.split)
+      }
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Tabs tests (variants, arrow nav, dirty dot, close, cacheBy state)
+// ---------------------------------------------------------------------------
+
+final class StatefulCounterTab extends View {
+  #name: String;
+  @signal var count: i32 = 0;
+
+  new(name: String) : #name = name, super() {}
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style { axis: Axis.Row, align: Align.Center, gap: 10.0 },
+
+      Text($(`${this.#name}: ${this.count}`)) { style: textSmStyle }
+      Button(
+        `Inc ${this.#name}`,
+        () => {
+          this.count += 1;
+        }
+      ) {}
+    };
+  }
+}
+
+final class TabsHarness extends View {
+  @signal var activeId: String = 'doc1';
+  @signal var items: Array<TabItem>;
+  closedIds = new GrowableArray<String>();
+  tab1 = new StatefulCounterTab('One');
+  tab2 = new StatefulCounterTab('Two');
+  tab3 = new StatefulCounterTab('Three');
+
+  new() : items = [], super() {
+    this.items = [
+      new TabItem('doc1', 'main.zena', this.tab1, iconFileZena, true, true),
+      new TabItem('doc2', 'layout.zena', this.tab2, iconCode, false, true),
+      new TabItem('doc3', 'readme.md', this.tab3, null, false, false, false)
+    ];
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style { width: full, height: full },
+
+      ThemeProvider {
+        theme: lightTheme,
+        style: Style { width: full, height: full, padding: { all: 12.0 } },
+
+        Tabs {
+          items: $(this.items),
+          activeId: $(this.activeId),
+          variant: TabVariant.Document,
+          onSelect: (id) => {
+            this.activeId = id;
+          },
+          onClose: (id) => {
+            this.closedIds.push(id);
+            let next = new GrowableArray<TabItem>();
+            for (let t in this.items) {
+              if (t.id != id) {
+                next.push(t);
+              }
+            }
+            this.items = next.toArray();
+            if (this.activeId == id && next.length > 0) {
+              this.activeId = next[0].id;
+            }
+          }
+        }
+      }
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3. VirtualList tests (windowing, scroll, Shift/Cmd multi-select, arrows)
+// ---------------------------------------------------------------------------
+
+final class VirtualListHarness extends View {
+  selection = new SelectionModel<String>(SelectionMode.Multiple);
+  var list: VirtualList;
+  var activatedId: String = '';
+
+  new() : list = new VirtualList([]), super() {
+    let items = new GrowableArray<ListItem>(120);
+    for (let i in 0..120) {
+      items.push(
+        new ListItem(
+          `item-${i}`,
+          `Row ${i}`,
+          if (i % 2 == 0) `Sub ${i}` else null,
+          iconFileZena,
+          `#${i}`
+        )
+      );
+    }
+    this.list = new VirtualList(
+      items.toArray(),
+      32.0,
+      160.0,
+      1,
+      this.selection,
+      SelectionMode.Multiple,
+      null,
+      (item, _idx) => {
+        this.activatedId = item.id;
+      }
+    );
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style { width: full, height: full },
+
+      ThemeProvider {
+        theme: lightTheme,
+        style: Style { width: full, height: full, padding: { all: 12.0 } },
+
+        $(this.list)
+      }
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Chrome + Structural + Disclosure + Carousel harness
+// ---------------------------------------------------------------------------
+
+final class WorkspaceWidgetsHarness extends View {
+  @signal var activeNav: String = 'files';
+  @signal var statusClicks: i32 = 0;
+  @signal var crumbClicked: String = '';
+  @signal var cardPresses: i32 = 0;
+  @signal var panelCollapsed: boolean = false;
+  @signal var disclosureOpen: boolean = false;
+  @signal var scrollValue: f32 = 0.0;
+  scroll = new ScrollView(ScrollAxis.Vertical, px(90.0));
+  var carousel: Carousel;
+
+  new() : carousel = new Carousel([]), super() {
+    this.carousel = new Carousel(
+      [
+        new CarouselSlide(
+          's1',
+          'Slide 1',
+          () => @ui Text('First Slide Content') { style: textSmStyle }
+        ),
+        new CarouselSlide(
+          's2',
+          'Slide 2',
+          () => @ui Text('Second Slide Content') { style: textSmStyle }
+        ),
+        new CarouselSlide(
+          's3',
+          'Slide 3',
+          () => @ui Text('Third Slide Content') { style: textSmStyle }
+        )
+      ],
+      0,
+      false
+    );
+  }
+
+  build(): TemplateInstance {
+    let scrollItems = new GrowableArray<Mountable>();
+    for (let i in 0..12) {
+      scrollItems.push(@ui Text(`Scrollable Line ${i}`) { style: textSmStyle });
+    }
+
+    return @ui Box {
+      style: Style { width: full, height: full },
+
+      ThemeProvider {
+        theme: lightTheme,
+        style: Style {
+          width: full,
+          height: full,
+          axis: Axis.Column,
+          align: Align.Stretch
+        },
+
+        Toolbar {
+          ToolbarGroup {
+            Button('New', () => {}) {}
+            ToolbarSeparator {}
+            Breadcrumbs {
+              items: [
+                new BreadcrumbItem('root', 'workspace', iconFolder),
+                new BreadcrumbItem('src', 'src'),
+                new BreadcrumbItem('ui', 'layout.zena')
+              ],
+              onSelect: (id, _idx) => {
+                this.crumbClicked = id;
+              }
+            }
+          }
+          ToolbarSpacer {}
+          Text('Ready') { style: textXsMutedStyle }
+        }
+        Box {
+          style: Style {
+            width: full,
+            grow: 1.0,
+            axis: Axis.Row,
+            align: Align.Stretch
+          },
+
+          ActivityBar {
+            items: [
+              new ActivityBarItem('files', iconFolder, 'Explorer', 0),
+              new ActivityBarItem('search', iconSearch, 'Search', 3),
+              new ActivityBarItem('git', iconGitBranch, 'Source Control', 120)
+            ],
+            activeId: $(this.activeNav),
+            onSelect: (id) => {
+              this.activeNav = id;
+            },
+            footer: () => @ui Icon(
+              iconSettings,
+              IconSize.Md,
+              null,
+              'Settings'
+            ) {}
+          }
+          VStack {
+            gap: 8.0,
+            style: Style { grow: 1.0, padding: { all: 10.0 } },
+
+            HStack {
+              gap: 8.0,
+
+              Card {
+                variant: CardVariant.Outlined,
+                interactive: true,
+                onPress: () => {
+                  this.cardPresses += 1;
+                },
+                header: () => @ui Text('Card Header') { style: headingStyle },
+                footer: () => @ui Text(
+                  'Card Footer'
+                ) { style: textXsMutedStyle },
+
+                Text('Card Body') { style: textSmStyle }
+              }
+              Spacer {}
+              Panel {
+                title: 'Inspector',
+                collapsed: $(this.panelCollapsed),
+                onCollapsedChange: (c) => {
+                  this.panelCollapsed = c;
+                },
+                actions: () => @ui Icon(iconPlus, IconSize.Xs) {},
+
+                Text('Panel Body Content') { style: textSmStyle }
+              }
+            }
+            Disclosure {
+              summary: 'Details',
+              open: $(this.disclosureOpen),
+              onOpenChange: (o) => {
+                this.disclosureOpen = o;
+              },
+
+              Text('Hidden Detail Text') { style: textSmStyle }
+            }
+            Accordion {
+              allowMultiple: false,
+              defaultExpanded: ['a1'],
+              items: [
+                new AccordionItem(
+                  'a1',
+                  'Section One',
+                  () => @ui Text('Accordion Body One') { style: textSmStyle }
+                ),
+                new AccordionItem(
+                  'a2',
+                  'Section Two',
+                  () => @ui Text('Accordion Body Two') { style: textSmStyle }
+                )
+              ]
+            }
+            $(this.carousel)
+            ScrollView {
+              axis: ScrollAxis.Vertical,
+              maxHeight: px(72.0),
+              onScroll: (y, _reach) => {
+                this.scrollValue = y;
+              },
+
+              $(scrollItems)
+            }
+          }
+        }
+        StatusBar {
+          leftItems: [
+            new StatusSegment(
+              'branch',
+              'main',
+              iconGitBranch,
+              StatusTone.Accent
+            ),
+            new StatusSegment('ok', '0 errors', null, StatusTone.Success)
+          ],
+          rightItems: [
+            new StatusSegment('ln', 'Ln 42, Col 8', null, StatusTone.Neutral)
+          ],
+          onSelect: (_id) => {
+            this.statusClicks += 1;
+          }
+        }
+      }
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Light/Dark Specimen Board for Visual Verification (out/layout_views.png)
+// ---------------------------------------------------------------------------
+
+final class SpecimenHalf extends View {
+  #title: String;
+
+  new(title: String) : #title = title, super() {}
+
+  build(): TemplateInstance {
+    let tabItems = [
+      new TabItem(
+        't1',
+        'layout.zena',
+        () => @ui Text('Active document panel content') { style: textSmStyle },
+        iconFileZena,
+        true,
+        true
+      ),
+      new TabItem('t2', 'tokens.zena', null, iconCode, false, true)
+    ];
+
+    let listSel = new SelectionModel<String>(SelectionMode.Multiple);
+    listSel.click('f2');
+    listSel.toggle('f3');
+
+    return @ui Box {
+      style: Style {
+        width: full,
+        height: full,
+        axis: Axis.Column,
+        align: Align.Stretch
+      },
+
+      Toolbar {
+        ToolbarGroup {
+          Text(this.#title) { style: headingStyle }
+          ToolbarSeparator {}
+          Breadcrumbs {
+            items: [
+              new BreadcrumbItem('repo', 'zena', iconFolder),
+              new BreadcrumbItem('pkg', 'zenafx-ui'),
+              new BreadcrumbItem('layout', 'layout')
+            ]
+          }
+        }
+        ToolbarSpacer {}
+        Icon(iconBell, IconSize.Sm) {}
+      }
+      Box {
+        style: Style {
+          width: full,
+          grow: 1.0,
+          axis: Axis.Row,
+          align: Align.Stretch
+        },
+
+        ActivityBar {
+          items: [
+            new ActivityBarItem('exp', iconFolder, 'Explorer', 0),
+            new ActivityBarItem('src', iconSearch, 'Search', 4),
+            new ActivityBarItem('git', iconGitBranch, 'Git', 2)
+          ],
+          activeId: 'exp',
+          footer: () => @ui Icon(iconSettings, IconSize.Md) {}
+        }
+        SplitView {
+          orientation: Orientation.Horizontal,
+          panes: [
+            new SplitPane(
+              'Nav',
+              () => @ui Box {
+                style: Style {
+                  height: full,
+                  padding: { all: 8.0 },
+                  gap: 8.0,
+                  axis: Axis.Column,
+                  align: Align.Stretch
+                },
+
+                Panel {
+                  title: 'Outline',
+                  collapsed: false,
+
+                  VStack {
+                    gap: 4.0,
+
+                    Disclosure {
+                      summary: 'Containers',
+                      open: true,
+
+                      Text('SplitView, Panel, Card') { style: textXsMutedStyle }
+                    }
+                    Accordion {
+                      defaultExpanded: ['acc1'],
+                      items: [
+                        new AccordionItem(
+                          'acc1',
+                          'Layout',
+                          () => @ui Text(
+                            'HStack / VStack / Grid'
+                          ) { style: textXsMutedStyle }
+                        ),
+                        new AccordionItem(
+                          'acc2',
+                          'Overlays',
+                          () => @ui Text(
+                            'Dialog / Drawer / Tooltip'
+                          ) { style: textXsMutedStyle }
+                        )
+                      ]
+                    }
+                  }
+                }
+                ListView {
+                  items: [
+                    new ListItem(
+                      'f1',
+                      'stack.zena',
+                      null,
+                      iconFileZena,
+                      '4 KB'
+                    ),
+                    new ListItem(
+                      'f2',
+                      'split.zena',
+                      null,
+                      iconFileZena,
+                      '11 KB'
+                    ),
+                    new ListItem('f3', 'tabs.zena', null, iconFileZena, '9 KB')
+                  ],
+                  itemHeight: 28.0,
+                  selection: listSel
+                }
+              },
+              1.0,
+              195.0
+            ),
+            new SplitPane(
+              'Main',
+              () => @ui Box {
+                style: Style {
+                  height: full,
+                  padding: { all: 10.0 },
+                  gap: 10.0,
+                  axis: Axis.Column,
+                  align: Align.Stretch
+                },
+
+                Tabs {
+                  items: tabItems,
+                  activeId: 't1',
+                  variant: TabVariant.Document
+                }
+                HStack {
+                  gap: 8.0,
+
+                  Card {
+                    variant: CardVariant.Raised,
+                    style: Style { grow: 1.0, minWidth: px(0.0) },
+                    header: () => @ui Text(
+                      'Raised Card'
+                    ) { style: headingStyle },
+
+                    Text('surfaceRaised') { style: textXsMutedStyle }
+                  }
+                  Card {
+                    variant: CardVariant.Outlined,
+                    style: Style { grow: 1.0, minWidth: px(0.0) },
+                    header: () => @ui Text(
+                      'Outlined Card'
+                    ) { style: headingStyle },
+
+                    Text('surfaceCanvas') { style: textXsMutedStyle }
+                  }
+                }
+                Carousel {
+                  style: Style { height: px(110.0) },
+                  slides: [
+                    new CarouselSlide(
+                      'c1',
+                      'Slide 1',
+                      () => @ui HStack {
+                        justify: Justify.Center,
+                        gap: 8.0,
+
+                        Icon(iconTerminal, IconSize.Md) {}
+                        Text('Slide 1 — Carousel') { style: textSmStyle }
+                      }
+                    ),
+                    new CarouselSlide(
+                      'c2',
+                      'Slide 2',
+                      () => @ui Text('Slide 2') { style: textSmStyle }
+                    )
+                  ]
+                }
+              },
+              1.6,
+              220.0
+            )
+          ]
+        }
+      }
+      StatusBar {
+        leftItems: [
+          new StatusSegment(
+            'br',
+            'wave3-layout',
+            iconGitBranch,
+            StatusTone.Accent
+          ),
+          new StatusSegment('pass', 'Tests Ready', null, StatusTone.Success)
+        ],
+        rightItems: [
+          new StatusSegment('enc', 'UTF-8', null, StatusTone.Neutral)
+        ]
+      }
+    };
+  }
+}
+
+final class LayoutSpecimenBoard extends View {
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        width: full,
+        height: full,
+        axis: Axis.Row,
+        align: Align.Stretch
+      },
+
+      ThemeProvider {
+        theme: lightTheme,
+        density: some(Density.Compact),
+        style: Style {
+          width: pct(50.0),
+          height: full,
+          axis: Axis.Column,
+          align: Align.Stretch
+        },
+
+        SpecimenHalf('Light') {}
+      }
+      ThemeProvider {
+        theme: darkTheme,
+        density: some(Density.Compact),
+        style: Style {
+          width: pct(50.0),
+          height: full,
+          axis: Axis.Column,
+          align: Align.Stretch
+        },
+
+        SpecimenHalf('Dark') {}
+      }
+    };
+  }
+}
+
+export let layoutStructuralTests = suite(
+  'Layout Views: Structural, Chrome, Tabs, Lists, Carousel',
+  () => {
+    test(
+      'SplitView supports drag capture, minPx constraint, pointerCancel rollback, double-click reset, and collapse',
+      async () => {
+        let view = new SplitHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 606 as u32, height: 300 as u32 }
+        );
+        await host.settle();
+
+        let initialSizes = view.split.sizesPx();
+        let sepRects = host.findRole('separator');
+        let sepX = if (sepRects.length > 0) sepRects[0].x as i32 else -1;
+        equal(initialSizes.length, 2, 'split initial length');
+        // 606 total - 6 handle = 600 available; 1:2 => 200 and 400
+        equal(
+          initialSizes[0] as i32,
+          200,
+          `split initial[0]=${initialSizes[0] as i32} sepX=${sepX} snap=${host.sceneSnapshot()}`
+        );
+        equal(initialSizes[1] as i32, 400, 'split initial[1]');
+
+        // Drag divider (at x ~ 203) right by +80px
+        await host.drag(203.0, 150.0, 283.0, 150.0, 4);
+        await host.settle();
+        let afterDrag = view.split.sizesPx();
+        equal(
+          afterDrag[0] as i32,
+          280,
+          `split afterDrag[0]=${afterDrag[0] as i32}`
+        );
+        equal(
+          afterDrag[1] as i32,
+          320,
+          `split afterDrag[1]=${afterDrag[1] as i32}`
+        );
+
+        // Start a drag and cancel it -> sizes must roll back to 280 / 320
+        await host.pointerDown(283.0, 150.0, 0 as u8);
+        await host.move(140.0, 150.0);
+        await host.pointerCancel();
+        await host.settle();
+        let afterCancel = view.split.sizesPx();
+        equal(
+          afterCancel[0] as i32,
+          280,
+          `split afterCancel[0]=${afterCancel[0] as i32}`
+        );
+        equal(
+          afterCancel[1] as i32,
+          320,
+          `split afterCancel[1]=${afterCancel[1] as i32}`
+        );
+
+        // Drag way past minPx (80px) -> clamped to 80px (offset Y so it starts a fresh drag)
+        await host.drag(283.0, 165.0, 10.0, 165.0, 4);
+        await host.settle();
+        let afterClamp = view.split.sizesPx();
+        equal(
+          afterClamp[0] as i32,
+          80,
+          `split afterClamp[0]=${afterClamp[0] as i32}`
+        );
+
+        // Double-click divider (at x ~ 83) -> clickCount == 2 resets to 200 / 400
+        await host.click(83.0, 150.0);
+        await host.click(83.0, 150.0);
+        await host.settle();
+        let afterReset = view.split.sizesPx();
+        equal(
+          afterReset[0] as i32,
+          200,
+          `split afterReset[0]=${afterReset[0] as i32}`
+        );
+        equal(
+          afterReset[1] as i32,
+          400,
+          `split afterReset[1]=${afterReset[1] as i32}`
+        );
+
+        // Collapse and expand pane 0
+        isTrue(view.split.collapse(0), 'split collapse');
+        await host.settle();
+        isTrue(view.split.model.isCollapsed(0), 'split model collapsed');
+        equal(host.findText('Left Pane', true).length, 0, 'split hidden text');
+        isTrue(view.split.expand(0), 'split expand');
+        await host.settle();
+        equal(
+          host.findText('Left Pane', true).length,
+          1,
+          'split restored text'
+        );
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'Tabs supports Document dirty dot, close button, RovingFocus arrow navigation, and cacheBy state preservation',
+      async () => {
+        let view = new TabsHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 640 as u32, height: 320 as u32 }
+        );
+
+        // Dirty dot semantics present for main.zena
+        isTrue(
+          host.inspectJson().contains('"name":"Unsaved main.zena"'),
+          'tabs dirty dot'
+        );
+        equal(host.findText('One: 0', true).length, 1, 'tabs initial One: 0');
+
+        // Increment counter on tab 1
+        await host.clickText('Inc One', true);
+        await host.settle();
+        equal(host.findText('One: 1', true).length, 1, 'tabs after inc One: 1');
+
+        // Focus first tab and navigate right via ArrowRight
+        await host.clickText('main.zena', true);
+        await host.settle();
+        let afterClickJson = host.inspectJson();
+        await host.pressKey('ArrowRight');
+        await host.settle();
+        equal(
+          view.activeId,
+          'doc2',
+          `tabs ArrowRight activeId=${view.activeId} hasFocusedTab=${afterClickJson.contains(
+            '"focused":true'
+          )}`
+        );
+        equal(host.findText('Two: 0', true).length, 1, 'tabs Two: 0');
+
+        // Return left via ArrowLeft -> cached tab 1 preserves count == 1!
+        await host.pressKey('ArrowLeft');
+        await host.settle();
+        equal(
+          view.activeId,
+          'doc1',
+          `tabs ArrowLeft activeId=${view.activeId}`
+        );
+        equal(host.findText('One: 1', true).length, 1, 'tabs cached One: 1');
+
+        // Home/End jump
+        await host.pressKey('End');
+        await host.settle();
+        equal(view.activeId, 'doc3', `tabs End activeId=${view.activeId}`);
+        await host.pressKey('Home');
+        await host.settle();
+        equal(view.activeId, 'doc1', `tabs Home activeId=${view.activeId}`);
+
+        // Click close button for main.zena
+        let buttons = host.findRole('button');
+        isTrue(buttons.length >= 2, 'tabs close buttons exist');
+        var clickedY: f32 = -1.0;
+        var clickedW: f32 = -1.0;
+        for (let b in buttons) {
+          if (b.y < 50.0) {
+            clickedY = b.y;
+            clickedW = b.width;
+            await host.clickRect(b);
+            break;
+          }
+        }
+        await host.settle();
+        equal(
+          view.closedIds.length,
+          1,
+          `tabs closedIds.length=${view.closedIds.length} btns=${buttons.length} clickedY=${clickedY as i32} clickedW=${clickedW as i32}`
+        );
+        equal(
+          view.closedIds[0],
+          'doc1',
+          `tabs closedIds[0]=${view.closedIds[0]}`
+        );
+        equal(
+          view.activeId,
+          'doc2',
+          `tabs afterClose activeId=${view.activeId}`
+        );
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'VirtualList windows 120 items and supports single, Shift+click, Cmd+click, and arrow navigation',
+      async () => {
+        let view = new VirtualListHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 480 as u32, height: 240 as u32 }
+        );
+
+        // Viewport 160px / 32px itemHeight = 5 visible rows + overscan 1 => ~6-7 rows, NOT 120!
+        let options = host.findRole('option');
+        greater(options.length, 0, 'VirtualList rendered option count');
+        isTrue(
+          options.length < 15,
+          `VirtualList should window rows, got ${options.length}`
+        );
+        equal(host.findText('Row 0', true).length, 1, 'VirtualList Row 0');
+        equal(
+          host.findText('Row 80', true).length,
+          0,
+          'VirtualList Row 80 unmounted'
+        );
+
+        // Single click Row 1
+        await host.clickText('Row 1', true);
+        await host.settle();
+        equal(view.selection.count, 1, 'VirtualList single click count');
+        isTrue(
+          view.selection.isSelected('item-1'),
+          'VirtualList item-1 selected'
+        );
+
+        // Shift+click Row 3 -> range [1, 2, 3]
+        host.setModifiers({ shift: true });
+        await host.clickText('Row 3', true);
+        host.setModifiers({});
+        await host.settle();
+        equal(view.selection.count, 3, 'VirtualList Shift+click count');
+        isTrue(view.selection.isSelected('item-1'));
+        isTrue(view.selection.isSelected('item-2'));
+        isTrue(view.selection.isSelected('item-3'));
+
+        // Cmd/Ctrl+click Row 0 -> toggles item-0 into selection
+        host.setModifiers({ meta: true });
+        await host.clickText('Row 0', true);
+        host.setModifiers({});
+        await host.settle();
+        equal(view.selection.count, 4, 'VirtualList Cmd+click count');
+        isTrue(view.selection.isSelected('item-0'));
+
+        // ArrowDown moves selection to item-1
+        await host.pressKey('ArrowDown');
+        await host.settle();
+        equal(view.selection.count, 1, 'VirtualList ArrowDown count');
+        isTrue(
+          view.selection.isSelected('item-1'),
+          'VirtualList ArrowDown item-1'
+        );
+
+        // Scroll far down -> Row 80 becomes rendered, Row 0 unmounted
+        let lb = host.getByRole('listbox');
+        await host.wheel(lb.x + 40.0, lb.y + 40.0, 0.0, 2560.0);
+        await host.settle();
+        equal(
+          host.findText('Row 80', true).length,
+          1,
+          'VirtualList scrolled Row 80'
+        );
+        equal(
+          host.findText('Row 0', true).length,
+          0,
+          'VirtualList scrolled Row 0 gone'
+        );
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'Toolbar, ActivityBar, StatusBar, Breadcrumbs, Card, Panel, Disclosure, Accordion, Carousel, ScrollView work interactively',
+      async () => {
+        let view = new WorkspaceWidgetsHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 840 as u32, height: 620 as u32 }
+        );
+
+        // Breadcrumbs click
+        await host.clickText('src', true);
+        await host.settle();
+        equal(view.crumbClicked, 'src');
+
+        // ActivityBar click + arrow nav
+        await host.click(24.0, 106.0);
+        await host.settle();
+        equal(view.activeNav, 'search');
+
+        // StatusBar click
+        await host.clickText('main', true);
+        await host.settle();
+        equal(view.statusClicks, 1);
+
+        // Card interactive press
+        await host.clickText('Card Body', true);
+        await host.settle();
+        equal(view.cardPresses, 1);
+
+        // Panel collapse toggle
+        equal(host.findText('Panel Body Content', true).length, 1);
+        await host.clickText('Inspector', true);
+        await host.settle();
+        isTrue(view.panelCollapsed);
+        equal(host.findText('Panel Body Content', true).length, 0);
+
+        // Disclosure expand
+        equal(host.findText('Hidden Detail Text', true).length, 0);
+        await host.clickText('Details', true);
+        await host.settle();
+        isTrue(view.disclosureOpen);
+        equal(host.findText('Hidden Detail Text', true).length, 1);
+
+        // Accordion single-expand switch
+        equal(host.findText('Accordion Body One', true).length, 1);
+        equal(host.findText('Accordion Body Two', true).length, 0);
+        await host.clickText('Section Two', true);
+        await host.settle();
+        equal(host.findText('Accordion Body One', true).length, 0);
+        equal(host.findText('Accordion Body Two', true).length, 1);
+
+        // Carousel next slide
+        equal(host.findText('First Slide Content', true).length, 1);
+        let nextBtns = host.findRole('button');
+        // Click Next slide via carousel method or ariaLabel in inspectJson -> let's test ArrowRight on carousel
+        await host.clickText('First Slide Content', true);
+        await host.settle();
+        view.carousel.next();
+        await host.settle();
+        equal(host.findText('Second Slide Content', true).length, 1);
+
+        // ScrollView wheel scroll fires watchScroll
+        let scrollRect = host.getByText('Scrollable Line 0', true);
+        await host.wheel(scrollRect.x + 10.0, scrollRect.y + 5.0, 0.0, 60.0);
+        await host.settle();
+        isTrue(view.scrollValue > 0.0);
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'renders Light/Dark layout specimen board screenshot',
+      async () => {
+        let board = new LayoutSpecimenBoard();
+        let host = await TestHost.mount(
+          board,
+          { width: 1200 as u32, height: 720 as u32 }
+        );
+
+        let saved = host.screenshot('out/layout_views.png');
+        isTrue(saved.contains('layout_views.png'));
+        greater(host.metrics().quads as i32, 20);
+        greater(host.metrics().glyphRuns as i32, 20);
+
+        host.unmount();
+      }
+    );
+  }
+);
+
+export async function main(): Future<void> {
+  await runUiTests([layoutStructuralTests]);
+}

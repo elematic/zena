@@ -1,0 +1,421 @@
+/**
+ * Perceptual 13-stop color scales (`0, 50..950, 1000`) and pure sRGB `Color`
+ * utilities for the ZenaFX neutral design system.
+ *
+ * All colors are non-premultiplied sRGB (`Color` from `zenafx:ui/style`) with
+ * channels in `0.0..1.0`. Every scale decreases monotonically in WCAG 2.1
+ * relative luminance from `s0` (white) through `s50..s950` to `s1000` (black).
+ */
+
+import {Color} from 'zenafx:ui/style';
+import {pow} from 'zena:math';
+
+/** Clamp an `f32` channel or interpolation factor into `[0.0, 1.0]`. */
+export function clamp01(value: f32): f32 {
+  if (value < 0.0) {
+    return 0.0;
+  }
+  if (value > 1.0) {
+    return 1.0;
+  }
+  return value;
+}
+
+function clamp01F64(value: f64): f64 {
+  if (value < 0.0) {
+    return 0.0;
+  }
+  if (value > 1.0) {
+    return 1.0;
+  }
+  return value;
+}
+
+function clampByte(value: i32): i32 {
+  if (value < 0) {
+    return 0;
+  }
+  if (value > 255) {
+    return 255;
+  }
+  return value;
+}
+
+/** Construct a `Color` from 8-bit sRGB channels (`0..255`) and optional alpha. */
+export function fromRgb8(r: i32, g: i32, b: i32, a: f32 = 1.0): Color {
+  return new Color(
+    clampByte(r) / 255.0 as f32,
+    clampByte(g) / 255.0 as f32,
+    clampByte(b) / 255.0 as f32,
+    clamp01(a)
+  );
+}
+
+/** Construct a `Color` from a 24-bit sRGB hex value (`0xRRGGBB`) and optional alpha. */
+export function fromHex(rgb24: i32, a: f32 = 1.0): Color {
+  let r = rgb24 >> 16 & 0xFF;
+  let g = rgb24 >> 8 & 0xFF;
+  let b = rgb24 & 0xFF;
+  return fromRgb8(r, g, b, a);
+}
+
+/** Return `color` with its alpha channel replaced by `alpha` (clamped to `0..1`). */
+export function withAlpha(color: Color, alpha: f32): Color {
+  return new Color(color.r, color.g, color.b, clamp01(alpha));
+}
+
+/**
+ * Linearly interpolate between `a` (`t = 0.0`) and `b` (`t = 1.0`) in sRGB
+ * across all four channels.
+ */
+export function mix(a: Color, b: Color, t: f32): Color {
+  let k = clamp01(t);
+  let inv = 1.0 - k;
+  return new Color(
+    a.r * inv + b.r * k,
+    a.g * inv + b.g * k,
+    a.b * inv + b.b * k,
+    a.a * inv + b.a * k
+  );
+}
+
+/**
+ * Composite a non-premultiplied sRGB foreground `fg` over background `bg`
+ * using Porter-Duff source-over blending.
+ */
+export function blendOver(fg: Color, bg: Color): Color {
+  let fa = clamp01(fg.a);
+  let ba = clamp01(bg.a);
+  let invFa = 1.0 - fa;
+  let outA = fa + ba * invFa;
+  if (outA <= 0.0) {
+    return new Color(0.0, 0.0, 0.0, 0.0);
+  }
+  let r = (fg.r * fa + bg.r * ba * invFa) / outA;
+  let g = (fg.g * fa + bg.g * ba * invFa) / outA;
+  let b = (fg.b * fa + bg.b * ba * invFa) / outA;
+  return new Color(clamp01(r), clamp01(g), clamp01(b), clamp01(outA));
+}
+
+/**
+ * Convert a single sRGB channel in `[0.0, 1.0]` to linear light per IEC
+ * 61966-2-1 and W3C WCAG 2.1.
+ */
+export function srgbToLinear(channel: f64): f64 {
+  let c = clamp01F64(channel);
+  if (c <= 0.04045) {
+    return c / 12.92;
+  }
+  return pow((c + 0.055) / 1.055, 2.4);
+}
+
+/**
+ * W3C WCAG 2.1 relative luminance of an opaque sRGB `Color`, in `[0.0, 1.0]`.
+ *
+ * Uses the RGB channels directly; composite translucent foreground colors over
+ * their backdrop with `blendOver` first when computing contrast.
+ */
+export function relativeLuminance(color: Color): f64 {
+  let r = srgbToLinear(color.r as f64);
+  let g = srgbToLinear(color.g as f64);
+  let b = srgbToLinear(color.b as f64);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/** Named stop position along a `ColorScale`. */
+export enum ColorStop {
+  S0,
+  S50,
+  S100,
+  S200,
+  S300,
+  S400,
+  S500,
+  S600,
+  S700,
+  S800,
+  S900,
+  S950,
+  S1000
+}
+
+/**
+ * Perceptual 13-stop color ramp from white (`s0`) through `s50..s950` to black
+ * (`s1000`).
+ */
+export class ColorScale(s0: Color, s50: Color, s100: Color, s200: Color, s300: Color, s400: Color, s500: Color, s600: Color, s700: Color, s800: Color, s900: Color, s950: Color, s1000: Color) {
+  /** Return the color at `stop`. */
+  at(stop: ColorStop): Color {
+    return match (stop) {
+      case ColorStop.S0: this.s0
+      case ColorStop.S50: this.s50
+      case ColorStop.S100: this.s100
+      case ColorStop.S200: this.s200
+      case ColorStop.S300: this.s300
+      case ColorStop.S400: this.s400
+      case ColorStop.S500: this.s500
+      case ColorStop.S600: this.s600
+      case ColorStop.S700: this.s700
+      case ColorStop.S800: this.s800
+      case ColorStop.S900: this.s900
+      case ColorStop.S950: this.s950
+      case ColorStop.S1000: this.s1000
+    };
+  }
+
+  /** Return all 13 stops ordered from lightest (`s0`) to darkest (`s1000`). */
+  stops(): ImmutableArray<Color> {
+    return [
+      this.s0,
+      this.s50,
+      this.s100,
+      this.s200,
+      this.s300,
+      this.s400,
+      this.s500,
+      this.s600,
+      this.s700,
+      this.s800,
+      this.s900,
+      this.s950,
+      this.s1000
+    ];
+  }
+}
+
+/** A named palette scale entry for iteration and verification. */
+export class NamedScale(name: String, scale: ColorScale)
+
+export let white = fromHex(0xFFFFFF);
+export let black = fromHex(0x000000);
+export let transparent = new Color(0.0, 0.0, 0.0, 0.0);
+
+/**
+ * Tuned neutral gray calibrated for opaque macOS and Chrome Material Pro
+ * surfaces, with clean hairline contrast in both light and dark modes.
+ */
+export let neutral = new ColorScale(
+  fromHex(0xFFFFFF),
+  fromHex(0xFAFAFB),
+  fromHex(0xF3F4F6),
+  fromHex(0xE5E7EB),
+  fromHex(0xD1D4DC),
+  fromHex(0x9CA1AC),
+  fromHex(0x686D78),
+  fromHex(0x4E535D),
+  fromHex(0x383C44),
+  fromHex(0x25282E),
+  fromHex(0x1B1D22),
+  fromHex(0x111317),
+  fromHex(0x000000)
+);
+
+/** Cool blue-gray neutral scale. */
+export let slate = new ColorScale(
+  fromHex(0xFFFFFF),
+  fromHex(0xF8FAFC),
+  fromHex(0xF1F5F9),
+  fromHex(0xE2E8F0),
+  fromHex(0xCBD5E1),
+  fromHex(0x94A3B8),
+  fromHex(0x64748B),
+  fromHex(0x475569),
+  fromHex(0x334155),
+  fromHex(0x1E293B),
+  fromHex(0x0F172A),
+  fromHex(0x020617),
+  fromHex(0x000000)
+);
+
+/** Balanced cool gray scale. */
+export let gray = new ColorScale(
+  fromHex(0xFFFFFF),
+  fromHex(0xF9FAFB),
+  fromHex(0xF3F4F6),
+  fromHex(0xE5E7EB),
+  fromHex(0xD1D5DB),
+  fromHex(0x9CA3AF),
+  fromHex(0x6B7280),
+  fromHex(0x4B5563),
+  fromHex(0x374151),
+  fromHex(0x1F2937),
+  fromHex(0x111827),
+  fromHex(0x030712),
+  fromHex(0x000000)
+);
+
+/** Crisp graphite-neutral scale with minimal chroma. */
+export let zinc = new ColorScale(
+  fromHex(0xFFFFFF),
+  fromHex(0xFAFAFA),
+  fromHex(0xF4F4F5),
+  fromHex(0xE4E4E7),
+  fromHex(0xD4D4D8),
+  fromHex(0xA1A1AA),
+  fromHex(0x71717A),
+  fromHex(0x52525B),
+  fromHex(0x3F3F46),
+  fromHex(0x27272A),
+  fromHex(0x18181B),
+  fromHex(0x09090B),
+  fromHex(0x000000)
+);
+
+/** Primary neutral-blue accent scale. */
+export let blue = new ColorScale(
+  fromHex(0xFFFFFF),
+  fromHex(0xEFF6FF),
+  fromHex(0xDBEAFE),
+  fromHex(0xBFDBFE),
+  fromHex(0x93C5FD),
+  fromHex(0x60A5FA),
+  fromHex(0x3B82F6),
+  fromHex(0x2563EB),
+  fromHex(0x1D4ED8),
+  fromHex(0x1E40AF),
+  fromHex(0x1E3A8A),
+  fromHex(0x172554),
+  fromHex(0x000000)
+);
+
+/** Indigo accent scale matching Zena's brand hue. */
+export let indigo = new ColorScale(
+  fromHex(0xFFFFFF),
+  fromHex(0xEEF2FF),
+  fromHex(0xE0E7FF),
+  fromHex(0xC7D2FE),
+  fromHex(0xA5B4FC),
+  fromHex(0x818CF8),
+  fromHex(0x6366F1),
+  fromHex(0x4F46E5),
+  fromHex(0x4338CA),
+  fromHex(0x3730A3),
+  fromHex(0x312E81),
+  fromHex(0x1E1B4B),
+  fromHex(0x000000)
+);
+
+/** Teal accent and syntax scale. */
+export let teal = new ColorScale(
+  fromHex(0xFFFFFF),
+  fromHex(0xF0FDFA),
+  fromHex(0xCCFBF1),
+  fromHex(0x99F6E4),
+  fromHex(0x5EEAD4),
+  fromHex(0x2DD4BF),
+  fromHex(0x14B8A6),
+  fromHex(0x0D9488),
+  fromHex(0x0F766E),
+  fromHex(0x115E59),
+  fromHex(0x134E4A),
+  fromHex(0x042F2E),
+  fromHex(0x000000)
+);
+
+/** Semantic success green scale. */
+export let green = new ColorScale(
+  fromHex(0xFFFFFF),
+  fromHex(0xF0FDF4),
+  fromHex(0xDCFCE7),
+  fromHex(0xBBF7D0),
+  fromHex(0x86EFAC),
+  fromHex(0x4ADE80),
+  fromHex(0x22C55E),
+  fromHex(0x16A34A),
+  fromHex(0x15803D),
+  fromHex(0x166534),
+  fromHex(0x14532D),
+  fromHex(0x052E16),
+  fromHex(0x000000)
+);
+
+/** Semantic warning amber scale. */
+export let amber = new ColorScale(
+  fromHex(0xFFFFFF),
+  fromHex(0xFFFBEB),
+  fromHex(0xFEF3C7),
+  fromHex(0xFDE68A),
+  fromHex(0xFCD34D),
+  fromHex(0xFBBF24),
+  fromHex(0xF59E0B),
+  fromHex(0xD97706),
+  fromHex(0xB45309),
+  fromHex(0x92400E),
+  fromHex(0x78350F),
+  fromHex(0x451A03),
+  fromHex(0x000000)
+);
+
+/** Semantic danger red scale. */
+export let red = new ColorScale(
+  fromHex(0xFFFFFF),
+  fromHex(0xFEF2F2),
+  fromHex(0xFEE2E2),
+  fromHex(0xFECACA),
+  fromHex(0xFCA5A5),
+  fromHex(0xF87171),
+  fromHex(0xEF4444),
+  fromHex(0xDC2626),
+  fromHex(0xB91C1C),
+  fromHex(0x991B1B),
+  fromHex(0x7F1D1D),
+  fromHex(0x450A0A),
+  fromHex(0x000000)
+);
+
+/** Accent and syntax purple scale. */
+export let purple = new ColorScale(
+  fromHex(0xFFFFFF),
+  fromHex(0xFAF5FF),
+  fromHex(0xF3E8FF),
+  fromHex(0xE9D5FF),
+  fromHex(0xD8B4FE),
+  fromHex(0xC084FC),
+  fromHex(0xA855F7),
+  fromHex(0x9333EA),
+  fromHex(0x7E22CE),
+  fromHex(0x6B21A8),
+  fromHex(0x581C87),
+  fromHex(0x3B0764),
+  fromHex(0x000000)
+);
+
+/** All four neutral gray scales. */
+export function neutralScales(): ImmutableArray<NamedScale> {
+  return [
+    new NamedScale('neutral', neutral),
+    new NamedScale('slate', slate),
+    new NamedScale('gray', gray),
+    new NamedScale('zinc', zinc)
+  ];
+}
+
+/** All seven semantic and accent hue scales. */
+export function accentScales(): ImmutableArray<NamedScale> {
+  return [
+    new NamedScale('blue', blue),
+    new NamedScale('indigo', indigo),
+    new NamedScale('teal', teal),
+    new NamedScale('green', green),
+    new NamedScale('amber', amber),
+    new NamedScale('red', red),
+    new NamedScale('purple', purple)
+  ];
+}
+
+/** Every palette scale exported by this library. */
+export function allScales(): ImmutableArray<NamedScale> {
+  return [
+    new NamedScale('neutral', neutral),
+    new NamedScale('slate', slate),
+    new NamedScale('gray', gray),
+    new NamedScale('zinc', zinc),
+    new NamedScale('blue', blue),
+    new NamedScale('indigo', indigo),
+    new NamedScale('teal', teal),
+    new NamedScale('green', green),
+    new NamedScale('amber', amber),
+    new NamedScale('red', red),
+    new NamedScale('purple', purple)
+  ];
+}

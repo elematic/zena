@@ -1,0 +1,745 @@
+/**
+ * Interactive View Catalog tab for Category 3 (`Controls`): buttons, inputs,
+ * selection controls, sliders, progress indicators, code editor, and forms.
+ */
+
+import {GrowableArray, Option, none, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  ButtonGroup,
+  ButtonVariant,
+  ButtonView,
+  Checkbox,
+  CodeDiagnostic,
+  CodeEditor,
+  CodeView,
+  Combobox,
+  ControlSize,
+  DiagnosticSeverity,
+  FieldValidator,
+  Fieldset,
+  FieldsetVariant,
+  Form,
+  FormField,
+  FormFieldLayout,
+  FormModel,
+  Label,
+  NumberInputView,
+  Orientation,
+  ProgressBar,
+  ProgressTone,
+  RadioGroup,
+  SearchInput,
+  SegmentedControl,
+  Select,
+  Slider,
+  Spinner,
+  Style,
+  Switch,
+  SyntaxLanguage,
+  TemplateInstance,
+  Text,
+  TextArea,
+  TextInputView,
+  ToggleButton,
+  View,
+  full,
+  iconCheck,
+  iconCopy,
+  iconEdit,
+  iconPlus,
+  iconSearch,
+  iconSettings,
+  iconTrash,
+  minLength,
+  px,
+  required,
+  syncFormFields,
+  systemTheme,
+  ui,
+} from 'zenafx-ui';
+import {
+  captionTextStyle,
+  insetStripStyle,
+  monoReadoutStyle,
+  pageIntro,
+  pageStackStyle,
+  specimenCard,
+  wrapRowStyle,
+} from './styles.zena';
+
+let editorSampleCode = 'fn greet(name: String): String {\n  let prefix = \'Hello\';\n  return prefix + \', \' + name + \'!\';\n}';
+
+/** Interactive Controls category view with live size, disabled, and invalid toggles. */
+export class ControlsCatalogView extends View {
+  @signal var #sizeChoice: String = 'md';
+  @signal var #disabled: boolean = false;
+  @signal var #invalid: boolean = false;
+  @signal var #pressCount: i32 = 0;
+  @signal var #togglePressed: boolean = true;
+  @signal var #segmentVal: String = 'grid';
+  @signal var #multiSegVals: Array<String> = ['bold', 'italic'];
+  @signal var #textVal: String = 'zenafx-workspace';
+  @signal var #searchVal: String = '';
+  @signal var #numVal: f64 = 42.0;
+  @signal var #checkA: boolean = true;
+  @signal var #checkIndet: boolean = true;
+  @signal var #switchA: boolean = true;
+  @signal var #radioVal: String = 'stable';
+  @signal var #selectVal: String = 'zena';
+  @signal var #comboVal: String = 'macos';
+  @signal var #sliderVal: f64 = 64.0;
+  @signal var #rangeLow: f64 = 20.0;
+  @signal var #rangeHigh: f64 = 75.0;
+  @signal var #formStatus: String = 'Ready';
+
+  var #overlayTheme: Style | null;
+  #sampleFormModel = new FormModel();
+
+  new(overlayTheme: Style | null = systemTheme) : #overlayTheme = overlayTheme, super() {
+    let reqValidators = new GrowableArray<FieldValidator>();
+    reqValidators.push(required('Workspace slug is required'));
+    reqValidators.push(minLength(3, 'Must be at least 3 characters'));
+    this.#sampleFormModel.registerField('slug', 'alpha', reqValidators);
+  }
+
+  overlayTheme: Style | null {
+    get {
+      return this.#overlayTheme;
+    }
+    set(v) {
+      this.#overlayTheme = v;
+    }
+  }
+
+  #resolvedSize(): ControlSize {
+    if (this.#sizeChoice == 'sm') {
+      return ControlSize.Sm;
+    }
+    if (this.#sizeChoice == 'lg') {
+      return ControlSize.Lg;
+    }
+    return ControlSize.Md;
+  }
+
+  #rangeMin(): Option<f64> {
+    return some(0.0);
+  }
+
+  #rangeMax(): Option<f64> {
+    return some(1000.0);
+  }
+
+  build(): TemplateInstance {
+    let diags: Array<CodeDiagnostic> = [
+      new CodeDiagnostic(
+        33,
+        41,
+        DiagnosticSeverity.Warning,
+        'Unused binding hint'
+      )
+    ];
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(pageIntro(
+        'Category 3 · Interactive Controls & Forms',
+        'Toggle global Size (Sm/Md/Lg), Disabled, and Invalid states below to inspect how every control responds uniformly.'
+      ))
+      Box {
+        style: insetStripStyle,
+
+        Text('Size:') { style: captionTextStyle }
+        SegmentedControl {
+          options: [
+            { value: 'sm', label: 'Sm' },
+            { value: 'md', label: 'Md' },
+            { value: 'lg', label: 'Lg' }
+          ],
+          value: $(this.#sizeChoice),
+          size: ControlSize.Sm,
+          ariaLabel: 'Control size selector',
+          onChange: (v) => {
+            this.#sizeChoice = v;
+          }
+        }
+        Switch {
+          checked: $(this.#disabled),
+          label: 'Disabled',
+          size: ControlSize.Sm,
+          onChange: (v) => {
+            this.#disabled = v;
+          }
+        }
+        Switch {
+          checked: $(this.#invalid),
+          label: 'Invalid',
+          size: ControlSize.Sm,
+          onChange: (v) => {
+            this.#invalid = v;
+          }
+        }
+        Text(
+          $(`presses=${this.#pressCount} · slider=${this.#sliderVal as i32}`)
+        ) { style: monoReadoutStyle }
+      }
+      $(specimenCard(
+        'Buttons, ToggleButton, ButtonGroup & SegmentedControl',
+        'Five semantic button variants plus connected ButtonGroup and single/multi-select SegmentedControl.',
+        @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 10.0
+          },
+
+          Box {
+            style: wrapRowStyle,
+
+            ButtonView {
+              label: 'Primary',
+              variant: ButtonVariant.Solid,
+              size: $(this.#resolvedSize()),
+              leadingIcon: iconPlus,
+              disabled: $(this.#disabled),
+              onPress: () => {
+                this.#pressCount += 1;
+              }
+            }
+            ButtonView {
+              label: 'Secondary',
+              variant: ButtonVariant.Subtle,
+              size: $(this.#resolvedSize()),
+              disabled: $(this.#disabled),
+              onPress: () => {
+                this.#pressCount += 1;
+              }
+            }
+            ButtonView {
+              label: 'Outline',
+              variant: ButtonVariant.Outline,
+              size: $(this.#resolvedSize()),
+              disabled: $(this.#disabled),
+              onPress: () => {
+                this.#pressCount += 1;
+              }
+            }
+            ButtonView {
+              label: 'Ghost',
+              variant: ButtonVariant.Ghost,
+              size: $(this.#resolvedSize()),
+              disabled: $(this.#disabled),
+              onPress: () => {
+                this.#pressCount += 1;
+              }
+            }
+            ButtonView {
+              label: 'Danger',
+              variant: ButtonVariant.Danger,
+              size: $(this.#resolvedSize()),
+              leadingIcon: iconTrash,
+              disabled: $(this.#disabled),
+              onPress: () => {
+                this.#pressCount += 1;
+              }
+            }
+            ButtonView {
+              label: 'Loading',
+              variant: ButtonVariant.Outline,
+              size: $(this.#resolvedSize()),
+              loading: true,
+              disabled: $(this.#disabled)
+            }
+            ButtonView {
+              label: 'Settings',
+              variant: ButtonVariant.Outline,
+              size: $(this.#resolvedSize()),
+              leadingIcon: iconSettings,
+              iconOnly: true,
+              ariaLabel: 'Open settings',
+              disabled: $(this.#disabled),
+              onPress: () => {
+                this.#pressCount += 1;
+              }
+            }
+            ToggleButton {
+              label: 'Pinned',
+              pressed: $(this.#togglePressed),
+              variant: ButtonVariant.Outline,
+              size: $(this.#resolvedSize()),
+              leadingIcon: iconCheck,
+              disabled: $(this.#disabled),
+              onPressedChange: (v) => {
+                this.#togglePressed = v;
+              }
+            }
+          }
+          Box {
+            style: wrapRowStyle,
+
+            ButtonGroup {
+              items: [
+                { id: 'copy', label: 'Copy', leadingIcon: iconCopy },
+                { id: 'edit', label: 'Edit', leadingIcon: iconEdit },
+                { id: 'delete', label: 'Delete', leadingIcon: iconTrash }
+              ],
+              size: $(this.#resolvedSize()),
+              disabled: $(this.#disabled)
+            }
+            SegmentedControl {
+              options: [
+                { value: 'grid', label: 'Grid' },
+                { value: 'list', label: 'List' },
+                { value: 'tree', label: 'Tree' }
+              ],
+              value: $(this.#segmentVal),
+              size: $(this.#resolvedSize()),
+              disabled: $(this.#disabled),
+              onChange: (v) => {
+                this.#segmentVal = v;
+              }
+            }
+            SegmentedControl {
+              options: [
+                { value: 'bold', label: 'B' },
+                { value: 'italic', label: 'I' },
+                { value: 'code', label: 'Code' }
+              ],
+              values: $(this.#multiSegVals),
+              multi: true,
+              size: $(this.#resolvedSize()),
+              disabled: $(this.#disabled),
+              onMultiChange: (vals) => {
+                this.#multiSegVals = vals;
+              }
+            }
+          }
+        }
+      ))
+      $(specimenCard(
+        'TextInput, SearchInput, NumberInput, TextArea & CodeEditor',
+        'Single-line, numeric stepper, search, multi-line area, and live syntax-highlighted CodeView/CodeEditor.',
+        @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 10.0
+          },
+
+          Box {
+            style: wrapRowStyle,
+
+            Box {
+              style: Style { width: px(220.0) },
+
+              TextInputView {
+                value: $(this.#textVal),
+                placeholder: 'Workspace name...',
+                size: $(this.#resolvedSize()),
+                leadingIcon: iconSearch,
+                clearable: true,
+                disabled: $(this.#disabled),
+                invalid: $(this.#invalid),
+                ariaLabel: 'Workspace name',
+                onChange: (v) => {
+                  this.#textVal = v;
+                }
+              }
+            }
+            Box {
+              style: Style { width: px(220.0) },
+
+              SearchInput(
+                '',
+                'Quick filter...',
+                (v) => {
+                  this.#searchVal = v;
+                },
+                null,
+                () => {
+                  this.#searchVal = '';
+                },
+                ControlSize.Md,
+                false,
+                false,
+                false,
+                'Quick filter'
+              ) {
+                value: $(this.#searchVal),
+                size: $(this.#resolvedSize()),
+                disabled: $(this.#disabled),
+                invalid: $(this.#invalid)
+              }
+            }
+            Box {
+              style: Style { width: px(160.0) },
+
+              NumberInputView {
+                value: $(this.#numVal),
+                min: this.#rangeMin(),
+                max: this.#rangeMax(),
+                step: 1.0,
+                precision: 0,
+                size: $(this.#resolvedSize()),
+                disabled: $(this.#disabled),
+                invalid: $(this.#invalid),
+                ariaLabel: 'Worker count',
+                onChange: (v) => {
+                  this.#numVal = v;
+                }
+              }
+            }
+          }
+          Box {
+            style: Style {
+              width: full,
+              axis: Axis.Row,
+              align: Align.Start,
+              gap: 10.0
+            },
+
+            Box {
+              style: Style { grow: 1.0 },
+
+              TextArea(
+                'Multi-line notes with automatic scrolling and selection support.',
+                'Enter notes...',
+                3,
+                false,
+                null,
+                null,
+                ControlSize.Md,
+                false,
+                false,
+                false,
+                'Release notes'
+              ) {
+                size: $(this.#resolvedSize()),
+                disabled: $(this.#disabled),
+                invalid: $(this.#invalid)
+              }
+            }
+            Box {
+              style: Style { grow: 1.0 },
+
+              CodeEditor(
+                editorSampleCode,
+                some(SyntaxLanguage.Zena),
+                diags,
+                '',
+                true,
+                false,
+                true,
+                2,
+                null,
+                null,
+                false,
+                false,
+                false,
+                'Sample Zena editor'
+              ) { disabled: $(this.#disabled), invalid: $(this.#invalid) }
+            }
+          }
+          CodeView(
+            'let theme = createTheme({ accent: blue, dark: false });',
+            some(SyntaxLanguage.Zena),
+            [],
+            true,
+            false,
+            'Read-only CodeView'
+          )
+        }
+      ))
+      $(specimenCard(
+        'Checkbox, Switch, RadioGroup, Select & Combobox',
+        'Tri-state checkboxes, smooth switches, radio options, dropdown select, and filterable combobox.',
+        @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 10.0
+          },
+
+          Box {
+            style: wrapRowStyle,
+
+            Checkbox {
+              checked: $(this.#checkA),
+              label: 'Enable strict mode',
+              size: $(this.#resolvedSize()),
+              disabled: $(this.#disabled),
+              invalid: $(this.#invalid),
+              onChange: (v) => {
+                this.#checkA = v;
+              }
+            }
+            Checkbox {
+              checked: false,
+              indeterminate: $(this.#checkIndet),
+              label: 'Partial selection',
+              size: $(this.#resolvedSize()),
+              disabled: $(this.#disabled),
+              invalid: $(this.#invalid),
+              onChange: (_v) => {
+                this.#checkIndet = !this.#checkIndet;
+              }
+            }
+            Switch {
+              checked: $(this.#switchA),
+              label: 'Auto-save',
+              size: $(this.#resolvedSize()),
+              disabled: $(this.#disabled),
+              onChange: (v) => {
+                this.#switchA = v;
+              }
+            }
+          }
+          Box {
+            style: wrapRowStyle,
+
+            RadioGroup {
+              options: [
+                { value: 'stable', label: 'Stable' },
+                { value: 'beta', label: 'Beta' },
+                { value: 'nightly', label: 'Nightly', disabled: true }
+              ],
+              value: $(this.#radioVal),
+              orientation: Orientation.Horizontal,
+              size: $(this.#resolvedSize()),
+              disabled: $(this.#disabled),
+              invalid: $(this.#invalid),
+              onChange: (v) => {
+                this.#radioVal = v;
+              }
+            }
+            Box {
+              style: Style { width: px(180.0) },
+
+              Select {
+                options: [
+                  { value: 'zena', label: 'Zena Language' },
+                  { value: 'rust', label: 'Rust Runtime' },
+                  { value: 'wasm', label: 'WASI Component' }
+                ],
+                value: $(this.#selectVal),
+                size: $(this.#resolvedSize()),
+                disabled: $(this.#disabled),
+                invalid: $(this.#invalid),
+                theme: this.#overlayTheme,
+                onChange: (v) => {
+                  this.#selectVal = v;
+                }
+              }
+            }
+            Box {
+              style: Style { width: px(200.0) },
+
+              Combobox(
+                [
+                  { value: 'macos', label: 'macOS Native' },
+                  { value: 'linux', label: 'Linux Wayland' },
+                  { value: 'windows', label: 'Windows Direct2D' }
+                ],
+                'macos',
+                'Select platform...',
+                (v) => {
+                  this.#comboVal = v;
+                }
+              ) {
+                value: $(this.#comboVal),
+                disabled: $(this.#disabled),
+                invalid: $(this.#invalid),
+                theme: this.#overlayTheme
+              }
+            }
+          }
+        }
+      ))
+      $(specimenCard(
+        'Slider, ProgressBar, Spinner & FormField',
+        'Continuous single/range sliders with tick marks, deterministic/indeterminate progress bars, spinners, and validated Form.',
+        @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 12.0
+          },
+
+          Box {
+            style: Style {
+              width: full,
+              axis: Axis.Row,
+              align: Align.Center,
+              gap: 16.0
+            },
+
+            Box {
+              style: Style { grow: 1.0 },
+
+              Slider(
+                64.0,
+                20.0,
+                80.0,
+                false,
+                0.0,
+                100.0,
+                1.0,
+                0,
+                true,
+                5,
+                true,
+                'Opacity %',
+                (v) => {
+                  this.#sliderVal = v;
+                }
+              ) { value: $(this.#sliderVal), disabled: $(this.#disabled) }
+            }
+            Box {
+              style: Style { grow: 1.0 },
+
+              Slider(
+                0.0,
+                20.0,
+                75.0,
+                true,
+                0.0,
+                100.0,
+                5.0,
+                0,
+                false,
+                5,
+                true,
+                'Port Window',
+                null,
+                null,
+                (l, h) => {
+                  this.#rangeLow = l;
+                  this.#rangeHigh = h;
+                }
+              ) {
+                low: $(this.#rangeLow),
+                high: $(this.#rangeHigh),
+                disabled: $(this.#disabled)
+              }
+            }
+          }
+          Box {
+            style: wrapRowStyle,
+
+            Box {
+              style: Style { width: px(180.0) },
+
+              ProgressBar(
+                68.0,
+                0.0,
+                100.0,
+                false,
+                ControlSize.Sm,
+                ProgressTone.Accent,
+                'Build',
+                true
+              )
+            }
+            Box {
+              style: Style { width: px(180.0) },
+
+              ProgressBar(
+                92.0,
+                0.0,
+                100.0,
+                false,
+                ControlSize.Md,
+                ProgressTone.Success,
+                'Tests',
+                true
+              )
+            }
+            Box {
+              style: Style { width: px(180.0) },
+
+              ProgressBar(
+                40.0,
+                0.0,
+                100.0,
+                true,
+                ControlSize.Md,
+                ProgressTone.Warning,
+                'Syncing'
+              )
+            }
+            Spinner(ControlSize.Sm, 'Loading small')
+            Spinner(ControlSize.Md, 'Loading medium')
+          }
+          Form(
+            this.#sampleFormModel,
+            (_m) => {
+              this.#formStatus = 'Submitted valid workspace form!';
+            },
+            (_m) => {
+              this.#formStatus = 'Validation failed on required slug!';
+            }
+          ) {
+            Fieldset(
+              'Validated Form Preview',
+              'Clear the input below and press Validate to trigger FormModel error styling.',
+              FieldsetVariant.Bordered
+            ) {
+              FormField(
+                'slug',
+                'Workspace Slug',
+                true,
+                'Lowercase identifier (min 3 chars).',
+                null,
+                this.#sampleFormModel,
+                FormFieldLayout.Horizontal
+              ) {
+                TextInputView(
+                  'alpha',
+                  'Enter slug...',
+                  (v) => {
+                    this.#sampleFormModel.setValue('slug', v, true);
+                    syncFormFields(this.#sampleFormModel);
+                  },
+                  null,
+                  null,
+                  () => {
+                    this.#sampleFormModel.setTouched('slug', true, true);
+                    syncFormFields(this.#sampleFormModel);
+                  },
+                  ControlSize.Sm
+                )
+              }
+              Box {
+                style: wrapRowStyle,
+
+                ButtonView(
+                  'Validate Form',
+                  () => {
+                    let ok = this.#sampleFormModel.validateAll();
+                    syncFormFields(this.#sampleFormModel);
+                    this.#formStatus = if (ok) 'All fields valid!' else 'Fix validation errors above.';
+                  },
+                  ButtonVariant.Solid,
+                  ControlSize.Sm
+                )
+                Label(
+                  '',
+                  false,
+                  false,
+                  ControlSize.Sm
+                ) { text: $(`Form state: ${this.#formStatus}`) }
+              }
+            }
+          }
+        }
+      ))
+    };
+  }
+}

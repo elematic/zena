@@ -1,0 +1,356 @@
+/**
+ * Vector icon view (`Icon`) rendering monochrome (`CurrentColor`) or multi-color
+ * (`Solid`) graphics from the curated icon catalog (`icons/paths.zena`) or
+ * custom `VectorGraphic` definitions.
+ *
+ * Monochrome layers inherit the resolved `textColor` from the active theme or
+ * parent view unless an explicit `color` override is passed, while multi-color
+ * layers preserve their palette colors. Decorative by default (`Role.None`),
+ * or exposed as `Role.Image` with an accessible name when `label` is provided.
+ */
+
+import {Option, none, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Color,
+  FillRule,
+  LineCap,
+  LineJoin,
+  Rect,
+  Role,
+  Style,
+  TemplateInstance,
+  Vector,
+  VectorGraphic,
+  VectorLayer,
+  VectorPaint,
+  VectorPaintCurrentColor,
+  VectorStroke,
+  View,
+  currentColor,
+  pathSvg,
+  px,
+  solidPaint,
+  ui,
+  vectorGraphic,
+} from '../../ui.zena';
+import {
+  CurrentColor,
+  IconDef,
+  IconFillRule,
+  IconLineCap,
+  IconLineJoin,
+  IconPaint,
+  IconStroke,
+  Solid,
+  iconByName,
+  iconFile,
+} from '../../icons/paths.zena';
+
+/** Named icon size presets in logical pixels. */
+export enum IconSize {
+  /** 12px extra-small icon (inline badges, compact tree twisties). */
+  Xs,
+  /** 16px small icon (toolbar actions, menu items, inputs). */
+  Sm,
+  /** 20px medium icon (standard buttons and cards). */
+  Md,
+  /** 24px large icon (activity bar, section headers). */
+  Lg,
+  /** 32px extra-large icon (empty states, dialogs). */
+  Xl
+}
+
+/** Return the pixel dimension corresponding to `size`. */
+export function iconSizePx(size: IconSize): f32 {
+  return match (size) {
+    case IconSize.Xs: 12.0 as f32
+    case IconSize.Sm: 16.0 as f32
+    case IconSize.Md: 20.0 as f32
+    case IconSize.Lg: 24.0 as f32
+    case IconSize.Xl: 32.0 as f32
+  };
+}
+
+/** Source accepted by `Icon`: an `IconDef`, a kebab-case catalog name, or a `VectorGraphic`. */
+export type IconSource = IconDef | String | VectorGraphic;
+
+let emptyGraphic = vectorGraphic(
+  new Rect(0.0, 0.0, 24.0, 24.0),
+  [],
+  new Color(0.0, 0.0, 0.0, 1.0),
+  1.0
+);
+
+function mapLineCap(cap: IconLineCap) {
+  return match (cap) {
+    case IconLineCap.Butt: LineCap.Butt
+    case IconLineCap.Round: LineCap.Round
+    case IconLineCap.Square: LineCap.Square
+  };
+}
+
+function mapLineJoin(join: IconLineJoin) {
+  return match (join) {
+    case IconLineJoin.Miter: LineJoin.Miter
+    case IconLineJoin.Round: LineJoin.Round
+    case IconLineJoin.Bevel: LineJoin.Bevel
+  };
+}
+
+function mapFillRule(rule: IconFillRule) {
+  return if (rule == IconFillRule.NonZero) {
+    FillRule.NonZero;
+  } else {
+    FillRule.EvenOdd;
+  };
+}
+
+function mapPaint(paint: IconPaint) {
+  return match (paint) {
+    case CurrentColor {opacity}: currentColor(opacity)
+    case Solid {color}: solidPaint(color)
+  };
+}
+
+function mapStroke(stroke: IconStroke) {
+  return new VectorStroke(
+    mapPaint(stroke.paint),
+    stroke.width,
+    mapLineCap(stroke.lineCap),
+    mapLineJoin(stroke.lineJoin)
+  );
+}
+
+/** Convert a pure-Zena `IconDef` into a renderable `VectorGraphic`. */
+export function iconDefToGraphic(icon: IconDef): VectorGraphic {
+  let layers = new GrowableArray<VectorLayer>(icon.layers.length);
+  for (let layer in icon.layers) {
+    let fillOpt: Option<VectorPaint> = if (let Some {value} = layer.fill) {
+      some(mapPaint(value));
+    } else {
+      none;
+    };
+    let strokeOpt: Option<VectorStroke> = if (let Some {value} = layer.stroke) {
+      some(mapStroke(value));
+    } else {
+      none;
+    };
+    layers.push(
+      new VectorLayer(
+        pathSvg(layer.path),
+        fillOpt,
+        strokeOpt,
+        mapFillRule(layer.fillRule)
+      )
+    );
+  }
+  return vectorGraphic(
+    new Rect(0.0, 0.0, icon.viewBoxWidth, icon.viewBoxHeight),
+    layers,
+    new Color(0.0, 0.0, 0.0, 1.0),
+    1.0
+  );
+}
+
+/** Resolve an `IconSource` (`IconDef`, catalog name `String`, or `VectorGraphic`) to a `VectorGraphic`. */
+export function resolveIconGraphic(source: IconSource): VectorGraphic {
+  if (source is VectorGraphic) {
+    return source;
+  }
+  if (source is IconDef) {
+    return iconDefToGraphic(source);
+  }
+  if (let Some {value} = iconByName(source)) {
+    return iconDefToGraphic(value);
+  }
+  return emptyGraphic;
+}
+
+function resolvePaintOverride(paint: VectorPaint, overrideColor: Color) {
+  if (paint is VectorPaintCurrentColor) {
+    let alpha = paint.value;
+    return solidPaint(
+      new Color(
+        overrideColor.r,
+        overrideColor.g,
+        overrideColor.b,
+        overrideColor.a * alpha
+      )
+    );
+  }
+  return paint;
+}
+
+function applyColorOverride(graphic: VectorGraphic, overrideColor: Color) {
+  let layers = new GrowableArray<VectorLayer>(graphic.layers.length);
+  for (let layer in graphic.layers) {
+    let nextFill: Option<VectorPaint> = if (let Some {value} = layer.fill) {
+      some(resolvePaintOverride(value, overrideColor));
+    } else {
+      none;
+    };
+    let nextStroke: Option<VectorStroke> = if (let Some {value} = layer.stroke) {
+      some(
+        new VectorStroke(
+          resolvePaintOverride(value.paint, overrideColor),
+          value.width,
+          value.lineCap,
+          value.lineJoin
+        )
+      );
+    } else {
+      none;
+    };
+    layers.push(
+      new VectorLayer(layer.path, nextFill, nextStroke, layer.fillRule)
+    );
+  }
+  return new VectorGraphic(
+    graphic.viewBox,
+    layers,
+    overrideColor,
+    graphic.opacity
+  );
+}
+
+function resolveSizePx(size: IconSize, customPx: f32) {
+  if (customPx > 0.0) {
+    return customPx;
+  }
+  return iconSizePx(size);
+}
+
+/**
+ * Renders a crisp 24x24 vector icon (or custom `VectorGraphic`) at `size` (or
+ * `sizePx` when > 0.0), inheriting `textColor` for `CurrentColor` layers
+ * unless `color` is set.
+ */
+export class Icon extends View {
+  @signal var #icon: IconSource;
+  @signal var #size: IconSize;
+  @signal var #sizePx: f32;
+  @signal var #color: Color | null;
+  @signal var #label: String | null;
+  @signal var #opacity: f32;
+  @signal var #style: Style | null;
+
+  new(icon: IconSource = iconFile, size: IconSize = IconSize.Md, color: Color | null = null, label: String | null = null, opacity: f32 = 1.0, style: Style | null = null, sizePx: f32 = 0.0) : #icon = icon, #size = size, #sizePx = sizePx, #color = color, #label = label, #opacity = opacity, #style = style, super() {}
+
+  /** Active icon definition, catalog name, or custom `VectorGraphic`. */
+  icon: IconSource {
+    get {
+      return this.#icon;
+    }
+    set(v) {
+      this.#icon = v;
+    }
+  }
+
+  /** Named icon square size preset (`Xs`..`Xl`). */
+  size: IconSize {
+    get {
+      return this.#size;
+    }
+    set(v) {
+      this.#size = v;
+    }
+  }
+
+  /** Optional explicit logical pixel size overriding `size` when > 0.0. */
+  sizePx: f32 {
+    get {
+      return this.#sizePx;
+    }
+    set(v) {
+      this.#sizePx = v;
+    }
+  }
+
+  /** Optional color override for `CurrentColor` layers; `null` inherits `textColor`. */
+  color: Color | null {
+    get {
+      return this.#color;
+    }
+    set(v) {
+      this.#color = v;
+    }
+  }
+
+  /** Optional accessible label; when non-empty, exposes `Role.Image` and `ariaLabel`. */
+  label: String | null {
+    get {
+      return this.#label;
+    }
+    set(v) {
+      this.#label = v;
+    }
+  }
+
+  /** Layer opacity in `0.0..1.0`. */
+  opacity: f32 {
+    get {
+      return this.#opacity;
+    }
+    set(v) {
+      this.#opacity = v;
+    }
+  }
+
+  /** Optional extra `Style` merged onto the underlying `Vector` node. */
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  #hasLabel(): boolean {
+    let lbl = this.#label;
+    return lbl != null && !lbl.isEmpty;
+  }
+
+  #effectiveStyle(): Style {
+    let sz = resolveSizePx(this.#size, this.#sizePx);
+    let col = this.#color;
+    let op = this.#opacity;
+    let extra = this.#style;
+
+    var base = if (col != null) {
+      Style {
+        width: px(sz),
+        height: px(sz),
+        shrink: 0.0,
+        color: col,
+        opacity: op
+      };
+    } else {
+      Style { width: px(sz), height: px(sz), shrink: 0.0, opacity: op };
+    };
+
+    if (extra != null) {
+      base = Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  #effectiveGraphic(): VectorGraphic {
+    let graphic = resolveIconGraphic(this.#icon);
+    let col = this.#color;
+    if (col != null) {
+      return applyColorOverride(graphic, col);
+    }
+    return graphic;
+  }
+
+  build(): TemplateInstance {
+    return @ui Vector {
+      style: $(this.#effectiveStyle()),
+      graphic: $(this.#effectiveGraphic()),
+      role: $(if (this.#hasLabel()) Role.Image else Role.None),
+      ariaLabel: $(this.#label ?? '')
+    };
+  }
+}

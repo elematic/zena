@@ -1,0 +1,643 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {
+  CodeDocument,
+  DeleteStep,
+  LineCol,
+  LineIndex,
+  MoveDirection,
+  SelectionRange,
+  SelectionSet,
+} from '../src/code_editing.zena';
+
+/** Helper asserting a single-line or multi-cursor document's selection offsets. */
+function cursorOffsets(doc: CodeDocument) {
+  let out = new GrowableArray<i32>(doc.selections.length);
+  for (let r in doc.selections) {
+    out.push(r.focus);
+  }
+  return out;
+}
+
+export let tests = suite(
+  'multi-line and multi-cursor code editing model',
+  () => {
+    suite(
+      'LineIndex',
+      () => {
+        test(
+          'empty document has one empty line',
+          () => {
+            let idx = new LineIndex('');
+            equal(idx.lineCount, 1);
+            equal(idx.byteLength, 0);
+            equal(idx.lineStart(0), 0);
+            equal(idx.lineEnd(0), 0);
+            equal(idx.lineEndWithBreak(0), 0);
+            equal(idx.lineSlice(0), '');
+            equal(idx.lineAt(0), 0);
+            equal(idx.lineColAt(0), new LineCol(0, 0));
+            equal(idx.offsetAt(0, 0), 0);
+            equal(idx.offsetAt(5, 10), 0);
+          }
+        );
+
+        test(
+          'indexes LF, CRLF, and trailing newlines accurately',
+          () => {
+            let idx = new LineIndex('one\ntwo\r\nthree\n');
+            equal(idx.lineCount, 4);
+            equal(idx.lineSlice(0), 'one');
+            equal(idx.lineSlice(1), 'two');
+            equal(idx.lineSlice(2), 'three');
+            equal(idx.lineSlice(3), '');
+
+            equal(idx.lineStart(0), 0);
+            equal(idx.lineEnd(0), 3);
+            equal(idx.lineEndWithBreak(0), 4);
+
+            equal(idx.lineStart(1), 4);
+            equal(idx.lineEnd(1), 7);
+            equal(idx.lineEndWithBreak(1), 9);
+
+            equal(idx.lineStart(2), 9);
+            equal(idx.lineEnd(2), 14);
+            equal(idx.lineEndWithBreak(2), 15);
+
+            equal(idx.lineStart(3), 15);
+            equal(idx.lineEnd(3), 15);
+            equal(idx.lineEndWithBreak(3), 15);
+
+            equal(idx.lineAt(0), 0);
+            equal(idx.lineAt(3), 0);
+            equal(idx.lineAt(4), 1);
+            equal(idx.lineAt(8), 1);
+            equal(idx.lineAt(9), 2);
+            equal(idx.lineAt(15), 3);
+          }
+        );
+
+        test(
+          'converts UTF-8 byte offsets and grapheme columns with multi-byte Unicode',
+          () => {
+            // 'é' = 2 bytes, '🇫🇮' = 8 bytes (2 regional indicators), 'a' = 1 byte
+            let text = 'é🇫🇮a\nxy';
+            let idx = new LineIndex(text);
+            equal(idx.lineCount, 2);
+            equal(idx.lineGraphemeLength(0), 3);
+            equal(idx.lineGraphemeLength(1), 2);
+
+            equal(idx.lineColAt(0), new LineCol(0, 0));
+            equal(idx.lineColAt(2), new LineCol(0, 1));
+            equal(idx.lineColAt(10), new LineCol(0, 2));
+            equal(idx.lineColAt(11), new LineCol(0, 3));
+            equal(idx.lineColAt(12), new LineCol(1, 0));
+            equal(idx.lineColAt(13), new LineCol(1, 1));
+            equal(idx.lineColAt(14), new LineCol(1, 2));
+
+            equal(idx.offsetAt(0, 0), 0);
+            equal(idx.offsetAt(0, 1), 2);
+            equal(idx.offsetAt(0, 2), 10);
+            equal(idx.offsetAt(0, 3), 11);
+            equal(idx.offsetAt(0, 99), 11);
+            equal(idx.offsetAt(1, 1), 13);
+            equal(idx.offsetAt(-1, -5), 0);
+          }
+        );
+      }
+    );
+
+    suite(
+      'SelectionRange and SelectionSet',
+      () => {
+        test(
+          'normalizes unsorted, duplicate, and overlapping selections while tracking primary',
+          () => {
+            let set = SelectionSet.normalize(
+              [
+                new SelectionRange(10, 15, none),
+                new SelectionRange(4, 2, none),
+                new SelectionRange(3, 7, none),
+                SelectionRange.caret(12),
+                SelectionRange.caret(20),
+                SelectionRange.caret(20)
+              ],
+              0
+            );
+            // [2, 4] and [3, 7] merge into [2, 7]; [10, 15] absorbs caret at 12; carets at 20 dedupe.
+            equal(set.length, 3);
+            equal(set[0].start, 2);
+            equal(set[0].end, 7);
+            equal(set[1].start, 10);
+            equal(set[1].end, 15);
+            equal(set[2].start, 20);
+            equal(set[2].end, 20);
+            equal(set.primaryIndex, 1);
+            equal(set.primary.start, 10);
+          }
+        );
+
+        test(
+          'keeps adjacent non-empty selections separate',
+          () => {
+            let set = SelectionSet.normalize(
+              [new SelectionRange(0, 3, none), new SelectionRange(3, 6, none)],
+              1
+            );
+            equal(set.length, 2);
+            equal(set[0], new SelectionRange(0, 3, none));
+            equal(set[1], new SelectionRange(3, 6, none));
+            equal(set.primaryIndex, 1);
+          }
+        );
+
+        test(
+          'empty selection list falls back to caret at 0',
+          () => {
+            let set = SelectionSet.normalize([]);
+            equal(set.length, 1);
+            equal(set.primary, SelectionRange.caret(0));
+            isTrue(set.isSingle);
+            isTrue(set.allEmpty);
+          }
+        );
+      }
+    );
+
+    suite(
+      'navigation and preferred column',
+      () => {
+        test(
+          'preserves preferredCol across shorter intermediate lines',
+          () => {
+            let doc = new CodeDocument('abcdef\nx\n123456');
+            doc.setCursorAt(0, 5);
+            equal(
+              doc.lines.lineColAt(doc.selections.primary.focus),
+              new LineCol(0, 5)
+            );
+
+            doc.moveAll(MoveDirection.Down);
+            equal(
+              doc.lines.lineColAt(doc.selections.primary.focus),
+              new LineCol(1, 1)
+            );
+
+            doc.moveAll(MoveDirection.Down);
+            equal(
+              doc.lines.lineColAt(doc.selections.primary.focus),
+              new LineCol(2, 5)
+            );
+
+            doc.moveAll(MoveDirection.Up);
+            equal(
+              doc.lines.lineColAt(doc.selections.primary.focus),
+              new LineCol(1, 1)
+            );
+
+            doc.moveAll(MoveDirection.Up);
+            equal(
+              doc.lines.lineColAt(doc.selections.primary.focus),
+              new LineCol(0, 5)
+            );
+          }
+        );
+
+        test(
+          'handles Unicode grapheme stepping and word navigation',
+          () => {
+            let doc = new CodeDocument('café 🇫🇮! next_word');
+            doc.setCursor(0);
+            doc.moveAll(MoveDirection.Right);
+            doc.moveAll(MoveDirection.Right);
+            doc.moveAll(MoveDirection.Right);
+            doc.moveAll(MoveDirection.Right);
+            // After 'café' = 5 UTF-8 bytes
+            equal(doc.selections.primary.focus, 5);
+
+            // Step past space and full flag emoji
+            doc.moveAll(MoveDirection.Right);
+            equal(doc.selections.primary.focus, 6);
+            doc.moveAll(MoveDirection.Right);
+            equal(doc.selections.primary.focus, 14);
+            doc.moveAll(MoveDirection.Left);
+            equal(doc.selections.primary.focus, 6);
+
+            // Word navigation
+            doc.setCursor(0);
+            doc.moveAll(MoveDirection.WordRight);
+            equal(doc.selections.primary.focus, 5);
+            doc.moveAll(MoveDirection.WordRight);
+            equal(doc.selections.primary.focus, 14);
+            doc.moveAll(MoveDirection.WordLeft);
+            equal(doc.selections.primary.focus, 6);
+          }
+        );
+
+        test(
+          'extendAll and selectAll manage ranges cleanly',
+          () => {
+            let doc = new CodeDocument('alpha\nbeta\ngamma');
+            doc.setCursorAt(0, 2);
+            doc.extendAll(MoveDirection.Down);
+            equal(doc.selectedTexts()[0], 'pha\nbe');
+
+            doc.selectAll();
+            equal(doc.selections.length, 1);
+            equal(doc.selectedTexts()[0], 'alpha\nbeta\ngamma');
+            equal(doc.selections.primary.start, 0);
+            equal(doc.selections.primary.end, doc.text.utf8.length);
+          }
+        );
+      }
+    );
+
+    suite(
+      'multi-cursor operations and transactions',
+      () => {
+        test(
+          'addCursorAbove and addCursorBelow preserve preferredCol and edit simultaneously',
+          () => {
+            let doc = new CodeDocument('foo = 1\nbar = 2\nbaz = 3');
+            doc.setCursorAt(0, 3);
+            isTrue(doc.addCursorBelow());
+            isTrue(doc.addCursorBelow());
+            isFalse(doc.addCursorBelow());
+            equal(doc.selections.length, 3);
+
+            doc.insertText('_val');
+            equal(doc.text, 'foo_val = 1\nbar_val = 2\nbaz_val = 3');
+            equal(doc.selections.length, 3);
+            equal(
+              doc.lines.lineColAt(doc.selections[0].focus),
+              new LineCol(0, 7)
+            );
+            equal(
+              doc.lines.lineColAt(doc.selections[1].focus),
+              new LineCol(1, 7)
+            );
+            equal(
+              doc.lines.lineColAt(doc.selections[2].focus),
+              new LineCol(2, 7)
+            );
+
+            // addCursorAbove from bottom line
+            doc.setCursorAt(2, 3);
+            isTrue(doc.addCursorAbove());
+            equal(doc.selections.length, 2);
+            equal(
+              doc.lines.lineColAt(doc.selections[0].focus),
+              new LineCol(1, 3)
+            );
+            equal(
+              doc.lines.lineColAt(doc.selections[1].focus),
+              new LineCol(2, 3)
+            );
+          }
+        );
+
+        test(
+          'selectNextOccurrence selects word, wraps around, and handles adjacent matches',
+          () => {
+            let doc = new CodeDocument('let x = x + 1;\nreturn x;');
+            doc.setCursorAt(0, 8); // on second 'x'
+            isTrue(doc.selectNextOccurrence());
+            equal(doc.selections.length, 1);
+            equal(doc.selectedTexts()[0], 'x');
+            equal(doc.selections.primary.start, 8);
+
+            // Finds third 'x' on line 1
+            isTrue(doc.selectNextOccurrence());
+            equal(doc.selections.length, 2);
+            // Wraps to first 'x' at offset 4
+            isTrue(doc.selectNextOccurrence());
+            equal(doc.selections.length, 3);
+            // No more occurrences left
+            isFalse(doc.selectNextOccurrence());
+
+            doc.insertText('count');
+            equal(doc.text, 'let count = count + 1;\nreturn count;');
+
+            // Adjacent occurrences 'foofoo' stay distinct selections
+            let adj = new CodeDocument('foofoo');
+            adj.setSelections(
+              SelectionSet.single(new SelectionRange(0, 3, none))
+            );
+            isTrue(adj.selectNextOccurrence());
+            equal(adj.selections.length, 2);
+            adj.insertText('bar');
+            equal(adj.text, 'barbar');
+          }
+        );
+
+        test(
+          'multi-cursor backspace, deleteForward, and insertNewline adjust all offsets',
+          () => {
+            let doc = new CodeDocument('ab\ncd\nef');
+            doc.setSelections(
+              SelectionSet.normalize(
+                [
+                  SelectionRange.caret(1),
+                  SelectionRange.caret(4),
+                  SelectionRange.caret(7)
+                ]
+              )
+            );
+
+            doc.backspace();
+            equal(doc.text, 'b\nd\nf');
+            let offs = cursorOffsets(doc);
+            equal(offs[0], 0);
+            equal(offs[1], 2);
+            equal(offs[2], 4);
+
+            doc.deleteForward();
+            equal(doc.text, '\n\n');
+            equal(doc.selections.length, 3);
+
+            doc.insertText('Z');
+            equal(doc.text, 'Z\nZ\nZ');
+
+            // Auto-indent newline
+            let indented = new CodeDocument('  hello\n  world');
+            indented.setCursorAt(0, 7);
+            indented.addCursorBelow();
+            indented.insertNewline(true);
+            equal(indented.text, '  hello\n  \n  world\n  ');
+          }
+        );
+
+        test(
+          'multi-cursor backspace merges cursors that collide',
+          () => {
+            let doc = new CodeDocument('ab');
+            doc.setSelections(
+              SelectionSet.normalize(
+                [SelectionRange.caret(1), SelectionRange.caret(2)]
+              )
+            );
+            doc.backspace();
+            equal(doc.text, '');
+            equal(doc.selections.length, 1);
+            equal(doc.selections.primary.focus, 0);
+          }
+        );
+
+        test(
+          'word and line delete steps work cleanly',
+          () => {
+            let doc = new CodeDocument('hello world\nsecond line');
+            doc.setCursorAt(0, 11);
+            doc.backspace(DeleteStep.Word);
+            equal(doc.text, 'hello \nsecond line');
+            doc.backspace(DeleteStep.Line);
+            equal(doc.text, '\nsecond line');
+
+            doc.setCursorAt(1, 0);
+            doc.deleteForward(DeleteStep.Word);
+            equal(doc.text, '\n line');
+            doc.deleteForward(DeleteStep.Line);
+            equal(doc.text, '\n');
+          }
+        );
+
+        test(
+          'indentLines and dedentLines touch each line once and skip trailing col-0 line',
+          () => {
+            let doc = new CodeDocument('a\nb\nc', null, 2);
+            // Two cursors on line 0 plus one on line 2
+            doc.setSelections(
+              SelectionSet.normalize(
+                [
+                  SelectionRange.caret(0),
+                  SelectionRange.caret(1),
+                  SelectionRange.caret(4)
+                ]
+              )
+            );
+            doc.indentLines();
+            equal(doc.text, '  a\nb\n  c');
+            equal(doc.selections[0].focus, 2);
+            equal(doc.selections[1].focus, 3);
+            equal(doc.selections[2].focus, 8);
+
+            // Selection ending at col 0 of line 1 only indents line 0
+            doc.setSelections(
+              SelectionSet.single(new SelectionRange(0, 4, none))
+            );
+            doc.indentLines();
+            equal(doc.text, '    a\nb\n  c');
+
+            // Dedent removes up to tabSize spaces (or 1 tab)
+            doc.selectAll();
+            doc.dedentLines();
+            equal(doc.text, '  a\nb\nc');
+            doc.dedentLines();
+            equal(doc.text, 'a\nb\nc');
+
+            let tabbed = new CodeDocument('\tfoo\n   bar', null, 2);
+            tabbed.selectAll();
+            tabbed.dedentLines();
+            equal(tabbed.text, 'foo\n bar');
+          }
+        );
+      }
+    );
+
+    suite(
+      'undo and redo history',
+      () => {
+        test(
+          'coalesces consecutive character inserts and separates non-char edits',
+          () => {
+            let doc = new CodeDocument('');
+            isFalse(doc.canUndo);
+            isFalse(doc.canRedo);
+
+            doc.insertText('h');
+            doc.insertText('e');
+            doc.insertText('l');
+            doc.insertText('l');
+            doc.insertText('o');
+            equal(doc.text, 'hello');
+            isTrue(doc.canUndo);
+
+            // One undo reverts the entire coalesced typing run
+            isTrue(doc.undo());
+            equal(doc.text, '');
+            equal(doc.selections.primary.focus, 0);
+            isFalse(doc.canUndo);
+            isTrue(doc.canRedo);
+
+            // Redo restores the full run
+            isTrue(doc.redo());
+            equal(doc.text, 'hello');
+            equal(doc.selections.primary.focus, 5);
+            isFalse(doc.canRedo);
+
+            // Newline breaks coalescing, then second typing run is its own undo group
+            doc.insertNewline();
+            doc.insertText('w');
+            doc.insertText('o');
+            doc.insertText('r');
+            doc.insertText('l');
+            doc.insertText('d');
+            equal(doc.text, 'hello\nworld');
+
+            isTrue(doc.undo());
+            equal(doc.text, 'hello\n');
+            isTrue(doc.undo());
+            equal(doc.text, 'hello');
+
+            // New edit clears redo stack
+            doc.insertText('!');
+            isFalse(doc.canRedo);
+            equal(doc.text, 'hello!');
+          }
+        );
+
+        test(
+          'snaps mid-grapheme offsets to grapheme boundaries',
+          () => {
+            // '🇫🇮' is 8 UTF-8 bytes (two 4-byte regional indicators); 'e' + U+0301 is 3 bytes.
+            let combining = `🇫🇮e${String.fromCodePoint(0x0301)}x`;
+            equal(combining.utf8.length, 12);
+            let doc = new CodeDocument(combining);
+            doc.setCursor(4); // middle of flag emoji
+            equal(doc.selections.primary.focus, 0);
+            doc.setCursor(9); // between 'e' and combining acute accent
+            equal(doc.selections.primary.focus, 8);
+            doc.setCursor(11); // start of 'x'
+            equal(doc.selections.primary.focus, 11);
+          }
+        );
+
+        test(
+          'handles LineStart, LineEnd, DocumentStart, DocumentEnd, and collapseToPrimary',
+          () => {
+            let doc = new CodeDocument('first\nsecond\nthird');
+            doc.setCursorAt(1, 3);
+            doc.moveAll(MoveDirection.LineStart);
+            equal(
+              doc.lines.lineColAt(doc.selections.primary.focus),
+              new LineCol(1, 0)
+            );
+            doc.moveAll(MoveDirection.LineEnd);
+            equal(
+              doc.lines.lineColAt(doc.selections.primary.focus),
+              new LineCol(1, 6)
+            );
+            doc.moveAll(MoveDirection.DocumentStart);
+            equal(doc.selections.primary.focus, 0);
+            doc.moveAll(MoveDirection.DocumentEnd);
+            equal(doc.selections.primary.focus, doc.text.utf8.length);
+
+            doc.addCursorAt(0);
+            equal(doc.selections.length, 2);
+            doc.collapseToPrimary();
+            equal(doc.selections.length, 1);
+            equal(doc.selections.primary.focus, 0);
+          }
+        );
+
+        test(
+          'multi-cursor Unicode insert and boundary backspace at offset 0',
+          () => {
+            let doc = new CodeDocument('a\nb');
+            doc.setSelections(
+              SelectionSet.normalize(
+                [SelectionRange.caret(0), SelectionRange.caret(3)]
+              )
+            );
+            doc.insertText('🚀');
+            equal(doc.text, '🚀a\nb🚀');
+            equal(doc.selections[0].focus, 4);
+            equal(doc.selections[1].focus, 11);
+
+            // Cursor at 0 does not underflow while cursor 1 deletes full emoji
+            doc.setSelections(
+              SelectionSet.normalize(
+                [SelectionRange.caret(0), SelectionRange.caret(11)]
+              )
+            );
+            doc.backspace();
+            equal(doc.text, '🚀a\nb');
+            equal(doc.selections[0].focus, 0);
+            equal(doc.selections[1].focus, 7);
+          }
+        );
+
+        test(
+          'empty insertText with collapsed carets is a no-op and preserves undo/redo stacks',
+          () => {
+            let doc = new CodeDocument('abc');
+            doc.setCursor(3);
+            doc.insertText('d');
+            isTrue(doc.undo());
+            equal(doc.text, 'abc');
+            isFalse(doc.canUndo);
+            isTrue(doc.canRedo);
+
+            // Empty insert on collapsed caret must not push undo or clear redo
+            doc.insertText('');
+            equal(doc.text, 'abc');
+            isFalse(doc.canUndo);
+            isTrue(doc.canRedo);
+
+            // Empty insert on non-empty selection deletes the selection as expected
+            doc.selectAll();
+            doc.insertText('');
+            equal(doc.text, '');
+            isTrue(doc.canUndo);
+            isFalse(doc.canRedo);
+          }
+        );
+
+        test(
+          'breakUndoGroup and maxHistory bound history cleanly',
+          () => {
+            let doc = new CodeDocument('', null, 2, 2);
+            doc.insertText('a');
+            doc.breakUndoGroup();
+            doc.insertText('b');
+            doc.breakUndoGroup();
+            doc.insertText('c');
+            equal(doc.text, 'abc');
+
+            // Only last 2 undo states kept
+            isTrue(doc.undo());
+            equal(doc.text, 'ab');
+            isTrue(doc.undo());
+            equal(doc.text, 'a');
+            isFalse(doc.undo());
+          }
+        );
+
+        test(
+          'restores multi-cursor selections across undo and redo',
+          () => {
+            let doc = new CodeDocument('a\nb');
+            doc.setCursorAt(0, 1);
+            doc.addCursorBelow();
+            doc.insertText('1');
+            doc.insertText('2');
+            equal(doc.text, 'a12\nb12');
+            equal(doc.selections.length, 2);
+
+            isTrue(doc.undo());
+            equal(doc.text, 'a\nb');
+            equal(doc.selections.length, 2);
+            equal(doc.selections[0].focus, 1);
+            equal(doc.selections[1].focus, 3);
+
+            isTrue(doc.redo());
+            equal(doc.text, 'a12\nb12');
+            equal(doc.selections.length, 2);
+            equal(doc.selections[0].focus, 3);
+            equal(doc.selections[1].focus, 7);
+          }
+        );
+      }
+    );
+  }
+);

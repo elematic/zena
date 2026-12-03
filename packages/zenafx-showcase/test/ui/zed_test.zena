@@ -1,0 +1,353 @@
+/**
+ * Wave 4 Track C tests: Zed-style IDE Shell + Explorer & Settings workspace.
+ */
+
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {
+  Align,
+  Axis,
+  Box,
+  Style,
+  TemplateInstance,
+  View,
+  full,
+  ui,
+} from 'zenafx-ui';
+import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
+import {ThemeProvider} from 'zenafx-ui/tokens/provider';
+import {darkTheme, lightTheme} from 'zenafx-ui/tokens/theme';
+import {
+  ZedPreferences,
+  ZedWorkspaceMode,
+  findTokenSpan,
+} from '../../src/zed/data.zena';
+import {
+  ExplorerWorkspace,
+  PreferencesDialog,
+} from '../../src/zed/explorer_workspace.zena';
+import {ZedWorkbenchShell} from '../../src/zed/shell.zena';
+
+let rootFillStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+final class ThemeShell extends View {
+  #theme: Style;
+  #child: View;
+
+  new(theme: Style, child: View) : #theme = theme, #child = child, super() {}
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: rootFillStyle,
+
+      ThemeProvider(this.#theme) {
+        $(this.#child)
+      }
+    };
+  }
+}
+
+final class ExplorerTestShell extends View {
+  #explorer: ExplorerWorkspace;
+  #dialog: PreferencesDialog;
+
+  new(explorer: ExplorerWorkspace, dialog: PreferencesDialog) : #explorer = explorer, #dialog = dialog, super() {}
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: rootFillStyle,
+
+      ThemeProvider(lightTheme) {
+        $(this.#explorer)
+        $(this.#dialog)
+      }
+    };
+  }
+}
+
+let ideSuites = suite(
+  'Wave 4 Track C: Zed IDE Workbench',
+  () => {
+    test(
+      'TreeView opens files, CodeEditor supports multi-cursor & wavy diagnostics, and DataTable/TerminalView/CommandPalette work together',
+      async (): Future<void> => {
+        let section = new ZedWorkbenchShell(ZedWorkspaceMode.Ide);
+        let shell = new ThemeShell(darkTheme, section);
+        let host = await TestHost.mount(
+          shell,
+          { width: 1280 as u32, height: 800 as u32 }
+        );
+
+        let ide = section.ide;
+        isTrue(
+          ide.activeFileId == 'src/main.zena',
+          `expected initial src/main.zena, got ${ide.activeFileId}`
+        );
+        isTrue(
+          ide.editor.diagnostics.length == 3,
+          'main.zena should carry 3 wavy diagnostics'
+        );
+        isTrue(
+          host.findText('Ln 4, Col 39').length > 0,
+          'StatusBar should show initial caret location'
+        );
+
+        // 1. Open zena-package.json from Project TreeView -> updates editor, breadcrumbs, badge, and status bar
+        await host.clickText('zena-package.json', true);
+        await host.settle();
+        isTrue(
+          ide.activeFileId == 'zena-package.json',
+          `expected zena-package.json after click, got ${ide.activeFileId}`
+        );
+        isTrue(
+          host.findText('JSON').length > 0,
+          'Breadcrumbs language badge and StatusBar update to JSON'
+        );
+
+        // 2. Switch back to src/main.zena, select both `appName` occurrences (multi-cursor), type, verify 2 cursors + save clears dirty
+        ide.openFile('src/main.zena', 0);
+        await host.settle();
+        let ed = ide.editor;
+        isTrue(ed.focus(), 'CodeEditor should accept focus');
+        let (appOff, _) = findTokenSpan(ed.value, 'appName');
+        isTrue(appOff > 0, 'main.zena should contain appName');
+        ed.document.setCursor(appOff);
+        isTrue(
+          ed.selectNextOccurrence(),
+          'selectNextOccurrence selects first appName'
+        );
+        isTrue(
+          ed.selectNextOccurrence(),
+          'selectNextOccurrence adds second appName cursor'
+        );
+        await host.settle();
+        isTrue(ed.selections.length == 2, 'CodeEditor should track 2 cursors');
+        isTrue(
+          host.findText('(2 cursors)').length > 0,
+          'StatusBar displays multi-cursor count'
+        );
+        await host.typeText('wsName');
+        await host.settle();
+        isTrue(
+          ed.value.contains('wsName'),
+          'Typing with 2 cursors updates buffer text'
+        );
+
+        // Collapse multi-cursor with Escape and save via IdeWorkspace
+        await host.pressKey('Escape');
+        await host.settle();
+        isTrue(ed.selections.length == 1, 'Escape collapses extra cursors');
+        ide.saveActiveFile();
+        await host.settle();
+
+        // 3. Filter Problems DataTable to Errors and click a diagnostic row to jump
+        await host.clickText('Errors', true);
+        await host.settle();
+        let tbl = ide.problemsTable;
+        isTrue(
+          tbl.visibleRowCount == 2,
+          `expected 2 filtered error rows, got ${tbl.visibleRowCount}`
+        );
+        isTrue(
+          host.findText('[Z104]').length == 0,
+          'Errors filter should exclude Warning diagnostics'
+        );
+        await host.clickText('[Z208]');
+        await host.settle();
+        isTrue(
+          ide.activeFileId == 'src/main.zena',
+          `expected src/main.zena after diag click, got ${ide.activeFileId}`
+        );
+        isTrue(
+          ide.cursorLine == 6,
+          `expected cursorLine 6 after [Z208] jump, got ${ide.cursorLine}`
+        );
+
+        // 4. Switch bottom Tabs to Console and execute a command in TerminalView
+        await host.clickText('Console', true);
+        await host.settle();
+        await host.clickText('zed>');
+        await host.typeText('help');
+        await host.pressKey('Enter');
+        await host.settle();
+        isTrue(
+          host.findText('Commands: help, status').length > 0,
+          'TerminalView processes interactive command and prints output'
+        );
+
+        // 5. Open local CommandPalette via Commands button and switch to Explorer & Settings
+        await host.clickText('Commands', true);
+        await host.settle();
+        isTrue(
+          host.findText('Switch to Explorer & Settings').length > 0,
+          'Zed CommandPalette renders workspace commands'
+        );
+        await host.clickText('Switch to Explorer & Settings', true);
+        await host.settle();
+        isTrue(
+          section.mode == ZedWorkspaceMode.Explorer,
+          'CommandPalette action switches ZedSection to Explorer mode'
+        );
+
+        host.unmount();
+      }
+    );
+  }
+);
+
+let explorerSuites = suite(
+  'Wave 4 Track C: Zed Explorer & Settings',
+  () => {
+    test(
+      'ExplorerWorkspace navigates MillerColumns, updates preview, triggers ContextMenu, and saves PreferencesDialog',
+      async (): Future<void> => {
+        let prefs = new ZedPreferences();
+        var lastToast = '';
+        var openedFileId = '';
+        var openPrefsCount = 0;
+        var explorerRef: ExplorerWorkspace | null = null;
+
+        let explorer = new ExplorerWorkspace(
+          prefs,
+          (title, desc) => {
+            lastToast = if (desc != null) `${title}: ${desc}` else title;
+          },
+          (fid) => {
+            openedFileId = fid;
+          },
+          () => {
+            openPrefsCount += 1;
+          }
+        );
+        explorerRef = explorer;
+
+        let dlg = new PreferencesDialog(
+          prefs,
+          (updated) => {
+            if (explorerRef != null) {
+              explorerRef.applyPreferences(updated);
+            }
+          },
+          (title, desc) => {
+            lastToast = if (desc != null) `${title}: ${desc}` else title;
+          }
+        );
+
+        let shell = new ExplorerTestShell(explorer, dlg);
+        let host = await TestHost.mount(
+          shell,
+          { width: 1200 as u32, height: 760 as u32 }
+        );
+
+        // 1. Initial 4-column MillerColumns path -> Open in IDE button
+        let mc = explorer.miller;
+        equal(mc.columnCount, 4);
+        let pn = mc.previewNode;
+        isTrue(pn != null, 'initial MillerColumns preview should be populated');
+        if (pn != null) {
+          equal(pn.id, 'exp:main');
+        }
+        isTrue(
+          host.findText('main.zena').length > 0,
+          'initial preview renders main.zena'
+        );
+        await host.clickText('Open in IDE', true);
+        await host.settle();
+        equal(openedFileId, 'src/main.zena');
+
+        // 2. Navigate to Mail -> Inbox -> PR #418
+        mc.select(0, 1);
+        mc.select(1, 0);
+        mc.select(2, 0);
+        await host.settle();
+        isTrue(
+          host.findText('PR #418: Wave 3 Controls Ready').length > 0,
+          'preview updates on MillerColumns select'
+        );
+
+        // 3. Navigate to Settings -> Editor & Typography -> Inspect button & ContextMenu
+        mc.select(0, 2);
+        mc.select(1, 0);
+        await host.settle();
+        await host.clickText('Inspect', true);
+        await host.settle();
+        isTrue(
+          lastToast.contains('Inspect'),
+          'Inspect action emits toast feedback'
+        );
+
+        // Open ContextMenu via Shift+F10 and select Rename
+        let ctxNodes = host.findRole('group');
+        isTrue(
+          ctxNodes.length > 0,
+          'MillerColumns group should exist for context menu'
+        );
+        await host.clickRect(ctxNodes[0]);
+        await host.pressKey('F10', { shift: true });
+        await host.settle();
+        if (host.findText('Rename', true).length > 0) {
+          await host.clickText('Rename', true);
+          await host.settle();
+          isTrue(
+            lastToast.contains('Rename'),
+            'ContextMenu Rename emits toast'
+          );
+        }
+
+        // 4. Open PreferencesDialog, verify FormModel validation, update controls, and save
+        dlg.open();
+        await host.settle();
+        isTrue(dlg.isOpen, 'PreferencesDialog opens');
+        isTrue(
+          host.findText('Workbench Preferences').length > 0,
+          'Dialog title should be visible'
+        );
+
+        let textbox = host.getByRole('textbox');
+        await host.clickRect(textbox);
+        await host.pressKey('a', { control: true });
+        await host.pressKey('Backspace');
+        await host.settle();
+        let failedSave = dlg.save();
+        await host.settle();
+        isFalse(
+          failedSave,
+          'Empty workspaceName should fail FormModel validation'
+        );
+        isTrue(
+          host.findText('Workspace name is required').length > 0,
+          'FormField renders validation error'
+        );
+
+        // Restore valid name and save
+        await host.typeText('zena-ide-custom');
+        await host.settle();
+        let savedOk = dlg.save();
+        await host.settle();
+        isTrue(savedOk, 'Valid workspaceName should save and close dialog');
+        isFalse(dlg.isOpen, 'Dialog closes on valid save');
+        equal(prefs.workspaceName, 'zena-ide-custom');
+        isTrue(
+          lastToast.contains('Preferences saved'),
+          'Saving preferences triggers toast'
+        );
+        isTrue(
+          host.findText('zena-ide-custom · zed').length > 0,
+          'Explorer badge updates reactively after saving Preferences'
+        );
+        equal(openPrefsCount, 0);
+
+        host.unmount();
+      }
+    );
+  }
+);
+
+export async function main(): Future<void> {
+  await runUiTests([ideSuites, explorerSuites]);
+}

@@ -1,0 +1,775 @@
+/**
+ * In-process Zena UI tests for Wave 3 Category 1 Text & Content Views over
+ * `TestHost`, verifying semantic roles/levels, single-node `TextSpan`
+ * syntax-highlighted `CodeBlock` + copy button, inline `Flow` `Link` click and
+ * `Cmd+click`, `Badge`/`Tag` tones and removal, `Callout`/`Alert` live regions,
+ * `MarkdownView` AST rendering, and a Light/Dark Prose Specimen Board PNG.
+ */
+
+import {suite, test} from 'zena:test';
+import {equal, greater, isFalse, isTrue} from 'zena:assert';
+import {none, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  LiveRegion,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  full,
+  pct,
+  px,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {
+  borderSubtle,
+  borderWidth,
+  darkTheme,
+  fontSizeMd,
+  fontSizeXs,
+  lightTheme,
+  radiusLg,
+  surfaceChrome,
+  surfaceRaised,
+  textMuted,
+  textPrimary,
+} from 'zenafx-ui/tokens/theme';
+import {ThemeProvider} from 'zenafx-ui/tokens/provider';
+import {iconCheck, iconSparkles} from 'zenafx-ui/icons/paths';
+import {
+  Blockquote,
+  BulletList,
+  DescriptionDetails,
+  DescriptionList,
+  DescriptionTerm,
+  Divider,
+  DividerOrientation,
+  Heading,
+  ListItem,
+  OrderedList,
+  Paragraph,
+} from 'zenafx-ui/views/text/prose';
+import {CodeBlock} from 'zenafx-ui/views/text/code_block';
+import {
+  Emphasis,
+  InlineCode,
+  Link,
+  Strike,
+  Strong,
+  Underline,
+} from 'zenafx-ui/views/text/inline';
+import {
+  Alert,
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  Callout,
+  CalloutTone,
+  SemanticTone,
+  Tag,
+} from 'zenafx-ui/views/text/callout';
+import {MarkdownView} from 'zenafx-ui/views/text/markdown_view';
+import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
+
+final class ProseAndListsHarness extends View {
+  build(): TemplateInstance {
+    return @ui ThemeProvider {
+      theme: lightTheme,
+      style: Style {
+        width: px(640.0),
+        height: full,
+        padding: { all: 16.0 },
+        axis: Axis.Column,
+        align: Align.Stretch,
+        gap: 8.0
+      },
+
+      Heading('Level 1', 1) {}
+      Heading('Level 2', 2) {}
+      Heading('Level 3', 3) {}
+      Heading('Level 4', 4) {}
+      Heading('Level 5', 5) {}
+      Heading('Level 6', 6) {}
+      Paragraph('Body prose paragraph.') {}
+      Blockquote('Quoted callout text.') {}
+      Divider {}
+      Divider(DividerOrientation.Horizontal, 'Section') {}
+      Box {
+        style: Style {
+          axis: Axis.Row,
+          align: Align.Center,
+          gap: 8.0,
+          height: px(24.0)
+        },
+
+        Text('Left') {}
+        Divider(DividerOrientation.Vertical) {}
+        Text('Right') {}
+      }
+      BulletList {
+        ListItem('Root bullet', null, 0) {}
+        ListItem('Nested bullet', null, 1) {}
+        ListItem('Done task', null, 0, some(true)) {}
+        ListItem('Open task', null, 0, some(false)) {}
+      }
+      OrderedList(3) {
+        ListItem('Third item') {}
+        ListItem('Fourth item') {}
+      }
+      DescriptionList {
+        DescriptionTerm('Term A') {}
+        DescriptionDetails('Details for term A.') {}
+      }
+    };
+  }
+}
+
+final class CodeBlockHarness extends View {
+  var copiedText: String = '';
+  var copyCount: i32 = 0;
+  @signal var snippet: String = 'let count = 42;';
+
+  build(): TemplateInstance {
+    return @ui ThemeProvider {
+      theme: lightTheme,
+      style: Style {
+        width: px(640.0),
+        height: full,
+        padding: { all: 16.0 },
+        axis: Axis.Column,
+        align: Align.Stretch
+      },
+
+      CodeBlock {
+        code: $(this.snippet),
+        language: 'zena',
+        onCopy: (code) => {
+          this.copiedText = code;
+          this.copyCount += 1;
+        }
+      }
+    };
+  }
+}
+
+final class InlineFlowLinkHarness extends View {
+  var lastUrl: String = '';
+  var lastNewTab: boolean = false;
+  var activateCount: i32 = 0;
+  var disabledClicks: i32 = 0;
+
+  build(): TemplateInstance {
+    return @ui ThemeProvider {
+      theme: lightTheme,
+      style: Style {
+        width: full,
+        height: full,
+        padding: { all: 16.0 },
+        axis: Axis.Column,
+        align: Align.Stretch,
+        gap: 10.0
+      },
+
+      Paragraph {
+        Text('Read ') {}
+        Strong('bold') {}
+        Text(', ') {}
+        Emphasis('italic') {}
+        Text(', ') {}
+        Underline('underlined') {}
+        Text(', ') {}
+        Strike('old') {}
+        Text(', ') {}
+        InlineCode('let x = 1') {}
+        Text(', and ') {}
+        Link(
+          'Zena Docs',
+          'https://zena-lang.dev',
+          (url, newTab) => {
+            this.lastUrl = url;
+            this.lastNewTab = newTab;
+            this.activateCount += 1;
+          },
+          null,
+          true
+        ) {}
+        Text(' or ') {}
+        Link(
+          'Disabled Link',
+          'https://example.com',
+          (url, newTab) => {
+            this.disabledClicks += 1;
+          },
+          null,
+          false,
+          true
+        ) {}
+        Text('.') {}
+      }
+    };
+  }
+}
+
+final class MarkersAndCalloutsHarness extends View {
+  var removedCount: i32 = 0;
+  var pressedCount: i32 = 0;
+  var dismissedCount: i32 = 0;
+  @signal var alertBody: String = 'Initial polite status';
+
+  build(): TemplateInstance {
+    return @ui ThemeProvider {
+      theme: lightTheme,
+      style: Style {
+        width: full,
+        height: full,
+        padding: { all: 16.0 },
+        axis: Axis.Column,
+        align: Align.Stretch,
+        gap: 10.0
+      },
+
+      Box {
+        style: Style { axis: Axis.Row, align: Align.Center, gap: 8.0 },
+
+        Badge('Stable', SemanticTone.Success, BadgeVariant.Solid) {}
+        Badge('Beta', SemanticTone.Accent, BadgeVariant.Soft) {}
+        Badge('Draft', SemanticTone.Neutral, BadgeVariant.Outline) {}
+        Tag {
+          label: 'design-system',
+          tone: SemanticTone.Accent,
+          variant: BadgeVariant.Soft,
+          removable: true,
+          onPress: () => {
+            this.pressedCount += 1;
+          },
+          onRemove: () => {
+            this.removedCount += 1;
+          }
+        }
+      }
+      Callout {
+        title: 'Build Notice',
+        body: $(this.alertBody),
+        tone: CalloutTone.Info,
+        live: LiveRegion.Polite,
+        onDismiss: () => {
+          this.dismissedCount += 1;
+        }
+      }
+      Alert {
+        title: 'Syntax Error',
+        body: 'Unexpected token on line 12.',
+        tone: CalloutTone.Danger
+      }
+    };
+  }
+}
+
+final class MarkdownHarness extends View {
+  @signal var source: String = '# Notes\n\nParagraph with **strong**, *em*, `code`, [Guide](https://zena-lang.dev), [[Architecture|Arch]], and #design.\n\n> Quoted note\n\n```zena\nlet ok = true;\n```\n\n- [x] Shipped\n- [ ] Pending\n\n4. Step four\n5. Step five\n\n---';
+  var lastLink: String = '';
+  var lastWiki: String = '';
+  var lastTag: String = '';
+  var copiedCode: String = '';
+
+  build(): TemplateInstance {
+    return @ui ThemeProvider {
+      theme: lightTheme,
+      style: Style {
+        width: px(640.0),
+        height: full,
+        padding: { all: 16.0 },
+        axis: Axis.Column,
+        align: Align.Stretch
+      },
+
+      MarkdownView {
+        source: $(this.source),
+        onLinkActivate: (url, _) => {
+          this.lastLink = url;
+        },
+        onWikiLinkActivate: (target, _, _) => {
+          this.lastWiki = target;
+        },
+        onTagClick: (tag) => {
+          this.lastTag = tag;
+        },
+        onCopyCode: (code) => {
+          this.copiedCode = code;
+        }
+      }
+    };
+  }
+}
+
+let splitBoardStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Row,
+  align: Align.Stretch
+};
+
+let halfPaneStyle = Style {
+  width: pct(50.0),
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let paneHeaderStyle = Style {
+  width: full,
+  padding: { x: 18.0, y: 12.0 },
+  gap: 2.0,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceChrome)
+};
+
+let hairlineStyle = Style {
+  width: full,
+  height: px(1.0),
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+let paneBodyStyle = Style {
+  width: full,
+  grow: 1.0,
+  padding: { x: 16.0, y: 12.0 },
+  gap: 10.0,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let cardStyle = Style {
+  width: full,
+  padding: { x: 14.0, y: 10.0 },
+  gap: 8.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusLg)
+};
+
+let rowWrapStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 8.0,
+  shrink: 0.0
+};
+
+let paneTitleStyle = Style {
+  fontWeight: 600,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeMd)
+};
+
+let mutedCaptionStyle = Style {
+  fontWeight: 500,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+final class ProseSpecimenColumn extends View {
+  #title: String;
+
+  new(title: String) : #title = title, super() {}
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        width: full,
+        height: full,
+        axis: Axis.Column,
+        align: Align.Stretch
+      },
+
+      Box {
+        style: paneHeaderStyle,
+
+        Text(this.#title) { style: paneTitleStyle }
+        Text(
+          'Headings, inline Flow, lists, CodeBlock spans, Badges, Tags & Callouts'
+        ) { style: mutedCaptionStyle }
+      }
+      Box { style: hairlineStyle }
+      Box {
+        style: paneBodyStyle,
+
+        Box {
+          style: cardStyle,
+
+          Text('TYPOGRAPHY & INLINE FLOW') { style: mutedCaptionStyle }
+          Heading('Prose & Documentation', 2) {}
+          Heading('Section Overview', 4) {}
+          Paragraph {
+            Text('Compose ') {}
+            Strong('bold') {}
+            Text(', ') {}
+            Emphasis('italic') {}
+            Text(', ') {}
+            Underline('underlined') {}
+            Text(', ') {}
+            Strike('deprecated') {}
+            Text(', ') {}
+            InlineCode('TextSpan') {}
+            Text(', and ') {}
+            Link('external docs', 'https://zena-lang.dev', null, null, true) {}
+            Text(' inside a single wrapped Flow.') {}
+          }
+          Blockquote(
+            'Single-node TextSpan rendering avoids child box allocation per syntax token.'
+          ) {}
+        }
+        Box {
+          style: cardStyle,
+
+          Text('LISTS, DESCRIPTION & DIVIDERS') { style: mutedCaptionStyle }
+          BulletList {
+            ListItem('Root bullet item', null, 0) {}
+            ListItem('Indented sub-item', null, 1) {}
+            ListItem('Completed task item', null, 0, some(true)) {}
+          }
+          OrderedList(3) {
+            ListItem('Third step (custom start)') {}
+            ListItem('Fourth step (auto-numbered)') {}
+          }
+          Divider(DividerOrientation.Horizontal, 'Metadata') {}
+          DescriptionList {
+            DescriptionTerm('Render target') {}
+            DescriptionDetails(
+              'WasmGC component over taffy, parley, and vello_cpu.'
+            ) {}
+          }
+        }
+        CodeBlock {
+          code: 'let rate = 42;\nfunction greet(name: String) {\n  return `hi ${name}`;\n}',
+          language: 'zena',
+          onCopy: (code) => {}
+        }
+        Box {
+          style: cardStyle,
+
+          Text('BADGES, TAGS & CALLOUTS') { style: mutedCaptionStyle }
+          Box {
+            style: rowWrapStyle,
+
+            Badge(
+              'Solid',
+              SemanticTone.Accent,
+              BadgeVariant.Solid,
+              BadgeSize.Sm
+            ) {}
+            Badge(
+              'Verified',
+              SemanticTone.Success,
+              BadgeVariant.Soft,
+              BadgeSize.Sm,
+              iconCheck
+            ) {}
+            Badge(
+              'Warning',
+              SemanticTone.Warning,
+              BadgeVariant.Outline,
+              BadgeSize.Sm
+            ) {}
+            Tag(
+              'zenafx-ui',
+              SemanticTone.Accent,
+              BadgeVariant.Soft,
+              BadgeSize.Md,
+              iconSparkles,
+              true
+            ) {}
+            Tag(
+              'danger',
+              SemanticTone.Danger,
+              BadgeVariant.Outline,
+              BadgeSize.Md
+            ) {}
+          }
+          Callout {
+            title: 'Info Callout',
+            body: 'Uses semantic IntentTokens and Role.Status for polite updates.',
+            tone: CalloutTone.Info,
+            live: LiveRegion.Polite
+          }
+          Alert {
+            title: 'Critical Alert',
+            body: 'Defaults to Role.Alert and LiveRegion.Assertive for danger.',
+            tone: CalloutTone.Danger
+          }
+        }
+      }
+    };
+  }
+}
+
+final class ProseSpecimenBoard extends View {
+  build(): TemplateInstance {
+    return @ui Box {
+      style: splitBoardStyle,
+
+      ThemeProvider(lightTheme, none, halfPaneStyle) {
+        ProseSpecimenColumn('Light Theme — Text & Content Views') {}
+      }
+      ThemeProvider(darkTheme, none, halfPaneStyle) {
+        ProseSpecimenColumn('Dark Theme — Text & Content Views') {}
+      }
+    };
+  }
+}
+
+let tests = suite(
+  'Text & Content Views',
+  () => {
+    test(
+      'Heading roles/levels, lists with custom start & depth, description list, and dividers',
+      async () => {
+        let view = new ProseAndListsHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 640 as u32, height: 780 as u32 }
+        );
+
+        let headings = host.findRole('heading');
+        equal(headings.length, 6);
+
+        let json = host.inspectJson();
+        isTrue(json.contains('"role":"heading"'));
+        isTrue(json.contains('"level":1'));
+        isTrue(json.contains('"level":2'));
+        isTrue(json.contains('"level":3'));
+        isTrue(json.contains('"level":4'));
+        isTrue(json.contains('"level":5'));
+        isTrue(json.contains('"level":6'));
+        isTrue(json.contains('"role":"separator"'));
+        isTrue(json.contains('"role":"list"'));
+        isTrue(json.contains('"role":"listitem"'));
+
+        let snap = host.sceneSnapshot();
+        isTrue(snap.contains('3.'));
+        isTrue(snap.contains('4.'));
+        isTrue(snap.contains('Section'));
+
+        let rootBullet = host.getByText('Root bullet', true);
+        let nestedBullet = host.getByText('Nested bullet', true);
+        isTrue(
+          nestedBullet.x > rootBullet.x,
+          `nested bullet x (${nestedBullet.x}) should indent past root (${rootBullet.x})`
+        );
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'CodeBlock renders syntax tokens on a single Text node and handles copy button',
+      async () => {
+        let view = new CodeBlockHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 540 as u32, height: 220 as u32 }
+        );
+
+        // Single Text node for the entire code snippet (zero per-token Text nodes)
+        let codeNodes = host.findText('let count = 42;', false);
+        equal(codeNodes.length, 1);
+
+        let snap = host.sceneSnapshot();
+        isTrue(snap.contains('zena'));
+        isTrue(snap.contains('Copy'));
+
+        // Click Copy button
+        await host.clickText('Copy', true);
+        await host.settle();
+        equal(view.copyCount, 1);
+        equal(view.copiedText, 'let count = 42;');
+        isTrue(host.sceneSnapshot().contains('Copied'));
+
+        // Update code reactively and activate Copy via keyboard Enter
+        view.snippet = 'let next = 99;';
+        await host.settle();
+        isTrue(host.sceneSnapshot().contains('Copy'));
+        let copyRect = host.getByText('Copy', true);
+        await host.clickRect(copyRect);
+        await host.settle();
+        equal(view.copyCount, 2);
+        equal(view.copiedText, 'let next = 99;');
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'inline Flow Link supports click, Cmd+click, Enter activation, and disabled guard',
+      async () => {
+        let view = new InlineFlowLinkHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 640 as u32, height: 220 as u32 }
+        );
+
+        // Also check T3 without logs
+        let links = host.findRole('link');
+        equal(links.length, 2);
+        isTrue(host.sceneSnapshot().contains('Zena Docs ↗'));
+
+        // Plain click on active Link
+        await host.clickRect(links[0]);
+        await host.settle();
+        equal(view.activateCount, 1);
+        equal(view.lastUrl, 'https://zena-lang.dev');
+        isFalse(view.lastNewTab);
+
+        // Cmd+click sets newTab = true
+        host.setModifiers({ meta: true });
+        await host.clickRect(links[0]);
+        await host.settle();
+        host.setModifiers({});
+        equal(view.activateCount, 2);
+        isTrue(view.lastNewTab);
+
+        // Enter key while focused activates Link
+        await host.pressKey('Enter');
+        await host.settle();
+        equal(view.activateCount, 3);
+        isFalse(view.lastNewTab);
+
+        // Disabled link ignores clicks
+        await host.clickRect(links[1]);
+        await host.settle();
+        equal(view.disabledClicks, 0);
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'Badge tones, Tag removal, and Callout/Alert live regions work end-to-end',
+      async () => {
+        let view = new MarkersAndCalloutsHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 620 as u32, height: 340 as u32 }
+        );
+
+        let json = host.inspectJson();
+        isTrue(json.contains('"role":"status"'));
+        isTrue(json.contains('"role":"alert"'));
+        isTrue(json.contains('"live":"polite"'));
+        isTrue(json.contains('"live":"assertive"'));
+
+        // Click Tag body then Tag remove button
+        await host.clickText('design-system', true);
+        await host.settle();
+        equal(view.pressedCount, 1);
+
+        let removeBtn = host.findRole('button');
+        // BFS button order: [0] Tag body, [1] Callout dismiss, [2] Tag remove
+        equal(removeBtn.length, 3);
+        await host.clickRect(removeBtn[2]);
+        await host.settle();
+        equal(view.removedCount, 1);
+
+        // Dismiss Callout
+        await host.clickRect(removeBtn[1]);
+        await host.settle();
+        equal(view.dismissedCount, 1);
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'MarkdownView renders AST blocks, inline links/wiki-links/tags, and updates reactively',
+      async () => {
+        let view = new MarkdownHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 640 as u32, height: 640 as u32 }
+        );
+
+        let snap = host.sceneSnapshot();
+        isTrue(snap.contains('Notes'));
+        isTrue(snap.contains('Quoted note'));
+        isTrue(snap.contains('let ok = true;'));
+        isTrue(snap.contains('4.'));
+        isTrue(snap.contains('5.'));
+
+        let links = host.findRole('link');
+        equal(links.length, 3);
+
+        await host.clickRect(links[0]);
+        await host.settle();
+        equal(view.lastLink, 'https://zena-lang.dev');
+
+        await host.clickRect(links[1]);
+        await host.settle();
+        equal(view.lastWiki, 'Architecture');
+
+        await host.clickRect(links[2]);
+        await host.settle();
+        equal(view.lastTag, 'design');
+
+        // Reactive document update
+        view.source = '## Updated Title\n\nFresh paragraph.';
+        await host.settle();
+        let snap2 = host.sceneSnapshot();
+        isTrue(snap2.contains('Updated Title'));
+        isTrue(snap2.contains('Fresh paragraph.'));
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'renders Light and Dark Prose Specimen Board and captures screenshot',
+      async () => {
+        let board = new ProseSpecimenBoard();
+        let host = await TestHost.mount(
+          board,
+          { width: 1160 as u32, height: 960 as u32 }
+        );
+
+        let snap = host.sceneSnapshot();
+        isTrue(snap.contains('Light Theme'));
+        isTrue(snap.contains('Dark Theme'));
+        isTrue(snap.contains('Prose & Documentation'));
+        isTrue(snap.contains('Info Callout'));
+        isTrue(snap.contains('Critical Alert'));
+
+        let saved = host.screenshot('out/text_views.png');
+        isTrue(saved.contains('text_views.png'));
+
+        let m = host.metrics();
+        greater(m.quads as i32, 30);
+        greater(m.glyphRuns as i32, 30);
+
+        host.unmount();
+      }
+    );
+  }
+);
+
+export async function main(): Future<void> {
+  await runUiTests([tests]);
+}

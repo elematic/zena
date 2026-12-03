@@ -1,0 +1,800 @@
+/**
+ * Button-triggered dropdown menu (`MenuButton`) and split-button variant
+ * combining a primary action trigger with an anchored `MenuPanel` on
+ * `OverlayTier.Menu`.
+ */
+
+import {Option, none, some} from 'zena:core';
+import {Effect, signal, unowned} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  Cursor,
+  FlagAttribute,
+  Justify,
+  KeyAnswer,
+  KeyEvent,
+  Overflow,
+  OverlayAnchor,
+  OverlayDismissReason,
+  OverlayHandle,
+  OverlaySpec,
+  OverlayTier,
+  Placement,
+  Role,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  WhiteSpace,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  disabled,
+  expanded,
+  focused,
+  gte,
+  hovered,
+  lte,
+  openOverlay,
+  outlineColorProp,
+  outlineOffsetProp,
+  outlineWidthProp,
+  prefersHighContrast,
+  pressed,
+  px,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {Platform} from '../../interaction.zena';
+import {
+  Density,
+  controlHeightMd,
+  densityStyle,
+} from '../../tokens/density.zena';
+import {
+  accentFillSolid,
+  accentFillSolidActive,
+  accentFillSolidHover,
+  accentTextOnSolid,
+  borderDefault,
+  borderFocus,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  focusRingOffset,
+  focusRingWidth,
+  fontSizeSm,
+  neutralFillGhost,
+  neutralFillSoft,
+  neutralFillSubtle,
+  radiusMd,
+  surfaceRaised,
+  systemTheme,
+  textDisabled,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {iconChevronDown} from '../../icons/paths.zena';
+import {Icon, IconSize, IconSource} from '../media/icon.zena';
+import {MenuEntry, MenuPanel} from './menu.zena';
+
+/** Visual variant for `MenuButton`. */
+export enum MenuButtonVariant {
+  Default,
+  Primary,
+  Ghost
+}
+
+let buttonTriggerBaseStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.Center,
+  gap: 6.0,
+  padding: { x: 12.0, y: 6.0 },
+  shrink: 0.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderDefault)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+  useProp(textColorProp, textPrimary)
+  When(hovered) {
+    useProp(backgroundProp, neutralFillSubtle)
+    useProp(borderColorProp, borderStrong)
+  }
+  When(pressed) {
+    useProp(backgroundProp, neutralFillSoft)
+  }
+  When(expanded) {
+    useProp(backgroundProp, neutralFillSoft)
+  }
+  When(focused) {
+    useProp(outlineWidthProp, focusRingWidth)
+    useProp(outlineColorProp, borderFocus)
+    useProp(outlineOffsetProp, focusRingOffset)
+  }
+  When(disabled) {
+    cursor: Cursor.Default,
+    opacity: 0.6,
+
+    useProp(backgroundProp, surfaceRaised)
+    useProp(borderColorProp, borderSubtle)
+    useProp(textColorProp, textDisabled)
+  }
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 8.0, y: 4.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 14.0, y: 8.0 } }
+};
+
+let buttonTriggerPrimaryStyle = Style {
+  ...buttonTriggerBaseStyle,
+
+  useProp(backgroundProp, accentFillSolid)
+  useProp(borderColorProp, accentFillSolid)
+  useProp(textColorProp, accentTextOnSolid)
+  When(hovered) {
+    useProp(backgroundProp, accentFillSolidHover)
+    useProp(borderColorProp, accentFillSolidHover)
+  }
+  When(pressed) {
+    useProp(backgroundProp, accentFillSolidActive)
+    useProp(borderColorProp, accentFillSolidActive)
+  }
+  When(expanded) {
+    useProp(backgroundProp, accentFillSolidActive)
+  }
+};
+
+let buttonTriggerGhostStyle = Style {
+  ...buttonTriggerBaseStyle,
+  borderWidth: 0.0,
+
+  useProp(backgroundProp, neutralFillGhost)
+  When(hovered) {
+    useProp(backgroundProp, neutralFillSubtle)
+  }
+  When(pressed) {
+    useProp(backgroundProp, neutralFillSoft)
+  }
+  When(expanded) {
+    useProp(backgroundProp, neutralFillSoft)
+  }
+};
+
+let splitGroupStyle = Style {
+  axis: Axis.Row,
+  align: Align.Stretch,
+  shrink: 0.0,
+  overflowX: Overflow.Hidden,
+
+  useProp(borderColorProp, borderDefault)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let splitSegmentBaseStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.Center,
+  gap: 6.0,
+  padding: { x: 11.0, y: 6.0 },
+  shrink: 0.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(textColorProp, textPrimary)
+  When(hovered) {
+    useProp(backgroundProp, neutralFillSubtle)
+  }
+  When(pressed) {
+    useProp(backgroundProp, neutralFillSoft)
+  }
+  When(focused) {
+    useProp(outlineWidthProp, focusRingWidth)
+    useProp(outlineColorProp, borderFocus)
+  }
+  When(disabled) {
+    cursor: Cursor.Default,
+    opacity: 0.6,
+
+    useProp(textColorProp, textDisabled)
+  }
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 8.0, y: 4.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 14.0, y: 8.0 } }
+};
+
+let splitChevronSegmentStyle = Style {
+  ...splitSegmentBaseStyle,
+  padding: { x: 8.0, y: 6.0 },
+
+  When(expanded) {
+    useProp(backgroundProp, neutralFillSoft)
+  }
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 6.0, y: 4.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 10.0, y: 8.0 } }
+};
+
+let splitPrimarySegmentStyle = Style {
+  ...splitSegmentBaseStyle,
+
+  useProp(backgroundProp, accentFillSolid)
+  useProp(textColorProp, accentTextOnSolid)
+  When(hovered) {
+    useProp(backgroundProp, accentFillSolidHover)
+  }
+  When(pressed) {
+    useProp(backgroundProp, accentFillSolidActive)
+  }
+};
+
+let splitPrimaryChevronStyle = Style {
+  ...splitChevronSegmentStyle,
+
+  useProp(backgroundProp, accentFillSolid)
+  useProp(textColorProp, accentTextOnSolid)
+  When(hovered) {
+    useProp(backgroundProp, accentFillSolidHover)
+  }
+  When(pressed) {
+    useProp(backgroundProp, accentFillSolidActive)
+  }
+  When(expanded) {
+    useProp(backgroundProp, accentFillSolidActive)
+  }
+};
+
+let splitDividerStyle = Style {
+  width: px(1.0),
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderDefault)
+};
+
+let buttonLabelTextStyle = Style {
+  fontWeight: 500,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+  unselectable: true,
+
+  useProp(textSizeProp, fontSizeSm)
+};
+
+/**
+ * Button trigger paired with an anchored `MenuPanel` (`OverlayTier.Menu`).
+ *
+ * When `split` is `true` or `onPrimaryClick` is supplied, renders as a
+ * split button: a primary action segment (`Role.Button`) separated by a 1px
+ * divider from the dropdown menu trigger segment (`Role.Button`).
+ */
+export class MenuButton extends View {
+  @signal var #label: String;
+  @signal var #items: Array<MenuEntry>;
+  @signal var #open: boolean;
+  @signal var #disabled: boolean;
+  @signal var #icon: IconSource | null;
+  @signal var #variant: MenuButtonVariant;
+  @signal var #placement: Placement;
+  @signal var #theme: Style | null;
+  @signal var #density: Option<Density>;
+  @signal var #style: Style | null;
+  @signal var #menuAriaLabel: String | null;
+
+  var #split: boolean;
+  var #platform: Platform;
+  var #onPrimaryClick: (() => void) | null;
+  var #onSelect: ((id: String) => void) | null;
+  var #onOpenChange: ((open: boolean) => void) | null;
+
+  var #triggerHovered: boolean = false;
+  var #suppressedReopen: boolean = false;
+  var #openLastOnMount: boolean = false;
+  var #syncEffect: Effect | null = null;
+  var #handle: OverlayHandle | null = null;
+  var #activePanel: MenuPanel | null = null;
+  var #isShowing: boolean = false;
+  var #showToken: i32 = 0;
+
+  new(label: String = 'Actions', items: Array<MenuEntry> = [], onSelect: ((id: String) => void) | null = null, onPrimaryClick: (() => void) | null = null, split: boolean = false, icon: IconSource | null = null, variant: MenuButtonVariant = MenuButtonVariant.Default, placement: Placement = Placement.BottomStart, open: boolean = false, onOpenChange: ((open: boolean) => void) | null = null, disabled: boolean = false, theme: Style | null = null, density: Option<Density> = none, style: Style | null = null, menuAriaLabel: String | null = null, platform: Platform = Platform.Mac) : #label = label, #items = items, #onSelect = onSelect, #onPrimaryClick = onPrimaryClick, #split = split, #icon = icon, #variant = variant, #placement = placement, #open = open, #onOpenChange = onOpenChange, #disabled = disabled, #theme = theme, #density = density, #style = style, #menuAriaLabel = menuAriaLabel, #platform = platform, super() {}
+
+  label: String {
+    get {
+      return this.#label;
+    }
+    set(v) {
+      this.#label = v;
+    }
+  }
+
+  items: Array<MenuEntry> {
+    get {
+      return this.#items;
+    }
+    set(v) {
+      this.#items = v;
+    }
+  }
+
+  open: boolean {
+    get {
+      return this.#open;
+    }
+    set(v) {
+      this.#open = v;
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+    }
+  }
+
+  icon: IconSource | null {
+    get {
+      return this.#icon;
+    }
+    set(v) {
+      this.#icon = v;
+    }
+  }
+
+  variant: MenuButtonVariant {
+    get {
+      return this.#variant;
+    }
+    set(v) {
+      this.#variant = v;
+    }
+  }
+
+  placement: Placement {
+    get {
+      return this.#placement;
+    }
+    set(v) {
+      this.#placement = v;
+    }
+  }
+
+  split: boolean {
+    get {
+      return this.#split;
+    }
+    set(v) {
+      this.#split = v;
+    }
+  }
+
+  onPrimaryClick: (() => void) | null {
+    get {
+      return this.#onPrimaryClick;
+    }
+    set(v) {
+      this.#onPrimaryClick = v;
+    }
+  }
+
+  onSelect: ((id: String) => void) | null {
+    get {
+      return this.#onSelect;
+    }
+    set(v) {
+      this.#onSelect = v;
+    }
+  }
+
+  onOpenChange: ((open: boolean) => void) | null {
+    get {
+      return this.#onOpenChange;
+    }
+    set(v) {
+      this.#onOpenChange = v;
+    }
+  }
+
+  theme: Style | null {
+    get {
+      return this.#theme;
+    }
+    set(v) {
+      this.#theme = v;
+    }
+  }
+
+  density: Option<Density> {
+    get {
+      return this.#density;
+    }
+    set(v) {
+      this.#density = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  menuAriaLabel: String | null {
+    get {
+      return this.#menuAriaLabel;
+    }
+    set(v) {
+      this.#menuAriaLabel = v;
+    }
+  }
+
+  platform: Platform {
+    get {
+      return this.#platform;
+    }
+    set(v) {
+      this.#platform = v;
+    }
+  }
+
+  isShowing: boolean {
+    get {
+      return this.#isShowing;
+    }
+  }
+
+  close(): void {
+    this.#setOpen(false);
+  }
+
+  refresh(): void {
+    super.refresh();
+    if (this.#syncEffect == null) {
+      this.#syncEffect = new Effect(
+        () => {
+          this.#syncOverlay();
+        }
+      );
+    }
+  }
+
+  dispose(): void {
+    let eff = this.#syncEffect;
+    if (eff != null) {
+      this.#syncEffect = null;
+      eff.dispose();
+    }
+    this.#hideCurrent();
+    super.dispose();
+  }
+
+  #isSplit(): boolean {
+    return this.#split || this.#onPrimaryClick != null;
+  }
+
+  #setOpen(next: boolean): void {
+    if (this.#open == next) {
+      return;
+    }
+    this.#open = next;
+    let cb = this.#onOpenChange;
+    if (cb != null) {
+      cb(next);
+    }
+  }
+
+  #restoreFocus(): void {
+    if (this.#isSplit()) {
+      // Dropdown chevron Box is BFS node 3 in the split template (root=0, primary=1, divider=2, dropdown=3).
+      // Wait: if primary has optional icon, its children follow after top-level children in BFS.
+      // Focusing target 0 vs dropdown: let's keep a stable BFS position!
+      // Primary segment (1), divider (2), dropdown segment (3): in BFS, node 0's direct children are 1, 2, 3!
+      this.focusAt(3 as u32);
+    } else {
+      this.focusAt(0 as u32);
+    }
+  }
+
+  #triggerTags(): Array<FlagAttribute> {
+    let out = new GrowableArray<FlagAttribute>();
+    if (this.#disabled) {
+      out.push(disabled);
+    }
+    if (this.#open) {
+      out.push(expanded);
+    }
+    return out;
+  }
+
+  #primaryTags(): Array<FlagAttribute> {
+    return if (this.#disabled) [disabled] else [];
+  }
+
+  #effectiveHostStyle(base: Style): Style {
+    let explicitTheme = this.#theme;
+    var composed = explicitTheme ?? Style {};
+    if (let Some {value} = this.#density) {
+      let dens = densityStyle(value);
+      composed = Style { ...composed, ...dens };
+    }
+    composed = Style { ...composed, ...base };
+    let extra = this.#style;
+    if (extra != null) {
+      composed = Style { ...composed, ...extra };
+    }
+    return composed;
+  }
+
+  #triggerStyle(): Style {
+    let base = match (this.#variant) {
+      case MenuButtonVariant.Primary: buttonTriggerPrimaryStyle
+      case MenuButtonVariant.Ghost: buttonTriggerGhostStyle
+      case MenuButtonVariant.Default: buttonTriggerBaseStyle
+    };
+    return this.#effectiveHostStyle(base);
+  }
+
+  #splitContainerStyle(): Style {
+    return this.#effectiveHostStyle(splitGroupStyle);
+  }
+
+  #handleDropdownDown(): void {
+    if (this.#disabled) {
+      return;
+    }
+    if (this.#suppressedReopen) {
+      this.#suppressedReopen = false;
+      return;
+    }
+    this.#openLastOnMount = false;
+    this.#setOpen(!this.#open);
+  }
+
+  #handleDropdownKey(event: KeyEvent): KeyAnswer {
+    if (this.#disabled || !event.down) {
+      return KeyAnswer.Pass;
+    }
+    let key = event.key;
+    if (key == 'Enter' || key == ' ' || key == 'ArrowDown') {
+      this.#openLastOnMount = false;
+      this.#setOpen(true);
+      return KeyAnswer.Used;
+    }
+    if (key == 'ArrowUp') {
+      this.#openLastOnMount = true;
+      this.#setOpen(true);
+      return KeyAnswer.Used;
+    }
+    if (key == 'Escape' && this.#open) {
+      this.#setOpen(false);
+      this.#restoreFocus();
+      return KeyAnswer.Used;
+    }
+    return KeyAnswer.Pass;
+  }
+
+  #handlePrimaryAction(): void {
+    if (this.#disabled) {
+      return;
+    }
+    let cb = this.#onPrimaryClick;
+    if (cb != null) {
+      cb();
+    }
+  }
+
+  #handlePrimaryKey(event: KeyEvent): KeyAnswer {
+    if (this.#disabled || !event.down) {
+      return KeyAnswer.Pass;
+    }
+    if (event.key == 'Enter' || event.key == ' ') {
+      this.#handlePrimaryAction();
+      return KeyAnswer.Used;
+    }
+    return KeyAnswer.Pass;
+  }
+
+  #hideCurrent(): void {
+    this.#showToken += 1;
+    this.#isShowing = false;
+    let h = this.#handle;
+    if (h != null) {
+      this.#handle = null;
+      this.#activePanel = null;
+      h.close();
+    }
+  }
+
+  #syncOverlay(): void {
+    let wantOpen = this.#open && !this.#disabled;
+    let curItems = this.#items;
+    let themeVal = this.#theme ?? systemTheme;
+    let densityVal = this.#density;
+    let labelVal = this.#menuAriaLabel ?? `${this.#label} menu`;
+    let anchor = this.hostNode();
+
+    unowned(
+      () => {
+        let existing = this.#activePanel;
+        if (existing != null) {
+          existing.items = curItems;
+          existing.theme = themeVal;
+          existing.density = densityVal;
+          existing.ariaLabel = labelVal;
+        }
+
+        if (!wantOpen) {
+          if (this.#isShowing) {
+            this.#hideCurrent();
+          }
+          return;
+        }
+
+        if (this.#isShowing) {
+          return;
+        }
+
+        this.#showToken += 1;
+        let token = this.#showToken;
+        this.#isShowing = true;
+        let focusLast = this.#openLastOnMount;
+        this.#openLastOnMount = false;
+
+        let panel = new MenuPanel(
+          curItems,
+          themeVal,
+          densityVal,
+          null,
+          labelVal,
+          this.#platform,
+          true,
+          false,
+          false,
+          focusLast,
+          this.#onSelect,
+          (restoreFocus) => {
+            if (token != this.#showToken) {
+              return;
+            }
+            this.#setOpen(false);
+            if (restoreFocus) {
+              this.#restoreFocus();
+            }
+          },
+          () => {
+            if (token != this.#showToken) {
+              return;
+            }
+            this.#setOpen(false);
+            this.#restoreFocus();
+          },
+          null
+        );
+        this.#activePanel = panel;
+
+        let spec = new OverlaySpec(
+          OverlayTier.Menu,
+          some(
+            new OverlayAnchor(0 as u32, this.#placement, 4.0, 0.0, true, true)
+          ),
+          false,
+          none,
+          true,
+          true
+        );
+
+        this.#handle = openOverlay(
+          panel,
+          spec,
+          anchor,
+          (reason) => {
+            if (token != this.#showToken) {
+              return;
+            }
+            if (reason == OverlayDismissReason.OutsideClick
+              && this.#triggerHovered) {
+              this.#suppressedReopen = true;
+            }
+            this.#hideCurrent();
+            this.#setOpen(false);
+            if (reason == OverlayDismissReason.Escape) {
+              this.#restoreFocus();
+            }
+          }
+        );
+        panel.focusMenu();
+      }
+    );
+  }
+
+  #renderLeadingIcon(): TemplateInstance | null {
+    let ic = this.#icon;
+    if (ic != null) {
+      return @ui Icon { icon: ic, size: IconSize.Sm };
+    }
+    return null;
+  }
+
+  build(): TemplateInstance {
+    if (this.#isSplit()) {
+      let isPrimary = this.#variant == MenuButtonVariant.Primary;
+      let segStyle = if (isPrimary) splitPrimarySegmentStyle else splitSegmentBaseStyle;
+      let chevStyle = if (isPrimary) splitPrimaryChevronStyle else splitChevronSegmentStyle;
+      return @ui Box {
+        style: $(this.#splitContainerStyle()),
+        role: Role.Group,
+        ariaLabel: $(this.#label),
+
+        Box {
+          style: segStyle,
+          focusable: $(!this.#disabled),
+          role: Role.Button,
+          ariaLabel: $(this.#label),
+          tags: $(this.#primaryTags()),
+          onDown: () => {
+            this.#handlePrimaryAction();
+          },
+          onKey: (e) => this.#handlePrimaryKey(e),
+
+          $(this.#renderLeadingIcon())
+          Text($(this.#label)) { style: buttonLabelTextStyle }
+        }
+        Box { style: splitDividerStyle }
+        Box {
+          style: chevStyle,
+          focusable: $(!this.#disabled),
+          role: Role.Button,
+          ariaLabel: $(this.#menuAriaLabel ?? `${this.#label} menu`),
+          tags: $(this.#triggerTags()),
+          onEnter: () => {
+            this.#triggerHovered = true;
+          },
+          onLeave: () => {
+            this.#triggerHovered = false;
+          },
+          onDown: () => {
+            this.#handleDropdownDown();
+          },
+          onKey: (e) => this.#handleDropdownKey(e),
+
+          Icon(iconChevronDown, IconSize.Xs) {}
+        }
+      };
+    }
+
+    return @ui Box {
+      style: $(this.#triggerStyle()),
+      focusable: $(!this.#disabled),
+      role: Role.Button,
+      ariaLabel: $(this.#label),
+      tags: $(this.#triggerTags()),
+      onEnter: () => {
+        this.#triggerHovered = true;
+      },
+      onLeave: () => {
+        this.#triggerHovered = false;
+      },
+      onDown: () => {
+        this.#handleDropdownDown();
+      },
+      onKey: (e) => this.#handleDropdownKey(e),
+
+      $(this.#renderLeadingIcon())
+      Text($(this.#label)) { style: buttonLabelTextStyle }
+      Icon(iconChevronDown, IconSize.Xs) {}
+    };
+  }
+}

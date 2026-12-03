@@ -1,0 +1,945 @@
+/**
+ * Form grouping and validation views: `Form`, `Fieldset`, `Legend`, `FormField`,
+ * and `Label`, integrated with `FormModel` (`form_model.zena`), Tier 2 tokens,
+ * cascading disabled state (`fieldsetDisabledLevel`), and WAI-ARIA semantics
+ * (`Role.Group`, `Role.Label`, `Role.Heading`, `Role.Alert`).
+ */
+
+import {signal} from 'zena:signals';
+import {Mountable} from '../../framework.zena';
+import {FormModel} from '../../form_model.zena';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  Cursor,
+  LiveRegion,
+  Role,
+  SemanticsProps,
+  Slot,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  disabled as disabledAttr,
+  full,
+  prefersHighContrast,
+  px,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {
+  borderDefault,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  dangerText,
+  fontSizeLg,
+  fontSizeMd,
+  fontSizeSm,
+  fontSizeXs,
+  radiusLg,
+  shadowSm,
+  surfaceRaised,
+  textDisabled,
+  textMuted,
+  textPrimary,
+  textSecondary,
+} from '../../tokens/theme.zena';
+import {
+  ControlSize,
+  ancestorDisabledCond,
+  buildStateTags,
+  controlTextSizeStyle,
+  fieldsetDisabledLevel,
+  maybeChild,
+} from './common.zena';
+
+final class FormFieldEntry {
+  model: FormModel;
+  fields: GrowableArray<FormField>;
+
+  new(this.model, this.fields) {}
+}
+
+let formFieldRegistry = new GrowableArray<FormFieldEntry>();
+
+function findFormFieldList(model: FormModel): GrowableArray<FormField> | null {
+  for (let entry in formFieldRegistry) {
+    if (entry.model === model) {
+      return entry.fields;
+    }
+  }
+  return null;
+}
+
+function registerFormField(model: FormModel, field: FormField) {
+  let existingList = findFormFieldList(model);
+  if (existingList != null) {
+    for (let existing in existingList) {
+      if (existing === field) {
+        return;
+      }
+    }
+    existingList.push(field);
+    return;
+  }
+  let list = new GrowableArray<FormField>();
+  list.push(field);
+  formFieldRegistry.push(new FormFieldEntry(model, list));
+}
+
+function unregisterFormField(model: FormModel, field: FormField) {
+  let kept = new GrowableArray<FormFieldEntry>();
+  for (let entry in formFieldRegistry) {
+    if (entry.model === model) {
+      let next = new GrowableArray<FormField>();
+      for (let existing in entry.fields) {
+        if (!(existing === field)) {
+          next.push(existing);
+        }
+      }
+      entry.fields.clear();
+      for (let f in next) {
+        entry.fields.push(f);
+      }
+      if (entry.fields.length > 0) {
+        kept.push(entry);
+      }
+    } else {
+      kept.push(entry);
+    }
+  }
+  formFieldRegistry.clear();
+  for (let entry in kept) {
+    formFieldRegistry.push(entry);
+  }
+}
+
+/** Notify all mounted `FormField` views bound to `model` to refresh their error/dirty state. */
+export function syncFormFields(model: FormModel): void {
+  let list = findFormFieldList(model);
+  if (list != null) {
+    for (let field in list) {
+      field.syncFromModel();
+    }
+  }
+}
+
+let labelRowStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 3.0,
+  shrink: 0.0
+};
+
+let labelTextBaseStyle = Style {
+  fontWeight: 500,
+  unselectable: true,
+
+  useProp(textColorProp, textPrimary)
+  When(disabledAttr) {
+    useProp(textColorProp, textDisabled)
+  }
+  When(ancestorDisabledCond) {
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let requiredStarStyle = Style {
+  fontWeight: 600,
+  unselectable: true,
+
+  useProp(textColorProp, dangerText)
+  useProp(textSizeProp, fontSizeSm)
+  When(disabledAttr) {
+    useProp(textColorProp, textDisabled)
+  }
+  When(ancestorDisabledCond) {
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+/**
+ * Accessible form label (`Role.Label`) with optional required indicator (`*`)
+ * and click-to-focus activation callback.
+ */
+export class Label extends View {
+  @signal var #text: String;
+  @signal var #required: boolean;
+  @signal var #disabled: boolean;
+  @signal var #ancestorDisabled: boolean = false;
+  @signal var #size: ControlSize;
+  @signal var #style: Style | null;
+  var #onActivate: (() => void) | null;
+
+  new(text: String = '', required: boolean = false, disabled: boolean = false, size: ControlSize = ControlSize.Md, onActivate: (() => void) | null = null, style: Style | null = null) : #text = text, #required = required, #disabled = disabled, #size = size, #onActivate = onActivate, #style = style, super() {}
+
+  text: String {
+    get {
+      return this.#text;
+    }
+    set(v) {
+      this.#text = v;
+    }
+  }
+
+  required: boolean {
+    get {
+      return this.#required;
+    }
+    set(v) {
+      this.#required = v;
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+    }
+  }
+
+  effectiveDisabled: boolean {
+    get {
+      return this.#disabled || this.#ancestorDisabled;
+    }
+  }
+
+  onActivate: (() => void) | null {
+    get {
+      return this.#onActivate;
+    }
+    set(v) {
+      this.#onActivate = v;
+    }
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchCondition(
+      0 as u32,
+      ancestorDisabledCond,
+      (holds) => {
+        this.#ancestorDisabled = holds;
+      }
+    );
+  }
+
+  #rowStyle(): Style {
+    let clickable = this.#onActivate != null && !this.effectiveDisabled;
+    var base = Style {
+      ...labelRowStyle,
+      cursor: if (clickable) Cursor.Pointer else Cursor.Default
+    };
+    let extra = this.#style;
+    if (extra != null) {
+      base = Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  build(): TemplateInstance {
+    let effDisabled = this.effectiveDisabled;
+    return @ui Box {
+      style: $(this.#rowStyle()),
+      role: Role.Label,
+      ariaLabel: $(this.#text),
+      tags: $(buildStateTags(effDisabled)),
+      onPointerDown: (e) => {
+        if (e.button == 0 as u8 && !this.effectiveDisabled) {
+          let cb = this.#onActivate;
+          if (cb != null) {
+            cb();
+            return Answer.StopPropagation;
+          }
+        }
+        return Answer.Pass;
+      },
+
+      Text(
+        $(this.#text)
+      ) {
+        style: $(Style {
+          ...labelTextBaseStyle,
+          ...controlTextSizeStyle(this.#size)
+        }),
+        tags: $(buildStateTags(effDisabled))
+      }
+      $(maybeChild(
+        this.#required,
+        () => @ui Text(
+          '*'
+        ) {
+          style: requiredStarStyle,
+          ariaLabel: 'required',
+          tags: $(buildStateTags(effDisabled))
+        }
+      ))
+    };
+  }
+}
+
+/** Orientation layout for `FormField` label and control placement. */
+export enum FormFieldLayout {
+  Vertical,
+  Horizontal
+}
+
+let helperTextStyle = Style {
+  fontWeight: 400,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+  When(disabledAttr) {
+    useProp(textColorProp, textDisabled)
+  }
+  When(ancestorDisabledCond) {
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let errorTextStyle = Style {
+  fontWeight: 500,
+
+  useProp(textColorProp, dangerText)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+/**
+ * Form field wrapper pairing `Label`, slotted control, required indicator,
+ * helper text, and validation error backed by `FormModel` (`form_model.zena`),
+ * exposing `labelledBy` / `describedBy` accessibility metadata.
+ */
+export class FormField extends View {
+  @signal var #name: String;
+  @signal var #label: String;
+  @signal var #required: boolean;
+  @signal var #helperText: String | null;
+  @signal var #explicitError: String | null;
+  @signal var #modelError: String | null = null;
+  @signal var #layout: FormFieldLayout;
+  @signal var #labelWidth: f32;
+  @signal var #disabled: boolean;
+  @signal var #ancestorDisabled: boolean = false;
+  @signal var #size: ControlSize;
+  @signal var #style: Style | null;
+
+  #form: FormModel | null;
+  #onLabelActivate: (() => void) | null;
+  #onDisabledChange: ((disabled: boolean) => void) | null;
+
+  new(name: String = '', label: String = '', required: boolean = false, helperText: String | null = null, error: String | null = null, form: FormModel | null = null, layout: FormFieldLayout = FormFieldLayout.Vertical, labelWidth: f32 = 140.0, disabled: boolean = false, size: ControlSize = ControlSize.Md, onLabelActivate: (() => void) | null = null, onDisabledChange: ((disabled: boolean) => void) | null = null, style: Style | null = null) : #name = name, #label = label, #required = required, #helperText = helperText, #explicitError = error, #form = form, #layout = layout, #labelWidth = labelWidth, #disabled = disabled, #size = size, #onLabelActivate = onLabelActivate, #onDisabledChange = onDisabledChange, #style = style, super() {
+    this.syncFromModel();
+  }
+
+  name: String {
+    get {
+      return this.#name;
+    }
+    set(v) {
+      this.#name = v;
+      this.syncFromModel();
+    }
+  }
+
+  label: String {
+    get {
+      return this.#label;
+    }
+    set(v) {
+      this.#label = v;
+    }
+  }
+
+  required: boolean {
+    get {
+      return this.#required;
+    }
+    set(v) {
+      this.#required = v;
+    }
+  }
+
+  helperText: String | null {
+    get {
+      return this.#helperText;
+    }
+    set(v) {
+      this.#helperText = v;
+    }
+  }
+
+  error: String | null {
+    get {
+      return this.#explicitError ?? this.#modelError;
+    }
+    set(v) {
+      this.#explicitError = v;
+    }
+  }
+
+  layout: FormFieldLayout {
+    get {
+      return this.#layout;
+    }
+    set(v) {
+      this.#layout = v;
+    }
+  }
+
+  labelWidth: f32 {
+    get {
+      return this.#labelWidth;
+    }
+    set(v) {
+      this.#labelWidth = v;
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+      this.#notifyDisabled();
+    }
+  }
+
+  effectiveDisabled: boolean {
+    get {
+      return this.#disabled || this.#ancestorDisabled;
+    }
+  }
+
+  hasError: boolean {
+    get {
+      let err = this.error;
+      return err != null && !err.isEmpty;
+    }
+  }
+
+  /** Accessible label string (`labelledBy` target summary). */
+  labelledBy: String {
+    get {
+      if (this.#required && !this.#label.isEmpty) {
+        return `${this.#label} (required)`;
+      }
+      return this.#label;
+    }
+  }
+
+  /** Accessible description combining active validation error and helper text (`describedBy` summary). */
+  describedBy: String {
+    get {
+      let err = this.error;
+      let helper = this.#helperText;
+      if (err != null && !err.isEmpty && helper != null && !helper.isEmpty) {
+        return `${err}. ${helper}`;
+      }
+      if (err != null && !err.isEmpty) {
+        return err;
+      }
+      return helper ?? '';
+    }
+  }
+
+  /** Synchronize `modelError` from the bound `FormModel`, if any. */
+  syncFromModel(): void {
+    let f = this.#form;
+    if (f != null && !this.#name.isEmpty) {
+      this.#modelError = f.error(this.#name);
+    } else {
+      this.#modelError = null;
+    }
+  }
+
+  /** Update the bound `FormModel` value for `name` and refresh validation error. */
+  setModelValue(value: String, validateIfTouched: boolean = true): void {
+    let f = this.#form;
+    if (f != null && !this.#name.isEmpty) {
+      f.setValue(this.#name, value, validateIfTouched);
+      this.syncFromModel();
+    }
+  }
+
+  /** Mark the field touched in the bound `FormModel` and validate immediately. */
+  touchAndValidate(): String | null {
+    let f = this.#form;
+    if (f != null && !this.#name.isEmpty) {
+      f.setTouched(this.#name, true, true);
+      this.syncFromModel();
+      return this.#modelError;
+    }
+    return this.#explicitError;
+  }
+
+  #notifyDisabled(): void {
+    let cb = this.#onDisabledChange;
+    if (cb != null) {
+      cb(this.effectiveDisabled);
+    }
+  }
+
+  refresh(): void {
+    super.refresh();
+    let f = this.#form;
+    if (f != null) {
+      registerFormField(f, this);
+    }
+    this.watchCondition(
+      0 as u32,
+      ancestorDisabledCond,
+      (holds) => {
+        this.#ancestorDisabled = holds;
+        this.#notifyDisabled();
+      }
+    );
+    this.syncFromModel();
+  }
+
+  dispose(): void {
+    let f = this.#form;
+    if (f != null) {
+      unregisterFormField(f, this);
+    }
+    super.dispose();
+  }
+
+  #outerStyle(): Style {
+    let isHoriz = this.#layout == FormFieldLayout.Horizontal;
+    var base = Style {
+      width: full,
+      axis: if (isHoriz) Axis.Row else Axis.Column,
+      align: if (isHoriz) Align.Start else Align.Stretch,
+      gap: if (isHoriz) 12.0 else 6.0
+    };
+    let extra = this.#style;
+    if (extra != null) {
+      base = Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  #semantics(): SemanticsProps {
+    let desc = this.describedBy;
+    if (!desc.isEmpty) {
+      return { role: Role.Group, name: this.#label, description: desc };
+    }
+    return { role: Role.Group, name: this.#label };
+  }
+
+  #renderLabel(): Mountable | null {
+    if (!this.#label.isEmpty) {
+      let lblStyle = if (this.#layout == FormFieldLayout.Horizontal) {
+        Style { width: px(this.#labelWidth), padding: { top: 7.0 } };
+      } else {
+        null;
+      };
+      return new Label(
+        this.#label,
+        this.#required,
+        this.effectiveDisabled,
+        this.#size,
+        this.#onLabelActivate,
+        lblStyle
+      );
+    }
+    return null;
+  }
+
+  #renderError(): Mountable | null {
+    let errText = this.error;
+    if (errText != null && !errText.isEmpty) {
+      return @ui Text(
+        errText
+      ) {
+        style: errorTextStyle,
+        role: Role.Alert,
+        ariaLive: LiveRegion.Polite
+      };
+    }
+    return null;
+  }
+
+  #renderHelper(): Mountable | null {
+    let help = this.#helperText;
+    if (help != null && !help.isEmpty) {
+      return @ui Text(
+        help
+      ) {
+        style: helperTextStyle,
+        tags: $(buildStateTags(this.effectiveDisabled))
+      };
+    }
+    return null;
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#outerStyle()),
+      semantics: $(this.#semantics()),
+      tags: $(buildStateTags(this.effectiveDisabled, this.hasError)),
+
+      $(this.#renderLabel())
+      Box {
+        style: Style {
+          grow: 1.0,
+          axis: Axis.Column,
+          align: Align.Stretch,
+          gap: 4.0
+        },
+
+        Slot {}
+        $(this.#renderError())
+        $(this.#renderHelper())
+      }
+    };
+  }
+}
+
+let legendTitleStyle = Style {
+  fontWeight: 600,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeMd)
+  When(disabledAttr) {
+    useProp(textColorProp, textDisabled)
+  }
+  When(ancestorDisabledCond) {
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let legendDescStyle = Style {
+  fontWeight: 400,
+
+  useProp(textColorProp, textSecondary)
+  useProp(textSizeProp, fontSizeSm)
+  When(disabledAttr) {
+    useProp(textColorProp, textDisabled)
+  }
+  When(ancestorDisabledCond) {
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+/** Section heading (`Legend`) for `Fieldset`. */
+export class Legend extends View {
+  @signal var #text: String;
+  @signal var #description: String | null;
+  @signal var #disabled: boolean;
+  @signal var #ancestorDisabled: boolean = false;
+  @signal var #style: Style | null;
+
+  new(text: String = '', description: String | null = null, disabled: boolean = false, style: Style | null = null) : #text = text, #description = description, #disabled = disabled, #style = style, super() {}
+
+  refresh(): void {
+    super.refresh();
+    this.watchCondition(
+      0 as u32,
+      ancestorDisabledCond,
+      (holds) => {
+        this.#ancestorDisabled = holds;
+      }
+    );
+  }
+
+  #outerStyle(): Style {
+    var base = Style { axis: Axis.Column, align: Align.Stretch, gap: 2.0 };
+    let extra = this.#style;
+    if (extra != null) {
+      base = Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  #renderDescription(effDis: boolean): Mountable | null {
+    let d = this.#description;
+    if (d != null && !d.isEmpty) {
+      return @ui Text(
+        d
+      ) { style: legendDescStyle, tags: $(buildStateTags(effDis)) };
+    }
+    return null;
+  }
+
+  build(): TemplateInstance {
+    let effDis = this.#disabled || this.#ancestorDisabled;
+    return @ui Box {
+      style: $(this.#outerStyle()),
+
+      Text(
+        $(this.#text)
+      ) {
+        style: legendTitleStyle,
+        role: Role.Heading,
+        ariaLevel: 3 as u8,
+        tags: $(buildStateTags(effDis))
+      }
+      $(this.#renderDescription(effDis))
+    };
+  }
+}
+
+/** Frame appearance for `Fieldset`. */
+export enum FieldsetVariant {
+  Plain,
+  Bordered,
+  Carded
+}
+
+let fieldsetPlainStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 12.0
+};
+
+let fieldsetBorderedStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 12.0,
+  padding: { all: 16.0 },
+
+  useProp(borderColorProp, borderDefault)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusLg)
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let fieldsetCardedStyle = Style {
+  ...shadowSm,
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 12.0,
+  padding: { all: 16.0 },
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusLg)
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+/**
+ * Semantic fieldset grouping (`Role.Group`) with optional `Legend`, description,
+ * `Plain`/`Bordered`/`Carded` frame, and cascading `disabled` propagation to all
+ * descendant labels, fields, and controls.
+ */
+export class Fieldset extends View {
+  @signal var #legend: String | null;
+  @signal var #description: String | null;
+  @signal var #variant: FieldsetVariant;
+  @signal var #disabled: boolean;
+  @signal var #ancestorDisabled: boolean = false;
+  @signal var #style: Style | null;
+
+  new(legend: String | null = null, description: String | null = null, variant: FieldsetVariant = FieldsetVariant.Bordered, disabled: boolean = false, style: Style | null = null) : #legend = legend, #description = description, #variant = variant, #disabled = disabled, #style = style, super() {}
+
+  legend: String | null {
+    get {
+      return this.#legend;
+    }
+    set(v) {
+      this.#legend = v;
+    }
+  }
+
+  description: String | null {
+    get {
+      return this.#description;
+    }
+    set(v) {
+      this.#description = v;
+    }
+  }
+
+  variant: FieldsetVariant {
+    get {
+      return this.#variant;
+    }
+    set(v) {
+      this.#variant = v;
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+    }
+  }
+
+  effectiveDisabled: boolean {
+    get {
+      return this.#disabled || this.#ancestorDisabled;
+    }
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchCondition(
+      0 as u32,
+      ancestorDisabledCond,
+      (holds) => {
+        this.#ancestorDisabled = holds;
+      }
+    );
+  }
+
+  #containerStyle(): Style {
+    var base = match (this.#variant) {
+      case FieldsetVariant.Plain: fieldsetPlainStyle
+      case FieldsetVariant.Bordered: fieldsetBorderedStyle
+      case FieldsetVariant.Carded: fieldsetCardedStyle
+    };
+    if (this.#disabled) {
+      base = Style { ...base, fieldsetDisabledLevel => 1.0 as f32 };
+    }
+    let extra = this.#style;
+    if (extra != null) {
+      base = Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  #semantics(): SemanticsProps {
+    let lbl = this.#legend ?? 'Fieldset';
+    let desc = this.#description;
+    if (desc != null && !desc.isEmpty) {
+      return { role: Role.Group, name: lbl, description: desc };
+    }
+    return { role: Role.Group, name: lbl };
+  }
+
+  #renderLegend(): Mountable | null {
+    let l = this.#legend;
+    if (l != null && !l.isEmpty) {
+      return new Legend(l, this.#description, this.effectiveDisabled);
+    }
+    return null;
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#containerStyle()),
+      semantics: $(this.#semantics()),
+      tags: $(buildStateTags(this.effectiveDisabled)),
+
+      $(this.#renderLegend())
+      Slot {}
+    };
+  }
+}
+
+/**
+ * Form container (`Role.Group`) coordinating `FormModel` submission,
+ * `validateAll()` field synchronization, reset, and cascading `disabled`.
+ */
+export class Form extends View {
+  #model: FormModel;
+  @signal var #disabled: boolean;
+  @signal var #gap: f32;
+  @signal var #ariaLabel: String;
+  @signal var #style: Style | null;
+
+  #onSubmit: ((model: FormModel) => void) | null;
+  #onInvalidSubmit: ((model: FormModel) => void) | null;
+  #onReset: ((model: FormModel) => void) | null;
+
+  new(model: FormModel = new FormModel(), onSubmit: ((model: FormModel) => void) | null = null, onInvalidSubmit: ((model: FormModel) => void) | null = null, onReset: ((model: FormModel) => void) | null = null, disabled: boolean = false, gap: f32 = 16.0, ariaLabel: String = 'Form', style: Style | null = null) : #model = model, #onSubmit = onSubmit, #onInvalidSubmit = onInvalidSubmit, #onReset = onReset, #disabled = disabled, #gap = gap, #ariaLabel = ariaLabel, #style = style, super() {}
+
+  model: FormModel {
+    get {
+      return this.#model;
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+    }
+  }
+
+  /** Validate all registered fields, sync bound `FormField`s, and invoke `onSubmit` if valid. */
+  submit(): boolean {
+    if (this.#disabled) {
+      return false;
+    }
+    let valid = this.#model.validateAll();
+    syncFormFields(this.#model);
+    if (valid) {
+      let cb = this.#onSubmit;
+      if (cb != null) {
+        cb(this.#model);
+      }
+    } else {
+      let icb = this.#onInvalidSubmit;
+      if (icb != null) {
+        icb(this.#model);
+      }
+    }
+    return valid;
+  }
+
+  /** Reset the underlying `FormModel` and sync all bound `FormField`s. */
+  reset(): void {
+    this.#model.reset();
+    syncFormFields(this.#model);
+    let rcb = this.#onReset;
+    if (rcb != null) {
+      rcb(this.#model);
+    }
+  }
+
+  #containerStyle(): Style {
+    var base = Style {
+      width: full,
+      axis: Axis.Column,
+      align: Align.Stretch,
+      gap: this.#gap
+    };
+    if (this.#disabled) {
+      base = Style { ...base, fieldsetDisabledLevel => 1.0 as f32 };
+    }
+    let extra = this.#style;
+    if (extra != null) {
+      base = Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#containerStyle()),
+      role: Role.Group,
+      ariaLabel: $(this.#ariaLabel),
+      tags: $(buildStateTags(this.#disabled)),
+
+      Slot {}
+    };
+  }
+}

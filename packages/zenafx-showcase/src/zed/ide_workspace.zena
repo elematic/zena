@@ -1,0 +1,1369 @@
+/**
+ * Mode 1 — Zed-Style Lightweight IDE Shell:
+ * `MenuBar`, `ActivityBar`, project `TreeView`, `Breadcrumbs`, tabbed
+ * multi-cursor `CodeEditor` with syntax + wavy `RangeDecoration` diagnostics,
+ * collapsible bottom `Tabs` (`TerminalView` + filterable/sortable `DataTable`),
+ * and `StatusBar`.
+ */
+
+import {some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  ActivityBar,
+  ActivityBarItem,
+  Align,
+  Axis,
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  Box,
+  BreadcrumbItem,
+  Breadcrumbs,
+  ButtonVariant,
+  ButtonView,
+  CodeDiagnostic,
+  CodeEditor,
+  ColumnAlign,
+  ControlSize,
+  DataColumn,
+  DataTable,
+  DiagnosticSeverity,
+  HStack,
+  Icon,
+  IconSize,
+  Justify,
+  ListItem,
+  ListView,
+  MenuBar,
+  MenuBarMenu,
+  Orientation,
+  Overflow,
+  Role,
+  SearchInput,
+  SegmentOption,
+  SegmentedControl,
+  SelectionMode,
+  SelectionModel,
+  SelectionSet,
+  SemanticTone,
+  SplitPane,
+  SplitView,
+  StatusBar,
+  StatusSegment,
+  StatusTone,
+  Style,
+  Switch,
+  SyntaxLanguage,
+  TabActivation,
+  TabItem,
+  TabVariant,
+  Tabs,
+  TemplateInstance,
+  TerminalView,
+  Text,
+  TreeView,
+  VStack,
+  View,
+  backgroundProp,
+  fontSizeXs,
+  full,
+  iconCode,
+  iconColumns,
+  iconCommand,
+  iconFileCode,
+  iconFileJson,
+  iconFileMarkdown,
+  iconFileZena,
+  iconFolder,
+  iconGitBranch,
+  iconSearch,
+  iconSettings,
+  iconSliders,
+  iconStatusError,
+  iconStatusSuccess,
+  iconStatusWarning,
+  iconTerminal,
+  iconWarning,
+  menuBarItem,
+  menuItem,
+  menuSeparator,
+  px,
+  surfaceChrome,
+  surfaceRaised,
+  textColorProp,
+  textMuted,
+  textSecondary,
+  textSizeProp,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {
+  ProjectDataset,
+  WorkspaceDiagnostic,
+  ZedPreferences,
+  computeLineCol,
+  iconForProjectFile,
+} from './data.zena';
+
+let ideRootStyle = Style {
+  width: full,
+  height: full,
+  grow: 1.0,
+  shrink: 1.0,
+  minHeight: px(0.0),
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let ideMiddleRowStyle = Style {
+  width: full,
+  height: full,
+  grow: 1.0,
+  shrink: 1.0,
+  minHeight: px(0.0),
+  axis: Axis.Row,
+  align: Align.Stretch
+};
+
+let sidebarHostStyle = Style {
+  width: full,
+  height: full,
+  minWidth: px(0.0),
+  minHeight: px(0.0),
+  axis: Axis.Column,
+  align: Align.Stretch,
+
+  useProp(backgroundProp, surfaceChrome)
+};
+
+let sidebarHeadingStyle = Style {
+  fontWeight: 600,
+
+  useProp(textColorProp, textSecondary)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let sidebarContentStyle = Style {
+  width: full,
+  grow: 1.0,
+  shrink: 1.0,
+  minHeight: px(0.0),
+  padding: { all: 8.0 },
+  gap: 8.0,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let editorPaneStyle = Style {
+  width: full,
+  height: full,
+  minWidth: px(0.0),
+  minHeight: px(0.0),
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let breadcrumbBarStyle = Style {
+  width: full,
+  padding: { x: 10.0, y: 4.0 },
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceRaised)
+};
+
+let editorBoxStyle = Style {
+  width: full,
+  grow: 1.0,
+  shrink: 1.0,
+  minHeight: px(0.0),
+  minWidth: px(0.0),
+  padding: { all: 6.0 },
+  align: Align.Stretch
+};
+
+let bottomTabsStyle = Style {
+  width: full,
+  height: full,
+  grow: 1.0,
+  shrink: 1.0,
+  minHeight: px(0.0)
+};
+
+let bottomTabPanelStyle = Style {
+  width: full,
+  height: full,
+  grow: 1.0,
+  shrink: 1.0,
+  minHeight: px(0.0),
+  padding: { all: 6.0 }
+};
+
+let problemsWrapStyle = Style {
+  width: full,
+  height: full,
+  grow: 1.0,
+  shrink: 1.0,
+  minHeight: px(0.0),
+  gap: 6.0,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let problemsToolbarStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  gap: 8.0,
+  shrink: 0.0
+};
+
+let mutedNoteStyle = Style {
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+function fileIconForPath(path: String) {
+  if (path.endsWith('.zena')) {
+    return iconFileZena;
+  }
+  if (path.endsWith('.json')) {
+    return iconFileJson;
+  }
+  if (path.endsWith('.md')) {
+    return iconFileMarkdown;
+  }
+  return iconFileCode;
+}
+
+/**
+ * Interactive Zed-style IDE workspace view combining a `MenuBar`,
+ * `ActivityBar`, project `TreeView`, multi-cursor `CodeEditor`,
+ * `TerminalView`, diagnostic `DataTable`, and `StatusBar`.
+ */
+export class IdeWorkspace extends View {
+  #dataset: ProjectDataset;
+  var #prefs: ZedPreferences;
+  #onToast: (title: String, desc: String | null) => void;
+  #onOpenPalette: () => void;
+  #onOpenPreferences: () => void;
+  #onSwitchToExplorer: () => void;
+
+  @signal var #sidebarTab: String = 'explorer';
+  @signal var #activeFileId: String = 'src/main.zena';
+  @signal var #activeLanguageLabel: String = 'Zena';
+  @signal var #diagFilter: String = 'all';
+  @signal var #searchQuery: String = '';
+  @signal var #cursorLine: i32 = 4;
+  @signal var #cursorCol: i32 = 34;
+  @signal var #cursorCount: i32 = 1;
+  @signal var #sidebarVisible: boolean = true;
+  @signal var #bottomVisible: boolean = true;
+
+  var #openTabIds = new GrowableArray<String>();
+  var #suppressEditorSync: boolean = false;
+
+  var #menuBar: MenuBar | null = null;
+  var #activityBar: ActivityBar | null = null;
+  var #tree: TreeView<String> | null = null;
+  var #docTabs: Tabs | null = null;
+  var #breadcrumbs: Breadcrumbs | null = null;
+  var #editor: CodeEditor | null = null;
+  var #terminal: TerminalView | null = null;
+  var #problemsTable: DataTable<WorkspaceDiagnostic> | null = null;
+  var #problemsFilter: SegmentedControl | null = null;
+  var #bottomTabs: Tabs | null = null;
+  var #statusBar: StatusBar | null = null;
+  var #outerSplit: SplitView | null = null;
+  var #centerSplit: SplitView | null = null;
+  var #searchInput: SearchInput | null = null;
+
+  new(dataset: ProjectDataset, prefs: ZedPreferences, onToast: (title: String, desc: String | null) => void, onOpenPalette: () => void, onOpenPreferences: () => void, onSwitchToExplorer: () => void) : #dataset = dataset, #prefs = prefs, #onToast = onToast, #onOpenPalette = onOpenPalette, #onOpenPreferences = onOpenPreferences, #onSwitchToExplorer = onSwitchToExplorer, super() {
+    this.#openTabIds.push('src/main.zena');
+    this.#openTabIds.push('src/theme.zena');
+    this.#openTabIds.push('zena-package.json');
+
+    let initialFile = this.#dataset.findFile('src/main.zena');
+    let initialText = initialFile?.text ?? '';
+    let initialLang = initialFile?.language ?? some(SyntaxLanguage.Zena);
+    let initialDiags: Array<CodeDiagnostic> = initialFile?.diagnostics ?? [];
+
+    this.#editor = new CodeEditor(
+      initialText,
+      initialLang,
+      initialDiags,
+      'Type code here...',
+      prefs.lineNumbers,
+      prefs.wordWrap,
+      true,
+      prefs.tabSize as i32,
+      (nextText) => {
+        this.#onEditorTextChange(nextText);
+      },
+      (sels) => {
+        this.#onEditorSelectionChange(sels);
+      },
+      false,
+      false,
+      false,
+      'IDE code editor',
+      null,
+      Style { width: full, height: full, grow: 1.0, shrink: 1.0 }
+    );
+
+    let treeView = new TreeView<String>(
+      this.#dataset.treeRoots,
+      (label: String) => label,
+      (row) => iconForProjectFile(row),
+      SelectionMode.Single,
+      0.0,
+      4,
+      true,
+      'Project files',
+      'No files',
+      (ids) => {
+        if (ids.length > 0) {
+          let f = this.#dataset.findFile(ids[0]);
+          if (f != null && !f.isFolder) {
+            this.openFile(f.id);
+          }
+        }
+      },
+      (row) => {
+        if (!row.hasChildren) {
+          this.openFile(row.id);
+        }
+      }
+    );
+    treeView.expand('dir:src');
+    treeView.selection.click('src/main.zena');
+    this.#tree = treeView;
+
+    let crumbs = new Breadcrumbs(
+      this.#buildBreadcrumbItems('src/main.zena'),
+      (id, _idx) => {
+        if (id == 'root' || id == 'dir:src') {
+          this.#sidebarTab = 'explorer';
+          (this.#activityBar as ActivityBar).activeId = 'explorer';
+        }
+      },
+      'File breadcrumbs'
+    );
+    this.#breadcrumbs = crumbs;
+
+    let docTabs = new Tabs(
+      this.#buildDocTabItems(),
+      'src/main.zena',
+      TabVariant.Document,
+      TabActivation.Automatic,
+      (id) => {
+        this.openFile(id);
+      },
+      (id) => {
+        this.#closeTab(id);
+      },
+      'Open editor tabs'
+    );
+    this.#docTabs = docTabs;
+
+    let term = new TerminalView(
+      {
+        columns: 88,
+        rows: 10,
+        fontSize: 12.5,
+        onLine: (line) => {
+          this.#handleTerminalCommand(line);
+        }
+      }
+    );
+    term.writeLine('\\x1b[1;36m$ zena build && zena test\\x1b[0m');
+    term.writeLine(
+      '\\x1b[32mPASS\\x1b[0m  packages/zenafx-ui/test/code_editing_test.zena'
+    );
+    term.writeLine('\\x1b[33mWARN\\x1b[0m  src/main.zena:3 unusedCache [Z104]');
+    term.writeLine(
+      '\\x1b[31mERR \\x1b[0m  src/main.zena:4 legacyMode [Z201], line 6 resolvePort [Z208]'
+    );
+    term.write('\\x1b[1;34mzed>\\x1b[0m ');
+    this.#terminal = term;
+
+    let cols = new GrowableArray<DataColumn<WorkspaceDiagnostic>>(4);
+    cols.push(
+      new DataColumn<WorkspaceDiagnostic>(
+        'severity',
+        'Severity',
+        (d: WorkspaceDiagnostic) => d.severityLabel,
+        74.0,
+        64.0,
+        110.0
+      )
+    );
+    cols.push(
+      new DataColumn<WorkspaceDiagnostic>(
+        'file',
+        'File',
+        (d: WorkspaceDiagnostic) => d.filePath,
+        134.0,
+        100.0,
+        220.0
+      )
+    );
+    cols.push(
+      new DataColumn<WorkspaceDiagnostic>(
+        'line',
+        'Ln:Col',
+        (d: WorkspaceDiagnostic) => `${d.line}:${d.col}`,
+        64.0,
+        54.0,
+        90.0,
+        0.0,
+        ColumnAlign.End
+      )
+    );
+    cols.push(
+      new DataColumn<WorkspaceDiagnostic>(
+        'message',
+        'Message',
+        (d: WorkspaceDiagnostic) => `[${d.code}] ${d.message}`,
+        260.0,
+        160.0,
+        800.0,
+        1.0
+      )
+    );
+
+    this.#problemsTable = new DataTable<WorkspaceDiagnostic>(
+      cols,
+      this.#dataset.diagnostics,
+      (d: WorkspaceDiagnostic, _idx) => d.id,
+      SelectionMode.Single,
+      26.0,
+      4,
+      'Workspace diagnostics',
+      'No diagnostics matching filter',
+      null,
+      (keys) => {
+        if (keys.length > 0) {
+          let diag = this.#findDiagnosticById(keys[0]);
+          if (diag != null) {
+            this.jumpToDiagnostic(diag);
+          }
+        }
+      },
+      (diag, _idx) => {
+        this.jumpToDiagnostic(diag);
+      }
+    );
+
+    this.#problemsFilter = new SegmentedControl(
+      [
+        { value: 'all', label: 'All' },
+        { value: 'errors', label: 'Errors' },
+        { value: 'warnings', label: 'Warnings' }
+      ],
+      'all',
+      [],
+      false,
+      (next) => {
+        this.#setDiagnosticFilter(next);
+      },
+      null,
+      ControlSize.Sm,
+      false,
+      'Filter diagnostics'
+    );
+
+    this.#searchInput = new SearchInput(
+      '',
+      'Search workspace files...',
+      (q) => {
+        this.#searchQuery = q;
+      },
+      null,
+      () => {
+        this.#searchQuery = '';
+      },
+      ControlSize.Sm
+    );
+
+    let pFilter = this.#problemsFilter as SegmentedControl;
+    let pTable = this.#problemsTable as DataTable<WorkspaceDiagnostic>;
+
+    let problemsPanel = @ui Box {
+      style: problemsWrapStyle,
+
+      Box {
+        style: problemsToolbarStyle,
+
+        $(pFilter)
+        Text(
+          'Click a diagnostic row to jump to line in editor'
+        ) { style: mutedNoteStyle }
+      }
+      Box {
+        style: Style {
+          width: full,
+          grow: 1.0,
+          shrink: 1.0,
+          minHeight: px(0.0),
+          minWidth: px(0.0)
+        },
+
+        $(pTable)
+      }
+    };
+
+    let bottomItems: Array<TabItem> = [
+      new TabItem('terminal', 'Console', term, iconTerminal),
+      new TabItem(
+        'problems',
+        `Problems (${this.#dataset.diagnostics.length})`,
+        problemsPanel,
+        iconWarning
+      )
+    ];
+
+    let bTabs = new Tabs(
+      bottomItems,
+      'problems',
+      TabVariant.Underline,
+      TabActivation.Automatic,
+      null,
+      null,
+      'Workbench bottom panel',
+      bottomTabsStyle,
+      bottomTabPanelStyle
+    );
+    this.#bottomTabs = bTabs;
+
+    let actItems: Array<ActivityBarItem> = [
+      new ActivityBarItem('explorer', iconFolder, 'Explorer'),
+      new ActivityBarItem('search', iconSearch, 'Search'),
+      new ActivityBarItem(
+        'problems',
+        iconWarning,
+        'Problems',
+        this.#dataset.diagnostics.length
+      ),
+      new ActivityBarItem('settings', iconSettings, 'Settings')
+    ];
+
+    this.#activityBar = new ActivityBar(
+      actItems,
+      'explorer',
+      (id) => {
+        if (!this.#sidebarVisible) {
+          this.toggleSidebar();
+        }
+        this.#sidebarTab = id;
+        (this.#activityBar as ActivityBar).activeId = id;
+        if (id == 'problems') {
+          this.showProblemsTab();
+        }
+      },
+      new ButtonView(
+        '',
+        () => {
+          this.#onOpenPreferences();
+        },
+        ButtonVariant.Ghost,
+        ControlSize.Sm,
+        iconSliders,
+        null,
+        true,
+        false,
+        false,
+        'Open Preferences'
+      ),
+      'Workbench activity'
+    );
+
+    let menus: Array<MenuBarMenu> = [
+      menuBarItem(
+        'file',
+        'File',
+        [
+          menuItem('file:save', 'Save Active File', null, null, 'Mod+S'),
+          menuItem('file:close', 'Close Active Tab'),
+          menuSeparator(),
+          menuItem(
+            'mode:explorer',
+            'Switch to Explorer Mode',
+            null,
+            iconColumns
+          )
+        ]
+      ),
+      menuBarItem(
+        'edit',
+        'Edit',
+        [
+          menuItem('edit:next-occ', 'Add Next Occurrence', null, null, 'Mod+D'),
+          menuItem('edit:collapse', 'Collapse Cursors', null, null, 'Escape')
+        ]
+      ),
+      menuBarItem(
+        'view',
+        'View',
+        [
+          menuItem('view:sidebar', 'Toggle Sidebar'),
+          menuItem('view:bottom', 'Toggle Bottom Panel'),
+          menuItem('view:problems', 'Show Problems Table'),
+          menuItem('view:terminal', 'Show Console Terminal'),
+          menuSeparator(),
+          menuItem(
+            'view:palette',
+            'Command Palette...',
+            null,
+            iconCommand,
+            'Mod+Shift+P'
+          ),
+          menuItem('view:prefs', 'Preferences...', null, iconSettings)
+        ]
+      ),
+      menuBarItem(
+        'help',
+        'Help',
+        [menuItem('help:about', 'About Zed Workbench')]
+      )
+    ];
+
+    this.#menuBar = new MenuBar(
+      menus,
+      (_menuId, itemId) => {
+        this.#handleMenuAction(itemId);
+      },
+      null,
+      none,
+      null,
+      'IDE Menu Bar'
+    );
+
+    this.#statusBar = new StatusBar(
+      this.#buildLeftStatus(),
+      this.#buildRightStatus(),
+      (segId) => {
+        if (segId == 'status:diags') {
+          this.showProblemsTab();
+        } else if (segId == 'status:explorer') {
+          this.#onSwitchToExplorer();
+        } else if (segId == 'status:branch') {
+          this.#onToast('Git Branch', 'Active branch: zenafx/wave4-zed');
+        }
+      },
+      'IDE Status Bar'
+    );
+
+    let ed = this.#editor as CodeEditor;
+    let sBar = this.#statusBar as StatusBar;
+    let editorTopPane = @ui Box {
+      style: editorPaneStyle,
+
+      $(docTabs)
+      Box {
+        style: breadcrumbBarStyle,
+
+        $(crumbs)
+        HStack(6.0, Align.Center) {
+          Badge(
+            initialFile?.languageLabel ?? 'Zena',
+            SemanticTone.Accent,
+            BadgeVariant.Soft,
+            BadgeSize.Sm
+          ) { label: $(this.#activeLanguageLabel) }
+        }
+      }
+      Box {
+        style: editorBoxStyle,
+
+        $(ed)
+      }
+    };
+
+    let cSplit = new SplitView(
+      [
+        new SplitPane('editor', editorTopPane, 0.62, 160.0),
+        new SplitPane('bottom', bTabs, 0.38, 120.0, 500.0, true)
+      ],
+      Orientation.Vertical,
+      5.0
+    );
+    this.#centerSplit = cSplit;
+
+    let sidebarPane = new IdeSidebarContent(this);
+    this.#outerSplit = new SplitView(
+      [
+        new SplitPane('ide-sidebar', sidebarPane, 0.25, 180.0, 340.0, true),
+        new SplitPane('ide-center', cSplit, 0.75, 340.0)
+      ],
+      Orientation.Horizontal,
+      5.0
+    );
+
+    // Sync initial caret at line 4 (`legacyMode`).
+    if (initialDiags.length > 1) {
+      let d = initialDiags[1];
+      ed.document.setCursor(d.start);
+      ed.addCursorAt(d.start);
+      let (ln, col) = computeLineCol(initialText, d.start);
+      this.#cursorLine = ln;
+      this.#cursorCol = col;
+      sBar.rightItems = this.#buildRightStatus();
+    }
+  }
+
+  editor: CodeEditor {
+    get {
+      return this.#editor as CodeEditor;
+    }
+  }
+
+  tree: TreeView<String> {
+    get {
+      return this.#tree as TreeView<String>;
+    }
+  }
+
+  problemsTable: DataTable<WorkspaceDiagnostic> {
+    get {
+      return this.#problemsTable as DataTable<WorkspaceDiagnostic>;
+    }
+  }
+
+  terminal: TerminalView {
+    get {
+      return this.#terminal as TerminalView;
+    }
+  }
+
+  activeFileId: String {
+    get {
+      return this.#activeFileId;
+    }
+  }
+
+  cursorLine: i32 {
+    get {
+      return this.#cursorLine;
+    }
+  }
+
+  cursorCol: i32 {
+    get {
+      return this.#cursorCol;
+    }
+  }
+
+  sidebarTab: String {
+    get {
+      return this.#sidebarTab;
+    }
+  }
+
+  _sidebarTab(): String {
+    return this.#sidebarTab;
+  }
+
+  _searchQuery(): String {
+    return this.#searchQuery;
+  }
+
+  _searchInput(): SearchInput {
+    return this.#searchInput as SearchInput;
+  }
+
+  _treeView(): TreeView<String> {
+    return this.#tree as TreeView<String>;
+  }
+
+  _dataset(): ProjectDataset {
+    return this.#dataset;
+  }
+
+  _prefs(): ZedPreferences {
+    return this.#prefs;
+  }
+
+  _editor(): CodeEditor {
+    return this.#editor as CodeEditor;
+  }
+
+  _openPreferences(): void {
+    this.#onOpenPreferences();
+  }
+
+  _showProblems(): void {
+    this.showProblemsTab();
+  }
+
+  /** Open or focus `fileId` in the editor tabs, optionally placing the caret. */
+  openFile(fileId: String, cursorOffset: i32 = -1): void {
+    let f = this.#dataset.findFile(fileId);
+    if (f == null || f.isFolder) {
+      return;
+    }
+    var hasTab = false;
+    for (let id in this.#openTabIds) {
+      if (id == fileId) {
+        hasTab = true;
+        break;
+      }
+    }
+    if (!hasTab) {
+      this.#openTabIds.push(fileId);
+    }
+
+    let ed = this.#editor as CodeEditor;
+    this.#activeFileId = fileId;
+    this.#activeLanguageLabel = f.languageLabel;
+    this.#suppressEditorSync = true;
+    ed.value = f.text;
+    ed.language = f.language;
+    ed.diagnostics = f.diagnostics;
+    if (cursorOffset >= 0) {
+      let clamped = if (cursorOffset > f.text.utf8.length) {
+        f.text.utf8.length;
+      } else {
+        cursorOffset;
+      };
+      ed.document.setCursor(clamped);
+      ed.addCursorAt(clamped);
+      let (ln, col) = computeLineCol(f.text, clamped);
+      this.#cursorLine = ln;
+      this.#cursorCol = col;
+      this.#cursorCount = 1;
+    } else {
+      this.#cursorLine = 1;
+      this.#cursorCol = 1;
+      this.#cursorCount = 1;
+    }
+    this.#suppressEditorSync = false;
+
+    let docTabs = this.#docTabs as Tabs;
+    docTabs.items = this.#buildDocTabItems();
+    docTabs.activeId = fileId;
+    (this.#breadcrumbs as Breadcrumbs).items = this.#buildBreadcrumbItems(
+      fileId
+    );
+    (this.#tree as TreeView<String>).selection.click(fileId);
+    (this.#statusBar as StatusBar).rightItems = this.#buildRightStatus();
+  }
+
+  /** Jump the editor to the file and byte offset of `diag`. */
+  jumpToDiagnostic(diag: WorkspaceDiagnostic): void {
+    this.openFile(diag.fileId, diag.startOffset);
+    (this.#editor as CodeEditor).focus();
+    this.#onToast(
+      `${diag.severityLabel} ${diag.code}`,
+      `${diag.filePath}:${diag.line}:${diag.col} — ${diag.message}`
+    );
+  }
+
+  /** Save the active buffer, clearing its dirty indicator. */
+  saveActiveFile(): void {
+    let f = this.#dataset.findFile(this.#activeFileId);
+    if (f != null) {
+      f.dirty = false;
+      (this.#docTabs as Tabs).items = this.#buildDocTabItems();
+      this.#onToast('File saved', f.path);
+    }
+  }
+
+  /** Toggle visibility of the left project sidebar pane. */
+  toggleSidebar(): void {
+    (this.#outerSplit as SplitView).toggleCollapse(0);
+    this.#sidebarVisible = !this.#sidebarVisible;
+  }
+
+  /** Toggle visibility of the bottom Console / Problems split pane. */
+  toggleBottomPanel(): void {
+    (this.#centerSplit as SplitView).toggleCollapse(1);
+    this.#bottomVisible = !this.#bottomVisible;
+  }
+
+  /** Switch the bottom panel to the Problems `DataTable` tab. */
+  showProblemsTab(): void {
+    if (!this.#bottomVisible) {
+      (this.#centerSplit as SplitView).expand(1);
+      this.#bottomVisible = true;
+    }
+    (this.#bottomTabs as Tabs).activeId = 'problems';
+  }
+
+  /** Switch the bottom panel to the Console `TerminalView` tab. */
+  showTerminalTab(): void {
+    if (!this.#bottomVisible) {
+      (this.#centerSplit as SplitView).expand(1);
+      this.#bottomVisible = true;
+    }
+    (this.#bottomTabs as Tabs).activeId = 'terminal';
+  }
+
+  /** Apply updated editor preferences from the Preferences `Dialog`. */
+  applyPreferences(prefs: ZedPreferences): void {
+    this.#prefs = prefs;
+    (this.#editor as CodeEditor).showLineNumbers = prefs.lineNumbers;
+    (this.#statusBar as StatusBar).rightItems = this.#buildRightStatus();
+  }
+
+  #setDiagnosticFilter(filterId: String): void {
+    this.#diagFilter = filterId;
+    let tbl = this.#problemsTable as DataTable<WorkspaceDiagnostic>;
+    if (filterId == 'errors') {
+      tbl.setFilter(
+        (d: WorkspaceDiagnostic, _idx) => d.severity == DiagnosticSeverity.Error
+      );
+    } else if (filterId == 'warnings') {
+      tbl.setFilter(
+        (d: WorkspaceDiagnostic, _idx) => d.severity
+          == DiagnosticSeverity.Warning
+      );
+    } else {
+      tbl.setFilter(null);
+    }
+  }
+
+  #findDiagnosticById(id: String): WorkspaceDiagnostic | null {
+    for (let d in this.#dataset.diagnostics) {
+      if (d.id == id) {
+        return d;
+      }
+    }
+    return null;
+  }
+
+  #closeTab(fileId: String): void {
+    if (this.#openTabIds.length <= 1) {
+      return;
+    }
+    let next = new GrowableArray<String>();
+    for (let id in this.#openTabIds) {
+      if (id != fileId) {
+        next.push(id);
+      }
+    }
+    this.#openTabIds = next;
+    if (this.#activeFileId == fileId && next.length > 0) {
+      this.openFile(next[0]);
+    } else {
+      (this.#docTabs as Tabs).items = this.#buildDocTabItems();
+    }
+  }
+
+  #onEditorTextChange(nextText: String): void {
+    if (this.#suppressEditorSync) {
+      return;
+    }
+    let f = this.#dataset.findFile(this.#activeFileId);
+    if (f != null) {
+      f.text = nextText;
+      if (!f.dirty) {
+        f.dirty = true;
+        (this.#docTabs as Tabs).items = this.#buildDocTabItems();
+      }
+    }
+  }
+
+  #onEditorSelectionChange(sels: SelectionSet): void {
+    if (this.#suppressEditorSync) {
+      return;
+    }
+    let f = this.#dataset.findFile(this.#activeFileId);
+    let text = f?.text ?? (this.#editor as CodeEditor).value;
+    let (ln, col) = computeLineCol(text, sels.primary.focus);
+    this.#cursorLine = ln;
+    this.#cursorCol = col;
+    this.#cursorCount = sels.length;
+    (this.#statusBar as StatusBar).rightItems = this.#buildRightStatus();
+  }
+
+  #buildDocTabItems(): Array<TabItem> {
+    let items = new GrowableArray<TabItem>(this.#openTabIds.length);
+    for (let id in this.#openTabIds) {
+      let f = this.#dataset.findFile(id);
+      if (f != null) {
+        items.push(
+          new TabItem(
+            f.id,
+            f.name,
+            null,
+            fileIconForPath(f.path),
+            f.dirty,
+            this.#openTabIds.length > 1
+          )
+        );
+      }
+    }
+    return items.toArray();
+  }
+
+  #buildBreadcrumbItems(fileId: String): Array<BreadcrumbItem> {
+    let items = new GrowableArray<BreadcrumbItem>(3);
+    items.push(new BreadcrumbItem('root', 'zena-fx-app', iconFolder));
+    if (fileId.startsWith('src/')) {
+      items.push(new BreadcrumbItem('dir:src', 'src', iconFolder));
+      let name = fileId.sliceBytes(4, fileId.length);
+      items.push(new BreadcrumbItem(fileId, name, fileIconForPath(fileId)));
+    } else {
+      items.push(new BreadcrumbItem(fileId, fileId, fileIconForPath(fileId)));
+    }
+    return items.toArray();
+  }
+
+  #buildLeftStatus(): Array<StatusSegment> {
+    var errCount = 0;
+    var warnCount = 0;
+    for (let d in this.#dataset.diagnostics) {
+      if (d.severity == DiagnosticSeverity.Error) {
+        errCount += 1;
+      } else if (d.severity == DiagnosticSeverity.Warning) {
+        warnCount += 1;
+      }
+    }
+    let diagTone = if (errCount > 0) {
+      StatusTone.Danger;
+    } else if (warnCount > 0) {
+      StatusTone.Warning;
+    } else {
+      StatusTone.Success;
+    };
+    let diagIcon = if (errCount > 0) {
+      iconStatusError;
+    } else if (warnCount > 0) {
+      iconStatusWarning;
+    } else {
+      iconStatusSuccess;
+    };
+    return [
+      new StatusSegment(
+        'status:branch',
+        'zenafx/wave4-zed',
+        iconGitBranch,
+        StatusTone.Accent
+      ),
+      new StatusSegment(
+        'status:diags',
+        `${errCount} errors, ${warnCount} warnings`,
+        diagIcon,
+        diagTone
+      )
+    ];
+  }
+
+  #buildRightStatus(): Array<StatusSegment> {
+    let f = this.#dataset.findFile(this.#activeFileId);
+    let lang = f?.languageLabel ?? 'Zena';
+    let selSuffix = if (this.#cursorCount > 1) {
+      ` (${this.#cursorCount} cursors)`;
+    } else {
+      '';
+    };
+    return [
+      new StatusSegment(
+        'status:cursor',
+        `Ln ${this.#cursorLine}, Col ${this.#cursorCol}${selSuffix}`,
+        null,
+        StatusTone.Neutral,
+        false
+      ),
+      new StatusSegment(
+        'status:encoding',
+        `UTF-8 · ${this.#prefs.tabSize as i32}sp`,
+        null,
+        StatusTone.Neutral,
+        false
+      ),
+      new StatusSegment(
+        'status:lang',
+        lang,
+        iconCode,
+        StatusTone.Neutral,
+        false
+      ),
+      new StatusSegment(
+        'status:explorer',
+        'Explorer Mode',
+        iconColumns,
+        StatusTone.Info
+      )
+    ];
+  }
+
+  #handleTerminalCommand(rawLine: String): void {
+    let term = this.#terminal as TerminalView;
+    let cmd = rawLine.trim();
+    if (cmd == 'clear') {
+      term.clear();
+    } else if (cmd == 'help') {
+      term.writeLine('Commands: help, status, diag, explorer, clear');
+    } else if (cmd == 'status') {
+      term.writeLine(
+        `Active file: ${this.#activeFileId} (Ln ${this.#cursorLine}, Col ${this.#cursorCol})`
+      );
+    } else if (cmd == 'diag') {
+      this.showProblemsTab();
+      term.writeLine(
+        `Showing ${this.#dataset.diagnostics.length} workspace diagnostics in Problems tab.`
+      );
+    } else if (cmd == 'explorer') {
+      this.#onSwitchToExplorer();
+    } else if (!cmd.isEmpty) {
+      term.writeLine(`Executed: ${cmd}`);
+    }
+    term.write('\\x1b[1;34mzed>\\x1b[0m ');
+  }
+
+  #handleMenuAction(itemId: String): void {
+    let ed = this.#editor as CodeEditor;
+    if (itemId == 'file:save') {
+      this.saveActiveFile();
+      return;
+    }
+    if (itemId == 'file:close') {
+      this.#closeTab(this.#activeFileId);
+      return;
+    }
+    if (itemId == 'mode:explorer') {
+      this.#onSwitchToExplorer();
+      return;
+    }
+    if (itemId == 'edit:next-occ') {
+      ed.selectNextOccurrence();
+      return;
+    }
+    if (itemId == 'edit:collapse') {
+      let off = ed.selections.primary.focus;
+      ed.document.setCursor(off);
+      ed.addCursorAt(off);
+      return;
+    }
+    if (itemId == 'view:sidebar') {
+      this.toggleSidebar();
+      return;
+    }
+    if (itemId == 'view:bottom') {
+      this.toggleBottomPanel();
+      return;
+    }
+    if (itemId == 'view:problems') {
+      this.showProblemsTab();
+      return;
+    }
+    if (itemId == 'view:terminal') {
+      this.showTerminalTab();
+      return;
+    }
+    if (itemId == 'view:palette') {
+      this.#onOpenPalette();
+      return;
+    }
+    if (itemId == 'view:prefs') {
+      this.#onOpenPreferences();
+      return;
+    }
+    if (itemId == 'help:about') {
+      this.#onToast(
+        'Zed Workbench',
+        'Wave 4 Showcase Track C · Multi-cursor CodeEditor + Terminal + DataTable'
+      );
+    }
+  }
+
+  build(): TemplateInstance {
+    let mb = this.#menuBar as MenuBar;
+    let ab = this.#activityBar as ActivityBar;
+    let os = this.#outerSplit as SplitView;
+    let sb = this.#statusBar as StatusBar;
+    return @ui Box {
+      style: ideRootStyle,
+      role: Role.Region,
+      ariaLabel: 'Zed IDE Workbench',
+
+      $(mb)
+      Box {
+        style: ideMiddleRowStyle,
+
+        $(ab)
+        Box {
+          style: Style {
+            width: full,
+            height: full,
+            grow: 1.0,
+            shrink: 1.0,
+            minWidth: px(0.0),
+            minHeight: px(0.0),
+            align: Align.Stretch
+          },
+
+          $(os)
+        }
+      }
+      $(sb)
+    };
+  }
+}
+
+final class IdeSidebarContent extends View {
+  #owner: IdeWorkspace;
+
+  new(owner: IdeWorkspace) : #owner = owner, super() {}
+
+  #renderSearchResults(): TemplateInstance {
+    let q = this.#owner._searchQuery().trim().toLowerCase();
+    let ds = this.#owner._dataset();
+    let items = new GrowableArray<ListItem>();
+    for (let f in ds.files) {
+      if (q.isEmpty
+        || f.path.toLowerCase().contains(q)
+        || f.text.toLowerCase().contains(q)) {
+        items.push(new ListItem(f.id, f.name, f.path, fileIconForPath(f.path)));
+      }
+    }
+    let sel = new SelectionModel<String>(SelectionMode.Single);
+    return @ui Box {
+      style: sidebarContentStyle,
+
+      $(this.#owner._searchInput())
+      ListView(
+        items.toArray(),
+        42.0,
+        sel,
+        SelectionMode.Single,
+        (ids) => {
+          if (ids.length > 0) {
+            this.#owner.openFile(ids[0]);
+          }
+        },
+        (item, _idx) => {
+          this.#owner.openFile(item.id);
+        },
+        'Search results'
+      )
+    };
+  }
+
+  #renderProblemsSummary(): TemplateInstance {
+    let ds = this.#owner._dataset();
+    var errCount = 0;
+    var warnCount = 0;
+    for (let d in ds.diagnostics) {
+      if (d.severity == DiagnosticSeverity.Error) {
+        errCount += 1;
+      } else if (d.severity == DiagnosticSeverity.Warning) {
+        warnCount += 1;
+      }
+    }
+    return @ui Box {
+      style: sidebarContentStyle,
+
+      HStack(6.0, Align.Center) {
+        Badge(
+          `${errCount} Errors`,
+          SemanticTone.Danger,
+          BadgeVariant.Soft,
+          BadgeSize.Sm
+        )
+        Badge(
+          `${warnCount} Warnings`,
+          SemanticTone.Warning,
+          BadgeVariant.Soft,
+          BadgeSize.Sm
+        )
+      }
+      Text(
+        'Diagnostics appear inline with wavy underlines and in the bottom Problems DataTable.'
+      ) { style: mutedNoteStyle }
+      ButtonView(
+        'Focus Problems Table',
+        () => {
+          this.#owner._showProblems();
+        },
+        ButtonVariant.Outline,
+        ControlSize.Sm,
+        iconWarning
+      )
+    };
+  }
+
+  #renderQuickSettings(): TemplateInstance {
+    let ed = this.#owner._editor();
+    return @ui Box {
+      style: sidebarContentStyle,
+
+      Switch(
+        ed.showLineNumbers,
+        'Line numbers',
+        (v) => {
+          ed.showLineNumbers = v;
+        },
+        ControlSize.Sm
+      )
+      Text(
+        'Configure font size, tab width, keymap, and format-on-save in Preferences.'
+      ) { style: mutedNoteStyle }
+      ButtonView(
+        'Open Preferences...',
+        () => {
+          this.#owner._openPreferences();
+        },
+        ButtonVariant.Solid,
+        ControlSize.Sm,
+        iconSettings
+      )
+    };
+  }
+
+  build(): TemplateInstance {
+    let tab = this.#owner._sidebarTab();
+    let title = if (tab == 'search') {
+      'SEARCH';
+    } else if (tab == 'problems') {
+      'DIAGNOSTICS';
+    } else if (tab == 'settings') {
+      'QUICK SETTINGS';
+    } else {
+      'PROJECT FILES';
+    };
+
+    return @ui Box {
+      style: sidebarHostStyle,
+      role: Role.Region,
+      ariaLabel: 'IDE Sidebar',
+
+      Box {
+        style: Style {
+          width: full,
+          padding: { x: 12.0, y: 8.0 },
+          axis: Axis.Row,
+          align: Align.Center,
+          justify: Justify.SpaceBetween,
+          shrink: 0.0
+        },
+
+        Text(title) { style: sidebarHeadingStyle }
+      }
+      $(if (tab == 'search') {
+        this.#renderSearchResults();
+      } else if (tab == 'problems') {
+        this.#renderProblemsSummary();
+      } else if (tab == 'settings') {
+        this.#renderQuickSettings();
+      } else {
+        @ui Box {
+          style: Style {
+            width: full,
+            grow: 1.0,
+            shrink: 1.0,
+            minHeight: px(0.0),
+            padding: { x: 4.0, y: 4.0 }
+          },
+
+          $(this.#owner._treeView())
+        };
+      })
+    };
+  }
+}

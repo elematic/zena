@@ -1,0 +1,294 @@
+/**
+ * Host-independent command registry with MRU recency tracking and fuzzy search
+ * for `CommandPalette`, `MenuBar`, and `ContextMenu`.
+ */
+
+import {HashMap, OrderedHashMap} from 'zena:collections';
+import {HighlightSpan, fuzzyFilter, fuzzyScore} from './interaction.zena';
+
+/** A registered command action displayed in palettes and menus. */
+export final class CommandItem {
+  id: String;
+  label: String;
+  category: String | null;
+  shortcut: String | null;
+  keywords: GrowableArray<String>;
+  enabled: boolean;
+
+  new(this.id, this.label, this.category = null, this.shortcut = null, keywords: GrowableArray<String> | null = null, this.enabled = true) : keywords = if (keywords
+    != null) keywords.toArray() else new GrowableArray<String>() {}
+
+  /** Full display label prefixed by `category` when present. */
+  displayTitle: String {
+    get {
+      let cat = this.category;
+      return if (cat != null) `${cat}: ${this.label}` else this.label;
+    }
+  }
+}
+
+/** A ranked search result returned by `CommandRegistry.search`. */
+export final class CommandMatch {
+  command: CommandItem;
+  score: i32;
+  labelSpans: GrowableArray<HighlightSpan>;
+  isRecent: boolean;
+
+  new(this.command, this.score, this.labelSpans, this.isRecent) {}
+}
+
+/**
+ * Registry of named commands with MRU history and fuzzy search backed by
+ * `fuzzyFilter` / `fuzzyScore`.
+ */
+export final class CommandRegistry {
+  #commands = new OrderedHashMap<String, CommandItem>();
+  #recentIds = new GrowableArray<String>();
+  maxRecent: i32;
+
+  new(maxRecent: i32 = 20) : maxRecent = if (maxRecent > 0) maxRecent else 1 {}
+
+  /** Number of registered commands. */
+  count: i32 {
+    get {
+      return this.#commands.size;
+    }
+  }
+
+  /** Registers or replaces `item` by its `id`. */
+  register(item: CommandItem): void {
+    this.#commands[item.id] = item;
+  }
+
+  /** Removes the command with `id` (and drops it from recents). Returns true if present. */
+  unregister(id: String): boolean {
+    if (!this.#commands.delete(id)) {
+      return false;
+    }
+    this.#removeRecent(id);
+    return true;
+  }
+
+  /** Whether a command with `id` is registered. */
+  has(id: String): boolean {
+    return this.#commands.has(id);
+  }
+
+  /** Looks up a command by `id`. */
+  get(id: String): inline (true, CommandItem) | inline (false, _) {
+    return this.#commands.get(id);
+  }
+
+  /** Returns all registered commands in registration order. */
+  all(): GrowableArray<CommandItem> {
+    let out = new GrowableArray<CommandItem>(this.#commands.size);
+    for (let {value} in this.#commands) {
+      out.push(value);
+    }
+    return out;
+  }
+
+  /**
+   * Marks `id` as the most recently executed command. Returns false if `id` is
+   * not registered.
+   */
+  recordRecent(id: String): boolean {
+    if (!this.#commands.has(id)) {
+      return false;
+    }
+    this.#removeRecent(id);
+    let next = new GrowableArray<String>(this.#recentIds.length + 1);
+    next.push(id);
+    let limit = this.maxRecent - 1;
+    var copied = 0;
+    for (let existing in this.#recentIds) {
+      if (copied >= limit) {
+        break;
+      }
+      next.push(existing);
+      copied += 1;
+    }
+    this.#recentIds.clear();
+    for (let rid in next) {
+      this.#recentIds.push(rid);
+    }
+    return true;
+  }
+
+  /** Returns recent command IDs from most recent to oldest. */
+  recentIds(): GrowableArray<String> {
+    return this.#recentIds.toArray();
+  }
+
+  /** Clears the recent-command history. */
+  clearRecent(): void {
+    this.#recentIds.clear();
+  }
+
+  /**
+   * Searches registered commands against `query`.
+   *
+   * On an empty query, recently used commands appear first in MRU order
+   * followed by remaining commands in registration order. On a non-empty query,
+   * matches labels via `fuzzyFilter` (preserving UTF-8 `HighlightSpan`s on
+   * `command.label`) and also falls back to category/keyword fuzzy matches,
+   * applying a recency tie-breaker boost.
+   */
+  search(query: String, includeDisabled: boolean = false): GrowableArray<CommandMatch> {
+    let eligible = new GrowableArray<CommandItem>();
+    for (let {value} in this.#commands) {
+      if (includeDisabled || value.enabled) {
+        eligible.push(value);
+      }
+    }
+
+    let recentRank = new HashMap<String, i32>();
+    for (let i in 0..this.#recentIds.length) {
+      recentRank[this.#recentIds[i]] = i;
+    }
+
+    let trimmed = query.trim();
+    if (trimmed.isEmpty) {
+      let matches = new GrowableArray<CommandMatch>(eligible.length);
+      let order = new GrowableArray<i32>(eligible.length);
+      for (let i in 0..eligible.length) {
+        let cmd = eligible[i];
+        let isRecent = recentRank.has(cmd.id);
+        let score = if (let (true, rank) = recentRank.get(cmd.id)) {
+          1000 + (this.maxRecent - rank);
+        } else {
+          0;
+        };
+        order.push(i);
+        matches.push(
+          new CommandMatch(
+            cmd,
+            score,
+            new GrowableArray<HighlightSpan>(),
+            isRecent
+          )
+        );
+      }
+      order.sort(
+        (a, b) => {
+          let ma = matches[a];
+          let mb = matches[b];
+          if (ma.score != mb.score) {
+            return mb.score - ma.score;
+          }
+          return a - b;
+        }
+      );
+      let out = new GrowableArray<CommandMatch>(order.length);
+      for (let idx in order) {
+        out.push(matches[idx]);
+      }
+      return out;
+    }
+
+    // Primary label match via `fuzzyFilter` for exact highlight spans on `label`.
+    let labelMatched = new HashMap<String, CommandMatch>();
+    let labelResults = fuzzyFilter<CommandItem>(
+      trimmed,
+      eligible,
+      (cmd) => cmd.label
+    );
+    for (let res in labelResults) {
+      let cmd = res.item;
+      let isRecent = recentRank.has(cmd.id);
+      let boost = if (let (true, rank) = recentRank.get(cmd.id)) {
+        this.maxRecent - rank;
+      } else {
+        0;
+      };
+      labelMatched[cmd.id] = new CommandMatch(
+        cmd,
+        res.score + boost,
+        res.spans,
+        isRecent
+      );
+    }
+
+    // Collect combined matches (also checking category/keywords for non-label hits).
+    let raw = new GrowableArray<CommandMatch>();
+    let order = new GrowableArray<i32>();
+    for (let cmd in eligible) {
+      let isRecent = recentRank.has(cmd.id);
+      let boost = if (let (true, rank) = recentRank.get(cmd.id)) {
+        this.maxRecent - rank;
+      } else {
+        0;
+      };
+
+      if (let (true, existing) = labelMatched.get(cmd.id)) {
+        order.push(raw.length);
+        raw.push(existing);
+        continue;
+      }
+
+      var bestSecondary = -1000000000;
+      var matchedSecondary = false;
+      let cat = cmd.category;
+      if (cat != null) {
+        if (let (true, m) = fuzzyScore(trimmed, `${cat}: ${cmd.label}`)) {
+          // Slightly below direct label matches of the same score.
+          let candidateScore = m.score - 10 + boost;
+          if (!matchedSecondary || candidateScore > bestSecondary) {
+            bestSecondary = candidateScore;
+            matchedSecondary = true;
+          }
+        }
+      }
+      for (let kw in cmd.keywords) {
+        if (let (true, m) = fuzzyScore(trimmed, kw)) {
+          let candidateScore = m.score - 15 + boost;
+          if (!matchedSecondary || candidateScore > bestSecondary) {
+            bestSecondary = candidateScore;
+            matchedSecondary = true;
+          }
+        }
+      }
+      if (matchedSecondary) {
+        order.push(raw.length);
+        raw.push(
+          new CommandMatch(
+            cmd,
+            bestSecondary,
+            new GrowableArray<HighlightSpan>(),
+            isRecent
+          )
+        );
+      }
+    }
+
+    order.sort(
+      (a, b) => {
+        let ma = raw[a];
+        let mb = raw[b];
+        if (ma.score != mb.score) {
+          return mb.score - ma.score;
+        }
+        return a - b;
+      }
+    );
+
+    let sorted = new GrowableArray<CommandMatch>(order.length);
+    for (let idx in order) {
+      sorted.push(raw[idx]);
+    }
+    return sorted;
+  }
+
+  #removeRecent(id: String): void {
+    let kept = new GrowableArray<String>(this.#recentIds.length);
+    for (let existing in this.#recentIds) {
+      if (existing != id) {
+        kept.push(existing);
+      }
+    }
+    this.#recentIds.clear();
+    for (let existing in kept) {
+      this.#recentIds.push(existing);
+    }
+  }
+}

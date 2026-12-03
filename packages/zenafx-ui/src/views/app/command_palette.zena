@@ -1,0 +1,1126 @@
+/**
+ * Modal quick-action / quick-open command palette (`CommandPalette`) built on
+ * `OverlayTier.Dialog`, `CommandRegistry`, `FuzzyMatch` highlight spans, `Kbd`
+ * shortcut hints, and `Role.Dialog`/`Role.SearchBox`/`Role.ListBox`/`Role.ListOption`.
+ */
+
+import {HashMap} from 'zena:collections';
+import {Option, Some, none, some} from 'zena:core';
+import {Effect, signal, unowned} from 'zena:signals';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  Color,
+  Cursor,
+  FlagAttribute,
+  Justify,
+  KeyAnswer,
+  KeyEvent,
+  Overflow,
+  OverlayDismissReason,
+  OverlayHandle,
+  OverlaySpec,
+  OverlayTier,
+  Role,
+  Slot,
+  Style,
+  TemplateInstance,
+  Text,
+  TextOverflow,
+  TextSpan,
+  View,
+  When,
+  WhiteSpace,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  disabled,
+  full,
+  gte,
+  hovered,
+  lte,
+  modal as modalAttr,
+  openOverlay,
+  prefersHighContrast,
+  px,
+  repeat,
+  rgb,
+  selected,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {Editing, oneLine} from '../../editing.zena';
+import {
+  CommandItem,
+  CommandMatch,
+  CommandRegistry,
+} from '../../command_model.zena';
+import {
+  Platform,
+  Shortcut,
+  matchesShortcut,
+  parseShortcut,
+} from '../../interaction.zena';
+import {black, transparent, withAlpha} from '../../tokens/palette.zena';
+import {
+  Density,
+  controlHeightMd,
+  densityStyle,
+} from '../../tokens/density.zena';
+import {
+  accentFillSubtle,
+  accentText,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  fontSizeMd,
+  fontSizeSm,
+  fontSizeXs,
+  itemBgHover,
+  radiusLg,
+  radiusMd,
+  radiusSm,
+  radiusXl,
+  shadowLg,
+  surfaceOverlay,
+  surfaceRaised,
+  systemTheme,
+  textDisabled,
+  textMuted,
+  textPrimary,
+  textSecondary,
+} from '../../tokens/theme.zena';
+import {iconSearch} from '../../icons/paths.zena';
+import {Icon, IconSize} from '../media/icon.zena';
+import {Kbd, KbdSize} from '../text/kbd.zena';
+import {resolveMenuShortcutKeys} from './menu.zena';
+
+let backdropContainerStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Column,
+  align: Align.Center,
+  padding: { top: 64.0, left: 16.0, right: 16.0, bottom: 24.0 }
+};
+
+let paletteCardStyle = Style {
+  ...shadowLg,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  width: px(540.0),
+  maxWidth: full,
+  maxHeight: px(420.0),
+  overflowY: Overflow.Hidden,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceOverlay)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusXl)
+  useProp(textColorProp, textPrimary)
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let searchRowStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 10.0,
+  padding: { x: 14.0, y: 12.0 },
+  shrink: 0.0,
+
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 10.0, y: 8.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 16.0, y: 14.0 } }
+};
+
+let searchInputBoxStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  grow: 1.0,
+  shrink: 1.0,
+  overflowX: Overflow.Hidden,
+  cursor: Cursor.Text
+};
+
+let searchTextStyle = Style {
+  fontWeight: 400,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeMd)
+};
+
+let searchPlaceholderStyle = Style {
+  fontWeight: 400,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+  unselectable: true,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeMd)
+};
+
+let hairlineDividerStyle = Style {
+  width: full,
+  height: px(1.0),
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+let resultsListStyle = Style {
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { all: 6.0 },
+  gap: 2.0,
+  grow: 1.0,
+  shrink: 1.0,
+  overflowY: Overflow.Scroll
+};
+
+let sectionHeaderStyle = Style {
+  padding: { left: 8.0, right: 8.0, top: 6.0, bottom: 3.0 },
+  shrink: 0.0,
+  unselectable: true
+};
+
+let sectionHeaderTextStyle = Style {
+  fontWeight: 600,
+  letterSpacing: 0.4,
+  whiteSpace: WhiteSpace.NoWrap,
+  unselectable: true,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let resultRowStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  gap: 10.0,
+  padding: { x: 10.0, y: 7.0 },
+  shrink: 0.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+
+  useProp(cornerRadiusProp, radiusMd)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+  }
+  When(selected) {
+    useProp(backgroundProp, accentFillSubtle)
+  }
+  When(disabled) { cursor: Cursor.Default, background: transparent }
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 8.0, y: 5.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 12.0, y: 9.0 } }
+};
+
+let resultLeftStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 8.0,
+  grow: 1.0,
+  shrink: 1.0,
+  overflowX: Overflow.Hidden
+};
+
+let resultRightStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 8.0,
+  shrink: 0.0
+};
+
+let resultCategoryTagStyle = Style {
+  padding: { x: 6.0, y: 2.0 },
+  shrink: 0.0,
+  unselectable: true,
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusSm)
+};
+
+let resultCategoryTextStyle = Style {
+  fontWeight: 500,
+  whiteSpace: WhiteSpace.NoWrap,
+  unselectable: true,
+
+  useProp(textColorProp, textSecondary)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let resultLabelStyle = Style {
+  fontWeight: 400,
+  whiteSpace: WhiteSpace.NoWrap,
+  textOverflow: TextOverflow.Ellipsis,
+  shrink: 1.0,
+  unselectable: true,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let resultDisabledLabelStyle = Style {
+  ...resultLabelStyle,
+
+  useProp(textColorProp, textDisabled)
+};
+
+let recentTagTextStyle = Style {
+  fontWeight: 500,
+  whiteSpace: WhiteSpace.NoWrap,
+  unselectable: true,
+
+  useProp(textColorProp, accentText)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let emptyStateStyle = Style {
+  width: full,
+  padding: { x: 16.0, y: 28.0 },
+  align: Align.Center,
+  justify: Justify.Center,
+  shrink: 0.0
+};
+
+let emptyStateTextStyle = Style {
+  fontWeight: 400,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let defaultHighlightColor = rgb(0.16, 0.42, 0.90);
+
+sealed class PaletteDisplayRow {
+  case SectionRow(key: String, title: String)
+  case MatchRow(key: String, navIndex: i32, matchItem: CommandMatch)
+  case EmptyRow(key: String, message: String)
+}
+
+final class PaletteSearchInput extends View {
+  @signal var query: String;
+  @signal var placeholder: String;
+  #onQueryChange: (next: String) => void;
+  #onNavigate: (delta: i32) => void;
+  #onSubmit: () => void;
+  #onEscape: () => void;
+
+  new(query: String, placeholder: String, onQueryChange: (next: String) => void, onNavigate: (delta: i32) => void, onSubmit: () => void, onEscape: () => void) : query = query, placeholder = placeholder, #onQueryChange = onQueryChange, #onNavigate = onNavigate, #onSubmit = onSubmit, #onEscape = onEscape, super() {}
+
+  focusInput(): boolean {
+    return this.focusAt(0 as u32);
+  }
+
+  #editing(): Editing {
+    let cur = this.query;
+    let end = cur.utf8.length;
+    return match (this.selectionAt(1 as u32)) {
+      case (true, let anchor, let focus): new Editing(cur, anchor, focus)
+      case (false, _, _): new Editing(cur, end, end)
+    };
+  }
+
+  #handleKey(event: KeyEvent): KeyAnswer {
+    if (!event.down) {
+      return KeyAnswer.Pass;
+    }
+    let key = event.key;
+    if (key == 'ArrowDown') {
+      this.#onNavigate(1);
+      return KeyAnswer.Used;
+    }
+    if (key == 'ArrowUp') {
+      this.#onNavigate(-1);
+      return KeyAnswer.Used;
+    }
+    if (key == 'Enter') {
+      this.#onSubmit();
+      return KeyAnswer.Used;
+    }
+    if (key == 'Escape') {
+      this.#onEscape();
+      return KeyAnswer.Used;
+    }
+    let held = event.modifiers;
+    let before = this.#editing();
+    var next: Editing | null = null;
+    if (let Some {value} = event.text) {
+      next = before.pressed(
+        {
+          key: key,
+          typed: oneLine(value),
+          shift: held.shift,
+          control: held.control,
+          alt: held.alt,
+          meta: held.meta
+        }
+      );
+    } else {
+      next = before.pressed(
+        {
+          key: key,
+          shift: held.shift,
+          control: held.control,
+          alt: held.alt,
+          meta: held.meta
+        }
+      );
+    }
+    if (next == null) {
+      return KeyAnswer.Pass;
+    }
+    if (next.text != before.text) {
+      this.query = next.text;
+      this.#onQueryChange(next.text);
+    }
+    this.selectAt(1 as u32, next.anchor, next.focus);
+    return KeyAnswer.Used;
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: searchInputBoxStyle,
+      focusable: true,
+      role: Role.SearchBox,
+      ariaLabel: $(this.placeholder),
+      onKey: (e) => this.#handleKey(e),
+
+      Text($(this.query)) { editable: true, style: searchTextStyle }
+      Text(
+        $(if (this.query.isEmpty) this.placeholder else '')
+      ) { style: searchPlaceholderStyle }
+    };
+  }
+}
+
+final class CommandPaletteOverlay extends View {
+  @signal var registry: CommandRegistry;
+  @signal var query: String;
+  @signal var activeIndex: i32 = 0;
+  @signal var placeholder: String;
+  @signal var emptyText: String;
+  @signal var theme: Style;
+  @signal var density: Option<Density>;
+
+  #showRecentSection: boolean;
+  #groupByCategory: boolean;
+  #includeDisabled: boolean;
+  #platform: Platform;
+  #onQueryChange: (next: String) => void;
+  #onExecute: (cmd: CommandItem) => void;
+  #onClose: () => void;
+
+  var #searchInput: PaletteSearchInput;
+  var #lastMatches: GrowableArray<CommandMatch> = new GrowableArray<CommandMatch>();
+  var #lastQuery: String | null = null;
+  var #lastRegistry: CommandRegistry | null = null;
+
+  new(registry: CommandRegistry, query: String, placeholder: String, emptyText: String, theme: Style, density: Option<Density>, showRecentSection: boolean, groupByCategory: boolean, includeDisabled: boolean, platform: Platform, onQueryChange: (next: String) => void, onExecute: (cmd: CommandItem) => void, onClose: () => void) : registry = registry, query = query, placeholder = placeholder, emptyText = emptyText, theme = theme, density = density, #showRecentSection = showRecentSection, #groupByCategory = groupByCategory, #includeDisabled = includeDisabled, #platform = platform, #onQueryChange = onQueryChange, #onExecute = onExecute, #onClose = onClose, #searchInput = new PaletteSearchInput(
+    query,
+    placeholder,
+    (next) => {},
+    (delta) => {},
+    () => {},
+    () => {}
+  ), super() {
+    this.#searchInput = new PaletteSearchInput(
+      query,
+      placeholder,
+      (next) => {
+        this.query = next;
+        this.activeIndex = 0;
+        this.#onQueryChange(next);
+      },
+      (delta) => {
+        this.#moveSelection(delta);
+      },
+      () => {
+        this.#executeActive();
+      },
+      () => {
+        this.#onClose();
+      }
+    );
+  }
+
+  focusInput(): boolean {
+    return this.#searchInput.focusInput();
+  }
+
+  #effectiveThemeStyle(): Style {
+    var composed = this.theme;
+    if (let Some {value} = this.density) {
+      let dens = densityStyle(value);
+      composed = Style { ...composed, ...dens };
+    }
+    return Style { ...composed, ...backdropContainerStyle };
+  }
+
+  #computeMatches(): GrowableArray<CommandMatch> {
+    let q = this.query;
+    let reg = this.registry;
+    if (this.#lastQuery == q && this.#lastRegistry === reg) {
+      return this.#lastMatches;
+    }
+    let matches = reg.search(q, this.#includeDisabled);
+    this.#lastQuery = q;
+    this.#lastRegistry = reg;
+    this.#lastMatches = matches;
+    return matches;
+  }
+
+  #moveSelection(delta: i32): void {
+    let matches = this.#computeMatches();
+    let count = matches.length;
+    if (count == 0) {
+      this.activeIndex = -1;
+      return;
+    }
+    var cur = this.activeIndex;
+    if (cur < 0 || cur >= count) {
+      cur = if (delta >= 0) -1 else 0;
+    }
+    for (let _step in 0..count) {
+      cur = (cur + delta + count) % count;
+      if (matches[cur].command.enabled) {
+        this.activeIndex = cur;
+        return;
+      }
+    }
+  }
+
+  #executeAt(index: i32): void {
+    let matches = this.#computeMatches();
+    if (index < 0 || index >= matches.length) {
+      return;
+    }
+    let cmd = matches[index].command;
+    if (!cmd.enabled) {
+      return;
+    }
+    this.#onExecute(cmd);
+  }
+
+  #executeActive(): void {
+    let matches = this.#computeMatches();
+    if (matches.length == 0) {
+      return;
+    }
+    var idx = this.activeIndex;
+    if (idx < 0 || idx >= matches.length || !matches[idx].command.enabled) {
+      for (let i in 0..matches.length) {
+        if (matches[i].command.enabled) {
+          idx = i;
+          break;
+        }
+      }
+    }
+    this.#executeAt(idx);
+  }
+
+  #displayRows(): GrowableArray<PaletteDisplayRow> {
+    let matches = this.#computeMatches();
+    let out = new GrowableArray<PaletteDisplayRow>();
+    if (matches.length == 0) {
+      out.push(new EmptyRow('empty', this.emptyText));
+      return out;
+    }
+
+    let isEmptyQuery = this.query.trim().isEmpty;
+    if (!isEmptyQuery || !this.#groupByCategory) {
+      var seenRecent = false;
+      var seenOther = false;
+      for (let i in 0..matches.length) {
+        let m = matches[i];
+        if (this.#showRecentSection && isEmptyQuery) {
+          if (m.isRecent && !seenRecent) {
+            seenRecent = true;
+            out.push(new SectionRow('sec:recent', 'RECENT'));
+          } else if (!m.isRecent && !seenOther) {
+            seenOther = true;
+            out.push(new SectionRow('sec:commands', 'COMMANDS'));
+          }
+        }
+        out.push(new MatchRow(`cmd:${m.command.id}:${i}`, i, m));
+      }
+      return out;
+    }
+
+    // On an empty query with grouping enabled, show Recent first, then group by category.
+    let recentRows = new GrowableArray<CommandMatch>();
+    let categoryOrder = new GrowableArray<String>();
+    let byCategory = new HashMap<String, GrowableArray<CommandMatch>>();
+
+    for (let m in matches) {
+      if (this.#showRecentSection && m.isRecent) {
+        recentRows.push(m);
+        continue;
+      }
+      let cat = m.command.category ?? 'General';
+      if (let (true, list) = byCategory.get(cat)) {
+        list.push(m);
+      } else {
+        let list = new GrowableArray<CommandMatch>();
+        list.push(m);
+        byCategory[cat] = list;
+        categoryOrder.push(cat);
+      }
+    }
+
+    let reordered = new GrowableArray<CommandMatch>(matches.length);
+    var nav = 0;
+    if (recentRows.length > 0) {
+      out.push(new SectionRow('sec:recent', 'RECENT'));
+      for (let m in recentRows) {
+        reordered.push(m);
+        out.push(new MatchRow(`cmd:${m.command.id}:${nav}`, nav, m));
+        nav += 1;
+      }
+    }
+    for (let cat in categoryOrder) {
+      out.push(new SectionRow(`sec:cat:${cat}`, cat.asciiUpperCase()));
+      if (let (true, list) = byCategory.get(cat)) {
+        for (let m in list) {
+          reordered.push(m);
+          out.push(new MatchRow(`cmd:${m.command.id}:${nav}`, nav, m));
+          nav += 1;
+        }
+      }
+    }
+    this.#lastMatches = reordered;
+    return out;
+  }
+
+  #buildSpans(m: CommandMatch): Array<TextSpan> {
+    if (m.labelSpans.length == 0) {
+      return [];
+    }
+    let out = new GrowableArray<TextSpan>(m.labelSpans.length);
+    for (let sp in m.labelSpans) {
+      out.push(
+        new TextSpan(
+          sp.start as u32,
+          sp.end as u32,
+          some(defaultHighlightColor),
+          some(700 as u16),
+          none,
+          none,
+          none,
+          none
+        )
+      );
+    }
+    return out;
+  }
+
+  #rowTags(isActive: boolean, isDisabled: boolean): Array<FlagAttribute> {
+    let out = new GrowableArray<FlagAttribute>();
+    if (isDisabled) {
+      out.push(disabled);
+    } else if (isActive) {
+      out.push(selected);
+    }
+    return out;
+  }
+
+  #renderCategoryBadge(cmd: CommandItem): TemplateInstance | null {
+    let cat = cmd.category;
+    if (cat == null || cat.isEmpty) {
+      return null;
+    }
+    return @ui Box {
+      style: resultCategoryTagStyle,
+
+      Text(cat) { style: resultCategoryTextStyle }
+    };
+  }
+
+  #renderRecentBadge(isRecent: boolean): TemplateInstance | null {
+    if (!isRecent) {
+      return null;
+    }
+    return @ui Text('Recent') { style: recentTagTextStyle };
+  }
+
+  #renderShortcut(cmd: CommandItem): TemplateInstance | null {
+    let sc = cmd.shortcut;
+    if (sc == null || sc.isEmpty) {
+      return null;
+    }
+    return @ui Kbd(resolveMenuShortcutKeys(sc, this.#platform), KbdSize.Sm) {};
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#effectiveThemeStyle()),
+      onPointerDown: (_e) => {
+        this.#onClose();
+        return Answer.StopPropagation;
+      },
+
+      Box {
+        style: paletteCardStyle,
+        role: Role.Dialog,
+        ariaLabel: 'Command Palette',
+        tags: [modalAttr],
+        onPointerDown: (_e) => Answer.StopPropagation,
+
+        Box {
+          style: searchRowStyle,
+
+          Icon(iconSearch, IconSize.Sm) {}
+          $(this.#searchInput)
+          Kbd('Esc', KbdSize.Sm) {}
+        }
+        Box { style: hairlineDividerStyle }
+        Box {
+          style: resultsListStyle,
+          role: Role.ListBox,
+          ariaLabel: 'Commands',
+
+          $(repeat(
+            this.#displayRows(),
+            (row) => match (row) {
+              case SectionRow {key}: key
+              case MatchRow {key}: key
+              case EmptyRow {key}: key
+            },
+            (row) => match (row) {
+              case SectionRow {title}: @ui Box {
+                style: sectionHeaderStyle,
+                role: Role.Generic,
+                ariaLabel: title,
+
+                Text(title) { style: sectionHeaderTextStyle }
+              }
+              case EmptyRow {message}: @ui Box {
+                style: emptyStateStyle,
+
+                Text(message) { style: emptyStateTextStyle }
+              }
+              case MatchRow {navIndex, matchItem}: {
+                let cmd = matchItem.command;
+                let isDis = !cmd.enabled;
+                let spans = this.#buildSpans(matchItem);
+                @ui Box {
+                  style: resultRowStyle,
+                  role: Role.ListOption,
+                  ariaLabel: cmd.displayTitle,
+                  tags: $(this.#rowTags(this.activeIndex == navIndex, isDis)),
+                  onEnter: () => {
+                    if (!isDis) {
+                      this.activeIndex = navIndex;
+                    }
+                  },
+                  onDown: () => {
+                    if (!isDis) {
+                      this.#executeAt(navIndex);
+                    }
+                  },
+
+                  Box {
+                    style: resultLeftStyle,
+
+                    $(this.#renderCategoryBadge(cmd))
+                    Text(
+                      cmd.label
+                    ) {
+                      style: if (isDis) resultDisabledLabelStyle else resultLabelStyle,
+                      spans: spans
+                    }
+                  }
+                  Box {
+                    style: resultRightStyle,
+
+                    $(this.#renderRecentBadge(matchItem.isRecent))
+                    $(this.#renderShortcut(cmd))
+                  }
+                };
+              }
+            }
+          ))
+        }
+      }
+    };
+  }
+}
+
+/**
+ * Modal quick-action / quick-open command palette (`OverlayTier.Dialog`)
+ * triggered via `Cmd+K`/`Ctrl+K` or reactive `open` signal, with fuzzy search
+ * over `CommandRegistry`, highlight spans, section groups, `Kbd` shortcut
+ * hints, and modal focus trap/restore.
+ */
+export class CommandPalette extends View {
+  @signal var #registry: CommandRegistry;
+  @signal var #open: boolean;
+  @signal var #query: String = '';
+  @signal var #theme: Style | null;
+  @signal var #density: Option<Density>;
+  @signal var #style: Style | null;
+  @signal var #placeholder: String;
+  @signal var #emptyText: String;
+
+  #shortcutSpec: String | null;
+  var #parsedShortcut: Shortcut | null = null;
+  #platform: Option<Platform>;
+  #showRecentSection: boolean;
+  #groupByCategory: boolean;
+  #recordRecent: boolean;
+  #includeDisabled: boolean;
+  var #restoreFocus: View | null;
+  #restoreFocusTarget: u32;
+  #scrimColor: Color;
+  var #onOpenChange: ((open: boolean) => void) | null;
+  var #onExecute: ((command: CommandItem) => void) | null;
+
+  var #syncEffect: Effect | null = null;
+  var #handle: OverlayHandle | null = null;
+  var #overlayView: CommandPaletteOverlay | null = null;
+  var #isShowing: boolean = false;
+  var #showToken: i32 = 0;
+
+  new(registry: CommandRegistry = new CommandRegistry(), open: boolean = false, onOpenChange: ((open: boolean) => void) | null = null, onExecute: ((command: CommandItem) => void) | null = null, shortcut: String | null = 'Mod+K', placeholder: String = 'Type a command or search...', emptyText: String = 'No matching commands', showRecentSection: boolean = true, groupByCategory: boolean = true, recordRecent: boolean = true, includeDisabled: boolean = false, restoreFocus: View | null = null, restoreFocusTarget: u32 = 0 as u32, platform: Option<Platform> = none, scrimColor: Color = withAlpha(
+    black,
+    0.45 as f32
+  ), theme: Style | null = systemTheme, density: Option<Density> = none, style: Style | null = null) : #registry = registry, #open = open, #onOpenChange = onOpenChange, #onExecute = onExecute, #shortcutSpec = shortcut, #placeholder = placeholder, #emptyText = emptyText, #showRecentSection = showRecentSection, #groupByCategory = groupByCategory, #recordRecent = recordRecent, #includeDisabled = includeDisabled, #restoreFocus = restoreFocus, #restoreFocusTarget = restoreFocusTarget, #platform = platform, #scrimColor = scrimColor, #theme = theme, #density = density, #style = style, super() {
+    if (shortcut != null) {
+      if (let (true, sc) = parseShortcut(shortcut)) {
+        this.#parsedShortcut = sc;
+      }
+    }
+  }
+
+  open: boolean {
+    get {
+      return this.#open;
+    }
+    set(v) {
+      this.#open = v;
+    }
+  }
+
+  query: String {
+    get {
+      return this.#query;
+    }
+    set(v) {
+      this.#query = v;
+    }
+  }
+
+  registry: CommandRegistry {
+    get {
+      return this.#registry;
+    }
+    set(v) {
+      this.#registry = v;
+    }
+  }
+
+  onOpenChange: ((open: boolean) => void) | null {
+    get {
+      return this.#onOpenChange;
+    }
+    set(v) {
+      this.#onOpenChange = v;
+    }
+  }
+
+  onExecute: ((command: CommandItem) => void) | null {
+    get {
+      return this.#onExecute;
+    }
+    set(v) {
+      this.#onExecute = v;
+    }
+  }
+
+  placeholder: String {
+    get {
+      return this.#placeholder;
+    }
+    set(v) {
+      this.#placeholder = v;
+    }
+  }
+
+  emptyText: String {
+    get {
+      return this.#emptyText;
+    }
+    set(v) {
+      this.#emptyText = v;
+    }
+  }
+
+  restoreFocus: View | null {
+    get {
+      return this.#restoreFocus;
+    }
+    set(v) {
+      this.#restoreFocus = v;
+    }
+  }
+
+  theme: Style | null {
+    get {
+      return this.#theme;
+    }
+    set(v) {
+      this.#theme = v;
+    }
+  }
+
+  density: Option<Density> {
+    get {
+      return this.#density;
+    }
+    set(v) {
+      this.#density = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  isShowing: boolean {
+    get {
+      return this.#isShowing;
+    }
+  }
+
+  /** Programmatically open the command palette and focus its search input. */
+  openPalette(): void {
+    this.#setOpen(true);
+  }
+
+  /** Programmatically close the command palette and restore focus when configured. */
+  closePalette(restore: boolean = true): void {
+    this.#setOpen(false);
+    if (restore) {
+      this.#restoreTargetFocus();
+    }
+  }
+
+  /** Inspect a global key event and toggle the palette if it matches `shortcut`. */
+  handleGlobalKey(event: KeyEvent): KeyAnswer {
+    if (!event.down) {
+      return KeyAnswer.Pass;
+    }
+    let sc = this.#parsedShortcut;
+    if (sc == null) {
+      return KeyAnswer.Pass;
+    }
+    let mods = event.modifiers;
+    let keyEv = {
+      key: event.key,
+      shift: mods.shift,
+      control: mods.control,
+      alt: mods.alt,
+      meta: mods.meta
+    };
+    let plat = this.#platform;
+    let matched = if (let Some {value} = plat) {
+      matchesShortcut(sc, keyEv, value);
+    } else {
+      matchesShortcut(sc, keyEv, Platform.Mac)
+        || matchesShortcut(sc, keyEv, Platform.Other);
+    };
+    if (matched) {
+      if (this.#open) {
+        this.closePalette(true);
+      } else {
+        this.openPalette();
+      }
+      return KeyAnswer.Used;
+    }
+    return KeyAnswer.Pass;
+  }
+
+  refresh(): void {
+    super.refresh();
+    if (this.#syncEffect == null) {
+      this.#syncEffect = new Effect(
+        () => {
+          this.#syncOverlay();
+        }
+      );
+    }
+  }
+
+  dispose(): void {
+    let eff = this.#syncEffect;
+    if (eff != null) {
+      this.#syncEffect = null;
+      eff.dispose();
+    }
+    this.#hideCurrent();
+    super.dispose();
+  }
+
+  #setOpen(next: boolean): void {
+    if (!next) {
+      this.#query = '';
+    }
+    if (this.#open == next) {
+      return;
+    }
+    this.#open = next;
+    let cb = this.#onOpenChange;
+    if (cb != null) {
+      cb(next);
+    }
+  }
+
+  #restoreTargetFocus(): void {
+    let rf = this.#restoreFocus;
+    if (rf != null) {
+      rf.focusAt(this.#restoreFocusTarget);
+    }
+  }
+
+  #hideCurrent(): void {
+    this.#showToken += 1;
+    this.#isShowing = false;
+    let h = this.#handle;
+    if (h != null) {
+      this.#handle = null;
+      this.#overlayView = null;
+      h.close();
+    }
+  }
+
+  #syncOverlay(): void {
+    let wantOpen = this.#open;
+    let reg = this.#registry;
+    let q = this.#query;
+    let themeVal = this.#theme ?? systemTheme;
+    let densityVal = this.#density;
+    let ph = this.#placeholder;
+    let empty = this.#emptyText;
+
+    unowned(
+      () => {
+        let existing = this.#overlayView;
+        if (existing != null && this.#isShowing) {
+          existing.registry = reg;
+          existing.query = q;
+          existing.theme = themeVal;
+          existing.density = densityVal;
+          existing.placeholder = ph;
+          existing.emptyText = empty;
+        }
+
+        if (!wantOpen) {
+          if (this.#isShowing) {
+            this.#hideCurrent();
+          }
+          return;
+        }
+
+        if (this.#isShowing) {
+          return;
+        }
+
+        this.#showToken += 1;
+        let token = this.#showToken;
+        this.#isShowing = true;
+
+        let overlay = new CommandPaletteOverlay(
+          reg,
+          q,
+          ph,
+          empty,
+          themeVal,
+          densityVal,
+          this.#showRecentSection,
+          this.#groupByCategory,
+          this.#includeDisabled,
+          if (let Some {value} = this.#platform) value else Platform.Mac,
+          (nextQuery) => {
+            this.#query = nextQuery;
+          },
+          (cmd) => {
+            if (token != this.#showToken) {
+              return;
+            }
+            if (this.#recordRecent) {
+              this.#registry.recordRecent(cmd.id);
+            }
+            this.closePalette(true);
+            let execCb = this.#onExecute;
+            if (execCb != null) {
+              execCb(cmd);
+            }
+          },
+          () => {
+            if (token != this.#showToken) {
+              return;
+            }
+            this.closePalette(true);
+          }
+        );
+        this.#overlayView = overlay;
+
+        let spec = new OverlaySpec(
+          OverlayTier.Dialog,
+          none,
+          true,
+          some(this.#scrimColor),
+          true,
+          true
+        );
+
+        this.#handle = openOverlay(
+          overlay,
+          spec,
+          null,
+          (_reason) => {
+            if (token != this.#showToken) {
+              return;
+            }
+            this.#hideCurrent();
+            this.closePalette(true);
+          }
+        );
+        overlay.focusInput();
+      }
+    );
+  }
+
+  #effectiveWrapperStyle(): Style {
+    let base = Style { shrink: 0.0 };
+    let extra = this.#style;
+    if (extra != null) {
+      return Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#effectiveWrapperStyle()),
+      onKey: (e) => this.handleGlobalKey(e),
+
+      Slot {}
+    };
+  }
+}

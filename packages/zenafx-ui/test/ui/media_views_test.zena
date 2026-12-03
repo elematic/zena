@@ -1,0 +1,1091 @@
+/**
+ * In-process Zena UI tests for Wave 3 Media views (`Image`, `Avatar`,
+ * `Figure`, `Figcaption`) over `TestHost`, verifying `ImageFit`, aspect ratio,
+ * corner radius, `alt` accessibility, handle lifecycle cleanup, `Avatar`
+ * initials calculation, sizes, shapes, semantic tones, presence status dots,
+ * `Figure` alignment/captions, and a Light/Dark specimen board screenshot.
+ */
+
+import {suite, test} from 'zena:test';
+import {equal, greater, isFalse, isTrue} from 'zena:assert';
+import {Some, none, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  Corners,
+  ImageFit,
+  Justify,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  createImage,
+  dropImage,
+  full,
+  pct,
+  px,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {
+  borderSubtle,
+  borderWidth,
+  darkTheme,
+  fontSizeMd,
+  fontSizeSm,
+  fontSizeXs,
+  lightTheme,
+  radiusLg,
+  radiusMd,
+  surfaceChrome,
+  surfaceRaised,
+  textMuted,
+  textPrimary,
+} from 'zenafx-ui/tokens/theme';
+import {ThemeProvider} from 'zenafx-ui/tokens/provider';
+import {
+  Avatar,
+  AvatarShape,
+  AvatarSize,
+  AvatarStatus,
+  AvatarTone,
+  computeInitials,
+} from 'zenafx-ui/views/media/avatar';
+import {
+  Caption,
+  Figcaption,
+  Figure,
+  FigureAlign,
+} from 'zenafx-ui/views/media/figure';
+import {Image} from 'zenafx-ui/views/media/image';
+import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
+
+// 16x16 gradient RGBA PNG with crisp white inner frame
+let samplePngBytes: FixedArray<u8> = [
+  0x89 as u8,
+  0x50 as u8,
+  0x4e as u8,
+  0x47 as u8,
+  0x0d as u8,
+  0x0a as u8,
+  0x1a as u8,
+  0x0a as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x0d as u8,
+  0x49 as u8,
+  0x48 as u8,
+  0x44 as u8,
+  0x52 as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x10 as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x10 as u8,
+  0x08 as u8,
+  0x06 as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x1f as u8,
+  0xf3 as u8,
+  0xff as u8,
+  0x61 as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x01 as u8,
+  0xd3 as u8,
+  0x49 as u8,
+  0x44 as u8,
+  0x41 as u8,
+  0x54 as u8,
+  0x78 as u8,
+  0xda as u8,
+  0x9d as u8,
+  0xd3 as u8,
+  0xa1 as u8,
+  0x4d as u8,
+  0x2e as u8,
+  0x30 as u8,
+  0x14 as u8,
+  0x86 as u8,
+  0x61 as u8,
+  0x16 as u8,
+  0x62 as u8,
+  0x00 as u8,
+  0x06 as u8,
+  0x60 as u8,
+  0x00 as u8,
+  0x06 as u8,
+  0x60 as u8,
+  0x00 as u8,
+  0x34 as u8,
+  0x41 as u8,
+  0xa1 as u8,
+  0x28 as u8,
+  0xa6 as u8,
+  0x09 as u8,
+  0xe1 as u8,
+  0x37 as u8,
+  0xd4 as u8,
+  0x50 as u8,
+  0x4c as u8,
+  0x93 as u8,
+  0x1b as u8,
+  0x6a as u8,
+  0xa8 as u8,
+  0xa1 as u8,
+  0x98 as u8,
+  0x26 as u8,
+  0x84 as u8,
+  0x1a as u8,
+  0x6a as u8,
+  0x28 as u8,
+  0xe6 as u8,
+  0x4f as u8,
+  0x08 as u8,
+  0x35 as u8,
+  0xd4 as u8,
+  0x10 as u8,
+  0x24 as u8,
+  0x43 as u8,
+  0x9c as u8,
+  0xfb as u8,
+  0x36 as u8,
+  0x9c as u8,
+  0x05 as u8,
+  0xe0 as u8,
+  0x0c as u8,
+  0xf0 as u8,
+  0xe4 as u8,
+  0x15 as u8,
+  0xe7 as u8,
+  0xdb as u8,
+  0xd9 as u8,
+  0x35 as u8,
+  0xdf as u8,
+  0xb2 as u8,
+  0x67 as u8,
+  0xbe as u8,
+  0x64 as u8,
+  0xdf as u8,
+  0x7c as u8,
+  0xc8 as u8,
+  0x81 as u8,
+  0x79 as u8,
+  0x93 as u8,
+  0x43 as u8,
+  0xf3 as u8,
+  0x2a as u8,
+  0x47 as u8,
+  0xe6 as u8,
+  0x59 as u8,
+  0x4e as u8,
+  0xcc as u8,
+  0xa3 as u8,
+  0x9c as u8,
+  0x99 as u8,
+  0x07 as u8,
+  0xb9 as u8,
+  0x34 as u8,
+  0x77 as u8,
+  0x72 as u8,
+  0x6d as u8,
+  0xfe as u8,
+  0xc9 as u8,
+  0xad as u8,
+  0xb9 as u8,
+  0x91 as u8,
+  0x7b as u8,
+  0x73 as u8,
+  0x25 as u8,
+  0x4f as u8,
+  0xe6 as u8,
+  0x42 as u8,
+  0x5e as u8,
+  0xcc as u8,
+  0xb9 as u8,
+  0xbc as u8,
+  0x9b as u8,
+  0x53 as u8,
+  0xf9 as u8,
+  0x34 as u8,
+  0xc7 as u8,
+  0xb2 as u8,
+  0xb3 as u8,
+  0x6b as u8,
+  0x01 as u8,
+  0x2c as u8,
+  0x80 as u8,
+  0x05 as u8,
+  0xb0 as u8,
+  0x00 as u8,
+  0x16 as u8,
+  0xc0 as u8,
+  0x02 as u8,
+  0x58 as u8,
+  0x00 as u8,
+  0x0b as u8,
+  0x60 as u8,
+  0x01 as u8,
+  0x2c as u8,
+  0x80 as u8,
+  0x05 as u8,
+  0xb0 as u8,
+  0x00 as u8,
+  0x16 as u8,
+  0xc0 as u8,
+  0x02 as u8,
+  0x58 as u8,
+  0x00 as u8,
+  0xbb as u8,
+  0x80 as u8,
+  0x0d as u8,
+  0xc0 as u8,
+  0xe6 as u8,
+  0x4b as u8,
+  0x7e as u8,
+  0x7b as u8,
+  0xef as u8,
+  0x1b as u8,
+  0x80 as u8,
+  0xcd as u8,
+  0x02 as u8,
+  0x1c as u8,
+  0x80 as u8,
+  0xfb as u8,
+  0x01 as u8,
+  0x0e as u8,
+  0x1c as u8,
+  0x05 as u8,
+  0x8e as u8,
+  0x02 as u8,
+  0x47 as u8,
+  0x81 as u8,
+  0xa3 as u8,
+  0xc0 as u8,
+  0x51 as u8,
+  0xe0 as u8,
+  0x28 as u8,
+  0x70 as u8,
+  0x14 as u8,
+  0x38 as u8,
+  0x0a as u8,
+  0x1c as u8,
+  0x05 as u8,
+  0xee as u8,
+  0xe2 as u8,
+  0x07 as u8,
+  0x70 as u8,
+  0x00 as u8,
+  0x6e as u8,
+  0x01 as u8,
+  0x1e as u8,
+  0xc0 as u8,
+  0x2b as u8,
+  0xe0 as u8,
+  0x01 as u8,
+  0x3c as u8,
+  0x80 as u8,
+  0x07 as u8,
+  0xf0 as u8,
+  0x00 as u8,
+  0x1e as u8,
+  0xc0 as u8,
+  0x03 as u8,
+  0x78 as u8,
+  0x00 as u8,
+  0x0f as u8,
+  0xe0 as u8,
+  0x01 as u8,
+  0xbc as u8,
+  0x02 as u8,
+  0x1e as u8,
+  0xc0 as u8,
+  0x2f as u8,
+  0x20 as u8,
+  0x00 as u8,
+  0x04 as u8,
+  0x05 as u8,
+  0x02 as u8,
+  0x40 as u8,
+  0x00 as u8,
+  0x08 as u8,
+  0x00 as u8,
+  0x01 as u8,
+  0x20 as u8,
+  0x00 as u8,
+  0x04 as u8,
+  0x80 as u8,
+  0x00 as u8,
+  0x10 as u8,
+  0x00 as u8,
+  0x02 as u8,
+  0x40 as u8,
+  0x50 as u8,
+  0x20 as u8,
+  0x00 as u8,
+  0x84 as u8,
+  0x05 as u8,
+  0x44 as u8,
+  0x80 as u8,
+  0xa8 as u8,
+  0x40 as u8,
+  0x04 as u8,
+  0x88 as u8,
+  0x00 as u8,
+  0x11 as u8,
+  0x20 as u8,
+  0x02 as u8,
+  0x44 as u8,
+  0x80 as u8,
+  0x08 as u8,
+  0x10 as u8,
+  0x01 as u8,
+  0x22 as u8,
+  0x40 as u8,
+  0x04 as u8,
+  0x88 as u8,
+  0x0a as u8,
+  0x44 as u8,
+  0x80 as u8,
+  0xb8 as u8,
+  0x80 as u8,
+  0x04 as u8,
+  0x90 as u8,
+  0x14 as u8,
+  0x48 as u8,
+  0x00 as u8,
+  0x09 as u8,
+  0x20 as u8,
+  0x01 as u8,
+  0x24 as u8,
+  0x80 as u8,
+  0x04 as u8,
+  0x90 as u8,
+  0x00 as u8,
+  0x12 as u8,
+  0x40 as u8,
+  0x02 as u8,
+  0x48 as u8,
+  0x00 as u8,
+  0x49 as u8,
+  0x81 as u8,
+  0x04 as u8,
+  0x90 as u8,
+  0x16 as u8,
+  0x90 as u8,
+  0x01 as u8,
+  0xb2 as u8,
+  0x02 as u8,
+  0x19 as u8,
+  0x20 as u8,
+  0x03 as u8,
+  0x64 as u8,
+  0x80 as u8,
+  0x0c as u8,
+  0x90 as u8,
+  0x01 as u8,
+  0x32 as u8,
+  0x40 as u8,
+  0x06 as u8,
+  0xc8 as u8,
+  0x00 as u8,
+  0x19 as u8,
+  0x20 as u8,
+  0x2b as u8,
+  0x90 as u8,
+  0x01 as u8,
+  0xf2 as u8,
+  0x02 as u8,
+  0x0a as u8,
+  0x40 as u8,
+  0x51 as u8,
+  0xa0 as u8,
+  0x00 as u8,
+  0x14 as u8,
+  0x80 as u8,
+  0x02 as u8,
+  0x50 as u8,
+  0x00 as u8,
+  0x0a as u8,
+  0x40 as u8,
+  0x01 as u8,
+  0x28 as u8,
+  0x00 as u8,
+  0x05 as u8,
+  0xa0 as u8,
+  0x00 as u8,
+  0x14 as u8,
+  0x05 as u8,
+  0x0a as u8,
+  0x40 as u8,
+  0x59 as u8,
+  0x40 as u8,
+  0x05 as u8,
+  0xa8 as u8,
+  0x0a as u8,
+  0x54 as u8,
+  0x80 as u8,
+  0x0a as u8,
+  0x50 as u8,
+  0x01 as u8,
+  0x2a as u8,
+  0x40 as u8,
+  0x05 as u8,
+  0xa8 as u8,
+  0x00 as u8,
+  0x15 as u8,
+  0xa0 as u8,
+  0x02 as u8,
+  0x54 as u8,
+  0x80 as u8,
+  0xaa as u8,
+  0x40 as u8,
+  0x05 as u8,
+  0xa8 as u8,
+  0x0b as u8,
+  0x68 as u8,
+  0x00 as u8,
+  0x4d as u8,
+  0x81 as u8,
+  0x06 as u8,
+  0xd0 as u8,
+  0x00 as u8,
+  0x1a as u8,
+  0x40 as u8,
+  0x03 as u8,
+  0x68 as u8,
+  0x00 as u8,
+  0x0d as u8,
+  0xa0 as u8,
+  0x01 as u8,
+  0x34 as u8,
+  0x80 as u8,
+  0x06 as u8,
+  0xd0 as u8,
+  0x14 as u8,
+  0x68 as u8,
+  0x00 as u8,
+  0x6d as u8,
+  0x01 as u8,
+  0x1d as u8,
+  0xa0 as u8,
+  0x2b as u8,
+  0xd0 as u8,
+  0x01 as u8,
+  0x3a as u8,
+  0x40 as u8,
+  0x07 as u8,
+  0xe8 as u8,
+  0x00 as u8,
+  0x1d as u8,
+  0xa0 as u8,
+  0x03 as u8,
+  0x74 as u8,
+  0x80 as u8,
+  0x0e as u8,
+  0xd0 as u8,
+  0x01 as u8,
+  0xba as u8,
+  0x02 as u8,
+  0x1d as u8,
+  0xa0 as u8,
+  0x2f as u8,
+  0x60 as u8,
+  0x0b as u8,
+  0xb0 as u8,
+  0xfd as u8,
+  0xc3 as u8,
+  0x2b as u8,
+  0x6f as u8,
+  0x01 as u8,
+  0xb6 as u8,
+  0x0b as u8,
+  0x18 as u8,
+  0x00 as u8,
+  0x83 as u8,
+  0x31 as u8,
+  0x0d as u8,
+  0xc6 as u8,
+  0x34 as u8,
+  0x28 as u8,
+  0x18 as u8,
+  0x14 as u8,
+  0x0c as u8,
+  0x0a as u8,
+  0x06 as u8,
+  0x05 as u8,
+  0x83 as u8,
+  0x82 as u8,
+  0x41 as u8,
+  0xc1 as u8,
+  0xa0 as u8,
+  0x60 as u8,
+  0x50 as u8,
+  0x30 as u8,
+  0x28 as u8,
+  0x18 as u8,
+  0x8c as u8,
+  0x69 as u8,
+  0x30 as u8,
+  0xa6 as u8,
+  0x01 as u8,
+  0x30 as u8,
+  0x16 as u8,
+  0x30 as u8,
+  0x01 as u8,
+  0x26 as u8,
+  0xc0 as u8,
+  0x04 as u8,
+  0x98 as u8,
+  0x00 as u8,
+  0x13 as u8,
+  0x60 as u8,
+  0x02 as u8,
+  0x4c as u8,
+  0x80 as u8,
+  0x09 as u8,
+  0x30 as u8,
+  0x01 as u8,
+  0x26 as u8,
+  0xc0 as u8,
+  0x04 as u8,
+  0x98 as u8,
+  0x00 as u8,
+  0x13 as u8,
+  0x60 as u8,
+  0x02 as u8,
+  0x4c as u8,
+  0x80 as u8,
+  0x79 as u8,
+  0x2c as u8,
+  0xff as u8,
+  0x01 as u8,
+  0x7d as u8,
+  0xae as u8,
+  0x14 as u8,
+  0x4e as u8,
+  0xf4 as u8,
+  0x2f as u8,
+  0x2d as u8,
+  0xbf as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x49 as u8,
+  0x45 as u8,
+  0x4e as u8,
+  0x44 as u8,
+  0xae as u8,
+  0x42 as u8,
+  0x60 as u8,
+  0x82 as u8
+];
+
+let splitStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Row,
+  align: Align.Stretch
+};
+
+let halfStyle = Style {
+  width: pct(50.0),
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let headerStyle = Style {
+  width: full,
+  padding: { x: 18.0, y: 12.0 },
+  gap: 2.0,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceChrome)
+};
+
+let hairlineStyle = Style {
+  width: full,
+  height: px(1.0),
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+let bodyStyle = Style {
+  width: full,
+  grow: 1.0,
+  padding: { x: 18.0, y: 12.0 },
+  gap: 10.0,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let cardStyle = Style {
+  width: full,
+  padding: { x: 12.0, y: 10.0 },
+  gap: 8.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusLg)
+};
+
+let rowStyle = Style {
+  width: full,
+  gap: 12.0,
+  axis: Axis.Row,
+  align: Align.Center
+};
+
+let cellStyle = Style { gap: 4.0, axis: Axis.Column, align: Align.Center };
+
+let titleStyle = Style {
+  fontWeight: 600,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeMd)
+};
+
+let subtitleStyle = Style {
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let sectionStyle = Style {
+  fontWeight: 600,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let captionStyle = Style {
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+final class MediaSpecimenColumn extends View {
+  #title: String;
+  #sharedImageId: u32;
+
+  new(title: String, sharedImageId: u32) : #title = title, #sharedImageId = sharedImageId, super() {}
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        width: full,
+        height: full,
+        axis: Axis.Column,
+        align: Align.Stretch
+      },
+
+      Box {
+        style: headerStyle,
+
+        Text($(this.#title)) { style: titleStyle }
+        Text('Image, Avatar & Figure Specimen') { style: subtitleStyle }
+      }
+      Box { style: hairlineStyle }
+      Box {
+        style: bodyStyle,
+
+        Box {
+          style: cardStyle,
+
+          Text('IMAGE FIT, RADIUS & PLACEHOLDER') { style: sectionStyle }
+          Box {
+            style: rowStyle,
+
+            Box {
+              style: cellStyle,
+
+              Image {
+                imageId: this.#sharedImageId,
+                fit: ImageFit.Contain,
+                cornerRadius: 8.0,
+                alt: 'Contain preview',
+                style: Style { width: px(64.0), height: px(44.0) }
+              }
+              Text('Contain') { style: captionStyle }
+            }
+            Box {
+              style: cellStyle,
+
+              Image {
+                imageId: this.#sharedImageId,
+                fit: ImageFit.Cover,
+                cornerRadius: 10.0,
+                alt: 'Cover preview',
+                style: Style { width: px(64.0), height: px(44.0) }
+              }
+              Text('Cover') { style: captionStyle }
+            }
+            Box {
+              style: cellStyle,
+
+              Image {
+                imageId: this.#sharedImageId,
+                fit: ImageFit.Fill,
+                cornerRadius: 6.0,
+                alt: 'Fill preview',
+                style: Style { width: px(64.0), height: px(44.0) }
+              }
+              Text('Fill') { style: captionStyle }
+            }
+            Box {
+              style: cellStyle,
+
+              Image {
+                cornerRadius: 8.0,
+                alt: 'Missing asset',
+                style: Style { width: px(64.0), height: px(44.0) }
+              }
+              Text('Fallback') { style: captionStyle }
+            }
+          }
+        }
+        Box {
+          style: cardStyle,
+
+          Text('AVATARS: SIZES, STATUS & TONES') { style: sectionStyle }
+          Box {
+            style: rowStyle,
+
+            Avatar {
+              name: 'Ada Lovelace',
+              size: AvatarSize.Xs,
+              tone: AvatarTone.Accent
+            }
+            Avatar {
+              name: 'Grace Hopper',
+              size: AvatarSize.Sm,
+              tone: AvatarTone.Info,
+              status: AvatarStatus.Online
+            }
+            Avatar {
+              name: 'Alan Turing',
+              size: AvatarSize.Md,
+              tone: AvatarTone.Success,
+              status: AvatarStatus.Away
+            }
+            Avatar {
+              name: 'Margaret Hamilton',
+              size: AvatarSize.Lg,
+              tone: AvatarTone.Warning,
+              status: AvatarStatus.Busy
+            }
+            Avatar {
+              name: 'Ken Thompson',
+              size: AvatarSize.Xl,
+              tone: AvatarTone.Danger,
+              status: AvatarStatus.Offline
+            }
+            Avatar {
+              name: 'Raster Photo',
+              imageId: this.#sharedImageId,
+              size: AvatarSize.Lg,
+              shape: AvatarShape.Rounded,
+              status: AvatarStatus.Online
+            }
+            Avatar {
+              size: AvatarSize.Md,
+              tone: AvatarTone.Neutral,
+              label: 'Anonymous guest'
+            }
+          }
+        }
+        Box {
+          style: cardStyle,
+
+          Text('FIGURE & FIGCAPTION') { style: sectionStyle }
+          Box {
+            style: rowStyle,
+
+            Figure {
+              caption: 'Fig 1. Sample gradient tile',
+              align: FigureAlign.Start,
+
+              Image {
+                imageId: this.#sharedImageId,
+                fit: ImageFit.Cover,
+                cornerRadius: 8.0,
+                alt: 'Gradient emblem',
+                style: Style { width: px(96.0), height: px(54.0) }
+              }
+            }
+            Figure {
+              align: FigureAlign.Center,
+
+              Image {
+                imageId: this.#sharedImageId,
+                fit: ImageFit.Contain,
+                cornerRadius: 6.0,
+                alt: 'Centered diagram',
+                style: Style { width: px(76.0), height: px(48.0) }
+              }
+              Figcaption('Fig 2. Slotted caption', FigureAlign.Center) {}
+            }
+          }
+        }
+      }
+    };
+  }
+}
+
+final class MediaSpecimenBoard extends View {
+  #sharedImageId: u32;
+
+  new(sharedImageId: u32) : #sharedImageId = sharedImageId, super() {}
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: splitStyle,
+
+      ThemeProvider(lightTheme, none, halfStyle) {
+        MediaSpecimenColumn('Light Theme — Media', this.#sharedImageId) {}
+      }
+      ThemeProvider(darkTheme, none, halfStyle) {
+        MediaSpecimenColumn('Dark Theme — Media', this.#sharedImageId) {}
+      }
+    };
+  }
+}
+
+final class ReactiveMediaHarness extends View {
+  @signal var imgSrc: FixedArray<u8> | null = samplePngBytes;
+  @signal var imgExtId: u32 = 0 as u32;
+  @signal var imgFit: ImageFit = ImageFit.Contain;
+  @signal var imgAlt: String = 'Sample emblem';
+  @signal var imgRadius: f32 = 8.0;
+  @signal var imgRatio: f32 = 1.5;
+  @signal var avatarName: String = 'Ada Lovelace';
+  @signal var avatarStatus: AvatarStatus = AvatarStatus.Online;
+  @signal var avatarSize: AvatarSize = AvatarSize.Md;
+  @signal var figureCaption: String | null = 'Initial caption';
+  @signal var figureAlign: FigureAlign = FigureAlign.Start;
+
+  imgView = new Image(
+    samplePngBytes,
+    0 as u32,
+    ImageFit.Contain,
+    'Sample emblem',
+    1.5,
+    8.0,
+    none,
+    1.0,
+    () => @ui Text('Custom Fallback') { style: subtitleStyle },
+    Style { width: px(120.0) }
+  );
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        width: full,
+        height: full,
+        padding: { all: 16.0 },
+        gap: 12.0,
+        axis: Axis.Column,
+        align: Align.Start
+      },
+
+      ThemeProvider {
+        theme: lightTheme,
+        style: Style {
+          width: full,
+          gap: 12.0,
+          axis: Axis.Column,
+          align: Align.Start
+        },
+
+        $(this.imgView)
+        Image {
+          src: $(this.imgSrc),
+          imageId: $(this.imgExtId),
+          fit: $(this.imgFit),
+          alt: $(this.imgAlt),
+          cornerRadius: $(this.imgRadius),
+          aspectRatio: $(this.imgRatio),
+          fallback: () => @ui Text(
+            'No Image Available'
+          ) { style: subtitleStyle },
+          style: Style { width: px(90.0) }
+        }
+        Avatar {
+          name: $(this.avatarName),
+          status: $(this.avatarStatus),
+          size: $(this.avatarSize)
+        }
+        Figure {
+          caption: $(this.figureCaption),
+          align: $(this.figureAlign),
+
+          Image {
+            src: samplePngBytes,
+            alt: 'Figure image',
+            style: Style { width: px(60.0), height: px(40.0) }
+          }
+          Caption('Explicit Caption View') {}
+        }
+      }
+    };
+  }
+}
+
+let tests = suite(
+  'Media views',
+  () => {
+    test(
+      'computeInitials handles multi-word, single-word, punctuation, and empty names',
+      async () => {
+        equal(computeInitials('Ada Lovelace'), 'AL');
+        equal(computeInitials('alice'), 'A');
+        equal(computeInitials('Mary Jane Watson'), 'MW');
+        equal(computeInitials('  jane-doe_smith  '), 'JS');
+        equal(computeInitials('   '), '');
+        equal(computeInitials(''), '');
+      }
+    );
+
+    test(
+      'Image decodes src bytes, computes aspectRatio, falls back cleanly, and cleans up handles',
+      async () => {
+        let view = new ReactiveMediaHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 480 as u32, height: 420 as u32 }
+        );
+
+        isTrue(view.imgView.isLoaded());
+        if (let Some {value as nat} = view.imgView.naturalSize()) {
+          equal(nat.width as i32, 16);
+          equal(nat.height as i32, 16);
+        } else {
+          isTrue(false, 'expected naturalSize on loaded Image');
+        }
+
+        // Verify Image alt + Figure role/ariaLabel + Avatar initials/status a11y
+        let imgs = host.findRole('img');
+        greater(imgs.length, 3);
+        let json = host.inspectJson();
+        isTrue(json.contains('"kind":"image"'));
+        isTrue(json.contains('"name":"Sample emblem"'));
+        isTrue(json.contains('"name":"Ada Lovelace, online"'));
+        isTrue(json.contains('"name":"Initial caption"'));
+        isTrue(host.sceneSnapshot().contains('AL'));
+        isTrue(host.sceneSnapshot().contains('Explicit Caption View'));
+
+        // Verify aspectRatio 1.5 with width 120 -> height 80 and width 90 -> height 60
+        var saw120x80 = false;
+        var saw90x60 = false;
+        for (let r in imgs) {
+          if (r.width as i32 == 120 && r.height as i32 == 80) {
+            saw120x80 = true;
+          }
+          if (r.width as i32 == 90 && r.height as i32 == 60) {
+            saw90x60 = true;
+          }
+        }
+        isTrue(saw120x80, 'expected 120x80 image from aspectRatio 1.5');
+        isTrue(saw90x60, 'expected 90x60 image from aspectRatio 1.5');
+
+        // Switch reactive Image to unloaded fallback and verify custom fallback text
+        view.imgSrc = null;
+        view.imgAlt = 'Fallback state';
+        view.avatarName = 'Grace Hopper';
+        view.avatarStatus = AvatarStatus.Busy;
+        view.avatarSize = AvatarSize.Xl;
+        view.figureCaption = 'Updated caption';
+        view.figureAlign = FigureAlign.Center;
+        await host.settle();
+
+        isTrue(
+          host.sceneSnapshot().contains('No Image Available'),
+          'missing fallback text'
+        );
+        isTrue(host.sceneSnapshot().contains('GH'), 'missing GH initials');
+        isTrue(
+          host.sceneSnapshot().contains('Updated caption'),
+          'missing Updated caption'
+        );
+        isTrue(
+          host.inspectJson().contains('"name":"Grace Hopper, busy"'),
+          'missing Grace Hopper, busy ariaLabel'
+        );
+        isTrue(
+          host.inspectJson().contains('"name":"Updated caption"'),
+          'missing Updated caption ariaLabel'
+        );
+
+        // Switch to external imageId handle and verify decorative alt='' removes Role.Img
+        if (let (true, extId) = createImage(samplePngBytes)) {
+          view.imgExtId = extId;
+          view.imgAlt = '';
+          view.imgFit = ImageFit.Cover;
+          view.imgRadius = 12.0;
+          await host.settle();
+
+          isTrue(host.inspectJson().contains('"kind":"image"'));
+          isFalse(host.sceneSnapshot().contains('No Image Available'));
+
+          host.unmount();
+          dropImage(extId);
+        } else {
+          host.unmount();
+          isTrue(false, 'createImage failed');
+        }
+      }
+    );
+
+    test(
+      'renders Light and Dark Media views specimen board screenshot',
+      async () => {
+        var imgId = 0 as u32;
+        if (let (true, id) = createImage(samplePngBytes)) {
+          imgId = id;
+        } else {
+          isTrue(false, 'createImage failed');
+        }
+
+        let board = new MediaSpecimenBoard(imgId);
+        let host = await TestHost.mount(
+          board,
+          { width: 880 as u32, height: 500 as u32 }
+        );
+
+        let snap = host.sceneSnapshot();
+        isTrue(snap.contains('Light Theme — Media'));
+        isTrue(snap.contains('Dark Theme — Media'));
+        isTrue(snap.contains('Fig 1. Sample gradient tile'));
+        isTrue(snap.contains('Fig 2. Slotted caption'));
+
+        let saved = host.screenshot('out/media_views.png');
+        isTrue(saved.contains('media_views.png'));
+
+        host.unmount();
+        dropImage(imgId);
+      }
+    );
+  }
+);
+
+export async function main(): Future<void> {
+  await runUiTests([tests]);
+}

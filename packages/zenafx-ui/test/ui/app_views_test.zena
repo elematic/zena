@@ -1,0 +1,1279 @@
+/**
+ * In-process Zena UI tests and Light/Dark specimen board for Wave 3 Category 5
+ * App Views (`Menu`, `MenuPanel`, `MenuBar`, `MenuButton`, `ContextMenu`,
+ * `Toast`, `ToastHost`, and `CommandPalette`) over `TestHost`.
+ */
+
+import {suite, test} from 'zena:test';
+import {equal, greater, isFalse, isTrue} from 'zena:assert';
+import {Option, growable, none, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {sleep, milliseconds} from 'zena:time';
+import {
+  Align,
+  Axis,
+  Box,
+  Button,
+  Justify,
+  KeyAnswer,
+  LiveRegion,
+  OverlayDismissReason,
+  Placement,
+  Role,
+  Style,
+  TemplateInstance,
+  Text,
+  TextSpan,
+  View,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  full,
+  pct,
+  px,
+  rgb,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {CommandItem, CommandRegistry} from 'zenafx-ui/command_model';
+import {
+  iconCopy,
+  iconCut,
+  iconEdit,
+  iconFile,
+  iconFolder,
+  iconPaste,
+  iconSave,
+  iconSearch,
+  iconSettings,
+  iconTrash,
+} from 'zenafx-ui/icons/paths';
+import {
+  borderSubtle,
+  borderWidth,
+  darkTheme,
+  fontSizeMd,
+  fontSizeSm,
+  fontSizeXs,
+  lightTheme,
+  radiusLg,
+  radiusMd,
+  radiusXl,
+  shadowLg,
+  surfaceChrome,
+  surfaceOverlay,
+  surfaceRaised,
+  textMuted,
+  textPrimary,
+  textSecondary,
+} from 'zenafx-ui/tokens/theme';
+import {ThemeProvider} from 'zenafx-ui/tokens/provider';
+import {Kbd, KbdSize} from 'zenafx-ui/views/text/kbd';
+import {Icon, IconSize} from 'zenafx-ui/views/media/icon';
+import {
+  Menu,
+  MenuEntry,
+  MenuPanel,
+  menuCheckbox,
+  menuItem,
+  menuRadio,
+  menuSection,
+  menuSeparator,
+  menuSubmenu,
+} from 'zenafx-ui/views/app/menu';
+import {MenuBar, MenuBarMenu, menuBarItem} from 'zenafx-ui/views/app/menu_bar';
+import {MenuButton, MenuButtonVariant} from 'zenafx-ui/views/app/menu_button';
+import {ContextMenu} from 'zenafx-ui/views/app/context_menu';
+import {
+  Toast,
+  ToastHost,
+  ToastItem,
+  ToastPlacement,
+  ToastTone,
+} from 'zenafx-ui/views/app/toast';
+import {CommandPalette} from 'zenafx-ui/views/app/command_palette';
+import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
+
+let pageStyle = Style {
+  width: full,
+  height: full,
+  padding: { all: 20.0 },
+  gap: 12.0,
+  axis: Axis.Column,
+  align: Align.Start
+};
+
+let headingStyle = Style {
+  fontWeight: 600,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeMd)
+};
+
+let bodyStyle = Style {
+  fontWeight: 400,
+
+  useProp(textColorProp, textSecondary)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let mutedStyle = Style {
+  fontWeight: 500,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+// ---------------------------------------------------------------------------
+// 1. Menu harness (keyboard, submenu, checkable, radio, typeahead, disabled)
+// ---------------------------------------------------------------------------
+
+final class MenuHarness extends View {
+  @signal var open: boolean = false;
+  @signal var wordWrap: boolean = false;
+  @signal var themeChoice: String = 'light';
+  @signal var lastSelected: String = '';
+  var dismissCount: i32 = 0;
+
+  #buildItems(): Array<MenuEntry> {
+    return [
+      menuSection('Actions'),
+      menuItem(
+        'new-file',
+        'New File',
+        () => {
+          this.lastSelected = 'new-file';
+        },
+        iconFile,
+        'Mod+N'
+      ),
+      menuItem(
+        'duplicate',
+        'Duplicate',
+        () => {
+          this.lastSelected = 'duplicate';
+        },
+        iconCopy,
+        'Cmd+D'
+      ),
+      menuItem(
+        'disabled-act',
+        'Disabled Action',
+        () => {
+          this.lastSelected = 'disabled-act';
+        },
+        null,
+        null,
+        true
+      ),
+      menuSeparator(),
+      menuCheckbox(
+        'word-wrap',
+        'Word Wrap',
+        this.wordWrap,
+        (next) => {
+          this.wordWrap = next;
+        },
+        null,
+        'Alt+Z'
+      ),
+      menuSeparator(),
+      menuSection('Appearance'),
+      menuRadio(
+        'radio-light',
+        'Light Mode',
+        'appearance',
+        'light',
+        this.themeChoice == 'light',
+        (v) => {
+          this.themeChoice = v;
+        }
+      ),
+      menuRadio(
+        'radio-dark',
+        'Dark Mode',
+        'appearance',
+        'dark',
+        this.themeChoice == 'dark',
+        (v) => {
+          this.themeChoice = v;
+        }
+      ),
+      menuSeparator(),
+      menuSubmenu(
+        'export-sub',
+        'Export As',
+        [
+          menuItem(
+            'export-json',
+            'Export JSON',
+            () => {
+              this.lastSelected = 'export-json';
+            }
+          ),
+          menuItem(
+            'export-md',
+            'Export Markdown',
+            () => {
+              this.lastSelected = 'export-md';
+            }
+          )
+        ],
+        iconFolder
+      ),
+      menuItem(
+        'delete-file',
+        'Delete',
+        () => {
+          this.lastSelected = 'delete-file';
+        },
+        iconTrash,
+        null,
+        false,
+        true
+      )
+    ];
+  }
+
+  build(): TemplateInstance {
+    return @ui ThemeProvider {
+      theme: lightTheme,
+      style: pageStyle,
+
+      Menu {
+        open: $(this.open),
+        items: $(this.#buildItems()),
+        onOpenChange: (next) => {
+          this.open = next;
+        },
+        onDismiss: (_r) => {
+          this.dismissCount += 1;
+        },
+
+        Button(
+          'Open Menu',
+          () => {
+            this.open = true;
+          }
+        ) {}
+      }
+      Text($(`Selected: ${this.lastSelected}`)) { style: bodyStyle }
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2. MenuBar harness (click-to-open, hover-to-switch, ArrowLeft/Right)
+// ---------------------------------------------------------------------------
+
+final class MenuBarHarness extends View {
+  @signal var lastCommand: String = '';
+
+  build(): TemplateInstance {
+    return @ui ThemeProvider {
+      theme: lightTheme,
+      style: Style {
+        width: full,
+        height: full,
+        axis: Axis.Column,
+        align: Align.Stretch
+      },
+
+      MenuBar {
+        menus: [
+          menuBarItem(
+            'file',
+            'File',
+            [
+              menuItem('new', 'New Window', null, iconFile, 'Mod+N'),
+              menuItem('save', 'Save', null, iconSave, 'Mod+S')
+            ]
+          ),
+          menuBarItem(
+            'edit',
+            'Edit',
+            [
+              menuItem('cut', 'Cut', null, iconCut, 'Mod+X'),
+              menuItem('copy', 'Copy', null, iconCopy, 'Mod+C'),
+              menuItem('paste', 'Paste', null, iconPaste, 'Mod+V')
+            ]
+          ),
+          menuBarItem(
+            'view',
+            'View',
+            [
+              menuItem('zoom-in', 'Zoom In', null, null, 'Mod++'),
+              menuItem('settings', 'Settings', null, iconSettings)
+            ]
+          ),
+          menuBarItem('disabled-menu', 'Disabled', [], true),
+          menuBarItem('help', 'Help', [menuItem('docs', 'Documentation')])
+        ],
+        onSelect: (menuId, itemId) => {
+          this.lastCommand = `${menuId}:${itemId}`;
+        }
+      }
+      Box {
+        style: pageStyle,
+
+        Text($(`Bar Command: ${this.lastCommand}`)) { style: bodyStyle }
+      }
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3. MenuButton + Split-Button + ContextMenu harness
+// ---------------------------------------------------------------------------
+
+final class MenuButtonAndContextHarness extends View {
+  @signal var primaryRuns: i32 = 0;
+  @signal var lastAction: String = '';
+  @signal var contextAction: String = '';
+  focusBox = new ContextFocusTarget();
+
+  build(): TemplateInstance {
+    return @ui ThemeProvider {
+      theme: lightTheme,
+      style: pageStyle,
+
+      Box {
+        style: Style {
+          axis: Axis.Row,
+          align: Align.Center,
+          gap: 12.0,
+          shrink: 0.0
+        },
+
+        MenuButton {
+          label: 'File Actions',
+          items: [
+            menuItem('rename', 'Rename', null, iconEdit),
+            menuItem('archive', 'Archive')
+          ],
+          onSelect: (id) => {
+            this.lastAction = id;
+          }
+        }
+        MenuButton {
+          label: 'Run Build',
+          variant: MenuButtonVariant.Primary,
+          split: true,
+          onPrimaryClick: () => {
+            this.primaryRuns += 1;
+          },
+          items: [
+            menuItem('build-release', 'Release Build'),
+            menuItem('build-debug', 'Debug Build')
+          ],
+          onSelect: (id) => {
+            this.lastAction = id;
+          }
+        }
+      }
+      ContextMenu {
+        focusable: true,
+        restoreFocus: this.focusBox,
+        items: [
+          menuItem('ctx-open', 'Open Target', null, iconFolder),
+          menuItem('ctx-copy', 'Copy Path', null, iconCopy, 'Mod+C')
+        ],
+        onSelect: (id) => {
+          this.contextAction = id;
+        },
+
+        $(this.focusBox)
+      }
+      Text(
+        $(`Runs: ${this.primaryRuns} | Action: ${this.lastAction} | Ctx: ${this.contextAction}`)
+      ) { style: bodyStyle }
+    };
+  }
+}
+
+final class ContextFocusTarget extends View {
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        width: px(360.0),
+        height: px(120.0),
+        padding: { all: 16.0 },
+        align: Align.Center,
+        justify: Justify.Center,
+
+        useProp(backgroundProp, surfaceRaised)
+        useProp(borderColorProp, borderSubtle)
+        useProp(borderWidthProp, borderWidth)
+        useProp(cornerRadiusProp, radiusLg)
+      },
+      focusable: true,
+      role: Role.Region,
+      ariaLabel: 'Editor Surface',
+
+      Text('Right-click or press Shift+F10 here') { style: bodyStyle }
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4. ToastHost harness
+// ---------------------------------------------------------------------------
+
+final class ToastHarness extends View {
+  hostView = new ToastHost(ToastPlacement.TopRight, 4);
+  var actionClicked: i32 = 0;
+  var dismissedCount: i32 = 0;
+
+  build(): TemplateInstance {
+    return @ui ThemeProvider {
+      theme: lightTheme,
+      style: pageStyle,
+
+      Text('Workspace Canvas') { style: headingStyle }
+      $(this.hostView)
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 5. CommandPalette harness
+// ---------------------------------------------------------------------------
+
+final class PaletteHarness extends View {
+  registry: CommandRegistry;
+  @signal var executedId: String = '';
+  @signal var openChanges: i32 = 0;
+  editorTarget = new PaletteFocusAnchor();
+  var palette: CommandPalette;
+
+  new() : registry = new CommandRegistry(), palette = new CommandPalette(
+    new CommandRegistry()
+  ), super() {
+    this.registry.register(
+      new CommandItem(
+        'file.open',
+        'Open File',
+        'File',
+        'Mod+O',
+        growable(['load'])
+      )
+    );
+    this.registry.register(
+      new CommandItem(
+        'view.toggle-sidebar',
+        'Toggle Sidebar',
+        'View',
+        'Mod+B',
+        growable(['panel'])
+      )
+    );
+    this.registry.register(
+      new CommandItem(
+        'view.toggle-terminal',
+        'Toggle Terminal',
+        'View',
+        'Ctrl+`'
+      )
+    );
+    this.registry.register(
+      new CommandItem('edit.format', 'Format Document', 'Edit', 'Shift+Alt+F')
+    );
+    this.registry.recordRecent('file.open');
+    this.palette = new CommandPalette(
+      this.registry,
+      false,
+      (_next) => {
+        this.openChanges += 1;
+      },
+      (cmd) => {
+        this.executedId = cmd.id;
+      },
+      'Mod+K',
+      'Type a command or search...',
+      'No matching commands',
+      true,
+      true,
+      true,
+      false,
+      this.editorTarget
+    );
+  }
+
+  build(): TemplateInstance {
+    return @ui ThemeProvider {
+      theme: lightTheme,
+      style: Style { width: full, height: full },
+
+      Box {
+        style: pageStyle,
+        onKey: (e) => this.palette.handleGlobalKey(e),
+
+        $(this.palette)
+        $(this.editorTarget)
+        Text($(`Executed: ${this.executedId}`)) { style: bodyStyle }
+      }
+    };
+  }
+}
+
+final class PaletteFocusAnchor extends View {
+  @signal var focusCount: i32 = 0;
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        padding: { x: 14.0, y: 10.0 },
+
+        useProp(backgroundProp, surfaceRaised)
+        useProp(borderColorProp, borderSubtle)
+        useProp(borderWidthProp, borderWidth)
+        useProp(cornerRadiusProp, radiusMd)
+      },
+      focusable: true,
+      role: Role.Button,
+      ariaLabel: 'Workspace Editor',
+      onFocus: () => {
+        this.focusCount += 1;
+      },
+
+      Text('Workspace Editor') { style: bodyStyle }
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Light + Dark Specimen Board for PNG inspection
+// ---------------------------------------------------------------------------
+
+final class AppViewsSpecimenColumn extends View {
+  #title: String;
+  #isDark: boolean;
+
+  new(title: String, isDark: boolean) : #title = title, #isDark = isDark, super() {}
+
+  #sampleMenuItems(): Array<MenuEntry> {
+    return [
+      menuSection('File'),
+      menuItem('new', 'New File', null, iconFile, 'Mod+N'),
+      menuItem('save', 'Save Workspace', null, iconSave, 'Mod+S'),
+      menuCheckbox('wrap', 'Word Wrap', true, null, null, 'Alt+Z'),
+      menuSeparator(),
+      menuRadio('light', 'Light Palette', 'theme', 'light', !this.#isDark),
+      menuRadio('dark', 'Dark Palette', 'theme', 'dark', this.#isDark),
+      menuSubmenu('share', 'Share Project', [], iconFolder),
+      menuItem('locked', 'Admin Lock', null, null, null, true)
+    ];
+  }
+
+  #highlightSpans(): Array<TextSpan> {
+    let col = rgb(0.22, 0.52, 0.96);
+    return [
+      new TextSpan(
+        0 as u32,
+        3 as u32,
+        some(col),
+        some(700 as u16),
+        none,
+        none,
+        none,
+        none
+      ),
+      new TextSpan(
+        7 as u32,
+        11 as u32,
+        some(col),
+        some(700 as u16),
+        none,
+        none,
+        none,
+        none
+      )
+    ];
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        width: full,
+        height: full,
+        axis: Axis.Column,
+        align: Align.Stretch
+      },
+
+      Box {
+        style: Style {
+          width: full,
+          padding: { x: 16.0, y: 10.0 },
+          gap: 2.0,
+          shrink: 0.0,
+
+          useProp(backgroundProp, surfaceChrome)
+        },
+
+        Text(this.#title) { style: headingStyle }
+        Text(
+          'MenuBar, MenuButton, MenuPanel, Toasts, and CommandPalette'
+        ) { style: mutedStyle }
+      }
+      Box {
+        style: Style {
+          width: full,
+          height: px(1.0),
+          shrink: 0.0,
+
+          useProp(backgroundProp, borderSubtle)
+        }
+      }
+      MenuBar {
+        menus: [
+          menuBarItem('file', 'File', []),
+          menuBarItem('edit', 'Edit', []),
+          menuBarItem('view', 'View', []),
+          menuBarItem('help', 'Help', [])
+        ]
+      }
+      Box {
+        style: Style {
+          width: full,
+          grow: 1.0,
+          padding: { x: 16.0, y: 12.0 },
+          gap: 12.0,
+          axis: Axis.Column,
+          align: Align.Stretch
+        },
+
+        Box {
+          style: Style {
+            axis: Axis.Row,
+            align: Align.Center,
+            gap: 10.0,
+            shrink: 0.0
+          },
+
+          MenuButton { label: 'File Menu', icon: iconFile, items: [] }
+          MenuButton {
+            label: 'Deploy',
+            variant: MenuButtonVariant.Primary,
+            split: true,
+            onPrimaryClick: () => {},
+            items: []
+          }
+          Box {
+            style: Style {
+              padding: { x: 10.0, y: 6.0 },
+              grow: 1.0,
+
+              useProp(backgroundProp, surfaceRaised)
+              useProp(borderColorProp, borderSubtle)
+              useProp(borderWidthProp, borderWidth)
+              useProp(cornerRadiusProp, radiusMd)
+            },
+
+            Text(
+              'ContextMenu target (Right-click / Shift+F10)'
+            ) { style: mutedStyle }
+          }
+        }
+        Box {
+          style: Style {
+            axis: Axis.Row,
+            align: Align.Start,
+            gap: 12.0,
+            shrink: 0.0
+          },
+
+          MenuPanel {
+            items: this.#sampleMenuItems(),
+            panelStyle: Style { width: px(236.0), minWidth: px(236.0) }
+          }
+          Box {
+            style: Style {
+              axis: Axis.Column,
+              align: Align.Stretch,
+              gap: 8.0,
+              grow: 1.0
+            },
+
+            Toast {
+              item: new ToastItem(
+                't-info',
+                'Build cached',
+                'zenafx-ui compiled in 140ms',
+                ToastTone.Info,
+                0
+              )
+            }
+            Toast {
+              item: new ToastItem(
+                't-ok',
+                'Changes published',
+                null,
+                ToastTone.Success,
+                0,
+                true,
+                'Undo'
+              )
+            }
+            Toast {
+              item: new ToastItem(
+                't-warn',
+                'Unsaved buffers',
+                '2 files have pending edits',
+                ToastTone.Warning,
+                0
+              )
+            }
+            Toast {
+              item: new ToastItem(
+                't-err',
+                'Connection lost',
+                null,
+                ToastTone.Danger,
+                0
+              )
+            }
+          }
+        }
+        Box {
+          style: Style {
+            ...shadowLg,
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            shrink: 0.0,
+
+            useProp(backgroundProp, surfaceOverlay)
+            useProp(borderColorProp, borderSubtle)
+            useProp(borderWidthProp, borderWidth)
+            useProp(cornerRadiusProp, radiusXl)
+          },
+
+          Box {
+            style: Style {
+              axis: Axis.Row,
+              align: Align.Center,
+              justify: Justify.SpaceBetween,
+              padding: { x: 12.0, y: 9.0 }
+            },
+
+            Box {
+              style: Style { axis: Axis.Row, align: Align.Center, gap: 8.0 },
+
+              Icon(iconSearch, IconSize.Sm) {}
+              Text('tog side') { style: bodyStyle }
+            }
+            Kbd('Esc', KbdSize.Sm) {}
+          }
+          Box {
+            style: Style {
+              width: full,
+              height: px(1.0),
+
+              useProp(backgroundProp, borderSubtle)
+            }
+          }
+          Box {
+            style: Style {
+              axis: Axis.Column,
+              align: Align.Stretch,
+              padding: { all: 6.0 },
+              gap: 2.0
+            },
+
+            Text('RESULTS') {
+              style: Style {
+                padding: { x: 8.0, y: 3.0 },
+                fontWeight: 600,
+
+                useProp(textColorProp, textMuted)
+                useProp(textSizeProp, fontSizeXs)
+              }
+            }
+            Box {
+              style: Style {
+                axis: Axis.Row,
+                align: Align.Center,
+                justify: Justify.SpaceBetween,
+                padding: { x: 10.0, y: 6.0 },
+
+                useProp(cornerRadiusProp, radiusMd)
+                useProp(backgroundProp, surfaceRaised)
+              },
+
+              Box {
+                style: Style { axis: Axis.Row, align: Align.Center, gap: 8.0 },
+
+                Text('View') { style: mutedStyle }
+                Text(
+                  'Toggle Sidebar'
+                ) { style: bodyStyle, spans: this.#highlightSpans() }
+              }
+              Kbd(['⌘', 'B'], KbdSize.Sm) {}
+            }
+          }
+        }
+      }
+    };
+  }
+}
+
+final class AppViewsSpecimenBoard extends View {
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        width: full,
+        height: full,
+        axis: Axis.Row,
+        align: Align.Stretch
+      },
+
+      ThemeProvider(
+        lightTheme,
+        none,
+        Style { width: pct(50.0), height: full }
+      ) {
+        AppViewsSpecimenColumn('Light Theme — App Views', false) {}
+      }
+      ThemeProvider(darkTheme, none, Style { width: pct(50.0), height: full }) {
+        AppViewsSpecimenColumn('Dark Theme — App Views', true) {}
+      }
+    };
+  }
+}
+
+let tests = suite(
+  'App views',
+  () => {
+    test(
+      'Menu supports keyboard nav, disabled skip, check/radio, typeahead, and nested submenus',
+      async () => {
+        let view = new MenuHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 720 as u32, height: 520 as u32 }
+        );
+        try {
+          await host.clickText('Open Menu', true);
+          await host.settle();
+
+          equal(host.findRole('menu').length, 1, 'menu count after open');
+          isTrue(
+            host.findText('New File', true).length == 1,
+            'New File visible'
+          );
+          isTrue(host.findText('ACTIONS', true).length == 1, 'ACTIONS visible');
+          equal(host.findRole('separator').length, 3, 'separator count');
+          equal(
+            host.findRole('menuitemcheckbox').length,
+            1,
+            'checkbox role count'
+          );
+          equal(host.findRole('menuitemradio').length, 2, 'radio role count');
+
+          await host.pressKey('ArrowDown');
+          await host.pressKey('ArrowDown');
+          await host.settle();
+
+          await host.pressKey('Enter');
+          await host.settle();
+          isTrue(view.wordWrap, 'Word Wrap should toggle true');
+          equal(
+            host.findRole('menu').length,
+            1,
+            'menu stays open after checkbox'
+          );
+
+          await host.pressKey('ArrowDown');
+          await host.pressKey('ArrowDown');
+          await host.pressKey('Enter');
+          await host.settle();
+          equal(view.themeChoice, 'dark', `themeChoice=${view.themeChoice}`);
+
+          await host.keyDown('e', {}, 'e');
+          await host.keyDown('x', {}, 'x');
+          await host.settle();
+
+          await host.pressKey('ArrowRight');
+          await host.settle();
+          let menus = host.findRole('menu');
+          equal(menus.length, 2, `submenu count=${menus.length}`);
+          isTrue(
+            menus[1].x > menus[0].x,
+            `submenu x (${menus[1].x}) should sit right of parent menu (${menus[0].x})`
+          );
+          isTrue(
+            host.findText('Export JSON', true).length == 1,
+            'Export JSON visible'
+          );
+
+          await host.pressKey('Escape');
+          await host.settle();
+          equal(
+            host.findRole('menu').length,
+            1,
+            'parent menu stays open after Escape'
+          );
+
+          await host.hoverText('Export As', true);
+          await host.settle();
+          equal(host.findRole('menu').length, 2, 'hover opens submenu');
+          await host.clickText('Export Markdown', true);
+          await host.settle();
+          equal(
+            view.lastSelected,
+            'export-md',
+            `lastSelected=${view.lastSelected}`
+          );
+          equal(
+            host.findRole('menu').length,
+            0,
+            'all menus closed after action'
+          );
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'MenuBar supports click-to-open, hover-to-switch, ArrowLeft/Right, and Escape',
+      async () => {
+        let view = new MenuBarHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 640 as u32, height: 360 as u32 }
+        );
+        try {
+          equal(host.findRole('menubar').length, 1, 'menubar role count');
+          equal(host.findRole('menu').length, 0, 'no menu initially');
+
+          await host.clickText('File', true);
+          await host.settle();
+          equal(host.findRole('menu').length, 1, 'File menu opened');
+          isTrue(
+            host.findText('New Window', true).length == 1,
+            'New Window visible'
+          );
+
+          await host.hoverText('Edit', true);
+          await host.settle();
+          equal(host.findRole('menu').length, 1, 'hover switch keeps 1 menu');
+          isTrue(host.findText('Cut', true).length == 1, 'Cut visible');
+          equal(host.findText('New Window', true).length, 0, 'New Window gone');
+
+          await host.pressKey('ArrowRight');
+          await host.settle();
+          isTrue(host.findText('Zoom In', true).length == 1, 'Zoom In visible');
+
+          await host.pressKey('ArrowLeft');
+          await host.settle();
+          isTrue(host.findText('Paste', true).length == 1, 'Paste visible');
+
+          await host.clickText('Paste', true);
+          await host.settle();
+          equal(
+            view.lastCommand,
+            'edit:paste',
+            `lastCommand=${view.lastCommand}`
+          );
+          equal(host.findRole('menu').length, 0, 'menu closed after Paste');
+
+          await host.clickText('File', true);
+          await host.settle();
+          equal(host.findRole('menu').length, 1, 'File reopened');
+          await host.clickText('File', true);
+          await host.settle();
+          equal(host.findRole('menu').length, 0, 'File closed without bounce');
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'MenuButton, split-button, and ContextMenu (right-click, Ctrl+click, Shift+F10)',
+      async () => {
+        let view = new MenuButtonAndContextHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 640 as u32, height: 400 as u32 }
+        );
+        try {
+          await host.clickText('Run Build', true);
+          await host.settle();
+          equal(view.primaryRuns, 1, `primaryRuns=${view.primaryRuns}`);
+          equal(
+            host.findRole('menu').length,
+            0,
+            'no menu on split primary click'
+          );
+
+          await host.clickText('File Actions', true);
+          await host.settle();
+          equal(host.findRole('menu').length, 1, 'MenuButton opened menu');
+          await host.clickText('Rename', true);
+          await host.settle();
+          equal(view.lastAction, 'rename', `lastAction=${view.lastAction}`);
+          equal(host.findRole('menu').length, 0, 'MenuButton closed');
+
+          let target = host.getByText(
+            'Right-click or press Shift+F10 here',
+            true
+          );
+          let clickX = target.x + 60.0;
+          let clickY = target.y + 40.0;
+          await host.pointerDown(clickX, clickY, 2 as u8);
+          await host.pointerUp(clickX, clickY, 2 as u8);
+          await host.settle();
+          let ctxMenus = host.findRole('menu');
+          equal(
+            ctxMenus.length,
+            1,
+            `right-click ctx menu count=${ctxMenus.length}`
+          );
+          isTrue(
+            ctxMenus[0].x >= clickX - 2.0 && ctxMenus[0].y >= clickY - 2.0,
+            'context menu should anchor at pointer coordinates'
+          );
+
+          await host.clickText('Copy Path', true);
+          await host.settle();
+          equal(
+            view.contextAction,
+            'ctx-copy',
+            `contextAction=${view.contextAction}`
+          );
+          equal(host.findRole('menu').length, 0, 'ctx menu closed');
+
+          host.setModifiers({ control: true });
+          await host.pointerDown(clickX, clickY, 0 as u8);
+          await host.pointerUp(clickX, clickY, 0 as u8);
+          host.setModifiers({});
+          await host.settle();
+          equal(host.findRole('menu').length, 1, 'Ctrl+click ctx menu opened');
+          await host.pressKey('Escape');
+          await host.settle();
+          equal(host.findRole('menu').length, 0, 'Escape closed ctx menu');
+
+          view.focusBox.focusAt(0 as u32);
+          await host.settle();
+          await host.pressKey('F10', { shift: true });
+          await host.settle();
+          equal(host.findRole('menu').length, 1, 'Shift+F10 ctx menu opened');
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'ToastHost manages queue, tones, action button, manual close, and auto-dismiss',
+      async () => {
+        let view = new ToastHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 720 as u32, height: 420 as u32 }
+        );
+        try {
+          isFalse(view.hostView.isShowing, 'initially not showing');
+
+          let id1 = view.hostView.show(
+            'Saved file',
+            'main.zena written',
+            ToastTone.Success,
+            0,
+            true,
+            'Undo',
+            () => {
+              view.actionClicked += 1;
+            },
+            () => {
+              view.dismissedCount += 1;
+            }
+          );
+          let id2 = view.hostView.show(
+            'Disk warning',
+            'Low space',
+            ToastTone.Warning,
+            0,
+            true,
+            null,
+            null,
+            () => {
+              view.dismissedCount += 1;
+            }
+          );
+          await host.settle();
+
+          isTrue(view.hostView.isShowing, 'toast host should be showing');
+          equal(view.hostView.count, 2, 'toast count=2');
+          equal(host.findRole('status').length, 1, 'status role count');
+          equal(host.findRole('alert').length, 1, 'alert role count');
+
+          let statusRect = host.getByRole('status');
+          isTrue(
+            statusRect.x > 300.0 && statusRect.y < 100.0,
+            `TopRight toast expected top-right, got (${statusRect.x}, ${statusRect.y})`
+          );
+
+          await host.clickText('Undo', true);
+          await host.settle();
+          equal(view.actionClicked, 1, `actionClicked=${view.actionClicked}`);
+
+          let closeBtns = host.findRole('button');
+          greater(closeBtns.length, 2, `closeBtns=${closeBtns.length}`);
+          await host.clickRect(closeBtns[0]);
+          await host.settle();
+          equal(
+            view.hostView.count,
+            1,
+            `count after close=${view.hostView.count}`
+          );
+          equal(
+            view.dismissedCount,
+            1,
+            `dismissedCount=${view.dismissedCount}`
+          );
+
+          isTrue(
+            view.hostView.dismiss(id2),
+            `dismiss(id2) failed, count=${view.hostView.count}`
+          );
+          await host.settle();
+          equal(view.hostView.count, 0, 'count=0 after dismiss(id2)');
+          isFalse(view.hostView.isShowing, 'not showing when empty');
+
+          view.hostView.show(
+            'Ephemeral toast',
+            null,
+            ToastTone.Info,
+            35,
+            true,
+            null,
+            null,
+            () => {
+              view.dismissedCount += 1;
+            }
+          );
+          await host.settle();
+          equal(view.hostView.count, 1, 'ephemeral toast shown');
+
+          await sleep(milliseconds(80));
+          await host.settle();
+          equal(view.hostView.count, 0, 'ephemeral toast auto-dismissed');
+          equal(
+            view.dismissedCount,
+            3,
+            `dismissedCount=${view.dismissedCount}`
+          );
+
+          view.hostView.show('Long timer', null, ToastTone.Neutral, 10000);
+          await host.settle();
+          equal(view.hostView.count, 1, 'long timer shown');
+          let _unused = id1;
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'CommandPalette opens on Cmd/Ctrl+K, fuzzy filters with highlights, executes, and restores focus',
+      async () => {
+        let view = new PaletteHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 800 as u32, height: 560 as u32 }
+        );
+        try {
+          isTrue(view.editorTarget.focusAt(0 as u32), 'focus editorTarget');
+          await host.settle();
+          let initialFocusCount = view.editorTarget.focusCount;
+
+          await host.pressKey('k', { meta: true });
+          await host.settle();
+          equal(host.findRole('dialog').length, 1, 'palette dialog open');
+          equal(host.findRole('searchbox').length, 1, 'searchbox present');
+          equal(host.findRole('listbox').length, 1, 'listbox present');
+          isTrue(
+            host.findText('RECENT', true).length == 1,
+            'RECENT section visible'
+          );
+
+          await host.typeText('tog');
+          await host.settle();
+          let options = host.findRole('option');
+          equal(options.length, 2, `filtered options=${options.length}`);
+
+          await host.pressKey('ArrowDown');
+          await host.pressKey('Enter');
+          await host.settle();
+          equal(
+            view.executedId,
+            'view.toggle-terminal',
+            `executedId=${view.executedId}`
+          );
+          equal(
+            host.findRole('dialog').length,
+            0,
+            'palette closed after Enter'
+          );
+          greater(
+            view.editorTarget.focusCount,
+            initialFocusCount,
+            'focus restored after Enter'
+          );
+
+          await host.pressKey('k', { control: true });
+          await host.settle();
+          equal(host.findRole('dialog').length, 1, 'reopened with Ctrl+K');
+          let beforeEscFocus = view.editorTarget.focusCount;
+          await host.pressKey('Escape');
+          await host.settle();
+          equal(host.findRole('dialog').length, 0, 'closed after Escape');
+          greater(
+            view.editorTarget.focusCount,
+            beforeEscFocus,
+            'focus restored after Escape'
+          );
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'renders Light and Dark App Views specimen board PNG',
+      async () => {
+        let board = new AppViewsSpecimenBoard();
+        let host = await TestHost.mount(
+          board,
+          { width: 1240 as u32, height: 760 as u32 }
+        );
+
+        let snap = host.sceneSnapshot();
+        isTrue(snap.contains('Light Theme — App Views'));
+        isTrue(snap.contains('Dark Theme — App Views'));
+        isTrue(snap.contains('Save Workspace'));
+        isTrue(snap.contains('Build cached'));
+        isTrue(snap.contains('Toggle Sidebar'));
+
+        let saved = host.screenshot('out/app_views.png');
+        isTrue(saved.contains('app_views.png'));
+
+        let m = host.metrics();
+        greater(m.quads as i32, 40);
+        greater(m.glyphRuns as i32, 40);
+
+        host.unmount();
+      }
+    );
+  }
+);
+
+export async function main(): Future<void> {
+  await runUiTests([tests]);
+}

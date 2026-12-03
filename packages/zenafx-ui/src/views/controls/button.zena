@@ -1,0 +1,1533 @@
+/**
+ * Action control views: `Button`, `ToggleButton`, `ButtonGroup`, and
+ * `SegmentedControl`, wired to Tier 2 semantic intent tokens, density metrics,
+ * `Icon`, `Spinner`, `RovingFocus`, and WAI-ARIA button/radio roles.
+ */
+
+import {HashMap, HashSet} from 'zena:collections';
+import {State, signal, untrack} from 'zena:signals';
+import {Mountable} from '../../framework.zena';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  CornerRadii,
+  Cursor,
+  FlagAttribute,
+  Justify,
+  KeyAnswer,
+  KeyEvent,
+  Overflow,
+  Role,
+  Slot,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  WhiteSpace,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  disabled as disabledAttr,
+  focused,
+  hovered,
+  pressed as pressedAttr,
+  prefersHighContrast,
+  px,
+  repeat,
+  textColorProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {Orientation, RovingFocus} from '../../interaction.zena';
+import {transparent} from '../../tokens/palette.zena';
+import {
+  accentFillSoft,
+  accentFillSolid,
+  accentFillSolidActive,
+  accentFillSolidHover,
+  accentStrokeStrong,
+  accentText,
+  accentTextOnSolid,
+  borderDefault,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  dangerFillSolid,
+  dangerFillSolidActive,
+  dangerFillSolidHover,
+  dangerTextOnSolid,
+  focusRingStyle,
+  itemBgHover,
+  neutralFillGhost,
+  neutralFillSoft,
+  neutralFillSubtle,
+  radiusMd,
+  shadowSm,
+  surfaceRaised,
+  surfaceSunken,
+  textDisabled,
+  textPrimary,
+  textSecondary,
+} from '../../tokens/theme.zena';
+import {Icon, IconSize, IconSource} from '../media/icon.zena';
+import {
+  ControlSize,
+  ancestorDisabledCond,
+  buildStateTags,
+  controlHeightStyle,
+  controlPaddingStyle,
+  controlSquareSizeStyle,
+  controlTextSizeStyle,
+} from './common.zena';
+import {Spinner} from './progress.zena';
+
+/** Visual emphasis variant for `Button`, `ToggleButton`, and `ButtonGroup`. */
+export enum ButtonVariant {
+  Solid,
+  Subtle,
+  Outline,
+  Ghost,
+  Danger
+}
+
+function buttonIconSize(size: ControlSize) {
+  return match (size) {
+    case ControlSize.Sm: IconSize.Xs
+    case ControlSize.Md: IconSize.Sm
+    case ControlSize.Lg: IconSize.Md
+  };
+}
+
+function buttonVariantStyle(variant: ButtonVariant) {
+  return match (variant) {
+    case ButtonVariant.Solid: Style {
+      borderWidth: 1.0,
+
+      useProp(backgroundProp, accentFillSolid)
+      useProp(borderColorProp, accentFillSolid)
+      useProp(textColorProp, accentTextOnSolid)
+      When(hovered) {
+        useProp(backgroundProp, accentFillSolidHover)
+        useProp(borderColorProp, accentFillSolidHover)
+      }
+      When(pressedAttr) {
+        useProp(backgroundProp, accentFillSolidActive)
+        useProp(borderColorProp, accentFillSolidActive)
+      }
+      When(disabledAttr) {
+        useProp(backgroundProp, neutralFillSoft)
+        useProp(borderColorProp, borderSubtle)
+        useProp(textColorProp, textDisabled)
+      }
+    }
+    case ButtonVariant.Subtle: Style {
+      borderWidth: 1.0,
+
+      useProp(backgroundProp, neutralFillSubtle)
+      useProp(borderColorProp, neutralFillSubtle)
+      useProp(textColorProp, textPrimary)
+      When(hovered) {
+        useProp(backgroundProp, neutralFillSoft)
+        useProp(borderColorProp, neutralFillSoft)
+      }
+      When(pressedAttr) {
+        useProp(backgroundProp, neutralFillSoft)
+        useProp(borderColorProp, borderDefault)
+      }
+      When(disabledAttr) {
+        useProp(backgroundProp, neutralFillSubtle)
+        useProp(borderColorProp, neutralFillSubtle)
+        useProp(textColorProp, textDisabled)
+      }
+    }
+    case ButtonVariant.Outline: Style {
+      useProp(backgroundProp, surfaceRaised)
+      useProp(borderColorProp, borderDefault)
+      useProp(borderWidthProp, borderWidth)
+      useProp(textColorProp, textPrimary)
+      When(hovered) {
+        useProp(backgroundProp, itemBgHover)
+        useProp(borderColorProp, borderStrong)
+      }
+      When(pressedAttr) {
+        useProp(backgroundProp, neutralFillSoft)
+        useProp(borderColorProp, borderStrong)
+      }
+      When(prefersHighContrast) {
+        useProp(borderColorProp, borderStrong)
+      }
+      When(disabledAttr) {
+        useProp(backgroundProp, neutralFillSubtle)
+        useProp(borderColorProp, borderSubtle)
+        useProp(textColorProp, textDisabled)
+      }
+    }
+    case ButtonVariant.Ghost: Style {
+      background: transparent,
+      borderColor: transparent,
+      borderWidth: 1.0,
+
+      useProp(textColorProp, textPrimary)
+      When(hovered) {
+        useProp(backgroundProp, neutralFillGhost)
+      }
+      When(pressedAttr) {
+        useProp(backgroundProp, neutralFillSubtle)
+      }
+      When(disabledAttr) {
+        background: transparent,
+
+        useProp(textColorProp, textDisabled)
+      }
+    }
+    case ButtonVariant.Danger: Style {
+      borderWidth: 1.0,
+
+      useProp(backgroundProp, dangerFillSolid)
+      useProp(borderColorProp, dangerFillSolid)
+      useProp(textColorProp, dangerTextOnSolid)
+      When(hovered) {
+        useProp(backgroundProp, dangerFillSolidHover)
+        useProp(borderColorProp, dangerFillSolidHover)
+      }
+      When(pressedAttr) {
+        useProp(backgroundProp, dangerFillSolidActive)
+        useProp(borderColorProp, dangerFillSolidActive)
+      }
+      When(disabledAttr) {
+        useProp(backgroundProp, neutralFillSoft)
+        useProp(borderColorProp, borderSubtle)
+        useProp(textColorProp, textDisabled)
+      }
+    }
+  };
+}
+
+let buttonLayoutStyle = Style {
+  axis: Axis.Row,
+  justify: Justify.Center,
+  align: Align.Center,
+  gap: 6.0,
+  shrink: 0.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+
+  useProp(cornerRadiusProp, radiusMd)
+  When(disabledAttr) { cursor: Cursor.Default }
+};
+
+let buttonLabelBaseStyle = Style {
+  fontWeight: 500,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+  unselectable: true
+};
+
+/**
+ * Interactive push button supporting five visual variants (`solid`, `subtle`,
+ * `outline`, `ghost`, `danger`), three density-aware sizes (`sm`, `md`, `lg`),
+ * leading/trailing icons, icon-only square mode, loading spinner (`busy`),
+ * and disabled state.
+ */
+export class Button extends View {
+  @signal var #label: String;
+  @signal var #variant: ButtonVariant;
+  @signal var #size: ControlSize;
+  @signal var #leadingIcon: IconSource | null;
+  @signal var #trailingIcon: IconSource | null;
+  @signal var #iconOnly: boolean;
+  @signal var #loading: boolean;
+  @signal var #disabled: boolean;
+  @signal var #ariaLabel: String | null;
+  @signal var #style: Style | null;
+  @signal var #ancestorDisabled: boolean = false;
+  var #onPress: (() => void) | null;
+
+  new(label: String = '', onPress: (() => void) | null = null, variant: ButtonVariant = ButtonVariant.Outline, size: ControlSize = ControlSize.Md, leadingIcon: IconSource | null = null, trailingIcon: IconSource | null = null, iconOnly: boolean = false, loading: boolean = false, disabled: boolean = false, ariaLabel: String | null = null, style: Style | null = null) : #label = label, #onPress = onPress, #variant = variant, #size = size, #leadingIcon = leadingIcon, #trailingIcon = trailingIcon, #iconOnly = iconOnly, #loading = loading, #disabled = disabled, #ariaLabel = ariaLabel, #style = style, super() {}
+
+  label: String {
+    get {
+      return this.#label;
+    }
+    set(v) {
+      this.#label = v;
+    }
+  }
+
+  onPress: (() => void) | null {
+    get {
+      return this.#onPress;
+    }
+    set(v) {
+      this.#onPress = v;
+    }
+  }
+
+  variant: ButtonVariant {
+    get {
+      return this.#variant;
+    }
+    set(v) {
+      this.#variant = v;
+    }
+  }
+
+  size: ControlSize {
+    get {
+      return this.#size;
+    }
+    set(v) {
+      this.#size = v;
+    }
+  }
+
+  leadingIcon: IconSource | null {
+    get {
+      return this.#leadingIcon;
+    }
+    set(v) {
+      this.#leadingIcon = v;
+    }
+  }
+
+  trailingIcon: IconSource | null {
+    get {
+      return this.#trailingIcon;
+    }
+    set(v) {
+      this.#trailingIcon = v;
+    }
+  }
+
+  iconOnly: boolean {
+    get {
+      return this.#iconOnly;
+    }
+    set(v) {
+      this.#iconOnly = v;
+    }
+  }
+
+  loading: boolean {
+    get {
+      return this.#loading;
+    }
+    set(v) {
+      this.#loading = v;
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+    }
+  }
+
+  ariaLabel: String | null {
+    get {
+      return this.#ariaLabel;
+    }
+    set(v) {
+      this.#ariaLabel = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchCondition(
+      0 as u32,
+      ancestorDisabledCond,
+      (holds) => {
+        this.#ancestorDisabled = holds;
+      }
+    );
+  }
+
+  /** Programmatically focus this button. */
+  focus(): boolean {
+    if (this.#effectiveDisabled()) {
+      return false;
+    }
+    return this.focusAt(0 as u32);
+  }
+
+  #effectiveDisabled(): boolean {
+    return this.#disabled || this.#ancestorDisabled;
+  }
+
+  #isInert(): boolean {
+    return this.#effectiveDisabled() || this.#loading;
+  }
+
+  #activate(): void {
+    if (this.#isInert()) {
+      return;
+    }
+    let cb = this.#onPress;
+    if (cb != null) {
+      cb();
+    }
+  }
+
+  #effectiveStyle(): Style {
+    let sizeStyle = if (this.#iconOnly) {
+      controlSquareSizeStyle(this.#size);
+    } else {
+      let h = controlHeightStyle(this.#size);
+      let p = controlPaddingStyle(this.#size);
+      Style { ...h, ...p };
+    };
+    let variantS = buttonVariantStyle(this.#variant);
+    var base = Style {
+      ...buttonLayoutStyle,
+      ...sizeStyle,
+      ...variantS,
+      ...focusRingStyle
+    };
+    let extra = this.#style;
+    if (extra != null) {
+      base = Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  #labelStyle(): Style {
+    let ts = controlTextSizeStyle(this.#size);
+    return Style { ...buttonLabelBaseStyle, ...ts };
+  }
+
+  #effectiveAriaLabel(): String {
+    let explicit = this.#ariaLabel;
+    if (explicit != null && !explicit.isEmpty) {
+      return explicit;
+    }
+    return this.#label;
+  }
+
+  #renderLeading(): View | null {
+    if (this.#loading) {
+      return new Spinner(this.#size, this.#effectiveAriaLabel());
+    }
+    let iconSrc = this.#leadingIcon;
+    if (iconSrc != null) {
+      return new Icon(iconSrc, buttonIconSize(this.#size));
+    }
+    return null;
+  }
+
+  #renderTrailing(): View | null {
+    if (this.#iconOnly) {
+      return null;
+    }
+    let iconSrc = this.#trailingIcon;
+    if (iconSrc != null) {
+      return new Icon(iconSrc, buttonIconSize(this.#size));
+    }
+    return null;
+  }
+
+  #renderLabel(): Mountable | null {
+    if (!this.#iconOnly && !this.#label.isEmpty) {
+      return @ui Text($(this.#label)) { style: $(this.#labelStyle()) };
+    }
+    return null;
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#effectiveStyle()),
+      focusable: true,
+      role: Role.Button,
+      ariaLabel: $(this.#effectiveAriaLabel()),
+      tags: $(buildStateTags(
+        this.#isInert(),
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        this.#loading
+      )),
+      onPointerDown: (e) => {
+        if (e.button == 0 as u8 && !this.#isInert()) {
+          this.#activate();
+          return Answer.StopPropagation;
+        }
+        return Answer.Pass;
+      },
+      onKey: (e) => {
+        if (!this.#isInert() && e.down && (e.key == 'Enter' || e.key == ' ')) {
+          this.#activate();
+          return KeyAnswer.Used;
+        }
+        return KeyAnswer.Pass;
+      },
+
+      $(this.#renderLeading())
+      $(this.#renderLabel())
+      $(this.#renderTrailing())
+    };
+  }
+}
+
+let togglePressedOutlineStyle = Style {
+  useProp(backgroundProp, accentFillSoft)
+  useProp(borderColorProp, accentStrokeStrong)
+  useProp(borderWidthProp, borderWidth)
+  useProp(textColorProp, accentText)
+  When(hovered) {
+    useProp(backgroundProp, accentFillSoft)
+    useProp(borderColorProp, accentFillSolid)
+  }
+  When(disabledAttr) {
+    useProp(backgroundProp, neutralFillSoft)
+    useProp(borderColorProp, borderSubtle)
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+/**
+ * Stateful toggle button exposing `Role.Button` with the `checked` state tag
+ * when pressed.
+ */
+export class ToggleButton extends View {
+  @signal var #label: String;
+  @signal var #pressed: boolean;
+  @signal var #variant: ButtonVariant;
+  @signal var #size: ControlSize;
+  @signal var #leadingIcon: IconSource | null;
+  @signal var #trailingIcon: IconSource | null;
+  @signal var #iconOnly: boolean;
+  @signal var #disabled: boolean;
+  @signal var #ariaLabel: String | null;
+  @signal var #style: Style | null;
+  @signal var #ancestorDisabled: boolean = false;
+  var #onPressedChange: ((pressed: boolean) => void) | null;
+
+  new(label: String = '', pressed: boolean = false, onPressedChange: ((pressed: boolean) => void) | null = null, variant: ButtonVariant = ButtonVariant.Outline, size: ControlSize = ControlSize.Md, leadingIcon: IconSource | null = null, trailingIcon: IconSource | null = null, iconOnly: boolean = false, disabled: boolean = false, ariaLabel: String | null = null, style: Style | null = null) : #label = label, #pressed = pressed, #onPressedChange = onPressedChange, #variant = variant, #size = size, #leadingIcon = leadingIcon, #trailingIcon = trailingIcon, #iconOnly = iconOnly, #disabled = disabled, #ariaLabel = ariaLabel, #style = style, super() {}
+
+  label: String {
+    get {
+      return this.#label;
+    }
+    set(v) {
+      this.#label = v;
+    }
+  }
+
+  pressed: boolean {
+    get {
+      return this.#pressed;
+    }
+    set(v) {
+      this.#pressed = v;
+    }
+  }
+
+  onPressedChange: ((pressed: boolean) => void) | null {
+    get {
+      return this.#onPressedChange;
+    }
+    set(v) {
+      this.#onPressedChange = v;
+    }
+  }
+
+  variant: ButtonVariant {
+    get {
+      return this.#variant;
+    }
+    set(v) {
+      this.#variant = v;
+    }
+  }
+
+  size: ControlSize {
+    get {
+      return this.#size;
+    }
+    set(v) {
+      this.#size = v;
+    }
+  }
+
+  leadingIcon: IconSource | null {
+    get {
+      return this.#leadingIcon;
+    }
+    set(v) {
+      this.#leadingIcon = v;
+    }
+  }
+
+  trailingIcon: IconSource | null {
+    get {
+      return this.#trailingIcon;
+    }
+    set(v) {
+      this.#trailingIcon = v;
+    }
+  }
+
+  iconOnly: boolean {
+    get {
+      return this.#iconOnly;
+    }
+    set(v) {
+      this.#iconOnly = v;
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+    }
+  }
+
+  ariaLabel: String | null {
+    get {
+      return this.#ariaLabel;
+    }
+    set(v) {
+      this.#ariaLabel = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchCondition(
+      0 as u32,
+      ancestorDisabledCond,
+      (holds) => {
+        this.#ancestorDisabled = holds;
+      }
+    );
+  }
+
+  /** Programmatically focus this toggle button. */
+  focus(): boolean {
+    if (this.#effectiveDisabled()) {
+      return false;
+    }
+    return this.focusAt(0 as u32);
+  }
+
+  #effectiveDisabled(): boolean {
+    return this.#disabled || this.#ancestorDisabled;
+  }
+
+  #toggle(): void {
+    if (this.#effectiveDisabled()) {
+      return;
+    }
+    let next = !this.#pressed;
+    this.#pressed = next;
+    let cb = this.#onPressedChange;
+    if (cb != null) {
+      cb(next);
+    }
+  }
+
+  #effectiveStyle(): Style {
+    let sizeStyle = if (this.#iconOnly) {
+      controlSquareSizeStyle(this.#size);
+    } else {
+      let h = controlHeightStyle(this.#size);
+      let p = controlPaddingStyle(this.#size);
+      Style { ...h, ...p };
+    };
+    let visual = if (this.#pressed) {
+      if (this.#variant == ButtonVariant.Solid) {
+        buttonVariantStyle(ButtonVariant.Solid);
+      } else {
+        togglePressedOutlineStyle;
+      };
+    } else {
+      buttonVariantStyle(this.#variant);
+    };
+    var base = Style {
+      ...buttonLayoutStyle,
+      ...sizeStyle,
+      ...visual,
+      ...focusRingStyle
+    };
+    let extra = this.#style;
+    if (extra != null) {
+      base = Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  #effectiveAriaLabel(): String {
+    let explicit = this.#ariaLabel;
+    if (explicit != null && !explicit.isEmpty) {
+      return explicit;
+    }
+    return this.#label;
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#effectiveStyle()),
+      focusable: true,
+      role: Role.Button,
+      ariaLabel: $(this.#effectiveAriaLabel()),
+      tags: $(buildStateTags(
+        this.#effectiveDisabled(),
+        false,
+        false,
+        this.#pressed
+      )),
+      onPointerDown: (e) => {
+        if (e.button == 0 as u8 && !this.#effectiveDisabled()) {
+          this.#toggle();
+          return Answer.StopPropagation;
+        }
+        return Answer.Pass;
+      },
+      onKey: (e) => {
+        if (!this.#effectiveDisabled()
+          && e.down
+          && (e.key == 'Enter' || e.key == ' ')) {
+          this.#toggle();
+          return KeyAnswer.Used;
+        }
+        return KeyAnswer.Pass;
+      },
+
+      $(this.#renderToggleLeading())
+      $(this.#renderToggleLabel())
+      $(this.#renderToggleTrailing())
+    };
+  }
+
+  #renderToggleLeading(): Mountable | null {
+    let lead = this.#leadingIcon;
+    if (lead != null) {
+      return new Icon(lead, buttonIconSize(this.#size));
+    }
+    return null;
+  }
+
+  #renderToggleLabel(): Mountable | null {
+    if (!this.#iconOnly && !this.#label.isEmpty) {
+      let ts = controlTextSizeStyle(this.#size);
+      return @ui Text(
+        $(this.#label)
+      ) { style: Style { ...buttonLabelBaseStyle, ...ts } };
+    }
+    return null;
+  }
+
+  #renderToggleTrailing(): Mountable | null {
+    if (!this.#iconOnly) {
+      let trail = this.#trailingIcon;
+      if (trail != null) {
+        return new Icon(trail, buttonIconSize(this.#size));
+      }
+    }
+    return null;
+  }
+}
+
+/** Item descriptor for `ButtonGroup`. */
+export type ButtonGroupItem = {id: String, label: String, leadingIcon?: IconSource | null, trailingIcon?: IconSource | null, iconOnly?: boolean, disabled?: boolean, ariaLabel?: String | null, onPress?: (() => void) | null};
+
+function connectedCornerRadii(index: i32, count: i32, horizontal: boolean, radius: f32): CornerRadii {
+  if (count <= 1) {
+    return { all: radius };
+  }
+  if (horizontal) {
+    if (index == 0) {
+      return {
+        topLeft: radius,
+        topRight: 0.0,
+        bottomRight: 0.0,
+        bottomLeft: radius
+      };
+    }
+    if (index == count - 1) {
+      return {
+        topLeft: 0.0,
+        topRight: radius,
+        bottomRight: radius,
+        bottomLeft: 0.0
+      };
+    }
+    return { all: 0.0 };
+  }
+  if (index == 0) {
+    return {
+      topLeft: radius,
+      topRight: radius,
+      bottomRight: 0.0,
+      bottomLeft: 0.0
+    };
+  }
+  if (index == count - 1) {
+    return {
+      topLeft: 0.0,
+      topRight: 0.0,
+      bottomRight: radius,
+      bottomLeft: radius
+    };
+  }
+  return { all: 0.0 };
+}
+
+let horizontalSeamStyle = Style {
+  width: px(1.0),
+  shrink: 0.0,
+  alignSelf: Align.Stretch,
+
+  useProp(backgroundProp, borderDefault)
+  When(prefersHighContrast) {
+    useProp(backgroundProp, borderStrong)
+  }
+};
+
+let verticalSeamStyle = Style {
+  height: px(1.0),
+  shrink: 0.0,
+  alignSelf: Align.Stretch,
+
+  useProp(backgroundProp, borderDefault)
+  When(prefersHighContrast) {
+    useProp(backgroundProp, borderStrong)
+  }
+};
+
+final class IndexedGroupItem {
+  index: i32;
+  count: i32;
+  item: ButtonGroupItem;
+
+  new(this.index, this.count, this.item) {}
+}
+
+/**
+ * Connected cluster of related action buttons sharing outer `cornerRadii` and
+ * 1px hairline seams without double-thick borders.
+ *
+ * Accepts either structured `items` (`Array<ButtonGroupItem>`) or slotted child
+ * views inside a bordered, radius-clipped group container.
+ */
+export class ButtonGroup extends View {
+  #items: State<Array<ButtonGroupItem>>;
+  @signal var #orientation: Orientation;
+  @signal var #variant: ButtonVariant;
+  @signal var #size: ControlSize;
+  @signal var #disabled: boolean;
+  @signal var #ancestorDisabled: boolean = false;
+  @signal var #ariaLabel: String;
+  @signal var #style: Style | null;
+
+  new(items: Array<ButtonGroupItem> = [], orientation: Orientation = Orientation.Horizontal, variant: ButtonVariant = ButtonVariant.Outline, size: ControlSize = ControlSize.Md, disabled: boolean = false, ariaLabel: String = 'Button group', style: Style | null = null) : #items = new State(
+    items
+  ), #orientation = orientation, #variant = variant, #size = size, #disabled = disabled, #ariaLabel = ariaLabel, #style = style, super() {}
+
+  items: Array<ButtonGroupItem> {
+    get {
+      return this.#items.get();
+    }
+    set(v) {
+      this.#items.set(v);
+    }
+  }
+
+  orientation: Orientation {
+    get {
+      return this.#orientation;
+    }
+    set(v) {
+      this.#orientation = v;
+    }
+  }
+
+  variant: ButtonVariant {
+    get {
+      return this.#variant;
+    }
+    set(v) {
+      this.#variant = v;
+    }
+  }
+
+  size: ControlSize {
+    get {
+      return this.#size;
+    }
+    set(v) {
+      this.#size = v;
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+    }
+  }
+
+  ariaLabel: String {
+    get {
+      return this.#ariaLabel;
+    }
+    set(v) {
+      this.#ariaLabel = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  #effectiveDisabled(): boolean {
+    return this.#disabled || this.#ancestorDisabled;
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchCondition(
+      0 as u32,
+      ancestorDisabledCond,
+      (holds) => {
+        this.#ancestorDisabled = holds;
+      }
+    );
+  }
+
+  #groupContainerStyle(): Style {
+    let isHoriz = this.#orientation != Orientation.Vertical;
+    var base = Style {
+      axis: if (isHoriz) Axis.Row else Axis.Column,
+      align: Align.Stretch,
+      shrink: 0.0,
+      overflow: Overflow.Clip,
+
+      useProp(borderColorProp, borderDefault)
+      useProp(borderWidthProp, borderWidth)
+      useProp(cornerRadiusProp, radiusMd)
+      When(prefersHighContrast) {
+        useProp(borderColorProp, borderStrong)
+      }
+    };
+    let extra = this.#style;
+    if (extra != null) {
+      base = Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  #indexedItems(): GrowableArray<IndexedGroupItem> {
+    let list = this.#items.get();
+    let out = new GrowableArray<IndexedGroupItem>(list.length);
+    for (let i in 0..list.length) {
+      out.push(new IndexedGroupItem(i, list.length, list[i]));
+    }
+    return out;
+  }
+
+  #renderSegment(entry: IndexedGroupItem): TemplateInstance {
+    let item = entry.item;
+    let isHoriz = this.#orientation != Orientation.Vertical;
+    let radii = connectedCornerRadii(entry.index, entry.count, isHoriz, 5.0);
+    let leadingIcon: IconSource | null = if (let {leadingIcon as li} = item) li else null;
+    let trailingIcon: IconSource | null = if (let {trailingIcon as ti} = item) ti else null;
+    let ariaLabel: String | null = if (let {ariaLabel as al} = item) al else null;
+    let onPress: (() => void) | null = if (let {onPress as op} = item) op else null;
+    let {iconOnly = false, disabled as itemDisabled = false} = item;
+    let isDisabled = this.#effectiveDisabled() || itemDisabled;
+    let btnStyle = Style { borderWidth: 0.0, cornerRadii: radii };
+    let seamStyle = if (isHoriz) horizontalSeamStyle else verticalSeamStyle;
+    let btn = new Button(
+      item.label,
+      onPress,
+      this.#variant,
+      this.#size,
+      leadingIcon,
+      trailingIcon,
+      iconOnly,
+      false,
+      isDisabled,
+      ariaLabel,
+      btnStyle
+    );
+    if (entry.index == 0) {
+      return @ui Box {
+        style: Style {
+          axis: if (isHoriz) Axis.Row else Axis.Column,
+          shrink: 0.0
+        },
+
+        $(btn)
+      };
+    }
+    return @ui Box {
+      style: Style {
+        axis: if (isHoriz) Axis.Row else Axis.Column,
+        shrink: 0.0
+      },
+
+      Box { style: seamStyle }
+      $(btn)
+    };
+  }
+
+  build(): TemplateInstance {
+    let effDisabled = this.#effectiveDisabled();
+    if (this.#items.get().length == 0) {
+      return @ui Box {
+        style: $(this.#groupContainerStyle()),
+        role: Role.Group,
+        ariaLabel: $(this.#ariaLabel),
+        tags: $(buildStateTags(effDisabled)),
+
+        Slot {}
+      };
+    }
+    return @ui Box {
+      style: $(this.#groupContainerStyle()),
+      role: Role.Group,
+      ariaLabel: $(this.#ariaLabel),
+      tags: $(buildStateTags(effDisabled)),
+
+      $(repeat(
+        this.#indexedItems(),
+        (entry) => `${entry.index}:${entry.item.id}`,
+        (entry) => this.#renderSegment(entry)
+      ))
+    };
+  }
+}
+
+/** Option item descriptor for `SegmentedControl`. */
+export type SegmentOption = {value: String, label: String, icon?: IconSource | null, disabled?: boolean, ariaLabel?: String | null};
+
+final class IndexedSegment {
+  index: i32;
+  count: i32;
+  option: SegmentOption;
+
+  new(this.index, this.count, this.option) {}
+}
+
+let segmentTrackBaseStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  padding: { all: 2.0 },
+  shrink: 0.0,
+  overflow: Overflow.Clip,
+
+  useProp(backgroundProp, surfaceSunken)
+  useProp(borderColorProp, borderDefault)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let segmentUnselectedStyle = Style {
+  axis: Axis.Row,
+  justify: Justify.Center,
+  align: Align.Center,
+  gap: 5.0,
+  padding: { x: 10.0, y: 4.0 },
+  shrink: 0.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  background: transparent,
+
+  useProp(textColorProp, textSecondary)
+  When(hovered) {
+    useProp(backgroundProp, neutralFillGhost)
+    useProp(textColorProp, textPrimary)
+  }
+  When(disabledAttr) {
+    cursor: Cursor.Default,
+    background: transparent,
+
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let segmentSelectedSingleStyle = Style {
+  ...shadowSm,
+  axis: Axis.Row,
+  justify: Justify.Center,
+  align: Align.Center,
+  gap: 5.0,
+  padding: { x: 10.0, y: 4.0 },
+  shrink: 0.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(textColorProp, textPrimary)
+  When(prefersHighContrast) {
+    borderWidth: 1.0,
+
+    useProp(borderColorProp, borderStrong)
+  }
+  When(disabledAttr) {
+    cursor: Cursor.Default,
+
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let segmentSelectedMultiStyle = Style {
+  axis: Axis.Row,
+  justify: Justify.Center,
+  align: Align.Center,
+  gap: 5.0,
+  padding: { x: 10.0, y: 4.0 },
+  shrink: 0.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+
+  useProp(backgroundProp, accentFillSoft)
+  useProp(textColorProp, accentText)
+  When(disabledAttr) {
+    cursor: Cursor.Default,
+
+    useProp(backgroundProp, neutralFillSoft)
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let segmentSeamStyle = Style {
+  width: px(1.0),
+  height: px(14.0),
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+function segmentInnerHeightStyle(size: ControlSize) {
+  return match (size) {
+    case ControlSize.Sm: Style { height: px(22.0), padding: { x: 8.0, y: 2.0 } }
+    case ControlSize.Md: Style {
+      height: px(28.0),
+      padding: { x: 10.0, y: 4.0 }
+    }
+    case ControlSize.Lg: Style {
+      height: px(34.0),
+      padding: { x: 14.0, y: 6.0 }
+    }
+  };
+}
+
+final class SegmentItemView extends View {
+  #entry: IndexedSegment;
+  #owner: SegmentedControl;
+
+  new(entry: IndexedSegment, owner: SegmentedControl) : #entry = entry, #owner = owner, super() {}
+
+  #renderIcon(icon: IconSource | null, size: ControlSize): Mountable | null {
+    if (icon != null) {
+      return new Icon(icon, buttonIconSize(size));
+    }
+    return null;
+  }
+
+  build(): TemplateInstance {
+    let opt = this.#entry.option;
+    let idx = this.#entry.index;
+    let icon: IconSource | null = if (let {icon as ic} = opt) ic else null;
+    let ariaLabel: String | null = if (let {ariaLabel as al} = opt) al else null;
+    let {disabled as itemDisabled = false} = opt;
+    let owner = this.#owner;
+    let isDisabled = owner._effectiveDisabled() || itemDisabled;
+
+    return @ui Box {
+      style: $(owner._segmentStyle(this.#entry)),
+      focusable: true,
+      role: $(if (owner.multi) Role.Button else Role.Radio),
+      ariaLabel: $(ariaLabel ?? opt.label),
+      tags: $(buildStateTags(
+        isDisabled,
+        false,
+        false,
+        owner._isSelected(opt.value)
+      )),
+      onPointerDown: (e) => {
+        if (e.button == 0 as u8 && !isDisabled) {
+          owner._selectIndex(idx, true);
+          return Answer.StopPropagation;
+        }
+        return Answer.Pass;
+      },
+      onKey: (e) => owner._onSegmentKey(idx, e),
+
+      $(this.#renderIcon(icon, owner.size))
+      Text(opt.label) { style: $(owner._labelStyle()) }
+    };
+  }
+}
+
+/**
+ * Connected segmented button bar supporting single-select (`Role.RadioGroup` /
+ * `Role.Radio`) and multi-select (`Role.Group` / `Role.Button`) modes,
+ * connected `cornerRadii`, hairline seams, and `RovingFocus` keyboard arrows.
+ */
+export class SegmentedControl extends View {
+  #options: State<Array<SegmentOption>>;
+  @signal var #selectedValue: String;
+  #values: State<Array<String>>;
+  @signal var #multi: boolean;
+  @signal var #size: ControlSize;
+  @signal var #disabled: boolean;
+  @signal var #ancestorDisabled: boolean = false;
+  @signal var #ariaLabel: String;
+  @signal var #style: Style | null;
+  @signal var #focusedIndex: i32 = 0;
+
+  var #onChange: ((value: String) => void) | null;
+  var #onMultiChange: ((values: Array<String>) => void) | null;
+  #roving = new RovingFocus(0, Orientation.Horizontal, true, 0);
+  #itemViews = new HashMap<i32, SegmentItemView>();
+
+  new(options: Array<SegmentOption> = [], value: String = '', values: Array<String> = [], multi: boolean = false, onChange: ((value: String) => void) | null = null, onMultiChange: ((values: Array<String>) => void) | null = null, size: ControlSize = ControlSize.Md, disabled: boolean = false, ariaLabel: String = 'Segmented control', style: Style | null = null) : #options = new State(
+    options
+  ), #selectedValue = value, #values = new State(
+    values
+  ), #multi = multi, #onChange = onChange, #onMultiChange = onMultiChange, #size = size, #disabled = disabled, #ariaLabel = ariaLabel, #style = style, super() {
+    this.#syncRoving();
+  }
+
+  options: Array<SegmentOption> {
+    get {
+      return this.#options.get();
+    }
+    set(v) {
+      this.#options.set(v);
+      this.#itemViews.clear();
+      this.#syncRoving();
+    }
+  }
+
+  value: String {
+    get {
+      return this.#selectedValue;
+    }
+    set(v) {
+      this.#selectedValue = v;
+      this.#syncRoving();
+    }
+  }
+
+  values: Array<String> {
+    get {
+      return this.#values.get();
+    }
+    set(v) {
+      this.#values.set(v);
+    }
+  }
+
+  multi: boolean {
+    get {
+      return this.#multi;
+    }
+    set(v) {
+      this.#multi = v;
+    }
+  }
+
+  onChange: ((value: String) => void) | null {
+    get {
+      return this.#onChange;
+    }
+    set(v) {
+      this.#onChange = v;
+    }
+  }
+
+  onMultiChange: ((values: Array<String>) => void) | null {
+    get {
+      return this.#onMultiChange;
+    }
+    set(v) {
+      this.#onMultiChange = v;
+    }
+  }
+
+  size: ControlSize {
+    get {
+      return this.#size;
+    }
+    set(v) {
+      this.#size = v;
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+      this.#syncRoving();
+    }
+  }
+
+  ariaLabel: String {
+    get {
+      return this.#ariaLabel;
+    }
+    set(v) {
+      this.#ariaLabel = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  _effectiveDisabled(): boolean {
+    return this.#disabled || this.#ancestorDisabled;
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchCondition(
+      0 as u32,
+      ancestorDisabledCond,
+      (holds) => {
+        this.#ancestorDisabled = holds;
+        this.#syncRoving();
+      }
+    );
+  }
+
+  #syncRoving(): void {
+    untrack(
+      () => {
+        let opts = this.#options.get();
+        let effDis = this._effectiveDisabled();
+        this.#roving.setCount(opts.length);
+        var selectedIdx = -1;
+        for (let i in 0..opts.length) {
+          let {disabled as itemDisabled = false} = opts[i];
+          this.#roving.setDisabled(i, effDis || itemDisabled);
+          if (!this.#multi
+            && opts[i].value == this.#selectedValue
+            && selectedIdx < 0) {
+            selectedIdx = i;
+          }
+        }
+        if (selectedIdx >= 0 && !this.#roving.isDisabled(selectedIdx)) {
+          this.#roving.setActive(selectedIdx);
+        }
+        this.#focusedIndex = this.#roving.activeIndex;
+      }
+    );
+  }
+
+  _isSelected(optionValue: String): boolean {
+    if (!this.#multi) {
+      return this.#selectedValue == optionValue;
+    }
+    for (let v in this.#values.get()) {
+      if (v == optionValue) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  _isSegmentFocusable(idx: i32, isDisabled: boolean): boolean {
+    if (isDisabled) {
+      return false;
+    }
+    return idx == this.#focusedIndex || this.#focusedIndex < 0;
+  }
+
+  _selectIndex(idx: i32, focusItem: boolean): void {
+    let opts = this.#options.get();
+    if (idx < 0 || idx >= opts.length) {
+      return;
+    }
+    let opt = opts[idx];
+    let {disabled as itemDisabled = false} = opt;
+    if (this._effectiveDisabled() || itemDisabled) {
+      return;
+    }
+    this.#roving.setActive(idx);
+    this.#focusedIndex = this.#roving.activeIndex;
+    if (focusItem) {
+      if (let (true, itemView) = this.#itemViews.get(idx)) {
+        itemView.focusAt(0 as u32);
+      }
+    }
+
+    if (!this.#multi) {
+      this.#selectedValue = opt.value;
+      let cb = this.#onChange;
+      if (cb != null) {
+        cb(opt.value);
+      }
+      return;
+    }
+
+    let nextSet = new HashSet<String>();
+    var had = false;
+    for (let v in this.#values.get()) {
+      if (v == opt.value) {
+        had = true;
+      } else {
+        nextSet.add(v);
+      }
+    }
+    if (!had) {
+      nextSet.add(opt.value);
+    }
+    let nextArr = new GrowableArray<String>();
+    for (let o in opts) {
+      if (nextSet.has(o.value)) {
+        nextArr.push(o.value);
+      }
+    }
+    this.#values.set(nextArr);
+    let mcb = this.#onMultiChange;
+    if (mcb != null) {
+      mcb(nextArr);
+    }
+  }
+
+  #trackStyle(): Style {
+    let extra = this.#style;
+    if (extra != null) {
+      return Style { ...segmentTrackBaseStyle, ...extra };
+    }
+    return segmentTrackBaseStyle;
+  }
+
+  #indexedOptions(): GrowableArray<IndexedSegment> {
+    let opts = this.#options.get();
+    let out = new GrowableArray<IndexedSegment>(opts.length);
+    for (let i in 0..opts.length) {
+      out.push(new IndexedSegment(i, opts.length, opts[i]));
+    }
+    return out;
+  }
+
+  _labelStyle(): Style {
+    let ts = controlTextSizeStyle(this.#size);
+    return Style { ...buttonLabelBaseStyle, ...ts };
+  }
+
+  _segmentStyle(entry: IndexedSegment): Style {
+    let isSel = this._isSelected(entry.option.value);
+    let radii = connectedCornerRadii(entry.index, entry.count, true, 4.0);
+    let innerH = segmentInnerHeightStyle(this.#size);
+    let base = if (isSel) {
+      if (this.#multi) segmentSelectedMultiStyle else segmentSelectedSingleStyle;
+    } else {
+      segmentUnselectedStyle;
+    };
+    return Style { ...base, ...innerH, ...focusRingStyle, cornerRadii: radii };
+  }
+
+  _onSegmentKey(idx: i32, e: KeyEvent): KeyAnswer {
+    if (!e.down || this._effectiveDisabled()) {
+      return KeyAnswer.Pass;
+    }
+    this.#syncRoving();
+    this.#roving.setActive(idx);
+    if (let (true, nextIdx) = this.#roving.handleKeyName(e.key)) {
+      this.#focusedIndex = nextIdx;
+      if (let (true, itemView) = this.#itemViews.get(nextIdx)) {
+        itemView.focusAt(0 as u32);
+      }
+      if (!this.#multi) {
+        this._selectIndex(nextIdx, false);
+      }
+      return KeyAnswer.Used;
+    }
+    if (e.key == ' ' || e.key == 'Enter') {
+      this._selectIndex(idx, false);
+      return KeyAnswer.Used;
+    }
+    return KeyAnswer.Pass;
+  }
+
+  #renderSegment(entry: IndexedSegment): TemplateInstance {
+    let idx = entry.index;
+    let itemView = new SegmentItemView(entry, this);
+    this.#itemViews[idx] = itemView;
+
+    if (idx == 0) {
+      return @ui Box {
+        style: Style { axis: Axis.Row, align: Align.Center, shrink: 0.0 },
+
+        $(itemView)
+      };
+    }
+    return @ui Box {
+      style: Style { axis: Axis.Row, align: Align.Center, shrink: 0.0 },
+
+      Box { style: segmentSeamStyle }
+      $(itemView)
+    };
+  }
+
+  build(): TemplateInstance {
+    let groupRole = if (this.#multi) Role.Group else Role.RadioGroup;
+    return @ui Box {
+      style: $(this.#trackStyle()),
+      role: groupRole,
+      ariaLabel: $(this.#ariaLabel),
+      tags: $(buildStateTags(this._effectiveDisabled())),
+
+      $(repeat(
+        this.#indexedOptions(),
+        (entry) => `${entry.index}:${entry.option.value}`,
+        (entry) => this.#renderSegment(entry)
+      ))
+    };
+  }
+}

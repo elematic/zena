@@ -1,0 +1,935 @@
+/**
+ * Design Tokens catalog panels: Palette scales, Semantic surfaces & WCAG 2.1
+ * contrast verification, Typography & Density metrics, and searchable 110+
+ * pure-Zena Icon catalog.
+ */
+
+import {GrowableArray} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Answer,
+  Axis,
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  Box,
+  Color,
+  ControlSize,
+  FlexWrap,
+  Icon,
+  IconDef,
+  IconSize,
+  Justify,
+  Kbd,
+  KbdSize,
+  PropertyKey,
+  Role,
+  SearchInput,
+  SemanticPalette,
+  SemanticTone,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  accentFillSoft,
+  accentFillSolid,
+  accentText,
+  accentTextOnSolid,
+  allIcons,
+  allScales,
+  backgroundProp,
+  borderColorProp,
+  borderDefault,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  borderWidthProp,
+  cacheBy,
+  contrastRatio,
+  controlHeightMd,
+  cornerRadiusProp,
+  dangerFillSoft,
+  dangerFillSolid,
+  dangerText,
+  dangerTextOnSolid,
+  darkPalette,
+  defaultFontMono,
+  fontSize2xl,
+  fontSize3xl,
+  fontSizeLg,
+  fontSizeMd,
+  fontSizeSm,
+  fontSizeXl,
+  fontSizeXs,
+  full,
+  highContrastDarkPalette,
+  highContrastLightPalette,
+  lightPalette,
+  lte,
+  meetsAA,
+  meetsAAA,
+  neutral,
+  px,
+  radiusFull,
+  radiusLg,
+  radiusMd,
+  radiusSm,
+  radiusXl,
+  repeat,
+  semanticColorPairs,
+  successFillSoft,
+  successFillSolid,
+  successText,
+  successTextOnSolid,
+  surfaceCanvas,
+  surfaceChrome,
+  surfaceOverlay,
+  surfaceRaised,
+  surfaceSunken,
+  textColorProp,
+  textLink,
+  textMuted,
+  textPrimary,
+  textSecondary,
+  textSizeProp,
+  ui,
+  useProp,
+  verifyContrastPairs,
+  warningFillSoft,
+  warningFillSolid,
+  warningText,
+  warningTextOnSolid,
+} from 'zenafx-ui';
+import {
+  captionTextStyle,
+  monoReadoutStyle,
+  pageIntro,
+  pageStackStyle,
+  specimenCard,
+  wrapRowStyle,
+} from './styles.zena';
+
+let stopLabels: ImmutableArray<String> = [
+  '0',
+  '50',
+  '100',
+  '200',
+  '300',
+  '400',
+  '500',
+  '600',
+  '700',
+  '800',
+  '900',
+  '950',
+  '1000'
+];
+
+let paletteRowStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 6.0
+};
+
+let paletteNameStyle = Style {
+  width: px(68.0),
+  shrink: 0.0,
+  fontWeight: 600,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let swatchCellStyle = Style {
+  grow: 1.0,
+  minWidth: px(28.0),
+  axis: Axis.Column,
+  align: Align.Center,
+  gap: 3.0
+};
+
+let iconGridStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Start,
+  flexWrap: FlexWrap.Wrap,
+  gap: 8.0
+};
+
+let iconTileStyle = Style {
+  width: px(124.0),
+  padding: { x: 8.0, y: 10.0 },
+  axis: Axis.Column,
+  align: Align.Center,
+  gap: 6.0,
+
+  useProp(backgroundProp, surfaceSunken)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+};
+
+let iconTileNameStyle = Style {
+  fontFamily: defaultFontMono,
+  fontWeight: 400,
+
+  useProp(textColorProp, textSecondary)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+function formatRatio(ratio: f64) {
+  let tenths = ratio * 10.0 + 0.5 as i32;
+  let whole = tenths / 10;
+  let frac = tenths % 10;
+  return `${whole}.${frac}:1`;
+}
+
+function surfaceCard(name: String, bgProp: PropertyKey<Color>, fgProp: PropertyKey<Color>, bProp: PropertyKey<Color>) {
+  let cardStyle = Style {
+    width: px(176.0),
+    padding: { x: 12.0, y: 10.0 },
+    axis: Axis.Column,
+    align: Align.Start,
+    gap: 3.0,
+
+    useProp(backgroundProp, bgProp)
+    useProp(borderColorProp, bProp)
+    useProp(borderWidthProp, borderWidth)
+    useProp(cornerRadiusProp, radiusMd)
+  };
+  let titleSt = Style {
+    fontWeight: 600,
+
+    useProp(textColorProp, fgProp)
+    useProp(textSizeProp, fontSizeSm)
+  };
+  let subSt = Style {
+    fontFamily: defaultFontMono,
+
+    useProp(textColorProp, textMuted)
+    useProp(textSizeProp, fontSizeXs)
+  };
+  return @ui Box {
+    style: cardStyle,
+
+    Text(name) { style: titleSt }
+    Text('Tier 2 semantic token') { style: subSt }
+  };
+}
+
+function intentChip(label: String, solidBg: PropertyKey<Color>, solidFg: PropertyKey<Color>, softBg: PropertyKey<Color>, softFg: PropertyKey<Color>) {
+  let solidSt = Style {
+    padding: { x: 10.0, y: 5.0 },
+
+    useProp(backgroundProp, solidBg)
+    useProp(cornerRadiusProp, radiusSm)
+  };
+  let solidTxtSt = Style {
+    fontWeight: 600,
+
+    useProp(textColorProp, solidFg)
+    useProp(textSizeProp, fontSizeXs)
+  };
+  let softSt = Style {
+    padding: { x: 10.0, y: 5.0 },
+
+    useProp(backgroundProp, softBg)
+    useProp(cornerRadiusProp, radiusSm)
+  };
+  let softTxtSt = Style {
+    fontWeight: 600,
+
+    useProp(textColorProp, softFg)
+    useProp(textSizeProp, fontSizeXs)
+  };
+  return @ui Box {
+    style: Style {
+      axis: Axis.Row,
+      align: Align.Center,
+      gap: 6.0,
+      padding: { all: 6.0 },
+
+      useProp(backgroundProp, surfaceSunken)
+      useProp(borderColorProp, borderSubtle)
+      useProp(borderWidthProp, borderWidth)
+      useProp(cornerRadiusProp, radiusMd)
+    },
+
+    Box {
+      style: solidSt,
+
+      Text(`${label} Solid`) { style: solidTxtSt }
+    }
+    Box {
+      style: softSt,
+
+      Text(`${label} Soft`) { style: softTxtSt }
+    }
+  };
+}
+
+function contrastRow(label: String, fg: Color, bg: Color) {
+  let ratio = contrastRatio(fg, bg);
+  let aaa = meetsAAA(fg, bg);
+  let aa = meetsAA(fg, bg);
+  let grade = if (aaa) 'AAA' else if (aa) 'AA' else 'Large/UI';
+  let tone = if (aaa || aa) SemanticTone.Success else SemanticTone.Warning;
+  let swatchSt = Style {
+    width: px(40.0),
+    height: px(22.0),
+    axis: Axis.Row,
+    align: Align.Center,
+    justify: Justify.Center,
+    background: bg,
+    borderColor: neutral.s400,
+    borderWidth: 1.0,
+    cornerRadius: 4.0
+  };
+  let aaTextSt = Style { fontWeight: 700, fontSize: 11.0, color: fg };
+  return @ui Box {
+    style: Style {
+      width: full,
+      axis: Axis.Row,
+      align: Align.Center,
+      justify: Justify.SpaceBetween,
+      padding: { x: 8.0, y: 5.0 },
+
+      useProp(backgroundProp, surfaceSunken)
+      useProp(cornerRadiusProp, radiusSm)
+    },
+
+    Box {
+      style: Style { axis: Axis.Row, align: Align.Center, gap: 8.0 },
+
+      Box {
+        style: swatchSt,
+
+        Text('Aa') { style: aaTextSt }
+      }
+      Text(label) { style: captionTextStyle }
+    }
+    Box {
+      style: Style { axis: Axis.Row, align: Align.Center, gap: 6.0 },
+
+      Text(formatRatio(ratio)) { style: monoReadoutStyle }
+      Badge(grade, tone, BadgeVariant.Soft, BadgeSize.Sm)
+    }
+  };
+}
+
+function paletteAuditBadge(label: String, pal: SemanticPalette) {
+  let pairs = semanticColorPairs(pal);
+  let failures = verifyContrastPairs(pairs);
+  let ok = failures.length == 0;
+  let text = if (ok) {
+    `${label}: ${pairs.length}/${pairs.length} AA/AAA pass`;
+  } else {
+    `${label}: ${failures.length} failures`;
+  };
+  return @ui Badge(
+    text,
+    if (ok) SemanticTone.Success else SemanticTone.Danger,
+    BadgeVariant.Soft,
+    BadgeSize.Md
+  );
+}
+
+function buildPaletteSection() {
+  let scales = allScales();
+  let rows = new GrowableArray<TemplateInstance>();
+  for (let named in scales) {
+    let stops = named.scale.stops();
+    let swatchBoxes = new GrowableArray<TemplateInstance>();
+    for (let i in 0..stops.length) {
+      let c = stops[i];
+      let stopLabel = stopLabels[i];
+      swatchBoxes.push(
+        @ui Box {
+          style: swatchCellStyle,
+
+          Box {
+            style: Style {
+              width: full,
+              height: px(24.0),
+              background: c,
+              borderWidth: 1.0,
+              cornerRadius: 4.0,
+
+              useProp(borderColorProp, borderSubtle)
+            }
+          }
+          Text(stopLabel) { style: monoReadoutStyle }
+        }
+      );
+    }
+    rows.push(
+      @ui Box {
+        style: paletteRowStyle,
+
+        Text(named.name) { style: paletteNameStyle }
+        Box {
+          style: Style {
+            grow: 1.0,
+            axis: Axis.Row,
+            align: Align.Center,
+            gap: 4.0
+          },
+
+          $(swatchBoxes)
+        }
+      }
+    );
+  }
+
+  return @ui Box {
+    style: pageStackStyle,
+
+    $(pageIntro(
+      '13-Stop Perceptual Color Scales',
+      'Neutral ramps (Neutral, Slate, Gray, Zinc) and tuned semantic hue ramps (Blue, Indigo, Teal, Green, Amber, Red, Purple) spanning S0..S1000.'
+    ))
+    $(specimenCard(
+      'Full Color Scale Matrix',
+      'Every scale uses flat sRGB neutral/chromatic curves computed for clean surface layering.',
+      @ui Box {
+        style: Style {
+          width: full,
+          axis: Axis.Column,
+          align: Align.Stretch,
+          gap: 10.0
+        },
+
+        $(rows)
+      }
+    ))
+  };
+}
+
+function buildSurfacesSection() {
+  return @ui Box {
+    style: pageStackStyle,
+
+    $(pageIntro(
+      'Semantic Surfaces, Intents & WCAG 2.1 Contrast',
+      'Opaque macOS/Chrome-inspired Tier 2 semantic tokens automatically swap between Light, Dark, and High-Contrast themes.'
+    ))
+    $(specimenCard(
+      'Surface Elevation & Border Stack',
+      'Layering moves cleanly from sunken wells through canvas/chrome/raised cards to elevated overlays.',
+      @ui Box {
+        style: wrapRowStyle,
+
+        $(surfaceCard(
+          'surfaceSunken',
+          surfaceSunken,
+          textPrimary,
+          borderSubtle
+        ))
+        $(surfaceCard(
+          'surfaceCanvas',
+          surfaceCanvas,
+          textPrimary,
+          borderSubtle
+        ))
+        $(surfaceCard(
+          'surfaceChrome',
+          surfaceChrome,
+          textPrimary,
+          borderDefault
+        ))
+        $(surfaceCard(
+          'surfaceRaised',
+          surfaceRaised,
+          textPrimary,
+          borderDefault
+        ))
+        $(surfaceCard(
+          'surfaceOverlay',
+          surfaceOverlay,
+          textPrimary,
+          borderStrong
+        ))
+      }
+    ))
+    $(specimenCard(
+      'Semantic Intent Pairings',
+      'Every solid and soft intent token pairs an accessible foreground with its background.',
+      @ui Box {
+        style: wrapRowStyle,
+
+        $(intentChip(
+          'Accent',
+          accentFillSolid,
+          accentTextOnSolid,
+          accentFillSoft,
+          accentText
+        ))
+        $(intentChip(
+          'Success',
+          successFillSolid,
+          successTextOnSolid,
+          successFillSoft,
+          successText
+        ))
+        $(intentChip(
+          'Warning',
+          warningFillSolid,
+          warningTextOnSolid,
+          warningFillSoft,
+          warningText
+        ))
+        $(intentChip(
+          'Danger',
+          dangerFillSolid,
+          dangerTextOnSolid,
+          dangerFillSoft,
+          dangerText
+        ))
+      }
+    ))
+    $(specimenCard(
+      'Text Hierarchy & Live WCAG 2.1 Audit',
+      'Computed live from pure-Zena `verifyContrastPairs(semanticColorPairs(...))` across all 4 built-in themes.',
+      @ui Box {
+        style: Style {
+          width: full,
+          axis: Axis.Column,
+          align: Align.Stretch,
+          gap: 10.0
+        },
+
+        Box {
+          style: wrapRowStyle,
+
+          $(paletteAuditBadge('Light', lightPalette))
+          $(paletteAuditBadge('Dark', darkPalette))
+          $(paletteAuditBadge('HC Light', highContrastLightPalette))
+          $(paletteAuditBadge('HC Dark', highContrastDarkPalette))
+        }
+        Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 6.0
+          },
+
+          $(contrastRow(
+            'Light: textPrimary on surfaceCanvas',
+            lightPalette.textPrimary,
+            lightPalette.surfaceCanvas
+          ))
+          $(contrastRow(
+            'Light: textSecondary on surfaceRaised',
+            lightPalette.textSecondary,
+            lightPalette.surfaceRaised
+          ))
+          $(contrastRow(
+            'Light: accent.textOnSolid on accent.fillSolid',
+            lightPalette.accent.textOnSolid,
+            lightPalette.accent.fillSolid
+          ))
+          $(contrastRow(
+            'Dark: textPrimary on surfaceCanvas',
+            darkPalette.textPrimary,
+            darkPalette.surfaceCanvas
+          ))
+          $(contrastRow(
+            'Dark: accent.textOnSolid on accent.fillSolid',
+            darkPalette.accent.textOnSolid,
+            darkPalette.accent.fillSolid
+          ))
+          $(contrastRow(
+            'HC Light: textPrimary on surfaceCanvas',
+            highContrastLightPalette.textPrimary,
+            highContrastLightPalette.surfaceCanvas
+          ))
+        }
+      }
+    ))
+  };
+}
+
+function buildTypographySection() {
+  let typeRow = (label: String, sample: String, fontProp: Style) => @ui Box {
+    style: Style {
+      width: full,
+      axis: Axis.Row,
+      align: Align.Center,
+      justify: Justify.SpaceBetween,
+      padding: { y: 4.0 },
+      borderWidths: { bottom: 1.0 },
+
+      useProp(borderColorProp, borderSubtle)
+    },
+
+    Text(sample) { style: fontProp }
+    Text(label) { style: monoReadoutStyle }
+  };
+
+  let sizeBar = (label: String, hProp: Style) => @ui Box {
+    style: Style { axis: Axis.Column, align: Align.Start, gap: 4.0 },
+
+    Box {
+      style: Style {
+        width: px(120.0),
+        padding: { x: 10.0 },
+        axis: Axis.Row,
+        align: Align.Center,
+        justify: Justify.Center,
+        ...hProp,
+
+        useProp(backgroundProp, accentFillSoft)
+        useProp(borderColorProp, borderDefault)
+        useProp(borderWidthProp, borderWidth)
+        useProp(cornerRadiusProp, radiusMd)
+      },
+
+      Text(label) { style: captionTextStyle }
+    }
+  };
+
+  let radiusChip = (label: String, rProp: Style) => @ui Box {
+    style: Style {
+      width: px(84.0),
+      height: px(42.0),
+      axis: Axis.Row,
+      align: Align.Center,
+      justify: Justify.Center,
+      ...rProp,
+
+      useProp(backgroundProp, surfaceSunken)
+      useProp(borderColorProp, borderDefault)
+      useProp(borderWidthProp, borderWidth)
+    },
+
+    Text(label) { style: monoReadoutStyle }
+  };
+
+  return @ui Box {
+    style: pageStackStyle,
+
+    $(pageIntro(
+      'Typography, Radii & Density Metrics',
+      'Toggle Comfortable vs Compact density in the top Showcase toolbar to watch control heights and spacing tokens react live.'
+    ))
+    $(specimenCard(
+      'Type Scale & Font Families',
+      'System sans scale from fontSize3xl down to fontSizeXs plus monospace code metrics.',
+      @ui Box {
+        style: Style {
+          width: full,
+          axis: Axis.Column,
+          align: Align.Stretch,
+          gap: 6.0
+        },
+
+        $(typeRow(
+          'fontSize3xl / 700',
+          'Display Title (3xl)',
+          Style {
+            fontWeight: 700,
+
+            useProp(textColorProp, textPrimary)
+            useProp(textSizeProp, fontSize3xl)
+          }
+        ))
+        $(typeRow(
+          'fontSize2xl / 600',
+          'Section Heading (2xl)',
+          Style {
+            fontWeight: 600,
+
+            useProp(textColorProp, textPrimary)
+            useProp(textSizeProp, fontSize2xl)
+          }
+        ))
+        $(typeRow(
+          'fontSizeXl / 600',
+          'Card Title (xl)',
+          Style {
+            fontWeight: 600,
+
+            useProp(textColorProp, textPrimary)
+            useProp(textSizeProp, fontSizeXl)
+          }
+        ))
+        $(typeRow(
+          'fontSizeLg / 500',
+          'Lead Paragraph (lg)',
+          Style {
+            fontWeight: 500,
+
+            useProp(textColorProp, textPrimary)
+            useProp(textSizeProp, fontSizeLg)
+          }
+        ))
+        $(typeRow(
+          'fontSizeMd / 400',
+          'Default Body Copy (md)',
+          Style {
+            fontWeight: 400,
+
+            useProp(textColorProp, textPrimary)
+            useProp(textSizeProp, fontSizeMd)
+          }
+        ))
+        $(typeRow(
+          'fontSizeSm / 400',
+          'Control & Caption Copy (sm)',
+          Style {
+            fontWeight: 400,
+
+            useProp(textColorProp, textSecondary)
+            useProp(textSizeProp, fontSizeSm)
+          }
+        ))
+        $(typeRow(
+          'fontSizeXs / Mono',
+          'let ratio: f64 = contrastRatio(fg, bg);',
+          Style {
+            fontFamily: defaultFontMono,
+            fontWeight: 400,
+
+            useProp(textColorProp, textLink)
+            useProp(textSizeProp, fontSizeXs)
+          }
+        ))
+      }
+    ))
+    $(specimenCard(
+      'Live Density Heights & Corner Radii',
+      'Each box binds directly to inherited `controlHeight*` and `radius*` design properties.',
+      @ui Box {
+        style: Style {
+          width: full,
+          axis: Axis.Column,
+          align: Align.Stretch,
+          gap: 12.0
+        },
+
+        Box {
+          style: wrapRowStyle,
+
+          $(sizeBar(
+            'controlHeightSm',
+            Style {
+              height: px(28.0),
+
+              When(lte(controlHeightMd, 30.0)) { height: px(24.0) }
+            }
+          ))
+          $(sizeBar(
+            'controlHeightMd',
+            Style {
+              height: px(34.0),
+
+              When(lte(controlHeightMd, 30.0)) { height: px(28.0) }
+            }
+          ))
+          $(sizeBar(
+            'controlHeightLg',
+            Style {
+              height: px(40.0),
+
+              When(lte(controlHeightMd, 30.0)) { height: px(34.0) }
+            }
+          ))
+        }
+        Box {
+          style: wrapRowStyle,
+
+          $(radiusChip(
+            'radiusSm',
+            Style {
+              useProp(cornerRadiusProp, radiusSm)
+            }
+          ))
+          $(radiusChip(
+            'radiusMd',
+            Style {
+              useProp(cornerRadiusProp, radiusMd)
+            }
+          ))
+          $(radiusChip(
+            'radiusLg',
+            Style {
+              useProp(cornerRadiusProp, radiusLg)
+            }
+          ))
+          $(radiusChip(
+            'radiusXl',
+            Style {
+              useProp(cornerRadiusProp, radiusXl)
+            }
+          ))
+          $(radiusChip(
+            'radiusFull',
+            Style {
+              useProp(cornerRadiusProp, radiusFull)
+            }
+          ))
+          Kbd('Mod+Shift+P', KbdSize.Md)
+        }
+      }
+    ))
+  };
+}
+
+/**
+ * Interactive Design Tokens view switching between Palette, Surfaces,
+ * Typography, and searchable Icons tabs.
+ */
+export class TokensCatalogView extends View {
+  @signal var #subTab: String;
+  @signal var #iconQuery: String = '';
+  @signal var #selectedIconName: String = 'sparkles';
+  var #iconSearch: SearchInput | null = null;
+
+  new(initialSubTab: String = 'palette') : #subTab = initialSubTab, super() {}
+
+  #ensureIconSearch(): SearchInput {
+    let existing = this.#iconSearch;
+    if (existing != null) {
+      return existing;
+    }
+    let created = new SearchInput(
+      '',
+      'Filter icons (e.g. git, file, arrow)...',
+      (next) => {
+        this.#iconQuery = next;
+      },
+      null,
+      () => {
+        this.#iconQuery = '';
+      },
+      ControlSize.Sm,
+      false,
+      false,
+      false,
+      'Filter icon catalog'
+    );
+    this.#iconSearch = created;
+    return created;
+  }
+
+  subTab: String {
+    get {
+      return this.#subTab;
+    }
+    set(v) {
+      this.#subTab = v;
+    }
+  }
+
+  #filteredIcons(): Array<IconDef> {
+    let all = allIcons();
+    let q = this.#iconQuery.trim().toLowerCase();
+    let out = new GrowableArray<IconDef>();
+    for (let icon in all) {
+      if (q.isEmpty || icon.name.toLowerCase().contains(q)) {
+        out.push(icon);
+      }
+    }
+    return out.toArray();
+  }
+
+  #selectedDetails(): String {
+    let all = allIcons();
+    let target = this.#selectedIconName;
+    for (let icon in all) {
+      if (icon.name == target) {
+        let kind = if (icon.isMultiColor) 'multi-color' else 'monochrome';
+        return `${icon.name} · ${icon.layers.length} layer(s) · ${kind} · 24x24`;
+      }
+    }
+    return `${target} · 24x24`;
+  }
+
+  #renderIconsTab(): TemplateInstance {
+    let total = allIcons().length;
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(pageIntro(
+        'Pure-Zena Vector Icon Catalog',
+        'Crisp 24x24 SVG path icons rendered via ZenaFX VectorGraphic with CurrentColor tinting and multi-color IDE file-type layers.'
+      ))
+      Box {
+        style: Style {
+          width: full,
+          axis: Axis.Row,
+          align: Align.Center,
+          justify: Justify.SpaceBetween,
+          flexWrap: FlexWrap.Wrap,
+          gap: 10.0
+        },
+
+        Box {
+          style: Style { width: px(280.0) },
+
+          $(this.#ensureIconSearch())
+        }
+        Box {
+          style: Style { axis: Axis.Row, align: Align.Center, gap: 8.0 },
+
+          Badge {
+            label: $(`${this.#filteredIcons().length} / ${total} icons`),
+            tone: SemanticTone.Accent,
+            variant: BadgeVariant.Soft,
+            size: BadgeSize.Sm
+          }
+          Text($(this.#selectedDetails())) { style: monoReadoutStyle }
+        }
+      }
+      Box {
+        style: iconGridStyle,
+
+        $(repeat(
+          this.#filteredIcons(),
+          (icon) => icon.name,
+          (icon) => {
+            let name = icon.name;
+            return @ui Box {
+              style: iconTileStyle,
+              role: Role.Button,
+              ariaLabel: name,
+              focusable: true,
+              onPointerDown: (_e) => {
+                this.#selectedIconName = name;
+                return Answer.StopPropagation;
+              },
+
+              Icon(icon, IconSize.Md)
+              Text(name) { style: iconTileNameStyle }
+            };
+          }
+        ))
+      }
+    };
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style { width: full, axis: Axis.Column, align: Align.Stretch },
+
+      $(cacheBy(
+        this.#subTab,
+        () => {
+          if (this.#subTab == 'surfaces') {
+            return buildSurfacesSection();
+          } else if (this.#subTab == 'typography') {
+            return buildTypographySection();
+          } else if (this.#subTab == 'icons') {
+            return this.#renderIconsTab();
+          } else {
+            return buildPaletteSection();
+          }
+        }
+      ))
+    };
+  }
+}

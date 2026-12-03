@@ -1,0 +1,391 @@
+/**
+ * Hover/focus delayed anchored label (`Tooltip`) rendered on
+ * `OverlayTier.Tooltip`, with optional `Kbd` shortcut hint, `disabled` gating,
+ * and non-blocking hit behavior.
+ */
+
+import {none, some} from 'zena:core';
+import {signal, unowned} from 'zena:signals';
+import {milliseconds, sleep} from 'zena:time';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  OverlayAnchor,
+  OverlayHandle,
+  OverlaySpec,
+  OverlayTier,
+  Placement,
+  Role,
+  Slot,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  WhiteSpace,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  focused,
+  openOverlay,
+  prefersHighContrast,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  fontSizeXs,
+  radiusSm,
+  shadowSm,
+  surfaceOverlay,
+  systemTheme,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {Kbd, KbdInput, KbdSize} from '../text/kbd.zena';
+import {mergeLayoutStyle} from './common.zena';
+
+let tooltipPanelBaseStyle = Style {
+  ...shadowSm,
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 6.0,
+  padding: { x: 8.0, y: 4.0 },
+  unselectable: true,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceOverlay)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusSm)
+  useProp(textColorProp, textPrimary)
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let tooltipTextStyle = Style {
+  fontWeight: 500,
+  whiteSpace: WhiteSpace.NoWrap,
+  unselectable: true,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+final class TooltipPanel extends View {
+  @signal var theme: Style;
+  @signal var label: String;
+  @signal var shortcut: KbdInput | null;
+
+  new(this.theme, this.label, this.shortcut) : super() {}
+
+  build(): TemplateInstance {
+    let sc = this.shortcut;
+    return @ui Box {
+      style: $(Style { ...this.theme, ...tooltipPanelBaseStyle }),
+      role: Role.Tooltip,
+      ariaLabel: $(this.label),
+      onPointerDown: (_e) => Answer.Pass,
+
+      Text($(this.label)) { style: tooltipTextStyle }
+      $(if (sc != null) {
+        @ui Kbd(sc, KbdSize.Sm) {};
+      } else {
+        null;
+      })
+    };
+  }
+}
+
+/**
+ * Anchored floating tooltip shown after `delayMs` on pointer hover or keyboard
+ * focus of its slotted trigger child, and hidden on leave, blur, pointer down,
+ * `Escape`, or `disabled = true`.
+ */
+export class Tooltip extends View {
+  @signal var #label: String;
+  @signal var #shortcut: KbdInput | null;
+  @signal var #placement: Placement;
+  @signal var #mainOffset: f32;
+  @signal var #delayMs: i32;
+  @signal var #disabled: boolean;
+  @signal var #theme: Style | null;
+  @signal var #style: Style | null;
+
+  var #hoverActive: boolean = false;
+  var #focusActive: boolean = false;
+  var #timerToken: i32 = 0;
+  var #handle: OverlayHandle | null = null;
+  var #activePanel: TooltipPanel | null = null;
+  var #isShowing: boolean = false;
+  var #focusWatched: boolean = false;
+
+  new(label: String = '', shortcut: KbdInput | null = null, placement: Placement = Placement.TopCenter, mainOffset: f32 = 6.0, delayMs: i32 = 300, disabled: boolean = false, theme: Style | null = systemTheme, style: Style | null = null) : #label = label, #shortcut = shortcut, #placement = placement, #mainOffset = mainOffset, #delayMs = delayMs, #disabled = disabled, #theme = theme, #style = style, super() {}
+
+  label: String {
+    get {
+      return this.#label;
+    }
+    set(v) {
+      this.#label = v;
+      let panel = this.#activePanel;
+      if (panel != null) {
+        panel.label = v;
+      }
+    }
+  }
+
+  shortcut: KbdInput | null {
+    get {
+      return this.#shortcut;
+    }
+    set(v) {
+      this.#shortcut = v;
+      let panel = this.#activePanel;
+      if (panel != null) {
+        panel.shortcut = v;
+      }
+    }
+  }
+
+  placement: Placement {
+    get {
+      return this.#placement;
+    }
+    set(v) {
+      this.#placement = v;
+    }
+  }
+
+  mainOffset: f32 {
+    get {
+      return this.#mainOffset;
+    }
+    set(v) {
+      this.#mainOffset = v;
+    }
+  }
+
+  theme: Style | null {
+    get {
+      return this.#theme;
+    }
+    set(v) {
+      this.#theme = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+      if (v) {
+        this.#cancelAndHide();
+      }
+    }
+  }
+
+  delayMs: i32 {
+    get {
+      return this.#delayMs;
+    }
+    set(v) {
+      this.#delayMs = v;
+    }
+  }
+
+  /** Whether the tooltip overlay is currently mounted and visible. */
+  isShowing: boolean {
+    get {
+      return this.#isShowing;
+    }
+  }
+
+  #scheduleShow(): void {
+    if (this.#disabled || this.#label.isEmpty) {
+      return;
+    }
+    if (this.#isShowing) {
+      return;
+    }
+    this.#timerToken += 1;
+    let token = this.#timerToken;
+    let delay = this.#delayMs;
+    if (delay <= 0) {
+      this.#showNow();
+      return;
+    }
+    this.#waitAndShow(token, delay);
+  }
+
+  async #waitAndShow(token: i32, delayMs: i32): Future<void> {
+    await sleep(milliseconds(delayMs as i64));
+    if (token != this.#timerToken
+      || this.#disabled
+      || !this.#hoverActive && !this.#focusActive) {
+      return;
+    }
+    this.#showNow();
+  }
+
+  #showNow(): void {
+    if (this.#isShowing || this.#disabled || this.#label.isEmpty) {
+      return;
+    }
+    let anchor = this.hostNode();
+    if (anchor == null) {
+      return;
+    }
+    this.#isShowing = true;
+    let panel = new TooltipPanel(
+      this.#theme ?? systemTheme,
+      this.#label,
+      this.#shortcut
+    );
+    this.#activePanel = panel;
+    let spec = new OverlaySpec(
+      OverlayTier.Tooltip,
+      some(
+        new OverlayAnchor(
+          0 as u32,
+          this.#placement,
+          this.#mainOffset,
+          0.0,
+          true,
+          true
+        )
+      ),
+      false,
+      none,
+      true,
+      true
+    );
+    this.#handle = openOverlay(
+      panel,
+      spec,
+      anchor,
+      (_reason) => {
+        this.#hideNow();
+      }
+    );
+  }
+
+  #hideNow(): void {
+    this.#isShowing = false;
+    let h = this.#handle;
+    if (h != null) {
+      this.#handle = null;
+      this.#activePanel = null;
+      h.close();
+    }
+  }
+
+  #cancelAndHide(): void {
+    this.#timerToken += 1;
+    this.#hoverActive = false;
+    this.#focusActive = false;
+    this.#hideNow();
+  }
+
+  #handleChildFocus(holds: boolean): void {
+    if (holds) {
+      this.#focusActive = true;
+      this.#scheduleShow();
+    } else {
+      this.#focusActive = false;
+      this.#timerToken += 1;
+      if (!this.#hoverActive) {
+        this.#hideNow();
+      }
+    }
+  }
+
+  #attachChildFocusWatch(): void {
+    if (this.#focusWatched) {
+      return;
+    }
+    this.#focusWatched = true;
+    let children = this._projectedChildren();
+    if (children == null) {
+      return;
+    }
+    let handler = (holds: boolean) => {
+      this.#handleChildFocus(holds);
+    };
+    for (let child in children) {
+      if (child is View) {
+        child.watchCondition(0 as u32, focused, handler);
+      } else if (child is TemplateInstance) {
+        child.watchCondition(0 as u32, focused, handler);
+      }
+    }
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.#attachChildFocusWatch();
+  }
+
+  build(): TemplateInstance {
+    let base = Style { align: Align.Stretch, shrink: 0.0 };
+    return @ui Box {
+      style: $(mergeLayoutStyle(base, this.#style)),
+      onEnter: () => {
+        this.#hoverActive = true;
+        this.#scheduleShow();
+      },
+      onLeave: () => {
+        this.#hoverActive = false;
+        this.#timerToken += 1;
+        if (!this.#focusActive) {
+          this.#hideNow();
+        }
+      },
+      onFocus: () => {
+        this.#focusActive = true;
+        this.#scheduleShow();
+      },
+      onBlur: () => {
+        this.#focusActive = false;
+        this.#timerToken += 1;
+        if (!this.#hoverActive) {
+          this.#hideNow();
+        }
+      },
+      onPointerDown: (_e) => {
+        this.#timerToken += 1;
+        this.#hideNow();
+        return Answer.Pass;
+      },
+
+      Slot {}
+    };
+  }
+
+  dispose(): void {
+    unowned(
+      () => {
+        this.#cancelAndHide();
+      }
+    );
+    super.dispose();
+  }
+}

@@ -1,0 +1,344 @@
+/**
+ * Wave 4 Interactive Component Catalog and 4 Dense Kitchen Sink Pages
+ * (`src/catalog/`).
+ *
+ * Keeps 0-arg `new CatalogSection()` compatibility for `ShowcaseApp` (`main.zena`)
+ * while allowing tests and screenshot drivers to initialize directly on any
+ * catalog mode or Kitchen Sink page.
+ */
+
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  FlexWrap,
+  Length,
+  Role,
+  ScrollAxis,
+  ScrollView,
+  Style,
+  TemplateInstance,
+  View,
+  backgroundProp,
+  borderColorProp,
+  borderSubtle,
+  cacheBy,
+  full,
+  px,
+  surfaceCanvas,
+  systemTheme,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {ControlsCatalogView} from './catalog_controls.zena';
+import {
+  AppCatalogView,
+  DataCatalogView,
+  LayoutCatalogView,
+} from './catalog_layout_app_data.zena';
+import {MediaCatalogView, TextCatalogView} from './catalog_text_media.zena';
+import {
+  KitchenSinkChromeView,
+  KitchenSinkDataView,
+  KitchenSinkFormsView,
+  KitchenSinkProseView,
+} from './kitchen_sinks.zena';
+import {NavTabSpec, navChromeBarStyle, navPill} from './styles.zena';
+import {TokensCatalogView} from './tokens_tab.zena';
+
+let primaryModeTabs: Array<NavTabSpec> = [
+  new NavTabSpec('tokens', 'Tokens'),
+  new NavTabSpec('components', 'Components'),
+  new NavTabSpec('sink-prose', 'Sink 1: Prose'),
+  new NavTabSpec('sink-forms', 'Sink 2: Forms'),
+  new NavTabSpec('sink-chrome', 'Sink 3: Chrome'),
+  new NavTabSpec('sink-data', 'Sink 4: Data')
+];
+
+let tokenSubTabs: Array<NavTabSpec> = [
+  new NavTabSpec('palette', 'Palette'),
+  new NavTabSpec('surfaces', 'Surfaces & Contrast'),
+  new NavTabSpec('typography', 'Typography & Density'),
+  new NavTabSpec('icons', 'Icons (110+)')
+];
+
+let componentSubTabs: Array<NavTabSpec> = [
+  new NavTabSpec('text', 'Text'),
+  new NavTabSpec('media', 'Media'),
+  new NavTabSpec('controls', 'Controls'),
+  new NavTabSpec('layout', 'Layout'),
+  new NavTabSpec('app', 'App'),
+  new NavTabSpec('data', 'Data')
+];
+
+let catalogRootStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+
+  useProp(backgroundProp, surfaceCanvas)
+};
+
+let subNavBarStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  flexWrap: FlexWrap.Wrap,
+  gap: 6.0,
+  padding: { x: 14.0, y: 6.0 },
+  shrink: 0.0,
+  borderWidths: { bottom: 1.0 },
+
+  useProp(backgroundProp, surfaceCanvas)
+  useProp(borderColorProp, borderSubtle)
+};
+
+let scrollViewportWrapStyle = Style {
+  width: full,
+  grow: 1.0,
+  minHeight: px(0.0),
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let scrollAreaStyle = Style { width: full, grow: 1.0, minHeight: px(0.0) };
+
+final class FitScrollViewport extends View {
+  @signal var #maxHeightPx: f32 = 680.0;
+  #body: View;
+
+  new(body: View) : #body = body, super() {}
+
+  #maxHeightOpt(): Length | null {
+    return px(this.#maxHeightPx);
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchSize(
+      0 as u32,
+      (_w, h) => {
+        if (h > 40.0 && h != this.#maxHeightPx) {
+          this.#maxHeightPx = h;
+        }
+      }
+    );
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: scrollViewportWrapStyle,
+
+      ScrollView(
+        ScrollAxis.Vertical,
+        px(680.0),
+        null,
+        null,
+        Role.Region,
+        'Catalog Page Viewport',
+        scrollAreaStyle
+      ) {
+        maxHeight: $(this.#maxHeightOpt()),
+
+        $(this.#body)
+      }
+    };
+  }
+}
+
+/**
+ * Interactive Component Catalog & Kitchen Sink section mounted by `ShowcaseApp`.
+ *
+ * Supports Design Tokens (`palette`, `surfaces`, `typography`, `icons`),
+ * View Categories (`text`, `media`, `controls`, `layout`, `app`, `data`), and
+ * 4 Kitchen Sink pages (`sink-prose`, `sink-forms`, `sink-chrome`, `sink-data`).
+ */
+export class CatalogSection extends View {
+  @signal var #mode: String;
+  @signal var #tokenSubTab: String;
+  @signal var #componentSubTab: String;
+  #overlayTheme: Style | null;
+
+  new(initialMode: String = 'tokens', initialSubTab: String = 'palette', overlayTheme: Style | null = systemTheme) : #mode = initialMode, #tokenSubTab = if (initialMode
+    == 'tokens') initialSubTab else 'palette', #componentSubTab = if (initialMode
+    == 'components') initialSubTab else 'text', #overlayTheme = overlayTheme, super() {}
+
+  /** Active top-level catalog mode (`tokens`, `components`, or `sink-*`). */
+  mode: String {
+    get {
+      return this.#mode;
+    }
+    set(v) {
+      this.#mode = v;
+    }
+  }
+
+  /** Active Design Tokens sub-tab (`palette`, `surfaces`, `typography`, `icons`). */
+  tokenSubTab: String {
+    get {
+      return this.#tokenSubTab;
+    }
+    set(v) {
+      this.#tokenSubTab = v;
+    }
+  }
+
+  /** Active Components category sub-tab (`text`, `media`, `controls`, `layout`, `app`, `data`). */
+  componentSubTab: String {
+    get {
+      return this.#componentSubTab;
+    }
+    set(v) {
+      this.#componentSubTab = v;
+    }
+  }
+
+  /** Programmatically switch mode and optional sub-tab (`'palette'`, `'controls'`, etc.). */
+  navigate(mode: String, subTab: String | null = null): void {
+    this.#mode = mode;
+    if (subTab != null) {
+      if (mode == 'tokens') {
+        this.#tokenSubTab = subTab;
+      } else if (mode == 'components') {
+        this.#componentSubTab = subTab;
+      }
+    }
+  }
+
+  #activePageKey(): String {
+    let m = this.#mode;
+    if (m == 'tokens') {
+      return `tokens:${this.#tokenSubTab}`;
+    }
+    if (m == 'components') {
+      return `components:${this.#componentSubTab}`;
+    }
+    return m;
+  }
+
+  #renderPrimaryNav(): TemplateInstance {
+    let pills = primaryModeTabs.map(
+      (spec) => navPill(
+        spec,
+        this.#mode == spec.id,
+        (id) => {
+          this.#mode = id;
+        }
+      )
+    );
+    return @ui Box {
+      style: Style {
+        axis: Axis.Row,
+        align: Align.Center,
+        flexWrap: FlexWrap.Wrap,
+        gap: 6.0
+      },
+
+      $(pills)
+    };
+  }
+
+  #renderSubNav(): TemplateInstance | null {
+    let m = this.#mode;
+    if (m == 'tokens') {
+      let pills = tokenSubTabs.map(
+        (spec) => navPill(
+          spec,
+          this.#tokenSubTab == spec.id,
+          (id) => {
+            this.#tokenSubTab = id;
+          }
+        )
+      );
+      return @ui Box {
+        style: subNavBarStyle,
+        role: Role.Navigation,
+        ariaLabel: 'Design Token Categories',
+
+        $(pills)
+      };
+    }
+    if (m == 'components') {
+      let pills = componentSubTabs.map(
+        (spec) => navPill(
+          spec,
+          this.#componentSubTab == spec.id,
+          (id) => {
+            this.#componentSubTab = id;
+          }
+        )
+      );
+      return @ui Box {
+        style: subNavBarStyle,
+        role: Role.Navigation,
+        ariaLabel: 'Component Categories',
+
+        $(pills)
+      };
+    }
+    return null;
+  }
+
+  #renderActiveBody(): View {
+    let m = this.#mode;
+    if (m == 'tokens') {
+      return new TokensCatalogView(this.#tokenSubTab);
+    }
+    if (m == 'components') {
+      let sub = this.#componentSubTab;
+      if (sub == 'media') {
+        return new MediaCatalogView();
+      }
+      if (sub == 'controls') {
+        return new ControlsCatalogView(this.#overlayTheme);
+      }
+      if (sub == 'layout') {
+        return new LayoutCatalogView(this.#overlayTheme);
+      }
+      if (sub == 'app') {
+        return new AppCatalogView(this.#overlayTheme);
+      }
+      if (sub == 'data') {
+        return new DataCatalogView();
+      }
+      return new TextCatalogView();
+    }
+    if (m == 'sink-prose') {
+      return new KitchenSinkProseView();
+    }
+    if (m == 'sink-forms') {
+      return new KitchenSinkFormsView(this.#overlayTheme);
+    }
+    if (m == 'sink-chrome') {
+      return new KitchenSinkChromeView(this.#overlayTheme);
+    }
+    return new KitchenSinkDataView();
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: catalogRootStyle,
+      role: Role.Region,
+      ariaLabel: 'Component Catalog section',
+
+      Box {
+        style: navChromeBarStyle,
+        role: Role.Navigation,
+        ariaLabel: 'Catalog Sections',
+
+        $(this.#renderPrimaryNav())
+      }
+      $(this.#renderSubNav())
+      Box {
+        style: scrollViewportWrapStyle,
+
+        $(cacheBy(
+          this.#activePageKey(),
+          () => new FitScrollViewport(this.#renderActiveBody())
+        ))
+      }
+    };
+  }
+}

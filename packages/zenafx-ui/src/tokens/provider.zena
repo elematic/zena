@@ -1,0 +1,126 @@
+/**
+ * Scoped theme and density provider (`ThemeProvider`) for ZenaFX apps and
+ * subtrees.
+ *
+ * Mount at the root of an app to supply Tier 2 semantic design tokens across
+ * every view, or nest a second `ThemeProvider` on a sidebar, dialog, or preview
+ * panel to override mode, accent, or density locally without re-rendering child
+ * widgets.
+ */
+
+import {Option, Some, none} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Box,
+  Slot,
+  Style,
+  TemplateInstance,
+  View,
+  backgroundProp,
+  textColorProp,
+  ui,
+  useProp,
+} from '../ui.zena';
+import {Density, densityStyle} from './density.zena';
+import {surfaceCanvas, systemTheme, textPrimary} from './theme.zena';
+
+let surfaceFillStyle = Style {
+  useProp(backgroundProp, surfaceCanvas)
+  useProp(textColorProp, textPrimary)
+};
+
+let emptyStyle = Style {};
+
+/**
+ * Applies a theme `Style` and optional `Density` override to its slotted
+ * subtree. Defaults to `systemTheme`, which adapts automatically to OS
+ * appearance (`prefersDark`, `prefersHighContrast`, `prefersReducedMotion`)
+ * and `platformAccentColor`/`platformFocusRingColor`. Updating `theme` or
+ * `density` re-resolves inherited properties in `platform.wasm` while keeping
+ * descendant views mounted.
+ *
+ * Pass `theme = null` to inherit colors from an ancestor `ThemeProvider` while
+ * overriding only `density` (or layout `style`) for a subtree.
+ */
+export class ThemeProvider extends View {
+  @signal var #theme: Style | null;
+  @signal var #density: Option<Density>;
+  @signal var #layoutStyle: Style | null;
+  #fillSurface: boolean;
+  var #cachedTheme: Style | null = null;
+  var #cachedDensity: Option<Density> = none;
+  var #cachedLayout: Style | null = null;
+  var #cachedStyle: Style | null = null;
+
+  new(theme: Style | null = systemTheme, density: Option<Density> = none, style: Style | null = null, fillSurface: boolean = true) : #theme = theme, #density = density, #layoutStyle = style, #fillSurface = fillSurface, super() {}
+
+  /** Active theme `Style`, or `null` to inherit theme tokens from an ancestor. */
+  theme: Style | null {
+    get {
+      return this.#theme;
+    }
+    set(v) {
+      this.#theme = v;
+    }
+  }
+
+  /** Optional `Density` override layered on top of `theme`. */
+  density: Option<Density> {
+    get {
+      return this.#density;
+    }
+    set(v) {
+      this.#density = v;
+    }
+  }
+
+  /** Optional container layout `Style` applied to the provider's wrapper `Box`. */
+  style: Style | null {
+    get {
+      return this.#layoutStyle;
+    }
+    set(v) {
+      this.#layoutStyle = v;
+    }
+  }
+
+  #effectiveStyle(): Style {
+    let activeTheme = this.#theme;
+    let activeDensity = this.#density;
+    let activeLayout = this.#layoutStyle;
+
+    let cached = this.#cachedStyle;
+    if (cached != null
+      && this.#cachedTheme === activeTheme
+      && this.#cachedDensity == activeDensity
+      && this.#cachedLayout === activeLayout) {
+      return cached;
+    }
+
+    var composed = activeTheme ?? emptyStyle;
+    if (let Some {value} = activeDensity) {
+      let dens = densityStyle(value);
+      composed = Style { ...composed, ...dens };
+    }
+    if (this.#fillSurface && activeTheme != null) {
+      composed = Style { ...composed, ...surfaceFillStyle };
+    }
+    if (activeLayout != null) {
+      composed = Style { ...composed, ...activeLayout };
+    }
+
+    this.#cachedTheme = activeTheme;
+    this.#cachedDensity = activeDensity;
+    this.#cachedLayout = activeLayout;
+    this.#cachedStyle = composed;
+    return composed;
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: $(this.#effectiveStyle()),
+
+      Slot {}
+    };
+  }
+}

@@ -1,0 +1,907 @@
+/**
+ * In-process Zena UI tests for the Tier 2 design system (`ThemeProvider`,
+ * `lightTheme`, `darkTheme`, `highContrastLightTheme`, `createTheme`, and
+ * `Density` presets) over `TestHost`, including a Light/Dark token swatch
+ * board screenshot.
+ */
+
+import {suite, test} from 'zena:test';
+import {greater, isFalse, isTrue} from 'zena:assert';
+import {Option, none, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  Justify,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  full,
+  gapProp,
+  pct,
+  platformAccentColor,
+  px,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {Density, gapDefault, gapTight} from 'zenafx-ui/tokens/density';
+import {
+  IntentTokens,
+  accentTokens,
+  borderDefault,
+  borderFocus,
+  borderSubtle,
+  borderWidth,
+  createTheme,
+  dangerTokens,
+  darkTheme,
+  focusRingStyle,
+  fontSizeLg,
+  fontSizeMd,
+  fontSizeSm,
+  fontSizeXs,
+  highContrastDarkTheme,
+  highContrastLightTheme,
+  itemBgActive,
+  itemBgHover,
+  itemBgSelected,
+  itemBgSelectedUnfocused,
+  itemTextSelected,
+  lightTheme,
+  neutralTokens,
+  radiusMd,
+  radiusSm,
+  shadowMd,
+  shadowSm,
+  successTokens,
+  surfaceCanvas,
+  surfaceChrome,
+  surfaceOverlay,
+  surfaceRaised,
+  surfaceSunken,
+  systemTheme,
+  textLink,
+  textMuted,
+  textPrimary,
+  textSecondary,
+  warningTokens,
+} from 'zenafx-ui/tokens/theme';
+import {ThemeMode} from 'zenafx-ui/tokens/contrast';
+import {indigo, purple, slate} from 'zenafx-ui/tokens/palette';
+import {ThemeProvider} from 'zenafx-ui/tokens/provider';
+import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
+
+let fullColumnStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let halfColumnStyle = Style {
+  width: pct(50.0),
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let splitRowStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Row,
+  align: Align.Stretch
+};
+
+let headerBarStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { x: 18.0, y: 12.0 },
+  gap: 2.0,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceChrome)
+};
+
+let hairlineStyle = Style {
+  width: full,
+  height: px(1.0),
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderSubtle)
+};
+
+let bodyStyle = Style {
+  width: full,
+  grow: 1.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { x: 18.0, y: 14.0 },
+  gap: 12.0
+};
+
+let sectionStyle = Style {
+  width: full,
+  shrink: 0.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 6.0
+};
+
+let rowStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 8.0
+};
+
+let densityGapRowStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+
+  useProp(gapProp, gapDefault)
+};
+
+let sectionTitleStyle = Style {
+  fontWeight: 600,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let headerTitleStyle = Style {
+  fontWeight: 600,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeLg)
+};
+
+let headerSubtitleStyle = Style {
+  fontWeight: 400,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let primaryTextStyle = Style {
+  fontWeight: 600,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeMd)
+};
+
+let secondaryTextStyle = Style {
+  fontWeight: 400,
+
+  useProp(textColorProp, textSecondary)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let mutedTextStyle = Style {
+  fontWeight: 400,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let linkTextStyle = Style {
+  fontWeight: 500,
+
+  useProp(textColorProp, textLink)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let surfaceTileBase = Style {
+  grow: 1.0,
+  height: px(46.0),
+  justify: Justify.Center,
+  align: Align.Center,
+  padding: { x: 6.0, y: 4.0 },
+
+  useProp(borderColorProp, borderDefault)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+};
+
+let tileCanvasStyle = Style {
+  ...surfaceTileBase,
+
+  useProp(backgroundProp, surfaceCanvas)
+};
+let tileChromeStyle = Style {
+  ...surfaceTileBase,
+
+  useProp(backgroundProp, surfaceChrome)
+};
+let tileRaisedStyle = Style {
+  ...surfaceTileBase,
+  ...shadowSm,
+
+  useProp(backgroundProp, surfaceRaised)
+};
+let tileSunkenStyle = Style {
+  ...surfaceTileBase,
+
+  useProp(backgroundProp, surfaceSunken)
+};
+let tileOverlayStyle = Style {
+  ...surfaceTileBase,
+  ...shadowMd,
+
+  useProp(backgroundProp, surfaceOverlay)
+};
+
+let tileLabelStyle = Style {
+  fontWeight: 500,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let itemChipBase = Style {
+  grow: 1.0,
+  height: px(32.0),
+  justify: Justify.Center,
+  align: Align.Center,
+  padding: { x: 6.0, y: 4.0 },
+
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusSm)
+};
+
+let itemHoverStyle = Style {
+  ...itemChipBase,
+
+  useProp(backgroundProp, itemBgHover)
+};
+let itemSelectedStyle = Style {
+  ...itemChipBase,
+
+  useProp(backgroundProp, itemBgSelected)
+};
+let itemUnfocusedStyle = Style {
+  ...itemChipBase,
+
+  useProp(backgroundProp, itemBgSelectedUnfocused)
+};
+let itemActiveStyle = Style {
+  ...itemChipBase,
+
+  useProp(backgroundProp, itemBgActive)
+};
+let focusChipStyle = Style {
+  ...itemChipBase,
+  ...focusRingStyle,
+  borderWidth: 2.0,
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderFocus)
+};
+
+let itemSelectedTextStyle = Style {
+  fontWeight: 600,
+
+  useProp(textColorProp, itemTextSelected)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+function solidPillStyle(tokens: IntentTokens) {
+  return Style {
+    grow: 1.0,
+    height: px(28.0),
+    justify: Justify.Center,
+    align: Align.Center,
+    padding: { x: 8.0, y: 4.0 },
+
+    useProp(backgroundProp, tokens.fillSolid)
+    useProp(cornerRadiusProp, radiusMd)
+  };
+}
+
+function solidPillTextStyle(tokens: IntentTokens) {
+  return Style {
+    fontWeight: 600,
+
+    useProp(textColorProp, tokens.textOnSolid)
+    useProp(textSizeProp, fontSizeXs)
+  };
+}
+
+function softBadgeStyle(tokens: IntentTokens) {
+  return Style {
+    grow: 1.0,
+    height: px(28.0),
+    justify: Justify.Center,
+    align: Align.Center,
+    padding: { x: 8.0, y: 4.0 },
+
+    useProp(backgroundProp, tokens.fillSoft)
+    useProp(borderColorProp, tokens.strokeSubtle)
+    useProp(borderWidthProp, borderWidth)
+    useProp(cornerRadiusProp, radiusMd)
+  };
+}
+
+function outlineChipStyle(tokens: IntentTokens) {
+  return Style {
+    grow: 1.0,
+    height: px(28.0),
+    justify: Justify.Center,
+    align: Align.Center,
+    padding: { x: 8.0, y: 4.0 },
+
+    useProp(backgroundProp, surfaceCanvas)
+    useProp(borderColorProp, tokens.strokeStrong)
+    useProp(borderWidthProp, borderWidth)
+    useProp(cornerRadiusProp, radiusMd)
+  };
+}
+
+function intentTextStyle(tokens: IntentTokens) {
+  return Style {
+    fontWeight: 500,
+
+    useProp(textColorProp, tokens.text)
+    useProp(textSizeProp, fontSizeXs)
+  };
+}
+
+let accentSolid = solidPillStyle(accentTokens);
+let accentSolidText = solidPillTextStyle(accentTokens);
+let accentSoft = softBadgeStyle(accentTokens);
+let accentOutline = outlineChipStyle(accentTokens);
+let accentLabel = intentTextStyle(accentTokens);
+
+let neutralSolid = solidPillStyle(neutralTokens);
+let neutralSolidText = solidPillTextStyle(neutralTokens);
+let neutralSoft = softBadgeStyle(neutralTokens);
+let neutralOutline = outlineChipStyle(neutralTokens);
+let neutralLabel = intentTextStyle(neutralTokens);
+
+let successSolid = solidPillStyle(successTokens);
+let successSolidText = solidPillTextStyle(successTokens);
+let successSoft = softBadgeStyle(successTokens);
+let successOutline = outlineChipStyle(successTokens);
+let successLabel = intentTextStyle(successTokens);
+
+let warningSolid = solidPillStyle(warningTokens);
+let warningSolidText = solidPillTextStyle(warningTokens);
+let warningSoft = softBadgeStyle(warningTokens);
+let warningOutline = outlineChipStyle(warningTokens);
+let warningLabel = intentTextStyle(warningTokens);
+
+let dangerSolid = solidPillStyle(dangerTokens);
+let dangerSolidText = solidPillTextStyle(dangerTokens);
+let dangerSoft = softBadgeStyle(dangerTokens);
+let dangerOutline = outlineChipStyle(dangerTokens);
+let dangerLabel = intentTextStyle(dangerTokens);
+
+let densityGrowStyle = Style { grow: 1.0 };
+
+let densityBoxStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.Center,
+  padding: { x: 8.0, y: 6.0 },
+
+  useProp(backgroundProp, surfaceSunken)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusSm)
+  useProp(gapProp, gapTight)
+};
+
+let densityDotStyle = Style {
+  width: px(8.0),
+  height: px(8.0),
+  shrink: 0.0,
+
+  useProp(backgroundProp, accentTokens.fillSolid)
+  useProp(cornerRadiusProp, radiusSm)
+};
+
+final class TokenSwatchColumn extends View {
+  #heading: String;
+  #subtitle: String;
+
+  new(heading: String, subtitle: String) : #heading = heading, #subtitle = subtitle, super() {}
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: fullColumnStyle,
+
+      Box {
+        style: headerBarStyle,
+
+        Text(this.#heading) { style: headerTitleStyle }
+        Text(this.#subtitle) { style: headerSubtitleStyle }
+      }
+      Box { style: hairlineStyle }
+      Box {
+        style: bodyStyle,
+
+        Box {
+          style: sectionStyle,
+
+          Text('SURFACES') { style: sectionTitleStyle }
+          Box {
+            style: rowStyle,
+
+            Box {
+              style: tileCanvasStyle,
+
+              Text('Canvas') { style: tileLabelStyle }
+            }
+            Box {
+              style: tileChromeStyle,
+
+              Text('Chrome') { style: tileLabelStyle }
+            }
+            Box {
+              style: tileRaisedStyle,
+
+              Text('Raised') { style: tileLabelStyle }
+            }
+            Box {
+              style: tileSunkenStyle,
+
+              Text('Sunken') { style: tileLabelStyle }
+            }
+            Box {
+              style: tileOverlayStyle,
+
+              Text('Overlay') { style: tileLabelStyle }
+            }
+          }
+        }
+        Box {
+          style: sectionStyle,
+
+          Text('TYPOGRAPHY') { style: sectionTitleStyle }
+          Text(
+            'Primary text — Crisp neutral desktop hierarchy'
+          ) { style: primaryTextStyle }
+          Text(
+            'Secondary text — Supporting body descriptions'
+          ) { style: secondaryTextStyle }
+          Box {
+            style: rowStyle,
+
+            Text('Muted caption metadata') { style: mutedTextStyle }
+            Text('Interactive link') { style: linkTextStyle }
+          }
+        }
+        Box {
+          style: sectionStyle,
+
+          Text('SEMANTIC INTENTS') { style: sectionTitleStyle }
+          Box {
+            style: rowStyle,
+
+            Box {
+              style: accentSolid,
+
+              Text('Accent Solid') { style: accentSolidText }
+            }
+            Box {
+              style: accentSoft,
+
+              Text('Accent Soft') { style: accentLabel }
+            }
+            Box {
+              style: accentOutline,
+
+              Text('Accent Stroke') { style: accentLabel }
+            }
+          }
+          Box {
+            style: rowStyle,
+
+            Box {
+              style: neutralSolid,
+
+              Text('Neutral Solid') { style: neutralSolidText }
+            }
+            Box {
+              style: neutralSoft,
+
+              Text('Neutral Soft') { style: neutralLabel }
+            }
+            Box {
+              style: neutralOutline,
+
+              Text('Neutral Stroke') { style: neutralLabel }
+            }
+          }
+          Box {
+            style: rowStyle,
+
+            Box {
+              style: successSolid,
+
+              Text('Success Solid') { style: successSolidText }
+            }
+            Box {
+              style: successSoft,
+
+              Text('Success Soft') { style: successLabel }
+            }
+            Box {
+              style: successOutline,
+
+              Text('Success Stroke') { style: successLabel }
+            }
+          }
+          Box {
+            style: rowStyle,
+
+            Box {
+              style: warningSolid,
+
+              Text('Warning Solid') { style: warningSolidText }
+            }
+            Box {
+              style: warningSoft,
+
+              Text('Warning Soft') { style: warningLabel }
+            }
+            Box {
+              style: warningOutline,
+
+              Text('Warning Stroke') { style: warningLabel }
+            }
+          }
+          Box {
+            style: rowStyle,
+
+            Box {
+              style: dangerSolid,
+
+              Text('Danger Solid') { style: dangerSolidText }
+            }
+            Box {
+              style: dangerSoft,
+
+              Text('Danger Soft') { style: dangerLabel }
+            }
+            Box {
+              style: dangerOutline,
+
+              Text('Danger Stroke') { style: dangerLabel }
+            }
+          }
+        }
+        Box {
+          style: sectionStyle,
+
+          Text('ITEM STATES & FOCUS') { style: sectionTitleStyle }
+          Box {
+            style: rowStyle,
+
+            Box {
+              style: itemHoverStyle,
+
+              Text('Hover') { style: tileLabelStyle }
+            }
+            Box {
+              style: itemSelectedStyle,
+
+              Text('Selected') { style: itemSelectedTextStyle }
+            }
+            Box {
+              style: itemUnfocusedStyle,
+
+              Text('Unfocused') { style: tileLabelStyle }
+            }
+            Box {
+              style: itemActiveStyle,
+
+              Text('Active') { style: itemSelectedTextStyle }
+            }
+            Box {
+              style: focusChipStyle,
+
+              Text('Focus') { style: tileLabelStyle }
+            }
+          }
+        }
+        Box {
+          style: sectionStyle,
+
+          Text('DENSITY PRESETS') { style: sectionTitleStyle }
+          Box {
+            style: rowStyle,
+
+            ThemeProvider(
+              null,
+              some(Density.Compact),
+              densityGrowStyle,
+              false
+            ) {
+              Box {
+                style: densityBoxStyle,
+
+                Box { style: densityDotStyle }
+                Text('Compact') { style: tileLabelStyle }
+              }
+            }
+            ThemeProvider(
+              null,
+              some(Density.Comfortable),
+              densityGrowStyle,
+              false
+            ) {
+              Box {
+                style: densityBoxStyle,
+
+                Box { style: densityDotStyle }
+                Text('Comfortable') { style: tileLabelStyle }
+              }
+            }
+            ThemeProvider(
+              null,
+              some(Density.Spacious),
+              densityGrowStyle,
+              false
+            ) {
+              Box {
+                style: densityBoxStyle,
+
+                Box { style: densityDotStyle }
+                Text('Spacious') { style: tileLabelStyle }
+              }
+            }
+          }
+        }
+      }
+    };
+  }
+}
+
+final class LightDarkSwatchBoard extends View {
+  build(): TemplateInstance {
+    return @ui Box {
+      style: splitRowStyle,
+
+      ThemeProvider(lightTheme, none, halfColumnStyle) {
+        TokenSwatchColumn('Light Theme', 'ZenaFX Neutral Design System') {}
+      }
+      ThemeProvider(darkTheme, none, halfColumnStyle) {
+        TokenSwatchColumn('Dark Theme', 'ZenaFX Neutral Design System') {}
+      }
+    };
+  }
+}
+
+final class ReactiveThemeHarness extends View {
+  @signal var activeTheme: Style = lightTheme;
+  @signal var activeDensity: Option<Density> = some(Density.Compact);
+
+  build(): TemplateInstance {
+    return @ui ThemeProvider {
+      theme: $(this.activeTheme),
+      density: $(this.activeDensity),
+      style: fullColumnStyle,
+
+      Box {
+        style: densityGapRowStyle,
+
+        Box {
+          style: tileRaisedStyle,
+
+          Text('First Item') { style: primaryTextStyle }
+        }
+        Box {
+          style: accentSolid,
+
+          Text('Second Item') { style: accentSolidText }
+        }
+      }
+    };
+  }
+}
+
+final class SystemThemeHarness extends View {
+  @signal var customAccent: boolean = false;
+
+  #wrapperStyle(): Style {
+    if (this.customAccent) {
+      return Style { ...fullColumnStyle, platformAccentColor => purple.s600 };
+    }
+    return fullColumnStyle;
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: fullColumnStyle,
+
+      Box {
+        style: $(this.#wrapperStyle()),
+
+        ThemeProvider(systemTheme, none, fullColumnStyle) {
+          Box {
+            style: bodyStyle,
+
+            Box {
+              style: tileRaisedStyle,
+              focusable: true,
+
+              Text('System Card') { style: primaryTextStyle }
+            }
+            Box {
+              style: accentSolid,
+
+              Text('System Accent') { style: accentSolidText }
+            }
+          }
+        }
+      }
+    };
+  }
+}
+
+let tests = suite(
+  'design system ThemeProvider and swatch board',
+  () => {
+    test(
+      'systemTheme adapts reactively to HostEnv and platformAccentColor',
+      async () => {
+        let view = new SystemThemeHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 480 as u32, height: 200 as u32 }
+        );
+
+        let sysLight = host.inspectJson();
+
+        // Focus card to exercise focusRingStyle + borderFocus
+        await host.clickText('System Card', true);
+        await host.settle();
+
+        // Dark host env switches systemTheme to dark palette & dark shadows
+        host.setEnv(true, false, false, 1.0 as f32);
+        await host.settle();
+        let sysDark = host.inspectJson();
+        isFalse(
+          sysLight == sysDark,
+          'HostEnv prefersDark=true must switch systemTheme to dark palette'
+        );
+
+        // Reduced motion host env triggers prefersReducedMotion rule
+        host.setEnv(true, true, false, 1.0 as f32);
+        await host.settle();
+
+        // High-contrast dark & light host envs boost contrast and suppress shadows
+        host.setEnv(true, false, true, 1.0 as f32);
+        await host.settle();
+        let sysHcDark = host.inspectJson();
+        isFalse(
+          sysDark == sysHcDark,
+          'HostEnv prefersHighContrast=true must apply high-contrast tokens'
+        );
+
+        host.setEnv(false, false, true, 1.0 as f32);
+        await host.settle();
+        let sysHcLight = host.inspectJson();
+        isFalse(sysHcDark == sysHcLight);
+
+        // Reset to standard light, then override platformAccentColor on ancestor
+        host.setEnv(false, false, false, 1.0 as f32);
+        await host.settle();
+        let beforeOverride = host.inspectJson();
+        view.customAccent = true;
+        await host.settle();
+        let afterOverride = host.inspectJson();
+        isFalse(
+          beforeOverride == afterOverride,
+          'platformAccentColor override on ancestor must flow into accentFillSolid'
+        );
+        view.customAccent = false;
+        await host.settle();
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'switches themes and density presets reactively via ThemeProvider',
+      async () => {
+        let view = new ReactiveThemeHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 480 as u32, height: 180 as u32 }
+        );
+
+        let lightTree = host.inspectJson();
+        let firstCompact = host.getByText('First Item', true);
+        let secondCompact = host.getByText('Second Item', true);
+        let compactGap = secondCompact.x
+          - (firstCompact.x + firstCompact.width);
+
+        // Switch theme from Light to Dark
+        view.activeTheme = darkTheme;
+        await host.settle();
+        let darkTree = host.inspectJson();
+        isFalse(
+          lightTree == darkTree,
+          'switching ThemeProvider from lightTheme to darkTheme must update resolved colors'
+        );
+
+        // Switch density from Compact (gapDefault = 6) to Spacious (gapDefault = 14)
+        view.activeDensity = some(Density.Spacious);
+        await host.settle();
+        let firstSpacious = host.getByText('First Item', true);
+        let secondSpacious = host.getByText('Second Item', true);
+        let spaciousGap = secondSpacious.x
+          - (firstSpacious.x + firstSpacious.width);
+        isTrue(
+          spaciousGap > compactGap,
+          `spacious gap (${spaciousGap}) must exceed compact gap (${compactGap})`
+        );
+
+        // Switch to custom indigo/slate theme and high-contrast themes cleanly
+        view.activeTheme = createTheme(
+          {
+            mode: ThemeMode.Dark,
+            accent: indigo,
+            neutral: slate,
+            density: Density.Comfortable,
+            radiusScale: 1.25 as f32
+          }
+        );
+        await host.settle();
+        let customTree = host.inspectJson();
+        isFalse(customTree == darkTree);
+
+        view.activeTheme = highContrastLightTheme;
+        await host.settle();
+        view.activeTheme = highContrastDarkTheme;
+        await host.settle();
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'renders side-by-side light and dark design token swatch board',
+      async () => {
+        let board = new LightDarkSwatchBoard();
+        let host = await TestHost.mount(
+          board,
+          { width: 960 as u32, height: 640 as u32 }
+        );
+
+        let snap = host.sceneSnapshot();
+        isTrue(snap.contains('Light Theme'));
+        isTrue(snap.contains('Dark Theme'));
+        isTrue(snap.contains('Accent Solid'));
+        isTrue(snap.contains('Danger Solid'));
+        isTrue(snap.contains('Selected'));
+
+        let saved = host.screenshot('out/theme_swatches.png');
+        isTrue(saved.contains('theme_swatches.png'));
+
+        let m = host.metrics();
+        greater(m.totalNodes as i32, 40);
+        greater(m.quads as i32, 30);
+        greater(m.glyphRuns as i32, 30);
+
+        host.unmount();
+      }
+    );
+  }
+);
+
+export async function main(): Future<void> {
+  await runUiTests([tests]);
+}

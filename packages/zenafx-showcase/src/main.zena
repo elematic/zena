@@ -1,0 +1,568 @@
+/**
+ * Entry point for the ZenaFX Showcase (`packages/zenafx-showcase`):
+ * wraps the top chrome toolbar, theme/accent/density switchers, sidebar route
+ * selector, `SplitView` outlet (`CatalogSection`, `ObsidianSection`,
+ * `ZedSection`), `CommandPalette`, and `ToastHost` inside a live
+ * `ThemeProvider`.
+ */
+
+import {getArguments} from 'zena:cli';
+import {none, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  Box,
+  ButtonVariant,
+  ButtonView,
+  Card,
+  CardVariant,
+  CommandItem,
+  CommandPalette,
+  CommandRegistry,
+  ControlSize,
+  Density,
+  FlexWrap,
+  HStack,
+  Icon,
+  IconSize,
+  Justify,
+  Kbd,
+  KbdSize,
+  ListItem,
+  ListView,
+  Orientation,
+  Paragraph,
+  Role,
+  Select,
+  SelectOption,
+  SegmentOption,
+  SegmentedControl,
+  SelectionMode,
+  SelectionModel,
+  SemanticTone,
+  SplitPane,
+  SplitView,
+  Style,
+  TemplateInstance,
+  Text,
+  ThemeMode,
+  ThemeProvider,
+  ToastHost,
+  ToastPlacement,
+  ToastTone,
+  ToolbarGroup,
+  ToolbarSpacer,
+  ToolbarView,
+  VStack,
+  View,
+  amber,
+  backgroundProp,
+  black,
+  blue,
+  createTheme,
+  darkTheme,
+  fontSizeMd,
+  fontSizeSm,
+  full,
+  highContrastDarkTheme,
+  highContrastLightTheme,
+  iconCode,
+  iconCommand,
+  iconLayoutGrid,
+  iconMarkdown,
+  iconSparkles,
+  indigo,
+  lightTheme,
+  purple,
+  px,
+  runApp,
+  surfaceChrome,
+  systemTheme,
+  teal,
+  textSizeProp,
+  ui,
+  useProp,
+  withAlpha,
+} from 'zenafx-ui';
+import {CatalogSection} from './catalog/mod.zena';
+import {ObsidianSection} from './obsidian/mod.zena';
+import {ZedSection} from './zed/mod.zena';
+import {
+  ShowcaseAccent,
+  ShowcaseRoute,
+  ShowcaseState,
+  ShowcaseThemeKind,
+  accentId,
+  densityId,
+  parseShowcaseArgs,
+  routeId,
+  routeTitle,
+  themeKindId,
+} from './router.zena';
+
+let shellFrameStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let bodyWrapStyle = Style {
+  width: full,
+  height: full,
+  grow: 1.0,
+  shrink: 1.0,
+  align: Align.Stretch
+};
+
+let sidebarStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { all: 12.0 },
+  gap: 12.0,
+
+  useProp(backgroundProp, surfaceChrome)
+};
+
+let sidebarTitleStyle = Style {
+  fontWeight: 600,
+
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let brandTitleStyle = Style {
+  fontWeight: 700,
+  shrink: 0.0,
+
+  useProp(textSizeProp, fontSizeMd)
+};
+
+let mainOutletStyle = Style { width: full, height: full, align: Align.Stretch };
+
+function accentScale(accent: ShowcaseAccent) {
+  return match (accent) {
+    case ShowcaseAccent.Blue: blue
+    case ShowcaseAccent.Indigo: indigo
+    case ShowcaseAccent.Teal: teal
+    case ShowcaseAccent.Purple: purple
+    case ShowcaseAccent.Amber: amber
+  };
+}
+
+function resolveThemeStyle(kind: ShowcaseThemeKind, accent: ShowcaseAccent, density: Density) {
+  let scale = accentScale(accent);
+  let defaultCombo = accent == ShowcaseAccent.Blue
+    && density == Density.Comfortable;
+  return if (kind == ShowcaseThemeKind.System) {
+    if (defaultCombo) systemTheme else createTheme(
+      { mode: ThemeMode.Light, accent: scale, density: density }
+    );
+  } else if (kind == ShowcaseThemeKind.Light) {
+    if (defaultCombo) lightTheme else createTheme(
+      { mode: ThemeMode.Light, accent: scale, density: density }
+    );
+  } else if (kind == ShowcaseThemeKind.Dark) {
+    if (defaultCombo) darkTheme else createTheme(
+      { mode: ThemeMode.Dark, accent: scale, density: density }
+    );
+  } else if (kind == ShowcaseThemeKind.HighContrastLight) {
+    if (defaultCombo) highContrastLightTheme else createTheme(
+      { mode: ThemeMode.HighContrastLight, accent: scale, density: density }
+    );
+  } else if (defaultCombo) {
+    highContrastDarkTheme;
+  } else {
+    createTheme(
+      { mode: ThemeMode.HighContrastDark, accent: scale, density: density }
+    );
+  };
+}
+
+function buildShowcaseCommands() {
+  let reg = new CommandRegistry();
+  reg.register(
+    new CommandItem(
+      'route:catalog',
+      'Open Component Catalog',
+      'Navigate',
+      'Mod+1'
+    )
+  );
+  reg.register(
+    new CommandItem(
+      'route:obsidian',
+      'Open Obsidian Workspace',
+      'Navigate',
+      'Mod+2'
+    )
+  );
+  reg.register(
+    new CommandItem('route:zed', 'Open Zed Workbench', 'Navigate', 'Mod+3')
+  );
+  reg.register(
+    new CommandItem('theme:system', 'Use System Theme', 'Appearance')
+  );
+  reg.register(
+    new CommandItem('theme:light', 'Switch to Light Theme', 'Appearance')
+  );
+  reg.register(
+    new CommandItem('theme:dark', 'Switch to Dark Theme', 'Appearance')
+  );
+  reg.register(
+    new CommandItem(
+      'theme:hc-light',
+      'Switch to High Contrast Light',
+      'Appearance'
+    )
+  );
+  reg.register(
+    new CommandItem(
+      'theme:hc-dark',
+      'Switch to High Contrast Dark',
+      'Appearance'
+    )
+  );
+  reg.register(
+    new CommandItem('density:compact', 'Density: Compact', 'Layout')
+  );
+  reg.register(
+    new CommandItem('density:comfortable', 'Density: Comfortable', 'Layout')
+  );
+  reg.register(
+    new CommandItem('density:spacious', 'Density: Spacious', 'Layout')
+  );
+  reg.register(new CommandItem('accent:blue', 'Accent: Blue', 'Theme'));
+  reg.register(new CommandItem('accent:indigo', 'Accent: Indigo', 'Theme'));
+  reg.register(new CommandItem('accent:teal', 'Accent: Teal', 'Theme'));
+  reg.register(new CommandItem('accent:purple', 'Accent: Purple', 'Theme'));
+  reg.register(new CommandItem('accent:amber', 'Accent: Amber', 'Theme'));
+  return reg;
+}
+
+/** Root ZenaFX Showcase shell hosting routes, theme controls, and overlays. */
+export class ShowcaseApp extends View {
+  #state: ShowcaseState;
+  #sidebarSelection = new SelectionModel<String>(SelectionMode.Single);
+  #commands = buildShowcaseCommands();
+  #catalog = new CatalogSection();
+  #obsidian = new ObsidianSection();
+  #zed = new ZedSection();
+  #toasts = new ToastHost(ToastPlacement.BottomRight);
+  @signal var #paletteOpen: boolean = false;
+
+  new(state: ShowcaseState) : #state = state, super() {
+    this.#sidebarSelection.click(routeId(state.route));
+  }
+
+  #selectRoute(id: String, notify: boolean = false): void {
+    if (this.#state.setRouteById(id)) {
+      this.#sidebarSelection.click(id);
+      if (notify) {
+        this.#toasts.show(
+          routeTitle(this.#state.route),
+          null,
+          ToastTone.Info,
+          2500
+        );
+      }
+    }
+  }
+
+  #executeCommand(cmd: CommandItem): void {
+    let id = cmd.id;
+    if (id.startsWith('route:')) {
+      this.#selectRoute(id.sliceBytes(6, id.length), true);
+      return;
+    }
+    if (id.startsWith('theme:')) {
+      let next = id.sliceBytes(6, id.length);
+      if (this.#state.setThemeById(next)) {
+        this.#toasts.show(`Theme: ${next}`, null, ToastTone.Success, 2200);
+      }
+      return;
+    }
+    if (id.startsWith('density:')) {
+      let next = id.sliceBytes(8, id.length);
+      if (this.#state.setDensityById(next)) {
+        this.#toasts.show(`Density: ${next}`, null, ToastTone.Success, 2200);
+      }
+      return;
+    }
+    if (id.startsWith('accent:')) {
+      let next = id.sliceBytes(7, id.length);
+      if (this.#state.setAccentById(next)) {
+        this.#toasts.show(`Accent: ${next}`, null, ToastTone.Success, 2200);
+      }
+    }
+  }
+
+  #activeTheme(): Style {
+    return resolveThemeStyle(
+      this.#state.themeKind,
+      this.#state.accent,
+      this.#state.density
+    );
+  }
+
+  #renderSidebar(): TemplateInstance {
+    let navItems = [
+      new ListItem(
+        'catalog',
+        'Component Catalog',
+        'All view categories',
+        iconLayoutGrid
+      ),
+      new ListItem(
+        'obsidian',
+        'Obsidian Workspace',
+        'Notes & Markdown',
+        iconMarkdown
+      ),
+      new ListItem('zed', 'Zed Workbench', 'Editor & Terminal', iconCode)
+    ];
+
+    return @ui Box {
+      style: sidebarStyle,
+      role: Role.Navigation,
+      ariaLabel: 'Showcase sections',
+
+      Text('Sections') { style: sidebarTitleStyle }
+      ListView(
+        navItems,
+        44.0,
+        this.#sidebarSelection,
+        SelectionMode.Single,
+        (selectedIds) => {
+          if (selectedIds.length > 0) {
+            this.#selectRoute(selectedIds[0]);
+          }
+        },
+        (item, _idx) => {
+          this.#selectRoute(item.id);
+        },
+        'Showcase routes'
+      )
+      Box { style: Style { grow: 1.0 } }
+      Card(CardVariant.Subtle, null, null, 12.0) {
+        VStack(6.0, Align.Start) {
+          Text('Active Tokens') { style: sidebarTitleStyle }
+          HStack(6.0, Align.Center, Justify.Start, FlexWrap.Wrap) {
+            Badge(
+              themeKindId(this.#state.themeKind),
+              SemanticTone.Accent,
+              BadgeVariant.Soft,
+              BadgeSize.Sm
+            ) { label: $(themeKindId(this.#state.themeKind)) }
+            Badge(
+              accentId(this.#state.accent),
+              SemanticTone.Neutral,
+              BadgeVariant.Outline,
+              BadgeSize.Sm
+            ) { label: $(accentId(this.#state.accent)) }
+            Badge(
+              densityId(this.#state.density),
+              SemanticTone.Success,
+              BadgeVariant.Soft,
+              BadgeSize.Sm
+            ) { label: $(densityId(this.#state.density)) }
+          }
+          Paragraph('Press Cmd/Ctrl+K to switch sections or themes.')
+        }
+      }
+    };
+  }
+
+  #renderOutlet(): View {
+    return match (this.#state.route) {
+      case ShowcaseRoute.Catalog: this.#catalog
+      case ShowcaseRoute.Obsidian: this.#obsidian
+      case ShowcaseRoute.Zed: this.#zed
+    };
+  }
+
+  build(): TemplateInstance {
+    let routeOptions: Array<SegmentOption> = [
+      { value: 'catalog', label: 'Catalog', icon: iconLayoutGrid },
+      { value: 'obsidian', label: 'Obsidian', icon: iconMarkdown },
+      { value: 'zed', label: 'Zed', icon: iconCode }
+    ];
+    let themeOptions: Array<SegmentOption> = [
+      { value: 'system', label: 'System' },
+      { value: 'light', label: 'Light' },
+      { value: 'dark', label: 'Dark' }
+    ];
+    let densityOptions: Array<SegmentOption> = [
+      { value: 'compact', label: 'Compact' },
+      { value: 'comfortable', label: 'Comfy' },
+      { value: 'spacious', label: 'Spacious' }
+    ];
+    let accentOptions: Array<SelectOption> = [
+      { value: 'blue', label: 'Blue' },
+      { value: 'indigo', label: 'Indigo' },
+      { value: 'teal', label: 'Teal' },
+      { value: 'purple', label: 'Purple' },
+      { value: 'amber', label: 'Amber' }
+    ];
+
+    let split = new SplitView(
+      [
+        new SplitPane(
+          'sidebar',
+          this.#renderSidebar(),
+          0.22,
+          210.0,
+          320.0,
+          true
+        ),
+        new SplitPane(
+          'outlet',
+          @ui Box {
+            style: mainOutletStyle,
+
+            $(this.#renderOutlet())
+          },
+          0.78,
+          360.0
+        )
+      ],
+      Orientation.Horizontal,
+      5.0,
+      null,
+      null,
+      bodyWrapStyle
+    );
+
+    return @ui Box {
+      style: shellFrameStyle,
+
+      ThemeProvider(
+        this.#activeTheme(),
+        some(this.#state.density),
+        shellFrameStyle,
+        true
+      ) {
+        theme: $(this.#activeTheme()),
+        density: $(some(this.#state.density)),
+
+        ToolbarView(Orientation.Horizontal, true, 'Showcase controls') {
+          ToolbarGroup(Orientation.Horizontal, 6.0, 'Brand') {
+            Icon(iconSparkles, IconSize.Sm)
+            Text('ZenaFX Showcase') { style: brandTitleStyle }
+          }
+          SegmentedControl(
+            routeOptions,
+            routeId(this.#state.route),
+            [],
+            false,
+            (next) => {
+              this.#selectRoute(next);
+            },
+            null,
+            ControlSize.Sm,
+            false,
+            'Section switcher'
+          ) { value: $(routeId(this.#state.route)) }
+          ToolbarSpacer()
+          SegmentedControl(
+            themeOptions,
+            themeKindId(this.#state.themeKind),
+            [],
+            false,
+            (next) => {
+              this.#state.setThemeById(next);
+            },
+            null,
+            ControlSize.Sm,
+            false,
+            'Theme mode'
+          ) { value: $(themeKindId(this.#state.themeKind)) }
+          Select(
+            accentOptions,
+            accentId(this.#state.accent),
+            'Accent',
+            (next) => {
+              this.#state.setAccentById(next);
+            },
+            ControlSize.Sm,
+            false,
+            false,
+            'Accent color',
+            null,
+            this.#activeTheme()
+          ) {
+            value: $(accentId(this.#state.accent)),
+            theme: $(this.#activeTheme())
+          }
+          SegmentedControl(
+            densityOptions,
+            densityId(this.#state.density),
+            [],
+            false,
+            (next) => {
+              this.#state.setDensityById(next);
+            },
+            null,
+            ControlSize.Sm,
+            false,
+            'Layout density'
+          ) { value: $(densityId(this.#state.density)) }
+          ButtonView(
+            'Commands',
+            () => {
+              this.#paletteOpen = true;
+            },
+            ButtonVariant.Outline,
+            ControlSize.Sm,
+            iconCommand
+          )
+          Kbd('Mod+K', KbdSize.Sm)
+        }
+        Box {
+          style: bodyWrapStyle,
+
+          $(split)
+        }
+      }
+      CommandPalette(
+        this.#commands,
+        this.#paletteOpen,
+        (isOpen) => {
+          this.#paletteOpen = isOpen;
+        },
+        (cmd) => {
+          this.#executeCommand(cmd);
+        },
+        'Mod+K',
+        'Switch section, theme, accent, or density...',
+        'No matching command',
+        true,
+        true,
+        true,
+        false,
+        null,
+        0 as u32,
+        none,
+        withAlpha(black, 0.45 as f32),
+        this.#activeTheme(),
+        some(this.#state.density)
+      ) {
+        open: $(this.#paletteOpen),
+        theme: $(this.#activeTheme()),
+        density: $(some(this.#state.density))
+      }
+      $(this.#toasts)
+    };
+  }
+}
+
+export function main(): void {
+  let config = parseShowcaseArgs(getArguments());
+  let state = new ShowcaseState(config);
+  runApp(new ShowcaseApp(state));
+}

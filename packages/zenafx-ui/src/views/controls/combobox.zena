@@ -1,0 +1,877 @@
+/**
+ * Filterable combobox control (`Combobox`) pairing a single-line text input
+ * (`Role.ComboBox`) with an anchored `Popover` option list (`Role.ListBox` /
+ * `Role.ListOption`), `activeDescendant` tracking, and keyboard navigation.
+ */
+
+import {State, signal, untrack} from 'zena:signals';
+import {Editing, oneLine} from '../../editing.zena';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  Cursor,
+  Justify,
+  KeyAnswer,
+  KeyEvent,
+  Overflow,
+  OverlayTier,
+  Placement,
+  Role,
+  SemanticsProps,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  WhiteSpace,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  disabled as disabledAttr,
+  expanded as expandedAttr,
+  focused,
+  hovered,
+  invalid as invalidAttr,
+  outlineColorProp,
+  outlineOffsetProp,
+  outlineWidthProp,
+  prefersHighContrast,
+  px,
+  repeat,
+  selected as selectedAttr,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from '../../ui.zena';
+import {iconCheck, iconChevronDown} from '../../icons/paths.zena';
+import {transparent} from '../../tokens/palette.zena';
+import {
+  borderDefault,
+  borderFocus,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  dangerStrokeStrong,
+  focusRingOffset,
+  focusRingWidth,
+  fontSizeSm,
+  itemBgHover,
+  itemBgSelected,
+  itemTextSelected,
+  neutralFillGhost,
+  neutralFillSubtle,
+  radiusMd,
+  radiusSm,
+  surfaceCanvas,
+  systemTheme,
+  textDisabled,
+  textMuted,
+  textPrimary,
+} from '../../tokens/theme.zena';
+import {Icon, IconSize} from '../media/icon.zena';
+import {Popover} from '../layout/popover.zena';
+import {
+  ControlSize,
+  ancestorDisabledCond,
+  buildStateTags,
+  controlHeightStyle,
+  controlPaddingStyle,
+  controlTextSizeStyle,
+  maybeChild,
+} from './common.zena';
+
+/** Option item descriptor for `Combobox`. */
+export type ComboboxOption = {value: String, label: String, disabled?: boolean};
+
+final class IndexedComboboxOption {
+  index: i32;
+  option: ComboboxOption;
+
+  new(this.index, this.option) {}
+}
+
+let comboboxContainerStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 6.0,
+  cursor: Cursor.Text,
+  minWidth: px(140.0),
+
+  useProp(backgroundProp, surfaceCanvas)
+  useProp(borderColorProp, borderDefault)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+  When(hovered) {
+    useProp(borderColorProp, borderStrong)
+  }
+  When(expandedAttr) {
+    useProp(borderColorProp, borderFocus)
+  }
+  When(focused) {
+    useProp(borderColorProp, borderFocus)
+    useProp(outlineWidthProp, focusRingWidth)
+    useProp(outlineColorProp, borderFocus)
+    useProp(outlineOffsetProp, focusRingOffset)
+  }
+  When(invalidAttr) {
+    useProp(borderColorProp, dangerStrokeStrong)
+  }
+  When(disabledAttr) {
+    cursor: Cursor.Default,
+
+    useProp(backgroundProp, neutralFillSubtle)
+    useProp(borderColorProp, borderSubtle)
+  }
+  When(prefersHighContrast) {
+    useProp(borderColorProp, borderStrong)
+  }
+};
+
+let comboboxPopupStyle = Style {
+  padding: { all: 4.0 },
+  minWidth: px(200.0),
+  maxHeight: px(260.0),
+  overflowY: Overflow.Scroll,
+  gap: 2.0
+};
+
+let comboboxOptionBaseStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  gap: 8.0,
+  padding: { x: 8.0, y: 6.0 },
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  background: transparent,
+
+  useProp(cornerRadiusProp, radiusSm)
+  useProp(textColorProp, textPrimary)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+  }
+  When(disabledAttr) {
+    cursor: Cursor.Default,
+    background: transparent,
+
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let comboboxOptionHighlightedStyle = Style {
+  ...comboboxOptionBaseStyle,
+
+  useProp(backgroundProp, itemBgHover)
+};
+
+let comboboxOptionSelectedStyle = Style {
+  ...comboboxOptionBaseStyle,
+
+  useProp(backgroundProp, itemBgSelected)
+  useProp(textColorProp, itemTextSelected)
+};
+
+let comboboxToggleBtnStyle = Style {
+  width: px(22.0),
+  height: px(22.0),
+  justify: Justify.Center,
+  align: Align.Center,
+  shrink: 0.0,
+  cursor: Cursor.Pointer,
+  background: transparent,
+
+  useProp(cornerRadiusProp, radiusSm)
+  useProp(textColorProp, textMuted)
+  When(hovered) {
+    useProp(backgroundProp, neutralFillGhost)
+    useProp(textColorProp, textPrimary)
+  }
+  When(disabledAttr) {
+    cursor: Cursor.Default,
+    background: transparent,
+
+    useProp(textColorProp, textDisabled)
+  }
+};
+
+let comboboxEmptyStyle = Style {
+  padding: { x: 8.0, y: 8.0 },
+  fontWeight: 400,
+  unselectable: true,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let COMBOBOX_TEXT_BFS = 1 as u32;
+
+final class ComboboxTextLine extends View {
+  @signal var text: String;
+  @signal var placeholder: String;
+  @signal var isDisabled: boolean;
+  @signal var size: ControlSize;
+
+  new(text: String, placeholder: String, isDisabled: boolean, size: ControlSize) : text = text, placeholder = placeholder, isDisabled = isDisabled, size = size, super() {}
+
+  currentSelection(): (boolean, i32, i32) {
+    return this.selectionAt(COMBOBOX_TEXT_BFS);
+  }
+
+  setSelection(anchor: i32, focus: i32): void {
+    this.selectAt(COMBOBOX_TEXT_BFS, anchor, focus);
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        grow: 1.0,
+        shrink: 1.0,
+        axis: Axis.Row,
+        align: Align.Center,
+        overflowX: Overflow.Hidden
+      },
+
+      Text($(this.text)) {
+        editable: true,
+        style: $(Style {
+          fontWeight: 400,
+          whiteSpace: WhiteSpace.NoWrap,
+          shrink: 0.0,
+          ...controlTextSizeStyle(this.size),
+
+          useProp(
+            textColorProp,
+            if (this.isDisabled) textDisabled else textPrimary
+          )
+        })
+      }
+      Text($(if (this.text.isEmpty) this.placeholder else '')) {
+        style: $(Style {
+          fontWeight: 400,
+          whiteSpace: WhiteSpace.NoWrap,
+          shrink: 0.0,
+          unselectable: true,
+          ...controlTextSizeStyle(this.size),
+
+          useProp(
+            textColorProp,
+            if (this.isDisabled) textDisabled else textMuted
+          )
+        })
+      }
+    };
+  }
+}
+
+final class ComboboxPopupView extends View {
+  #owner: Combobox;
+
+  new(owner: Combobox) : #owner = owner, super() {}
+
+  build(): TemplateInstance {
+    let owner = this.#owner;
+    return @ui Box {
+      style: Style { axis: Axis.Column, align: Align.Stretch, gap: 2.0 },
+
+      $(if (owner._filteredOptions().length == 0) {
+        @ui Text('No matching options') { style: comboboxEmptyStyle };
+      } else {
+        repeat(
+          owner._filteredOptions(),
+          (entry) => `${entry.index}:${entry.option.value}`,
+          (entry) => {
+            let opt = entry.option;
+            let idx = entry.index;
+            let {disabled as itemDis = false} = opt;
+            return @ui Box {
+              style: $(owner._optionStyle(idx, opt.value, itemDis)),
+              role: Role.ListOption,
+              ariaLabel: opt.label,
+              tags: $(buildStateTags(
+                itemDis,
+                false,
+                false,
+                false,
+                false,
+                owner._isOptionActiveOrSelected(idx, opt.value)
+              )),
+              onPointerDown: (e) => {
+                if (e.button == 0 as u8 && !itemDis) {
+                  owner._commitFilteredIndex(idx);
+                  return Answer.StopPropagation;
+                }
+                return Answer.Pass;
+              },
+
+              Text(opt.label) {
+                style: Style {
+                  fontWeight: 400,
+                  whiteSpace: WhiteSpace.NoWrap,
+                  unselectable: true,
+
+                  useProp(textSizeProp, fontSizeSm)
+                }
+              }
+              $(maybeChild(
+                owner._isValueSelected(opt.value),
+                () => new Icon(iconCheck, IconSize.Xs)
+              ))
+            };
+          }
+        );
+      })
+    };
+  }
+}
+
+final class ComboboxTriggerView extends View {
+  #owner: Combobox;
+
+  new(owner: Combobox) : #owner = owner, super() {}
+
+  build(): TemplateInstance {
+    let owner = this.#owner;
+    let effDisabled = owner._effectiveDisabled();
+    return @ui Box {
+      style: $(owner._containerStyle()),
+      focusable: true,
+      semantics: $(owner._semantics()),
+      tags: $(buildStateTags(
+        effDisabled,
+        owner.invalid,
+        false,
+        false,
+        false,
+        false,
+        owner.open
+      )),
+      onPointerDown: (e) => {
+        if (e.button == 0 as u8 && !owner._effectiveDisabled()) {
+          this.focusAt(0 as u32);
+        }
+        return Answer.Pass;
+      },
+      onKey: (e) => owner._onKey(e),
+
+      $(owner._lineView())
+      Box {
+        style: comboboxToggleBtnStyle,
+        role: Role.Button,
+        ariaLabel: 'Toggle options',
+        tags: $(buildStateTags(effDisabled)),
+        onPointerDown: (e) => {
+          if (e.button == 0 as u8 && !owner._effectiveDisabled()) {
+            this.focusAt(0 as u32);
+            owner._toggleOpen();
+            return Answer.StopPropagation;
+          }
+          return Answer.Pass;
+        },
+
+        Icon { icon: iconChevronDown, size: IconSize.Sm }
+      }
+    };
+  }
+}
+
+/**
+ * Filterable combobox (`Role.ComboBox`) pairing an editable query input with
+ * an anchored `Popover` option list (`Role.ListBox`), active descendant
+ * tracking, and keyboard selection.
+ */
+export class Combobox extends View {
+  #options: State<Array<ComboboxOption>>;
+  @signal var #currentValue: String;
+  @signal var #query: String;
+  @signal var #placeholder: String;
+  @signal var #open: boolean = false;
+  @signal var #activeIndex: i32 = -1;
+  @signal var #size: ControlSize;
+  @signal var #disabled: boolean;
+  @signal var #ancestorDisabled: boolean = false;
+  @signal var #invalid: boolean;
+  @signal var #ariaLabel: String;
+  @signal var #ariaDescription: String | null;
+  @signal var #theme: Style | null;
+  @signal var #style: Style | null;
+
+  #onChange: ((value: String) => void) | null;
+  #onQueryChange: ((query: String) => void) | null;
+  #line = new ComboboxTextLine('', 'Type to filter...', false, ControlSize.Md);
+  var #popupView: ComboboxPopupView | null = null;
+  var #triggerView: ComboboxTriggerView | null = null;
+
+  new(options: Array<ComboboxOption> = [], value: String = '', placeholder: String = 'Type to filter...', onChange: ((value: String) => void) | null = null, onQueryChange: ((query: String) => void) | null = null, size: ControlSize = ControlSize.Md, disabled: boolean = false, invalid: boolean = false, ariaLabel: String = 'Combobox', ariaDescription: String | null = null, theme: Style | null = null, style: Style | null = null) : #options = new State(
+    options
+  ), #currentValue = value, #query = '', #placeholder = placeholder, #onChange = onChange, #onQueryChange = onQueryChange, #size = size, #disabled = disabled, #invalid = invalid, #ariaLabel = ariaLabel, #ariaDescription = ariaDescription, #theme = theme, #style = style, super() {
+    this.#popupView = new ComboboxPopupView(this);
+    this.#triggerView = new ComboboxTriggerView(this);
+    for (let opt in options) {
+      if (opt.value == value) {
+        this.#query = opt.label;
+        break;
+      }
+    }
+    this.#syncLine();
+  }
+
+  options: Array<ComboboxOption> {
+    get {
+      return this.#options.get();
+    }
+    set(v) {
+      this.#options.set(v);
+      untrack(() => this.#resetActive());
+    }
+  }
+
+  value: String {
+    get {
+      return this.#currentValue;
+    }
+    set(v) {
+      let nextVal = v;
+      this.#currentValue = nextVal;
+      untrack(
+        () => {
+          for (let opt in this.#options.get()) {
+            if (opt.value == nextVal) {
+              this.#query = opt.label;
+              break;
+            }
+          }
+        }
+      );
+      this.#syncLine();
+    }
+  }
+
+  query: String {
+    get {
+      return this.#query;
+    }
+    set(v) {
+      this.#query = v;
+      this.#syncLine();
+      untrack(() => this.#resetActive());
+    }
+  }
+
+  _effectiveDisabled(): boolean {
+    return this.#disabled || this.#ancestorDisabled;
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchCondition(
+      0 as u32,
+      ancestorDisabledCond,
+      (holds) => {
+        this.#ancestorDisabled = holds;
+        if (holds) {
+          this.#open = false;
+        }
+        this.#syncLine();
+      }
+    );
+  }
+
+  open: boolean {
+    get {
+      return this.#open;
+    }
+    set(v) {
+      if (v && !this._effectiveDisabled()) {
+        this.#openPopup();
+      } else {
+        this.#open = false;
+      }
+    }
+  }
+
+  activeDescendantValue: String | null {
+    get {
+      let filtered = this._filteredOptions();
+      if (this.#activeIndex >= 0 && this.#activeIndex < filtered.length) {
+        return filtered[this.#activeIndex].option.value;
+      }
+      return null;
+    }
+  }
+
+  activeDescendantLabel: String | null {
+    get {
+      let filtered = this._filteredOptions();
+      if (this.#activeIndex >= 0 && this.#activeIndex < filtered.length) {
+        return filtered[this.#activeIndex].option.label;
+      }
+      return null;
+    }
+  }
+
+  disabled: boolean {
+    get {
+      return this.#disabled;
+    }
+    set(v) {
+      this.#disabled = v;
+      if (v) {
+        this.#open = false;
+      }
+      this.#syncLine();
+    }
+  }
+
+  invalid: boolean {
+    get {
+      return this.#invalid;
+    }
+    set(v) {
+      this.#invalid = v;
+    }
+  }
+
+  theme: Style | null {
+    get {
+      return this.#theme;
+    }
+    set(v) {
+      this.#theme = v;
+    }
+  }
+
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  focus(): boolean {
+    if (this._effectiveDisabled()) {
+      return false;
+    }
+    let tv = this.#triggerView;
+    if (tv != null) {
+      return tv.focusAt(0 as u32);
+    }
+    return false;
+  }
+
+  _lineView(): ComboboxTextLine {
+    return this.#line;
+  }
+
+  _toggleOpen(): void {
+    if (this.#open) {
+      this.#open = false;
+    } else {
+      this.#openPopup();
+    }
+  }
+
+  #syncLine(): void {
+    untrack(
+      () => {
+        this.#line.text = this.#query;
+        this.#line.placeholder = this.#placeholder;
+        this.#line.isDisabled = this._effectiveDisabled();
+        this.#line.size = this.#size;
+      }
+    );
+  }
+
+  _filteredOptions(): GrowableArray<IndexedComboboxOption> {
+    let needle = this.#query.trim().toLowerCase();
+    let out = new GrowableArray<IndexedComboboxOption>();
+    var idx = 0;
+    for (let opt in this.#options.get()) {
+      if (needle.isEmpty || opt.label.toLowerCase().contains(needle)) {
+        out.push(new IndexedComboboxOption(idx, opt));
+        idx += 1;
+      }
+    }
+    return out;
+  }
+
+  #firstEnabledFiltered(filtered: GrowableArray<IndexedComboboxOption>): i32 {
+    for (let i in 0..filtered.length) {
+      let {disabled as dis = false} = filtered[i].option;
+      if (!dis) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  #lastEnabledFiltered(filtered: GrowableArray<IndexedComboboxOption>): i32 {
+    var i = filtered.length - 1;
+    while (i >= 0) {
+      let {disabled as dis = false} = filtered[i].option;
+      if (!dis) {
+        return i;
+      }
+      i -= 1;
+    }
+    return -1;
+  }
+
+  #stepFiltered(delta: i32): void {
+    let filtered = this._filteredOptions();
+    if (filtered.length == 0) {
+      this.#activeIndex = -1;
+      return;
+    }
+    if (this.#activeIndex < 0 || this.#activeIndex >= filtered.length) {
+      this.#activeIndex = if (delta >= 0) {
+        this.#firstEnabledFiltered(filtered);
+      } else {
+        this.#lastEnabledFiltered(filtered);
+      };
+      return;
+    }
+    var cur = this.#activeIndex;
+    var step = 0;
+    while (step < filtered.length) {
+      step += 1;
+      cur += delta;
+      if (cur < 0) {
+        cur = filtered.length - 1;
+      } else if (cur >= filtered.length) {
+        cur = 0;
+      }
+      let {disabled as dis = false} = filtered[cur].option;
+      if (!dis) {
+        this.#activeIndex = cur;
+        return;
+      }
+    }
+  }
+
+  #resetActive(): void {
+    let filtered = this._filteredOptions();
+    this.#activeIndex = this.#firstEnabledFiltered(filtered);
+  }
+
+  #openPopup(): void {
+    if (this._effectiveDisabled()) {
+      return;
+    }
+    this.#resetActive();
+    this.#open = true;
+  }
+
+  _isValueSelected(optionValue: String): boolean {
+    return !this.#currentValue.isEmpty && this.#currentValue == optionValue;
+  }
+
+  _isOptionActiveOrSelected(idx: i32, optionValue: String): boolean {
+    return idx == this.#activeIndex || this._isValueSelected(optionValue);
+  }
+
+  _optionStyle(idx: i32, optionValue: String, isDisabled: boolean): Style {
+    if (!isDisabled && this._isValueSelected(optionValue)) {
+      return comboboxOptionSelectedStyle;
+    }
+    if (!isDisabled && idx == this.#activeIndex) {
+      return comboboxOptionHighlightedStyle;
+    }
+    return comboboxOptionBaseStyle;
+  }
+
+  _commitFilteredIndex(idx: i32): void {
+    let filtered = this._filteredOptions();
+    if (idx < 0 || idx >= filtered.length) {
+      return;
+    }
+    let opt = filtered[idx].option;
+    let {disabled as itemDis = false} = opt;
+    if (itemDis) {
+      return;
+    }
+    this.#currentValue = opt.value;
+    this.#query = opt.label;
+    this.#activeIndex = idx;
+    this.#open = false;
+    this.#syncLine();
+    let end = opt.label.utf8.length;
+    this.#line.setSelection(end, end);
+    let cb = this.#onChange;
+    if (cb != null) {
+      cb(opt.value);
+    }
+  }
+
+  #editing(): Editing {
+    let end = this.#query.utf8.length;
+    return match (this.#line.currentSelection()) {
+      case (true, let anchor, let focus): new Editing(
+        this.#query,
+        anchor,
+        focus
+      )
+      case (false, _, _): new Editing(this.#query, end, end)
+    };
+  }
+
+  _onKey(event: KeyEvent): KeyAnswer {
+    if (!event.down || this._effectiveDisabled()) {
+      return KeyAnswer.Pass;
+    }
+    if (event.key == 'Escape') {
+      if (this.#open) {
+        this.#open = false;
+        return KeyAnswer.Used;
+      }
+      if (!this.#query.isEmpty) {
+        this.#query = '';
+        this.#syncLine();
+        this.#resetActive();
+        let qcb = this.#onQueryChange;
+        if (qcb != null) {
+          qcb('');
+        }
+        return KeyAnswer.Used;
+      }
+      return KeyAnswer.Pass;
+    }
+    if (event.key == 'ArrowDown') {
+      if (!this.#open) {
+        this.#openPopup();
+      } else {
+        this.#stepFiltered(1);
+      }
+      return KeyAnswer.Used;
+    }
+    if (event.key == 'ArrowUp') {
+      if (!this.#open) {
+        this.#openPopup();
+        let filtered = this._filteredOptions();
+        this.#activeIndex = this.#lastEnabledFiltered(filtered);
+      } else {
+        this.#stepFiltered(-1);
+      }
+      return KeyAnswer.Used;
+    }
+    if (this.#open && event.key == 'Home') {
+      this.#activeIndex = this.#firstEnabledFiltered(this._filteredOptions());
+      return KeyAnswer.Used;
+    }
+    if (this.#open && event.key == 'End') {
+      this.#activeIndex = this.#lastEnabledFiltered(this._filteredOptions());
+      return KeyAnswer.Used;
+    }
+    if (event.key == 'Enter') {
+      if (this.#open && this.#activeIndex >= 0) {
+        this._commitFilteredIndex(this.#activeIndex);
+      } else {
+        this.#openPopup();
+      }
+      return KeyAnswer.Used;
+    }
+
+    let held = event.modifiers;
+    let before = this.#editing();
+    var next: Editing | null = null;
+    if (let Some {value} = event.text) {
+      next = before.pressed(
+        {
+          key: event.key,
+          typed: oneLine(value),
+          shift: held.shift,
+          control: held.control,
+          alt: held.alt,
+          meta: held.meta
+        }
+      );
+    } else {
+      next = before.pressed(
+        {
+          key: event.key,
+          shift: held.shift,
+          control: held.control,
+          alt: held.alt,
+          meta: held.meta
+        }
+      );
+    }
+    if (next == null) {
+      return KeyAnswer.Pass;
+    }
+    if (next.text != before.text) {
+      this.#query = next.text;
+      this.#syncLine();
+      this.#open = true;
+      this.#resetActive();
+      let qcb = this.#onQueryChange;
+      if (qcb != null) {
+        qcb(next.text);
+      }
+    }
+    this.#line.setSelection(next.anchor, next.focus);
+    return KeyAnswer.Used;
+  }
+
+  _containerStyle(): Style {
+    let h = controlHeightStyle(this.#size);
+    let p = controlPaddingStyle(this.#size);
+    var base = Style { ...comboboxContainerStyle, ...h, ...p };
+    let extra = this.#style;
+    if (extra != null) {
+      base = Style { ...base, ...extra };
+    }
+    return base;
+  }
+
+  _semantics(): SemanticsProps {
+    let activeLbl = this.activeDescendantLabel;
+    let desc = if (this.#open && activeLbl != null) {
+      `Active option: ${activeLbl}`;
+    } else {
+      this.#ariaDescription;
+    };
+    if (desc != null && !desc.isEmpty) {
+      return {
+        role: Role.ComboBox,
+        name: this.#ariaLabel,
+        description: desc,
+        valueText: this.#query
+      };
+    }
+    return {
+      role: Role.ComboBox,
+      name: this.#ariaLabel,
+      valueText: this.#query
+    };
+  }
+
+  build(): TemplateInstance {
+    let popup = this.#popupView as View;
+    let trigger = this.#triggerView as View;
+    return @ui Box {
+      style: Style { align: Align.Stretch },
+
+      Popover {
+        open: $(this.#open),
+        placement: Placement.BottomStart,
+        tier: OverlayTier.Menu,
+        role: Role.ListBox,
+        ariaLabel: $(`${this.#ariaLabel} options`),
+        theme: $(this.#theme ?? systemTheme),
+        panelStyle: comboboxPopupStyle,
+        onOpenChange: (next) => {
+          this.#open = next;
+        },
+        content: () => popup,
+
+        $(trigger)
+      }
+    };
+  }
+}

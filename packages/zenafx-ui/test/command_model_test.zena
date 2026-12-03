@@ -1,0 +1,120 @@
+import {growable} from 'zena:core';
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {CommandItem, CommandRegistry} from '../src/command_model.zena';
+import {HighlightSpan} from '../src/interaction.zena';
+
+export let tests = suite(
+  'command registry and search',
+  () => {
+    test(
+      'registers, looks up, unregisters, and tracks MRU recents with maxRecent cap',
+      () => {
+        let reg = new CommandRegistry(2);
+        reg.register(
+          new CommandItem('file.open', 'Open File', 'File', 'Mod+O')
+        );
+        reg.register(
+          new CommandItem('file.save', 'Save File', 'File', 'Mod+S')
+        );
+        reg.register(
+          new CommandItem(
+            'view.theme',
+            'Toggle Theme',
+            'View',
+            'Mod+K Mod+T',
+            growable(['dark', 'light', 'appearance'])
+          )
+        );
+        equal(reg.count, 3);
+        isTrue(reg.has('file.open'));
+
+        if (let (true, cmd) = reg.get('file.open')) {
+          equal(cmd.displayTitle, 'File: Open File');
+        } else {
+          isTrue(false);
+        }
+
+        // Unregistered ID rejected by recordRecent
+        isFalse(reg.recordRecent('nope'));
+
+        isTrue(reg.recordRecent('file.open'));
+        isTrue(reg.recordRecent('file.save'));
+        isTrue(reg.recordRecent('view.theme'));
+        // Cap of 2 drops oldest ('file.open')
+        let recents = reg.recentIds();
+        equal(recents.length, 2);
+        equal(recents[0], 'view.theme');
+        equal(recents[1], 'file.save');
+
+        // Re-recording moves existing entry to front
+        isTrue(reg.recordRecent('file.save'));
+        let recents2 = reg.recentIds();
+        equal(recents2[0], 'file.save');
+        equal(recents2[1], 'view.theme');
+
+        // Unregister removes from registry and recents
+        isTrue(reg.unregister('file.save'));
+        isFalse(reg.has('file.save'));
+        equal(reg.recentIds().length, 1);
+      }
+    );
+
+    test(
+      'boosts recent commands on empty query, fuzzy-matches labels with HighlightSpans, and matches keywords',
+      () => {
+        let reg = new CommandRegistry();
+        reg.register(
+          new CommandItem('file.open', 'Open File', 'File', 'Mod+O')
+        );
+        reg.register(
+          new CommandItem('file.save', 'Save File', 'File', 'Mod+S')
+        );
+        reg.register(
+          new CommandItem(
+            'view.theme',
+            'Switch Color Scheme',
+            'Preferences',
+            null,
+            growable(['dark', 'theme'])
+          )
+        );
+        reg.register(
+          new CommandItem(
+            'edit.disabled',
+            'Disabled Action',
+            'Edit',
+            null,
+            null,
+            false
+          )
+        );
+
+        reg.recordRecent('view.theme');
+
+        // Empty query boosts recent commands first and excludes disabled by default
+        let empty = reg.search('');
+        equal(empty.length, 3);
+        equal(empty[0].command.id, 'view.theme');
+        isTrue(empty[0].isRecent);
+        isFalse(empty[1].isRecent);
+
+        // includeDisabled surfaces disabled items too
+        equal(reg.search('', true).length, 4);
+
+        // Label fuzzy search returns HighlightSpans matching 'Open File'
+        let of = reg.search('of');
+        equal(of.length, 1);
+        equal(of[0].command.id, 'file.open');
+        equal(of[0].labelSpans.length, 2);
+        equal(of[0].labelSpans[0], new HighlightSpan(0, 1));
+        equal(of[0].labelSpans[1], new HighlightSpan(5, 6));
+
+        // Keyword search finds 'Switch Color Scheme' via 'dark'
+        let kw = reg.search('dark');
+        equal(kw.length, 1);
+        equal(kw[0].command.id, 'view.theme');
+      }
+    );
+  }
+);

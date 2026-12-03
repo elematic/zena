@@ -1,0 +1,772 @@
+/**
+ * Tier 2 semantic design tokens and theme builders for the ZenaFX neutral
+ * design system.
+ *
+ * Every semantic token is an inheriting `PropertyKey<T>` backed by
+ * `zenafx:host/style`. Switching a root or subtree theme `Style` re-resolves
+ * colors, typography, spacing, radii, and density in `platform.wasm` without
+ * re-rendering descendant views.
+ *
+ * `systemTheme` automatically follows OS host environment facts (`prefersDark`,
+ * `prefersHighContrast`, `prefersReducedMotion`) and inherits platform-standard
+ * `platformAccentColor` and `platformFocusRingColor` defaults unless
+ * overridden.
+ */
+
+import {Color} from 'zenafx:ui/style';
+import {some} from 'zena:core';
+import {
+  CompiledRule,
+  PropertyKey,
+  ShadowSpec,
+  Style,
+  When,
+  all,
+  borderColorProp,
+  borderWidthProp,
+  colorProperty,
+  colorSchemeDark,
+  colorSchemeLight,
+  focused,
+  numberProperty,
+  outlineColorProp,
+  outlineOffsetProp,
+  outlineWidthProp,
+  platformAccentColor,
+  platformColorScheme,
+  platformFocusRingColor,
+  prefersDark,
+  prefersHighContrast,
+  prefersReducedMotion,
+  stringProperty,
+  textColorProp,
+  toCondition,
+  useProp,
+} from '../style.zena';
+import {
+  ColorScale,
+  black,
+  blue,
+  neutral as defaultNeutral,
+  transparent,
+  withAlpha,
+} from './palette.zena';
+import {
+  SemanticPalette,
+  ThemeMode,
+  buildSemanticPalette,
+  darkPalette,
+  highContrastDarkPalette,
+  highContrastLightPalette,
+  lightPalette,
+} from './contrast.zena';
+import {Density, densityStyle} from './density.zena';
+
+/** Default sans-serif UI font stack. */
+export let defaultFontSans = 'system-ui';
+
+/** Default monospace font stack for code, terminals, and keyboard hints. */
+export let defaultFontMono = 'monospace';
+
+// Layered opaque surfaces
+export let surfaceCanvas = colorProperty('zenafx-surface-canvas', true);
+export let surfaceChrome = colorProperty('zenafx-surface-chrome', true);
+export let surfaceRaised = colorProperty('zenafx-surface-raised', true);
+export let surfaceSunken = colorProperty('zenafx-surface-sunken', true);
+export let surfaceOverlay = colorProperty('zenafx-surface-overlay', true);
+export let surfaceScrim = colorProperty('zenafx-surface-scrim', true);
+
+// Foreground and text hierarchy
+export let textPrimary = colorProperty('zenafx-text-primary', true);
+export let textSecondary = colorProperty('zenafx-text-secondary', true);
+export let textMuted = colorProperty('zenafx-text-muted', true);
+export let textDisabled = colorProperty('zenafx-text-disabled', true);
+export let textInverse = colorProperty('zenafx-text-inverse', true);
+export let textLink = colorProperty('zenafx-text-link', true);
+export let textLinkHover = colorProperty('zenafx-text-link-hover', true);
+
+// Borders and focus ring
+export let borderSubtle = colorProperty('zenafx-border-subtle', true);
+export let borderDefault = colorProperty('zenafx-border-default', true);
+export let borderStrong = colorProperty('zenafx-border-strong', true);
+export let borderFocus = colorProperty('zenafx-border-focus', true);
+export let focusRingWidth = numberProperty('zenafx-focus-ring-width', true);
+export let focusRingOffset = numberProperty('zenafx-focus-ring-offset', true);
+
+/** Grouped inheriting color properties for one semantic intent role. */
+export class IntentTokens(fillGhost: PropertyKey<Color>, fillSubtle: PropertyKey<Color>, fillSoft: PropertyKey<Color>, fillSolid: PropertyKey<Color>, fillSolidHover: PropertyKey<Color>, fillSolidActive: PropertyKey<Color>, strokeSubtle: PropertyKey<Color>, strokeStrong: PropertyKey<Color>, text: PropertyKey<Color>, textOnSolid: PropertyKey<Color>)
+
+// Accent intent
+export let accentFillGhost = colorProperty('zenafx-accent-fill-ghost', true);
+export let accentFillSubtle = colorProperty('zenafx-accent-fill-subtle', true);
+export let accentFillSoft = colorProperty('zenafx-accent-fill-soft', true);
+export let accentFillSolid = colorProperty('zenafx-accent-fill-solid', true);
+export let accentFillSolidHover = colorProperty(
+  'zenafx-accent-fill-solid-hover',
+  true
+);
+export let accentFillSolidActive = colorProperty(
+  'zenafx-accent-fill-solid-active',
+  true
+);
+export let accentStrokeSubtle = colorProperty(
+  'zenafx-accent-stroke-subtle',
+  true
+);
+export let accentStrokeStrong = colorProperty(
+  'zenafx-accent-stroke-strong',
+  true
+);
+export let accentText = colorProperty('zenafx-accent-text', true);
+export let accentTextOnSolid = colorProperty(
+  'zenafx-accent-text-on-solid',
+  true
+);
+export let accentTokens = new IntentTokens(
+  accentFillGhost,
+  accentFillSubtle,
+  accentFillSoft,
+  accentFillSolid,
+  accentFillSolidHover,
+  accentFillSolidActive,
+  accentStrokeSubtle,
+  accentStrokeStrong,
+  accentText,
+  accentTextOnSolid
+);
+
+// Neutral intent
+export let neutralFillGhost = colorProperty('zenafx-neutral-fill-ghost', true);
+export let neutralFillSubtle = colorProperty(
+  'zenafx-neutral-fill-subtle',
+  true
+);
+export let neutralFillSoft = colorProperty('zenafx-neutral-fill-soft', true);
+export let neutralFillSolid = colorProperty('zenafx-neutral-fill-solid', true);
+export let neutralFillSolidHover = colorProperty(
+  'zenafx-neutral-fill-solid-hover',
+  true
+);
+export let neutralFillSolidActive = colorProperty(
+  'zenafx-neutral-fill-solid-active',
+  true
+);
+export let neutralStrokeSubtle = colorProperty(
+  'zenafx-neutral-stroke-subtle',
+  true
+);
+export let neutralStrokeStrong = colorProperty(
+  'zenafx-neutral-stroke-strong',
+  true
+);
+export let neutralText = colorProperty('zenafx-neutral-text', true);
+export let neutralTextOnSolid = colorProperty(
+  'zenafx-neutral-text-on-solid',
+  true
+);
+export let neutralTokens = new IntentTokens(
+  neutralFillGhost,
+  neutralFillSubtle,
+  neutralFillSoft,
+  neutralFillSolid,
+  neutralFillSolidHover,
+  neutralFillSolidActive,
+  neutralStrokeSubtle,
+  neutralStrokeStrong,
+  neutralText,
+  neutralTextOnSolid
+);
+
+// Success intent
+export let successFillGhost = colorProperty('zenafx-success-fill-ghost', true);
+export let successFillSubtle = colorProperty(
+  'zenafx-success-fill-subtle',
+  true
+);
+export let successFillSoft = colorProperty('zenafx-success-fill-soft', true);
+export let successFillSolid = colorProperty('zenafx-success-fill-solid', true);
+export let successFillSolidHover = colorProperty(
+  'zenafx-success-fill-solid-hover',
+  true
+);
+export let successFillSolidActive = colorProperty(
+  'zenafx-success-fill-solid-active',
+  true
+);
+export let successStrokeSubtle = colorProperty(
+  'zenafx-success-stroke-subtle',
+  true
+);
+export let successStrokeStrong = colorProperty(
+  'zenafx-success-stroke-strong',
+  true
+);
+export let successText = colorProperty('zenafx-success-text', true);
+export let successTextOnSolid = colorProperty(
+  'zenafx-success-text-on-solid',
+  true
+);
+export let successTokens = new IntentTokens(
+  successFillGhost,
+  successFillSubtle,
+  successFillSoft,
+  successFillSolid,
+  successFillSolidHover,
+  successFillSolidActive,
+  successStrokeSubtle,
+  successStrokeStrong,
+  successText,
+  successTextOnSolid
+);
+
+// Warning intent
+export let warningFillGhost = colorProperty('zenafx-warning-fill-ghost', true);
+export let warningFillSubtle = colorProperty(
+  'zenafx-warning-fill-subtle',
+  true
+);
+export let warningFillSoft = colorProperty('zenafx-warning-fill-soft', true);
+export let warningFillSolid = colorProperty('zenafx-warning-fill-solid', true);
+export let warningFillSolidHover = colorProperty(
+  'zenafx-warning-fill-solid-hover',
+  true
+);
+export let warningFillSolidActive = colorProperty(
+  'zenafx-warning-fill-solid-active',
+  true
+);
+export let warningStrokeSubtle = colorProperty(
+  'zenafx-warning-stroke-subtle',
+  true
+);
+export let warningStrokeStrong = colorProperty(
+  'zenafx-warning-stroke-strong',
+  true
+);
+export let warningText = colorProperty('zenafx-warning-text', true);
+export let warningTextOnSolid = colorProperty(
+  'zenafx-warning-text-on-solid',
+  true
+);
+export let warningTokens = new IntentTokens(
+  warningFillGhost,
+  warningFillSubtle,
+  warningFillSoft,
+  warningFillSolid,
+  warningFillSolidHover,
+  warningFillSolidActive,
+  warningStrokeSubtle,
+  warningStrokeStrong,
+  warningText,
+  warningTextOnSolid
+);
+
+// Danger intent
+export let dangerFillGhost = colorProperty('zenafx-danger-fill-ghost', true);
+export let dangerFillSubtle = colorProperty('zenafx-danger-fill-subtle', true);
+export let dangerFillSoft = colorProperty('zenafx-danger-fill-soft', true);
+export let dangerFillSolid = colorProperty('zenafx-danger-fill-solid', true);
+export let dangerFillSolidHover = colorProperty(
+  'zenafx-danger-fill-solid-hover',
+  true
+);
+export let dangerFillSolidActive = colorProperty(
+  'zenafx-danger-fill-solid-active',
+  true
+);
+export let dangerStrokeSubtle = colorProperty(
+  'zenafx-danger-stroke-subtle',
+  true
+);
+export let dangerStrokeStrong = colorProperty(
+  'zenafx-danger-stroke-strong',
+  true
+);
+export let dangerText = colorProperty('zenafx-danger-text', true);
+export let dangerTextOnSolid = colorProperty(
+  'zenafx-danger-text-on-solid',
+  true
+);
+export let dangerTokens = new IntentTokens(
+  dangerFillGhost,
+  dangerFillSubtle,
+  dangerFillSoft,
+  dangerFillSolid,
+  dangerFillSolidHover,
+  dangerFillSolidActive,
+  dangerStrokeSubtle,
+  dangerStrokeStrong,
+  dangerText,
+  dangerTextOnSolid
+);
+
+// Item selection and list/tree/tab states
+export let itemBgHover = colorProperty('zenafx-item-bg-hover', true);
+export let itemBgSelected = colorProperty('zenafx-item-bg-selected', true);
+export let itemBgSelectedUnfocused = colorProperty(
+  'zenafx-item-bg-selected-unfocused',
+  true
+);
+export let itemBgActive = colorProperty('zenafx-item-bg-active', true);
+export let itemTextSelected = colorProperty('zenafx-item-text-selected', true);
+
+// Typography tokens
+export let fontSans = stringProperty('zenafx-font-sans', true);
+export let fontMono = stringProperty('zenafx-font-mono', true);
+export let fontSizeXs = numberProperty('zenafx-font-size-xs', true);
+export let fontSizeSm = numberProperty('zenafx-font-size-sm', true);
+export let fontSizeMd = numberProperty('zenafx-font-size-md', true);
+export let fontSizeLg = numberProperty('zenafx-font-size-lg', true);
+export let fontSizeXl = numberProperty('zenafx-font-size-xl', true);
+export let fontSize2xl = numberProperty('zenafx-font-size-2xl', true);
+export let fontSize3xl = numberProperty('zenafx-font-size-3xl', true);
+export let fontWeightRegular = numberProperty(
+  'zenafx-font-weight-regular',
+  true
+);
+export let fontWeightMedium = numberProperty('zenafx-font-weight-medium', true);
+export let fontWeightSemibold = numberProperty(
+  'zenafx-font-weight-semibold',
+  true
+);
+export let fontWeightBold = numberProperty('zenafx-font-weight-bold', true);
+export let lineHeightTight = numberProperty('zenafx-line-height-tight', true);
+export let lineHeightNormal = numberProperty('zenafx-line-height-normal', true);
+export let lineHeightRelaxed = numberProperty(
+  'zenafx-line-height-relaxed',
+  true
+);
+
+// 4px spacing grid (`space1` = 4px .. `space12` = 48px)
+export let space1 = numberProperty('zenafx-space-1', true);
+export let space2 = numberProperty('zenafx-space-2', true);
+export let space3 = numberProperty('zenafx-space-3', true);
+export let space4 = numberProperty('zenafx-space-4', true);
+export let space5 = numberProperty('zenafx-space-5', true);
+export let space6 = numberProperty('zenafx-space-6', true);
+export let space7 = numberProperty('zenafx-space-7', true);
+export let space8 = numberProperty('zenafx-space-8', true);
+export let space9 = numberProperty('zenafx-space-9', true);
+export let space10 = numberProperty('zenafx-space-10', true);
+export let space11 = numberProperty('zenafx-space-11', true);
+export let space12 = numberProperty('zenafx-space-12', true);
+
+// Corner radii and hairline stroke width
+export let radiusSm = numberProperty('zenafx-radius-sm', true);
+export let radiusMd = numberProperty('zenafx-radius-md', true);
+export let radiusLg = numberProperty('zenafx-radius-lg', true);
+export let radiusXl = numberProperty('zenafx-radius-xl', true);
+export let radiusFull = numberProperty('zenafx-radius-full', true);
+export let borderWidth = numberProperty('zenafx-border-width', true);
+
+// Motion timing tokens (milliseconds)
+export let motionDurationFast = numberProperty(
+  'zenafx-motion-duration-fast',
+  true
+);
+export let motionDurationNormal = numberProperty(
+  'zenafx-motion-duration-normal',
+  true
+);
+
+// Elevation shadow specs and reusable box-shadow / focus-ring styles
+export let shadowNone: ShadowSpec = {
+  offsetX: 0.0,
+  offsetY: 0.0,
+  blur: 0.0,
+  spread: 0.0,
+  color: transparent
+};
+
+export let shadowSmLight: ShadowSpec = {
+  offsetX: 0.0,
+  offsetY: 1.0,
+  blur: 2.0,
+  spread: 0.0,
+  color: withAlpha(black, 0.08)
+};
+
+export let shadowMdLight: ShadowSpec = {
+  offsetX: 0.0,
+  offsetY: 3.0,
+  blur: 8.0,
+  spread: 0.0,
+  color: withAlpha(black, 0.12)
+};
+
+export let shadowLgLight: ShadowSpec = {
+  offsetX: 0.0,
+  offsetY: 8.0,
+  blur: 20.0,
+  spread: 0.0,
+  color: withAlpha(black, 0.18)
+};
+
+export let shadowSmDark: ShadowSpec = {
+  offsetX: 0.0,
+  offsetY: 1.0,
+  blur: 3.0,
+  spread: 0.0,
+  color: withAlpha(black, 0.30)
+};
+
+export let shadowMdDark: ShadowSpec = {
+  offsetX: 0.0,
+  offsetY: 4.0,
+  blur: 10.0,
+  spread: 0.0,
+  color: withAlpha(black, 0.40)
+};
+
+export let shadowLgDark: ShadowSpec = {
+  offsetX: 0.0,
+  offsetY: 10.0,
+  blur: 24.0,
+  spread: 0.0,
+  color: withAlpha(black, 0.52)
+};
+
+/** Subtle elevation shadow style adapting to dark and high-contrast modes. */
+export let shadowSm = Style {
+  shadow: shadowSmLight,
+
+  When(prefersDark) { shadow: shadowSmDark }
+  When(prefersHighContrast) { shadow: shadowNone }
+};
+
+/** Medium elevation shadow style for cards, popovers, and dropdown menus. */
+export let shadowMd = Style {
+  shadow: shadowMdLight,
+
+  When(prefersDark) { shadow: shadowMdDark }
+  When(prefersHighContrast) { shadow: shadowNone }
+};
+
+/** Deep elevation shadow style for modal dialogs and command palettes. */
+export let shadowLg = Style {
+  shadow: shadowLgLight,
+
+  When(prefersDark) { shadow: shadowLgDark }
+  When(prefersHighContrast) { shadow: shadowNone }
+};
+
+/** External focus ring style driven by Tier 2 `focusRingWidth`/`borderFocus`/`focusRingOffset`. */
+export let focusRingStyle = Style {
+  When(focused) {
+    useProp(outlineWidthProp, focusRingWidth)
+    useProp(outlineColorProp, borderFocus)
+    useProp(outlineOffsetProp, focusRingOffset)
+  }
+};
+
+/** Subtle 1px hairline border style driven by Tier 2 `borderWidth`/`borderSubtle`. */
+export let hairlineBorderStyle = Style {
+  useProp(borderWidthProp, borderWidth)
+  useProp(borderColorProp, borderSubtle)
+};
+
+/** Customization options accepted by `createTheme`. */
+export type ThemeOptions = {mode?: ThemeMode, accent?: ColorScale, neutral?: ColorScale, density?: Density, radiusScale?: f32, fontSans?: String, fontMono?: String, reducedMotion?: boolean};
+
+function clampRadiusScale(scale: f32): f32 {
+  if (scale < 0.0) {
+    return 0.0;
+  }
+  if (scale > 2.5) {
+    return 2.5;
+  }
+  return scale;
+}
+
+function isDarkMode(mode: ThemeMode): boolean {
+  return match (mode) {
+    case ThemeMode.Dark: true
+    case ThemeMode.HighContrastDark: true
+    case ThemeMode.Light: false
+    case ThemeMode.HighContrastLight: false
+  };
+}
+
+function isHighContrastMode(mode: ThemeMode): boolean {
+  return match (mode) {
+    case ThemeMode.HighContrastLight: true
+    case ThemeMode.HighContrastDark: true
+    case ThemeMode.Light: false
+    case ThemeMode.Dark: false
+  };
+}
+
+/**
+ * Build a theme `Style` binding every Tier 2 color token from `palette`.
+ *
+ * When `inheritPlatform` is `true`, `accentFillSolid` and `borderFocus` default
+ * to `platformAccentColor` and `platformFocusRingColor` via `useProp` so host OS
+ * or parent overrides flow into components automatically.
+ */
+export function colorStyleFromPalette(palette: SemanticPalette, inheritPlatform: boolean = false): Style {
+  let hc = isHighContrastMode(palette.mode);
+  let ringWidth: f32 = if (hc) 3.0 else 2.0;
+  let ringOffset: f32 = 2.0;
+  let hairline: f32 = if (hc) 1.5 else 1.0;
+  let scheme = if (isDarkMode(palette.mode)) {
+    colorSchemeDark;
+  } else {
+    colorSchemeLight;
+  };
+
+  let accentAndFocus = if (inheritPlatform) {
+    Style {
+      useProp(accentFillSolid, platformAccentColor, true)
+      useProp(borderFocus, platformFocusRingColor, true)
+    };
+  } else {
+    Style {
+      accentFillSolid => palette.accent.fillSolid,
+      borderFocus => palette.borderFocus,
+      platformAccentColor => palette.accent.fillSolid,
+      platformFocusRingColor => palette.borderFocus
+    };
+  };
+
+  return Style {
+    ...accentAndFocus,
+    platformColorScheme => scheme,
+    surfaceCanvas => palette.surfaceCanvas,
+    surfaceChrome => palette.surfaceChrome,
+    surfaceRaised => palette.surfaceRaised,
+    surfaceSunken => palette.surfaceSunken,
+    surfaceOverlay => palette.surfaceOverlay,
+    surfaceScrim => palette.surfaceScrim,
+    textPrimary => palette.textPrimary,
+    textSecondary => palette.textSecondary,
+    textMuted => palette.textMuted,
+    textDisabled => palette.textDisabled,
+    textInverse => palette.textInverse,
+    textLink => palette.textLink,
+    textLinkHover => palette.textLinkHover,
+    borderSubtle => palette.borderSubtle,
+    borderDefault => palette.borderDefault,
+    borderStrong => palette.borderStrong,
+    focusRingWidth => ringWidth,
+    focusRingOffset => ringOffset,
+    borderWidth => hairline,
+    accentFillGhost => palette.accent.fillGhost,
+    accentFillSubtle => palette.accent.fillSubtle,
+    accentFillSoft => palette.accent.fillSoft,
+    accentFillSolidHover => palette.accent.fillSolidHover,
+    accentFillSolidActive => palette.accent.fillSolidActive,
+    accentStrokeSubtle => palette.accent.strokeSubtle,
+    accentStrokeStrong => palette.accent.strokeStrong,
+    accentText => palette.accent.text,
+    accentTextOnSolid => palette.accent.textOnSolid,
+    neutralFillGhost => palette.neutral.fillGhost,
+    neutralFillSubtle => palette.neutral.fillSubtle,
+    neutralFillSoft => palette.neutral.fillSoft,
+    neutralFillSolid => palette.neutral.fillSolid,
+    neutralFillSolidHover => palette.neutral.fillSolidHover,
+    neutralFillSolidActive => palette.neutral.fillSolidActive,
+    neutralStrokeSubtle => palette.neutral.strokeSubtle,
+    neutralStrokeStrong => palette.neutral.strokeStrong,
+    neutralText => palette.neutral.text,
+    neutralTextOnSolid => palette.neutral.textOnSolid,
+    successFillGhost => palette.success.fillGhost,
+    successFillSubtle => palette.success.fillSubtle,
+    successFillSoft => palette.success.fillSoft,
+    successFillSolid => palette.success.fillSolid,
+    successFillSolidHover => palette.success.fillSolidHover,
+    successFillSolidActive => palette.success.fillSolidActive,
+    successStrokeSubtle => palette.success.strokeSubtle,
+    successStrokeStrong => palette.success.strokeStrong,
+    successText => palette.success.text,
+    successTextOnSolid => palette.success.textOnSolid,
+    warningFillGhost => palette.warning.fillGhost,
+    warningFillSubtle => palette.warning.fillSubtle,
+    warningFillSoft => palette.warning.fillSoft,
+    warningFillSolid => palette.warning.fillSolid,
+    warningFillSolidHover => palette.warning.fillSolidHover,
+    warningFillSolidActive => palette.warning.fillSolidActive,
+    warningStrokeSubtle => palette.warning.strokeSubtle,
+    warningStrokeStrong => palette.warning.strokeStrong,
+    warningText => palette.warning.text,
+    warningTextOnSolid => palette.warning.textOnSolid,
+    dangerFillGhost => palette.danger.fillGhost,
+    dangerFillSubtle => palette.danger.fillSubtle,
+    dangerFillSoft => palette.danger.fillSoft,
+    dangerFillSolid => palette.danger.fillSolid,
+    dangerFillSolidHover => palette.danger.fillSolidHover,
+    dangerFillSolidActive => palette.danger.fillSolidActive,
+    dangerStrokeSubtle => palette.danger.strokeSubtle,
+    dangerStrokeStrong => palette.danger.strokeStrong,
+    dangerText => palette.danger.text,
+    dangerTextOnSolid => palette.danger.textOnSolid,
+    itemBgHover => palette.itemBgHover,
+    itemBgSelected => palette.itemBgSelected,
+    itemBgSelectedUnfocused => palette.itemBgSelectedUnfocused,
+    itemBgActive => palette.itemBgActive,
+    itemTextSelected => palette.itemTextSelected,
+
+    useProp(textColorProp, textPrimary)
+  };
+}
+
+/**
+ * Build typography, spacing, radius, and motion declarations for a theme,
+ * collapsing motion durations to `0` when `prefersReducedMotion` is active.
+ */
+export function scaleStyle(radiusScale: f32 = 1.0, sans: String = defaultFontSans, mono: String = defaultFontMono, reducedMotion: boolean = false): Style {
+  let rs = clampRadiusScale(radiusScale);
+  let fast: f32 = if (reducedMotion) 0.0 else 120.0;
+  let normal: f32 = if (reducedMotion) 0.0 else 200.0;
+  return Style {
+    fontSans => sans,
+    fontMono => mono,
+    fontSizeXs => 11.0 as f32,
+    fontSizeSm => 12.0 as f32,
+    fontSizeMd => 14.0 as f32,
+    fontSizeLg => 16.0 as f32,
+    fontSizeXl => 20.0 as f32,
+    fontSize2xl => 24.0 as f32,
+    fontSize3xl => 32.0 as f32,
+    fontWeightRegular => 400.0 as f32,
+    fontWeightMedium => 500.0 as f32,
+    fontWeightSemibold => 600.0 as f32,
+    fontWeightBold => 700.0 as f32,
+    lineHeightTight => 1.25 as f32,
+    lineHeightNormal => 1.45 as f32,
+    lineHeightRelaxed => 1.65 as f32,
+    space1 => 4.0 as f32,
+    space2 => 8.0 as f32,
+    space3 => 12.0 as f32,
+    space4 => 16.0 as f32,
+    space5 => 20.0 as f32,
+    space6 => 24.0 as f32,
+    space7 => 28.0 as f32,
+    space8 => 32.0 as f32,
+    space9 => 36.0 as f32,
+    space10 => 40.0 as f32,
+    space11 => 44.0 as f32,
+    space12 => 48.0 as f32,
+    radiusSm => (4.0 as f32) * rs,
+    radiusMd => (6.0 as f32) * rs,
+    radiusLg => (8.0 as f32) * rs,
+    radiusXl => (12.0 as f32) * rs,
+    radiusFull => 9999.0 as f32,
+    motionDurationFast => fast,
+    motionDurationNormal => normal,
+
+    When(
+      prefersReducedMotion
+    ) { motionDurationFast => 0.0 as f32, motionDurationNormal => 0.0 as f32 }
+  };
+}
+
+/** Combine a precomputed `SemanticPalette`, density, and scale metrics into one `Style`. */
+export function themeFromPalette(palette: SemanticPalette, density: Density = Density.Comfortable, radiusScale: f32 = 1.0, sans: String = defaultFontSans, mono: String = defaultFontMono, reducedMotion: boolean = false, inheritPlatform: boolean = false): Style {
+  let colors = colorStyleFromPalette(palette, inheritPlatform);
+  let scales = scaleStyle(radiusScale, sans, mono, reducedMotion);
+  let dens = densityStyle(density);
+  return Style { ...scales, ...dens, ...colors };
+}
+
+/** Create a complete Tier 2 theme `Style` with optional mode, hue, density, and radius overrides. */
+export function createTheme(options: ThemeOptions = {}): Style {
+  let mode = if (let {mode as v} = options) v else ThemeMode.Light;
+  let accent = if (let {accent as v} = options) v else blue;
+  let hasCustomAccent = if (let {accent: _} = options) true else false;
+  let neutral = if (let {neutral as v} = options) v else defaultNeutral;
+  let density = if (let {density as v} = options) v else Density.Comfortable;
+  let radiusScale: f32 = if (let {radiusScale as v} = options) v else 1.0;
+  let sans = if (let {fontSans as v} = options) v else defaultFontSans;
+  let mono = if (let {fontMono as v} = options) v else defaultFontMono;
+  let reducedMotion = if (let {reducedMotion as v} = options) v else false;
+  let inheritPlatform = !hasCustomAccent && !isHighContrastMode(mode);
+  let palette = buildSemanticPalette(mode, accent, neutral);
+  return themeFromPalette(
+    palette,
+    density,
+    radiusScale,
+    sans,
+    mono,
+    reducedMotion,
+    inheritPlatform
+  );
+}
+
+function buildSystemTheme() {
+  let lightBase = themeFromPalette(
+    lightPalette,
+    Density.Comfortable,
+    1.0,
+    defaultFontSans,
+    defaultFontMono,
+    false,
+    true
+  );
+  let darkColors = colorStyleFromPalette(darkPalette, true);
+  let hcLightColors = colorStyleFromPalette(highContrastLightPalette, false);
+  let hcDarkColors = colorStyleFromPalette(highContrastDarkPalette, false);
+
+  let rules = new GrowableArray<CompiledRule>();
+  for (let r in lightBase.condRules) {
+    rules.push(r);
+  }
+  rules.push(
+    new CompiledRule(some(toCondition(prefersDark)), {}, darkColors.custom)
+  );
+  rules.push(
+    new CompiledRule(
+      some(toCondition(prefersHighContrast)),
+      {},
+      hcLightColors.custom
+    )
+  );
+  rules.push(
+    new CompiledRule(
+      some(all([prefersDark, prefersHighContrast])),
+      {},
+      hcDarkColors.custom
+    )
+  );
+  return new Style(lightBase.decls, lightBase.custom, rules);
+}
+
+/**
+ * Default light theme (`blue` accent, `neutral` grays, `comfortable` density),
+ * inheriting `platformAccentColor` and `platformFocusRingColor` when not overridden.
+ */
+export let lightTheme = themeFromPalette(
+  lightPalette,
+  Density.Comfortable,
+  1.0,
+  defaultFontSans,
+  defaultFontMono,
+  false,
+  true
+);
+
+/**
+ * Default dark theme (`blue` accent, `neutral` grays, `comfortable` density),
+ * inheriting `platformAccentColor` and `platformFocusRingColor` when not overridden.
+ */
+export let darkTheme = themeFromPalette(
+  darkPalette,
+  Density.Comfortable,
+  1.0,
+  defaultFontSans,
+  defaultFontMono,
+  false,
+  true
+);
+
+/** High-contrast light theme targeting WCAG AAA contrast across all semantic roles. */
+export let highContrastLightTheme = themeFromPalette(highContrastLightPalette);
+
+/** High-contrast dark theme targeting WCAG AAA contrast across all semantic roles. */
+export let highContrastDarkTheme = themeFromPalette(highContrastDarkPalette);
+
+/**
+ * Adaptive system theme driven by host environment facts (`prefersDark`,
+ * `prefersHighContrast`, `prefersReducedMotion`) and platform standard
+ * inheriting properties (`platformAccentColor`, `platformFocusRingColor`).
+ */
+export let systemTheme = buildSystemTheme();

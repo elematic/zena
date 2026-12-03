@@ -1,0 +1,611 @@
+/**
+ * Syntax-highlighted code block view (`CodeBlock`) rendering `syntax.zena`
+ * tokens onto a single `Text` node via `TextSpan`s with zero per-token child
+ * boxes, optional language badge, and copy action button.
+ */
+
+import {StyleValue, StyleValueKeyword, watchProperty} from 'zenafx:host/style';
+import {Option, Some, none, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {Stream} from 'zena:stream';
+import {
+  Align,
+  Answer,
+  Axis,
+  Color,
+  Cursor,
+  KeyAnswer,
+  Overflow,
+  Role,
+  Style,
+  TemplateInstance,
+  Text,
+  TextSpan,
+  View,
+  When,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  colorSchemeDark,
+  cornerRadiusProp,
+  focused,
+  full,
+  gte,
+  hovered,
+  lte,
+  platformColorScheme,
+  prefersDark,
+  pressed,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+  Box,
+} from '../../ui.zena';
+import {SyntaxTokenKind, tokenizeByName} from '../../syntax.zena';
+import {
+  amber,
+  blue,
+  green,
+  indigo,
+  neutral,
+  purple,
+  red,
+  teal,
+} from '../../tokens/palette.zena';
+import {controlHeightMd} from '../../tokens/density.zena';
+import {
+  borderSubtle,
+  borderWidth,
+  defaultFontMono,
+  focusRingStyle,
+  fontSizeSm,
+  fontSizeXs,
+  itemBgActive,
+  itemBgHover,
+  radiusMd,
+  radiusSm,
+  surfaceChrome,
+  surfaceSunken,
+  textMuted,
+  textPrimary,
+  textSecondary,
+} from '../../tokens/theme.zena';
+import {Icon, IconSize} from '../media/icon.zena';
+import {iconCheck, iconCopy} from '../../icons/paths.zena';
+
+/** Concrete syntax token color palette used to build `TextSpan`s for `CodeBlock`. */
+export class SyntaxPalette(keyword: Color, typeName: Color, string: Color, number: Color, comment: Color, operator: Color, punctuation: Color, property: Color, heading: Color, code: Color, link: Color)
+
+/** Light-mode syntax highlighting palette calibrated for WCAG AA on `surfaceSunken`. */
+export let lightSyntaxPalette = new SyntaxPalette(
+  purple.s700,
+  teal.s700,
+  green.s700,
+  amber.s700,
+  neutral.s500,
+  neutral.s700,
+  neutral.s600,
+  blue.s700,
+  indigo.s700,
+  teal.s800,
+  blue.s600
+);
+
+/** Dark-mode syntax highlighting palette calibrated for WCAG AA on `surfaceSunken`. */
+export let darkSyntaxPalette = new SyntaxPalette(
+  purple.s300,
+  teal.s300,
+  green.s300,
+  amber.s300,
+  neutral.s400,
+  neutral.s300,
+  neutral.s400,
+  blue.s300,
+  indigo.s300,
+  teal.s200,
+  blue.s400
+);
+
+/** Convert `syntax.zena` tokens for `source` into single-node `TextSpan`s. */
+export function syntaxSpansToTextSpans(source: String, language: String, palette: SyntaxPalette): GrowableArray<TextSpan> {
+  let out = new GrowableArray<TextSpan>();
+  if (source.isEmpty || language.trim().isEmpty) {
+    return out;
+  }
+  let tokens = tokenizeByName(source, language);
+  for (let tok in tokens) {
+    let span: TextSpan | null = match (tok.kind) {
+      case SyntaxTokenKind.Keyword: new TextSpan(
+        tok.start as u32,
+        tok.end as u32,
+        some(palette.keyword),
+        some(600 as u16),
+        none,
+        none,
+        none,
+        none
+      )
+      case SyntaxTokenKind.Type: new TextSpan(
+        tok.start as u32,
+        tok.end as u32,
+        some(palette.typeName),
+        none,
+        none,
+        none,
+        none,
+        none
+      )
+      case SyntaxTokenKind.String: new TextSpan(
+        tok.start as u32,
+        tok.end as u32,
+        some(palette.string),
+        none,
+        none,
+        none,
+        none,
+        none
+      )
+      case SyntaxTokenKind.Number: new TextSpan(
+        tok.start as u32,
+        tok.end as u32,
+        some(palette.number),
+        none,
+        none,
+        none,
+        none,
+        none
+      )
+      case SyntaxTokenKind.Comment: new TextSpan(
+        tok.start as u32,
+        tok.end as u32,
+        some(palette.comment),
+        none,
+        some(true),
+        none,
+        none,
+        none
+      )
+      case SyntaxTokenKind.Operator: new TextSpan(
+        tok.start as u32,
+        tok.end as u32,
+        some(palette.operator),
+        none,
+        none,
+        none,
+        none,
+        none
+      )
+      case SyntaxTokenKind.Punctuation: new TextSpan(
+        tok.start as u32,
+        tok.end as u32,
+        some(palette.punctuation),
+        none,
+        none,
+        none,
+        none,
+        none
+      )
+      case SyntaxTokenKind.Property: new TextSpan(
+        tok.start as u32,
+        tok.end as u32,
+        some(palette.property),
+        none,
+        none,
+        none,
+        none,
+        none
+      )
+      case SyntaxTokenKind.Heading: new TextSpan(
+        tok.start as u32,
+        tok.end as u32,
+        some(palette.heading),
+        some(700 as u16),
+        none,
+        none,
+        none,
+        none
+      )
+      case SyntaxTokenKind.Bold: new TextSpan(
+        tok.start as u32,
+        tok.end as u32,
+        none,
+        some(700 as u16),
+        none,
+        none,
+        none,
+        none
+      )
+      case SyntaxTokenKind.Italic: new TextSpan(
+        tok.start as u32,
+        tok.end as u32,
+        none,
+        none,
+        some(true),
+        none,
+        none,
+        none
+      )
+      case SyntaxTokenKind.Code: new TextSpan(
+        tok.start as u32,
+        tok.end as u32,
+        some(palette.code),
+        none,
+        none,
+        none,
+        none,
+        none
+      )
+      case SyntaxTokenKind.Link: new TextSpan(
+        tok.start as u32,
+        tok.end as u32,
+        some(palette.link),
+        none,
+        none,
+        none,
+        some(true),
+        none
+      )
+      case SyntaxTokenKind.Identifier: null
+    };
+    if (span != null) {
+      out.push(span);
+    }
+  }
+  return out;
+}
+
+async function pumpColorScheme(stream: Stream<Option<StyleValue>>, onUpdate: (hasScheme: boolean, isDark: boolean) => void, isDisposed: () => boolean): Future<void> {
+  for await (let opt in stream) {
+    if (isDisposed()) {
+      break;
+    }
+    if (let Some {value} = opt) {
+      if (value is StyleValueKeyword) {
+        onUpdate(true, value.value == colorSchemeDark);
+      }
+    } else {
+      onUpdate(false, false);
+    }
+  }
+}
+
+let codeBlockContainerStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  shrink: 0.0,
+  overflow: Overflow.Hidden,
+
+  useProp(backgroundProp, surfaceSunken)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+};
+
+let codeHeaderStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  shrink: 0.0,
+  padding: { x: 12.0, y: 6.0 },
+  borderWidths: { top: 0.0, right: 0.0, bottom: 1.0, left: 0.0 },
+
+  useProp(backgroundProp, surfaceChrome)
+  useProp(borderColorProp, borderSubtle)
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 10.0, y: 4.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 14.0, y: 8.0 } }
+};
+
+let languageBadgeStyle = Style {
+  fontFamily: defaultFontMono,
+  fontWeight: 600,
+  shrink: 0.0,
+  unselectable: true,
+
+  useProp(textSizeProp, fontSizeXs)
+  useProp(textColorProp, textMuted)
+};
+
+let headerSpacerStyle = Style { grow: 1.0 };
+
+let copyButtonStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 5.0,
+  shrink: 0.0,
+  padding: { x: 8.0, y: 3.0 },
+  cursor: Cursor.Pointer,
+  unselectable: true,
+
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusSm)
+  useProp(textColorProp, textSecondary)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+    useProp(textColorProp, textPrimary)
+  }
+  When(pressed) {
+    useProp(backgroundProp, itemBgActive)
+  }
+  When(focused) {
+    ...focusRingStyle,
+
+    useProp(textColorProp, textPrimary)
+  }
+};
+
+let copyLabelStyle = Style {
+  fontWeight: 500,
+  shrink: 0.0,
+  unselectable: true,
+
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let codeBodyBoxStyle = Style {
+  width: full,
+  padding: { x: 14.0, y: 12.0 },
+  overflowX: Overflow.Scroll,
+  overflowY: Overflow.Clip,
+
+  When(lte(controlHeightMd, 30.0)) { padding: { x: 10.0, y: 8.0 } }
+  When(gte(controlHeightMd, 38.0)) { padding: { x: 16.0, y: 14.0 } }
+};
+
+let codeTextStyle = Style {
+  width: full,
+  fontFamily: defaultFontMono,
+  fontWeight: 400,
+  lineHeight: 1.5,
+
+  useProp(textSizeProp, fontSizeSm)
+  useProp(textColorProp, textPrimary)
+};
+
+/**
+ * Monospace sunken code block rendering `syntax.zena` tokens onto a single
+ * `Text` node via `TextSpan`s, with optional language badge and copy button.
+ */
+export class CodeBlock extends View {
+  @signal var #code: String;
+  @signal var #language: String;
+  @signal var #showHeader: boolean;
+  @signal var #dark: Option<boolean>;
+  @signal var #syntaxPalette: SyntaxPalette | null;
+  @signal var #style: Style | null;
+  @signal var #copied: boolean = false;
+  @signal var #inferredDark: boolean = false;
+  var #hasScheme: boolean = false;
+  var #disposed: boolean = false;
+  var #watchingScheme: boolean = false;
+  var #onCopy: ((code: String) => void) | null;
+
+  new(code: String = '', language: String = '', showHeader: boolean = true, onCopy: ((code: String) => void) | null = null, dark: Option<boolean> = none, syntaxPalette: SyntaxPalette | null = null, style: Style | null = null) : #code = code, #language = language, #showHeader = showHeader, #onCopy = onCopy, #dark = dark, #syntaxPalette = syntaxPalette, #style = style, super() {}
+
+  /** Source code displayed in the block. */
+  code: String {
+    get {
+      return this.#code;
+    }
+    set(v) {
+      this.#code = v;
+      this.#copied = false;
+    }
+  }
+
+  /** Language identifier passed to `syntax.zena` (`'zena'`, `'json'`, `'markdown'`, etc.). */
+  language: String {
+    get {
+      return this.#language;
+    }
+    set(v) {
+      this.#language = v;
+    }
+  }
+
+  /** Whether to show the header bar when a language or copy handler is present. */
+  showHeader: boolean {
+    get {
+      return this.#showHeader;
+    }
+    set(v) {
+      this.#showHeader = v;
+    }
+  }
+
+  /** Optional explicit dark-mode override for syntax colors; `none` tracks theme/host. */
+  dark: Option<boolean> {
+    get {
+      return this.#dark;
+    }
+    set(v) {
+      this.#dark = v;
+    }
+  }
+
+  /** Optional custom `SyntaxPalette` overriding the built-in light/dark palettes. */
+  syntaxPalette: SyntaxPalette | null {
+    get {
+      return this.#syntaxPalette;
+    }
+    set(v) {
+      this.#syntaxPalette = v;
+    }
+  }
+
+  /** Optional extra `Style` merged onto the outer code block box. */
+  style: Style | null {
+    get {
+      return this.#style;
+    }
+    set(v) {
+      this.#style = v;
+    }
+  }
+
+  /** Optional callback invoked with the code string when Copy is triggered. */
+  onCopy: ((code: String) => void) | null {
+    get {
+      return this.#onCopy;
+    }
+    set(v) {
+      this.#onCopy = v;
+    }
+  }
+
+  /** Whether the copy button currently shows the copied confirmation state. */
+  copied: boolean {
+    get {
+      return this.#copied;
+    }
+    set(v) {
+      this.#copied = v;
+    }
+  }
+
+  refresh(): void {
+    super.refresh();
+    if (!this.#watchingScheme) {
+      this.#watchingScheme = true;
+      let node = this.hostNode();
+      if (node != null) {
+        let stream = watchProperty(
+          node,
+          0 as u32,
+          platformColorScheme.hostKey()
+        );
+        pumpColorScheme(
+          stream,
+          (hasScheme, isDark) => {
+            this.#hasScheme = hasScheme;
+            if (hasScheme) {
+              this.#inferredDark = isDark;
+            }
+          },
+          () => this.#disposed
+        );
+      }
+      this.watchCondition(
+        0 as u32,
+        prefersDark,
+        (holds) => {
+          if (!this.#hasScheme) {
+            this.#inferredDark = holds;
+          }
+        }
+      );
+    }
+  }
+
+  dispose(): void {
+    this.#disposed = true;
+    super.dispose();
+  }
+
+  #effectiveContainerStyle(): Style {
+    let extra = this.#style;
+    if (extra != null) {
+      return Style { ...codeBlockContainerStyle, ...extra };
+    }
+    return codeBlockContainerStyle;
+  }
+
+  #resolvedPalette(): SyntaxPalette {
+    let explicit = this.#syntaxPalette;
+    if (explicit != null) {
+      return explicit;
+    }
+    let isDark = if (let Some {value} = this.#dark) {
+      value;
+    } else {
+      this.#inferredDark;
+    };
+    return if (isDark) darkSyntaxPalette else lightSyntaxPalette;
+  }
+
+  #buildSpans(): Array<TextSpan> {
+    return syntaxSpansToTextSpans(
+      this.#code,
+      this.#language,
+      this.#resolvedPalette()
+    );
+  }
+
+  #triggerCopy(): void {
+    let cb = this.#onCopy;
+    if (cb != null) {
+      this.#copied = true;
+      cb(this.#code);
+    }
+  }
+
+  #hasHeaderBar(): boolean {
+    if (!this.#showHeader) {
+      return false;
+    }
+    return !this.#language.trim().isEmpty || this.#onCopy != null;
+  }
+
+  build(): TemplateInstance {
+    let hasCopy = this.#onCopy != null;
+    return @ui Box {
+      style: $(this.#effectiveContainerStyle()),
+
+      $(if (this.#hasHeaderBar()) {
+        @ui Box {
+          style: codeHeaderStyle,
+
+          $(if (!this.#language.trim().isEmpty) {
+            @ui Text($(this.#language)) { style: languageBadgeStyle };
+          } else {
+            null;
+          })
+          Box { style: headerSpacerStyle }
+          $(if (hasCopy) {
+            @ui Box {
+              style: copyButtonStyle,
+              focusable: true,
+              role: Role.Button,
+              ariaLabel: $(if (this.#copied) 'Copied code' else 'Copy code'),
+              onPointerDown: (event) => {
+                if (event.button == 0 as u8) {
+                  this.#triggerCopy();
+                  return Answer.StopPropagation;
+                }
+                return Answer.Pass;
+              },
+              onKey: (event) => {
+                if (event.down && (event.key == 'Enter' || event.key == ' ')) {
+                  this.#triggerCopy();
+                  return KeyAnswer.Used;
+                }
+                return KeyAnswer.Pass;
+              },
+
+              Icon {
+                icon: $(if (this.#copied) iconCheck else iconCopy),
+                size: IconSize.Xs
+              }
+              Text(
+                $(if (this.#copied) 'Copied' else 'Copy')
+              ) { style: copyLabelStyle }
+            };
+          } else {
+            null;
+          })
+        };
+      } else {
+        null;
+      })
+      Box {
+        style: codeBodyBoxStyle,
+
+        Text(
+          $(this.#code)
+        ) { style: codeTextStyle, spans: $(this.#buildSpans()) }
+      }
+    };
+  }
+}
