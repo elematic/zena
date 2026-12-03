@@ -2,15 +2,7 @@
   "locks": [],
   "scripts": {
     "build": {
-      "#": "The standalone Wasmtime host binary. Zebra caches target/release/zena-run (preserving its executable bit) across git worktrees so worktrees that do not edit Rust restore the binary without running Cargo.",
-      "command": "cargo build --release -p zena-run",
-      "clean": false,
-      "concurrencyGroup": "cargo",
-      "env": {
-        "ZENA_HOST_PLATFORM": {
-          "external": true
-        }
-      },
+      "#": "Two scripts for one build. `build:cargo` declares no inputs so it always runs (`cargo build --release -p zena-run`, ~0.25s when warm), guaranteeing target/release/zena-run exists on disk. This step fingerprints the Rust sources rather than target/release/zena-run's bytes — the compiled binary embeds worktree-specific paths (Nix RPATH, Cranelift OUT_DIR), which would otherwise give every git worktree a distinct fingerprint and bust downstream Zebra cache keys across worktrees.",
       "files": [
         "Cargo.toml",
         "src/**/*.rs",
@@ -21,10 +13,18 @@
         "../workspace-hack/build.rs",
         "../stdlib/zena/host-wit/*.wit",
         "../../Cargo.toml",
-        "../../Cargo.lock",
-        "../../flake.lock"
+        "../../Cargo.lock"
       ],
-      "output": ["../../target/release/zena-run"]
+      "dependencies": [
+        {
+          "script": "build:cargo",
+          "cascade": false
+        }
+      ]
+    },
+    "build:cargo": {
+      "#": "Always runs; `build` is what dependents read. See its comment.",
+      "command": "cargo build --release -p zena-run"
     },
     "test": {
       "#command": "--release reuses the dependency artifacts the build step produced instead of compiling wasmtime a second time in the dev profile.",

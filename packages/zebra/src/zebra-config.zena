@@ -21,6 +21,7 @@ import {
   ZENA_TEST_RULE_TYPE,
   ZenaTestRule,
   isCommentKey,
+  parseCacheOption,
   parseClean,
   parseDependency,
   parseEnv,
@@ -415,18 +416,14 @@ function parseStandardZebraScript(
   else
     true;
 
-  var cacheEnabled = true;
-  let rawCache = entry['cache'];
-  if (rawCache != null) {
-    if (!(rawCache is Box<boolean>)) {
-      throw new ConfigError(`script "${where}": cache must be a boolean`);
-    }
-    cacheEnabled = rawCache.value;
-    if (cacheEnabled && !trackedByInputs) {
-      throw new ConfigError(
-        `script "${where}": cache: true requires "files", "output", or a fileset dependency (use "files": [] if the command reads no files)`,
-      );
-    }
+  let (cacheEnabled, remoteCacheEnabled) = parseCacheOption(
+    where,
+    entry['cache'],
+  );
+  if (entry['cache'] != null && cacheEnabled && !trackedByInputs) {
+    throw new ConfigError(
+      `script "${where}": cache: true or "local" requires "files", "output", or a fileset dependency (use "files": [] if the command reads no files)`,
+    );
   }
 
   var locks = defaultLocks;
@@ -470,6 +467,7 @@ function parseStandardZebraScript(
     false,
     null,
     concurrencyGroup,
+    remoteCacheEnabled,
   );
 }
 

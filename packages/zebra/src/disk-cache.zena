@@ -368,20 +368,24 @@ export class DiskCache implements StepCache {
  *
  * `get` checks `local` first and queries `remote` only when `local` misses.
  * `put` writes `local` first so `.zebra/` holds the manifest and blobs before
- * `remote` uploads them.
+ * `remote` uploads them. Steps in `remoteExcludedSteps` (`"cache": "local"`)
+ * read and write only `local` and never touch `remote`.
  */
 export class TieredCache implements StepCache {
   #local: StepCache;
   #remote: StepCache;
   #uncachedSteps: HashSet<String>?;
+  #remoteExcludedSteps: HashSet<String>?;
 
   new(
     local: StepCache,
     remote: StepCache,
     uncachedSteps: HashSet<String>? = null,
+    remoteExcludedSteps: HashSet<String>? = null,
   ) : #local = local,
       #remote = remote,
-      #uncachedSteps = uncachedSteps;
+      #uncachedSteps = uncachedSteps,
+      #remoteExcludedSteps = remoteExcludedSteps;
 
   async get(step: StepKey, key: CacheKey): Future<OutputManifest?> {
     let uncached = this.#uncachedSteps;
@@ -389,7 +393,14 @@ export class TieredCache implements StepCache {
       return null;
     }
     let localHit = await this.#local.get(step, key);
-    return localHit ?? await this.#remote.get(step, key);
+    if (localHit != null) {
+      return localHit;
+    }
+    let remoteExcluded = this.#remoteExcludedSteps;
+    if (remoteExcluded != null && remoteExcluded.has(step.value)) {
+      return null;
+    }
+    return await this.#remote.get(step, key);
   }
 
   async put(step: StepKey, key: CacheKey, manifest: OutputManifest): Future<void> {
@@ -398,6 +409,10 @@ export class TieredCache implements StepCache {
       return;
     }
     await this.#local.put(step, key, manifest);
+    let remoteExcluded = this.#remoteExcludedSteps;
+    if (remoteExcluded != null && remoteExcluded.has(step.value)) {
+      return;
+    }
     await this.#remote.put(step, key, manifest);
   }
 }

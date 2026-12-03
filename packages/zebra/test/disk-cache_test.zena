@@ -5,6 +5,7 @@ import {exists, isFile, listDir, readFile, writeFile} from 'zena:fs';
 import {runWith} from 'zena:process';
 import {monotonic} from 'zena:time';
 import {RunResult, StepSource, Succeeded} from 'workflow/engine';
+import {StepCache} from 'workflow/cache';
 import {CacheKey, Fingerprint} from 'workflow/fingerprint';
 import {OutputEntry, OutputManifest} from 'workflow/manifest';
 import {StepKey} from 'workflow/step';
@@ -388,4 +389,103 @@ export let tests = suite('zebra shared disk cache', () => {
       await removeTreeIfExists(base);
     }
   });
+
+  test('cache: "local" uses local DiskCache and skips remote cache reads and writes', async () => {
+    let base = freshDir('local-only-cache');
+    try {
+      let ws = `${base}/ws`;
+      let sharedCache = `${base}/shared`;
+      await write(ws, 'in.txt', 'hello\n');
+      await write(
+        ws,
+        'zebra.json',
+        `{
+          "locks": [],
+          "scripts": {
+            "local-step": {
+              "command": "cp in.txt out-local.txt",
+              "files": ["in.txt"],
+              "output": ["out-local.txt"],
+              "cache": "local"
+            },
+            "remote-step": {
+              "command": "cp in.txt out-remote.txt",
+              "files": ["in.txt"],
+              "output": ["out-remote.txt"]
+            },
+            "all": {
+              "dependencies": ["local-step", "remote-step"]
+            }
+          }
+        }\n`,
+      );
+
+      let remoteGets = new GrowableArray<String>();
+      let remotePuts = new GrowableArray<String>();
+      let stubRemote = new RecordingRemoteCache(remoteGets, remotePuts);
+      let env = (name: String): String? =>
+        if (name == 'ZEBRA_CACHE_DIR') sharedCache else null;
+
+      let first = await buildTarget(ws, new ScriptRef('', 'all'), {
+        remoteCache: stubRemote,
+        lookupEnv: env,
+      });
+      isTrue(first.result.allSucceeded);
+      isTrue(sourceOf(first.result, ':local-step') == StepSource.Ran);
+      isTrue(sourceOf(first.result, ':remote-step') == StepSource.Ran);
+
+      // Only :remote-step (and :all, which has default cache: true) touched remote.
+      for (let step in remoteGets) {
+        isFalse(step == ':local-step');
+      }
+      for (let step in remotePuts) {
+        isFalse(step == ':local-step');
+      }
+      var sawRemotePut = false;
+      for (let step in remotePuts) {
+        if (step == ':remote-step') {
+          sawRemotePut = true;
+        }
+      }
+      isTrue(sawRemotePut);
+
+      // Delete workspace state + outputs and rebuild: :local-step still restores
+      // from the shared local DiskCache without contacting remote.
+      await removeTreeIfExists(`${ws}/.zebra`);
+      await removeTreeIfExists(`${ws}/out-local.txt`);
+      await removeTreeIfExists(`${ws}/out-remote.txt`);
+      let second = await buildTarget(ws, new ScriptRef('', 'all'), {
+        remoteCache: stubRemote,
+        lookupEnv: env,
+      });
+      isTrue(second.result.allSucceeded);
+      isTrue(sourceOf(second.result, ':local-step') == StepSource.Cache);
+      isTrue(sourceOf(second.result, ':remote-step') == StepSource.Cache);
+      equal(await readFile(`${ws}/out-local.txt`), 'hello\n');
+    } finally {
+      await removeTreeIfExists(base);
+    }
+  });
 });
+
+class RecordingRemoteCache implements StepCache {
+  #gets: GrowableArray<String>;
+  #puts: GrowableArray<String>;
+
+  new(gets: GrowableArray<String>, puts: GrowableArray<String>)
+    : #gets = gets,
+      #puts = puts;
+
+  async get(step: StepKey, key: CacheKey): Future<OutputManifest?> {
+    this.#gets.push(step.value);
+    return null;
+  }
+
+  async put(
+    step: StepKey,
+    key: CacheKey,
+    manifest: OutputManifest,
+  ): Future<void> {
+    this.#puts.push(step.value);
+  }
+}

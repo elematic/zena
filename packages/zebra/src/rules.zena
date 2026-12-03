@@ -31,6 +31,7 @@ import {
   ZenaBuildRule,
   ZenaTestRule,
   isCommentKey,
+  parseCacheOption,
   parseClean,
   parseDependency,
   parseEnv,
@@ -122,6 +123,7 @@ export class CommonRuleFields {
   env: Array<(String, EnvBinding)>;
   locks: Array<String>;
   cacheEnabled: boolean;
+  remoteCacheEnabled: boolean;
   concurrencyGroup: String?;
 
   new(
@@ -133,6 +135,7 @@ export class CommonRuleFields {
     this.locks,
     this.cacheEnabled,
     this.concurrencyGroup,
+    this.remoteCacheEnabled = true,
   );
 }
 
@@ -205,14 +208,10 @@ export function parseCommonRuleFields(
     validateLockFilenames(`script "${ctx.where}"`, 'locks', locks);
   }
 
-  var cacheEnabled = true;
-  let rawCache = entry['cache'];
-  if (rawCache != null) {
-    if (!(rawCache is Box<boolean>)) {
-      throw new ConfigError(`script "${ctx.where}": cache must be a boolean`);
-    }
-    cacheEnabled = rawCache.value;
-  }
+  let (cacheEnabled, remoteCacheEnabled) = parseCacheOption(
+    ctx.where,
+    entry['cache'],
+  );
 
   var concurrencyGroup: String? = null;
   let rawGroup = entry['concurrencyGroup'];
@@ -234,6 +233,7 @@ export function parseCommonRuleFields(
     locks,
     cacheEnabled,
     concurrencyGroup,
+    remoteCacheEnabled,
   );
 }
 
@@ -372,6 +372,7 @@ export class ZenaTestRuleResolver implements RuleResolver {
       false,
       new ZenaTestRule(tests, testDebug),
       common.concurrencyGroup,
+      common.remoteCacheEnabled,
     );
   }
 }
@@ -699,6 +700,7 @@ export class ZenaBuildRuleResolver implements RuleResolver {
       false,
       new ZenaBuildRule(entries, compiler),
       common.concurrencyGroup,
+      common.remoteCacheEnabled,
     );
   }
 }
