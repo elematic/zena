@@ -18,9 +18,10 @@
  */
 
 import {HashMap} from 'zena:collections';
-import {ContractClause, ContractKind, ContractMode} from 'compiler/ast';
-import {IrBody, IrClauseCheck, IrOp, isIrTerminator} from 'compiler/codegen/ir/ir';
+import {ContractClause, ContractKind, ContractMode, SourceLocation} from 'compiler/ast';
+import {IrBody, IrClauseCheck, IrOp, IrRefFunc, isIrTerminator} from 'compiler/codegen/ir/ir';
 import {ValTypeI32, ValTypeI64} from 'compiler/codegen/wasm';
+import {WasmFunction} from 'compiler/codegen/wasm-module';
 import {Sort, Term, Terms} from 'zena-lang:smt';
 
 /** The point in a function's run that a question about a clause is asked of. */
@@ -31,6 +32,8 @@ export enum Stage {
   OnEntry,
   /** A loop's invariant, after a turn of the loop that began with the invariant true. */
   AfterTurn,
+  /** A callee's `requires`, at a call of it, with the call's arguments. */
+  AtCall,
 }
 
 /** A formula for the solver: values that make it true break a clause. */
@@ -63,8 +66,20 @@ export final class ClauseCheck {
    * asks its later questions with the variable supposed true.
    */
   established: Term;
+  /**
+   * For a callee's `requires` asked about at a call: the function called,
+   * and where the call is written. Null for a clause of the body itself.
+   */
+  callee: String | null;
+  callSite: SourceLocation | null;
 
-  new(this.clause, this.questions, this.established);
+  new(
+    this.clause,
+    this.questions,
+    this.established,
+    this.callee = null,
+    this.callSite = null,
+  );
 }
 
 /** A value of the body that a source variable names, for reports. */
@@ -94,9 +109,64 @@ export final class Translation {
   new(this.terms);
 }
 
-/** The formulas of `body`, in a new `Terms`. */
-export function translate(body: IrBody): Translation {
-  return new Translator(body).run();
+/**
+ * The formulas of `body`, in a new `Terms`.
+ *
+ * `bodies` holds the bodies of the functions `body` may call, by
+ * function. With them a direct call is known by its callee's clauses: a
+ * `requires` of the callee is a check at the call, and what the callee
+ * ensures is supposed after it. Without them, or for a callee that is
+ * not among them, a call's result is an unknown.
+ */
+export function translate(
+  body: IrBody,
+  bodies: HashMap<WasmFunction, IrBody> | null = null,
+): Translation {
+  return new Translator(body, bodies, null).run();
+}
+
+/**
+ * How a callee's body is translated for a call of it: into the caller's
+ * terms, with the callee's entry parameters standing for the call's
+ * arguments and the value its returns hand over standing for the call's
+ * result.
+ */
+final class CalleeView {
+  terms: Terms;
+  /** The terms of values of the callee that the call gives: by value. */
+  bound: HashMap<i32, Term>;
+  /**
+   * The block every return of the callee goes to, where its `ensures`
+   * clauses are checked, or -1 when it has none. Its parameters are the
+   * returned values. What the body computes on its way there is not
+   * part of the callee's contract, so the block is taken as reached and
+   * its parameters as given.
+   */
+  returnBlock: i32;
+  /** Makes an unknown that belongs to the caller's block holding the call. */
+  makeUnknown: (name: String, sort: Sort) => Term;
+
+  new(this.terms, this.bound, this.returnBlock, this.makeUnknown);
+}
+
+/** 32 or 64 for a value of `body` of an integer type, and 0 for any other. */
+function widthIn(body: IrBody, value: i32): i32 {
+  let type = body.resultType(value);
+  if (type is ValTypeI32) {
+    return 32;
+  }
+  if (type is ValTypeI64) {
+    return 64;
+  }
+  return 0;
+}
+
+/** A clause's check in a body: when execution reaches it, and when its condition holds. */
+final class ClauseFormula {
+  reached: Term;
+  holds: Term;
+
+  new(this.reached, this.holds);
 }
 
 /** What an integer instruction computes, whatever its width. */
@@ -216,8 +286,14 @@ final class InvariantCheck {
 
 final class Translator {
   #body: IrBody;
-  #terms = new Terms();
+  #terms: Terms;
   #result: Translation;
+  /** The bodies of the functions this one may call, or null to know no callee. */
+  #bodies: HashMap<WasmFunction, IrBody> | null;
+  /** Set when this body is a callee's, translated for one call of it. */
+  #view: CalleeView | null;
+  /** The formulas of each recorded clause check, by its `br_if`. */
+  #formulas = new HashMap<i32, ClauseFormula>();
 
   /** By value: its term as a bit-vector, for the values that have one. */
   #bits = new HashMap<i32, Term>();
@@ -261,12 +337,20 @@ final class Translator {
   /** The block being translated. */
   var #block = 0;
 
-  new(body: IrBody)
+  new(body: IrBody, bodies: HashMap<WasmFunction, IrBody> | null, view: CalleeView | null)
     : #body = body,
+      #terms = view?.terms ?? new Terms(),
       #result = new Translation(this.#terms),
+      #bodies = bodies,
+      #view = view,
       #isFailure = new FixedArray<boolean>(body.blocks.length, false),
       #isLoopHeader = new FixedArray<boolean>(body.blocks.length, false),
       #definingBlock = new FixedArray<i32>(body.instCount(), 0);
+
+  /** The formulas of the clause check whose `br_if` is `check`, when the walk reached it. */
+  formulaOf(check: i32): inline (true, ClauseFormula) | (false, _) {
+    return this.#formulas.get(check);
+  }
 
   run(): Translation {
     let body = this.#body;
@@ -287,6 +371,12 @@ final class Translator {
       this.#block = block;
       this.#translateBlock(block);
     }
+    if (this.#view != null) {
+      // A callee's view is read for its clause formulas alone
+      // (`formulaOf`). The questions about its own clauses are asked
+      // where its own body is verified.
+      return this.#result;
+    }
     this.#askAboutInvariants();
     this.#collectNames();
     return this.#result;
@@ -294,6 +384,12 @@ final class Translator {
 
   /** A new variable for a value that `block` computes, or for a question when `block` is -1. */
   #unknown(name: String, sort: Sort, block: i32): Term {
+    let view = this.#view;
+    if (view != null) {
+      // Whatever a callee's view does not know is an unknown of the
+      // caller's, of the block that holds the call.
+      return view.makeUnknown(name, sort);
+    }
     this.#variableBlocks.push(block);
     return this.#terms.variable(name, sort);
   }
@@ -394,6 +490,10 @@ final class Translator {
     for (var edge = 1; edge < conditions.length; edge += 1) {
       reached = terms.or(reached, conditions[edge]);
     }
+    if (this.#isGiven(block)) {
+      // A callee's return block, for a call that has returned.
+      reached = terms.booleanConstant(true);
+    }
     this.#bindParameters(block);
     for (let inst in body.blocks[block].insts) {
       let op = body.op(inst);
@@ -428,18 +528,25 @@ final class Translator {
     if (this.#isLoopHeader[block]) {
       this.#loopOf(block).entryEdgeCount = conditions.length;
     }
+    let view = this.#view;
     for (var index = 0; index < parameters.length; index += 1) {
       let parameter = parameters[index];
       let width = this.#widthOf(parameter);
       if (width == 0) {
         continue;
       }
-      if (block == 0 || this.#isLoopHeader[block]) {
+      if (view != null) {
+        if (let (true, given) = view.bound.get(parameter)) {
+          this.#bits[parameter] = given;
+          continue;
+        }
+      }
+      if (block == 0 || this.#isLoopHeader[block] || this.#isGiven(block)) {
         let variable = this.#unknown(`%${parameter}`, Sort.bitVector(width), block);
         this.#bits[parameter] = variable;
         if (block == 0) {
           this.#result.arguments.push(variable);
-        } else {
+        } else if (this.#isLoopHeader[block]) {
           let loop = this.#loopOf(block);
           loop.variables.push(variable);
           loop.parameterIndexes.push(index);
@@ -454,6 +561,12 @@ final class Translator {
       }
       this.#bits[parameter] = value;
     }
+  }
+
+  /** Whether `block` is a callee's return block, in a view of the callee for one call. */
+  #isGiven(block: i32): boolean {
+    let view = this.#view;
+    return view != null && view.returnBlock == block;
   }
 
   #addEdge(target: i32, condition: Term, argumentStart: i32): void {
@@ -492,6 +605,7 @@ final class Translator {
       let holds = if (failsWhenTrue) terms.not(condition) else condition;
       let passing = if (failsWhenTrue) other else taken;
       let isChecked = clause.mode == ContractMode.Checked;
+      this.#formulas[inst] = new ClauseFormula(reached, holds);
       if (clause.kind == ContractKind.Requires) {
         let isSupposed = isChecked || clause.mode == ContractMode.Static;
         this.#addEdge(
@@ -678,6 +792,131 @@ final class Translator {
   }
 
   // ---------------------------------------------------------------------
+  // Calls
+  // ---------------------------------------------------------------------
+
+  /**
+   * A direct call, known by its callee's clauses. Returns the formula for
+   * reaching the instruction after it, which is for a call that returned.
+   *
+   * The callee's body is translated once more for this call, into this
+   * body's terms, with its entry parameters standing for the call's
+   * arguments and the value it returns for the call's result
+   * (`CalleeView`). From that:
+   *
+   * - each `requires` of the callee is a check here, with a question:
+   *   can the call be reached with the condition false? An unmarked one
+   *   held if the call returned, since the callee checks it. Any other
+   *   holds past the call once it is proved here;
+   * - each `ensures` of the callee that is unmarked or `static` is
+   *   supposed past the call. The callee checks an unmarked one before
+   *   it returns, and a `static` one is the callee's to prove, which
+   *   every build requires. A `debug` one is not supposed: whether it
+   *   was proved is not known here.
+   *
+   * A callee with no body at hand, with no clauses, or whose parameters
+   * do not match the call's arguments one to one is not looked at, and
+   * the call's result is an unknown as before.
+   */
+  #translateCall(inst: i32, reached: Term): Term {
+    let body = this.#body;
+    let terms = this.#terms;
+    let bodies = this.#bodies;
+    if (bodies == null) {
+      return reached;
+    }
+    let reference = body.refTable[body.b[inst]];
+    if (!(reference is IrRefFunc)) {
+      return reached;
+    }
+    let callee = reference.target;
+    let calleeBody = bodies.get(callee) ?? null;
+    if (calleeBody == null) {
+      return reached;
+    }
+    let calleeSources = calleeBody.sources;
+    if (calleeSources == null || calleeSources.clauses.length == 0) {
+      return reached;
+    }
+    // A call's operands are `[count, argument…]`, and its arguments are
+    // the callee's entry parameters, one to one (ir.md).
+    let start = body.a[inst];
+    let count = body.extra[start];
+    let parameters = calleeBody.blocks[0].params;
+    if (count != parameters.length) {
+      return reached;
+    }
+    let bound = new HashMap<i32, Term>();
+    for (var index = 0; index < count; index += 1) {
+      let argument = body.extra[start + 1 + index];
+      let width = this.#widthOf(argument);
+      if (width != 0 && width == widthIn(calleeBody, parameters[index])) {
+        bound[parameters[index]] = this.#bitsOf(argument);
+      }
+    }
+    // The block every return goes to holds the first `ensures` check,
+    // and its one parameter is the returned value. A callee that hands
+    // back several values, or none, gets no result bound.
+    var returnBlock = -1;
+    for (let record in calleeSources.clauses) {
+      if (record.clause.kind == ContractKind.Ensures && returnBlock < 0) {
+        returnBlock = calleeBody.instBlock[record.first];
+      }
+    }
+    if (returnBlock >= 0) {
+      let returned = calleeBody.blocks[returnBlock].params;
+      let width = this.#widthOf(inst);
+      if (returned.length == 1 && width != 0 && width == widthIn(calleeBody, returned[0])) {
+        bound[returned[0]] = this.#bitsOf(inst);
+      }
+    }
+    let block = this.#block;
+    let view = new CalleeView(terms, bound, returnBlock, (name, sort) =>
+      this.#unknown(`${name} in call %${inst}`, sort, block));
+    let seen = new Translator(calleeBody, null, view);
+    seen.run();
+
+    let sources = body.sources;
+    let callSite = if (sources == null || inst >= sources.nodes.length) {
+      null
+    } else {
+      sources.nodes[inst]?.loc ?? null
+    };
+    var after = reached;
+    for (let record in calleeSources.clauses) {
+      let clause = record.clause;
+      if (let (true, formula) = seen.formulaOf(record.check)) {
+        if (clause.kind == ContractKind.Requires) {
+          let isChecked = clause.mode == ContractMode.Checked;
+          let established = if (isChecked) {
+            terms.booleanConstant(true)
+          } else {
+            this.#unknown(`proved %${record.check} at %${inst}`, Sort.boolean(), -1)
+          };
+          let questions = new GrowableArray<Question>();
+          questions.push(
+            new Question(
+              Stage.AtCall,
+              terms.and(reached, terms.and(formula.reached, terms.not(formula.holds))),
+              new GrowableArray<Term>(),
+            )
+          );
+          this.#result.checks.push(
+            new ClauseCheck(clause, questions, established, callee.name ?? '<unnamed>', callSite)
+          );
+          after = terms.and(
+            after,
+            if (isChecked) formula.holds else terms.implies(established, formula.holds),
+          );
+        } else if (clause.kind == ContractKind.Ensures && clause.mode != ContractMode.Debug) {
+          after = terms.and(after, formula.holds);
+        }
+      }
+    }
+    return after;
+  }
+
+  // ---------------------------------------------------------------------
   // Instructions
   // ---------------------------------------------------------------------
 
@@ -691,6 +930,9 @@ final class Translator {
     let body = this.#body;
     let terms = this.#terms;
     let a = body.a[inst];
+    if (op == IrOp.call) {
+      return this.#translateCall(inst, reached);
+    }
     if (op == IrOp.const_i32) {
       this.#bits[inst] = terms.bitVectorConstant(a as i64, 32);
       return reached;
@@ -821,14 +1063,7 @@ final class Translator {
 
   /** 32 or 64 for a value of an integer type, and 0 for any other. */
   #widthOf(value: i32): i32 {
-    let type = this.#body.resultType(value);
-    if (type is ValTypeI32) {
-      return 32;
-    }
-    if (type is ValTypeI64) {
-      return 64;
-    }
-    return 0;
+    return widthIn(this.#body, value);
   }
 
   /**

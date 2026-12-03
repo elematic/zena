@@ -454,9 +454,12 @@ Subcommands (`./target/release/zena <subcommand>`):
   fail prints as `path:line:column: message`, with the arguments that
   break it, and the command then exits 1. An unmarked or `debug` clause
   it can neither prove nor break is no fault, since the builds that run
-  it check it: `--verbose` prints those and the proved ones. A first version: it
-  knows integer arithmetic, branches and loops by their invariants, and
-  not what a call leaves behind (see the package's README).
+  it check it: `--verbose` prints those and the proved ones. A callee's
+  `requires` is asked about at each direct call of it, and reported at
+  the call. A first version: it knows integer arithmetic, branches,
+  loops by their invariants and calls by their callees' clauses, and
+  not fields, arrays or calls through an interface (see the package's
+  README).
 - **`pkg <command>`**: The package commands, under one noun.
   - **`pkg init [dir] [--name <name>] [--scope <scope>]`**: Make the
     current directory, or `dir` (made if need be), a package: write its

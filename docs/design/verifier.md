@@ -66,8 +66,8 @@ functions a condition may call.
   evaluator, and an analysis of integer ranges. See
   [Provers](#provers).
 - The compiler never relies on a `static` condition it has not
-  established. A release build proves each one or fails. A test build
-  also runs them. See [Builds](#builds).
+  established. Every build proves each one or fails, a test build
+  included, and no build runs one. See [Builds](#builds).
 - Where the solver cannot find a proof alone, the author adds
   proof-only code: an intermediate assertion, or a lemma. See
   [Proof-only code](#proof-only-code).
