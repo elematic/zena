@@ -124,7 +124,9 @@ parameter.
   the access's own instructions), and every call of such a method in
   `IrSources.calls` (`LoweringContext.callSiteStart` and `noteCallSite`
   around the call: a method call, an operator, a template's
-  `:toString`, a `dispose`), because another program can lower those
+  `:toString`, a `dispose`, a `hash`), and every `==` between class
+  values in `IrSources.equalities` (`lowerClassEquality`), because
+  another program can lower those
   instructions differently. A new path that reads a class member
   goes through `#readClassMember` (from another module, the
   `readClassMember` seam), which records it; one that writes has to

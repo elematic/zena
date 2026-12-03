@@ -899,6 +899,41 @@ export final class IrCallSite {
 }
 
 /**
+ * An `==` between values of an open class (`IrSources.equalities`), whose
+ * meaning a client's class can change by declaring `operator ==`
+ * (docs/design/library-proofs.md, "Open operations"). Two nulls are
+ * equal and a null equals no object; otherwise the `operator ==` of the
+ * left value's class answers, and identity does where no class declares
+ * one (equality.md, "Virtual equality with an identity default").
+ *
+ * The instructions from `first` to `last` are that comparison as this
+ * compile's classes allow it: an identity test when none of them
+ * declares `operator ==`, else the null tests and a call, direct or
+ * through the vtable. They can span blocks, entered at `first` and left
+ * at `last`. The operands are made before them, and only `result` is
+ * read after them.
+ */
+export final class IrEqualitySite {
+  /** The node lowering was working on: the `==` or `!=`, or an `eq` call. */
+  access: Node | null;
+  /** The class the operands are compared as. */
+  operandClass: ClassType;
+  /** The left operand. */
+  left: i32;
+  /** The right operand. */
+  right: i32;
+  /** Whether they are equal, as an `i32` that is 0 or 1. */
+  result: i32;
+  /** The comparison's first instruction. */
+  first: i32;
+  /** The comparison's last instruction. */
+  last: i32;
+
+  new(this.access, this.operandClass, this.left, this.right, this.result,
+      this.first, this.last);
+}
+
+/**
  * Where a body's instructions and values come from in the source, for
  * the verifier. Lowering records it only while a `LoweredBodySink` is
  * listening (`WasmModule.loweredBodySink`), and no pass keeps it up to
@@ -943,9 +978,14 @@ export final class IrSources {
    * In a compile of libraries, every call of a class method a client's
    * subclass could override, in the order lowering made them: method
    * calls, a class's operators, a template's `:toString` and a resource's
-   * `dispose`.
+   * `dispose`, and the `hash` of a class value.
    */
   calls = new Array<IrCallSite>();
+  /**
+   * In a compile of libraries, every `==` between values of an open
+   * class, in the order lowering made them.
+   */
+  equalities = new Array<IrEqualitySite>();
 
   /** Records `node` for instruction `inst`, the next one made. */
   noteInstruction(inst: i32, node: Node | null): void {

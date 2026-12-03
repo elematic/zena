@@ -3,14 +3,14 @@
 Status: **Partly built.** A package is checked on each of its targets
 (`Compiler.checkPackage`), and reachability starts from its public API
 (`LibraryRoots`, `CompileSession.compilePackageForVerification`). Of
-the open operations, member reads and writes (`IrSources.members`) and
-calls of class methods (`IrSources.calls`) are recorded. `==` and
-`hashCode`, type tests, record reads and the operations on a type
-parameter are not, and neither are stand-in type arguments, so the ZIR
-the verifier reads
+the open operations, member reads and writes (`IrSources.members`),
+calls of class methods, `hashCode` among them (`IrSources.calls`), and
+`==` on class values (`IrSources.equalities`) are recorded. Type
+tests, record reads and the operations on a type parameter are not,
+and neither are stand-in type arguments, so the ZIR the verifier reads
 (`compileForVerification`, [ir.md](./ir.md) §4.2) still depends on the
-program in those ways. The verifier does not read the records yet. Of
-reachability summaries, the part #1312 made is built.
+program in those ways. Of reachability summaries, the part #1312 made
+is built.
 
 A package's author should be able to run `zena verify` once and have
 its proofs hold in every program that uses the package, so that the
@@ -210,14 +210,14 @@ with another subclass can make other instructions there, and lowers
 the rest of the body the same way. So the verifier reads a recorded
 operation by its meaning, below, and every other instruction as it is.
 
-| open operation                                                                         | recorded as                      | what the verifier takes it to mean                                                                        |
-| -------------------------------------------------------------------------------------- | -------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| read or write an open member of a value of an open class                               | `IrMemberSite`                   | the field, or a call of an accessor a subclass declares, known by the member's declaration                |
-| call an open method of a value of an open class, or a method through an open interface | `IrCallSite`, for a class method | a call known by the clauses and the write bound (`readonly`) of the declaration the call names            |
-| `==` or `hashCode` on a value of an open class or of type `T`                          | not yet                          | a call of the `operator ==` or `hashCode` of the value's class, or identity when that class declares none |
-| `is` and `as` against an interface, or involving `T`                                   | not yet                          | a test of the value's class                                                                               |
-| read a field of a record through a wider record type                                   | not yet                          | the field's value                                                                                         |
-| `toString`, a template literal or `match` on a value of type `T`                       | not yet                          | as its declaration says, or nothing known                                                                 |
+| open operation                                                                         | recorded as                                     | what the verifier takes it to mean                                                                        |
+| -------------------------------------------------------------------------------------- | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| read or write an open member of a value of an open class                               | `IrMemberSite`                                  | the field, or a call of an accessor a subclass declares, known by the member's declaration                |
+| call an open method of a value of an open class, or a method through an open interface | `IrCallSite`, for a class method                | a call known by the clauses and the write bound (`readonly`) of the declaration the call names            |
+| `==` or `hashCode` on a value of an open class or of type `T`                          | `IrEqualitySite`, `IrCallSite`; not yet for `T` | a call of the `operator ==` or `hashCode` of the value's class, or identity when that class declares none |
+| `is` and `as` against an interface, or involving `T`                                   | not yet                                         | a test of the value's class                                                                               |
+| read a field of a record through a wider record type                                   | not yet                                         | the field's value                                                                                         |
+| `toString`, a template literal or `match` on a value of type `T`                       | not yet                                         | as its declaration says, or nothing known                                                                 |
 
 Each operation's meaning is written once, in [ir.md](./ir.md), when it
 is built, with the ways a program can lower it; the verifier's reading
@@ -293,8 +293,18 @@ For calls:
   subclass in the compile overrides it. The call is made for the
   scheduler and does not make the value the `await` yields, so it is
   not recorded.
-- `hashCode` and `==` dispatch the same way, and are their own open
-  operation (the table's next row).
+- The `hash` of a class value calls its `hashCode` through
+  `hashClassValue`, and is recorded as a call.
+- `==` between class values, and the `eq` intrinsic, go through
+  `lowerClassEquality`, which records an `IrEqualitySite`: identity
+  when no class in the compile declares `operator ==`, else the null
+  tests and a call of the operator, through the vtable or after a test
+  for the subclass that declares it. The call is part of that record.
+- `==` and `hash` of a record or tuple whose fields hold class values
+  compare and hash those fields in functions the compiler writes
+  (`$valueEq` and its hash), whose bodies the verifier does not
+  receive. The record's body calls them, and the verifier knows such a
+  call only as a call it has no body or clauses for.
 - A call through an interface dispatches in every program, so its
   instructions do not depend on the program: an interface method call,
   and the iteration protocol's `:iterator` and `next`, which a `for`
