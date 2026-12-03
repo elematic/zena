@@ -283,7 +283,7 @@ export class ZenaOutput extends PlaygroundConnectedElement {
 
   #initializedTab = false;
 
-  override willUpdate() {
+  override willUpdate(changedProperties: PropertyValues) {
     if (!this.#initializedTab) {
       if (this.server) {
         this.#initializedTab = true;
@@ -295,6 +295,44 @@ export class ZenaOutput extends PlaygroundConnectedElement {
         this.#initializedTab = true;
         this.activeTab = 'preview';
       }
+      return;
+    }
+
+    if (changedProperties.has('server')) {
+      if (this.server) {
+        this.activeTab = 'split';
+      } else if (this.activeTab === 'split') {
+        this.activeTab =
+          this.preview || this.zenafx
+            ? 'preview'
+            : this.terminal
+              ? 'terminal'
+              : 'console';
+      }
+    } else if (
+      (changedProperties.has('preview') || changedProperties.has('zenafx')) &&
+      (this.preview || this.zenafx) &&
+      !this.server
+    ) {
+      this.activeTab = 'preview';
+    } else if (
+      changedProperties.has('terminal') &&
+      this.terminal &&
+      !this.preview &&
+      !this.zenafx &&
+      !this.server
+    ) {
+      this.activeTab = 'terminal';
+    } else if (
+      (changedProperties.has('preview') ||
+        changedProperties.has('zenafx') ||
+        changedProperties.has('terminal')) &&
+      !this.preview &&
+      !this.zenafx &&
+      !this.server &&
+      !this.terminal
+    ) {
+      this.activeTab = 'console';
     }
   }
 

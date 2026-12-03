@@ -322,7 +322,7 @@ export class ZenaProject extends LitElement {
         changedProperties.has('server') ||
         changedProperties.has('zenafxBaseUrl'))
     ) {
-      this.serverRunSeq++;
+      this.stopServer();
       this.#serverAutoStarted = false;
       this.worker?.terminate();
       this.worker = undefined;

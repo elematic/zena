@@ -19,6 +19,9 @@ interface ExampleItem {
   showingSolution?: boolean;
   allowUnused?: boolean;
   preview?: boolean;
+  server?: boolean;
+  zenafx?: boolean;
+  terminal?: boolean;
 }
 
 function unindent(text: string): string {
@@ -160,6 +163,9 @@ export class ZenaExamplePlayground extends BehaviorElement {
         figure.hasAttribute('allow-unused-variables') ||
         figure.hasAttribute('no-unused-warnings');
       const preview = figure.hasAttribute('preview');
+      const server = figure.hasAttribute('server');
+      const zenafx = figure.hasAttribute('zenafx');
+      const terminal = figure.hasAttribute('terminal');
 
       const sampleScripts = Array.from(
         figure.querySelectorAll<HTMLScriptElement>('script[type^="sample/"]'),
@@ -215,10 +221,15 @@ export class ZenaExamplePlayground extends BehaviorElement {
           Object.keys(solutionFiles).length > 0 ? solutionFiles : undefined,
         allowUnused,
         preview,
+        server,
+        zenafx,
+        terminal,
       };
     });
 
     const sandboxBaseUrl = this.getAttribute('sandbox-base-url');
+    const zenafxBaseUrl = this.getAttribute('zenafx-base-url');
+    const shellBaseUrl = this.getAttribute('shell-base-url');
     const wrapper = document.createElement('div');
     let tabs: HTMLButtonElement[] = [];
     let select: HTMLSelectElement | undefined;
@@ -377,6 +388,12 @@ export class ZenaExamplePlayground extends BehaviorElement {
       if (sandboxBaseUrl) {
         playground.sandboxBaseUrl = sandboxBaseUrl;
       }
+      if (zenafxBaseUrl) {
+        playground.zenafxBaseUrl = zenafxBaseUrl;
+      }
+      if (shellBaseUrl) {
+        playground.shellBaseUrl = shellBaseUrl;
+      }
       playground.append(toggleBtn);
 
       playgroundPane.append(headerBar, playground);
@@ -503,6 +520,12 @@ export class ZenaExamplePlayground extends BehaviorElement {
       if (sandboxBaseUrl) {
         playground.sandboxBaseUrl = sandboxBaseUrl;
       }
+      if (zenafxBaseUrl) {
+        playground.zenafxBaseUrl = zenafxBaseUrl;
+      }
+      if (shellBaseUrl) {
+        playground.shellBaseUrl = shellBaseUrl;
+      }
       playgroundPane.append(playground);
 
       wrapper.append(dropdownWrapper, tabsList, playgroundPane);
@@ -606,6 +629,9 @@ export class ZenaExamplePlayground extends BehaviorElement {
           syncSolutionButton(activeExample);
         }
         playground.preview = !!activeExample.preview;
+        playground.server = !!activeExample.server;
+        playground.zenafx = !!activeExample.zenafx;
+        playground.terminal = !!activeExample.terminal;
         playground.files = {...activeExample.currentFiles};
         playground.allowUnusedVariables = !!activeExample.allowUnused;
         playground.clearConsole();
