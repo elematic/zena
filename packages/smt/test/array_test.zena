@@ -1,0 +1,346 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue, throws} from 'zena:assert';
+import {fixed, growable} from 'zena:core';
+import {
+  Answer,
+  Evaluation,
+  Rewriter,
+  SmtLibWriter,
+  SmtSolver,
+  SolverOptions,
+  Sort,
+  Term,
+  TermKind,
+  Terms
+} from 'zena-lang:smt';
+import {Random, TermGenerator} from './random-terms.zena';
+
+let WIDTHS = [1, 2, 3, 5, 8, 13, 32, 64];
+
+/** An array of bytes by 32-bit index, two indexes and two bytes. */
+final class Fixture {
+  terms = new Terms();
+  m: Term;
+  i: Term;
+  j: Term;
+  x: Term;
+  y: Term;
+
+  new()
+    : m = this.terms.variable('m', Sort.array(Sort.bitVector(32), Sort.bitVector(8))),
+      i = this.terms.variable('i', Sort.bitVector(32)),
+      j = this.terms.variable('j', Sort.bitVector(32)),
+      x = this.terms.variable('x', Sort.bitVector(8)),
+      y = this.terms.variable('y', Sort.bitVector(8));
+
+  index(value: i64): Term {
+    return this.terms.bitVectorConstant(value, 32);
+  }
+
+  byte(value: i64): Term {
+    return this.terms.bitVectorConstant(value, 8);
+  }
+
+  /** Whether `formula` is true for every value of its variables, for a solver with `options`. */
+  isValid(formula: Term, options: SolverOptions = {}): boolean {
+    let solver = new SmtSolver(this.terms, options);
+    return solver.check(fixed([this.terms.not(formula)])) == Answer.Unsatisfiable;
+  }
+}
+
+export let tests = suite('zena-lang:smt/array', () => {
+  test('an array sort has the sorts of its indexes and elements', () => {
+    let sort = Sort.array(Sort.bitVector(32), Sort.bitVector(8));
+    isTrue(sort.isArray);
+    isFalse(sort.isBitVector);
+    isFalse(sort.isBoolean);
+    isTrue(sort.index == Sort.bitVector(32));
+    isTrue(sort.element == Sort.bitVector(8));
+    equal(sort.toString(), '(Array (_ BitVec 32) (_ BitVec 8))');
+    isFalse(Sort.bitVector(64).isArray);
+    isTrue(Sort.array(Sort.bitVector(64), Sort.bitVector(64)).element == Sort.bitVector(64));
+  });
+
+  test('terms over arrays are shared, and have the sorts of their arrays', () => {
+    let f = new Fixture();
+    let terms = f.terms;
+    isTrue(terms.select(f.m, f.i) == terms.select(f.m, f.i));
+    isTrue(terms.sort(terms.select(f.m, f.i)) == Sort.bitVector(8));
+    let stored = terms.store(f.m, f.i, f.x);
+    isTrue(stored == terms.store(f.m, f.i, f.x));
+    isTrue(terms.sort(stored) == terms.sort(f.m));
+    equal(terms.argumentCount(stored), 3);
+    // Two arrays have no equality, since nothing here could decide one.
+    throws(() => {
+      terms.equal(f.m, stored);
+    });
+  });
+
+  test('evaluation: a store changes one element of a copy', () => {
+    let f = new Fixture();
+    let terms = f.terms;
+    let evaluation = new Evaluation(terms);
+    evaluation.setElement(f.m, 3, 30);
+    evaluation.setElement(f.m, 4, 40);
+    evaluation.set(f.i, 3);
+    evaluation.set(f.x, 99);
+    let stored = terms.store(f.m, f.i, f.x);
+    equal(evaluation.value(terms.select(f.m, f.i)), 30 as i64);
+    equal(evaluation.value(terms.select(stored, f.i)), 99 as i64);
+    equal(evaluation.value(terms.select(stored, f.index(4))), 40 as i64);
+    // The array stored into is as it was, and an element never given a
+    // value is 0.
+    equal(evaluation.element(f.m, 3), 30 as i64);
+    equal(evaluation.element(stored, 3), 99 as i64);
+    equal(evaluation.element(stored, 5), 0 as i64);
+
+    // A new index moves the store.
+    evaluation.set(f.i, 4);
+    equal(evaluation.element(stored, 3), 30 as i64);
+    equal(evaluation.element(stored, 4), 99 as i64);
+
+    // An element's value is cut to its width, and an index to its.
+    evaluation.setElement(f.m, 7, 0x1ff);
+    equal(evaluation.element(f.m, 7), 0xff as i64);
+  });
+
+  test('evaluation: a choice of two arrays is one of them', () => {
+    let f = new Fixture();
+    let terms = f.terms;
+    let p = terms.variable('p', Sort.boolean());
+    let chosen = terms.ifThenElse(p, terms.store(f.m, f.i, f.x), f.m);
+    let evaluation = new Evaluation(terms);
+    evaluation.set(f.i, 1);
+    evaluation.set(f.x, 7);
+    equal(evaluation.value(terms.select(chosen, f.i)), 0 as i64);
+    evaluation.setBoolean(p, true);
+    equal(evaluation.value(terms.select(chosen, f.i)), 7 as i64);
+  });
+
+  test('what was stored at an index is read there, and nowhere else', () => {
+    for (let rewrites in [true, false]) {
+      let f = new Fixture();
+      let terms = f.terms;
+      let options: SolverOptions = {rewrites};
+      let stored = terms.store(f.m, f.i, f.x);
+      isTrue(f.isValid(terms.equal(terms.select(stored, f.i), f.x), options));
+      isTrue(f.isValid(
+        terms.implies(
+          terms.distinct(f.i, f.j),
+          terms.equal(terms.select(stored, f.j), terms.select(f.m, f.j)),
+        ),
+        options,
+      ));
+      // Without knowing the two indexes differ, the store may be seen.
+      isFalse(f.isValid(terms.equal(terms.select(stored, f.j), terms.select(f.m, f.j)), options));
+      // The later of two stores at one index is the one read.
+      let twice = terms.store(stored, f.i, f.y);
+      isTrue(f.isValid(terms.equal(terms.select(twice, f.i), f.y), options));
+      // Stores at different indexes can be made in either order.
+      let one = terms.store(terms.store(f.m, f.i, f.x), f.j, f.y);
+      let other = terms.store(terms.store(f.m, f.j, f.y), f.i, f.x);
+      let k = terms.variable('k', Sort.bitVector(32));
+      isTrue(f.isValid(
+        terms.implies(
+          terms.distinct(f.i, f.j), terms.equal(terms.select(one, k), terms.select(other, k))
+        ),
+        options,
+      ));
+      isFalse(f.isValid(terms.equal(terms.select(one, k), terms.select(other, k)), options));
+    }
+  });
+
+  test('two reads of an unknown array at equal indexes are equal', () => {
+    let f = new Fixture();
+    let terms = f.terms;
+    isTrue(f.isValid(
+      terms.implies(terms.equal(f.i, f.j), terms.equal(terms.select(f.m, f.i), terms.select(f.m, f.j)))
+    ));
+    isFalse(f.isValid(terms.equal(terms.select(f.m, f.i), terms.select(f.m, f.j))));
+    // The indexes are equal as values, though not as terms.
+    let next = terms.add(f.i, f.index(1));
+    let back = terms.subtract(next, f.index(1));
+    isTrue(f.isValid(
+      terms.equal(terms.select(f.m, back), terms.select(f.m, f.i)), {rewrites: false}
+    ));
+    // Two arrays are unrelated.
+    let other = terms.variable('n', terms.sort(f.m));
+    isFalse(f.isValid(terms.equal(terms.select(f.m, f.i), terms.select(other, f.i))));
+  });
+
+  test('a counter read, added to and stored is one more', () => {
+    // `this.count += 1`, with the field as an array from object to value.
+    let terms = new Terms();
+    let count = terms.variable('count', Sort.array(Sort.bitVector(32), Sort.bitVector(32)));
+    let self = terms.variable('this', Sort.bitVector(32));
+    let other = terms.variable('other', Sort.bitVector(32));
+    let one = terms.bitVectorConstant(1, 32);
+    let before = terms.select(count, self);
+    let after = terms.store(count, self, terms.add(before, one));
+    let solver = new SmtSolver(terms);
+    let grew = terms.equal(terms.select(after, self), terms.add(before, one));
+    isTrue(solver.check(fixed([terms.not(grew)])) == Answer.Unsatisfiable);
+    // Another object's count is unchanged only if it is another object.
+    let kept = terms.equal(terms.select(after, other), terms.select(count, other));
+    isTrue(solver.check(fixed([terms.not(kept)])) == Answer.Satisfiable);
+    equal(solver.value(other), solver.value(self));
+    isTrue(solver.check(fixed([terms.distinct(self, other), terms.not(kept)])) == Answer.Unsatisfiable);
+  });
+
+  test('a counterexample gives the elements that were read', () => {
+    let f = new Fixture();
+    let terms = f.terms;
+    let solver = new SmtSolver(terms);
+    solver.assert(terms.equal(terms.select(f.m, f.index(3)), f.byte(30)));
+    solver.assert(terms.equal(terms.select(f.m, f.i), f.byte(40)));
+    solver.assert(terms.unsignedLess(f.i, f.index(5)));
+    isTrue(solver.check() == Answer.Satisfiable);
+    equal(solver.element(f.m, 3), 30 as i64);
+    equal(solver.element(f.m, solver.value(f.i)), 40 as i64);
+    isTrue(solver.value(f.i) != 3);
+    let stored = terms.store(f.m, f.index(9), f.byte(90));
+    equal(solver.element(stored, 9), 90 as i64);
+    equal(solver.element(stored, 3), 30 as i64);
+    throws(() => {
+      solver.value(f.m);
+    });
+  });
+
+  test('a choice of arrays is read through its condition', () => {
+    let f = new Fixture();
+    let terms = f.terms;
+    let p = terms.variable('p', Sort.boolean());
+    let chosen = terms.ifThenElse(p, terms.store(f.m, f.i, f.x), terms.store(f.m, f.i, f.y));
+    let read = terms.select(chosen, f.i);
+    isTrue(f.isValid(terms.equal(read, terms.ifThenElse(p, f.x, f.y))));
+    isTrue(f.isValid(terms.equal(read, terms.ifThenElse(p, f.x, f.y)), {rewrites: false}));
+    isFalse(f.isValid(terms.equal(read, f.x)));
+  });
+
+  test('the rewriter reads past stores it can tell apart', () => {
+    let f = new Fixture();
+    let terms = f.terms;
+    let rewriter = new Rewriter(terms);
+    let stored = terms.store(f.m, f.i, f.x);
+    isTrue(rewriter.rewrite(terms.select(stored, f.i)) == f.x);
+    // Constants that differ are different indexes.
+    let atThree = terms.store(terms.store(f.m, f.index(3), f.x), f.index(4), f.y);
+    isTrue(rewriter.rewrite(terms.select(atThree, f.index(3))) == f.x);
+    isTrue(rewriter.rewrite(terms.select(atThree, f.index(5))) == terms.select(f.m, f.index(5)));
+    // And so are a term and that term plus a constant.
+    let next = terms.add(f.i, f.index(1));
+    let two = terms.store(stored, next, f.y);
+    isTrue(rewriter.rewrite(terms.select(two, f.i)) == f.x);
+    // An index that may be the stored one keeps the store.
+    let unknown = rewriter.rewrite(terms.select(stored, f.j));
+    isTrue(terms.kind(unknown) == TermKind.Select);
+    isTrue(terms.first(unknown) == stored);
+    // What is stored and where are rewritten too.
+    let zero = terms.subtract(f.x, f.x);
+    isTrue(rewriter.rewrite(terms.store(f.m, f.i, zero)) == terms.store(f.m, f.i, f.byte(0)));
+  });
+
+  test('random terms over arrays keep their values when rewritten', () => {
+    let random = new Random(31203);
+    for (var trial = 0; trial < 2000; trial += 1) {
+      let width = WIDTHS[trial % WIDTHS.length];
+      let terms = new Terms();
+      let generator = new TermGenerator(terms, width, random, true, true);
+      let depth = 1 + (trial % 4);
+      let vector = generator.vector(depth);
+      let flag = generator.flag(depth);
+      let rewriter = new Rewriter(terms);
+      let simplerVector = rewriter.rewrite(vector);
+      let simplerFlag = rewriter.rewrite(flag);
+      for (var sample = 0; sample < 8; sample += 1) {
+        let evaluation = new Evaluation(terms);
+        for (let variable in generator.vectors) {
+          evaluation.set(variable, if (random.below(4) == 0) 0 else random.bits());
+        }
+        for (let variable in generator.flags) {
+          evaluation.setBoolean(variable, random.below(2) == 0);
+        }
+        for (let variable in generator.arrays) {
+          for (var index = 0; index < (1 << generator.indexWidth); index += 1) {
+            evaluation.setElement(variable, index as i64, random.bits());
+          }
+        }
+        equal(evaluation.value(simplerVector), evaluation.value(vector));
+        equal(evaluation.value(simplerFlag), evaluation.value(flag));
+      }
+    }
+  });
+
+  test('a solver that rewrites gives the answers of one that does not', () => {
+    let random = new Random(1299);
+    for (var trial = 0; trial < 200; trial += 1) {
+      let width = WIDTHS[trial % 6];
+      let terms = new Terms();
+      let generator = new TermGenerator(terms, width, random, false, true);
+      let flag = generator.flag(1 + (trial % 4));
+      let plain = new SmtSolver(terms, {rewrites: false});
+      let rewriting = new SmtSolver(terms);
+      let expected = plain.check(fixed([flag]));
+      isTrue(rewriting.check(fixed([flag])) == expected);
+      if (expected == Answer.Satisfiable) {
+        isTrue(rewriting.isTrue(flag));
+        isTrue(plain.isTrue(flag));
+      }
+    }
+  });
+
+  test('an array variable can be replaced by an array', () => {
+    // What a loop's turn does to a field: the array at the start of the
+    // turn is replaced by the array at its end.
+    let f = new Fixture();
+    let terms = f.terms;
+    let positive = terms.unsignedLess(f.byte(0), terms.select(f.m, f.i));
+    let after = terms.store(f.m, f.i, f.byte(5));
+    let replaced = terms.substitute(positive, growable([f.m]), growable([after]));
+    isTrue(replaced == terms.unsignedLess(f.byte(0), terms.select(after, f.i)));
+    isTrue(f.isValid(replaced));
+    let variables = terms.variablesIn(replaced);
+    equal(variables.length, 2);
+    isTrue(variables[0] == f.m);
+  });
+
+  test('a script with an array says so in its logic', () => {
+    let terms = new Terms();
+    let m = terms.variable('m', Sort.array(Sort.bitVector(2), Sort.bitVector(4)));
+    let i = terms.variable('i', Sort.bitVector(2));
+    let stored = terms.store(m, i, terms.bitVectorConstant(5, 4));
+    let script = new SmtLibWriter(terms);
+    script.assert(terms.equal(terms.select(stored, i), terms.bitVectorConstant(5, 4)));
+    script.checkSatisfiable();
+    equal(
+      script.toString(),
+      '(set-logic QF_ABV)\n' +
+        '(declare-const m!0 (Array (_ BitVec 2) (_ BitVec 4)))\n' +
+        '(declare-const i!1 (_ BitVec 2))\n' +
+        '(define-fun t3 () (Array (_ BitVec 2) (_ BitVec 4)) (store m!0 i!1 #b0101))\n' +
+        '(define-fun t4 () (_ BitVec 4) (select t3 i!1))\n' +
+        '(define-fun t5 () Bool (= #b0101 t4))\n' +
+        '(assert t5)\n' +
+        '(check-sat)\n'
+    );
+  });
+
+  test('a long chain of stores is read without deep calls', () => {
+    let f = new Fixture();
+    let terms = f.terms;
+    var array = f.m;
+    for (var step = 0; step < 3000; step += 1) {
+      array = terms.store(array, f.index(step as i64), f.byte((step % 200) as i64));
+    }
+    let solver = new SmtSolver(terms);
+    isTrue(
+      solver.check(fixed([terms.distinct(terms.select(array, f.index(7)), f.byte(7))])) ==
+        Answer.Unsatisfiable
+    );
+    let plain = new SmtSolver(terms, {rewrites: false});
+    isTrue(
+      plain.check(fixed([terms.distinct(terms.select(array, f.index(7)), f.byte(7))])) ==
+        Answer.Unsatisfiable
+    );
+  });
+});

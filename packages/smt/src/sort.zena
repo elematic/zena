@@ -5,12 +5,17 @@
 /** The widest bit-vector a term can have. A value is kept in an `i64`. */
 export let MAX_WIDTH = 64;
 
+/** Set in an array's sort, above the two widths. */
+let ARRAY = 0x10000;
+
 /**
- * The type of a term: a boolean, or a bit-vector of a width from 1 to
- * `MAX_WIDTH`.
+ * The type of a term: a boolean, a bit-vector of a width from 1 to
+ * `MAX_WIDTH`, or an array, which has a bit-vector element at every
+ * bit-vector index.
  *
  * A sort is stored as the width of the bit-vector, and as 0 for a
  * boolean. A boolean and a bit-vector of width 1 are different sorts.
+ * An array's sort holds the widths of its indexes and elements.
  */
 export extension class Sort on i32 {
   static boolean(): Sort {
@@ -21,6 +26,13 @@ export extension class Sort on i32 {
     return width as Sort;
   }
 
+  /** The arrays from `index` to `element`, as SMT-LIB's `(Array index element)`. */
+  static array(index: Sort, element: Sort): Sort
+    requires (index.isBitVector && element.isBitVector)
+  {
+    return (ARRAY | ((index as i32) << 8) | (element as i32)) as Sort;
+  }
+
   isBoolean: boolean {
     get {
       return (this as i32) == 0;
@@ -29,7 +41,13 @@ export extension class Sort on i32 {
 
   isBitVector: boolean {
     get {
-      return (this as i32) > 0;
+      return (this as i32) > 0 && (this as i32) < ARRAY;
+    }
+  }
+
+  isArray: boolean {
+    get {
+      return (this as i32) >= ARRAY;
     }
   }
 
@@ -40,15 +58,36 @@ export extension class Sort on i32 {
     }
   }
 
-  /** How many bits a value of the sort takes: 1 for a boolean. */
+  /** The sort of an array sort's indexes. */
+  index: Sort {
+    get {
+      return (((this as i32) >> 8) & 0xff) as Sort;
+    }
+  }
+
+  /** The sort of an array sort's elements. */
+  element: Sort {
+    get {
+      return ((this as i32) & 0xff) as Sort;
+    }
+  }
+
+  /**
+   * How many bits a value of the sort takes: 1 for a boolean. An array
+   * has no such number, and no literals of its own.
+   */
   bitCount: i32 {
     get {
       return if ((this as i32) == 0) 1 else this as i32;
     }
   }
 
-  /** The sort as SMT-LIB writes it: `Bool`, or `(_ BitVec 32)`. */
+  /** The sort as SMT-LIB writes it: `Bool`, `(_ BitVec 32)`, or `(Array (_ BitVec 32) (_ BitVec 8))`. */
   toString(): String {
+    if ((this as i32) >= ARRAY) {
+      let self = this as Sort;
+      return `(Array ${self.index.toString()} ${self.element.toString()})`;
+    }
     return if ((this as i32) == 0) 'Bool' else `(_ BitVec ${this as i32})`;
   }
 }

@@ -16,14 +16,30 @@ import {div} from 'zena:math';
 import {maskOf} from './sort.zena';
 import {Term, TermKind, Terms} from './term.zena';
 
+/** An array's value: the elements that were given one, by index. Every other element is 0. */
+final class ArrayValue {
+  elements = new HashMap<i64, i64>();
+
+  at(index: i64): i64 {
+    return this.elements.get(index) ?? 0;
+  }
+}
+
 /** The values of a `Terms`' terms under one assignment of its variables. */
 export final class Evaluation {
   #terms: Terms;
-  /** By term number, for the terms below `#computed`. */
+  /**
+   * By term number, for the terms below `#computed`. For an array it is
+   * the number of the term whose `ArrayValue` in `#arrays` the array is.
+   */
   var #values = new FixedArray<i64>(64, 0);
   var #computed = 0;
   /** By variable number. A variable past the end has the value 0. */
   #variableValues = new GrowableArray<i64>();
+  /** What `setElement` gave the array variables, by variable number. */
+  #variableArrays = new HashMap<i32, ArrayValue>();
+  /** The arrays computed, by the number of the variable or `Store` that made each. */
+  #arrays = new HashMap<i32, ArrayValue>();
 
   new(terms: Terms) : #terms = terms;
 
@@ -34,6 +50,7 @@ export final class Evaluation {
    */
   set(variable: Term, value: i64): void
     requires (this.#terms.kind(variable) == TermKind.Variable)
+    requires (!this.#terms.sort(variable).isArray)
   {
     let terms = this.#terms;
     let number = terms.variableNumber(variable);
@@ -53,14 +70,57 @@ export final class Evaluation {
   }
 
   /**
-   * A term's value: 0 or 1 for a boolean, and for a bit-vector its bits,
-   * with the bits above its width zero.
+   * Gives one element of an array variable a value. An element that is
+   * never given one is 0.
    */
-  value(term: Term): i64 requires (term.index < this.#terms.count) {
+  setElement(variable: Term, index: i64, value: i64): void
+    requires (this.#terms.kind(variable) == TermKind.Variable)
+    requires (this.#terms.sort(variable).isArray)
+  {
+    let terms = this.#terms;
+    let sort = terms.sort(variable);
+    let number = terms.variableNumber(variable);
+    var array = new ArrayValue();
+    if (let (true, found) = this.#variableArrays.get(number)) {
+      array = found;
+    } else {
+      this.#variableArrays[number] = array;
+    }
+    array.elements[index & maskOf(sort.index.width)] = value & maskOf(sort.element.width);
+    if (variable.index < this.#computed) {
+      this.#computed = variable.index;
+    }
+  }
+
+  /**
+   * A term's value: 0 or 1 for a boolean, and for a bit-vector its bits,
+   * with the bits above its width zero. An array has no value of this
+   * kind: `element` reads one of its elements.
+   */
+  value(term: Term): i64
+    requires (term.index < this.#terms.count)
+    requires (!this.#terms.sort(term).isArray)
+  {
     if (term.index >= this.#computed) {
       this.#compute(term.index);
     }
     return this.#values[term.index];
+  }
+
+  /** The element of an array term at `index`. */
+  element(array: Term, index: i64): i64
+    requires (array.index < this.#terms.count)
+    requires (this.#terms.sort(array).isArray)
+  {
+    if (array.index >= this.#computed) {
+      this.#compute(array.index);
+    }
+    let sort = this.#terms.sort(array);
+    return this.#arrayAt(this.#values[array.index]).at(index & maskOf(sort.index.width));
+  }
+
+  #arrayAt(handle: i64): ArrayValue {
+    return this.#arrays[handle as i32];
   }
 
   isTrue(term: Term): boolean requires (this.#terms.sort(term).isBoolean) {
@@ -97,8 +157,14 @@ export final class Evaluation {
     if (kind == TermKind.Constant) {
       return terms.constantValue(term);
     }
+    let sort = terms.sort(term);
     if (kind == TermKind.Variable) {
       let number = terms.variableNumber(term);
+      if (sort.isArray) {
+        // An array's value is the number of the term that holds it.
+        this.#arrays[term.index] = this.#variableArrays.get(number) ?? new ArrayValue();
+        return term.index as i64;
+      }
       return if (number < this.#variableValues.length) this.#variableValues[number] else 0;
     }
     let count = terms.argumentCount(term);
@@ -106,7 +172,22 @@ export final class Evaluation {
     let a = values[first.index];
     let b: i64 = if (count >= 2) values[terms.second(term).index] else 0;
     let c: i64 = if (count == 3) values[terms.third(term).index] else 0;
-    let bits = terms.sort(term).bitCount;
+    if (kind == TermKind.Select) {
+      return this.#arrayAt(a).at(b);
+    }
+    if (kind == TermKind.Store) {
+      // A copy of the array stored into, with the one element replaced.
+      let stored = new ArrayValue();
+      for (let {key, value} in this.#arrayAt(a).elements) {
+        stored.elements[key] = value;
+      }
+      stored.elements[b] = c;
+      this.#arrays[term.index] = stored;
+      return term.index as i64;
+    }
+    // An `IfThenElse` of two arrays is the number of the one chosen,
+    // which the case below gives it.
+    let bits = if (sort.isArray) 0 else sort.bitCount;
     return match (kind) {
       case TermKind.Not: a ^ 1
       case TermKind.And: a & b

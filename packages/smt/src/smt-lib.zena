@@ -35,10 +35,10 @@ export final class SmtLibWriter {
   #written = new GrowableArray<boolean>();
   /** Terms waiting for their arguments to be written. */
   #pending = new GrowableArray<i32>();
+  /** Whether a term written so far is an array, which the logic has to say. */
+  var #hasArrays = false;
 
-  new(terms: Terms) : #terms = terms {
-    this.#out.append('(set-logic QF_BV)\n');
-  }
+  new(terms: Terms) : #terms = terms;
 
   /** `(assert formula)`, after whatever `formula` needs written first. */
   assert(formula: Term): void requires (this.#terms.sort(formula).isBoolean) {
@@ -98,8 +98,10 @@ export final class SmtLibWriter {
     return this.#nameOf(term);
   }
 
+  /** The script: its logic, `QF_BV` or with arrays `QF_ABV`, then what was written. */
   toString(): String {
-    return this.#out.toString();
+    let logic = if (this.#hasArrays) 'QF_ABV' else 'QF_BV';
+    return `(set-logic ${logic})\n${this.#out.toString()}`;
   }
 
   #isWritten(index: i32): boolean {
@@ -168,6 +170,9 @@ export final class SmtLibWriter {
     if (kind == TermKind.Constant) {
       return;
     }
+    if (terms.sort(term).isArray) {
+      this.#hasArrays = true;
+    }
     let sort = terms.sort(term).toString();
     if (kind == TermKind.Variable) {
       out.append('(declare-const ').append(variableSymbol(terms, term)).append(' ').append(sort).append(')\n');
@@ -219,6 +224,8 @@ export final class SmtLibWriter {
       case TermKind.UnsignedLessOrEqual: 'bvule'
       case TermKind.SignedLess: 'bvslt'
       case TermKind.SignedLessOrEqual: 'bvsle'
+      case TermKind.Select: 'select'
+      case TermKind.Store: 'store'
       case _: ''
     };
   }
