@@ -475,7 +475,7 @@ a `LoweredBodySink` before any pass runs, with `IrBody.sources` filled
 in. A `gen` or `async` body is handed over before the split rewrites it,
 so `yield_` and `await_` are still there. Nothing is emitted.
 
-`IrSources` (`ir/ir.zena`) holds six tables:
+`IrSources` (`ir/ir.zena`) holds seven tables:
 
 - `nodes`, by instruction: the innermost statement or expression being
   lowered when the instruction was made, a contract clause for its
@@ -527,6 +527,15 @@ so `yield_` and `await_` are still there. Nothing is emitted.
   it replaces under a null test, so a write's instructions can span
   blocks, entered at the first and left at the last. A compound
   assignment is a read site, the operation, then a write site.
+- `calls`, in a compile of libraries: each call `a.f(x)` of a class
+  method that a client's subclass could override (`IrCallSite`). The
+  record holds the call, the method it was resolved to in the
+  receiver's class (its `WasmFunction`, whose `node` is the
+  declaration), that class, the values passed (the receiver first),
+  the results, and the first and last instructions of the call: a
+  direct call, or a call through the vtable when a subclass in the
+  compile overrides the method. The receiver and the arguments are
+  made before them, and only the results are read after them.
 
 An ordinary compile records none of it: `sources` stays null, and the
 only cost is the builder's null test per instruction. No pass keeps the
