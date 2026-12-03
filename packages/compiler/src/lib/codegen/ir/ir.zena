@@ -864,8 +864,16 @@ export final class IrMemberSite {
  * made before them, and only the results are read after them.
  */
 export final class IrCallSite {
-  /** The call: `a.charge(fee)`. */
-  call: CallExpression;
+  /**
+   * What the call is made for: the call expression of `a.charge(fee)`,
+   * the expression of an operator (`a + b`), a template literal that
+   * converts a class value with `:toString`, or, for the `dispose` that
+   * releases a resource, the statement lowering was working on. Null
+   * when lowering had no node in hand.
+   */
+  access: Node | null;
+  /** The method's key: its name, or a symbol-keyed method's key (`:toString`). */
+  key: String;
   /**
    * The method the call names, as lowering resolved it in the receiver's
    * class: its declaration (`WasmFunction.node`) has the clauses every
@@ -874,7 +882,10 @@ export final class IrCallSite {
   method: WasmFunction;
   /** The class the method was looked up in: the receiver's, as lowering knows it. */
   receiverClass: ClassType;
-  /** The values passed: the receiver, then the arguments as the call passes them. */
+  /**
+   * The receiver, then the arguments, as made before the call. A call
+   * may convert one to its parameter's type among its own instructions.
+   */
   args: GrowableArray<i32>;
   /** The call's values: none, one, or one per lane of an inline tuple. */
   results: GrowableArray<i32>;
@@ -883,8 +894,8 @@ export final class IrCallSite {
   /** The call's last instruction. */
   last: i32;
 
-  new(this.call, this.method, this.receiverClass, this.args, this.results,
-      this.first, this.last);
+  new(this.access, this.key, this.method, this.receiverClass, this.args,
+      this.results, this.first, this.last);
 }
 
 /**
@@ -930,7 +941,9 @@ export final class IrSources {
   members = new Array<IrMemberSite>();
   /**
    * In a compile of libraries, every call of a class method a client's
-   * subclass could override, in the order lowering made them.
+   * subclass could override, in the order lowering made them: method
+   * calls, a class's operators, a template's `:toString` and a resource's
+   * `dispose`.
    */
   calls = new Array<IrCallSite>();
 

@@ -291,9 +291,16 @@ function convertClassToString(cx: LoweringContext, value: i32, ct: ClassType, lo
   }
   let stringableIface = findImplementedWellKnownInterface(cx.wasm, ct, WellKnown.StringableInterface);
   if (stringableIface != null) {
+    // A client's subclass can override `:toString` of an open class: the
+    // call, and the receiver's conversion a direct call makes, are what
+    // another program can lower differently (`IrSources.calls`).
+    let first = cx.callSiteStart(ct, ':toString');
     let toStringMethod = cx.resolveDevirtualizedMethod(ct, ':toString');
     if (toStringMethod != null) {
-      return callUnaryToString(cx, toStringMethod, value);
+      let text = callUnaryToString(cx, toStringMethod, value);
+      cx.noteCallSite(first, null, ':toString', toStringMethod, ct, oneValue(value),
+          oneValue(text));
+      return text;
     }
     var resolvedOpt: WasmFunction | null = null;
     var hc: ClassType | null = ct;
@@ -311,8 +318,11 @@ function convertClassToString(cx: LoweringContext, value: i32, ct: ClassType, lo
     let ci = if (let (true, info) = cx.wasm.classInfos.get(getClassKey(ct))) info else null;
     if (resolvedOpt != null && ci != null && cx.vtableSlotIndex(ci, ':toString') >= 0) {
       let hsig = resolvedOpt.signature;
-      return cx.lowerVtableCall(value, ci, ':toString', hsig,
+      let text = cx.lowerVtableCall(value, ci, ':toString', hsig,
           oneValue(value), hsig.returns[0]);
+      cx.noteCallSite(first, null, ':toString', resolvedOpt, ct, oneValue(value),
+          oneValue(text));
+      return text;
     }
   }
   return lowerStringLiteral(cx, new StringLiteral(`<${ct.name}>`, loc));
