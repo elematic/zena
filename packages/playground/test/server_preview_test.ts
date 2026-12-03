@@ -9,11 +9,12 @@ import {
 } from '@zena-lang/compiler';
 import {
   injectPreviewBridge,
+  parsePreviewAddress,
   parseScopedRequestUrl,
   rewriteRootRelativeHtml,
   rewriteRootRelativeLocation,
 } from '../lib/service-worker/port-routing.js';
-import {parsePreviewAddress} from '../lib/zena-preview.js';
+import {ZenaProject} from '../lib/zena-project.js';
 import STDLIB_FILES from '../src/stdlib-data.json' with {type: 'json'};
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -195,5 +196,20 @@ export async function main(): Future<void> {
       runner.stop();
       await runPromise;
     }
+  });
+
+  test('startServer does not log an error before project scripts are loaded', async () => {
+    const project = new ZenaProject();
+    Object.defineProperty(project, 'isConnected', {
+      value: true,
+      configurable: true,
+    });
+    project.server = true;
+    await project.startServer();
+    assert.deepStrictEqual(project.consoleLogs, []);
+
+    project.files = {'main.zena': '   \n'};
+    await project.startServer();
+    assert.deepStrictEqual(project.consoleLogs, []);
   });
 });
