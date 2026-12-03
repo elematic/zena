@@ -416,6 +416,15 @@ inference keep the set too, so that a hover and the verifier say the
 same. Module variables are not in the set yet, since the verifier has
 no model of them.
 
+The set also says of which objects each field may be written. Most
+methods write the fields of the object they are called on and nothing
+else, and the ZIR shows it: the object written is the function's first
+parameter. For such a write the verifier keeps the field's map and
+forgets its value at the argument alone, so what was known of every
+other object's field holds after the call. A write through a reference
+the callee read out of a field can be to any object, and forgets the
+whole map.
+
 For a call that dispatches, the function that runs is not known when a
 library is verified alone, so the bound has to be declared:
 

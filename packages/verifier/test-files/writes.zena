@@ -55,13 +55,72 @@ export function writesLeft(pair: Pair): i32
   return pair.right;
 }
 
-// The field it writes may be any object's.
+// The other pair may be the one that is written.
 export function writesLeftOfEither(pair: Pair, other: Pair): i32
   requires (other.left == 1)
   ensures (other.left == 1)
 {
   pair.setLeft(9);
   return other.left;
+}
+
+// `setLeft` writes the pair it is called on and no other.
+export function writesLeftOfOne(pair: Pair, other: Pair): i32
+  requires (pair !== other)
+  requires (other.left == 1)
+  ensures (other.left == 1)
+{
+  pair.setLeft(9);
+  return other.left;
+}
+
+// So do a function that hands its parameter on, and one that calls
+// itself.
+export function handsOn(pair: Pair, other: Pair): i32
+  requires (pair !== other)
+  requires (other.left == 1)
+  ensures (other.left == 1)
+{
+  setsLeftThroughACall(pair);
+  countsDown(pair, 3);
+  return other.left;
+}
+
+final class Wrapper {
+  let inner: Pair;
+
+  new(this.inner);
+
+  // Writes an object it reads out of a field.
+  zero(): void {
+    this.inner.left = 0;
+  }
+}
+
+// The pair inside the wrapper may be the other pair, whatever the
+// wrapper is.
+export function writesInside(wrapper: Wrapper, other: Pair): i32
+  requires (other.left == 1)
+  ensures (other.left == 1)
+{
+  wrapper.zero();
+  return other.left;
+}
+
+function makesAndWrites() {
+  let made = new Pair(1, 2);
+  made.left = 5;
+  made.setLeft(6);
+  return made.left;
+}
+
+// A function that writes only an object it made writes none the caller
+// has.
+export function madeInside(pair: Pair): i32
+  requires (pair.left == 5)
+  ensures (pair.left == 5)
+{
+  return makesAndWrites();
 }
 
 // A function writes what the functions it calls write.
@@ -152,5 +211,6 @@ export function main(): i32 {
   return callKeeps(pair) + writesLeft(pair) + writesLeftOfEither(pair, pair) +
     writesThroughACall(pair) + writesInRecursion(pair) + recursionKeeps(pair) +
     throughAValue(pair, () => {}) + afterACatch(pair) + newKeeps(pair) + loopKeeps(pair, 2) +
-    loopWrites(pair, 2);
+    loopWrites(pair, 2) + writesLeftOfOne(pair, new Pair(1, 1)) + handsOn(pair, new Pair(1, 1)) +
+    writesInside(new Wrapper(pair), pair) + madeInside(pair);
 }

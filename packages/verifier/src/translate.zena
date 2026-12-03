@@ -1090,28 +1090,76 @@ final class Translator {
 
   /**
    * Forgets what the mutable fields hold: something ran that may have
-   * written them. With `written`, only the fields in it are forgotten.
+   * written them. With `written`, the bound of the callee of `call`,
+   * only what it names is forgotten.
    */
-  #forgetHeap(written: FieldSet | null = null): void {
-    this.#heap = this.#forgottenHeap(written);
+  #forgetHeap(written: FieldSet | null = null, call: i32 = -1): void {
+    this.#heap = this.#forgottenHeap(written, call);
   }
 
   /**
-   * The heap with a new unknown array for each mutable field, or for
-   * each one in `written` when that is given.
+   * The heap after something ran that may have written it.
+   *
+   * With no `written`, or one that is everything, each mutable field has
+   * a new unknown array. Otherwise a field that is not in `written`
+   * keeps its array, one written of any object has a new unknown array,
+   * and one written only of the objects the callee was handed keeps its
+   * array but for those objects (`#writtenAt`).
    */
-  #forgottenHeap(written: FieldSet | null = null): FixedArray<Term> {
+  #forgottenHeap(written: FieldSet | null = null, call: i32 = -1): FixedArray<Term> {
     let fields = this.#fields;
     let heap = new FixedArray<Term>(fields.length, 0 as Term);
     for (var number = 0; number < fields.length; number += 1) {
       let field = fields[number];
-      heap[number] = if (field.isMutable && (written == null || written.mayWrite(field))) {
-        this.#unknownArray(number, this.#block)
+      if (!field.isMutable) {
+        heap[number] = this.#heap[number];
+      } else if (written == null || written.isAll) {
+        heap[number] = this.#unknownArray(number, this.#block);
       } else {
-        this.#heap[number]
-      };
+        let write = written.of(field);
+        heap[number] = if (write == null) {
+          this.#heap[number]
+        } else if (write.anywhere || call < 0) {
+          this.#unknownArray(number, this.#block)
+        } else {
+          this.#writtenAt(number, write.parameters, call)
+        };
+      }
     }
     return heap;
+  }
+
+  /**
+   * A field's array after `call`, whose callee may write the field of
+   * the objects it was handed as the parameters numbered in
+   * `parameters` and of no other: the array as it was, with an unknown
+   * value stored at each of those arguments. Every other object's field
+   * is what it was, and two arguments that are one object are handled
+   * by the stores.
+   */
+  #writtenAt(number: i32, parameters: GrowableArray<i32>, call: i32): Term {
+    let body = this.#body;
+    let terms = this.#terms;
+    let field = this.#fields[number];
+    let start = body.a[call];
+    let count = body.extra[start];
+    var array = this.#heap[number];
+    for (let parameter in parameters) {
+      if (parameter >= count) {
+        return this.#unknownArray(number, this.#block);
+      }
+      let argument = body.extra[start + 1 + parameter];
+      if (!this.#isReference(argument)) {
+        return this.#unknownArray(number, this.#block);
+      }
+      let value = this.#unknown(
+        `field ${field.name ?? '?'} of %${argument} after %${call}`,
+        Sort.bitVector(termWidth(field.type)),
+        this.#block,
+      );
+      array = terms.store(array, this.#referenceOf(argument), value);
+    }
+    return array;
   }
 
   /**
@@ -1339,7 +1387,7 @@ final class Translator {
     // them when it has none. What its clauses say of the fields is said
     // of the heap before the call and the one after.
     let heapBefore = this.#heapByField();
-    this.#forgetHeap(this.#boundOf(inst));
+    this.#forgetHeap(this.#boundOf(inst), inst);
     let callee = this.#calleeOf(inst);
     if (callee == null) {
       return reached;

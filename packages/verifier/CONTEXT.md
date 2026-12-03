@@ -219,6 +219,24 @@ its function calls and every body has to be at hand.
 
 - **A body's own writes are its `struct_set`s.** An allocation is no
   write to an object that was there.
+- **A write is kept with where it happens** (`FieldWrite`,
+  `originOf`). The object written is one of the function's entry
+  parameters, seen through casts; or an object the body made, by a
+  `struct_new` or a constructor call; or anything else. A write to an
+  object the body made is left out of the bound: no caller has a
+  reference to it when it calls. A write through anything else, such
+  as a reference read out of a field or a block parameter that joins
+  two values, may be to any object. A wrong "this is an entry
+  parameter" or "the body made this" is unsound: the fixture's
+  `writesInside` is the clause that would then be proved.
+- **A callee's write to its parameter is the caller's write to the
+  argument** (`CallSite.origins`): the caller's own parameter, an
+  object the caller made, or any object.
+- **In the caller's formulas** (`Translator.#writtenAt`) a field
+  written only of the objects handed over keeps its array, with an
+  unknown value stored at each of those arguments. Reads through other
+  references then see the old value exactly when they are other
+  objects.
 - **A bound has two sets.** `returning` is what the function may have
   written when it returns, and is what a caller forgets after a call.
   It leaves out the blocks that cannot reach a return, such as the one
