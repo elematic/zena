@@ -10,6 +10,10 @@ import {
   decodeNoticeKey,
   decodePointerOutcome,
   decodeRect,
+  decodeRectList,
+  decodeSize,
+  decodeTextRange,
+  decodeU32,
   decodeU32List,
   decodeUtf8,
   encodeKeyEvent,
@@ -227,6 +231,84 @@ export class RenderEngine {
     const ok = this.#exports.core_bounds(this.#handle, renderId >>> 0);
     if (!ok) return null;
     return decodeRect(this.#readOutBytes());
+  }
+
+  coreCreateImage(bytes) {
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const ptr = u8.length > 0 ? this.#copyIn(u8) : 0;
+    try {
+      const ok =
+        this.#exports.core_create_image(this.#handle, ptr, u8.length) !== 0;
+      const out = this.#readOutBytes();
+      if (ok) {
+        return {ok: true, value: decodeU32(out)};
+      }
+      return {ok: false, error: decodeUtf8(out)};
+    } finally {
+      if (ptr !== 0) {
+        this.#exports.dealloc(ptr, u8.length);
+      }
+    }
+  }
+
+  coreDropImage(imageId) {
+    this.#exports.core_drop_image(this.#handle, imageId >>> 0);
+  }
+
+  coreImageSize(imageId) {
+    const ok = this.#exports.core_image_size(this.#handle, imageId >>> 0);
+    if (!ok) return null;
+    return decodeSize(this.#readOutBytes());
+  }
+
+  coreTextIndexAt(renderId, x, y) {
+    return (
+      this.#exports.core_text_index_at(this.#handle, renderId >>> 0, x, y) >>> 0
+    );
+  }
+
+  coreTextCaretRect(renderId, offset) {
+    const ok = this.#exports.core_text_caret_rect(
+      this.#handle,
+      renderId >>> 0,
+      offset >>> 0,
+    );
+    if (!ok) return null;
+    return decodeRect(this.#readOutBytes());
+  }
+
+  coreTextRangeRects(renderId, start, end) {
+    const ok = this.#exports.core_text_range_rects(
+      this.#handle,
+      renderId >>> 0,
+      start >>> 0,
+      end >>> 0,
+    );
+    if (!ok) return [];
+    return decodeRectList(this.#readOutBytes());
+  }
+
+  coreTextMoveLine(renderId, offset, delta, preferredX) {
+    return (
+      this.#exports.core_text_move_line(
+        this.#handle,
+        renderId >>> 0,
+        offset >>> 0,
+        delta | 0,
+        preferredX !== null && preferredX !== undefined ? 1 : 0,
+        preferredX ?? 0,
+      ) >>> 0
+    );
+  }
+
+  coreTextWordBounds(renderId, offset) {
+    const ok = this.#exports.core_text_word_bounds(
+      this.#handle,
+      renderId >>> 0,
+      offset >>> 0,
+    );
+    if (!ok) return {start: 0, end: 0};
+    return decodeTextRange(this.#readOutBytes());
   }
 
   coreCapturePointer(renderId) {

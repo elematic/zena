@@ -11,13 +11,15 @@
 
 use vello_cpu::color::{AlphaColor, PremulRgba8, Srgb};
 use vello_cpu::kurbo::{
-    Affine, BezPath, Point, Rect as KRect, RoundedRect, RoundedRectRadii, Shape, Stroke,
+    Affine, BezPath, Cap, Join, Point, Rect as KRect, RoundedRect, RoundedRectRadii, Shape, Stroke,
 };
-use vello_cpu::{Pixmap, RenderContext, Resources};
+use vello_cpu::peniko::{Extend, Fill, ImageQuality, ImageSampler};
+use vello_cpu::{Image, ImageSource, Pixmap, RenderContext, Resources};
 
 use super::text::TextEngine;
 use super::types::{
-    BorderColors, Color, Command, Corners, Edges, Quad, Rect, Shadow, TextDecoration,
+    BorderColors, Color, Command, Corners, DecorationCmd, DecorationUnderline, Edges, FillRule,
+    ImageCmd, ImageFit, LineCap, LineJoin, Quad, Rect, Shadow, VectorCmd, VectorPaint,
 };
 
 /// A CPU rasterizer sized to one surface.
@@ -95,6 +97,15 @@ impl Painter {
                         self.ctx.pop_clip_path();
                         clips -= 1;
                     }
+                }
+                Command::Vector(v) => {
+                    self.draw_vector(v);
+                }
+                Command::Image(img) => {
+                    self.draw_image(img);
+                }
+                Command::Decoration(d) => {
+                    self.draw_decoration(d);
                 }
             }
         }
@@ -346,35 +357,227 @@ impl Painter {
                     }));
 
                 // Text decoration (underline / line-through).
-                let deco = registered.decoration_of(part);
-                if deco != TextDecoration::None {
+                let (underline, strikethrough) = registered.decorations_of(part);
+                if underline || strikethrough {
                     let adv = glyph_run.advance();
                     if adv > 0.0 {
                         let metrics = parley_run.metrics();
                         let baseline = glyph_run.baseline();
-                        let (dy, thickness) = match deco {
-                            TextDecoration::Underline => (
-                                baseline + metrics.underline_offset.abs().max(size * 0.08),
-                                metrics.underline_size.max(1.0),
-                            ),
-                            TextDecoration::LineThrough => (
-                                baseline - metrics.strikethrough_offset.abs().max(metrics.ascent * 0.35),
-                                metrics.strikethrough_size.max(1.0),
-                            ),
-                            TextDecoration::None => unreachable!(),
-                        };
                         self.ctx.set_paint(color);
-                        self.ctx.fill_rect(&KRect::new(
-                            glyph_run.offset() as f64,
-                            dy as f64,
-                            (glyph_run.offset() + adv) as f64,
-                            (dy + thickness) as f64,
-                        ));
+                        if underline {
+                            let dy = baseline + metrics.underline_offset.abs().max(size * 0.08);
+                            let thickness = metrics.underline_size.max(1.0);
+                            self.ctx.fill_rect(&KRect::new(
+                                glyph_run.offset() as f64,
+                                dy as f64,
+                                (glyph_run.offset() + adv) as f64,
+                                (dy + thickness) as f64,
+                            ));
+                        }
+                        if strikethrough {
+                            let dy = baseline
+                                - metrics.strikethrough_offset.abs().max(metrics.ascent * 0.35);
+                            let thickness = metrics.strikethrough_size.max(1.0);
+                            self.ctx.fill_rect(&KRect::new(
+                                glyph_run.offset() as f64,
+                                dy as f64,
+                                (glyph_run.offset() + adv) as f64,
+                                (dy + thickness) as f64,
+                            ));
+                        }
                     }
                 }
             }
         }
         self.ctx.set_transform(Affine::IDENTITY);
+    }
+
+    fn draw_vector(&mut self, v: &VectorCmd) {
+        let opacity = v.opacity.clamp(0.0, 1.0);
+        if opacity <= 0.0
+            || v.bounds.width <= 0.0
+            || v.bounds.height <= 0.0
+            || v.view_box.width <= 0.0
+            || v.view_box.height <= 0.0
+        {
+            return;
+        }
+        let sx = (v.bounds.width / v.view_box.width) as f64;
+        let sy = (v.bounds.height / v.view_box.height) as f64;
+        let transform = Affine::translate((v.bounds.x as f64, v.bounds.y as f64))
+            * Affine::scale_non_uniform(sx, sy)
+            * Affine::translate((-v.view_box.x as f64, -v.view_box.y as f64));
+        let stroke_scale = ((sx + sy) * 0.5).max(0.001);
+
+        let resolve_paint = |p: VectorPaint| -> AlphaColor<Srgb> {
+            match p {
+                VectorPaint::CurrentColor(a) => scale_alpha(v.color, opacity * a.clamp(0.0, 1.0)),
+                VectorPaint::Solid(c) => scale_alpha(c, opacity),
+            }
+        };
+
+        self.ctx.set_transform(transform);
+        for layer in &v.layers {
+            if let Some(fill) = layer.fill {
+                self.ctx.set_fill_rule(match layer.fill_rule {
+                    FillRule::NonZero => Fill::NonZero,
+                    FillRule::EvenOdd => Fill::EvenOdd,
+                });
+                self.ctx.set_paint(resolve_paint(fill));
+                self.ctx.fill_path(&layer.path);
+            }
+            if let Some(st) = layer.stroke
+                && st.width > 0.0
+            {
+                let cap = match st.line_cap {
+                    LineCap::Butt => Cap::Butt,
+                    LineCap::Round => Cap::Round,
+                    LineCap::Square => Cap::Square,
+                };
+                let join = match st.line_join {
+                    LineJoin::Miter => Join::Miter,
+                    LineJoin::Round => Join::Round,
+                    LineJoin::Bevel => Join::Bevel,
+                };
+                let stroke = Stroke::new((st.width as f64) * stroke_scale)
+                    .with_caps(cap)
+                    .with_join(join);
+                self.ctx.set_paint(resolve_paint(st.paint));
+                self.ctx.set_stroke(stroke);
+                self.ctx.stroke_path(&layer.path);
+            }
+        }
+        self.ctx.set_fill_rule(Fill::NonZero);
+        self.ctx.set_transform(Affine::IDENTITY);
+    }
+
+    fn draw_image(&mut self, img: &ImageCmd) {
+        let opacity = img.opacity.clamp(0.0, 1.0);
+        if opacity <= 0.0 || img.bounds.width <= 0.0 || img.bounds.height <= 0.0 {
+            return;
+        }
+        let iw = img.pixmap.width() as f32;
+        let ih = img.pixmap.height() as f32;
+        if iw <= 0.0 || ih <= 0.0 {
+            return;
+        }
+        let bw = img.bounds.width;
+        let bh = img.bounds.height;
+        let (sx, sy) = match img.fit {
+            ImageFit::Fill => (bw / iw, bh / ih),
+            ImageFit::Contain => {
+                let s = (bw / iw).min(bh / ih);
+                (s, s)
+            }
+            ImageFit::Cover => {
+                let s = (bw / iw).max(bh / ih);
+                (s, s)
+            }
+            ImageFit::None => (1.0, 1.0),
+        };
+        let dw = iw * sx;
+        let dh = ih * sy;
+        let dx = img.bounds.x + (bw - dw) * 0.5;
+        let dy = img.bounds.y + (bh - dh) * 0.5;
+
+        let radii = img
+            .corner_radii
+            .unwrap_or_else(|| Corners::all(img.corner_radius));
+        let clip_path = rounded_path(&img.bounds, radii);
+        self.ctx.push_clip_path(&clip_path);
+        self.ctx.set_transform(Affine::IDENTITY);
+        self.ctx.set_paint_transform(
+            Affine::translate((dx as f64, dy as f64))
+                * Affine::scale_non_uniform(sx as f64, sy as f64),
+        );
+        self.ctx.set_paint(Image {
+            image: ImageSource::Pixmap(img.pixmap.clone()),
+            sampler: ImageSampler {
+                x_extend: Extend::Pad,
+                y_extend: Extend::Pad,
+                quality: ImageQuality::Medium,
+                alpha: opacity,
+            },
+        });
+        self.ctx.fill_rect(&KRect::new(
+            dx as f64,
+            dy as f64,
+            (dx + dw) as f64,
+            (dy + dh) as f64,
+        ));
+        self.ctx.set_paint_transform(Affine::IDENTITY);
+        self.ctx.pop_clip_path();
+    }
+
+    fn draw_decoration(&mut self, d: &DecorationCmd) {
+        let opacity = d.opacity.clamp(0.0, 1.0);
+        if opacity <= 0.0 || d.bounds.width <= 0.0 || d.bounds.height <= 0.0 {
+            return;
+        }
+        let radii = Corners::all(d.corner_radius.max(0.0));
+        if let Some(bg) = d.background {
+            let path = rounded_path(&d.bounds, radii);
+            self.ctx.set_paint(scale_alpha(bg, opacity));
+            self.ctx.fill_path(&path);
+        }
+        if let Some(bc) = d.border_color
+            && d.border_width > 0.0
+        {
+            let inset = inset_rect(&d.bounds, d.border_width * 0.5);
+            let inner_radii = Corners {
+                top_left: (radii.top_left - d.border_width * 0.5).max(0.0),
+                top_right: (radii.top_right - d.border_width * 0.5).max(0.0),
+                bottom_right: (radii.bottom_right - d.border_width * 0.5).max(0.0),
+                bottom_left: (radii.bottom_left - d.border_width * 0.5).max(0.0),
+            };
+            let path = rounded_path(&inset, inner_radii);
+            self.ctx.set_paint(scale_alpha(bc, opacity));
+            self.ctx.set_stroke(Stroke::new(d.border_width as f64));
+            self.ctx.stroke_path(&path);
+        }
+        if d.underline_style != DecorationUnderline::None {
+            let color = d
+                .underline_color
+                .or(d.border_color)
+                .unwrap_or(Color::rgb(0.9, 0.2, 0.2));
+            let x0 = d.bounds.x as f64;
+            let x1 = (d.bounds.x + d.bounds.width) as f64;
+            let y = (d.bounds.y + d.bounds.height - 1.5) as f64;
+            self.ctx.set_paint(scale_alpha(color, opacity));
+            match d.underline_style {
+                DecorationUnderline::None => {}
+                DecorationUnderline::Solid => {
+                    self.ctx.fill_rect(&KRect::new(x0, y, x1, y + 1.5));
+                }
+                DecorationUnderline::Dashed => {
+                    let mut p = BezPath::new();
+                    p.move_to(Point::new(x0, y));
+                    p.line_to(Point::new(x1, y));
+                    self.ctx
+                        .set_stroke(Stroke::new(1.5).with_dashes(0.0, [4.0, 3.0]));
+                    self.ctx.stroke_path(&p);
+                }
+                DecorationUnderline::Wavy => {
+                    let mut p = BezPath::new();
+                    let step = 3.0;
+                    let amp = 1.5;
+                    p.move_to(Point::new(x0, y));
+                    let mut x = x0;
+                    let mut up = true;
+                    while x < x1 {
+                        let nx = (x + step).min(x1);
+                        let mid = (x + nx) * 0.5;
+                        let cy = if up { y - amp } else { y + amp };
+                        p.quad_to(Point::new(mid, cy), Point::new(nx, y));
+                        x = nx;
+                        up = !up;
+                    }
+                    self.ctx
+                        .set_stroke(Stroke::new(1.3).with_caps(Cap::Round).with_join(Join::Round));
+                    self.ctx.stroke_path(&p);
+                }
+            }
+        }
     }
 
     /// The rasterized frame, premultiplied sRGB, row-major.
@@ -893,5 +1096,132 @@ mod tests {
         assert_eq!((corner.r, corner.g, corner.b), (255, 255, 255), "rounded clip corner");
         let center = at(&p2, 20, 20);
         assert_eq!((center.r, center.g, center.b), (0, 0, 255), "rounded clip center");
+    }
+
+    #[test]
+    fn vector_image_and_wavy_decoration_rasterize() {
+        let text = TextEngine::new();
+        let mut p = Painter::new(60, 40);
+        let tri = BezPath::from_svg("M 2 2 L 22 12 L 2 22 Z").unwrap();
+        let vec_cmd = Command::Vector(VectorCmd {
+            bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 24.0,
+                height: 24.0,
+            },
+            view_box: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 24.0,
+                height: 24.0,
+            },
+            color: Color::rgb(0.9, 0.1, 0.1),
+            opacity: 1.0,
+            layers: vec![crate::types::PaintedVectorLayer {
+                path: std::sync::Arc::new(tri),
+                fill: Some(VectorPaint::CurrentColor(1.0)),
+                stroke: None,
+                fill_rule: FillRule::NonZero,
+            }],
+        });
+
+        // 2x2 blue bitmap image.
+        let blue_px = PremulRgba8 {
+            r: 0,
+            g: 0,
+            b: 255,
+            a: 255,
+        };
+        let pix = std::sync::Arc::new(Pixmap::from_parts(vec![blue_px; 4], 2, 2));
+        let img_cmd = Command::Image(ImageCmd {
+            image: 1,
+            pixmap: pix,
+            bounds: Rect {
+                x: 30.0,
+                y: 4.0,
+                width: 20.0,
+                height: 20.0,
+            },
+            fit: ImageFit::Fill,
+            opacity: 1.0,
+            corner_radius: 0.0,
+            corner_radii: None,
+        });
+
+        let wavy_cmd = Command::Decoration(DecorationCmd {
+            bounds: Rect {
+                x: 2.0,
+                y: 28.0,
+                width: 40.0,
+                height: 10.0,
+            },
+            background: None,
+            border_color: None,
+            border_width: 0.0,
+            corner_radius: 0.0,
+            underline_style: DecorationUnderline::Wavy,
+            underline_color: Some(Color::rgb(0.0, 0.7, 0.0)),
+            opacity: 1.0,
+        });
+
+        p.draw(&[vec_cmd, img_cmd, wavy_cmd], WHITE, &text);
+        let tri_px = at(&p, 8, 12);
+        assert!(tri_px.r > 200 && tri_px.g < 40 && tri_px.b < 40, "vector fill {tri_px:?}");
+        let bmp_px = at(&p, 40, 14);
+        assert!(bmp_px.b > 200 && bmp_px.r < 40, "image fill {bmp_px:?}");
+        // Wavy green pixels appear near y = 36.
+        let has_wavy_green = (4..38).any(|x| {
+            (34..=38).any(|y| {
+                let c = at(&p, x, y);
+                c.g > 120 && c.r < 120
+            })
+        });
+        assert!(has_wavy_green, "expected green wavy underline");
+    }
+
+    #[test]
+    fn non_square_contain_image_does_not_smear_letterbox() {
+        let text = TextEngine::new();
+        let mut p = Painter::new(40, 40);
+        // 4x1 wide red strip contained inside a 40x40 box -> spans y=15..25; y<14 and y>26 stay white.
+        let red_px = PremulRgba8 {
+            r: 220,
+            g: 20,
+            b: 20,
+            a: 255,
+        };
+        let pix = std::sync::Arc::new(Pixmap::from_parts(vec![red_px; 4], 4, 1));
+        let img_cmd = Command::Image(ImageCmd {
+            image: 2,
+            pixmap: pix,
+            bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 40.0,
+                height: 40.0,
+            },
+            fit: ImageFit::Contain,
+            opacity: 1.0,
+            corner_radius: 0.0,
+            corner_radii: None,
+        });
+
+        p.draw(&[img_cmd], WHITE, &text);
+        let center_px = at(&p, 20, 20);
+        assert!(
+            center_px.r > 200 && center_px.g < 40 && center_px.b < 40,
+            "expected red image strip at center, got {center_px:?}"
+        );
+        let white_px = PremulRgba8 {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 255,
+        };
+        let top_bar = at(&p, 20, 5);
+        assert_eq!(top_bar, white_px, "top letterbox must not smear edge pixels");
+        let bottom_bar = at(&p, 20, 35);
+        assert_eq!(bottom_bar, white_px, "bottom letterbox must not smear edge pixels");
     }
 }

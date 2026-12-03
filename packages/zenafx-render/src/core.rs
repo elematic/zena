@@ -14,7 +14,11 @@
 //! [`WatchFlags`] request them.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use vello_cpu::Pixmap;
+use vello_cpu::color::PremulRgba8;
+use vello_cpu::kurbo::BezPath;
 #[cfg(feature = "wasmtime")]
 use wasmtime::component::{ComponentType, Lift, Lower};
 
@@ -23,8 +27,11 @@ use super::layout::{Placed, measure_text, place_with};
 use super::scene::{Cursor, NodeStyle, TextSelection};
 use super::text::TextEngine;
 use super::types::{
-    A11yStates, ClipRect, Color, Command, Content, Corners, Edges, Flex, Glyphs, HostEnv, Layout,
-    Measured, Node as FlatNode, Overflow, OwnBox, Quad, Rect, Semantics, Size, TextStyle,
+    A11yStates, CaretStyle, ClipRect, Color, Command, Content, Corners, DecorationCmd,
+    DecorationLayer, Edges, Flex, Glyphs, HostEnv, ImageCmd, Layout, Measured, Node as FlatNode,
+    Overflow, OverlayAnchor, OverlayDismiss, OverlayDismissReason, OverlaySpec, OwnBox,
+    PaintedVectorLayer, PathCmd, PathData, Placement, Quad, RangeDecoration, Rect, Semantics, Size,
+    TextCaret, TextRange, TextSpan, TextStyle, VectorCmd,
 };
 
 /// Scrollbar thumb geometry and colours, matching `scene.rs`.
@@ -331,6 +338,38 @@ pub struct StatesOp {
     pub states: A11yStates,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct OverlayOp {
+    pub id: u32,
+    pub overlay: Option<OverlaySpec>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct TextSpansOp {
+    pub id: u32,
+    pub spans: Vec<TextSpan>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct TextDecorationsOp {
+    pub id: u32,
+    pub decorations: Vec<RangeDecoration>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct TextCaretsOp {
+    pub id: u32,
+    pub carets: Vec<TextCaret>,
+}
+
 /// One flat render-tree mutation sent from the platform component.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
@@ -364,6 +403,14 @@ pub enum RenderOp {
     SetSemantics(SemanticsOp),
     #[cfg_attr(feature = "wasmtime", component(name = "set-states"))]
     SetStates(StatesOp),
+    #[cfg_attr(feature = "wasmtime", component(name = "set-overlay"))]
+    SetOverlay(OverlayOp),
+    #[cfg_attr(feature = "wasmtime", component(name = "set-text-spans"))]
+    SetTextSpans(TextSpansOp),
+    #[cfg_attr(feature = "wasmtime", component(name = "set-text-decorations"))]
+    SetTextDecorations(TextDecorationsOp),
+    #[cfg_attr(feature = "wasmtime", component(name = "set-text-carets"))]
+    SetTextCarets(TextCaretsOp),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -408,6 +455,8 @@ pub enum CoreEvent {
     ScrollChanged(Vec<NodeScroll>),
     #[cfg_attr(feature = "wasmtime", component(name = "env-changed"))]
     EnvChanged(HostEnv),
+    #[cfg_attr(feature = "wasmtime", component(name = "overlay-dismissed"))]
+    OverlayDismissed(OverlayDismiss),
 }
 
 /// Outcome of processing a pointer input in [`RenderCore`].
@@ -458,6 +507,20 @@ struct Press {
     count: u8,
 }
 
+struct DecodedImage {
+    width: u32,
+    height: u32,
+    pixmap: Arc<Pixmap>,
+}
+
+#[derive(Clone, Debug)]
+struct PaintedLayer {
+    overlay_id: Option<u32>,
+    modal: bool,
+    dismiss_on_outside: bool,
+    nodes: Vec<u32>,
+}
+
 struct RenderNode {
     own_box: OwnBox,
     layout: Layout,
@@ -475,6 +538,13 @@ struct RenderNode {
     scroll: (f32, f32),
     spilled: bool,
     joined: String,
+    vector_paths: Vec<Arc<BezPath>>,
+    spans: Vec<TextSpan>,
+    decorations: Vec<RangeDecoration>,
+    carets: Vec<TextCaret>,
+    flow_child_ranges: Vec<(u32, u32, u32)>,
+    overlay: Option<OverlaySpec>,
+    overlay_seq: u64,
     /// Last reported size for `WatchFlags::SIZE` change detection.
     last_size: Option<(f32, f32)>,
     /// Last reported scroll/reach for `WatchFlags::SCROLL` change detection.
@@ -482,7 +552,7 @@ struct RenderNode {
 }
 
 impl RenderNode {
-    fn from_def(def: RenderNodeDef, run: Option<u32>) -> Self {
+    fn from_def(def: RenderNodeDef, run: Option<u32>, vector_paths: Vec<Arc<BezPath>>) -> Self {
         Self {
             own_box: def.own_box,
             layout: def.layout,
@@ -500,6 +570,13 @@ impl RenderNode {
             scroll: (0.0, 0.0),
             spilled: false,
             joined: String::new(),
+            vector_paths,
+            spans: Vec::new(),
+            decorations: Vec::new(),
+            carets: Vec::new(),
+            flow_child_ranges: Vec::new(),
+            overlay: None,
+            overlay_seq: 0,
             last_size: None,
             last_scroll: None,
         }
@@ -515,7 +592,9 @@ pub struct RenderCore {
     rects: HashMap<u32, Rect>,
     clips: HashMap<u32, Option<Rect>>,
     reaches: HashMap<u32, Size>,
+    flow_span_rects: HashMap<u32, Vec<Rect>>,
     painted: Vec<u32>,
+    painted_layers: Vec<PaintedLayer>,
     hovered: Option<u32>,
     pressed: Option<u32>,
     captured: Option<u32>,
@@ -538,6 +617,10 @@ pub struct RenderCore {
     draw_hover: Option<Option<u32>>,
     last_draw_stats: DrawStats,
     inspect_highlight: Option<u32>,
+    images: HashMap<u32, DecodedImage>,
+    next_image_id: u32,
+    svg_cache: HashMap<String, Arc<BezPath>>,
+    next_overlay_seq: u64,
 }
 
 impl RenderCore {
@@ -629,11 +712,74 @@ impl RenderCore {
         self.hit(x, y)
     }
 
+    /// Decode PNG, JPEG, or WebP image bytes into a retained RGBA texture handle.
+    pub fn create_image(&mut self, bytes: &[u8]) -> Result<u32, String> {
+        let img = image::load_from_memory(bytes).map_err(|e| format!("invalid image: {e}"))?;
+        let rgba = img.to_rgba8();
+        let width = rgba.width();
+        let height = rgba.height();
+        if width == 0 || height == 0 || width > u16::MAX as u32 || height > u16::MAX as u32 {
+            return Err(format!("image dimensions out of range: {width}x{height}"));
+        }
+        let mut may_alpha = false;
+        let mut premul = Vec::with_capacity((width * height) as usize);
+        for px in rgba.pixels() {
+            let [r, g, b, a] = px.0;
+            if a < 255 {
+                may_alpha = true;
+            }
+            let af = a as f32 / 255.0;
+            premul.push(PremulRgba8 {
+                r: (r as f32 * af + 0.5) as u8,
+                g: (g as f32 * af + 0.5) as u8,
+                b: (b as f32 * af + 0.5) as u8,
+                a,
+            });
+        }
+        let pixmap = Arc::new(Pixmap::from_parts_with_opacity(
+            premul,
+            width as u16,
+            height as u16,
+            may_alpha,
+        ));
+        let mut id = self.next_image_id.max(1);
+        while self.images.contains_key(&id) {
+            id = id.wrapping_add(1).max(1);
+        }
+        self.next_image_id = id.wrapping_add(1).max(1);
+        self.images.insert(
+            id,
+            DecodedImage {
+                width,
+                height,
+                pixmap,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Release a retained image handle.
+    pub fn drop_image(&mut self, id: u32) {
+        if self.images.remove(&id).is_some() {
+            self.mark_unsolved();
+        }
+    }
+
+    /// Query the pixel dimensions of a retained image handle, if valid.
+    pub fn image_size(&self, id: u32) -> Option<Size> {
+        self.images.get(&id).map(|img| Size {
+            width: img.width as f32,
+            height: img.height as f32,
+        })
+    }
+
     /// Inspect a single render node's box model, layout, and interaction state.
     pub fn inspect_node(&self, id: u32) -> Option<RenderNodeInspect> {
         let node = self.nodes.get(&id)?;
         let kind = match (&node.style, node.layout) {
             (NodeStyle::Text(_), _) => "text",
+            (NodeStyle::Vector(_), _) => "vector",
+            (NodeStyle::Image(_), _) => "image",
             (_, Layout::Flow(_)) => "flow",
             _ => "box",
         };
@@ -672,15 +818,19 @@ impl RenderCore {
         })
     }
 
-    /// Inspect all live nodes reachable from the root in breadth-first order.
+    /// Inspect all live nodes reachable from the root and active overlays in breadth-first order.
     pub fn inspect_tree(&self) -> Vec<RenderNodeInspect> {
-        let Some(root) = self.root else {
-            return Vec::new();
-        };
-        if !self.nodes.contains_key(&root) {
-            return Vec::new();
+        let mut order = Vec::new();
+        if let Some(root) = self.root
+            && self.nodes.contains_key(&root)
+        {
+            order.push(root);
         }
-        let mut order = vec![root];
+        for (ov_id, _) in self.sorted_overlays() {
+            if !order.contains(&ov_id) {
+                order.push(ov_id);
+            }
+        }
         let mut i = 0;
         while i < order.len() {
             let id = order[i];
@@ -740,6 +890,64 @@ impl RenderCore {
         }
     }
 
+    fn sync_node_vector_paths(&mut self, style: &NodeStyle) -> Vec<Arc<BezPath>> {
+        let NodeStyle::Vector(vg) = style else {
+            return Vec::new();
+        };
+        vg.layers
+            .iter()
+            .map(|layer| self.resolve_path(&layer.path))
+            .collect()
+    }
+
+    fn resolve_path(&mut self, path: &PathData) -> Arc<BezPath> {
+        match path {
+            PathData::Svg(svg) => {
+                if let Some(cached) = self.svg_cache.get(svg) {
+                    return Arc::clone(cached);
+                }
+                let parsed = Arc::new(BezPath::from_svg(svg).unwrap_or_default());
+                if self.svg_cache.len() > 2048 {
+                    self.svg_cache.clear();
+                }
+                self.svg_cache.insert(svg.clone(), Arc::clone(&parsed));
+                parsed
+            }
+            PathData::Commands(cmds) => {
+                let mut bez = BezPath::new();
+                for cmd in cmds {
+                    match cmd {
+                        PathCmd::MoveTo(p) => bez.move_to((p.x as f64, p.y as f64)),
+                        PathCmd::LineTo(p) => bez.line_to((p.x as f64, p.y as f64)),
+                        PathCmd::QuadTo(q) => {
+                            bez.quad_to((q.cx as f64, q.cy as f64), (q.x as f64, q.y as f64))
+                        }
+                        PathCmd::CubicTo(c) => bez.curve_to(
+                            (c.c1x as f64, c.c1y as f64),
+                            (c.c2x as f64, c.c2y as f64),
+                            (c.x as f64, c.y as f64),
+                        ),
+                        PathCmd::Close => bez.close_path(),
+                    }
+                }
+                Arc::new(bez)
+            }
+        }
+    }
+
+    fn sorted_overlays(&self) -> Vec<(u32, OverlaySpec)> {
+        let mut active: Vec<(u32, OverlaySpec, u64)> = self
+            .nodes
+            .iter()
+            .filter_map(|(&id, node)| {
+                let spec = node.overlay?;
+                Some((id, spec, node.overlay_seq))
+            })
+            .collect();
+        active.sort_by_key(|&(_, spec, seq)| (spec.tier, seq));
+        active.into_iter().map(|(id, spec, _)| (id, spec)).collect()
+    }
+
     fn apply_one(&mut self, op: &RenderOp, text: &mut TextEngine) {
         match op {
             RenderOp::Create(CreateOp { id, def }) => {
@@ -749,12 +957,16 @@ impl RenderCore {
                 {
                     text.release_run(run);
                 }
+                let vector_paths = self.sync_node_vector_paths(&def.style);
                 let run = match &def.style {
                     NodeStyle::Text(tc) => Some(text.register_run(&tc.content, &tc.style)),
-                    NodeStyle::Nothing | NodeStyle::Fill(_) => None,
+                    NodeStyle::Nothing
+                    | NodeStyle::Fill(_)
+                    | NodeStyle::Vector(_)
+                    | NodeStyle::Image(_) => None,
                 };
                 self.nodes
-                    .insert(*id, RenderNode::from_def(def.clone(), run));
+                    .insert(*id, RenderNode::from_def(def.clone(), run, vector_paths));
                 self.mark_unsolved();
             }
             RenderOp::Remove(id) => {
@@ -783,6 +995,7 @@ impl RenderCore {
                     self.rects.remove(id);
                     self.clips.remove(id);
                     self.reaches.remove(id);
+                    self.flow_span_rects.remove(id);
                     self.forget_node(*id);
                     if let Some(container) = flow_parent {
                         self.reflow(container, text);
@@ -880,6 +1093,7 @@ impl RenderCore {
                             text.release_run(run);
                         }
                         node.joined.clear();
+                        node.flow_child_ranges.clear();
                     }
                     let children = self.nodes.get(id).map(|n| n.children.clone()).unwrap_or_default();
                     for child in children {
@@ -887,7 +1101,11 @@ impl RenderCore {
                             && c.run.is_none()
                             && let NodeStyle::Text(tc) = &c.style
                         {
-                            c.run = Some(text.register_run(&tc.content, &tc.style));
+                            c.run = Some(if c.spans.is_empty() {
+                                text.register_run(&tc.content, &tc.style)
+                            } else {
+                                text.register_run_with_spans(&tc.content, &tc.style, &c.spans)
+                            });
                         }
                     }
                 }
@@ -895,29 +1113,57 @@ impl RenderCore {
             }
             RenderOp::SetStyle(StyleOp { id, style }) => {
                 let flow_parent = self.flow_above(*id);
+                let unchanged = self.nodes.get(id).is_some_and(|n| n.style == *style);
+                if unchanged {
+                    return;
+                }
+                let vector_paths = self.sync_node_vector_paths(style);
                 let Some(node) = self.nodes.get_mut(id) else {
                     return;
                 };
-                if node.style == *style {
-                    return;
-                }
                 let prev_was_text = matches!(node.style, NodeStyle::Text(_));
+                let size_changed = match (&node.style, style) {
+                    (NodeStyle::Vector(old), NodeStyle::Vector(new)) => {
+                        old.view_box != new.view_box
+                    }
+                    (NodeStyle::Image(old), NodeStyle::Image(new)) => old.image != new.image,
+                    (NodeStyle::Vector(_) | NodeStyle::Image(_), _)
+                    | (_, NodeStyle::Vector(_) | NodeStyle::Image(_)) => true,
+                    _ => false,
+                };
                 node.style = style.clone();
+                node.vector_paths = vector_paths;
                 if flow_parent.is_none() {
                     match &node.style {
                         NodeStyle::Text(tc) => {
                             if let Some(run) = node.run {
-                                text.update_run(run, &tc.content, &tc.style);
+                                if node.spans.is_empty() {
+                                    text.update_run(run, &tc.content, &tc.style);
+                                } else {
+                                    text.update_run_with_spans(
+                                        run,
+                                        &tc.content,
+                                        &tc.style,
+                                        &node.spans,
+                                    );
+                                }
                             } else {
-                                node.run = Some(text.register_run(&tc.content, &tc.style));
+                                node.run = Some(if node.spans.is_empty() {
+                                    text.register_run(&tc.content, &tc.style)
+                                } else {
+                                    text.register_run_with_spans(&tc.content, &tc.style, &node.spans)
+                                });
                             }
                             self.mark_unsolved();
                         }
-                        NodeStyle::Nothing | NodeStyle::Fill(_) => {
+                        NodeStyle::Nothing
+                        | NodeStyle::Fill(_)
+                        | NodeStyle::Vector(_)
+                        | NodeStyle::Image(_) => {
                             if let Some(run) = node.run.take() {
                                 text.release_run(run);
                             }
-                            if prev_was_text {
+                            if prev_was_text || size_changed {
                                 self.mark_unsolved();
                             } else {
                                 // Pure fill/visual style change needs repaint only.
@@ -943,9 +1189,22 @@ impl RenderCore {
                     tc.content = content.clone();
                     if flow_parent.is_none() {
                         if let Some(run) = node.run {
-                            text.update_run(run, &tc.content, &tc.style);
+                            if node.spans.is_empty() {
+                                text.update_run(run, &tc.content, &tc.style);
+                            } else {
+                                text.update_run_with_spans(
+                                    run,
+                                    &tc.content,
+                                    &tc.style,
+                                    &node.spans,
+                                );
+                            }
                         } else {
-                            node.run = Some(text.register_run(&tc.content, &tc.style));
+                            node.run = Some(if node.spans.is_empty() {
+                                text.register_run(&tc.content, &tc.style)
+                            } else {
+                                text.register_run_with_spans(&tc.content, &tc.style, &node.spans)
+                            });
                         }
                     }
                 } else {
@@ -969,9 +1228,22 @@ impl RenderCore {
                     tc.style = style.clone();
                     if flow_parent.is_none() {
                         if let Some(run) = node.run {
-                            text.update_run(run, &tc.content, &tc.style);
+                            if node.spans.is_empty() {
+                                text.update_run(run, &tc.content, &tc.style);
+                            } else {
+                                text.update_run_with_spans(
+                                    run,
+                                    &tc.content,
+                                    &tc.style,
+                                    &node.spans,
+                                );
+                            }
                         } else {
-                            node.run = Some(text.register_run(&tc.content, &tc.style));
+                            node.run = Some(if node.spans.is_empty() {
+                                text.register_run(&tc.content, &tc.style)
+                            } else {
+                                text.register_run_with_spans(&tc.content, &tc.style, &node.spans)
+                            });
                         }
                     }
                 } else {
@@ -1020,6 +1292,57 @@ impl RenderCore {
                     node.states = *states;
                 }
             }
+            RenderOp::SetOverlay(OverlayOp { id, overlay }) => {
+                let seq = if overlay.is_some() {
+                    self.next_overlay_seq += 1;
+                    self.next_overlay_seq
+                } else {
+                    0
+                };
+                if let Some(node) = self.nodes.get_mut(id)
+                    && node.overlay != *overlay
+                {
+                    node.overlay = *overlay;
+                    node.overlay_seq = seq;
+                    self.mark_unsolved();
+                }
+            }
+            RenderOp::SetTextSpans(TextSpansOp { id, spans }) => {
+                let flow_parent = self.flow_above(*id);
+                let Some(node) = self.nodes.get_mut(id) else {
+                    return;
+                };
+                if node.spans == *spans {
+                    return;
+                }
+                node.spans = spans.clone();
+                if let Some(container) = flow_parent {
+                    self.reflow(container, text);
+                    self.mark_unsolved();
+                } else if node.layout.flow().is_some() {
+                    self.reflow(*id, text);
+                    self.mark_unsolved();
+                } else if let Some(run) = node.run {
+                    text.set_run_spans(run, spans);
+                    self.mark_unsolved();
+                }
+            }
+            RenderOp::SetTextDecorations(TextDecorationsOp { id, decorations }) => {
+                if let Some(node) = self.nodes.get_mut(id)
+                    && node.decorations != *decorations
+                {
+                    node.decorations = decorations.clone();
+                    self.dirty = true;
+                }
+            }
+            RenderOp::SetTextCarets(TextCaretsOp { id, carets }) => {
+                if let Some(node) = self.nodes.get_mut(id)
+                    && node.carets != *carets
+                {
+                    node.carets = carets.clone();
+                    self.dirty = true;
+                }
+            }
         }
     }
 
@@ -1039,34 +1362,58 @@ impl RenderCore {
     }
 
     fn reflow(&mut self, container: u32, text: &mut TextEngine) {
-        let Some((flow, children, existing_run)) = self.nodes.get(&container).and_then(|n| {
-            let flow = n.layout.flow()?;
-            Some((flow, n.children.clone(), n.run))
-        }) else {
+        let Some((flow, children, existing_run, container_spans)) =
+            self.nodes.get(&container).and_then(|n| {
+                let flow = n.layout.flow()?;
+                Some((flow, n.children.clone(), n.run, n.spans.clone()))
+            })
+        else {
             return;
         };
-        let parts: Vec<(&str, &TextStyle)> = children
-            .iter()
-            .filter_map(|child| match &self.nodes.get(child)?.style {
-                NodeStyle::Text(tc) => Some((tc.content.as_str(), &tc.style)),
-                _ => None,
-            })
-            .collect();
-        let joined: String = parts.iter().map(|(s, _)| *s).collect();
+        let mut parts: Vec<(&str, &TextStyle)> = Vec::new();
+        let mut ranges: Vec<(u32, u32, u32)> = Vec::new();
+        let mut all_spans = container_spans;
+        let mut joined = String::new();
+        for &child in &children {
+            let Some(child_node) = self.nodes.get(&child) else {
+                continue;
+            };
+            if let NodeStyle::Text(tc) = &child_node.style {
+                let start = joined.len() as u32;
+                joined.push_str(&tc.content);
+                let end = joined.len() as u32;
+                parts.push((tc.content.as_str(), &tc.style));
+                ranges.push((child, start, end));
+                for span in &child_node.spans {
+                    all_spans.push(TextSpan {
+                        start: start + span.start,
+                        end: start + span.end,
+                        ..span.clone()
+                    });
+                }
+            }
+        }
         let new_run = if parts.is_empty() {
             if let Some(run) = existing_run {
                 text.release_run(run);
             }
             None
         } else if let Some(run) = existing_run {
-            text.update_parts(run, &parts, &flow);
+            if all_spans.is_empty() {
+                text.update_parts(run, &parts, &flow);
+            } else {
+                text.update_parts_with_spans(run, &parts, &flow, &all_spans);
+            }
             Some(run)
-        } else {
+        } else if all_spans.is_empty() {
             Some(text.register_parts(&parts, &flow))
+        } else {
+            Some(text.register_parts_with_spans(&parts, &flow, &all_spans))
         };
         if let Some(node) = self.nodes.get_mut(&container) {
             node.run = new_run;
             node.joined = joined;
+            node.flow_child_ranges = ranges;
         }
     }
 
@@ -1092,22 +1439,10 @@ impl RenderCore {
         }
     }
 
-    /// Solve layout at `available` and return the display list.
-    ///
-    /// Also detects watched `SIZE` and `SCROLL` changes and hover changes
-    /// caused by layout moving boxes under a stationary pointer, queueing them
-    /// for [`RenderCore::take_events`].
-    pub fn draw(&mut self, available: Size, text: &mut TextEngine) -> Vec<Command> {
-        let Some(root) = self.root else {
-            self.dirty = false;
-            return Vec::new();
-        };
-        if !self.nodes.contains_key(&root) {
-            self.dirty = false;
-            return Vec::new();
-        }
-
-        // Flatten breadth-first for `place_with`.
+    fn build_flat_subtree(
+        &self,
+        root: u32,
+    ) -> (Vec<u32>, Vec<Vec<u32>>, HashMap<u32, u32>, Vec<FlatNode>) {
         let mut order: Vec<u32> = vec![root];
         let mut children_of: Vec<Vec<u32>> = Vec::new();
         let mut i = 0;
@@ -1129,86 +1464,78 @@ impl RenderCore {
             children_of.push(children);
             i += 1;
         }
-
         let mut position_of: HashMap<u32, u32> = HashMap::with_capacity(order.len());
         for (idx, &id) in order.iter().enumerate() {
             position_of.insert(id, idx as u32);
         }
-
-        let stands = !self.unsolved
-            && self
-                .solved
-                .as_ref()
-                .is_some_and(|s| s.available == available && s.scale == text.scale());
-        let did_solve = !stands;
-        let solve_start = now_us();
-        if !stands {
-            let flat: Vec<FlatNode> = order
-                .iter()
-                .zip(&children_of)
-                .map(|(&id, children)| {
-                    let node = &self.nodes[&id];
-                    let first = children
-                        .first()
-                        .and_then(|c| position_of.get(c).copied())
-                        .unwrap_or(0);
-                    FlatNode {
-                        own_box: node.own_box,
-                        content: match (node.run, node.layout) {
-                            (Some(run), _) => Content::Text(run),
-                            (None, Layout::Flex(flex)) => Content::Box(flex),
-                            (None, Layout::Flow(_)) => Content::Box(Flex::default()),
+        let flat: Vec<FlatNode> = order
+            .iter()
+            .zip(&children_of)
+            .map(|(&id, children)| {
+                let node = &self.nodes[&id];
+                let first = children
+                    .first()
+                    .and_then(|c| position_of.get(c).copied())
+                    .unwrap_or(0);
+                let content = if let Some(run) = node.run {
+                    Content::Text(run)
+                } else {
+                    match &node.style {
+                        NodeStyle::Vector(vg) => Content::Intrinsic(Size {
+                            width: vg.view_box.width.max(0.0),
+                            height: vg.view_box.height.max(0.0),
+                        }),
+                        NodeStyle::Image(ic) => Content::Intrinsic(
+                            self.images.get(&ic.image).map_or(
+                                Size {
+                                    width: 0.0,
+                                    height: 0.0,
+                                },
+                                |im| Size {
+                                    width: im.width as f32,
+                                    height: im.height as f32,
+                                },
+                            ),
+                        ),
+                        _ => match node.layout {
+                            Layout::Flex(flex) => Content::Box(flex),
+                            Layout::Flow(_) => Content::Box(Flex::default()),
                         },
-                        first_child: first,
-                        child_count: children.len() as u32,
                     }
-                })
-                .collect();
-            let placed = place_with(&flat, available, |content, query| match content {
-                Content::Text(run) => measure_text(text, *run, query),
-                _ => Measured {
-                    width: 0.0,
-                    height: 0.0,
-                    baseline: 0.0,
-                },
-            });
-            self.solved = Some(Solved {
-                available,
-                scale: text.scale(),
-                placed,
-            });
-            self.unsolved = false;
-            self.solves += 1;
-        }
-        let solve_us = if did_solve {
-            now_us().saturating_sub(solve_start)
-        } else {
-            0
-        };
-        let list_start = now_us();
-        let placed = self.solved.as_ref().expect("solved above").placed.clone();
+                };
+                FlatNode {
+                    own_box: node.own_box,
+                    content,
+                    first_child: first,
+                    child_count: children.len() as u32,
+                }
+            })
+            .collect();
+        (order, children_of, position_of, flat)
+    }
 
-        if std::mem::take(&mut self.reveal_focus) {
-            self.bring_focused_into_sight(&placed, &position_of);
-        }
-        if std::mem::take(&mut self.reveal) {
-            self.bring_caret_into_sight(&placed, &position_of, text);
-        }
-
+    #[allow(clippy::too_many_arguments)]
+    fn commit_layer(
+        &mut self,
+        order: &[u32],
+        children_of: &[Vec<u32>],
+        position_of: &HashMap<u32, u32>,
+        placed: &[Placed],
+        text: &mut TextEngine,
+        size_changes: &mut Vec<NodeSize>,
+        scroll_changes: &mut Vec<NodeScroll>,
+    ) -> (Vec<Rect>, Vec<Option<ClipRect>>, Vec<f32>) {
         let mut parent_of = vec![usize::MAX; order.len()];
         for (idx, children) in children_of.iter().enumerate() {
             for child in children {
                 parent_of[position_of[child] as usize] = idx;
             }
         }
-
         let mut passed_down: Vec<((f32, f32), Option<ClipRect>, f32)> =
             Vec::with_capacity(order.len());
         let mut rects: Vec<Rect> = Vec::with_capacity(order.len());
         let mut clips: Vec<Option<ClipRect>> = Vec::with_capacity(order.len());
         let mut opacities: Vec<f32> = Vec::with_capacity(order.len());
-        let mut size_changes: Vec<NodeSize> = Vec::new();
-        let mut scroll_changes: Vec<NodeScroll> = Vec::new();
 
         for (idx, &id) in order.iter().enumerate() {
             let (shift, clip, parent_opacity) = match parent_of[idx] {
@@ -1269,6 +1596,8 @@ impl RenderCore {
 
             let node_opacity = match &node.style {
                 NodeStyle::Fill(style) => style.opacity.clamp(0.0, 1.0),
+                NodeStyle::Vector(vg) => vg.opacity.clamp(0.0, 1.0),
+                NodeStyle::Image(ic) => ic.opacity.clamp(0.0, 1.0),
                 _ => 1.0,
             };
             let effective_opacity = (parent_opacity * node_opacity).clamp(0.0, 1.0);
@@ -1309,42 +1638,64 @@ impl RenderCore {
             opacities.push(effective_opacity);
         }
 
-        if !size_changes.is_empty() {
-            self.pending_events
-                .push(CoreEvent::SizesChanged(size_changes));
-        }
-        if !scroll_changes.is_empty() {
-            self.pending_events
-                .push(CoreEvent::ScrollChanged(scroll_changes));
-        }
-
-        self.rects.clear();
-        self.clips.clear();
-        self.reaches.clear();
         for (idx, &id) in order.iter().enumerate() {
-            self.rects.insert(id, rects[idx]);
-            self.clips.insert(id, clips[idx].map(|c| c.rect));
+            let rect = rects[idx];
+            let clip_rect = clips[idx].map(|c| c.rect);
+            self.rects.insert(id, rect);
+            self.clips.insert(id, clip_rect);
             self.reaches.insert(id, placed[idx].reach);
-        }
-        self.painted = order;
 
-        // Re-check what is under a stationary pointer after layout moved boxes.
-        self.draw_hover = None;
-        if self.inside && self.captured.is_none() {
-            let (x, y) = self.pointer;
-            let under = self.hit(x, y);
-            if under != self.hovered {
-                self.draw_hover = Some(under);
-                self.set_hover(under);
+            let (run, flow_ranges, padding) = {
+                let node = &self.nodes[&id];
+                (node.run, node.flow_child_ranges.clone(), node.own_box.padding)
+            };
+            if let Some(run) = run
+                && !flow_ranges.is_empty()
+            {
+                let content_w = (rect.width - padding.left - padding.right).max(0.0);
+                text.prepare_ellipsis(run, content_w);
+                let tx = rect.x + padding.left;
+                let ty = rect.y + padding.top;
+                for (child_id, start, end) in flow_ranges {
+                    let span_rects: Vec<Rect> = text
+                        .selection(run, start, end)
+                        .into_iter()
+                        .map(|r| Rect {
+                            x: r.x + tx,
+                            y: r.y + ty,
+                            ..r
+                        })
+                        .collect();
+                    let union = union_rects(&span_rects).unwrap_or(Rect {
+                        x: tx,
+                        y: ty,
+                        width: 0.0,
+                        height: 0.0,
+                    });
+                    self.rects.insert(child_id, union);
+                    self.clips.insert(child_id, clip_rect);
+                    self.flow_span_rects.insert(child_id, span_rects);
+                }
             }
         }
+        (rects, clips, opacities)
+    }
 
-        let selected = self.selected_ranges();
-        let mut commands = Vec::new();
+    #[allow(clippy::too_many_arguments)]
+    fn emit_layer_commands(
+        &self,
+        order: &[u32],
+        rects: &[Rect],
+        clips: &[Option<ClipRect>],
+        opacities: &[f32],
+        placed: &[Placed],
+        selected: &[(u32, u32, u32, Option<u32>)],
+        text: &mut TextEngine,
+        commands: &mut Vec<Command>,
+        visible_nodes: &mut u32,
+    ) {
         let mut open: Option<ClipRect> = None;
-        let mut visible_nodes: u32 = 0;
-
-        for (idx, &id) in self.painted.iter().enumerate() {
+        for (idx, &id) in order.iter().enumerate() {
             let (rect, clip, opacity) = (rects[idx], clips[idx], opacities[idx]);
             if opacity <= 0.0 {
                 continue;
@@ -1352,23 +1703,60 @@ impl RenderCore {
             if clip.is_some_and(|c| !overlaps(c.rect, rect)) {
                 continue;
             }
-            visible_nodes += 1;
+            *visible_nodes += 1;
             let node = &self.nodes[&id];
             let mut drawn: Vec<Command> = Vec::new();
-            if let NodeStyle::Fill(style) = &node.style {
-                drawn.push(Command::Quad(Quad {
-                    bounds: rect,
-                    background: style.background,
-                    border_color: style.border_color,
-                    border_colors: style.border_colors,
-                    border_width: style.border_width,
-                    border_widths: style.border_widths,
-                    corner_radius: style.corner_radius,
-                    corner_radii: style.corner_radii,
-                    opacity,
-                    shadow: style.shadow,
-                    outline: style.outline,
-                }));
+            match &node.style {
+                NodeStyle::Fill(style) => {
+                    drawn.push(Command::Quad(Quad {
+                        bounds: rect,
+                        background: style.background,
+                        border_color: style.border_color,
+                        border_colors: style.border_colors,
+                        border_width: style.border_width,
+                        border_widths: style.border_widths,
+                        corner_radius: style.corner_radius,
+                        corner_radii: style.corner_radii,
+                        opacity,
+                        shadow: style.shadow,
+                        outline: style.outline,
+                    }));
+                }
+                NodeStyle::Vector(vg) => {
+                    let bounds = content_rect(rect, node.own_box.padding);
+                    let layers = vg
+                        .layers
+                        .iter()
+                        .zip(node.vector_paths.iter())
+                        .map(|(l, path)| PaintedVectorLayer {
+                            path: Arc::clone(path),
+                            fill: l.fill,
+                            stroke: l.stroke,
+                            fill_rule: l.fill_rule,
+                        })
+                        .collect();
+                    drawn.push(Command::Vector(VectorCmd {
+                        bounds,
+                        view_box: vg.view_box,
+                        color: vg.color,
+                        opacity,
+                        layers,
+                    }));
+                }
+                NodeStyle::Image(ic) => {
+                    if let Some(im) = self.images.get(&ic.image) {
+                        drawn.push(Command::Image(ImageCmd {
+                            image: ic.image,
+                            pixmap: Arc::clone(&im.pixmap),
+                            bounds: content_rect(rect, node.own_box.padding),
+                            fit: ic.fit,
+                            opacity,
+                            corner_radius: ic.corner_radius,
+                            corner_radii: ic.corner_radii,
+                        }));
+                    }
+                }
+                NodeStyle::Nothing | NodeStyle::Text(_) => {}
             }
             match node.run {
                 Some(run) => {
@@ -1385,6 +1773,22 @@ impl RenderCore {
                         y: r.y + y,
                         ..r
                     };
+                    for dec in &node.decorations {
+                        if dec.layer == DecorationLayer::BehindText {
+                            for r in text.selection(run, dec.start, dec.end) {
+                                drawn.push(Command::Decoration(DecorationCmd {
+                                    bounds: placed_rect(r),
+                                    background: dec.background,
+                                    border_color: dec.border_color,
+                                    border_width: dec.border_width,
+                                    corner_radius: dec.corner_radius,
+                                    underline_style: dec.underline_style,
+                                    underline_color: dec.underline_color,
+                                    opacity,
+                                }));
+                            }
+                        }
+                    }
                     let sel = selected
                         .iter()
                         .find(|(text_node, ..)| *text_node == id)
@@ -1404,16 +1808,45 @@ impl RenderCore {
                         y,
                         opacity,
                     }));
-                    let caret = sel
-                        .filter(|_| node.editable)
-                        .and_then(|(_, _, caret)| caret)
-                        .and_then(|at| text.caret(run, at, CARET_WIDTH));
-                    if let (Some(caret), NodeStyle::Text(own)) = (caret, &node.style) {
-                        drawn.push(plain_with_opacity(
-                            placed_rect(caret),
-                            own.style.color,
-                            opacity,
-                        ));
+                    for dec in &node.decorations {
+                        if dec.layer == DecorationLayer::OverText {
+                            for r in text.selection(run, dec.start, dec.end) {
+                                drawn.push(Command::Decoration(DecorationCmd {
+                                    bounds: placed_rect(r),
+                                    background: dec.background,
+                                    border_color: dec.border_color,
+                                    border_width: dec.border_width,
+                                    corner_radius: dec.corner_radius,
+                                    underline_style: dec.underline_style,
+                                    underline_color: dec.underline_color,
+                                    opacity,
+                                }));
+                            }
+                        }
+                    }
+                    if !node.carets.is_empty() {
+                        let content = self.content_of(id).unwrap_or("");
+                        for c in &node.carets {
+                            if let Some(cr) = caret_cmd_rect(text, run, content, *c) {
+                                drawn.push(plain_with_opacity(
+                                    placed_rect(cr),
+                                    c.color,
+                                    opacity,
+                                ));
+                            }
+                        }
+                    } else {
+                        let caret = sel
+                            .filter(|_| node.editable)
+                            .and_then(|(_, _, caret)| caret)
+                            .and_then(|at| text.caret(run, at, CARET_WIDTH));
+                        if let (Some(caret), NodeStyle::Text(own)) = (caret, &node.style) {
+                            drawn.push(plain_with_opacity(
+                                placed_rect(caret),
+                                own.style.color,
+                                opacity,
+                            ));
+                        }
                     }
                 }
                 None if drawn.is_empty() => continue,
@@ -1435,7 +1868,7 @@ impl RenderCore {
         }
 
         // Scrollbar thumbs on top of content.
-        for (idx, &id) in self.painted.iter().enumerate() {
+        for (idx, &id) in order.iter().enumerate() {
             let (rect, clip, opacity) = (rects[idx], clips[idx], opacities[idx]);
             if opacity <= 0.0 {
                 continue;
@@ -1492,6 +1925,227 @@ impl RenderCore {
                 commands.push(Command::PopClip);
             }
         }
+    }
+
+    /// Solve layout at `available` and return the display list.
+    ///
+    /// Also detects watched `SIZE` and `SCROLL` changes and hover changes
+    /// caused by layout moving boxes under a stationary pointer, queueing them
+    /// for [`RenderCore::take_events`].
+    pub fn draw(&mut self, available: Size, text: &mut TextEngine) -> Vec<Command> {
+        let has_root = self.root.is_some_and(|r| self.nodes.contains_key(&r));
+        let overlays = self.sorted_overlays();
+        if !has_root && overlays.is_empty() {
+            self.painted.clear();
+            self.painted_layers.clear();
+            self.dirty = false;
+            return Vec::new();
+        }
+
+        let mut size_changes: Vec<NodeSize> = Vec::new();
+        let mut scroll_changes: Vec<NodeScroll> = Vec::new();
+        self.rects.clear();
+        self.clips.clear();
+        self.reaches.clear();
+        self.flow_span_rects.clear();
+        self.painted.clear();
+        self.painted_layers.clear();
+
+        struct LayerRender {
+            order: Vec<u32>,
+            rects: Vec<Rect>,
+            clips: Vec<Option<ClipRect>>,
+            opacities: Vec<f32>,
+            placed: Vec<Placed>,
+            scrim: Option<Color>,
+        }
+        let mut layer_renders: Vec<LayerRender> = Vec::new();
+        let mut did_solve = false;
+        let mut solve_us: u64 = 0;
+
+        if has_root {
+            let root = self.root.expect("checked above");
+            let (order, children_of, position_of, flat) = self.build_flat_subtree(root);
+            let stands = !self.unsolved
+                && self
+                    .solved
+                    .as_ref()
+                    .is_some_and(|s| s.available == available && s.scale == text.scale());
+            did_solve = !stands;
+            let solve_start = now_us();
+            if !stands {
+                let placed = place_with(&flat, available, |content, query| match content {
+                    Content::Text(run) => measure_text(text, *run, query),
+                    _ => Measured {
+                        width: 0.0,
+                        height: 0.0,
+                        baseline: 0.0,
+                    },
+                });
+                self.solved = Some(Solved {
+                    available,
+                    scale: text.scale(),
+                    placed,
+                });
+                self.unsolved = false;
+                self.solves += 1;
+            }
+            solve_us = if did_solve {
+                now_us().saturating_sub(solve_start)
+            } else {
+                0
+            };
+
+            let placed = self.solved.as_ref().expect("solved above").placed.clone();
+            if std::mem::take(&mut self.reveal_focus) {
+                self.bring_focused_into_sight(&placed, &position_of);
+            }
+            if std::mem::take(&mut self.reveal) {
+                self.bring_caret_into_sight(&placed, &position_of, text);
+            }
+
+            let (rects, clips, opacities) = self.commit_layer(
+                &order,
+                &children_of,
+                &position_of,
+                &placed,
+                text,
+                &mut size_changes,
+                &mut scroll_changes,
+            );
+            self.painted.extend_from_slice(&order);
+            self.painted_layers.push(PaintedLayer {
+                overlay_id: None,
+                modal: false,
+                dismiss_on_outside: false,
+                nodes: order.clone(),
+            });
+            layer_renders.push(LayerRender {
+                order,
+                rects,
+                clips,
+                opacities,
+                placed,
+                scrim: None,
+            });
+        }
+
+        let list_start = now_us();
+        for (ov_id, spec) in overlays {
+            if !self.nodes.contains_key(&ov_id) {
+                continue;
+            }
+            let (order, children_of, position_of, sub_flat) = self.build_flat_subtree(ov_id);
+            let mut wrapped = Vec::with_capacity(sub_flat.len() + 1);
+            wrapped.push(FlatNode {
+                own_box: OwnBox {
+                    width: super::types::Length::Px(available.width),
+                    height: super::types::Length::Px(available.height),
+                    ..OwnBox::default()
+                },
+                content: Content::Box(Flex::default()),
+                first_child: 1,
+                child_count: 1,
+            });
+            for mut fn_node in sub_flat {
+                if fn_node.child_count > 0 {
+                    fn_node.first_child += 1;
+                }
+                wrapped.push(fn_node);
+            }
+            let placed_wrapped = place_with(&wrapped, available, |content, query| match content {
+                Content::Text(run) => measure_text(text, *run, query),
+                _ => Measured {
+                    width: 0.0,
+                    height: 0.0,
+                    baseline: 0.0,
+                },
+            });
+            let mut placed = placed_wrapped[1..].to_vec();
+            if let Some(anchor) = spec.anchor
+                && let Some(&anchor_rect) = self.rects.get(&anchor.target)
+                && let Some(first_placed) = placed.first()
+            {
+                let (ax, ay) =
+                    compute_anchored_position(anchor_rect, first_placed.rect, available, anchor);
+                let dx = ax - first_placed.rect.x;
+                let dy = ay - first_placed.rect.y;
+                for p in &mut placed {
+                    p.rect.x += dx;
+                    p.rect.y += dy;
+                }
+            }
+            let (rects, clips, opacities) = self.commit_layer(
+                &order,
+                &children_of,
+                &position_of,
+                &placed,
+                text,
+                &mut size_changes,
+                &mut scroll_changes,
+            );
+            self.painted.extend_from_slice(&order);
+            self.painted_layers.push(PaintedLayer {
+                overlay_id: Some(ov_id),
+                modal: spec.modal,
+                dismiss_on_outside: spec.dismiss_on_outside,
+                nodes: order.clone(),
+            });
+            layer_renders.push(LayerRender {
+                order,
+                rects,
+                clips,
+                opacities,
+                placed,
+                scrim: spec.scrim_color,
+            });
+        }
+
+        if !size_changes.is_empty() {
+            self.pending_events
+                .push(CoreEvent::SizesChanged(size_changes));
+        }
+        if !scroll_changes.is_empty() {
+            self.pending_events
+                .push(CoreEvent::ScrollChanged(scroll_changes));
+        }
+
+        // Re-check what is under a stationary pointer after layout moved boxes.
+        self.draw_hover = None;
+        if self.inside && self.captured.is_none() {
+            let (x, y) = self.pointer;
+            let under = self.hit(x, y);
+            if under != self.hovered {
+                self.draw_hover = Some(under);
+                self.set_hover(under);
+            }
+        }
+
+        let selected = self.selected_ranges();
+        let mut commands = Vec::new();
+        let mut visible_nodes: u32 = 0;
+        let viewport_rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: available.width,
+            height: available.height,
+        };
+        for lr in &layer_renders {
+            if let Some(scrim) = lr.scrim {
+                commands.push(Command::Quad(Quad::plain(viewport_rect, scrim)));
+            }
+            self.emit_layer_commands(
+                &lr.order,
+                &lr.rects,
+                &lr.clips,
+                &lr.opacities,
+                &lr.placed,
+                &selected,
+                text,
+                &mut commands,
+                &mut visible_nodes,
+            );
+        }
 
         if let Some(hid) = self.inspect_highlight
             && let (Some(&rect), Some(node)) = (self.rects.get(&hid), self.nodes.get(&hid))
@@ -1505,7 +2159,11 @@ impl RenderCore {
             match cmd {
                 Command::Quad(_) => quads += 1,
                 Command::Glyphs(_) => glyph_runs += 1,
-                Command::PushClip(_) | Command::PopClip => {}
+                Command::PushClip(_)
+                | Command::PopClip
+                | Command::Vector(_)
+                | Command::Image(_)
+                | Command::Decoration(_) => {}
             }
         }
         self.last_draw_stats = DrawStats {
@@ -1556,6 +2214,9 @@ impl RenderCore {
             } => {
                 self.pointer = (x, y);
                 self.inside = true;
+                if down {
+                    self.dismiss_overlays_outside(x, y);
+                }
                 let target = self.captured.or_else(|| self.hit(x, y));
                 self.set_hover(target);
                 if down {
@@ -1673,6 +2334,109 @@ impl RenderCore {
         }
         self.modifiers = m;
         self.shift = m.shift;
+        if key.down && key.key == "Escape" {
+            for (ov_id, spec) in self.sorted_overlays().into_iter().rev() {
+                if spec.dismiss_on_escape {
+                    self.pending_events
+                        .push(CoreEvent::OverlayDismissed(OverlayDismiss {
+                            id: ov_id,
+                            reason: OverlayDismissReason::Escape,
+                        }));
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Character/byte index at `(x, y)` in `id`'s local coordinates.
+    pub fn text_index_at(&self, id: u32, x: f32, y: f32, text: &TextEngine) -> u32 {
+        let Some((run, padding, flow_offset, flow_len)) = self.text_target_run(id) else {
+            return 0;
+        };
+        let lx = x - padding.left;
+        let ly = y - padding.top;
+        let idx = text.index_at(run, lx, ly);
+        idx.saturating_sub(flow_offset).min(flow_len)
+    }
+
+    /// Caret bounding rectangle at byte `offset` in `id`'s local coordinates.
+    pub fn text_caret_rect(&self, id: u32, offset: u32, text: &TextEngine) -> Option<Rect> {
+        let (run, padding, flow_offset, flow_len) = self.text_target_run(id)?;
+        let r = text.caret(run, offset.min(flow_len) + flow_offset, CARET_WIDTH)?;
+        Some(Rect {
+            x: r.x + padding.left,
+            y: r.y + padding.top,
+            ..r
+        })
+    }
+
+    /// Per-line selection rectangles covering `[start, end)` in `id`'s local coordinates.
+    pub fn text_range_rects(
+        &self,
+        id: u32,
+        start: u32,
+        end: u32,
+        text: &TextEngine,
+    ) -> Vec<Rect> {
+        let Some((run, padding, flow_offset, flow_len)) = self.text_target_run(id) else {
+            return Vec::new();
+        };
+        let s = start.min(flow_len) + flow_offset;
+        let e = end.min(flow_len) + flow_offset;
+        text.selection(run, s, e)
+            .into_iter()
+            .map(|r| Rect {
+                x: r.x + padding.left,
+                y: r.y + padding.top,
+                ..r
+            })
+            .collect()
+    }
+
+    /// Move `offset` vertically by `delta` visual lines, preserving optional `preferred_x`.
+    pub fn text_move_line(
+        &self,
+        id: u32,
+        offset: u32,
+        delta: i32,
+        preferred_x: Option<f32>,
+        text: &TextEngine,
+    ) -> u32 {
+        let Some((run, padding, flow_offset, flow_len)) = self.text_target_run(id) else {
+            return 0;
+        };
+        let local_pref = preferred_x.map(|px| px - padding.left);
+        let moved = text.move_line(run, offset.min(flow_len) + flow_offset, delta, local_pref);
+        moved.saturating_sub(flow_offset).min(flow_len)
+    }
+
+    /// Word byte range surrounding `offset` on `id`.
+    pub fn text_word_bounds(&self, id: u32, offset: u32, text: &TextEngine) -> TextRange {
+        let Some((run, _, flow_offset, flow_len)) = self.text_target_run(id) else {
+            return TextRange::default();
+        };
+        let (s, e) = text.word_bounds(run, offset.min(flow_len) + flow_offset);
+        TextRange {
+            start: s.saturating_sub(flow_offset).min(flow_len),
+            end: e.saturating_sub(flow_offset).min(flow_len),
+        }
+    }
+
+    fn text_target_run(&self, id: u32) -> Option<(u32, Edges, u32, u32)> {
+        let node = self.nodes.get(&id)?;
+        if let Some(run) = node.run {
+            let len = self.length_of(id);
+            return Some((run, node.own_box.padding, 0, len));
+        }
+        let flow_id = self.flow_above(id)?;
+        let flow_node = self.nodes.get(&flow_id)?;
+        let run = flow_node.run?;
+        let (_, start, end) = flow_node
+            .flow_child_ranges
+            .iter()
+            .copied()
+            .find(|&(cid, _, _)| cid == id)?;
+        Some((run, flow_node.own_box.padding, start, end - start))
     }
 
     pub fn cursor(&self) -> Cursor {
@@ -1813,28 +2577,81 @@ impl RenderCore {
         }
     }
 
-    pub fn hit(&self, x: f32, y: f32) -> Option<u32> {
-        for &id in self.painted.iter().rev() {
+    fn dismiss_overlays_outside(&mut self, x: f32, y: f32) {
+        for layer in self.painted_layers.iter().rev() {
+            let Some(ov_id) = layer.overlay_id else {
+                continue;
+            };
+            if self.layer_hits(layer, x, y).is_some() {
+                break;
+            }
+            if layer.dismiss_on_outside {
+                self.pending_events
+                    .push(CoreEvent::OverlayDismissed(OverlayDismiss {
+                        id: ov_id,
+                        reason: OverlayDismissReason::OutsideClick,
+                    }));
+            }
+            if layer.modal {
+                break;
+            }
+        }
+    }
+
+    fn layer_hits(&self, layer: &PaintedLayer, x: f32, y: f32) -> Option<u32> {
+        for &id in layer.nodes.iter().rev() {
             let Some(&rect) = self.rects.get(&id) else {
                 continue;
             };
-            let inside_rect = x >= rect.x
-                && x < rect.x + rect.width
-                && y >= rect.y
-                && y < rect.y + rect.height;
-            if !inside_rect {
+            if !point_in_rect(rect, x, y) {
                 continue;
             }
-            if let Some(Some(clip)) = self.clips.get(&id) {
-                let inside_clip = x >= clip.x
-                    && x < clip.x + clip.width
-                    && y >= clip.y
-                    && y < clip.y + clip.height;
-                if !inside_clip {
-                    continue;
+            if let Some(Some(clip)) = self.clips.get(&id)
+                && !point_in_rect(*clip, x, y)
+            {
+                continue;
+            }
+            if let Some(node) = self.nodes.get(&id)
+                && !node.flow_child_ranges.is_empty()
+            {
+                for &(child_id, _, _) in node.flow_child_ranges.iter().rev() {
+                    if let Some(span_rects) = self.flow_span_rects.get(&child_id)
+                        && span_rects.iter().any(|&r| point_in_rect(r, x, y))
+                    {
+                        return Some(child_id);
+                    }
                 }
             }
             return Some(id);
+        }
+        None
+    }
+
+    pub fn hit(&self, x: f32, y: f32) -> Option<u32> {
+        if self.painted_layers.is_empty() {
+            for &id in self.painted.iter().rev() {
+                let Some(&rect) = self.rects.get(&id) else {
+                    continue;
+                };
+                if !point_in_rect(rect, x, y) {
+                    continue;
+                }
+                if let Some(Some(clip)) = self.clips.get(&id)
+                    && !point_in_rect(*clip, x, y)
+                {
+                    continue;
+                }
+                return Some(id);
+            }
+            return None;
+        }
+        for layer in self.painted_layers.iter().rev() {
+            if let Some(hit_id) = self.layer_hits(layer, x, y) {
+                return Some(hit_id);
+            }
+            if layer.modal {
+                return None;
+            }
         }
         None
     }
@@ -1950,8 +2767,18 @@ impl RenderCore {
 
     fn focus_order(&self) -> Vec<u32> {
         let mut out = Vec::new();
+        let overlays = self.sorted_overlays();
+        if let Some(modal_pos) = overlays.iter().rposition(|(_, spec)| spec.modal) {
+            for &(ov_id, _) in &overlays[modal_pos..] {
+                self.collect_focusable(ov_id, &mut out);
+            }
+            return out;
+        }
         if let Some(root) = self.root {
             self.collect_focusable(root, &mut out);
+        }
+        for (ov_id, _) in overlays {
+            self.collect_focusable(ov_id, &mut out);
         }
         out
     }
@@ -2325,14 +3152,21 @@ impl RenderCore {
         let Some(focused_id) = self.focused else {
             return;
         };
-        let Some(&pos) = position_of.get(&focused_id) else {
+        let target_id = match position_of.get(&focused_id) {
+            Some(_) => focused_id,
+            None => match self.flow_above(focused_id) {
+                Some(flow) => flow,
+                None => return,
+            },
+        };
+        let Some(&pos) = position_of.get(&target_id) else {
             return;
         };
         let own = placed[pos as usize].rect;
         let (left, top) = (own.x, own.y);
         let (right, bottom) = (own.x + own.width, own.y + own.height);
 
-        let mut above = self.nodes.get(&focused_id).and_then(|n| n.parent);
+        let mut above = self.nodes.get(&target_id).and_then(|n| n.parent);
         while let Some(id) = above {
             let Some(outer) = self.nodes.get_mut(&id) else {
                 break;
@@ -2620,11 +3454,190 @@ fn overlaps(a: Rect, b: Rect) -> bool {
     a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
 }
 
+fn point_in_rect(r: Rect, x: f32, y: f32) -> bool {
+    x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+}
+
+fn content_rect(rect: Rect, padding: Edges) -> Rect {
+    Rect {
+        x: rect.x + padding.left,
+        y: rect.y + padding.top,
+        width: (rect.width - padding.left - padding.right).max(0.0),
+        height: (rect.height - padding.top - padding.bottom).max(0.0),
+    }
+}
+
+fn union_rects(rects: &[Rect]) -> Option<Rect> {
+    let first = rects.first().copied()?;
+    let mut left = first.x;
+    let mut top = first.y;
+    let mut right = first.x + first.width;
+    let mut bottom = first.y + first.height;
+    for r in &rects[1..] {
+        left = left.min(r.x);
+        top = top.min(r.y);
+        right = right.max(r.x + r.width);
+        bottom = bottom.max(r.y + r.height);
+    }
+    Some(Rect {
+        x: left,
+        y: top,
+        width: (right - left).max(0.0),
+        height: (bottom - top).max(0.0),
+    })
+}
+
+fn caret_cmd_rect(text: &TextEngine, run: u32, content: &str, caret: TextCaret) -> Option<Rect> {
+    let idx = (caret.offset as usize).min(content.len());
+    match caret.style {
+        CaretStyle::Bar => text.caret(run, idx as u32, CARET_WIDTH),
+        CaretStyle::Block | CaretStyle::Underline => {
+            let mut next = idx;
+            if next < content.len() {
+                while next < content.len() && !content.is_char_boundary(next) {
+                    next += 1;
+                }
+                if let Some(ch) = content[next..].chars().next() {
+                    next += ch.len_utf8();
+                }
+            }
+            let base = if next > idx {
+                text.selection(run, idx as u32, next as u32)
+                    .into_iter()
+                    .next()
+                    .map(|mut r| {
+                        r.width = r.width.max(4.0);
+                        r
+                    })
+                    .or_else(|| text.caret(run, idx as u32, 8.0))
+            } else {
+                text.caret(run, idx as u32, 8.0)
+            }?;
+            match caret.style {
+                CaretStyle::Block => Some(base),
+                CaretStyle::Underline => Some(Rect {
+                    x: base.x,
+                    y: base.y + (base.height - 2.0).max(0.0),
+                    width: base.width,
+                    height: 2.0_f32.min(base.height),
+                }),
+                CaretStyle::Bar => Some(base),
+            }
+        }
+    }
+}
+
+fn placement_xy(
+    a: Rect,
+    ow: f32,
+    oh: f32,
+    p: Placement,
+    main_off: f32,
+    cross_off: f32,
+) -> (f32, f32) {
+    match p {
+        Placement::TopStart => (a.x + cross_off, a.y - main_off - oh),
+        Placement::TopCenter => (a.x + (a.width - ow) * 0.5 + cross_off, a.y - main_off - oh),
+        Placement::TopEnd => (a.x + a.width - ow + cross_off, a.y - main_off - oh),
+        Placement::BottomStart => (a.x + cross_off, a.y + a.height + main_off),
+        Placement::BottomCenter => (
+            a.x + (a.width - ow) * 0.5 + cross_off,
+            a.y + a.height + main_off,
+        ),
+        Placement::BottomEnd => (a.x + a.width - ow + cross_off, a.y + a.height + main_off),
+        Placement::LeftStart => (a.x - main_off - ow, a.y + cross_off),
+        Placement::LeftCenter => (a.x - main_off - ow, a.y + (a.height - oh) * 0.5 + cross_off),
+        Placement::LeftEnd => (a.x - main_off - ow, a.y + a.height - oh + cross_off),
+        Placement::RightStart => (a.x + a.width + main_off, a.y + cross_off),
+        Placement::RightCenter => (
+            a.x + a.width + main_off,
+            a.y + (a.height - oh) * 0.5 + cross_off,
+        ),
+        Placement::RightEnd => (
+            a.x + a.width + main_off,
+            a.y + a.height - oh + cross_off,
+        ),
+    }
+}
+
+fn flip_placement(p: Placement) -> Placement {
+    match p {
+        Placement::TopStart => Placement::BottomStart,
+        Placement::TopCenter => Placement::BottomCenter,
+        Placement::TopEnd => Placement::BottomEnd,
+        Placement::BottomStart => Placement::TopStart,
+        Placement::BottomCenter => Placement::TopCenter,
+        Placement::BottomEnd => Placement::TopEnd,
+        Placement::LeftStart => Placement::RightStart,
+        Placement::LeftCenter => Placement::RightCenter,
+        Placement::LeftEnd => Placement::RightEnd,
+        Placement::RightStart => Placement::LeftStart,
+        Placement::RightCenter => Placement::LeftCenter,
+        Placement::RightEnd => Placement::LeftEnd,
+    }
+}
+
+fn compute_anchored_position(
+    anchor_rect: Rect,
+    overlay_rect: Rect,
+    viewport: Size,
+    anchor: OverlayAnchor,
+) -> (f32, f32) {
+    let ow = overlay_rect.width;
+    let oh = overlay_rect.height;
+    let mut placement = anchor.placement;
+    let (mut x, mut y) = placement_xy(
+        anchor_rect,
+        ow,
+        oh,
+        placement,
+        anchor.main_offset,
+        anchor.cross_offset,
+    );
+    if anchor.flip {
+        let should_flip = match placement {
+            Placement::TopStart | Placement::TopCenter | Placement::TopEnd => {
+                y < 0.0 && (viewport.height - (anchor_rect.y + anchor_rect.height) > anchor_rect.y)
+            }
+            Placement::BottomStart | Placement::BottomCenter | Placement::BottomEnd => {
+                y + oh > viewport.height
+                    && (anchor_rect.y > viewport.height - (anchor_rect.y + anchor_rect.height))
+            }
+            Placement::LeftStart | Placement::LeftCenter | Placement::LeftEnd => {
+                x < 0.0 && (viewport.width - (anchor_rect.x + anchor_rect.width) > anchor_rect.x)
+            }
+            Placement::RightStart | Placement::RightCenter | Placement::RightEnd => {
+                x + ow > viewport.width
+                    && (anchor_rect.x > viewport.width - (anchor_rect.x + anchor_rect.width))
+            }
+        };
+        if should_flip {
+            placement = flip_placement(placement);
+            (x, y) = placement_xy(
+                anchor_rect,
+                ow,
+                oh,
+                placement,
+                anchor.main_offset,
+                anchor.cross_offset,
+            );
+        }
+    }
+    if anchor.shift {
+        x = x.clamp(0.0, (viewport.width - ow).max(0.0));
+        y = y.clamp(0.0, (viewport.height - oh).max(0.0));
+    }
+    (x, y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::scene::TextContent;
-    use crate::types::{Align, Axis, BoxStyle, Edges, Flow, Justify, Length};
+    use crate::types::{
+        Align, Axis, BoxStyle, DecorationUnderline, Edges, FillRule, Flow, ImageContent, ImageFit,
+        Justify, Length, OverlayTier, VectorGraphic, VectorLayer, VectorPaint,
+    };
 
     fn box_def(width: Length, height: Length, bg: Color) -> RenderNodeDef {
         RenderNodeDef {
@@ -3149,5 +4162,285 @@ mod tests {
         assert!(core.pressed().is_none());
         assert!(core.captured().is_none());
         assert_eq!(cancelled.click_count, 0);
+    }
+
+    #[test]
+    fn vector_image_overlay_and_text_decorations() {
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        let mut png: Vec<u8> = Vec::new();
+        {
+            let img = image::RgbaImage::from_fn(2, 2, |x, y| {
+                image::Rgba([if x == 0 { 255 } else { 0 }, if y == 0 { 200 } else { 50 }, 100, 255])
+            });
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .expect("encode png");
+        }
+        let img_id = core.create_image(&png).expect("2x2 png");
+        assert_eq!(
+            core.image_size(img_id),
+            Some(Size {
+                width: 2.0,
+                height: 2.0
+            })
+        );
+
+        let red = Color::rgb(1.0, 0.0, 0.0);
+        let green = Color::rgb(0.0, 0.8, 0.2);
+        let svg_vec = VectorGraphic {
+            view_box: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 24.0,
+                height: 24.0,
+            },
+            layers: vec![VectorLayer {
+                path: PathData::Svg("M 2 2 L 22 2 L 22 22 Z".to_owned()),
+                fill: Some(VectorPaint::CurrentColor(1.0)),
+                stroke: None,
+                fill_rule: FillRule::NonZero,
+            }],
+            color: red,
+            opacity: 1.0,
+        };
+
+        core.apply(
+            &[
+                RenderOp::Create(CreateOp {
+                    id: 1,
+                    def: box_def(Length::Px(400.0), Length::Px(300.0), Color::rgb(0.1, 0.1, 0.1)),
+                }),
+                RenderOp::Create(CreateOp {
+                    id: 2,
+                    def: RenderNodeDef {
+                        style: NodeStyle::Vector(svg_vec),
+                        ..RenderNodeDef::default()
+                    },
+                }),
+                RenderOp::Create(CreateOp {
+                    id: 3,
+                    def: RenderNodeDef {
+                        style: NodeStyle::Image(ImageContent {
+                            image: img_id,
+                            fit: ImageFit::Contain,
+                            opacity: 1.0,
+                            corner_radius: 0.0,
+                            corner_radii: None,
+                        }),
+                        ..RenderNodeDef::default()
+                    },
+                }),
+                RenderOp::Create(CreateOp {
+                    id: 4,
+                    def: RenderNodeDef {
+                        own_box: OwnBox {
+                            width: Length::Px(200.0),
+                            ..OwnBox::default()
+                        },
+                        style: NodeStyle::Text(TextContent {
+                            content: "hello world".to_owned(),
+                            style: TextStyle::default(),
+                        }),
+                        ..RenderNodeDef::default()
+                    },
+                }),
+                RenderOp::SetTextSpans(TextSpansOp {
+                    id: 4,
+                    spans: vec![TextSpan {
+                        start: 6,
+                        end: 11,
+                        color: Some(green),
+                        weight: Some(700),
+                        italic: None,
+                        font_family: None,
+                        underline: Some(true),
+                        strikethrough: None,
+                    }],
+                }),
+                RenderOp::SetTextDecorations(TextDecorationsOp {
+                    id: 4,
+                    decorations: vec![RangeDecoration {
+                        start: 6,
+                        end: 11,
+                        background: Some(Color::rgba(0.2, 0.4, 1.0, 0.2)),
+                        border_color: None,
+                        border_width: 0.0,
+                        corner_radius: 2.0,
+                        underline_style: DecorationUnderline::Wavy,
+                        underline_color: Some(red),
+                        layer: DecorationLayer::BehindText,
+                    }],
+                }),
+                RenderOp::SetTextCarets(TextCaretsOp {
+                    id: 4,
+                    carets: vec![TextCaret {
+                        offset: 2,
+                        style: CaretStyle::Block,
+                        color: green,
+                    }],
+                }),
+                RenderOp::SetChildren(ChildrenOp {
+                    parent: 1,
+                    children: vec![2, 3, 4],
+                }),
+                RenderOp::SetRoot(Some(1)),
+                // Detached overlay anchored to node 2 (24x24 at y=0..24), flipped/shifted when near edge
+                RenderOp::Create(CreateOp {
+                    id: 10,
+                    def: RenderNodeDef {
+                        own_box: OwnBox {
+                            width: Length::Px(80.0),
+                            height: Length::Px(40.0),
+                            ..OwnBox::default()
+                        },
+                        style: NodeStyle::Fill(BoxStyle {
+                            background: Some(Color::rgb(0.2, 0.2, 0.3)),
+                            opacity: 1.0,
+                            ..BoxStyle::default()
+                        }),
+                        focusable: true,
+                        ..RenderNodeDef::default()
+                    },
+                }),
+                RenderOp::SetOverlay(OverlayOp {
+                    id: 10,
+                    overlay: Some(OverlaySpec {
+                        tier: OverlayTier::Menu,
+                        anchor: Some(OverlayAnchor {
+                            target: 2,
+                            placement: Placement::TopStart,
+                            main_offset: 6.0,
+                            cross_offset: 0.0,
+                            flip: true,
+                            shift: true,
+                        }),
+                        modal: true,
+                        scrim_color: Some(Color::rgba(0.0, 0.0, 0.0, 0.5)),
+                        dismiss_on_outside: true,
+                        dismiss_on_escape: true,
+                    }),
+                }),
+            ],
+            &mut text,
+        );
+
+        let cmds = core.draw(
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+            &mut text,
+        );
+        assert!(cmds.iter().any(|c| matches!(c, Command::Vector(v) if v.color == red)));
+        assert!(cmds.iter().any(|c| matches!(c, Command::Image(im) if im.image == img_id)));
+        assert!(cmds.iter().any(|c| matches!(c, Command::Decoration(d) if d.underline_style == DecorationUnderline::Wavy)));
+        assert_eq!(core.bounds(2).unwrap().width, 24.0);
+        assert_eq!(core.bounds(3).unwrap().width, 2.0);
+        // TopStart above y=0 would overflow top, so flip moves overlay below node 2 (24 + 6 = 30)
+        assert!((core.bounds(10).unwrap().y - 30.0).abs() < 0.5);
+        // Modal scrim blocks hits behind overlay
+        assert_eq!(core.hit(350.0, 250.0), None);
+        assert_eq!(core.hit(10.0, 40.0), Some(10));
+
+        // Outside click dismisses modal overlay
+        let out = core.pointer_at(
+            PointerInput::Button {
+                x: 350.0,
+                y: 250.0,
+                button: 0,
+                down: true,
+            },
+            &text,
+            100.0,
+        );
+        assert_eq!(
+            out.events,
+            vec![CoreEvent::OverlayDismissed(OverlayDismiss {
+                id: 10,
+                reason: OverlayDismissReason::OutsideClick,
+            })]
+        );
+
+        // Escape dismisses top escape-enabled overlay
+        core.notice_key(&KeyEvent {
+            key: "Escape".to_owned(),
+            code: "Escape".to_owned(),
+            text: None,
+            down: true,
+            repeat: false,
+            modifiers: Modifiers::default(),
+        });
+        assert!(
+            core.take_events().contains(&CoreEvent::OverlayDismissed(OverlayDismiss {
+                id: 10,
+                reason: OverlayDismissReason::Escape,
+            }))
+        );
+
+        // Text geometry queries
+        assert_eq!(core.text_word_bounds(4, 1, &text), TextRange { start: 0, end: 5 });
+        assert!(!core.text_range_rects(4, 0, 5, &text).is_empty());
+        assert!(core.text_caret_rect(4, 2, &text).is_some());
+    }
+
+    #[test]
+    fn flow_children_are_interactive_and_focusable() {
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        core.apply(
+            &[
+                RenderOp::Create(CreateOp {
+                    id: 1,
+                    def: RenderNodeDef {
+                        own_box: OwnBox {
+                            width: Length::Px(300.0),
+                            ..OwnBox::default()
+                        },
+                        layout: Layout::Flow(Flow::default()),
+                        ..RenderNodeDef::default()
+                    },
+                }),
+                RenderOp::Create(CreateOp {
+                    id: 2,
+                    def: text_def("Read "),
+                }),
+                RenderOp::Create(CreateOp {
+                    id: 3,
+                    def: RenderNodeDef {
+                        cursor: Cursor::Pointer,
+                        focusable: true,
+                        ..text_def("the docs")
+                    },
+                }),
+                RenderOp::Create(CreateOp {
+                    id: 4,
+                    def: text_def(" now."),
+                }),
+                RenderOp::SetChildren(ChildrenOp {
+                    parent: 1,
+                    children: vec![2, 3, 4],
+                }),
+                RenderOp::SetRoot(Some(1)),
+            ],
+            &mut text,
+        );
+        core.draw(
+            Size {
+                width: 300.0,
+                height: 100.0,
+            },
+            &mut text,
+        );
+        let link_bounds = core.bounds(3).expect("flow child bounds populated");
+        assert!(link_bounds.width > 10.0);
+        let cx = link_bounds.x + link_bounds.width * 0.5;
+        let cy = link_bounds.y + link_bounds.height * 0.5;
+        assert_eq!(core.hit(cx, cy), Some(3));
+        let moved = core.pointer_at(PointerInput::Moved { x: cx, y: cy }, &text, 10.0);
+        assert_eq!(moved.target, Some(3));
+        assert_eq!(core.cursor(), Cursor::Pointer);
+        core.move_focus(false);
+        assert_eq!(core.focused(), Some(3));
     }
 }

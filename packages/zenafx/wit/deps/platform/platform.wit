@@ -14,18 +14,45 @@ interface runtime {
     a11y-states,
     box,
     box-style,
+    caret-style,
     color,
     core-event,
     cursor,
+    decoration-layer,
+    decoration-underline,
+    fill-rule,
     host-env,
+    image-content,
+    image-fit,
+    image-id,
     layout,
     length,
+    line-cap,
+    line-join,
     live-region,
     node-style,
+    overlay-dismiss-reason,
+    overlay-tier,
+    path-cmd,
+    path-data,
+    placement,
+    point,
+    quad-curve,
+    cubic-curve,
+    range-decoration,
+    rect,
     role,
     semantics,
+    size,
+    text-caret,
+    text-range,
     text-selection,
+    text-span,
     text-style,
+    vector-graphic,
+    vector-layer,
+    vector-paint,
+    vector-stroke,
   };
 
   record node-def {
@@ -62,6 +89,8 @@ interface runtime {
     box(box),
     layout(layout),
     semantics(option<semantics>),
+    vector(vector-graphic),
+    image(image-content),
   }
 
   record binding-update {
@@ -419,12 +448,78 @@ interface runtime {
   /// Set the scroll offset of template position `target` of `id`.
   set-scroll: func(id: u32, target: u32, x: f32, y: f32) -> bool;
 
+  record overlay-anchor {
+    node: u32,
+    target: u32,
+    placement: placement,
+    main-offset: f32,
+    cross-offset: f32,
+    flip: bool,
+    shift: bool,
+  }
+
+  record overlay-spec {
+    tier: overlay-tier,
+    anchor: option<overlay-anchor>,
+    modal: bool,
+    scrim-color: option<color>,
+    dismiss-on-outside: bool,
+    dismiss-on-escape: bool,
+  }
+
+  record overlay-dismiss-event {
+    node: u32,
+    reason: overlay-dismiss-reason,
+  }
+
   /// Move keyboard focus programmatically to template position `target` of `id`.
   /// Returns whether `target` existed and was focusable.
   focus: func(id: u32, target: u32) -> bool;
 
   /// Clear keyboard focus from the window.
   blur: func();
+
+  /// Decode PNG, JPEG, or WebP image bytes into a retained RGBA texture handle.
+  create-image: func(bytes: list<u8>) -> result<u32, string>;
+
+  /// Release a retained image handle.
+  drop-image: func(id: u32);
+
+  /// Query the pixel dimensions of a retained image handle, if valid.
+  image-size: func(id: u32) -> option<size>;
+
+  /// Register detached logical node `id` as a top-layer overlay.
+  show-overlay: func(id: u32, spec: overlay-spec) -> bool;
+
+  /// Unregister logical node `id` from the top-layer overlay stack.
+  hide-overlay: func(id: u32) -> bool;
+
+  /// Drain queued overlay dismissal notifications since the last call.
+  take-overlay-dismissals: func() -> list<overlay-dismiss-event>;
+
+  /// Set inline style spans on a single text/flow node.
+  set-text-spans: func(id: u32, target: u32, spans: list<text-span>) -> bool;
+
+  /// Set range decorations on a single text/flow node.
+  set-text-decorations: func(id: u32, target: u32, decorations: list<range-decoration>) -> bool;
+
+  /// Set explicit multi-carets on a single text/flow node.
+  set-text-carets: func(id: u32, target: u32, carets: list<text-caret>) -> bool;
+
+  /// UTF-8 byte index in text/flow node at `target` nearest local `(x, y)`.
+  text-index-at: func(id: u32, target: u32, x: f32, y: f32) -> u32;
+
+  /// Caret bounding rectangle in local coordinates for `offset`.
+  text-caret-rect: func(id: u32, target: u32, offset: u32) -> option<rect>;
+
+  /// Per-line bounding rectangles covering `[start, end)` in local coordinates.
+  text-range-rects: func(id: u32, target: u32, start: u32, end: u32) -> list<rect>;
+
+  /// Move `offset` vertically by `delta` visual lines, preserving `preferred-x`.
+  text-move-line: func(id: u32, target: u32, offset: u32, delta: s32, preferred-x: option<f32>) -> u32;
+
+  /// Word byte range surrounding `offset`.
+  text-word-bounds: func(id: u32, target: u32, offset: u32) -> text-range;
 
   /// Process watched-state notifications from `zenafx:core/render` on the
   /// window thread, recompute resolved styles, and flush ops to the core.

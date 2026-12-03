@@ -20,6 +20,10 @@
  * `Effect` and patch only that single binding without re-running `build()`.
  */
 import {
+  Rect,
+  Size,
+} from 'zenafx:ui/geometry';
+import {
   Box as OwnBox,
   Flex,
   FlexWrap,
@@ -49,6 +53,36 @@ import {
   LengthAuto,
   Overflow,
   Color,
+  Point,
+  QuadCurve,
+  CubicCurve,
+  PathCmd,
+  PathCmdMoveTo,
+  PathCmdLineTo,
+  PathCmdQuadTo,
+  PathCmdCubicTo,
+  PathCmdClose,
+  PathData,
+  PathDataCommands,
+  PathDataSvg,
+  FillRule,
+  LineCap,
+  LineJoin,
+  VectorPaint,
+  VectorPaintCurrentColor,
+  VectorPaintSolid,
+  VectorStroke,
+  VectorLayer,
+  VectorGraphic,
+  ImageFit,
+  ImageContent,
+  TextRange,
+  CaretStyle,
+  TextCaret,
+  TextSpan,
+  DecorationUnderline,
+  DecorationLayer,
+  RangeDecoration,
 } from 'zenafx:ui/style';
 import {
   Node,
@@ -57,6 +91,8 @@ import {
   NodeStyleNothing,
   NodeStyleFill,
   NodeStyleText,
+  NodeStyleVector,
+  NodeStyleImage,
   TextContent,
   TextSelection,
   Binding,
@@ -68,12 +104,22 @@ import {
   BindingValueBox,
   BindingValueLayout,
   BindingValueSemantics,
+  BindingValueVector,
+  BindingValueImage,
   BindingUpdate,
   Cursor,
   Role,
   LiveRegion,
   Semantics,
+  OverlayTier,
+  Placement,
+  OverlayAnchor,
+  OverlaySpec,
+  OverlayDismissReason,
   createNode,
+  createImage as hostCreateImage,
+  dropImage as hostDropImage,
+  imageSize as hostImageSize,
   blur as hostBlur,
 } from 'zenafx:host/scene';
 import {
@@ -144,6 +190,7 @@ import {
 } from './style.zena';
 
 export {runApp, Answer, KeyAnswer} from './framework.zena';
+export {Rect, Size} from 'zenafx:ui/geometry';
 export {
   Axis,
   Justify,
@@ -162,8 +209,49 @@ export {
   BorderColors,
   Shadow,
   Outline,
+  Point,
+  QuadCurve,
+  CubicCurve,
+  PathCmd,
+  PathCmdMoveTo,
+  PathCmdLineTo,
+  PathCmdQuadTo,
+  PathCmdCubicTo,
+  PathCmdClose,
+  PathData,
+  PathDataCommands,
+  PathDataSvg,
+  FillRule,
+  LineCap,
+  LineJoin,
+  VectorPaint,
+  VectorPaintCurrentColor,
+  VectorPaintSolid,
+  VectorStroke,
+  VectorLayer,
+  VectorGraphic,
+  ImageFit,
+  ImageContent,
+  TextRange,
+  CaretStyle,
+  TextCaret,
+  TextSpan,
+  DecorationUnderline,
+  DecorationLayer,
+  RangeDecoration,
 } from 'zenafx:ui/style';
-export {Cursor, Role, LiveRegion, Semantics} from 'zenafx:host/scene';
+export {
+  Node,
+  Cursor,
+  Role,
+  LiveRegion,
+  Semantics,
+  OverlayTier,
+  Placement,
+  OverlayAnchor,
+  OverlaySpec,
+  OverlayDismissReason,
+} from 'zenafx:host/scene';
 export {PointerEvent, PointerKind, KeyEvent, Modifiers} from 'zenafx:host/events';
 export {
   Insets,
@@ -292,6 +380,143 @@ async function pumpNumberWatcher(stream: Stream<Option<StyleValue>>, onChange: (
   }
 }
 
+async function pumpOverlayDismiss(
+  stream: Stream<OverlayDismissReason>,
+  handle: OverlayHandle,
+  onDismiss: ((reason: OverlayDismissReason) => void) | null
+): Future<void> {
+  for await (let reason in stream) {
+    if (!handle.isOpen) {
+      break;
+    }
+    if (onDismiss != null) {
+      onDismiss(reason);
+    }
+  }
+}
+
+/** Handle to an active detached overlay mounted on the host top-layer stack. */
+export final class OverlayHandle {
+  #node: Node;
+  #content: Mountable;
+  var #open: boolean = true;
+
+  new(node: Node, content: Mountable) : #node = node, #content = content {}
+
+  isOpen: boolean {
+    get {
+      return this.#open;
+    }
+  }
+
+  node: Node {
+    get {
+      return this.#node;
+    }
+  }
+
+  hide(): void {
+    if (this.#open) {
+      this.#open = false;
+      this.#node.hideOverlay();
+    }
+  }
+
+  close(): void {
+    if (this.#open) {
+      this.#open = false;
+      this.#node.hideOverlay();
+    }
+    this.#content.unmount();
+  }
+}
+
+/** Mount `content` inside a detached top-layer overlay node. */
+export function openOverlay(
+  content: Mountable,
+  spec: OverlaySpec,
+  anchorNode: Node | null = null,
+  onDismiss: ((reason: OverlayDismissReason) => void) | null = null
+): OverlayHandle {
+  let node = createNode();
+  content.mount(node, null);
+  let anchorOpt: Option<Node> = if (anchorNode != null) {
+    some(anchorNode);
+  } else {
+    none;
+  };
+  let stream = node.showOverlay(anchorOpt, spec);
+  let handle = new OverlayHandle(node, content);
+  pumpOverlayDismiss(stream, handle, onDismiss);
+  return handle;
+}
+
+export function createImage(bytes: FixedArray<u8>) {
+  return hostCreateImage(bytes);
+}
+
+export function dropImage(id: u32): void {
+  hostDropImage(id);
+}
+
+export function imageSize(id: u32): Option<Size> {
+  return hostImageSize(id);
+}
+
+export function pathSvg(d: String): PathData {
+  return new PathDataSvg(d);
+}
+
+export function pathCmds(cmds: Array<PathCmd>): PathData {
+  return new PathDataCommands(cmds);
+}
+
+export function moveTo(x: f32, y: f32): PathCmd {
+  return new PathCmdMoveTo(new Point(x, y));
+}
+
+export function lineTo(x: f32, y: f32): PathCmd {
+  return new PathCmdLineTo(new Point(x, y));
+}
+
+export function quadTo(cx: f32, cy: f32, x: f32, y: f32): PathCmd {
+  return new PathCmdQuadTo(new QuadCurve(cx, cy, x, y));
+}
+
+export function cubicTo(c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32): PathCmd {
+  return new PathCmdCubicTo(new CubicCurve(c1x, c1y, c2x, c2y, x, y));
+}
+
+export function closePath(): PathCmd {
+  return new PathCmdClose();
+}
+
+export function currentColor(alpha: f32 = 1.0): VectorPaint {
+  return new VectorPaintCurrentColor(alpha);
+}
+
+export function solidPaint(color: Color): VectorPaint {
+  return new VectorPaintSolid(color);
+}
+
+export function vectorLayer(
+  path: PathData,
+  fill: Option<VectorPaint> = some(currentColor(1.0)),
+  stroke: Option<VectorStroke> = none,
+  fillRule: FillRule = FillRule.NonZero
+): VectorLayer {
+  return new VectorLayer(path, fill, stroke, fillRule);
+}
+
+export function vectorGraphic(
+  viewBox: Rect,
+  layers: Array<VectorLayer>,
+  color: Color = new Color(0.0, 0.0, 0.0, 1.0),
+  opacity: f32 = 1.0
+): VectorGraphic {
+  return new VectorGraphic(viewBox, layers, color, opacity);
+}
+
 /**
  * Base class for signal-driven `@ui` widgets.
  *
@@ -391,6 +616,114 @@ export abstract class View extends ViewBase {
   /** Clear keyboard focus from the window. */
   blur(): void {
     hostBlur();
+  }
+
+  /** Underlying host `Node` handle once mounted. */
+  hostNode(): Node | null {
+    return this.#node;
+  }
+
+  /** Show a top-layer overlay optionally anchored to BFS `anchor.target` within this view. */
+  showOverlay(
+    content: Mountable,
+    spec: OverlaySpec,
+    anchorNode: Node | null = null,
+    onDismiss: ((reason: OverlayDismissReason) => void) | null = null
+  ): OverlayHandle {
+    let resolvedAnchor = anchorNode ?? if (spec.anchor is Some<OverlayAnchor>) {
+      this.#node;
+    } else {
+      null;
+    };
+    return openOverlay(content, spec, resolvedAnchor, onDismiss);
+  }
+
+  /** Convenience helper for showing an overlay anchored to BFS position `target` inside this view. */
+  showAnchoredOverlay(
+    content: Mountable,
+    target: u32 = 0 as u32,
+    placement: Placement = Placement.BottomStart,
+    tier: OverlayTier = OverlayTier.Popover,
+    mainOffset: f32 = 4.0,
+    crossOffset: f32 = 0.0,
+    flip: boolean = true,
+    shift: boolean = true,
+    modal: boolean = false,
+    scrimColor: Option<Color> = none,
+    dismissOnOutside: boolean = true,
+    dismissOnEscape: boolean = true,
+    onDismiss: ((reason: OverlayDismissReason) => void) | null = null
+  ): OverlayHandle {
+    let spec = new OverlaySpec(
+      tier,
+      some(new OverlayAnchor(target, placement, mainOffset, crossOffset, flip, shift)),
+      modal,
+      scrimColor,
+      dismissOnOutside,
+      dismissOnEscape
+    );
+    return this.showOverlay(content, spec, this.#node, onDismiss);
+  }
+
+  setTextSpans(target: u32, spans: Array<TextSpan>): void {
+    let node = this.#node;
+    if (node != null) {
+      node.setTextSpans(target, spans);
+    }
+  }
+
+  setTextDecorations(target: u32, decorations: Array<RangeDecoration>): void {
+    let node = this.#node;
+    if (node != null) {
+      node.setTextDecorations(target, decorations);
+    }
+  }
+
+  setTextCarets(target: u32, carets: Array<TextCaret>): void {
+    let node = this.#node;
+    if (node != null) {
+      node.setTextCarets(target, carets);
+    }
+  }
+
+  textIndexAt(target: u32, x: f32, y: f32): u32 {
+    let node = this.#node;
+    if (node != null) {
+      return node.textIndexAt(target, x, y);
+    }
+    return 0 as u32;
+  }
+
+  textCaretRect(target: u32, offset: u32): Option<Rect> {
+    let node = this.#node;
+    if (node != null) {
+      return node.textCaretRect(target, offset);
+    }
+    return none;
+  }
+
+  textRangeRects(target: u32, start: u32, end: u32): Array<Rect> {
+    let node = this.#node;
+    if (node != null) {
+      return node.textRangeRects(target, start, end);
+    }
+    return [];
+  }
+
+  textMoveLine(target: u32, offset: u32, delta: i32, preferredX: Option<f32> = none): u32 {
+    let node = this.#node;
+    if (node != null) {
+      return node.textMoveLine(target, offset, delta, preferredX);
+    }
+    return 0 as u32;
+  }
+
+  textWordBounds(target: u32, offset: u32): TextRange {
+    let node = this.#node;
+    if (node != null) {
+      return node.textWordBounds(target, offset);
+    }
+    return new TextRange(0 as u32, 0 as u32);
   }
 }
 
@@ -960,6 +1293,27 @@ final class StaticTag {
   new(this.bfsNode, this.key) {}
 }
 
+final class StaticTextSpans {
+  bfsNode: u32;
+  spans: Array<TextSpan>;
+
+  new(this.bfsNode, this.spans) {}
+}
+
+final class StaticTextDecorations {
+  bfsNode: u32;
+  decorations: Array<RangeDecoration>;
+
+  new(this.bfsNode, this.decorations) {}
+}
+
+final class StaticTextCarets {
+  bfsNode: u32;
+  carets: Array<TextCaret>;
+
+  new(this.bfsNode, this.carets) {}
+}
+
 final class PendingWatcher {
   target: u32;
   cond: CondInput;
@@ -1199,7 +1553,120 @@ function bindingValueEqual(a: BindingValue, b: BindingValue): boolean {
   if (a is BindingValueSemantics && b is BindingValueSemantics) {
     return optSemanticsEq(a.value, b.value);
   }
+  if (a is BindingValueVector && b is BindingValueVector) {
+    return vectorGraphicEq(a.value, b.value);
+  }
+  if (a is BindingValueImage && b is BindingValueImage) {
+    return imageContentEq(a.value, b.value);
+  }
   return false;
+}
+
+function rectEq(a: Rect, b: Rect) {
+  return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+}
+
+function pathCmdEq(a: PathCmd, b: PathCmd) {
+  if (a is PathCmdMoveTo && b is PathCmdMoveTo) {
+    return a.value.x == b.value.x && a.value.y == b.value.y;
+  }
+  if (a is PathCmdLineTo && b is PathCmdLineTo) {
+    return a.value.x == b.value.x && a.value.y == b.value.y;
+  }
+  if (a is PathCmdQuadTo && b is PathCmdQuadTo) {
+    return a.value.cx == b.value.cx
+      && a.value.cy == b.value.cy
+      && a.value.x == b.value.x
+      && a.value.y == b.value.y;
+  }
+  if (a is PathCmdCubicTo && b is PathCmdCubicTo) {
+    return a.value.c1x == b.value.c1x
+      && a.value.c1y == b.value.c1y
+      && a.value.c2x == b.value.c2x
+      && a.value.c2y == b.value.c2y
+      && a.value.x == b.value.x
+      && a.value.y == b.value.y;
+  }
+  return a is PathCmdClose && b is PathCmdClose;
+}
+
+function pathDataEq(a: PathData, b: PathData): boolean {
+  if (a is PathDataSvg && b is PathDataSvg) {
+    return a.value == b.value;
+  }
+  if (a is PathDataCommands && b is PathDataCommands) {
+    if (a.value.length != b.value.length) {
+      return false;
+    }
+    for (var i = 0; i < a.value.length; i += 1) {
+      if (!pathCmdEq(a.value[i], b.value[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+function vectorPaintEq(a: VectorPaint, b: VectorPaint): boolean {
+  if (a is VectorPaintCurrentColor && b is VectorPaintCurrentColor) {
+    return a.value == b.value;
+  }
+  if (a is VectorPaintSolid && b is VectorPaintSolid) {
+    return colorEq(a.value, b.value);
+  }
+  return false;
+}
+
+function optVectorPaintEq(a: Option<VectorPaint>, b: Option<VectorPaint>) {
+  if (a is Some<VectorPaint> && b is Some<VectorPaint>) {
+    return vectorPaintEq(a.value, b.value);
+  }
+  return !(a is Some<VectorPaint>) && !(b is Some<VectorPaint>);
+}
+
+function vectorStrokeEq(a: VectorStroke, b: VectorStroke) {
+  return vectorPaintEq(a.paint, b.paint)
+    && a.width == b.width
+    && a.lineCap == b.lineCap
+    && a.lineJoin == b.lineJoin;
+}
+
+function optVectorStrokeEq(a: Option<VectorStroke>, b: Option<VectorStroke>) {
+  if (a is Some<VectorStroke> && b is Some<VectorStroke>) {
+    return vectorStrokeEq(a.value, b.value);
+  }
+  return !(a is Some<VectorStroke>) && !(b is Some<VectorStroke>);
+}
+
+function vectorLayerEq(a: VectorLayer, b: VectorLayer) {
+  return pathDataEq(a.path, b.path)
+    && optVectorPaintEq(a.fill, b.fill)
+    && optVectorStrokeEq(a.stroke, b.stroke)
+    && a.fillRule == b.fillRule;
+}
+
+function vectorGraphicEq(a: VectorGraphic, b: VectorGraphic): boolean {
+  if (!rectEq(a.viewBox, b.viewBox)
+    || !colorEq(a.color, b.color)
+    || a.opacity != b.opacity
+    || a.layers.length != b.layers.length) {
+    return false;
+  }
+  for (var i = 0; i < a.layers.length; i += 1) {
+    if (!vectorLayerEq(a.layers[i], b.layers[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function imageContentEq(a: ImageContent, b: ImageContent): boolean {
+  return a.image == b.image
+    && a.fit == b.fit
+    && a.opacity == b.opacity
+    && a.cornerRadius == b.cornerRadius
+    && optCornersEq(a.cornerRadii, b.cornerRadii);
 }
 
 /**
@@ -1216,8 +1683,11 @@ export final class CompiledTemplate {
   staticNodeStyles: GrowableArray<StaticNodeStyle>;
   staticScopeSheets: GrowableArray<StaticScopeSheet>;
   staticTags: GrowableArray<StaticTag>;
+  staticSpans: GrowableArray<StaticTextSpans>;
+  staticDecorations: GrowableArray<StaticTextDecorations>;
+  staticCarets: GrowableArray<StaticTextCarets>;
 
-  new(this.template, this.preToBfsNode, this.preToBfsSlot, this.projectionSlot, this.nodeBindings, this.initialNodes, this.staticNodeStyles, this.staticScopeSheets, this.staticTags) {}
+  new(this.template, this.preToBfsNode, this.preToBfsSlot, this.projectionSlot, this.nodeBindings, this.initialNodes, this.staticNodeStyles, this.staticScopeSheets, this.staticTags, this.staticSpans, this.staticDecorations, this.staticCarets) {}
 
   instantiate(): TemplateInstance {
     return new TemplateInstance(this);
@@ -1278,8 +1748,79 @@ export final class TemplateInstance implements Mountable {
   #activeDynamicStates = new HashMap<i32, GrowableArray<HostAttribute>>();
   #watchers = new GrowableArray<PendingWatcher>();
   #numberWatchers = new GrowableArray<PendingNumberWatcher>();
+  #dynamicSpans = new HashMap<i32, Array<TextSpan>>();
+  #dynamicDecorations = new HashMap<i32, Array<RangeDecoration>>();
+  #dynamicCarets = new HashMap<i32, Array<TextCaret>>();
 
   new(this.compiled) {}
+
+  hostNode(): Node | null {
+    return this.#node;
+  }
+
+  setDynamicTextSpans(bfsNode: i32, spans: Array<TextSpan>): void {
+    this.#dynamicSpans[bfsNode] = spans;
+    let node = this.#node;
+    if (!this.#mounting && node != null) {
+      node.setTextSpans(bfsNode as u32, spans);
+    }
+  }
+
+  setDynamicTextDecorations(bfsNode: i32, decorations: Array<RangeDecoration>): void {
+    this.#dynamicDecorations[bfsNode] = decorations;
+    let node = this.#node;
+    if (!this.#mounting && node != null) {
+      node.setTextDecorations(bfsNode as u32, decorations);
+    }
+  }
+
+  setDynamicTextCarets(bfsNode: i32, carets: Array<TextCaret>): void {
+    this.#dynamicCarets[bfsNode] = carets;
+    let node = this.#node;
+    if (!this.#mounting && node != null) {
+      node.setTextCarets(bfsNode as u32, carets);
+    }
+  }
+
+  textIndexAt(target: u32, x: f32, y: f32): u32 {
+    let node = this.#node;
+    if (node != null) {
+      return node.textIndexAt(target, x, y);
+    }
+    return 0 as u32;
+  }
+
+  textCaretRect(target: u32, offset: u32): Option<Rect> {
+    let node = this.#node;
+    if (node != null) {
+      return node.textCaretRect(target, offset);
+    }
+    return none;
+  }
+
+  textRangeRects(target: u32, start: u32, end: u32): Array<Rect> {
+    let node = this.#node;
+    if (node != null) {
+      return node.textRangeRects(target, start, end);
+    }
+    return [];
+  }
+
+  textMoveLine(target: u32, offset: u32, delta: i32, preferredX: Option<f32> = none): u32 {
+    let node = this.#node;
+    if (node != null) {
+      return node.textMoveLine(target, offset, delta, preferredX);
+    }
+    return 0 as u32;
+  }
+
+  textWordBounds(target: u32, offset: u32): TextRange {
+    let node = this.#node;
+    if (node != null) {
+      return node.textWordBounds(target, offset);
+    }
+    return new TextRange(0 as u32, 0 as u32);
+  }
 
   /** Coalesce multiple `writeBinding` calls into a single `node.render` call. */
   beginBatch(): void {
@@ -1689,6 +2230,24 @@ export final class TemplateInstance implements Mountable {
     for (let bfsNode in this.#dynamicTags.keys()) {
       this.#syncDynamicTags(node, bfsNode, this.#dynamicTags[bfsNode]);
     }
+    for (let entry in this.compiled.staticSpans) {
+      node.setTextSpans(entry.bfsNode, entry.spans);
+    }
+    for (let bfsNode in this.#dynamicSpans.keys()) {
+      node.setTextSpans(bfsNode as u32, this.#dynamicSpans[bfsNode]);
+    }
+    for (let entry in this.compiled.staticDecorations) {
+      node.setTextDecorations(entry.bfsNode, entry.decorations);
+    }
+    for (let bfsNode in this.#dynamicDecorations.keys()) {
+      node.setTextDecorations(bfsNode as u32, this.#dynamicDecorations[bfsNode]);
+    }
+    for (let entry in this.compiled.staticCarets) {
+      node.setTextCarets(entry.bfsNode, entry.carets);
+    }
+    for (let bfsNode in this.#dynamicCarets.keys()) {
+      node.setTextCarets(bfsNode as u32, this.#dynamicCarets[bfsNode]);
+    }
 
     // Start registered condition and property watchers.
     for (let w in this.#watchers) {
@@ -2020,6 +2579,23 @@ export class HostElement {
   var _textStyle: TextStyle = defaultTextStyle;
   var _boxStyle: Option<BoxStyle> = none;
 
+  var _isVector: boolean = false;
+  var _vectorViewBox: Rect = new Rect(0.0, 0.0, 24.0, 24.0);
+  var _vectorLayers: Array<VectorLayer> = [];
+  var _vectorColor: Color = defaultInk;
+  var _vectorOpacity: f32 = 1.0;
+
+  var _isImage: boolean = false;
+  var _imageId: u32 = 0 as u32;
+  var _imageFit: ImageFit = ImageFit.Contain;
+  var _imageOpacity: f32 = 1.0;
+  var _imageCornerRadius: f32 = 0.0;
+  var _imageCornerRadii: Option<Corners> = none;
+
+  var _textSpans: Array<TextSpan> = [];
+  var _textDecorations: Array<RangeDecoration> = [];
+  var _textCarets: Array<TextCaret> = [];
+
   var _isSlot: boolean = false;
   var _isProjection: boolean = false;
   var _cursor: Option<Cursor> = none;
@@ -2053,9 +2629,24 @@ export class HostElement {
     } else if (propName == 'style') {
       this._boundStyle = true;
       this._boundBox = true;
-      if (!this._isText) {
+      if (!this._isText && !this._isVector && !this._isImage) {
         this._boundLayout = true;
       }
+    } else if (this._isVector
+      && (propName == 'graphic'
+        || propName == 'svg'
+        || propName == 'layers'
+        || propName == 'viewBox'
+        || propName == 'color'
+        || propName == 'opacity')) {
+      this._boundStyle = true;
+    } else if (this._isImage
+      && (propName == 'image'
+        || propName == 'fit'
+        || propName == 'opacity'
+        || propName == 'cornerRadius'
+        || propName == 'cornerRadii')) {
+      this._boundStyle = true;
     } else if (propName == 'semantics'
       || propName == 'role'
       || propName == 'ariaLabel'
@@ -2116,6 +2707,21 @@ export class HostElement {
         this._textContent = value.content;
         this._textStyle = value.style;
       }
+      case NodeStyleVector {value}: {
+        this._isVector = true;
+        this._vectorViewBox = value.viewBox;
+        this._vectorLayers = value.layers;
+        this._vectorColor = value.color;
+        this._vectorOpacity = value.opacity;
+      }
+      case NodeStyleImage {value}: {
+        this._isImage = true;
+        this._imageId = value.image;
+        this._imageFit = value.fit;
+        this._imageOpacity = value.opacity;
+        this._imageCornerRadius = value.cornerRadius;
+        this._imageCornerRadii = value.cornerRadii;
+      }
       case NodeStyleNothing: {}
     };
   }
@@ -2156,10 +2762,66 @@ export class HostElement {
         new TextContent(this._textContent, this._textStyle)
       );
     }
+    if (this._isVector) {
+      return new NodeStyleVector(
+        new VectorGraphic(
+          this._vectorViewBox,
+          this._vectorLayers,
+          this._vectorColor,
+          this._vectorOpacity
+        )
+      );
+    }
+    if (this._isImage) {
+      return new NodeStyleImage(
+        new ImageContent(
+          this._imageId,
+          this._imageFit,
+          this._imageOpacity,
+          this._imageCornerRadius,
+          this._imageCornerRadii
+        )
+      );
+    }
     if (let Some {value} = this._boxStyle) {
       return new NodeStyleFill(value);
     }
     return new NodeStyleNothing();
+  }
+
+  _writeVectorBinding(target: TemplateInstance | null): void {
+    if (target != null) {
+      target.writeBinding(
+        this._bfsNodeIndex,
+        BindingTarget.Style,
+        new BindingValueVector(
+          new VectorGraphic(
+            this._vectorViewBox,
+            this._vectorLayers,
+            this._vectorColor,
+            this._vectorOpacity
+          )
+        )
+      );
+    }
+  }
+
+  _writeImageBinding(target: TemplateInstance | null): void {
+    if (target != null) {
+      target.writeBinding(
+        this._bfsNodeIndex,
+        BindingTarget.Style,
+        new BindingValueImage(
+          new ImageContent(
+            this._imageId,
+            this._imageFit,
+            this._imageOpacity,
+            this._imageCornerRadius,
+            this._imageCornerRadii
+          )
+        )
+      );
+    }
   }
 
   _applyStyle(input: StyleInput): void {
@@ -2222,6 +2884,68 @@ export class HostElement {
           BindingTarget.Style,
           new BindingValueTextStyle(textStyle)
         );
+        target.endBatch();
+        this._syncDynamicInteractionProps(target, s);
+        if (resolved.hasHostRules()) {
+          target.setDynamicNodeStyle(this._bfsNodeIndex, resolved);
+        }
+      } else {
+        this._nodeStyleRule = if (resolved.hasHostRules()) {
+          resolved;
+        } else {
+          null;
+        };
+      }
+      return;
+    }
+
+    if (this._isVector) {
+      if (let {color} = s) {
+        this._vectorColor = color;
+      }
+      if (let {opacity} = s) {
+        this._vectorOpacity = opacity;
+      }
+      let target = this._patchTarget;
+      if (target != null) {
+        target.beginBatch();
+        target.writeBinding(
+          this._bfsNodeIndex,
+          BindingTarget.Box,
+          new BindingValueBox(this._ownBox())
+        );
+        this._writeVectorBinding(target);
+        target.endBatch();
+        this._syncDynamicInteractionProps(target, s);
+        if (resolved.hasHostRules()) {
+          target.setDynamicNodeStyle(this._bfsNodeIndex, resolved);
+        }
+      } else {
+        this._nodeStyleRule = if (resolved.hasHostRules()) {
+          resolved;
+        } else {
+          null;
+        };
+      }
+      return;
+    }
+
+    if (this._isImage) {
+      if (let {opacity} = s) {
+        this._imageOpacity = opacity;
+      }
+      if (let {cornerRadius} = s) {
+        this._imageCornerRadius = cornerRadius;
+      }
+      let target = this._patchTarget;
+      if (target != null) {
+        target.beginBatch();
+        target.writeBinding(
+          this._bfsNodeIndex,
+          BindingTarget.Box,
+          new BindingValueBox(this._ownBox())
+        );
+        this._writeImageBinding(target);
         target.endBatch();
         this._syncDynamicInteractionProps(target, s);
         if (resolved.hasHostRules()) {
@@ -2856,6 +3580,42 @@ export class HostElement {
       }
     }
   }
+  spans: Array<TextSpan> {
+    get {
+      return this._textSpans;
+    }
+    set(v) {
+      this._textSpans = v;
+      let target = this._patchTarget;
+      if (target != null) {
+        target.setDynamicTextSpans(this._bfsNodeIndex, v);
+      }
+    }
+  }
+  decorations: Array<RangeDecoration> {
+    get {
+      return this._textDecorations;
+    }
+    set(v) {
+      this._textDecorations = v;
+      let target = this._patchTarget;
+      if (target != null) {
+        target.setDynamicTextDecorations(this._bfsNodeIndex, v);
+      }
+    }
+  }
+  carets: Array<TextCaret> {
+    get {
+      return this._textCarets;
+    }
+    set(v) {
+      this._textCarets = v;
+      let target = this._patchTarget;
+      if (target != null) {
+        target.setDynamicTextCarets(this._bfsNodeIndex, v);
+      }
+    }
+  }
 }
 
 /** A flex container box. */
@@ -2926,6 +3686,158 @@ export final class Text extends HostElement {
     }
     set(v) {
       this._editable = v;
+    }
+  }
+}
+
+/** A retained resolution-independent vector graphic node (`viewBox`, `layers`, or `svg`). */
+export final class Vector extends HostElement {
+  new() : super() {
+    this._isVector = true;
+  }
+
+  static patch(result: TemplateInstance, nodeIndex: i32): Vector {
+    let v = new Vector();
+    v._initPatch(result, nodeIndex);
+    return v;
+  }
+
+  viewBox: Rect {
+    get {
+      return this._vectorViewBox;
+    }
+    set(v) {
+      this._vectorViewBox = v;
+      this._writeVectorBinding(this._patchTarget);
+    }
+  }
+
+  layers: Array<VectorLayer> {
+    get {
+      return this._vectorLayers;
+    }
+    set(v) {
+      this._vectorLayers = v;
+      this._writeVectorBinding(this._patchTarget);
+    }
+  }
+
+  svg: String {
+    get {
+      return '';
+    }
+    set(v) {
+      this._vectorLayers = [
+        new VectorLayer(
+          pathSvg(v),
+          some(currentColor(1.0)),
+          none,
+          FillRule.NonZero
+        ),
+      ];
+      this._writeVectorBinding(this._patchTarget);
+    }
+  }
+
+  color: Color {
+    get {
+      return this._vectorColor;
+    }
+    set(v) {
+      this._vectorColor = v;
+      this._writeVectorBinding(this._patchTarget);
+    }
+  }
+
+  opacity: f32 {
+    get {
+      return this._vectorOpacity;
+    }
+    set(v) {
+      this._vectorOpacity = v;
+      this._writeVectorBinding(this._patchTarget);
+    }
+  }
+
+  graphic: VectorGraphic {
+    get {
+      return new VectorGraphic(
+        this._vectorViewBox,
+        this._vectorLayers,
+        this._vectorColor,
+        this._vectorOpacity
+      );
+    }
+    set(v) {
+      this._vectorViewBox = v.viewBox;
+      this._vectorLayers = v.layers;
+      this._vectorColor = v.color;
+      this._vectorOpacity = v.opacity;
+      this._writeVectorBinding(this._patchTarget);
+    }
+  }
+}
+
+/** A retained raster image node backed by a handle from `createImage`. */
+export final class Image extends HostElement {
+  new(image: u32 = 0 as u32) : super() {
+    this._isImage = true;
+    this._imageId = image;
+  }
+
+  static patch(result: TemplateInstance, nodeIndex: i32): Image {
+    let img = new Image();
+    img._initPatch(result, nodeIndex);
+    return img;
+  }
+
+  image: u32 {
+    get {
+      return this._imageId;
+    }
+    set(v) {
+      this._imageId = v;
+      this._writeImageBinding(this._patchTarget);
+    }
+  }
+
+  fit: ImageFit {
+    get {
+      return this._imageFit;
+    }
+    set(v) {
+      this._imageFit = v;
+      this._writeImageBinding(this._patchTarget);
+    }
+  }
+
+  opacity: f32 {
+    get {
+      return this._imageOpacity;
+    }
+    set(v) {
+      this._imageOpacity = v;
+      this._writeImageBinding(this._patchTarget);
+    }
+  }
+
+  cornerRadius: f32 {
+    get {
+      return this._imageCornerRadius;
+    }
+    set(v) {
+      this._imageCornerRadius = v;
+      this._writeImageBinding(this._patchTarget);
+    }
+  }
+
+  cornerRadii: Option<Corners> {
+    get {
+      return this._imageCornerRadii;
+    }
+    set(v) {
+      this._imageCornerRadii = v;
+      this._writeImageBinding(this._patchTarget);
     }
   }
 }
@@ -3016,6 +3928,9 @@ export final class UiTag {
     let staticNodeStyles = new GrowableArray<StaticNodeStyle>();
     let staticScopeSheets = new GrowableArray<StaticScopeSheet>();
     let staticTags = new GrowableArray<StaticTag>();
+    let staticSpans = new GrowableArray<StaticTextSpans>();
+    let staticDecorations = new GrowableArray<StaticTextDecorations>();
+    let staticCarets = new GrowableArray<StaticTextCarets>();
     let nodeBindings = new GrowableArray<NodeBindings>();
     let bfsSlotOrder = new GrowableArray<HostElement>();
     var projectionSlot = -1;
@@ -3078,6 +3993,17 @@ export final class UiTag {
       for (let fk in el._staticTags) {
         staticTags.push(new StaticTag(n as u32, fk));
       }
+      if (el._textSpans.length > 0) {
+        staticSpans.push(new StaticTextSpans(n as u32, el._textSpans));
+      }
+      if (el._textDecorations.length > 0) {
+        staticDecorations.push(
+          new StaticTextDecorations(n as u32, el._textDecorations)
+        );
+      }
+      if (el._textCarets.length > 0) {
+        staticCarets.push(new StaticTextCarets(n as u32, el._textCarets));
+      }
 
       if (n > 0 && el._isSlot) {
         let slotIdx = bfsSlotOrder.length;
@@ -3129,7 +4055,10 @@ export final class UiTag {
       nodes,
       staticNodeStyles,
       staticScopeSheets,
-      staticTags
+      staticTags,
+      staticSpans,
+      staticDecorations,
+      staticCarets
     );
   }
 }

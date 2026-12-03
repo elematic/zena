@@ -25,7 +25,48 @@ use zenafx_render::events::{
 };
 use zenafx_render::scene::{Binding, BindingValue, NodeDef, TextSelection};
 use zenafx_render::text::TextEngine;
-use zenafx_render::types::{Command, HostEnv, Rect, Size};
+use zenafx_render::types::{
+    Color, Command, HostEnv, OverlayDismissReason, OverlayTier, Placement, RangeDecoration, Rect,
+    Size, TextCaret, TextRange, TextSpan,
+};
+
+/// Anchor record on `zenafx:platform/runtime`.
+#[derive(Copy, Clone, Debug, PartialEq, ComponentType, Lift, Lower)]
+#[component(record)]
+pub struct PlatformOverlayAnchor {
+    pub node: u32,
+    pub target: u32,
+    pub placement: Placement,
+    #[component(name = "main-offset")]
+    pub main_offset: f32,
+    #[component(name = "cross-offset")]
+    pub cross_offset: f32,
+    pub flip: bool,
+    pub shift: bool,
+}
+
+/// Overlay specification on `zenafx:platform/runtime`.
+#[derive(Copy, Clone, Debug, PartialEq, ComponentType, Lift, Lower)]
+#[component(record)]
+pub struct PlatformOverlaySpec {
+    pub tier: OverlayTier,
+    pub anchor: Option<PlatformOverlayAnchor>,
+    pub modal: bool,
+    #[component(name = "scrim-color")]
+    pub scrim_color: Option<Color>,
+    #[component(name = "dismiss-on-outside")]
+    pub dismiss_on_outside: bool,
+    #[component(name = "dismiss-on-escape")]
+    pub dismiss_on_escape: bool,
+}
+
+/// Dismiss event returned by `take-overlay-dismissals`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ComponentType, Lift, Lower)]
+#[component(record)]
+pub struct OverlayDismissEvent {
+    pub node: u32,
+    pub reason: OverlayDismissReason,
+}
 
 /// One sparse binding update sent to `node.render`.
 #[derive(Clone, Debug, PartialEq, ComponentType, Lift, Lower)]
@@ -144,6 +185,68 @@ pub fn add_core_to_linker(linker: &mut Linker<CoreHostState>) -> Result<()> {
             Ok((b,))
         },
     )?;
+    render.func_wrap(
+        "create-image",
+        |caller: StoreContextMut<'_, CoreHostState>, (bytes,): (Vec<u8>,)| {
+            let res = caller.data().core.lock().unwrap().create_image(&bytes);
+            Ok((res,))
+        },
+    )?;
+    render.func_wrap(
+        "drop-image",
+        |caller: StoreContextMut<'_, CoreHostState>, (id,): (u32,)| {
+            caller.data().core.lock().unwrap().drop_image(id);
+            Ok(())
+        },
+    )?;
+    render.func_wrap(
+        "image-size",
+        |caller: StoreContextMut<'_, CoreHostState>, (id,): (u32,)| {
+            let sz: Option<Size> = caller.data().core.lock().unwrap().image_size(id);
+            Ok((sz,))
+        },
+    )?;
+    render.func_wrap(
+        "text-index-at",
+        |caller: StoreContextMut<'_, CoreHostState>, (id, x, y): (u32, f32, f32)| {
+            let core = caller.data().core.lock().unwrap();
+            let text = caller.data().text.lock().unwrap();
+            Ok((core.text_index_at(id, x, y, &text),))
+        },
+    )?;
+    render.func_wrap(
+        "text-caret-rect",
+        |caller: StoreContextMut<'_, CoreHostState>, (id, offset): (u32, u32)| {
+            let core = caller.data().core.lock().unwrap();
+            let text = caller.data().text.lock().unwrap();
+            Ok((core.text_caret_rect(id, offset, &text),))
+        },
+    )?;
+    render.func_wrap(
+        "text-range-rects",
+        |caller: StoreContextMut<'_, CoreHostState>, (id, start, end): (u32, u32, u32)| {
+            let core = caller.data().core.lock().unwrap();
+            let text = caller.data().text.lock().unwrap();
+            Ok((core.text_range_rects(id, start, end, &text),))
+        },
+    )?;
+    render.func_wrap(
+        "text-move-line",
+        |caller: StoreContextMut<'_, CoreHostState>,
+         (id, offset, delta, preferred_x): (u32, u32, i32, Option<f32>)| {
+            let core = caller.data().core.lock().unwrap();
+            let text = caller.data().text.lock().unwrap();
+            Ok((core.text_move_line(id, offset, delta, preferred_x, &text),))
+        },
+    )?;
+    render.func_wrap(
+        "text-word-bounds",
+        |caller: StoreContextMut<'_, CoreHostState>, (id, offset): (u32, u32)| {
+            let core = caller.data().core.lock().unwrap();
+            let text = caller.data().text.lock().unwrap();
+            Ok((core.text_word_bounds(id, offset, &text),))
+        },
+    )?;
     Ok(())
 }
 
@@ -189,6 +292,21 @@ pub struct PlatformRuntime {
     f_watch_property: TypedFunc<(u32, u32, u32, StyleKey), (Option<StyleValue>,)>,
     f_unwatch: TypedFunc<(u32,), ()>,
     f_take_watcher_updates: TypedFunc<(), (Vec<WatcherUpdate>,)>,
+    // Vector/Image/Overlay/Text extensions
+    f_create_image: TypedFunc<(Vec<u8>,), (std::result::Result<u32, String>,)>,
+    f_drop_image: TypedFunc<(u32,), ()>,
+    f_image_size: TypedFunc<(u32,), (Option<Size>,)>,
+    f_show_overlay: TypedFunc<(u32, PlatformOverlaySpec), (bool,)>,
+    f_hide_overlay: TypedFunc<(u32,), (bool,)>,
+    f_take_overlay_dismissals: TypedFunc<(), (Vec<OverlayDismissEvent>,)>,
+    f_set_text_spans: TypedFunc<(u32, u32, Vec<TextSpan>), (bool,)>,
+    f_set_text_decorations: TypedFunc<(u32, u32, Vec<RangeDecoration>), (bool,)>,
+    f_set_text_carets: TypedFunc<(u32, u32, Vec<TextCaret>), (bool,)>,
+    f_text_index_at: TypedFunc<(u32, u32, f32, f32), (u32,)>,
+    f_text_caret_rect: TypedFunc<(u32, u32, u32), (Option<Rect>,)>,
+    f_text_range_rects: TypedFunc<(u32, u32, u32, u32), (Vec<Rect>,)>,
+    f_text_move_line: TypedFunc<(u32, u32, u32, i32, Option<f32>), (u32,)>,
+    f_text_word_bounds: TypedFunc<(u32, u32, u32), (TextRange,)>,
 }
 
 fn export_func<Params, Results>(
@@ -313,6 +431,22 @@ impl PlatformRuntime {
         let f_unwatch = export_func(&instance, &mut store, &iface, "unwatch")?;
         let f_take_watcher_updates =
             export_func(&instance, &mut store, &iface, "take-watcher-updates")?;
+        let f_create_image = export_func(&instance, &mut store, &iface, "create-image")?;
+        let f_drop_image = export_func(&instance, &mut store, &iface, "drop-image")?;
+        let f_image_size = export_func(&instance, &mut store, &iface, "image-size")?;
+        let f_show_overlay = export_func(&instance, &mut store, &iface, "show-overlay")?;
+        let f_hide_overlay = export_func(&instance, &mut store, &iface, "hide-overlay")?;
+        let f_take_overlay_dismissals =
+            export_func(&instance, &mut store, &iface, "take-overlay-dismissals")?;
+        let f_set_text_spans = export_func(&instance, &mut store, &iface, "set-text-spans")?;
+        let f_set_text_decorations =
+            export_func(&instance, &mut store, &iface, "set-text-decorations")?;
+        let f_set_text_carets = export_func(&instance, &mut store, &iface, "set-text-carets")?;
+        let f_text_index_at = export_func(&instance, &mut store, &iface, "text-index-at")?;
+        let f_text_caret_rect = export_func(&instance, &mut store, &iface, "text-caret-rect")?;
+        let f_text_range_rects = export_func(&instance, &mut store, &iface, "text-range-rects")?;
+        let f_text_move_line = export_func(&instance, &mut store, &iface, "text-move-line")?;
+        let f_text_word_bounds = export_func(&instance, &mut store, &iface, "text-word-bounds")?;
 
         Ok(Self {
             store,
@@ -352,6 +486,20 @@ impl PlatformRuntime {
             f_watch_property,
             f_unwatch,
             f_take_watcher_updates,
+            f_create_image,
+            f_drop_image,
+            f_image_size,
+            f_show_overlay,
+            f_hide_overlay,
+            f_take_overlay_dismissals,
+            f_set_text_spans,
+            f_set_text_decorations,
+            f_set_text_carets,
+            f_text_index_at,
+            f_text_caret_rect,
+            f_text_range_rects,
+            f_text_move_line,
+            f_text_word_bounds,
         })
     }
 
@@ -622,6 +770,106 @@ impl PlatformRuntime {
         Ok(updates)
     }
 
+    pub fn create_image(&mut self, bytes: Vec<u8>) -> Result<std::result::Result<u32, String>> {
+        let (res,) = self.f_create_image.call(&mut self.store, (bytes,))?;
+        Ok(res)
+    }
+
+    pub fn drop_image(&mut self, id: u32) -> Result<()> {
+        self.f_drop_image.call(&mut self.store, (id,))?;
+        Ok(())
+    }
+
+    pub fn image_size(&mut self, id: u32) -> Result<Option<Size>> {
+        let (sz,) = self.f_image_size.call(&mut self.store, (id,))?;
+        Ok(sz)
+    }
+
+    pub fn show_overlay(&mut self, id: u32, spec: PlatformOverlaySpec) -> Result<bool> {
+        let (ok,) = self.f_show_overlay.call(&mut self.store, (id, spec))?;
+        Ok(ok)
+    }
+
+    pub fn hide_overlay(&mut self, id: u32) -> Result<bool> {
+        let (ok,) = self.f_hide_overlay.call(&mut self.store, (id,))?;
+        Ok(ok)
+    }
+
+    pub fn take_overlay_dismissals(&mut self) -> Result<Vec<OverlayDismissEvent>> {
+        let (events,) = self.f_take_overlay_dismissals.call(&mut self.store, ())?;
+        Ok(events)
+    }
+
+    pub fn set_text_spans(&mut self, id: u32, target: u32, spans: Vec<TextSpan>) -> Result<bool> {
+        let (ok,) = self.f_set_text_spans.call(&mut self.store, (id, target, spans))?;
+        Ok(ok)
+    }
+
+    pub fn set_text_decorations(
+        &mut self,
+        id: u32,
+        target: u32,
+        decorations: Vec<RangeDecoration>,
+    ) -> Result<bool> {
+        let (ok,) = self
+            .f_set_text_decorations
+            .call(&mut self.store, (id, target, decorations))?;
+        Ok(ok)
+    }
+
+    pub fn set_text_carets(&mut self, id: u32, target: u32, carets: Vec<TextCaret>) -> Result<bool> {
+        let (ok,) = self
+            .f_set_text_carets
+            .call(&mut self.store, (id, target, carets))?;
+        Ok(ok)
+    }
+
+    pub fn text_index_at(&mut self, id: u32, target: u32, x: f32, y: f32) -> Result<u32> {
+        let (idx,) = self.f_text_index_at.call(&mut self.store, (id, target, x, y))?;
+        Ok(idx)
+    }
+
+    pub fn text_caret_rect(&mut self, id: u32, target: u32, offset: u32) -> Result<Option<Rect>> {
+        let (rect,) = self
+            .f_text_caret_rect
+            .call(&mut self.store, (id, target, offset))?;
+        Ok(rect)
+    }
+
+    pub fn text_range_rects(
+        &mut self,
+        id: u32,
+        target: u32,
+        start: u32,
+        end: u32,
+    ) -> Result<Vec<Rect>> {
+        let (rects,) = self
+            .f_text_range_rects
+            .call(&mut self.store, (id, target, start, end))?;
+        Ok(rects)
+    }
+
+    pub fn text_move_line(
+        &mut self,
+        id: u32,
+        target: u32,
+        offset: u32,
+        delta: i32,
+        preferred_x: Option<f32>,
+    ) -> Result<u32> {
+        let (idx,) = self
+            .f_text_move_line
+            .call(&mut self.store, (id, target, offset, delta, preferred_x))?;
+        Ok(idx)
+    }
+
+    pub fn text_word_bounds(&mut self, id: u32, target: u32, offset: u32) -> Result<TextRange> {
+        let (range,) = self
+            .f_text_word_bounds
+            .call(&mut self.store, (id, target, offset))?;
+        Ok(range)
+    }
+
     /// Solve and draw one frame in [`RenderCore`], flushing any watched core
     /// events into the platform component and returning any `enter`/`leave`
     /// deliveries owed because layout moved nodes under a stationary pointer.
@@ -742,11 +990,14 @@ impl PlatformRuntime {
 
     /// Route a keyboard event across the logical focus path.
     pub fn route_key(&mut self, event: &KeyEvent) -> Result<Vec<u32>> {
-        let focused = {
+        let (events, focused) = {
             let mut core = self.core.lock().unwrap();
             core.notice_key(event);
-            core.focused()
+            (core.take_events(), core.focused())
         };
+        if !events.is_empty() {
+            let _ = self.on_core_events(events)?;
+        }
         let (listeners,) = self.f_route_key.call(&mut self.store, (focused,))?;
         Ok(listeners)
     }

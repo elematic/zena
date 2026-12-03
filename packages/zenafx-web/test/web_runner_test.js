@@ -22,6 +22,14 @@ import {
   ZenaFxComponentRunner,
   ZenaFxCanvasSurface,
 } from '../src/index.js';
+import {
+  BinaryWriter,
+  copyRangeDecorationsTo,
+  copyTextCaretsTo,
+  copyTextSpansTo,
+  copyVectorLayersTo,
+  transcodeShowOverlayArgs,
+} from '../src/cabi.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, '..');
@@ -1256,6 +1264,375 @@ suite('zenafx-web: Phase 1 env, modifiers, and cancel parity', () => {
     }
   });
 });
+
+suite(
+  'zenafx-web: Phase 2 vectors, images, overlays, and text extensions',
+  () => {
+    const MINIMAL_1X1_PNG = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+      0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+      0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
+      0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00,
+      0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ]);
+
+    const writeColor = (w, r, g, b, a) => {
+      w.f32(r);
+      w.f32(g);
+      w.f32(b);
+      w.f32(a);
+    };
+
+    const writeDefaultOwnBox = (w, widthPx, heightPx) => {
+      for (const len of [widthPx, heightPx, null, null, null, null]) {
+        if (len === null) {
+          w.u8(0);
+        } else {
+          w.u8(1);
+          w.f32(len);
+        }
+      }
+      w.u8(0); // aspect-ratio none
+      w.f32(0); // grow
+      w.f32(1); // shrink
+      w.u8(0); // align-self none
+      for (let i = 0; i < 8; i++) w.f32(0); // padding + margin
+      w.u8(0); // position Relative
+      for (let i = 0; i < 4; i++) w.u8(0); // inset all Auto
+      w.u8(0); // overflow-x Clip
+      w.u8(0); // overflow-y Clip
+    };
+
+    const writeColumnFlexLayout = (w) => {
+      w.u8(0); // Flex
+      w.u8(1); // Column
+      w.u8(0); // Start
+      w.u8(0); // Start
+      w.u8(0); // NoWrap
+      w.f32(8); // gap
+    };
+
+    const writeNodeCommonTail = (w) => {
+      w.u8(0); // cursor Default
+      w.u8(0); // focusable
+      w.u8(0); // editable
+      w.u8(0); // unselectable
+      w.u8(0); // watched
+      w.u8(0); // semantics none
+      w.u16(0); // states
+    };
+
+    test('renders Vector, Image, Text spans/decorations/carets, text queries, and Overlay dismissals', async () => {
+      const engine = await createEngine();
+      try {
+        const badImg = engine.coreCreateImage(new Uint8Array([1, 2, 3]));
+        assert.equal(badImg.ok, false);
+        assert.ok(badImg.error.length > 0);
+
+        const goodImg = engine.coreCreateImage(MINIMAL_1X1_PNG);
+        assert.equal(goodImg.ok, true);
+        const imgId = goodImg.value;
+        assert.deepEqual(engine.coreImageSize(imgId), {width: 1, height: 1});
+
+        const w = new BinaryWriter();
+        w.u32(10); // 10 RenderOps
+
+        // 1. Create root box (id=1)
+        w.u8(0);
+        w.u32(1);
+        writeDefaultOwnBox(w, 320, 240);
+        writeColumnFlexLayout(w);
+        w.u8(0); // Nothing
+        writeNodeCommonTail(w);
+
+        // 2. Create Vector node (id=2)
+        w.u8(0);
+        w.u32(2);
+        writeDefaultOwnBox(w, 32, 32);
+        writeColumnFlexLayout(w);
+        w.u8(3); // Vector
+        w.f32(0);
+        w.f32(0);
+        w.f32(24);
+        w.f32(24);
+        w.u32(1); // 1 layer
+        w.u8(1); // PathData::Svg
+        w.string('M 2 2 L 22 12 L 2 22 Z');
+        w.u8(1); // fill: Some
+        w.u8(0); // CurrentColor
+        w.f32(1.0);
+        w.u8(0); // stroke: None
+        w.u8(0); // NonZero
+        writeColor(w, 0.1, 0.4, 0.9, 1.0);
+        w.f32(1.0);
+        writeNodeCommonTail(w);
+
+        // 3. Create Image node (id=3)
+        w.u8(0);
+        w.u32(3);
+        writeDefaultOwnBox(w, 32, 32);
+        writeColumnFlexLayout(w);
+        w.u8(4); // Image
+        w.u32(imgId);
+        w.u8(0); // Contain
+        w.f32(1.0); // opacity
+        w.f32(4.0); // corner-radius
+        w.u8(0); // corner-radii none
+        writeNodeCommonTail(w);
+
+        // 4. Create Text node (id=4): "let value = bogus;"
+        w.u8(0);
+        w.u32(4);
+        writeDefaultOwnBox(w, 260, null);
+        writeColumnFlexLayout(w);
+        w.u8(2); // Text
+        w.string('let value = bogus;');
+        w.string('sans-serif');
+        w.f32(16);
+        w.u16(400);
+        w.u8(0); // italic
+        writeColor(w, 0.1, 0.1, 0.1, 1.0);
+        w.u8(0); // decoration None
+        w.f32(0); // letter_spacing
+        w.u8(0); // Normal
+        w.u8(0); // Clip
+        writeNodeCommonTail(w);
+
+        // 5. Create Overlay box (id=5)
+        w.u8(0);
+        w.u32(5);
+        writeDefaultOwnBox(w, 120, 40);
+        writeColumnFlexLayout(w);
+        w.u8(1); // Fill
+        w.u8(1);
+        writeColor(w, 0.15, 0.18, 0.24, 1.0); // background
+        for (let i = 0; i < 2; i++) w.u8(0); // border_color, border_colors
+        w.f32(0); // border_width
+        w.u8(0); // border_widths
+        w.f32(6); // corner_radius
+        w.u8(0); // corner_radii
+        w.f32(1.0); // opacity
+        w.u8(0); // shadow
+        w.u8(0); // outline
+        writeNodeCommonTail(w);
+
+        // 6. SetChildren(1, [2, 3, 4])
+        w.u8(3);
+        w.u32(1);
+        w.u32(3);
+        w.u32(2);
+        w.u32(3);
+        w.u32(4);
+
+        // 7. SetRoot(Some(1))
+        w.u8(2);
+        w.u8(1);
+        w.u32(1);
+
+        // 8. SetTextSpans(4, [span 0..3 bold purple])
+        w.u8(15);
+        w.u32(4);
+        w.u32(1);
+        w.u32(0);
+        w.u32(3);
+        w.u8(1);
+        writeColor(w, 0.7, 0.2, 0.8, 1.0);
+        w.u8(1);
+        w.u16(700);
+        w.u8(0); // italic none
+        w.u8(0); // font_family none
+        w.u8(0); // underline none
+        w.u8(0); // strikethrough none
+
+        // 9. SetTextDecorations(4, [wavy underline 12..17])
+        w.u8(16);
+        w.u32(4);
+        w.u32(1);
+        w.u32(12);
+        w.u32(17);
+        w.u8(1);
+        writeColor(w, 0.9, 0.15, 0.15, 0.15); // bg
+        w.u8(0); // border_color none
+        w.f32(0);
+        w.f32(2);
+        w.u8(3); // Wavy
+        w.u8(1);
+        writeColor(w, 0.9, 0.1, 0.1, 1.0);
+        w.u8(0); // BehindText
+
+        // 10. SetOverlay(5, Some(Menu anchored to 2))
+        w.u8(14);
+        w.u32(5);
+        w.u8(1);
+        w.u8(3); // Menu
+        w.u8(1); // anchor: Some
+        w.u32(2); // target node 2
+        w.u8(9); // RightStart
+        w.f32(8);
+        w.f32(0);
+        w.u8(1); // flip
+        w.u8(1); // shift
+        w.u8(0); // modal false
+        w.u8(0); // scrim none
+        w.u8(1); // dismiss_on_outside
+        w.u8(1); // dismiss_on_escape
+
+        engine.coreApply(w.finish());
+        const frame = engine.drawFrame(320, 240);
+        assert.ok(frame.commandCount > 0);
+        const info = engine.inspectFrame();
+        assert.ok(info.commands.some((c) => c.type === 'vector'));
+        assert.ok(
+          info.commands.some((c) => c.type === 'image' && c.id === imgId),
+        );
+        assert.ok(info.commands.some((c) => c.type === 'decoration'));
+        assert.ok(countDarkPixels(engine.rgbaPixels()) > 50);
+
+        // Text geometry queries
+        assert.deepEqual(engine.coreTextWordBounds(4, 13), {
+          start: 12,
+          end: 17,
+        });
+        const rangeRects = engine.coreTextRangeRects(4, 0, 3);
+        assert.ok(rangeRects.length >= 1 && rangeRects[0].width > 5);
+        const caretRect = engine.coreTextCaretRect(4, 4);
+        assert.ok(caretRect !== null && caretRect.height > 8);
+        const hitIdx = engine.coreTextIndexAt(
+          4,
+          rangeRects[0].x + 2,
+          rangeRects[0].y + 4,
+        );
+        assert.ok(hitIdx <= 3);
+
+        // Overlay dismissals: OutsideClick & Escape
+        const clickOut = engine.corePointer({
+          type: 'button',
+          x: 300,
+          y: 220,
+          button: 0,
+          down: true,
+        });
+        assert.ok(
+          clickOut.events.some(
+            (e) =>
+              e.kind === 'overlayDismissed' && e.id === 5 && e.reason === 0,
+          ),
+        );
+        const escRes = engine.coreNoticeKey({
+          down: true,
+          key: 'Escape',
+          code: 'Escape',
+          modifiers: {shift: false, control: false, alt: false, meta: false},
+          repeat: false,
+          text: null,
+        });
+        assert.ok(
+          escRes.events.some(
+            (e) =>
+              e.kind === 'overlayDismissed' && e.id === 5 && e.reason === 1,
+          ),
+        );
+
+        engine.coreDropImage(imgId);
+        assert.equal(engine.coreImageSize(imgId), null);
+      } finally {
+        engine.dispose();
+      }
+    });
+
+    test('Canonical ABI memory copiers preserve vector layers, text spans/decorations/carets, and overlay args', () => {
+      const srcMem = new WebAssembly.Memory({initial: 1});
+      const dstMem = new WebAssembly.Memory({initial: 1});
+      let heapTop = 64;
+      const dstRealloc = (_ptr, _oldSize, align, newSize) => {
+        const a = Math.max(1, align);
+        heapTop = (heapTop + a - 1) & ~(a - 1);
+        const p = heapTop;
+        heapTop += newSize;
+        return p;
+      };
+
+      // Write 1 VectorLayer (svg) at srcPtr=64
+      const sView = new DataView(srcMem.buffer);
+      const svgBytes = new TextEncoder().encode('M 0 0 L 10 10 Z');
+      new Uint8Array(srcMem.buffer, 256, svgBytes.length).set(svgBytes);
+      sView.setUint8(64, 1); // Svg
+      sView.setUint32(68, 256, true);
+      sView.setUint32(72, svgBytes.length, true);
+      sView.setUint8(76, 1); // fill: Some
+      sView.setUint8(80, 0); // CurrentColor
+      sView.setFloat32(84, 0.75, true);
+      sView.setUint8(100, 0); // stroke: None
+      sView.setUint8(132, 1); // EvenOdd
+      const layers = copyVectorLayersTo(srcMem, 64, 1, dstMem, dstRealloc);
+      assert.equal(layers.len, 1);
+      const dView = new DataView(dstMem.buffer);
+      const dPtr = dView.getUint32(layers.ptr + 4, true);
+      const dLen = dView.getUint32(layers.ptr + 8, true);
+      assert.equal(dLen, svgBytes.length);
+      assert.equal(
+        new TextDecoder().decode(new Uint8Array(dstMem.buffer, dPtr, dLen)),
+        'M 0 0 L 10 10 Z',
+      );
+      assert.equal(dView.getUint8(layers.ptr + 68), 1);
+
+      // Transcode show-overlay args
+      sView.setUint32(512, 7, true); // node=7
+      sView.setUint8(516, 1); // hasAnchorNode=true
+      sView.setUint32(520, 3, true); // anchorNode=3
+      sView.setUint8(524, 2); // Popover
+      sView.setUint8(528, 1); // hasAnchorSpec=true
+      sView.setUint32(532, 11, true); // target=11
+      sView.setUint8(536, 9); // RightStart
+      sView.setFloat32(540, 6.0, true);
+      sView.setFloat32(544, -2.0, true);
+      sView.setUint8(548, 1); // flip
+      sView.setUint8(549, 0); // shift
+      sView.setUint8(552, 1); // modal
+      sView.setUint8(556, 0); // scrim none
+      sView.setUint8(576, 1); // dismissOutside
+      sView.setUint8(577, 1); // dismissEscape
+      const tr = transcodeShowOverlayArgs(srcMem, 512, dstMem, dstRealloc);
+      assert.equal(tr.node, 7);
+      const ovView = new DataView(dstMem.buffer);
+      assert.equal(ovView.getUint32(tr.ptr, true), 7);
+      assert.equal(ovView.getUint8(tr.ptr + 4), 2);
+      assert.equal(ovView.getUint8(tr.ptr + 8), 1);
+      assert.equal(ovView.getUint32(tr.ptr + 12, true), 3);
+      assert.equal(ovView.getUint32(tr.ptr + 16, true), 11);
+      assert.equal(ovView.getUint8(tr.ptr + 20), 9);
+      assert.equal(ovView.getFloat32(tr.ptr + 24, true), 6.0);
+      assert.equal(ovView.getFloat32(tr.ptr + 28, true), -2.0);
+      assert.equal(ovView.getUint8(tr.ptr + 36), 1);
+      assert.equal(ovView.getUint8(tr.ptr + 60), 1);
+      assert.equal(ovView.getUint8(tr.ptr + 61), 1);
+
+      // Copy TextSpan / RangeDecoration / TextCaret arrays
+      const ffBytes = new TextEncoder().encode('monospace');
+      new Uint8Array(srcMem.buffer, 640, ffBytes.length).set(ffBytes);
+      sView.setUint32(700, 1, true);
+      sView.setUint32(704, 5, true);
+      sView.setUint8(736, 1); // font-family Some
+      sView.setUint32(740, 640, true);
+      sView.setUint32(744, ffBytes.length, true);
+      const spans = copyTextSpansTo(srcMem, 700, 1, dstMem, dstRealloc);
+      assert.equal(spans.len, 1);
+      const ffDstPtr = ovView.getUint32(spans.ptr + 40, true);
+      const ffDstLen = ovView.getUint32(spans.ptr + 44, true);
+      assert.equal(
+        new TextDecoder().decode(
+          new Uint8Array(dstMem.buffer, ffDstPtr, ffDstLen),
+        ),
+        'monospace',
+      );
+      const decos = copyRangeDecorationsTo(srcMem, 800, 1, dstMem, dstRealloc);
+      assert.equal(decos.len, 1);
+      const carets = copyTextCaretsTo(srcMem, 900, 1, dstMem, dstRealloc);
+      assert.equal(carets.len, 1);
+    });
+  },
+);
 
 suite('zenafx-web: browser bundle compatibility', () => {
   test('src/ modules contain no node: builtin imports', () => {

@@ -219,6 +219,115 @@ pub extern "C" fn core_bounds(handle: u32, id: u32) -> u32 {
     .unwrap_or(0)
 }
 
+/// `zenafx:core/render.create-image(bytes)`.
+/// On success, writes `[id: u32]` to `out_buf` and returns 1.
+/// On error, writes UTF-8 error bytes to `out_buf` and returns 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn core_create_image(handle: u32, ptr: *const u8, len: usize) -> u32 {
+    let bytes = if ptr.is_null() || len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    };
+    with_engine(handle, |eng| match eng.core.create_image(bytes) {
+        Ok(id) => {
+            eng.out_buf.clear();
+            eng.out_buf.extend_from_slice(&id.to_le_bytes());
+            1
+        }
+        Err(msg) => {
+            eng.out_buf = msg.into_bytes();
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+/// `zenafx:core/render.drop-image(id)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn core_drop_image(handle: u32, id: u32) {
+    with_engine(handle, |eng| {
+        eng.core.drop_image(id);
+    });
+}
+
+/// `zenafx:core/render.image-size(id)`.
+/// Writes `[width: f32, height: f32]` to `out_buf` and returns 1 if present.
+#[unsafe(no_mangle)]
+pub extern "C" fn core_image_size(handle: u32, id: u32) -> u32 {
+    with_engine(handle, |eng| match eng.core.image_size(id) {
+        Some(sz) => {
+            codec::encode_f32_slice(&[sz.width, sz.height], &mut eng.out_buf);
+            1
+        }
+        None => {
+            eng.out_buf.clear();
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn core_text_index_at(handle: u32, id: u32, x: f32, y: f32) -> u32 {
+    with_engine(handle, |eng| eng.core.text_index_at(id, x, y, &eng.text)).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn core_text_caret_rect(handle: u32, id: u32, offset: u32) -> u32 {
+    with_engine(handle, |eng| match eng.core.text_caret_rect(id, offset, &eng.text) {
+        Some(r) => {
+            codec::encode_f32_slice(&[r.x, r.y, r.width, r.height], &mut eng.out_buf);
+            1
+        }
+        None => {
+            eng.out_buf.clear();
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn core_text_range_rects(handle: u32, id: u32, start: u32, end: u32) -> u32 {
+    with_engine(handle, |eng| {
+        let rects = eng.core.text_range_rects(id, start, end, &eng.text);
+        codec::encode_rects(&rects, &mut eng.out_buf);
+        1
+    })
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn core_text_move_line(
+    handle: u32,
+    id: u32,
+    offset: u32,
+    delta: i32,
+    has_preferred_x: u32,
+    preferred_x: f32,
+) -> u32 {
+    let pref = if has_preferred_x != 0 {
+        Some(preferred_x)
+    } else {
+        None
+    };
+    with_engine(handle, |eng| eng.core.text_move_line(id, offset, delta, pref, &eng.text))
+        .unwrap_or(offset)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn core_text_word_bounds(handle: u32, id: u32, offset: u32) -> u32 {
+    with_engine(handle, |eng| {
+        let r = eng.core.text_word_bounds(id, offset, &eng.text);
+        eng.out_buf.clear();
+        eng.out_buf.extend_from_slice(&r.start.to_le_bytes());
+        eng.out_buf.extend_from_slice(&r.end.to_le_bytes());
+        1
+    })
+    .unwrap_or(0)
+}
+
 /// `zenafx:core/render.capture-pointer(option<id>)`.
 /// Encodes resulting `CoreEvent`s into `out_buf` and returns whether `core.dirty` is set.
 #[unsafe(no_mangle)]
@@ -339,8 +448,8 @@ fn encode_default_action(action: KeyDefault) -> u8 {
     }
 }
 
-/// Notice a binary-encoded `KeyEvent` (updates Shift state), and write
-/// `[default_action: u8, has_focused: u8, focused?: u32]` into `out_buf`.
+/// Notice a binary-encoded `KeyEvent` (updates Shift state / overlay Escape), and write
+/// `[default_action: u8, has_focused: opt_u32, dirty: u8, events]` into `out_buf`.
 #[unsafe(no_mangle)]
 pub extern "C" fn core_notice_key(handle: u32, ptr: *const u8, len: usize) -> u32 {
     if ptr.is_null() {
@@ -355,9 +464,12 @@ pub extern "C" fn core_notice_key(handle: u32, ptr: *const u8, len: usize) -> u3
         eng.core.notice_key(&event);
         let default_action = encode_default_action(event.default_action());
         let focused = eng.core.focused();
+        let events = eng.core.take_events();
         eng.out_buf.clear();
         eng.out_buf.push(default_action);
         codec::push_opt_u32(focused, &mut eng.out_buf);
+        eng.out_buf.push(u8::from(eng.core.dirty));
+        codec::push_core_events(&events, &mut eng.out_buf);
         1
     })
     .unwrap_or(0)
@@ -570,6 +682,48 @@ pub extern "C" fn engine_inspect_frame_json(handle: u32) -> u32 {
                 }
                 Command::PopClip => {
                     s.push_str("{\"type\":\"popClip\"}");
+                }
+                Command::Vector(v) => {
+                    let _ = write!(
+                        s,
+                        "{{\"type\":\"vector\",\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"layers\":{},\"color\":[{},{},{},{}],\"opacity\":{}}}",
+                        v.bounds.x,
+                        v.bounds.y,
+                        v.bounds.width,
+                        v.bounds.height,
+                        v.layers.len(),
+                        v.color.r,
+                        v.color.g,
+                        v.color.b,
+                        v.color.a,
+                        v.opacity
+                    );
+                }
+                Command::Image(im) => {
+                    let _ = write!(
+                        s,
+                        "{{\"type\":\"image\",\"id\":{},\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"opacity\":{},\"radius\":{}}}",
+                        im.image,
+                        im.bounds.x,
+                        im.bounds.y,
+                        im.bounds.width,
+                        im.bounds.height,
+                        im.opacity,
+                        im.corner_radius
+                    );
+                }
+                Command::Decoration(d) => {
+                    let _ = write!(
+                        s,
+                        "{{\"type\":\"decoration\",\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"borderWidth\":{},\"radius\":{},\"opacity\":{}}}",
+                        d.bounds.x,
+                        d.bounds.y,
+                        d.bounds.width,
+                        d.bounds.height,
+                        d.border_width,
+                        d.corner_radius,
+                        d.opacity
+                    );
                 }
             }
         }

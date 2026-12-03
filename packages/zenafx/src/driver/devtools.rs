@@ -172,6 +172,24 @@ pub fn format_node_inspection(core: &RenderCore, id: u32) -> Option<String> {
                 format_color(tc.style.color)
             );
         }
+        NodeStyle::Vector(vg) => {
+            let _ = writeln!(
+                out,
+                "  style: vector viewBox={}x{} layers={} color={} opacity={:.2}",
+                vg.view_box.width,
+                vg.view_box.height,
+                vg.layers.len(),
+                format_color(vg.color),
+                vg.opacity
+            );
+        }
+        NodeStyle::Image(ic) => {
+            let _ = writeln!(
+                out,
+                "  style: image id={} fit={:?} opacity={:.2} radius={:.1}",
+                ic.image, ic.fit, ic.opacity, ic.corner_radius
+            );
+        }
     }
 
     if let Some(ref text) = info.text {
@@ -265,6 +283,22 @@ fn write_snapshot_subtree(
         if bs.corner_radius > 0.0 {
             let _ = write!(out, " r={:.0}", bs.corner_radius);
         }
+    } else if let NodeStyle::Vector(vg) = &n.style {
+        let _ = write!(
+            out,
+            " vb={}x{} layers={} color={} op={:.2}",
+            vg.view_box.width,
+            vg.view_box.height,
+            vg.layers.len(),
+            format_color(vg.color),
+            vg.opacity
+        );
+    } else if let NodeStyle::Image(ic) = &n.style {
+        let _ = write!(
+            out,
+            " id={} r={:.0} op={:.2}",
+            ic.image, ic.corner_radius, ic.opacity
+        );
     }
     if n.focused {
         out.push_str(" :focused");

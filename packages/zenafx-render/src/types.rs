@@ -14,6 +14,10 @@
 #[cfg(feature = "wasmtime")]
 use wasmtime::component::{ComponentType, Lift, Lower};
 
+use std::sync::Arc;
+use vello_cpu::Pixmap;
+use vello_cpu::kurbo::BezPath;
+
 /// Non-premultiplied sRGB, each channel 0..1.
 #[derive(Copy, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
@@ -1047,29 +1051,22 @@ pub struct MeasureRequest {
 
 /// What a node holds.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
-#[cfg_attr(feature = "wasmtime", component(variant))]
 pub enum Content {
     /// Sized by its own box and by its children, which it lays out by flex.
-    #[cfg_attr(feature = "wasmtime", component(name = "box"))]
     Box(Flex),
     /// A run registered with the text engine.
-    #[cfg_attr(feature = "wasmtime", component(name = "text"))]
     Text(u32),
+    /// Intrinsic fixed aspect/dimensions (decoded bitmap image or vector viewBox).
+    Intrinsic(Size),
 }
 
 /// One node of a tree given in pre-order. Index 0 is the root; a node's
 /// children are the `child_count` entries starting at `first_child`.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
-#[cfg_attr(feature = "wasmtime", component(record))]
 pub struct Node {
-    #[cfg_attr(feature = "wasmtime", component(name = "box"))]
     pub own_box: OwnBox,
     pub content: Content,
-    #[cfg_attr(feature = "wasmtime", component(name = "first-child"))]
     pub first_child: u32,
-    #[cfg_attr(feature = "wasmtime", component(name = "child-count"))]
     pub child_count: u32,
 }
 
@@ -1149,6 +1146,421 @@ impl Quad {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct TextSpan {
+    pub start: u32,
+    pub end: u32,
+    pub color: Option<Color>,
+    pub weight: Option<u16>,
+    pub italic: Option<bool>,
+    #[cfg_attr(feature = "wasmtime", component(name = "font-family"))]
+    pub font_family: Option<String>,
+    pub underline: Option<bool>,
+    pub strikethrough: Option<bool>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(enum))]
+#[repr(u8)]
+pub enum DecorationUnderline {
+    #[default]
+    #[cfg_attr(feature = "wasmtime", component(name = "none"))]
+    None,
+    #[cfg_attr(feature = "wasmtime", component(name = "solid"))]
+    Solid,
+    #[cfg_attr(feature = "wasmtime", component(name = "dashed"))]
+    Dashed,
+    #[cfg_attr(feature = "wasmtime", component(name = "wavy"))]
+    Wavy,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(enum))]
+#[repr(u8)]
+pub enum DecorationLayer {
+    #[default]
+    #[cfg_attr(feature = "wasmtime", component(name = "behind-text"))]
+    BehindText,
+    #[cfg_attr(feature = "wasmtime", component(name = "over-text"))]
+    OverText,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct RangeDecoration {
+    pub start: u32,
+    pub end: u32,
+    pub background: Option<Color>,
+    #[cfg_attr(feature = "wasmtime", component(name = "border-color"))]
+    pub border_color: Option<Color>,
+    #[cfg_attr(feature = "wasmtime", component(name = "border-width"))]
+    pub border_width: f32,
+    #[cfg_attr(feature = "wasmtime", component(name = "corner-radius"))]
+    pub corner_radius: f32,
+    #[cfg_attr(feature = "wasmtime", component(name = "underline-style"))]
+    pub underline_style: DecorationUnderline,
+    #[cfg_attr(feature = "wasmtime", component(name = "underline-color"))]
+    pub underline_color: Option<Color>,
+    pub layer: DecorationLayer,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct TextRange {
+    pub start: u32,
+    pub end: u32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(enum))]
+#[repr(u8)]
+pub enum CaretStyle {
+    #[default]
+    #[cfg_attr(feature = "wasmtime", component(name = "bar"))]
+    Bar,
+    #[cfg_attr(feature = "wasmtime", component(name = "block"))]
+    Block,
+    #[cfg_attr(feature = "wasmtime", component(name = "underline"))]
+    Underline,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct TextCaret {
+    pub offset: u32,
+    pub style: CaretStyle,
+    pub color: Color,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Default)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Default)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct QuadCurve {
+    pub cx: f32,
+    pub cy: f32,
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Default)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct CubicCurve {
+    pub c1x: f32,
+    pub c1y: f32,
+    pub c2x: f32,
+    pub c2y: f32,
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(variant))]
+pub enum PathCmd {
+    #[cfg_attr(feature = "wasmtime", component(name = "move-to"))]
+    MoveTo(Point),
+    #[cfg_attr(feature = "wasmtime", component(name = "line-to"))]
+    LineTo(Point),
+    #[cfg_attr(feature = "wasmtime", component(name = "quad-to"))]
+    QuadTo(QuadCurve),
+    #[cfg_attr(feature = "wasmtime", component(name = "cubic-to"))]
+    CubicTo(CubicCurve),
+    #[cfg_attr(feature = "wasmtime", component(name = "close"))]
+    Close,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(variant))]
+pub enum PathData {
+    #[cfg_attr(feature = "wasmtime", component(name = "commands"))]
+    Commands(Vec<PathCmd>),
+    #[cfg_attr(feature = "wasmtime", component(name = "svg"))]
+    Svg(String),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(enum))]
+#[repr(u8)]
+pub enum FillRule {
+    #[default]
+    #[cfg_attr(feature = "wasmtime", component(name = "non-zero"))]
+    NonZero,
+    #[cfg_attr(feature = "wasmtime", component(name = "even-odd"))]
+    EvenOdd,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(enum))]
+#[repr(u8)]
+pub enum LineCap {
+    #[default]
+    #[cfg_attr(feature = "wasmtime", component(name = "butt"))]
+    Butt,
+    #[cfg_attr(feature = "wasmtime", component(name = "round"))]
+    Round,
+    #[cfg_attr(feature = "wasmtime", component(name = "square"))]
+    Square,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(enum))]
+#[repr(u8)]
+pub enum LineJoin {
+    #[default]
+    #[cfg_attr(feature = "wasmtime", component(name = "miter"))]
+    Miter,
+    #[cfg_attr(feature = "wasmtime", component(name = "round"))]
+    Round,
+    #[cfg_attr(feature = "wasmtime", component(name = "bevel"))]
+    Bevel,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(variant))]
+pub enum VectorPaint {
+    #[cfg_attr(feature = "wasmtime", component(name = "current-color"))]
+    CurrentColor(f32),
+    #[cfg_attr(feature = "wasmtime", component(name = "solid"))]
+    Solid(Color),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct VectorStroke {
+    pub paint: VectorPaint,
+    pub width: f32,
+    #[cfg_attr(feature = "wasmtime", component(name = "line-cap"))]
+    pub line_cap: LineCap,
+    #[cfg_attr(feature = "wasmtime", component(name = "line-join"))]
+    pub line_join: LineJoin,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct VectorLayer {
+    pub path: PathData,
+    pub fill: Option<VectorPaint>,
+    pub stroke: Option<VectorStroke>,
+    #[cfg_attr(feature = "wasmtime", component(name = "fill-rule"))]
+    pub fill_rule: FillRule,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct VectorGraphic {
+    #[cfg_attr(feature = "wasmtime", component(name = "view-box"))]
+    pub view_box: Rect,
+    pub layers: Vec<VectorLayer>,
+    pub color: Color,
+    pub opacity: f32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(enum))]
+#[repr(u8)]
+pub enum ImageFit {
+    #[default]
+    #[cfg_attr(feature = "wasmtime", component(name = "contain"))]
+    Contain,
+    #[cfg_attr(feature = "wasmtime", component(name = "cover"))]
+    Cover,
+    #[cfg_attr(feature = "wasmtime", component(name = "fill"))]
+    Fill,
+    #[cfg_attr(feature = "wasmtime", component(name = "none"))]
+    None,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct ImageContent {
+    pub image: u32,
+    pub fit: ImageFit,
+    pub opacity: f32,
+    #[cfg_attr(feature = "wasmtime", component(name = "corner-radius"))]
+    pub corner_radius: f32,
+    #[cfg_attr(feature = "wasmtime", component(name = "corner-radii"))]
+    pub corner_radii: Option<Corners>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(enum))]
+#[repr(u8)]
+pub enum OverlayTier {
+    #[cfg_attr(feature = "wasmtime", component(name = "drawer"))]
+    Drawer,
+    #[cfg_attr(feature = "wasmtime", component(name = "dialog"))]
+    Dialog,
+    #[default]
+    #[cfg_attr(feature = "wasmtime", component(name = "popover"))]
+    Popover,
+    #[cfg_attr(feature = "wasmtime", component(name = "menu"))]
+    Menu,
+    #[cfg_attr(feature = "wasmtime", component(name = "toast"))]
+    Toast,
+    #[cfg_attr(feature = "wasmtime", component(name = "tooltip"))]
+    Tooltip,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(enum))]
+#[repr(u8)]
+pub enum Placement {
+    #[cfg_attr(feature = "wasmtime", component(name = "top-start"))]
+    TopStart,
+    #[cfg_attr(feature = "wasmtime", component(name = "top-center"))]
+    TopCenter,
+    #[cfg_attr(feature = "wasmtime", component(name = "top-end"))]
+    TopEnd,
+    #[default]
+    #[cfg_attr(feature = "wasmtime", component(name = "bottom-start"))]
+    BottomStart,
+    #[cfg_attr(feature = "wasmtime", component(name = "bottom-center"))]
+    BottomCenter,
+    #[cfg_attr(feature = "wasmtime", component(name = "bottom-end"))]
+    BottomEnd,
+    #[cfg_attr(feature = "wasmtime", component(name = "left-start"))]
+    LeftStart,
+    #[cfg_attr(feature = "wasmtime", component(name = "left-center"))]
+    LeftCenter,
+    #[cfg_attr(feature = "wasmtime", component(name = "left-end"))]
+    LeftEnd,
+    #[cfg_attr(feature = "wasmtime", component(name = "right-start"))]
+    RightStart,
+    #[cfg_attr(feature = "wasmtime", component(name = "right-center"))]
+    RightCenter,
+    #[cfg_attr(feature = "wasmtime", component(name = "right-end"))]
+    RightEnd,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct OverlayAnchor {
+    pub target: u32,
+    pub placement: Placement,
+    #[cfg_attr(feature = "wasmtime", component(name = "main-offset"))]
+    pub main_offset: f32,
+    #[cfg_attr(feature = "wasmtime", component(name = "cross-offset"))]
+    pub cross_offset: f32,
+    pub flip: bool,
+    pub shift: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct OverlaySpec {
+    pub tier: OverlayTier,
+    pub anchor: Option<OverlayAnchor>,
+    pub modal: bool,
+    #[cfg_attr(feature = "wasmtime", component(name = "scrim-color"))]
+    pub scrim_color: Option<Color>,
+    #[cfg_attr(feature = "wasmtime", component(name = "dismiss-on-outside"))]
+    pub dismiss_on_outside: bool,
+    #[cfg_attr(feature = "wasmtime", component(name = "dismiss-on-escape"))]
+    pub dismiss_on_escape: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(enum))]
+#[repr(u8)]
+pub enum OverlayDismissReason {
+    #[cfg_attr(feature = "wasmtime", component(name = "outside-click"))]
+    OutsideClick,
+    #[cfg_attr(feature = "wasmtime", component(name = "escape"))]
+    Escape,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct OverlayDismiss {
+    pub id: u32,
+    pub reason: OverlayDismissReason,
+}
+
+/// One resolved vector layer ready for rasterization.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaintedVectorLayer {
+    pub path: Arc<BezPath>,
+    pub fill: Option<VectorPaint>,
+    pub stroke: Option<VectorStroke>,
+    pub fill_rule: FillRule,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VectorCmd {
+    pub bounds: Rect,
+    pub view_box: Rect,
+    pub color: Color,
+    pub opacity: f32,
+    pub layers: Vec<PaintedVectorLayer>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImageCmd {
+    pub image: u32,
+    pub pixmap: Arc<Pixmap>,
+    pub bounds: Rect,
+    pub fit: ImageFit,
+    pub opacity: f32,
+    pub corner_radius: f32,
+    pub corner_radii: Option<Corners>,
+}
+
+impl PartialEq for ImageCmd {
+    fn eq(&self, other: &Self) -> bool {
+        self.image == other.image
+            && self.bounds == other.bounds
+            && self.fit == other.fit
+            && self.opacity == other.opacity
+            && self.corner_radius == other.corner_radius
+            && self.corner_radii == other.corner_radii
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct DecorationCmd {
+    pub bounds: Rect,
+    pub background: Option<Color>,
+    pub border_color: Option<Color>,
+    pub border_width: f32,
+    pub corner_radius: f32,
+    pub underline_style: DecorationUnderline,
+    pub underline_color: Option<Color>,
+    pub opacity: f32,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Glyphs {
     pub run: u32,
@@ -1157,12 +1569,15 @@ pub struct Glyphs {
     pub opacity: f32,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Quad(Quad),
     Glyphs(Glyphs),
     PushClip(ClipRect),
     PopClip,
+    Vector(VectorCmd),
+    Image(ImageCmd),
+    Decoration(DecorationCmd),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]

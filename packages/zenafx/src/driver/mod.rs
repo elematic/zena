@@ -130,6 +130,8 @@ impl InspectNode {
                 bs.corner_radius,
                 bs.opacity,
             ),
+            NodeStyle::Vector(vg) => (None, None, 0.0, 0.0, vg.opacity),
+            NodeStyle::Image(ic) => (None, None, 0.0, ic.corner_radius, ic.opacity),
             _ => (None, None, 0.0, 0.0, 1.0),
         };
         let reach = n.reach.unwrap_or(zenafx_render::types::Size {

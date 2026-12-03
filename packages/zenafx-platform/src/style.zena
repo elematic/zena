@@ -22,6 +22,7 @@ import {
   Flex,
   FlexWrap,
   Flow,
+  ImageContent,
   Inset,
   Justify,
   Layout,
@@ -32,6 +33,8 @@ import {
   NodeStyleNothing,
   NodeStyleFill,
   NodeStyleText,
+  NodeStyleVector,
+  NodeStyleImage,
   Outline,
   Overflow,
   Position,
@@ -41,6 +44,7 @@ import {
   TextDecoration,
   TextOverflow,
   TextStyle,
+  VectorGraphic,
   WhiteSpace,
   a11yStatesChecked,
   a11yStatesMixed,
@@ -2241,6 +2245,52 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     };
     let nextTs = new TextStyle(fam, sz, wt, it, col, deco, ls, ws, tov);
     nextStyle = new NodeStyleText(new TextContent(tc.content, nextTs));
+  } else if (baseStyle is NodeStyleVector) {
+    let vg = baseStyle.value;
+    let col = if (let Some {value} = getResolved(node, BP_TEXT_COLOR)) {
+      if (value is StyleValueColor) {
+        value.value;
+      } else {
+        vg.color;
+      };
+    } else {
+      vg.color;
+    };
+    let opVal = if (let Some {value} = getResolved(node, BP_OPACITY)) {
+      if (value is StyleValueNumber) {
+        value.value;
+      } else {
+        vg.opacity;
+      };
+    } else {
+      vg.opacity;
+    };
+    nextStyle = new NodeStyleVector(
+      new VectorGraphic(vg.viewBox, vg.layers, col, opVal)
+    );
+  } else if (baseStyle is NodeStyleImage) {
+    let ic = baseStyle.value;
+    let opVal = if (let Some {value} = getResolved(node, BP_OPACITY)) {
+      if (value is StyleValueNumber) {
+        value.value;
+      } else {
+        ic.opacity;
+      };
+    } else {
+      ic.opacity;
+    };
+    let crVal = if (let Some {value} = getResolved(node, BP_CORNER_RADIUS)) {
+      if (value is StyleValueNumber) {
+        value.value;
+      } else {
+        ic.cornerRadius;
+      };
+    } else {
+      ic.cornerRadius;
+    };
+    nextStyle = new NodeStyleImage(
+      new ImageContent(ic.image, ic.fit, opVal, crVal, ic.cornerRadii)
+    );
   } else {
     let bgRes = getResolved(node, BP_BACKGROUND);
     let bcRes = getResolved(node, BP_BORDER_COLOR);
@@ -2638,6 +2688,24 @@ export function queryResolvedProperty(node: LogicalNode, key: StyleKey): Option<
     }
     if (pid == BP_OPACITY) {
       return someVal(new StyleValueNumber(bs.opacity));
+    }
+  }
+  if (node.activeStyle is NodeStyleVector) {
+    let vg = (node.activeStyle as NodeStyleVector).value;
+    if (pid == BP_TEXT_COLOR) {
+      return someVal(new StyleValueColor(vg.color));
+    }
+    if (pid == BP_OPACITY) {
+      return someVal(new StyleValueNumber(vg.opacity));
+    }
+  }
+  if (node.activeStyle is NodeStyleImage) {
+    let ic = (node.activeStyle as NodeStyleImage).value;
+    if (pid == BP_OPACITY) {
+      return someVal(new StyleValueNumber(ic.opacity));
+    }
+    if (pid == BP_CORNER_RADIUS) {
+      return someVal(new StyleValueNumber(ic.cornerRadius));
     }
   }
   if (node.activeStyle is NodeStyleText) {

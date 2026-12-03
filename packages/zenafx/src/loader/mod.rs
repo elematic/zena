@@ -606,10 +606,15 @@ impl GuestScene {
     fn dispatch(&self, event: KeyEvent) -> bool {
         let mut platform = self.platform.lock().unwrap();
         let listeners = platform.route_key(&event).unwrap_or_default();
+        let dismissals = platform.take_overlay_dismissals().unwrap_or_default();
         if listeners.is_empty() {
-            return platform.act_on_key(&event).unwrap_or(false);
+            let acted = platform.act_on_key(&event).unwrap_or(false);
+            drop(platform);
+            self.watchers.flush_overlays(dismissals);
+            return acted;
         }
         drop(platform);
+        self.watchers.flush_overlays(dismissals);
         self.send(Input::Key(KeyDelivery { event, listeners }));
         false
     }
@@ -711,18 +716,20 @@ impl GuestScene {
             width: frame.width as f32,
             height: frame.height as f32,
         };
-        let (result, owed, updates) = {
+        let (result, owed, updates, dismissals) = {
             let mut rt = self.platform.lock().unwrap();
             let (commands, owed) = rt.draw_with_owed(size).unwrap_or_else(|e| {
                 log::error!("platform draw failed: {e:?}");
                 (Vec::new(), Vec::new())
             });
             let updates = rt.take_watcher_updates().unwrap_or_default();
+            let dismissals = rt.take_overlay_dismissals().unwrap_or_default();
             let text = self.text.lock().unwrap();
             let result = f(&commands, &text);
-            (result, owed, updates)
+            (result, owed, updates, dismissals)
         };
         self.watchers.flush(updates);
+        self.watchers.flush_overlays(dismissals);
         self.hand_over(owed);
         result
     }
@@ -1041,16 +1048,18 @@ impl Scene for GuestScene {
             width: frame.width as f32,
             height: frame.height as f32,
         };
-        let (commands, owed, updates) = {
+        let (commands, owed, updates, dismissals) = {
             let mut rt = self.platform.lock().unwrap();
             let (commands, owed) = rt.draw_with_owed(size).unwrap_or_else(|e| {
                 log::error!("platform draw failed: {e:?}");
                 (Vec::new(), Vec::new())
             });
             let updates = rt.take_watcher_updates().unwrap_or_default();
-            (commands, owed, updates)
+            let dismissals = rt.take_overlay_dismissals().unwrap_or_default();
+            (commands, owed, updates, dismissals)
         };
         self.watchers.flush(updates);
+        self.watchers.flush_overlays(dismissals);
         self.hand_over(owed);
         commands
     }
@@ -1068,16 +1077,18 @@ impl Scene for GuestScene {
     }
 
     fn pointer(&mut self, input: PointerInput) -> bool {
-        let (deliveries, restyled, updates) = {
+        let (deliveries, restyled, updates, dismissals) = {
             let mut rt = self.platform.lock().unwrap();
             let (deliveries, restyled) = rt.pointer(input).unwrap_or_else(|e| {
                 log::error!("platform pointer failed: {e:?}");
                 (Vec::new(), false)
             });
             let updates = rt.take_watcher_updates().unwrap_or_default();
-            (deliveries, restyled, updates)
+            let dismissals = rt.take_overlay_dismissals().unwrap_or_default();
+            (deliveries, restyled, updates, dismissals)
         };
         self.watchers.flush(updates);
+        self.watchers.flush_overlays(dismissals);
         self.hand_over(deliveries);
         restyled
     }

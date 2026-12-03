@@ -15,7 +15,8 @@ use parley::{
 };
 
 use super::types::{
-    Color, Flow, Measured, Rect, TextAlign, TextDecoration, TextOverflow, TextStyle, WhiteSpace,
+    Color, Flow, Measured, Rect, TextAlign, TextDecoration, TextOverflow, TextSpan, TextStyle,
+    WhiteSpace,
 };
 
 /// One stretch of a run's content, in one style.
@@ -25,6 +26,14 @@ struct Part {
     /// where the next one starts.
     start: usize,
     style: TextStyle,
+}
+
+/// Visual paint attributes carried per `parley` brush ID.
+#[derive(Copy, Clone, Debug)]
+struct BrushPaint {
+    color: Color,
+    underline: bool,
+    strikethrough: bool,
 }
 
 /// A registered run: the source text, the styles it was shaped under, and
@@ -37,9 +46,13 @@ pub struct Run {
     content: String,
     /// At least one, in the order of the content.
     parts: Vec<Part>,
+    /// Optional single-node inline style spans shaped into the same `Layout`.
+    spans: Vec<TextSpan>,
+    /// Paint attributes indexed by `parley` glyph run `brush` id.
+    brushes: Vec<BrushPaint>,
     flow: Flow,
-    /// Each glyph is marked with the part it belongs to, which is how the
-    /// painter knows its colour.
+    /// Each glyph is marked with its brush index, which is how the painter
+    /// knows its colour and decorations.
     layout: Layout<u32>,
     /// The `max_advance` the layout currently reflects. `None` means it was
     /// broken unconstrained.
@@ -61,16 +74,39 @@ impl Run {
         &self.parts[0].style
     }
 
-    /// The colour of the glyphs marked with `part`.
-    pub fn color_of(&self, part: u32) -> Color {
-        let part = (part as usize).min(self.parts.len() - 1);
-        self.parts[part].style.color
+    /// The colour of the glyphs marked with `brush`.
+    pub fn color_of(&self, brush: u32) -> Color {
+        let idx = (brush as usize).min(self.brushes.len().saturating_sub(1));
+        self.brushes
+            .get(idx)
+            .map_or(self.parts[0].style.color, |b| b.color)
     }
 
-    /// The text decoration of the glyphs marked with `part`.
-    pub fn decoration_of(&self, part: u32) -> TextDecoration {
-        let part = (part as usize).min(self.parts.len() - 1);
-        self.parts[part].style.decoration
+    /// The text decoration of the glyphs marked with `brush`.
+    pub fn decoration_of(&self, brush: u32) -> TextDecoration {
+        let (u, s) = self.decorations_of(brush);
+        if s {
+            TextDecoration::LineThrough
+        } else if u {
+            TextDecoration::Underline
+        } else {
+            TextDecoration::None
+        }
+    }
+
+    /// Whether the glyphs marked with `brush` have underline and/or strikethrough.
+    pub fn decorations_of(&self, brush: u32) -> (bool, bool) {
+        let idx = (brush as usize).min(self.brushes.len().saturating_sub(1));
+        self.brushes.get(idx).map_or_else(
+            || {
+                let d = self.parts[0].style.decoration;
+                (
+                    d == TextDecoration::Underline,
+                    d == TextDecoration::LineThrough,
+                )
+            },
+            |b| (b.underline, b.strikethrough),
+        )
     }
 
     pub fn layout(&self) -> &Layout<u32> {
@@ -190,14 +226,17 @@ impl TextEngine {
 
     fn reshape_all(&mut self) {
         for slot in self.runs.iter_mut().flatten() {
-            slot.layout = shape(
+            let (layout, brushes) = shape(
                 &mut self.font_cx,
                 &mut self.layout_cx,
                 &slot.content,
                 &slot.parts,
+                &slot.spans,
                 &slot.flow,
                 self.scale,
             );
+            slot.layout = layout;
+            slot.brushes = brushes;
             slot.broken_at = Some(f32::NAN);
             slot.ellipsized = None;
             slot.ellipsized_at = None;
@@ -209,19 +248,7 @@ impl TextEngine {
     pub fn set_scale(&mut self, scale: f32) {
         if scale != self.scale {
             self.scale = scale;
-            for slot in self.runs.iter_mut().flatten() {
-                slot.layout = shape(
-                    &mut self.font_cx,
-                    &mut self.layout_cx,
-                    &slot.content,
-                    &slot.parts,
-                    &slot.flow,
-                    scale,
-                );
-                slot.broken_at = Some(f32::NAN);
-                slot.ellipsized = None;
-                slot.ellipsized_at = None;
-            }
+            self.reshape_all();
         }
     }
 
@@ -232,7 +259,17 @@ impl TextEngine {
     /// Shape `content` under `style` and keep it. The id is valid until
     /// [`TextEngine::release_run`].
     pub fn register_run(&mut self, content: &str, style: &TextStyle) -> u32 {
-        self.register_parts(&[(content, style)], &Flow::default())
+        self.register_parts_with_spans(&[(content, style)], &Flow::default(), &[])
+    }
+
+    /// Shape `content` under `style` plus single-node inline style spans.
+    pub fn register_run_with_spans(
+        &mut self,
+        content: &str,
+        style: &TextStyle,
+        spans: &[TextSpan],
+    ) -> u32 {
+        self.register_parts_with_spans(&[(content, style)], &Flow::default(), spans)
     }
 
     /// Shape several texts as one, each in its own style, and keep the
@@ -245,7 +282,16 @@ impl TextEngine {
     /// next, and a word that is half in one part and half in another is one
     /// word.
     pub fn register_parts(&mut self, parts: &[(&str, &TextStyle)], flow: &Flow) -> u32 {
-        let run = self.shaped(parts, flow);
+        self.register_parts_with_spans(parts, flow, &[])
+    }
+
+    pub fn register_parts_with_spans(
+        &mut self,
+        parts: &[(&str, &TextStyle)],
+        flow: &Flow,
+        spans: &[TextSpan],
+    ) -> u32 {
+        let run = self.shaped(parts, spans, flow);
         match self.free.pop() {
             Some(id) => {
                 self.runs[id as usize] = Some(run);
@@ -260,19 +306,65 @@ impl TextEngine {
 
     /// Reshape a run in place, keeping its id.
     pub fn update_run(&mut self, id: u32, content: &str, style: &TextStyle) {
-        self.update_parts(id, &[(content, style)], &Flow::default());
+        self.update_parts_with_spans(id, &[(content, style)], &Flow::default(), &[]);
+    }
+
+    /// Reshape a run in place with inline spans, keeping its id.
+    pub fn update_run_with_spans(
+        &mut self,
+        id: u32,
+        content: &str,
+        style: &TextStyle,
+        spans: &[TextSpan],
+    ) {
+        self.update_parts_with_spans(id, &[(content, style)], &Flow::default(), spans);
     }
 
     /// Reshape a run of several texts in place, keeping its id.
     pub fn update_parts(&mut self, id: u32, parts: &[(&str, &TextStyle)], flow: &Flow) {
-        let run = self.shaped(parts, flow);
+        self.update_parts_with_spans(id, parts, flow, &[]);
+    }
+
+    pub fn update_parts_with_spans(
+        &mut self,
+        id: u32,
+        parts: &[(&str, &TextStyle)],
+        flow: &Flow,
+        spans: &[TextSpan],
+    ) {
+        let run = self.shaped(parts, spans, flow);
         if let Some(slot) = self.runs.get_mut(id as usize).and_then(Option::as_mut) {
             *slot = run;
         }
     }
 
+    /// Replace only the inline style spans on an existing run, keeping parts and id.
+    pub fn set_run_spans(&mut self, id: u32, spans: &[TextSpan]) {
+        let Some(slot) = self.runs.get_mut(id as usize).and_then(Option::as_mut) else {
+            return;
+        };
+        if slot.spans == spans {
+            return;
+        }
+        slot.spans = spans.to_vec();
+        let (layout, brushes) = shape(
+            &mut self.font_cx,
+            &mut self.layout_cx,
+            &slot.content,
+            &slot.parts,
+            &slot.spans,
+            &slot.flow,
+            self.scale,
+        );
+        slot.layout = layout;
+        slot.brushes = brushes;
+        slot.broken_at = Some(f32::NAN);
+        slot.ellipsized = None;
+        slot.ellipsized_at = None;
+    }
+
     /// Join `parts` and shape them. The result is not yet broken into lines.
-    fn shaped(&mut self, parts: &[(&str, &TextStyle)], flow: &Flow) -> Run {
+    fn shaped(&mut self, parts: &[(&str, &TextStyle)], spans: &[TextSpan], flow: &Flow) -> Run {
         let mut content = String::new();
         let mut starts = Vec::with_capacity(parts.len().max(1));
         for (text, style) in parts {
@@ -288,17 +380,20 @@ impl TextEngine {
                 style: TextStyle::default(),
             });
         }
-        let layout = shape(
+        let (layout, brushes) = shape(
             &mut self.font_cx,
             &mut self.layout_cx,
             &content,
             &starts,
+            spans,
             flow,
             self.scale,
         );
         Run {
             content,
             parts: starts,
+            spans: spans.to_vec(),
+            brushes,
             flow: *flow,
             layout,
             // No break has been applied yet; NaN never equals a requested
@@ -390,11 +485,12 @@ impl TextEngine {
                 start: 0,
                 style: run.parts[0].style.clone(),
             }];
-            let mut l = shape(
+            let (mut l, _) = shape(
                 &mut self.font_cx,
                 &mut self.layout_cx,
                 "",
                 &empty_parts,
+                &[],
                 &run.flow,
                 self.scale,
             );
@@ -409,6 +505,7 @@ impl TextEngine {
         let align = alignment_of(run.flow.align);
         let flow = run.flow;
         let parts = run.parts.clone();
+        let spans = run.spans.clone();
         let content = run.content.clone();
         let scale = self.scale;
 
@@ -430,7 +527,19 @@ impl TextEngine {
                     style: parts[0].style.clone(),
                 });
             }
-            let mut l = shape(font_cx, layout_cx, &text_buf, &cand_parts, &flow, scale);
+            let cand_spans: Vec<TextSpan> = spans
+                .iter()
+                .filter_map(|s| {
+                    let st = (s.start as usize).min(byte_end);
+                    let en = (s.end as usize).min(byte_end);
+                    (st < en).then(|| TextSpan {
+                        start: st as u32,
+                        end: en as u32,
+                        ..s.clone()
+                    })
+                })
+                .collect();
+            let (mut l, _) = shape(font_cx, layout_cx, &text_buf, &cand_parts, &cand_spans, &flow, scale);
             l.break_all_lines(None);
             l.align(align, AlignmentOptions::default());
             l
@@ -494,6 +603,59 @@ impl TextEngine {
         let run = self.get(id)?;
         let at = cursor(&run.layout, index);
         Some(rect_of(at.geometry(&run.layout, width)))
+    }
+
+    /// Move `offset` vertically by `delta` visual lines, preserving `preferred_x`
+    /// when supplied (or the caret's current x otherwise).
+    pub fn move_line(
+        &self,
+        id: u32,
+        offset: u32,
+        delta: i32,
+        preferred_x: Option<f32>,
+    ) -> u32 {
+        let Some(run) = self.get(id) else {
+            return offset;
+        };
+        let line_count = run.layout.len();
+        if line_count == 0 {
+            return 0;
+        }
+        let cur = cursor(&run.layout, offset);
+        let geom = cur.geometry(&run.layout, 0.0);
+        let cur_y = ((geom.y0 + geom.y1) * 0.5) as f32;
+        let mut cur_line = 0usize;
+        let mut best_dist = f32::MAX;
+        for (idx, line) in run.layout.lines().enumerate() {
+            let m = line.metrics();
+            let mid_y = m.baseline - m.ascent + m.line_height * 0.5;
+            let dist = (mid_y - cur_y).abs();
+            if dist < best_dist {
+                best_dist = dist;
+                cur_line = idx;
+            }
+        }
+        let target_line = (cur_line as isize + delta as isize)
+            .clamp(0, (line_count - 1) as isize) as usize;
+        if target_line == cur_line && delta != 0 {
+            return if delta < 0 {
+                0
+            } else {
+                run.content.len() as u32
+            };
+        }
+        let Some(line) = run.layout.get(target_line) else {
+            return offset;
+        };
+        let m = line.metrics();
+        let target_x = preferred_x.unwrap_or(geom.x0 as f32);
+        let target_y = m.baseline - m.ascent + m.line_height * 0.5;
+        Cursor::from_point(&run.layout, target_x, target_y).index() as u32
+    }
+
+    /// Word byte range surrounding `offset`.
+    pub fn word_bounds(&self, id: u32, offset: u32) -> (u32, u32) {
+        self.word_at(id, offset)
     }
 
     /// The boxes that cover `id`'s content between two places, one for each
@@ -620,17 +782,27 @@ fn measured_of(layout: &Layout<u32>) -> Measured {
     }
 }
 
-/// Build a parley layout for one run, each part in its own style. The result
-/// is unbroken; a caller breaks it at the width it cares about.
+fn snap_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Build a parley layout for one run, each part in its own style and any
+/// single-node inline `spans` overlaid in the same shaping pass.
 fn shape(
     font_cx: &mut FontContext,
     layout_cx: &mut LayoutContext<u32>,
     content: &str,
     parts: &[Part],
+    spans: &[TextSpan],
     flow: &Flow,
     scale: f32,
-) -> Layout<u32> {
+) -> (Layout<u32>, Vec<BrushPaint>) {
     let mut builder = layout_cx.ranged_builder(font_cx, content, scale, true);
+    let mut brushes: Vec<BrushPaint> = Vec::with_capacity(parts.len() + spans.len());
     if let Some(height) = flow.line_height {
         builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(
             height,
@@ -642,6 +814,11 @@ fn shape(
             .map_or(content.len(), |next| next.start);
         let range = part.start..end;
         let style = &part.style;
+        brushes.push(BrushPaint {
+            color: style.color,
+            underline: style.decoration == TextDecoration::Underline,
+            strikethrough: style.decoration == TextDecoration::LineThrough,
+        });
         builder.push(StyleProperty::Brush(index as u32), range.clone());
         builder.push(
             StyleProperty::FontFamily(font_family(&style.family)),
@@ -659,7 +836,50 @@ fn shape(
             builder.push(StyleProperty::FontStyle(FontStyle::Italic), range);
         }
     }
-    builder.build(content)
+    for span in spans {
+        let start = snap_char_boundary(content, span.start as usize);
+        let end = snap_char_boundary(content, span.end as usize);
+        if start >= end {
+            continue;
+        }
+        let range = start..end;
+        if span.color.is_some() || span.underline.is_some() || span.strikethrough.is_some() {
+            let base = parts
+                .iter()
+                .rev()
+                .find(|p| p.start <= start)
+                .unwrap_or(&parts[0]);
+            let brush_id = brushes.len() as u32;
+            brushes.push(BrushPaint {
+                color: span.color.unwrap_or(base.style.color),
+                underline: span
+                    .underline
+                    .unwrap_or(base.style.decoration == TextDecoration::Underline),
+                strikethrough: span
+                    .strikethrough
+                    .unwrap_or(base.style.decoration == TextDecoration::LineThrough),
+            });
+            builder.push(StyleProperty::Brush(brush_id), range.clone());
+        }
+        if let Some(weight) = span.weight {
+            builder.push(
+                StyleProperty::FontWeight(FontWeight::new(weight as f32)),
+                range.clone(),
+            );
+        }
+        if let Some(italic) = span.italic {
+            let fs = if italic {
+                FontStyle::Italic
+            } else {
+                FontStyle::Normal
+            };
+            builder.push(StyleProperty::FontStyle(fs), range.clone());
+        }
+        if let Some(ref family) = span.font_family {
+            builder.push(StyleProperty::FontFamily(font_family(family)), range);
+        }
+    }
+    (builder.build(content), brushes)
 }
 
 /// Resolve a family name, mapping the CSS generic names a stylesheet is
@@ -1004,5 +1224,55 @@ mod tests {
         let run = text.get(nw).unwrap();
         assert!(run.is_ellipsized(), "should ellipsize when constrained to 60px");
         assert!(run.paint_layout().width() <= 61.0, "ellipsized width should fit: {}", run.paint_layout().width());
+    }
+
+    #[test]
+    fn inline_spans_move_line_and_word_bounds() {
+        let mut text = TextEngine::new();
+        let red = Color::rgb(0.9, 0.1, 0.1);
+        let blue = Color::rgb(0.1, 0.3, 0.9);
+        let base = TextStyle {
+            color: Color::rgb(0.1, 0.1, 0.1),
+            ..TextStyle::default()
+        };
+        let spans = vec![
+            TextSpan {
+                start: 0,
+                end: 3,
+                color: Some(red),
+                weight: Some(700),
+                italic: None,
+                font_family: None,
+                underline: Some(true),
+                strikethrough: None,
+            },
+            TextSpan {
+                start: 4,
+                end: 9,
+                color: Some(blue),
+                weight: None,
+                italic: Some(true),
+                font_family: None,
+                underline: None,
+                strikethrough: Some(true),
+            },
+        ];
+        let id = text.register_run_with_spans("let alpha = 42\nnext line here", &base, &spans);
+        let _ = text.measure_run(id, None);
+        let run = text.get(id).unwrap();
+        assert_eq!(run.color_of(1), red);
+        assert_eq!(run.decorations_of(1), (true, false));
+        assert_eq!(run.color_of(2), blue);
+        assert_eq!(run.decorations_of(2), (false, true));
+
+        // Vertical line navigation preserves preferred x and moves down/up.
+        let x_col = text.caret(id, 4, 0.0).unwrap().x;
+        let down = text.move_line(id, 4, 1, Some(x_col));
+        assert!(down >= 15, "expected offset on second line, got {down}");
+        let back_up = text.move_line(id, down, -1, Some(x_col));
+        assert!((back_up as isize - 4).abs() <= 1, "expected back near 4, got {back_up}");
+
+        let (ws, we) = text.word_bounds(id, 5);
+        assert_eq!((ws, we), (4, 9));
     }
 }
