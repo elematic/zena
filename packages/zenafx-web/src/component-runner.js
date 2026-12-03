@@ -1254,6 +1254,142 @@ export class ZenaFxComponentRunner {
     return this.#engine.cursor();
   }
 
+  #findNearestFocusable(nodeId) {
+    const a11y = this.#engine.inspectA11y();
+    const byId = new Map(a11y.nodes.map((n) => [n.id, n]));
+    let cur = nodeId;
+    while (cur !== null && cur !== undefined) {
+      const node = byId.get(cur);
+      if (!node) return null;
+      if (node.states?.includes('disabled')) return null;
+      if (node.focusable) return cur;
+      cur = node.parent;
+    }
+    return null;
+  }
+
+  focusNode(nodeId) {
+    if (this.#disposed || !this.#platform) return false;
+    const target = nodeId === null ? null : this.#findNearestFocusable(nodeId);
+    if (nodeId !== null && target === null) return false;
+    const {events, dirty} = this.#engine.coreFocus(target);
+    const restyled = this.#platform.onCoreEvents(events);
+    this.#flushWatcherUpdates();
+    const owed = restyled || dirty || this.#engine.isDirty();
+    if (owed) {
+      this.#onWake();
+    }
+    return owed;
+  }
+
+  clickNode(nodeId) {
+    if (this.#disposed || !this.#platform) return false;
+    const a11y = this.#engine.inspectA11y();
+    const byId = new Map(a11y.nodes.map((n) => [n.id, n]));
+    const target = byId.get(nodeId);
+    if (!target || target.states?.includes('disabled')) return false;
+
+    if (target.bounds && target.bounds.w > 0 && target.bounds.h > 0) {
+      const cx = target.bounds.x + target.bounds.w * 0.5;
+      const cy = target.bounds.y + target.bounds.h * 0.5;
+      const hit = this.#engine.coreHitTest(cx, cy);
+      if (hit !== null) {
+        let cur = hit;
+        while (cur !== null && cur !== undefined) {
+          if (cur === nodeId) {
+            let dirty = this.pointer({type: 'moved', x: cx, y: cy});
+            dirty =
+              this.pointer({
+                type: 'button',
+                x: cx,
+                y: cy,
+                button: 0,
+                down: true,
+              }) || dirty;
+            dirty =
+              this.pointer({
+                type: 'button',
+                x: cx,
+                y: cy,
+                button: 0,
+                down: false,
+              }) || dirty;
+            return dirty;
+          }
+          cur = byId.get(cur)?.parent ?? null;
+        }
+      }
+    }
+
+    let owed = this.focusNode(nodeId);
+    const defaultMods = {shift: false, control: false, alt: false, meta: false};
+    const down = this.#platform.routePointer(
+      0,
+      nodeId,
+      0,
+      0,
+      0,
+      defaultMods,
+      1,
+      false,
+    );
+    const up = this.#platform.routePointer(
+      1,
+      nodeId,
+      0,
+      0,
+      0,
+      defaultMods,
+      1,
+      false,
+    );
+    this.handOver(down);
+    this.handOver(up);
+    if (down.length > 0 || up.length > 0) {
+      owed = true;
+      this.#onWake();
+    }
+    return owed;
+  }
+
+  setNodeValue(nodeId, value) {
+    if (this.#disposed || !this.#platform) return false;
+    let owed = this.focusNode(nodeId);
+    owed =
+      this.#dispatchKey({
+        down: true,
+        key: 'a',
+        code: 'KeyA',
+        modifiers: {shift: false, control: true, alt: false, meta: false},
+        repeat: false,
+        text: null,
+      }) || owed;
+    const text = String(value ?? '');
+    if (text.length === 0) {
+      owed =
+        this.#dispatchKey({
+          down: true,
+          key: 'Backspace',
+          code: 'Backspace',
+          modifiers: {shift: false, control: false, alt: false, meta: false},
+          repeat: false,
+          text: null,
+        }) || owed;
+    } else {
+      owed = this.pasteText(text) || owed;
+    }
+    return owed;
+  }
+
+  scrollNodeIntoView(nodeId) {
+    if (this.#disposed) return false;
+    const dirty = this.#engine.coreScrollIntoView(nodeId);
+    if (dirty) {
+      this.#onWake();
+    }
+    return dirty;
+  }
+
   frame(width, height, bg) {
     const {result, owed} = this.#platform.drawWithOwed(width, height, bg);
     this.#flushWatcherUpdates();

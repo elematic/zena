@@ -1180,6 +1180,167 @@ impl Scene for GuestScene {
     fn clear_inspect(&mut self) -> bool {
         self.set_inspect_highlight(None)
     }
+
+    fn a11y_snapshot(&self, window_title: &str) -> Option<crate::ui::a11y::A11ySnapshot> {
+        let core = self.core.lock().unwrap();
+        Some(crate::ui::a11y::A11ySnapshot::from_core(&core, window_title))
+    }
+
+    fn a11y_action(&mut self, request: &accesskit::ActionRequest) -> bool {
+        crate::ui::a11y::dispatch_action(self, request)
+    }
+}
+
+impl crate::ui::a11y::A11yActionTarget for GuestScene {
+    fn inspect_tree(&self) -> Vec<zenafx_render::core::RenderNodeInspect> {
+        self.inspect_render_tree()
+    }
+
+    fn hit_test(&self, x: f32, y: f32) -> Option<u32> {
+        GuestScene::hit_test(self, x, y)
+    }
+
+    fn click_at(&mut self, x: f32, y: f32) -> bool {
+        let mut redraw = Scene::pointer(self, PointerInput::Moved { x, y });
+        redraw |= Scene::pointer(
+            self,
+            PointerInput::Button {
+                x,
+                y,
+                button: 0,
+                down: true,
+            },
+        );
+        redraw |= Scene::pointer(
+            self,
+            PointerInput::Button {
+                x,
+                y,
+                button: 0,
+                down: false,
+            },
+        );
+        redraw
+    }
+
+    fn click_node(&mut self, id: u32) -> bool {
+        let mut redraw = self.focus_node(Some(id));
+        let down = self
+            .platform
+            .lock()
+            .unwrap()
+            .route_pointer_to(crate::ui::events::PointerKind::Down, Some(id), 0.0, 0.0, 0, 1)
+            .unwrap_or_default();
+        let up = self
+            .platform
+            .lock()
+            .unwrap()
+            .route_pointer_to(crate::ui::events::PointerKind::Up, Some(id), 0.0, 0.0, 0, 1)
+            .unwrap_or_default();
+        self.hand_over(down);
+        self.hand_over(up);
+        redraw |= self.core.lock().unwrap().dirty;
+        redraw
+    }
+
+    fn focus_node(&mut self, id: Option<u32>) -> bool {
+        let (events, updates, dirty) = {
+            let mut rt = self.platform.lock().unwrap();
+            let events = rt.core().lock().unwrap().focus(id);
+            let restyled = rt.on_core_events(events).unwrap_or(false);
+            let updates = rt.take_watcher_updates().unwrap_or_default();
+            let dirty = restyled || rt.core().lock().unwrap().dirty;
+            (dirty, updates, rt.core().lock().unwrap().dirty)
+        };
+        self.watchers.flush(updates);
+        events || dirty
+    }
+
+    fn set_scroll(&mut self, id: u32, x: f32, y: f32) -> bool {
+        let mut core = self.core.lock().unwrap();
+        core.set_scroll(id, x, y);
+        core.dirty
+    }
+
+    fn set_text_value(&mut self, id: u32, value: &str) -> bool {
+        let mut redraw = self.focus_node(Some(id));
+        redraw |= Scene::key(
+            self,
+            KeyEvent {
+                down: true,
+                key: "a".to_owned(),
+                code: "KeyA".to_owned(),
+                modifiers: crate::ui::events::Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+                repeat: false,
+                text: None,
+            },
+        );
+        if value.is_empty() {
+            redraw |= Scene::key(
+                self,
+                KeyEvent {
+                    down: true,
+                    key: "Backspace".to_owned(),
+                    code: "Backspace".to_owned(),
+                    modifiers: Default::default(),
+                    repeat: false,
+                    text: None,
+                },
+            );
+        } else {
+            redraw |= Scene::key(
+                self,
+                KeyEvent {
+                    down: true,
+                    key: "Paste".to_owned(),
+                    code: String::new(),
+                    modifiers: Default::default(),
+                    repeat: false,
+                    text: Some(value.to_owned()),
+                },
+            );
+        }
+        redraw
+    }
+
+    fn set_numeric_value(&mut self, id: u32, value: f64) -> bool {
+        let mut core = self.core.lock().unwrap();
+        let Some(inspect) = core.inspect_node(id) else {
+            return false;
+        };
+        let Some(mut sem) = inspect.semantics else {
+            return false;
+        };
+        let mut v = value;
+        if let Some(min) = sem.value_min
+            && min.is_finite()
+        {
+            v = v.max(f64::from(min));
+        }
+        if let Some(max) = sem.value_max
+            && max.is_finite()
+        {
+            v = v.min(f64::from(max));
+        }
+        if !v.is_finite() {
+            return false;
+        }
+        sem.value_now = Some(v as f32);
+        let mut text = self.text.lock().unwrap();
+        core.apply(
+            &[zenafx_render::core::RenderOp::SetSemantics(
+                zenafx_render::core::SemanticsOp {
+                    id,
+                    semantics: Some(sem),
+                },
+            )],
+            &mut text,
+        );
+        true
+    }
 }
 
 #[cfg(test)]

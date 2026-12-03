@@ -14,10 +14,11 @@ use std::time::Instant;
 use anyhow::{Context as _, Result};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Theme, Window, WindowId};
 
+use super::a11y::{A11ySnapshot, AccessKitBridge};
 use super::events::{KeyEvent, Modifiers, PointerInput};
 use super::scene::Cursor;
 use super::paint::Painter;
@@ -138,6 +139,28 @@ pub trait Scene {
     fn clear_inspect(&mut self) -> bool {
         false
     }
+
+    /// Snapshot the accessibility tree for AccessKit.
+    fn a11y_snapshot(&self, _window_title: &str) -> Option<A11ySnapshot> {
+        None
+    }
+
+    /// Dispatch an AccessKit action request. Returns whether a redraw is needed.
+    fn a11y_action(&mut self, _request: &accesskit::ActionRequest) -> bool {
+        false
+    }
+}
+
+#[derive(Debug)]
+enum SurfaceEvent {
+    Wake,
+    AccessKit(accesskit_winit::Event),
+}
+
+impl From<accesskit_winit::Event> for SurfaceEvent {
+    fn from(event: accesskit_winit::Event) -> Self {
+        Self::AccessKit(event)
+    }
 }
 
 /// How the window is opened.
@@ -167,15 +190,18 @@ impl Default for WindowConfig {
 /// This takes over the calling thread, and on macOS must be called from the
 /// main one.
 pub fn run(config: WindowConfig, mut scene: impl Scene + 'static) -> Result<()> {
-    let event_loop = EventLoop::new().context("failed to create the winit event loop")?;
+    let event_loop = EventLoop::<SurfaceEvent>::with_user_event()
+        .build()
+        .context("failed to create the winit event loop")?;
     event_loop.set_control_flow(ControlFlow::Wait);
 
     // A wake is a user event, which is what brings a loop under
     // `ControlFlow::Wait` round when no input has arrived. The loop has gone
     // once the window closes, and a wake sent after that has nothing to do.
     let proxy = event_loop.create_proxy();
+    let wake_proxy = proxy.clone();
     scene.woken_by(Arc::new(move || {
-        let _ = proxy.send_event(());
+        let _ = wake_proxy.send_event(SurfaceEvent::Wake);
     }));
 
     let inspect_mode = config.inspect;
@@ -186,6 +212,7 @@ pub fn run(config: WindowConfig, mut scene: impl Scene + 'static) -> Result<()> 
     let mut app = App {
         config,
         scene: Box::new(scene),
+        proxy,
         window: None,
         started: Instant::now(),
         frames: 0,
@@ -200,6 +227,8 @@ struct Live {
     window: Arc<Window>,
     surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
     painter: Painter,
+    a11y_adapter: accesskit_winit::Adapter,
+    a11y: AccessKitBridge,
     /// The last pointer position, so a button event can carry one.
     cursor: (f32, f32),
     /// The cursor the window was last told to show.
@@ -212,6 +241,7 @@ struct Live {
 struct App {
     config: WindowConfig,
     scene: Box<dyn Scene>,
+    proxy: EventLoopProxy<SurfaceEvent>,
     window: Option<Live>,
     started: Instant,
     frames: u64,
@@ -219,17 +249,20 @@ struct App {
     perf_mode: bool,
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<SurfaceEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
         }
+        // `accesskit_winit::Adapter` must be created while the window is hidden
+        // so assistive technology hooks attach before the window is first shown.
         let attrs = Window::default_attributes()
             .with_title(self.config.title.clone())
             .with_inner_size(winit::dpi::LogicalSize::new(
                 self.config.width,
                 self.config.height,
-            ));
+            ))
+            .with_visible(false);
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {
@@ -238,6 +271,12 @@ impl ApplicationHandler for App {
                 return;
             }
         };
+        let a11y_adapter = accesskit_winit::Adapter::with_event_loop_proxy(
+            event_loop,
+            &window,
+            self.proxy.clone(),
+        );
+        window.set_visible(true);
         let context = match softbuffer::Context::new(window.clone()) {
             Ok(c) => c,
             Err(e) => {
@@ -265,6 +304,8 @@ impl ApplicationHandler for App {
             window: window.clone(),
             surface,
             painter: Painter::new(size.width as u16, size.height as u16),
+            a11y_adapter,
+            a11y: AccessKitBridge::new(),
             cursor: (0.0, 0.0),
             shown: Cursor::Default,
             modifiers: Modifiers::default(),
@@ -273,10 +314,39 @@ impl ApplicationHandler for App {
         window.request_redraw();
     }
 
-    /// A [`Wake`]: the scene changed on another thread and is owed a frame.
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
-        if let Some(live) = self.window.as_ref() {
-            live.window.request_redraw();
+    /// A [`Wake`] or AccessKit event routed through the event loop proxy.
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: SurfaceEvent) {
+        let Some(live) = self.window.as_mut() else {
+            return;
+        };
+        match event {
+            SurfaceEvent::Wake => {
+                live.window.request_redraw();
+            }
+            SurfaceEvent::AccessKit(ak_event) => {
+                if ak_event.window_id != live.window.id() {
+                    return;
+                }
+                match ak_event.window_event {
+                    accesskit_winit::WindowEvent::InitialTreeRequested => {
+                        live.a11y.activate();
+                        let snapshot = self
+                            .scene
+                            .a11y_snapshot(&self.config.title)
+                            .unwrap_or_else(|| A11ySnapshot::empty(&self.config.title));
+                        let update = live.a11y.build_full_update(&snapshot);
+                        live.a11y_adapter.update_if_active(|| update);
+                    }
+                    accesskit_winit::WindowEvent::ActionRequested(request) => {
+                        if self.scene.a11y_action(&request) {
+                            live.window.request_redraw();
+                        }
+                    }
+                    accesskit_winit::WindowEvent::AccessibilityDeactivated => {
+                        live.a11y.deactivate();
+                    }
+                }
+            }
         }
     }
 
@@ -289,6 +359,7 @@ impl ApplicationHandler for App {
         let Some(live) = self.window.as_mut() else {
             return;
         };
+        live.a11y_adapter.process_event(&live.window, &event);
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
 
@@ -457,6 +528,12 @@ impl ApplicationHandler for App {
                     command_count = commands.len();
                     raster_us = live.painter.draw_timed(commands, background, text);
                 });
+                if live.a11y.is_active()
+                    && let Some(snapshot) = self.scene.a11y_snapshot(&self.config.title)
+                    && let Some(update) = live.a11y.build_incremental_update(&snapshot)
+                {
+                    live.a11y_adapter.update_if_active(|| update);
+                }
 
                 let present_start = Instant::now();
                 if let Err(e) = live.surface.resize(w, h) {
