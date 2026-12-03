@@ -614,6 +614,145 @@ conditions and other proof-only statements can name, and assign to
 those variables. It may not change anything the program can observe.
 `static assert (c);` is one such statement.
 
+### Model fields
+
+A class's clauses have to say what its methods do without saying how
+the class stores things. A `GrowableArray` keeps a buffer that is
+longer than what it holds, and a count. Its users think of it as a
+list of elements. `push` should promise "the list is the old list with
+`value` at the end", and should not mention the buffer, which `push`
+may replace with a larger one.
+
+A model field is that list, written down. It is a member of the class
+that exists only for proofs: `static` clauses, lemmas and proof-only
+statements can read it, the program cannot, and it takes no memory in
+any build. Dafny calls such a field a ghost field, and JML a model
+field. This design calls it a model field because it holds the model
+of the object its users reason with.
+
+```zena
+final class GrowableArray<T> {
+  var #buffer: FixedArray<T>;
+  var #length = 0;
+
+  /** The elements, first to last. */
+  model contents: Sequence<T> = Sequence.of(this.#buffer, this.#length);
+
+  push(value: T): void
+    static ensures (this.contents == old(this.contents).push(value))
+  { … }
+
+  operator [](index: i32): T
+    requires (0 <= index && index < this.length)
+    static ensures (result == this.contents[index])
+  { … }
+}
+```
+
+`Sequence<T>` is a value for proofs: a length and an element at each
+index below it. `s.push(v)`, `s.set(i, v)` and `s[i]` make and read
+sequences and change nothing, as arithmetic does on numbers. No
+program can hold one.
+
+A caller then proves things about an array from its clauses alone:
+
+```zena
+items.push(4);
+items.push(9);
+static assert (items[items.length - 1] == 9);
+```
+
+**Two ways to give a model field its value.** A class picks one for
+each model field.
+
+- **By a definition**, as above: the field is an expression over the
+  class's real fields. Nothing has to be kept up to date, and the
+  field cannot disagree with the object. `push`'s body is then proved
+  against its clause by reading the definition: after the body, the
+  first `#length` elements of `#buffer` are the old ones and then
+  `value`.
+- **By assignment**: the field is declared with no definition, and
+  proof-only statements in the methods assign it
+  (`static this.text = this.text.concat(added);`). This suits a class
+  whose storage is too irregular to describe in one expression. What
+  ties the field to the real fields is then a condition the class
+  holds between its methods (a class invariant,
+  [Open questions](#open-questions)), and until that is proved, the
+  clauses say what the class is meant to do without a proof that it
+  does.
+
+**A model field is the class's choice, and a class can have several.**
+Nothing is called `contents` or `view` by rule, and a model field is
+not one per collection inside the object. `StringBuilder` is the
+example: one target keeps a list of chunks and another a host string,
+and in both the model is one field, the text appended so far. The
+chunks are how it is stored, and no clause of `append` or `toString`
+mentions them. A map might have one model field that is a set of keys
+and one that gives each key's value. A list of lists has its own
+sequence, whose elements are lists with sequences of their own:
+`outer.contents[i].contents`.
+
+**Names.** A model field declared in a class is named like any member
+of the class, and its author picks a name that is free there. The
+case where a name could collide is a model field that an interface
+declares, since every class that implements the interface gets the
+member, and may already have a real one of that name. `contents`,
+`view` and `text` are all names a class might use. So an interface
+declares its model field under a symbol, which is what symbols are
+for:
+
+```zena
+interface MutableArray<T> {
+  static symbol contents;
+  model [MutableArray.contents]: Sequence<T>;
+
+  operator []=(index: i32, value: T): void
+    static ensures (
+      this.[MutableArray.contents] ==
+        old(this.[MutableArray.contents]).set(index, value)
+    );
+}
+```
+
+A call through the interface is known by the interface's clauses
+([Overrides](#overrides)), so the interface is where the shared model
+has to be declared for generic code to reason about any array. A class
+says what the symbol's field is for it, by a definition or by
+assignment, as it does for a model field of its own.
+
+**What the solver does with a sequence.** A sequence is a map from
+index to element and a length, both of which the solver has. Reading
+an element, taking the length, and replacing, adding or removing one
+element are operations on those. Two sequences are equal when their
+lengths are and their elements are at every index below the length,
+which is a statement about every index. The solver handles it without
+searching for patterns: to prove two sequences equal it takes one
+unknown index and proves the elements equal there, and to use a known
+equality it applies it at each index the question reads. Both are
+fixed by the question, so a proof does not change with unrelated
+edits. Joining two sequences, reversing one, or saying one is a
+reordering of another are beyond that, and are conditions of the
+second kind ([Two kinds of condition](#two-kinds-of-condition)).
+
+**What has to hold for the model to be the class's own.** `a.push(x)`
+must not change `b.contents` for another array `b`. With a model
+defined over `#buffer`, that is true only if no two arrays share a
+buffer, and nothing outside the array writes to its buffer. The same
+question arises for any class that keeps its state in another object.
+The verifier needs it as a fact: the object a private field holds is
+reached through that field alone. A field whose value is only ever a
+new object or one handed over for good has that property, which is
+what an `Own` of an ordinary class says
+([Open questions](#open-questions), "What an `Own` says"). This part
+is not designed, and it decides how useful a collection's clauses are
+to a caller that holds two collections.
+
+Not settled: the keyword (`model` here; `static` already means a
+member of the class itself, not of its objects), what `Sequence` and
+the set and map values beside it offer, and whether a class may read
+its own model field in an unmarked clause when the field has a
+definition that can run.
+
 ### Termination
 
 `decreases (e)` is a clause on a function or a loop. `e` is an integer
@@ -1286,25 +1425,27 @@ library.
   the one pushed, and that the others are as they were. The first two
   are ordinary conditions. The third is about every index. Three ways
   to say it:
-  - a field that exists only for proofs and holds the contents as a
-    sequence, with `static` clauses about it:
-    `static ensures (this.view == old(this.view).push(value))`
-    ([Ghost fields and mathematical
-    collections](#ghost-fields-and-mathematical-collections)). The
-    solver can read such a sequence as a map and a length, which it
-    has, as long as a clause only reads an element, takes the length,
-    and replaces, adds or removes one element. Those need no
-    quantifier. Joining two sequences, or saying one is a permutation
-    of another, is of the second kind;
+  - a model field that holds the contents as a sequence, with `static`
+    clauses about it ([Model fields](#model-fields));
   - a bounded quantifier ([Quantifiers](#quantifiers)), which is the
     only one of the three that can also be an unmarked clause that
     runs;
   - the verifier knowing the standard collections as it knows fields,
     with nothing written in their source.
 
-  The first reads best and keeps the proof that the buffer agrees with
-  the sequence inside the class. It needs proof-only fields and a
-  sequence type, which are not designed.
+  The direction is the first (2026-12-04). It reads best and keeps the
+  proof that the buffer agrees with the sequence inside the class.
+
+- **Who proves a condition of the second kind.**
+  [Two kinds of condition](#two-kinds-of-condition) hands unbounded
+  quantifiers, mathematical integers, sets and sequences beyond a map
+  and a length to a proof assistant. The other course is to teach the
+  built-in solver those, as Dafny's solver knows them. Left open
+  (2026-12-04), with a lean toward trying the second once everything
+  before it in [Implementation steps](#implementation-steps) is built,
+  since building has been quick so far. The cost to weigh then is the
+  one under [Quantifiers](#quantifiers): proofs that fail after an
+  unrelated edit.
 
 - **What an `Own` says.** An `Own<R>` of an object that was never
   disowned is the only reference to it, apart from borrows, and a
@@ -1432,7 +1573,8 @@ library.
    generic function, and proofs shared between programs.
 10. Lemmas, `decreases`, proof-only statements, and unfolding of
     recursive pure functions to a fixed depth.
-11. Bounded quantifiers over arrays.
+11. Model fields and `Sequence`, and with them the clauses of the
+    standard collections; bounded quantifiers over arrays.
 
 Steps 1 and 2 need nothing from the compiler. Steps 3 and 9 depend on
 work in the compiler's lowering.
