@@ -178,6 +178,10 @@ const getFileApi = async (sessionId: string): Promise<FileAPI | undefined> => {
 const makeHeaders = (contentType?: string): Headers => {
   const headers = new Headers();
   headers.set('Origin-Agent-Cluster', '?1');
+  // Match cross-origin-isolated host pages (`COEP: credentialless`) so preview
+  // iframes synthesized by the Service Worker are not blocked by COEP.
+  headers.set('Cross-Origin-Embedder-Policy', 'credentialless');
+  headers.set('Cross-Origin-Resource-Policy', 'cross-origin');
   if (contentType) {
     headers.set('Content-Type', contentType);
   }
@@ -188,7 +192,10 @@ const serveNodeModule = async (path: string): Promise<Response> => {
   const npmPath = path.slice('node_modules/'.length);
   const location = parseNpmStyleSpecifier(npmPath);
   if (location === undefined) {
-    return new Response('Not Found', {status: 404});
+    return new Response('Not Found', {
+      status: 404,
+      headers: makeHeaders('text/plain; charset=utf-8'),
+    });
   }
   try {
     const {registry, transformer} = getTransformer();
@@ -214,7 +221,7 @@ const serveNodeModule = async (path: string): Promise<Response> => {
       `Failed to load module ${npmPath}: ${
         e instanceof Error ? e.message : String(e)
       }`,
-      {status: 500},
+      {status: 500, headers: makeHeaders('text/plain; charset=utf-8')},
     );
   }
 };
@@ -272,6 +279,12 @@ const handleVirtualPortRequest = async (
       outHeaders.append(key, value);
     }
   }
+  if (!outHeaders.has('cross-origin-embedder-policy')) {
+    outHeaders.set('Cross-Origin-Embedder-Policy', 'credentialless');
+  }
+  if (!outHeaders.has('cross-origin-resource-policy')) {
+    outHeaders.set('Cross-Origin-Resource-Policy', 'cross-origin');
+  }
 
   const status = res.status >= 100 && res.status <= 599 ? res.status : 200;
   if (status === 204 || status === 304) {
@@ -305,13 +318,17 @@ const getFile = async (
   if (fileAPI === undefined) {
     return new Response('No file API', {
       status: /* Service Unavailable */ 503,
+      headers: makeHeaders('text/plain; charset=utf-8'),
     });
   }
 
   const fileOrError = await fileAPI.getFile(path);
   if ('status' in fileOrError) {
     const {body, status} = fileOrError;
-    return new Response(body, {status});
+    return new Response(body, {
+      status,
+      headers: makeHeaders('text/plain; charset=utf-8'),
+    });
   }
 
   let {content, contentType} = fileOrError;
