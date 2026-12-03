@@ -8582,10 +8582,10 @@ export final class FunctionLowerer {
   }
 
   /**
-   * Member writes: direct struct.set when the property is a physical
-   * field and no transitive subclass provides a setter for it. Setter
-   * dispatch and static writes bail. Compound assignments read through
-   * the same receiver value, so the object expression evaluates once.
+   * Member writes: a static member, a `super` member, an interface's
+   * `set#` slot, or a class member (`#lowerMemberWriteOn`). Compound
+   * assignments and `??=` read through the same receiver value, so the
+   * object expression evaluates once.
    */
   #lowerMemberAssign(assign: AssignmentExpression): i32 {
     let member = assign.left as MemberExpression;
@@ -8619,6 +8619,26 @@ export final class FunctionLowerer {
           it, 'set#' + propName2, member.object, setterArgs);
     }
     let receiver = this.#lowerExpression(member.object);
+    return this.#lowerMemberWriteOn(assign, member, receiver);
+  }
+
+  /**
+   * Whether a member write stores the assignment's right side as it is:
+   * `=`, and the store `??=` makes once it has read null. A compound
+   * operator combines the right side with the member's value first.
+   */
+  #storesRightSide(assign: AssignmentExpression): boolean {
+    return assign.operator == null || assign.operator == '??';
+  }
+
+  /**
+   * A write of a class member on `receiver`, already evaluated: a direct
+   * struct.set when the property is a physical field and no subclass
+   * overrides its setter, else a call of the setter, direct or through
+   * the vtable.
+   */
+  #lowerMemberWriteOn(assign: AssignmentExpression, member: MemberExpression,
+      receiver: i32): i32 {
     let receiverCt = this.#receiverClass(receiver, member);
     let target = this.#resolveMemberTarget(member, receiverCt);
     let {fieldName} = target;
@@ -8655,7 +8675,7 @@ export final class FunctionLowerer {
     }
     let fieldVt = this.#fieldValType(target.owner, fieldName);
     var value = -1;
-    if (assign.operator == null) {
+    if (this.#storesRightSide(assign)) {
       value = this.#lowerExpressionCtx(assign.value, fieldVt);
     } else {
       let readFirst = this.#memberSiteStart(receiverCt, member, false);
@@ -8774,7 +8794,7 @@ export final class FunctionLowerer {
     let valueVt = sig.params[1];
     this.#requireSupported(valueVt, 'setter param type');
     var value = -1;
-    if (assign.operator == null) {
+    if (this.#storesRightSide(assign)) {
       value = this.#lowerExpressionCtx(assign.value, valueVt);
     } else {
       let gsig = getter.signature;
@@ -8856,7 +8876,7 @@ export final class FunctionLowerer {
     let valueVt = sig.params[1];
     this.#requireSupported(valueVt, 'setter param type');
     var value = -1;
-    if (assign.operator == null) {
+    if (this.#storesRightSide(assign)) {
       value = this.#lowerExpressionCtx(assign.value, valueVt);
     } else {
       if (this.#vtableSlotIndex(info, 'get#' + propName) < 0) {
@@ -9062,33 +9082,17 @@ export final class FunctionLowerer {
   }
 
   /**
-   * `super.prop = v`: a non-static setter on the superclass chain wins
-   * (called directly, never through the vtable); otherwise the write
-   * is a plain struct.set against the superclass struct. Compound
-   * assignments read the current value through the super read path.
-   */
-  /**
-   * `recv.field ??= rhs`: read the field once; keep it when non-null,
-   * else evaluate rhs (short-circuit), store it, and yield it —
-   * physical fields only, matching streaming's member nullish write.
+   * `recv.member ??= rhs`: read the member once, as `.` reads it; keep
+   * the value when it is not null, else evaluate rhs (short-circuit),
+   * store it as `=` would, and yield it. The receiver evaluates once.
    */
   #lowerMemberNullishAssign(assign: AssignmentExpression,
       member: MemberExpression): i32 {
     let receiver = this.#lowerExpression(member.object);
-    let receiverCt = this.#receiverClass(receiver, member);
-    let target = this.#resolveMemberTarget(member, receiverCt);
-    if (target.fieldName == null || target.vtSlot != null) {
-      this.#bail('nullish member assign target');
-    }
-    let fieldName = target.fieldName as String;
-    let fieldVt = this.#fieldValType(target.owner, fieldName);
-    if (!(fieldVt is ValTypeRefNull)) {
+    let current = this.#lowerMemberReadOn(member, receiver);
+    if (!isRefValType(this.#valueType(current))) {
       this.#bail('nullish member assign type');
     }
-    let readFirst = this.#memberSiteStart(receiverCt, member, false);
-    let readRef = this.b.addRef(new IrRefField(target.owner, fieldName));
-    let current = this.b.emit(IrOp.struct_get, fieldVt, receiver, readRef);
-    this.#noteMemberSite(readFirst, member, receiverCt, false, receiver, -1, current);
     let resultVt = this.#exprValType(assign as Expression);
     let isNull = this.b.emit(IrOp.ref_is_null, new ValTypeI32(), current, -1);
     let writeB = this.b.newBlock();
@@ -9103,20 +9107,19 @@ export final class FunctionLowerer {
     let keep = this.#conformToSlot(current, resultVt, 'nullish member value');
     this.b.br(merge, this.#oneArg(keep));
     this.b.switchTo(writeB);
-    var rhs = this.#lowerExpressionCtx(assign.value, fieldVt);
-    let writeFirst = this.#memberSiteStart(receiverCt, member, true);
-    let written = rhs;
-    rhs = this.#conformToSlot(rhs, fieldVt, 'member write type');
-    let writeRef = this.b.addRef(new IrRefField(target.owner, fieldName));
-    let pairIdx = this.b.pushExtra(this.#twoValues(receiver, rhs));
-    this.b.emitVoid(IrOp.struct_set, pairIdx, writeRef);
-    this.#noteMemberSite(writeFirst, member, receiverCt, true, receiver, written, rhs);
-    let stored = this.#conformToSlot(rhs, resultVt, 'nullish member value');
+    let written = this.#lowerMemberWriteOn(assign, member, receiver);
+    let stored = this.#conformToSlot(written, resultVt, 'nullish member value');
     this.b.br(merge, this.#oneArg(stored));
     this.b.switchTo(merge);
     return result;
   }
 
+  /**
+   * `super.prop = v`: a non-static setter on the superclass chain wins
+   * (called directly, never through the vtable); otherwise the write
+   * is a plain struct.set against the superclass struct. Compound
+   * assignments read the current value through the super read path.
+   */
   #lowerSuperWrite(assign: AssignmentExpression,
       member: MemberExpression): i32 {
     let superCt = this.#superClassOfThis();

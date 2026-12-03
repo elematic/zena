@@ -272,6 +272,7 @@ async function loweredPackage(source: String): Future<Collector> {
 let bankSource = `
 export class Account {
   var balance: i32 = 0;
+  var title: String | null = null;
 }
 
 export function deposit(account: Account, amount: i32): void {
@@ -280,6 +281,10 @@ export function deposit(account: Account, amount: i32): void {
 
 export function add(account: Account, amount: i32): void {
   account.balance += amount;
+}
+
+export function name(account: Account): void {
+  account.title ??= 'savings';
 }
 `;
 
@@ -1058,11 +1063,17 @@ export function run(): i32 {
     isTrue(operandsOf(deposit, write.value).contains(read.result),
         'the value written is computed from the value read');
 
-    // A compound assignment is a read, the operation, then a write.
+    // A compound assignment is a read, the operation, then a write, and
+    // `??=` a read, a test, then a write where the value was null.
     let add = collector.only('add');
     equal(joined(sitesOf(add)), 'read Account.balance, write Account.balance');
     for (let site in sourcesOf(add).members) {
       expectSiteShape(add, site);
+    }
+    let name = collector.only('name');
+    equal(joined(sitesOf(name)), 'read Account.title, write Account.title');
+    for (let site in sourcesOf(name).members) {
+      expectSiteShape(name, site);
     }
   });
 
@@ -1127,10 +1138,11 @@ export function unbox(box: Box<i32>): i32 {
 
   test('a subclass changes an access only inside its recorded instructions', async () => {
     let plain = await loweredPackage(bankSource);
-    // The same package, with a subclass that overrides `balance`.
+    // The same package, with a subclass that overrides both fields.
     let overridden = await loweredPackage(`${bankSource}
 export class FeeAccount extends Account {
   var #held: i32 = 0;
+  var #title: String | null = null;
 
   balance: i32 {
     get {
@@ -1140,9 +1152,18 @@ export class FeeAccount extends Account {
       this.#held = value - 1;
     }
   }
+
+  title: String | null {
+    get {
+      return this.#title;
+    }
+    set(value) {
+      this.#title = value;
+    }
+  }
 }
 `);
-    for (let name in ['deposit', 'add']) {
+    for (let name in ['deposit', 'add', 'name']) {
       let before = plain.only(name);
       let after = overridden.only(name);
       // Here the accesses dispatch through the vtable.
@@ -1163,7 +1184,7 @@ export function open(): i32 {
   return account.balance;
 }
 `);
-    for (let name in ['deposit', 'add', 'open']) {
+    for (let name in ['deposit', 'add', 'name', 'open']) {
       equal(sitesOf(collector.only(name)).length, 0);
     }
   });

@@ -267,19 +267,17 @@ recorded, or be shown not to matter, before the library compile relies
 on it. For member reads and writes the audit found:
 
 - A read of a class member goes through `#lowerMemberReadOn`, from a
-  plain read, an optional chain and a call of a field that holds a
-  function. A write goes through `#lowerMemberAssign` and its field,
-  setter and dispatching forms, or through `#lowerMemberNullishAssign`
-  for `??=`. Each records the access. A `super` access, an extension
-  class's member and a static member are resolved without the
-  program's subclasses.
+  plain read, an optional chain, a call of a field that holds a
+  function, and `??=`. A write goes through `#lowerMemberWriteOn` and
+  its field, setter and dispatching forms, from `=`, a compound
+  assignment and `??=`. Each records the access. A `super` access, an
+  extension class's member and a static member are resolved without
+  the program's subclasses.
 - A class pattern (`case Account {balance}`) reads the field of each
   property's name and never asks about subclasses, so it lowers alike
   in every program. In every program it also ignores an accessor,
   which is a bug (#1466); its fix should read through
   `#lowerMemberReadOn`, which records the access.
-- `??=` on a member lowers only as a field read and write, and fails to
-  compile where a subclass overrides the member (#1465).
 - A read that moves an owner field out (ownership.md, "Affine fields")
   also leaves null in the field, inside the read's instructions. A
   subclass's getter would leave the field as it is. A proof that reads
