@@ -9,6 +9,7 @@
  * - Handles `ResizeObserver`, `devicePixelRatio`, and pointer/wheel input.
  */
 
+import {ZenaFxAriaBridge} from './aria-bridge.js';
 import {ZenaFxComponentRunner} from './component-runner.js';
 
 const WEBGPU_BLIT_WGSL = /* wgsl */ `
@@ -215,6 +216,8 @@ export class ZenaFxCanvasSurface {
   #backendName;
   #onFrame;
   #background;
+  /** @type {ZenaFxAriaBridge | null} */
+  #aria = null;
 
   #rafId = 0;
   #frames = 0;
@@ -230,6 +233,40 @@ export class ZenaFxCanvasSurface {
     this.#backendName = backendName;
     this.#onFrame = options.onFrame ?? (() => {});
     this.#background = options.background ?? {r: 1, g: 1, b: 1, a: 1};
+
+    const doc = options.document ?? globalThis.document ?? null;
+    if (options.aria !== false && (doc || options.ariaRoot)) {
+      this.#aria = new ZenaFxAriaBridge({
+        document: doc,
+        root: options.ariaRoot,
+        onClick: (nodeId) => {
+          if (!this.#runner) return;
+          if (this.#runner.clickNode(nodeId)) {
+            this.requestRedraw();
+          }
+        },
+        onFocus: (nodeId) => {
+          if (!this.#runner) return;
+          if (this.#runner.focusNode(nodeId)) {
+            this.requestRedraw();
+          }
+        },
+        onSetValue: (nodeId, value) => {
+          if (!this.#runner) return;
+          if (this.#runner.setNodeValue(nodeId, value)) {
+            this.requestRedraw();
+          }
+        },
+        onScrollIntoView: (nodeId) => {
+          if (!this.#runner) return;
+          if (this.#runner.scrollNodeIntoView(nodeId)) {
+            this.requestRedraw();
+          }
+        },
+      });
+      this.#aria.attachAfter(canvas);
+    }
+
     this.#bindEvents();
   }
 
@@ -276,6 +313,10 @@ export class ZenaFxCanvasSurface {
 
   get runner() {
     return this.#runner;
+  }
+
+  get aria() {
+    return this.#aria;
   }
 
   /**
@@ -388,6 +429,7 @@ export class ZenaFxCanvasSurface {
       : this.#engine.drawFrame(width, height, this.#background);
     this.#presenter.present(this.#engine, result.width, result.height);
     this.#syncCursor();
+    this.#syncAria(scale);
     const elapsedMs = performance.now() - t0;
     this.#frames += 1;
 
@@ -428,6 +470,11 @@ export class ZenaFxCanvasSurface {
         this.#canvas.style.cursor = next;
       }
     }
+  }
+
+  #syncAria(scale) {
+    if (!this.#aria || !this.#runner) return;
+    this.#aria.sync(this.#engine.inspectA11y(), scale);
   }
 
   #bindEvents() {
@@ -654,58 +701,70 @@ export class ZenaFxCanvasSurface {
       );
     };
 
-    canvas.addEventListener(
-      'keydown',
-      (e) => {
-        if (!this.#runner) return;
-        const ev = toKeyEvent(e, true);
-        if (shouldPreventBrowserDefault(ev)) {
-          e.preventDefault();
+    const handleKeyDown = (e, fromAriaMirror = false) => {
+      if (!this.#runner) return;
+      if (fromAriaMirror) {
+        const tag = e.target?.tagName?.toLowerCase?.();
+        if (
+          (tag === 'button' || tag === 'a') &&
+          (e.key === 'Enter' || e.key === ' ')
+        ) {
+          return;
         }
-        // In browsers, let the native `paste` event deliver system clipboard text
-        // so pasting from external apps works without extra permissions.
-        const skipClipboardPaste =
-          typeof ClipboardEvent !== 'undefined' && isBrowserClipboardPaste(ev);
-        const dirty = this.#runner.key(ev, {skipClipboardPaste});
-        this.#syncCursor();
-        if (dirty) {
-          this.requestRedraw();
-        }
-      },
-      {signal},
-    );
-
-    canvas.addEventListener(
-      'keyup',
-      (e) => {
-        if (!this.#runner) return;
-        const ev = toKeyEvent(e, false);
-        const dirty = this.#runner.key(ev);
-        this.#syncCursor();
-        if (dirty) {
-          this.requestRedraw();
-        }
-      },
-      {signal},
-    );
-
-    canvas.addEventListener(
-      'paste',
-      (e) => {
-        if (!this.#runner) return;
-        const text =
-          e.clipboardData?.getData('text/plain') ||
-          this.#runner.clipboard.read();
-        if (!text) return;
+      }
+      const ev = toKeyEvent(e, true);
+      if (shouldPreventBrowserDefault(ev)) {
         e.preventDefault();
-        const dirty = this.#runner.pasteText(text);
-        this.#syncCursor();
-        if (dirty) {
-          this.requestRedraw();
-        }
-      },
-      {signal},
-    );
+      }
+      // In browsers, let the native `paste` event deliver system clipboard text
+      // so pasting from external apps works without extra permissions.
+      const skipClipboardPaste =
+        typeof ClipboardEvent !== 'undefined' && isBrowserClipboardPaste(ev);
+      const dirty = this.#runner.key(ev, {skipClipboardPaste});
+      this.#syncCursor();
+      if (dirty) {
+        this.requestRedraw();
+      }
+    };
+
+    const handleKeyUp = (e) => {
+      if (!this.#runner) return;
+      const ev = toKeyEvent(e, false);
+      const dirty = this.#runner.key(ev);
+      this.#syncCursor();
+      if (dirty) {
+        this.requestRedraw();
+      }
+    };
+
+    const handlePaste = (e) => {
+      if (!this.#runner) return;
+      const text =
+        e.clipboardData?.getData('text/plain') || this.#runner.clipboard.read();
+      if (!text) return;
+      e.preventDefault();
+      const dirty = this.#runner.pasteText(text);
+      this.#syncCursor();
+      if (dirty) {
+        this.requestRedraw();
+      }
+    };
+
+    canvas.addEventListener('keydown', (e) => handleKeyDown(e, false), {
+      signal,
+    });
+    canvas.addEventListener('keyup', handleKeyUp, {signal});
+    canvas.addEventListener('paste', handlePaste, {signal});
+
+    if (this.#aria?.root) {
+      this.#aria.root.addEventListener?.(
+        'keydown',
+        (e) => handleKeyDown(e, true),
+        {signal},
+      );
+      this.#aria.root.addEventListener?.('keyup', handleKeyUp, {signal});
+      this.#aria.root.addEventListener?.('paste', handlePaste, {signal});
+    }
   }
 
   dispose() {
@@ -717,6 +776,7 @@ export class ZenaFxCanvasSurface {
     }
     this.#abortController.abort();
     this.#resizeObserver?.disconnect();
+    this.#aria?.dispose();
     this.#runner?.dispose();
     this.#presenter.dispose();
   }

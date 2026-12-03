@@ -333,6 +333,18 @@ export class RenderEngine {
     return {events, dirty};
   }
 
+  coreHitTest(x, y) {
+    const ok = this.#exports.core_hit_test(this.#handle, x, y);
+    if (!ok) return null;
+    return decodeU32(this.#readOutBytes());
+  }
+
+  coreScrollIntoView(renderId) {
+    return (
+      this.#exports.core_scroll_into_view(this.#handle, renderId >>> 0) !== 0
+    );
+  }
+
   corePointer(input, nowMs = performance.now()) {
     let ok = 0;
     if (input.type === 'moved') {
@@ -503,6 +515,11 @@ export class RenderEngine {
 
   inspectFrame() {
     this.#exports.engine_inspect_frame_json(this.#handle);
+    return JSON.parse(decodeUtf8(this.#readOutBytes()));
+  }
+
+  inspectA11y() {
+    this.#exports.engine_inspect_a11y_json(this.#handle);
     return JSON.parse(decodeUtf8(this.#readOutBytes()));
   }
 

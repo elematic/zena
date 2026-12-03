@@ -11,13 +11,13 @@ use std::alloc::{Layout, alloc as rust_alloc, dealloc as rust_dealloc};
 use std::cell::RefCell;
 use std::fmt::Write as _;
 
-use zenafx_render::core::RenderCore;
+use zenafx_render::core::{RenderCore, RenderNodeInspect};
 use zenafx_render::demo::{self, FlatScene};
 use zenafx_render::events::{KeyDefault, Modifiers, PointerInput};
 use zenafx_render::paint::Painter;
 use zenafx_render::scene::TextSelection;
 use zenafx_render::text::TextEngine;
-use zenafx_render::types::{Color, Command, HostEnv, Size};
+use zenafx_render::types::{Color, Command, HostEnv, LiveRegion, Overflow, Role, Size};
 
 struct EngineInstance {
     text: TextEngine,
@@ -618,6 +618,244 @@ pub extern "C" fn engine_out_len(handle: u32) -> usize {
     with_engine(handle, |eng| eng.out_buf.len()).unwrap_or(0)
 }
 
+fn push_json_str(out: &mut String, text: &str) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn push_opt_json_str(out: &mut String, text: Option<&str>) {
+    match text {
+        Some(t) => push_json_str(out, t),
+        None => out.push_str("null"),
+    }
+}
+
+fn push_opt_json_f32(out: &mut String, val: Option<f32>) {
+    match val {
+        Some(v) if v.is_finite() => {
+            let _ = write!(out, "{v}");
+        }
+        _ => out.push_str("null"),
+    }
+}
+
+/// Hit-test a point in physical pixels against the last painted tree.
+/// Writes `[id: u32]` to `out_buf` and returns 1 if hit, 0 otherwise.
+#[unsafe(no_mangle)]
+pub extern "C" fn core_hit_test(handle: u32, x: f32, y: f32) -> u32 {
+    with_engine(handle, |eng| match eng.core.hit_test(x, y) {
+        Some(id) => {
+            eng.out_buf.clear();
+            eng.out_buf.extend_from_slice(&id.to_le_bytes());
+            1
+        }
+        None => {
+            eng.out_buf.clear();
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+/// Scroll any scrollable ancestors of `id` so its bounds are visible.
+/// Returns whether `core.dirty` is set.
+#[unsafe(no_mangle)]
+pub extern "C" fn core_scroll_into_view(handle: u32, id: u32) -> u32 {
+    with_engine(handle, |eng| {
+        let nodes = eng.core.inspect_tree();
+        let target = nodes.iter().find(|n| n.id == id);
+        let Some(mut rect) = target.and_then(|n| n.bounds) else {
+            return u32::from(eng.core.dirty);
+        };
+        let mut cur_parent = target.and_then(|n| n.parent);
+        let mut updates: Vec<(u32, f32, f32)> = Vec::new();
+        while let Some(pid) = cur_parent {
+            let Some(outer) = nodes.iter().find(|n| n.id == pid) else {
+                break;
+            };
+            cur_parent = outer.parent;
+            let (Some(frame), Some(reach)) = (outer.bounds, outer.reach) else {
+                continue;
+            };
+            let (old_sx, old_sy) = outer.scroll;
+            let mut nx = old_sx;
+            let mut ny = old_sy;
+            let pad = outer.padding;
+            if outer.overflow_x != Overflow::Clip && reach.width > 0.0 {
+                let start = frame.x + pad.left;
+                let end = start + (frame.width - pad.left - pad.right).max(0.0);
+                let near = rect.x + old_sx;
+                let far = rect.x + rect.width + old_sx;
+                let desired = if far - old_sx > end {
+                    far - end
+                } else if near - old_sx < start {
+                    near - start
+                } else {
+                    old_sx
+                };
+                nx = desired.clamp(0.0, reach.width.max(0.0));
+            }
+            if outer.overflow_y != Overflow::Clip && reach.height > 0.0 {
+                let start = frame.y + pad.top;
+                let end = start + (frame.height - pad.top - pad.bottom).max(0.0);
+                let near = rect.y + old_sy;
+                let far = rect.y + rect.height + old_sy;
+                let desired = if far - old_sy > end {
+                    far - end
+                } else if near - old_sy < start {
+                    near - start
+                } else {
+                    old_sy
+                };
+                ny = desired.clamp(0.0, reach.height.max(0.0));
+            }
+            if (nx - old_sx).abs() > f32::EPSILON || (ny - old_sy).abs() > f32::EPSILON {
+                updates.push((pid, nx, ny));
+                rect.x += old_sx - nx;
+                rect.y += old_sy - ny;
+            }
+        }
+        for (anc_id, sx, sy) in updates {
+            eng.core.set_scroll(anc_id, sx, sy);
+        }
+        u32::from(eng.core.dirty)
+    })
+    .unwrap_or(0)
+}
+
+/// Serialize the live render-node tree with semantics, states, focus, and
+/// layout bounds into `out_buf` as JSON for the web ARIA mirror DOM.
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_inspect_a11y_json(handle: u32) -> u32 {
+    with_engine(handle, |eng| {
+        let nodes = eng.core.inspect_tree();
+        let focused = eng.core.focused();
+        let mut s = String::from("{\"focused\":");
+        match focused {
+            Some(id) => {
+                let _ = write!(s, "{id}");
+            }
+            None => s.push_str("null"),
+        }
+        s.push_str(",\"nodes\":[");
+        for (i, n) in nodes.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            write_a11y_node_json(&mut s, n);
+        }
+        s.push_str("]}");
+        eng.out_buf = s.into_bytes();
+        eng.out_buf.len() as u32
+    })
+    .unwrap_or(0)
+}
+
+fn write_a11y_node_json(s: &mut String, n: &RenderNodeInspect) {
+    let _ = write!(s, "{{\"id\":{},\"parent\":", n.id);
+    match n.parent {
+        Some(p) => {
+            let _ = write!(s, "{p}");
+        }
+        None => s.push_str("null"),
+    }
+    s.push_str(",\"children\":[");
+    for (i, cid) in n.children.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        let _ = write!(s, "{cid}");
+    }
+    s.push_str("],\"kind\":");
+    push_json_str(s, n.kind);
+    s.push_str(",\"bounds\":");
+    match n.bounds {
+        Some(b)
+            if b.x.is_finite()
+                && b.y.is_finite()
+                && b.width.is_finite()
+                && b.height.is_finite() =>
+        {
+            let _ = write!(
+                s,
+                "{{\"x\":{},\"y\":{},\"w\":{},\"h\":{}}}",
+                b.x, b.y, b.width, b.height
+            );
+        }
+        _ => s.push_str("null"),
+    }
+    s.push_str(",\"text\":");
+    push_opt_json_str(s, n.text.as_deref());
+    let _ = write!(
+        s,
+        ",\"focusable\":{},\"editable\":{},\"focused\":{},\"role\":",
+        n.focusable, n.editable, n.focused
+    );
+    match &n.semantics {
+        Some(sem) => {
+            let role_str = match sem.role {
+                Role::None => "none",
+                r => r.as_aria_str(),
+            };
+            push_json_str(s, role_str);
+            s.push_str(",\"name\":");
+            push_opt_json_str(s, sem.name.as_deref());
+            s.push_str(",\"description\":");
+            push_opt_json_str(s, sem.description.as_deref());
+            s.push_str(",\"level\":");
+            match sem.level {
+                Some(l) => {
+                    let _ = write!(s, "{l}");
+                }
+                None => s.push_str("null"),
+            }
+            s.push_str(",\"live\":");
+            push_json_str(
+                s,
+                match sem.live {
+                    LiveRegion::Off => "off",
+                    LiveRegion::Polite => "polite",
+                    LiveRegion::Assertive => "assertive",
+                },
+            );
+            s.push_str(",\"valueNow\":");
+            push_opt_json_f32(s, sem.value_now);
+            s.push_str(",\"valueMin\":");
+            push_opt_json_f32(s, sem.value_min);
+            s.push_str(",\"valueMax\":");
+            push_opt_json_f32(s, sem.value_max);
+            s.push_str(",\"valueText\":");
+            push_opt_json_str(s, sem.value_text.as_deref());
+        }
+        None => {
+            s.push_str(
+                "null,\"name\":null,\"description\":null,\"level\":null,\"live\":\"off\",\"valueNow\":null,\"valueMin\":null,\"valueMax\":null,\"valueText\":null",
+            );
+        }
+    }
+    s.push_str(",\"states\":[");
+    for (i, state) in n.states.to_names().iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        push_json_str(s, state);
+    }
+    s.push_str("]}");
+}
+
 /// Serialize the last frame's display list (quads, glyphs with text content & run id,
 /// clips) into `out_buf` as JSON for automated tests and the web demo inspector.
 #[unsafe(no_mangle)]
@@ -658,20 +896,11 @@ pub extern "C" fn engine_inspect_frame_json(handle: u32) -> u32 {
                         .unwrap_or("");
                     let _ = write!(
                         s,
-                        "{{\"type\":\"glyphs\",\"run\":{},\"x\":{},\"y\":{},\"text\":\"",
+                        "{{\"type\":\"glyphs\",\"run\":{},\"x\":{},\"y\":{},\"text\":",
                         g.run, g.x, g.y
                     );
-                    for ch in text.chars() {
-                        match ch {
-                            '"' => s.push_str("\\\""),
-                            '\\' => s.push_str("\\\\"),
-                            '\n' => s.push_str("\\n"),
-                            '\r' => s.push_str("\\r"),
-                            '\t' => s.push_str("\\t"),
-                            c => s.push(c),
-                        }
-                    }
-                    s.push_str("\"}");
+                    push_json_str(&mut s, text);
+                    s.push('}');
                 }
                 Command::PushClip(c) => {
                     let _ = write!(

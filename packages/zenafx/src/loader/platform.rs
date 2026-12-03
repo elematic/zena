@@ -955,6 +955,24 @@ impl PlatformRuntime {
         Ok((deliveries, outcome.needs_redraw || restyled))
     }
 
+    /// Route a synthetic pointer event directly to a target render node ID.
+    pub fn route_pointer_to(
+        &mut self,
+        kind: PointerKind,
+        target: Option<u32>,
+        x: f32,
+        y: f32,
+        button: u8,
+        click_count: u8,
+    ) -> Result<Vec<Delivery>> {
+        let mods = self.core.lock().unwrap().modifiers();
+        let (deliveries,) = self.f_route_pointer.call(
+            &mut self.store,
+            (kind, target, x, y, button, mods, click_count, false),
+        )?;
+        Ok(deliveries)
+    }
+
     /// Capture the pointer for the node owning `listener_id`, restoring any
     /// text selection started by the press and restyling if needed.
     pub fn capture_listener(&mut self, listener_id: u32) -> Result<bool> {
