@@ -274,4 +274,131 @@ export async function main() {
     assert.strictEqual(logs.length, 1);
     assert.match(logs[0], /^Part 1: 5 \(.+\)$/);
   });
+
+  it('runs the Day 3 Foggy Forest Part 1 and Part 2 solutions against examples', async () => {
+    const timerSource = `
+import {monotonic, Duration} from 'zena:time';
+import {div} from 'zena:math';
+
+export function formatDuration(d: Duration): String {
+  let ns = d as i64;
+  if (ns <= (0 as i64)) { return '0 µs'; }
+  if (ns < (1000 as i64)) { return \`\${ns} ns\`; }
+  if (ns < (1000000 as i64)) { return \`\${div(ns, 1000 as i64)} µs\`; }
+  let tenths = div(ns, 100000 as i64);
+  return \`\${div(tenths, 10 as i64)}.\${tenths % (10 as i64)} ms\`;
+}
+
+export function time<T>(fn: () => T): (T, String) {
+  let start = monotonic();
+  let result = fn();
+  let elapsed = monotonic() - start;
+  return (result, formatDuration(elapsed));
+}
+`;
+    const mainSource = `
+import {readFile} from 'zena:fs';
+import {min} from 'zena:math';
+import {time} from './timer.zena';
+
+final class Grid {
+  rows: i32;
+  cols: i32;
+  #trees: FixedArray<boolean>;
+
+  new(this.rows, this.cols, trees: FixedArray<boolean>) : #trees = trees {}
+
+  hasTree(r: i32, c: i32): boolean {
+    return this.#trees[r * this.cols + c];
+  }
+}
+
+function parseGrid(input: String) {
+  let lines = input.trim().split('\\n');
+  let rows = lines.length;
+  let cols = if (rows > 0) lines[0].trim().utf16.length else 0;
+  let trees = new Array.fixed(rows * cols, false);
+  let treeChar = '#'.utf16[0];
+  for (let r in 0..rows) {
+    let units = lines[r].trim().utf16;
+    let offset = r * cols;
+    for (let c in 0..cols) {
+      trees[offset + c] = units[c] == treeChar;
+    }
+  }
+  return new Grid(rows, cols, trees);
+}
+
+function part1(grid: Grid) {
+  var count = 0;
+  for (let r in 0..grid.rows) {
+    for (let c in 0..grid.cols) {
+      if (!grid.hasTree(r, c)) {
+        continue;
+      }
+      let maxSize = min(grid.rows - 1 - r, grid.cols - 1 - c);
+      for (let s in 1..maxSize + 1) {
+        if (grid.hasTree(r, c + s)
+          && grid.hasTree(r + s, c)
+          && grid.hasTree(r + s, c + s)) {
+          count += 1;
+        }
+      }
+    }
+  }
+  return count;
+}
+
+function part2(grid: Grid) {
+  var count = 0;
+  for (let r in 0..grid.rows) {
+    for (let c in 0..grid.cols) {
+      if (!grid.hasTree(r, c)) {
+        continue;
+      }
+      let maxDr = min(c, grid.rows - 2 - r);
+      for (let dr in 0..maxDr + 1) {
+        let maxDc = min(grid.cols - 1 - c, grid.rows - 1 - r - dr);
+        for (let dc in 1..maxDc + 1) {
+          if (grid.hasTree(r + dr, c + dc)
+            && grid.hasTree(r + dr + dc, c + dc - dr)
+            && grid.hasTree(r + dc, c - dr)) {
+            count += 1;
+          }
+        }
+      }
+    }
+  }
+  return count;
+}
+
+export async function main() {
+  let input = await readFile('input.txt');
+  let (grid, parseTime) = time(() => parseGrid(input));
+  let (p1, t1) = time(() => part1(grid));
+  let (p2, t2) = time(() => part2(grid));
+  console.log(\`Parse: \${parseTime}\`);
+  console.log(\`Part 1: \${p1} (\${t1})\`);
+  console.log(\`Part 2: \${p2} (\${t2})\`);
+}
+`;
+    for (const [input, expectedP1, expectedP2] of [
+      ['#.###\n.##.#\n##.##\n.#.#.\n.##.#\n', 1, 5],
+      ['#..#..#\n.......\n.......\n#..#..#\n.......\n.......\n#..#..#\n', 5, 6],
+      ['#####\n#####\n#####\n#####\n#####\n', 30, 50],
+      [
+        '#######\n#######\n#######\n#######\n#######\n#######\n#######\n',
+        91,
+        196,
+      ],
+    ] as const) {
+      const logs = await runPlaygroundSnippet(mainSource, {
+        'main.zena': mainSource,
+        'timer.zena': timerSource,
+        'input.txt': input,
+      });
+      assert.match(logs[1], new RegExp(`^Part 1: ${expectedP1} \\(.+\\)$`));
+      assert.match(logs[2], new RegExp(`^Part 2: ${expectedP2} \\(.+\\)$`));
+    }
+  });
 });
