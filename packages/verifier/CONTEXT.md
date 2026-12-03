@@ -117,7 +117,7 @@ return block bound to the call's value. From the view's formulas:
 What this rests on:
 
 - **A view's unknowns are the caller's.** Whatever the view does not
-  know (a field read in a clause, the callee's own body) becomes an
+  know (a call in a clause, the callee's own body) becomes an
   unknown of the caller's block that holds the call (`makeUnknown`), so
   a call inside a loop gets new unknowns in each turn like any other
   value the loop computes.
@@ -138,6 +138,56 @@ What this rests on:
 The whole callee is translated for each call of it, which is simple and
 costs a pass over the callee per call. Translating only the blocks its
 clauses need is a later saving.
+
+## How fields are read
+
+A reference is a bit-vector of 32 bits (`REFERENCE_WIDTH`), with 0 for
+null. Only equality is ever asked of one, so the width loses nothing. A
+reference is kept apart from an integer (`#references`, `#bits`): a
+report shows integers, and an example with a reference in it is not
+exact, since the verifier cannot choose which objects exist.
+
+A field is an array from reference to value (`zena-lang:smt`,
+`Sort.array`), keyed by its `WasmField`, which a class and its
+subclasses share. The fields a body names are numbered before the walk
+(`#collectFields`), with those of the callees whose clauses it reads,
+and `#heap` holds each one's array where the walk has got to.
+
+- **An immutable field has one array for the whole body**, an unknown.
+  Nothing changes it.
+- **A mutable field's array is an unknown at the entry**, and a
+  `struct_set` replaces it by a `store`. The solver then handles two
+  names for one object: a read through another reference gives the
+  stored value where the references are equal.
+- **Every edge carries the heap of the block it leaves**
+  (`#edgeHeaps`). A block starts with the heap of the edge taken, an
+  `ifThenElse` over the edges' formulas where the arrays differ, as a
+  block parameter is over the edges' arguments (`#enterHeap`).
+- **A loop header starts the fields the loop may write with new
+  unknowns** (`#loopWrites`), recorded in `Loop.heapVariables`. In an
+  invariant's question they are replaced by the arrays the edge arrives
+  with (`#afterEdge`), as the header's parameters are by the edge's
+  arguments. A field the loop does not write keeps its array. Getting
+  `#loopWrites` wrong in the direction of "not written" would let a
+  fact about a field survive a loop that changes it: every instruction
+  that changes `#heap` has to be listed there too.
+- **A call forgets every mutable field** (`#forgetHeap`), and so does
+  an edge taken after code this body does not hold: the catch of a
+  `try_br`, and the edge out of a `yield_` or an `await_`.
+- **A callee's view gets two heaps**: the caller's at the call for its
+  entry, and the forgotten one for its return block. Its `requires` and
+  its `old` values are computed in the first, and its `ensures` in the
+  second. The callee's own writes in between are translated and not
+  used, like everything else on the way to its return block.
+- **A `struct_new` gives a new unknown reference**, not null, with its
+  mutable fields stored and its immutable fields supposed. Nothing says
+  the reference differs from the others. That is sound: the run that
+  happens is one of the values the unknown may take.
+
+Whether a field is mutable is the WebAssembly struct field's mutability
+(`WasmField.isMutable`). That an immutable one never changes then rests
+on WebAssembly's validation, which rejects a `struct.set` of it, and
+not on how the compiler chose.
 
 ## How an invariant is proved
 

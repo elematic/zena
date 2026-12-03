@@ -1,0 +1,178 @@
+// Clauses about fields, verified by test/verify_test.zena.
+
+final class Counter {
+  var count: i32;
+  let limit: i32;
+
+  new(this.count, this.limit);
+
+  increment(): void
+    requires (this.count < this.limit)
+    ensures (this.count == old(this.count) + 1)
+  {
+    this.count += 1;
+  }
+
+  // Reads a field twice: nothing between the reads writes it.
+  remaining(): i32
+    requires (0 <= this.count && this.count <= this.limit)
+    ensures (result >= 0)
+  {
+    return this.limit - this.count;
+  }
+
+  // The clause forgets that the count wraps.
+  bumped(): i32
+    ensures (result > this.count)
+  {
+    return this.count + 1;
+  }
+
+  reset(): void
+    ensures (this.count == 0)
+  {
+    this.count = 0;
+  }
+}
+
+// `other` may be `counter`, so its count may have changed too.
+export function oneMoved(counter: Counter, other: Counter): i32
+  requires (counter.count < counter.limit)
+  ensures (other.count == old(other.count))
+{
+  counter.increment();
+  return other.count;
+}
+
+// A write through one reference is seen through another only when the
+// two are one object.
+export function writesOne(counter: Counter, other: Counter): i32
+  requires (counter !== other)
+  ensures (other.count == old(other.count))
+{
+  counter.count = 0;
+  return other.count;
+}
+
+export function writesEither(counter: Counter, other: Counter): i32
+  ensures (other.count == old(other.count))
+{
+  counter.count = 0;
+  return other.count;
+}
+
+// A loop that leaves a field alone leaves what is known of it.
+export function untouched(counter: Counter, n: i32): i32
+  requires (counter.count == 7 && n >= 0)
+  ensures (counter.count == 7)
+{
+  var i = 0;
+  while (i < n) invariant (i <= n) {
+    i += 1;
+  }
+  return i;
+}
+
+// A record's fields are the values it was made with.
+export function pair(n: i32): i32
+  ensures (result == n + 2)
+{
+  let made = {first: n, second: 2};
+  return made.first + made.second;
+}
+
+// An immutable field is what it was, whatever was called.
+export function limitStays(counter: Counter): i32
+  requires (counter.count < counter.limit)
+  ensures (counter.limit == old(counter.limit))
+{
+  counter.increment();
+  return counter.limit;
+}
+
+// What the callee ensures about a field is known after the call.
+export function twoSteps(counter: Counter): i32
+  requires (counter.count == 0 && counter.limit == 10)
+  ensures (result == 2)
+{
+  counter.increment();
+  counter.increment();
+  return counter.count;
+}
+
+// A new object's fields are what its constructor was given.
+export function fresh(): i32
+  ensures (result == 3)
+{
+  let counter = new Counter(3, 10);
+  return counter.count;
+}
+
+// A branch writes the field on one path only.
+export function maybeReset(counter: Counter, really: boolean): i32
+  requires (counter.count == 5)
+  ensures (result == 0 || result == 5)
+  ensures (really || result == 5)
+{
+  if (really) {
+    counter.count = 0;
+  }
+  return counter.count;
+}
+
+// A loop that counts in a field.
+export function fill(counter: Counter): void
+  requires (counter.count <= counter.limit)
+  ensures (counter.count == counter.limit)
+{
+  while (counter.count < counter.limit) invariant (counter.count <= counter.limit) {
+    counter.count += 1;
+  }
+}
+
+// A reference that may be null.
+export function countOr(counter: Counter | null, fallback: i32): i32
+  requires (fallback >= 0)
+  requires (counter == null || counter.count >= 0)
+  ensures (result >= 0)
+{
+  if (counter == null) {
+    return fallback;
+  }
+  return counter.count;
+}
+
+// The loop writes the field, so what was known of it before the loop is
+// not known after.
+export function drained(counter: Counter): void
+  requires (counter.count == 5)
+  ensures (counter.count == 5)
+{
+  while (counter.count > 0) {
+    counter.count -= 1;
+  }
+}
+
+// A `catch` is reached after whatever its `try` wrote.
+export function caught(counter: Counter): i32
+  requires (counter.count == 5)
+  ensures (result == 5)
+{
+  try {
+    counter.count = 0;
+    throw new Error('stop');
+  } catch (e) {}
+  return counter.count;
+}
+
+export function main(): i32 {
+  let counter = new Counter(0, 10);
+  counter.increment();
+  fill(counter);
+  drained(counter);
+  counter.reset();
+  return counter.remaining() + counter.bumped() + oneMoved(counter, counter) +
+    limitStays(counter) + twoSteps(new Counter(0, 10)) + fresh() + maybeReset(counter, true) +
+    writesOne(counter, new Counter(1, 2)) + writesEither(counter, counter) +
+    untouched(counter, 3) + pair(4) + caught(counter) + countOr(null, 1);
+}

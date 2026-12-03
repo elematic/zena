@@ -100,10 +100,11 @@ for (let result in verifier.results) {
 ## What it proves today
 
 An `ensures` clause, unmarked, `debug` or `static`, of a function whose
-body works on `i32` and `i64` values: arithmetic, comparisons, bitwise
-operations, shifts, conversions between the two widths, `if`, `&&` and
-`||`, and early returns. The function's unmarked and `static`
-`requires` clauses are assumed.
+body works on `i32` and `i64` values and on the fields of objects:
+arithmetic, comparisons, bitwise operations, shifts, conversions between
+the two widths, `if`, `&&` and `||`, early returns, field reads and
+writes, and `===` and `!==` of references. The function's unmarked and
+`static` `requires` clauses are assumed.
 
 A clause is proved for every argument at once, with arithmetic that
 wraps as the program's does. When it is not proved, the report gives
@@ -173,6 +174,53 @@ export function quarter(n: i32): i32
 A function with no clauses tells its callers nothing: the verifier does
 not read a callee's body for them.
 
+A field of a class is known by the writes the function makes to it:
+
+```zena
+final class Counter {
+  var count: i32;
+  let limit: i32;
+
+  new(this.count, this.limit);
+
+  increment(): void
+    requires (this.count < this.limit)
+    ensures (this.count == old(this.count) + 1)
+  {
+    this.count += 1;
+  }
+}
+
+export function twoSteps(counter: Counter): i32
+  requires (counter.count == 0 && counter.limit == 10)
+  ensures (result == 2)
+{
+  counter.increment();
+  counter.increment();
+  return counter.count;
+}
+```
+
+All of it is proved: `increment`'s `ensures`, its `requires` at both
+calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
+
+- **Two references may be one object.** After `counter.count = 0`, a
+  read of `other.count` gives 0 if `other` is `counter` and what it
+  held before if not. A clause that needs them to be two objects has to
+  say so: `requires (counter !== other)`.
+- **A call forgets the mutable fields.** The callee may write any of
+  them, to any object. What is known after the call is what the callee
+  ensures. An immutable field is never forgotten.
+- **A loop forgets the fields it may write**, as it does its variables,
+  and an invariant says what stays true of them. An invariant about a
+  field is proved by induction like any other. A call inside the loop
+  makes that every mutable field.
+- **What a field holds when the function is called is unknown.** So
+  `ensures (result > this.count)` on `return this.count + 1` is not
+  proved, since the count may be the largest `i32`. The report is not a
+  fault for an unmarked clause: the verifier chose the count, and does
+  not know that an object like that exists.
+
 ## What it does not know
 
 Each of these is a value the verifier treats as unknown, so a clause
@@ -191,4 +239,13 @@ report says when that may be the case.
   proved), and every call that is not a direct call of a function: a
   call through an interface, of a method a subclass overrides, or of a
   function value.
-- **Fields, array elements, strings, floats, references.**
+- **What a new object's fields hold.** A constructor is a call of a
+  function with no clauses, so `new Counter(3, 10).count` is unknown.
+- **A record's fields**, which are read by a call through a table.
+- **A field that is not an `i32`, an `i64` or a reference**: a float, a
+  field of a narrow integer type.
+- **Which fields a call leaves alone.** Every call forgets every
+  mutable field, also a call of a function that writes nothing.
+- **That two references are two objects**, unless a clause says so. A
+  new object is not known to differ from the ones there were.
+- **Array elements, strings, floats.**

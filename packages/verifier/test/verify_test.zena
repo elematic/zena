@@ -68,10 +68,10 @@ function resultFor(verifier: Verifier, name: String, keyword: String = 'ensures'
   for (let result in verifier.results) {
     // A result with a callee is about a call the function makes, not
     // about a clause of its own.
-    if (
-      result.functionName == name && result.callee == null &&
-      result.clause.text.startsWith(keyword)
-    ) {
+    // A method's name comes after its class's, which ends in a number
+    // that is not the same from one compile to the next.
+    let isNamed = result.functionName == name || result.functionName.endsWith(`.${name}`);
+    if (isNamed && result.callee == null && result.clause.text.startsWith(keyword)) {
       found = result;
       count += 1;
     }
@@ -187,7 +187,7 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(result.verdict == Verdict.NotProved);
     // The clause is true. The report says the example may not be real.
     isFalse(result.isExact);
-    isTrue(result.describe().contains('does not know what a loop leaves in its variables'));
+    isTrue(result.describe().contains('what a loop leaves in its variables'));
   });
 
   test('an invariant that holds on entry and after every turn is proved', async () => {
@@ -427,5 +427,83 @@ export let tests = suite('zena-lang:verifier', () => {
     let result = resultFor(verifier, 'twiceIsEven');
     isTrue(result.verdict == Verdict.NotProved);
     isFalse(result.isExact);
+  });
+
+  test('a field holds what was last written to it', async () => {
+    let verifier = await verified('fields.zena');
+    for (let skipped in verifier.skipped) {
+      throw new Error(`${skipped.functionName} was not read: ${skipped.reason}`);
+    }
+    isTrue(resultFor(verifier, 'increment').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'reset').verdict == Verdict.Proved);
+    // Two reads with no write between them are one value.
+    isTrue(resultFor(verifier, 'remaining').verdict == Verdict.Proved);
+    // A write on one path of two.
+    isTrue(resultFor(verifier, 'maybeReset', 'ensures (result').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'maybeReset', 'ensures (really').verdict == Verdict.Proved);
+  });
+
+  test('what a field holds when the function is called is not known', async () => {
+    let verifier = await verified('fields.zena');
+    let result = resultFor(verifier, 'bumped');
+    isTrue(result.verdict == Verdict.NotProved);
+    // The count that breaks the clause is one the verifier chose for an
+    // object it knows nothing of, so this is no report of a real run.
+    isFalse(result.isExact);
+    isFalse(result.isFault);
+    isTrue(result.describe().contains('what a field holds when the function is called'));
+  });
+
+  test('a write through one reference may be seen through another', async () => {
+    let verifier = await verified('fields.zena');
+    // Nothing says the two counters are two objects.
+    isTrue(resultFor(verifier, 'writesEither').verdict == Verdict.NotProved);
+    // `requires (counter !== other)` does.
+    isTrue(resultFor(verifier, 'writesOne').verdict == Verdict.Proved);
+    // A reference that may be null is read where it is known not to be.
+    isTrue(resultFor(verifier, 'countOr').verdict == Verdict.Proved);
+  });
+
+  test('a call may write any mutable field, and no immutable one', async () => {
+    let verifier = await verified('fields.zena');
+    isTrue(resultFor(verifier, 'oneMoved').verdict == Verdict.NotProved);
+    isTrue(resultFor(verifier, 'limitStays').verdict == Verdict.Proved);
+  });
+
+  test('what a callee ensures of a field is known after the call', async () => {
+    let verifier = await verified('fields.zena');
+    // Two calls of `increment`, each known to add one. The second call's
+    // precondition is about the heap the first one left.
+    isTrue(resultFor(verifier, 'twoSteps').verdict == Verdict.Proved);
+    let calls = callResults(verifier, 'twoSteps');
+    equal(calls.length, 2);
+    for (let call in calls) {
+      isTrue(call.verdict == Verdict.Proved);
+    }
+  });
+
+  test('an invariant about a field is proved by induction', async () => {
+    let verifier = await verified('fields.zena');
+    isTrue(resultFor(verifier, 'fill', 'invariant').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'fill').verdict == Verdict.Proved);
+    // A loop that does not write a field leaves what is known of it.
+    isTrue(resultFor(verifier, 'untouched').verdict == Verdict.Proved);
+    // One that writes it does not.
+    isTrue(resultFor(verifier, 'drained').verdict == Verdict.NotProved);
+  });
+
+  test('a catch is reached after what its try wrote', async () => {
+    let verifier = await verified('fields.zena');
+    isTrue(resultFor(verifier, 'caught').verdict == Verdict.NotProved);
+  });
+
+  test('what a constructor and a record hold is not known yet', async () => {
+    let verifier = await verified('fields.zena');
+    // A constructor is a call of a function with no clauses, and a
+    // record's field is read by a call through a table.
+    isTrue(resultFor(verifier, 'fresh').verdict == Verdict.NotProved);
+    let pair = resultFor(verifier, 'pair');
+    isTrue(pair.verdict == Verdict.NotProved);
+    isFalse(pair.isExact);
   });
 });

@@ -13,16 +13,44 @@
  * fails. A clause is proved when none of them has an answer, which is
  * `verify.zena`'s to ask.
  *
- * This is the first version, and it knows integers only. See
- * "What it does not know" in the package's README.
+ * Besides integers it knows references, as values that are equal or
+ * not, and the integer and reference fields of objects: a field is an
+ * array from reference to value (`zena-lang:smt`), which an assignment
+ * stores into. See "What it does not know" in the package's README for
+ * the rest.
  */
 
 import {HashMap} from 'zena:collections';
 import {ContractClause, ContractKind, ContractMode, SourceLocation} from 'compiler/ast';
-import {IrBody, IrClauseCheck, IrOp, IrRefFunc, isIrTerminator} from 'compiler/codegen/ir/ir';
-import {ValTypeI32, ValTypeI64} from 'compiler/codegen/wasm';
-import {WasmFunction} from 'compiler/codegen/wasm-module';
+import {
+  IrBody,
+  IrClauseCheck,
+  IrOp,
+  IrRefField,
+  IrRefFunc,
+  IrRefType,
+  isIrTerminator
+} from 'compiler/codegen/ir/ir';
+import {
+  ValType,
+  ValTypeAnyRef,
+  ValTypeEqRef,
+  ValTypeI32,
+  ValTypeI64,
+  ValTypeRef,
+  ValTypeRefNull,
+  ValTypeStructRef
+} from 'compiler/codegen/wasm';
+import {WasmField, WasmFunction, WasmStruct} from 'compiler/codegen/wasm-module';
 import {Sort, Term, Terms} from 'zena-lang:smt';
+
+/**
+ * How many bits the bit-vector that stands for a reference has. Nothing
+ * is done with a reference but compare it, and a formula with n
+ * references in it has the same answers over any set of more than n
+ * values, so 32 bits lose nothing.
+ */
+let REFERENCE_WIDTH = 32;
 
 /** The point in a function's run that a question about a clause is asked of. */
 export enum Stage {
@@ -126,6 +154,40 @@ export function translate(
 }
 
 /**
+ * Values by field. A field is known by its `WasmField`, which a class
+ * and its subclasses share and which has no hash. A body names few
+ * fields, so this is a list that is searched.
+ */
+final class ByField<V> {
+  #fields = new GrowableArray<WasmField>();
+  #values = new GrowableArray<V>();
+
+  get(field: WasmField): inline (true, V) | (false, _) {
+    for (var index = 0; index < this.#fields.length; index += 1) {
+      if (this.#fields[index] === field) {
+        return (true, this.#values[index]);
+      }
+    }
+    return (false, _);
+  }
+
+  has(field: WasmField): boolean {
+    for (let known in this.#fields) {
+      if (known === field) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Gives a field its value. The field has none yet. */
+  operator []=(field: WasmField, value: V): void requires (!this.has(field)) {
+    this.#fields.push(field);
+    this.#values.push(value);
+  }
+}
+
+/**
  * How a callee's body is translated for a call of it: into the caller's
  * terms, with the callee's entry parameters standing for the call's
  * arguments and the value its returns hand over standing for the call's
@@ -145,13 +207,25 @@ final class CalleeView {
   returnBlock: i32;
   /** Makes an unknown that belongs to the caller's block holding the call. */
   makeUnknown: (name: String, sort: Sort) => Term;
+  /** The caller's arrays of the mutable fields as the call begins, and once it has returned. */
+  heapBefore: ByField<Term>;
+  heapAfter: ByField<Term>;
+  /** The caller's array of an immutable field. */
+  immutable: (field: WasmField) => Term;
 
-  new(this.terms, this.bound, this.returnBlock, this.makeUnknown);
+  new(
+    this.terms,
+    this.bound,
+    this.returnBlock,
+    this.makeUnknown,
+    this.heapBefore,
+    this.heapAfter,
+    this.immutable,
+  );
 }
 
-/** 32 or 64 for a value of `body` of an integer type, and 0 for any other. */
-function widthIn(body: IrBody, value: i32): i32 {
-  let type = body.resultType(value);
+/** 32 or 64 for an integer type, and 0 for any other. */
+function integerWidth(type: ValType | null): i32 {
   if (type is ValTypeI32) {
     return 32;
   }
@@ -159,6 +233,55 @@ function widthIn(body: IrBody, value: i32): i32 {
     return 64;
   }
   return 0;
+}
+
+/** Whether a value of the type is a reference to an object, or null. */
+function isReferenceType(type: ValType | null) {
+  return type is ValTypeRef || type is ValTypeRefNull || type is ValTypeStructRef ||
+    type is ValTypeEqRef ||
+    type is ValTypeAnyRef;
+}
+
+/**
+ * How wide the term of a value of the type is: an integer's width, a
+ * reference's, or 0 for a type the translation has no terms for.
+ */
+function termWidth(type: ValType | null) {
+  return if (isReferenceType(type)) REFERENCE_WIDTH else integerWidth(type);
+}
+
+/** 32 or 64 for a value of `body` of an integer type, and 0 for any other. */
+function widthIn(body: IrBody, value: i32) {
+  return integerWidth(body.resultType(value));
+}
+
+/** The field a `struct_get` or `struct_set` names, or null when its struct has none of that name. */
+function fieldOf(body: IrBody, inst: i32): WasmField | null {
+  let reference = body.refTable[body.b[inst]];
+  if (reference is IrRefField) {
+    let index = reference.owner.fieldIndexByName(reference.fieldName);
+    if (index >= 0) {
+      return reference.owner.fields[index];
+    }
+  }
+  return null;
+}
+
+/** The struct a `struct_new` makes, or null when it is not known. */
+function structOf(body: IrBody, inst: i32): WasmStruct | null {
+  let reference = body.refTable[body.b[inst]];
+  if (reference is IrRefType) {
+    let target = reference.target;
+    if (target is WasmStruct) {
+      return target;
+    }
+  }
+  return null;
+}
+
+/** Whether an instruction may run code this body does not hold: a call of any kind. */
+function isCall(op: IrOp) {
+  return op == IrOp.call || op == IrOp.call_ref;
 }
 
 /** A clause's check in a body: when execution reaches it, and when its condition holds. */
@@ -260,9 +383,18 @@ final class Loop {
    * the blocks that reach an edge back to it without passing it.
    */
   isMember: FixedArray<boolean>;
-  /** The header's integer parameters: their variables, and their places among its parameters. */
+  /**
+   * The header's integer and reference parameters: their variables, and
+   * their places among its parameters.
+   */
   variables = new GrowableArray<Term>();
   parameterIndexes = new GrowableArray<i32>();
+  /**
+   * The fields the loop may write: the variables that stand for their
+   * arrays at the start of a turn, and the fields' numbers.
+   */
+  heapVariables = new GrowableArray<Term>();
+  heapFields = new GrowableArray<i32>();
   /** How many of the header's edges enter the loop. The others come back to it. */
   var entryEdgeCount = 0;
 
@@ -299,6 +431,26 @@ final class Translator {
   #bits = new HashMap<i32, Term>();
   /** By value: its term as a boolean, for values that comparisons made. */
   #truths = new HashMap<i32, Term>();
+  /** By value: the term of a reference. Null is 0. */
+  #references = new HashMap<i32, Term>();
+
+  // The heap. A field is an array from reference to value.
+  /**
+   * The fields with a term for their values that the body reads, writes
+   * or allocates, and the ones a callee whose clauses it reads does.
+   */
+  #fields = new GrowableArray<WasmField>();
+  #fieldNumbers = new ByField<i32>();
+  /**
+   * By field number: the field's array where the walk of the block being
+   * translated has got to. An immutable field's is one variable
+   * throughout.
+   */
+  var #heap = new FixedArray<Term>(0, 0 as Term);
+  /** By block and by edge into it: the heap the edge arrives with. */
+  #edgeHeaps = new GrowableArray<GrowableArray<FixedArray<Term>>>();
+  /** The arrays of the immutable fields, made when first read. */
+  #immutables = new ByField<Term>();
 
   // By block.
   /** Whether the block reports a failed clause. */
@@ -359,6 +511,7 @@ final class Translator {
       this.#edgeArguments.push(new GrowableArray<i32>());
       this.#predecessors.push(new GrowableArray<i32>());
       this.#backEdgeSources.push(new GrowableArray<i32>());
+      this.#edgeHeaps.push(new GrowableArray<FixedArray<Term>>());
       for (let parameter in body.blocks[block].params) {
         this.#definingBlock[parameter] = block;
       }
@@ -366,6 +519,7 @@ final class Translator {
         this.#definingBlock[inst] = block;
       }
     }
+    this.#collectFields(body, true);
     this.#readClauseChecks();
     for (let block in this.#orderBlocks()) {
       this.#block = block;
@@ -495,6 +649,7 @@ final class Translator {
       reached = terms.booleanConstant(true);
     }
     this.#bindParameters(block);
+    this.#enterHeap(block);
     for (let inst in body.blocks[block].insts) {
       let op = body.op(inst);
       if (op == IrOp.br) {
@@ -531,21 +686,29 @@ final class Translator {
     let view = this.#view;
     for (var index = 0; index < parameters.length; index += 1) {
       let parameter = parameters[index];
-      let width = this.#widthOf(parameter);
+      let type = body.resultType(parameter);
+      let width = termWidth(type);
       if (width == 0) {
         continue;
       }
+      // An integer and a reference are kept apart: only an integer is a
+      // number a report can show.
+      let values = if (isReferenceType(type)) this.#references else this.#bits;
       if (view != null) {
         if (let (true, given) = view.bound.get(parameter)) {
-          this.#bits[parameter] = given;
+          values[parameter] = given;
           continue;
         }
       }
       if (block == 0 || this.#isLoopHeader[block] || this.#isGiven(block)) {
         let variable = this.#unknown(`%${parameter}`, Sort.bitVector(width), block);
-        this.#bits[parameter] = variable;
+        values[parameter] = variable;
         if (block == 0) {
-          this.#result.arguments.push(variable);
+          // A report can say what a run with these integers does. With a
+          // reference it cannot: the objects are not its to choose.
+          if (!isReferenceType(type)) {
+            this.#result.arguments.push(variable);
+          }
         } else if (this.#isLoopHeader[block]) {
           let loop = this.#loopOf(block);
           loop.variables.push(variable);
@@ -553,13 +716,13 @@ final class Translator {
         }
         continue;
       }
-      var value = this.#bitsOf(body.extra[starts[0] + index]);
+      var value = this.#termOf(body.extra[starts[0] + index]);
       for (var edge = 1; edge < conditions.length; edge += 1) {
         value = terms.ifThenElse(
-          conditions[edge], this.#bitsOf(body.extra[starts[edge] + index]), value
+          conditions[edge], this.#termOf(body.extra[starts[edge] + index]), value
         );
       }
-      this.#bits[parameter] = value;
+      values[parameter] = value;
     }
   }
 
@@ -569,9 +732,15 @@ final class Translator {
     return view != null && view.returnBlock == block;
   }
 
-  #addEdge(target: i32, condition: Term, argumentStart: i32): void {
+  /**
+   * An edge out of the block being translated. It carries the block's
+   * heap, or with `forgets` a heap of unknown arrays, for an edge that is
+   * taken after code this body does not hold has run.
+   */
+  #addEdge(target: i32, condition: Term, argumentStart: i32, forgets: boolean = false): void {
     this.#edgeConditions[target].push(condition);
     this.#edgeArguments[target].push(argumentStart);
+    this.#edgeHeaps[target].push(if (forgets) this.#forgottenHeap() else this.#heap);
   }
 
   /**
@@ -654,17 +823,246 @@ final class Translator {
   #translateUnknownBranch(inst: i32, reached: Term): void {
     let terms = this.#terms;
     let successors = this.#body.successors(inst);
+    let op = this.#body.op(inst);
+    // The function is suspended at a `yield_` or an `await_`, and other
+    // code runs before it goes on.
+    let suspends = op == IrOp.yield_ || op == IrOp.await_;
     var remaining = reached;
     for (var index = 0; index < successors.length; index += 1) {
       let successor = successors[index];
+      // The second successor of a `try_br` is its catch, reached from
+      // anywhere in the body of the `try`, after whatever that wrote.
+      let forgets = suspends || (op == IrOp.try_br && index > 0);
       if (index == successors.length - 1) {
-        this.#addEdge(successor.target, remaining, successor.argStart);
+        this.#addEdge(successor.target, remaining, successor.argStart, forgets);
       } else {
         let choice = this.#unknown(`%${inst}.${index}`, Sort.boolean(), this.#block);
-        this.#addEdge(successor.target, terms.and(remaining, choice), successor.argStart);
+        this.#addEdge(successor.target, terms.and(remaining, choice), successor.argStart, forgets);
         remaining = terms.and(remaining, terms.not(choice));
       }
     }
+  }
+
+  // ---------------------------------------------------------------------
+  // The heap
+  // ---------------------------------------------------------------------
+
+  /**
+   * Numbers the fields `body` reads, writes or allocates that have a term
+   * for their values. With `withCallees`, also those of the callees whose
+   * clauses this translation reads at a call: a clause may be about a
+   * field this body never names, and two calls have to agree on its
+   * array.
+   */
+  #collectFields(body: IrBody, withCallees: boolean): void {
+    for (let block in body.blocks) {
+      for (let inst in block.insts) {
+        let op = body.op(inst);
+        if (op == IrOp.struct_get || op == IrOp.struct_set) {
+          let field = fieldOf(body, inst);
+          if (field != null) {
+            this.#addField(field);
+          }
+        } else if (op == IrOp.struct_new) {
+          let made = structOf(body, inst);
+          if (made != null) {
+            for (let field in made.fields) {
+              this.#addField(field);
+            }
+          }
+        } else if (op == IrOp.call && withCallees) {
+          let callee = this.#calleeOf(inst);
+          if (callee != null) {
+            let calleeBody = this.#bodyWithClauses(callee);
+            if (calleeBody != null) {
+              this.#collectFields(calleeBody, false);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  #addField(field: WasmField): void {
+    if (termWidth(field.type) == 0 || this.#fieldNumbers.has(field)) {
+      return;
+    }
+    this.#fieldNumbers[field] = this.#fields.length;
+    this.#fields.push(field);
+  }
+
+  /** The sort of a field's array: from reference to the field's values. */
+  #arraySort(field: WasmField): Sort {
+    return Sort.array(
+      Sort.bitVector(REFERENCE_WIDTH), Sort.bitVector(termWidth(field.type))
+    );
+  }
+
+  /** The array of an immutable field, which no assignment and no call changes. */
+  #immutableArray(field: WasmField): Term {
+    let view = this.#view;
+    if (view != null) {
+      return view.immutable(field);
+    }
+    if (let (true, known) = this.#immutables.get(field)) {
+      return known;
+    }
+    // Like a variable made for a question, it is the same in every turn
+    // of a loop.
+    let array = this.#unknown(`field ${field.name ?? '?'}`, this.#arraySort(field), -1);
+    this.#immutables[field] = array;
+    return array;
+  }
+
+  /** A new unknown array for a mutable field, as `block` leaves it. */
+  #unknownArray(number: i32, block: i32): Term {
+    let field = this.#fields[number];
+    return this.#unknown(`field ${field.name ?? '?'}`, this.#arraySort(field), block);
+  }
+
+  /**
+   * Sets the heap a block starts with:
+   *
+   * - the entry starts with unknown arrays: what the fields hold when the
+   *   function is called;
+   * - a loop header starts with a new unknown array for each field the
+   *   loop may write, which stands for the field at the start of any
+   *   turn, as the header's parameters do for the loop's variables;
+   * - any other block, and a loop header for the fields the loop leaves
+   *   alone, starts with the heap of the edge that was taken;
+   * - in a callee's view, the entry starts with the caller's heap at the
+   *   call, and the return block with the caller's heap after it.
+   */
+  #enterHeap(block: i32): void {
+    let terms = this.#terms;
+    let fields = this.#fields;
+    let heap = new FixedArray<Term>(fields.length, 0 as Term);
+    this.#heap = heap;
+    let view = this.#view;
+    let conditions = this.#edgeConditions[block];
+    let arriving = this.#edgeHeaps[block];
+    let isHeader = this.#isLoopHeader[block];
+    let written = if (isHeader) this.#loopWrites(this.#loopOf(block)) else null;
+    for (var number = 0; number < fields.length; number += 1) {
+      let field = fields[number];
+      if (!field.isMutable) {
+        heap[number] = this.#immutableArray(field);
+      } else if (view != null && (block == 0 || this.#isGiven(block))) {
+        let given = if (block == 0) view.heapBefore else view.heapAfter;
+        heap[number] = given.get(field) ?? this.#unknownArray(number, block);
+      } else if (block == 0) {
+        heap[number] = this.#unknownArray(number, 0);
+      } else if (written != null && written[number]) {
+        let variable = this.#unknownArray(number, block);
+        heap[number] = variable;
+        let loop = this.#loopOf(block);
+        loop.heapVariables.push(variable);
+        loop.heapFields.push(number);
+      } else {
+        var array = arriving[0][number];
+        for (var edge = 1; edge < conditions.length; edge += 1) {
+          let other = arriving[edge][number];
+          if (other != array) {
+            array = terms.ifThenElse(conditions[edge], other, array);
+          }
+        }
+        heap[number] = array;
+      }
+    }
+  }
+
+  /**
+   * By field number: whether a turn of `loop` may write the field. A
+   * store and an allocation write the fields they name. A call may write
+   * any field, and so may whatever runs while the function is suspended
+   * or before an exception is caught.
+   */
+  #loopWrites(loop: Loop): FixedArray<boolean> {
+    let body = this.#body;
+    let written = new FixedArray<boolean>(this.#fields.length, false);
+    for (var block = 0; block < body.blocks.length; block += 1) {
+      if (!loop.isMember[block]) {
+        continue;
+      }
+      for (let inst in body.blocks[block].insts) {
+        let op = body.op(inst);
+        if (isCall(op) || op == IrOp.yield_ || op == IrOp.await_ || op == IrOp.try_br) {
+          return new FixedArray<boolean>(this.#fields.length, true);
+        }
+        if (op == IrOp.struct_set) {
+          let field = fieldOf(body, inst);
+          if (field != null) {
+            if (let (true, number) = this.#fieldNumbers.get(field)) {
+              written[number] = true;
+            }
+          }
+        } else if (op == IrOp.struct_new) {
+          let made = structOf(body, inst);
+          if (made != null) {
+            for (let field in made.fields) {
+              if (let (true, number) = this.#fieldNumbers.get(field)) {
+                written[number] = true;
+              }
+            }
+          }
+        }
+      }
+    }
+    return written;
+  }
+
+  /** Forgets what the mutable fields hold: something ran that may have written any of them. */
+  #forgetHeap(): void {
+    this.#heap = this.#forgottenHeap();
+  }
+
+  /** The heap with a new unknown array for each mutable field. */
+  #forgottenHeap(): FixedArray<Term> {
+    let fields = this.#fields;
+    let heap = new FixedArray<Term>(fields.length, 0 as Term);
+    for (var number = 0; number < fields.length; number += 1) {
+      heap[number] = if (fields[number].isMutable) {
+        this.#unknownArray(number, this.#block)
+      } else {
+        this.#heap[number]
+      };
+    }
+    return heap;
+  }
+
+  /** The mutable fields' arrays, by field, for a callee's view. */
+  #heapByField(): ByField<Term> {
+    let fields = this.#fields;
+    let byField = new ByField<Term>();
+    for (var number = 0; number < fields.length; number += 1) {
+      if (fields[number].isMutable) {
+        byField[fields[number]] = this.#heap[number];
+      }
+    }
+    return byField;
+  }
+
+  /** The function a `call` of this body calls, when the call names one. */
+  #calleeOf(inst: i32): WasmFunction | null {
+    let reference = this.#body.refTable[this.#body.b[inst]];
+    return if (reference is IrRefFunc) reference.target else null;
+  }
+
+  /** A function's body, when it is at hand and records clauses to read. */
+  #bodyWithClauses(callee: WasmFunction): IrBody | null {
+    let bodies = this.#bodies;
+    if (bodies == null) {
+      return null;
+    }
+    let calleeBody = bodies.get(callee) ?? null;
+    if (calleeBody == null) {
+      return null;
+    }
+    let sources = calleeBody.sources;
+    if (sources == null || sources.clauses.length == 0) {
+      return null;
+    }
+    return calleeBody;
   }
 
   // ---------------------------------------------------------------------
@@ -736,9 +1134,8 @@ final class Translator {
       // the program checks them, and then the edge's formula says so.
       let held = terms.implies(check.reached, check.holds);
       let conditions = this.#edgeConditions[loop.header];
-      let starts = this.#edgeArguments[loop.header];
       for (var edge = 0; edge < conditions.length; edge += 1) {
-        let failsAfter = terms.and(conditions[edge], this.#afterEdge(fails, loop, starts[edge]));
+        let failsAfter = terms.and(conditions[edge], this.#afterEdge(fails, loop, edge));
         if (edge < loop.entryEdgeCount) {
           check.questions.push(new Question(Stage.OnEntry, failsAfter, none));
         } else {
@@ -752,19 +1149,22 @@ final class Translator {
 
   /**
    * `formula`, which is about a turn of `loop`, as it reads for the turn
-   * that begins by the edge whose arguments start at `argumentStart`.
-   * The header's parameters become the edge's arguments. Every other
+   * that begins by edge number `edge` into the header. The header's
+   * parameters become the edge's arguments, and the arrays of the fields
+   * the loop writes become the arrays the edge arrives with. Every other
    * unknown the loop's blocks compute becomes a new one: a call inside
    * the loop need not return in one turn what it returned in the turn
    * before.
    */
-  #afterEdge(formula: Term, loop: Loop, argumentStart: i32): Term {
+  #afterEdge(formula: Term, loop: Loop, edge: i32): Term {
     let body = this.#body;
     let terms = this.#terms;
+    let argumentStart = this.#edgeArguments[loop.header][edge];
+    let arriving = this.#edgeHeaps[loop.header][edge];
     // The arguments first, since reading one can make a variable.
     let arguments = new GrowableArray<Term>();
     for (let index in loop.parameterIndexes) {
-      arguments.push(this.#bitsOf(body.extra[argumentStart + index]));
+      arguments.push(this.#termOf(body.extra[argumentStart + index]));
     }
     let variables = new GrowableArray<Term>();
     let replacements = new GrowableArray<Term>();
@@ -780,8 +1180,16 @@ final class Translator {
           place = index;
         }
       }
+      var heapPlace = -1;
+      for (var index = 0; index < loop.heapVariables.length; index += 1) {
+        if (loop.heapVariables[index] == variable) {
+          heapPlace = index;
+        }
+      }
       if (place >= 0) {
         replacements.push(arguments[place]);
+      } else if (heapPlace >= 0) {
+        replacements.push(arriving[loop.heapFields[heapPlace]]);
       } else {
         replacements.push(
           this.#unknown(`${terms.variableName(variable)}'`, terms.sort(variable), -1)
@@ -817,25 +1225,30 @@ final class Translator {
    * A callee with no body at hand, with no clauses, or whose parameters
    * do not match the call's arguments one to one is not looked at, and
    * the call's result is an unknown as before.
+   *
+   * Every call forgets what the mutable fields hold: the callee may
+   * write any of them. The callee's clauses are read with the heap of
+   * the call at its entry and the forgotten one at its return, so an
+   * `ensures (this.count == old(this.count) + 1)` says how the two
+   * differ at one object, and nothing of any other.
    */
   #translateCall(inst: i32, reached: Term): Term {
     let body = this.#body;
     let terms = this.#terms;
-    let bodies = this.#bodies;
-    if (bodies == null) {
+    // The callee may write any mutable field. What its clauses say of
+    // the fields is said of the heap before the call and the one after.
+    let heapBefore = this.#heapByField();
+    this.#forgetHeap();
+    let callee = this.#calleeOf(inst);
+    if (callee == null) {
       return reached;
     }
-    let reference = body.refTable[body.b[inst]];
-    if (!(reference is IrRefFunc)) {
-      return reached;
-    }
-    let callee = reference.target;
-    let calleeBody = bodies.get(callee) ?? null;
+    let calleeBody = this.#bodyWithClauses(callee);
     if (calleeBody == null) {
       return reached;
     }
     let calleeSources = calleeBody.sources;
-    if (calleeSources == null || calleeSources.clauses.length == 0) {
+    if (calleeSources == null) {
       return reached;
     }
     // A call's operands are `[count, argument…]`, and its arguments are
@@ -849,9 +1262,9 @@ final class Translator {
     let bound = new HashMap<i32, Term>();
     for (var index = 0; index < count; index += 1) {
       let argument = body.extra[start + 1 + index];
-      let width = this.#widthOf(argument);
-      if (width != 0 && width == widthIn(calleeBody, parameters[index])) {
-        bound[parameters[index]] = this.#bitsOf(argument);
+      let width = termWidth(body.resultType(argument));
+      if (width != 0 && width == termWidth(calleeBody.resultType(parameters[index]))) {
+        bound[parameters[index]] = this.#termOf(argument);
       }
     }
     // The block every return goes to holds the first `ensures` check,
@@ -865,14 +1278,24 @@ final class Translator {
     }
     if (returnBlock >= 0) {
       let returned = calleeBody.blocks[returnBlock].params;
-      let width = this.#widthOf(inst);
-      if (returned.length == 1 && width != 0 && width == widthIn(calleeBody, returned[0])) {
-        bound[returned[0]] = this.#bitsOf(inst);
+      let width = termWidth(body.resultType(inst));
+      if (
+        returned.length == 1 && width != 0 &&
+        width == termWidth(calleeBody.resultType(returned[0]))
+      ) {
+        bound[returned[0]] = this.#termOf(inst);
       }
     }
     let block = this.#block;
-    let view = new CalleeView(terms, bound, returnBlock, (name, sort) =>
-      this.#unknown(`${name} in call %${inst}`, sort, block));
+    let view = new CalleeView(
+      terms,
+      bound,
+      returnBlock,
+      (name, sort) => this.#unknown(`${name} in call %${inst}`, sort, block),
+      heapBefore,
+      this.#heapByField(),
+      (field) => this.#immutableArray(field),
+    );
     let seen = new Translator(calleeBody, null, view);
     seen.run();
 
@@ -953,10 +1376,57 @@ final class Translator {
       this.#bits[inst] = terms.zeroExtend(this.#bitsOf(a), 64);
       return reached;
     }
+    if (op == IrOp.call_ref) {
+      // A call through a function value or a vtable: what runs is not
+      // known, and it may write any mutable field.
+      this.#forgetHeap();
+      return reached;
+    }
+    if (op == IrOp.struct_get) {
+      return this.#translateFieldRead(inst, reached);
+    }
+    if (op == IrOp.struct_set) {
+      return this.#translateFieldWrite(inst, reached);
+    }
+    if (op == IrOp.struct_new) {
+      return this.#translateAllocation(inst, reached);
+    }
+    if (op == IrOp.ref_null) {
+      if (this.#isReference(inst)) {
+        this.#references[inst] = this.#noObject();
+      }
+      return reached;
+    }
+    if (op == IrOp.ref_is_null) {
+      if (this.#isReference(a)) {
+        this.#truths[inst] = terms.equal(this.#referenceOf(a), this.#noObject());
+      }
+      return reached;
+    }
+    if (op == IrOp.ref_as_non_null || op == IrOp.ref_cast) {
+      // The same object under another type. A cast that fails traps,
+      // which is not modelled: the path goes on, with the reference.
+      if (this.#isReference(a) && this.#isReference(inst)) {
+        let object = this.#referenceOf(a);
+        this.#references[inst] = object;
+        if (op == IrOp.ref_as_non_null) {
+          return terms.and(reached, terms.distinct(object, this.#noObject()));
+        }
+      }
+      return reached;
+    }
+    if (op == IrOp.ref_eq) {
+      let b = body.b[inst];
+      if (this.#isReference(a) && this.#isReference(b)) {
+        this.#truths[inst] = terms.equal(this.#referenceOf(a), this.#referenceOf(b));
+      }
+      return reached;
+    }
     let operation = operationOf(op);
     if (operation == Operation.None) {
-      // A call, a field read, a float: its value, if it is an integer,
-      // becomes an unknown where something reads it.
+      // A call's result, a float, an array's element: its value, if it
+      // is an integer or a reference, becomes an unknown where something
+      // reads it.
       return reached;
     }
     if (operation == Operation.IsZero) {
@@ -1052,6 +1522,110 @@ final class Translator {
     return reached;
   }
 
+  /**
+   * A field read: the element of the field's array at the object. A read
+   * through null traps, so past it the object is not null.
+   */
+  #translateFieldRead(inst: i32, reached: Term): Term {
+    let body = this.#body;
+    let terms = this.#terms;
+    let receiver = body.a[inst];
+    let field = fieldOf(body, inst);
+    if (field == null || !this.#isReference(receiver)) {
+      return reached;
+    }
+    let object = this.#referenceOf(receiver);
+    if (let (true, number) = this.#fieldNumbers.get(field)) {
+      let type = body.resultType(inst);
+      if (termWidth(type) == termWidth(field.type)) {
+        let value = terms.select(this.#heap[number], object);
+        if (isReferenceType(type)) {
+          this.#references[inst] = value;
+        } else {
+          this.#bits[inst] = value;
+        }
+      }
+    }
+    return terms.and(reached, terms.distinct(object, this.#noObject()));
+  }
+
+  /**
+   * A field write: the field's array with the element at the object
+   * replaced. A read of the field through another reference then gives
+   * the new value exactly when the two references are one object.
+   */
+  #translateFieldWrite(inst: i32, reached: Term): Term {
+    let body = this.#body;
+    let terms = this.#terms;
+    let start = body.a[inst];
+    let receiver = body.extra[start];
+    let value = body.extra[start + 1];
+    let field = fieldOf(body, inst);
+    if (field == null || !this.#isReference(receiver)) {
+      // Which field was written is not known, so none is.
+      this.#forgetHeap();
+      return reached;
+    }
+    let object = this.#referenceOf(receiver);
+    if (let (true, number) = this.#fieldNumbers.get(field)) {
+      if (field.isMutable) {
+        this.#heap[number] = if (termWidth(body.resultType(value)) == termWidth(field.type)) {
+          terms.store(this.#heap[number], object, this.#termOf(value))
+        } else {
+          this.#unknownArray(number, this.#block)
+        };
+      }
+    }
+    return terms.and(reached, terms.distinct(object, this.#noObject()));
+  }
+
+  /**
+   * An allocation: a new reference, not null, whose fields hold the
+   * values given.
+   *
+   * The reference is an unknown, and nothing says that it differs from
+   * the references there were before. That loses proofs and makes none:
+   * of the values the unknown may take, one is an object that is no
+   * other, and that is the run that happens. For an immutable field the
+   * values where it is another object, with another value in the field,
+   * are ruled out, since the path goes on only with the field holding
+   * the value given.
+   */
+  #translateAllocation(inst: i32, reached: Term): Term {
+    let body = this.#body;
+    let terms = this.#terms;
+    if (!this.#isReference(inst)) {
+      return reached;
+    }
+    let object = this.#referenceOf(inst);
+    var after = terms.and(reached, terms.distinct(object, this.#noObject()));
+    let made = structOf(body, inst);
+    if (made == null) {
+      return after;
+    }
+    let start = body.a[inst];
+    let count = body.extra[start];
+    for (var index = 0; index < count && index < made.fields.length; index += 1) {
+      let field = made.fields[index];
+      if (let (true, number) = this.#fieldNumbers.get(field)) {
+        let argument = body.extra[start + 1 + index];
+        let fits = termWidth(body.resultType(argument)) == termWidth(field.type);
+        if (field.isMutable) {
+          this.#heap[number] = if (fits) {
+            terms.store(this.#heap[number], object, this.#termOf(argument))
+          } else {
+            this.#unknownArray(number, this.#block)
+          };
+        } else if (fits) {
+          after = terms.and(
+            after, terms.equal(terms.select(this.#heap[number], object), this.#termOf(argument))
+          );
+        }
+      }
+    }
+    return after;
+  }
+
   /** A machine takes a shift's amount modulo the width; a term does not. */
   #shiftAmount(amount: Term, width: i32): Term {
     return this.#terms.bitAnd(amount, this.#terms.bitVectorConstant((width - 1) as i64, width));
@@ -1092,6 +1666,35 @@ final class Translator {
     let unknown = this.#unknown(`%${value}`, Sort.bitVector(width), this.#definingBlock[value]);
     this.#bits[value] = unknown;
     return unknown;
+  }
+
+  #isReference(value: i32): boolean {
+    return isReferenceType(this.#body.resultType(value));
+  }
+
+  /** The reference that is no object. */
+  #noObject(): Term {
+    return this.#terms.bitVectorConstant(0, REFERENCE_WIDTH);
+  }
+
+  /**
+   * A reference's term. One the translation made no term for, such as a
+   * call's result or an array's element, becomes an unknown here.
+   */
+  #referenceOf(value: i32): Term requires (this.#isReference(value)) {
+    if (let (true, known) = this.#references.get(value)) {
+      return known;
+    }
+    let unknown = this.#unknown(
+      `%${value}`, Sort.bitVector(REFERENCE_WIDTH), this.#definingBlock[value]
+    );
+    this.#references[value] = unknown;
+    return unknown;
+  }
+
+  /** The term of an integer or a reference. */
+  #termOf(value: i32): Term {
+    return if (this.#isReference(value)) this.#referenceOf(value) else this.#bitsOf(value);
   }
 
   /** A value as a condition: true when it is not zero. */
