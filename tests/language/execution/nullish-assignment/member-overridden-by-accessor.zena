@@ -1,0 +1,58 @@
+// @mode: run
+// @result: 32
+// `??=` on a member reads and writes it as `.` and `=` do: through the
+// accessor a class declares, and through the one a subclass overrides
+// a field with.
+
+class Base {
+  var label: String | null = null;
+}
+
+class Counted extends Base {
+  var writes: i32 = 0;
+  var #label: String | null = null;
+
+  label: String | null {
+    get {
+      return this.#label;
+    }
+    set(value) {
+      this.writes += 1;
+      this.#label = value;
+    }
+  }
+}
+
+class Tagged {
+  var writes: i32 = 0;
+  var #tag: String | null = null;
+
+  tag: String | null {
+    get {
+      return this.#tag;
+    }
+    set(value) {
+      this.writes += 10;
+      this.#tag = value;
+    }
+  }
+}
+
+export let main = (): i32 => {
+  let counted = new Counted();
+  let base: Base = counted;
+  base.label ??= 'first';
+  let kept = base.label ??= 'second';
+  var score = counted.writes;
+  if (kept == 'first') {
+    score += 1;
+  }
+  let tagged = new Tagged();
+  tagged.tag ??= 'a';
+  tagged.tag ??= 'b';
+  score += tagged.writes;
+  if (tagged.tag == 'a') {
+    score += 20;
+  }
+  return score;
+};
