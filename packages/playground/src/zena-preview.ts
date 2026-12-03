@@ -1,6 +1,17 @@
 import {html, css, nothing, type PropertyValues} from 'lit';
 import {customElement, property, query, state} from 'lit/decorators.js';
 import {wrap, type Remote} from 'supertalk';
+import '@radica/ui/components/icon-button/icon-button.js';
+import '@radica/ui/components/text-input/text-input.js';
+import type {TextInput as RadTextInput} from '@radica/ui/components/text-input/text-input.js';
+import '@radica/ui/components/select/select.js';
+import type {Select as RadSelect} from '@radica/ui/components/select/select.js';
+import '@radica/ui/components/option/option.js';
+import '@radica/ui/components/chip/chip.js';
+import '@radica/ui/components/spinner/spinner.js';
+import '@radica/bootstrap-icons/icons/arrow-left.svg.js';
+import '@radica/bootstrap-icons/icons/arrow-right.svg.js';
+import '@radica/bootstrap-icons/icons/arrow-clockwise.svg.js';
 import {PlaygroundConnectedElement} from './connected-element.js';
 import type {ZenaProject} from './zena-project.js';
 import {
@@ -17,38 +28,9 @@ import {
   type VirtualFile,
 } from './preview-shared/service-worker-api.js';
 import {serviceWorkerHash} from './preview-shared/versions.js';
+import {parsePreviewAddress} from './service-worker/port-routing.js';
 
-/**
- * Parses a user-typed virtual URL bar input (such as `/users?page=2`,
- * `about`, or `http://localhost:8080/api/health`) into a target port and
- * normalized leading-`/` path+query.
- */
-export function parsePreviewAddress(
-  rawInput: string,
-  currentPort: number | undefined,
-  availablePorts: readonly number[],
-): {port: number | undefined; path: string} {
-  const trimmed = rawInput.trim();
-  if (!trimmed) {
-    return {port: currentPort ?? availablePorts[0], path: '/'};
-  }
-  const hostMatch =
-    /^(?:https?:\/\/)?(?:localhost|127\.0\.0\.1):(\d+)(\/.*)?$/i.exec(trimmed);
-  if (hostMatch) {
-    const port = Number(hostMatch[1]);
-    const path = hostMatch[2] || '/';
-    return {port, path};
-  }
-  const portOnlyMatch = /^:(\d+)(\/.*)?$/.exec(trimmed);
-  if (portOnlyMatch) {
-    return {
-      port: Number(portOnlyMatch[1]),
-      path: portOnlyMatch[2] || '/',
-    };
-  }
-  const path = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
-  return {port: currentPort ?? availablePorts[0], path};
-}
+export {parsePreviewAddress};
 
 /**
  * Sandboxed preview iframe element for Zena web and HTTP server projects.
@@ -78,7 +60,7 @@ export class ZenaPreview extends PlaygroundConnectedElement {
     .url-bar {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 4px;
       padding: 6px 8px;
       background: var(--rad-surface-chrome, #1e293b);
       border-bottom: 1px solid
@@ -94,31 +76,14 @@ export class ZenaPreview extends PlaygroundConnectedElement {
       box-sizing: border-box;
     }
 
-    .nav-btn {
-      appearance: none;
-      width: 24px;
-      height: 24px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      border-radius: 5px;
-      border: 1px solid transparent;
-      background: transparent;
+    .url-bar rad-icon-button {
       color: var(--rad-neutral-text-muted, #94a3b8);
-      font-size: 0.85rem;
-      line-height: 1;
-      cursor: pointer;
-      padding: 0;
+      flex-shrink: 0;
     }
 
-    .nav-btn:hover:not(:disabled) {
-      background: var(--rad-surface-raised, rgba(255, 255, 255, 0.08));
+    .url-bar rad-icon-button:hover:not([disabled]),
+    .url-bar rad-icon-button:focus-visible:not([disabled]) {
       color: var(--rad-neutral-text-normal, #f8fafc);
-    }
-
-    .nav-btn:disabled {
-      opacity: 0.35;
-      cursor: default;
     }
 
     .address-form {
@@ -126,46 +91,36 @@ export class ZenaPreview extends PlaygroundConnectedElement {
       min-width: 0;
       display: flex;
       align-items: center;
-      gap: 4px;
-      background: var(--rad-surface-sunken, rgba(0, 0, 0, 0.25));
-      border: 1px solid
-        var(--rad-neutral-stroke-subtle, rgba(255, 255, 255, 0.12));
-      border-radius: 6px;
-      padding: 2px 6px;
+      gap: 6px;
     }
 
-    .address-form:focus-within {
-      border-color: var(--zena-c-brand-1, #38bdf8);
-    }
-
-    .port-badge,
     .port-select {
+      flex-shrink: 0;
+      width: auto;
       font-family: var(
         --rad-font-family-mono,
         'JetBrains Mono',
         Consolas,
         monospace
       );
-      font-size: 0.73rem;
-      color: var(--zena-c-brand-1, #38bdf8);
-      background: rgba(56, 189, 248, 0.12);
-      border: none;
-      border-radius: 4px;
-      padding: 2px 5px;
-      flex-shrink: 0;
     }
 
-    .port-select {
-      cursor: pointer;
+    .port-chip {
+      font-family: var(
+        --rad-font-family-mono,
+        'JetBrains Mono',
+        Consolas,
+        monospace
+      );
+      flex-shrink: 0;
     }
 
     .address-input {
       flex: 1;
       min-width: 0;
-      border: none;
-      outline: none;
-      background: transparent;
-      color: var(--rad-neutral-text-normal, #f8fafc);
+    }
+
+    .address-input::part(input) {
       font-family: var(
         --rad-font-family-mono,
         'JetBrains Mono',
@@ -173,7 +128,6 @@ export class ZenaPreview extends PlaygroundConnectedElement {
         monospace
       );
       font-size: 0.78rem;
-      padding: 2px 4px;
     }
 
     .iframe-wrap {
@@ -197,6 +151,7 @@ export class ZenaPreview extends PlaygroundConnectedElement {
       display: flex;
       align-items: center;
       justify-content: center;
+      gap: 10px;
       padding: 16px;
       text-align: center;
       background: var(--rad-surface-sunken, #0f172a);
@@ -472,7 +427,7 @@ export class ZenaPreview extends PlaygroundConnectedElement {
   }
 
   #onPortSelect(e: Event) {
-    const val = (e.target as HTMLSelectElement).value;
+    const val = (e.target as RadSelect).value;
     if (val === 'static') {
       this.selectedPort = undefined;
       this.reload();
@@ -590,78 +545,93 @@ export class ZenaPreview extends PlaygroundConnectedElement {
         showUrlBar
           ? html`
               <div class="url-bar">
-                <button
-                  type="button"
-                  class="nav-btn"
+                <rad-icon-button
+                  icon-name="arrow-left"
+                  size="small"
+                  variant="text"
                   title="Back"
                   aria-label="Back"
                   ?disabled=${this.historyIndex <= 0}
                   @click=${this.#goBack}
-                >
-                  ←
-                </button>
-                <button
-                  type="button"
-                  class="nav-btn"
+                ></rad-icon-button>
+                <rad-icon-button
+                  icon-name="arrow-right"
+                  size="small"
+                  variant="text"
                   title="Forward"
                   aria-label="Forward"
                   ?disabled=${this.historyIndex >= this.historyEntries.length - 1}
                   @click=${this.#goForward}
-                >
-                  →
-                </button>
-                <button
-                  type="button"
-                  class="nav-btn"
+                ></rad-icon-button>
+                <rad-icon-button
+                  icon-name="arrow-clockwise"
+                  size="small"
+                  variant="text"
                   title="Reload"
                   aria-label="Reload"
                   ?disabled=${waitingForServer}
                   @click=${() => this.reload()}
-                >
-                  ↻
-                </button>
+                ></rad-icon-button>
                 <form class="address-form" @submit=${this.#onAddressSubmit}>
                   ${
                     this.activePorts.length > 1 ||
                     (this.activePorts.length === 1 && hasStaticHtml)
                       ? html`
-                          <select
+                          <rad-select
                             class="port-select"
+                            size="small"
                             aria-label="Active server port"
                             .value=${
                               this.selectedPort !== undefined
                                 ? String(this.selectedPort)
                                 : 'static'
                             }
-                            @change=${this.#onPortSelect}
+                            @rad-change=${this.#onPortSelect}
                           >
                             ${this.activePorts.map(
                               (p) =>
-                                html`<option value=${String(p)}>:${p}</option>`,
+                                html`<rad-option value=${String(p)}
+                                  >:${p}</rad-option
+                                >`,
                             )}
                             ${
                               hasStaticHtml
-                                ? html`<option value="static">static</option>`
+                                ? html`<rad-option value="static"
+                                    >static</rad-option
+                                  >`
                                 : nothing
                             }
-                          </select>
+                          </rad-select>
                         `
-                      : this.selectedPort !== undefined
-                        ? html`<span class="port-badge"
-                            >:${this.selectedPort}</span
-                          >`
-                        : nothing
+                      : nothing
                   }
-                  <input
-                    type="text"
+                  <rad-text-input
                     class="address-input"
+                    size="small"
+                    filled
                     aria-label="Preview URL path"
+                    placeholder="/"
                     .value=${this.addressValue}
                     @input=${(e: Event) => {
-                      this.addressValue = (e.target as HTMLInputElement).value;
+                      this.addressValue = (e.target as RadTextInput).value;
                     }}
-                    placeholder="/"
-                  />
+                  >
+                    ${
+                      !(
+                        this.activePorts.length > 1 ||
+                        (this.activePorts.length === 1 && hasStaticHtml)
+                      ) && this.selectedPort !== undefined
+                        ? html`<rad-chip
+                            slot="prefix"
+                            class="port-chip"
+                            size="small"
+                            color="light-blue"
+                            .pill=${false}
+                            >:${this.selectedPort}</rad-chip
+                          >`
+                        : nothing
+                    }
+                  </rad-text-input>
                 </form>
               </div>
             `
@@ -676,7 +646,10 @@ export class ZenaPreview extends PlaygroundConnectedElement {
         ${
           waitingForServer
             ? html`
-                <div class="waiting-overlay">Starting Zena HTTP server…</div>
+                <div class="waiting-overlay">
+                  <rad-spinner></rad-spinner>
+                  <span>Starting Zena HTTP server…</span>
+                </div>
               `
             : nothing
         }

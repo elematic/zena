@@ -1,6 +1,9 @@
-import {html, css, nothing} from 'lit';
+import {html, css, nothing, type PropertyValues} from 'lit';
 import {customElement, property, state} from 'lit/decorators.js';
 import '@radica/ui/components/button/button.js';
+import '@radica/ui/components/tab-group/tab-group.js';
+import '@radica/ui/components/tab/tab.js';
+import '@radica/ui/components/tab-panel/tab-panel.js';
 import {PlaygroundConnectedElement} from './connected-element.js';
 import './zena-console.js';
 import './zena-preview.js';
@@ -59,6 +62,7 @@ export class ZenaOutput extends PlaygroundConnectedElement {
       display: flex;
       align-items: center;
       gap: 8px;
+      height: 100%;
       font-family: var(
         --rad-font-family-sans,
         system-ui,
@@ -72,48 +76,45 @@ export class ZenaOutput extends PlaygroundConnectedElement {
       color: var(--rad-neutral-text-muted);
     }
 
-    .mode-tabs {
-      display: inline-flex;
-      align-items: center;
-      gap: 2px;
-      background: var(--rad-surface-sunken, rgba(0, 0, 0, 0.25));
-      padding: 2px;
-      border-radius: var(--rad-border-radius-small, 6px);
-      border: 1px solid
-        var(--rad-neutral-stroke-faint, rgba(255, 255, 255, 0.08));
+    rad-tab-group.mode-tabs {
+      height: 40px;
+      --track-color: transparent;
+      --indicator-color: var(--zena-c-brand-1, var(--rad-primary-fill-solid));
+      --track-width: 2px;
     }
 
-    .mode-tab {
-      appearance: none;
-      background: transparent;
-      border: none;
-      color: var(--rad-neutral-text-muted, #94a3b8);
-      font-family: var(
-        --rad-font-family-sans,
-        system-ui,
-        -apple-system,
-        sans-serif
-      );
-      font-size: 0.72rem;
+    rad-tab-group.mode-tabs::part(tab-bar),
+    rad-tab-group.mode-tabs::part(tabs) {
+      height: 40px;
+      box-sizing: border-box;
+    }
+
+    rad-tab-group.mode-tabs::part(body),
+    rad-tab-group.mode-tabs rad-tab-panel {
+      display: none !important;
+    }
+
+    rad-tab-group.mode-tabs rad-tab {
+      height: 40px;
+      box-sizing: border-box;
+      padding: 0 10px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
       font-weight: 600;
       text-transform: uppercase;
       letter-spacing: 0.04em;
-      padding: 4px 10px;
-      border-radius: 4px;
-      cursor: pointer;
-      transition:
-        background 0.15s ease,
-        color 0.15s ease;
+      color: var(--rad-neutral-text-muted);
+      border-radius: 0;
     }
 
-    .mode-tab:hover {
-      color: var(--rad-neutral-text-normal, #f8fafc);
+    rad-tab-group.mode-tabs rad-tab:hover:not([disabled]) {
+      color: var(--rad-neutral-text-normal);
     }
 
-    .mode-tab[aria-selected='true'] {
-      background: var(--rad-surface, rgba(255, 255, 255, 0.1));
-      color: var(--rad-neutral-text-normal, #f8fafc);
-      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+    rad-tab-group.mode-tabs rad-tab[active] {
+      color: var(--zena-c-brand-1, var(--rad-primary-fill-solid));
     }
 
     .diag-badge {
@@ -279,6 +280,35 @@ export class ZenaOutput extends PlaygroundConnectedElement {
     }
   }
 
+  override firstUpdated() {
+    requestAnimationFrame(() => {
+      const tabGroup = this.shadowRoot?.querySelector(
+        'rad-tab-group.mode-tabs',
+      ) as {show?: (name: string) => void} | null;
+      if (tabGroup && typeof tabGroup.show === 'function') {
+        tabGroup.show(this.activeTab);
+      }
+    });
+  }
+
+  override updated(changedProperties: PropertyValues) {
+    super.updated(changedProperties);
+    const tabGroup = this.shadowRoot?.querySelector(
+      'rad-tab-group.mode-tabs',
+    ) as {show?: (name: string) => void} | null;
+    if (tabGroup && typeof tabGroup.show === 'function') {
+      tabGroup.show(this.activeTab);
+    }
+  }
+
+  #onModeTabClick = (e: MouseEvent) => {
+    const tab = (e.target as HTMLElement).closest('rad-tab');
+    const panel = tab?.panel;
+    if (panel === 'preview' || panel === 'split' || panel === 'console') {
+      this.activeTab = panel;
+    }
+  };
+
   private get isMac(): boolean {
     return (
       typeof navigator !== 'undefined' &&
@@ -321,49 +351,47 @@ export class ZenaOutput extends PlaygroundConnectedElement {
                   ${
                     hasPreview
                       ? html`
-                          <div class="mode-tabs" role="tablist">
-                            <button
-                              type="button"
-                              role="tab"
-                              class="mode-tab"
-                              aria-selected=${
-                                this.activeTab === 'preview' ? 'true' : 'false'
-                              }
-                              @click=${() => (this.activeTab = 'preview')}
+                          <rad-tab-group
+                            class="mode-tabs"
+                            @click=${this.#onModeTabClick}
+                          >
+                            <rad-tab
+                              slot="tabs"
+                              panel="preview"
+                              ?active=${this.activeTab === 'preview'}
                             >
                               Preview
-                            </button>
+                            </rad-tab>
                             ${
                               this.server
                                 ? html`
-                                    <button
-                                      type="button"
-                                      role="tab"
-                                      class="mode-tab"
-                                      aria-selected=${
-                                        this.activeTab === 'split'
-                                          ? 'true'
-                                          : 'false'
-                                      }
-                                      @click=${() => (this.activeTab = 'split')}
+                                    <rad-tab
+                                      slot="tabs"
+                                      panel="split"
+                                      ?active=${this.activeTab === 'split'}
                                     >
                                       Split
-                                    </button>
+                                    </rad-tab>
                                   `
                                 : nothing
                             }
-                            <button
-                              type="button"
-                              role="tab"
-                              class="mode-tab"
-                              aria-selected=${
-                                this.activeTab === 'console' ? 'true' : 'false'
-                              }
-                              @click=${() => (this.activeTab = 'console')}
+                            <rad-tab
+                              slot="tabs"
+                              panel="console"
+                              ?active=${this.activeTab === 'console'}
                             >
                               Console
-                            </button>
-                          </div>
+                            </rad-tab>
+                            <rad-tab-panel name="preview"></rad-tab-panel>
+                            ${
+                              this.server
+                                ? html`<rad-tab-panel
+                                    name="split"
+                                  ></rad-tab-panel>`
+                                : nothing
+                            }
+                            <rad-tab-panel name="console"></rad-tab-panel>
+                          </rad-tab-group>
                         `
                       : html`<span>Output</span>`
                   }

@@ -1,5 +1,8 @@
 import {html, css, nothing, type PropertyValues} from 'lit';
 import {customElement, property, state} from 'lit/decorators.js';
+import '@radica/ui/components/select/select.js';
+import type {Select as RadSelect} from '@radica/ui/components/select/select.js';
+import '@radica/ui/components/option/option.js';
 import {PlaygroundConnectedElement} from './connected-element.js';
 import type {ZenaProject} from './zena-project.js';
 
@@ -175,20 +178,7 @@ export class ZenaFxPreview extends PlaygroundConnectedElement {
       right: 8px;
       bottom: 8px;
       z-index: 5;
-      font-family: var(
-        --rad-font-family-sans,
-        system-ui,
-        -apple-system,
-        sans-serif
-      );
-      font-size: 0.7rem;
-      padding: 3px 7px;
-      border-radius: 5px;
-      border: 1px solid rgba(148, 163, 184, 0.35);
-      background: rgba(15, 23, 42, 0.72);
-      color: #e2e8f0;
-      backdrop-filter: blur(6px);
-      cursor: pointer;
+      width: auto;
     }
   `;
 
@@ -385,7 +375,7 @@ export class ZenaFxPreview extends PlaygroundConnectedElement {
   }
 
   #onBackendChange(e: Event) {
-    const select = e.target as HTMLSelectElement;
+    const select = e.target as RadSelect;
     this.backend = select.value === 'webgpu' ? 'webgpu' : 'canvas2d';
     void this.reload();
   }
@@ -406,15 +396,16 @@ export class ZenaFxPreview extends PlaygroundConnectedElement {
         ${
           this.#hasWebGpu
             ? html`
-                <select
+                <rad-select
                   class="backend-toggle"
+                  size="small"
                   aria-label="ZenaFX renderer backend"
                   .value=${this.backend}
-                  @change=${this.#onBackendChange}
+                  @rad-change=${this.#onBackendChange}
                 >
-                  <option value="canvas2d">Canvas 2D</option>
-                  <option value="webgpu">WebGPU</option>
-                </select>
+                  <rad-option value="canvas2d">Canvas 2D</rad-option>
+                  <rad-option value="webgpu">WebGPU</rad-option>
+                </rad-select>
               `
             : nothing
         }

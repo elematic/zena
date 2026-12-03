@@ -3,6 +3,38 @@
  * shared between the preview Service Worker and unit tests.
  */
 
+/**
+ * Parses a user-typed virtual URL bar input (such as `/users?page=2`,
+ * `about`, or `http://localhost:8080/api/health`) into a target port and
+ * normalized leading-`/` path+query.
+ */
+export function parsePreviewAddress(
+  rawInput: string,
+  currentPort: number | undefined,
+  availablePorts: readonly number[],
+): {port: number | undefined; path: string} {
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    return {port: currentPort ?? availablePorts[0], path: '/'};
+  }
+  const hostMatch =
+    /^(?:https?:\/\/)?(?:localhost|127\.0\.0\.1):(\d+)(\/.*)?$/i.exec(trimmed);
+  if (hostMatch) {
+    const port = Number(hostMatch[1]);
+    const path = hostMatch[2] || '/';
+    return {port, path};
+  }
+  const portOnlyMatch = /^:(\d+)(\/.*)?$/.exec(trimmed);
+  if (portOnlyMatch) {
+    return {
+      port: Number(portOnlyMatch[1]),
+      path: portOnlyMatch[2] || '/',
+    };
+  }
+  const path = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  return {port: currentPort ?? availablePorts[0], path};
+}
+
 export interface ParsedScopedUrl {
   sessionId: string | undefined;
   port: number | undefined;

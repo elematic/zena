@@ -263,14 +263,19 @@ export class ZenaProject extends LitElement {
   >();
   private workerReadyDeferred = Promise.withResolvers<void>();
   private workerInitialized = false;
+  #firstUpdateDone = false;
+  #serverAutoStarted = false;
+  #connected = false;
 
   override connectedCallback() {
     super.connectedCallback();
+    this.#connected = true;
     this.#initMutationObserver();
   }
 
   override disconnectedCallback() {
     super.disconnectedCallback();
+    this.#connected = false;
     this.mutationObserver?.disconnect();
     if (this.checkDebounceTimer) {
       clearTimeout(this.checkDebounceTimer);
@@ -282,6 +287,7 @@ export class ZenaProject extends LitElement {
     this.worker?.terminate();
     this.worker = undefined;
     this.workerInitialized = false;
+    this.#serverAutoStarted = false;
   }
 
   override firstUpdated(_changedProperties: PropertyValues) {
@@ -304,11 +310,14 @@ export class ZenaProject extends LitElement {
       );
     }
     if (
+      this.#firstUpdateDone &&
       this.workerInitialized &&
       (changedProperties.has('zenafx') ||
         changedProperties.has('server') ||
         changedProperties.has('zenafxBaseUrl'))
     ) {
+      this.serverRunSeq++;
+      this.#serverAutoStarted = false;
       this.worker?.terminate();
       this.worker = undefined;
       this.compiledWasmCache.clear();
@@ -316,6 +325,7 @@ export class ZenaProject extends LitElement {
       this.#dispatchStatusChanged();
       this.#initWorker();
     }
+    this.#firstUpdateDone = true;
   }
 
   private setFiles(files: SampleFile[], preserveActive = true) {
@@ -349,6 +359,14 @@ export class ZenaProject extends LitElement {
     );
 
     this.scheduleCheck(0, false);
+    if (
+      this.server &&
+      !this.#serverAutoStarted &&
+      !this.serverWorker &&
+      this._files.some((f) => f.name.endsWith('.zena') && f.content.trim())
+    ) {
+      void this.startServer();
+    }
   }
 
   async #loadProjectFromSrc(url: string) {
@@ -510,6 +528,14 @@ export class ZenaProject extends LitElement {
     );
 
     this.scheduleCheck(0, false);
+    if (
+      this.server &&
+      !this.#serverAutoStarted &&
+      !this.serverWorker &&
+      this._files.some((f) => f.name.endsWith('.zena') && f.content.trim())
+    ) {
+      void this.startServer();
+    }
   }
 
   #normalizedZenafxBaseUrl(): URL {
@@ -579,6 +605,9 @@ export class ZenaProject extends LitElement {
         this.workerReadyDeferred.resolve();
         this.#dispatchStatusChanged();
         this.scheduleCheck(0, false);
+        if (this.server && !this.#serverAutoStarted && !this.serverWorker) {
+          void this.startServer();
+        }
         break;
       case 'diagnostics':
         this.status = res.diagnostics.some((d) => d.severity === 'error')
@@ -1126,12 +1155,28 @@ export class ZenaProject extends LitElement {
     this.serverWorker?.terminate();
     this.serverWorker = undefined;
 
-    const wasmBytes = await this.compileComponent(undefined, {
+    if (this.#connected && this.isUpdatePending) {
+      await this.updateComplete;
+      if (seq !== this.serverRunSeq || !this.isConnected) return;
+    }
+
+    const entry = this.getEntryFile();
+    const entrySource = entry ? (this._fileMap[entry] ?? '') : '';
+    if (!entry || entrySource.trim().length === 0) {
+      return;
+    }
+    this.#serverAutoStarted = true;
+
+    const wasmBytes = await this.compileComponent(entry, {
       target: 'zena-component',
     });
     if (seq !== this.serverRunSeq || !this.isConnected) return;
     if (!wasmBytes) {
-      this.#addLog('error', 'Server failed to compile.');
+      const errors = this.diagnostics
+        .filter((d) => d.severity === 'error')
+        .map((d) => `${d.file}:${d.line}:${d.column}: ${d.message}`)
+        .join('\n');
+      this.#addLog('error', errors || 'Server failed to compile.');
       return;
     }
 
