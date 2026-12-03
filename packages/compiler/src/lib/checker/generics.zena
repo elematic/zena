@@ -1,6 +1,6 @@
 import { HashMap, HashSet, Set } from 'zena:collections';
 import { growable } from 'zena:core';
-import { Expression, Node, SourceLocation, TypeAnnotation } from '../ast.zena';
+import { Expression, FunctionExpression, Node, SourceLocation, TypeAnnotation } from '../ast.zena';
 import {
   ArrayType, BoolLiteralType, BooleanType, ClassType, ConditionalConstraintInfo, EnumType, ErrorType,
   F32Type, F64Type, FunctionType, I16Type, I32Type, I64Type, I8Type,
@@ -975,13 +975,7 @@ export function instantiateGenericClass(
   let preInferFlow = ctx.currentFlow;
   let inferred = new Map<TypeParameterType, Type>();
   if (ctor != null) {
-    var ai = 0;
-    while (ai < args.length && ai < ctor.parameters.length) {
-      let paramType = ctor.parameters[ai];
-      let argType = checkExpression(ctx, args[ai], null);
-      inferTypeArg(paramType, inferredArgumentType(argType), inferred);
-      ai += 1;
-    }
+    inferConstructorTypeArgs(ctx, typeParams, ctor.parameters, args, inferred);
   }
   ctx.setFlow(preInferFlow);
 
@@ -1500,6 +1494,41 @@ function selfTypeOfInterface(ifaceType: InterfaceType) {
  * against the written arguments, as instantiateGenericClass does for a
  * class.
  */
+/**
+ * Infers generic class/interface constructor type arguments in two passes:
+ * non-closure arguments run first, then closure arguments are checked with
+ * their contextual parameter types (with bindings inferred so far substituted
+ * in) so unannotated closure parameters can be inferred from context.
+ */
+function inferConstructorTypeArgs(
+  ctx: CheckerContext,
+  typeParams: Array<TypeParameterType>,
+  params: Array<Type>,
+  args: GrowableArray<Expression>,
+  inferred: HashMap<TypeParameterType, Type>
+): void {
+  let deferred = new Array<i32>();
+  var ai = 0;
+  while (ai < args.length && ai < params.length) {
+    if (args[ai] is FunctionExpression) {
+      deferred.push(ai);
+    } else {
+      let argType = checkExpression(ctx, args[ai], null);
+      inferTypeArg(params[ai], inferredArgumentType(argType), inferred);
+    }
+    ai += 1;
+  }
+  for (let idx in deferred) {
+    let partialArgs = new Array<Type>(typeParams.length);
+    for (let tp in typeParams) {
+      partialArgs.push(if (inferred.has(tp)) inferred[tp] else tp as Type);
+    }
+    let partialParam = substituteTypeParams(typeParams, partialArgs, params[idx]);
+    let argType = checkExpression(ctx, args[idx], partialParam);
+    inferTypeArg(params[idx], inferredArgumentType(argType), inferred);
+  }
+}
+
 export function instantiateGenericInterface(
   ctx: CheckerContext,
   it: InterfaceType,
@@ -1526,13 +1555,7 @@ export function instantiateGenericInterface(
   let ctor = it.constructors[ctorKey];
   let preInferFlow = ctx.currentFlow;
   let inferred = new Map<TypeParameterType, Type>();
-  var ai = 0;
-  while (ai < args.length && ai < ctor.parameters.length) {
-    let paramType = ctor.parameters[ai];
-    let argType = checkExpression(ctx, args[ai], null);
-    inferTypeArg(paramType, inferredArgumentType(argType), inferred);
-    ai += 1;
-  }
+  inferConstructorTypeArgs(ctx, typeParams, ctor.parameters, args, inferred);
   ctx.setFlow(preInferFlow);
 
   // The context's type arguments for what the arguments left open —
