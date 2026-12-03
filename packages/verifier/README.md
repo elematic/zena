@@ -208,13 +208,16 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   read of `other.count` gives 0 if `other` is `counter` and what it
   held before if not. A clause that needs them to be two objects has to
   say so: `requires (counter !== other)`.
-- **A call forgets the mutable fields.** The callee may write any of
-  them, to any object. What is known after the call is what the callee
-  ensures. An immutable field is never forgotten.
+- **A call forgets the mutable fields its callee may write**, for every
+  object. Those are the fields the callee's body assigns and the ones
+  the functions it calls may write. A call through a function value or
+  an interface, and a call of a function outside the program, may write
+  any field. What is known of a forgotten field after the call is what
+  the callee ensures. An immutable field is never forgotten.
 - **A loop forgets the fields it may write**, as it does its variables,
   and an invariant says what stays true of them. An invariant about a
   field is proved by induction like any other. A call inside the loop
-  makes that every mutable field.
+  adds what its callee may write.
 - **A new object's fields are what the constructor's declaration gives
   them.** After `new Counter(3, 10)` the count is 3 and the limit 10,
   since the constructor is declared `new(this.count, this.limit);`.
@@ -250,8 +253,12 @@ report says when that may be the case.
 - **A record's fields**, which are read by a call through a table.
 - **A field that is not an `i32`, an `i64` or a reference**: a float, a
   field of a narrow integer type.
-- **Which fields a call leaves alone.** Every call forgets every
-  mutable field, also a call of a function that writes nothing.
+- **Which objects a call writes.** A call that may write a field
+  forgets it for every object, also for an object the callee cannot
+  reach.
+- **What a call through an interface or a function value leaves
+  alone**: nothing, until a member can be declared to write nothing
+  (`docs/design/pure-functions.md`).
 - **That two references are two objects**, unless a clause says so. A
   new object is not known to differ from the ones there were.
 - **Array elements, strings, floats.**

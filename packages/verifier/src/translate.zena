@@ -36,7 +36,6 @@ import {
   IrBody,
   IrClauseCheck,
   IrOp,
-  IrRefField,
   IrRefFunc,
   IrRefType,
   isIrTerminator
@@ -53,6 +52,7 @@ import {
 } from 'compiler/codegen/wasm';
 import {WasmField, WasmFunction, WasmStruct} from 'compiler/codegen/wasm-module';
 import {Sort, Term, Terms} from 'zena-lang:smt';
+import {FieldSet, WriteBounds, fieldOf} from './writes.zena';
 
 /**
  * How many bits the bit-vector that stands for a reference has. Nothing
@@ -155,12 +155,16 @@ export final class Translation {
  * `requires` of the callee is a check at the call, and what the callee
  * ensures is supposed after it. Without them, or for a callee that is
  * not among them, a call's result is an unknown.
+ *
+ * `bounds` says which fields a call of each function may write
+ * (`./writes.zena`). Without it a call may write any mutable field.
  */
 export function translate(
   body: IrBody,
   bodies: HashMap<WasmFunction, IrBody> | null = null,
+  bounds: WriteBounds | null = null,
 ): Translation {
-  return new Translator(body, bodies, null).run();
+  return new Translator(body, bodies, null, bounds).run();
 }
 
 /**
@@ -263,18 +267,6 @@ function termWidth(type: ValType | null) {
 /** 32 or 64 for a value of `body` of an integer type, and 0 for any other. */
 function widthIn(body: IrBody, value: i32) {
   return integerWidth(body.resultType(value));
-}
-
-/** The field a `struct_get` or `struct_set` names, or null when its struct has none of that name. */
-function fieldOf(body: IrBody, inst: i32): WasmField | null {
-  let reference = body.refTable[body.b[inst]];
-  if (reference is IrRefField) {
-    let index = reference.owner.fieldIndexByName(reference.fieldName);
-    if (index >= 0) {
-      return reference.owner.fields[index];
-    }
-  }
-  return null;
 }
 
 /** The struct a `struct_new` makes, or null when it is not known. */
@@ -479,6 +471,8 @@ final class Translator {
   #result: Translation;
   /** The bodies of the functions this one may call, or null to know no callee. */
   #bodies: HashMap<WasmFunction, IrBody> | null;
+  /** What a call of each function may write, or null when a call may write anything. */
+  #bounds: WriteBounds | null;
   /** Set when this body is a callee's, translated for one call of it. */
   #view: CalleeView | null;
   /** The formulas of each recorded clause check, by its `br_if`. */
@@ -546,11 +540,17 @@ final class Translator {
   /** The block being translated. */
   var #block = 0;
 
-  new(body: IrBody, bodies: HashMap<WasmFunction, IrBody> | null, view: CalleeView | null)
+  new(
+    body: IrBody,
+    bodies: HashMap<WasmFunction, IrBody> | null,
+    view: CalleeView | null,
+    bounds: WriteBounds | null = null
+  )
     : #body = body,
       #terms = view?.terms ?? new Terms(),
       #result = new Translation(this.#terms),
       #bodies = bodies,
+      #bounds = bounds,
       #view = view,
       #isFailure = new FixedArray<boolean>(body.blocks.length, false),
       #isLoopHeader = new FixedArray<boolean>(body.blocks.length, false),
@@ -1039,21 +1039,32 @@ final class Translator {
 
   /**
    * By field number: whether a turn of `loop` may write the field. A
-   * store and an allocation write the fields they name. A call may write
-   * any field, and so may whatever runs while the function is suspended
-   * or before an exception is caught.
+   * store and an allocation write the fields they name, and a call what
+   * its callee's bound says. A call with no bound may write any field,
+   * and so may whatever runs while the function is suspended or before
+   * an exception is caught.
    */
   #loopWrites(loop: Loop): FixedArray<boolean> {
     let body = this.#body;
-    let written = new FixedArray<boolean>(this.#fields.length, false);
+    let fields = this.#fields;
+    let written = new FixedArray<boolean>(fields.length, false);
     for (var block = 0; block < body.blocks.length; block += 1) {
       if (!loop.isMember[block]) {
         continue;
       }
       for (let inst in body.blocks[block].insts) {
         let op = body.op(inst);
+        let bound = if (op == IrOp.call) this.#boundOf(inst) else null;
+        if (bound != null) {
+          for (var number = 0; number < fields.length; number += 1) {
+            if (bound.mayWrite(fields[number])) {
+              written[number] = true;
+            }
+          }
+          continue;
+        }
         if (isCall(op) || op == IrOp.yield_ || op == IrOp.await_ || op == IrOp.try_br) {
-          return new FixedArray<boolean>(this.#fields.length, true);
+          return new FixedArray<boolean>(fields.length, true);
         }
         if (op == IrOp.struct_set) {
           let field = fieldOf(body, inst);
@@ -1077,23 +1088,46 @@ final class Translator {
     return written;
   }
 
-  /** Forgets what the mutable fields hold: something ran that may have written any of them. */
-  #forgetHeap(): void {
-    this.#heap = this.#forgottenHeap();
+  /**
+   * Forgets what the mutable fields hold: something ran that may have
+   * written them. With `written`, only the fields in it are forgotten.
+   */
+  #forgetHeap(written: FieldSet | null = null): void {
+    this.#heap = this.#forgottenHeap(written);
   }
 
-  /** The heap with a new unknown array for each mutable field. */
-  #forgottenHeap(): FixedArray<Term> {
+  /**
+   * The heap with a new unknown array for each mutable field, or for
+   * each one in `written` when that is given.
+   */
+  #forgottenHeap(written: FieldSet | null = null): FixedArray<Term> {
     let fields = this.#fields;
     let heap = new FixedArray<Term>(fields.length, 0 as Term);
     for (var number = 0; number < fields.length; number += 1) {
-      heap[number] = if (fields[number].isMutable) {
+      let field = fields[number];
+      heap[number] = if (field.isMutable && (written == null || written.mayWrite(field))) {
         this.#unknownArray(number, this.#block)
       } else {
         this.#heap[number]
       };
     }
     return heap;
+  }
+
+  /**
+   * What the callee of a `call` may have written when the call returns,
+   * or null when that is not known and it may be any field.
+   */
+  #boundOf(inst: i32): FieldSet | null {
+    let bounds = this.#bounds;
+    let callee = this.#calleeOf(inst);
+    if (bounds == null || callee == null) {
+      return null;
+    }
+    if (let (true, bound) = bounds.of(callee)) {
+      return bound.returning;
+    }
+    return null;
   }
 
   /** The mutable fields' arrays, by field, for a callee's view. */
@@ -1301,10 +1335,11 @@ final class Translator {
   #translateCall(inst: i32, reached: Term): Term {
     let body = this.#body;
     let terms = this.#terms;
-    // The callee may write any mutable field. What its clauses say of
-    // the fields is said of the heap before the call and the one after.
+    // The callee may write the mutable fields in its bound, or any of
+    // them when it has none. What its clauses say of the fields is said
+    // of the heap before the call and the one after.
     let heapBefore = this.#heapByField();
-    this.#forgetHeap();
+    this.#forgetHeap(this.#boundOf(inst));
     let callee = this.#calleeOf(inst);
     if (callee == null) {
       return reached;

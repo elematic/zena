@@ -25,6 +25,7 @@ import {columnAt, lineAt} from 'compiler/line-index';
 import {Answer, SmtSolver, signed} from 'zena-lang:smt';
 import {ClauseCheck, Question, Stage, Translation, translate} from './translate.zena';
 import {Term} from 'zena-lang:smt';
+import {WriteBounds} from './writes.zena';
 
 /** What the verifier found out about a clause. */
 export enum Verdict {
@@ -291,9 +292,15 @@ export final class Verifier implements LoweredBodySink {
 
   #verifyWaiting(): void {
     let waiting = this.#waiting;
+    if (waiting.length == 0) {
+      return;
+    }
+    // Every body of the compile is at hand by now, which a function's
+    // bound needs: it takes in the bounds of the functions it calls.
+    let bounds = new WriteBounds(this.#bodies);
     for (let {name, body} in waiting) {
       try {
-        this.#verify(name, body);
+        this.#verify(name, body, bounds);
       } catch (error) {
         this.#skipped.push(new Skipped(name, error.message));
       }
@@ -301,8 +308,8 @@ export final class Verifier implements LoweredBodySink {
     waiting.clear();
   }
 
-  #verify(name: String, body: IrBody): void {
-    let translation = translate(body, this.#bodies);
+  #verify(name: String, body: IrBody, bounds: WriteBounds): void {
+    let translation = translate(body, this.#bodies, bounds);
     if (translation.checks.length == 0) {
       return;
     }

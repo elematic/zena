@@ -1,0 +1,251 @@
+/**
+ * Which fields a call of a function may write.
+ *
+ * After a call, what the verifier knew of a mutable field holds only if
+ * the callee could not have written the field
+ * (docs/design/verifier.md, "What a call may write"). `WriteBounds`
+ * reads the bodies of one compile and gives each function a bound: the
+ * fields its own `struct_set`s name, and the bounds of the functions it
+ * calls. A function that calls through a function value or a table, or
+ * calls a function whose body is not at hand, may write any field.
+ *
+ * A bound comes from the callee's body, and not from anything the callee
+ * declares. So a proof may rest on a body in another function, and an
+ * edit there can undo it. The design accepts that for a call of one
+ * known function.
+ *
+ * ```zena
+ * let bounds = new WriteBounds(bodies);
+ * if (let (true, bound) = bounds.of(callee)) {
+ *   bound.returning.mayWrite(field);
+ * }
+ * ```
+ */
+
+import {HashMap} from 'zena:collections';
+import {IrBody, IrOp, IrRefField, IrRefFunc} from 'compiler/codegen/ir/ir';
+import {WasmField, WasmFunction} from 'compiler/codegen/wasm-module';
+
+/** The field a `struct_get` or `struct_set` names, or null when its struct has none of that name. */
+export function fieldOf(body: IrBody, inst: i32): WasmField | null {
+  let reference = body.refTable[body.b[inst]];
+  if (reference is IrRefField) {
+    let index = reference.owner.fieldIndexByName(reference.fieldName);
+    if (index >= 0) {
+      return reference.owner.fields[index];
+    }
+  }
+  return null;
+}
+
+/** A set of fields, or every field. */
+export final class FieldSet {
+  /** Whether every field is in the set. */
+  var(#isAll) isAll = false;
+  /** The fields in the set, when it is not every field. A `WasmField` has no hash, and a set is small. */
+  #fields = new GrowableArray<WasmField>();
+
+  mayWrite(field: WasmField): boolean {
+    if (this.#isAll) {
+      return true;
+    }
+    for (let known in this.#fields) {
+      if (known === field) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Adds a field. Returns whether the set grew. */
+  add(field: WasmField): boolean {
+    if (this.mayWrite(field)) {
+      return false;
+    }
+    this.#fields.push(field);
+    return true;
+  }
+
+  /** Makes the set every field. Returns whether it grew. */
+  addAll(): boolean {
+    if (this.#isAll) {
+      return false;
+    }
+    this.#isAll = true;
+    return true;
+  }
+
+  /** Adds the fields of `other`. Returns whether the set grew. */
+  addSet(other: FieldSet): boolean {
+    if (other.#isAll) {
+      return this.addAll();
+    }
+    var grew = false;
+    for (let field in other.#fields) {
+      if (this.add(field)) {
+        grew = true;
+      }
+    }
+    return grew;
+  }
+}
+
+/** What a call of one function may write. */
+export final class WriteBound {
+  /**
+   * What it may have written when it returns. This is what a caller
+   * forgets where the call is followed by the next instruction.
+   */
+  returning = new FieldSet();
+  /**
+   * What it may have written when it returns or throws. A function that
+   * catches what a callee throws goes on after writes the callee made on
+   * a path that did not return.
+   */
+  leaving = new FieldSet();
+  /** The functions it calls from a block that can reach a return, and from any block. */
+  calleesReturning = new GrowableArray<WasmFunction>();
+  calleesLeaving = new GrowableArray<WasmFunction>();
+  /** Whether the body catches an exception anywhere. */
+  var catches = false;
+}
+
+/** The bounds of the functions of one compile. */
+export final class WriteBounds {
+  #bounds = new HashMap<WasmFunction, WriteBound>();
+
+  new(bodies: HashMap<WasmFunction, IrBody>) {
+    for (let {key, value} in bodies) {
+      this.#bounds[key] = ownWrites(value);
+    }
+    // A bound takes in its callees' bounds until none grows. The sets
+    // only grow and there are finitely many fields, so this ends.
+    var grew = true;
+    while (grew) {
+      grew = false;
+      for (let {value} in this.#bounds) {
+        let bound = value;
+        for (let callee in bound.calleesLeaving) {
+          if (this.#take(bound.leaving, callee, false)) {
+            grew = true;
+          }
+        }
+        for (let callee in bound.calleesReturning) {
+          // A body that catches goes on to return after a callee threw.
+          if (this.#take(bound.returning, callee, bound.catches)) {
+            grew = true;
+          }
+        }
+      }
+    }
+  }
+
+  /** The bound of a function, when its body was among the bodies given. */
+  of(func: WasmFunction): inline (true, WriteBound) | (false, _) {
+    return this.#bounds.get(func);
+  }
+
+  /** Adds to `into` what a call of `callee` may write. Returns whether `into` grew. */
+  #take(into: FieldSet, callee: WasmFunction, whenLeaving: boolean): boolean {
+    if (let (true, bound) = this.#bounds.get(callee)) {
+      return into.addSet(if (whenLeaving) bound.leaving else bound.returning);
+    }
+    // No body: an import, or a function the compile did not lower.
+    return into.addAll();
+  }
+}
+
+/** A body's own writes and calls, before its callees' are taken in. */
+function ownWrites(body: IrBody): WriteBound {
+  let bound = new WriteBound();
+  let returns = blocksThatReturn(body);
+  for (var block = 0; block < body.blocks.length; block += 1) {
+    for (let inst in body.blocks[block].insts) {
+      let op = body.op(inst);
+      if (op == IrOp.try_br) {
+        bound.catches = true;
+      } else if (op == IrOp.struct_set) {
+        let field = fieldOf(body, inst);
+        if (field == null) {
+          bound.leaving.addAll();
+          if (returns[block]) {
+            bound.returning.addAll();
+          }
+        } else {
+          bound.leaving.add(field);
+          if (returns[block]) {
+            bound.returning.add(field);
+          }
+        }
+      } else if (op == IrOp.call_ref || op == IrOp.ret_call_ref) {
+        // What runs is not known.
+        bound.leaving.addAll();
+        if (returns[block]) {
+          bound.returning.addAll();
+        }
+      } else if (op == IrOp.call || op == IrOp.ret_call) {
+        let reference = body.refTable[body.b[inst]];
+        if (reference is IrRefFunc) {
+          addCallee(bound.calleesLeaving, reference.target);
+          if (returns[block]) {
+            addCallee(bound.calleesReturning, reference.target);
+          }
+        } else {
+          bound.leaving.addAll();
+          if (returns[block]) {
+            bound.returning.addAll();
+          }
+        }
+      }
+    }
+  }
+  return bound;
+}
+
+function addCallee(callees: GrowableArray<WasmFunction>, callee: WasmFunction): void {
+  if (!callees.contains(callee)) {
+    callees.push(callee);
+  }
+}
+
+/**
+ * By block: whether some path from the block ends in a return. A block
+ * that only leads to a throw or a trap, as the block that reports a
+ * failed clause does, writes nothing a caller goes on after.
+ */
+function blocksThatReturn(body: IrBody): FixedArray<boolean> {
+  let count = body.blocks.length;
+  let returns = new FixedArray<boolean>(count, false);
+  let predecessors = new GrowableArray<GrowableArray<i32>>();
+  for (var block = 0; block < count; block += 1) {
+    predecessors.push(new GrowableArray<i32>());
+  }
+  let waiting = new GrowableArray<i32>();
+  for (var block = 0; block < count; block += 1) {
+    let insts = body.blocks[block].insts;
+    if (insts.length == 0) {
+      continue;
+    }
+    let terminator = insts[insts.length - 1];
+    let op = body.op(terminator);
+    if (
+      op == IrOp.ret || op == IrOp.ret_multi || op == IrOp.ret_call || op == IrOp.ret_call_ref
+    ) {
+      returns[block] = true;
+      waiting.push(block);
+    }
+    for (let successor in body.successors(terminator)) {
+      predecessors[successor.target].push(block);
+    }
+  }
+  while (waiting.length > 0) {
+    let block = waiting.pop();
+    for (let predecessor in predecessors[block]) {
+      if (!returns[predecessor]) {
+        returns[predecessor] = true;
+        waiting.push(predecessor);
+      }
+    }
+  }
+  return returns;
+}
