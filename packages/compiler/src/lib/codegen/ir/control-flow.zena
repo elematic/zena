@@ -2255,15 +2255,19 @@ function emitDispose(cx: LoweringContext, value: i32, ownerClass: ClassType) {
   let receiver = cx.conformToSlot(value, sig.params[0], 'dispose receiver type');
   let args = growable<i32>([receiver]);
 
-  if (!cx.exactValues.has(value) &&
-      cx.memberProvidedBySubclass(classInfo, member)) {
+  let isExact = cx.exactValues.has(value);
+  // A client's subclass can override the release of an open class,
+  // unless the value's class is known exactly (`IrSources.calls`).
+  let first = if (isExact) -1 else cx.callSiteStart(ct, member);
+  if (!isExact && cx.memberProvidedBySubclass(classInfo, member)) {
     if (cx.vtableSlotIndex(classInfo, member) < 0) {
       bail(cx, 'overridden dispose without vtable slot');
     }
     cx.lowerVtableCall(receiver, classInfo, member, sig, args, null);
-    return;
+  } else {
+    cx.b.callFunc(cx.b.addRef(new IrRefFunc(method)), args, null);
   }
-  cx.b.callFunc(cx.b.addRef(new IrRefFunc(method)), args, null);
+  cx.noteCallSite(first, null, member, method, ct, args, noValues());
 }
 
 /**

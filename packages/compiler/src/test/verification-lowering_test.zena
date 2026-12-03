@@ -270,17 +270,43 @@ async function loweredPackage(source: String): Future<Collector> {
 
 /** The bank's accounts, which a client can extend, and functions that use them. */
 let bankSource = `
-export class Account {
+import { Disposable } from 'zena:core';
+
+export class Account implements Stringable {
   var balance: i32 = 0;
   var title: String | null = null;
 
   fee(amount: i32): i32 {
     return 1;
   }
+
+  operator +(amount: i32): i32 {
+    return this.balance + amount;
+  }
+
+  [Stringable.toString](): String {
+    return 'account';
+  }
 }
 
 export function charge(account: Account, amount: i32): i32 {
   return account.fee(amount) + amount;
+}
+
+export function plus(account: Account, amount: i32): i32 {
+  return account + amount;
+}
+
+export function label(account: Account): String {
+  return \`\${account}\`;
+}
+
+export class Guard implements Disposable {
+  [Disposable.dispose](): void {}
+}
+
+export function close(guard: Guard): void {
+  using held = guard;
 }
 
 export function deposit(account: Account, amount: i32): void {
@@ -317,7 +343,7 @@ function sitesOf(body: IrBody) {
 function callsOf(body: IrBody) {
   let calls = new Array<String>();
   for (let site in sourcesOf(body).calls) {
-    calls.push(`call ${site.receiverClass.name}.${site.method.methodName ?? '?'}`);
+    calls.push(`call ${site.receiverClass.name}.${site.key}`);
   }
   return calls;
 }
@@ -1161,6 +1187,18 @@ export function run(): i32 {
     equal(site.args.length, 2);
     equal(site.results.length, 1);
     isTrue(site.method.node != null, "the method's declaration is known");
+
+    // A class's operator, a template's `:toString`, and the `dispose` a
+    // `using` makes are calls of the class's methods too.
+    for (let {name, call} in [
+      {name: 'plus', call: 'call Account.+'},
+      {name: 'label', call: 'call Account.:toString'},
+      {name: 'close', call: 'call Guard.:dispose'},
+    ]) {
+      let body = collector.only(name);
+      equal(joined(callsOf(body)), call, name);
+      expectCallShape(body, sourcesOf(body).calls[0]);
+    }
   });
 
   test("records no access a client's subclass cannot change", async () => {
@@ -1285,9 +1323,21 @@ export class FeeAccount extends Account {
   fee(amount: i32): i32 {
     return amount;
   }
+
+  operator +(amount: i32): i32 {
+    return amount;
+  }
+
+  [Stringable.toString](): String {
+    return 'fee account';
+  }
+}
+
+export class LoudGuard extends Guard {
+  [Disposable.dispose](): void {}
 }
 `);
-    for (let name in ['deposit', 'add', 'name', 'balanceOf', 'charge']) {
+    for (let name in ['deposit', 'add', 'name', 'balanceOf', 'charge', 'plus', 'label', 'close']) {
       let before = plain.only(name);
       let after = overridden.only(name);
       // Here the accesses and calls dispatch through the vtable.
@@ -1313,7 +1363,7 @@ export function open(): i32 {
   return account.balance;
 }
 `);
-    for (let name in ['deposit', 'add', 'name', 'charge', 'open']) {
+    for (let name in ['deposit', 'add', 'name', 'charge', 'plus', 'label', 'close', 'open']) {
       equal(sitesOf(collector.only(name)).length, 0);
       equal(callsOf(collector.only(name)).length, 0);
     }

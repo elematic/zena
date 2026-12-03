@@ -38,7 +38,7 @@ import {
   getClassInterfaceKey, getClassKey, getClassMethodKey, getInterfaceKey,
   getSignatureKey, ClassKey, InterfaceKey, unwrapAliases,
 } from '../codegen-utils.zena';
-import { IrRefField, IrRefFunc, IrRefGlobal, IrRefType } from './ir.zena';
+import { IrCallSite, IrRefField, IrRefFunc, IrRefGlobal, IrRefType, IrSources } from './ir.zena';
 import { IrBuilder } from './builder.zena';
 import {
   GuardKind, accessorOverriddenIn, memberProvidedIn, vtableSlotIn, refConformsTo,
@@ -666,6 +666,38 @@ export final class LoweringContext {
           if (answer) 1 else 0);
     }
     return answer;
+  }
+
+  /**
+   * The id the next instruction gets, when a call of the method `key` on
+   * a value of `ct` is one a client's subclass could make run another
+   * body and the body records it (`IrSources.calls`); otherwise -1. The
+   * receiver and the arguments are made before it.
+   */
+  callSiteStart(ct: ClassType, key: String): i32 {
+    let world = this.wasm.openWorld;
+    if (world == null || this.b.body.sources == null) {
+      return -1;
+    }
+    if (!world.isOpenMethod(ct, key)) {
+      return -1;
+    }
+    return this.b.body.instCount();
+  }
+
+  /**
+   * Records the call that `callSiteStart` returned `first` for, whose
+   * instructions are the ones made since. `access` defaults to the node
+   * lowering is working on.
+   */
+  noteCallSite(first: i32, access: Node | null, key: String, method: WasmFunction,
+      ct: ClassType, args: GrowableArray<i32>, results: GrowableArray<i32>): void {
+    if (first < 0) {
+      return;
+    }
+    let sources = this.b.body.sources as IrSources;
+    sources.calls.push(new IrCallSite(access ?? this.b.sourceNode, key, method, ct,
+        args, results, first, this.b.body.instCount() - 1));
   }
 
   /**
@@ -1422,56 +1454,8 @@ export final class LoweringContext {
     let slotName = if (chosenFt != null) opMember + getSignatureKey(chosenFt) else opMember;
     let fromValue = if (leftCt.isExtension) null else this.classTypeOfValue(left);
     let recvCt = fromValue ?? leftCt;
-    let method = this.resolveDevirtualizedMethod(recvCt, slotName);
-    if (method != null) {
-      let sig = method.signature;
-      if (sig.params.length != 2 || sig.returns.length != 1) {
-        this.fail('operator method shape');
-      }
-      let recv = this.coerceTo(left, sig.params[0]);
-      let arg = this.coerceTo(right, sig.params[1]);
-      let funcRef = this.b.addRef(new IrRefFunc(method));
-      let args = growable<i32>([recv, arg]);
-      return this.b.callFunc(funcRef, args, sig.returns[0]);
-    }
-    // Overridden operators dispatch through the class vtable like any
-    // other overridden method (member-lookup.md §5.5 — operators fold
-    // into method resolution). The slot signature is the statically
-    // resolved member's.
-    var resolvedOpt: WasmFunction | null = null;
-    var currClass: ClassType | null = recvCt;
-    while (currClass != null && resolvedOpt == null) {
-      var g: ClassType | null = currClass;
-      while (g != null && resolvedOpt == null) {
-        let key = getClassMethodKey(getClassKey(g), slotName);
-        if (let (true, m) = this.wasm.classMethodMap.get(key)) {
-          resolvedOpt = m;
-        }
-        g = g.genericSource;
-      }
-      currClass = currClass.superType;
-    }
-    if (resolvedOpt == null) {
-      this.fail('operator dispatch');
-    }
-    let resolvedM = resolvedOpt;
-    let vsig = resolvedM.signature;
-    if (vsig.params.length != 2 || vsig.returns.length != 1) {
-      this.fail('operator method shape');
-    }
-    let infoOpt = if (let (true, info) = this.wasm.classInfos.get(getClassKey(recvCt))) info else null;
-    if (infoOpt == null) {
-      this.fail('operator dispatch');
-    }
-    let classInfo = infoOpt;
-    if (this.vtableSlotIndex(classInfo, slotName) < 0) {
-      this.fail('operator dispatch');
-    }
-    let vrecv = this.coerceTo(left, vsig.params[0]);
-    let varg = this.coerceTo(right, vsig.params[1]);
-    let vargs = growable<i32>([vrecv, varg]);
-    return this.lowerVtableCall(vrecv, classInfo, slotName, vsig,
-        vargs, vsig.returns[0]);
+    return this.#callOperatorMember(opMember, slotName, recvCt,
+        growable<i32>([left, right]), 'operator');
   }
 
   /**
@@ -1483,48 +1467,64 @@ export final class LoweringContext {
     let slotName = if (chosenFt != null) opMember + getSignatureKey(chosenFt) else opMember;
     let fromValue = if (operandCt.isExtension) null else this.classTypeOfValue(operand);
     let recvCt = fromValue ?? operandCt;
+    return this.#callOperatorMember(opMember, slotName, recvCt,
+        oneValue(operand), 'unary operator');
+  }
+
+  /**
+   * A call of the class operator member `opMember` (`slotName` names an
+   * overload's slot) of `recvCt` on `operands`, the receiver first. It is
+   * direct when no subclass in the compile overrides the slot, and
+   * otherwise goes through the class vtable like any other overridden
+   * method (member-lookup.md §5.5: operators fold into method
+   * resolution), with the statically resolved member's signature. The
+   * operands are converted to the signature before the call, which is
+   * all a client's subclass can change (`IrSources.calls`).
+   */
+  #callOperatorMember(opMember: String, slotName: String, recvCt: ClassType,
+      operands: GrowableArray<i32>, what: String): i32 {
     let method = this.resolveDevirtualizedMethod(recvCt, slotName);
-    if (method != null) {
-      let sig = method.signature;
-      if (sig.params.length != 1 || sig.returns.length != 1) {
-        this.fail('unary operator method shape');
-      }
-      let recv = this.coerceTo(operand, sig.params[0]);
-      let funcRef = this.b.addRef(new IrRefFunc(method));
-      return this.b.callFunc(funcRef, oneValue(recv), sig.returns[0]);
-    }
-    var resolvedOpt: WasmFunction | null = null;
+    var declared = method;
     var currClass: ClassType | null = recvCt;
-    while (currClass != null && resolvedOpt == null) {
+    while (currClass != null && declared == null) {
       var g: ClassType | null = currClass;
-      while (g != null && resolvedOpt == null) {
+      while (g != null && declared == null) {
         let key = getClassMethodKey(getClassKey(g), slotName);
         if (let (true, m) = this.wasm.classMethodMap.get(key)) {
-          resolvedOpt = m;
+          declared = m;
         }
         g = g.genericSource;
       }
       currClass = currClass.superType;
     }
-    if (resolvedOpt == null) {
-      this.fail('unary operator dispatch');
+    if (declared == null) {
+      this.fail(`${what} dispatch`);
     }
-    let resolvedM = resolvedOpt;
-    let vsig = resolvedM.signature;
-    if (vsig.params.length != 1 || vsig.returns.length != 1) {
-      this.fail('unary operator method shape');
+    let resolved = declared;
+    let sig = resolved.signature;
+    if (sig.params.length != operands.length || sig.returns.length != 1) {
+      this.fail(`${what} method shape`);
     }
-    let infoOpt = if (let (true, info) = this.wasm.classInfos.get(getClassKey(recvCt))) info else null;
-    if (infoOpt == null) {
-      this.fail('unary operator dispatch');
+    var classInfo: ClassCodegenInfo | null = null;
+    if (method == null) {
+      classInfo = if (let (true, info) = this.wasm.classInfos.get(getClassKey(recvCt))) info else null;
+      if (classInfo == null || this.vtableSlotIndex(classInfo, slotName) < 0) {
+        this.fail(`${what} dispatch`);
+      }
     }
-    let classInfo = infoOpt;
-    if (this.vtableSlotIndex(classInfo, slotName) < 0) {
-      this.fail('unary operator dispatch');
+    let args = new GrowableArray<i32>();
+    for (var index = 0; index < operands.length; index += 1) {
+      args.push(this.coerceTo(operands[index], sig.params[index]));
     }
-    let vrecv = this.coerceTo(operand, vsig.params[0]);
-    return this.lowerVtableCall(vrecv, classInfo, slotName, vsig,
-        oneValue(vrecv), vsig.returns[0]);
+    let first = this.callSiteStart(recvCt, opMember);
+    let result = if (method != null) {
+      this.b.callFunc(this.b.addRef(new IrRefFunc(method)), args, sig.returns[0])
+    } else {
+      this.lowerVtableCall(args[0], classInfo as ClassCodegenInfo, slotName, sig,
+          args, sig.returns[0])
+    };
+    this.noteCallSite(first, null, opMember, resolved, recvCt, args, oneValue(result));
+    return result;
   }
 
   /** Symbols assigned anywhere inside `node` that are locals in scope. */

@@ -48,7 +48,7 @@ import {
   typeToValType, typeToValTypeWithSub, eraseTypeParameters, substituteTypeParamsInClassContext, substituteTypeParamsInFunctionContext, InlineLayout, inlineLayoutOf, inlineParamLayoutOf, inlineRecordParamOf, inlineRecordResultOf, getInterfaceTypeParameters, substituteTypeParamsInCodegen, nestedInlineTuple, nestedInlineRecord, nestedInlineUnion, inlineRecordUnionMembers, flattenInlineTuple, recordFieldsTuple, recordFieldNames, inlineRecordFieldsLayout, boxedRecordWithFields, boxedFieldType, pathIndex, getClosureStruct, getClosureKey, getNonNullableType, recordWasmFields, sortedOptionalNames, interfaceCallSlotName,
 } from '../type-mapping.zena';
 
-import { IrBody, IrCallSite, IrOp, IrRefFunc, IrRefGlobal, IrRefType, IrRefField, IrRefTag, IrSources, IrOldValue, IrMemberSite } from './ir.zena';
+import { IrBody, IrOp, IrRefFunc, IrRefGlobal, IrRefType, IrRefField, IrRefTag, IrSources, IrOldValue, IrMemberSite } from './ir.zena';
 import {
   getClassKey, getClassMethodKey, getClassPrivateFieldKey, getMemberRootClass, getInterfaceKey, InterfaceKey, getInterfaceConstructorBaseName, getClosureSpecializationKey, getSignatureKey, ClassKey, getTypeKeyForSpecialization, getTypeUniqueKey, collectMixinFields, findMixinDeclaration, mixinScopeOfNode, MixinKey, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getOverloadedFunctionKey, parseFloatLiteral, parseI32WithHex, parseI64OrU64Literal, unwrapAliases, isPresentWordName, presentWordCount, presentWordName,
 } from '../codegen-utils.zena';
@@ -10353,7 +10353,7 @@ export final class FunctionLowerer {
     // about this compile's subclasses: from here to the call's last
     // instruction is what another program can lower differently. A
     // receiver whose class is known exactly dispatches in no program.
-    let first = if (receiverIsExact) -1 else this.#callSiteStart(ct, propName);
+    let first = if (receiverIsExact) -1 else this.#cx().callSiteStart(ct, propName);
     if (sig.returns.length > 1) {
       for (let r in sig.returns) {
         this.#requireSupported(r, 'method result type');
@@ -10363,7 +10363,7 @@ export final class FunctionLowerer {
       } else {
         this.b.callFuncMulti(this.b.addRef(new IrRefFunc(method)), args, sig.returns)
       };
-      this.#noteCallSite(first, call, method, ct, args, projs);
+      this.#cx().noteCallSite(first, call, propName, method, ct, args, projs);
       let outs = multiOut as GrowableArray<i32>;
       this.#pushMultiResults(call, projs, outs);
       return projs[0];
@@ -10389,38 +10389,8 @@ export final class FunctionLowerer {
       }
     }
     let results = if (resultType != null) growable<i32>([result]) else new GrowableArray<i32>();
-    this.#noteCallSite(first, call, method, ct, args, results);
+    this.#cx().noteCallSite(first, call, propName, method, ct, args, results);
     return result;
-  }
-
-  /**
-   * The id the next instruction gets, when a call of the method `key` on
-   * a value of `ct` is one a client's subclass could make run another
-   * body and the body records it (`IrSources.calls`); otherwise -1.
-   */
-  #callSiteStart(ct: ClassType, key: String): i32 {
-    let world = this.wasm.openWorld;
-    if (world == null || this.b.body.sources == null) {
-      return -1;
-    }
-    if (!world.isOpenMethod(ct, key)) {
-      return -1;
-    }
-    return this.b.body.instCount();
-  }
-
-  /**
-   * Records the call that `#callSiteStart` returned `first` for, whose
-   * instructions are the ones made since.
-   */
-  #noteCallSite(first: i32, call: CallExpression, method: WasmFunction,
-      ct: ClassType, args: GrowableArray<i32>, results: GrowableArray<i32>): void {
-    if (first < 0) {
-      return;
-    }
-    let sources = this.b.body.sources as IrSources;
-    sources.calls.push(new IrCallSite(call, method, ct, args, results, first,
-        this.b.body.instCount() - 1));
   }
 
   /**
