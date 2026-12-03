@@ -99,6 +99,18 @@ Executable permissions on cached output files are recorded in the manifest and r
 
 A dependency contributes the digest of its _outputs_ to dependents' cache keys rather than its input fingerprint, giving early cutoff when a dependency reruns and produces identical outputs.
 
+### Caching Native Binaries Across Worktrees
+
+Zebra can cache compiled Rust and other native binaries across linked Git worktrees through `<git-common-dir>/zebra-cache/` so worktrees with unchanged sources restore the binary without running Cargo or populating `target/<profile>/deps/`.
+
+Sharing Cargo's own `target/` directory (`CARGO_TARGET_DIR` or `CARGO_BUILD_BUILD_DIR`) across worktrees is unsafe under Cargo's default modification-time freshness checks. Cargo writes workspace-relative source paths into `.fingerprint` files and treats an artifact as fresh when `mtime(source) <= mtime(invoked.timestamp)`. Suppose Worktree A builds at `t = 10` and Worktree B has a different version of `src/main.rs` whose modification time is `t = 5` (common after `git worktree add` or switching branches). Cargo in Worktree B sees `5 <= 10` and serves Worktree A's binary without recompiling. Compiler wrappers such as `sccache` share compiled crate artifacts safely across worktrees, while each worktree that invokes `cargo build` still writes its own `target/<profile>/deps/` tree on disk.
+
+Three mechanisms make Zebra-cached native binaries work across worktrees:
+
+- **Executable permissions**: Output manifests record `"executable": true` for executable files (via `zena:host/permissions`), `DiskCache` sets the executable bit on the temporary file before renaming it into place, and freshness verification checks that the permission bit still matches on disk.
+- **Local-only caching (`"cache": "local"`)**: Large native binaries can set `"cache": "local"` on a script or declarative rule (such as `"type": "rust:build"`) so `TieredCache` stores and restores them through the local or shared-worktree `DiskCache` while skipping remote caches such as GitHub Actions Cache.
+- **Relocatable asset lookup**: Because a binary built in Worktree A can be restored into Worktree B, host binaries cached this way should resolve checkout paths from the running executable's location (`current_exe()`) before falling back to compile-time paths such as `CARGO_MANIFEST_DIR`.
+
 ### GitHub Actions Remote Cache
 
 Setting `ZEBRA_CACHE=github` layers `GitHubActionsCache` behind the local `.zebra/` `DiskCache` (`TieredCache`). On a local cache miss, Zebra queries the GitHub Actions v2 `CacheService` Twirp JSON API, verifies downloaded blob `sha256` digests, populates `<pkg>/.zebra/`, and materializes outputs into the workspace. On a build step execution, Zebra writes `<pkg>/.zebra/` first and uploads the step's entry to GitHub Actions Cache (`ZEBRA_CACHE_READ_ONLY=1` disables uploads; `ZEBRA_CACHE=none` disables both local and remote caching).
