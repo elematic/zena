@@ -573,8 +573,10 @@ fn shell_auto_scrolls_and_copies_multiline_lines_without_spurious_newlines() {
             .iter()
             .find_map(|c| match c {
                 Command::Glyphs(g) => {
-                    let s = text.get(g.run).expect("live text run").content();
-                    s.contains("zenadoc.wasm").then_some((g.x + 120.0, g.y))
+                    let run = text.get(g.run).expect("live text run");
+                    let s = run.content();
+                    s.contains("zenadoc.wasm")
+                        .then_some((g.x + run.layout().width() + 4.0, g.y))
                 }
                 _ => None,
             })
@@ -652,7 +654,7 @@ fn shell_copies_banner_and_help_preserving_whitespace() {
             .find_map(|c| match c {
                 Command::Glyphs(g) => {
                     let s = text.get(g.run).expect("live text run").content();
-                    (s == "┌").then_some((g.x, g.y))
+                    s.starts_with("┌").then_some((g.x, g.y))
                 }
                 _ => None,
             })
@@ -661,8 +663,10 @@ fn shell_copies_banner_and_help_preserving_whitespace() {
             .iter()
             .find_map(|c| match c {
                 Command::Glyphs(g) => {
-                    let s = text.get(g.run).expect("live text run").content();
-                    s.contains("zenadoc").then_some((g.x + 120.0, g.y))
+                    let run = text.get(g.run).expect("live text run");
+                    let s = run.content();
+                    s.contains("zenadoc")
+                        .then_some((g.x + run.layout().width() + 4.0, g.y))
                 }
                 _ => None,
             })
@@ -788,4 +792,58 @@ fn shell_mounts_host_local_directory_natively() {
     let written = std::fs::read_to_string(temp.join("out.txt")).expect("read out.txt from host");
     assert_eq!(written, "written-from-shell\n");
     let _ = std::fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn shell_virtualizes_large_scrollback_and_retains_constant_nodes() {
+    let mut scene = shell_scene();
+
+    // Emit 120 numbered rows across two commands to build deep scrollback.
+    for batch in 0..2 {
+        let mut cmd = String::new();
+        for i in 1..=60 {
+            let idx = batch * 60 + i;
+            if i > 1 {
+                cmd.push_str(" && ");
+            }
+            cmd.push_str(&format!("echo 'vrow-{idx:03}'"));
+        }
+        run_command(&mut scene, &cmd);
+        let target = format!("vrow-{:03}", (batch + 1) * 60);
+        wait_for_joined(&mut scene, &target, &target, 15);
+        wait_for_text(&mut scene, |s| s == "[ready]", "ready after batch", 15);
+    }
+
+    let commands = frame(&mut scene);
+    let glyph_cmds = commands
+        .iter()
+        .filter(|c| matches!(c, Command::Glyphs(_)))
+        .count();
+    let total_nodes = scene.inspect_render_tree().len();
+    assert!(
+        glyph_cmds < 45,
+        "expected viewport virtualization to bound glyph runs (< 45), got {glyph_cmds}"
+    );
+    assert!(
+        total_nodes < 75,
+        "expected retained render tree nodes to stay O(viewport) (< 75), got {total_nodes}"
+    );
+
+    // Scroll back up toward the top and verify an early row renders cleanly.
+    for _ in 0..16 {
+        scene.pointer(PointerInput::Wheel {
+            x: WIDTH as f32 * 0.5,
+            y: HEIGHT as f32 * 0.5,
+            dx: 0.0,
+            dy: -200.0,
+        });
+        frame(&mut scene);
+        settle(&scene);
+    }
+    wait_for_joined(&mut scene, "vrow-001", "scrolled back up to early row", 10);
+    let scrolled_nodes = scene.inspect_render_tree().len();
+    assert!(
+        scrolled_nodes < 75,
+        "expected retained nodes after scroll-up to remain bounded (< 75), got {scrolled_nodes}"
+    );
 }

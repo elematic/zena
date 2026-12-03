@@ -61,6 +61,8 @@ pub struct Run {
     /// and the text overflows `ellipsized_at`.
     ellipsized: Option<Layout<u32>>,
     ellipsized_at: Option<f32>,
+    /// Monotonic version bumped whenever this run's shaped/broken glyphs change.
+    version: u64,
 }
 
 impl Run {
@@ -137,6 +139,7 @@ pub struct TextEngine {
     free: Vec<u32>,
     /// Physical pixels per logical pixel, applied when shaping.
     scale: f32,
+    next_version: u64,
 }
 
 impl Default for TextEngine {
@@ -153,7 +156,19 @@ impl TextEngine {
             runs: Vec::new(),
             free: Vec::new(),
             scale: 1.0,
+            next_version: 1,
         }
+    }
+
+    fn bump_version(&mut self) -> u64 {
+        let v = self.next_version;
+        self.next_version = self.next_version.wrapping_add(1).max(1);
+        v
+    }
+
+    /// Monotonic version of `id`'s currently shaped/broken layout (`0` if absent).
+    pub fn run_version(&self, id: u32) -> u64 {
+        self.get(id).map_or(0, |r| r.version)
     }
 
     /// Create a text engine pre-loaded with a bundled font.
@@ -225,6 +240,7 @@ impl TextEngine {
     }
 
     fn reshape_all(&mut self) {
+        let mut ver = self.next_version;
         for slot in self.runs.iter_mut().flatten() {
             let (layout, brushes) = shape(
                 &mut self.font_cx,
@@ -240,7 +256,10 @@ impl TextEngine {
             slot.broken_at = Some(f32::NAN);
             slot.ellipsized = None;
             slot.ellipsized_at = None;
+            slot.version = ver;
+            ver = ver.wrapping_add(1).max(1);
         }
+        self.next_version = ver;
     }
 
     /// Set the scale factor new and re-shaped runs are built at. Existing
@@ -361,10 +380,15 @@ impl TextEngine {
         slot.broken_at = Some(f32::NAN);
         slot.ellipsized = None;
         slot.ellipsized_at = None;
+        let ver = self.bump_version();
+        if let Some(slot) = self.runs.get_mut(id as usize).and_then(Option::as_mut) {
+            slot.version = ver;
+        }
     }
 
     /// Join `parts` and shape them. The result is not yet broken into lines.
     fn shaped(&mut self, parts: &[(&str, &TextStyle)], spans: &[TextSpan], flow: &Flow) -> Run {
+        let version = self.bump_version();
         let mut content = String::new();
         let mut starts = Vec::with_capacity(parts.len().max(1));
         for (text, style) in parts {
@@ -401,6 +425,7 @@ impl TextEngine {
             broken_at: Some(f32::NAN),
             ellipsized: None,
             ellipsized_at: None,
+            version,
         }
     }
 
@@ -430,8 +455,15 @@ impl TextEngine {
                 baseline: 0.0,
             };
         };
-        break_at(run, available_width);
-        measured_of(&run.layout)
+        let rebroke = break_at(run, available_width);
+        let measured = measured_of(&run.layout);
+        if rebroke {
+            let ver = self.bump_version();
+            if let Some(run) = self.runs.get_mut(id as usize).and_then(Option::as_mut) {
+                run.version = ver;
+            }
+        }
+        measured
     }
 
     /// The width `id`'s layout is currently broken at, or `None` if it is
@@ -558,8 +590,10 @@ impl TextEngine {
             }
         }
         let final_layout = build_candidate(&mut self.font_cx, &mut self.layout_cx, boundaries[lo]);
+        let ver = self.bump_version();
         if let Some(run) = self.runs.get_mut(id as usize).and_then(Option::as_mut) {
             run.ellipsized = Some(final_layout);
+            run.version = ver;
         }
     }
 
@@ -754,7 +788,7 @@ fn alignment_of(align: TextAlign) -> Alignment {
 }
 
 /// Re-break `run` if it does not already reflect `available_width`.
-fn break_at(run: &mut Run, available_width: Option<f32>) {
+fn break_at(run: &mut Run, available_width: Option<f32>) -> bool {
     let effective_width = if run.style().white_space == WhiteSpace::NoWrap {
         None
     } else {
@@ -766,12 +800,13 @@ fn break_at(run: &mut Run, available_width: Option<f32>) {
         _ => false,
     };
     if same {
-        return;
+        return false;
     }
     run.layout.break_all_lines(effective_width);
     run.layout
         .align(alignment_of(run.flow.align), AlignmentOptions::default());
     run.broken_at = effective_width;
+    true
 }
 
 fn measured_of(layout: &Layout<u32>) -> Measured {
