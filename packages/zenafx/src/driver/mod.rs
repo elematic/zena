@@ -316,13 +316,12 @@ impl DriverSession {
             height: self.height,
             scale: self.scale,
         };
-        let commands = self.scene.frame(ev);
-        let text = self.scene.text();
         let bg = self.scene.background();
-        let raster_us = {
-            let text_guard = text.lock().unwrap();
-            self.painter.draw_timed(&commands, bg, &text_guard)
-        };
+        let painter = &mut self.painter;
+        let (raster_us, commands) = self.scene.with_frame(ev, |commands, text| {
+            let raster_us = painter.draw_timed(commands, bg, text);
+            (raster_us, commands.to_vec())
+        });
         self.frame_index += 1;
         let (solves, stats) = self.scene.render_stats();
         let perf = FramePerf::from_parts(

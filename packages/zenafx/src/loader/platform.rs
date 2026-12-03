@@ -238,7 +238,7 @@ impl PlatformRuntime {
 
     /// Load and instantiate the compiled platform component at `path`.
     pub fn load(engine: &Engine, path: &Path) -> Result<Self> {
-        let component = Component::from_file(engine, path).map_err(|e| {
+        let component = super::load_component_cached(engine, path).map_err(|e| {
             anyhow!(
                 "could not load platform component from {}: {e:?}",
                 path.display()
