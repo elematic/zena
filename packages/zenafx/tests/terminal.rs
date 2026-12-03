@@ -137,7 +137,7 @@ fn renders_ansi_styled_banner_with_colors_underline_and_inverse() {
     let mut scene = terminal_scene();
     let background = scene.background();
     let mut painter = Painter::new(WIDTH as u16, HEIGHT as u16);
-    let (commands, runs, (title_width, title_height, title_lines)) = scene.with_frame(
+    let (commands, runs) = scene.with_frame(
         FrameEvent {
             time_ms: 0.0,
             width: WIDTH,
@@ -155,22 +155,113 @@ fn renders_ansi_styled_banner_with_colors_underline_and_inverse() {
                     _ => None,
                 })
                 .collect();
-            let title_metrics = commands
-                .iter()
-                .filter_map(|c| match c {
-                    Command::Glyphs(g) => Some(g.run),
+            painter.draw(commands, background, text);
+
+            let find_word_rect = |needle: &str| {
+                commands.iter().find_map(|c| match c {
+                    Command::Glyphs(g) => {
+                        let run = text.get(g.run).expect("live text run");
+                        let start = run.content().find(needle)? as u32;
+                        let end = start + needle.len() as u32;
+                        let r = text.selection(g.run, start, end).into_iter().next()?;
+                        Some((
+                            g.run,
+                            g.x + r.x,
+                            g.y + r.y,
+                            r.width,
+                            r.height,
+                            run.layout().lines().count(),
+                            run.layout().height(),
+                        ))
+                    }
                     _ => None,
                 })
-                .find_map(|id| {
-                    let run = text.get(id).expect("live text run");
-                    (run.content() == "zenafx-terminal").then(|| {
-                        let l = run.layout();
-                        (l.width(), l.height(), l.lines().count())
+            };
+
+            let (_, corner_x, corner_y, ..) = find_word_rect("┌").expect("┌ span");
+            let (_, title_x, title_y, _, _, title_lines, title_height) =
+                find_word_rect("zenafx-terminal").expect("zenafx-terminal span");
+            assert!(
+                title_x > corner_x && (title_y - corner_y).abs() < 4.0,
+                "banner pill should sit beside ┌ on row 0 without wrapping: corner=({corner_x}, {corner_y}), title=({title_x}, {title_y}), title_height={title_height}, lines={title_lines}"
+            );
+            assert_eq!(title_lines, 1, "banner pill text must stay on a single line");
+            assert!(
+                title_height < 24.0,
+                "banner pill text must not wrap onto two lines, got height {title_height}"
+            );
+
+            // ` zenafx-terminal ` emits a `Command::Decoration` pill behind the title.
+            let has_title_deco = commands.iter().any(|c| match c {
+                Command::Decoration(d) => {
+                    d.background.is_some()
+                        && (d.bounds.y - title_y).abs() < 6.0
+                        && d.bounds.width > 40.0
+                }
+                _ => false,
+            });
+            assert!(
+                has_title_deco,
+                "expected RangeDecoration background behind zenafx-terminal"
+            );
+
+            // 24-bit truecolor span (`rgb(120, 220, 180)`) paints green-dominant ink in its rect.
+            let (_, tc_x, tc_y, tc_w, tc_h, ..) =
+                find_word_rect("truecolor").expect("truecolor span");
+            let w = painter.size().0 as usize;
+            let h = painter.size().1 as usize;
+            let pixels = painter.pixels();
+            let has_truecolor_ink =
+                ((tc_y.floor() as usize)..((tc_y + tc_h).ceil() as usize).min(h)).any(|py| {
+                    ((tc_x.floor() as usize)..((tc_x + tc_w).ceil() as usize).min(w)).any(|px| {
+                        let c = pixels[py * w + px];
+                        c.g > 150 && c.b > 120 && c.g > c.r + 40
                     })
-                })
-                .expect("title glyph run id");
-            painter.draw(commands, background, text);
-            (commands.to_vec(), runs, title_metrics)
+                });
+            assert!(
+                has_truecolor_ink,
+                "expected truecolor green-teal glyph pixels inside `truecolor`"
+            );
+
+            // Dim span has lower luminance than Bold span on dark background.
+            let max_luma = |rx: f32, ry: f32, rw: f32, rh: f32| -> u32 {
+                let mut best = 0u32;
+                for py in (ry.floor() as usize)..((ry + rh).ceil() as usize).min(h) {
+                    for px in (rx.floor() as usize)..((rx + rw).ceil() as usize).min(w) {
+                        let c = pixels[py * w + px];
+                        best = best.max(c.r as u32 + c.g as u32 + c.b as u32);
+                    }
+                }
+                best
+            };
+            let (_, dim_x, dim_y, dim_w, dim_h, ..) = find_word_rect("Dim").expect("Dim span");
+            let (_, bold_x, bold_y, bold_w, bold_h, ..) =
+                find_word_rect("Bold").expect("Bold span");
+            assert!(
+                max_luma(dim_x, dim_y, dim_w, dim_h) < max_luma(bold_x, bold_y, bold_w, bold_h),
+                "Dim span should render dimmer than Bold span"
+            );
+
+            // `Underline` span paints a continuous horizontal underline bar near the bottom of its rect.
+            let (_, ul_x, ul_y, ul_w, ul_h, ..) =
+                find_word_rect("Underline").expect("Underline span");
+            let x0 = (ul_x.floor() as usize + 2).min(w);
+            let x1 = ((ul_x + ul_w).floor() as usize).saturating_sub(2).min(w);
+            let y_start = (ul_y + ul_h * 0.65).floor() as usize;
+            let y_end = ((ul_y + ul_h).ceil() as usize).min(h);
+            let has_underline = (y_start..y_end).any(|py| {
+                x1 > x0 + 8
+                    && (x0..x1).all(|px| {
+                        let c = pixels[py * w + px];
+                        c.r > 60 || c.g > 60 || c.b > 60
+                    })
+            });
+            assert!(
+                has_underline,
+                "expected continuous underline stroke under `Underline`"
+            );
+
+            (commands.to_vec(), runs)
         },
     );
 
@@ -192,62 +283,6 @@ fn renders_ansi_styled_banner_with_colors_underline_and_inverse() {
             runs.iter().map(|(s, ..)| s).collect::<Vec<_>>()
         );
     }
-
-    // 24-bit truecolor span (`rgb(120, 220, 180)`) carries its RGB foreground.
-    let (_, _, _, tc_color) = runs
-        .iter()
-        .find(|(s, ..)| s == "truecolor")
-        .expect("truecolor span");
-    assert!(
-        (tc_color.r - 120.0 / 255.0).abs() < 0.02
-            && (tc_color.g - 220.0 / 255.0).abs() < 0.02
-            && (tc_color.b - 180.0 / 255.0).abs() < 0.02,
-        "unexpected truecolor fg: {tc_color:?}"
-    );
-
-    // Dim span has reduced alpha relative to normal spans.
-    let (_, _, _, dim_color) = runs.iter().find(|(s, ..)| s == "Dim").expect("Dim span");
-    let (_, _, _, bold_color) = runs.iter().find(|(s, ..)| s == "Bold").expect("Bold span");
-    assert!(
-        dim_color.a < bold_color.a,
-        "dim alpha {} should be less than bold alpha {}",
-        dim_color.a,
-        bold_color.a
-    );
-
-    // ` zenafx-terminal ` (with leading/trailing spaces inside a cyan pill)
-    // must stay on a single line aligned with `┌` and not wrap or clip.
-    let (_, corner_x, corner_y, _) = runs.iter().find(|(s, ..)| s == "┌").expect("┌ span");
-    let (_, title_x, title_y, _) = runs
-        .iter()
-        .find(|(s, ..)| s == "zenafx-terminal")
-        .expect("zenafx-terminal span");
-    assert!(
-        title_x > corner_x && (title_y - corner_y).abs() < 4.0,
-        "banner pill should sit beside ┌ on row 0 without wrapping: corner=({corner_x}, {corner_y}), title=({title_x}, {title_y}), title_size=({title_width}x{title_height}, lines={title_lines})"
-    );
-    assert_eq!(title_lines, 1, "banner pill text must stay on a single line");
-    assert!(
-        title_height < 24.0,
-        "banner pill text must not wrap onto two lines, got height {title_height}"
-    );
-
-    // `Underline` span renders a 1px underline quad directly beneath its text.
-    let (_, ul_x, ul_y, _) = runs
-        .iter()
-        .find(|(s, ..)| s == "Underline")
-        .expect("Underline span");
-    let has_underline_bar = commands.iter().any(|c| match c {
-        Command::Quad(q) => {
-            (q.bounds.height - 1.0).abs() < 0.5
-                && q.bounds.width > 20.0
-                && (q.bounds.x - ul_x).abs() < 4.0
-                && q.bounds.y > *ul_y
-                && q.bounds.y < *ul_y + 24.0
-        }
-        _ => false,
-    });
-    assert!(has_underline_bar, "expected 1px underline bar under Underline");
 
     // Status bar `Toggle raw` sits cleanly above the bordered terminal frame.
     let (_, _, btn_y, _) = runs
@@ -365,7 +400,7 @@ fn cooked_mode_typing_paste_history_and_in_place_redraw() {
         &mut scene,
         WIDTH,
         HEIGHT,
-        |s| s.trim() == "hello from-clip",
+        |s| s.trim() == "$ hello from-clip",
         "recalled history command in cooked editor",
     );
 }
@@ -446,25 +481,37 @@ fn raw_mode_encodes_vt_keys_and_exits_on_ctrl_c() {
 #[test]
 fn text_selection_copies_terminal_output_to_clipboard() {
     let mut scene = terminal_scene();
-    let runs = drawn_runs(&mut scene, WIDTH, HEIGHT);
-    let (x, y) = runs
-        .iter()
-        .find(|(s, ..)| s == "truecolor")
-        .map(|(_, x, y, _)| (*x, *y))
-        .expect("truecolor run");
+    let commands = frame_at(&mut scene, WIDTH, HEIGHT);
+    let (x, y) = {
+        let text = scene.text();
+        let text = text.lock().unwrap();
+        commands
+            .iter()
+            .find_map(|c| match c {
+                Command::Glyphs(g) => {
+                    let run = text.get(g.run).expect("live text run");
+                    let start = run.content().find("truecolor")? as u32;
+                    let end = start + "truecolor".len() as u32;
+                    let r = text.selection(g.run, start, end).into_iter().next()?;
+                    Some((g.x + r.x + r.width * 0.5, g.y + r.y + r.height * 0.5))
+                }
+                _ => None,
+            })
+            .expect("truecolor span rect")
+    };
 
     // Double-click `truecolor` to select the word, then Ctrl+C to copy.
     for _ in 0..2 {
         scene.pointer(PointerInput::Button {
-            x: x + 12.0,
-            y: y + 6.0,
+            x,
+            y,
             button: 0,
             down: true,
         });
         settle(&scene);
         scene.pointer(PointerInput::Button {
-            x: x + 12.0,
-            y: y + 6.0,
+            x,
+            y,
             button: 0,
             down: false,
         });

@@ -23,15 +23,15 @@ use vello_cpu::kurbo::BezPath;
 use wasmtime::component::{ComponentType, Lift, Lower};
 
 use super::events::{KeyEvent, Modifiers, PointerInput};
-use super::layout::{Placed, measure_text, place_with};
+use super::layout::{Placed, RetainedLayout, measure_text};
 use super::scene::{Cursor, NodeStyle, TextSelection};
 use super::text::TextEngine;
 use super::types::{
     A11yStates, CaretStyle, ClipRect, Color, Command, Content, Corners, DecorationCmd,
-    DecorationLayer, Edges, Flex, Glyphs, HostEnv, ImageCmd, Layout, Measured, Node as FlatNode,
-    Overflow, OverlayAnchor, OverlayDismiss, OverlayDismissReason, OverlaySpec, OwnBox,
-    PaintedVectorLayer, PathCmd, PathData, Placement, Quad, RangeDecoration, Rect, Semantics, Size,
-    TextCaret, TextRange, TextSpan, TextStyle, VectorCmd,
+    DecorationLayer, Edges, Flex, Glyphs, HostEnv, ImageCmd, Layout, Measured, Overflow,
+    OverlayAnchor, OverlayDismiss, OverlayDismissReason, OverlaySpec, OwnBox, PaintedVectorLayer,
+    PathCmd, PathData, Placement, Quad, RangeDecoration, Rect, Semantics, Size, TextCaret,
+    TextRange, TextSpan, TextStyle, VectorCmd,
 };
 
 /// Scrollbar thumb geometry and colours, matching `scene.rs`.
@@ -478,6 +478,9 @@ pub struct PointerOutcome {
 struct Solved {
     available: Size,
     scale: f32,
+    order: Vec<u32>,
+    children_of: Vec<Vec<u32>>,
+    position_of: HashMap<u32, u32>,
     placed: Vec<Placed>,
 }
 
@@ -602,6 +605,11 @@ pub struct RenderCore {
     pointer: (f32, f32),
     inside: bool,
     solved: Option<Solved>,
+    overlay_solved: HashMap<u32, Solved>,
+    retained_layout: RetainedLayout,
+    layout_pending: Vec<u32>,
+    layout_children_pending: Vec<u32>,
+    text_dirty: Vec<u32>,
     unsolved: bool,
     pub solves: u32,
     selection: Option<Selected>,
@@ -761,6 +769,13 @@ impl RenderCore {
     /// Release a retained image handle.
     pub fn drop_image(&mut self, id: u32) {
         if self.images.remove(&id).is_some() {
+            for (&nid, node) in &self.nodes {
+                if let NodeStyle::Image(ic) = &node.style
+                    && ic.image == id
+                {
+                    self.layout_pending.push(nid);
+                }
+            }
             self.mark_unsolved();
         }
     }
@@ -967,6 +982,8 @@ impl RenderCore {
                 };
                 self.nodes
                     .insert(*id, RenderNode::from_def(def.clone(), run, vector_paths));
+                self.layout_pending.push(*id);
+                self.layout_children_pending.push(*id);
                 self.mark_unsolved();
             }
             RenderOp::Remove(id) => {
@@ -980,6 +997,7 @@ impl RenderCore {
                         && let Some(parent) = self.nodes.get_mut(&parent_id)
                     {
                         parent.children.retain(|c| c != id);
+                        self.layout_children_pending.push(parent_id);
                     }
                     // Clear parent pointers on former children.
                     for child in node.children {
@@ -996,9 +1014,13 @@ impl RenderCore {
                     self.clips.remove(id);
                     self.reaches.remove(id);
                     self.flow_span_rects.remove(id);
+                    self.overlay_solved.remove(id);
+                    self.retained_layout.remove(*id);
                     self.forget_node(*id);
                     if let Some(container) = flow_parent {
                         self.reflow(container, text);
+                        self.layout_pending.push(container);
+                        self.text_dirty.push(container);
                     }
                     self.mark_unsolved();
                 }
@@ -1032,6 +1054,7 @@ impl RenderCore {
                         && let Some(old_p) = self.nodes.get_mut(&pp)
                     {
                         old_p.children.retain(|c| *c != child);
+                        self.layout_children_pending.push(pp);
                     }
                     if let Some(node) = self.nodes.get_mut(&child) {
                         node.parent = Some(*parent);
@@ -1052,7 +1075,10 @@ impl RenderCore {
                         }
                     }
                     self.reflow(*parent, text);
+                    self.layout_pending.push(*parent);
+                    self.text_dirty.push(*parent);
                 }
+                self.layout_children_pending.push(*parent);
                 self.mark_unsolved();
             }
             RenderOp::SetBox(BoxOp { id, own_box }) => {
@@ -1060,6 +1086,7 @@ impl RenderCore {
                     && node.own_box != *own_box
                 {
                     node.own_box = *own_box;
+                    self.layout_pending.push(*id);
                     self.mark_unsolved();
                 }
             }
@@ -1109,6 +1136,9 @@ impl RenderCore {
                         }
                     }
                 }
+                self.layout_pending.push(*id);
+                self.layout_children_pending.push(*id);
+                self.text_dirty.push(*id);
                 self.mark_unsolved();
             }
             RenderOp::SetStyle(StyleOp { id, style }) => {
@@ -1154,6 +1184,8 @@ impl RenderCore {
                                     text.register_run_with_spans(&tc.content, &tc.style, &node.spans)
                                 });
                             }
+                            self.layout_pending.push(*id);
+                            self.text_dirty.push(*id);
                             self.mark_unsolved();
                         }
                         NodeStyle::Nothing
@@ -1164,6 +1196,7 @@ impl RenderCore {
                                 text.release_run(run);
                             }
                             if prev_was_text || size_changed {
+                                self.layout_pending.push(*id);
                                 self.mark_unsolved();
                             } else {
                                 // Pure fill/visual style change needs repaint only.
@@ -1173,6 +1206,8 @@ impl RenderCore {
                     }
                 } else if let Some(container) = flow_parent {
                     self.reflow(container, text);
+                    self.layout_pending.push(container);
+                    self.text_dirty.push(container);
                     self.mark_unsolved();
                 }
                 self.keep_selection_in_text();
@@ -1212,6 +1247,11 @@ impl RenderCore {
                 }
                 if let Some(container) = flow_parent {
                     self.reflow(container, text);
+                    self.layout_pending.push(container);
+                    self.text_dirty.push(container);
+                } else {
+                    self.layout_pending.push(*id);
+                    self.text_dirty.push(*id);
                 }
                 self.keep_selection_in_text();
                 self.mark_unsolved();
@@ -1251,6 +1291,11 @@ impl RenderCore {
                 }
                 if let Some(container) = flow_parent {
                     self.reflow(container, text);
+                    self.layout_pending.push(container);
+                    self.text_dirty.push(container);
+                } else {
+                    self.layout_pending.push(*id);
+                    self.text_dirty.push(*id);
                 }
                 self.mark_unsolved();
             }
@@ -1318,12 +1363,17 @@ impl RenderCore {
                 node.spans = spans.clone();
                 if let Some(container) = flow_parent {
                     self.reflow(container, text);
+                    self.layout_pending.push(container);
+                    self.text_dirty.push(container);
                     self.mark_unsolved();
                 } else if node.layout.flow().is_some() {
                     self.reflow(*id, text);
+                    self.layout_pending.push(*id);
+                    self.text_dirty.push(*id);
                     self.mark_unsolved();
                 } else if let Some(run) = node.run {
                     text.set_run_spans(run, spans);
+                    self.text_dirty.push(*id);
                     self.mark_unsolved();
                 }
             }
@@ -1439,10 +1489,76 @@ impl RenderCore {
         }
     }
 
-    fn build_flat_subtree(
+    fn layout_content(node: &RenderNode, images: &HashMap<u32, DecodedImage>) -> Content {
+        if let Some(run) = node.run {
+            Content::Text(run)
+        } else {
+            match &node.style {
+                NodeStyle::Vector(vg) => Content::Intrinsic(Size {
+                    width: vg.view_box.width.max(0.0),
+                    height: vg.view_box.height.max(0.0),
+                }),
+                NodeStyle::Image(ic) => Content::Intrinsic(images.get(&ic.image).map_or(
+                    Size {
+                        width: 0.0,
+                        height: 0.0,
+                    },
+                    |im| Size {
+                        width: im.width as f32,
+                        height: im.height as f32,
+                    },
+                )),
+                _ => match node.layout {
+                    Layout::Flex(flex) => Content::Box(flex),
+                    Layout::Flow(_) => Content::Box(Flex::default()),
+                },
+            }
+        }
+    }
+
+    fn flush_retained_layout(&mut self) {
+        if self.layout_pending.is_empty()
+            && self.layout_children_pending.is_empty()
+            && self.text_dirty.is_empty()
+        {
+            return;
+        }
+        self.layout_pending.sort_unstable();
+        self.layout_pending.dedup();
+        for id in self.layout_pending.drain(..) {
+            if let Some(node) = self.nodes.get(&id) {
+                let content = Self::layout_content(node, &self.images);
+                self.retained_layout.upsert(id, &node.own_box, content);
+            }
+        }
+        self.layout_children_pending.sort_unstable();
+        self.layout_children_pending.dedup();
+        for parent_id in self.layout_children_pending.drain(..) {
+            if let Some(parent) = self.nodes.get(&parent_id) {
+                if parent.layout.flow().is_some() {
+                    self.retained_layout.set_children(parent_id, &[]);
+                } else {
+                    let live: Vec<u32> = parent
+                        .children
+                        .iter()
+                        .copied()
+                        .filter(|c| self.nodes.contains_key(c))
+                        .collect();
+                    self.retained_layout.set_children(parent_id, &live);
+                }
+            }
+        }
+        self.text_dirty.sort_unstable();
+        self.text_dirty.dedup();
+        for id in self.text_dirty.drain(..) {
+            self.retained_layout.mark_dirty(id);
+        }
+    }
+
+    fn collect_subtree_topology(
         &self,
         root: u32,
-    ) -> (Vec<u32>, Vec<Vec<u32>>, HashMap<u32, u32>, Vec<FlatNode>) {
+    ) -> (Vec<u32>, Vec<Vec<u32>>, HashMap<u32, u32>) {
         let mut order: Vec<u32> = vec![root];
         let mut children_of: Vec<Vec<u32>> = Vec::new();
         let mut i = 0;
@@ -1468,50 +1584,7 @@ impl RenderCore {
         for (idx, &id) in order.iter().enumerate() {
             position_of.insert(id, idx as u32);
         }
-        let flat: Vec<FlatNode> = order
-            .iter()
-            .zip(&children_of)
-            .map(|(&id, children)| {
-                let node = &self.nodes[&id];
-                let first = children
-                    .first()
-                    .and_then(|c| position_of.get(c).copied())
-                    .unwrap_or(0);
-                let content = if let Some(run) = node.run {
-                    Content::Text(run)
-                } else {
-                    match &node.style {
-                        NodeStyle::Vector(vg) => Content::Intrinsic(Size {
-                            width: vg.view_box.width.max(0.0),
-                            height: vg.view_box.height.max(0.0),
-                        }),
-                        NodeStyle::Image(ic) => Content::Intrinsic(
-                            self.images.get(&ic.image).map_or(
-                                Size {
-                                    width: 0.0,
-                                    height: 0.0,
-                                },
-                                |im| Size {
-                                    width: im.width as f32,
-                                    height: im.height as f32,
-                                },
-                            ),
-                        ),
-                        _ => match node.layout {
-                            Layout::Flex(flex) => Content::Box(flex),
-                            Layout::Flow(_) => Content::Box(Flex::default()),
-                        },
-                    }
-                };
-                FlatNode {
-                    own_box: node.own_box,
-                    content,
-                    first_child: first,
-                    child_count: children.len() as u32,
-                }
-            })
-            .collect();
-        (order, children_of, position_of, flat)
+        (order, children_of, position_of)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1959,14 +2032,16 @@ impl RenderCore {
             placed: Vec<Placed>,
             scrim: Option<Color>,
         }
+        self.flush_retained_layout();
+
+        let was_unsolved = self.unsolved;
         let mut layer_renders: Vec<LayerRender> = Vec::new();
         let mut did_solve = false;
         let mut solve_us: u64 = 0;
 
         if has_root {
             let root = self.root.expect("checked above");
-            let (order, children_of, position_of, flat) = self.build_flat_subtree(root);
-            let stands = !self.unsolved
+            let stands = !was_unsolved
                 && self
                     .solved
                     .as_ref()
@@ -1974,20 +2049,32 @@ impl RenderCore {
             did_solve = !stands;
             let solve_start = now_us();
             if !stands {
-                let placed = place_with(&flat, available, |content, query| match content {
-                    Content::Text(run) => measure_text(text, *run, query),
-                    _ => Measured {
-                        width: 0.0,
-                        height: 0.0,
-                        baseline: 0.0,
+                let (order, children_of, position_of) = self.collect_subtree_topology(root);
+                let scale = text.scale();
+                let placed = self.retained_layout.solve_root(
+                    root,
+                    &order,
+                    &children_of,
+                    &position_of,
+                    available,
+                    scale,
+                    |content, query| match content {
+                        Content::Text(run) => measure_text(text, *run, query),
+                        _ => Measured {
+                            width: 0.0,
+                            height: 0.0,
+                            baseline: 0.0,
+                        },
                     },
-                });
+                );
                 self.solved = Some(Solved {
                     available,
-                    scale: text.scale(),
+                    scale,
+                    order,
+                    children_of,
+                    position_of,
                     placed,
                 });
-                self.unsolved = false;
                 self.solves += 1;
             }
             solve_us = if did_solve {
@@ -1996,7 +2083,11 @@ impl RenderCore {
                 0
             };
 
-            let placed = self.solved.as_ref().expect("solved above").placed.clone();
+            let solved = self.solved.as_ref().expect("solved above");
+            let order = solved.order.clone();
+            let children_of = solved.children_of.clone();
+            let position_of = solved.position_of.clone();
+            let placed = solved.placed.clone();
             if std::mem::take(&mut self.reveal_focus) {
                 self.bring_focused_into_sight(&placed, &position_of);
             }
@@ -2031,37 +2122,54 @@ impl RenderCore {
         }
 
         let list_start = now_us();
+        self.overlay_solved
+            .retain(|id, _| overlays.iter().any(|(ov_id, _)| ov_id == id));
         for (ov_id, spec) in overlays {
             if !self.nodes.contains_key(&ov_id) {
                 continue;
             }
-            let (order, children_of, position_of, sub_flat) = self.build_flat_subtree(ov_id);
-            let mut wrapped = Vec::with_capacity(sub_flat.len() + 1);
-            wrapped.push(FlatNode {
-                own_box: OwnBox {
-                    width: super::types::Length::Px(available.width),
-                    height: super::types::Length::Px(available.height),
-                    ..OwnBox::default()
-                },
-                content: Content::Box(Flex::default()),
-                first_child: 1,
-                child_count: 1,
-            });
-            for mut fn_node in sub_flat {
-                if fn_node.child_count > 0 {
-                    fn_node.first_child += 1;
-                }
-                wrapped.push(fn_node);
+            let scale = text.scale();
+            let ov_stands = !was_unsolved
+                && !did_solve
+                && self
+                    .overlay_solved
+                    .get(&ov_id)
+                    .is_some_and(|s| s.available == available && s.scale == scale);
+            if !ov_stands {
+                let (order, children_of, position_of) = self.collect_subtree_topology(ov_id);
+                let placed = self.retained_layout.solve_overlay(
+                    ov_id,
+                    &order,
+                    &children_of,
+                    &position_of,
+                    available,
+                    scale,
+                    |content, query| match content {
+                        Content::Text(run) => measure_text(text, *run, query),
+                        _ => Measured {
+                            width: 0.0,
+                            height: 0.0,
+                            baseline: 0.0,
+                        },
+                    },
+                );
+                self.overlay_solved.insert(
+                    ov_id,
+                    Solved {
+                        available,
+                        scale,
+                        order,
+                        children_of,
+                        position_of,
+                        placed,
+                    },
+                );
             }
-            let placed_wrapped = place_with(&wrapped, available, |content, query| match content {
-                Content::Text(run) => measure_text(text, *run, query),
-                _ => Measured {
-                    width: 0.0,
-                    height: 0.0,
-                    baseline: 0.0,
-                },
-            });
-            let mut placed = placed_wrapped[1..].to_vec();
+            let cached_ov = &self.overlay_solved[&ov_id];
+            let order = cached_ov.order.clone();
+            let children_of = cached_ov.children_of.clone();
+            let position_of = cached_ov.position_of.clone();
+            let mut placed = cached_ov.placed.clone();
             if let Some(anchor) = spec.anchor
                 && let Some(&anchor_rect) = self.rects.get(&anchor.target)
                 && let Some(first_placed) = placed.first()
@@ -2176,6 +2284,7 @@ impl RenderCore {
             display_list_us: now_us().saturating_sub(list_start),
         };
 
+        self.unsolved = false;
         self.dirty = false;
         commands
     }

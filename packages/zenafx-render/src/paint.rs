@@ -9,6 +9,8 @@
 //! emits one for each component's bounds, and the rasterizer discards
 //! anything outside it. "Paint" in `docs/design/zenafx-ui.md`.
 
+use std::sync::Arc;
+
 use vello_cpu::color::{AlphaColor, PremulRgba8, Srgb};
 use vello_cpu::kurbo::{
     Affine, BezPath, Cap, Join, Point, Rect as KRect, RoundedRect, RoundedRectRadii, Shape, Stroke,
@@ -18,17 +20,84 @@ use vello_cpu::{Image, ImageSource, Pixmap, RenderContext, Resources};
 
 use super::text::TextEngine;
 use super::types::{
-    BorderColors, Color, Command, Corners, DecorationCmd, DecorationUnderline, Edges, FillRule,
-    ImageCmd, ImageFit, LineCap, LineJoin, Quad, Rect, Shadow, VectorCmd, VectorPaint,
+    BorderColors, ClipRect, Color, Command, Corners, DecorationCmd, DecorationUnderline, Edges,
+    FillRule, ImageCmd, ImageFit, LineCap, LineJoin, Quad, Rect, Shadow, VectorCmd, VectorPaint,
 };
 
-/// A CPU rasterizer sized to one surface.
+/// Pixel padding around a dirty bounding box to capture AA fringes and strokes.
+const DIRTY_PAD: i32 = 4;
+/// Merge nearby dirty rectangles separated by at most this many pixels.
+const DIRTY_MERGE_GAP: usize = 8;
+/// Maximum distinct dirty tiles before falling back to a full-surface rasterize.
+const MAX_DIRTY_TILES: usize = 6;
+/// Minimum shifted commands required to trigger an automatic scroll-blit.
+const MIN_SCROLL_BLIT_CMDS: usize = 4;
+
+/// A vertical or horizontal pixel scroll region that can be blitted in-place.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ScrollBlit {
+    pub clip: Rect,
+    pub dx: i32,
+    pub dy: i32,
+}
+
+/// Abstract rasterization backend over a frame's display list.
+pub trait PaintBackend {
+    fn resize(&mut self, width: u16, height: u16);
+    fn size(&self) -> (u16, u16);
+    fn draw(&mut self, commands: &[Command], background: Color, text: &TextEngine);
+    fn draw_timed(&mut self, commands: &[Command], background: Color, text: &TextEngine) -> u64;
+    fn draw_with_damage_timed(
+        &mut self,
+        commands: &[Command],
+        background: Color,
+        text: &TextEngine,
+        dirty_rects: &[Rect],
+        scroll_blits: &[ScrollBlit],
+    ) -> u64;
+    fn pixels(&self) -> &[PremulRgba8];
+    fn blit_to(&self, out: &mut [u32]);
+    fn blit_rgba_unpremul(&self, out: &mut [u8]);
+    fn pixels_rgba_bytes(&self) -> &[u8];
+}
+
+#[derive(Clone)]
+struct CachedCmd {
+    cmd: Command,
+    bounds: Rect,
+    run_version: u64,
+}
+
+#[derive(Default)]
+struct FrameCache {
+    valid: bool,
+    width: u16,
+    height: u16,
+    background: Option<Color>,
+    commands: Vec<CachedCmd>,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct PixelRect {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+}
+
+/// A CPU rasterizer sized to one surface, with snapshot-based dirty-rect and
+/// scroll-blit damage caching.
 pub struct Painter {
     ctx: RenderContext,
+    tile_ctx: Option<RenderContext>,
+    tile_pixmap: Option<Pixmap>,
     resources: Resources,
     pixmap: Pixmap,
     width: u16,
     height: u16,
+    cache: FrameCache,
+    last_dirty_rects: usize,
+    cache_hits: u64,
 }
 
 impl Painter {
@@ -36,15 +105,31 @@ impl Painter {
         let (width, height) = (width.max(1), height.max(1));
         Self {
             ctx: RenderContext::new(width, height),
+            tile_ctx: None,
+            tile_pixmap: None,
             resources: Resources::new(),
             pixmap: Pixmap::new(width, height),
             width,
             height,
+            cache: FrameCache::default(),
+            last_dirty_rects: 0,
+            cache_hits: 0,
         }
     }
 
     pub fn size(&self) -> (u16, u16) {
         (self.width, self.height)
+    }
+
+    /// Number of dirty-rect tiles rasterized on the most recent draw call
+    /// (`0` for a clean cache hit, `1` for full-frame or single-tile draws).
+    pub fn last_dirty_rects(&self) -> usize {
+        self.last_dirty_rects
+    }
+
+    /// Cumulative clean-frame cache hits (frames skipped in full).
+    pub fn cache_hits(&self) -> u64 {
+        self.cache_hits
     }
 
     pub fn resize(&mut self, width: u16, height: u16) {
@@ -56,6 +141,7 @@ impl Painter {
         self.pixmap = Pixmap::new(width, height);
         self.width = width;
         self.height = height;
+        self.cache.valid = false;
     }
 
     /// Draw `commands` over `background` and rasterize. The result is
@@ -66,517 +152,214 @@ impl Painter {
 
     /// As [`Painter::draw`], returning the rasterization duration in microseconds.
     pub fn draw_timed(&mut self, commands: &[Command], background: Color, text: &TextEngine) -> u64 {
+        self.draw_with_damage_timed(commands, background, text, &[], &[])
+    }
+
+    /// Draw `commands` over `background` using optional caller-supplied
+    /// `dirty_rects` / `scroll_blits` or automatic command-snapshot diffing.
+    pub fn draw_with_damage_timed(
+        &mut self,
+        commands: &[Command],
+        background: Color,
+        text: &TextEngine,
+        explicit_dirty: &[Rect],
+        explicit_scrolls: &[ScrollBlit],
+    ) -> u64 {
         #[cfg(not(target_arch = "wasm32"))]
         let started = std::time::Instant::now();
-        self.ctx.reset();
-        self.ctx.set_paint(alpha(background));
-        self.ctx.fill_rect(&KRect::new(
-            0.0,
-            0.0,
-            self.width as f64,
-            self.height as f64,
-        ));
+        #[cfg(target_arch = "wasm32")]
+        let started = ();
 
-        // A component may leave clips unbalanced; the rasterizer must not be
-        // left holding them, so they are counted and popped at the end.
-        let mut clips = 0usize;
-        for command in commands {
-            match command {
-                Command::Quad(q) => {
-                    self.draw_quad(q);
+        let next = build_snapshot(commands, self.width, self.height, text);
+
+        let can_incremental = self.cache.valid
+            && self.cache.width == self.width
+            && self.cache.height == self.height
+            && self.cache.background == Some(background);
+
+        if can_incremental {
+            let mut dirty_rects: Vec<Rect> = explicit_dirty.to_vec();
+            let mut did_blit = false;
+
+            if explicit_dirty.is_empty() && explicit_scrolls.is_empty() {
+                if snapshots_equal(&self.cache.commands, &next) {
+                    self.cache_hits += 1;
+                    self.last_dirty_rects = 0;
+                    return elapsed_us(started);
                 }
-                Command::Glyphs(g) => {
-                    self.draw_glyphs(g.run, g.x, g.y, g.opacity, text);
+                if let Some(scroll) = detect_vertical_scroll(&self.cache.commands, &next)
+                    && try_vertical_scroll_blit(
+                        &mut self.pixmap,
+                        self.width,
+                        self.height,
+                        &scroll,
+                        &self.cache.commands,
+                        &next,
+                        &mut dirty_rects,
+                    )
+                {
+                    did_blit = true;
+                } else {
+                    diff_commands(&self.cache.commands, &next, 0, &mut dirty_rects);
                 }
+            } else {
+                for sb in explicit_scrolls {
+                    if let Some(uncovered) = blit_rect_scroll(&mut self.pixmap, sb) {
+                        did_blit = true;
+                        dirty_rects.push(uncovered);
+                    }
+                }
+                if dirty_rects.is_empty() && !did_blit {
+                    diff_commands(&self.cache.commands, &next, 0, &mut dirty_rects);
+                }
+            }
+
+            let tiles = merge_dirty_rects(&dirty_rects, self.width, self.height);
+            if tiles.is_empty() && !did_blit {
+                self.cache_hits += 1;
+                self.last_dirty_rects = 0;
+                self.store_snapshot(next, background);
+                return elapsed_us(started);
+            }
+
+            let total_px = self.width as usize * self.height as usize;
+            let dirty_px: usize = tiles.iter().map(|t| (t.x1 - t.x0) * (t.y1 - t.y0)).sum();
+            if !tiles.is_empty()
+                && tiles.len() <= MAX_DIRTY_TILES
+                && dirty_px * 100 < total_px * 55
+            {
+                for tile in &tiles {
+                    self.rasterize_tile(&next, background, text, *tile);
+                }
+                self.last_dirty_rects = tiles.len();
+                self.store_snapshot(next, background);
+                return elapsed_us(started);
+            } else if tiles.is_empty() && did_blit {
+                self.last_dirty_rects = 0;
+                self.store_snapshot(next, background);
+                return elapsed_us(started);
+            }
+        }
+
+        // Full-frame rasterization path.
+        draw_full_into(
+            &mut self.ctx,
+            &mut self.resources,
+            &mut self.pixmap,
+            self.width,
+            self.height,
+            commands,
+            background,
+            text,
+        );
+        self.last_dirty_rects = 1;
+        self.store_snapshot(next, background);
+        elapsed_us(started)
+    }
+
+    fn store_snapshot(&mut self, commands: Vec<CachedCmd>, background: Color) {
+        self.cache.valid = true;
+        self.cache.width = self.width;
+        self.cache.height = self.height;
+        self.cache.background = Some(background);
+        self.cache.commands = commands;
+    }
+
+    fn rasterize_tile(
+        &mut self,
+        snapshot: &[CachedCmd],
+        background: Color,
+        text: &TextEngine,
+        tile: PixelRect,
+    ) {
+        let tw = (tile.x1 - tile.x0) as u16;
+        let th = (tile.y1 - tile.y0) as u16;
+        if tw == 0 || th == 0 {
+            return;
+        }
+        let tile_frect = Rect {
+            x: tile.x0 as f32,
+            y: tile.y0 as f32,
+            width: tw as f32,
+            height: th as f32,
+        };
+        let ox = -(tile.x0 as f32);
+        let oy = -(tile.y0 as f32);
+
+        let ctx = match self.tile_ctx.as_mut() {
+            Some(c) => {
+                c.reset_and_resize(tw, th);
+                c
+            }
+            None => self.tile_ctx.insert(RenderContext::new(tw, th)),
+        };
+        let pixmap = match self.tile_pixmap.as_mut() {
+            Some(p) if p.width() == tw && p.height() == th => p,
+            _ => self.tile_pixmap.insert(Pixmap::new(tw, th)),
+        };
+
+        ctx.set_paint(alpha(background));
+        ctx.fill_rect(&KRect::new(0.0, 0.0, tw as f64, th as f64));
+
+        // Lazily push clips only when at least one intersecting draw command sits
+        // inside them, keeping clip stack balanced and skipping clipped subtrees.
+        struct PendingClip<'a> {
+            clip: &'a ClipRect,
+            emitted: bool,
+        }
+        let mut clip_stack: Vec<PendingClip<'_>> = Vec::new();
+        for entry in snapshot {
+            match &entry.cmd {
                 Command::PushClip(c) => {
-                    self.ctx.push_clip_path(&rounded_path(&c.rect, c.radii));
-                    clips += 1;
+                    clip_stack.push(PendingClip {
+                        clip: c,
+                        emitted: false,
+                    });
                 }
                 Command::PopClip => {
-                    if clips > 0 {
-                        self.ctx.pop_clip_path();
-                        clips -= 1;
+                    if let Some(top) = clip_stack.pop()
+                        && top.emitted
+                    {
+                        ctx.pop_clip_path();
                     }
                 }
-                Command::Vector(v) => {
-                    self.draw_vector(v);
-                }
-                Command::Image(img) => {
-                    self.draw_image(img);
-                }
-                Command::Decoration(d) => {
-                    self.draw_decoration(d);
-                }
-            }
-        }
-        for _ in 0..clips {
-            self.ctx.pop_clip_path();
-        }
-
-        self.ctx.set_transform(Affine::IDENTITY);
-        self.ctx.flush();
-        self.ctx.render(&mut self.pixmap, &mut self.resources);
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            started.elapsed().as_micros() as u64
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            0
-        }
-    }
-
-    fn draw_quad(&mut self, q: &Quad) {
-        let opacity = q.opacity.clamp(0.0, 1.0);
-        if opacity <= 0.0 {
-            return;
-        }
-        let radii = q.effective_corner_radii();
-
-        // 1. Subtle outer box shadow (painted behind background).
-        if let Some(shadow) = q.shadow {
-            self.draw_shadow(&q.bounds, radii, shadow, opacity);
-        }
-
-        // 2. Background fill.
-        if let Some(fill) = q.background {
-            let path = rounded_path(&q.bounds, radii);
-            self.ctx.set_paint(scale_alpha(fill, opacity));
-            self.ctx.fill_path(&path);
-        }
-
-        // 3. Borders (uniform fast path or per-side widths/colors).
-        let widths = q.effective_border_widths();
-        let colors = q.effective_border_colors();
-        self.draw_borders(&q.bounds, radii, widths, colors, opacity);
-
-        // 4. External focus ring / outline (painted outside box bounds).
-        if let Some(outline) = q.outline
-            && outline.width > 0.0
-            && outline.color.a > 0.0
-        {
-            let expand = outline.offset + outline.width / 2.0;
-            let outline_rect = expand_rect(&q.bounds, expand);
-            let outline_radii = radii.expand_by(expand);
-            let path = rounded_path(&outline_rect, outline_radii);
-            self.ctx.set_paint(scale_alpha(outline.color, opacity));
-            self.ctx.set_stroke(Stroke::new(outline.width as f64));
-            self.ctx.stroke_path(&path);
-        }
-    }
-
-    fn draw_shadow(&mut self, bounds: &Rect, radii: Corners, shadow: Shadow, opacity: f32) {
-        if shadow.color.a <= 0.0 {
-            return;
-        }
-        let shadow_rect = Rect {
-            x: bounds.x + shadow.offset_x - shadow.spread,
-            y: bounds.y + shadow.offset_y - shadow.spread,
-            width: (bounds.width + shadow.spread * 2.0).max(0.0),
-            height: (bounds.height + shadow.spread * 2.0).max(0.0),
-        };
-        if shadow_rect.width <= 0.0 || shadow_rect.height <= 0.0 {
-            return;
-        }
-        self.ctx.set_paint(scale_alpha(shadow.color, opacity));
-        if shadow.blur > 0.0 {
-            let avg_r = (radii.top_left
-                + radii.top_right
-                + radii.bottom_right
-                + radii.bottom_left)
-                * 0.25;
-            let shadow_radius = if avg_r > 0.0 {
-                (avg_r + shadow.spread).max(0.0)
-            } else {
-                shadow.spread.max(0.0)
-            };
-            let max_r = shadow_rect.width.min(shadow_rect.height) * 0.5;
-            let krect = KRect::new(
-                shadow_rect.x as f64,
-                shadow_rect.y as f64,
-                (shadow_rect.x + shadow_rect.width) as f64,
-                (shadow_rect.y + shadow_rect.height) as f64,
-            );
-            let std_dev = shadow.blur * 0.5;
-            self.ctx
-                .fill_blurred_rounded_rect(&krect, shadow_radius.min(max_r), std_dev, false);
-        } else {
-            let shadow_radii = radii.expand_by(shadow.spread);
-            let path = rounded_path(&shadow_rect, shadow_radii);
-            self.ctx.fill_path(&path);
-        }
-    }
-
-    fn draw_borders(
-        &mut self,
-        bounds: &Rect,
-        radii: Corners,
-        widths: Edges,
-        colors: BorderColors,
-        opacity: f32,
-    ) {
-        let has_top = widths.top > 0.0 && colors.top.is_some();
-        let has_right = widths.right > 0.0 && colors.right.is_some();
-        let has_bottom = widths.bottom > 0.0 && colors.bottom.is_some();
-        let has_left = widths.left > 0.0 && colors.left.is_some();
-        if !(has_top || has_right || has_bottom || has_left) {
-            return;
-        }
-
-        // Fast uniform path: all 4 sides same width and color.
-        if has_top
-            && has_right
-            && has_bottom
-            && has_left
-            && (widths.top - widths.right).abs() < 1e-4
-            && (widths.top - widths.bottom).abs() < 1e-4
-            && (widths.top - widths.left).abs() < 1e-4
-            && colors.top == colors.right
-            && colors.top == colors.bottom
-            && colors.top == colors.left
-        {
-            let w = widths.top;
-            let color = colors.top.expect("checked above");
-            let inset = inset_rect(bounds, w / 2.0);
-            let inset_radii = Corners {
-                top_left: (radii.top_left - w / 2.0).max(0.0),
-                top_right: (radii.top_right - w / 2.0).max(0.0),
-                bottom_right: (radii.bottom_right - w / 2.0).max(0.0),
-                bottom_left: (radii.bottom_left - w / 2.0).max(0.0),
-            };
-            let path = rounded_path(&inset, inset_radii);
-            self.ctx.set_paint(scale_alpha(color, opacity));
-            self.ctx.set_stroke(Stroke::new(w as f64));
-            self.ctx.stroke_path(&path);
-            return;
-        }
-
-        // General per-side path: clip to the exact border ring (outer rounded
-        // rect minus inner rounded rect using opposite winding) and paint each
-        // active side as a mitered trapezoid.
-        let t = if has_top { widths.top.max(0.0) } else { 0.0 };
-        let r = if has_right { widths.right.max(0.0) } else { 0.0 };
-        let b = if has_bottom { widths.bottom.max(0.0) } else { 0.0 };
-        let l = if has_left { widths.left.max(0.0) } else { 0.0 };
-
-        let x0 = bounds.x as f64;
-        let y0 = bounds.y as f64;
-        let x1 = (bounds.x + bounds.width) as f64;
-        let y1 = (bounds.y + bounds.height) as f64;
-
-        let inner_w = (bounds.width - l - r).max(0.0);
-        let inner_h = (bounds.height - t - b).max(0.0);
-        let inner_rect = Rect {
-            x: bounds.x + l,
-            y: bounds.y + t,
-            width: inner_w,
-            height: inner_h,
-        };
-        let inner_radii = radii.inset_by(Edges {
-            top: t,
-            right: r,
-            bottom: b,
-            left: l,
-        });
-
-        let mut ring = rounded_path(bounds, radii);
-        if inner_w > 0.0 && inner_h > 0.0 {
-            let inner_rev = rounded_path(&inner_rect, inner_radii).reverse_subpaths();
-            ring.extend(inner_rev.elements().iter().copied());
-        }
-
-        let ix0 = (bounds.x + l).min(bounds.x + bounds.width) as f64;
-        let iy0 = (bounds.y + t).min(bounds.y + bounds.height) as f64;
-        let ix1 = (bounds.x + bounds.width - r).max(bounds.x) as f64;
-        let iy1 = (bounds.y + bounds.height - b).max(bounds.y) as f64;
-
-        self.ctx.push_clip_path(&ring);
-        if has_top && let Some(c) = colors.top {
-            let trap = trapezoid((x0, y0), (x1, y0), (ix1, iy0), (ix0, iy0));
-            self.ctx.set_paint(scale_alpha(c, opacity));
-            self.ctx.fill_path(&trap);
-        }
-        if has_right && let Some(c) = colors.right {
-            let trap = trapezoid((x1, y0), (x1, y1), (ix1, iy1), (ix1, iy0));
-            self.ctx.set_paint(scale_alpha(c, opacity));
-            self.ctx.fill_path(&trap);
-        }
-        if has_bottom && let Some(c) = colors.bottom {
-            let trap = trapezoid((x1, y1), (x0, y1), (ix0, iy1), (ix1, iy1));
-            self.ctx.set_paint(scale_alpha(c, opacity));
-            self.ctx.fill_path(&trap);
-        }
-        if has_left && let Some(c) = colors.left {
-            let trap = trapezoid((x0, y1), (x0, y0), (ix0, iy0), (ix0, iy1));
-            self.ctx.set_paint(scale_alpha(c, opacity));
-            self.ctx.fill_path(&trap);
-        }
-        self.ctx.pop_clip_path();
-    }
-
-    /// Paint one registered run with its top-left at `(x, y)`.
-    ///
-    /// The run is painted exactly as it stands: broken at the width the
-    /// layout pass settled on, because that is the break `solve` measured and
-    /// placed the box for. Re-breaking here at any other width would paint
-    /// text that does not match its own bounds.
-    fn draw_glyphs(&mut self, run: u32, x: f32, y: f32, opacity: f32, text: &TextEngine) {
-        let opacity = opacity.clamp(0.0, 1.0);
-        if opacity <= 0.0 {
-            return;
-        }
-        let Some(registered) = text.get(run) else {
-            return;
-        };
-        self.ctx
-            .set_transform(Affine::translate((x as f64, y as f64)));
-
-        for line in registered.paint_layout().lines() {
-            for item in line.items() {
-                let parley::PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-                    continue;
-                };
-                // Each stretch of glyphs is in the colour of the part of the
-                // run it came from.
-                let part = glyph_run.style().brush;
-                let color = scale_alpha(registered.color_of(part), opacity);
-                self.ctx.set_paint(color);
-                let parley_run = glyph_run.run();
-                let font = parley_run.font().clone();
-                let size = parley_run.font_size();
-                let coords = parley_run.normalized_coords();
-                self.ctx
-                    .glyph_run(&mut self.resources, &font)
-                    .font_size(size)
-                    .normalized_coords(coords)
-                    .hint(true)
-                    .fill_glyphs(glyph_run.positioned_glyphs().map(|g| vello_cpu::Glyph {
-                        id: g.id,
-                        x: g.x,
-                        y: g.y,
-                    }));
-
-                // Text decoration (underline / line-through).
-                let (underline, strikethrough) = registered.decorations_of(part);
-                if underline || strikethrough {
-                    let adv = glyph_run.advance();
-                    if adv > 0.0 {
-                        let metrics = parley_run.metrics();
-                        let baseline = glyph_run.baseline();
-                        self.ctx.set_paint(color);
-                        if underline {
-                            let dy = baseline + metrics.underline_offset.abs().max(size * 0.08);
-                            let thickness = metrics.underline_size.max(1.0);
-                            self.ctx.fill_rect(&KRect::new(
-                                glyph_run.offset() as f64,
-                                dy as f64,
-                                (glyph_run.offset() + adv) as f64,
-                                (dy + thickness) as f64,
-                            ));
-                        }
-                        if strikethrough {
-                            let dy = baseline
-                                - metrics.strikethrough_offset.abs().max(metrics.ascent * 0.35);
-                            let thickness = metrics.strikethrough_size.max(1.0);
-                            self.ctx.fill_rect(&KRect::new(
-                                glyph_run.offset() as f64,
-                                dy as f64,
-                                (glyph_run.offset() + adv) as f64,
-                                (dy + thickness) as f64,
-                            ));
+                _ => {
+                    if entry.bounds.width <= 0.0
+                        || entry.bounds.height <= 0.0
+                        || !rects_intersect(&entry.bounds, &tile_frect)
+                    {
+                        continue;
+                    }
+                    for pending in &mut clip_stack {
+                        if !pending.emitted {
+                            let shifted = offset_rect(&pending.clip.rect, ox, oy);
+                            ctx.push_clip_path(&rounded_path(&shifted, pending.clip.radii));
+                            pending.emitted = true;
                         }
                     }
+                    draw_single_command(ctx, &mut self.resources, &entry.cmd, text, ox, oy);
                 }
             }
         }
-        self.ctx.set_transform(Affine::IDENTITY);
-    }
-
-    fn draw_vector(&mut self, v: &VectorCmd) {
-        let opacity = v.opacity.clamp(0.0, 1.0);
-        if opacity <= 0.0
-            || v.bounds.width <= 0.0
-            || v.bounds.height <= 0.0
-            || v.view_box.width <= 0.0
-            || v.view_box.height <= 0.0
-        {
-            return;
-        }
-        let sx = (v.bounds.width / v.view_box.width) as f64;
-        let sy = (v.bounds.height / v.view_box.height) as f64;
-        let transform = Affine::translate((v.bounds.x as f64, v.bounds.y as f64))
-            * Affine::scale_non_uniform(sx, sy)
-            * Affine::translate((-v.view_box.x as f64, -v.view_box.y as f64));
-        let stroke_scale = ((sx + sy) * 0.5).max(0.001);
-
-        let resolve_paint = |p: VectorPaint| -> AlphaColor<Srgb> {
-            match p {
-                VectorPaint::CurrentColor(a) => scale_alpha(v.color, opacity * a.clamp(0.0, 1.0)),
-                VectorPaint::Solid(c) => scale_alpha(c, opacity),
-            }
-        };
-
-        self.ctx.set_transform(transform);
-        for layer in &v.layers {
-            if let Some(fill) = layer.fill {
-                self.ctx.set_fill_rule(match layer.fill_rule {
-                    FillRule::NonZero => Fill::NonZero,
-                    FillRule::EvenOdd => Fill::EvenOdd,
-                });
-                self.ctx.set_paint(resolve_paint(fill));
-                self.ctx.fill_path(&layer.path);
-            }
-            if let Some(st) = layer.stroke
-                && st.width > 0.0
-            {
-                let cap = match st.line_cap {
-                    LineCap::Butt => Cap::Butt,
-                    LineCap::Round => Cap::Round,
-                    LineCap::Square => Cap::Square,
-                };
-                let join = match st.line_join {
-                    LineJoin::Miter => Join::Miter,
-                    LineJoin::Round => Join::Round,
-                    LineJoin::Bevel => Join::Bevel,
-                };
-                let stroke = Stroke::new((st.width as f64) * stroke_scale)
-                    .with_caps(cap)
-                    .with_join(join);
-                self.ctx.set_paint(resolve_paint(st.paint));
-                self.ctx.set_stroke(stroke);
-                self.ctx.stroke_path(&layer.path);
+        for pending in clip_stack.into_iter().rev() {
+            if pending.emitted {
+                ctx.pop_clip_path();
             }
         }
-        self.ctx.set_fill_rule(Fill::NonZero);
-        self.ctx.set_transform(Affine::IDENTITY);
-    }
 
-    fn draw_image(&mut self, img: &ImageCmd) {
-        let opacity = img.opacity.clamp(0.0, 1.0);
-        if opacity <= 0.0 || img.bounds.width <= 0.0 || img.bounds.height <= 0.0 {
-            return;
-        }
-        let iw = img.pixmap.width() as f32;
-        let ih = img.pixmap.height() as f32;
-        if iw <= 0.0 || ih <= 0.0 {
-            return;
-        }
-        let bw = img.bounds.width;
-        let bh = img.bounds.height;
-        let (sx, sy) = match img.fit {
-            ImageFit::Fill => (bw / iw, bh / ih),
-            ImageFit::Contain => {
-                let s = (bw / iw).min(bh / ih);
-                (s, s)
-            }
-            ImageFit::Cover => {
-                let s = (bw / iw).max(bh / ih);
-                (s, s)
-            }
-            ImageFit::None => (1.0, 1.0),
-        };
-        let dw = iw * sx;
-        let dh = ih * sy;
-        let dx = img.bounds.x + (bw - dw) * 0.5;
-        let dy = img.bounds.y + (bh - dh) * 0.5;
+        ctx.set_transform(Affine::IDENTITY);
+        ctx.flush();
+        ctx.render(pixmap, &mut self.resources);
 
-        let radii = img
-            .corner_radii
-            .unwrap_or_else(|| Corners::all(img.corner_radius));
-        let clip_path = rounded_path(&img.bounds, radii);
-        self.ctx.push_clip_path(&clip_path);
-        self.ctx.set_transform(Affine::IDENTITY);
-        self.ctx.set_paint_transform(
-            Affine::translate((dx as f64, dy as f64))
-                * Affine::scale_non_uniform(sx as f64, sy as f64),
-        );
-        self.ctx.set_paint(Image {
-            image: ImageSource::Pixmap(img.pixmap.clone()),
-            sampler: ImageSampler {
-                x_extend: Extend::Pad,
-                y_extend: Extend::Pad,
-                quality: ImageQuality::Medium,
-                alpha: opacity,
-            },
-        });
-        self.ctx.fill_rect(&KRect::new(
-            dx as f64,
-            dy as f64,
-            (dx + dw) as f64,
-            (dy + dh) as f64,
-        ));
-        self.ctx.set_paint_transform(Affine::IDENTITY);
-        self.ctx.pop_clip_path();
-    }
-
-    fn draw_decoration(&mut self, d: &DecorationCmd) {
-        let opacity = d.opacity.clamp(0.0, 1.0);
-        if opacity <= 0.0 || d.bounds.width <= 0.0 || d.bounds.height <= 0.0 {
-            return;
-        }
-        let radii = Corners::all(d.corner_radius.max(0.0));
-        if let Some(bg) = d.background {
-            let path = rounded_path(&d.bounds, radii);
-            self.ctx.set_paint(scale_alpha(bg, opacity));
-            self.ctx.fill_path(&path);
-        }
-        if let Some(bc) = d.border_color
-            && d.border_width > 0.0
-        {
-            let inset = inset_rect(&d.bounds, d.border_width * 0.5);
-            let inner_radii = Corners {
-                top_left: (radii.top_left - d.border_width * 0.5).max(0.0),
-                top_right: (radii.top_right - d.border_width * 0.5).max(0.0),
-                bottom_right: (radii.bottom_right - d.border_width * 0.5).max(0.0),
-                bottom_left: (radii.bottom_left - d.border_width * 0.5).max(0.0),
-            };
-            let path = rounded_path(&inset, inner_radii);
-            self.ctx.set_paint(scale_alpha(bc, opacity));
-            self.ctx.set_stroke(Stroke::new(d.border_width as f64));
-            self.ctx.stroke_path(&path);
-        }
-        if d.underline_style != DecorationUnderline::None {
-            let color = d
-                .underline_color
-                .or(d.border_color)
-                .unwrap_or(Color::rgb(0.9, 0.2, 0.2));
-            let x0 = d.bounds.x as f64;
-            let x1 = (d.bounds.x + d.bounds.width) as f64;
-            let y = (d.bounds.y + d.bounds.height - 1.5) as f64;
-            self.ctx.set_paint(scale_alpha(color, opacity));
-            match d.underline_style {
-                DecorationUnderline::None => {}
-                DecorationUnderline::Solid => {
-                    self.ctx.fill_rect(&KRect::new(x0, y, x1, y + 1.5));
-                }
-                DecorationUnderline::Dashed => {
-                    let mut p = BezPath::new();
-                    p.move_to(Point::new(x0, y));
-                    p.line_to(Point::new(x1, y));
-                    self.ctx
-                        .set_stroke(Stroke::new(1.5).with_dashes(0.0, [4.0, 3.0]));
-                    self.ctx.stroke_path(&p);
-                }
-                DecorationUnderline::Wavy => {
-                    let mut p = BezPath::new();
-                    let step = 3.0;
-                    let amp = 1.5;
-                    p.move_to(Point::new(x0, y));
-                    let mut x = x0;
-                    let mut up = true;
-                    while x < x1 {
-                        let nx = (x + step).min(x1);
-                        let mid = (x + nx) * 0.5;
-                        let cy = if up { y - amp } else { y + amp };
-                        p.quad_to(Point::new(mid, cy), Point::new(nx, y));
-                        x = nx;
-                        up = !up;
-                    }
-                    self.ctx
-                        .set_stroke(Stroke::new(1.3).with_caps(Cap::Round).with_join(Join::Round));
-                    self.ctx.stroke_path(&p);
-                }
-            }
+        // Copy tile scanlines into the main surface pixmap.
+        let full_w = self.width as usize;
+        let tw_usize = tw as usize;
+        let dst = self.pixmap.data_mut();
+        let src = self.tile_pixmap.as_ref().expect("tile pixmap allocated").data();
+        for row in 0..(th as usize) {
+            let dst_off = (tile.y0 + row) * full_w + tile.x0;
+            let src_off = row * tw_usize;
+            dst[dst_off..dst_off + tw_usize].copy_from_slice(&src[src_off..src_off + tw_usize]);
         }
     }
 
@@ -624,6 +407,1201 @@ impl Painter {
     pub fn pixels_rgba_bytes(&self) -> &[u8] {
         self.pixmap.data_as_u8_slice()
     }
+}
+
+impl PaintBackend for Painter {
+    fn resize(&mut self, width: u16, height: u16) {
+        Painter::resize(self, width, height);
+    }
+
+    fn size(&self) -> (u16, u16) {
+        Painter::size(self)
+    }
+
+    fn draw(&mut self, commands: &[Command], background: Color, text: &TextEngine) {
+        Painter::draw(self, commands, background, text);
+    }
+
+    fn draw_timed(&mut self, commands: &[Command], background: Color, text: &TextEngine) -> u64 {
+        Painter::draw_timed(self, commands, background, text)
+    }
+
+    fn draw_with_damage_timed(
+        &mut self,
+        commands: &[Command],
+        background: Color,
+        text: &TextEngine,
+        dirty_rects: &[Rect],
+        scroll_blits: &[ScrollBlit],
+    ) -> u64 {
+        Painter::draw_with_damage_timed(self, commands, background, text, dirty_rects, scroll_blits)
+    }
+
+    fn pixels(&self) -> &[PremulRgba8] {
+        Painter::pixels(self)
+    }
+
+    fn blit_to(&self, out: &mut [u32]) {
+        Painter::blit_to(self, out);
+    }
+
+    fn blit_rgba_unpremul(&self, out: &mut [u8]) {
+        Painter::blit_rgba_unpremul(self, out);
+    }
+
+    fn pixels_rgba_bytes(&self) -> &[u8] {
+        Painter::pixels_rgba_bytes(self)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn elapsed_us(started: std::time::Instant) -> u64 {
+    started.elapsed().as_micros() as u64
+}
+
+#[cfg(target_arch = "wasm32")]
+fn elapsed_us(_started: ()) -> u64 {
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_full_into(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    pixmap: &mut Pixmap,
+    width: u16,
+    height: u16,
+    commands: &[Command],
+    background: Color,
+    text: &TextEngine,
+) {
+    ctx.reset();
+    ctx.set_paint(alpha(background));
+    ctx.fill_rect(&KRect::new(0.0, 0.0, width as f64, height as f64));
+
+    // A component may leave clips unbalanced; the rasterizer must not be
+    // left holding them, so they are counted and popped at the end.
+    let mut clips = 0usize;
+    for command in commands {
+        match command {
+            Command::PushClip(c) => {
+                ctx.push_clip_path(&rounded_path(&c.rect, c.radii));
+                clips += 1;
+            }
+            Command::PopClip => {
+                if clips > 0 {
+                    ctx.pop_clip_path();
+                    clips -= 1;
+                }
+            }
+            _ => draw_single_command(ctx, resources, command, text, 0.0, 0.0),
+        }
+    }
+    for _ in 0..clips {
+        ctx.pop_clip_path();
+    }
+
+    ctx.set_transform(Affine::IDENTITY);
+    ctx.flush();
+    ctx.render(pixmap, resources);
+}
+
+fn draw_single_command(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    command: &Command,
+    text: &TextEngine,
+    ox: f32,
+    oy: f32,
+) {
+    match command {
+        Command::Quad(q) => draw_quad(ctx, q, ox, oy),
+        Command::Glyphs(g) => draw_glyphs(ctx, resources, g.run, g.x, g.y, g.opacity, text, ox, oy),
+        Command::Vector(v) => draw_vector(ctx, v, ox, oy),
+        Command::Image(img) => draw_image(ctx, img, ox, oy),
+        Command::Decoration(d) => draw_decoration(ctx, d, ox, oy),
+        Command::PushClip(_) | Command::PopClip => {}
+    }
+}
+
+fn draw_quad(ctx: &mut RenderContext, q: &Quad, ox: f32, oy: f32) {
+    let opacity = q.opacity.clamp(0.0, 1.0);
+    if opacity <= 0.0 {
+        return;
+    }
+    let bounds = offset_rect(&q.bounds, ox, oy);
+    let radii = q.effective_corner_radii();
+
+    // 1. Subtle outer box shadow (painted behind background).
+    if let Some(shadow) = q.shadow {
+        draw_shadow(ctx, &bounds, radii, shadow, opacity);
+    }
+
+    // 2. Background fill.
+    if let Some(fill) = q.background {
+        let path = rounded_path(&bounds, radii);
+        ctx.set_paint(scale_alpha(fill, opacity));
+        ctx.fill_path(&path);
+    }
+
+    // 3. Borders (uniform fast path or per-side widths/colors).
+    let widths = q.effective_border_widths();
+    let colors = q.effective_border_colors();
+    draw_borders(ctx, &bounds, radii, widths, colors, opacity);
+
+    // 4. External focus ring / outline (painted outside box bounds).
+    if let Some(outline) = q.outline
+        && outline.width > 0.0
+        && outline.color.a > 0.0
+    {
+        let expand = outline.offset + outline.width / 2.0;
+        let outline_rect = expand_rect(&bounds, expand);
+        let outline_radii = radii.expand_by(expand);
+        let path = rounded_path(&outline_rect, outline_radii);
+        ctx.set_paint(scale_alpha(outline.color, opacity));
+        ctx.set_stroke(Stroke::new(outline.width as f64));
+        ctx.stroke_path(&path);
+    }
+}
+
+fn draw_shadow(
+    ctx: &mut RenderContext,
+    bounds: &Rect,
+    radii: Corners,
+    shadow: Shadow,
+    opacity: f32,
+) {
+    if shadow.color.a <= 0.0 {
+        return;
+    }
+    let shadow_rect = Rect {
+        x: bounds.x + shadow.offset_x - shadow.spread,
+        y: bounds.y + shadow.offset_y - shadow.spread,
+        width: (bounds.width + shadow.spread * 2.0).max(0.0),
+        height: (bounds.height + shadow.spread * 2.0).max(0.0),
+    };
+    if shadow_rect.width <= 0.0 || shadow_rect.height <= 0.0 {
+        return;
+    }
+    ctx.set_paint(scale_alpha(shadow.color, opacity));
+    if shadow.blur > 0.0 {
+        let avg_r =
+            (radii.top_left + radii.top_right + radii.bottom_right + radii.bottom_left) * 0.25;
+        let shadow_radius = if avg_r > 0.0 {
+            (avg_r + shadow.spread).max(0.0)
+        } else {
+            shadow.spread.max(0.0)
+        };
+        let max_r = shadow_rect.width.min(shadow_rect.height) * 0.5;
+        let krect = KRect::new(
+            shadow_rect.x as f64,
+            shadow_rect.y as f64,
+            (shadow_rect.x + shadow_rect.width) as f64,
+            (shadow_rect.y + shadow_rect.height) as f64,
+        );
+        let std_dev = shadow.blur * 0.5;
+        ctx.fill_blurred_rounded_rect(&krect, shadow_radius.min(max_r), std_dev, false);
+    } else {
+        let shadow_radii = radii.expand_by(shadow.spread);
+        let path = rounded_path(&shadow_rect, shadow_radii);
+        ctx.fill_path(&path);
+    }
+}
+
+fn draw_borders(
+    ctx: &mut RenderContext,
+    bounds: &Rect,
+    radii: Corners,
+    widths: Edges,
+    colors: BorderColors,
+    opacity: f32,
+) {
+    let has_top = widths.top > 0.0 && colors.top.is_some();
+    let has_right = widths.right > 0.0 && colors.right.is_some();
+    let has_bottom = widths.bottom > 0.0 && colors.bottom.is_some();
+    let has_left = widths.left > 0.0 && colors.left.is_some();
+    if !(has_top || has_right || has_bottom || has_left) {
+        return;
+    }
+
+    // Fast uniform path: all 4 sides same width and color.
+    if has_top
+        && has_right
+        && has_bottom
+        && has_left
+        && (widths.top - widths.right).abs() < 1e-4
+        && (widths.top - widths.bottom).abs() < 1e-4
+        && (widths.top - widths.left).abs() < 1e-4
+        && colors.top == colors.right
+        && colors.top == colors.bottom
+        && colors.top == colors.left
+    {
+        let w = widths.top;
+        let color = colors.top.expect("checked above");
+        let inset = inset_rect(bounds, w / 2.0);
+        let inset_radii = Corners {
+            top_left: (radii.top_left - w / 2.0).max(0.0),
+            top_right: (radii.top_right - w / 2.0).max(0.0),
+            bottom_right: (radii.bottom_right - w / 2.0).max(0.0),
+            bottom_left: (radii.bottom_left - w / 2.0).max(0.0),
+        };
+        let path = rounded_path(&inset, inset_radii);
+        ctx.set_paint(scale_alpha(color, opacity));
+        ctx.set_stroke(Stroke::new(w as f64));
+        ctx.stroke_path(&path);
+        return;
+    }
+
+    // General per-side path: clip to the exact border ring (outer rounded
+    // rect minus inner rounded rect using opposite winding) and paint each
+    // active side as a mitered trapezoid.
+    let t = if has_top { widths.top.max(0.0) } else { 0.0 };
+    let r = if has_right { widths.right.max(0.0) } else { 0.0 };
+    let b = if has_bottom { widths.bottom.max(0.0) } else { 0.0 };
+    let l = if has_left { widths.left.max(0.0) } else { 0.0 };
+
+    let x0 = bounds.x as f64;
+    let y0 = bounds.y as f64;
+    let x1 = (bounds.x + bounds.width) as f64;
+    let y1 = (bounds.y + bounds.height) as f64;
+
+    let inner_w = (bounds.width - l - r).max(0.0);
+    let inner_h = (bounds.height - t - b).max(0.0);
+    let inner_rect = Rect {
+        x: bounds.x + l,
+        y: bounds.y + t,
+        width: inner_w,
+        height: inner_h,
+    };
+    let inner_radii = radii.inset_by(Edges {
+        top: t,
+        right: r,
+        bottom: b,
+        left: l,
+    });
+
+    let mut ring = rounded_path(bounds, radii);
+    if inner_w > 0.0 && inner_h > 0.0 {
+        let inner_rev = rounded_path(&inner_rect, inner_radii).reverse_subpaths();
+        ring.extend(inner_rev.elements().iter().copied());
+    }
+
+    let ix0 = (bounds.x + l).min(bounds.x + bounds.width) as f64;
+    let iy0 = (bounds.y + t).min(bounds.y + bounds.height) as f64;
+    let ix1 = (bounds.x + bounds.width - r).max(bounds.x) as f64;
+    let iy1 = (bounds.y + bounds.height - b).max(bounds.y) as f64;
+
+    ctx.push_clip_path(&ring);
+    if has_top && let Some(c) = colors.top {
+        let trap = trapezoid((x0, y0), (x1, y0), (ix1, iy0), (ix0, iy0));
+        ctx.set_paint(scale_alpha(c, opacity));
+        ctx.fill_path(&trap);
+    }
+    if has_right && let Some(c) = colors.right {
+        let trap = trapezoid((x1, y0), (x1, y1), (ix1, iy1), (ix1, iy0));
+        ctx.set_paint(scale_alpha(c, opacity));
+        ctx.fill_path(&trap);
+    }
+    if has_bottom && let Some(c) = colors.bottom {
+        let trap = trapezoid((x1, y1), (x0, y1), (ix0, iy1), (ix1, iy1));
+        ctx.set_paint(scale_alpha(c, opacity));
+        ctx.fill_path(&trap);
+    }
+    if has_left && let Some(c) = colors.left {
+        let trap = trapezoid((x0, y1), (x0, y0), (ix0, iy0), (ix0, iy1));
+        ctx.set_paint(scale_alpha(c, opacity));
+        ctx.fill_path(&trap);
+    }
+    ctx.pop_clip_path();
+}
+
+/// Paint one registered run with its top-left at `(x + ox, y + oy)`.
+#[allow(clippy::too_many_arguments)]
+fn draw_glyphs(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    run: u32,
+    x: f32,
+    y: f32,
+    opacity: f32,
+    text: &TextEngine,
+    ox: f32,
+    oy: f32,
+) {
+    let opacity = opacity.clamp(0.0, 1.0);
+    if opacity <= 0.0 {
+        return;
+    }
+    let Some(registered) = text.get(run) else {
+        return;
+    };
+    ctx.set_transform(Affine::translate(((x + ox) as f64, (y + oy) as f64)));
+
+    for line in registered.paint_layout().lines() {
+        for item in line.items() {
+            let parley::PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                continue;
+            };
+            let part = glyph_run.style().brush;
+            let color = scale_alpha(registered.color_of(part), opacity);
+            ctx.set_paint(color);
+            let parley_run = glyph_run.run();
+            let font = parley_run.font().clone();
+            let size = parley_run.font_size();
+            let coords = parley_run.normalized_coords();
+            ctx.glyph_run(resources, &font)
+                .font_size(size)
+                .normalized_coords(coords)
+                .hint(true)
+                .fill_glyphs(glyph_run.positioned_glyphs().map(|g| vello_cpu::Glyph {
+                    id: g.id,
+                    x: g.x,
+                    y: g.y,
+                }));
+
+            // Text decoration (underline / line-through).
+            let (underline, strikethrough) = registered.decorations_of(part);
+            if underline || strikethrough {
+                let adv = glyph_run.advance();
+                if adv > 0.0 {
+                    let metrics = parley_run.metrics();
+                    let baseline = glyph_run.baseline();
+                    ctx.set_paint(color);
+                    if underline {
+                        let dy = baseline + metrics.underline_offset.abs().max(size * 0.08);
+                        let thickness = metrics.underline_size.max(1.0);
+                        ctx.fill_rect(&KRect::new(
+                            glyph_run.offset() as f64,
+                            dy as f64,
+                            (glyph_run.offset() + adv) as f64,
+                            (dy + thickness) as f64,
+                        ));
+                    }
+                    if strikethrough {
+                        let dy =
+                            baseline - metrics.strikethrough_offset.abs().max(metrics.ascent * 0.35);
+                        let thickness = metrics.strikethrough_size.max(1.0);
+                        ctx.fill_rect(&KRect::new(
+                            glyph_run.offset() as f64,
+                            dy as f64,
+                            (glyph_run.offset() + adv) as f64,
+                            (dy + thickness) as f64,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    ctx.set_transform(Affine::IDENTITY);
+}
+
+fn draw_vector(ctx: &mut RenderContext, v: &VectorCmd, ox: f32, oy: f32) {
+    let opacity = v.opacity.clamp(0.0, 1.0);
+    if opacity <= 0.0
+        || v.bounds.width <= 0.0
+        || v.bounds.height <= 0.0
+        || v.view_box.width <= 0.0
+        || v.view_box.height <= 0.0
+    {
+        return;
+    }
+    let sx = (v.bounds.width / v.view_box.width) as f64;
+    let sy = (v.bounds.height / v.view_box.height) as f64;
+    let transform = Affine::translate(((v.bounds.x + ox) as f64, (v.bounds.y + oy) as f64))
+        * Affine::scale_non_uniform(sx, sy)
+        * Affine::translate((-v.view_box.x as f64, -v.view_box.y as f64));
+    let stroke_scale = ((sx + sy) * 0.5).max(0.001);
+
+    let resolve_paint = |p: VectorPaint| -> AlphaColor<Srgb> {
+        match p {
+            VectorPaint::CurrentColor(a) => scale_alpha(v.color, opacity * a.clamp(0.0, 1.0)),
+            VectorPaint::Solid(c) => scale_alpha(c, opacity),
+        }
+    };
+
+    ctx.set_transform(transform);
+    for layer in &v.layers {
+        if let Some(fill) = layer.fill {
+            ctx.set_fill_rule(match layer.fill_rule {
+                FillRule::NonZero => Fill::NonZero,
+                FillRule::EvenOdd => Fill::EvenOdd,
+            });
+            ctx.set_paint(resolve_paint(fill));
+            ctx.fill_path(&layer.path);
+        }
+        if let Some(st) = layer.stroke
+            && st.width > 0.0
+        {
+            let cap = match st.line_cap {
+                LineCap::Butt => Cap::Butt,
+                LineCap::Round => Cap::Round,
+                LineCap::Square => Cap::Square,
+            };
+            let join = match st.line_join {
+                LineJoin::Miter => Join::Miter,
+                LineJoin::Round => Join::Round,
+                LineJoin::Bevel => Join::Bevel,
+            };
+            let stroke = Stroke::new((st.width as f64) * stroke_scale)
+                .with_caps(cap)
+                .with_join(join);
+            ctx.set_paint(resolve_paint(st.paint));
+            ctx.set_stroke(stroke);
+            ctx.stroke_path(&layer.path);
+        }
+    }
+    ctx.set_fill_rule(Fill::NonZero);
+    ctx.set_transform(Affine::IDENTITY);
+}
+
+fn draw_image(ctx: &mut RenderContext, img: &ImageCmd, ox: f32, oy: f32) {
+    let opacity = img.opacity.clamp(0.0, 1.0);
+    if opacity <= 0.0 || img.bounds.width <= 0.0 || img.bounds.height <= 0.0 {
+        return;
+    }
+    let iw = img.pixmap.width() as f32;
+    let ih = img.pixmap.height() as f32;
+    if iw <= 0.0 || ih <= 0.0 {
+        return;
+    }
+    let bounds = offset_rect(&img.bounds, ox, oy);
+    let bw = bounds.width;
+    let bh = bounds.height;
+    let (sx, sy) = match img.fit {
+        ImageFit::Fill => (bw / iw, bh / ih),
+        ImageFit::Contain => {
+            let s = (bw / iw).min(bh / ih);
+            (s, s)
+        }
+        ImageFit::Cover => {
+            let s = (bw / iw).max(bh / ih);
+            (s, s)
+        }
+        ImageFit::None => (1.0, 1.0),
+    };
+    let dw = iw * sx;
+    let dh = ih * sy;
+    let dx = bounds.x + (bw - dw) * 0.5;
+    let dy = bounds.y + (bh - dh) * 0.5;
+
+    let radii = img
+        .corner_radii
+        .unwrap_or_else(|| Corners::all(img.corner_radius));
+    let clip_path = rounded_path(&bounds, radii);
+    ctx.push_clip_path(&clip_path);
+    ctx.set_transform(Affine::IDENTITY);
+    ctx.set_paint_transform(
+        Affine::translate((dx as f64, dy as f64))
+            * Affine::scale_non_uniform(sx as f64, sy as f64),
+    );
+    ctx.set_paint(Image {
+        image: ImageSource::Pixmap(img.pixmap.clone()),
+        sampler: ImageSampler {
+            x_extend: Extend::Pad,
+            y_extend: Extend::Pad,
+            quality: ImageQuality::Medium,
+            alpha: opacity,
+        },
+    });
+    ctx.fill_rect(&KRect::new(
+        dx as f64,
+        dy as f64,
+        (dx + dw) as f64,
+        (dy + dh) as f64,
+    ));
+    ctx.set_paint_transform(Affine::IDENTITY);
+    ctx.pop_clip_path();
+}
+
+fn draw_decoration(ctx: &mut RenderContext, d: &DecorationCmd, ox: f32, oy: f32) {
+    let opacity = d.opacity.clamp(0.0, 1.0);
+    if opacity <= 0.0 || d.bounds.width <= 0.0 || d.bounds.height <= 0.0 {
+        return;
+    }
+    let bounds = offset_rect(&d.bounds, ox, oy);
+    let radii = Corners::all(d.corner_radius.max(0.0));
+    if let Some(bg) = d.background {
+        let path = rounded_path(&bounds, radii);
+        ctx.set_paint(scale_alpha(bg, opacity));
+        ctx.fill_path(&path);
+    }
+    if let Some(bc) = d.border_color
+        && d.border_width > 0.0
+    {
+        let inset = inset_rect(&bounds, d.border_width * 0.5);
+        let inner_radii = Corners {
+            top_left: (radii.top_left - d.border_width * 0.5).max(0.0),
+            top_right: (radii.top_right - d.border_width * 0.5).max(0.0),
+            bottom_right: (radii.bottom_right - d.border_width * 0.5).max(0.0),
+            bottom_left: (radii.bottom_left - d.border_width * 0.5).max(0.0),
+        };
+        let path = rounded_path(&inset, inner_radii);
+        ctx.set_paint(scale_alpha(bc, opacity));
+        ctx.set_stroke(Stroke::new(d.border_width as f64));
+        ctx.stroke_path(&path);
+    }
+    if d.underline_style != DecorationUnderline::None {
+        let color = d
+            .underline_color
+            .or(d.border_color)
+            .unwrap_or(Color::rgb(0.9, 0.2, 0.2));
+        let x0 = bounds.x as f64;
+        let x1 = (bounds.x + bounds.width) as f64;
+        let y = (bounds.y + bounds.height - 1.5) as f64;
+        ctx.set_paint(scale_alpha(color, opacity));
+        match d.underline_style {
+            DecorationUnderline::None => {}
+            DecorationUnderline::Solid => {
+                ctx.fill_rect(&KRect::new(x0, y, x1, y + 1.5));
+            }
+            DecorationUnderline::Dashed => {
+                let mut p = BezPath::new();
+                p.move_to(Point::new(x0, y));
+                p.line_to(Point::new(x1, y));
+                ctx.set_stroke(Stroke::new(1.5).with_dashes(0.0, [4.0, 3.0]));
+                ctx.stroke_path(&p);
+            }
+            DecorationUnderline::Wavy => {
+                let mut p = BezPath::new();
+                let step = 3.0;
+                let amp = 1.5;
+                p.move_to(Point::new(x0, y));
+                let mut x = x0;
+                let mut up = true;
+                while x < x1 {
+                    let nx = (x + step).min(x1);
+                    let mid = (x + nx) * 0.5;
+                    let cy = if up { y - amp } else { y + amp };
+                    p.quad_to(Point::new(mid, cy), Point::new(nx, y));
+                    x = nx;
+                    up = !up;
+                }
+                ctx.set_stroke(Stroke::new(1.3).with_caps(Cap::Round).with_join(Join::Round));
+                ctx.stroke_path(&p);
+            }
+        }
+    }
+}
+
+fn build_snapshot(commands: &[Command], width: u16, height: u16, text: &TextEngine) -> Vec<CachedCmd> {
+    let viewport = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: width as f32,
+        height: height as f32,
+    };
+    let mut clip_stack = vec![viewport];
+    let mut out = Vec::with_capacity(commands.len());
+    for cmd in commands {
+        match cmd {
+            Command::PushClip(c) => {
+                let cur = *clip_stack.last().unwrap_or(&viewport);
+                clip_stack.push(intersect_rect(&cur, &c.rect));
+                out.push(CachedCmd {
+                    cmd: cmd.clone(),
+                    bounds: c.rect,
+                    run_version: 0,
+                });
+            }
+            Command::PopClip => {
+                if clip_stack.len() > 1 {
+                    clip_stack.pop();
+                }
+                out.push(CachedCmd {
+                    cmd: Command::PopClip,
+                    bounds: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 0.0,
+                        height: 0.0,
+                    },
+                    run_version: 0,
+                });
+            }
+            _ => {
+                let cur = *clip_stack.last().unwrap_or(&viewport);
+                let outer = command_outer_bounds(cmd, text);
+                let bounds = intersect_rect(&cur, &outer);
+                let run_version = match cmd {
+                    Command::Glyphs(g) => text.run_version(g.run),
+                    _ => 0,
+                };
+                out.push(CachedCmd {
+                    cmd: cmd.clone(),
+                    bounds,
+                    run_version,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn command_outer_bounds(cmd: &Command, text: &TextEngine) -> Rect {
+    match cmd {
+        Command::Quad(q) => {
+            let mut r = expand_rect(&q.bounds, 2.0);
+            if let Some(s) = q.shadow
+                && s.color.a > 0.0
+            {
+                let blur_pad = s.blur.max(0.0) * 1.5 + 2.0;
+                let sr = Rect {
+                    x: q.bounds.x + s.offset_x - s.spread - blur_pad,
+                    y: q.bounds.y + s.offset_y - s.spread - blur_pad,
+                    width: (q.bounds.width + s.spread * 2.0).max(0.0) + blur_pad * 2.0,
+                    height: (q.bounds.height + s.spread * 2.0).max(0.0) + blur_pad * 2.0,
+                };
+                r = union_rect(&r, &sr);
+            }
+            if let Some(o) = q.outline
+                && o.width > 0.0
+                && o.color.a > 0.0
+            {
+                r = union_rect(&r, &expand_rect(&q.bounds, o.offset.max(0.0) + o.width + 2.0));
+            }
+            r
+        }
+        Command::Glyphs(g) => match text.get(g.run) {
+            Some(reg) => {
+                let layout = reg.paint_layout();
+                Rect {
+                    x: g.x - 4.0,
+                    y: g.y - 4.0,
+                    width: layout.full_width() + 8.0,
+                    height: layout.height() + 8.0,
+                }
+            }
+            None => Rect {
+                x: g.x,
+                y: g.y,
+                width: 0.0,
+                height: 0.0,
+            },
+        },
+        Command::Vector(v) => {
+            let max_stroke = v
+                .layers
+                .iter()
+                .filter_map(|l| l.stroke)
+                .map(|s| s.width)
+                .fold(0.0_f32, f32::max);
+            let sx = v.bounds.width / v.view_box.width.max(1e-3);
+            let sy = v.bounds.height / v.view_box.height.max(1e-3);
+            let pad = max_stroke * ((sx + sy) * 0.5) * 0.5 + 2.0;
+            expand_rect(&v.bounds, pad)
+        }
+        Command::Image(img) => expand_rect(&img.bounds, 2.0),
+        Command::Decoration(d) => expand_rect(&d.bounds, d.border_width.max(0.0) * 0.5 + 3.0),
+        Command::PushClip(c) => c.rect,
+        Command::PopClip => Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        },
+    }
+}
+
+fn snapshots_equal(a: &[CachedCmd], b: &[CachedCmd]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| cached_cmd_eq(x, y, 0))
+}
+
+fn cached_cmd_eq(a: &CachedCmd, b: &CachedCmd, dy: i32) -> bool {
+    if a.run_version != b.run_version {
+        return false;
+    }
+    if dy == 0 {
+        return match (&a.cmd, &b.cmd) {
+            (Command::Image(ia), Command::Image(ib)) => {
+                ia == ib && Arc::ptr_eq(&ia.pixmap, &ib.pixmap)
+            }
+            _ => a.cmd == b.cmd,
+        };
+    }
+    let dy_f = dy as f32;
+    match (&a.cmd, &b.cmd) {
+        (Command::Quad(qa), Command::Quad(qb)) => {
+            let mut shifted = *qa;
+            shifted.bounds.y += dy_f;
+            shifted == *qb
+        }
+        (Command::Glyphs(ga), Command::Glyphs(gb)) => {
+            let mut shifted = *ga;
+            shifted.y += dy_f;
+            shifted == *gb
+        }
+        (Command::Decoration(da), Command::Decoration(db)) => {
+            let mut shifted = *da;
+            shifted.bounds.y += dy_f;
+            shifted == *db
+        }
+        (Command::Vector(va), Command::Vector(vb)) => {
+            va.view_box == vb.view_box
+                && va.color == vb.color
+                && va.opacity == vb.opacity
+                && offset_rect(&va.bounds, 0.0, dy_f) == vb.bounds
+                && va.layers == vb.layers
+        }
+        (Command::Image(ia), Command::Image(ib)) => {
+            Arc::ptr_eq(&ia.pixmap, &ib.pixmap)
+                && ia.image == ib.image
+                && offset_rect(&ia.bounds, 0.0, dy_f) == ib.bounds
+                && ia.fit == ib.fit
+                && ia.opacity == ib.opacity
+                && ia.corner_radius == ib.corner_radius
+                && ia.corner_radii == ib.corner_radii
+        }
+        (Command::PushClip(ca), Command::PushClip(cb)) => {
+            offset_rect(&ca.rect, 0.0, dy_f) == cb.rect && ca.radii == cb.radii
+        }
+        (Command::PopClip, Command::PopClip) => true,
+        _ => false,
+    }
+}
+
+fn diff_commands(old: &[CachedCmd], next: &[CachedCmd], dy: i32, dirty: &mut Vec<Rect>) {
+    const WINDOW: usize = 16;
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < old.len() && j < next.len() {
+        if cached_cmd_eq(&old[i], &next[j], dy) {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let mut matched = false;
+        for k in 1..=WINDOW {
+            if j + k < next.len() && cached_cmd_eq(&old[i], &next[j + k], dy) {
+                for item in &next[j..j + k] {
+                    push_non_empty(&item.bounds, dirty);
+                }
+                j += k;
+                matched = true;
+                break;
+            }
+            if i + k < old.len() && cached_cmd_eq(&old[i + k], &next[j], dy) {
+                for item in &old[i..i + k] {
+                    push_non_empty(&item.bounds, dirty);
+                }
+                i += k;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            push_non_empty(&old[i].bounds, dirty);
+            push_non_empty(&next[j].bounds, dirty);
+            i += 1;
+            j += 1;
+        }
+    }
+    while i < old.len() {
+        push_non_empty(&old[i].bounds, dirty);
+        i += 1;
+    }
+    while j < next.len() {
+        push_non_empty(&next[j].bounds, dirty);
+        j += 1;
+    }
+}
+
+struct ScrollPlan {
+    clip: ClipRect,
+    old_start: usize,
+    old_end: usize,
+    new_start: usize,
+    new_end: usize,
+    dy: i32,
+}
+
+fn detect_vertical_scroll(old: &[CachedCmd], next: &[CachedCmd]) -> Option<ScrollPlan> {
+    let old_clips = find_top_scroll_clips(old);
+    let new_clips = find_top_scroll_clips(next);
+
+    let mut best: Option<(usize, ScrollPlan)> = None;
+    for (nc, ns, ne) in &new_clips {
+        if !nc.radii.is_zero() || nc.rect.width < 16.0 || nc.rect.height < 16.0 {
+            continue;
+        }
+        let Some(&(_oc, os, oe)) = old_clips.iter().find(|(c, _, _)| *c == *nc) else {
+            continue;
+        };
+        // Look for a dominant integer vertical delta among matching runs/quads.
+        let mut dy_counts: Vec<(i32, usize)> = Vec::new();
+        for nj in *ns..*ne {
+            let Some(ny) = command_y(&next[nj].cmd) else {
+                continue;
+            };
+            for oi in os..oe {
+                if old[oi].run_version != next[nj].run_version {
+                    continue;
+                }
+                let Some(oy) = command_y(&old[oi].cmd) else {
+                    continue;
+                };
+                let delta = ny - oy;
+                let dy = delta.round() as i32;
+                if dy == 0 || (delta - dy as f32).abs() > 1e-3 {
+                    continue;
+                }
+                if dy.abs() >= nc.rect.height as i32 {
+                    continue;
+                }
+                if cached_cmd_eq(&old[oi], &next[nj], dy) {
+                    if let Some(entry) = dy_counts.iter_mut().find(|(d, _)| *d == dy) {
+                        entry.1 += 1;
+                    } else {
+                        dy_counts.push((dy, 1));
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some((dy, count)) = dy_counts.into_iter().max_by_key(|(_, c)| *c)
+            && count >= MIN_SCROLL_BLIT_CMDS
+            && best.as_ref().is_none_or(|(bc, _)| count > *bc)
+        {
+            best = Some((
+                count,
+                ScrollPlan {
+                    clip: *nc,
+                    old_start: os,
+                    old_end: oe,
+                    new_start: *ns,
+                    new_end: *ne,
+                    dy,
+                },
+            ));
+        }
+    }
+    best.map(|(_, plan)| plan)
+}
+
+fn try_vertical_scroll_blit(
+    pixmap: &mut Pixmap,
+    width: u16,
+    height: u16,
+    scroll: &ScrollPlan,
+    old: &[CachedCmd],
+    next: &[CachedCmd],
+    dirty_rects: &mut Vec<Rect>,
+) -> bool {
+    let clip_rect = scroll.clip.rect;
+    let bx0 = clip_rect.x.ceil().clamp(0.0, width as f32) as usize;
+    let by0 = clip_rect.y.ceil().clamp(0.0, height as f32) as usize;
+    let bx1 = (clip_rect.x + clip_rect.width)
+        .floor()
+        .clamp(0.0, width as f32) as usize;
+    let by1 = (clip_rect.y + clip_rect.height)
+        .floor()
+        .clamp(0.0, height as f32) as usize;
+    let bh = by1.saturating_sub(by0);
+    let bw = bx1.saturating_sub(bx0);
+    let shift = scroll.dy.unsigned_abs() as usize;
+    if bw < 16 || bh < 16 || shift == 0 || shift >= bh {
+        return false;
+    }
+
+    // Verify everything painted behind the scroll clip inside `clip_rect`
+    // is a uniform solid fill (or clean surface background) so shifting pixels
+    // vertically is exact.
+    let blit_frect = Rect {
+        x: bx0 as f32,
+        y: by0 as f32,
+        width: bw as f32,
+        height: bh as f32,
+    };
+    let mut before_ok = true;
+    for c in &next[..scroll.new_start] {
+        if !rects_intersect(&c.bounds, &blit_frect) {
+            continue;
+        }
+        match &c.cmd {
+            Command::PushClip(_) | Command::PopClip => {}
+            Command::Quad(q)
+                if q.shadow.is_none()
+                    && q.outline.is_none()
+                    && q.border_width <= 0.0
+                    && q.border_widths.is_none()
+                    && rect_contains(&q.bounds, &blit_frect)
+                    && q.corner_radius <= 0.0
+                    && q.corner_radii.is_none() => {}
+            _ => {
+                before_ok = false;
+                break;
+            }
+        }
+    }
+    if !before_ok {
+        return false;
+    }
+
+    blit_vertical_slice(pixmap, bx0, by0, bx1, by1, scroll.dy);
+
+    let uncovered = if scroll.dy < 0 {
+        Rect {
+            x: clip_rect.x,
+            y: (by1 - shift) as f32 - 1.0,
+            width: clip_rect.width,
+            height: (clip_rect.y + clip_rect.height) - (by1 - shift) as f32 + 2.0,
+        }
+    } else {
+        Rect {
+            x: clip_rect.x,
+            y: clip_rect.y,
+            width: clip_rect.width,
+            height: (by0 + shift) as f32 - clip_rect.y + 2.0,
+        }
+    };
+    dirty_rects.push(uncovered);
+
+    if (by0 as f32 - clip_rect.y).abs() > 1e-3 || scroll.dy < 0 {
+        dirty_rects.push(Rect {
+            x: clip_rect.x,
+            y: clip_rect.y,
+            width: clip_rect.width,
+            height: 2.0,
+        });
+    }
+    if ((clip_rect.y + clip_rect.height) - by1 as f32).abs() > 1e-3 || scroll.dy > 0 {
+        dirty_rects.push(Rect {
+            x: clip_rect.x,
+            y: (by1 as f32 - 2.0).max(clip_rect.y),
+            width: clip_rect.width,
+            height: 3.0,
+        });
+    }
+
+    diff_commands(
+        &old[..scroll.old_start],
+        &next[..scroll.new_start],
+        0,
+        dirty_rects,
+    );
+    diff_commands(
+        &old[scroll.old_start..scroll.old_end],
+        &next[scroll.new_start..scroll.new_end],
+        scroll.dy,
+        dirty_rects,
+    );
+    diff_commands(
+        &old[scroll.old_end..],
+        &next[scroll.new_end..],
+        0,
+        dirty_rects,
+    );
+
+    for c in &next[scroll.new_end..] {
+        if c.bounds.width > 0.0
+            && c.bounds.height > 0.0
+            && rects_intersect(&c.bounds, &blit_frect)
+        {
+            dirty_rects.push(c.bounds);
+        }
+    }
+    true
+}
+
+fn find_top_scroll_clips(cmds: &[CachedCmd]) -> Vec<(ClipRect, usize, usize)> {
+    let mut stack: Vec<(ClipRect, usize)> = Vec::new();
+    let mut out = Vec::new();
+    for (idx, c) in cmds.iter().enumerate() {
+        match &c.cmd {
+            Command::PushClip(clip) => stack.push((*clip, idx + 1)),
+            Command::PopClip => {
+                if let Some((clip, start)) = stack.pop()
+                    && idx > start
+                {
+                    out.push((clip, start, idx));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn command_y(cmd: &Command) -> Option<f32> {
+    match cmd {
+        Command::Quad(q) => Some(q.bounds.y),
+        Command::Glyphs(g) => Some(g.y),
+        Command::Decoration(d) => Some(d.bounds.y),
+        Command::Vector(v) => Some(v.bounds.y),
+        Command::Image(img) => Some(img.bounds.y),
+        Command::PushClip(_) | Command::PopClip => None,
+    }
+}
+
+fn blit_rect_scroll(pixmap: &mut Pixmap, sb: &ScrollBlit) -> Option<Rect> {
+    if sb.dx != 0 || sb.dy == 0 {
+        return None;
+    }
+    let w = pixmap.width() as f32;
+    let h = pixmap.height() as f32;
+    let bx0 = sb.clip.x.ceil().clamp(0.0, w) as usize;
+    let by0 = sb.clip.y.ceil().clamp(0.0, h) as usize;
+    let bx1 = (sb.clip.x + sb.clip.width).floor().clamp(0.0, w) as usize;
+    let by1 = (sb.clip.y + sb.clip.height).floor().clamp(0.0, h) as usize;
+    let bh = by1.saturating_sub(by0);
+    let shift = sb.dy.unsigned_abs() as usize;
+    if bx1 <= bx0 || shift == 0 || shift >= bh {
+        return None;
+    }
+    blit_vertical_slice(pixmap, bx0, by0, bx1, by1, sb.dy);
+    Some(if sb.dy < 0 {
+        Rect {
+            x: bx0 as f32,
+            y: (by1 - shift) as f32,
+            width: (bx1 - bx0) as f32,
+            height: shift as f32,
+        }
+    } else {
+        Rect {
+            x: bx0 as f32,
+            y: by0 as f32,
+            width: (bx1 - bx0) as f32,
+            height: shift as f32,
+        }
+    })
+}
+
+fn blit_vertical_slice(
+    pixmap: &mut Pixmap,
+    bx0: usize,
+    by0: usize,
+    bx1: usize,
+    by1: usize,
+    dy: i32,
+) {
+    let full_w = pixmap.width() as usize;
+    let row_len = bx1 - bx0;
+    let shift = dy.unsigned_abs() as usize;
+    let data = pixmap.data_mut();
+    if dy < 0 {
+        for y in by0..(by1 - shift) {
+            let src_start = (y + shift) * full_w + bx0;
+            let dst_start = y * full_w + bx0;
+            data.copy_within(src_start..src_start + row_len, dst_start);
+        }
+    } else if dy > 0 {
+        for y in ((by0 + shift)..by1).rev() {
+            let src_start = (y - shift) * full_w + bx0;
+            let dst_start = y * full_w + bx0;
+            data.copy_within(src_start..src_start + row_len, dst_start);
+        }
+    }
+}
+
+fn merge_dirty_rects(rects: &[Rect], width: u16, height: u16) -> Vec<PixelRect> {
+    let w = width as i32;
+    let h = height as i32;
+    let mut out: Vec<PixelRect> = Vec::with_capacity(rects.len());
+    for r in rects {
+        if r.width <= 0.0 || r.height <= 0.0 {
+            continue;
+        }
+        let x0 = (r.x.floor() as i32 - DIRTY_PAD).clamp(0, w) as usize;
+        let y0 = (r.y.floor() as i32 - DIRTY_PAD).clamp(0, h) as usize;
+        let x1 = ((r.x + r.width).ceil() as i32 + DIRTY_PAD).clamp(0, w) as usize;
+        let y1 = ((r.y + r.height).ceil() as i32 + DIRTY_PAD).clamp(0, h) as usize;
+        if x1 > x0 && y1 > y0 {
+            out.push(PixelRect { x0, y0, x1, y1 });
+        }
+    }
+    loop {
+        let mut merged_any = false;
+        let mut i = 0;
+        while i < out.len() {
+            let mut j = i + 1;
+            while j < out.len() {
+                if pixel_rects_near(&out[i], &out[j], DIRTY_MERGE_GAP) {
+                    let b = out.remove(j);
+                    out[i] = PixelRect {
+                        x0: out[i].x0.min(b.x0),
+                        y0: out[i].y0.min(b.y0),
+                        x1: out[i].x1.max(b.x1),
+                        y1: out[i].y1.max(b.y1),
+                    };
+                    merged_any = true;
+                } else {
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        if !merged_any {
+            break;
+        }
+    }
+    out
+}
+
+fn pixel_rects_near(a: &PixelRect, b: &PixelRect, gap: usize) -> bool {
+    a.x0 <= b.x1.saturating_add(gap)
+        && b.x0 <= a.x1.saturating_add(gap)
+        && a.y0 <= b.y1.saturating_add(gap)
+        && b.y0 <= a.y1.saturating_add(gap)
+}
+
+fn push_non_empty(r: &Rect, out: &mut Vec<Rect>) {
+    if r.width > 0.0 && r.height > 0.0 {
+        out.push(*r);
+    }
+}
+
+fn offset_rect(r: &Rect, ox: f32, oy: f32) -> Rect {
+    Rect {
+        x: r.x + ox,
+        y: r.y + oy,
+        width: r.width,
+        height: r.height,
+    }
+}
+
+fn intersect_rect(a: &Rect, b: &Rect) -> Rect {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    Rect {
+        x: x0,
+        y: y0,
+        width: (x1 - x0).max(0.0),
+        height: (y1 - y0).max(0.0),
+    }
+}
+
+fn union_rect(a: &Rect, b: &Rect) -> Rect {
+    if a.width <= 0.0 || a.height <= 0.0 {
+        return *b;
+    }
+    if b.width <= 0.0 || b.height <= 0.0 {
+        return *a;
+    }
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.width).max(b.x + b.width);
+    let y1 = (a.y + a.height).max(b.y + b.height);
+    Rect {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    }
+}
+
+fn rects_intersect(a: &Rect, b: &Rect) -> bool {
+    a.x < b.x + b.width
+        && a.x + a.width > b.x
+        && a.y < b.y + b.height
+        && a.y + a.height > b.y
+}
+
+fn rect_contains(outer: &Rect, inner: &Rect) -> bool {
+    outer.x <= inner.x
+        && outer.y <= inner.y
+        && outer.x + outer.width >= inner.x + inner.width
+        && outer.y + outer.height >= inner.y + inner.height
 }
 
 fn alpha(c: Color) -> AlphaColor<Srgb> {
@@ -1223,5 +2201,175 @@ mod tests {
         assert_eq!(top_bar, white_px, "top letterbox must not smear edge pixels");
         let bottom_bar = at(&p, 20, 35);
         assert_eq!(bottom_bar, white_px, "bottom letterbox must not smear edge pixels");
+    }
+
+    #[test]
+    fn paint_cache_hit_on_identical_frame() {
+        let mut text = TextEngine::new();
+        let style = TextStyle {
+            size: 16.0,
+            color: Color::rgb(0.1, 0.2, 0.3),
+            ..TextStyle::default()
+        };
+        let run = text.register_run("Hello cache", &style);
+        let _ = text.measure_run(run, None);
+        let cmds = vec![
+            quad(
+                Rect {
+                    x: 4.0,
+                    y: 4.0,
+                    width: 80.0,
+                    height: 30.0,
+                },
+                Color::rgb(0.9, 0.9, 0.9),
+            ),
+            Command::Glyphs(Glyphs {
+                run,
+                x: 8.0,
+                y: 8.0,
+                opacity: 1.0,
+            }),
+        ];
+
+        let mut p = Painter::new(120, 60);
+        p.draw(&cmds, WHITE, &text);
+        assert_eq!(p.cache_hits(), 0);
+        assert_eq!(p.last_dirty_rects(), 1);
+        let snap = p.pixels().to_vec();
+
+        p.draw(&cmds, WHITE, &text);
+        assert_eq!(p.cache_hits(), 1);
+        assert_eq!(p.last_dirty_rects(), 0);
+        assert_eq!(p.pixels(), snap.as_slice());
+
+        // Also works via the PaintBackend trait.
+        fn paint_via_backend<B: PaintBackend>(b: &mut B, cmds: &[Command], text: &TextEngine) {
+            b.draw(cmds, WHITE, text);
+        }
+        paint_via_backend(&mut p, &cmds, &text);
+        assert_eq!(p.cache_hits(), 2);
+    }
+
+    #[test]
+    fn dirty_rect_caret_blink_matches_full_frame_pixels() {
+        let mut text = TextEngine::new();
+        let style = TextStyle {
+            size: 14.0,
+            color: Color::rgb(0.9, 0.95, 1.0),
+            ..TextStyle::default()
+        };
+        let run = text.register_run("zenafx-terminal prompt >", &style);
+        let _ = text.measure_run(run, None);
+
+        let bg_quad = quad(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 320.0,
+                height: 240.0,
+            },
+            Color::rgb(0.05, 0.06, 0.08),
+        );
+        let text_cmd = Command::Glyphs(Glyphs {
+            run,
+            x: 16.0,
+            y: 20.0,
+            opacity: 1.0,
+        });
+        let caret = quad(
+            Rect {
+                x: 210.0,
+                y: 20.0,
+                width: 8.0,
+                height: 16.0,
+            },
+            Color::rgb(0.3, 0.8, 0.5),
+        );
+
+        let frame_without_caret = vec![bg_quad.clone(), text_cmd.clone()];
+        let frame_with_caret = vec![bg_quad, text_cmd, caret];
+
+        let mut inc = Painter::new(320, 240);
+        inc.draw(&frame_with_caret, WHITE, &text);
+        inc.draw(&frame_without_caret, WHITE, &text);
+        assert_eq!(inc.last_dirty_rects(), 1);
+
+        let mut fresh = Painter::new(320, 240);
+        fresh.draw(&frame_without_caret, WHITE, &text);
+        assert_eq!(inc.pixels(), fresh.pixels());
+
+        // Now blink caret back ON: insertion via lookahead diff should only
+        // rasterize the single caret tile and match a fresh full render.
+        inc.draw(&frame_with_caret, WHITE, &text);
+        assert_eq!(inc.last_dirty_rects(), 1);
+        let mut fresh_on = Painter::new(320, 240);
+        fresh_on.draw(&frame_with_caret, WHITE, &text);
+        assert_eq!(inc.pixels(), fresh_on.pixels());
+    }
+
+    #[test]
+    fn scroll_blit_and_newly_exposed_band_matches_full_frame_pixels() {
+        let mut text = TextEngine::new();
+        let style = TextStyle {
+            size: 14.0,
+            color: Color::rgb(0.9, 0.9, 0.95),
+            ..TextStyle::default()
+        };
+        let mut runs = Vec::new();
+        for i in 0..10 {
+            let r = text.register_run(&format!("row #{i:02} ls -la /local"), &style);
+            let _ = text.measure_run(r, None);
+            runs.push(r);
+        }
+
+        let clip_rect = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 280.0,
+            height: 120.0,
+        };
+        let build_scene = |scroll_y: f32| -> Vec<Command> {
+            let mut cmds = vec![quad(
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 300.0,
+                    height: 180.0,
+                },
+                Color::rgb(0.08, 0.09, 0.12),
+            )];
+            cmds.push(Command::PushClip(ClipRect::rect(clip_rect)));
+            for (idx, &r) in runs.iter().enumerate() {
+                let y = clip_rect.y + (idx as f32) * 18.0 - scroll_y;
+                cmds.push(quad(
+                    Rect {
+                        x: clip_rect.x + 2.0,
+                        y,
+                        width: 4.0,
+                        height: 16.0,
+                    },
+                    Color::rgb(0.2, 0.5, 0.8),
+                ));
+                cmds.push(Command::Glyphs(Glyphs {
+                    run: r,
+                    x: clip_rect.x + 10.0,
+                    y,
+                    opacity: 1.0,
+                }));
+            }
+            cmds.push(Command::PopClip);
+            cmds
+        };
+
+        let f0 = build_scene(0.0);
+        let f1 = build_scene(18.0);
+
+        let mut inc = Painter::new(300, 180);
+        inc.draw(&f0, WHITE, &text);
+        inc.draw(&f1, WHITE, &text);
+
+        let mut fresh = Painter::new(300, 180);
+        fresh.draw(&f1, WHITE, &text);
+        assert_eq!(inc.pixels(), fresh.pixels());
     }
 }

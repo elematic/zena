@@ -7,7 +7,7 @@
 
 import {KeyEvent} from 'zenafx:host/events';
 import {HashMap} from 'zena:collections';
-import {Some} from 'zena:core';
+import {Some, StringBuilder, none, some} from 'zena:core';
 import {signal} from 'zena:signals';
 import {
   COLOR_ANSI_TAG,
@@ -25,18 +25,21 @@ import {
 } from './terminal_buffer.zena';
 import {
   Align,
-  Axis,
   Box,
   Color,
   Cursor,
-  Justify,
+  DecorationLayer,
+  DecorationUnderline,
   KeyAnswer,
   Overflow,
+  RangeDecoration,
   Style,
   TemplateInstance,
   Text,
+  TextSpan,
   View,
   When,
+  WhiteSpace,
   backgroundProp,
   borderColorProp,
   colorProperty,
@@ -72,15 +75,7 @@ export final class TerminalTheme {
   focusBorder: Color;
   palette: Array<Color>;
 
-  new(
-    this.background,
-    this.foreground,
-    this.cursorBg,
-    this.cursorFg,
-    this.border,
-    this.focusBorder,
-    this.palette,
-  );
+  new(this.background, this.foreground, this.cursorBg, this.cursorFg, this.border, this.focusBorder, this.palette) {}
 }
 
 /** Default high-contrast dark terminal theme. */
@@ -107,7 +102,7 @@ export let defaultTerminalTheme = new TerminalTheme(
     rgb(0.569, 0.714, 1.000), // 12: bright blue
     rgb(0.808, 0.694, 1.000), // 13: bright magenta
     rgb(0.588, 0.878, 1.000), // 14: bright cyan
-    rgb(0.949, 0.957, 0.988), // 15: bright white
+    rgb(0.949, 0.957, 0.988) // 15: bright white
   ]
 );
 
@@ -121,8 +116,8 @@ export function resolvePackedColor(packed: i32, fallback: Color, theme: Terminal
     return theme.palette[idx];
   }
   if ((packed & COLOR_RGB_TAG) != 0) {
-    let r = (((packed >> 16) & 255) as f32) / 255.0;
-    let g = (((packed >> 8) & 255) as f32) / 255.0;
+    let r = ((packed >> 16 & 255) as f32) / 255.0;
+    let g = ((packed >> 8 & 255) as f32) / 255.0;
     let b = ((packed & 255) as f32) / 255.0;
     return rgb(r, g, b);
   }
@@ -133,71 +128,40 @@ function dimColor(c: Color) {
   return rgba(c.r, c.g, c.b, c.a * 0.58);
 }
 
-function countLeadingSpaces(s: String) {
-  var n = 0;
-  while (n < s.length && s.getByteAt(n) == 32) {
-    n += 1;
-  }
-  return n;
-}
-
-function countTrailingSpaces(s: String) {
-  var n = 0;
-  var i = s.length - 1;
-  while (i >= 0 && s.getByteAt(i) == 32) {
-    n += 1;
-    i -= 1;
-  }
-  return n;
-}
-
 // ---------------------------------------------------------------------------
-// Internal reactive row & span views
+// Internal rich-line state & single-node row view
 // ---------------------------------------------------------------------------
 
-final class TerminalRowState {
-  id: i32;
-  @signal var spans: Array<TerminalSpan>;
-  var lastLineVersion: i32 = -1;
-  var lastCursorCol: i32 = -2;
-  var lastOverlayKey: String = '';
+final class TerminalRichLine {
+  text: String;
+  spans: Array<TextSpan>;
+  decorations: Array<RangeDecoration>;
 
-  new(this.id, spans: Array<TerminalSpan>) : spans = spans;
+  new(this.text, this.spans, this.decorations) {}
 }
 
-let rowContainerBase = Style {
-  axis: Axis.Row,
-  align: Align.Center,
-  shrink: 0.0,
-  width: full
-};
+let emptyRichLine = new TerminalRichLine('', [], []);
 
-/** Renders one styled span inside a `TerminalRowView`. */
-final class TerminalSpanView extends View {
-  #span: TerminalSpan;
-  #theme: TerminalTheme;
-  #fontSize: f32;
-  #cellWidth: f32;
-  #rowHeight: f32;
+function buildRichLine(lineSpans: Array<TerminalSpan>, theme: TerminalTheme) {
+  if (lineSpans.length == 0) {
+    return emptyRichLine;
+  }
+  let sb = new StringBuilder(64);
+  let spans = new GrowableArray<TextSpan>();
+  let decorations = new GrowableArray<RangeDecoration>();
+  var byteOffset = 0;
 
-  new(
-    span: TerminalSpan,
-    theme: TerminalTheme,
-    fontSize: f32,
-    cellWidth: f32,
-    rowHeight: f32,
-  ) : #span = span,
-      #theme = theme,
-      #fontSize = fontSize,
-      #cellWidth = cellWidth,
-      #rowHeight = rowHeight,
-      super() {}
+  for (let span in lineSpans) {
+    let start = byteOffset;
+    sb.append(span.text);
+    let end = start + span.text.length;
+    byteOffset = end;
 
-  build(): TemplateInstance {
-    let span = this.#span;
+    if (end <= start) {
+      continue;
+    }
+
     let st = span.style;
-    let theme = this.#theme;
-
     var fg = resolvePackedColor(st.fg, theme.foreground, theme);
     var bg: Color | null = if (st.bg != COLOR_DEFAULT) {
       resolvePackedColor(st.bg, theme.background, theme);
@@ -216,298 +180,87 @@ final class TerminalSpanView extends View {
       fg = dimColor(fg);
     }
 
-    let weight = if (st.bold) 700 else 400;
-    let textStyle = Style {
-      fontFamily: 'monospace',
-      fontSize: this.#fontSize,
-      fontWeight: weight,
-      italic: st.italic,
-      color: fg,
-      shrink: 0.0
-    };
-
-    let leadSpaces = countLeadingSpaces(span.text);
-    let allSpaces = leadSpaces == span.text.length;
-    let trailSpaces = if (allSpaces) 0 else countTrailingSpaces(span.text);
-    let leadText = if (!allSpaces && leadSpaces > 0) {
-      span.text.sliceBytes(0, leadSpaces);
-    } else {
-      '';
-    };
-    let trailText = if (!allSpaces && trailSpaces > 0) {
-      span.text.sliceBytes(span.text.length - trailSpaces, span.text.length);
-    } else {
-      '';
-    };
-    let coreText = if (allSpaces) {
-      span.text;
-    } else if (leadSpaces > 0 || trailSpaces > 0) {
-      span.text.sliceBytes(leadSpaces, span.text.length - trailSpaces);
-    } else {
-      span.text;
-    };
-    let spanWidth = (span.cols as f32) * this.#cellWidth;
-    let leadWidth = (leadSpaces as f32) * this.#cellWidth;
-    let trailWidth = (trailSpaces as f32) * this.#cellWidth;
-    let padRow = Style { axis: Axis.Row, align: Align.Center, shrink: 0.0 };
-
-    if (st.underline) {
-      let innerColStyle = Style {
-        axis: Axis.Column,
-        justify: Justify.Center,
-        align: Align.Stretch,
-        shrink: 0.0
-      };
-      let barStyle = Style {
-        width: full,
-        height: px(1.0),
-        background: fg,
-        shrink: 0.0
-      };
-      let wrapStyle = if (bg != null) {
-        if (allSpaces) {
-          Style {
-            axis: Axis.Row,
-            align: Align.Center,
-            background: bg,
-            width: px(spanWidth),
-            height: px(this.#rowHeight),
-            shrink: 0.0
-          };
-        } else {
-          Style {
-            axis: Axis.Row,
-            align: Align.Center,
-            background: bg,
-            height: px(this.#rowHeight),
-            shrink: 0.0
-          };
-        };
-      } else if (allSpaces) {
-        Style {
-          axis: Axis.Row,
-          align: Align.Center,
-          width: px(spanWidth),
-          height: px(this.#rowHeight),
-          shrink: 0.0
-        };
-      } else {
-        Style {
-          axis: Axis.Row,
-          align: Align.Center,
-          height: px(this.#rowHeight),
-          shrink: 0.0
-        };
-      };
-      if (!allSpaces && (leadSpaces > 0 || trailSpaces > 0)) {
-        let leadStyle = Style {
-          axis: Axis.Row,
-          align: Align.Center,
-          width: px(leadWidth),
-          height: px(this.#rowHeight),
-          shrink: 0.0
-        };
-        let trailStyle = Style {
-          axis: Axis.Row,
-          align: Align.Center,
-          width: px(trailWidth),
-          height: px(this.#rowHeight),
-          shrink: 0.0
-        };
-        return @ui Box {
-          style: wrapStyle,
-
-          Box {
-            style: innerColStyle,
-
-            Box {
-              style: padRow,
-
-              Box {
-                style: leadStyle,
-
-                Text(leadText) { style: textStyle }
-              }
-              Text(coreText) { style: textStyle }
-              Box {
-                style: trailStyle,
-
-                Text(trailText) { style: textStyle }
-              }
-            }
-            Box { style: barStyle }
-          }
-        };
-      }
-      return @ui Box {
-        style: wrapStyle,
-
-        Box {
-          style: innerColStyle,
-
-          Text(coreText) { style: textStyle }
-          Box { style: barStyle }
-        }
-      };
-    }
-
     if (bg != null) {
-      if (allSpaces) {
-        let bgSpaceStyle = Style {
-          axis: Axis.Row,
-          align: Align.Center,
-          background: bg,
-          width: px(spanWidth),
-          height: px(this.#rowHeight),
-          shrink: 0.0
-        };
-        return @ui Box {
-          style: bgSpaceStyle,
-
-          Text(span.text) { style: textStyle }
-        };
-      }
-      let bgBoxStyle = Style {
-        axis: Axis.Row,
-        align: Align.Center,
-        background: bg,
-        height: px(this.#rowHeight),
-        shrink: 0.0
-      };
-      if (leadSpaces > 0 || trailSpaces > 0) {
-        let leadStyle = Style {
-          axis: Axis.Row,
-          align: Align.Center,
-          width: px(leadWidth),
-          height: px(this.#rowHeight),
-          shrink: 0.0
-        };
-        let trailStyle = Style {
-          axis: Axis.Row,
-          align: Align.Center,
-          width: px(trailWidth),
-          height: px(this.#rowHeight),
-          shrink: 0.0
-        };
-        return @ui Box {
-          style: bgBoxStyle,
-
-          Box {
-            style: leadStyle,
-
-            Text(leadText) { style: textStyle }
-          }
-          Text(coreText) { style: textStyle }
-          Box {
-            style: trailStyle,
-
-            Text(trailText) { style: textStyle }
-          }
-        };
-      }
-      return @ui Box {
-        style: bgBoxStyle,
-
-        Text(coreText) { style: textStyle }
-      };
+      decorations.push(
+        new RangeDecoration(
+          start as u32,
+          end as u32,
+          some(bg),
+          none,
+          0.0,
+          0.0,
+          DecorationUnderline.None,
+          none,
+          DecorationLayer.BehindText
+        )
+      );
     }
 
-    if (allSpaces) {
-      let spacerStyle = Style {
-        axis: Axis.Row,
-        align: Align.Center,
-        width: px(spanWidth),
-        height: px(this.#rowHeight),
-        shrink: 0.0
-      };
-      return @ui Box {
-        style: spacerStyle,
-
-        Text(span.text) { style: textStyle }
-      };
+    if (span.isCursor || !st.isDefault) {
+      spans.push(
+        new TextSpan(
+          start as u32,
+          end as u32,
+          some(fg),
+          if (st.bold) some(700 as u16) else none,
+          if (st.italic) some(true) else none,
+          none,
+          if (st.underline) some(true) else none,
+          if (st.strikethrough) some(true) else none
+        )
+      );
     }
-
-    if (leadSpaces > 0 || trailSpaces > 0) {
-      let rowWrapStyle = Style {
-        axis: Axis.Row,
-        align: Align.Center,
-        height: px(this.#rowHeight),
-        shrink: 0.0
-      };
-      let leadStyle = Style {
-        axis: Axis.Row,
-        align: Align.Center,
-        width: px(leadWidth),
-        height: px(this.#rowHeight),
-        shrink: 0.0
-      };
-      let trailStyle = Style {
-        axis: Axis.Row,
-        align: Align.Center,
-        width: px(trailWidth),
-        height: px(this.#rowHeight),
-        shrink: 0.0
-      };
-      return @ui Box {
-        style: rowWrapStyle,
-
-        Box {
-          style: leadStyle,
-
-          Text(leadText) { style: textStyle }
-        }
-        Text(coreText) { style: textStyle }
-        Box {
-          style: trailStyle,
-
-          Text(trailText) { style: textStyle }
-        }
-      };
-    }
-
-    return @ui Text(coreText) { style: textStyle };
   }
+
+  return new TerminalRichLine(sb.toString(), spans, decorations);
 }
 
-/** Renders one row of the terminal buffer, updating only when its own spans change. */
+final class TerminalRowState {
+  id: i32;
+  @signal var rich: TerminalRichLine;
+  var sourceLine: TerminalLine;
+  var targetCursorCol: i32 = -1;
+  var targetOverlayKey: String = '';
+  var lastLineVersion: i32 = -1;
+  var lastCursorCol: i32 = -2;
+  var lastOverlayKey: String = '';
+
+  new(this.id, this.sourceLine, rich: TerminalRichLine) : rich = rich {}
+}
+
+/**
+ * Renders one logical row of the terminal buffer as a single `Text` node
+ * with inline `TextSpan` styles and `RangeDecoration` highlights.
+ */
 final class TerminalRowView extends View {
   #state: TerminalRowState;
   #theme: TerminalTheme;
   #fontSize: f32;
-  #cellWidth: () => f32;
   #rowHeight: () => f32;
 
-  new(
-    state: TerminalRowState,
-    theme: TerminalTheme,
-    fontSize: f32,
-    cellWidth: () => f32,
-    rowHeight: () => f32,
-  ) : #state = state,
-      #theme = theme,
-      #fontSize = fontSize,
-      #cellWidth = cellWidth,
-      #rowHeight = rowHeight,
-      super() {}
+  new(state: TerminalRowState, theme: TerminalTheme, fontSize: f32, rowHeight: () => f32) : #state = state, #theme = theme, #fontSize = fontSize, #rowHeight = rowHeight, super() {}
 
   build(): TemplateInstance {
-    let getCellW = this.#cellWidth;
     let getRowH = this.#rowHeight;
-    return @ui Box {
-      style: $(Style { ...rowContainerBase, height: px(getRowH()) }),
-
-      $(this.#renderSpans(this.#state.spans, getCellW(), getRowH()))
+    let fontSize = this.#fontSize;
+    let fg = this.#theme.foreground;
+    return @ui Text(
+      $(this.#state.rich.text)
+    ) {
+      style: $(Style {
+        fontFamily: 'monospace',
+        fontSize: fontSize,
+        fontWeight: 400,
+        color: fg,
+        lineHeight: getRowH() / fontSize,
+        whiteSpace: WhiteSpace.NoWrap,
+        height: px(getRowH()),
+        width: full,
+        shrink: 0.0
+      }),
+      spans: $(this.#state.rich.spans),
+      decorations: $(this.#state.rich.decorations)
     };
-  }
-
-  #renderSpans(spans: Array<TerminalSpan>, cellW: f32, rowH: f32): Array<View> {
-    let views = new GrowableArray<View>();
-    for (let span in spans) {
-      views.push(
-        new TerminalSpanView(span, this.#theme, this.#fontSize, cellW, rowH)
-      );
-    }
-    return views;
   }
 }
 
@@ -543,22 +296,7 @@ final class MonospaceProbe extends View {
 // TerminalView options & main widget
 // ---------------------------------------------------------------------------
 
-export type TerminalOptions = {
-  columns?: i32,
-  rows?: i32,
-  maxScrollback?: i32,
-  fontSize?: f32,
-  theme?: TerminalTheme,
-  rawMode?: boolean,
-  inputEnabled?: boolean,
-  echoInput?: boolean,
-  onData?: (data: String) => void,
-  onLine?: (line: String) => void,
-  onInterrupt?: () => void,
-  onEof?: () => void,
-  onTab?: (line: String, cursor: i32) => void,
-  onResize?: (columns: i32, rows: i32) => void,
-};
+export type TerminalOptions = {columns?: i32, rows?: i32, maxScrollback?: i32, fontSize?: f32, theme?: TerminalTheme, rawMode?: boolean, inputEnabled?: boolean, echoInput?: boolean, onData?: (data: String) => void, onLine?: (line: String) => void, onInterrupt?: () => void, onEof?: () => void, onTab?: (line: String, cursor: i32) => void, onResize?: (columns: i32, rows: i32) => void};
 
 let probeWrapStyle = Style {
   height: px(0.0),
@@ -586,7 +324,7 @@ function toVtKeyInput(event: KeyEvent): VtKeyInput {
       shift: held.shift,
       control: held.control,
       alt: held.alt,
-      meta: held.meta,
+      meta: held.meta
     };
   }
   return {
@@ -594,7 +332,7 @@ function toVtKeyInput(event: KeyEvent): VtKeyInput {
     shift: held.shift,
     control: held.control,
     alt: held.alt,
-    meta: held.meta,
+    meta: held.meta
   };
 }
 
@@ -613,8 +351,11 @@ export class TerminalView extends View {
   #theme: TerminalTheme;
   #fontSize: f32;
   #rowMap = new HashMap<i32, TerminalRowState>();
+  var #allRows: Array<TerminalRowState> = [];
 
-  @signal var #rowStates: Array<TerminalRowState> = [];
+  @signal var #visibleRows: Array<TerminalRowState> = [];
+  @signal var #topSpacerHeight: f32 = 0.0;
+  @signal var #bottomSpacerHeight: f32 = 0.0;
   @signal var #cellWidth: f32;
   @signal var #rowHeight: f32;
 
@@ -635,24 +376,22 @@ export class TerminalView extends View {
   var #onResize: ((columns: i32, rows: i32) => void) | null;
 
   new(options: TerminalOptions = {}) : #buffer = new TerminalBuffer(
-        options.columns ?? 80,
-        options.rows ?? 24,
-        options.maxScrollback ?? 2000,
-      ),
-      #theme = options.theme ?? defaultTerminalTheme,
-      #fontSize = options.fontSize ?? 14.0,
-      #cellWidth = (options.fontSize ?? 14.0) * 0.6,
-      #rowHeight = (options.fontSize ?? 14.0) * 1.4,
-      #rawMode = options.rawMode ?? false,
-      #inputEnabled = options.inputEnabled ?? true,
-      #echoInput = options.echoInput ?? true,
-      #onData = options.onData ?? null,
-      #onLine = options.onLine ?? null,
-      #onInterrupt = options.onInterrupt ?? null,
-      #onEof = options.onEof ?? null,
-      #onTab = options.onTab ?? null,
-      #onResize = options.onResize ?? null,
-      super() {
+    options.columns ?? 80,
+    options.rows ?? 24,
+    options.maxScrollback ?? 2000
+  ), #theme = options.theme
+    ?? defaultTerminalTheme, #fontSize = options.fontSize
+    ?? 14.0, #cellWidth = (options.fontSize ?? 14.0)
+    * 0.6, #rowHeight = (options.fontSize ?? 14.0)
+    * 1.4, #rawMode = options.rawMode
+    ?? false, #inputEnabled = options.inputEnabled
+    ?? true, #echoInput = options.echoInput
+    ?? true, #onData = options.onData
+    ?? null, #onLine = options.onLine
+    ?? null, #onInterrupt = options.onInterrupt
+    ?? null, #onEof = options.onEof
+    ?? null, #onTab = options.onTab
+    ?? null, #onResize = options.onResize ?? null, super() {
     this.#syncRows();
   }
 
@@ -850,17 +589,30 @@ export class TerminalView extends View {
       Box {
         style: viewportStyle,
 
+        Box {
+          style: $(Style {
+            width: full,
+            height: px(this.#topSpacerHeight),
+            shrink: 0.0
+          })
+        }
         $(repeat(
-          this.#rowStates,
+          this.#visibleRows,
           (row) => row.id,
           (row) => new TerminalRowView(
             row,
             this.#theme,
             this.#fontSize,
-            () => this.#cellWidth,
-            () => this.#rowHeight,
+            () => this.#rowHeight
           )
         ))
+        Box {
+          style: $(Style {
+            width: full,
+            height: px(this.#bottomSpacerHeight),
+            shrink: 0.0
+          })
+        }
       }
       Box {
         style: probeWrapStyle,
@@ -887,14 +639,15 @@ export class TerminalView extends View {
     result.watchScroll(
       1 as u32,
       (scrollY, reachY) => {
-        if (reachY <= 1.0 || (reachY - scrollY) <= 8.0) {
+        if (reachY <= 1.0 || reachY - scrollY <= 8.0) {
           this.#pinnedToBottom = true;
         } else if (scrollY < this.#lastScrollY) {
           this.#pinnedToBottom = false;
-        } else if (this.#pinnedToBottom && (reachY - scrollY) > 1.0) {
+        } else if (this.#pinnedToBottom && reachY - scrollY > 1.0) {
           this.scrollToBottom();
         }
         this.#lastScrollY = scrollY;
+        this.#updateVisibleWindow();
       }
     );
 
@@ -907,10 +660,11 @@ export class TerminalView extends View {
     let nextRowH = if (paddedRowH > minRowH) paddedRowH else minRowH;
     let diffW = cellW - this.#cellWidth;
     let diffH = nextRowH - this.#rowHeight;
-    if ((diffW > 0.2 || diffW < -0.2) || (diffH > 0.2 || diffH < -0.2)) {
+    if (diffW > 0.2 || diffW < -0.2 || (diffH > 0.2 || diffH < -0.2)) {
       this.#cellWidth = cellW;
       this.#rowHeight = nextRowH;
       this.#recomputeSize();
+      this.#updateVisibleWindow();
     }
   }
 
@@ -921,17 +675,20 @@ export class TerminalView extends View {
     if (this.#cellWidth <= 0.0 || this.#rowHeight <= 0.0) {
       return;
     }
-    let cols = (this.#viewportWidth / this.#cellWidth) as i32;
-    let rows = (this.#viewportHeight / this.#rowHeight) as i32;
+    let cols = this.#viewportWidth / this.#cellWidth as i32;
+    let rows = this.#viewportHeight / this.#rowHeight as i32;
     let clampedCols = if (cols < 1) 1 else cols;
     let clampedRows = if (rows < 1) 1 else rows;
-    if (clampedCols != this.#buffer.columns || clampedRows != this.#buffer.rows) {
+    if (clampedCols != this.#buffer.columns
+      || clampedRows != this.#buffer.rows) {
       this.#buffer.resize(clampedCols, clampedRows);
       this.#syncRows();
       let cb = this.#onResize;
       if (cb != null) {
         cb(clampedCols, clampedRows);
       }
+    } else {
+      this.#updateVisibleWindow();
     }
     if (this.#pinnedToBottom) {
       this.scrollToBottom();
@@ -1039,8 +796,10 @@ export class TerminalView extends View {
     var i = 0;
     while (i < cookedText.length) {
       let b = cookedText.getByteAt(i);
-      let seqLen = if (b >= 0xF0) 4 else if (b >= 0xE0) 3 else if (b >= 0xC0) 2 else 1;
-      let end = if (i + seqLen > cookedText.length) cookedText.length else i + seqLen;
+      let seqLen = if (b
+        >= 0xF0) 4 else if (b >= 0xE0) 3 else if (b >= 0xC0) 2 else 1;
+      let end = if (i + seqLen
+        > cookedText.length) cookedText.length else i + seqLen;
       tmp.setCell(col, cookedText.sliceBytes(i, end), defaultCellStyle);
       col += 1;
       i = end;
@@ -1048,6 +807,24 @@ export class TerminalView extends View {
     let showCursor = this.#buffer.cursorVisible;
     let cursorAt = if (showCursor) prefixCols + cookedCursor else -1;
     return tmp.toSpans(cursorAt);
+  }
+
+  #buildRowRichLine(state: TerminalRowState): void {
+    let line = state.sourceLine;
+    if (state.lastLineVersion == line.version
+      && state.lastCursorCol == state.targetCursorCol
+      && state.lastOverlayKey == state.targetOverlayKey) {
+      return;
+    }
+    let spans = if (state.targetOverlayKey.length > 0) {
+      this.#buildCookedRowSpans(line);
+    } else {
+      line.toSpans(state.targetCursorCol);
+    };
+    state.rich = buildRichLine(spans, this.#theme);
+    state.lastLineVersion = line.version;
+    state.lastCursorCol = state.targetCursorCol;
+    state.lastOverlayKey = state.targetOverlayKey;
   }
 
   #syncRows(): void {
@@ -1063,7 +840,6 @@ export class TerminalView extends View {
 
     let nextRows = new GrowableArray<TerminalRowState>();
     let liveIds = new HashMap<i32, boolean>();
-    var orderChanged = bufLines.length != this.#rowStates.length;
 
     var i = 0;
     while (i < bufLines.length) {
@@ -1080,36 +856,16 @@ export class TerminalView extends View {
       let rowOverlay = if (isCursorRow && useCookedOverlay) overlayKey else '';
 
       if (let (true, existing) = this.#rowMap.get(id)) {
-        if (existing.lastLineVersion != line.version
-          || existing.lastCursorCol != cursorCol
-          || existing.lastOverlayKey != rowOverlay) {
-          existing.spans = if (isCursorRow && useCookedOverlay) {
-            this.#buildCookedRowSpans(line);
-          } else {
-            line.toSpans(cursorCol);
-          };
-          existing.lastLineVersion = line.version;
-          existing.lastCursorCol = cursorCol;
-          existing.lastOverlayKey = rowOverlay;
-        }
+        existing.sourceLine = line;
+        existing.targetCursorCol = cursorCol;
+        existing.targetOverlayKey = rowOverlay;
         nextRows.push(existing);
       } else {
-        let initialSpans = if (isCursorRow && useCookedOverlay) {
-          this.#buildCookedRowSpans(line);
-        } else {
-          line.toSpans(cursorCol);
-        };
-        let state = new TerminalRowState(id, initialSpans);
-        state.lastLineVersion = line.version;
-        state.lastCursorCol = cursorCol;
-        state.lastOverlayKey = rowOverlay;
+        let state = new TerminalRowState(id, line, emptyRichLine);
+        state.targetCursorCol = cursorCol;
+        state.targetOverlayKey = rowOverlay;
         this.#rowMap[id] = state;
         nextRows.push(state);
-        orderChanged = true;
-      }
-
-      if (!orderChanged && this.#rowStates[i].id != id) {
-        orderChanged = true;
       }
       i += 1;
     }
@@ -1125,8 +881,91 @@ export class TerminalView extends View {
       this.#rowMap.delete(id);
     }
 
-    if (orderChanged) {
-      this.#rowStates = nextRows;
+    this.#allRows = nextRows;
+    this.#updateVisibleWindow();
+  }
+
+  #updateVisibleWindow(): void {
+    let rows = this.#allRows;
+    let total = rows.length;
+    if (total == 0) {
+      if (this.#topSpacerHeight != 0.0) {
+        this.#topSpacerHeight = 0.0;
+      }
+      if (this.#bottomSpacerHeight != 0.0) {
+        this.#bottomSpacerHeight = 0.0;
+      }
+      if (this.#visibleRows.length != 0) {
+        let empty: Array<TerminalRowState> = [];
+        this.#visibleRows = empty;
+      }
+      return;
+    }
+
+    var rowH = this.#rowHeight;
+    if (rowH <= 0.0) {
+      rowH = this.#fontSize * 1.4;
+    }
+    var vpH = this.#viewportHeight;
+    if (vpH <= 0.0) {
+      vpH = (this.#buffer.rows as f32) * rowH;
+    }
+    let totalH = (total as f32) * rowH;
+    let zeroF32: f32 = 0.0;
+    let maxScroll = if (totalH > vpH) totalH - vpH else zeroF32;
+    var scrollY = this.#lastScrollY;
+    if (this.#pinnedToBottom) {
+      scrollY = maxScroll;
+    } else if (scrollY < 0.0) {
+      scrollY = 0.0;
+    } else if (scrollY > maxScroll) {
+      scrollY = maxScroll;
+    }
+
+    let overscan = 3;
+    let scrollRows = scrollY / rowH;
+    var startIdx = (scrollRows as i32) - overscan;
+    if (startIdx < 0) {
+      startIdx = 0;
+    } else if (startIdx > total) {
+      startIdx = total;
+    }
+    let vpRows = vpH / rowH;
+    let visibleCount = (vpRows as i32) + 2 + overscan * 2;
+    var endIdx = startIdx + visibleCount;
+    if (endIdx > total) {
+      endIdx = total;
+    }
+
+    let topH = (startIdx as f32) * rowH;
+    let remainingRows = total - endIdx;
+    let bottomH = (remainingRows as f32) * rowH;
+    let sliceLen = endIdx - startIdx;
+    var sliceChanged = sliceLen != this.#visibleRows.length;
+
+    let nextVisible = new GrowableArray<TerminalRowState>();
+    var i = startIdx;
+    while (i < endIdx) {
+      let state = rows[i];
+      this.#buildRowRichLine(state);
+      let visIdx = i - startIdx;
+      if (!sliceChanged && this.#visibleRows[visIdx].id != state.id) {
+        sliceChanged = true;
+      }
+      nextVisible.push(state);
+      i += 1;
+    }
+
+    let topDiff = topH - this.#topSpacerHeight;
+    if (topDiff > 0.01 || topDiff < -0.01) {
+      this.#topSpacerHeight = topH;
+    }
+    let botDiff = bottomH - this.#bottomSpacerHeight;
+    if (botDiff > 0.01 || botDiff < -0.01) {
+      this.#bottomSpacerHeight = bottomH;
+    }
+    if (sliceChanged) {
+      this.#visibleRows = nextVisible;
     }
   }
 }

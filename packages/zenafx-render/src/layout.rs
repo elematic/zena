@@ -8,6 +8,8 @@
 //! it discovers mid-solve. "Layout with measurement inside the solve" in
 //! `docs/design/zenafx-ui.md`.
 
+use std::collections::HashMap;
+
 use taffy::{
     AlignItems, AlignSelf, AvailableSpace, Dimension, Display, FlexDirection,
     FlexWrap as TaffyFlexWrap, JustifyContent, LengthPercentage, LengthPercentageAuto, NodeId,
@@ -214,6 +216,280 @@ fn absolutize(
     for c in node.first_child as usize..node.first_child as usize + node.child_count as usize {
         if c < nodes.len() {
             absolutize(tree, nodes, ids, c, x, y, out);
+        }
+    }
+}
+
+/// Persistent `TaffyTree` retaining `NodeId`s across frames so mutations only
+/// re-layout dirty nodes and affected ancestors instead of rebuilding the whole tree.
+pub struct RetainedLayout {
+    tree: TaffyTree<Content>,
+    nodes: HashMap<u32, NodeId>,
+    overlays: HashMap<u32, NodeId>,
+    last_scale: f32,
+}
+
+// SAFETY: `RetainedLayout` exclusively owns its `TaffyTree<Content>` without
+// thread-local state or `calc()` heap pointers; `taffy`'s `CompactLengthInner`
+// only packs tagged scalar values as `*const ()`.
+unsafe impl Send for RetainedLayout {}
+
+impl Default for RetainedLayout {
+    fn default() -> Self {
+        Self {
+            tree: TaffyTree::new(),
+            nodes: HashMap::new(),
+            overlays: HashMap::new(),
+            last_scale: 0.0,
+        }
+    }
+}
+
+impl RetainedLayout {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create or update the style and context for render node `id`.
+    pub fn upsert(&mut self, id: u32, own_box: &OwnBox, content: Content) {
+        let flex = match &content {
+            Content::Box(flex) => Some(flex),
+            Content::Text(_) | Content::Intrinsic(_) => None,
+        };
+        let style = taffy_style(own_box, flex);
+        if let Some(&nid) = self.nodes.get(&id) {
+            if self.tree.style(nid).ok() != Some(&style) {
+                let _ = self.tree.set_style(nid, style);
+            }
+            if self.tree.get_node_context(nid) != Some(&content) {
+                let _ = self.tree.set_node_context(nid, Some(content));
+                let _ = self.tree.mark_dirty(nid);
+            }
+        } else {
+            let nid = self
+                .tree
+                .new_leaf_with_context(style, content)
+                .expect("taffy rejected a leaf");
+            self.nodes.insert(id, nid);
+        }
+    }
+
+    /// Explicitly mark `id` dirty in Taffy (e.g. when a `Text` run's content or spans changed).
+    pub fn mark_dirty(&mut self, id: u32) {
+        if let Some(&nid) = self.nodes.get(&id) {
+            let _ = self.tree.mark_dirty(nid);
+        }
+    }
+
+    /// Update the child list of container `parent` when it actually changed.
+    pub fn set_children(&mut self, parent: u32, children: &[u32]) {
+        let Some(&parent_nid) = self.nodes.get(&parent) else {
+            return;
+        };
+        let next: Vec<NodeId> = children
+            .iter()
+            .filter_map(|c| self.nodes.get(c).copied())
+            .collect();
+        if self
+            .tree
+            .children(parent_nid)
+            .is_ok_and(|existing| existing == next)
+        {
+            return;
+        }
+        let _ = self.tree.set_children(parent_nid, &next);
+    }
+
+    /// Remove `id` (and any overlay viewport wrapper) from the retained tree.
+    pub fn remove(&mut self, id: u32) {
+        if let Some(nid) = self.nodes.remove(&id) {
+            let _ = self.tree.remove(nid);
+        }
+        if let Some(ov_nid) = self.overlays.remove(&id) {
+            let _ = self.tree.remove(ov_nid);
+        }
+    }
+
+    fn sync_scale(&mut self, scale: f32) {
+        if (self.last_scale - scale).abs() > f32::EPSILON {
+            self.last_scale = scale;
+            for &nid in self.nodes.values() {
+                if matches!(self.tree.get_node_context(nid), Some(Content::Text(_))) {
+                    let _ = self.tree.mark_dirty(nid);
+                }
+            }
+        }
+    }
+
+    /// Compute layout for the retained root subtree `root_id` and return `Placed`
+    /// coordinates parallel to `order`.
+    pub fn solve_root(
+        &mut self,
+        root_id: u32,
+        order: &[u32],
+        children_of: &[Vec<u32>],
+        position_of: &HashMap<u32, u32>,
+        available: Size,
+        scale: f32,
+        mut measure: impl FnMut(&Content, MeasureRequest) -> Measured,
+    ) -> Vec<Placed> {
+        let Some(&root_nid) = self.nodes.get(&root_id) else {
+            return Vec::new();
+        };
+        self.sync_scale(scale);
+        Self::compute(&mut self.tree, root_nid, available, &mut measure);
+        self.collect_placed(order, children_of, position_of)
+    }
+
+    /// Compute layout for overlay root `ov_id` inside an `available`-sized viewport wrapper.
+    pub fn solve_overlay(
+        &mut self,
+        ov_id: u32,
+        order: &[u32],
+        children_of: &[Vec<u32>],
+        position_of: &HashMap<u32, u32>,
+        available: Size,
+        scale: f32,
+        mut measure: impl FnMut(&Content, MeasureRequest) -> Measured,
+    ) -> Vec<Placed> {
+        let Some(&ov_nid) = self.nodes.get(&ov_id) else {
+            return Vec::new();
+        };
+        self.sync_scale(scale);
+        let wrapper_style = taffy_style(
+            &OwnBox {
+                width: Length::Px(available.width),
+                height: Length::Px(available.height),
+                ..OwnBox::default()
+            },
+            Some(&Flex::default()),
+        );
+        let wrapper_nid = if let Some(&wid) = self.overlays.get(&ov_id) {
+            if self.tree.style(wid).ok() != Some(&wrapper_style) {
+                let _ = self.tree.set_style(wid, wrapper_style);
+            }
+            if self
+                .tree
+                .children(wid)
+                .is_ok_and(|c| c.as_slice() != [ov_nid])
+            {
+                let _ = self.tree.set_children(wid, &[ov_nid]);
+            }
+            wid
+        } else {
+            let wid = self
+                .tree
+                .new_with_children(wrapper_style, &[ov_nid])
+                .expect("taffy rejected overlay wrapper");
+            self.overlays.insert(ov_id, wid);
+            wid
+        };
+        Self::compute(&mut self.tree, wrapper_nid, available, &mut measure);
+        self.collect_placed(order, children_of, position_of)
+    }
+
+    fn compute(
+        tree: &mut TaffyTree<Content>,
+        root_nid: NodeId,
+        available: Size,
+        measure: &mut impl FnMut(&Content, MeasureRequest) -> Measured,
+    ) {
+        tree.compute_layout_with_measure(
+            root_nid,
+            taffy::Size {
+                width: AvailableSpace::Definite(available.width),
+                height: AvailableSpace::Definite(available.height),
+            },
+            |inputs, _node_id, context, style| {
+                let content = context.cloned();
+                compute_leaf_layout(inputs, style, |_, _| 0.0, |known, space| match &content {
+                    Some(content @ Content::Text(_)) => {
+                        let m = measure(
+                            content,
+                            MeasureRequest {
+                                known_width: known.width,
+                                known_height: known.height,
+                                available_width: available_of(space.width),
+                                available_height: available_of(space.height),
+                            },
+                        );
+                        taffy::Size {
+                            width: known.width.unwrap_or(m.width),
+                            height: known.height.unwrap_or(m.height),
+                        }
+                    }
+                    Some(Content::Intrinsic(sz)) => taffy::Size {
+                        width: known.width.unwrap_or(sz.width),
+                        height: known.height.unwrap_or(sz.height),
+                    },
+                    _ => taffy::Size::ZERO,
+                })
+            },
+        )
+        .expect("taffy failed to compute retained layout");
+    }
+
+    fn collect_placed(
+        &self,
+        order: &[u32],
+        children_of: &[Vec<u32>],
+        position_of: &HashMap<u32, u32>,
+    ) -> Vec<Placed> {
+        let nowhere = Placed {
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            },
+            reach: Size {
+                width: 0.0,
+                height: 0.0,
+            },
+        };
+        let mut out = vec![nowhere; order.len()];
+        if !order.is_empty() {
+            self.absolutize_order(order, children_of, position_of, 0, 0.0, 0.0, &mut out);
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn absolutize_order(
+        &self,
+        order: &[u32],
+        children_of: &[Vec<u32>],
+        position_of: &HashMap<u32, u32>,
+        idx: usize,
+        parent_x: f32,
+        parent_y: f32,
+        out: &mut [Placed],
+    ) {
+        let id = order[idx];
+        let Some(&nid) = self.nodes.get(&id) else {
+            return;
+        };
+        let Ok(l) = self.tree.layout(nid) else {
+            return;
+        };
+        let x = parent_x + l.location.x;
+        let y = parent_y + l.location.y;
+        out[idx] = Placed {
+            rect: Rect {
+                x,
+                y,
+                width: l.size.width,
+                height: l.size.height,
+            },
+            reach: Size {
+                width: l.scroll_width(),
+                height: l.scroll_height(),
+            },
+        };
+        for child in &children_of[idx] {
+            if let Some(&c_idx) = position_of.get(child) {
+                self.absolutize_order(order, children_of, position_of, c_idx as usize, x, y, out);
+            }
         }
     }
 }
@@ -904,5 +1180,109 @@ mod tests {
         );
         assert_eq!(wrects[1].y, 0.0);
         assert!(wrects[2].y >= 20.0, "wrapped item should move to next line: {:?}", wrects);
+    }
+
+    #[test]
+    fn retained_layout_skips_clean_sibling_subtrees_and_matches_full_solve() {
+        let mut retained = RetainedLayout::new();
+        let vp = Size {
+            width: 300.0,
+            height: 200.0,
+        };
+        // Root (1) -> ContainerA (2 -> TextLeaf 4), ContainerB (3 -> TextLeaf 5)
+        let fixed_box = OwnBox {
+            width: Length::Px(100.0),
+            height: Length::Px(50.0),
+            ..OwnBox::default()
+        };
+        retained.upsert(
+            1,
+            &OwnBox {
+                width: Length::Px(300.0),
+                height: Length::Px(200.0),
+                ..OwnBox::default()
+            },
+            Content::Box(Flex::default()),
+        );
+        retained.upsert(2, &fixed_box, Content::Box(Flex::default()));
+        retained.upsert(3, &fixed_box, Content::Box(Flex::default()));
+        retained.upsert(4, &OwnBox::default(), Content::Text(10));
+        retained.upsert(5, &OwnBox::default(), Content::Text(20));
+        retained.set_children(2, &[4]);
+        retained.set_children(3, &[5]);
+        retained.set_children(1, &[2, 3]);
+
+        let order = vec![1, 2, 3, 4, 5];
+        let children_of = vec![vec![2, 3], vec![4], vec![5], vec![], vec![]];
+        let position_of: HashMap<u32, u32> = order
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (id, i as u32))
+            .collect();
+
+        let mut measured_10 = 0;
+        let mut measured_20 = 0;
+        let p1 = retained.solve_root(1, &order, &children_of, &position_of, vp, 1.0, |c, _| {
+            match c {
+                Content::Text(10) => {
+                    measured_10 += 1;
+                    Measured {
+                        width: 40.0,
+                        height: 16.0,
+                        baseline: 12.0,
+                    }
+                }
+                Content::Text(20) => {
+                    measured_20 += 1;
+                    Measured {
+                        width: 50.0,
+                        height: 16.0,
+                        baseline: 12.0,
+                    }
+                }
+                _ => Measured {
+                    width: 0.0,
+                    height: 0.0,
+                    baseline: 0.0,
+                },
+            }
+        });
+        assert!(measured_10 > 0 && measured_20 > 0);
+        assert_eq!(p1[3].rect.width, 40.0);
+        assert_eq!(p1[4].rect.width, 50.0);
+
+        // Mutate ONLY node 5 (inside fixed-size ContainerB 3); clean sibling 4 must not re-measure!
+        measured_10 = 0;
+        measured_20 = 0;
+        retained.mark_dirty(5);
+        let p2 = retained.solve_root(1, &order, &children_of, &position_of, vp, 1.0, |c, _| {
+            match c {
+                Content::Text(10) => {
+                    measured_10 += 1;
+                    Measured {
+                        width: 40.0,
+                        height: 16.0,
+                        baseline: 12.0,
+                    }
+                }
+                Content::Text(20) => {
+                    measured_20 += 1;
+                    Measured {
+                        width: 75.0,
+                        height: 16.0,
+                        baseline: 12.0,
+                    }
+                }
+                _ => Measured {
+                    width: 0.0,
+                    height: 0.0,
+                    baseline: 0.0,
+                },
+            }
+        });
+        assert_eq!(measured_10, 0, "clean sibling inside fixed container must use cached layout");
+        assert!(measured_20 > 0);
+        assert_eq!(p2[3].rect, p1[3].rect);
+        assert_eq!(p2[4].rect.width, 75.0);
     }
 }
