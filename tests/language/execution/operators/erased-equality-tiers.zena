@@ -1,17 +1,11 @@
 // @mode: run
-// @result: 1100
+// @result: 1111
 
 // `==` on erased operands means the same thing it means at the value's
-// own static type. The compiler knows one class here, `String`, whose
-// `==` IS content equality everywhere; everything else compares as its
-// own `==` does, and for a class without one that is identity.
-//
-// It used to know `Box<T>` as well, unwrapping the five primitive
-// specializations and comparing the payloads. That made `==` answer
-// differently depending on the static type it was spelled at — `Box`
-// declares no `==`, so two `Box<f64>(1.5)` were unequal as `Box<f64>`
-// and equal through `anyref` — and `hash` never had a matching tier,
-// so the pair could not satisfy the eq/hash contract.
+// own static type. `String` and classes declaring `operator ==` (including
+// `Box<T>` when `T extends Equatable`) compare by their operator on both
+// sides of an erasure; classes without one (including `Box<Point>`) compare
+// by identity on both sides.
 
 import { Box } from 'zena:core';
 
@@ -26,7 +20,8 @@ export let main = (): i32 => {
   let a = new Box(1.5);
   let b = new Box(1.5);
 
-  // Same answer at the static type and through the erasure.
+  // `Box<f64>` conditionally implements `Equatable`, so `==` compares by
+  // value at both the static type and through the erasure.
   if (a == b) { r += 1; }
   let ea: anyref = a;
   let eb: anyref = b;
@@ -42,7 +37,8 @@ export let main = (): i32 => {
   let s2: anyref = 'h' + 'i';
   if (s1 == s2) { r += 1000; }
 
-  // A class with no `==` is identity on both sides of the erasure.
+  // A class with no `==` (and `Box` over one) is identity on both sides of
+  // the erasure.
   let p = new Point(1);
   let q = new Point(1);
   let ep: anyref = p;
@@ -50,5 +46,12 @@ export let main = (): i32 => {
   if (p == q) { r += 10000; }
   if (ep == eq) { r += 100000; }
 
-  return r; // 100 (identity) + 1000 (string content)
+  let bp = new Box(p);
+  let bq = new Box(q);
+  let ebp: anyref = bp;
+  let ebq: anyref = bq;
+  if (bp == bq) { r += 1000000; }
+  if (ebp == ebq) { r += 10000000; }
+
+  return r; // 1 + 10 (Box<f64> value eq) + 100 (identity) + 1000 (string content)
 };

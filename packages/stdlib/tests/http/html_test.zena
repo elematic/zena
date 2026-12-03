@@ -343,5 +343,27 @@ export let tests = suite('zena:http html', () => {
       received.complete((true, unit()));
       equal(bodyText, '<h1>Hello Zena &amp; &lt;Friends&gt;</h1>');
     });
+
+    test('interpolates primitives and custom Stringable values with escaping', async (ctx) => {
+      let count = 42;
+      let ratio = 1.5;
+      let active = true;
+      let label = new HtmlLabel('<b>bold</b>');
+
+      let syncTpl = html`<p>${count}, ${ratio}, ${active}, ${label}</p>`;
+      equal(syncTpl.toString(), '<p>42, 1.5, true, &lt;b&gt;bold&lt;/b&gt;</p>');
+
+      let asyncTpl = html`<span>${count}:${resolveValue(new Box<i32>(99))}:${label}</span>`;
+      let streamed = await collectResult(asyncTpl);
+      equal(streamed, '<span>42:99:&lt;b&gt;bold&lt;/b&gt;</span>');
+    });
   });
 });
+
+final class HtmlLabel implements Stringable {
+  text: String;
+  new(this.text);
+  [Stringable.toString](): String {
+    return this.text;
+  }
+}

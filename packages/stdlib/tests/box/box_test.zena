@@ -1,0 +1,72 @@
+import { suite, test, TestContext } from 'zena:test';
+import { equal, isTrue, isFalse } from 'zena:assert';
+import { HashMap } from 'zena:collections';
+
+final class Plain {
+  v: i32;
+  new(this.v);
+}
+
+final class Tag implements Stringable {
+  name: String;
+  new(this.name);
+  [Stringable.toString](): String {
+    return `<${this.name}>`;
+  }
+}
+
+function asAny(x: anyref) {
+  return x;
+}
+
+function renderStringable(s: Stringable) {
+  return toString(s);
+}
+
+export let tests = suite('Box', () => {
+  test('conditionally implements Stringable when T extends Stringable', (ctx) => {
+    let bi = new Box<i32>(42);
+    let bs = new Box<String>('hello');
+    let bt = new Box<Tag>(new Tag('ok'));
+    let nested = new Box<Box<i32>>(new Box<i32>(7));
+    let plain = new Box<Plain>(new Plain(1));
+
+    equal(renderStringable(bi), '42');
+    equal(renderStringable(bs), 'hello');
+    equal(renderStringable(bt), '<ok>');
+    equal(renderStringable(nested), '7');
+    equal(toString(bi), '42');
+    equal(toString(nested), '7');
+
+    isTrue(asAny(bi) is Stringable);
+    isTrue(asAny(nested) is Stringable);
+    isFalse(asAny(plain) is Stringable);
+  });
+
+  test('conditionally implements Equatable when T extends Equatable', (ctx) => {
+    let a = new Box<i32>(10);
+    let b = new Box<i32>(10);
+    let c = new Box<i32>(20);
+    isTrue(a == b);
+    isFalse(a == c);
+
+    let p1 = new Box<Plain>(new Plain(10));
+    let p2 = new Box<Plain>(new Plain(10));
+    isFalse(p1 == p2);
+    isTrue(p1 == p1);
+  });
+
+  test('conditionally implements Hashable when T extends Hashable', (ctx) => {
+    let map: HashMap<Box<i32>, String> = {
+      new Box<i32>(1) => 'one',
+      new Box<i32>(2) => 'two',
+    };
+    equal(map[new Box<i32>(1)] ?? '', 'one');
+    equal(map[new Box<i32>(2)] ?? '', 'two');
+
+    let nested: HashMap<Box<Box<i32>>, i32> = {
+      new Box(new Box(3)) => 30,
+    };
+    equal(nested[new Box(new Box(3))] ?? 0, 30);
+  });
+});

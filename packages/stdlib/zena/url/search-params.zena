@@ -23,6 +23,10 @@ export class ConcurrentModificationError extends Error {
   new() : super('URLSearchParams was modified during iteration');
 }
 
+final class Version {
+  var value: i32 = 0;
+}
+
 /**
  * Iterator over a `URLSearchParams`' pairs that fails fast when the params
  * are mutated underneath it.
@@ -33,11 +37,11 @@ export class ConcurrentModificationError extends Error {
  */
 final class URLSearchParamsIterator implements Iterator<(String, String)> {
   #pairs: Array<(String, String)>;
-  #version: Box<i32>;
+  #version: Version;
   #expected: i32;
   var #index: i32 = 0;
 
-  new(pairs: Array<(String, String)>, version: Box<i32>)
+  new(pairs: Array<(String, String)>, version: Version)
     : #pairs = pairs, #version = version, #expected = version.value;
 
   next(): Step<(String, String)> {
@@ -70,12 +74,12 @@ export final class URLSearchParams with IterableUtils<(String, String)>
   var #pairs: GrowableArray<(String, String)>;
 
   /**
-   * Bumped by every mutation. Live iterators hold this same box and
+   * Bumped by every mutation. Live iterators hold this same counter and
    * compare against the value they captured, so they can fail fast
    * (see `ConcurrentModificationError`) without this counter becoming
    * part of the public API.
    */
-  #version: Box<i32> = new Box<i32>(0);
+  #version = new Version();
 
   /**
    * Parses `init` as an urlencoded string. A single leading `?` is
