@@ -35,7 +35,7 @@ pub mod listeners;
 pub mod platform;
 pub mod style;
 
-pub use driver_host::run_test_component;
+pub use driver_host::{run_driver_component, run_test_component};
 pub use link::Capabilities;
 pub use platform::{BindingUpdate, PlatformRuntime, TemplateDef, TemplateRef};
 
@@ -600,6 +600,12 @@ impl GuestScene {
     pub fn format_inspect_node(&self, id: u32) -> Option<String> {
         let core = self.core.lock().unwrap();
         crate::driver::format_node_inspection(&core, id)
+    }
+
+    /// Clear transient interaction and inspect state (hover, press, focus,
+    /// selection, inspect highlight, and solve counter).
+    pub fn reset_interaction(&mut self) {
+        self.core.lock().unwrap().reset_interaction();
     }
 
     /// Give the dispatcher thread the calls an input or a frame led to.

@@ -18,15 +18,18 @@ use wasmtime::{Engine, Store, StoreContextMut};
 
 use super::link::{
     Capabilities, UiHostState, add_capabilities_to_linker, add_host_to_linker,
+    build_component_state,
 };
 use super::listeners::Listeners;
 use super::platform::PlatformRuntime;
 use super::style::Watchers;
 use super::{APP, Input, SharedHost, spawn_input_dispatcher};
 use crate::driver::{
-    DEFAULT_SETTLE_TIMEOUT, InspectNode, InspectTree, compare_painter_to_golden,
-    format_scene_snapshot, painter_to_png,
+    DEFAULT_SETTLE_TIMEOUT, DriverSession, FramePerf, InspectNode, InspectTree,
+    compare_painter_to_golden, format_scene_snapshot, painter_to_png,
 };
+use wasmtime_wasi::{WasiCtxView, WasiView};
+use zena_runtime::component::ComponentState;
 use crate::ui::clipboard::{Clipboard, Memory};
 use crate::ui::events::{Delivery, KeyDelivery, KeyEvent, Modifiers, PointerInput};
 use crate::ui::paint::Painter;
@@ -766,4 +769,450 @@ pub fn run_test_component(
 
     run_result?;
     Ok(exit_code.load(Ordering::Relaxed))
+}
+
+fn frame_perf_to_driver(p: FramePerf) -> DriverFrameMetrics {
+    DriverFrameMetrics {
+        total_nodes: p.total_nodes,
+        visible_nodes: p.visible_nodes,
+        quads: p.quads,
+        glyph_runs: p.glyph_runs,
+        solves: p.solves,
+        guest_entries: p.guest_entries,
+        writes: p.writes,
+        events_delivered: p.events_delivered,
+        solve_us: p.solve_us,
+        display_list_us: p.display_list_us,
+        raster_us: p.raster_us,
+    }
+}
+
+struct DriverComponentState {
+    runtime: ComponentState,
+}
+
+impl WasiView for DriverComponentState {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        self.runtime.ctx()
+    }
+}
+
+fn add_session_driver_to_linker(
+    linker: &mut Linker<DriverComponentState>,
+    session: Arc<Mutex<Option<DriverSession>>>,
+    exit_code: Arc<AtomicI32>,
+) -> Result<()> {
+    wasmtime_wasi::p3::clocks::add_to_linker(linker)?;
+    wasmtime_wasi::p3::random::add_to_linker(linker)?;
+    wasmtime_wasi::p3::cli::add_to_linker(linker)?;
+    zena_runtime::component::add_stack_trace_to_linker(linker)?;
+
+    let mut inst = linker.instance("zenafx:host/driver@0.1.0")?;
+
+    let s = session.clone();
+    inst.func_wrap(
+        "frame",
+        move |_caller: StoreContextMut<'_, DriverComponentState>, (w, h, scale): (u32, u32, f32)| {
+            let mut guard = s.lock().unwrap();
+            let sess = guard.as_mut().expect("active driver session");
+            sess.resize(w, h, Some(scale));
+            Ok((frame_perf_to_driver(sess.frame()),))
+        },
+    )?;
+
+    let s = session.clone();
+    inst.func_wrap_concurrent("settle", move |_accessor, (): ()| {
+        let s = s.clone();
+        Box::pin(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let mut guard = s.lock().unwrap();
+                let sess = guard.as_mut().expect("active driver session");
+                sess.settle(DEFAULT_SETTLE_TIMEOUT)
+            })
+            .await
+            .map_err(|e| wasmtime::Error::msg(format!("driver task failed: {e}")))?
+            .map_err(|e| wasmtime::Error::msg(format!("{e}")))?;
+            Ok((frame_perf_to_driver(res),))
+        })
+    })?;
+
+    let s = session.clone();
+    inst.func_wrap_concurrent("pointer-move", move |_accessor, (x, y): (f32, f32)| {
+        let s = s.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let mut guard = s.lock().unwrap();
+                guard
+                    .as_mut()
+                    .expect("active driver session")
+                    .pointer_move(x, y)
+            })
+            .await
+            .map_err(|e| wasmtime::Error::msg(format!("driver task failed: {e}")))?
+            .map_err(|e| wasmtime::Error::msg(format!("{e}")))?;
+            Ok(())
+        })
+    })?;
+
+    let s = session.clone();
+    inst.func_wrap_concurrent(
+        "pointer-down",
+        move |_accessor, (x, y, button): (f32, f32, u8)| {
+            let s = s.clone();
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || {
+                    let mut guard = s.lock().unwrap();
+                    guard
+                        .as_mut()
+                        .expect("active driver session")
+                        .pointer_down(x, y, button)
+                })
+                .await
+                .map_err(|e| wasmtime::Error::msg(format!("driver task failed: {e}")))?
+                .map_err(|e| wasmtime::Error::msg(format!("{e}")))?;
+                Ok(())
+            })
+        },
+    )?;
+
+    let s = session.clone();
+    inst.func_wrap_concurrent(
+        "pointer-up",
+        move |_accessor, (x, y, button): (f32, f32, u8)| {
+            let s = s.clone();
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || {
+                    let mut guard = s.lock().unwrap();
+                    guard
+                        .as_mut()
+                        .expect("active driver session")
+                        .pointer_up(x, y, button)
+                })
+                .await
+                .map_err(|e| wasmtime::Error::msg(format!("driver task failed: {e}")))?
+                .map_err(|e| wasmtime::Error::msg(format!("{e}")))?;
+                Ok(())
+            })
+        },
+    )?;
+
+    let s = session.clone();
+    inst.func_wrap_concurrent("click", move |_accessor, (x, y): (f32, f32)| {
+        let s = s.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let mut guard = s.lock().unwrap();
+                guard.as_mut().expect("active driver session").click(x, y)
+            })
+            .await
+            .map_err(|e| wasmtime::Error::msg(format!("driver task failed: {e}")))?
+            .map_err(|e| wasmtime::Error::msg(format!("{e}")))?;
+            Ok(())
+        })
+    })?;
+
+    let s = session.clone();
+    inst.func_wrap_concurrent(
+        "wheel",
+        move |_accessor, (x, y, dx, dy): (f32, f32, f32, f32)| {
+            let s = s.clone();
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || {
+                    let mut guard = s.lock().unwrap();
+                    guard
+                        .as_mut()
+                        .expect("active driver session")
+                        .wheel(x, y, dx, dy)
+                })
+                .await
+                .map_err(|e| wasmtime::Error::msg(format!("driver task failed: {e}")))?
+                .map_err(|e| wasmtime::Error::msg(format!("{e}")))?;
+                Ok(())
+            })
+        },
+    )?;
+
+    let s = session.clone();
+    inst.func_wrap_concurrent(
+        "key-down",
+        move |_accessor,
+              (key, code, shift, control, alt, meta, text): (
+            String,
+            String,
+            bool,
+            bool,
+            bool,
+            bool,
+            Option<String>,
+        )| {
+            let s = s.clone();
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || {
+                    let mut guard = s.lock().unwrap();
+                    guard.as_mut().expect("active driver session").key_down(
+                        &key,
+                        &code,
+                        Modifiers {
+                            shift,
+                            control,
+                            alt,
+                            meta,
+                        },
+                        text,
+                    )
+                })
+                .await
+                .map_err(|e| wasmtime::Error::msg(format!("driver task failed: {e}")))?
+                .map_err(|e| wasmtime::Error::msg(format!("{e}")))?;
+                Ok(())
+            })
+        },
+    )?;
+
+    let s = session.clone();
+    inst.func_wrap_concurrent(
+        "key-up",
+        move |_accessor,
+              (key, code, shift, control, alt, meta): (
+            String,
+            String,
+            bool,
+            bool,
+            bool,
+            bool,
+        )| {
+            let s = s.clone();
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || {
+                    let mut guard = s.lock().unwrap();
+                    guard.as_mut().expect("active driver session").key_up(
+                        &key,
+                        &code,
+                        Modifiers {
+                            shift,
+                            control,
+                            alt,
+                            meta,
+                        },
+                    )
+                })
+                .await
+                .map_err(|e| wasmtime::Error::msg(format!("driver task failed: {e}")))?
+                .map_err(|e| wasmtime::Error::msg(format!("{e}")))?;
+                Ok(())
+            })
+        },
+    )?;
+
+    let s = session.clone();
+    inst.func_wrap_concurrent("type-text", move |_accessor, (text,): (String,)| {
+        let s = s.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let mut guard = s.lock().unwrap();
+                guard
+                    .as_mut()
+                    .expect("active driver session")
+                    .type_text(&text)
+            })
+            .await
+            .map_err(|e| wasmtime::Error::msg(format!("driver task failed: {e}")))?
+            .map_err(|e| wasmtime::Error::msg(format!("{e}")))?;
+            Ok(())
+        })
+    })?;
+
+    let s = session.clone();
+    inst.func_wrap(
+        "find-text",
+        move |_caller: StoreContextMut<'_, DriverComponentState>, (needle, exact): (String, bool)| {
+            let guard = s.lock().unwrap();
+            let sess = guard.as_ref().expect("active driver session");
+            let rects: Vec<DriverNodeRect> = sess
+                .query_by_text(&needle, exact)
+                .into_iter()
+                .filter_map(|n| {
+                    let b = n.bounds?;
+                    Some(DriverNodeRect {
+                        id: n.id,
+                        x: b.x,
+                        y: b.y,
+                        width: b.width,
+                        height: b.height,
+                    })
+                })
+                .collect();
+            Ok((rects,))
+        },
+    )?;
+
+    let s = session.clone();
+    inst.func_wrap(
+        "inspect-json",
+        move |_caller: StoreContextMut<'_, DriverComponentState>, (): ()| {
+            let guard = s.lock().unwrap();
+            let sess = guard.as_ref().expect("active driver session");
+            let json = serde_json::to_string(&sess.inspect_tree()).unwrap_or_else(|_| "{}".to_owned());
+            Ok((json,))
+        },
+    )?;
+
+    let s = session.clone();
+    inst.func_wrap(
+        "scene-snapshot",
+        move |_caller: StoreContextMut<'_, DriverComponentState>, (): ()| {
+            let guard = s.lock().unwrap();
+            let sess = guard.as_ref().expect("active driver session");
+            Ok((sess.scene_snapshot(),))
+        },
+    )?;
+
+    let s = session.clone();
+    inst.func_wrap(
+        "screenshot",
+        move |_caller: StoreContextMut<'_, DriverComponentState>, (path,): (String,)| {
+            let mut guard = s.lock().unwrap();
+            let sess = guard.as_mut().expect("active driver session");
+            sess.frame();
+            let res = sess
+                .save_screenshot(Path::new(&path))
+                .map(|()| path)
+                .map_err(|e| e.to_string());
+            Ok((res,))
+        },
+    )?;
+
+    let s = session.clone();
+    inst.func_wrap(
+        "compare-screenshot",
+        move |_caller: StoreContextMut<'_, DriverComponentState>, (golden, max_diff): (String, f32)| {
+            let mut guard = s.lock().unwrap();
+            let sess = guard.as_mut().expect("active driver session");
+            sess.frame();
+            let res = sess
+                .compare_screenshot(Path::new(&golden), max_diff, false)
+                .map(|diff| DriverDiffResult {
+                    matched: diff.matched,
+                    diff_pixels: diff.diff_pixels,
+                    total_pixels: diff.total_pixels,
+                    diff_ratio: diff.diff_ratio,
+                    message: diff.message,
+                })
+                .map_err(|e| e.to_string());
+            Ok((res,))
+        },
+    )?;
+
+    let s = session.clone();
+    inst.func_wrap(
+        "metrics",
+        move |_caller: StoreContextMut<'_, DriverComponentState>, (): ()| {
+            let guard = s.lock().unwrap();
+            let sess = guard.as_ref().expect("active driver session");
+            Ok((frame_perf_to_driver(sess.last_perf()),))
+        },
+    )?;
+
+    let s = session;
+    inst.func_wrap(
+        "reset",
+        move |_caller: StoreContextMut<'_, DriverComponentState>, (): ()| {
+            let mut guard = s.lock().unwrap();
+            guard
+                .as_mut()
+                .expect("active driver session")
+                .scene_mut()
+                .reset_interaction();
+            Ok(())
+        },
+    )?;
+
+    inst.func_wrap(
+        "set-exit-code",
+        move |_caller: StoreContextMut<'_, DriverComponentState>, (code,): (i32,)| {
+            exit_code.store(code, Ordering::Relaxed);
+            Ok(())
+        },
+    )?;
+
+    Ok(())
+}
+
+/// Run an external Wasm driver component speaking `zenafx:host/driver@0.1.0`
+/// against an already-loaded target [`DriverSession`], returning the session
+/// and the exit code reported via `set-exit-code`.
+///
+/// The target application runs in its own isolated store and worker thread with
+/// no driver imports, while the driver component runs in a second store linked
+/// only to `zenafx:host/driver@0.1.0` and WASI CLI/clocks/random.
+pub fn run_driver_component(
+    engine: &Engine,
+    driver_path: &Path,
+    session: DriverSession,
+    capabilities: Capabilities,
+) -> Result<(DriverSession, i32)> {
+    let component = Component::from_file(engine, driver_path).map_err(|e| {
+        anyhow!(
+            "could not load driver component {}: {e:?}",
+            driver_path.display()
+        )
+    })?;
+    let runtime = build_component_state(engine, &capabilities)?;
+    let state = DriverComponentState { runtime };
+
+    let shared_session = Arc::new(Mutex::new(Some(session)));
+    let exit_code = Arc::new(AtomicI32::new(0));
+
+    let mut linker: Linker<DriverComponentState> = Linker::new(engine);
+    add_session_driver_to_linker(&mut linker, shared_session.clone(), exit_code.clone())?;
+    if !capabilities.dirs.is_empty() {
+        wasmtime_wasi::p3::filesystem::add_to_linker(&mut linker)?;
+    }
+
+    let mut store = Store::new(engine, state);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| anyhow!("could not create tokio runtime for driver component: {e}"))?;
+
+    let run_result: Result<()> = rt.block_on(async {
+        let instance = linker
+            .instantiate_async(&mut store, &component)
+            .await
+            .map_err(|e| anyhow!("could not instantiate {}: {e:?}", driver_path.display()))?;
+        let app = instance
+            .get_export_index(&mut store, None, APP)
+            .ok_or_else(|| anyhow!("{} does not export {APP}", driver_path.display()))?;
+        let main_idx = instance
+            .get_export_index(&mut store, Some(&app), "main")
+            .ok_or_else(|| anyhow!("{} exports no `main`", driver_path.display()))?;
+        let main = instance
+            .get_typed_func::<(), ()>(&mut store, &main_idx)
+            .map_err(|e| {
+                anyhow!(
+                    "{}'s `main` has unexpected type: {e:?}",
+                    driver_path.display()
+                )
+            })?;
+
+        store
+            .run_concurrent(async |accessor| {
+                main.call_concurrent(accessor, ()).await.map_err(|e| {
+                    anyhow!("{}'s `main` trapped: {e:?}", driver_path.display())
+                })
+            })
+            .await
+            .map_err(|e| anyhow!("{} trapped: {e:?}", driver_path.display()))??;
+        Ok(())
+    });
+
+    drop(store);
+    drop(linker);
+    let session = shared_session
+        .lock()
+        .unwrap()
+        .take()
+        .expect("driver session still held");
+    run_result?;
+    Ok((session, exit_code.load(Ordering::Relaxed)))
 }

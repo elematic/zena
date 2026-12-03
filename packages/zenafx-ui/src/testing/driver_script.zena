@@ -1,0 +1,208 @@
+/**
+ * Standalone Zena driver script wrapper (`DriverScript`) over
+ * `zenafx:host/driver@0.1.0`.
+ *
+ * Unlike `TestHost` (which imports `zenafx:host/scene` to mount views directly
+ * under `zfx --test`), `DriverScript` imports only `zenafx:host/driver@0.1.0`
+ * so `.wasm` driver components can drive unmodified target applications via
+ * `zfx drive <app.wasm> <driver.wasm>` or `zfx screenshot <app.wasm> --actions <driver.wasm>`.
+ */
+
+import {
+  NodeRect,
+  FrameMetrics,
+  DiffResult,
+  frame as hostFrame,
+  settle as hostSettle,
+  pointerMove as hostPointerMove,
+  pointerDown as hostPointerDown,
+  pointerUp as hostPointerUp,
+  click as hostClick,
+  wheel as hostWheel,
+  keyDown as hostKeyDown,
+  keyUp as hostKeyUp,
+  typeText as hostTypeText,
+  findText as hostFindText,
+  inspectJson as hostInspectJson,
+  sceneSnapshot as hostSceneSnapshot,
+  screenshot as hostScreenshot,
+  compareScreenshot as hostCompareScreenshot,
+  metrics as hostMetrics,
+  reset as hostReset,
+  setExitCode as hostSetExitCode,
+} from 'zenafx:host/driver';
+import {some, none} from 'zena:core';
+import {Suite, runAndReport} from 'zena:test';
+
+export {NodeRect, FrameMetrics, DiffResult} from 'zenafx:host/driver';
+
+/** Modifier flags for keyboard helpers. */
+export type DriverKeyMods = {shift?: boolean, control?: boolean, alt?: boolean, meta?: boolean};
+
+/**
+ * Typed handle for driving an external ZenaFX application component from a
+ * `.wasm` driver script.
+ */
+export final class DriverScript {
+  frame(width: u32, height: u32, scale: f32 = 1.0 as f32): FrameMetrics {
+    return hostFrame(width, height, scale);
+  }
+
+  async resize(width: u32, height: u32, scale: f32 = 1.0 as f32): Future<FrameMetrics> {
+    hostFrame(width, height, scale);
+    return await hostSettle();
+  }
+
+  async settle(): Future<FrameMetrics> {
+    return await hostSettle();
+  }
+
+  async move(x: f32, y: f32): Future<void> {
+    await hostPointerMove(x, y);
+  }
+
+  async pointerDown(x: f32, y: f32, button: u8 = 0 as u8): Future<void> {
+    await hostPointerDown(x, y, button);
+  }
+
+  async pointerUp(x: f32, y: f32, button: u8 = 0 as u8): Future<void> {
+    await hostPointerUp(x, y, button);
+  }
+
+  async click(x: f32, y: f32): Future<void> {
+    await hostClick(x, y);
+  }
+
+  async clickRect(rect: NodeRect): Future<void> {
+    await hostClick(
+      rect.x + rect.width / (2.0 as f32),
+      rect.y + rect.height / (2.0 as f32)
+    );
+  }
+
+  async hoverRect(rect: NodeRect): Future<void> {
+    await hostPointerMove(
+      rect.x + rect.width / (2.0 as f32),
+      rect.y + rect.height / (2.0 as f32)
+    );
+  }
+
+  async clickText(text: String, exact: boolean = false): Future<void> {
+    let rect = this.getByText(text, exact);
+    await this.clickRect(rect);
+  }
+
+  async hoverText(text: String, exact: boolean = false): Future<void> {
+    let rect = this.getByText(text, exact);
+    await this.hoverRect(rect);
+  }
+
+  async drag(x0: f32, y0: f32, x1: f32, y1: f32, steps: i32 = 6): Future<void> {
+    let n = if (steps < 1) 1 else steps;
+    await hostPointerMove(x0, y0);
+    await hostPointerDown(x0, y0, 0 as u8);
+    for (let i in 1..n + 1) {
+      let t = (i as f32) / (n as f32);
+      await hostPointerMove(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+    }
+    await hostPointerUp(x1, y1, 0 as u8);
+  }
+
+  async wheel(x: f32, y: f32, dx: f32, dy: f32): Future<void> {
+    await hostWheel(x, y, dx, dy);
+  }
+
+  async keyDown(key: String, mods: DriverKeyMods = {}, text: String | null = null, code: String = ''): Future<void> {
+    let {shift = false, control = false, alt = false, meta = false} = mods;
+    let typed = if (text != null) some(text) else none;
+    await hostKeyDown(key, code, shift, control, alt, meta, typed);
+  }
+
+  async keyUp(key: String, mods: DriverKeyMods = {}, code: String = ''): Future<void> {
+    let {shift = false, control = false, alt = false, meta = false} = mods;
+    await hostKeyUp(key, code, shift, control, alt, meta);
+  }
+
+  async pressKey(key: String, mods: DriverKeyMods = {}, code: String = ''): Future<void> {
+    let {shift = false, control = false, alt = false, meta = false} = mods;
+    await hostKeyDown(key, code, shift, control, alt, meta, none);
+    await hostKeyUp(key, code, shift, control, alt, meta);
+  }
+
+  async typeText(text: String): Future<void> {
+    await hostTypeText(text);
+  }
+
+  findText(needle: String, exact: boolean = false): Array<NodeRect> {
+    return hostFindText(needle, exact);
+  }
+
+  getByText(needle: String, exact: boolean = false): NodeRect {
+    let matches = hostFindText(needle, exact);
+    if (matches.length == 0) {
+      throw new Error(
+        `DriverScript.getByText: no placed node found matching "${needle}"\n${hostSceneSnapshot()}`
+      );
+    }
+    return matches[0];
+  }
+
+  sceneSnapshot(): String {
+    return hostSceneSnapshot();
+  }
+
+  inspectJson(): String {
+    return hostInspectJson();
+  }
+
+  screenshot(path: String): String {
+    let res = hostScreenshot(path);
+    if (let (true, saved) = res) {
+      return saved;
+    }
+    if (let (false, err) = res) {
+      throw new Error(`DriverScript.screenshot failed: ${err}`);
+    }
+    return path;
+  }
+
+  expectScreenshot(goldenPath: String, maxDiffRatio: f32 = 0.0 as f32): DiffResult {
+    let res = hostCompareScreenshot(goldenPath, maxDiffRatio);
+    if (let (true, diff) = res) {
+      if (!diff.matched) {
+        throw new Error(diff.message);
+      }
+      return diff;
+    }
+    if (let (false, err) = res) {
+      throw new Error(`DriverScript.expectScreenshot failed: ${err}`);
+    }
+    throw new Error('DriverScript.expectScreenshot: unexpected result');
+  }
+
+  metrics(): FrameMetrics {
+    return hostMetrics();
+  }
+
+  reset(): void {
+    hostReset();
+  }
+}
+
+/**
+ * Run one or more `zena:test` suites inside a `zfx drive` driver component and
+ * report exit code `1` on any failure.
+ */
+export async function runDriverTests(suites: Array<Suite>): Future<void> {
+  var totalFailed = 0;
+  for (let s in suites) {
+    let failed = await runAndReport(
+      s,
+      (line) => {
+        console.log(line);
+      }
+    );
+    totalFailed += failed;
+  }
+  hostSetExitCode(if (totalFailed > 0) 1 else 0);
+}
