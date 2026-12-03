@@ -1,0 +1,97 @@
+// A library whose classes a client can extend, verified by
+// test/verify_test.zena as a compile of libraries: with no program, so
+// every exported class that is not final is open.
+
+/** Open: a client's subclass may override `balance`, `deposit` and `fee`. */
+export class Account {
+  var balance: i32;
+  var #count: i32;
+
+  new(this.balance, count: i32) : #count = count;
+
+  // A subclass may give `balance` accessors that keep a fee, so what a
+  // read gives after a write is not known.
+  deposit(amount: i32): void
+    requires (amount > 0 && amount < 1000 && this.balance < 1000)
+    ensures (this.balance == old(this.balance) + amount)
+  {
+    this.balance = this.balance + amount;
+  }
+
+  // A `#` field is no subclass's to override.
+  counted(): void
+    requires (this.#count < 1000)
+    ensures (this.#count == old(this.#count) + 1)
+  {
+    this.#count += 1;
+  }
+
+  fee(amount: i32): i32
+    requires (amount >= 0)
+    ensures (result >= 0)
+  {
+    return amount >> 4;
+  }
+}
+
+/** Closed: no class can extend it. */
+export final class Ledger {
+  var total: i32;
+
+  new(this.total);
+
+  add(amount: i32): void
+    requires (amount > 0 && amount < 1000 && this.total < 1000)
+    ensures (this.total == old(this.total) + amount)
+  {
+    this.total = this.total + amount;
+  }
+
+  fee(amount: i32): i32
+    requires (amount >= 0)
+    ensures (result >= 0)
+  {
+    return amount >> 4;
+  }
+}
+
+// A call of an open method: a subclass's `fee` may return anything and
+// write anything.
+export function openFee(account: Account, ledger: Ledger): i32
+  requires (ledger.total == 5)
+  ensures (result >= 0)
+  ensures (ledger.total == 5)
+{
+  return account.fee(8);
+}
+
+// The same on a class nothing extends.
+export function closedFee(ledger: Ledger, other: Ledger): i32
+  requires (ledger !== other && other.total == 5)
+  ensures (result >= 0)
+  ensures (other.total == 5)
+{
+  return ledger.fee(8);
+}
+
+// The open method's `requires` is every override's too, so it is asked
+// about at the call.
+export function feeOfAnything(account: Account, amount: i32): i32 {
+  return account.fee(amount);
+}
+
+// A write of an open member may run a subclass's setter.
+export function openWrite(account: Account, ledger: Ledger): void
+  requires (ledger.total == 5)
+  ensures (ledger.total == 5)
+{
+  account.balance = 0;
+}
+
+// A read of one changes nothing.
+export function openRead(account: Account, ledger: Ledger): i32
+  requires (ledger.total == 5)
+  ensures (ledger.total == 5)
+{
+  return account.balance;
+}

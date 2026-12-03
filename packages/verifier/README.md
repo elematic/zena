@@ -55,9 +55,27 @@ That compile starts from the package's public API: the libraries its
 manifest lists in `exports`, or every library when it lists none. The
 report is about the package's own files. A function that nothing public
 reaches is not compiled, and its clauses are no fault, since no client
-can run it. The proofs are of the package compiled on its own: they do
-not yet cover a subclass or a type argument that a client supplies
-(`docs/design/library-proofs.md`), and the command's last line says so.
+can run it.
+
+A package's class that is exported and not `final` is one a client can
+extend, and the command reads what the client's subclass could change
+as unknown (`docs/design/library-proofs.md`, "Open operations"):
+
+- **A read of a member of such a class** gives a value nothing is known
+  of, since a subclass may give the member a getter. So
+  `ensures (this.balance == old(this.balance) + amount)` is not proved
+  for a method that assigns `this.balance`, where it is for a `final`
+  class or a `#balance` field.
+- **A write of one, and a call of a method of such a class**, may run a
+  body the client wrote, which may write any field. What the method
+  ensures is not supposed after the call yet. Its `requires` is asked
+  about at the call as at any call.
+
+Those are the two kinds of operation the compiler records so far. The
+proofs do not yet cover the others, `==` and `hashCode` on such a
+class among them, or a type argument that a client supplies, and the
+command's last line says so. Naming files and directories compiles
+them the same way, with no program around them.
 
 Some functions have no body in such a compile: a generic function, a
 method of a mixin that nothing applies, and an interface's constructor.

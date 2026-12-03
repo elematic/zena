@@ -45,6 +45,68 @@ export function fieldOf(body: IrBody, inst: i32): WasmField | null {
   return null;
 }
 
+/**
+ * What an instruction is to an open operation: an access or a call that
+ * a client's subclass could change (docs/design/library-proofs.md, "Open
+ * operations"). Lowering records them in a compile of libraries
+ * (`IrSources.members`, `IrSources.calls`).
+ */
+export enum SiteKind {
+  /** Part of no recorded operation. */
+  None,
+  /** Part of a read of an open member. */
+  Read,
+  /** Part of a write of an open member. */
+  Write,
+  /** Part of a call of an open method. */
+  Call,
+}
+
+/**
+ * The open operations of a body, by instruction.
+ *
+ * In another program the instructions of an operation can be other
+ * instructions: a field read here is a call of a subclass's getter
+ * there. So nothing may be read from them. A read's result is a value
+ * nothing is known of. A write may run a subclass's setter and a call a
+ * subclass's method, either of which may write anything.
+ */
+export final class Sites {
+  /** By value: the kind of the operation the instruction is part of. */
+  kinds: FixedArray<SiteKind>;
+  /** By value: whether the instruction is the last of its operation. */
+  isLast: FixedArray<boolean>;
+
+  new(body: IrBody)
+    : kinds = new FixedArray<SiteKind>(body.instCount(), SiteKind.None),
+      isLast = new FixedArray<boolean>(body.instCount(), false)
+  {
+    let sources = body.sources;
+    if (sources != null) {
+      for (let site in sources.members) {
+        this.#mark(site.first, site.last, if (site.isWrite) SiteKind.Write else SiteKind.Read);
+      }
+      for (let site in sources.calls) {
+        this.#mark(site.first, site.last, SiteKind.Call);
+      }
+    }
+  }
+
+  /** Whether the instruction ends an operation that may write anything. */
+  endsAWrite(inst: i32): boolean {
+    return this.isLast[inst] && this.kinds[inst] != SiteKind.Read;
+  }
+
+  // Lowering only appends, so an operation's instructions are the
+  // numbers from its first to its last.
+  #mark(first: i32, last: i32, kind: SiteKind): void {
+    for (var inst = first; inst <= last; inst += 1) {
+      this.kinds[inst] = kind;
+    }
+    this.isLast[last] = true;
+  }
+}
+
 /** Whether a function is a class's constructor, whose result is a new object. */
 export function isConstructor(func: WasmFunction): boolean {
   let declaration = func.node;
@@ -272,11 +334,22 @@ function ownWrites(body: IrBody): WriteBound {
   let bound = new WriteBound();
   let returns = blocksThatReturn(body);
   let kinds = valueKinds(body);
+  let sites = new Sites(body);
   for (var block = 0; block < body.blocks.length; block += 1) {
     for (let inst in body.blocks[block].insts) {
       let op = body.op(inst);
       if (op == IrOp.try_br) {
         bound.catches = true;
+      }
+      if (sites.kinds[inst] != SiteKind.None) {
+        // An open operation's own instructions say nothing. A write or
+        // a call may run a body a client wrote.
+        if (sites.endsAWrite(inst)) {
+          bound.leaving.addAll();
+          if (returns[block]) {
+            bound.returning.addAll();
+          }
+        }
       } else if (op == IrOp.struct_set) {
         let field = fieldOf(body, inst);
         if (field == null) {
