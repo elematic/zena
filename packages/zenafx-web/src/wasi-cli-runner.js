@@ -355,6 +355,7 @@ export class WasiCliRunner {
       'wasi:http/client@0.3.0': this.#httpHost.clientImports(),
       'zena:host/http-server@1.0.0': this.#httpHost.serverImports(),
       'zena:host/secrets@1.0.0': this.#secretsStubImports(),
+      'zena:host/permissions@1.0.0': this.#permissionsStubImports(),
       'zena:wasm/run@0.1.0': this.#wasmRunStubImports(),
       'zena:wasm/vfs@0.1.0': this.#wasmVfsStubImports(),
       ...this.#extraImports,
@@ -724,6 +725,28 @@ export class WasiCliRunner {
         unsupportedErr(retptr);
       },
       'read-hidden': (_pPtr, _pLen, retptr) => {
+        unsupportedErr(retptr);
+      },
+    };
+  }
+
+  #permissionsStubImports() {
+    const cm = this.#cm;
+    const unsupportedErr = (retptr) => {
+      const {ptr, len} = cm.writeString(
+        'zena:host/permissions is not enabled in this runner',
+      );
+      const view = new DataView(cm.memory.buffer);
+      const p = retptr >>> 0;
+      view.setUint8(p, 1);
+      view.setUint32(p + 4, ptr, true);
+      view.setUint32(p + 8, len, true);
+    };
+    return {
+      'is-executable': (_pPtr, _pLen, retptr) => {
+        unsupportedErr(retptr);
+      },
+      'set-executable': (_pPtr, _pLen, _exec, retptr) => {
         unsupportedErr(retptr);
       },
     };

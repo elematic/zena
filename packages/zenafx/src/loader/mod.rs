@@ -255,7 +255,7 @@ fn load_default_chrome(engine: &Engine) -> Result<(Component, String)> {
             .map_err(|e| anyhow!("could not compile bundled chrome component: {e:?}"))?;
         return Ok((component, "<bundled chrome.wasm>".to_owned()));
     }
-    let repo_wasm = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("out/chrome.wasm");
+    let repo_wasm = platform::repo_package_dir().join("out/chrome.wasm");
     let display = repo_wasm.display().to_string();
     let component = Component::from_file(engine, &repo_wasm)
         .map_err(|e| anyhow!("could not load chrome component from {display}: {e:?}"))?;

@@ -203,6 +203,24 @@ where
         .map_err(|e| anyhow!("platform export `{name}` has unexpected signature: {e:?}"))
 }
 
+/// Resolves `packages/zenafx` for the checkout that holds the running binary
+/// (so a cached `zfx` binary restored into another git worktree loads that
+/// worktree's `out/platform.wasm` and `out/chrome.wasm`), falling back to
+/// `CARGO_MANIFEST_DIR` when run from outside a checkout.
+pub fn repo_package_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        let canonical = std::fs::canonicalize(&exe).unwrap_or(exe);
+        if let Some(root) = canonical
+            .ancestors()
+            .skip(1)
+            .find(|dir| dir.join("packages/zenafx/Cargo.toml").is_file())
+        {
+            return root.join("packages/zenafx");
+        }
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
 impl PlatformRuntime {
     /// Load the default platform component: `ZENAFX_PLATFORM_WASM` if set,
     /// otherwise the bundled bytes (with `--features bundled`), otherwise
@@ -214,7 +232,7 @@ impl PlatformRuntime {
         if let Some(bytes) = platform_bundle::BUNDLED_PLATFORM {
             return Self::from_bytes(engine, bytes);
         }
-        let repo_wasm = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("out/platform.wasm");
+        let repo_wasm = repo_package_dir().join("out/platform.wasm");
         Self::load(engine, &repo_wasm)
     }
 

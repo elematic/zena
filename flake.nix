@@ -274,6 +274,7 @@
           export PATH="${pkgs.zig_0_14}/bin:$PATH"
           export RUSTC="${darwinCrossRustc}/bin/rustc"
           unset RUSTFLAGS
+          unset RUSTC_WRAPPER
           exec "${pkgs.cargo-zigbuild}/bin/.cargo-zigbuild-wrapped" "$@"
         '';
       in
@@ -319,6 +320,7 @@
             pkgs.rustc
             pkgs.rustfmt
             pkgs.rust-analyzer
+            pkgs.sccache
             # Keeps packages/workspace-hack in step with Cargo.lock, so
             # every binary resolves the same features for the crates they
             # share (`cargo hakari generate`, see DEVELOPMENT.md).

@@ -127,8 +127,25 @@ fn build_checkout() -> Option<PathBuf> {
     None
 }
 
+/// The checkout containing `exe` (walking up from a binary inside
+/// `target/<profile>/zena`), if any.
+#[cfg(not(feature = "bundled"))]
+fn checkout_containing(exe: &Path) -> Option<PathBuf> {
+    let canonical = clean_canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    canonical
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join("packages/stdlib/zena").is_dir() && dir.join("packages/cli").is_dir())
+        .map(Path::to_path_buf)
+}
+
 #[cfg(not(feature = "bundled"))]
 fn build_checkout() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(root) = checkout_containing(&exe)
+    {
+        return Some(root);
+    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
@@ -571,5 +588,26 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&checkout);
+    }
+
+    #[cfg(not(feature = "bundled"))]
+    #[test]
+    fn checkout_containing_resolves_from_exe_location() {
+        let checkout = scratch("exe-checkout");
+        std::fs::create_dir_all(checkout.join("packages/cli")).unwrap();
+        let exe = checkout.join("target/release/zena");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        assert_eq!(checkout_containing(&exe), Some(checkout.clone()));
+
+        let outside = std::env::temp_dir().join(format!("zena-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_exe = outside.join("zena");
+        std::fs::write(&outside_exe, b"").unwrap();
+        assert_eq!(checkout_containing(&outside_exe), None);
+
+        let _ = std::fs::remove_dir_all(&checkout);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

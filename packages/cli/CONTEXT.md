@@ -66,7 +66,7 @@ the `zena` command. The design is in
 2. **The registry binary: `src/main.rs`**
    - Loads the CLI module and runs its `main`, with WASI preview 1 and the
      `zena-runtime` imports. It has no command-line logic of its own.
-   - The repository's binary (`build:cargo`) is built without
+   - The repository's binary (`build:binary`) is built without
      `--features bundled`, so its bundle is a stub. That is all an
      in-repository binary needs: `resolve_stdlib_dir` and `cli_module`
      prefer the repository's own `packages/stdlib/zena` and `out/zena.wasm`

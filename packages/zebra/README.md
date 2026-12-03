@@ -95,6 +95,8 @@ Content-addressed cache entries (`blobs/sha256-<hex>` and per-step manifests `st
 2. Otherwise, in a Git repository or linked worktree, Zebra resolves the Git common directory (`<root>/.git` or `<gitdir>/commondir`) and uses `<git-common-dir>/zebra-cache/`.
 3. Outside Git (or when the common directory is inaccessible), Zebra falls back to per-package `<pkg>/.zebra/cache/<key>.json` and `<pkg>/.zebra/blobs/`.
 
+Executable permissions on cached output files are recorded in the manifest and restored atomically before renaming into the workspace.
+
 A dependency contributes the digest of its _outputs_ to dependents' cache keys rather than its input fingerprint, giving early cutoff when a dependency reruns and produces identical outputs.
 
 ### GitHub Actions Remote Cache

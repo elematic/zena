@@ -62,7 +62,16 @@
       ]
     },
     "build:binary": {
-      "#": "The host binary. `build:cargo` declares no inputs so it always runs (`cargo build --release -p zena`, ~0.25s when warm), guaranteeing target/release/zena exists on disk. This step fingerprints the Rust sources rather than target/release/zena's bytes — the compiled binary embeds worktree-specific paths (Nix RPATH, Cranelift OUT_DIR, CARGO_MANIFEST_DIR), which would otherwise give every git worktree a distinct fingerprint and bust downstream Zebra cache keys across worktrees.",
+      "#": "The repository's host binary, without `--features bundled`. It embeds nothing built from Zena (it reads the CLI module and standard library from the checkout), so its inputs are the Rust crates, Cargo.lock, WIT files, and flake.lock. Zebra caches target/release/zena (preserving its executable bit) across git worktrees so worktrees that do not edit Rust restore the binary without running Cargo.",
+      "command": "cargo build --release -p zena",
+      "clean": false,
+      "concurrencyGroup": "cargo",
+      "locks": [],
+      "env": {
+        "ZENA_HOST_PLATFORM": {
+          "external": true
+        }
+      },
       "files": [
         "Cargo.toml",
         "build.rs",
@@ -74,18 +83,10 @@
         "../workspace-hack/build.rs",
         "../stdlib/zena/host-wit/*.wit",
         "../../Cargo.toml",
-        "../../Cargo.lock"
+        "../../Cargo.lock",
+        "../../flake.lock"
       ],
-      "dependencies": [
-        {
-          "script": "build:cargo",
-          "cascade": false
-        }
-      ]
-    },
-    "build:cargo": {
-      "#": "The repository's binary, without `--features bundled`. It embeds nothing built from Zena: in a repository it reads the CLI module and the standard library from disk (see CONTEXT.md), so it waits for no compiler and a Zena change never relinks it. Always runs; `build:binary` is what dependents read.",
-      "command": "cargo build --release -p zena"
+      "output": ["../../target/release/zena"]
     },
     "build:module": {
       "#command": "The compiler just built from source compiles the CLI module, run on zena-run with the preopens `zc` expects. It keeps its name section, like the compiler, so a trap in it names functions. Precompiling it is a separate script: it needs the zena command's binary, which is built from the bundle this module goes into.",
@@ -165,7 +166,7 @@
       "dependencies": ["build:binary", "build:module"]
     },
     "test:cargo": {
-      "#command": "--release reuses the dependency artifacts the build step produced instead of compiling wasmtime a second time in the dev profile. The features are build:cargo's, so the two share every artifact.",
+      "#command": "--release reuses the dependency artifacts the build step produced instead of compiling wasmtime a second time in the dev profile. The features match build:binary, so the two share every artifact.",
       "command": "cargo test --release -p zena-runtime -p zena",
       "files": [
         "Cargo.toml",
