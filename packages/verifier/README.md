@@ -208,10 +208,15 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   read of `other.count` gives 0 if `other` is `counter` and what it
   held before if not. A clause that needs them to be two objects has to
   say so: `requires (counter !== other)`.
-- **A call forgets the mutable fields its callee may write**, for every
-  object. Those are the fields the callee's body assigns and the ones
-  the functions it calls may write. A call through a function value or
-  an interface, and a call of a function outside the program, may write
+- **A call forgets the mutable fields its callee may write.** Those
+  are the fields the callee's body assigns and the ones the functions
+  it calls may write. A method that assigns `this.count` writes the
+  count of the object it is called on, so after `a.increment()` the
+  count of every other object is what it was, and `b.count` is too
+  when `b` is known not to be `a`. A write through a reference the
+  callee read out of a field may be to any object, and forgets the
+  field for all of them. A call through a function value or an
+  interface, and a call of a function outside the program, may write
   any field. What is known of a forgotten field after the call is what
   the callee ensures. An immutable field is never forgotten.
 - **A loop forgets the fields it may write**, as it does its variables,
@@ -253,9 +258,9 @@ report says when that may be the case.
 - **A record's fields**, which are read by a call through a table.
 - **A field that is not an `i32`, an `i64` or a reference**: a float, a
   field of a narrow integer type.
-- **Which objects a call writes.** A call that may write a field
-  forgets it for every object, also for an object the callee cannot
-  reach.
+- **Which objects a call writes, when it writes through a field.** A
+  callee that assigns `this.inner.left` forgets `left` for every
+  object, also for one the callee cannot reach.
 - **What a call through an interface or a function value leaves
   alone**: nothing, until a member can be declared to write nothing
   (`docs/design/pure-functions.md`).

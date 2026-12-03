@@ -1,5 +1,5 @@
 /**
- * Which fields a call of a function may write.
+ * Which fields a call of a function may write, and of which objects.
  *
  * After a call, what the verifier knew of a mutable field holds only if
  * the callee could not have written the field
@@ -8,6 +8,12 @@
  * fields its own `struct_set`s name, and the bounds of the functions it
  * calls. A function that calls through a function value or a table, or
  * calls a function whose body is not at hand, may write any field.
+ *
+ * A write is kept with where it happens. A method that assigns
+ * `this.count` writes `count` of the object it was handed as its first
+ * parameter and of no other, so a caller keeps what it knew of every
+ * other object's `count`. A write through anything else, such as a
+ * reference read out of a field, may be to any object.
  *
  * A bound comes from the callee's body, and not from anything the callee
  * declares. So a proof may rest on a body in another function, and an
@@ -23,6 +29,7 @@
  */
 
 import {HashMap} from 'zena:collections';
+import {MethodDefinition} from 'compiler/ast';
 import {IrBody, IrOp, IrRefField, IrRefFunc} from 'compiler/codegen/ir/ir';
 import {WasmField, WasmFunction} from 'compiler/codegen/wasm-module';
 
@@ -38,35 +45,95 @@ export function fieldOf(body: IrBody, inst: i32): WasmField | null {
   return null;
 }
 
-/** A set of fields, or every field. */
-export final class FieldSet {
-  /** Whether every field is in the set. */
-  var(#isAll) isAll = false;
-  /** The fields in the set, when it is not every field. A `WasmField` has no hash, and a set is small. */
-  #fields = new GrowableArray<WasmField>();
+/** Whether a function is a class's constructor, whose result is a new object. */
+export function isConstructor(func: WasmFunction): boolean {
+  let declaration = func.node;
+  return declaration is MethodDefinition && declaration.isConstructor && func.structType != null;
+}
 
-  mayWrite(field: WasmField): boolean {
-    if (this.#isAll) {
-      return true;
-    }
-    for (let known in this.#fields) {
-      if (known === field) {
-        return true;
-      }
-    }
-    return false;
-  }
+/** Where a function may write one field. */
+export final class FieldWrite {
+  field: WasmField;
+  /**
+   * Whether it may write the field of any object. The type is written
+   * because the checker does not infer it for a reader outside the
+   * class (#1496).
+   */
+  var(#anywhere) anywhere: boolean = false;
+  /**
+   * When not `anywhere`: the function's entry parameters, by number,
+   * whose objects' field it may write. It writes the field of no other
+   * object the caller could have a reference to.
+   */
+  parameters = new GrowableArray<i32>();
 
-  /** Adds a field. Returns whether the set grew. */
-  add(field: WasmField): boolean {
-    if (this.mayWrite(field)) {
+  new(this.field);
+
+  /** Returns whether this grew. */
+  addAnywhere(): boolean {
+    if (this.#anywhere) {
       return false;
     }
-    this.#fields.push(field);
+    this.#anywhere = true;
     return true;
   }
 
-  /** Makes the set every field. Returns whether it grew. */
+  /** Returns whether this grew. */
+  addAt(parameter: i32): boolean {
+    if (this.#anywhere || this.parameters.contains(parameter)) {
+      return false;
+    }
+    this.parameters.push(parameter);
+    return true;
+  }
+}
+
+/** The fields a function may write, each with where, or every field of every object. */
+export final class FieldSet {
+  /** Whether every field of every object is in the set. The type is written for #1496. */
+  var(#isAll) isAll: boolean = false;
+  /** The writes in the set, when it is not everything. A `WasmField` has no hash, and a set is small. */
+  #writes = new GrowableArray<FieldWrite>();
+
+  /** The writes, when the set is not everything. */
+  writes: GrowableArray<FieldWrite> {
+    get {
+      return this.#writes;
+    }
+  }
+
+  /** Where `field` may be written, or null when it is not written or the set is everything. */
+  of(field: WasmField): FieldWrite | null {
+    for (let write in this.#writes) {
+      if (write.field === field) {
+        return write;
+      }
+    }
+    return null;
+  }
+
+  /** Whether `field` may be written, of any object. */
+  mayWrite(field: WasmField): boolean {
+    return this.#isAll || this.of(field) != null;
+  }
+
+  /** Adds a write of `field` to any object. Returns whether the set grew. */
+  addAnywhere(field: WasmField): boolean {
+    if (this.#isAll) {
+      return false;
+    }
+    return this.#entry(field).addAnywhere();
+  }
+
+  /** Adds a write of `field` to the object of an entry parameter. Returns whether the set grew. */
+  addAt(field: WasmField, parameter: i32): boolean {
+    if (this.#isAll) {
+      return false;
+    }
+    return this.#entry(field).addAt(parameter);
+  }
+
+  /** Makes the set everything. Returns whether it grew. */
   addAll(): boolean {
     if (this.#isAll) {
       return false;
@@ -75,19 +142,32 @@ export final class FieldSet {
     return true;
   }
 
-  /** Adds the fields of `other`. Returns whether the set grew. */
-  addSet(other: FieldSet): boolean {
-    if (other.#isAll) {
-      return this.addAll();
+  #entry(field: WasmField): FieldWrite {
+    let known = this.of(field);
+    if (known != null) {
+      return known;
     }
-    var grew = false;
-    for (let field in other.#fields) {
-      if (this.add(field)) {
-        grew = true;
-      }
-    }
-    return grew;
+    let write = new FieldWrite(field);
+    this.#writes.push(write);
+    return write;
   }
+}
+
+/** An argument that is an object made in the body: the callee's writes to it reach no older object. */
+let NEW_OBJECT = -1;
+/** An argument the body got some other way. */
+let ANY_OBJECT = -2;
+
+/** A direct call in a body: the function called, and where each argument's object comes from. */
+final class CallSite {
+  callee: WasmFunction;
+  /**
+   * By argument: the number of the caller's entry parameter that the
+   * argument is, or `NEW_OBJECT`, or `ANY_OBJECT`.
+   */
+  origins: FixedArray<i32>;
+
+  new(this.callee, this.origins);
 }
 
 /** What a call of one function may write. */
@@ -103,9 +183,9 @@ export final class WriteBound {
    * a path that did not return.
    */
   leaving = new FieldSet();
-  /** The functions it calls from a block that can reach a return, and from any block. */
-  calleesReturning = new GrowableArray<WasmFunction>();
-  calleesLeaving = new GrowableArray<WasmFunction>();
+  /** Its direct calls from a block that can reach a return, and from any block. */
+  callsReturning = new GrowableArray<CallSite>();
+  callsLeaving = new GrowableArray<CallSite>();
   /** Whether the body catches an exception anywhere. */
   var catches = false;
 }
@@ -119,20 +199,21 @@ export final class WriteBounds {
       this.#bounds[key] = ownWrites(value);
     }
     // A bound takes in its callees' bounds until none grows. The sets
-    // only grow and there are finitely many fields, so this ends.
+    // only grow, and there are finitely many fields and parameters, so
+    // this ends.
     var grew = true;
     while (grew) {
       grew = false;
       for (let {value} in this.#bounds) {
         let bound = value;
-        for (let callee in bound.calleesLeaving) {
-          if (this.#take(bound.leaving, callee, false)) {
+        for (let call in bound.callsLeaving) {
+          if (this.#take(bound.leaving, call, false)) {
             grew = true;
           }
         }
-        for (let callee in bound.calleesReturning) {
+        for (let call in bound.callsReturning) {
           // A body that catches goes on to return after a callee threw.
-          if (this.#take(bound.returning, callee, bound.catches)) {
+          if (this.#take(bound.returning, call, bound.catches)) {
             grew = true;
           }
         }
@@ -145,10 +226,41 @@ export final class WriteBounds {
     return this.#bounds.get(func);
   }
 
-  /** Adds to `into` what a call of `callee` may write. Returns whether `into` grew. */
-  #take(into: FieldSet, callee: WasmFunction, whenLeaving: boolean): boolean {
-    if (let (true, bound) = this.#bounds.get(callee)) {
-      return into.addSet(if (whenLeaving) bound.leaving else bound.returning);
+  /**
+   * Adds to `into` what a call may write, as it reads for the caller.
+   * The callee's write to the object of its parameter is a write to
+   * whatever the caller passed there: the caller's own parameter, an
+   * object the caller made, which no one the caller answers to can have
+   * a reference to, or any object. Returns whether `into` grew.
+   */
+  #take(into: FieldSet, call: CallSite, whenLeaving: boolean): boolean {
+    if (let (true, bound) = this.#bounds.get(call.callee)) {
+      let written = if (whenLeaving) bound.leaving else bound.returning;
+      if (written.isAll) {
+        return into.addAll();
+      }
+      var grew = false;
+      for (let write in written.writes) {
+        if (write.anywhere) {
+          if (into.addAnywhere(write.field)) {
+            grew = true;
+          }
+          continue;
+        }
+        for (let parameter in write.parameters) {
+          let origin = if (parameter < call.origins.length) call.origins[parameter] else ANY_OBJECT;
+          if (origin >= 0) {
+            if (into.addAt(write.field, origin)) {
+              grew = true;
+            }
+          } else if (origin == ANY_OBJECT) {
+            if (into.addAnywhere(write.field)) {
+              grew = true;
+            }
+          }
+        }
+      }
+      return grew;
     }
     // No body: an import, or a function the compile did not lower.
     return into.addAll();
@@ -159,6 +271,7 @@ export final class WriteBounds {
 function ownWrites(body: IrBody): WriteBound {
   let bound = new WriteBound();
   let returns = blocksThatReturn(body);
+  let kinds = valueKinds(body);
   for (var block = 0; block < body.blocks.length; block += 1) {
     for (let inst in body.blocks[block].insts) {
       let op = body.op(inst);
@@ -172,9 +285,11 @@ function ownWrites(body: IrBody): WriteBound {
             bound.returning.addAll();
           }
         } else {
-          bound.leaving.add(field);
+          // The first operand is the object written.
+          let origin = originOf(body, kinds, body.extra[body.a[inst]]);
+          addWrite(bound.leaving, field, origin);
           if (returns[block]) {
-            bound.returning.add(field);
+            addWrite(bound.returning, field, origin);
           }
         }
       } else if (op == IrOp.call_ref || op == IrOp.ret_call_ref) {
@@ -186,9 +301,17 @@ function ownWrites(body: IrBody): WriteBound {
       } else if (op == IrOp.call || op == IrOp.ret_call) {
         let reference = body.refTable[body.b[inst]];
         if (reference is IrRefFunc) {
-          addCallee(bound.calleesLeaving, reference.target);
+          // A call's operands are `[count, argument…]`.
+          let start = body.a[inst];
+          let count = body.extra[start];
+          let origins = new FixedArray<i32>(count, ANY_OBJECT);
+          for (var index = 0; index < count; index += 1) {
+            origins[index] = originOf(body, kinds, body.extra[start + 1 + index]);
+          }
+          let call = new CallSite(reference.target, origins);
+          bound.callsLeaving.push(call);
           if (returns[block]) {
-            addCallee(bound.calleesReturning, reference.target);
+            bound.callsReturning.push(call);
           }
         } else {
           bound.leaving.addAll();
@@ -202,9 +325,62 @@ function ownWrites(body: IrBody): WriteBound {
   return bound;
 }
 
-function addCallee(callees: GrowableArray<WasmFunction>, callee: WasmFunction): void {
-  if (!callees.contains(callee)) {
-    callees.push(callee);
+function addWrite(into: FieldSet, field: WasmField, origin: i32): void {
+  if (origin >= 0) {
+    into.addAt(field, origin);
+  } else if (origin == ANY_OBJECT) {
+    into.addAnywhere(field);
+  }
+  // A write to an object the body made is a write to no object a caller
+  // has a reference to when it calls.
+}
+
+/** A value that an instruction computes. */
+let COMPUTED = -3;
+
+/**
+ * By value: the number of the entry parameter the value is, `ANY_OBJECT`
+ * for a parameter of another block, which is one of several values, or
+ * `COMPUTED`.
+ */
+function valueKinds(body: IrBody): FixedArray<i32> {
+  let kinds = new FixedArray<i32>(body.instCount(), COMPUTED);
+  for (var block = 0; block < body.blocks.length; block += 1) {
+    let parameters = body.blocks[block].params;
+    for (var index = 0; index < parameters.length; index += 1) {
+      kinds[parameters[index]] = if (block == 0) index else ANY_OBJECT;
+    }
+  }
+  return kinds;
+}
+
+/**
+ * Where the object `value` refers to comes from: the number of an entry
+ * parameter, `NEW_OBJECT` for an object this body made, or `ANY_OBJECT`.
+ * A cast is the object it casts.
+ */
+function originOf(body: IrBody, kinds: FixedArray<i32>, value: i32): i32 {
+  var current = value;
+  while (true) {
+    let kind = kinds[current];
+    if (kind != COMPUTED) {
+      return kind;
+    }
+    let op = body.op(current);
+    if (op == IrOp.ref_cast || op == IrOp.ref_as_non_null) {
+      current = body.a[current];
+    } else if (op == IrOp.struct_new) {
+      return NEW_OBJECT;
+    } else if (op == IrOp.call) {
+      let reference = body.refTable[body.b[current]];
+      return if (reference is IrRefFunc && isConstructor(reference.target)) {
+        NEW_OBJECT
+      } else {
+        ANY_OBJECT
+      };
+    } else {
+      return ANY_OBJECT;
+    }
   }
 }
 
@@ -229,7 +405,7 @@ function blocksThatReturn(body: IrBody): FixedArray<boolean> {
     let terminator = insts[insts.length - 1];
     let op = body.op(terminator);
     if (
-      op == IrOp.ret || op == IrOp.ret_multi || op == IrOp.ret_call || op == IrOp.ret_call_ref
+      op == IrOp.ret || op == IrOp.ret_call || op == IrOp.ret_call_ref || op == IrOp.ret_multi
     ) {
       returns[block] = true;
       waiting.push(block);
