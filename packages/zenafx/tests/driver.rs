@@ -267,3 +267,78 @@ fn zfx_driver_http_server_and_screenshot_cli_work() {
     let exit = child.wait().expect("wait driver exit");
     assert!(exit.success());
 }
+
+#[test]
+fn zfx_screenshot_and_drive_support_wasm_driver_components() {
+    let bin = zfx_bin();
+    let app = button_wasm();
+    let driver = out_dir().join("button_driver_test.wasm");
+    assert!(
+        driver.exists(),
+        "{} is missing; build it with `./target/release/zena build ./packages/zenafx:build:button-driver-test`",
+        driver.display()
+    );
+
+    // 1. `zfx drive <app.wasm> <driver.wasm>`
+    let drive_out = ProcessCommand::new(&bin)
+        .args([
+            "drive",
+            app.to_str().unwrap(),
+            driver.to_str().unwrap(),
+            "--width",
+            "640",
+            "--height",
+            "400",
+            "--perf",
+        ])
+        .output()
+        .expect("run zfx drive");
+    assert!(
+        drive_out.status.success(),
+        "zfx drive failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&drive_out.stdout),
+        String::from_utf8_lossy(&drive_out.stderr)
+    );
+    let drive_stderr = String::from_utf8_lossy(&drive_out.stderr);
+    assert!(drive_stderr.contains("[zfx perf]"));
+
+    // 2. `zfx screenshot <app.wasm> --actions <driver.wasm> -o <out.png> --dump-tree <tree.json>`
+    let png_path = out_dir().join("wasm_driver_screenshot_test.png");
+    let tree_path = out_dir().join("wasm_driver_tree_test.json");
+    let shot_out = ProcessCommand::new(&bin)
+        .args([
+            "screenshot",
+            app.to_str().unwrap(),
+            "--actions",
+            driver.to_str().unwrap(),
+            "-o",
+            png_path.to_str().unwrap(),
+            "--dump-tree",
+            tree_path.to_str().unwrap(),
+            "--width",
+            "640",
+            "--height",
+            "400",
+        ])
+        .output()
+        .expect("run zfx screenshot --actions driver.wasm");
+    assert!(
+        shot_out.status.success(),
+        "zfx screenshot --actions driver.wasm failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&shot_out.stdout),
+        String::from_utf8_lossy(&shot_out.stderr)
+    );
+
+    let png_bytes = std::fs::read(&png_path).expect("read png");
+    let (w, h, _) = decode_rgba_png(&png_bytes).expect("valid png");
+    assert_eq!((w, h), (640, 400));
+
+    let tree_json = std::fs::read_to_string(&tree_path).expect("read tree json");
+    assert!(
+        tree_json.contains("\"text\": \"2\""),
+        "expected Wasm driver component to click button twice before capture:\n{tree_json}"
+    );
+
+    let _ = std::fs::remove_file(&png_path);
+    let _ = std::fs::remove_file(&tree_path);
+}

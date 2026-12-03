@@ -758,3 +758,9 @@ To run the reference WebGPU triangle component:
 ```bash
 ./target/release/zfx packages/zenafx/fixtures/triangle.wasm
 ```
+
+## Headless Driver, Screenshots, and DevTools
+
+`zfx` includes headless screenshot capture (`zfx screenshot`), a local HTTP+JSON control server (`zfx driver`), an external Wasm driver component runner (`zfx drive` and `zfx screenshot --actions <driver.wasm>`), an in-process Zena UI test runner (`zfx --test`), and live Inspect Mode (`--inspect` / `Ctrl+Shift+I`) plus per-frame timing logs (`--perf`).
+
+See [docs/design/zenafx-driver.md](../../docs/design/zenafx-driver.md) for the `--actions` JSON format, `--dump-tree` / `/inspect` JSON schema, HTTP endpoints, and `zenafx:host/driver@0.1.0` WIT reference.
