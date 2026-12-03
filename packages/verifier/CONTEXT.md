@@ -78,7 +78,7 @@ the records (`#readClauseChecks`):
   not check a `debug` one, so nothing may rest on one that is not
   proved;
 - a `static requires` is assumed in the body: each caller has to prove
-  it. (Checking that at the call is not built yet.) A `debug requires`
+  it, which is asked at the call (see "How a call is read"). A `debug requires`
   is never assumed: a release build does not check it, and the
   function's own body cannot prove it.
 
@@ -92,6 +92,52 @@ as one invariant of a loop may need another, so the clauses not yet
 proved are asked about again while a round proves one. Nothing is
 circular in that: a clause joins the supposed ones only after its own
 proof, which used only clauses proved before it.
+
+## How a call is read
+
+A direct call (`IrOp.call` of a function whose body the verifier was
+handed) is known by the callee's recorded clauses (`#translateCall`).
+`Verifier` keeps every body it receives, of every library, and verifies
+only when its results are asked for, so a callee's body is at hand
+whichever arrived first.
+
+The callee's body is translated once more for the call, as a
+`CalleeView`: into the caller's `Terms`, with the callee's entry
+parameters bound to the call's arguments and the one parameter of its
+return block bound to the call's value. From the view's formulas:
+
+- each `requires` of the callee is a `ClauseCheck` of the caller with
+  one question at `Stage.AtCall`, and with the callee's name and the
+  call's place for the report. Past the call an unmarked one is
+  supposed, since the callee checks it, and any other once it is proved
+  at this call;
+- each unmarked or `static` `ensures` of the callee is supposed past
+  the call. A `debug` one is not.
+
+What this rests on:
+
+- **A view's unknowns are the caller's.** Whatever the view does not
+  know (a field read in a clause, the callee's own body) becomes an
+  unknown of the caller's block that holds the call (`makeUnknown`), so
+  a call inside a loop gets new unknowns in each turn like any other
+  value the loop computes.
+- **The return block is taken as given.** In a view the block every
+  return goes to is reached, and its parameters are the call's result
+  or unknowns. What the body computes on the way there is not part of
+  the contract, and using it would be reading the callee's body.
+- **Arguments match parameters one to one** (ir.md), and a callee with
+  several returned values, or one whose widths do not match, gets
+  nothing bound: its clauses then say nothing about this call's values,
+  which is safe.
+- **A `static ensures` is supposed without knowing it was proved.** It
+  is the callee's obligation, and the callee's own verification reports
+  it. A build cannot have an unproved one.
+- **A view sees no callees of its own.** A call inside a callee's
+  clause is an unknown there.
+
+The whole callee is translated for each call of it, which is simple and
+costs a pass over the callee per call. Translating only the blocks its
+clauses need is a later saving.
 
 ## How an invariant is proved
 

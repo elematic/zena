@@ -1,0 +1,75 @@
+// Calls known by their callees' clauses, verified by
+// test/verify_test.zena.
+
+function half(n: i32)
+  requires (n >= 0)
+  ensures (result >= 0 && result <= n)
+{
+  return n >> 1;
+}
+
+// `half` promises a result between 0 and its argument, which is what
+// the second call needs and what the postcondition is.
+export function quarter(n: i32): i32
+  requires (n >= 0)
+  ensures (result >= 0 && result <= n)
+{
+  return half(half(n));
+}
+
+// Nothing keeps a negative number from reaching `half`, whose check
+// then stops the program.
+export function halfOfAnything(n: i32): i32 {
+  return half(n);
+}
+
+function positiveOnly(n: i32)
+  static requires (n > 0)
+  ensures (result > 0)
+{
+  return n;
+}
+
+// The caller's own precondition is enough for the callee's.
+export function withProof(n: i32): i32
+  requires (n > 5)
+  ensures (result > 0)
+{
+  return positiveOnly(n);
+}
+
+// No build checks a `static requires`, so this call has to be proved
+// and is not.
+export function withoutProof(n: i32): i32 {
+  return positiveOnly(n);
+}
+
+function noted(n: i32)
+  debug ensures (result == n)
+{
+  return n;
+}
+
+// A `debug ensures` of a callee is not supposed: a release build does
+// not check it, and whether it was proved is not known at the call.
+export function relyingOnDebug(n: i32): i32
+  ensures (result == n)
+{
+  return noted(n);
+}
+
+// A recursive call is known by the function's own clauses.
+export function countDown(n: i32): i32
+  requires (n >= 0)
+  ensures (result == 0)
+{
+  if (n == 0) {
+    return 0;
+  }
+  return countDown(n - 1);
+}
+
+export function main(): i32 {
+  return quarter(8) + halfOfAnything(4) + withProof(6) + withoutProof(1) + relyingOnDebug(2) +
+    countDown(3);
+}

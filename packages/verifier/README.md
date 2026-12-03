@@ -135,6 +135,44 @@ The turn it shows begins with the invariant true and nothing else known,
 so the loop may never get there. When it cannot, the invariant is true
 and says too little to be proved: it needs another condition.
 
+A direct call is known by its callee's clauses, and by nothing else of
+the callee:
+
+```zena
+function half(n: i32): i32
+  requires (n >= 0)
+  ensures (result >= 0 && result <= n)
+{
+  return n >> 1;
+}
+
+export function quarter(n: i32): i32
+  requires (n >= 0)
+  ensures (result >= 0 && result <= n)
+{
+  return half(half(n));
+}
+```
+
+- **A callee's `requires` is a question at each call**: can the call be
+  reached with the condition false? `quarter` has two such questions,
+  and both are proved, the second from what `half` ensures. A call that
+  can break an unmarked `requires` is a fault, since the callee's check
+  would stop the program, and the report is at the call:
+
+  ```
+  calls.zena:23:10: halfOfAnything: the call of 'half': 'requires (n >= 0)' is not proved. It fails for n = -2147483648.
+  ```
+
+  A `static requires` has to be proved at every call.
+
+- **What the callee ensures is supposed after the call**, for an
+  unmarked `ensures`, which the callee checks before it returns, and
+  for a `static` one, which is the callee's to prove.
+
+A function with no clauses tells its callers nothing: the verifier does
+not read a callee's body for them.
+
 ## What it does not know
 
 Each of these is a value the verifier treats as unknown, so a clause
@@ -147,11 +185,10 @@ report says when that may be the case.
   An unmarked invariant is relied on whether or not it was proved,
   because the program checks it. A `debug` or `static` one is relied on
   once it is proved, and not before.
-- **What a call returns.** A callee's clauses are not used yet.
+- **What a call returns, beyond what its callee ensures.** That covers
+  a callee with no `ensures`, a callee's `debug ensures` (a release
+  build does not check it, and a caller is not told whether it was
+  proved), and every call that is not a direct call of a function: a
+  call through an interface, of a method a subclass overrides, or of a
+  function value.
 - **Fields, array elements, strings, floats, references.**
-
-And these are not looked at:
-
-- **`requires` at a call.** A caller is not checked against its callee's
-  preconditions, a `static requires` included. Until it is, a function
-  with a `static requires` is verified on the word of its callers.

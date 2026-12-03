@@ -17,8 +17,8 @@
  * ```
  */
 
-import {HashSet} from 'zena:collections';
-import {ContractClause, ContractMode, NodeId} from 'compiler/ast';
+import {HashMap, HashSet} from 'zena:collections';
+import {ContractClause, ContractMode, NodeId, SourceLocation} from 'compiler/ast';
 import {IrBody, LoweredBodySink} from 'compiler/codegen/ir/ir';
 import {WasmFunction} from 'compiler/codegen/wasm-module';
 import {columnAt, lineAt} from 'compiler/line-index';
@@ -66,6 +66,12 @@ export final class ClauseResult {
    * start of the turn that breaks the invariant.
    */
   turnStart: GrowableArray<ExampleValue>;
+  /**
+   * For a callee's `requires` asked about at a call (`Stage.AtCall`):
+   * the function called, and where the call is written. Null otherwise.
+   */
+  var callee: String | null = null;
+  var callSite: SourceLocation | null = null;
 
   new(
     this.functionName,
@@ -106,32 +112,47 @@ export final class ClauseResult {
     }
   }
 
-  /** The file the clause is written in, as the compiler read it, or '' when it is not known. */
-  path: String {
+  /**
+   * Where the result is about: the call, for a callee's `requires` at a
+   * call, and otherwise the clause.
+   */
+  #place: SourceLocation | null {
     get {
-      return this.clause.loc?.path ?? '';
+      return this.callSite ?? this.clause.loc;
     }
   }
 
-  /** The clause's line in `path`, counted from 1, or 0 when it is not known. */
+  /** The file the result is about, as the compiler read it, or '' when it is not known. */
+  path: String {
+    get {
+      return this.#place?.path ?? '';
+    }
+  }
+
+  /** The line in `path`, counted from 1, or 0 when it is not known. */
   line: i32 {
     get {
-      let loc = this.clause.loc;
+      let loc = this.#place;
       return if (loc == null) 0 else lineAt(loc.path, loc.start);
     }
   }
 
-  /** The clause's column in its line, in bytes and counted from 1, or 0 when it is not known. */
+  /** The column in its line, in bytes and counted from 1, or 0 when it is not known. */
   column: i32 {
     get {
-      let loc = this.clause.loc;
+      let loc = this.#place;
       return if (loc == null) 0 else columnAt(loc.path, loc.start);
     }
   }
 
   /** The outcome as a sentence or two. */
   describe(): String {
-    let subject = `${this.functionName}: '${this.clause.text}'`;
+    let callee = this.callee;
+    let subject = if (callee == null) {
+      `${this.functionName}: '${this.clause.text}'`
+    } else {
+      `${this.functionName}: the call of '${callee}': '${this.clause.text}'`
+    };
     if (this.verdict == Verdict.Proved) {
       return `${subject} is proved.`;
     }
@@ -188,6 +209,14 @@ function listed(list: String, entry: ExampleValue) {
   return `${list}${separator}${entry.name} = ${entry.value}`;
 }
 
+/** A body handed over and not yet verified. */
+final class Waiting {
+  name: String;
+  body: IrBody;
+
+  new(this.name, this.body);
+}
+
 /** A function the verifier could not read, and why. */
 export final class Skipped {
   functionName: String;
@@ -198,8 +227,12 @@ export final class Skipped {
 
 /** Verifies each body it is handed, and keeps what it found. */
 export final class Verifier implements LoweredBodySink {
-  results = new GrowableArray<ClauseResult>();
-  skipped = new GrowableArray<Skipped>();
+  #results = new GrowableArray<ClauseResult>();
+  #skipped = new GrowableArray<Skipped>();
+  /** Every body handed over, by its function: a call is known by its callee's clauses. */
+  #bodies = new HashMap<WasmFunction, IrBody>();
+  /** The bodies still to verify. */
+  #waiting = new GrowableArray<Waiting>();
   /** How many conflicts the solver may have on one clause before giving up. */
   conflictBudget: i64;
   /**
@@ -217,7 +250,31 @@ export final class Verifier implements LoweredBodySink {
 
   new(conflictBudget: i64 = 100000) : conflictBudget = conflictBudget;
 
+  /**
+   * What was found, a result for each place a clause is checked. Asking
+   * verifies the bodies handed over so far, so ask when the compile has
+   * returned: a call is verified against its callee's clauses, and the
+   * callee's body may arrive after the caller's.
+   */
+  results: GrowableArray<ClauseResult> {
+    get {
+      this.#verifyWaiting();
+      return this.#results;
+    }
+  }
+
+  /** The functions that could not be read. Asking verifies, as `results` does. */
+  skipped: GrowableArray<Skipped> {
+    get {
+      this.#verifyWaiting();
+      return this.#skipped;
+    }
+  }
+
   receive(func: WasmFunction, body: IrBody): void {
+    // Kept whether or not its own clauses are verified: a function that
+    // is verified may call it.
+    this.#bodies[func] = body;
     let includes = this.includes;
     if (includes != null && !includes(func.model.sourcePath)) {
       return;
@@ -228,16 +285,23 @@ export final class Verifier implements LoweredBodySink {
         this.clausesSeen.add(record.clause.id);
       }
     }
-    let name = func.name ?? '<unnamed>';
-    try {
-      this.#verify(name, body);
-    } catch (error) {
-      this.skipped.push(new Skipped(name, error.message));
+    this.#waiting.push(new Waiting(func.name ?? '<unnamed>', body));
+  }
+
+  #verifyWaiting(): void {
+    let waiting = this.#waiting;
+    for (let {name, body} in waiting) {
+      try {
+        this.#verify(name, body);
+      } catch (error) {
+        this.#skipped.push(new Skipped(name, error.message));
+      }
     }
+    waiting.clear();
   }
 
   #verify(name: String, body: IrBody): void {
-    let translation = translate(body);
+    let translation = translate(body, this.#bodies);
     if (translation.checks.length == 0) {
       return;
     }
@@ -279,6 +343,8 @@ export final class Verifier implements LoweredBodySink {
         }
         let check = translation.checks[index];
         let result = this.#ask(name, check, translation, solver, supposed, marks, results);
+        result.callee = check.callee;
+        result.callSite = check.callSite;
         found[index] = result;
         if (result.verdict == Verdict.Proved && !terms.isConstant(check.established)) {
           supposed.push(check.established);
@@ -288,7 +354,7 @@ export final class Verifier implements LoweredBodySink {
     }
     for (let result in found) {
       if (result != null) {
-        this.results.push(result);
+        this.#results.push(result);
       }
     }
   }

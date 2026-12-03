@@ -66,7 +66,12 @@ function resultFor(verifier: Verifier, name: String, keyword: String = 'ensures'
   var found: ClauseResult | null = null;
   var count = 0;
   for (let result in verifier.results) {
-    if (result.functionName == name && result.clause.text.startsWith(keyword)) {
+    // A result with a callee is about a call the function makes, not
+    // about a clause of its own.
+    if (
+      result.functionName == name && result.callee == null &&
+      result.clause.text.startsWith(keyword)
+    ) {
       found = result;
       count += 1;
     }
@@ -75,6 +80,17 @@ function resultFor(verifier: Verifier, name: String, keyword: String = 'ensures'
     throw new Error(`${name} has ${count} results for ${keyword}`);
   }
   return found;
+}
+
+/** The results about the calls `caller` makes: its callees' preconditions. */
+function callResults(verifier: Verifier, caller: String) {
+  let calls = new GrowableArray<ClauseResult>();
+  for (let result in verifier.results) {
+    if (result.functionName == caller && result.callee != null) {
+      calls.push(result);
+    }
+  }
+  return calls;
 }
 
 /** The value `name` has in a result's example. */
@@ -97,8 +113,9 @@ export let tests = suite('zena-lang:verifier', () => {
     for (let skipped in verifier.skipped) {
       throw new Error(`${skipped.functionName} was not read: ${skipped.reason}`);
     }
-    // One clause each, in eleven functions.
-    equal(verifier.results.length, 11);
+    // One clause each, in eleven functions, and the precondition of
+    // each of the eight functions with one that `main` calls.
+    equal(verifier.results.length, 19);
   });
 
   test('a postcondition that holds on every path is proved', async () => {
@@ -344,7 +361,65 @@ export let tests = suite('zena-lang:verifier', () => {
       'ensures.zena',
       (path) => path == 'packages/verifier/test-files/ensures.zena',
     );
-    equal(own.results.length, 11);
+    equal(own.results.length, 19);
+  });
+
+  test("a call is known by its callee's postcondition", async () => {
+    let verifier = await verified('calls.zena');
+    for (let skipped in verifier.skipped) {
+      throw new Error(`${skipped.functionName} was not read: ${skipped.reason}`);
+    }
+    // `half` promises a result between 0 and its argument, twice over.
+    isTrue(resultFor(verifier, 'quarter').verdict == Verdict.Proved);
+    // A recursive call is known by the function's own clauses.
+    isTrue(resultFor(verifier, 'countDown').verdict == Verdict.Proved);
+    // A `debug ensures` is proved in its own function, and a caller is
+    // not told.
+    isTrue(resultFor(verifier, 'noted', 'debug ensures').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'relyingOnDebug').verdict == Verdict.NotProved);
+  });
+
+  test("a callee's precondition is asked about at each call", async () => {
+    let verifier = await verified('calls.zena');
+    let calls = callResults(verifier, 'quarter');
+    equal(calls.length, 2);
+    for (let call in calls) {
+      isTrue(call.verdict == Verdict.Proved);
+      equal(call.callee, 'half');
+      // The result is where the call is written, not where the clause is.
+      equal(call.line, 17);
+    }
+    isTrue(calls[0].column != calls[1].column);
+
+    // Nothing keeps a negative number out, and the callee's check
+    // would stop the program: a real run, so a fault.
+    let open = callResults(verifier, 'halfOfAnything');
+    equal(open.length, 1);
+    isTrue(open[0].verdict == Verdict.NotProved);
+    isTrue(open[0].stage == Stage.AtCall);
+    isTrue(open[0].canFail);
+    isTrue(open[0].isFault);
+    let n = exampleValue(open[0], 'n');
+    isTrue(n < 0);
+    equal(
+      open[0].describe(),
+      `halfOfAnything: the call of 'half': 'requires (n >= 0)' is not proved. It fails for n = ${n}.`,
+    );
+  });
+
+  test('a static precondition has to be proved at each call', async () => {
+    let verifier = await verified('calls.zena');
+    let proved = callResults(verifier, 'withProof');
+    equal(proved.length, 1);
+    isTrue(proved[0].isObligation);
+    isTrue(proved[0].verdict == Verdict.Proved);
+    // What the callee ensures follows, once its precondition is met.
+    isTrue(resultFor(verifier, 'withProof').verdict == Verdict.Proved);
+
+    let unproved = callResults(verifier, 'withoutProof');
+    equal(unproved.length, 1);
+    isTrue(unproved[0].verdict == Verdict.NotProved);
+    isTrue(unproved[0].isFault);
   });
 
   test('a call is known by nothing when the callee has no clause', async () => {
