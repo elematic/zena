@@ -19,10 +19,7 @@
  * `node.render(...)` call. Subsequent `@signal` writes run only the affected
  * `Effect` and patch only that single binding without re-running `build()`.
  */
-import {
-  Rect,
-  Size,
-} from 'zenafx:ui/geometry';
+import {Rect, Size} from 'zenafx:ui/geometry';
 import {
   Box as OwnBox,
   Flex,
@@ -73,6 +70,7 @@ import {
   VectorPaintSolid,
   VectorStroke,
   VectorLayer,
+  ViewBox,
   VectorGraphic,
   ImageFit,
   ImageContent,
@@ -229,6 +227,7 @@ export {
   VectorPaintSolid,
   VectorStroke,
   VectorLayer,
+  ViewBox,
   VectorGraphic,
   ImageFit,
   ImageContent,
@@ -252,7 +251,12 @@ export {
   OverlaySpec,
   OverlayDismissReason,
 } from 'zenafx:host/scene';
-export {PointerEvent, PointerKind, KeyEvent, Modifiers} from 'zenafx:host/events';
+export {
+  PointerEvent,
+  PointerKind,
+  KeyEvent,
+  Modifiers,
+} from 'zenafx:host/events';
 export {
   Insets,
   CornerRadii,
@@ -380,11 +384,7 @@ async function pumpNumberWatcher(stream: Stream<Option<StyleValue>>, onChange: (
   }
 }
 
-async function pumpOverlayDismiss(
-  stream: Stream<OverlayDismissReason>,
-  handle: OverlayHandle,
-  onDismiss: ((reason: OverlayDismissReason) => void) | null
-): Future<void> {
+async function pumpOverlayDismiss(stream: Stream<OverlayDismissReason>, handle: OverlayHandle, onDismiss: ((reason: OverlayDismissReason) => void) | null): Future<void> {
   for await (let reason in stream) {
     if (!handle.isOpen) {
       break;
@@ -432,12 +432,7 @@ export final class OverlayHandle {
 }
 
 /** Mount `content` inside a detached top-layer overlay node. */
-export function openOverlay(
-  content: Mountable,
-  spec: OverlaySpec,
-  anchorNode: Node | null = null,
-  onDismiss: ((reason: OverlayDismissReason) => void) | null = null
-): OverlayHandle {
+export function openOverlay(content: Mountable, spec: OverlaySpec, anchorNode: Node | null = null, onDismiss: ((reason: OverlayDismissReason) => void) | null = null): OverlayHandle {
   let node = createNode();
   content.mount(node, null);
   let anchorOpt: Option<Node> = if (anchorNode != null) {
@@ -499,22 +494,27 @@ export function solidPaint(color: Color): VectorPaint {
   return new VectorPaintSolid(color);
 }
 
-export function vectorLayer(
-  path: PathData,
-  fill: Option<VectorPaint> = some(currentColor(1.0)),
-  stroke: Option<VectorStroke> = none,
-  fillRule: FillRule = FillRule.NonZero
-): VectorLayer {
+export function vectorLayer(path: PathData, fill: Option<VectorPaint> = some(
+  currentColor(1.0)
+), stroke: Option<VectorStroke> = none, fillRule: FillRule = FillRule.NonZero): VectorLayer {
   return new VectorLayer(path, fill, stroke, fillRule);
 }
 
-export function vectorGraphic(
-  viewBox: Rect,
-  layers: Array<VectorLayer>,
-  color: Color = new Color(0.0, 0.0, 0.0, 1.0),
-  opacity: f32 = 1.0
-): VectorGraphic {
-  return new VectorGraphic(viewBox, layers, color, opacity);
+function toViewBox(r: Rect) {
+  return new ViewBox(r.x, r.y, r.width, r.height);
+}
+
+function fromViewBox(vb: ViewBox) {
+  return new Rect(vb.x, vb.y, vb.width, vb.height);
+}
+
+export function vectorGraphic(viewBox: Rect, layers: Array<VectorLayer>, color: Color = new Color(
+  0.0,
+  0.0,
+  0.0,
+  1.0
+), opacity: f32 = 1.0): VectorGraphic {
+  return new VectorGraphic(toViewBox(viewBox), layers, color, opacity);
 }
 
 /**
@@ -624,39 +624,30 @@ export abstract class View extends ViewBase {
   }
 
   /** Show a top-layer overlay optionally anchored to BFS `anchor.target` within this view. */
-  showOverlay(
-    content: Mountable,
-    spec: OverlaySpec,
-    anchorNode: Node | null = null,
-    onDismiss: ((reason: OverlayDismissReason) => void) | null = null
-  ): OverlayHandle {
-    let resolvedAnchor = anchorNode ?? if (spec.anchor is Some<OverlayAnchor>) {
-      this.#node;
-    } else {
-      null;
-    };
+  showOverlay(content: Mountable, spec: OverlaySpec, anchorNode: Node | null = null, onDismiss: ((reason: OverlayDismissReason) => void) | null = null): OverlayHandle {
+    let resolvedAnchor = anchorNode
+      ?? (if (spec.anchor is Some<OverlayAnchor>) {
+        this.#node;
+      } else {
+        null;
+      });
     return openOverlay(content, spec, resolvedAnchor, onDismiss);
   }
 
   /** Convenience helper for showing an overlay anchored to BFS position `target` inside this view. */
-  showAnchoredOverlay(
-    content: Mountable,
-    target: u32 = 0 as u32,
-    placement: Placement = Placement.BottomStart,
-    tier: OverlayTier = OverlayTier.Popover,
-    mainOffset: f32 = 4.0,
-    crossOffset: f32 = 0.0,
-    flip: boolean = true,
-    shift: boolean = true,
-    modal: boolean = false,
-    scrimColor: Option<Color> = none,
-    dismissOnOutside: boolean = true,
-    dismissOnEscape: boolean = true,
-    onDismiss: ((reason: OverlayDismissReason) => void) | null = null
-  ): OverlayHandle {
+  showAnchoredOverlay(content: Mountable, target: u32 = 0 as u32, placement: Placement = Placement.BottomStart, tier: OverlayTier = OverlayTier.Popover, mainOffset: f32 = 4.0, crossOffset: f32 = 0.0, flip: boolean = true, shift: boolean = true, modal: boolean = false, scrimColor: Option<Color> = none, dismissOnOutside: boolean = true, dismissOnEscape: boolean = true, onDismiss: ((reason: OverlayDismissReason) => void) | null = null): OverlayHandle {
     let spec = new OverlaySpec(
       tier,
-      some(new OverlayAnchor(target, placement, mainOffset, crossOffset, flip, shift)),
+      some(
+        new OverlayAnchor(
+          target,
+          placement,
+          mainOffset,
+          crossOffset,
+          flip,
+          shift
+        )
+      ),
       modal,
       scrimColor,
       dismissOnOutside,
@@ -733,17 +724,7 @@ export function blur(): void {
 }
 
 /** Optional accessibility semantics record accepted by `HostElement.semantics`. */
-export type SemanticsProps = {
-  role?: Role,
-  name?: String,
-  description?: String,
-  level?: u8,
-  live?: LiveRegion,
-  valueNow?: f32,
-  valueMin?: f32,
-  valueMax?: f32,
-  valueText?: String,
-};
+export type SemanticsProps = {role?: Role, name?: String, description?: String, level?: u8, live?: LiveRegion, valueNow?: f32, valueMin?: f32, valueMax?: f32, valueText?: String};
 
 let defaultInk = new Color(0.0, 0.0, 0.0, 1.0);
 let defaultTextStyle = new TextStyle(
@@ -1646,8 +1627,12 @@ function vectorLayerEq(a: VectorLayer, b: VectorLayer) {
     && a.fillRule == b.fillRule;
 }
 
+function viewBoxEq(a: ViewBox, b: ViewBox) {
+  return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+}
+
 function vectorGraphicEq(a: VectorGraphic, b: VectorGraphic): boolean {
-  if (!rectEq(a.viewBox, b.viewBox)
+  if (!viewBoxEq(a.viewBox, b.viewBox)
     || !colorEq(a.color, b.color)
     || a.opacity != b.opacity
     || a.layers.length != b.layers.length) {
@@ -2058,7 +2043,9 @@ export final class TemplateInstance implements Mountable {
     }
     this.#activeDynamicFlags[bfsNode] = nextIds;
 
-    let prevStates = if (let (true, ps) = this.#activeDynamicStates.get(bfsNode)) {
+    let prevStates = if (let (true, ps) = this.#activeDynamicStates.get(
+      bfsNode
+    )) {
       ps;
     } else {
       new GrowableArray<HostAttribute>();
@@ -2240,7 +2227,10 @@ export final class TemplateInstance implements Mountable {
       node.setTextDecorations(entry.bfsNode, entry.decorations);
     }
     for (let bfsNode in this.#dynamicDecorations.keys()) {
-      node.setTextDecorations(bfsNode as u32, this.#dynamicDecorations[bfsNode]);
+      node.setTextDecorations(
+        bfsNode as u32,
+        this.#dynamicDecorations[bfsNode]
+      );
     }
     for (let entry in this.compiled.staticCarets) {
       node.setTextCarets(entry.bfsNode, entry.carets);
@@ -2425,12 +2415,7 @@ function makeCapturedMoveListener(handler: (event: PointerEvent) => void, pos: u
   );
 }
 
-function makePointerEventListener(
-  kind: PointerKind,
-  handler: (event: PointerEvent) => void,
-  pos: u32,
-  scope: Scope = Scope.Subtree,
-) {
+function makePointerEventListener(kind: PointerKind, handler: (event: PointerEvent) => void, pos: u32, scope: Scope = Scope.Subtree) {
   return new Listener(
     kind,
     (event) => {
@@ -2456,12 +2441,7 @@ function makeContextMenuListener(handler: (event: PointerEvent) => void, pos: u3
   );
 }
 
-function watchFocusEdge(
-  target: TemplateInstance,
-  pos: u32,
-  onGain: boolean,
-  handler: () => void,
-) {
+function watchFocusEdge(target: TemplateInstance, pos: u32, onGain: boolean, handler: () => void) {
   var prev = false;
   target.watchCondition(
     pos,
@@ -2709,7 +2689,7 @@ export class HostElement {
       }
       case NodeStyleVector {value}: {
         this._isVector = true;
-        this._vectorViewBox = value.viewBox;
+        this._vectorViewBox = fromViewBox(value.viewBox);
         this._vectorLayers = value.layers;
         this._vectorColor = value.color;
         this._vectorOpacity = value.opacity;
@@ -2752,7 +2732,13 @@ export class HostElement {
       return new LayoutFlow(new FlowLayout(this._textAlign, this._lineHeight));
     }
     return new LayoutFlex(
-      new Flex(this._axis, this._justify, this._align, this._flexWrap, this._gap)
+      new Flex(
+        this._axis,
+        this._justify,
+        this._align,
+        this._flexWrap,
+        this._gap
+      )
     );
   }
 
@@ -2765,7 +2751,7 @@ export class HostElement {
     if (this._isVector) {
       return new NodeStyleVector(
         new VectorGraphic(
-          this._vectorViewBox,
+          toViewBox(this._vectorViewBox),
           this._vectorLayers,
           this._vectorColor,
           this._vectorOpacity
@@ -2796,7 +2782,7 @@ export class HostElement {
         BindingTarget.Style,
         new BindingValueVector(
           new VectorGraphic(
-            this._vectorViewBox,
+            toViewBox(this._vectorViewBox),
             this._vectorLayers,
             this._vectorColor,
             this._vectorOpacity
@@ -3116,7 +3102,7 @@ export class HostElement {
   semantics: SemanticsProps {
     get {
       let cur = this._currentSemantics();
-      return {role: cur.role, live: cur.live};
+      return { role: cur.role, live: cur.live };
     }
     set(v) {
       this._writeSemantics(some(resolveSemanticsProps(v)));
@@ -3733,7 +3719,7 @@ export final class Vector extends HostElement {
           some(currentColor(1.0)),
           none,
           FillRule.NonZero
-        ),
+        )
       ];
       this._writeVectorBinding(this._patchTarget);
     }
@@ -3762,14 +3748,14 @@ export final class Vector extends HostElement {
   graphic: VectorGraphic {
     get {
       return new VectorGraphic(
-        this._vectorViewBox,
+        toViewBox(this._vectorViewBox),
         this._vectorLayers,
         this._vectorColor,
         this._vectorOpacity
       );
     }
     set(v) {
-      this._vectorViewBox = v.viewBox;
+      this._vectorViewBox = fromViewBox(v.viewBox);
       this._vectorLayers = v.layers;
       this._vectorColor = v.color;
       this._vectorOpacity = v.opacity;
