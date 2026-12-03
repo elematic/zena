@@ -23,7 +23,10 @@ export final extension class FixedArray<T> on array<var T> with IterableUtils<T>
     return this.slice(start, end);
   }
 
-  static from<A>(items: Iterable<A>): FixedArray<A> {
+  static from<A>(items: Iterable<A> | Iterator<A>): FixedArray<A> {
+    if (items is Iterator<A>) {
+      return FixedArray.fromIterator<A>(items);
+    }
     if (items is Array<A>) {
       let len = items.length;
       let result = __array_new_empty<A>(len) as FixedArray<A>;
@@ -37,6 +40,23 @@ export final extension class FixedArray<T> on array<var T> with IterableUtils<T>
     let result = __array_new_empty<A>(len) as FixedArray<A>;
     for (var i = 0; i < len; i += 1) {
       result[i] = collected[i];
+    }
+    return result;
+  }
+
+  /**
+   * A fixed-length array of `length` elements populated by calling `f(i)` for
+   * each index `0..length` in order. Evaluates `f(0)` first so every slot
+   * holds a valid `A` from allocation onward without default/null fills.
+   */
+  static generate<A>(length: i32, f: (index: i32) => A): FixedArray<A> {
+    if (length <= 0) {
+      return __array_new_empty<A>(0) as FixedArray<A>;
+    }
+    let first = f(0);
+    let result = new FixedArray<A>(length, first);
+    for (var i = 1; i < length; i += 1) {
+      result[i] = f(i);
     }
     return result;
   }
