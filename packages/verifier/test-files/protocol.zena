@@ -1,0 +1,83 @@
+// A holder whose rules of use are its clauses, verified by
+// test/verify_test.zena. It stands for a cache that takes a resource
+// in, lends it, and hands it back out: `held` is the resource (0 for
+// none) and `lent` the loans that are out.
+
+final class Slot {
+  var #held: i32;
+  var #lent: i32;
+
+  new(held: i32, lent: i32) : #held = held, #lent = lent;
+
+  put(value: i32): void
+    requires (value != 0)
+    requires (this.#held == 0)
+    ensures (this.#held == value && this.#lent == old(this.#lent))
+  {
+    this.#held = value;
+  }
+
+  lend(): i32
+    requires (this.#held != 0)
+    ensures (result == this.#held && this.#held == old(this.#held))
+    ensures (this.#lent == old(this.#lent) + 1)
+  {
+    this.#lent += 1;
+    return this.#held;
+  }
+
+  giveBack(): void
+    requires (this.#lent > 0)
+    ensures (this.#lent == old(this.#lent) - 1 && this.#held == old(this.#held))
+  {
+    this.#lent -= 1;
+  }
+
+  // Not while a loan is out.
+  take(): i32
+    requires (this.#held != 0 && this.#lent == 0)
+    ensures (result == old(this.#held) && this.#held == 0)
+  {
+    let value = this.#held;
+    this.#held = 0;
+    return value;
+  }
+}
+
+// Every call keeps the rules.
+export function inOrder(): i32
+  ensures (result == 7)
+{
+  let slot = new Slot(0, 0);
+  slot.put(7);
+  let seen = slot.lend();
+  slot.giveBack();
+  return slot.take() + seen - 7;
+}
+
+// Takes the resource back while a loan is out.
+export function takesWhileLent(): i32 {
+  let slot = new Slot(0, 0);
+  slot.put(7);
+  slot.lend();
+  return slot.take();
+}
+
+// Takes it twice.
+export function takesTwice(): i32 {
+  let slot = new Slot(0, 0);
+  slot.put(7);
+  slot.take();
+  return slot.take();
+}
+
+// A slot it was handed: nothing is known of its state.
+export function takesFromAnother(slot: Slot): i32 {
+  return slot.take();
+}
+
+export function main(): i32 {
+  let slot = new Slot(0, 0);
+  slot.put(1);
+  return inOrder() + takesFromAnother(slot);
+}

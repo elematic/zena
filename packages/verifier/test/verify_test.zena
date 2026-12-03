@@ -503,6 +503,8 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'fresh').verdict == Verdict.Proved);
     // `new(inner: i32) : #inner = inner;`, a private field.
     isTrue(resultFor(verifier, 'made').verdict == Verdict.Proved);
+    // `new(this.#inner);`
+    isTrue(resultFor(verifier, 'madeToo').verdict == Verdict.Proved);
     // A body may write a mutable field after it is set, and this one
     // does: the clause is false. An immutable field is as given.
     isTrue(resultFor(verifier, 'doubledValue').verdict == Verdict.NotProved);
@@ -511,6 +513,71 @@ export let tests = suite('zena-lang:verifier', () => {
     // the subclass overrides. This clause is false too.
     isTrue(resultFor(verifier, 'taggedCount').verdict == Verdict.NotProved);
     isTrue(resultFor(verifier, 'taggedTag').verdict == Verdict.Proved);
+  });
+
+  test('a call forgets the fields its callee may write, and no others', async () => {
+    let verifier = await verified('writes.zena');
+    for (let skipped in verifier.skipped) {
+      throw new Error(`${skipped.functionName} was not read: ${skipped.reason}`);
+    }
+    // The callee writes nothing, or another field.
+    isTrue(resultFor(verifier, 'callKeeps').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'writesLeft').verdict == Verdict.Proved);
+    // The field it writes is forgotten for every object.
+    isTrue(resultFor(verifier, 'writesLeftOfEither').verdict == Verdict.NotProved);
+    // A constructor with no body writes no object that was there.
+    isTrue(resultFor(verifier, 'newKeeps').verdict == Verdict.Proved);
+  });
+
+  test("a function's bound takes in the bounds of the functions it calls", async () => {
+    let verifier = await verified('writes.zena');
+    isTrue(resultFor(verifier, 'writesThroughACall').verdict == Verdict.NotProved);
+    // A function that calls itself.
+    isTrue(resultFor(verifier, 'writesInRecursion').verdict == Verdict.NotProved);
+    isTrue(resultFor(verifier, 'recursionKeeps').verdict == Verdict.Proved);
+  });
+
+  test('a call of unknown code, and a write before a caught throw, are in a bound', async () => {
+    let verifier = await verified('writes.zena');
+    isTrue(resultFor(verifier, 'throughAValue').verdict == Verdict.NotProved);
+    // The callee's callee writes and throws, and the callee catches.
+    isTrue(resultFor(verifier, 'afterACatch').verdict == Verdict.NotProved);
+  });
+
+  test('a loop forgets what the calls in it may write', async () => {
+    let verifier = await verified('writes.zena');
+    isTrue(resultFor(verifier, 'loopKeeps').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'loopWrites').verdict == Verdict.NotProved);
+  });
+
+  test("a class's rules of use, written as clauses, are checked at each call", async () => {
+    let verifier = await verified('protocol.zena');
+    for (let skipped in verifier.skipped) {
+      throw new Error(`${skipped.functionName} was not read: ${skipped.reason}`);
+    }
+    // Put, lend, give back, take: each call's precondition follows
+    // from what the calls before it ensure.
+    let inOrder = callResults(verifier, 'inOrder');
+    equal(inOrder.length, 5);
+    for (let call in inOrder) {
+      isTrue(call.verdict == Verdict.Proved);
+    }
+    isTrue(resultFor(verifier, 'inOrder').verdict == Verdict.Proved);
+    // Taking while a loan is out, and taking twice: the last call's
+    // precondition is the one that is not proved.
+    let whileLent = callResults(verifier, 'takesWhileLent');
+    equal(whileLent.length, 4);
+    isTrue(whileLent[2].verdict == Verdict.Proved);
+    isTrue(whileLent[3].verdict == Verdict.NotProved);
+    equal(whileLent[3].callee?.endsWith('.take') ?? false, true);
+    let twice = callResults(verifier, 'takesTwice');
+    equal(twice.length, 4);
+    isTrue(twice[2].verdict == Verdict.Proved);
+    isTrue(twice[3].verdict == Verdict.NotProved);
+    // Nothing is known of a slot the function was handed.
+    let another = callResults(verifier, 'takesFromAnother');
+    equal(another.length, 1);
+    isTrue(another[0].verdict == Verdict.NotProved);
   });
 
   test('what a record holds is not known yet', async () => {

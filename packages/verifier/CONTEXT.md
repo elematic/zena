@@ -17,6 +17,8 @@ use the language as it is now.
 - `src/verify.zena`: `Verifier`, the `LoweredBodySink` that translates
   each body it is handed and asks the solver about each check, and
   `ClauseResult`, what it found.
+- `src/writes.zena`: `WriteBounds`, which fields a call of each
+  function may write.
 - `src/coverage.zena`: `clausesWithoutBody`, the clauses that are in the
   source of the files verified and in no body the verifier was handed.
 - `src/main.zena`: the main library, which re-exports the others.
@@ -171,9 +173,11 @@ and `#heap` holds each one's array where the walk has got to.
   `#loopWrites` wrong in the direction of "not written" would let a
   fact about a field survive a loop that changes it: every instruction
   that changes `#heap` has to be listed there too.
-- **A call forgets every mutable field** (`#forgetHeap`), and so does
-  an edge taken after code this body does not hold: the catch of a
-  `try_br`, and the edge out of a `yield_` or an `await_`.
+- **A call forgets the mutable fields in its callee's bound**
+  (`#forgetHeap`, `#boundOf`), or every one when the callee has none.
+  An edge taken after code this body does not hold forgets them all:
+  the catch of a `try_br`, and the edge out of a `yield_` or an
+  `await_`.
 - **A callee's view gets two heaps**: the caller's at the call for its
   entry, and the forgotten one for its return block. Its `requires` and
   its `old` values are computed in the first, and its `ensures` in the
@@ -195,6 +199,36 @@ and `#heap` holds each one's array where the walk has got to.
   body, and that body may call a method the subclass overrides. The
   fixture's `doubledValue` and `taggedCount` are false clauses that a
   wider rule would prove.
+
+## What a call may write
+
+`src/writes.zena` gives each function of the compile a `WriteBound`,
+from the bodies `Verifier` kept. It is computed once, when the results
+are first asked for, since a bound takes in the bounds of the functions
+its function calls and every body has to be at hand.
+
+- **A body's own writes are its `struct_set`s.** An allocation is no
+  write to an object that was there.
+- **A bound has two sets.** `returning` is what the function may have
+  written when it returns, and is what a caller forgets after a call.
+  It leaves out the blocks that cannot reach a return, such as the one
+  that reports a failed clause, whose call of the runtime would
+  otherwise make every function with a clause write everything.
+  `leaving` is what it may have written when it returns or throws.
+- **A function that catches takes its callees' `leaving` sets.** It
+  goes on, and returns, after a callee wrote and then threw. The
+  fixture's `afterACatch` is a false clause that is proved without
+  this.
+- **Unknown code writes anything**: a `call_ref`, and a call of a
+  function with no body among the ones the compile lowered.
+- **The sets only grow**, so taking callees' bounds in until nothing
+  changes ends, also for functions that call each other.
+
+A bound comes from a body and not from a declaration. A proof can then
+rest on the body of another function, and an edit there can undo it.
+verifier.md accepts that for a call of one known function. A call
+that dispatches needs a declared bound, which is the `readonly` of
+pure-functions.md and is not built.
 
 Whether a field is mutable is the WebAssembly struct field's mutability
 (`WasmField.isMutable`). That an immutable one never changes then rests

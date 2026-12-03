@@ -1,0 +1,156 @@
+// What a call may write, verified by test/verify_test.zena.
+
+final class Pair {
+  var left: i32;
+  var right: i32;
+
+  new(this.left, this.right);
+
+  setLeft(n: i32): void {
+    this.left = n;
+  }
+
+  // Writes, and then never returns.
+  failAfterWriting(): void {
+    this.right = 0;
+    throw new Error('stop');
+  }
+}
+
+function twice(n: i32) {
+  return n + n;
+}
+
+function setsLeftThroughACall(pair: Pair) {
+  pair.setLeft(0);
+}
+
+function countsDown(pair: Pair, n: i32): void {
+  if (n > 0) {
+    pair.left = n;
+    countsDown(pair, n - 1);
+  }
+}
+
+function catches(pair: Pair) {
+  try {
+    pair.failAfterWriting();
+  } catch (e) {}
+}
+
+// A call of a function that writes nothing leaves the fields alone.
+export function callKeeps(pair: Pair): i32
+  requires (pair.left == 5)
+  ensures (pair.left == 5)
+{
+  return twice(pair.left);
+}
+
+// A call that writes one field leaves the other alone.
+export function writesLeft(pair: Pair): i32
+  requires (pair.right == 1)
+  ensures (pair.right == 1)
+{
+  pair.setLeft(9);
+  return pair.right;
+}
+
+// The field it writes may be any object's.
+export function writesLeftOfEither(pair: Pair, other: Pair): i32
+  requires (other.left == 1)
+  ensures (other.left == 1)
+{
+  pair.setLeft(9);
+  return other.left;
+}
+
+// A function writes what the functions it calls write.
+export function writesThroughACall(pair: Pair): i32
+  requires (pair.left == 5)
+  ensures (pair.left == 5)
+{
+  setsLeftThroughACall(pair);
+  return pair.left;
+}
+
+// Also when it calls itself.
+export function writesInRecursion(pair: Pair): i32
+  requires (pair.left == 5)
+  ensures (pair.left == 5)
+{
+  countsDown(pair, 3);
+  return pair.left;
+}
+
+// And it leaves alone what none of them writes.
+export function recursionKeeps(pair: Pair): i32
+  requires (pair.right == 5)
+  ensures (pair.right == 5)
+{
+  countsDown(pair, 3);
+  return pair.right;
+}
+
+// A call through a function value may write anything.
+export function throughAValue(pair: Pair, action: () => void): i32
+  requires (pair.left == 5)
+  ensures (pair.left == 5)
+{
+  action();
+  return pair.left;
+}
+
+// A function that catches goes on after what its callee wrote before
+// it threw.
+export function afterACatch(pair: Pair): i32
+  requires (pair.right == 5)
+  ensures (pair.right == 5)
+{
+  catches(pair);
+  return pair.right;
+}
+
+// A new object is no write to the ones there were.
+export function newKeeps(pair: Pair): i32
+  requires (pair.left == 5)
+  ensures (pair.left == 5)
+{
+  let other = new Pair(1, 2);
+  return other.left;
+}
+
+// A loop that calls a function that writes nothing leaves the fields
+// alone.
+export function loopKeeps(pair: Pair, n: i32): i32
+  requires (pair.left == 5 && n >= 0)
+  ensures (pair.left == 5)
+{
+  var i = 0;
+  var sum = 1;
+  while (i < n) invariant (i <= n) {
+    sum = twice(sum);
+    i += 1;
+  }
+  return sum;
+}
+
+// One that calls a function that writes the field does not.
+export function loopWrites(pair: Pair, n: i32): i32
+  requires (pair.left == 5 && n >= 0)
+  ensures (pair.left == 5)
+{
+  var i = 0;
+  while (i < n) invariant (i <= n) {
+    pair.setLeft(i);
+    i += 1;
+  }
+  return i;
+}
+
+export function main(): i32 {
+  let pair = new Pair(5, 1);
+  return callKeeps(pair) + writesLeft(pair) + writesLeftOfEither(pair, pair) +
+    writesThroughACall(pair) + writesInRecursion(pair) + recursionKeeps(pair) +
+    throughAValue(pair, () => {}) + afterACatch(pair) + newKeeps(pair) + loopKeeps(pair, 2) +
+    loopWrites(pair, 2);
+}

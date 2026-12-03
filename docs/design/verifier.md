@@ -402,11 +402,19 @@ survives only if the callee could not have written it. The verifier
 needs a bound on what each callee writes.
 
 For a call of one known function (a top-level function, a constructor,
-a method that cannot be overridden) the bound is inferred. Purity
-inference already decides whether a function writes anything
-(pure-functions.md, "Inference"). It is extended to keep the set of
-fields and module variables a function and its callees may write, and
-the verifier forgets those maps and keeps the rest.
+a method that cannot be overridden) the bound is inferred: the set of
+fields the function and the functions it calls may write. The verifier
+forgets those maps and keeps the rest.
+
+The verifier infers the set from the ZIR it is handed, which names
+each field written and each function called
+(`packages/verifier/src/writes.zena`). This is a second inference
+beside the checker's (pure-functions.md, "Inference"), which reads
+syntax and answers whether a function writes anything. The two have to
+agree where both speak, and a later step can have the checker's
+inference keep the set too, so that a hover and the verifier say the
+same. Module variables are not in the set yet, since the verifier has
+no model of them.
 
 For a call that dispatches, the function that runs is not known when a
 library is verified alone, so the bound has to be declared:
