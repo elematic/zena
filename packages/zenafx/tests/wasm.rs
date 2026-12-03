@@ -49,20 +49,27 @@ fn settle(scene: &GuestScene) {
 }
 
 fn drawn_texts(scene: &mut GuestScene) -> Vec<(String, f32, f32)> {
-    let commands = frame(scene);
-    let text = scene.text();
-    let text = text.lock().unwrap();
-    commands
-        .iter()
-        .filter_map(|c| match c {
-            Command::Glyphs(g) => Some((
-                text.get(g.run).expect("live text run").content().to_owned(),
-                g.x,
-                g.y,
-            )),
-            _ => None,
-        })
-        .collect()
+    scene.with_frame(
+        FrameEvent {
+            time_ms: 0.0,
+            width: WIDTH,
+            height: HEIGHT,
+            scale: 1.0,
+        },
+        |commands, text| {
+            commands
+                .iter()
+                .filter_map(|c| match c {
+                    Command::Glyphs(g) => Some((
+                        text.get(g.run).expect("live text run").content().to_owned(),
+                        g.x,
+                        g.y,
+                    )),
+                    _ => None,
+                })
+                .collect()
+        },
+    )
 }
 
 fn wait_for_text(scene: &mut GuestScene, predicate: impl Fn(&str) -> bool, desc: &str) -> String {

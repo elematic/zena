@@ -42,24 +42,26 @@ fn settle(scene: &GuestScene) {
 }
 
 fn drawn_runs(scene: &mut GuestScene, width: u32, height: u32) -> Vec<(String, f32, f32, Color)> {
-    let commands = frame_at(scene, width, height);
-    let text = scene.text();
-    let text = text.lock().unwrap();
-    commands
-        .iter()
-        .filter_map(|c| match c {
-            Command::Glyphs(g) => {
-                let run = text.get(g.run).expect("live text run");
-                Some((
-                    run.content().to_owned(),
-                    g.x,
-                    g.y,
-                    run.color_of(0),
-                ))
-            }
-            _ => None,
-        })
-        .collect()
+    scene.with_frame(
+        FrameEvent {
+            time_ms: 0.0,
+            width,
+            height,
+            scale: 1.0,
+        },
+        |commands, text| {
+            commands
+                .iter()
+                .filter_map(|c| match c {
+                    Command::Glyphs(g) => {
+                        let run = text.get(g.run).expect("live text run");
+                        Some((run.content().to_owned(), g.x, g.y, run.color_of(0)))
+                    }
+                    _ => None,
+                })
+                .collect()
+        },
+    )
 }
 
 fn wait_for_text(
@@ -133,8 +135,44 @@ fn parse_size_label(status: &str) -> Option<(i32, i32)> {
 #[test]
 fn renders_ansi_styled_banner_with_colors_underline_and_inverse() {
     let mut scene = terminal_scene();
-    let commands = frame_at(&mut scene, WIDTH, HEIGHT);
-    let runs = drawn_runs(&mut scene, WIDTH, HEIGHT);
+    let background = scene.background();
+    let mut painter = Painter::new(WIDTH as u16, HEIGHT as u16);
+    let (commands, runs, (title_width, title_height, title_lines)) = scene.with_frame(
+        FrameEvent {
+            time_ms: 0.0,
+            width: WIDTH,
+            height: HEIGHT,
+            scale: 1.0,
+        },
+        |commands, text| {
+            let runs: Vec<_> = commands
+                .iter()
+                .filter_map(|c| match c {
+                    Command::Glyphs(g) => {
+                        let run = text.get(g.run).expect("live text run");
+                        Some((run.content().to_owned(), g.x, g.y, run.color_of(0)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let title_metrics = commands
+                .iter()
+                .filter_map(|c| match c {
+                    Command::Glyphs(g) => Some(g.run),
+                    _ => None,
+                })
+                .find_map(|id| {
+                    let run = text.get(id).expect("live text run");
+                    (run.content() == "zenafx-terminal").then(|| {
+                        let l = run.layout();
+                        (l.width(), l.height(), l.lines().count())
+                    })
+                })
+                .expect("title glyph run id");
+            painter.draw(commands, background, text);
+            (commands.to_vec(), runs, title_metrics)
+        },
+    );
 
     for expected in [
         "┌",
@@ -184,27 +222,6 @@ fn renders_ansi_styled_banner_with_colors_underline_and_inverse() {
         .iter()
         .find(|(s, ..)| s == "zenafx-terminal")
         .expect("zenafx-terminal span");
-    let title_run = commands
-        .iter()
-        .filter_map(|c| match c {
-            Command::Glyphs(g) => Some(g.run),
-            _ => None,
-        })
-        .find(|&id| {
-            scene
-                .text()
-                .lock()
-                .unwrap()
-                .get(id)
-                .is_some_and(|r| r.content() == "zenafx-terminal")
-        })
-        .expect("title glyph run id");
-    let (title_width, title_height, title_lines) = {
-        let t = scene.text();
-        let t = t.lock().unwrap();
-        let l = t.get(title_run).unwrap().layout();
-        (l.width(), l.height(), l.lines().count())
-    };
     assert!(
         title_x > corner_x && (title_y - corner_y).abs() < 4.0,
         "banner pill should sit beside ┌ on row 0 without wrapping: corner=({corner_x}, {corner_y}), title=({title_x}, {title_y}), title_size=({title_width}x{title_height}, lines={title_lines})"
@@ -253,9 +270,7 @@ fn renders_ansi_styled_banner_with_colors_underline_and_inverse() {
         terminal_frame.y
     );
 
-    // Rasterize to confirm the terminal renders cleanly.
-    let mut painter = Painter::new(WIDTH as u16, HEIGHT as u16);
-    painter.draw(&commands, scene.background(), &scene.text().lock().unwrap());
+    // Confirm the rasterized terminal rendered visible glyphs.
     let lit = painter
         .pixels()
         .iter()

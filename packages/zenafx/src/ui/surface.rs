@@ -42,6 +42,20 @@ pub trait Scene {
     /// Produce the display list for one frame.
     fn frame(&mut self, frame: FrameEvent) -> Vec<Command>;
 
+    /// Produce the display list for one frame and pass it together with a
+    /// consistent [`TextEngine`] snapshot to `f`.
+    ///
+    /// Scenes whose text engine can be mutated concurrently by a guest worker
+    /// override this to hold their platform and text locks across draw and `f`,
+    /// guaranteeing every `TextRunId` in the display list stays live while `f`
+    /// inspects or rasterizes it.
+    fn with_frame_text(&mut self, frame: FrameEvent, f: &mut dyn FnMut(&[Command], &TextEngine)) {
+        let commands = self.frame(frame);
+        let text = self.text();
+        let guard = text.lock().unwrap();
+        f(&commands, &guard);
+    }
+
     /// The runs this scene's display list refers to.
     ///
     /// A scene owns its text engine: the ids in a `Glyphs` command mean
@@ -404,14 +418,14 @@ impl ApplicationHandler for App {
                     height: size.height,
                     scale,
                 };
-                let commands = self.scene.frame(frame);
-
                 live.painter.resize(size.width as u16, size.height as u16);
-                let raster_us = live.painter.draw_timed(
-                    &commands,
-                    self.scene.background(),
-                    &self.scene.text().lock().unwrap(),
-                );
+                let background = self.scene.background();
+                let mut raster_us = 0;
+                let mut command_count = 0;
+                self.scene.with_frame_text(frame, &mut |commands, text| {
+                    command_count = commands.len();
+                    raster_us = live.painter.draw_timed(commands, background, text);
+                });
 
                 let present_start = Instant::now();
                 if let Err(e) = live.surface.resize(w, h) {
@@ -458,7 +472,7 @@ impl ApplicationHandler for App {
                                 self.frames,
                                 size.width,
                                 size.height,
-                                commands.len()
+                                command_count
                             );
                         }
                     }

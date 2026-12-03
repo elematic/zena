@@ -39,11 +39,12 @@ pub use driver_host::{run_driver_component, run_test_component};
 pub use link::Capabilities;
 pub use platform::{BindingUpdate, PlatformRuntime, TemplateDef, TemplateRef};
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, anyhow};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -76,7 +77,20 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often `load` looks to see whether the component is ready.
 const INSTALL_POLL: Duration = Duration::from_millis(1);
 
-/// The engine a ZenaFX component runs on.
+static ENGINE_RELEASE: OnceLock<Engine> = OnceLock::new();
+static ENGINE_DEBUG: OnceLock<Engine> = OnceLock::new();
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ComponentCacheKey {
+    debug: bool,
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+static COMPONENT_CACHE: OnceLock<Mutex<HashMap<ComponentCacheKey, Component>>> = OnceLock::new();
+
+/// The shared engine a ZenaFX component runs on, one per `debug` setting.
 ///
 /// Zena's own settings from `zena-runtime` — GC, exceptions, typed function
 /// references, tail calls — plus the component model and the concurrency
@@ -84,10 +98,84 @@ const INSTALL_POLL: Duration = Duration::from_millis(1);
 /// `async func` lift mean anything: its task is what can report WAIT, and
 /// without that the host would never re-enter the component to finish what it
 /// started.
+///
+/// Sharing the engine across loads allows [`load_component_cached`] to reuse
+/// compiled components in memory and across processes via `.zenafx.cwasm`
+/// cache files instead of running Cranelift on every scene creation.
 pub fn engine(debug: bool) -> Result<Engine> {
+    let cell = if debug {
+        &ENGINE_DEBUG
+    } else {
+        &ENGINE_RELEASE
+    };
+    if let Some(engine) = cell.get() {
+        return Ok(engine.clone());
+    }
     let mut config: Config = zena_runtime::engine::component_config(debug);
     config.concurrency_support(true);
-    Engine::new(&config).map_err(|e| anyhow!("could not create the wasmtime engine: {e}"))
+    let created =
+        Engine::new(&config).map_err(|e| anyhow!("could not create the wasmtime engine: {e}"))?;
+    Ok(cell.get_or_init(|| created).clone())
+}
+
+fn engine_debug_variant(engine: &Engine) -> Option<bool> {
+    if ENGINE_RELEASE.get().is_some_and(|e| Engine::same(e, engine)) {
+        Some(false)
+    } else if ENGINE_DEBUG.get().is_some_and(|e| Engine::same(e, engine)) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn zenafx_cwasm_path(wasm_path: &Path, debug: bool) -> PathBuf {
+    let mut suffix = String::new();
+    if wasm_path.extension().is_some_and(|e| e == "wat") {
+        suffix.push_str("wat.");
+    }
+    if debug {
+        suffix.push_str("zenafx.debug.cwasm");
+    } else {
+        suffix.push_str("zenafx.cwasm");
+    }
+    wasm_path.with_extension(suffix)
+}
+
+/// Load a component from `path`, reusing both an in-process cache and a
+/// beside-the-file `.zenafx.cwasm` cache when `engine` is one of [`engine`]'s
+/// shared engines.
+pub(crate) fn load_component_cached(engine: &Engine, path: &Path) -> Result<Component> {
+    let Some(debug) = engine_debug_variant(engine) else {
+        return Component::from_file(engine, path).map_err(anyhow::Error::from);
+    };
+
+    let meta = std::fs::metadata(path)
+        .map_err(|e| anyhow!("could not stat {}: {e}", path.display()))?;
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let key = ComponentCacheKey {
+        debug,
+        path: canonical,
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    };
+
+    let cache = COMPONENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(component) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(component);
+    }
+
+    let cwasm_path = zenafx_cwasm_path(path, debug);
+    let component = zena_runtime::cache::load_or_compile_component(engine, path, &cwasm_path)?;
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, component.clone());
+    Ok(component)
 }
 
 /// Shared host state across all components (chrome + app) running over one
@@ -214,7 +302,7 @@ impl BrowserHost for BrowserController {
     fn navigate(&self, viewport: u32, location: &str) -> std::result::Result<String, String> {
         let resolved = self.resolve_path(location)?;
         let display = resolved.display().to_string();
-        let component = Component::from_file(&self.engine, &resolved)
+        let component = load_component_cached(&self.engine, &resolved)
             .map_err(|e| format!("Could not load {display}: {e}"))?;
         let state = self
             .shared
@@ -246,7 +334,7 @@ impl BrowserHost for BrowserController {
 fn load_default_chrome(engine: &Engine) -> Result<(Component, String)> {
     if let Ok(path) = std::env::var("ZENAFX_CHROME_WASM") {
         let p = Path::new(&path);
-        let component = Component::from_file(engine, p)
+        let component = load_component_cached(engine, p)
             .map_err(|e| anyhow!("could not load chrome component from {path}: {e:?}"))?;
         return Ok((component, path));
     }
@@ -257,7 +345,7 @@ fn load_default_chrome(engine: &Engine) -> Result<(Component, String)> {
     }
     let repo_wasm = platform::repo_package_dir().join("out/chrome.wasm");
     let display = repo_wasm.display().to_string();
-    let component = Component::from_file(engine, &repo_wasm)
+    let component = load_component_cached(engine, &repo_wasm)
         .map_err(|e| anyhow!("could not load chrome component from {display}: {e:?}"))?;
     Ok((component, display))
 }
@@ -417,7 +505,7 @@ impl GuestScene {
             None => PlatformRuntime::load_default(engine)?,
         };
         let display = chrome_path.display().to_string();
-        let chrome = Component::from_file(engine, chrome_path)
+        let chrome = load_component_cached(engine, chrome_path)
             .map_err(|e| anyhow!("could not load chrome component from {display}: {e:?}"))?;
         Self::load_browser_runtime(engine, chrome, display, initial_app, platform, capabilities)
     }
@@ -432,7 +520,7 @@ impl GuestScene {
         let shared = SharedHost::new(platform);
         let state = shared.state_for(engine, root_node, None, &capabilities)?;
         let display = path.display().to_string();
-        let component = Component::from_file(engine, path)
+        let component = load_component_cached(engine, path)
             .map_err(|e| anyhow!("could not load a component from {display}: {e:?}"))?;
 
         let root_component =
@@ -606,6 +694,37 @@ impl GuestScene {
     /// selection, inspect highlight, and solve counter).
     pub fn reset_interaction(&mut self) {
         self.core.lock().unwrap().reset_interaction();
+    }
+
+    /// Produce the display list for one frame and invoke `f` while holding the
+    /// platform and text-engine locks together (`platform` -> `text`).
+    ///
+    /// Because every guest-driven text update also runs under `self.platform`,
+    /// no background component thread can free a `TextRunId` referenced by
+    /// `commands` before `f` finishes inspecting or rasterizing it.
+    pub fn with_frame<R>(
+        &mut self,
+        frame: FrameEvent,
+        f: impl FnOnce(&[Command], &TextEngine) -> R,
+    ) -> R {
+        let size = Size {
+            width: frame.width as f32,
+            height: frame.height as f32,
+        };
+        let (result, owed, updates) = {
+            let mut rt = self.platform.lock().unwrap();
+            let (commands, owed) = rt.draw_with_owed(size).unwrap_or_else(|e| {
+                log::error!("platform draw failed: {e:?}");
+                (Vec::new(), Vec::new())
+            });
+            let updates = rt.take_watcher_updates().unwrap_or_default();
+            let text = self.text.lock().unwrap();
+            let result = f(&commands, &text);
+            (result, owed, updates)
+        };
+        self.watchers.flush(updates);
+        self.hand_over(owed);
+        result
     }
 
     /// Give the dispatcher thread the calls an input or a frame led to.
@@ -919,6 +1038,10 @@ impl Scene for GuestScene {
         commands
     }
 
+    fn with_frame_text(&mut self, frame: FrameEvent, f: &mut dyn FnMut(&[Command], &TextEngine)) {
+        self.with_frame(frame, |commands, text| f(commands, text));
+    }
+
     fn text(&self) -> Arc<Mutex<TextEngine>> {
         self.text.clone()
     }
@@ -1142,5 +1265,28 @@ mod tests {
             tab_answered_with(&[prevent, Answer::default()]),
             (false, vec![1, 1])
         );
+    }
+
+    #[test]
+    fn engine_is_shared_per_debug_setting_and_caches_components() {
+        let a = engine(false).expect("release engine");
+        let b = engine(false).expect("release engine");
+        assert!(Engine::same(&a, &b));
+
+        let dbg = engine(true).expect("debug engine");
+        assert!(!Engine::same(&a, &dbg));
+
+        let platform_wasm = platform::repo_package_dir().join("out/platform.wasm");
+        if platform_wasm.exists() {
+            let first = load_component_cached(&a, &platform_wasm).expect("first cached load");
+            let second = load_component_cached(&b, &platform_wasm).expect("second cached load");
+            assert!(
+                zenafx_cwasm_path(&platform_wasm, false).exists(),
+                "expected beside-the-file .zenafx.cwasm cache"
+            );
+            // Both loads produce valid instantiable components for the shared engine.
+            let _ = PlatformRuntime::from_component(&a, &first).expect("instantiate first");
+            let _ = PlatformRuntime::from_component(&b, &second).expect("instantiate second");
+        }
     }
 }

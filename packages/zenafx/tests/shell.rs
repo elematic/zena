@@ -14,16 +14,25 @@
 //!   /bin/hello.wasm`) and executing the freshly built binary (`hello`).
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use zena_runtime::DirMapping;
 use zenafx::loader::{Capabilities, GuestScene, engine};
 use zenafx::ui::events::{KeyEvent, Modifiers, PointerInput};
 use zenafx::ui::surface::Scene;
+use zenafx::ui::text::TextEngine;
 use zenafx::ui::types::{Command, FrameEvent};
 
 const WIDTH: u32 = 960;
 const HEIGHT: u32 = 640;
+
+/// Serialize the tests that compile and run nested Wasm CLIs (`zena.wasm`,
+/// `zenadoc.wasm`, `changes.wasm`, `prompts.wasm`). On cold caches these
+/// binaries share Wasmtime's global Rayon compile pool, so starting all three
+/// in parallel on a 4-vCPU CI runner starves the smaller binaries behind
+/// `zena.wasm`. Builtin and UI shell tests remain fully parallel.
+static CHILD_CLI_LOCK: Mutex<()> = Mutex::new(());
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -103,6 +112,30 @@ fn frame_at(scene: &mut GuestScene, width: u32, height: u32) -> Vec<Command> {
     })
 }
 
+fn with_frame<R>(
+    scene: &mut GuestScene,
+    f: impl FnOnce(&[Command], &TextEngine) -> R,
+) -> R {
+    with_frame_at(scene, WIDTH, HEIGHT, f)
+}
+
+fn with_frame_at<R>(
+    scene: &mut GuestScene,
+    width: u32,
+    height: u32,
+    f: impl FnOnce(&[Command], &TextEngine) -> R,
+) -> R {
+    scene.with_frame(
+        FrameEvent {
+            time_ms: 0.0,
+            width,
+            height,
+            scale: 1.0,
+        },
+        f,
+    )
+}
+
 fn settle(scene: &GuestScene) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while scene.undelivered() > 0 {
@@ -112,18 +145,17 @@ fn settle(scene: &GuestScene) {
 }
 
 fn drawn_texts(scene: &mut GuestScene) -> Vec<String> {
-    let commands = frame(scene);
-    let text = scene.text();
-    let text = text.lock().unwrap();
-    commands
-        .iter()
-        .filter_map(|c| match c {
-            Command::Glyphs(g) => {
-                Some(text.get(g.run).expect("live text run").content().to_owned())
-            }
-            _ => None,
-        })
-        .collect()
+    with_frame(scene, |commands, text| {
+        commands
+            .iter()
+            .filter_map(|c| match c {
+                Command::Glyphs(g) => {
+                    Some(text.get(g.run).expect("live text run").content().to_owned())
+                }
+                _ => None,
+            })
+            .collect()
+    })
 }
 
 fn wait_for_text(
@@ -133,32 +165,60 @@ fn wait_for_text(
     timeout_secs: u64,
 ) -> String {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut last_writes: Option<u32> = None;
+    let mut idle_polls = 0u32;
+    let mut last_texts = Vec::new();
     loop {
-        let texts = drawn_texts(scene);
-        if let Some(found) = texts.iter().find(|s| predicate(s)) {
-            return found.clone();
+        let writes = scene.writes();
+        let should_draw = last_writes != Some(writes)
+            || scene.wants_another_frame()
+            || idle_polls >= 10
+            || Instant::now() >= deadline;
+        if should_draw {
+            last_writes = Some(writes);
+            idle_polls = 0;
+            last_texts = drawn_texts(scene);
+            if let Some(found) = last_texts.iter().find(|s| predicate(s)) {
+                return found.clone();
+            }
+        } else {
+            idle_polls += 1;
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for {desc}; last texts: {texts:?}"
+            "timed out waiting for {desc}; last texts: {last_texts:?}"
         );
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(15));
     }
 }
 
 fn wait_for_joined(scene: &mut GuestScene, needle: &str, desc: &str, timeout_secs: u64) -> String {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut last_writes: Option<u32> = None;
+    let mut idle_polls = 0u32;
+    let mut last_texts = Vec::new();
     loop {
-        let texts = drawn_texts(scene);
-        let joined = texts.join("\n");
-        if joined.contains(needle) {
-            return joined;
+        let writes = scene.writes();
+        let should_draw = last_writes != Some(writes)
+            || scene.wants_another_frame()
+            || idle_polls >= 10
+            || Instant::now() >= deadline;
+        if should_draw {
+            last_writes = Some(writes);
+            idle_polls = 0;
+            last_texts = drawn_texts(scene);
+            let joined = last_texts.join("\n");
+            if joined.contains(needle) {
+                return joined;
+            }
+        } else {
+            idle_polls += 1;
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for {desc} ({needle:?}); last texts: {texts:?}"
+            "timed out waiting for {desc} ({needle:?}); last texts: {last_texts:?}"
         );
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(15));
     }
 }
 
@@ -237,6 +297,7 @@ fn shell_boots_and_runs_builtins_pipelines_and_redirects() {
 
 #[test]
 fn shell_runs_first_party_changes_and_zenadoc_over_vfs() {
+    let _child_cli = CHILD_CLI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut scene = shell_scene();
 
     // `changes status` reads /work/.changes/config.json + demo.md from VFS.
@@ -258,6 +319,7 @@ fn shell_runs_first_party_changes_and_zenadoc_over_vfs() {
 
 #[test]
 fn shell_runs_interactive_prompts_in_raw_mode_and_handles_ctrl_c() {
+    let _child_cli = CHILD_CLI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut scene = shell_scene();
 
     // Launch `prompts` and complete the full interactive Clack wizard.
@@ -322,6 +384,7 @@ fn shell_runs_interactive_prompts_in_raw_mode_and_handles_ctrl_c() {
 
 #[test]
 fn shell_compiles_and_executes_zena_program_inside_vfs() {
+    let _child_cli = CHILD_CLI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut scene = shell_scene();
 
     // `zena run hello.zena` executes a nested child with `inherit_stdio: true`;
@@ -421,36 +484,34 @@ fn shell_auto_scrolls_and_copies_multiline_lines_without_spurious_newlines() {
         15,
     );
 
-    // Verify row 35 is painted within the visible viewport bounds (auto-scrolled).
-    let commands = frame(&mut scene);
-    let text = scene.text();
-    let text = text.lock().unwrap();
-    let row35_y = commands
-        .iter()
-        .find_map(|c| match c {
-            Command::Glyphs(g) => {
-                let s = text.get(g.run).expect("live text run").content();
-                s.contains("row 35 alpha beta").then_some(g.y)
+    // Verify row 35 is painted within the visible viewport bounds (auto-scrolled)
+    // and that the overflowing dark terminal paints a light scrollbar thumb.
+    let (row35_y, has_light_thumb) = with_frame(&mut scene, |commands, text| {
+        let row35_y = commands
+            .iter()
+            .find_map(|c| match c {
+                Command::Glyphs(g) => {
+                    let s = text.get(g.run).expect("live text run").content();
+                    s.contains("row 35 alpha beta").then_some(g.y)
+                }
+                _ => None,
+            })
+            .expect("row 35 should be painted");
+        let has_light_thumb = commands.iter().any(|c| match c {
+            Command::Quad(q) => {
+                q.bounds.width <= 8.0
+                    && q.bounds.height > 12.0
+                    && q.background
+                        .is_some_and(|bg| bg.r > 0.8 && bg.g > 0.8 && bg.b > 0.8 && bg.a > 0.1)
             }
-            _ => None,
-        })
-        .expect("row 35 should be painted");
-    drop(text);
+            _ => false,
+        });
+        (row35_y, has_light_thumb)
+    });
     assert!(
         row35_y > 0.0 && row35_y < HEIGHT as f32,
         "row 35 should be scrolled into viewport [0, {HEIGHT}], got y={row35_y}"
     );
-
-    // Overflowing dark terminal paints a visible light-colored scrollbar thumb.
-    let has_light_thumb = commands.iter().any(|c| match c {
-        Command::Quad(q) => {
-            q.bounds.width <= 8.0
-                && q.bounds.height > 12.0
-                && q.background
-                    .is_some_and(|bg| bg.r > 0.8 && bg.g > 0.8 && bg.b > 0.8 && bg.a > 0.1)
-        }
-        _ => false,
-    });
     assert!(
         has_light_thumb,
         "expected a light-colored scrollbar thumb on the dark overflowing terminal"
@@ -462,17 +523,15 @@ fn shell_auto_scrolls_and_copies_multiline_lines_without_spurious_newlines() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut shrunk_y = None;
     while Instant::now() < deadline {
-        let cmds = frame_at(&mut scene, WIDTH, short_h);
-        let text = scene.text();
-        let text = text.lock().unwrap();
-        let y = cmds.iter().find_map(|c| match c {
-            Command::Glyphs(g) => {
-                let s = text.get(g.run).expect("live text run").content();
-                s.contains("row 35 alpha beta").then_some(g.y)
-            }
-            _ => None,
+        let y = with_frame_at(&mut scene, WIDTH, short_h, |cmds, text| {
+            cmds.iter().find_map(|c| match c {
+                Command::Glyphs(g) => {
+                    let s = text.get(g.run).expect("live text run").content();
+                    s.contains("row 35 alpha beta").then_some(g.y)
+                }
+                _ => None,
+            })
         });
-        drop(text);
         if let Some(y) = y
             && y > 0.0
             && y < short_h as f32
@@ -499,30 +558,29 @@ fn shell_auto_scrolls_and_copies_multiline_lines_without_spurious_newlines() {
     wait_for_joined(&mut scene, "zenadoc.wasm", "ls -l after clear", 10);
     wait_for_text(&mut scene, |s| s == "[ready]", "ready before copy", 10);
 
-    let commands = frame(&mut scene);
-    let text = scene.text();
-    let text = text.lock().unwrap();
-    let (first_x, first_y) = commands
-        .iter()
-        .find_map(|c| match c {
-            Command::Glyphs(g) => {
-                let s = text.get(g.run).expect("live text run").content();
-                (s.starts_with('-') && g.y > 40.0).then_some((g.x, g.y))
-            }
-            _ => None,
-        })
-        .expect("first ls -l row");
-    let (last_x, last_y) = commands
-        .iter()
-        .find_map(|c| match c {
-            Command::Glyphs(g) => {
-                let s = text.get(g.run).expect("live text run").content();
-                s.contains("zenadoc.wasm").then_some((g.x + 120.0, g.y))
-            }
-            _ => None,
-        })
-        .expect("zenadoc.wasm row");
-    drop(text);
+    let ((first_x, first_y), (last_x, last_y)) = with_frame(&mut scene, |commands, text| {
+        let first = commands
+            .iter()
+            .find_map(|c| match c {
+                Command::Glyphs(g) => {
+                    let s = text.get(g.run).expect("live text run").content();
+                    (s.starts_with('-') && g.y > 40.0).then_some((g.x, g.y))
+                }
+                _ => None,
+            })
+            .expect("first ls -l row");
+        let last = commands
+            .iter()
+            .find_map(|c| match c {
+                Command::Glyphs(g) => {
+                    let s = text.get(g.run).expect("live text run").content();
+                    s.contains("zenadoc.wasm").then_some((g.x + 120.0, g.y))
+                }
+                _ => None,
+            })
+            .expect("zenadoc.wasm row");
+        (first, last)
+    });
 
     scene.pointer(PointerInput::Button {
         x: first_x,
@@ -588,30 +646,29 @@ fn shell_copies_banner_and_help_preserving_whitespace() {
 
     // Drag-select from the top-left of the welcome banner (`┌`) down to
     // `Commands in /bin:` line.
-    let commands = frame(&mut scene);
-    let text = scene.text();
-    let text = text.lock().unwrap();
-    let (start_x, start_y) = commands
-        .iter()
-        .find_map(|c| match c {
-            Command::Glyphs(g) => {
-                let s = text.get(g.run).expect("live text run").content();
-                (s == "┌").then_some((g.x, g.y))
-            }
-            _ => None,
-        })
-        .expect("banner top-left glyph");
-    let (end_x, end_y) = commands
-        .iter()
-        .find_map(|c| match c {
-            Command::Glyphs(g) => {
-                let s = text.get(g.run).expect("live text run").content();
-                s.contains("zenadoc").then_some((g.x + 120.0, g.y))
-            }
-            _ => None,
-        })
-        .expect("banner/help bottom glyph");
-    drop(text);
+    let ((start_x, start_y), (end_x, end_y)) = with_frame(&mut scene, |commands, text| {
+        let start = commands
+            .iter()
+            .find_map(|c| match c {
+                Command::Glyphs(g) => {
+                    let s = text.get(g.run).expect("live text run").content();
+                    (s == "┌").then_some((g.x, g.y))
+                }
+                _ => None,
+            })
+            .expect("banner top-left glyph");
+        let end = commands
+            .iter()
+            .find_map(|c| match c {
+                Command::Glyphs(g) => {
+                    let s = text.get(g.run).expect("live text run").content();
+                    s.contains("zenadoc").then_some((g.x + 120.0, g.y))
+                }
+                _ => None,
+            })
+            .expect("banner/help bottom glyph");
+        (start, end)
+    });
 
     scene.pointer(PointerInput::Button {
         x: start_x,

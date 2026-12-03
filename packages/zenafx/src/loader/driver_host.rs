@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
-use wasmtime::component::{Component, ComponentType, Lift, Linker, Lower};
+use wasmtime::component::{ComponentType, Lift, Linker, Lower};
 use wasmtime::{Engine, Store, StoreContextMut};
 
 use super::link::{
@@ -136,23 +136,23 @@ impl TestDriverInner {
             width: self.width as f32,
             height: self.height as f32,
         };
-        let (commands, owed, updates) = {
+        let (raster_us, owed, updates) = {
             let mut rt = self.platform.lock().unwrap();
             let (commands, owed) = rt.draw_with_owed(size).unwrap_or_else(|e| {
                 log::error!("platform draw failed in test driver: {e:?}");
                 (Vec::new(), Vec::new())
             });
             let updates = rt.take_watcher_updates().unwrap_or_default();
-            (commands, owed, updates)
+            let text_guard = self.text.lock().unwrap();
+            let raster_us = self.painter.draw_timed(
+                &commands,
+                crate::ui::types::Color::rgb(1.0, 1.0, 1.0),
+                &text_guard,
+            );
+            (raster_us, owed, updates)
         };
         self.watchers.flush(updates);
         self.hand_over(owed);
-
-        let raster_us = {
-            let text_guard = self.text.lock().unwrap();
-            self.painter
-                .draw_timed(&commands, crate::ui::types::Color::rgb(1.0, 1.0, 1.0), &text_guard)
-        };
         let (solves, stats) = {
             let core = self.core.lock().unwrap();
             (core.solves, core.last_draw_stats())
@@ -708,7 +708,7 @@ pub fn run_test_component(
         exit_code: exit_code.clone(),
     }));
 
-    let component = Component::from_file(engine, test_path).map_err(|e| {
+    let component = super::load_component_cached(engine, test_path).map_err(|e| {
         anyhow!(
             "could not load test component {}: {e:?}",
             test_path.display()
@@ -1151,7 +1151,7 @@ pub fn run_driver_component(
     session: DriverSession,
     capabilities: Capabilities,
 ) -> Result<(DriverSession, i32)> {
-    let component = Component::from_file(engine, driver_path).map_err(|e| {
+    let component = super::load_component_cached(engine, driver_path).map_err(|e| {
         anyhow!(
             "could not load driver component {}: {e:?}",
             driver_path.display()
