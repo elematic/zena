@@ -45,6 +45,20 @@ The command takes files and directories. It compiles the files
 together, with no entry point, and verifies every function and class
 member written in them, whether anything calls it or not.
 
+With no paths it verifies the package it is run in:
+
+```sh
+cd packages/router && zena verify
+```
+
+That compile starts from the package's public API: the libraries its
+manifest lists in `exports`, or every library when it lists none. The
+report is about the package's own files. A function that nothing public
+reaches is not compiled, and its clauses are no fault, since no client
+can run it. The proofs are of the package compiled on its own: they do
+not yet cover a subclass or a type argument that a client supplies
+(`docs/design/library-proofs.md`), and the command's last line says so.
+
 Some functions have no body in such a compile: a generic function, a
 method of a mixin that nothing applies, and an interface's constructor.
 The command reports their clauses as not verified. They are verified

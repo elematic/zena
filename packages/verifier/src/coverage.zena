@@ -2,17 +2,39 @@
  * Which clauses a compile left out.
  *
  * The verifier is handed the bodies a compile lowers, and some functions
- * have none in a compile of libraries: a generic function waits for a
- * type argument, a mixin's method for a class to apply it, an
- * interface's constructor for a call. Their clauses are in the source
- * and in no body. A caller that reports what was proved has to say what
- * was not looked at, and `clausesWithoutBody` finds it.
+ * have none in a compile of libraries:
+ *
+ * - a generic function waits for a type argument, a mixin's method for
+ *   a class to apply it, and an interface's constructor for a call;
+ * - in a compile rooted at a package's public API, a function that no
+ *   public code reaches is not lowered at all.
+ *
+ * Their clauses are in the source and in no body. A caller that reports
+ * what was proved has to say what was not looked at, and
+ * `clausesWithoutBody` finds it.
  */
 
-import {ContractClause, ContractKind} from 'compiler/ast';
+import {
+  ClassDeclaration, ContractClause, ContractKind, FunctionExpression, InterfaceDeclaration,
+  MethodDefinition, MixinDeclaration, Node, TypeParameter,
+} from 'compiler/ast';
 import {Program} from 'compiler/program';
-import {walkEnter} from 'compiler/visitor';
+import {walk} from 'compiler/visitor';
 import {Verifier} from './verify.zena';
+
+/** A clause that was in no body the verifier was handed. */
+export final class MissingClause {
+  clause: ContractClause;
+  /**
+   * Whether the clause's function has a body only where something uses
+   * it: it is generic, or in a generic class, a mixin or an interface.
+   * Otherwise the function has one body, and the compile did not reach
+   * it.
+   */
+  waitsForUse: boolean;
+
+  new(this.clause, this.waitsForUse);
+}
 
 /**
  * The `ensures` and `invariant` clauses written in `files` that no body
@@ -27,21 +49,57 @@ export function clausesWithoutBody(
   program: Program,
   files: GrowableArray<String>,
   verifier: Verifier,
-): GrowableArray<ContractClause> {
-  let missing = new GrowableArray<ContractClause>();
+): GrowableArray<MissingClause> {
+  let missing = new GrowableArray<MissingClause>();
   for (let file in files) {
     let unit = program.unitFor(file);
     if (unit == null) {
       continue;
     }
-    walkEnter(unit.ast, (node) => {
-      if (
-        node is ContractClause && node.kind != ContractKind.Requires &&
-        !verifier.clausesSeen.has(node.id)
-      ) {
-        missing.push(node);
-      }
-    });
+    // How many of the declarations around the node being visited have
+    // a body only where something uses them.
+    var waiting = 0;
+    walk(
+      unit.ast,
+      (node) => {
+        if (waitsForUse(node)) {
+          waiting += 1;
+        }
+        if (
+          node is ContractClause && node.kind != ContractKind.Requires &&
+          !verifier.clausesSeen.has(node.id)
+        ) {
+          missing.push(new MissingClause(node, waiting > 0));
+        }
+        return true;
+      },
+      (node) => {
+        if (waitsForUse(node)) {
+          waiting -= 1;
+        }
+      },
+    );
   }
   return missing;
+}
+
+/** Whether what `node` declares is lowered once for each use, and not once for itself. */
+function waitsForUse(node: Node): boolean {
+  if (node is MixinDeclaration || node is InterfaceDeclaration) {
+    return true;
+  }
+  if (node is FunctionExpression) {
+    return isGeneric(node.typeParameters);
+  }
+  if (node is ClassDeclaration) {
+    return isGeneric(node.typeParameters);
+  }
+  if (node is MethodDefinition) {
+    return isGeneric(node.typeParameters);
+  }
+  return false;
+}
+
+function isGeneric(typeParameters: GrowableArray<TypeParameter> | null): boolean {
+  return typeParameters != null && typeParameters.length > 0;
 }

@@ -446,9 +446,11 @@ Subcommands (`./target/release/zena <subcommand>`):
   `path:line:column: message [rule]`, exiting 1 when there are findings;
   `--fix` rewrites the files, keeping each fix the type checker accepts.
   `--list-rules` prints the rules.
-- **`verify [--verbose] <paths...>`**: Ask the static verifier
+- **`verify [--verbose] [paths...]`**: Ask the static verifier
   (`packages/verifier`) whether the `ensures` and `invariant` clauses of
-  the functions written in `.zena` files can fail. A clause it shows to
+  the functions written in `.zena` files can fail: every function of the
+  named files and directories, or with no paths the package the command
+  is run in, from its public API. A clause it shows to
   fail prints as `path:line:column: message`, with the arguments that
   break it, and the command then exits 1. An unmarked or `debug` clause
   it can neither prove nor break is no fault, since the builds that run
