@@ -16,7 +16,7 @@ import { boxedFormOf, isInlineType, resolveTypeAnnotation, tupleElementPatternTy
 import { CheckerContext } from './context.zena';
 import { checkExpression } from './expressions.zena';
 import {
-  applyAndCheckTypeArguments, inferTypeArgsFromContext, sameTypeArguments, selfTypeOfClass, substituteTypeParams
+  applyAndCheckTypeArguments, findUnsatisfiedMemberConstraint, inferTypeArgsFromContext, sameTypeArguments, selfTypeOfClass, substituteTypeParams
 } from './generics.zena';
 import { displayMemberName, recordPatternMatchedType, recordRestType } from './members.zena';
 import { rejectConcreteSecondClassStorage } from './ownership.zena';
@@ -846,6 +846,15 @@ function resolveClassFieldType(
       // Check for getter.
       let getterName = "get#" + propName;
       if (ct.members.has(getterName)) {
+        let unsat = findUnsatisfiedMemberConstraint(ctx, ct, getterName);
+        if (unsat != null) {
+          ctx.error(
+            `Member '${displayMemberName(propName)}' on '${typeToString(ct)}' requires '${unsat.param.name} extends ${typeToString(unsat.constraint)}'.`,
+            DiagnosticCode.PropertyNotFound,
+            loc
+          );
+          return new ErrorType();
+        }
         let getterInfo = ct.members[getterName];
         return substituteTypeParams(ct.typeParameters, ct.typeArguments, (getterInfo.type as FunctionType).returnType);
       }

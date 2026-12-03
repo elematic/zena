@@ -28,7 +28,7 @@ import {
   getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeClass, pendingNoneClass, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases,
 } from '../codegen-utils.zena';
 import {
-  typeToValType, typeToStorageValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClosureStruct, getClassTypeParameters, getInterfaceTypeParameters, substituteTypeParamsInClassContext, eraseTypeParameters, findImplementedWellKnownInterface, findImplementedInterfaceType, findExtendedWellKnownInterface, recordWasmFields, sortedOptionalNames, asyncIteratorPendingFuture, getNonNullableType, boxedRecordWithFields, InlineLayout, inlineLayoutOf, unwrapExtensionForEq, unwrapExtensionType,
+  allClassMembers, typeToValType, typeToStorageValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClosureStruct, getClassTypeParameters, getInterfaceTypeParameters, substituteTypeParamsInClassContext, eraseTypeParameters, findImplementedWellKnownInterface, findImplementedInterfaceType, findExtendedWellKnownInterface, recordWasmFields, sortedOptionalNames, asyncIteratorPendingFuture, getNonNullableType, boxedRecordWithFields, InlineLayout, inlineLayoutOf, unwrapExtensionForEq, unwrapExtensionType,
 } from '../type-mapping.zena';
 
 import { dirName, normalizePath } from '../../module-resolver.zena';
@@ -1597,13 +1597,19 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       // node, so the adaptation is its one mention here.
       if (n is TaggedTemplateExpression) {
         for (let sub in n.quasi.expressions) {
-          let box = model.getBoxAdaptation(sub);
-          if (box != null) {
-            let resolvedBox = resolveType(box) as ClassType;
+          let ba = model.getBoxAdaptation(sub);
+          if (ba != null) {
+            let resolvedBox = resolveType(ba.box) as ClassType;
             if (isConcrete(resolvedBox) && !containsErasedType(resolvedBox as Type)) {
               specializer.instantiateClassType(resolvedBox, model);
             }
             this.queueExplicitCtor(resolvedBox, "<constructor>");
+            if (ba.targetInterface != null) {
+              let resolvedIface = resolveType(ba.targetInterface as Type);
+              if (resolvedIface is InterfaceType) {
+                this.pass.demandPackPair(resolvedBox, resolvedIface);
+              }
+            }
           }
         }
       }
@@ -2924,7 +2930,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         let cdNode = this.pass.classDecls[declId];
         if (cdNode is ClassDeclaration) {
           let cdModel = this.pass.classModels[declId];
-          for (let member in cdNode.body) {
+          for (let member in allClassMembers(cdNode.body)) {
             if (member is MethodDefinition && !member.isConstructor) {
               if (ctorMethodName(cdModel, member) == methName) {
                 if (typeArguments != null &&
@@ -3268,13 +3274,19 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       // node, so the adaptation is its one mention here.
       if (n is TaggedTemplateExpression) {
         for (let sub in n.quasi.expressions) {
-          let box = model.getBoxAdaptation(sub);
-          if (box != null) {
-            let resolvedBox = resolveType(box) as ClassType;
+          let ba = model.getBoxAdaptation(sub);
+          if (ba != null) {
+            let resolvedBox = resolveType(ba.box) as ClassType;
             if (isConcrete(resolvedBox) && !containsErasedType(resolvedBox as Type)) {
               specializer.instantiateClassType(resolvedBox, model);
             }
             this.queueExplicitCtor(resolvedBox, "<constructor>");
+            if (ba.targetInterface != null) {
+              let resolvedIface = resolveType(ba.targetInterface as Type);
+              if (resolvedIface is InterfaceType) {
+                this.pass.demandPackPair(resolvedBox, resolvedIface);
+              }
+            }
           }
         }
       }

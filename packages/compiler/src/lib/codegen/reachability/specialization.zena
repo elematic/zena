@@ -14,7 +14,7 @@ import { SymbolId, noSymbolId } from '../../scope/symbol.zena';
 import { Set } from 'zena:collections';
 
 import { getClassKey, getInterfaceKey, getInterfaceConstructorBaseName, getClassMethodKey, getClassInterfaceKey, getSignatureKey, matchOverload, collectMixinMembers, getMemberRootClass, getClassPrivateFieldKey, getSpecializedFunctionKey, getSpecializedName, isConcrete, MixinKey, containsErasedType, findMixinDeclaration } from '../codegen-utils.zena';
-import { typeToValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, substituteTypeParamsInClassContext, getClassTypeParameters, getInterfaceTypeParameters, interfaceMethodOverloads, getClosureStruct } from '../type-mapping.zena';
+import { activeClassMembersInCodegen, allClassMembers, typeToValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, substituteTypeParamsInClassContext, getClassTypeParameters, getInterfaceTypeParameters, interfaceMethodOverloads, getClosureStruct } from '../type-mapping.zena';
 import { growable } from 'zena:core';
 
 /**
@@ -669,7 +669,7 @@ export final class Specializer implements SpecializerInterface {
         }
         mci -= 1;
       }
-      for (let ms in classDeclCd.body) {
+      for (let ms in activeClassMembersInCodegen(this.pass.wasm, ct, classDeclCd.body)) {
         allMembers.push(ms);
         allScopes.push("");
         allModels.push(sourceModel);
@@ -1052,7 +1052,7 @@ export final class Specializer implements SpecializerInterface {
       if (this.pass.classDecls.has(lookupId)) {
         let decl = this.pass.classDecls[lookupId];
         if (decl is ClassDeclaration) {
-          for (let member in (decl as ClassDeclaration).body) {
+          for (let member in allClassMembers(decl.body)) {
             if (member === node) {
               return cc;
             }
@@ -1128,7 +1128,7 @@ export final class Specializer implements SpecializerInterface {
         if (parentNode is AccessorDeclaration) {
           isStatic = parentNode.isStatic;
         } else if (cDecl is ClassDeclaration) {
-          for (let ms in cDecl.body) {
+          for (let ms in allClassMembers(cDecl.body)) {
             if (ms is AccessorDeclaration && ms.setter === methodNode) {
               isStatic = ms.isStatic;
               break;
@@ -1913,7 +1913,7 @@ export final class Specializer implements SpecializerInterface {
           }
           mci -= 1;
         }
-        for (let ms in cdDecl.body) {
+        for (let ms in activeClassMembersInCodegen(this.pass.wasm, ct, cdDecl.body)) {
           allMembers.push(ms);
           allScopes.push("");
           allModels.push(sourceModel);

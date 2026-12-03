@@ -19,7 +19,7 @@ import {
   getClassKey, getInterfaceKey, getClassMethodKey, getClassInterfaceKey, getClassInterfaceVTableName, getClassVTableName, getClassSingletonName, getInterfaceTrampolineName, getSignatureKey, collectMixinMembers, mixinScopeOfMember, mixinModelOfMember, getClassPrivateFieldKey, MixinKey, getFunctionAdaptationKey, ClassKey, ClassMethodKey, getTypeUniqueKey, getClosureSpecializationKey, isConcrete, getSpecializedName, containsErasedType, InterfaceKey, getMemberRootClass,
 } from '../codegen-utils.zena';
 import {
-  typeToValType, getClosureStruct, getInterfaceMemberSignature, interfaceMethodOverloads, pushInterfaceMethodSlots, interfaceSlotOverload, interfaceOverloadSignature, InterfaceSlotOverload, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClassTypeParameters, scopedFieldTypesAt, getInterfaceTypeParameters, getCellStruct, substituteTypeParamsInClassContext, getGenericInterfaceMemberSignature, getGenericInterfaceMethodType, substituteThisTypeInCodegen, getNonNullableType,
+  allClassMembers, classHasActiveMemberInCodegen, classMemberNodeIsActiveInCodegen, typeToValType, getClosureStruct, getInterfaceMemberSignature, interfaceMethodOverloads, pushInterfaceMethodSlots, interfaceSlotOverload, interfaceOverloadSignature, InterfaceSlotOverload, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClassTypeParameters, scopedFieldTypesAt, getInterfaceTypeParameters, getCellStruct, substituteTypeParamsInClassContext, getGenericInterfaceMemberSignature, getGenericInterfaceMethodType, substituteThisTypeInCodegen, getNonNullableType,
 } from '../type-mapping.zena';
 import { SymbolId, Symbol, noSymbolId } from '../../scope/symbol.zena';
 import {
@@ -537,6 +537,9 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         set[nodeId] = true;
         if (let (true, specList) = this.specializedClassTypes.get(classSymId)) {
           for (let specCt in specList) {
+            if (!classMemberNodeIsActiveInCodegen(this.wasm, specCt, nodeId)) {
+              continue;
+            }
             this.queueReferrer(new Referrer(false, noSymbolId, nodeId, model, specCt, true));
           }
         }
@@ -550,6 +553,9 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         set[nodeId] = true;
         if (let (true, specList) = this.specializedClassTypes.get(classSymId)) {
           for (let specCt in specList) {
+            if (!classMemberNodeIsActiveInCodegen(this.wasm, specCt, nodeId)) {
+              continue;
+            }
             this.queueReferrer(new Referrer(false, noSymbolId, nodeId, model, specCt, false));
           }
         }
@@ -590,6 +596,9 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     if (let (true, reachedSet) = this.reachedClassMembers.get(lookupId)) {
       let rcKeys = reachedSet.keys();
       for (let nid in rcKeys) {
+        if (!classMemberNodeIsActiveInCodegen(this.wasm, ct, nid)) {
+          continue;
+        }
         this.queueReferrer(new Referrer(false, noSymbolId, nid, model, ct, this.currentReachable));
       }
     }
@@ -597,6 +606,9 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       if (let (true, reachedSet) = this.reachedReachableClassMembers.get(lookupId)) {
         let rrKeys = reachedSet.keys();
         for (let nid in rrKeys) {
+          if (!classMemberNodeIsActiveInCodegen(this.wasm, ct, nid)) {
+            continue;
+          }
           this.queueMember(nid, model, ct, true);
         }
       }
@@ -619,6 +631,15 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
   }
 
   queueReferrer(ref: Referrer): void {
+    // A conditional `when (...)` member belongs only to specializations that
+    // satisfy its constraints; never queue it for an unsatisfied concrete class.
+    if (!ref.isSymbol && ref.classType != null) {
+      let ct = ref.classType as ClassType;
+      if (isConcrete(ct) && !containsErasedType(ct as Type) &&
+          !classMemberNodeIsActiveInCodegen(this.wasm, ct, ref.nodeId)) {
+        return;
+      }
+    }
     let {typeArguments} = ref;
     var isNew = false;
     if (typeArguments == null) {
@@ -1223,7 +1244,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
           let classDecl = model.classDeclarations[id];
           this.nodeIdToNode[classDecl.id as i32] = classDecl;
           this.nodeIdToModel[classDecl.id as i32] = model;
-          for (let member in classDecl.body) {
+          for (let member in allClassMembers(classDecl.body)) {
             this.nodeIdToNode[member.id as i32] = member;
             this.nodeIdToModel[member.id as i32] = model;
           }
@@ -4668,7 +4689,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
 
   /** Reaches `ct`'s `operator ==`, declared or derived, if it has one. */
   reachEqualityOf(ct: ClassType): void {
-    if (!ct.members.has("==")) {
+    if (!classHasActiveMemberInCodegen(this.wasm, ct, "==")) {
       return;
     }
     let eqMethod = this.cha.findImplementingMethod(ct, "==");
@@ -4682,7 +4703,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
 
   /** Reaches `ct`'s `operator ==` when some class above it is compared. */
   reachEqualityBelowComparedBase(ct: ClassType): void {
-    if (!ct.members.has("==")) {
+    if (!classHasActiveMemberInCodegen(this.wasm, ct, "==")) {
       return;
     }
     var above = false;
@@ -5611,7 +5632,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       this.specializer.instantiateClassType(ct, model);
     }
     var declaresConstructor = false;
-    for (let member in cd.body) {
+    for (let member in allClassMembers(cd.body)) {
       if (member is MethodDefinition) {
         let name = getMethodName(model, member);
         if (member.isConstructor) {

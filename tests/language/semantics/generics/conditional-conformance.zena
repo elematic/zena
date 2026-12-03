@@ -1,0 +1,143 @@
+// @mode: check
+import { HashMap } from 'zena:collections';
+import { hash, equals, Iterator, Step } from 'zena:core';
+
+interface Named {
+  name(): String;
+}
+
+class Person implements Named {
+  #n: String;
+  new(n: String) : #n = n;
+  name(): String { return this.#n; }
+}
+
+class Plain {
+  v: i32;
+  new(this.v);
+}
+
+final class MyBox<T> {
+  value: T;
+  new(this.value);
+
+  when (T extends Stringable) implements Stringable {
+    [Stringable.toString](): String {
+      return toString(this.value);
+    }
+  }
+
+  when (T extends Equatable) implements Equatable {
+    operator ==(other: MyBox<T>): boolean {
+      return equals(this.value, other.value);
+    }
+  }
+
+  when (T extends Hashable) implements Hashable {
+    hashCode(): i32 {
+      return hash(this.value);
+    }
+  }
+
+  when (T extends Named) {
+    label(): String {
+      return this.value.name();
+    }
+  }
+}
+
+// Satisfied conditional conformances
+let s1: Stringable = new MyBox<i32>(42);
+let s2: Stringable = new MyBox<String>('hi');
+let s3: Stringable = new MyBox<MyBox<i32>>(new MyBox(1));
+let h1: Hashable = new MyBox<i32>(10);
+let h2: Hashable = new MyBox<MyBox<i32>>(new MyBox(10));
+let map = new HashMap<MyBox<i32>, String>();
+let nameStr = new MyBox<Person>(new Person('Ada')).label();
+
+// Unsatisfied conditional conformances
+let badStr: Stringable = new MyBox<Plain>(new Plain(1)); // @error: not assignable
+let badNested: Stringable = new MyBox<MyBox<Plain>>(new MyBox(new Plain(1))); // @error: not assignable
+let badHash: Hashable = new MyBox<Plain>(new Plain(1)); // @error: not assignable
+let badMap = new HashMap<MyBox<Plain>, String>(); // @error: does not satisfy constraint
+let badMethod = new MyBox<Plain>(new Plain(1)).label(); // @error: requires 'T extends Named'
+let badMethod2 = new MyBox<i32>(1).label(); // @error: requires 'T extends Named'
+
+// Conditional Iterator<T> works with for-in when satisfied, fails when not
+interface Steppable {
+  step(): i32;
+}
+
+final class StepNum implements Steppable {
+  v: i32;
+  new(this.v);
+  step(): i32 { return this.v; }
+}
+
+final class CondIter<T> {
+  value: T;
+  var #used = false;
+  new(this.value);
+
+  when (T extends Steppable) implements Iterator<T> {
+    next(): Step<T> {
+      if (this.#used) { return (0, _, _); }
+      this.#used = true;
+      return (1, this.value, _);
+    }
+  }
+}
+
+function iterateGood(c: CondIter<StepNum>): i32 {
+  var total = 0;
+  for (let x in c) {
+    total += x.step();
+  }
+  return total;
+}
+
+function iterateBad(c: CondIter<Plain>): void {
+  for (let x in c) { // @error: not iterable
+    let _ = x;
+  }
+}
+
+// Conditional member cannot satisfy an unconditional implements clause
+class BadUnconditional<T> implements Stringable { // @error: incorrectly implements
+  value: T;
+  new(this.value);
+  when (T extends Stringable) {
+    [Stringable.toString](): String { return toString(this.value); }
+  }
+}
+
+// Invalid conditional blocks
+class NonGeneric {
+  when (T extends Stringable) { // @error: can only be used on a generic class
+    foo(): void {}
+  }
+}
+
+class UnknownParam<T> {
+  when (U extends Stringable) { // @error: not a type parameter
+    foo(): void {}
+  }
+}
+
+class BadMembers<T> {
+  when (T extends Stringable) {
+    x: i32 = 1; // @error: Fields are not allowed
+    new() {} // @error: Constructors are not allowed
+    static s(): void {} // @error: Static members are not allowed
+    when (T extends Equatable) { // @error: Nested 'when' blocks are not allowed
+      nested(): void {}
+    }
+  }
+}
+
+class DuplicateMember<T> {
+  foo(): i32 { return 1; }
+  when (T extends Stringable) {
+    foo(): i32 { return 2; } // @error: Duplicate member 'foo'
+  }
+}

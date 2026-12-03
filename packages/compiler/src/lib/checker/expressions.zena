@@ -41,7 +41,7 @@ import { checkCallExpression, checkNewExpression } from './calls.zena';
 import { CheckerContext } from './context.zena';
 import { checkFunctionExpression } from './functions.zena';
 import { rejectInlineFunctionValue } from './inline.zena';
-import { selfTypeOfClass, substituteThisType, substituteTypeParams } from './generics.zena';
+import { classMemberIsActive, findUnsatisfiedMemberConstraint, selfTypeOfClass, substituteThisType, substituteTypeParams } from './generics.zena';
 import {
   argumentAdaptsToParameter, checkIntegerLiteral, checkLiteralBeside, extractContextualRangeBoundType,
   getMatchedLiteralType, isContextTypedNumber, isIntLiteralExpr,
@@ -395,9 +395,9 @@ function checkExpressionInner(
         match (objectType) {
           case ClassType as ct: {
             // Check for setter []=
-            if (!ct.members.has("[]=")) {
+            if (!ct.members.has("[]=") || !classMemberIsActive(ctx, ct, "[]=")) {
               // Check if there's a getter only (read-only indexer)
-              if (ct.members.has("[]")) {
+              if (ct.members.has("[]") && classMemberIsActive(ctx, ct, "[]")) {
                 ctx.error(
                   "Cannot assign to read-only indexer.",
                   DiagnosticCode.InvalidAssignment,
@@ -482,7 +482,18 @@ function checkExpressionInner(
               );
               return new ErrorType();
             }
-          } else if (!members.has(setterName)) {
+          } else if (!members.has(setterName) || (!isStatic && !classMemberIsActive(ctx, objectType, setterName))) {
+            if (!isStatic && members.has(setterName)) {
+              let unsat = findUnsatisfiedMemberConstraint(ctx, objectType, setterName);
+              if (unsat != null) {
+                ctx.error(
+                  `Member '${displayMemberName(propName)}' on '${typeToString(objectType)}' requires '${unsat.param.name} extends ${typeToString(unsat.constraint)}'.`,
+                  DiagnosticCode.InvalidAssignment,
+                  loc
+                );
+                return new ErrorType();
+              }
+            }
             if (members.has(getterName)) {
               ctx.error(
                 `Cannot assign to read-only property '${displayMemberName(propName)}'.`,
@@ -756,7 +767,7 @@ function checkExpressionInner(
           var ownerArgs: Array<Type> | null = null;
           match (baseType(recvType)) {
             case ClassType as ct: {
-              if (ct.members.has("[]=")) {
+              if (ct.members.has("[]=") && classMemberIsActive(ctx, ct, "[]=")) {
                 setterFt = ct.members["[]="].type as FunctionType;
                 ownerParams = ct.typeParameters;
                 ownerArgs = ct.typeArguments;
@@ -2087,7 +2098,7 @@ function resolveUnaryClassOperator(
   site: Node | null,
   loc: SourceLocation | null
 ): Type | null {
-  if (!ct.members.has(operator)) {
+  if (!ct.members.has(operator) || !classMemberIsActive(ctx, ct, operator)) {
     return null;
   }
   let memberInfo = ct.members[operator];
@@ -2322,7 +2333,8 @@ function checkBinaryExpression(
       if (!isNumericOrNumericTypeParam(leftType)) {
         let leftClass = unwrapAliases(leftType);
         if (leftClass is ClassType && leftClass.members.has(operator) &&
-            leftClass.members[operator] is MethodInfo) {
+            leftClass.members[operator] is MethodInfo &&
+            classMemberIsActive(ctx, leftClass, operator)) {
           return resolveBinaryClassMember(
               ctx, leftClass, operator, operator, right, rightType, node, isCompound, false, loc);
         }
@@ -2332,7 +2344,8 @@ function checkBinaryExpression(
       if (!isNumericOrNumericTypeParam(leftType)) {
         let leftClass = unwrapAliases(leftType);
         if (leftClass is ClassType && leftClass.members.has(operator) &&
-            leftClass.members[operator] is MethodInfo) {
+            leftClass.members[operator] is MethodInfo &&
+            classMemberIsActive(ctx, leftClass, operator)) {
           return resolveBinaryClassMember(
               ctx, leftClass, operator, operator, right, null, node, isCompound, false, loc);
         }
@@ -2401,11 +2414,13 @@ function checkBinaryExpression(
       leftType = checkExpression(ctx, left, null);
       let leftClass = unwrapAliases(leftType);
       if (leftClass is ClassType) {
-        if (leftClass.members.has(operator) && leftClass.members[operator] is MethodInfo) {
+        if (leftClass.members.has(operator) && leftClass.members[operator] is MethodInfo &&
+            classMemberIsActive(ctx, leftClass, operator)) {
           return resolveBinaryClassMember(
               ctx, leftClass, operator, operator, right, null, node, false, false, loc);
         }
-        if (leftClass.members.has("compareTo") && leftClass.members["compareTo"] is MethodInfo) {
+        if (leftClass.members.has("compareTo") && leftClass.members["compareTo"] is MethodInfo &&
+            classMemberIsActive(ctx, leftClass, "compareTo")) {
           return resolveBinaryClassMember(
               ctx, leftClass, "compareTo", operator, right, null, node, false, true, loc);
         }
@@ -2422,11 +2437,13 @@ function checkBinaryExpression(
       rightType = otherType;
       let leftClass = unwrapAliases(leftType);
       if (leftClass is ClassType) {
-        if (leftClass.members.has(operator) && leftClass.members[operator] is MethodInfo) {
+        if (leftClass.members.has(operator) && leftClass.members[operator] is MethodInfo &&
+            classMemberIsActive(ctx, leftClass, operator)) {
           return resolveBinaryClassMember(
               ctx, leftClass, operator, operator, right, rightType, node, false, false, loc);
         }
-        if (leftClass.members.has("compareTo") && leftClass.members["compareTo"] is MethodInfo) {
+        if (leftClass.members.has("compareTo") && leftClass.members["compareTo"] is MethodInfo &&
+            classMemberIsActive(ctx, leftClass, "compareTo")) {
           return resolveBinaryClassMember(
               ctx, leftClass, "compareTo", operator, right, rightType, node, false, true, loc);
         }
@@ -2566,7 +2583,8 @@ function checkBinaryExpression(
     // that happens to be false when the right side is null.
     let receiver = baseType(subtractNullFromType(leftType));
     if ((operator == "==" || operator == "!=") &&
-        receiver is ClassType && receiver.members.has("==")) {
+        receiver is ClassType && receiver.members.has("==") &&
+        classMemberIsActive(ctx, receiver, "==")) {
       let baseMethod = receiver.members["=="].type as FunctionType;
       let candidates = overloadCandidates(baseMethod);
       let operandTypes = growable<Type>([subtractNullFromType(rightType)]);
@@ -2632,7 +2650,8 @@ function checkBinaryExpression(
     if (!isIntegerType(leftType)) {
       let leftClass = unwrapAliases(leftType);
       if (leftClass is ClassType && leftClass.members.has(operator) &&
-          leftClass.members[operator] is MethodInfo) {
+          leftClass.members[operator] is MethodInfo &&
+          classMemberIsActive(ctx, leftClass, operator)) {
         let isCompound = node != null && node is AssignmentExpression;
         return resolveBinaryClassMember(
             ctx, leftClass, operator, operator, right, precheckedRightType, node, isCompound, false, loc);

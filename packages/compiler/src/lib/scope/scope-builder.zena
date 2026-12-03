@@ -31,6 +31,7 @@ import {
   TypeParameter, Parameter, MethodDefinition, AccessorDeclaration,
   FieldDefinition, FieldInitializer, MatchCase, PropertyAssignment,
   SpreadElement, LetPatternCondition, SetterInfo, SuperInitializer,
+  ConditionalConstraint, ConditionalBlock,
   CaseClassParam, SealedVariant, PropertySignature, MethodSignature,
   AccessorSignature, CatchClause, SymbolPropertyName
 } from '../ast.zena';
@@ -1440,6 +1441,24 @@ export final class ScopeBuilder {
           if (value != null) {
             this.#processExpression(value);
           }
+        }
+        case ConditionalBlock {constraints, implementsList, body}: {
+          for (let c in constraints) {
+            let info = this.#current.resolve(c.param.name);
+            if (info != null) {
+              this.#symbols.record(c.param, info);
+              this.#isRead[info.id] = true;
+            } else {
+              this.#unresolvedNames.push(new UnresolvedName(c.param.name, c.param));
+            }
+            this.#processTypeAnnotation(c.constraint);
+          }
+          if (implementsList != null) {
+            for (let impl in implementsList) {
+              this.#processTypeAnnotation(impl);
+            }
+          }
+          this.#processClassBody(body);
         }
         case FieldInitializer {value}: {
           this.#processExpression(value);

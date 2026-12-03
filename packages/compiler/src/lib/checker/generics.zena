@@ -2,7 +2,7 @@ import { HashMap, HashSet, Set } from 'zena:collections';
 import { growable } from 'zena:core';
 import { Expression, Node, SourceLocation, TypeAnnotation } from '../ast.zena';
 import {
-  ArrayType, BoolLiteralType, BooleanType, ClassType, EnumType, ErrorType,
+  ArrayType, BoolLiteralType, BooleanType, ClassType, ConditionalConstraintInfo, EnumType, ErrorType,
   F32Type, F64Type, FunctionType, I16Type, I32Type, I64Type, I8Type,
   InlineParamType, InlineRecordType, InlineTupleType as InlineTupleT, InterfaceType, MixinType,
   NeverType, NullType, NumLiteralType, RecordType as RecordT, StringLiteralType, ThisType,
@@ -511,20 +511,7 @@ export function applyAndCheckTypeArguments(
     if (param.constraint != null) {
       let expectedConstraint = substituteTypeParams(typeParams, typeArgs, param.constraint as Type);
 
-      // If the argument is itself a type parameter with a constraint, check
-      // whether its constraint satisfies the required constraint (e.g.
-      // `class HashMap<K extends Hashable> implements Map<K, V>`).
-      var effectiveArg = typeArgs[j];
-      if (effectiveArg is TypeParameterType) {
-        let argParam = effectiveArg;
-        if (argParam.constraint != null) {
-          effectiveArg = argParam.constraint as Type;
-        }
-      }
-
-      if (!isAssignableTo(ctx, effectiveArg, expectedConstraint) &&
-          !satisfiesHashableConstraint(ctx, effectiveArg, expectedConstraint) &&
-          !satisfiesResourceConstraint(ctx, effectiveArg, expectedConstraint)) {
+      if (!satisfiesTypeConstraint(ctx, typeArgs[j], expectedConstraint)) {
         ctx.error(
           "Type '" + typeToString(typeArgs[j]) + "' does not satisfy constraint '" +
             typeToString(expectedConstraint) + "' for type parameter '" + param.name + "'.",
@@ -534,6 +521,231 @@ export function applyAndCheckTypeArguments(
       }
     }
   }
+}
+
+/**
+ * Special satisfaction rule for the well-known `Stringable` interface
+ * (zena:core). Numeric primitives and booleans cannot nominally implement an
+ * interface, yet format canonically via `toString()`, so they satisfy
+ * `<T extends Stringable>` (including inside `when (T extends Stringable)`).
+ */
+export function satisfiesStringableConstraint(
+  ctx: CheckerContext,
+  arg: Type,
+  constraint: Type
+): boolean {
+  if (!(constraint is InterfaceType)) {
+    return false;
+  }
+  if (!isWellKnown(WellKnown.StringableInterface, constraint.name,
+      constraint.sourcePath)) {
+    return false;
+  }
+  var t = arg;
+  while (t is TypeAliasType) {
+    t = t.target;
+  }
+  if (t is EnumType) {
+    t = t.backingType;
+  }
+  if (t !== arg && isAssignableTo(ctx, t, constraint)) {
+    return true;
+  }
+  return match (t) {
+    case I32Type: true
+    case U32Type: true
+    case I64Type: true
+    case U64Type: true
+    case F32Type: true
+    case F64Type: true
+    case U8Type: true
+    case U16Type: true
+    case I8Type: true
+    case I16Type: true
+    case BooleanType: true
+    case BoolLiteralType: true
+    case NumLiteralType: true
+    case StringLiteralType: true
+    case UnionT as ut: {
+      var all = true;
+      for (let member in ut.types) {
+        if (!isAssignableTo(ctx, member, constraint) &&
+            !satisfiesStringableConstraint(ctx, member, constraint)) {
+          all = false;
+          break;
+        }
+      }
+      all
+    }
+    case _: false
+  };
+}
+
+/**
+ * Whether `arg` satisfies a type-parameter upper bound `expectedConstraint`,
+ * checking nominal assignability, the special primitive/structural constraint
+ * rules (`Hashable`, `Equatable`, `Stringable`, `Resource`), and any declared
+ * or active `when`-block bounds when `arg` is a type parameter.
+ */
+export function satisfiesTypeConstraint(
+  ctx: CheckerContext,
+  arg: Type,
+  expectedConstraint: Type
+): boolean {
+  if (isAssignableTo(ctx, arg, expectedConstraint) ||
+      satisfiesHashableConstraint(ctx, arg, expectedConstraint) ||
+      satisfiesStringableConstraint(ctx, arg, expectedConstraint) ||
+      satisfiesResourceConstraint(ctx, arg, expectedConstraint)) {
+    return true;
+  }
+  if (arg is TypeParameterType) {
+    let argParam = arg;
+    if (argParam.constraint != null) {
+      let bound = argParam.constraint as Type;
+      if (isAssignableTo(ctx, bound, expectedConstraint) ||
+          satisfiesHashableConstraint(ctx, bound, expectedConstraint) ||
+          satisfiesStringableConstraint(ctx, bound, expectedConstraint) ||
+          satisfiesResourceConstraint(ctx, bound, expectedConstraint)) {
+        return true;
+      }
+    }
+    for (let active in ctx.activeParamBounds) {
+      if (active.param === argParam) {
+        let bound = active.constraint;
+        if (isAssignableTo(ctx, bound, expectedConstraint) ||
+            satisfiesHashableConstraint(ctx, bound, expectedConstraint) ||
+            satisfiesStringableConstraint(ctx, bound, expectedConstraint) ||
+            satisfiesResourceConstraint(ctx, bound, expectedConstraint)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether `ct` satisfies all constraints of a `when (...)` block.
+ *
+ * For an instantiated generic class `Box<i32>`, substitutes the class's type
+ * arguments into each constraint and checks every `arg` against its substituted
+ * bound. For an uninstantiated generic class (inside its own body), checks each
+ * type parameter against its declared and active `when`-block bounds.
+ */
+export function satisfiesConditionalConstraints(
+  ctx: CheckerContext,
+  ct: ClassType,
+  constraints: GrowableArray<ConditionalConstraintInfo>
+): boolean {
+  let source = ct.genericSource ?? ct;
+  let tParams = source.typeParameters;
+  if (tParams == null || tParams.length == 0) {
+    return false;
+  }
+  let tArgs = ct.typeArguments;
+  // Build a stable cycle key from this class type and the first constraint's
+  // parameter/bound uids.
+  let guardKey = if (constraints.length > 0) {
+    `${i32ToString(ct.uid)}::${i32ToString(constraints[0].param.uid)}::${i32ToString(constraints[0].constraint.uid)}::${i32ToString(constraints.length)}`
+  } else {
+    `${i32ToString(ct.uid)}::0`
+  };
+  if (!ctx.enterConditionalCheck(guardKey)) {
+    return false;
+  }
+  var ok = true;
+  for (let cc in constraints) {
+    var paramIdx = -1;
+    for (var i = 0; i < tParams.length; i += 1) {
+      if (tParams[i] === cc.param) {
+        paramIdx = i;
+        break;
+      }
+    }
+    if (paramIdx < 0) {
+      ok = false;
+      break;
+    }
+    let arg: Type = if (tArgs != null && paramIdx < tArgs.length) {
+      tArgs[paramIdx]
+    } else {
+      tParams[paramIdx] as Type
+    };
+    let expected = if (tArgs != null) {
+      substituteTypeParams(tParams, tArgs, cc.constraint)
+    } else {
+      cc.constraint
+    };
+    if (!satisfiesTypeConstraint(ctx, arg, expected)) {
+      ok = false;
+      break;
+    }
+  }
+  ctx.leaveConditionalCheck(guardKey);
+  return ok;
+}
+
+/**
+ * Returns the first unsatisfied constraint for `memberName` on `ct` (walking
+ * `superType`), or null if `memberName` is unconditional or all its `when`
+ * constraints are satisfied.
+ */
+export function findUnsatisfiedMemberConstraint(
+  ctx: CheckerContext,
+  ct: ClassType,
+  memberName: String
+): ConditionalConstraintInfo | null {
+  var curr: ClassType | null = ct;
+  while (curr != null) {
+    let cur = curr;
+    let source = cur.genericSource ?? cur;
+    let condMap = source.memberConditions;
+    if (condMap != null) {
+      if (let (true, constraints) = condMap.get(memberName)) {
+        if (!satisfiesConditionalConstraints(ctx, cur, constraints)) {
+          let tParams = source.typeParameters;
+          let tArgs = cur.typeArguments;
+          for (let cc in constraints) {
+            var paramIdx = -1;
+            if (tParams != null) {
+              for (var i = 0; i < tParams.length; i += 1) {
+                if (tParams[i] === cc.param) {
+                  paramIdx = i;
+                  break;
+                }
+              }
+            }
+            let arg: Type = if (tParams != null && tArgs != null && paramIdx >= 0 && paramIdx < tArgs.length) {
+              tArgs[paramIdx]
+            } else {
+              cc.param as Type
+            };
+            let expected = if (tParams != null && tArgs != null) {
+              substituteTypeParams(tParams, tArgs, cc.constraint)
+            } else {
+              cc.constraint
+            };
+            if (!satisfiesTypeConstraint(ctx, arg, expected)) {
+              return new ConditionalConstraintInfo(cc.param, expected);
+            }
+          }
+          return constraints[0];
+        }
+        return null;
+      }
+    }
+    curr = cur.superType;
+  }
+  return null;
+}
+
+/** Whether `memberName` on `ct` is unconditional or has its `when` constraints satisfied. */
+export function classMemberIsActive(
+  ctx: CheckerContext,
+  ct: ClassType,
+  memberName: String
+): boolean {
+  return findUnsatisfiedMemberConstraint(ctx, ct, memberName) == null;
 }
 
 /**
@@ -826,7 +1038,7 @@ export function inferTypeArgsFromContext(self: Type, expected: Type, inferred: H
     case InterfaceType as ei: {
       var matched: InterfaceType | null = null;
       if (self is ClassType) {
-        matched = findImplementedInterfaceTransitiveInChecker(self, ei);
+        matched = findImplementedInterfaceTransitiveInChecker(null, self, ei);
       } else if (self is InterfaceType) {
         matched = findExtendedInterfaceTransitive(self, ei);
       }
@@ -928,7 +1140,7 @@ export function inferTypeArg(paramType: Type, argType: Type, inferred: HashMap<T
       if (argType is InterfaceType) {
         matched = findExtendedInterfaceTransitive(argType, pt);
       } else if (argType is ClassType) {
-        matched = findImplementedInterfaceTransitiveInChecker(argType, pt);
+        matched = findImplementedInterfaceTransitiveInChecker(null, argType, pt);
       }
       if (matched != null) {
         let {typeArguments} = pt;
@@ -1202,23 +1414,34 @@ export function tryInstantiateGenericFunction(
  * superclasses', and every interface's transitive extends chain. The
  * declaration is matched by identity, never by name.
  */
-export function findImplementedInterfaceTransitiveInChecker(ct: ClassType, target: InterfaceType): InterfaceType | null {
+export function findImplementedInterfaceTransitiveInChecker(ctx: CheckerContext | null, ct: ClassType, target: InterfaceType): InterfaceType | null {
   let seen = new Set<TypeId>();
   let queue = new Array<InterfaceType>();
-  
-  for (let impl in ct.implementsList) {
-    let resolved = substituteTypeParams(ct.typeParameters, ct.typeArguments, impl) as InterfaceType;
-    queue.push(resolved);
-  }
-  
-  var currSuper = ct.superType;
-  while (currSuper != null) {
-    let superCt = currSuper;
-    for (let impl in superCt.implementsList) {
-      let resolved = substituteTypeParams(superCt.typeParameters, superCt.typeArguments, impl) as InterfaceType;
+
+  var curr: ClassType | null = ct;
+  while (curr != null) {
+    let cur = curr;
+    let source = cur.genericSource ?? cur;
+    let tParams = source.typeParameters;
+    let tArgs = cur.typeArguments;
+    let baseList = if (cur.implementsList.length == 0 && source.implementsList.length > 0 && tArgs != null) {
+      source.implementsList
+    } else {
+      cur.implementsList
+    };
+    for (let impl in baseList) {
+      let resolved = substituteTypeParams(tParams, tArgs, impl) as InterfaceType;
       queue.push(resolved);
     }
-    currSuper = superCt.superType;
+    for (let conf in source.conditionalConformances) {
+      if (ctx == null || satisfiesConditionalConstraints(ctx, cur, conf.constraints)) {
+        for (let impl in conf.implementsList) {
+          let resolved = substituteTypeParams(tParams, tArgs, impl) as InterfaceType;
+          queue.push(resolved);
+        }
+      }
+    }
+    curr = cur.superType;
   }
   
   var head = 0;

@@ -14,7 +14,7 @@ import {
   Statement, VariableDeclaration, UsingStatement, ShieldedStatement, FunctionDeclaration, ExpressionStatement, BlockStatement, ReturnStatement, YieldStatement, BreakStatement, ContinueStatement, IfStatement, WhileStatement, ForStatement, ForInStatement, ClassDeclaration, InterfaceDeclaration, EnumDeclaration, MixinDeclaration, TypeAliasDeclaration, Decorator, ImportDeclaration, ExportAllDeclaration, ExportFromDeclaration, DeclareFunction, SymbolDeclaration, isSymbolFieldDeclaration, // Patterns
   Pattern, BindingPattern, IdentifierPattern, RecordPattern, TuplePattern, ArrayPattern, RestPattern, AsPattern, ClassPattern, LogicalPattern, AssignmentPattern, AbsencePattern, LiteralPattern, // Type Annotations
   TypeAnnotation, NamedTypeAnnotation, UnionTypeAnnotation, NullableTypeAnnotation, FunctionTypeAnnotation, LiteralTypeAnnotation, RecordTypeAnnotation, TupleTypeAnnotation, InlineTypeAnnotation, ThisTypeAnnotation, // Direct Node variants
-  TemplateElement, PropertyAssignment, SpreadElement, MapEntry, BindingProperty, LetPatternCondition, TypeParameter, Parameter, CaseClassParam, SealedVariant, FieldDefinition, MethodDefinition, AccessorDeclaration, SetterInfo, FieldInitializer, SuperInitializer, MethodSignature, AccessorSignature, CatchClause, PropertySignature, ImportSpecifier, SymbolPropertyName, ContractClause, ContractMode, contractKeyword, contractModifier,
+  TemplateElement, PropertyAssignment, SpreadElement, MapEntry, BindingProperty, LetPatternCondition, TypeParameter, Parameter, CaseClassParam, SealedVariant, FieldDefinition, MethodDefinition, AccessorDeclaration, SetterInfo, ConditionalConstraint, ConditionalBlock, FieldInitializer, SuperInitializer, MethodSignature, AccessorSignature, CatchClause, PropertySignature, ImportSpecifier, SymbolPropertyName, ContractClause, ContractMode, contractKeyword, contractModifier,
 } from 'compiler/ast';
 import {
   Doc, text, concat, group, groupWithBreak, ifBreak, indent, line, softline, hardline, join, lineSuffix,
@@ -895,9 +895,51 @@ function printClassMember(member: Node): Doc {
     case FieldDefinition {}: printFieldDefinition(member)
     case MethodDefinition {}: printMethodDefinition(member)
     case AccessorDeclaration {}: printAccessorDeclaration(member)
+    case ConditionalBlock {}: printConditionalBlock(member)
     case _: text('/* unknown member */')
   };
   return withComments(member, doc);
+}
+
+function printConditionalBlock(cb: ConditionalBlock): Doc {
+  let constraintDocs = new Array<Doc>();
+  for (let c in cb.constraints) {
+    constraintDocs.push(concat(docs3(
+      text(c.param.name),
+      text(' extends '),
+      printTypeAnnotation(c.constraint),
+    )));
+  }
+  let parts = growable<Doc>([text('when ('), join(text(', '), constraintDocs), text(')')]);
+  if (cb.implementsList != null) {
+    let impls = cb.implementsList as GrowableArray<TypeAnnotation>;
+    if (impls.length > 0) {
+      parts.push(text(' implements '));
+      parts.push(join(text(', '), mapTypeAnnotations(impls)));
+    }
+  }
+  if (cb.body.length == 0) {
+    parts.push(printEmptyBody(cb, true));
+  } else {
+    parts.push(text(' {'));
+    let members = new Array<Doc>();
+    var i = 0;
+    while (i < cb.body.length) {
+      let cur = cb.body[i];
+      members.push(printClassMember(cur));
+      if (i < cb.body.length - 1) {
+        members.push(hardline);
+        if (hasBlankLineBetweenNodes(cur, cb.body[i + 1])) {
+          members.push(hardline);
+        }
+      }
+      i += 1;
+    }
+    parts.push(indent(concat(docs2(hardline, concat(members)))));
+    parts.push(hardline);
+    parts.push(text('}'));
+  }
+  return concat(parts);
 }
 
 function printFieldDefinition(field: FieldDefinition): Doc {

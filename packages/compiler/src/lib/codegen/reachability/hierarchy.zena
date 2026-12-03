@@ -9,7 +9,7 @@ import { SemanticModel, memberKeyOf } from '../../semantic-model.zena';
 import {
   collectMixinMembers, findMixinDeclaration, MixinKey, getSignatureKey, InterfaceKey, getInterfaceKey,
 } from '../codegen-utils.zena';
-import { getClassTypeParameters, getInterfaceTypeParameters, substituteTypeParamsInCodegen } from '../type-mapping.zena';
+import { allClassMembers, effectiveImplementsListInCodegen, getClassTypeParameters, getInterfaceTypeParameters, substituteTypeParamsInCodegen } from '../type-mapping.zena';
 import { WasmModule } from '../wasm-module.zena';
 
 /**
@@ -85,7 +85,7 @@ export final class ClassHierarchyAnalysis {
     }
     let found = model as SemanticModel;
     if (found.classDeclarations.has(lookupId)) {
-      out.push(new DeclarationBody(found, found.classDeclarations[lookupId].body));
+      out.push(new DeclarationBody(found, allClassMembers(found.classDeclarations[lookupId].body)));
     } else if (found.mixinDeclarations.has(lookupId)) {
       out.push(new DeclarationBody(found, found.mixinDeclarations[lookupId].body));
     }
@@ -446,24 +446,20 @@ export final class ClassHierarchyAnalysis {
   collectAllImplementedInterfaces(ct: ClassType): GrowableArray<InterfaceType> {
     let list = new Array<InterfaceType>();
     let seen = new Map<InterfaceKey, boolean>();
-    
-    let ctParams = getClassTypeParameters(ct);
-    for (let iface in ct.implementsList) {
-      let resolved = substituteTypeParamsInCodegen(this.wasm, ctParams, ct.typeArguments, iface) as InterfaceType;
-      this.addInterfaceToTransitiveList(resolved, list, seen);
+
+    for (let iface in effectiveImplementsListInCodegen(this.wasm, ct)) {
+      this.addInterfaceToTransitiveList(iface, list, seen);
     }
-    
+
     var curr = ct.superType;
     while (curr != null) {
       let superCt = curr;
-      let superCtParams = getClassTypeParameters(superCt);
-      for (let iface in superCt.implementsList) {
-        let resolved = substituteTypeParamsInCodegen(this.wasm, superCtParams, superCt.typeArguments, iface) as InterfaceType;
-        this.addInterfaceToTransitiveList(resolved, list, seen);
+      for (let iface in effectiveImplementsListInCodegen(this.wasm, superCt)) {
+        this.addInterfaceToTransitiveList(iface, list, seen);
       }
       curr = superCt.superType;
     }
-    
+
     return list;
   }
 

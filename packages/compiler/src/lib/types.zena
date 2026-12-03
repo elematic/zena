@@ -1280,6 +1280,21 @@ export final class FunctionType extends Type {
   }
 }
 
+export final class ConditionalConstraintInfo {
+  param: TypeParameterType;
+  constraint: Type;
+
+  new(this.param, this.constraint);
+}
+
+export final class ConditionalConformance {
+  constraints: GrowableArray<ConditionalConstraintInfo>;
+  implementsList: GrowableArray<InterfaceType>;
+  memberNames: GrowableArray<String>;
+
+  new(this.constraints, this.implementsList, this.memberNames);
+}
+
 export final class ClassType extends Type {
   id: TypeId;
   symbolId: SymbolId;
@@ -1288,6 +1303,9 @@ export final class ClassType extends Type {
   var typeArguments: Array<Type> | null = null;
   var superType: ClassType | null = null;
   var implementsList: GrowableArray<InterfaceType> = new Array<InterfaceType>();
+  var conditionalConformances: GrowableArray<ConditionalConformance> = new Array<ConditionalConformance>();
+  var memberConditions: HashMap<String, GrowableArray<ConditionalConstraintInfo>> | null = null;
+  var memberNodeConditions: HashMap<i32, GrowableArray<ConditionalConstraintInfo>> | null = null;
   var mixins: GrowableArray<MixinType> = new Array<MixinType>();
   var classKey: String | null = null;
   /**
@@ -1830,7 +1848,7 @@ export final class TypeInterner {
  */
 export function classShapeStamp(ct: ClassType): i32 {
   var stamp = ct.implementsList.length * 7 + ct.mixins.length * 13
-      + ct.constructors.size * 17;
+      + ct.constructors.size * 17 + ct.conditionalConformances.length * 23;
   let sup = ct.superType;
   if (sup != null) { stamp = stamp * 31 + sup.uid; }
   let ctor = ct.constructorType;
@@ -2216,6 +2234,9 @@ function substituteInType(
           inst.constructors[ctorName] = newFt;
         }
         inst.fieldSetterNames = template.fieldSetterNames;
+        inst.conditionalConformances = template.conditionalConformances;
+        inst.memberConditions = template.memberConditions;
+        inst.memberNodeConditions = template.memberNodeConditions;
         inst.isFinal = template.isFinal;
         inst.isCaseClass = template.isCaseClass;
         inst.derivesEquality = template.derivesEquality;
@@ -2700,6 +2721,9 @@ export function instantiateClassType(
   result.members = source.members;
   result.staticMembers = source.staticMembers;
   result.staticSymbols = source.staticSymbols;
+  result.conditionalConformances = source.conditionalConformances;
+  result.memberConditions = source.memberConditions;
+  result.memberNodeConditions = source.memberNodeConditions;
   result.constructorType = if (source.constructorType != null) {
     let ctor = source.constructorType as FunctionType;
     let newParams = new Array<Type>();

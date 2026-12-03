@@ -3885,6 +3885,42 @@ holding one, true elsewhere. A `scoped T` class branches on it for
 behavior only one kind of instantiation needs, and the other branch is
 compiled away.
 
+### Conditional Conformance
+
+A generic class can declare `when` blocks inside its body to implement interfaces or expose methods only on specializations whose type arguments satisfy additional constraints:
+
+```zena
+import { equals, hash } from 'zena:core';
+
+class Wrapper<T> {
+  value: T;
+  new(this.value);
+
+  when (T extends Stringable) implements Stringable {
+    [Stringable.toString](): String {
+      return toString(this.value);
+    }
+  }
+
+  when (T extends Equatable) implements Equatable {
+    operator ==(other: Wrapper<T>): boolean {
+      return equals(this.value, other.value);
+    }
+  }
+
+  when (T extends Hashable) implements Hashable {
+    hashCode(): i32 {
+      return hash(this.value);
+    }
+  }
+}
+```
+
+- `when` is a contextual keyword inside class bodies. Multiple constraints are separated by commas (`when (A extends Equatable, B extends Equatable)`), and `implements` may be omitted to declare conditional methods without an interface.
+- Inside a `when` block, each constrained type parameter gains the block's upper bound, so its methods and operators can be used directly and other conditional members whose constraints are implied are visible.
+- `Wrapper<i32>` and `Wrapper<Wrapper<i32>>` implement `Stringable`, `Equatable`, and `Hashable` (primitives satisfy `Stringable`, `Equatable`, and `Hashable` as type-parameter bounds). `Wrapper<User>` implements none of them; `x is Stringable` at runtime reflects each specialization's effective interfaces.
+- `when` blocks may contain instance methods (including symbol-keyed methods and operators) and instance accessors. Fields, constructors, `static` members, and nested `when` blocks are disallowed.
+
 ### Statics on a Generic Class
 
 A `static` belongs to the class itself, of which there is one however

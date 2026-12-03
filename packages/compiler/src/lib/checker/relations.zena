@@ -17,7 +17,7 @@ import { WellKnown } from '../well-known.zena';
 import { isInlineType } from './annotations.zena';
 import { inlineParamsMatch } from './inline.zena';
 import { CheckerContext } from './context.zena';
-import { sameInterfaceDeclaration, substituteTypeParams, tryInstantiateGenericFunction } from './generics.zena';
+import { sameInterfaceDeclaration, satisfiesConditionalConstraints, substituteTypeParams, tryInstantiateGenericFunction } from './generics.zena';
 import { subtractNullFromType } from './unions.zena';
 
 /**
@@ -1235,7 +1235,7 @@ export function isAssignableTo(ctx: CheckerContext, source: Type, target: Type):
           var current: ClassType | null = srcClass;
           while (current != null) {
             let cur = current;
-            for (let impl in implementedInterfaces(cur)) {
+            for (let impl in implementedInterfaces(ctx, cur)) {
               if (typesEqual(impl, tgtIface) || isAssignableTo(ctx, impl, target)) { return true; }
             }
             current = cur.superType;
@@ -1465,27 +1465,45 @@ export function isTransparentAlias(ta: TypeAliasType): boolean {
 }
 
 /**
- * The interfaces `ct` implements, at its type arguments. An
+ * The interfaces `ct` implements, at its type arguments — including any
+ * conditional conformances whose `when` constraints hold for `ct`. An
  * instantiation built before its source registered an implements list
  * has an empty copy of it; the source's is read then, and substituted.
  */
-function implementedInterfaces(ct: ClassType): GrowableArray<InterfaceType> {
+export function implementedInterfaces(ctx: CheckerContext, ct: ClassType): GrowableArray<InterfaceType> {
   var list = ct.implementsList;
-  let source = ct.genericSource;
-  if (list.length == 0 && source != null && source.implementsList.length > 0 &&
+  let source = ct.genericSource ?? ct;
+  if (list.length == 0 && ct.genericSource != null && source.implementsList.length > 0 &&
       ct.typeArguments != null) {
     list = source.implementsList;
   }
-  let typeParams = (ct.genericSource ?? ct).typeParameters;
-  if (typeParams == null || ct.typeArguments == null) {
+  let typeParams = source.typeParameters;
+  let hasConditional = source.conditionalConformances.length > 0;
+  if (!hasConditional && (typeParams == null || ct.typeArguments == null)) {
     return list;
   }
-  let substituted = new Array<InterfaceType>();
+  let result = new Array<InterfaceType>();
   for (let impl in list) {
-    let sub = substituteTypeParams(typeParams, ct.typeArguments, impl as Type);
-    substituted.push(if (sub is InterfaceType) sub else impl);
+    if (typeParams != null && ct.typeArguments != null) {
+      let sub = substituteTypeParams(typeParams, ct.typeArguments, impl as Type);
+      result.push(if (sub is InterfaceType) sub else impl);
+    } else {
+      result.push(impl);
+    }
   }
-  return substituted;
+  for (let conf in source.conditionalConformances) {
+    if (satisfiesConditionalConstraints(ctx, ct, conf.constraints)) {
+      for (let impl in conf.implementsList) {
+        if (typeParams != null && ct.typeArguments != null) {
+          let sub = substituteTypeParams(typeParams, ct.typeArguments, impl as Type);
+          result.push(if (sub is InterfaceType) sub else impl);
+        } else {
+          result.push(impl);
+        }
+      }
+    }
+  }
+  return result;
 }
 
 /** Whether two argument lists are equal member by member; two absent
