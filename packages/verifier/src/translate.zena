@@ -1453,8 +1453,7 @@ final class Translator {
    * set: the constructor has no body, and the class has no superclass
    * whose constructor could run one.
    *
-   * The object is an unknown that nothing tells apart from the objects
-   * there were, as for a `struct_new` (`#translateAllocation`).
+   * The object is new, as one a `struct_new` makes is (`#madeNew`).
    */
   #constructed(inst: i32, callee: WasmFunction, reached: Term): Term {
     let body = this.#body;
@@ -1468,8 +1467,8 @@ final class Translator {
     if (!declaration.isConstructor || body.extra[start] != declaration.params.length) {
       return reached;
     }
+    var after = this.#madeNew(inst, reached);
     let object = this.#referenceOf(inst);
-    var after = terms.and(reached, terms.distinct(object, this.#noObject()));
     let runsNoBody = hasNoBody(declaration) && callee.classType?.superType == null;
     for (var index = 0; index < declaration.params.length; index += 1) {
       let fieldName = fieldGiven(declaration, index);
@@ -1733,16 +1732,47 @@ final class Translator {
   }
 
   /**
-   * An allocation: a new reference, not null, whose fields hold the
-   * values given.
+   * The formula for going on past `inst`, which made a new object: the
+   * object is not null, and is none of the references the translation
+   * has a term for.
    *
-   * The reference is an unknown, and nothing says that it differs from
-   * the references there were before. That loses proofs and makes none:
-   * of the values the unknown may take, one is an object that is no
-   * other, and that is the run that happens. For an immutable field the
-   * values where it is another object, with another value in the field,
-   * are ruled out, since the path goes on only with the field holding
-   * the value given.
+   * Each of those terms stands for a reference that was there before
+   * the object was: a parameter, an earlier allocation, a call's result,
+   * a field read out of the heap as it was. A term made for a block on
+   * another path stands for nothing on this one, so any value will do
+   * for it, and one that differs will. The terms are those made up to
+   * here, in the order the blocks are translated, which puts every block
+   * that can run before this one ahead of it.
+   *
+   * A reference read later is not covered, though the object it names
+   * may be older still, when the field it is read from was written
+   * before this allocation. Knowing that takes a record of which
+   * objects exist, which the translation does not keep.
+   */
+  #madeNew(inst: i32, reached: Term): Term {
+    let terms = this.#terms;
+    // The older references first: asking for this one's term makes it.
+    let older = new GrowableArray<Term>();
+    for (let {value} in this.#references) {
+      older.push(value);
+    }
+    let object = this.#referenceOf(inst);
+    var after = terms.and(reached, terms.distinct(object, this.#noObject()));
+    for (let other in older) {
+      if (other != object) {
+        after = terms.and(after, terms.distinct(object, other));
+      }
+    }
+    return after;
+  }
+
+  /**
+   * An allocation: a new reference whose fields hold the values given.
+   *
+   * For an immutable field the path goes on only with the field holding
+   * the value given, which is a statement about an array no store ever
+   * changes. It is sound because the object is new: no earlier read of
+   * the field can have been of this object.
    */
   #translateAllocation(inst: i32, reached: Term): Term {
     let body = this.#body;
@@ -1750,8 +1780,8 @@ final class Translator {
     if (!this.#isReference(inst)) {
       return reached;
     }
+    var after = this.#madeNew(inst, reached);
     let object = this.#referenceOf(inst);
-    var after = terms.and(reached, terms.distinct(object, this.#noObject()));
     let made = structOf(body, inst);
     if (made == null) {
       return after;

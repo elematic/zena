@@ -259,6 +259,9 @@ report says when that may be the case.
 - **What a call through an interface or a function value leaves
   alone**: nothing, until a member can be declared to write nothing
   (`docs/design/pure-functions.md`).
-- **That two references are two objects**, unless a clause says so. A
-  new object is not known to differ from the ones there were.
+- **That two references the function was given are two objects**,
+  unless a clause says so. A new object is known to differ from every
+  reference the function has by then. It is not known to differ from
+  one the function reads later out of a field, though that object is
+  older too when the field was written before.
 - **Array elements, strings, floats.**

@@ -183,10 +183,20 @@ and `#heap` holds each one's array where the walk has got to.
   its `old` values are computed in the first, and its `ensures` in the
   second. The callee's own writes in between are translated and not
   used, like everything else on the way to its return block.
-- **A `struct_new` gives a new unknown reference**, not null, with its
-  mutable fields stored and its immutable fields supposed. Nothing says
-  the reference differs from the others. That is sound: the run that
-  happens is one of the values the unknown may take.
+- **A `struct_new` gives a new unknown reference**, with its mutable
+  fields stored and its immutable fields supposed. It is not null and
+  is none of the references the translation has a term for by then
+  (`#madeNew`), and the same holds for what a constructor call
+  returns. The terms are read from `#references` before the new one is
+  made. That is sound for a term of a block on another path, which
+  stands for nothing on this path and may take any value, and for a
+  loop: in a turn, the header's parameter holds an object of an earlier
+  turn, and a question about the next turn replaces this turn's object
+  by a new unknown (`#afterEdge`), so "the new object is not the
+  header's" becomes "the next turn's object is not this turn's". A
+  reference read after the allocation is not in the list, and has to
+  stay out: it may be the new object, read back out of a field
+  (`sameThroughAField` in the fixture).
 
 - **A call of a constructor is known by the constructor's declaration**
   (`#constructed`), read from `WasmFunction.node`: a parameter written
