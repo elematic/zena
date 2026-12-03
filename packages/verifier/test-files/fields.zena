@@ -194,6 +194,44 @@ export function taggedTag(): i32
   return new Tagged(3, 5, 7).tag;
 }
 
+// A new object is none of the objects there were, so a write to it
+// changes none of them.
+export function newIsAnother(counter: Counter): i32
+  requires (counter.count == 5)
+  ensures (counter.count == 5)
+{
+  let made = new Counter(0, 1);
+  made.count = 9;
+  return made.count;
+}
+
+// Two new objects are two objects.
+export function twoNew(): i32
+  ensures (result == 3)
+{
+  let first = new Counter(3, 10);
+  let second = new Counter(4, 10);
+  second.count = 8;
+  return first.count;
+}
+
+final class Holder {
+  var item: Counter;
+
+  new(this.item);
+}
+
+// The object read back out of a field is the one that was put there,
+// new or not.
+export function sameThroughAField(holder: Holder): i32
+  ensures (result == 9)
+{
+  let made = new Counter(0, 1);
+  holder.item = made;
+  holder.item.count = 9;
+  return made.count;
+}
+
 // A branch writes the field on one path only.
 export function maybeReset(counter: Counter, really: boolean): i32
   requires (counter.count == 5)
@@ -261,5 +299,6 @@ export function main(): i32 {
     limitStays(counter) + twoSteps(new Counter(0, 10)) + fresh() + maybeReset(counter, true) +
     writesOne(counter, new Counter(1, 2)) + writesEither(counter, counter) +
     untouched(counter, 3) + pair(4) + caught(counter) + countOr(null, 1) + doubledValue() +
+    newIsAnother(counter) + twoNew() + sameThroughAField(new Holder(counter)) +
     doubledGiven() + Hidden.made(1) + HiddenToo.madeToo(1) + taggedCount() + taggedTag();
 }
