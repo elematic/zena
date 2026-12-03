@@ -34,6 +34,7 @@ import {
 import {ClassType} from 'compiler/types';
 import {
   IrBody,
+  IrCallSite,
   IrClauseCheck,
   IrOp,
   IrRefFunc,
@@ -52,7 +53,7 @@ import {
 } from 'compiler/codegen/wasm';
 import {WasmField, WasmFunction, WasmStruct} from 'compiler/codegen/wasm-module';
 import {Sort, Term, Terms} from 'zena-lang:smt';
-import {FieldSet, WriteBounds, fieldOf} from './writes.zena';
+import {FieldSet, SiteKind, Sites, WriteBounds, fieldOf} from './writes.zena';
 
 /**
  * How many bits the bit-vector that stands for a reference has. Nothing
@@ -526,6 +527,10 @@ final class Translator {
   // By value.
   /** The block the value is a parameter or an instruction of. */
   #definingBlock: FixedArray<i32>;
+  /** The open operations lowering recorded, by instruction. */
+  #sites: Sites;
+  /** The calls of open methods among them, by their last instruction. */
+  #openCalls = new HashMap<i32, IrCallSite>();
 
   /**
    * By variable number: the block whose run gives the variable its value,
@@ -554,7 +559,8 @@ final class Translator {
       #view = view,
       #isFailure = new FixedArray<boolean>(body.blocks.length, false),
       #isLoopHeader = new FixedArray<boolean>(body.blocks.length, false),
-      #definingBlock = new FixedArray<i32>(body.instCount(), 0);
+      #definingBlock = new FixedArray<i32>(body.instCount(), 0),
+      #sites = new Sites(body);
 
   /** The formulas of the clause check whose `br_if` is `check`, when the walk reached it. */
   formulaOf(check: i32): inline (true, ClauseFormula) | (false, _) {
@@ -578,6 +584,12 @@ final class Translator {
     }
     this.#collectFields(body, true);
     this.#readClauseChecks();
+    let sources = body.sources;
+    if (sources != null) {
+      for (let call in sources.calls) {
+        this.#openCalls[call.last] = call;
+      }
+    }
     for (let block in this.#orderBlocks()) {
       this.#block = block;
       this.#translateBlock(block);
@@ -707,8 +719,22 @@ final class Translator {
     }
     this.#bindParameters(block);
     this.#enterHeap(block);
+    let sites = this.#sites;
     for (let inst in body.blocks[block].insts) {
       let op = body.op(inst);
+      // An open operation's instructions are another program's to
+      // choose (`Sites`). None gets a term, so its result is an unknown
+      // where something reads it, and a branch among them is taken
+      // either way. After a write or a call, any field may have been
+      // written.
+      let isSet = sites.kinds[inst] != SiteKind.None;
+      if (sites.endsAWrite(inst)) {
+        if (let (true, call) = this.#openCalls.get(inst)) {
+          reached = this.#translateOpenCall(call, reached);
+        } else {
+          this.#forgetHeap();
+        }
+      }
       if (op == IrOp.br) {
         let successor = body.successors(inst)[0];
         this.#addEdge(successor.target, reached, successor.argStart);
@@ -718,7 +744,7 @@ final class Translator {
         // A return, a throw and `unreachable` have no successors, and
         // the path ends there.
         this.#translateUnknownBranch(inst, reached);
-      } else {
+      } else if (!isSet) {
         reached = this.#translateInstruction(inst, op, reached);
       }
     }
@@ -1054,6 +1080,14 @@ final class Translator {
       }
       for (let inst in body.blocks[block].insts) {
         let op = body.op(inst);
+        if (this.#sites.kinds[inst] != SiteKind.None) {
+          // An open operation: its instructions say nothing, and a
+          // write or a call may write anything.
+          if (this.#sites.endsAWrite(inst)) {
+            return new FixedArray<boolean>(fields.length, true);
+          }
+          continue;
+        }
         let bound = if (op == IrOp.call) this.#boundOf(inst) else null;
         if (bound != null) {
           for (var number = 0; number < fields.length; number += 1) {
@@ -1394,6 +1428,72 @@ final class Translator {
     }
     // What the call's return is known by before any clause is read.
     let returned = this.#constructed(inst, callee, reached);
+    // A call's operands are `[count, argument…]`.
+    let start = body.a[inst];
+    let arguments = new GrowableArray<i32>();
+    for (var index = 0; index < body.extra[start]; index += 1) {
+      arguments.push(body.extra[start + 1 + index]);
+    }
+    let sources = body.sources;
+    let callSite = if (sources == null || inst >= sources.nodes.length) {
+      null
+    } else {
+      sources.nodes[inst]?.loc ?? null
+    };
+    return this.#readClauses(
+      inst, callee, arguments, inst, callSite, heapBefore, reached, returned, true
+    );
+  }
+
+  /**
+   * A call of an open method, which lowering recorded (`IrCallSite`):
+   * in another program a subclass's body may be what runs. It may write
+   * anything. The clauses of the method the call names are the ones
+   * every override keeps, so its `requires` are asked about here as at
+   * any call. What it ensures is not supposed yet: nothing checks an
+   * override against the clauses it takes on (#929).
+   */
+  #translateOpenCall(site: IrCallSite, reached: Term): Term {
+    let heapBefore = this.#heapByField();
+    this.#forgetHeap();
+    let result = if (site.results.length == 1) site.results[0] else -1;
+    return this.#readClauses(
+      site.last,
+      site.method,
+      site.args,
+      result,
+      site.access?.loc ?? null,
+      heapBefore,
+      reached,
+      reached,
+      false,
+    );
+  }
+
+  /**
+   * Reads the clauses of `callee` for a call of it at instruction `at`,
+   * with the values `arguments` and the value `result` (-1 for none or
+   * several), from the heap `heapBefore` to the heap as it now is.
+   *
+   * Each `requires` becomes a check of this body with a question at the
+   * call, reached by `reached`. Returns `returned`, the formula for a
+   * call that returned, with what the clauses allow to be supposed past
+   * the call when `supposes`.
+   */
+  #readClauses(
+    at: i32,
+    callee: WasmFunction,
+    arguments: GrowableArray<i32>,
+    result: i32,
+    callSite: SourceLocation | null,
+    heapBefore: ByField<Term>,
+    reached: Term,
+    returned: Term,
+    supposes: boolean,
+  ): Term {
+    let body = this.#body;
+    let terms = this.#terms;
+    let inst = at;
     let calleeBody = this.#bodyWithClauses(callee);
     if (calleeBody == null) {
       return returned;
@@ -1402,17 +1502,16 @@ final class Translator {
     if (calleeSources == null) {
       return returned;
     }
-    // A call's operands are `[count, argument…]`, and its arguments are
-    // the callee's entry parameters, one to one (ir.md).
-    let start = body.a[inst];
-    let count = body.extra[start];
+    // A call's arguments are the callee's entry parameters, one to one
+    // (ir.md).
+    let count = arguments.length;
     let parameters = calleeBody.blocks[0].params;
     if (count != parameters.length) {
       return returned;
     }
     let bound = new HashMap<i32, Term>();
     for (var index = 0; index < count; index += 1) {
-      let argument = body.extra[start + 1 + index];
+      let argument = arguments[index];
       let width = termWidth(body.resultType(argument));
       if (width != 0 && width == termWidth(calleeBody.resultType(parameters[index]))) {
         bound[parameters[index]] = this.#termOf(argument);
@@ -1427,14 +1526,13 @@ final class Translator {
         returnBlock = calleeBody.instBlock[record.first];
       }
     }
-    if (returnBlock >= 0) {
-      let returned = calleeBody.blocks[returnBlock].params;
-      let width = termWidth(body.resultType(inst));
+    if (returnBlock >= 0 && result >= 0) {
+      let handed = calleeBody.blocks[returnBlock].params;
+      let width = termWidth(body.resultType(result));
       if (
-        returned.length == 1 && width != 0 &&
-        width == termWidth(calleeBody.resultType(returned[0]))
+        handed.length == 1 && width != 0 && width == termWidth(calleeBody.resultType(handed[0]))
       ) {
-        bound[returned[0]] = this.#termOf(inst);
+        bound[handed[0]] = this.#termOf(result);
       }
     }
     let block = this.#block;
@@ -1450,12 +1548,6 @@ final class Translator {
     let seen = new Translator(calleeBody, null, view);
     seen.run();
 
-    let sources = body.sources;
-    let callSite = if (sources == null || inst >= sources.nodes.length) {
-      null
-    } else {
-      sources.nodes[inst]?.loc ?? null
-    };
     var after = returned;
     for (let record in calleeSources.clauses) {
       let clause = record.clause;
@@ -1478,11 +1570,15 @@ final class Translator {
           this.#result.checks.push(
             new ClauseCheck(clause, questions, established, callee.name ?? '<unnamed>', callSite)
           );
-          after = terms.and(
-            after,
-            if (isChecked) formula.holds else terms.implies(established, formula.holds),
-          );
-        } else if (clause.kind == ContractKind.Ensures && clause.mode != ContractMode.Debug) {
+          if (supposes) {
+            after = terms.and(
+              after,
+              if (isChecked) formula.holds else terms.implies(established, formula.holds),
+            );
+          }
+        } else if (
+          supposes && clause.kind == ContractKind.Ensures && clause.mode != ContractMode.Debug
+        ) {
           after = terms.and(after, formula.holds);
         }
       }

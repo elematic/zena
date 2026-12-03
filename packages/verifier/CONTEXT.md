@@ -95,6 +95,33 @@ proved are asked about again while a round proves one. Nothing is
 circular in that: a clause joins the supposed ones only after its own
 proof, which used only clauses proved before it.
 
+## How an open operation is read
+
+In a compile of libraries, lowering records each access and call that
+a client's subclass could change (`IrSources.members`,
+`IrSources.calls`; library-proofs.md, "Open operations"). In another
+program the instructions of such an operation are other instructions,
+so `Sites` (`src/writes.zena`) marks them, and nothing reads them:
+
+- **No instruction of an operation gets a term.** Its result is then an
+  unknown where something reads it. A terminator among them is still
+  followed, on a condition that is unknown, so both ways are taken.
+- **A read forgets nothing.** A getter changes nothing unless it is
+  declared `mutating` (pure-functions.md), which the checker does not
+  enforce yet. Until it does, a proof in a library compile holds for
+  the subclasses whose getters keep to that.
+- **A write, and a call, forget every mutable field** at the
+  operation's last instruction, and count as writing anything in the
+  function's own bound.
+- **A call's `requires` are still asked about** (`#translateOpenCall`),
+  from the method the call names: an override may not add one. What it
+  ensures is not supposed, and neither is an unmarked `requires` past
+  the call, until the checker makes an override take on the clauses of
+  the method it overrides (#929).
+
+A program's compile records none, and every class is as the program
+has it.
+
 ## How a call is read
 
 A direct call (`IrOp.call` of a function whose body the verifier was

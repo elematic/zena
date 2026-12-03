@@ -34,6 +34,37 @@ async function verify(
   return verifier;
 }
 
+/**
+ * What the verifier finds in a file of `test-files` compiled as a
+ * library, with no program around it: a class it exports that is not
+ * final is one a client can extend.
+ */
+async function verifiedAsLibrary(file: String): Future<Verifier> {
+  let key = `library ${file}`;
+  if (let (true, verifier) = found.get(key)) {
+    return verifier;
+  }
+  let path = `packages/verifier/test-files/${file}`;
+  let session = await openCompileSession({
+    entry: '',
+    outPath: '',
+    target: 'core',
+    stdlibRoot: 'packages/stdlib/zena',
+  });
+  if (session == null) {
+    throw new Error('the compile session did not open');
+  }
+  let verifier = new Verifier(3000);
+  verifier.includes = (compiled) => compiled == path;
+  let libraries = new GrowableArray<String>();
+  libraries.push(path);
+  if (await session.compileLibrariesForVerification(libraries, verifier) == null) {
+    throw new Error(`${file} did not compile as a library`);
+  }
+  found[key] = verifier;
+  return verifier;
+}
+
 /** Hands `sink` the bodies of a file of `test-files`. */
 async function lower(file: String, sink: LoweredBodySink): Future<void> {
   let entry = `packages/verifier/test-files/${file}`;
@@ -604,6 +635,44 @@ export let tests = suite('zena-lang:verifier', () => {
     let another = callResults(verifier, 'takesFromAnother');
     equal(another.length, 1);
     isTrue(another[0].verdict == Verdict.NotProved);
+  });
+
+  test('a member of a class a client can extend is read as an unknown', async () => {
+    let verifier = await verifiedAsLibrary('open.zena');
+    for (let skipped in verifier.skipped) {
+      throw new Error(`${skipped.functionName} was not read: ${skipped.reason}`);
+    }
+    // A subclass may give `balance` accessors of its own, so what a read
+    // gives after a write is not known.
+    isTrue(resultFor(verifier, 'deposit').verdict == Verdict.NotProved);
+    // A `#` field is no subclass's to override, and a final class has
+    // no subclass.
+    isTrue(resultFor(verifier, 'counted').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'add').verdict == Verdict.Proved);
+    // A write of an open member may run a setter that writes anything.
+    // A read changes nothing.
+    isTrue(resultFor(verifier, 'openWrite').verdict == Verdict.NotProved);
+    isTrue(resultFor(verifier, 'openRead').verdict == Verdict.Proved);
+  });
+
+  test('a call of a method a client can override may do anything', async () => {
+    let verifier = await verifiedAsLibrary('open.zena');
+    // What `fee` ensures is not supposed, and no field is as it was.
+    isTrue(resultFor(verifier, 'openFee', 'ensures (result').verdict == Verdict.NotProved);
+    isTrue(resultFor(verifier, 'openFee', 'ensures (ledger').verdict == Verdict.NotProved);
+    // On a final class the call is of one known method.
+    isTrue(resultFor(verifier, 'closedFee', 'ensures (result').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'closedFee', 'ensures (other').verdict == Verdict.Proved);
+    // The method's `requires` is every override's, so it is still asked
+    // about at the call, and a call that can break it is a fault.
+    let proved = callResults(verifier, 'openFee');
+    equal(proved.length, 1);
+    isTrue(proved[0].verdict == Verdict.Proved);
+    let open = callResults(verifier, 'feeOfAnything');
+    equal(open.length, 1);
+    isTrue(open[0].verdict == Verdict.NotProved);
+    isTrue(open[0].isFault);
+    equal(open[0].line, 80);
   });
 
   test('what a record holds is not known yet', async () => {
