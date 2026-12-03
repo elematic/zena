@@ -48,7 +48,7 @@ import {
   typeToValType, typeToValTypeWithSub, eraseTypeParameters, substituteTypeParamsInClassContext, substituteTypeParamsInFunctionContext, InlineLayout, inlineLayoutOf, inlineParamLayoutOf, inlineRecordParamOf, inlineRecordResultOf, getInterfaceTypeParameters, substituteTypeParamsInCodegen, nestedInlineTuple, nestedInlineRecord, nestedInlineUnion, inlineRecordUnionMembers, flattenInlineTuple, recordFieldsTuple, recordFieldNames, inlineRecordFieldsLayout, boxedRecordWithFields, boxedFieldType, pathIndex, getClosureStruct, getClosureKey, getNonNullableType, recordWasmFields, sortedOptionalNames, interfaceCallSlotName,
 } from '../type-mapping.zena';
 
-import { IrBody, IrOp, IrRefFunc, IrRefGlobal, IrRefType, IrRefField, IrRefTag, IrSources, IrOldValue } from './ir.zena';
+import { IrBody, IrOp, IrRefFunc, IrRefGlobal, IrRefType, IrRefField, IrRefTag, IrSources, IrOldValue, IrMemberSite } from './ir.zena';
 import {
   getClassKey, getClassMethodKey, getClassPrivateFieldKey, getMemberRootClass, getInterfaceKey, InterfaceKey, getInterfaceConstructorBaseName, getClosureSpecializationKey, getSignatureKey, ClassKey, getTypeKeyForSpecialization, getTypeUniqueKey, collectMixinFields, findMixinDeclaration, mixinScopeOfNode, MixinKey, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getOverloadedFunctionKey, parseFloatLiteral, parseI32WithHex, parseI64OrU64Literal, unwrapAliases, isPresentWordName, presentWordCount, presentWordName,
 } from '../codegen-utils.zena';
@@ -8658,11 +8658,15 @@ export final class FunctionLowerer {
     if (assign.operator == null) {
       value = this.#lowerExpressionCtx(assign.value, fieldVt);
     } else {
+      let readFirst = this.#memberSiteStart(receiverCt, member, false);
       let fieldRefRead = this.b.addRef(new IrRefField(target.owner, fieldName));
       let readVt = this.#exprValType(member);
       let current = this.b.emit(IrOp.struct_get, readVt, receiver, fieldRefRead);
+      this.#noteMemberSite(readFirst, member, receiverCt, false, receiver, -1, current);
       value = this.#combineCompound(current, assign, member as Expression);
     }
+    let first = this.#memberSiteStart(receiverCt, member, true);
+    let stored = value;
     // Conform, not just check: a non-null field takes narrowed and
     // `as`-cast nullable values whose re-assert the consumers own
     // (lowerAs passes same-target values through raw).
@@ -8698,6 +8702,7 @@ export final class FunctionLowerer {
     }
     let pairIdx = this.b.pushExtra(this.#twoValues(receiver, value));
     this.b.emitVoid(IrOp.struct_set, pairIdx, fieldRef);
+    this.#noteMemberSite(first, member, receiverCt, true, receiver, stored, value);
     return value;
   }
 
@@ -8766,7 +8771,6 @@ export final class FunctionLowerer {
     if (sig.params.length != 2 || sig.returns.length != 0) {
       this.#bail('setter shape');
     }
-    let recv = this.#conformReceiver(receiver, sig.params[0], 'setter receiver type');
     let valueVt = sig.params[1];
     this.#requireSupported(valueVt, 'setter param type');
     var value = -1;
@@ -8777,19 +8781,26 @@ export final class FunctionLowerer {
       if (gsig.returns.length != 1) {
         this.#bail('getter shape');
       }
+      let readFirst = this.#memberSiteStart(receiverCt, member, false);
+      let grecv = this.#conformReceiver(receiver, sig.params[0], 'setter receiver type');
       var current = if (getterVirtual) {
-        this.#lowerVtableCall(recv, vtInfoOpt as ClassCodegenInfo,
-            'get#' + propName, gsig, this.#oneArg(recv), gsig.returns[0])
+        this.#lowerVtableCall(grecv, vtInfoOpt as ClassCodegenInfo,
+            'get#' + propName, gsig, this.#oneArg(grecv), gsig.returns[0])
       } else {
         this.b.callFunc(this.b.addRef(new IrRefFunc(getter)),
-            this.#oneArg(recv), gsig.returns[0])
+            this.#oneArg(grecv), gsig.returns[0])
       };
       current = this.#reassertNonNull(current, this.#exprValType(member));
+      this.#noteMemberSite(readFirst, member, receiverCt, false, receiver, -1, current);
       value = this.#combineCompound(current, assign, member as Expression);
     }
     if (!isValSubtype(this.#valueType(value), valueVt)) {
       this.#failConformance(value, valueVt, 'setter value type');
     }
+    // The receiver is re-asserted here, after the value, so that the
+    // write's own instructions follow the value's as a field write's do.
+    let first = this.#memberSiteStart(receiverCt, member, true);
+    let recv = this.#conformReceiver(receiver, sig.params[0], 'setter receiver type');
     let args = growable<i32>([recv, value]);
     if (setterVirtual) {
       this.#lowerVtableCall(recv, vtInfoOpt as ClassCodegenInfo,
@@ -8797,6 +8808,7 @@ export final class FunctionLowerer {
     } else {
       this.b.callFunc(this.b.addRef(new IrRefFunc(setter)), args, null);
     }
+    this.#noteMemberSite(first, member, receiverCt, true, receiver, value, value);
     return value;
   }
 
@@ -8867,19 +8879,23 @@ export final class FunctionLowerer {
       if (gsig.returns.length != 1) {
         this.#bail('getter shape');
       }
+      let readFirst = this.#memberSiteStart(receiverCt, member, false);
       let grecv = this.#conformReceiver(receiver, gsig.params[0],
           'setter receiver type');
       var current = this.#lowerVtableCall(grecv, info,
           'get#' + propName, gsig, this.#oneArg(grecv), gsig.returns[0]);
       current = this.#reassertNonNull(current, this.#exprValType(member));
+      this.#noteMemberSite(readFirst, member, receiverCt, false, receiver, -1, current);
       value = this.#combineCompound(current, assign, member as Expression);
     }
     if (!isValSubtype(this.#valueType(value), valueVt)) {
       this.#failConformance(value, valueVt, 'setter value type');
     }
+    let first = this.#memberSiteStart(receiverCt, member, true);
     let recv = this.#conformReceiver(receiver, sig.params[0], 'setter receiver type');
     let args = growable<i32>([recv, value]);
     this.#lowerVtableCall(recv, info, 'set#' + propName, sig, args, null);
+    this.#noteMemberSite(first, member, receiverCt, true, receiver, value, value);
     return value;
   }
 
@@ -9069,8 +9085,10 @@ export final class FunctionLowerer {
     if (!(fieldVt is ValTypeRefNull)) {
       this.#bail('nullish member assign type');
     }
+    let readFirst = this.#memberSiteStart(receiverCt, member, false);
     let readRef = this.b.addRef(new IrRefField(target.owner, fieldName));
     let current = this.b.emit(IrOp.struct_get, fieldVt, receiver, readRef);
+    this.#noteMemberSite(readFirst, member, receiverCt, false, receiver, -1, current);
     let resultVt = this.#exprValType(assign as Expression);
     let isNull = this.b.emit(IrOp.ref_is_null, new ValTypeI32(), current, -1);
     let writeB = this.b.newBlock();
@@ -9086,10 +9104,13 @@ export final class FunctionLowerer {
     this.b.br(merge, this.#oneArg(keep));
     this.b.switchTo(writeB);
     var rhs = this.#lowerExpressionCtx(assign.value, fieldVt);
+    let writeFirst = this.#memberSiteStart(receiverCt, member, true);
+    let written = rhs;
     rhs = this.#conformToSlot(rhs, fieldVt, 'member write type');
     let writeRef = this.b.addRef(new IrRefField(target.owner, fieldName));
     let pairIdx = this.b.pushExtra(this.#twoValues(receiver, rhs));
     this.b.emitVoid(IrOp.struct_set, pairIdx, writeRef);
+    this.#noteMemberSite(writeFirst, member, receiverCt, true, receiver, written, rhs);
     let stored = this.#conformToSlot(rhs, resultVt, 'nullish member value');
     this.b.br(merge, this.#oneArg(stored));
     this.b.switchTo(merge);
@@ -9486,6 +9507,50 @@ export final class FunctionLowerer {
       this.#bail('member receiver kind');
     }
     let receiverCt = this.#receiverClass(receiver, member);
+    let first = this.#memberSiteStart(receiverCt, member, false);
+    let result = this.#lowerClassMemberRead(member, receiver, receiverCt);
+    this.#noteMemberSite(first, member, receiverCt, false, receiver, -1, result);
+    return result;
+  }
+
+  /**
+   * The id the next instruction gets, when an access of `member` on a
+   * value of `ct` is one a client's subclass could resolve differently
+   * and the body records it (`IrSources.members`); otherwise -1. The
+   * receiver, and the value a write stores, are made before it.
+   */
+  #memberSiteStart(ct: ClassType, member: MemberExpression, isWrite: boolean): i32 {
+    let world = this.wasm.openWorld;
+    if (world == null || this.b.body.sources == null) {
+      return -1;
+    }
+    if (!world.isOpenMember(ct, accessKeyOf(this.func.model, member), isWrite)) {
+      return -1;
+    }
+    return this.b.body.instCount();
+  }
+
+  /**
+   * Records the access that `#memberSiteStart` returned `first` for,
+   * whose instructions are the ones made since.
+   */
+  #noteMemberSite(first: i32, member: MemberExpression, ct: ClassType,
+      isWrite: boolean, receiver: i32, value: i32, result: i32): void {
+    if (first < 0) {
+      return;
+    }
+    let sources = this.b.body.sources as IrSources;
+    sources.members.push(new IrMemberSite(member, ct, isWrite, receiver,
+        value, result, first, this.b.body.instCount() - 1));
+  }
+
+  /**
+   * A member read on a class-typed receiver, resolved against the classes
+   * of the compile: a field read, a direct call of a getter, or a call
+   * through the vtable when a subclass overrides it.
+   */
+  #lowerClassMemberRead(member: MemberExpression, receiver: i32,
+      receiverCt: ClassType): i32 {
     let target = this.#resolveMemberTarget(member, receiverCt);
     let receiverVt = this.#valueType(receiver);
     // The receiver value must actually be (a subtype of) the struct the

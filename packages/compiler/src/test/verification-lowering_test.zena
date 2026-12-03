@@ -9,7 +9,7 @@ import { suite, test } from 'zena:test';
 import { equal, isTrue, isFalse } from 'zena:assert';
 import { compileForVerification, LibraryRoots } from '../lib/codegen/verification.zena';
 import {
-  IrBody, IrClauseCheck, IrOp, IrRefFunc, LoweredBodySink,
+  IrBody, IrClauseCheck, IrMemberSite, IrOp, IrRefFunc, LoweredBodySink,
 } from '../lib/codegen/ir/ir.zena';
 import { HashMap, HashSet } from 'zena:collections';
 import { growable } from 'zena:core';
@@ -97,6 +97,20 @@ final class Collector implements LoweredBodySink {
       throw new Error(`${name} arrived ${found.length} times; received:${received}`);
     }
     return found[0].body;
+  }
+
+  /** The one body received for the method `name`; fails when there is not exactly one. */
+  onlyMethod(name: String): IrBody {
+    let found = new Array<IrBody>();
+    for (let entry in this.bodies) {
+      if (entry.func.methodName == name) {
+        found.push(entry.body);
+      }
+    }
+    if (found.length != 1) {
+      throw new Error(`${name} arrived ${found.length} times; received:${this.listed()}`);
+    }
+    return found[0];
   }
 }
 
@@ -228,6 +242,156 @@ function accountPackages() {
 /** A compiler that knows `acct`. */
 function accountPackage() {
   return makeStdlibCompiler(accountHost(), accountPackages());
+}
+
+/**
+ * Every body lowered for a closed package, `bank`, whose one public
+ * library is `source`, compiled as `zena verify` compiles a package.
+ */
+async function loweredPackage(source: String): Future<Collector> {
+  let host = new PlainHost();
+  host.addFile('pkgs/bank/accounts.zena', source);
+  let exports: HashMap<String, ModuleExport> = {'accounts' => new ModuleExport(null)};
+  let packages: HashMap<String, PackageConfig> = {
+    'bank' => new PackageConfig('pkgs/bank', exports),
+  };
+  let check = (await makeStdlibCompiler(host, packages).checkPackage(
+      {package: 'bank', targets: growable(['core'])}))[0];
+  let errors = errorDiagnostics(check.checked.diagnostics);
+  if (errors.length > 0) {
+    throw new Error(`the fixture does not compile: ${errors[0].message}`);
+  }
+  let collector = new Collector();
+  compileForVerification(check.program(), 'core',
+      check.checked.sharedState.interner, collector,
+      new LibraryRoots(check.libraries, false, check.localDirectory));
+  return collector;
+}
+
+/** The bank's accounts, which a client can extend, and functions that use them. */
+let bankSource = `
+export class Account {
+  var balance: i32 = 0;
+}
+
+export function deposit(account: Account, amount: i32): void {
+  account.balance = account.balance + amount;
+}
+
+export function add(account: Account, amount: i32): void {
+  account.balance += amount;
+}
+`;
+
+/** Each member access recorded in `body`, as `read Account.balance`. */
+function sitesOf(body: IrBody) {
+  let sites = new Array<String>();
+  for (let site in sourcesOf(body).members) {
+    let kind = if (site.isWrite) 'write' else 'read';
+    sites.push(`${kind} ${site.receiverClass.name}.${site.member.property.name}`);
+  }
+  return sites;
+}
+
+/** `sites` as one line, for a failure message. */
+function joined(sites: GrowableArray<String>) {
+  var line = '';
+  for (let site in sites) {
+    line = if (line.isEmpty) site else `${line}, ${site}`;
+  }
+  return line;
+}
+
+/** Each value `inst` reads. */
+function operandsOf(body: IrBody, inst: i32) {
+  let operands = new Array<i32>();
+  body.appendValueOperands(inst, operands);
+  return operands;
+}
+
+/**
+ * Asserts what `IrMemberSite` promises: the receiver and a written
+ * value are made before the access, and of the values its
+ * instructions define, only its result is read after them.
+ */
+function expectSiteShape(body: IrBody, site: IrMemberSite) {
+  isTrue(site.receiver < site.first, 'the receiver is made before the access');
+  if (site.isWrite) {
+    isTrue(site.value < site.first, 'the value written is made before the access');
+  } else {
+    equal(site.value, -1);
+    isTrue(site.first <= site.result, "a read's result is made by the access");
+  }
+  isTrue(site.result <= site.last, 'the result is made by the end of the access');
+  for (var inst = site.last + 1; inst < body.instCount(); inst += 1) {
+    for (let operand in operandsOf(body, inst)) {
+      if (operand >= site.first && operand <= site.last) {
+        equal(operand, site.result, `instruction ${inst} reads a value inside the access`);
+      }
+    }
+  }
+}
+
+/** The instructions of `body` in no member site, in the order lowering made them. */
+function outsideSites(body: IrBody) {
+  let outside = new Array<i32>();
+  let sites = sourcesOf(body).members;
+  for (var inst = 0; inst < body.instCount(); inst += 1) {
+    var inside = false;
+    for (let site in sites) {
+      if (inst >= site.first && inst <= site.last) {
+        inside = true;
+      }
+    }
+    if (!inside) {
+      outside.push(inst);
+    }
+  }
+  return outside;
+}
+
+/**
+ * Asserts that `a` and `b` are one body outside their member sites: the
+ * same instructions in the same order, reading the same values, where a
+ * site's result stands for the same site's result in the other body.
+ */
+function expectSameOutsideSites(a: IrBody, b: IrBody) {
+  let sitesA = sourcesOf(a).members;
+  let sitesB = sourcesOf(b).members;
+  equal(sitesA.length, sitesB.length);
+  let toB = new HashMap<i32, i32>();
+  for (var index = 0; index < sitesA.length; index += 1) {
+    toB[sitesA[index].result] = sitesB[index].result;
+  }
+  let outsideA = outsideSites(a);
+  let outsideB = outsideSites(b);
+  equal(outsideA.length, outsideB.length);
+  for (var index = 0; index < outsideA.length; index += 1) {
+    let instA = outsideA[index];
+    let instB = outsideB[index];
+    equal(a.op(instA) as i32, b.op(instB) as i32);
+    if (a.op(instA) == IrOp.const_i32) {
+      equal(a.a[instA], b.a[instB]);
+    }
+    let operandsA = operandsOf(a, instA);
+    let operandsB = operandsOf(b, instB);
+    equal(operandsA.length, operandsB.length);
+    for (var operand = 0; operand < operandsA.length; operand += 1) {
+      equal(toB.get(operandsA[operand]) ?? -1, operandsB[operand],
+          `instruction ${instA} reads another value`);
+    }
+    toB[instA] = instB;
+  }
+}
+
+/** Whether an instruction from `first` to `last` of `body` is an `op`. */
+function makes(body: IrBody, first: i32, last: i32, op: IrOp) {
+  for (var inst = first; inst <= last; inst += 1) {
+    if (body.op(inst) == op) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function sourcesOf(body: IrBody) {
@@ -875,5 +1039,132 @@ export function run(): i32 {
 }
 `);
     collector.only('isPositive');
+  });
+
+  test("records each access of a member a client's subclass could override", async () => {
+    let collector = await loweredPackage(bankSource);
+    let deposit = collector.only('deposit');
+    equal(joined(sitesOf(deposit)), 'read Account.balance, write Account.balance');
+    let sites = sourcesOf(deposit).members;
+    for (let site in sites) {
+      expectSiteShape(deposit, site);
+    }
+    // In this compile no subclass overrides `balance`, so the read is a
+    // field read, and the sum of it and `amount` is what the write stores.
+    let read = sites[0];
+    isTrue(makes(deposit, read.first, read.last, IrOp.struct_get), 'the read is a field read');
+    let write = sites[1];
+    equal(write.receiver, read.receiver);
+    isTrue(operandsOf(deposit, write.value).contains(read.result),
+        'the value written is computed from the value read');
+
+    // A compound assignment is a read, the operation, then a write.
+    let add = collector.only('add');
+    equal(joined(sitesOf(add)), 'read Account.balance, write Account.balance');
+    for (let site in sourcesOf(add).members) {
+      expectSiteShape(add, site);
+    }
+  });
+
+  test("records no access a client's subclass cannot change", async () => {
+    let collector = await loweredPackage(`
+import { Box } from 'zena:core';
+
+export class Account {
+  var balance: i32 = 0;
+  var #fees: i32 = 0;
+  var(#count) count: i32 = 0;
+  var #level: i32 = 0;
+
+  final level: i32 {
+    get {
+      return this.#level;
+    }
+  }
+
+  charge(amount: i32): void {
+    this.#fees = this.#fees + amount;
+    this.#count = this.count + 1;
+  }
+}
+
+export function levelOf(account: Account): i32 {
+  return account.level;
+}
+
+export final class Tally {
+  var total: i32 = 0;
+}
+
+export function tally(t: Tally): void {
+  t.total = t.total + 1;
+}
+
+class Hidden {
+  var size: i32 = 0;
+}
+
+export function grow(): i32 {
+  let hidden = new Hidden();
+  hidden.size = hidden.size + 1;
+  return hidden.size;
+}
+
+export function unbox(box: Box<i32>): i32 {
+  return box.value;
+}
+`);
+    // A `#` member and a private setter: only the public getter of
+    // `count` can be overridden.
+    equal(joined(sitesOf(collector.onlyMethod('charge'))), 'read Account.count');
+    // A final accessor, a final class, and a class no client can name.
+    equal(sitesOf(collector.only('levelOf')).length, 0);
+    equal(sitesOf(collector.only('tally')).length, 0);
+    equal(sitesOf(collector.only('grow')).length, 0);
+    // A class of another package is open unless it cannot be extended.
+    equal(joined(sitesOf(collector.only('unbox'))), 'read Box.value');
+  });
+
+  test('a subclass changes an access only inside its recorded instructions', async () => {
+    let plain = await loweredPackage(bankSource);
+    // The same package, with a subclass that overrides `balance`.
+    let overridden = await loweredPackage(`${bankSource}
+export class FeeAccount extends Account {
+  var #held: i32 = 0;
+
+  balance: i32 {
+    get {
+      return this.#held;
+    }
+    set(value) {
+      this.#held = value - 1;
+    }
+  }
+}
+`);
+    for (let name in ['deposit', 'add']) {
+      let before = plain.only(name);
+      let after = overridden.only(name);
+      // Here the accesses dispatch through the vtable.
+      for (let site in sourcesOf(after).members) {
+        expectSiteShape(after, site);
+        isTrue(makes(after, site.first, site.last, IrOp.call_ref),
+            `${name}: an access calls the subclass's accessor`);
+      }
+      expectSameOutsideSites(before, after);
+    }
+  });
+
+  test("a program's compile records no member access", async () => {
+    let collector = await lowered(`${bankSource}
+export function open(): i32 {
+  let account = new Account();
+  deposit(account, 2);
+  return account.balance;
+}
+`);
+    for (let name in ['deposit', 'add', 'open']) {
+      equal(sitesOf(collector.only(name)).length, 0);
+    }
   });
 });

@@ -1,20 +1,22 @@
 # Library proofs
 
-Status: **Partly built.** The library compile's roots are: a package is
-checked on each of its targets (`Compiler.checkPackage`), and
-reachability starts from its public API (`LibraryRoots`,
-`CompileSession.compilePackageForVerification`). Open operations and
-stand-in type arguments are not, so the ZIR the verifier reads
+Status: **Partly built.** A package is checked on each of its targets
+(`Compiler.checkPackage`), and reachability starts from its public API
+(`LibraryRoots`, `CompileSession.compilePackageForVerification`). Of
+the open operations, member reads and writes are recorded
+(`IrSources.members`). Calls, `==` and `hashCode`, type tests, record
+reads and the operations on a type parameter are not, and neither are
+stand-in type arguments, so the ZIR the verifier reads
 (`compileForVerification`, [ir.md](./ir.md) §4.2) still depends on the
-program in the ways [Background](#background) describes. Of
-reachability summaries, the part #1312 made is built.
+program in those ways. The verifier does not read the member records
+yet. Of reachability summaries, the part #1312 made is built.
 
 A package's author should be able to run `zena verify` once and have
 its proofs hold in every program that uses the package, so that the
 package manager can mark a package as verified. This document describes
 the compile that makes such proofs possible: which functions it
-lowers, how its ZIR leaves open what depends on the program, and how
-generic code is proved for every type argument. It also describes the
+lowers, how its ZIR marks what depends on the program, and how generic
+code is proved for every type argument. It also describes the
 per-library part of reachability analysis that every compile can share.
 
 Ordinary builds do not change. What they keep and how they lower it
@@ -73,8 +75,9 @@ differences:
 
 - RTA starts from the library's public API instead of from `main`
   ([Roots](#roots)).
-- Where lowering would decide something from classes a client could
-  add, it emits an open operation instead ([Open operations](#open-operations)).
+- Where lowering decides something from classes a client could add, it
+  records the decision as an open operation
+  ([Open operations](#open-operations)).
 - The public API's type parameters are specialized with stand-ins,
   one for each way a type argument can be represented
   ([Stand-in type arguments](#stand-in-type-arguments)).
@@ -136,10 +139,19 @@ outside this compile can extend it:
   name it: no library of the public API declares or re-exports it.
 
 Every other class is **open**, whichever package declares it. A
-function here that takes a `GrowableArray<i32>` reads members of a
-standard library class that a program can extend and pass in. A class
-of a dependency is open or closed by the same rule applied to the
-dependency's public API.
+function here that takes a `Box<i32>` reads members of a standard
+library class that a program can extend and pass in. A class of a
+dependency is open unless it cannot be extended at all: one that the
+dependency's public API does not name appears only in the dependency's
+own code, which is proved with that package.
+
+For named libraries (`zena verify <paths>`), the compile's own
+libraries are the named ones. A class one of them declares and does not
+export is closed; a class of any other library is open unless it cannot
+be extended.
+
+`OpenWorld` (`codegen/open-world.zena`) answers these questions for
+lowering.
 
 Mixins and interfaces follow the same rule. An exported mixin is open:
 a program applies it to its own class, which can override the mixin's
@@ -188,23 +200,53 @@ tables RTA builds from the program's classes and record shapes:
 | does this class implement the interface `x is I` names | the interface type-test tables (`typeTestSlots`)  |
 | which record shapes reach a value of this record type  | the record dispatch tables (`findRecordDispatch`) |
 
-In the library compile, where the answer concerns an open class, an
-open member, an open interface or a type parameter, lowering emits an
-operation that leaves it open:
+In the library compile, lowering answers each question from the
+compile's classes, as it does in any build. Where the answer concerns
+an open class, an open member, an open interface or a type parameter,
+it also records the operation in `IrSources`: the values the operation
+reads and makes, and the instructions lowering made for it. A program
+with another subclass can make other instructions there, and lowers
+the rest of the body the same way. So the verifier reads a recorded
+operation by its meaning, below, and every other instruction as it is.
 
-| open operation                                                                         | what the verifier takes it to mean                                                                        |
-| -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| read or write an open member of a value of an open class                               | the field, or a call of an accessor a subclass declares, known by the member's declaration                |
-| call an open method of a value of an open class, or a method through an open interface | a call known by the clauses and the write bound (`readonly`) of the declaration the call names            |
-| `==` or `hashCode` on a value of an open class or of type `T`                          | a call of the `operator ==` or `hashCode` of the value's class, or identity when that class declares none |
-| `is` and `as` against an interface, or involving `T`                                   | a test of the value's class                                                                               |
-| read a field of a record through a wider record type                                   | the field's value                                                                                         |
-| `toString`, a template literal or `match` on a value of type `T`                       | as its declaration says, or nothing known                                                                 |
+| open operation                                                                         | recorded as    | what the verifier takes it to mean                                                                        |
+| -------------------------------------------------------------------------------------- | -------------- | --------------------------------------------------------------------------------------------------------- |
+| read or write an open member of a value of an open class                               | `IrMemberSite` | the field, or a call of an accessor a subclass declares, known by the member's declaration                |
+| call an open method of a value of an open class, or a method through an open interface | not yet        | a call known by the clauses and the write bound (`readonly`) of the declaration the call names            |
+| `==` or `hashCode` on a value of an open class or of type `T`                          | not yet        | a call of the `operator ==` or `hashCode` of the value's class, or identity when that class declares none |
+| `is` and `as` against an interface, or involving `T`                                   | not yet        | a test of the value's class                                                                               |
+| read a field of a record through a wider record type                                   | not yet        | the field's value                                                                                         |
+| `toString`, a template literal or `match` on a value of type `T`                       | not yet        | as its declaration says, or nothing known                                                                 |
 
 Each operation's meaning is written once, in [ir.md](./ir.md), when it
-is built, with the list of resolutions it can have in some program; the
-verifier's reading has to hold for each of them, and the resolver
-produces one of them.
+is built, with the ways a program can lower it; the verifier's reading
+has to hold for each of them.
+
+Take `deposit` from [Background](#background). Its
+`a.balance = a.balance + amount` is recorded as two member sites: a
+read, whose result is the balance, and a write, whose value is the sum.
+In this compile the read is a `struct_get`; in a program with the
+fee-keeping subclass it is a call through the vtable, and only the
+instructions inside the site differ. A compound assignment,
+`a.balance += amount`, is a read site, the addition, then a write site.
+
+A proof that reads the records holds in every program when two things
+are true:
+
+- every decision lowering makes from the program's classes is made
+  inside a recorded operation's instructions. That is what the audit
+  below establishes;
+- a recorded operation's instructions read only values made before
+  them, the receiver and a written value, and only the operation's
+  result is read after them. So the verifier can set the instructions
+  aside and take the result from the operation's meaning.
+
+`verification-lowering_test.zena` checks both for member sites. It
+compiles a package with and without a subclass that overrides a
+member, and compares the two bodies of each function outside the
+recorded instructions, instruction for instruction.
+
+Recording changes no instruction, so ordinary builds are unchanged.
 
 A read of an open member and an `==` or `hashCode` on an open class
 can run code a client wrote. The language bounds what that code may
@@ -220,25 +262,35 @@ such a subclass ([verifier.md](./verifier.md), "A verified package").
 
 These lists are where an audit starts, not its result. Lowering reads
 about sixty members of the `WasmModule` that RTA fills in, and each one
-whose answer depends on classes or shapes a client can add has to
-become an open operation, or be shown not to matter, before the library
-compile relies on it. One candidate not yet checked: anything lowering
-decides from a class never being constructed in the program, such as a
-type test it folds to false.
+whose answer depends on classes or shapes a client can add has to be
+recorded, or be shown not to matter, before the library compile relies
+on it. For member reads and writes the audit found:
 
-An ordinary build asks the same `LoweringContext` query and emits the
-answer as it does now. A **resolution check** keeps the two forms
-equal: in check mode a compile lowers each body with the operations
-open, resolves each operation with the compile's own answer, and
-compares the result with the body as the ordinary build lowers it,
-instruction for instruction. The self-compile and the execution tests
-run in check mode, as template ZIR's `ZENA_TEMPLATE_CHECK=1` does. So
-what the verifier proves and what a program runs differ only in these
-operations, and each resolution is compared with the lowering that
-runs on every build of the compiler.
+- A read of a class member goes through `#lowerMemberReadOn`, from a
+  plain read, an optional chain and a call of a field that holds a
+  function. A write goes through `#lowerMemberAssign` and its field,
+  setter and dispatching forms, or through `#lowerMemberNullishAssign`
+  for `??=`. Each records the access. A `super` access, an extension
+  class's member and a static member are resolved without the
+  program's subclasses.
+- A class pattern (`case Account {balance}`) reads the field of each
+  property's name and never asks about subclasses, so it lowers alike
+  in every program. In every program it also ignores an accessor,
+  which is a bug (#1466); its fix should read through
+  `#lowerMemberReadOn`, which records the access.
+- `??=` on a member lowers only as a field read and write, and fails to
+  compile where a subclass overrides the member (#1465).
+- A read that moves an owner field out (ownership.md, "Affine fields")
+  also leaves null in the field, inside the read's instructions. A
+  subclass's getter would leave the field as it is. A proof that reads
+  such a site as a plain read is not yet sound.
 
-The operations land one question at a time, each with its resolution,
-its meaning in `ir.md`, its check, and the verifier's support for it.
+Not checked yet: anything lowering decides from a class never being
+constructed in the program, such as a type test it folds to false.
+
+The operations land one question at a time, each with its record, its
+meaning in `ir.md`, a test that compares a body across programs, and
+the verifier's support for it.
 
 ### Clauses without a body
 
@@ -301,12 +353,16 @@ rooted at the package's public API.
 ### Soundness
 
 A proof of a body in the library compile holds in a program `P` when
-`P`'s lowering of the same function differs from it only by resolving
-its open operations and by replacing stand-ins with `P`'s type
+`P`'s lowering of the same function differs from it only inside its
+recorded open operations and by replacing stand-ins with `P`'s type
 arguments of the same pin.
 
-- **Resolving open operations**: the resolution check compares the two
-  for every function it runs on.
+- **Open operations**: the verifier reads each by a meaning that holds
+  for every way a program can lower it. That bodies differ only inside
+  the operations rests on the audit, and a test compares a body across
+  two programs for each kind of operation. No check runs on every
+  build ([Alternatives considered](#alternatives-considered) has one
+  that would).
 - **Replacing a stand-in**: lowering treats a stand-in as any class of
   its pin, and template ZIR's check mode shows, for the methods of
   generic classes, that the members of a family lower alike up to the
@@ -380,10 +436,10 @@ Two tracks that do not depend on each other:
 1. **Proofs.**
    1. RTA from a set of roots: a package's public API, or every
       function of named libraries.
-   2. Open operations, one question at a time, each with its
-      resolution, check and meaning, in the order the verifier needs
-      them. Member reads and writes come first, since `deposit` needs
-      them; then calls, for their write bound, with the clauses of
+   2. Open operations, one question at a time, each with its record,
+      meaning and test, in the order the verifier needs them. Member
+      reads and writes come first, since `deposit` needs them (built);
+      then calls, for their write bound, with the clauses of
       declarations without a body and inherited clauses (after #929).
    3. Stand-in type arguments, and the template check extended to
       generic functions.
@@ -421,11 +477,24 @@ would make a proof that holds for one program only, silently. Rejected
 for the same reason the verifier reads recorded clause checks instead
 of recognizing them.
 
-**Resolving open operations in every build.** Every compile would
-lower with the operations open and resolve them in a pass afterwards,
-so the test suite would run the open form directly. It costs a pass
-over every body in every build; the resolution check gives the same
-guarantee on the compiler's own builds.
+**Open operations as instructions.** In the library compile, lowering
+would emit a new instruction for each open operation, and a resolver
+would turn it into the instructions an ordinary build makes. A check
+mode would lower each body both ways and compare them on every build
+of the compiler, as template ZIR's `ZENA_TEMPLATE_CHECK=1` does, so
+nothing would rest on an audit. It needs an instruction and a resolver
+for each question, and a second lowering of every body in check mode.
+A record around the instructions lowering already makes gives the
+verifier the same information and changes no build. If the audit
+misses decisions, a check can still be added: lower each body of the
+library compile once more with every recorded operation made in its
+dispatching form, and compare the two outside the records, as the test
+does.
+
+**Resolving open operations in every build.** With open operations as
+instructions, every compile would lower with them and resolve them in
+a pass afterwards, so the test suite would run the open form directly.
+It costs a pass over every body in every build.
 
 ## Open questions
 
