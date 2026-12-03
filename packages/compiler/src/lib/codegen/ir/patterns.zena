@@ -36,7 +36,7 @@ import {
   LoweringContext, ZirUnsupported, noValues, oneValue, twoValues,
 } from './lowering-context.zena';
 import { lowerBigIntLiteral, lowerStringLiteral } from './templates.zena';
-import { bindTupleWithRest, inlineMembersMatching, lowerExpr, recordRestValue, repackRecordUnion, tupleRestIndexOf, unboxTuples } from './lowering.zena';
+import { bindTupleWithRest, inlineMembersMatching, lowerExpr, readClassMember, recordRestValue, repackRecordUnion, tupleRestIndexOf, unboxTuples } from './lowering.zena';
 
 
 /** Bail with the lowering-side message shape (reason @function). */
@@ -733,21 +733,15 @@ export let lowerPatternTest = (cx: LoweringContext, pattern: Node,
       let castVt = new ValTypeRef(st) as ValType;
       var casted = -1;
       for (let prop in cp.properties) {
-        // Streaming parity on both filters: irrefutable property
-        // patterns contribute no test, and properties without a
-        // physical struct field are skipped.
+        // An irrefutable property pattern contributes no test. A
+        // property reads as `.` reads it, accessor or field.
         if (patternRefutable(cx, prop.value)) {
-          let fieldIdx = st.fieldIndexByName(prop.name.name);
-          if (fieldIdx >= 0) {
-            if (casted < 0) {
-              casted = cx.b.emit(IrOp.ref_cast, castVt, value,
-                  cx.b.internType(castVt));
-            }
-            let fieldRef = cx.b.addRef(new IrRefField(st, prop.name.name));
-            let fieldVal = cx.b.emit(
-                IrOp.struct_get, st.fields[fieldIdx].type, casted, fieldRef);
-            lowerPatternTest(cx, prop.value, fieldVal, failB);
+          if (casted < 0) {
+            casted = cx.b.emit(IrOp.ref_cast, castVt, value,
+                cx.b.internType(castVt));
           }
+          let propValue = readClassMember(cx, prop, prop.name.name, casted, ct as ClassType);
+          lowerPatternTest(cx, prop.value, propValue, failB);
         }
       }
     }
@@ -1012,17 +1006,12 @@ export let lowerPatternBindings = (cx: LoweringContext, pattern: Node,
       var casted = -1;
       for (let prop in cp.properties) {
         if (patternBinds(cx, prop.value)) {
-          let fieldIdx = st.fieldIndexByName(prop.name.name);
-          if (fieldIdx >= 0) {
-            if (casted < 0) {
-              casted = cx.b.emit(IrOp.ref_cast, castVt, value,
-                  cx.b.internType(castVt));
-            }
-            let fieldRef = cx.b.addRef(new IrRefField(st, prop.name.name));
-            let fieldVal = cx.b.emit(
-                IrOp.struct_get, st.fields[fieldIdx].type, casted, fieldRef);
-            lowerPatternBindings(cx, prop.value, fieldVal);
+          if (casted < 0) {
+            casted = cx.b.emit(IrOp.ref_cast, castVt, value,
+                cx.b.internType(castVt));
           }
+          let propValue = readClassMember(cx, prop, prop.name.name, casted, ct as ClassType);
+          lowerPatternBindings(cx, prop.value, propValue);
         }
       }
     }
@@ -1082,7 +1071,7 @@ export let lowerPatternBindings = (cx: LoweringContext, pattern: Node,
           if (dispatchOpt != null) {
             bindRecordProp(cx, dispatchOpt, recOpt, prop, recordValue);
           } else {
-            let read = cx.objectPropertyRead(prop.name.name, recordValue);
+            let read = cx.objectPropertyRead(prop, prop.name.name, recordValue);
             lowerPatternBindings(cx, prop.value, read);
           }
         }
