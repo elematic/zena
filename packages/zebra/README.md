@@ -81,18 +81,19 @@ Zena packages configure scripts and filesets directly in `zena-package.json`. No
 - **Services**: Scripts with `"service": true` or `"service": {"readyWhen": {"lineMatches": "..."}}` start on demand when a dependent executes, wait for readiness when configured, are shared across dependents, and are stopped as a Unix process group (`SIGTERM` then `SIGKILL`) when dependents finish. Invoking a service directly as the top-level target runs its dependencies and streams the service in the foreground.
 - **Wireit fallback**: When a package directory has no `zebra.json` and no `"scripts"` block in `zena-package.json`, Zebra falls back to `package.json` Wireit scripts while still serving filesets from `zena-package.json`. Dependencies can cross freely between `zena-package.json`, `zebra.json`, and `package.json` packages.
 
-## Cache Layout (`.zebra/`)
+## Cache Layout (`.zebra/` and Shared Worktree Cache)
 
-Each package's `<pkg>/.zebra/` directory stores:
+Per-checkout state stays inside the workspace so each checkout or Git worktree tracks its own working tree independently:
 
-- `state.json` — freshness records for that package's scripts (the last cache key and output manifest). A run that finds one it cannot read prints a warning naming it and goes on without its records, so those scripts are restored from the cache or run again.
-- `cache/<key>.json` — cache key to output manifest.
-- `blobs/` — content-addressed output bytes (`sha256`).
+- `<pkg>/.zebra/state.json` — freshness records for that package's scripts (the last cache key and output manifest). A run that finds one it cannot read prints a warning naming it and goes on without its records, so those scripts are restored from the cache or run again.
+- `<root>/.zebra/hashes.json` — the `(mtime, size)` to `sha256` file hash memo shared across packages (with a 20ms racy-timestamp guard).
+- `<root>/.zebra/plans/<hash>.plan` — `stat`-verified cached `ScriptConfig` closures keyed by target entry.
 
-The workspace root's `.zebra/` directory stores:
+Content-addressed cache entries (`blobs/sha256-<hex>` and per-step manifests `steps/<sha256(step)>/cache/<key>.json`) are shared across linked Git worktrees automatically:
 
-- `hashes.json` — the `(mtime, size)` to `sha256` file hash memo shared across packages (with a 20ms racy-timestamp guard).
-- `plans/<hash>.plan` — `stat`-verified cached `ScriptConfig` closures keyed by target entry.
+1. If `ZEBRA_CACHE_DIR` is set, Zebra stores shared blobs and manifests there.
+2. Otherwise, in a Git repository or linked worktree, Zebra resolves the Git common directory (`<root>/.git` or `<gitdir>/commondir`) and uses `<git-common-dir>/zebra-cache/`.
+3. Outside Git (or when the common directory is inaccessible), Zebra falls back to per-package `<pkg>/.zebra/cache/<key>.json` and `<pkg>/.zebra/blobs/`.
 
 A dependency contributes the digest of its _outputs_ to dependents' cache keys rather than its input fingerprint, giving early cutoff when a dependency reruns and produces identical outputs.
 

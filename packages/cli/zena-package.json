@@ -62,8 +62,20 @@
       ]
     },
     "build:binary": {
-      "#": "The host binary. Two scripts for one build: `build:cargo` declares no inputs, so wireit never calls it fresh and cargo is always consulted — cargo tracks its own inputs better than a `files` list could, and a no-op is a quarter of a second. This one names the binary cargo produced as an *input*, so its fingerprint changes exactly when the binary does, and that is what dependents inherit. `cascade: false` keeps `build:cargo`'s own fingerprint out: a script with no `files` is not `fullyTracked`, and wireit propagates that to everything downstream, where nothing can ever be fresh. Hashing the binary also makes freshness imply the binary exists, so a cache hit against an empty target dir cannot leave the scripts that run it failing with exit 127.",
-      "files": ["../../target/release/zena"],
+      "#": "The host binary. `build:cargo` declares no inputs so it always runs (`cargo build --release -p zena`, ~0.25s when warm), guaranteeing target/release/zena exists on disk. This step fingerprints the Rust sources rather than target/release/zena's bytes — the compiled binary embeds worktree-specific paths (Nix RPATH, Cranelift OUT_DIR, CARGO_MANIFEST_DIR), which would otherwise give every git worktree a distinct fingerprint and bust downstream Zebra cache keys across worktrees.",
+      "files": [
+        "Cargo.toml",
+        "build.rs",
+        "src/**/*.rs",
+        "../runtime-wasmtime/Cargo.toml",
+        "../runtime-wasmtime/src/**/*.rs",
+        "../runtime-wasmtime/wit/**/*.wit",
+        "../workspace-hack/Cargo.toml",
+        "../workspace-hack/build.rs",
+        "../stdlib/zena/host-wit/*.wit",
+        "../../Cargo.toml",
+        "../../Cargo.lock"
+      ],
       "dependencies": [
         {
           "script": "build:cargo",

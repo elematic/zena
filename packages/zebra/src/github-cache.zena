@@ -2,7 +2,7 @@ import {Future} from 'zena:async';
 import {getEnv} from 'zena:cli';
 import {HashSet} from 'zena:collections';
 import {StringBuilder} from 'zena:core';
-import {sha256Hex, sha256HexOfString} from 'zena:crypto';
+import {sha256Hex, sha256HexOfString, toHex} from 'zena:crypto';
 import {base64} from 'zena:encoding';
 import {fetch} from 'zena:fetch';
 import {
@@ -16,6 +16,7 @@ import {
 } from 'zena:fs';
 import {JsonBuilder, JsonObject, parseJson} from 'zena:json';
 import {runWith} from 'zena:process';
+import {randomBytes} from 'zena:random';
 import {timeout} from 'zena:task';
 import {milliseconds} from 'zena:time';
 import {EncodeSet, URL, percentEncode} from 'zena:url';
@@ -28,9 +29,9 @@ import {
   blobName,
   hasVolatileEntry,
   isFileEntry,
-  stateDirOf,
+  stepCacheKeyDir,
 } from './disk-cache.zena';
-import {ensureDir, removeTreeIfExists, withRoot} from './fs-util.zena';
+import {ensureDir, ensureParentDir, removeTreeIfExists} from './fs-util.zena';
 import {manifestFromJson, manifestToJson} from './state-json.zena';
 import {ConfigError} from './wireit-config.zena';
 
@@ -405,6 +406,7 @@ export class GitHubActionsCache implements StepCache {
   #local: DiskCache;
   #config: GitHubCacheConfig;
   #onWarning: ((message: String) => void)?;
+  #nonce: String;
   var #serviceIsDown = false;
   var #nextTempId = 0;
 
@@ -416,7 +418,8 @@ export class GitHubActionsCache implements StepCache {
   ) : #root = root,
       #local = local,
       #config = config,
-      #onWarning = onWarning;
+      #onWarning = onWarning,
+      #nonce = toHex(randomBytes(8));
 
   /** True once a service or rate-limit error has tripped the circuit breaker. */
   isServiceDown: boolean {
@@ -447,7 +450,7 @@ export class GitHubActionsCache implements StepCache {
   #nextTempToken(): String {
     let id = this.#nextTempId;
     this.#nextTempId = id + 1;
-    return i32ToString(id);
+    return `${this.#nonce}-${i32ToString(id)}`;
   }
 
   #warn(message: String) {
@@ -724,7 +727,7 @@ export class GitHubActionsCache implements StepCache {
       return null;
     }
 
-    let stateDir = withRoot(this.#root, stateDirOf(step.value));
+    let stagingRoot = this.#local.blobsBaseDir(step);
 
     // Zero-file manifests are uploaded as raw JSON arrays (`[...]`).
     if (payload[0] == (0x5b as u8)) {
@@ -739,8 +742,8 @@ export class GitHubActionsCache implements StepCache {
             return null;
           }
         }
-        await ensureDir(stateDir + '/cache');
-        let destManifest = `${stateDir}/cache/${key.value}.json`;
+        let destManifest = this.#local.manifestPath(step, key);
+        await ensureParentDir(destManifest);
         let tmpManifest = `${destManifest}.gh-${this.#nextTempToken()}`;
         await writeFile(tmpManifest, text);
         await rename(tmpManifest, destManifest);
@@ -762,7 +765,7 @@ export class GitHubActionsCache implements StepCache {
     }
 
     let tempDirName = `gh-tmp-${this.#nextTempToken()}`;
-    let tempDir = `${stateDir}/${tempDirName}`;
+    let tempDir = `${stagingRoot}/${tempDirName}`;
     let extractedDir = `${tempDir}/extracted`;
     try {
       await ensureDir(extractedDir);
@@ -811,15 +814,15 @@ export class GitHubActionsCache implements StepCache {
         uniqueBlobs.push(bName);
       }
 
-      await ensureDir(stateDir + '/blobs');
-      await ensureDir(stateDir + '/cache');
+      await ensureDir(`${stagingRoot}/blobs`);
+      await ensureDir(`${this.#local.manifestBaseDir(step)}/cache`);
       for (let bName in uniqueBlobs) {
-        let destBlob = `${stateDir}/blobs/${bName}`;
+        let destBlob = this.#local.blobPathByName(step, bName);
         if (!(await exists(destBlob))) {
           await rename(`${extractedDir}/blobs/${bName}`, destBlob);
         }
       }
-      let destManifest = `${stateDir}/cache/${key.value}.json`;
+      let destManifest = this.#local.manifestPath(step, key);
       await rename(extractedManifestPath, destManifest);
     } catch (e) {
       this.#warn(
@@ -862,28 +865,41 @@ export class GitHubActionsCache implements StepCache {
     if (uniqueBlobs.length == 0) {
       payload = manifestToJson(manifest).toBytes();
     } else {
-      let stateDir = withRoot(this.#root, stateDirOf(step.value));
+      let stagingRoot = this.#local.blobsBaseDir(step);
       let manifestRel = `cache/${key.value}.json`;
-      if (!(await isFile(`${stateDir}/${manifestRel}`))) {
+      if (!(await isFile(this.#local.manifestPath(step, key)))) {
         await this.#local.put(step, key, manifest);
       }
       let tempDirName = `gh-tmp-${this.#nextTempToken()}`;
-      let tempDir = `${stateDir}/${tempDirName}`;
+      let tempDir = `${stagingRoot}/${tempDirName}`;
       try {
         await ensureDir(tempDir);
         let listSb = new StringBuilder();
-        listSb.append(manifestRel);
-        listSb.appendByte(10);
+        let isShared = this.#local.cacheDir != null;
+        if (!isShared) {
+          listSb.append(manifestRel);
+          listSb.appendByte(10);
+        }
         for (let bName in uniqueBlobs) {
           listSb.append('blobs/');
           listSb.append(bName);
           listSb.appendByte(10);
         }
         await writeFile(`${tempDir}/files.txt`, listSb.toString());
-        let tarRes = await runWith(
-          ['tar', '-czf', `${tempDirName}/cache.tgz`, '-T', `${tempDirName}/files.txt`],
-          {cwd: stateDir},
-        );
+        let tarArgs = if (isShared)
+          [
+            'tar',
+            '-czf',
+            `${tempDirName}/cache.tgz`,
+            '-T',
+            `${tempDirName}/files.txt`,
+            '-C',
+            `steps/${stepCacheKeyDir(step.value)}`,
+            manifestRel,
+          ]
+        else
+          ['tar', '-czf', `${tempDirName}/cache.tgz`, '-T', `${tempDirName}/files.txt`];
+        let tarRes = await runWith(tarArgs, {cwd: stagingRoot});
         if (!tarRes.succeeded()) {
           this.#warn(
             `failed to package GitHub cache archive for "${step.value}": ${tarRes.stderr}`,

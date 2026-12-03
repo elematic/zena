@@ -42,7 +42,12 @@ import {
   planScripts,
 } from './builder.zena';
 import {Colors} from 'terminal/colors';
-import {DiskCache, TieredCache, stateDirOf} from './disk-cache.zena';
+import {
+  DiskCache,
+  TieredCache,
+  resolveSharedCacheDir,
+  stateDirOf,
+} from './disk-cache.zena';
 import {ensureParentDir, readFileOrNull, withRoot} from './fs-util.zena';
 import {FileHasher} from './fs-walk.zena';
 import {
@@ -735,6 +740,7 @@ async function runTargetOnce(
     else
       resolveCacheMode(envLookup);
     if (mode != CacheMode.None) {
+      let sharedCacheDir = await resolveSharedCacheDir(root, envLookup);
       let diskCache = new DiskCache(
         root,
         () => {
@@ -742,6 +748,7 @@ async function runTargetOnce(
         },
         (path, fp) => hasher.recordRestored(path, fp),
         uncachedSteps,
+        sharedCacheDir,
       );
       if (remoteCache != null) {
         cache = new TieredCache(diskCache, remoteCache, uncachedSteps);

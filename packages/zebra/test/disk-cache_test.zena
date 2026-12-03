@@ -1,0 +1,326 @@
+import {suite, test} from 'zena:test';
+import {equal, fail, isFalse, isNull, isTrue} from 'zena:assert';
+import {sha256HexOfString} from 'zena:crypto';
+import {exists, isFile, listDir, readFile, writeFile} from 'zena:fs';
+import {monotonic} from 'zena:time';
+import {RunResult, StepSource, Succeeded} from 'workflow/engine';
+import {CacheKey, Fingerprint} from 'workflow/fingerprint';
+import {OutputEntry, OutputManifest} from 'workflow/manifest';
+import {StepKey} from 'workflow/step';
+import {
+  DiskCache,
+  blobName,
+  resolveGitCommonDir,
+  resolveSharedCacheDir,
+} from 'zebra/disk-cache';
+import {ensureDir, ensureParentDir, removeTreeIfExists, withRoot} from 'zebra/fs-util';
+import {buildTarget} from 'zebra/runner';
+import {ScriptRef} from 'zebra/wireit-config';
+
+var nextId = 0;
+
+function freshDir(label: String) {
+  nextId += 1;
+  return `/tmp/zebra-disk-cache-${label}-${i64ToString(monotonic() as i64)}-${i32ToString(nextId)}`;
+}
+
+async function write(root: String, rel: String, content: String): Future<void> {
+  let path = withRoot(root, rel);
+  await ensureParentDir(path);
+  await writeFile(path, content);
+}
+
+function sourceOf(result: RunResult, key: String): StepSource {
+  let outcome = result.outcomeOf(new StepKey(key));
+  if (outcome is Succeeded) {
+    return outcome.source;
+  }
+  fail(`step did not succeed: ${key}`);
+}
+
+function emptyEnv(name: String): String? {
+  return null;
+}
+
+export let tests = suite('zebra shared disk cache', () => {
+  test('resolveGitCommonDir detects main checkouts, linked worktrees, submodules, and non-git dirs', async () => {
+    let base = freshDir('git-detect');
+    try {
+      let plain = `${base}/plain`;
+      await ensureDir(plain);
+      isNull(await resolveGitCommonDir(plain));
+
+      // Main repository with .git directory.
+      let mainRepo = `${base}/repo`;
+      let mainGit = `${mainRepo}/.git`;
+      await ensureDir(`${mainGit}/worktrees/wt-abs`);
+      await ensureDir(`${mainGit}/worktrees/wt-rel`);
+      equal(await resolveGitCommonDir(mainRepo), mainGit);
+
+      // Linked worktree with absolute gitdir and relative commondir (`../..`).
+      let wtAbs = `${base}/wt-abs`;
+      await write(wtAbs, '.git', `gitdir: ${mainGit}/worktrees/wt-abs\n`);
+      await write(mainGit, 'worktrees/wt-abs/commondir', '../..\n');
+      equal(await resolveGitCommonDir(wtAbs), mainGit);
+
+      // Linked worktree with relative gitdir and absolute commondir.
+      let wtRel = `${base}/wt-rel`;
+      await write(wtRel, '.git', 'gitdir: ../repo/.git/worktrees/wt-rel\r\n');
+      await write(mainGit, 'worktrees/wt-rel/commondir', `${mainGit}\r\n`);
+      equal(await resolveGitCommonDir(wtRel), mainGit);
+
+      // Submodule-style .git file without a commondir file.
+      let submod = `${base}/submod`;
+      let submodGit = `${mainGit}/modules/submod`;
+      await ensureDir(submodGit);
+      await write(submod, '.git', `gitdir: ${submodGit}\n`);
+      equal(await resolveGitCommonDir(submod), submodGit);
+
+      // Corrupt or missing target falls back to null cleanly.
+      let broken = `${base}/broken`;
+      await write(broken, '.git', 'gitdir: /nonexistent/zebra-missing-gitdir\n');
+      isNull(await resolveGitCommonDir(broken));
+    } finally {
+      await removeTreeIfExists(base);
+    }
+  });
+
+  test('resolveSharedCacheDir prefers ZEBRA_CACHE_DIR over Git common dir', async () => {
+    let base = freshDir('resolve-dir');
+    try {
+      let mainRepo = `${base}/repo`;
+      await ensureDir(`${mainRepo}/.git`);
+
+      equal(
+        await resolveSharedCacheDir(mainRepo, emptyEnv),
+        `${mainRepo}/.git/zebra-cache`,
+      );
+
+      let absOverride = `${base}/custom-cache`;
+      equal(
+        await resolveSharedCacheDir(mainRepo, (name): String? =>
+          if (name == 'ZEBRA_CACHE_DIR') absOverride else null,
+        ),
+        absOverride,
+      );
+
+      // Relative ZEBRA_CACHE_DIR resolves against workspace root.
+      equal(
+        await resolveSharedCacheDir(mainRepo, (name): String? =>
+          if (name == 'ZEBRA_CACHE_DIR') '../rel-cache' else null,
+        ),
+        `${base}/rel-cache`,
+      );
+
+      // Empty or whitespace ZEBRA_CACHE_DIR falls through to git common dir.
+      equal(
+        await resolveSharedCacheDir(mainRepo, (name): String? =>
+          if (name == 'ZEBRA_CACHE_DIR') '   ' else null,
+        ),
+        `${mainRepo}/.git/zebra-cache`,
+      );
+
+      let nonGit = `${base}/plain`;
+      await ensureDir(nonGit);
+      isNull(await resolveSharedCacheDir(nonGit, emptyEnv));
+    } finally {
+      await removeTreeIfExists(base);
+    }
+  });
+
+  test('shared DiskCache isolates same CacheKey across steps and deduplicates identical blobs', async () => {
+    let base = freshDir('shared-isolation');
+    let rootA = `${base}/ws-a`;
+    let rootB = `${base}/ws-b`;
+    let sharedDir = `${base}/shared-cache`;
+    try {
+      let sameContent = 'identical-payload\n';
+      let fp = new Fingerprint(`sha256:${sha256HexOfString(sameContent)}`);
+      await write(rootA, 'packages/a/out.txt', sameContent);
+      await write(rootA, 'packages/b/out.txt', sameContent);
+
+      let cacheA = new DiskCache(rootA, null, null, null, sharedDir);
+      let sharedKey = new CacheKey('same-cache-key');
+      let stepA = new StepKey('packages/a:build');
+      let stepB = new StepKey('packages/b:build');
+
+      await cacheA.put(
+        stepA,
+        sharedKey,
+        new OutputManifest([new OutputEntry('packages/a/out.txt', fp)]),
+      );
+      await cacheA.put(
+        stepB,
+        sharedKey,
+        new OutputManifest([new OutputEntry('packages/b/out.txt', fp)]),
+      );
+
+      // Only one blob file exists in the shared blob pool.
+      let blobs = await listDir(`${sharedDir}/blobs`);
+      var blobFiles = 0;
+      for (let entry in blobs) {
+        if (entry.name != '.' && entry.name != '..') {
+          blobFiles += 1;
+        }
+      }
+      equal(blobFiles, 1);
+      isTrue(await isFile(`${sharedDir}/blobs/${blobName(fp)}`));
+
+      // Restoring each step into rootB materializes only that step's output path.
+      await ensureDir(rootB);
+      let cacheB = new DiskCache(rootB, null, null, null, sharedDir);
+      let hitA = await cacheB.get(stepA, sharedKey);
+      isTrue(hitA != null);
+      equal(await readFile(withRoot(rootB, 'packages/a/out.txt')), sameContent);
+      isFalse(await exists(withRoot(rootB, 'packages/b/out.txt')));
+
+      let hitB = await cacheB.get(stepB, sharedKey);
+      isTrue(hitB != null);
+      equal(await readFile(withRoot(rootB, 'packages/b/out.txt')), sameContent);
+    } finally {
+      await removeTreeIfExists(base);
+    }
+  });
+
+  test('buildTarget automatically shares cache across linked Git worktrees', async () => {
+    let base = freshDir('worktree-e2e');
+    let mainRepo = `${base}/repo`;
+    let wtB = `${base}/repo-wt-b`;
+    let commonGit = `${mainRepo}/.git`;
+    try {
+      await ensureDir(`${commonGit}/worktrees/wt-b`);
+      await write(wtB, '.git', `gitdir: ${commonGit}/worktrees/wt-b\n`);
+      await write(commonGit, 'worktrees/wt-b/commondir', '../..\n');
+
+      for (let root in [mainRepo, wtB]) {
+        await write(
+          root,
+          'zebra.json',
+          `{
+            "workspace": {"packages": ["packages/*"]},
+            "scripts": {
+              "build": {"dependencies": ["./packages/app:build"]}
+            }
+          }`,
+        );
+        await write(
+          root,
+          'packages/lib/zebra.json',
+          `{
+            "scripts": {
+              "build": {
+                "command": "mkdir -p out && cat src/msg.txt > out/lib.txt && echo ran >> .run-log",
+                "files": ["src/**"],
+                "output": ["out/**"]
+              }
+            }
+          }`,
+        );
+        await write(
+          root,
+          'packages/app/zebra.json',
+          `{
+            "scripts": {
+              "build": {
+                "command": "mkdir -p out && cat ../lib/out/lib.txt src/suffix.txt > out/app.txt && echo ran >> .run-log",
+                "files": ["src/**"],
+                "output": ["out/**"],
+                "dependencies": ["../lib:build"]
+              }
+            }
+          }`,
+        );
+        await write(root, 'packages/lib/src/msg.txt', 'hello-worktree\n');
+        await write(root, 'packages/app/src/suffix.txt', 'from-app\n');
+      }
+
+      let entry = new ScriptRef('', 'build');
+
+      // Main checkout builds cold and populates <common-git>/zebra-cache/.
+      let mainFirst = await buildTarget(mainRepo, entry, {lookupEnv: emptyEnv});
+      isTrue(mainFirst.result.allSucceeded);
+      isTrue(sourceOf(mainFirst.result, 'packages/lib:build') == StepSource.Ran);
+      isTrue(sourceOf(mainFirst.result, 'packages/app:build') == StepSource.Ran);
+      isTrue(await exists(`${commonGit}/zebra-cache/blobs`));
+      isFalse(await exists(withRoot(mainRepo, 'packages/lib/.zebra/blobs')));
+      isTrue(await isFile(withRoot(mainRepo, 'packages/lib/.zebra/state.json')));
+
+      // Linked worktree B restores both steps from the shared cache without running commands.
+      let wtFirst = await buildTarget(wtB, entry, {lookupEnv: emptyEnv});
+      isTrue(wtFirst.result.allSucceeded);
+      isTrue(sourceOf(wtFirst.result, 'packages/lib:build') == StepSource.Cache);
+      isTrue(sourceOf(wtFirst.result, 'packages/app:build') == StepSource.Cache);
+      equal(
+        await readFile(withRoot(wtB, 'packages/app/out/app.txt')),
+        'hello-worktree\nfrom-app\n',
+      );
+      isFalse(await exists(withRoot(wtB, 'packages/lib/.run-log')));
+      isFalse(await exists(withRoot(wtB, 'packages/app/.run-log')));
+
+      // Editing packages/app in worktree B reruns only app; lib stays fresh, and mainRepo stays fresh.
+      await write(wtB, 'packages/app/src/suffix.txt', 'edited-in-wt\n');
+      let wtSecond = await buildTarget(wtB, entry, {lookupEnv: emptyEnv});
+      isTrue(wtSecond.result.allSucceeded);
+      isTrue(sourceOf(wtSecond.result, 'packages/lib:build') == StepSource.Fresh);
+      isTrue(sourceOf(wtSecond.result, 'packages/app:build') == StepSource.Ran);
+      equal(
+        await readFile(withRoot(wtB, 'packages/app/out/app.txt')),
+        'hello-worktree\nedited-in-wt\n',
+      );
+
+      let mainSecond = await buildTarget(mainRepo, entry, {lookupEnv: emptyEnv});
+      isTrue(mainSecond.result.allSucceeded);
+      isTrue(sourceOf(mainSecond.result, 'packages/lib:build') == StepSource.Fresh);
+      isTrue(sourceOf(mainSecond.result, 'packages/app:build') == StepSource.Fresh);
+      equal(
+        await readFile(withRoot(mainRepo, 'packages/app/out/app.txt')),
+        'hello-worktree\nfrom-app\n',
+      );
+    } finally {
+      await removeTreeIfExists(base);
+    }
+  });
+
+  test('ZEBRA_CACHE_DIR shares cache across independent non-git directories', async () => {
+    let base = freshDir('env-override');
+    let dirA = `${base}/dir-a`;
+    let dirB = `${base}/dir-b`;
+    let sharedDir = `${base}/explicit-cache`;
+    try {
+      for (let root in [dirA, dirB]) {
+        await write(
+          root,
+          'zebra.json',
+          `{
+            "scripts": {
+              "build": {
+                "command": "mkdir -p out && cat in.txt > out/res.txt && echo ran > .ran",
+                "files": ["in.txt"],
+                "output": ["out/res.txt"]
+              }
+            }
+          }`,
+        );
+        await write(root, 'in.txt', 'shared-by-env\n');
+      }
+
+      let envLookup = (name: String): String? =>
+        if (name == 'ZEBRA_CACHE_DIR') sharedDir else null;
+      let entry = new ScriptRef('', 'build');
+
+      let first = await buildTarget(dirA, entry, {lookupEnv: envLookup});
+      isTrue(first.result.allSucceeded);
+      isTrue(sourceOf(first.result, ':build') == StepSource.Ran);
+      isTrue(await exists(`${sharedDir}/blobs`));
+      isFalse(await exists(withRoot(dirA, '.zebra/blobs')));
+
+      let second = await buildTarget(dirB, entry, {lookupEnv: envLookup});
+      isTrue(second.result.allSucceeded);
+      isTrue(sourceOf(second.result, ':build') == StepSource.Cache);
+      equal(await readFile(withRoot(dirB, 'out/res.txt')), 'shared-by-env\n');
+      isFalse(await exists(withRoot(dirB, '.ran')));
+    } finally {
+      await removeTreeIfExists(base);
+    }
+  });
+});

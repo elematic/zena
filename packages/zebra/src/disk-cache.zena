@@ -1,5 +1,10 @@
+import {getEnv} from 'zena:cli';
+import {HashSet} from 'zena:collections';
+import {StringBuilder} from 'zena:core';
+import {sha256HexOfString, toHex} from 'zena:crypto';
 import {
   exists,
+  isDirectory,
   isFile,
   readFile,
   readFileBytes,
@@ -7,13 +12,166 @@ import {
   writeFile,
   writeFileBytes,
 } from 'zena:fs';
-import {HashSet} from 'zena:collections';
+import {isAbsolute, join2, normalize} from 'zena:path';
+import {randomBytes} from 'zena:random';
 import {StepCache} from 'workflow/cache';
 import {CacheKey, Fingerprint} from 'workflow/fingerprint';
 import {OutputManifest} from 'workflow/manifest';
 import {StepKey} from 'workflow/step';
 import {ensureDir, ensureParentDir, withRoot} from './fs-util.zena';
 import {manifestFromJson, manifestToJson} from './state-json.zena';
+
+function isAsciiWhitespace(b: i32) {
+  return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+function trimAsciiWhitespace(s: String) {
+  var start = 0;
+  var end = s.length;
+  while (start < end && isAsciiWhitespace(s.getByteAt(start))) {
+    start += 1;
+  }
+  while (end > start && isAsciiWhitespace(s.getByteAt(end - 1))) {
+    end -= 1;
+  }
+  if (start == 0 && end == s.length) {
+    return s;
+  }
+  return s.sliceBytes(start, end);
+}
+
+function firstLine(s: String) {
+  for (var i = 0; i < s.length; i += 1) {
+    let b = s.getByteAt(i);
+    if (b == 10 || b == 13) {
+      return s.sliceBytes(0, i);
+    }
+  }
+  return s;
+}
+
+/**
+ * Converts a host path (including Windows `C:\foo\bar` or `C:/foo/bar` paths
+ * written by Git on Windows) into the forward-slash WASI guest path form.
+ */
+function normalizeGuestPath(raw: String) {
+  let sb = new StringBuilder(raw.length);
+  for (var i = 0; i < raw.length; i += 1) {
+    let b = raw.getByteAt(i);
+    sb.appendByte(if (b == 92) 47 else b);
+  }
+  var slashed = sb.toString();
+  if (slashed.startsWith('//?/')) {
+    slashed = slashed.sliceBytes(4, slashed.length);
+  }
+  if (slashed.length >= 2 && slashed.getByteAt(1) == 58) {
+    let first = slashed.getByteAt(0);
+    let upper = first >= 65 && first <= 90;
+    let lower = first >= 97 && first <= 122;
+    if ((upper || lower) && (slashed.length == 2 || slashed.getByteAt(2) == 47)) {
+      let drive = if (upper) first + 32 else first;
+      let out = new StringBuilder(slashed.length + 1);
+      out.appendByte(47);
+      out.appendByte(drive);
+      let rest = slashed.sliceBytes(2, slashed.length);
+      if (rest != '' && rest != '/') {
+        out.append(rest);
+      }
+      return out.toString();
+    }
+  }
+  return slashed;
+}
+
+function resolveAgainstBase(base: String, target: String) {
+  let normalizedTarget = normalizeGuestPath(target);
+  if (isAbsolute(normalizedTarget)) {
+    return normalize(normalizedTarget);
+  }
+  if (base == '' || base == '.') {
+    return normalize(normalizedTarget);
+  }
+  return normalize(join2(base, normalizedTarget));
+}
+
+/**
+ * Resolves the shared Git common directory for `root`, if `root` is a Git
+ * repository checkout or linked worktree whose common `.git` directory is
+ * accessible on disk:
+ *
+ * - Main checkout (`<root>/.git` is a directory) -> `<root>/.git`
+ * - Linked worktree (`<root>/.git` is a file containing `gitdir: <path>`) ->
+ *   follows `<gitdir>/commondir` to the repository's shared `.git` directory
+ *   (or `<gitdir>` when no `commondir` file exists, such as a submodule).
+ * - Non-Git directory or inaccessible common directory -> `null`.
+ */
+export async function resolveGitCommonDir(root: String): Future<String?> {
+  try {
+    let dotGit = withRoot(root, '.git');
+    if (await isDirectory(dotGit)) {
+      return normalize(dotGit);
+    }
+    if (!(await isFile(dotGit))) {
+      return null;
+    }
+    let line = trimAsciiWhitespace(firstLine(await readFile(dotGit)));
+    if (!line.startsWith('gitdir:')) {
+      return null;
+    }
+    let rawGitDir = trimAsciiWhitespace(line.sliceBytes(7, line.length));
+    if (rawGitDir == '') {
+      return null;
+    }
+    let gitDir = resolveAgainstBase(root, rawGitDir);
+    let commonFile = `${gitDir}/commondir`;
+    if (await isFile(commonFile)) {
+      let rawCommon = trimAsciiWhitespace(firstLine(await readFile(commonFile)));
+      if (rawCommon != '') {
+        let commonDir = resolveAgainstBase(gitDir, rawCommon);
+        if (await isDirectory(commonDir)) {
+          return commonDir;
+        }
+        return null;
+      }
+    }
+    if (await isDirectory(gitDir)) {
+      return gitDir;
+    }
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * Resolves the shared disk-cache directory for `root`:
+ *
+ * 1. `ZEBRA_CACHE_DIR` when set and non-empty (relative paths resolve against `root`),
+ * 2. `<git-common-dir>/zebra-cache` when `root` is a Git checkout or linked worktree,
+ * 3. `null` otherwise, falling back to per-package `<pkg>/.zebra/`.
+ */
+export async function resolveSharedCacheDir(
+  root: String,
+  lookupEnv: (name: String) => String? = getEnv,
+): Future<String?> {
+  let override = lookupEnv('ZEBRA_CACHE_DIR');
+  if (override != null) {
+    let trimmed = trimAsciiWhitespace(override);
+    if (trimmed != '') {
+      return resolveAgainstBase(root, trimmed);
+    }
+  }
+  let gitCommon = await resolveGitCommonDir(root);
+  if (gitCommon != null) {
+    return `${gitCommon}/zebra-cache`;
+  }
+  return null;
+}
+
+/** Stable directory name isolating one step's manifests inside a shared cache. */
+export function stepCacheKeyDir(stepKey: String): String {
+  return sha256HexOfString(stepKey);
+}
 
 /**
  * The package directory of a step key ('pkg/dir:script' — package
@@ -63,19 +221,24 @@ export function blobName(fp: Fingerprint): String {
 }
 
 /**
- * The local cache, sharded per package like wireit's .wireit/: each
- * package's '<pkg>/.zebra/' holds an action cache mapping cache keys to
- * manifests (one JSON file per key) and a content-addressed blob store
- * for output bytes, so the cache location does not depend on where zebra
- * was invoked. A hit materializes the outputs into the workspace
- * before returning, so dependents can read them; missing blobs make
- * the entry a miss.
+ * The local content-addressed step cache.
+ *
+ * When `cacheDir` is set (for example `<git-common-dir>/zebra-cache` across
+ * linked Git worktrees, or an explicit `ZEBRA_CACHE_DIR`), all packages and
+ * worktrees share one deduplicated `blobs/` pool and per-step namespaced
+ * `steps/<sha256(step)>/cache/<key>.json` manifests. Otherwise, each package
+ * falls back to `<pkg>/.zebra/cache/` and `<pkg>/.zebra/blobs/`.
+ *
+ * A hit materializes the outputs into the workspace before returning, so
+ * dependents can read them; missing blobs make the entry a miss.
  */
 export class DiskCache implements StepCache {
   #root: String;
+  #cacheDir: String?;
   #onRestore: (() => void)?;
   #onFileRestore: ((path: String, fp: Fingerprint) => Future<void>)?;
   #uncachedSteps: HashSet<String>?;
+  #nonce: String;
   var #nextTempId = 0;
 
   new(
@@ -83,23 +246,55 @@ export class DiskCache implements StepCache {
     onRestore: (() => void)? = null,
     onFileRestore: ((path: String, fp: Fingerprint) => Future<void>)? = null,
     uncachedSteps: HashSet<String>? = null,
+    cacheDir: String? = null,
   ) : #root = root,
+      #cacheDir = cacheDir,
       #onRestore = onRestore,
       #onFileRestore = onFileRestore,
-      #uncachedSteps = uncachedSteps;
+      #uncachedSteps = uncachedSteps,
+      #nonce = toHex(randomBytes(8));
+
+  /** Shared cache root when configured, or `null` in per-package `.zebra/` mode. */
+  cacheDir: String? {
+    get {
+      return this.#cacheDir;
+    }
+  }
 
   #tempSuffix(): String {
     let id = this.#nextTempId;
     this.#nextTempId = id + 1;
-    return `.tmp-${i32ToString(id)}`;
+    return `.tmp-${this.#nonce}-${i32ToString(id)}`;
   }
 
-  #manifestPath(step: StepKey, key: CacheKey): String {
-    return withRoot(this.#root, `${stateDirOf(step.value)}/cache/${key.value}.json`);
+  /** Directory whose `cache/` subdirectory holds manifests for `step`. */
+  manifestBaseDir(step: StepKey): String {
+    let shared = this.#cacheDir;
+    if (shared != null) {
+      return `${shared}/steps/${stepCacheKeyDir(step.value)}`;
+    }
+    return withRoot(this.#root, stateDirOf(step.value));
   }
 
-  #blobPath(step: StepKey, fp: Fingerprint): String {
-    return withRoot(this.#root, `${stateDirOf(step.value)}/blobs/${blobName(fp)}`);
+  /** Directory whose `blobs/` subdirectory holds output blobs for `step`. */
+  blobsBaseDir(step: StepKey): String {
+    let shared = this.#cacheDir;
+    return shared ?? withRoot(this.#root, stateDirOf(step.value));
+  }
+
+  /** Path to the cached manifest JSON for `(step, key)`. */
+  manifestPath(step: StepKey, key: CacheKey): String {
+    return `${this.manifestBaseDir(step)}/cache/${key.value}.json`;
+  }
+
+  /** Path to the cached blob file for `fp`. */
+  blobPath(step: StepKey, fp: Fingerprint): String {
+    return this.blobPathByName(step, blobName(fp));
+  }
+
+  /** Path to the cached blob file named `bName` (`sha256-<hex>`). */
+  blobPathByName(step: StepKey, bName: String): String {
+    return `${this.blobsBaseDir(step)}/blobs/${bName}`;
   }
 
   async get(step: StepKey, key: CacheKey): Future<OutputManifest?> {
@@ -107,13 +302,13 @@ export class DiskCache implements StepCache {
     if (uncached != null && uncached.has(step.value)) {
       return null;
     }
-    let manifestPath = this.#manifestPath(step, key);
+    let manifestPath = this.manifestPath(step, key);
     if (!(await isFile(manifestPath))) {
       return null;
     }
     let manifest = manifestFromJson(await readFile(manifestPath));
     for (let entry in manifest.outputs) {
-      if (isFileEntry(entry.fingerprint) && !(await isFile(this.#blobPath(step, entry.fingerprint)))) {
+      if (isFileEntry(entry.fingerprint) && !(await isFile(this.blobPath(step, entry.fingerprint)))) {
         return null;
       }
     }
@@ -127,7 +322,7 @@ export class DiskCache implements StepCache {
       // Restore via sibling temp file + rename so an existing inode (for
       // example an mmap'd .cwasm or running binary) is never truncated in place.
       let tmp = target + this.#tempSuffix();
-      await writeFileBytes(tmp, await readFileBytes(this.#blobPath(step, entry.fingerprint)));
+      await writeFileBytes(tmp, await readFileBytes(this.blobPath(step, entry.fingerprint)));
       await rename(tmp, target);
       if (onFileRestore != null) {
         await onFileRestore(entry.name, entry.fingerprint);
@@ -145,21 +340,20 @@ export class DiskCache implements StepCache {
     if ((uncached != null && uncached.has(step.value)) || hasVolatileEntry(manifest)) {
       return;
     }
-    let stateDir = withRoot(this.#root, stateDirOf(step.value));
-    await ensureDir(stateDir + '/blobs');
-    await ensureDir(stateDir + '/cache');
+    await ensureDir(`${this.blobsBaseDir(step)}/blobs`);
+    await ensureDir(`${this.manifestBaseDir(step)}/cache`);
     for (let entry in manifest.outputs) {
       if (!isFileEntry(entry.fingerprint)) {
         continue;
       }
-      let blob = this.#blobPath(step, entry.fingerprint);
+      let blob = this.blobPath(step, entry.fingerprint);
       if (!(await exists(blob))) {
         let tmp = blob + this.#tempSuffix();
         await writeFileBytes(tmp, await readFileBytes(withRoot(this.#root, entry.name)));
         await rename(tmp, blob);
       }
     }
-    let manifestPath = this.#manifestPath(step, key);
+    let manifestPath = this.manifestPath(step, key);
     let tmpManifest = manifestPath + this.#tempSuffix();
     await writeFile(tmpManifest, manifestToJson(manifest));
     await rename(tmpManifest, manifestPath);
