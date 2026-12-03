@@ -120,8 +120,8 @@ let printHelp = () => {
 ```
 
 `dedent` drops the opening and closing blank lines and removes the longest common
-whitespace prefix across all content lines. Any interpolated values must be `String`
-instances.
+whitespace prefix across all content lines. Interpolated values can be `String`s,
+any `Stringable` value, or primitives.
 
 #### Line continuations
 

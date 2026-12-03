@@ -392,6 +392,18 @@ export final class InterfaceAdaptation {
   new(this.source, this.target, this.sourceNullable = false);
 }
 
+/**
+ * A primitive interpolation wrapped in `Box<P>` for a tagged template,
+ * together with the interface `Box<P>` is packed into when the tag's value
+ * type accepts it through an interface (for example `Stringable`).
+ */
+export final class BoxAdaptation {
+  box: ClassType;
+  targetInterface: InterfaceType | null;
+
+  new(this.box, this.targetInterface);
+}
+
 export final class FunctionAdaptation {
   source: FunctionType;
   target: FunctionType;
@@ -627,11 +639,12 @@ export final class SemanticModel {
   #resolvedCompoundOperators = new NodeMap<FunctionType>();
   /**
    * Map from node.id → the `Box<P>` a tagged template's primitive
-   * interpolation is wrapped in, recorded when the tag's value type
-   * accepts the box and not the primitive. Codegen constructs the box
-   * around the lowered value; nothing else in the tree names the class.
+   * interpolation is wrapped in (and its target interface, if any),
+   * recorded when the tag's value type accepts the box and not the
+   * primitive. Codegen constructs the box around the lowered value;
+   * nothing else in the tree names the class.
    */
-  #boxAdaptations = new NodeMap<ClassType>();
+  #boxAdaptations = new NodeMap<BoxAdaptation>();
   #uiLowerings = new NodeMap<UiLowering>();
   #nodeLowerings = new NodeMap<NodeLowering>();
 
@@ -681,18 +694,18 @@ export final class SemanticModel {
     return null;
   }
 
-  setBoxAdaptation(node: Node, box: ClassType): void {
-    this.#boxAdaptations[node] = box;
+  setBoxAdaptation(node: Node, adaptation: BoxAdaptation): void {
+    this.#boxAdaptations[node] = adaptation;
   }
 
-  getBoxAdaptationDirect(node: Node): ClassType | null {
+  getBoxAdaptationDirect(node: Node): BoxAdaptation | null {
     if (let (true, t) = this.#boxAdaptations.get(node)) {
       return t;
     }
     return null;
   }
 
-  getBoxAdaptation(node: Node): ClassType | null {
+  getBoxAdaptation(node: Node): BoxAdaptation | null {
     let t = this.getBoxAdaptationDirect(node);
     if (t != null) return t;
     if (this.index != null) {
@@ -1679,7 +1692,7 @@ export final class SemanticModel {
   recordAdaptations: NodeMap<RecordAdaptation> { get { return this.#recordAdaptations; } }
   recordUnionAdaptations: NodeMap<RecordUnionAdaptation> { get { return this.#recordUnionAdaptations; } }
   interfaceAdaptations: NodeMap<InterfaceAdaptation> { get { return this.#interfaceAdaptations; } }
-  boxAdaptations: NodeMap<ClassType> { get { return this.#boxAdaptations; } }
+  boxAdaptations: NodeMap<BoxAdaptation> { get { return this.#boxAdaptations; } }
   uiLowerings: NodeMap<UiLowering> { get { return this.#uiLowerings; } }
   functionAdaptations: NodeMap<FunctionAdaptation> { get { return this.#functionAdaptations; } }
   unionCallCalleeTypes: NodeMap<UnionType> { get { return this.#unionCallCalleeTypes; } }

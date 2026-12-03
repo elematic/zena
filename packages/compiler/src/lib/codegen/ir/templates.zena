@@ -12,6 +12,7 @@ import {
   NullType, RecordType, TupleType, Type, UnionType, baseType,
 } from '../../types.zena';
 import { Symbol } from '../../scope/symbol.zena';
+import { BoxAdaptation } from '../../semantic-model.zena';
 import {
   ValType, ValTypeAnyRef, ValTypeEqRef, ValTypeI32, ValTypeI64, ValTypeRef, ValTypeRefNull,
   ValTypeStructRef,
@@ -38,11 +39,12 @@ import { targetUsesJsStrings } from '../../targets.zena';
  * A primitive interpolation the checker boxed for its tag
  * (`SemanticModel.getBoxAdaptation`): the value, then the box class's
  * constructor around it — `new Box<P>(value)` with the class resolved
- * in this function's context.
+ * in this function's context — and an interface pack when the tag's
+ * value type accepts `Box<P>` through an interface (e.g. `Stringable`).
  */
-function lowerBoxedTemplateValue(cx: LoweringContext, sub: Expression, box: ClassType): i32 {
+function lowerBoxedTemplateValue(cx: LoweringContext, sub: Expression, ba: BoxAdaptation) {
   let resolved = eraseTypeParameters(cx.wasm,
-      substituteTypeParamsInFunctionContext(cx.wasm, cx.func, box));
+      substituteTypeParamsInFunctionContext(cx.wasm, cx.func, ba.box));
   if (!(resolved is ClassType)) {
     cx.fail('boxed interpolation class');
   }
@@ -63,7 +65,16 @@ function lowerBoxedTemplateValue(cx: LoweringContext, sub: Expression, box: Clas
   }
   let args = new Array<i32>();
   args.push(value);
-  return cx.b.callFunc(cx.b.addRef(new IrRefFunc(ctor)), args, sig.returns[0]);
+  let boxed = cx.b.callFunc(cx.b.addRef(new IrRefFunc(ctor)), args, sig.returns[0]);
+  let tgtIface = ba.targetInterface;
+  if (tgtIface != null) {
+    let resolvedIface = eraseTypeParameters(cx.wasm,
+        substituteTypeParamsInFunctionContext(cx.wasm, cx.func, tgtIface));
+    if (resolvedIface is InterfaceType) {
+      return cx.packInterface(boxed, resolved, resolvedIface);
+    }
+  }
+  return boxed;
 }
 
 /**

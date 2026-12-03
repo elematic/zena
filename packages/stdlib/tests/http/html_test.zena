@@ -35,6 +35,16 @@ class CustomTemplateIterable with IterableUtils<TemplateValue> implements Iterab
   }
 }
 
+class Badge implements Stringable {
+  label: String;
+
+  new(this.label);
+
+  [Stringable.toString](): String {
+    return `<${this.label}>`;
+  }
+}
+
 async function resolveValue(value: TemplateValue): Future<TemplateValue> {
   return value;
 }
@@ -111,6 +121,18 @@ export let tests = suite('zena:http html', () => {
 
     test('Escape HTML in strings', (ctx) => {
       equal(html`Hello ${'<h1>World'}`.toString(), 'Hello &lt;h1&gt;World');
+    });
+
+    test('Primitives and Stringable values', (ctx) => {
+      let count: i32 = 42;
+      let big = -9000000000 as i64;
+      let ratio = 2.5;
+      let flag = true;
+      let badge = new Badge('a & b');
+      equal(
+        html`<p>${count}, ${big}, ${ratio}, ${flag}, ${7}, ${badge}</p>`.toString(),
+        '<p>42, -9000000000, 2.5, true, 7, &lt;a &amp; b&gt;</p>'
+      );
     });
 
     test('Null values', (ctx) => {
@@ -224,6 +246,15 @@ export let tests = suite('zena:http html', () => {
       equal(joinSync(html`Hello ${'<h1>World'}`), 'Hello &lt;h1&gt;World');
     });
 
+    test('Primitives and Stringable values', (ctx) => {
+      let count = 3;
+      let badge = new Badge('x<y');
+      equal(
+        joinSync(html`<span>${count} ${false} ${badge}</span>`),
+        '<span>3 false &lt;x&lt;y&gt;</span>'
+      );
+    });
+
     test('Iterables', (ctx) => {
       equal(joinSync(html`${['a', 'b']}`), 'ab');
     });
@@ -252,6 +283,10 @@ export let tests = suite('zena:http html', () => {
       equal(
         await collectResult(html`Hello ${resolveValue('<b>World</b>')}`),
         'Hello &lt;b&gt;World&lt;/b&gt;'
+      );
+      equal(
+        await collectResult(html`Count ${resolveValue(new Box(99))} ${resolveValue(new Badge('hi'))}`),
+        'Count 99 &lt;hi&gt;'
       );
       equal(
         await collectResult(html`Hello ${resolveValue(html`<h1>World</h1>`)}`),

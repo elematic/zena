@@ -11559,12 +11559,25 @@ export final class FunctionLowerer {
   /**
    * The value arm of a `??` over a maybe-form: packs it into the
    * interface the context asked for, when the checker recorded one on
-   * this `??`. The node is remembered so the post-expression hook
-   * leaves the merged value alone.
+   * this `??` for the arm merge itself (`bin` types as that interface).
+   * When `bin` types as a class or a different interface and a consumer
+   * (such as a union slot `I | ...`) recorded a pack on `bin`, both arms
+   * merge at `bin`'s own type and the post-expression hook packs once.
    */
   hostCoalesceArmAdaptation(bin: BinaryExpression, value: i32): i32 {
-    if (this.func.model.getInterfaceAdaptation(bin) == null) {
+    let ia = this.func.model.getInterfaceAdaptation(bin);
+    if (ia == null) {
       return value;
+    }
+    let binTypeOpt = this.#substitutedNodeType(bin as Expression);
+    if (binTypeOpt != null) {
+      let binBase = baseType(getNonNullableType(binTypeOpt));
+      let tgtType = substituteTypeParamsInFunctionContext(this.wasm, this.func,
+          ia.target);
+      if (!(binBase is InterfaceType) || !(tgtType is InterfaceType) ||
+          getInterfaceKey(binBase) != getInterfaceKey(tgtType)) {
+        return value;
+      }
     }
     let packed = this.#applyInterfaceAdaptation(bin, value);
     this.#coalesceArmsAdapted.add(bin.id as i32);

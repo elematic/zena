@@ -1,0 +1,77 @@
+// @mode: run
+// @invoke: main
+// @result: 0
+
+// `Box<T>` implements `Stringable`, so any tag whose value type accepts
+// `Stringable` (directly or in a union) automatically boxes primitive
+// interpolations and packs the box into a `Stringable` fat pointer.
+import { StringBuilder, TemplateStringsArray } from 'zena:core';
+import { HashMap } from 'zena:collections';
+
+class Tag implements Stringable {
+  label: String;
+  new(this.label);
+
+  [Stringable.toString](): String {
+    return `[${this.label}]`;
+  }
+}
+
+function joinStringable(strings: TemplateStringsArray, values: FixedArray<Stringable>): String {
+  let sb = new StringBuilder();
+  for (var i = 0; i < values.length; i += 1) {
+    sb.append(strings[i]);
+    sb.append(values[i].[Stringable.toString]());
+  }
+  sb.append(strings[values.length]);
+  return sb.toString();
+}
+
+type UnionValue = Stringable | null;
+
+function joinUnion(strings: TemplateStringsArray, values: FixedArray<UnionValue>): String {
+  let sb = new StringBuilder();
+  for (var i = 0; i < values.length; i += 1) {
+    sb.append(strings[i]);
+    let v = values[i];
+    if (v != null) {
+      sb.append(v.[Stringable.toString]());
+    }
+  }
+  sb.append(strings[values.length]);
+  return sb.toString();
+}
+
+export function main(): i32 {
+  // Box<T> implements Stringable directly.
+  if (toString(new Box(42)) != '42') return 1;
+  if (`${new Box(true)}` != 'true') return 2;
+
+  // Direct Stringable tag: every primitive type, literals, String, and custom Stringable.
+  let a: i8 = -7 as i8;
+  let b: u8 = 8 as u8;
+  let c: i16 = -9 as i16;
+  let d: u16 = 10 as u16;
+  let e: i32 = -11;
+  let f: u32 = 12 as u32;
+  let g: i64 = -13 as i64;
+  let h: u64 = 14 as u64;
+  let p: f32 = 1.5 as f32;
+  let q: f64 = 2.5;
+  let flag = false;
+  let tag = new Tag('ok');
+  let m = new HashMap<String, i32>();
+  m['k'] = 99;
+
+  let s1 = joinStringable`${a},${b},${c},${d},${e},${f},${g},${h},${p},${q},${flag},${'hi'},${tag},${42},${true},${m.get('k') ?? 0},${m.get('missing') ?? 5}`;
+  if (s1 != '-7,8,-9,10,-11,12,-13,14,1.5,2.5,false,hi,[ok],42,true,99,5') return 3;
+
+  // Union containing Stringable: primitives, String, custom Stringable, null,
+  // and coalesced strings (where `??` types as String and the union adapts it).
+  var maybeStr: String | null = 'present';
+  var missingStr: String | null = null;
+  let s2 = joinUnion`${e}|${q}|${true}|${'text'}|${tag}|${null}|${maybeStr ?? 'fallback'}|${missingStr ?? 'fallback'}`;
+  if (s2 != '-11|2.5|true|text|[ok]||present|fallback') return 4;
+
+  return 0;
+}

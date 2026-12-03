@@ -2,7 +2,7 @@ import { BlockStatement, Expression, ExpressionStatement, Node } from '../ast.ze
 import {
   ArrayType as ArrayT, BooleanType, ClassType, ErrorType, FunctionType, InterfaceType, RecordType as RecordT, TupleType as TupleT, Type, TypeParameterType, UnionType as UnionT, baseType, instantiateClassType, isNullableType, isNumericType, typeContainsTypeParameter, typeToString, unwrapAliases
 } from '../types.zena';
-import { FunctionAdaptationDependency, TupleWidening } from '../semantic-model.zena';
+import { BoxAdaptation, FunctionAdaptationDependency, TupleWidening } from '../semantic-model.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { WellKnown } from '../well-known.zena';
 import { CheckerContext } from './context.zena';
@@ -204,11 +204,12 @@ function noteErasedRecord(ctx: CheckerContext, rec: RecordT): void {
 /**
  * The `Box<P>` a tag's value type accepts for a primitive interpolation
  * of type `primitive`, or null when it accepts none. Accepting the box
- * is how a tag opts into boxing (docs/design/wasm-web-ui.md, "Zena
- * changes"); the box's constructor is referenced so reachability keeps
- * it, since no expression names the class.
+ * (directly or through an interface such as `Stringable`) is how a tag
+ * opts into boxing (docs/design/wasm-web-ui.md, "Zena changes"); the
+ * box's constructor is referenced so reachability keeps it, since no
+ * expression names the class.
  */
-export function boxForTemplateValue(ctx: CheckerContext, primitive: Type, valueType: Type): ClassType | null {
+export function boxForTemplateValue(ctx: CheckerContext, primitive: Type, valueType: Type): BoxAdaptation | null {
   let base = baseType(primitive);
   if (!(isNumericType(base) || base is BooleanType) || typeContainsTypeParameter(base)) {
     return null;
@@ -228,7 +229,30 @@ export function boxForTemplateValue(ctx: CheckerContext, primitive: Type, valueT
     deps.referencedTypes.add(boxed as Type);
   }
   ctx.referenceClassMethod(generic, "<constructor>");
-  return boxed;
+
+  // When the tag's value type accepts `Box<P>` through an interface (directly
+  // or as a union arm), record that interface so reachability demands the pack
+  // pair and lowering packs the boxed instance into the interface fat pointer.
+  var effectiveTarget = unwrapAliases(valueType);
+  if (let UnionT {types} = effectiveTarget) {
+    for (let member in types) {
+      if (isAssignableTo(ctx, boxed, member)) {
+        effectiveTarget = unwrapAliases(member);
+        break;
+      }
+    }
+  }
+  var targetInterface: InterfaceType | null = null;
+  if (effectiveTarget is InterfaceType && isAssignableTo(ctx, boxed, effectiveTarget)) {
+    targetInterface = effectiveTarget;
+    if (deps != null) {
+      let classSymId = (boxed.genericSource ?? boxed).symbolId;
+      let ifaceSymId = (effectiveTarget.genericSource ?? effectiveTarget).symbolId;
+      let key = `${i32ToString(classSymId as i32)}::${i32ToString(ifaceSymId as i32)}`;
+      deps.usedInterfaceAdaptations.add(key);
+    }
+  }
+  return new BoxAdaptation(boxed, targetInterface);
 }
 
 export function checkAndRegisterInterfaceAdaptation(ctx: CheckerContext, node: Node, sourceType: Type, targetType: Type): void {

@@ -1113,7 +1113,10 @@ enables caching based on array identity.
 Interpolations are checked against the tag's value type. A tag that accepts
 a primitive's box among its values (`String | Box<i32> | null`) opts into
 boxing: `${n}` with an `i32` crosses as a `Box<i32>`, while a tag that
-accepts no box for the type reports the mismatch.
+accepts no box for the type reports the mismatch. Because `Box<T>`
+implements `Stringable`, accepting `Stringable` (as `dedent`, `dedentRaw`,
+and `zena:http`'s `html` do) opts into boxing every primitive alongside
+`String` and `Stringable` types.
 
 #### Raw Strings
 

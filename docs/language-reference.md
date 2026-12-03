@@ -1995,8 +1995,11 @@ parameter, and a value the tag cannot hold is an error at the interpolation.
 A tag opts into boxing by accepting a primitive's box among its values: when
 an interpolation is a primitive the tag does not take as it is, and the
 tag's value type accepts `Box<P>` for it, the compiler wraps the value in
-that box. An untagged literal converts a primitive to text in the same
-position; a tag that accepts no box for the type keeps the error.
+that box. Because `Box<T>` implements `Stringable`, a tag whose value type
+accepts `Stringable` (such as `dedent`, `dedentRaw`, and `zena:http`'s
+`html`) accepts any primitive through `Box<P>` alongside `String` and custom
+`Stringable` types. An untagged literal converts a primitive to text in the
+same position; a tag that accepts no box for the type keeps the error.
 
 ```zena
 type Value = String | Box<i32> | null;

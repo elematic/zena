@@ -282,7 +282,7 @@ function copySegment(
  */
 function dedentImpl(
     strings: TemplateStringsArray,
-    values: FixedArray<String>,
+    values: FixedArray<Stringable>,
     useRaw: boolean,
     keepTrailingBreak: boolean) {
   // The literals, read cooked or raw. Everything below works on bytes, and
@@ -331,6 +331,15 @@ function dedentImpl(
     return segAt(0);
   }
 
+  // Convert each interpolated value once before measuring and copying, so a
+  // custom `[Stringable.toString]()` runs once per hole and both passes see
+  // the same string.
+  let valueCount = segCount - 1;
+  let rendered = new FixedArray<String>(valueCount, '');
+  for (var s = 0; s < valueCount; s += 1) {
+    rendered[s] = values[s].[Stringable.toString]();
+  }
+
   // Pass two: measure the result, so that a byte target's builder allocates
   // once, then fill it. The builder, not a byte array, so that the js target
   // appends JavaScript strings and keeps every character.
@@ -341,8 +350,8 @@ function dedentImpl(
     let segEnd = if (s == segCount - 1) endN else seg.length;
     total += copySegment(
         seg, segStart, segEnd, s == 0, s < segCount - 1, indentLen, null);
-    if (s < segCount - 1) {
-      total += values[s].length;
+    if (s < valueCount) {
+      total += rendered[s].length;
     }
   }
 
@@ -353,8 +362,8 @@ function dedentImpl(
     let segEnd = if (s == segCount - 1) endN else seg.length;
     copySegment(
         seg, segStart, segEnd, s == 0, s < segCount - 1, indentLen, out);
-    if (s < segCount - 1) {
-      out.append(values[s]);
+    if (s < valueCount) {
+      out.append(rendered[s]);
     }
   }
   return out.toString();
@@ -393,9 +402,8 @@ function dedentImpl(
  *   line that *starts* with a value is a content line, and the whitespace
  *   before the value is its indentation.
  *
- * Interpolations must be `String`s — a tag receives its values without the
- * conversion `${}` performs in an untagged template literal, so write
- * ``dedent`count: ${`${n}`}` `` (or `i32ToString(n)`) for a number.
+ * Interpolations accept `String`, any `Stringable` value, and primitive
+ * values (which the compiler wraps in `Box<P>`, a `Stringable`).
  *
  * The text dedented is the cooked strings, so an escape is processed before
  * the indentation is measured: a `\n` written as an escape breaks a line here
@@ -403,7 +411,7 @@ function dedentImpl(
  * common-indent computation like any other. Use `dedentRaw` to dedent text
  * whose escapes are meant to stay as written.
  */
-export function dedent(strings: TemplateStringsArray, values: FixedArray<String>): String {
+export function dedent(strings: TemplateStringsArray, values: FixedArray<Stringable>): String {
   return dedentImpl(strings, values, false, false);
 }
 
@@ -440,6 +448,6 @@ export function dedent(strings: TemplateStringsArray, values: FixedArray<String>
  * from, how blank lines are treated, how interpolations are spliced in — is
  * `dedent`'s, described above.
  */
-export function dedentRaw(strings: TemplateStringsArray, values: FixedArray<String>): String {
+export function dedentRaw(strings: TemplateStringsArray, values: FixedArray<Stringable>): String {
   return dedentImpl(strings, values, true, true);
 }

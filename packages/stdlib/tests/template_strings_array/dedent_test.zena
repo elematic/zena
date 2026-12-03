@@ -13,6 +13,18 @@ import {suite, test, TestContext} from 'zena:test';
 import {equal} from 'zena:assert';
 import {dedent} from 'zena:core';
 
+class CountingLabel implements Stringable {
+  text: String;
+  var calls = 0;
+
+  new(this.text);
+
+  [Stringable.toString](): String {
+    this.calls += 1;
+    return this.text;
+  }
+}
+
 export let tests = suite('dedent', () => {
   suite('the block form', () => {
     test('strips the common indentation', (ctx) => {
@@ -138,6 +150,29 @@ export let tests = suite('dedent', () => {
         alpha
         ${block}
       `, 'alpha\none\n  two');
+    });
+
+    test('interpolates primitive values', (ctx) => {
+      let n = 42;
+      let big = -9000000000 as i64;
+      let u = 7 as u32;
+      let byte = 255 as u8;
+      let ratio = 2.5;
+      let ok = true;
+      equal(dedent`
+        n=${n} big=${big} u=${u}
+        byte=${byte} ratio=${ratio} ok=${ok}
+        lit=${100}
+      `, 'n=42 big=-9000000000 u=7\nbyte=255 ratio=2.5 ok=true\nlit=100');
+    });
+
+    test('interpolates Stringable values and calls toString once', (ctx) => {
+      let label = new CountingLabel('one\n  two');
+      equal(dedent`
+        alpha
+        ${label}
+      `, 'alpha\none\n  two');
+      equal(label.calls, 1);
     });
   });
 });
