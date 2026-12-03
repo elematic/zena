@@ -110,24 +110,34 @@ async function init(request: InitRequest): Promise<void> {
   }
 }
 
+let serviceQueue: Promise<void> = Promise.resolve();
+
 /**
  * Runs a request against the service, reporting a missing one as an
- * error. The service's analysis methods return promises, so requests
- * are awaited; the service answers them in order.
+ * error. Operations are serialized in FIFO order so concurrent `check` and
+ * `compile` requests never re-enter the same `compiler.wasm` instance.
  */
-async function withService(
+function withService(
   id: number,
   run: (service: ZenaCompiler) => Promise<void>,
 ): Promise<void> {
-  if (!service) {
-    post({type: 'error', id, message: 'The compiler is not initialized yet.'});
-    return;
-  }
-  try {
-    await run(service);
-  } catch (err) {
-    post({type: 'error', id, message: errorMessage(err)});
-  }
+  const next = serviceQueue.then(async () => {
+    if (!service) {
+      post({
+        type: 'error',
+        id,
+        message: 'The compiler is not initialized yet.',
+      });
+      return;
+    }
+    try {
+      await run(service);
+    } catch (err) {
+      post({type: 'error', id, message: errorMessage(err)});
+    }
+  });
+  serviceQueue = next.catch(() => {});
+  return next;
 }
 
 const openDocPaths = new Set<string>();
