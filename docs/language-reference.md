@@ -3500,6 +3500,17 @@ class Rect {
 When combined with an explicit initializer list, the `this.` assignments are applied
 first, then the explicit initializer list entries (which can override them).
 
+Private fields use the same `this.#field` shorthand:
+
+```zena
+class Grid {
+  rows: i32;
+  cols: i32;
+  #cells: Array<i32>;
+  new(this.rows, this.cols, this.#cells);
+}
+```
+
 ### Named Constructors
 
 Classes can declare multiple constructors by providing a name after `new`:

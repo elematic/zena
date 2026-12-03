@@ -2969,11 +2969,50 @@ export function checkMethodSignature(
     } else {
       null
     };
-    if (decoratedParamField != null) {
-      paramType = decoratedParamField.fieldType;
-    } else if (param.isThisParam && classType != null && classType.members.has(lookupName)) {
-      // this.-style param inherits type from the class field.
-      paramType = classType.members[lookupName].type;
+    if (param.isThisParam) {
+      if (!md.isConstructor) {
+        ctx.errorOnce(
+          param,
+          "A 'this.' parameter is only allowed in a constructor.",
+          DiagnosticCode.IncompatibleTypes
+        );
+      } else if (classType != null) {
+        if (decoratedParamField != null) {
+          paramType = decoratedParamField.fieldType;
+        } else if (classType.members.has(lookupName)) {
+          let member = classType.members[lookupName];
+          if (member is FieldInfo) {
+            paramType = member.type;
+          } else {
+            ctx.errorOnce(
+              param,
+              `'${displayMemberName(paramName)}' is not a field on class '${classType.name}'.`,
+              DiagnosticCode.PropertyNotFound
+            );
+          }
+        } else {
+          ctx.errorOnce(
+            param,
+            `Field '${displayMemberName(paramName)}' does not exist on class '${classType.name}'.`,
+            DiagnosticCode.PropertyNotFound
+          );
+        }
+        if (param.typeAnnotation != null) {
+          let annotated = resolveTypeAnnotation(ctx, param.typeAnnotation as TypeAnnotation, true);
+          checkInlineParameterType(ctx, annotated, param.optional || param.defaultValue != null,
+              (param.typeAnnotation as TypeAnnotation).loc);
+          if (!(paramType is ErrorType) && !isAssignableTo(ctx, annotated, paramType)) {
+            ctx.errorOnce(
+              param.typeAnnotation as Node,
+              `Type '${typeToString(annotated)}' is not assignable to field '${displayMemberName(paramName)}' of type '${typeToString(paramType)}'.`,
+              DiagnosticCode.TypeMismatch
+            );
+          }
+        } else if (!(paramType is ErrorType)) {
+          checkInlineParameterType(ctx, paramType, param.optional || param.defaultValue != null,
+              param.loc);
+        }
+      }
     } else if (param.typeAnnotation != null) {
       paramType = resolveTypeAnnotation(ctx, param.typeAnnotation as TypeAnnotation, true);
       checkInlineParameterType(ctx, paramType, param.optional || param.defaultValue != null,
@@ -2982,7 +3021,7 @@ export function checkMethodSignature(
         ctx.error("An inline parameter is not supported on an async or generator method, whose parameters move into its frame.",
             DiagnosticCode.TypeMismatch, (param.typeAnnotation as TypeAnnotation).loc);
       }
-          }
+    }
 
     // Track optional parameters and widen to T | null.
     let isOptional = param.optional || param.defaultValue != null;

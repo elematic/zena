@@ -3477,15 +3477,21 @@ export final class Parser {
       return new Parameter(syntheticName, pattern, typeAnnotation3, optional3, defaultValue3, false, this.#makeLocation(startToken));
     }
     
-    // Check for this.field constructor parameter
+    // Check for this.field or this.#field constructor parameter
     var isThisParam = false;
     if (this.#check(TokenType.This) && this.#peek2().kind == TokenType.Dot) {
       this.#advance(); // consume 'this'
       this.#advance(); // consume '.'
       isThisParam = true;
     }
-    
-    let name = this.#parseIdentifier();
+
+    let name = if (isThisParam && this.#check(TokenType.Hash)) {
+      let hashToken = this.#advance();
+      let privName = this.#parseIdentifier();
+      new Identifier("#" + privName.name, this.#makeLocation(hashToken))
+    } else {
+      this.#parseIdentifier()
+    };
     
     // Parameters cannot be marked optional with `?`; use a default value instead.
     if (this.#match(TokenType.Question)) {
@@ -4737,15 +4743,17 @@ export final class Parser {
     let params = this.#parseParameters();
     this.#consume(TokenType.RParen, "Expected ')' after parameters");
     
-    // Synthesize FieldInitializer entries for this.field params
+    // Synthesize FieldInitializer entries for this.field / this.#field params
     let thisInits = new Array<Node>(4);
-    for (let p in params) {
-      if (p.isThisParam) {
-        thisInits.push(new FieldInitializer(
-          new Identifier(p.name.name, p.name.loc),
-          new Identifier(p.name.name, p.name.loc),
-          p.loc
-        ));
+    if (isConstructor) {
+      for (let p in params) {
+        if (p.isThisParam) {
+          thisInits.push(new FieldInitializer(
+            new Identifier(p.name.name, p.name.loc),
+            new Identifier(p.name.name, p.name.loc),
+            p.loc
+          ));
+        }
       }
     }
     

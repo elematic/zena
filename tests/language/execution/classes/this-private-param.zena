@@ -1,0 +1,105 @@
+// @mode: run
+// @result: 100
+
+// Basic private `this.#field` parameter, mixing with public `this.field`,
+// defaults, same-named plain parameter, named constructors, generics,
+// mutable fields, private setters, inheritance, and constructor body access.
+class Secret {
+  #value: i32;
+  new(this.#value);
+  value(): i32 {
+    return this.#value;
+  }
+}
+
+class Mixed {
+  pub: i32;
+  #priv: i32;
+  #derived: i32;
+
+  new(this.pub, this.#priv, scale: i32) : #derived = scale * 2;
+
+  new withDefault(this.pub, this.#priv = 7) : #derived = 1;
+
+  new fromShadowed(this.#priv, priv: i32) : pub = priv, #derived = 0;
+
+  sum(): i32 {
+    return this.pub + this.#priv + this.#derived;
+  }
+}
+
+class Mutable {
+  var #count: i32;
+  new(this.#count) {
+    this.#count += 3;
+  }
+  get(): i32 {
+    return this.#count;
+  }
+}
+
+class Typed {
+  #x: i32;
+  new(this.#x: i32);
+  get(): i32 {
+    return this.#x;
+  }
+}
+
+class PrivateSetter {
+  var(#val) val: i32;
+  new(this.#val);
+  bump(): void {
+    this.#val += 1;
+  }
+}
+
+class Box<T> {
+  #item: T;
+  new(this.#item);
+  unbox(): T {
+    return this.#item;
+  }
+}
+
+class Base {
+  #a: i32;
+  new(this.#a);
+  baseA(): i32 {
+    return this.#a;
+  }
+}
+
+class Child extends Base {
+  #b: i32;
+  new(a: i32, this.#b) : super(a);
+  total(): i32 {
+    return this.baseA() + this.#b;
+  }
+}
+
+export let main = (): i32 => {
+  // 10
+  let s = new Secret(10);
+  // 2 + 3 + (4 * 2) = 13
+  let m1 = new Mixed(2, 3, 4);
+  // 5 + 7 + 1 = 13
+  let m2 = new Mixed.withDefault(5);
+  // 4 + 6 + 0 = 10 (no collision between this.#priv and priv)
+  let m3 = new Mixed.fromShadowed(6, 4);
+  // 8 + 3 = 11
+  let mut = new Mutable(8);
+  // 9
+  let t = new Typed(9);
+  // 5 + 1 = 6
+  let ps = new PrivateSetter(5);
+  ps.bump();
+  // 15 (generic constructor inference from this.#item)
+  let b = new Box(15);
+  // 6 + 7 = 13
+  let c = new Child(6, 7);
+
+  // 10 + 13 + 13 + 10 + 11 + 9 + 6 + 15 + 13 = 100
+  return s.value() + m1.sum() + m2.sum() + m3.sum() + mut.get() + t.get() +
+    ps.val + b.unbox() + c.total();
+};
