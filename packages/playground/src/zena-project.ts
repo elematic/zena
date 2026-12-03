@@ -287,6 +287,7 @@ export class ZenaProject extends LitElement {
     this.worker?.terminate();
     this.worker = undefined;
     this.workerInitialized = false;
+    this.workerReadyDeferred = Promise.withResolvers<void>();
     this.#serverAutoStarted = false;
   }
 
@@ -361,6 +362,7 @@ export class ZenaProject extends LitElement {
     this.scheduleCheck(0, false);
     if (
       this.server &&
+      this.workerInitialized &&
       !this.#serverAutoStarted &&
       !this.serverWorker &&
       this._files.some((f) => f.name.endsWith('.zena') && f.content.trim())
@@ -530,6 +532,7 @@ export class ZenaProject extends LitElement {
     this.scheduleCheck(0, false);
     if (
       this.server &&
+      this.workerInitialized &&
       !this.#serverAutoStarted &&
       !this.serverWorker &&
       this._files.some((f) => f.name.endsWith('.zena') && f.content.trim())
@@ -551,8 +554,10 @@ export class ZenaProject extends LitElement {
   }
 
   #initWorker() {
+    if (this.workerInitialized) {
+      this.workerReadyDeferred = Promise.withResolvers<void>();
+    }
     this.workerInitialized = true;
-    this.workerReadyDeferred = Promise.withResolvers<void>();
     if (typeof Worker === 'undefined') {
       return;
     }
@@ -1155,7 +1160,7 @@ export class ZenaProject extends LitElement {
     this.serverWorker?.terminate();
     this.serverWorker = undefined;
 
-    if (this.#connected && this.isUpdatePending) {
+    if (this.#connected && (!this.hasUpdated || this.isUpdatePending)) {
       await this.updateComplete;
       if (seq !== this.serverRunSeq || !this.isConnected) return;
     }

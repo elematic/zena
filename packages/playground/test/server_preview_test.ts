@@ -212,4 +212,59 @@ export async function main(): Future<void> {
     await project.startServer();
     assert.deepStrictEqual(project.consoleLogs, []);
   });
+
+  test('compileComponent called before firstUpdated resolves once worker becomes ready', async () => {
+    const originalWorker = (globalThis as any).Worker;
+    const posted: any[] = [];
+    let workerInstance: any;
+    class FakeWorker {
+      onmessage: ((e: {data: any}) => void) | null = null;
+      onerror: ((e: any) => void) | null = null;
+      constructor() {
+        workerInstance = this;
+      }
+      postMessage(msg: any) {
+        posted.push(msg);
+        if (msg.type === 'init') {
+          queueMicrotask(() => this.onmessage?.({data: {type: 'ready'}}));
+        } else if (msg.type === 'compile') {
+          queueMicrotask(() =>
+            this.onmessage?.({
+              data: {
+                type: 'compile',
+                id: msg.id,
+                wasm: new Uint8Array([0, 97, 115, 109]),
+                diagnostics: [],
+              },
+            }),
+          );
+        }
+      }
+      terminate() {}
+    }
+    (globalThis as any).Worker = FakeWorker;
+    try {
+      const project = new ZenaProject();
+      project.server = true;
+      project.files = {'main.zena': 'export let main = () => {};'};
+
+      // Start compiling BEFORE firstUpdated() runs #initWorker()
+      const compilePromise = project.compileComponent('main.zena', {
+        target: 'zena-component',
+      });
+      // Now simulate firstUpdated() initializing the worker
+      project.firstUpdated(new Map());
+
+      const wasm = await compilePromise;
+      assert.ok(workerInstance, 'expected worker to be created');
+      assert.deepStrictEqual(wasm, new Uint8Array([0, 97, 115, 109]));
+      assert.ok(
+        posted.some(
+          (m) => m.type === 'compile' && m.target === 'zena-component',
+        ),
+      );
+    } finally {
+      (globalThis as any).Worker = originalWorker;
+    }
+  });
 });
