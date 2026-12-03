@@ -869,4 +869,46 @@ export let tests = suite('zebra github actions cache', () => {
       await removeTreeIfExists(rootC);
     }
   });
+
+  test('GitHubActionsCache round-trips file-bearing steps with a shared DiskCache', async () => {
+    let state = new MockCacheState();
+    let server = startMockCacheServer(state);
+    let rootA = freshRoot('gh-shared-a');
+    let rootB = freshRoot('gh-shared-b');
+    let sharedCacheA = freshRoot('gh-shared-cache-a');
+    let sharedCacheB = freshRoot('gh-shared-cache-b');
+    try {
+      let step = new StepKey('packages/lib:build');
+      let key = new CacheKey('ck-shared-gh-1');
+      let body = 'shared-cache-github-roundtrip\n';
+      let fp = new Fingerprint(`sha256:${sha256HexOfString(body)}`);
+      await write(rootA, 'packages/lib/out/lib.txt', body);
+
+      let manifest = new OutputManifest([
+        new OutputEntry('packages/lib/out/lib.txt', fp),
+      ]);
+      let cfg = new GitHubCacheConfig(originOf(server), state.expectedToken);
+
+      let localA = new DiskCache(rootA, null, null, null, sharedCacheA);
+      let ghA = new GitHubActionsCache(rootA, localA, cfg);
+      await localA.put(step, key, manifest);
+      await ghA.put(step, key, manifest);
+      equal(state.finalizeCount, 1);
+
+      await ensureDir(rootB);
+      let localB = new DiskCache(rootB, null, null, null, sharedCacheB);
+      let ghB = new GitHubActionsCache(rootB, localB, cfg);
+      let restored = await ghB.get(step, key);
+      isTrue(restored != null);
+      equal(await readFile(withRoot(rootB, 'packages/lib/out/lib.txt')), body);
+      isTrue(await isFile(localB.manifestPath(step, key)));
+      isTrue(await isFile(localB.blobPath(step, fp)));
+    } finally {
+      server.close();
+      await removeTreeIfExists(rootA);
+      await removeTreeIfExists(rootB);
+      await removeTreeIfExists(sharedCacheA);
+      await removeTreeIfExists(sharedCacheB);
+    }
+  });
 });
