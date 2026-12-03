@@ -1754,6 +1754,27 @@ class Box<T> {
 let b = new Box<i32>(42);
 ```
 
+#### Conditional Conformance
+
+Generic classes can use `when` blocks to implement interfaces or expose methods only when their type arguments satisfy constraints:
+
+```zena
+class Wrapper<T> {
+  value: T;
+  new(this.value);
+
+  when (T extends Stringable) implements Stringable {
+    [Stringable.toString](): String {
+      return toString(this.value);
+    }
+  }
+}
+
+let s: Stringable = new Wrapper(42);  // OK: i32 satisfies Stringable
+```
+
+Multiple constraints are separated by commas (`when (A extends Equatable, B extends Equatable)`), and `implements` is optional for standalone conditional methods.
+
 ### Static Members
 
 Static fields and methods belong to the class itself, not instances. Access them

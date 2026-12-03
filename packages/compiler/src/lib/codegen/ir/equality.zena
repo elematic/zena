@@ -24,7 +24,7 @@ import {
   getClassKey, getClassMethodKey, getMemberRootClass, presentWordName,
 } from '../codegen-utils.zena';
 import {
-  InlineLayout, eraseTypeParameters, getClassTypeParameters, recordWasmFields, sortedOptionalNames,
+  InlineLayout, classHasActiveMemberInCodegen, eraseTypeParameters, getClassTypeParameters, recordWasmFields, sortedOptionalNames,
   substituteTypeParamsInCodegen, unwrapExtensionForEq,
 } from '../type-mapping.zena';
 import {
@@ -311,7 +311,7 @@ function equalityIntroducersIn(wasm: WasmModule, info: ClassCodegenInfo,
       continue;
     }
     let sct = sub.structType.classType;
-    if (sct != null && sct.members.has("==")) {
+    if (sct != null && classHasActiveMemberInCodegen(wasm, sct, "==")) {
       if (wasm.classMethodMap.has(getClassMethodKey(getClassKey(sct), "=="))) {
         out.push(sub);
       }
@@ -328,7 +328,7 @@ function equalityIntroducersIn(wasm: WasmModule, info: ClassCodegenInfo,
  * compares, and asks it again of each specialization.
  */
 export function identityEqualityIn(wasm: WasmModule, ct: ClassType): boolean {
-  if (ct.members.has("==")) {
+  if (classHasActiveMemberInCodegen(wasm, ct, "==")) {
     return false;
   }
   if (let (true, info) = wasm.classInfos.get(getClassKey(ct))) {
@@ -348,7 +348,7 @@ let inlineIntroducerLimit = 4;
 /** `a == b` with both operands non-null references of class `ct` or below. */
 function classEqNonNull(cx: LoweringContext, a: i32, b2: i32, ct: ClassType): i32 {
   let i32vt = new ValTypeI32() as ValType;
-  if (ct.members.has("==")) {
+  if (classHasActiveMemberInCodegen(cx.wasm, ct, "==")) {
     // The operator's parameter is the class that roots its slot; an
     // operand outside it is a different class, so never equal.
     let root = getMemberRootClass(ct, "==");
@@ -431,7 +431,7 @@ export function lowerClassEquality(cx: LoweringContext, a: i32, b2: i32,
     }
     recorder.noteIdentityEquality(ct);
   }
-  if (!ct.members.has("==")) {
+  if (!classHasActiveMemberInCodegen(cx.wasm, ct, "==")) {
     let introducers = new Array<ClassCodegenInfo>();
     equalityIntroducers(cx, equalityClassInfo(cx, ct), introducers);
     if (introducers.length == 0) {
@@ -1354,14 +1354,14 @@ function erasedEqualityIntroducers(cx: LoweringContext) {
   for (let entry in cx.wasm.classInfos) {
     let info = entry.value;
     let ct = info.structType.classType;
-    if (ct == null || ct.isExtension || !laidOut(info) || !ct.members.has("==")) {
+    if (ct == null || ct.isExtension || !laidOut(info) || !classHasActiveMemberInCodegen(cx.wasm, ct, "==")) {
       continue;
     }
     if (!cx.wasm.classMethodMap.has(getClassMethodKey(getClassKey(ct), "=="))) {
       continue;
     }
     let sup = ct.superType;
-    if (sup != null && (sup as ClassType).members.has("==")) {
+    if (sup != null && classHasActiveMemberInCodegen(cx.wasm, sup, "==")) {
       continue;
     }
     found.push(info);

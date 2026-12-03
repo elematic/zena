@@ -1,5 +1,6 @@
+import { Node, ConditionalBlock } from '../ast.zena';
 import { 
-  Type, FunctionType, I32Type, F32Type, F64Type, VoidType, BooleanType, ClassType, 
+  Type, FunctionType, I32Type, F32Type, F64Type, VoidType, BooleanType, ClassType, ConditionalConstraintInfo,
   InterfaceType, TypeAliasType, EnumType, applyTypeIntrinsic, U32Type, I64Type, U64Type, ArrayType, NullType,
   U8Type, U16Type, I8Type, I16Type, V128Type,
   UnknownType, ErrorType, AnyRefType, EqRefType, ExternRefType, NeverType, HoleType,
@@ -16,12 +17,12 @@ import {
 import {
   ValType, ValTypeVoid, ValTypeI32, ValTypeI64, ValTypeF32, ValTypeF64, ValTypeI8, ValTypeI16, ValTypeV128, ValTypeAnyRef, ValTypeStructRef, ValTypeEqRef, ValTypeRefNull, ValTypeRef, ValTypeRefExtern, ValTypeExternRef, ValTypeNullRef, isNullableAnyRef, valTypeToOpcode, valTypeEquals, WasmType,
 } from './wasm.zena';
-import { compareStrings, presentWordCount, presentWordName, getSignatureKey, specializesApart } from './codegen-utils.zena';
+import { compareStrings, containsErasedType, presentWordCount, presentWordName, getSignatureKey, specializesApart } from './codegen-utils.zena';
 import {
   getMemberRootClass, getClassKey, getClassMethodKey, getInterfaceKey, InterfaceKey, CellKey, ClosureKey,
   unwrapAliases,
 } from './codegen-utils.zena';
-import { HashMap } from 'zena:collections';
+import { HashMap, Set } from 'zena:collections';
 import { growable } from 'zena:core';
 import { WellKnown, isWellKnown } from '../well-known.zena';
 
@@ -31,6 +32,424 @@ export function getClassTypeParameters(ct: ClassType): Array<TypeParameterType> 
 
 export function getInterfaceTypeParameters(it: InterfaceType): Array<TypeParameterType> | null {
   return (it.genericSource ?? it).typeParameters;
+}
+
+/**
+ * Flattens a `ClassDeclaration.body` by unwrapping any `ConditionalBlock`s into
+ * their inner members, preserving declaration order.
+ */
+export function allClassMembers(body: GrowableArray<Node>): GrowableArray<Node> {
+  var hasCond = false;
+  for (let m in body) {
+    if (m is ConditionalBlock) {
+      hasCond = true;
+      break;
+    }
+  }
+  if (!hasCond) {
+    return body;
+  }
+  let out = new Array<Node>(body.length);
+  for (let m in body) {
+    if (let ConditionalBlock {body as inner} = m) {
+      for (let im in inner) {
+        out.push(im);
+      }
+    } else {
+      out.push(m);
+    }
+  }
+  return out;
+}
+
+function sameInterfaceDeclInCodegen(a: InterfaceType, b: InterfaceType) {
+  let sa = a.genericSource ?? a;
+  let sb = b.genericSource ?? b;
+  return sa.id == sb.id;
+}
+
+function sameClassDeclInCodegen(a: ClassType, b: ClassType) {
+  let sa = a.genericSource ?? a;
+  let sb = b.genericSource ?? b;
+  return sa.id == sb.id;
+}
+
+function concreteTypeArgsMatch(wasm: WasmModule, a: Array<Type> | null, b: Array<Type> | null): boolean {
+  if (a == null && b == null) { return true; }
+  if (a == null || b == null) { return false; }
+  if (a.length != b.length) { return false; }
+  for (var i = 0; i < a.length; i += 1) {
+    if (getInterfaceOrTypeKey(a[i]) != getInterfaceOrTypeKey(b[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function getInterfaceOrTypeKey(t: Type): String {
+  let u = unwrapAliases(baseType(t));
+  return match (u) {
+    case ClassType as ct: getClassKey(ct) as String
+    case InterfaceType as it: getInterfaceKey(it) as String
+    case _: typeToString(u)
+  };
+}
+
+function concreteInterfaceExtends(wasm: WasmModule, src: InterfaceType, tgt: InterfaceType): boolean {
+  if (sameInterfaceDeclInCodegen(src, tgt) &&
+      concreteTypeArgsMatch(wasm, src.typeArguments, tgt.typeArguments)) {
+    return true;
+  }
+  let itParams = getInterfaceTypeParameters(src);
+  for (let ext in src.extendsList) {
+    let resolved = substituteTypeParamsInCodegen(wasm, itParams, src.typeArguments, ext) as InterfaceType;
+    if (concreteInterfaceExtends(wasm, resolved, tgt)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function concreteSatisfiesHashable(
+  wasm: WasmModule,
+  arg: Type,
+  constraint: InterfaceType,
+  seen: Set<String>
+): boolean {
+  if (!isWellKnown(WellKnown.HashableInterface, constraint.name, constraint.sourcePath) &&
+      !isWellKnown(WellKnown.EquatableInterface, constraint.name, constraint.sourcePath)) {
+    return false;
+  }
+  var t = arg;
+  while (t is TypeAliasType) {
+    t = t.target;
+  }
+  if (t is EnumType) {
+    t = t.backingType;
+  }
+  if (t !== arg && concreteSatisfiesConstraint(wasm, t, constraint as Type, seen)) {
+    return true;
+  }
+  return match (baseType(t)) {
+    case I32Type | U32Type | I64Type | U64Type | F32Type | F64Type |
+        U8Type | U16Type | I8Type | I16Type | BooleanType |
+        StringLiteralType | RecordType | TupleType: true
+    case ClassType as ct: ct.derivesEquality
+    case UnionType as ut: {
+      var all = true;
+      for (let m in ut.types) {
+        if (!concreteSatisfiesHashable(wasm, m, constraint, seen)) {
+          all = false;
+          break;
+        }
+      }
+      all
+    }
+    case _: false
+  };
+}
+
+function concreteSatisfiesStringable(
+  wasm: WasmModule,
+  arg: Type,
+  constraint: InterfaceType,
+  seen: Set<String>
+): boolean {
+  if (!isWellKnown(WellKnown.StringableInterface, constraint.name, constraint.sourcePath)) {
+    return false;
+  }
+  var t = arg;
+  while (t is TypeAliasType) {
+    t = t.target;
+  }
+  if (t is EnumType) {
+    t = t.backingType;
+  }
+  if (t !== arg && concreteSatisfiesConstraint(wasm, t, constraint as Type, seen)) {
+    return true;
+  }
+  return match (baseType(t)) {
+    case I32Type | U32Type | I64Type | U64Type | F32Type | F64Type |
+        U8Type | U16Type | I8Type | I16Type | BooleanType |
+        StringLiteralType: true
+    case UnionType as ut: {
+      var all = true;
+      for (let m in ut.types) {
+        if (!concreteSatisfiesStringable(wasm, m, constraint, seen)) {
+          all = false;
+          break;
+        }
+      }
+      all
+    }
+    case _: false
+  };
+}
+
+function concreteClassImplements(
+  wasm: WasmModule,
+  ct: ClassType,
+  tgt: InterfaceType,
+  seen: Set<String>
+): boolean {
+  var curr: ClassType | null = ct;
+  while (curr != null) {
+    let cur = curr;
+    let ifaces = effectiveImplementsListWithSeen(wasm, cur, seen);
+    for (let iface in ifaces) {
+      if (concreteInterfaceExtends(wasm, iface, tgt)) {
+        return true;
+      }
+    }
+    curr = cur.superType;
+  }
+  return false;
+}
+
+function concreteSatisfiesConstraint(
+  wasm: WasmModule,
+  arg: Type,
+  expected: Type,
+  seen: Set<String>
+): boolean {
+  let uArg = unwrapAliases(baseType(arg));
+  let uExp = unwrapAliases(baseType(expected));
+  if (containsErasedType(uArg) || containsErasedType(uExp)) {
+    return false;
+  }
+  if (uExp is AnyRefType) {
+    return match (uArg) {
+      case I32Type | U32Type | I64Type | U64Type | F32Type | F64Type |
+          U8Type | U16Type | I8Type | I16Type | BooleanType | V128Type |
+          VoidType | NeverType | InlineTupleType | InlineRecordType: false
+      case _: true
+    };
+  }
+  if (uArg is UnionType) {
+    for (let m in uArg.types) {
+      if (!concreteSatisfiesConstraint(wasm, m, uExp, seen)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (uExp is UnionType) {
+    for (let m in uExp.types) {
+      if (concreteSatisfiesConstraint(wasm, uArg, m, seen)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (uExp is InterfaceType) {
+    if (concreteSatisfiesHashable(wasm, arg, uExp, seen) ||
+        concreteSatisfiesStringable(wasm, arg, uExp, seen)) {
+      return true;
+    }
+    if (uArg is ClassType) {
+      return concreteClassImplements(wasm, uArg, uExp, seen);
+    }
+    if (uArg is InterfaceType) {
+      return concreteInterfaceExtends(wasm, uArg, uExp);
+    }
+    return false;
+  }
+  if (uExp is ClassType && uArg is ClassType) {
+    var curr: ClassType | null = uArg;
+    while (curr != null) {
+      let cur = curr;
+      if (sameClassDeclInCodegen(cur, uExp) &&
+          concreteTypeArgsMatch(wasm, cur.typeArguments, uExp.typeArguments)) {
+        return true;
+      }
+      curr = cur.superType;
+    }
+    return false;
+  }
+  return getInterfaceOrTypeKey(uArg) == getInterfaceOrTypeKey(uExp);
+}
+
+function satisfiesConditionalWithSeen(
+  wasm: WasmModule,
+  ct: ClassType,
+  constraints: GrowableArray<ConditionalConstraintInfo>,
+  seen: Set<String>
+): boolean {
+  let source = ct.genericSource ?? ct;
+  let tParams = source.typeParameters;
+  let tArgs = ct.typeArguments;
+  if (tParams == null || tArgs == null || tParams.length == 0) {
+    return false;
+  }
+  let guardKey = if (constraints.length > 0) {
+    `${getClassKey(ct) as String}::${i32ToString(constraints[0].param.uid)}::${i32ToString(constraints[0].constraint.uid)}::${i32ToString(constraints.length)}`
+  } else {
+    `${getClassKey(ct) as String}::0`
+  };
+  if (seen.has(guardKey)) {
+    return false;
+  }
+  seen.add(guardKey);
+  var ok = true;
+  for (let cc in constraints) {
+    var paramIdx = -1;
+    for (var i = 0; i < tParams.length; i += 1) {
+      if (tParams[i] === cc.param) {
+        paramIdx = i;
+        break;
+      }
+    }
+    if (paramIdx < 0 || paramIdx >= tArgs.length) {
+      ok = false;
+      break;
+    }
+    let arg = tArgs[paramIdx];
+    let expected = substituteTypeParamsInCodegen(wasm, tParams, tArgs, cc.constraint);
+    if (!concreteSatisfiesConstraint(wasm, arg, expected, seen)) {
+      ok = false;
+      break;
+    }
+  }
+  seen.delete(guardKey);
+  return ok;
+}
+
+/**
+ * Whether concrete specialization `ct` satisfies all constraints of a `when`
+ * block in reachability and codegen.
+ */
+export function satisfiesConditionalConstraintsInCodegen(
+  wasm: WasmModule,
+  ct: ClassType,
+  constraints: GrowableArray<ConditionalConstraintInfo>
+): boolean {
+  return satisfiesConditionalWithSeen(wasm, ct, constraints, new Set<String>());
+}
+
+function effectiveImplementsListWithSeen(
+  wasm: WasmModule,
+  ct: ClassType,
+  seen: Set<String>
+): GrowableArray<InterfaceType> {
+  let source = ct.genericSource ?? ct;
+  let ctParams = getClassTypeParameters(ct);
+  let baseList = if (ct.implementsList.length == 0 && source.implementsList.length > 0 && ct.typeArguments != null) {
+    source.implementsList
+  } else {
+    ct.implementsList
+  };
+  let out = new Array<InterfaceType>(baseList.length + source.conditionalConformances.length);
+  for (let impl in baseList) {
+    let resolved = substituteTypeParamsInCodegen(wasm, ctParams, ct.typeArguments, impl) as InterfaceType;
+    out.push(resolved);
+  }
+  for (let conf in source.conditionalConformances) {
+    if (satisfiesConditionalWithSeen(wasm, ct, conf.constraints, seen)) {
+      for (let impl in conf.implementsList) {
+        let resolved = substituteTypeParamsInCodegen(wasm, ctParams, ct.typeArguments, impl) as InterfaceType;
+        out.push(resolved);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * All interfaces `ct` implements in codegen (at `ct`'s type arguments): its
+ * unconditional `implementsList` plus every conditional `when` block whose
+ * constraints hold for `ct`.
+ */
+export function effectiveImplementsListInCodegen(
+  wasm: WasmModule,
+  ct: ClassType
+): GrowableArray<InterfaceType> {
+  return effectiveImplementsListWithSeen(wasm, ct, new Set<String>());
+}
+
+/**
+ * Whether `memberName` is present and active on concrete specialization `ct`
+ * (unconditional, or its `when` constraints hold for the declaring class).
+ */
+export function classHasActiveMemberInCodegen(
+  wasm: WasmModule,
+  ct: ClassType,
+  memberName: String
+): boolean {
+  if (!ct.members.has(memberName)) {
+    return false;
+  }
+  var curr: ClassType | null = ct;
+  while (curr != null) {
+    let cur = curr;
+    let source = cur.genericSource ?? cur;
+    let condMap = source.memberConditions;
+    if (condMap != null) {
+      if (let (true, conds) = condMap.get(memberName)) {
+        return satisfiesConditionalConstraintsInCodegen(wasm, cur, conds);
+      }
+    }
+    curr = cur.superType;
+  }
+  return true;
+}
+
+/**
+ * Whether the class member AST node `nodeId` is active on concrete
+ * specialization `ct` (unconditional, or its `when` constraints hold).
+ */
+export function classMemberNodeIsActiveInCodegen(
+  wasm: WasmModule,
+  ct: ClassType,
+  nodeId: i32
+): boolean {
+  var curr: ClassType | null = ct;
+  while (curr != null) {
+    let cur = curr;
+    let source = cur.genericSource ?? cur;
+    let condMap = source.memberNodeConditions;
+    if (condMap != null) {
+      if (let (true, conds) = condMap.get(nodeId)) {
+        return satisfiesConditionalConstraintsInCodegen(wasm, cur, conds);
+      }
+    }
+    curr = cur.superType;
+  }
+  return true;
+}
+
+/**
+ * Flattens `body` to the members active on concrete specialization `ct`:
+ * all unconditional members plus members of `ConditionalBlock`s whose `when`
+ * constraints hold for `ct`.
+ */
+export function activeClassMembersInCodegen(
+  wasm: WasmModule,
+  ct: ClassType,
+  body: GrowableArray<Node>
+): GrowableArray<Node> {
+  var hasCond = false;
+  for (let m in body) {
+    if (m is ConditionalBlock) {
+      hasCond = true;
+      break;
+    }
+  }
+  if (!hasCond) {
+    return body;
+  }
+  let out = new Array<Node>(body.length);
+  for (let m in body) {
+    if (let ConditionalBlock {body as inner} = m) {
+      for (let im in inner) {
+        if (classMemberNodeIsActiveInCodegen(wasm, ct, im.id as i32)) {
+          out.push(im);
+        }
+      }
+    } else {
+      out.push(m);
+    }
+  }
+  return out;
 }
 
 /**
@@ -57,7 +476,7 @@ function unwrapExtensionInner(wasm: WasmModule, tIn: Type, stopAtEq: boolean): T
   var depth = 0;
   while (depth < 8 && cur is ClassType) {
     let ct = cur;
-    if (!ct.isExtension || ct.onType == null || (stopAtEq && ct.members.has('=='))) {
+    if (!ct.isExtension || ct.onType == null || (stopAtEq && classHasActiveMemberInCodegen(wasm, ct, '=='))) {
       break;
     }
     let subOn = substituteTypeParamsInCodegen(wasm,
@@ -453,6 +872,9 @@ function substituteTypeParamsInCodegenInner(
           null
         };
         inst.fieldSetterNames = ct.fieldSetterNames;
+        inst.conditionalConformances = ct.conditionalConformances;
+        inst.memberConditions = ct.memberConditions;
+        inst.memberNodeConditions = ct.memberNodeConditions;
         inst.decoratorSubjectName = ct.decoratorSubjectName;
         inst.decoratorFieldName = ct.decoratorFieldName;
         inst.decoratorSetterFieldName = ct.decoratorSetterFieldName;
@@ -660,11 +1082,8 @@ function addClassTransitiveInterfaces(
   seen: HashMap<String, boolean>
 ): void {
   let ctParams = getClassTypeParameters(ct);
-  for (let impl in ct.implementsList) {
-    if (impl is InterfaceType) {
-      let resolved = substituteTypeParamsInCodegen(wasm, ctParams, ct.typeArguments, impl) as InterfaceType;
-      addTransitiveInterfaces(wasm, resolved, allParams, allArgs, seen);
-    }
+  for (let impl in effectiveImplementsListInCodegen(wasm, ct)) {
+    addTransitiveInterfaces(wasm, impl, allParams, allArgs, seen);
   }
   let {superType} = ct;
   if (superType != null) {
@@ -800,19 +1219,15 @@ function findImplementedInterface(wasm: WasmModule, ct: ClassType,
   let seen = new Map<InterfaceKey, boolean>();
   let queue = new Array<InterfaceType>();
 
-  let ctParams = getClassTypeParameters(ct);
-  for (let impl in ct.implementsList) {
-    let resolved = substituteTypeParamsInCodegen(wasm, ctParams, ct.typeArguments, impl) as InterfaceType;
-    queue.push(resolved);
+  for (let impl in effectiveImplementsListInCodegen(wasm, ct)) {
+    queue.push(impl);
   }
 
   var currSuper = ct.superType;
   while (currSuper != null) {
     let superCt = currSuper;
-    let superCtParams = getClassTypeParameters(superCt);
-    for (let impl in superCt.implementsList) {
-      let resolved = substituteTypeParamsInCodegen(wasm, superCtParams, superCt.typeArguments, impl) as InterfaceType;
-      queue.push(resolved);
+    for (let impl in effectiveImplementsListInCodegen(wasm, superCt)) {
+      queue.push(impl);
     }
     currSuper = superCt.superType;
   }
@@ -1401,6 +1816,9 @@ export function eraseTypeParameters(wasm: WasmModule, t: Type): Type {
         }
         inst.members = ct.members;
         inst.staticMembers = ct.staticMembers;
+        inst.conditionalConformances = ct.conditionalConformances;
+        inst.memberConditions = ct.memberConditions;
+        inst.memberNodeConditions = ct.memberNodeConditions;
         inst.typeParameters = ct.typeParameters;
         inst.isExtension = ct.isExtension;
         if (ct.isExtension && ct.onType != null) {
@@ -1417,6 +1835,9 @@ export function eraseTypeParameters(wasm: WasmModule, t: Type): Type {
           inst.mixins.push(eraseTypeParameters(wasm, m) as MixinType);
         }
         inst.fieldSetterNames = ct.fieldSetterNames;
+        inst.conditionalConformances = ct.conditionalConformances;
+        inst.memberConditions = ct.memberConditions;
+        inst.memberNodeConditions = ct.memberNodeConditions;
         inst.decoratorSubjectName = ct.decoratorSubjectName;
         inst.decoratorFieldName = ct.decoratorFieldName;
         inst.decoratorSetterFieldName = ct.decoratorSetterFieldName;
@@ -3361,6 +3782,9 @@ export function mapMixinThisInType(ct: ClassType, type: Type): Type {
           }
           inst.members = resolvedCt.members;
           inst.staticMembers = resolvedCt.staticMembers;
+          inst.conditionalConformances = resolvedCt.conditionalConformances;
+          inst.memberConditions = resolvedCt.memberConditions;
+          inst.memberNodeConditions = resolvedCt.memberNodeConditions;
           inst.constructorType = if (resolvedCt.constructorType != null) {
             let ctor = resolvedCt.constructorType as FunctionType;
             let newParams = new Array<Type>();

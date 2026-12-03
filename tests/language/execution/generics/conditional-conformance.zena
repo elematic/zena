@@ -1,0 +1,184 @@
+// @mode: run
+// @stdlib: true
+// @result: 0
+
+import { HashMap } from 'zena:collections';
+import { hash, equals, Iterator, Step } from 'zena:core';
+
+interface Named {
+  name(): String;
+}
+
+final class Person implements Named {
+  #n: String;
+  new(n: String) : #n = n;
+  name(): String { return this.#n; }
+}
+
+final class Plain {
+  v: i32;
+  new(this.v);
+}
+
+class MyBox<T> {
+  value: T;
+  new(this.value);
+
+  when (T extends Stringable) implements Stringable {
+    [Stringable.toString](): String {
+      return toString(this.value);
+    }
+  }
+
+  when (T extends Equatable) implements Equatable {
+    operator ==(other: MyBox<T>): boolean {
+      return equals(this.value, other.value);
+    }
+  }
+
+  when (T extends Hashable) implements Hashable {
+    hashCode(): i32 {
+      return hash(this.value);
+    }
+  }
+
+  when (T extends Named) {
+    label(): String {
+      return `named:${this.value.name()}`;
+    }
+  }
+}
+
+final class SubBox<T> extends MyBox<T> {
+  new(value: T) : super(value);
+}
+
+final class Pair<A, B> {
+  first: A;
+  second: B;
+  new(this.first, this.second);
+
+  when (A extends Equatable, B extends Equatable) implements Equatable {
+    operator ==(other: Pair<A, B>): boolean {
+      return equals(this.first, other.first) && equals(this.second, other.second);
+    }
+  }
+}
+
+interface Steppable {
+  step(): i32;
+}
+
+final class StepNum implements Steppable {
+  v: i32;
+  new(this.v);
+  step(): i32 { return this.v; }
+}
+
+final class CondIter<T> {
+  value: T;
+  var #used = false;
+  new(this.value);
+
+  when (T extends Steppable) implements Iterator<T> {
+    next(): Step<T> {
+      if (this.#used) { return (0, _, _); }
+      this.#used = true;
+      return (1, this.value, _);
+    }
+  }
+}
+
+function render(s: Stringable): String {
+  return toString(s);
+}
+
+function asAny(x: anyref): anyref {
+  return x;
+}
+
+function renderUnion(x: Stringable | Plain): String {
+  if (x is Stringable) {
+    return toString(x);
+  }
+  return 'plain';
+}
+
+export let main = (): i32 => {
+  // 1. Conditional Stringable dispatch & nested conditional conformance
+  let bi = new MyBox<i32>(42);
+  let bs = new MyBox<String>('hi');
+  let nested = new MyBox<MyBox<i32>>(new MyBox<i32>(99));
+  let plain = new MyBox<Plain>(new Plain(7));
+
+  if (render(bi) != '42') { return 1; }
+  if (render(bs) != 'hi') { return 2; }
+  if (render(nested) != '99') { return 3; }
+  if (toString(bi) != '42') { return 4; }
+  if (toString(nested) != '99') { return 5; }
+
+  // 2. Runtime `is Stringable` reflects per-specialization conditional conformance
+  let anyBi = asAny(bi);
+  let anyPlain = asAny(plain);
+  if (!(anyBi is Stringable)) { return 6; }
+  if (anyPlain is Stringable) { return 7; }
+
+  // 3. Conditional Equatable: value equality when satisfied, identity when not
+  let bi2 = new MyBox<i32>(42);
+  let bi3 = new MyBox<i32>(43);
+  if (!(bi == bi2)) { return 8; }
+  if (bi == bi3) { return 9; }
+
+  let plain2 = new MyBox<Plain>(new Plain(7));
+  if (plain == plain2) { return 10; }
+  if (!(plain == plain)) { return 11; }
+
+  // 4. Conditional Hashable + HashMap keys (including nested)
+  let map = new HashMap<MyBox<i32>, String>();
+  map[new MyBox<i32>(1)] = 'one';
+  map[new MyBox<i32>(2)] = 'two';
+  if ((map[new MyBox<i32>(1)] ?? '') != 'one') { return 12; }
+  if ((map[new MyBox<i32>(2)] ?? '') != 'two') { return 13; }
+
+  let nestedMap = new HashMap<MyBox<MyBox<i32>>, i32>();
+  nestedMap[new MyBox(new MyBox(5))] = 50;
+  if ((nestedMap[new MyBox(new MyBox(5))] ?? 0) != 50) { return 14; }
+
+  // 5. Standalone conditional method (body calls T.name(); unsatisfied MyBox<Plain>
+  //    is instantiated in the same module without lowering `label()`)
+  let namedBox = new MyBox<Person>(new Person('Ada'));
+  if (namedBox.label() != 'named:Ada') { return 15; }
+
+  // 6. Multiple constraints on Pair<A, B>
+  let p1 = new Pair<i32, String>(1, 'a');
+  let p2 = new Pair<i32, String>(1, 'a');
+  let p3 = new Pair<i32, String>(1, 'b');
+  if (!(p1 == p2)) { return 16; }
+  if (p1 == p3) { return 17; }
+  let pp1 = new Pair<i32, Plain>(1, new Plain(1));
+  let pp2 = new Pair<i32, Plain>(1, new Plain(1));
+  if (pp1 == pp2) { return 18; }
+
+  // 7. Conditional Iterable<T> with for-in
+  let ci = new CondIter<StepNum>(new StepNum(12));
+  let _ciPlain = new CondIter<Plain>(new Plain(0));
+  var sum = 0;
+  for (let item in ci) {
+    sum += item.step();
+  }
+  if (sum != 12) { return 19; }
+
+  // 8. Subclass inherits conditional conformance
+  let sub = new SubBox<i32>(77);
+  if (render(sub) != '77') { return 20; }
+  let subPlain = new SubBox<Plain>(new Plain(1));
+  if (asAny(subPlain) is Stringable) { return 21; }
+
+  // 9. Nullish coalescing flowing into a Stringable union slot (hostCoalesceArmAdaptation)
+  let maybe: String | null = 'hello';
+  let missing: String | null = null;
+  if (renderUnion(maybe ?? '') != 'hello') { return 22; }
+  if (renderUnion(missing ?? 'fallback') != 'fallback') { return 23; }
+
+  return 0;
+};

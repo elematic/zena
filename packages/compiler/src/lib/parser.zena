@@ -85,6 +85,8 @@ import {
   MethodDefinition,
   AccessorDeclaration,
   SetterInfo,
+  ConditionalConstraint,
+  ConditionalBlock,
   SuperExpression,
   FieldInitializer,
   SuperInitializer,
@@ -4116,6 +4118,8 @@ export final class Parser {
           try {
             if (isSealed && this.#check(TokenType.Case)) {
               this.#parseSealedVariants(sealedVariants);
+            } else if (this.#isConditionalBlockStart()) {
+              body.push(this.#parseConditionalBlock());
             } else {
               body.push(this.#parseClassMember());
             }
@@ -4129,6 +4133,8 @@ export final class Parser {
         } else {
           if (isSealed && this.#check(TokenType.Case)) {
             this.#parseSealedVariants(sealedVariants);
+          } else if (this.#isConditionalBlockStart()) {
+            body.push(this.#parseConditionalBlock());
           } else {
             body.push(this.#parseClassMember());
           }
@@ -4213,6 +4219,97 @@ export final class Parser {
     return new SealedVariant(variantName, params, this.#makeLocation(variantStart));
   }
   
+  #isConditionalBlockStart(): boolean {
+    if (!this.#check(TokenType.Identifier) || this.#peek().value != "when") {
+      return false;
+    }
+    if (this.#peek2().kind != TokenType.LParen) {
+      return false;
+    }
+    if (this.#current + 3 >= this.#tokens.length) {
+      return false;
+    }
+    return this.#peek3().kind == TokenType.Identifier &&
+        this.#tokens[this.#current + 3].kind == TokenType.Extends;
+  }
+
+  #parseConditionalConstraint(): ConditionalConstraint {
+    let start = this.#peek();
+    let param = this.#parseIdentifier();
+    this.#consume(TokenType.Extends, "Expected 'extends' in 'when' constraint");
+    let constraint = this.#parseTypeAnnotation();
+    return new ConditionalConstraint(param, constraint, this.#makeLocation(start));
+  }
+
+  #parseConditionalBlock(): ConditionalBlock {
+    let startToken = this.#peek();
+    this.#advance(); // consume contextual 'when'
+    this.#consume(TokenType.LParen, "Expected '(' after 'when'");
+    let constraints = growable<ConditionalConstraint>([this.#parseConditionalConstraint()]);
+    while (this.#match(TokenType.Comma) && !this.#check(TokenType.RParen)) {
+      constraints.push(this.#parseConditionalConstraint());
+    }
+    this.#consume(TokenType.RParen, "Expected ')' after 'when' constraints");
+
+    var implementsList: GrowableArray<TypeAnnotation> | null = null;
+    if (this.#match(TokenType.Implements)) {
+      let impls = new Array<TypeAnnotation>(2);
+      if (this.#check(TokenType.LBrace) || this.#isAtEnd()) {
+        if (this.#recover) {
+          this.#recordSyntaxError(this.#error("Expected type annotation"));
+        }
+        let st = this.#peek();
+        impls.push(new NamedTypeAnnotation("", null, false, this.#makeLocation(st)));
+      } else {
+        impls.push(this.#parseTypeAnnotation());
+        while (this.#match(TokenType.Comma)) {
+          if (this.#check(TokenType.LBrace) || this.#isAtEnd()) {
+            if (this.#recover) {
+              this.#recordSyntaxError(this.#error("Expected type annotation"));
+            }
+            let st = this.#peek();
+            impls.push(new NamedTypeAnnotation("", null, false, this.#makeLocation(st)));
+          } else {
+            impls.push(this.#parseTypeAnnotation());
+          }
+        }
+      }
+      implementsList = impls;
+    }
+
+    this.#consume(TokenType.LBrace, "Expected '{' before 'when' block body");
+    let body = new Array<Node>(4);
+    while (!this.#check(TokenType.RBrace) && !this.#isAtEnd()) {
+      if (this.#recover) {
+        let posBefore = this.#current;
+        try {
+          if (this.#isConditionalBlockStart()) {
+            body.push(this.#parseConditionalBlock());
+          } else {
+            body.push(this.#parseClassMember());
+          }
+        } catch (e) {
+          this.#recordSyntaxError(e);
+          this.#synchronizeClassMember(posBefore);
+        }
+        if (this.#current == posBefore && !this.#check(TokenType.RBrace) && !this.#isAtEnd()) {
+          this.#advance();
+        }
+      } else if (this.#isConditionalBlockStart()) {
+        body.push(this.#parseConditionalBlock());
+      } else {
+        body.push(this.#parseClassMember());
+      }
+    }
+    if (this.#recover && !this.#check(TokenType.RBrace)) {
+      this.#recordSyntaxError(this.#error("Expected '}' after 'when' block body"));
+    } else {
+      this.#consume(TokenType.RBrace, "Expected '}' after 'when' block body");
+    }
+
+    return new ConditionalBlock(constraints, implementsList, body, this.#makeLocation(startToken));
+  }
+
   #parseClassMember(): Node {
     let startToken = this.#peek();
     

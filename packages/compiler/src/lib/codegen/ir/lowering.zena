@@ -11563,7 +11563,21 @@ export final class FunctionLowerer {
    * leaves the merged value alone.
    */
   hostCoalesceArmAdaptation(bin: BinaryExpression, value: i32): i32 {
-    if (this.func.model.getInterfaceAdaptation(bin) == null) {
+    let ia = this.func.model.getInterfaceAdaptation(bin);
+    if (ia == null) {
+      return value;
+    }
+    let binTypeOpt = this.func.model.getNodeType(bin);
+    if (binTypeOpt == null) {
+      return value;
+    }
+    let binBase = unwrapAliases(getNonNullableType(
+        eraseTypeParameters(this.wasm,
+            substituteTypeParamsInFunctionContext(this.wasm, this.func, binTypeOpt))));
+    let tgtType = eraseTypeParameters(this.wasm,
+        substituteTypeParamsInFunctionContext(this.wasm, this.func, ia.target));
+    if (!(binBase is InterfaceType) || !(tgtType is InterfaceType) ||
+        getInterfaceKey(binBase) != getInterfaceKey(tgtType)) {
       return value;
     }
     let packed = this.#applyInterfaceAdaptation(bin, value);

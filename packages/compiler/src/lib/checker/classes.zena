@@ -3,10 +3,10 @@ import { growable } from 'zena:core';
 import { FlowUnreachable } from '../analysis/flow.zena';
 import { walkEnter } from '../visitor.zena';
 import {
-  AccessorDeclaration, BlockStatement, CaseClassParam, ClassDeclaration, Decorator, Expression, FieldDefinition, FieldInitializer, Identifier, MethodDefinition, MethodSignature, MixinDeclaration, NamedTypeAnnotation, Node, SealedVariant, SetterInfo, SourceLocation, SuperInitializer, TypeAnnotation, hasEnsuresClause, isBuiltinDecoratorName, isSymbolFieldDeclaration, syntacticMemberName
+  AccessorDeclaration, BlockStatement, CaseClassParam, ClassDeclaration, ConditionalBlock, Decorator, Expression, FieldDefinition, FieldInitializer, Identifier, MethodDefinition, MethodSignature, MixinDeclaration, NamedTypeAnnotation, Node, SealedVariant, SetterInfo, SourceLocation, SuperInitializer, TypeAnnotation, hasEnsuresClause, isBuiltinDecoratorName, isSymbolFieldDeclaration, syntacticMemberName
 } from '../ast.zena';
 import {
-  BooleanType, ClassType, DecoratedField, ErrorType, FieldInfo, FunctionDeclInfo, FunctionType, I32Type, InterfaceType, MethodInfo, MixinType, OwnershipHandle, ReceiverKind, Type, TypeParameterType, VoidType, instantiateClassType, isNullableType, isScopedType, mentionsTypeParams, ownershipHandleInner, ownershipHandleOf, requiredParameterCount, scopedFieldNames, scopedInner, scopedTypeParamsOf, soleNonNullMember, typeCarriesOwner, typeToString
+  BooleanType, ClassType, ConditionalConformance, ConditionalConstraintInfo, DecoratedField, ErrorType, FieldInfo, FunctionDeclInfo, FunctionType, I32Type, InterfaceType, MethodInfo, MixinType, OwnershipHandle, ReceiverKind, Type, TypeParameterType, VoidType, instantiateClassType, isNullableType, isScopedType, mentionsTypeParams, ownershipHandleInner, ownershipHandleOf, requiredParameterCount, scopedFieldNames, scopedInner, scopedTypeParamsOf, soleNonNullMember, typeCarriesOwner, typeToString
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { SymbolId, noSymbolId } from '../scope/symbol.zena';
@@ -23,7 +23,7 @@ import {
 import { validateFunctionDecorators } from './declarations.zena';
 import { checkExpression } from './expressions.zena';
 import {
-  rejectClassTypeParamsInStatic, selfTypeOfClass, substituteThisType, substituteTypeParams
+  classMemberIsActive, rejectClassTypeParamsInStatic, selfTypeOfClass, substituteThisType, substituteTypeParams
 } from './generics.zena';
 import {
   displayMemberName, getMemberName, recordSymbolKeyedMemberIdentities,
@@ -669,6 +669,9 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
   classType.members.clear();
   classType.staticMembers.clear();
   classType.implementsList = new Array<InterfaceType>();
+  classType.conditionalConformances = new Array<ConditionalConformance>();
+  classType.memberConditions = null;
+  classType.memberNodeConditions = null;
   classType.mixins = new Array<MixinType>();
   classType.constructorType = null;
   classType.constructors.clear();
@@ -1698,6 +1701,14 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
     }
   }
 
+  // Register conditional `when (...)` blocks after unconditional members so
+  // duplicate checks see every unconditional field and method.
+  for (let member in cd.body) {
+    if (member is ConditionalBlock) {
+      registerConditionalBlock(ctx, cd, classType, member, ownFieldNames, ownMethodNames);
+    }
+  }
+
   // Handle sealed class variants.
   if (cd.isSealed && cd.sealedVariants != null) {
     let variants = cd.sealedVariants as GrowableArray<SealedVariant>;
@@ -1865,6 +1876,202 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
  * one here, at registration, so every drop site checked later finds
  * it; lowering releases the fields as its whole body.
  */
+/**
+ * Registers one conditional `when (...) [implements ...] { ... }` block on a
+ * generic class: validates constraints against the class's type parameters,
+ * resolves its conditional interfaces, and registers its conditional methods
+ * and accessors with their `memberConditions` / `memberNodeConditions` entries.
+ */
+function registerConditionalBlock(
+  ctx: CheckerContext,
+  cd: ClassDeclaration,
+  classType: ClassType,
+  cb: ConditionalBlock,
+  ownFieldNames: Set<String>,
+  ownMethodNames: Set<String>
+): void {
+  let tParams = classType.typeParameters;
+  if (tParams == null || tParams.length == 0) {
+    ctx.error(
+      "Conditional 'when' block can only be used on a generic class.",
+      DiagnosticCode.IncompatibleTypes,
+      cb.loc
+    );
+    return;
+  }
+
+  let resolvedConstraints = new Array<ConditionalConstraintInfo>(cb.constraints.length);
+  for (let c in cb.constraints) {
+    var matchedParam: TypeParameterType | null = null;
+    for (let tp in tParams) {
+      if (tp.name == c.param.name) {
+        matchedParam = tp;
+        break;
+      }
+    }
+    if (matchedParam == null) {
+      ctx.error(
+        `'${c.param.name}' is not a type parameter of class '${cd.name.name}'.`,
+        DiagnosticCode.SymbolNotFound,
+        c.param.loc
+      );
+      continue;
+    }
+    let bound = resolveTypeAnnotation(ctx, c.constraint);
+    resolvedConstraints.push(new ConditionalConstraintInfo(matchedParam, bound));
+  }
+
+  ctx.pushActiveParamBounds(resolvedConstraints);
+
+  let resolvedIfaces = new Array<InterfaceType>();
+  let {implementsList} = cb;
+  if (implementsList != null) {
+    for (let ifaceAnn in implementsList) {
+      let ifaceType = resolveTypeAnnotation(ctx, ifaceAnn);
+      if (ifaceType is InterfaceType) {
+        resolvedIfaces.push(ifaceType);
+      } else if (!(ifaceType is ErrorType)) {
+        ctx.error(
+          `'${typeToString(ifaceType)}' is not an interface.`,
+          DiagnosticCode.TypeMismatch,
+          ifaceAnn.loc
+        );
+      }
+    }
+  }
+
+  if (classType.memberConditions == null) {
+    classType.memberConditions = new HashMap<String, GrowableArray<ConditionalConstraintInfo>>();
+  }
+  if (classType.memberNodeConditions == null) {
+    classType.memberNodeConditions = new HashMap<i32, GrowableArray<ConditionalConstraintInfo>>();
+  }
+  let memberConditions = classType.memberConditions as HashMap<String, GrowableArray<ConditionalConstraintInfo>>;
+  let memberNodeConditions = classType.memberNodeConditions as HashMap<i32, GrowableArray<ConditionalConstraintInfo>>;
+  let blockMemberNames = new Array<String>();
+
+  for (let member in cb.body) {
+    match (member) {
+      case ConditionalBlock as nested: {
+        ctx.error(
+          "Nested 'when' blocks are not allowed.",
+          DiagnosticCode.IncompatibleTypes,
+          nested.loc
+        );
+      }
+      case FieldDefinition as fd: {
+        ctx.error(
+          "Fields are not allowed inside a 'when' block.",
+          DiagnosticCode.IncompatibleTypes,
+          fd.loc
+        );
+      }
+      case MethodDefinition as md: {
+        if (md.isConstructor) {
+          ctx.error(
+            "Constructors are not allowed inside a 'when' block.",
+            DiagnosticCode.IncompatibleTypes,
+            md.loc
+          );
+          continue;
+        }
+        if (md.isStatic) {
+          ctx.error(
+            "Static members are not allowed inside a 'when' block.",
+            DiagnosticCode.IncompatibleTypes,
+            md.loc
+          );
+          continue;
+        }
+        if (md.isAbstract && !cd.isAbstract && !cd.isSealed) {
+          ctx.error(
+            `Abstract method '${displayMemberName(getMemberName(ctx, md.name))}' can only appear within an abstract class.`,
+            DiagnosticCode.IncompatibleTypes,
+            md.loc
+          );
+        }
+        let methodName = getMemberName(ctx, md.name);
+        if (ownFieldNames.has(methodName) || ownMethodNames.has(methodName)) {
+          ctx.error(
+            `Duplicate member '${displayMemberName(methodName)}' in 'when' block of class '${cd.name.name}'.`,
+            DiagnosticCode.DuplicateDeclaration,
+            md.loc
+          );
+          continue;
+        }
+        let receiverKind = checkReceiverDeclaration(ctx, classType, md);
+        let methodType = checkMethodSignature(ctx, classType, md);
+        checkBorrowDerivation(
+          ctx, methodType.parameters, methodType.returnType,
+          classType.isResource ||
+              mentionsTypeParams(methodType.returnType, scopedTypeParamsOf(classType)),
+          md.loc);
+        let isPrivate = methodName.length > 0 && methodName.sliceBytes(0, 1) == "#";
+        let info = new MethodInfo(methodType, md.isAbstract, false, isPrivate, md.isFinal);
+        info.receiverKind = receiverKind;
+        classType.members[methodName] = info;
+        ownMethodNames.add(methodName);
+        blockMemberNames.push(methodName);
+        memberConditions[methodName] = resolvedConstraints;
+        memberNodeConditions[md.id as i32] = resolvedConstraints;
+      }
+      case AccessorDeclaration as acc: {
+        if (acc.isStatic) {
+          ctx.error(
+            "Static members are not allowed inside a 'when' block.",
+            DiagnosticCode.IncompatibleTypes,
+            acc.loc
+          );
+          continue;
+        }
+        let accName = getMemberName(ctx, acc.name);
+        let accType = resolveTypeAnnotation(ctx, acc.typeAnnotation);
+        if (acc.getter != null) {
+          let getterName = "get#" + accName;
+          if (ownFieldNames.has(accName) || ownMethodNames.has(getterName)) {
+            ctx.error(
+              `Duplicate member '${displayMemberName(accName)}' in 'when' block of class '${cd.name.name}'.`,
+              DiagnosticCode.DuplicateDeclaration,
+              acc.loc
+            );
+          } else {
+            let getterType = new FunctionType(new Array<Type>(), accType, new FunctionDeclInfo(null, null, null, null, acc.isFinal));
+            let isPrivate = getterName.length > 0 && getterName.sliceBytes(0, 1) == "#";
+            classType.members[getterName] = new MethodInfo(getterType, false, false, isPrivate, acc.isFinal);
+            ownMethodNames.add(getterName);
+            blockMemberNames.push(getterName);
+            memberConditions[getterName] = resolvedConstraints;
+          }
+        }
+        if (acc.setter != null) {
+          let setterName = "set#" + accName;
+          if (ownFieldNames.has(accName) || ownMethodNames.has(setterName)) {
+            ctx.error(
+              `Duplicate member '${displayMemberName(accName)}' in 'when' block of class '${cd.name.name}'.`,
+              DiagnosticCode.DuplicateDeclaration,
+              acc.loc
+            );
+          } else {
+            let setterParams = growable<Type>([accType]);
+            let setterType = new FunctionType(setterParams, new VoidType(), new FunctionDeclInfo(null, null, null, null, acc.isFinal));
+            let isPrivate = setterName.length > 0 && setterName.sliceBytes(0, 1) == "#";
+            classType.members[setterName] = new MethodInfo(setterType, false, false, isPrivate, acc.isFinal);
+            ownMethodNames.add(setterName);
+            blockMemberNames.push(setterName);
+            memberConditions[setterName] = resolvedConstraints;
+          }
+        }
+        memberNodeConditions[acc.id as i32] = resolvedConstraints;
+      }
+      case _: {}
+    }
+  }
+
+  ctx.popActiveParamBounds(resolvedConstraints.length);
+  classType.conditionalConformances.push(
+      new ConditionalConformance(resolvedConstraints, resolvedIfaces, blockMemberNames));
+}
+
 function synthesizeScopedRelease(ctx: CheckerContext, cd: ClassDeclaration,
     classType: ClassType): void {
   if (cd.isResource || scopedFieldNames(classType).length == 0) {
@@ -2043,6 +2250,86 @@ function exitClassBodyScope(ctx: CheckerContext, prevBodyThis: Type | null) {
 }
 
 /**
+ * Checks that `classType` implements every method and field of `ifaceType`
+ * under the current active `when`-block bounds. Conditional members whose
+ * constraints are not satisfied by the active bounds do not count as present.
+ */
+function checkInterfaceConformance(
+  ctx: CheckerContext,
+  classType: ClassType,
+  className: String,
+  ifaceType: InterfaceType,
+  loc: SourceLocation | null
+) {
+  for (let methodName in ifaceType.members.keys()) {
+    let ifaceMethodInfo = ifaceType.members[methodName];
+    if (ifaceMethodInfo is MethodInfo) {
+      let ifaceMethod = ifaceMethodInfo.type;
+      if (classType.members.has(methodName) && classType.members[methodName] is MethodInfo &&
+          classMemberIsActive(ctx, classType, methodName)) {
+        let classMethodInfo = classType.members[methodName];
+        let classMethod = classMethodInfo.type;
+        let expectedMethodType0 = substituteTypeParams(ifaceType.typeParameters, ifaceType.typeArguments, ifaceMethod);
+
+        var receiverType = classType as Type;
+        let tParams = classType.typeParameters;
+        if (tParams != null) {
+          if (tParams.length > 0) {
+            let typeArgs = new Array<Type>();
+            for (let tp in tParams) { typeArgs.push(tp as Type); }
+            receiverType = instantiateClassType(classType, typeArgs) as Type;
+          }
+        }
+
+        let expectedMethodType = substituteThisType(receiverType, expectedMethodType0);
+        let classSignatures = functionSignatures(classMethod);
+        let expectedSignatures = functionSignatures(expectedMethodType);
+        for (let expected in expectedSignatures) {
+          if (classSignatures.some((candidate) => isAssignableTo(ctx, candidate, expected))) {
+            continue;
+          }
+          let method = `Class '${className}' incorrectly implements interface '${ifaceType.name}': Method '${displayMemberName(methodName)}'`;
+          let message = if (expectedSignatures.length == 1) {
+            `${method} is type '${typeToString(classMethod)}' but expected '${typeToString(expected)}'.`
+          } else {
+            `${method} has no overload of type '${typeToString(expected)}'.`
+          };
+          ctx.error(message, DiagnosticCode.IncompatibleTypes, loc);
+        }
+      } else if (methodName.startsWith("get#") && classType.members.has(methodName.sliceBytes(4, methodName.length)) && classType.members[methodName.sliceBytes(4, methodName.length)] is FieldInfo) {
+        // A field can satisfy a getter interface method.
+      } else if (methodName.startsWith("set#") && classType.members.has(methodName.sliceBytes(4, methodName.length)) && classType.members[methodName.sliceBytes(4, methodName.length)] is FieldInfo) {
+        // A field can satisfy a setter interface method.
+      } else {
+        ctx.error(
+          "Class '" + className + "' incorrectly implements interface '" + ifaceType.name +
+          "': Method '" + displayMemberName(methodName) + "' is missing.",
+          DiagnosticCode.IncompatibleTypes,
+          loc
+        );
+      }
+    }
+  }
+  for (let fieldName in ifaceType.members.keys()) {
+    let ifaceFieldInfo = ifaceType.members[fieldName];
+    if (ifaceFieldInfo is FieldInfo) {
+      let getterName = "get#" + fieldName;
+      let hasField = classType.members.has(fieldName) && classType.members[fieldName] is FieldInfo;
+      let hasGetter = classType.members.has(getterName) && classType.members[getterName] is MethodInfo &&
+          classMemberIsActive(ctx, classType, getterName);
+      if (!hasField && !hasGetter) {
+        ctx.error(
+          "Class '" + className + "' incorrectly implements interface '" + ifaceType.name +
+          "': Getter for '" + displayMemberName(fieldName) + "' is missing.",
+          DiagnosticCode.IncompatibleTypes,
+          loc
+        );
+      }
+    }
+  }
+}
+
+/**
  * The body of one method or accessor, under a scope
  * enterClassBodyScope has already set up. Split out of
  * checkClassBodies so a module whose bodies wait to be reached can
@@ -2050,6 +2337,25 @@ function exitClassBodyScope(ctx: CheckerContext, prevBodyThis: Type | null) {
  * registered.
  */
 function checkClassMemberBody(
+    ctx: CheckerContext,
+    classType: ClassType,
+    member: Node) {
+  let conds: GrowableArray<ConditionalConstraintInfo> | null = if (classType.memberNodeConditions != null) {
+    let map = classType.memberNodeConditions as HashMap<i32, GrowableArray<ConditionalConstraintInfo>>;
+    if (let (true, c) = map.get(member.id as i32)) c else null
+  } else {
+    null
+  };
+  if (conds != null) {
+    ctx.pushActiveParamBounds(conds);
+  }
+  checkClassMemberBodyInner(ctx, classType, member);
+  if (conds != null) {
+    ctx.popActiveParamBounds(conds.length);
+  }
+}
+
+function checkClassMemberBodyInner(
     ctx: CheckerContext,
     classType: ClassType,
     member: Node) {
@@ -2321,90 +2627,62 @@ export function checkClassBodies(
           checkClassMemberBody(ctx, classType, member as Node);
         }
       }
+      case ConditionalBlock as cb: {
+        for (let inner in cb.body) {
+          match (inner) {
+            case MethodDefinition as md: {
+              let conds: GrowableArray<ConditionalConstraintInfo> | null = if (classType.memberNodeConditions != null) {
+                let map = classType.memberNodeConditions as HashMap<i32, GrowableArray<ConditionalConstraintInfo>>;
+                if (let (true, c) = map.get(md.id as i32)) c else null
+              } else {
+                null
+              };
+              if (conds != null) { ctx.pushActiveParamBounds(conds); }
+              let sigType = ctx.model.getNodeTypeDirect(md);
+              if (sigType is FunctionType) {
+                checkMethodParameterDefaults(ctx, classType, sigType, md);
+              }
+              if (conds != null) { ctx.popActiveParamBounds(conds.length); }
+              if (deferred != null) {
+                deferred.addMember(inner as Node, cd);
+              } else {
+                checkClassMemberBody(ctx, classType, inner as Node);
+              }
+            }
+            case AccessorDeclaration {}: {
+              if (deferred != null) {
+                deferred.addMember(inner as Node, cd);
+              } else {
+                checkClassMemberBody(ctx, classType, inner as Node);
+              }
+            }
+            case _: {}
+          }
+        }
+      }
       case _: {}
     }
   }
 
-  // Check interface conformance.
+  // Check unconditional interface conformance.
   let {implementsList} = cd;
   if (implementsList != null) {
-    let implList = implementsList;
-    for (let ifaceAnn in implList) {
+    for (let ifaceAnn in implementsList) {
       let ifaceType = resolveTypeAnnotation(ctx, ifaceAnn);
       if (ifaceType is InterfaceType) {
-        // Check all interface methods are implemented.
-        for (let methodName in ifaceType.members.keys()) {
-          let ifaceMethodInfo = ifaceType.members[methodName];
-          if (ifaceMethodInfo is MethodInfo) {
-            let ifaceMethod = ifaceMethodInfo.type;
-            if (classType.members.has(methodName) && classType.members[methodName] is MethodInfo) {
-              let classMethodInfo = classType.members[methodName];
-              let classMethod = classMethodInfo.type;
-              // Check signature compatibility.
-              let expectedMethodType0 = substituteTypeParams(ifaceType.typeParameters, ifaceType.typeArguments, ifaceMethod);
-              
-              var receiverType = classType as Type;
-              let tParams = classType.typeParameters;
-              if (tParams != null) {
-                if (tParams.length > 0) {
-                  let typeArgs = new Array<Type>();
-                  for (let tp in tParams) { typeArgs.push(tp as Type); }
-                  receiverType = instantiateClassType(classType, typeArgs) as Type;
-                }
-              }
-              
-              let expectedMethodType = substituteThisType(receiverType, expectedMethodType0);
-              // Every signature the interface declares under this name
-              // needs a class method assignable to it, from any of the
-              // class's overloads.
-              let classSignatures = functionSignatures(classMethod);
-              let expectedSignatures = functionSignatures(expectedMethodType);
-              for (let expected in expectedSignatures) {
-                if (classSignatures.some((candidate) => isAssignableTo(ctx, candidate, expected))) {
-                  continue;
-                }
-                let method = `Class '${className}' incorrectly implements interface '${ifaceType.name}': Method '${displayMemberName(methodName)}'`;
-                let message = if (expectedSignatures.length == 1) {
-                  `${method} is type '${typeToString(classMethod)}' but expected '${typeToString(expected)}'.`
-                } else {
-                  `${method} has no overload of type '${typeToString(expected)}'.`
-                };
-                ctx.error(message, DiagnosticCode.IncompatibleTypes, cd.loc);
-              }
-            } else if (methodName.startsWith("get#") && classType.members.has(methodName.sliceBytes(4, methodName.length)) && classType.members[methodName.sliceBytes(4, methodName.length)] is FieldInfo) {
-              // A field can satisfy a getter interface method.
-            } else if (methodName.startsWith("set#") && classType.members.has(methodName.sliceBytes(4, methodName.length)) && classType.members[methodName.sliceBytes(4, methodName.length)] is FieldInfo) {
-              // A field can satisfy a setter interface method.
-            } else {
-              ctx.error(
-                "Class '" + className + "' incorrectly implements interface '" + ifaceType.name +
-                "': Method '" + displayMemberName(methodName) + "' is missing.",
-                DiagnosticCode.IncompatibleTypes,
-                cd.loc
-              );
-            }
-          }
-        }
-        // Check all interface fields are implemented.
-        for (let fieldName in ifaceType.members.keys()) {
-          let ifaceFieldInfo = ifaceType.members[fieldName];
-          if (ifaceFieldInfo is FieldInfo) {
-            // Interface field requires at least a getter.
-            let getterName = "get#" + fieldName;
-            let hasField = classType.members.has(fieldName) && classType.members[fieldName] is FieldInfo;
-            let hasGetter = classType.members.has(getterName) && classType.members[getterName] is MethodInfo;
-            if (!hasField && !hasGetter) {
-              ctx.error(
-                "Class '" + className + "' incorrectly implements interface '" + ifaceType.name +
-                "': Getter for '" + displayMemberName(fieldName) + "' is missing.",
-                DiagnosticCode.IncompatibleTypes,
-                cd.loc
-              );
-            }
-          }
-        }
+        checkInterfaceConformance(ctx, classType, className, ifaceType, cd.loc);
       }
     }
+  }
+
+  // Check conditional interface conformances under each `when` block's active bounds.
+  for (let conf in classType.conditionalConformances) {
+    if (conf.implementsList.length == 0) { continue; }
+    ctx.pushActiveParamBounds(conf.constraints);
+    for (let ifaceType in conf.implementsList) {
+      checkInterfaceConformance(ctx, classType, className, ifaceType, cd.loc);
+    }
+    ctx.popActiveParamBounds(conf.constraints.length);
   }
 
   // A resource class is defined by holding something the GC cannot reclaim,

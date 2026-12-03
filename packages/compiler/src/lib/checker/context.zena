@@ -13,7 +13,7 @@ import {
   makeNodeIdGenerator
 } from '../ast.zena';
 import {
-  BooleanType, ClassType, EnumType, ErrorType, F32Type, F64Type, FieldInfo,
+  BooleanType, ClassType, ConditionalConstraintInfo, EnumType, ErrorType, F32Type, F64Type, FieldInfo,
   FunctionDeclInfo, FunctionType, HoleType, I16Type, I32Type, I64Type,
   I8Type, InterfaceType, MixinType, NeverType, NullType, SymbolType, Type,
   TypeAliasType, TypeId, TypeInterner, TypeParameterType, U16Type, U32Type,
@@ -2326,6 +2326,46 @@ export final class CheckerContext {
   pushDeclaringType(t: Type): void { this.#declaringTypes.push(t); }
   popDeclaringType(): void { this.#declaringTypes.pop(); }
   declaringTypes: Array<Type> { get { return this.#declaringTypes; } }
+
+  /**
+   * Extra upper bounds active on class type parameters while checking the body
+   * and `implements` clauses of a `when (...)` conditional block.
+   */
+  #activeParamBounds = new Array<ConditionalConstraintInfo>();
+
+  pushActiveParamBounds(constraints: GrowableArray<ConditionalConstraintInfo>): void {
+    for (let c in constraints) {
+      this.#activeParamBounds.push(c);
+    }
+  }
+
+  popActiveParamBounds(count: i32): void {
+    for (var i = 0; i < count; i += 1) {
+      this.#activeParamBounds.pop();
+    }
+  }
+
+  activeParamBounds: Array<ConditionalConstraintInfo> {
+    get { return this.#activeParamBounds; }
+  }
+
+  /**
+   * Active `(classUid, constraintKey)` evaluations for conditional conformance,
+   * breaking cycles on recursive classes such as `class Loop extends Box<Loop>`.
+   */
+  #conditionalCheckActive = new Set<String>();
+
+  enterConditionalCheck(key: String): boolean {
+    if (this.#conditionalCheckActive.has(key)) {
+      return false;
+    }
+    this.#conditionalCheckActive.add(key);
+    return true;
+  }
+
+  leaveConditionalCheck(key: String): void {
+    this.#conditionalCheckActive.delete(key);
+  }
 
   /** Whether the method being checked consumes its receiver. */
   owningReceiver: boolean { get { return this.#body.owningReceiver; } }
