@@ -2,6 +2,7 @@ import {suite, test} from 'zena:test';
 import {equal, fail, isFalse, isNull, isTrue} from 'zena:assert';
 import {sha256HexOfString} from 'zena:crypto';
 import {exists, isFile, listDir, readFile, writeFile} from 'zena:fs';
+import {runWith} from 'zena:process';
 import {monotonic} from 'zena:time';
 import {RunResult, StepSource, Succeeded} from 'workflow/engine';
 import {CacheKey, Fingerprint} from 'workflow/fingerprint';
@@ -13,7 +14,14 @@ import {
   resolveGitCommonDir,
   resolveSharedCacheDir,
 } from 'zebra/disk-cache';
-import {ensureDir, ensureParentDir, removeTreeIfExists, withRoot} from 'zebra/fs-util';
+import {
+  ensureDir,
+  ensureParentDir,
+  isFileExecutable,
+  removeTreeIfExists,
+  setFileExecutable,
+  withRoot,
+} from 'zebra/fs-util';
 import {buildTarget} from 'zebra/runner';
 import {ScriptRef} from 'zebra/wireit-config';
 
@@ -319,6 +327,63 @@ export let tests = suite('zebra shared disk cache', () => {
       isTrue(sourceOf(second.result, ':build') == StepSource.Cache);
       equal(await readFile(withRoot(dirB, 'out/res.txt')), 'shared-by-env\n');
       isFalse(await exists(withRoot(dirB, '.ran')));
+    } finally {
+      await removeTreeIfExists(base);
+    }
+  });
+
+  test('shared cache preserves executable permissions across worktrees and repairs stripped mode bits', async () => {
+    let base = freshDir('exec-preserve');
+    let mainRepo = `${base}/repo`;
+    let wtB = `${base}/repo-wt-b`;
+    let commonGit = `${mainRepo}/.git`;
+    try {
+      await ensureDir(`${commonGit}/worktrees/wt-b`);
+      await write(wtB, '.git', `gitdir: ${commonGit}/worktrees/wt-b\n`);
+      await write(commonGit, 'worktrees/wt-b/commondir', '../..\n');
+
+      for (let root in [mainRepo, wtB]) {
+        await write(
+          root,
+          'zebra.json',
+          `{
+            "scripts": {
+              "build": {
+                "command": "mkdir -p out && printf '#!/bin/sh\\necho ok-exec\\n' > out/tool.sh && chmod +x out/tool.sh && echo ran > .ran",
+                "files": ["input.txt"],
+                "output": ["out/tool.sh"]
+              }
+            }
+          }`,
+        );
+        await write(root, 'input.txt', 'v1\n');
+      }
+
+      let entry = new ScriptRef('', 'build');
+
+      let first = await buildTarget(mainRepo, entry, {lookupEnv: emptyEnv});
+      isTrue(first.result.allSucceeded);
+      isTrue(sourceOf(first.result, ':build') == StepSource.Ran);
+      isTrue(isFileExecutable(withRoot(mainRepo, 'out/tool.sh')));
+
+      // Linked worktree restores out/tool.sh with its executable bit intact.
+      let restored = await buildTarget(wtB, entry, {lookupEnv: emptyEnv});
+      isTrue(restored.result.allSucceeded);
+      isTrue(sourceOf(restored.result, ':build') == StepSource.Cache);
+      isFalse(await exists(withRoot(wtB, '.ran')));
+      let restoredTool = withRoot(wtB, 'out/tool.sh');
+      isTrue(isFileExecutable(restoredTool));
+      let execRes = await runWith(['./out/tool.sh'], {cwd: wtB});
+      isTrue(execRes.succeeded(), execRes.stderr);
+      equal(execRes.stdout, 'ok-exec\n');
+
+      // Clearing the executable bit invalidates freshness and restores +x from cache.
+      setFileExecutable(restoredTool, false);
+      isFalse(isFileExecutable(restoredTool));
+      let repaired = await buildTarget(wtB, entry, {lookupEnv: emptyEnv});
+      isTrue(repaired.result.allSucceeded);
+      isTrue(sourceOf(repaired.result, ':build') == StepSource.Cache);
+      isTrue(isFileExecutable(restoredTool));
     } finally {
       await removeTreeIfExists(base);
     }

@@ -77,7 +77,7 @@ pub(crate) mod bindings {
     });
 }
 
-use bindings::zena::host::{extensions, http_server, process, secrets, terminal, wasm};
+use bindings::zena::host::{extensions, http_server, permissions, process, secrets, terminal, wasm};
 use bindings::zena::wasm::{run as wasm_run, run_interactive as wasm_interactive, vfs as wasm_vfs};
 
 /// The most output a captured run keeps from each stream.
@@ -317,6 +317,7 @@ fn linker_inner(engine: &Engine, use_vfs: bool) -> Result<Linker<ComponentState>
     add_wasm_to_linker(&mut linker, |state| state)?;
     http_server::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     secrets::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
+    permissions::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     terminal::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     extensions::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     add_stack_trace_to_linker(&mut linker)?;
@@ -3063,6 +3064,65 @@ fn write_private(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()>
     std::fs::write(path, contents)
 }
 
+// ============================================================================
+// zena:host/permissions
+// ============================================================================
+
+impl permissions::Host for ComponentState {
+    fn is_executable(&mut self, path: String) -> Result<std::result::Result<bool, String>> {
+        let grant = self.granted("reading file permissions")?;
+        let Some(host) = translate(&path, &grant.path_map) else {
+            return Ok(Err(format!("{path} is outside the preopened directories")));
+        };
+        Ok(file_is_executable(&host).map_err(|e| format!("{path}: {e}")))
+    }
+
+    fn set_executable(
+        &mut self,
+        path: String,
+        executable: bool,
+    ) -> Result<std::result::Result<(), String>> {
+        let grant = self.granted("setting file permissions")?;
+        let Some(host) = translate(&path, &grant.path_map) else {
+            return Ok(Err(format!("{path} is outside the preopened directories")));
+        };
+        Ok(set_file_executable(&host, executable).map_err(|e| format!("{path}: {e}")))
+    }
+}
+
+#[cfg(unix)]
+fn file_is_executable(path: &std::path::Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path)?.permissions().mode();
+    Ok((mode & 0o111) != 0)
+}
+
+#[cfg(not(unix))]
+fn file_is_executable(path: &std::path::Path) -> std::io::Result<bool> {
+    let _ = std::fs::metadata(path)?;
+    Ok(false)
+}
+
+#[cfg(unix)]
+fn set_file_executable(path: &std::path::Path, executable: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path)?.permissions().mode();
+    let next = if executable {
+        // Grant execute wherever read is set (e.g. 0644 -> 0755, 0600 -> 0700),
+        // always including owner execute.
+        mode | ((mode & 0o444) >> 2) | 0o100
+    } else {
+        mode & !0o111
+    };
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(next))
+}
+
+#[cfg(not(unix))]
+fn set_file_executable(path: &std::path::Path, _executable: bool) -> std::io::Result<()> {
+    let _ = std::fs::metadata(path)?;
+    Ok(())
+}
+
 /// Writes `prompt` to stderr and reads a line from stdin with the
 /// terminal's echo off, restoring it afterwards.
 #[cfg(unix)]
@@ -4016,5 +4076,26 @@ mod server_tests {
         use std::io::Read as _;
         let mut buf = [0u8; 16];
         assert!(matches!(client.read(&mut buf), Ok(0) | Err(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_permissions_toggle_executable_bit() {
+        let dir = std::env::temp_dir().join(format!(
+            "zena-perms-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tool.sh");
+        std::fs::write(&file, b"#!/bin/sh\necho ok\n").unwrap();
+
+        assert!(!file_is_executable(&file).unwrap());
+        set_file_executable(&file, true).unwrap();
+        assert!(file_is_executable(&file).unwrap());
+        set_file_executable(&file, false).unwrap();
+        assert!(!file_is_executable(&file).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

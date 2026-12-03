@@ -48,7 +48,7 @@ import {
   resolveSharedCacheDir,
   stateDirOf,
 } from './disk-cache.zena';
-import {ensureParentDir, readFileOrNull, withRoot} from './fs-util.zena';
+import {ensureParentDir, isFileExecutable, readFileOrNull, withRoot} from './fs-util.zena';
 import {FileHasher} from './fs-walk.zena';
 import {
   CacheMode,
@@ -512,6 +512,7 @@ async function resolveWorkspaceConcurrencyGroups(
 }
 
 async function verifyManifestOutputs(
+  root: String,
   hasher: FileHasher,
   manifest: OutputManifest,
 ): Future<boolean> {
@@ -521,6 +522,9 @@ async function verifyManifestOutputs(
     }
     let current = await hasher.hashIfExists(entry.name);
     if (current == null || current.value != entry.fingerprint.value) {
+      return false;
+    }
+    if (entry.executable && !isFileExecutable(withRoot(root, entry.name))) {
       return false;
     }
   }
@@ -785,7 +789,7 @@ async function runTargetOnce(
       new RunOptions(
         jobs,
         force,
-        (step, manifest) => verifyManifestOutputs(hasher, manifest),
+        (step, manifest) => verifyManifestOutputs(root, hasher, manifest),
         servicePool,
         (step: StepKey) => {
           if (filesetKeys.has(step.value)) {

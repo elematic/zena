@@ -18,7 +18,7 @@ import {StepCache} from 'workflow/cache';
 import {CacheKey, Fingerprint} from 'workflow/fingerprint';
 import {OutputManifest} from 'workflow/manifest';
 import {StepKey} from 'workflow/step';
-import {ensureDir, ensureParentDir, withRoot} from './fs-util.zena';
+import {ensureDir, ensureParentDir, setFileExecutable, withRoot} from './fs-util.zena';
 import {manifestFromJson, manifestToJson} from './state-json.zena';
 
 function isAsciiWhitespace(b: i32) {
@@ -323,6 +323,9 @@ export class DiskCache implements StepCache {
       // example an mmap'd .cwasm or running binary) is never truncated in place.
       let tmp = target + this.#tempSuffix();
       await writeFileBytes(tmp, await readFileBytes(this.blobPath(step, entry.fingerprint)));
+      if (entry.executable) {
+        setFileExecutable(tmp, true);
+      }
       await rename(tmp, target);
       if (onFileRestore != null) {
         await onFileRestore(entry.name, entry.fingerprint);
