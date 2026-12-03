@@ -266,18 +266,15 @@ whose answer depends on classes or shapes a client can add has to be
 recorded, or be shown not to matter, before the library compile relies
 on it. For member reads and writes the audit found:
 
-- A read of a class member goes through `#lowerMemberReadOn`, from a
+- A read of a class member goes through `#readClassMember`, from a
   plain read, an optional chain, a call of a field that holds a
-  function, and `??=`. A write goes through `#lowerMemberWriteOn` and
-  its field, setter and dispatching forms, from `=`, a compound
-  assignment and `??=`. Each records the access. A `super` access, an
-  extension class's member and a static member are resolved without
-  the program's subclasses.
-- A class pattern (`case Account {balance}`) reads the field of each
-  property's name and never asks about subclasses, so it lowers alike
-  in every program. In every program it also ignores an accessor,
-  which is a bug (#1466); its fix should read through
-  `#lowerMemberReadOn`, which records the access.
+  function, `??=`, a class pattern's property (`case Account
+{balance}`) and an object pattern's property over a class value
+  (`let {balance} = account`). A write goes through
+  `#lowerMemberWriteOn` and its field, setter and dispatching forms,
+  from `=`, a compound assignment and `??=`. Each records the access. A
+  `super` access, an extension class's member and a static member are
+  resolved without the program's subclasses.
 - A read that moves an owner field out (ownership.md, "Affine fields")
   also leaves null in the field, inside the read's instructions. A
   subclass's getter would leave the field as it is. A proof that reads

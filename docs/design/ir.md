@@ -512,8 +512,9 @@ so `yield_` and `await_` are still there. Nothing is emitted.
 - `members`, in a compile of libraries: each read or write of a class
   member that a client's subclass could override (`IrMemberSite`), as
   `WasmModule.openWorld` decides ([library-proofs.md](./library-proofs.md),
-  "Open classes and members"). The record holds the member expression,
-  the class the member was looked up in, whether it is a write, the
+  "Open classes and members"). The record holds the access (a member
+  expression, or a class or object pattern's property), the member's
+  key, the class the member was looked up in, whether it is a write, the
   receiver, the value written, the result, and the first and last
   instructions lowering made for the access. Those instructions are a
   field access, a direct call of an accessor or a call through the

@@ -5238,7 +5238,7 @@ export final class FunctionLowerer {
       if (!this.#patternBinds(prop.value)) {
         continue;
       }
-      let read = this.#lowerObjectPropertyRead(prop.name.name, source);
+      let read = this.#cx().objectPropertyRead(prop, prop.name.name, source);
       this.#lowerPatternBindings(prop.value, read);
     }
   }
@@ -5255,10 +5255,6 @@ export final class FunctionLowerer {
     let castVt = new ValTypeRef(dispatch.fatPtrType) as ValType;
     return this.b.emit(IrOp.ref_cast, castVt, recv,
         this.b.internType(castVt));
-  }
-
-  #lowerObjectPropertyRead(propName: String, receiver: i32): i32 {
-    return this.#cx().objectPropertyRead(propName, receiver);
   }
 
   #lowerIf(stmt: IfStatement): void {
@@ -9510,9 +9506,25 @@ export final class FunctionLowerer {
       this.#bail('member receiver kind');
     }
     let receiverCt = this.#receiverClass(receiver, member);
-    let first = this.#memberSiteStart(receiverCt, member, false);
-    let result = this.#lowerClassMemberRead(member, receiver, receiverCt);
-    this.#noteMemberSite(first, member, receiverCt, false, receiver, -1, result);
+    let key = accessKeyOf(this.func.model, member);
+    let first = this.#siteStart(receiverCt, key, false);
+    let takes = this.func.model.isFieldTake(member as Node) && this.#takesHere(member);
+    let result = this.#readClassMember(key, this.#lexicalClassOf(member, receiverCt),
+        receiver, receiverCt, this.#exprValType(member), takes);
+    this.#noteSite(first, member as Node, key, receiverCt, false, receiver, -1, result);
+    return result;
+  }
+
+  /**
+   * A pattern's read of the property `key` of `receiver`, a value of the
+   * class `ct`: `case C {key}` and `let {key} = c` read it as `c.key`
+   * does. The result has the field's or the getter's own type.
+   */
+  hostReadClassMember(access: Node, key: String, receiver: i32, ct: ClassType): i32 {
+    let receiverCt = eraseTypeParameters(this.wasm, ct) as ClassType;
+    let first = this.#siteStart(receiverCt, key, false);
+    let result = this.#readClassMember(key, receiverCt, receiver, receiverCt, null, false);
+    this.#noteSite(first, access, key, receiverCt, false, receiver, -1, result);
     return result;
   }
 
@@ -9523,11 +9535,16 @@ export final class FunctionLowerer {
    * receiver, and the value a write stores, are made before it.
    */
   #memberSiteStart(ct: ClassType, member: MemberExpression, isWrite: boolean): i32 {
+    return this.#siteStart(ct, accessKeyOf(this.func.model, member), isWrite);
+  }
+
+  /** `#memberSiteStart` for the member `key`. */
+  #siteStart(ct: ClassType, key: String, isWrite: boolean): i32 {
     let world = this.wasm.openWorld;
     if (world == null || this.b.body.sources == null) {
       return -1;
     }
-    if (!world.isOpenMember(ct, accessKeyOf(this.func.model, member), isWrite)) {
+    if (!world.isOpenMember(ct, key, isWrite)) {
       return -1;
     }
     return this.b.body.instCount();
@@ -9539,22 +9556,32 @@ export final class FunctionLowerer {
    */
   #noteMemberSite(first: i32, member: MemberExpression, ct: ClassType,
       isWrite: boolean, receiver: i32, value: i32, result: i32): void {
+    this.#noteSite(first, member as Node, accessKeyOf(this.func.model, member), ct,
+        isWrite, receiver, value, result);
+  }
+
+  /** `#noteMemberSite` for an access of the member `key`. */
+  #noteSite(first: i32, access: Node, key: String, ct: ClassType,
+      isWrite: boolean, receiver: i32, value: i32, result: i32): void {
     if (first < 0) {
       return;
     }
     let sources = this.b.body.sources as IrSources;
-    sources.members.push(new IrMemberSite(member, ct, isWrite, receiver,
+    sources.members.push(new IrMemberSite(access, key, ct, isWrite, receiver,
         value, result, first, this.b.body.instCount() - 1));
   }
 
   /**
-   * A member read on a class-typed receiver, resolved against the classes
-   * of the compile: a field read, a direct call of a getter, or a call
-   * through the vtable when a subclass overrides it.
+   * A read of the member `key` of `receiver`, a value of `receiverCt`,
+   * resolved against the classes of the compile: a field read, a direct
+   * call of a getter, or a call through the vtable when a subclass
+   * overrides it. `lexicalCt` is the class a `#` member is looked up in.
+   * The result is re-asserted to `want` when given, and `takes` moves an
+   * owner field out (ownership.md §Affine fields).
    */
-  #lowerClassMemberRead(member: MemberExpression, receiver: i32,
-      receiverCt: ClassType): i32 {
-    let target = this.#resolveMemberTarget(member, receiverCt);
+  #readClassMember(key: String, lexicalCt: ClassType, receiver: i32,
+      receiverCt: ClassType, want: ValType | null, takes: boolean): i32 {
+    let target = this.#resolveMemberTargetByKey(key, receiverCt, lexicalCt);
     let receiverVt = this.#valueType(receiver);
     // The receiver value must actually be (a subtype of) the struct the
     // member resolved against — mismatched specialization keys (e.g.
@@ -9578,7 +9605,7 @@ export final class FunctionLowerer {
       let vresult = this.#lowerVtableCall(recv,
           target.vtInfo as ClassCodegenInfo, vtSlot,
           vsig, this.#oneArg(recv), vsig.returns[0]);
-      return this.#reassertNonNull(vresult, this.#exprValType(member));
+      return this.#reassertWanted(vresult, want);
     }
     if (target.fieldName != null) {
       let fieldName = target.fieldName as String;
@@ -9587,14 +9614,14 @@ export final class FunctionLowerer {
       // member's checked type may be narrower (non-null).
       let fieldVt = this.#fieldValType(target.owner, fieldName);
       let read = this.b.emit(IrOp.struct_get, fieldVt, receiver, fieldRef);
-      if (this.func.model.isFieldTake(member as Node) && this.#takesHere(member)) {
+      if (takes) {
         // A take: the owner moves out and the field is left null, which
         // the release glue skips (ownership.md §Affine fields).
         let nullValue = this.b.emit(IrOp.ref_null, fieldVt, -1, -1);
         let pairIdx = this.b.pushExtra(this.#twoValues(receiver, nullValue));
         this.b.emitVoid(IrOp.struct_set, pairIdx, fieldRef);
       }
-      return this.#reassertNonNull(read, this.#exprValType(member));
+      return this.#reassertWanted(read, want);
     }
     let getter = target.getter as WasmFunction;
     let sig = getter.signature;
@@ -9606,7 +9633,12 @@ export final class FunctionLowerer {
     let call = this.b.callFunc(getterRef, this.#oneArg(recv), sig.returns[0]);
     // Getter signatures return the field's (nullable) storage type; the
     // member's checked type may be non-null.
-    return this.#reassertNonNull(call, this.#exprValType(member));
+    return this.#reassertWanted(call, want);
+  }
+
+  /** `value` re-asserted non-null when `want` is a non-null type. */
+  #reassertWanted(value: i32, want: ValType | null): i32 {
+    return if (want == null) value else this.#reassertNonNull(value, want);
   }
 
   /**
@@ -10895,19 +10927,27 @@ export final class FunctionLowerer {
    * physical field (fieldName set) or a non-overridden getter function.
    */
   #resolveMemberTarget(member: MemberExpression, ct: ClassType): MemberTarget {
+    return this.#resolveMemberTargetByKey(accessKeyOf(this.func.model, member), ct,
+        this.#lexicalClassOf(member, ct));
+  }
+
+  /**
+   * `#resolveMemberTarget` for the member `propName` of `ct`, where a `#`
+   * member is looked up in `lexicalCt`.
+   */
+  #resolveMemberTargetByKey(propName: String, ct: ClassType,
+      lexicalCt: ClassType): MemberTarget {
     let cKey = getClassKey(ct);
     let classInfo = if (let (true, info) = this.wasm.classInfos.get(cKey)) info else null;
     if (classInfo == null) {
       this.#bail('receiver class not discovered');
     }
     let {structType} = classInfo;
-    let propName = accessKeyOf(this.func.model, member);
     var lookupName = propName;
     if (propName.length > 0 && propName.sliceBytes(0, 1) == "#") {
       if (this.func.classType == null) {
         this.#bail('private access outside class');
       }
-      let lexicalCt = this.#lexicalClassOf(member, ct);
       let resolved = this.#privateLookupName(structType, lexicalCt, propName);
       if (resolved != null) {
         lookupName = resolved;
@@ -13246,6 +13286,15 @@ function hostOf(cx: LoweringContext) {
 /** Lower `e` as a value; a non-null `want` supplies the context type. */
 export function lowerExpr(cx: LoweringContext, e: Expression, want: ValType | null): i32 {
   return hostOf(cx).hostLowerExpr(e, want);
+}
+
+/**
+ * A pattern's read of the property `key` of `receiver`, a value of the
+ * class `ct`, as `.` reads it; `access` is the pattern's property.
+ */
+export function readClassMember(cx: LoweringContext, access: Node, key: String,
+    receiver: i32, ct: ClassType): i32 {
+  return hostOf(cx).hostReadClassMember(access, key, receiver, ct);
 }
 
 /** True while lowering a presplit `gen`/`async` body. */

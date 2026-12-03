@@ -286,6 +286,13 @@ export function add(account: Account, amount: i32): void {
 export function name(account: Account): void {
   account.title ??= 'savings';
 }
+
+export function balanceOf(account: Account): i32 {
+  let {balance} = account;
+  return match (account) {
+    case Account {title: let title}: balance
+  };
+}
 `;
 
 /** Each member access recorded in `body`, as `read Account.balance`. */
@@ -293,7 +300,7 @@ function sitesOf(body: IrBody) {
   let sites = new Array<String>();
   for (let site in sourcesOf(body).members) {
     let kind = if (site.isWrite) 'write' else 'read';
-    sites.push(`${kind} ${site.receiverClass.name}.${site.member.property.name}`);
+    sites.push(`${kind} ${site.receiverClass.name}.${site.key}`);
   }
   return sites;
 }
@@ -1075,6 +1082,12 @@ export function run(): i32 {
     for (let site in sourcesOf(name).members) {
       expectSiteShape(name, site);
     }
+    // A pattern's property reads the member as `.` does.
+    let balanceOf = collector.only('balanceOf');
+    equal(joined(sitesOf(balanceOf)), 'read Account.balance, read Account.title');
+    for (let site in sourcesOf(balanceOf).members) {
+      expectSiteShape(balanceOf, site);
+    }
   });
 
   test("records no access a client's subclass cannot change", async () => {
@@ -1163,7 +1176,7 @@ export class FeeAccount extends Account {
   }
 }
 `);
-    for (let name in ['deposit', 'add', 'name']) {
+    for (let name in ['deposit', 'add', 'name', 'balanceOf']) {
       let before = plain.only(name);
       let after = overridden.only(name);
       // Here the accesses dispatch through the vtable.

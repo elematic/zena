@@ -48,7 +48,7 @@ import { Symbol, SymbolId } from '../../scope/symbol.zena';
 import { walkEnter } from '../../visitor.zena';
 // Imported back across the module cycle: lowering.zena imports this
 // module (docs/design/import-cycles.md).
-import { FunctionLowerer, lowerExpr, MultiValues } from './lowering.zena';
+import { FunctionLowerer, lowerExpr, MultiValues, readClassMember } from './lowering.zena';
 import { growable } from 'zena:core';
 
 /**
@@ -779,43 +779,24 @@ export final class LoweringContext {
    * value: physical field first, else a registered non-static getter
    * up the super chain.
    */
-  objectPropertyRead(propName: String, receiver: i32): i32 {
+  /**
+   * The property `propName` of `receiver`, for an object pattern's
+   * property `access`: of a class value, read as `.` reads it, accessor
+   * or field; of any other struct, its field.
+   */
+  objectPropertyRead(access: Node, propName: String, receiver: i32): i32 {
+    let ctOpt = this.classTypeOfValue(receiver);
+    if (ctOpt != null) {
+      return readClassMember(this, access, propName, receiver, ctOpt);
+    }
     let stOpt = asWasmStruct(this.valueTypeOf(receiver));
-    if (stOpt == null) {
+    if (stOpt == null || stOpt.fieldIndexByName(propName) < 0) {
       this.fail('destructuring source kind');
     }
     let st = stOpt;
-    if (st.fieldIndexByName(propName) >= 0) {
-      let fieldRef = this.b.addRef(new IrRefField(st, propName));
-      return this.b.emit(IrOp.struct_get,
-          this.fieldValType(st, propName), receiver, fieldRef);
-    }
-    let ctOpt = this.classTypeOfValue(receiver);
-    if (ctOpt == null) {
-      this.fail('destructuring source kind');
-    }
-    var getterOpt: WasmFunction | null = null;
-    var currClass: ClassType | null = ctOpt;
-    while (currClass != null && getterOpt == null) {
-      let key = getClassMethodKey(
-          getClassKey(currClass), 'get#' + propName);
-      if (let (true, g) = this.wasm.classMethodMap.get(key)) {
-        getterOpt = g;
-      }
-      currClass = currClass.superType;
-    }
-    if (getterOpt == null || getterOpt.isStatic) {
-      this.fail('member not found: get#' + propName);
-    }
-    let getter = getterOpt;
-    let sig = getter.signature;
-    if (sig.returns.length != 1) {
-      this.fail('getter shape');
-    }
-    let recv = this.conformReceiver(receiver, sig.params[0],
-        'property receiver type');
-    return this.b.callFunc(this.b.addRef(new IrRefFunc(getter)),
-        oneValue(recv), sig.returns[0]);
+    let fieldRef = this.b.addRef(new IrRefField(st, propName));
+    return this.b.emit(IrOp.struct_get,
+        this.fieldValType(st, propName), receiver, fieldRef);
   }
 
   /**
