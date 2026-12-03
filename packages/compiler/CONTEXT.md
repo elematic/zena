@@ -85,7 +85,10 @@ Code generation separates semantic discovery from lowering and emission
   each body lowered from source handed to a `LoweredBodySink` with its
   `IrBody.sources`, every contract clause lowered as a check and
   recorded, and nothing emitted (`docs/design/ir.md` §4.2,
-  `docs/design/library-proofs.md`). `CompileSession`'s
+  `docs/design/library-proofs.md`). In a compile of libraries,
+  `OpenWorld` (`open-world.zena`, beside `LibraryRoots`) says which
+  classes and members a client could extend, and lowering records each
+  access of one (`IrSources.members`). `CompileSession`'s
   `compileForVerification`, `compileLibrariesForVerification` and
   `compilePackageForVerification` are the driver's entry points to it,
   and `Compiler.checkPackage` checks a package on each of its targets.

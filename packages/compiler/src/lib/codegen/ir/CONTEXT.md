@@ -117,6 +117,18 @@ parameter.
 
 ## Invariants that bite
 
+- **A class member access is recorded where a client could change it.**
+  In the verifier's compile of a library, every read and write of a
+  member that a client's subclass could override is recorded in
+  `IrSources.members` (`#memberSiteStart` and `#noteMemberSite` around
+  the access's own instructions), because another program can lower
+  those instructions differently. A new path that reads or writes a
+  class member has to record it too, and keep the receiver and a
+  written value outside the recorded instructions
+  (docs/design/library-proofs.md, "Open operations").
+  `verification-lowering_test.zena` compares a body across two
+  programs outside the records.
+
 - **SSA via block params, not phis.** The environment maps each
   variable symbol to its current value id; joins introduce block
   parameters for variables assigned in the joined regions; loop headers

@@ -91,8 +91,9 @@ import { Set, HashMap } from 'zena:collections';
 import { growable } from 'zena:core';
 import { ValType, WasmType, WideArithOpcode } from '../wasm.zena';
 import { WasmStruct, WasmFunction, WasmGlobal, WasmTag } from '../wasm-module.zena';
-import { CallExpression, ContractClause, Node } from '../../ast.zena';
+import { CallExpression, ContractClause, MemberExpression, Node } from '../../ast.zena';
 import { Symbol } from '../../scope/symbol.zena';
+import { ClassType } from '../../types.zena';
 
 export enum IrOp {
   nop,
@@ -801,6 +802,52 @@ export final class IrOldValue {
 }
 
 /**
+ * A read or a write of a class member that a client's subclass could
+ * override (`IrSources.members`): the receiver's class and the member
+ * are open (docs/design/library-proofs.md, "Open classes and members").
+ * Lowering resolved the access against the classes of this compile, as
+ * a field access, a direct call of an accessor or a call through the
+ * vtable, and a program with another subclass can resolve it another
+ * way. The instructions from `first` to `last` are that resolution and
+ * nothing else, since lowering only appends: the receiver and a
+ * written value are made before them. Outside them, a body is lowered
+ * alike in every program.
+ *
+ * Like a clause check's, the instructions can span blocks: storing into
+ * an owner field releases the value it replaces, under a null test.
+ * Those blocks form a region entered in the block holding `first` and
+ * left from the block holding `last`. Of the values the instructions
+ * define, only `result` is read after them.
+ *
+ * A compound assignment (`a.balance += amount`) is a read site, the
+ * operation, then a write site.
+ */
+export final class IrMemberSite {
+  /** The access: `a.balance` in `a.balance` or `a.balance = v`. */
+  member: MemberExpression;
+  /** The class the member was looked up in: the receiver's, as lowering knows it. */
+  receiverClass: ClassType;
+  /** Whether the access writes the member. */
+  isWrite: boolean;
+  /** The receiver's value. */
+  receiver: i32;
+  /** For a write, the value stored; -1 for a read. */
+  value: i32;
+  /**
+   * For a read, the member's value. For a write, the value the
+   * assignment yields: `value`, or a copy of it re-asserted non-null.
+   */
+  result: i32;
+  /** The access's first instruction. */
+  first: i32;
+  /** The access's last instruction. */
+  last: i32;
+
+  new(this.member, this.receiverClass, this.isWrite, this.receiver,
+      this.value, this.result, this.first, this.last);
+}
+
+/**
  * Where a body's instructions and values come from in the source, for
  * the verifier. Lowering records it only while a `LoweredBodySink` is
  * listening (`WasmModule.loweredBodySink`), and no pass keeps it up to
@@ -835,6 +882,12 @@ export final class IrSources {
   clauses = new Array<IrClauseCheck>();
   /** Every `old(e)` value the function's `ensures` clauses read. */
   olds = new Array<IrOldValue>();
+  /**
+   * In a compile of libraries, every access of a member a client's
+   * subclass could override, in the order lowering made them
+   * (`WasmModule.openWorld`). Empty in a program's compile.
+   */
+  members = new Array<IrMemberSite>();
 
   /** Records `node` for instruction `inst`, the next one made. */
   noteInstruction(inst: i32, node: Node | null): void {

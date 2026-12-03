@@ -1,0 +1,166 @@
+/**
+ * What a compile of libraries for the verifier starts from, and which of
+ * its classes and members code outside it could extend
+ * (docs/design/library-proofs.md, "Roots" and "Open classes and
+ * members").
+ */
+import { HashMap, HashSet } from 'zena:collections';
+import { Program } from '../program.zena';
+import { ClassType, MethodInfo, unwrapAliases } from '../types.zena';
+
+/**
+ * What a compile of libraries for the verifier roots reachability at, in
+ * place of `main` and the entry's exports
+ * (docs/design/library-proofs.md, "Roots").
+ */
+export final class LibraryRoots {
+  #libraries = new HashSet<String>();
+
+  /**
+   * Root every function and class of the libraries, exported or not, as
+   * `zena verify <paths>` does. Otherwise only their exports are roots:
+   * a package's public API.
+   */
+  everyFunction: boolean;
+
+  /**
+   * For a package's public API, the package's directory, as the
+   * compile's paths name it: the libraries under it are the package's
+   * own. Null for named libraries, whose own libraries are the roots.
+   */
+  packageDirectory: String | null;
+
+  /** `libraries` are the root libraries, by canonical path. */
+  new(libraries: GrowableArray<String>, this.everyFunction,
+      this.packageDirectory = null) {
+    for (let path in libraries) {
+      this.#libraries.add(path);
+    }
+  }
+
+  /** Whether the library at `path` is a root. */
+  has(path: String): boolean {
+    return this.#libraries.has(path);
+  }
+
+  /**
+   * Whether the library at `path` is one of the compile's own: a library
+   * of the package, or one of the named libraries.
+   */
+  isOwn(path: String): boolean {
+    let directory = this.packageDirectory;
+    if (directory == null) {
+      return this.#libraries.has(path);
+    }
+    return path.startsWith(`${directory}/`);
+  }
+}
+
+/**
+ * Which classes and members of a compile of libraries a client could
+ * extend or override (docs/design/library-proofs.md, "Open classes and
+ * members").
+ *
+ * Lowering decides how a member access runs from the classes of its
+ * compile. A class is closed when the compile has seen every class that
+ * can extend it, so those decisions hold in every program; an access of
+ * an open member of an open class can run differently in a program that
+ * adds a subclass, and lowering records it (`IrSources.members`).
+ */
+export final class OpenWorld {
+  #roots: LibraryRoots;
+  /** The classes a library outside the compile can name: those the root libraries export. */
+  #nameable = new HashSet<ClassType>();
+  /** Whether each class, by its declaration, is open. */
+  #answers = new HashMap<ClassType, boolean>();
+
+  new(program: Program, roots: LibraryRoots) : #roots = roots {
+    for (let unit in program.units) {
+      if (!roots.has(unit.ast.path)) { continue; }
+      // The checker records a re-exported class as its origin's type.
+      for (let {value} in unit.model.exportTypes) {
+        let exported = unwrapAliases(value);
+        if (exported is ClassType) {
+          this.#nameable.add(exported.canonical());
+        }
+      }
+    }
+  }
+
+  /**
+   * Whether a class a client writes could extend `ct`: one that is
+   * neither final nor sealed over closed variants, and that a library
+   * outside the compile can name. A class declared outside the compile's
+   * own libraries is taken to be nameable.
+   */
+  isOpenClass(ct: ClassType): boolean {
+    let declaration = ct.canonical();
+    if (let (true, known) = this.#answers.get(declaration)) {
+      return known;
+    }
+    // Assumed closed while the answer is worked out, for a sealed class
+    // whose variant names it again.
+    this.#answers[declaration] = false;
+    let answer = this.#decide(declaration);
+    this.#answers[declaration] = answer;
+    return answer;
+  }
+
+  #decide(ct: ClassType): boolean {
+    if (ct.isFinal || ct.isCaseClass || ct.isExtension) {
+      return false;
+    }
+    if (ct.isSealed && this.#variantsClosed(ct)) {
+      return false;
+    }
+    return !this.#roots.isOwn(ct.sourcePath) || this.#nameable.has(ct);
+  }
+
+  /** Whether every variant of the sealed class `ct` is linked to it and closed. */
+  #variantsClosed(ct: ClassType): boolean {
+    let variants = ct.sealedVariants;
+    if (variants == null) {
+      return ct.forwardVariantNames == null;
+    }
+    let forward = ct.forwardVariantNames;
+    if (forward != null) {
+      for (let name in forward) {
+        var linked = false;
+        for (let variant in variants) {
+          if (variant.name == name) {
+            linked = true;
+          }
+        }
+        if (!linked) {
+          return false;
+        }
+      }
+    }
+    for (let variant in variants) {
+      if (this.isOpenClass(variant)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Whether a read of the member `key` of a value of class `ct`, or a
+   * write with `isWrite`, can run code a client wrote: the class is open
+   * and a subclass could override the member's accessor. A `#` member
+   * never can, and neither can a `final` accessor. A field's own
+   * accessors are not final, even on a `final` field (#1409).
+   */
+  isOpenMember(ct: ClassType, key: String, isWrite: boolean): boolean {
+    if (key.startsWith("#") || !this.isOpenClass(ct)) {
+      return false;
+    }
+    let accessor = if (isWrite) `set#${key}` else `get#${key}`;
+    if (let (true, info) = ct.members.get(accessor)) {
+      if (info is MethodInfo && info.isFinal) {
+        return false;
+      }
+    }
+    return true;
+  }
+}

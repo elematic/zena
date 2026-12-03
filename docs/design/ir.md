@@ -475,7 +475,7 @@ a `LoweredBodySink` before any pass runs, with `IrBody.sources` filled
 in. A `gen` or `async` body is handed over before the split rewrites it,
 so `yield_` and `await_` are still there. Nothing is emitted.
 
-`IrSources` (`ir/ir.zena`) holds five tables:
+`IrSources` (`ir/ir.zena`) holds six tables:
 
 - `nodes`, by instruction: the innermost statement or expression being
   lowered when the instruction was made, a contract clause for its
@@ -509,16 +509,33 @@ so `yield_` and `await_` are still there. Nothing is emitted.
   call. A direct call's arguments are its callee's entry block
   parameters, one to one and in order: the receiver or a closure's
   context first, and an inline tuple as one argument per lane.
+- `members`, in a compile of libraries: each read or write of a class
+  member that a client's subclass could override (`IrMemberSite`), as
+  `WasmModule.openWorld` decides ([library-proofs.md](./library-proofs.md),
+  "Open classes and members"). The record holds the member expression,
+  the class the member was looked up in, whether it is a write, the
+  receiver, the value written, the result, and the first and last
+  instructions lowering made for the access. Those instructions are a
+  field access, a direct call of an accessor or a call through the
+  vtable, with the casts each needs, and they are the only ones another
+  program can lower differently. The receiver and a written value are
+  made before them. Of the values they define, only the result is read
+  after them: for a read the member's value, for a write the value the
+  assignment yields, which is the written value or a copy of it
+  re-asserted non-null. Storing into an owner field releases the value
+  it replaces under a null test, so a write's instructions can span
+  blocks, entered at the first and left at the last. A compound
+  assignment is a read site, the operation, then a write site.
 
 An ordinary compile records none of it: `sources` stays null, and the
 only cost is the builder's null test per instruction. No pass keeps the
 tables current, which is why the sink receives a copy of the body.
 
-This compile's ZIR depends on the program it was given, so its proofs
+A program's compile has ZIR that depends on the program, so its proofs
 hold for that program. [library-proofs.md](./library-proofs.md)
 designs the compile that proves a library for every program: roots at
-the package's public API, open operations where lowering would decide
-from classes a client can add, and stand-in type arguments.
+the package's public API, open operations recorded where lowering
+decides from classes a client can add, and stand-in type arguments.
 
 ## 5. Instruction set
 
