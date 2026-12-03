@@ -251,13 +251,85 @@ export function second<T>(value: T, n: i32): i32
     }
   });
 
-  test('needs a path', async (ctx) => {
+  test('with no paths, verifies the package it is run in from its public API', async (ctx) => {
     let scratch = await Scratch.create('verify');
     try {
-      await workspace(scratch);
+      // A closed package: `main` is its one public library.
+      await write(
+        scratch.at('ws/zena-package.json'),
+        '{"name": "verify", "version": "0.1.0", "exports": {"main": {}}}\n',
+      );
+      await write(scratch.at('ws/src/main.zena'), `import { half } from './internal.zena';
+
+export function next(n: i32): i32
+  ensures (result > n)
+{
+  return n + 1;
+}
+
+export function quarter(n: i32): i32
+  requires (n >= 0 && n < 1000)
+  ensures (result <= n)
+{
+  return half(half(n));
+}
+`);
+      // `half` is reached through `quarter`. Nothing public reaches
+      // `unused`, whose clause is false.
+      await write(scratch.at('ws/src/internal.zena'), `export function half(n: i32): i32
+  requires (n >= 0)
+  ensures (result <= n)
+{
+  return n >> 1;
+}
+
+export function unused(n: i32): i32
+  static ensures (result == n + 1)
+{
+  return n;
+}
+`);
+      let zena = zenaIn(scratch, 'ws');
+
+      let result = await zena.run(['verify']);
+      equal(result.exitCode, 1, described(result));
+      isTrue(
+        result.stdout.contains("src/main.zena:4:3: next: 'ensures (result > n)' is not proved."),
+        described(result),
+      );
+      // No client can run `unused`, so its `static` clause is no fault.
+      isFalse(result.stdout.contains('result == n + 1'), described(result));
+      isTrue(
+        result.stdout.contains('4 clauses in 2 files: 1 proved, 1 fault, 2 not proved'),
+        described(result),
+      );
+      isTrue(result.stdout.contains('verify was verified as it is compiled on its own'), described(result));
+
+      let verbose = await zena.run(['verify', '--verbose']);
+      isTrue(
+        verbose.stdout.contains(
+          "src/internal.zena:9:3: 'static ensures (result == n + 1)' is not verified: " +
+            "nothing in the package's public API reaches its function.",
+        ),
+        described(verbose),
+      );
+      isTrue(
+        verbose.stdout.contains("src/internal.zena:3:3: half: 'ensures (result <= n)' is proved."),
+        described(verbose),
+      );
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('needs a path, or a package with a name to run in', async (ctx) => {
+    let scratch = await Scratch.create('verify');
+    try {
+      await write(scratch.at('ws/zena-package.json'), '{}\n');
       let zena = zenaIn(scratch, 'ws');
       let result = await zena.run(['verify']);
       equal(result.exitCode, 2, described(result));
+      isTrue(result.stderr.contains('a package that has a name'), described(result));
       let missing = await zena.run(['verify', 'src/none.zena']);
       equal(missing.exitCode, 2, described(missing));
     } finally {

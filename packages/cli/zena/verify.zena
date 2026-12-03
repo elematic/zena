@@ -1,10 +1,12 @@
 /**
  * `zena verify`: asks the static verifier (`zena-lang:verifier`) whether
- * the `ensures` and `invariant` clauses in `.zena` files can fail.
+ * the `ensures` and `invariant` clauses in Zena source can fail.
  *
- * The named files are compiled together, with no entry point, and every
- * function and class member written in them is verified, called from
- * anywhere or not.
+ * - `zena verify <paths>` compiles the named files together, with no
+ *   entry point, and verifies every function and class member written in
+ *   them, called from anywhere or not.
+ * - `zena verify` with no paths verifies the package it is run in: what
+ *   its public API reaches, in the package's own files.
  *
  * What is a fault depends on the clause. An unmarked or `debug` clause
  * is checked by the builds that run it, and nothing relies on it where
@@ -21,6 +23,8 @@
  * function, a method of a mixin nothing applies, an interface's
  * constructor. Their clauses are reported as not verified, and a
  * `static` one among them is a fault like any other that is not proved.
+ * In a package, a function its public API does not reach has no body
+ * either. No client can run it, so its clauses are no fault.
  *
  * Nothing is compiled differently for what this finds: it reports.
  */
@@ -28,13 +32,18 @@
 import { ParsedArgs } from 'zena:args';
 import { HashSet } from 'zena:collections';
 import { exists } from 'zena:fs';
-import { ContractClause, ContractMode } from 'compiler/ast';
-import { defaultTarget, openCompileSession } from 'compiler/compile-file';
+import { RelativePath, isAbsolute } from 'zena:path';
+import { ContractMode } from 'compiler/ast';
+import { CompileSession, defaultTarget, openCompileSession } from 'compiler/compile-file';
 import { columnAt, lineAt } from 'compiler/line-index';
+import { Program } from 'compiler/program';
 import { collectZenaFiles } from 'lint/files';
-import { Verdict, Verifier, clausesWithoutBody } from 'zena-lang:verifier';
+import { DiskFiles, readWorkspace } from 'package-manager/workspace';
+import { MissingClause, Verdict, Verifier, clausesWithoutBody } from 'zena-lang:verifier';
 import { packageCacheDir } from './compile.zena';
-import { Options, repoRelative, resolveUserPath, stdlibDir, workspaceRoot } from './env.zena';
+import {
+  Options, repoRelative, resolveUserPath, stdlibDir, userCwd, workspaceRoot,
+} from './env.zena';
 
 /** A line of the report about one clause, with where the clause is. */
 class ReportLine {
@@ -49,9 +58,10 @@ class ReportLine {
 }
 
 export async function verifyCommand(args: ParsedArgs, options: Options): Future<i32> {
+  let target = args.getOption('target') ?? defaultTarget;
+  let listAll = options.verbose || args.getFlag('verbose');
   if (args.rest.length == 0) {
-    console.error('Error: verify needs a file or directory');
-    return 2;
+    return await verifyPackage(target, listAll);
   }
   let files = new Array<String>();
   for (let argument in args.rest) {
@@ -66,19 +76,8 @@ export async function verifyCommand(args: ParsedArgs, options: Options): Future<
     console.log('0 clauses in 0 files: 0 proved, 0 faults');
     return 0;
   }
-  let target = args.getOption('target') ?? defaultTarget;
-  let listAll = options.verbose || args.getFlag('verbose');
-
-  let session = await openCompileSession({
-    entry: files[0],
-    outPath: '',
-    stdlibRoot: stdlibDir().value,
-    projectRoot: workspaceRoot().value,
-    packageCache: packageCacheDir(),
-    target,
-  });
+  let session = await openSession(target);
   if (session == null) {
-    // The session printed why it did not open.
     return 1;
   }
   let named = new HashSet<String>();
@@ -95,7 +94,92 @@ export async function verifyCommand(args: ParsedArgs, options: Options): Future<
     console.log(`${counted(files.length, 'file')}: did not compile`);
     return 1;
   }
+  return report(verifier, check.program(), files, false, listAll);
+}
 
+/**
+ * Verifies the package the command was run in: the functions its public
+ * API reaches, in the package's own files.
+ */
+async function verifyPackage(target: String, listAll: boolean): Future<i32> {
+  let workspace = await readWorkspace(workspaceRoot().value, new DiskFiles());
+  let own = workspace.packageAt(userCwd().value);
+  let bareName = own.manifest.name;
+  if (bareName == null) {
+    console.error(
+      'Error: verify needs a file or directory, or to be run in a package that has a name'
+    );
+    return 2;
+  }
+  // The compiler knows a package by its name as the manifest writes it,
+  // with its scope.
+  let scope = own.manifest.scope;
+  let name = if (scope == null) bareName else `${scope}:${bareName}`;
+  let session = await openSession(target);
+  if (session == null) {
+    return 1;
+  }
+  let root = workspaceRoot();
+  let verifier = new Verifier();
+  // The package's own files: those that are in its directory and in no
+  // package inside it. The compile reaches its dependencies too, and
+  // each of those is verified as a package of its own.
+  let isOwn = (path: String) =>
+    !isAbsolute(path) && !path.contains(':') &&
+    workspace.packageAt(root.join(new RelativePath(path)).value).dir == own.dir;
+  verifier.includes = isOwn;
+  let targets = new GrowableArray<String>();
+  targets.push(target);
+  let checks = await session.compilePackageForVerification(name, targets, (target) => verifier);
+  if (checks == null) {
+    // The compile printed the errors.
+    console.log(`${name}: did not compile`);
+    return 1;
+  }
+  let program = checks[0].program();
+  let files = new Array<String>();
+  for (let unit in program.units) {
+    if (isOwn(unit.ast.path)) {
+      files.push(unit.ast.path);
+    }
+  }
+  files.sort((a, b) => a.compareTo(b));
+  let code = report(verifier, program, files, true, listAll);
+  // Lowering still decides from the classes of this compile, so nothing
+  // here is proved for a class or a type argument a client adds
+  // (docs/design/library-proofs.md).
+  console.log(
+    `${name} was verified as it is compiled on its own. A subclass or a type argument that a ` +
+    'client supplies is not covered yet.'
+  );
+  return code;
+}
+
+/** A compile session on `target`, or null after the session printed why it did not open. */
+async function openSession(target: String): Future<CompileSession | null> {
+  return await openCompileSession({
+    entry: '',
+    outPath: '',
+    stdlibRoot: stdlibDir().value,
+    projectRoot: workspaceRoot().value,
+    packageCache: packageCacheDir(),
+    target,
+  });
+}
+
+/**
+ * Prints what `verifier` found in `files`, and what the compile of
+ * `program` left out of them, and returns the command's exit status.
+ * `isPackage` says that the compile was rooted at a package's public
+ * API, where a function nothing public reaches has no body.
+ */
+function report(
+  verifier: Verifier,
+  program: Program,
+  files: GrowableArray<String>,
+  isPackage: boolean,
+  listAll: boolean,
+): i32 {
   let lines = new GrowableArray<ReportLine>();
   var proved = 0;
   var faults = 0;
@@ -112,15 +196,17 @@ export async function verifyCommand(args: ParsedArgs, options: Options): Future<
       new ReportLine(result.path, result.line, result.column, result.describe(), result.isFault)
     );
   }
-  for (let clause in clausesWithoutBody(check.program(), files, verifier)) {
-    // A clause that has to be proved and was not looked at is not proved.
-    let isFault = clause.mode == ContractMode.Static;
+  for (let missing in clausesWithoutBody(program, files, verifier)) {
+    // A clause that has to be proved and was not looked at is not
+    // proved. One in a function no client can run asks for no proof.
+    let isReachable = missing.waitsForUse || !isPackage;
+    let isFault = isReachable && missing.clause.mode == ContractMode.Static;
     if (isFault) {
       faults += 1;
     } else {
       notProved += 1;
     }
-    lines.push(lineForMissing(clause, isFault));
+    lines.push(lineForMissing(missing, isFault));
   }
 
   for (let file in files) {
@@ -153,15 +239,19 @@ function counted(count: i32, noun: String) {
 }
 
 /** The report's line for a clause that was in no body of the compile. */
-function lineForMissing(clause: ContractClause, isFault: boolean) {
+function lineForMissing(missing: MissingClause, isFault: boolean) {
+  let {clause} = missing;
   let loc = clause.loc;
   let path = loc?.path ?? '';
   let line = if (loc == null) 0 else lineAt(loc.path, loc.start);
   let column = if (loc == null) 0 else columnAt(loc.path, loc.start);
-  let text = `'${clause.text}' is not verified: its function has no body here. A generic ` +
-    "function, a mixin's method and an interface's constructor are verified where a program " +
-    'uses them.';
-  return new ReportLine(path, line, column, text, isFault);
+  let reason = if (missing.waitsForUse) {
+    "its function has no body here. A generic function, a mixin's method and an interface's " +
+    'constructor are verified where a program uses them.'
+  } else {
+    "nothing in the package's public API reaches its function."
+  };
+  return new ReportLine(path, line, column, `'${clause.text}' is not verified: ${reason}`, isFault);
 }
 
 /** The lines about clauses of `file`, in the order of the source. */
