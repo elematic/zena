@@ -1,0 +1,43 @@
+// @mode: check
+import { dedent, dedentRaw } from 'zena:core';
+import { html } from 'zena:http';
+import { HashMap } from 'zena:collections';
+
+final class Plain {
+  v: i32;
+  new(this.v);
+}
+
+final class CustomLabel implements Stringable {
+  text: String;
+  new(this.text);
+  [Stringable.toString](): String { return this.text; }
+}
+
+// Box<T> is immutable
+function mutateBox(): void {
+  let b = new Box<i32>(1);
+  b.value = 2; // @error: Cannot assign
+}
+
+// Box<T> conditionally implements Stringable and Hashable
+let s1: Stringable = new Box<i32>(42);
+let s2: Stringable = new Box<String>('ok');
+let s3: Stringable = new Box<Box<i32>>(new Box(1));
+let h1: Hashable = new Box<i32>(1);
+let m1 = new HashMap<Box<i32>, String>();
+
+let badStr: Stringable = new Box<Plain>(new Plain(1)); // @error: not assignable
+let badHash: Hashable = new Box<Plain>(new Plain(1)); // @error: not assignable
+let badMap = new HashMap<Box<Plain>, String>(); // @error: does not satisfy constraint
+
+// dedent, dedentRaw, and html accept primitives, String, and Stringable,
+// and reject non-Stringable classes.
+let ok1 = dedent`count=${42} ok=${true} label=${new CustomLabel('a')}`;
+let ok2 = dedentRaw`count=${42} label=${new CustomLabel('b')}`;
+let ok3 = html`<p>${42} ${true} ${new CustomLabel('c')}</p>`;
+
+let plain = new Plain(1);
+let badDedent = dedent`plain=${plain}`; // @error: not assignable
+let badDedentRaw = dedentRaw`plain=${plain}`; // @error: not assignable
+let badHtml = html`<p>${plain}</p>`; // @error: not assignable

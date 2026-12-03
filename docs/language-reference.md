@@ -159,6 +159,9 @@ ordinary `Box<T>` class from `zena:core`.
   directly. Test it with `is` and cast it back with `as`.
 - **No auto-boxing**: allocation never happens implicitly. `Box<T>`
   construction is visible in the source.
+- **Immutable value wrapper**: `Box<T>.value` is immutable, and `Box<T>`
+  conditionally implements `Stringable`, `Equatable`, and `Hashable` when
+  `T` satisfies the corresponding bound.
 
 ```zena
 import { Box } from 'zena:core';
@@ -1992,11 +1995,12 @@ The strings array length is always `values.length + 1`.
 
 Each interpolation is checked against the element type of the tag's second
 parameter, and a value the tag cannot hold is an error at the interpolation.
-A tag opts into boxing by accepting a primitive's box among its values: when
-an interpolation is a primitive the tag does not take as it is, and the
-tag's value type accepts `Box<P>` for it, the compiler wraps the value in
-that box. An untagged literal converts a primitive to text in the same
-position; a tag that accepts no box for the type keeps the error.
+A tag opts into boxing by accepting a primitive's box among its values — either
+directly (`Box<i32>`) or through an interface that `Box<P>` conditionally
+implements (such as `Stringable`). When an interpolation is a primitive the
+tag does not take as it is, and the tag's value type accepts `Box<P>` for it,
+the compiler wraps the value in `Box<P>` (and packs it into the interface if
+needed). A tag that accepts no box for the type keeps the error.
 
 ```zena
 type Value = String | Box<i32> | null;
@@ -2006,6 +2010,11 @@ let count = (strings: TemplateStringsArray, values: FixedArray<Value>): i32 =>
 let n = 3;
 let parts = count`${n} ${'items'}`;   // n crosses as a Box<i32>
 ```
+
+Because `Box<T>` conditionally implements `Stringable` when `T extends
+Stringable`, tags whose value type accepts `Stringable` — including `dedent`,
+`dedentRaw`, and `zena:http`'s `html` — accept primitives, `String`, and custom
+`Stringable` values while still rejecting non-`Stringable` classes.
 
 **Note**: The strings array maintains identity across evaluations of the same
 template expression, allowing it to be used as a cache key for expensive

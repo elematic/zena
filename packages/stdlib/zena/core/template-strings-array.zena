@@ -282,7 +282,7 @@ function copySegment(
  */
 function dedentImpl(
     strings: TemplateStringsArray,
-    values: FixedArray<String>,
+    values: FixedArray<Stringable>,
     useRaw: boolean,
     keepTrailingBreak: boolean) {
   // The literals, read cooked or raw. Everything below works on bytes, and
@@ -331,6 +331,13 @@ function dedentImpl(
     return segAt(0);
   }
 
+  // Convert each interpolated value once so custom `Stringable` implementations
+  // are only called once across the measure and fill passes.
+  let rendered = new FixedArray<String>(values.length, '');
+  for (var i = 0; i < values.length; i += 1) {
+    rendered[i] = toString(values[i]);
+  }
+
   // Pass two: measure the result, so that a byte target's builder allocates
   // once, then fill it. The builder, not a byte array, so that the js target
   // appends JavaScript strings and keeps every character.
@@ -342,7 +349,7 @@ function dedentImpl(
     total += copySegment(
         seg, segStart, segEnd, s == 0, s < segCount - 1, indentLen, null);
     if (s < segCount - 1) {
-      total += values[s].length;
+      total += rendered[s].length;
     }
   }
 
@@ -354,7 +361,7 @@ function dedentImpl(
     copySegment(
         seg, segStart, segEnd, s == 0, s < segCount - 1, indentLen, out);
     if (s < segCount - 1) {
-      out.append(values[s]);
+      out.append(rendered[s]);
     }
   }
   return out.toString();
@@ -393,9 +400,9 @@ function dedentImpl(
  *   line that *starts* with a value is a content line, and the whitespace
  *   before the value is its indentation.
  *
- * Interpolations must be `String`s — a tag receives its values without the
- * conversion `${}` performs in an untagged template literal, so write
- * ``dedent`count: ${`${n}`}` `` (or `i32ToString(n)`) for a number.
+ * Interpolations accept any `Stringable` value (including `String`, custom
+ * `Stringable` classes, and primitives, which the compiler boxes as
+ * `Box<P>`).
  *
  * The text dedented is the cooked strings, so an escape is processed before
  * the indentation is measured: a `\n` written as an escape breaks a line here
@@ -403,7 +410,7 @@ function dedentImpl(
  * common-indent computation like any other. Use `dedentRaw` to dedent text
  * whose escapes are meant to stay as written.
  */
-export function dedent(strings: TemplateStringsArray, values: FixedArray<String>): String {
+export function dedent(strings: TemplateStringsArray, values: FixedArray<Stringable>): String {
   return dedentImpl(strings, values, false, false);
 }
 
@@ -440,6 +447,6 @@ export function dedent(strings: TemplateStringsArray, values: FixedArray<String>
  * from, how blank lines are treated, how interpolations are spliced in — is
  * `dedent`'s, described above.
  */
-export function dedentRaw(strings: TemplateStringsArray, values: FixedArray<String>): String {
+export function dedentRaw(strings: TemplateStringsArray, values: FixedArray<Stringable>): String {
   return dedentImpl(strings, values, true, true);
 }
