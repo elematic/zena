@@ -21,7 +21,17 @@
  */
 
 import {HashMap} from 'zena:collections';
-import {ContractClause, ContractKind, ContractMode, SourceLocation} from 'compiler/ast';
+import {
+  BlockStatement,
+  ContractClause,
+  ContractKind,
+  ContractMode,
+  FieldInitializer,
+  Identifier,
+  MethodDefinition,
+  SourceLocation
+} from 'compiler/ast';
+import {ClassType} from 'compiler/types';
 import {
   IrBody,
   IrClauseCheck,
@@ -277,6 +287,53 @@ function structOf(body: IrBody, inst: i32): WasmStruct | null {
     }
   }
   return null;
+}
+
+/**
+ * The field of `struct` that a class's member named `name` is kept in.
+ * A private member's field has another name, which the struct resolves.
+ */
+function fieldNamed(struct: WasmStruct, declaredIn: ClassType | null, name: String): WasmField | null {
+  var index = struct.fieldIndexByName(name);
+  if (index < 0) {
+    let resolved = struct.resolvePrivateFieldName(declaredIn, name);
+    if (resolved != null) {
+      index = struct.fieldIndexByName(resolved);
+    }
+  }
+  return if (index >= 0) struct.fields[index] else null;
+}
+
+/**
+ * The name of the field a constructor's declaration sets to its
+ * parameter number `index`, or null when it sets none: a parameter
+ * written `this.x`, or one that an entry of the initializer list hands
+ * to a field as it is, `: #x = x`.
+ */
+function fieldGiven(declaration: MethodDefinition, index: i32): String | null {
+  let parameter = declaration.params[index];
+  if (parameter.isThisParam) {
+    return parameter.name.name;
+  }
+  let initializers = declaration.initializerList;
+  if (initializers == null) {
+    return null;
+  }
+  for (let entry in initializers) {
+    if (entry is FieldInitializer) {
+      let value = entry.value;
+      if (value is Identifier && value.name == parameter.name.name) {
+        return entry.field.name;
+      }
+    }
+  }
+  return null;
+}
+
+/** Whether a constructor is declared without a body, or with an empty one. */
+function hasNoBody(declaration: MethodDefinition) {
+  let body = declaration.body;
+  return body == null || (body is BlockStatement && body.body.length == 0);
 }
 
 /** Whether an instruction may run code this body does not hold: a call of any kind. */
@@ -873,6 +930,15 @@ final class Translator {
         } else if (op == IrOp.call && withCallees) {
           let callee = this.#calleeOf(inst);
           if (callee != null) {
+            // A constructor's declaration speaks of its class's fields
+            // (`#constructed`).
+            let declaration = callee.node;
+            let made = callee.structType;
+            if (declaration is MethodDefinition && declaration.isConstructor && made != null) {
+              for (let field in made.fields) {
+                this.#addField(field);
+              }
+            }
             let calleeBody = this.#bodyWithClauses(callee);
             if (calleeBody != null) {
               this.#collectFields(calleeBody, false);
@@ -1243,13 +1309,15 @@ final class Translator {
     if (callee == null) {
       return reached;
     }
+    // What the call's return is known by before any clause is read.
+    let returned = this.#constructed(inst, callee, reached);
     let calleeBody = this.#bodyWithClauses(callee);
     if (calleeBody == null) {
-      return reached;
+      return returned;
     }
     let calleeSources = calleeBody.sources;
     if (calleeSources == null) {
-      return reached;
+      return returned;
     }
     // A call's operands are `[count, argument…]`, and its arguments are
     // the callee's entry parameters, one to one (ir.md).
@@ -1257,7 +1325,7 @@ final class Translator {
     let count = body.extra[start];
     let parameters = calleeBody.blocks[0].params;
     if (count != parameters.length) {
-      return reached;
+      return returned;
     }
     let bound = new HashMap<i32, Term>();
     for (var index = 0; index < count; index += 1) {
@@ -1305,7 +1373,7 @@ final class Translator {
     } else {
       sources.nodes[inst]?.loc ?? null
     };
-    var after = reached;
+    var after = returned;
     for (let record in calleeSources.clauses) {
       let clause = record.clause;
       if (let (true, formula) = seen.formulaOf(record.check)) {
@@ -1333,6 +1401,56 @@ final class Translator {
           );
         } else if (clause.kind == ContractKind.Ensures && clause.mode != ContractMode.Debug) {
           after = terms.and(after, formula.holds);
+        }
+      }
+    }
+    return after;
+  }
+
+  /**
+   * What a constructor's declaration says of the object a call of it
+   * returns: the formula for a call that returned, with it supposed.
+   *
+   * A parameter written `this.x` is the field's value, by the
+   * declaration and not by the body. The object is not null. For an
+   * immutable field that is all there is to know: nothing changes it.
+   * For a mutable one it holds when no code runs once the fields are
+   * set: the constructor has no body, and the class has no superclass
+   * whose constructor could run one.
+   *
+   * The object is an unknown that nothing tells apart from the objects
+   * there were, as for a `struct_new` (`#translateAllocation`).
+   */
+  #constructed(inst: i32, callee: WasmFunction, reached: Term): Term {
+    let body = this.#body;
+    let terms = this.#terms;
+    let declaration = callee.node;
+    let made = callee.structType;
+    if (!(declaration is MethodDefinition) || made == null || !this.#isReference(inst)) {
+      return reached;
+    }
+    let start = body.a[inst];
+    if (!declaration.isConstructor || body.extra[start] != declaration.params.length) {
+      return reached;
+    }
+    let object = this.#referenceOf(inst);
+    var after = terms.and(reached, terms.distinct(object, this.#noObject()));
+    let runsNoBody = hasNoBody(declaration) && callee.classType?.superType == null;
+    for (var index = 0; index < declaration.params.length; index += 1) {
+      let fieldName = fieldGiven(declaration, index);
+      if (fieldName == null) {
+        continue;
+      }
+      let field = fieldNamed(made, callee.classType, fieldName);
+      if (field == null || (field.isMutable && !runsNoBody)) {
+        continue;
+      }
+      if (let (true, number) = this.#fieldNumbers.get(field)) {
+        let argument = body.extra[start + 1 + index];
+        if (termWidth(body.resultType(argument)) == termWidth(field.type)) {
+          after = terms.and(
+            after, terms.equal(terms.select(this.#heap[number], object), this.#termOf(argument))
+          );
         }
       }
     }

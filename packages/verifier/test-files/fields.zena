@@ -108,6 +108,78 @@ export function fresh(): i32
   return counter.count;
 }
 
+// A constructor's body runs after its fields are set, and may write a
+// mutable one. An immutable one is as it was given.
+final class Doubled {
+  var value: i32;
+  let given: i32;
+
+  new(this.value, this.given) {
+    this.value = this.value * 2;
+  }
+}
+
+export function doubledValue(): i32
+  ensures (result == 3)
+{
+  return new Doubled(3, 4).value;
+}
+
+export function doubledGiven(): i32
+  ensures (result == 4)
+{
+  return new Doubled(3, 4).given;
+}
+
+// A private field, which the struct keeps under another name.
+final class Hidden {
+  #inner: i32;
+
+  new(inner: i32) : #inner = inner;
+
+  static made(n: i32): i32
+    ensures (result == n)
+  {
+    let hidden = new Hidden(n);
+    return hidden.#inner;
+  }
+}
+
+// A subclass: its superclass's constructor may run a body, so only an
+// immutable field is known.
+class Shape {
+  sides: i32;
+
+  new(this.sides) {
+    this.describe();
+  }
+
+  describe(): void {}
+}
+
+final class Tagged extends Shape {
+  var count: i32;
+  let tag: i32;
+
+  new(sides: i32, this.count, this.tag) : super(sides);
+
+  describe(): void {
+    this.count = 0;
+  }
+}
+
+export function taggedCount(): i32
+  ensures (result == 5)
+{
+  return new Tagged(3, 5, 7).count;
+}
+
+export function taggedTag(): i32
+  ensures (result == 7)
+{
+  return new Tagged(3, 5, 7).tag;
+}
+
 // A branch writes the field on one path only.
 export function maybeReset(counter: Counter, really: boolean): i32
   requires (counter.count == 5)
@@ -174,5 +246,6 @@ export function main(): i32 {
   return counter.remaining() + counter.bumped() + oneMoved(counter, counter) +
     limitStays(counter) + twoSteps(new Counter(0, 10)) + fresh() + maybeReset(counter, true) +
     writesOne(counter, new Counter(1, 2)) + writesEither(counter, counter) +
-    untouched(counter, 3) + pair(4) + caught(counter) + countOr(null, 1);
+    untouched(counter, 3) + pair(4) + caught(counter) + countOr(null, 1) + doubledValue() +
+    doubledGiven() + Hidden.made(1) + taggedCount() + taggedTag();
 }

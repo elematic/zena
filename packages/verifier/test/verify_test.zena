@@ -497,11 +497,25 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'caught').verdict == Verdict.NotProved);
   });
 
-  test('what a constructor and a record hold is not known yet', async () => {
+  test("a new object's fields hold what its constructor's declaration gives them", async () => {
     let verifier = await verified('fields.zena');
-    // A constructor is a call of a function with no clauses, and a
-    // record's field is read by a call through a table.
-    isTrue(resultFor(verifier, 'fresh').verdict == Verdict.NotProved);
+    // `new(this.count, this.limit);`
+    isTrue(resultFor(verifier, 'fresh').verdict == Verdict.Proved);
+    // `new(inner: i32) : #inner = inner;`, a private field.
+    isTrue(resultFor(verifier, 'made').verdict == Verdict.Proved);
+    // A body may write a mutable field after it is set, and this one
+    // does: the clause is false. An immutable field is as given.
+    isTrue(resultFor(verifier, 'doubledValue').verdict == Verdict.NotProved);
+    isTrue(resultFor(verifier, 'doubledGiven').verdict == Verdict.Proved);
+    // So may the body of a superclass's constructor, through a method
+    // the subclass overrides. This clause is false too.
+    isTrue(resultFor(verifier, 'taggedCount').verdict == Verdict.NotProved);
+    isTrue(resultFor(verifier, 'taggedTag').verdict == Verdict.Proved);
+  });
+
+  test('what a record holds is not known yet', async () => {
+    let verifier = await verified('fields.zena');
+    // A record's field is read by a call through a table.
     let pair = resultFor(verifier, 'pair');
     isTrue(pair.verdict == Verdict.NotProved);
     isFalse(pair.isExact);

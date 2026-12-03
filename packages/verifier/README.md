@@ -215,6 +215,9 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   and an invariant says what stays true of them. An invariant about a
   field is proved by induction like any other. A call inside the loop
   makes that every mutable field.
+- **A new object's fields are what the constructor's declaration gives
+  them.** After `new Counter(3, 10)` the count is 3 and the limit 10,
+  since the constructor is declared `new(this.count, this.limit);`.
 - **What a field holds when the function is called is unknown.** So
   `ensures (result > this.count)` on `return this.count + 1` is not
   proved, since the count may be the largest `i32`. The report is not a
@@ -239,8 +242,11 @@ report says when that may be the case.
   proved), and every call that is not a direct call of a function: a
   call through an interface, of a method a subclass overrides, or of a
   function value.
-- **What a new object's fields hold.** A constructor is a call of a
-  function with no clauses, so `new Counter(3, 10).count` is unknown.
+- **What a constructor's body or initializers compute.** A new object's
+  field is known where the constructor's declaration hands a parameter
+  to it, as `new(this.count)` and `new(count: i32) : #count = count` do.
+  For a mutable field that needs a constructor with no body, in a class
+  with no superclass: a body may write the field again.
 - **A record's fields**, which are read by a call through a table.
 - **A field that is not an `i32`, an `i64` or a reference**: a float, a
   field of a narrow integer type.

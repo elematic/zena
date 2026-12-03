@@ -184,6 +184,18 @@ and `#heap` holds each one's array where the walk has got to.
   the reference differs from the others. That is sound: the run that
   happens is one of the values the unknown may take.
 
+- **A call of a constructor is known by the constructor's declaration**
+  (`#constructed`), read from `WasmFunction.node`: a parameter written
+  `this.x`, or handed to a field as it is by the initializer list, is
+  that field of the returned object. This is no reading of the body:
+  the parameters and the initializer list are what a caller sees. An
+  immutable field is supposed always. A mutable one only when nothing
+  runs after the fields are set, which is a constructor with no body in
+  a class with no superclass. A superclass's constructor may run a
+  body, and that body may call a method the subclass overrides. The
+  fixture's `doubledValue` and `taggedCount` are false clauses that a
+  wider rule would prove.
+
 Whether a field is mutable is the WebAssembly struct field's mutability
 (`WasmField.isMutable`). That an immutable one never changes then rests
 on WebAssembly's validation, which rejects a `struct.set` of it, and
