@@ -457,9 +457,10 @@ Subcommands (`./target/release/zena <subcommand>`):
   it check it: `--verbose` prints those and the proved ones. A callee's
   `requires` is asked about at each direct call of it, and reported at
   the call. A first version: it knows integer arithmetic, branches,
-  loops by their invariants and calls by their callees' clauses, and
-  not fields, arrays or calls through an interface (see the package's
-  README).
+  loops by their invariants, calls by their callees' clauses and the
+  integer and reference fields of objects, and not arrays, records,
+  what a constructor leaves in a new object, or calls through an
+  interface (see the package's README).
 - **`pkg <command>`**: The package commands, under one noun.
   - **`pkg init [dir] [--name <name>] [--scope <scope>]`**: Make the
     current directory, or `dir` (made if need be), a package: write its
