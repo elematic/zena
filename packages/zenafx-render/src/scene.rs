@@ -24,14 +24,14 @@
 use wasmtime::component::{ComponentType, Lift, Lower};
 
 use super::events::{
-    Call, Delivery, KeyDelivery, KeyEvent, KeyListener, Listener, Phase, PointerEvent,
+    Call, Delivery, KeyDelivery, KeyEvent, KeyListener, Listener, Modifiers, Phase, PointerEvent,
     PointerInput, PointerKind, Scope,
 };
 use super::layout::{Placed, measure_text, place_with};
 use super::text::TextEngine;
 use super::types::{
-    BoxStyle, Color, Command, Content, Flex, Glyphs, Layout, Length, Measured, Node as FlatNode,
-    Overflow, OwnBox, Quad, Rect, Size, TextStyle,
+    BoxStyle, ClipRect, Color, Command, Content, Flex, Glyphs, Layout, Length, Measured,
+    Node as FlatNode, Overflow, OwnBox, Quad, Rect, Semantics, Size, TextStyle,
 };
 
 /// A node of the retained tree, as a component sends it.
@@ -90,6 +90,8 @@ pub struct NodeDef {
     /// Whether the pointer cannot select this node's text, nor the text of
     /// anything beneath it.
     pub unselectable: bool,
+    /// Optional accessibility semantics (role, name, description, value range).
+    pub semantics: Option<Semantics>,
 }
 
 /// Which property of a node a binding writes.
@@ -106,6 +108,8 @@ pub enum BindingTarget {
     Box,
     #[cfg_attr(feature = "wasmtime", component(name = "layout"))]
     Layout,
+    #[cfg_attr(feature = "wasmtime", component(name = "semantics"))]
+    Semantics,
 }
 
 /// What is selected in a text node's content: two places in UTF-8 bytes
@@ -144,6 +148,8 @@ pub enum BindingValue {
     Box(OwnBox),
     #[cfg_attr(feature = "wasmtime", component(name = "layout"))]
     Layout(Layout),
+    #[cfg_attr(feature = "wasmtime", component(name = "semantics"))]
+    Semantics(Option<Semantics>),
 }
 
 /// One hole and what to put in it.
@@ -1969,8 +1975,14 @@ impl Scene {
                     bounds: rect,
                     background: style.background,
                     border_color: style.border_color,
+                    border_colors: style.border_colors,
                     border_width: style.border_width,
+                    border_widths: style.border_widths,
                     corner_radius: style.corner_radius,
+                    corner_radii: style.corner_radii,
+                    opacity: style.opacity,
+                    shadow: style.shadow,
+                    outline: style.outline,
                 }));
             }
             match node.run {
@@ -2000,7 +2012,12 @@ impl Scene {
                         let covered = text.selection(run, from, to);
                         drawn.extend(covered.into_iter().map(|r| plain(placed(r), SELECTION)));
                     }
-                    drawn.push(Command::Glyphs(Glyphs { run, x, y }));
+                    drawn.push(Command::Glyphs(Glyphs {
+                        run,
+                        x,
+                        y,
+                        opacity: 1.0,
+                    }));
                     let caret = selected
                         .filter(|_| node.editable)
                         .and_then(|(_, _, caret)| caret)
@@ -2018,7 +2035,7 @@ impl Scene {
                     commands.push(Command::PopClip);
                 }
                 if let Some(clip) = clip {
-                    commands.push(Command::PushClip(clip));
+                    commands.push(Command::PushClip(ClipRect::rect(clip)));
                 }
                 open = clip;
             }
@@ -2063,15 +2080,21 @@ impl Scene {
                 continue;
             }
             if let Some(clip) = clip {
-                commands.push(Command::PushClip(clip));
+                commands.push(Command::PushClip(ClipRect::rect(clip)));
             }
             commands.extend(thumbs.into_iter().map(|bounds| {
                 Command::Quad(Quad {
                     bounds,
                     background: Some(THUMB),
                     border_color: None,
+                    border_colors: None,
                     border_width: 0.0,
+                    border_widths: None,
                     corner_radius: THUMB_WIDTH / 2.0,
+                    corner_radii: None,
+                    opacity: 1.0,
+                    shadow: None,
+                    outline: None,
                 })
             }));
             if clip.is_some() {
@@ -2373,7 +2396,7 @@ impl Scene {
         let (position, press) = match input {
             PointerInput::Moved { x, y } | PointerInput::Wheel { x, y, .. } => (Some((x, y)), None),
             PointerInput::Button { x, y, button, down } => (Some((x, y)), Some((button, down))),
-            PointerInput::Left => (None, None),
+            PointerInput::Left | PointerInput::Cancel => (None, None),
         };
         if let Some(at) = position {
             self.pointer = at;
@@ -2628,6 +2651,8 @@ impl Scene {
                     x: at.0 - left,
                     y: at.1 - top,
                     button,
+                    modifiers: Modifiers::default(),
+                    click_count: 0,
                 },
             });
         }
@@ -2846,13 +2871,7 @@ fn shown(scroll: f32, near: f32, far: f32, start: f32, extent: f32) -> f32 {
 /// A box of one colour with no border, which is what a caret and a
 /// selection's highlight are.
 fn plain(bounds: Rect, color: Color) -> Command {
-    Command::Quad(Quad {
-        bounds,
-        background: Some(color),
-        border_color: None,
-        border_width: 0.0,
-        corner_radius: 0.0,
-    })
+    Command::Quad(Quad::plain(bounds, color))
 }
 
 /// How wide a caret is drawn.
@@ -2933,6 +2952,9 @@ fn apply(node: &mut NodeDef, target: BindingTarget, value: &BindingValue) {
         (BindingTarget::Layout, BindingValue::Layout(layout)) if node.layout.is_kind_of(layout) => {
             node.layout = *layout;
         }
+        (BindingTarget::Semantics, BindingValue::Semantics(semantics)) => {
+            node.semantics = semantics.clone();
+        }
         _ => {}
     }
 }
@@ -2960,6 +2982,7 @@ mod tests {
             focusable: false,
             editable: false,
             unselectable: false,
+            semantics: None,
         }
     }
 
@@ -4315,7 +4338,7 @@ mod tests {
             width: 100.0,
             height: 100.0,
         };
-        assert_eq!(commands.first(), Some(&Command::PushClip(list)));
+        assert_eq!(commands.first(), Some(&Command::PushClip(ClipRect::rect(list))));
         assert_eq!(tops(&commands), vec![0.0, 40.0, 80.0]);
         assert_eq!(
             commands[4],
@@ -4510,12 +4533,12 @@ mod tests {
 
         assert_eq!(tops(&commands), vec![0.0, 40.0, 80.0]);
         assert!(
-            commands.contains(&Command::PushClip(Rect {
+            commands.contains(&Command::PushClip(ClipRect::rect(Rect {
                 x: 0.0,
                 y: 0.0,
                 width: 100.0,
                 height: 100.0,
-            })),
+            }))),
             "the list cuts its rows off at its own box"
         );
         assert!(

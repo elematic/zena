@@ -37,12 +37,68 @@ interface render {
     a: f32,
   }
 
+  record edges {
+    top: f32,
+    right: f32,
+    bottom: f32,
+    left: f32,
+  }
+
+  record corners {
+    top-left: f32,
+    top-right: f32,
+    bottom-right: f32,
+    bottom-left: f32,
+  }
+
+  record border-colors {
+    top: option<color>,
+    right: option<color>,
+    bottom: option<color>,
+    left: option<color>,
+  }
+
+  record shadow {
+    offset-x: f32,
+    offset-y: f32,
+    blur: f32,
+    spread: f32,
+    color: color,
+  }
+
+  record outline {
+    width: f32,
+    color: color,
+    offset: f32,
+  }
+
   record box-style {
     background: option<color>,
     border-color: option<color>,
+    border-colors: option<border-colors>,
     border-width: f32,
+    border-widths: option<edges>,
     corner-radius: f32,
+    corner-radii: option<corners>,
     opacity: f32,
+    shadow: option<shadow>,
+    outline: option<outline>,
+  }
+
+  enum text-decoration {
+    none,
+    underline,
+    line-through,
+  }
+
+  enum white-space {
+    normal,
+    no-wrap,
+  }
+
+  enum text-overflow {
+    clip,
+    ellipsis,
   }
 
   record text-style {
@@ -51,6 +107,10 @@ interface render {
     weight: u16,
     italic: bool,
     color: color,
+    decoration: text-decoration,
+    letter-spacing: f32,
+    white-space: white-space,
+    text-overflow: text-overflow,
   }
 
   record text-content {
@@ -80,6 +140,8 @@ interface render {
     center,
     end,
     space-between,
+    space-around,
+    space-evenly,
   }
 
   enum align {
@@ -89,11 +151,22 @@ interface render {
     stretch,
   }
 
-  record edges {
-    top: f32,
-    right: f32,
-    bottom: f32,
-    left: f32,
+  enum flex-wrap {
+    no-wrap,
+    wrap,
+    wrap-reverse,
+  }
+
+  enum position {
+    relative,
+    absolute,
+  }
+
+  record inset {
+    top: length,
+    right: length,
+    bottom: length,
+    left: length,
   }
 
   enum overflow {
@@ -105,9 +178,18 @@ interface render {
   record box {
     width: length,
     height: length,
+    min-width: length,
+    max-width: length,
+    min-height: length,
+    max-height: length,
+    aspect-ratio: option<f32>,
     grow: f32,
     shrink: f32,
+    align-self: option<align>,
     padding: edges,
+    margin: edges,
+    position: position,
+    inset: inset,
     overflow-x: overflow,
     overflow-y: overflow,
   }
@@ -116,6 +198,7 @@ interface render {
     axis: axis,
     justify-content: justify,
     align-items: align,
+    wrap: flex-wrap,
     gap: f32,
   }
 
@@ -193,6 +276,99 @@ interface render {
     scroll,
   }
 
+  enum role {
+    none,
+    generic,
+    group,
+    region,
+    button,
+    link,
+    checkbox,
+    radio,
+    radio-group,
+    switch,
+    slider,
+    progress-bar,
+    meter,
+    text-input,
+    search-box,
+    spin-button,
+    combo-box,
+    list-box,
+    list-option,
+    menu,
+    menu-bar,
+    menu-item,
+    menu-item-checkbox,
+    menu-item-radio,
+    tab-list,
+    tab,
+    tab-panel,
+    dialog,
+    alert-dialog,
+    alert,
+    status,
+    tooltip,
+    toolbar,
+    separator,
+    heading,
+    label,
+    item-list,
+    list-item,
+    tree,
+    tree-item,
+    table,
+    row,
+    cell,
+    column-header,
+    grid,
+    grid-cell,
+    image,
+    scroll-bar,
+    navigation,
+    main,
+    complementary,
+    banner,
+    content-info,
+  }
+
+  enum live-region {
+    off,
+    polite,
+    assertive,
+  }
+
+  record semantics {
+    role: role,
+    name: option<string>,
+    description: option<string>,
+    level: option<u8>,
+    live: live-region,
+    value-now: option<f32>,
+    value-min: option<f32>,
+    value-max: option<f32>,
+    value-text: option<string>,
+  }
+
+  flags a11y-states {
+    checked,
+    mixed,
+    selected,
+    expanded,
+    disabled,
+    invalid,
+    readonly,
+    modal,
+    busy,
+  }
+
+  record host-env {
+    prefers-dark: bool,
+    prefers-reduced-motion: bool,
+    prefers-high-contrast: bool,
+    text-scale: f32,
+  }
+
   record render-node-def {
     box: box,
     layout: layout,
@@ -202,6 +378,8 @@ interface render {
     editable: bool,
     unselectable: bool,
     watched: watch-flags,
+    semantics: option<semantics>,
+    states: a11y-states,
   }
 
   record create-op {
@@ -256,6 +434,16 @@ interface render {
     watched: watch-flags,
   }
 
+  record semantics-op {
+    id: render-id,
+    semantics: option<semantics>,
+  }
+
+  record states-op {
+    id: render-id,
+    states: a11y-states,
+  }
+
   variant render-op {
     create(create-op),
     remove(render-id),
@@ -269,6 +457,8 @@ interface render {
     set-cursor(cursor-op),
     set-interaction(interaction-op),
     set-watched(watched-op),
+    set-semantics(semantics-op),
+    set-states(states-op),
   }
 
   record node-size {
@@ -293,6 +483,7 @@ interface render {
     focus-target(option<render-id>),
     sizes-changed(list<node-size>),
     scroll-changed(list<node-scroll>),
+    env-changed(host-env),
   }
 
   /// Apply a batch of flat render-tree mutations in order.

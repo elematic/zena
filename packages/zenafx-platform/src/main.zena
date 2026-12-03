@@ -8,6 +8,7 @@
  * pointer/keyboard event routing.
  */
 import {
+  A11yStates,
   Cursor,
   LayoutFlex,
   LayoutFlow,
@@ -25,6 +26,8 @@ import {
   CursorOp,
   InteractionOp,
   WatchedOp,
+  SemanticsOp,
+  StatesOp,
   RenderOp,
   RenderOpCreate,
   RenderOpRemove,
@@ -37,15 +40,19 @@ import {
   RenderOpSetCursor,
   RenderOpSetInteraction,
   RenderOpSetWatched,
+  RenderOpSetSemantics,
+  RenderOpSetStates,
   CoreEvent,
   CoreEventHoverTarget,
   CoreEventPressTarget,
   CoreEventFocusTarget,
   CoreEventSizesChanged,
   CoreEventScrollChanged,
+  CoreEventEnvChanged,
   selection as coreSelection,
   select as coreSelect,
   setScroll as coreSetScroll,
+  focus as coreFocus,
 } from 'zenafx:core/render';
 import {
   BindingValueContent,
@@ -53,10 +60,13 @@ import {
   BindingValueTextStyle,
   BindingValueBox,
   BindingValueLayout,
+  BindingValueSemantics,
   BindingUpdate,
   Condition,
   Declaration,
   AttributeKind,
+  HostAttribute,
+  Modifiers,
   NodeDef,
   Phase,
   PointerEvent,
@@ -87,6 +97,7 @@ import {
   pressedLogical,
   focusedLogical,
   lastHoverLogical,
+  hostEnv,
   nodes,
   renderToLogical,
   templates,
@@ -96,6 +107,7 @@ import {
   setPressedLogical,
   setFocusedLogical,
   setLastHoverLogical,
+  setHostEnv,
   setRootLogicalId,
   allocLogicalId,
   allocRenderId,
@@ -111,10 +123,13 @@ import {
   emitFlatChildren,
   localCoords,
   copyU32Array,
+  hostEnvEqual,
+  optSemanticsEqual,
 } from './tree.zena';
 import {
   styleEngineActive,
   markStyleEngineActive,
+  a11yStateBit,
   definePropertyDef,
   defineAttributeKind,
   defineStylesheetDef,
@@ -255,6 +270,7 @@ function applyNodeDef(node: LogicalNode, def: NodeDef, ops: GrowableArray<Render
   node.focusable = def.focusable;
   node.editable = def.editable;
   node.ownUnselectable = def.unselectable;
+  node.semantics = def.semantics;
   node.resolvedCursor = if (let Some {value} = def.cursor) {
     value;
   } else {
@@ -283,6 +299,9 @@ function applyNodeDef(node: LogicalNode, def: NodeDef, ops: GrowableArray<Render
           node.resolvedUnselectable
         )
       )
+    );
+    ops.push(
+      new RenderOpSetSemantics(new SemanticsOp(node.renderId, node.semantics))
     );
   }
 }
@@ -347,6 +366,14 @@ function applyBindingUpdate(interior: Interior, tpl: TemplateDef, update: Bindin
       node.flushedLayout = lay;
       if (!node.isSlot && node.renderId != 0 as u32) {
         ops.push(new RenderOpSetLayout(new LayoutOp(node.renderId, lay)));
+      }
+    }
+  } else if (update.value is BindingValueSemantics) {
+    let sem = (update.value as BindingValueSemantics).value;
+    if (!optSemanticsEqual(node.semantics, sem)) {
+      node.semantics = sem;
+      if (!node.isSlot && node.renderId != 0 as u32) {
+        ops.push(new RenderOpSetSemantics(new SemanticsOp(node.renderId, sem)));
       }
     }
   }
@@ -551,6 +578,7 @@ export function render(id: u32, template: TemplateRef, updates: Array<BindingUpd
       parent.focusable = def.focusable;
       parent.editable = def.editable;
       parent.ownUnselectable = def.unselectable;
+      parent.semantics = def.semantics;
       parent.resolvedCursor = if (let Some {value} = def.cursor) {
         value;
       } else {
@@ -895,6 +923,45 @@ export function setScroll(id: u32, target: u32, x: f32, y: f32): boolean {
   return true;
 }
 
+export function focus(id: u32, target: u32): boolean {
+  let tn = resolveTarget(id, target);
+  if (tn == null || tn.isSlot || tn.renderId == 0 as u32 || !tn.focusable) {
+    return false;
+  }
+  coreFocus(some(tn.renderId));
+  let prev = focusedLogical;
+  if (prev != tn.id) {
+    setFocusedLogical(tn.id);
+    if (styleEngineActive) {
+      let dirty = new GrowableArray<u32>();
+      collectBranchDiffRoots(prev, tn.id, dirty);
+      if (dirty.length > 0) {
+        let ops = new GrowableArray<RenderOp>();
+        refreshDirtyNodes(dirty, ops);
+        flushOps(ops);
+      }
+    }
+  }
+  return true;
+}
+
+export function blur(): void {
+  coreFocus(none);
+  let prev = focusedLogical;
+  if (prev != 0 as u32) {
+    setFocusedLogical(0 as u32);
+    if (styleEngineActive) {
+      let dirty = new GrowableArray<u32>();
+      collectBranchDiffRoots(prev, 0 as u32, dirty);
+      if (dirty.length > 0) {
+        let ops = new GrowableArray<RenderOp>();
+        refreshDirtyNodes(dirty, ops);
+        flushOps(ops);
+      }
+    }
+  }
+}
+
 function collectBranchDiffRoots(oldId: u32, nextId: u32, out: GrowableArray<u32>) {
   let oldPath = logicalPath(oldId);
   let newPath = logicalPath(nextId);
@@ -970,6 +1037,13 @@ export function onCoreEvents(events: Array<CoreEvent>): boolean {
           }
         }
       }
+    } else if (ev is CoreEventEnvChanged) {
+      if (!hostEnvEqual(hostEnv, ev.value)) {
+        setHostEnv(ev.value);
+        if (rootLogicalId != 0 as u32) {
+          dirty.push(rootLogicalId);
+        }
+      }
     }
   }
   if (dirty.length == 0 || !styleEngineActive) {
@@ -981,11 +1055,11 @@ export function onCoreEvents(events: Array<CoreEvent>): boolean {
   return changed;
 }
 
-export function routePointer(kind: PointerKind, target: Option<u32>, x: f32, y: f32, button: u8, captured: boolean): Array<Delivery> {
+export function routePointer(kind: PointerKind, target: Option<u32>, x: f32, y: f32, button: u8, modifiers: Modifiers, clickCount: u8, captured: boolean): Array<Delivery> {
   let deliveries = new GrowableArray<Delivery>();
   let nextLogical = logicalForRender(target);
 
-  if (nextLogical != lastHoverLogical) {
+  if (kind != PointerKind.Cancel && nextLogical != lastHoverLogical) {
     let oldPath = logicalPath(lastHoverLogical);
     let newPath = logicalPath(nextLogical);
     var common = 0;
@@ -1011,7 +1085,14 @@ export function routePointer(kind: PointerKind, target: Option<u32>, x: f32, y: 
               crossingCalls.push(
                 new Call(
                   l.id,
-                  new PointerEvent(PointerKind.Leave, lx, ly, 0 as u8)
+                  new PointerEvent(
+                    PointerKind.Leave,
+                    lx,
+                    ly,
+                    0 as u8,
+                    modifiers,
+                    0 as u8
+                  )
                 )
               );
             }
@@ -1034,7 +1115,14 @@ export function routePointer(kind: PointerKind, target: Option<u32>, x: f32, y: 
               crossingCalls.push(
                 new Call(
                   l.id,
-                  new PointerEvent(PointerKind.Enter, lx, ly, 0 as u8)
+                  new PointerEvent(
+                    PointerKind.Enter,
+                    lx,
+                    ly,
+                    0 as u8,
+                    modifiers,
+                    0 as u8
+                  )
                 )
               );
             }
@@ -1070,7 +1158,12 @@ export function routePointer(kind: PointerKind, target: Option<u32>, x: f32, y: 
           || l.inScope == Scope.Node && nid == nextLogical
           || l.inScope == Scope.Captured && captured;
         if (matches) {
-          calls.push(new Call(l.id, new PointerEvent(kind, lx, ly, button)));
+          calls.push(
+            new Call(
+              l.id,
+              new PointerEvent(kind, lx, ly, button, modifiers, clickCount)
+            )
+          );
         }
       }
     }
@@ -1089,7 +1182,12 @@ export function routePointer(kind: PointerKind, target: Option<u32>, x: f32, y: 
             || l.inScope == Scope.Node && nid == nextLogical
             || l.inScope == Scope.Captured && captured;
           if (matches) {
-            calls.push(new Call(l.id, new PointerEvent(kind, lx, ly, button)));
+            calls.push(
+              new Call(
+                l.id,
+                new PointerEvent(kind, lx, ly, button, modifiers, clickCount)
+              )
+            );
           }
         }
       }
@@ -1098,7 +1196,7 @@ export function routePointer(kind: PointerKind, target: Option<u32>, x: f32, y: 
   }
 
   if (calls.length > 0) {
-    deliveries.push(new Delivery(calls, true));
+    deliveries.push(new Delivery(calls, kind != PointerKind.Cancel));
   }
   return deliveries;
 }
@@ -1204,6 +1302,36 @@ export function setFlag(node: u32, target: u32, key: u32, value: boolean): boole
     tn.flags.delete(key);
   }
   let ops = new GrowableArray<RenderOp>();
+  refreshFromNode(tn, ops);
+  flushOps(ops);
+  return true;
+}
+
+export function setState(node: u32, target: u32, state: HostAttribute, value: boolean): boolean {
+  let tn = resolveTarget(node, target);
+  if (tn == null) {
+    return false;
+  }
+  let bit = a11yStateBit(state);
+  if (bit == 0 as u32) {
+    return false;
+  }
+  markStyleEngineActive();
+  let prev = tn.a11yStates;
+  let next = if (value) {
+    prev | bit;
+  } else if ((prev & bit) != 0 as u32) {
+    prev ^ bit;
+  } else {
+    prev;
+  };
+  let ops = new GrowableArray<RenderOp>();
+  if (next != prev) {
+    tn.a11yStates = next;
+    if (!tn.isSlot && tn.renderId != 0 as u32) {
+      ops.push(new RenderOpSetStates(new StatesOp(tn.renderId, next as A11yStates)));
+    }
+  }
   refreshFromNode(tn, ops);
   flushOps(ops);
   return true;

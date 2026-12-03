@@ -16,14 +16,16 @@ use wasmtime::component::{Component, ComponentType, Instance, Lift, Linker, Lowe
 use wasmtime::{Engine, Store, StoreContextMut};
 
 use super::style::{
-    AttributeKind, Condition, Declaration, PropertyDef, Reach, StyleKey, StyleValue, StylesheetDef,
-    WatcherUpdate,
+    AttributeKind, Condition, Declaration, HostAttribute, PropertyDef, Reach, StyleKey, StyleValue,
+    StylesheetDef, WatcherUpdate,
 };
 use zenafx_render::core::{CoreEvent, RenderCore, RenderOp};
-use zenafx_render::events::{Delivery, KeyDefault, KeyEvent, Phase, PointerInput, PointerKind, Scope};
+use zenafx_render::events::{
+    Delivery, KeyDefault, KeyEvent, Modifiers, Phase, PointerInput, PointerKind, Scope,
+};
 use zenafx_render::scene::{Binding, BindingValue, NodeDef, TextSelection};
 use zenafx_render::text::TextEngine;
-use zenafx_render::types::{Command, Rect, Size};
+use zenafx_render::types::{Command, HostEnv, Rect, Size};
 
 /// One sparse binding update sent to `node.render`.
 #[derive(Clone, Debug, PartialEq, ComponentType, Lift, Lower)]
@@ -164,8 +166,11 @@ pub struct PlatformRuntime {
     f_selection: TypedFunc<(u32, u32), (Option<TextSelection>,)>,
     f_select: TypedFunc<(u32, u32, TextSelection), (bool,)>,
     f_set_scroll: TypedFunc<(u32, u32, f32, f32), (bool,)>,
+    f_focus: TypedFunc<(u32, u32), (bool,)>,
+    f_blur: TypedFunc<(), ()>,
     f_on_core_events: TypedFunc<(Vec<CoreEvent>,), (bool,)>,
-    f_route_pointer: TypedFunc<(PointerKind, Option<u32>, f32, f32, u8, bool), (Vec<Delivery>,)>,
+    f_route_pointer:
+        TypedFunc<(PointerKind, Option<u32>, f32, f32, u8, Modifiers, u8, bool), (Vec<Delivery>,)>,
     f_route_key: TypedFunc<(Option<u32>,), (Vec<u32>,)>,
     f_capture_target: TypedFunc<(u32,), (Option<u32>,)>,
     // Style engine exports
@@ -175,6 +180,7 @@ pub struct PlatformRuntime {
     f_attach_stylesheet: TypedFunc<(u32, u32, u32, Reach), (bool,)>,
     f_detach_stylesheet: TypedFunc<(u32, u32, u32), (bool,)>,
     f_set_flag: TypedFunc<(u32, u32, u32, bool), (bool,)>,
+    f_set_state: TypedFunc<(u32, u32, HostAttribute, bool), (bool,)>,
     f_set_number: TypedFunc<(u32, u32, u32, Option<f32>), (bool,)>,
     f_set_declarations: TypedFunc<(u32, u32, Vec<Declaration>), (bool,)>,
     f_set_scope_owner: TypedFunc<(u32, u32), (bool,)>,
@@ -285,6 +291,8 @@ impl PlatformRuntime {
         let f_selection = export_func(&instance, &mut store, &iface, "selection")?;
         let f_select = export_func(&instance, &mut store, &iface, "select")?;
         let f_set_scroll = export_func(&instance, &mut store, &iface, "set-scroll")?;
+        let f_focus = export_func(&instance, &mut store, &iface, "focus")?;
+        let f_blur = export_func(&instance, &mut store, &iface, "blur")?;
         let f_on_core_events = export_func(&instance, &mut store, &iface, "on-core-events")?;
         let f_route_pointer = export_func(&instance, &mut store, &iface, "route-pointer")?;
         let f_route_key = export_func(&instance, &mut store, &iface, "route-key")?;
@@ -295,6 +303,7 @@ impl PlatformRuntime {
         let f_attach_stylesheet = export_func(&instance, &mut store, &iface, "attach-stylesheet")?;
         let f_detach_stylesheet = export_func(&instance, &mut store, &iface, "detach-stylesheet")?;
         let f_set_flag = export_func(&instance, &mut store, &iface, "set-flag")?;
+        let f_set_state = export_func(&instance, &mut store, &iface, "set-state")?;
         let f_set_number = export_func(&instance, &mut store, &iface, "set-number")?;
         let f_set_declarations = export_func(&instance, &mut store, &iface, "set-declarations")?;
         let f_set_scope_owner = export_func(&instance, &mut store, &iface, "set-scope-owner")?;
@@ -322,6 +331,8 @@ impl PlatformRuntime {
             f_selection,
             f_select,
             f_set_scroll,
+            f_focus,
+            f_blur,
             f_on_core_events,
             f_route_pointer,
             f_route_key,
@@ -332,6 +343,7 @@ impl PlatformRuntime {
             f_attach_stylesheet,
             f_detach_stylesheet,
             f_set_flag,
+            f_set_state,
             f_set_number,
             f_set_declarations,
             f_set_scope_owner,
@@ -440,6 +452,25 @@ impl PlatformRuntime {
         Ok(ok)
     }
 
+    pub fn focus(&mut self, id: u32, target: u32) -> Result<bool> {
+        let (ok,) = self.f_focus.call(&mut self.store, (id, target))?;
+        Ok(ok)
+    }
+
+    pub fn blur(&mut self) -> Result<()> {
+        self.f_blur.call(&mut self.store, ())?;
+        Ok(())
+    }
+
+    pub fn set_env(&mut self, env: HostEnv) -> Result<bool> {
+        let events = self.core.lock().unwrap().set_env(env);
+        self.on_core_events(events)
+    }
+
+    pub fn set_modifiers(&mut self, modifiers: Modifiers) {
+        self.core.lock().unwrap().set_modifiers(modifiers);
+    }
+
     pub fn on_core_events(&mut self, events: Vec<CoreEvent>) -> Result<bool> {
         if events.is_empty() {
             return Ok(false);
@@ -496,6 +527,19 @@ impl PlatformRuntime {
         let (ok,) = self
             .f_set_flag
             .call(&mut self.store, (node, target, key, value))?;
+        Ok(ok)
+    }
+
+    pub fn set_state(
+        &mut self,
+        node: u32,
+        target: u32,
+        state: HostAttribute,
+        value: bool,
+    ) -> Result<bool> {
+        let (ok,) = self
+            .f_set_state
+            .call(&mut self.store, (node, target, state, value))?;
         Ok(ok)
     }
 
@@ -599,9 +643,10 @@ impl PlatformRuntime {
         }
         let owed = match draw_hover {
             Some(under) => {
+                let mods = self.core.lock().unwrap().modifiers();
                 let (deliveries,) = self.f_route_pointer.call(
                     &mut self.store,
-                    (PointerKind::Enter, under, pos.0, pos.1, 0, false),
+                    (PointerKind::Enter, under, pos.0, pos.1, 0, mods, 0, false),
                 )?;
                 deliveries
             }
@@ -619,12 +664,13 @@ impl PlatformRuntime {
     /// Process a pointer input through [`RenderCore`], forward watched state
     /// changes to `on-core-events`, and route logical listener deliveries.
     pub fn pointer(&mut self, input: PointerInput) -> Result<(Vec<Delivery>, bool)> {
-        let (outcome, was_captured) = {
+        let (outcome, was_captured, pos) = {
             let mut core = self.core.lock().unwrap();
             let text = self.text.lock().unwrap();
             let was_captured = core.captured().is_some();
             let outcome = core.pointer(input, &text);
-            (outcome, was_captured)
+            let pos = core.pointer_pos();
+            (outcome, was_captured, pos)
         };
         let restyled = self.on_core_events(outcome.events)?;
         let (kind, x, y, button) = match input {
@@ -643,10 +689,20 @@ impl PlatformRuntime {
             } => (PointerKind::Up, x, y, button),
             PointerInput::Wheel { .. } => return Ok((Vec::new(), outcome.needs_redraw || restyled)),
             PointerInput::Left => (PointerKind::Leave, 0.0, 0.0, 0),
+            PointerInput::Cancel => (PointerKind::Cancel, pos.0, pos.1, 0),
         };
         let (deliveries,) = self.f_route_pointer.call(
             &mut self.store,
-            (kind, outcome.target, x, y, button, was_captured),
+            (
+                kind,
+                outcome.target,
+                x,
+                y,
+                button,
+                outcome.modifiers,
+                outcome.click_count,
+                was_captured,
+            ),
         )?;
         Ok((deliveries, outcome.needs_redraw || restyled))
     }

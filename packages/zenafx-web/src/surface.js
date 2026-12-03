@@ -311,9 +311,36 @@ export class ZenaFxCanvasSurface {
     });
     this.#runner = runner;
     await runner.load(componentBytes);
+    this.#syncMediaEnv();
     this.#syncCursor();
     this.requestRedraw();
     return runner;
+  }
+
+  #syncMediaEnv() {
+    if (!this.#runner || typeof window === 'undefined' || !window.matchMedia) {
+      return;
+    }
+    const dark = window.matchMedia('(prefers-color-scheme: dark)');
+    const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const contrast = window.matchMedia('(prefers-contrast: more)');
+    const pushEnv = () => {
+      if (!this.#runner || this.#disposed) return;
+      const dirty = this.#runner.setEnv({
+        prefersDark: Boolean(dark.matches),
+        prefersReducedMotion: Boolean(motion.matches),
+        prefersHighContrast: Boolean(contrast.matches),
+        textScale: 1.0,
+      });
+      if (dirty) {
+        this.requestRedraw();
+      }
+    };
+    pushEnv();
+    const {signal} = this.#abortController;
+    dark.addEventListener?.('change', pushEnv, {signal});
+    motion.addEventListener?.('change', pushEnv, {signal});
+    contrast.addEventListener?.('change', pushEnv, {signal});
   }
 
   /**
@@ -426,12 +453,24 @@ export class ZenaFxCanvasSurface {
       this.#resizeObserver.observe(canvas);
     }
 
+    const pointerMods = (e) => ({
+      shift: Boolean(e.shiftKey),
+      control: Boolean(e.ctrlKey),
+      alt: Boolean(e.altKey),
+      meta: Boolean(e.metaKey),
+    });
+
     canvas.addEventListener(
       'pointermove',
       (e) => {
         if (!this.#runner) return;
         const {x, y} = this.#canvasCoords(e);
-        const dirty = this.#runner.pointer({type: 'moved', x, y});
+        const dirty = this.#runner.pointer({
+          type: 'moved',
+          x,
+          y,
+          modifiers: pointerMods(e),
+        });
         this.#syncCursor();
         if (dirty) {
           this.requestRedraw();
@@ -459,6 +498,7 @@ export class ZenaFxCanvasSurface {
           y,
           button: e.button,
           down: true,
+          modifiers: pointerMods(e),
         });
         this.#syncCursor();
         if (dirty) {
@@ -490,7 +530,21 @@ export class ZenaFxCanvasSurface {
           y,
           button: e.button,
           down: false,
+          modifiers: pointerMods(e),
         });
+        this.#syncCursor();
+        if (dirty) {
+          this.requestRedraw();
+        }
+      },
+      {signal},
+    );
+
+    canvas.addEventListener(
+      'pointercancel',
+      () => {
+        if (!this.#runner) return;
+        const dirty = this.#runner.pointer({type: 'cancel'});
         this.#syncCursor();
         if (dirty) {
           this.requestRedraw();
@@ -531,6 +585,7 @@ export class ZenaFxCanvasSurface {
           y,
           dx: e.deltaX * mult,
           dy: e.deltaY * mult,
+          modifiers: pointerMods(e),
         });
         this.#syncCursor();
         if (dirty) {

@@ -13,11 +13,11 @@ use std::fmt::Write as _;
 
 use zenafx_render::core::RenderCore;
 use zenafx_render::demo::{self, FlatScene};
-use zenafx_render::events::{KeyDefault, PointerInput};
+use zenafx_render::events::{KeyDefault, Modifiers, PointerInput};
 use zenafx_render::paint::Painter;
 use zenafx_render::scene::TextSelection;
 use zenafx_render::text::TextEngine;
-use zenafx_render::types::{Color, Command, Size};
+use zenafx_render::types::{Color, Command, HostEnv, Size};
 
 struct EngineInstance {
     text: TextEngine,
@@ -248,8 +248,8 @@ pub extern "C" fn core_focus(handle: u32, has_id: u32, id: u32) -> u32 {
 
 /// Process a pointer input natively in `RenderCore`.
 /// `input_kind`: 0 = Moved(x, y), 1 = Button(x, y, button=a as u8, down=b != 0.0),
-/// 2 = Wheel(x, y, dx=a, dy=b), 3 = Left.
-/// Encodes `(was_captured, needs_redraw, target: Option<u32>, events: Vec<CoreEvent>)`
+/// 2 = Wheel(x, y, dx=a, dy=b), 3 = Left, 4 = Cancel.
+/// Encodes `(was_captured, needs_redraw, target: Option<u32>, click_count, modifiers, events: Vec<CoreEvent>)`
 /// into `out_buf`.
 #[unsafe(no_mangle)]
 pub extern "C" fn core_pointer(
@@ -271,6 +271,7 @@ pub extern "C" fn core_pointer(
         },
         2 => PointerInput::Wheel { x, y, dx: a, dy: b },
         3 => PointerInput::Left,
+        4 => PointerInput::Cancel,
         _ => return 0,
     };
     with_engine(handle, |eng| {
@@ -280,10 +281,51 @@ pub extern "C" fn core_pointer(
             was_captured,
             outcome.needs_redraw,
             outcome.target,
+            outcome.click_count,
+            outcome.modifiers,
             &outcome.events,
             &mut eng.out_buf,
         );
         1
+    })
+    .unwrap_or(0)
+}
+
+/// Update the core's tracked modifier keys (bit 0=shift, 1=control, 2=alt, 3=meta).
+#[unsafe(no_mangle)]
+pub extern "C" fn core_set_modifiers(handle: u32, bits: u32) {
+    let mods = Modifiers {
+        shift: (bits & 1) != 0,
+        control: (bits & 2) != 0,
+        alt: (bits & 4) != 0,
+        meta: (bits & 8) != 0,
+    };
+    with_engine(handle, |eng| {
+        eng.core.set_modifiers(mods);
+    });
+}
+
+/// Update host environment facts (`prefers_dark`, `prefers_reduced_motion`,
+/// `prefers_high_contrast`, `text_scale`) and encode any `CoreEvent::EnvChanged`
+/// into `out_buf`. Returns whether `core.dirty` is set.
+#[unsafe(no_mangle)]
+pub extern "C" fn core_set_env(
+    handle: u32,
+    prefers_dark: u32,
+    prefers_reduced_motion: u32,
+    prefers_high_contrast: u32,
+    text_scale: f32,
+) -> u32 {
+    let env = HostEnv {
+        prefers_dark: prefers_dark != 0,
+        prefers_reduced_motion: prefers_reduced_motion != 0,
+        prefers_high_contrast: prefers_high_contrast != 0,
+        text_scale,
+    };
+    with_engine(handle, |eng| {
+        let events = eng.core.set_env(env);
+        codec::encode_core_events(&events, &mut eng.out_buf);
+        u32::from(eng.core.dirty)
     })
     .unwrap_or(0)
 }
@@ -478,13 +520,14 @@ pub extern "C" fn engine_inspect_frame_json(handle: u32) -> u32 {
                 Command::Quad(q) => {
                     let _ = write!(
                         s,
-                        "{{\"type\":\"quad\",\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"radius\":{},\"borderWidth\":{}",
+                        "{{\"type\":\"quad\",\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"radius\":{},\"borderWidth\":{},\"opacity\":{}",
                         q.bounds.x,
                         q.bounds.y,
                         q.bounds.width,
                         q.bounds.height,
                         q.corner_radius,
                         q.border_width,
+                        q.opacity,
                     );
                     if let Some(bg) = q.background {
                         let _ = write!(
@@ -518,11 +561,11 @@ pub extern "C" fn engine_inspect_frame_json(handle: u32) -> u32 {
                     }
                     s.push_str("\"}");
                 }
-                Command::PushClip(r) => {
+                Command::PushClip(c) => {
                     let _ = write!(
                         s,
                         "{{\"type\":\"pushClip\",\"x\":{},\"y\":{},\"w\":{},\"h\":{}}}",
-                        r.x, r.y, r.width, r.height
+                        c.rect.x, c.rect.y, c.rect.width, c.rect.height
                     );
                 }
                 Command::PopClip => {

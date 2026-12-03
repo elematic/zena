@@ -2,13 +2,15 @@
 
 use zenafx_render::core::{
     BoxOp, ChildrenOp, ContentOp, CoreEvent, CreateOp, CursorOp, InteractionOp, LayoutOp,
-    NodeScroll, NodeSize, RenderNodeDef, RenderOp, StyleOp, TextStyleOp, WatchFlags, WatchedOp,
+    NodeScroll, NodeSize, RenderNodeDef, RenderOp, SemanticsOp, StatesOp, StyleOp, TextStyleOp,
+    WatchFlags, WatchedOp,
 };
 use zenafx_render::events::{KeyEvent, Modifiers};
 use zenafx_render::scene::{Cursor, NodeStyle, TextContent};
 use zenafx_render::types::{
-    Align, Axis, BoxStyle, Color, Edges, Flex, Flow, Justify, Layout, Length, Overflow, OwnBox,
-    TextAlign, TextStyle,
+    A11yStates, Align, Axis, BorderColors, BoxStyle, Color, Corners, Edges, Flex, FlexWrap, Flow,
+    HostEnv, Inset, Justify, Layout, Length, LiveRegion, Outline, Overflow, OwnBox, Position, Role,
+    Semantics, Shadow, TextAlign, TextDecoration, TextOverflow, TextStyle, WhiteSpace,
 };
 
 pub struct Reader<'a> {
@@ -54,6 +56,27 @@ impl<'a> Reader<'a> {
         Some(String::from_utf8_lossy(bytes).into_owned())
     }
 
+    pub fn opt_string(&mut self) -> Option<Option<String>> {
+        match self.u8()? {
+            0 => Some(None),
+            _ => Some(Some(self.string()?)),
+        }
+    }
+
+    pub fn opt_u8(&mut self) -> Option<Option<u8>> {
+        match self.u8()? {
+            0 => Some(None),
+            _ => Some(Some(self.u8()?)),
+        }
+    }
+
+    pub fn opt_f32(&mut self) -> Option<Option<f32>> {
+        match self.u8()? {
+            0 => Some(None),
+            _ => Some(Some(self.f32()?)),
+        }
+    }
+
     pub fn color(&mut self) -> Option<Color> {
         Some(Color {
             r: self.f32()?,
@@ -70,23 +93,134 @@ impl<'a> Reader<'a> {
         }
     }
 
+    pub fn edges(&mut self) -> Option<Edges> {
+        Some(Edges {
+            top: self.f32()?,
+            right: self.f32()?,
+            bottom: self.f32()?,
+            left: self.f32()?,
+        })
+    }
+
+    pub fn opt_edges(&mut self) -> Option<Option<Edges>> {
+        match self.u8()? {
+            0 => Some(None),
+            _ => Some(Some(self.edges()?)),
+        }
+    }
+
+    pub fn corners(&mut self) -> Option<Corners> {
+        Some(Corners {
+            top_left: self.f32()?,
+            top_right: self.f32()?,
+            bottom_right: self.f32()?,
+            bottom_left: self.f32()?,
+        })
+    }
+
+    pub fn opt_corners(&mut self) -> Option<Option<Corners>> {
+        match self.u8()? {
+            0 => Some(None),
+            _ => Some(Some(self.corners()?)),
+        }
+    }
+
+    pub fn border_colors(&mut self) -> Option<BorderColors> {
+        Some(BorderColors {
+            top: self.opt_color()?,
+            right: self.opt_color()?,
+            bottom: self.opt_color()?,
+            left: self.opt_color()?,
+        })
+    }
+
+    pub fn opt_border_colors(&mut self) -> Option<Option<BorderColors>> {
+        match self.u8()? {
+            0 => Some(None),
+            _ => Some(Some(self.border_colors()?)),
+        }
+    }
+
+    pub fn shadow(&mut self) -> Option<Shadow> {
+        Some(Shadow {
+            offset_x: self.f32()?,
+            offset_y: self.f32()?,
+            blur: self.f32()?,
+            spread: self.f32()?,
+            color: self.color()?,
+        })
+    }
+
+    pub fn opt_shadow(&mut self) -> Option<Option<Shadow>> {
+        match self.u8()? {
+            0 => Some(None),
+            _ => Some(Some(self.shadow()?)),
+        }
+    }
+
+    pub fn outline(&mut self) -> Option<Outline> {
+        Some(Outline {
+            width: self.f32()?,
+            color: self.color()?,
+            offset: self.f32()?,
+        })
+    }
+
+    pub fn opt_outline(&mut self) -> Option<Option<Outline>> {
+        match self.u8()? {
+            0 => Some(None),
+            _ => Some(Some(self.outline()?)),
+        }
+    }
+
     pub fn box_style(&mut self) -> Option<BoxStyle> {
         Some(BoxStyle {
             background: self.opt_color()?,
             border_color: self.opt_color()?,
+            border_colors: self.opt_border_colors()?,
             border_width: self.f32()?,
+            border_widths: self.opt_edges()?,
             corner_radius: self.f32()?,
+            corner_radii: self.opt_corners()?,
             opacity: self.f32()?,
+            shadow: self.opt_shadow()?,
+            outline: self.opt_outline()?,
         })
     }
 
     pub fn text_style(&mut self) -> Option<TextStyle> {
+        let family = self.string()?;
+        let size = self.f32()?;
+        let weight = self.u16()?;
+        let italic = self.bool()?;
+        let color = self.color()?;
+        let decoration = match self.u8()? {
+            0 => TextDecoration::None,
+            1 => TextDecoration::Underline,
+            2 => TextDecoration::LineThrough,
+            _ => return None,
+        };
+        let letter_spacing = self.f32()?;
+        let white_space = match self.u8()? {
+            0 => WhiteSpace::Normal,
+            1 => WhiteSpace::NoWrap,
+            _ => return None,
+        };
+        let text_overflow = match self.u8()? {
+            0 => TextOverflow::Clip,
+            1 => TextOverflow::Ellipsis,
+            _ => return None,
+        };
         Some(TextStyle {
-            family: self.string()?,
-            size: self.f32()?,
-            weight: self.u16()?,
-            italic: self.bool()?,
-            color: self.color()?,
+            family,
+            size,
+            weight,
+            italic,
+            color,
+            decoration,
+            letter_spacing,
+            white_space,
+            text_overflow,
         })
     }
 
@@ -99,13 +233,30 @@ impl<'a> Reader<'a> {
         }
     }
 
-    pub fn edges(&mut self) -> Option<Edges> {
-        Some(Edges {
-            top: self.f32()?,
-            right: self.f32()?,
-            bottom: self.f32()?,
-            left: self.f32()?,
+    pub fn inset(&mut self) -> Option<Inset> {
+        Some(Inset {
+            top: self.length()?,
+            right: self.length()?,
+            bottom: self.length()?,
+            left: self.length()?,
         })
+    }
+
+    pub fn align(&mut self) -> Option<Align> {
+        match self.u8()? {
+            0 => Some(Align::Start),
+            1 => Some(Align::Center),
+            2 => Some(Align::End),
+            3 => Some(Align::Stretch),
+            _ => None,
+        }
+    }
+
+    pub fn opt_align(&mut self) -> Option<Option<Align>> {
+        match self.u8()? {
+            0 => Some(None),
+            _ => Some(Some(self.align()?)),
+        }
     }
 
     pub fn overflow(&mut self) -> Option<Overflow> {
@@ -128,32 +279,64 @@ impl<'a> Reader<'a> {
             1 => Justify::Center,
             2 => Justify::End,
             3 => Justify::SpaceBetween,
+            4 => Justify::SpaceAround,
+            5 => Justify::SpaceEvenly,
             _ => return None,
         };
-        let align_items = match self.u8()? {
-            0 => Align::Start,
-            1 => Align::Center,
-            2 => Align::End,
-            3 => Align::Stretch,
+        let align_items = self.align()?;
+        let wrap = match self.u8()? {
+            0 => FlexWrap::NoWrap,
+            1 => FlexWrap::Wrap,
+            2 => FlexWrap::WrapReverse,
             _ => return None,
         };
         Some(Flex {
             axis,
             justify_content,
             align_items,
+            wrap,
             gap: self.f32()?,
         })
     }
 
     pub fn own_box(&mut self) -> Option<OwnBox> {
+        let width = self.length()?;
+        let height = self.length()?;
+        let min_width = self.length()?;
+        let max_width = self.length()?;
+        let min_height = self.length()?;
+        let max_height = self.length()?;
+        let aspect_ratio = self.opt_f32()?;
+        let grow = self.f32()?;
+        let shrink = self.f32()?;
+        let align_self = self.opt_align()?;
+        let padding = self.edges()?;
+        let margin = self.edges()?;
+        let position = match self.u8()? {
+            0 => Position::Relative,
+            1 => Position::Absolute,
+            _ => return None,
+        };
+        let inset = self.inset()?;
+        let overflow_x = self.overflow()?;
+        let overflow_y = self.overflow()?;
         Some(OwnBox {
-            width: self.length()?,
-            height: self.length()?,
-            grow: self.f32()?,
-            shrink: self.f32()?,
-            padding: self.edges()?,
-            overflow_x: self.overflow()?,
-            overflow_y: self.overflow()?,
+            width,
+            height,
+            min_width,
+            max_width,
+            min_height,
+            max_height,
+            aspect_ratio,
+            grow,
+            shrink,
+            align_self,
+            padding,
+            margin,
+            position,
+            inset,
+            overflow_x,
+            overflow_y,
         })
     }
 
@@ -165,10 +348,7 @@ impl<'a> Reader<'a> {
             3 => TextAlign::Justify,
             _ => return None,
         };
-        let line_height = match self.u8()? {
-            0 => None,
-            _ => Some(self.f32()?),
-        };
+        let line_height = self.opt_f32()?;
         Some(Flow { align, line_height })
     }
 
@@ -217,6 +397,40 @@ impl<'a> Reader<'a> {
         Some(flags)
     }
 
+    pub fn semantics(&mut self) -> Option<Semantics> {
+        let role = Role::from_u8(self.u8()?)?;
+        let name = self.opt_string()?;
+        let description = self.opt_string()?;
+        let level = self.opt_u8()?;
+        let live = LiveRegion::from_u8(self.u8()?)?;
+        let value_now = self.opt_f32()?;
+        let value_min = self.opt_f32()?;
+        let value_max = self.opt_f32()?;
+        let value_text = self.opt_string()?;
+        Some(Semantics {
+            role,
+            name,
+            description,
+            level,
+            live,
+            value_now,
+            value_min,
+            value_max,
+            value_text,
+        })
+    }
+
+    pub fn opt_semantics(&mut self) -> Option<Option<Semantics>> {
+        match self.u8()? {
+            0 => Some(None),
+            _ => Some(Some(self.semantics()?)),
+        }
+    }
+
+    pub fn a11y_states(&mut self) -> Option<A11yStates> {
+        Some(A11yStates::from_bits_truncate(self.u16()?))
+    }
+
     pub fn render_node_def(&mut self) -> Option<RenderNodeDef> {
         Some(RenderNodeDef {
             own_box: self.own_box()?,
@@ -227,6 +441,8 @@ impl<'a> Reader<'a> {
             editable: self.bool()?,
             unselectable: self.bool()?,
             watched: self.watch_flags()?,
+            semantics: self.opt_semantics()?,
+            states: self.a11y_states()?,
         })
     }
 
@@ -288,6 +504,14 @@ impl<'a> Reader<'a> {
                 id: self.u32()?,
                 watched: self.watch_flags()?,
             })),
+            12 => Some(RenderOp::SetSemantics(SemanticsOp {
+                id: self.u32()?,
+                semantics: self.opt_semantics()?,
+            })),
+            13 => Some(RenderOp::SetStates(StatesOp {
+                id: self.u32()?,
+                states: self.a11y_states()?,
+            })),
             _ => None,
         }
     }
@@ -337,6 +561,13 @@ pub fn push_opt_u32(val: Option<u32>, out: &mut Vec<u8>) {
     }
 }
 
+pub fn pack_modifiers(m: Modifiers) -> u8 {
+    u8::from(m.shift)
+        | (u8::from(m.control) << 1)
+        | (u8::from(m.alt) << 2)
+        | (u8::from(m.meta) << 3)
+}
+
 pub fn push_core_events(events: &[CoreEvent], out: &mut Vec<u8>) {
     out.extend_from_slice(&(events.len() as u32).to_le_bytes());
     for ev in events {
@@ -380,6 +611,13 @@ pub fn push_core_events(events: &[CoreEvent], out: &mut Vec<u8>) {
                     out.extend_from_slice(&reach_y.to_le_bytes());
                 }
             }
+            CoreEvent::EnvChanged(env) => {
+                out.push(5);
+                out.push(u8::from(env.prefers_dark));
+                out.push(u8::from(env.prefers_reduced_motion));
+                out.push(u8::from(env.prefers_high_contrast));
+                out.extend_from_slice(&env.text_scale.to_le_bytes());
+            }
         }
     }
 }
@@ -393,6 +631,8 @@ pub fn encode_pointer_outcome(
     was_captured: bool,
     needs_redraw: bool,
     target: Option<u32>,
+    click_count: u8,
+    modifiers: Modifiers,
     events: &[CoreEvent],
     out: &mut Vec<u8>,
 ) {
@@ -400,6 +640,8 @@ pub fn encode_pointer_outcome(
     out.push(u8::from(was_captured));
     out.push(u8::from(needs_redraw));
     push_opt_u32(target, out);
+    out.push(click_count);
+    out.push(pack_modifiers(modifiers));
     push_core_events(events, out);
 }
 

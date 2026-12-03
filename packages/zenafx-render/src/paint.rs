@@ -10,11 +10,15 @@
 //! anything outside it. "Paint" in `docs/design/zenafx-ui.md`.
 
 use vello_cpu::color::{AlphaColor, PremulRgba8, Srgb};
-use vello_cpu::kurbo::{Affine, BezPath, Rect as KRect, RoundedRect, Shape, Stroke};
+use vello_cpu::kurbo::{
+    Affine, BezPath, Point, Rect as KRect, RoundedRect, RoundedRectRadii, Shape, Stroke,
+};
 use vello_cpu::{Pixmap, RenderContext, Resources};
 
 use super::text::TextEngine;
-use super::types::{Color, Command, Rect};
+use super::types::{
+    BorderColors, Color, Command, Corners, Edges, Quad, Rect, Shadow, TextDecoration,
+};
 
 /// A CPU rasterizer sized to one surface.
 pub struct Painter {
@@ -77,29 +81,13 @@ impl Painter {
         for command in commands {
             match command {
                 Command::Quad(q) => {
-                    let path = quad_path(&q.bounds, q.corner_radius);
-                    if let Some(fill) = q.background {
-                        self.ctx.set_paint(alpha(fill));
-                        self.ctx.fill_path(&path);
-                    }
-                    if let (Some(stroke), true) = (q.border_color, q.border_width > 0.0) {
-                        // CSS draws a border inside the box, so the stroke is
-                        // centred half a width in from the edge.
-                        let inset = inset_rect(&q.bounds, q.border_width / 2.0);
-                        let path = quad_path(
-                            &inset,
-                            (q.corner_radius - q.border_width / 2.0).max(0.0),
-                        );
-                        self.ctx.set_paint(alpha(stroke));
-                        self.ctx.set_stroke(Stroke::new(q.border_width as f64));
-                        self.ctx.stroke_path(&path);
-                    }
+                    self.draw_quad(q);
                 }
                 Command::Glyphs(g) => {
-                    self.draw_glyphs(g.run, g.x, g.y, text);
+                    self.draw_glyphs(g.run, g.x, g.y, g.opacity, text);
                 }
-                Command::PushClip(r) => {
-                    self.ctx.push_clip_path(&quad_path(r, 0.0));
+                Command::PushClip(c) => {
+                    self.ctx.push_clip_path(&rounded_path(&c.rect, c.radii));
                     clips += 1;
                 }
                 Command::PopClip => {
@@ -127,20 +115,212 @@ impl Painter {
         }
     }
 
+    fn draw_quad(&mut self, q: &Quad) {
+        let opacity = q.opacity.clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            return;
+        }
+        let radii = q.effective_corner_radii();
+
+        // 1. Subtle outer box shadow (painted behind background).
+        if let Some(shadow) = q.shadow {
+            self.draw_shadow(&q.bounds, radii, shadow, opacity);
+        }
+
+        // 2. Background fill.
+        if let Some(fill) = q.background {
+            let path = rounded_path(&q.bounds, radii);
+            self.ctx.set_paint(scale_alpha(fill, opacity));
+            self.ctx.fill_path(&path);
+        }
+
+        // 3. Borders (uniform fast path or per-side widths/colors).
+        let widths = q.effective_border_widths();
+        let colors = q.effective_border_colors();
+        self.draw_borders(&q.bounds, radii, widths, colors, opacity);
+
+        // 4. External focus ring / outline (painted outside box bounds).
+        if let Some(outline) = q.outline
+            && outline.width > 0.0
+            && outline.color.a > 0.0
+        {
+            let expand = outline.offset + outline.width / 2.0;
+            let outline_rect = expand_rect(&q.bounds, expand);
+            let outline_radii = radii.expand_by(expand);
+            let path = rounded_path(&outline_rect, outline_radii);
+            self.ctx.set_paint(scale_alpha(outline.color, opacity));
+            self.ctx.set_stroke(Stroke::new(outline.width as f64));
+            self.ctx.stroke_path(&path);
+        }
+    }
+
+    fn draw_shadow(&mut self, bounds: &Rect, radii: Corners, shadow: Shadow, opacity: f32) {
+        if shadow.color.a <= 0.0 {
+            return;
+        }
+        let shadow_rect = Rect {
+            x: bounds.x + shadow.offset_x - shadow.spread,
+            y: bounds.y + shadow.offset_y - shadow.spread,
+            width: (bounds.width + shadow.spread * 2.0).max(0.0),
+            height: (bounds.height + shadow.spread * 2.0).max(0.0),
+        };
+        if shadow_rect.width <= 0.0 || shadow_rect.height <= 0.0 {
+            return;
+        }
+        self.ctx.set_paint(scale_alpha(shadow.color, opacity));
+        if shadow.blur > 0.0 {
+            let avg_r = (radii.top_left
+                + radii.top_right
+                + radii.bottom_right
+                + radii.bottom_left)
+                * 0.25;
+            let shadow_radius = if avg_r > 0.0 {
+                (avg_r + shadow.spread).max(0.0)
+            } else {
+                shadow.spread.max(0.0)
+            };
+            let max_r = shadow_rect.width.min(shadow_rect.height) * 0.5;
+            let krect = KRect::new(
+                shadow_rect.x as f64,
+                shadow_rect.y as f64,
+                (shadow_rect.x + shadow_rect.width) as f64,
+                (shadow_rect.y + shadow_rect.height) as f64,
+            );
+            let std_dev = shadow.blur * 0.5;
+            self.ctx
+                .fill_blurred_rounded_rect(&krect, shadow_radius.min(max_r), std_dev, false);
+        } else {
+            let shadow_radii = radii.expand_by(shadow.spread);
+            let path = rounded_path(&shadow_rect, shadow_radii);
+            self.ctx.fill_path(&path);
+        }
+    }
+
+    fn draw_borders(
+        &mut self,
+        bounds: &Rect,
+        radii: Corners,
+        widths: Edges,
+        colors: BorderColors,
+        opacity: f32,
+    ) {
+        let has_top = widths.top > 0.0 && colors.top.is_some();
+        let has_right = widths.right > 0.0 && colors.right.is_some();
+        let has_bottom = widths.bottom > 0.0 && colors.bottom.is_some();
+        let has_left = widths.left > 0.0 && colors.left.is_some();
+        if !(has_top || has_right || has_bottom || has_left) {
+            return;
+        }
+
+        // Fast uniform path: all 4 sides same width and color.
+        if has_top
+            && has_right
+            && has_bottom
+            && has_left
+            && (widths.top - widths.right).abs() < 1e-4
+            && (widths.top - widths.bottom).abs() < 1e-4
+            && (widths.top - widths.left).abs() < 1e-4
+            && colors.top == colors.right
+            && colors.top == colors.bottom
+            && colors.top == colors.left
+        {
+            let w = widths.top;
+            let color = colors.top.expect("checked above");
+            let inset = inset_rect(bounds, w / 2.0);
+            let inset_radii = Corners {
+                top_left: (radii.top_left - w / 2.0).max(0.0),
+                top_right: (radii.top_right - w / 2.0).max(0.0),
+                bottom_right: (radii.bottom_right - w / 2.0).max(0.0),
+                bottom_left: (radii.bottom_left - w / 2.0).max(0.0),
+            };
+            let path = rounded_path(&inset, inset_radii);
+            self.ctx.set_paint(scale_alpha(color, opacity));
+            self.ctx.set_stroke(Stroke::new(w as f64));
+            self.ctx.stroke_path(&path);
+            return;
+        }
+
+        // General per-side path: clip to the exact border ring (outer rounded
+        // rect minus inner rounded rect using opposite winding) and paint each
+        // active side as a mitered trapezoid.
+        let t = if has_top { widths.top.max(0.0) } else { 0.0 };
+        let r = if has_right { widths.right.max(0.0) } else { 0.0 };
+        let b = if has_bottom { widths.bottom.max(0.0) } else { 0.0 };
+        let l = if has_left { widths.left.max(0.0) } else { 0.0 };
+
+        let x0 = bounds.x as f64;
+        let y0 = bounds.y as f64;
+        let x1 = (bounds.x + bounds.width) as f64;
+        let y1 = (bounds.y + bounds.height) as f64;
+
+        let inner_w = (bounds.width - l - r).max(0.0);
+        let inner_h = (bounds.height - t - b).max(0.0);
+        let inner_rect = Rect {
+            x: bounds.x + l,
+            y: bounds.y + t,
+            width: inner_w,
+            height: inner_h,
+        };
+        let inner_radii = radii.inset_by(Edges {
+            top: t,
+            right: r,
+            bottom: b,
+            left: l,
+        });
+
+        let mut ring = rounded_path(bounds, radii);
+        if inner_w > 0.0 && inner_h > 0.0 {
+            let inner_rev = rounded_path(&inner_rect, inner_radii).reverse_subpaths();
+            ring.extend(inner_rev.elements().iter().copied());
+        }
+
+        let ix0 = (bounds.x + l).min(bounds.x + bounds.width) as f64;
+        let iy0 = (bounds.y + t).min(bounds.y + bounds.height) as f64;
+        let ix1 = (bounds.x + bounds.width - r).max(bounds.x) as f64;
+        let iy1 = (bounds.y + bounds.height - b).max(bounds.y) as f64;
+
+        self.ctx.push_clip_path(&ring);
+        if has_top && let Some(c) = colors.top {
+            let trap = trapezoid((x0, y0), (x1, y0), (ix1, iy0), (ix0, iy0));
+            self.ctx.set_paint(scale_alpha(c, opacity));
+            self.ctx.fill_path(&trap);
+        }
+        if has_right && let Some(c) = colors.right {
+            let trap = trapezoid((x1, y0), (x1, y1), (ix1, iy1), (ix1, iy0));
+            self.ctx.set_paint(scale_alpha(c, opacity));
+            self.ctx.fill_path(&trap);
+        }
+        if has_bottom && let Some(c) = colors.bottom {
+            let trap = trapezoid((x1, y1), (x0, y1), (ix0, iy1), (ix1, iy1));
+            self.ctx.set_paint(scale_alpha(c, opacity));
+            self.ctx.fill_path(&trap);
+        }
+        if has_left && let Some(c) = colors.left {
+            let trap = trapezoid((x0, y1), (x0, y0), (ix0, iy0), (ix0, iy1));
+            self.ctx.set_paint(scale_alpha(c, opacity));
+            self.ctx.fill_path(&trap);
+        }
+        self.ctx.pop_clip_path();
+    }
+
     /// Paint one registered run with its top-left at `(x, y)`.
     ///
     /// The run is painted exactly as it stands: broken at the width the
     /// layout pass settled on, because that is the break `solve` measured and
     /// placed the box for. Re-breaking here at any other width would paint
     /// text that does not match its own bounds.
-    fn draw_glyphs(&mut self, run: u32, x: f32, y: f32, text: &TextEngine) {
+    fn draw_glyphs(&mut self, run: u32, x: f32, y: f32, opacity: f32, text: &TextEngine) {
+        let opacity = opacity.clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            return;
+        }
         let Some(registered) = text.get(run) else {
             return;
         };
         self.ctx
             .set_transform(Affine::translate((x as f64, y as f64)));
 
-        for line in registered.layout().lines() {
+        for line in registered.paint_layout().lines() {
             for item in line.items() {
                 let parley::PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                     continue;
@@ -148,7 +328,8 @@ impl Painter {
                 // Each stretch of glyphs is in the colour of the part of the
                 // run it came from.
                 let part = glyph_run.style().brush;
-                self.ctx.set_paint(alpha(registered.color_of(part)));
+                let color = scale_alpha(registered.color_of(part), opacity);
+                self.ctx.set_paint(color);
                 let parley_run = glyph_run.run();
                 let font = parley_run.font().clone();
                 let size = parley_run.font_size();
@@ -163,6 +344,34 @@ impl Painter {
                         x: g.x,
                         y: g.y,
                     }));
+
+                // Text decoration (underline / line-through).
+                let deco = registered.decoration_of(part);
+                if deco != TextDecoration::None {
+                    let adv = glyph_run.advance();
+                    if adv > 0.0 {
+                        let metrics = parley_run.metrics();
+                        let baseline = glyph_run.baseline();
+                        let (dy, thickness) = match deco {
+                            TextDecoration::Underline => (
+                                baseline + metrics.underline_offset.abs().max(size * 0.08),
+                                metrics.underline_size.max(1.0),
+                            ),
+                            TextDecoration::LineThrough => (
+                                baseline - metrics.strikethrough_offset.abs().max(metrics.ascent * 0.35),
+                                metrics.strikethrough_size.max(1.0),
+                            ),
+                            TextDecoration::None => unreachable!(),
+                        };
+                        self.ctx.set_paint(color);
+                        self.ctx.fill_rect(&KRect::new(
+                            glyph_run.offset() as f64,
+                            dy as f64,
+                            (glyph_run.offset() + adv) as f64,
+                            (dy + thickness) as f64,
+                        ));
+                    }
+                }
             }
         }
         self.ctx.set_transform(Affine::IDENTITY);
@@ -218,6 +427,10 @@ fn alpha(c: Color) -> AlphaColor<Srgb> {
     AlphaColor::new([c.r, c.g, c.b, c.a])
 }
 
+fn scale_alpha(c: Color, opacity: f32) -> AlphaColor<Srgb> {
+    AlphaColor::new([c.r, c.g, c.b, (c.a * opacity).clamp(0.0, 1.0)])
+}
+
 fn inset_rect(r: &Rect, by: f32) -> Rect {
     Rect {
         x: r.x + by,
@@ -227,23 +440,70 @@ fn inset_rect(r: &Rect, by: f32) -> Rect {
     }
 }
 
-fn quad_path(r: &Rect, corner_radius: f32) -> BezPath {
+fn expand_rect(r: &Rect, by: f32) -> Rect {
+    Rect {
+        x: r.x - by,
+        y: r.y - by,
+        width: (r.width + by * 2.0).max(0.0),
+        height: (r.height + by * 2.0).max(0.0),
+    }
+}
+
+fn clamped_radii(w: f32, h: f32, radii: Corners) -> RoundedRectRadii {
+    let tl = radii.top_left.max(0.0);
+    let tr = radii.top_right.max(0.0);
+    let br = radii.bottom_right.max(0.0);
+    let bl = radii.bottom_left.max(0.0);
+    let mut f = 1.0_f32;
+    if tl + tr > 0.0 {
+        f = f.min(w / (tl + tr));
+    }
+    if bl + br > 0.0 {
+        f = f.min(w / (bl + br));
+    }
+    if tl + bl > 0.0 {
+        f = f.min(h / (tl + bl));
+    }
+    if tr + br > 0.0 {
+        f = f.min(h / (tr + br));
+    }
+    f = f.clamp(0.0, 1.0);
+    RoundedRectRadii::new(
+        (tl * f) as f64,
+        (tr * f) as f64,
+        (br * f) as f64,
+        (bl * f) as f64,
+    )
+}
+
+fn rounded_path(r: &Rect, radii: Corners) -> BezPath {
     let (x0, y0) = (r.x as f64, r.y as f64);
     let (x1, y1) = (x0 + r.width as f64, y0 + r.height as f64);
-    if corner_radius > 0.0 {
-        // The radius cannot exceed half the shorter side, or the corners
-        // cross over.
-        let max = (r.width.min(r.height) / 2.0) as f64;
-        RoundedRect::new(x0, y0, x1, y1, (corner_radius as f64).min(max)).to_path(0.1)
+    if !radii.is_zero() && r.width > 0.0 && r.height > 0.0 {
+        RoundedRect::from_rect(
+            KRect::new(x0, y0, x1, y1),
+            clamped_radii(r.width, r.height, radii),
+        )
+        .to_path(0.1)
     } else {
         KRect::new(x0, y0, x1, y1).to_path(0.1)
     }
 }
 
+fn trapezoid(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64), p3: (f64, f64)) -> BezPath {
+    let mut path = BezPath::new();
+    path.move_to(Point::new(p0.0, p0.1));
+    path.line_to(Point::new(p1.0, p1.1));
+    path.line_to(Point::new(p2.0, p2.1));
+    path.line_to(Point::new(p3.0, p3.1));
+    path.close_path();
+    path
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Glyphs, Quad, TextStyle};
+    use crate::types::{ClipRect, Glyphs, Quad, TextStyle};
 
     const WHITE: Color = Color::rgb(1.0, 1.0, 1.0);
 
@@ -252,13 +512,7 @@ mod tests {
     }
 
     fn quad(bounds: Rect, background: Color) -> Command {
-        Command::Quad(Quad {
-            bounds,
-            background: Some(background),
-            border_color: None,
-            border_width: 0.0,
-            corner_radius: 0.0,
-        })
+        Command::Quad(Quad::plain(bounds, background))
     }
 
     #[test]
@@ -302,12 +556,12 @@ mod tests {
         // top-left quadrant.
         p.draw(
             &[
-                Command::PushClip(Rect {
+                Command::PushClip(ClipRect::rect(Rect {
                     x: 0.0,
                     y: 0.0,
                     width: 10.0,
                     height: 10.0,
-                }),
+                })),
                 quad(
                     Rect {
                         x: 0.0,
@@ -341,12 +595,12 @@ mod tests {
             height: 20.0,
         };
         p.draw(
-            &[Command::PushClip(Rect {
+            &[Command::PushClip(ClipRect::rect(Rect {
                 x: 0.0,
                 y: 0.0,
                 width: 1.0,
                 height: 1.0,
-            })],
+            }))],
             WHITE,
             &mut text,
         );
@@ -364,12 +618,12 @@ mod tests {
         p.draw(
             &[
                 Command::PopClip,
-                Command::PushClip(Rect {
+                Command::PushClip(ClipRect::rect(Rect {
                     x: 0.0,
                     y: 0.0,
                     width: 10.0,
                     height: 10.0,
-                }),
+                })),
                 quad(
                     Rect {
                         x: 0.0,
@@ -406,6 +660,7 @@ mod tests {
                 run,
                 x: 2.0,
                 y: 2.0,
+                opacity: 1.0,
             })],
             WHITE,
             &mut text,
@@ -444,6 +699,7 @@ mod tests {
                 run,
                 x: 0.0,
                 y: 0.0,
+                opacity: 1.0,
             })],
             WHITE,
             &text,
@@ -487,6 +743,7 @@ mod tests {
                 run,
                 x: 2.0,
                 y: 2.0,
+                opacity: 1.0,
             })],
             WHITE,
             &mut text,
@@ -523,5 +780,118 @@ mod tests {
         let mut buf = [0u32; 4];
         p.blit_to(&mut buf);
         assert_eq!(buf, [0x00FF_0000; 4]);
+    }
+
+    #[test]
+    fn opacity_blends_quad_over_background() {
+        let text = TextEngine::new();
+        let mut p = Painter::new(20, 20);
+        p.draw(
+            &[Command::Quad(Quad {
+                opacity: 0.5,
+                ..Quad::plain(
+                    Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 20.0,
+                        height: 20.0,
+                    },
+                    Color::rgb(0.0, 0.0, 0.0),
+                )
+            })],
+            WHITE,
+            &text,
+        );
+        let mid = at(&p, 10, 10);
+        assert!(mid.r > 100 && mid.r < 160, "expected ~50% gray, got {mid:?}");
+    }
+
+    #[test]
+    fn per_side_borders_and_external_outline_and_shadow_and_rounded_clip() {
+        let text = TextEngine::new();
+        let mut p = Painter::new(60, 60);
+        let q = Quad {
+            bounds: Rect {
+                x: 15.0,
+                y: 15.0,
+                width: 30.0,
+                height: 30.0,
+            },
+            background: Some(WHITE),
+            border_color: None,
+            border_colors: Some(BorderColors {
+                top: Some(Color::rgb(1.0, 0.0, 0.0)),
+                right: None,
+                bottom: Some(Color::rgb(0.0, 0.0, 1.0)),
+                left: None,
+            }),
+            border_width: 0.0,
+            border_widths: Some(Edges {
+                top: 4.0,
+                right: 0.0,
+                bottom: 4.0,
+                left: 0.0,
+            }),
+            corner_radius: 0.0,
+            corner_radii: None,
+            opacity: 1.0,
+            shadow: Some(Shadow {
+                offset_x: 0.0,
+                offset_y: 6.0,
+                blur: 4.0,
+                spread: 0.0,
+                color: Color::rgba(0.0, 0.0, 0.0, 0.5),
+            }),
+            outline: Some(crate::types::Outline {
+                width: 2.0,
+                color: Color::rgb(0.0, 1.0, 0.0),
+                offset: 2.0,
+            }),
+        };
+        p.draw(&[Command::Quad(q)], WHITE, &text);
+        // Top border is red.
+        let top_px = at(&p, 30, 16);
+        assert!(top_px.r > 200 && top_px.g < 40 && top_px.b < 40, "top {top_px:?}");
+        // Bottom border is blue.
+        let bot_px = at(&p, 30, 43);
+        assert!(bot_px.b > 200 && bot_px.r < 40 && bot_px.g < 40, "bottom {bot_px:?}");
+        // Outline sits outside top edge at y = 15 - 2 - 1 = 12.
+        let out_px = at(&p, 30, 12);
+        assert!(out_px.g > 180 && out_px.r < 80, "outline {out_px:?}");
+        // Shadow darkens pixels below the box (around y = 51).
+        let sh_px = at(&p, 30, 51);
+        assert!(sh_px.r < 250, "shadow {sh_px:?}");
+
+        // Rounded clip leaves corner pixel untouched.
+        let mut p2 = Painter::new(40, 40);
+        p2.draw(
+            &[
+                Command::PushClip(ClipRect {
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 40.0,
+                        height: 40.0,
+                    },
+                    radii: Corners::all(16.0),
+                }),
+                quad(
+                    Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 40.0,
+                        height: 40.0,
+                    },
+                    Color::rgb(0.0, 0.0, 1.0),
+                ),
+                Command::PopClip,
+            ],
+            WHITE,
+            &text,
+        );
+        let corner = at(&p2, 1, 1);
+        assert_eq!((corner.r, corner.g, corner.b), (255, 255, 255), "rounded clip corner");
+        let center = at(&p2, 20, 20);
+        assert_eq!((center.r, center.g, center.b), (0, 0, 255), "rounded clip center");
     }
 }

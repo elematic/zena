@@ -59,7 +59,7 @@ fn list_box(commands: &[Command]) -> Rect {
     commands
         .iter()
         .find_map(|c| match c {
-            Command::PushClip(r) => Some(*r),
+            Command::PushClip(r) => Some(r.rect),
             _ => None,
         })
         .unwrap_or_else(|| panic!("nothing is cut off in {commands:?}"))

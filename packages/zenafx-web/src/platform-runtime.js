@@ -358,6 +358,14 @@ export class PlatformRuntime {
     return this.#exports.setScroll(node >>> 0, target >>> 0, x, y) !== 0;
   }
 
+  focus(node, target) {
+    return this.#exports.focus(node >>> 0, target >>> 0) !== 0;
+  }
+
+  blur() {
+    this.#exports.blur();
+  }
+
   // --------------------------------------------------------------------------
   // Style engine operations (`zenafx:host/style@0.1.0`)
   // --------------------------------------------------------------------------
@@ -432,6 +440,17 @@ export class PlatformRuntime {
         node >>> 0,
         target >>> 0,
         key >>> 0,
+        value ? 1 : 0,
+      ) !== 0
+    );
+  }
+
+  setState(node, target, state, value) {
+    return (
+      this.#exports.setState_export_sync$componentLift(
+        node >>> 0,
+        target >>> 0,
+        state >>> 0,
         value ? 1 : 0,
       ) !== 0
     );
@@ -567,7 +586,16 @@ export class PlatformRuntime {
     return this.#exports.onCoreEvents_export_sync$componentLift(ptr, len) !== 0;
   }
 
-  routePointer(kind, target, x, y, button, captured) {
+  routePointer(
+    kind,
+    target,
+    x,
+    y,
+    button,
+    modifiers = {shift: false, control: false, alt: false, meta: false},
+    clickCount = 0,
+    captured = false,
+  ) {
     const retptr = this.#exports.routePointer_export_sync$componentLift(
       kind >>> 0,
       target !== null ? 1 : 0,
@@ -575,6 +603,11 @@ export class PlatformRuntime {
       x,
       y,
       button >>> 0,
+      modifiers.shift ? 1 : 0,
+      modifiers.control ? 1 : 0,
+      modifiers.alt ? 1 : 0,
+      modifiers.meta ? 1 : 0,
+      clickCount >>> 0,
       captured ? 1 : 0,
     );
     const deliveries = readDeliveriesFromPlatform(this.#memory, retptr);
@@ -618,17 +651,30 @@ export class PlatformRuntime {
             pos.x,
             pos.y,
             0,
+            {shift: false, control: false, alt: false, meta: false},
+            0,
             false,
           )
         : [];
     return {result, owed};
   }
 
+  setModifiers(modifiers) {
+    this.#engine.coreSetModifiers(modifiers);
+  }
+
+  setEnv(env) {
+    const {events, dirty} = this.#engine.coreSetEnv(env);
+    const restyled = this.onCoreEvents(events);
+    return restyled || dirty;
+  }
+
   pointer(input, nowMs = performance.now()) {
-    const {wasCaptured, needsRedraw, target, events} = this.#engine.corePointer(
-      input,
-      nowMs,
-    );
+    if (input.modifiers) {
+      this.#engine.coreSetModifiers(input.modifiers);
+    }
+    const {wasCaptured, needsRedraw, target, clickCount, modifiers, events} =
+      this.#engine.corePointer(input, nowMs);
     const restyled = this.onCoreEvents(events);
     if (input.type === 'wheel') {
       return {deliveries: [], dirty: needsRedraw || restyled};
@@ -646,6 +692,8 @@ export class PlatformRuntime {
       x = input.x;
       y = input.y;
       button = input.button;
+    } else if (input.type === 'cancel') {
+      kind = 5; // Cancel
     } else {
       kind = 4; // Leave
     }
@@ -655,6 +703,8 @@ export class PlatformRuntime {
       x,
       y,
       button,
+      modifiers,
+      clickCount,
       wasCaptured,
     );
     return {deliveries, dirty: needsRedraw || restyled};

@@ -16,11 +16,21 @@ import {
   Axis,
   Justify,
   Align,
+  FlexWrap,
+  Position,
+  Inset,
   Overflow,
   TextAlign,
+  TextDecoration,
+  WhiteSpace,
+  TextOverflow,
   Color,
   Length,
   Edges,
+  Corners,
+  BorderColors,
+  Shadow,
+  Outline,
   BoxStyle,
   TextStyle,
   LengthAuto,
@@ -65,14 +75,82 @@ import {
 } from 'zenafx:host/style';
 import {Builder, Option, Some, some, none} from 'zena:core';
 
-/** Edge insets (padding) in pixels: `all`, `x`/`y`, and per-side overrides. */
+/** Edge insets (padding, margin, border widths) in pixels: `all`, `x`/`y`, and per-side overrides. */
 export type Insets = {all?: f32, x?: f32, y?: f32, top?: f32, right?: f32, bottom?: f32, left?: f32};
+
+/** Per-corner radii in pixels: `all`, edge shorthands, and per-corner overrides. */
+export type CornerRadii = {all?: f32, top?: f32, bottom?: f32, left?: f32, right?: f32, topLeft?: f32, topRight?: f32, bottomRight?: f32, bottomLeft?: f32};
+
+/** Per-side border colors: `all`, `x`/`y`, and per-side overrides. */
+export type BorderColorEdges = {all?: Color, x?: Color, y?: Color, top?: Color, right?: Color, bottom?: Color, left?: Color};
+
+/** Position inset offsets (`top`/`right`/`bottom`/`left`) as lengths. */
+export type InsetEdges = {all?: Length, x?: Length, y?: Length, top?: Length, right?: Length, bottom?: Length, left?: Length};
+
+/** Subtle outer box shadow specification. */
+export type ShadowSpec = {offsetX?: f32, offsetY?: f32, blur?: f32, spread?: f32, color: Color};
+
+/** External outline / focus ring specification. */
+export type OutlineSpec = {width: f32, color: Color, offset?: f32};
 
 /**
  * Presence-optional declaration schema shared by inline record shorthand and
  * the immutable `Style` / `When` / `Rule` constructors.
  */
-export type StyleProps = {width?: Length, height?: Length, grow?: f32, shrink?: f32, padding?: Insets, overflow?: Overflow, overflowX?: Overflow, overflowY?: Overflow, axis?: Axis, justify?: Justify, align?: Align, gap?: f32, textAlign?: TextAlign, lineHeight?: f32, background?: Color, borderColor?: Color, borderWidth?: f32, cornerRadius?: f32, opacity?: f32, fontFamily?: String, fontSize?: f32, fontWeight?: i32, italic?: boolean, color?: Color, cursor?: Cursor, unselectable?: boolean};
+export type StyleProps = {
+  width?: Length,
+  height?: Length,
+  minWidth?: Length,
+  maxWidth?: Length,
+  minHeight?: Length,
+  maxHeight?: Length,
+  aspectRatio?: f32,
+  grow?: f32,
+  shrink?: f32,
+  alignSelf?: Align,
+  padding?: Insets,
+  margin?: Insets,
+  position?: Position,
+  inset?: InsetEdges,
+  top?: Length,
+  right?: Length,
+  bottom?: Length,
+  left?: Length,
+  overflow?: Overflow,
+  overflowX?: Overflow,
+  overflowY?: Overflow,
+  axis?: Axis,
+  justify?: Justify,
+  align?: Align,
+  flexWrap?: FlexWrap,
+  gap?: f32,
+  textAlign?: TextAlign,
+  lineHeight?: f32,
+  background?: Color,
+  borderColor?: Color,
+  borderColors?: BorderColorEdges,
+  borderWidth?: f32,
+  borderWidths?: Insets,
+  cornerRadius?: f32,
+  cornerRadii?: CornerRadii,
+  opacity?: f32,
+  shadow?: ShadowSpec,
+  outline?: OutlineSpec,
+  outlineWidth?: f32,
+  outlineColor?: Color,
+  outlineOffset?: f32,
+  fontFamily?: String,
+  fontSize?: f32,
+  fontWeight?: i32,
+  italic?: boolean,
+  color?: Color,
+  textDecoration?: TextDecoration,
+  letterSpacing?: f32,
+  whiteSpace?: WhiteSpace,
+  textOverflow?: TextOverflow,
+  cursor?: Cursor,
+  unselectable?: boolean,
+};
 
 /** Opaque non-premultiplied sRGB colour (channels in 0..1). */
 export function rgb(r: f32, g: f32, b: f32): Color {
@@ -97,6 +175,10 @@ export function pct(value: f32): Length {
 export let auto: Length = new LengthAuto();
 export let full: Length = new LengthPercent(100.0);
 export let noPadding = new Edges(0.0, 0.0, 0.0, 0.0);
+export let defaultInset = new Inset(auto, auto, auto, auto);
+
+export let colorSchemeLight = 0 as u32;
+export let colorSchemeDark = 1 as u32;
 
 let defaultInk = new Color(0.0, 0.0, 0.0, 1.0);
 let emptyCustomDecls = new GrowableArray<CustomDecl>();
@@ -120,6 +202,7 @@ export sealed class PropertyValue {
   case PropLength(value: Length)
   case PropFlag(value: boolean)
   case PropText(value: String)
+  case PropKeyword(value: u32)
 }
 
 /** Typed capability key for a custom or built-in style property. */
@@ -256,6 +339,71 @@ export let heightProp = new PropertyKey<Length>(
   (v: Length) => new PropLength(v),
   some(BuiltinProperty.Height)
 );
+export let opacityProp = new PropertyKey<f32>(
+  'opacity',
+  false,
+  ValueType.Number,
+  (v: f32) => new PropNumber(v),
+  some(BuiltinProperty.Opacity)
+);
+export let outlineWidthProp = new PropertyKey<f32>(
+  'outline-width',
+  false,
+  ValueType.Number,
+  (v: f32) => new PropNumber(v),
+  some(BuiltinProperty.OutlineWidth)
+);
+export let outlineColorProp = new PropertyKey<Color>(
+  'outline-color',
+  false,
+  ValueType.Color,
+  (v: Color) => new PropColor(v),
+  some(BuiltinProperty.OutlineColor)
+);
+export let outlineOffsetProp = new PropertyKey<f32>(
+  'outline-offset',
+  false,
+  ValueType.Number,
+  (v: f32) => new PropNumber(v),
+  some(BuiltinProperty.OutlineOffset)
+);
+
+// Unopinionated platform standard inheriting properties (Phase 1E).
+export let platformColorScheme = new PropertyKey<u32>(
+  'color-scheme',
+  true,
+  ValueType.Keyword,
+  (v: u32) => new PropKeyword(v),
+  some(BuiltinProperty.ColorScheme)
+);
+export let platformAccentColor = new PropertyKey<Color>(
+  'accent-color',
+  true,
+  ValueType.Color,
+  (v: Color) => new PropColor(v),
+  some(BuiltinProperty.AccentColor)
+);
+export let platformCaretColor = new PropertyKey<Color>(
+  'caret-color',
+  true,
+  ValueType.Color,
+  (v: Color) => new PropColor(v),
+  some(BuiltinProperty.CaretColor)
+);
+export let platformSelectionBackground = new PropertyKey<Color>(
+  'selection-background',
+  true,
+  ValueType.Color,
+  (v: Color) => new PropColor(v),
+  some(BuiltinProperty.SelectionBackground)
+);
+export let platformFocusRingColor = new PropertyKey<Color>(
+  'focus-ring-color',
+  true,
+  ValueType.Color,
+  (v: Color) => new PropColor(v),
+  some(BuiltinProperty.FocusRingColor)
+);
 
 /** Declare `dst` to read another property `src` of the same type (`use-prop`). */
 export function useProp<T>(dst: PropertyKey<T>, src: PropertyKey<T>, isDefault: boolean = false): CustomDecl {
@@ -301,6 +449,7 @@ function propValueToWit(v: PropertyValue): StyleValue {
     case PropLength {value}: new StyleValueLength(value)
     case PropFlag {value}: new StyleValueFlag(value)
     case PropText {value}: new StyleValueText(value)
+    case PropKeyword {value}: new StyleValueKeyword(value)
   };
 }
 
@@ -396,6 +545,43 @@ export let focused = new FlagAttribute('focused', some(HostAttribute.Focused));
 export let isText = new FlagAttribute('text', some(HostAttribute.Text));
 export let isBox = new FlagAttribute('box', some(HostAttribute.Box));
 
+/** Standard widget / accessibility state flags (settable via `tags` or `setState`). */
+export let checked = new FlagAttribute('checked', some(HostAttribute.Checked));
+export let mixed = new FlagAttribute('mixed', some(HostAttribute.Mixed));
+export let selected = new FlagAttribute(
+  'selected',
+  some(HostAttribute.Selected)
+);
+export let expanded = new FlagAttribute(
+  'expanded',
+  some(HostAttribute.Expanded)
+);
+export let disabled = new FlagAttribute(
+  'disabled',
+  some(HostAttribute.Disabled)
+);
+export let invalid = new FlagAttribute('invalid', some(HostAttribute.Invalid));
+export let readonly = new FlagAttribute(
+  'readonly',
+  some(HostAttribute.Readonly)
+);
+export let modal = new FlagAttribute('modal', some(HostAttribute.Modal));
+export let busy = new FlagAttribute('busy', some(HostAttribute.Busy));
+
+/** Host / OS environment fact flags (maintained by native core / OS). */
+export let prefersDark = new FlagAttribute(
+  'prefers-dark',
+  some(HostAttribute.PrefersDark)
+);
+export let prefersReducedMotion = new FlagAttribute(
+  'prefers-reduced-motion',
+  some(HostAttribute.PrefersReducedMotion)
+);
+export let prefersHighContrast = new FlagAttribute(
+  'prefers-high-contrast',
+  some(HostAttribute.PrefersHighContrast)
+);
+
 /** Built-in host measured numeric facts. */
 export let nodeWidth = new NumberAttribute('width', some(HostAttribute.Width));
 export let nodeHeight = new NumberAttribute(
@@ -419,6 +605,23 @@ export let scrollRangeY = new NumberAttribute(
   some(HostAttribute.ScrollRangeY)
 );
 export let slotIndex = new NumberAttribute('index', some(HostAttribute.Index));
+export let textScale = new NumberAttribute(
+  'text-scale',
+  some(HostAttribute.TextScale)
+);
+
+/** Whether `ha` is a guest-settable standard accessibility/widget state flag. */
+export function isSettableHostState(ha: HostAttribute): boolean {
+  return ha == HostAttribute.Checked
+    || ha == HostAttribute.Mixed
+    || ha == HostAttribute.Selected
+    || ha == HostAttribute.Expanded
+    || ha == HostAttribute.Disabled
+    || ha == HostAttribute.Invalid
+    || ha == HostAttribute.Readonly
+    || ha == HostAttribute.Modal
+    || ha == HostAttribute.Busy;
+}
 
 /** Create a unique application-owned flag/tag key. */
 export function flagAttribute(name: String): FlagAttribute {
@@ -729,6 +932,12 @@ function encodeJustify(j: Justify) {
   if (j == Justify.SpaceBetween) {
     return 3 as u32;
   }
+  if (j == Justify.SpaceAround) {
+    return 4 as u32;
+  }
+  if (j == Justify.SpaceEvenly) {
+    return 5 as u32;
+  }
   return 0 as u32;
 }
 
@@ -741,6 +950,47 @@ function encodeAlign(a: Align) {
   }
   if (a == Align.Stretch) {
     return 3 as u32;
+  }
+  return 0 as u32;
+}
+
+function encodeFlexWrap(w: FlexWrap) {
+  if (w == FlexWrap.Wrap) {
+    return 1 as u32;
+  }
+  if (w == FlexWrap.WrapReverse) {
+    return 2 as u32;
+  }
+  return 0 as u32;
+}
+
+function encodePosition(p: Position) {
+  if (p == Position.Absolute) {
+    return 1 as u32;
+  }
+  return 0 as u32;
+}
+
+function encodeTextDecoration(d: TextDecoration) {
+  if (d == TextDecoration.Underline) {
+    return 1 as u32;
+  }
+  if (d == TextDecoration.LineThrough) {
+    return 2 as u32;
+  }
+  return 0 as u32;
+}
+
+function encodeWhiteSpace(ws: WhiteSpace) {
+  if (ws == WhiteSpace.NoWrap) {
+    return 1 as u32;
+  }
+  return 0 as u32;
+}
+
+function encodeTextOverflow(ov: TextOverflow) {
+  if (ov == TextOverflow.Ellipsis) {
+    return 1 as u32;
   }
   return 0 as u32;
 }
@@ -1134,6 +1384,118 @@ export function stylePropsToDeclarations(s: StyleProps, custom: Array<CustomDecl
       )
     );
   }
+  if (let {minWidth} = s) {
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.MinWidth), new StyleValueLength(minWidth), false));
+  }
+  if (let {maxWidth} = s) {
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.MaxWidth), new StyleValueLength(maxWidth), false));
+  }
+  if (let {minHeight} = s) {
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.MinHeight), new StyleValueLength(minHeight), false));
+  }
+  if (let {maxHeight} = s) {
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.MaxHeight), new StyleValueLength(maxHeight), false));
+  }
+  if (let {aspectRatio} = s) {
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.AspectRatio), new StyleValueNumber(aspectRatio), false));
+  }
+  if (let {flexWrap} = s) {
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.FlexWrap), new StyleValueKeyword(encodeFlexWrap(flexWrap)), false));
+  }
+  if (let {alignSelf} = s) {
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.AlignSelf), new StyleValueKeyword(encodeAlign(alignSelf)), false));
+  }
+  if (let {margin} = s) {
+    let m = resolveInsets(margin);
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.MarginTop), new StyleValueNumber(m.top), false));
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.MarginRight), new StyleValueNumber(m.right), false));
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.MarginBottom), new StyleValueNumber(m.bottom), false));
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.MarginLeft), new StyleValueNumber(m.left), false));
+  }
+  if (let {position} = s) {
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.Position), new StyleValueKeyword(encodePosition(position)), false));
+  }
+  if (let {inset} = s) {
+    let ins = resolveInsetEdges(inset);
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.InsetTop), new StyleValueLength(ins.top), false));
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.InsetRight), new StyleValueLength(ins.right), false));
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.InsetBottom), new StyleValueLength(ins.bottom), false));
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.InsetLeft), new StyleValueLength(ins.left), false));
+  }
+  if (let {top} = s) {
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.InsetTop), new StyleValueLength(top), false));
+  }
+  if (let {right} = s) {
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.InsetRight), new StyleValueLength(right), false));
+  }
+  if (let {bottom} = s) {
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.InsetBottom), new StyleValueLength(bottom), false));
+  }
+  if (let {left} = s) {
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.InsetLeft), new StyleValueLength(left), false));
+  }
+  if (let {borderWidths} = s) {
+    let bw = resolveInsets(borderWidths);
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.BorderTopWidth), new StyleValueNumber(bw.top), false));
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.BorderRightWidth), new StyleValueNumber(bw.right), false));
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.BorderBottomWidth), new StyleValueNumber(bw.bottom), false));
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.BorderLeftWidth), new StyleValueNumber(bw.left), false));
+  }
+  if (let {borderColors} = s) {
+    let bc = resolveBorderColors(borderColors);
+    if (let Some {value} = bc.top) {
+      out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.BorderTopColor), new StyleValueColor(value), false));
+    }
+    if (let Some {value} = bc.right) {
+      out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.BorderRightColor), new StyleValueColor(value), false));
+    }
+    if (let Some {value} = bc.bottom) {
+      out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.BorderBottomColor), new StyleValueColor(value), false));
+    }
+    if (let Some {value} = bc.left) {
+      out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.BorderLeftColor), new StyleValueColor(value), false));
+    }
+  }
+  if (let {cornerRadii} = s) {
+    let cr = resolveCornerRadii(cornerRadii);
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.CornerTopLeftRadius), new StyleValueNumber(cr.topLeft), false));
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.CornerTopRightRadius), new StyleValueNumber(cr.topRight), false));
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.CornerBottomRightRadius), new StyleValueNumber(cr.bottomRight), false));
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.CornerBottomLeftRadius), new StyleValueNumber(cr.bottomLeft), false));
+  }
+  if (let {shadow} = s) {
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.ShadowOffsetX), new StyleValueNumber(shadow.offsetX ?? 0.0), false));
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.ShadowOffsetY), new StyleValueNumber(shadow.offsetY ?? 0.0), false));
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.ShadowBlur), new StyleValueNumber(shadow.blur ?? 0.0), false));
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.ShadowSpread), new StyleValueNumber(shadow.spread ?? 0.0), false));
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.ShadowColor), new StyleValueColor(shadow.color), false));
+  }
+  if (let {outline} = s) {
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.OutlineWidth), new StyleValueNumber(outline.width), false));
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.OutlineColor), new StyleValueColor(outline.color), false));
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.OutlineOffset), new StyleValueNumber(outline.offset ?? 0.0), false));
+  }
+  if (let {outlineWidth} = s) {
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.OutlineWidth), new StyleValueNumber(outlineWidth), false));
+  }
+  if (let {outlineColor} = s) {
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.OutlineColor), new StyleValueColor(outlineColor), false));
+  }
+  if (let {outlineOffset} = s) {
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.OutlineOffset), new StyleValueNumber(outlineOffset), false));
+  }
+  if (let {textDecoration} = s) {
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.TextDecoration), new StyleValueKeyword(encodeTextDecoration(textDecoration)), false));
+  }
+  if (let {letterSpacing} = s) {
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.LetterSpacing), new StyleValueNumber(letterSpacing), false));
+  }
+  if (let {whiteSpace} = s) {
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.WhiteSpace), new StyleValueKeyword(encodeWhiteSpace(whiteSpace)), false));
+  }
+  if (let {textOverflow} = s) {
+    out.push(new Declaration(new StyleKeyBuiltin(BuiltinProperty.TextOverflow), new StyleValueKeyword(encodeTextOverflow(textOverflow)), false));
+  }
   for (let c in custom) {
     out.push(c.toWit());
   }
@@ -1484,6 +1846,84 @@ export function resolveInsets(insets: Insets): Edges {
   );
 }
 
+export function resolveCornerRadii(r: CornerRadii): Corners {
+  let base: f32 = r.all ?? 0.0;
+  let tl = if (let {topLeft} = r) {
+    topLeft;
+  } else if (let {top} = r) {
+    top;
+  } else if (let {left} = r) {
+    left;
+  } else {
+    base;
+  };
+  let tr = if (let {topRight} = r) {
+    topRight;
+  } else if (let {top} = r) {
+    top;
+  } else if (let {right} = r) {
+    right;
+  } else {
+    base;
+  };
+  let br = if (let {bottomRight} = r) {
+    bottomRight;
+  } else if (let {bottom} = r) {
+    bottom;
+  } else if (let {right} = r) {
+    right;
+  } else {
+    base;
+  };
+  let bl = if (let {bottomLeft} = r) {
+    bottomLeft;
+  } else if (let {bottom} = r) {
+    bottom;
+  } else if (let {left} = r) {
+    left;
+  } else {
+    base;
+  };
+  return new Corners(tl, tr, br, bl);
+}
+
+export function resolveBorderColors(c: BorderColorEdges): BorderColors {
+  let allOpt: Option<Color> = if (let {all} = c) { some(all); } else { none; };
+  let xOpt: Option<Color> = if (let {x} = c) { some(x); } else { allOpt; };
+  let yOpt: Option<Color> = if (let {y} = c) { some(y); } else { allOpt; };
+  let top: Option<Color> = if (let {top as t} = c) { some(t); } else { yOpt; };
+  let right: Option<Color> = if (let {right as r} = c) { some(r); } else { xOpt; };
+  let bottom: Option<Color> = if (let {bottom as b} = c) { some(b); } else { yOpt; };
+  let left: Option<Color> = if (let {left as l} = c) { some(l); } else { xOpt; };
+  return new BorderColors(top, right, bottom, left);
+}
+
+export function resolveInsetEdges(e: InsetEdges): Inset {
+  let base = e.all ?? auto;
+  let vx = e.x ?? base;
+  let vy = e.y ?? base;
+  return new Inset(
+    e.top ?? vy,
+    e.right ?? vx,
+    e.bottom ?? vy,
+    e.left ?? vx
+  );
+}
+
+export function resolveStyleInset(s: StyleProps): Inset {
+  let base = if (let {inset} = s) {
+    resolveInsetEdges(inset);
+  } else {
+    defaultInset;
+  };
+  return new Inset(
+    s.top ?? base.top,
+    s.right ?? base.right,
+    s.bottom ?? base.bottom,
+    s.left ?? base.left
+  );
+}
+
 export function hasVisualBoxProps(s: StyleProps): boolean {
   if (let {background} = s) {
     return true;
@@ -1491,13 +1931,31 @@ export function hasVisualBoxProps(s: StyleProps): boolean {
   if (let {borderColor} = s) {
     return true;
   }
+  if (let {borderColors} = s) {
+    return true;
+  }
   if (let {borderWidth} = s) {
+    return true;
+  }
+  if (let {borderWidths} = s) {
     return true;
   }
   if (let {cornerRadius} = s) {
     return true;
   }
+  if (let {cornerRadii} = s) {
+    return true;
+  }
   if (let {opacity} = s) {
+    return true;
+  }
+  if (let {shadow} = s) {
+    return true;
+  }
+  if (let {outline} = s) {
+    return true;
+  }
+  if (let {outlineWidth} = s) {
     return true;
   }
   return false;
@@ -1514,12 +1972,56 @@ export function resolveBoxStyle(s: StyleProps): BoxStyle {
   } else {
     none;
   };
+  let bColors: Option<BorderColors> = if (let {borderColors} = s) {
+    some(resolveBorderColors(borderColors));
+  } else {
+    none;
+  };
+  let bWidths: Option<Edges> = if (let {borderWidths} = s) {
+    some(resolveInsets(borderWidths));
+  } else {
+    none;
+  };
+  let cRadii: Option<Corners> = if (let {cornerRadii} = s) {
+    some(resolveCornerRadii(cornerRadii));
+  } else {
+    none;
+  };
+  let sh: Option<Shadow> = if (let {shadow} = s) {
+    some(
+      new Shadow(
+        shadow.offsetX ?? 0.0,
+        shadow.offsetY ?? 0.0,
+        shadow.blur ?? 0.0,
+        shadow.spread ?? 0.0,
+        shadow.color
+      )
+    );
+  } else {
+    none;
+  };
+  let outl: Option<Outline> = if (let {outline} = s) {
+    some(new Outline(outline.width, outline.color, outline.offset ?? 0.0));
+  } else if (let {outlineWidth} = s) {
+    if (let {outlineColor} = s) {
+      some(new Outline(outlineWidth, outlineColor, s.outlineOffset ?? 0.0));
+    } else {
+      none;
+    };
+  } else {
+    none;
+  };
   return new BoxStyle(
     bg,
     border,
+    bColors,
     s.borderWidth ?? 0.0,
+    bWidths,
     s.cornerRadius ?? 0.0,
-    s.opacity ?? 1.0
+    cRadii,
+    s.opacity ?? 1.0,
+    sh,
+    outl
   );
 }
 
@@ -1529,7 +2031,11 @@ export function resolveTextStyle(s: StyleProps): TextStyle {
     s.fontSize ?? 16.0,
     (s.fontWeight ?? 400) as u16,
     s.italic ?? false,
-    s.color ?? defaultInk
+    s.color ?? defaultInk,
+    s.textDecoration ?? TextDecoration.None,
+    s.letterSpacing ?? 0.0,
+    s.whiteSpace ?? WhiteSpace.Normal,
+    s.textOverflow ?? TextOverflow.Clip
   );
 }
 

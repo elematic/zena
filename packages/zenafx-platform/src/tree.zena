@@ -2,13 +2,19 @@
  * Shared logical scene graph state and helpers for the ZenaFX platform component.
  */
 import {
+  A11yStates,
+  BorderColors,
   Box,
   BoxStyle,
   Color,
+  Corners,
   Cursor,
   Edges,
   Flex,
+  FlexWrap,
   Flow,
+  HostEnv,
+  Inset,
   Layout,
   LayoutFlex,
   LayoutFlow,
@@ -16,15 +22,24 @@ import {
   LengthAuto,
   LengthPx,
   LengthPercent,
+  LiveRegion,
   NodeStyle,
   NodeStyleNothing,
   NodeStyleFill,
   NodeStyleText,
+  Outline,
   Overflow,
   Axis,
   Justify,
   Align,
+  Position,
+  Role,
+  Semantics,
+  Shadow,
   TextAlign,
+  TextDecoration,
+  TextOverflow,
+  WhiteSpace,
   Rect,
   TextStyle,
   WatchFlags,
@@ -55,18 +70,49 @@ import {
 import {GrowableArray, HashMap} from 'zena:collections';
 import {Option, Some, none} from 'zena:core';
 
+export let defaultEdges = new Edges(0.0, 0.0, 0.0, 0.0);
+
+export let defaultInset = new Inset(
+  new LengthAuto(),
+  new LengthAuto(),
+  new LengthAuto(),
+  new LengthAuto()
+);
+
 export let defaultBox = new Box(
   new LengthAuto(),
   new LengthAuto(),
+  new LengthAuto(),
+  new LengthAuto(),
+  new LengthAuto(),
+  new LengthAuto(),
+  none,
   0.0,
   1.0,
-  new Edges(0.0, 0.0, 0.0, 0.0),
+  none,
+  defaultEdges,
+  defaultEdges,
+  Position.Relative,
+  defaultInset,
   Overflow.Clip,
   Overflow.Clip
 );
 
 export let defaultLayout: Layout = new LayoutFlex(
-  new Flex(Axis.Column, Justify.Start, Align.Start, 0.0)
+  new Flex(Axis.Column, Justify.Start, Align.Start, FlexWrap.NoWrap, 0.0)
+);
+
+export let defaultBoxStyle = new BoxStyle(
+  none,
+  none,
+  none,
+  0.0,
+  none,
+  0.0,
+  none,
+  1.0,
+  none,
+  none
 );
 
 export let defaultColor = new Color(0.0, 0.0, 0.0, 1.0);
@@ -123,6 +169,8 @@ export final class LogicalNode {
   var focusable: boolean;
   var editable: boolean;
   var ownUnselectable: boolean;
+  var semantics: Option<Semantics>;
+  var a11yStates: u32;
 
   // Last values flushed to `zenafx:core/render`
   var flushedBox: Box;
@@ -160,7 +208,7 @@ export final class LogicalNode {
   var pointerListeners: GrowableArray<PointerListenerReg>;
   var keyListeners: GrowableArray<KeyListenerReg>;
 
-  new(this.id, this.renderId, this.isSlot, this.guestOwned) : parent = 0 as u32, interiorOwner = 0 as u32, scopeOwner = 0 as u32, slotIndex = -1, children = new GrowableArray<u32>(), interior = null, ownBox = defaultBox, layout = defaultLayout, baseStyle = new NodeStyleNothing(), ownCursor = none, focusable = false, editable = false, ownUnselectable = false, flushedBox = defaultBox, flushedLayout = defaultLayout, activeStyle = new NodeStyleNothing(), resolvedCursor = Cursor.Default, resolvedUnselectable = false, watchedFlags = 0 as u32, flags = new HashMap<u32, boolean>(), numbers = new HashMap<u32, f32>(), attachedSheets = new GrowableArray<AttachedSheet>(), inlineDecls = new GrowableArray<Declaration>(), hasSize = false, measuredWidth = 0.0, measuredHeight = 0.0, hasScroll = false, scrollX = 0.0, scrollY = 0.0, scrollRangeX = 0.0, scrollRangeY = 0.0, ownOrdinary = new HashMap<u32, StyleValue>(), ownDefault = new HashMap<u32, StyleValue>(), effectiveOrdinary = new HashMap<u32, StyleValue>(), effectiveDefault = new HashMap<u32, StyleValue>(), pointerListeners = new GrowableArray<PointerListenerReg>(), keyListeners = new GrowableArray<KeyListenerReg>() {}
+  new(this.id, this.renderId, this.isSlot, this.guestOwned) : parent = 0 as u32, interiorOwner = 0 as u32, scopeOwner = 0 as u32, slotIndex = -1, children = new GrowableArray<u32>(), interior = null, ownBox = defaultBox, layout = defaultLayout, baseStyle = new NodeStyleNothing(), ownCursor = none, focusable = false, editable = false, ownUnselectable = false, semantics = none, a11yStates = 0 as u32, flushedBox = defaultBox, flushedLayout = defaultLayout, activeStyle = new NodeStyleNothing(), resolvedCursor = Cursor.Default, resolvedUnselectable = false, watchedFlags = 0 as u32, flags = new HashMap<u32, boolean>(), numbers = new HashMap<u32, f32>(), attachedSheets = new GrowableArray<AttachedSheet>(), inlineDecls = new GrowableArray<Declaration>(), hasSize = false, measuredWidth = 0.0, measuredHeight = 0.0, hasScroll = false, scrollX = 0.0, scrollY = 0.0, scrollRangeX = 0.0, scrollRangeY = 0.0, ownOrdinary = new HashMap<u32, StyleValue>(), ownDefault = new HashMap<u32, StyleValue>(), effectiveOrdinary = new HashMap<u32, StyleValue>(), effectiveDefault = new HashMap<u32, StyleValue>(), pointerListeners = new GrowableArray<PointerListenerReg>(), keyListeners = new GrowableArray<KeyListenerReg>() {}
 }
 
 // ============================================================================
@@ -199,6 +247,13 @@ export function setFocusedLogical(id: u32) {
 
 export function setLastHoverLogical(id: u32) {
   lastHoverLogical = id;
+}
+
+/** Current host environment facts from `CoreEvent::EnvChanged`. */
+export var hostEnv = new HostEnv(false, false, false, 1.0);
+
+export function setHostEnv(env: HostEnv) {
+  hostEnv = env;
 }
 
 export function setRootLogicalId(id: u32) {
@@ -281,7 +336,9 @@ export function makeRenderDef(node: LogicalNode) {
     node.focusable,
     node.editable,
     node.resolvedUnselectable,
-    node.watchedFlags as WatchFlags
+    node.watchedFlags as WatchFlags,
+    node.semantics,
+    node.a11yStates as A11yStates
   );
 }
 
@@ -434,12 +491,98 @@ export function edgesEqual(a: Edges, b: Edges) {
     && a.left == b.left;
 }
 
+export function optEdgesEqual(a: Option<Edges>, b: Option<Edges>): boolean {
+  if (a is Some<Edges> && b is Some<Edges>) {
+    return edgesEqual(a.value, b.value);
+  }
+  return !(a is Some<Edges>) && !(b is Some<Edges>);
+}
+
+export function cornersEqual(a: Corners, b: Corners) {
+  return a.topLeft == b.topLeft
+    && a.topRight == b.topRight
+    && a.bottomRight == b.bottomRight
+    && a.bottomLeft == b.bottomLeft;
+}
+
+export function optCornersEqual(a: Option<Corners>, b: Option<Corners>): boolean {
+  if (a is Some<Corners> && b is Some<Corners>) {
+    return cornersEqual(a.value, b.value);
+  }
+  return !(a is Some<Corners>) && !(b is Some<Corners>);
+}
+
+export function borderColorsEqual(a: BorderColors, b: BorderColors) {
+  return optColorEqual(a.top, b.top)
+    && optColorEqual(a.right, b.right)
+    && optColorEqual(a.bottom, b.bottom)
+    && optColorEqual(a.left, b.left);
+}
+
+export function optBorderColorsEqual(a: Option<BorderColors>, b: Option<BorderColors>): boolean {
+  if (a is Some<BorderColors> && b is Some<BorderColors>) {
+    return borderColorsEqual(a.value, b.value);
+  }
+  return !(a is Some<BorderColors>) && !(b is Some<BorderColors>);
+}
+
+export function shadowEqual(a: Shadow, b: Shadow) {
+  return a.offsetX == b.offsetX
+    && a.offsetY == b.offsetY
+    && a.blur == b.blur
+    && a.spread == b.spread
+    && colorEqual(a.color, b.color);
+}
+
+export function optShadowEqual(a: Option<Shadow>, b: Option<Shadow>): boolean {
+  if (a is Some<Shadow> && b is Some<Shadow>) {
+    return shadowEqual(a.value, b.value);
+  }
+  return !(a is Some<Shadow>) && !(b is Some<Shadow>);
+}
+
+export function outlineEqual(a: Outline, b: Outline) {
+  return a.width == b.width
+    && a.offset == b.offset
+    && colorEqual(a.color, b.color);
+}
+
+export function optOutlineEqual(a: Option<Outline>, b: Option<Outline>): boolean {
+  if (a is Some<Outline> && b is Some<Outline>) {
+    return outlineEqual(a.value, b.value);
+  }
+  return !(a is Some<Outline>) && !(b is Some<Outline>);
+}
+
+export function insetEqual(a: Inset, b: Inset) {
+  return lengthEqual(a.top, b.top)
+    && lengthEqual(a.right, b.right)
+    && lengthEqual(a.bottom, b.bottom)
+    && lengthEqual(a.left, b.left);
+}
+
+export function optAlignEqual(a: Option<Align>, b: Option<Align>): boolean {
+  if (a is Some<Align> && b is Some<Align>) {
+    return a.value == b.value;
+  }
+  return !(a is Some<Align>) && !(b is Some<Align>);
+}
+
 export function boxEqual(a: Box, b: Box) {
   return lengthEqual(a.width, b.width)
     && lengthEqual(a.height, b.height)
+    && lengthEqual(a.minWidth, b.minWidth)
+    && lengthEqual(a.maxWidth, b.maxWidth)
+    && lengthEqual(a.minHeight, b.minHeight)
+    && lengthEqual(a.maxHeight, b.maxHeight)
+    && optF32Equal(a.aspectRatio, b.aspectRatio)
     && a.grow == b.grow
     && a.shrink == b.shrink
+    && optAlignEqual(a.alignSelf, b.alignSelf)
     && edgesEqual(a.padding, b.padding)
+    && edgesEqual(a.margin, b.margin)
+    && a.position == b.position
+    && insetEqual(a.inset, b.inset)
     && a.overflowX == b.overflowX
     && a.overflowY == b.overflowY;
 }
@@ -451,6 +594,7 @@ export function layoutEqual(a: Layout, b: Layout): boolean {
     return fa.axis == fb.axis
       && fa.justifyContent == fb.justifyContent
       && fa.alignItems == fb.alignItems
+      && fa.wrap == fb.wrap
       && fa.gap == fb.gap;
   }
   if (a is LayoutFlow && b is LayoutFlow) {
@@ -464,9 +608,14 @@ export function layoutEqual(a: Layout, b: Layout): boolean {
 export function boxStyleEqual(a: BoxStyle, b: BoxStyle) {
   return optColorEqual(a.background, b.background)
     && optColorEqual(a.borderColor, b.borderColor)
+    && optBorderColorsEqual(a.borderColors, b.borderColors)
     && a.borderWidth == b.borderWidth
+    && optEdgesEqual(a.borderWidths, b.borderWidths)
     && a.cornerRadius == b.cornerRadius
-    && a.opacity == b.opacity;
+    && optCornersEqual(a.cornerRadii, b.cornerRadii)
+    && a.opacity == b.opacity
+    && optShadowEqual(a.shadow, b.shadow)
+    && optOutlineEqual(a.outline, b.outline);
 }
 
 export function textStyleEqual(a: TextStyle, b: TextStyle) {
@@ -474,7 +623,51 @@ export function textStyleEqual(a: TextStyle, b: TextStyle) {
     && a.size == b.size
     && a.weight == b.weight
     && a.italic == b.italic
-    && colorEqual(a.color, b.color);
+    && colorEqual(a.color, b.color)
+    && a.decoration == b.decoration
+    && a.letterSpacing == b.letterSpacing
+    && a.whiteSpace == b.whiteSpace
+    && a.textOverflow == b.textOverflow;
+}
+
+export function optStringEqual(a: Option<String>, b: Option<String>): boolean {
+  if (a is Some<String> && b is Some<String>) {
+    return a.value == b.value;
+  }
+  return !(a is Some<String>) && !(b is Some<String>);
+}
+
+export function optU8Equal(a: Option<u8>, b: Option<u8>): boolean {
+  if (a is Some<u8> && b is Some<u8>) {
+    return a.value == b.value;
+  }
+  return !(a is Some<u8>) && !(b is Some<u8>);
+}
+
+export function semanticsEqual(a: Semantics, b: Semantics): boolean {
+  return a.role == b.role
+    && optStringEqual(a.name, b.name)
+    && optStringEqual(a.description, b.description)
+    && optU8Equal(a.level, b.level)
+    && a.live == b.live
+    && optF32Equal(a.valueNow, b.valueNow)
+    && optF32Equal(a.valueMin, b.valueMin)
+    && optF32Equal(a.valueMax, b.valueMax)
+    && optStringEqual(a.valueText, b.valueText);
+}
+
+export function optSemanticsEqual(a: Option<Semantics>, b: Option<Semantics>): boolean {
+  if (a is Some<Semantics> && b is Some<Semantics>) {
+    return semanticsEqual(a.value, b.value);
+  }
+  return !(a is Some<Semantics>) && !(b is Some<Semantics>);
+}
+
+export function hostEnvEqual(a: HostEnv, b: HostEnv): boolean {
+  return a.prefersDark == b.prefersDark
+    && a.prefersReducedMotion == b.prefersReducedMotion
+    && a.prefersHighContrast == b.prefersHighContrast
+    && a.textScale == b.textScale;
 }
 
 export function nodeStyleEqual(a: NodeStyle, b: NodeStyle): boolean {

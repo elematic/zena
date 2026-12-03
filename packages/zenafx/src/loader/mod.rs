@@ -727,6 +727,23 @@ impl GuestScene {
         result
     }
 
+    /// Update host environment facts (dark mode, reduced motion, contrast, text scale).
+    pub fn set_env(&mut self, env: crate::ui::types::HostEnv) -> bool {
+        let (changed, updates) = {
+            let mut rt = self.platform.lock().unwrap();
+            let changed = rt.set_env(env).unwrap_or(false);
+            let updates = rt.take_watcher_updates().unwrap_or_default();
+            (changed, updates)
+        };
+        self.watchers.flush(updates);
+        changed
+    }
+
+    /// Update active keyboard modifiers for subsequent pointer events.
+    pub fn set_modifiers(&mut self, modifiers: crate::ui::events::Modifiers) {
+        self.platform.lock().unwrap().set_modifiers(modifiers);
+    }
+
     /// Give the dispatcher thread the calls an input or a frame led to.
     fn hand_over(&self, deliveries: Vec<Delivery>) {
         if !deliveries.is_empty() {
@@ -1095,6 +1112,14 @@ impl Scene for GuestScene {
         *self.wake.lock().unwrap() = Some(wake);
     }
 
+    fn set_modifiers(&mut self, modifiers: crate::ui::events::Modifiers) {
+        GuestScene::set_modifiers(self, modifiers);
+    }
+
+    fn set_env(&mut self, env: crate::ui::types::HostEnv) -> bool {
+        GuestScene::set_env(self, env)
+    }
+
     /// The cursor the tree names for what the pointer is over.
     fn cursor(&self) -> Cursor {
         self.core.lock().unwrap().cursor()
@@ -1176,6 +1201,7 @@ mod tests {
                     focusable: true,
                     editable: false,
                     unselectable: false,
+                    semantics: None,
                 }],
                 bindings: vec![],
             }),

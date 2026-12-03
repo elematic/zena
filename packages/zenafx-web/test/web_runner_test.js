@@ -1219,6 +1219,44 @@ suite('zenafx-web: terminal.wasm component', () => {
   });
 });
 
+suite('zenafx-web: Phase 1 env, modifiers, and cancel parity', () => {
+  test('widgets.wasm loads with Role/set-state, handles setEnv, setModifiers, and pointer cancel', async () => {
+    const {engine, runner} = await loadComponent('widgets');
+    try {
+      runner.frame(800, 600);
+      await runner.waitForDeliveries();
+      const info = engine.inspectFrame();
+      assert.ok(info.nodes > 0);
+      assert.ok(
+        info.commands.some(
+          (c) => c.type === 'quad' && typeof c.opacity === 'number',
+        ),
+      );
+
+      // Update host env and modifier state cleanly without errors.
+      runner.setEnv({
+        prefersDark: true,
+        prefersReducedMotion: true,
+        prefersHighContrast: false,
+        textScale: 1.25,
+      });
+      runner.setModifiers({
+        shift: true,
+        control: false,
+        alt: false,
+        meta: false,
+      });
+      runner.pointer({type: 'button', x: 50, y: 50, button: 0, down: true});
+      runner.pointer({type: 'cancel'});
+      await runner.waitForDeliveries();
+      runner.frame(800, 600);
+    } finally {
+      runner.dispose();
+      engine.dispose();
+    }
+  });
+});
+
 suite('zenafx-web: browser bundle compatibility', () => {
   test('src/ modules contain no node: builtin imports', () => {
     const srcDir = path.join(pkgRoot, 'src');

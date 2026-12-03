@@ -9,12 +9,12 @@ const textDecoder = new TextDecoder('utf-8');
 const textEncoder = new TextEncoder();
 
 // Canonical ABI struct sizes (bytes)
-export const CABI_NODE_DEF_SIZE = 132;
+export const CABI_NODE_DEF_SIZE = 488;
 export const CABI_BINDING_SIZE = 8;
-export const CABI_BINDING_UPDATE_SIZE = 60;
-export const CABI_DELIVERY_SIZE = 24;
+export const CABI_BINDING_UPDATE_SIZE = 248;
+export const CABI_DELIVERY_SIZE = 28;
 export const CABI_KEY_DELIVERY_SIZE = 44;
-export const CABI_RENDER_OP_SIZE = 132;
+export const CABI_RENDER_OP_SIZE = 492;
 export const CABI_CORE_EVENT_SIZE = 12;
 export const CABI_NODE_SIZE_SIZE = 12;
 export const CABI_NODE_SCROLL_SIZE = 20;
@@ -24,7 +24,7 @@ export const CABI_RULE_SIZE = 16;
 export const CABI_OPT_STYLE_VALUE_SIZE = 24;
 export const CABI_WATCHER_UPDATE_SIZE = 32;
 export const CABI_PLATFORM_DELIVERY_SIZE = 12;
-export const CABI_PLATFORM_CALL_SIZE = 20;
+export const CABI_PLATFORM_CALL_SIZE = 24;
 
 /**
  * Growable little-endian binary writer matching `engine/src/codec.rs`.
@@ -148,12 +148,73 @@ const copyOptColor = (view, offset, out) => {
   }
 };
 
+const copyEdges = (view, offset, out) => {
+  out.f32(view.getFloat32(offset, true));
+  out.f32(view.getFloat32(offset + 4, true));
+  out.f32(view.getFloat32(offset + 8, true));
+  out.f32(view.getFloat32(offset + 12, true));
+};
+
+const copyOptEdges = (view, offset, out) => {
+  const tag = view.getUint8(offset);
+  out.u8(tag ? 1 : 0);
+  if (tag) {
+    copyEdges(view, offset + 4, out);
+  }
+};
+
+const copyOptCorners = (view, offset, out) => {
+  const tag = view.getUint8(offset);
+  out.u8(tag ? 1 : 0);
+  if (tag) {
+    copyEdges(view, offset + 4, out);
+  }
+};
+
+const copyOptBorderColors = (view, offset, out) => {
+  const tag = view.getUint8(offset);
+  out.u8(tag ? 1 : 0);
+  if (tag) {
+    copyOptColor(view, offset + 4, out);
+    copyOptColor(view, offset + 24, out);
+    copyOptColor(view, offset + 44, out);
+    copyOptColor(view, offset + 64, out);
+  }
+};
+
+const copyOptShadow = (view, offset, out) => {
+  const tag = view.getUint8(offset);
+  out.u8(tag ? 1 : 0);
+  if (tag) {
+    out.f32(view.getFloat32(offset + 4, true));
+    out.f32(view.getFloat32(offset + 8, true));
+    out.f32(view.getFloat32(offset + 12, true));
+    out.f32(view.getFloat32(offset + 16, true));
+    copyColor(view, offset + 20, out);
+  }
+};
+
+const copyOptOutline = (view, offset, out) => {
+  const tag = view.getUint8(offset);
+  out.u8(tag ? 1 : 0);
+  if (tag) {
+    out.f32(view.getFloat32(offset + 4, true));
+    copyColor(view, offset + 8, out);
+    out.f32(view.getFloat32(offset + 24, true));
+  }
+};
+
 const copyBoxStyle = (view, offset, out) => {
-  copyOptColor(view, offset, out); // 0..20
-  copyOptColor(view, offset + 20, out); // 20..40
-  out.f32(view.getFloat32(offset + 40, true)); // border-width
-  out.f32(view.getFloat32(offset + 44, true)); // corner-radius
-  out.f32(view.getFloat32(offset + 48, true)); // opacity
+  copyOptColor(view, offset, out); // background 0..20
+  copyOptColor(view, offset + 20, out); // border-color 20..40
+  copyOptBorderColors(view, offset + 40, out); // border-colors 40..124
+  out.f32(view.getFloat32(offset + 124, true)); // border-width
+  copyOptEdges(view, offset + 128, out); // border-widths 128..148
+  out.f32(view.getFloat32(offset + 148, true)); // corner-radius
+  copyOptCorners(view, offset + 152, out); // corner-radii 152..172
+  out.f32(view.getFloat32(offset + 172, true)); // opacity
+  copyOptShadow(view, offset + 176, out); // shadow 176..212
+  copyOptOutline(view, offset + 212, out); // outline 212..240
 };
 
 const copyTextStyle = (memBytes, view, offset, out) => {
@@ -162,6 +223,10 @@ const copyTextStyle = (memBytes, view, offset, out) => {
   out.u16(view.getUint16(offset + 12, true)); // weight
   out.u8(view.getUint8(offset + 14) ? 1 : 0); // italic
   copyColor(view, offset + 16, out); // color: 16..32
+  out.u8(view.getUint8(offset + 32)); // decoration
+  out.f32(view.getFloat32(offset + 36, true)); // letter-spacing
+  out.u8(view.getUint8(offset + 40)); // white-space
+  out.u8(view.getUint8(offset + 41)); // text-overflow
 };
 
 const copyLength = (view, offset, out) => {
@@ -172,17 +237,54 @@ const copyLength = (view, offset, out) => {
   }
 };
 
+const copyInset = (view, offset, out) => {
+  copyLength(view, offset, out);
+  copyLength(view, offset + 8, out);
+  copyLength(view, offset + 16, out);
+  copyLength(view, offset + 24, out);
+};
+
+const copyOptF32 = (view, offset, out) => {
+  const tag = view.getUint8(offset);
+  out.u8(tag ? 1 : 0);
+  if (tag) {
+    out.f32(view.getFloat32(offset + 4, true));
+  }
+};
+
+const copyOptU8 = (view, offset, out) => {
+  const tag = view.getUint8(offset);
+  out.u8(tag ? 1 : 0);
+  if (tag) {
+    out.u8(view.getUint8(offset + 1));
+  }
+};
+
+const copyOptString = (memBytes, view, offset, out) => {
+  const tag = view.getUint8(offset);
+  out.u8(tag ? 1 : 0);
+  if (tag) {
+    out.bytes(readStringBytes(memBytes, view, offset + 4));
+  }
+};
+
 const copyBox = (view, offset, out) => {
   copyLength(view, offset, out); // width: 0..8
   copyLength(view, offset + 8, out); // height: 8..16
-  out.f32(view.getFloat32(offset + 16, true)); // grow
-  out.f32(view.getFloat32(offset + 20, true)); // shrink
-  out.f32(view.getFloat32(offset + 24, true)); // top
-  out.f32(view.getFloat32(offset + 28, true)); // right
-  out.f32(view.getFloat32(offset + 32, true)); // bottom
-  out.f32(view.getFloat32(offset + 36, true)); // left
-  out.u8(view.getUint8(offset + 40)); // overflow-x
-  out.u8(view.getUint8(offset + 41)); // overflow-y
+  copyLength(view, offset + 16, out); // min-width: 16..24
+  copyLength(view, offset + 24, out); // max-width: 24..32
+  copyLength(view, offset + 32, out); // min-height: 32..40
+  copyLength(view, offset + 40, out); // max-height: 40..48
+  copyOptF32(view, offset + 48, out); // aspect-ratio: 48..56
+  out.f32(view.getFloat32(offset + 56, true)); // grow
+  out.f32(view.getFloat32(offset + 60, true)); // shrink
+  copyOptU8(view, offset + 64, out); // align-self: 64..66
+  copyEdges(view, offset + 68, out); // padding: 68..84
+  copyEdges(view, offset + 84, out); // margin: 84..100
+  out.u8(view.getUint8(offset + 100)); // position
+  copyInset(view, offset + 104, out); // inset: 104..136
+  out.u8(view.getUint8(offset + 136)); // overflow-x
+  out.u8(view.getUint8(offset + 137)); // overflow-y
 };
 
 const copyLayout = (view, offset, out) => {
@@ -192,6 +294,7 @@ const copyLayout = (view, offset, out) => {
     out.u8(view.getUint8(offset + 4)); // axis
     out.u8(view.getUint8(offset + 5)); // justify-content
     out.u8(view.getUint8(offset + 6)); // align-items
+    out.u8(view.getUint8(offset + 7)); // wrap
     out.f32(view.getFloat32(offset + 8, true)); // gap
   } else if (tag === 1) {
     out.u8(view.getUint8(offset + 4)); // align
@@ -214,15 +317,33 @@ const copyNodeStyle = (memBytes, view, offset, out) => {
   }
 };
 
+const copyOptSemantics = (memBytes, view, offset, out) => {
+  const tag = view.getUint8(offset);
+  out.u8(tag ? 1 : 0);
+  if (!tag) return;
+  const s = offset + 4;
+  out.u8(view.getUint8(s)); // role
+  copyOptString(memBytes, view, s + 4, out); // name
+  copyOptString(memBytes, view, s + 16, out); // description
+  copyOptU8(view, s + 28, out); // level
+  out.u8(view.getUint8(s + 30)); // live
+  copyOptF32(view, s + 32, out); // value-now
+  copyOptF32(view, s + 40, out); // value-min
+  copyOptF32(view, s + 48, out); // value-max
+  copyOptString(memBytes, view, s + 56, out); // value-text
+};
+
 const copyRenderNodeDef = (memBytes, view, offset, out) => {
-  copyBox(view, offset, out); // 0..44
-  copyLayout(view, offset + 44, out); // 44..60
-  copyNodeStyle(memBytes, view, offset + 60, out); // 60..116
-  out.u8(view.getUint8(offset + 116)); // cursor
-  out.u8(view.getUint8(offset + 117) ? 1 : 0); // focusable
-  out.u8(view.getUint8(offset + 118) ? 1 : 0); // editable
-  out.u8(view.getUint8(offset + 119) ? 1 : 0); // unselectable
-  out.u8(view.getUint8(offset + 120)); // watched flags
+  copyBox(view, offset, out); // 0..140
+  copyLayout(view, offset + 140, out); // 140..156
+  copyNodeStyle(memBytes, view, offset + 156, out); // 156..400
+  out.u8(view.getUint8(offset + 400)); // cursor
+  out.u8(view.getUint8(offset + 401) ? 1 : 0); // focusable
+  out.u8(view.getUint8(offset + 402) ? 1 : 0); // editable
+  out.u8(view.getUint8(offset + 403) ? 1 : 0); // unselectable
+  out.u8(view.getUint8(offset + 404)); // watched flags
+  copyOptSemantics(memBytes, view, offset + 408, out); // semantics 408..480
+  out.u16(view.getUint16(offset + 480, true)); // states (u16) 480..482
 };
 
 /**
@@ -305,6 +426,14 @@ export const transcodeRenderOps = (platformMemory, opsPtr, opsLen) => {
         out.u32(view.getUint32(off + 4, true));
         out.u8(view.getUint8(off + 8));
         break;
+      case 12: // set-semantics(id @4, semantics @8..80)
+        out.u32(view.getUint32(off + 4, true));
+        copyOptSemantics(memBytes, view, off + 8, out);
+        break;
+      case 13: // set-states(id @4, states u16 @8..10)
+        out.u32(view.getUint32(off + 4, true));
+        out.u16(view.getUint16(off + 8, true));
+        break;
       default:
         throw new Error(`Unknown render-op tag ${tag}`);
     }
@@ -348,6 +477,14 @@ const readCoreEvents = (r) => {
         };
       }
       events[i] = {kind: 'scroll', scrolls};
+    } else if (tag === 5) {
+      events[i] = {
+        kind: 'env',
+        prefersDark: r.u8() !== 0,
+        prefersReducedMotion: r.u8() !== 0,
+        prefersHighContrast: r.u8() !== 0,
+        textScale: r.f32(),
+      };
     } else {
       throw new Error(`Unknown CoreEvent tag ${tag}`);
     }
@@ -365,8 +502,16 @@ export const decodePointerOutcome = (bytes) => {
   const wasCaptured = r.u8() !== 0;
   const needsRedraw = r.u8() !== 0;
   const target = r.optU32();
+  const clickCount = r.u8();
+  const modBits = r.u8();
+  const modifiers = {
+    shift: (modBits & 1) !== 0,
+    control: (modBits & 2) !== 0,
+    alt: (modBits & 4) !== 0,
+    meta: (modBits & 8) !== 0,
+  };
   const events = readCoreEvents(r);
-  return {wasCaptured, needsRedraw, target, events};
+  return {wasCaptured, needsRedraw, target, clickCount, modifiers, events};
 };
 
 export const decodeDrawOutcome = (bytes) => {
@@ -468,6 +613,13 @@ export const writeCoreEventsToPlatform = (mem, realloc, events) => {
       view.setUint32(o, 4, true);
       view.setUint32(o + 4, subLists[i].ptr, true);
       view.setUint32(o + 8, subLists[i].len, true);
+    } else if (ev.kind === 'env') {
+      view.setUint32(o, 5, true);
+      view.setUint8(o + 4, ev.prefersDark ? 1 : 0);
+      view.setUint8(o + 5, ev.prefersReducedMotion ? 1 : 0);
+      view.setUint8(o + 6, ev.prefersHighContrast ? 1 : 0);
+      view.setUint8(o + 7, 0);
+      view.setFloat32(o + 8, ev.textScale, true);
     }
   }
   return {ptr: listPtr, len: events.length};
@@ -506,7 +658,14 @@ export const readDeliveriesFromPlatform = (mem, retptr) => {
       const x = view.getFloat32(cOff + 8, true);
       const y = view.getFloat32(cOff + 12, true);
       const button = view.getUint8(cOff + 16);
-      calls[j] = {listener, event: {kind, x, y, button}};
+      const modifiers = {
+        shift: view.getUint8(cOff + 17) !== 0,
+        control: view.getUint8(cOff + 18) !== 0,
+        alt: view.getUint8(cOff + 19) !== 0,
+        meta: view.getUint8(cOff + 20) !== 0,
+      };
+      const clickCount = view.getUint8(cOff + 21);
+      calls[j] = {listener, event: {kind, x, y, button, modifiers, clickCount}};
     }
     deliveries[i] = {stopsWhenHandled, calls};
   }
@@ -614,6 +773,13 @@ export const copyU32ListTo = (srcMem, srcPtr, count, dstMem, dstRealloc) => {
   return {ptr, len: count >>> 0};
 };
 
+const copyOptStr = (srcMem, srcView, optOff, dstMem, dstRealloc) => {
+  if (srcView.getUint8(optOff) === 0) return null;
+  const p = srcView.getUint32(optOff + 4, true);
+  const l = srcView.getUint32(optOff + 8, true);
+  return copyStringSlice(srcMem, p, l, dstMem, dstRealloc);
+};
+
 export const copyNodeDefsTo = (srcMem, srcPtr, count, dstMem, dstRealloc) => {
   if (count === 0) return {ptr: 0, len: 0};
   const byteLen = count * CABI_NODE_DEF_SIZE;
@@ -623,25 +789,56 @@ export const copyNodeDefsTo = (srcMem, srcPtr, count, dstMem, dstRealloc) => {
   const patches = [];
   for (let i = 0; i < count; i++) {
     const sOff = (srcPtr >>> 0) + i * CABI_NODE_DEF_SIZE;
-    // node-style at +60; tag=2 is text: content string @64, family string @72
-    if (srcView.getUint8(sOff + 60) === 2) {
-      const cPtr = srcView.getUint32(sOff + 64, true);
-      const cLen = srcView.getUint32(sOff + 68, true);
-      const fPtr = srcView.getUint32(sOff + 72, true);
-      const fLen = srcView.getUint32(sOff + 76, true);
-      const content = copyStringSlice(srcMem, cPtr, cLen, dstMem, dstRealloc);
-      const family = copyStringSlice(srcMem, fPtr, fLen, dstMem, dstRealloc);
-      patches.push({i, content, family});
+    let content = null;
+    let family = null;
+    // node-style at +156; tag=2 is text: content string @160, family string @168
+    if (srcView.getUint8(sOff + 156) === 2) {
+      const cPtr = srcView.getUint32(sOff + 160, true);
+      const cLen = srcView.getUint32(sOff + 164, true);
+      const fPtr = srcView.getUint32(sOff + 168, true);
+      const fLen = srcView.getUint32(sOff + 172, true);
+      content = copyStringSlice(srcMem, cPtr, cLen, dstMem, dstRealloc);
+      family = copyStringSlice(srcMem, fPtr, fLen, dstMem, dstRealloc);
+    }
+    let semName = null;
+    let semDesc = null;
+    let semValText = null;
+    // semantics: option<semantics> at +416
+    if (srcView.getUint8(sOff + 416) !== 0) {
+      const semOff = sOff + 420;
+      semName = copyOptStr(srcMem, srcView, semOff + 4, dstMem, dstRealloc);
+      semDesc = copyOptStr(srcMem, srcView, semOff + 16, dstMem, dstRealloc);
+      semValText = copyOptStr(srcMem, srcView, semOff + 56, dstMem, dstRealloc);
+    }
+    if (content || family || semName || semDesc || semValText) {
+      patches.push({i, content, family, semName, semDesc, semValText});
     }
   }
   if (patches.length > 0) {
     const dstView = new DataView(dstMem.buffer);
     for (const p of patches) {
       const dOff = dstPtr + p.i * CABI_NODE_DEF_SIZE;
-      dstView.setUint32(dOff + 64, p.content.ptr, true);
-      dstView.setUint32(dOff + 68, p.content.len, true);
-      dstView.setUint32(dOff + 72, p.family.ptr, true);
-      dstView.setUint32(dOff + 76, p.family.len, true);
+      if (p.content) {
+        dstView.setUint32(dOff + 160, p.content.ptr, true);
+        dstView.setUint32(dOff + 164, p.content.len, true);
+      }
+      if (p.family) {
+        dstView.setUint32(dOff + 168, p.family.ptr, true);
+        dstView.setUint32(dOff + 172, p.family.len, true);
+      }
+      const dSem = dOff + 420;
+      if (p.semName) {
+        dstView.setUint32(dSem + 8, p.semName.ptr, true);
+        dstView.setUint32(dSem + 12, p.semName.len, true);
+      }
+      if (p.semDesc) {
+        dstView.setUint32(dSem + 20, p.semDesc.ptr, true);
+        dstView.setUint32(dSem + 24, p.semDesc.len, true);
+      }
+      if (p.semValText) {
+        dstView.setUint32(dSem + 60, p.semValText.ptr, true);
+        dstView.setUint32(dSem + 64, p.semValText.len, true);
+      }
     }
   }
   return {ptr: dstPtr, len: count >>> 0};
@@ -681,15 +878,58 @@ export const copyBindingUpdatesTo = (
       const p = srcView.getUint32(sOff + 8, true);
       const l = srcView.getUint32(sOff + 12, true);
       const copied = copyStringSlice(srcMem, p, l, dstMem, dstRealloc);
-      patches.push({i, copied});
+      patches.push({i, kind: 'str', copied});
+    } else if (tag === 5 && srcView.getUint8(sOff + 8) !== 0) {
+      // tag=5: semantics(option<semantics> @8..80)
+      const semOff = sOff + 12;
+      const semName = copyOptStr(
+        srcMem,
+        srcView,
+        semOff + 4,
+        dstMem,
+        dstRealloc,
+      );
+      const semDesc = copyOptStr(
+        srcMem,
+        srcView,
+        semOff + 16,
+        dstMem,
+        dstRealloc,
+      );
+      const semValText = copyOptStr(
+        srcMem,
+        srcView,
+        semOff + 56,
+        dstMem,
+        dstRealloc,
+      );
+      if (semName || semDesc || semValText) {
+        patches.push({i, kind: 'sem', semName, semDesc, semValText});
+      }
     }
   }
   if (patches.length > 0) {
     const dstView = new DataView(dstMem.buffer);
     for (const p of patches) {
       const dOff = dstPtr + p.i * CABI_BINDING_UPDATE_SIZE;
-      dstView.setUint32(dOff + 8, p.copied.ptr, true);
-      dstView.setUint32(dOff + 12, p.copied.len, true);
+      if (p.kind === 'str') {
+        dstView.setUint32(dOff + 8, p.copied.ptr, true);
+        dstView.setUint32(dOff + 12, p.copied.len, true);
+      } else {
+        const dSem = dOff + 12;
+        if (p.semName) {
+          dstView.setUint32(dSem + 8, p.semName.ptr, true);
+          dstView.setUint32(dSem + 12, p.semName.len, true);
+        }
+        if (p.semDesc) {
+          dstView.setUint32(dSem + 20, p.semDesc.ptr, true);
+          dstView.setUint32(dSem + 24, p.semDesc.len, true);
+        }
+        if (p.semValText) {
+          dstView.setUint32(dSem + 60, p.semValText.ptr, true);
+          dstView.setUint32(dSem + 64, p.semValText.len, true);
+        }
+      }
     }
   }
   return {ptr: dstPtr, len: count >>> 0};
@@ -796,16 +1036,21 @@ export const writeDelivery = (guestMemory, ptr, event, replyHandle) => {
   view.setFloat32(ptr + 4, event.x, true);
   view.setFloat32(ptr + 8, event.y, true);
   view.setUint8(ptr + 12, event.button & 0xff);
-  view.setUint8(ptr + 13, 0);
-  view.setUint16(ptr + 14, 0, true);
+  const m = event.modifiers ?? {};
+  view.setUint8(ptr + 13, m.shift ? 1 : 0);
+  view.setUint8(ptr + 14, m.control ? 1 : 0);
+  view.setUint8(ptr + 15, m.alt ? 1 : 0);
+  view.setUint8(ptr + 16, m.meta ? 1 : 0);
+  view.setUint8(ptr + 17, (event.clickCount ?? 0) & 0xff);
+  view.setUint16(ptr + 18, 0, true);
   if (replyHandle !== null) {
-    view.setUint8(ptr + 16, 1);
-    view.setUint8(ptr + 17, 0);
-    view.setUint16(ptr + 18, 0, true);
-    view.setUint32(ptr + 20, replyHandle >>> 0, true);
+    view.setUint8(ptr + 20, 1);
+    view.setUint8(ptr + 21, 0);
+    view.setUint16(ptr + 22, 0, true);
+    view.setUint32(ptr + 24, replyHandle >>> 0, true);
   } else {
-    view.setUint32(ptr + 16, 0, true);
     view.setUint32(ptr + 20, 0, true);
+    view.setUint32(ptr + 24, 0, true);
   }
 };
 

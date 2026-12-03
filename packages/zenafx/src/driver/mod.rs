@@ -80,6 +80,7 @@ pub struct InspectNode {
     pub kind: String,
     pub bounds: Option<JsonRect>,
     pub padding: JsonEdges,
+    pub margin: JsonEdges,
     pub scroll_x: f32,
     pub scroll_y: f32,
     pub reach_x: f32,
@@ -89,6 +90,7 @@ pub struct InspectNode {
     pub border_color: Option<String>,
     pub border_width: f32,
     pub corner_radius: f32,
+    pub opacity: f32,
     pub focusable: bool,
     pub editable: bool,
     pub unselectable: bool,
@@ -96,23 +98,62 @@ pub struct InspectNode {
     pub pressed: bool,
     pub focused: bool,
     pub spilled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value_now: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value_min: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value_max: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<String>,
 }
 
 impl InspectNode {
     pub fn from_render(n: &RenderNodeInspect) -> Self {
-        let (background, border_color, border_width, corner_radius) = match &n.style {
+        let (background, border_color, border_width, corner_radius, opacity) = match &n.style {
             NodeStyle::Fill(bs) => (
                 bs.background.map(format_color),
                 bs.border_color.map(format_color),
                 bs.border_width,
                 bs.corner_radius,
+                bs.opacity,
             ),
-            _ => (None, None, 0.0, 0.0),
+            _ => (None, None, 0.0, 0.0, 1.0),
         };
         let reach = n.reach.unwrap_or(zenafx_render::types::Size {
             width: 0.0,
             height: 0.0,
         });
+        let (role, name, description, level, live, value_now, value_min, value_max, value_text) =
+            match &n.semantics {
+                Some(s) => (
+                    (s.role != zenafx_render::types::Role::None)
+                        .then(|| s.role.as_aria_str().to_owned()),
+                    s.name.clone(),
+                    s.description.clone(),
+                    s.level,
+                    (s.live != zenafx_render::types::LiveRegion::Off)
+                        .then(|| s.live.as_str().to_owned()),
+                    s.value_now,
+                    s.value_min,
+                    s.value_max,
+                    s.value_text.clone(),
+                ),
+                None => (None, None, None, None, None, None, None, None, None),
+            };
+        let states: Vec<String> = n.states.to_names().into_iter().map(str::to_owned).collect();
         Self {
             id: n.id,
             parent: n.parent,
@@ -120,6 +161,7 @@ impl InspectNode {
             kind: n.kind.to_owned(),
             bounds: n.bounds.map(JsonRect::from),
             padding: JsonEdges::from(n.padding),
+            margin: JsonEdges::from(n.margin),
             scroll_x: n.scroll.0,
             scroll_y: n.scroll.1,
             reach_x: reach.width,
@@ -129,6 +171,7 @@ impl InspectNode {
             border_color,
             border_width,
             corner_radius,
+            opacity,
             focusable: n.focusable,
             editable: n.editable,
             unselectable: n.unselectable,
@@ -136,6 +179,16 @@ impl InspectNode {
             pressed: n.pressed,
             focused: n.focused,
             spilled: n.spilled,
+            role,
+            name,
+            description,
+            level,
+            live,
+            value_now,
+            value_min,
+            value_max,
+            value_text,
+            states,
         }
     }
 }
@@ -544,6 +597,28 @@ impl DriverSession {
                 })
             })
             .collect()
+    }
+
+    pub fn query_by_role(&self, role: &str) -> Vec<InspectNode> {
+        self.inspect_tree()
+            .nodes
+            .into_iter()
+            .filter(|n| n.role.as_deref() == Some(role))
+            .collect()
+    }
+
+    pub fn set_env(&mut self, env: crate::ui::types::HostEnv) -> Result<FramePerf> {
+        self.scene.set_env(env);
+        self.settle(DEFAULT_SETTLE_TIMEOUT)
+    }
+
+    pub fn set_modifiers(&mut self, modifiers: Modifiers) {
+        self.scene.set_modifiers(modifiers);
+    }
+
+    pub fn pointer_cancel(&mut self) -> Result<FramePerf> {
+        self.scene.pointer(PointerInput::Cancel);
+        self.settle(DEFAULT_SETTLE_TIMEOUT)
     }
 
     pub fn scene_snapshot(&self) -> String {

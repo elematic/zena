@@ -17,8 +17,8 @@ use zenafx::ui::events::PointerInput;
 use zenafx::ui::scene::{Cursor, NodeDef, NodeStyle, TextContent};
 use zenafx::ui::surface::Scene;
 use zenafx::ui::types::{
-    Align, Axis, BoxStyle, Color, Command, Flex, FrameEvent, Justify, Layout, Length, Overflow,
-    OwnBox, Quad, Size, TextStyle,
+    Align, Axis, BoxStyle, Color, Command, Flex, FrameEvent, HostEnv, Justify, Layout, Length,
+    Overflow, OwnBox, Quad, Size, TextStyle,
 };
 
 fn platform_wasm_path() -> PathBuf {
@@ -49,6 +49,7 @@ fn plain_box(width: Length, height: Length) -> NodeDef {
             justify_content: Justify::Start,
             align_items: Align::Start,
             gap: 0.0,
+            ..Flex::default()
         }),
         style: NodeStyle::Nothing,
         first_child: 0,
@@ -58,6 +59,7 @@ fn plain_box(width: Length, height: Length) -> NodeDef {
         focusable: false,
         editable: false,
         unselectable: false,
+        semantics: None,
     }
 }
 
@@ -78,6 +80,7 @@ fn text_def(content: &str) -> NodeDef {
                 weight: 400,
                 italic: false,
                 color: color(0.0, 0.0, 0.0),
+                ..TextStyle::default()
             },
         }),
         ..plain_box(Length::Auto, Length::Auto)
@@ -746,18 +749,12 @@ fn responsive_size_fact_inheritance_and_single_frame_relayout() {
     let mut n2 = plain_box(Length::Px(100.0), Length::Px(40.0));
     n2.style = NodeStyle::Fill(BoxStyle {
         background: Some(color(0.2, 0.4, 0.8)),
-        border_color: None,
-        border_width: 0.0,
-        corner_radius: 0.0,
-        opacity: 1.0,
+        ..BoxStyle::default()
     });
     let mut n3 = plain_box(Length::Px(100.0), Length::Px(40.0));
     n3.style = NodeStyle::Fill(BoxStyle {
         background: Some(color(0.8, 0.4, 0.2)),
-        border_color: None,
-        border_width: 0.0,
-        corner_radius: 0.0,
-        opacity: 1.0,
+        ..BoxStyle::default()
     });
 
     rt.render(
@@ -1253,4 +1250,131 @@ fn guest_styles_component_end_to_end() {
     wait_for_writes(&app, writes_before_narrow + 1);
     let cmds = draw_at(&mut app, 400, 400);
     assert_eq!(drawn_text(&app, &cmds), vec!["Narrow".to_string()]);
+}
+
+#[test]
+fn host_env_facts_platform_defaults_and_phase1a_style_properties() {
+    let mut rt = new_runtime();
+    let root = rt.root().unwrap();
+
+    rt.render(
+        root,
+        TemplateRef::Fresh(TemplateDef {
+            id: 1,
+            nodes: vec![plain_box(Length::Px(200.0), Length::Px(120.0))],
+            bindings: vec![],
+        }),
+        vec![],
+    )
+    .unwrap();
+
+    // Default HostEnv is light mode, text_scale = 1.0, platform FocusRingColor / ColorScheme resolve.
+    assert_eq!(
+        rt.resolved_property(root, 0, StyleKey::Builtin(BuiltinProperty::ColorScheme))
+            .unwrap(),
+        Some(StyleValue::Keyword(0))
+    );
+    let light_ring = match rt
+        .resolved_property(root, 0, StyleKey::Builtin(BuiltinProperty::FocusRingColor))
+        .unwrap()
+    {
+        Some(StyleValue::Color(c)) => c,
+        other => panic!("expected light FocusRingColor, got {other:?}"),
+    };
+
+    // Rule matching `HostAttribute::PrefersDark` & `HostAttribute::Checked` + Phase 1A style properties.
+    rt.define_stylesheet(StylesheetDef {
+        id: 10,
+        conditions: vec![
+            Condition::Flag(StyleKey::Host(HostAttribute::PrefersDark)),
+            Condition::Flag(StyleKey::Host(HostAttribute::Checked)),
+        ],
+        rules: vec![
+            Rule {
+                when: None,
+                then: vec![
+                    decl(
+                        StyleKey::Builtin(BuiltinProperty::MarginTop),
+                        StyleValue::Number(12.0),
+                    ),
+                    decl(
+                        StyleKey::Builtin(BuiltinProperty::Opacity),
+                        StyleValue::Number(0.5),
+                    ),
+                    decl(
+                        StyleKey::Builtin(BuiltinProperty::OutlineWidth),
+                        StyleValue::Number(2.0),
+                    ),
+                    decl(
+                        StyleKey::Builtin(BuiltinProperty::OutlineColor),
+                        StyleValue::UseProp(StyleKey::Builtin(BuiltinProperty::FocusRingColor)),
+                    ),
+                ],
+            },
+            Rule {
+                when: Some(0), // prefers-dark
+                then: vec![decl(
+                    StyleKey::Builtin(BuiltinProperty::ColorScheme),
+                    StyleValue::Keyword(1),
+                )],
+            },
+            Rule {
+                when: Some(1), // checked
+                then: vec![decl(
+                    StyleKey::Builtin(BuiltinProperty::Background),
+                    StyleValue::UseProp(StyleKey::Builtin(BuiltinProperty::AccentColor)),
+                )],
+            },
+        ],
+    })
+    .unwrap();
+    assert!(rt.attach_stylesheet(root, 0, 10, Reach::Node).unwrap());
+
+    let area = Size {
+        width: 300.0,
+        height: 200.0,
+    };
+    let qs = quads(&rt.draw(area).unwrap());
+    assert_eq!(qs.len(), 1);
+    assert!((qs[0].opacity - 0.5).abs() < 1e-4);
+    assert_eq!(qs[0].outline.unwrap().color, light_ring);
+
+    // Flip host env to dark mode + set standard host attribute `Checked`.
+    let events = rt
+        .core()
+        .lock()
+        .unwrap()
+        .set_env(HostEnv {
+            prefers_dark: true,
+            prefers_reduced_motion: true,
+            prefers_high_contrast: false,
+            text_scale: 1.25,
+        });
+    assert!(rt.on_core_events(events).unwrap());
+    assert!(rt.set_state(root, 0, HostAttribute::Checked, true).unwrap());
+
+    assert_eq!(
+        rt.resolved_property(root, 0, StyleKey::Builtin(BuiltinProperty::ColorScheme))
+            .unwrap(),
+        Some(StyleValue::Keyword(1))
+    );
+    let dark_accent = match rt
+        .resolved_property(root, 0, StyleKey::Builtin(BuiltinProperty::AccentColor))
+        .unwrap()
+    {
+        Some(StyleValue::Color(c)) => c,
+        other => panic!("expected dark AccentColor, got {other:?}"),
+    };
+    let dark_ring = match rt
+        .resolved_property(root, 0, StyleKey::Builtin(BuiltinProperty::FocusRingColor))
+        .unwrap()
+    {
+        Some(StyleValue::Color(c)) => c,
+        other => panic!("expected dark FocusRingColor, got {other:?}"),
+    };
+    assert_ne!(dark_ring, light_ring);
+
+    let qs2 = quads(&rt.draw(area).unwrap());
+    assert_eq!(qs2[0].background, Some(dark_accent));
+    assert_eq!(qs2[0].outline.unwrap().color, dark_ring);
 }

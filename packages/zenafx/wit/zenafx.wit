@@ -25,12 +25,63 @@ interface style {
   /// Non-premultiplied sRGB; each channel runs 0..1.
   record color { r: f32, g: f32, b: f32, a: f32 }
 
+  record edges { top: f32, right: f32, bottom: f32, left: f32 }
+
+  record corners {
+    top-left: f32,
+    top-right: f32,
+    bottom-right: f32,
+    bottom-left: f32,
+  }
+
+  record border-colors {
+    top: option<color>,
+    right: option<color>,
+    bottom: option<color>,
+    left: option<color>,
+  }
+
+  record shadow {
+    offset-x: f32,
+    offset-y: f32,
+    blur: f32,
+    spread: f32,
+    color: color,
+  }
+
+  record outline {
+    width: f32,
+    color: color,
+    offset: f32,
+  }
+
   record box-style {
     background: option<color>,
     border-color: option<color>,
+    border-colors: option<border-colors>,
     border-width: f32,
+    border-widths: option<edges>,
     corner-radius: f32,
+    corner-radii: option<corners>,
     opacity: f32,
+    shadow: option<shadow>,
+    outline: option<outline>,
+  }
+
+  enum text-decoration {
+    none,
+    underline,
+    line-through,
+  }
+
+  enum white-space {
+    normal,
+    no-wrap,
+  }
+
+  enum text-overflow {
+    clip,
+    ellipsis,
   }
 
   record text-style {
@@ -39,15 +90,21 @@ interface style {
     weight: u16,
     italic: bool,
     color: color,
+    decoration: text-decoration,
+    letter-spacing: f32,
+    white-space: white-space,
+    text-overflow: text-overflow,
   }
 
   /// `percent` is a CSS percentage of the containing block: 100.0 is full,
   /// not 1.0.
   variant length { auto, px(f32), percent(f32) }
   enum axis { row, column }
-  enum justify { start, center, end, space-between }
+  enum justify { start, center, end, space-between, space-around, space-evenly }
   enum align { start, center, end, stretch }
-  record edges { top: f32, right: f32, bottom: f32, left: f32 }
+  enum flex-wrap { no-wrap, wrap, wrap-reverse }
+  enum position { relative, absolute }
+  record inset { top: length, right: length, bottom: length, left: length }
 
   /// What becomes of content that does not fit in a box, on one axis.
   ///
@@ -77,12 +134,21 @@ interface style {
   record box {
     width: length,
     height: length,
+    min-width: length,
+    max-width: length,
+    min-height: length,
+    max-height: length,
+    aspect-ratio: option<f32>,
     /// How much of the room left over in a flex container this box takes,
     /// and how readily it gives up room there is not enough of. They mean
     /// something when the parent lays out by `flex`.
     grow: f32,
     shrink: f32,
+    align-self: option<align>,
     padding: edges,
+    margin: edges,
+    position: position,
+    inset: inset,
     overflow-x: overflow,
     overflow-y: overflow,
   }
@@ -92,6 +158,7 @@ interface style {
     axis: axis,
     justify-content: justify,
     align-items: align,
+    wrap: flex-wrap,
     gap: f32,
   }
 
@@ -148,6 +215,8 @@ package zenafx:host@0.1.0 {
       enter,
       /// The target was inside the listener's scope and no longer is.
       leave,
+      /// An active pointer capture or press was cancelled (e.g. window lost focus).
+      cancel,
     }
 
     /// Which targets a listener hears. The target of a pointer event is the
@@ -175,6 +244,15 @@ package zenafx:host@0.1.0 {
       intercept,
     }
 
+    /// The keys held with another key or pointer event, as the platform reports them.
+    record modifiers {
+      shift: bool,
+      control: bool,
+      alt: bool,
+      /// The Command key on a Mac, and the Windows or Super key elsewhere.
+      meta: bool,
+    }
+
     record pointer-event {
       kind: pointer-kind,
       /// Where the pointer is, measured from the top left corner of the
@@ -185,6 +263,10 @@ package zenafx:host@0.1.0 {
       /// 0 left, 1 middle, 2 right, 3 back, 4 forward. 0 for a kind that is
       /// not about a button.
       button: u8,
+      /// Modifier keys held at the time of the pointer event.
+      modifiers: modifiers,
+      /// 1 for single click, 2 for double click, 3 for triple click; 0 for non-down events.
+      click-count: u8,
     }
 
     /// A listener's answer to one `down`, `up` or `move`, or to one key.
@@ -238,15 +320,6 @@ package zenafx:host@0.1.0 {
     record delivery {
       event: pointer-event,
       reply: option<reply>,
-    }
-
-    /// The keys held with another key, as the platform reports them.
-    record modifiers {
-      shift: bool,
-      control: bool,
-      alt: bool,
-      /// The Command key on a Mac, and the Windows or Super key elsewhere.
-      meta: bool,
     }
 
     /// A key going down or coming up, named as the W3C's keyboard events
@@ -383,6 +456,80 @@ package zenafx:host@0.1.0 {
       zoom-out,
     }
 
+    enum role {
+      none,
+      generic,
+      group,
+      region,
+      button,
+      link,
+      checkbox,
+      radio,
+      radio-group,
+      switch,
+      slider,
+      progress-bar,
+      meter,
+      text-input,
+      search-box,
+      spin-button,
+      combo-box,
+      list-box,
+      list-option,
+      menu,
+      menu-bar,
+      menu-item,
+      menu-item-checkbox,
+      menu-item-radio,
+      tab-list,
+      tab,
+      tab-panel,
+      dialog,
+      alert-dialog,
+      alert,
+      status,
+      tooltip,
+      toolbar,
+      separator,
+      heading,
+      label,
+      item-list,
+      list-item,
+      tree,
+      tree-item,
+      table,
+      row,
+      cell,
+      column-header,
+      grid,
+      grid-cell,
+      image,
+      scroll-bar,
+      navigation,
+      main,
+      complementary,
+      banner,
+      content-info,
+    }
+
+    enum live-region {
+      off,
+      polite,
+      assertive,
+    }
+
+    record semantics {
+      role: role,
+      name: option<string>,
+      description: option<string>,
+      level: option<u8>,
+      live: live-region,
+      value-now: option<f32>,
+      value-min: option<f32>,
+      value-max: option<f32>,
+      value-text: option<string>,
+    }
+
     /// One node of a template, in a flat list.
     ///
     /// Node 0 describes the node being rendered into — the widget's own box,
@@ -474,6 +621,8 @@ package zenafx:host@0.1.0 {
       /// then a press and nothing else, and what was selected stays
       /// selected.
       unselectable: bool,
+      /// Optional accessibility semantics (role, label, description, value range).
+      semantics: option<semantics>,
     }
 
     /// Which property of a node a hole writes. The set is what the host can
@@ -483,7 +632,7 @@ package zenafx:host@0.1.0 {
     /// a row, or the alignment of a flow container's lines. One of the other
     /// kind is not applied, since whether a node's children are items or
     /// text is the template's.
-    enum binding-target { content, style, box, layout }
+    enum binding-target { content, style, box, layout, semantics }
 
     /// What is selected in a text node's content, as two places counted in
     /// UTF-8 bytes from the start. `anchor` is where the selection began and
@@ -513,6 +662,7 @@ package zenafx:host@0.1.0 {
       text-style(text-style),
       box(box),
       layout(layout),
+      semantics(option<semantics>),
     }
 
     /// One binding update and what value to put in it.
@@ -652,10 +802,17 @@ package zenafx:host@0.1.0 {
       /// scroll reach on the next layout pass, so a large `y` scrolls to the
       /// bottom after new children are appended.
       set-scroll: func(target: u32, x: f32, y: f32);
+
+      /// Move keyboard focus programmatically to the node at `target`.
+      /// Returns whether `target` existed and was focusable.
+      focus: func(target: u32) -> bool;
     }
 
     /// The scene's root. The first `render` on it installs the tree.
     root: func() -> own<node>;
+
+    /// Clear keyboard focus from the window.
+    blur: func();
 
     /// Create a detached node owned by the caller.
     ///
@@ -716,6 +873,19 @@ package zenafx:host@0.1.0 {
       scroll-range-x,
       scroll-range-y,
       index,
+      checked,
+      mixed,
+      selected,
+      expanded,
+      disabled,
+      invalid,
+      readonly,
+      modal,
+      busy,
+      prefers-dark,
+      prefers-reduced-motion,
+      prefers-high-contrast,
+      text-scale,
     }
 
     enum builtin-property {
@@ -747,6 +917,51 @@ package zenafx:host@0.1.0 {
       text-color,
       cursor,
       user-select,
+      min-width,
+      max-width,
+      min-height,
+      max-height,
+      aspect-ratio,
+      flex-wrap,
+      align-self,
+      margin-top,
+      margin-right,
+      margin-bottom,
+      margin-left,
+      position,
+      inset-top,
+      inset-right,
+      inset-bottom,
+      inset-left,
+      border-top-width,
+      border-right-width,
+      border-bottom-width,
+      border-left-width,
+      border-top-color,
+      border-right-color,
+      border-bottom-color,
+      border-left-color,
+      corner-top-left-radius,
+      corner-top-right-radius,
+      corner-bottom-right-radius,
+      corner-bottom-left-radius,
+      shadow-offset-x,
+      shadow-offset-y,
+      shadow-blur,
+      shadow-spread,
+      shadow-color,
+      outline-width,
+      outline-color,
+      outline-offset,
+      text-decoration,
+      letter-spacing,
+      white-space,
+      text-overflow,
+      color-scheme,
+      accent-color,
+      caret-color,
+      selection-background,
+      focus-ring-color,
     }
 
     variant style-key {
@@ -812,6 +1027,7 @@ package zenafx:host@0.1.0 {
     attach-stylesheet: func(target-node: borrow<node>, target: u32, stylesheet: u32, reach: reach) -> bool;
     detach-stylesheet: func(target-node: borrow<node>, target: u32, stylesheet: u32) -> bool;
     set-flag: func(target-node: borrow<node>, target: u32, key: u32, value: bool) -> bool;
+    set-state: func(target-node: borrow<node>, target: u32, state: host-attribute, value: bool) -> bool;
     set-number: func(target-node: borrow<node>, target: u32, key: u32, value: option<f32>) -> bool;
     set-declarations: func(target-node: borrow<node>, target: u32, decls: list<declaration>) -> bool;
     set-scope-owner: func(target-node: borrow<node>, owner: borrow<node>) -> bool;
@@ -874,6 +1090,14 @@ package zenafx:host@0.1.0 {
     pointer-move: async func(x: f32, y: f32);
     pointer-down: async func(x: f32, y: f32, button: u8);
     pointer-up: async func(x: f32, y: f32, button: u8);
+    pointer-cancel: async func();
+    set-modifiers: func(shift: bool, control: bool, alt: bool, meta: bool);
+    set-env: func(
+      prefers-dark: bool,
+      prefers-reduced-motion: bool,
+      prefers-high-contrast: bool,
+      text-scale: f32,
+    );
     click: async func(x: f32, y: f32);
     wheel: async func(x: f32, y: f32, dx: f32, dy: f32);
     key-down: async func(
@@ -895,6 +1119,7 @@ package zenafx:host@0.1.0 {
     );
     type-text: async func(text: string);
     find-text: func(needle: string, exact: bool) -> list<node-rect>;
+    find-role: func(role: string) -> list<node-rect>;
     inspect-json: func() -> string;
     scene-snapshot: func() -> string;
     screenshot: func(path: string) -> result<string, string>;

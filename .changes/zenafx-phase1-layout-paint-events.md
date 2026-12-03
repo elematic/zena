@@ -1,0 +1,7 @@
+## zenafx
+
+### Added
+
+- Phase 1A layout, box paint, and typography support across `zenafx:core/render`, `zenafx-render`, `platform.wasm`, `zenafx-ui`, and `zenafx-web`: `margin`, `minWidth`/`maxWidth`/`minHeight`/`maxHeight`, `aspectRatio`, `flexWrap`, `alignSelf`, `SpaceAround`/`SpaceEvenly` justify modes, `position: Absolute` with `inset`, `BoxStyle.opacity`, per-side border widths and colors, per-corner radii, rounded-corner `PushClip`, blurred drop shadows, external outlines/focus rings, and text `decoration`/`letterSpacing`/`whiteSpace`/`textOverflow`.
+- Phase 1B events, programmatic focus, and accessibility metadata: `modifiers`, `clickCount`, and `PointerKind::Cancel` with `onCapturedUp`, `onCancel`, `onCapturedCancel`, `onContextMenu`, `onPointerUp`, `onFocus`, and `onBlur`; programmatic `focus`/`blur` with scroll-into-view; and ARIA `role`, `name`, `description`, `level`, `live`, value range, and standard state flags (`checked`, `mixed`, `selected`, `expanded`, `disabled`, `invalid`, `readonly`, `modal`, `busy`) exposed in `inspect_tree()` and `zenafx:host/driver`.
+- Phase 1E host environment facts (`prefersDark`, `prefersReducedMotion`, `prefersHighContrast`, `textScale`) surfaced from native `winit`, web `matchMedia`, and `TestHost.setEnv`, alongside unopinionated inheriting platform defaults (`color-scheme`, `accent-color`, `caret-color`, `selection-background`, `focus-ring-color`).

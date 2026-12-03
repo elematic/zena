@@ -11,14 +11,19 @@ package zenafx:platform@0.1.0;
 
 interface runtime {
   use zenafx:core/render@0.1.0.{
+    a11y-states,
     box,
     box-style,
     color,
     core-event,
     cursor,
+    host-env,
     layout,
     length,
+    live-region,
     node-style,
+    role,
+    semantics,
     text-selection,
     text-style,
   };
@@ -34,6 +39,7 @@ interface runtime {
     focusable: bool,
     editable: bool,
     unselectable: bool,
+    semantics: option<semantics>,
   }
 
   enum binding-target {
@@ -41,6 +47,7 @@ interface runtime {
     style,
     box,
     layout,
+    semantics,
   }
 
   record binding {
@@ -54,6 +61,7 @@ interface runtime {
     text-style(text-style),
     box(box),
     layout(layout),
+    semantics(option<semantics>),
   }
 
   record binding-update {
@@ -78,6 +86,7 @@ interface runtime {
     move,
     enter,
     leave,
+    cancel,
   }
 
   enum scope {
@@ -91,11 +100,20 @@ interface runtime {
     intercept,
   }
 
+  record modifiers {
+    shift: bool,
+    control: bool,
+    alt: bool,
+    meta: bool,
+  }
+
   record pointer-event {
     kind: pointer-kind,
     x: f32,
     y: f32,
     button: u8,
+    modifiers: modifiers,
+    click-count: u8,
   }
 
   record call {
@@ -148,6 +166,21 @@ interface runtime {
     scroll-range-x,
     scroll-range-y,
     index,
+    // Standard widget / accessibility state flags (set via `set-state`)
+    checked,
+    mixed,
+    selected,
+    expanded,
+    disabled,
+    invalid,
+    readonly,
+    modal,
+    busy,
+    // Host environment facts (maintained by native core / OS)
+    prefers-dark,
+    prefers-reduced-motion,
+    prefers-high-contrast,
+    text-scale,
   }
 
   /// Built-in layout, visual, typography, and interaction properties.
@@ -155,11 +188,17 @@ interface runtime {
   /// Keyword ordinal encodings (for `style-value.keyword`):
   /// - `overflow-x` / `overflow-y`: 0=clip, 1=hidden, 2=scroll
   /// - `axis`: 0=row, 1=column
-  /// - `justify`: 0=start, 1=center, 2=end, 3=space-between
-  /// - `align`: 0=start, 1=center, 2=end, 3=stretch
+  /// - `justify`: 0=start, 1=center, 2=end, 3=space-between, 4=space-around, 5=space-evenly
+  /// - `align` / `align-self`: 0=start, 1=center, 2=end, 3=stretch
+  /// - `flex-wrap`: 0=no-wrap, 1=wrap, 2=wrap-reverse
+  /// - `position`: 0=relative, 1=absolute
   /// - `text-align`: 0=start, 1=center, 2=end, 3=justify
+  /// - `text-decoration`: 0=none, 1=underline, 2=line-through
+  /// - `white-space`: 0=normal, 1=no-wrap
+  /// - `text-overflow`: 0=clip, 1=ellipsis
   /// - `user-select`: 0=text (selectable), 1=none (unselectable)
   /// - `cursor`: ordinal of `zenafx:core/render.cursor` (0=default .. 33=zoom-out)
+  /// - `color-scheme`: 0=light, 1=dark
   enum builtin-property {
     width,
     height,
@@ -189,6 +228,55 @@ interface runtime {
     text-color,
     cursor,
     user-select,
+    // Phase 1A layout properties
+    min-width,
+    max-width,
+    min-height,
+    max-height,
+    aspect-ratio,
+    flex-wrap,
+    align-self,
+    margin-top,
+    margin-right,
+    margin-bottom,
+    margin-left,
+    position,
+    inset-top,
+    inset-right,
+    inset-bottom,
+    inset-left,
+    // Phase 1A box paint properties
+    border-top-width,
+    border-right-width,
+    border-bottom-width,
+    border-left-width,
+    border-top-color,
+    border-right-color,
+    border-bottom-color,
+    border-left-color,
+    corner-top-left-radius,
+    corner-top-right-radius,
+    corner-bottom-right-radius,
+    corner-bottom-left-radius,
+    shadow-offset-x,
+    shadow-offset-y,
+    shadow-blur,
+    shadow-spread,
+    shadow-color,
+    outline-width,
+    outline-color,
+    outline-offset,
+    // Phase 1A text properties
+    text-decoration,
+    letter-spacing,
+    white-space,
+    text-overflow,
+    // Phase 1E platform standard inheriting properties
+    color-scheme,
+    accent-color,
+    caret-color,
+    selection-background,
+    focus-ring-color,
   }
 
   /// Identity of a property or attribute.
@@ -331,6 +419,13 @@ interface runtime {
   /// Set the scroll offset of template position `target` of `id`.
   set-scroll: func(id: u32, target: u32, x: f32, y: f32) -> bool;
 
+  /// Move keyboard focus programmatically to template position `target` of `id`.
+  /// Returns whether `target` existed and was focusable.
+  focus: func(id: u32, target: u32) -> bool;
+
+  /// Clear keyboard focus from the window.
+  blur: func();
+
   /// Process watched-state notifications from `zenafx:core/render` on the
   /// window thread, recompute resolved styles, and flush ops to the core.
   /// Returns whether any style or layout changed.
@@ -344,6 +439,8 @@ interface runtime {
     x: f32,
     y: f32,
     button: u8,
+    modifiers: modifiers,
+    click-count: u8,
     captured: bool,
   ) -> list<delivery>;
 
@@ -374,6 +471,11 @@ interface runtime {
 
   /// Set a custom boolean flag fact on template position `target` of `node`.
   set-flag: func(node: u32, target: u32, key: u32, value: bool) -> bool;
+
+  /// Set a standard widget/accessibility state flag (`checked`, `mixed`,
+  /// `selected`, `expanded`, `disabled`, `invalid`, `readonly`, `modal`,
+  /// `busy`) on template position `target` of `node`.
+  set-state: func(node: u32, target: u32, state: host-attribute, value: bool) -> bool;
 
   /// Set (or clear when `none`) a custom numeric fact on `target` of `node`.
   set-number: func(node: u32, target: u32, key: u32, value: option<f32>) -> bool;

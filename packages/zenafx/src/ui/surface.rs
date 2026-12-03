@@ -16,13 +16,13 @@ use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
-use winit::window::{CursorIcon, Window, WindowId};
+use winit::window::{CursorIcon, Theme, Window, WindowId};
 
 use super::events::{KeyEvent, Modifiers, PointerInput};
 use super::scene::Cursor;
 use super::paint::Painter;
 use super::text::TextEngine;
-use super::types::{Color, Command, FrameEvent};
+use super::types::{Color, Command, FrameEvent, HostEnv};
 
 /// How far one notch of a mouse wheel scrolls, in physical pixels. Three
 /// lines of body text, near enough, which is what desktops default to.
@@ -85,6 +85,15 @@ pub trait Scene {
 
     /// Returns whether the scene changed and wants another frame.
     fn key(&mut self, _event: KeyEvent) -> bool {
+        false
+    }
+
+    /// Update the live keyboard modifier state for subsequent pointer events.
+    fn set_modifiers(&mut self, _modifiers: Modifiers) {}
+
+    /// Update host/OS environment facts (dark mode, reduced motion, contrast, text scale).
+    /// Returns whether styles or layout changed and a redraw is needed.
+    fn set_env(&mut self, _env: HostEnv) -> bool {
         false
     }
 
@@ -247,6 +256,11 @@ impl ApplicationHandler for App {
         };
         let size = window.inner_size();
         self.scene.text().lock().unwrap().set_scale(window.scale_factor() as f32);
+        let prefers_dark = window.theme() == Some(Theme::Dark);
+        let _ = self.scene.set_env(HostEnv {
+            prefers_dark,
+            ..HostEnv::default()
+        });
         self.window = Some(Live {
             window: window.clone(),
             surface,
@@ -367,6 +381,23 @@ impl ApplicationHandler for App {
                     alt: held.alt_key(),
                     meta: held.super_key(),
                 };
+                self.scene.set_modifiers(live.modifiers);
+            }
+
+            WindowEvent::ThemeChanged(theme) => {
+                let prefers_dark = theme == Theme::Dark;
+                if self.scene.set_env(HostEnv {
+                    prefers_dark,
+                    ..HostEnv::default()
+                }) {
+                    live.window.request_redraw();
+                }
+            }
+
+            WindowEvent::Focused(false) => {
+                if self.scene.pointer(PointerInput::Cancel) {
+                    live.window.request_redraw();
+                }
             }
 
             WindowEvent::KeyboardInput { event, .. } => {

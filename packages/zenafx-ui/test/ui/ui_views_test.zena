@@ -13,13 +13,36 @@ import {
   Text,
   TemplateInstance,
   Style,
+  When,
   Axis,
   Align,
+  Justify,
+  FlexWrap,
+  Position,
+  Overflow,
+  TextDecoration,
+  WhiteSpace,
+  TextOverflow,
+  Role,
+  Answer,
   rgb,
+  px,
+  auto,
   full,
+  checked,
+  disabled,
+  prefersDark,
+  useProp,
+  backgroundProp,
+  outlineWidthProp,
+  outlineColorProp,
+  platformAccentColor,
+  platformFocusRingColor,
+  colorSchemeDark,
   Toolbar,
   Button,
   TextInput,
+  blur,
 } from 'zenafx-ui';
 import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
 
@@ -110,6 +133,187 @@ let tests = suite(
         greater(m.quads as i32, 0);
         greater(m.glyphRuns as i32, 0);
 
+        // Role query finds Button & Toolbar
+        let buttons = host.findRole('button');
+        equal(buttons.length, 1);
+
+        host.unmount();
+      }
+    );
+  }
+);
+
+let phase1BoxStyle = Style {
+  width: px(120.0),
+  height: px(40.0),
+  minWidth: px(80.0),
+  maxWidth: px(200.0),
+  margin: { top: 10.0, left: 15.0 },
+  opacity: 0.75,
+  borderWidths: { top: 1.0, right: 2.0, bottom: 3.0, left: 4.0 },
+  borderColors: { top: rgb(1.0, 0.0, 0.0), right: rgb(0.0, 1.0, 0.0) },
+  cornerRadii: { topLeft: 4.0, bottomRight: 8.0 },
+  shadow: { offsetX: 0.0, offsetY: 2.0, blur: 6.0, spread: 0.0, color: rgb(0.0, 0.0, 0.0) },
+  outlineWidth: 2.0,
+  outlineOffset: 2.0,
+
+  useProp(outlineColorProp, platformFocusRingColor)
+  When(prefersDark) {
+    useProp(backgroundProp, platformAccentColor)
+  }
+};
+
+final class Phase1FeaturesDemo extends View {
+  @signal var isChecked: boolean = false;
+  var capturedUpCount: i32 = 0;
+  var cancelCount: i32 = 0;
+  var contextMenuCount: i32 = 0;
+  var focusCount: i32 = 0;
+  var blurCount: i32 = 0;
+  var lastShiftHeld: boolean = false;
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        width: full,
+        height: full,
+        axis: Axis.Column,
+        flexWrap: FlexWrap.NoWrap,
+        justify: Justify.Start,
+        align: Align.Stretch
+      },
+
+      Box {
+        style: phase1BoxStyle,
+        focusable: true,
+        role: Role.Checkbox,
+        ariaLabel: 'Enable alerts',
+        tags: $(if (this.isChecked) {
+          [checked];
+        } else {
+          [];
+        }),
+        onPointerDown: (e) => {
+          this.lastShiftHeld = e.modifiers.shift;
+          if (e.button == 0 as u8) {
+            return Answer.Capture;
+          }
+          return Answer.Pass;
+        },
+        onCapturedUp: (e) => {
+          this.capturedUpCount += 1;
+        },
+        onCancel: (e) => {
+          this.cancelCount += 1;
+        },
+        onContextMenu: (e) => {
+          this.contextMenuCount += 1;
+        },
+        onFocus: () => {
+          this.focusCount += 1;
+        },
+        onBlur: () => {
+          this.blurCount += 1;
+        },
+
+        Text('Target Box') {
+          style: Style {
+            textDecoration: TextDecoration.Underline,
+            letterSpacing: 0.5,
+            whiteSpace: WhiteSpace.NoWrap,
+            textOverflow: TextOverflow.Ellipsis,
+            color: rgb(0.1, 0.1, 0.1)
+          }
+        }
+      }
+
+      Box {
+        style: Style {
+          position: Position.Absolute,
+          top: px(120.0),
+          left: px(20.0),
+          width: px(100.0),
+          height: px(100.0),
+          overflow: Overflow.Scroll
+        },
+        Box {
+          style: Style { width: px(80.0), height: px(300.0), shrink: 0.0 },
+          Box {
+            style: Style { width: px(60.0), height: px(30.0), margin: { top: 220.0 } },
+            focusable: true,
+            role: Role.Button,
+            ariaLabel: 'Deep Focus Item',
+            Text('Deep') {}
+          }
+        }
+      }
+    };
+  }
+}
+
+let phase1Tests = suite(
+  'zenafx-ui Phase 1A/1B/1E',
+  () => {
+    test(
+      'layout/paint/events/focus/a11y/host-env work end-to-end through zenafx-ui',
+      async () => {
+        let view = new Phase1FeaturesDemo();
+        let host = await TestHost.mount(
+          view,
+          { width: 640 as u32, height: 360 as u32 }
+        );
+
+        // Role + margin placement check: checkbox should start at (15, 10) size 120x40
+        let checkboxes = host.findRole('checkbox');
+        equal(checkboxes.length, 1);
+        equal(checkboxes[0].x as i32, 15);
+        equal(checkboxes[0].y as i32, 10);
+        equal(checkboxes[0].width as i32, 120);
+        equal(checkboxes[0].height as i32, 40);
+
+        // Pointer down with shift modifier -> captures -> pointer up outside triggers onCapturedUp
+        host.setModifiers({ shift: true });
+        await host.pointerDown(30.0, 20.0, 0 as u8);
+        isTrue(view.lastShiftHeld);
+        host.setModifiers({});
+        await host.pointerUp(500.0, 300.0, 0 as u8);
+        equal(view.capturedUpCount, 1);
+
+        // Pointer down + pointerCancel triggers onCancel
+        await host.pointerDown(30.0, 20.0, 0 as u8);
+        await host.pointerCancel();
+        equal(view.cancelCount, 1);
+
+        // Right click (button 2) triggers onContextMenu
+        await host.pointerDown(30.0, 20.0, 2 as u8);
+        await host.pointerUp(30.0, 20.0, 2 as u8);
+        equal(view.contextMenuCount, 1);
+
+        // Blur first, then test programmatic focus & blur trigger onFocus / onBlur
+        blur();
+        await host.settle();
+        let beforeFocus = view.focusCount;
+        let beforeBlur = view.blurCount;
+        isTrue(view.focusAt(1 as u32));
+        await host.settle();
+        equal(view.focusCount, beforeFocus + 1);
+        blur();
+        await host.settle();
+        equal(view.blurCount, beforeBlur + 1);
+
+        // Checked state tag & semantics appear in inspectJson
+        view.isChecked = true;
+        await host.settle();
+        let json = host.inspectJson();
+        isTrue(json.contains('"role":"checkbox"'));
+        isTrue(json.contains('"name":"Enable alerts"'));
+        isTrue(json.contains('"checked"'));
+
+        // Host env switch (prefersDark) applies theme accent rule cleanly
+        host.setEnv(true, false, false, 1.25 as f32);
+        await host.settle();
+        isTrue(host.metrics().quads > 0 as u32);
+
         host.unmount();
       }
     );
@@ -117,5 +321,5 @@ let tests = suite(
 );
 
 export async function main(): Future<void> {
-  await runUiTests([tests]);
+  await runUiTests([tests, phase1Tests]);
 }
