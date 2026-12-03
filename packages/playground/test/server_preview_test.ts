@@ -267,4 +267,158 @@ export async function main(): Future<void> {
       (globalThis as any).Worker = originalWorker;
     }
   });
+
+  test('serves files from /work over worker vfs-req RPC and picks up live edits', async () => {
+    const stdlib = STDLIB_FILES as Record<string, string>;
+    const compiler = await createCompiler({
+      target: 'zena-component',
+      stdlibUrl: null,
+      readFile: createVirtualFileReader(stdlib),
+      listDir: createVirtualDirReader(stdlib),
+    });
+
+    const source = `
+import { App, Router } from 'zena:http';
+import { readFile } from 'zena:fs';
+
+export async function main(): Future<void> {
+  let app = new App();
+  let router = new Router();
+  router.get('/styles.css', async (_req, res) => {
+    res.setHeader('content-type', 'text/css; charset=utf-8');
+    res.body = await readFile('styles.css');
+  });
+  app.use(router.routes());
+  let server = await app.listen(3000 as u16);
+  await server.done;
+}
+`;
+    const bytes = await compiler.compileToComponent('main.zena', source, {
+      target: 'zena-component',
+    });
+    assert.ok(bytes);
+
+    const runtimeUrl = new URL(
+      relative(
+        __dirname,
+        resolve(repoRoot, 'packages/zenafx-web/src/index.js'),
+      ),
+      import.meta.url,
+    ).href;
+    const workerUrl = new URL(
+      relative(
+        __dirname,
+        resolve(repoRoot, 'packages/zenafx-web/src/cli-worker.js'),
+      ),
+      import.meta.url,
+    ).href;
+    const [runtime, workerMod] = await Promise.all([
+      import(runtimeUrl) as Promise<{
+        HttpServerRegistry: new () => any;
+        MemoryFileSystem: new (initial?: Record<string, string>) => any;
+        createWorkerHttpBridge: (port: any, registry: any) => any;
+      }>,
+      import(workerUrl) as Promise<{attachCliWorkerPort: (port: any) => void}>,
+    ]);
+
+    const channel = new MessageChannel();
+    workerMod.attachCliWorkerPort(channel.port2);
+    const hostPort = channel.port1;
+
+    const registry = new runtime.HttpServerRegistry();
+    const workFs = new runtime.MemoryFileSystem({
+      '/work/styles.css': 'body { color: #111; }',
+    });
+    const bridge = runtime.createWorkerHttpBridge(hostPort, registry);
+
+    const portReady = new Promise<number>((resolvePort) => {
+      const unsub = registry.onChange((ports: number[]) => {
+        if (ports.length > 0) {
+          unsub();
+          resolvePort(ports[0]);
+        }
+      });
+    });
+
+    hostPort.onmessage = async (ev: MessageEvent) => {
+      const msg = ev.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (bridge.handleMessage(msg)) return;
+      if (msg.type === 'vfs-req') {
+        try {
+          let value: unknown = null;
+          if (msg.op === 'stat') value = await workFs.stat(msg.args[0]);
+          else if (msg.op === 'readDir')
+            value = await workFs.readDir(msg.args[0]);
+          else if (msg.op === 'readFile')
+            value = await workFs.readFile(msg.args[0]);
+          hostPort.postMessage({
+            type: 'vfs-res',
+            reqId: msg.reqId,
+            ok: true,
+            value,
+          });
+        } catch (err: any) {
+          hostPort.postMessage({
+            type: 'vfs-res',
+            reqId: msg.reqId,
+            ok: false,
+            code: typeof err?.code === 'number' ? err.code : 29,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    };
+    hostPort.start();
+    channel.port2.start();
+
+    hostPort.postMessage({
+      type: 'start',
+      wasmBytes: bytes,
+      options: {
+        args: ['server'],
+        env: [['PWD', '/work']],
+        mounts: [
+          {mountIndex: 0, guestPath: '.', rootPath: '/work', readOnly: false},
+          {
+            mountIndex: 1,
+            guestPath: '/work',
+            rootPath: '/work',
+            readOnly: false,
+          },
+        ],
+        allowHttp: true,
+      },
+    });
+
+    try {
+      const port = await portReady;
+      const res1 = await registry.dispatch(port, {
+        method: 'GET',
+        pathWithQuery: '/styles.css',
+      });
+      assert.equal(res1.status, 200);
+      assert.equal(
+        new TextDecoder().decode(res1.body),
+        'body { color: #111; }',
+      );
+
+      // Live update to styles.css is visible on the next request without restart.
+      workFs.writeFileSync('/work/styles.css', 'body { color: #2563eb; }');
+      const res2 = await registry.dispatch(port, {
+        method: 'GET',
+        pathWithQuery: '/styles.css',
+      });
+      assert.equal(res2.status, 200);
+      assert.equal(
+        new TextDecoder().decode(res2.body),
+        'body { color: #2563eb; }',
+      );
+    } finally {
+      hostPort.postMessage({type: 'stop'});
+      bridge.dispose();
+      hostPort.close();
+      channel.port2.close();
+    }
+  });
 });
