@@ -118,10 +118,106 @@ interface render {
     style: text-style,
   }
 
+  type image-id = u32;
+
+  record point {
+    x: f32,
+    y: f32,
+  }
+
+  record quad-curve {
+    cx: f32,
+    cy: f32,
+    x: f32,
+    y: f32,
+  }
+
+  record cubic-curve {
+    c1x: f32,
+    c1y: f32,
+    c2x: f32,
+    c2y: f32,
+    x: f32,
+    y: f32,
+  }
+
+  variant path-cmd {
+    move-to(point),
+    line-to(point),
+    quad-to(quad-curve),
+    cubic-to(cubic-curve),
+    close,
+  }
+
+  variant path-data {
+    commands(list<path-cmd>),
+    svg(string),
+  }
+
+  enum fill-rule {
+    non-zero,
+    even-odd,
+  }
+
+  enum line-cap {
+    butt,
+    round,
+    square,
+  }
+
+  enum line-join {
+    miter,
+    round,
+    bevel,
+  }
+
+  variant vector-paint {
+    current-color(f32),
+    solid(color),
+  }
+
+  record vector-stroke {
+    paint: vector-paint,
+    width: f32,
+    line-cap: line-cap,
+    line-join: line-join,
+  }
+
+  record vector-layer {
+    path: path-data,
+    fill: option<vector-paint>,
+    stroke: option<vector-stroke>,
+    fill-rule: fill-rule,
+  }
+
+  record vector-graphic {
+    view-box: rect,
+    layers: list<vector-layer>,
+    color: color,
+    opacity: f32,
+  }
+
+  enum image-fit {
+    contain,
+    cover,
+    fill,
+    none,
+  }
+
+  record image-content {
+    image: image-id,
+    fit: image-fit,
+    opacity: f32,
+    corner-radius: f32,
+    corner-radii: option<corners>,
+  }
+
   variant node-style {
     nothing,
     fill(box-style),
     text(text-content),
+    vector(vector-graphic),
+    image(image-content),
   }
 
   variant length {
@@ -444,6 +540,130 @@ interface render {
     states: a11y-states,
   }
 
+  enum overlay-tier {
+    drawer,
+    dialog,
+    popover,
+    menu,
+    toast,
+    tooltip,
+  }
+
+  enum placement {
+    top-start,
+    top-center,
+    top-end,
+    bottom-start,
+    bottom-center,
+    bottom-end,
+    left-start,
+    left-center,
+    left-end,
+    right-start,
+    right-center,
+    right-end,
+  }
+
+  record overlay-anchor {
+    target: render-id,
+    placement: placement,
+    main-offset: f32,
+    cross-offset: f32,
+    flip: bool,
+    shift: bool,
+  }
+
+  record overlay-spec {
+    tier: overlay-tier,
+    anchor: option<overlay-anchor>,
+    modal: bool,
+    scrim-color: option<color>,
+    dismiss-on-outside: bool,
+    dismiss-on-escape: bool,
+  }
+
+  record overlay-op {
+    id: render-id,
+    overlay: option<overlay-spec>,
+  }
+
+  enum overlay-dismiss-reason {
+    outside-click,
+    escape,
+  }
+
+  record overlay-dismiss {
+    id: render-id,
+    reason: overlay-dismiss-reason,
+  }
+
+  record text-range {
+    start: u32,
+    end: u32,
+  }
+
+  enum caret-style {
+    bar,
+    block,
+    underline,
+  }
+
+  record text-caret {
+    offset: u32,
+    style: caret-style,
+    color: color,
+  }
+
+  record text-span {
+    start: u32,
+    end: u32,
+    color: option<color>,
+    weight: option<u16>,
+    italic: option<bool>,
+    font-family: option<string>,
+    underline: option<bool>,
+    strikethrough: option<bool>,
+  }
+
+  enum decoration-underline {
+    none,
+    solid,
+    dashed,
+    wavy,
+  }
+
+  enum decoration-layer {
+    behind-text,
+    over-text,
+  }
+
+  record range-decoration {
+    start: u32,
+    end: u32,
+    background: option<color>,
+    border-color: option<color>,
+    border-width: f32,
+    corner-radius: f32,
+    underline-style: decoration-underline,
+    underline-color: option<color>,
+    layer: decoration-layer,
+  }
+
+  record text-spans-op {
+    id: render-id,
+    spans: list<text-span>,
+  }
+
+  record text-decorations-op {
+    id: render-id,
+    decorations: list<range-decoration>,
+  }
+
+  record text-carets-op {
+    id: render-id,
+    carets: list<text-caret>,
+  }
+
   variant render-op {
     create(create-op),
     remove(render-id),
@@ -459,6 +679,10 @@ interface render {
     set-watched(watched-op),
     set-semantics(semantics-op),
     set-states(states-op),
+    set-overlay(overlay-op),
+    set-text-spans(text-spans-op),
+    set-text-decorations(text-decorations-op),
+    set-text-carets(text-carets-op),
   }
 
   record node-size {
@@ -484,10 +708,20 @@ interface render {
     sizes-changed(list<node-size>),
     scroll-changed(list<node-scroll>),
     env-changed(host-env),
+    overlay-dismissed(overlay-dismiss),
   }
 
   /// Apply a batch of flat render-tree mutations in order.
   apply: func(ops: list<render-op>);
+
+  /// Decode PNG, JPEG, or WebP image bytes into a retained RGBA texture handle.
+  create-image: func(bytes: list<u8>) -> result<image-id, string>;
+
+  /// Release a retained image handle.
+  drop-image: func(id: image-id);
+
+  /// Query the pixel dimensions of a retained image handle, if valid.
+  image-size: func(id: image-id) -> option<size>;
 
   /// Query the current selection in an editable text render node.
   selection: func(id: render-id) -> option<text-selection>;
@@ -508,4 +742,19 @@ interface render {
 
   /// Last solved bounding box of `id` in window coordinates, if placed.
   bounds: func(id: render-id) -> option<rect>;
+
+  /// UTF-8 byte index in a text/flow node nearest local `(x, y)`.
+  text-index-at: func(id: render-id, x: f32, y: f32) -> u32;
+
+  /// Caret bounding rectangle in a text/flow node's local coordinates.
+  text-caret-rect: func(id: render-id, offset: u32) -> option<rect>;
+
+  /// Per-line rectangles covering `[start, end)` in a text/flow node's local coordinates.
+  text-range-rects: func(id: render-id, start: u32, end: u32) -> list<rect>;
+
+  /// Move `offset` vertically by `delta` visual lines, preserving `preferred-x`.
+  text-move-line: func(id: render-id, offset: u32, delta: s32, preferred-x: option<f32>) -> u32;
+
+  /// Word byte range surrounding `offset`.
+  text-word-bounds: func(id: render-id, offset: u32) -> text-range;
 }

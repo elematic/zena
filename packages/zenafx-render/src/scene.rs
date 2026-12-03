@@ -30,8 +30,9 @@ use super::events::{
 use super::layout::{Placed, measure_text, place_with};
 use super::text::TextEngine;
 use super::types::{
-    BoxStyle, ClipRect, Color, Command, Content, Flex, Glyphs, Layout, Length, Measured,
-    Node as FlatNode, Overflow, OwnBox, Quad, Rect, Semantics, Size, TextStyle,
+    BoxStyle, ClipRect, Color, Command, Content, Flex, Glyphs, ImageContent, Layout, Length,
+    Measured, Node as FlatNode, Overflow, OwnBox, Quad, Rect, Semantics, Size, TextStyle,
+    VectorGraphic,
 };
 
 /// A node of the retained tree, as a component sends it.
@@ -54,6 +55,10 @@ pub enum NodeStyle {
     Fill(BoxStyle),
     #[cfg_attr(feature = "wasmtime", component(name = "text"))]
     Text(TextContent),
+    #[cfg_attr(feature = "wasmtime", component(name = "vector"))]
+    Vector(VectorGraphic),
+    #[cfg_attr(feature = "wasmtime", component(name = "image"))]
+    Image(ImageContent),
 }
 
 /// One node of a template, as a component describes it.
@@ -150,6 +155,10 @@ pub enum BindingValue {
     Layout(Layout),
     #[cfg_attr(feature = "wasmtime", component(name = "semantics"))]
     Semantics(Option<Semantics>),
+    #[cfg_attr(feature = "wasmtime", component(name = "vector"))]
+    Vector(VectorGraphic),
+    #[cfg_attr(feature = "wasmtime", component(name = "image"))]
+    Image(ImageContent),
 }
 
 /// One hole and what to put in it.
@@ -1182,6 +1191,12 @@ impl Scene {
             }
             (BindingTarget::Style, BindingValue::Style(style)) => {
                 held.style = NodeStyle::Fill(*style);
+            }
+            (BindingTarget::Style, BindingValue::Vector(vector)) => {
+                held.style = NodeStyle::Vector(vector.clone());
+            }
+            (BindingTarget::Style, BindingValue::Image(image)) => {
+                held.style = NodeStyle::Image(*image);
             }
             (BindingTarget::Style, BindingValue::TextStyle(style)) => {
                 if let NodeStyle::Text(text_content) = &mut held.style {
@@ -2940,6 +2955,12 @@ fn apply(node: &mut NodeDef, target: BindingTarget, value: &BindingValue) {
         }
         (BindingTarget::Style, BindingValue::Style(style)) => {
             node.style = NodeStyle::Fill(*style);
+        }
+        (BindingTarget::Style, BindingValue::Vector(vector)) => {
+            node.style = NodeStyle::Vector(vector.clone());
+        }
+        (BindingTarget::Style, BindingValue::Image(image)) => {
+            node.style = NodeStyle::Image(*image);
         }
         (BindingTarget::Style, BindingValue::TextStyle(style)) => {
             if let NodeStyle::Text(held) = &mut node.style {

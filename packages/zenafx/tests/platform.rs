@@ -14,9 +14,13 @@ use zenafx_render::scene::{
     Binding, BindingTarget, BindingValue, Cursor, NodeDef, NodeStyle, TextContent,
 };
 use zenafx_render::types::{
-    A11yStates, Align, Axis, BoxStyle, Color, Command, Edges, Flex, Justify, Layout, Length,
-    LiveRegion, OwnBox, Quad, Rect, Role, Semantics, Size, TextStyle,
+    A11yStates, Align, Axis, BoxStyle, CaretStyle, Color, Command, DecorationLayer,
+    DecorationUnderline, Edges, FillRule, Flex, ImageContent, ImageFit, Justify, Layout, Length,
+    LiveRegion, OverlayDismissReason, OverlayTier, OwnBox, PathData, Placement, Quad,
+    RangeDecoration, Rect, Role, Semantics, Size, TextCaret, TextRange, TextSpan, TextStyle,
+    VectorGraphic, VectorLayer, VectorPaint,
 };
+use zenafx::loader::platform::{PlatformOverlayAnchor, PlatformOverlaySpec};
 
 fn platform() -> PlatformRuntime {
     let wasm = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("out/platform.wasm");
@@ -521,4 +525,246 @@ fn focus_blur_semantics_modifiers_and_pointer_cancel() {
     let (cancel_deliveries, _) = rt.pointer(PointerInput::Cancel).unwrap();
     assert_eq!(cancel_deliveries.len(), 1);
     assert_eq!(cancel_deliveries[0].calls[0].event.kind, PointerKind::Cancel);
+}
+
+#[test]
+fn vector_image_overlay_and_text_extensions_through_platform() {
+    let mut rt = platform();
+    let root = rt.root().unwrap();
+    let vp = Size {
+        width: 400.0,
+        height: 300.0,
+    };
+
+    // Minimal valid 1x1 RGBA PNG.
+    let png: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let img_id = rt.create_image(png).unwrap().expect("1x1 png");
+    assert_eq!(
+        rt.image_size(img_id).unwrap(),
+        Some(Size {
+            width: 1.0,
+            height: 1.0
+        })
+    );
+
+    let vec_style = NodeStyle::Vector(VectorGraphic {
+        view_box: Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 24.0,
+            height: 24.0,
+        },
+        layers: vec![VectorLayer {
+            path: PathData::Svg("M 0 0 L 24 0 L 24 24 Z".to_owned()),
+            fill: Some(VectorPaint::CurrentColor(1.0)),
+            stroke: None,
+            fill_rule: FillRule::NonZero,
+        }],
+        color: Color::rgb(0.2, 0.4, 0.8),
+        opacity: 1.0,
+    });
+    let img_style = NodeStyle::Image(ImageContent {
+        image: img_id,
+        fit: ImageFit::Contain,
+        opacity: 1.0,
+        corner_radius: 4.0,
+        corner_radii: None,
+    });
+
+    rt.render(
+        root,
+        TemplateRef::Fresh(TemplateDef {
+            id: 10,
+            nodes: vec![
+                NodeDef {
+                    own_box: OwnBox {
+                        width: Length::Px(400.0),
+                        height: Length::Px(300.0),
+                        ..OwnBox::default()
+                    },
+                    layout: Layout::Flex(Flex {
+                        axis: Axis::Column,
+                        justify_content: Justify::Start,
+                        align_items: Align::Start,
+                        gap: 8.0,
+                        ..Flex::default()
+                    }),
+                    style: NodeStyle::Nothing,
+                    first_child: 1,
+                    child_count: 3,
+                    is_slot: false,
+                    cursor: None,
+                    focusable: false,
+                    editable: false,
+                    unselectable: false,
+                    semantics: None,
+                },
+                NodeDef {
+                    own_box: OwnBox::default(),
+                    layout: Layout::Flex(Flex::default()),
+                    style: vec_style,
+                    first_child: 0,
+                    child_count: 0,
+                    is_slot: false,
+                    cursor: None,
+                    focusable: false,
+                    editable: false,
+                    unselectable: false,
+                    semantics: None,
+                },
+                NodeDef {
+                    own_box: OwnBox::default(),
+                    layout: Layout::Flex(Flex::default()),
+                    style: img_style,
+                    first_child: 0,
+                    child_count: 0,
+                    is_slot: false,
+                    cursor: None,
+                    focusable: false,
+                    editable: false,
+                    unselectable: false,
+                    semantics: None,
+                },
+                text_node("hello world"),
+            ],
+            bindings: vec![],
+        }),
+        vec![],
+    )
+    .unwrap();
+
+    assert!(rt.set_text_spans(
+        root,
+        3,
+        vec![TextSpan {
+            start: 6,
+            end: 11,
+            color: Some(Color::rgb(0.9, 0.2, 0.2)),
+            weight: Some(700),
+            italic: None,
+            font_family: None,
+            underline: Some(true),
+            strikethrough: None,
+        }],
+    ).unwrap());
+    assert!(rt.set_text_decorations(
+        root,
+        3,
+        vec![RangeDecoration {
+            start: 0,
+            end: 5,
+            background: Some(Color::rgba(0.1, 0.5, 0.9, 0.2)),
+            border_color: None,
+            border_width: 0.0,
+            corner_radius: 2.0,
+            underline_style: DecorationUnderline::Wavy,
+            underline_color: Some(Color::rgb(0.9, 0.1, 0.1)),
+            layer: DecorationLayer::BehindText,
+        }],
+    ).unwrap());
+    assert!(rt.set_text_carets(
+        root,
+        3,
+        vec![TextCaret {
+            offset: 2,
+            style: CaretStyle::Underline,
+            color: Color::rgb(0.0, 0.7, 0.3),
+        }],
+    ).unwrap());
+
+    let ov = rt.create_node().unwrap();
+    rt.render(
+        ov,
+        TemplateRef::Fresh(TemplateDef {
+            id: 11,
+            nodes: vec![NodeDef {
+                own_box: OwnBox {
+                    width: Length::Px(100.0),
+                    height: Length::Px(40.0),
+                    ..OwnBox::default()
+                },
+                layout: Layout::Flex(Flex::default()),
+                style: NodeStyle::Fill(BoxStyle {
+                    background: Some(Color::rgb(0.2, 0.2, 0.2)),
+                    opacity: 1.0,
+                    ..BoxStyle::default()
+                }),
+                first_child: 0,
+                child_count: 0,
+                is_slot: false,
+                cursor: None,
+                focusable: false,
+                editable: false,
+                unselectable: false,
+                semantics: None,
+            }],
+            bindings: vec![],
+        }),
+        vec![],
+    )
+    .unwrap();
+    assert!(rt.show_overlay(
+        ov,
+        PlatformOverlaySpec {
+            tier: OverlayTier::Popover,
+            anchor: Some(PlatformOverlayAnchor {
+                node: root,
+                target: 1,
+                placement: Placement::BottomStart,
+                main_offset: 4.0,
+                cross_offset: 0.0,
+                flip: true,
+                shift: true,
+            }),
+            modal: true,
+            scrim_color: Some(Color::rgba(0.0, 0.0, 0.0, 0.4)),
+            dismiss_on_outside: true,
+            dismiss_on_escape: true,
+        },
+    ).unwrap());
+
+    let cmds = rt.draw(vp).unwrap();
+    let vec_cmd = cmds.iter().find_map(|c| match c {
+        Command::Vector(v) => Some(v),
+        _ => None,
+    }).expect("expected Command::Vector");
+    assert_eq!(vec_cmd.layers.len(), 1);
+    assert_eq!(vec_cmd.layers[0].fill, Some(VectorPaint::CurrentColor(1.0)));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Image(_))));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Decoration(_))));
+    assert_eq!(rt.text_word_bounds(root, 3, 1).unwrap(), TextRange { start: 0, end: 5 });
+    assert!(!rt.text_range_rects(root, 3, 0, 5).unwrap().is_empty());
+
+    // Outside click + Escape dismissals surface through take_overlay_dismissals
+    let _ = rt.pointer(PointerInput::Button {
+        x: 350.0,
+        y: 250.0,
+        button: 0,
+        down: true,
+    }).unwrap();
+    let d1 = rt.take_overlay_dismissals().unwrap();
+    assert_eq!(d1.len(), 1);
+    assert_eq!(d1[0].reason, OverlayDismissReason::OutsideClick);
+
+    let _ = rt.route_key(&zenafx_render::events::KeyEvent {
+        key: "Escape".to_owned(),
+        code: "Escape".to_owned(),
+        text: None,
+        down: true,
+        repeat: false,
+        modifiers: Modifiers::default(),
+    }).unwrap();
+    let d2 = rt.take_overlay_dismissals().unwrap();
+    assert_eq!(d2.len(), 1);
+    assert_eq!(d2[0].reason, OverlayDismissReason::Escape);
+
+    assert!(rt.hide_overlay(ov).unwrap());
+    rt.drop_image(img_id).unwrap();
+    assert_eq!(rt.image_size(img_id).unwrap(), None);
 }

@@ -12,19 +12,27 @@ import {extractCoreModules} from './component-parser.js';
 import {
   copyBindingsTo,
   copyBindingUpdatesTo,
+  copyBytesTo,
   copyConditionsTo,
   copyDeclarationsTo,
   copyNodeDefsTo,
+  copyRangeDecorationsTo,
   copyRulesTo,
+  copyTextCaretsTo,
+  copyTextSpansTo,
   copyU32ListTo,
   readDeliveriesFromPlatform,
+  readOverlayDismissalsFromPlatform,
   readU32ListFromPlatform,
   readWatcherUpdatesFromPlatform,
   snapshotOptStyleValue,
   transcodeRenderOps,
+  transcodeShowOverlayArgs,
   writeCoreEventsToPlatform,
   writeSnapshottedOptStyleValue,
 } from './cabi.js';
+
+const textEncoder = new TextEncoder();
 
 /**
  * A compiled `platform.wasm` component, reusable across many scene instances.
@@ -136,6 +144,96 @@ export class PlatformModule {
       },
       focus: (hasId, rid) => {
         engine.coreFocus(hasId !== 0 ? rid : null);
+      },
+      'create-image': (bytesPtr, bytesLen, retptr) => {
+        const slice =
+          bytesLen > 0
+            ? new Uint8Array(
+                memory.buffer,
+                bytesPtr >>> 0,
+                bytesLen >>> 0,
+              ).slice()
+            : new Uint8Array(0);
+        const res = engine.coreCreateImage(slice);
+        if (res.ok) {
+          const view = new DataView(memory.buffer);
+          view.setUint8(retptr, 0);
+          view.setUint32(retptr + 4, res.value >>> 0, true);
+        } else {
+          const errBytes = textEncoder.encode(res.error);
+          const errPtr =
+            errBytes.length > 0 ? realloc(0, 0, 1, errBytes.length) >>> 0 : 0;
+          if (errBytes.length > 0) {
+            new Uint8Array(memory.buffer, errPtr, errBytes.length).set(
+              errBytes,
+            );
+          }
+          const view = new DataView(memory.buffer);
+          view.setUint8(retptr, 1);
+          view.setUint32(retptr + 4, errPtr, true);
+          view.setUint32(retptr + 8, errBytes.length, true);
+        }
+      },
+      'drop-image': (id) => {
+        engine.coreDropImage(id >>> 0);
+      },
+      'image-size': (id, retptr) => {
+        const sz = engine.coreImageSize(id >>> 0);
+        const view = new DataView(memory.buffer);
+        if (sz === null) {
+          view.setUint8(retptr, 0);
+        } else {
+          view.setUint8(retptr, 1);
+          view.setFloat32(retptr + 4, sz.width, true);
+          view.setFloat32(retptr + 8, sz.height, true);
+        }
+      },
+      'text-index-at': (rid, x, y) => engine.coreTextIndexAt(rid >>> 0, x, y),
+      'text-caret-rect': (rid, offset, retptr) => {
+        const rect = engine.coreTextCaretRect(rid >>> 0, offset >>> 0);
+        const view = new DataView(memory.buffer);
+        if (rect === null) {
+          view.setUint8(retptr, 0);
+        } else {
+          view.setUint8(retptr, 1);
+          view.setFloat32(retptr + 4, rect.x, true);
+          view.setFloat32(retptr + 8, rect.y, true);
+          view.setFloat32(retptr + 12, rect.width, true);
+          view.setFloat32(retptr + 16, rect.height, true);
+        }
+      },
+      'text-range-rects': (rid, start, end, retptr) => {
+        const rects = engine.coreTextRangeRects(
+          rid >>> 0,
+          start >>> 0,
+          end >>> 0,
+        );
+        const byteLen = rects.length * 16;
+        const listPtr = byteLen > 0 ? realloc(0, 0, 4, byteLen) >>> 0 : 0;
+        const view = new DataView(memory.buffer);
+        for (let i = 0; i < rects.length; i++) {
+          const r = rects[i];
+          const o = listPtr + i * 16;
+          view.setFloat32(o, r.x, true);
+          view.setFloat32(o + 4, r.y, true);
+          view.setFloat32(o + 8, r.width, true);
+          view.setFloat32(o + 12, r.height, true);
+        }
+        view.setUint32(retptr, listPtr, true);
+        view.setUint32(retptr + 4, rects.length, true);
+      },
+      'text-move-line': (rid, offset, delta, hasPref, prefX) =>
+        engine.coreTextMoveLine(
+          rid >>> 0,
+          offset >>> 0,
+          delta | 0,
+          hasPref !== 0 ? prefX : null,
+        ),
+      'text-word-bounds': (rid, offset, retptr) => {
+        const range = engine.coreTextWordBounds(rid >>> 0, offset >>> 0);
+        const view = new DataView(memory.buffer);
+        view.setUint32(retptr, range.start >>> 0, true);
+        view.setUint32(retptr + 4, range.end >>> 0, true);
       },
     };
 
@@ -364,6 +462,219 @@ export class PlatformRuntime {
 
   blur() {
     this.#exports.blur();
+  }
+
+  createImageFromGuest(guestMemory, guestRealloc, bytesPtr, bytesLen, retptr) {
+    const copied = copyBytesTo(
+      guestMemory,
+      bytesPtr,
+      bytesLen,
+      this.#memory,
+      this.#realloc,
+    );
+    const pRet = this.#exports.createImage_export_sync$componentLift(
+      copied.ptr,
+      copied.len,
+    );
+    const pView = new DataView(this.#memory.buffer);
+    const tag = pView.getUint8(pRet);
+    if (tag === 0) {
+      const id = pView.getUint32(pRet + 4, true);
+      this.#postReturn(pRet);
+      const gView = new DataView(guestMemory.buffer);
+      gView.setUint8(retptr, 0);
+      gView.setUint32(retptr + 4, id, true);
+    } else {
+      const errPtr = pView.getUint32(pRet + 4, true);
+      const errLen = pView.getUint32(pRet + 8, true);
+      const errSlice =
+        errLen > 0
+          ? new Uint8Array(this.#memory.buffer, errPtr, errLen).slice()
+          : new Uint8Array(0);
+      this.#postReturn(pRet);
+      const gErrPtr =
+        errSlice.length > 0 ? guestRealloc(0, 0, 1, errSlice.length) >>> 0 : 0;
+      if (errSlice.length > 0) {
+        new Uint8Array(guestMemory.buffer, gErrPtr, errSlice.length).set(
+          errSlice,
+        );
+      }
+      const gView = new DataView(guestMemory.buffer);
+      gView.setUint8(retptr, 1);
+      gView.setUint32(retptr + 4, gErrPtr, true);
+      gView.setUint32(retptr + 8, errSlice.length, true);
+    }
+  }
+
+  dropImage(id) {
+    this.#exports.dropImage(id >>> 0);
+  }
+
+  imageSize(id) {
+    const retptr = this.#exports.imageSize_export_sync$componentLift(id >>> 0);
+    const view = new DataView(this.#memory.buffer);
+    const has = view.getUint8(retptr) !== 0;
+    const sz = has
+      ? {
+          width: view.getFloat32(retptr + 4, true),
+          height: view.getFloat32(retptr + 8, true),
+        }
+      : null;
+    this.#postReturn(retptr);
+    return sz;
+  }
+
+  showOverlayFromGuest(guestMemory, argsPtr) {
+    const {node, ptr} = transcodeShowOverlayArgs(
+      guestMemory,
+      argsPtr,
+      this.#memory,
+      this.#realloc,
+    );
+    const ok = this.#exports.showOverlay_export_sync$componentLift(ptr) !== 0;
+    return {node, ok};
+  }
+
+  hideOverlay(node) {
+    return this.#exports.hideOverlay(node >>> 0) !== 0;
+  }
+
+  takeOverlayDismissals() {
+    const retptr =
+      this.#exports.takeOverlayDismissals_export_sync$componentLift();
+    const dismissals = readOverlayDismissalsFromPlatform(this.#memory, retptr);
+    this.#postReturn(retptr);
+    return dismissals;
+  }
+
+  setTextSpansFromGuest(guestMemory, node, target, spansPtr, spansLen) {
+    const spans = copyTextSpansTo(
+      guestMemory,
+      spansPtr,
+      spansLen,
+      this.#memory,
+      this.#realloc,
+    );
+    return (
+      this.#exports.setTextSpans_export_sync$componentLift(
+        node >>> 0,
+        target >>> 0,
+        spans.ptr,
+        spans.len,
+      ) !== 0
+    );
+  }
+
+  setTextDecorationsFromGuest(guestMemory, node, target, decosPtr, decosLen) {
+    const decos = copyRangeDecorationsTo(
+      guestMemory,
+      decosPtr,
+      decosLen,
+      this.#memory,
+      this.#realloc,
+    );
+    return (
+      this.#exports.setTextDecorations_export_sync$componentLift(
+        node >>> 0,
+        target >>> 0,
+        decos.ptr,
+        decos.len,
+      ) !== 0
+    );
+  }
+
+  setTextCaretsFromGuest(guestMemory, node, target, caretsPtr, caretsLen) {
+    const carets = copyTextCaretsTo(
+      guestMemory,
+      caretsPtr,
+      caretsLen,
+      this.#memory,
+      this.#realloc,
+    );
+    return (
+      this.#exports.setTextCarets_export_sync$componentLift(
+        node >>> 0,
+        target >>> 0,
+        carets.ptr,
+        carets.len,
+      ) !== 0
+    );
+  }
+
+  textIndexAt(node, target, x, y) {
+    return this.#exports.textIndexAt(node >>> 0, target >>> 0, x, y) >>> 0;
+  }
+
+  textCaretRect(node, target, offset) {
+    const retptr = this.#exports.textCaretRect_export_sync$componentLift(
+      node >>> 0,
+      target >>> 0,
+      offset >>> 0,
+    );
+    const view = new DataView(this.#memory.buffer);
+    const has = view.getUint8(retptr) !== 0;
+    const rect = has
+      ? {
+          x: view.getFloat32(retptr + 4, true),
+          y: view.getFloat32(retptr + 8, true),
+          width: view.getFloat32(retptr + 12, true),
+          height: view.getFloat32(retptr + 16, true),
+        }
+      : null;
+    this.#postReturn(retptr);
+    return rect;
+  }
+
+  textRangeRects(node, target, start, end) {
+    const retptr = this.#exports.textRangeRects_export_sync$componentLift(
+      node >>> 0,
+      target >>> 0,
+      start >>> 0,
+      end >>> 0,
+    );
+    const view = new DataView(this.#memory.buffer);
+    const ptr = view.getUint32(retptr, true);
+    const len = view.getUint32(retptr + 4, true);
+    const rects = new Array(len);
+    for (let i = 0; i < len; i++) {
+      const o = ptr + i * 16;
+      rects[i] = {
+        x: view.getFloat32(o, true),
+        y: view.getFloat32(o + 4, true),
+        width: view.getFloat32(o + 8, true),
+        height: view.getFloat32(o + 12, true),
+      };
+    }
+    this.#postReturn(retptr);
+    return rects;
+  }
+
+  textMoveLine(node, target, offset, delta, hasPref, prefX) {
+    return (
+      this.#exports.textMoveLine_export_sync$componentLift(
+        node >>> 0,
+        target >>> 0,
+        offset >>> 0,
+        delta | 0,
+        hasPref ? 1 : 0,
+        prefX,
+      ) >>> 0
+    );
+  }
+
+  textWordBounds(node, target, offset) {
+    const retptr = this.#exports.textWordBounds_export_sync$componentLift(
+      node >>> 0,
+      target >>> 0,
+      offset >>> 0,
+    );
+    const view = new DataView(this.#memory.buffer);
+    const range = {
+      start: view.getUint32(retptr, true),
+      end: view.getUint32(retptr + 4, true),
+    };
+    this.#postReturn(retptr);
+    return range;
   }
 
   // --------------------------------------------------------------------------
@@ -718,9 +1029,15 @@ export class PlatformRuntime {
   }
 
   noticeAndRouteKey(event) {
-    const {defaultAction, focused} = this.#engine.coreNoticeKey(event);
+    const {
+      defaultAction,
+      focused,
+      dirty: keyDirty,
+      events,
+    } = this.#engine.coreNoticeKey(event);
+    const restyled = this.onCoreEvents(events);
     const listeners = this.routeKey(focused);
-    let dirty = this.#engine.isDirty();
+    let dirty = restyled || keyDirty || this.#engine.isDirty();
     if (listeners.length === 0 && defaultAction !== 0) {
       dirty = this.actOnKeyDefault(defaultAction) || dirty;
     }

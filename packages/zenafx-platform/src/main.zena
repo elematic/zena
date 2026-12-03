@@ -14,8 +14,19 @@ import {
   LayoutFlow,
   NodeStyleFill,
   NodeStyleText,
+  NodeStyleVector,
+  NodeStyleImage,
+  OverlayAnchor as CoreOverlayAnchor,
+  OverlaySpec as CoreOverlaySpec,
+  OverlayOp,
+  RangeDecoration,
+  Rect,
+  Size,
+  TextCaret,
   TextContent,
+  TextRange,
   TextSelection,
+  TextSpan,
   WatchFlags,
   CreateOp,
   BoxOp,
@@ -28,6 +39,9 @@ import {
   WatchedOp,
   SemanticsOp,
   StatesOp,
+  TextSpansOp,
+  TextDecorationsOp,
+  TextCaretsOp,
   RenderOp,
   RenderOpCreate,
   RenderOpRemove,
@@ -42,6 +56,10 @@ import {
   RenderOpSetWatched,
   RenderOpSetSemantics,
   RenderOpSetStates,
+  RenderOpSetOverlay,
+  RenderOpSetTextSpans,
+  RenderOpSetTextDecorations,
+  RenderOpSetTextCarets,
   CoreEvent,
   CoreEventHoverTarget,
   CoreEventPressTarget,
@@ -49,10 +67,19 @@ import {
   CoreEventSizesChanged,
   CoreEventScrollChanged,
   CoreEventEnvChanged,
+  CoreEventOverlayDismissed,
+  createImage as coreCreateImage,
+  dropImage as coreDropImage,
+  imageSize as coreImageSize,
   selection as coreSelection,
   select as coreSelect,
   setScroll as coreSetScroll,
   focus as coreFocus,
+  textIndexAt as coreTextIndexAt,
+  textCaretRect as coreTextCaretRect,
+  textRangeRects as coreTextRangeRects,
+  textMoveLine as coreTextMoveLine,
+  textWordBounds as coreTextWordBounds,
 } from 'zenafx:core/render';
 import {
   BindingValueContent,
@@ -61,6 +88,8 @@ import {
   BindingValueBox,
   BindingValueLayout,
   BindingValueSemantics,
+  BindingValueVector,
+  BindingValueImage,
   BindingUpdate,
   Condition,
   Declaration,
@@ -68,6 +97,8 @@ import {
   HostAttribute,
   Modifiers,
   NodeDef,
+  OverlayDismissEvent,
+  OverlaySpec as RuntimeOverlaySpec,
   Phase,
   PointerEvent,
   PointerKind,
@@ -97,6 +128,7 @@ import {
   pressedLogical,
   focusedLogical,
   lastHoverLogical,
+  overlayDismissals,
   hostEnv,
   nodes,
   renderToLogical,
@@ -375,6 +407,24 @@ function applyBindingUpdate(interior: Interior, tpl: TemplateDef, update: Bindin
       if (!node.isSlot && node.renderId != 0 as u32) {
         ops.push(new RenderOpSetSemantics(new SemanticsOp(node.renderId, sem)));
       }
+    }
+  } else if (update.value is BindingValueVector) {
+    let vg = (update.value as BindingValueVector).value;
+    node.baseStyle = new NodeStyleVector(vg);
+    node.activeStyle = node.baseStyle;
+    if (!node.isSlot && node.renderId != 0 as u32) {
+      ops.push(
+        new RenderOpSetStyle(new StyleOp(node.renderId, node.activeStyle))
+      );
+    }
+  } else if (update.value is BindingValueImage) {
+    let ic = (update.value as BindingValueImage).value;
+    node.baseStyle = new NodeStyleImage(ic);
+    node.activeStyle = node.baseStyle;
+    if (!node.isSlot && node.renderId != 0 as u32) {
+      ops.push(
+        new RenderOpSetStyle(new StyleOp(node.renderId, node.activeStyle))
+      );
     }
   }
 }
@@ -1044,6 +1094,11 @@ export function onCoreEvents(events: Array<CoreEvent>): boolean {
           dirty.push(rootLogicalId);
         }
       }
+    } else if (ev is CoreEventOverlayDismissed) {
+      let lid = logicalForRenderId(ev.value.id);
+      if (lid != 0 as u32) {
+        overlayDismissals.push(new OverlayDismissEvent(lid, ev.value.reason));
+      }
     }
   }
   if (dirty.length == 0 || !styleEngineActive) {
@@ -1426,4 +1481,145 @@ export function unwatch(watcherId: u32): void {
 
 export function takeWatcherUpdates(): Array<WatcherUpdate> {
   return drainWatcherUpdates();
+}
+
+export function createImage(bytes: FixedArray<u8>) {
+  return coreCreateImage(bytes);
+}
+
+export function dropImage(id: u32): void {
+  coreDropImage(id);
+}
+
+export function imageSize(id: u32): Option<Size> {
+  return coreImageSize(id);
+}
+
+export function showOverlay(id: u32, spec: RuntimeOverlaySpec): boolean {
+  let tn = getNode(id);
+  if (tn == null || tn.isSlot || tn.renderId == 0 as u32) {
+    return false;
+  }
+  var coreAnchor: Option<CoreOverlayAnchor> = none;
+  if (let Some {value as a} = spec.anchor) {
+    let targetNode = resolveTarget(a.node, a.target);
+    if (targetNode == null || targetNode.isSlot || targetNode.renderId == 0 as u32) {
+      return false;
+    }
+    coreAnchor = some(
+      new CoreOverlayAnchor(
+        targetNode.renderId,
+        a.placement,
+        a.mainOffset,
+        a.crossOffset,
+        a.flip,
+        a.shift
+      )
+    );
+  }
+  let coreSpec = new CoreOverlaySpec(
+    spec.tier,
+    coreAnchor,
+    spec.modal,
+    spec.scrimColor,
+    spec.dismissOnOutside,
+    spec.dismissOnEscape
+  );
+  let ops = new GrowableArray<RenderOp>();
+  ops.push(new RenderOpSetOverlay(new OverlayOp(tn.renderId, some(coreSpec))));
+  flushOps(ops);
+  return true;
+}
+
+export function hideOverlay(id: u32): boolean {
+  let tn = getNode(id);
+  if (tn == null || tn.isSlot || tn.renderId == 0 as u32) {
+    return false;
+  }
+  let ops = new GrowableArray<RenderOp>();
+  ops.push(new RenderOpSetOverlay(new OverlayOp(tn.renderId, none)));
+  flushOps(ops);
+  return true;
+}
+
+export function takeOverlayDismissals(): Array<OverlayDismissEvent> {
+  let out = new GrowableArray<OverlayDismissEvent>();
+  for (let d in overlayDismissals) {
+    out.push(d);
+  }
+  overlayDismissals.clear();
+  return out;
+}
+
+export function setTextSpans(id: u32, target: u32, spans: Array<TextSpan>): boolean {
+  let tn = resolveTarget(id, target);
+  if (tn == null || tn.isSlot || tn.renderId == 0 as u32) {
+    return false;
+  }
+  let ops = new GrowableArray<RenderOp>();
+  ops.push(new RenderOpSetTextSpans(new TextSpansOp(tn.renderId, spans)));
+  flushOps(ops);
+  return true;
+}
+
+export function setTextDecorations(id: u32, target: u32, decorations: Array<RangeDecoration>): boolean {
+  let tn = resolveTarget(id, target);
+  if (tn == null || tn.isSlot || tn.renderId == 0 as u32) {
+    return false;
+  }
+  let ops = new GrowableArray<RenderOp>();
+  ops.push(new RenderOpSetTextDecorations(new TextDecorationsOp(tn.renderId, decorations)));
+  flushOps(ops);
+  return true;
+}
+
+export function setTextCarets(id: u32, target: u32, carets: Array<TextCaret>): boolean {
+  let tn = resolveTarget(id, target);
+  if (tn == null || tn.isSlot || tn.renderId == 0 as u32) {
+    return false;
+  }
+  let ops = new GrowableArray<RenderOp>();
+  ops.push(new RenderOpSetTextCarets(new TextCaretsOp(tn.renderId, carets)));
+  flushOps(ops);
+  return true;
+}
+
+export function textIndexAt(id: u32, target: u32, x: f32, y: f32): u32 {
+  let tn = resolveTarget(id, target);
+  if (tn == null || tn.isSlot || tn.renderId == 0 as u32) {
+    return 0 as u32;
+  }
+  return coreTextIndexAt(tn.renderId, x, y);
+}
+
+export function textCaretRect(id: u32, target: u32, offset: u32): Option<Rect> {
+  let tn = resolveTarget(id, target);
+  if (tn == null || tn.isSlot || tn.renderId == 0 as u32) {
+    return none;
+  }
+  return coreTextCaretRect(tn.renderId, offset);
+}
+
+export function textRangeRects(id: u32, target: u32, start: u32, end: u32): Array<Rect> {
+  let tn = resolveTarget(id, target);
+  if (tn == null || tn.isSlot || tn.renderId == 0 as u32) {
+    return new FixedArray<Rect>(0, new Rect(0.0, 0.0, 0.0, 0.0));
+  }
+  return coreTextRangeRects(tn.renderId, start, end);
+}
+
+export function textMoveLine(id: u32, target: u32, offset: u32, delta: i32, preferredX: Option<f32>): u32 {
+  let tn = resolveTarget(id, target);
+  if (tn == null || tn.isSlot || tn.renderId == 0 as u32) {
+    return 0 as u32;
+  }
+  return coreTextMoveLine(tn.renderId, offset, delta, preferredX);
+}
+
+export function textWordBounds(id: u32, target: u32, offset: u32): TextRange {
+  let tn = resolveTarget(id, target);
+  if (tn == null || tn.isSlot || tn.renderId == 0 as u32) {
+    return new TextRange(0 as u32, 0 as u32);
+  }
+  return coreTextWordBounds(tn.renderId, offset);
 }

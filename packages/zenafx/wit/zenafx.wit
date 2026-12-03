@@ -22,6 +22,8 @@ interface geometry {
 }
 
 interface style {
+  use geometry.{rect};
+
   /// Non-premultiplied sRGB; each channel runs 0..1.
   record color { r: f32, g: f32, b: f32, a: f32 }
 
@@ -94,6 +96,152 @@ interface style {
     letter-spacing: f32,
     white-space: white-space,
     text-overflow: text-overflow,
+  }
+
+  record point {
+    x: f32,
+    y: f32,
+  }
+
+  record quad-curve {
+    cx: f32,
+    cy: f32,
+    x: f32,
+    y: f32,
+  }
+
+  record cubic-curve {
+    c1x: f32,
+    c1y: f32,
+    c2x: f32,
+    c2y: f32,
+    x: f32,
+    y: f32,
+  }
+
+  variant path-cmd {
+    move-to(point),
+    line-to(point),
+    quad-to(quad-curve),
+    cubic-to(cubic-curve),
+    close,
+  }
+
+  variant path-data {
+    commands(list<path-cmd>),
+    svg(string),
+  }
+
+  enum fill-rule {
+    non-zero,
+    even-odd,
+  }
+
+  enum line-cap {
+    butt,
+    round,
+    square,
+  }
+
+  enum line-join {
+    miter,
+    round,
+    bevel,
+  }
+
+  variant vector-paint {
+    current-color(f32),
+    solid(color),
+  }
+
+  record vector-stroke {
+    paint: vector-paint,
+    width: f32,
+    line-cap: line-cap,
+    line-join: line-join,
+  }
+
+  record vector-layer {
+    path: path-data,
+    fill: option<vector-paint>,
+    stroke: option<vector-stroke>,
+    fill-rule: fill-rule,
+  }
+
+  record vector-graphic {
+    view-box: rect,
+    layers: list<vector-layer>,
+    color: color,
+    opacity: f32,
+  }
+
+  type image-id = u32;
+
+  enum image-fit {
+    contain,
+    cover,
+    fill,
+    none,
+  }
+
+  record image-content {
+    image: image-id,
+    fit: image-fit,
+    opacity: f32,
+    corner-radius: f32,
+    corner-radii: option<corners>,
+  }
+
+  record text-range {
+    start: u32,
+    end: u32,
+  }
+
+  enum caret-style {
+    bar,
+    block,
+    underline,
+  }
+
+  record text-caret {
+    offset: u32,
+    style: caret-style,
+    color: color,
+  }
+
+  record text-span {
+    start: u32,
+    end: u32,
+    color: option<color>,
+    weight: option<u16>,
+    italic: option<bool>,
+    font-family: option<string>,
+    underline: option<bool>,
+    strikethrough: option<bool>,
+  }
+
+  enum decoration-underline {
+    none,
+    solid,
+    dashed,
+    wavy,
+  }
+
+  enum decoration-layer {
+    behind-text,
+    over-text,
+  }
+
+  record range-decoration {
+    start: u32,
+    end: u32,
+    background: option<color>,
+    border-color: option<color>,
+    border-width: f32,
+    corner-radius: f32,
+    underline-style: decoration-underline,
+    underline-color: option<color>,
+    layer: decoration-layer,
   }
 
   /// `percent` is a CSS percentage of the containing block: 100.0 is full,
@@ -382,7 +530,21 @@ package zenafx:host@0.1.0 {
   /// solve and a paint over what the host already has, with no call into any
   /// component — which is what makes resizing free.
   interface scene {
-    use zenafx:ui/style@0.1.0.{box, layout, box-style, text-style};
+    use zenafx:ui/geometry@0.1.0.{rect, size};
+    use zenafx:ui/style@0.1.0.{
+      box,
+      box-style,
+      color,
+      image-content,
+      image-id,
+      layout,
+      range-decoration,
+      text-caret,
+      text-range,
+      text-span,
+      text-style,
+      vector-graphic,
+    };
     use events.{pointer-kind, scope, phase, delivery, key-delivery};
 
     /// Chosen by the guest, so a template definition needs no round trip.
@@ -403,6 +565,8 @@ package zenafx:host@0.1.0 {
       /// Text. The host shapes it and keeps the result for as long as the
       /// node lives, so a component never handles a shaped run.
       text(text-content),
+      vector(vector-graphic),
+      image(image-content),
     }
 
     /// What the pointer looks like while it is over a node. The names are
@@ -663,6 +827,55 @@ package zenafx:host@0.1.0 {
       box(box),
       layout(layout),
       semantics(option<semantics>),
+      vector(vector-graphic),
+      image(image-content),
+    }
+
+    enum overlay-tier {
+      drawer,
+      dialog,
+      popover,
+      menu,
+      toast,
+      tooltip,
+    }
+
+    enum placement {
+      top-start,
+      top-center,
+      top-end,
+      bottom-start,
+      bottom-center,
+      bottom-end,
+      left-start,
+      left-center,
+      left-end,
+      right-start,
+      right-center,
+      right-end,
+    }
+
+    enum overlay-dismiss-reason {
+      outside-click,
+      escape,
+    }
+
+    record overlay-anchor {
+      target: u32,
+      placement: placement,
+      main-offset: f32,
+      cross-offset: f32,
+      flip: bool,
+      shift: bool,
+    }
+
+    record overlay-spec {
+      tier: overlay-tier,
+      anchor: option<overlay-anchor>,
+      modal: bool,
+      scrim-color: option<color>,
+      dismiss-on-outside: bool,
+      dismiss-on-escape: bool,
     }
 
     /// One binding update and what value to put in it.
@@ -806,7 +1019,48 @@ package zenafx:host@0.1.0 {
       /// Move keyboard focus programmatically to the node at `target`.
       /// Returns whether `target` existed and was focusable.
       focus: func(target: u32) -> bool;
+
+      /// Register this detached node on the top-layer overlay stack, optionally
+      /// anchored to `target` inside `anchor-node`.
+      show-overlay: func(anchor-node: option<borrow<node>>, spec: overlay-spec)
+          -> stream<overlay-dismiss-reason>;
+
+      /// Remove this node from the top-layer overlay stack.
+      hide-overlay: func();
+
+      /// Set single-node inline style spans on a text/flow node at `target`.
+      set-text-spans: func(target: u32, spans: list<text-span>);
+
+      /// Set single-node range decorations on a text/flow node at `target`.
+      set-text-decorations: func(target: u32, decorations: list<range-decoration>);
+
+      /// Set explicit multi-carets on a text/flow node at `target`.
+      set-text-carets: func(target: u32, carets: list<text-caret>);
+
+      /// UTF-8 byte index in text/flow node at `target` nearest local `(x, y)`.
+      text-index-at: func(target: u32, x: f32, y: f32) -> u32;
+
+      /// Caret bounding rectangle in local coordinates for `offset`.
+      text-caret-rect: func(target: u32, offset: u32) -> option<rect>;
+
+      /// Per-line bounding rectangles covering `[start, end)` in local coordinates.
+      text-range-rects: func(target: u32, start: u32, end: u32) -> list<rect>;
+
+      /// Move `offset` vertically by `delta` visual lines, preserving `preferred-x`.
+      text-move-line: func(target: u32, offset: u32, delta: s32, preferred-x: option<f32>) -> u32;
+
+      /// Word byte range surrounding `offset`.
+      text-word-bounds: func(target: u32, offset: u32) -> text-range;
     }
+
+    /// Decode PNG, JPEG, or WebP image bytes into a retained RGBA texture handle.
+    create-image: func(bytes: list<u8>) -> result<image-id, string>;
+
+    /// Release a retained image handle.
+    drop-image: func(id: image-id);
+
+    /// Query the pixel dimensions of a retained image handle, if valid.
+    image-size: func(id: image-id) -> option<size>;
 
     /// The scene's root. The first `render` on it installs the tree.
     root: func() -> own<node>;

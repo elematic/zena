@@ -103,7 +103,7 @@ pub fn place_with(
         let node = &nodes[i];
         let flex = match &node.content {
             Content::Box(flex) => Some(flex),
-            Content::Text(_) => None,
+            Content::Text(_) | Content::Intrinsic(_) => None,
         };
         let style = taffy_style(&node.own_box, flex);
         let children: Vec<NodeId> = (node.first_child as usize
@@ -131,24 +131,27 @@ pub fn place_with(
             // `context` is None for a container; only leaves are measured.
             let content = context.map(|c| c.clone());
             compute_leaf_layout(inputs, style, |_, _| 0.0, |known, space| {
-                let Some(content @ Content::Text(_)) = &content else {
-                    // A childless box has no content of its own; its size
-                    // comes from its style, which `compute_leaf_layout` has
-                    // already applied.
-                    return taffy::Size::ZERO;
-                };
-                let m = measure(
-                    content,
-                    MeasureRequest {
-                        known_width: known.width,
-                        known_height: known.height,
-                        available_width: available_of(space.width),
-                        available_height: available_of(space.height),
+                match &content {
+                    Some(content @ Content::Text(_)) => {
+                        let m = measure(
+                            content,
+                            MeasureRequest {
+                                known_width: known.width,
+                                known_height: known.height,
+                                available_width: available_of(space.width),
+                                available_height: available_of(space.height),
+                            },
+                        );
+                        taffy::Size {
+                            width: known.width.unwrap_or(m.width),
+                            height: known.height.unwrap_or(m.height),
+                        }
+                    }
+                    Some(Content::Intrinsic(sz)) => taffy::Size {
+                        width: known.width.unwrap_or(sz.width),
+                        height: known.height.unwrap_or(sz.height),
                     },
-                );
-                taffy::Size {
-                    width: known.width.unwrap_or(m.width),
-                    height: known.height.unwrap_or(m.height),
+                    _ => taffy::Size::ZERO,
                 }
             })
         },

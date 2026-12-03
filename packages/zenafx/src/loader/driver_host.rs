@@ -136,22 +136,24 @@ impl TestDriverInner {
             width: self.width as f32,
             height: self.height as f32,
         };
-        let (raster_us, owed, updates) = {
+        let (raster_us, owed, updates, dismissals) = {
             let mut rt = self.platform.lock().unwrap();
             let (commands, owed) = rt.draw_with_owed(size).unwrap_or_else(|e| {
                 log::error!("platform draw failed in test driver: {e:?}");
                 (Vec::new(), Vec::new())
             });
             let updates = rt.take_watcher_updates().unwrap_or_default();
+            let dismissals = rt.take_overlay_dismissals().unwrap_or_default();
             let text_guard = self.text.lock().unwrap();
             let raster_us = self.painter.draw_timed(
                 &commands,
                 crate::ui::types::Color::rgb(1.0, 1.0, 1.0),
                 &text_guard,
             );
-            (raster_us, owed, updates)
+            (raster_us, owed, updates, dismissals)
         };
         self.watchers.flush(updates);
+        self.watchers.flush_overlays(dismissals);
         self.hand_over(owed);
         let (solves, stats) = {
             let core = self.core.lock().unwrap();
@@ -175,13 +177,15 @@ impl TestDriverInner {
     }
 
     fn pointer(&mut self, input: PointerInput) {
-        let (deliveries, _restyled, updates) = {
+        let (deliveries, _restyled, updates, dismissals) = {
             let mut rt = self.platform.lock().unwrap();
             let (deliveries, restyled) = rt.pointer(input).unwrap_or_default();
             let updates = rt.take_watcher_updates().unwrap_or_default();
-            (deliveries, restyled, updates)
+            let dismissals = rt.take_overlay_dismissals().unwrap_or_default();
+            (deliveries, restyled, updates, dismissals)
         };
         self.watchers.flush(updates);
+        self.watchers.flush_overlays(dismissals);
         self.hand_over(deliveries);
     }
 
@@ -213,11 +217,15 @@ impl TestDriverInner {
     fn dispatch_key(&self, event: KeyEvent) {
         let mut platform = self.platform.lock().unwrap();
         let listeners = platform.route_key(&event).unwrap_or_default();
+        let dismissals = platform.take_overlay_dismissals().unwrap_or_default();
         if listeners.is_empty() {
             let _ = platform.act_on_key(&event);
+            drop(platform);
+            self.watchers.flush_overlays(dismissals);
             return;
         }
         drop(platform);
+        self.watchers.flush_overlays(dismissals);
         self.send(Input::Key(KeyDelivery { event, listeners }));
     }
 

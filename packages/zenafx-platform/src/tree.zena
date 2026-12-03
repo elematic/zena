@@ -8,12 +8,14 @@ import {
   BoxStyle,
   Color,
   Corners,
+  CubicCurve,
   Cursor,
   Edges,
   Flex,
   FlexWrap,
   Flow,
   HostEnv,
+  ImageContent,
   Inset,
   Layout,
   LayoutFlex,
@@ -27,18 +29,37 @@ import {
   NodeStyleNothing,
   NodeStyleFill,
   NodeStyleText,
+  NodeStyleVector,
+  NodeStyleImage,
   Outline,
   Overflow,
   Axis,
   Justify,
   Align,
+  PathCmd,
+  PathCmdMoveTo,
+  PathCmdLineTo,
+  PathCmdQuadTo,
+  PathCmdCubicTo,
+  PathCmdClose,
+  PathData,
+  PathDataCommands,
+  PathDataSvg,
+  Point,
   Position,
+  QuadCurve,
   Role,
   Semantics,
   Shadow,
   TextAlign,
   TextDecoration,
   TextOverflow,
+  VectorGraphic,
+  VectorLayer,
+  VectorPaint,
+  VectorPaintCurrentColor,
+  VectorPaintSolid,
+  VectorStroke,
   WhiteSpace,
   Rect,
   TextStyle,
@@ -54,6 +75,7 @@ import {
 } from 'zenafx:core/render';
 import {
   Declaration,
+  OverlayDismissEvent,
   Reach,
   StyleValue,
   StyleValueFlag,
@@ -224,6 +246,7 @@ export let renderToLogical = new HashMap<u32, u32>();
 export let templates = new HashMap<u32, TemplateDef>();
 export let listenerOwner = new HashMap<u32, u32>();
 export let endedListeners = new GrowableArray<u32>();
+export let overlayDismissals = new GrowableArray<OverlayDismissEvent>();
 
 /** Current target logical node IDs tracked from `CoreEvent`s (`0` = none). */
 export var hoveredLogical = 0 as u32;
@@ -670,6 +693,113 @@ export function hostEnvEqual(a: HostEnv, b: HostEnv): boolean {
     && a.textScale == b.textScale;
 }
 
+export function rectEqual(a: Rect, b: Rect): boolean {
+  return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+}
+
+export function pathCmdEqual(a: PathCmd, b: PathCmd): boolean {
+  if (a is PathCmdMoveTo && b is PathCmdMoveTo) {
+    return a.value.x == b.value.x && a.value.y == b.value.y;
+  }
+  if (a is PathCmdLineTo && b is PathCmdLineTo) {
+    return a.value.x == b.value.x && a.value.y == b.value.y;
+  }
+  if (a is PathCmdQuadTo && b is PathCmdQuadTo) {
+    return a.value.cx == b.value.cx
+      && a.value.cy == b.value.cy
+      && a.value.x == b.value.x
+      && a.value.y == b.value.y;
+  }
+  if (a is PathCmdCubicTo && b is PathCmdCubicTo) {
+    return a.value.c1x == b.value.c1x
+      && a.value.c1y == b.value.c1y
+      && a.value.c2x == b.value.c2x
+      && a.value.c2y == b.value.c2y
+      && a.value.x == b.value.x
+      && a.value.y == b.value.y;
+  }
+  return a is PathCmdClose && b is PathCmdClose;
+}
+
+export function pathDataEqual(a: PathData, b: PathData): boolean {
+  if (a is PathDataSvg && b is PathDataSvg) {
+    return a.value == b.value;
+  }
+  if (a is PathDataCommands && b is PathDataCommands) {
+    if (a.value.length != b.value.length) {
+      return false;
+    }
+    for (var i = 0; i < a.value.length; i += 1) {
+      if (!pathCmdEqual(a.value[i], b.value[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+export function vectorPaintEqual(a: VectorPaint, b: VectorPaint): boolean {
+  if (a is VectorPaintCurrentColor && b is VectorPaintCurrentColor) {
+    return a.value == b.value;
+  }
+  if (a is VectorPaintSolid && b is VectorPaintSolid) {
+    return colorEqual(a.value, b.value);
+  }
+  return false;
+}
+
+export function optVectorPaintEqual(a: Option<VectorPaint>, b: Option<VectorPaint>): boolean {
+  if (a is Some<VectorPaint> && b is Some<VectorPaint>) {
+    return vectorPaintEqual(a.value, b.value);
+  }
+  return !(a is Some<VectorPaint>) && !(b is Some<VectorPaint>);
+}
+
+export function vectorStrokeEqual(a: VectorStroke, b: VectorStroke): boolean {
+  return vectorPaintEqual(a.paint, b.paint)
+    && a.width == b.width
+    && a.lineCap == b.lineCap
+    && a.lineJoin == b.lineJoin;
+}
+
+export function optVectorStrokeEqual(a: Option<VectorStroke>, b: Option<VectorStroke>): boolean {
+  if (a is Some<VectorStroke> && b is Some<VectorStroke>) {
+    return vectorStrokeEqual(a.value, b.value);
+  }
+  return !(a is Some<VectorStroke>) && !(b is Some<VectorStroke>);
+}
+
+export function vectorLayerEqual(a: VectorLayer, b: VectorLayer): boolean {
+  return pathDataEqual(a.path, b.path)
+    && optVectorPaintEqual(a.fill, b.fill)
+    && optVectorStrokeEqual(a.stroke, b.stroke)
+    && a.fillRule == b.fillRule;
+}
+
+export function vectorGraphicEqual(a: VectorGraphic, b: VectorGraphic): boolean {
+  if (!rectEqual(a.viewBox, b.viewBox)
+    || !colorEqual(a.color, b.color)
+    || a.opacity != b.opacity
+    || a.layers.length != b.layers.length) {
+    return false;
+  }
+  for (var i = 0; i < a.layers.length; i += 1) {
+    if (!vectorLayerEqual(a.layers[i], b.layers[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function imageContentEqual(a: ImageContent, b: ImageContent): boolean {
+  return a.image == b.image
+    && a.fit == b.fit
+    && a.opacity == b.opacity
+    && a.cornerRadius == b.cornerRadius
+    && optCornersEqual(a.cornerRadii, b.cornerRadii);
+}
+
 export function nodeStyleEqual(a: NodeStyle, b: NodeStyle): boolean {
   if (a is NodeStyleNothing && b is NodeStyleNothing) {
     return true;
@@ -680,6 +810,12 @@ export function nodeStyleEqual(a: NodeStyle, b: NodeStyle): boolean {
   if (a is NodeStyleText && b is NodeStyleText) {
     return a.value.content == b.value.content
       && textStyleEqual(a.value.style, b.value.style);
+  }
+  if (a is NodeStyleVector && b is NodeStyleVector) {
+    return vectorGraphicEqual(a.value, b.value);
+  }
+  if (a is NodeStyleImage && b is NodeStyleImage) {
+    return imageContentEqual(a.value, b.value);
   }
   return false;
 }

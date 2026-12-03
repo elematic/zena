@@ -117,6 +117,8 @@ export class ZenaFxComponentRunner {
   #listeners = new Map();
   /** @type {Map<number, number>} watcherId -> streamHandle */
   #watcherToStream = new Map();
+  /** @type {Map<number, number>} nodeId -> streamHandle */
+  #overlayToStream = new Map();
   /** @type {Set<Function>} */
   #allPendingAnswers = new Set();
 
@@ -636,6 +638,185 @@ export class ZenaFxComponentRunner {
         this.#platform.blur();
         this.#afterSceneMutation();
       },
+
+      '[method]node.show-overlay': (argsPtr) => {
+        if (cm.memory === null) {
+          throw new Error('Guest component has no linear memory');
+        }
+        const {node, ok} = this.#platform.showOverlayFromGuest(
+          cm.memory,
+          argsPtr,
+        );
+        const prev = this.#overlayToStream.get(node);
+        if (prev !== undefined) {
+          this.#overlayToStream.delete(node);
+          cm.closeHostTypedStream(prev);
+        }
+        const streamHandle = cm.createHostTypedReadableStream(
+          1,
+          (mem, _realloc, ptr, reason) => {
+            new Uint8Array(mem.buffer)[ptr >>> 0] = reason & 0xff;
+          },
+          () => {
+            if (this.#overlayToStream.get(node) === streamHandle) {
+              this.#overlayToStream.delete(node);
+            }
+          },
+        );
+        if (ok) {
+          this.#overlayToStream.set(node, streamHandle);
+          this.#afterSceneMutation();
+        } else {
+          cm.closeHostTypedStream(streamHandle);
+        }
+        return streamHandle;
+      },
+
+      '[method]node.hide-overlay': (node) => {
+        this.#platform.hideOverlay(node);
+        const streamHandle = this.#overlayToStream.get(node);
+        if (streamHandle !== undefined) {
+          this.#overlayToStream.delete(node);
+          cm.closeHostTypedStream(streamHandle);
+        }
+        this.#afterSceneMutation();
+      },
+
+      '[method]node.set-text-spans': (node, target, ptr, len) => {
+        if (cm.memory === null) {
+          throw new Error('Guest component has no linear memory');
+        }
+        this.#platform.setTextSpansFromGuest(cm.memory, node, target, ptr, len);
+        this.#afterSceneMutation();
+      },
+
+      '[method]node.set-text-decorations': (node, target, ptr, len) => {
+        if (cm.memory === null) {
+          throw new Error('Guest component has no linear memory');
+        }
+        this.#platform.setTextDecorationsFromGuest(
+          cm.memory,
+          node,
+          target,
+          ptr,
+          len,
+        );
+        this.#afterSceneMutation();
+      },
+
+      '[method]node.set-text-carets': (node, target, ptr, len) => {
+        if (cm.memory === null) {
+          throw new Error('Guest component has no linear memory');
+        }
+        this.#platform.setTextCaretsFromGuest(
+          cm.memory,
+          node,
+          target,
+          ptr,
+          len,
+        );
+        this.#afterSceneMutation();
+      },
+
+      '[method]node.text-index-at': (node, target, x, y) =>
+        this.#platform.textIndexAt(node, target, x, y),
+
+      '[method]node.text-caret-rect': (node, target, offset, retptr) => {
+        if (cm.memory === null) {
+          throw new Error('Guest component has no linear memory');
+        }
+        const rect = this.#platform.textCaretRect(node, target, offset);
+        const view = new DataView(cm.memory.buffer);
+        if (rect === null) {
+          view.setUint8(retptr, 0);
+        } else {
+          view.setUint8(retptr, 1);
+          view.setFloat32(retptr + 4, rect.x, true);
+          view.setFloat32(retptr + 8, rect.y, true);
+          view.setFloat32(retptr + 12, rect.width, true);
+          view.setFloat32(retptr + 16, rect.height, true);
+        }
+      },
+
+      '[method]node.text-range-rects': (node, target, start, end, retptr) => {
+        if (cm.memory === null) {
+          throw new Error('Guest component has no linear memory');
+        }
+        const rects = this.#platform.textRangeRects(node, target, start, end);
+        const byteLen = rects.length * 16;
+        const listPtr = byteLen > 0 ? cm.allocBytes(byteLen, 4) : 0;
+        const view = new DataView(cm.memory.buffer);
+        for (let i = 0; i < rects.length; i++) {
+          const r = rects[i];
+          const o = listPtr + i * 16;
+          view.setFloat32(o, r.x, true);
+          view.setFloat32(o + 4, r.y, true);
+          view.setFloat32(o + 8, r.width, true);
+          view.setFloat32(o + 12, r.height, true);
+        }
+        view.setUint32(retptr, listPtr, true);
+        view.setUint32(retptr + 4, rects.length, true);
+      },
+
+      '[method]node.text-move-line': (
+        node,
+        target,
+        offset,
+        delta,
+        hasPref,
+        prefX,
+      ) =>
+        this.#platform.textMoveLine(
+          node,
+          target,
+          offset,
+          delta,
+          hasPref !== 0,
+          prefX,
+        ),
+
+      '[method]node.text-word-bounds': (node, target, offset, retptr) => {
+        if (cm.memory === null) {
+          throw new Error('Guest component has no linear memory');
+        }
+        const r = this.#platform.textWordBounds(node, target, offset);
+        const view = new DataView(cm.memory.buffer);
+        view.setUint32(retptr, r.start >>> 0, true);
+        view.setUint32(retptr + 4, r.end >>> 0, true);
+      },
+
+      'create-image': (bytesPtr, bytesLen, retptr) => {
+        if (cm.memory === null || cm.realloc === null) {
+          throw new Error('Guest component has no linear memory or realloc');
+        }
+        this.#platform.createImageFromGuest(
+          cm.memory,
+          cm.realloc,
+          bytesPtr,
+          bytesLen,
+          retptr,
+        );
+      },
+
+      'drop-image': (id) => {
+        this.#platform.dropImage(id);
+        this.#afterSceneMutation();
+      },
+
+      'image-size': (id, retptr) => {
+        if (cm.memory === null) {
+          throw new Error('Guest component has no linear memory');
+        }
+        const sz = this.#platform.imageSize(id);
+        const view = new DataView(cm.memory.buffer);
+        if (sz === null) {
+          view.setUint8(retptr, 0);
+        } else {
+          view.setUint8(retptr, 1);
+          view.setFloat32(retptr + 4, sz.width, true);
+          view.setFloat32(retptr + 8, sz.height, true);
+        }
+      },
     };
   }
 
@@ -867,6 +1048,12 @@ export class ZenaFxComponentRunner {
         this.#cm.pushHostTypedStream(streamHandle, val);
       }
     }
+    const dismissals = this.#platform.takeOverlayDismissals();
+    for (const d of dismissals) {
+      const streamHandle = this.#overlayToStream.get(d.node);
+      if (streamHandle === undefined) continue;
+      this.#cm.pushHostTypedStream(streamHandle, d.reason);
+    }
   }
 
   #afterSceneMutation() {
@@ -1085,6 +1272,7 @@ export class ZenaFxComponentRunner {
     this.#allPendingAnswers.clear();
     this.#listeners.clear();
     this.#watcherToStream.clear();
+    this.#overlayToStream.clear();
     this.#deliveryQueue.length = 0;
     this.#undelivered = 0;
     const resolvers = this.#deliveryIdleResolvers.splice(0);

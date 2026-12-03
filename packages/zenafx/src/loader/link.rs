@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::listeners::{DeliveryRecord, HostReply, KeyDeliveryRecord, Listeners, Replies};
-use super::platform::{BindingUpdate, PlatformRuntime, TemplateRef};
+use super::platform::{
+    BindingUpdate, PlatformOverlayAnchor, PlatformOverlaySpec, PlatformRuntime, TemplateRef,
+};
 use super::style::{
     AttributeKind, Condition, Declaration, HostAttribute, PropertyDef, Reach, StyleKey,
     StylesheetDef, Watchers,
@@ -26,6 +28,36 @@ use crate::ui::events::{Phase, PointerKind, Scope};
 use crate::ui::scene::TextSelection;
 use crate::ui::surface::Wake;
 use crate::ui::text::TextEngine;
+use zenafx_render::types::{
+    Color, OverlayTier, Placement, RangeDecoration, Rect, Size, TextCaret, TextRange, TextSpan,
+};
+
+#[derive(Copy, Clone, Debug, PartialEq, wasmtime::component::ComponentType, wasmtime::component::Lift)]
+#[component(record)]
+struct HostOverlayAnchor {
+    target: u32,
+    placement: Placement,
+    #[component(name = "main-offset")]
+    main_offset: f32,
+    #[component(name = "cross-offset")]
+    cross_offset: f32,
+    flip: bool,
+    shift: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, wasmtime::component::ComponentType, wasmtime::component::Lift)]
+#[component(record)]
+struct HostOverlaySpec {
+    tier: OverlayTier,
+    anchor: Option<HostOverlayAnchor>,
+    modal: bool,
+    #[component(name = "scrim-color")]
+    scrim_color: Option<Color>,
+    #[component(name = "dismiss-on-outside")]
+    dismiss_on_outside: bool,
+    #[component(name = "dismiss-on-escape")]
+    dismiss_on_escape: bool,
+}
 
 /// What a `node` handle names.
 ///
@@ -225,14 +257,16 @@ impl UiHostState {
     /// of listeners whose nodes the write dropped are ended, watcher updates
     /// are delivered, and the window is asked for a frame, if there is a window.
     fn changed(&self) {
-        let (ended, updates) = {
+        let (ended, updates, dismissals) = {
             let mut rt = self.platform.lock().unwrap();
             let ended = rt.take_ended_listeners().unwrap_or_default();
             let updates = rt.take_watcher_updates().unwrap_or_default();
-            (ended, updates)
+            let dismissals = rt.take_overlay_dismissals().unwrap_or_default();
+            (ended, updates, dismissals)
         };
         self.listeners.end(&ended);
         self.watchers.flush(updates);
+        self.watchers.flush_overlays(dismissals);
         if let Some(wake) = self.wake.lock().unwrap().as_ref() {
             wake();
         }
@@ -530,6 +564,230 @@ pub fn add_host_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
                 .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
             data.changed();
             Ok(())
+        },
+    )?;
+    scene.func_wrap(
+        "create-image",
+        |caller: StoreContextMut<'_, UiHostState>, (bytes,): (Vec<u8>,)| {
+            let res = caller
+                .data()
+                .platform
+                .lock()
+                .unwrap()
+                .create_image(bytes)
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            Ok((res,))
+        },
+    )?;
+    scene.func_wrap(
+        "drop-image",
+        |mut caller: StoreContextMut<'_, UiHostState>, (id,): (u32,)| {
+            let data = caller.data_mut();
+            data.platform
+                .lock()
+                .unwrap()
+                .drop_image(id)
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            data.changed();
+            Ok(())
+        },
+    )?;
+    scene.func_wrap(
+        "image-size",
+        |caller: StoreContextMut<'_, UiHostState>, (id,): (u32,)| {
+            let sz: Option<Size> = caller
+                .data()
+                .platform
+                .lock()
+                .unwrap()
+                .image_size(id)
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            Ok((sz,))
+        },
+    )?;
+    scene.func_wrap(
+        "[method]node.show-overlay",
+        |mut caller: StoreContextMut<'_, UiHostState>,
+         (node, anchor_node, spec): (
+            Resource<HostNode>,
+            Option<Resource<HostNode>>,
+            HostOverlaySpec,
+        )| {
+            let platform_spec = PlatformOverlaySpec {
+                tier: spec.tier,
+                anchor: spec.anchor.map(|a| PlatformOverlayAnchor {
+                    node: anchor_node.as_ref().map_or(node.rep(), |an| an.rep()),
+                    target: a.target,
+                    placement: a.placement,
+                    main_offset: a.main_offset,
+                    cross_offset: a.cross_offset,
+                    flip: a.flip,
+                    shift: a.shift,
+                }),
+                modal: spec.modal,
+                scrim_color: spec.scrim_color,
+                dismiss_on_outside: spec.dismiss_on_outside,
+                dismiss_on_escape: spec.dismiss_on_escape,
+            };
+            let data = caller.data_mut();
+            let ok = data
+                .platform
+                .lock()
+                .unwrap()
+                .show_overlay(node.rep(), platform_spec)
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            if !ok {
+                return Err(wasmtime::Error::msg(
+                    "show-overlay failed: invalid overlay node or anchor target",
+                ));
+            }
+            let stream = data
+                .watchers
+                .open_overlay(node.rep(), data.platform.clone());
+            data.changed();
+            Ok((StreamReader::new(&mut caller, stream)?,))
+        },
+    )?;
+    scene.func_wrap(
+        "[method]node.hide-overlay",
+        |mut caller: StoreContextMut<'_, UiHostState>, (node,): (Resource<HostNode>,)| {
+            let data = caller.data_mut();
+            data.watchers.close_overlay(node.rep());
+            let _ = data
+                .platform
+                .lock()
+                .unwrap()
+                .hide_overlay(node.rep())
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            data.changed();
+            Ok(())
+        },
+    )?;
+    scene.func_wrap(
+        "[method]node.set-text-spans",
+        |mut caller: StoreContextMut<'_, UiHostState>,
+         (node, target, spans): (Resource<HostNode>, u32, Vec<TextSpan>)| {
+            let data = caller.data_mut();
+            let ok = data
+                .platform
+                .lock()
+                .unwrap()
+                .set_text_spans(node.rep(), target, spans)
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            if ok {
+                data.changed();
+            }
+            Ok(())
+        },
+    )?;
+    scene.func_wrap(
+        "[method]node.set-text-decorations",
+        |mut caller: StoreContextMut<'_, UiHostState>,
+         (node, target, decorations): (Resource<HostNode>, u32, Vec<RangeDecoration>)| {
+            let data = caller.data_mut();
+            let ok = data
+                .platform
+                .lock()
+                .unwrap()
+                .set_text_decorations(node.rep(), target, decorations)
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            if ok {
+                data.changed();
+            }
+            Ok(())
+        },
+    )?;
+    scene.func_wrap(
+        "[method]node.set-text-carets",
+        |mut caller: StoreContextMut<'_, UiHostState>,
+         (node, target, carets): (Resource<HostNode>, u32, Vec<TextCaret>)| {
+            let data = caller.data_mut();
+            let ok = data
+                .platform
+                .lock()
+                .unwrap()
+                .set_text_carets(node.rep(), target, carets)
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            if ok {
+                data.changed();
+            }
+            Ok(())
+        },
+    )?;
+    scene.func_wrap(
+        "[method]node.text-index-at",
+        |caller: StoreContextMut<'_, UiHostState>,
+         (node, target, x, y): (Resource<HostNode>, u32, f32, f32)| {
+            let idx = caller
+                .data()
+                .platform
+                .lock()
+                .unwrap()
+                .text_index_at(node.rep(), target, x, y)
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            Ok((idx,))
+        },
+    )?;
+    scene.func_wrap(
+        "[method]node.text-caret-rect",
+        |caller: StoreContextMut<'_, UiHostState>,
+         (node, target, offset): (Resource<HostNode>, u32, u32)| {
+            let rect: Option<Rect> = caller
+                .data()
+                .platform
+                .lock()
+                .unwrap()
+                .text_caret_rect(node.rep(), target, offset)
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            Ok((rect,))
+        },
+    )?;
+    scene.func_wrap(
+        "[method]node.text-range-rects",
+        |caller: StoreContextMut<'_, UiHostState>,
+         (node, target, start, end): (Resource<HostNode>, u32, u32, u32)| {
+            let rects: Vec<Rect> = caller
+                .data()
+                .platform
+                .lock()
+                .unwrap()
+                .text_range_rects(node.rep(), target, start, end)
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            Ok((rects,))
+        },
+    )?;
+    scene.func_wrap(
+        "[method]node.text-move-line",
+        |caller: StoreContextMut<'_, UiHostState>,
+         (node, target, offset, delta, preferred_x): (
+            Resource<HostNode>,
+            u32,
+            u32,
+            i32,
+            Option<f32>,
+        )| {
+            let idx = caller
+                .data()
+                .platform
+                .lock()
+                .unwrap()
+                .text_move_line(node.rep(), target, offset, delta, preferred_x)
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            Ok((idx,))
+        },
+    )?;
+    scene.func_wrap(
+        "[method]node.text-word-bounds",
+        |caller: StoreContextMut<'_, UiHostState>,
+         (node, target, offset): (Resource<HostNode>, u32, u32)| {
+            let range: TextRange = caller
+                .data()
+                .platform
+                .lock()
+                .unwrap()
+                .text_word_bounds(node.rep(), target, offset)
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            Ok((range,))
         },
     )?;
     scene.func_wrap(

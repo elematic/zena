@@ -2,15 +2,19 @@
 
 use zenafx_render::core::{
     BoxOp, ChildrenOp, ContentOp, CoreEvent, CreateOp, CursorOp, InteractionOp, LayoutOp,
-    NodeScroll, NodeSize, RenderNodeDef, RenderOp, SemanticsOp, StatesOp, StyleOp, TextStyleOp,
-    WatchFlags, WatchedOp,
+    NodeScroll, NodeSize, OverlayOp, RenderNodeDef, RenderOp, SemanticsOp, StatesOp, StyleOp,
+    TextCaretsOp, TextDecorationsOp, TextSpansOp, TextStyleOp, WatchFlags, WatchedOp,
 };
 use zenafx_render::events::{KeyEvent, Modifiers};
 use zenafx_render::scene::{Cursor, NodeStyle, TextContent};
 use zenafx_render::types::{
-    A11yStates, Align, Axis, BorderColors, BoxStyle, Color, Corners, Edges, Flex, FlexWrap, Flow,
-    HostEnv, Inset, Justify, Layout, Length, LiveRegion, Outline, Overflow, OwnBox, Position, Role,
-    Semantics, Shadow, TextAlign, TextDecoration, TextOverflow, TextStyle, WhiteSpace,
+    A11yStates, Align, Axis, BorderColors, BoxStyle, CaretStyle, Color, Corners, CubicCurve,
+    DecorationLayer, DecorationUnderline, Edges, FillRule, Flex, FlexWrap, Flow,
+    ImageContent, ImageFit, Inset, Justify, Layout, Length, LineCap, LineJoin, LiveRegion,
+    Outline, Overflow, OverlayAnchor, OverlayDismissReason, OverlaySpec, OverlayTier, OwnBox,
+    PathCmd, PathData, Placement, Point, Position, QuadCurve, RangeDecoration, Rect, Role,
+    Semantics, Shadow, TextAlign, TextCaret, TextDecoration, TextOverflow, TextSpan, TextStyle,
+    VectorGraphic, VectorLayer, VectorPaint, VectorStroke, WhiteSpace,
 };
 
 pub struct Reader<'a> {
@@ -68,6 +72,36 @@ impl<'a> Reader<'a> {
             0 => Some(None),
             _ => Some(Some(self.u8()?)),
         }
+    }
+
+    pub fn opt_u16(&mut self) -> Option<Option<u16>> {
+        match self.u8()? {
+            0 => Some(None),
+            _ => Some(Some(self.u16()?)),
+        }
+    }
+
+    pub fn opt_bool(&mut self) -> Option<Option<bool>> {
+        match self.u8()? {
+            0 => Some(None),
+            _ => Some(Some(self.bool()?)),
+        }
+    }
+
+    pub fn point(&mut self) -> Option<Point> {
+        Some(Point {
+            x: self.f32()?,
+            y: self.f32()?,
+        })
+    }
+
+    pub fn rect(&mut self) -> Option<Rect> {
+        Some(Rect {
+            x: self.f32()?,
+            y: self.f32()?,
+            width: self.f32()?,
+            height: self.f32()?,
+        })
     }
 
     pub fn opt_f32(&mut self) -> Option<Option<f32>> {
@@ -360,6 +394,144 @@ impl<'a> Reader<'a> {
         }
     }
 
+    pub fn path_cmd(&mut self) -> Option<PathCmd> {
+        match self.u8()? {
+            0 => Some(PathCmd::MoveTo(self.point()?)),
+            1 => Some(PathCmd::LineTo(self.point()?)),
+            2 => Some(PathCmd::QuadTo(QuadCurve {
+                cx: self.f32()?,
+                cy: self.f32()?,
+                x: self.f32()?,
+                y: self.f32()?,
+            })),
+            3 => Some(PathCmd::CubicTo(CubicCurve {
+                c1x: self.f32()?,
+                c1y: self.f32()?,
+                c2x: self.f32()?,
+                c2y: self.f32()?,
+                x: self.f32()?,
+                y: self.f32()?,
+            })),
+            4 => Some(PathCmd::Close),
+            _ => None,
+        }
+    }
+
+    pub fn path_data(&mut self) -> Option<PathData> {
+        match self.u8()? {
+            0 => {
+                let n = self.u32()? as usize;
+                let mut cmds = Vec::with_capacity(n);
+                for _ in 0..n {
+                    cmds.push(self.path_cmd()?);
+                }
+                Some(PathData::Commands(cmds))
+            }
+            1 => Some(PathData::Svg(self.string()?)),
+            _ => None,
+        }
+    }
+
+    pub fn vector_paint(&mut self) -> Option<VectorPaint> {
+        match self.u8()? {
+            0 => Some(VectorPaint::CurrentColor(self.f32()?)),
+            1 => Some(VectorPaint::Solid(self.color()?)),
+            _ => None,
+        }
+    }
+
+    pub fn opt_vector_paint(&mut self) -> Option<Option<VectorPaint>> {
+        match self.u8()? {
+            0 => Some(None),
+            _ => Some(Some(self.vector_paint()?)),
+        }
+    }
+
+    pub fn vector_stroke(&mut self) -> Option<VectorStroke> {
+        let paint = self.vector_paint()?;
+        let width = self.f32()?;
+        let line_cap = match self.u8()? {
+            0 => LineCap::Butt,
+            1 => LineCap::Round,
+            2 => LineCap::Square,
+            _ => return None,
+        };
+        let line_join = match self.u8()? {
+            0 => LineJoin::Miter,
+            1 => LineJoin::Round,
+            2 => LineJoin::Bevel,
+            _ => return None,
+        };
+        Some(VectorStroke {
+            paint,
+            width,
+            line_cap,
+            line_join,
+        })
+    }
+
+    pub fn opt_vector_stroke(&mut self) -> Option<Option<VectorStroke>> {
+        match self.u8()? {
+            0 => Some(None),
+            _ => Some(Some(self.vector_stroke()?)),
+        }
+    }
+
+    pub fn vector_layer(&mut self) -> Option<VectorLayer> {
+        let path = self.path_data()?;
+        let fill = self.opt_vector_paint()?;
+        let stroke = self.opt_vector_stroke()?;
+        let fill_rule = match self.u8()? {
+            0 => FillRule::NonZero,
+            1 => FillRule::EvenOdd,
+            _ => return None,
+        };
+        Some(VectorLayer {
+            path,
+            fill,
+            stroke,
+            fill_rule,
+        })
+    }
+
+    pub fn vector_graphic(&mut self) -> Option<VectorGraphic> {
+        let view_box = self.rect()?;
+        let n = self.u32()? as usize;
+        let mut layers = Vec::with_capacity(n);
+        for _ in 0..n {
+            layers.push(self.vector_layer()?);
+        }
+        let color = self.color()?;
+        let opacity = self.f32()?;
+        Some(VectorGraphic {
+            view_box,
+            layers,
+            color,
+            opacity,
+        })
+    }
+
+    pub fn image_content(&mut self) -> Option<ImageContent> {
+        let image = self.u32()?;
+        let fit = match self.u8()? {
+            0 => ImageFit::Contain,
+            1 => ImageFit::Cover,
+            2 => ImageFit::Fill,
+            3 => ImageFit::None,
+            _ => return None,
+        };
+        let opacity = self.f32()?;
+        let corner_radius = self.f32()?;
+        let corner_radii = self.opt_corners()?;
+        Some(ImageContent {
+            image,
+            fit,
+            opacity,
+            corner_radius,
+            corner_radii,
+        })
+    }
+
     pub fn node_style(&mut self) -> Option<NodeStyle> {
         match self.u8()? {
             0 => Some(NodeStyle::Nothing),
@@ -368,8 +540,130 @@ impl<'a> Reader<'a> {
                 content: self.string()?,
                 style: self.text_style()?,
             })),
+            3 => Some(NodeStyle::Vector(self.vector_graphic()?)),
+            4 => Some(NodeStyle::Image(self.image_content()?)),
             _ => None,
         }
+    }
+
+    pub fn overlay_tier(&mut self) -> Option<OverlayTier> {
+        match self.u8()? {
+            0 => Some(OverlayTier::Drawer),
+            1 => Some(OverlayTier::Dialog),
+            2 => Some(OverlayTier::Popover),
+            3 => Some(OverlayTier::Menu),
+            4 => Some(OverlayTier::Toast),
+            5 => Some(OverlayTier::Tooltip),
+            _ => None,
+        }
+    }
+
+    pub fn placement(&mut self) -> Option<Placement> {
+        match self.u8()? {
+            0 => Some(Placement::TopStart),
+            1 => Some(Placement::TopCenter),
+            2 => Some(Placement::TopEnd),
+            3 => Some(Placement::BottomStart),
+            4 => Some(Placement::BottomCenter),
+            5 => Some(Placement::BottomEnd),
+            6 => Some(Placement::LeftStart),
+            7 => Some(Placement::LeftCenter),
+            8 => Some(Placement::LeftEnd),
+            9 => Some(Placement::RightStart),
+            10 => Some(Placement::RightCenter),
+            11 => Some(Placement::RightEnd),
+            _ => None,
+        }
+    }
+
+    pub fn opt_overlay_anchor(&mut self) -> Option<Option<OverlayAnchor>> {
+        match self.u8()? {
+            0 => Some(None),
+            _ => Some(Some(OverlayAnchor {
+                target: self.u32()?,
+                placement: self.placement()?,
+                main_offset: self.f32()?,
+                cross_offset: self.f32()?,
+                flip: self.bool()?,
+                shift: self.bool()?,
+            })),
+        }
+    }
+
+    pub fn opt_overlay_spec(&mut self) -> Option<Option<OverlaySpec>> {
+        match self.u8()? {
+            0 => Some(None),
+            _ => Some(Some(OverlaySpec {
+                tier: self.overlay_tier()?,
+                anchor: self.opt_overlay_anchor()?,
+                modal: self.bool()?,
+                scrim_color: self.opt_color()?,
+                dismiss_on_outside: self.bool()?,
+                dismiss_on_escape: self.bool()?,
+            })),
+        }
+    }
+
+    pub fn text_span(&mut self) -> Option<TextSpan> {
+        Some(TextSpan {
+            start: self.u32()?,
+            end: self.u32()?,
+            color: self.opt_color()?,
+            weight: self.opt_u16()?,
+            italic: self.opt_bool()?,
+            font_family: self.opt_string()?,
+            underline: self.opt_bool()?,
+            strikethrough: self.opt_bool()?,
+        })
+    }
+
+    pub fn range_decoration(&mut self) -> Option<RangeDecoration> {
+        let start = self.u32()?;
+        let end = self.u32()?;
+        let background = self.opt_color()?;
+        let border_color = self.opt_color()?;
+        let border_width = self.f32()?;
+        let corner_radius = self.f32()?;
+        let underline_style = match self.u8()? {
+            0 => DecorationUnderline::None,
+            1 => DecorationUnderline::Solid,
+            2 => DecorationUnderline::Dashed,
+            3 => DecorationUnderline::Wavy,
+            _ => return None,
+        };
+        let underline_color = self.opt_color()?;
+        let layer = match self.u8()? {
+            0 => DecorationLayer::BehindText,
+            1 => DecorationLayer::OverText,
+            _ => return None,
+        };
+        Some(RangeDecoration {
+            start,
+            end,
+            background,
+            border_color,
+            border_width,
+            corner_radius,
+            underline_style,
+            underline_color,
+            layer,
+        })
+    }
+
+    pub fn text_caret(&mut self) -> Option<TextCaret> {
+        let offset = self.u32()?;
+        let style = match self.u8()? {
+            0 => CaretStyle::Bar,
+            1 => CaretStyle::Block,
+            2 => CaretStyle::Underline,
+            _ => return None,
+        };
+        let color = self.color()?;
+        Some(TextCaret {
+            offset,
+            style,
+            color,
+        })
     }
 
     pub fn cursor(&mut self) -> Option<Cursor> {
@@ -512,6 +806,40 @@ impl<'a> Reader<'a> {
                 id: self.u32()?,
                 states: self.a11y_states()?,
             })),
+            14 => Some(RenderOp::SetOverlay(OverlayOp {
+                id: self.u32()?,
+                overlay: self.opt_overlay_spec()?,
+            })),
+            15 => {
+                let id = self.u32()?;
+                let n = self.u32()? as usize;
+                let mut spans = Vec::with_capacity(n);
+                for _ in 0..n {
+                    spans.push(self.text_span()?);
+                }
+                Some(RenderOp::SetTextSpans(TextSpansOp { id, spans }))
+            }
+            16 => {
+                let id = self.u32()?;
+                let n = self.u32()? as usize;
+                let mut decorations = Vec::with_capacity(n);
+                for _ in 0..n {
+                    decorations.push(self.range_decoration()?);
+                }
+                Some(RenderOp::SetTextDecorations(TextDecorationsOp {
+                    id,
+                    decorations,
+                }))
+            }
+            17 => {
+                let id = self.u32()?;
+                let n = self.u32()? as usize;
+                let mut carets = Vec::with_capacity(n);
+                for _ in 0..n {
+                    carets.push(self.text_caret()?);
+                }
+                Some(RenderOp::SetTextCarets(TextCaretsOp { id, carets }))
+            }
             _ => None,
         }
     }
@@ -618,6 +946,15 @@ pub fn push_core_events(events: &[CoreEvent], out: &mut Vec<u8>) {
                 out.push(u8::from(env.prefers_high_contrast));
                 out.extend_from_slice(&env.text_scale.to_le_bytes());
             }
+            CoreEvent::OverlayDismissed(ev) => {
+                out.push(6);
+                out.extend_from_slice(&ev.id.to_le_bytes());
+                let r = match ev.reason {
+                    OverlayDismissReason::OutsideClick => 0,
+                    OverlayDismissReason::Escape => 1,
+                };
+                out.push(r);
+            }
         }
     }
 }
@@ -676,5 +1013,16 @@ pub fn encode_f32_slice(items: &[f32], out: &mut Vec<u8>) {
     out.clear();
     for item in items {
         out.extend_from_slice(&item.to_le_bytes());
+    }
+}
+
+pub fn encode_rects(rects: &[Rect], out: &mut Vec<u8>) {
+    out.clear();
+    out.extend_from_slice(&(rects.len() as u32).to_le_bytes());
+    for r in rects {
+        out.extend_from_slice(&r.x.to_le_bytes());
+        out.extend_from_slice(&r.y.to_le_bytes());
+        out.extend_from_slice(&r.width.to_le_bytes());
+        out.extend_from_slice(&r.height.to_le_bytes());
     }
 }

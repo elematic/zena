@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -15,10 +15,10 @@ use wasmtime::StoreContextMut;
 use wasmtime::component::{
     ComponentType, Destination, Lift, Lower, StreamProducer, StreamResult,
 };
-use zenafx_render::types::{Color, Length};
+use zenafx_render::types::{Color, Length, OverlayDismissReason};
 
 use super::link::UiHostState;
-use super::platform::PlatformRuntime;
+use super::platform::{OverlayDismissEvent, PlatformRuntime};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ComponentType, Lift, Lower)]
 #[component(enum)]
@@ -385,12 +385,14 @@ pub enum WatcherUpdate {
     Ended(u32),
 }
 
-/// Host-side registry of active condition and property watcher streams.
+/// Host-side registry of active condition, property, and overlay dismiss streams.
 #[derive(Clone, Default)]
 pub struct Watchers {
     cond_streams: Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<bool>>>>,
     prop_streams: Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<Option<StyleValue>>>>>,
+    overlay_streams: Arc<Mutex<HashMap<u32, (u64, mpsc::UnboundedSender<OverlayDismissReason>)>>>,
     last: Arc<AtomicU32>,
+    overlay_seq: Arc<AtomicU64>,
 }
 
 impl Watchers {
@@ -467,11 +469,93 @@ impl Watchers {
     pub fn end_all(&self) -> Vec<u32> {
         let mut conds = self.cond_streams.lock().unwrap();
         let mut props = self.prop_streams.lock().unwrap();
+        let mut overlays = self.overlay_streams.lock().unwrap();
         let mut ids: Vec<u32> = conds.keys().copied().collect();
         ids.extend(props.keys().copied());
         conds.clear();
         props.clear();
+        overlays.clear();
         ids
+    }
+
+    pub fn open_overlay(
+        &self,
+        node_id: u32,
+        platform: Arc<Mutex<PlatformRuntime>>,
+    ) -> OverlayDismissStream {
+        let seq = self.overlay_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.overlay_streams.lock().unwrap().insert(node_id, (seq, tx));
+        OverlayDismissStream {
+            node_id,
+            seq,
+            rx,
+            platform,
+            watchers: self.clone(),
+        }
+    }
+
+    pub fn close_overlay(&self, node_id: u32) {
+        self.overlay_streams.lock().unwrap().remove(&node_id);
+    }
+
+    pub fn flush_overlays(&self, dismissals: Vec<OverlayDismissEvent>) {
+        if dismissals.is_empty() {
+            return;
+        }
+        let overlays = self.overlay_streams.lock().unwrap();
+        for ev in dismissals {
+            if let Some((_, tx)) = overlays.get(&ev.node) {
+                let _ = tx.send(ev.reason);
+            }
+        }
+    }
+}
+
+pub struct OverlayDismissStream {
+    node_id: u32,
+    seq: u64,
+    rx: mpsc::UnboundedReceiver<OverlayDismissReason>,
+    platform: Arc<Mutex<PlatformRuntime>>,
+    watchers: Watchers,
+}
+
+impl StreamProducer<UiHostState> for OverlayDismissStream {
+    type Item = OverlayDismissReason;
+    type Buffer = Option<OverlayDismissReason>;
+
+    fn poll_produce<'a>(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        _store: StoreContextMut<'a, UiHostState>,
+        mut destination: Destination<'a, Self::Item, Self::Buffer>,
+        finish: bool,
+    ) -> Poll<wasmtime::Result<StreamResult>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Pending if finish => Poll::Ready(Ok(StreamResult::Cancelled)),
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(reason)) => {
+                destination.set_buffer(Some(reason));
+                Poll::Ready(Ok(StreamResult::Completed))
+            }
+            Poll::Ready(None) => Poll::Ready(Ok(StreamResult::Dropped)),
+        }
+    }
+}
+
+impl Drop for OverlayDismissStream {
+    fn drop(&mut self) {
+        let mut removed = false;
+        {
+            let mut overlays = self.watchers.overlay_streams.lock().unwrap();
+            if overlays.get(&self.node_id).is_some_and(|(s, _)| *s == self.seq) {
+                overlays.remove(&self.node_id);
+                removed = true;
+            }
+        }
+        if removed && let Ok(mut rt) = self.platform.lock() {
+            let _ = rt.hide_overlay(self.node_id);
+        }
     }
 }
 

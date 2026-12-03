@@ -25,6 +25,12 @@ export const CABI_OPT_STYLE_VALUE_SIZE = 24;
 export const CABI_WATCHER_UPDATE_SIZE = 32;
 export const CABI_PLATFORM_DELIVERY_SIZE = 12;
 export const CABI_PLATFORM_CALL_SIZE = 24;
+export const CABI_PATH_CMD_SIZE = 28;
+export const CABI_VECTOR_LAYER_SIZE = 72;
+export const CABI_TEXT_SPAN_SIZE = 52;
+export const CABI_RANGE_DECORATION_SIZE = 84;
+export const CABI_TEXT_CARET_SIZE = 24;
+export const CABI_OVERLAY_DISMISS_SIZE = 8;
 
 /**
  * Growable little-endian binary writer matching `engine/src/codec.rs`.
@@ -260,12 +266,120 @@ const copyOptU8 = (view, offset, out) => {
   }
 };
 
+const copyOptBool = (view, offset, out) => {
+  const tag = view.getUint8(offset);
+  out.u8(tag ? 1 : 0);
+  if (tag) {
+    out.u8(view.getUint8(offset + 1) ? 1 : 0);
+  }
+};
+
+const copyOptU16 = (view, offset, out) => {
+  const tag = view.getUint8(offset);
+  out.u8(tag ? 1 : 0);
+  if (tag) {
+    out.u16(view.getUint16(offset + 2, true));
+  }
+};
+
 const copyOptString = (memBytes, view, offset, out) => {
   const tag = view.getUint8(offset);
   out.u8(tag ? 1 : 0);
   if (tag) {
     out.bytes(readStringBytes(memBytes, view, offset + 4));
   }
+};
+
+const copyRect = (view, offset, out) => {
+  out.f32(view.getFloat32(offset, true));
+  out.f32(view.getFloat32(offset + 4, true));
+  out.f32(view.getFloat32(offset + 8, true));
+  out.f32(view.getFloat32(offset + 12, true));
+};
+
+const copyPathCmd = (view, offset, out) => {
+  const tag = view.getUint8(offset);
+  out.u8(tag);
+  if (tag === 0 || tag === 1) {
+    out.f32(view.getFloat32(offset + 4, true));
+    out.f32(view.getFloat32(offset + 8, true));
+  } else if (tag === 2) {
+    out.f32(view.getFloat32(offset + 4, true));
+    out.f32(view.getFloat32(offset + 8, true));
+    out.f32(view.getFloat32(offset + 12, true));
+    out.f32(view.getFloat32(offset + 16, true));
+  } else if (tag === 3) {
+    out.f32(view.getFloat32(offset + 4, true));
+    out.f32(view.getFloat32(offset + 8, true));
+    out.f32(view.getFloat32(offset + 12, true));
+    out.f32(view.getFloat32(offset + 16, true));
+    out.f32(view.getFloat32(offset + 20, true));
+    out.f32(view.getFloat32(offset + 24, true));
+  }
+};
+
+const copyVectorPaint = (view, offset, out) => {
+  const tag = view.getUint8(offset);
+  out.u8(tag);
+  if (tag === 0) {
+    out.f32(view.getFloat32(offset + 4, true));
+  } else if (tag === 1) {
+    copyColor(view, offset + 4, out);
+  }
+};
+
+const copyVectorLayer = (memBytes, view, offset, out) => {
+  const pTag = view.getUint8(offset);
+  out.u8(pTag);
+  if (pTag === 0) {
+    const ptr = view.getUint32(offset + 4, true);
+    const len = view.getUint32(offset + 8, true);
+    out.u32(len);
+    for (let i = 0; i < len; i++) {
+      copyPathCmd(view, ptr + i * CABI_PATH_CMD_SIZE, out);
+    }
+  } else {
+    out.bytes(readStringBytes(memBytes, view, offset + 4));
+  }
+  const hasFill = view.getUint8(offset + 12) !== 0;
+  out.u8(hasFill ? 1 : 0);
+  if (hasFill) {
+    copyVectorPaint(view, offset + 16, out);
+  }
+  const hasStroke = view.getUint8(offset + 36) !== 0;
+  out.u8(hasStroke ? 1 : 0);
+  if (hasStroke) {
+    copyVectorPaint(view, offset + 40, out);
+    out.f32(view.getFloat32(offset + 60, true));
+    out.u8(view.getUint8(offset + 64));
+    out.u8(view.getUint8(offset + 65));
+  }
+  out.u8(view.getUint8(offset + 68)); // fill-rule
+};
+
+const copyVectorGraphic = (memBytes, view, offset, out) => {
+  copyRect(view, offset, out); // view-box 0..16
+  const layersPtr = view.getUint32(offset + 16, true);
+  const layersLen = view.getUint32(offset + 20, true);
+  out.u32(layersLen);
+  for (let i = 0; i < layersLen; i++) {
+    copyVectorLayer(
+      memBytes,
+      view,
+      layersPtr + i * CABI_VECTOR_LAYER_SIZE,
+      out,
+    );
+  }
+  copyColor(view, offset + 24, out); // color 24..40
+  out.f32(view.getFloat32(offset + 40, true)); // opacity 40..44
+};
+
+const copyImageContent = (view, offset, out) => {
+  out.u32(view.getUint32(offset, true)); // image 0..4
+  out.u8(view.getUint8(offset + 4)); // fit
+  out.f32(view.getFloat32(offset + 8, true)); // opacity
+  out.f32(view.getFloat32(offset + 12, true)); // corner-radius
+  copyOptCorners(view, offset + 16, out); // corner-radii 16..36
 };
 
 const copyBox = (view, offset, out) => {
@@ -314,7 +428,63 @@ const copyNodeStyle = (memBytes, view, offset, out) => {
   } else if (tag === 2) {
     out.bytes(readStringBytes(memBytes, view, offset + 4));
     copyTextStyle(memBytes, view, offset + 12, out);
+  } else if (tag === 3) {
+    copyVectorGraphic(memBytes, view, offset + 4, out);
+  } else if (tag === 4) {
+    copyImageContent(view, offset + 4, out);
   }
+};
+
+const copyOptOverlaySpec = (view, offset, out) => {
+  const tag = view.getUint8(offset);
+  out.u8(tag ? 1 : 0);
+  if (!tag) return;
+  const s = offset + 4;
+  out.u8(view.getUint8(s)); // tier
+  const hasAnchor = view.getUint8(s + 4) !== 0;
+  out.u8(hasAnchor ? 1 : 0);
+  if (hasAnchor) {
+    const a = s + 8;
+    out.u32(view.getUint32(a, true)); // target
+    out.u8(view.getUint8(a + 4)); // placement
+    out.f32(view.getFloat32(a + 8, true)); // main-offset
+    out.f32(view.getFloat32(a + 12, true)); // cross-offset
+    out.u8(view.getUint8(a + 16) ? 1 : 0); // flip
+    out.u8(view.getUint8(a + 17) ? 1 : 0); // shift
+  }
+  out.u8(view.getUint8(s + 28) ? 1 : 0); // modal
+  copyOptColor(view, s + 32, out); // scrim-color
+  out.u8(view.getUint8(s + 52) ? 1 : 0); // dismiss-on-outside
+  out.u8(view.getUint8(s + 53) ? 1 : 0); // dismiss-on-escape
+};
+
+const copyTextSpan = (memBytes, view, offset, out) => {
+  out.u32(view.getUint32(offset, true)); // start
+  out.u32(view.getUint32(offset + 4, true)); // end
+  copyOptColor(view, offset + 8, out); // color
+  copyOptU16(view, offset + 28, out); // weight
+  copyOptBool(view, offset + 32, out); // italic
+  copyOptString(memBytes, view, offset + 36, out); // font-family
+  copyOptBool(view, offset + 48, out); // underline
+  copyOptBool(view, offset + 50, out); // strikethrough
+};
+
+const copyRangeDecoration = (view, offset, out) => {
+  out.u32(view.getUint32(offset, true)); // start
+  out.u32(view.getUint32(offset + 4, true)); // end
+  copyOptColor(view, offset + 8, out); // background
+  copyOptColor(view, offset + 28, out); // border-color
+  out.f32(view.getFloat32(offset + 48, true)); // border-width
+  out.f32(view.getFloat32(offset + 52, true)); // corner-radius
+  out.u8(view.getUint8(offset + 56)); // underline-style
+  copyOptColor(view, offset + 60, out); // underline-color
+  out.u8(view.getUint8(offset + 80)); // layer
+};
+
+const copyTextCaret = (view, offset, out) => {
+  out.u32(view.getUint32(offset, true)); // offset
+  out.u8(view.getUint8(offset + 4)); // style
+  copyColor(view, offset + 8, out); // color
 };
 
 const copyOptSemantics = (memBytes, view, offset, out) => {
@@ -434,6 +604,43 @@ export const transcodeRenderOps = (platformMemory, opsPtr, opsLen) => {
         out.u32(view.getUint32(off + 4, true));
         out.u16(view.getUint16(off + 8, true));
         break;
+      case 14: // set-overlay(id @4, overlay: option<overlay-spec> @8..68)
+        out.u32(view.getUint32(off + 4, true));
+        copyOptOverlaySpec(view, off + 8, out);
+        break;
+      case 15: {
+        // set-text-spans(id @4, ptr @8, len @12)
+        out.u32(view.getUint32(off + 4, true));
+        const sPtr = view.getUint32(off + 8, true);
+        const sLen = view.getUint32(off + 12, true);
+        out.u32(sLen);
+        for (let j = 0; j < sLen; j++) {
+          copyTextSpan(memBytes, view, sPtr + j * CABI_TEXT_SPAN_SIZE, out);
+        }
+        break;
+      }
+      case 16: {
+        // set-text-decorations(id @4, ptr @8, len @12)
+        out.u32(view.getUint32(off + 4, true));
+        const dPtr = view.getUint32(off + 8, true);
+        const dLen = view.getUint32(off + 12, true);
+        out.u32(dLen);
+        for (let j = 0; j < dLen; j++) {
+          copyRangeDecoration(view, dPtr + j * CABI_RANGE_DECORATION_SIZE, out);
+        }
+        break;
+      }
+      case 17: {
+        // set-text-carets(id @4, ptr @8, len @12)
+        out.u32(view.getUint32(off + 4, true));
+        const cPtr = view.getUint32(off + 8, true);
+        const cLen = view.getUint32(off + 12, true);
+        out.u32(cLen);
+        for (let j = 0; j < cLen; j++) {
+          copyTextCaret(view, cPtr + j * CABI_TEXT_CARET_SIZE, out);
+        }
+        break;
+      }
       default:
         throw new Error(`Unknown render-op tag ${tag}`);
     }
@@ -485,6 +692,12 @@ const readCoreEvents = (r) => {
         prefersHighContrast: r.u8() !== 0,
         textScale: r.f32(),
       };
+    } else if (tag === 6) {
+      events[i] = {
+        kind: 'overlayDismissed',
+        id: r.u32(),
+        reason: r.u8(),
+      };
     } else {
       throw new Error(`Unknown CoreEvent tag ${tag}`);
     }
@@ -531,12 +744,40 @@ export const decodeNoticeKey = (bytes) => {
   const r = new BinaryReader(bytes);
   const defaultAction = r.u8();
   const focused = r.optU32();
-  return {defaultAction, focused};
+  const dirty = r.u8() !== 0;
+  const events = readCoreEvents(r);
+  return {defaultAction, focused, dirty, events};
+};
+
+export const decodeU32 = (bytes) => {
+  const r = new BinaryReader(bytes);
+  return r.u32();
+};
+
+export const decodeSize = (bytes) => {
+  const r = new BinaryReader(bytes);
+  return {width: r.f32(), height: r.f32()};
 };
 
 export const decodeRect = (bytes) => {
   const r = new BinaryReader(bytes);
   return {x: r.f32(), y: r.f32(), width: r.f32(), height: r.f32()};
+};
+
+export const decodeRectList = (bytes) => {
+  if (bytes.length === 0) return [];
+  const r = new BinaryReader(bytes);
+  const count = r.u32();
+  const list = new Array(count);
+  for (let i = 0; i < count; i++) {
+    list[i] = {x: r.f32(), y: r.f32(), width: r.f32(), height: r.f32()};
+  }
+  return list;
+};
+
+export const decodeTextRange = (bytes) => {
+  const r = new BinaryReader(bytes);
+  return {start: r.u32(), end: r.u32()};
 };
 
 export const decodeU32List = (bytes) => {
@@ -620,6 +861,10 @@ export const writeCoreEventsToPlatform = (mem, realloc, events) => {
       view.setUint8(o + 6, ev.prefersHighContrast ? 1 : 0);
       view.setUint8(o + 7, 0);
       view.setFloat32(o + 8, ev.textScale, true);
+    } else if (ev.kind === 'overlayDismissed') {
+      view.setUint32(o, 6, true);
+      view.setUint32(o + 4, ev.id >>> 0, true);
+      view.setUint8(o + 8, ev.reason & 0xff);
     }
   }
   return {ptr: listPtr, len: events.length};
@@ -636,6 +881,21 @@ export const readU32ListFromPlatform = (mem, retptr) => {
   const out = new Array(len);
   for (let i = 0; i < len; i++) {
     out[i] = view.getUint32(ptr + i * 4, true);
+  }
+  return out;
+};
+
+export const readOverlayDismissalsFromPlatform = (mem, retptr) => {
+  const view = new DataView(mem.buffer);
+  const ptr = view.getUint32(retptr, true);
+  const len = view.getUint32(retptr + 4, true);
+  const out = new Array(len);
+  for (let i = 0; i < len; i++) {
+    const o = ptr + i * CABI_OVERLAY_DISMISS_SIZE;
+    out[i] = {
+      node: view.getUint32(o, true),
+      reason: view.getUint8(o + 4),
+    };
   }
   return out;
 };
@@ -780,6 +1040,173 @@ const copyOptStr = (srcMem, srcView, optOff, dstMem, dstRealloc) => {
   return copyStringSlice(srcMem, p, l, dstMem, dstRealloc);
 };
 
+export const copyBytesTo = (srcMem, srcPtr, count, dstMem, dstRealloc) => {
+  if (count === 0) return {ptr: 0, len: 0};
+  const ptr = copyRawBytes(srcMem, srcPtr, count, 1, dstMem, dstRealloc);
+  return {ptr, len: count >>> 0};
+};
+
+export const copyVectorLayersTo = (
+  srcMem,
+  srcPtr,
+  count,
+  dstMem,
+  dstRealloc,
+) => {
+  if (count === 0) return {ptr: 0, len: 0};
+  const byteLen = count * CABI_VECTOR_LAYER_SIZE;
+  const dstPtr = copyRawBytes(srcMem, srcPtr, byteLen, 4, dstMem, dstRealloc);
+
+  const srcView = new DataView(srcMem.buffer);
+  const patches = [];
+  for (let i = 0; i < count; i++) {
+    const sOff = (srcPtr >>> 0) + i * CABI_VECTOR_LAYER_SIZE;
+    const pTag = srcView.getUint8(sOff);
+    const p = srcView.getUint32(sOff + 4, true);
+    const l = srcView.getUint32(sOff + 8, true);
+    if (pTag === 0) {
+      const cmdPtr =
+        l > 0
+          ? copyRawBytes(
+              srcMem,
+              p,
+              l * CABI_PATH_CMD_SIZE,
+              4,
+              dstMem,
+              dstRealloc,
+            )
+          : 0;
+      patches.push({i, ptr: cmdPtr, len: l >>> 0});
+    } else {
+      const copied = copyStringSlice(srcMem, p, l, dstMem, dstRealloc);
+      patches.push({i, ptr: copied.ptr, len: copied.len});
+    }
+  }
+  if (patches.length > 0) {
+    const dstView = new DataView(dstMem.buffer);
+    for (const p of patches) {
+      const dOff = dstPtr + p.i * CABI_VECTOR_LAYER_SIZE;
+      dstView.setUint32(dOff + 4, p.ptr, true);
+      dstView.setUint32(dOff + 8, p.len, true);
+    }
+  }
+  return {ptr: dstPtr, len: count >>> 0};
+};
+
+export const copyTextSpansTo = (srcMem, srcPtr, count, dstMem, dstRealloc) => {
+  if (count === 0) return {ptr: 0, len: 0};
+  const byteLen = count * CABI_TEXT_SPAN_SIZE;
+  const dstPtr = copyRawBytes(srcMem, srcPtr, byteLen, 4, dstMem, dstRealloc);
+
+  const srcView = new DataView(srcMem.buffer);
+  const patches = [];
+  for (let i = 0; i < count; i++) {
+    const sOff = (srcPtr >>> 0) + i * CABI_TEXT_SPAN_SIZE;
+    // font-family: option<string> @36..48
+    const ff = copyOptStr(srcMem, srcView, sOff + 36, dstMem, dstRealloc);
+    if (ff) {
+      patches.push({i, ff});
+    }
+  }
+  if (patches.length > 0) {
+    const dstView = new DataView(dstMem.buffer);
+    for (const p of patches) {
+      const dOff = dstPtr + p.i * CABI_TEXT_SPAN_SIZE;
+      dstView.setUint32(dOff + 40, p.ff.ptr, true);
+      dstView.setUint32(dOff + 44, p.ff.len, true);
+    }
+  }
+  return {ptr: dstPtr, len: count >>> 0};
+};
+
+export const copyRangeDecorationsTo = (
+  srcMem,
+  srcPtr,
+  count,
+  dstMem,
+  dstRealloc,
+) => {
+  if (count === 0) return {ptr: 0, len: 0};
+  const ptr = copyRawBytes(
+    srcMem,
+    srcPtr,
+    count * CABI_RANGE_DECORATION_SIZE,
+    4,
+    dstMem,
+    dstRealloc,
+  );
+  return {ptr, len: count >>> 0};
+};
+
+export const copyTextCaretsTo = (srcMem, srcPtr, count, dstMem, dstRealloc) => {
+  if (count === 0) return {ptr: 0, len: 0};
+  const ptr = copyRawBytes(
+    srcMem,
+    srcPtr,
+    count * CABI_TEXT_CARET_SIZE,
+    4,
+    dstMem,
+    dstRealloc,
+  );
+  return {ptr, len: count >>> 0};
+};
+
+export const transcodeShowOverlayArgs = (
+  srcMem,
+  srcPtr,
+  dstMem,
+  dstRealloc,
+) => {
+  const sView = new DataView(srcMem.buffer);
+  const s = srcPtr >>> 0;
+  const node = sView.getUint32(s, true);
+  const hasAnchorNode = sView.getUint8(s + 4) !== 0;
+  const anchorNode = hasAnchorNode ? sView.getUint32(s + 8, true) : 0;
+  const tier = sView.getUint8(s + 12);
+  const hasAnchorSpec = sView.getUint8(s + 16) !== 0;
+  const hasAnchor = hasAnchorNode && hasAnchorSpec;
+  const target = hasAnchor ? sView.getUint32(s + 20, true) : 0;
+  const placement = hasAnchor ? sView.getUint8(s + 24) : 0;
+  const mainOffset = hasAnchor ? sView.getFloat32(s + 28, true) : 0;
+  const crossOffset = hasAnchor ? sView.getFloat32(s + 32, true) : 0;
+  const flip = hasAnchor ? sView.getUint8(s + 36) : 0;
+  const shift = hasAnchor ? sView.getUint8(s + 37) : 0;
+  const modal = sView.getUint8(s + 40);
+  const hasScrim = sView.getUint8(s + 44) !== 0;
+  const scrimR = hasScrim ? sView.getFloat32(s + 48, true) : 0;
+  const scrimG = hasScrim ? sView.getFloat32(s + 52, true) : 0;
+  const scrimB = hasScrim ? sView.getFloat32(s + 56, true) : 0;
+  const scrimA = hasScrim ? sView.getFloat32(s + 60, true) : 0;
+  const dismissOnOutside = sView.getUint8(s + 64);
+  const dismissOnEscape = sView.getUint8(s + 65);
+
+  const dstPtr = dstRealloc(0, 0, 4, 64) >>> 0;
+  const dView = new DataView(dstMem.buffer);
+  dView.setUint32(dstPtr, node, true);
+  dView.setUint8(dstPtr + 4, tier);
+  dView.setUint8(dstPtr + 8, hasAnchor ? 1 : 0);
+  if (hasAnchor) {
+    dView.setUint32(dstPtr + 12, anchorNode, true);
+    dView.setUint32(dstPtr + 16, target, true);
+    dView.setUint8(dstPtr + 20, placement);
+    dView.setFloat32(dstPtr + 24, mainOffset, true);
+    dView.setFloat32(dstPtr + 28, crossOffset, true);
+    dView.setUint8(dstPtr + 32, flip ? 1 : 0);
+    dView.setUint8(dstPtr + 33, shift ? 1 : 0);
+  }
+  dView.setUint8(dstPtr + 36, modal ? 1 : 0);
+  dView.setUint8(dstPtr + 40, hasScrim ? 1 : 0);
+  if (hasScrim) {
+    dView.setFloat32(dstPtr + 44, scrimR, true);
+    dView.setFloat32(dstPtr + 48, scrimG, true);
+    dView.setFloat32(dstPtr + 52, scrimB, true);
+    dView.setFloat32(dstPtr + 56, scrimA, true);
+  }
+  dView.setUint8(dstPtr + 60, dismissOnOutside ? 1 : 0);
+  dView.setUint8(dstPtr + 61, dismissOnEscape ? 1 : 0);
+  return {node, ptr: dstPtr};
+};
+
 export const copyNodeDefsTo = (srcMem, srcPtr, count, dstMem, dstRealloc) => {
   if (count === 0) return {ptr: 0, len: 0};
   const byteLen = count * CABI_NODE_DEF_SIZE;
@@ -791,14 +1218,20 @@ export const copyNodeDefsTo = (srcMem, srcPtr, count, dstMem, dstRealloc) => {
     const sOff = (srcPtr >>> 0) + i * CABI_NODE_DEF_SIZE;
     let content = null;
     let family = null;
-    // node-style at +156; tag=2 is text: content string @160, family string @168
-    if (srcView.getUint8(sOff + 156) === 2) {
+    let vectorLayers = null;
+    // node-style at +156; tag=2 is text, tag=3 is vector
+    const styleTag = srcView.getUint8(sOff + 156);
+    if (styleTag === 2) {
       const cPtr = srcView.getUint32(sOff + 160, true);
       const cLen = srcView.getUint32(sOff + 164, true);
       const fPtr = srcView.getUint32(sOff + 168, true);
       const fLen = srcView.getUint32(sOff + 172, true);
       content = copyStringSlice(srcMem, cPtr, cLen, dstMem, dstRealloc);
       family = copyStringSlice(srcMem, fPtr, fLen, dstMem, dstRealloc);
+    } else if (styleTag === 3) {
+      const lPtr = srcView.getUint32(sOff + 176, true);
+      const lLen = srcView.getUint32(sOff + 180, true);
+      vectorLayers = copyVectorLayersTo(srcMem, lPtr, lLen, dstMem, dstRealloc);
     }
     let semName = null;
     let semDesc = null;
@@ -810,8 +1243,16 @@ export const copyNodeDefsTo = (srcMem, srcPtr, count, dstMem, dstRealloc) => {
       semDesc = copyOptStr(srcMem, srcView, semOff + 16, dstMem, dstRealloc);
       semValText = copyOptStr(srcMem, srcView, semOff + 56, dstMem, dstRealloc);
     }
-    if (content || family || semName || semDesc || semValText) {
-      patches.push({i, content, family, semName, semDesc, semValText});
+    if (content || family || vectorLayers || semName || semDesc || semValText) {
+      patches.push({
+        i,
+        content,
+        family,
+        vectorLayers,
+        semName,
+        semDesc,
+        semValText,
+      });
     }
   }
   if (patches.length > 0) {
@@ -825,6 +1266,10 @@ export const copyNodeDefsTo = (srcMem, srcPtr, count, dstMem, dstRealloc) => {
       if (p.family) {
         dstView.setUint32(dOff + 168, p.family.ptr, true);
         dstView.setUint32(dOff + 172, p.family.len, true);
+      }
+      if (p.vectorLayers) {
+        dstView.setUint32(dOff + 176, p.vectorLayers.ptr, true);
+        dstView.setUint32(dOff + 180, p.vectorLayers.len, true);
       }
       const dSem = dOff + 420;
       if (p.semName) {
@@ -906,6 +1351,12 @@ export const copyBindingUpdatesTo = (
       if (semName || semDesc || semValText) {
         patches.push({i, kind: 'sem', semName, semDesc, semValText});
       }
+    } else if (tag === 6) {
+      // tag=6: vector(vector-graphic @8), layers list at +24/+28
+      const lPtr = srcView.getUint32(sOff + 24, true);
+      const lLen = srcView.getUint32(sOff + 28, true);
+      const copied = copyVectorLayersTo(srcMem, lPtr, lLen, dstMem, dstRealloc);
+      patches.push({i, kind: 'vector', copied});
     }
   }
   if (patches.length > 0) {
@@ -915,6 +1366,9 @@ export const copyBindingUpdatesTo = (
       if (p.kind === 'str') {
         dstView.setUint32(dOff + 8, p.copied.ptr, true);
         dstView.setUint32(dOff + 12, p.copied.len, true);
+      } else if (p.kind === 'vector') {
+        dstView.setUint32(dOff + 24, p.copied.ptr, true);
+        dstView.setUint32(dOff + 28, p.copied.len, true);
       } else {
         const dSem = dOff + 12;
         if (p.semName) {
