@@ -225,6 +225,11 @@ export class ZenaProject extends LitElement {
 
   private worker?: Worker;
   private serverWorker?: Worker;
+  private serverWorkFs?: {
+    writeFile(p: string, b: Uint8Array): void;
+    unlink(p: string): void;
+    rename(a: string, b: string): void;
+  };
   private serverHttpBridge?: {
     handleMessage(msg: unknown): boolean;
     dispose(): void;
@@ -769,6 +774,19 @@ export class ZenaProject extends LitElement {
   setFileContent(filename: string, content: string) {
     this._fileMap[filename] = content;
     this.compiledWasmCache.clear();
+    if (this.serverWorkFs) {
+      const clean = filename.replace(/^\.?\//, '');
+      if (clean) {
+        try {
+          this.serverWorkFs.writeFile(
+            `/work/${clean}`,
+            new TextEncoder().encode(content),
+          );
+        } catch {
+          // Best-effort live VFS sync.
+        }
+      }
+    }
     const fileIndex = this._files.findIndex((f) => f.name === filename);
     if (fileIndex >= 0) {
       this._files[fileIndex] = {...this._files[fileIndex], content};
@@ -822,6 +840,19 @@ export class ZenaProject extends LitElement {
     this._files.push({name: candidate, content});
     this._fileMap[candidate] = content;
     this.compiledWasmCache.clear();
+    if (this.serverWorkFs) {
+      const clean = candidate.replace(/^\.?\//, '');
+      if (clean) {
+        try {
+          this.serverWorkFs.writeFile(
+            `/work/${clean}`,
+            new TextEncoder().encode(content),
+          );
+        } catch {
+          // Best-effort live VFS sync.
+        }
+      }
+    }
     this.activeFile = candidate;
 
     this.dispatchEvent(
@@ -850,6 +881,17 @@ export class ZenaProject extends LitElement {
     this._fileMap[newFilename] = content;
     this._files = nextFiles;
     this.compiledWasmCache.clear();
+    if (this.serverWorkFs) {
+      const oldClean = oldFilename.replace(/^\.?\//, '');
+      const newClean = newFilename.replace(/^\.?\//, '');
+      if (oldClean && newClean) {
+        try {
+          this.serverWorkFs.rename(`/work/${oldClean}`, `/work/${newClean}`);
+        } catch {
+          // Best-effort live VFS sync.
+        }
+      }
+    }
 
     if (this.activeFile === oldFilename) {
       this.activeFile = newFilename;
@@ -875,6 +917,16 @@ export class ZenaProject extends LitElement {
     this._files = this._files.filter((f) => f.name !== filename);
     delete this._fileMap[filename];
     this.compiledWasmCache.clear();
+    if (this.serverWorkFs) {
+      const clean = filename.replace(/^\.?\//, '');
+      if (clean) {
+        try {
+          this.serverWorkFs.unlink(`/work/${clean}`);
+        } catch {
+          // Best-effort live VFS sync.
+        }
+      }
+    }
 
     if (this.activeFile === filename) {
       this.activeFile = this._files[0]?.name ?? 'main.zena';
@@ -1147,6 +1199,7 @@ export class ZenaProject extends LitElement {
     this.serverHttpBridge = undefined;
     this.serverWorker?.terminate();
     this.serverWorker = undefined;
+    this.serverWorkFs = undefined;
   }
 
   /**
@@ -1159,6 +1212,7 @@ export class ZenaProject extends LitElement {
     this.serverHttpBridge = undefined;
     this.serverWorker?.terminate();
     this.serverWorker = undefined;
+    this.serverWorkFs = undefined;
 
     if (this.#connected && (!this.hasUpdated || this.isUpdatePending)) {
       await this.updateComplete;
@@ -1222,6 +1276,7 @@ export class ZenaProject extends LitElement {
     const worker = new Worker(workerUrl, {type: 'module'});
     const bridge = runtime.createWorkerHttpBridge(worker, registry);
     this.serverWorker = worker;
+    this.serverWorkFs = workFs;
     this.serverHttpBridge = bridge;
 
     const stdoutDecoder = new TextDecoder();
