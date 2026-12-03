@@ -1,0 +1,657 @@
+//! Headless ZenaFX driver (`DriverSession`), PNG screenshot capture/diffing,
+//! WebDriver-style HTTP server, and console DevTools / Perf formatters.
+//!
+//! Shared by:
+//! - `zfx screenshot <app.wasm> -o out.png`
+//! - `zfx driver <app.wasm> [--port 0]`
+//! - `zfx --test <test_component.wasm>` (in-process `zenafx:host/driver@0.1.0`)
+//! - Rust integration tests and Zena `TestHost` / `DriverClient` suites
+
+pub mod devtools;
+pub mod http;
+pub mod png_io;
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow};
+use wasmtime::Engine;
+
+use crate::loader::{Capabilities, GuestScene};
+use crate::ui::events::{KeyEvent, Modifiers, PointerInput};
+use crate::ui::paint::Painter;
+use crate::ui::surface::Scene;
+use crate::ui::types::{Command, FrameEvent};
+use zenafx_render::core::RenderNodeInspect;
+use zenafx_render::scene::NodeStyle;
+
+pub use devtools::{FramePerf, format_color, format_node_inspection, format_perf_line, format_scene_snapshot};
+pub use png_io::{ScreenshotDiff, compare_painter_to_golden, decode_rgba_png, diff_rgba, encode_rgba_png, painter_to_png};
+
+/// Default settle timeout for headless driver actions.
+pub const DEFAULT_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// JSON-serializable bounding rectangle.
+#[derive(Copy, Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct JsonRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl From<zenafx_render::types::Rect> for JsonRect {
+    fn from(r: zenafx_render::types::Rect) -> Self {
+        Self {
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+        }
+    }
+}
+
+/// JSON-serializable edge insets.
+#[derive(Copy, Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct JsonEdges {
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub left: f32,
+}
+
+impl From<zenafx_render::types::Edges> for JsonEdges {
+    fn from(e: zenafx_render::types::Edges) -> Self {
+        Self {
+            top: e.top,
+            right: e.right,
+            bottom: e.bottom,
+            left: e.left,
+        }
+    }
+}
+
+/// JSON-serializable inspection snapshot of one render node.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct InspectNode {
+    pub id: u32,
+    pub parent: Option<u32>,
+    pub children: Vec<u32>,
+    pub kind: String,
+    pub bounds: Option<JsonRect>,
+    pub padding: JsonEdges,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+    pub reach_x: f32,
+    pub reach_y: f32,
+    pub text: Option<String>,
+    pub background: Option<String>,
+    pub border_color: Option<String>,
+    pub border_width: f32,
+    pub corner_radius: f32,
+    pub focusable: bool,
+    pub editable: bool,
+    pub unselectable: bool,
+    pub hovered: bool,
+    pub pressed: bool,
+    pub focused: bool,
+    pub spilled: bool,
+}
+
+impl InspectNode {
+    pub fn from_render(n: &RenderNodeInspect) -> Self {
+        let (background, border_color, border_width, corner_radius) = match &n.style {
+            NodeStyle::Fill(bs) => (
+                bs.background.map(format_color),
+                bs.border_color.map(format_color),
+                bs.border_width,
+                bs.corner_radius,
+            ),
+            _ => (None, None, 0.0, 0.0),
+        };
+        let reach = n.reach.unwrap_or(zenafx_render::types::Size {
+            width: 0.0,
+            height: 0.0,
+        });
+        Self {
+            id: n.id,
+            parent: n.parent,
+            children: n.children.clone(),
+            kind: n.kind.to_owned(),
+            bounds: n.bounds.map(JsonRect::from),
+            padding: JsonEdges::from(n.padding),
+            scroll_x: n.scroll.0,
+            scroll_y: n.scroll.1,
+            reach_x: reach.width,
+            reach_y: reach.height,
+            text: n.text.clone(),
+            background,
+            border_color,
+            border_width,
+            corner_radius,
+            focusable: n.focusable,
+            editable: n.editable,
+            unselectable: n.unselectable,
+            hovered: n.hovered,
+            pressed: n.pressed,
+            focused: n.focused,
+            spilled: n.spilled,
+        }
+    }
+}
+
+/// JSON-serializable tree inspection payload.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct InspectTree {
+    pub width: u32,
+    pub height: u32,
+    pub scale: f32,
+    pub nodes: Vec<InspectNode>,
+}
+
+/// Scriptable action used by `zfx screenshot --actions <file.json>`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum DriverAction {
+    Resize {
+        width: u32,
+        height: u32,
+        scale: Option<f32>,
+    },
+    Move {
+        x: f32,
+        y: f32,
+    },
+    Click {
+        x: f32,
+        y: f32,
+    },
+    ClickText {
+        text: String,
+        exact: Option<bool>,
+    },
+    DoubleClick {
+        x: f32,
+        y: f32,
+    },
+    Drag {
+        x: f32,
+        y: f32,
+        x2: f32,
+        y2: f32,
+        steps: Option<u32>,
+    },
+    Wheel {
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+    },
+    Key {
+        key: String,
+        code: Option<String>,
+        shift: Option<bool>,
+        control: Option<bool>,
+        alt: Option<bool>,
+        meta: Option<bool>,
+    },
+    Type {
+        text: String,
+    },
+    WaitMs {
+        ms: u64,
+    },
+    InspectHighlight {
+        x: f32,
+        y: f32,
+    },
+    Screenshot {
+        path: String,
+    },
+}
+
+/// Headless driver session over one [`GuestScene`] and software [`Painter`].
+pub struct DriverSession {
+    scene: GuestScene,
+    painter: Painter,
+    width: u32,
+    height: u32,
+    scale: f32,
+    started: Instant,
+    frame_index: u64,
+    last_perf: FramePerf,
+    last_commands: Vec<Command>,
+}
+
+impl DriverSession {
+    /// Wrap an already-loaded [`GuestScene`] in a headless driver session.
+    pub fn from_scene(scene: GuestScene, width: u32, height: u32, scale: f32) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
+        let scale = if scale > 0.0 { scale } else { 1.0 };
+        scene.text().lock().unwrap().set_scale(scale);
+        Self {
+            scene,
+            painter: Painter::new(width.min(u16::MAX as u32) as u16, height.min(u16::MAX as u32) as u16),
+            width,
+            height,
+            scale,
+            started: Instant::now(),
+            frame_index: 0,
+            last_perf: FramePerf::default(),
+            last_commands: Vec::new(),
+        }
+    }
+
+    /// Load a standalone ZenaFX `.wasm` component into a headless session.
+    pub fn load(
+        engine: &Engine,
+        app_path: &Path,
+        platform_path: Option<&Path>,
+        capabilities: Capabilities,
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) -> Result<Self> {
+        let scene = GuestScene::load_with_options(engine, app_path, platform_path, capabilities)?;
+        Ok(Self::from_scene(scene, width, height, scale))
+    }
+
+    /// Register all `.ttf`/`.otf` font files from `dir` for deterministic rendering.
+    pub fn register_font_dir(&mut self, dir: &Path) -> Result<usize> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .with_context(|| format!("failed to read font directory {}", dir.display()))?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ttf") || ext.eq_ignore_ascii_case("otf"))
+            })
+            .collect();
+        entries.sort();
+        let mut faces = 0usize;
+        let text = self.scene.text();
+        let mut guard = text.lock().unwrap();
+        for path in entries {
+            let bytes = std::fs::read(&path)
+                .with_context(|| format!("failed to read font file {}", path.display()))?;
+            faces += guard.register_font(bytes);
+        }
+        Ok(faces)
+    }
+
+    pub fn scene(&self) -> &GuestScene {
+        &self.scene
+    }
+
+    pub fn scene_mut(&mut self) -> &mut GuestScene {
+        &mut self.scene
+    }
+
+    pub fn viewport(&self) -> (u32, u32, f32) {
+        (self.width, self.height, self.scale)
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32, scale: Option<f32>) {
+        self.width = width.max(1);
+        self.height = height.max(1);
+        if let Some(s) = scale
+            && s > 0.0
+        {
+            self.scale = s;
+            self.scene.text().lock().unwrap().set_scale(s);
+        }
+        self.painter.resize(
+            self.width.min(u16::MAX as u32) as u16,
+            self.height.min(u16::MAX as u32) as u16,
+        );
+    }
+
+    /// Run one frame: solve/display-list in `GuestScene` + rasterize via `vello_cpu`.
+    pub fn frame(&mut self) -> FramePerf {
+        let ev = FrameEvent {
+            time_ms: self.started.elapsed().as_secs_f64() * 1000.0,
+            width: self.width,
+            height: self.height,
+            scale: self.scale,
+        };
+        let commands = self.scene.frame(ev);
+        let text = self.scene.text();
+        let bg = self.scene.background();
+        let raster_us = {
+            let text_guard = text.lock().unwrap();
+            self.painter.draw_timed(&commands, bg, &text_guard)
+        };
+        self.frame_index += 1;
+        let (solves, stats) = self.scene.render_stats();
+        let perf = FramePerf::from_parts(
+            self.frame_index,
+            self.width,
+            self.height,
+            self.scale,
+            solves,
+            stats,
+            raster_us,
+            0,
+            self.scene.guest_entries(),
+            self.scene.writes(),
+            self.scene.events_delivered(),
+        );
+        self.last_commands = commands;
+        self.last_perf = perf;
+        perf
+    }
+
+    /// Pump frames and wait until all in-flight input events have been delivered
+    /// and the scene settles with no dirty tree mutations remaining.
+    pub fn settle(&mut self, timeout: Duration) -> Result<FramePerf> {
+        let deadline = Instant::now() + timeout;
+        let mut perf = self.frame();
+        loop {
+            while self.scene.undelivered() > 0 {
+                if Instant::now() > deadline {
+                    return Err(anyhow!(
+                        "timed out waiting for {} undelivered input event(s)",
+                        self.scene.undelivered()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if self.scene.wants_another_frame() {
+                perf = self.frame();
+                continue;
+            }
+            // Brief quiescence check for async guest updates triggered by a reply.
+            let writes_before = self.scene.writes();
+            std::thread::sleep(Duration::from_millis(2));
+            if self.scene.undelivered() == 0
+                && !self.scene.wants_another_frame()
+                && self.scene.writes() == writes_before
+            {
+                return Ok(perf);
+            }
+            if Instant::now() > deadline {
+                return Ok(perf);
+            }
+            perf = self.frame();
+        }
+    }
+
+    pub fn last_perf(&self) -> FramePerf {
+        self.last_perf
+    }
+
+    pub fn last_commands(&self) -> &[Command] {
+        &self.last_commands
+    }
+
+    pub fn pointer_move(&mut self, x: f32, y: f32) -> Result<FramePerf> {
+        self.scene.pointer(PointerInput::Moved { x, y });
+        self.settle(DEFAULT_SETTLE_TIMEOUT)
+    }
+
+    pub fn pointer_down(&mut self, x: f32, y: f32, button: u8) -> Result<FramePerf> {
+        self.scene.pointer(PointerInput::Button {
+            x,
+            y,
+            button,
+            down: true,
+        });
+        self.settle(DEFAULT_SETTLE_TIMEOUT)
+    }
+
+    pub fn pointer_up(&mut self, x: f32, y: f32, button: u8) -> Result<FramePerf> {
+        self.scene.pointer(PointerInput::Button {
+            x,
+            y,
+            button,
+            down: false,
+        });
+        self.settle(DEFAULT_SETTLE_TIMEOUT)
+    }
+
+    pub fn click(&mut self, x: f32, y: f32) -> Result<FramePerf> {
+        self.pointer_move(x, y)?;
+        self.pointer_down(x, y, 0)?;
+        self.pointer_up(x, y, 0)
+    }
+
+    pub fn double_click(&mut self, x: f32, y: f32) -> Result<FramePerf> {
+        self.click(x, y)?;
+        self.click(x, y)
+    }
+
+    pub fn drag(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        steps: u32,
+    ) -> Result<FramePerf> {
+        let steps = steps.max(1);
+        self.pointer_move(x0, y0)?;
+        self.pointer_down(x0, y0, 0)?;
+        for i in 1..=steps {
+            let t = (i as f32) / (steps as f32);
+            let x = x0 + (x1 - x0) * t;
+            let y = y0 + (y1 - y0) * t;
+            self.pointer_move(x, y)?;
+        }
+        self.pointer_up(x1, y1, 0)
+    }
+
+    pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> Result<FramePerf> {
+        self.scene.pointer(PointerInput::Wheel { x, y, dx, dy });
+        self.settle(DEFAULT_SETTLE_TIMEOUT)
+    }
+
+    pub fn key_down(
+        &mut self,
+        key: &str,
+        code: &str,
+        modifiers: Modifiers,
+        text: Option<String>,
+    ) -> Result<FramePerf> {
+        self.scene.key(KeyEvent {
+            down: true,
+            key: key.to_owned(),
+            code: code.to_owned(),
+            modifiers,
+            repeat: false,
+            text,
+        });
+        self.settle(DEFAULT_SETTLE_TIMEOUT)
+    }
+
+    pub fn key_up(&mut self, key: &str, code: &str, modifiers: Modifiers) -> Result<FramePerf> {
+        self.scene.key(KeyEvent {
+            down: false,
+            key: key.to_owned(),
+            code: code.to_owned(),
+            modifiers,
+            repeat: false,
+            text: None,
+        });
+        self.settle(DEFAULT_SETTLE_TIMEOUT)
+    }
+
+    pub fn press_key(&mut self, key: &str, code: &str, modifiers: Modifiers) -> Result<FramePerf> {
+        let typed = if key.chars().count() == 1 && !modifiers.control && !modifiers.meta {
+            Some(key.to_owned())
+        } else {
+            None
+        };
+        self.key_down(key, code, modifiers, typed)?;
+        self.key_up(key, code, modifiers)
+    }
+
+    pub fn type_text(&mut self, text: &str) -> Result<FramePerf> {
+        let mut perf = self.last_perf;
+        for ch in text.chars() {
+            let s = ch.to_string();
+            let mods = Modifiers {
+                shift: ch.is_uppercase(),
+                ..Modifiers::default()
+            };
+            let _ = self.key_down(&s, "", mods, Some(s.clone()))?;
+            perf = self.key_up(&s, "", mods)?;
+        }
+        Ok(perf)
+    }
+
+    pub fn inspect_tree(&self) -> InspectTree {
+        let raw = self.scene.inspect_render_tree();
+        InspectTree {
+            width: self.width,
+            height: self.height,
+            scale: self.scale,
+            nodes: raw.iter().map(InspectNode::from_render).collect(),
+        }
+    }
+
+    pub fn inspect_node(&self, id: u32) -> Option<InspectNode> {
+        self.scene
+            .inspect_render_node(id)
+            .map(|n| InspectNode::from_render(&n))
+    }
+
+    pub fn inspect_at(&self, x: f32, y: f32) -> Option<InspectNode> {
+        let id = self.scene.hit_test(x, y)?;
+        self.inspect_node(id)
+    }
+
+    pub fn format_inspect_at(&self, x: f32, y: f32) -> Option<String> {
+        let id = self.scene.hit_test(x, y)?;
+        self.scene.format_inspect_node(id)
+    }
+
+    pub fn set_inspect_highlight(&mut self, id: Option<u32>) -> bool {
+        self.scene.set_inspect_highlight(id)
+    }
+
+    pub fn query_by_text(&self, needle: &str, exact: bool) -> Vec<InspectNode> {
+        self.inspect_tree()
+            .nodes
+            .into_iter()
+            .filter(|n| {
+                n.text.as_deref().is_some_and(|t| {
+                    if exact {
+                        t == needle
+                    } else {
+                        t.contains(needle)
+                    }
+                })
+            })
+            .collect()
+    }
+
+    pub fn scene_snapshot(&self) -> String {
+        let raw = self.scene.inspect_render_tree();
+        format_scene_snapshot(&raw)
+    }
+
+    pub fn screenshot_png(&self) -> Result<Vec<u8>> {
+        painter_to_png(&self.painter)
+    }
+
+    pub fn save_screenshot(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let bytes = self.screenshot_png()?;
+        std::fs::write(path, bytes)
+            .with_context(|| format!("failed to write screenshot to {}", path.display()))
+    }
+
+    pub fn compare_screenshot(
+        &self,
+        golden_path: &Path,
+        max_diff_ratio: f32,
+        update: bool,
+    ) -> Result<ScreenshotDiff> {
+        compare_painter_to_golden(&self.painter, golden_path, max_diff_ratio, 1, update)
+    }
+
+    /// Execute a list of scripted [`DriverAction`]s in order.
+    pub fn run_actions(&mut self, actions: &[DriverAction]) -> Result<()> {
+        for action in actions {
+            match action {
+                DriverAction::Resize {
+                    width,
+                    height,
+                    scale,
+                } => {
+                    self.resize(*width, *height, *scale);
+                    self.settle(DEFAULT_SETTLE_TIMEOUT)?;
+                }
+                DriverAction::Move { x, y } => {
+                    self.pointer_move(*x, *y)?;
+                }
+                DriverAction::Click { x, y } => {
+                    self.click(*x, *y)?;
+                }
+                DriverAction::ClickText { text, exact } => {
+                    let matches = self.query_by_text(text, exact.unwrap_or(false));
+                    let first = matches
+                        .iter()
+                        .find(|n| n.bounds.is_some())
+                        .ok_or_else(|| anyhow!("no placed node found matching text {text:?}"))?;
+                    let b = first.bounds.unwrap();
+                    self.click(b.x + b.width / 2.0, b.y + b.height / 2.0)?;
+                }
+                DriverAction::DoubleClick { x, y } => {
+                    self.double_click(*x, *y)?;
+                }
+                DriverAction::Drag {
+                    x,
+                    y,
+                    x2,
+                    y2,
+                    steps,
+                } => {
+                    self.drag(*x, *y, *x2, *y2, steps.unwrap_or(8))?;
+                }
+                DriverAction::Wheel { x, y, dx, dy } => {
+                    self.wheel(*x, *y, *dx, *dy)?;
+                }
+                DriverAction::Key {
+                    key,
+                    code,
+                    shift,
+                    control,
+                    alt,
+                    meta,
+                } => {
+                    let mods = Modifiers {
+                        shift: shift.unwrap_or(false),
+                        control: control.unwrap_or(false),
+                        alt: alt.unwrap_or(false),
+                        meta: meta.unwrap_or(false),
+                    };
+                    self.press_key(key, code.as_deref().unwrap_or(""), mods)?;
+                }
+                DriverAction::Type { text } => {
+                    self.type_text(text)?;
+                }
+                DriverAction::WaitMs { ms } => {
+                    std::thread::sleep(Duration::from_millis(*ms));
+                    self.settle(DEFAULT_SETTLE_TIMEOUT)?;
+                }
+                DriverAction::InspectHighlight { x, y } => {
+                    let id = self.scene.hit_test(*x, *y);
+                    self.set_inspect_highlight(id);
+                    self.frame();
+                }
+                DriverAction::Screenshot { path } => {
+                    self.frame();
+                    self.save_screenshot(Path::new(path))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}

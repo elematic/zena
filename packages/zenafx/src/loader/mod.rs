@@ -29,11 +29,13 @@
 //! the component gets a worker, which is the arrangement `zfx`'s webgpu path
 //! already uses.
 
+pub mod driver_host;
 pub mod link;
 pub mod listeners;
 pub mod platform;
 pub mod style;
 
+pub use driver_host::run_test_component;
 pub use link::Capabilities;
 pub use platform::{BindingUpdate, PlatformRuntime, TemplateDef, TemplateRef};
 
@@ -568,6 +570,38 @@ impl GuestScene {
         self.undelivered.load(Ordering::Relaxed)
     }
 
+    /// Return `(solves, last_draw_stats)` from the underlying [`RenderCore`].
+    pub fn render_stats(&self) -> (u32, zenafx_render::core::DrawStats) {
+        let core = self.core.lock().unwrap();
+        (core.solves, core.last_draw_stats())
+    }
+
+    /// Snapshot all live render nodes reachable from the root in BFS order.
+    pub fn inspect_render_tree(&self) -> Vec<zenafx_render::core::RenderNodeInspect> {
+        self.core.lock().unwrap().inspect_tree()
+    }
+
+    /// Snapshot one render node by ID.
+    pub fn inspect_render_node(&self, id: u32) -> Option<zenafx_render::core::RenderNodeInspect> {
+        self.core.lock().unwrap().inspect_node(id)
+    }
+
+    /// Hit-test a point in window coordinates against the last painted tree.
+    pub fn hit_test(&self, x: f32, y: f32) -> Option<u32> {
+        self.core.lock().unwrap().hit_test(x, y)
+    }
+
+    /// Set (or clear) the DevTools box-model highlight on render node `id`.
+    pub fn set_inspect_highlight(&mut self, id: Option<u32>) -> bool {
+        self.core.lock().unwrap().set_inspect_highlight(id)
+    }
+
+    /// Format a human-readable DevTools inspection dump for render node `id`.
+    pub fn format_inspect_node(&self, id: u32) -> Option<String> {
+        let core = self.core.lock().unwrap();
+        crate::driver::format_node_inspection(&core, id)
+    }
+
     /// Give the dispatcher thread the calls an input or a frame led to.
     fn hand_over(&self, deliveries: Vec<Delivery>) {
         if !deliveries.is_empty() {
@@ -940,6 +974,46 @@ impl Scene for GuestScene {
     /// A component owes another frame while its tree is dirty.
     fn wants_another_frame(&self) -> bool {
         self.core.lock().unwrap().dirty
+    }
+
+    fn perf_snapshot(
+        &self,
+        frame_index: u64,
+        width: u32,
+        height: u32,
+        scale: f32,
+        raster_us: u64,
+        present_us: u64,
+    ) -> Option<crate::driver::FramePerf> {
+        let (solves, stats) = self.render_stats();
+        Some(crate::driver::FramePerf::from_parts(
+            frame_index,
+            width,
+            height,
+            scale,
+            solves,
+            stats,
+            raster_us,
+            present_us,
+            self.guest_entries(),
+            self.writes(),
+            self.events_delivered(),
+        ))
+    }
+
+    fn inspect_hover(&mut self, x: f32, y: f32) -> bool {
+        let target = self.hit_test(x, y);
+        self.set_inspect_highlight(target)
+    }
+
+    fn inspect_click(&mut self, x: f32, y: f32) -> Option<String> {
+        let target = self.hit_test(x, y)?;
+        self.set_inspect_highlight(Some(target));
+        self.format_inspect_node(target)
+    }
+
+    fn clear_inspect(&mut self) -> bool {
+        self.set_inspect_highlight(None)
     }
 }
 

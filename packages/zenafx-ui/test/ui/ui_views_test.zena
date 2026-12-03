@@ -1,0 +1,121 @@
+/**
+ * In-process Zena UI tests exercising `TestHost` over `zenafx:host/driver@0.1.0`
+ * with live `Toolbar`, `Button`, and `TextInput` views.
+ */
+
+import {suite, test} from 'zena:test';
+import {equal, isTrue, greater} from 'zena:assert';
+import {signal} from 'zena:signals';
+import {
+  ui,
+  View,
+  Box,
+  Text,
+  TemplateInstance,
+  Style,
+  Axis,
+  Align,
+  rgb,
+  full,
+  Toolbar,
+  Button,
+  TextInput,
+} from 'zenafx-ui';
+import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
+
+let pageStyle = Style {
+  width: full,
+  height: full,
+  background: rgb(0.97, 0.97, 0.98),
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 12.0
+};
+
+let statusStyle = Style {
+  padding: { x: 16.0, y: 8.0 },
+  fontSize: 15.0,
+  color: rgb(0.12, 0.14, 0.18)
+};
+
+final class CounterToolbarDemo extends View {
+  @signal var clicks: i32 = 0;
+  @signal var submitted: String = '';
+  var lastChanged: String = '';
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: pageStyle,
+
+      Toolbar {
+        Button(
+          'Increment',
+          () => {
+            this.clicks += 1;
+          }
+        ) {}
+        TextInput(
+          'Type a command',
+          (v) => {
+            this.lastChanged = v;
+          },
+          (v) => {
+            this.submitted = v;
+          }
+        ) { grow: 1.0 }
+      }
+      Text(
+        $(`Clicks: ${this.clicks} | Submitted: ${this.submitted}`)
+      ) { style: statusStyle }
+    };
+  }
+}
+
+let tests = suite(
+  'zenafx-ui TestHost',
+  () => {
+    test(
+      'mounts Toolbar + Button + TextInput, clicks Button, and types into TextInput',
+      async () => {
+        let view = new CounterToolbarDemo();
+        let host = await TestHost.mount(
+          view,
+          { width: 640 as u32, height: 240 as u32 }
+        );
+
+        // Initial state and scene snapshot
+        let before = host.sceneSnapshot();
+        isTrue(before.contains('Increment'));
+        isTrue(before.contains('Clicks: 0 | Submitted: '));
+
+        // Click the Increment button twice by text lookup
+        await host.clickText('Increment', true);
+        await host.clickText('Increment', true);
+        equal(view.clicks, 2);
+        isTrue(host.sceneSnapshot().contains('Clicks: 2 | Submitted: '));
+
+        // Click the TextInput placeholder area, type text, and press Enter
+        await host.clickText('Type a command', true);
+        await host.typeText('hello zena');
+        await host.pressKey('Enter');
+        equal(view.lastChanged, 'hello zena');
+        equal(view.submitted, 'hello zena');
+        isTrue(
+          host.sceneSnapshot().contains('Clicks: 2 | Submitted: hello zena')
+        );
+
+        // Verify perf metrics are populated
+        let m = host.metrics();
+        greater(m.totalNodes as i32, 0);
+        greater(m.quads as i32, 0);
+        greater(m.glyphRuns as i32, 0);
+
+        host.unmount();
+      }
+    );
+  }
+);
+
+export async function main(): Future<void> {
+  await runUiTests([tests]);
+}

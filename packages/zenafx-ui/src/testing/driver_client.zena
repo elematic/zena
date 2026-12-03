@@ -1,0 +1,145 @@
+/**
+ * Out-of-process HTTP+JSON client (`DriverClient`) for driving a compiled
+ * ZenaFX application served by `zfx driver <app.wasm> --port <N>`.
+ *
+ * Intended for end-to-end Zena tests running on `zena-runtime` (which provides
+ * `zena:fetch` and `zena:process`).
+ */
+
+import {fetch} from 'zena:fetch';
+import {StringBuilder} from 'zena:core';
+
+/** Client connected to a running `zfx driver` HTTP server. */
+export final class DriverClient {
+  #baseUrl: String;
+
+  new(port: i32, host: String = '127.0.0.1') : #baseUrl = `http://${host}:${port}` {}
+
+  async #getText(path: String): Future<String> {
+    let res = await fetch(`${this.#baseUrl}${path}`);
+    let status = res.status;
+    let body = await res.text();
+    if (status < 200 || status >= 300) {
+      throw new Error(`zfx driver GET ${path} failed (${status}): ${body}`);
+    }
+    return body;
+  }
+
+  async #postJson(path: String, jsonBody: String): Future<String> {
+    let res = await fetch(
+      `${this.#baseUrl}${path}`,
+      { method: 'POST', body: jsonBody }
+    );
+    let status = res.status;
+    let body = await res.text();
+    if (status < 200 || status >= 300) {
+      throw new Error(`zfx driver POST ${path} failed (${status}): ${body}`);
+    }
+    return body;
+  }
+
+  async health(): Future<String> {
+    return await this.#getText('/health');
+  }
+
+  async frame(width: i32, height: i32, scale: f64 = 1.0): Future<String> {
+    return await this.#postJson(
+      '/frame',
+      `{"width":${width},"height":${height},"scale":${scale}}`
+    );
+  }
+
+  async settle(): Future<String> {
+    return await this.#postJson('/settle', '{}');
+  }
+
+  async click(x: f64, y: f64): Future<String> {
+    return await this.#postJson(
+      '/pointer',
+      `{"action":"click","x":${x},"y":${y}}`
+    );
+  }
+
+  async move(x: f64, y: f64): Future<String> {
+    return await this.#postJson(
+      '/pointer',
+      `{"action":"move","x":${x},"y":${y}}`
+    );
+  }
+
+  async drag(x: f64, y: f64, x2: f64, y2: f64, steps: i32 = 8): Future<String> {
+    return await this.#postJson(
+      '/pointer',
+      `{"action":"drag","x":${x},"y":${y},"x2":${x2},"y2":${y2},"steps":${steps}}`
+    );
+  }
+
+  async wheel(x: f64, y: f64, dx: f64, dy: f64): Future<String> {
+    return await this.#postJson(
+      '/wheel',
+      `{"x":${x},"y":${y},"dx":${dx},"dy":${dy}}`
+    );
+  }
+
+  async pressKey(key: String): Future<String> {
+    return await this.#postJson(
+      '/key',
+      `{"action":"press","key":"${escapeJson(key)}"}`
+    );
+  }
+
+  async typeText(text: String): Future<String> {
+    return await this.#postJson('/type', `{"text":"${escapeJson(text)}"}`);
+  }
+
+  async queryText(text: String, exact: boolean = false): Future<String> {
+    let exactStr = if (exact) 'true' else 'false';
+    return await this.#postJson(
+      '/query',
+      `{"text":"${escapeJson(text)}","exact":${exactStr}}`
+    );
+  }
+
+  async inspectTree(): Future<String> {
+    return await this.#getText('/inspect');
+  }
+
+  async sceneSnapshot(): Future<String> {
+    return await this.#getText('/snapshot/scene');
+  }
+
+  async metrics(): Future<String> {
+    return await this.#getText('/metrics');
+  }
+
+  async screenshot(path: String): Future<String> {
+    return await this.#postJson(
+      '/screenshot',
+      `{"path":"${escapeJson(path)}"}`
+    );
+  }
+
+  async shutdown(): Future<String> {
+    return await this.#postJson('/shutdown', '{}');
+  }
+}
+
+function escapeJson(s: String): String {
+  let sb = new StringBuilder(s.utf8.length + 4);
+  for (let cp in s.codePoints) {
+    if (cp == 92) {
+      sb.append('\\\\');
+    } else if (cp == 34) {
+      sb.append('\\"');
+    } else if (cp == 10) {
+      sb.append('\\n');
+    } else if (cp == 13) {
+      sb.append('\\r');
+    } else if (cp == 9) {
+      sb.append('\\t');
+    } else {
+      sb.appendCodePoint(cp);
+    }
+  }
+  return sb.toString();
+}

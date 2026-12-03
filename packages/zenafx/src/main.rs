@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use frame_buffer_wasmtime::{FrameBufferCtx, FrameBufferCtxView};
 use surface_wasmtime::{
     SurfaceCtx, SurfaceCtxView, SurfaceFrameBufferCtx, SurfaceFrameBufferCtxView, SurfaceWebgpuCtx,
@@ -22,9 +22,127 @@ use wasmtime::{
 };
 use wasmtime_wasi::{FsPerms, ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Render a ZenaFX component headlessly to a PNG screenshot.
+    Screenshot {
+        /// The ZenaFX .wasm application component to render.
+        app: String,
+
+        /// Output PNG path.
+        #[arg(short = 'o', long = "output", value_name = "PNG")]
+        output: String,
+
+        /// Viewport width in physical pixels.
+        #[arg(long, default_value_t = 1280)]
+        width: u32,
+
+        /// Viewport height in physical pixels.
+        #[arg(long, default_value_t = 800)]
+        height: u32,
+
+        /// Display scale factor.
+        #[arg(long, default_value_t = 1.0)]
+        scale: f32,
+
+        /// Optional JSON file of scripted DriverAction steps to run before capture.
+        #[arg(long, value_name = "JSON")]
+        actions: Option<String>,
+
+        /// Optional path to write the inspected render-tree JSON.
+        #[arg(long = "dump-tree", value_name = "JSON")]
+        dump_tree: Option<String>,
+
+        /// Frame the component inside the browser chrome toolbar.
+        #[arg(long = "with-chrome")]
+        with_chrome: bool,
+
+        /// Override the browser chrome component (.wasm) used with `--with-chrome`.
+        #[arg(long, value_name = "FILE")]
+        chrome: Option<String>,
+
+        /// Override the bundled ZenaFX platform component (.wasm).
+        #[arg(long, value_name = "FILE")]
+        platform: Option<String>,
+
+        /// Directory of .ttf/.otf fonts to register for deterministic rendering.
+        #[arg(long = "font-dir", value_name = "DIR")]
+        font_dir: Option<String>,
+
+        /// Print per-frame render performance timings to stderr.
+        #[arg(long)]
+        perf: bool,
+
+        /// Allow child .wasm execution via zena:wasm.
+        #[arg(long = "allow-wasm", alias = "allow-spawn")]
+        allow_wasm: bool,
+
+        /// Directory to pre-open for the component, as HOST or HOST::GUEST.
+        #[arg(long = "dir", value_name = "HOST[::GUEST]")]
+        dirs: Vec<String>,
+
+        /// Extra arguments passed to the application component.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
+    /// Start a local HTTP+JSON WebDriver-style control server for a ZenaFX component.
+    Driver {
+        /// The ZenaFX .wasm application component to drive.
+        app: String,
+
+        /// TCP port on 127.0.0.1 (0 picks an ephemeral port and prints `{"port":N}`).
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+
+        /// Initial viewport width in physical pixels.
+        #[arg(long, default_value_t = 1280)]
+        width: u32,
+
+        /// Initial viewport height in physical pixels.
+        #[arg(long, default_value_t = 800)]
+        height: u32,
+
+        /// Initial display scale factor.
+        #[arg(long, default_value_t = 1.0)]
+        scale: f32,
+
+        /// Frame the component inside the browser chrome toolbar.
+        #[arg(long = "with-chrome")]
+        with_chrome: bool,
+
+        /// Override the browser chrome component (.wasm) used with `--with-chrome`.
+        #[arg(long, value_name = "FILE")]
+        chrome: Option<String>,
+
+        /// Override the bundled ZenaFX platform component (.wasm).
+        #[arg(long, value_name = "FILE")]
+        platform: Option<String>,
+
+        /// Directory of .ttf/.otf fonts to register for deterministic rendering.
+        #[arg(long = "font-dir", value_name = "DIR")]
+        font_dir: Option<String>,
+
+        /// Allow child .wasm execution via zena:wasm.
+        #[arg(long = "allow-wasm", alias = "allow-spawn")]
+        allow_wasm: bool,
+
+        /// Directory to pre-open for the component, as HOST or HOST::GUEST.
+        #[arg(long = "dir", value_name = "HOST[::GUEST]")]
+        dirs: Vec<String>,
+
+        /// Extra arguments passed to the application component.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
 #[derive(Parser, Debug)]
-#[command(version, about, long_about = None)]
+#[command(version, about, long_about = None, args_conflicts_with_subcommands = true)]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Turn off Cranelift's inlining, so backtraces name the function that trapped
     #[arg(short = 'g', long = "debug")]
     debug: bool,
@@ -53,6 +171,24 @@ struct Cli {
         default_missing_value = ""
     )]
     app: Option<String>,
+
+    /// Run a compiled Zena UI test component in-process with `zenafx:host/driver`
+    /// linked, exiting with its reported test status code.
+    #[arg(long, value_name = "FILE")]
+    test: Option<String>,
+
+    /// Start windowed mode with DevTools Inspect Mode active (also toggleable
+    /// at runtime with Ctrl/Cmd+Shift+I).
+    #[arg(long)]
+    inspect: bool,
+
+    /// Print per-frame render performance timings to stderr.
+    #[arg(long)]
+    perf: bool,
+
+    /// Directory of .ttf/.otf fonts to register into the text engine.
+    #[arg(long = "font-dir", value_name = "DIR")]
+    font_dir: Option<String>,
 
     /// Run `--app` directly without the browser chrome toolbar.
     #[arg(long)]
@@ -200,12 +336,233 @@ fn configure_engine(debug: bool) -> Result<Engine> {
     Ok(Engine::new(&config)?)
 }
 
+fn load_driver_session(
+    engine: &Engine,
+    app: &str,
+    with_chrome: bool,
+    chrome: Option<&str>,
+    platform: Option<&str>,
+    font_dir: Option<&str>,
+    allow_wasm: bool,
+    dirs: &[String],
+    args: &[String],
+    debug: bool,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> Result<zenafx::driver::DriverSession> {
+    let app_path = Path::new(app);
+    if !app_path.exists() {
+        anyhow::bail!("File not found: {app}");
+    }
+    let plat_path = match platform {
+        Some(plat) => {
+            let p = Path::new(plat);
+            if !p.exists() {
+                anyhow::bail!("Platform component not found: {plat}");
+            }
+            Some(p)
+        }
+        None => None,
+    };
+    let dir_mappings: Vec<zena_runtime::DirMapping> = dirs
+        .iter()
+        .map(|d| zena_runtime::DirMapping::parse(d))
+        .collect();
+    let mut app_args = vec![app_path.display().to_string()];
+    app_args.extend_from_slice(args);
+    let capabilities = zenafx::loader::Capabilities {
+        allow_wasm,
+        dirs: dir_mappings,
+        args: app_args,
+        debug,
+    };
+    let scene = if with_chrome {
+        match chrome {
+            Some(c) => {
+                let cp = Path::new(c);
+                if !cp.exists() {
+                    anyhow::bail!("Chrome component not found: {c}");
+                }
+                zenafx::loader::GuestScene::load_browser_with_capabilities(
+                    engine,
+                    cp,
+                    Some(app_path),
+                    plat_path,
+                    capabilities,
+                )?
+            }
+            None => match plat_path {
+                Some(plat) => {
+                    let default_chrome = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("out/chrome.wasm");
+                    zenafx::loader::GuestScene::load_browser_with_capabilities(
+                        engine,
+                        &default_chrome,
+                        Some(app_path),
+                        Some(plat),
+                        capabilities,
+                    )?
+                }
+                None => zenafx::loader::GuestScene::load_browser_default_with_capabilities(
+                    engine,
+                    Some(app_path),
+                    capabilities,
+                )?,
+            },
+        }
+    } else {
+        zenafx::loader::GuestScene::load_with_options(engine, app_path, plat_path, capabilities)?
+    };
+    let mut session = zenafx::driver::DriverSession::from_scene(scene, width, height, scale);
+    if let Some(dir) = font_dir {
+        session.register_font_dir(Path::new(dir))?;
+    }
+    Ok(session)
+}
+
 fn main() -> Result<()> {
     env_logger::builder()
         .filter_level(log::LevelFilter::Info)
         .init();
 
     let cli = Cli::parse();
+
+    if let Some(cmd) = cli.command {
+        return match cmd {
+            Command::Screenshot {
+                app,
+                output,
+                width,
+                height,
+                scale,
+                actions,
+                dump_tree,
+                with_chrome,
+                chrome,
+                platform,
+                font_dir,
+                perf,
+                allow_wasm,
+                dirs,
+                args,
+            } => {
+                let engine = zenafx::loader::engine(false)?;
+                let mut session = load_driver_session(
+                    &engine,
+                    &app,
+                    with_chrome,
+                    chrome.as_deref(),
+                    platform.as_deref(),
+                    font_dir.as_deref(),
+                    allow_wasm,
+                    &dirs,
+                    &args,
+                    false,
+                    width,
+                    height,
+                    scale,
+                )?;
+                let p = session.settle(zenafx::driver::DEFAULT_SETTLE_TIMEOUT)?;
+                if perf {
+                    eprintln!("{}", zenafx::driver::format_perf_line(&p));
+                }
+                if let Some(ref actions_path) = actions {
+                    let raw = std::fs::read_to_string(actions_path)
+                        .with_context(|| format!("failed to read actions file {actions_path}"))?;
+                    let steps: Vec<zenafx::driver::DriverAction> = serde_json::from_str(&raw)
+                        .with_context(|| format!("invalid actions JSON in {actions_path}"))?;
+                    session.run_actions(&steps)?;
+                }
+                let final_perf = session.frame();
+                if perf {
+                    eprintln!("{}", zenafx::driver::format_perf_line(&final_perf));
+                }
+                session.save_screenshot(Path::new(&output))?;
+                if let Some(ref tree_path) = dump_tree {
+                    let json = serde_json::to_string_pretty(&session.inspect_tree())?;
+                    std::fs::write(tree_path, json)?;
+                }
+                Ok(())
+            }
+            Command::Driver {
+                app,
+                port,
+                width,
+                height,
+                scale,
+                with_chrome,
+                chrome,
+                platform,
+                font_dir,
+                allow_wasm,
+                dirs,
+                args,
+            } => {
+                let engine = zenafx::loader::engine(false)?;
+                let mut session = load_driver_session(
+                    &engine,
+                    &app,
+                    with_chrome,
+                    chrome.as_deref(),
+                    platform.as_deref(),
+                    font_dir.as_deref(),
+                    allow_wasm,
+                    &dirs,
+                    &args,
+                    false,
+                    width,
+                    height,
+                    scale,
+                )?;
+                session.settle(zenafx::driver::DEFAULT_SETTLE_TIMEOUT)?;
+                zenafx::driver::http::serve(session, port)
+            }
+        };
+    }
+
+    if let Some(test_file) = cli.test {
+        let test_path = Path::new(&test_file);
+        if !test_path.exists() {
+            anyhow::bail!("Test component not found: {test_file}");
+        }
+        let plat_path = match cli.platform {
+            Some(ref plat) => {
+                let p = Path::new(plat);
+                if !p.exists() {
+                    anyhow::bail!("Platform component not found: {plat}");
+                }
+                Some(p)
+            }
+            None => None,
+        };
+        let font_path = cli.font_dir.as_deref().map(Path::new);
+        let engine = zenafx::loader::engine(cli.debug)?;
+        let dirs: Vec<zena_runtime::DirMapping> = cli
+            .dirs
+            .iter()
+            .map(|d| zena_runtime::DirMapping::parse(d))
+            .collect();
+        let mut app_args = vec![test_path.display().to_string()];
+        app_args.extend_from_slice(&cli.args);
+        let capabilities = zenafx::loader::Capabilities {
+            allow_wasm: cli.allow_wasm,
+            dirs,
+            args: app_args,
+            debug: cli.debug,
+        };
+        let code = zenafx::loader::run_test_component(
+            &engine,
+            test_path,
+            plat_path,
+            font_path,
+            capabilities,
+        )?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
 
     // The host primitives on their own. No engine, no linker, no component —
     // this is the path that exists before the loader does.
@@ -215,6 +572,8 @@ fn main() -> Result<()> {
                 title: "ZenaFX".to_owned(),
                 width: 800,
                 height: 600,
+                inspect: cli.inspect,
+                perf: cli.perf,
             },
             zenafx::ui::demo::HelloScene::new(message),
         );
@@ -309,6 +668,8 @@ fn main() -> Result<()> {
                 title: "ZenaFX".to_owned(),
                 width: 800,
                 height: 600,
+                inspect: cli.inspect,
+                perf: cli.perf,
             },
             scene,
         );

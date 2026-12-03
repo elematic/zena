@@ -86,6 +86,35 @@ pub trait Scene {
     fn wants_another_frame(&self) -> bool {
         false
     }
+
+    /// Optional per-frame performance telemetry for `--perf` output.
+    fn perf_snapshot(
+        &self,
+        _frame_index: u64,
+        _width: u32,
+        _height: u32,
+        _scale: f32,
+        _raster_us: u64,
+        _present_us: u64,
+    ) -> Option<crate::driver::FramePerf> {
+        None
+    }
+
+    /// Update the live DevTools inspect highlight while Inspect Mode is active.
+    /// Returns whether a redraw is needed.
+    fn inspect_hover(&mut self, _x: f32, _y: f32) -> bool {
+        false
+    }
+
+    /// Lock Inspect Mode onto the node at `(x, y)` and return a console report.
+    fn inspect_click(&mut self, _x: f32, _y: f32) -> Option<String> {
+        None
+    }
+
+    /// Clear any active DevTools inspect highlight. Returns whether a redraw is needed.
+    fn clear_inspect(&mut self) -> bool {
+        false
+    }
 }
 
 /// How the window is opened.
@@ -94,6 +123,8 @@ pub struct WindowConfig {
     pub title: String,
     pub width: u32,
     pub height: u32,
+    pub inspect: bool,
+    pub perf: bool,
 }
 
 impl Default for WindowConfig {
@@ -102,6 +133,8 @@ impl Default for WindowConfig {
             title: "ZenaFX".to_owned(),
             width: 800,
             height: 600,
+            inspect: false,
+            perf: false,
         }
     }
 }
@@ -122,12 +155,19 @@ pub fn run(config: WindowConfig, mut scene: impl Scene + 'static) -> Result<()> 
         let _ = proxy.send_event(());
     }));
 
+    let inspect_mode = config.inspect;
+    let perf_mode = config.perf;
+    if inspect_mode {
+        eprintln!("[zfx inspect] Inspect Mode active (hover to highlight, click to dump, Ctrl/Cmd+Shift+I to toggle)");
+    }
     let mut app = App {
         config,
         scene: Box::new(scene),
         window: None,
         started: Instant::now(),
         frames: 0,
+        inspect_mode,
+        perf_mode,
     };
     event_loop.run_app(&mut app).context("the window loop failed")
 }
@@ -152,6 +192,8 @@ struct App {
     window: Option<Live>,
     started: Instant,
     frames: u64,
+    inspect_mode: bool,
+    perf_mode: bool,
 }
 
 impl ApplicationHandler for App {
@@ -233,6 +275,12 @@ impl ApplicationHandler for App {
 
             WindowEvent::CursorMoved { position, .. } => {
                 live.cursor = (position.x as f32, position.y as f32);
+                if self.inspect_mode {
+                    if self.scene.inspect_hover(live.cursor.0, live.cursor.1) {
+                        live.window.request_redraw();
+                    }
+                    return;
+                }
                 let wants = self.scene.pointer(PointerInput::Moved {
                     x: live.cursor.0,
                     y: live.cursor.1,
@@ -243,6 +291,12 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::CursorLeft { .. } => {
+                if self.inspect_mode {
+                    if self.scene.clear_inspect() {
+                        live.window.request_redraw();
+                    }
+                    return;
+                }
                 if self.scene.pointer(PointerInput::Left) {
                     live.window.request_redraw();
                 }
@@ -269,6 +323,17 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::MouseInput { state, button, .. } => {
+                if self.inspect_mode {
+                    if state == ElementState::Pressed && button == MouseButton::Left {
+                        if let Some(report) =
+                            self.scene.inspect_click(live.cursor.0, live.cursor.1)
+                        {
+                            eprint!("{report}");
+                        }
+                        live.window.request_redraw();
+                    }
+                    return;
+                }
                 let wants = self.scene.pointer(PointerInput::Button {
                     x: live.cursor.0,
                     y: live.cursor.1,
@@ -292,9 +357,27 @@ impl ApplicationHandler for App {
 
             WindowEvent::KeyboardInput { event, .. } => {
                 let down = event.state == ElementState::Pressed;
+                let key = key_name(&event.logical_key);
+                if down
+                    && !event.repeat
+                    && live.modifiers.shift
+                    && (live.modifiers.control || live.modifiers.meta)
+                    && key.eq_ignore_ascii_case("i")
+                {
+                    self.inspect_mode = !self.inspect_mode;
+                    if self.inspect_mode {
+                        eprintln!("[zfx inspect] Inspect Mode ON (hover to highlight, click to dump)");
+                        self.scene.inspect_hover(live.cursor.0, live.cursor.1);
+                    } else {
+                        eprintln!("[zfx inspect] Inspect Mode OFF");
+                        self.scene.clear_inspect();
+                    }
+                    live.window.request_redraw();
+                    return;
+                }
                 let wants = self.scene.key(KeyEvent {
                     down,
-                    key: key_name(&event.logical_key),
+                    key,
                     code: code_name(event.physical_key),
                     modifiers: live.modifiers,
                     repeat: event.repeat,
@@ -314,22 +397,23 @@ impl ApplicationHandler for App {
                     return;
                 };
 
+                let scale = live.window.scale_factor() as f32;
                 let frame = FrameEvent {
                     time_ms: self.started.elapsed().as_secs_f64() * 1000.0,
                     width: size.width,
                     height: size.height,
-                    scale: live.window.scale_factor() as f32,
+                    scale,
                 };
                 let commands = self.scene.frame(frame);
 
                 live.painter.resize(size.width as u16, size.height as u16);
-                live.painter
-                    .draw(
-                        &commands,
-                        self.scene.background(),
-                        &self.scene.text().lock().unwrap(),
-                    );
+                let raster_us = live.painter.draw_timed(
+                    &commands,
+                    self.scene.background(),
+                    &self.scene.text().lock().unwrap(),
+                );
 
+                let present_start = Instant::now();
                 if let Err(e) = live.surface.resize(w, h) {
                     log::error!("could not resize the surface: {e}");
                     return;
@@ -340,7 +424,20 @@ impl ApplicationHandler for App {
                         if let Err(e) = buffer.present() {
                             log::error!("could not present a frame: {e}");
                         } else {
+                            let present_us = present_start.elapsed().as_micros() as u64;
                             self.frames += 1;
+                            if self.perf_mode
+                                && let Some(perf) = self.scene.perf_snapshot(
+                                    self.frames,
+                                    size.width,
+                                    size.height,
+                                    scale,
+                                    raster_us,
+                                    present_us,
+                                )
+                            {
+                                eprintln!("{}", crate::driver::format_perf_line(&perf));
+                            }
                             if self.scene.wants_another_frame() {
                                 live.window.request_redraw();
                             }
