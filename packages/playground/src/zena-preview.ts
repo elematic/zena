@@ -357,7 +357,24 @@ export class ZenaPreview extends PlaygroundConnectedElement {
 
   override updated(changedProperties: PropertyValues) {
     super.updated(changedProperties);
-    if (changedProperties.has('htmlFile')) {
+    if (changedProperties.has('server')) {
+      this.#initialLoadDone = false;
+      this.historyEntries = [];
+      this.historyIndex = -1;
+      this.addressValue = '/';
+      if (!this.server) {
+        this.selectedPort = undefined;
+        this.activePorts = [];
+        if (this.#swReady) {
+          this.#maybeInitialLoad();
+        }
+      } else if (this.activePorts.length > 0) {
+        this.selectedPort = this.activePorts[0];
+        if (this.#swReady) {
+          this.#maybeInitialLoad();
+        }
+      }
+    } else if (changedProperties.has('htmlFile')) {
       if (this.#swReady && !this.server) {
         this.reload();
       }
