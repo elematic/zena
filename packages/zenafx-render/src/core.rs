@@ -18,13 +18,13 @@ use std::collections::HashMap;
 #[cfg(feature = "wasmtime")]
 use wasmtime::component::{ComponentType, Lift, Lower};
 
-use super::events::{KeyEvent, PointerInput};
+use super::events::{KeyEvent, Modifiers, PointerInput};
 use super::layout::{Placed, measure_text, place_with};
 use super::scene::{Cursor, NodeStyle, TextSelection};
 use super::text::TextEngine;
 use super::types::{
-    Color, Command, Content, Edges, Flex, Glyphs, Layout, Measured, Node as FlatNode, Overflow,
-    OwnBox, Quad, Rect, Size, TextStyle,
+    A11yStates, ClipRect, Color, Command, Content, Corners, Edges, Flex, Glyphs, HostEnv, Layout,
+    Measured, Node as FlatNode, Overflow, OwnBox, Quad, Rect, Semantics, Size, TextStyle,
 };
 
 /// Scrollbar thumb geometry and colours, matching `scene.rs`.
@@ -119,6 +119,7 @@ pub struct RenderNodeInspect {
     pub bounds: Option<Rect>,
     pub clip: Option<Rect>,
     pub padding: Edges,
+    pub margin: Edges,
     pub scroll: (f32, f32),
     pub reach: Option<Size>,
     pub overflow_x: Overflow,
@@ -133,6 +134,8 @@ pub struct RenderNodeInspect {
     pub pressed: bool,
     pub focused: bool,
     pub spilled: bool,
+    pub semantics: Option<Semantics>,
+    pub states: A11yStates,
 }
 
 // Which host-driven state transitions on a render node should emit a
@@ -208,6 +211,8 @@ pub struct RenderNodeDef {
     pub editable: bool,
     pub unselectable: bool,
     pub watched: WatchFlags,
+    pub semantics: Option<Semantics>,
+    pub states: A11yStates,
 }
 
 impl Default for RenderNodeDef {
@@ -221,6 +226,8 @@ impl Default for RenderNodeDef {
             editable: false,
             unselectable: false,
             watched: WatchFlags::empty(),
+            semantics: None,
+            states: A11yStates::empty(),
         }
     }
 }
@@ -308,6 +315,22 @@ pub struct WatchedOp {
     pub watched: WatchFlags,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct SemanticsOp {
+    pub id: u32,
+    pub semantics: Option<Semantics>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct StatesOp {
+    pub id: u32,
+    pub states: A11yStates,
+}
+
 /// One flat render-tree mutation sent from the platform component.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
@@ -337,6 +360,10 @@ pub enum RenderOp {
     SetInteraction(InteractionOp),
     #[cfg_attr(feature = "wasmtime", component(name = "set-watched"))]
     SetWatched(WatchedOp),
+    #[cfg_attr(feature = "wasmtime", component(name = "set-semantics"))]
+    SetSemantics(SemanticsOp),
+    #[cfg_attr(feature = "wasmtime", component(name = "set-states"))]
+    SetStates(StatesOp),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -379,6 +406,8 @@ pub enum CoreEvent {
     SizesChanged(Vec<NodeSize>),
     #[cfg_attr(feature = "wasmtime", component(name = "scroll-changed"))]
     ScrollChanged(Vec<NodeScroll>),
+    #[cfg_attr(feature = "wasmtime", component(name = "env-changed"))]
+    EnvChanged(HostEnv),
 }
 
 /// Outcome of processing a pointer input in [`RenderCore`].
@@ -391,6 +420,10 @@ pub struct PointerOutcome {
     pub needs_redraw: bool,
     /// Watched state transitions to forward to the platform component.
     pub events: Vec<CoreEvent>,
+    /// Click count for button-down inputs (1=single, 2=double, 3=triple); 0 otherwise.
+    pub click_count: u8,
+    /// Active keyboard modifiers at the time of the pointer input.
+    pub modifiers: Modifiers,
 }
 
 struct Solved {
@@ -437,6 +470,8 @@ struct RenderNode {
     editable: bool,
     unselectable: bool,
     watched: WatchFlags,
+    semantics: Option<Semantics>,
+    states: A11yStates,
     scroll: (f32, f32),
     spilled: bool,
     joined: String,
@@ -460,6 +495,8 @@ impl RenderNode {
             editable: def.editable,
             unselectable: def.unselectable,
             watched: def.watched,
+            semantics: def.semantics,
+            states: def.states,
             scroll: (0.0, 0.0),
             spilled: false,
             joined: String::new(),
@@ -492,8 +529,11 @@ pub struct RenderCore {
     selecting: Option<Selecting>,
     selected_before: Option<Option<Selected>>,
     shift: bool,
+    modifiers: Modifiers,
+    env: HostEnv,
     pressed_last: Option<Press>,
     reveal: bool,
+    reveal_focus: bool,
     pending_events: Vec<CoreEvent>,
     draw_hover: Option<Option<u32>>,
     last_draw_stats: DrawStats,
@@ -535,6 +575,29 @@ impl RenderCore {
 
     pub fn bounds(&self, id: u32) -> Option<Rect> {
         self.rects.get(&id).copied()
+    }
+
+    pub fn env(&self) -> HostEnv {
+        self.env
+    }
+
+    pub fn set_env(&mut self, env: HostEnv) -> Vec<CoreEvent> {
+        if self.env == env {
+            return Vec::new();
+        }
+        self.env = env;
+        self.pending_events.push(CoreEvent::EnvChanged(env));
+        self.dirty = true;
+        self.take_events()
+    }
+
+    pub fn modifiers(&self) -> Modifiers {
+        self.modifiers
+    }
+
+    pub fn set_modifiers(&mut self, modifiers: Modifiers) {
+        self.modifiers = modifiers;
+        self.shift = modifiers.shift;
     }
 
     pub fn has_focus(&self) -> bool {
@@ -589,6 +652,7 @@ impl RenderCore {
             bounds: self.rects.get(&id).copied(),
             clip: self.clips.get(&id).copied().flatten(),
             padding: node.own_box.padding,
+            margin: node.own_box.margin,
             scroll: node.scroll,
             reach: self.reaches.get(&id).copied(),
             overflow_x: node.own_box.overflow_x,
@@ -603,6 +667,8 @@ impl RenderCore {
             pressed: self.pressed == Some(id),
             focused: self.focused == Some(id),
             spilled: node.spilled,
+            semantics: node.semantics.clone(),
+            states: node.states,
         })
     }
 
@@ -944,6 +1010,16 @@ impl RenderCore {
                     }
                 }
             }
+            RenderOp::SetSemantics(SemanticsOp { id, semantics }) => {
+                if let Some(node) = self.nodes.get_mut(id) {
+                    node.semantics = semantics.clone();
+                }
+            }
+            RenderOp::SetStates(StatesOp { id, states }) => {
+                if let Some(node) = self.nodes.get_mut(id) {
+                    node.states = *states;
+                }
+            }
         }
     }
 
@@ -1112,6 +1188,9 @@ impl RenderCore {
         let list_start = now_us();
         let placed = self.solved.as_ref().expect("solved above").placed.clone();
 
+        if std::mem::take(&mut self.reveal_focus) {
+            self.bring_focused_into_sight(&placed, &position_of);
+        }
         if std::mem::take(&mut self.reveal) {
             self.bring_caret_into_sight(&placed, &position_of, text);
         }
@@ -1123,15 +1202,17 @@ impl RenderCore {
             }
         }
 
-        let mut passed_down: Vec<((f32, f32), Option<Rect>)> = Vec::with_capacity(order.len());
+        let mut passed_down: Vec<((f32, f32), Option<ClipRect>, f32)> =
+            Vec::with_capacity(order.len());
         let mut rects: Vec<Rect> = Vec::with_capacity(order.len());
-        let mut clips: Vec<Option<Rect>> = Vec::with_capacity(order.len());
+        let mut clips: Vec<Option<ClipRect>> = Vec::with_capacity(order.len());
+        let mut opacities: Vec<f32> = Vec::with_capacity(order.len());
         let mut size_changes: Vec<NodeSize> = Vec::new();
         let mut scroll_changes: Vec<NodeScroll> = Vec::new();
 
         for (idx, &id) in order.iter().enumerate() {
-            let (shift, clip) = match parent_of[idx] {
-                usize::MAX => ((0.0, 0.0), None),
+            let (shift, clip, parent_opacity) = match parent_of[idx] {
+                usize::MAX => ((0.0, 0.0), None, 1.0),
                 p => passed_down[p],
             };
             let Placed {
@@ -1186,21 +1267,46 @@ impl RenderCore {
                 }
             }
 
+            let node_opacity = match &node.style {
+                NodeStyle::Fill(style) => style.opacity.clamp(0.0, 1.0),
+                _ => 1.0,
+            };
+            let effective_opacity = (parent_opacity * node_opacity).clamp(0.0, 1.0);
+
             let inner_shift = (shift.0 + node.scroll.0, shift.1 + node.scroll.1);
-            let border = match &node.style {
-                NodeStyle::Fill(style) if style.border_color.is_some() => style.border_width,
-                _ => 0.0,
+            let (bw, inner_radii) = match &node.style {
+                NodeStyle::Fill(style) => {
+                    let widths = style.effective_border_widths();
+                    let colors = style.effective_border_colors();
+                    let active = Edges {
+                        top: if colors.top.is_some() { widths.top.max(0.0) } else { 0.0 },
+                        right: if colors.right.is_some() { widths.right.max(0.0) } else { 0.0 },
+                        bottom: if colors.bottom.is_some() { widths.bottom.max(0.0) } else { 0.0 },
+                        left: if colors.left.is_some() { widths.left.max(0.0) } else { 0.0 },
+                    };
+                    let radii = style.effective_corner_radii().inset_by(active);
+                    (active, radii)
+                }
+                _ => (Edges::default(), Corners::default()),
             };
             let inside = Rect {
-                x: rect.x + border,
-                y: rect.y + border,
-                width: (rect.width - 2.0 * border).max(0.0),
-                height: (rect.height - 2.0 * border).max(0.0),
+                x: rect.x + bw.left,
+                y: rect.y + bw.top,
+                width: (rect.width - bw.left - bw.right).max(0.0),
+                height: (rect.height - bw.top - bw.bottom).max(0.0),
             };
-            let inner_clip = cut(clip, inside, expects_more || spills);
-            passed_down.push((inner_shift, inner_clip));
+            let inner_clip = cut_clip(
+                clip,
+                ClipRect {
+                    rect: inside,
+                    radii: inner_radii,
+                },
+                expects_more || spills,
+            );
+            passed_down.push((inner_shift, inner_clip, effective_opacity));
             rects.push(rect);
             clips.push(clip);
+            opacities.push(effective_opacity);
         }
 
         if !size_changes.is_empty() {
@@ -1217,7 +1323,7 @@ impl RenderCore {
         self.reaches.clear();
         for (idx, &id) in order.iter().enumerate() {
             self.rects.insert(id, rects[idx]);
-            self.clips.insert(id, clips[idx]);
+            self.clips.insert(id, clips[idx].map(|c| c.rect));
             self.reaches.insert(id, placed[idx].reach);
         }
         self.painted = order;
@@ -1235,12 +1341,15 @@ impl RenderCore {
 
         let selected = self.selected_ranges();
         let mut commands = Vec::new();
-        let mut open: Option<Rect> = None;
+        let mut open: Option<ClipRect> = None;
         let mut visible_nodes: u32 = 0;
 
         for (idx, &id) in self.painted.iter().enumerate() {
-            let (rect, clip) = (rects[idx], clips[idx]);
-            if clip.is_some_and(|c| !overlaps(c, rect)) {
+            let (rect, clip, opacity) = (rects[idx], clips[idx], opacities[idx]);
+            if opacity <= 0.0 {
+                continue;
+            }
+            if clip.is_some_and(|c| !overlaps(c.rect, rect)) {
                 continue;
             }
             visible_nodes += 1;
@@ -1251,8 +1360,14 @@ impl RenderCore {
                     bounds: rect,
                     background: style.background,
                     border_color: style.border_color,
+                    border_colors: style.border_colors,
                     border_width: style.border_width,
+                    border_widths: style.border_widths,
                     corner_radius: style.corner_radius,
+                    corner_radii: style.corner_radii,
+                    opacity,
+                    shadow: style.shadow,
+                    outline: style.outline,
                 }));
             }
             match node.run {
@@ -1261,6 +1376,10 @@ impl RenderCore {
                         rect.x + node.own_box.padding.left,
                         rect.y + node.own_box.padding.top,
                     );
+                    let content_w =
+                        (rect.width - node.own_box.padding.left - node.own_box.padding.right)
+                            .max(0.0);
+                    text.prepare_ellipsis(run, content_w);
                     let placed_rect = |r: Rect| Rect {
                         x: r.x + x,
                         y: r.y + y,
@@ -1273,15 +1392,28 @@ impl RenderCore {
                         .filter(|_| !node.editable || self.is_at_or_beneath(id, self.focused));
                     if let Some((from, to, _)) = sel {
                         let covered = text.selection(run, from, to);
-                        drawn.extend(covered.into_iter().map(|r| plain(placed_rect(r), SELECTION)));
+                        drawn.extend(
+                            covered
+                                .into_iter()
+                                .map(|r| plain_with_opacity(placed_rect(r), SELECTION, opacity)),
+                        );
                     }
-                    drawn.push(Command::Glyphs(Glyphs { run, x, y }));
+                    drawn.push(Command::Glyphs(Glyphs {
+                        run,
+                        x,
+                        y,
+                        opacity,
+                    }));
                     let caret = sel
                         .filter(|_| node.editable)
                         .and_then(|(_, _, caret)| caret)
                         .and_then(|at| text.caret(run, at, CARET_WIDTH));
                     if let (Some(caret), NodeStyle::Text(own)) = (caret, &node.style) {
-                        drawn.push(plain(placed_rect(caret), own.style.color));
+                        drawn.push(plain_with_opacity(
+                            placed_rect(caret),
+                            own.style.color,
+                            opacity,
+                        ));
                     }
                 }
                 None if drawn.is_empty() => continue,
@@ -1304,8 +1436,11 @@ impl RenderCore {
 
         // Scrollbar thumbs on top of content.
         for (idx, &id) in self.painted.iter().enumerate() {
-            let (rect, clip) = (rects[idx], clips[idx]);
-            if clip.is_some_and(|c| !overlaps(c, rect)) {
+            let (rect, clip, opacity) = (rects[idx], clips[idx], opacities[idx]);
+            if opacity <= 0.0 {
+                continue;
+            }
+            if clip.is_some_and(|c| !overlaps(c.rect, rect)) {
                 continue;
             }
             let node = &self.nodes[&id];
@@ -1343,8 +1478,14 @@ impl RenderCore {
                     bounds,
                     background: Some(thumb_color),
                     border_color: None,
+                    border_colors: None,
                     border_width: 0.0,
+                    border_widths: None,
                     corner_radius: THUMB_WIDTH / 2.0,
+                    corner_radii: None,
+                    opacity,
+                    shadow: None,
+                    outline: None,
                 })
             }));
             if clip.is_some() {
@@ -1395,13 +1536,14 @@ impl RenderCore {
         now_ms: f64,
     ) -> PointerOutcome {
         let mut needs_redraw = false;
+        let mut click_count: u8 = 0;
         let target = match input {
             PointerInput::Moved { x, y } => {
                 self.pointer = (x, y);
                 self.inside = true;
                 let target = self.captured.or_else(|| self.hit(x, y));
                 self.set_hover(target);
-                if self.select_with_at(input, text, now_ms) {
+                if self.select_with_at(input, text, 0) {
                     needs_redraw = true;
                 }
                 target
@@ -1416,6 +1558,9 @@ impl RenderCore {
                 self.inside = true;
                 let target = self.captured.or_else(|| self.hit(x, y));
                 self.set_hover(target);
+                if down {
+                    click_count = self.count_press(x, y, now_ms);
+                }
                 if button == 0 {
                     if down {
                         self.set_press(target);
@@ -1429,7 +1574,7 @@ impl RenderCore {
                             self.set_hover(under);
                         }
                     }
-                    if self.select_with_at(input, text, now_ms) {
+                    if self.select_with_at(input, text, click_count) {
                         needs_redraw = true;
                     }
                 }
@@ -1454,6 +1599,20 @@ impl RenderCore {
                 }
                 self.captured
             }
+            PointerInput::Cancel => {
+                let target = self.captured.or(self.pressed);
+                self.set_press(None);
+                self.captured = None;
+                self.cancel_selecting();
+                if self.inside {
+                    let (x, y) = self.pointer;
+                    let under = self.hit(x, y);
+                    self.set_hover(under);
+                } else {
+                    self.set_hover(None);
+                }
+                target
+            }
         };
 
         let events = self.take_events();
@@ -1461,6 +1620,8 @@ impl RenderCore {
             target,
             needs_redraw,
             events,
+            click_count,
+            modifiers: self.modifiers,
         }
     }
 
@@ -1500,13 +1661,18 @@ impl RenderCore {
     }
 
     pub fn notice_key(&mut self, key: &KeyEvent) {
-        // The Shift key event reports modifiers as they were before the key,
-        // so its own down/up state determines whether Shift is held.
-        self.shift = if key.key == "Shift" {
-            key.down
-        } else {
-            key.modifiers.shift
-        };
+        // Modifier key events report modifiers as they were before the key,
+        // so the key's own down/up state determines that modifier's new state.
+        let mut m = key.modifiers;
+        match key.key.as_str() {
+            "Shift" => m.shift = key.down,
+            "Control" => m.control = key.down,
+            "Alt" => m.alt = key.down,
+            "Meta" | "Super" => m.meta = key.down,
+            _ => {}
+        }
+        self.modifiers = m;
+        self.shift = m.shift;
     }
 
     pub fn cursor(&self) -> Cursor {
@@ -1701,6 +1867,10 @@ impl RenderCore {
         }
         let old = self.focused;
         self.focused = next;
+        if next.is_some() {
+            self.reveal_focus = true;
+            self.dirty = true;
+        }
         // Focusing a field whose selection is elsewhere moves the caret to the
         // end of its editable text.
         if let Some(f) = next
@@ -2048,7 +2218,7 @@ impl RenderCore {
         self.place_at(id, x, y, text)
     }
 
-    fn select_with_at(&mut self, input: PointerInput, text: &TextEngine, now_ms: f64) -> bool {
+    fn select_with_at(&mut self, input: PointerInput, text: &TextEngine, click_count: u8) -> bool {
         match input {
             PointerInput::Button {
                 x,
@@ -2056,7 +2226,7 @@ impl RenderCore {
                 button: 0,
                 down: true,
             } => {
-                let count = self.count_press(x, y, now_ms);
+                let count = click_count.max(1);
                 self.selecting = None;
                 self.selected_before = Some(self.selection);
                 let field = self.field_at(self.pressed);
@@ -2151,6 +2321,53 @@ impl RenderCore {
         count
     }
 
+    fn bring_focused_into_sight(&mut self, placed: &[Placed], position_of: &HashMap<u32, u32>) {
+        let Some(focused_id) = self.focused else {
+            return;
+        };
+        let Some(&pos) = position_of.get(&focused_id) else {
+            return;
+        };
+        let own = placed[pos as usize].rect;
+        let (left, top) = (own.x, own.y);
+        let (right, bottom) = (own.x + own.width, own.y + own.height);
+
+        let mut above = self.nodes.get(&focused_id).and_then(|n| n.parent);
+        while let Some(id) = above {
+            let Some(outer) = self.nodes.get_mut(&id) else {
+                break;
+            };
+            above = outer.parent;
+            let Some(&outer_pos) = position_of.get(&id) else {
+                continue;
+            };
+            let Placed { rect: frame, reach } = placed[outer_pos as usize];
+            let padding = outer.own_box.padding;
+            if outer.own_box.overflow_x != Overflow::Clip && reach.width > 0.0 {
+                let (start, extent) = (
+                    frame.x + padding.left,
+                    (frame.width - padding.left - padding.right).max(0.0),
+                );
+                outer.scroll.0 = within(
+                    shown(outer.scroll.0, left, right, start, extent),
+                    reach.width,
+                    outer.own_box.overflow_x,
+                );
+            }
+            if outer.own_box.overflow_y != Overflow::Clip && reach.height > 0.0 {
+                let (start, extent) = (
+                    frame.y + padding.top,
+                    (frame.height - padding.top - padding.bottom).max(0.0),
+                );
+                outer.scroll.1 = within(
+                    shown(outer.scroll.1, top, bottom, start, extent),
+                    reach.height,
+                    outer.own_box.overflow_y,
+                );
+            }
+        }
+    }
+
     fn bring_caret_into_sight(
         &mut self,
         placed: &[Placed],
@@ -2238,12 +2455,13 @@ fn shown(scroll: f32, near: f32, far: f32, start: f32, extent: f32) -> f32 {
 }
 
 fn plain(bounds: Rect, color: Color) -> Command {
+    Command::Quad(Quad::plain(bounds, color))
+}
+
+fn plain_with_opacity(bounds: Rect, color: Color, opacity: f32) -> Command {
     Command::Quad(Quad {
-        bounds,
-        background: Some(color),
-        border_color: None,
-        border_width: 0.0,
-        corner_radius: 0.0,
+        opacity,
+        ..Quad::plain(bounds, color)
     })
 }
 
@@ -2313,8 +2531,14 @@ fn emit_inspect_overlay(commands: &mut Vec<Command>, rect: Rect, padding: Edges)
         bounds: rect,
         background: None,
         border_color: Some(INSPECT_OUTLINE),
+        border_colors: None,
         border_width: 1.5,
+        border_widths: None,
         corner_radius: 0.0,
+        corner_radii: None,
+        opacity: 1.0,
+        shadow: None,
+        outline: None,
     }));
 }
 
@@ -2326,23 +2550,68 @@ fn contains(outer: Rect, inner: Rect) -> bool {
         && inner.y + inner.height <= outer.y + outer.height + SLOP
 }
 
-fn cut(clip: Option<Rect>, rect: Rect, narrows: bool) -> Option<Rect> {
+fn cut_clip(clip: Option<ClipRect>, inner: ClipRect, narrows: bool) -> Option<ClipRect> {
     if !narrows {
         return clip;
     }
     Some(match clip {
-        None => rect,
+        None => inner,
         Some(c) => {
-            let x = c.x.max(rect.x);
-            let y = c.y.max(rect.y);
-            let right = (c.x + c.width).min(rect.x + rect.width);
-            let bottom = (c.y + c.height).min(rect.y + rect.height);
-            Rect {
+            let x = c.rect.x.max(inner.rect.x);
+            let y = c.rect.y.max(inner.rect.y);
+            let right = (c.rect.x + c.rect.width).min(inner.rect.x + inner.rect.width);
+            let bottom = (c.rect.y + c.rect.height).min(inner.rect.y + inner.rect.height);
+            let rect = Rect {
                 x,
                 y,
                 width: (right - x).max(0.0),
                 height: (bottom - y).max(0.0),
-            }
+            };
+            // Preserve the inner box's rounded corners when its corners coincide
+            // with the intersected edges, otherwise fall back to the outer radii.
+            let radii = Corners {
+                top_left: if (x - inner.rect.x).abs() < 0.5 && (y - inner.rect.y).abs() < 0.5 {
+                    inner.radii.top_left.max(c.radii.top_left)
+                } else if (x - c.rect.x).abs() < 0.5 && (y - c.rect.y).abs() < 0.5 {
+                    c.radii.top_left
+                } else {
+                    0.0
+                },
+                top_right: if (right - (inner.rect.x + inner.rect.width)).abs() < 0.5
+                    && (y - inner.rect.y).abs() < 0.5
+                {
+                    inner.radii.top_right.max(c.radii.top_right)
+                } else if (right - (c.rect.x + c.rect.width)).abs() < 0.5
+                    && (y - c.rect.y).abs() < 0.5
+                {
+                    c.radii.top_right
+                } else {
+                    0.0
+                },
+                bottom_right: if (right - (inner.rect.x + inner.rect.width)).abs() < 0.5
+                    && (bottom - (inner.rect.y + inner.rect.height)).abs() < 0.5
+                {
+                    inner.radii.bottom_right.max(c.radii.bottom_right)
+                } else if (right - (c.rect.x + c.rect.width)).abs() < 0.5
+                    && (bottom - (c.rect.y + c.rect.height)).abs() < 0.5
+                {
+                    c.radii.bottom_right
+                } else {
+                    0.0
+                },
+                bottom_left: if (x - inner.rect.x).abs() < 0.5
+                    && (bottom - (inner.rect.y + inner.rect.height)).abs() < 0.5
+                {
+                    inner.radii.bottom_left.max(c.radii.bottom_left)
+                } else if (x - c.rect.x).abs() < 0.5
+                    && (bottom - (c.rect.y + c.rect.height)).abs() < 0.5
+                {
+                    c.radii.bottom_left
+                } else {
+                    0.0
+                },
+            };
+            ClipRect { rect, radii }
         }
     })
 }
@@ -2406,6 +2675,7 @@ mod tests {
                             justify_content: Justify::Start,
                             align_items: Align::Start,
                             gap: 10.0,
+                            ..Flex::default()
                         }),
                         ..RenderNodeDef::default()
                     },
@@ -2749,5 +3019,135 @@ mod tests {
         assert_eq!(core.move_focus(false), vec![CoreEvent::FocusTarget(Some(3))]);
         assert_eq!(core.move_focus(false), vec![CoreEvent::FocusTarget(Some(2))]);
         assert_eq!(core.move_focus(true), vec![CoreEvent::FocusTarget(Some(3))]);
+    }
+
+    #[test]
+    fn focus_auto_scrolls_into_view_and_host_env_emits_event() {
+        let mut text = TextEngine::new();
+        let mut core = RenderCore::new();
+        let red = Color::rgb(1.0, 0.0, 0.0);
+        core.apply(
+            &[
+                RenderOp::Create(CreateOp {
+                    id: 1,
+                    def: RenderNodeDef {
+                        own_box: OwnBox {
+                            width: Length::Px(200.0),
+                            height: Length::Px(100.0),
+                            overflow_y: Overflow::Scroll,
+                            ..OwnBox::default()
+                        },
+                        watched: WatchFlags::SCROLL,
+                        ..RenderNodeDef::default()
+                    },
+                }),
+                RenderOp::Create(CreateOp {
+                    id: 2,
+                    def: RenderNodeDef {
+                        own_box: OwnBox {
+                            width: Length::Px(200.0),
+                            height: Length::Px(200.0),
+                            shrink: 0.0,
+                            ..OwnBox::default()
+                        },
+                        ..RenderNodeDef::default()
+                    },
+                }),
+                RenderOp::Create(CreateOp {
+                    id: 3,
+                    def: RenderNodeDef {
+                        own_box: OwnBox {
+                            width: Length::Px(200.0),
+                            height: Length::Px(40.0),
+                            shrink: 0.0,
+                            ..OwnBox::default()
+                        },
+                        style: NodeStyle::Fill(BoxStyle {
+                            background: Some(red),
+                            ..BoxStyle::default()
+                        }),
+                        focusable: true,
+                        semantics: Some(Semantics {
+                            role: crate::types::Role::Button,
+                            name: Some("Bottom".to_owned()),
+                            ..Semantics::default()
+                        }),
+                        states: A11yStates::SELECTED,
+                        ..RenderNodeDef::default()
+                    },
+                }),
+                RenderOp::SetChildren(ChildrenOp {
+                    parent: 1,
+                    children: vec![2, 3],
+                }),
+                RenderOp::SetRoot(Some(1)),
+            ],
+            &mut text,
+        );
+        let vp = Size {
+            width: 200.0,
+            height: 100.0,
+        };
+        let _ = core.draw(vp, &mut text);
+        assert_eq!(core.inspect_node(1).unwrap().scroll.1, 0.0);
+
+        let _ = core.focus(Some(3));
+        let _ = core.draw(vp, &mut text);
+        let scroll_y = core.inspect_node(1).unwrap().scroll.1;
+        assert!(
+            (scroll_y - 140.0).abs() < 1.0,
+            "expected scroll_y ~140 to reveal node 3 (200..240), got {scroll_y}"
+        );
+        let draw_events = core.take_events();
+        assert!(draw_events.iter().any(|e| matches!(e, CoreEvent::ScrollChanged(_))));
+
+        let n3 = core.inspect_node(3).unwrap();
+        assert_eq!(n3.semantics.as_ref().unwrap().role, crate::types::Role::Button);
+        assert_eq!(n3.semantics.as_ref().unwrap().name.as_deref(), Some("Bottom"));
+        assert!(n3.states.contains(A11yStates::SELECTED));
+
+        let env = HostEnv {
+            prefers_dark: true,
+            prefers_reduced_motion: true,
+            prefers_high_contrast: false,
+            text_scale: 1.25,
+        };
+        let env_events = core.set_env(env);
+        assert_eq!(env_events, vec![CoreEvent::EnvChanged(env)]);
+        assert!(core.set_env(env).is_empty(), "unchanged env emits nothing");
+
+        core.set_modifiers(Modifiers {
+            shift: true,
+            control: false,
+            alt: false,
+            meta: false,
+        });
+        let p1 = core.pointer_at(
+            PointerInput::Button {
+                x: 50.0,
+                y: 80.0,
+                button: 0,
+                down: true,
+            },
+            &text,
+            100.0,
+        );
+        assert_eq!(p1.click_count, 1);
+        assert!(p1.modifiers.shift);
+        let p2 = core.pointer_at(
+            PointerInput::Button {
+                x: 50.0,
+                y: 80.0,
+                button: 0,
+                down: true,
+            },
+            &text,
+            200.0,
+        );
+        assert_eq!(p2.click_count, 2);
+        let cancelled = core.pointer_at(PointerInput::Cancel, &text, 210.0);
+        assert!(core.pressed().is_none());
+        assert!(core.captured().is_none());
+        assert_eq!(cancelled.click_count, 0);
     }
 }

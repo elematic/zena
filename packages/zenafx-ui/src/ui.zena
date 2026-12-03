@@ -22,12 +22,22 @@
 import {
   Box as OwnBox,
   Flex,
+  FlexWrap,
+  Position,
+  Inset,
   Flow as FlowLayout,
   Layout,
   LayoutFlex,
   LayoutFlow,
   TextAlign,
+  TextDecoration,
+  WhiteSpace,
+  TextOverflow,
   Edges,
+  Corners,
+  BorderColors,
+  Shadow,
+  Outline,
   Axis,
   Justify,
   Align,
@@ -57,11 +67,22 @@ import {
   BindingValueTextStyle,
   BindingValueBox,
   BindingValueLayout,
+  BindingValueSemantics,
   BindingUpdate,
   Cursor,
+  Role,
+  LiveRegion,
+  Semantics,
   createNode,
+  blur as hostBlur,
 } from 'zenafx:host/scene';
-import {PointerKind, PointerEvent, KeyEvent, Scope} from 'zenafx:host/events';
+import {
+  PointerKind,
+  PointerEvent,
+  KeyEvent,
+  Modifiers,
+  Scope,
+} from 'zenafx:host/events';
 import {
   BuiltinProperty,
   Declaration,
@@ -77,6 +98,7 @@ import {
   detachStylesheet,
   setDeclarations,
   setFlag,
+  setState,
   watchCondition as hostWatchCondition,
   watchProperty as hostWatchProperty,
 } from 'zenafx:host/style';
@@ -106,15 +128,19 @@ import {
   StyleInput,
   FlagAttribute,
   CondInput,
+  focused,
   auto,
   noPadding,
+  defaultInset,
   resolveInsets,
+  resolveStyleInset,
   hasVisualBoxProps,
   encodeCursor,
   resolveBoxStyle,
   resolveTextStyle,
   normalizeStyle,
   compileWitCondition,
+  isSettableHostState,
 } from './style.zena';
 
 export {runApp, Answer, KeyAnswer} from './framework.zena';
@@ -122,14 +148,30 @@ export {
   Axis,
   Justify,
   Align,
+  FlexWrap,
+  Position,
+  Inset,
   Overflow,
   TextAlign,
+  TextDecoration,
+  WhiteSpace,
+  TextOverflow,
   Color,
   Length,
+  Corners,
+  BorderColors,
+  Shadow,
+  Outline,
 } from 'zenafx:ui/style';
-export {Cursor} from 'zenafx:host/scene';
+export {Cursor, Role, LiveRegion, Semantics} from 'zenafx:host/scene';
+export {PointerEvent, PointerKind, KeyEvent, Modifiers} from 'zenafx:host/events';
 export {
   Insets,
+  CornerRadii,
+  BorderColorEdges,
+  InsetEdges,
+  ShadowSpec,
+  OutlineSpec,
   StyleProps,
   StyleInput,
   Style,
@@ -154,10 +196,34 @@ export {
   gapProp,
   widthProp,
   heightProp,
+  opacityProp,
+  outlineWidthProp,
+  outlineColorProp,
+  outlineOffsetProp,
+  platformColorScheme,
+  platformAccentColor,
+  platformCaretColor,
+  platformSelectionBackground,
+  platformFocusRingColor,
+  colorSchemeLight,
+  colorSchemeDark,
   useProp,
   useAttr,
   useFlagAttr,
   setDefault,
+  checked,
+  mixed,
+  selected,
+  expanded,
+  disabled,
+  invalid,
+  readonly,
+  modal,
+  busy,
+  prefersDark,
+  prefersReducedMotion,
+  prefersHighContrast,
+  textScale,
   FlagAttribute,
   NumberAttribute,
   NumberInput,
@@ -312,7 +378,39 @@ export abstract class View extends ViewBase {
       mounted.watchSize(target, onResize);
     }
   }
+
+  /** Move keyboard focus programmatically to BFS position `target` of this view. */
+  focusAt(target: u32 = 0 as u32): boolean {
+    let node = this.#node;
+    if (node != null) {
+      return node.focus(target);
+    }
+    return false;
+  }
+
+  /** Clear keyboard focus from the window. */
+  blur(): void {
+    hostBlur();
+  }
 }
+
+/** Clear keyboard focus from the window. */
+export function blur(): void {
+  hostBlur();
+}
+
+/** Optional accessibility semantics record accepted by `HostElement.semantics`. */
+export type SemanticsProps = {
+  role?: Role,
+  name?: String,
+  description?: String,
+  level?: u8,
+  live?: LiveRegion,
+  valueNow?: f32,
+  valueMin?: f32,
+  valueMax?: f32,
+  valueText?: String,
+};
 
 let defaultInk = new Color(0.0, 0.0, 0.0, 1.0);
 let defaultTextStyle = new TextStyle(
@@ -320,7 +418,11 @@ let defaultTextStyle = new TextStyle(
   16.0,
   400 as u16,
   false,
-  defaultInk
+  defaultInk,
+  TextDecoration.None,
+  0.0,
+  WhiteSpace.Normal,
+  TextOverflow.Clip
 );
 
 /**
@@ -879,8 +981,9 @@ final class NodeBindings {
   style: i32;
   box: i32;
   layout: i32;
+  semantics: i32;
 
-  new(this.content, this.style, this.box, this.layout) {}
+  new(this.content, this.style, this.box, this.layout, this.semantics) {}
 }
 
 final class DynamicSlotEntry {
@@ -908,6 +1011,106 @@ function optF32Eq(a: Option<f32>, b: Option<f32>) {
   return !(a is Some<f32>) && !(b is Some<f32>);
 }
 
+function optStringEq(a: Option<String>, b: Option<String>) {
+  if (a is Some<String> && b is Some<String>) {
+    return a.value == b.value;
+  }
+  return !(a is Some<String>) && !(b is Some<String>);
+}
+
+function optU8Eq(a: Option<u8>, b: Option<u8>) {
+  if (a is Some<u8> && b is Some<u8>) {
+    return a.value == b.value;
+  }
+  return !(a is Some<u8>) && !(b is Some<u8>);
+}
+
+function optAlignEq(a: Option<Align>, b: Option<Align>) {
+  if (a is Some<Align> && b is Some<Align>) {
+    return a.value == b.value;
+  }
+  return !(a is Some<Align>) && !(b is Some<Align>);
+}
+
+function edgesEq(a: Edges, b: Edges) {
+  return a.top == b.top
+    && a.right == b.right
+    && a.bottom == b.bottom
+    && a.left == b.left;
+}
+
+function optEdgesEq(a: Option<Edges>, b: Option<Edges>) {
+  if (a is Some<Edges> && b is Some<Edges>) {
+    return edgesEq(a.value, b.value);
+  }
+  return !(a is Some<Edges>) && !(b is Some<Edges>);
+}
+
+function optCornersEq(a: Option<Corners>, b: Option<Corners>) {
+  if (a is Some<Corners> && b is Some<Corners>) {
+    let ca = a.value;
+    let cb = b.value;
+    return ca.topLeft == cb.topLeft
+      && ca.topRight == cb.topRight
+      && ca.bottomRight == cb.bottomRight
+      && ca.bottomLeft == cb.bottomLeft;
+  }
+  return !(a is Some<Corners>) && !(b is Some<Corners>);
+}
+
+function optBorderColorsEq(a: Option<BorderColors>, b: Option<BorderColors>) {
+  if (a is Some<BorderColors> && b is Some<BorderColors>) {
+    let ca = a.value;
+    let cb = b.value;
+    return optColorEq(ca.top, cb.top)
+      && optColorEq(ca.right, cb.right)
+      && optColorEq(ca.bottom, cb.bottom)
+      && optColorEq(ca.left, cb.left);
+  }
+  return !(a is Some<BorderColors>) && !(b is Some<BorderColors>);
+}
+
+function optShadowEq(a: Option<Shadow>, b: Option<Shadow>) {
+  if (a is Some<Shadow> && b is Some<Shadow>) {
+    let sa = a.value;
+    let sb = b.value;
+    return sa.offsetX == sb.offsetX
+      && sa.offsetY == sb.offsetY
+      && sa.blur == sb.blur
+      && sa.spread == sb.spread
+      && colorEq(sa.color, sb.color);
+  }
+  return !(a is Some<Shadow>) && !(b is Some<Shadow>);
+}
+
+function optOutlineEq(a: Option<Outline>, b: Option<Outline>) {
+  if (a is Some<Outline> && b is Some<Outline>) {
+    let oa = a.value;
+    let ob = b.value;
+    return oa.width == ob.width
+      && oa.offset == ob.offset
+      && colorEq(oa.color, ob.color);
+  }
+  return !(a is Some<Outline>) && !(b is Some<Outline>);
+}
+
+function optSemanticsEq(a: Option<Semantics>, b: Option<Semantics>) {
+  if (a is Some<Semantics> && b is Some<Semantics>) {
+    let sa = a.value;
+    let sb = b.value;
+    return sa.role == sb.role
+      && optStringEq(sa.name, sb.name)
+      && optStringEq(sa.description, sb.description)
+      && optU8Eq(sa.level, sb.level)
+      && sa.live == sb.live
+      && optF32Eq(sa.valueNow, sb.valueNow)
+      && optF32Eq(sa.valueMin, sb.valueMin)
+      && optF32Eq(sa.valueMax, sb.valueMax)
+      && optStringEq(sa.valueText, sb.valueText);
+  }
+  return !(a is Some<Semantics>) && !(b is Some<Semantics>);
+}
+
 function lengthEq(a: Length, b: Length): boolean {
   if (a is LengthAuto && b is LengthAuto) {
     return true;
@@ -930,9 +1133,14 @@ function bindingValueEqual(a: BindingValue, b: BindingValue): boolean {
     let sb = b.value;
     return optColorEq(sa.background, sb.background)
       && optColorEq(sa.borderColor, sb.borderColor)
+      && optBorderColorsEq(sa.borderColors, sb.borderColors)
       && sa.borderWidth == sb.borderWidth
+      && optEdgesEq(sa.borderWidths, sb.borderWidths)
       && sa.cornerRadius == sb.cornerRadius
-      && sa.opacity == sb.opacity;
+      && optCornersEq(sa.cornerRadii, sb.cornerRadii)
+      && sa.opacity == sb.opacity
+      && optShadowEq(sa.shadow, sb.shadow)
+      && optOutlineEq(sa.outline, sb.outline);
   }
   if (a is BindingValueTextStyle && b is BindingValueTextStyle) {
     let ta = a.value;
@@ -941,19 +1149,32 @@ function bindingValueEqual(a: BindingValue, b: BindingValue): boolean {
       && ta.size == tb.size
       && ta.weight == tb.weight
       && ta.italic == tb.italic
-      && colorEq(ta.color, tb.color);
+      && colorEq(ta.color, tb.color)
+      && ta.decoration == tb.decoration
+      && ta.letterSpacing == tb.letterSpacing
+      && ta.whiteSpace == tb.whiteSpace
+      && ta.textOverflow == tb.textOverflow;
   }
   if (a is BindingValueBox && b is BindingValueBox) {
     let ba = a.value;
     let bb = b.value;
     return lengthEq(ba.width, bb.width)
       && lengthEq(ba.height, bb.height)
+      && lengthEq(ba.minWidth, bb.minWidth)
+      && lengthEq(ba.maxWidth, bb.maxWidth)
+      && lengthEq(ba.minHeight, bb.minHeight)
+      && lengthEq(ba.maxHeight, bb.maxHeight)
+      && optF32Eq(ba.aspectRatio, bb.aspectRatio)
       && ba.grow == bb.grow
       && ba.shrink == bb.shrink
-      && ba.padding.top == bb.padding.top
-      && ba.padding.right == bb.padding.right
-      && ba.padding.bottom == bb.padding.bottom
-      && ba.padding.left == bb.padding.left
+      && optAlignEq(ba.alignSelf, bb.alignSelf)
+      && edgesEq(ba.padding, bb.padding)
+      && edgesEq(ba.margin, bb.margin)
+      && ba.position == bb.position
+      && lengthEq(ba.inset.top, bb.inset.top)
+      && lengthEq(ba.inset.right, bb.inset.right)
+      && lengthEq(ba.inset.bottom, bb.inset.bottom)
+      && lengthEq(ba.inset.left, bb.inset.left)
       && ba.overflowX == bb.overflowX
       && ba.overflowY == bb.overflowY;
   }
@@ -966,6 +1187,7 @@ function bindingValueEqual(a: BindingValue, b: BindingValue): boolean {
       return fa.axis == fb.axis
         && fa.justifyContent == fb.justifyContent
         && fa.alignItems == fb.alignItems
+        && fa.wrap == fb.wrap
         && fa.gap == fb.gap;
     }
     if (la is LayoutFlow && lb is LayoutFlow) {
@@ -973,6 +1195,9 @@ function bindingValueEqual(a: BindingValue, b: BindingValue): boolean {
       let fb = lb.value;
       return fa.align == fb.align && optF32Eq(fa.lineHeight, fb.lineHeight);
     }
+  }
+  if (a is BindingValueSemantics && b is BindingValueSemantics) {
+    return optSemanticsEq(a.value, b.value);
   }
   return false;
 }
@@ -1013,6 +1238,7 @@ export final class CompiledTemplate {
       case BindingTarget.Style: entry.style
       case BindingTarget.Box: entry.box
       case BindingTarget.Layout: entry.layout
+      case BindingTarget.Semantics: entry.semantics
     };
   }
 }
@@ -1049,6 +1275,7 @@ export final class TemplateInstance implements Mountable {
   #attachedDynamicScopeSheets = new HashMap<i32, u32>();
   #dynamicTags = new HashMap<i32, Array<FlagAttribute>>();
   #activeDynamicFlags = new HashMap<i32, GrowableArray<u32>>();
+  #activeDynamicStates = new HashMap<i32, GrowableArray<HostAttribute>>();
   #watchers = new GrowableArray<PendingWatcher>();
   #numberWatchers = new GrowableArray<PendingNumberWatcher>();
 
@@ -1171,6 +1398,15 @@ export final class TemplateInstance implements Mountable {
     }
   }
 
+  /** Move keyboard focus programmatically to `target`. */
+  focus(target: u32 = 0 as u32): boolean {
+    let node = this.#node;
+    if (!this.#mounting && node != null) {
+      return node.focus(target);
+    }
+    return false;
+  }
+
   /** Watch the vertical scroll offset and scroll reach of `target`. */
   watchScroll(target: u32, onScroll: (scrollY: f32, reachY: f32) => void): void {
     var lastY: f32 = 0.0;
@@ -1237,10 +1473,17 @@ export final class TemplateInstance implements Mountable {
 
   #syncDynamicTags(node: Node, bfsNode: i32, tags: Array<FlagAttribute>): void {
     let nextIds = new GrowableArray<u32>();
+    let nextStates = new GrowableArray<HostAttribute>();
     for (let fk in tags) {
-      let fid = fk.attrId();
-      if (fid != 0 as u32) {
-        nextIds.push(fid);
+      if (let Some {value} = fk.hostAttr) {
+        if (isSettableHostState(value)) {
+          nextStates.push(value);
+        }
+      } else {
+        let fid = fk.attrId();
+        if (fid != 0 as u32) {
+          nextIds.push(fid);
+        }
       }
     }
     let prevIds = if (let (true, p) = this.#activeDynamicFlags.get(bfsNode)) {
@@ -1248,7 +1491,6 @@ export final class TemplateInstance implements Mountable {
     } else {
       new GrowableArray<u32>();
     };
-    // Clear flags no longer present.
     for (let oldId in prevIds) {
       var stillPresent = false;
       for (let nid in nextIds) {
@@ -1261,7 +1503,6 @@ export final class TemplateInstance implements Mountable {
         setFlag(node, bfsNode as u32, oldId, false);
       }
     }
-    // Set newly added flags.
     for (let nid in nextIds) {
       var alreadySet = false;
       for (let oldId in prevIds) {
@@ -1275,6 +1516,37 @@ export final class TemplateInstance implements Mountable {
       }
     }
     this.#activeDynamicFlags[bfsNode] = nextIds;
+
+    let prevStates = if (let (true, ps) = this.#activeDynamicStates.get(bfsNode)) {
+      ps;
+    } else {
+      new GrowableArray<HostAttribute>();
+    };
+    for (let oldState in prevStates) {
+      var stillPresent = false;
+      for (let ns in nextStates) {
+        if (ns == oldState) {
+          stillPresent = true;
+          break;
+        }
+      }
+      if (!stillPresent) {
+        setState(node, bfsNode as u32, oldState, false);
+      }
+    }
+    for (let ns in nextStates) {
+      var alreadySet = false;
+      for (let oldState in prevStates) {
+        if (oldState == ns) {
+          alreadySet = true;
+          break;
+        }
+      }
+      if (!alreadySet) {
+        setState(node, bfsNode as u32, ns, true);
+      }
+    }
+    this.#activeDynamicStates[bfsNode] = nextStates;
   }
 
   /** Register a reactive thunk to run inside an `Effect` on mount. */
@@ -1384,9 +1656,15 @@ export final class TemplateInstance implements Mountable {
       }
     }
     for (let entry in this.compiled.staticTags) {
-      let fid = entry.key.attrId();
-      if (fid != 0 as u32) {
-        setFlag(node, entry.bfsNode, fid, true);
+      if (let Some {value} = entry.key.hostAttr) {
+        if (isSettableHostState(value)) {
+          setState(node, entry.bfsNode, value, true);
+        }
+      } else {
+        let fid = entry.key.attrId();
+        if (fid != 0 as u32) {
+          setFlag(node, entry.bfsNode, fid, true);
+        }
       }
     }
 
@@ -1571,25 +1849,130 @@ function makeVoidListener(kind: PointerKind, handler: () => void, pos: u32) {
 }
 
 function makeMoveListener(handler: (event: PointerEvent) => void, pos: u32) {
-  return new Listener(
+  return makePointerEventListener(
     PointerKind.Move,
-    (event) => {
-      handler(event);
-      return Answer.StopPropagation;
-    },
-    pos
+    handler,
+    pos,
+    Scope.Subtree
   );
 }
 
 function makeCapturedMoveListener(handler: (event: PointerEvent) => void, pos: u32) {
-  return new Listener(
+  return makePointerEventListener(
     PointerKind.Move,
+    handler,
+    pos,
+    Scope.Captured
+  );
+}
+
+function makePointerEventListener(
+  kind: PointerKind,
+  handler: (event: PointerEvent) => void,
+  pos: u32,
+  scope: Scope = Scope.Subtree,
+) {
+  return new Listener(
+    kind,
     (event) => {
       handler(event);
       return Answer.StopPropagation;
     },
     pos,
-    Scope.Captured
+    scope
+  );
+}
+
+function makeContextMenuListener(handler: (event: PointerEvent) => void, pos: u32) {
+  return new Listener(
+    PointerKind.Down,
+    (event) => {
+      if (event.button == 2 as u8) {
+        handler(event);
+        return Answer.StopPropagation;
+      }
+      return Answer.Pass;
+    },
+    pos
+  );
+}
+
+function watchFocusEdge(
+  target: TemplateInstance,
+  pos: u32,
+  onGain: boolean,
+  handler: () => void,
+) {
+  var prev = false;
+  target.watchCondition(
+    pos,
+    focused,
+    (holds) => {
+      if (if (onGain) {
+        !prev && holds;
+      } else {
+        prev && !holds;
+      }) {
+        handler();
+      }
+      prev = holds;
+    }
+  );
+}
+
+function emptySemantics() {
+  return new Semantics(
+    Role.Generic,
+    none,
+    none,
+    none,
+    LiveRegion.Off,
+    none,
+    none,
+    none,
+    none
+  );
+}
+
+function resolveSemanticsProps(p: SemanticsProps) {
+  return new Semantics(
+    p.role ?? Role.Generic,
+    if (let {name} = p) {
+      some(name);
+    } else {
+      none;
+    },
+    if (let {description} = p) {
+      some(description);
+    } else {
+      none;
+    },
+    if (let {level} = p) {
+      some(level);
+    } else {
+      none;
+    },
+    p.live ?? LiveRegion.Off,
+    if (let {valueNow} = p) {
+      some(valueNow);
+    } else {
+      none;
+    },
+    if (let {valueMin} = p) {
+      some(valueMin);
+    } else {
+      none;
+    },
+    if (let {valueMax} = p) {
+      some(valueMax);
+    } else {
+      none;
+    },
+    if (let {valueText} = p) {
+      some(valueText);
+    } else {
+      none;
+    }
   );
 }
 
@@ -1607,15 +1990,25 @@ export class HostElement {
 
   var _width: Length = new LengthAuto();
   var _height: Length = new LengthAuto();
+  var _minWidth: Length = new LengthAuto();
+  var _maxWidth: Length = new LengthAuto();
+  var _minHeight: Length = new LengthAuto();
+  var _maxHeight: Length = new LengthAuto();
+  var _aspectRatio: Option<f32> = none;
   var _grow: f32 = 0.0;
   var _shrink: f32 = 1.0;
+  var _alignSelf: Option<Align> = none;
   var _padding: Edges = noPadding;
+  var _margin: Edges = noPadding;
+  var _position: Position = Position.Relative;
+  var _inset: Inset = defaultInset;
   var _overflowX: Overflow = Overflow.Clip;
   var _overflowY: Overflow = Overflow.Clip;
 
   var _axis: Axis = Axis.Column;
   var _justify: Justify = Justify.Start;
   var _align: Align = Align.Start;
+  var _flexWrap: FlexWrap = FlexWrap.NoWrap;
   var _gap: f32 = 0.0;
 
   var _isFlow: boolean = false;
@@ -1633,11 +2026,13 @@ export class HostElement {
   var _focusable: boolean = false;
   var _editable: boolean = false;
   var _unselectable: boolean = false;
+  var _semantics: Option<Semantics> = none;
 
   var _boundContent: boolean = false;
   var _boundStyle: boolean = false;
   var _boundBox: boolean = false;
   var _boundLayout: boolean = false;
+  var _boundSemantics: boolean = false;
 
   var _nodeStyleRule: Style | null = null;
   var _scopedSheet: Stylesheet | null = null;
@@ -1661,6 +2056,17 @@ export class HostElement {
       if (!this._isText) {
         this._boundLayout = true;
       }
+    } else if (propName == 'semantics'
+      || propName == 'role'
+      || propName == 'ariaLabel'
+      || propName == 'ariaDescription'
+      || propName == 'ariaLevel'
+      || propName == 'ariaLive'
+      || propName == 'valueNow'
+      || propName == 'valueMin'
+      || propName == 'valueMax'
+      || propName == 'valueText') {
+      this._boundSemantics = true;
     }
   }
 
@@ -1671,17 +2077,28 @@ export class HostElement {
     let def = target.compiled.initialNodes[bfsIdx];
     this._width = def.box.width;
     this._height = def.box.height;
+    this._minWidth = def.box.minWidth;
+    this._maxWidth = def.box.maxWidth;
+    this._minHeight = def.box.minHeight;
+    this._maxHeight = def.box.maxHeight;
+    this._aspectRatio = def.box.aspectRatio;
     this._grow = def.box.grow;
     this._shrink = def.box.shrink;
+    this._alignSelf = def.box.alignSelf;
     this._padding = def.box.padding;
+    this._margin = def.box.margin;
+    this._position = def.box.position;
+    this._inset = def.box.inset;
     this._overflowX = def.box.overflowX;
     this._overflowY = def.box.overflowY;
+    this._semantics = def.semantics;
     match (def.layout) {
       case LayoutFlex {value}: {
         this._isFlow = false;
         this._axis = value.axis;
         this._justify = value.justifyContent;
         this._align = value.alignItems;
+        this._flexWrap = value.wrap;
         this._gap = value.gap;
       }
       case LayoutFlow {value}: {
@@ -1707,9 +2124,18 @@ export class HostElement {
     return new OwnBox(
       this._width,
       this._height,
+      this._minWidth,
+      this._maxWidth,
+      this._minHeight,
+      this._maxHeight,
+      this._aspectRatio,
       this._grow,
       this._shrink,
+      this._alignSelf,
       this._padding,
+      this._margin,
+      this._position,
+      this._inset,
       this._overflowX,
       this._overflowY
     );
@@ -1720,7 +2146,7 @@ export class HostElement {
       return new LayoutFlow(new FlowLayout(this._textAlign, this._lineHeight));
     }
     return new LayoutFlex(
-      new Flex(this._axis, this._justify, this._align, this._gap)
+      new Flex(this._axis, this._justify, this._align, this._flexWrap, this._gap)
     );
   }
 
@@ -1742,13 +2168,34 @@ export class HostElement {
     let s = resolved.decls;
     this._width = s.width ?? auto;
     this._height = s.height ?? auto;
+    this._minWidth = s.minWidth ?? auto;
+    this._maxWidth = s.maxWidth ?? auto;
+    this._minHeight = s.minHeight ?? auto;
+    this._maxHeight = s.maxHeight ?? auto;
+    this._aspectRatio = if (let {aspectRatio} = s) {
+      some(aspectRatio);
+    } else {
+      none;
+    };
     this._grow = s.grow ?? 0.0;
     this._shrink = s.shrink ?? 1.0;
+    this._alignSelf = if (let {alignSelf} = s) {
+      some(alignSelf);
+    } else {
+      none;
+    };
     this._padding = if (let {padding} = s) {
       resolveInsets(padding);
     } else {
       noPadding;
     };
+    this._margin = if (let {margin} = s) {
+      resolveInsets(margin);
+    } else {
+      noPadding;
+    };
+    this._position = s.position ?? Position.Relative;
+    this._inset = resolveStyleInset(s);
     let ov = s.overflow ?? Overflow.Clip;
     this._overflowX = s.overflowX ?? ov;
     this._overflowY = s.overflowY ?? ov;
@@ -1801,6 +2248,7 @@ export class HostElement {
       this._axis = s.axis ?? Axis.Column;
       this._justify = s.justify ?? Justify.Start;
       this._align = s.align ?? Align.Start;
+      this._flexWrap = s.flexWrap ?? FlexWrap.NoWrap;
       this._gap = s.gap ?? 0.0;
     }
 
@@ -1840,6 +2288,25 @@ export class HostElement {
         null;
       };
     }
+  }
+
+  _writeSemantics(next: Option<Semantics>): void {
+    this._semantics = next;
+    let target = this._patchTarget;
+    if (target != null) {
+      target.writeBinding(
+        this._bfsNodeIndex,
+        BindingTarget.Semantics,
+        new BindingValueSemantics(next)
+      );
+    }
+  }
+
+  _currentSemantics(): Semantics {
+    if (let Some {value} = this._semantics) {
+      return value;
+    }
+    return emptySemantics();
   }
 
   _syncDynamicInteractionProps(target: TemplateInstance, s: StyleProps): void {
@@ -1897,7 +2364,7 @@ export class HostElement {
     }
   }
 
-  /** Set custom boolean `FlagAttribute` facts/tags on this node (static or reactive). */
+  /** Set custom boolean `FlagAttribute` facts/tags or standard a11y states on this node (static or reactive). */
   tags: Array<FlagAttribute> {
     get {
       return this._staticTags;
@@ -1918,6 +2385,259 @@ export class HostElement {
     }
     set(v) {
       this._focusable = v;
+    }
+  }
+
+  /** Full accessibility metadata record (role, name, description, level, live, value range). */
+  semantics: SemanticsProps {
+    get {
+      let cur = this._currentSemantics();
+      return {role: cur.role, live: cur.live};
+    }
+    set(v) {
+      this._writeSemantics(some(resolveSemanticsProps(v)));
+    }
+  }
+
+  /** Semantic accessibility role. */
+  role: Role {
+    get {
+      return this._currentSemantics().role;
+    }
+    set(v) {
+      let cur = this._currentSemantics();
+      this._writeSemantics(
+        some(
+          new Semantics(
+            v,
+            cur.name,
+            cur.description,
+            cur.level,
+            cur.live,
+            cur.valueNow,
+            cur.valueMin,
+            cur.valueMax,
+            cur.valueText
+          )
+        )
+      );
+    }
+  }
+
+  /** Accessible label (`semantics.name`). */
+  ariaLabel: String {
+    get {
+      if (let Some {value} = this._currentSemantics().name) {
+        return value;
+      }
+      return '';
+    }
+    set(v) {
+      let cur = this._currentSemantics();
+      this._writeSemantics(
+        some(
+          new Semantics(
+            cur.role,
+            some(v),
+            cur.description,
+            cur.level,
+            cur.live,
+            cur.valueNow,
+            cur.valueMin,
+            cur.valueMax,
+            cur.valueText
+          )
+        )
+      );
+    }
+  }
+
+  /** Accessible description (`semantics.description`). */
+  ariaDescription: String {
+    get {
+      if (let Some {value} = this._currentSemantics().description) {
+        return value;
+      }
+      return '';
+    }
+    set(v) {
+      let cur = this._currentSemantics();
+      this._writeSemantics(
+        some(
+          new Semantics(
+            cur.role,
+            cur.name,
+            some(v),
+            cur.level,
+            cur.live,
+            cur.valueNow,
+            cur.valueMin,
+            cur.valueMax,
+            cur.valueText
+          )
+        )
+      );
+    }
+  }
+
+  /** Accessible heading/tree level (`semantics.level`). */
+  ariaLevel: u8 {
+    get {
+      if (let Some {value} = this._currentSemantics().level) {
+        return value;
+      }
+      return 0 as u8;
+    }
+    set(v) {
+      let cur = this._currentSemantics();
+      this._writeSemantics(
+        some(
+          new Semantics(
+            cur.role,
+            cur.name,
+            cur.description,
+            some(v),
+            cur.live,
+            cur.valueNow,
+            cur.valueMin,
+            cur.valueMax,
+            cur.valueText
+          )
+        )
+      );
+    }
+  }
+
+  /** Live region politeness (`semantics.live`). */
+  ariaLive: LiveRegion {
+    get {
+      return this._currentSemantics().live;
+    }
+    set(v) {
+      let cur = this._currentSemantics();
+      this._writeSemantics(
+        some(
+          new Semantics(
+            cur.role,
+            cur.name,
+            cur.description,
+            cur.level,
+            v,
+            cur.valueNow,
+            cur.valueMin,
+            cur.valueMax,
+            cur.valueText
+          )
+        )
+      );
+    }
+  }
+
+  valueNow: f32 {
+    get {
+      if (let Some {value} = this._currentSemantics().valueNow) {
+        return value;
+      }
+      return 0.0;
+    }
+    set(v) {
+      let cur = this._currentSemantics();
+      this._writeSemantics(
+        some(
+          new Semantics(
+            cur.role,
+            cur.name,
+            cur.description,
+            cur.level,
+            cur.live,
+            some(v),
+            cur.valueMin,
+            cur.valueMax,
+            cur.valueText
+          )
+        )
+      );
+    }
+  }
+
+  valueMin: f32 {
+    get {
+      if (let Some {value} = this._currentSemantics().valueMin) {
+        return value;
+      }
+      return 0.0;
+    }
+    set(v) {
+      let cur = this._currentSemantics();
+      this._writeSemantics(
+        some(
+          new Semantics(
+            cur.role,
+            cur.name,
+            cur.description,
+            cur.level,
+            cur.live,
+            cur.valueNow,
+            some(v),
+            cur.valueMax,
+            cur.valueText
+          )
+        )
+      );
+    }
+  }
+
+  valueMax: f32 {
+    get {
+      if (let Some {value} = this._currentSemantics().valueMax) {
+        return value;
+      }
+      return 0.0;
+    }
+    set(v) {
+      let cur = this._currentSemantics();
+      this._writeSemantics(
+        some(
+          new Semantics(
+            cur.role,
+            cur.name,
+            cur.description,
+            cur.level,
+            cur.live,
+            cur.valueNow,
+            cur.valueMin,
+            some(v),
+            cur.valueText
+          )
+        )
+      );
+    }
+  }
+
+  valueText: String {
+    get {
+      if (let Some {value} = this._currentSemantics().valueText) {
+        return value;
+      }
+      return '';
+    }
+    set(v) {
+      let cur = this._currentSemantics();
+      this._writeSemantics(
+        some(
+          new Semantics(
+            cur.role,
+            cur.name,
+            cur.description,
+            cur.level,
+            cur.live,
+            cur.valueNow,
+            cur.valueMin,
+            cur.valueMax,
+            some(v)
+          )
+        )
+      );
     }
   }
 
@@ -1974,6 +2694,73 @@ export class HostElement {
       }
     }
   }
+  onCapturedUp: (event: PointerEvent) => void {
+    get {
+      return (event: PointerEvent) => {};
+    }
+    set(handler) {
+      let target = this._patchTarget;
+      if (target != null) {
+        target.addListener(
+          makePointerEventListener(
+            PointerKind.Up,
+            handler,
+            this._bfsNodeIndex as u32,
+            Scope.Captured
+          )
+        );
+      }
+    }
+  }
+  onCancel: (event: PointerEvent) => void {
+    get {
+      return (event: PointerEvent) => {};
+    }
+    set(handler) {
+      let target = this._patchTarget;
+      if (target != null) {
+        target.addListener(
+          makePointerEventListener(
+            PointerKind.Cancel,
+            handler,
+            this._bfsNodeIndex as u32,
+            Scope.Subtree
+          )
+        );
+      }
+    }
+  }
+  onCapturedCancel: (event: PointerEvent) => void {
+    get {
+      return (event: PointerEvent) => {};
+    }
+    set(handler) {
+      let target = this._patchTarget;
+      if (target != null) {
+        target.addListener(
+          makePointerEventListener(
+            PointerKind.Cancel,
+            handler,
+            this._bfsNodeIndex as u32,
+            Scope.Captured
+          )
+        );
+      }
+    }
+  }
+  onContextMenu: (event: PointerEvent) => void {
+    get {
+      return (event: PointerEvent) => {};
+    }
+    set(handler) {
+      let target = this._patchTarget;
+      if (target != null) {
+        target.addListener(
+          makeContextMenuListener(handler, this._bfsNodeIndex as u32)
+        );
+      }
+    }
+  }
   onEnter: () => void {
     get {
       return () => {};
@@ -2018,6 +2805,41 @@ export class HostElement {
         target.addListener(
           new Listener(PointerKind.Down, handler, this._bfsNodeIndex as u32)
         );
+      }
+    }
+  }
+  onPointerUp: Handler {
+    get {
+      return (event: PointerEvent) => Answer.Pass;
+    }
+    set(handler) {
+      let target = this._patchTarget;
+      if (target != null) {
+        target.addListener(
+          new Listener(PointerKind.Up, handler, this._bfsNodeIndex as u32)
+        );
+      }
+    }
+  }
+  onFocus: () => void {
+    get {
+      return () => {};
+    }
+    set(handler) {
+      let target = this._patchTarget;
+      if (target != null) {
+        watchFocusEdge(target, this._bfsNodeIndex as u32, true, handler);
+      }
+    }
+  }
+  onBlur: () => void {
+    get {
+      return () => {};
+    }
+    set(handler) {
+      let target = this._patchTarget;
+      if (target != null) {
+        watchFocusEdge(target, this._bfsNodeIndex as u32, false, handler);
       }
     }
   }
@@ -2211,7 +3033,8 @@ export final class UiTag {
         el._cursor,
         el._focusable,
         el._editable,
-        el._unselectable
+        el._unselectable,
+        el._semantics
       );
       nodes.push(def);
 
@@ -2219,6 +3042,7 @@ export final class UiTag {
       var bStyle = -1;
       var bBox = -1;
       var bLayout = -1;
+      var bSemantics = -1;
       if (el._boundContent) {
         bContent = bindings.length;
         bindings.push(new Binding(n as u32, BindingTarget.Content));
@@ -2235,7 +3059,13 @@ export final class UiTag {
         bLayout = bindings.length;
         bindings.push(new Binding(n as u32, BindingTarget.Layout));
       }
-      nodeBindings.push(new NodeBindings(bContent, bStyle, bBox, bLayout));
+      if (el._boundSemantics) {
+        bSemantics = bindings.length;
+        bindings.push(new Binding(n as u32, BindingTarget.Semantics));
+      }
+      nodeBindings.push(
+        new NodeBindings(bContent, bStyle, bBox, bLayout, bSemantics)
+      );
 
       let nodeRule = el._nodeStyleRule;
       if (nodeRule != null) {

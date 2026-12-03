@@ -623,6 +623,19 @@ export class ZenaFxComponentRunner {
         }
         this.#afterSceneMutation();
       },
+
+      '[method]node.focus': (node, target) => {
+        const ok = this.#platform.focus(node, target);
+        if (ok) {
+          this.#afterSceneMutation();
+        }
+        return ok ? 1 : 0;
+      },
+
+      blur: () => {
+        this.#platform.blur();
+        this.#afterSceneMutation();
+      },
     };
   }
 
@@ -663,6 +676,12 @@ export class ZenaFxComponentRunner {
 
       'set-flag': (node, target, key, value) => {
         const ok = this.#platform.setFlag(node, target, key, value !== 0);
+        if (ok) this.#afterSceneMutation();
+        return ok ? 1 : 0;
+      },
+
+      'set-state': (node, target, state, value) => {
+        const ok = this.#platform.setState(node, target, state, value !== 0);
         if (ok) this.#afterSceneMutation();
         return ok ? 1 : 0;
       },
@@ -969,6 +988,20 @@ export class ZenaFxComponentRunner {
     } finally {
       this.#delivering = false;
     }
+  }
+
+  setModifiers(modifiers) {
+    this.#platform?.setModifiers(modifiers);
+  }
+
+  setEnv(env) {
+    if (!this.#platform) return false;
+    const dirty = this.#platform.setEnv(env);
+    this.#flushWatcherUpdates();
+    if (dirty) {
+      this.#onWake();
+    }
+    return dirty;
   }
 
   pointer(input, nowMs = performance.now()) {

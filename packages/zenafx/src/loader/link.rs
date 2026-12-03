@@ -19,7 +19,8 @@ use std::sync::{Arc, Mutex};
 use super::listeners::{DeliveryRecord, HostReply, KeyDeliveryRecord, Listeners, Replies};
 use super::platform::{BindingUpdate, PlatformRuntime, TemplateRef};
 use super::style::{
-    AttributeKind, Condition, Declaration, PropertyDef, Reach, StyleKey, StylesheetDef, Watchers,
+    AttributeKind, Condition, Declaration, HostAttribute, PropertyDef, Reach, StyleKey,
+    StylesheetDef, Watchers,
 };
 use crate::ui::events::{Phase, PointerKind, Scope};
 use crate::ui::scene::TextSelection;
@@ -502,6 +503,36 @@ pub fn add_host_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
         },
     )?;
     scene.func_wrap(
+        "[method]node.focus",
+        |mut caller: StoreContextMut<'_, UiHostState>,
+         (node, target): (Resource<HostNode>, u32)| {
+            let data = caller.data_mut();
+            let ok = data
+                .platform
+                .lock()
+                .unwrap()
+                .focus(node.rep(), target)
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            if ok {
+                data.changed();
+            }
+            Ok((ok,))
+        },
+    )?;
+    scene.func_wrap(
+        "blur",
+        |mut caller: StoreContextMut<'_, UiHostState>, (): ()| {
+            let data = caller.data_mut();
+            data.platform
+                .lock()
+                .unwrap()
+                .blur()
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            data.changed();
+            Ok(())
+        },
+    )?;
+    scene.func_wrap(
         "ready",
         |mut caller: StoreContextMut<'_, UiHostState>, (): ()| {
             caller.data_mut().ready.store(true, Ordering::Relaxed);
@@ -596,6 +627,24 @@ pub fn add_host_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
                 .lock()
                 .unwrap()
                 .set_flag(node.rep(), target, key, value)
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            if ok {
+                data.writes.fetch_add(1, Ordering::Relaxed);
+                data.changed();
+            }
+            Ok((ok,))
+        },
+    )?;
+    style.func_wrap(
+        "set-state",
+        |caller: StoreContextMut<'_, UiHostState>,
+         (node, target, state, value): (Resource<HostNode>, u32, HostAttribute, bool)| {
+            let data = caller.data();
+            let ok = data
+                .platform
+                .lock()
+                .unwrap()
+                .set_state(node.rep(), target, state, value)
                 .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
             if ok {
                 data.writes.fetch_add(1, Ordering::Relaxed);

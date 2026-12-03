@@ -28,8 +28,14 @@ impl FlatScene {
                     bounds: *rect,
                     background: style.background,
                     border_color: style.border_color,
+                    border_colors: style.border_colors,
                     border_width: style.border_width,
+                    border_widths: style.border_widths,
                     corner_radius: style.corner_radius,
+                    corner_radii: style.corner_radii,
+                    opacity: style.opacity,
+                    shadow: style.shadow,
+                    outline: style.outline,
                 }));
             }
             if let Content::Text(run) = self.nodes[i].content {
@@ -37,6 +43,7 @@ impl FlatScene {
                     run,
                     x: rect.x,
                     y: rect.y,
+                    opacity: 1.0,
                 }));
             }
         }
@@ -59,6 +66,7 @@ pub fn hello(text: &mut TextEngine, message: &str) -> FlatScene {
             weight: 500,
             italic: false,
             color: INK,
+            ..TextStyle::default()
         },
     );
 
@@ -108,6 +116,7 @@ pub fn hello(text: &mut TextEngine, message: &str) -> FlatScene {
                 border_width: 1.0,
                 corner_radius: 12.0,
                 opacity: 1.0,
+                ..BoxStyle::default()
             }),
             None,
         ],

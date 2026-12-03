@@ -83,6 +83,32 @@ pub enum HostAttribute {
     ScrollRangeY,
     #[component(name = "index")]
     Index,
+    #[component(name = "checked")]
+    Checked,
+    #[component(name = "mixed")]
+    Mixed,
+    #[component(name = "selected")]
+    Selected,
+    #[component(name = "expanded")]
+    Expanded,
+    #[component(name = "disabled")]
+    Disabled,
+    #[component(name = "invalid")]
+    Invalid,
+    #[component(name = "readonly")]
+    Readonly,
+    #[component(name = "modal")]
+    Modal,
+    #[component(name = "busy")]
+    Busy,
+    #[component(name = "prefers-dark")]
+    PrefersDark,
+    #[component(name = "prefers-reduced-motion")]
+    PrefersReducedMotion,
+    #[component(name = "prefers-high-contrast")]
+    PrefersHighContrast,
+    #[component(name = "text-scale")]
+    TextScale,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ComponentType, Lift, Lower)]
@@ -145,6 +171,96 @@ pub enum BuiltinProperty {
     Cursor,
     #[component(name = "user-select")]
     UserSelect,
+    #[component(name = "min-width")]
+    MinWidth,
+    #[component(name = "max-width")]
+    MaxWidth,
+    #[component(name = "min-height")]
+    MinHeight,
+    #[component(name = "max-height")]
+    MaxHeight,
+    #[component(name = "aspect-ratio")]
+    AspectRatio,
+    #[component(name = "flex-wrap")]
+    FlexWrap,
+    #[component(name = "align-self")]
+    AlignSelf,
+    #[component(name = "margin-top")]
+    MarginTop,
+    #[component(name = "margin-right")]
+    MarginRight,
+    #[component(name = "margin-bottom")]
+    MarginBottom,
+    #[component(name = "margin-left")]
+    MarginLeft,
+    #[component(name = "position")]
+    Position,
+    #[component(name = "inset-top")]
+    InsetTop,
+    #[component(name = "inset-right")]
+    InsetRight,
+    #[component(name = "inset-bottom")]
+    InsetBottom,
+    #[component(name = "inset-left")]
+    InsetLeft,
+    #[component(name = "border-top-width")]
+    BorderTopWidth,
+    #[component(name = "border-right-width")]
+    BorderRightWidth,
+    #[component(name = "border-bottom-width")]
+    BorderBottomWidth,
+    #[component(name = "border-left-width")]
+    BorderLeftWidth,
+    #[component(name = "border-top-color")]
+    BorderTopColor,
+    #[component(name = "border-right-color")]
+    BorderRightColor,
+    #[component(name = "border-bottom-color")]
+    BorderBottomColor,
+    #[component(name = "border-left-color")]
+    BorderLeftColor,
+    #[component(name = "corner-top-left-radius")]
+    CornerTopLeftRadius,
+    #[component(name = "corner-top-right-radius")]
+    CornerTopRightRadius,
+    #[component(name = "corner-bottom-right-radius")]
+    CornerBottomRightRadius,
+    #[component(name = "corner-bottom-left-radius")]
+    CornerBottomLeftRadius,
+    #[component(name = "shadow-offset-x")]
+    ShadowOffsetX,
+    #[component(name = "shadow-offset-y")]
+    ShadowOffsetY,
+    #[component(name = "shadow-blur")]
+    ShadowBlur,
+    #[component(name = "shadow-spread")]
+    ShadowSpread,
+    #[component(name = "shadow-color")]
+    ShadowColor,
+    #[component(name = "outline-width")]
+    OutlineWidth,
+    #[component(name = "outline-color")]
+    OutlineColor,
+    #[component(name = "outline-offset")]
+    OutlineOffset,
+    #[component(name = "text-decoration")]
+    TextDecoration,
+    #[component(name = "letter-spacing")]
+    LetterSpacing,
+    #[component(name = "white-space")]
+    WhiteSpace,
+    #[component(name = "text-overflow")]
+    TextOverflow,
+    #[component(name = "color-scheme")]
+    ColorScheme,
+    #[component(name = "accent-color")]
+    AccentColor,
+    #[component(name = "caret-color")]
+    CaretColor,
+    #[component(name = "selection-background")]
+    SelectionBackground,
+    #[component(name = "focus-ring-color")]
+    FocusRingColor,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ComponentType, Lift, Lower)]

@@ -24,6 +24,7 @@ export const PointerInputKind = {
   Button: 1,
   Wheel: 2,
   Left: 3,
+  Cancel: 4,
 };
 
 /** CSS cursor keywords in the exact order of `zenafx_render::scene::Cursor::ALL`. */
@@ -282,6 +283,16 @@ export class RenderEngine {
         input.dy,
         nowMs,
       );
+    } else if (input.type === 'cancel') {
+      ok = this.#exports.core_pointer(
+        this.#handle,
+        PointerInputKind.Cancel,
+        0,
+        0,
+        0,
+        0,
+        nowMs,
+      );
     } else {
       ok = this.#exports.core_pointer(
         this.#handle,
@@ -297,6 +308,28 @@ export class RenderEngine {
       throw new Error('zenafx-web-engine core_pointer failed');
     }
     return decodePointerOutcome(this.#readOutBytes());
+  }
+
+  coreSetModifiers(mods = {}) {
+    const bits =
+      (mods.shift ? 1 : 0) |
+      (mods.control ? 2 : 0) |
+      (mods.alt ? 4 : 0) |
+      (mods.meta ? 8 : 0);
+    this.#exports.core_set_modifiers(this.#handle, bits);
+  }
+
+  coreSetEnv(env = {}) {
+    const dirty =
+      this.#exports.core_set_env(
+        this.#handle,
+        env.prefersDark ? 1 : 0,
+        env.prefersReducedMotion ? 1 : 0,
+        env.prefersHighContrast ? 1 : 0,
+        env.textScale ?? 1.0,
+      ) !== 0;
+    const events = decodeCoreEvents(this.#readOutBytes());
+    return {events, dirty};
   }
 
   coreNoticeKey(event) {

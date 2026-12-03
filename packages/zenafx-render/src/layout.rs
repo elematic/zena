@@ -9,14 +9,15 @@
 //! `docs/design/zenafx-ui.md`.
 
 use taffy::{
-    AlignItems, AvailableSpace, Dimension, Display, FlexDirection, JustifyContent,
-    LengthPercentage, NodeId, Style, TaffyTree, compute_leaf_layout,
+    AlignItems, AlignSelf, AvailableSpace, Dimension, Display, FlexDirection,
+    FlexWrap as TaffyFlexWrap, JustifyContent, LengthPercentage, LengthPercentageAuto, NodeId,
+    Position as TaffyPosition, Style, TaffyTree, compute_leaf_layout,
 };
 
 use super::text::TextEngine;
 use super::types::{
-    Align, Available, Axis, Content, Flex, Justify, Length, Measured, MeasureRequest, Node,
-    Overflow, OwnBox, Rect, Size,
+    Align, Available, Axis, Content, Flex, FlexWrap, Justify, Length, Measured, MeasureRequest,
+    Node, Overflow, OwnBox, Position, Rect, Size,
 };
 
 /// Solve one tree. The result is parallel to `nodes`, and each rect is in the
@@ -220,18 +221,44 @@ fn absolutize(
 fn taffy_style(own_box: &OwnBox, flex: Option<&Flex>) -> Style {
     let style = Style {
         display: Display::Flex,
+        position: match own_box.position {
+            Position::Relative => TaffyPosition::Relative,
+            Position::Absolute => TaffyPosition::Absolute,
+        },
+        inset: taffy::Rect {
+            top: length_auto(own_box.inset.top),
+            right: length_auto(own_box.inset.right),
+            bottom: length_auto(own_box.inset.bottom),
+            left: length_auto(own_box.inset.left),
+        },
         padding: taffy::Rect {
             top: LengthPercentage::length(own_box.padding.top),
             right: LengthPercentage::length(own_box.padding.right),
             bottom: LengthPercentage::length(own_box.padding.bottom),
             left: LengthPercentage::length(own_box.padding.left),
         },
+        margin: taffy::Rect {
+            top: LengthPercentageAuto::length(own_box.margin.top),
+            right: LengthPercentageAuto::length(own_box.margin.right),
+            bottom: LengthPercentageAuto::length(own_box.margin.bottom),
+            left: LengthPercentageAuto::length(own_box.margin.left),
+        },
         size: taffy::Size {
             width: dimension(own_box.width),
             height: dimension(own_box.height),
         },
+        min_size: taffy::Size {
+            width: length_auto(own_box.min_width),
+            height: length_auto(own_box.min_height),
+        },
+        max_size: taffy::Size {
+            width: length_auto(own_box.max_width),
+            height: length_auto(own_box.max_height),
+        },
+        aspect_ratio: own_box.aspect_ratio,
         flex_grow: own_box.grow,
         flex_shrink: own_box.shrink,
+        align_self: own_box.align_self.map(align_self),
         overflow: taffy::Point {
             x: overflow(own_box.overflow_x),
             y: overflow(own_box.overflow_y),
@@ -244,11 +271,18 @@ fn taffy_style(own_box: &OwnBox, flex: Option<&Flex>) -> Style {
             Axis::Row => FlexDirection::Row,
             Axis::Column => FlexDirection::Column,
         },
+        flex_wrap: match flex.wrap {
+            FlexWrap::NoWrap => TaffyFlexWrap::NoWrap,
+            FlexWrap::Wrap => TaffyFlexWrap::Wrap,
+            FlexWrap::WrapReverse => TaffyFlexWrap::WrapReverse,
+        },
         justify_content: Some(match flex.justify_content {
             Justify::Start => JustifyContent::FLEX_START,
             Justify::Center => JustifyContent::CENTER,
             Justify::End => JustifyContent::FLEX_END,
             Justify::SpaceBetween => JustifyContent::SPACE_BETWEEN,
+            Justify::SpaceAround => JustifyContent::SPACE_AROUND,
+            Justify::SpaceEvenly => JustifyContent::SPACE_EVENLY,
         }),
         align_items: Some(match flex.align_items {
             Align::Start => AlignItems::FLEX_START,
@@ -261,6 +295,23 @@ fn taffy_style(own_box: &OwnBox, flex: Option<&Flex>) -> Style {
             height: LengthPercentage::length(flex.gap),
         },
         ..style
+    }
+}
+
+fn align_self(align: Align) -> AlignSelf {
+    match align {
+        Align::Start => AlignSelf::FLEX_START,
+        Align::Center => AlignSelf::CENTER,
+        Align::End => AlignSelf::FLEX_END,
+        Align::Stretch => AlignSelf::STRETCH,
+    }
+}
+
+fn length_auto(length: Length) -> LengthPercentageAuto {
+    match length {
+        Length::Auto => LengthPercentageAuto::auto(),
+        Length::Px(v) => LengthPercentageAuto::length(v),
+        Length::Percent(v) => LengthPercentageAuto::percent(v / 100.0),
     }
 }
 
@@ -713,5 +764,142 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn margin_min_max_aspect_ratio_wrap_align_self_justify_and_absolute_inset() {
+        let mut text = TextEngine::new();
+        // Margin + min/max + aspect ratio + align_self + SpaceEvenly + Absolute inset
+        let nodes = vec![
+            arranged(
+                OwnBox {
+                    width: Length::Px(300.0),
+                    height: Length::Px(200.0),
+                    ..OwnBox::default()
+                },
+                Flex {
+                    axis: Axis::Row,
+                    justify_content: Justify::SpaceEvenly,
+                    align_items: Align::Start,
+                    wrap: FlexWrap::NoWrap,
+                    gap: 0.0,
+                },
+                1,
+                3,
+            ),
+            // Child 1: min_width=60 overrides width=20, margin left=10, aspect_ratio=2.0 -> height=30
+            boxed(
+                OwnBox {
+                    width: Length::Px(20.0),
+                    min_width: Length::Px(60.0),
+                    aspect_ratio: Some(2.0),
+                    margin: Edges {
+                        top: 5.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                        left: 10.0,
+                    },
+                    ..OwnBox::default()
+                },
+                0,
+                0,
+            ),
+            // Child 2: max_width=50 clamps width=100, align_self=End -> y = 200 - 40 = 160
+            boxed(
+                OwnBox {
+                    width: Length::Px(100.0),
+                    max_width: Length::Px(50.0),
+                    height: Length::Px(40.0),
+                    align_self: Some(Align::End),
+                    ..OwnBox::default()
+                },
+                0,
+                0,
+            ),
+            // Child 3: absolute positioned at right=12, bottom=8
+            boxed(
+                OwnBox {
+                    width: Length::Px(30.0),
+                    height: Length::Px(20.0),
+                    position: Position::Absolute,
+                    inset: crate::types::Inset {
+                        top: Length::Auto,
+                        right: Length::Px(12.0),
+                        bottom: Length::Px(8.0),
+                        left: Length::Auto,
+                    },
+                    ..OwnBox::default()
+                },
+                0,
+                0,
+            ),
+        ];
+        let rects = solve(
+            &nodes,
+            Size {
+                width: 300.0,
+                height: 200.0,
+            },
+            &mut text,
+        );
+        assert_eq!(rects[1].width, 60.0);
+        assert_eq!(rects[1].height, 30.0);
+        assert_eq!(rects[1].y, 5.0);
+        assert_eq!(rects[2].width, 50.0);
+        assert_eq!(rects[2].y, 160.0);
+        // SpaceEvenly: leftover = 300 - (60 + 10) - 50 = 180 -> 3 gaps of 60
+        assert!((rects[1].x - 70.0).abs() < 1.0, "got {:?}", rects[1]);
+        assert!((rects[2].x - 190.0).abs() < 1.0, "got {:?}", rects[2]);
+        // Absolute child at right=12, bottom=8
+        assert_eq!(rects[3].x, 300.0 - 12.0 - 30.0);
+        assert_eq!(rects[3].y, 200.0 - 8.0 - 20.0);
+
+        // FlexWrap::Wrap wraps second item onto next line
+        let wrap_nodes = vec![
+            arranged(
+                OwnBox {
+                    width: Length::Px(100.0),
+                    height: Length::Px(100.0),
+                    ..OwnBox::default()
+                },
+                Flex {
+                    axis: Axis::Row,
+                    wrap: FlexWrap::Wrap,
+                    ..Flex::default()
+                },
+                1,
+                2,
+            ),
+            boxed(
+                OwnBox {
+                    width: Length::Px(60.0),
+                    height: Length::Px(20.0),
+                    shrink: 0.0,
+                    ..OwnBox::default()
+                },
+                0,
+                0,
+            ),
+            boxed(
+                OwnBox {
+                    width: Length::Px(60.0),
+                    height: Length::Px(20.0),
+                    shrink: 0.0,
+                    ..OwnBox::default()
+                },
+                0,
+                0,
+            ),
+        ];
+        let wrects = solve(
+            &wrap_nodes,
+            Size {
+                width: 100.0,
+                height: 100.0,
+            },
+            &mut text,
+        );
+        assert_eq!(wrects[1].y, 0.0);
+        assert!(wrects[2].y >= 20.0, "wrapped item should move to next line: {:?}", wrects);
     }
 }

@@ -17,12 +17,16 @@ import {
   pointerMove as hostPointerMove,
   pointerDown as hostPointerDown,
   pointerUp as hostPointerUp,
+  pointerCancel as hostPointerCancel,
+  setModifiers as hostSetModifiers,
+  setEnv as hostSetEnv,
   click as hostClick,
   wheel as hostWheel,
   keyDown as hostKeyDown,
   keyUp as hostKeyUp,
   typeText as hostTypeText,
   findText as hostFindText,
+  findRole as hostFindRole,
   inspectJson as hostInspectJson,
   sceneSnapshot as hostSceneSnapshot,
   screenshot as hostScreenshot,
@@ -111,6 +115,19 @@ export final class TestHost {
     await hostPointerUp(x, y, button);
   }
 
+  async pointerCancel(): Future<void> {
+    await hostPointerCancel();
+  }
+
+  setModifiers(mods: KeyMods = {}): void {
+    let {shift = false, control = false, alt = false, meta = false} = mods;
+    hostSetModifiers(shift, control, alt, meta);
+  }
+
+  setEnv(prefersDark: boolean = false, prefersReducedMotion: boolean = false, prefersHighContrast: boolean = false, textScale: f32 = 1.0 as f32): void {
+    hostSetEnv(prefersDark, prefersReducedMotion, prefersHighContrast, textScale);
+  }
+
   async click(x: f32, y: f32): Future<void> {
     await hostClick(x, y);
   }
@@ -185,6 +202,22 @@ export final class TestHost {
   /** Return bounding boxes of all placed nodes whose text matches `needle`. */
   findText(needle: String, exact: boolean = false): Array<NodeRect> {
     return hostFindText(needle, exact);
+  }
+
+  /** Return bounding boxes of all placed nodes whose role matches `role`. */
+  findRole(role: String): Array<NodeRect> {
+    return hostFindRole(role);
+  }
+
+  /** Return the first placed node matching `role`, throwing if none is found. */
+  getByRole(role: String): NodeRect {
+    let matches = hostFindRole(role);
+    if (matches.length == 0) {
+      throw new Error(
+        `TestHost.getByRole: no placed node found with role "${role}"\n${hostSceneSnapshot()}`
+      );
+    }
+    return matches[0];
   }
 
   /** Return the first placed node matching `needle`, throwing if none is found. */

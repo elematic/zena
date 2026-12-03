@@ -9,13 +9,13 @@ use zenafx::loader::style::{
     StylesheetDef,
 };
 use zenafx::loader::{BindingUpdate, PlatformRuntime, TemplateDef, TemplateRef, engine};
-use zenafx_render::events::{Phase, PointerInput, PointerKind, Scope};
+use zenafx_render::events::{Modifiers, Phase, PointerInput, PointerKind, Scope};
 use zenafx_render::scene::{
     Binding, BindingTarget, BindingValue, Cursor, NodeDef, NodeStyle, TextContent,
 };
 use zenafx_render::types::{
-    Align, Axis, BoxStyle, Color, Command, Edges, Flex, Justify, Layout, Length, OwnBox, Quad,
-    Rect, Size, TextStyle,
+    A11yStates, Align, Axis, BoxStyle, Color, Command, Edges, Flex, Justify, Layout, Length,
+    LiveRegion, OwnBox, Quad, Rect, Role, Semantics, Size, TextStyle,
 };
 
 fn platform() -> PlatformRuntime {
@@ -49,6 +49,7 @@ fn box_node(width: Length, height: Length, bg: Color) -> NodeDef {
         focusable: false,
         editable: false,
         unselectable: false,
+        semantics: None,
     }
 }
 
@@ -64,6 +65,7 @@ fn slot_node() -> NodeDef {
         focusable: false,
         editable: false,
         unselectable: false,
+        semantics: None,
     }
 }
 
@@ -82,6 +84,7 @@ fn text_node(s: &str) -> NodeDef {
         focusable: false,
         editable: false,
         unselectable: false,
+        semantics: None,
     }
 }
 
@@ -111,6 +114,7 @@ fn templates_slots_and_hole_patching_flatten_into_render_core() {
         justify_content: Justify::Start,
         align_items: Align::Start,
         gap: 10.0,
+        ..Flex::default()
     });
     card.first_child = 1;
     card.child_count = 1;
@@ -224,6 +228,7 @@ fn detached_nodes_and_set_slot_reorder_and_drop_cleanly() {
         justify_content: Justify::Start,
         align_items: Align::Start,
         gap: 0.0,
+        ..Flex::default()
     });
     container.first_child = 1;
     container.child_count = 1;
@@ -416,4 +421,104 @@ fn hover_and_press_restyle_and_logical_event_routing_across_slots() {
     let mut ended = rt.take_ended_listeners().unwrap();
     ended.sort();
     assert_eq!(ended, vec![10, 11, 12]);
+}
+
+#[test]
+fn focus_blur_semantics_modifiers_and_pointer_cancel() {
+    let mut rt = platform();
+    let root = rt.root().unwrap();
+
+    let mut container = box_node(Length::Px(300.0), Length::Px(200.0), Color::rgb(1.0, 1.0, 1.0));
+    container.first_child = 1;
+    container.child_count = 1;
+    container.focusable = true;
+    container.semantics = Some(Semantics {
+        role: Role::Button,
+        name: Some("Action".to_owned()),
+        description: Some("Runs an action".to_owned()),
+        level: None,
+        live: LiveRegion::Polite,
+        value_now: None,
+        value_min: None,
+        value_max: None,
+        value_text: None,
+    });
+
+    rt.render(
+        root,
+        TemplateRef::Fresh(TemplateDef {
+            id: 1,
+            nodes: vec![container, text_node("Press")],
+            bindings: vec![Binding {
+                node: 0,
+                target: BindingTarget::Semantics,
+            }],
+        }),
+        vec![],
+    )
+    .unwrap();
+
+    assert!(
+        rt.listen_pointer(root, 0, 20, PointerKind::Down, Scope::Subtree, Phase::Bubble)
+            .unwrap()
+    );
+    assert!(
+        rt.listen_pointer(root, 0, 21, PointerKind::Cancel, Scope::Subtree, Phase::Bubble)
+            .unwrap()
+    );
+    assert!(rt.set_state(root, 0, HostAttribute::Checked, true).unwrap());
+    assert!(rt.set_state(root, 0, HostAttribute::Disabled, true).unwrap());
+
+    let vp = Size {
+        width: 300.0,
+        height: 200.0,
+    };
+    let _ = rt.draw(vp).unwrap();
+
+    // Check semantics & states on the render node inside RenderCore.
+    {
+        let core = rt.core().lock().unwrap();
+        let tree = core.inspect_tree();
+        let root_info = tree.first().expect("root node");
+        let sem = root_info.semantics.as_ref().expect("semantics attached");
+        assert_eq!(sem.role, Role::Button);
+        assert_eq!(sem.name.as_deref(), Some("Action"));
+        assert_eq!(sem.live, LiveRegion::Polite);
+        assert!(root_info.states.contains(A11yStates::CHECKED));
+        assert!(root_info.states.contains(A11yStates::DISABLED));
+    }
+
+    // Programmatic focus & blur through platform.wasm -> RenderCore.
+    assert!(rt.focus(root, 0).unwrap());
+    assert!(rt.core().lock().unwrap().focused().is_some());
+    rt.blur().unwrap();
+    assert_eq!(rt.core().lock().unwrap().focused(), None);
+
+    // Modifiers & click_count propagation + PointerInput::Cancel delivery.
+    {
+        let mut core = rt.core().lock().unwrap();
+        core.set_modifiers(Modifiers {
+            shift: true,
+            control: false,
+            alt: true,
+            meta: false,
+        });
+    }
+    let (deliveries, _) = rt
+        .pointer(PointerInput::Button {
+            x: 10.0,
+            y: 10.0,
+            button: 0,
+            down: true,
+        })
+        .unwrap();
+    assert_eq!(deliveries.len(), 1);
+    let ev = &deliveries[0].calls[0].event;
+    assert_eq!(ev.kind, PointerKind::Down);
+    assert_eq!(ev.click_count, 1);
+    assert!(ev.modifiers.shift && ev.modifiers.alt && !ev.modifiers.control);
+
+    let (cancel_deliveries, _) = rt.pointer(PointerInput::Cancel).unwrap();
+    assert_eq!(cancel_deliveries.len(), 1);
+    assert_eq!(cancel_deliveries[0].calls[0].event.kind, PointerKind::Cancel);
 }

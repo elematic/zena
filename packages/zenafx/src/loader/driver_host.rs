@@ -255,6 +255,40 @@ impl TestDriverInner {
             .collect()
     }
 
+    fn find_role(&self, role: &str) -> Vec<DriverNodeRect> {
+        let nodes = self.core.lock().unwrap().inspect_tree();
+        nodes
+            .iter()
+            .filter_map(|n| {
+                let sem = n.semantics.as_ref()?;
+                if sem.role == zenafx_render::types::Role::None || sem.role.as_aria_str() != role {
+                    return None;
+                }
+                let b = n.bounds?;
+                Some(DriverNodeRect {
+                    id: n.id,
+                    x: b.x,
+                    y: b.y,
+                    width: b.width,
+                    height: b.height,
+                })
+            })
+            .collect()
+    }
+
+    fn set_env(&mut self, env: crate::ui::types::HostEnv) {
+        let updates = {
+            let mut rt = self.platform.lock().unwrap();
+            let _ = rt.set_env(env);
+            rt.take_watcher_updates().unwrap_or_default()
+        };
+        self.watchers.flush(updates);
+    }
+
+    fn set_modifiers(&mut self, modifiers: Modifiers) {
+        self.platform.lock().unwrap().set_modifiers(modifiers);
+    }
+
     fn inspect_json(&self) -> String {
         let raw = self.core.lock().unwrap().inspect_tree();
         let tree = InspectTree {
@@ -436,6 +470,51 @@ fn add_driver_to_linker(
     )?;
 
     let d = driver.clone();
+    inst.func_wrap_concurrent("pointer-cancel", move |_accessor, (): ()| {
+        let d = d.clone();
+        Box::pin(async move {
+            d.lock().unwrap().pointer(PointerInput::Cancel);
+            settle_async(d).await;
+            Ok(())
+        })
+    })?;
+
+    let d = driver.clone();
+    inst.func_wrap(
+        "set-modifiers",
+        move |_caller: StoreContextMut<'_, UiHostState>,
+              (shift, control, alt, meta): (bool, bool, bool, bool)| {
+            d.lock().unwrap().set_modifiers(Modifiers {
+                shift,
+                control,
+                alt,
+                meta,
+            });
+            Ok(())
+        },
+    )?;
+
+    let d = driver.clone();
+    inst.func_wrap(
+        "set-env",
+        move |_caller: StoreContextMut<'_, UiHostState>,
+              (prefers_dark, prefers_reduced_motion, prefers_high_contrast, text_scale): (
+            bool,
+            bool,
+            bool,
+            f32,
+        )| {
+            d.lock().unwrap().set_env(crate::ui::types::HostEnv {
+                prefers_dark,
+                prefers_reduced_motion,
+                prefers_high_contrast,
+                text_scale,
+            });
+            Ok(())
+        },
+    )?;
+
+    let d = driver.clone();
     inst.func_wrap_concurrent("click", move |_accessor, (x, y): (f32, f32)| {
         let d = d.clone();
         Box::pin(async move {
@@ -579,6 +658,14 @@ fn add_driver_to_linker(
         "find-text",
         move |_caller: StoreContextMut<'_, UiHostState>, (needle, exact): (String, bool)| {
             Ok((d.lock().unwrap().find_text(&needle, exact),))
+        },
+    )?;
+
+    let d = driver.clone();
+    inst.func_wrap(
+        "find-role",
+        move |_caller: StoreContextMut<'_, UiHostState>, (role,): (String,)| {
+            Ok((d.lock().unwrap().find_role(&role),))
         },
     )?;
 
@@ -897,6 +984,67 @@ fn add_session_driver_to_linker(
     )?;
 
     let s = session.clone();
+    inst.func_wrap_concurrent("pointer-cancel", move |_accessor, (): ()| {
+        let s = s.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let mut guard = s.lock().unwrap();
+                guard
+                    .as_mut()
+                    .expect("active driver session")
+                    .pointer_cancel()
+            })
+            .await
+            .map_err(|e| wasmtime::Error::msg(format!("driver task failed: {e}")))?
+            .map_err(|e| wasmtime::Error::msg(format!("{e}")))?;
+            Ok(())
+        })
+    })?;
+
+    let s = session.clone();
+    inst.func_wrap(
+        "set-modifiers",
+        move |_caller: StoreContextMut<'_, DriverComponentState>,
+              (shift, control, alt, meta): (bool, bool, bool, bool)| {
+            let mut guard = s.lock().unwrap();
+            guard
+                .as_mut()
+                .expect("active driver session")
+                .set_modifiers(Modifiers {
+                    shift,
+                    control,
+                    alt,
+                    meta,
+                });
+            Ok(())
+        },
+    )?;
+
+    let s = session.clone();
+    inst.func_wrap(
+        "set-env",
+        move |_caller: StoreContextMut<'_, DriverComponentState>,
+              (prefers_dark, prefers_reduced_motion, prefers_high_contrast, text_scale): (
+            bool,
+            bool,
+            bool,
+            f32,
+        )| {
+            let mut guard = s.lock().unwrap();
+            let _ = guard
+                .as_mut()
+                .expect("active driver session")
+                .set_env(crate::ui::types::HostEnv {
+                    prefers_dark,
+                    prefers_reduced_motion,
+                    prefers_high_contrast,
+                    text_scale,
+                });
+            Ok(())
+        },
+    )?;
+
+    let s = session.clone();
     inst.func_wrap_concurrent("click", move |_accessor, (x, y): (f32, f32)| {
         let s = s.clone();
         Box::pin(async move {
@@ -1030,6 +1178,30 @@ fn add_session_driver_to_linker(
             let sess = guard.as_ref().expect("active driver session");
             let rects: Vec<DriverNodeRect> = sess
                 .query_by_text(&needle, exact)
+                .into_iter()
+                .filter_map(|n| {
+                    let b = n.bounds?;
+                    Some(DriverNodeRect {
+                        id: n.id,
+                        x: b.x,
+                        y: b.y,
+                        width: b.width,
+                        height: b.height,
+                    })
+                })
+                .collect();
+            Ok((rects,))
+        },
+    )?;
+
+    let s = session.clone();
+    inst.func_wrap(
+        "find-role",
+        move |_caller: StoreContextMut<'_, DriverComponentState>, (role,): (String,)| {
+            let guard = s.lock().unwrap();
+            let sess = guard.as_ref().expect("active driver session");
+            let rects: Vec<DriverNodeRect> = sess
+                .query_by_role(&role)
                 .into_iter()
                 .filter_map(|n| {
                     let b = n.bounds?;

@@ -29,6 +29,9 @@ pub enum PointerKind {
     /// The target was inside the listener's scope and no longer is.
     #[cfg_attr(feature = "wasmtime", component(name = "leave"))]
     Leave,
+    /// An active pointer capture or press was cancelled.
+    #[cfg_attr(feature = "wasmtime", component(name = "cancel"))]
+    Cancel,
 }
 
 /// Which targets a listener hears. The target of a pointer event is the node
@@ -63,6 +66,17 @@ pub enum Phase {
     Intercept,
 }
 
+/// The keys held with another key or pointer event.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct Modifiers {
+    pub shift: bool,
+    pub control: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
 /// One event as one listener receives it.
 #[derive(Copy, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
@@ -74,6 +88,9 @@ pub struct PointerEvent {
     pub x: f32,
     pub y: f32,
     pub button: u8,
+    pub modifiers: Modifiers,
+    #[cfg_attr(feature = "wasmtime", component(name = "click-count"))]
+    pub click_count: u8,
 }
 
 /// A registration: what a node hears, and which stream hears it.
@@ -111,6 +128,8 @@ pub enum PointerInput {
     },
     /// The pointer left the window.
     Left,
+    /// An active pointer capture or press was cancelled (e.g. window lost focus).
+    Cancel,
 }
 
 /// One event for one listener.
@@ -135,17 +154,6 @@ pub struct Delivery {
     /// and another listener's answer says nothing about this one.
     #[cfg_attr(feature = "wasmtime", component(name = "stops-when-handled"))]
     pub stops_when_handled: bool,
-}
-
-/// The keys held with another key.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
-#[cfg_attr(feature = "wasmtime", component(record))]
-pub struct Modifiers {
-    pub shift: bool,
-    pub control: bool,
-    pub alt: bool,
-    pub meta: bool,
 }
 
 /// A key going down or coming up, named as the W3C's keyboard events name

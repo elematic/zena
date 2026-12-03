@@ -14,9 +14,12 @@ use parley::{
     FontWeight, GenericFamily, Layout, LayoutContext, LineHeight, Selection, StyleProperty,
 };
 
-use super::types::{Color, Flow, Measured, Rect, TextAlign, TextStyle};
+use super::types::{
+    Color, Flow, Measured, Rect, TextAlign, TextDecoration, TextOverflow, TextStyle, WhiteSpace,
+};
 
 /// One stretch of a run's content, in one style.
+#[derive(Clone)]
 struct Part {
     /// Where the stretch starts in the run's content, in UTF-8 bytes. It ends
     /// where the next one starts.
@@ -41,6 +44,10 @@ pub struct Run {
     /// The `max_advance` the layout currently reflects. `None` means it was
     /// broken unconstrained.
     broken_at: Option<f32>,
+    /// Cached ellipsized layout when `text_overflow == TextOverflow::Ellipsis`
+    /// and the text overflows `ellipsized_at`.
+    ellipsized: Option<Layout<u32>>,
+    ellipsized_at: Option<f32>,
 }
 
 impl Run {
@@ -60,8 +67,24 @@ impl Run {
         self.parts[part].style.color
     }
 
+    /// The text decoration of the glyphs marked with `part`.
+    pub fn decoration_of(&self, part: u32) -> TextDecoration {
+        let part = (part as usize).min(self.parts.len() - 1);
+        self.parts[part].style.decoration
+    }
+
     pub fn layout(&self) -> &Layout<u32> {
         &self.layout
+    }
+
+    /// The layout to rasterize: the ellipsized layout if active, otherwise
+    /// the full broken layout.
+    pub fn paint_layout(&self) -> &Layout<u32> {
+        self.ellipsized.as_ref().unwrap_or(&self.layout)
+    }
+
+    pub fn is_ellipsized(&self) -> bool {
+        self.ellipsized.is_some()
     }
 }
 
@@ -176,6 +199,8 @@ impl TextEngine {
                 self.scale,
             );
             slot.broken_at = Some(f32::NAN);
+            slot.ellipsized = None;
+            slot.ellipsized_at = None;
         }
     }
 
@@ -194,6 +219,8 @@ impl TextEngine {
                     scale,
                 );
                 slot.broken_at = Some(f32::NAN);
+                slot.ellipsized = None;
+                slot.ellipsized_at = None;
             }
         }
     }
@@ -277,6 +304,8 @@ impl TextEngine {
             // No break has been applied yet; NaN never equals a requested
             // width, so the first measure always breaks.
             broken_at: Some(f32::NAN),
+            ellipsized: None,
+            ellipsized_at: None,
         }
     }
 
@@ -324,8 +353,105 @@ impl TextEngine {
     pub fn content_widths(&self, id: u32) -> Option<(f32, f32)> {
         self.get(id).map(|r| {
             let w = r.layout.calculate_content_widths();
-            (w.min, w.max)
+            if r.style().white_space == WhiteSpace::NoWrap {
+                if r.style().text_overflow == TextOverflow::Ellipsis {
+                    (0.0, w.max)
+                } else {
+                    (w.max, w.max)
+                }
+            } else {
+                (w.min, w.max)
+            }
         })
+    }
+
+    /// Prepare a cached ellipsized layout if `id` has `TextOverflow::Ellipsis`
+    /// and its content exceeds `max_width`.
+    pub fn prepare_ellipsis(&mut self, id: u32, max_width: f32) {
+        let Some(run) = self.runs.get_mut(id as usize).and_then(Option::as_mut) else {
+            return;
+        };
+        if run.style().text_overflow != TextOverflow::Ellipsis {
+            run.ellipsized = None;
+            run.ellipsized_at = None;
+            return;
+        }
+        if run.ellipsized_at == Some(max_width) {
+            return;
+        }
+        run.ellipsized_at = Some(max_width);
+        let full_w = run.layout.calculate_content_widths().max;
+        if full_w <= max_width + 0.5 || run.content.is_empty() {
+            run.ellipsized = None;
+            return;
+        }
+        if max_width <= 0.0 {
+            let empty_parts = vec![Part {
+                start: 0,
+                style: run.parts[0].style.clone(),
+            }];
+            let mut l = shape(
+                &mut self.font_cx,
+                &mut self.layout_cx,
+                "",
+                &empty_parts,
+                &run.flow,
+                self.scale,
+            );
+            l.break_all_lines(None);
+            run.ellipsized = Some(l);
+            return;
+        }
+
+        // Collect UTF-8 char boundaries for binary search.
+        let mut boundaries: Vec<usize> = run.content.char_indices().map(|(i, _)| i).collect();
+        boundaries.push(run.content.len());
+        let align = alignment_of(run.flow.align);
+        let flow = run.flow;
+        let parts = run.parts.clone();
+        let content = run.content.clone();
+        let scale = self.scale;
+
+        let build_candidate = |font_cx: &mut FontContext,
+                               layout_cx: &mut LayoutContext<u32>,
+                               byte_end: usize|
+         -> Layout<u32> {
+            let mut text_buf = String::with_capacity(byte_end + 3);
+            text_buf.push_str(&content[..byte_end]);
+            text_buf.push('…');
+            let mut cand_parts: Vec<Part> = parts
+                .iter()
+                .filter(|p| p.start < byte_end)
+                .cloned()
+                .collect();
+            if cand_parts.is_empty() {
+                cand_parts.push(Part {
+                    start: 0,
+                    style: parts[0].style.clone(),
+                });
+            }
+            let mut l = shape(font_cx, layout_cx, &text_buf, &cand_parts, &flow, scale);
+            l.break_all_lines(None);
+            l.align(align, AlignmentOptions::default());
+            l
+        };
+
+        // Binary search the largest prefix index `boundaries[lo]` whose `prefix + "…"` fits in `max_width`.
+        let mut lo = 0usize;
+        let mut hi = boundaries.len() - 1;
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            let cand = build_candidate(&mut self.font_cx, &mut self.layout_cx, boundaries[mid]);
+            if cand.width() <= max_width + 0.5 {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let final_layout = build_candidate(&mut self.font_cx, &mut self.layout_cx, boundaries[lo]);
+        if let Some(run) = self.runs.get_mut(id as usize).and_then(Option::as_mut) {
+            run.ellipsized = Some(final_layout);
+        }
     }
 
     /// The place in `id`'s content nearest a point, in UTF-8 bytes from the
@@ -456,9 +582,23 @@ fn rect_of(bounds: BoundingBox) -> Rect {
     }
 }
 
+fn alignment_of(align: TextAlign) -> Alignment {
+    match align {
+        TextAlign::Start => Alignment::Start,
+        TextAlign::Center => Alignment::Center,
+        TextAlign::End => Alignment::End,
+        TextAlign::Justify => Alignment::Justify,
+    }
+}
+
 /// Re-break `run` if it does not already reflect `available_width`.
 fn break_at(run: &mut Run, available_width: Option<f32>) {
-    let same = match (run.broken_at, available_width) {
+    let effective_width = if run.style().white_space == WhiteSpace::NoWrap {
+        None
+    } else {
+        available_width
+    };
+    let same = match (run.broken_at, effective_width) {
         (Some(a), Some(b)) => a == b,
         (None, None) => true,
         _ => false,
@@ -466,15 +606,10 @@ fn break_at(run: &mut Run, available_width: Option<f32>) {
     if same {
         return;
     }
-    run.layout.break_all_lines(available_width);
-    let align = match run.flow.align {
-        TextAlign::Start => Alignment::Start,
-        TextAlign::Center => Alignment::Center,
-        TextAlign::End => Alignment::End,
-        TextAlign::Justify => Alignment::Justify,
-    };
-    run.layout.align(align, AlignmentOptions::default());
-    run.broken_at = available_width;
+    run.layout.break_all_lines(effective_width);
+    run.layout
+        .align(alignment_of(run.flow.align), AlignmentOptions::default());
+    run.broken_at = effective_width;
 }
 
 fn measured_of(layout: &Layout<u32>) -> Measured {
@@ -517,6 +652,9 @@ fn shape(
             StyleProperty::FontWeight(FontWeight::new(style.weight as f32)),
             range.clone(),
         );
+        if style.letter_spacing != 0.0 {
+            builder.push(StyleProperty::LetterSpacing(style.letter_spacing), range.clone());
+        }
         if style.italic {
             builder.push(StyleProperty::FontStyle(FontStyle::Italic), range);
         }
@@ -837,5 +975,34 @@ mod tests {
                 "expected equal {family} widths for iiii ({w_i}) and WWWW ({w_w})"
             );
         }
+    }
+
+    #[test]
+    fn letter_spacing_nowrap_and_ellipsis() {
+        let mut text = TextEngine::new();
+        let plain = TextStyle::default();
+        let spaced = TextStyle {
+            letter_spacing: 4.0,
+            ..TextStyle::default()
+        };
+        let a = text.register_run("Hello World", &plain);
+        let b = text.register_run("Hello World", &spaced);
+        let wa = text.measure_run(a, None).width;
+        let wb = text.measure_run(b, None).width;
+        assert!(wb > wa + 20.0, "letter spacing should widen text: {wa} vs {wb}");
+
+        let nowrap = TextStyle {
+            white_space: WhiteSpace::NoWrap,
+            text_overflow: TextOverflow::Ellipsis,
+            ..TextStyle::default()
+        };
+        let nw = text.register_run("The quick brown fox jumps over the lazy dog", &nowrap);
+        let single_h = text.measure_run(nw, None).height;
+        let narrow = text.measure_run(nw, Some(60.0));
+        assert!((narrow.height - single_h).abs() < 0.5, "NoWrap should stay single line");
+        text.prepare_ellipsis(nw, 60.0);
+        let run = text.get(nw).unwrap();
+        assert!(run.is_ellipsized(), "should ellipsize when constrained to 60px");
+        assert!(run.paint_layout().width() <= 61.0, "ellipsized width should fit: {}", run.paint_layout().width());
     }
 }

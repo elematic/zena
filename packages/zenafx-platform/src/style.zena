@@ -9,15 +9,20 @@
  * condition/property watchers.
  */
 import {
+  A11yStates,
   Axis,
   Align,
+  BorderColors,
   Box,
   BoxStyle,
   Color,
+  Corners,
   Cursor,
   Edges,
   Flex,
+  FlexWrap,
   Flow,
+  Inset,
   Justify,
   Layout,
   LayoutFlex,
@@ -27,10 +32,25 @@ import {
   NodeStyleNothing,
   NodeStyleFill,
   NodeStyleText,
+  Outline,
   Overflow,
+  Position,
+  Shadow,
   TextAlign,
   TextContent,
+  TextDecoration,
+  TextOverflow,
   TextStyle,
+  WhiteSpace,
+  a11yStatesChecked,
+  a11yStatesMixed,
+  a11yStatesSelected,
+  a11yStatesExpanded,
+  a11yStatesDisabled,
+  a11yStatesInvalid,
+  a11yStatesReadonly,
+  a11yStatesModal,
+  a11yStatesBusy,
   watchFlagsHovered,
   watchFlagsPressed,
   watchFlagsFocused,
@@ -98,6 +118,8 @@ import {
   hoveredLogical,
   pressedLogical,
   focusedLogical,
+  hostEnv,
+  defaultBoxStyle,
   getNode,
   effectiveParent,
   isAtOrBeneath,
@@ -114,7 +136,7 @@ import {
 // Property & Fact Registry
 // ============================================================================
 
-/** Base offset separating custom key IDs from built-in property IDs (1..28). */
+/** Base offset separating custom key IDs from built-in property IDs (1..73). */
 let CUSTOM_KEY_BASE = 1000 as u32;
 
 let BP_WIDTH = 1 as u32;
@@ -145,6 +167,55 @@ let BP_TEXT_ITALIC = 25 as u32;
 let BP_TEXT_COLOR = 26 as u32;
 let BP_CURSOR = 27 as u32;
 let BP_USER_SELECT = 28 as u32;
+// Phase 1A layout
+let BP_MIN_WIDTH = 29 as u32;
+let BP_MAX_WIDTH = 30 as u32;
+let BP_MIN_HEIGHT = 31 as u32;
+let BP_MAX_HEIGHT = 32 as u32;
+let BP_ASPECT_RATIO = 33 as u32;
+let BP_FLEX_WRAP = 34 as u32;
+let BP_ALIGN_SELF = 35 as u32;
+let BP_MARGIN_TOP = 36 as u32;
+let BP_MARGIN_RIGHT = 37 as u32;
+let BP_MARGIN_BOTTOM = 38 as u32;
+let BP_MARGIN_LEFT = 39 as u32;
+let BP_POSITION = 40 as u32;
+let BP_INSET_TOP = 41 as u32;
+let BP_INSET_RIGHT = 42 as u32;
+let BP_INSET_BOTTOM = 43 as u32;
+let BP_INSET_LEFT = 44 as u32;
+// Phase 1A box paint
+let BP_BORDER_TOP_WIDTH = 45 as u32;
+let BP_BORDER_RIGHT_WIDTH = 46 as u32;
+let BP_BORDER_BOTTOM_WIDTH = 47 as u32;
+let BP_BORDER_LEFT_WIDTH = 48 as u32;
+let BP_BORDER_TOP_COLOR = 49 as u32;
+let BP_BORDER_RIGHT_COLOR = 50 as u32;
+let BP_BORDER_BOTTOM_COLOR = 51 as u32;
+let BP_BORDER_LEFT_COLOR = 52 as u32;
+let BP_CORNER_TOP_LEFT_RADIUS = 53 as u32;
+let BP_CORNER_TOP_RIGHT_RADIUS = 54 as u32;
+let BP_CORNER_BOTTOM_RIGHT_RADIUS = 55 as u32;
+let BP_CORNER_BOTTOM_LEFT_RADIUS = 56 as u32;
+let BP_SHADOW_OFFSET_X = 57 as u32;
+let BP_SHADOW_OFFSET_Y = 58 as u32;
+let BP_SHADOW_BLUR = 59 as u32;
+let BP_SHADOW_SPREAD = 60 as u32;
+let BP_SHADOW_COLOR = 61 as u32;
+let BP_OUTLINE_WIDTH = 62 as u32;
+let BP_OUTLINE_COLOR = 63 as u32;
+let BP_OUTLINE_OFFSET = 64 as u32;
+// Phase 1A text
+let BP_TEXT_DECORATION = 65 as u32;
+let BP_LETTER_SPACING = 66 as u32;
+let BP_WHITE_SPACE = 67 as u32;
+let BP_TEXT_OVERFLOW = 68 as u32;
+// Phase 1E platform standard inheriting properties
+let BP_COLOR_SCHEME = 69 as u32;
+let BP_ACCENT_COLOR = 70 as u32;
+let BP_CARET_COLOR = 71 as u32;
+let BP_SELECTION_BACKGROUND = 72 as u32;
+let BP_FOCUS_RING_COLOR = 73 as u32;
 
 var nextCustomKeyId = 1 as u32;
 let customProperties = new HashMap<u32, PropertyDef>();
@@ -277,7 +348,142 @@ function builtinId(bp: BuiltinProperty) {
   if (bp == BuiltinProperty.Cursor) {
     return BP_CURSOR;
   }
-  return BP_USER_SELECT;
+  if (bp == BuiltinProperty.UserSelect) {
+    return BP_USER_SELECT;
+  }
+  if (bp == BuiltinProperty.MinWidth) {
+    return BP_MIN_WIDTH;
+  }
+  if (bp == BuiltinProperty.MaxWidth) {
+    return BP_MAX_WIDTH;
+  }
+  if (bp == BuiltinProperty.MinHeight) {
+    return BP_MIN_HEIGHT;
+  }
+  if (bp == BuiltinProperty.MaxHeight) {
+    return BP_MAX_HEIGHT;
+  }
+  if (bp == BuiltinProperty.AspectRatio) {
+    return BP_ASPECT_RATIO;
+  }
+  if (bp == BuiltinProperty.FlexWrap) {
+    return BP_FLEX_WRAP;
+  }
+  if (bp == BuiltinProperty.AlignSelf) {
+    return BP_ALIGN_SELF;
+  }
+  if (bp == BuiltinProperty.MarginTop) {
+    return BP_MARGIN_TOP;
+  }
+  if (bp == BuiltinProperty.MarginRight) {
+    return BP_MARGIN_RIGHT;
+  }
+  if (bp == BuiltinProperty.MarginBottom) {
+    return BP_MARGIN_BOTTOM;
+  }
+  if (bp == BuiltinProperty.MarginLeft) {
+    return BP_MARGIN_LEFT;
+  }
+  if (bp == BuiltinProperty.Position) {
+    return BP_POSITION;
+  }
+  if (bp == BuiltinProperty.InsetTop) {
+    return BP_INSET_TOP;
+  }
+  if (bp == BuiltinProperty.InsetRight) {
+    return BP_INSET_RIGHT;
+  }
+  if (bp == BuiltinProperty.InsetBottom) {
+    return BP_INSET_BOTTOM;
+  }
+  if (bp == BuiltinProperty.InsetLeft) {
+    return BP_INSET_LEFT;
+  }
+  if (bp == BuiltinProperty.BorderTopWidth) {
+    return BP_BORDER_TOP_WIDTH;
+  }
+  if (bp == BuiltinProperty.BorderRightWidth) {
+    return BP_BORDER_RIGHT_WIDTH;
+  }
+  if (bp == BuiltinProperty.BorderBottomWidth) {
+    return BP_BORDER_BOTTOM_WIDTH;
+  }
+  if (bp == BuiltinProperty.BorderLeftWidth) {
+    return BP_BORDER_LEFT_WIDTH;
+  }
+  if (bp == BuiltinProperty.BorderTopColor) {
+    return BP_BORDER_TOP_COLOR;
+  }
+  if (bp == BuiltinProperty.BorderRightColor) {
+    return BP_BORDER_RIGHT_COLOR;
+  }
+  if (bp == BuiltinProperty.BorderBottomColor) {
+    return BP_BORDER_BOTTOM_COLOR;
+  }
+  if (bp == BuiltinProperty.BorderLeftColor) {
+    return BP_BORDER_LEFT_COLOR;
+  }
+  if (bp == BuiltinProperty.CornerTopLeftRadius) {
+    return BP_CORNER_TOP_LEFT_RADIUS;
+  }
+  if (bp == BuiltinProperty.CornerTopRightRadius) {
+    return BP_CORNER_TOP_RIGHT_RADIUS;
+  }
+  if (bp == BuiltinProperty.CornerBottomRightRadius) {
+    return BP_CORNER_BOTTOM_RIGHT_RADIUS;
+  }
+  if (bp == BuiltinProperty.CornerBottomLeftRadius) {
+    return BP_CORNER_BOTTOM_LEFT_RADIUS;
+  }
+  if (bp == BuiltinProperty.ShadowOffsetX) {
+    return BP_SHADOW_OFFSET_X;
+  }
+  if (bp == BuiltinProperty.ShadowOffsetY) {
+    return BP_SHADOW_OFFSET_Y;
+  }
+  if (bp == BuiltinProperty.ShadowBlur) {
+    return BP_SHADOW_BLUR;
+  }
+  if (bp == BuiltinProperty.ShadowSpread) {
+    return BP_SHADOW_SPREAD;
+  }
+  if (bp == BuiltinProperty.ShadowColor) {
+    return BP_SHADOW_COLOR;
+  }
+  if (bp == BuiltinProperty.OutlineWidth) {
+    return BP_OUTLINE_WIDTH;
+  }
+  if (bp == BuiltinProperty.OutlineColor) {
+    return BP_OUTLINE_COLOR;
+  }
+  if (bp == BuiltinProperty.OutlineOffset) {
+    return BP_OUTLINE_OFFSET;
+  }
+  if (bp == BuiltinProperty.TextDecoration) {
+    return BP_TEXT_DECORATION;
+  }
+  if (bp == BuiltinProperty.LetterSpacing) {
+    return BP_LETTER_SPACING;
+  }
+  if (bp == BuiltinProperty.WhiteSpace) {
+    return BP_WHITE_SPACE;
+  }
+  if (bp == BuiltinProperty.TextOverflow) {
+    return BP_TEXT_OVERFLOW;
+  }
+  if (bp == BuiltinProperty.ColorScheme) {
+    return BP_COLOR_SCHEME;
+  }
+  if (bp == BuiltinProperty.AccentColor) {
+    return BP_ACCENT_COLOR;
+  }
+  if (bp == BuiltinProperty.CaretColor) {
+    return BP_CARET_COLOR;
+  }
+  if (bp == BuiltinProperty.SelectionBackground) {
+    return BP_SELECTION_BACKGROUND;
+  }
+  return BP_FOCUS_RING_COLOR;
 }
 
 function propertyIdOf(key: StyleKey) {
@@ -296,6 +502,14 @@ function isInheritingPropId(pid: u32): boolean {
   if (pid >= BP_TEXT_FAMILY && pid <= BP_USER_SELECT) {
     return true;
   }
+  if (pid == BP_TEXT_DECORATION
+    || pid == BP_LETTER_SPACING
+    || pid == BP_WHITE_SPACE) {
+    return true;
+  }
+  if (pid >= BP_COLOR_SCHEME && pid <= BP_FOCUS_RING_COLOR) {
+    return true;
+  }
   if (pid >= CUSTOM_KEY_BASE) {
     let cid = pid - CUSTOM_KEY_BASE;
     if (let (true, def) = customProperties.get(cid)) {
@@ -305,8 +519,76 @@ function isInheritingPropId(pid: u32): boolean {
   return false;
 }
 
+function platformDefaultProperty(pid: u32): Option<StyleValue> {
+  if (pid == BP_COLOR_SCHEME) {
+    return someVal(
+      new StyleValueKeyword(
+        if (hostEnv.prefersDark) {
+          1 as u32;
+        } else {
+          0 as u32;
+        }
+      )
+    );
+  }
+  if (pid == BP_ACCENT_COLOR) {
+    return someVal(
+      new StyleValueColor(
+        if (hostEnv.prefersDark) {
+          new Color(0.35, 0.62, 1.0, 1.0);
+        } else {
+          new Color(0.14, 0.45, 0.92, 1.0);
+        }
+      )
+    );
+  }
+  if (pid == BP_CARET_COLOR) {
+    return someVal(
+      new StyleValueColor(
+        if (hostEnv.prefersDark) {
+          new Color(0.95, 0.96, 0.98, 1.0);
+        } else {
+          new Color(0.10, 0.11, 0.13, 1.0);
+        }
+      )
+    );
+  }
+  if (pid == BP_SELECTION_BACKGROUND) {
+    return someVal(
+      new StyleValueColor(
+        if (hostEnv.prefersDark) {
+          new Color(0.35, 0.62, 1.0, 0.35);
+        } else {
+          new Color(0.25, 0.52, 0.96, 0.28);
+        }
+      )
+    );
+  }
+  if (pid == BP_FOCUS_RING_COLOR) {
+    return someVal(
+      new StyleValueColor(
+        if (hostEnv.prefersDark) {
+          new Color(0.42, 0.68, 1.0, 0.90);
+        } else {
+          new Color(0.14, 0.45, 0.92, 0.85);
+        }
+      )
+    );
+  }
+  return none;
+}
+
 function propValueType(pid: u32): Option<ValueType> {
-  if (pid == BP_WIDTH || pid == BP_HEIGHT) {
+  if (pid == BP_WIDTH
+    || pid == BP_HEIGHT
+    || pid == BP_MIN_WIDTH
+    || pid == BP_MAX_WIDTH
+    || pid == BP_MIN_HEIGHT
+    || pid == BP_MAX_HEIGHT
+    || pid == BP_INSET_TOP
+    || pid == BP_INSET_RIGHT
+    || pid == BP_INSET_BOTTOM
+    || pid == BP_INSET_LEFT) {
     return some(ValueType.Length);
   }
   if (pid == BP_GROW
@@ -315,13 +597,33 @@ function propValueType(pid: u32): Option<ValueType> {
     || pid == BP_PADDING_RIGHT
     || pid == BP_PADDING_BOTTOM
     || pid == BP_PADDING_LEFT
+    || pid == BP_MARGIN_TOP
+    || pid == BP_MARGIN_RIGHT
+    || pid == BP_MARGIN_BOTTOM
+    || pid == BP_MARGIN_LEFT
+    || pid == BP_ASPECT_RATIO
     || pid == BP_GAP
     || pid == BP_LINE_HEIGHT
     || pid == BP_BORDER_WIDTH
+    || pid == BP_BORDER_TOP_WIDTH
+    || pid == BP_BORDER_RIGHT_WIDTH
+    || pid == BP_BORDER_BOTTOM_WIDTH
+    || pid == BP_BORDER_LEFT_WIDTH
     || pid == BP_CORNER_RADIUS
+    || pid == BP_CORNER_TOP_LEFT_RADIUS
+    || pid == BP_CORNER_TOP_RIGHT_RADIUS
+    || pid == BP_CORNER_BOTTOM_RIGHT_RADIUS
+    || pid == BP_CORNER_BOTTOM_LEFT_RADIUS
+    || pid == BP_SHADOW_OFFSET_X
+    || pid == BP_SHADOW_OFFSET_Y
+    || pid == BP_SHADOW_BLUR
+    || pid == BP_SHADOW_SPREAD
+    || pid == BP_OUTLINE_WIDTH
+    || pid == BP_OUTLINE_OFFSET
     || pid == BP_OPACITY
     || pid == BP_TEXT_SIZE
-    || pid == BP_TEXT_WEIGHT) {
+    || pid == BP_TEXT_WEIGHT
+    || pid == BP_LETTER_SPACING) {
     return some(ValueType.Number);
   }
   if (pid == BP_OVERFLOW_X
@@ -329,12 +631,31 @@ function propValueType(pid: u32): Option<ValueType> {
     || pid == BP_AXIS
     || pid == BP_JUSTIFY
     || pid == BP_ALIGN
+    || pid == BP_FLEX_WRAP
+    || pid == BP_ALIGN_SELF
+    || pid == BP_POSITION
     || pid == BP_TEXT_ALIGN
+    || pid == BP_TEXT_DECORATION
+    || pid == BP_WHITE_SPACE
+    || pid == BP_TEXT_OVERFLOW
     || pid == BP_CURSOR
-    || pid == BP_USER_SELECT) {
+    || pid == BP_USER_SELECT
+    || pid == BP_COLOR_SCHEME) {
     return some(ValueType.Keyword);
   }
-  if (pid == BP_BACKGROUND || pid == BP_BORDER_COLOR || pid == BP_TEXT_COLOR) {
+  if (pid == BP_BACKGROUND
+    || pid == BP_BORDER_COLOR
+    || pid == BP_BORDER_TOP_COLOR
+    || pid == BP_BORDER_RIGHT_COLOR
+    || pid == BP_BORDER_BOTTOM_COLOR
+    || pid == BP_BORDER_LEFT_COLOR
+    || pid == BP_SHADOW_COLOR
+    || pid == BP_OUTLINE_COLOR
+    || pid == BP_TEXT_COLOR
+    || pid == BP_ACCENT_COLOR
+    || pid == BP_CARET_COLOR
+    || pid == BP_SELECTION_BACKGROUND
+    || pid == BP_FOCUS_RING_COLOR) {
     return some(ValueType.Color);
   }
   if (pid == BP_TEXT_FAMILY) {
@@ -405,6 +726,12 @@ function decodeJustify(k: u32) {
   if (k == 3 as u32) {
     return Justify.SpaceBetween;
   }
+  if (k == 4 as u32) {
+    return Justify.SpaceAround;
+  }
+  if (k == 5 as u32) {
+    return Justify.SpaceEvenly;
+  }
   return Justify.Start;
 }
 
@@ -419,6 +746,47 @@ function decodeAlign(k: u32) {
     return Align.Stretch;
   }
   return Align.Start;
+}
+
+function decodeFlexWrap(k: u32) {
+  if (k == 1 as u32) {
+    return FlexWrap.Wrap;
+  }
+  if (k == 2 as u32) {
+    return FlexWrap.WrapReverse;
+  }
+  return FlexWrap.NoWrap;
+}
+
+function decodePosition(k: u32) {
+  if (k == 1 as u32) {
+    return Position.Absolute;
+  }
+  return Position.Relative;
+}
+
+function decodeTextDecoration(k: u32) {
+  if (k == 1 as u32) {
+    return TextDecoration.Underline;
+  }
+  if (k == 2 as u32) {
+    return TextDecoration.LineThrough;
+  }
+  return TextDecoration.None;
+}
+
+function decodeWhiteSpace(k: u32) {
+  if (k == 1 as u32) {
+    return WhiteSpace.NoWrap;
+  }
+  return WhiteSpace.Normal;
+}
+
+function decodeTextOverflow(k: u32) {
+  if (k == 1 as u32) {
+    return TextOverflow.Ellipsis;
+  }
+  return TextOverflow.Clip;
 }
 
 function decodeTextAlign(k: u32) {
@@ -835,6 +1203,51 @@ function collectOwnerScopeSheets(node: LogicalNode, out: GrowableArray<ScopeAtta
 // Attribute & Inherited Property Reads (for Conditions and `use-attribute`)
 // ============================================================================
 
+export function a11yStateBit(ha: HostAttribute): u32 {
+  if (ha == HostAttribute.Checked) {
+    return a11yStatesChecked as u32;
+  }
+  if (ha == HostAttribute.Mixed) {
+    return a11yStatesMixed as u32;
+  }
+  if (ha == HostAttribute.Selected) {
+    return a11yStatesSelected as u32;
+  }
+  if (ha == HostAttribute.Expanded) {
+    return a11yStatesExpanded as u32;
+  }
+  if (ha == HostAttribute.Disabled) {
+    return a11yStatesDisabled as u32;
+  }
+  if (ha == HostAttribute.Invalid) {
+    return a11yStatesInvalid as u32;
+  }
+  if (ha == HostAttribute.Readonly) {
+    return a11yStatesReadonly as u32;
+  }
+  if (ha == HostAttribute.Modal) {
+    return a11yStatesModal as u32;
+  }
+  if (ha == HostAttribute.Busy) {
+    return a11yStatesBusy as u32;
+  }
+  return 0 as u32;
+}
+
+function isHostFlagAttr(ha: HostAttribute): boolean {
+  if (ha == HostAttribute.Text
+    || ha == HostAttribute.Box
+    || ha == HostAttribute.Hovered
+    || ha == HostAttribute.Pressed
+    || ha == HostAttribute.Focused
+    || ha == HostAttribute.PrefersDark
+    || ha == HostAttribute.PrefersReducedMotion
+    || ha == HostAttribute.PrefersHighContrast) {
+    return true;
+  }
+  return a11yStateBit(ha) != 0 as u32;
+}
+
 function readHostFlagAttr(node: LogicalNode, ha: HostAttribute): boolean {
   if (ha == HostAttribute.Text) {
     return node.baseStyle is NodeStyleText;
@@ -850,6 +1263,19 @@ function readHostFlagAttr(node: LogicalNode, ha: HostAttribute): boolean {
   }
   if (ha == HostAttribute.Focused) {
     return isAtOrBeneath(focusedLogical, node.id);
+  }
+  if (ha == HostAttribute.PrefersDark) {
+    return hostEnv.prefersDark;
+  }
+  if (ha == HostAttribute.PrefersReducedMotion) {
+    return hostEnv.prefersReducedMotion;
+  }
+  if (ha == HostAttribute.PrefersHighContrast) {
+    return hostEnv.prefersHighContrast;
+  }
+  let bit = a11yStateBit(ha);
+  if (bit != 0 as u32) {
+    return (node.a11yStates & bit) != 0 as u32;
   }
   return false;
 }
@@ -909,17 +1335,16 @@ function readHostNumberAttr(node: LogicalNode, ha: HostAttribute): Option<f32> {
       none;
     };
   }
+  if (ha == HostAttribute.TextScale) {
+    return some(hostEnv.textScale);
+  }
   return none;
 }
 
 function readAttrAsValue(node: LogicalNode, key: StyleKey): Option<StyleValue> {
   if (key is StyleKeyHost) {
     let ha = key.value;
-    if (ha == HostAttribute.Text
-      || ha == HostAttribute.Box
-      || ha == HostAttribute.Hovered
-      || ha == HostAttribute.Pressed
-      || ha == HostAttribute.Focused) {
+    if (isHostFlagAttr(ha)) {
       return someVal(new StyleValueFlag(readHostFlagAttr(node, ha)));
     }
     let num = readHostNumberAttr(node, ha);
@@ -1232,6 +1657,11 @@ function resolvePropIdOnNode(node: LogicalNode, pid: u32, visiting: HashMap<u32,
     }
   }
 
+  // 5. Platform standard inheriting property defaults.
+  if (!(result is Some<StyleValue>) && pid >= BP_COLOR_SCHEME && pid <= BP_FOCUS_RING_COLOR) {
+    result = platformDefaultProperty(pid);
+  }
+
   visiting.delete(pid);
   return result;
 }
@@ -1472,12 +1902,166 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     baseBox.overflowY;
   };
 
+  let minWidth = if (let Some {value} = getResolved(node, BP_MIN_WIDTH)) {
+    if (value is StyleValueLength) {
+      value.value;
+    } else {
+      baseBox.minWidth;
+    };
+  } else {
+    baseBox.minWidth;
+  };
+  let maxWidth = if (let Some {value} = getResolved(node, BP_MAX_WIDTH)) {
+    if (value is StyleValueLength) {
+      value.value;
+    } else {
+      baseBox.maxWidth;
+    };
+  } else {
+    baseBox.maxWidth;
+  };
+  let minHeight = if (let Some {value} = getResolved(node, BP_MIN_HEIGHT)) {
+    if (value is StyleValueLength) {
+      value.value;
+    } else {
+      baseBox.minHeight;
+    };
+  } else {
+    baseBox.minHeight;
+  };
+  let maxHeight = if (let Some {value} = getResolved(node, BP_MAX_HEIGHT)) {
+    if (value is StyleValueLength) {
+      value.value;
+    } else {
+      baseBox.maxHeight;
+    };
+  } else {
+    baseBox.maxHeight;
+  };
+  let aspectRatio: Option<f32> = if (let Some {value} = getResolved(
+    node,
+    BP_ASPECT_RATIO
+  )) {
+    if (value is StyleValueNumber) {
+      some(value.value);
+    } else {
+      baseBox.aspectRatio;
+    };
+  } else {
+    baseBox.aspectRatio;
+  };
+  let alignSelf: Option<Align> = if (let Some {value} = getResolved(
+    node,
+    BP_ALIGN_SELF
+  )) {
+    if (value is StyleValueKeyword) {
+      some(decodeAlign(value.value));
+    } else {
+      baseBox.alignSelf;
+    };
+  } else {
+    baseBox.alignSelf;
+  };
+  let mTop: f32 = if (let Some {value} = getResolved(node, BP_MARGIN_TOP)) {
+    if (value is StyleValueNumber) {
+      value.value;
+    } else {
+      baseBox.margin.top;
+    };
+  } else {
+    baseBox.margin.top;
+  };
+  let mRight: f32 = if (let Some {value} = getResolved(node, BP_MARGIN_RIGHT)) {
+    if (value is StyleValueNumber) {
+      value.value;
+    } else {
+      baseBox.margin.right;
+    };
+  } else {
+    baseBox.margin.right;
+  };
+  let mBottom: f32 = if (let Some {value} = getResolved(
+    node,
+    BP_MARGIN_BOTTOM
+  )) {
+    if (value is StyleValueNumber) {
+      value.value;
+    } else {
+      baseBox.margin.bottom;
+    };
+  } else {
+    baseBox.margin.bottom;
+  };
+  let mLeft: f32 = if (let Some {value} = getResolved(node, BP_MARGIN_LEFT)) {
+    if (value is StyleValueNumber) {
+      value.value;
+    } else {
+      baseBox.margin.left;
+    };
+  } else {
+    baseBox.margin.left;
+  };
+  let pos: Position = if (let Some {value} = getResolved(node, BP_POSITION)) {
+    if (value is StyleValueKeyword) {
+      decodePosition(value.value);
+    } else {
+      baseBox.position;
+    };
+  } else {
+    baseBox.position;
+  };
+  let insTop = if (let Some {value} = getResolved(node, BP_INSET_TOP)) {
+    if (value is StyleValueLength) {
+      value.value;
+    } else {
+      baseBox.inset.top;
+    };
+  } else {
+    baseBox.inset.top;
+  };
+  let insRight = if (let Some {value} = getResolved(node, BP_INSET_RIGHT)) {
+    if (value is StyleValueLength) {
+      value.value;
+    } else {
+      baseBox.inset.right;
+    };
+  } else {
+    baseBox.inset.right;
+  };
+  let insBottom = if (let Some {value} = getResolved(node, BP_INSET_BOTTOM)) {
+    if (value is StyleValueLength) {
+      value.value;
+    } else {
+      baseBox.inset.bottom;
+    };
+  } else {
+    baseBox.inset.bottom;
+  };
+  let insLeft = if (let Some {value} = getResolved(node, BP_INSET_LEFT)) {
+    if (value is StyleValueLength) {
+      value.value;
+    } else {
+      baseBox.inset.left;
+    };
+  } else {
+    baseBox.inset.left;
+  };
+
   let nextBox = new Box(
     width,
     height,
+    minWidth,
+    maxWidth,
+    minHeight,
+    maxHeight,
+    aspectRatio,
     grow,
     shrink,
+    alignSelf,
     new Edges(pTop, pRight, pBottom, pLeft),
+    new Edges(mTop, mRight, mBottom, mLeft),
+    pos,
+    new Inset(insTop, insRight, insBottom, insLeft),
     overX,
     overY
   );
@@ -1518,6 +2102,15 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       f.alignItems;
     };
+    let wrap = if (let Some {value} = getResolved(node, BP_FLEX_WRAP)) {
+      if (value is StyleValueKeyword) {
+        decodeFlexWrap(value.value);
+      } else {
+        f.wrap;
+      };
+    } else {
+      f.wrap;
+    };
     let gap = if (let Some {value} = getResolved(node, BP_GAP)) {
       if (value is StyleValueNumber) {
         value.value;
@@ -1527,7 +2120,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       f.gap;
     };
-    nextLayout = new LayoutFlex(new Flex(axis, justify, align, gap));
+    nextLayout = new LayoutFlex(new Flex(axis, justify, align, wrap, gap));
   } else if (node.layout is LayoutFlow) {
     let fl = (node.layout as LayoutFlow).value;
     let ta = if (let Some {value} = getResolved(node, BP_TEXT_ALIGN)) {
@@ -1610,26 +2203,108 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseTs.color;
     };
-    let nextTs = new TextStyle(fam, sz, wt, it, col);
+    let deco = if (let Some {value} = getResolved(node, BP_TEXT_DECORATION)) {
+      if (value is StyleValueKeyword) {
+        decodeTextDecoration(value.value);
+      } else {
+        baseTs.decoration;
+      };
+    } else {
+      baseTs.decoration;
+    };
+    let ls = if (let Some {value} = getResolved(node, BP_LETTER_SPACING)) {
+      if (value is StyleValueNumber) {
+        value.value;
+      } else {
+        baseTs.letterSpacing;
+      };
+    } else {
+      baseTs.letterSpacing;
+    };
+    let ws = if (let Some {value} = getResolved(node, BP_WHITE_SPACE)) {
+      if (value is StyleValueKeyword) {
+        decodeWhiteSpace(value.value);
+      } else {
+        baseTs.whiteSpace;
+      };
+    } else {
+      baseTs.whiteSpace;
+    };
+    let tov = if (let Some {value} = getResolved(node, BP_TEXT_OVERFLOW)) {
+      if (value is StyleValueKeyword) {
+        decodeTextOverflow(value.value);
+      } else {
+        baseTs.textOverflow;
+      };
+    } else {
+      baseTs.textOverflow;
+    };
+    let nextTs = new TextStyle(fam, sz, wt, it, col, deco, ls, ws, tov);
     nextStyle = new NodeStyleText(new TextContent(tc.content, nextTs));
   } else {
     let bgRes = getResolved(node, BP_BACKGROUND);
     let bcRes = getResolved(node, BP_BORDER_COLOR);
+    let bcTopRes = getResolved(node, BP_BORDER_TOP_COLOR);
+    let bcRightRes = getResolved(node, BP_BORDER_RIGHT_COLOR);
+    let bcBottomRes = getResolved(node, BP_BORDER_BOTTOM_COLOR);
+    let bcLeftRes = getResolved(node, BP_BORDER_LEFT_COLOR);
     let bwRes = getResolved(node, BP_BORDER_WIDTH);
+    let bwTopRes = getResolved(node, BP_BORDER_TOP_WIDTH);
+    let bwRightRes = getResolved(node, BP_BORDER_RIGHT_WIDTH);
+    let bwBottomRes = getResolved(node, BP_BORDER_BOTTOM_WIDTH);
+    let bwLeftRes = getResolved(node, BP_BORDER_LEFT_WIDTH);
     let crRes = getResolved(node, BP_CORNER_RADIUS);
+    let crTlRes = getResolved(node, BP_CORNER_TOP_LEFT_RADIUS);
+    let crTrRes = getResolved(node, BP_CORNER_TOP_RIGHT_RADIUS);
+    let crBrRes = getResolved(node, BP_CORNER_BOTTOM_RIGHT_RADIUS);
+    let crBlRes = getResolved(node, BP_CORNER_BOTTOM_LEFT_RADIUS);
     let opRes = getResolved(node, BP_OPACITY);
+    let shOxRes = getResolved(node, BP_SHADOW_OFFSET_X);
+    let shOyRes = getResolved(node, BP_SHADOW_OFFSET_Y);
+    let shBlurRes = getResolved(node, BP_SHADOW_BLUR);
+    let shSpreadRes = getResolved(node, BP_SHADOW_SPREAD);
+    let shColRes = getResolved(node, BP_SHADOW_COLOR);
+    let outWRes = getResolved(node, BP_OUTLINE_WIDTH);
+    let outColRes = getResolved(node, BP_OUTLINE_COLOR);
+    let outOffRes = getResolved(node, BP_OUTLINE_OFFSET);
+
+    let anySideColor = bcTopRes is Some<StyleValue>
+      || bcRightRes is Some<StyleValue>
+      || bcBottomRes is Some<StyleValue>
+      || bcLeftRes is Some<StyleValue>;
+    let anySideWidth = bwTopRes is Some<StyleValue>
+      || bwRightRes is Some<StyleValue>
+      || bwBottomRes is Some<StyleValue>
+      || bwLeftRes is Some<StyleValue>;
+    let anyCorner = crTlRes is Some<StyleValue>
+      || crTrRes is Some<StyleValue>
+      || crBrRes is Some<StyleValue>
+      || crBlRes is Some<StyleValue>;
+    let anyShadow = shOxRes is Some<StyleValue>
+      || shOyRes is Some<StyleValue>
+      || shBlurRes is Some<StyleValue>
+      || shSpreadRes is Some<StyleValue>
+      || shColRes is Some<StyleValue>;
+    let anyOutline = outWRes is Some<StyleValue>
+      || outColRes is Some<StyleValue>
+      || outOffRes is Some<StyleValue>;
 
     let anyBoxOverride = bgRes is Some<StyleValue>
       || bcRes is Some<StyleValue>
+      || anySideColor
       || bwRes is Some<StyleValue>
+      || anySideWidth
       || crRes is Some<StyleValue>
-      || opRes is Some<StyleValue>;
+      || anyCorner
+      || opRes is Some<StyleValue>
+      || anyShadow
+      || anyOutline;
 
     if (baseStyle is NodeStyleFill || anyBoxOverride) {
       let baseBs = if (baseStyle is NodeStyleFill) {
         baseStyle.value;
       } else {
-        new BoxStyle(none, none, 0.0, 0.0, 1.0);
+        defaultBoxStyle;
       };
       let bg: Option<Color> = if (let Some {value} = bgRes) {
         if (value is StyleValueColor) {
@@ -1649,6 +2324,28 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
       } else {
         baseBs.borderColor;
       };
+      let bcs: Option<BorderColors> = if (anySideColor) {
+        let baseBc = if (let Some {value} = baseBs.borderColors) {
+          value;
+        } else {
+          new BorderColors(none, none, none, none);
+        };
+        let ct: Option<Color> = if (let Some {value} = bcTopRes) {
+          if (value is StyleValueColor) { some(value.value); } else { baseBc.top; };
+        } else { baseBc.top; };
+        let crC: Option<Color> = if (let Some {value} = bcRightRes) {
+          if (value is StyleValueColor) { some(value.value); } else { baseBc.right; };
+        } else { baseBc.right; };
+        let cb: Option<Color> = if (let Some {value} = bcBottomRes) {
+          if (value is StyleValueColor) { some(value.value); } else { baseBc.bottom; };
+        } else { baseBc.bottom; };
+        let cl: Option<Color> = if (let Some {value} = bcLeftRes) {
+          if (value is StyleValueColor) { some(value.value); } else { baseBc.left; };
+        } else { baseBc.left; };
+        some(new BorderColors(ct, crC, cb, cl));
+      } else {
+        baseBs.borderColors;
+      };
       let bw = if (let Some {value} = bwRes) {
         if (value is StyleValueNumber) {
           value.value;
@@ -1657,6 +2354,28 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
         };
       } else {
         baseBs.borderWidth;
+      };
+      let bws: Option<Edges> = if (anySideWidth) {
+        let baseBw = if (let Some {value} = baseBs.borderWidths) {
+          value;
+        } else {
+          new Edges(bw, bw, bw, bw);
+        };
+        let wt = if (let Some {value} = bwTopRes) {
+          if (value is StyleValueNumber) { value.value; } else { baseBw.top; };
+        } else { baseBw.top; };
+        let wr = if (let Some {value} = bwRightRes) {
+          if (value is StyleValueNumber) { value.value; } else { baseBw.right; };
+        } else { baseBw.right; };
+        let wb = if (let Some {value} = bwBottomRes) {
+          if (value is StyleValueNumber) { value.value; } else { baseBw.bottom; };
+        } else { baseBw.bottom; };
+        let wl = if (let Some {value} = bwLeftRes) {
+          if (value is StyleValueNumber) { value.value; } else { baseBw.left; };
+        } else { baseBw.left; };
+        some(new Edges(wt, wr, wb, wl));
+      } else {
+        baseBs.borderWidths;
       };
       let cr = if (let Some {value} = crRes) {
         if (value is StyleValueNumber) {
@@ -1667,6 +2386,28 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
       } else {
         baseBs.cornerRadius;
       };
+      let crs: Option<Corners> = if (anyCorner) {
+        let baseCr = if (let Some {value} = baseBs.cornerRadii) {
+          value;
+        } else {
+          new Corners(cr, cr, cr, cr);
+        };
+        let tl = if (let Some {value} = crTlRes) {
+          if (value is StyleValueNumber) { value.value; } else { baseCr.topLeft; };
+        } else { baseCr.topLeft; };
+        let tr = if (let Some {value} = crTrRes) {
+          if (value is StyleValueNumber) { value.value; } else { baseCr.topRight; };
+        } else { baseCr.topRight; };
+        let br = if (let Some {value} = crBrRes) {
+          if (value is StyleValueNumber) { value.value; } else { baseCr.bottomRight; };
+        } else { baseCr.bottomRight; };
+        let bl = if (let Some {value} = crBlRes) {
+          if (value is StyleValueNumber) { value.value; } else { baseCr.bottomLeft; };
+        } else { baseCr.bottomLeft; };
+        some(new Corners(tl, tr, br, bl));
+      } else {
+        baseBs.cornerRadii;
+      };
       let op = if (let Some {value} = opRes) {
         if (value is StyleValueNumber) {
           value.value;
@@ -1676,7 +2417,75 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
       } else {
         baseBs.opacity;
       };
-      nextStyle = new NodeStyleFill(new BoxStyle(bg, bc, bw, cr, op));
+      let sh: Option<Shadow> = if (anyShadow) {
+        let baseSh = baseBs.shadow;
+        let colOpt: Option<Color> = if (let Some {value} = shColRes) {
+          if (value is StyleValueColor) { some(value.value); } else { none; };
+        } else if (let Some {value} = baseSh) {
+          some(value.color);
+        } else {
+          none;
+        };
+        if (let Some {value} = colOpt) {
+          let defOx: f32 = if (let Some {value as bs} = baseSh) { bs.offsetX; } else { 0.0; };
+          let defOy: f32 = if (let Some {value as bs} = baseSh) { bs.offsetY; } else { 0.0; };
+          let defBl: f32 = if (let Some {value as bs} = baseSh) { bs.blur; } else { 0.0; };
+          let defSp: f32 = if (let Some {value as bs} = baseSh) { bs.spread; } else { 0.0; };
+          let ox = if (let Some {value as v} = shOxRes) {
+            if (v is StyleValueNumber) { v.value; } else { defOx; };
+          } else { defOx; };
+          let oy = if (let Some {value as v} = shOyRes) {
+            if (v is StyleValueNumber) { v.value; } else { defOy; };
+          } else { defOy; };
+          let bl = if (let Some {value as v} = shBlurRes) {
+            if (v is StyleValueNumber) { v.value; } else { defBl; };
+          } else { defBl; };
+          let sp = if (let Some {value as v} = shSpreadRes) {
+            if (v is StyleValueNumber) { v.value; } else { defSp; };
+          } else { defSp; };
+          some(new Shadow(ox, oy, bl, sp, value));
+        } else {
+          none;
+        };
+      } else {
+        baseBs.shadow;
+      };
+      let outl: Option<Outline> = if (anyOutline) {
+        let baseOut = baseBs.outline;
+        let defW: f32 = if (let Some {value as bo} = baseOut) { bo.width; } else { 0.0; };
+        let defOff: f32 = if (let Some {value as bo} = baseOut) { bo.offset; } else { 0.0; };
+        let ow = if (let Some {value as v} = outWRes) {
+          if (v is StyleValueNumber) { v.value; } else { defW; };
+        } else { defW; };
+        let ooff = if (let Some {value as v} = outOffRes) {
+          if (v is StyleValueNumber) { v.value; } else { defOff; };
+        } else { defOff; };
+        let ocolOpt: Option<Color> = if (let Some {value as v} = outColRes) {
+          if (v is StyleValueColor) { some(v.value); } else { none; };
+        } else if (let Some {value as bo} = baseOut) {
+          some(bo.color);
+        } else if (ow > 0.0) {
+          if (let Some {value as frc} = getResolved(node, BP_FOCUS_RING_COLOR)) {
+            if (frc is StyleValueColor) { some(frc.value); } else { none; };
+          } else { none; };
+        } else {
+          none;
+        };
+        if (ow > 0.0) {
+          if (let Some {value as c} = ocolOpt) {
+            some(new Outline(ow, c, ooff));
+          } else {
+            none;
+          };
+        } else {
+          none;
+        };
+      } else {
+        baseBs.outline;
+      };
+      nextStyle = new NodeStyleFill(
+        new BoxStyle(bg, bc, bcs, bw, bws, cr, crs, op, sh, outl)
+      );
     }
   }
 
