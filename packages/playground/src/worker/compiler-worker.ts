@@ -167,6 +167,13 @@ function syncFiles(
   }
 }
 
+const isStdlibOrSyntheticFile = (file?: string): boolean =>
+  Boolean(
+    file?.startsWith('zena:') ||
+    file?.startsWith('wit:') ||
+    file?.startsWith('/stdlib/'),
+  );
+
 function check(request: CheckRequest): void {
   void withService(request.id, async (service) => {
     syncFiles(service, request.files);
@@ -178,9 +185,9 @@ function check(request: CheckRequest): void {
     // line of this document happened to be closest — so only the ones
     // that belong here become markers, and an error somewhere else goes
     // to the console pane, where it can say which file it came from.
-    // stdlib (zena:*) warnings are excluded from project diagnostics.
+    // stdlib (zena:*) and synthetic WIT binding warnings are excluded.
     const filtered = all.filter(
-      (d) => !d.file?.startsWith('zena:') || d.severity === 'error',
+      (d) => !isStdlibOrSyntheticFile(d.file) || d.severity === 'error',
     );
     post({type: 'diagnostics', id: request.id, diagnostics: filtered});
 
@@ -231,7 +238,7 @@ function compile(request: CompileRequest): void {
     syncFiles(service, request.files);
     const all = await service.check(request.path, request.source);
     const filtered = all.filter(
-      (d) => !d.file?.startsWith('zena:') || d.severity === 'error',
+      (d) => !isStdlibOrSyntheticFile(d.file) || d.severity === 'error',
     );
     const hasErrors = all.some((d) => d.severity === 'error');
     const isComponent =

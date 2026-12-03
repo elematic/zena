@@ -28,7 +28,10 @@ import {
   type VirtualFile,
 } from './preview-shared/service-worker-api.js';
 import {serviceWorkerHash} from './preview-shared/versions.js';
-import {parsePreviewAddress} from './service-worker/port-routing.js';
+import {
+  parsePreviewAddress,
+  parseScopedRequestUrl,
+} from './service-worker/port-routing.js';
 
 export {parsePreviewAddress};
 
@@ -143,6 +146,7 @@ export class ZenaPreview extends PlaygroundConnectedElement {
       height: 100%;
       border: none;
       background: #ffffff;
+      color-scheme: light;
     }
 
     .waiting-overlay {
@@ -258,28 +262,47 @@ export class ZenaPreview extends PlaygroundConnectedElement {
     ) {
       const reportedPort =
         typeof data.port === 'number' ? data.port : undefined;
-      const reportedPath = data.path || '/';
-      this.addressValue = reportedPath;
-      if (reportedPort !== undefined) {
-        this.selectedPort = reportedPort;
-      }
-      if (this.#navigatingFromHistory) {
-        this.#navigatingFromHistory = false;
-        return;
-      }
-      const current = this.historyEntries[this.historyIndex];
-      if (
-        !current ||
-        current.path !== reportedPath ||
-        current.port !== reportedPort
-      ) {
-        const nextEntries = this.historyEntries.slice(0, this.historyIndex + 1);
-        nextEntries.push({port: reportedPort, path: reportedPath});
-        this.historyEntries = nextEntries;
-        this.historyIndex = nextEntries.length - 1;
-      }
+      this.#recordNavigation(data.path || '/', reportedPort);
     }
   };
+
+  #recordNavigation(reportedPath: string, reportedPort: number | undefined) {
+    this.addressValue = reportedPath;
+    if (reportedPort !== undefined) {
+      this.selectedPort = reportedPort;
+    }
+    if (this.#navigatingFromHistory) {
+      this.#navigatingFromHistory = false;
+      return;
+    }
+    const current = this.historyEntries[this.historyIndex];
+    if (
+      !current ||
+      current.path !== reportedPath ||
+      current.port !== reportedPort
+    ) {
+      const nextEntries = this.historyEntries.slice(0, this.historyIndex + 1);
+      nextEntries.push({port: reportedPort, path: reportedPath});
+      this.historyEntries = nextEntries;
+      this.historyIndex = nextEntries.length - 1;
+    }
+  }
+
+  #onPreviewIframeLoad() {
+    try {
+      const href = this.previewIframe?.contentWindow?.location?.href;
+      if (!href || href === 'about:blank') return;
+      const parsed = parseScopedRequestUrl(
+        href,
+        this.#normalizedSandboxUrl.href,
+      );
+      if (parsed.sessionId === this.#sessionId && parsed.pathWithQuery) {
+        this.#recordNavigation(parsed.pathWithQuery, parsed.port);
+      }
+    } catch {
+      // Cross-origin sandbox: relies on `zena-preview-navigate` postMessage.
+    }
+  }
 
   override connectedCallback() {
     super.connectedCallback();
@@ -642,6 +665,7 @@ export class ZenaPreview extends PlaygroundConnectedElement {
           id="preview"
           title="Zena Web Preview"
           sandbox="allow-scripts allow-same-origin allow-forms"
+          @load=${this.#onPreviewIframeLoad}
         ></iframe>
         ${
           waitingForServer
