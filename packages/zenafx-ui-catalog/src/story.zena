@@ -1,0 +1,624 @@
+/**
+ * Reusable `Story` specimen widget for `zenafx-ui-catalog`.
+ *
+ * Provides a Shoelace-style specimen card with:
+ * - Header: title, description, `Redlines` toggle, `Zoom` (`1x | 1.5x | 2x`),
+ *   `State` (`Default | Hover | Focus | Active | Disabled`), and `Code` toggle.
+ * - Live `Stage` frame receiving `StoryContext` (`zoomScale`, `specimenState`,
+ *   `redlinesEnabled`, and hook callbacks for host metrics and forced
+ *   pseudo-state inspection).
+ * - Interactive `Knobs` bar (`Select`, `Switch`, `Slider`, `TextInput`).
+ * - Collapsible syntax-highlighted Zena `CodeBlock`.
+ */
+
+import {some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  Box,
+  ButtonVariant,
+  ButtonView,
+  CodeBlock,
+  ControlSize,
+  FlexWrap,
+  Justify,
+  Overflow,
+  Role,
+  SegmentOption,
+  SegmentedControl,
+  Select,
+  SelectOption,
+  SemanticTone,
+  Slider,
+  Style,
+  Switch,
+  TemplateInstance,
+  Text,
+  TextInputView,
+  View,
+  When,
+  accentFillSoft,
+  accentStrokeSubtle,
+  accentText,
+  backgroundProp,
+  borderColorProp,
+  borderDefault,
+  borderSubtle,
+  borderWidth,
+  borderWidthProp,
+  cornerRadiusProp,
+  defaultFontMono,
+  fontSizeMd,
+  fontSizeSm,
+  fontSizeXs,
+  full,
+  iconCode,
+  iconEye,
+  iconMaximize,
+  px,
+  radiusLg,
+  radiusMd,
+  radiusSm,
+  repeat,
+  surfaceCanvas,
+  surfaceChrome,
+  surfaceRaised,
+  surfaceSunken,
+  systemTheme,
+  textColorProp,
+  textMuted,
+  textPrimary,
+  textSecondary,
+  textSizeProp,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+
+/** Forced specimen pseudo-state selectable in a `Story` header. */
+export enum SpecimenState {
+  Default,
+  Hover,
+  Focus,
+  Active,
+  Disabled
+}
+
+/** Return the identifier string for a `SpecimenState`. */
+export function specimenStateId(state: SpecimenState): String {
+  return match (state) {
+    case SpecimenState.Default: 'default'
+    case SpecimenState.Hover: 'hover'
+    case SpecimenState.Focus: 'focus'
+    case SpecimenState.Active: 'active'
+    case SpecimenState.Disabled: 'disabled'
+  };
+}
+
+/** Human-readable label for a `SpecimenState`. */
+export function specimenStateLabel(state: SpecimenState): String {
+  return match (state) {
+    case SpecimenState.Default: 'Default'
+    case SpecimenState.Hover: 'Hover'
+    case SpecimenState.Focus: 'Focus'
+    case SpecimenState.Active: 'Active'
+    case SpecimenState.Disabled: 'Disabled'
+  };
+}
+
+/** Parse a `SpecimenState` identifier (`'default'`, `'hover'`, `'focus'`, `'active'`, `'disabled'`). */
+export function parseSpecimenState(raw: String): SpecimenState {
+  if (raw == 'hover') {
+    return SpecimenState.Hover;
+  }
+  if (raw == 'focus') {
+    return SpecimenState.Focus;
+  }
+  if (raw == 'active') {
+    return SpecimenState.Active;
+  }
+  if (raw == 'disabled') {
+    return SpecimenState.Disabled;
+  }
+  return SpecimenState.Default;
+}
+
+/**
+ * Live state and inspection hooks passed into each `Story` stage.
+ *
+ * Host adapters for `scale`, `readNodeMetrics`, `readTextMetrics`, and
+ * `setForcedStates` integrate via `zoomScale`, `specimenState`, and
+ * `redlinesEnabled`.
+ */
+export final class StoryContext {
+  @signal var zoomScale: f32;
+  @signal var specimenState: SpecimenState;
+  @signal var redlinesEnabled: boolean;
+  #onContextChange: ((ctx: StoryContext) => void) | null;
+
+  new(zoomScale: f32 = 1.0, specimenState: SpecimenState = SpecimenState.Default, redlinesEnabled: boolean = false, onContextChange: ((ctx: StoryContext) => void) | null = null) : zoomScale = zoomScale, specimenState = specimenState, redlinesEnabled = redlinesEnabled, #onContextChange = onContextChange {}
+
+  notifyChanged(): void {
+    let cb = this.#onContextChange;
+    if (cb != null) {
+      cb(this);
+    }
+  }
+
+  /** Whether the specimen is currently previewing `SpecimenState.Disabled`. */
+  isDisabled(): boolean {
+    return this.specimenState == SpecimenState.Disabled;
+  }
+
+  /** Identifier string for the active zoom scale (`'1'`, `'1.5'`, `'2'`). */
+  zoomId(): String {
+    if (this.zoomScale >= 1.9) {
+      return '2';
+    }
+    if (this.zoomScale >= 1.4) {
+      return '1.5';
+    }
+    return '1';
+  }
+
+  /** Format the active zoom scale (`'1x'`, `'1.5x'`, `'2x'`). */
+  zoomLabel(): String {
+    return `${this.zoomId()}x`;
+  }
+}
+
+/** Declarative knob definition driving a signal inside a `Story` stage. */
+export sealed class StoryKnob {
+  case SelectKnob(id: String, label: String, options: Array<SelectOption>, getValue: () => String, setValue: (v: String) => void)
+  case SwitchKnob(id: String, label: String, getValue: () => boolean, setValue: (v: boolean) => void)
+  case SliderKnob(id: String, label: String, min: f64, max: f64, step: f64, getValue: () => f64, setValue: (v: f64) => void)
+  case TextKnob(id: String, label: String, placeholder: String, getValue: () => String, setValue: (v: String) => void)
+}
+
+let storyCardStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  overflow: Overflow.Hidden,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusLg)
+};
+
+let storyHeaderStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  flexWrap: FlexWrap.Wrap,
+  padding: { x: 16.0, y: 12.0 },
+  gap: 10.0,
+  borderWidths: { bottom: 1.0 },
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceChrome)
+  useProp(borderColorProp, borderSubtle)
+};
+
+let storyTitleColStyle = Style {
+  axis: Axis.Column,
+  align: Align.Start,
+  gap: 2.0,
+  grow: 1.0,
+  minWidth: px(220.0)
+};
+
+let storyTitleStyle = Style {
+  fontWeight: 600,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeMd)
+};
+
+let storyDescStyle = Style {
+  lineHeight: 1.4,
+
+  useProp(textColorProp, textSecondary)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let storyControlsRowStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  flexWrap: FlexWrap.Wrap,
+  gap: 6.0,
+  shrink: 0.0
+};
+
+let storyStageOuterStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { all: 18.0 },
+  gap: 12.0,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceCanvas)
+};
+
+let storyStageRedlineStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { all: 18.0 },
+  gap: 12.0,
+  shrink: 0.0,
+  borderWidths: { all: 1.0 },
+
+  useProp(backgroundProp, surfaceCanvas)
+  useProp(borderColorProp, accentStrokeSubtle)
+};
+
+let storyRedlineBannerStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  flexWrap: FlexWrap.Wrap,
+  padding: { x: 10.0, y: 6.0 },
+  gap: 8.0,
+
+  useProp(backgroundProp, accentFillSoft)
+  useProp(borderColorProp, accentStrokeSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusSm)
+};
+
+let redlineBannerTextStyle = Style {
+  fontFamily: defaultFontMono,
+  fontWeight: 500,
+
+  useProp(textColorProp, accentText)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let storyKnobsBarStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  flexWrap: FlexWrap.Wrap,
+  padding: { x: 16.0, y: 12.0 },
+  gap: 14.0,
+  borderWidths: { top: 1.0 },
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceSunken)
+  useProp(borderColorProp, borderSubtle)
+};
+
+let knobCellStyle = Style {
+  axis: Axis.Column,
+  align: Align.Start,
+  gap: 4.0,
+  minWidth: px(150.0),
+  shrink: 0.0
+};
+
+let knobLabelStyle = Style {
+  fontWeight: 600,
+  fontFamily: defaultFontMono,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let storyCodeWrapStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { all: 12.0 },
+  borderWidths: { top: 1.0 },
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceChrome)
+  useProp(borderColorProp, borderSubtle)
+};
+
+let zoomOptions: Array<SegmentOption> = [
+  { value: '1', label: '1x' },
+  { value: '1.5', label: '1.5x' },
+  { value: '2', label: '2x' }
+];
+
+let stateOptions: Array<SelectOption> = [
+  { value: 'default', label: 'Default' },
+  { value: 'hover', label: 'Hover' },
+  { value: 'focus', label: 'Focus' },
+  { value: 'active', label: 'Active' },
+  { value: 'disabled', label: 'Disabled' }
+];
+
+function parseZoomValue(raw: String): f32 {
+  if (raw == '2') {
+    return 2.0;
+  }
+  if (raw == '1.5') {
+    return 1.5;
+  }
+  return 1.0;
+}
+
+/**
+ * Shoelace-inspired interactive specimen block combining a live `Stage`,
+ * header inspection controls (`Redlines`, `Zoom`, `State`, `Code`), `Knobs`,
+ * and collapsible Zena source code.
+ */
+export class Story extends View {
+  #title: String;
+  #description: String;
+  #renderStage: (ctx: StoryContext) => TemplateInstance;
+  #knobs: Array<StoryKnob>;
+  #codeProvider: () => String;
+  #overlayTheme: Style | null;
+  #ctx: StoryContext;
+  @signal var #showCode: boolean;
+
+  new(title: String, description: String, renderStage: (ctx: StoryContext) => TemplateInstance, knobs: Array<StoryKnob> = [], code: () => String = () => '', initialShowCode: boolean = false, initialRedlines: boolean = false, overlayTheme: Style | null = systemTheme, onContextChange: ((ctx: StoryContext) => void) | null = null) : #title = title, #description = description, #renderStage = renderStage, #knobs = knobs, #codeProvider = code, #overlayTheme = overlayTheme, #ctx = new StoryContext(
+    1.0,
+    SpecimenState.Default,
+    initialRedlines,
+    onContextChange
+  ), #showCode = initialShowCode, super() {}
+
+  /** Expose the story's reactive `StoryContext` for host inspection hooks and tests. */
+  context(): StoryContext {
+    return this.#ctx;
+  }
+
+  #renderKnob(knob: StoryKnob): TemplateInstance {
+    return match (knob) {
+      case SelectKnob {label, options, getValue, setValue}: @ui Box {
+        style: knobCellStyle,
+
+        Text(label) { style: knobLabelStyle }
+        Box {
+          style: Style {
+            width: px(188.0),
+            axis: Axis.Column,
+            align: Align.Stretch
+          },
+
+          $(new Select(
+            options,
+            getValue(),
+            'Choose...',
+            (v) => {
+              setValue(v);
+            },
+            ControlSize.Sm,
+            false,
+            false,
+            label,
+            null,
+            this.#overlayTheme
+          ))
+        }
+      }
+      case SwitchKnob {label, getValue, setValue}: @ui Box {
+        style: knobCellStyle,
+
+        Text(label) { style: knobLabelStyle }
+        $(new Switch(
+          getValue(),
+          label,
+          (checked) => {
+            setValue(checked);
+          },
+          ControlSize.Sm
+        ))
+      }
+      case SliderKnob {label, min, max, step, getValue, setValue}: @ui Box {
+        style: Style {
+          axis: Axis.Column,
+          align: Align.Stretch,
+          gap: 4.0,
+          width: px(188.0),
+          shrink: 0.0
+        },
+
+        $(new Slider(
+          getValue(),
+          min,
+          max,
+          false,
+          min,
+          max,
+          step,
+          0,
+          false,
+          2,
+          true,
+          label,
+          (v) => {
+            setValue(v);
+          },
+          null,
+          null,
+          null,
+          ControlSize.Sm
+        ))
+      }
+      case TextKnob {label, placeholder, getValue, setValue}: @ui Box {
+        style: knobCellStyle,
+
+        Text(label) { style: knobLabelStyle }
+        Box {
+          style: Style {
+            width: px(188.0),
+            axis: Axis.Column,
+            align: Align.Stretch
+          },
+
+          $(new TextInputView(
+            getValue(),
+            placeholder,
+            (v) => {
+              setValue(v);
+            },
+            null,
+            null,
+            null,
+            ControlSize.Sm
+          ))
+        }
+      }
+    };
+  }
+
+  #renderKnobsPane(): TemplateInstance | null {
+    if (this.#knobs.length == 0) {
+      return null;
+    }
+    let items = this.#knobs.map((k) => this.#renderKnob(k));
+    return @ui Box {
+      style: storyKnobsBarStyle,
+      role: Role.Group,
+      ariaLabel: `${this.#title} Knobs`,
+
+      $(items)
+    };
+  }
+
+  #renderRedlineBar(): TemplateInstance | null {
+    let ctx = this.#ctx;
+    if (!ctx.redlinesEnabled
+      && ctx.zoomScale == 1.0
+      && ctx.specimenState == SpecimenState.Default) {
+      return null;
+    }
+    let modeText = `zoom=${ctx.zoomLabel()} · state=${specimenStateLabel(
+      ctx.specimenState
+    )} · redlines=${if (ctx.redlinesEnabled) 'on' else 'off'}`;
+    let stateTone = if (ctx.isDisabled()) SemanticTone.Warning else SemanticTone.Accent;
+    return @ui Box {
+      style: storyRedlineBannerStyle,
+
+      Text(modeText) { style: redlineBannerTextStyle }
+      $(new Badge(
+        specimenStateLabel(ctx.specimenState),
+        stateTone,
+        BadgeVariant.Soft,
+        BadgeSize.Sm
+      ))
+    };
+  }
+
+  #renderCodePane(): TemplateInstance | null {
+    if (!this.#showCode) {
+      return null;
+    }
+    let src = this.#codeProvider();
+    if (src.isEmpty) {
+      return null;
+    }
+    return @ui Box {
+      style: storyCodeWrapStyle,
+
+      $(new CodeBlock(src, 'zena', true))
+    };
+  }
+
+  build(): TemplateInstance {
+    let ctx = this.#ctx;
+
+    return @ui Box {
+      style: storyCardStyle,
+      role: Role.Region,
+      ariaLabel: this.#title,
+
+      Box {
+        style: storyHeaderStyle,
+
+        Box {
+          style: storyTitleColStyle,
+
+          Text(this.#title) { style: storyTitleStyle }
+          Text(this.#description) { style: storyDescStyle }
+        }
+        Box {
+          style: storyControlsRowStyle,
+
+          ButtonView(
+            'Redlines',
+            () => {
+              ctx.redlinesEnabled = !ctx.redlinesEnabled;
+              ctx.notifyChanged();
+            },
+            ButtonVariant.Outline,
+            ControlSize.Sm,
+            iconMaximize
+          ) {
+            variant: $(if (ctx.redlinesEnabled) ButtonVariant.Subtle else ButtonVariant.Outline)
+          }
+          SegmentedControl(
+            zoomOptions,
+            '1',
+            [],
+            false,
+            (v) => {
+              ctx.zoomScale = parseZoomValue(v);
+              ctx.notifyChanged();
+            },
+            null,
+            ControlSize.Sm,
+            false,
+            `${this.#title} zoom`
+          ) { value: $(ctx.zoomId()) }
+          Box {
+            style: Style {
+              width: px(140.0),
+              axis: Axis.Column,
+              align: Align.Stretch
+            },
+
+            Select(
+              stateOptions,
+              'default',
+              'State',
+              (v) => {
+                ctx.specimenState = parseSpecimenState(v);
+                ctx.notifyChanged();
+              },
+              ControlSize.Sm,
+              false,
+              false,
+              `${this.#title} state`,
+              null,
+              this.#overlayTheme
+            ) { value: $(specimenStateId(ctx.specimenState)) }
+          }
+          ButtonView(
+            'Code',
+            () => {
+              this.#showCode = !this.#showCode;
+            },
+            ButtonVariant.Outline,
+            ControlSize.Sm,
+            iconCode
+          ) {
+            variant: $(if (this.#showCode) ButtonVariant.Subtle else ButtonVariant.Outline)
+          }
+        }
+      }
+      Box {
+        style: $(if (ctx.redlinesEnabled) storyStageRedlineStyle else storyStageOuterStyle),
+
+        $(this.#renderRedlineBar())
+        $(this.#renderStage(ctx))
+      }
+      $(this.#renderKnobsPane())
+      $(this.#renderCodePane())
+    };
+  }
+}

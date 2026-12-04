@@ -1,0 +1,116 @@
+/**
+ * Host-independent unit tests for `zenafx-ui-catalog` route registry,
+ * CLI flag parsing, and `CatalogState` transitions.
+ */
+
+import {Some} from 'zena:core';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {suite, test} from 'zena:test';
+import {Density} from 'zenafx-ui/tokens/density';
+import {
+  CatalogAccent,
+  CatalogPageMeta,
+  CatalogSectionKind,
+  CatalogState,
+  CatalogThemeKind,
+  accentId,
+  allCatalogPages,
+  densityId,
+  findCatalogPage,
+  pagesForSection,
+  parseCatalogArgs,
+  themeKindId,
+} from '../src/router.zena';
+
+export let tests = suite(
+  'zenafx-ui-catalog router',
+  () => {
+    test(
+      'registers Welcome, all 7 Styles pages, Components, and 5 Patterns pages',
+      () => {
+        isTrue(allCatalogPages.length >= 40);
+        equal(pagesForSection(CatalogSectionKind.Welcome).length, 1);
+        equal(pagesForSection(CatalogSectionKind.Styles).length, 7);
+        isTrue(pagesForSection(CatalogSectionKind.Components).length >= 25);
+        equal(pagesForSection(CatalogSectionKind.Patterns).length, 5);
+      }
+    );
+
+    test(
+      'resolves canonical and shorthand routes cleanly',
+      () => {
+        let colors = findCatalogPage('styles/colors');
+        isTrue(colors is Some<CatalogPageMeta>);
+        if (let Some {value} = colors) {
+          equal(value.id, 'styles/colors');
+          equal(value.title, 'Color & Surfaces');
+        }
+
+        let shortSpacing = findCatalogPage('spacing');
+        isTrue(shortSpacing is Some<CatalogPageMeta>);
+        if (let Some {value} = shortSpacing) {
+          equal(value.id, 'styles/spacing');
+        }
+
+        let missing = findCatalogPage('does/not/exist');
+        isFalse(missing is Some<CatalogPageMeta>);
+      }
+    );
+
+    test(
+      'parses CLI defaults and --route/--theme/--accent/--density flags',
+      () => {
+        let defaults = parseCatalogArgs([]);
+        equal(defaults.routeId, 'welcome');
+        isTrue(defaults.themeKind == CatalogThemeKind.System);
+        isTrue(defaults.accent == CatalogAccent.Blue);
+        isTrue(defaults.density == Density.Comfortable);
+
+        let parsed = parseCatalogArgs(
+          [
+            'ui-catalog.wasm',
+            '--route=styles/icons',
+            '--theme',
+            'dark',
+            '--accent=indigo',
+            '--density=compact'
+          ]
+        );
+        equal(parsed.routeId, 'styles/icons');
+        equal(themeKindId(parsed.themeKind), 'dark');
+        equal(accentId(parsed.accent), 'indigo');
+        equal(densityId(parsed.density), 'compact');
+
+        let shorthand = parseCatalogArgs(
+          ['elevation', '--theme=hc-dark', '--density=comfy']
+        );
+        equal(shorthand.routeId, 'styles/elevation');
+        equal(themeKindId(shorthand.themeKind), 'hc-dark');
+        equal(densityId(shorthand.density), 'comfortable');
+      }
+    );
+
+    test(
+      'CatalogState navigates and updates theme, accent, and density',
+      () => {
+        let state = new CatalogState();
+        equal(state.activePage().id, 'welcome');
+
+        isTrue(state.navigate('styles/density'));
+        equal(state.routeId, 'styles/density');
+        equal(state.activePage().title, 'Density & Motion');
+
+        isFalse(state.navigate('nonexistent'));
+        equal(state.routeId, 'styles/density');
+
+        isTrue(state.setThemeById('dark'));
+        equal(themeKindId(state.themeKind), 'dark');
+        isTrue(state.setAccentById('teal'));
+        equal(accentId(state.accent), 'teal');
+        isTrue(state.setDensityById('spacious'));
+        equal(densityId(state.density), 'spacious');
+        isFalse(state.setThemeById('unknown'));
+      }
+    );
+  }
+);

@@ -1,0 +1,335 @@
+/**
+ * Multi-component composition pattern pages for `patterns/*` routes.
+ */
+
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  Box,
+  ButtonVariant,
+  ButtonView,
+  Callout,
+  CalloutTone,
+  CodeBlock,
+  ControlSize,
+  Fieldset,
+  FieldsetVariant,
+  FormField,
+  FormFieldLayout,
+  ListItem,
+  ListView,
+  MarkdownView,
+  Orientation,
+  SemanticTone,
+  Style,
+  Switch,
+  TemplateInstance,
+  Text,
+  TextInputView,
+  ToolbarGroup,
+  ToolbarView,
+  View,
+  backgroundProp,
+  borderColorProp,
+  borderSubtle,
+  borderWidth,
+  borderWidthProp,
+  cornerRadiusProp,
+  full,
+  iconFileCode,
+  iconTerminal,
+  px,
+  radiusMd,
+  surfaceSunken,
+  systemTheme,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {CatalogPageMeta} from '../router.zena';
+import {Story, StoryContext, StoryKnob, SwitchKnob} from '../story.zena';
+import {
+  captionTextStyle,
+  catalogPageHeader,
+  pageStackStyle,
+  wrapRowStyle,
+} from '../styles.zena';
+
+let patternNotes = '# Design Specification\n\nLive `MarkdownView` composition with headings, code, and status checklist.\n\n- [x] Inheriting semantic tokens\n- [x] Single-node `TextSpan` syntax highlighting\n- [ ] Custom host integration\n';
+
+let detailItems: Array<ListItem> = [
+  new ListItem(
+    'colors',
+    'Color & Surfaces',
+    '13-stop neutral & hue ramps',
+    iconFileCode
+  ),
+  new ListItem(
+    'spacing',
+    'Spacing Scale',
+    '4px base grid tokens',
+    iconFileCode
+  ),
+  new ListItem(
+    'density',
+    'Density Presets',
+    'Compact, Comfortable, Spacious',
+    iconTerminal
+  )
+];
+
+/** Composition pattern page covering the 5 `patterns/*` catalog routes. */
+export class PatternsPage extends View {
+  #meta: CatalogPageMeta;
+  #overlayTheme: Style | null;
+  @signal var #nameInput: String = 'ZenaFX App';
+  @signal var #strictMode: boolean = true;
+  @signal var #submittedText: String = '';
+
+  new(meta: CatalogPageMeta, overlayTheme: Style | null = systemTheme) : #meta = meta, #overlayTheme = overlayTheme, super() {}
+
+  #renderPatternBody(ctx: StoryContext): TemplateInstance {
+    let id = this.#meta.id;
+    let disabled = ctx.isDisabled();
+
+    if (id == 'patterns/forms') {
+      let err: String | null = if (this.#nameInput.trim().isEmpty) {
+        'Workspace name is required';
+      } else {
+        null;
+      };
+      return @ui Fieldset(
+        'Workspace Settings',
+        'Validation and design-system toggles bound to signals.',
+        FieldsetVariant.Carded
+      ) {
+        FormField(
+          'workspaceName',
+          'Workspace Name',
+          true,
+          'Displayed in window title and command palette.',
+          err,
+          null,
+          FormFieldLayout.Vertical
+        ) {
+          Box {
+            style: Style {
+              width: px(280.0),
+              axis: Axis.Column,
+              align: Align.Stretch
+            },
+
+            TextInputView(
+              this.#nameInput,
+              'Enter workspace name...',
+              (v) => {
+                this.#nameInput = v;
+              },
+              null,
+              null,
+              null,
+              ControlSize.Md,
+              null,
+              null,
+              null,
+              null,
+              false,
+              false,
+              err != null,
+              false,
+              disabled
+            )
+          }
+        }
+        Box {
+          style: wrapRowStyle,
+
+          $(new Switch(
+            this.#strictMode,
+            'Enforce WCAG AA contrast',
+            (v) => {
+              this.#strictMode = v;
+            },
+            ControlSize.Md,
+            disabled
+          ))
+          $(new ButtonView(
+            'Validate & Save',
+            () => {
+              this.#submittedText = `Saved "${this.#nameInput}"`;
+            },
+            ButtonVariant.Solid,
+            ControlSize.Md,
+            null,
+            null,
+            false,
+            false,
+            disabled
+          ))
+          $(if (!this.#submittedText.isEmpty) {
+            new Badge(
+              this.#submittedText,
+              SemanticTone.Success,
+              BadgeVariant.Soft,
+              BadgeSize.Sm
+            );
+          } else {
+            null;
+          })
+        }
+      };
+    }
+
+    if (id == 'patterns/master-detail') {
+      return @ui Box {
+        style: Style {
+          width: full,
+          axis: Axis.Row,
+          align: Align.Stretch,
+          gap: 12.0
+        },
+
+        Box {
+          style: Style {
+            width: px(240.0),
+            padding: { all: 8.0 },
+
+            useProp(backgroundProp, surfaceSunken)
+            useProp(borderColorProp, borderSubtle)
+            useProp(borderWidthProp, borderWidth)
+            useProp(cornerRadiusProp, radiusMd)
+          },
+
+          $(new ListView(detailItems, 0.0, null))
+        }
+        Box {
+          style: Style {
+            grow: 1.0,
+            padding: { all: 12.0 },
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 8.0,
+
+            useProp(backgroundProp, surfaceSunken)
+            useProp(borderColorProp, borderSubtle)
+            useProp(borderWidthProp, borderWidth)
+            useProp(cornerRadiusProp, radiusMd)
+          },
+
+          Text('Detail Inspector Pane') { style: captionTextStyle }
+          $(new Callout(
+            'Master-Detail Coordination',
+            'SelectionModel connects the ListView sidebar to the active detail card.',
+            CalloutTone.Info
+          ))
+        }
+      };
+    }
+
+    if (id == 'patterns/editor-terminal') {
+      return @ui Box {
+        style: Style {
+          width: full,
+          axis: Axis.Column,
+          align: Align.Stretch,
+          gap: 10.0
+        },
+
+        $(new CodeBlock(
+          'function renderStatus(): void {\n  console.log(\'zenafx-render ready\');\n}',
+          'zena',
+          true
+        ))
+        $(new Callout(
+          'Console Output',
+          'Build and test output pairs cleanly below code specimens.',
+          CalloutTone.Neutral
+        ))
+      };
+    }
+
+    if (id == 'patterns/markdown-doc') {
+      return @ui MarkdownView(patternNotes);
+    }
+
+    return @ui Box {
+      style: Style {
+        width: full,
+        axis: Axis.Column,
+        align: Align.Stretch,
+        gap: 10.0
+      },
+
+      ToolbarView(Orientation.Horizontal, false, 'Pattern Actions') {
+        ToolbarGroup(Orientation.Horizontal, 6.0, 'Overlay actions') {
+          ButtonView(
+            'Command Palette (Mod+K)',
+            null,
+            ButtonVariant.Subtle,
+            ControlSize.Sm,
+            null,
+            null,
+            false,
+            false,
+            disabled
+          )
+          ButtonView(
+            'Inspect Overlays',
+            null,
+            ButtonVariant.Outline,
+            ControlSize.Sm,
+            null,
+            null,
+            false,
+            false,
+            disabled
+          )
+        }
+      }
+      $(new Callout(
+        'Overlay Coordination',
+        'Anchored Popovers, Dialogs, and CommandPalette share ThemeProvider tokens.',
+        CalloutTone.Success
+      ))
+    };
+  }
+
+  build(): TemplateInstance {
+    let knobs: Array<StoryKnob> = [
+      new SwitchKnob(
+        'strict',
+        'Strict Validation',
+        () => this.#strictMode,
+        (v) => {
+          this.#strictMode = v;
+        }
+      )
+    ];
+
+    let story = new Story(
+      this.#meta.title,
+      this.#meta.summary,
+      (ctx: StoryContext) => this.#renderPatternBody(ctx),
+      knobs,
+      () => `// Pattern: ${this.#meta.id}\n// Combines zenafx-ui tokens, controls, and layout views.`,
+      false,
+      false,
+      this.#overlayTheme
+    );
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'PATTERNS',
+        this.#meta.title,
+        this.#meta.summary,
+        'Composition'
+      ))
+      $(story)
+    };
+  }
+}

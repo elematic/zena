@@ -1,0 +1,515 @@
+/**
+ * Left navigation sidebar for `zenafx-ui-catalog` with expandable sections,
+ * grouped component categories, and live route search filtering.
+ */
+
+import {GrowableArray} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Answer,
+  Axis,
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  Box,
+  ControlSize,
+  Cursor,
+  Icon,
+  IconDef,
+  IconSize,
+  Justify,
+  Length,
+  Role,
+  ScrollAxis,
+  ScrollView,
+  SearchInput,
+  SemanticTone,
+  Style,
+  TemplateInstance,
+  Text,
+  TextOverflow,
+  View,
+  When,
+  WhiteSpace,
+  accentFillSoft,
+  accentStrokeSubtle,
+  accentText,
+  borderColorProp,
+  borderSubtle,
+  borderWidth,
+  borderWidthProp,
+  backgroundProp,
+  cornerRadiusProp,
+  defaultFontMono,
+  fontSizeSm,
+  fontSizeXs,
+  full,
+  hovered,
+  iconChevronDown,
+  iconChevronRight,
+  iconColumns,
+  iconHome,
+  iconLayoutGrid,
+  iconSparkles,
+  itemBgHover,
+  px,
+  radiusMd,
+  radiusSm,
+  surfaceChrome,
+  textColorProp,
+  textMuted,
+  textPrimary,
+  textSecondary,
+  textSizeProp,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {
+  CatalogPageMeta,
+  CatalogSectionKind,
+  CatalogState,
+  allCatalogPages,
+  pagesForSection,
+  sectionLabel,
+} from './router.zena';
+
+let sidebarRootStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { all: 12.0 },
+  gap: 10.0,
+  borderWidths: { right: 1.0 },
+
+  useProp(backgroundProp, surfaceChrome)
+  useProp(borderColorProp, borderSubtle)
+};
+
+let navScrollWrapStyle = Style {
+  width: full,
+  grow: 1.0,
+  minHeight: px(0.0),
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let navScrollAreaStyle = Style { width: full, grow: 1.0, minHeight: px(0.0) };
+
+let navListStackStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 2.0,
+  padding: { right: 10.0, bottom: 12.0 }
+};
+
+let sectionHeaderStyle = Style {
+  width: full,
+  minHeight: px(30.0),
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  padding: { x: 8.0, y: 5.0 },
+  gap: 6.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  shrink: 0.0,
+
+  useProp(cornerRadiusProp, radiusSm)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+  }
+};
+
+let sectionHeaderLeftStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 6.0,
+  grow: 1.0,
+  minWidth: px(0.0)
+};
+
+let sectionTitleTextStyle = Style {
+  fontWeight: 600,
+  whiteSpace: WhiteSpace.NoWrap,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let groupLabelStyle = Style {
+  fontWeight: 600,
+  fontFamily: defaultFontMono,
+  padding: { left: 12.0, top: 8.0, bottom: 2.0 },
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let navItemIdleStyle = Style {
+  width: full,
+  minHeight: px(28.0),
+  axis: Axis.Row,
+  align: Align.Center,
+  padding: { left: 14.0, right: 8.0, top: 5.0, bottom: 5.0 },
+  gap: 8.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  shrink: 0.0,
+
+  useProp(cornerRadiusProp, radiusMd)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+  }
+};
+
+let navItemActiveStyle = Style {
+  width: full,
+  minHeight: px(28.0),
+  axis: Axis.Row,
+  align: Align.Center,
+  padding: { left: 14.0, right: 8.0, top: 5.0, bottom: 5.0 },
+  gap: 8.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  shrink: 0.0,
+
+  useProp(backgroundProp, accentFillSoft)
+  useProp(borderColorProp, accentStrokeSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+};
+
+let navItemTextIdleStyle = Style {
+  fontWeight: 400,
+  whiteSpace: WhiteSpace.NoWrap,
+  textOverflow: TextOverflow.Ellipsis,
+  grow: 1.0,
+  minWidth: px(0.0),
+
+  useProp(textColorProp, textSecondary)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let navItemTextActiveStyle = Style {
+  fontWeight: 600,
+  whiteSpace: WhiteSpace.NoWrap,
+  textOverflow: TextOverflow.Ellipsis,
+  grow: 1.0,
+  minWidth: px(0.0),
+
+  useProp(textColorProp, accentText)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let emptySearchStyle = Style {
+  padding: { x: 10.0, y: 12.0 },
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+function matchesPageQuery(page: CatalogPageMeta, query: String): boolean {
+  let q = query.trim().toLowerCase();
+  if (q.isEmpty) {
+    return true;
+  }
+  return page.title.toLowerCase().contains(q)
+    || page.group.toLowerCase().contains(q)
+    || page.summary.toLowerCase().contains(q)
+    || page.id.toLowerCase().contains(q);
+}
+
+final class CatalogNavRow extends View {
+  #state: CatalogState;
+  #page: CatalogPageMeta;
+  #leadingIcon: IconDef | null;
+  #onSelect: (pageId: String) => void;
+
+  new(state: CatalogState, page: CatalogPageMeta, leadingIcon: IconDef | null, onSelect: (pageId: String) => void) : #state = state, #page = page, #leadingIcon = leadingIcon, #onSelect = onSelect, super() {}
+
+  #rowStyle(): Style {
+    return if (this.#state.routeId == this.#page.id) {
+      navItemActiveStyle;
+    } else {
+      navItemIdleStyle;
+    };
+  }
+
+  #labelStyle(): Style {
+    return if (this.#state.routeId == this.#page.id) {
+      navItemTextActiveStyle;
+    } else {
+      navItemTextIdleStyle;
+    };
+  }
+
+  build(): TemplateInstance {
+    let iconNode = if (this.#leadingIcon != null) {
+      new Icon(this.#leadingIcon, IconSize.Sm);
+    } else {
+      null;
+    };
+    return @ui Box {
+      style: $(this.#rowStyle()),
+      role: Role.Button,
+      ariaLabel: this.#page.title,
+      onUp: () => {
+        this.#onSelect(this.#page.id);
+      },
+
+      $(iconNode)
+      Text(this.#page.title) { style: $(this.#labelStyle()) }
+    };
+  }
+}
+
+final class CatalogGroupLabel extends View {
+  #label: String;
+
+  new(label: String) : #label = label, super() {}
+
+  build(): TemplateInstance {
+    return @ui Text(this.#label) { style: groupLabelStyle };
+  }
+}
+
+final class CatalogNavBody extends View {
+  #state: CatalogState;
+  #query: () => String;
+  #onSelect: (pageId: String) => void;
+  @signal var #stylesOpen: boolean = true;
+  @signal var #componentsOpen: boolean = true;
+  @signal var #patternsOpen: boolean = true;
+
+  new(state: CatalogState, query: () => String, onSelect: (pageId: String) => void) : #state = state, #query = query, #onSelect = onSelect, super() {}
+
+  #renderSection(kind: CatalogSectionKind, icon: IconDef, open: boolean, toggle: () => void, grouped: boolean): TemplateInstance {
+    let pages = pagesForSection(kind);
+    let chevron = if (open) iconChevronDown else iconChevronRight;
+    let countText = `${pages.length}`;
+    var children: Array<View> = [];
+    if (open) {
+      let rows = new GrowableArray<View>();
+      var lastGroup = '';
+      for (let page in pages) {
+        if (grouped && page.group != lastGroup) {
+          lastGroup = page.group;
+          rows.push(new CatalogGroupLabel(lastGroup));
+        }
+        rows.push(new CatalogNavRow(this.#state, page, null, this.#onSelect));
+      }
+      children = rows.toArray();
+    }
+
+    return @ui Box {
+      style: Style {
+        width: full,
+        axis: Axis.Column,
+        align: Align.Stretch,
+        gap: 2.0,
+        padding: { top: 4.0 },
+        shrink: 0.0
+      },
+
+      Box {
+        style: sectionHeaderStyle,
+        role: Role.Button,
+        ariaLabel: `Toggle ${sectionLabel(kind)}`,
+        onUp: () => {
+          toggle();
+        },
+
+        Box {
+          style: sectionHeaderLeftStyle,
+
+          $(new Icon(chevron, IconSize.Xs))
+          $(new Icon(icon, IconSize.Sm))
+          Text(sectionLabel(kind)) { style: sectionTitleTextStyle }
+        }
+        $(new Badge(
+          countText,
+          SemanticTone.Neutral,
+          BadgeVariant.Soft,
+          BadgeSize.Sm
+        ))
+      }
+      $(children)
+    };
+  }
+
+  #renderFilteredResults(query: String): TemplateInstance {
+    let rows = new GrowableArray<View>();
+    var lastSection = '';
+    for (let page in allCatalogPages) {
+      if (matchesPageQuery(page, query)) {
+        let sec = sectionLabel(page.section);
+        if (sec != lastSection) {
+          lastSection = sec;
+          rows.push(new CatalogGroupLabel(sec));
+        }
+        rows.push(new CatalogNavRow(this.#state, page, null, this.#onSelect));
+      }
+    }
+    if (rows.length == 0) {
+      return @ui Text('No matching pages') { style: emptySearchStyle };
+    }
+    let items = rows.toArray();
+    return @ui Box {
+      style: navListStackStyle,
+
+      $(items)
+    };
+  }
+
+  #renderBody(): TemplateInstance {
+    let q = this.#query().trim();
+    let welcomePage = allCatalogPages[0];
+    if (!q.isEmpty) {
+      return this.#renderFilteredResults(q);
+    }
+    return @ui Box {
+      style: navListStackStyle,
+
+      $(new CatalogNavRow(this.#state, welcomePage, iconHome, this.#onSelect))
+      $(this.#renderSection(
+        CatalogSectionKind.Styles,
+        iconSparkles,
+        this.#stylesOpen,
+        () => {
+          this.#stylesOpen = !this.#stylesOpen;
+        },
+        false
+      ))
+      $(this.#renderSection(
+        CatalogSectionKind.Components,
+        iconLayoutGrid,
+        this.#componentsOpen,
+        () => {
+          this.#componentsOpen = !this.#componentsOpen;
+        },
+        true
+      ))
+      $(this.#renderSection(
+        CatalogSectionKind.Patterns,
+        iconColumns,
+        this.#patternsOpen,
+        () => {
+          this.#patternsOpen = !this.#patternsOpen;
+        },
+        false
+      ))
+    };
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style { width: full, axis: Axis.Column, align: Align.Stretch },
+
+      $(this.#renderBody())
+    };
+  }
+}
+
+/** Persistent left navigation sidebar with expandable sections and route search. */
+export class CatalogSidebar extends View {
+  #state: CatalogState;
+  #onNavigate: ((routeId: String) => void) | null;
+  @signal var #query: String = '';
+  @signal var #scrollMaxHeight: f32 = 720.0;
+  var #search: SearchInput;
+  var #navBody: CatalogNavBody;
+
+  new(state: CatalogState, onNavigate: ((routeId: String) => void) | null = null) : #state = state, #onNavigate = onNavigate, #search = new SearchInput(
+    '',
+    'Filter catalog...',
+    null,
+    null,
+    null,
+    ControlSize.Sm
+  ), #navBody = new CatalogNavBody(state, () => '', (_id) => {}), super() {
+    this.#search = new SearchInput(
+      '',
+      'Filter catalog...',
+      (v) => {
+        this.#query = v;
+      },
+      null,
+      () => {
+        this.#query = '';
+      },
+      ControlSize.Sm
+    );
+    this.#navBody = new CatalogNavBody(
+      state,
+      () => this.#query,
+      (pageId) => {
+        this.#selectPage(pageId);
+      }
+    );
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchSize(
+      1 as u32,
+      (_w, h) => {
+        if (h > 40.0 && h != this.#scrollMaxHeight) {
+          this.#scrollMaxHeight = h;
+        }
+      }
+    );
+  }
+
+  #maxScrollOpt(): Length | null {
+    return px(this.#scrollMaxHeight);
+  }
+
+  #selectPage(pageId: String): void {
+    this.#state.navigate(pageId);
+    let cb = this.#onNavigate;
+    if (cb != null) {
+      cb(pageId);
+    }
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: sidebarRootStyle,
+      role: Role.Navigation,
+      ariaLabel: 'Catalog Navigation',
+
+      Box {
+        style: Style {
+          width: full,
+          axis: Axis.Column,
+          align: Align.Stretch,
+          shrink: 0.0
+        },
+
+        $(this.#search)
+      }
+      Box {
+        style: navScrollWrapStyle,
+
+        ScrollView(
+          ScrollAxis.Vertical,
+          px(720.0),
+          null,
+          null,
+          Role.Region,
+          'Navigation List',
+          navScrollAreaStyle
+        ) {
+          maxHeight: $(this.#maxScrollOpt()),
+
+          $(this.#navBody)
+        }
+      }
+    };
+  }
+}

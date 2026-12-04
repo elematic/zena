@@ -1,0 +1,376 @@
+/**
+ * Styles / Radii, Borders & Strokes page (`styles/radii`).
+ */
+
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  Box,
+  Color,
+  FlexWrap,
+  Justify,
+  Overflow,
+  PropertyKey,
+  SelectOption,
+  SemanticTone,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  accentFillSoft,
+  accentFillSolid,
+  accentStrokeStrong,
+  accentStrokeSubtle,
+  accentText,
+  accentTextOnSolid,
+  backgroundProp,
+  borderColorProp,
+  borderDefault,
+  borderFocus,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  borderWidthProp,
+  cornerRadiusProp,
+  dangerStrokeStrong,
+  defaultFontMono,
+  fontSizeSm,
+  fontSizeXs,
+  full,
+  hairlineBorderStyle,
+  px,
+  radiusFull,
+  radiusLg,
+  radiusMd,
+  radiusSm,
+  radiusXl,
+  successStrokeStrong,
+  surfaceChrome,
+  surfaceRaised,
+  surfaceSunken,
+  systemTheme,
+  textColorProp,
+  textPrimary,
+  textSecondary,
+  textSizeProp,
+  ui,
+  useProp,
+  warningStrokeStrong,
+} from 'zenafx-ui';
+import {
+  SelectKnob,
+  SliderKnob,
+  Story,
+  StoryContext,
+  StoryKnob,
+} from '../story.zena';
+import {
+  captionTextStyle,
+  catalogPageHeader,
+  monoReadoutStyle,
+  pageStackStyle,
+  tokenSectionCard,
+  wrapRowStyle,
+} from '../styles.zena';
+
+let radiusOptions: Array<SelectOption> = [
+  { value: 'radiusSm', label: 'radiusSm (4px)' },
+  { value: 'radiusMd', label: 'radiusMd (6px)' },
+  { value: 'radiusLg', label: 'radiusLg (8px)' },
+  { value: 'radiusXl', label: 'radiusXl (12px)' },
+  { value: 'radiusFull', label: 'radiusFull (pill)' }
+];
+
+let borderTokenOptions: Array<SelectOption> = [
+  { value: 'borderSubtle', label: 'borderSubtle' },
+  { value: 'borderDefault', label: 'borderDefault' },
+  { value: 'borderStrong', label: 'borderStrong' },
+  { value: 'accentStrokeStrong', label: 'accentStrokeStrong' },
+  { value: 'borderFocus', label: 'borderFocus' }
+];
+
+function radiusPropById(id: String) {
+  if (id == 'radiusSm') {
+    return radiusSm;
+  }
+  if (id == 'radiusMd') {
+    return radiusMd;
+  }
+  if (id == 'radiusXl') {
+    return radiusXl;
+  }
+  if (id == 'radiusFull') {
+    return radiusFull;
+  }
+  return radiusLg;
+}
+
+function borderPropById(id: String) {
+  if (id == 'borderSubtle') {
+    return borderSubtle;
+  }
+  if (id == 'borderStrong') {
+    return borderStrong;
+  }
+  if (id == 'accentStrokeStrong') {
+    return accentStrokeStrong;
+  }
+  if (id == 'borderFocus') {
+    return borderFocus;
+  }
+  return borderDefault;
+}
+
+/** Corner radii, hairline border widths, and semantic stroke tokens page. */
+export class RadiiPage extends View {
+  #overlayTheme: Style | null;
+  @signal var #radiusToken: String = 'radiusLg';
+  @signal var #borderToken: String = 'accentStrokeStrong';
+  @signal var #strokePx: f64 = 1.5;
+
+  new(overlayTheme: Style | null = systemTheme) : #overlayTheme = overlayTheme, super() {}
+
+  #radiusCard(label: String, pxLabel: String, radiusProp: PropertyKey<f32>): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        minWidth: px(152.0),
+        grow: 1.0,
+        padding: { all: 14.0 },
+        axis: Axis.Column,
+        align: Align.Center,
+        gap: 6.0,
+
+        useProp(backgroundProp, surfaceSunken)
+        useProp(borderColorProp, borderDefault)
+        useProp(borderWidthProp, borderWidth)
+        useProp(cornerRadiusProp, radiusProp)
+      },
+
+      Text(label) {
+        style: Style {
+          fontFamily: defaultFontMono,
+          fontWeight: 600,
+
+          useProp(textColorProp, textPrimary)
+          useProp(textSizeProp, fontSizeSm)
+        }
+      }
+      $(new Badge(
+        pxLabel,
+        SemanticTone.Accent,
+        BadgeVariant.Soft,
+        BadgeSize.Sm
+      ))
+    };
+  }
+
+  #strokeTile(name: String, strokeProp: PropertyKey<Color>, widthPx: f32): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        grow: 1.0,
+        minWidth: px(170.0),
+        padding: { x: 12.0, y: 10.0 },
+        borderWidths: { all: widthPx },
+        axis: Axis.Column,
+        align: Align.Start,
+        gap: 4.0,
+
+        useProp(backgroundProp, surfaceRaised)
+        useProp(borderColorProp, strokeProp)
+        useProp(cornerRadiusProp, radiusMd)
+      },
+
+      Text(name) {
+        style: Style {
+          fontFamily: defaultFontMono,
+          fontWeight: 600,
+
+          useProp(textColorProp, textPrimary)
+          useProp(textSizeProp, fontSizeXs)
+        }
+      }
+      Text(`${widthPx}px border`) { style: captionTextStyle }
+    };
+  }
+
+  #buildRadiiStory(): Story {
+    let knobs: Array<StoryKnob> = [
+      new SelectKnob(
+        'radius',
+        'Radius Token',
+        radiusOptions,
+        () => this.#radiusToken,
+        (v) => {
+          this.#radiusToken = v;
+        }
+      ),
+      new SelectKnob(
+        'border',
+        'Border Color',
+        borderTokenOptions,
+        () => this.#borderToken,
+        (v) => {
+          this.#borderToken = v;
+        }
+      ),
+      new SliderKnob(
+        'width',
+        'Border Width (px)',
+        1.0,
+        4.0,
+        0.5,
+        () => this.#strokePx,
+        (v) => {
+          this.#strokePx = v;
+        }
+      )
+    ];
+
+    return new Story(
+      'Corner Radius & Stroke Inspector',
+      'Combine named radius tokens with semantic stroke colors and border widths.',
+      (_ctx: StoryContext) => {
+        let rProp = radiusPropById(this.#radiusToken);
+        let bProp = borderPropById(this.#borderToken);
+        let bw = this.#strokePx as f32;
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Row,
+            align: Align.Center,
+            justify: Justify.SpaceBetween,
+            flexWrap: FlexWrap.Wrap,
+            gap: 12.0,
+            padding: { x: 18.0, y: 16.0 },
+            borderWidths: { all: bw },
+
+            useProp(backgroundProp, accentFillSoft)
+            useProp(borderColorProp, bProp)
+            useProp(cornerRadiusProp, rProp)
+          },
+
+          Text(`${this.#radiusToken} · ${this.#borderToken}`) {
+            style: Style {
+              fontFamily: defaultFontMono,
+              fontWeight: 600,
+
+              useProp(textColorProp, accentText)
+              useProp(textSizeProp, fontSizeSm)
+            }
+          }
+          Box {
+            style: Style {
+              padding: { x: 10.0, y: 5.0 },
+
+              useProp(backgroundProp, accentFillSolid)
+              useProp(cornerRadiusProp, rProp)
+            },
+
+            Text('Nested Radius') {
+              style: Style {
+                fontWeight: 600,
+
+                useProp(textColorProp, accentTextOnSolid)
+                useProp(textSizeProp, fontSizeXs)
+              }
+            }
+          }
+        };
+      },
+      knobs,
+      () => `Style {\n  borderWidths: { all: ${this.#strokePx} },\n\n  useProp(borderColorProp, ${this.#borderToken})\n  useProp(cornerRadiusProp, ${this.#radiusToken})\n}`,
+      false,
+      false,
+      this.#overlayTheme
+    );
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'STYLES / RADII, BORDERS & STROKES',
+        'Radii, Borders & Strokes',
+        'Named corner radius scale, asymmetric corner rounding, hairline strokes, and semantic border tokens.'
+      ))
+      $(this.#buildRadiiStory())
+      $(tokenSectionCard(
+        'Corner Radius Scale',
+        'Scaled by ThemeOptions.radiusScale (default 1.0) across small controls, inputs, cards, dialogs, and pills.',
+        () => @ui Box {
+          style: wrapRowStyle,
+
+          $(this.#radiusCard('radiusSm', '4px', radiusSm))
+          $(this.#radiusCard('radiusMd', '6px', radiusMd))
+          $(this.#radiusCard('radiusLg', '8px', radiusLg))
+          $(this.#radiusCard('radiusXl', '12px', radiusXl))
+          $(this.#radiusCard('radiusFull', '9999px', radiusFull))
+        }
+      ))
+      $(tokenSectionCard(
+        'Semantic Borders & Asymmetric Corners',
+        'Hairline borderWidth (1px / 1.5px high-contrast), semantic strokes, and per-edge border/radius specimens.',
+        () => @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 12.0
+          },
+
+          Box {
+            style: wrapRowStyle,
+
+            $(this.#strokeTile('borderSubtle', borderSubtle, 1.0))
+            $(this.#strokeTile('borderDefault', borderDefault, 1.0))
+            $(this.#strokeTile('borderStrong', borderStrong, 1.5))
+            $(this.#strokeTile('accentStrokeSubtle', accentStrokeSubtle, 1.5))
+            $(this.#strokeTile('successStrokeStrong', successStrokeStrong, 1.5))
+            $(this.#strokeTile('warningStrokeStrong', warningStrokeStrong, 1.5))
+            $(this.#strokeTile('dangerStrokeStrong', dangerStrokeStrong, 1.5))
+          }
+          Box {
+            style: wrapRowStyle,
+
+            Box {
+              style: Style {
+                ...hairlineBorderStyle,
+                padding: { x: 14.0, y: 10.0 },
+
+                useProp(backgroundProp, surfaceChrome)
+                useProp(cornerRadiusProp, radiusMd)
+              },
+
+              Text('hairlineBorderStyle') { style: monoReadoutStyle }
+            }
+            Box {
+              style: Style {
+                padding: { x: 14.0, y: 10.0 },
+                borderWidths: { top: 2.0, right: 1.0, bottom: 3.0, left: 4.0 },
+                cornerRadii: {
+                  topLeft: 14.0,
+                  topRight: 4.0,
+                  bottomRight: 14.0,
+                  bottomLeft: 2.0
+                },
+                overflow: Overflow.Clip,
+
+                useProp(backgroundProp, surfaceSunken)
+                useProp(borderColorProp, accentStrokeStrong)
+              },
+
+              Text(
+                'Asymmetric borderWidths + cornerRadii'
+              ) { style: monoReadoutStyle }
+            }
+          }
+        }
+      ))
+    };
+  }
+}
