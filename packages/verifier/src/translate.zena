@@ -39,6 +39,7 @@ import {
   IrBody,
   IrCallSite,
   IrRecordReadSite,
+  IrSources,
   IrClauseCheck,
   IrOp,
   IrRefFunc,
@@ -287,6 +288,12 @@ final class CalleeView {
   immutable: (field: WasmField) => Term;
   /** The caller's array of the records' fields of a name and a width. */
   record: (key: String, width: i32) => Term;
+  /**
+   * Hands the caller a field read of the callee's clauses, for the
+   * caller's report: the read's source node, in the callee, and its
+   * value, which is over the caller's terms.
+   */
+  noteRead: (node: Node, value: Term) => void;
 
   new(
     this.terms,
@@ -297,6 +304,7 @@ final class CalleeView {
     this.heapAfter,
     this.immutable,
     this.record,
+    this.noteRead,
   );
 }
 
@@ -389,16 +397,46 @@ function fieldGiven(declaration: MethodDefinition, index: i32): String | null {
  * from a variable or `this`: `counter.count`, `this.#item.count`. Null
  * for any other expression.
  */
-function pathOf(node: Node | null): String | null {
+function pathOf(node: Node | null, roots: HashMap<String, String> | null = null): String | null {
   if (node is Identifier) {
-    return node.name;
+    return rootIn(roots, node.name);
   }
   if (node is ThisExpression) {
-    return 'this';
+    return rootIn(roots, 'this');
   }
   if (node is MemberExpression && !node.isSymbolAccess && !node.optional) {
-    let object = pathOf(node.object);
+    let object = pathOf(node.object, roots);
     return if (object == null) null else `${object}.${node.property.name}`;
+  }
+  return null;
+}
+
+/**
+ * The name the source gives `value` in the body `sources` is of: the
+ * first variable that holds it, or `this` when it is a method's
+ * receiver, which lowering records no name for.
+ */
+function nameIn(sources: IrSources, value: i32, isReceiver: boolean): String | null {
+  if (let (true, variables) = sources.names.get(value)) {
+    if (variables.length > 0) {
+      return variables[0].name;
+    }
+  }
+  return if (isReceiver) 'this' else null;
+}
+
+/**
+ * What a path that starts at `name` starts with in a report. `roots`
+ * is given for a path in a callee's clause: the callee's names for its
+ * parameters, each with how the caller writes the argument. A name it
+ * does not hold has no spelling in the caller, and gives null.
+ */
+function rootIn(roots: HashMap<String, String> | null, name: String): String | null {
+  if (roots == null) {
+    return name;
+  }
+  if (let (true, written) = roots.get(name)) {
+    return written;
   }
   return null;
 }
@@ -1717,11 +1755,22 @@ final class Translator {
       return returned;
     }
     let bound = new HashMap<i32, Term>();
+    // The callee's name for each parameter, with how this body writes
+    // the argument, for the reads of the callee's clauses a report
+    // shows: `this.count` in `increment`'s clause is `counter.count`
+    // at the call `counter.increment()`.
+    let written = new HashMap<String, String>();
+    let calleeHasReceiver = callee.classType != null && !callee.isStatic;
     for (var index = 0; index < count; index += 1) {
       let argument = arguments[index];
       let width = termWidth(body.resultType(argument));
       if (width != 0 && width == termWidth(calleeBody.resultType(parameters[index]))) {
         bound[parameters[index]] = this.#termOf(argument);
+        let theirs = nameIn(calleeSources, parameters[index], index == 0 && calleeHasReceiver);
+        let ours = this.#nameOf(argument);
+        if (theirs != null && ours != null) {
+          written[theirs] = ours;
+        }
       }
     }
     // The block every return goes to holds the first `ensures` check,
@@ -1752,6 +1801,12 @@ final class Translator {
       this.#heapByField(),
       (field) => this.#immutableArray(field),
       (key, width) => this.#recordArray(key, width),
+      (node, value) => {
+        let text = pathOf(node, written);
+        if (text != null) {
+          this.#keepRead(text, value);
+        }
+      },
     );
     let seen = new Translator(calleeBody, null, view);
     seen.run();
@@ -2092,11 +2147,40 @@ final class Translator {
 
   /** `#noteRead` for a read whose source node is `node`. */
   #noteReadAt(node: Node | null, value: Term): void {
-    if (this.#view != null || !(node is MemberExpression) || !this.#isOfCallState(value)) {
+    if (!(node is MemberExpression)) {
+      return;
+    }
+    let view = this.#view;
+    if (view != null) {
+      // A read in a callee's clause is the caller's to report, in the
+      // caller's names.
+      view.noteRead(node, value);
       return;
     }
     let text = pathOf(node);
-    if (text == null) {
+    if (text != null) {
+      this.#keepRead(text, value);
+    }
+  }
+
+  /**
+   * How the source names a value of this body: a variable that holds
+   * it, or `this` for a method's receiver. Null for a value with no
+   * name of its own, such as one read out of a field.
+   */
+  #nameOf(value: i32): String | null {
+    let sources = this.#body.sources;
+    if (sources == null) {
+      return null;
+    }
+    let parameters = this.#body.blocks[0].params;
+    let isReceiver = this.#hasReceiver && parameters.length > 0 && parameters[0] == value;
+    return nameIn(sources, value, isReceiver);
+  }
+
+  /** Keeps a read written `text` for reports, when its value is the field's as the function was called. */
+  #keepRead(text: String, value: Term): void {
+    if (!this.#isOfCallState(value)) {
       return;
     }
     let reads = this.#result.reads;

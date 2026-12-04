@@ -301,6 +301,15 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   count, and does not know that an object like that exists. A
   `requires` clause that rules the state out lets the proof go through.
 
+  A callee's `requires` that fails at a call for the state of an object
+  the function was handed is reported the same way, in the caller's
+  names. For `take(): i32 requires (this.#held != 0 && this.#lent == 0)`
+  called as `slot.take()` on a parameter:
+
+  ```
+  takesFromAnother: the call of 'Slot.take': 'requires (this.#held != 0 && this.#lent == 0)' is not proved. It fails when the function is called with slot.#held = 0, slot.#lent = 1. Nothing the verifier knows rules that out.
+  ```
+
 ## What it does not know
 
 Each of these is a value the verifier treats as unknown, so a clause

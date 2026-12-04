@@ -166,9 +166,16 @@ the arguments (`example`), a failure's result holds:
   `holder.item.count`. The text is the source's, so a private field
   reads `this.#held` and not as the struct names it. A read after a
   write, after a call, or in a loop is of another array and is not
-  kept: the report would call a later value the one at the call. A read
-  inside a callee's clause is not kept either, since its path is in the
-  callee's names.
+  kept: the report would call a later value the one at the call.
+- **The same for a read in a callee's clause**, written as the caller
+  writes it. The clause's path starts at one of the callee's names for
+  its parameters, `this` among them. `#readClauses` pairs each with the
+  caller's name for the argument (`#nameOf`: a variable that holds the
+  value, or `this`), and the view hands each read back to the caller
+  (`CalleeView.noteRead`), which spells the path from the caller's
+  name: `this.#held` in `take`'s clause is `slot.#held` at
+  `slot.take()`. An argument with no name of its own, such as one read
+  out of a field, gives its reads no spelling, and they are not kept.
 - **Which parameters have to be one object** (`sameObjects`). The
   solver makes two references equal as freely as not. So after an
   answer, `Verifier.#ask` looks for another with every object
