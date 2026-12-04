@@ -59,6 +59,12 @@ const SELECTION: Color = Color {
 const PRESS_AGAIN_WITHIN_MS: f64 = 500.0;
 const PRESS_AGAIN_NEAR: f32 = 4.0;
 
+const INSPECT_MARGIN: Color = Color {
+    r: 0.96,
+    g: 0.62,
+    b: 0.04,
+    a: 0.24,
+};
 const INSPECT_CONTENT: Color = Color {
     r: 0.24,
     g: 0.56,
@@ -77,6 +83,50 @@ const INSPECT_OUTLINE: Color = Color {
     b: 0.95,
     a: 0.95,
 };
+const INSPECT_SELECTED_OUTLINE: Color = Color {
+    r: 0.55,
+    g: 0.36,
+    b: 0.96,
+    a: 0.95,
+};
+const INSPECT_MEASURE: Color = Color {
+    r: 0.94,
+    g: 0.24,
+    b: 0.44,
+    a: 0.96,
+};
+const INSPECT_BADGE_BG: Color = Color {
+    r: 0.11,
+    g: 0.13,
+    b: 0.17,
+    a: 0.92,
+};
+const INSPECT_BADGE_FG: Color = Color {
+    r: 0.97,
+    g: 0.98,
+    b: 1.0,
+    a: 1.0,
+};
+
+/// Active DevTools element picker and measurement overlay state.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct InspectOverlayState {
+    pub hovered: Option<u32>,
+    pub selected: Option<u32>,
+    pub measure: bool,
+}
+
+/// One pixel-distance measurement line between two inspected boxes or a box and
+/// its parent/viewport.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct MeasureGuide {
+    pub start_x: f32,
+    pub start_y: f32,
+    pub end_x: f32,
+    pub end_y: f32,
+    pub distance: f32,
+    pub horizontal: bool,
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn now_ms() -> f64 {
@@ -624,7 +674,8 @@ pub struct RenderCore {
     pending_events: Vec<CoreEvent>,
     draw_hover: Option<Option<u32>>,
     last_draw_stats: DrawStats,
-    inspect_highlight: Option<u32>,
+    inspect: InspectOverlayState,
+    inspect_label_runs: Vec<u32>,
     images: HashMap<u32, DecodedImage>,
     next_image_id: u32,
     svg_cache: HashMap<String, Arc<BezPath>>,
@@ -700,19 +751,33 @@ impl RenderCore {
     }
 
     pub fn inspect_highlight(&self) -> Option<u32> {
-        self.inspect_highlight
+        self.inspect.hovered.or(self.inspect.selected)
+    }
+
+    pub fn inspect_state(&self) -> InspectOverlayState {
+        self.inspect
+    }
+
+    /// Update DevTools hover/selected highlight and measurement guide state.
+    /// Returns whether the inspect overlay changed.
+    pub fn set_inspect_state(&mut self, state: InspectOverlayState) -> bool {
+        if self.inspect == state {
+            return false;
+        }
+        self.inspect = state;
+        self.dirty = true;
+        true
     }
 
     /// Highlight render node `id` with a translucent DevTools box-model overlay
-    /// (content rect, padding bands, and outline) on the next paint. Returns
+    /// (margin, padding, content rect, and outline) on the next paint. Returns
     /// whether the highlighted node changed.
     pub fn set_inspect_highlight(&mut self, id: Option<u32>) -> bool {
-        if self.inspect_highlight == id {
-            return false;
-        }
-        self.inspect_highlight = id;
-        self.dirty = true;
-        true
+        self.set_inspect_state(InspectOverlayState {
+            hovered: id,
+            selected: None,
+            measure: false,
+        })
     }
 
     /// Hit-test a point in window coordinates against the last painted tree.
@@ -791,13 +856,7 @@ impl RenderCore {
     /// Inspect a single render node's box model, layout, and interaction state.
     pub fn inspect_node(&self, id: u32) -> Option<RenderNodeInspect> {
         let node = self.nodes.get(&id)?;
-        let kind = match (&node.style, node.layout) {
-            (NodeStyle::Text(_), _) => "text",
-            (NodeStyle::Vector(_), _) => "vector",
-            (NodeStyle::Image(_), _) => "image",
-            (_, Layout::Flow(_)) => "flow",
-            _ => "box",
-        };
+        let kind = node_kind_label(node);
         let text = match &node.style {
             NodeStyle::Text(tc) => Some(tc.content.clone()),
             _ if node.layout.flow().is_some() && !node.joined.is_empty() => {
@@ -875,7 +934,7 @@ impl RenderCore {
         self.selecting = None;
         self.selected_before = None;
         self.inside = false;
-        self.inspect_highlight = None;
+        self.inspect = InspectOverlayState::default();
         self.pending_events.clear();
         self.draw_hover = None;
         self.solves = 0;
@@ -2006,6 +2065,10 @@ impl RenderCore {
     /// caused by layout moving boxes under a stationary pointer, queueing them
     /// for [`RenderCore::take_events`].
     pub fn draw(&mut self, available: Size, text: &mut TextEngine) -> Vec<Command> {
+        for run_id in self.inspect_label_runs.drain(..) {
+            text.release_run(run_id);
+        }
+
         let has_root = self.root.is_some_and(|r| self.nodes.contains_key(&r));
         let overlays = self.sorted_overlays();
         if !has_root && overlays.is_empty() {
@@ -2272,11 +2335,7 @@ impl RenderCore {
             );
         }
 
-        if let Some(hid) = self.inspect_highlight
-            && let (Some(&rect), Some(node)) = (self.rects.get(&hid), self.nodes.get(&hid))
-        {
-            emit_inspect_overlay(&mut commands, rect, node.own_box.padding);
-        }
+        self.emit_active_inspect_overlays(available, text, &mut commands);
 
         let mut quads: u32 = 0;
         let mut glyph_runs: u32 = 0;
@@ -3425,9 +3484,424 @@ fn plain_with_opacity(bounds: Rect, color: Color, opacity: f32) -> Command {
     })
 }
 
-/// Emit DevTools box-model quads for an inspected node: padding bands (green),
-/// content rect (blue), and crisp outer outline.
-fn emit_inspect_overlay(commands: &mut Vec<Command>, rect: Rect, padding: Edges) {
+/// Compute pixel-distance measurement guides between `from` and `to` (or
+/// between `from` and `viewport` when comparing identical boxes).
+pub fn compute_measurement_guides(
+    from: Rect,
+    to: Rect,
+    viewport: Size,
+) -> Vec<MeasureGuide> {
+    const EPS: f32 = 0.5;
+    let same = (from.x - to.x).abs() < EPS
+        && (from.y - to.y).abs() < EPS
+        && (from.width - to.width).abs() < EPS
+        && (from.height - to.height).abs() < EPS;
+    let target = if same {
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: viewport.width,
+            height: viewport.height,
+        }
+    } else {
+        to
+    };
+
+    let mut guides = Vec::new();
+    let from_in_target = contains(target, from);
+    let target_in_from = !from_in_target && contains(from, target);
+
+    if from_in_target || target_in_from {
+        let (inner, outer) = if from_in_target {
+            (from, target)
+        } else {
+            (target, from)
+        };
+        let cx = inner.x + inner.width * 0.5;
+        let cy = inner.y + inner.height * 0.5;
+        let top = (inner.y - outer.y).max(0.0);
+        let bottom = ((outer.y + outer.height) - (inner.y + inner.height)).max(0.0);
+        let left = (inner.x - outer.x).max(0.0);
+        let right = ((outer.x + outer.width) - (inner.x + inner.width)).max(0.0);
+        if top >= EPS {
+            guides.push(MeasureGuide {
+                start_x: cx,
+                start_y: outer.y,
+                end_x: cx,
+                end_y: inner.y,
+                distance: top,
+                horizontal: false,
+            });
+        }
+        if bottom >= EPS {
+            guides.push(MeasureGuide {
+                start_x: cx,
+                start_y: inner.y + inner.height,
+                end_x: cx,
+                end_y: outer.y + outer.height,
+                distance: bottom,
+                horizontal: false,
+            });
+        }
+        if left >= EPS {
+            guides.push(MeasureGuide {
+                start_x: outer.x,
+                start_y: cy,
+                end_x: inner.x,
+                end_y: cy,
+                distance: left,
+                horizontal: true,
+            });
+        }
+        if right >= EPS {
+            guides.push(MeasureGuide {
+                start_x: inner.x + inner.width,
+                start_y: cy,
+                end_x: outer.x + outer.width,
+                end_y: cy,
+                distance: right,
+                horizontal: true,
+            });
+        }
+        return guides;
+    }
+
+    let from_right = from.x + from.width;
+    let target_right = target.x + target.width;
+    let from_bottom = from.y + from.height;
+    let target_bottom = target.y + target.height;
+
+    let overlap_y0 = from.y.max(target.y);
+    let overlap_y1 = from_bottom.min(target_bottom);
+    let guide_y = if overlap_y1 > overlap_y0 {
+        (overlap_y0 + overlap_y1) * 0.5
+    } else {
+        from.y + from.height * 0.5
+    };
+
+    let overlap_x0 = from.x.max(target.x);
+    let overlap_x1 = from_right.min(target_right);
+    let guide_x = if overlap_x1 > overlap_x0 {
+        (overlap_x0 + overlap_x1) * 0.5
+    } else {
+        from.x + from.width * 0.5
+    };
+
+    let mut separated = false;
+    if target.x >= from_right + EPS {
+        separated = true;
+        guides.push(MeasureGuide {
+            start_x: from_right,
+            start_y: guide_y,
+            end_x: target.x,
+            end_y: guide_y,
+            distance: target.x - from_right,
+            horizontal: true,
+        });
+    } else if from.x >= target_right + EPS {
+        separated = true;
+        guides.push(MeasureGuide {
+            start_x: target_right,
+            start_y: guide_y,
+            end_x: from.x,
+            end_y: guide_y,
+            distance: from.x - target_right,
+            horizontal: true,
+        });
+    }
+
+    if target.y >= from_bottom + EPS {
+        separated = true;
+        guides.push(MeasureGuide {
+            start_x: guide_x,
+            start_y: from_bottom,
+            end_x: guide_x,
+            end_y: target.y,
+            distance: target.y - from_bottom,
+            horizontal: false,
+        });
+    } else if from.y >= target_bottom + EPS {
+        separated = true;
+        guides.push(MeasureGuide {
+            start_x: guide_x,
+            start_y: target_bottom,
+            end_x: guide_x,
+            end_y: from.y,
+            distance: from.y - target_bottom,
+            horizontal: false,
+        });
+    }
+
+    if !separated {
+        let dx = (target.x - from.x).abs();
+        let dy = (target.y - from.y).abs();
+        if dx >= EPS {
+            guides.push(MeasureGuide {
+                start_x: from.x.min(target.x),
+                start_y: guide_y,
+                end_x: from.x.max(target.x),
+                end_y: guide_y,
+                distance: dx,
+                horizontal: true,
+            });
+        }
+        if dy >= EPS {
+            guides.push(MeasureGuide {
+                start_x: guide_x,
+                start_y: from.y.min(target.y),
+                end_x: guide_x,
+                end_y: from.y.max(target.y),
+                distance: dy,
+                horizontal: false,
+            });
+        }
+    }
+
+    guides
+}
+
+impl RenderCore {
+    fn emit_active_inspect_overlays(
+        &mut self,
+        available: Size,
+        text: &mut TextEngine,
+        commands: &mut Vec<Command>,
+    ) {
+        let selected_id = self.inspect.selected;
+        let hovered_id = self.inspect.hovered;
+
+        if let Some(sid) = selected_id
+            && let (Some(&srect), Some(snode)) = (self.rects.get(&sid), self.nodes.get(&sid))
+        {
+            if hovered_id == Some(sid) || hovered_id.is_none() {
+                let label = format_inspect_badge(sid, snode, srect);
+                emit_inspect_box_model(
+                    commands,
+                    text,
+                    &mut self.inspect_label_runs,
+                    srect,
+                    snode.own_box.padding,
+                    snode.own_box.margin,
+                    INSPECT_SELECTED_OUTLINE,
+                    available,
+                    Some(&label),
+                );
+            } else {
+                commands.push(Command::Quad(Quad {
+                    bounds: srect,
+                    background: None,
+                    border_color: Some(INSPECT_SELECTED_OUTLINE),
+                    border_colors: None,
+                    border_width: 2.0,
+                    border_widths: None,
+                    corner_radius: 0.0,
+                    corner_radii: None,
+                    opacity: 1.0,
+                    shadow: None,
+                    outline: None,
+                }));
+            }
+        }
+
+        if let Some(hid) = hovered_id
+            && hovered_id != selected_id
+            && let (Some(&hrect), Some(hnode)) = (self.rects.get(&hid), self.nodes.get(&hid))
+        {
+            let label = format_inspect_badge(hid, hnode, hrect);
+            emit_inspect_box_model(
+                commands,
+                text,
+                &mut self.inspect_label_runs,
+                hrect,
+                hnode.own_box.padding,
+                hnode.own_box.margin,
+                INSPECT_OUTLINE,
+                available,
+                Some(&label),
+            );
+        }
+
+        if self.inspect.measure
+            && let Some(from_id) = selected_id.or(hovered_id)
+            && let Some(&from_rect) = self.rects.get(&from_id)
+        {
+            let to_rect = match (selected_id, hovered_id) {
+                (Some(sid), Some(hid)) if sid != hid => {
+                    self.rects.get(&hid).copied().unwrap_or(from_rect)
+                }
+                _ => self
+                    .nodes
+                    .get(&from_id)
+                    .and_then(|n| n.parent)
+                    .and_then(|pid| self.rects.get(&pid).copied())
+                    .unwrap_or(Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: available.width,
+                        height: available.height,
+                    }),
+            };
+            let guides = compute_measurement_guides(from_rect, to_rect, available);
+            emit_measurement_guides(
+                commands,
+                text,
+                &mut self.inspect_label_runs,
+                &guides,
+                available,
+            );
+        }
+    }
+}
+
+fn node_kind_label(node: &RenderNode) -> &'static str {
+    match (&node.style, node.layout) {
+        (NodeStyle::Text(_), _) => "text",
+        (NodeStyle::Vector(_), _) => "vector",
+        (NodeStyle::Image(_), _) => "image",
+        (_, Layout::Flow(_)) => "flow",
+        _ => "box",
+    }
+}
+
+fn format_inspect_badge(id: u32, node: &RenderNode, rect: Rect) -> String {
+    let kind = node_kind_label(node);
+    let role_prefix = node
+        .semantics
+        .as_ref()
+        .filter(|s| s.role != crate::types::Role::None)
+        .map(|s| s.role.as_aria_str());
+    let w = format_px_num(rect.width);
+    let h = format_px_num(rect.height);
+    match role_prefix {
+        Some(role) => format!("{role} #{id} ({w}x{h})"),
+        None => format!("{kind} #{id} ({w}x{h})"),
+    }
+}
+
+fn format_px_num(v: f32) -> String {
+    let rounded = v.round();
+    if (v - rounded).abs() < 0.05 {
+        format!("{}", rounded as i32)
+    } else {
+        format!("{v:.1}")
+    }
+}
+
+fn emit_inspect_label(
+    commands: &mut Vec<Command>,
+    text: &mut TextEngine,
+    runs: &mut Vec<u32>,
+    label: &str,
+    anchor_x: f32,
+    anchor_y: f32,
+    bg: Color,
+    viewport: Size,
+) {
+    let style = TextStyle {
+        size: 11.0,
+        weight: 600,
+        color: INSPECT_BADGE_FG,
+        ..TextStyle::default()
+    };
+    let run_id = text.register_run(label, &style);
+    let measured = text.measure_run(run_id, None);
+    runs.push(run_id);
+
+    let pad_x = 5.0;
+    let pad_y = 2.0;
+    let pill_w = measured.width + pad_x * 2.0;
+    let pill_h = measured.height + pad_y * 2.0;
+    let x = anchor_x.clamp(2.0, (viewport.width - pill_w - 2.0).max(2.0));
+    let y = anchor_y.clamp(2.0, (viewport.height - pill_h - 2.0).max(2.0));
+
+    commands.push(Command::Quad(Quad {
+        bounds: Rect {
+            x,
+            y,
+            width: pill_w,
+            height: pill_h,
+        },
+        background: Some(bg),
+        border_color: None,
+        border_colors: None,
+        border_width: 0.0,
+        border_widths: None,
+        corner_radius: 4.0,
+        corner_radii: None,
+        opacity: 1.0,
+        shadow: None,
+        outline: None,
+    }));
+    commands.push(Command::Glyphs(Glyphs {
+        run: run_id,
+        x: x + pad_x,
+        y: y + pad_y,
+        opacity: 1.0,
+    }));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_inspect_box_model(
+    commands: &mut Vec<Command>,
+    text: &mut TextEngine,
+    runs: &mut Vec<u32>,
+    rect: Rect,
+    padding: Edges,
+    margin: Edges,
+    outline: Color,
+    viewport: Size,
+    badge: Option<&str>,
+) {
+    let mt = margin.top.max(0.0);
+    let mb = margin.bottom.max(0.0);
+    let ml = margin.left.max(0.0);
+    let mr = margin.right.max(0.0);
+
+    if mt > 0.0 {
+        commands.push(plain(
+            Rect {
+                x: rect.x - ml,
+                y: rect.y - mt,
+                width: rect.width + ml + mr,
+                height: mt,
+            },
+            INSPECT_MARGIN,
+        ));
+    }
+    if mb > 0.0 {
+        commands.push(plain(
+            Rect {
+                x: rect.x - ml,
+                y: rect.y + rect.height,
+                width: rect.width + ml + mr,
+                height: mb,
+            },
+            INSPECT_MARGIN,
+        ));
+    }
+    if ml > 0.0 {
+        commands.push(plain(
+            Rect {
+                x: rect.x - ml,
+                y: rect.y,
+                width: ml,
+                height: rect.height,
+            },
+            INSPECT_MARGIN,
+        ));
+    }
+    if mr > 0.0 {
+        commands.push(plain(
+            Rect {
+                x: rect.x + rect.width,
+                y: rect.y,
+                width: mr,
+                height: rect.height,
+            },
+            INSPECT_MARGIN,
+        ));
+    }
+
     let pt = padding.top.clamp(0.0, rect.height);
     let pb = padding.bottom.clamp(0.0, (rect.height - pt).max(0.0));
     let pl = padding.left.clamp(0.0, rect.width);
@@ -3490,7 +3964,7 @@ fn emit_inspect_overlay(commands: &mut Vec<Command>, rect: Rect, padding: Edges)
     commands.push(Command::Quad(Quad {
         bounds: rect,
         background: None,
-        border_color: Some(INSPECT_OUTLINE),
+        border_color: Some(outline),
         border_colors: None,
         border_width: 1.5,
         border_widths: None,
@@ -3500,6 +3974,113 @@ fn emit_inspect_overlay(commands: &mut Vec<Command>, rect: Rect, padding: Edges)
         shadow: None,
         outline: None,
     }));
+
+    if let Some(label) = badge {
+        let preferred_y = if rect.y >= 24.0 {
+            rect.y - 22.0
+        } else {
+            rect.y + rect.height + 4.0
+        };
+        emit_inspect_label(
+            commands,
+            text,
+            runs,
+            label,
+            rect.x,
+            preferred_y,
+            INSPECT_BADGE_BG,
+            viewport,
+        );
+    }
+}
+
+fn emit_measurement_guides(
+    commands: &mut Vec<Command>,
+    text: &mut TextEngine,
+    runs: &mut Vec<u32>,
+    guides: &[MeasureGuide],
+    viewport: Size,
+) {
+    const CAP_HALF: f32 = 3.5;
+    for g in guides {
+        if g.horizontal {
+            let x0 = g.start_x.min(g.end_x);
+            let x1 = g.start_x.max(g.end_x);
+            let w = (x1 - x0).max(1.0);
+            commands.push(plain(
+                Rect {
+                    x: x0,
+                    y: g.start_y - 0.5,
+                    width: w,
+                    height: 1.0,
+                },
+                INSPECT_MEASURE,
+            ));
+            for cap_x in [x0, x1] {
+                commands.push(plain(
+                    Rect {
+                        x: cap_x - 0.5,
+                        y: g.start_y - CAP_HALF,
+                        width: 1.0,
+                        height: CAP_HALF * 2.0,
+                    },
+                    INSPECT_MEASURE,
+                ));
+            }
+            if g.distance >= 12.0 {
+                let label = format!("{}px", format_px_num(g.distance));
+                let mid_x = (x0 + x1) * 0.5 - 14.0;
+                emit_inspect_label(
+                    commands,
+                    text,
+                    runs,
+                    &label,
+                    mid_x,
+                    g.start_y - 19.0,
+                    INSPECT_MEASURE,
+                    viewport,
+                );
+            }
+        } else {
+            let y0 = g.start_y.min(g.end_y);
+            let y1 = g.start_y.max(g.end_y);
+            let h = (y1 - y0).max(1.0);
+            commands.push(plain(
+                Rect {
+                    x: g.start_x - 0.5,
+                    y: y0,
+                    width: 1.0,
+                    height: h,
+                },
+                INSPECT_MEASURE,
+            ));
+            for cap_y in [y0, y1] {
+                commands.push(plain(
+                    Rect {
+                        x: g.start_x - CAP_HALF,
+                        y: cap_y - 0.5,
+                        width: CAP_HALF * 2.0,
+                        height: 1.0,
+                    },
+                    INSPECT_MEASURE,
+                ));
+            }
+            if g.distance >= 12.0 {
+                let label = format!("{}px", format_px_num(g.distance));
+                let mid_y = (y0 + y1) * 0.5 - 8.0;
+                emit_inspect_label(
+                    commands,
+                    text,
+                    runs,
+                    &label,
+                    g.start_x + 5.0,
+                    mid_y,
+                    INSPECT_MEASURE,
+                    viewport,
+                );
+            }
+        }
+    }
 }
 
 fn contains(outer: Rect, inner: Rect) -> bool {
@@ -4661,5 +5242,159 @@ mod tests {
                     reason: OverlayDismissReason::OutsideClick,
                 }))
         );
+    }
+
+    #[test]
+    fn measurement_guides_cover_siblings_containment_and_viewport_fallback() {
+        let vp = Size {
+            width: 800.0,
+            height: 600.0,
+        };
+        let a = Rect {
+            x: 40.0,
+            y: 50.0,
+            width: 100.0,
+            height: 40.0,
+        };
+        let b = Rect {
+            x: 180.0,
+            y: 120.0,
+            width: 80.0,
+            height: 60.0,
+        };
+        let sibling_guides = compute_measurement_guides(a, b, vp);
+        assert!(
+            sibling_guides
+                .iter()
+                .any(|g| g.horizontal && (g.distance - 40.0).abs() < 0.01),
+            "expected horizontal gap 40px: {sibling_guides:?}"
+        );
+        assert!(
+            sibling_guides
+                .iter()
+                .any(|g| !g.horizontal && (g.distance - 30.0).abs() < 0.01),
+            "expected vertical gap 30px: {sibling_guides:?}"
+        );
+
+        let outer = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 300.0,
+            height: 200.0,
+        };
+        let inner = Rect {
+            x: 30.0,
+            y: 45.0,
+            width: 100.0,
+            height: 50.0,
+        };
+        let nested_guides = compute_measurement_guides(outer, inner, vp);
+        assert_eq!(nested_guides.len(), 4);
+        assert!(nested_guides.iter().any(|g| !g.horizontal && (g.distance - 25.0).abs() < 0.01));
+        assert!(nested_guides.iter().any(|g| !g.horizontal && (g.distance - 125.0).abs() < 0.01));
+        assert!(nested_guides.iter().any(|g| g.horizontal && (g.distance - 20.0).abs() < 0.01));
+        assert!(nested_guides.iter().any(|g| g.horizontal && (g.distance - 180.0).abs() < 0.01));
+
+        let self_guides = compute_measurement_guides(outer, outer, vp);
+        assert_eq!(self_guides.len(), 4);
+    }
+
+    #[test]
+    fn inspect_overlay_with_measurement_guides_emits_and_releases_labels() {
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        core.apply(
+            &[
+                RenderOp::Create(CreateOp {
+                    id: 1,
+                    def: RenderNodeDef {
+                        own_box: OwnBox {
+                            width: Length::Px(400.0),
+                            height: Length::Px(200.0),
+                            padding: Edges::all(12.0),
+                            ..OwnBox::default()
+                        },
+                        layout: Layout::Flex(Flex {
+                            axis: Axis::Row,
+                            gap: 24.0,
+                            ..Flex::default()
+                        }),
+                        ..RenderNodeDef::default()
+                    },
+                }),
+                RenderOp::Create(CreateOp {
+                    id: 2,
+                    def: RenderNodeDef {
+                        own_box: OwnBox {
+                            width: Length::Px(80.0),
+                            height: Length::Px(40.0),
+                            margin: Edges::all(8.0),
+                            ..OwnBox::default()
+                        },
+                        style: NodeStyle::Fill(BoxStyle {
+                            background: Some(Color::rgb(0.2, 0.4, 0.8)),
+                            ..BoxStyle::default()
+                        }),
+                        semantics: Some(Semantics {
+                            role: crate::types::Role::Button,
+                            ..Semantics::default()
+                        }),
+                        ..RenderNodeDef::default()
+                    },
+                }),
+                RenderOp::Create(CreateOp {
+                    id: 3,
+                    def: RenderNodeDef {
+                        own_box: OwnBox {
+                            width: Length::Px(90.0),
+                            height: Length::Px(40.0),
+                            ..OwnBox::default()
+                        },
+                        style: NodeStyle::Fill(BoxStyle {
+                            background: Some(Color::rgb(0.4, 0.6, 0.2)),
+                            ..BoxStyle::default()
+                        }),
+                        ..RenderNodeDef::default()
+                    },
+                }),
+                RenderOp::SetChildren(ChildrenOp {
+                    parent: 1,
+                    children: vec![2, 3],
+                }),
+                RenderOp::SetRoot(Some(1)),
+            ],
+            &mut text,
+        );
+        let vp = Size {
+            width: 400.0,
+            height: 200.0,
+        };
+        let baseline_cmds = core.draw(vp, &mut text);
+        assert!(core.inspect_label_runs.is_empty());
+
+        core.set_inspect_state(InspectOverlayState {
+            selected: Some(2),
+            hovered: Some(3),
+            measure: true,
+        });
+        let measured_cmds = core.draw(vp, &mut text);
+        assert!(measured_cmds.len() > baseline_cmds.len());
+        let label_runs = core.inspect_label_runs.clone();
+        assert!(!label_runs.is_empty());
+        let has_px_label = measured_cmds.iter().any(|c| match c {
+            Command::Glyphs(g) => text
+                .get(g.run)
+                .is_some_and(|r| r.content().ends_with("px")),
+            _ => false,
+        });
+        assert!(has_px_label, "expected pixel distance label in measurement mode");
+
+        core.set_inspect_highlight(None);
+        let cleared_cmds = core.draw(vp, &mut text);
+        assert_eq!(cleared_cmds.len(), baseline_cmds.len());
+        assert!(core.inspect_label_runs.is_empty());
+        for run_id in label_runs {
+            assert!(text.get(run_id).is_none(), "inspect label run {run_id} should be released");
+        }
     }
 }

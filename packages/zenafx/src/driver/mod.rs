@@ -260,6 +260,17 @@ pub enum DriverAction {
         x: f32,
         y: f32,
     },
+    InspectState {
+        hovered: Option<u32>,
+        selected: Option<u32>,
+        measure: bool,
+    },
+    InspectMeasure {
+        selected_x: f32,
+        selected_y: f32,
+        hovered_x: f32,
+        hovered_y: f32,
+    },
     Screenshot {
         path: String,
     },
@@ -604,6 +615,51 @@ impl DriverSession {
         self.scene.set_inspect_highlight(id)
     }
 
+    pub fn set_inspect_state(
+        &mut self,
+        hovered: Option<u32>,
+        selected: Option<u32>,
+        measure: bool,
+    ) -> bool {
+        self.scene.set_inspect_state(zenafx_render::core::InspectOverlayState {
+            hovered,
+            selected,
+            measure,
+        })
+    }
+
+    pub fn devtools_controller(&self) -> std::sync::Arc<crate::loader::devtools::SceneDevToolsController> {
+        let ctrl = self.scene.devtools_controller();
+        ctrl.update_telemetry(crate::loader::devtools::ViewportTelemetry {
+            width: self.width,
+            height: self.height,
+            scale: self.scale,
+            frame_index: self.frame_index,
+            guest_us: 0,
+            style_us: 0,
+            raster_us: self.last_perf.raster_us,
+            present_us: 0,
+            dirty_rects: self.painter.last_dirty_rects() as u32,
+            scroll_blits: self.painter.last_scroll_blits() as u32,
+            paint_cache_hits: self.painter.cache_hits(),
+        });
+        ctrl
+    }
+
+    /// Save a PNG screenshot of the full viewport or cropped cleanly to `node_id`'s
+    /// layout bounds.
+    pub fn capture_screenshot(&mut self, node_id: Option<u32>, path: Option<&Path>) -> Result<std::path::PathBuf> {
+        let path_str = path.and_then(|p| p.to_str());
+        let ctrl = self.devtools_controller();
+        let saved = crate::loader::devtools::DevToolsHost::capture_screenshot(
+            ctrl.as_ref(),
+            node_id,
+            path_str,
+        )
+        .map_err(|e| anyhow!("{e}"))?;
+        Ok(std::path::PathBuf::from(saved))
+    }
+
     pub fn query_by_text(&self, needle: &str, exact: bool) -> Vec<InspectNode> {
         self.inspect_tree()
             .nodes
@@ -743,6 +799,25 @@ impl DriverSession {
                 DriverAction::InspectHighlight { x, y } => {
                     let id = self.scene.hit_test(*x, *y);
                     self.set_inspect_highlight(id);
+                    self.frame();
+                }
+                DriverAction::InspectState {
+                    hovered,
+                    selected,
+                    measure,
+                } => {
+                    self.set_inspect_state(*hovered, *selected, *measure);
+                    self.frame();
+                }
+                DriverAction::InspectMeasure {
+                    selected_x,
+                    selected_y,
+                    hovered_x,
+                    hovered_y,
+                } => {
+                    let sel = self.scene.hit_test(*selected_x, *selected_y);
+                    let hov = self.scene.hit_test(*hovered_x, *hovered_y);
+                    self.set_inspect_state(hov, sel, true);
                     self.frame();
                 }
                 DriverAction::Screenshot { path } => {

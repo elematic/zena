@@ -29,6 +29,9 @@ import {
   LayoutFlex,
   LayoutFlow,
   Length,
+  LengthAuto,
+  LengthPx,
+  LengthPercent,
   NodeStyle,
   NodeStyleNothing,
   NodeStyleFill,
@@ -112,6 +115,12 @@ import {
   WatcherUpdateCondition,
   WatcherUpdateProperty,
   WatcherUpdateEnded,
+  InspectDeclaration,
+  InspectMatchedRule,
+  InspectProperty,
+  InspectFlag,
+  InspectNumber,
+  InspectNodeStyles,
 } from 'zenafx:platform/runtime';
 import {GrowableArray, HashMap} from 'zena:collections';
 import {Option, Some, some, none} from 'zena:core';
@@ -3340,4 +3349,575 @@ export function detachStylesheetFromNode(node: LogicalNode, sheetId: u32, ops: G
   }
   refreshFromNode(node, ops);
   return true;
+}
+
+// ============================================================================
+// DevTools Style & Logical-Node Inspection
+// ============================================================================
+
+let BUILTIN_PROP_NAMES: FixedArray<String> = [
+  'width',
+  'height',
+  'grow',
+  'shrink',
+  'padding-top',
+  'padding-right',
+  'padding-bottom',
+  'padding-left',
+  'overflow-x',
+  'overflow-y',
+  'axis',
+  'justify',
+  'align',
+  'gap',
+  'text-align',
+  'line-height',
+  'background',
+  'border-color',
+  'border-width',
+  'corner-radius',
+  'opacity',
+  'text-family',
+  'text-size',
+  'text-weight',
+  'text-italic',
+  'text-color',
+  'cursor',
+  'user-select',
+  'min-width',
+  'max-width',
+  'min-height',
+  'max-height',
+  'aspect-ratio',
+  'flex-wrap',
+  'align-self',
+  'margin-top',
+  'margin-right',
+  'margin-bottom',
+  'margin-left',
+  'position',
+  'inset-top',
+  'inset-right',
+  'inset-bottom',
+  'inset-left',
+  'border-top-width',
+  'border-right-width',
+  'border-bottom-width',
+  'border-left-width',
+  'border-top-color',
+  'border-right-color',
+  'border-bottom-color',
+  'border-left-color',
+  'corner-top-left-radius',
+  'corner-top-right-radius',
+  'corner-bottom-right-radius',
+  'corner-bottom-left-radius',
+  'shadow-offset-x',
+  'shadow-offset-y',
+  'shadow-blur',
+  'shadow-spread',
+  'shadow-color',
+  'outline-width',
+  'outline-color',
+  'outline-offset',
+  'text-decoration',
+  'letter-spacing',
+  'white-space',
+  'text-overflow',
+  'color-scheme',
+  'accent-color',
+  'caret-color',
+  'selection-background',
+  'focus-ring-color'
+];
+
+function propNameById(pid: u32) {
+  if (pid >= 1 as u32 && pid - 1 < BUILTIN_PROP_NAMES.length as u32) {
+    return BUILTIN_PROP_NAMES[pid - 1 as i32];
+  }
+  if (pid >= CUSTOM_KEY_BASE) {
+    return `custom-${pid - CUSTOM_KEY_BASE}`;
+  }
+  return `prop-${pid}`;
+}
+
+function hostAttrName(ha: HostAttribute) {
+  if (ha == HostAttribute.Text) {
+    return 'text';
+  }
+  if (ha == HostAttribute.Box) {
+    return 'box';
+  }
+  if (ha == HostAttribute.Hovered) {
+    return 'hovered';
+  }
+  if (ha == HostAttribute.Pressed) {
+    return 'pressed';
+  }
+  if (ha == HostAttribute.Focused) {
+    return 'focused';
+  }
+  if (ha == HostAttribute.Width) {
+    return 'width';
+  }
+  if (ha == HostAttribute.Height) {
+    return 'height';
+  }
+  if (ha == HostAttribute.ScrollX) {
+    return 'scroll-x';
+  }
+  if (ha == HostAttribute.ScrollY) {
+    return 'scroll-y';
+  }
+  if (ha == HostAttribute.ScrollRangeX) {
+    return 'scroll-range-x';
+  }
+  if (ha == HostAttribute.ScrollRangeY) {
+    return 'scroll-range-y';
+  }
+  if (ha == HostAttribute.Index) {
+    return 'index';
+  }
+  if (ha == HostAttribute.Checked) {
+    return 'checked';
+  }
+  if (ha == HostAttribute.Mixed) {
+    return 'mixed';
+  }
+  if (ha == HostAttribute.Selected) {
+    return 'selected';
+  }
+  if (ha == HostAttribute.Expanded) {
+    return 'expanded';
+  }
+  if (ha == HostAttribute.Disabled) {
+    return 'disabled';
+  }
+  if (ha == HostAttribute.Invalid) {
+    return 'invalid';
+  }
+  if (ha == HostAttribute.Readonly) {
+    return 'readonly';
+  }
+  if (ha == HostAttribute.Modal) {
+    return 'modal';
+  }
+  if (ha == HostAttribute.Busy) {
+    return 'busy';
+  }
+  if (ha == HostAttribute.PrefersDark) {
+    return 'prefers-dark';
+  }
+  if (ha == HostAttribute.PrefersReducedMotion) {
+    return 'prefers-reduced-motion';
+  }
+  if (ha == HostAttribute.PrefersHighContrast) {
+    return 'prefers-high-contrast';
+  }
+  return 'text-scale';
+}
+
+function styleKeyName(key: StyleKey) {
+  if (key is StyleKeyHost) {
+    return hostAttrName(key.value);
+  }
+  if (key is StyleKeyBuiltin) {
+    return propNameById(builtinId(key.value));
+  }
+  if (key is StyleKeyCustom) {
+    return `custom-${key.value}`;
+  }
+  return 'unknown';
+}
+
+function channelByte(v: f32) {
+  var scaled = v * 255.0 + 0.5 as i32;
+  if (scaled < 0) {
+    scaled = 0;
+  }
+  if (scaled > 255) {
+    scaled = 255;
+  }
+  return scaled;
+}
+
+function formatLengthValue(l: Length) {
+  if (l is LengthPx) {
+    return `${l.value}px`;
+  }
+  if (l is LengthPercent) {
+    return `${l.value * 100.0}%`;
+  }
+  return 'auto';
+}
+
+function formatStyleValue(val: StyleValue): String {
+  if (val is StyleValueFlag) {
+    return if (val.value) {
+      'true';
+    } else {
+      'false';
+    };
+  }
+  if (val is StyleValueNumber) {
+    return `${val.value}`;
+  }
+  if (val is StyleValueLength) {
+    return formatLengthValue(val.value);
+  }
+  if (val is StyleValueColor) {
+    let c = val.value;
+    return `rgba(${channelByte(
+      c.r
+    )}, ${channelByte(c.g)}, ${channelByte(c.b)}, ${c.a})`;
+  }
+  if (val is StyleValueKeyword) {
+    return `kw(${val.value})`;
+  }
+  if (val is StyleValueText) {
+    return val.value;
+  }
+  if (val is StyleValueUseProp) {
+    return `var(${styleKeyName(val.value)})`;
+  }
+  if (val is StyleValueUseAttribute) {
+    return `attr(${styleKeyName(val.value)})`;
+  }
+  return '?';
+}
+
+function formatRangeCond(rt: RangeTest) {
+  let k = styleKeyName(rt.key);
+  if (rt.min is Some<f32> && rt.max is Some<f32>) {
+    let minVal = (rt.min as Some<f32>).value;
+    let maxVal = (rt.max as Some<f32>).value;
+    return `${minVal} <= ${k} <= ${maxVal}`;
+  }
+  if (rt.min is Some<f32>) {
+    let minVal = (rt.min as Some<f32>).value;
+    return `${k} >= ${minVal}`;
+  }
+  if (rt.max is Some<f32>) {
+    let maxVal = (rt.max as Some<f32>).value;
+    return `${k} <= ${maxVal}`;
+  }
+  return k;
+}
+
+function formatConditionTree(conds: Array<Condition>, idx: u32, depth: i32): String {
+  if (depth > 8) {
+    return '...';
+  }
+  let i = idx as i32;
+  if (i < 0 || i >= conds.length) {
+    return '<invalid>';
+  }
+  let c = conds[i];
+  if (c is ConditionFlag) {
+    return styleKeyName(c.value);
+  }
+  if (c is ConditionRange) {
+    return formatRangeCond(c.value);
+  }
+  if (c is ConditionUnder) {
+    return `under(${formatConditionTree(conds, c.value, depth + 1)})`;
+  }
+  if (c is ConditionWithin) {
+    return `within(${formatConditionTree(conds, c.value, depth + 1)})`;
+  }
+  if (c is ConditionNegate) {
+    return `not(${formatConditionTree(conds, c.value, depth + 1)})`;
+  }
+  if (c is ConditionAll) {
+    var s = '';
+    for (var k = 0; k < c.value.length; k += 1) {
+      if (k > 0) {
+        s = `${s} & `;
+      }
+      s = `${s}${formatConditionTree(conds, c.value[k], depth + 1)}`;
+    }
+    return `(${s})`;
+  }
+  if (c is ConditionAny) {
+    var s = '';
+    for (var k = 0; k < c.value.length; k += 1) {
+      if (k > 0) {
+        s = `${s} | `;
+      }
+      s = `${s}${formatConditionTree(conds, c.value[k], depth + 1)}`;
+    }
+    return `(${s})`;
+  }
+  return '?';
+}
+
+function toInspectDecl(d: Declaration) {
+  return new InspectDeclaration(
+    styleKeyName(d.property),
+    formatStyleValue(d.value),
+    d.isDefault
+  );
+}
+
+function collectSheetMatchedRules(node: LogicalNode, scopeRootId: u32, sheet: StylesheetDef, reach: String, matchedOut: GrowableArray<InspectMatchedRule>, ordOrigins: HashMap<u32, String>, defOrigins: HashMap<u32, String>) {
+  for (var ri = 0; ri < sheet.rules.length; ri += 1) {
+    let r = sheet.rules[ri];
+    let holds = if (let Some {value as condIdx} = r.when) {
+      evalCondition(node, scopeRootId, sheet.conditions, condIdx);
+    } else {
+      true;
+    };
+    if (!holds) {
+      continue;
+    }
+    let condLabel = if (let Some {value as condIdx} = r.when) {
+      formatConditionTree(sheet.conditions, condIdx, 0);
+    } else {
+      'always';
+    };
+    let decls = new GrowableArray<InspectDeclaration>();
+    let origin = `stylesheet:${sheet.id}`;
+    for (let d in r.then) {
+      decls.push(toInspectDecl(d));
+      let pid = propertyIdOf(d.property);
+      if (pid != 0 as u32) {
+        if (d.isDefault) {
+          defOrigins[pid] = origin;
+        } else {
+          ordOrigins[pid] = origin;
+        }
+      }
+    }
+    matchedOut.push(
+      new InspectMatchedRule(sheet.id, reach, ri as u32, condLabel, decls)
+    );
+  }
+}
+
+let HOST_FLAG_INSPECT_ATTRS: FixedArray<HostAttribute> = [
+  HostAttribute.Text,
+  HostAttribute.Box,
+  HostAttribute.Hovered,
+  HostAttribute.Pressed,
+  HostAttribute.Focused,
+  HostAttribute.Checked,
+  HostAttribute.Mixed,
+  HostAttribute.Selected,
+  HostAttribute.Expanded,
+  HostAttribute.Disabled,
+  HostAttribute.Invalid,
+  HostAttribute.Readonly,
+  HostAttribute.Modal,
+  HostAttribute.Busy,
+  HostAttribute.PrefersDark,
+  HostAttribute.PrefersReducedMotion,
+  HostAttribute.PrefersHighContrast
+];
+
+let HOST_NUM_INSPECT_ATTRS: FixedArray<HostAttribute> = [
+  HostAttribute.Width,
+  HostAttribute.Height,
+  HostAttribute.ScrollX,
+  HostAttribute.ScrollY,
+  HostAttribute.ScrollRangeX,
+  HostAttribute.ScrollRangeY,
+  HostAttribute.Index,
+  HostAttribute.TextScale
+];
+
+export function inspectNodeStyles(node: LogicalNode): InspectNodeStyles {
+  let attachedSheets = new GrowableArray<u32>();
+  for (let att in node.attachedSheets) {
+    attachedSheets.push(att.sheetId);
+  }
+
+  let matchedRules = new GrowableArray<InspectMatchedRule>();
+  let ordOrigins = new HashMap<u32, String>();
+  let defOrigins = new HashMap<u32, String>();
+
+  let ownScopes = new GrowableArray<ScopeAttachment>();
+  collectInteriorScopeSheets(node, ownScopes);
+  for (let sa in ownScopes) {
+    collectSheetMatchedRules(
+      node,
+      sa.attachNode,
+      sa.sheet,
+      'scope',
+      matchedRules,
+      ordOrigins,
+      defOrigins
+    );
+  }
+  for (let att in node.attachedSheets) {
+    if (att.reach == Reach.Node) {
+      if (let (true, def) = stylesheets.get(att.sheetId)) {
+        collectSheetMatchedRules(
+          node,
+          node.id,
+          def,
+          'node',
+          matchedRules,
+          ordOrigins,
+          defOrigins
+        );
+      }
+    }
+  }
+
+  let inlineDeclarations = new GrowableArray<InspectDeclaration>();
+  for (let d in node.inlineDecls) {
+    inlineDeclarations.push(toInspectDecl(d));
+    let pid = propertyIdOf(d.property);
+    if (pid != 0 as u32) {
+      if (d.isDefault) {
+        defOrigins[pid] = 'inline';
+      } else {
+        ordOrigins[pid] = 'inline';
+      }
+    }
+  }
+
+  let ownerScopes = new GrowableArray<ScopeAttachment>();
+  collectOwnerScopeSheets(node, ownerScopes);
+  for (let sa in ownerScopes) {
+    collectSheetMatchedRules(
+      node,
+      sa.attachNode,
+      sa.sheet,
+      'owner-scope',
+      matchedRules,
+      ordOrigins,
+      defOrigins
+    );
+  }
+
+  // Collect all property IDs affecting this node (own, inherited, or platform defaults).
+  let seenPids = new HashMap<u32, boolean>();
+  let pidList = new GrowableArray<u32>();
+  let recordPid = (pid: u32) => {
+    if (!seenPids.has(pid)) {
+      seenPids[pid] = true;
+      pidList.push(pid);
+    }
+  };
+  for (let pid in node.ownOrdinary.keys()) {
+    recordPid(pid);
+  }
+  for (let pid in node.ownDefault.keys()) {
+    recordPid(pid);
+  }
+  for (let pid in node.effectiveOrdinary.keys()) {
+    recordPid(pid);
+  }
+  for (let pid in node.effectiveDefault.keys()) {
+    recordPid(pid);
+  }
+  for (var p = BP_COLOR_SCHEME; p <= BP_FOCUS_RING_COLOR; p += 1 as u32) {
+    recordPid(p);
+  }
+
+  let resolvedProperties = new GrowableArray<InspectProperty>();
+  let parent = getNode(node.parent);
+  for (let pid in pidList) {
+    let visiting = new HashMap<u32, boolean>();
+    if (let Some {value} = resolvePropIdOnNode(node, pid, visiting)) {
+      let inherits = isInheritingPropId(pid);
+      var isDef = false;
+      var origin = 'computed';
+      if (node.ownOrdinary.has(pid)) {
+        if (let (true, o) = ordOrigins.get(pid)) {
+          origin = o;
+        } else {
+          origin = 'own';
+        }
+      } else if (inherits
+        && parent != null
+        && parent.effectiveOrdinary.has(pid)) {
+        origin = `inherited:${parent.id}`;
+      } else if (node.ownDefault.has(pid)) {
+        isDef = true;
+        if (let (true, o) = defOrigins.get(pid)) {
+          origin = o;
+        } else {
+          origin = 'default';
+        }
+      } else if (inherits
+        && parent != null
+        && parent.effectiveDefault.has(pid)) {
+        isDef = true;
+        origin = `inherited-default:${parent.id}`;
+      } else if (pid >= BP_COLOR_SCHEME && pid <= BP_FOCUS_RING_COLOR) {
+        isDef = true;
+        origin = 'platform-default';
+      }
+      resolvedProperties.push(
+        new InspectProperty(
+          propNameById(pid),
+          formatStyleValue(value),
+          origin,
+          isDef,
+          inherits
+        )
+      );
+    }
+  }
+
+  let activeFlags = new GrowableArray<InspectFlag>();
+  for (let ha in HOST_FLAG_INSPECT_ATTRS) {
+    if (readHostFlagAttr(node, ha)) {
+      activeFlags.push(new InspectFlag(hostAttrName(ha), true));
+    }
+  }
+  for (let cid in node.flags.keys()) {
+    let v = node.flags[cid];
+    if (v) {
+      activeFlags.push(new InspectFlag(`attr-${cid}`, true));
+    }
+  }
+
+  let numbers = new GrowableArray<InspectNumber>();
+  for (let ha in HOST_NUM_INSPECT_ATTRS) {
+    if (let Some {value} = readHostNumberAttr(node, ha)) {
+      numbers.push(new InspectNumber(hostAttrName(ha), value));
+    }
+  }
+  for (let cid in node.numbers.keys()) {
+    numbers.push(new InspectNumber(`attr-${cid}`, node.numbers[cid]));
+  }
+
+  let logicalParent: Option<u32> = if (node.parent != 0 as u32) {
+    some(node.parent);
+  } else {
+    none;
+  };
+  let logicalChildren = new GrowableArray<u32>();
+  for (let cid in node.children) {
+    logicalChildren.push(cid);
+  }
+  let interiorOwner: Option<u32> = if (node.interiorOwner != 0 as u32) {
+    some(node.interiorOwner);
+  } else {
+    none;
+  };
+  let scopeOwner: Option<u32> = if (node.scopeOwner != 0 as u32) {
+    some(node.scopeOwner);
+  } else {
+    none;
+  };
+
+  return new InspectNodeStyles(
+    node.id,
+    node.renderId,
+    logicalParent,
+    logicalChildren,
+    node.isSlot,
+    interiorOwner,
+    scopeOwner,
+    attachedSheets,
+    matchedRules,
+    inlineDeclarations,
+    resolvedProperties,
+    activeFlags,
+    numbers
+  );
 }

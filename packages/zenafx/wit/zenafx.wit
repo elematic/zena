@@ -1390,6 +1390,203 @@ package zenafx:host@0.1.0 {
     set-exit-code: func(code: s32);
   }
 
+  /// DevTools inspection, interactive element picker, measurement guides,
+  /// frame telemetry, docking, and cropped screenshot capture.
+  ///
+  /// Granted only to the ZenaFX DevTools inspector component and in-process
+  /// tests, never to ordinary application components.
+  interface devtools {
+    use zenafx:ui/geometry@0.1.0.{rect};
+    use zenafx:ui/style@0.1.0.{corners, edges};
+
+    enum dock-mode {
+      right,
+      bottom,
+      window,
+    }
+
+    record inspect-decl {
+      property: string,
+      value: string,
+      is-default: bool,
+    }
+
+    record matched-rule {
+      stylesheet-id: u32,
+      reach: string,
+      rule-index: u32,
+      condition: string,
+      declarations: list<inspect-decl>,
+    }
+
+    record resolved-property {
+      property: string,
+      value: string,
+      origin: string,
+      is-default: bool,
+      inherits: bool,
+    }
+
+    record inspect-flag {
+      name: string,
+      value: bool,
+    }
+
+    record inspect-number {
+      name: string,
+      value: f32,
+    }
+
+    record inspect-node-info {
+      id: u32,
+      logical-id: option<u32>,
+      parent: option<u32>,
+      children: list<u32>,
+      kind: string,
+      bounds: option<rect>,
+      clip: option<rect>,
+      padding: edges,
+      margin: edges,
+      border-widths: edges,
+      corner-radii: corners,
+      scroll-x: f32,
+      scroll-y: f32,
+      reach-width: f32,
+      reach-height: f32,
+      overflow-x: string,
+      overflow-y: string,
+      opacity: f32,
+      background: option<string>,
+      border-color: option<string>,
+      text: option<string>,
+      cursor: string,
+      focusable: bool,
+      editable: bool,
+      unselectable: bool,
+      hovered: bool,
+      pressed: bool,
+      focused: bool,
+      spilled: bool,
+      role: option<string>,
+      a11y-name: option<string>,
+      a11y-description: option<string>,
+      a11y-level: option<u8>,
+      a11y-live: option<string>,
+      a11y-value-now: option<f32>,
+      a11y-value-min: option<f32>,
+      a11y-value-max: option<f32>,
+      a11y-value-text: option<string>,
+      a11y-states: list<string>,
+    }
+
+    record inspect-node-detail {
+      node: inspect-node-info,
+      logical-parent: option<u32>,
+      logical-children: list<u32>,
+      is-slot: bool,
+      interior-owner: option<u32>,
+      scope-owner: option<u32>,
+      attached-stylesheets: list<u32>,
+      matched-rules: list<matched-rule>,
+      inline-declarations: list<inspect-decl>,
+      resolved-properties: list<resolved-property>,
+      active-flags: list<inspect-flag>,
+      numbers: list<inspect-number>,
+      a11y-parent: option<u32>,
+      a11y-children: list<u32>,
+    }
+
+    record frame-timings {
+      frame-index: u64,
+      guest-ms: f64,
+      style-ms: f64,
+      layout-ms: f64,
+      display-list-ms: f64,
+      raster-ms: f64,
+      present-ms: f64,
+      total-ms: f64,
+      total-nodes: u32,
+      visible-nodes: u32,
+      quads: u32,
+      glyph-runs: u32,
+      solves: u32,
+      dirty-rects: u32,
+      scroll-blits: u32,
+      paint-cache-hits: u64,
+      guest-entries: u32,
+      writes: u32,
+      events-delivered: u32,
+    }
+
+    record inspect-snapshot {
+      width: u32,
+      height: u32,
+      scale: f32,
+      focused-node: option<u32>,
+      selected-node: option<u32>,
+      hovered-node: option<u32>,
+      inspect-enabled: bool,
+      measure-enabled: bool,
+      nodes: list<inspect-node-info>,
+      stats: frame-timings,
+    }
+
+    record inspect-event {
+      enabled: bool,
+      measure: bool,
+      hovered-node: option<u32>,
+      selected-node: option<u32>,
+      tree-changed: bool,
+    }
+
+    /// Snapshot the full render tree, accessibility fields, active inspect/focus
+    /// state, and latest per-stage frame timings.
+    inspect-tree: func() -> inspect-snapshot;
+
+    /// Inspect one render node in full detail: logical hierarchy, matched
+    /// style rules, resolved properties with override origins, active flags,
+    /// and accessibility relations.
+    inspect-node: func(id: u32) -> option<inspect-node-detail>;
+
+    /// Query the latest frame timing breakdown and damage cache telemetry.
+    frame-stats: func() -> frame-timings;
+
+    /// Enable or disable interactive element picker and measurement mode.
+    set-inspect-mode: func(enabled: bool, measure: bool);
+
+    /// Hit-test `(x, y)` in viewport coordinates, select the hit node, and
+    /// return its render ID.
+    pick-node: func(x: f32, y: f32) -> option<u32>;
+
+    /// Set or clear the persistently selected node in the inspect overlay.
+    select-node: func(id: option<u32>);
+
+    /// Set or clear the hovered node in the inspect overlay.
+    hover-node: func(id: option<u32>);
+
+    /// Return the currently selected inspect node ID, if any.
+    selected-node: func() -> option<u32>;
+
+    /// Return the currently hovered inspect node ID, if any.
+    hovered-node: func() -> option<u32>;
+
+    /// Move keyboard focus to render node `id` and scroll it into view.
+    focus-node: func(id: u32) -> bool;
+
+    /// Stream of inspect-mode, hover, selection, and tree-update events.
+    watch-inspect: func() -> stream<inspect-event>;
+
+    /// Switch DevTools host placement (`right`, `bottom`, or separate `window`).
+    set-dock-mode: func(mode: dock-mode);
+
+    /// Query current DevTools host placement.
+    get-dock-mode: func() -> dock-mode;
+
+    /// Rasterize the full viewport or crop to `node-id`'s bounds, encode as
+    /// PNG, save to `path` (or `zenafx-screenshot-<n>.png`), and return path.
+    capture-screenshot: func(node-id: option<u32>, path: option<string>) -> result<string, string>;
+  }
+
   /// How a component is started.
   ///
   /// One function and no types: a component builds its own tree through

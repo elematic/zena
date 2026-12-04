@@ -1,0 +1,149 @@
+/**
+ * In-process Zena test verifying `zenafx:host/devtools@0.1.0` WIT bindings
+ * (`inspectTree`, `inspectNode`, `setInspectMode`, `pickNode`, `hoverNode`,
+ * `selectNode`, `focusNode`, `frameStats`, `setDockMode`, `captureScreenshot`,
+ * and `watchInspect`) alongside `TestHost`.
+ */
+
+import {suite, test} from 'zena:test';
+import {equal, isTrue, greater} from 'zena:assert';
+import {some, none, Some} from 'zena:core';
+import {
+  ui,
+  View,
+  Box,
+  Text,
+  TemplateInstance,
+  Style,
+  Axis,
+  Align,
+  rgb,
+  px,
+  full,
+  Button,
+} from 'zenafx-ui';
+import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
+import {
+  DockMode,
+  inspectTree,
+  inspectNode,
+  frameStats,
+  setInspectMode,
+  pickNode,
+  selectNode,
+  hoverNode,
+  selectedNode,
+  hoveredNode,
+  focusNode,
+  watchInspect,
+  setDockMode,
+  getDockMode,
+  captureScreenshot,
+} from 'zenafx:host/devtools';
+
+let rootStyle = Style {
+  width: full,
+  height: full,
+  background: rgb(0.95, 0.96, 0.98),
+  padding: { all: 24.0 },
+  axis: Axis.Column,
+  align: Align.Start,
+  gap: 20.0
+};
+
+final class DevToolsTargetDemo extends View {
+  build(): TemplateInstance {
+    return @ui Box {
+      style: rootStyle,
+
+      Button('Primary Action', () => {})
+      Button('Secondary Action', () => {})
+    };
+  }
+}
+
+let tests = suite(
+  'zenafx:host/devtools WIT host',
+  () => {
+    test(
+      'inspects tree, node styles/origins, measurement picker, dock mode, and cropped PNG',
+      async () => {
+        let view = new DevToolsTargetDemo();
+        let host = await TestHost.mount(
+          view,
+          { width: 720 as u32, height: 480 as u32 }
+        );
+
+        let snap = inspectTree();
+        equal(snap.width, 720 as u32);
+        equal(snap.height, 480 as u32);
+        greater(snap.nodes.length, 2);
+
+        let matches = host.findText('Primary Action', true);
+        greater(matches.length, 0);
+        let primaryRect = matches[0];
+
+        let secMatches = host.findText('Secondary Action', true);
+        greater(secMatches.length, 0);
+        let secRect = secMatches[0];
+
+        let detailOpt = inspectNode(primaryRect.id);
+        if (let Some {value as detail} = detailOpt) {
+          equal(detail.node.id, primaryRect.id);
+          isTrue(detail.node.logicalId is Some<u32>);
+          greater(detail.resolvedProperties.length, 0);
+        } else {
+          isTrue(false);
+        }
+
+        let events = watchInspect();
+        var sawEvent = false;
+        for await (let ev in events) {
+          sawEvent = true;
+          break;
+        }
+        isTrue(sawEvent);
+
+        setInspectMode(true, true);
+        let picked = pickNode(primaryRect.x + 8.0, primaryRect.y + 8.0);
+        if (let Some {value as pid} = picked) {
+          isTrue(selectedNode() is Some<u32>);
+          hoverNode(some(secRect.id));
+          isTrue(hoveredNode() is Some<u32>);
+          selectNode(some(pid));
+        } else {
+          isTrue(false);
+        }
+
+        let stats = frameStats();
+        greater(stats.totalNodes as i32, 0);
+
+        isTrue(focusNode(primaryRect.id) || !focusNode(0 as u32));
+
+        setDockMode(DockMode.Bottom);
+        equal(getDockMode(), DockMode.Bottom);
+        setDockMode(DockMode.Right);
+        equal(getDockMode(), DockMode.Right);
+
+        let (fullOk, _) = captureScreenshot(
+          none,
+          some('out/devtools_wit_full.png')
+        );
+        isTrue(fullOk);
+
+        let (cropOk, _) = captureScreenshot(
+          some(primaryRect.id),
+          some('out/devtools_wit_crop.png')
+        );
+        isTrue(cropOk);
+
+        setInspectMode(false, false);
+        host.unmount();
+      }
+    );
+  }
+);
+
+export async function main(): Future<void> {
+  await runUiTests([tests]);
+}

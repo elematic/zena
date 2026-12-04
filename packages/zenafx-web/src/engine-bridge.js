@@ -519,9 +519,44 @@ export class RenderEngine {
     return JSON.parse(decodeUtf8(this.#readOutBytes()));
   }
 
+  inspectTree() {
+    this.#exports.engine_inspect_tree_json(this.#handle);
+    return JSON.parse(decodeUtf8(this.#readOutBytes()));
+  }
+
   inspectA11y() {
     this.#exports.engine_inspect_a11y_json(this.#handle);
     return JSON.parse(decodeUtf8(this.#readOutBytes()));
+  }
+
+  setInspectState({hovered = null, selected = null, measure = false} = {}) {
+    return (
+      this.#exports.core_set_inspect_state(
+        this.#handle,
+        hovered !== null ? 1 : 0,
+        hovered ?? 0,
+        selected !== null ? 1 : 0,
+        selected ?? 0,
+        measure ? 1 : 0,
+      ) !== 0
+    );
+  }
+
+  captureScreenshot(nodeId = null, scale = 1.0) {
+    const len = this.#exports.engine_capture_screenshot_png(
+      this.#handle,
+      nodeId !== null ? 1 : 0,
+      nodeId ?? 0,
+      scale,
+    );
+    if (!len) {
+      throw new Error(
+        nodeId !== null
+          ? `Failed to capture screenshot for node ${nodeId}`
+          : 'Failed to capture viewport screenshot',
+      );
+    }
+    return this.#readOutBytes();
   }
 
   dispose() {

@@ -8,6 +8,7 @@
 //! `docs/design/zenafx-ui.md`.
 
 use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -23,7 +24,8 @@ use super::events::{KeyEvent, Modifiers, PointerInput};
 use super::scene::Cursor;
 use super::paint::Painter;
 use super::text::TextEngine;
-use super::types::{Color, Command, FrameEvent, HostEnv};
+use super::types::{Color, Command, FrameEvent, HostEnv, Rect};
+use crate::loader::devtools::DevToolsDockMode;
 
 /// How far one notch of a mouse wheel scrolls, in physical pixels. Three
 /// lines of body text, near enough, which is what desktops default to.
@@ -130,6 +132,11 @@ pub trait Scene {
         false
     }
 
+    /// Update the live DevTools inspect highlight with optional Alt measurement mode.
+    fn inspect_hover_measure(&mut self, x: f32, y: f32, _measure: bool) -> bool {
+        self.inspect_hover(x, y)
+    }
+
     /// Lock Inspect Mode onto the node at `(x, y)` and return a console report.
     fn inspect_click(&mut self, _x: f32, _y: f32) -> Option<String> {
         None
@@ -139,6 +146,47 @@ pub trait Scene {
     fn clear_inspect(&mut self) -> bool {
         false
     }
+
+    /// Toggle inspect mode and measurement guide visibility on this scene.
+    fn set_inspect_mode(&mut self, _enabled: bool, _measure: bool) {}
+
+    /// Whether inspect mode was enabled via host or DevTools API.
+    fn is_inspect_enabled(&self) -> bool {
+        false
+    }
+
+    /// Record frame presentation and damage telemetry for DevTools `frame-stats`.
+    #[allow(clippy::too_many_arguments)]
+    fn record_frame_telemetry(
+        &self,
+        _frame_index: u64,
+        _width: u32,
+        _height: u32,
+        _scale: f32,
+        _raster_us: u64,
+        _present_us: u64,
+        _dirty_rects: usize,
+        _scroll_blits: usize,
+        _cache_hits: u64,
+    ) {
+    }
+
+    /// Open a DevTools UI component scene attached to this scene's host state.
+    fn open_devtools(
+        &mut self,
+        _devtools_path: &Path,
+        _dock_mode: DevToolsDockMode,
+    ) -> Result<Option<Box<dyn Scene>>> {
+        Ok(None)
+    }
+
+    /// Current DevTools dock mode (`right`, `bottom`, or `window`).
+    fn devtools_dock_mode(&self) -> DevToolsDockMode {
+        DevToolsDockMode::Right
+    }
+
+    /// Register a callback fired when DevTools mutates host inspect/dock state.
+    fn set_devtools_host_relayout(&mut self, _cb: Box<dyn Fn() + Send + Sync>) {}
 
     /// Snapshot the accessibility tree for AccessKit.
     fn a11y_snapshot(&self, _window_title: &str) -> Option<A11ySnapshot> {
@@ -154,6 +202,8 @@ pub trait Scene {
 #[derive(Debug)]
 enum SurfaceEvent {
     Wake,
+    DevToolsWake,
+    HostRelayout,
     AccessKit(accesskit_winit::Event),
 }
 
@@ -171,6 +221,8 @@ pub struct WindowConfig {
     pub height: u32,
     pub inspect: bool,
     pub perf: bool,
+    pub devtools: Option<PathBuf>,
+    pub devtools_dock: DevToolsDockMode,
 }
 
 impl Default for WindowConfig {
@@ -181,8 +233,174 @@ impl Default for WindowConfig {
             height: 600,
             inspect: false,
             perf: false,
+            devtools: None,
+            devtools_dock: DevToolsDockMode::Right,
         }
     }
+}
+
+/// Split geometry for a docked DevTools panel (`right` or `bottom`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct DevToolsSplit {
+    pub app_rect: Rect,
+    pub divider_rect: Rect,
+    pub devtools_rect: Rect,
+}
+
+/// Divide `(total_w, total_h)` into inspected app and docked DevTools panel
+/// rects with a 1px divider between them.
+pub fn split_devtools_viewport(
+    total_w: u32,
+    total_h: u32,
+    mode: DevToolsDockMode,
+) -> DevToolsSplit {
+    let fw = total_w as f32;
+    let fh = total_h as f32;
+    match mode {
+        DevToolsDockMode::Right => {
+            let max_dev = total_w.saturating_sub(240);
+            let dev_w = if max_dev == 0 {
+                0
+            } else {
+                ((fw * 0.36).round() as u32).clamp(240.min(max_dev), 460.min(max_dev))
+            };
+            let app_w = total_w.saturating_sub(dev_w);
+            let panel_x = (app_w + 1).min(total_w) as f32;
+            let panel_w = total_w.saturating_sub(app_w + 1) as f32;
+            DevToolsSplit {
+                app_rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: app_w as f32,
+                    height: fh,
+                },
+                divider_rect: Rect {
+                    x: app_w as f32,
+                    y: 0.0,
+                    width: if panel_w > 0.0 { 1.0 } else { 0.0 },
+                    height: fh,
+                },
+                devtools_rect: Rect {
+                    x: panel_x,
+                    y: 0.0,
+                    width: panel_w,
+                    height: fh,
+                },
+            }
+        }
+        DevToolsDockMode::Bottom => {
+            let max_dev = total_h.saturating_sub(180);
+            let dev_h = if max_dev == 0 {
+                0
+            } else {
+                ((fh * 0.36).round() as u32).clamp(180.min(max_dev), 360.min(max_dev))
+            };
+            let app_h = total_h.saturating_sub(dev_h);
+            let panel_y = (app_h + 1).min(total_h) as f32;
+            let panel_h = total_h.saturating_sub(app_h + 1) as f32;
+            DevToolsSplit {
+                app_rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: fw,
+                    height: app_h as f32,
+                },
+                divider_rect: Rect {
+                    x: 0.0,
+                    y: app_h as f32,
+                    width: fw,
+                    height: if panel_h > 0.0 { 1.0 } else { 0.0 },
+                },
+                devtools_rect: Rect {
+                    x: 0.0,
+                    y: panel_y,
+                    width: fw,
+                    height: panel_h,
+                },
+            }
+        }
+        DevToolsDockMode::Window => {
+            let zero = Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            };
+            DevToolsSplit {
+                app_rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: fw,
+                    height: fh,
+                },
+                divider_rect: zero,
+                devtools_rect: zero,
+            }
+        }
+    }
+}
+
+/// Copy a `0RGB` framebuffer `src` (`src_w x src_h`) into `dst` (`dst_stride` wide)
+/// at `(dst_x, dst_y)`, clipping safely to `dst` height/stride.
+pub fn blit_0rgb_rect(
+    dst: &mut [u32],
+    dst_stride: usize,
+    dst_x: usize,
+    dst_y: usize,
+    src_w: usize,
+    src_h: usize,
+    src: &[u32],
+) {
+    if dst_stride == 0 || src_w == 0 || src_h == 0 {
+        return;
+    }
+    let dst_h = dst.len() / dst_stride;
+    let copy_w = src_w.min(dst_stride.saturating_sub(dst_x));
+    let copy_h = src_h.min(dst_h.saturating_sub(dst_y));
+    if copy_w == 0 || copy_h == 0 {
+        return;
+    }
+    for row in 0..copy_h {
+        let src_start = row * src_w;
+        let dst_start = (dst_y + row) * dst_stride + dst_x;
+        if src_start + copy_w <= src.len() && dst_start + copy_w <= dst.len() {
+            dst[dst_start..dst_start + copy_w]
+                .copy_from_slice(&src[src_start..src_start + copy_w]);
+        }
+    }
+}
+
+fn fill_0rgb_rect(dst: &mut [u32], dst_stride: usize, rect: Rect, color_0rgb: u32) {
+    if dst_stride == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    let dst_h = dst.len() / dst_stride;
+    let x0 = (rect.x.max(0.0) as usize).min(dst_stride);
+    let y0 = (rect.y.max(0.0) as usize).min(dst_h);
+    let x1 = ((rect.x + rect.width).ceil().max(0.0) as usize).min(dst_stride);
+    let y1 = ((rect.y + rect.height).ceil().max(0.0) as usize).min(dst_h);
+    for y in y0..y1 {
+        let row = y * dst_stride;
+        dst[row + x0..row + x1].fill(color_0rgb);
+    }
+}
+
+pub fn resolve_devtools_path(configured: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = configured
+        && !p.as_os_str().is_empty()
+    {
+        return Some(p.to_path_buf());
+    }
+    if let Ok(env_path) = std::env::var("ZENAFX_DEVTOOLS_WASM")
+        && !env_path.trim().is_empty()
+    {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let default_path = crate::loader::platform::repo_package_dir().join("out/devtools.wasm");
+    default_path.is_file().then_some(default_path)
 }
 
 /// Open a window and run `scene` in it until it is closed.
@@ -206,9 +424,17 @@ pub fn run(config: WindowConfig, mut scene: impl Scene + 'static) -> Result<()> 
 
     let inspect_mode = config.inspect;
     let perf_mode = config.perf;
+    let devtools_dock = config.devtools_dock;
+    let initial_devtools = config.devtools.clone();
     if inspect_mode {
-        eprintln!("[zfx inspect] Inspect Mode active (hover to highlight, click to dump, Ctrl/Cmd+Shift+I to toggle)");
+        eprintln!(
+            "[zfx inspect] Inspect Mode active (hover to highlight, Alt to measure, click to select, Ctrl/Cmd+Shift+C or Ctrl/Cmd+Shift+I to toggle)"
+        );
     }
+    let relayout_proxy = proxy.clone();
+    scene.set_devtools_host_relayout(Box::new(move || {
+        let _ = relayout_proxy.send_event(SurfaceEvent::HostRelayout);
+    }));
     let mut app = App {
         config,
         scene: Box::new(scene),
@@ -218,7 +444,16 @@ pub fn run(config: WindowConfig, mut scene: impl Scene + 'static) -> Result<()> 
         frames: 0,
         inspect_mode,
         perf_mode,
+        devtools_open: initial_devtools.is_some(),
+        devtools_dock,
+        devtools_scene: None,
+        devtools_painter: None,
+        devtools_window: None,
+        devtools_focused: false,
     };
+    if initial_devtools.is_some() {
+        app.ensure_devtools_loaded();
+    }
     event_loop.run_app(&mut app).context("the window loop failed")
 }
 
@@ -247,6 +482,262 @@ struct App {
     frames: u64,
     inspect_mode: bool,
     perf_mode: bool,
+    devtools_open: bool,
+    devtools_dock: DevToolsDockMode,
+    devtools_scene: Option<Box<dyn Scene>>,
+    devtools_painter: Option<Painter>,
+    devtools_window: Option<Live>,
+    devtools_focused: bool,
+}
+
+impl App {
+    fn ensure_devtools_loaded(&mut self) -> bool {
+        if self.devtools_scene.is_some() {
+            return true;
+        }
+        let Some(path) = resolve_devtools_path(self.config.devtools.as_deref()) else {
+            return false;
+        };
+        match self.scene.open_devtools(&path, self.devtools_dock) {
+            Ok(Some(mut dev_scene)) => {
+                let wake_proxy = self.proxy.clone();
+                dev_scene.woken_by(Arc::new(move || {
+                    let _ = wake_proxy.send_event(SurfaceEvent::DevToolsWake);
+                }));
+                self.devtools_scene = Some(dev_scene);
+                self.devtools_painter = Some(Painter::new(360, 600));
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                log::error!("failed to load devtools component {}: {e:?}", path.display());
+                eprintln!("[zfx devtools] failed to load {}: {e}", path.display());
+                false
+            }
+        }
+    }
+
+    fn sync_devtools_window(&mut self, event_loop: &ActiveEventLoop) {
+        self.devtools_dock = self.scene.devtools_dock_mode();
+        let wants_separate = self.devtools_open
+            && self.devtools_scene.is_some()
+            && self.devtools_dock == DevToolsDockMode::Window;
+        if wants_separate && self.devtools_window.is_none() {
+            let attrs = Window::default_attributes()
+                .with_title("ZenaFX DevTools")
+                .with_inner_size(winit::dpi::LogicalSize::new(920, 620))
+                .with_visible(false);
+            if let Ok(win) = event_loop.create_window(attrs) {
+                let win = Arc::new(win);
+                let a11y_adapter = accesskit_winit::Adapter::with_event_loop_proxy(
+                    event_loop,
+                    &win,
+                    self.proxy.clone(),
+                );
+                win.set_visible(true);
+                if let Ok(ctx) = softbuffer::Context::new(win.clone())
+                    && let Ok(surface) = softbuffer::Surface::new(&ctx, win.clone())
+                {
+                    let sz = win.inner_size();
+                    let scale = normalized_scale(win.scale_factor() as f32);
+                    let mut dev_painter = Painter::new(sz.width as u16, sz.height as u16);
+                    dev_painter.set_scale(scale);
+                    win.request_redraw();
+                    self.devtools_window = Some(Live {
+                        window: win,
+                        surface,
+                        painter: dev_painter,
+                        a11y_adapter,
+                        a11y: AccessKitBridge::new(),
+                        cursor: (0.0, 0.0),
+                        shown: Cursor::Default,
+                        modifiers: Modifiers::default(),
+                    });
+                }
+            }
+        } else if !wants_separate && self.devtools_window.is_some() {
+            self.devtools_window = None;
+        }
+    }
+
+    fn toggle_inspect_mode(&mut self, alt_held: bool, cursor: (f32, f32)) {
+        self.inspect_mode = !self.inspect_mode;
+        self.scene.set_inspect_mode(self.inspect_mode, alt_held);
+        if self.inspect_mode {
+            eprintln!(
+                "[zfx inspect] Inspect Mode ON (hover to highlight, Alt to measure, click to select)"
+            );
+            let _ = self
+                .scene
+                .inspect_hover_measure(cursor.0, cursor.1, alt_held);
+        } else {
+            eprintln!("[zfx inspect] Inspect Mode OFF");
+            let _ = self.scene.clear_inspect();
+        }
+    }
+
+    fn toggle_devtools(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.devtools_open {
+            if self.ensure_devtools_loaded() {
+                self.devtools_open = true;
+                self.sync_devtools_window(event_loop);
+            } else {
+                // Fallback when no devtools.wasm is present on disk yet.
+                if let Some(live) = self.window.as_ref() {
+                    let cursor = live.cursor;
+                    let alt = live.modifiers.alt;
+                    self.toggle_inspect_mode(alt, cursor);
+                }
+            }
+        } else {
+            self.devtools_open = false;
+            self.devtools_focused = false;
+            self.sync_devtools_window(event_loop);
+        }
+        if let Some(live) = self.window.as_ref() {
+            live.window.request_redraw();
+        }
+    }
+
+    fn docked_split(&self, total_w: u32, total_h: u32) -> Option<DevToolsSplit> {
+        if self.devtools_open
+            && self.devtools_scene.is_some()
+            && self.devtools_dock != DevToolsDockMode::Window
+        {
+            Some(split_devtools_viewport(total_w, total_h, self.devtools_dock))
+        } else {
+            None
+        }
+    }
+
+    fn handle_devtools_window_event(&mut self, event: WindowEvent) {
+        let (Some(live), Some(dev_scene)) =
+            (self.devtools_window.as_mut(), self.devtools_scene.as_mut())
+        else {
+            return;
+        };
+        live.a11y_adapter.process_event(&live.window, &event);
+        match event {
+            WindowEvent::CloseRequested => {
+                self.devtools_open = false;
+                self.devtools_window = None;
+                return;
+            }
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                let scale = normalized_scale(live.window.scale_factor() as f32);
+                live.painter.set_scale(scale);
+                live.window.request_redraw();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let scale = normalized_scale(live.window.scale_factor() as f32);
+                live.cursor = (position.x as f32 / scale, position.y as f32 / scale);
+                if dev_scene.pointer(PointerInput::Moved {
+                    x: live.cursor.0,
+                    y: live.cursor.1,
+                }) {
+                    live.window.request_redraw();
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if dev_scene.pointer(PointerInput::Left) {
+                    live.window.request_redraw();
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let scale = normalized_scale(live.window.scale_factor() as f32);
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (-x * WHEEL_NOTCH, -y * WHEEL_NOTCH),
+                    MouseScrollDelta::PixelDelta(by) => {
+                        (-by.x as f32 / scale, -by.y as f32 / scale)
+                    }
+                };
+                if dev_scene.pointer(PointerInput::Wheel {
+                    x: live.cursor.0,
+                    y: live.cursor.1,
+                    dx,
+                    dy,
+                }) {
+                    live.window.request_redraw();
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if dev_scene.pointer(PointerInput::Button {
+                    x: live.cursor.0,
+                    y: live.cursor.1,
+                    button: button_code(button),
+                    down: state == ElementState::Pressed,
+                }) {
+                    live.window.request_redraw();
+                }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                let held = modifiers.state();
+                live.modifiers = Modifiers {
+                    shift: held.shift_key(),
+                    control: held.control_key(),
+                    alt: held.alt_key(),
+                    meta: held.super_key(),
+                };
+                dev_scene.set_modifiers(live.modifiers);
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let down = event.state == ElementState::Pressed;
+                let key = key_name(&event.logical_key);
+                if down && !event.repeat && key == "F12" {
+                    self.devtools_open = false;
+                    self.devtools_window = None;
+                    return;
+                }
+                if dev_scene.key(KeyEvent {
+                    down,
+                    key,
+                    code: code_name(event.physical_key),
+                    modifiers: live.modifiers,
+                    repeat: event.repeat,
+                    text: typed(down, event.text.as_deref(), live.modifiers),
+                }) {
+                    live.window.request_redraw();
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let size = live.window.inner_size();
+                let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+                else {
+                    return;
+                };
+                let scale = normalized_scale(live.window.scale_factor() as f32);
+                let logical_w = ((size.width as f32) / scale).round().max(1.0) as u32;
+                let logical_h = ((size.height as f32) / scale).round().max(1.0) as u32;
+                let frame = FrameEvent {
+                    time_ms: self.started.elapsed().as_secs_f64() * 1000.0,
+                    width: logical_w,
+                    height: logical_h,
+                    scale,
+                };
+                live.painter.resize(size.width as u16, size.height as u16);
+                live.painter.set_scale(scale);
+                let bg = dev_scene.background();
+                dev_scene.with_frame_text(frame, &mut |commands, text| {
+                    live.painter.draw(commands, bg, text);
+                });
+                if live.surface.resize(w, h).is_ok()
+                    && let Ok(mut buf) = live.surface.buffer_mut()
+                {
+                    live.painter.blit_to(&mut buf);
+                    let _ = buf.present();
+                }
+                if dev_scene.wants_another_frame() {
+                    live.window.request_redraw();
+                }
+            }
+            _ => {}
+        }
+        let cursor = dev_scene.cursor();
+        if cursor != live.shown {
+            live.window.set_cursor(icon(cursor));
+            live.shown = cursor;
+        }
+    }
 }
 
 impl ApplicationHandler<SurfaceEvent> for App {
@@ -316,16 +807,35 @@ impl ApplicationHandler<SurfaceEvent> for App {
         window.request_redraw();
     }
 
-    /// A [`Wake`] or AccessKit event routed through the event loop proxy.
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: SurfaceEvent) {
-        let Some(live) = self.window.as_mut() else {
-            return;
-        };
+    /// A [`Wake`], DevTools relayout, or AccessKit event routed through the event loop proxy.
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: SurfaceEvent) {
         match event {
             SurfaceEvent::Wake => {
-                live.window.request_redraw();
+                if let Some(live) = self.window.as_ref() {
+                    live.window.request_redraw();
+                }
+            }
+            SurfaceEvent::DevToolsWake => {
+                if let Some(dev_live) = self.devtools_window.as_ref() {
+                    dev_live.window.request_redraw();
+                } else if let Some(live) = self.window.as_ref() {
+                    live.window.request_redraw();
+                }
+            }
+            SurfaceEvent::HostRelayout => {
+                self.inspect_mode = self.scene.is_inspect_enabled();
+                self.sync_devtools_window(event_loop);
+                if let Some(live) = self.window.as_ref() {
+                    live.window.request_redraw();
+                }
+                if let Some(dev_live) = self.devtools_window.as_ref() {
+                    dev_live.window.request_redraw();
+                }
             }
             SurfaceEvent::AccessKit(ak_event) => {
+                let Some(live) = self.window.as_mut() else {
+                    return;
+                };
                 if ak_event.window_id != live.window.id() {
                     return;
                 }
@@ -355,27 +865,67 @@ impl ApplicationHandler<SurfaceEvent> for App {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _id: WindowId,
+        id: WindowId,
         event: WindowEvent,
     ) {
+        if self
+            .devtools_window
+            .as_ref()
+            .is_some_and(|dw| dw.window.id() == id)
+        {
+            self.handle_devtools_window_event(event);
+            return;
+        }
+        let scale = self
+            .window
+            .as_ref()
+            .map(|l| normalized_scale(l.window.scale_factor() as f32))
+            .unwrap_or(1.0);
+        let split = self.window.as_ref().and_then(|l| {
+            let sz = l.window.inner_size();
+            let lw = ((sz.width as f32) / scale).round().max(1.0) as u32;
+            let lh = ((sz.height as f32) / scale).round().max(1.0) as u32;
+            self.docked_split(lw, lh)
+        });
         let Some(live) = self.window.as_mut() else {
             return;
         };
         live.a11y_adapter.process_event(&live.window, &event);
+        let point_in_devtools = |x: f32, y: f32| -> Option<(f32, f32)> {
+            let s = split?;
+            let r = s.devtools_rect;
+            (x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)
+                .then_some((x - r.x, y - r.y))
+        };
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
 
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 let scale = normalized_scale(live.window.scale_factor() as f32);
                 live.painter.set_scale(scale);
+                if let Some(dev_painter) = self.devtools_painter.as_mut() {
+                    dev_painter.set_scale(scale);
+                }
                 live.window.request_redraw();
             }
 
             WindowEvent::CursorMoved { position, .. } => {
                 let scale = normalized_scale(live.window.scale_factor() as f32);
                 live.cursor = (position.x as f32 / scale, position.y as f32 / scale);
+                if let Some((dx, dy)) = point_in_devtools(live.cursor.0, live.cursor.1)
+                    && let Some(dev_scene) = self.devtools_scene.as_mut()
+                {
+                    if dev_scene.pointer(PointerInput::Moved { x: dx, y: dy }) {
+                        live.window.request_redraw();
+                    }
+                    return;
+                }
                 if self.inspect_mode {
-                    if self.scene.inspect_hover(live.cursor.0, live.cursor.1) {
+                    if self.scene.inspect_hover_measure(
+                        live.cursor.0,
+                        live.cursor.1,
+                        live.modifiers.alt,
+                    ) {
                         live.window.request_redraw();
                     }
                     return;
@@ -390,6 +940,9 @@ impl ApplicationHandler<SurfaceEvent> for App {
             }
 
             WindowEvent::CursorLeft { .. } => {
+                if let Some(dev_scene) = self.devtools_scene.as_mut() {
+                    let _ = dev_scene.pointer(PointerInput::Left);
+                }
                 if self.inspect_mode {
                     if self.scene.clear_inspect() {
                         live.window.request_redraw();
@@ -413,6 +966,19 @@ impl ApplicationHandler<SurfaceEvent> for App {
                         (-by.x as f32 / scale, -by.y as f32 / scale)
                     }
                 };
+                if let Some((lx, ly)) = point_in_devtools(live.cursor.0, live.cursor.1)
+                    && let Some(dev_scene) = self.devtools_scene.as_mut()
+                {
+                    if dev_scene.pointer(PointerInput::Wheel {
+                        x: lx,
+                        y: ly,
+                        dx,
+                        dy,
+                    }) {
+                        live.window.request_redraw();
+                    }
+                    return;
+                }
                 let wants = self.scene.pointer(PointerInput::Wheel {
                     x: live.cursor.0,
                     y: live.cursor.1,
@@ -425,6 +991,25 @@ impl ApplicationHandler<SurfaceEvent> for App {
             }
 
             WindowEvent::MouseInput { state, button, .. } => {
+                if let Some((dx, dy)) = point_in_devtools(live.cursor.0, live.cursor.1)
+                    && let Some(dev_scene) = self.devtools_scene.as_mut()
+                {
+                    if state == ElementState::Pressed {
+                        self.devtools_focused = true;
+                    }
+                    if dev_scene.pointer(PointerInput::Button {
+                        x: dx,
+                        y: dy,
+                        button: button_code(button),
+                        down: state == ElementState::Pressed,
+                    }) {
+                        live.window.request_redraw();
+                    }
+                    return;
+                }
+                if state == ElementState::Pressed {
+                    self.devtools_focused = false;
+                }
                 if self.inspect_mode {
                     if state == ElementState::Pressed && button == MouseButton::Left {
                         if let Some(report) =
@@ -449,6 +1034,7 @@ impl ApplicationHandler<SurfaceEvent> for App {
 
             WindowEvent::ModifiersChanged(modifiers) => {
                 let held = modifiers.state();
+                let alt_changed = live.modifiers.alt != held.alt_key();
                 live.modifiers = Modifiers {
                     shift: held.shift_key(),
                     control: held.control_key(),
@@ -456,6 +1042,17 @@ impl ApplicationHandler<SurfaceEvent> for App {
                     meta: held.super_key(),
                 };
                 self.scene.set_modifiers(live.modifiers);
+                if let Some(dev_scene) = self.devtools_scene.as_mut() {
+                    dev_scene.set_modifiers(live.modifiers);
+                }
+                if self.inspect_mode && alt_changed {
+                    let _ = self.scene.inspect_hover_measure(
+                        live.cursor.0,
+                        live.cursor.1,
+                        live.modifiers.alt,
+                    );
+                    live.window.request_redraw();
+                }
             }
 
             WindowEvent::ThemeChanged(theme) => {
@@ -477,31 +1074,39 @@ impl ApplicationHandler<SurfaceEvent> for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 let down = event.state == ElementState::Pressed;
                 let key = key_name(&event.logical_key);
+                if down && !event.repeat && key == "F12" {
+                    self.toggle_devtools(event_loop);
+                    return;
+                }
                 if down
                     && !event.repeat
                     && live.modifiers.shift
                     && (live.modifiers.control || live.modifiers.meta)
-                    && key.eq_ignore_ascii_case("i")
+                    && (key.eq_ignore_ascii_case("i") || key.eq_ignore_ascii_case("c"))
                 {
-                    self.inspect_mode = !self.inspect_mode;
-                    if self.inspect_mode {
-                        eprintln!("[zfx inspect] Inspect Mode ON (hover to highlight, click to dump)");
-                        self.scene.inspect_hover(live.cursor.0, live.cursor.1);
-                    } else {
-                        eprintln!("[zfx inspect] Inspect Mode OFF");
-                        self.scene.clear_inspect();
+                    let cursor = live.cursor;
+                    let alt = live.modifiers.alt;
+                    self.toggle_inspect_mode(alt, cursor);
+                    if let Some(live) = self.window.as_ref() {
+                        live.window.request_redraw();
                     }
-                    live.window.request_redraw();
                     return;
                 }
-                let wants = self.scene.key(KeyEvent {
+                let key_event = KeyEvent {
                     down,
                     key,
                     code: code_name(event.physical_key),
                     modifiers: live.modifiers,
                     repeat: event.repeat,
                     text: typed(down, event.text.as_deref(), live.modifiers),
-                });
+                };
+                let wants = if self.devtools_focused && self.devtools_open
+                    && let Some(dev_scene) = self.devtools_scene.as_mut()
+                {
+                    dev_scene.key(key_event)
+                } else {
+                    self.scene.key(key_event)
+                };
                 if wants {
                     live.window.request_redraw();
                 }
@@ -511,21 +1116,91 @@ impl ApplicationHandler<SurfaceEvent> for App {
                 let size = live.window.inner_size();
                 let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
                 else {
-                    // A zero-sized window is minimised; there is nothing to
-                    // draw and softbuffer will not take the resize.
                     return;
                 };
 
                 let scale = normalized_scale(live.window.scale_factor() as f32);
                 let logical_w = ((size.width as f32) / scale).round().max(1.0) as u32;
                 let logical_h = ((size.height as f32) / scale).round().max(1.0) as u32;
+
+                struct DockedPhysical {
+                    dev_log_w: u32,
+                    dev_log_h: u32,
+                    div_px: Rect,
+                    dev_px_x: usize,
+                    dev_px_y: usize,
+                    dev_px_w: u32,
+                    dev_px_h: u32,
+                }
+
+                let (app_log_w, app_log_h, app_px_w, app_px_h, docked) = match split {
+                    Some(s) if s.devtools_rect.width > 0.0 && s.devtools_rect.height > 0.0 => {
+                        let alw = (s.app_rect.width.round() as u32).max(1);
+                        let alh = (s.app_rect.height.round() as u32).max(1);
+                        let dlw = (s.devtools_rect.width.round() as u32).max(1);
+                        let dlh = (s.devtools_rect.height.round() as u32).max(1);
+                        if s.devtools_rect.x > 0.0 {
+                            let apw = ((s.app_rect.width * scale).round() as u32).clamp(1, size.width);
+                            let div_w = (s.divider_rect.width * scale).round().max(1.0) as u32;
+                            let dev_x = (apw + div_w).min(size.width);
+                            let dev_w = size.width.saturating_sub(dev_x).max(1);
+                            (
+                                alw,
+                                alh,
+                                apw,
+                                size.height,
+                                Some(DockedPhysical {
+                                    dev_log_w: dlw,
+                                    dev_log_h: dlh,
+                                    div_px: Rect {
+                                        x: apw as f32,
+                                        y: 0.0,
+                                        width: div_w.min(size.width.saturating_sub(apw)) as f32,
+                                        height: size.height as f32,
+                                    },
+                                    dev_px_x: dev_x as usize,
+                                    dev_px_y: 0,
+                                    dev_px_w: dev_w,
+                                    dev_px_h: size.height,
+                                }),
+                            )
+                        } else {
+                            let aph = ((s.app_rect.height * scale).round() as u32).clamp(1, size.height);
+                            let div_h = (s.divider_rect.height * scale).round().max(1.0) as u32;
+                            let dev_y = (aph + div_h).min(size.height);
+                            let dev_h = size.height.saturating_sub(dev_y).max(1);
+                            (
+                                alw,
+                                alh,
+                                size.width,
+                                aph,
+                                Some(DockedPhysical {
+                                    dev_log_w: dlw,
+                                    dev_log_h: dlh,
+                                    div_px: Rect {
+                                        x: 0.0,
+                                        y: aph as f32,
+                                        width: size.width as f32,
+                                        height: div_h.min(size.height.saturating_sub(aph)) as f32,
+                                    },
+                                    dev_px_x: 0,
+                                    dev_px_y: dev_y as usize,
+                                    dev_px_w: size.width,
+                                    dev_px_h: dev_h,
+                                }),
+                            )
+                        }
+                    }
+                    _ => (logical_w, logical_h, size.width, size.height, None),
+                };
+
                 let frame = FrameEvent {
                     time_ms: self.started.elapsed().as_secs_f64() * 1000.0,
-                    width: logical_w,
-                    height: logical_h,
+                    width: app_log_w,
+                    height: app_log_h,
                     scale,
                 };
-                live.painter.resize(size.width as u16, size.height as u16);
+                live.painter.resize(app_px_w as u16, app_px_h as u16);
                 live.painter.set_scale(scale);
                 let background = self.scene.background();
                 let mut raster_us = 0;
@@ -541,6 +1216,25 @@ impl ApplicationHandler<SurfaceEvent> for App {
                     live.a11y_adapter.update_if_active(|| update);
                 }
 
+                if let (Some(dp), Some(dev_scene), Some(dev_painter)) = (
+                    docked.as_ref(),
+                    self.devtools_scene.as_mut(),
+                    self.devtools_painter.as_mut(),
+                ) {
+                    dev_painter.resize(dp.dev_px_w as u16, dp.dev_px_h as u16);
+                    dev_painter.set_scale(scale);
+                    let dev_frame = FrameEvent {
+                        time_ms: frame.time_ms,
+                        width: dp.dev_log_w,
+                        height: dp.dev_log_h,
+                        scale,
+                    };
+                    let dbg = dev_scene.background();
+                    dev_scene.with_frame_text(dev_frame, &mut |cmds, text| {
+                        dev_painter.draw(cmds, dbg, text);
+                    });
+                }
+
                 let present_start = Instant::now();
                 if let Err(e) = live.surface.resize(w, h) {
                     log::error!("could not resize the surface: {e}");
@@ -548,17 +1242,58 @@ impl ApplicationHandler<SurfaceEvent> for App {
                 }
                 match live.surface.buffer_mut() {
                     Ok(mut buffer) => {
-                        live.painter.blit_to(&mut buffer);
+                        if let Some(dp) = docked.as_ref() {
+                            let app_stride = app_px_w as usize;
+                            let mut app_buf = vec![0u32; app_stride * (app_px_h as usize)];
+                            live.painter.blit_to(&mut app_buf);
+                            blit_0rgb_rect(
+                                &mut buffer,
+                                size.width as usize,
+                                0,
+                                0,
+                                app_stride,
+                                app_px_h as usize,
+                                &app_buf,
+                            );
+                            fill_0rgb_rect(&mut buffer, size.width as usize, dp.div_px, 0x002d_333b);
+                            if let Some(dev_painter) = self.devtools_painter.as_ref() {
+                                let (dw, dh) = dev_painter.size();
+                                let mut dev_buf = vec![0u32; (dw as usize) * (dh as usize)];
+                                dev_painter.blit_to(&mut dev_buf);
+                                blit_0rgb_rect(
+                                    &mut buffer,
+                                    size.width as usize,
+                                    dp.dev_px_x,
+                                    dp.dev_px_y,
+                                    dw as usize,
+                                    dh as usize,
+                                    &dev_buf,
+                                );
+                            }
+                        } else {
+                            live.painter.blit_to(&mut buffer);
+                        }
                         if let Err(e) = buffer.present() {
                             log::error!("could not present a frame: {e}");
                         } else {
                             let present_us = present_start.elapsed().as_micros() as u64;
                             self.frames += 1;
+                            self.scene.record_frame_telemetry(
+                                self.frames,
+                                app_log_w,
+                                app_log_h,
+                                scale,
+                                raster_us,
+                                present_us,
+                                live.painter.last_dirty_rects(),
+                                live.painter.last_scroll_blits(),
+                                live.painter.cache_hits(),
+                            );
                             if self.perf_mode
                                 && let Some(perf) = self.scene.perf_snapshot(
                                     self.frames,
-                                    logical_w,
-                                    logical_h,
+                                    app_log_w,
+                                    app_log_h,
                                     scale,
                                     raster_us,
                                     present_us,
@@ -566,15 +1301,15 @@ impl ApplicationHandler<SurfaceEvent> for App {
                             {
                                 eprintln!("{}", crate::driver::format_perf_line(&perf));
                             }
-                            if self.scene.wants_another_frame() {
+                            if self.scene.wants_another_frame()
+                                || (docked.is_some()
+                                    && self
+                                        .devtools_scene
+                                        .as_ref()
+                                        .is_some_and(|d| d.wants_another_frame()))
+                            {
                                 live.window.request_redraw();
                             }
-                            // The first frame is the one worth a line: it says
-                            // the window came up and drew something, and
-                            // `tests/run.rs` waits for it. A component that
-                            // keeps asking for redraws would make every frame
-                            // after it a line, so those are trace and come back
-                            // with `RUST_LOG=zenafx=trace`.
                             let level = if self.frames == 1 {
                                 log::Level::Info
                             } else {
@@ -597,7 +1332,17 @@ impl ApplicationHandler<SurfaceEvent> for App {
             _ => {}
         }
 
-        let cursor = self.scene.cursor();
+        let live = self.window.as_mut().unwrap();
+        let cursor = if self.inspect_mode {
+            Cursor::Crosshair
+        } else if let Some((dx, dy)) = point_in_devtools(live.cursor.0, live.cursor.1)
+            && let Some(dev_scene) = self.devtools_scene.as_ref()
+        {
+            let _ = (dx, dy);
+            dev_scene.cursor()
+        } else {
+            self.scene.cursor()
+        };
         if cursor != live.shown {
             live.window.set_cursor(icon(cursor));
             live.shown = cursor;
@@ -770,5 +1515,38 @@ mod tests {
         assert_eq!(typed(true, Some("\u{7f}"), none), None, "Delete");
         assert_eq!(typed(true, Some("a"), with(true, false, false)), None);
         assert_eq!(typed(true, Some("a"), with(false, true, false)), None);
+    }
+
+    #[test]
+    fn split_devtools_viewport_covers_right_bottom_and_window() {
+        let r = split_devtools_viewport(1200, 800, DevToolsDockMode::Right);
+        assert_eq!(r.app_rect.x, 0.0);
+        assert!(r.app_rect.width >= 740.0 && r.devtools_rect.width >= 400.0);
+        assert_eq!(
+            r.app_rect.width + r.divider_rect.width + r.devtools_rect.width,
+            1200.0
+        );
+
+        let b = split_devtools_viewport(1000, 700, DevToolsDockMode::Bottom);
+        assert_eq!(b.app_rect.y, 0.0);
+        assert!(b.app_rect.height >= 440.0 && b.devtools_rect.height >= 240.0);
+        assert_eq!(
+            b.app_rect.height + b.divider_rect.height + b.devtools_rect.height,
+            700.0
+        );
+
+        let w = split_devtools_viewport(1000, 700, DevToolsDockMode::Window);
+        assert_eq!(w.app_rect.width, 1000.0);
+        assert_eq!(w.devtools_rect.width, 0.0);
+    }
+
+    #[test]
+    fn blit_0rgb_rect_copies_subregion_safely() {
+        let mut dst = vec![0u32; 10 * 6];
+        let src = vec![0x0011_2233u32; 4 * 3];
+        blit_0rgb_rect(&mut dst, 10, 5, 2, 4, 3, &src);
+        assert_eq!(dst[2 * 10 + 5], 0x0011_2233);
+        assert_eq!(dst[4 * 10 + 8], 0x0011_2233);
+        assert_eq!(dst[0], 0);
     }
 }

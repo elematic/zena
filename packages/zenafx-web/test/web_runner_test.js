@@ -1635,6 +1635,67 @@ suite(
   },
 );
 
+suite(
+  'zenafx-web: DevTools inspectTree, inspectState, and captureScreenshot',
+  () => {
+    test('inspectTree exposes box-model stats, measurement overlay runs, and cropped PNG bytes', async () => {
+      const {engine, runner} = await loadComponent('widgets');
+      try {
+        runner.frame(800, 600);
+        const tree = engine.inspectTree();
+        assert.equal(tree.width, 800);
+        assert.equal(tree.height, 600);
+        assert.ok(tree.nodes.length >= 4);
+        assert.ok(tree.stats.totalNodes >= 4);
+
+        const cards = tree.nodes.filter(
+          (n) =>
+            n.parent !== null &&
+            n.bounds !== null &&
+            n.bounds.width > 120 &&
+            n.bounds.height > 80 &&
+            n.bounds.width < 700,
+        );
+        assert.ok(cards.length >= 2);
+        const baseGlyphs = engine
+          .inspectFrame()
+          .commands.filter((c) => c.type === 'glyphs').length;
+
+        // Capture full and cropped PNG before inspect overlay.
+        const fullPng = engine.captureScreenshot(null, 1.0);
+        assert.deepEqual([...fullPng.slice(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
+
+        const target = cards[0];
+        const cropPng = engine.captureScreenshot(target.id, 1.0);
+        assert.deepEqual([...cropPng.slice(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
+        const ihdr = new DataView(cropPng.buffer, cropPng.byteOffset + 16, 8);
+        const cropW = ihdr.getUint32(0, false);
+        const cropH = ihdr.getUint32(4, false);
+        assert.ok(
+          Math.abs(cropW - target.bounds.width) <= 2 &&
+            Math.abs(cropH - target.bounds.height) <= 2,
+          `expected crop size ~${target.bounds.width}x${target.bounds.height}, got ${cropW}x${cropH}`,
+        );
+
+        // Measurement overlay renders box-model bands and pixel label glyphs.
+        engine.setInspectState({
+          selected: cards[0].id,
+          hovered: cards[1].id,
+          measure: true,
+        });
+        runner.frame(800, 600);
+        const measuredGlyphs = engine
+          .inspectFrame()
+          .commands.filter((c) => c.type === 'glyphs').length;
+        assert.ok(measuredGlyphs > baseGlyphs);
+      } finally {
+        runner.dispose();
+        engine.dispose();
+      }
+    });
+  },
+);
+
 suite('zenafx-web: browser bundle compatibility', () => {
   test('src/ modules contain no node: builtin imports', () => {
     const srcDir = path.join(pkgRoot, 'src');

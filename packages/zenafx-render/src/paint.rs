@@ -62,6 +62,15 @@ pub trait PaintBackend {
     fn blit_to(&self, out: &mut [u32]);
     fn blit_rgba_unpremul(&self, out: &mut [u8]);
     fn pixels_rgba_bytes(&self) -> &[u8];
+    fn last_dirty_rects(&self) -> usize {
+        0
+    }
+    fn last_scroll_blits(&self) -> usize {
+        0
+    }
+    fn cache_hits(&self) -> u64 {
+        0
+    }
 }
 
 #[derive(Clone)]
@@ -102,6 +111,7 @@ pub struct Painter {
     scale: f32,
     cache: FrameCache,
     last_dirty_rects: usize,
+    last_scroll_blits: usize,
     cache_hits: u64,
 }
 
@@ -119,6 +129,7 @@ impl Painter {
             scale: 1.0,
             cache: FrameCache::default(),
             last_dirty_rects: 0,
+            last_scroll_blits: 0,
             cache_hits: 0,
         }
     }
@@ -149,6 +160,11 @@ impl Painter {
     /// (`0` for a clean cache hit, `1` for full-frame or single-tile draws).
     pub fn last_dirty_rects(&self) -> usize {
         self.last_dirty_rects
+    }
+
+    /// Number of scroll-blit operations executed on the most recent draw call.
+    pub fn last_scroll_blits(&self) -> usize {
+        self.last_scroll_blits
     }
 
     /// Cumulative clean-frame cache hits (frames skipped in full).
@@ -207,12 +223,13 @@ impl Painter {
 
         if can_incremental {
             let mut dirty_rects: Vec<Rect> = explicit_dirty.to_vec();
-            let mut did_blit = false;
+            let mut blits: usize = 0;
 
             if explicit_dirty.is_empty() && explicit_scrolls.is_empty() {
                 if snapshots_equal(&self.cache.commands, &next) {
                     self.cache_hits += 1;
                     self.last_dirty_rects = 0;
+                    self.last_scroll_blits = 0;
                     return elapsed_us(started);
                 }
                 if let Some(scroll) = detect_vertical_scroll(&self.cache.commands, &next)
@@ -227,26 +244,27 @@ impl Painter {
                         &mut dirty_rects,
                     )
                 {
-                    did_blit = true;
+                    blits = 1;
                 } else {
                     diff_commands(&self.cache.commands, &next, 0, &mut dirty_rects);
                 }
             } else {
                 for sb in explicit_scrolls {
                     if let Some(uncovered) = blit_rect_scroll(&mut self.pixmap, sb, scale) {
-                        did_blit = true;
+                        blits += 1;
                         dirty_rects.push(uncovered);
                     }
                 }
-                if dirty_rects.is_empty() && !did_blit {
+                if dirty_rects.is_empty() && blits == 0 {
                     diff_commands(&self.cache.commands, &next, 0, &mut dirty_rects);
                 }
             }
 
             let tiles = merge_dirty_rects(&dirty_rects, self.width, self.height, scale);
-            if tiles.is_empty() && !did_blit {
+            if tiles.is_empty() && blits == 0 {
                 self.cache_hits += 1;
                 self.last_dirty_rects = 0;
+                self.last_scroll_blits = 0;
                 self.store_snapshot(next, background, scale);
                 return elapsed_us(started);
             }
@@ -261,10 +279,12 @@ impl Painter {
                     self.rasterize_tile(&next, background, text, *tile, scale);
                 }
                 self.last_dirty_rects = tiles.len();
+                self.last_scroll_blits = blits;
                 self.store_snapshot(next, background, scale);
                 return elapsed_us(started);
-            } else if tiles.is_empty() && did_blit {
+            } else if tiles.is_empty() && blits > 0 {
                 self.last_dirty_rects = 0;
+                self.last_scroll_blits = blits;
                 self.store_snapshot(next, background, scale);
                 return elapsed_us(started);
             }
@@ -283,6 +303,7 @@ impl Painter {
             text,
         );
         self.last_dirty_rects = 1;
+        self.last_scroll_blits = 0;
         self.store_snapshot(next, background, scale);
         elapsed_us(started)
     }
@@ -443,6 +464,74 @@ impl Painter {
     pub fn pixels_rgba_bytes(&self) -> &[u8] {
         self.pixmap.data_as_u8_slice()
     }
+
+    /// Encode the current rasterized frame (or a node sub-rect scaled by `scale`)
+    /// as unpremultiplied RGBA8 PNG bytes.
+    pub fn to_png(&self, crop: Option<Rect>, scale: f32) -> Result<Vec<u8>, String> {
+        let (w, h) = (self.width as u32, self.height as u32);
+        let mut full = vec![0u8; (w as usize) * (h as usize) * 4];
+        self.blit_rgba_unpremul(&mut full);
+        if let Some(rect) = crop {
+            let (cw, ch, cropped) = crop_rgba_unpremul(&full, w, h, rect, scale)
+                .ok_or_else(|| "crop bounds lie outside framebuffer".to_owned())?;
+            encode_rgba_png(cw, ch, &cropped)
+        } else {
+            encode_rgba_png(w, h, &full)
+        }
+    }
+}
+
+/// Crop an unpremultiplied RGBA8 framebuffer to `rect` (in logical coordinates
+/// scaled by `scale`). Returns `(crop_width, crop_height, cropped_rgba)`.
+pub fn crop_rgba_unpremul(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    rect: Rect,
+    scale: f32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let s = if scale > 0.0 { scale } else { 1.0 };
+    let expected = (src_w as usize) * (src_h as usize) * 4;
+    if src.len() != expected || src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let x0 = ((rect.x * s).floor() as i64).clamp(0, src_w as i64) as u32;
+    let y0 = ((rect.y * s).floor() as i64).clamp(0, src_h as i64) as u32;
+    let x1 = (((rect.x + rect.width) * s).ceil() as i64).clamp(0, src_w as i64) as u32;
+    let y1 = (((rect.y + rect.height) * s).ceil() as i64).clamp(0, src_h as i64) as u32;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    let mut out = Vec::with_capacity((cw as usize) * (ch as usize) * 4);
+    let stride = (src_w as usize) * 4;
+    let row_bytes = (cw as usize) * 4;
+    for y in y0..y1 {
+        let start = (y as usize) * stride + (x0 as usize) * 4;
+        out.extend_from_slice(&src[start..start + row_bytes]);
+    }
+    Some((cw, ch, out))
+}
+
+/// Encode an unpremultiplied RGBA8 buffer as a PNG byte vector (compatible with
+/// both native targets and `wasm32-unknown-unknown`).
+pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder as _;
+    let expected = (width as usize) * (height as usize) * 4;
+    if rgba.len() != expected {
+        return Err(format!(
+            "RGBA buffer length mismatch: got {}, expected {} ({width}x{height}x4)",
+            rgba.len(),
+            expected
+        ));
+    }
+    let mut out = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut out);
+    encoder
+        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|e| format!("PNG encode failed: {e}"))?;
+    Ok(out)
 }
 
 impl PaintBackend for Painter {
@@ -491,6 +580,18 @@ impl PaintBackend for Painter {
 
     fn pixels_rgba_bytes(&self) -> &[u8] {
         Painter::pixels_rgba_bytes(self)
+    }
+
+    fn last_dirty_rects(&self) -> usize {
+        Painter::last_dirty_rects(self)
+    }
+
+    fn last_scroll_blits(&self) -> usize {
+        Painter::last_scroll_blits(self)
+    }
+
+    fn cache_hits(&self) -> u64 {
+        Painter::cache_hits(self)
     }
 }
 
@@ -2571,5 +2672,54 @@ mod tests {
         fresh.set_scale(2.0);
         fresh.draw(&f1, WHITE, &text);
         assert_eq!(p.pixels(), fresh.pixels());
+    }
+
+    #[test]
+    fn crop_and_encode_png_preserves_region_pixels() {
+        let text = TextEngine::new();
+        let target = Rect {
+            x: 20.0,
+            y: 12.0,
+            width: 32.0,
+            height: 24.0,
+        };
+        let cmds = vec![
+            quad(
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 80.0,
+                    height: 60.0,
+                },
+                Color::rgb(0.1, 0.1, 0.1),
+            ),
+            quad(target, Color::rgb(0.2, 0.7, 0.9)),
+        ];
+        let mut p = Painter::new(80, 60);
+        p.draw(&cmds, WHITE, &text);
+        let png_bytes = p.to_png(Some(target), 1.0).expect("encode cropped png");
+        let img = image::load_from_memory(&png_bytes).expect("decode png").to_rgba8();
+        assert_eq!((img.width(), img.height()), (32, 24));
+        let px = img.get_pixel(16, 12).0;
+        assert!(px[2] > 200 && px[1] > 160 && px[0] < 70, "unexpected crop pixel: {px:?}");
+
+        let mut hidpi = Painter::new(160, 120);
+        hidpi.set_scale(2.0);
+        hidpi.draw(&cmds, WHITE, &text);
+        let hidpi_bytes = hidpi
+            .to_png(Some(target), 2.0)
+            .expect("encode 2x cropped png");
+        let hidpi_img = image::load_from_memory(&hidpi_bytes)
+            .expect("decode 2x png")
+            .to_rgba8();
+        assert_eq!((hidpi_img.width(), hidpi_img.height()), (64, 48));
+        // Check corners as well as center to confirm 2x rasterization filled the full crop.
+        for (cx, cy) in [(2, 2), (32, 24), (61, 45)] {
+            let hp = hidpi_img.get_pixel(cx, cy).0;
+            assert!(
+                hp[2] > 200 && hp[1] > 160 && hp[0] < 70,
+                "unexpected 2x crop pixel at ({cx}, {cy}): {hp:?}"
+            );
+        }
     }
 }
