@@ -23,7 +23,15 @@ import {IrBody, LoweredBodySink} from 'compiler/codegen/ir/ir';
 import {WasmFunction} from 'compiler/codegen/wasm-module';
 import {columnAt, lineAt} from 'compiler/line-index';
 import {Answer, SmtSolver, signed} from 'zena-lang:smt';
-import {ClauseCheck, Question, Stage, Translation, translate} from './translate.zena';
+import {
+  ClauseCheck,
+  NamedValue,
+  Question,
+  Stage,
+  Translation,
+  displayName,
+  translate
+} from './translate.zena';
 import {Term} from 'zena-lang:smt';
 import {WriteBounds} from './writes.zena';
 
@@ -75,6 +83,24 @@ export final class ClauseResult {
    */
   var callee: String | null = null;
   var callSite: SourceLocation | null = null;
+  /**
+   * With `NotProved`: the fields the failure read as they were when the
+   * function was called, named as the source has them (`this.count`).
+   */
+  var atCall = new GrowableArray<ExampleValue>();
+  /**
+   * With `NotProved`: the parameters that have to be one object for the
+   * failure, each group as `a and b`. Empty when the failure also
+   * happens with every parameter a different object.
+   */
+  var sameObjects = new GrowableArray<String>();
+  /**
+   * With `NotProved` and not `isExact`: whether the failure rests on the
+   * state the function is called in and nothing else the verifier does
+   * not know. A caller that brings that state about then gets the
+   * failure. What the verifier does not know is whether one can.
+   */
+  var restsOnCallState = false;
 
   new(
     this.functionName,
@@ -191,14 +217,28 @@ export final class ClauseResult {
       let given = if (values.isEmpty) '' else ` for ${values}`;
       return `${subject} is not proved. It ${how}${place}${given}${result}.`;
     }
+    var state = '';
+    for (let group in this.sameObjects) {
+      let separator = if (state.isEmpty) '' else ', ';
+      state = `${state}${separator}${group} the same object`;
+    }
+    for (let entry in this.atCall) {
+      state = listed(state, entry);
+    }
+    if (this.restsOnCallState && !state.isEmpty) {
+      let given = if (values.isEmpty) '' else ` for ${values}`;
+      return `${subject} is not proved. It fails${place}${given} when the function is called ` +
+        `with ${state}${result}. Nothing the verifier knows rules that out.`;
+    }
     let detail = if (values.isEmpty) {
       `can fail${place}${result}`
     } else {
       `fails${place} for ${values}${result}`
     };
+    let called = if (state.isEmpty) '' else `, with ${state} when the function is called`;
     return `${subject} is not proved. The verifier does not know what a field holds when the ` +
       'function is called, what a call returns or writes, or what a loop leaves in its ' +
-      `variables, and with those unknown it ${detail}.`;
+      `variables, and with those unknown it ${detail}${called}.`;
   }
 }
 
@@ -217,12 +257,39 @@ function listed(list: String, entry: ExampleValue) {
   return `${list}${separator}${entry.name} = ${entry.value}`;
 }
 
+/** The names as words: `a`, `a and b`, `a, b and c`. */
+function joined(names: GrowableArray<String>) {
+  var text = '';
+  for (let index in 0..names.length) {
+    let separator = if (index == 0) {
+      ''
+    } else if (index == names.length - 1) {
+      ' and '
+    } else {
+      ', '
+    };
+    text = `${text}${separator}${names[index]}`;
+  }
+  return text;
+}
+
+/** The terms of `list` as the solver takes its assumptions. */
+function assumptionsOf(list: GrowableArray<Term>) {
+  let assumptions = new FixedArray<Term>(list.length, 0 as Term);
+  for (let index in 0..list.length) {
+    assumptions[index] = list[index];
+  }
+  return assumptions;
+}
+
 /** A body handed over and not yet verified. */
 final class Waiting {
   name: String;
   body: IrBody;
+  /** Whether the body is a method's, with `this` as its first parameter. */
+  hasReceiver: boolean;
 
-  new(this.name, this.body);
+  new(this.name, this.body, this.hasReceiver);
 }
 
 /** A function the verifier could not read, and why. */
@@ -293,7 +360,9 @@ export final class Verifier implements LoweredBodySink {
         this.clausesSeen.add(record.clause.id);
       }
     }
-    this.#waiting.push(new Waiting(func.name ?? '<unnamed>', body));
+    this.#waiting.push(
+      new Waiting(displayName(func), body, func.classType != null && !func.isStatic)
+    );
   }
 
   #verifyWaiting(): void {
@@ -304,9 +373,9 @@ export final class Verifier implements LoweredBodySink {
     // Every body of the compile is at hand by now, which a function's
     // bound needs: it takes in the bounds of the functions it calls.
     let bounds = new WriteBounds(this.#bodies);
-    for (let {name, body} in waiting) {
+    for (let {name, body, hasReceiver} in waiting) {
       try {
-        this.#verify(name, body, bounds);
+        this.#verify(name, body, bounds, hasReceiver);
       } catch (error) {
         this.#skipped.push(new Skipped(name, error.message));
       }
@@ -314,8 +383,8 @@ export final class Verifier implements LoweredBodySink {
     waiting.clear();
   }
 
-  #verify(name: String, body: IrBody, bounds: WriteBounds): void {
-    let translation = translate(body, this.#bodies, bounds);
+  #verify(name: String, body: IrBody, bounds: WriteBounds, hasReceiver: boolean): void {
+    let translation = translate(body, this.#bodies, bounds, hasReceiver);
     if (translation.checks.length == 0) {
       return;
     }
@@ -390,12 +459,14 @@ export final class Verifier implements LoweredBodySink {
     let terms = translation.terms;
     var verdict = Verdict.Proved;
     var failed: Question | null = null;
+    let asked = new GrowableArray<Term>();
     for (let question in check.questions) {
-      let asked = new FixedArray<Term>(supposed.length + 1, question.fails);
-      for (var index = 0; index < supposed.length; index += 1) {
-        asked[index + 1] = supposed[index];
+      asked.clear();
+      asked.push(question.fails);
+      for (let term in supposed) {
+        asked.push(term);
       }
-      let answer = solver.check(asked, this.conflictBudget);
+      let answer = solver.check(assumptionsOf(asked), this.conflictBudget);
       if (answer == Answer.Satisfiable) {
         verdict = Verdict.NotProved;
         failed = question;
@@ -405,8 +476,79 @@ export final class Verifier implements LoweredBodySink {
         verdict = Verdict.GaveUp;
       }
     }
+    let none = new GrowableArray<ExampleValue>();
     if (failed == null) {
-      return new ClauseResult(name, check.clause, verdict, new GrowableArray<ExampleValue>(), true);
+      return new ClauseResult(name, check.clause, verdict, none, true);
+    }
+    let variables = terms.variablesIn(failed.fails);
+    // The parameters that are objects, of the ones the question is
+    // about. The solver is free to make two of them one object, and does
+    // so whether or not the failure needs it. So an answer that keeps
+    // them apart is looked for, and the report says they are one object
+    // only when there is none.
+    let objects = new GrowableArray<NamedValue>();
+    for (let object in translation.objects) {
+      if (variables.contains(object.term)) {
+        objects.push(object);
+      }
+    }
+    var needsOneObject = false;
+    if (objects.length >= 2) {
+      let apart = new GrowableArray<Term>();
+      for (let term in asked) {
+        apart.push(term);
+      }
+      for (let first in 0..objects.length) {
+        for (let second in (first + 1)..objects.length) {
+          if (objects[first].term != objects[second].term) {
+            apart.push(terms.distinct(objects[first].term, objects[second].term));
+          }
+        }
+      }
+      if (solver.check(assumptionsOf(apart), this.conflictBudget) != Answer.Satisfiable) {
+        needsOneObject = true;
+        // Back to the answer there was. Without one inside the limit
+        // there is no example to give.
+        if (solver.check(assumptionsOf(asked), this.conflictBudget) != Answer.Satisfiable) {
+          return new ClauseResult(name, check.clause, verdict, none, false, failed.stage);
+        }
+      }
+    }
+    let sameObjects = new GrowableArray<String>();
+    if (needsOneObject) {
+      let grouped = new GrowableArray<String>();
+      for (let object in objects) {
+        if (grouped.contains(object.name)) {
+          continue;
+        }
+        let names = new GrowableArray<String>();
+        for (let other in objects) {
+          if (solver.value(other.term) == solver.value(object.term)) {
+            names.push(other.name);
+            grouped.push(other.name);
+          }
+        }
+        if (names.length >= 2) {
+          sameObjects.push(joined(names));
+        }
+      }
+    }
+    // The fields the question reads as they were at the call.
+    let atCall = new GrowableArray<ExampleValue>();
+    for (let read in translation.reads) {
+      if (terms.isPartOf(read.value, failed.fails) && !hasName(atCall, read.text)) {
+        let value = signed(solver.value(read.value), terms.width(read.value));
+        atCall.push(new ExampleValue(read.text, value));
+      }
+    }
+    var restsOnCallState = true;
+    for (let variable in variables) {
+      if (
+        !translation.arguments.contains(variable) && !marks.contains(variable) &&
+        !translation.callState.contains(variable)
+      ) {
+        restsOnCallState = false;
+      }
     }
     let example = new GrowableArray<ExampleValue>();
     let turnStart = new GrowableArray<ExampleValue>();
@@ -426,8 +568,16 @@ export final class Verifier implements LoweredBodySink {
         turnStart.push(new ExampleValue(named.name, value));
       }
     }
+    // Last, since its question replaces the answer the values above
+    // were read from.
     let isExact = this.#isReal(failed, translation, solver, supposed, marks);
-    return new ClauseResult(name, check.clause, verdict, example, isExact, failed.stage, turnStart);
+    let result = new ClauseResult(
+      name, check.clause, verdict, example, isExact, failed.stage, turnStart
+    );
+    result.atCall = atCall;
+    result.sameObjects = sameObjects;
+    result.restsOnCallState = restsOnCallState && !isExact;
+    return result;
   }
 
   /**
@@ -483,10 +633,6 @@ export final class Verifier implements LoweredBodySink {
     }
     asked.push(question.granted);
     asked.push(terms.not(question.fails));
-    let assumptions = new FixedArray<Term>(asked.length, question.granted);
-    for (let index in 0..asked.length) {
-      assumptions[index] = asked[index];
-    }
-    return solver.check(assumptions, this.conflictBudget) == Answer.Unsatisfiable;
+    return solver.check(assumptionsOf(asked), this.conflictBudget) == Answer.Unsatisfiable;
   }
 }

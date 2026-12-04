@@ -153,6 +153,43 @@ What it rests on:
   in which a callee throws before the check does not fail the clause.
   That was so for a failure about the arguments alone too.
 
+## What a report shows
+
+`ClauseResult.describe` is the sentence `zena verify` prints. Besides
+the arguments (`example`), a failure's result holds:
+
+- **The fields the failure read as they were at the call** (`atCall`).
+  `Translator.#noteRead` keeps a field read when its value is an
+  element of a field's array at the entry, at a reference the function
+  was handed or one read the same way (`#isOfCallState`), and when its
+  source node is a path of names (`pathOf`): `this.count`,
+  `holder.item.count`. The text is the source's, so a private field
+  reads `this.#held` and not as the struct names it. A read after a
+  write, after a call, or in a loop is of another array and is not
+  kept: the report would call a later value the one at the call. A read
+  inside a callee's clause is not kept either, since its path is in the
+  callee's names.
+- **Which parameters have to be one object** (`sameObjects`). The
+  solver makes two references equal as freely as not. So after an
+  answer, `Verifier.#ask` looks for another with every object
+  parameter of the question a different object, and uses it when there
+  is one. Only when there is none does the report name the group, as
+  in "counter and other the same object".
+- **Whether the failure rests on the state at the call alone**
+  (`restsOnCallState`): every unknown of the question is a reference
+  parameter or a field's array at the entry (`Translation.callState`).
+  A caller that brings that state about gets the failure, and the
+  sentence says so in place of the list of what the verifier does not
+  know. It is still no fault for an unmarked clause: whether an object
+  can be in that state is not known without a clause that says so.
+
+All of it is read from the first answer, before `#isReal` asks its
+question, which replaces the answer.
+
+A function's name is `displayName`'s: a method's is `Class.method`
+with the class as the source names it. The compiler's own name has the
+class's key, which ends in a number that differs between compiles.
+
 ## How an open operation is read
 
 In a compile of libraries, lowering records each access and call that

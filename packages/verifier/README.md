@@ -229,7 +229,14 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
 - **Two references may be one object.** After `counter.count = 0`, a
   read of `other.count` gives 0 if `other` is `counter` and what it
   held before if not. A clause that needs them to be two objects has to
-  say so: `requires (counter !== other)`.
+  say so: `requires (counter !== other)`. A report says when a failure
+  needs two parameters to be one object, and its example keeps them
+  apart when the failure does not:
+
+  ```
+  writesEither: 'ensures (other.count == old(other.count))' is not proved. It fails when the function is called with counter and other the same object, other.count = 134217728, where result = 0. Nothing the verifier knows rules that out.
+  ```
+
 - **A call forgets the mutable fields its callee may write.** Those
   are the fields the callee's body assigns and the ones the functions
   it calls may write. A method that assigns `this.count` writes the
@@ -273,9 +280,17 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
 
 - **What a field holds when the function is called is unknown.** So
   `ensures (result > this.count)` on `return this.count + 1` is not
-  proved, since the count may be the largest `i32`. The report is not a
-  fault for an unmarked clause: the verifier chose the count, and does
-  not know that an object like that exists.
+  proved, since the count may be the largest `i32`. The report gives
+  the field as the source writes it, with the value that breaks the
+  clause:
+
+  ```
+  Counter.bumped: 'ensures (result > this.count)' is not proved. It fails when the function is called with this.count = 2147483647, where result = -2147483648. Nothing the verifier knows rules that out.
+  ```
+
+  That is not a fault for an unmarked clause: the verifier chose the
+  count, and does not know that an object like that exists. A
+  `requires` clause that rules the state out lets the proof go through.
 
 ## What it does not know
 
