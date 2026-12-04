@@ -482,7 +482,56 @@ export let tests = suite('zena-lang:verifier', () => {
     // object it knows nothing of, so this is no report of a real run.
     isFalse(result.isExact);
     isFalse(result.isFault);
-    isTrue(result.describe().contains('what a field holds when the function is called'));
+    // It is a report of what a caller with such an object gets, and it
+    // names the field as the source does and the class without the
+    // compiler's suffix.
+    isTrue(result.restsOnCallState);
+    equal(result.atCall.length, 1);
+    equal(result.atCall[0].name, 'this.count');
+    equal(result.atCall[0].value, 2147483647 as i64);
+    equal(
+      result.describe(),
+      "Counter.bumped: 'ensures (result > this.count)' is not proved. It fails when the " +
+        'function is called with this.count = 2147483647, where result = -2147483648. ' +
+        'Nothing the verifier knows rules that out.',
+    );
+  });
+
+  test('a report says which parameters have to be one object', async () => {
+    let verifier = await verified('fields.zena');
+    // The write through `counter` changes `other.count` only when the
+    // two are one object.
+    let either = resultFor(verifier, 'writesEither');
+    equal(either.sameObjects.length, 1);
+    equal(either.sameObjects[0], 'counter and other');
+    isTrue(either.describe().contains('called with counter and other the same object'));
+    // The count shown is the one at the call, not the 0 the function
+    // wrote before it read the field again.
+    equal(either.atCall.length, 1);
+    equal(either.atCall[0].name, 'other.count');
+    isTrue(either.atCall[0].value != (0 as i64));
+    // `bumped` fails for one object, and names no other.
+    equal(resultFor(verifier, 'bumped').sameObjects.length, 0);
+    // A failure that does not need two parameters to be one object is
+    // shown with them apart.
+    let apart = resultFor(verifier, 'oneOfTwo');
+    isTrue(apart.verdict == Verdict.NotProved);
+    equal(apart.sameObjects.length, 0);
+    equal(apart.atCall.length, 2);
+    equal(apart.atCall[0].name, 'second.limit');
+    equal(apart.atCall[0].value, 1 as i64);
+    equal(apart.atCall[1].name, 'first.count');
+    equal(apart.atCall[1].value, 2147483647 as i64);
+  });
+
+  test('a field read after a write or a call is not shown as the state at the call', async () => {
+    let verifier = await verified('fields.zena');
+    // `oneMoved` reads `other.count` after `increment` may have written
+    // it: what it holds then is not what the function was called with.
+    let moved = resultFor(verifier, 'oneMoved');
+    isTrue(moved.verdict == Verdict.NotProved);
+    isFalse(moved.restsOnCallState);
+    isTrue(moved.describe().contains('what a call returns or writes'));
   });
 
   test('a write through one reference may be seen through another', async () => {

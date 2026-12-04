@@ -28,8 +28,11 @@ import {
   ContractMode,
   FieldInitializer,
   Identifier,
+  MemberExpression,
   MethodDefinition,
-  SourceLocation
+  Node,
+  SourceLocation,
+  ThisExpression
 } from 'compiler/ast';
 import {ClassType} from 'compiler/types';
 import {
@@ -52,7 +55,7 @@ import {
   ValTypeStructRef
 } from 'compiler/codegen/wasm';
 import {WasmField, WasmFunction, WasmStruct} from 'compiler/codegen/wasm-module';
-import {Sort, Term, Terms} from 'zena-lang:smt';
+import {Sort, Term, TermKind, Terms} from 'zena-lang:smt';
 import {FieldSet, SiteKind, Sites, WriteBounds, fieldOf} from './writes.zena';
 
 /**
@@ -141,11 +144,37 @@ export final class NamedValue {
   new(this.name, this.term, this.isParameter);
 }
 
+/**
+ * A read of an integer field as the function was called: of an object
+ * the function was handed, or one reached from it through fields, before
+ * anything wrote the field. A report shows these, since a failure that
+ * rests on one is a failure for a caller that hands over such an object.
+ */
+export final class FieldRead {
+  /** The read as the source has it: `this.count`, `holder.item.count`. */
+  text: String;
+  /** The field's value. */
+  value: Term;
+
+  new(this.text, this.value);
+}
+
 /** What `translate` makes of one body. */
 export final class Translation {
   terms: Terms;
   checks = new GrowableArray<ClauseCheck>();
   named = new GrowableArray<NamedValue>();
+  /** The reference parameters that source variables name, for reports. */
+  objects = new GrowableArray<NamedValue>();
+  /** The fields read as they were when the function was called, each once. */
+  reads = new GrowableArray<FieldRead>();
+  /**
+   * The unknowns that stand for the state the function is called in:
+   * its reference parameters, and each field's array at the entry. A
+   * question about these and the arguments alone fails for a caller
+   * that brings that state about.
+   */
+  callState = new GrowableArray<Term>();
   /**
    * The function's integer arguments. Every other variable of `terms`
    * stands for something the translation knows nothing about: a call's
@@ -159,6 +188,20 @@ export final class Translation {
 }
 
 /**
+ * A function's name for a report: a method's as `Class.method`, with
+ * the class named as the source names it. The compiler's own name for a
+ * method has the class's key, which ends in a number.
+ */
+export function displayName(func: WasmFunction): String {
+  let owner = func.classType;
+  let method = func.methodName;
+  if (owner != null && method != null) {
+    return `${owner.name}.${method}`;
+  }
+  return func.name ?? '<unnamed>';
+}
+
+/**
  * The formulas of `body`, in a new `Terms`.
  *
  * `bodies` holds the bodies of the functions `body` may call, by
@@ -169,13 +212,17 @@ export final class Translation {
  *
  * `bounds` says which fields a call of each function may write
  * (`./writes.zena`). Without it a call may write any mutable field.
+ *
+ * `hasReceiver` says the body is a method's, whose first parameter is
+ * `this`. Lowering records no name for it, and a report wants one.
  */
 export function translate(
   body: IrBody,
   bodies: HashMap<WasmFunction, IrBody> | null = null,
   bounds: WriteBounds | null = null,
+  hasReceiver: boolean = false,
 ): Translation {
-  return new Translator(body, bodies, null, bounds).run();
+  return new Translator(body, bodies, null, bounds, hasReceiver).run();
 }
 
 /**
@@ -329,6 +376,25 @@ function fieldGiven(declaration: MethodDefinition, index: i32): String | null {
         return entry.field.name;
       }
     }
+  }
+  return null;
+}
+
+/**
+ * A member access as the source writes it, when it is a path of names
+ * from a variable or `this`: `counter.count`, `this.#item.count`. Null
+ * for any other expression.
+ */
+function pathOf(node: Node | null): String | null {
+  if (node is Identifier) {
+    return node.name;
+  }
+  if (node is ThisExpression) {
+    return 'this';
+  }
+  if (node is MemberExpression && !node.isSymbolAccess && !node.optional) {
+    let object = pathOf(node.object);
+    return if (object == null) null else `${object}.${node.property.name}`;
   }
   return null;
 }
@@ -558,14 +624,18 @@ final class Translator {
   var #block = 0;
   /** What has been granted so far in the walk (`#grant`). */
   var #granted: Term;
+  /** Whether the body's first parameter is a method's `this`. */
+  #hasReceiver: boolean;
 
   new(
     body: IrBody,
     bodies: HashMap<WasmFunction, IrBody> | null,
     view: CalleeView | null,
-    bounds: WriteBounds | null = null
+    bounds: WriteBounds | null = null,
+    hasReceiver: boolean = false,
   )
     : #body = body,
+      #hasReceiver = hasReceiver,
       #terms = view?.terms ?? new Terms(),
       #result = new Translation(this.#terms),
       #bodies = bodies,
@@ -829,7 +899,9 @@ final class Translator {
         if (block == 0) {
           // A report can say what a run with these integers does. With a
           // reference it cannot: the objects are not its to choose.
-          if (!isReferenceType(type)) {
+          if (isReferenceType(type)) {
+            this.#result.callState.push(variable);
+          } else {
             this.#result.arguments.push(variable);
           }
         } else if (this.#isLoopHeader[block]) {
@@ -1050,6 +1122,9 @@ final class Translator {
     // of a loop.
     let array = this.#unknown(`field ${field.name ?? '?'}`, this.#arraySort(field), -1);
     this.#immutables[field] = array;
+    // What an immutable field holds is what it held at the call, for
+    // every object there was then.
+    this.#result.callState.push(array);
     return array;
   }
 
@@ -1090,7 +1165,9 @@ final class Translator {
         let given = if (block == 0) view.heapBefore else view.heapAfter;
         heap[number] = given.get(field) ?? this.#unknownArray(number, block);
       } else if (block == 0) {
-        heap[number] = this.#unknownArray(number, 0);
+        let atCall = this.#unknownArray(number, 0);
+        heap[number] = atCall;
+        this.#result.callState.push(atCall);
       } else if (written != null && written[number]) {
         let variable = this.#unknownArray(number, block);
         heap[number] = variable;
@@ -1629,7 +1706,7 @@ final class Translator {
             )
           );
           this.#result.checks.push(
-            new ClauseCheck(clause, questions, established, callee.name ?? '<unnamed>', callSite)
+            new ClauseCheck(clause, questions, established, displayName(callee), callSite)
           );
           if (supposes) {
             after = terms.and(
@@ -1902,10 +1979,59 @@ final class Translator {
           this.#references[inst] = value;
         } else {
           this.#bits[inst] = value;
+          this.#noteRead(inst, value);
         }
       }
     }
     return terms.and(reached, terms.distinct(object, this.#noObject()));
+  }
+
+  /**
+   * Keeps the read `inst` for reports (`Translation.reads`) when its
+   * value is the field's as the function was called and the source
+   * writes it as a path of names.
+   */
+  #noteRead(inst: i32, value: Term): void {
+    let sources = this.#body.sources;
+    if (this.#view != null || sources == null || inst >= sources.nodes.length) {
+      return;
+    }
+    let node = sources.nodes[inst];
+    if (!(node is MemberExpression) || !this.#isOfCallState(value)) {
+      return;
+    }
+    let text = pathOf(node);
+    if (text == null) {
+      return;
+    }
+    let reads = this.#result.reads;
+    for (let read in reads) {
+      if (read.value == value && read.text == text) {
+        return;
+      }
+    }
+    reads.push(new FieldRead(text, value));
+  }
+
+  /**
+   * Whether `value` is a field as it was when the function was called:
+   * an element of the field's array at the entry, at a reference the
+   * function was handed or one that is itself such an element. A read
+   * after a write the translation cannot tell apart from it is an
+   * element of a `store`, and a read after a call or in a loop is of
+   * another array.
+   */
+  #isOfCallState(value: Term): boolean {
+    let terms = this.#terms;
+    let state = this.#result.callState;
+    var term = value;
+    while (terms.kind(term) == TermKind.Select) {
+      if (!state.contains(terms.first(term))) {
+        return false;
+      }
+      term = terms.second(term);
+    }
+    return state.contains(term);
   }
 
   /**
@@ -2115,6 +2241,18 @@ final class Translator {
               new NamedValue(variable.name, term, parameters.contains(value))
             );
           }
+        }
+      }
+    }
+    for (let index in 0..parameters.length) {
+      let parameter = parameters[index];
+      if (let (true, object) = this.#references.get(parameter)) {
+        if (let (true, variables) = sources.names.get(parameter)) {
+          for (let variable in variables) {
+            this.#result.objects.push(new NamedValue(variable.name, object, true));
+          }
+        } else if (index == 0 && this.#hasReceiver) {
+          this.#result.objects.push(new NamedValue('this', object, true));
         }
       }
     }
