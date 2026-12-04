@@ -568,8 +568,22 @@ export function vectorGraphic(viewBox: Rect, layers: Array<VectorLayer>, color: 
 export abstract class View extends ViewBase {
   var #node: Node | null = null;
   var #mounted: TemplateInstance | null = null;
+  var #attrs: HashMap<String, String> | null = null;
 
   abstract build(): TemplateInstance;
+
+  /** Optional metadata attributes attached to this view's mounted root node. */
+  attrs: HashMap<String, String> | null {
+    get {
+      return this.#attrs;
+    }
+    set(v) {
+      this.#attrs = v;
+      if (let Some {value as lid} = resolveQueryId(this)) {
+        setMountedNodeAttrs(lid, v);
+      }
+    }
+  }
 
   placeIn(node: Node): void {
     this.dispose();
@@ -585,14 +599,24 @@ export abstract class View extends ViewBase {
       let result = this.build();
       this.#mounted = result;
       result.mount(node, this._projectedChildren());
+      let viewAttrs = this.#attrs;
+      if (viewAttrs != null) {
+        if (let Some {value as lid} = node.logicalId(0 as u32)) {
+          mergeMountedNodeAttrs(lid, viewAttrs);
+        }
+      }
     }
   }
 
   dispose(): void {
     let mounted = this.#mounted;
     if (mounted != null) {
+      let lidOpt = resolveQueryId(this);
       this.#mounted = null;
       mounted.unmount();
+      if (let Some {value as lid} = lidOpt) {
+        clearMountedNodeAttrs(lid);
+      }
     }
   }
 
@@ -764,6 +788,66 @@ export function blur(): void {
   hostBlur();
 }
 
+let mountedNodeAttrs = new HashMap<u32, HashMap<String, String>>();
+
+function cloneAttrMap(attrs: HashMap<String, String>) {
+  let copy = new HashMap<String, String>();
+  for (let k in attrs.keys()) {
+    copy[k] = attrs[k];
+  }
+  return copy;
+}
+
+function setMountedNodeAttrs(lid: u32, attrs: HashMap<String, String> | null): void {
+  if (attrs == null || attrs.size == 0) {
+    mountedNodeAttrs.delete(lid);
+  } else {
+    mountedNodeAttrs[lid] = cloneAttrMap(attrs);
+  }
+}
+
+function mergeMountedNodeAttrs(lid: u32, attrs: HashMap<String, String>): void {
+  if (attrs.size == 0) {
+    return;
+  }
+  if (let (true, existing) = mountedNodeAttrs.get(lid)) {
+    for (let k in attrs.keys()) {
+      existing[k] = attrs[k];
+    }
+  } else {
+    mountedNodeAttrs[lid] = cloneAttrMap(attrs);
+  }
+}
+
+function clearMountedNodeAttrs(lid: u32): void {
+  mountedNodeAttrs.delete(lid);
+}
+
+function readMountedNodeAttr(lid: u32, key: String): String | null {
+  if (let (true, map) = mountedNodeAttrs.get(lid)) {
+    if (let (true, val) = map.get(key)) {
+      return val;
+    }
+  }
+  return null;
+}
+
+function readMountedNodeAttrs(lid: u32) {
+  if (let (true, map) = mountedNodeAttrs.get(lid)) {
+    return cloneAttrMap(map);
+  }
+  return new HashMap<String, String>();
+}
+
+/** Build a string key-value metadata attribute map for `@ui` elements (`attrs: $(nodeAttrs(...))`). */
+export function nodeAttrs(pairs: Array<(String, String)>): HashMap<String, String> {
+  let map = new HashMap<String, String>();
+  for (let (k, v) in pairs) {
+    map[k] = v;
+  }
+  return map;
+}
+
 /** Non-owning handle to a mounted logical node returned by tree queries. */
 export final class NodeRef {
   id: u32;
@@ -773,6 +857,16 @@ export final class NodeRef {
   isText: boolean;
 
   new(this.id, this.mark = '', this.kind = 'box', this.focusable = false, this.isText = false) {}
+
+  /** Look up one string metadata attribute attached to this mounted node. */
+  attr(key: String): String | null {
+    return readMountedNodeAttr(this.id, key);
+  }
+
+  /** Return a shallow copy of all string metadata attributes attached to this mounted node. */
+  attrs(): HashMap<String, String> {
+    return readMountedNodeAttrs(this.id);
+  }
 }
 
 /** Targets accepted by runtime node traversal and metric query helpers. */
@@ -836,6 +930,37 @@ export function findNodesByMark(root: QueryNode, mark: String): Array<NodeRef> {
     return toNodeRefList(hostFindNodes(lid, some(mark)));
   }
   return [];
+}
+
+/**
+ * Descendant and self references under `root` whose metadata attributes
+ * contain `key` (and equal `value` when `value != null`).
+ */
+export function findNodesByAttr(root: QueryNode, key: String, value: String | null = null): Array<NodeRef> {
+  let out = new GrowableArray<NodeRef>();
+  for (let node in findNodes(root)) {
+    let found = readMountedNodeAttr(node.id, key);
+    if (found != null && (value == null || found == value)) {
+      out.push(node);
+    }
+  }
+  return out;
+}
+
+/** Read a single string metadata attribute attached to a mounted node. */
+export function readNodeAttr(node: QueryNode, key: String): String | null {
+  if (let Some {value as lid} = resolveQueryId(node)) {
+    return readMountedNodeAttr(lid, key);
+  }
+  return null;
+}
+
+/** Read a shallow copy of all string metadata attributes attached to a mounted node. */
+export function readNodeAttrs(node: QueryNode): HashMap<String, String> {
+  if (let Some {value as lid} = resolveQueryId(node)) {
+    return readMountedNodeAttrs(lid);
+  }
+  return new HashMap<String, String>();
 }
 
 /** Computed layout, visual bounds, box-model, and flex metrics for a mounted node. */
@@ -1475,6 +1600,13 @@ final class StaticMark {
   new(this.bfsNode, this.mark) {}
 }
 
+final class StaticAttrs {
+  bfsNode: u32;
+  attrs: HashMap<String, String>;
+
+  new(this.bfsNode, this.attrs) {}
+}
+
 final class PendingWatcher {
   target: u32;
   cond: CondInput;
@@ -1853,8 +1985,9 @@ export final class CompiledTemplate {
   staticDecorations: GrowableArray<StaticTextDecorations>;
   staticCarets: GrowableArray<StaticTextCarets>;
   staticMarks: GrowableArray<StaticMark>;
+  staticAttrs: GrowableArray<StaticAttrs>;
 
-  new(this.template, this.preToBfsNode, this.preToBfsSlot, this.projectionSlot, this.nodeBindings, this.initialNodes, this.staticNodeStyles, this.staticScopeSheets, this.staticTags, this.staticSpans, this.staticDecorations, this.staticCarets, this.staticMarks) {}
+  new(this.template, this.preToBfsNode, this.preToBfsSlot, this.projectionSlot, this.nodeBindings, this.initialNodes, this.staticNodeStyles, this.staticScopeSheets, this.staticTags, this.staticSpans, this.staticDecorations, this.staticCarets, this.staticMarks, this.staticAttrs) {}
 
   instantiate(): TemplateInstance {
     return new TemplateInstance(this);
@@ -1919,6 +2052,8 @@ export final class TemplateInstance implements Mountable {
   #dynamicDecorations = new HashMap<i32, Array<RangeDecoration>>();
   #dynamicCarets = new HashMap<i32, Array<TextCaret>>();
   #dynamicMarks = new HashMap<i32, String>();
+  #dynamicAttrs = new HashMap<i32, HashMap<String, String> | null>();
+  var #mountedAttrIds = new GrowableArray<u32>();
 
   new(this.compiled) {}
 
@@ -1931,6 +2066,24 @@ export final class TemplateInstance implements Mountable {
     let node = this.#node;
     if (!this.#mounting && node != null) {
       node.setMark(bfsNode as u32, mark);
+    }
+  }
+
+  setDynamicAttrs(bfsNode: i32, attrs: HashMap<String, String> | null): void {
+    let copied = if (attrs != null) cloneAttrMap(attrs) else null;
+    this.#dynamicAttrs[bfsNode] = copied;
+    let node = this.#node;
+    if (!this.#mounting && node != null) {
+      this.#applyNodeAttrs(node, bfsNode as u32, copied);
+    }
+  }
+
+  #applyNodeAttrs(node: Node, bfsNode: u32, attrs: HashMap<String, String> | null): void {
+    if (let Some {value as lid} = node.logicalId(bfsNode)) {
+      setMountedNodeAttrs(lid, attrs);
+      if (attrs != null && attrs.size > 0) {
+        this.#mountedAttrIds.push(lid);
+      }
     }
   }
 
@@ -2435,6 +2588,12 @@ export final class TemplateInstance implements Mountable {
     for (let bfsNode in this.#dynamicMarks.keys()) {
       node.setMark(bfsNode as u32, this.#dynamicMarks[bfsNode]);
     }
+    for (let entry in this.compiled.staticAttrs) {
+      this.#applyNodeAttrs(node, entry.bfsNode, entry.attrs);
+    }
+    for (let bfsNode in this.#dynamicAttrs.keys()) {
+      this.#applyNodeAttrs(node, bfsNode as u32, this.#dynamicAttrs[bfsNode]);
+    }
 
     // Start registered condition and property watchers.
     for (let w in this.#watchers) {
@@ -2540,6 +2699,10 @@ export final class TemplateInstance implements Mountable {
       }
     }
     this.#mountedSlots = new HashMap<i32, GrowableArray<Mountable>>();
+    for (let lid in this.#mountedAttrIds) {
+      clearMountedNodeAttrs(lid);
+    }
+    this.#mountedAttrIds = new GrowableArray<u32>();
     this.#node = null;
   }
 }
@@ -2742,6 +2905,7 @@ export class HostElement {
   var _overflowY: Overflow = Overflow.Clip;
   var _scale: f32 = 1.0;
   var _mark: String = '';
+  var _attrs: HashMap<String, String> | null = null;
 
   var _axis: Axis = Axis.Column;
   var _justify: Justify = Justify.Start;
@@ -3816,6 +3980,20 @@ export class HostElement {
     }
   }
 
+  /** Optional string key-value metadata attributes stored on the live mounted node. */
+  attrs: HashMap<String, String> | null {
+    get {
+      return this._attrs;
+    }
+    set(v) {
+      this._attrs = v;
+      let target = this._patchTarget;
+      if (target != null) {
+        target.setDynamicAttrs(this._bfsNodeIndex, v);
+      }
+    }
+  }
+
   /** Subtree visual scale transform factor around this node's top-left origin (`1.0` = unscaled). */
   scale: f32 {
     get {
@@ -4166,6 +4344,7 @@ export final class UiTag {
     let staticDecorations = new GrowableArray<StaticTextDecorations>();
     let staticCarets = new GrowableArray<StaticTextCarets>();
     let staticMarks = new GrowableArray<StaticMark>();
+    let staticAttrs = new GrowableArray<StaticAttrs>();
     let nodeBindings = new GrowableArray<NodeBindings>();
     let bfsSlotOrder = new GrowableArray<HostElement>();
     var projectionSlot = -1;
@@ -4242,6 +4421,10 @@ export final class UiTag {
       if (el._mark.length > 0) {
         staticMarks.push(new StaticMark(n as u32, el._mark));
       }
+      let elAttrs = el._attrs;
+      if (elAttrs != null && elAttrs.size > 0) {
+        staticAttrs.push(new StaticAttrs(n as u32, cloneAttrMap(elAttrs)));
+      }
 
       if (n > 0 && el._isSlot) {
         let slotIdx = bfsSlotOrder.length;
@@ -4297,7 +4480,8 @@ export final class UiTag {
       staticSpans,
       staticDecorations,
       staticCarets,
-      staticMarks
+      staticMarks,
+      staticAttrs
     );
   }
 }

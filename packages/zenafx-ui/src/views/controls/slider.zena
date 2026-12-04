@@ -58,6 +58,7 @@ import {
   focusRingOffset,
   focusRingWidth,
   fontSizeSm,
+  fontSizeXs,
   neutralFillSoft,
   neutralFillSubtle,
   radiusFull,
@@ -158,21 +159,64 @@ let sliderThumbBaseStyle = Style {
 };
 
 let sliderTickRowStyle = Style {
+  position: Position.Absolute,
+  left: px(0.0),
   width: full,
-  height: px(8.0),
   axis: Axis.Row,
-  align: Align.Center,
+  align: Align.Start,
   justify: Justify.SpaceBetween
+};
+
+let sliderThumbsLayerStyle = Style {
+  position: Position.Absolute,
+  top: px(0.0),
+  left: px(0.0),
+  width: full,
+  height: full
 };
 
 let sliderTickStyle = Style {
   width: px(1.5),
-  height: px(5.0),
+  height: px(7.0),
   shrink: 0.0,
 
   useProp(backgroundProp, borderDefault)
+  useProp(cornerRadiusProp, radiusFull)
   When(disabledAttr) {
     useProp(backgroundProp, borderSubtle)
+  }
+};
+
+let sliderTallTickStyle = Style {
+  width: px(2.0),
+  height: px(9.0),
+  shrink: 0.0,
+
+  useProp(backgroundProp, borderStrong)
+  useProp(cornerRadiusProp, radiusFull)
+  When(disabledAttr) {
+    useProp(backgroundProp, borderSubtle)
+  }
+};
+
+let sliderTickLabelRowStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  shrink: 0.0
+};
+
+let sliderTickLabelStyle = Style {
+  fontWeight: 500,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+  unselectable: true,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+  When(disabledAttr) {
+    useProp(textColorProp, textDisabled)
   }
 };
 
@@ -292,8 +336,24 @@ final class SliderTrackArea extends View {
           tags: $(buildStateTags(effDisabled))
         }
       }
-      $(this.#lowThumb)
-      $(maybeChild(owner.range, () => this.#highThumb))
+      Box {
+        style: $(owner._tickRowStyle()),
+
+        $(repeat(
+          owner._tickIndices(),
+          (idx) => `tick:${idx}`,
+          (_idx) => @ui Box {
+            style: $(owner._tickMarkStyle()),
+            tags: $(buildStateTags(effDisabled))
+          }
+        ))
+      }
+      Box {
+        style: sliderThumbsLayerStyle,
+
+        $(this.#lowThumb)
+        $(maybeChild(owner.range, () => this.#highThumb))
+      }
     };
   }
 }
@@ -314,6 +374,8 @@ export class Slider extends View {
   @signal var #precision: i32;
   @signal var #showTicks: boolean;
   @signal var #tickCount: i32;
+  @signal var #tickLabels: Array<String> | null;
+  @signal var #tallTicks: boolean;
   @signal var #showValue: boolean;
   @signal var #label: String | null;
   @signal var #size: ControlSize;
@@ -335,11 +397,11 @@ export class Slider extends View {
   var #dragStartHigh: f64 = 0.0;
   var #trackArea: SliderTrackArea | null = null;
 
-  new(value: f64 = 0.0, low: f64 = 20.0, high: f64 = 80.0, range: boolean = false, min: f64 = 0.0, max: f64 = 100.0, step: f64 = 1.0, precision: i32 = 0, showTicks: boolean = false, tickCount: i32 = 5, showValue: boolean = false, label: String | null = null, onChange: ((value: f64) => void) | null = null, onCommit: ((value: f64) => void) | null = null, onRangeChange: ((low: f64, high: f64) => void) | null = null, onRangeCommit: ((low: f64, high: f64) => void) | null = null, size: ControlSize = ControlSize.Md, disabled: boolean = false, ariaLabel: String | null = null, style: Style | null = null) : #min = min, #max = if (max
+  new(value: f64 = 0.0, low: f64 = 20.0, high: f64 = 80.0, range: boolean = false, min: f64 = 0.0, max: f64 = 100.0, step: f64 = 1.0, precision: i32 = 0, showTicks: boolean = false, tickCount: i32 = 5, showValue: boolean = false, label: String | null = null, onChange: ((value: f64) => void) | null = null, onCommit: ((value: f64) => void) | null = null, onRangeChange: ((low: f64, high: f64) => void) | null = null, onRangeCommit: ((low: f64, high: f64) => void) | null = null, size: ControlSize = ControlSize.Md, disabled: boolean = false, ariaLabel: String | null = null, style: Style | null = null, tickLabels: Array<String> | null = null, tallTicks: boolean = false) : #min = min, #max = if (max
     > min) max else min
     + 100.0, #step = if (step
     > 0.0) step else 1.0, #precision = precision, #currentValue = value, #low = low, #high = high, #range = range, #showTicks = showTicks, #tickCount = if (tickCount
-    >= 2) tickCount else 2, #showValue = showValue, #label = label, #onChange = onChange, #onCommit = onCommit, #onRangeChange = onRangeChange, #onRangeCommit = onRangeCommit, #size = size, #disabled = disabled, #ariaLabel = ariaLabel, #style = style, super() {
+    >= 2) tickCount else 2, #tickLabels = tickLabels, #tallTicks = tallTicks, #showValue = showValue, #label = label, #onChange = onChange, #onCommit = onCommit, #onRangeChange = onRangeChange, #onRangeCommit = onRangeCommit, #size = size, #disabled = disabled, #ariaLabel = ariaLabel, #style = style, super() {
     untrack(
       () => {
         this.#currentValue = this.#snapAndClamp(value);
@@ -454,6 +516,24 @@ export class Slider extends View {
     }
     set(v) {
       this.#tickCount = if (v >= 2) v else 2;
+    }
+  }
+
+  tickLabels: Array<String> | null {
+    get {
+      return this.#tickLabels;
+    }
+    set(v) {
+      this.#tickLabels = v;
+    }
+  }
+
+  tallTicks: boolean {
+    get {
+      return this.#tallTicks;
+    }
+    set(v) {
+      this.#tallTicks = v;
     }
   }
 
@@ -877,36 +957,101 @@ export class Slider extends View {
     )} – ${formatFloat(this.#high, this.#precision)}`;
   }
 
-  #tickIndices(): GrowableArray<i32> {
+  _hasTickLabels(): boolean {
+    let labels = this.#tickLabels;
+    return labels != null && labels.length > 0;
+  }
+
+  _hasTicks(): boolean {
+    return this.#showTicks || this._hasTickLabels();
+  }
+
+  _tickRowStyle(): Style {
+    let thumb = thumbDimPx(this.#size);
+    let minH = 24.0 as f32;
+    let padH = thumb + (8.0 as f32);
+    let h = if (padH > minH) padH else minH;
+    let rh = railHeightPx(this.#size);
+    let half = thumb / 2.0;
+    return Style {
+      ...sliderTickRowStyle,
+      top: px((h + rh) / 2.0),
+      padding: { x: half }
+    };
+  }
+
+  _tickMarkStyle(): Style {
+    return if (this.#tallTicks || this._hasTickLabels()) {
+      sliderTallTickStyle;
+    } else {
+      sliderTickStyle;
+    };
+  }
+
+  _tickLabelRowStyle(): Style {
+    let half = thumbDimPx(this.#size) / 2.0;
+    let padX = if (half > 6.0) half - (6.0 as f32) else 0.0 as f32;
+    return Style { ...sliderTickLabelRowStyle, padding: { x: padX } };
+  }
+
+  _tickIndices(): GrowableArray<i32> {
     let out = new GrowableArray<i32>();
-    if (!this.#showTicks) {
+    if (!this._hasTicks()) {
       return out;
     }
-    for (let i in 0..this.#tickCount) {
+    let labels = this.#tickLabels;
+    let count = if (labels != null && labels.length >= 2) {
+      labels.length;
+    } else {
+      this.#tickCount;
+    };
+    for (let i in 0..count) {
       out.push(i);
     }
     return out;
   }
 
+  #tickLabelIndices(): GrowableArray<i32> {
+    let out = new GrowableArray<i32>();
+    let labels = this.#tickLabels;
+    if (labels == null) {
+      return out;
+    }
+    for (let i in 0..labels.length) {
+      out.push(i);
+    }
+    return out;
+  }
+
+  #tickLabelText(idx: i32): String {
+    let labels = this.#tickLabels;
+    if (labels != null && idx >= 0 && idx < labels.length) {
+      return labels[idx];
+    }
+    return '';
+  }
+
   build(): TemplateInstance {
     let track = this.#trackArea as View;
-    let half = thumbDimPx(this.#size) / 2.0;
     let effDisabled = this._effectiveDisabled();
+    let hasLabels = this._hasTickLabels();
     return @ui Box {
       style: $(this.#outerStyle()),
 
       $(maybeChild(this.#hasHeader(), () => new SliderHeaderView(this)))
       $(track)
       $(maybeChild(
-        this.#showTicks,
+        hasLabels,
         () => @ui Box {
-          style: Style { ...sliderTickRowStyle, padding: { x: half } },
+          style: $(this._tickLabelRowStyle()),
 
           $(repeat(
-            this.#tickIndices(),
-            (idx) => `tick:${idx}`,
-            (_idx) => @ui Box {
-              style: sliderTickStyle,
+            this.#tickLabelIndices(),
+            (idx) => `tick-label:${idx}`,
+            (idx) => @ui Text(
+              $(this.#tickLabelText(idx))
+            ) {
+              style: sliderTickLabelStyle,
               tags: $(buildStateTags(effDisabled))
             }
           ))

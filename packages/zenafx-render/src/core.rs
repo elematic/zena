@@ -6182,4 +6182,166 @@ mod tests {
             .collect();
         assert_eq!(carets.len(), 1, "expected caret quad for empty editable text in hidden overflow: {cmds:?}");
     }
+
+    #[test]
+    fn overflow_hidden_rounded_border_with_opaque_bottom_child_preserves_bottom_border() {
+        use crate::paint::Painter;
+        use crate::types::BorderColors;
+
+        for overflow in [Overflow::Hidden, Overflow::Scroll] {
+            for (scale, y_spacer) in [
+                (1.0_f32, 0.0_f32),
+                (1.0, 20.3),
+                (1.0, 20.5),
+                (1.0, 20.8),
+                (1.5, 20.5),
+                (2.0, 0.0),
+                (2.0, 20.8),
+            ] {
+                let mut core = RenderCore::new();
+                let mut text = TextEngine::new();
+                let border = Color::rgba(229.0 / 255.0, 231.0 / 255.0, 235.0 / 255.0, 1.0);
+                let white = Color::rgb(1.0, 1.0, 1.0);
+                let chrome = Color::rgba(249.0 / 255.0, 250.0 / 255.0, 251.0 / 255.0, 1.0);
+                let card_h = 80.0_f32;
+                core.apply(
+                    &[
+                        RenderOp::Create(CreateOp {
+                            id: 1,
+                            def: RenderNodeDef {
+                                own_box: OwnBox {
+                                    width: Length::Px(300.0),
+                                    height: Length::Px(200.0),
+                                    ..OwnBox::default()
+                                },
+                                layout: Layout::Flex(Flex {
+                                    align_items: Align::Stretch,
+                                    ..Flex::default()
+                                }),
+                                style: NodeStyle::Fill(BoxStyle {
+                                    background: Some(white),
+                                    ..BoxStyle::default()
+                                }),
+                                ..RenderNodeDef::default()
+                            },
+                        }),
+                        RenderOp::Create(CreateOp {
+                            id: 2,
+                            def: RenderNodeDef {
+                                own_box: OwnBox {
+                                    height: Length::Px(y_spacer),
+                                    ..OwnBox::default()
+                                },
+                                ..RenderNodeDef::default()
+                            },
+                        }),
+                        RenderOp::Create(CreateOp {
+                            id: 3,
+                            def: RenderNodeDef {
+                                own_box: OwnBox {
+                                    width: Length::Px(260.0),
+                                    height: Length::Px(card_h),
+                                    overflow_x: overflow,
+                                    overflow_y: overflow,
+                                    ..OwnBox::default()
+                                },
+                                layout: Layout::Flex(Flex {
+                                    align_items: Align::Stretch,
+                                    ..Flex::default()
+                                }),
+                                style: NodeStyle::Fill(BoxStyle {
+                                    background: Some(white),
+                                    border_color: Some(border),
+                                    border_width: 1.0,
+                                    corner_radius: 8.0,
+                                    ..BoxStyle::default()
+                                }),
+                                ..RenderNodeDef::default()
+                            },
+                        }),
+                        RenderOp::Create(CreateOp {
+                            id: 4,
+                            def: RenderNodeDef {
+                                own_box: OwnBox {
+                                    height: Length::Px(40.0),
+                                    ..OwnBox::default()
+                                },
+                                ..RenderNodeDef::default()
+                            },
+                        }),
+                        RenderOp::Create(CreateOp {
+                            id: 5,
+                            def: RenderNodeDef {
+                                own_box: OwnBox {
+                                    height: Length::Px(40.0),
+                                    ..OwnBox::default()
+                                },
+                                style: NodeStyle::Fill(BoxStyle {
+                                    background: Some(chrome),
+                                    border_colors: Some(BorderColors {
+                                        top: Some(border),
+                                        right: None,
+                                        bottom: None,
+                                        left: None,
+                                    }),
+                                    border_widths: Some(Edges {
+                                        top: 1.0,
+                                        right: 0.0,
+                                        bottom: 0.0,
+                                        left: 0.0,
+                                    }),
+                                    ..BoxStyle::default()
+                                }),
+                                ..RenderNodeDef::default()
+                            },
+                        }),
+                        RenderOp::SetChildren(ChildrenOp {
+                            parent: 3,
+                            children: vec![4, 5],
+                        }),
+                        RenderOp::SetChildren(ChildrenOp {
+                            parent: 1,
+                            children: vec![2, 3],
+                        }),
+                        RenderOp::SetRoot(Some(1)),
+                    ],
+                    &mut text,
+                );
+                let cmds = core.draw(
+                    Size {
+                        width: 300.0,
+                        height: 200.0,
+                    },
+                    &mut text,
+                );
+                let pw = (300.0 * scale) as u16;
+                let ph = (200.0 * scale) as u16;
+                let mut painter = Painter::new(pw, ph);
+                painter.set_scale(scale);
+                painter.draw(&cmds, white, &text);
+                let rgba = painter.pixels();
+                let bottom_y = ((y_spacer + card_h) * scale).round() as usize;
+                let x = (130.0 * scale) as usize;
+                let mut min_luma = 255u32;
+                for py in (bottom_y.saturating_sub(3))..=bottom_y.min(ph as usize - 1) {
+                    let p = rgba[py * pw as usize + x];
+                    let luma = (p.r as u32 + p.g as u32 + p.b as u32) / 3;
+                    min_luma = min_luma.min(luma);
+                }
+                assert!(
+                    min_luma < 245,
+                    "bottom border vanished for {overflow:?} scale={scale} y_spacer={y_spacer}: min_luma={min_luma}"
+                );
+                if overflow == Overflow::Hidden {
+                    let corner_px =
+                        rgba[((y_spacer + card_h - 1.0) * scale) as usize * pw as usize];
+                    assert_eq!(
+                        (corner_px.r, corner_px.g, corner_px.b),
+                        (255, 255, 255),
+                        "outer rounded corner should stay clear of clipped chrome child"
+                    );
+                }
+            }
+        }
+    }
 }

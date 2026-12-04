@@ -8,10 +8,13 @@
 //! The engine is [`parley`], which brings `fontique` for font enumeration,
 //! `harfrust` for shaping and `skrifa` for outlines.
 
+use std::borrow::Cow;
+
 use parley::fontique::Blob;
 use parley::{
-    Affinity, Alignment, AlignmentOptions, BoundingBox, Cursor, FontContext, FontFamily, FontStyle,
-    FontWeight, GenericFamily, Layout, LayoutContext, LineHeight, Selection, StyleProperty,
+    Affinity, Alignment, AlignmentOptions, BoundingBox, Cursor, FontContext, FontFamily,
+    FontFamilyName, FontStyle, FontWeight, GenericFamily, Layout, LayoutContext, LineHeight,
+    Selection, StyleProperty,
 };
 
 use super::types::{
@@ -988,24 +991,42 @@ fn shape(
     (builder.build(content), brushes)
 }
 
-/// Resolve a family name, mapping the CSS generic names a stylesheet is
-/// likely to use onto fontique's generics so they hit the system defaults.
-/// Anything else is taken as the name of an installed family.
-fn font_family(family: &str) -> FontFamily<'_> {
-    let generic = match family {
-        "system-ui" => Some(GenericFamily::SystemUi),
-        "serif" => Some(GenericFamily::Serif),
-        "sans-serif" => Some(GenericFamily::SansSerif),
-        "monospace" => Some(GenericFamily::Monospace),
-        "ui-monospace" => Some(GenericFamily::UiMonospace),
-        "cursive" => Some(GenericFamily::Cursive),
-        "fantasy" => Some(GenericFamily::Fantasy),
-        _ => None,
-    };
-    match generic {
-        Some(g) => FontFamily::from(g),
-        None => FontFamily::named(family),
+fn push_unique_family<'a>(out: &mut Vec<FontFamilyName<'a>>, candidate: FontFamilyName<'a>) {
+    if !out.contains(&candidate) {
+        out.push(candidate);
     }
+}
+
+/// Resolve a CSS font-family string or comma-separated list, appending generic
+/// and symbol fallback families so technical and shortcut symbols (such as
+/// `⌘⇧⌥⌃⌫↵⎋↑↓`) fall back cleanly across fonts instead of rendering `.notdef`.
+fn font_family(family: &str) -> FontFamily<'_> {
+    let mut families = Vec::new();
+    for entry in FontFamilyName::parse_css_list(family).flatten() {
+        push_unique_family(&mut families, entry);
+    }
+    if families.is_empty() && !family.trim().is_empty() {
+        push_unique_family(
+            &mut families,
+            FontFamilyName::Named(Cow::Borrowed(family.trim())),
+        );
+    }
+    let fallbacks = [
+        FontFamilyName::Generic(GenericFamily::UiSansSerif),
+        FontFamilyName::Generic(GenericFamily::SystemUi),
+        FontFamilyName::Generic(GenericFamily::SansSerif),
+        FontFamilyName::Generic(GenericFamily::Monospace),
+        FontFamilyName::Named(Cow::Borrowed("Apple Symbols")),
+        FontFamilyName::Named(Cow::Borrowed("DejaVu Sans")),
+        FontFamilyName::Named(Cow::Borrowed("DejaVu Sans Mono")),
+        FontFamilyName::Named(Cow::Borrowed("Noto Sans Symbols")),
+        FontFamilyName::Named(Cow::Borrowed("Noto Sans Symbols 2")),
+        FontFamilyName::Named(Cow::Borrowed("Segoe UI Symbol")),
+    ];
+    for fallback in fallbacks {
+        push_unique_family(&mut families, fallback);
+    }
+    FontFamily::List(Cow::Owned(families))
 }
 
 #[cfg(test)]
@@ -1451,5 +1472,46 @@ mod tests {
         let _ = text.measure_run(empty_id, None);
         let empty_m = text.text_metrics(empty_id).expect("metrics for empty run");
         assert!(empty_m.baseline > 0.0 && empty_m.cap_height > 0.0 && empty_m.x_height > 0.0);
+    }
+
+    #[test]
+    fn kbd_mac_symbols_glyph_check() {
+        let mut text = TextEngine::new();
+        let font_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../zenafx-web/fonts/DejaVuSansMono.ttf");
+        let bytes = std::fs::read(&font_path).expect("bundled DejaVuSansMono.ttf");
+        text.register_monospace_font(bytes);
+        for fam in [
+            "monospace",
+            "ui-sans-serif, system-ui, sans-serif",
+            "system-ui",
+            "sans-serif",
+            "'Unknown Display Font', ui-sans-serif, system-ui, sans-serif",
+        ] {
+            let style = TextStyle {
+                family: fam.to_owned(),
+                size: 14.0,
+                ..TextStyle::default()
+            };
+            let id = text.register_run("⌘⇧⌥⌃⌫↵⎋↑↓", &style);
+            let _ = text.measure_run(id, None);
+            let run = text.get(id).unwrap();
+            let mut missing = 0;
+            let mut total = 0;
+            for line in run.paint_layout().lines() {
+                for item in line.items() {
+                    if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+                        for g in gr.positioned_glyphs() {
+                            total += 1;
+                            if g.id == 0 {
+                                missing += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(total, 9, "expected all 9 shortcut glyphs for {fam:?}");
+            assert_eq!(missing, 0, "expected zero missing glyphs for {fam:?}");
+        }
     }
 }
