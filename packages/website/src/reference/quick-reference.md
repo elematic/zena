@@ -1710,6 +1710,12 @@ class Rectangle {
 }
 ```
 
+A getter is meant to change nothing. One that has to, to count its
+reads or fill a cache, is written `mutating get { … }`. A method that
+changes nothing can say so with `readonly` before its name, and a
+function with `readonly function`. The compiler reads these modifiers
+and does not check them yet.
+
 ### Inheritance
 
 Classes can extend one parent class using `extends`. The child inherits all

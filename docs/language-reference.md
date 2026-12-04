@@ -1884,6 +1884,65 @@ and stay available as identifiers; `static` is a keyword, and means a
 clause's modifier only directly before one of the three. See
 `docs/design/contracts.md`.
 
+### `readonly` and `mutating`
+
+`readonly` says that a function changes nothing its caller can see. It
+goes directly before `function`, and before the name of a method in a
+class or an interface, after `static` and `final`:
+
+```zena
+readonly function width(lo: i32, hi: i32): i32 {
+  return hi - lo;
+}
+
+interface Sequence<T> {
+  readonly contains(value: T): boolean;
+  push(value: T): void;
+}
+
+class Interval {
+  var lo: i32;
+  var hi: i32;
+  new(this.lo, this.hi);
+
+  readonly contains(x: i32): boolean {
+    return this.lo <= x && x <= this.hi;
+  }
+}
+```
+
+A getter is meant to change nothing without saying so. One that has to,
+to count its reads or fill a cache, is written `mutating get`, in a
+class and in an interface's accessor signature:
+
+```zena
+class Visits {
+  var #count: i32 = 0;
+
+  next: i32 {
+    mutating get {
+      this.#count += 1;
+      return this.#count;
+    }
+  }
+}
+
+interface Cursor {
+  position: i32 { mutating get; }
+}
+```
+
+The compiler reads both modifiers and does not check them yet: a
+`readonly` body that assigns a field, and a getter without `mutating`
+that does, compile today. The checks, and the rule that an override
+keeps the promise, are in `docs/design/pure-functions.md`.
+
+`readonly` and `mutating` are contextual keywords. `readonly` is a
+modifier only directly before `function` or before a member's name, and
+`mutating` only directly before `get`, so a variable, a field or a
+method with either name keeps working. A constructor cannot be
+`readonly`, and neither can a field or an accessor.
+
 ## 5. Expressions & Operators
 
 ### Literals

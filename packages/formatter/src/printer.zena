@@ -514,6 +514,7 @@ function printFunctionDeclaration(decl: FunctionDeclaration): Doc {
   let fn = decl.func;
   let parts = new Array<Doc>();
   if (decl.exported) { parts.push(text('export ')); }
+  if (decl.isReadonly) { parts.push(text('readonly ')); }
   if (fn.isGenerator) { parts.push(text('gen ')); }
   if (fn.isAsync) { parts.push(text('async ')); }
   parts.push(text('function '));
@@ -1020,6 +1021,7 @@ function printMethodDefinition(method: MethodDefinition): Doc {
   if (method.isStatic) { parts.push(text('static ')); }
   if (method.isAbstract) { parts.push(text('abstract ')); }
   if (method.isFinal) { parts.push(text('final ')); }
+  if (method.isReadonly) { parts.push(text('readonly ')); }
   if (method.isGenerator) { parts.push(text('gen ')); }
   if (method.isAsync) { parts.push(text('async ')); }
 
@@ -1142,7 +1144,8 @@ function printAccessorDeclaration(acc: AccessorDeclaration): Doc {
   let accessors = new Array<Doc>();
   if (acc.getter != null) {
     accessors.push(concat(docs2(
-        text('get '), printBlockStatement(acc.getter as BlockStatement))));
+        text(if (acc.isMutating) 'mutating get ' else 'get '),
+        printBlockStatement(acc.getter as BlockStatement))));
   }
   if (acc.setter != null) {
     if (let SetterInfo {param, body} = acc.setter as Node) {
@@ -1209,8 +1212,9 @@ function printInterfaceMember(member: Node): Doc {
   let doc = match (member) {
     // An interface constructor: the same node a class constructor is.
     case MethodDefinition {}: printMethodDefinition(member)
-    case MethodSignature {name, typeParameters, params, returnType, contracts}: {
+    case MethodSignature {name, typeParameters, params, returnType, isReadonly, contracts}: {
       let parts = new Array<Doc>();
+      if (isReadonly) { parts.push(text('readonly ')); }
       // Not always an Identifier: a symbol-keyed signature such as
       // `[Disposable.dispose](): void;` carries a SymbolPropertyName.
       parts.push(printNodeName(name));
@@ -1228,12 +1232,21 @@ function printInterfaceMember(member: Node): Doc {
       parts.push(text(';'));
       concat(parts)
     }
-    case AccessorSignature {name, typeAnnotation}: {
+    case AccessorSignature {name, typeAnnotation, hasGetter, isMutating, hasSetter}: {
+      // `name: T { get; set; }`. Without the block the member reads back
+      // as a field.
+      var accessors = '';
+      if (hasGetter) {
+        accessors = if (isMutating) ' mutating get;' else ' get;';
+      }
+      if (hasSetter) {
+        accessors = `${accessors} set;`;
+      }
       let parts = growable<Doc>([
         text(name.name),
         text(': '),
         printTypeAnnotation(typeAnnotation),
-        text(';'),
+        text(` {${accessors} }`),
       ]);
       concat(parts)
     }
