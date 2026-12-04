@@ -1,0 +1,367 @@
+/**
+ * Styles / Elevation & Focus Rings page (`styles/elevation`).
+ */
+
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  Box,
+  ButtonVariant,
+  ButtonView,
+  ControlSize,
+  Cursor,
+  FlexWrap,
+  Role,
+  SelectOption,
+  SemanticTone,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  accentStrokeSubtle,
+  backgroundProp,
+  borderColorProp,
+  borderDefault,
+  borderFocus,
+  borderSubtle,
+  borderWidth,
+  borderWidthProp,
+  cornerRadiusProp,
+  defaultFontMono,
+  focusRingOffset,
+  focusRingStyle,
+  focusRingWidth,
+  fontSizeSm,
+  fontSizeXs,
+  full,
+  outlineColorProp,
+  outlineOffsetProp,
+  outlineWidthProp,
+  px,
+  radiusLg,
+  radiusMd,
+  shadowLg,
+  shadowMd,
+  shadowNone,
+  shadowSm,
+  surfaceCanvas,
+  surfaceRaised,
+  surfaceSunken,
+  systemTheme,
+  textColorProp,
+  textMuted,
+  textPrimary,
+  textSizeProp,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {
+  SelectKnob,
+  SliderKnob,
+  SpecimenState,
+  Story,
+  StoryContext,
+  StoryKnob,
+  SwitchKnob,
+} from '../story.zena';
+import {
+  captionTextStyle,
+  catalogPageHeader,
+  monoReadoutStyle,
+  pageStackStyle,
+  tokenSectionCard,
+  wrapRowStyle,
+} from '../styles.zena';
+
+let shadowOptions: Array<SelectOption> = [
+  { value: 'shadowNone', label: 'shadowNone' },
+  { value: 'shadowSm', label: 'shadowSm' },
+  { value: 'shadowMd', label: 'shadowMd' },
+  { value: 'shadowLg', label: 'shadowLg' }
+];
+
+function shadowStyleById(id: String) {
+  if (id == 'shadowSm') {
+    return shadowSm;
+  }
+  if (id == 'shadowMd') {
+    return shadowMd;
+  }
+  if (id == 'shadowLg') {
+    return shadowLg;
+  }
+  return Style { shadow: shadowNone };
+}
+
+/** Elevation shadow tiers and external focus-ring tokens page. */
+export class ElevationPage extends View {
+  #overlayTheme: Style | null;
+  @signal var #shadowId: String = 'shadowMd';
+  @signal var #showRing: boolean = true;
+  @signal var #ringOffsetPx: f64 = 2.0;
+
+  new(overlayTheme: Style | null = systemTheme) : #overlayTheme = overlayTheme, super() {}
+
+  #shadowCard(name: String, subtitle: String, shadowPreset: Style): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        ...shadowPreset,
+        grow: 1.0,
+        minWidth: px(190.0),
+        padding: { all: 16.0 },
+        axis: Axis.Column,
+        align: Align.Stretch,
+        gap: 6.0,
+
+        useProp(backgroundProp, surfaceRaised)
+        useProp(borderColorProp, borderSubtle)
+        useProp(borderWidthProp, borderWidth)
+        useProp(cornerRadiusProp, radiusLg)
+      },
+
+      Text(name) {
+        style: Style {
+          fontFamily: defaultFontMono,
+          fontWeight: 600,
+
+          useProp(textColorProp, textPrimary)
+          useProp(textSizeProp, fontSizeSm)
+        }
+      }
+      Text(subtitle) { style: captionTextStyle }
+    };
+  }
+
+  #buildElevationStory(): Story {
+    let knobs: Array<StoryKnob> = [
+      new SelectKnob(
+        'shadow',
+        'Shadow Tier',
+        shadowOptions,
+        () => this.#shadowId,
+        (v) => {
+          this.#shadowId = v;
+        }
+      ),
+      new SwitchKnob(
+        'ring',
+        'Preview Focus Ring',
+        () => this.#showRing,
+        (v) => {
+          this.#showRing = v;
+        }
+      ),
+      new SliderKnob(
+        'offset',
+        'Outline Offset (px)',
+        0.0,
+        6.0,
+        1.0,
+        () => this.#ringOffsetPx,
+        (v) => {
+          this.#ringOffsetPx = v;
+        }
+      )
+    ];
+
+    return new Story(
+      'Elevation & External Focus Ring Stage',
+      'Inspect shadow presets alongside an external outline ring driven by borderFocus and focusRingWidth.',
+      (ctx: StoryContext) => {
+        let shadowPreset = shadowStyleById(this.#shadowId);
+        let offsetPx = this.#ringOffsetPx as f32;
+        let showRing = this.#showRing
+          || ctx.specimenState == SpecimenState.Focus;
+        let cardStyle = if (showRing) {
+          Style {
+            ...shadowPreset,
+            padding: { x: 18.0, y: 14.0 },
+            axis: Axis.Column,
+            align: Align.Start,
+            gap: 4.0,
+            outlineOffset: offsetPx,
+
+            useProp(backgroundProp, surfaceRaised)
+            useProp(borderColorProp, borderDefault)
+            useProp(borderWidthProp, borderWidth)
+            useProp(cornerRadiusProp, radiusLg)
+            useProp(outlineWidthProp, focusRingWidth)
+            useProp(outlineColorProp, borderFocus)
+          };
+        } else {
+          Style {
+            ...shadowPreset,
+            padding: { x: 18.0, y: 14.0 },
+            axis: Axis.Column,
+            align: Align.Start,
+            gap: 4.0,
+
+            useProp(backgroundProp, surfaceRaised)
+            useProp(borderColorProp, borderDefault)
+            useProp(borderWidthProp, borderWidth)
+            useProp(cornerRadiusProp, radiusLg)
+          };
+        };
+
+        return @ui Box {
+          style: Style {
+            width: full,
+            padding: { all: 22.0 },
+            axis: Axis.Row,
+            align: Align.Center,
+            flexWrap: FlexWrap.Wrap,
+            gap: 20.0,
+
+            useProp(backgroundProp, surfaceCanvas)
+            useProp(borderColorProp, borderSubtle)
+            useProp(borderWidthProp, borderWidth)
+            useProp(cornerRadiusProp, radiusMd)
+          },
+
+          Box {
+            style: cardStyle,
+
+            Text(`${this.#shadowId} + focus ring`) {
+              style: Style {
+                fontFamily: defaultFontMono,
+                fontWeight: 600,
+
+                useProp(textColorProp, textPrimary)
+                useProp(textSizeProp, fontSizeSm)
+              }
+            }
+            Text(
+              `outlineOffset=${offsetPx as i32}px · focusRingWidth=2px (3px HC)`
+            ) { style: monoReadoutStyle }
+          }
+        };
+      },
+      knobs,
+      () => `Style {\n  ...${this.#shadowId},\n  ...focusRingStyle,\n\n  useProp(outlineColorProp, borderFocus)\n}`,
+      false,
+      false,
+      this.#overlayTheme
+    );
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'STYLES / ELEVATION & FOCUS RINGS',
+        'Elevation & Focus Rings',
+        'Adaptive box shadows for light/dark/high-contrast modes and external focus-ring tokens.'
+      ))
+      $(this.#buildElevationStory())
+      $(tokenSectionCard(
+        'Elevation Shadow Tiers',
+        'ShadowSm, shadowMd, and shadowLg adapt intensity in dark mode and collapse to shadowNone in high-contrast mode.',
+        () => @ui Box {
+          style: Style {
+            width: full,
+            padding: { all: 20.0 },
+            axis: Axis.Row,
+            align: Align.Stretch,
+            flexWrap: FlexWrap.Wrap,
+            gap: 18.0,
+
+            useProp(backgroundProp, surfaceSunken)
+            useProp(borderColorProp, borderSubtle)
+            useProp(borderWidthProp, borderWidth)
+            useProp(cornerRadiusProp, radiusMd)
+          },
+
+          $(this.#shadowCard(
+            'shadowNone',
+            'Flat inline surfaces (0px)',
+            Style { shadow: shadowNone }
+          ))
+          $(this.#shadowCard(
+            'shadowSm',
+            'Buttons & subtle cards (y=1 blur=2)',
+            shadowSm
+          ))
+          $(this.#shadowCard(
+            'shadowMd',
+            'Popovers & menus (y=3 blur=8)',
+            shadowMd
+          ))
+          $(this.#shadowCard(
+            'shadowLg',
+            'Dialogs & command palettes (y=8 blur=20)',
+            shadowLg
+          ))
+        }
+      ))
+      $(tokenSectionCard(
+        'External Focus Ring Anatomy',
+        'focusRingStyle draws an external outline via focusRingWidth, borderFocus, and focusRingOffset when focused.',
+        () => @ui Box {
+          style: wrapRowStyle,
+
+          Box {
+            style: Style {
+              padding: { x: 14.0, y: 8.0 },
+
+              useProp(backgroundProp, surfaceRaised)
+              useProp(borderColorProp, accentStrokeSubtle)
+              useProp(borderWidthProp, borderWidth)
+              useProp(cornerRadiusProp, radiusMd)
+              useProp(outlineWidthProp, focusRingWidth)
+              useProp(outlineColorProp, borderFocus)
+              useProp(outlineOffsetProp, focusRingOffset)
+            },
+
+            Text('Static Ring Preview (borderFocus)') {
+              style: Style {
+                fontFamily: defaultFontMono,
+
+                useProp(textColorProp, textPrimary)
+                useProp(textSizeProp, fontSizeXs)
+              }
+            }
+          }
+          Box {
+            style: Style {
+              ...focusRingStyle,
+              padding: { x: 14.0, y: 8.0 },
+              cursor: Cursor.Pointer,
+
+              useProp(backgroundProp, surfaceRaised)
+              useProp(borderColorProp, borderDefault)
+              useProp(borderWidthProp, borderWidth)
+              useProp(cornerRadiusProp, radiusMd)
+            },
+            focusable: true,
+            role: Role.Button,
+            ariaLabel: 'Interactive focus ring sample',
+
+            Text('Tab or click to focus') {
+              style: Style {
+                useProp(textColorProp, textPrimary)
+                useProp(textSizeProp, fontSizeSm)
+              }
+            }
+          }
+          $(new ButtonView(
+            'Focusable Button',
+            null,
+            ButtonVariant.Outline,
+            ControlSize.Md
+          ))
+          $(new Badge(
+            'outlineOffset: 2px',
+            SemanticTone.Neutral,
+            BadgeVariant.Soft,
+            BadgeSize.Sm
+          ))
+        }
+      ))
+    };
+  }
+}

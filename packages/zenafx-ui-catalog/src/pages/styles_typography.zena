@@ -1,0 +1,451 @@
+/**
+ * Styles / Typography & Text Metrics page (`styles/typography`).
+ */
+
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  Box,
+  FlexWrap,
+  InlineCode,
+  Justify,
+  Kbd,
+  KbdSize,
+  Paragraph,
+  PropertyKey,
+  SelectOption,
+  SemanticTone,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  WhiteSpace,
+  backgroundProp,
+  borderColorProp,
+  borderSubtle,
+  borderWidth,
+  borderWidthProp,
+  cornerRadiusProp,
+  defaultFontMono,
+  defaultFontSans,
+  fontSize2xl,
+  fontSize3xl,
+  fontSizeLg,
+  fontSizeMd,
+  fontSizeSm,
+  fontSizeXl,
+  fontSizeXs,
+  full,
+  px,
+  radiusMd,
+  surfaceSunken,
+  systemTheme,
+  textColorProp,
+  textMuted,
+  textPrimary,
+  textSecondary,
+  textSizeProp,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {
+  SelectKnob,
+  Story,
+  StoryContext,
+  StoryKnob,
+  SwitchKnob,
+} from '../story.zena';
+import {
+  captionTextStyle,
+  catalogPageHeader,
+  monoReadoutStyle,
+  pageStackStyle,
+  tokenSectionCard,
+  wrapRowStyle,
+} from '../styles.zena';
+
+let sizeOptions: Array<SelectOption> = [
+  { value: 'fontSizeXs', label: 'fontSizeXs (11px)' },
+  { value: 'fontSizeSm', label: 'fontSizeSm (12px)' },
+  { value: 'fontSizeMd', label: 'fontSizeMd (14px)' },
+  { value: 'fontSizeLg', label: 'fontSizeLg (16px)' },
+  { value: 'fontSizeXl', label: 'fontSizeXl (20px)' },
+  { value: 'fontSize2xl', label: 'fontSize2xl (24px)' },
+  { value: 'fontSize3xl', label: 'fontSize3xl (32px)' }
+];
+
+let weightOptions: Array<SelectOption> = [
+  { value: '400', label: '400 · Regular' },
+  { value: '500', label: '500 · Medium' },
+  { value: '600', label: '600 · Semibold' },
+  { value: '700', label: '700 · Bold' }
+];
+
+let lineHeightOptions: Array<SelectOption> = [
+  { value: '1.25', label: '1.25 · Tight' },
+  { value: '1.45', label: '1.45 · Normal' },
+  { value: '1.65', label: '1.65 · Relaxed' }
+];
+
+function sizePropById(id: String) {
+  if (id == 'fontSizeXs') {
+    return fontSizeXs;
+  }
+  if (id == 'fontSizeSm') {
+    return fontSizeSm;
+  }
+  if (id == 'fontSizeLg') {
+    return fontSizeLg;
+  }
+  if (id == 'fontSizeXl') {
+    return fontSizeXl;
+  }
+  if (id == 'fontSize2xl') {
+    return fontSize2xl;
+  }
+  if (id == 'fontSize3xl') {
+    return fontSize3xl;
+  }
+  return fontSizeMd;
+}
+
+function parseWeight(raw: String): i32 {
+  if (raw == '500') {
+    return 500;
+  }
+  if (raw == '600') {
+    return 600;
+  }
+  if (raw == '700') {
+    return 700;
+  }
+  return 400;
+}
+
+function parseLineHeight(raw: String): f32 {
+  if (raw == '1.25') {
+    return 1.25;
+  }
+  if (raw == '1.65') {
+    return 1.65;
+  }
+  return 1.45;
+}
+
+/** Typography scale, weights, line heights, and font stack tokens page. */
+export class TypographyPage extends View {
+  #overlayTheme: Style | null;
+  @signal var #sizeToken: String = 'fontSizeLg';
+  @signal var #weightId: String = '600';
+  @signal var #lineHeightId: String = '1.45';
+  @signal var #useMono: boolean = false;
+
+  new(overlayTheme: Style | null = systemTheme) : #overlayTheme = overlayTheme, super() {}
+
+  #rampRow(tokenName: String, pxLabel: String, sizeProp: PropertyKey<f32>, weight: i32, sample: String): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        width: full,
+        axis: Axis.Row,
+        align: Align.Center,
+        flexWrap: FlexWrap.Wrap,
+        gap: 12.0,
+        padding: { y: 8.0 },
+        borderWidths: { bottom: 1.0 },
+        shrink: 0.0,
+
+        useProp(borderColorProp, borderSubtle)
+      },
+
+      Box {
+        style: Style {
+          width: px(160.0),
+          axis: Axis.Row,
+          align: Align.Center,
+          justify: Justify.SpaceBetween,
+          gap: 6.0,
+          shrink: 0.0
+        },
+
+        Text(tokenName) {
+          style: Style {
+            fontFamily: defaultFontMono,
+            fontWeight: 600,
+            whiteSpace: WhiteSpace.NoWrap,
+
+            useProp(textColorProp, textSecondary)
+            useProp(textSizeProp, fontSizeXs)
+          }
+        }
+        $(new Badge(
+          pxLabel,
+          SemanticTone.Neutral,
+          BadgeVariant.Soft,
+          BadgeSize.Sm
+        ))
+      }
+      Box {
+        style: Style {
+          grow: 1.0,
+          minWidth: px(240.0),
+          axis: Axis.Column,
+          align: Align.Stretch
+        },
+
+        Text(sample) {
+          style: Style {
+            fontWeight: weight,
+            lineHeight: 1.3,
+
+            useProp(textColorProp, textPrimary)
+            useProp(textSizeProp, sizeProp)
+          }
+        }
+      }
+    };
+  }
+
+  #lineHeightSample(name: String, ratioText: String, ratio: f32): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        grow: 1.0,
+        minWidth: px(220.0),
+        padding: { all: 12.0 },
+        axis: Axis.Column,
+        align: Align.Stretch,
+        gap: 6.0,
+
+        useProp(backgroundProp, surfaceSunken)
+        useProp(borderColorProp, borderSubtle)
+        useProp(borderWidthProp, borderWidth)
+        useProp(cornerRadiusProp, radiusMd)
+      },
+
+      Box {
+        style: Style {
+          width: full,
+          axis: Axis.Row,
+          align: Align.Center,
+          justify: Justify.SpaceBetween,
+          gap: 6.0
+        },
+
+        Text(name) { style: monoReadoutStyle }
+        $(new Badge(
+          ratioText,
+          SemanticTone.Accent,
+          BadgeVariant.Soft,
+          BadgeSize.Sm
+        ))
+      }
+      Text(
+        'Parley shapes multi-line paragraphs directly inside WasmGC with deterministic metrics across 1x and Retina scales.'
+      ) {
+        style: Style {
+          lineHeight: ratio,
+
+          useProp(textColorProp, textPrimary)
+          useProp(textSizeProp, fontSizeSm)
+        }
+      }
+    };
+  }
+
+  #buildTypographyStory(): Story {
+    let knobs: Array<StoryKnob> = [
+      new SelectKnob(
+        'size',
+        'Size Token',
+        sizeOptions,
+        () => this.#sizeToken,
+        (v) => {
+          this.#sizeToken = v;
+        }
+      ),
+      new SelectKnob(
+        'weight',
+        'Font Weight',
+        weightOptions,
+        () => this.#weightId,
+        (v) => {
+          this.#weightId = v;
+        }
+      ),
+      new SelectKnob(
+        'lineHeight',
+        'Line Height',
+        lineHeightOptions,
+        () => this.#lineHeightId,
+        (v) => {
+          this.#lineHeightId = v;
+        }
+      ),
+      new SwitchKnob(
+        'mono',
+        'Monospace Stack',
+        () => this.#useMono,
+        (v) => {
+          this.#useMono = v;
+        }
+      )
+    ];
+
+    return new Story(
+      'Type Scale & Metrics Sandbox',
+      'Inspect live typography tokens, weight clamping, line-height rhythm, and sans vs monospace shaping.',
+      (_ctx: StoryContext) => {
+        let sizeProp = sizePropById(this.#sizeToken);
+        let weight = parseWeight(this.#weightId);
+        let lh = parseLineHeight(this.#lineHeightId);
+        let family = if (this.#useMono) defaultFontMono else defaultFontSans;
+        return @ui Box {
+          style: Style {
+            width: full,
+            padding: { all: 16.0 },
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 8.0,
+
+            useProp(backgroundProp, surfaceSunken)
+            useProp(borderColorProp, borderSubtle)
+            useProp(borderWidthProp, borderWidth)
+            useProp(cornerRadiusProp, radiusMd)
+          },
+
+          Text(
+            'ZenaFX renders crisp vector glyphs via Parley + Vello across Compact, Comfortable, and Spacious densities.'
+          ) {
+            style: Style {
+              fontFamily: family,
+              fontWeight: weight,
+              lineHeight: lh,
+
+              useProp(textColorProp, textPrimary)
+              useProp(textSizeProp, sizeProp)
+            }
+          }
+          Text(
+            `token=${this.#sizeToken} · weight=${this.#weightId} · lineHeight=${this.#lineHeightId} · family=${family}`
+          ) { style: monoReadoutStyle }
+        };
+      },
+      knobs,
+      () => `Style {\n  fontFamily: ${if (this.#useMono) 'defaultFontMono' else 'defaultFontSans'},\n  fontWeight: ${this.#weightId},\n  lineHeight: ${this.#lineHeightId},\n\n  useProp(textSizeProp, ${this.#sizeToken})\n  useProp(textColorProp, textPrimary)\n}`,
+      false,
+      false,
+      this.#overlayTheme
+    );
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'STYLES / TYPOGRAPHY & TEXT METRICS',
+        'Typography & Text Metrics',
+        'Seven font-size tokens, four semantic weights, three line-height presets, and sans/mono font stacks.'
+      ))
+      $(this.#buildTypographyStory())
+      $(tokenSectionCard(
+        'Type Scale Ramp',
+        'Inheriting fontSizeXs through fontSize3xl tokens applied to live Text nodes.',
+        () => @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 2.0
+          },
+
+          $(this.#rampRow(
+            'fontSize3xl',
+            '32px',
+            fontSize3xl,
+            700,
+            'Display Heading'
+          ))
+          $(this.#rampRow(
+            'fontSize2xl',
+            '24px',
+            fontSize2xl,
+            700,
+            'Workspace Title'
+          ))
+          $(this.#rampRow(
+            'fontSizeXl',
+            '20px',
+            fontSizeXl,
+            600,
+            'Section Header'
+          ))
+          $(this.#rampRow(
+            'fontSizeLg',
+            '16px',
+            fontSizeLg,
+            600,
+            'Card & Panel Heading'
+          ))
+          $(this.#rampRow(
+            'fontSizeMd',
+            '14px',
+            fontSizeMd,
+            400,
+            'Default body text and interactive control labels.'
+          ))
+          $(this.#rampRow(
+            'fontSizeSm',
+            '12px',
+            fontSizeSm,
+            400,
+            'Sidebar items, helper descriptions, and table cells.'
+          ))
+          $(this.#rampRow(
+            'fontSizeXs',
+            '11px',
+            fontSizeXs,
+            500,
+            'Badges, captions, keycap hints, and metadata readouts.'
+          ))
+        }
+      ))
+      $(tokenSectionCard(
+        'Line Height & Font Stack Presets',
+        'Tight (1.25), Normal (1.45), and Relaxed (1.65) line heights plus InlineCode and Kbd monospace tokens.',
+        () => @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 12.0
+          },
+
+          Box {
+            style: wrapRowStyle,
+
+            $(this.#lineHeightSample('lineHeightTight', '1.25', 1.25))
+            $(this.#lineHeightSample('lineHeightNormal', '1.45', 1.45))
+            $(this.#lineHeightSample('lineHeightRelaxed', '1.65', 1.65))
+          }
+          Box {
+            style: wrapRowStyle,
+
+            Text('Inline monospace specimens:') { style: captionTextStyle }
+            Paragraph {
+              InlineCode('fontMono')
+              Text(' for tokens, ')
+              InlineCode('themeFromPalette(...)')
+              Text(' for API names, and ')
+              Kbd('Mod+Shift+P', KbdSize.Sm)
+              Text(' for keyboard chords.')
+            }
+          }
+        }
+      ))
+    };
+  }
+}

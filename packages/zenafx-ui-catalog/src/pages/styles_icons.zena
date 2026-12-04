@@ -1,0 +1,457 @@
+/**
+ * Styles / Icons page (`styles/icons`).
+ */
+
+import {GrowableArray} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Answer,
+  Axis,
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  Box,
+  Color,
+  ControlSize,
+  Cursor,
+  FlexWrap,
+  Icon,
+  IconDef,
+  IconSize,
+  Justify,
+  PropertyKey,
+  Role,
+  SearchInput,
+  SegmentOption,
+  SegmentedControl,
+  SelectOption,
+  SemanticTone,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  WhiteSpace,
+  accentFillSoft,
+  accentStrokeStrong,
+  accentText,
+  allIcons,
+  backgroundProp,
+  borderColorProp,
+  borderDefault,
+  borderSubtle,
+  borderWidth,
+  borderWidthProp,
+  cornerRadiusProp,
+  dangerText,
+  defaultFontMono,
+  fontSizeMd,
+  fontSizeSm,
+  fontSizeXs,
+  full,
+  hovered,
+  itemBgHover,
+  px,
+  radiusLg,
+  radiusMd,
+  radiusSm,
+  repeat,
+  selected,
+  successText,
+  surfaceRaised,
+  surfaceSunken,
+  systemTheme,
+  textColorProp,
+  textMuted,
+  textPrimary,
+  textSecondary,
+  textSizeProp,
+  ui,
+  useProp,
+  warningText,
+} from 'zenafx-ui';
+import {SelectKnob, Story, StoryContext, StoryKnob} from '../story.zena';
+import {
+  captionTextStyle,
+  catalogPageHeader,
+  monoReadoutStyle,
+  pageStackStyle,
+  tokenSectionCard,
+  wrapRowStyle,
+} from '../styles.zena';
+
+let iconFilterModes: Array<SegmentOption> = [
+  { value: 'all', label: 'All' },
+  { value: 'mono', label: 'Monochrome' },
+  { value: 'multi', label: 'Multi-Color' }
+];
+
+let iconTintOptions: Array<SelectOption> = [
+  { value: 'textPrimary', label: 'Default (textPrimary)' },
+  { value: 'accentText', label: 'Accent (accentText)' },
+  { value: 'successText', label: 'Success (successText)' },
+  { value: 'warningText', label: 'Warning (warningText)' },
+  { value: 'dangerText', label: 'Danger (dangerText)' }
+];
+
+function tintPropById(id: String) {
+  if (id == 'accentText') {
+    return accentText;
+  }
+  if (id == 'successText') {
+    return successText;
+  }
+  if (id == 'warningText') {
+    return warningText;
+  }
+  if (id == 'dangerText') {
+    return dangerText;
+  }
+  return textPrimary;
+}
+
+let iconTileStyle = Style {
+  width: px(124.0),
+  padding: { x: 8.0, y: 10.0 },
+  axis: Axis.Column,
+  align: Align.Center,
+  gap: 6.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+
+  useProp(backgroundProp, surfaceSunken)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+    useProp(borderColorProp, borderDefault)
+  }
+  When(selected) {
+    borderWidth: 1.5,
+
+    useProp(backgroundProp, accentFillSoft)
+    useProp(borderColorProp, accentStrokeStrong)
+  }
+};
+
+let iconNameStyle = Style {
+  fontFamily: defaultFontMono,
+  whiteSpace: WhiteSpace.NoWrap,
+
+  useProp(textColorProp, textSecondary)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+/** Searchable pure-Zena vector icon catalog page (`styles/icons`). */
+export class IconsPage extends View {
+  #overlayTheme: Style | null;
+  @signal var #query: String = '';
+  @signal var #modeFilter: String = 'all';
+  @signal var #selectedName: String = 'sparkles';
+  @signal var #tintId: String = 'textPrimary';
+
+  new(overlayTheme: Style | null = systemTheme) : #overlayTheme = overlayTheme, super() {}
+
+  #selectedDef(): IconDef {
+    let icons = allIcons();
+    for (let icon in icons) {
+      if (icon.name == this.#selectedName) {
+        return icon;
+      }
+    }
+    return icons[0];
+  }
+
+  #filteredIcons(): GrowableArray<IconDef> {
+    let q = this.#query.trim().toLowerCase();
+    let mode = this.#modeFilter;
+    let out = new GrowableArray<IconDef>();
+    for (let icon in allIcons()) {
+      let modeOk = if (mode == 'mono') {
+        !icon.isMultiColor;
+      } else if (mode == 'multi') {
+        icon.isMultiColor;
+      } else {
+        true;
+      };
+      if (modeOk && (q.isEmpty || icon.name.toLowerCase().contains(q))) {
+        out.push(icon);
+      }
+    }
+    return out;
+  }
+
+  #sizeSpecimen(label: String, size: IconSize, icon: IconDef, tintProp: PropertyKey<Color>): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        minWidth: px(68.0),
+        padding: { x: 10.0, y: 8.0 },
+        axis: Axis.Column,
+        align: Align.Center,
+        gap: 4.0,
+
+        useProp(backgroundProp, surfaceSunken)
+        useProp(borderColorProp, borderSubtle)
+        useProp(borderWidthProp, borderWidth)
+        useProp(cornerRadiusProp, radiusSm)
+        useProp(textColorProp, tintProp)
+      },
+
+      $(new Icon(icon, size))
+      Text(label) {
+        style: Style {
+          fontFamily: defaultFontMono,
+          whiteSpace: WhiteSpace.NoWrap,
+
+          useProp(textColorProp, textSecondary)
+          useProp(textSizeProp, fontSizeXs)
+        }
+      }
+    };
+  }
+
+  #buildIconStory(): Story {
+    let knobs: Array<StoryKnob> = [
+      new SelectKnob(
+        'tint',
+        'CurrentColor Tint',
+        iconTintOptions,
+        () => this.#tintId,
+        (v) => {
+          this.#tintId = v;
+        }
+      )
+    ];
+
+    return new Story(
+      'Selected Icon Inspector',
+      'Preview any catalog icon across all 5 size presets and inherited CurrentColor tint roles.',
+      (_ctx: StoryContext) => {
+        let active = this.#selectedDef();
+        let tintProp = tintPropById(this.#tintId);
+        let modeBadge = if (active.isMultiColor) {
+          new Badge(
+            'Multi-Color',
+            SemanticTone.Accent,
+            BadgeVariant.Soft,
+            BadgeSize.Sm
+          );
+        } else {
+          new Badge(
+            'Monochrome',
+            SemanticTone.Neutral,
+            BadgeVariant.Soft,
+            BadgeSize.Sm
+          );
+        };
+
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 12.0
+          },
+
+          Box {
+            style: Style {
+              width: full,
+              axis: Axis.Row,
+              align: Align.Center,
+              justify: Justify.SpaceBetween,
+              flexWrap: FlexWrap.Wrap,
+              gap: 12.0
+            },
+
+            Box {
+              style: Style { axis: Axis.Row, align: Align.Center, gap: 10.0 },
+
+              Box {
+                style: Style {
+                  width: px(48.0),
+                  height: px(48.0),
+                  axis: Axis.Row,
+                  align: Align.Center,
+                  justify: Justify.Center,
+
+                  useProp(backgroundProp, surfaceRaised)
+                  useProp(borderColorProp, borderSubtle)
+                  useProp(borderWidthProp, borderWidth)
+                  useProp(cornerRadiusProp, radiusMd)
+                  useProp(textColorProp, tintProp)
+                },
+
+                $(new Icon(active, IconSize.Xl))
+              }
+              Box {
+                style: Style {
+                  axis: Axis.Column,
+                  align: Align.Start,
+                  gap: 3.0
+                },
+
+                Box {
+                  style: Style {
+                    axis: Axis.Row,
+                    align: Align.Center,
+                    gap: 8.0
+                  },
+
+                  Text(active.name) {
+                    style: Style {
+                      fontFamily: defaultFontMono,
+                      fontWeight: 600,
+
+                      useProp(textColorProp, textPrimary)
+                      useProp(textSizeProp, fontSizeMd)
+                    }
+                  }
+                  $(modeBadge)
+                }
+                Text(
+                  `${active.layers.length} layer(s) · ${active.viewBoxWidth as i32}x${active.viewBoxHeight as i32} viewBox`
+                ) { style: captionTextStyle }
+              }
+            }
+            Box {
+              style: Style {
+                axis: Axis.Row,
+                align: Align.Center,
+                flexWrap: FlexWrap.Wrap,
+                gap: 8.0
+              },
+
+              $(this.#sizeSpecimen('Xs (12)', IconSize.Xs, active, tintProp))
+              $(this.#sizeSpecimen('Sm (16)', IconSize.Sm, active, tintProp))
+              $(this.#sizeSpecimen('Md (20)', IconSize.Md, active, tintProp))
+              $(this.#sizeSpecimen('Lg (24)', IconSize.Lg, active, tintProp))
+              $(this.#sizeSpecimen('Xl (32)', IconSize.Xl, active, tintProp))
+            }
+          }
+        };
+      },
+      knobs,
+      () => `new Icon('${this.#selectedName}', IconSize.Lg)`,
+      true,
+      false,
+      this.#overlayTheme
+    );
+  }
+
+  build(): TemplateInstance {
+    let icons = allIcons();
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'STYLES / ICONS',
+        'Icons',
+        'Pure-Zena 24x24 VectorGraphic catalog supporting CurrentColor tinting and multi-color IDE file icons.',
+        `${icons.length} icons`
+      ))
+      $(this.#buildIconStory())
+      $(tokenSectionCard(
+        'Browse Icon Catalog',
+        'Filter by name or paint mode and click any tile to inspect it above.',
+        () => @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 12.0
+          },
+
+          Box {
+            style: Style {
+              width: full,
+              axis: Axis.Row,
+              align: Align.Center,
+              justify: Justify.SpaceBetween,
+              flexWrap: FlexWrap.Wrap,
+              gap: 10.0
+            },
+
+            Box {
+              style: Style {
+                width: px(280.0),
+                axis: Axis.Column,
+                align: Align.Stretch
+              },
+
+              $(new SearchInput(
+                this.#query,
+                'Filter icons by name...',
+                (v) => {
+                  this.#query = v;
+                },
+                null,
+                () => {
+                  this.#query = '';
+                },
+                ControlSize.Sm
+              ))
+            }
+            Box {
+              style: wrapRowStyle,
+
+              $(new SegmentedControl(
+                iconFilterModes,
+                this.#modeFilter,
+                [],
+                false,
+                (v) => {
+                  this.#modeFilter = v;
+                },
+                null,
+                ControlSize.Sm,
+                false,
+                'Icon paint mode filter'
+              ))
+              Badge(
+                `${icons.length} / ${icons.length}`,
+                SemanticTone.Accent,
+                BadgeVariant.Soft,
+                BadgeSize.Sm
+              ) {
+                label: $(`${this.#filteredIcons().length} / ${icons.length}`)
+              }
+            }
+          }
+          Box {
+            style: Style {
+              width: full,
+              axis: Axis.Row,
+              align: Align.Start,
+              flexWrap: FlexWrap.Wrap,
+              gap: 8.0
+            },
+
+            $(repeat(
+              this.#filteredIcons(),
+              (icon: IconDef) => icon.name,
+              (icon: IconDef) => {
+                let name = icon.name;
+                return @ui Box {
+                  style: iconTileStyle,
+                  role: Role.Button,
+                  ariaLabel: name,
+                  tags: $(if (this.#selectedName == name) [selected] else []),
+                  onPointerDown: (_e) => {
+                    this.#selectedName = name;
+                    return Answer.StopPropagation;
+                  },
+
+                  $(new Icon(icon, IconSize.Lg))
+                  Text(name) { style: iconNameStyle }
+                };
+              }
+            ))
+          }
+        }
+      ))
+    };
+  }
+}

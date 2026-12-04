@@ -1,0 +1,574 @@
+/**
+ * Entry point for `packages/zenafx-ui-catalog`:
+ * standalone catalog shell hosting left navigation, theme/accent/density
+ * switchers, `Mod+K` `CommandPalette`, and scrollable Welcome, Styles,
+ * Components, and Patterns pages.
+ */
+
+import {getArguments} from 'zena:cli';
+import {none, some} from 'zena:core';
+import {signal, untrack} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  Box,
+  ButtonVariant,
+  ButtonView,
+  CommandItem,
+  CommandPalette,
+  CommandRegistry,
+  ControlSize,
+  Density,
+  Icon,
+  IconSize,
+  Kbd,
+  KbdSize,
+  Length,
+  Orientation,
+  Role,
+  ScrollAxis,
+  ScrollView,
+  SegmentOption,
+  SegmentedControl,
+  Select,
+  SelectOption,
+  SemanticTone,
+  SplitPane,
+  SplitView,
+  Style,
+  TemplateInstance,
+  Text,
+  ThemeMode,
+  ThemeProvider,
+  ToolbarGroup,
+  ToolbarSpacer,
+  ToolbarView,
+  View,
+  WhiteSpace,
+  amber,
+  backgroundProp,
+  black,
+  blue,
+  cacheBy,
+  createTheme,
+  darkTheme,
+  fontSizeMd,
+  fontSizeSm,
+  full,
+  highContrastDarkTheme,
+  highContrastLightTheme,
+  hostIsMac,
+  iconCommand,
+  iconSparkles,
+  indigo,
+  lightTheme,
+  purple,
+  px,
+  runApp,
+  surfaceCanvas,
+  syncDefaultPlatformFromHost,
+  systemTheme,
+  teal,
+  textColorProp,
+  textMuted,
+  textSizeProp,
+  ui,
+  useProp,
+  withAlpha,
+} from 'zenafx-ui';
+import {CatalogSidebar} from './nav.zena';
+import {ComponentRoutePage} from './pages/components_placeholder.zena';
+import {PatternsPage} from './pages/patterns.zena';
+import {ColorsPage} from './pages/styles_colors.zena';
+import {DensityPage} from './pages/styles_density.zena';
+import {ElevationPage} from './pages/styles_elevation.zena';
+import {IconsPage} from './pages/styles_icons.zena';
+import {RadiiPage} from './pages/styles_radii.zena';
+import {SpacingPage} from './pages/styles_spacing.zena';
+import {TypographyPage} from './pages/styles_typography.zena';
+import {WelcomePage} from './pages/welcome.zena';
+import {
+  CatalogAccent,
+  CatalogSectionKind,
+  CatalogState,
+  CatalogThemeKind,
+  accentId,
+  allCatalogPages,
+  densityId,
+  parseCatalogArgs,
+  sectionLabel,
+  themeKindId,
+} from './router.zena';
+
+let shellFrameStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let bodyWrapStyle = Style {
+  width: full,
+  height: full,
+  grow: 1.0,
+  shrink: 1.0,
+  minHeight: px(0.0),
+  align: Align.Stretch
+};
+
+let mainOutletStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+
+  useProp(backgroundProp, surfaceCanvas)
+};
+
+let scrollWrapStyle = Style {
+  width: full,
+  grow: 1.0,
+  minHeight: px(0.0),
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let scrollAreaStyle = Style { width: full, grow: 1.0, minHeight: px(0.0) };
+
+let brandTitleStyle = Style {
+  fontWeight: 700,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+
+  useProp(textSizeProp, fontSizeMd)
+};
+
+let breadcrumbRowStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 8.0,
+  shrink: 0.0
+};
+
+let breadcrumbTextStyle = Style {
+  whiteSpace: WhiteSpace.NoWrap,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+function accentScale(accent: CatalogAccent) {
+  return match (accent) {
+    case CatalogAccent.Blue: blue
+    case CatalogAccent.Indigo: indigo
+    case CatalogAccent.Teal: teal
+    case CatalogAccent.Purple: purple
+    case CatalogAccent.Amber: amber
+  };
+}
+
+function resolveThemeStyle(kind: CatalogThemeKind, accent: CatalogAccent, density: Density): Style {
+  let scale = accentScale(accent);
+  let defaultCombo = accent == CatalogAccent.Blue
+    && density == Density.Comfortable;
+  return if (kind == CatalogThemeKind.System) {
+    if (defaultCombo) systemTheme else createTheme(
+      { mode: ThemeMode.Light, accent: scale, density: density }
+    );
+  } else if (kind == CatalogThemeKind.Light) {
+    if (defaultCombo) lightTheme else createTheme(
+      { mode: ThemeMode.Light, accent: scale, density: density }
+    );
+  } else if (kind == CatalogThemeKind.Dark) {
+    if (defaultCombo) darkTheme else createTheme(
+      { mode: ThemeMode.Dark, accent: scale, density: density }
+    );
+  } else if (kind == CatalogThemeKind.HighContrastLight) {
+    if (defaultCombo) highContrastLightTheme else createTheme(
+      { mode: ThemeMode.HighContrastLight, accent: scale, density: density }
+    );
+  } else if (defaultCombo) {
+    highContrastDarkTheme;
+  } else {
+    createTheme(
+      { mode: ThemeMode.HighContrastDark, accent: scale, density: density }
+    );
+  };
+}
+
+function buildCatalogCommands() {
+  let reg = new CommandRegistry();
+  for (let page in allCatalogPages) {
+    reg.register(
+      new CommandItem(
+        `route:${page.id}`,
+        page.title,
+        sectionLabel(page.section)
+      )
+    );
+  }
+  reg.register(
+    new CommandItem('theme:system', 'Use System Theme', 'Appearance')
+  );
+  reg.register(
+    new CommandItem('theme:light', 'Switch to Light Theme', 'Appearance')
+  );
+  reg.register(
+    new CommandItem('theme:dark', 'Switch to Dark Theme', 'Appearance')
+  );
+  reg.register(
+    new CommandItem(
+      'theme:hc-light',
+      'Switch to High Contrast Light',
+      'Appearance'
+    )
+  );
+  reg.register(
+    new CommandItem(
+      'theme:hc-dark',
+      'Switch to High Contrast Dark',
+      'Appearance'
+    )
+  );
+  reg.register(
+    new CommandItem('density:compact', 'Density: Compact', 'Layout')
+  );
+  reg.register(
+    new CommandItem('density:comfortable', 'Density: Comfortable', 'Layout')
+  );
+  reg.register(
+    new CommandItem('density:spacious', 'Density: Spacious', 'Layout')
+  );
+  return reg;
+}
+
+final class PageScrollViewport extends View {
+  @signal var #maxHeightPx: f32 = 760.0;
+  #body: View;
+
+  new(body: View) : #body = body, super() {}
+
+  refresh(): void {
+    super.refresh();
+    this.watchSize(
+      0 as u32,
+      (_w, h) => {
+        if (h > 40.0 && h != this.#maxHeightPx) {
+          this.#maxHeightPx = h;
+        }
+      }
+    );
+  }
+
+  #maxHeightOpt(): Length | null {
+    return px(this.#maxHeightPx);
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: scrollWrapStyle,
+
+      ScrollView(
+        ScrollAxis.Vertical,
+        px(760.0),
+        null,
+        null,
+        Role.Region,
+        'Catalog Page Viewport',
+        scrollAreaStyle
+      ) {
+        maxHeight: $(this.#maxHeightOpt()),
+
+        $(this.#body)
+      }
+    };
+  }
+}
+
+final class CatalogBreadcrumb extends View {
+  #state: CatalogState;
+
+  new(state: CatalogState) : #state = state, super() {}
+
+  build(): TemplateInstance {
+    let initialSection = untrack(
+      () => sectionLabel(this.#state.activePage().section)
+    );
+    return @ui Box {
+      style: breadcrumbRowStyle,
+
+      Badge(
+        initialSection,
+        SemanticTone.Accent,
+        BadgeVariant.Soft,
+        BadgeSize.Sm
+      ) { label: $(sectionLabel(this.#state.activePage().section)) }
+      Text($(this.#state.activePage().title)) { style: breadcrumbTextStyle }
+    };
+  }
+}
+
+final class CatalogPageOutlet extends View {
+  #state: CatalogState;
+
+  new(state: CatalogState) : #state = state, super() {}
+
+  #activeTheme(): Style {
+    return resolveThemeStyle(
+      this.#state.themeKind,
+      this.#state.accent,
+      this.#state.density
+    );
+  }
+
+  #renderPage(): View {
+    let page = this.#state.activePage();
+    let overlayTheme = untrack(() => this.#activeTheme());
+    if (page.id == 'welcome') {
+      return new WelcomePage(
+        this.#state,
+        overlayTheme,
+        (nextId) => {
+          this.#state.navigate(nextId);
+        }
+      );
+    }
+    if (page.id == 'styles/colors') {
+      return new ColorsPage(overlayTheme);
+    }
+    if (page.id == 'styles/typography') {
+      return new TypographyPage(overlayTheme);
+    }
+    if (page.id == 'styles/spacing') {
+      return new SpacingPage(overlayTheme);
+    }
+    if (page.id == 'styles/radii') {
+      return new RadiiPage(overlayTheme);
+    }
+    if (page.id == 'styles/elevation') {
+      return new ElevationPage(overlayTheme);
+    }
+    if (page.id == 'styles/icons') {
+      return new IconsPage(overlayTheme);
+    }
+    if (page.id == 'styles/density') {
+      return new DensityPage(overlayTheme);
+    }
+    if (page.section == CatalogSectionKind.Patterns) {
+      return new PatternsPage(page, overlayTheme);
+    }
+    return new ComponentRoutePage(page, overlayTheme);
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: mainOutletStyle,
+
+      $(cacheBy(
+        this.#state.activePage().id,
+        () => new PageScrollViewport(this.#renderPage())
+      ))
+    };
+  }
+}
+
+/** Root application view for `packages/zenafx-ui-catalog`. */
+export class CatalogApp extends View {
+  #state: CatalogState;
+  #commands: CommandRegistry = buildCatalogCommands();
+  #sidebar: CatalogSidebar;
+  #breadcrumb: CatalogBreadcrumb;
+  #outlet: CatalogPageOutlet;
+  @signal var #paletteOpen: boolean = false;
+
+  new(state: CatalogState = new CatalogState()) : #state = state, #sidebar = new CatalogSidebar(
+    state
+  ), #breadcrumb = new CatalogBreadcrumb(
+    state
+  ), #outlet = new CatalogPageOutlet(state), super() {
+    syncDefaultPlatformFromHost(hostIsMac());
+  }
+
+  /** Expose reactive `CatalogState` for tests and programmatic routing. */
+  state(): CatalogState {
+    return this.#state;
+  }
+
+  /** Navigate to a canonical or shorthand route ID. */
+  navigate(routeId: String): boolean {
+    return this.#state.navigate(routeId);
+  }
+
+  #activeTheme(): Style {
+    return resolveThemeStyle(
+      this.#state.themeKind,
+      this.#state.accent,
+      this.#state.density
+    );
+  }
+
+  #executeCommand(cmd: CommandItem): void {
+    if (cmd.id.startsWith('route:')) {
+      this.#state.navigate(cmd.id.sliceBytes(6, cmd.id.length));
+      return;
+    }
+    if (cmd.id.startsWith('theme:')) {
+      this.#state.setThemeById(cmd.id.sliceBytes(6, cmd.id.length));
+      return;
+    }
+    if (cmd.id.startsWith('density:')) {
+      this.#state.setDensityById(cmd.id.sliceBytes(8, cmd.id.length));
+    }
+  }
+
+  build(): TemplateInstance {
+    let themeOptions: Array<SegmentOption> = [
+      { value: 'system', label: 'System' },
+      { value: 'light', label: 'Light' },
+      { value: 'dark', label: 'Dark' }
+    ];
+    let densityOptions: Array<SegmentOption> = [
+      { value: 'compact', label: 'Compact' },
+      { value: 'comfortable', label: 'Comfy' },
+      { value: 'spacious', label: 'Spacious' }
+    ];
+    let accentOptions: Array<SelectOption> = [
+      { value: 'blue', label: 'Blue' },
+      { value: 'indigo', label: 'Indigo' },
+      { value: 'teal', label: 'Teal' },
+      { value: 'purple', label: 'Purple' },
+      { value: 'amber', label: 'Amber' }
+    ];
+
+    let initialTheme = untrack(() => this.#activeTheme());
+    let initialThemeId = untrack(() => themeKindId(this.#state.themeKind));
+    let initialAccentId = untrack(() => accentId(this.#state.accent));
+    let initialDensity = untrack(() => this.#state.density);
+    let initialDensityId = untrack(() => densityId(this.#state.density));
+
+    let split = new SplitView(
+      [
+        new SplitPane('nav', this.#sidebar, 0.21, 224.0, 340.0, true),
+        new SplitPane('outlet', this.#outlet, 0.79, 440.0)
+      ],
+      Orientation.Horizontal,
+      5.0,
+      null,
+      null,
+      bodyWrapStyle
+    );
+
+    return @ui Box {
+      style: shellFrameStyle,
+
+      ThemeProvider(initialTheme, some(initialDensity), shellFrameStyle, true) {
+        theme: $(this.#activeTheme()),
+        density: $(some(this.#state.density)),
+
+        ToolbarView(Orientation.Horizontal, true, 'Catalog controls') {
+          ToolbarGroup(Orientation.Horizontal, 8.0, 'Brand') {
+            Icon(iconSparkles, IconSize.Sm)
+            Text('ZenaFX UI Catalog') { style: brandTitleStyle }
+            $(this.#breadcrumb)
+          }
+          ToolbarSpacer()
+          SegmentedControl(
+            themeOptions,
+            initialThemeId,
+            [],
+            false,
+            (next) => {
+              this.#state.setThemeById(next);
+            },
+            null,
+            ControlSize.Sm,
+            false,
+            'Theme mode'
+          ) { value: $(themeKindId(this.#state.themeKind)) }
+          Select(
+            accentOptions,
+            initialAccentId,
+            'Accent',
+            (next) => {
+              this.#state.setAccentById(next);
+            },
+            ControlSize.Sm,
+            false,
+            false,
+            'Accent color',
+            null,
+            initialTheme
+          ) {
+            value: $(accentId(this.#state.accent)),
+            theme: $(this.#activeTheme())
+          }
+          SegmentedControl(
+            densityOptions,
+            initialDensityId,
+            [],
+            false,
+            (next) => {
+              this.#state.setDensityById(next);
+            },
+            null,
+            ControlSize.Sm,
+            false,
+            'Layout density'
+          ) { value: $(densityId(this.#state.density)) }
+          ButtonView(
+            'Commands',
+            () => {
+              this.#paletteOpen = true;
+            },
+            ButtonVariant.Outline,
+            ControlSize.Sm,
+            iconCommand
+          )
+          Kbd('Mod+K', KbdSize.Sm)
+        }
+        Box {
+          style: bodyWrapStyle,
+
+          $(split)
+        }
+      }
+      CommandPalette(
+        this.#commands,
+        false,
+        (isOpen) => {
+          this.#paletteOpen = isOpen;
+        },
+        (cmd) => {
+          this.#executeCommand(cmd);
+        },
+        'Mod+K',
+        'Jump to any Style, Component, Pattern, Theme, or Density...',
+        'No matching route or command',
+        true,
+        true,
+        true,
+        false,
+        null,
+        0 as u32,
+        none,
+        withAlpha(black, 0.45 as f32),
+        initialTheme,
+        some(initialDensity)
+      ) {
+        open: $(this.#paletteOpen),
+        theme: $(this.#activeTheme()),
+        density: $(some(this.#state.density))
+      }
+    };
+  }
+}
+
+export function main(): void {
+  syncDefaultPlatformFromHost(hostIsMac());
+  let config = parseCatalogArgs(getArguments());
+  let state = new CatalogState(config);
+  runApp(new CatalogApp(state));
+}

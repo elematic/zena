@@ -1,0 +1,220 @@
+/**
+ * End-to-end TestHost suite for `packages/zenafx-ui-catalog`:
+ * verifies left navigation, expandable sections, `Story` specimen controls
+ * (Redlines, Zoom, State, Code), Welcome, all 7 Styles pages, Components,
+ * Patterns, and `Mod+K` CommandPalette navigation.
+ */
+
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
+import {suite, test} from 'zena:test';
+import {CatalogApp} from '../../src/main.zena';
+import {CatalogConfig, CatalogState} from '../../src/router.zena';
+
+export let tests = suite(
+  'zenafx-ui-catalog UI',
+  () => {
+    test(
+      'renders Welcome shell, toggles Story controls, and presses live stage button',
+      async () => {
+        let app = new CatalogApp(
+          new CatalogState(new CatalogConfig('welcome'))
+        );
+        let host = await TestHost.mount(
+          app,
+          { width: 1440 as u32, height: 900 as u32 }
+        );
+        try {
+          let snap = host.sceneSnapshot();
+          isTrue(snap.contains('ZenaFX UI Catalog'));
+          isTrue(snap.contains('Interactive Token & Control Preview'));
+          isTrue(snap.contains('Pressed 0x'));
+
+          await host.clickText('Apply Tokens', true);
+          await host.settle();
+          isTrue(host.sceneSnapshot().contains('Pressed 1x'));
+
+          await host.clickText('Redlines', true);
+          await host.settle();
+          isTrue(host.sceneSnapshot().contains('redlines=on'));
+
+          await host.clickText('2x', true);
+          await host.settle();
+          isTrue(host.sceneSnapshot().contains('zoom=2x'));
+
+          await host.clickText('Code', true);
+          await host.settle();
+          isFalse(host.sceneSnapshot().contains('new ButtonView('));
+
+          await host.clickText('Code', true);
+          await host.settle();
+          isTrue(host.sceneSnapshot().contains('ButtonView'));
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'navigates through all 7 Styles pages via left navigation sidebar',
+      async () => {
+        let app = new CatalogApp(
+          new CatalogState(new CatalogConfig('welcome'))
+        );
+        let host = await TestHost.mount(
+          app,
+          { width: 1440 as u32, height: 900 as u32 }
+        );
+        try {
+          await host.clickText('Color & Surfaces', true);
+          await host.settle();
+          let colorsSnap = host.sceneSnapshot();
+          isTrue(colorsSnap.contains('Layered Opaque Surfaces'));
+          isTrue(colorsSnap.contains('WCAG 2.1 Contrast Verification'));
+          isTrue(colorsSnap.contains('13-Stop Color Scales'));
+
+          await host.clickText('Typography & Text Metrics', true);
+          await host.settle();
+          let typeSnap = host.sceneSnapshot();
+          isTrue(typeSnap.contains('Type Scale Ramp'));
+          isTrue(typeSnap.contains('fontSize3xl'));
+
+          await host.clickText('Spacing & Layout Sizes', true);
+          await host.settle();
+          let spaceSnap = host.sceneSnapshot();
+          isTrue(spaceSnap.contains('Active Gap & Padding Layout Driver'));
+          isTrue(spaceSnap.contains('4px Spacing Grid in Active Use'));
+
+          await host.clickText('Radii, Borders & Strokes', true);
+          await host.settle();
+          isTrue(host.sceneSnapshot().contains('Corner Radius Scale'));
+
+          await host.clickText('Elevation & Focus Rings', true);
+          await host.settle();
+          let elevSnap = host.sceneSnapshot();
+          isTrue(elevSnap.contains('Elevation Shadow Tiers'));
+          isTrue(elevSnap.contains('External Focus Ring Anatomy'));
+
+          await host.clickText('Icons', true);
+          await host.settle();
+          let iconsSnap = host.sceneSnapshot();
+          isTrue(iconsSnap.contains('Selected Icon Inspector'));
+          isTrue(iconsSnap.contains('110 icons'));
+
+          await host.clickText('Density & Motion', true);
+          await host.settle();
+          let densSnap = host.sceneSnapshot();
+          isTrue(densSnap.contains('Side-by-Side Density Comparison'));
+          isTrue(densSnap.contains('motionDurationFast: 120ms'));
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'supports sidebar filter search, section collapse, theme switch, and Mod+K palette',
+      async () => {
+        let app = new CatalogApp(
+          new CatalogState(new CatalogConfig('welcome'))
+        );
+        let host = await TestHost.mount(
+          app,
+          { width: 1440 as u32, height: 900 as u32 }
+        );
+        try {
+          await host.clickText('Dark', true);
+          await host.settle();
+          await host.clickText('Compact', true);
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('theme=dark'),
+            'expected theme=dark badge after clicking Dark'
+          );
+          isTrue(
+            host.sceneSnapshot().contains('density=compact'),
+            'expected density=compact badge after clicking Compact'
+          );
+
+          isTrue(
+            host.findText('Radii, Borders & Strokes', true).length == 1,
+            'expected Styles section expanded initially'
+          );
+          await host.clickText('Styles', true);
+          await host.settle();
+          equal(
+            host.findText('Radii, Borders & Strokes', true).length,
+            0,
+            'expected Styles section to collapse'
+          );
+          await host.clickText('Styles', true);
+          await host.settle();
+          equal(
+            host.findText('Radii, Borders & Strokes', true).length,
+            1,
+            'expected Styles section to re-expand'
+          );
+
+          await host.clickText('Commands', true);
+          await host.settle();
+          equal(
+            host.findRole('dialog').length,
+            1,
+            'expected CommandPalette dialog when opened'
+          );
+          equal(
+            host.findRole('listbox').length,
+            1,
+            'expected CommandPalette listbox when opened'
+          );
+
+          await host.typeText('Forms & Validation');
+          await host.settle();
+          await host.pressKey('Enter');
+          await host.settle();
+          equal(
+            app.state().routeId,
+            'patterns/forms',
+            'expected patterns/forms after Enter'
+          );
+          isTrue(
+            host.sceneSnapshot().contains('Workspace Settings'),
+            'expected Workspace Settings on patterns/forms page'
+          );
+
+          let searchBoxes = host.findRole('searchbox');
+          equal(
+            searchBoxes.length,
+            1,
+            'expected sidebar Filter catalog searchbox'
+          );
+          await host.clickRect(searchBoxes[0]);
+          await host.typeText('Segmented');
+          await host.settle();
+          equal(
+            host.findText('Radii, Borders & Strokes', true).length,
+            0,
+            'expected unrelated sidebar rows hidden by search filter'
+          );
+          await host.clickText('Button & SegmentedControl', true);
+          await host.settle();
+          equal(
+            app.state().routeId,
+            'components/button',
+            'expected components/button after filtered sidebar click'
+          );
+          isTrue(
+            host.sceneSnapshot().contains('Button & SegmentedControl Specimen'),
+            'expected specimen title on components/button'
+          );
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+  }
+);
+
+export async function main(): Future<void> {
+  await runUiTests([tests]);
+}

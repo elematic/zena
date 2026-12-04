@@ -1,0 +1,635 @@
+/**
+ * Host-independent route registry, CLI argument parser, and reactive theme/route
+ * state for `zenafx-ui-catalog`.
+ */
+
+import {HashMap} from 'zena:collections';
+import {GrowableArray, Option, Some, none, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {Density} from 'zenafx-ui/tokens/density';
+
+/** Top-level catalog navigation section. */
+export enum CatalogSectionKind {
+  Welcome,
+  Styles,
+  Components,
+  Patterns
+}
+
+/** Return the canonical section identifier (`'welcome'`, `'styles'`, `'components'`, `'patterns'`). */
+export function sectionId(kind: CatalogSectionKind): String {
+  return match (kind) {
+    case CatalogSectionKind.Welcome: 'welcome'
+    case CatalogSectionKind.Styles: 'styles'
+    case CatalogSectionKind.Components: 'components'
+    case CatalogSectionKind.Patterns: 'patterns'
+  };
+}
+
+/** Human-readable section heading label. */
+export function sectionLabel(kind: CatalogSectionKind): String {
+  return match (kind) {
+    case CatalogSectionKind.Welcome: 'Welcome'
+    case CatalogSectionKind.Styles: 'Styles'
+    case CatalogSectionKind.Components: 'Components'
+    case CatalogSectionKind.Patterns: 'Patterns'
+  };
+}
+
+/** Metadata entry for a single page inside `zenafx-ui-catalog`. */
+export class CatalogPageMeta(id: String, title: String, section: CatalogSectionKind, group: String, summary: String)
+
+/** Complete ordered list of catalog pages rendered in the left navigation. */
+export let allCatalogPages: Array<CatalogPageMeta> = [
+  new CatalogPageMeta(
+    'welcome',
+    'Welcome',
+    CatalogSectionKind.Welcome,
+    'Overview',
+    'Overview, theme playground, quick links, and keyboard navigation.'
+  ),
+  new CatalogPageMeta(
+    'styles/colors',
+    'Color & Surfaces',
+    CatalogSectionKind.Styles,
+    'Tokens',
+    '13-stop color scales, layered surfaces, semantic intents, and WCAG 2.1 contrast.'
+  ),
+  new CatalogPageMeta(
+    'styles/typography',
+    'Typography & Text Metrics',
+    CatalogSectionKind.Styles,
+    'Tokens',
+    'Type ramp sizes, weights, line heights, and monospace stacks.'
+  ),
+  new CatalogPageMeta(
+    'styles/spacing',
+    'Spacing & Layout Sizes',
+    CatalogSectionKind.Styles,
+    'Tokens',
+    '4px spacing grid driving gap, padding, and control size tokens.'
+  ),
+  new CatalogPageMeta(
+    'styles/radii',
+    'Radii, Borders & Strokes',
+    CatalogSectionKind.Styles,
+    'Tokens',
+    'Corner radius scale, asymmetric radii, hairline borders, and accent strokes.'
+  ),
+  new CatalogPageMeta(
+    'styles/elevation',
+    'Elevation & Focus Rings',
+    CatalogSectionKind.Styles,
+    'Tokens',
+    'Adaptive elevation shadows and external focus-ring tokens.'
+  ),
+  new CatalogPageMeta(
+    'styles/icons',
+    'Icons',
+    CatalogSectionKind.Styles,
+    'Assets',
+    'Searchable 24x24 vector icon catalog with monochrome and multi-color layers.'
+  ),
+  new CatalogPageMeta(
+    'styles/density',
+    'Density & Motion',
+    CatalogSectionKind.Styles,
+    'Tokens',
+    'Compact, Comfortable, and Spacious presets plus reduced-motion durations.'
+  ),
+  new CatalogPageMeta(
+    'components/heading',
+    'Heading & Paragraph',
+    CatalogSectionKind.Components,
+    'Text & Prose',
+    'Heading hierarchy, Paragraph flow, lists, Blockquote, and Divider.'
+  ),
+  new CatalogPageMeta(
+    'components/inline',
+    'Inline Formatting & Links',
+    CatalogSectionKind.Components,
+    'Text & Prose',
+    'Strong, Emphasis, Underline, Strike, InlineCode, and interactive Link.'
+  ),
+  new CatalogPageMeta(
+    'components/badge',
+    'Badge & Tag',
+    CatalogSectionKind.Components,
+    'Text & Prose',
+    'Semantic tone pills, Solid/Soft/Outline variants, and dismissible Tags.'
+  ),
+  new CatalogPageMeta(
+    'components/callout',
+    'Callout & Alert',
+    CatalogSectionKind.Components,
+    'Text & Prose',
+    'Info, Success, Warning, Danger, and Neutral callouts and alerts.'
+  ),
+  new CatalogPageMeta(
+    'components/code-block',
+    'CodeBlock',
+    CatalogSectionKind.Components,
+    'Text & Prose',
+    'Single-node syntax-highlighted code blocks with copy button.'
+  ),
+  new CatalogPageMeta(
+    'components/kbd',
+    'Kbd',
+    CatalogSectionKind.Components,
+    'Text & Prose',
+    'Platform-aware keycap chords from Mod+ shortcut strings.'
+  ),
+  new CatalogPageMeta(
+    'components/markdown',
+    'MarkdownView',
+    CatalogSectionKind.Components,
+    'Text & Prose',
+    'Live CommonMark/GFM document renderer with task checkboxes and wiki-links.'
+  ),
+  new CatalogPageMeta(
+    'components/icon',
+    'Icon',
+    CatalogSectionKind.Components,
+    'Media',
+    'VectorGraphic icon view with named size presets and color tinting.'
+  ),
+  new CatalogPageMeta(
+    'components/image',
+    'Image',
+    CatalogSectionKind.Components,
+    'Media',
+    'Raster image rendering with ImageFit modes and fallback slots.'
+  ),
+  new CatalogPageMeta(
+    'components/avatar',
+    'Avatar',
+    CatalogSectionKind.Components,
+    'Media',
+    'Initials, tones, shapes, and presence status indicators.'
+  ),
+  new CatalogPageMeta(
+    'components/figure',
+    'Figure',
+    CatalogSectionKind.Components,
+    'Media',
+    'Captioned media frames using Figure, Figcaption, and Caption.'
+  ),
+  new CatalogPageMeta(
+    'components/button',
+    'Button & SegmentedControl',
+    CatalogSectionKind.Components,
+    'Controls & Forms',
+    'Button variants, ToggleButton, ButtonGroup, and SegmentedControl.'
+  ),
+  new CatalogPageMeta(
+    'components/input',
+    'TextInput & SearchInput',
+    CatalogSectionKind.Components,
+    'Controls & Forms',
+    'Single-line text fields, clearable search boxes, and leading/trailing slots.'
+  ),
+  new CatalogPageMeta(
+    'components/number-textarea',
+    'NumberInput & TextArea',
+    CatalogSectionKind.Components,
+    'Controls & Forms',
+    'Numeric steppers with bounds and multi-line auto-sizing TextArea.'
+  ),
+  new CatalogPageMeta(
+    'components/selection',
+    'Checkbox, Switch & Radio',
+    CatalogSectionKind.Components,
+    'Controls & Forms',
+    'Tri-state checkboxes, toggle switches, and RadioGroup selection.'
+  ),
+  new CatalogPageMeta(
+    'components/select',
+    'Select & Combobox',
+    CatalogSectionKind.Components,
+    'Controls & Forms',
+    'Dropdown selects and filterable combobox popups.'
+  ),
+  new CatalogPageMeta(
+    'components/slider',
+    'Slider & Progress',
+    CatalogSectionKind.Components,
+    'Controls & Forms',
+    'Continuous/range sliders, ProgressBar, and Spinner indicators.'
+  ),
+  new CatalogPageMeta(
+    'components/form',
+    'Form & CodeEditor',
+    CatalogSectionKind.Components,
+    'Controls & Forms',
+    'Validated FormField groups, Fieldset, and diagnostic CodeEditor.'
+  ),
+  new CatalogPageMeta(
+    'components/card-panel',
+    'Card & Panel',
+    CatalogSectionKind.Components,
+    'Layout & Navigation',
+    'Card variants, Pane headers, Panel chrome, and Stack helpers.'
+  ),
+  new CatalogPageMeta(
+    'components/split-scroll',
+    'SplitView & ScrollView',
+    CatalogSectionKind.Components,
+    'Layout & Navigation',
+    'Resizable split panes and constrained scroll containers.'
+  ),
+  new CatalogPageMeta(
+    'components/tabs-breadcrumbs',
+    'Tabs & Breadcrumbs',
+    CatalogSectionKind.Components,
+    'Layout & Navigation',
+    'Underline/pill/card Tabs and responsive Breadcrumbs.'
+  ),
+  new CatalogPageMeta(
+    'components/disclosure',
+    'Disclosure & Accordion',
+    CatalogSectionKind.Components,
+    'Layout & Navigation',
+    'Expandable disclosure sections and multi-pane Accordions.'
+  ),
+  new CatalogPageMeta(
+    'components/list-carousel',
+    'ListView & Carousel',
+    CatalogSectionKind.Components,
+    'Layout & Navigation',
+    'Selection lists, virtualized lists, and slide carousels.'
+  ),
+  new CatalogPageMeta(
+    'components/overlays',
+    'Dialog, Drawer, Popover & Tooltip',
+    CatalogSectionKind.Components,
+    'Layout & Navigation',
+    'Modal dialogs, edge drawers, anchored popovers, and tooltips.'
+  ),
+  new CatalogPageMeta(
+    'components/data-table',
+    'DataTable',
+    CatalogSectionKind.Components,
+    'Data',
+    'Sortable virtualized multi-column DataTable with SelectionModel.'
+  ),
+  new CatalogPageMeta(
+    'components/tree-view',
+    'TreeView',
+    CatalogSectionKind.Components,
+    'Data',
+    'Hierarchical expandable TreeView with keyboard navigation.'
+  ),
+  new CatalogPageMeta(
+    'components/miller-columns',
+    'MillerColumns',
+    CatalogSectionKind.Components,
+    'Data',
+    'Cascading column browser with optional branch preview pane.'
+  ),
+  new CatalogPageMeta(
+    'components/toolbar-status',
+    'Toolbar, ActivityBar & StatusBar',
+    CatalogSectionKind.Components,
+    'App & Menus',
+    'Workspace chrome bars, icon rails, and status segments.'
+  ),
+  new CatalogPageMeta(
+    'components/menu',
+    'Menu, MenuBar & ContextMenu',
+    CatalogSectionKind.Components,
+    'App & Menus',
+    'Cascading menus, menu bars, menu buttons, and right-click ContextMenu.'
+  ),
+  new CatalogPageMeta(
+    'components/command-toast',
+    'CommandPalette & ToastHost',
+    CatalogSectionKind.Components,
+    'App & Menus',
+    'Fuzzy Mod+K CommandPalette and transient Toast notifications.'
+  ),
+  new CatalogPageMeta(
+    'patterns/forms',
+    'Forms & Validation',
+    CatalogSectionKind.Patterns,
+    'Patterns',
+    'Multi-field FormModel validation with Fieldset and live error feedback.'
+  ),
+  new CatalogPageMeta(
+    'patterns/master-detail',
+    'Master-Detail Shell',
+    CatalogSectionKind.Patterns,
+    'Patterns',
+    'Sidebar ListView paired with SplitView inspector and detail surface.'
+  ),
+  new CatalogPageMeta(
+    'patterns/editor-terminal',
+    'Editor & Terminal',
+    CatalogSectionKind.Patterns,
+    'Patterns',
+    'CodeEditor with diagnostic underlines above an integrated TerminalView.'
+  ),
+  new CatalogPageMeta(
+    'patterns/markdown-doc',
+    'Markdown Document',
+    CatalogSectionKind.Patterns,
+    'Patterns',
+    'Source editor and live MarkdownView preview with outline metadata.'
+  ),
+  new CatalogPageMeta(
+    'patterns/commands-overlays',
+    'Commands & Overlays',
+    CatalogSectionKind.Patterns,
+    'Patterns',
+    'Toolbar actions coordinated with Popover, Dialog, and ToastHost.'
+  )
+];
+
+let pageById = buildPageIndex();
+
+function buildPageIndex(): HashMap<String, CatalogPageMeta> {
+  let map = new HashMap<String, CatalogPageMeta>();
+  for (let page in allCatalogPages) {
+    map[page.id] = page;
+  }
+  return map;
+}
+
+/** Map shorthand route flags (`'colors'`, `'icons'`, etc.) to canonical route IDs. */
+export function normalizeRouteId(raw: String): String {
+  if (raw == 'colors') {
+    return 'styles/colors';
+  }
+  if (raw == 'typography') {
+    return 'styles/typography';
+  }
+  if (raw == 'spacing') {
+    return 'styles/spacing';
+  }
+  if (raw == 'radii') {
+    return 'styles/radii';
+  }
+  if (raw == 'elevation') {
+    return 'styles/elevation';
+  }
+  if (raw == 'icons') {
+    return 'styles/icons';
+  }
+  if (raw == 'density') {
+    return 'styles/density';
+  }
+  return raw;
+}
+
+/** Look up metadata for a canonical or shorthand catalog route ID. */
+export function findCatalogPage(raw: String): Option<CatalogPageMeta> {
+  let normalized = normalizeRouteId(raw);
+  if (let (true, page) = pageById.get(normalized)) {
+    return some(page);
+  }
+  return none;
+}
+
+/** Return all pages belonging to `section` in display order. */
+export function pagesForSection(section: CatalogSectionKind): GrowableArray<CatalogPageMeta> {
+  let list = new GrowableArray<CatalogPageMeta>();
+  for (let page in allCatalogPages) {
+    if (page.section == section) {
+      list.push(page);
+    }
+  }
+  return list;
+}
+
+/** Theme preset selectable in the catalog top bar or CLI flags. */
+export enum CatalogThemeKind {
+  System,
+  Light,
+  Dark,
+  HighContrastLight,
+  HighContrastDark
+}
+
+/** Accent hue selectable in the catalog top bar or CLI flags. */
+export enum CatalogAccent {
+  Blue,
+  Indigo,
+  Teal,
+  Purple,
+  Amber
+}
+
+/** Initial catalog configuration parsed from CLI arguments. */
+export class CatalogConfig(routeId: String = 'welcome', themeKind: CatalogThemeKind = CatalogThemeKind.System, accent: CatalogAccent = CatalogAccent.Blue, density: Density = Density.Comfortable)
+
+/** Convert a `CatalogThemeKind` into its identifier string. */
+export function themeKindId(kind: CatalogThemeKind): String {
+  return match (kind) {
+    case CatalogThemeKind.System: 'system'
+    case CatalogThemeKind.Light: 'light'
+    case CatalogThemeKind.Dark: 'dark'
+    case CatalogThemeKind.HighContrastLight: 'hc-light'
+    case CatalogThemeKind.HighContrastDark: 'hc-dark'
+  };
+}
+
+/** Parse a theme kind string (`'system'`, `'light'`, `'dark'`, `'hc-light'`, `'hc-dark'`). */
+export function parseThemeKind(raw: String): Option<CatalogThemeKind> {
+  if (raw == 'system') {
+    return some(CatalogThemeKind.System);
+  }
+  if (raw == 'light') {
+    return some(CatalogThemeKind.Light);
+  }
+  if (raw == 'dark') {
+    return some(CatalogThemeKind.Dark);
+  }
+  if (raw == 'hc-light') {
+    return some(CatalogThemeKind.HighContrastLight);
+  }
+  if (raw == 'hc-dark') {
+    return some(CatalogThemeKind.HighContrastDark);
+  }
+  return none;
+}
+
+/** Convert a `CatalogAccent` into its identifier string. */
+export function accentId(accent: CatalogAccent): String {
+  return match (accent) {
+    case CatalogAccent.Blue: 'blue'
+    case CatalogAccent.Indigo: 'indigo'
+    case CatalogAccent.Teal: 'teal'
+    case CatalogAccent.Purple: 'purple'
+    case CatalogAccent.Amber: 'amber'
+  };
+}
+
+/** Parse an accent hue string (`'blue'`, `'indigo'`, `'teal'`, `'purple'`, `'amber'`). */
+export function parseAccent(raw: String): Option<CatalogAccent> {
+  if (raw == 'blue') {
+    return some(CatalogAccent.Blue);
+  }
+  if (raw == 'indigo') {
+    return some(CatalogAccent.Indigo);
+  }
+  if (raw == 'teal') {
+    return some(CatalogAccent.Teal);
+  }
+  if (raw == 'purple') {
+    return some(CatalogAccent.Purple);
+  }
+  if (raw == 'amber') {
+    return some(CatalogAccent.Amber);
+  }
+  return none;
+}
+
+/** Convert a `Density` into its identifier string. */
+export function densityId(density: Density): String {
+  return match (density) {
+    case Density.Compact: 'compact'
+    case Density.Comfortable: 'comfortable'
+    case Density.Spacious: 'spacious'
+  };
+}
+
+/** Parse a density string (`'compact'`, `'comfortable'`, `'comfy'`, `'spacious'`). */
+export function parseDensity(raw: String): Option<Density> {
+  if (raw == 'compact') {
+    return some(Density.Compact);
+  }
+  if (raw == 'comfortable' || raw == 'comfy') {
+    return some(Density.Comfortable);
+  }
+  if (raw == 'spacious') {
+    return some(Density.Spacious);
+  }
+  return none;
+}
+
+function stripPrefix(s: String, prefix: String): String | null {
+  if (s.startsWith(prefix)) {
+    return s.sliceBytes(prefix.length, s.length);
+  }
+  return null;
+}
+
+/** Parse startup flags (`--route=...`, `--theme=...`, `--accent=...`, `--density=...`). */
+export function parseCatalogArgs(args: Array<String>): CatalogConfig {
+  var route = 'welcome';
+  var themeKind = CatalogThemeKind.System;
+  var accent = CatalogAccent.Blue;
+  var density = Density.Comfortable;
+
+  var i = 0;
+  while (i < args.length) {
+    let arg = args[i];
+    if (arg == '--route' && i + 1 < args.length) {
+      if (let Some {value} = findCatalogPage(args[i + 1])) {
+        route = value.id;
+      }
+      i += 2;
+      continue;
+    }
+    if (arg == '--theme' && i + 1 < args.length) {
+      if (let Some {value} = parseThemeKind(args[i + 1])) {
+        themeKind = value;
+      }
+      i += 2;
+      continue;
+    }
+    if (arg == '--accent' && i + 1 < args.length) {
+      if (let Some {value} = parseAccent(args[i + 1])) {
+        accent = value;
+      }
+      i += 2;
+      continue;
+    }
+    if (arg == '--density' && i + 1 < args.length) {
+      if (let Some {value} = parseDensity(args[i + 1])) {
+        density = value;
+      }
+      i += 2;
+      continue;
+    }
+
+    let rVal = stripPrefix(arg, '--route=');
+    let tVal = stripPrefix(arg, '--theme=');
+    let aVal = stripPrefix(arg, '--accent=');
+    let dVal = stripPrefix(arg, '--density=');
+    if (rVal != null) {
+      if (let Some {value} = findCatalogPage(rVal)) {
+        route = value.id;
+      }
+    } else if (tVal != null) {
+      if (let Some {value} = parseThemeKind(tVal)) {
+        themeKind = value;
+      }
+    } else if (aVal != null) {
+      if (let Some {value} = parseAccent(aVal)) {
+        accent = value;
+      }
+    } else if (dVal != null) {
+      if (let Some {value} = parseDensity(dVal)) {
+        density = value;
+      }
+    } else if (!arg.startsWith('-')) {
+      if (let Some {value} = findCatalogPage(arg)) {
+        route = value.id;
+      }
+    }
+    i += 1;
+  }
+
+  return new CatalogConfig(route, themeKind, accent, density);
+}
+
+/** Reactive navigation and theme state shared across the catalog shell. */
+export final class CatalogState {
+  @signal var routeId: String;
+  @signal var themeKind: CatalogThemeKind;
+  @signal var accent: CatalogAccent;
+  @signal var density: Density;
+
+  new(config: CatalogConfig = new CatalogConfig()) : routeId = config.routeId, themeKind = config.themeKind, accent = config.accent, density = config.density {}
+
+  /** Currently active `CatalogPageMeta`, falling back to `welcome`. */
+  activePage(): CatalogPageMeta {
+    if (let Some {value} = findCatalogPage(this.routeId)) {
+      return value;
+    }
+    return allCatalogPages[0];
+  }
+
+  /** Navigate to a canonical or shorthand route ID, returning whether it exists. */
+  navigate(rawId: String): boolean {
+    if (let Some {value} = findCatalogPage(rawId)) {
+      this.routeId = value.id;
+      return true;
+    }
+    return false;
+  }
+
+  setThemeById(id: String): boolean {
+    if (let Some {value} = parseThemeKind(id)) {
+      this.themeKind = value;
+      return true;
+    }
+    return false;
+  }
+
+  setAccentById(id: String): boolean {
+    if (let Some {value} = parseAccent(id)) {
+      this.accent = value;
+      return true;
+    }
+    return false;
+  }
+
+  setDensityById(id: String): boolean {
+    if (let Some {value} = parseDensity(id)) {
+      this.density = value;
+      return true;
+    }
+    return false;
+  }
+}

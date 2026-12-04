@@ -1,0 +1,356 @@
+/**
+ * Styles / Density & Motion page (`styles/density`).
+ */
+
+import {some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  Box,
+  ButtonVariant,
+  ButtonView,
+  ControlSize,
+  Density,
+  FlexWrap,
+  Justify,
+  SelectOption,
+  SemanticTone,
+  Style,
+  Switch,
+  TemplateInstance,
+  Text,
+  TextInputView,
+  ThemeProvider,
+  View,
+  backgroundProp,
+  borderColorProp,
+  borderSubtle,
+  borderWidth,
+  borderWidthProp,
+  cornerRadiusProp,
+  defaultFontMono,
+  densityMetrics,
+  fontSizeSm,
+  fontSizeXs,
+  full,
+  px,
+  radiusLg,
+  radiusMd,
+  surfaceRaised,
+  surfaceSunken,
+  systemTheme,
+  textColorProp,
+  textMuted,
+  textPrimary,
+  textSecondary,
+  textSizeProp,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {
+  SelectKnob,
+  Story,
+  StoryContext,
+  StoryKnob,
+  SwitchKnob,
+} from '../story.zena';
+import {
+  captionTextStyle,
+  catalogPageHeader,
+  monoReadoutStyle,
+  pageStackStyle,
+  tokenSectionCard,
+  wrapRowStyle,
+} from '../styles.zena';
+
+let densityOptions: Array<SelectOption> = [
+  { value: 'compact', label: 'Density.Compact' },
+  { value: 'comfortable', label: 'Density.Comfortable' },
+  { value: 'spacious', label: 'Density.Spacious' }
+];
+
+function parsePreset(raw: String) {
+  if (raw == 'compact') {
+    return Density.Compact;
+  }
+  if (raw == 'spacious') {
+    return Density.Spacious;
+  }
+  return Density.Comfortable;
+}
+
+function densityEnumName(raw: String) {
+  if (raw == 'compact') {
+    return 'Density.Compact';
+  }
+  if (raw == 'spacious') {
+    return 'Density.Spacious';
+  }
+  return 'Density.Comfortable';
+}
+
+/** Density presets and motion duration tokens page (`styles/density`). */
+export class DensityPage extends View {
+  #overlayTheme: Style | null;
+  @signal var #presetId: String = 'comfortable';
+  @signal var #reducedMotion: boolean = false;
+  @signal var #previewSwitch: boolean = true;
+  @signal var #sampleInput: String = 'Scoped density';
+
+  new(overlayTheme: Style | null = systemTheme) : #overlayTheme = overlayTheme, super() {}
+
+  #densityColumn(title: String, preset: Density): TemplateInstance {
+    let m = densityMetrics(preset);
+    return @ui Box {
+      style: Style {
+        grow: 1.0,
+        minWidth: px(250.0),
+        padding: { all: 12.0 },
+        axis: Axis.Column,
+        align: Align.Stretch,
+        gap: 10.0,
+
+        useProp(backgroundProp, surfaceSunken)
+        useProp(borderColorProp, borderSubtle)
+        useProp(borderWidthProp, borderWidth)
+        useProp(cornerRadiusProp, radiusMd)
+      },
+
+      Box {
+        style: Style {
+          width: full,
+          axis: Axis.Row,
+          align: Align.Center,
+          justify: Justify.SpaceBetween,
+          gap: 6.0
+        },
+
+        Text(title) {
+          style: Style {
+            fontWeight: 600,
+
+            useProp(textColorProp, textPrimary)
+            useProp(textSizeProp, fontSizeSm)
+          }
+        }
+        $(new Badge(
+          `md ${m.controlHeightMd as i32}px · row ${m.itemHeight as i32}px`,
+          SemanticTone.Accent,
+          BadgeVariant.Soft,
+          BadgeSize.Sm
+        ))
+      }
+      ThemeProvider(
+        null,
+        some(preset),
+        Style {
+          width: full,
+          axis: Axis.Column,
+          align: Align.Stretch,
+          gap: 8.0
+        },
+        false
+      ) {
+        TextInputView('Token input', 'Placeholder...')
+        Box {
+          style: wrapRowStyle,
+
+          ButtonView('Save', null, ButtonVariant.Solid, ControlSize.Md)
+          ButtonView('Cancel', null, ButtonVariant.Outline, ControlSize.Md)
+        }
+      }
+      Text(
+        `sm=${m.controlHeightSm as i32} md=${m.controlHeightMd as i32} lg=${m.controlHeightLg as i32} · pad=(${m.controlPadX as i32},${m.controlPadY as i32}) · gap=(${m.gapTight as i32},${m.gapDefault as i32},${m.gapLoose as i32})`
+      ) { style: monoReadoutStyle }
+    };
+  }
+
+  #buildDensityStory(): Story {
+    let knobs: Array<StoryKnob> = [
+      new SelectKnob(
+        'density',
+        'Nested Density',
+        densityOptions,
+        () => this.#presetId,
+        (v) => {
+          this.#presetId = v;
+        }
+      ),
+      new SwitchKnob(
+        'reduced',
+        'prefersReducedMotion',
+        () => this.#reducedMotion,
+        (v) => {
+          this.#reducedMotion = v;
+        }
+      )
+    ];
+
+    return new Story(
+      'Scoped ThemeProvider Density & Motion',
+      'Override density locally on a subtree without re-creating child widgets or changing the root theme.',
+      (ctx: StoryContext) => {
+        let preset = parsePreset(this.#presetId);
+        let disabled = ctx.isDisabled();
+        let fastMs = if (this.#reducedMotion) '0ms' else '120ms';
+        let normalMs = if (this.#reducedMotion) '0ms' else '200ms';
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 12.0
+          },
+
+          ThemeProvider(
+            null,
+            some(preset),
+            Style {
+              width: full,
+              padding: { all: 14.0 },
+              axis: Axis.Column,
+              align: Align.Stretch,
+              gap: 10.0,
+
+              useProp(backgroundProp, surfaceSunken)
+              useProp(borderColorProp, borderSubtle)
+              useProp(borderWidthProp, borderWidth)
+              useProp(cornerRadiusProp, radiusLg)
+            },
+            false
+          ) {
+            Box {
+              style: wrapRowStyle,
+
+              Box {
+                style: Style {
+                  width: px(220.0),
+                  axis: Axis.Column,
+                  align: Align.Stretch
+                },
+
+                TextInputView(
+                  this.#sampleInput,
+                  'Type here...',
+                  (v) => {
+                    this.#sampleInput = v;
+                  },
+                  null,
+                  null,
+                  null,
+                  ControlSize.Md,
+                  null,
+                  null,
+                  null,
+                  null,
+                  false,
+                  false,
+                  false,
+                  false,
+                  disabled
+                )
+              }
+              Switch(
+                this.#previewSwitch,
+                'Compact Switch',
+                (v) => {
+                  this.#previewSwitch = v;
+                },
+                ControlSize.Md,
+                disabled
+              )
+              ButtonView(
+                'Apply Density',
+                null,
+                ButtonVariant.Solid,
+                ControlSize.Md,
+                null,
+                null,
+                false,
+                false,
+                disabled
+              )
+            }
+          }
+          Box {
+            style: wrapRowStyle,
+
+            $(new Badge(
+              `motionDurationFast=${fastMs}`,
+              SemanticTone.Neutral,
+              BadgeVariant.Soft,
+              BadgeSize.Sm
+            ))
+            $(new Badge(
+              `motionDurationNormal=${normalMs}`,
+              SemanticTone.Accent,
+              BadgeVariant.Soft,
+              BadgeSize.Sm
+            ))
+          }
+        };
+      },
+      knobs,
+      () => `new ThemeProvider(null, some(${densityEnumName(
+        this.#presetId
+      )})) {\n  new TextInputView('...')\n  new ButtonView('Apply Density', null, ButtonVariant.Solid)\n}`,
+      false,
+      false,
+      this.#overlayTheme
+    );
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'STYLES / DENSITY & MOTION',
+        'Density & Motion',
+        'Three inheriting density presets (Compact, Comfortable, Spacious) and reduced-motion duration tokens.'
+      ))
+      $(this.#buildDensityStory())
+      $(tokenSectionCard(
+        'Side-by-Side Density Comparison',
+        'Identical controls mounted inside Compact, Comfortable, and Spacious ThemeProvider subtrees.',
+        () => @ui Box {
+          style: wrapRowStyle,
+
+          $(this.#densityColumn('Compact', Density.Compact))
+          $(this.#densityColumn('Comfortable', Density.Comfortable))
+          $(this.#densityColumn('Spacious', Density.Spacious))
+        }
+      ))
+      $(tokenSectionCard(
+        'Motion Timing Tokens',
+        'motionDurationFast (120ms) and motionDurationNormal (200ms) collapse to 0ms when prefersReducedMotion is active.',
+        () => @ui Box {
+          style: wrapRowStyle,
+
+          $(new Badge(
+            'motionDurationFast: 120ms',
+            SemanticTone.Neutral,
+            BadgeVariant.Outline,
+            BadgeSize.Md
+          ))
+          $(new Badge(
+            'motionDurationNormal: 200ms',
+            SemanticTone.Accent,
+            BadgeVariant.Outline,
+            BadgeSize.Md
+          ))
+          $(new Badge(
+            'prefersReducedMotion -> 0ms',
+            SemanticTone.Success,
+            BadgeVariant.Soft,
+            BadgeSize.Md
+          ))
+        }
+      ))
+    };
+  }
+}
