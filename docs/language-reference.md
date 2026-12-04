@@ -1749,6 +1749,31 @@ others. A class that implements an interface's method with one it
 inherits from a superclass that does not implement the interface does
 not check the interface's clauses yet (#1533).
 
+A method takes on the clauses of the interfaces its own class and that
+class's superclasses implement. So a class cannot implement an
+interface's method that has clauses with a method it inherits from a
+class that does not implement the interface. It overrides the method,
+and the override takes the clauses on:
+
+```zena
+interface Sized {
+  size(): i32 static ensures (result >= 0);
+}
+
+class Plain {
+  size(): i32 { return -1; }
+}
+
+class Borrowed extends Plain implements Sized {}
+// error: Class 'Borrowed' implements 'size' of interface 'Sized' with a
+// method it inherits, which does not take on the clauses 'Sized' gives
+// 'size'.
+
+class Checked extends Plain implements Sized {
+  size(): i32 { return super.size() + 1; }
+}
+```
+
 #### Loop invariants: `invariant`
 
 An `invariant` clause follows a loop's header and comes before its
@@ -2012,6 +2037,12 @@ any distance, may not change anything either, whether or not it says
 `readonly` itself. A method that is not declared `readonly`, and
 overrides or implements nothing that is, may change what it likes, and
 so may an override of it.
+
+A class that implements a `readonly` method of an interface with a
+method it inherits, from a class that does not implement the
+interface, is an error unless that method is declared `readonly`: it
+was never held to the interface's promise. The class overrides it, or
+the inherited method says `readonly`.
 
 A getter is not checked yet: one without `mutating` that assigns a
 field compiles today. The compiler does take an interface at its word

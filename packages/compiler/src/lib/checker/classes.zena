@@ -6,7 +6,7 @@ import {
   AccessorDeclaration, BlockStatement, CaseClassParam, ClassDeclaration, ConditionalBlock, Decorator, Expression, FieldDefinition, FieldInitializer, Identifier, MethodDefinition, MethodSignature, MixinDeclaration, NamedTypeAnnotation, Node, SealedVariant, SetterInfo, SourceLocation, SuperInitializer, TypeAnnotation, hasEnsuresClause, isBuiltinDecoratorName, isSymbolFieldDeclaration, syntacticMemberName
 } from '../ast.zena';
 import {
-  BooleanType, ClassType, ConditionalConformance, ConditionalConstraintInfo, DecoratedField, ErrorType, FieldInfo, FunctionDeclInfo, FunctionType, I32Type, InterfaceType, MethodInfo, MixinType, OwnershipHandle, ReceiverKind, Type, TypeParameterType, VoidType, instantiateClassType, isNullableType, isScopedType, mentionsTypeParams, ownershipHandleInner, ownershipHandleOf, requiredParameterCount, scopedFieldNames, scopedInner, scopedTypeParamsOf, soleNonNullMember, typeCarriesOwner, typeToString
+  BooleanType, ClassType, ConditionalConformance, ConditionalConstraintInfo, DecoratedField, ErrorType, FieldInfo, FunctionDeclInfo, FunctionType, I32Type, InterfaceType, MemberInfo, MethodInfo, MixinType, OwnershipHandle, ReceiverKind, Type, TypeParameterType, VoidType, instantiateClassType, isNullableType, isScopedType, mentionsTypeParams, ownershipHandleInner, ownershipHandleOf, requiredParameterCount, scopedFieldNames, scopedInner, scopedTypeParamsOf, soleNonNullMember, typeCarriesOwner, typeToString
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { ReadOnlyObligation } from '../semantic-model.zena';
@@ -2268,6 +2268,63 @@ function exitClassBodyScope(ctx: CheckerContext, prevBodyThis: Type | null) {
 }
 
 /**
+ * Reports a class that implements an interface's method with a method
+ * it inherits, when the interface's method makes a promise the
+ * inherited one was never held to: contract clauses, or `readonly`.
+ *
+ * A method takes on the promises of the interfaces its own class and
+ * that class's superclasses implement (`contractsTakenOn`,
+ * `readOnlyPromiseOf`). One declared in a superclass that does not
+ * implement the interface took on nothing of it, and a call through
+ * the interface would run it unchecked (#1533). An override in the
+ * class takes the promise on, and may just call `super`.
+ *
+ * A class whose superclass already implements the interface is passed
+ * over: the rule was applied where the interface first joined the
+ * chain. So is an abstract method, whose implementation is a
+ * subclass's own.
+ */
+function checkInheritedImplementation(
+  ctx: CheckerContext,
+  classType: ClassType,
+  className: String,
+  ifaceType: InterfaceType,
+  key: String,
+  promised: MethodInfo,
+  implementing: MemberInfo,
+  loc: SourceLocation | null
+) {
+  if (classType.members.own.has(key) || implementing.isAbstract) {
+    return;
+  }
+  let superType = classType.superType;
+  if (superType != null && isAssignableTo(ctx, superType as Type, ifaceType as Type)) {
+    return;
+  }
+  let name = displayMemberName(key);
+  if (promised.contractSource != null) {
+    ctx.error(
+      `Class '${className}' implements '${name}' of interface '${ifaceType.name}' with a ` +
+          `method it inherits, which does not take on the clauses '${ifaceType.name}' gives ` +
+          `'${name}'. Override it in '${className}': the override takes them on, and can ` +
+          `call 'super.${name}'.`,
+      DiagnosticCode.IncompatibleTypes,
+      loc
+    );
+    return;
+  }
+  if (promised.isReadonly && !(implementing is MethodInfo && implementing.isReadonly)) {
+    ctx.error(
+      `Class '${className}' implements the 'readonly' method '${name}' of interface ` +
+          `'${ifaceType.name}' with a method it inherits that is not declared 'readonly'. ` +
+          `Declare that method 'readonly', or override it in '${className}'.`,
+      DiagnosticCode.IncompatibleTypes,
+      loc
+    );
+  }
+}
+
+/**
  * Checks that `classType` implements every method and field of `ifaceType`
  * under the current active `when`-block bounds. Conditional members whose
  * constraints are not satisfied by the active bounds do not count as present.
@@ -2314,6 +2371,9 @@ function checkInterfaceConformance(
           };
           ctx.error(message, DiagnosticCode.IncompatibleTypes, loc);
         }
+        checkInheritedImplementation(
+          ctx, classType, className, ifaceType, methodName, ifaceMethodInfo, classMethodInfo, loc
+        );
       } else if (methodName.startsWith("get#") && classType.members.has(methodName.sliceBytes(4, methodName.length)) && classType.members[methodName.sliceBytes(4, methodName.length)] is FieldInfo) {
         // A field can satisfy a getter interface method.
       } else if (methodName.startsWith("set#") && classType.members.has(methodName.sliceBytes(4, methodName.length)) && classType.members[methodName.sliceBytes(4, methodName.length)] is FieldInfo) {

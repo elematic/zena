@@ -1,0 +1,46 @@
+// @mode: check
+
+// A `readonly` method of an interface, implemented by a method the
+// class inherits. A method is held to the promises of the interfaces
+// its own class and that class's superclasses implement, so one from a
+// class that does not implement the interface was never held to this
+// one.
+//
+// In a file of its own: this is the checker's error, and a file with
+// one has its `readonly` bodies left unjudged (readonly.zena).
+
+interface Weighed {
+  readonly weight(): i32;
+}
+
+class Crate {
+  var lifts: i32 = 0;
+
+  weight(): i32 {
+    this.lifts += 1;
+    return 10;
+  }
+}
+
+class Parcel {
+  readonly weight(): i32 {
+    return 2;
+  }
+}
+
+// @error: Class 'WeighedCrate' implements the 'readonly' method 'weight' of interface 'Weighed' with a method it inherits that is not declared 'readonly'. Declare that method 'readonly', or override it in 'WeighedCrate'.
+class WeighedCrate extends Crate implements Weighed {}
+
+// The inherited method says `readonly` itself, and is held to it.
+class WeighedParcel extends Parcel implements Weighed {}
+
+// An override in the class takes the promise on.
+class CountedCrate extends Crate implements Weighed {
+  weight(): i32 {
+    return 10;
+  }
+}
+
+// Where the superclass implements the interface, the rule was applied
+// there.
+class Stamped extends CountedCrate implements Weighed {}
