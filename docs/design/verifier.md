@@ -1395,13 +1395,15 @@ library.
   ways to get there.
 - **Clauses of a declaration without a body.** A call that is left
   open is known by the clauses of the declaration it names, and an
-  interface method, an abstract method and a host function have none
-  today: the checker rejects clauses on a method without a body (#929).
-  They need the checker's rule for overrides
-  ([Overrides](#overrides)). Lowering then records such a
-  declaration's clauses in a body made only of them, and the inherited
-  clauses in each override's body (library-proofs.md, "Clauses without
-  a body").
+  interface method, an abstract method and a host function could have
+  none until the checker had the rule for overrides
+  ([Overrides](#overrides)). It has it now for `static` clauses
+  (contracts.md, "Methods without a body"), and the model says which
+  clauses a method takes on. Still to do (#929): lowering records such
+  a declaration's clauses in a body made only of them, and the
+  inherited clauses in each override's body (library-proofs.md,
+  "Clauses without a body"), and the verifier then supposes what the
+  method named at a dispatched call ensures.
 - **Functions with a `static requires` as values.** The obligation is
   at each call, and a call through a function value does not know what
   it calls. Either such a function cannot be used as a value, or

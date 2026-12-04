@@ -18,7 +18,8 @@ import { checkInlineBindingUses, inlineParamsMatch } from './inline.zena';
 import { spliceDefaultArguments } from './calls.zena';
 import { BodyContext, CheckerContext } from './context.zena';
 import {
-  checkEnsuresClauses, checkRequiresClauses, rejectContracts, rejectEnsuresClauses,
+  checkEnsuresClauses, checkRequiresClauses, rejectAddedRequires, rejectEnsuresClauses,
+  rejectRunClausesWithoutBody,
   rejectThisInRequires
 } from './contracts.zena';
 import { validateFunctionDecorators } from './declarations.zena';
@@ -1506,6 +1507,7 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
                 );
                 overrideInfo.receiverKind = receiverKind;
                 overrideInfo.isReadonly = md.isReadonly;
+                if (md.contracts != null) { overrideInfo.contractSource = md; }
                 members[methodName] = overrideInfo;
                 targetOwnMethods.add(methodName);
               } else {
@@ -1552,6 +1554,7 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
               );
               info.receiverKind = receiverKind;
               info.isReadonly = md.isReadonly;
+              if (md.contracts != null) { info.contractSource = md; }
               members[methodName] = info;
               targetOwnMethods.add(methodName);
             }
@@ -2013,6 +2016,7 @@ function registerConditionalBlock(
         let info = new MethodInfo(methodType, md.isAbstract, false, isPrivate, md.isFinal);
         info.receiverKind = receiverKind;
         info.isReadonly = md.isReadonly;
+        if (md.contracts != null) { info.contractSource = md; }
         classType.members[methodName] = info;
         ownMethodNames.add(methodName);
         blockMemberNames.push(methodName);
@@ -2375,7 +2379,8 @@ function checkClassMemberBodyInner(
     member: Node) {
   match (member) {
     case MethodDefinition as md: {
-      if (md.body == null) { return; }
+      // A method without a body has nothing to check but its clauses.
+      if (md.body == null && (md.isConstructor || md.contracts == null)) { return; }
       ctx.enterNodeReferrer(md.id as i32);
       let methodName = getMemberName(ctx, md.name);
       if (md.isConstructor) {
@@ -2952,10 +2957,10 @@ export function checkMethodSignature(
     // Check decorators
     validateFunctionDecorators(ctx, md.decorators, false, md.loc);
 
-  // What an abstract or declared method's clauses bind its
-  // implementations to is undecided (docs/design/contracts.md).
+  // An abstract or declared method's clauses are checked in the bodies
+  // that take them on, which lowering does not do yet.
   if (md.body == null) {
-    rejectContracts(ctx, md.contracts, 'a method without a body');
+    rejectRunClausesWithoutBody(ctx, md.contracts);
   }
 
   ctx.enterScope();
@@ -3443,19 +3448,101 @@ function readOnlyPromiseOf(
   return null;
 }
 
+/** Whether `node` itself is in `nodes`. `==` on nodes compares what they hold. */
+function holdsNode(nodes: GrowableArray<Node>, node: Node) {
+  for (let held in nodes) {
+    if (held === node) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** What `contractsTakenOn` found for a method. */
+final class ContractsTakenOn(
+  /**
+   * How the method stands to the nearest method it overrides or
+   * implements, for a message: "overrides a method of 'Base'". Null
+   * when it does neither.
+   */
+  inherits: String | null,
+  /** The declarations with clauses among those it overrides or implements, nearest first. */
+  sources: GrowableArray<Node>
+)
+
+/**
+ * The methods whose clauses `md` takes on: the ones it overrides in its
+ * superclasses, at any distance, and the ones it implements of the
+ * interfaces those classes implement. A caller that holds the wider
+ * type was promised those clauses (docs/design/verifier.md,
+ * "Overrides").
+ */
+function contractsTakenOn(ctx: CheckerContext, classType: ClassType, md: MethodDefinition) {
+  let sources = new Array<Node>();
+  let key = getMemberName(ctx, md.name);
+  if (md.isStatic || md.isConstructor || key.length == 0 || key.startsWith("#")) {
+    return new ContractsTakenOn(null, sources);
+  }
+  var inherits: String | null = null;
+  var current: ClassType | null = classType;
+  var steps = 0;
+  while (current != null && steps < 10000) {
+    let cls = current;
+    if (cls !== classType && cls.members.has(key)) {
+      let inherited = cls.members[key];
+      if (inherited is MethodInfo && !inherited.isStatic) {
+        if (inherits == null) {
+          inherits = `overrides a method of '${cls.name}'`;
+        }
+        let source = inherited.contractSource;
+        if (source != null && source !== (md as Node) && !holdsNode(sources, source)) {
+          sources.push(source);
+        }
+      }
+    }
+    for (let implemented in cls.implementsList) {
+      if (implemented.members.has(key)) {
+        let declared = implemented.members[key];
+        if (declared is MethodInfo) {
+          if (inherits == null) {
+            inherits = `implements a method of '${implemented.name}'`;
+          }
+          let source = declared.contractSource;
+          if (source != null && !holdsNode(sources, source)) {
+            sources.push(source);
+          }
+        }
+      }
+    }
+    current = cls.superType;
+    steps += 1;
+  }
+  return new ContractsTakenOn(inherits, sources);
+}
+
 export function checkMethodBody(
   ctx: CheckerContext,
   classType: ClassType,
   methodType: FunctionType,
   md: MethodDefinition
 ): void {
-  if (!md.isConstructor) {
+  if (!md.isConstructor && md.body != null) {
     // Whether the body keeps the promise depends on the bodies of what
     // it calls, and is settled when every module is checked.
     let promise = readOnlyPromiseOf(ctx, classType, md);
     if (promise != null) {
       ctx.model.addReadOnlyObligation(new ReadOnlyObligation(md, promise));
     }
+  }
+  let taken = contractsTakenOn(ctx, classType, md);
+  let inherits = taken.inherits;
+  if (inherits != null) {
+    rejectAddedRequires(
+      ctx, md.contracts, displayMemberName(getMemberName(ctx, md.name)), inherits
+    );
+  }
+  if (taken.sources.length > 0) {
+    ctx.model.setInheritedContracts(md, taken.sources);
   }
   ctx.enterScope();
 

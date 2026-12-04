@@ -249,16 +249,47 @@ export function rejectEnsuresClauses(
   }
 }
 
-/** Reports the clauses of a function that cannot have any yet. */
-export function rejectContracts(
+/**
+ * Reports the clauses of a method without a body that a build would
+ * have to run: the unmarked and `debug` ones. Each body that takes the
+ * method's clauses on is where they would be checked, and lowering does
+ * not put them there yet (#929). A `static` clause is for proof alone,
+ * so it needs no body to run in.
+ */
+export function rejectRunClausesWithoutBody(
   ctx: CheckerContext,
-  contracts: GrowableArray<ContractClause> | null,
-  where: String
+  contracts: GrowableArray<ContractClause> | null
 ): void {
   if (contracts == null) { return; }
   for (let clause in contracts) {
+    if (clause.mode == ContractMode.Static) { continue; }
     ctx.errorOnceAt(
-      `'${contractKeyword(clause.kind)}' clauses on ${where} are not supported yet.`,
+      `'${contractKeyword(clause.kind)}' clauses on a method without a body are not supported ` +
+          "yet, unless they are 'static'.",
+      DiagnosticCode.TypeMismatch, clause.loc);
+  }
+}
+
+/**
+ * Reports each `requires` clause of a method that takes on the clauses
+ * of another: `inherits` says which, as "overrides a method of 'Base'".
+ * A caller that holds the wider type knows that method's preconditions
+ * and no others, so an override may promise more and may not ask for
+ * more (docs/design/verifier.md, "Overrides").
+ */
+export function rejectAddedRequires(
+  ctx: CheckerContext,
+  contracts: GrowableArray<ContractClause> | null,
+  name: String,
+  inherits: String
+): void {
+  if (contracts == null) { return; }
+  for (let clause in contracts) {
+    if (clause.kind != ContractKind.Requires) { continue; }
+    ctx.errorOnceAt(
+      `'${name}' ${inherits}, so it cannot add a 'requires' clause: a caller that holds the ` +
+          "wider type does not know of it. It takes on that method's clauses, and may add " +
+          "'ensures' clauses.",
       DiagnosticCode.TypeMismatch, clause.loc);
   }
 }
