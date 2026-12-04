@@ -1074,10 +1074,12 @@ export final class LoweringContext {
   }
 
   /**
-   * `typeTestPack` for a value stored at `want`, when `want` is an
-   * interface fat pointer some test reads type info for: a narrowed
-   * read, or a pattern binding, of a value that is not that fat
-   * pointer. Returns -1 when `want` is not such a slot.
+   * A value stored at `want`, an interface's fat pointer, when the value
+   * is not that fat pointer: a narrowed read, or a pattern binding, of a
+   * value an `is` test let through. When some test reads type info for
+   * the interface, `typeTestPack` packs the value through its class's
+   * type info. Otherwise the value is cast down to the fat pointer.
+   * Returns -1 when `want` is not an interface's fat pointer.
    */
   typeTestPackForSlot(value: i32, want: ValType): i32 {
     let stOpt = asWasmStruct(want);
@@ -1107,6 +1109,14 @@ export final class LoweringContext {
     }
     if (let (true, it) = this.wasm.typeTestChained.get(key as InterfaceKey)) {
       return this.typeTestPack(value, it, want is ValTypeRefNull);
+    }
+    // No class implements the interface, so the test only let through a
+    // value that is the fat pointer already. A value held as anything
+    // else, an instance or another interface's fat pointer, never passed
+    // it: the read does not run, and a cast, which would trap, stands
+    // for it.
+    if (isRefValType(this.valueTypeOf(value))) {
+      return this.b.emit(IrOp.ref_cast, want, value, this.b.internType(want));
     }
     return -1;
   }
