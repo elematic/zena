@@ -1,0 +1,417 @@
+/**
+ * Styles / Surfaces page (`styles/surfaces`).
+ */
+
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  Box,
+  Color,
+  FlexWrap,
+  Justify,
+  PropertyKey,
+  SelectOption,
+  SemanticTone,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  accentFillSoft,
+  accentStrokeSubtle,
+  backgroundProp,
+  borderColorProp,
+  borderDefault,
+  borderStrong,
+  borderSubtle,
+  borderWidth,
+  borderWidthProp,
+  cornerRadiusProp,
+  defaultFontMono,
+  fontSizeMd,
+  fontSizeSm,
+  fontSizeXs,
+  full,
+  px,
+  radiusLg,
+  radiusMd,
+  surfaceCanvas,
+  surfaceChrome,
+  surfaceOverlay,
+  surfaceRaised,
+  surfaceScrim,
+  surfaceSunken,
+  systemTheme,
+  textColorProp,
+  textDisabled,
+  textLink,
+  textMuted,
+  textPrimary,
+  textSecondary,
+  textSizeProp,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {
+  SelectKnob,
+  Story,
+  StoryContext,
+  StoryDrawer,
+  StoryKnob,
+  specimenStory,
+} from '../story.zena';
+import {
+  CatalogToc,
+  catalogPageHeader,
+  catalogSection,
+  pageStackStyle,
+  wrapRowStyle,
+} from '../styles.zena';
+
+let surfaceOptions: Array<SelectOption> = [
+  { value: 'surfaceCanvas', label: 'surfaceCanvas' },
+  { value: 'surfaceChrome', label: 'surfaceChrome' },
+  { value: 'surfaceRaised', label: 'surfaceRaised' },
+  { value: 'surfaceSunken', label: 'surfaceSunken' },
+  { value: 'surfaceOverlay', label: 'surfaceOverlay' }
+];
+
+function surfacePropById(id: String) {
+  if (id == 'surfaceChrome') {
+    return surfaceChrome;
+  }
+  if (id == 'surfaceRaised') {
+    return surfaceRaised;
+  }
+  if (id == 'surfaceSunken') {
+    return surfaceSunken;
+  }
+  if (id == 'surfaceOverlay') {
+    return surfaceOverlay;
+  }
+  return surfaceCanvas;
+}
+
+/** Opaque layered surface tokens, border contrast tiers, and text polarity page. */
+export class SurfacesPage extends View {
+  #overlayTheme: Style | null;
+  #toc: CatalogToc | null;
+  @signal var #selectedSurface: String = 'surfaceRaised';
+
+  new(overlayTheme: Style | null = systemTheme, toc: CatalogToc | null = null) : #overlayTheme = overlayTheme, #toc = toc, super() {}
+
+  #buildSurfaceStory(): Story {
+    let knobs: Array<StoryKnob> = [
+      new SelectKnob(
+        'surface',
+        'Surface Token',
+        surfaceOptions,
+        () => this.#selectedSurface,
+        (v) => {
+          this.#selectedSurface = v;
+        }
+      )
+    ];
+
+    return specimenStory(
+      (_ctx) => {
+        let bgProp = surfacePropById(this.#selectedSurface);
+        return @ui Box {
+          mark: 'specs-surface',
+          style: Style {
+            width: full,
+            padding: { all: 16.0 },
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 10.0,
+
+            useProp(backgroundProp, bgProp)
+            useProp(borderColorProp, borderDefault)
+            useProp(borderWidthProp, borderWidth)
+            useProp(cornerRadiusProp, radiusLg)
+          },
+
+          Box {
+            style: Style {
+              width: full,
+              axis: Axis.Row,
+              align: Align.Center,
+              justify: Justify.SpaceBetween,
+              flexWrap: FlexWrap.Wrap,
+              gap: 8.0
+            },
+
+            Text(this.#selectedSurface) {
+              style: Style {
+                fontFamily: defaultFontMono,
+                fontWeight: 600,
+
+                useProp(textColorProp, textPrimary)
+                useProp(textSizeProp, fontSizeMd)
+              }
+            }
+            $(new Badge(
+              'Opaque Layer',
+              SemanticTone.Accent,
+              BadgeVariant.Soft,
+              BadgeSize.Sm
+            ))
+          }
+          Box {
+            style: wrapRowStyle,
+
+            Text('textPrimary') {
+              style: Style {
+                fontWeight: 600,
+
+                useProp(textColorProp, textPrimary)
+                useProp(textSizeProp, fontSizeSm)
+              }
+            }
+            Text('textSecondary') {
+              style: Style {
+                useProp(textColorProp, textSecondary)
+                useProp(textSizeProp, fontSizeSm)
+              }
+            }
+            Text('textMuted') {
+              style: Style {
+                useProp(textColorProp, textMuted)
+                useProp(textSizeProp, fontSizeSm)
+              }
+            }
+            Text('textLink') {
+              style: Style {
+                useProp(textColorProp, textLink)
+                useProp(textSizeProp, fontSizeSm)
+              }
+            }
+            Text('textDisabled') {
+              style: Style {
+                useProp(textColorProp, textDisabled)
+                useProp(textSizeProp, fontSizeSm)
+              }
+            }
+          }
+        };
+      },
+      knobs,
+      () => `Style {\n  padding: { all: 16.0 },\n\n  useProp(backgroundProp, ${this.#selectedSurface})\n  useProp(borderColorProp, borderDefault)\n  useProp(cornerRadiusProp, radiusLg)\n}`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Surface Token Stage'
+    );
+  }
+
+  #surfaceCard(name: String, bgProp: PropertyKey<Color>, borderProp: PropertyKey<Color>, detail: String): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        grow: 1.0,
+        minWidth: px(176.0),
+        padding: { all: 14.0 },
+        axis: Axis.Column,
+        align: Align.Stretch,
+        gap: 6.0,
+
+        useProp(backgroundProp, bgProp)
+        useProp(borderColorProp, borderProp)
+        useProp(borderWidthProp, borderWidth)
+        useProp(cornerRadiusProp, radiusMd)
+      },
+
+      Text(name) {
+        style: Style {
+          fontFamily: defaultFontMono,
+          fontWeight: 600,
+
+          useProp(textColorProp, textPrimary)
+          useProp(textSizeProp, fontSizeSm)
+        }
+      }
+      Text(detail) {
+        style: Style {
+          useProp(textColorProp, textSecondary)
+          useProp(textSizeProp, fontSizeXs)
+        }
+      }
+    };
+  }
+
+  #buildHierarchyStory(): Story {
+    return specimenStory(
+      (_ctx) => @ui Box {
+        style: Style {
+          width: full,
+          padding: { all: 14.0 },
+          axis: Axis.Column,
+          align: Align.Stretch,
+          gap: 10.0,
+
+          useProp(backgroundProp, surfaceChrome)
+          useProp(borderColorProp, borderSubtle)
+          useProp(borderWidthProp, borderWidth)
+          useProp(cornerRadiusProp, radiusLg)
+        },
+
+        Text('surfaceChrome (sidebar & toolbars)') {
+          style: Style {
+            fontFamily: defaultFontMono,
+
+            useProp(textColorProp, textSecondary)
+            useProp(textSizeProp, fontSizeXs)
+          }
+        }
+        Box {
+          style: Style {
+            width: full,
+            padding: { all: 14.0 },
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 10.0,
+
+            useProp(backgroundProp, surfaceRaised)
+            useProp(borderColorProp, borderDefault)
+            useProp(borderWidthProp, borderWidth)
+            useProp(cornerRadiusProp, radiusMd)
+          },
+
+          Text('surfaceRaised (cards & interactive panels)') {
+            style: Style {
+              fontFamily: defaultFontMono,
+
+              useProp(textColorProp, textPrimary)
+              useProp(textSizeProp, fontSizeXs)
+            }
+          }
+          Box {
+            style: Style {
+              width: full,
+              padding: { all: 12.0 },
+              axis: Axis.Row,
+              align: Align.Center,
+              justify: Justify.SpaceBetween,
+              gap: 8.0,
+
+              useProp(backgroundProp, surfaceSunken)
+              useProp(borderColorProp, borderSubtle)
+              useProp(borderWidthProp, borderWidth)
+              useProp(cornerRadiusProp, radiusMd)
+            },
+
+            Text('surfaceSunken (inputs & recessed wells)') {
+              style: Style {
+                fontFamily: defaultFontMono,
+
+                useProp(textColorProp, textSecondary)
+                useProp(textSizeProp, fontSizeXs)
+              }
+            }
+            Box {
+              style: Style {
+                padding: { x: 10.0, y: 5.0 },
+
+                useProp(backgroundProp, accentFillSoft)
+                useProp(borderColorProp, accentStrokeSubtle)
+                useProp(borderWidthProp, borderWidth)
+                useProp(cornerRadiusProp, radiusMd)
+              },
+
+              Text('Nested control') {
+                style: Style {
+                  useProp(textColorProp, textPrimary)
+                  useProp(textSizeProp, fontSizeXs)
+                }
+              }
+            }
+          }
+        }
+      },
+      [],
+      () => `Box {\n  // surfaceChrome -> surfaceRaised -> surfaceSunken\n  useProp(backgroundProp, surfaceRaised)\n}`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Nested Surface Hierarchy'
+    );
+  }
+
+  build(): TemplateInstance {
+    let primaryStory = this.#buildSurfaceStory();
+    let hierarchyStory = this.#buildHierarchyStory();
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'STYLES / TOKENS',
+        'Surfaces',
+        'Flat opaque macOS and Chrome Material Pro neutral surfaces separating canvas, chrome, raised panels, sunken wells, and floating overlays.'
+      ))
+      $(catalogSection(
+        'surface-story',
+        'Surface & Text Contrast',
+        'Switch active surface layers or toggle Light / Dark polarity on the stage to verify foreground text readability.',
+        primaryStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'surface-hierarchy',
+        'Nested Layer Stack',
+        'Opaque surface steps establish clear visual containment with hairline borders instead of heavy translucency.',
+        hierarchyStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'surface-tokens',
+        'All Surface Tokens',
+        'Six surface roles span page bases, workspace chrome, cards, inputs, portals, and modal scrims.',
+        () => @ui Box {
+          style: wrapRowStyle,
+
+          $(this.#surfaceCard(
+            'surfaceCanvas',
+            surfaceCanvas,
+            borderSubtle,
+            'Primary workspace & page background'
+          ))
+          $(this.#surfaceCard(
+            'surfaceChrome',
+            surfaceChrome,
+            borderSubtle,
+            'Sidebars, toolbars, & headers'
+          ))
+          $(this.#surfaceCard(
+            'surfaceRaised',
+            surfaceRaised,
+            borderDefault,
+            'Cards, panels, & grouped regions'
+          ))
+          $(this.#surfaceCard(
+            'surfaceSunken',
+            surfaceSunken,
+            borderSubtle,
+            'Text inputs, sliders, & code wells'
+          ))
+          $(this.#surfaceCard(
+            'surfaceOverlay',
+            surfaceOverlay,
+            borderStrong,
+            'Menus, popovers, & floating dialogs'
+          ))
+          $(this.#surfaceCard(
+            'surfaceScrim',
+            surfaceScrim,
+            borderSubtle,
+            'Backdrop dim behind modal overlays'
+          ))
+        },
+        this.#toc
+      ))
+    };
+  }
+}

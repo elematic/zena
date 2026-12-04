@@ -65,15 +65,18 @@ import {
   SpecimenState,
   Story,
   StoryContext,
+  StoryDrawer,
   StoryKnob,
   SwitchKnob,
+  specimenStory,
 } from '../story.zena';
 import {
+  CatalogToc,
   captionTextStyle,
   catalogPageHeader,
+  catalogSection,
   monoReadoutStyle,
   pageStackStyle,
-  tokenSectionCard,
   wrapRowStyle,
 } from '../styles.zena';
 
@@ -100,11 +103,12 @@ function shadowStyleById(id: String) {
 /** Elevation shadow tiers and external focus-ring tokens page. */
 export class ElevationPage extends View {
   #overlayTheme: Style | null;
+  #toc: CatalogToc | null;
   @signal var #shadowId: String = 'shadowMd';
   @signal var #showRing: boolean = true;
   @signal var #ringOffsetPx: f64 = 2.0;
 
-  new(overlayTheme: Style | null = systemTheme) : #overlayTheme = overlayTheme, super() {}
+  new(overlayTheme: Style | null = systemTheme, toc: CatalogToc | null = null) : #overlayTheme = overlayTheme, #toc = toc, super() {}
 
   #shadowCard(name: String, subtitle: String, shadowPreset: Style): TemplateInstance {
     return @ui Box {
@@ -168,10 +172,8 @@ export class ElevationPage extends View {
       )
     ];
 
-    return new Story(
-      'Elevation & External Focus Ring Stage',
-      'Inspect shadow presets alongside an external outline ring driven by borderFocus and focusRingWidth.',
-      (ctx: StoryContext) => {
+    return specimenStory(
+      (ctx) => {
         let shadowPreset = shadowStyleById(this.#shadowId);
         let offsetPx = this.#ringOffsetPx as f32;
         let showRing = this.#showRing
@@ -243,24 +245,34 @@ export class ElevationPage extends View {
       knobs,
       () => `Style {\n  ...${this.#shadowId},\n  ...focusRingStyle,\n\n  useProp(outlineColorProp, borderFocus)\n}`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Elevation & Focus Ring Stage'
     );
   }
 
   build(): TemplateInstance {
+    let story = this.#buildElevationStory();
     return @ui Box {
       style: pageStackStyle,
 
       $(catalogPageHeader(
-        'STYLES / ELEVATION & FOCUS RINGS',
+        'STYLES / TOKENS',
         'Elevation & Focus Rings',
-        'Adaptive box shadows for light/dark/high-contrast modes and external focus-ring tokens.'
+        'Adaptive box shadows for Light, Dark, and High Contrast modes plus external focus-ring tokens.'
       ))
-      $(this.#buildElevationStory())
-      $(tokenSectionCard(
+      $(catalogSection(
+        'elevation-story',
+        'Shadow & External Focus Ring',
+        'Adjust shadow depth or focus-ring offset in Params, or open A11y to force Focus state.',
+        story,
+        this.#toc
+      ))
+      $(catalogSection(
+        'shadow-tiers',
         'Elevation Shadow Tiers',
-        'ShadowSm, shadowMd, and shadowLg adapt intensity in dark mode and collapse to shadowNone in high-contrast mode.',
+        'shadowSm, shadowMd, and shadowLg adapt drop-shadow intensity in dark mode and collapse to shadowNone in high-contrast mode.',
         () => @ui Box {
           style: Style {
             width: full,
@@ -296,11 +308,13 @@ export class ElevationPage extends View {
             'Dialogs & command palettes (y=8 blur=20)',
             shadowLg
           ))
-        }
+        },
+        this.#toc
       ))
-      $(tokenSectionCard(
+      $(catalogSection(
+        'focus-ring-anatomy',
         'External Focus Ring Anatomy',
-        'focusRingStyle draws an external outline via focusRingWidth, borderFocus, and focusRingOffset when focused.',
+        'focusRingStyle draws an external outline using focusRingWidth, borderFocus, and focusRingOffset.',
         () => @ui Box {
           style: wrapRowStyle,
 
@@ -360,7 +374,8 @@ export class ElevationPage extends View {
             BadgeVariant.Soft,
             BadgeSize.Sm
           ))
-        }
+        },
+        this.#toc
       ))
     };
   }

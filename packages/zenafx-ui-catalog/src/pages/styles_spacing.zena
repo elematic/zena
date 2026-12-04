@@ -76,15 +76,18 @@ import {
   SelectKnob,
   Story,
   StoryContext,
+  StoryDrawer,
   StoryKnob,
   SwitchKnob,
+  specimenStory,
 } from '../story.zena';
 import {
+  CatalogToc,
   captionTextStyle,
   catalogPageHeader,
+  catalogSection,
   monoReadoutStyle,
   pageStackStyle,
-  tokenSectionCard,
   wrapRowStyle,
 } from '../styles.zena';
 
@@ -177,11 +180,12 @@ function spacePxById(id: String): f32 {
 /** Spacing scale and layout size tokens page with live gap/padding specimens. */
 export class SpacingPage extends View {
   #overlayTheme: Style | null;
+  #toc: CatalogToc | null;
   @signal var #selectedSpace: String = 'space4';
   @signal var #applyPadding: boolean = true;
   @signal var #applyGap: boolean = true;
 
-  new(overlayTheme: Style | null = systemTheme) : #overlayTheme = overlayTheme, super() {}
+  new(overlayTheme: Style | null = systemTheme, toc: CatalogToc | null = null) : #overlayTheme = overlayTheme, #toc = toc, super() {}
 
   #pillChip(text: String): TemplateInstance {
     return @ui Box {
@@ -234,10 +238,8 @@ export class SpacingPage extends View {
       )
     ];
 
-    return new Story(
-      'Active Gap & Padding Layout Driver',
-      'Toggle how the selected spacing token drives live container padding and sibling gap.',
-      (_ctx: StoryContext) => {
+    return specimenStory(
+      (_ctx) => {
         let tokenProp = spacePropById(this.#selectedSpace);
         let pxVal = spacePxById(this.#selectedSpace);
         let padPx: f32 = if (this.#applyPadding) pxVal else 8.0;
@@ -312,8 +314,10 @@ export class SpacingPage extends View {
         this.#selectedSpace
       ) as i32 else 8}.0 },\n\n  ${if (this.#applyGap) `useProp(gapProp, ${this.#selectedSpace})` else 'gap: 4.0'}\n}`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Spacing Gap & Padding Stage'
     );
   }
 
@@ -455,18 +459,26 @@ export class SpacingPage extends View {
   }
 
   build(): TemplateInstance {
+    let story = this.#buildSpacingStory();
     return @ui Box {
       style: pageStackStyle,
 
       $(catalogPageHeader(
-        'STYLES / SPACING & LAYOUT SIZES',
+        'STYLES / TOKENS',
         'Spacing & Layout Sizes',
         '12-step 4px grid tokens driving live flex gaps, container padding, and density-scaled control dimensions.'
       ))
-      $(this.#buildSpacingStory())
-      $(tokenSectionCard(
+      $(catalogSection(
+        'spacing-driver',
+        'Gap & Padding Layout Driver',
+        'Open Params to switch spacing tokens or toggle how gapProp and padding apply to the stage container.',
+        story,
+        this.#toc
+      ))
+      $(catalogSection(
+        'spacing-grid',
         '4px Spacing Grid in Active Use',
-        'Each row binds the token directly via useProp(gapProp, spaceN), padding, and widthProp.',
+        'Each row binds the spacing token directly via gapProp, horizontal padding, and bar width.',
         () => @ui Box {
           style: Style {
             width: full,
@@ -487,11 +499,13 @@ export class SpacingPage extends View {
           $(this.#spaceRow('space10', 40.0, space10))
           $(this.#spaceRow('space11', 44.0, space11))
           $(this.#spaceRow('space12', 48.0, space12))
-        }
+        },
+        this.#toc
       ))
-      $(tokenSectionCard(
+      $(catalogSection(
+        'layout-sizes',
         'Control & Layout Size Tokens',
-        'ControlSize presets and density tokens inherit controlHeightSm/Md/Lg, itemHeight, and gapTight/Default/Loose.',
+        'ControlSize presets and density tokens inherit controlHeightSm/Md/Lg and gapTight/Default/Loose.',
         () => @ui Box {
           style: Style {
             width: full,
@@ -580,7 +594,8 @@ export class SpacingPage extends View {
               ))
             }
           }
-        }
+        },
+        this.#toc
       ))
     };
   }

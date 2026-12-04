@@ -56,19 +56,22 @@ import {
   SelectKnob,
   Story,
   StoryContext,
+  StoryDrawer,
   StoryKnob,
   SwitchKnob,
+  specimenStory,
 } from '../story.zena';
 import {
+  CatalogToc,
   captionTextStyle,
   catalogPageHeader,
+  catalogSection,
   monoReadoutStyle,
   pageStackStyle,
-  tokenSectionCard,
   wrapRowStyle,
 } from '../styles.zena';
 
-let sizeOptions: Array<SelectOption> = [
+let sizeTokenOptions: Array<SelectOption> = [
   { value: 'fontSizeXs', label: 'fontSizeXs (11px)' },
   { value: 'fontSizeSm', label: 'fontSizeSm (12px)' },
   { value: 'fontSizeMd', label: 'fontSizeMd (14px)' },
@@ -98,8 +101,8 @@ function sizePropById(id: String) {
   if (id == 'fontSizeSm') {
     return fontSizeSm;
   }
-  if (id == 'fontSizeLg') {
-    return fontSizeLg;
+  if (id == 'fontSizeMd') {
+    return fontSizeMd;
   }
   if (id == 'fontSizeXl') {
     return fontSizeXl;
@@ -110,20 +113,20 @@ function sizePropById(id: String) {
   if (id == 'fontSize3xl') {
     return fontSize3xl;
   }
-  return fontSizeMd;
+  return fontSizeLg;
 }
 
 function parseWeight(raw: String): i32 {
+  if (raw == '400') {
+    return 400;
+  }
   if (raw == '500') {
     return 500;
-  }
-  if (raw == '600') {
-    return 600;
   }
   if (raw == '700') {
     return 700;
   }
-  return 400;
+  return 600;
 }
 
 function parseLineHeight(raw: String): f32 {
@@ -136,25 +139,27 @@ function parseLineHeight(raw: String): f32 {
   return 1.45;
 }
 
-/** Typography scale, weights, line heights, and font stack tokens page. */
+/** Type scale, weights, line heights, font stacks, and Parley text metrics page. */
 export class TypographyPage extends View {
   #overlayTheme: Style | null;
+  #toc: CatalogToc | null;
   @signal var #sizeToken: String = 'fontSizeLg';
   @signal var #weightId: String = '600';
   @signal var #lineHeightId: String = '1.45';
   @signal var #useMono: boolean = false;
 
-  new(overlayTheme: Style | null = systemTheme) : #overlayTheme = overlayTheme, super() {}
+  new(overlayTheme: Style | null = systemTheme, toc: CatalogToc | null = null) : #overlayTheme = overlayTheme, #toc = toc, super() {}
 
-  #rampRow(tokenName: String, pxLabel: String, sizeProp: PropertyKey<f32>, weight: i32, sample: String): TemplateInstance {
+  #rampRow(tokenName: String, pxNote: String, sizeProp: PropertyKey<f32>, weight: i32, sample: String): TemplateInstance {
     return @ui Box {
       style: Style {
         width: full,
         axis: Axis.Row,
         align: Align.Center,
+        justify: Justify.SpaceBetween,
         flexWrap: FlexWrap.Wrap,
         gap: 12.0,
-        padding: { y: 8.0 },
+        padding: { y: 10.0 },
         borderWidths: { bottom: 1.0 },
         shrink: 0.0,
 
@@ -166,90 +171,28 @@ export class TypographyPage extends View {
           width: px(160.0),
           axis: Axis.Row,
           align: Align.Center,
-          justify: Justify.SpaceBetween,
-          gap: 6.0,
+          gap: 8.0,
           shrink: 0.0
         },
 
-        Text(tokenName) {
-          style: Style {
-            fontFamily: defaultFontMono,
-            fontWeight: 600,
-            whiteSpace: WhiteSpace.NoWrap,
-
-            useProp(textColorProp, textSecondary)
-            useProp(textSizeProp, fontSizeXs)
-          }
-        }
+        Text(tokenName) { style: monoReadoutStyle }
         $(new Badge(
-          pxLabel,
+          pxNote,
           SemanticTone.Neutral,
-          BadgeVariant.Soft,
+          BadgeVariant.Outline,
           BadgeSize.Sm
         ))
       }
       Box {
-        style: Style {
-          grow: 1.0,
-          minWidth: px(240.0),
-          axis: Axis.Column,
-          align: Align.Stretch
-        },
+        style: Style { grow: 1.0, minWidth: px(220.0) },
 
         Text(sample) {
           style: Style {
             fontWeight: weight,
-            lineHeight: 1.3,
 
-            useProp(textColorProp, textPrimary)
             useProp(textSizeProp, sizeProp)
+            useProp(textColorProp, textPrimary)
           }
-        }
-      }
-    };
-  }
-
-  #lineHeightSample(name: String, ratioText: String, ratio: f32): TemplateInstance {
-    return @ui Box {
-      style: Style {
-        grow: 1.0,
-        minWidth: px(220.0),
-        padding: { all: 12.0 },
-        axis: Axis.Column,
-        align: Align.Stretch,
-        gap: 6.0,
-
-        useProp(backgroundProp, surfaceSunken)
-        useProp(borderColorProp, borderSubtle)
-        useProp(borderWidthProp, borderWidth)
-        useProp(cornerRadiusProp, radiusMd)
-      },
-
-      Box {
-        style: Style {
-          width: full,
-          axis: Axis.Row,
-          align: Align.Center,
-          justify: Justify.SpaceBetween,
-          gap: 6.0
-        },
-
-        Text(name) { style: monoReadoutStyle }
-        $(new Badge(
-          ratioText,
-          SemanticTone.Accent,
-          BadgeVariant.Soft,
-          BadgeSize.Sm
-        ))
-      }
-      Text(
-        'Parley shapes multi-line paragraphs directly inside WasmGC with deterministic metrics across 1x and Retina scales.'
-      ) {
-        style: Style {
-          lineHeight: ratio,
-
-          useProp(textColorProp, textPrimary)
-          useProp(textSizeProp, fontSizeSm)
         }
       }
     };
@@ -258,9 +201,9 @@ export class TypographyPage extends View {
   #buildTypographyStory(): Story {
     let knobs: Array<StoryKnob> = [
       new SelectKnob(
-        'size',
+        'sizeToken',
         'Size Token',
-        sizeOptions,
+        sizeTokenOptions,
         () => this.#sizeToken,
         (v) => {
           this.#sizeToken = v;
@@ -294,16 +237,14 @@ export class TypographyPage extends View {
       )
     ];
 
-    return new Story(
-      'Type Scale & Metrics Sandbox',
-      'Inspect live typography tokens, weight clamping, line-height rhythm, and sans vs monospace shaping.',
-      (_ctx: StoryContext) => {
+    return specimenStory(
+      (_ctx) => {
         let sizeProp = sizePropById(this.#sizeToken);
         let weight = parseWeight(this.#weightId);
         let lh = parseLineHeight(this.#lineHeightId);
         let family = if (this.#useMono) defaultFontMono else defaultFontSans;
+
         return @ui Box {
-          mark: 'redline-box',
           style: Style {
             width: full,
             padding: { all: 16.0 },
@@ -320,7 +261,7 @@ export class TypographyPage extends View {
           Text(
             'ZenaFX renders crisp vector glyphs via Parley + Vello across Compact, Comfortable, and Spacious densities.'
           ) {
-            mark: 'redline-text',
+            mark: 'specs-text',
             style: Style {
               fontFamily: family,
               fontWeight: weight,
@@ -336,26 +277,36 @@ export class TypographyPage extends View {
         };
       },
       knobs,
-      () => `Style {\n  fontFamily: ${if (this.#useMono) 'defaultFontMono' else 'defaultFontSans'},\n  fontWeight: ${this.#weightId},\n  lineHeight: ${this.#lineHeightId},\n\n  useProp(textSizeProp, ${this.#sizeToken})\n  useProp(textColorProp, textPrimary)\n}`,
+      () => `Style {\n  fontFamily: ${if (this.#useMono) 'defaultFontMono' else 'defaultFontSans'},\n  fontWeight: ${this.#weightId},\n  lineHeight: ${this.#lineHeightId},\n\n  useProp(textSizeProp, ${this.#sizeToken})\n}`,
+      true,
+      StoryDrawer.None,
       false,
-      false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Typography & Parley Text Metrics'
     );
   }
 
   build(): TemplateInstance {
+    let story = this.#buildTypographyStory();
     return @ui Box {
       style: pageStackStyle,
 
       $(catalogPageHeader(
-        'STYLES / TYPOGRAPHY & TEXT METRICS',
+        'STYLES / TOKENS',
         'Typography & Text Metrics',
-        'Seven font-size tokens, four semantic weights, three line-height presets, and sans/mono font stacks.'
+        'Seven inheriting font-size tokens, four font weights, three line-height presets, and live Parley text-metric guides.'
       ))
-      $(this.#buildTypographyStory())
-      $(tokenSectionCard(
+      $(catalogSection(
+        'metrics-sandbox',
+        'Type Scale & Parley Metrics',
+        'Toggle Specs on the toolbar below to inspect live dashed ascent, capHeight, xHeight, baseline, and descent rules.',
+        story,
+        this.#toc
+      ))
+      $(catalogSection(
+        'type-scale',
         'Type Scale Ramp',
-        'Inheriting fontSizeXs through fontSize3xl tokens applied to live Text nodes.',
+        'Inheriting fontSizeXs through fontSize3xl tokens bound directly via textSizeProp.',
         () => @ui Box {
           style: Style {
             width: full,
@@ -413,11 +364,13 @@ export class TypographyPage extends View {
             500,
             'Badges, captions, keycap hints, and metadata readouts.'
           ))
-        }
+        },
+        this.#toc
       ))
-      $(tokenSectionCard(
-        'Line Height & Font Stack Presets',
-        'Tight (1.25), Normal (1.45), and Relaxed (1.65) line heights plus InlineCode and Kbd monospace tokens.',
+      $(catalogSection(
+        'line-heights',
+        'Line Height & Inline Code',
+        'Tight (1.25), Normal (1.45), and Relaxed (1.65) line heights alongside inline monospace tokens.',
         () => @ui Box {
           style: Style {
             width: full,
@@ -426,27 +379,25 @@ export class TypographyPage extends View {
             gap: 12.0
           },
 
+          $(new Paragraph(
+            'Body prose defaults to 1.45–1.55 line height on sans-serif system stacks while code chips and keycaps bind monospace glyphs cleanly.',
+            captionTextStyle
+          ))
           Box {
             style: wrapRowStyle,
 
-            $(this.#lineHeightSample('lineHeightTight', '1.25', 1.25))
-            $(this.#lineHeightSample('lineHeightNormal', '1.45', 1.45))
-            $(this.#lineHeightSample('lineHeightRelaxed', '1.65', 1.65))
-          }
-          Box {
-            style: wrapRowStyle,
-
-            Text('Inline monospace specimens:') { style: captionTextStyle }
-            Paragraph {
-              InlineCode('fontMono')
-              Text(' for tokens, ')
-              InlineCode('themeFromPalette(...)')
-              Text(' for API names, and ')
-              Kbd('Mod+Shift+P', KbdSize.Sm)
-              Text(' for keyboard chords.')
+            $(new InlineCode('defaultFontMono'))
+            $(new InlineCode('lineHeight: 1.45'))
+            $(new Kbd('Mod+Shift+P', KbdSize.Sm))
+            Text('Text secondary & muted tokens follow active polarity.') {
+              style: Style {
+                useProp(textColorProp, textSecondary)
+                useProp(textSizeProp, fontSizeSm)
+              }
             }
           }
-        }
+        },
+        this.#toc
       ))
     };
   }

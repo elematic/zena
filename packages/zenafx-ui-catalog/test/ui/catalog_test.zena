@@ -1,8 +1,9 @@
 /**
  * End-to-end TestHost suite for `packages/zenafx-ui-catalog`:
- * verifies left navigation, expandable sections, `Story` specimen controls
- * (Redlines, Zoom, State, Code), Welcome, all 7 Styles pages, Components,
- * Patterns, and `Mod+K` CommandPalette navigation.
+ * verifies left navigation, Right Page TOC (`On This Page`), clean `Story`
+ * bottom toolbar (`Light`/`Dark`, `Specs`, stepped `Zoom` slider, `Params`,
+ * `Code`, `A11y`), zero layout shift on `Specs`, Welcome, all 8 Styles pages,
+ * Components, Patterns, and `Mod+K` CommandPalette navigation.
  */
 
 import {equal, isFalse, isTrue} from 'zena:assert';
@@ -16,7 +17,7 @@ export let tests = suite(
   'zenafx-ui-catalog UI',
   () => {
     test(
-      'renders Welcome shell, toggles Story controls, and presses live stage button',
+      'renders Welcome shell, exercises Story bottom toolbar/drawers without Specs layout shift, and presses stage button',
       async () => {
         let app = new CatalogApp(
           new CatalogState(new CatalogConfig('welcome'))
@@ -29,9 +30,10 @@ export let tests = suite(
           let snap = host.sceneSnapshot();
           isTrue(snap.contains('ZenaFX UI Catalog'), 'expected catalog title');
           isTrue(
-            snap.contains('Interactive Token & Control Preview'),
-            'expected story title'
+            snap.contains('Interactive Story Workbench'),
+            'expected Welcome linear section heading'
           );
+          isTrue(snap.contains('On This Page'), 'expected Right TOC rail');
           isTrue(snap.contains('Pressed 0x'), 'expected Pressed 0x');
 
           let applyRects = host.findText('Apply Tokens', true);
@@ -49,32 +51,52 @@ export let tests = suite(
             'expected Pressed 1x after clicking Apply Tokens'
           );
 
-          await host.clickText('Redlines', true);
+          let specsBefore = host.findText('Specs', true);
+          isTrue(specsBefore.length >= 1, 'expected Specs button');
+          let applyBefore = host.findText('Apply Tokens', true)[0];
+          await host.clickText('Specs', true);
           await host.settle();
-          isTrue(
-            host.sceneSnapshot().contains('redlines=on'),
-            'expected redlines=on banner'
-          );
+          let applyAfter = host.findText('Apply Tokens', true)[0];
+          equal(applyAfter.x, applyBefore.x, 'expected zero X shift on Specs');
+          equal(applyAfter.y, applyBefore.y, 'expected zero Y shift on Specs');
 
-          await host.clickText('2x', true);
+          await host.clickText('Params', true);
           await host.settle();
           isTrue(
-            host.sceneSnapshot().contains('zoom=2x'),
-            'expected zoom=2x banner'
+            host.sceneSnapshot().contains('Button Label'),
+            'expected Params drawer with Button Label knob'
           );
 
           await host.clickText('Code', true);
           await host.settle();
+          let codeSnap = host.sceneSnapshot();
+          isTrue(codeSnap.contains('ButtonView'), 'expected Code drawer');
           isFalse(
-            host.sceneSnapshot().contains('new ButtonView('),
-            'expected Code pane collapsed'
+            codeSnap.contains('Button Label'),
+            'expected single drawer replaces Params with Code'
           );
 
-          await host.clickText('Code', true);
+          await host.clickText('A11y', true);
           await host.settle();
+          let a11ySnap = host.sceneSnapshot();
+          isTrue(a11ySnap.contains('focusable='), 'expected A11y summary');
           isTrue(
-            host.sceneSnapshot().contains('ButtonView'),
-            'expected Code pane reopened'
+            a11ySnap.contains('Simulated State'),
+            'expected Simulated State selector in A11y drawer'
+          );
+
+          let zoomTracks = findNodesByMark(app, 'story-zoom-track');
+          isTrue(zoomTracks.length >= 1, 'expected story-zoom-track');
+          let ztm = readNodeMetrics(zoomTracks[0]);
+          isTrue(ztm != null, 'expected Zoom track metrics');
+          if (ztm != null) {
+            let b = ztm.visualBounds;
+            await host.click(b.x + b.width - 4.0, b.y + b.height / 2.0);
+            await host.settle();
+          };
+          isTrue(
+            host.sceneSnapshot().contains('2x'),
+            'expected 2x zoom readout'
           );
         } finally {
           host.unmount();
@@ -83,7 +105,7 @@ export let tests = suite(
     );
 
     test(
-      'navigates through all 7 Styles pages via left navigation sidebar',
+      'navigates through all 8 Styles pages (Colors split from Surfaces) and Right TOC jumps cleanly',
       async () => {
         let app = new CatalogApp(
           new CatalogState(new CatalogConfig('welcome'))
@@ -93,12 +115,29 @@ export let tests = suite(
           { width: 1440 as u32, height: 900 as u32 }
         );
         try {
-          await host.clickText('Color & Surfaces', true);
+          await host.clickText('Colors', true);
           await host.settle();
           let colorsSnap = host.sceneSnapshot();
-          isTrue(colorsSnap.contains('Layered Opaque Surfaces'));
-          isTrue(colorsSnap.contains('WCAG 2.1 Contrast Verification'));
+          isTrue(colorsSnap.contains('Semantic Intent Matrix'));
+          isTrue(colorsSnap.contains('WCAG 2.1 Contrast Audit'));
           isTrue(colorsSnap.contains('13-Stop Color Scales'));
+
+          let tocScales = host.findText('13-Stop Color Scales', true);
+          isTrue(tocScales.length >= 2, 'expected heading + TOC link');
+          var rightTocEntry = tocScales[0];
+          for (let r in tocScales) {
+            if (r.x > rightTocEntry.x) {
+              rightTocEntry = r;
+            }
+          }
+          await host.clickRect(rightTocEntry);
+          await host.settle();
+
+          await host.clickText('Surfaces', true);
+          await host.settle();
+          let surfacesSnap = host.sceneSnapshot();
+          isTrue(surfacesSnap.contains('Nested Layer Stack'));
+          isTrue(surfacesSnap.contains('All Surface Tokens'));
 
           await host.clickText('Typography & Text Metrics', true);
           await host.settle();
@@ -109,7 +148,7 @@ export let tests = suite(
           await host.clickText('Spacing & Layout Sizes', true);
           await host.settle();
           let spaceSnap = host.sceneSnapshot();
-          isTrue(spaceSnap.contains('Active Gap & Padding Layout Driver'));
+          isTrue(spaceSnap.contains('Gap & Padding Layout Driver'));
           isTrue(spaceSnap.contains('4px Spacing Grid in Active Use'));
 
           await host.clickText('Radii, Borders & Strokes', true);
@@ -125,7 +164,7 @@ export let tests = suite(
           await host.clickText('Icons', true);
           await host.settle();
           let iconsSnap = host.sceneSnapshot();
-          isTrue(iconsSnap.contains('Selected Icon Inspector'));
+          isTrue(iconsSnap.contains('Icon Inspector & Size Ramp'));
           isTrue(iconsSnap.contains('110 icons'));
 
           await host.clickText('Density & Motion', true);
@@ -231,8 +270,8 @@ export let tests = suite(
             'expected components/button after filtered sidebar click'
           );
           isTrue(
-            host.sceneSnapshot().contains('Variant Matrix & ButtonGroup'),
-            'expected specimen title on components/button'
+            host.sceneSnapshot().contains('Deploy Build'),
+            'expected stage button on components/button'
           );
         } finally {
           host.unmount();
@@ -241,7 +280,7 @@ export let tests = suite(
     );
 
     test(
-      'applies Story 2x zoom scale, forced Hover/Focus states, and live Redlines for typography and spacing',
+      'applies Zoom slider, A11y forced Focus/Hover states, Typography text metrics Specs, and clean Spacing Specs',
       async () => {
         let app = new CatalogApp(
           new CatalogState(new CatalogConfig('styles/typography'))
@@ -251,13 +290,11 @@ export let tests = suite(
           { width: 1440 as u32, height: 900 as u32 }
         );
         try {
-          await host.clickText('Redlines', true);
+          await host.clickText('Specs', true);
+          await host.settle();
+          await host.clickText('A11y', true);
           await host.settle();
           let typoSnap = host.sceneSnapshot();
-          isTrue(
-            typoSnap.contains('redlines=on'),
-            'expected typography redlines=on'
-          );
           isTrue(
             typoSnap.contains('asc='),
             'expected typography ascent metric'
@@ -280,12 +317,12 @@ export let tests = suite(
           );
           isTrue(
             typoSnap.contains('base:'),
-            'expected typography redline chip'
+            'expected typography dashed metric chip'
           );
-          let typoTexts = findNodesByMark(app, 'redline-text');
+          let typoTexts = findNodesByMark(app, 'specs-text');
           equal(typoTexts.length, 1, 'expected marked typography text node');
           let tm = readTextMetrics(typoTexts[0]);
-          isTrue(tm != null, 'expected Parley TextMetrics on redline-text');
+          isTrue(tm != null, 'expected Parley TextMetrics on specs-text');
           if (tm != null) {
             isTrue(tm.baseline > 10.0 as f32, 'expected positive baseline');
             isTrue(tm.capHeight > 5.0 as f32, 'expected positive capHeight');
@@ -297,20 +334,17 @@ export let tests = suite(
             'expected navigate to styles/spacing'
           );
           await host.settle();
-          await host.clickText('Redlines', true);
+          await host.clickText('Specs', true);
+          await host.settle();
+          await host.clickText('A11y', true);
           await host.settle();
           let spaceSnap = host.sceneSnapshot();
-          isTrue(
-            spaceSnap.contains('pad=16'),
-            'expected spacing pad=16 readout'
-          );
-          isTrue(
-            spaceSnap.contains('margin=4'),
-            'expected spacing margin=4 readout'
-          );
-          isTrue(
-            spaceSnap.contains('gap=16'),
-            'expected spacing gap=16 readout'
+          isTrue(spaceSnap.contains('pad=16'), 'expected spacing pad=16');
+          isTrue(spaceSnap.contains('margin=4'), 'expected spacing margin=4');
+          isTrue(spaceSnap.contains('gap=16'), 'expected spacing gap=16');
+          isFalse(
+            spaceSnap.contains('asc='),
+            'expected no text-metric clutter on non-Typography Specs'
           );
           let spaceRows = findNodesByMark(app, 'redline-row');
           equal(spaceRows.length, 1, 'expected marked spacing row');
@@ -324,11 +358,21 @@ export let tests = suite(
 
           isTrue(app.navigate('welcome'), 'expected navigate to welcome');
           await host.settle();
-          await host.clickText('2x', true);
-          await host.settle();
+          let zoomTracks = findNodesByMark(app, 'story-zoom-track');
           isTrue(
-            host.sceneSnapshot().contains('zoom=2x'),
-            'expected zoom=2x banner on welcome'
+            zoomTracks.length >= 1,
+            'expected story-zoom-track on welcome'
+          );
+          let ztm = readNodeMetrics(zoomTracks[0]);
+          isTrue(ztm != null, 'expected Zoom track metrics on welcome');
+          if (ztm != null) {
+            let b = ztm.visualBounds;
+            await host.click(b.x + b.width - 4.0, b.y + b.height / 2.0);
+            await host.settle();
+          };
+          isTrue(
+            host.sceneSnapshot().contains('2x'),
+            'expected 2x zoom readout on welcome'
           );
           let zoomNodes = findNodesByMark(app, 'story-stage-zoom');
           equal(zoomNodes.length, 1, 'expected story-stage-zoom node');
@@ -341,46 +385,29 @@ export let tests = suite(
               'expected 1x layout width reflowed for 2x zoom'
             );
             isTrue(
-              zm.visualBounds.width > 950.0 as f32,
-              'expected 2x visual width expanded back to card width'
+              zm.visualBounds.width > 750.0 as f32,
+              'expected 2x visual width expanded back across reading column'
             );
           };
 
-          let defaultRects = host.findText('Default', true);
-          isTrue(
-            defaultRects.length >= 1,
-            'expected State Select Default trigger'
-          );
-          var stateSelectRect = defaultRects[0];
-          for (let r in defaultRects) {
-            if (r.y < stateSelectRect.y) {
-              stateSelectRect = r;
-            }
-          }
-          await host.clickRect(stateSelectRect);
+          await host.clickText('A11y', true);
+          await host.settle();
+          await host.clickText('Default', true);
           await host.settle();
           await host.clickText('Focus', true);
           await host.settle();
           isTrue(
-            host.sceneSnapshot().contains('state=Focus'),
-            'expected state=Focus banner'
+            host.sceneSnapshot().contains('simulatedState=Focus'),
+            'expected simulatedState=Focus in A11y drawer'
           );
 
-          let focusRects = host.findText('Focus', true);
-          isTrue(focusRects.length >= 1, 'expected State Select Focus trigger');
-          var focusSelectRect = focusRects[0];
-          for (let r in focusRects) {
-            if (r.y < focusSelectRect.y) {
-              focusSelectRect = r;
-            }
-          }
-          await host.clickRect(focusSelectRect);
+          await host.clickText('Focus', true);
           await host.settle();
           await host.clickText('Hover', true);
           await host.settle();
           isTrue(
-            host.sceneSnapshot().contains('state=Hover'),
-            'expected state=Hover banner'
+            host.sceneSnapshot().contains('simulatedState=Hover'),
+            'expected simulatedState=Hover in A11y drawer'
           );
         } finally {
           host.unmount();
@@ -400,9 +427,7 @@ export let tests = suite(
         );
         try {
           isTrue(
-            host
-              .sceneSnapshot()
-              .contains('Heading, Paragraph & Blockquote Specimen'),
+            host.sceneSnapshot().contains('Heading & Paragraph'),
             'expected components/heading'
           );
 
@@ -425,11 +450,13 @@ export let tests = suite(
             host.sceneSnapshot().contains('Tone × Variant Matrix'),
             'expected components/badge'
           );
-          await host.clickText('Redlines', true);
+          await host.clickText('Specs', true);
+          await host.settle();
+          await host.clickText('A11y', true);
           await host.settle();
           isTrue(
             host.sceneSnapshot().contains('box '),
-            'expected box redline metrics on badge page'
+            'expected box specs metrics on badge page'
           );
 
           isTrue(app.navigate('components/callout'));
@@ -442,7 +469,7 @@ export let tests = suite(
           isTrue(app.navigate('components/code-block'));
           await host.settle();
           isTrue(
-            host.sceneSnapshot().contains('CodeBlock Specimen'),
+            host.sceneSnapshot().contains('Click copy in header'),
             'expected components/code-block'
           );
 
@@ -456,7 +483,7 @@ export let tests = suite(
           isTrue(app.navigate('components/markdown'));
           await host.settle();
           isTrue(
-            host.sceneSnapshot().contains('MarkdownView Specimen'),
+            host.sceneSnapshot().contains('MarkdownView'),
             'expected components/markdown'
           );
 
@@ -484,7 +511,7 @@ export let tests = suite(
           isTrue(app.navigate('components/figure'));
           await host.settle();
           isTrue(
-            host.sceneSnapshot().contains('Figure & Figcaption Specimen'),
+            host.sceneSnapshot().contains('Decoded raster asset framed'),
             'expected components/figure'
           );
 
@@ -492,7 +519,7 @@ export let tests = suite(
           await host.settle();
           let tableSnap = host.sceneSnapshot();
           isTrue(
-            tableSnap.contains('DataTable Specimen'),
+            tableSnap.contains('DataTable'),
             'expected components/data-table'
           );
           isTrue(
@@ -504,7 +531,7 @@ export let tests = suite(
           await host.settle();
           let treeSnap = host.sceneSnapshot();
           isTrue(
-            treeSnap.contains('TreeView Specimen'),
+            treeSnap.contains('TreeView'),
             'expected components/tree-view'
           );
           isTrue(
@@ -515,16 +542,16 @@ export let tests = suite(
           isTrue(app.navigate('components/miller-columns'));
           await host.settle();
           isTrue(
-            host.sceneSnapshot().contains('MillerColumns Specimen'),
+            host
+              .sceneSnapshot()
+              .contains('Select a folder or file column item'),
             'expected components/miller-columns'
           );
 
           isTrue(app.navigate('components/toolbar-status'));
           await host.settle();
           isTrue(
-            host
-              .sceneSnapshot()
-              .contains('Toolbar, ActivityBar & StatusBar Specimen'),
+            host.sceneSnapshot().contains('Toolbar, ActivityBar & StatusBar'),
             'expected components/toolbar-status'
           );
           await host.clickText('Save', true);
@@ -538,9 +565,7 @@ export let tests = suite(
           await host.settle();
           let menuSnap = host.sceneSnapshot();
           isTrue(
-            menuSnap.contains(
-              'MenuBar, MenuButton, MenuPanel & ContextMenu Specimen'
-            ),
+            menuSnap.contains('Menu Event Readout'),
             'expected components/menu'
           );
           isTrue(

@@ -21,16 +21,15 @@ import {
   CommandPalette,
   CommandRegistry,
   ControlSize,
+  Cursor,
   Density,
   Icon,
   IconSize,
   Kbd,
   KbdSize,
-  Length,
   Orientation,
+  Overflow,
   Role,
-  ScrollAxis,
-  ScrollView,
   SegmentOption,
   SegmentedControl,
   Select,
@@ -47,26 +46,37 @@ import {
   ToolbarSpacer,
   ToolbarView,
   View,
+  When,
   WhiteSpace,
+  accentText,
   amber,
   backgroundProp,
   black,
   blue,
+  borderColorProp,
+  borderSubtle,
   cacheBy,
+  cornerRadiusProp,
   createTheme,
   darkTheme,
+  findNodesByMark,
   fontSizeMd,
   fontSizeSm,
+  fontSizeXs,
   full,
   highContrastDarkTheme,
   highContrastLightTheme,
   hostIsMac,
+  hovered,
   iconCommand,
   iconSparkles,
   indigo,
+  itemBgHover,
   lightTheme,
   purple,
   px,
+  radiusSm,
+  readNodeMetrics,
   runApp,
   surfaceCanvas,
   syncDefaultPlatformFromHost,
@@ -74,6 +84,8 @@ import {
   teal,
   textColorProp,
   textMuted,
+  textPrimary,
+  textSecondary,
   textSizeProp,
   ui,
   useProp,
@@ -91,8 +103,10 @@ import {ElevationPage} from './pages/styles_elevation.zena';
 import {IconsPage} from './pages/styles_icons.zena';
 import {RadiiPage} from './pages/styles_radii.zena';
 import {SpacingPage} from './pages/styles_spacing.zena';
+import {SurfacesPage} from './pages/styles_surfaces.zena';
 import {TypographyPage} from './pages/styles_typography.zena';
 import {WelcomePage} from './pages/welcome.zena';
+import {CatalogToc, TocEntry} from './styles.zena';
 import {
   CatalogAccent,
   CatalogSectionKind,
@@ -135,11 +149,64 @@ let scrollWrapStyle = Style {
   width: full,
   grow: 1.0,
   minHeight: px(0.0),
-  axis: Axis.Column,
+  axis: Axis.Row,
   align: Align.Stretch
 };
 
-let scrollAreaStyle = Style { width: full, grow: 1.0, minHeight: px(0.0) };
+let readingColumnOuterStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Center
+};
+
+let tocRailStyle = Style {
+  width: px(216.0),
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { x: 14.0, y: 24.0 },
+  gap: 6.0,
+  borderWidths: { left: 1.0 },
+  shrink: 0.0,
+
+  useProp(borderColorProp, borderSubtle)
+};
+
+let tocHeaderStyle = Style {
+  fontWeight: 600,
+  padding: { bottom: 4.0 },
+
+  useProp(textColorProp, textSecondary)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let tocItemStyle = Style {
+  width: full,
+  padding: { x: 8.0, y: 4.0 },
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  borderWidths: { left: 2.0 },
+  borderColor: withAlpha(black, 0.0 as f32),
+
+  useProp(cornerRadiusProp, radiusSm)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+  }
+};
+
+let tocItemTextStyle = Style {
+  lineHeight: 1.35,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let tocItemActiveTextStyle = Style {
+  fontWeight: 600,
+  lineHeight: 1.35,
+
+  useProp(textColorProp, accentText)
+  useProp(textSizeProp, fontSizeXs)
+};
 
 let brandTitleStyle = Style {
   fontWeight: 700,
@@ -248,45 +315,188 @@ function buildCatalogCommands() {
   return reg;
 }
 
-final class PageScrollViewport extends View {
-  @signal var #maxHeightPx: f32 = 760.0;
+final class ScrollableReadingPane extends View {
+  @signal var maxHeightPx: f32 = 760.0;
   #body: View;
+  var onScrollY: ((scrollY: f32, reachY: f32) => void) | null = null;
+  var #inst: TemplateInstance | null = null;
 
   new(body: View) : #body = body, super() {}
+
+  scrollToY(y: f32): void {
+    let inst = this.#inst;
+    if (inst != null) {
+      inst.setScroll(0 as u32, 0.0, y);
+    }
+  }
+
+  #paneStyle(): Style {
+    return Style {
+      width: full,
+      grow: 1.0,
+      minWidth: px(0.0),
+      minHeight: px(0.0),
+      maxHeight: px(this.maxHeightPx),
+      axis: Axis.Column,
+      align: Align.Stretch,
+      overflowX: Overflow.Hidden,
+      overflowY: Overflow.Scroll
+    };
+  }
+
+  build(): TemplateInstance {
+    let inst = @ui Box {
+      style: $(this.#paneStyle()),
+      role: Role.Region,
+      ariaLabel: 'Catalog Page Viewport',
+
+      Box {
+        mark: 'catalog-page-content',
+        style: readingColumnOuterStyle,
+
+        $(this.#body)
+      }
+    };
+    this.#inst = inst;
+    inst.watchScroll(
+      0 as u32,
+      (y, reach) => {
+        let cb = this.onScrollY;
+        if (cb != null) {
+          cb(y, reach);
+        }
+      }
+    );
+    return inst;
+  }
+
+  dispose(): void {
+    this.#inst = null;
+    super.dispose();
+  }
+}
+
+final class PageScrollViewport extends View {
+  @signal var #viewportWidthPx: f32 = 1120.0;
+  #toc: CatalogToc;
+  #scrollPane: ScrollableReadingPane;
+
+  new(body: View, toc: CatalogToc) : #toc = toc, #scrollPane = new ScrollableReadingPane(
+    body
+  ), super() {
+    this.#scrollPane.onScrollY = (scrollY, reachY) => {
+      this.#syncActiveSection(scrollY, reachY);
+    };
+  }
 
   refresh(): void {
     super.refresh();
     this.watchSize(
       0 as u32,
-      (_w, h) => {
-        if (h > 40.0 && h != this.#maxHeightPx) {
-          this.#maxHeightPx = h;
+      (w, h) => {
+        if (w > 40.0 && w != this.#viewportWidthPx) {
+          this.#viewportWidthPx = w;
+        }
+        if (h > 40.0 && h != this.#scrollPane.maxHeightPx) {
+          this.#scrollPane.maxHeightPx = h;
         }
       }
     );
   }
 
-  #maxHeightOpt(): Length | null {
-    return px(this.#maxHeightPx);
+  #syncActiveSection(scrollY: f32, reachY: f32): void {
+    let entries = this.#toc.entries;
+    if (entries.length == 0) {
+      return;
+    }
+    if (reachY > 4.0 && scrollY >= reachY - 8.0) {
+      let lastId = entries[entries.length - 1].id;
+      if (lastId != this.#toc.activeId) {
+        this.#toc.activeId = lastId;
+      }
+      return;
+    }
+    let contentMatches = findNodesByMark(
+      this.#scrollPane,
+      'catalog-page-content'
+    );
+    if (contentMatches.length == 0) {
+      return;
+    }
+    let contentNode = contentMatches[0];
+    var bestId = entries[0].id;
+    for (let entry in entries) {
+      let m = readNodeMetrics(entry.anchor, contentNode);
+      if (m != null && m.bounds.y <= scrollY + 64.0) {
+        bestId = entry.id;
+      }
+    }
+    if (bestId != this.#toc.activeId) {
+      this.#toc.activeId = bestId;
+    }
+  }
+
+  #jumpToEntry(entry: TocEntry): void {
+    this.#toc.activeId = entry.id;
+    let contentMatches = findNodesByMark(
+      this.#scrollPane,
+      'catalog-page-content'
+    );
+    if (contentMatches.length == 0) {
+      return;
+    }
+    let m = readNodeMetrics(entry.anchor, contentMatches[0]);
+    if (m != null) {
+      let targetY: f32 = if (m.bounds.y > 16.0) {
+        m.bounds.y - (16.0 as f32);
+      } else {
+        0.0 as f32;
+      };
+      this.#scrollPane.scrollToY(targetY);
+    }
+  }
+
+  #renderTocRail(): TemplateInstance | null {
+    let entries = this.#toc.entries;
+    if (entries.length == 0 || this.#viewportWidthPx < 860.0) {
+      return null;
+    }
+    let activeId = this.#toc.activeId;
+    let rows = entries.map(
+      (entry) => {
+        let isActive = activeId == entry.id;
+        return @ui Box {
+          style: tocItemStyle,
+          role: Role.Button,
+          ariaLabel: `Jump to ${entry.title}`,
+          onDown: () => {
+            this.#jumpToEntry(entry);
+          },
+
+          Text(
+            entry.title
+          ) {
+            style: if (isActive) tocItemActiveTextStyle else tocItemTextStyle
+          }
+        };
+      }
+    );
+    return @ui Box {
+      style: tocRailStyle,
+      role: Role.Region,
+      ariaLabel: 'On this page',
+
+      Text('On This Page') { style: tocHeaderStyle }
+      $(rows)
+    };
   }
 
   build(): TemplateInstance {
     return @ui Box {
       style: scrollWrapStyle,
 
-      ScrollView(
-        ScrollAxis.Vertical,
-        px(760.0),
-        null,
-        null,
-        Role.Region,
-        'Catalog Page Viewport',
-        scrollAreaStyle
-      ) {
-        maxHeight: $(this.#maxHeightOpt()),
-
-        $(this.#body)
-      }
+      $(this.#scrollPane)
+      $(this.#renderTocRail())
     };
   }
 }
@@ -337,7 +547,7 @@ final class CatalogPageOutlet extends View {
     );
   }
 
-  #renderPage(): View {
+  #renderPage(toc: CatalogToc): View {
     let page = this.#state.activePage();
     let overlayTheme = untrack(() => this.#activeTheme());
     if (page.id == 'welcome') {
@@ -346,29 +556,33 @@ final class CatalogPageOutlet extends View {
         overlayTheme,
         (nextId) => {
           this.#state.navigate(nextId);
-        }
+        },
+        toc
       );
     }
     if (page.id == 'styles/colors') {
-      return new ColorsPage(overlayTheme);
+      return new ColorsPage(overlayTheme, toc);
+    }
+    if (page.id == 'styles/surfaces') {
+      return new SurfacesPage(overlayTheme, toc);
     }
     if (page.id == 'styles/typography') {
-      return new TypographyPage(overlayTheme);
+      return new TypographyPage(overlayTheme, toc);
     }
     if (page.id == 'styles/spacing') {
-      return new SpacingPage(overlayTheme);
+      return new SpacingPage(overlayTheme, toc);
     }
     if (page.id == 'styles/radii') {
-      return new RadiiPage(overlayTheme);
+      return new RadiiPage(overlayTheme, toc);
     }
     if (page.id == 'styles/elevation') {
-      return new ElevationPage(overlayTheme);
+      return new ElevationPage(overlayTheme, toc);
     }
     if (page.id == 'styles/icons') {
-      return new IconsPage(overlayTheme);
+      return new IconsPage(overlayTheme, toc);
     }
     if (page.id == 'styles/density') {
-      return new DensityPage(overlayTheme);
+      return new DensityPage(overlayTheme, toc);
     }
     if (page.group == 'Text & Prose') {
       return new CompTextPage(page, overlayTheme);
@@ -396,7 +610,8 @@ final class CatalogPageOutlet extends View {
       overlayTheme,
       (nextId) => {
         this.#state.navigate(nextId);
-      }
+      },
+      toc
     );
   }
 
@@ -406,7 +621,10 @@ final class CatalogPageOutlet extends View {
 
       $(cacheBy(
         this.#state.activePage().id,
-        () => new PageScrollViewport(this.#renderPage())
+        () => {
+          let toc = new CatalogToc();
+          return new PageScrollViewport(this.#renderPage(toc), toc);
+        }
       ))
     };
   }

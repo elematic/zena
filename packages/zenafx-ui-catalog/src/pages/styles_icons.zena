@@ -71,13 +71,20 @@ import {
   useProp,
   warningText,
 } from 'zenafx-ui';
-import {SelectKnob, Story, StoryContext, StoryKnob} from '../story.zena';
 import {
+  SelectKnob,
+  Story,
+  StoryContext,
+  StoryDrawer,
+  StoryKnob,
+  specimenStory,
+} from '../story.zena';
+import {
+  CatalogToc,
   captionTextStyle,
   catalogPageHeader,
-  monoReadoutStyle,
+  catalogSection,
   pageStackStyle,
-  tokenSectionCard,
   wrapRowStyle,
 } from '../styles.zena';
 
@@ -147,12 +154,13 @@ let iconNameStyle = Style {
 /** Searchable pure-Zena vector icon catalog page (`styles/icons`). */
 export class IconsPage extends View {
   #overlayTheme: Style | null;
+  #toc: CatalogToc | null;
   @signal var #query: String = '';
   @signal var #modeFilter: String = 'all';
   @signal var #selectedName: String = 'sparkles';
   @signal var #tintId: String = 'textPrimary';
 
-  new(overlayTheme: Style | null = systemTheme) : #overlayTheme = overlayTheme, super() {}
+  new(overlayTheme: Style | null = systemTheme, toc: CatalogToc | null = null) : #overlayTheme = overlayTheme, #toc = toc, super() {}
 
   #selectedDef(): IconDef {
     let icons = allIcons();
@@ -225,10 +233,8 @@ export class IconsPage extends View {
       )
     ];
 
-    return new Story(
-      'Selected Icon Inspector',
-      'Preview any catalog icon across all 5 size presets and inherited CurrentColor tint roles.',
-      (_ctx: StoryContext) => {
+    return specimenStory(
+      (_ctx) => {
         let active = this.#selectedDef();
         let tintProp = tintPropById(this.#tintId);
         let modeBadge = if (active.isMultiColor) {
@@ -334,28 +340,38 @@ export class IconsPage extends View {
       },
       knobs,
       () => `new Icon('${this.#selectedName}', IconSize.Lg)`,
-      true,
       false,
-      this.#overlayTheme
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Selected Icon Inspector'
     );
   }
 
   build(): TemplateInstance {
     let icons = allIcons();
+    let story = this.#buildIconStory();
 
     return @ui Box {
       style: pageStackStyle,
 
       $(catalogPageHeader(
-        'STYLES / ICONS',
+        'STYLES / ASSETS',
         'Icons',
         'Pure-Zena 24x24 VectorGraphic catalog supporting CurrentColor tinting and multi-color IDE file icons.',
         `${icons.length} icons`
       ))
-      $(this.#buildIconStory())
-      $(tokenSectionCard(
+      $(catalogSection(
+        'icon-inspector',
+        'Icon Inspector & Size Ramp',
+        'Preview any selected icon across Xs through Xl presets, override CurrentColor tint in Params, or copy its Zena constructor.',
+        story,
+        this.#toc
+      ))
+      $(catalogSection(
+        'icon-catalog',
         'Browse Icon Catalog',
-        'Filter by name or paint mode and click any tile to inspect it above.',
+        'Search by icon name or filter monochrome vs. multi-color assets, then click any tile to inspect it above.',
         () => @ui Box {
           style: Style {
             width: full,
@@ -450,7 +466,8 @@ export class IconsPage extends View {
               }
             ))
           }
-        }
+        },
+        this.#toc
       ))
     };
   }

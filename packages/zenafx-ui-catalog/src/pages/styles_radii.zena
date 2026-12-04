@@ -66,14 +66,17 @@ import {
   SliderKnob,
   Story,
   StoryContext,
+  StoryDrawer,
   StoryKnob,
+  specimenStory,
 } from '../story.zena';
 import {
+  CatalogToc,
   captionTextStyle,
   catalogPageHeader,
+  catalogSection,
   monoReadoutStyle,
   pageStackStyle,
-  tokenSectionCard,
   wrapRowStyle,
 } from '../styles.zena';
 
@@ -128,11 +131,12 @@ function borderPropById(id: String) {
 /** Corner radii, hairline border widths, and semantic stroke tokens page. */
 export class RadiiPage extends View {
   #overlayTheme: Style | null;
+  #toc: CatalogToc | null;
   @signal var #radiusToken: String = 'radiusLg';
   @signal var #borderToken: String = 'accentStrokeStrong';
   @signal var #strokePx: f64 = 1.5;
 
-  new(overlayTheme: Style | null = systemTheme) : #overlayTheme = overlayTheme, super() {}
+  new(overlayTheme: Style | null = systemTheme, toc: CatalogToc | null = null) : #overlayTheme = overlayTheme, #toc = toc, super() {}
 
   #radiusCard(label: String, pxLabel: String, radiusProp: PropertyKey<f32>): TemplateInstance {
     return @ui Box {
@@ -230,10 +234,8 @@ export class RadiiPage extends View {
       )
     ];
 
-    return new Story(
-      'Corner Radius & Stroke Inspector',
-      'Combine named radius tokens with semantic stroke colors and border widths.',
-      (_ctx: StoryContext) => {
+    return specimenStory(
+      (_ctx) => {
         let rProp = radiusPropById(this.#radiusToken);
         let bProp = borderPropById(this.#borderToken);
         let bw = this.#strokePx as f32;
@@ -285,24 +287,34 @@ export class RadiiPage extends View {
       knobs,
       () => `Style {\n  borderWidths: { all: ${this.#strokePx} },\n\n  useProp(borderColorProp, ${this.#borderToken})\n  useProp(cornerRadiusProp, ${this.#radiusToken})\n}`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Radii & Stroke Inspector'
     );
   }
 
   build(): TemplateInstance {
+    let story = this.#buildRadiiStory();
     return @ui Box {
       style: pageStackStyle,
 
       $(catalogPageHeader(
-        'STYLES / RADII, BORDERS & STROKES',
+        'STYLES / TOKENS',
         'Radii, Borders & Strokes',
         'Named corner radius scale, asymmetric corner rounding, hairline strokes, and semantic border tokens.'
       ))
-      $(this.#buildRadiiStory())
-      $(tokenSectionCard(
+      $(catalogSection(
+        'radii-inspector',
+        'Radius & Border Inspector',
+        'Pair cornerRadiusProp and borderColorProp tokens with custom stroke widths.',
+        story,
+        this.#toc
+      ))
+      $(catalogSection(
+        'corner-scale',
         'Corner Radius Scale',
-        'Scaled by ThemeOptions.radiusScale (default 1.0) across small controls, inputs, cards, dialogs, and pills.',
+        'Scaled by ThemeOptions.radiusScale across controls, inputs, cards, dialogs, and pills.',
         () => @ui Box {
           style: wrapRowStyle,
 
@@ -311,9 +323,11 @@ export class RadiiPage extends View {
           $(this.#radiusCard('radiusLg', '8px', radiusLg))
           $(this.#radiusCard('radiusXl', '12px', radiusXl))
           $(this.#radiusCard('radiusFull', '9999px', radiusFull))
-        }
+        },
+        this.#toc
       ))
-      $(tokenSectionCard(
+      $(catalogSection(
+        'semantic-borders',
         'Semantic Borders & Asymmetric Corners',
         'Hairline borderWidth (1px / 1.5px high-contrast), semantic strokes, and per-edge border/radius specimens.',
         () => @ui Box {
@@ -370,7 +384,8 @@ export class RadiiPage extends View {
               ) { style: monoReadoutStyle }
             }
           }
-        }
+        },
+        this.#toc
       ))
     };
   }
