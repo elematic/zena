@@ -6,12 +6,13 @@
  * and `StatusBar`.
  */
 
-import {some} from 'zena:core';
+import {none, some} from 'zena:core';
 import {signal} from 'zena:signals';
 import {
   ActivityBar,
   ActivityBarItem,
   Align,
+  Answer,
   Axis,
   Badge,
   BadgeSize,
@@ -24,6 +25,7 @@ import {
   CodeDiagnostic,
   CodeEditor,
   ColumnAlign,
+  ContextMenu,
   ControlSize,
   DataColumn,
   DataTable,
@@ -32,12 +34,14 @@ import {
   Icon,
   IconSize,
   Justify,
+  KeyAnswer,
   ListItem,
   ListView,
   MenuBar,
   MenuBarMenu,
   Orientation,
   Overflow,
+  Position,
   Role,
   SearchInput,
   SegmentOption,
@@ -104,6 +108,8 @@ import {
   computeLineCol,
   iconForProjectFile,
 } from './data.zena';
+
+let TERM_ESC = String.fromCodePoint(27);
 
 let ideRootStyle = Style {
   width: full,
@@ -176,12 +182,23 @@ let breadcrumbBarStyle = Style {
 
 let editorBoxStyle = Style {
   width: full,
+  height: full,
   grow: 1.0,
   shrink: 1.0,
   minHeight: px(0.0),
   minWidth: px(0.0),
   padding: { all: 6.0 },
+  axis: Axis.Column,
   align: Align.Stretch
+};
+
+let hiddenContextHostStyle = Style {
+  position: Position.Absolute,
+  left: px(0.0),
+  top: px(0.0),
+  width: px(0.0),
+  height: px(0.0),
+  overflow: Overflow.Hidden
 };
 
 let bottomTabsStyle = Style {
@@ -379,15 +396,17 @@ export class IdeWorkspace extends View {
         }
       }
     );
-    term.writeLine('\\x1b[1;36m$ zena build && zena test\\x1b[0m');
+    term.writeLine(`${TERM_ESC}[1;36m$ zena build && zena test${TERM_ESC}[0m`);
     term.writeLine(
-      '\\x1b[32mPASS\\x1b[0m  packages/zenafx-ui/test/code_editing_test.zena'
+      `${TERM_ESC}[32mPASS${TERM_ESC}[0m  packages/zenafx-ui/test/code_editing_test.zena`
     );
-    term.writeLine('\\x1b[33mWARN\\x1b[0m  src/main.zena:3 unusedCache [Z104]');
     term.writeLine(
-      '\\x1b[31mERR \\x1b[0m  src/main.zena:4 legacyMode [Z201], line 6 resolvePort [Z208]'
+      `${TERM_ESC}[33mWARN${TERM_ESC}[0m  src/main.zena:3 unusedCache [Z104]`
     );
-    term.write('\\x1b[1;34mzed>\\x1b[0m ');
+    term.writeLine(
+      `${TERM_ESC}[31mERR ${TERM_ESC}[0m  src/main.zena:4 legacyMode [Z201], line 6 resolvePort [Z208]`
+    );
+    term.write(`${TERM_ESC}[1;34mzed>${TERM_ESC}[0m `);
     this.#terminal = term;
 
     let cols = new GrowableArray<DataColumn<WorkspaceDiagnostic>>(4);
@@ -659,6 +678,33 @@ export class IdeWorkspace extends View {
 
     let ed = this.#editor as CodeEditor;
     let sBar = this.#statusBar as StatusBar;
+    let editorCtxMenu = new ContextMenu(
+      [
+        menuItem('edit:next-occ', 'Add Next Occurrence', null, null, 'Mod+D'),
+        menuItem('edit:collapse', 'Collapse Cursors', null, null, 'Escape'),
+        menuItem('edit:select-all', 'Select All', null, null, 'Mod+A'),
+        menuSeparator(),
+        menuItem('file:save', 'Save Active File', null, null, 'Mod+S'),
+        menuItem('view:problems', 'Show Problems Table')
+      ],
+      (actionId) => {
+        this.#handleMenuAction(actionId);
+      },
+      null,
+      false,
+      true,
+      false,
+      ed,
+      null,
+      none,
+      hiddenContextHostStyle,
+      'Editor context menu'
+    );
+    ed.onContextMenu = (x, y) => {
+      let gutterOffset: f32 = if (ed.showLineNumbers) 34.0 else 6.0;
+      editorCtxMenu.openAt(x + gutterOffset, y + 6.0);
+    };
+
     let editorTopPane = @ui Box {
       style: editorPaneStyle,
 
@@ -678,8 +724,18 @@ export class IdeWorkspace extends View {
       }
       Box {
         style: editorBoxStyle,
+        onKey: (e) => {
+          if (e.down
+            && (e.modifiers.shift && e.key == 'F10'
+              || e.key == 'ContextMenu')) {
+            editorCtxMenu.openAt(48.0, 48.0);
+            return KeyAnswer.Used;
+          }
+          return KeyAnswer.Pass;
+        },
 
         $(ed)
+        $(editorCtxMenu)
       }
     };
 
@@ -797,6 +853,25 @@ export class IdeWorkspace extends View {
 
   _showProblems(): void {
     this.showProblemsTab();
+  }
+
+  _handleTreeContextAction(actionId: String): void {
+    if (actionId == 'tree:open') {
+      this.openFile(this.#activeFileId);
+      (this.#editor as CodeEditor).focus();
+      return;
+    }
+    if (actionId == 'tree:copy-path') {
+      this.#onToast('Copied path', this.#activeFileId);
+      return;
+    }
+    if (actionId == 'tree:problems') {
+      this.showProblemsTab();
+      return;
+    }
+    if (actionId == 'mode:explorer') {
+      this.#onSwitchToExplorer();
+    }
   }
 
   /** Open or focus `fileId` in the editor tabs, optionally placing the caret. */
@@ -960,6 +1035,7 @@ export class IdeWorkspace extends View {
     let f = this.#dataset.findFile(this.#activeFileId);
     if (f != null) {
       f.text = nextText;
+      f.diagnostics = (this.#editor as CodeEditor).diagnostics;
       if (!f.dirty) {
         f.dirty = true;
         (this.#docTabs as Tabs).items = this.#buildDocTabItems();
@@ -1113,7 +1189,7 @@ export class IdeWorkspace extends View {
     } else if (!cmd.isEmpty) {
       term.writeLine(`Executed: ${cmd}`);
     }
-    term.write('\\x1b[1;34mzed>\\x1b[0m ');
+    term.write(`${TERM_ESC}[1;34mzed>${TERM_ESC}[0m `);
   }
 
   #handleMenuAction(itemId: String): void {
@@ -1132,6 +1208,10 @@ export class IdeWorkspace extends View {
     }
     if (itemId == 'edit:next-occ') {
       ed.selectNextOccurrence();
+      return;
+    }
+    if (itemId == 'edit:select-all') {
+      ed.selectAll();
       return;
     }
     if (itemId == 'edit:collapse') {
@@ -1208,8 +1288,29 @@ export class IdeWorkspace extends View {
 
 final class IdeSidebarContent extends View {
   #owner: IdeWorkspace;
+  #treeCtxMenu: ContextMenu;
 
-  new(owner: IdeWorkspace) : #owner = owner, super() {}
+  new(owner: IdeWorkspace) : #owner = owner, #treeCtxMenu = new ContextMenu(
+    [
+      menuItem('tree:open', 'Open Active File'),
+      menuItem('tree:copy-path', 'Copy File Path'),
+      menuItem('tree:problems', 'Show Problems Table'),
+      menuSeparator(),
+      menuItem('mode:explorer', 'Switch to Explorer Mode', null, iconColumns)
+    ],
+    (actionId) => {
+      owner._handleTreeContextAction(actionId);
+    },
+    null,
+    false,
+    true,
+    false,
+    owner._treeView(),
+    null,
+    none,
+    hiddenContextHostStyle,
+    'Project files context menu'
+  ), super() {}
 
   #renderSearchResults(): TemplateInstance {
     let q = this.#owner._searchQuery().trim().toLowerCase();
@@ -1355,13 +1456,35 @@ final class IdeSidebarContent extends View {
         @ui Box {
           style: Style {
             width: full,
+            height: full,
             grow: 1.0,
             shrink: 1.0,
             minHeight: px(0.0),
+            axis: Axis.Column,
+            align: Align.Stretch,
             padding: { x: 4.0, y: 4.0 }
+          },
+          onPointerDown: (e) => {
+            let isRightClick = e.button == 2 as u8;
+            let isCtrlClick = e.button == 0 as u8 && e.modifiers.control;
+            if (isRightClick || isCtrlClick) {
+              this.#treeCtxMenu.openAt(e.x, e.y);
+              return Answer.StopPropagation;
+            }
+            return Answer.Pass;
+          },
+          onKey: (e) => {
+            if (e.down
+              && (e.modifiers.shift && e.key == 'F10'
+                || e.key == 'ContextMenu')) {
+              this.#treeCtxMenu.openAt(40.0, 40.0);
+              return KeyAnswer.Used;
+            }
+            return KeyAnswer.Pass;
           },
 
           $(this.#owner._treeView())
+          $(this.#treeCtxMenu)
         };
       })
     };

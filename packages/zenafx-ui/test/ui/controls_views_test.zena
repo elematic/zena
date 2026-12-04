@@ -666,6 +666,140 @@ let codeEditorTests = suite(
         host.unmount();
       }
     );
+
+    test(
+      'diagnostic squiggle ranges stay anchored through inserts, deletes, and undo/redo',
+      async () => {
+        let editor = new CodeEditor(
+          'let x = 1;\nlet y = legacyMode;',
+          some(SyntaxLanguage.Zena),
+          [
+            new CodeDiagnostic(
+              19,
+              29,
+              DiagnosticSeverity.Error,
+              'unknown legacyMode'
+            )
+          ]
+        );
+        let root = new WrapView(
+          () => @ui Box {
+            style: pageStyle,
+
+            $(editor)
+          }
+        );
+        let host = await TestHost.mount(
+          root,
+          { width: 680 as u32, height: 240 as u32 }
+        );
+
+        isTrue(editor.focus());
+        await host.settle();
+
+        // Insert text on line 0 before the diagnostic on line 1.
+        editor.document.setCursor(0);
+        await host.typeText('// note');
+        await host.pressKey('Enter');
+        await host.settle();
+        equal(editor.diagnostics.length, 1);
+        equal(editor.diagnostics[0].start, 27);
+        equal(editor.diagnostics[0].end, 37);
+        equal(
+          editor.value.sliceBytes(
+            editor.diagnostics[0].start,
+            editor.diagnostics[0].end
+          ),
+          'legacyMode'
+        );
+
+        // First undo reverts Enter (newline), second undo reverts coalesced '// note'.
+        await host.keyDown('z', { control: true });
+        await host.settle();
+        equal(editor.diagnostics[0].start, 26);
+        equal(editor.diagnostics[0].end, 36);
+        await host.keyDown('z', { control: true });
+        await host.settle();
+        equal(editor.diagnostics[0].start, 19);
+        equal(editor.diagnostics[0].end, 29);
+        equal(
+          editor.value.sliceBytes(
+            editor.diagnostics[0].start,
+            editor.diagnostics[0].end
+          ),
+          'legacyMode'
+        );
+
+        // Redo shifts diagnostic back forward cleanly.
+        await host.keyDown('y', { control: true });
+        await host.settle();
+        equal(editor.diagnostics[0].start, 26);
+        equal(editor.diagnostics[0].end, 36);
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'TextArea and CodeEditor mark editable nodes for inspect and CodeEditor invokes onContextMenu',
+      async () => {
+        var ctxCalls = 0;
+        let area = new TextArea('hello\nworld', 'Notes', 3);
+        let editor = new CodeEditor(
+          'let alpha = 1;',
+          some(SyntaxLanguage.Zena),
+          [],
+          'Type code...',
+          true,
+          false,
+          true,
+          2,
+          null,
+          null,
+          false,
+          false,
+          false,
+          'Test code editor',
+          null,
+          null,
+          (_x, _y) => {
+            ctxCalls += 1;
+          }
+        );
+        let root = new WrapView(
+          () => @ui Box {
+            style: pageStyle,
+
+            $(area)
+            $(editor)
+          }
+        );
+        let host = await TestHost.mount(
+          root,
+          { width: 680 as u32, height: 320 as u32 }
+        );
+
+        let json = host.inspectJson();
+        isTrue(json.contains('"text":"hello\\nworld","background":null'));
+        isTrue(json.contains('"editable":true'));
+
+        let codeRect = host.getByText('let alpha = 1;', false);
+        await host.pointerDown(
+          codeRect.x + 12.0,
+          codeRect.y + codeRect.height / 2.0,
+          2 as u8
+        );
+        await host.pointerUp(
+          codeRect.x + 12.0,
+          codeRect.y + codeRect.height / 2.0,
+          2 as u8
+        );
+        await host.settle();
+        equal(ctxCalls, 1);
+
+        host.unmount();
+      }
+    );
   }
 );
 
@@ -1003,10 +1137,14 @@ let selectionRangeTests = suite(
         isFalse(slider.dragging);
         equal(slider.value, startVal);
 
-        // Complete drag commits final value
+        // Complete drag commits final value while keeping adjacent slider label single-line
+        let priceBefore = host.getByText('Price', true);
         await host.drag(76.0, trackY, 196.0, trackY, 4);
         await host.settle();
         isTrue(committedVal > startVal);
+        let priceAfter = host.getByText('Price', true);
+        equal(priceAfter.height, priceBefore.height);
+        isTrue(priceAfter.height < 24.0);
 
         // Range slider low/high bounds clamp safely
         isTrue(rangeSlider.focus());

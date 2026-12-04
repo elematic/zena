@@ -168,9 +168,66 @@ let ideSuites = suite(
           `expected cursorLine 6 after [Z208] jump, got ${ide.cursorLine}`
         );
 
+        // Typing before `legacyMode` keeps the diagnostic anchored on `legacyMode`
+        let (legOff, _) = findTokenSpan(ed.value, 'legacyMode');
+        isTrue(legOff > 0, 'main.zena should contain legacyMode');
+        ed.document.setCursor(legOff);
+        await host.typeText('fast_');
+        await host.settle();
+        var anchoredLegacy = false;
+        for (let d in ed.diagnostics) {
+          if (ed.value.sliceBytes(d.start, d.end) == 'legacyMode') {
+            anchoredLegacy = true;
+          }
+        }
+        isTrue(
+          anchoredLegacy,
+          'diagnostic stays anchored on legacyMode after typing before it'
+        );
+
+        // Right-clicking CodeEditor opens editor ContextMenu and Select All works
+        let edRect = host.getByRole('textbox');
+        await host.pointerDown(edRect.x + 80.0, edRect.y + 40.0, 2 as u8);
+        await host.pointerUp(edRect.x + 80.0, edRect.y + 40.0, 2 as u8);
+        await host.settle();
+        isTrue(
+          host.findText('Select All', true).length > 0,
+          'Right-clicking CodeEditor opens editor ContextMenu'
+        );
+        await host.clickText('Select All', true);
+        await host.settle();
+        isTrue(
+          ed.selections.primary.end - ed.selections.primary.start
+            == ed.value.utf8.length,
+          'Select All from editor ContextMenu selects entire buffer'
+        );
+        await host.pressKey('ArrowLeft');
+        await host.settle();
+
+        // Right-clicking Project Files TreeView opens project files ContextMenu
+        let treeRect = host.getByRole('tree');
+        await host.pointerDown(treeRect.x + 40.0, treeRect.y + 40.0, 2 as u8);
+        await host.pointerUp(treeRect.x + 40.0, treeRect.y + 40.0, 2 as u8);
+        await host.settle();
+        isTrue(
+          host.findText('Copy File Path', true).length > 0,
+          'Right-clicking TreeView opens project files ContextMenu'
+        );
+        await host.pressKey('Escape');
+        await host.settle();
+
         // 4. Switch bottom Tabs to Console and execute a command in TerminalView
         await host.clickText('Console', true);
         await host.settle();
+        isTrue(
+          host.findText('$ zena build && zena test').length > 0,
+          'Console renders ANSI command prompt line'
+        );
+        let consoleSnap = host.sceneSnapshot();
+        isFalse(
+          consoleSnap.contains('[1;36m') || consoleSnap.contains('[0m'),
+          'Console must parse ANSI SGR escapes instead of printing raw codes'
+        );
         await host.clickText('zed>');
         await host.typeText('help');
         await host.pressKey('Enter');

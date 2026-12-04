@@ -22,8 +22,10 @@ import {
   Style,
   TemplateInstance,
   Text,
+  TextOverflow,
   View,
   When,
+  WhiteSpace,
   backgroundProp,
   borderColorProp,
   borderWidthProp,
@@ -95,11 +97,16 @@ let sliderHeaderStyle = Style {
   axis: Axis.Row,
   align: Align.Center,
   justify: Justify.SpaceBetween,
-  gap: 8.0
+  gap: 8.0,
+  shrink: 0.0
 };
 
 let sliderLabelStyle = Style {
   fontWeight: 500,
+  whiteSpace: WhiteSpace.NoWrap,
+  textOverflow: TextOverflow.Ellipsis,
+  shrink: 1.0,
+  minWidth: px(0.0),
 
   useProp(textColorProp, textPrimary)
   useProp(textSizeProp, fontSizeSm)
@@ -110,6 +117,8 @@ let sliderLabelStyle = Style {
 
 let sliderReadoutStyle = Style {
   fontWeight: 500,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
 
   useProp(textColorProp, textMuted)
   useProp(textSizeProp, fontSizeSm)
@@ -165,6 +174,32 @@ let sliderTickStyle = Style {
     useProp(backgroundProp, borderSubtle)
   }
 };
+
+final class SliderHeaderView extends View {
+  #owner: Slider;
+
+  new(owner: Slider) : #owner = owner, super() {}
+
+  build(): TemplateInstance {
+    let owner = this.#owner;
+    return @ui Box {
+      style: sliderHeaderStyle,
+
+      Text(
+        $(owner._labelText())
+      ) {
+        style: sliderLabelStyle,
+        tags: $(buildStateTags(owner._effectiveDisabled()))
+      }
+      Text(
+        $(owner._readoutText())
+      ) {
+        style: sliderReadoutStyle,
+        tags: $(buildStateTags(owner._effectiveDisabled()))
+      }
+    };
+  }
+}
 
 final class SliderThumbView extends View {
   #owner: Slider;
@@ -824,7 +859,11 @@ export class Slider extends View {
     return lbl != null && !lbl.isEmpty || this.#showValue;
   }
 
-  #readoutText(): String {
+  _labelText(): String {
+    return this.#label ?? '';
+  }
+
+  _readoutText(): String {
     if (!this.#showValue) {
       return '';
     }
@@ -855,19 +894,7 @@ export class Slider extends View {
     return @ui Box {
       style: $(this.#outerStyle()),
 
-      $(maybeChild(
-        this.#hasHeader(),
-        () => @ui Box {
-          style: sliderHeaderStyle,
-
-          Text(
-            $(this.#label ?? '')
-          ) { style: sliderLabelStyle, tags: $(buildStateTags(effDisabled)) }
-          Text(
-            $(this.#readoutText())
-          ) { style: sliderReadoutStyle, tags: $(buildStateTags(effDisabled)) }
-        }
-      ))
+      $(maybeChild(this.#hasHeader(), () => new SliderHeaderView(this)))
       $(track)
       $(maybeChild(
         this.#showTicks,
