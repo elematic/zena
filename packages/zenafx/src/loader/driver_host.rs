@@ -16,9 +16,10 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use wasmtime::component::{ComponentType, Lift, Linker, Lower};
 use wasmtime::{Engine, Store, StoreContextMut};
 
+use super::devtools::{DevToolsDockMode, InspectSubscribers, SceneDevToolsController, ViewportTelemetry};
 use super::link::{
-    Capabilities, UiHostState, add_capabilities_to_linker, add_host_to_linker,
-    build_component_state,
+    Capabilities, UiHostState, add_capabilities_to_linker, add_devtools_to_linker,
+    add_host_to_linker, build_component_state,
 };
 use super::listeners::Listeners;
 use super::platform::PlatformRuntime;
@@ -101,6 +102,8 @@ struct TestDriverInner {
     clipboard: Box<dyn Clipboard>,
     last_metrics: DriverFrameMetrics,
     exit_code: Arc<AtomicI32>,
+    devtools: Arc<SceneDevToolsController>,
+    frame_index: u64,
 }
 
 impl TestDriverInner {
@@ -176,6 +179,21 @@ impl TestDriverInner {
             raster_us,
         };
         self.last_metrics = m;
+        self.frame_index += 1;
+        let style_us = self.platform.lock().unwrap().take_style_us();
+        self.devtools.update_telemetry(ViewportTelemetry {
+            width: self.width,
+            height: self.height,
+            scale: self.scale,
+            frame_index: self.frame_index,
+            guest_us: 0,
+            style_us,
+            raster_us,
+            present_us: 0,
+            dirty_rects: self.painter.last_dirty_rects() as u32,
+            scroll_blits: self.painter.last_scroll_blits() as u32,
+            paint_cache_hits: self.painter.cache_hits(),
+        });
         m
     }
 
@@ -795,6 +813,22 @@ pub fn run_test_component(
     )?;
 
     let exit_code = Arc::new(AtomicI32::new(0));
+    let devtools_ctrl = Arc::new(SceneDevToolsController {
+        platform: shared.platform.clone(),
+        core: shared.core.clone(),
+        text: shared.text.clone(),
+        writes: shared.writes.clone(),
+        guest_entries: shared.entries.clone(),
+        listeners: shared.listeners.clone(),
+        background: crate::ui::types::Color::rgb(1.0, 1.0, 1.0),
+        telemetry: Arc::new(Mutex::new(ViewportTelemetry::default())),
+        inspect_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        measure_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        dock_mode: Arc::new(Mutex::new(DevToolsDockMode::Right)),
+        target_wake: shared.wake.clone(),
+        host_relayout: Arc::new(Mutex::new(None)),
+        subscribers: InspectSubscribers::default(),
+    });
     let driver = Arc::new(Mutex::new(TestDriverInner {
         platform: shared.platform.clone(),
         core: shared.core.clone(),
@@ -812,6 +846,8 @@ pub fn run_test_component(
         clipboard: Box::new(Memory::default()),
         last_metrics: DriverFrameMetrics::default(),
         exit_code: exit_code.clone(),
+        devtools: devtools_ctrl.clone(),
+        frame_index: 0,
     }));
 
     let component = super::load_component_cached(engine, test_path).map_err(|e| {
@@ -820,13 +856,16 @@ pub fn run_test_component(
             test_path.display()
         )
     })?;
-    let state = shared.state_for(engine, root_node, None, &capabilities)?;
+    let state = shared
+        .state_for(engine, root_node, None, &capabilities)?
+        .with_devtools(devtools_ctrl);
     let entries = state.guest_entries.clone();
 
     let mut linker: Linker<UiHostState> = Linker::new(engine);
     add_host_to_linker(&mut linker)?;
     add_capabilities_to_linker(&mut linker, &capabilities)?;
     add_driver_to_linker(&mut linker, driver.clone())?;
+    add_devtools_to_linker(&mut linker)?;
 
     let mut store = Store::new(engine, state);
     let rt = tokio::runtime::Builder::new_current_thread()

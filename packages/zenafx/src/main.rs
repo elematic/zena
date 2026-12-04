@@ -50,6 +50,10 @@ enum Command {
         #[arg(long, value_name = "JSON|WASM")]
         actions: Option<String>,
 
+        /// Optional render node ID to crop the screenshot to.
+        #[arg(long = "node-id", value_name = "ID")]
+        node_id: Option<u32>,
+
         /// Optional path to write the inspected render-tree JSON.
         #[arg(long = "dump-tree", value_name = "JSON")]
         dump_tree: Option<String>,
@@ -233,9 +237,23 @@ struct Cli {
     test: Option<String>,
 
     /// Start windowed mode with DevTools Inspect Mode active (also toggleable
-    /// at runtime with Ctrl/Cmd+Shift+I).
+    /// at runtime with Ctrl/Cmd+Shift+C or Ctrl/Cmd+Shift+I).
     #[arg(long)]
     inspect: bool,
+
+    /// Open the ZenaFX DevTools inspector alongside `--app` or `--ui` (pass an
+    /// optional path to `devtools.wasm`, or toggle at runtime with F12).
+    #[arg(
+        long,
+        value_name = "FILE",
+        num_args = 0..=1,
+        default_missing_value = ""
+    )]
+    devtools: Option<String>,
+
+    /// Placement of the DevTools inspector (`right`, `bottom`, or `window`).
+    #[arg(long = "devtools-dock", value_name = "MODE", default_value = "right")]
+    devtools_dock: String,
 
     /// Print per-frame render performance timings to stderr.
     #[arg(long)]
@@ -492,6 +510,7 @@ fn main() -> Result<()> {
                 height,
                 scale,
                 actions,
+                node_id,
                 dump_tree,
                 with_chrome,
                 chrome,
@@ -555,7 +574,11 @@ fn main() -> Result<()> {
                 if perf {
                     eprintln!("{}", zenafx::driver::format_perf_line(&final_perf));
                 }
-                session.save_screenshot(Path::new(&output))?;
+                if let Some(nid) = node_id {
+                    session.capture_screenshot(Some(nid), Some(Path::new(&output)))?;
+                } else {
+                    session.save_screenshot(Path::new(&output))?;
+                }
                 if let Some(ref tree_path) = dump_tree {
                     let json = serde_json::to_string_pretty(&session.inspect_tree())?;
                     std::fs::write(tree_path, json)?;
@@ -699,6 +722,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let devtools_dock = zenafx::loader::devtools::DevToolsDockMode::parse(&cli.devtools_dock)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let devtools_path = cli.devtools.as_ref().map(|p| std::path::PathBuf::from(p));
+
     // The host primitives on their own. No engine, no linker, no component —
     // this is the path that exists before the loader does.
     if let Some(message) = cli.ui {
@@ -709,6 +736,8 @@ fn main() -> Result<()> {
                 height: 600,
                 inspect: cli.inspect,
                 perf: cli.perf,
+                devtools: devtools_path,
+                devtools_dock,
             },
             zenafx::ui::demo::HelloScene::new(message),
         );
@@ -805,6 +834,8 @@ fn main() -> Result<()> {
                 height: 600,
                 inspect: cli.inspect,
                 perf: cli.perf,
+                devtools: devtools_path,
+                devtools_dock,
             },
             scene,
         );

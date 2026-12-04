@@ -29,6 +29,7 @@
 //! the component gets a worker, which is the arrangement `zfx`'s webgpu path
 //! already uses.
 
+pub mod devtools;
 pub mod driver_host;
 pub mod link;
 pub mod listeners;
@@ -58,9 +59,10 @@ use crate::ui::scene::Cursor;
 use crate::ui::surface::{Scene, Wake};
 use crate::ui::text::TextEngine;
 use crate::ui::types::{Color, Command, FrameEvent, Size};
+use devtools::DevToolsHost;
 use link::{
     BrowserHost, UiHostState, add_browser_to_linker, add_capabilities_to_linker,
-    add_host_to_linker, build_component_state,
+    add_devtools_to_linker, add_host_to_linker, build_component_state,
 };
 use listeners::{Heard, Listeners, Offered};
 use zenafx_render::core::RenderCore;
@@ -385,6 +387,10 @@ pub struct GuestScene {
     root_component: Option<ComponentHandle>,
     /// Active application component mounted inside the browser chrome, if any.
     active_app: Arc<Mutex<Option<ComponentHandle>>>,
+    /// Optional lazily-created DevTools controller attached to this scene.
+    devtools: Arc<Mutex<Option<Arc<devtools::SceneDevToolsController>>>>,
+    /// Last seen tree write count for DevTools tree-change notifications.
+    last_notified_writes: AtomicU32,
     /// Dedicated input-delivery dispatcher thread.
     dispatcher: Option<std::thread::JoinHandle<()>>,
 }
@@ -510,6 +516,28 @@ impl GuestScene {
         Self::load_browser_runtime(engine, chrome, display, initial_app, platform, capabilities)
     }
 
+    /// Load a ZenaFX DevTools inspector component (`devtools.wasm`) bound to
+    /// `target_host` (`zenafx:host/devtools@0.1.0`).
+    pub fn load_devtools(
+        engine: &Engine,
+        path: &Path,
+        target_host: Arc<dyn devtools::DevToolsHost>,
+    ) -> Result<Self> {
+        let mut platform = PlatformRuntime::load_default(engine)?;
+        let root_node = platform.root()?;
+        let shared = SharedHost::new(platform);
+        let state = shared
+            .state_for(engine, root_node, None, &Capabilities::default())?
+            .with_devtools(target_host);
+        let display = path.display().to_string();
+        let component = load_component_cached(engine, path)
+            .map_err(|e| anyhow!("could not load devtools component from {display}: {e:?}"))?;
+        let root_component =
+            spawn_component(engine, component, display, state, false, Capabilities::default())?;
+        let active_app = Arc::new(Mutex::new(None));
+        Self::finish(shared, root_component, active_app)
+    }
+
     fn load_with_runtime(
         engine: &Engine,
         path: &Path,
@@ -597,8 +625,37 @@ impl GuestScene {
             clipboard: Box::new(Memory::default()),
             root_component: Some(root_component),
             active_app,
+            devtools: Arc::new(Mutex::new(None)),
+            last_notified_writes: AtomicU32::new(0),
             dispatcher: Some(dispatcher),
         })
+    }
+
+    /// Return (or lazily create) the [`devtools::SceneDevToolsController`]
+    /// backing `zenafx:host/devtools@0.1.0` for this scene.
+    pub fn devtools_controller(&self) -> Arc<devtools::SceneDevToolsController> {
+        let mut guard = self.devtools.lock().unwrap();
+        if let Some(ctrl) = guard.as_ref() {
+            return ctrl.clone();
+        }
+        let ctrl = Arc::new(devtools::SceneDevToolsController {
+            platform: self.platform.clone(),
+            core: self.core.clone(),
+            text: self.text.clone(),
+            writes: self.writes.clone(),
+            guest_entries: self.entries.clone(),
+            listeners: self.listeners.clone(),
+            background: self.background,
+            telemetry: Arc::new(Mutex::new(devtools::ViewportTelemetry::default())),
+            inspect_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            measure_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            dock_mode: Arc::new(Mutex::new(devtools::DevToolsDockMode::Right)),
+            target_wake: self.wake.clone(),
+            host_relayout: Arc::new(Mutex::new(None)),
+            subscribers: devtools::InspectSubscribers::default(),
+        });
+        *guard = Some(ctrl.clone());
+        ctrl
     }
 
     /// Give one key to the listeners it reaches, or act on it here if it
@@ -687,6 +744,15 @@ impl GuestScene {
     /// Set (or clear) the DevTools box-model highlight on render node `id`.
     pub fn set_inspect_highlight(&mut self, id: Option<u32>) -> bool {
         self.core.lock().unwrap().set_inspect_highlight(id)
+    }
+
+    /// Update the live DevTools hover/select/measurement inspect state.
+    pub fn set_inspect_state(&mut self, state: zenafx_render::core::InspectOverlayState) -> bool {
+        let changed = self.core.lock().unwrap().set_inspect_state(state);
+        if changed && let Some(ctrl) = self.devtools.lock().unwrap().as_ref() {
+            ctrl.notify_state(false);
+        }
+        changed
     }
 
     /// Format a human-readable DevTools inspection dump for render node `id`.
@@ -882,11 +948,15 @@ fn run_component(
     capabilities: &Capabilities,
     stop: oneshot::Receiver<()>,
 ) -> Result<()> {
+    let has_devtools = state.devtools.is_some();
     let mut linker: Linker<UiHostState> = Linker::new(engine);
     add_host_to_linker(&mut linker)?;
     add_capabilities_to_linker(&mut linker, capabilities)?;
     if grant_browser {
         add_browser_to_linker(&mut linker)?;
+    }
+    if has_devtools {
+        add_devtools_to_linker(&mut linker)?;
     }
 
     let entries = state.guest_entries.clone();
@@ -1172,18 +1242,125 @@ impl Scene for GuestScene {
     }
 
     fn inspect_hover(&mut self, x: f32, y: f32) -> bool {
+        self.inspect_hover_measure(x, y, false)
+    }
+
+    fn inspect_hover_measure(&mut self, x: f32, y: f32, measure: bool) -> bool {
+        let ctrl_opt = self.devtools.lock().unwrap().clone();
+        if let Some(ctrl) = ctrl_opt {
+            return ctrl.set_target_hover(x, y, measure);
+        }
         let target = self.hit_test(x, y);
-        self.set_inspect_highlight(target)
+        let selected = self.core.lock().unwrap().inspect_state().selected;
+        self.set_inspect_state(zenafx_render::core::InspectOverlayState {
+            hovered: target,
+            selected,
+            measure,
+        })
     }
 
     fn inspect_click(&mut self, x: f32, y: f32) -> Option<String> {
-        let target = self.hit_test(x, y)?;
-        self.set_inspect_highlight(Some(target));
+        let target = {
+            let ctrl_opt = self.devtools.lock().unwrap().clone();
+            if let Some(ctrl) = ctrl_opt {
+                ctrl.click_target(x, y)
+            } else {
+                let target = self.hit_test(x, y);
+                if let Some(tid) = target {
+                    let measure = self.core.lock().unwrap().inspect_state().measure;
+                    self.set_inspect_state(zenafx_render::core::InspectOverlayState {
+                        hovered: Some(tid),
+                        selected: Some(tid),
+                        measure,
+                    });
+                }
+                target
+            }
+        }?;
         self.format_inspect_node(target)
     }
 
     fn clear_inspect(&mut self) -> bool {
-        self.set_inspect_highlight(None)
+        let changed = self.set_inspect_state(zenafx_render::core::InspectOverlayState::default());
+        if let Some(ctrl) = self.devtools.lock().unwrap().as_ref() {
+            ctrl.inspect_enabled.store(false, Ordering::Relaxed);
+            ctrl.measure_enabled.store(false, Ordering::Relaxed);
+            ctrl.notify_state(false);
+        }
+        changed
+    }
+
+    fn set_inspect_mode(&mut self, enabled: bool, measure: bool) {
+        let ctrl = self.devtools_controller();
+        ctrl.set_inspect_mode(enabled, measure);
+    }
+
+    fn is_inspect_enabled(&self) -> bool {
+        self.devtools
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|c| c.inspect_enabled.load(Ordering::Relaxed))
+    }
+
+    fn record_frame_telemetry(
+        &self,
+        frame_index: u64,
+        width: u32,
+        height: u32,
+        scale: f32,
+        raster_us: u64,
+        present_us: u64,
+        dirty_rects: usize,
+        scroll_blits: usize,
+        cache_hits: u64,
+    ) {
+        let cur_writes = self.writes.load(Ordering::Relaxed);
+        let prev_writes = self.last_notified_writes.swap(cur_writes, Ordering::Relaxed);
+        if let Some(ctrl) = self.devtools.lock().unwrap().as_ref() {
+            let style_us = self.platform.lock().unwrap().take_style_us();
+            ctrl.update_telemetry(devtools::ViewportTelemetry {
+                width,
+                height,
+                scale,
+                frame_index,
+                guest_us: 0,
+                style_us,
+                raster_us,
+                present_us,
+                dirty_rects: dirty_rects as u32,
+                scroll_blits: scroll_blits as u32,
+                paint_cache_hits: cache_hits,
+            });
+            if cur_writes != prev_writes {
+                ctrl.notify_state(true);
+            }
+        }
+    }
+
+    fn open_devtools(
+        &mut self,
+        devtools_path: &Path,
+        dock_mode: devtools::DevToolsDockMode,
+    ) -> Result<Option<Box<dyn Scene>>> {
+        let ctrl = self.devtools_controller();
+        ctrl.set_dock_mode(dock_mode);
+        let engine = engine(false)?;
+        let scene = GuestScene::load_devtools(&engine, devtools_path, ctrl)?;
+        Ok(Some(Box::new(scene)))
+    }
+
+    fn devtools_dock_mode(&self) -> devtools::DevToolsDockMode {
+        self.devtools
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.get_dock_mode())
+            .unwrap_or(devtools::DevToolsDockMode::Right)
+    }
+
+    fn set_devtools_host_relayout(&mut self, cb: Box<dyn Fn() + Send + Sync>) {
+        self.devtools_controller().set_host_relayout(cb);
     }
 
     fn a11y_snapshot(&self, window_title: &str) -> Option<crate::ui::a11y::A11ySnapshot> {

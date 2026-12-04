@@ -11,7 +11,7 @@ use std::alloc::{Layout, alloc as rust_alloc, dealloc as rust_dealloc};
 use std::cell::RefCell;
 use std::fmt::Write as _;
 
-use zenafx_render::core::{RenderCore, RenderNodeInspect};
+use zenafx_render::core::{InspectOverlayState, RenderCore, RenderNodeInspect};
 use zenafx_render::demo::{self, FlatScene};
 use zenafx_render::events::{KeyDefault, Modifiers, PointerInput};
 use zenafx_render::paint::Painter;
@@ -685,6 +685,149 @@ pub extern "C" fn core_hit_test(handle: u32, x: f32, y: f32) -> u32 {
         }
     })
     .unwrap_or(0)
+}
+
+/// Update the DevTools inspect highlight and measurement guide state.
+/// Returns whether `core.dirty` is set.
+#[unsafe(no_mangle)]
+pub extern "C" fn core_set_inspect_state(
+    handle: u32,
+    has_hovered: u32,
+    hovered_id: u32,
+    has_selected: u32,
+    selected_id: u32,
+    measure: u32,
+) -> u32 {
+    with_engine(handle, |eng| {
+        let state = InspectOverlayState {
+            hovered: (has_hovered != 0).then_some(hovered_id),
+            selected: (has_selected != 0).then_some(selected_id),
+            measure: measure != 0,
+        };
+        eng.core.set_inspect_state(state);
+        u32::from(eng.core.dirty)
+    })
+    .unwrap_or(0)
+}
+
+/// Encode the latest rasterized frame (or cropped to `node_id` bounds when
+/// `has_node != 0`) as RGBA8 PNG bytes written into `out_buf`. Returns byte
+/// length (`0` on failure).
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_capture_screenshot_png(
+    handle: u32,
+    has_node: u32,
+    node_id: u32,
+    scale: f32,
+) -> u32 {
+    with_engine(handle, |eng| {
+        let crop = if has_node != 0 {
+            match eng.core.inspect_node(node_id).and_then(|n| n.bounds) {
+                Some(b) => Some(b),
+                None => {
+                    eng.out_buf.clear();
+                    return 0;
+                }
+            }
+        } else {
+            None
+        };
+        match eng.painter.to_png(crop, scale) {
+            Ok(bytes) => {
+                let len = bytes.len() as u32;
+                eng.out_buf = bytes;
+                len
+            }
+            Err(_) => {
+                eng.out_buf.clear();
+                0
+            }
+        }
+    })
+    .unwrap_or(0)
+}
+
+/// Serialize full box-model, layout, interaction, accessibility, and frame
+/// statistics into `out_buf` as JSON.
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_inspect_tree_json(handle: u32) -> u32 {
+    with_engine(handle, |eng| {
+        let nodes = eng.core.inspect_tree();
+        let state = eng.core.inspect_state();
+        let stats = eng.core.last_draw_stats();
+        let (pw, ph) = eng.painter.size();
+        let mut s = String::from("{\"width\":");
+        let _ = write!(
+            s,
+            "{pw},\"height\":{ph},\"focusedNode\":{},\"selectedNode\":{},\"hoveredNode\":{},\"measure\":{},\"stats\":{{\"totalNodes\":{},\"visibleNodes\":{},\"quads\":{},\"glyphRuns\":{},\"solves\":{},\"layoutMs\":{},\"displayListMs\":{},\"dirtyRects\":{},\"scrollBlits\":{},\"paintCacheHits\":{}}},\"nodes\":[",
+            opt_u32_json(eng.core.focused()),
+            opt_u32_json(state.selected),
+            opt_u32_json(state.hovered),
+            state.measure,
+            stats.total_nodes,
+            stats.visible_nodes,
+            stats.quads,
+            stats.glyph_runs,
+            eng.core.solves,
+            (stats.solve_us as f64) / 1000.0,
+            (stats.display_list_us as f64) / 1000.0,
+            eng.painter.last_dirty_rects(),
+            eng.painter.last_scroll_blits(),
+            eng.painter.cache_hits(),
+        );
+        for (i, n) in nodes.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            let _ = write!(
+                s,
+                "{{\"id\":{},\"parent\":{},\"kind\":",
+                n.id,
+                opt_u32_json(n.parent),
+            );
+            push_json_str(&mut s, n.kind);
+            s.push_str(",\"bounds\":");
+            match n.bounds {
+                Some(b) if b.x.is_finite() && b.y.is_finite() => {
+                    let _ = write!(
+                        s,
+                        "{{\"x\":{},\"y\":{},\"width\":{},\"height\":{}}}",
+                        b.x, b.y, b.width, b.height
+                    );
+                }
+                _ => s.push_str("null"),
+            }
+            let _ = write!(
+                s,
+                ",\"padding\":{{\"top\":{},\"right\":{},\"bottom\":{},\"left\":{}}},\"margin\":{{\"top\":{},\"right\":{},\"bottom\":{},\"left\":{}}},\"hovered\":{},\"pressed\":{},\"focused\":{},\"spilled\":{},\"text\":",
+                n.padding.top,
+                n.padding.right,
+                n.padding.bottom,
+                n.padding.left,
+                n.margin.top,
+                n.margin.right,
+                n.margin.bottom,
+                n.margin.left,
+                n.hovered,
+                n.pressed,
+                n.focused,
+                n.spilled,
+            );
+            push_opt_json_str(&mut s, n.text.as_deref());
+            s.push('}');
+        }
+        s.push_str("]}");
+        eng.out_buf = s.into_bytes();
+        eng.out_buf.len() as u32
+    })
+    .unwrap_or(0)
+}
+
+fn opt_u32_json(v: Option<u32>) -> String {
+    match v {
+        Some(id) => id.to_string(),
+        None => "null".to_owned(),
+    }
 }
 
 /// Scroll any scrollable ancestors of `id` so its bounds are visible.

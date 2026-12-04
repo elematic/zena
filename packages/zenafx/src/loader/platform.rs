@@ -10,6 +10,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::{Result, anyhow};
 use wasmtime::component::{Component, ComponentType, Instance, Lift, Linker, Lower, TypedFunc};
@@ -74,6 +75,89 @@ pub struct OverlayDismissEvent {
 pub struct BindingUpdate {
     pub binding: u32,
     pub value: BindingValue,
+}
+
+/// One declaration inside an inspected rule or inline declaration list.
+#[derive(Clone, Debug, PartialEq, ComponentType, Lift)]
+#[component(record)]
+pub struct PlatformInspectDecl {
+    pub property: String,
+    pub value: String,
+    #[component(name = "is-default")]
+    pub is_default: bool,
+}
+
+/// One matched stylesheet rule returned by `platform.inspect-styles`.
+#[derive(Clone, Debug, PartialEq, ComponentType, Lift)]
+#[component(record)]
+pub struct PlatformInspectMatchedRule {
+    #[component(name = "stylesheet-id")]
+    pub stylesheet_id: u32,
+    pub reach: String,
+    #[component(name = "rule-index")]
+    pub rule_index: u32,
+    pub condition: String,
+    pub declarations: Vec<PlatformInspectDecl>,
+}
+
+/// One resolved property with its override origin returned by `platform.inspect-styles`.
+#[derive(Clone, Debug, PartialEq, ComponentType, Lift)]
+#[component(record)]
+pub struct PlatformInspectProperty {
+    pub property: String,
+    pub value: String,
+    pub origin: String,
+    #[component(name = "is-default")]
+    pub is_default: bool,
+    pub inherits: bool,
+}
+
+/// One active flag returned by `platform.inspect-styles`.
+#[derive(Clone, Debug, PartialEq, ComponentType, Lift)]
+#[component(record)]
+pub struct PlatformInspectFlag {
+    pub name: String,
+    pub value: bool,
+}
+
+/// One numeric attribute returned by `platform.inspect-styles`.
+#[derive(Clone, Debug, PartialEq, ComponentType, Lift)]
+#[component(record)]
+pub struct PlatformInspectNumber {
+    pub name: String,
+    pub value: f32,
+}
+
+/// Logical hierarchy, matched rules, resolved properties, and active attributes
+/// for a node in `zenafx:platform/runtime`.
+#[derive(Clone, Debug, PartialEq, ComponentType, Lift)]
+#[component(record)]
+pub struct PlatformInspectNodeStyles {
+    #[component(name = "logical-id")]
+    pub logical_id: u32,
+    #[component(name = "render-id")]
+    pub render_id: u32,
+    #[component(name = "logical-parent")]
+    pub logical_parent: Option<u32>,
+    #[component(name = "logical-children")]
+    pub logical_children: Vec<u32>,
+    #[component(name = "is-slot")]
+    pub is_slot: bool,
+    #[component(name = "interior-owner")]
+    pub interior_owner: Option<u32>,
+    #[component(name = "scope-owner")]
+    pub scope_owner: Option<u32>,
+    #[component(name = "attached-stylesheets")]
+    pub attached_stylesheets: Vec<u32>,
+    #[component(name = "matched-rules")]
+    pub matched_rules: Vec<PlatformInspectMatchedRule>,
+    #[component(name = "inline-declarations")]
+    pub inline_declarations: Vec<PlatformInspectDecl>,
+    #[component(name = "resolved-properties")]
+    pub resolved_properties: Vec<PlatformInspectProperty>,
+    #[component(name = "active-flags")]
+    pub active_flags: Vec<PlatformInspectFlag>,
+    pub numbers: Vec<PlatformInspectNumber>,
 }
 
 /// A template, the first time it is used (`zenafx:host/scene` and
@@ -307,6 +391,9 @@ pub struct PlatformRuntime {
     f_text_range_rects: TypedFunc<(u32, u32, u32, u32), (Vec<Rect>,)>,
     f_text_move_line: TypedFunc<(u32, u32, u32, i32, Option<f32>), (u32,)>,
     f_text_word_bounds: TypedFunc<(u32, u32, u32), (TextRange,)>,
+    f_inspect_styles: TypedFunc<(u32, bool), (Option<PlatformInspectNodeStyles>,)>,
+    f_logical_id_for_render: TypedFunc<(u32,), (Option<u32>,)>,
+    last_style_us: u64,
 }
 
 fn export_func<Params, Results>(
@@ -447,6 +534,9 @@ impl PlatformRuntime {
         let f_text_range_rects = export_func(&instance, &mut store, &iface, "text-range-rects")?;
         let f_text_move_line = export_func(&instance, &mut store, &iface, "text-move-line")?;
         let f_text_word_bounds = export_func(&instance, &mut store, &iface, "text-word-bounds")?;
+        let f_inspect_styles = export_func(&instance, &mut store, &iface, "inspect-styles")?;
+        let f_logical_id_for_render =
+            export_func(&instance, &mut store, &iface, "logical-id-for-render")?;
 
         let mut rt = Self {
             store,
@@ -500,6 +590,9 @@ impl PlatformRuntime {
             f_text_range_rects,
             f_text_move_line,
             f_text_word_bounds,
+            f_inspect_styles,
+            f_logical_id_for_render,
+            last_style_us: 0,
         };
         let initial_env = rt.core.lock().unwrap().env();
         let _ = rt.on_core_events(vec![CoreEvent::EnvChanged(initial_env)]);
@@ -535,7 +628,9 @@ impl PlatformRuntime {
         template: TemplateRef,
         updates: Vec<BindingUpdate>,
     ) -> Result<()> {
+        let t0 = Instant::now();
         self.f_render.call(&mut self.store, (id, template, updates))?;
+        self.last_style_us = self.last_style_us.saturating_add(t0.elapsed().as_micros() as u64);
         Ok(())
     }
 
@@ -873,6 +968,30 @@ impl PlatformRuntime {
         Ok(range)
     }
 
+    pub fn inspect_styles(
+        &mut self,
+        id: u32,
+        by_logical: bool,
+    ) -> Result<Option<PlatformInspectNodeStyles>> {
+        let (res,) = self.f_inspect_styles.call(&mut self.store, (id, by_logical))?;
+        Ok(res)
+    }
+
+    pub fn logical_id_for_render(&mut self, render_id: u32) -> Result<Option<u32>> {
+        let (res,) = self
+            .f_logical_id_for_render
+            .call(&mut self.store, (render_id,))?;
+        Ok(res)
+    }
+
+    pub fn last_style_us(&self) -> u64 {
+        self.last_style_us
+    }
+
+    pub fn take_style_us(&mut self) -> u64 {
+        std::mem::take(&mut self.last_style_us)
+    }
+
     /// Solve and draw one frame in [`RenderCore`], flushing any watched core
     /// events into the platform component and returning any `enter`/`leave`
     /// deliveries owed because layout moved nodes under a stationary pointer.
@@ -886,11 +1005,16 @@ impl PlatformRuntime {
             let pos = core.pointer_pos();
             (cmds, events, draw_hover, pos)
         };
-        if !events.is_empty() && self.on_core_events(events)? {
-            let mut core = self.core.lock().unwrap();
-            let mut text = self.text.lock().unwrap();
-            cmds = core.draw(available, &mut text);
-            let _ = core.take_events();
+        if !events.is_empty() {
+            let t0 = Instant::now();
+            let restyled = self.on_core_events(events)?;
+            self.last_style_us = self.last_style_us.saturating_add(t0.elapsed().as_micros() as u64);
+            if restyled {
+                let mut core = self.core.lock().unwrap();
+                let mut text = self.text.lock().unwrap();
+                cmds = core.draw(available, &mut text);
+                let _ = core.take_events();
+            }
         }
         let owed = match draw_hover {
             Some(under) => {

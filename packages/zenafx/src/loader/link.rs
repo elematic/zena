@@ -16,6 +16,7 @@ use zena_runtime::{DirMapping, Grant};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::devtools::{DevToolsDockMode, DevToolsHost};
 use super::listeners::{DeliveryRecord, HostReply, KeyDeliveryRecord, Listeners, Replies};
 use super::platform::{
     BindingUpdate, PlatformOverlayAnchor, PlatformOverlaySpec, PlatformRuntime, TemplateRef,
@@ -158,6 +159,9 @@ pub struct UiHostState {
     /// Optional browser navigation host, bound only for the browser chrome
     /// component.
     pub browser: Option<Arc<dyn BrowserHost>>,
+    /// Optional DevTools inspection host, bound only for `devtools.wasm` and
+    /// in-process `zfx --test` suites.
+    pub devtools: Option<Arc<dyn DevToolsHost>>,
     /// How many times any component has written the tree (`render`,
     /// `content`, or `set-slot`).
     pub writes: Arc<AtomicU32>,
@@ -203,6 +207,7 @@ impl UiHostState {
             instance_id: 1,
             root_node,
             browser: None,
+            devtools: None,
             writes: Arc::new(AtomicU32::new(0)),
             guest_entries: Arc::new(AtomicU32::new(0)),
             ready: Arc::new(AtomicBool::new(false)),
@@ -236,6 +241,7 @@ impl UiHostState {
             instance_id,
             root_node,
             browser,
+            devtools: None,
             writes,
             guest_entries,
             ready: Arc::new(AtomicBool::new(false)),
@@ -245,6 +251,12 @@ impl UiHostState {
             replies: Replies::default(),
             runtime,
         }
+    }
+
+    /// Attach a [`DevToolsHost`] capability to this host state.
+    pub fn with_devtools(mut self, host: Arc<dyn DevToolsHost>) -> Self {
+        self.devtools = Some(host);
+        self
     }
 
     /// Namespace a guest-chosen template or stylesheet ID by this component
@@ -1072,5 +1084,139 @@ pub fn add_browser_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
             Ok((res,))
         },
     )?;
+    Ok(())
+}
+
+/// Bind `zenafx:host/devtools@0.1.0` on `linker`.
+///
+/// Granted only to the DevTools component and in-process `zfx --test`
+/// components, never to ordinary application components.
+pub fn add_devtools_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
+    let mut dt = linker.instance("zenafx:host/devtools@0.1.0")?;
+
+    let host_from = |data: &UiHostState| -> wasmtime::Result<Arc<dyn DevToolsHost>> {
+        data.devtools
+            .clone()
+            .ok_or_else(|| wasmtime::Error::msg("devtools capability not granted"))
+    };
+
+    dt.func_wrap(
+        "inspect-tree",
+        move |caller: StoreContextMut<'_, UiHostState>, (): ()| {
+            let host = host_from(caller.data())?;
+            Ok((host.inspect_tree(),))
+        },
+    )?;
+
+    dt.func_wrap(
+        "inspect-node",
+        move |caller: StoreContextMut<'_, UiHostState>, (id,): (u32,)| {
+            let host = host_from(caller.data())?;
+            Ok((host.inspect_node(id),))
+        },
+    )?;
+
+    dt.func_wrap(
+        "frame-stats",
+        move |caller: StoreContextMut<'_, UiHostState>, (): ()| {
+            let host = host_from(caller.data())?;
+            Ok((host.frame_stats(),))
+        },
+    )?;
+
+    dt.func_wrap(
+        "set-inspect-mode",
+        move |caller: StoreContextMut<'_, UiHostState>, (enabled, measure): (bool, bool)| {
+            let host = host_from(caller.data())?;
+            host.set_inspect_mode(enabled, measure);
+            Ok(())
+        },
+    )?;
+
+    dt.func_wrap(
+        "pick-node",
+        move |caller: StoreContextMut<'_, UiHostState>, (x, y): (f32, f32)| {
+            let host = host_from(caller.data())?;
+            Ok((host.pick_node(x, y),))
+        },
+    )?;
+
+    dt.func_wrap(
+        "select-node",
+        move |caller: StoreContextMut<'_, UiHostState>, (id,): (Option<u32>,)| {
+            let host = host_from(caller.data())?;
+            host.select_node(id);
+            Ok(())
+        },
+    )?;
+
+    dt.func_wrap(
+        "hover-node",
+        move |caller: StoreContextMut<'_, UiHostState>, (id,): (Option<u32>,)| {
+            let host = host_from(caller.data())?;
+            host.hover_node(id);
+            Ok(())
+        },
+    )?;
+
+    dt.func_wrap(
+        "selected-node",
+        move |caller: StoreContextMut<'_, UiHostState>, (): ()| {
+            let host = host_from(caller.data())?;
+            Ok((host.selected_node(),))
+        },
+    )?;
+
+    dt.func_wrap(
+        "hovered-node",
+        move |caller: StoreContextMut<'_, UiHostState>, (): ()| {
+            let host = host_from(caller.data())?;
+            Ok((host.hovered_node(),))
+        },
+    )?;
+
+    dt.func_wrap(
+        "focus-node",
+        move |caller: StoreContextMut<'_, UiHostState>, (id,): (u32,)| {
+            let host = host_from(caller.data())?;
+            Ok((host.focus_node(id),))
+        },
+    )?;
+
+    dt.func_wrap(
+        "watch-inspect",
+        move |caller: StoreContextMut<'_, UiHostState>, (): ()| {
+            let host = host_from(caller.data())?;
+            let stream = host.watch_inspect_in_store(caller)?;
+            Ok((stream,))
+        },
+    )?;
+
+    dt.func_wrap(
+        "set-dock-mode",
+        move |caller: StoreContextMut<'_, UiHostState>, (mode,): (DevToolsDockMode,)| {
+            let host = host_from(caller.data())?;
+            host.set_dock_mode(mode);
+            Ok(())
+        },
+    )?;
+
+    dt.func_wrap(
+        "get-dock-mode",
+        move |caller: StoreContextMut<'_, UiHostState>, (): ()| {
+            let host = host_from(caller.data())?;
+            Ok((host.get_dock_mode(),))
+        },
+    )?;
+
+    dt.func_wrap(
+        "capture-screenshot",
+        move |caller: StoreContextMut<'_, UiHostState>,
+              (node_id, path): (Option<u32>, Option<String>)| {
+            let host = host_from(caller.data())?;
+            Ok((host.capture_screenshot(node_id, path.as_deref()),))
+        },
+    )?;
+
     Ok(())
 }
