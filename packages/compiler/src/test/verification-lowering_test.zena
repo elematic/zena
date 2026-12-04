@@ -9,14 +9,14 @@ import { suite, test } from 'zena:test';
 import { equal, isTrue, isFalse } from 'zena:assert';
 import { compileForVerification, LibraryRoots } from '../lib/codegen/verification.zena';
 import {
-  IrBody, IrCallSite, IrClauseCheck, IrEqualitySite, IrMemberSite, IrOp, IrRecordReadSite,
-  IrRefFunc, IrTypeTestSite, LoweredBodySink,
+  IrBody, IrCallSite, IrClauseCheck, IrEqualitySite, IrInterfaceCallSite, IrMemberSite, IrOp,
+  IrRecordReadSite, IrRefFunc, IrTypeTestSite, LoweredBodySink,
 } from '../lib/codegen/ir/ir.zena';
 import { HashMap, HashSet } from 'zena:collections';
 import { growable } from 'zena:core';
 import { WasmFunction } from '../lib/codegen/wasm-module.zena';
 import {
-  BinaryExpression, ContractClause, ContractKind, ContractMode,
+  BinaryExpression, ContractClause, ContractKind, ContractMode, MethodSignature,
 } from '../lib/ast.zena';
 import { Program, CompilationUnit } from '../lib/program.zena';
 import { makeStdlibCompiler, PlainHost, errorDiagnostics, stdlibRoot } from './test-utils.zena';
@@ -371,6 +371,10 @@ export function feeOf(entry: {amount: i32, fee: i32}): i32 {
   return fee;
 }
 
+export function nicknameThrough(named: Named): String {
+  return named.nickname();
+}
+
 export function deposit(account: Account, amount: i32): void {
   account.balance = account.balance + amount;
 }
@@ -433,6 +437,38 @@ function expectTypeTestShape(body: IrBody, site: IrTypeTestSite) {
     for (let operand in operandsOf(body, inst)) {
       if (operand >= site.first && operand <= site.last) {
         equal(operand, site.result, `instruction ${inst} reads a value inside the test`);
+      }
+    }
+  }
+}
+
+/** Each call through an interface recorded in `body`, as `call Named.nickname`. */
+function interfaceCallsOf(body: IrBody) {
+  let calls = new Array<String>();
+  for (let site in sourcesOf(body).interfaceCalls) {
+    calls.push(`call ${site.interfaceType.name}.${site.key}`);
+  }
+  return calls;
+}
+
+/**
+ * Asserts what `IrInterfaceCallSite` promises: the receiver and the
+ * arguments are made before the call, and of the values its
+ * instructions define, only its results are read after them.
+ */
+function expectInterfaceCallShape(body: IrBody, site: IrInterfaceCallSite) {
+  isTrue(site.receiver < site.first, 'the receiver is made before the call');
+  for (let arg in site.args) {
+    isTrue(arg < site.first, 'the arguments are made before the call');
+  }
+  for (let result in site.results) {
+    isTrue(site.first <= result && result <= site.last, "a call's results are made by the call");
+  }
+  for (var inst = site.last + 1; inst < body.instCount(); inst += 1) {
+    for (let operand in operandsOf(body, inst)) {
+      if (operand >= site.first && operand <= site.last) {
+        isTrue(site.results.contains(operand),
+            `instruction ${inst} reads a value inside the call`);
       }
     }
   }
@@ -588,6 +624,11 @@ function outsideSites(body: IrBody) {
         inside = true;
       }
     }
+    for (let site in sources.interfaceCalls) {
+      if (inst >= site.first && inst <= site.last) {
+        inside = true;
+      }
+    }
     if (!inside) {
       outside.push(inst);
     }
@@ -656,6 +697,17 @@ function expectSameOutsideSites(name: String, a: IrBody, b: IrBody) {
   equal(readsA.length, readsB.length, `${name}: record reads`);
   for (var index = 0; index < readsA.length; index += 1) {
     toB[readsA[index].result] = readsB[index].result;
+  }
+  let viaA = sourcesOf(a).interfaceCalls;
+  let viaB = sourcesOf(b).interfaceCalls;
+  equal(viaA.length, viaB.length, `${name}: interface calls`);
+  for (var index = 0; index < viaA.length; index += 1) {
+    let resultsA = viaA[index].results;
+    let resultsB = viaB[index].results;
+    equal(resultsA.length, resultsB.length, `${name}: an interface call's results`);
+    for (var result = 0; result < resultsA.length; result += 1) {
+      toB[resultsA[result]] = resultsB[result];
+    }
   }
   let outsideA = outsideSites(a);
   let outsideB = outsideSites(b);
@@ -1443,6 +1495,19 @@ export function run(): i32 {
       let body = collector.only(name);
       equal(joined(recordReadsOf(body)), read, name);
       expectRecordReadShape(body, sourcesOf(body).recordReads[0]);
+    }
+  });
+
+  test('records each call through an interface with its declaration', async () => {
+    let collector = await loweredPackage(bankSource);
+    // A call on a value held as `Named`, and one on a value narrowed to it.
+    for (let name in ['nicknameThrough', 'nicknameOf']) {
+      let body = collector.only(name);
+      equal(joined(interfaceCallsOf(body)), 'call Named.nickname', name);
+      let site = sourcesOf(body).interfaceCalls[0];
+      expectInterfaceCallShape(body, site);
+      isTrue(site.declaration is MethodSignature, `${name}: the call names its declaration`);
+      equal(site.results.length, 1);
     }
   });
 
