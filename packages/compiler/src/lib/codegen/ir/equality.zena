@@ -34,7 +34,7 @@ import { IrBody, IrOp, IrRefField, IrRefFunc } from './ir.zena';
 import { existentialHash, existentialUnderlying } from './existential.zena';
 import { lowerExpr } from './lowering.zena';
 import {
-  LoweringContext, ZirUnsupported, noValues, oneValue, twoValues,
+  LoweringContext, StandInAbandon, ZirUnsupported, noValues, oneValue, twoValues,
 } from './lowering-context.zena';
 
 /** Bail with the lowering-side message shape (reason @function). */
@@ -1800,6 +1800,11 @@ function hashClassValue(cx: LoweringContext, ctV: ClassType, v: i32): i32 {
   }
   let ci = if (let (true, info) = cx.wasm.classInfos.get(getClassKey(ctV))) info else null;
   if (resolvedOpt == null || ci == null) {
+    if (cx.isStandIn(ctV)) {
+      // `hash` takes any class, and lowers only for one with a
+      // `hashCode`, which a class argument may have.
+      throw new StandInAbandon('hash without hashCode');
+    }
     bail(cx, 'hash operand type');
   }
   if (cx.vtableSlotIndex(ci, 'hashCode') < 0) {

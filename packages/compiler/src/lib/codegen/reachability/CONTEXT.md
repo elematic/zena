@@ -314,6 +314,24 @@ after slot pruning, lays out `TypeInfo`, `VTableBase`, `Object` and
 initializers' `global.get`s point backwards. A program that tests no
 interface emits none of it. See `docs/design/interface-type-tests.md`.
 
+## A Library Compile Declares Stand-ins
+
+The verifier's compile of a package (`libraryRoots`) lowers each public
+generic at a **stand-in** for each type parameter: an abstract class
+that extends the parameter's class bound, which no library declares
+and no code constructs (docs/design/library-proofs.md, "Stand-in type
+arguments"). RTA finds every class through its declaration
+(`classDecls`, `classModels`, `getClassDeclType`), so a `ClassType`
+with no declaration traps the first time a member of it is reached.
+`#declareStandIns` therefore writes one: an empty `ClassDeclaration`
+with node and symbol ids from a range of its own, typed through
+`cha.classDeclTypeCache` and registered by `#registerDeclaredClass`,
+the method Pass 0 registers a library's classes with. The model is
+never written to. It runs before Pass 0, so a stand-in is laid out as
+any class is; `#rootGenericFunction` and `#rootClass` then root the
+public generics at the stand-ins, and `WasmModule.standIns` tells
+lowering which bodies are lowered at one.
+
 ## Code Generation Pipeline Integration
 
 The reachability pass is run in [module-generator.zena](../module-generator.zena):

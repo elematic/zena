@@ -6,10 +6,10 @@ import {
 import { SemanticModel, SymbolDependencies, memberKeyOf } from '../../semantic-model.zena';
 import {
   Type, ClassType, InterfaceType, FunctionType, TypeId, makeTypeIdGenerator, TypeParameterType, MethodInfo, FieldInfo, isVoidOrNeverType, UnionType, TupleType, InlineTupleType, InlineParamType, InlineRecordType, ArrayType, RecordType, TypeAliasType, EnumType, TypeListTable, baseType, releaseMemberOf, isReleaseMemberName, hasReleaseMember, synthesizedRelease,
-  ownershipHandleOf, OwnershipHandle, soleNonNullMember, MemberTable,
+  ownershipHandleOf, OwnershipHandle, soleNonNullMember, MemberTable, instantiateClassType,
 } from '../../types.zena';
 import {
-  Node, ClassDeclaration, InterfaceDeclaration, MixinDeclaration, MethodDefinition, AccessorDeclaration, FieldDefinition, VariableDeclaration, FunctionDeclaration, DeclareFunction, ImportDeclaration, IdentifierPattern, FunctionExpression, SealedVariant, SourceLocation, Module, Identifier, SymbolPropertyName, MemberExpression, CallExpression, ExportAllDeclaration, ExportFromDeclaration, IdGenerator, ShieldedStatement, TryExpression, MethodSignature, ContractClause,
+  Node, ClassDeclaration, InterfaceDeclaration, MixinDeclaration, MethodDefinition, AccessorDeclaration, FieldDefinition, VariableDeclaration, FunctionDeclaration, DeclareFunction, ImportDeclaration, IdentifierPattern, FunctionExpression, SealedVariant, SourceLocation, Module, Identifier, SymbolPropertyName, MemberExpression, CallExpression, ExportAllDeclaration, ExportFromDeclaration, IdGenerator, ShieldedStatement, TryExpression, MethodSignature, ContractClause, makeNodeIdGenerator,
 } from '../../ast.zena';
 import { capturedInCell } from '../../analysis/capture.zena';
 import { Set, HashMap, HashSet } from 'zena:collections';
@@ -21,7 +21,7 @@ import {
 import {
   allClassMembers, classHasActiveMemberInCodegen, classMemberNodeIsActiveInCodegen, typeToValType, getClosureStruct, getInterfaceMemberSignature, interfaceMethodOverloads, pushInterfaceMethodSlots, interfaceSlotOverload, interfaceOverloadSignature, InterfaceSlotOverload, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClassTypeParameters, scopedFieldTypesAt, getInterfaceTypeParameters, getCellStruct, substituteTypeParamsInClassContext, getGenericInterfaceMemberSignature, getGenericInterfaceMethodType, substituteThisTypeInCodegen, getNonNullableType, findImplementedInterfaceType,
 } from '../type-mapping.zena';
-import { SymbolId, Symbol, noSymbolId } from '../../scope/symbol.zena';
+import { SymbolId, Symbol, noSymbolId, makeSymbolIdGenerator } from '../../scope/symbol.zena';
 import {
   ValType, ValTypeVoid, ValTypeI32, ValTypeRefNull, ValTypeAnyRef, ValTypeRef, ValTypeStructRef, WasmType, ValTypeFuncRef, valTypeToOpcode, refTargetOf,
 } from '../wasm.zena';
@@ -45,6 +45,17 @@ import {
   hasAsyncMain
 } from '../../component-entry.zena';
 import { WellKnown, isWellKnown, wellKnownName } from '../../well-known.zena';
+
+/**
+ * A stand-in class of a library compile and the declaration the compile
+ * writes for it, in the model of the library whose generic it stands in
+ * for.
+ */
+type StandInDeclaration = {
+  declaration: ClassDeclaration,
+  standIn: ClassType,
+  model: SemanticModel,
+};
 
 /**
  * A class member that a dependency record names, and how far its
@@ -1204,9 +1215,64 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     this.layingOutUnemittedClass = savedLayingOut;
   }
 
+  /**
+   * Registers a declared class by its symbol, and an empty struct and
+   * vtable struct for it and each class above it, which layout fills in.
+   */
+  #registerDeclaredClass(id: SymbolId, classDecl: ClassDeclaration,
+      model: SemanticModel): void {
+    this.classDecls[id] = classDecl;
+    this.classModels[id] = model;
+    this.symbolIdToModel[id] = model;
+    this.symbolIdToDecl[id] = classDecl;
+
+    let rawClassType = this.getClassDeclType(classDecl, model);
+    if (rawClassType == null) { return; }
+    let classType = rawClassType;
+    if (isWellKnown(WellKnown.StringClass, classType.name,
+        classType.sourcePath)) {
+      this.wasm.stringClass = classType;
+    } else if (isWellKnown(WellKnown.TemplateStringsArrayClass,
+        classType.name, classType.sourcePath)) {
+      this.wasm.templateStringsArrayClass = classType;
+    } else if (isWellKnown(WellKnown.BigIntClass,
+        classType.name, classType.sourcePath)) {
+      this.wasm.bigIntClass = classType;
+    } else if (isWellKnown(WellKnown.ErrorClass, classType.name,
+        classType.sourcePath)) {
+      this.wasm.errorClass = classType;
+    }
+    var ctWalk: ClassType | null = classType;
+    while (ctWalk != null) {
+      let currCt = ctWalk;
+      let cKey = getClassKey(currCt);
+      if (!this.wasm.classInfos.has(cKey)) {
+        let emptyStruct = new WasmStruct(currCt.name, new Array<WasmField>());
+        emptyStruct.classType = currCt;
+        if (!currCt.isExtension) {
+          this.wasm.types.push(emptyStruct);
+        }
+        let info = new ClassCodegenInfo(emptyStruct);
+        this.wasm.classInfos[cKey] = info;
+
+        let emptyVTableStruct = new WasmStruct(currCt.name + "_VTable", new Array<WasmField>());
+        emptyVTableStruct.classType = currCt;
+        if (!currCt.isExtension) {
+          this.wasm.types.push(emptyVTableStruct);
+        }
+        info.vtableStructType = emptyVTableStruct;
+      }
+      ctWalk = currCt.superType;
+    }
+  }
+
 
   run(): void {
     let tInit = performance.start("codegen-discovery-init");
+    let libraryRoots = this.libraryRoots;
+    if (libraryRoots != null) {
+      this.#declareStandIns(libraryRoots);
+    }
     // Pass 0: Register empty structs for all declared classes & interfaces to prevent cyclic dependencies
     for (let unit in this.program.units) {
       let {model} = unit;
@@ -1268,51 +1334,8 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       let classKeys = model.classDeclarations.keys();
       for (let id in classKeys) {
         let classDecl = model.classDeclarations[id];
-        this.classDecls[id] = classDecl;
-        this.classModels[id] = model;
-        this.symbolIdToModel[id] = model;
-        this.symbolIdToDecl[id] = classDecl;
+        this.#registerDeclaredClass(id, classDecl, model);
 
-        let rawClassType = this.getClassDeclType(classDecl, model);
-        if (rawClassType != null) {
-          let classType = rawClassType;
-          if (isWellKnown(WellKnown.StringClass, classType.name,
-              classType.sourcePath)) {
-            this.wasm.stringClass = classType;
-          } else if (isWellKnown(WellKnown.TemplateStringsArrayClass,
-              classType.name, classType.sourcePath)) {
-            this.wasm.templateStringsArrayClass = classType;
-          } else if (isWellKnown(WellKnown.BigIntClass,
-              classType.name, classType.sourcePath)) {
-            this.wasm.bigIntClass = classType;
-          } else if (isWellKnown(WellKnown.ErrorClass, classType.name,
-              classType.sourcePath)) {
-            this.wasm.errorClass = classType;
-          }
-          var ctWalk: ClassType | null = classType;
-          while (ctWalk != null) {
-            let currCt = ctWalk;
-            let cKey = getClassKey(currCt);
-            if (!this.wasm.classInfos.has(cKey)) {
-              let emptyStruct = new WasmStruct(currCt.name, new Array<WasmField>());
-              emptyStruct.classType = currCt;
-              if (!currCt.isExtension) {
-                this.wasm.types.push(emptyStruct);
-              }
-              let info = new ClassCodegenInfo(emptyStruct);
-              this.wasm.classInfos[cKey] = info;
-              
-              let emptyVTableStruct = new WasmStruct(currCt.name + "_VTable", new Array<WasmField>());
-              emptyVTableStruct.classType = currCt;
-              if (!currCt.isExtension) {
-                this.wasm.types.push(emptyVTableStruct);
-              }
-              info.vtableStructType = emptyVTableStruct;
-            }
-            ctWalk = currCt.superType;
-          }
-        }
-        
         if (classDecl.isSealed && classDecl.sealedVariants != null) {
           let variants = classDecl.sealedVariants as GrowableArray<SealedVariant>;
           for (let variant in variants) {
@@ -1441,6 +1464,13 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         }
       }
     }
+    // A stand-in is declared by the compile rather than by a library,
+    // and registered as a library's classes are.
+    for (let {declaration, standIn, model} in this.#standInDeclarations) {
+      this.nodeIdToNode[declaration.id as i32] = declaration;
+      this.nodeIdToModel[declaration.id as i32] = model;
+      this.#registerDeclaredClass(standIn.symbolId, declaration, model);
+    }
 
     // The `$string*` four are host-interop exports letting an embedder
     // build and read a guest String. Creating them here rooted String's
@@ -1567,6 +1597,9 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
 
         if (isMain || isExported) {
           this.queueReferrer(new Referrer(true, id, -1, model, null, true));
+          if (isRootLibrary && this.wasm.genericFunctions.has(id)) {
+            this.#rootGenericFunction(id, model);
+          }
           // An export whose type mentions String is boundary evidence
           // that a String VALUE can exist: the host is entitled to
           // build one with $stringCreate and hand it in, even if the
@@ -5709,6 +5742,9 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         let {model} = declaring;
         if (model.globalDeclarations.has(target.id)) {
           this.queueReferrer(new Referrer(true, target.id, -1, model, null, true));
+          if (this.wasm.genericFunctions.has(target.id)) {
+            this.#rootGenericFunction(target.id, model);
+          }
         }
       }
     }
@@ -5726,20 +5762,159 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     }
   }
 
+  /** The stand-in for each type parameter of a library compile's own generics. */
+  #standIns = new HashMap<TypeParameterType, ClassType>();
+  /** The stand-ins' declarations, which the compile writes rather than a library. */
+  #standInDeclarations = new Array<StandInDeclaration>();
+  /**
+   * Ids for the stand-ins' declarations and symbols, from a range of
+   * their own: the parser counts from 1, the scope builder from 2^30 and
+   * the checker from 1.5 × 2^30.
+   */
+  #standInNodeIds = makeNodeIdGenerator(1879048192);
+  #standInSymbolIds = makeSymbolIdGenerator(1879048192);
+
+  /**
+   * Declares a stand-in for each type parameter of the generic classes
+   * and functions of a library compile's own libraries
+   * (library-proofs.md, "Stand-in type arguments"). It runs before Pass 0
+   * registers the declared classes, so that a stand-in is laid out as
+   * they are. Which generics are roots is decided later; a stand-in that
+   * no root uses is an empty class nothing reaches.
+   */
+  #declareStandIns(roots: LibraryRoots): void {
+    for (let unit in this.program.units) {
+      if (!roots.isOwn(unit.ast.path)) { continue; }
+      let {model} = unit;
+      for (let stmt in unit.ast.body) {
+        if (stmt is ClassDeclaration) {
+          let declared = this.getClassDeclType(stmt, model);
+          if (declared != null) {
+            this.#declareStandInsFor(declared.typeParameters, model);
+          }
+        }
+      }
+      for (let {key, value} in model.globalDeclarations) {
+        let func = if (value is FunctionDeclaration) {
+          value.func as Node
+        } else if (value is VariableDeclaration) {
+          value.init as Node
+        } else {
+          null
+        };
+        if (!(func is FunctionExpression)) { continue; }
+        let {typeParameters} = func;
+        if (typeParameters == null || typeParameters.length == 0) { continue; }
+        // The checked signature has the parameters' types, and a library
+        // whose bodies wait to be reached has not checked it yet.
+        let deferred = model.deferredBodies;
+        if (deferred != null) {
+          deferred.checkGlobalBody(key);
+        }
+        let declared = model.getNodeType(func);
+        if (declared is FunctionType) {
+          this.#declareStandInsFor(declared.typeParameters, model);
+        }
+      }
+    }
+  }
+
+  /**
+   * Declares a stand-in for each of `params`, unless one of them cannot
+   * have one. A stand-in is an abstract class that no code constructs,
+   * which extends the parameter's class bound, if it has one, and is
+   * declared in no library, so every operation a body does on it is
+   * open. A parameter bound by a closed class has none, since every
+   * class a client can pass is one the compile has, and one bound by an
+   * interface waits for interface stand-ins.
+   */
+  #declareStandInsFor(params: Array<TypeParameterType> | null,
+      model: SemanticModel): void {
+    let openWorld = this.wasm.openWorld;
+    if (params == null || openWorld == null) { return; }
+    for (let param in params) {
+      let bound = param.constraint;
+      if (bound != null && !(bound is ClassType && openWorld.isOpenClass(bound))) {
+        return;
+      }
+    }
+    let standIns = new Array<Type>();
+    for (let param in params) {
+      let standIn = new ClassType(this.typeIdGenerator.next(),
+          this.#standInSymbolIds.next(), `${param.name}$standIn`);
+      standIn.isAbstract = true;
+      this.#standIns[param] = standIn;
+      this.wasm.standIns.add(standIn);
+      standIns.push(standIn);
+    }
+    for (let i in 0..params.length) {
+      let standIn = standIns[i] as ClassType;
+      // A bound can name the parameters (`T extends Node<T>`).
+      let bound = params[i].constraint;
+      if (bound is ClassType) {
+        standIn.superType = substituteTypeParamsInCodegen(this.wasm, params,
+            standIns, bound) as ClassType;
+      }
+      let declaration = new ClassDeclaration(new Identifier(standIn.name, null),
+          null, null, null, null, null, new Array<Node>(), false, false, true,
+          false, false, null, null, false, null);
+      declaration.id = this.#standInNodeIds.next();
+      this.cha.classDeclTypeCache[declaration.id] = standIn;
+      this.#standInDeclarations.push(
+          {declaration: declaration, standIn: standIn, model: model});
+    }
+  }
+
+  /** The stand-ins of `params`, or null when they have none. */
+  #standInsFor(params: Array<TypeParameterType> | null): GrowableArray<Type> | null {
+    if (params == null) { return null; }
+    let standIns = new Array<Type>();
+    for (let param in params) {
+      if (let (true, standIn) = this.#standIns.get(param)) {
+        standIns.push(standIn);
+      } else {
+        return null;
+      }
+    }
+    return standIns;
+  }
+
+  /**
+   * Roots a generic function of a library compile at its stand-ins
+   * (library-proofs.md, "Stand-in type arguments"), or not at all when a
+   * parameter has none.
+   */
+  #rootGenericFunction(symId: SymbolId, model: SemanticModel): void {
+    let funcExpr = this.wasm.genericFunctions[symId];
+    let declared = model.getNodeType(funcExpr);
+    if (!(declared is FunctionType)) { return; }
+    let standIns = this.#standInsFor(declared.typeParameters);
+    if (standIns == null) { return; }
+    this.specializer.instantiateGenericFunction(symId, standIns);
+  }
+
   /**
    * Roots one class of a library compile: it is constructed as a client
    * may construct it, and its constructors, methods and accessors are
    * reached. A `#` member is reached through the public ones that use
    * it, unless `everything`. A member with no body (an abstract or
-   * `declare` method) has nothing to lower. A generic class waits for
-   * stand-in type arguments (library-proofs.md), and an abstract one is
-   * not constructed, though its members are reached.
+   * `declare` method) has nothing to lower. A generic class is rooted at
+   * its stand-ins (`#declareStandIns`), or not at all when a parameter
+   * has none, and an abstract one is not constructed, though its members
+   * are reached.
    */
   #rootClass(cd: ClassDeclaration, model: SemanticModel, everything: boolean): void {
+    let declared = this.getClassDeclType(cd, model);
+    if (declared == null) { return; }
+    var ct = declared;
     let {typeParameters} = cd;
-    if (typeParameters != null && typeParameters.length > 0) { return; }
-    let ct = this.getClassDeclType(cd, model);
-    if (ct == null) { return; }
+    if (typeParameters != null && typeParameters.length > 0) {
+      // A generic class is rooted at its stand-ins (library-proofs.md,
+      // "Stand-in type arguments").
+      let standIns = this.#standInsFor(declared.typeParameters);
+      if (standIns == null) { return; }
+      ct = instantiateClassType(declared, standIns);
+    }
     if (!cd.isAbstract) {
       this.specializer.instantiateClassType(ct, model);
     }

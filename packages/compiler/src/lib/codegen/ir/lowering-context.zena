@@ -36,7 +36,7 @@ import {
 import { getCellKey, getCellStruct } from '../type-mapping.zena';
 import {
   getClassInterfaceKey, getClassKey, getClassMethodKey, getInterfaceKey,
-  getSignatureKey, ClassKey, InterfaceKey, unwrapAliases,
+  getSignatureKey, ClassKey, InterfaceKey, unwrapAliases, mentionsClassIn,
 } from '../codegen-utils.zena';
 import { IrCallSite, IrEqualitySite, IrInterfaceCallSite, IrRecordReadSite, IrRefField, IrRefFunc, IrRefGlobal, IrRefType, IrSources, IrTypeTestSite } from './ir.zena';
 import { IrBuilder } from './builder.zena';
@@ -62,6 +62,32 @@ import { growable } from 'zena:core';
  */
 export final class ZirUnsupported extends Error {
   new(reason: String) : super('zir unsupported: ' + reason);
+}
+
+/**
+ * Thrown in the verifier's compile when a body lowered at a stand-in
+ * type argument reaches an operation whose lowering depends on the
+ * class the stand-in stands for and that no open site records
+ * (docs/design/library-proofs.md, "Stand-in type arguments"). The body
+ * is not handed to the verifier, since a proof of it would hold only
+ * for the stand-in.
+ */
+export final class StandInAbandon extends Error {
+  reason: String;
+  new(reason: String) : reason = reason, super('stand-in abandoned: ' + reason);
+}
+
+/** Whether `func`'s type arguments, or its class's, name a stand-in. */
+function functionMentionsStandIn(wasm: WasmModule, func: WasmFunction): boolean {
+  let {standIns} = wasm;
+  let own = func.typeArguments;
+  if (own != null) {
+    for (let arg in own) {
+      if (mentionsClassIn(arg, standIns)) { return true; }
+    }
+  }
+  let ct = func.classType;
+  return ct != null && mentionsClassIn(ct, standIns);
 }
 
 /** One loop's break/continue targets and carried symbols. */
@@ -309,7 +335,20 @@ export final class LoweringContext {
    */
   var host: FunctionLowerer | null = null;
 
-  new(this.b, this.wasm, this.func);
+  /**
+   * Whether the function is lowered at a stand-in type argument, its
+   * own or its class's (docs/design/library-proofs.md, "Stand-in type
+   * arguments").
+   */
+  atStandIns: boolean;
+
+  new(this.b, this.wasm, this.func)
+      : atStandIns = wasm.standIns.size > 0 && functionMentionsStandIn(wasm, func);
+
+  /** Whether `ct` is a stand-in class (`WasmModule.standIns`). */
+  isStandIn(ct: ClassType): boolean {
+    return this.wasm.standIns.has(ct);
+  }
 
   /**
    * ZIR's conformance gate: isValSubtype, EXCEPT nullable never

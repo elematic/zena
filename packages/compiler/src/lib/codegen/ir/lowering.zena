@@ -64,7 +64,7 @@ import { lowerContractClause } from './contracts.zena';
 import { lowerIntrinsic } from './intrinsics.zena';
 import {
   ExplodedRecord, InlineVar, LetCondBinds, LoweringContext, MergeState, ResultSlots,
-  ZirUnsupported, noValues, oneValue, repackInterfaceValue,
+  StandInAbandon, ZirUnsupported, noValues, oneValue, repackInterfaceValue,
 } from './lowering-context.zena';
 import { lowerBigIntLiteral, lowerStringLiteral, lowerTaggedTemplate, lowerTemplateLiteral } from './templates.zena';
 import {
@@ -6764,60 +6764,85 @@ export final class FunctionLowerer {
   }
 
   /**
-   * Template mode (template.zena) abandons the template where an
-   * expression's lowering may depend on a type argument beyond what
-   * the template records: a type test against or involving a type
-   * parameter, a cast to anything but a class, `match` on one, string
-   * conversion, and calls to intrinsics other than `eq` and `hash`. A
-   * cast to a class records whether it was needed, `==` on a class
-   * records that it was identity (`lowerClassEquality`), and a method
-   * found on a class's chain records where (`resolveDevirtualizedMethod`).
+   * Why `expr`'s lowering may depend on what a type argument is beyond
+   * what is recorded, or null when it cannot.
+   *
+   * Template mode (template.zena) records some decisions as guards and
+   * abandons the template at the rest: a type test against or involving
+   * a type parameter, a cast to anything but a class, `match` on one,
+   * string conversion, and calls to intrinsics other than `eq` and
+   * `hash`. A cast to a class records whether it was needed, `==` on a
+   * class records that it was identity (`lowerClassEquality`), and a
+   * method found on a class's chain records where
+   * (`resolveDevirtualizedMethod`).
+   *
+   * A body lowered at a stand-in (`atStandIns`) records operations as
+   * open sites instead (docs/design/library-proofs.md, "Stand-in type
+   * arguments"), which cover a type test or a cast against an
+   * interface. A cast to a class is not recorded, since whether it is
+   * needed depends on the argument. String conversion, `==` and `hash`
+   * decide where they are lowered (`convertClassToString`,
+   * `lowerClassEquality`, `hashClassValue`).
    */
-  #templateGate(expr: Expression): void {
+  #typeArgumentDependence(expr: Expression, atStandIns: boolean): String | null {
     let model = this.func.model;
     let mentions = (e: Node): boolean => {
       let t = model.getNodeType(e);
       return t != null && typeContainsTypeParameter(t as Type);
     };
+    let isInterface = (t: Type | null) =>
+        t != null && getNonNullableType(baseType(t)) is InterfaceType;
     if (expr is IsExpression) {
-      if (mentions((expr as IsExpression).expression)) {
-        throw new TemplateAbandon('type test');
+      let {typeAnnotation} = expr;
+      if (atStandIns) {
+        if ((mentions(expr.expression) || mentions(typeAnnotation)) &&
+            !isInterface(this.#cx().substitutedNodeType(typeAnnotation))) {
+          return 'type test';
+        }
+      } else if (mentions(expr.expression)) {
+        return 'type test';
       }
     } else if (expr is AsExpression) {
       if (mentions(expr) || mentions((expr as AsExpression).expression)) {
         let target = this.#substitutedNodeType(expr);
-        if (target == null ||
+        if (atStandIns) {
+          if (!isInterface(target)) {
+            return 'cast to a non-interface';
+          }
+        } else if (target == null ||
             !(getNonNullableType(baseType(target as Type)) is ClassType)) {
-          throw new TemplateAbandon('cast to a non-class');
+          return 'cast to a non-class';
         }
       }
     } else if (expr is MatchExpression) {
       if (mentions(expr.discriminant)) {
-        throw new TemplateAbandon('match');
+        return 'match';
       }
     } else if (expr is TemplateLiteral) {
-      for (let e in expr.expressions) {
-        if (mentions(e)) {
-          throw new TemplateAbandon('template literal');
+      if (!atStandIns) {
+        for (let e in expr.expressions) {
+          if (mentions(e)) {
+            return 'template literal';
+          }
         }
       }
     } else if (expr is TaggedTemplateExpression) {
-      throw new TemplateAbandon('tagged template');
+      return 'tagged template';
     } else if (expr is DecoratedExpression) {
-      throw new TemplateAbandon('decorated expression');
+      return 'decorated expression';
     } else if (expr is NodeLiteral) {
-      throw new TemplateAbandon('node literal');
+      return 'node literal';
     } else if (expr is AssignmentExpression) {
       // What the store does with the value it replaces depends on the
       // type argument (emitScopedFieldReplace).
       if (model.isScopedFieldStore(expr as Node) && mentions(expr.left)) {
-        throw new TemplateAbandon('scoped field store');
+        return 'scoped field store';
       }
     } else if (expr is MemberExpression) {
       // Whether a take stores null depends on the type argument
       // (#takesHere).
       if (model.isFieldTake(expr as Node) && mentions(expr)) {
-        throw new TemplateAbandon('field take');
+        return 'field take';
       }
     } else if (expr is CallExpression) {
       let callee = (expr as CallExpression).callee;
@@ -6847,18 +6872,28 @@ export final class FunctionLowerer {
               // `lowerClassEquality` and `resolveDevirtualizedMethod`,
               // which record their answers.
               if (name != 'eq' && name != 'hash') {
-                throw new TemplateAbandon(`intrinsic ${name}`);
+                return `intrinsic ${name}`;
               }
             }
           }
         }
       }
     }
+    return null;
   }
 
   #lowerExpressionDispatch(expr: Expression): i32 {
     if (this.b.recorder != null) {
-      this.#templateGate(expr);
+      let reason = this.#typeArgumentDependence(expr, false);
+      if (reason != null) {
+        throw new TemplateAbandon(reason);
+      }
+    }
+    if (this.#cx().atStandIns) {
+      let reason = this.#typeArgumentDependence(expr, true);
+      if (reason != null) {
+        throw new StandInAbandon(reason);
+      }
     }
     let outer = this.b.sourceNode;
     this.b.sourceNode = expr;
