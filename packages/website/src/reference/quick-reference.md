@@ -1718,8 +1718,12 @@ changes nothing can say so with `readonly` before its name, and a
 function with `readonly function`. A `readonly` body that changes
 something is an error, and so is a method that overrides or implements
 a `readonly` one and changes something. A getter is not checked yet.
-The lookups of the standard library's `Array`, `Map` and `Set`
-interfaces (`[]`, `get`, `has` and the like) are `readonly`.
+An index read of the standard library's `Array` interface is
+`readonly`, and so are the lookups of its map and set classes
+(`HashMap`, `HashSet` and the ordered ones). The `Map` and `Set`
+interfaces promise nothing, so that a map may count or cache in `get`;
+an interface that extends `Map` can restate `get` as `readonly` for
+code that needs it.
 
 ### Inheritance
 

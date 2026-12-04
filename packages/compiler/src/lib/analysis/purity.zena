@@ -1461,7 +1461,17 @@ export final class PurityAnalysis {
       if (this.#interfacePromisesReadOnly(receiver, accessKeyOf(frame.model, callee))) {
         this.#readsOnly(frame, description, call.loc);
       } else {
-        frame.effect(description, call.loc);
+        // Which class's method runs is not known here, and is not asked
+        // of the program: the answer would turn on a class somewhere
+        // else in it. The promise belongs in the type. A value held as
+        // its class, or as an interface that declares the member
+        // `readonly`, is one whose method is known to change nothing.
+        frame.effect(
+          description, call.loc,
+          new PurityReason(
+            `does not declare '${name}' 'readonly'`, call.loc, frame.model.sourcePath, null
+          )
+        );
       }
       return;
     }
@@ -2349,6 +2359,11 @@ export final class PurityAnalysis {
       let through = `indexes through the interface '${receiver.name}'`;
       if (value == null && this.#interfacePromisesReadOnly(receiver, "[]")) {
         this.#readsOnly(frame, through, loc);
+      } else if (value == null) {
+        frame.effect(
+          through, loc,
+          new PurityReason("does not declare 'operator []' 'readonly'", loc, frame.model.sourcePath, null)
+        );
       } else {
         frame.effect(through, loc);
       }
