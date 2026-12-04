@@ -1,0 +1,1425 @@
+/**
+ * Interactive composition pattern pages (`patterns/forms`,
+ * `patterns/master-detail`, `patterns/editor-terminal`,
+ * `patterns/markdown-doc`, `patterns/commands-overlays`) for
+ * `packages/zenafx-ui-catalog`.
+ */
+
+import {GrowableArray, none, some} from 'zena:core';
+import {signal, untrack} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  Box,
+  ButtonVariant,
+  ButtonView,
+  Callout,
+  CalloutTone,
+  CodeDiagnostic,
+  CodeEditor,
+  ColumnAlign,
+  CommandItem,
+  CommandPalette,
+  CommandRegistry,
+  ControlSize,
+  DataColumn,
+  DataTable,
+  Density,
+  DiagnosticSeverity,
+  Dialog,
+  DialogSize,
+  FieldValidator,
+  Fieldset,
+  FieldsetVariant,
+  FlexWrap,
+  Form,
+  FormField,
+  FormFieldLayout,
+  FormModel,
+  Heading,
+  LayoutContent,
+  ListItem,
+  ListView,
+  MarkdownView,
+  Orientation,
+  Placement,
+  Popover,
+  PopoverContent,
+  Role,
+  ScrollAxis,
+  ScrollView,
+  SearchInput,
+  Select,
+  SelectOption,
+  SelectionMode,
+  SelectionModel,
+  SemanticTone,
+  SplitPane,
+  SplitView,
+  Style,
+  Switch,
+  SyntaxLanguage,
+  TabActivation,
+  TabItem,
+  TabVariant,
+  Tabs,
+  TemplateInstance,
+  TerminalView,
+  Text,
+  TextArea,
+  TextInputView,
+  ToastHost,
+  ToastPlacement,
+  ToastTone,
+  ToolbarGroup,
+  ToolbarSpacer,
+  ToolbarView,
+  View,
+  backgroundProp,
+  black,
+  borderColorProp,
+  borderSubtle,
+  borderWidth,
+  borderWidthProp,
+  cacheBy,
+  cornerRadiusProp,
+  extractHeadings,
+  full,
+  iconCheck,
+  iconCode,
+  iconCommand,
+  iconFileCode,
+  iconFilter,
+  iconFolder,
+  iconSettings,
+  iconSparkles,
+  iconTerminal,
+  iconWarning,
+  minLength,
+  numberRange,
+  parseMarkdown,
+  px,
+  radiusMd,
+  required,
+  resolveLayoutContent,
+  surfaceChrome,
+  surfaceSunken,
+  systemTheme,
+  textPrimary,
+  textColorProp,
+  ui,
+  useProp,
+  withAlpha,
+} from 'zenafx-ui';
+import {CatalogPageMeta, findCatalogPage} from '../router.zena';
+import {Story, StoryContext, StoryKnob, SwitchKnob} from '../story.zena';
+import {
+  captionTextStyle,
+  catalogPageHeader,
+  monoReadoutStyle,
+  pageStackStyle,
+  sunkenFrameStyle,
+  wrapRowStyle,
+} from '../styles.zena';
+
+let PAT_ESC = String.fromCodePoint(27);
+
+final class SubsystemEntry {
+  id: String;
+  title: String;
+  category: String;
+  owner: String;
+  status: String;
+  summary: String;
+
+  new(this.id, this.title, this.category, this.owner, this.status, this.summary) {}
+}
+
+final class DiagnosticEntry {
+  id: String;
+  severity: String;
+  file: String;
+  line: i32;
+  offset: i32;
+  code: String;
+  message: String;
+
+  new(this.id, this.severity, this.file, this.line, this.offset, this.code, this.message) {}
+}
+
+let subsystemEntries: Array<SubsystemEntry> = [
+  new SubsystemEntry(
+    'render-core',
+    'Render Core',
+    'Graphics',
+    'raster-team',
+    'Healthy',
+    'Maintains retained node geometry, hit-testing, and tile damage bounds.'
+  ),
+  new SubsystemEntry(
+    'style-engine',
+    'Style Engine',
+    'Tokens',
+    'design-team',
+    'Healthy',
+    'Resolves inheriting custom properties, pseudo-states, and density metrics.'
+  ),
+  new SubsystemEntry(
+    'text-shaper',
+    'Text Layout',
+    'Typography',
+    'text-team',
+    'Warning',
+    'Computes line metrics, baseline offsets, and inline TextSpan styling.'
+  ),
+  new SubsystemEntry(
+    'overlay-host',
+    'Overlay Manager',
+    'Portals',
+    'shell-team',
+    'Healthy',
+    'Anchors popovers, menus, modal dialogs, and restores trigger focus.'
+  )
+];
+
+let envOptions: Array<SelectOption> = [
+  { value: 'prod', label: 'Production' },
+  { value: 'staging', label: 'Staging' },
+  { value: 'dev', label: 'Development' }
+];
+
+let sampleAppCode = 'import {createTheme} from \'zenafx-ui\';\nlet serviceName = \'catalog-worker\';\nlet staleFlag = false;\nlet theme = createTheme({ mode: missingPreset });\nexport function startService(): i32 {\n  return bindPort(serviceName);\n}';
+let sampleThemeCode = 'import {blue, indigo} from \'zenafx-ui\';\nexport let primaryHue = blue;\nexport let fallbackHue = indigo;';
+
+let sampleMarkdownDoc = '# Architecture Overview\n\nLive split editor and preview using **MarkdownView** and `extractHeadings`.\n\n## Token Pipeline\n\n- Inheriting custom properties resolve across subtrees.\n- Density metrics scale padding and control heights.\n\n### Checklist\n\n- [x] Interactive split preview\n- [x] Live heading outline\n- [ ] Custom theme export\n';
+
+function buildPatternFormModel() {
+  let model = new FormModel();
+  let nameVals = new GrowableArray<FieldValidator>();
+  nameVals.push(required('Project name is required'));
+  nameVals.push(minLength(3, 'Enter at least 3 characters'));
+  model.registerField('project', 'zenafx-service', nameVals);
+
+  let portVals = new GrowableArray<FieldValidator>();
+  portVals.push(required('Port is required'));
+  portVals.push(numberRange(1024.0, 65535.0, 'Port must be 1024..65535'));
+  model.registerField('port', '8443', portVals);
+  return model;
+}
+
+function buildPatternCommands() {
+  let reg = new CommandRegistry();
+  reg.register(new CommandItem('cmd:deploy', 'Publish Snapshot', 'Actions'));
+  reg.register(
+    new CommandItem('cmd:validate', 'Run Contrast Audit', 'Quality')
+  );
+  reg.register(new CommandItem('cmd:clear', 'Clear Notifications', 'View'));
+  reg.register(new CommandItem('cmd:prefs', 'Open Quick Filter', 'Settings'));
+  return reg;
+}
+
+function wrapBoxWidth(widthPx: f32, content: LayoutContent) {
+  return @ui Box {
+    style: Style {
+      width: px(widthPx),
+      axis: Axis.Column,
+      align: Align.Stretch,
+      shrink: 0.0
+    },
+
+    $(resolveLayoutContent(content))
+  };
+}
+
+let patternPaneStyle = Style {
+  width: full,
+  height: full,
+  padding: { all: 12.0 },
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 8.0,
+
+  useProp(backgroundProp, surfaceSunken)
+};
+
+let outlineTitleStyle = Style {
+  fontWeight: 600,
+
+  useProp(textColorProp, textPrimary)
+};
+
+/**
+ * Interactive implementations for the 5 Patterns catalog routes.
+ */
+export class PatternsGalleryPage extends View {
+  #meta: CatalogPageMeta;
+  #themeSignal: () => Style;
+  #densitySignal: () => Density;
+  #overlayTheme: Style;
+
+  // Pattern 1: Forms & Validation
+  #patFormModel: FormModel = buildPatternFormModel();
+  @signal var #patProject: String = 'zenafx-service';
+  @signal var #patPort: String = '8443';
+  @signal var #patEnv: String = 'prod';
+  @signal var #patNotes: String = 'Default production release profile.';
+  @signal var #patStrict: boolean = true;
+  @signal var #patProjectErr: String | null = null;
+  @signal var #patPortErr: String | null = null;
+  @signal var #patFormOutcome: String = 'Ready to submit';
+  @signal var #patFormValid: boolean = true;
+
+  // Pattern 2: Master-Detail Shell
+  @signal var #masterQuery: String = '';
+  @signal var #masterSelectedId: String = 'render-core';
+  @signal var #masterInspectCount: i32 = 0;
+
+  // Pattern 3: Editor & Terminal
+  @signal var #edActiveFile: String = 'app.zena';
+  @signal var #edBottomTab: String = 'problems';
+  @signal var #edLastJump: String = 'Line 4 · missingPreset';
+  var #edSourceText: String = sampleAppCode;
+
+  // Pattern 4: Markdown Document
+  @signal var #mdSource: String = sampleMarkdownDoc;
+  @signal var #mdActiveHeading: String = 'Architecture Overview';
+
+  // Pattern 5: Commands & Overlays
+  #paletteRegistry: CommandRegistry = buildPatternCommands();
+  @signal var #cmdPaletteOpen: boolean = false;
+  @signal var #cmdPopoverOpen: boolean = false;
+  @signal var #cmdDialogOpen: boolean = false;
+  @signal var #cmdFilterTag: String = 'All';
+  @signal var #cmdLastAction: String = 'No command executed yet';
+  #toastHost: ToastHost;
+
+  new(meta: CatalogPageMeta, themeSignal: () => Style, densitySignal: () => Density, overlayTheme: Style = systemTheme) : #meta = meta, #themeSignal = themeSignal, #densitySignal = densitySignal, #overlayTheme = overlayTheme, #toastHost = new ToastHost(
+    ToastPlacement.BottomRight,
+    4,
+    16.0,
+    overlayTheme
+  ), super() {}
+
+  #findSubsystem(id: String): SubsystemEntry {
+    for (let item in subsystemEntries) {
+      if (item.id == id) {
+        return item;
+      }
+    }
+    return subsystemEntries[0];
+  }
+
+  #filteredListItems(query: String): Array<ListItem> {
+    let q = query.trim().toLowerCase();
+    let out = new GrowableArray<ListItem>();
+    for (let item in subsystemEntries) {
+      if (q.isEmpty
+        || item.title.toLowerCase().contains(q)
+        || item.category.toLowerCase().contains(q)
+        || item.summary.toLowerCase().contains(q)) {
+        out.push(
+          new ListItem(item.id, item.title, item.category, iconFileCode)
+        );
+      }
+    }
+    return out.toArray();
+  }
+
+  #renderFormsPattern(ctx: StoryContext): TemplateInstance {
+    let disabled = ctx.isDisabled();
+    let model = this.#patFormModel;
+    return @ui Form(
+      model,
+      (m) => {
+        this.#patProjectErr = m.error('project');
+        this.#patPortErr = m.error('port');
+        this.#patFormValid = true;
+        this.#patFormOutcome = `Saved "${m.value(
+          'project'
+        )}" (${this.#patEnv}:${m.value('port')})`;
+      },
+      (m) => {
+        this.#patProjectErr = m.error('project');
+        this.#patPortErr = m.error('port');
+        this.#patFormValid = false;
+        this.#patFormOutcome = 'Validation failed — review errors above';
+      },
+      (m) => {
+        this.#patProject = m.value('project');
+        this.#patPort = m.value('port');
+        this.#patProjectErr = null;
+        this.#patPortErr = null;
+        this.#patFormValid = true;
+        this.#patFormOutcome = 'Reset form fields';
+      },
+      disabled
+    ) {
+      Fieldset(
+        'Deployment Settings',
+        'Multi-field validated form combining TextInput, Select, TextArea, Switch, and FormModel.',
+        FieldsetVariant.Carded,
+        disabled
+      ) {
+        Box {
+          style: wrapRowStyle,
+
+          FormField(
+            'project',
+            'Service Name',
+            true,
+            'Lowercase service identifier.',
+            null,
+            model,
+            FormFieldLayout.Vertical
+          ) {
+            error: $(this.#patProjectErr),
+
+            $(wrapBoxWidth(
+              240.0,
+              @ui TextInputView(
+                untrack(() => this.#patProject),
+                'Enter service name...',
+                (v) => {
+                  this.#patProject = v;
+                  model.setValue('project', v);
+                  model.setTouched('project', true, true);
+                  this.#patProjectErr = model.error('project');
+                },
+                null,
+                null,
+                null,
+                ControlSize.Md,
+                null,
+                null,
+                null,
+                null,
+                false,
+                false,
+                false,
+                false,
+                disabled
+              ) {
+                value: $(this.#patProject),
+                invalid: $(this.#patProjectErr != null)
+              }
+            ))
+          }
+          FormField(
+            'port',
+            'HTTP Port',
+            true,
+            '1024..65535',
+            null,
+            model,
+            FormFieldLayout.Vertical
+          ) {
+            error: $(this.#patPortErr),
+
+            $(wrapBoxWidth(
+              140.0,
+              @ui TextInputView(
+                untrack(() => this.#patPort),
+                '8443',
+                (v) => {
+                  this.#patPort = v;
+                  model.setValue('port', v);
+                  model.setTouched('port', true, true);
+                  this.#patPortErr = model.error('port');
+                },
+                null,
+                null,
+                null,
+                ControlSize.Md,
+                null,
+                null,
+                null,
+                null,
+                false,
+                false,
+                false,
+                false,
+                disabled
+              ) {
+                value: $(this.#patPort),
+                invalid: $(this.#patPortErr != null)
+              }
+            ))
+          }
+          FormField(
+            'env',
+            'Environment',
+            false,
+            'Target cluster profile.',
+            null,
+            null,
+            FormFieldLayout.Vertical
+          ) {
+            Box {
+              style: Style {
+                width: px(180.0),
+                axis: Axis.Column,
+                align: Align.Stretch,
+                shrink: 0.0
+              },
+
+              Select(
+                envOptions,
+                untrack(() => this.#patEnv),
+                'Environment...',
+                (v) => {
+                  this.#patEnv = v;
+                },
+                ControlSize.Md,
+                disabled,
+                false,
+                'Deployment environment',
+                null,
+                this.#overlayTheme
+              ) { theme: $(this.#themeSignal()) }
+            }
+          }
+        }
+        FormField(
+          'notes',
+          'Deployment Notes',
+          false,
+          'Included in audit logs.',
+          null,
+          null,
+          FormFieldLayout.Vertical
+        ) {
+          $(wrapBoxWidth(
+            420.0,
+            new TextArea(
+              untrack(() => this.#patNotes),
+              'Release notes...',
+              3,
+              false,
+              (v) => {
+                this.#patNotes = v;
+              },
+              null,
+              ControlSize.Md,
+              disabled
+            )
+          ))
+        }
+        Box {
+          style: wrapRowStyle,
+
+          $(new Switch(
+            this.#patStrict,
+            'Strict TLS verification',
+            (v) => {
+              this.#patStrict = v;
+            },
+            ControlSize.Md,
+            disabled
+          ))
+          $(new ButtonView(
+            'Validate & Save',
+            () => {
+              model.setTouched('project', true, true);
+              model.setTouched('port', true, true);
+              let ok = model.validateAll();
+              this.#patProjectErr = model.error('project');
+              this.#patPortErr = model.error('port');
+              this.#patFormValid = ok;
+              if (ok) {
+                this.#patFormOutcome = `Saved "${model.value(
+                  'project'
+                )}" (${this.#patEnv}:${model.value('port')})`;
+              } else {
+                this.#patFormOutcome = 'Validation failed — review errors above';
+              }
+            },
+            ButtonVariant.Solid,
+            ControlSize.Md,
+            iconCheck,
+            null,
+            false,
+            false,
+            disabled
+          ))
+          $(new ButtonView(
+            'Reset',
+            () => {
+              model.reset();
+              this.#patProject = model.value('project');
+              this.#patPort = model.value('port');
+              this.#patProjectErr = null;
+              this.#patPortErr = null;
+              this.#patFormValid = true;
+              this.#patFormOutcome = 'Reset form fields';
+            },
+            ButtonVariant.Outline,
+            ControlSize.Md,
+            null,
+            null,
+            false,
+            false,
+            disabled
+          ))
+        }
+        Callout(
+          'Form Status',
+          untrack(() => this.#patFormOutcome),
+          CalloutTone.Success
+        ) {
+          body: $(this.#patFormOutcome),
+          tone: $(if (this.#patFormValid) CalloutTone.Success else CalloutTone.Danger),
+          style: Style { width: full, shrink: 0.0 }
+        }
+      }
+    };
+  }
+
+  #renderMasterDetailPattern(ctx: StoryContext): TemplateInstance {
+    let disabled = ctx.isDisabled();
+    let selModel = new SelectionModel<String>(SelectionMode.Single);
+    untrack(
+      () => {
+        selModel.click(this.#masterSelectedId);
+      }
+    );
+
+    let leftPane = @ui Box {
+      style: patternPaneStyle,
+
+      SearchInput(
+        untrack(() => this.#masterQuery),
+        'Filter subsystems...',
+        (q) => {
+          this.#masterQuery = q;
+        },
+        null,
+        () => {
+          this.#masterQuery = '';
+        },
+        ControlSize.Sm,
+        disabled
+      )
+      Box {
+        style: Style {
+          width: full,
+          grow: 1.0,
+          shrink: 1.0,
+          minHeight: px(0.0)
+        },
+
+        $(cacheBy(
+          this.#masterQuery,
+          () => new ListView(
+            untrack(() => this.#filteredListItems(this.#masterQuery)),
+            38.0,
+            selModel,
+            SelectionMode.Single,
+            (ids) => {
+              if (ids.length > 0) {
+                this.#masterSelectedId = ids[0];
+              }
+            },
+            null,
+            'Subsystem roster'
+          )
+        ))
+      }
+    };
+
+    let rightPane = @ui Box {
+      style: patternPaneStyle,
+
+      $(this.#renderDetailBody(disabled))
+    };
+
+    return @ui SplitView(
+      [
+        new SplitPane('master', leftPane, 0.36, 180.0, 320.0, true),
+        new SplitPane('detail', rightPane, 0.64, 240.0)
+      ],
+      Orientation.Horizontal,
+      5.0,
+      null,
+      null,
+      Style {
+        width: full,
+        height: px(280.0),
+        shrink: 0.0,
+
+        useProp(borderColorProp, borderSubtle)
+        useProp(borderWidthProp, borderWidth)
+        useProp(cornerRadiusProp, radiusMd)
+      }
+    );
+  }
+
+  #renderDetailBody(disabled: boolean): TemplateInstance {
+    let entry = this.#findSubsystem(this.#masterSelectedId);
+    let tone = if (entry.status
+      == 'Warning') SemanticTone.Warning else SemanticTone.Success;
+    return @ui Box {
+      style: Style {
+        width: full,
+        axis: Axis.Column,
+        align: Align.Start,
+        gap: 10.0
+      },
+
+      Box {
+        style: wrapRowStyle,
+
+        $(new Heading(entry.title, 3))
+        $(new Badge(entry.status, tone, BadgeVariant.Soft, BadgeSize.Sm))
+        $(new Badge(
+          entry.category,
+          SemanticTone.Neutral,
+          BadgeVariant.Outline,
+          BadgeSize.Sm
+        ))
+      }
+      Text(entry.summary) { style: captionTextStyle }
+      Text(
+        `Maintainer: ${entry.owner} · Inspects=${this.#masterInspectCount}`
+      ) { style: monoReadoutStyle }
+      ButtonView(
+        'Run Health Check',
+        () => {
+          this.#masterInspectCount += 1;
+        },
+        ButtonVariant.Outline,
+        ControlSize.Sm,
+        iconSparkles,
+        null,
+        false,
+        false,
+        disabled
+      )
+    };
+  }
+
+  #buildWorkbenchEditor(disabled: boolean): CodeEditor {
+    let isTheme = untrack(() => this.#edActiveFile == 'theme.zena');
+    let diags: Array<CodeDiagnostic> = if (isTheme) {
+      [];
+    } else {
+      [
+        new CodeDiagnostic(
+          79,
+          88,
+          DiagnosticSeverity.Warning,
+          'Unused binding `staleFlag`'
+        ),
+        new CodeDiagnostic(
+          130,
+          143,
+          DiagnosticSeverity.Error,
+          'Unknown preset `missingPreset`'
+        ),
+        new CodeDiagnostic(
+          195,
+          203,
+          DiagnosticSeverity.Info,
+          'Inferred port from environment'
+        )
+      ];
+    };
+    return new CodeEditor(
+      this.#edSourceText,
+      some(SyntaxLanguage.Zena),
+      diags,
+      'Write Zena code...',
+      true,
+      false,
+      true,
+      2,
+      (nextVal) => {
+        this.#edSourceText = nextVal;
+      },
+      null,
+      disabled,
+      false,
+      false,
+      'Pattern code editor',
+      null,
+      Style { width: full, height: full, grow: 1.0, shrink: 1.0 }
+    );
+  }
+
+  #buildWorkbenchTerminal(): TerminalView {
+    var termRef: TerminalView | null = null;
+    let term = new TerminalView(
+      {
+        columns: 76,
+        rows: 7,
+        fontSize: 12.0,
+        onLine: (line) => {
+          let t = termRef;
+          if (t == null) {
+            return;
+          }
+          let cmd = line.trim();
+          if (cmd == 'help') {
+            t.writeLine('Commands: help, status, clear');
+          } else if (cmd == 'status') {
+            t.writeLine(
+              `${PAT_ESC}[32mOK${PAT_ESC}[0m   3 diagnostics indexed`
+            );
+          } else if (cmd == 'clear') {
+            t.clear();
+          } else if (!cmd.isEmpty) {
+            t.writeLine(`Executed: ${cmd}`);
+          }
+          t.write(`${PAT_ESC}[1;34mshell>${PAT_ESC}[0m `);
+        }
+      }
+    );
+    termRef = term;
+    term.writeLine(`${PAT_ESC}[1;36m$ zena build && zena test${PAT_ESC}[0m`);
+    term.writeLine(
+      `${PAT_ESC}[32mPASS${PAT_ESC}[0m  all controls & layout specs`
+    );
+    term.writeLine(
+      `${PAT_ESC}[33mWARN${PAT_ESC}[0m  app.zena:3 staleFlag [W104]`
+    );
+    term.write(`${PAT_ESC}[1;34mshell>${PAT_ESC}[0m `);
+    return term;
+  }
+
+  #renderEditorTerminalPattern(ctx: StoryContext): TemplateInstance {
+    let disabled = ctx.isDisabled();
+    return untrack(
+      () => {
+        let ed = this.#buildWorkbenchEditor(disabled);
+        let term = this.#buildWorkbenchTerminal();
+
+        var fileTabsRef: Tabs | null = null;
+        let fileTabs = new Tabs(
+          [
+            new TabItem('app.zena', 'app.zena', null, iconFileCode),
+            new TabItem('theme.zena', 'theme.zena', null, iconCode)
+          ],
+          this.#edActiveFile,
+          TabVariant.Document,
+          TabActivation.Automatic,
+          (fileId) => {
+            this.#edActiveFile = fileId;
+            let ft = fileTabsRef;
+            if (ft != null) {
+              ft.activeId = fileId;
+            }
+            if (fileId == 'theme.zena') {
+              this.#edSourceText = sampleThemeCode;
+              ed.value = sampleThemeCode;
+              ed.diagnostics = [];
+              this.#edLastJump = 'Opened theme.zena';
+            } else {
+              this.#edSourceText = sampleAppCode;
+              ed.value = sampleAppCode;
+              ed.diagnostics = [
+                new CodeDiagnostic(
+                  79,
+                  88,
+                  DiagnosticSeverity.Warning,
+                  'Unused binding `staleFlag`'
+                ),
+                new CodeDiagnostic(
+                  130,
+                  143,
+                  DiagnosticSeverity.Error,
+                  'Unknown preset `missingPreset`'
+                ),
+                new CodeDiagnostic(
+                  195,
+                  203,
+                  DiagnosticSeverity.Info,
+                  'Inferred port from environment'
+                )
+              ];
+              this.#edLastJump = 'Opened app.zena';
+            }
+          },
+          null,
+          'Source files'
+        );
+        fileTabsRef = fileTabs;
+
+        let diagRows = new GrowableArray<DiagnosticEntry>();
+        diagRows.push(
+          new DiagnosticEntry(
+            'd1',
+            'Warning',
+            'app.zena',
+            3,
+            79,
+            'W104',
+            'Unused binding `staleFlag`'
+          )
+        );
+        diagRows.push(
+          new DiagnosticEntry(
+            'd2',
+            'Error',
+            'app.zena',
+            4,
+            130,
+            'E201',
+            'Unknown preset `missingPreset`'
+          )
+        );
+        diagRows.push(
+          new DiagnosticEntry(
+            'd3',
+            'Info',
+            'app.zena',
+            6,
+            195,
+            'I102',
+            'Inferred port from environment'
+          )
+        );
+
+        let cols = new GrowableArray<DataColumn<DiagnosticEntry>>();
+        cols.push(
+          new DataColumn<DiagnosticEntry>(
+            'sev',
+            'Severity',
+            (d) => d.severity,
+            84.0
+          )
+        );
+        cols.push(
+          new DataColumn<DiagnosticEntry>(
+            'line',
+            'Line',
+            (d) => `${d.line}`,
+            60.0,
+            50.0,
+            80.0,
+            0.0,
+            ColumnAlign.End
+          )
+        );
+        cols.push(
+          new DataColumn<DiagnosticEntry>(
+            'msg',
+            'Message',
+            (d) => `[${d.code}] ${d.message}`,
+            260.0,
+            140.0,
+            600.0,
+            1.0
+          )
+        );
+
+        let diagTable = new DataTable<DiagnosticEntry>(
+          cols,
+          diagRows,
+          (d, _i) => d.id,
+          SelectionMode.Single,
+          26.0,
+          4,
+          'Editor diagnostics',
+          'No diagnostics',
+          null,
+          (keys) => {
+            if (keys.length > 0) {
+              for (let d in diagRows) {
+                if (d.id == keys[0]) {
+                  ed.document.setCursor(d.offset);
+                  ed.addCursorAt(d.offset);
+                  ed.focus();
+                  this.#edLastJump = `Line ${d.line} · ${d.code}`;
+                }
+              }
+            }
+          }
+        );
+
+        var bottomTabsRef: Tabs | null = null;
+        let bottomTabs = new Tabs(
+          [
+            new TabItem('problems', 'Problems (3)', diagTable, iconWarning),
+            new TabItem('terminal', 'Terminal', term, iconTerminal)
+          ],
+          this.#edBottomTab,
+          TabVariant.Underline,
+          TabActivation.Automatic,
+          (tabId) => {
+            this.#edBottomTab = tabId;
+            let bt = bottomTabsRef;
+            if (bt != null) {
+              bt.activeId = tabId;
+            }
+          },
+          null,
+          'Workbench bottom tabs',
+          Style {
+            width: full,
+            height: full,
+            grow: 1.0,
+            shrink: 1.0,
+            minHeight: px(0.0)
+          },
+          Style {
+            width: full,
+            height: full,
+            grow: 1.0,
+            shrink: 1.0,
+            minHeight: px(0.0),
+            padding: { all: 6.0 }
+          }
+        );
+        bottomTabsRef = bottomTabs;
+
+        let topPane = @ui Box {
+          style: Style {
+            width: full,
+            height: full,
+            axis: Axis.Column,
+            align: Align.Stretch
+          },
+
+          $(fileTabs)
+          Box {
+            style: Style {
+              width: full,
+              axis: Axis.Column,
+              align: Align.Stretch,
+              grow: 1.0,
+              shrink: 1.0,
+              minHeight: px(0.0),
+              padding: { all: 4.0 }
+            },
+
+            $(ed)
+          }
+        };
+
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 8.0
+          },
+
+          SplitView(
+            [
+              new SplitPane('editor', topPane, 0.54, 150.0),
+              new SplitPane('bottom', bottomTabs, 0.46, 120.0)
+            ],
+            Orientation.Vertical,
+            5.0,
+            null,
+            null,
+            Style {
+              width: full,
+              height: px(400.0),
+              shrink: 0.0,
+
+              useProp(borderColorProp, borderSubtle)
+              useProp(borderWidthProp, borderWidth)
+              useProp(cornerRadiusProp, radiusMd)
+            }
+          )
+          Text(
+            $(`file=${this.#edActiveFile} · jump=${this.#edLastJump}`)
+          ) { style: monoReadoutStyle }
+        };
+      }
+    );
+  }
+
+  #renderMarkdownDocPattern(ctx: StoryContext): TemplateInstance {
+    let disabled = ctx.isDisabled();
+    let editorPane = @ui Box {
+      style: patternPaneStyle,
+
+      Text('Markdown Source') { style: outlineTitleStyle }
+      Box {
+        style: Style {
+          width: full,
+          grow: 1.0,
+          shrink: 1.0,
+          minHeight: px(0.0)
+        },
+
+        $(new CodeEditor(
+          untrack(() => this.#mdSource),
+          some(SyntaxLanguage.Markdown),
+          [],
+          'Write Markdown...',
+          true,
+          true,
+          true,
+          2,
+          (nextVal) => {
+            this.#mdSource = nextVal;
+          },
+          null,
+          disabled,
+          false,
+          false,
+          'Markdown source editor',
+          null,
+          Style { width: full, height: full, grow: 1.0, shrink: 1.0 }
+        ))
+      }
+    };
+
+    let previewPane = @ui Box {
+      style: patternPaneStyle,
+
+      Box {
+        style: wrapRowStyle,
+
+        Text('Live Preview & Outline') { style: outlineTitleStyle }
+        $(this.#renderOutlineButtons())
+      }
+      ScrollView(
+        ScrollAxis.Vertical,
+        px(300.0),
+        null,
+        null,
+        Role.Region,
+        'Markdown preview',
+        Style { width: full, grow: 1.0, minHeight: px(0.0) }
+      ) {
+        MarkdownView(
+          untrack(() => this.#mdSource)
+        ) { source: $(this.#mdSource) }
+      }
+    };
+
+    return @ui Box {
+      style: Style {
+        width: full,
+        axis: Axis.Column,
+        align: Align.Stretch,
+        gap: 8.0
+      },
+
+      SplitView(
+        [
+          new SplitPane('source', editorPane, 0.48, 200.0),
+          new SplitPane('preview', previewPane, 0.52, 220.0)
+        ],
+        Orientation.Horizontal,
+        5.0,
+        null,
+        null,
+        Style {
+          width: full,
+          height: px(390.0),
+          shrink: 0.0,
+
+          useProp(borderColorProp, borderSubtle)
+          useProp(borderWidthProp, borderWidth)
+          useProp(cornerRadiusProp, radiusMd)
+        }
+      )
+      Text(
+        $(`outline=${this.#mdActiveHeading} · chars=${this.#mdSource.utf8.length}`)
+      ) { style: monoReadoutStyle }
+    };
+  }
+
+  #renderCommandsOverlaysPattern(ctx: StoryContext): TemplateInstance {
+    let disabled = ctx.isDisabled();
+    let filterBtn = new ButtonView(
+      'Quick Filter',
+      () => {
+        this.#cmdPopoverOpen = !this.#cmdPopoverOpen;
+      },
+      ButtonVariant.Outline,
+      ControlSize.Sm,
+      iconFilter,
+      null,
+      false,
+      false,
+      disabled
+    );
+    return @ui Box {
+      style: Style {
+        width: full,
+        axis: Axis.Column,
+        align: Align.Stretch,
+        gap: 12.0
+      },
+
+      ToolbarView(Orientation.Horizontal, false, 'Workspace commands') {
+        ToolbarGroup(Orientation.Horizontal, 6.0, 'Command triggers') {
+          ButtonView(
+            'Command Palette',
+            () => {
+              this.#cmdPaletteOpen = true;
+            },
+            ButtonVariant.Solid,
+            ControlSize.Sm,
+            iconCommand,
+            null,
+            false,
+            false,
+            disabled
+          )
+          $(filterBtn)
+          ButtonView(
+            'Confirm Publish',
+            () => {
+              this.#cmdDialogOpen = true;
+            },
+            ButtonVariant.Subtle,
+            ControlSize.Sm,
+            iconSparkles,
+            null,
+            false,
+            false,
+            disabled
+          )
+        }
+        ToolbarSpacer()
+        ButtonView(
+          'Fire Toast',
+          () => {
+            this.#toastHost.show(
+              'Build Verified',
+              'All theme contrast checks passed.',
+              ToastTone.Success
+            );
+            this.#cmdLastAction = 'Dispatched success toast';
+          },
+          ButtonVariant.Outline,
+          ControlSize.Sm,
+          iconCheck,
+          null,
+          false,
+          false,
+          disabled
+        )
+      }
+      $(new Callout(
+        'Coordinated Shell State',
+        'Toolbar triggers, CommandPalette, Popover filters, Dialog confirmation, and ToastHost share one ThemeProvider.',
+        CalloutTone.Info
+      ))
+      Text(
+        $(`filter=${this.#cmdFilterTag} · lastAction=${this.#cmdLastAction}`)
+      ) { style: monoReadoutStyle }
+      $(this.#toastHost)
+      Popover {
+        open: $(this.#cmdPopoverOpen),
+        anchorView: filterBtn,
+        placement: Placement.BottomStart,
+        theme: $(this.#themeSignal()),
+        density: $(some(this.#densitySignal())),
+        ariaLabel: 'Quick filter options',
+        onOpenChange: (next) => {
+          this.#cmdPopoverOpen = next;
+        },
+        content: () => @ui Box {
+          style: Style { padding: { all: 10.0 }, axis: Axis.Column, gap: 6.0 },
+
+          Text('Filter Scope') { style: outlineTitleStyle }
+          Box {
+            style: wrapRowStyle,
+
+            ButtonView(
+              'All',
+              () => {
+                this.#cmdFilterTag = 'All';
+                this.#cmdPopoverOpen = false;
+              },
+              ButtonVariant.Outline,
+              ControlSize.Sm
+            )
+            ButtonView(
+              'Errors Only',
+              () => {
+                this.#cmdFilterTag = 'Errors Only';
+                this.#cmdPopoverOpen = false;
+              },
+              ButtonVariant.Outline,
+              ControlSize.Sm
+            )
+          }
+        }
+      }
+      Dialog {
+        open: $(this.#cmdDialogOpen),
+        title: 'Publish Snapshot?',
+        description: 'Publishes verified component metrics and triggers a confirmation toast.',
+        size: DialogSize.Sm,
+        theme: $(this.#themeSignal()),
+        density: $(some(this.#densitySignal())),
+        onOpenChange: (next) => {
+          this.#cmdDialogOpen = next;
+        },
+        footer: () => @ui Box {
+          style: wrapRowStyle,
+
+          ButtonView(
+            'Cancel',
+            () => {
+              this.#cmdDialogOpen = false;
+            },
+            ButtonVariant.Outline,
+            ControlSize.Sm
+          )
+          ButtonView(
+            'Publish',
+            () => {
+              this.#cmdDialogOpen = false;
+              this.#cmdLastAction = 'Published snapshot';
+              this.#toastHost.show(
+                'Published',
+                'Snapshot published cleanly.',
+                ToastTone.Success
+              );
+            },
+            ButtonVariant.Solid,
+            ControlSize.Sm
+          )
+        },
+
+        Text(
+          'All 18 pattern and component checks are ready.'
+        ) { style: captionTextStyle }
+      }
+      CommandPalette(
+        this.#paletteRegistry,
+        false,
+        (isOpen) => {
+          this.#cmdPaletteOpen = isOpen;
+        },
+        (cmd) => {
+          this.#cmdLastAction = cmd.label;
+          this.#toastHost.show('Executed Command', cmd.label, ToastTone.Info);
+        },
+        'Mod+J',
+        'Run a sample pattern command...',
+        'No matching command',
+        true,
+        true,
+        true,
+        false,
+        null,
+        0 as u32,
+        none,
+        withAlpha(black, 0.45 as f32),
+        this.#overlayTheme,
+        none
+      ) {
+        open: $(this.#cmdPaletteOpen),
+        theme: $(this.#themeSignal()),
+        density: $(some(this.#densitySignal()))
+      }
+    };
+  }
+
+  #renderOutlineButtons(): TemplateInstance {
+    let headings = extractHeadings(parseMarkdown(this.#mdSource));
+    let items = new GrowableArray<TemplateInstance>();
+    for (let h in headings) {
+      items.push(
+        @ui ButtonView(
+          `${h.text} (H${h.level})`,
+          () => {
+            this.#mdActiveHeading = h.text;
+          },
+          if (this.#mdActiveHeading
+            == h.text) ButtonVariant.Subtle else ButtonVariant.Outline,
+          ControlSize.Sm
+        )
+      );
+    }
+    return @ui Box {
+      style: wrapRowStyle,
+
+      $(items.toArray())
+    };
+  }
+
+  build(): TemplateInstance {
+    let knobs: Array<StoryKnob> = [
+      new SwitchKnob(
+        'strict',
+        'Strict Mode',
+        () => this.#patStrict,
+        (v) => {
+          this.#patStrict = v;
+        }
+      )
+    ];
+
+    let story = new Story(
+      this.#meta.title,
+      this.#meta.summary,
+      (ctx: StoryContext) => {
+        let id = this.#meta.id;
+        if (id == 'patterns/forms') {
+          return this.#renderFormsPattern(ctx);
+        }
+        if (id == 'patterns/master-detail') {
+          return this.#renderMasterDetailPattern(ctx);
+        }
+        if (id == 'patterns/editor-terminal') {
+          return this.#renderEditorTerminalPattern(ctx);
+        }
+        if (id == 'patterns/markdown-doc' || id == 'patterns/markdown-notes') {
+          return this.#renderMarkdownDocPattern(ctx);
+        }
+        return this.#renderCommandsOverlaysPattern(ctx);
+      },
+      knobs,
+      () => `// Interactive pattern: ${this.#meta.id}`,
+      false,
+      false,
+      this.#overlayTheme
+    );
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'PATTERNS',
+        this.#meta.title,
+        this.#meta.summary,
+        'Composition'
+      ))
+      $(story)
+    };
+  }
+}
+
+/**
+ * Render one of the 5 Patterns catalog pages (`patterns/forms`,
+ * `patterns/master-detail`, `patterns/editor-terminal`, `patterns/markdown-doc`,
+ * `patterns/commands-overlays`), or `null` if `pageId` belongs elsewhere.
+ */
+export function renderPatternGalleryPage(pageId: String, themeSignal: () => Style, densitySignal: () => Density, overlayTheme: Style = systemTheme): TemplateInstance | null {
+  let normalizedId = if (pageId
+    == 'patterns/markdown-notes') 'patterns/markdown-doc' else pageId;
+  if (normalizedId == 'patterns/forms'
+    || normalizedId == 'patterns/master-detail'
+    || normalizedId == 'patterns/editor-terminal'
+    || normalizedId == 'patterns/markdown-doc'
+    || normalizedId == 'patterns/commands-overlays') {
+    if (let Some {value as meta} = findCatalogPage(normalizedId)) {
+      let pageView = new PatternsGalleryPage(
+        meta,
+        themeSignal,
+        densitySignal,
+        overlayTheme
+      );
+      return @ui Box {
+        style: Style { width: full, axis: Axis.Column, align: Align.Stretch },
+
+        $(pageView)
+      };
+    }
+  }
+  return null;
+}
