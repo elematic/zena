@@ -1469,11 +1469,36 @@ final class ImportComponents {
   }
 }
 
+/** Takes the diagnostics reported under `code` out of `diagnostics`. */
+function dropDiagnostics(diagnostics: GrowableArray<Diagnostic>, code: DiagnosticCode) {
+  let kept = new Array<Diagnostic>();
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code != code) {
+      kept.push(diagnostic);
+    }
+  }
+  if (kept.length == diagnostics.length) {
+    return;
+  }
+  diagnostics.clear();
+  for (let diagnostic in kept) {
+    diagnostics.push(diagnostic);
+  }
+}
+
 /**
- * Settles the purity obligations of freshly checked modules: reports
- * each `static` condition and `old` argument that would change
- * something a caller can see, with the chain of calls that leads to
- * the change (docs/design/pure-functions.md).
+ * Settles the purity obligations of the modules of a check: reports
+ * each `static` condition, `old` argument and `readonly` body that
+ * would change something a caller can see, with the chain of calls
+ * that leads to the change (docs/design/pure-functions.md).
+ *
+ * `checked` holds every module's result, the ones carried from an
+ * earlier check included. A carried module is not checked again for
+ * its obligations. They are on its model, so they are settled again
+ * where they stand, and what an earlier settling reported is taken
+ * out first. Checking the module again would cost a check of every
+ * such file each time anything changed, and of a member of an import
+ * cycle by itself.
  *
  * A module that already has errors is passed over. Its expressions may
  * hold nodes without types, which the analysis would report as effects
@@ -1484,6 +1509,8 @@ function checkPurityObligations(checked: GrowableArray<CheckResult>, state: Shar
   for (let checkResult in checked) {
     let {model, diagnostics} = checkResult;
     if (!model.hasPurityObligations) { continue; }
+    dropDiagnostics(diagnostics, DiagnosticCode.ImpureExpression);
+    dropDiagnostics(model.diagnostics, DiagnosticCode.ImpureExpression);
     var hasErrors = false;
     for (let reported in diagnostics) {
       if (reported.severity == DiagnosticSeverity.Error) { hasErrors = true; }
@@ -1667,18 +1694,6 @@ function checkFiles(
         }
       }
     }
-    // Whether an expression is free of effects depends on the bodies of
-    // what it calls, in whichever files those are, and a body can change
-    // without its file's export signature changing. So when anything is
-    // checked again, so is every file that asked that of an expression.
-    if (mustCheck.size > 0) {
-      for (let file in result.files) {
-        if (previous.results.has(file.path) &&
-            previous.results[file.path].model.hasPurityObligations) {
-          mustCheck.add(file.path);
-        }
-      }
-    }
     for (let path in mustCheck) {
       sharedState.invalidatePath(path);
     }
@@ -1845,11 +1860,7 @@ function checkFiles(
     }
   };
 
-  // The results this call produced, as opposed to carried forward.
-  let checkedNow = new Array<CheckResult>();
-
   let recordChecked = (file: SourceFile, checkResult: CheckResult) => {
-    checkedNow.push(checkResult);
     allResults[file.path] = checkResult;
     allSources[file.path] = file.source;
     allAsts[file.path] = file.ast;
@@ -2000,8 +2011,16 @@ function checkFiles(
   }
   performance.end(tCheck);
 
+  // Every module's, and not only those checked now: whether a body
+  // changes something depends on the bodies it calls, in whichever
+  // files those are, and one of those can change without its file's
+  // export signature changing.
   let tPurity = nowMs();
-  checkPurityObligations(checkedNow, sharedState);
+  let settled = new Array<CheckResult>();
+  for (let entry in allResults) {
+    settled.push(entry.value);
+  }
+  checkPurityObligations(settled, sharedState);
   performance.add("check-purity", nowMs() - tPurity);
 
   // The entry module's result is always the last in topo order. A check

@@ -60,11 +60,17 @@ the analysis to find it afterwards, for the reason in the next
 paragraph.
 
 A verdict depends on bodies, and an export signature says nothing about
-a body. So an incremental check that checks anything again also checks
-again every library whose previous result holds an obligation of either
-kind (`SemanticModel.hasPurityObligations`; `checkCompilation`, where
-`mustCheck` is built). A new analysis is made per check; nothing of it
-is carried from one to the next.
+a body. So every check settles the obligations of every library, the
+ones whose results it carries from the check before included
+(`SemanticModel.hasPurityObligations`). A carried library is not checked
+again for that: its obligations are on its model, and
+`checkPurityObligations` first takes out what the settling before
+reported (`DiagnosticCode.ImpureExpression`, which nothing else
+reports). Checking such a library again would cost a check of each one
+whenever anything changed, the standard library's collections among
+them, and would check a member of an import cycle by itself. A new
+analysis is made per check; nothing of it is carried from one to the
+next.
 
 Where a member is used through an interface there is no body, and the
 analysis takes the interface's declaration for it

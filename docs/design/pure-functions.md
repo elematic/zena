@@ -130,9 +130,9 @@ lazy body checking ([lazy-body-checking.md](./lazy-body-checking.md))
 already allows, and the same on-demand walk is what the evaluator
 needs. The clauses of a compilation are judged after every library in
 it is checked, since a body a clause calls may be in a library that
-is checked later, and an incremental check judges them again whenever
-any library is checked again: a body can change without its library's
-export signature changing.
+is checked later, and an incremental check judges them again each
+time, without checking their libraries again: a body can change without
+its library's export signature changing.
 
 Two kinds of call cannot be inferred from the caller's side. A call
 through an interface, or of a method a subclass can override, reaches
