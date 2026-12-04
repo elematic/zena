@@ -399,14 +399,20 @@ allocated, which is what the usual initializer list assigns.
 Each of these is recorded as an effect, or as the fact named, where a
 finer analysis could show there is none:
 
-- A call through a function value or an interface, and iteration with
-  `for`/`in` over anything but an array or an `i32` range, which calls
-  the iterator through an interface.
-- The `eq`, `hash` and `to_string` intrinsics on a value of a type
-  parameter, which call a method the analysis cannot name. A hash
-  map's methods use them, so reading a `HashMap` is an effect, and so
-  is a map literal and a template literal that formats a value that is
-  not a number, a `boolean` or a `String`.
+- A call through a function value, and iteration with `for`/`in` over
+  anything but an array or an `i32` range, which calls the iterator
+  through an interface.
+- A use through an interface of a member the interface does not
+  promise is read-only. One it does promise is followed by the
+  promise: a `readonly` method or operator, a getter that is not
+  `mutating`, and a field. Such a use reads what can change and
+  changes nothing.
+- The `to_string` intrinsic on a value of a type parameter, which
+  calls a method the analysis cannot name. So a template literal that
+  formats a value that is not a number, a `boolean` or a `String` is
+  an effect. The `eq` and `hash` intrinsics are not: `operator ==` and
+  `hashCode` are read-only for every class, so a lookup in a
+  `HashMap` changes nothing.
 - A module variable a function fills on first use. Whoever calls the
   function sees one result, and the analysis sees an assignment.
 - `items.push(shared)` on a fresh `items` makes `items` hold a value

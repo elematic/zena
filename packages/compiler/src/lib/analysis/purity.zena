@@ -28,7 +28,8 @@ import {
   IdentifierPattern, ClassPattern, RecordPattern, ArrayPattern,
   BindingProperty, PropertyAssignment, SpreadElement,
   MapEntry, MatchCase, LetPatternCondition, FieldDefinition, MethodDefinition,
-  AccessorDeclaration, SetterInfo, FieldInitializer, SuperInitializer,
+  AccessorDeclaration, AccessorSignature, MethodSignature, SetterInfo,
+  FieldInitializer, SuperInitializer,
   CatchClause, Decorator, Parameter, ContractClause, ContractMode,
   ContractKind, decoratorStringArg, isOldCallee,
 } from '../ast.zena';
@@ -886,6 +887,59 @@ export final class PurityAnalysis {
     }
   }
 
+  /**
+   * Whether an interface promises that its member `key` changes
+   * nothing, so that a use through the interface is known to, whichever
+   * class implements it (docs/design/pure-functions.md, "Declaration"):
+   *
+   * - a method or operator declared `readonly`;
+   * - a getter, `get#name`, unless its signature says `mutating get`;
+   * - a field, whose read changes nothing by nature.
+   *
+   * The declaration is the interface's own or that of one it extends.
+   */
+  #interfacePromisesReadOnly(it: InterfaceType, key: String, depth: i32 = 0): boolean {
+    let source = it.genericSource ?? it;
+    let model = this.#modelOf(source.sourcePath, source.symbolId);
+    if (model != null) {
+      let owner = model;
+      if (owner.interfaceDeclarations.has(source.symbolId)) {
+        for (let member in owner.interfaceDeclarations[source.symbolId].body) {
+          if (member is MethodSignature) {
+            if (memberKeyOf(owner, member.name) == key) {
+              return member.isReadonly;
+            }
+          } else if (member is AccessorSignature) {
+            if (key == "get#" + member.name.name) {
+              return member.hasGetter && !member.isMutating;
+            }
+          } else if (member is FieldDefinition) {
+            if (key == "get#" + memberKeyOf(owner, member.name)) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+    if (depth < 100) {
+      for (let parent in source.extendsList) {
+        if (this.#interfacePromisesReadOnly(parent, key, depth + 1)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Records a use that changes nothing and may read anything: a member
+   * an interface promises is read-only, whose body is not at hand.
+   */
+  #readsOnly(frame: Frame, description: String, loc: SourceLocation | null): void {
+    frame.stateRead(description, loc);
+    frame.mutableRead(description, loc);
+  }
+
   /** The declarations of the member `key` that `ct` has or inherits: those of the nearest class that declares any. */
   #lookupMember(ct: ClassType, key: String, isStatic: boolean): GrowableArray<MemberDeclaration> {
     let found = new Array<MemberDeclaration>();
@@ -1192,9 +1246,14 @@ export final class PurityAnalysis {
       frame.effect("reads or writes linear memory", loc);
     } else if (name == "release_owned" || name == "share_reference" || name == "cancel.raise") {
       frame.effect("releases, shares or cancels, which the analysis does not follow", loc);
-    } else if (name == "eq" || name == "hash" || name == "to_string") {
+    } else if (name == "eq" || name == "hash") {
+      // `operator ==` and `hashCode` are read-only whatever class the
+      // value has (pure-functions.md, "Members that are read-only
+      // without saying so"), so the value's own is too.
+      this.#readsOnly(frame, "compares or hashes a value of a type parameter", loc);
+    } else if (name == "to_string") {
       frame.effect(
-        "compares, hashes or formats a value of a type parameter, which the analysis does not follow",
+        "formats a value of a type parameter, which the analysis does not follow",
         loc
       );
     }
@@ -1346,7 +1405,12 @@ export final class PurityAnalysis {
       return;
     }
     if (receiver is InterfaceType) {
-      frame.effect(`calls '${name}' through the interface '${receiver.name}'`, call.loc);
+      let description = `calls '${name}' through the interface '${receiver.name}'`;
+      if (this.#interfacePromisesReadOnly(receiver, accessKeyOf(frame.model, callee))) {
+        this.#readsOnly(frame, description, call.loc);
+      } else {
+        frame.effect(description, call.loc);
+      }
       return;
     }
     frame.effect(`calls '${name}' on a value the analysis does not follow`, call.loc);
@@ -2147,7 +2211,13 @@ export final class PurityAnalysis {
       return;
     }
     if (receiver is InterfaceType) {
-      frame.effect(`reads '${name}' through the interface '${receiver.name}'`, node.loc);
+      let description = `reads '${name}' through the interface '${receiver.name}'`;
+      let getterKey = "get#" + accessKeyOf(frame.model, node);
+      if (this.#interfacePromisesReadOnly(receiver, getterKey)) {
+        this.#readsOnly(frame, description, node.loc);
+      } else {
+        frame.effect(description, node.loc);
+      }
       return;
     }
     if (receiver is ArrayType || receiver is RecordType || receiver is TupleType ||
@@ -2224,7 +2294,12 @@ export final class PurityAnalysis {
       return;
     }
     if (receiver is InterfaceType) {
-      frame.effect(`indexes through the interface '${receiver.name}'`, loc);
+      let through = `indexes through the interface '${receiver.name}'`;
+      if (value == null && this.#interfacePromisesReadOnly(receiver, "[]")) {
+        this.#readsOnly(frame, through, loc);
+      } else {
+        frame.effect(through, loc);
+      }
       return;
     }
     frame.effect("indexes a value the analysis does not follow", loc);
