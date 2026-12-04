@@ -418,8 +418,9 @@ beside the checker's (pure-functions.md, "Inference"), which reads
 syntax and answers whether a function writes anything. The two have to
 agree where both speak, and a later step can have the checker's
 inference keep the set too, so that a hover and the verifier say the
-same. Module variables are not in the set yet, since the verifier has
-no model of them.
+same. [unit-analysis.md](./unit-analysis.md) proposes the reverse: one
+inference on ZIR, which the checker's rule reads. Module variables are
+not in the set yet, since the verifier has no model of them.
 
 The set also says of which objects each field may be written. Most
 methods write the fields of the object they are called on and nothing
