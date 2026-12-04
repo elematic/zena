@@ -1,5 +1,5 @@
 /**
- * App & Menus component specimen pages (`components/toolbar-status`,
+ * App & Menus component pages (`components/toolbar-status`,
  * `components/menu`, `components/command-toast`).
  */
 
@@ -21,7 +21,6 @@ import {
   CommandRegistry,
   ContextMenu,
   ControlSize,
-  FlexWrap,
   MenuBar,
   MenuButton,
   MenuButtonVariant,
@@ -88,17 +87,19 @@ import {
 import {CatalogPageMeta} from '../router.zena';
 import {
   SelectKnob,
-  Story,
-  StoryContext,
+  StoryDrawer,
   StoryKnob,
   SwitchKnob,
+  specimenStory,
 } from '../story.zena';
 import {
+  CatalogToc,
   captionTextStyle,
   catalogPageHeader,
+  catalogSection,
+  currentCatalogToc,
   monoReadoutStyle,
   pageStackStyle,
-  tokenSectionCard,
   wrapRowStyle,
 } from '../styles.zena';
 
@@ -156,31 +157,30 @@ function parseToastTone(id: String) {
   return ToastTone.Neutral;
 }
 
-/** Renderer for all 3 App & Menus component catalog pages. */
+/** Renderer for all 3 App & Menus component documentation pages. */
 export class CompAppPage extends View {
   #meta: CatalogPageMeta;
   #overlayTheme: Style;
+  #toc: CatalogToc | null;
 
-  // Toolbar, ActivityBar & StatusBar
   @signal var #activeRailId: String = 'files';
   @signal var #showBarBorders: boolean = true;
   @signal var #barStatus: String = 'Click toolbar, activity rail, or status segment';
 
-  // Menus
   @signal var #menuVariant: String = 'default';
   @signal var #menuSplit: boolean = true;
   @signal var #wordWrapChecked: boolean = true;
   @signal var #densityRadio: String = 'comfortable';
   @signal var #menuLog: String = 'Select any menu item, toggle, or submenu';
 
-  // CommandPalette & Toast
   @signal var #paletteOpen: boolean = false;
   @signal var #toastTone: String = 'info';
   @signal var #toastLog: String = 'Trigger a toast or open the specimen palette';
   #toastHost: ToastHost;
   #specimenRegistry: CommandRegistry = new CommandRegistry();
 
-  new(meta: CatalogPageMeta, overlayTheme: Style = systemTheme) : #meta = meta, #overlayTheme = overlayTheme, #toastHost = new ToastHost(
+  new(meta: CatalogPageMeta, overlayTheme: Style = systemTheme, toc: CatalogToc | null = null) : #meta = meta, #overlayTheme = overlayTheme, #toc = toc
+    ?? currentCatalogToc(), #toastHost = new ToastHost(
     ToastPlacement.BottomRight,
     4,
     16.0,
@@ -297,10 +297,8 @@ export class CompAppPage extends View {
       )
     ];
 
-    let story = new Story(
-      'Toolbar, ActivityBar & StatusBar Specimen',
-      'Application chrome bars pairing ToolbarGroup, ToolbarSpacer, ActivityBar rail, and semantic StatusBar segments.',
-      (ctx: StoryContext) => {
+    let overviewStory = specimenStory(
+      (ctx) => {
         let railItems: Array<ActivityBarItem> = [
           new ActivityBarItem('files', iconFolder, 'Explorer'),
           new ActivityBarItem('search', iconSearch, 'Search', 3),
@@ -415,8 +413,40 @@ export class CompAppPage extends View {
       knobs,
       () => `ToolbarView(Orientation.Horizontal, ${this.#showBarBorders}) { ... }\nnew ActivityBar(railItems, '${this.#activeRailId}', onSelect)\nnew StatusBar(leftSegments, rightSegments, onSelect)`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Toolbar & StatusBar Overview Story'
+    );
+
+    let tonesStory = specimenStory(
+      (_ctx) => {
+        let left: Array<StatusSegment> = [
+          new StatusSegment('n', 'Neutral', null, StatusTone.Neutral),
+          new StatusSegment('a', 'Accent', null, StatusTone.Accent),
+          new StatusSegment('s', 'Success', null, StatusTone.Success)
+        ];
+        let right: Array<StatusSegment> = [
+          new StatusSegment('w', 'Warning', null, StatusTone.Warning),
+          new StatusSegment('d', 'Danger', null, StatusTone.Danger)
+        ];
+        return @ui Box {
+          style: appWellStyle,
+
+          Box {
+            style: chromeShellStyle,
+
+            $(new StatusBar(left, right, null, 'Semantic tones'))
+          }
+        };
+      },
+      [],
+      () => `new StatusSegment('s', 'Success', null, StatusTone.Success)\nnew StatusSegment('w', 'Warning', null, StatusTone.Warning)\nnew StatusSegment('d', 'Danger', null, StatusTone.Danger)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'StatusBar Tones Story'
     );
 
     return @ui Box {
@@ -428,7 +458,28 @@ export class CompAppPage extends View {
         this.#meta.summary,
         'toolbar.zena'
       ))
-      $(story)
+      $(catalogSection(
+        'overview',
+        'Overview',
+        'Application chrome primitives coordinate horizontal toolbars, vertical activity rails, and bottom status bars.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(overviewStory)
+        },
+        this.#toc
+      ))
+      $(catalogSection(
+        'tones',
+        'StatusBar Semantic Tones',
+        'StatusBar segments convey branch, check, warning, and error states with interactive click triggers.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(tonesStory)
+        },
+        this.#toc
+      ))
     };
   }
 
@@ -453,10 +504,8 @@ export class CompAppPage extends View {
       )
     ];
 
-    let story = new Story(
-      'MenuBar, MenuButton, MenuPanel & ContextMenu Specimen',
-      'Inspect anchored MenuBar and MenuButton triggers, inline MenuPanel rows (items, checkboxes, radios, submenus), and right-click ContextMenu zones.',
-      (ctx: StoryContext) => {
+    let overviewStory = specimenStory(
+      (ctx) => {
         let items = this.#buildMenuEntries();
         let variant = if (this.#menuVariant == 'primary') {
           MenuButtonVariant.Primary;
@@ -530,7 +579,7 @@ export class CompAppPage extends View {
             ) {
               Box {
                 style: Style {
-                  padding: { x: 14.0, y: 10.0 },
+                  padding: { x: 14.0, y: 8.0 },
                   borderWidth: 1.0,
 
                   useProp(backgroundProp, surfaceRaised)
@@ -539,54 +588,53 @@ export class CompAppPage extends View {
                 },
 
                 Text(
-                  'Right-click or Ctrl+click here for ContextMenu'
+                  'Right-click or Ctrl+click for ContextMenu'
                 ) { style: captionTextStyle }
               }
             }
           }
-          Box {
-            style: Style {
-              axis: Axis.Row,
-              align: Align.Start,
-              flexWrap: FlexWrap.Wrap,
-              gap: 16.0,
-              width: full
-            },
-
-            $(new MenuPanel(
-              items,
-              this.#overlayTheme,
-              none,
-              null,
-              'Inline MenuPanel',
-              defaultPlatform(),
-              false,
-              false,
-              false,
-              false,
-              (id) => {
-                this.#menuLog = `Inline panel selected: ${id}`;
-              }
-            ))
-            Box {
-              style: Style {
-                grow: 1.0,
-                minWidth: px(200.0),
-                axis: Axis.Column,
-                gap: 6.0
-              },
-
-              Text('Menu Event Readout') { style: captionTextStyle }
-              Text(this.#menuLog) { style: monoReadoutStyle }
-            }
-          }
+          Text(this.#menuLog) { style: monoReadoutStyle }
         };
       },
       knobs,
-      () => `new MenuButton('Actions', items, onSelect, onPrimary, ${this.#menuSplit}, iconSparkles, MenuButtonVariant.${this.#menuVariant})\nnew MenuPanel(items, theme)`,
+      () => `new MenuBar(menus, onSelect, overlayTheme)\nnew MenuButton('Actions', items, onSelect, onPrimary, ${this.#menuSplit}, iconSparkles, MenuButtonVariant.${this.#menuVariant})`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Menu Overview Story'
+    );
+
+    let panelStory = specimenStory(
+      (_ctx) => {
+        let items = this.#buildMenuEntries();
+        return @ui Box {
+          style: appWellStyle,
+
+          $(new MenuPanel(
+            items,
+            this.#overlayTheme,
+            none,
+            null,
+            'Inline MenuPanel',
+            defaultPlatform(),
+            false,
+            false,
+            false,
+            false,
+            (id) => {
+              this.#menuLog = `Inline panel selected: ${id}`;
+            }
+          ))
+        };
+      },
+      [],
+      () => `new MenuPanel([\n  menuSection('DOCUMENT'),\n  menuItem('save', 'Save Workspace', onSave, iconSave, 'Mod+S'),\n  menuCheckbox('wrap', 'Word Wrap', checked, onToggle),\n  menuSubmenu('export', 'Export Bundle', subItems)\n], overlayTheme)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Inline MenuPanel Story'
     );
 
     return @ui Box {
@@ -598,7 +646,28 @@ export class CompAppPage extends View {
         this.#meta.summary,
         'menu.zena'
       ))
-      $(story)
+      $(catalogSection(
+        'overview',
+        'Overview',
+        'Anchored MenuBar, split MenuButton, and right-click ContextMenu share one composable menu entry model.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(overviewStory)
+        },
+        this.#toc
+      ))
+      $(catalogSection(
+        'panel',
+        'Inline MenuPanel',
+        'MenuPanel renders sections, icons, shortcut badges, checkboxes, radio items, and nested submenus inline.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(panelStory)
+        },
+        this.#toc
+      ))
     };
   }
 
@@ -615,10 +684,8 @@ export class CompAppPage extends View {
       )
     ];
 
-    let story = new Story(
-      'CommandPalette & Toast Specimen',
-      'Trigger fuzzy-filter CommandPalette overlays and enqueue semantic Toast notifications via ToastHost.',
-      (ctx: StoryContext) => {
+    let overviewStory = specimenStory(
+      (ctx) => {
         let tone = parseToastTone(this.#toastTone);
         return @ui Box {
           mark: 'redline-box',
@@ -665,10 +732,66 @@ export class CompAppPage extends View {
         };
       },
       knobs,
-      () => `toastHost.show('Token Snapshot Ready', 'Triggered notification.', ToastTone.${this.#toastTone})\nCommandPalette(registry, open, onOpenChange, onExecute)`,
+      () => `CommandPalette(registry, open, onOpenChange, onExecute)\ntoastHost.show('Token Snapshot Ready', 'Triggered notification.', ToastTone.${this.#toastTone})`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'CommandPalette & Toast Overview Story'
+    );
+
+    let tonesStory = specimenStory(
+      (_ctx) => @ui Box {
+        style: appWellStyle,
+
+        $(new Toast(
+          new ToastItem(
+            't1',
+            'Neutral Notice',
+            'Background task queued.',
+            ToastTone.Neutral
+          )
+        ))
+        $(new Toast(
+          new ToastItem(
+            't2',
+            'Info Update',
+            'Theme tokens synchronized across panes.',
+            ToastTone.Info
+          )
+        ))
+        $(new Toast(
+          new ToastItem(
+            't3',
+            'Build Succeeded',
+            'All test targets passed cleanly.',
+            ToastTone.Success
+          )
+        ))
+        $(new Toast(
+          new ToastItem(
+            't4',
+            'Contrast Warning',
+            'High-contrast outline override active.',
+            ToastTone.Warning
+          )
+        ))
+        $(new Toast(
+          new ToastItem(
+            't5',
+            'Validation Error',
+            'Could not persist empty configuration.',
+            ToastTone.Danger
+          )
+        ))
+      },
+      [],
+      () => `new Toast(new ToastItem('t2', 'Info Update', 'Synchronized.', ToastTone.Info))\nnew Toast(new ToastItem('t3', 'Build Succeeded', 'Passed.', ToastTone.Success))\nnew Toast(new ToastItem('t5', 'Validation Error', 'Failed.', ToastTone.Danger))`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Toast Tones Story'
     );
 
     return @ui Box {
@@ -703,54 +826,27 @@ export class CompAppPage extends View {
         withAlpha(black, 0.45 as f32),
         this.#overlayTheme
       ) { open: $(this.#paletteOpen) }
-      $(story)
-      $(tokenSectionCard(
-        'Inline Toast Tone Variants',
-        'Static Toast previews across Neutral, Info, Success, Warning, and Danger tones.',
+      $(catalogSection(
+        'overview',
+        'Overview',
+        'CommandPalette provides fuzzy command execution while ToastHost manages stacked transient notifications.',
         () => @ui Box {
-          style: Style { width: full, axis: Axis.Column, gap: 10.0 },
+          style: Style { width: full, axis: Axis.Column },
 
-          $(new Toast(
-            new ToastItem(
-              't1',
-              'Neutral Notice',
-              'Background task queued.',
-              ToastTone.Neutral
-            )
-          ))
-          $(new Toast(
-            new ToastItem(
-              't2',
-              'Info Update',
-              'Theme tokens synchronized across panes.',
-              ToastTone.Info
-            )
-          ))
-          $(new Toast(
-            new ToastItem(
-              't3',
-              'Build Succeeded',
-              'All test targets passed cleanly.',
-              ToastTone.Success
-            )
-          ))
-          $(new Toast(
-            new ToastItem(
-              't4',
-              'Contrast Warning',
-              'High-contrast outline override active.',
-              ToastTone.Warning
-            )
-          ))
-          $(new Toast(
-            new ToastItem(
-              't5',
-              'Validation Error',
-              'Could not persist empty configuration.',
-              ToastTone.Danger
-            )
-          ))
-        }
+          $(overviewStory)
+        },
+        this.#toc
+      ))
+      $(catalogSection(
+        'tones',
+        'Toast Tone Variants',
+        'Neutral, Info, Success, Warning, and Danger toast treatments carry semantic borders and icons.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(tonesStory)
+        },
+        this.#toc
       ))
     };
   }

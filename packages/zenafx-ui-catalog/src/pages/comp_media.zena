@@ -1,5 +1,5 @@
 /**
- * Media component specimen pages (`components/icon`, `components/image`,
+ * Media component pages (`components/icon`, `components/image`,
  * `components/avatar`, `components/figure`).
  */
 
@@ -70,18 +70,20 @@ import {CatalogPageMeta} from '../router.zena';
 import {
   SelectKnob,
   SliderKnob,
-  Story,
-  StoryContext,
+  StoryDrawer,
   StoryKnob,
   SwitchKnob,
   TextKnob,
+  specimenStory,
 } from '../story.zena';
 import {
+  CatalogToc,
   captionTextStyle,
   catalogPageHeader,
+  catalogSection,
+  currentCatalogToc,
   monoReadoutStyle,
   pageStackStyle,
-  tokenSectionCard,
   wrapRowStyle,
 } from '../styles.zena';
 
@@ -417,32 +419,30 @@ function parseAvatarStatus(id: String) {
   return AvatarStatus.None;
 }
 
-/** Renderer for all 4 Media component catalog pages. */
+/** Renderer for all 4 Media component documentation pages. */
 export class CompMediaPage extends View {
   #meta: CatalogPageMeta;
   #overlayTheme: Style;
+  #toc: CatalogToc | null;
 
-  // Icon
   @signal var #iconSize: String = 'lg';
   @signal var #iconTint: String = 'accent';
 
-  // Image
   @signal var #imageFit: String = 'cover';
   @signal var #imageRadius: f64 = 10.0;
   @signal var #showFallback: boolean = false;
 
-  // Avatar
   @signal var #avatarName: String = 'Ada Lovelace';
   @signal var #avatarSize: String = 'lg';
   @signal var #avatarShape: String = 'circle';
   @signal var #avatarStatus: String = 'online';
 
-  // Figure
   @signal var #figureAlign: String = 'center';
   @signal var #figureGap: f64 = 8.0;
   @signal var #figureCaption: String = 'Decoded raster asset framed inside a semantic Figure container.';
 
-  new(meta: CatalogPageMeta, overlayTheme: Style = systemTheme) : #meta = meta, #overlayTheme = overlayTheme, super() {}
+  new(meta: CatalogPageMeta, overlayTheme: Style = systemTheme, toc: CatalogToc | null = null) : #meta = meta, #overlayTheme = overlayTheme, #toc = toc
+    ?? currentCatalogToc(), super() {}
 
   #buildIconPage(): TemplateInstance {
     let knobs: Array<StoryKnob> = [
@@ -466,10 +466,8 @@ export class CompMediaPage extends View {
       )
     ];
 
-    let story = new Story(
-      'Icon Specimen & Multi-Color Layers',
-      'Pure-Zena 24x24 VectorGraphic icons supporting inherited CurrentColor tinting and fixed multi-color IDE layers.',
-      (_ctx: StoryContext) => {
+    let overviewStory = specimenStory(
+      (_ctx) => {
         let size = parseIconSize(this.#iconSize);
         let tintProp = parseTintProp(this.#iconTint);
         return @ui Box {
@@ -494,10 +492,26 @@ export class CompMediaPage extends View {
             $(new Icon(iconCheckCircle, size))
             $(new Icon(iconFolderOpen, size))
           }
+        };
+      },
+      knobs,
+      () => `new Icon(iconSparkles, IconSize.${this.#iconSize})\nnew Icon(iconSearch, IconSize.${this.#iconSize})\nnew Icon(iconSettings, IconSize.${this.#iconSize})`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Icon Overview Story'
+    );
+
+    let multicolorStory = specimenStory(
+      (_ctx) => {
+        let size = parseIconSize(this.#iconSize);
+        return @ui Box {
+          style: mediaWellStyle,
+
           Box {
             style: wrapRowStyle,
 
-            Text('Multi-color IDE file icons:') { style: captionTextStyle }
             $(new Icon(iconFileZena, size))
             $(new Icon(iconFileRust, size))
             $(new Icon(iconFileTypeScript, size))
@@ -506,11 +520,13 @@ export class CompMediaPage extends View {
           }
         };
       },
-      knobs,
-      () => `new Icon(iconSparkles, IconSize.${this.#iconSize})\nnew Icon(iconFileZena, IconSize.${this.#iconSize})`,
+      [],
+      () => `new Icon(iconFileZena, IconSize.Lg)\nnew Icon(iconFileRust, IconSize.Lg)\nnew Icon(iconFileTypeScript, IconSize.Lg)`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Multi-Color File Icons Story'
     );
 
     return @ui Box {
@@ -522,7 +538,28 @@ export class CompMediaPage extends View {
         this.#meta.summary,
         'icon.zena'
       ))
-      $(story)
+      $(catalogSection(
+        'overview',
+        'Overview',
+        'Pure-Zena 24x24 VectorGraphic icons inherit text color from their ancestor style or semantic props.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(overviewStory)
+        },
+        this.#toc
+      ))
+      $(catalogSection(
+        'multicolor',
+        'Multi-Color Layers',
+        'File-type icons combine solid semantic fills across multiple vector layers regardless of parent tint.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(multicolorStory)
+        },
+        this.#toc
+      ))
     };
   }
 
@@ -558,10 +595,8 @@ export class CompMediaPage extends View {
       )
     ];
 
-    let story = new Story(
-      'ImageView Specimen',
-      'Decodes PNG/JPEG/WebP bytes with ImageFit scaling, rounded clipping, aspect ratios, and clean fallback views.',
-      (_ctx: StoryContext) => {
+    let overviewStory = specimenStory(
+      (_ctx) => {
         let fit = if (this.#imageFit == 'contain') {
           ImageFit.Contain;
         } else if (this.#imageFit == 'fill') {
@@ -618,26 +653,19 @@ export class CompMediaPage extends View {
         };
       },
       knobs,
-      () => `new ImageView(pngBytes, 0 as u32, ImageFit.${this.#imageFit}, 'Sample emblem', 0.0, ${this.#imageRadius})`,
+      () => `new ImageView(\n  pngBytes,\n  0 as u32,\n  ImageFit.${this.#imageFit},\n  'Sample emblem',\n  0.0,\n  ${this.#imageRadius}\n)`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'ImageView Overview Story'
     );
 
-    return @ui Box {
-      style: pageStackStyle,
+    let fitStory = specimenStory(
+      (_ctx) => @ui Box {
+        style: mediaWellStyle,
 
-      $(catalogPageHeader(
-        'COMPONENTS / MEDIA',
-        this.#meta.title,
-        this.#meta.summary,
-        'image.zena'
-      ))
-      $(story)
-      $(tokenSectionCard(
-        'ImageFit Comparison (180x88 Frame)',
-        'Contain preserves full aspect with letterboxing, Cover fills and crops, and Fill stretches.',
-        () => @ui Box {
+        Box {
           style: wrapRowStyle,
 
           $(new ImageView(
@@ -677,6 +705,46 @@ export class CompMediaPage extends View {
             Style { width: px(140.0), height: px(76.0) }
           ))
         }
+      },
+      [],
+      () => `new ImageView(bytes, 0 as u32, ImageFit.Contain, 'Contain', 0.0, 8.0)\nnew ImageView(bytes, 0 as u32, ImageFit.Cover, 'Cover', 0.0, 8.0)\nnew ImageView(bytes, 0 as u32, ImageFit.Fill, 'Fill', 0.0, 8.0)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'ImageFit Comparison Story'
+    );
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'COMPONENTS / MEDIA',
+        this.#meta.title,
+        this.#meta.summary,
+        'image.zena'
+      ))
+      $(catalogSection(
+        'overview',
+        'Overview',
+        'ImageView decodes raster bytes natively and handles corner clipping, opacity, and custom fallback trees.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(overviewStory)
+        },
+        this.#toc
+      ))
+      $(catalogSection(
+        'fit',
+        'Fit Modes',
+        'Contain letterboxes the source inside the bounds, Cover fills and crops, and Fill stretches non-uniformly.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(fitStory)
+        },
+        this.#toc
       ))
     };
   }
@@ -721,10 +789,8 @@ export class CompMediaPage extends View {
       )
     ];
 
-    let story = new Story(
-      'Avatar & Presence Dot Specimen',
-      'Automatic initials derivation, hashed deterministic semantic tones, raster photo support, and status indicators.',
-      (_ctx: StoryContext) => {
+    let overviewStory = specimenStory(
+      (_ctx) => {
         let size = parseAvatarSize(this.#avatarSize);
         let shape = if (this.#avatarShape
           == 'rounded') AvatarShape.Rounded else AvatarShape.Circle;
@@ -746,16 +812,6 @@ export class CompMediaPage extends View {
               status,
               AvatarTone.Auto
             ))
-            $(new Avatar(
-              this.#avatarName,
-              null,
-              mediaGradientPng,
-              0 as u32,
-              size,
-              shape,
-              status,
-              AvatarTone.Accent
-            ))
             $(new Badge(
               `${this.#avatarName} · ${this.#avatarStatus}`,
               SemanticTone.Neutral,
@@ -766,26 +822,19 @@ export class CompMediaPage extends View {
         };
       },
       knobs,
-      () => `new Avatar('${this.#avatarName}', null, null, 0 as u32, AvatarSize.${this.#avatarSize}, AvatarShape.${this.#avatarShape}, AvatarStatus.${this.#avatarStatus})`,
+      () => `new Avatar(\n  '${this.#avatarName}',\n  null,\n  null,\n  0 as u32,\n  AvatarSize.${this.#avatarSize},\n  AvatarShape.${this.#avatarShape},\n  AvatarStatus.${this.#avatarStatus}\n)`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Avatar Overview Story'
     );
 
-    return @ui Box {
-      style: pageStackStyle,
+    let galleryStory = specimenStory(
+      (_ctx) => @ui Box {
+        style: mediaWellStyle,
 
-      $(catalogPageHeader(
-        'COMPONENTS / MEDIA',
-        this.#meta.title,
-        this.#meta.summary,
-        'avatar.zena'
-      ))
-      $(story)
-      $(tokenSectionCard(
-        'Size & Status Gallery',
-        'Xs (20px) through Xl (56px) alongside Online, Busy, Away, and Offline presence rings.',
-        () => @ui Box {
+        Box {
           style: wrapRowStyle,
 
           $(new Avatar(
@@ -827,7 +876,7 @@ export class CompMediaPage extends View {
           $(new Avatar(
             'Barbara Liskov',
             null,
-            null,
+            mediaGradientPng,
             0 as u32,
             AvatarSize.Xl,
             AvatarShape.Circle,
@@ -835,6 +884,46 @@ export class CompMediaPage extends View {
             AvatarTone.Accent
           ))
         }
+      },
+      [],
+      () => `new Avatar('Grace Hopper', null, null, 0 as u32, AvatarSize.Xs, AvatarShape.Circle, AvatarStatus.Online)\nnew Avatar('Barbara Liskov', null, pngBytes, 0 as u32, AvatarSize.Xl, AvatarShape.Circle)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Avatar Size & Presence Gallery Story'
+    );
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'COMPONENTS / MEDIA',
+        this.#meta.title,
+        this.#meta.summary,
+        'avatar.zena'
+      ))
+      $(catalogSection(
+        'overview',
+        'Overview',
+        'Avatars derive crisp initials automatically or render decoded raster photos with semantic presence dots.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(overviewStory)
+        },
+        this.#toc
+      ))
+      $(catalogSection(
+        'gallery',
+        'Sizes, Photos & Presence',
+        'Scale from Xs (20px) to Xl (56px) in circle or rounded frames with status indicators.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(galleryStory)
+        },
+        this.#toc
       ))
     };
   }
@@ -872,10 +961,8 @@ export class CompMediaPage extends View {
       )
     ];
 
-    let story = new Story(
-      'Figure & Figcaption Specimen',
-      'Semantic media framing pairing visual specimens with aligned Figcaption descriptions.',
-      (_ctx: StoryContext) => {
+    let overviewStory = specimenStory(
+      (_ctx) => {
         let align = if (this.#figureAlign == 'start') {
           FigureAlign.Start;
         } else if (this.#figureAlign == 'end') {
@@ -901,17 +988,32 @@ export class CompMediaPage extends View {
               Style { width: px(220.0), height: px(96.0) }
             ))
           }
-          $(new Figcaption(
-            'Standalone Figcaption aligned Start below supplementary artwork.',
-            FigureAlign.Start
-          ))
         };
       },
       knobs,
       () => `Figure('${this.#figureCaption}', FigureAlign.${this.#figureAlign}, ${this.#figureGap}) {\n  ImageView(...)\n}`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Figure Overview Story'
+    );
+
+    let captionsStory = specimenStory(
+      (_ctx) => @ui Box {
+        style: mediaWellStyle,
+
+        $(new Figcaption('Start-aligned caption text.', FigureAlign.Start))
+        $(new Figcaption('Center-aligned caption text.', FigureAlign.Center))
+        $(new Figcaption('End-aligned caption text.', FigureAlign.End))
+      },
+      [],
+      () => `new Figcaption('Start-aligned caption.', FigureAlign.Start)\nnew Figcaption('Center-aligned caption.', FigureAlign.Center)\nnew Figcaption('End-aligned caption.', FigureAlign.End)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Standalone Figcaption Story'
     );
 
     return @ui Box {
@@ -923,7 +1025,28 @@ export class CompMediaPage extends View {
         this.#meta.summary,
         'figure.zena'
       ))
-      $(story)
+      $(catalogSection(
+        'overview',
+        'Overview',
+        'Figure frames media content alongside a configurable vertical gap and aligned Figcaption.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(overviewStory)
+        },
+        this.#toc
+      ))
+      $(catalogSection(
+        'captions',
+        'Caption Alignment',
+        'Figcaption can also be placed standalone with Start, Center, or End alignment.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(captionsStory)
+        },
+        this.#toc
+      ))
     };
   }
 

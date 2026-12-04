@@ -1,5 +1,5 @@
 /**
- * Data component specimen pages (`components/data-table`, `components/tree-view`,
+ * Data component pages (`components/data-table`, `components/tree-view`,
  * `components/miller-columns`).
  */
 
@@ -15,12 +15,10 @@ import {
   ColumnAlign,
   DataColumn,
   DataTable,
-  FlatTreeRow,
   MillerColumns,
   SelectOption,
   SelectionMode,
   SemanticTone,
-  SortSpec,
   Style,
   TemplateInstance,
   Text,
@@ -55,14 +53,17 @@ import {
 import {CatalogPageMeta} from '../router.zena';
 import {
   SelectKnob,
-  Story,
-  StoryContext,
+  StoryDrawer,
   StoryKnob,
   SwitchKnob,
+  specimenStory,
 } from '../story.zena';
 import {
+  CatalogToc,
   captionTextStyle,
   catalogPageHeader,
+  catalogSection,
+  currentCatalogToc,
   monoReadoutStyle,
   pageStackStyle,
   wrapRowStyle,
@@ -93,6 +94,18 @@ let selectionModeOptions: Array<SelectOption> = [
 let dataViewportStyle = Style {
   width: full,
   height: px(250.0),
+  axis: Axis.Column,
+  align: Align.Stretch,
+  borderWidth: 1.0,
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderSubtle)
+  useProp(cornerRadiusProp, radiusMd)
+};
+
+let compactViewportStyle = Style {
+  width: full,
+  height: px(168.0),
   axis: Axis.Column,
   align: Align.Stretch,
   borderWidth: 1.0,
@@ -150,6 +163,16 @@ function buildSampleRows() {
   );
 }
 
+function buildCompactRows() {
+  return growable(
+    [
+      new PackageRow('zenafx-ui', 'Components', 'Ready', 42),
+      new PackageRow('zenafx-render', 'Graphics', 'Ready', 18),
+      new PackageRow('zenafx-ui-catalog', 'Reference App', 'Active', 17)
+    ]
+  );
+}
+
 function buildSampleTreeRoots() {
   let srcChildren = growable(
     [
@@ -163,14 +186,14 @@ function buildSampleTreeRoots() {
         new FsEntry(
           'story.zena',
           'zena',
-          'Specimen container with zoom and redlines'
+          'Specimen container with zoom and specs'
         ),
         null
       ),
       new TreeNode<FsEntry>(
-        'src/redlines.zena',
+        'src/specs.zena',
         new FsEntry(
-          'redlines.zena',
+          'specs.zena',
           'zena',
           'Runtime node and Parley text metrics overlay'
         ),
@@ -277,25 +300,24 @@ function iconForFsKind(kind: String, expanded: boolean = false) {
   return iconFileMarkdown;
 }
 
-/** Renderer for all 3 Data component catalog pages. */
+/** Renderer for all 3 Data component documentation pages. */
 export class CompDataPage extends View {
   #meta: CatalogPageMeta;
   #overlayTheme: Style;
+  #toc: CatalogToc | null;
 
-  // DataTable
   @signal var #tableSelectMode: String = 'multiple';
   @signal var #tableStatus: String = 'Click any column header to sort or select rows';
 
-  // TreeView
   @signal var #treeShowGuides: boolean = true;
   @signal var #treeSelectMode: String = 'single';
   @signal var #treeStatus: String = 'Selected: none';
 
-  // MillerColumns
   @signal var #millerPreviewBranches: boolean = true;
   @signal var #millerStatus: String = 'Select a folder or file column item';
 
-  new(meta: CatalogPageMeta, overlayTheme: Style = systemTheme) : #meta = meta, #overlayTheme = overlayTheme, super() {}
+  new(meta: CatalogPageMeta, overlayTheme: Style = systemTheme, toc: CatalogToc | null = null) : #meta = meta, #overlayTheme = overlayTheme, #toc = toc
+    ?? currentCatalogToc(), super() {}
 
   #buildDataTablePage(): TemplateInstance {
     let knobs: Array<StoryKnob> = [
@@ -310,10 +332,8 @@ export class CompDataPage extends View {
       )
     ];
 
-    let story = new Story(
-      'DataTable Specimen',
-      'Virtualized sortable and column-resizable table with custom cell badges and multi-row selection.',
-      (_ctx: StoryContext) => {
+    let overviewStory = specimenStory(
+      (_ctx) => {
         let mode = if (this.#tableSelectMode == 'single') {
           SelectionMode.Single;
         } else {
@@ -382,7 +402,7 @@ export class CompDataPage extends View {
           (row, _idx) => {
             this.#tableStatus = `Activated ${row.name}`;
           },
-          (sorts: GrowableArray<SortSpec>) => {
+          (sorts) => {
             if (sorts.length == 0) {
               this.#tableStatus = 'Sort cleared';
             } else {
@@ -403,10 +423,80 @@ export class CompDataPage extends View {
         };
       },
       knobs,
-      () => `new DataTable<PackageRow>(columns, rows, (r, i) => r.name, SelectionMode.${this.#tableSelectMode})`,
+      () => `new DataTable<PackageRow>(\n  columns,\n  rows,\n  (r, i) => r.name,\n  SelectionMode.${this.#tableSelectMode}\n)`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'DataTable Overview Story'
+    );
+
+    let customCellsStory = specimenStory(
+      (_ctx) => {
+        let cols = growable(
+          [
+            new DataColumn<PackageRow>(
+              'name',
+              'Package',
+              (r) => r.name,
+              200.0,
+              120.0,
+              320.0,
+              1.0
+            ),
+            new DataColumn<PackageRow>(
+              'status',
+              'Status',
+              (r) => r.status,
+              120.0,
+              80.0,
+              200.0,
+              0.0,
+              ColumnAlign.Start,
+              true,
+              true,
+              (r) => new Badge(
+                r.status,
+                statusTone(r.status),
+                BadgeVariant.Soft,
+                BadgeSize.Sm
+              )
+            ),
+            new DataColumn<PackageRow>(
+              'modules',
+              'Modules',
+              (r) => `${r.modules}`,
+              100.0,
+              70.0,
+              160.0,
+              0.0,
+              ColumnAlign.End
+            )
+          ]
+        );
+        let compactTable = new DataTable<PackageRow>(
+          cols,
+          buildCompactRows(),
+          (r, _i) => r.name,
+          SelectionMode.Single
+        );
+        return @ui Box {
+          style: dataWellStyle,
+
+          Box {
+            style: compactViewportStyle,
+
+            $(compactTable)
+          }
+        };
+      },
+      [],
+      () => `new DataColumn<PackageRow>(\n  'status', 'Status', (r) => r.status, 120.0, 80.0, 200.0, 0.0,\n  ColumnAlign.Start, true, true,\n  (r) => new Badge(r.status, SemanticTone.Success, BadgeVariant.Soft, BadgeSize.Sm)\n)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'DataTable Custom Cells Story'
     );
 
     return @ui Box {
@@ -418,7 +508,28 @@ export class CompDataPage extends View {
         this.#meta.summary,
         'data_table.zena'
       ))
-      $(story)
+      $(catalogSection(
+        'overview',
+        'Overview',
+        'Virtualized DataTable supports resizable columns, multi-column sorting, and single or multiple row selection.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(overviewStory)
+        },
+        this.#toc
+      ))
+      $(catalogSection(
+        'cells',
+        'Custom Cell Renderers',
+        'Columns accept custom view builders and numeric ColumnAlign.End alignment without sacrificing row virtualization.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(customCellsStory)
+        },
+        this.#toc
+      ))
     };
   }
 
@@ -443,10 +554,8 @@ export class CompDataPage extends View {
       )
     ];
 
-    let story = new Story(
-      'TreeView Specimen',
-      'Expandable hierarchical tree with optional indent guides, file-type icons, and keyboard navigation.',
-      (_ctx: StoryContext) => {
+    let overviewStory = specimenStory(
+      (_ctx) => {
         let mode = if (this.#treeSelectMode == 'multiple') {
           SelectionMode.Multiple;
         } else {
@@ -455,10 +564,7 @@ export class CompDataPage extends View {
         let tree = new TreeView<FsEntry>(
           buildSampleTreeRoots(),
           (item) => item.name,
-          (row: FlatTreeRow<FsEntry>) => iconForFsKind(
-            row.item.kind,
-            row.expanded
-          ),
+          (row) => iconForFsKind(row.item.kind, row.expanded),
           mode,
           0.0,
           4,
@@ -491,10 +597,44 @@ export class CompDataPage extends View {
         };
       },
       knobs,
-      () => `new TreeView<FsEntry>(roots, (e) => e.name, iconProvider, SelectionMode.${this.#treeSelectMode}, 0.0, 4, ${this.#treeShowGuides})`,
+      () => `new TreeView<FsEntry>(\n  roots,\n  (e) => e.name,\n  (row) => iconForFsKind(row.item.kind, row.expanded),\n  SelectionMode.${this.#treeSelectMode},\n  0.0, 4, ${this.#treeShowGuides}\n)`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'TreeView Overview Story'
+    );
+
+    let compactStory = specimenStory(
+      (_ctx) => {
+        let compactTree = new TreeView<FsEntry>(
+          buildSampleTreeRoots(),
+          (item) => item.name,
+          (row) => iconForFsKind(row.item.kind, row.expanded),
+          SelectionMode.Single,
+          0.0,
+          4,
+          false,
+          'Compact tree'
+        );
+        compactTree.model.expand('docs');
+        return @ui Box {
+          style: dataWellStyle,
+
+          Box {
+            style: compactViewportStyle,
+
+            $(compactTree)
+          }
+        };
+      },
+      [],
+      () => `let tree = new TreeView<FsEntry>(roots, (e) => e.name, iconFn, SelectionMode.Single, 0.0, 4, false);\ntree.model.expand('docs');`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'TreeView Compact Story'
     );
 
     return @ui Box {
@@ -506,7 +646,28 @@ export class CompDataPage extends View {
         this.#meta.summary,
         'tree_view.zena'
       ))
-      $(story)
+      $(catalogSection(
+        'overview',
+        'Overview',
+        'TreeView flattens nested nodes with expandable folders, file icons, keyboard navigation, and selection tracking.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(overviewStory)
+        },
+        this.#toc
+      ))
+      $(catalogSection(
+        'guides',
+        'Compact Hierarchy',
+        'Disable vertical indent guides for denser sidebars and programmatic folder expansion.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(compactStory)
+        },
+        this.#toc
+      ))
     };
   }
 
@@ -522,10 +683,8 @@ export class CompDataPage extends View {
       )
     ];
 
-    let story = new Story(
-      'MillerColumns Specimen',
-      'Cascading multi-column browser with live preview inspector pane and arrow-key traversal.',
-      (_ctx: StoryContext) => {
+    let overviewStory = specimenStory(
+      (_ctx) => {
         let miller = new MillerColumns<FsEntry>(
           buildSampleTreeRoots(),
           (item) => item.name,
@@ -593,10 +752,58 @@ export class CompDataPage extends View {
         };
       },
       knobs,
-      () => `new MillerColumns<FsEntry>(roots, (e) => e.name, iconProvider, (e) => e.kind, previewBuilder, 180.0, 240.0)`,
+      () => `new MillerColumns<FsEntry>(\n  roots,\n  (e) => e.name,\n  (node) => iconForFsKind(node.item.kind),\n  (e) => e.kind,\n  previewBuilder,\n  180.0, 240.0\n)`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'MillerColumns Overview Story'
+    );
+
+    let leafOnlyStory = specimenStory(
+      (_ctx) => {
+        let miller = new MillerColumns<FsEntry>(
+          buildSampleTreeRoots(),
+          (item) => item.name,
+          (node) => iconForFsKind(node.item.kind, false),
+          (item) => item.kind,
+          (node) => @ui Box {
+            style: Style {
+              width: full,
+              padding: { all: 12.0 },
+              axis: Axis.Column,
+              align: Align.Start,
+              gap: 6.0
+            },
+
+            Text(node.item.name) { style: monoReadoutStyle }
+            Text(node.item.summary) { style: captionTextStyle }
+          },
+          168.0,
+          200.0,
+          'Leaf preview Miller columns',
+          null,
+          null,
+          null,
+          false
+        );
+        return @ui Box {
+          style: dataWellStyle,
+
+          Box {
+            style: compactViewportStyle,
+
+            $(miller)
+          }
+        };
+      },
+      [],
+      () => `new MillerColumns<FsEntry>(\n  roots, labelFn, iconFn, kindFn,\n  previewBuilder, 168.0, 200.0,\n  'Files', null, null, null, false\n)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'MillerColumns Leaf Preview Story'
     );
 
     return @ui Box {
@@ -608,7 +815,28 @@ export class CompDataPage extends View {
         this.#meta.summary,
         'miller_columns.zena'
       ))
-      $(story)
+      $(catalogSection(
+        'overview',
+        'Overview',
+        'MillerColumns browses deep hierarchies across cascading columns with arrow-key traversal and an inspector pane.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(overviewStory)
+        },
+        this.#toc
+      ))
+      $(catalogSection(
+        'preview',
+        'Leaf-Only Preview Mode',
+        'Pass false for previewBranches to show the inspector pane only when selecting terminal items.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(leafOnlyStory)
+        },
+        this.#toc
+      ))
     };
   }
 
