@@ -710,6 +710,42 @@ final class TextEdit {
 }
 
 /**
+ * Post-transaction UTF-8 byte delta `[start, oldEnd) -> [start, newEnd)` in
+ * sequential transaction order, used to remap anchored ranges such as
+ * diagnostic spans across edits, undo, and redo.
+ */
+export class EditDelta(start: i32, oldEnd: i32, newEnd: i32)
+
+/** Remaps `[start, end)` through a sequential list of `EditDelta`s. */
+export function remapRangeThroughEdits(start: i32, end: i32, deltas: Array<EditDelta>): (i32, i32) {
+  var s = start;
+  var e = end;
+  for (let d in deltas) {
+    if (e <= s) {
+      break;
+    }
+    let shift = d.newEnd - d.oldEnd;
+    if (d.oldEnd <= s) {
+      s += shift;
+      e += shift;
+    } else if (d.start >= e) {
+      // Edit falls at or after `e`; range is unchanged.
+    } else if (d.start <= s && d.oldEnd >= e) {
+      s = d.newEnd;
+      e = d.newEnd;
+    } else if (d.start <= s) {
+      s = d.newEnd;
+      e += shift;
+    } else if (d.oldEnd >= e) {
+      e = d.start;
+    } else {
+      e += shift;
+    }
+  }
+  return (s, e);
+}
+
+/**
  * Multi-line, multi-cursor text document with line indexing and undo/redo history.
  *
  * All edits are executed as sorted single-pass transactions that adjust every
@@ -723,6 +759,9 @@ export final class CodeDocument {
   var #selections: SelectionSet;
   #undoStack = new GrowableArray<DocumentSnapshot>();
   #redoStack = new GrowableArray<DocumentSnapshot>();
+  #undoDeltas = new GrowableArray<GrowableArray<EditDelta>>();
+  #redoDeltas = new GrowableArray<GrowableArray<EditDelta>>();
+  var #onEdit: ((deltas: Array<EditDelta>) => void) | null = null;
   var #lastEditKind: EditKind = EditKind.None;
   #tabSize: i32;
   #maxHistory: i32;
@@ -784,6 +823,16 @@ export final class CodeDocument {
   canRedo: boolean {
     get {
       return this.#redoStack.length > 0;
+    }
+  }
+
+  /** Optional listener invoked after each edit, undo, or redo transaction. */
+  onEdit: ((deltas: Array<EditDelta>) => void) | null {
+    get {
+      return this.#onEdit;
+    }
+    set(fn) {
+      this.#onEdit = fn;
     }
   }
 
@@ -1148,7 +1197,21 @@ export final class CodeDocument {
     }
     this.#redoStack.push(this.snapshot());
     let prev = this.#undoStack.pop();
+    let forwardDeltas = if (this.#undoDeltas.length > 0) {
+      this.#undoDeltas.pop();
+    } else {
+      new GrowableArray<EditDelta>();
+    };
+    this.#redoDeltas.push(forwardDeltas);
     this.#restore(prev);
+    let backward = new GrowableArray<EditDelta>(forwardDeltas.length);
+    var i = forwardDeltas.length - 1;
+    while (i >= 0) {
+      let fd = forwardDeltas[i];
+      backward.push(new EditDelta(fd.start, fd.newEnd, fd.oldEnd));
+      i -= 1;
+    }
+    this.#emitEdits(backward);
     return true;
   }
 
@@ -1159,7 +1222,14 @@ export final class CodeDocument {
     }
     this.#undoStack.push(this.snapshot());
     let next = this.#redoStack.pop();
+    let forwardDeltas = if (this.#redoDeltas.length > 0) {
+      this.#redoDeltas.pop();
+    } else {
+      new GrowableArray<EditDelta>();
+    };
+    this.#undoDeltas.push(forwardDeltas);
     this.#restore(next);
+    this.#emitEdits(forwardDeltas);
     return true;
   }
 
@@ -1170,8 +1240,29 @@ export final class CodeDocument {
     this.#lastEditKind = EditKind.None;
   }
 
+  #emitEdits(deltas: GrowableArray<EditDelta>): void {
+    if (deltas.length == 0) {
+      return;
+    }
+    let cb = this.#onEdit;
+    if (cb != null) {
+      cb(deltas);
+    }
+  }
+
+  #appendUndoDeltas(deltas: GrowableArray<EditDelta>): void {
+    if (this.#undoDeltas.length == 0) {
+      return;
+    }
+    let bucket = this.#undoDeltas[this.#undoDeltas.length - 1];
+    for (let d in deltas) {
+      bucket.push(d);
+    }
+  }
+
   #recordUndo(kind: EditKind): void {
     this.#redoStack.clear();
+    this.#redoDeltas.clear();
     if (kind == EditKind.InsertChar
       && this.#lastEditKind == EditKind.InsertChar
       && this.#undoStack.length > 0) {
@@ -1183,8 +1274,16 @@ export final class CodeDocument {
       for (let entry in trimmed) {
         this.#undoStack.push(entry);
       }
+      if (this.#undoDeltas.length >= this.#maxHistory) {
+        let trimmedD = this.#undoDeltas.slice(1, this.#undoDeltas.length);
+        this.#undoDeltas.clear();
+        for (let entry in trimmedD) {
+          this.#undoDeltas.push(entry);
+        }
+      }
     }
     this.#undoStack.push(this.snapshot());
+    this.#undoDeltas.push(new GrowableArray<EditDelta>());
     this.#lastEditKind = kind;
   }
 
@@ -1356,6 +1455,7 @@ export final class CodeDocument {
   #applyCursorEdits(edits: GrowableArray<TextEdit>): void {
     let out = new StringBuilder();
     let newRanges = new GrowableArray<SelectionRange>(edits.length);
+    let deltas = new GrowableArray<EditDelta>(edits.length);
     var cursor = 0;
     var delta = 0;
 
@@ -1370,7 +1470,10 @@ export final class CodeDocument {
       }
       out.append(edit.replacement);
       let repBytes = edit.replacement.utf8.length;
-      let caretPos = edit.start + delta + repBytes;
+      let oldStart = edit.start + delta;
+      let oldEnd = edit.end + delta;
+      let caretPos = oldStart + repBytes;
+      deltas.push(new EditDelta(oldStart, oldEnd, caretPos));
       newRanges.push(SelectionRange.caret(caretPos));
       delta += repBytes - (edit.end - edit.start);
       cursor = edit.end;
@@ -1387,6 +1490,8 @@ export final class CodeDocument {
       newRanges,
       this.#selections.primaryIndex
     );
+    this.#appendUndoDeltas(deltas);
+    this.#emitEdits(deltas);
   }
 
   /**
@@ -1395,7 +1500,9 @@ export final class CodeDocument {
    */
   #applyOffsetShiftingEdits(edits: GrowableArray<TextEdit>): void {
     let out = new StringBuilder();
+    let deltas = new GrowableArray<EditDelta>(edits.length);
     var cursor = 0;
+    var delta = 0;
     for (let edit in edits) {
       if (edit.start > cursor) {
         out.append(
@@ -1406,6 +1513,11 @@ export final class CodeDocument {
         );
       }
       out.append(edit.replacement);
+      let repBytes = edit.replacement.utf8.length;
+      let oldStart = edit.start + delta;
+      let oldEnd = edit.end + delta;
+      deltas.push(new EditDelta(oldStart, oldEnd, oldStart + repBytes));
+      delta += repBytes - (edit.end - edit.start);
       cursor = edit.end;
     }
     if (cursor < this.#text.utf8.length) {
@@ -1427,6 +1539,8 @@ export final class CodeDocument {
       nextRanges,
       this.#selections.primaryIndex
     );
+    this.#appendUndoDeltas(deltas);
+    this.#emitEdits(deltas);
   }
 }
 

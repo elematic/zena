@@ -33,6 +33,7 @@ import {
   cornerRadiusProp,
   disabled as disabledAttr,
   focused,
+  full,
   hovered,
   invalid as invalidAttr,
   outlineColorProp,
@@ -865,9 +866,10 @@ let stepperColumnStyle = Style {
   align: Align.Stretch,
   justify: Justify.Center,
   shrink: 0.0,
-  height: px(28.0),
+  height: full,
   width: px(24.0),
-  overflow: Overflow.Clip,
+  cursor: Cursor.Default,
+  overflow: Overflow.Hidden,
 
   useProp(borderColorProp, borderSubtle)
   useProp(borderWidthProp, borderWidth)
@@ -876,7 +878,8 @@ let stepperColumnStyle = Style {
 
 let stepperButtonStyle = Style {
   grow: 1.0,
-  width: px(24.0),
+  width: full,
+  minHeight: px(0.0),
   justify: Justify.Center,
   align: Align.Center,
   cursor: Cursor.Pointer,
@@ -898,8 +901,9 @@ let stepperButtonStyle = Style {
 
 let stepperSeamStyle = Style {
   height: px(1.0),
-  width: px(24.0),
+  width: full,
   shrink: 0.0,
+  cursor: Cursor.Default,
 
   useProp(backgroundProp, borderSubtle)
 };
@@ -1104,6 +1108,18 @@ export class NumberInput extends View {
     return this.#disabled || this.#ancestorDisabled;
   }
 
+  #stepperDisabled(): boolean {
+    return this.#effectiveDisabled() || this.#readonly;
+  }
+
+  #stepperCursor(): Cursor {
+    return if (this.#stepperDisabled()) Cursor.Default else Cursor.Pointer;
+  }
+
+  #textAreaCursor(): Cursor {
+    return if (this.#effectiveDisabled()) Cursor.Default else Cursor.Text;
+  }
+
   refresh(): void {
     super.refresh();
     this.watchCondition(
@@ -1274,7 +1290,9 @@ export class NumberInput extends View {
     var base = Style {
       ...inputContainerBaseStyle,
       ...h,
-      padding: { left: 10.0, right: 4.0, y: 2.0 }
+      cursor: Cursor.Default,
+      padding: { left: 0.0, right: 4.0, y: 2.0 },
+      gap: 4.0
     };
     let extra = this.#style;
     if (extra != null) {
@@ -1327,12 +1345,15 @@ export class NumberInput extends View {
   }
 
   build(): TemplateInstance {
-    let effDisabled = this.#effectiveDisabled();
     return @ui Box {
       style: $(this.#containerStyle()),
       focusable: true,
       semantics: $(this.#semantics()),
-      tags: $(buildStateTags(effDisabled, this.#invalid, this.#readonly)),
+      tags: $(buildStateTags(
+        this.#effectiveDisabled(),
+        this.#invalid,
+        this.#readonly
+      )),
       onPointerDown: (e) => {
         if (e.button == 0 as u8 && !this.#effectiveDisabled()) {
           this.focusAt(0 as u32);
@@ -1344,19 +1365,33 @@ export class NumberInput extends View {
       },
       onKey: (e) => this.#onKey(e),
 
-      $(this.#line)
+      Box {
+        style: $(Style {
+          grow: 1.0,
+          shrink: 1.0,
+          height: full,
+          axis: Axis.Row,
+          align: Align.Center,
+          padding: { left: 10.0, right: 2.0, y: 0.0 },
+          cursor: this.#textAreaCursor(),
+          overflowX: Overflow.Hidden
+        }),
+
+        $(this.#line)
+      }
       Box {
         style: stepperColumnStyle,
 
         Box {
-          style: stepperButtonStyle,
+          style: $(Style {
+            ...stepperButtonStyle,
+            cursor: this.#stepperCursor()
+          }),
           role: Role.Button,
           ariaLabel: 'Increment',
-          tags: $(buildStateTags(effDisabled || this.#readonly)),
+          tags: $(buildStateTags(this.#stepperDisabled())),
           onPointerDown: (e) => {
-            if (e.button == 0 as u8
-              && !this.#effectiveDisabled()
-              && !this.#readonly) {
+            if (e.button == 0 as u8 && !this.#stepperDisabled()) {
               this.stepBy(1.0);
               this.focusAt(0 as u32);
               return Answer.StopPropagation;
@@ -1364,18 +1399,23 @@ export class NumberInput extends View {
             return Answer.Pass;
           },
 
-          Icon { icon: iconPlus, size: IconSize.Xs }
+          Icon {
+            icon: iconPlus,
+            size: IconSize.Xs,
+            style: $(Style { cursor: this.#stepperCursor() })
+          }
         }
         Box { style: stepperSeamStyle }
         Box {
-          style: stepperButtonStyle,
+          style: $(Style {
+            ...stepperButtonStyle,
+            cursor: this.#stepperCursor()
+          }),
           role: Role.Button,
           ariaLabel: 'Decrement',
-          tags: $(buildStateTags(effDisabled || this.#readonly)),
+          tags: $(buildStateTags(this.#stepperDisabled())),
           onPointerDown: (e) => {
-            if (e.button == 0 as u8
-              && !this.#effectiveDisabled()
-              && !this.#readonly) {
+            if (e.button == 0 as u8 && !this.#stepperDisabled()) {
               this.stepBy(-1.0);
               this.focusAt(0 as u32);
               return Answer.StopPropagation;
@@ -1383,7 +1423,11 @@ export class NumberInput extends View {
             return Answer.Pass;
           },
 
-          Icon { icon: iconMinus, size: IconSize.Xs }
+          Icon {
+            icon: iconMinus,
+            size: IconSize.Xs,
+            style: $(Style { cursor: this.#stepperCursor() })
+          }
         }
       }
     };

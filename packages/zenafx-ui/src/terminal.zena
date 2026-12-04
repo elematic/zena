@@ -9,6 +9,9 @@ import {KeyEvent} from 'zenafx:host/events';
 import {HashMap} from 'zena:collections';
 import {Some, StringBuilder, none, some} from 'zena:core';
 import {signal} from 'zena:signals';
+import {milliseconds, sleep} from 'zena:time';
+import {Mountable} from './framework.zena';
+import {transparent} from './tokens/palette.zena';
 import {
   COLOR_ANSI_TAG,
   COLOR_DEFAULT,
@@ -25,6 +28,7 @@ import {
 } from './terminal_buffer.zena';
 import {
   Align,
+  Answer,
   Box,
   Color,
   Cursor,
@@ -32,6 +36,7 @@ import {
   DecorationUnderline,
   KeyAnswer,
   Overflow,
+  Position,
   RangeDecoration,
   Style,
   TemplateInstance,
@@ -45,11 +50,13 @@ import {
   colorProperty,
   focused,
   full,
+  prefersReducedMotion,
   px,
   repeat,
   rgb,
   rgba,
   setDefault,
+  textColorProp,
   ui,
   useProp,
 } from './ui.zena';
@@ -59,6 +66,7 @@ import {
 // ---------------------------------------------------------------------------
 
 export let terminalBg = colorProperty('zenafx-terminal-bg', true);
+export let terminalFg = colorProperty('zenafx-terminal-fg', true);
 export let terminalBorder = colorProperty('zenafx-terminal-border', true);
 export let terminalFocusBorder = colorProperty(
   'zenafx-terminal-focus-border',
@@ -142,7 +150,14 @@ final class TerminalRichLine {
 
 let emptyRichLine = new TerminalRichLine('', [], []);
 
-function buildRichLine(lineSpans: Array<TerminalSpan>, theme: TerminalTheme) {
+function maybeTermChild(cond: boolean, render: () => Mountable): Mountable | null {
+  if (cond) {
+    return render();
+  }
+  return null;
+}
+
+function buildRichLine(lineSpans: Array<TerminalSpan>, theme: TerminalTheme, invertCursor: boolean) {
   if (lineSpans.length == 0) {
     return emptyRichLine;
   }
@@ -173,9 +188,10 @@ function buildRichLine(lineSpans: Array<TerminalSpan>, theme: TerminalTheme) {
       fg = bg ?? theme.background;
       bg = prevFg;
     }
-    if (span.isCursor) {
+    let cursorInverted = span.isCursor && invertCursor;
+    if (cursorInverted) {
       fg = theme.cursorFg;
-      bg = theme.cursorBg;
+      bg = null;
     } else if (st.dim) {
       fg = dimColor(fg);
     }
@@ -196,7 +212,7 @@ function buildRichLine(lineSpans: Array<TerminalSpan>, theme: TerminalTheme) {
       );
     }
 
-    if (span.isCursor || !st.isDefault) {
+    if (cursorInverted || !st.isDefault) {
       spans.push(
         new TextSpan(
           start as u32,
@@ -218,48 +234,111 @@ function buildRichLine(lineSpans: Array<TerminalSpan>, theme: TerminalTheme) {
 final class TerminalRowState {
   id: i32;
   @signal var rich: TerminalRichLine;
+  @signal var cursorCol: i32 = -1;
+  @signal var cursorFilled: boolean = false;
+  @signal var cursorBlinkOn: boolean = true;
   var sourceLine: TerminalLine;
   var targetCursorCol: i32 = -1;
   var targetOverlayKey: String = '';
   var lastLineVersion: i32 = -1;
   var lastCursorCol: i32 = -2;
   var lastOverlayKey: String = '';
+  var lastInvertCursor: boolean = false;
 
   new(this.id, this.sourceLine, rich: TerminalRichLine) : rich = rich {}
 }
 
 /**
  * Renders one logical row of the terminal buffer as a single `Text` node
- * with inline `TextSpan` styles and `RangeDecoration` highlights.
+ * with inline `TextSpan` styles, `RangeDecoration` highlights, and a 1-cell
+ * cursor block/outline.
  */
 final class TerminalRowView extends View {
   #state: TerminalRowState;
   #theme: TerminalTheme;
   #fontSize: f32;
+  #cellWidth: () => f32;
   #rowHeight: () => f32;
 
-  new(state: TerminalRowState, theme: TerminalTheme, fontSize: f32, rowHeight: () => f32) : #state = state, #theme = theme, #fontSize = fontSize, #rowHeight = rowHeight, super() {}
+  new(state: TerminalRowState, theme: TerminalTheme, fontSize: f32, cellWidth: () => f32, rowHeight: () => f32) : #state = state, #theme = theme, #fontSize = fontSize, #cellWidth = cellWidth, #rowHeight = rowHeight, super() {}
+
+  #cursorBoxStyle(): Style {
+    let col = this.#state.cursorCol;
+    let filled = this.#state.cursorFilled;
+    let blinkOn = this.#state.cursorBlinkOn;
+    let cellW = this.#cellWidth();
+    let rowH = this.#rowHeight();
+    let leftPx: f32 = if (col > 0) (col as f32) * cellW else 0.0;
+    if (filled) {
+      if (!blinkOn) {
+        return Style {
+          position: Position.Absolute,
+          top: px(0.0),
+          left: px(leftPx),
+          width: px(cellW),
+          height: px(rowH),
+          background: transparent,
+          borderWidth: 0.0,
+          borderColor: transparent,
+          opacity: 0.0,
+          shrink: 0.0
+        };
+      }
+      return Style {
+        position: Position.Absolute,
+        top: px(0.0),
+        left: px(leftPx),
+        width: px(cellW),
+        height: px(rowH),
+        background: this.#theme.cursorBg,
+        borderWidth: 0.0,
+        borderColor: transparent,
+        opacity: 1.0,
+        shrink: 0.0
+      };
+    }
+    return Style {
+      position: Position.Absolute,
+      top: px(0.0),
+      left: px(leftPx),
+      width: px(cellW),
+      height: px(rowH),
+      background: transparent,
+      borderWidth: 1.5,
+      borderColor: this.#theme.cursorBg,
+      opacity: 0.9,
+      shrink: 0.0
+    };
+  }
 
   build(): TemplateInstance {
     let getRowH = this.#rowHeight;
     let fontSize = this.#fontSize;
     let fg = this.#theme.foreground;
-    return @ui Text(
-      $(this.#state.rich.text)
-    ) {
-      style: $(Style {
-        fontFamily: 'monospace',
-        fontSize: fontSize,
-        fontWeight: 400,
-        color: fg,
-        lineHeight: getRowH() / fontSize,
-        whiteSpace: WhiteSpace.NoWrap,
-        height: px(getRowH()),
-        width: full,
-        shrink: 0.0
-      }),
-      spans: $(this.#state.rich.spans),
-      decorations: $(this.#state.rich.decorations)
+    return @ui Box {
+      style: $(Style { width: full, height: px(getRowH()), shrink: 0.0 }),
+
+      $(maybeTermChild(
+        this.#state.cursorCol >= 0,
+        () => @ui Box { style: $(this.#cursorBoxStyle()) }
+      ))
+      Text($(this.#state.rich.text)) {
+        style: $(Style {
+          fontFamily: 'monospace',
+          fontSize: fontSize,
+          fontWeight: 400,
+          color: fg,
+          lineHeight: getRowH() / fontSize,
+          whiteSpace: WhiteSpace.NoWrap,
+          height: px(getRowH()),
+          width: full,
+          shrink: 0.0,
+
+          useProp(textColorProp, terminalFg)
+        }),
+        spans: $(this.#state.rich.spans),
+        decorations: $(this.#state.rich.decorations)
+      }
     };
   }
 }
@@ -358,12 +437,17 @@ export class TerminalView extends View {
   @signal var #bottomSpacerHeight: f32 = 0.0;
   @signal var #cellWidth: f32;
   @signal var #rowHeight: f32;
+  @signal var #isFocused: boolean = false;
+  @signal var #cursorBlinkOn: boolean = true;
 
   var #viewportWidth: f32 = 0.0;
   var #viewportHeight: f32 = 0.0;
   var #template: TemplateInstance | null = null;
   var #pinnedToBottom: boolean = true;
   var #lastScrollY: f32 = 0.0;
+  var #blinkGen: i32 = 0;
+  var #disposed: boolean = false;
+  var #reducedMotion: boolean = false;
   var #rawMode: boolean;
   var #inputEnabled: boolean;
   var #echoInput: boolean;
@@ -557,6 +641,67 @@ export class TerminalView extends View {
     this.#editor.pushHistory(line);
   }
 
+  /** Programmatically focus the terminal view. */
+  focus(): boolean {
+    let ok = this.focusAt(0 as u32);
+    if (ok && !this.#isFocused) {
+      this.#isFocused = true;
+      this.#resetBlink();
+      this.#syncRows();
+    }
+    return ok;
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchCondition(
+      0 as u32,
+      prefersReducedMotion,
+      (holds) => {
+        this.#reducedMotion = holds;
+        if (holds) {
+          this.#blinkGen += 1;
+          this.#cursorBlinkOn = true;
+          this.#syncRows();
+        } else if (this.#isFocused) {
+          this.#resetBlink();
+        }
+      }
+    );
+  }
+
+  dispose(): void {
+    this.#disposed = true;
+    this.#blinkGen += 1;
+    super.dispose();
+  }
+
+  #resetBlink(): void {
+    this.#blinkGen += 1;
+    this.#cursorBlinkOn = true;
+    if (this.#disposed || !this.#isFocused || this.#reducedMotion) {
+      return;
+    }
+    let blinkGen = this.#blinkGen;
+    this.#scheduleBlink(blinkGen);
+  }
+
+  #scheduleBlink(blinkGen: i32): void {
+    sleep(milliseconds(530)).then(
+      () => {
+        if (this.#disposed
+          || blinkGen != this.#blinkGen
+          || !this.#isFocused
+          || this.#reducedMotion) {
+          return;
+        }
+        this.#cursorBlinkOn = !this.#cursorBlinkOn;
+        this.#syncRows();
+        this.#scheduleBlink(blinkGen);
+      }
+    );
+  }
+
   build(): TemplateInstance {
     let theme = this.#theme;
     let frameStyle = Style {
@@ -572,6 +717,7 @@ export class TerminalView extends View {
       cursor: Cursor.Text,
 
       setDefault(terminalBg, theme.background)
+      setDefault(terminalFg, theme.foreground)
       setDefault(terminalBorder, theme.border)
       setDefault(terminalFocusBorder, theme.focusBorder)
       useProp(backgroundProp, terminalBg)
@@ -584,6 +730,25 @@ export class TerminalView extends View {
     let result = @ui Box {
       style: frameStyle,
       focusable: true,
+      onPointerDown: (e) => {
+        if (e.button == 0 as u8) {
+          this.focus();
+        }
+        return Answer.Pass;
+      },
+      onFocus: () => {
+        if (!this.#isFocused) {
+          this.#isFocused = true;
+          this.#resetBlink();
+          this.#syncRows();
+        }
+      },
+      onBlur: () => {
+        this.#isFocused = false;
+        this.#blinkGen += 1;
+        this.#cursorBlinkOn = true;
+        this.#syncRows();
+      },
       onKey: (event) => this.#handleKey(event),
 
       Box {
@@ -603,6 +768,7 @@ export class TerminalView extends View {
             row,
             this.#theme,
             this.#fontSize,
+            () => this.#cellWidth,
             () => this.#rowHeight
           )
         ))
@@ -706,6 +872,7 @@ export class TerminalView extends View {
       if (encoded == null) {
         return KeyAnswer.Pass;
       }
+      this.#resetBlink();
       this.scrollToBottom();
       let cb = this.#onData;
       if (cb != null) {
@@ -732,6 +899,7 @@ export class TerminalView extends View {
     if (action.kind == LineEditorKind.Ignored) {
       return KeyAnswer.Pass;
     }
+    this.#resetBlink();
     if (action.kind == LineEditorKind.Updated) {
       this.#syncRows();
       this.scrollToBottom();
@@ -779,13 +947,13 @@ export class TerminalView extends View {
     return KeyAnswer.Pass;
   }
 
-  #buildCookedRowSpans(line: TerminalLine): Array<TerminalSpan> {
+  #buildCookedRowSpans(line: TerminalLine, cursorCol: i32): Array<TerminalSpan> {
     let prefixCols = this.#buffer.cursorCol;
     let cookedText = this.#editor.text;
-    let cookedCursor = this.#editor.cursor;
 
     // Build a temporary line combining the buffer's prefix before cursorCol
-    // with the cooked line editor's text, then emit spans with cursor highlight.
+    // with the cooked line editor's text. Only pass `cursorCol` when it lands
+    // on an existing character so no extra trailing space is appended.
     let tmp = new TerminalLine(line.id);
     var c = 0;
     while (c < prefixCols && c < line.length) {
@@ -804,27 +972,39 @@ export class TerminalView extends View {
       col += 1;
       i = end;
     }
-    let showCursor = this.#buffer.cursorVisible;
-    let cursorAt = if (showCursor) prefixCols + cookedCursor else -1;
-    return tmp.toSpans(cursorAt);
+    let spanCursor = if (cursorCol >= 0 && cursorCol < tmp.length) {
+      cursorCol;
+    } else {
+      -1;
+    };
+    return tmp.toSpans(spanCursor);
   }
 
   #buildRowRichLine(state: TerminalRowState): void {
     let line = state.sourceLine;
+    let invertCursor = this.#isFocused && this.#cursorBlinkOn;
     if (state.lastLineVersion == line.version
       && state.lastCursorCol == state.targetCursorCol
-      && state.lastOverlayKey == state.targetOverlayKey) {
+      && state.lastOverlayKey == state.targetOverlayKey
+      && state.lastInvertCursor == invertCursor) {
       return;
     }
     let spans = if (state.targetOverlayKey.length > 0) {
-      this.#buildCookedRowSpans(line);
+      this.#buildCookedRowSpans(line, state.targetCursorCol);
     } else {
-      line.toSpans(state.targetCursorCol);
+      let spanCursor = if (state.targetCursorCol >= 0
+        && state.targetCursorCol < line.length) {
+        state.targetCursorCol;
+      } else {
+        -1;
+      };
+      line.toSpans(spanCursor);
     };
-    state.rich = buildRichLine(spans, this.#theme);
+    state.rich = buildRichLine(spans, this.#theme, invertCursor);
     state.lastLineVersion = line.version;
     state.lastCursorCol = state.targetCursorCol;
     state.lastOverlayKey = state.targetOverlayKey;
+    state.lastInvertCursor = invertCursor;
   }
 
   #syncRows(): void {
@@ -832,11 +1012,14 @@ export class TerminalView extends View {
     let activeAbsRow = this.#buffer.cursorAbsRow;
     let showBufferCursor = this.#buffer.cursorVisible && this.#rawMode;
     let useCookedOverlay = !this.#rawMode && this.#inputEnabled;
+    let showCookedCursor = this.#buffer.cursorVisible && useCookedOverlay;
     let overlayKey = if (useCookedOverlay) {
       `${this.#buffer.cursorCol}:${this.#editor.cursor}:${this.#editor.text}`;
     } else {
       '';
     };
+    let cursorFilled = this.#isFocused;
+    let cursorBlinkOn = !this.#isFocused || this.#cursorBlinkOn;
 
     let nextRows = new GrowableArray<TerminalRowState>();
     let liveIds = new HashMap<i32, boolean>();
@@ -850,6 +1033,8 @@ export class TerminalView extends View {
       let isCursorRow = i == activeAbsRow;
       let cursorCol = if (isCursorRow && showBufferCursor) {
         this.#buffer.cursorCol;
+      } else if (isCursorRow && showCookedCursor) {
+        this.#buffer.cursorCol + this.#editor.cursor;
       } else {
         -1;
       };
@@ -859,11 +1044,17 @@ export class TerminalView extends View {
         existing.sourceLine = line;
         existing.targetCursorCol = cursorCol;
         existing.targetOverlayKey = rowOverlay;
+        existing.cursorCol = cursorCol;
+        existing.cursorFilled = cursorFilled;
+        existing.cursorBlinkOn = cursorBlinkOn;
         nextRows.push(existing);
       } else {
         let state = new TerminalRowState(id, line, emptyRichLine);
         state.targetCursorCol = cursorCol;
         state.targetOverlayKey = rowOverlay;
+        state.cursorCol = cursorCol;
+        state.cursorFilled = cursorFilled;
+        state.cursorBlinkOn = cursorBlinkOn;
         this.#rowMap[id] = state;
         nextRows.push(state);
       }
