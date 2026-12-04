@@ -124,14 +124,17 @@ impl TestDriverInner {
     fn frame(&mut self, width: u32, height: u32, scale: f32) -> DriverFrameMetrics {
         self.width = width.max(1);
         self.height = height.max(1);
-        if scale > 0.0 && (scale - self.scale).abs() > f32::EPSILON {
-            self.scale = scale;
-            self.text.lock().unwrap().set_scale(scale);
+        if scale.is_finite() && scale > 0.0 {
+            self.scale = scale.max(0.25);
         }
-        self.painter.resize(
-            self.width.min(u16::MAX as u32) as u16,
-            self.height.min(u16::MAX as u32) as u16,
-        );
+        let pw = ((self.width as f32) * self.scale)
+            .round()
+            .clamp(1.0, u16::MAX as f32) as u16;
+        let ph = ((self.height as f32) * self.scale)
+            .round()
+            .clamp(1.0, u16::MAX as f32) as u16;
+        self.painter.resize(pw, ph);
+        self.painter.set_scale(self.scale);
         let size = Size {
             width: self.width as f32,
             height: self.height as f32,
@@ -282,6 +285,10 @@ impl TestDriverInner {
                 })
             })
             .collect()
+    }
+
+    fn env(&self) -> crate::ui::types::HostEnv {
+        self.core.lock().unwrap().env()
     }
 
     fn set_env(&mut self, env: crate::ui::types::HostEnv) {
@@ -506,16 +513,20 @@ fn add_driver_to_linker(
     inst.func_wrap(
         "set-env",
         move |_caller: StoreContextMut<'_, UiHostState>,
-              (prefers_dark, prefers_reduced_motion, prefers_high_contrast, text_scale): (
-            bool,
-            bool,
-            bool,
-            f32,
-        )| {
-            d.lock().unwrap().set_env(crate::ui::types::HostEnv {
+              (
+            prefers_dark,
+            prefers_reduced_motion,
+            prefers_high_contrast,
+            text_scale,
+            is_mac,
+        ): (bool, bool, bool, f32, Option<bool>)| {
+            let mut guard = d.lock().unwrap();
+            let resolved_mac = is_mac.unwrap_or_else(|| guard.env().is_mac);
+            guard.set_env(crate::ui::types::HostEnv {
                 prefers_dark,
                 prefers_reduced_motion,
                 prefers_high_contrast,
+                is_mac: resolved_mac,
                 text_scale,
             });
             Ok(())
@@ -1032,22 +1043,23 @@ fn add_session_driver_to_linker(
     inst.func_wrap(
         "set-env",
         move |_caller: StoreContextMut<'_, DriverComponentState>,
-              (prefers_dark, prefers_reduced_motion, prefers_high_contrast, text_scale): (
-            bool,
-            bool,
-            bool,
-            f32,
-        )| {
+              (
+            prefers_dark,
+            prefers_reduced_motion,
+            prefers_high_contrast,
+            text_scale,
+            is_mac,
+        ): (bool, bool, bool, f32, Option<bool>)| {
             let mut guard = s.lock().unwrap();
-            let _ = guard
-                .as_mut()
-                .expect("active driver session")
-                .set_env(crate::ui::types::HostEnv {
-                    prefers_dark,
-                    prefers_reduced_motion,
-                    prefers_high_contrast,
-                    text_scale,
-                });
+            let session = guard.as_mut().expect("active driver session");
+            let resolved_mac = is_mac.unwrap_or_else(|| session.env().is_mac);
+            let _ = session.set_env(crate::ui::types::HostEnv {
+                prefers_dark,
+                prefers_reduced_motion,
+                prefers_high_contrast,
+                is_mac: resolved_mac,
+                text_scale,
+            });
             Ok(())
         },
     )?;

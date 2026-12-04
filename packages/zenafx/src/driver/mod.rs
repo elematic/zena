@@ -278,16 +278,36 @@ pub struct DriverSession {
     last_commands: Vec<Command>,
 }
 
+fn physical_surface_size(width: u32, height: u32, scale: f32) -> (u16, u16) {
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale.max(0.25)
+    } else {
+        1.0
+    };
+    let pw = ((width as f32) * s).round().clamp(1.0, u16::MAX as f32) as u16;
+    let ph = ((height as f32) * s).round().clamp(1.0, u16::MAX as f32) as u16;
+    (pw, ph)
+}
+
 impl DriverSession {
     /// Wrap an already-loaded [`GuestScene`] in a headless driver session.
+    ///
+    /// `width` and `height` are logical DIPs; the backing [`Painter`] is
+    /// sized to `round(width * scale) x round(height * scale)` physical pixels.
     pub fn from_scene(scene: GuestScene, width: u32, height: u32, scale: f32) -> Self {
         let width = width.max(1);
         let height = height.max(1);
-        let scale = if scale > 0.0 { scale } else { 1.0 };
-        scene.text().lock().unwrap().set_scale(scale);
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale.max(0.25)
+        } else {
+            1.0
+        };
+        let (pw, ph) = physical_surface_size(width, height, scale);
+        let mut painter = Painter::new(pw, ph);
+        painter.set_scale(scale);
         Self {
             scene,
-            painter: Painter::new(width.min(u16::MAX as u32) as u16, height.min(u16::MAX as u32) as u16),
+            painter,
             width,
             height,
             scale,
@@ -352,15 +372,14 @@ impl DriverSession {
         self.width = width.max(1);
         self.height = height.max(1);
         if let Some(s) = scale
+            && s.is_finite()
             && s > 0.0
         {
-            self.scale = s;
-            self.scene.text().lock().unwrap().set_scale(s);
+            self.scale = s.max(0.25);
         }
-        self.painter.resize(
-            self.width.min(u16::MAX as u32) as u16,
-            self.height.min(u16::MAX as u32) as u16,
-        );
+        let (pw, ph) = physical_surface_size(self.width, self.height, self.scale);
+        self.painter.resize(pw, ph);
+        self.painter.set_scale(self.scale);
     }
 
     /// Run one frame: solve/display-list in `GuestScene` + rasterize via `vello_cpu`.
@@ -607,6 +626,10 @@ impl DriverSession {
             .into_iter()
             .filter(|n| n.role.as_deref() == Some(role))
             .collect()
+    }
+
+    pub fn env(&self) -> crate::ui::types::HostEnv {
+        self.scene.env()
     }
 
     pub fn set_env(&mut self, env: crate::ui::types::HostEnv) -> Result<FramePerf> {

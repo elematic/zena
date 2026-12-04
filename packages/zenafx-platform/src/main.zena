@@ -162,6 +162,7 @@ import {
   styleEngineActive,
   markStyleEngineActive,
   a11yStateBit,
+  hasStylesheetDef,
   definePropertyDef,
   defineAttributeKind,
   defineStylesheetDef,
@@ -266,6 +267,18 @@ function dropSubtree(id: u32, forceDropGuestOwned: boolean, ops: GrowableArray<R
   }
   recordEndedListeners(node);
   recordEndedWatchersForNode(id);
+  if (hoveredLogical == id) {
+    setHoveredLogical(0 as u32);
+  }
+  if (pressedLogical == id) {
+    setPressedLogical(0 as u32);
+  }
+  if (focusedLogical == id) {
+    setFocusedLogical(0 as u32);
+  }
+  if (lastHoverLogical == id) {
+    setLastHoverLogical(0 as u32);
+  }
   if (node.renderId != 0 as u32) {
     renderToLogical.delete(node.renderId);
     ops.push(new RenderOpRemove(node.renderId));
@@ -540,9 +553,6 @@ export function dropNode(id: u32): boolean {
     }
   }
   dropSubtree(id, true, ops);
-  if (styleEngineActive) {
-    refreshStyleTree(ops);
-  }
   flushOps(ops);
   return true;
 }
@@ -1317,10 +1327,13 @@ export function defineAttribute(kind: AttributeKind): u32 {
 }
 
 export function defineStylesheet(def: StylesheetDef): void {
+  let redefining = hasStylesheetDef(def.id);
   defineStylesheetDef(def);
-  let ops = new GrowableArray<RenderOp>();
-  refreshStyleTree(ops);
-  flushOps(ops);
+  if (redefining) {
+    let ops = new GrowableArray<RenderOp>();
+    refreshStyleTree(ops);
+    flushOps(ops);
+  }
 }
 
 export function attachStylesheet(node: u32, target: u32, stylesheet: u32, reach: Reach): boolean {
@@ -1384,7 +1397,9 @@ export function setState(node: u32, target: u32, state: HostAttribute, value: bo
   if (next != prev) {
     tn.a11yStates = next;
     if (!tn.isSlot && tn.renderId != 0 as u32) {
-      ops.push(new RenderOpSetStates(new StatesOp(tn.renderId, next as A11yStates)));
+      ops.push(
+        new RenderOpSetStates(new StatesOp(tn.renderId, next as A11yStates))
+      );
     }
   }
   refreshFromNode(tn, ops);
@@ -1503,7 +1518,9 @@ export function showOverlay(id: u32, spec: RuntimeOverlaySpec): boolean {
   var coreAnchor: Option<CoreOverlayAnchor> = none;
   if (let Some {value as a} = spec.anchor) {
     let targetNode = resolveTarget(a.node, a.target);
-    if (targetNode == null || targetNode.isSlot || targetNode.renderId == 0 as u32) {
+    if (targetNode == null
+      || targetNode.isSlot
+      || targetNode.renderId == 0 as u32) {
       return false;
     }
     coreAnchor = some(
@@ -1568,7 +1585,11 @@ export function setTextDecorations(id: u32, target: u32, decorations: Array<Rang
     return false;
   }
   let ops = new GrowableArray<RenderOp>();
-  ops.push(new RenderOpSetTextDecorations(new TextDecorationsOp(tn.renderId, decorations)));
+  ops.push(
+    new RenderOpSetTextDecorations(
+      new TextDecorationsOp(tn.renderId, decorations)
+    )
+  );
   flushOps(ops);
   return true;
 }

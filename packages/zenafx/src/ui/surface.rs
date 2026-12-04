@@ -294,7 +294,9 @@ impl ApplicationHandler<SurfaceEvent> for App {
             }
         };
         let size = window.inner_size();
-        self.scene.text().lock().unwrap().set_scale(window.scale_factor() as f32);
+        let scale = normalized_scale(window.scale_factor() as f32);
+        let mut painter = Painter::new(size.width as u16, size.height as u16);
+        painter.set_scale(scale);
         let prefers_dark = window.theme() == Some(Theme::Dark);
         let _ = self.scene.set_env(HostEnv {
             prefers_dark,
@@ -303,7 +305,7 @@ impl ApplicationHandler<SurfaceEvent> for App {
         self.window = Some(Live {
             window: window.clone(),
             surface,
-            painter: Painter::new(size.width as u16, size.height as u16),
+            painter,
             a11y_adapter,
             a11y: AccessKitBridge::new(),
             cursor: (0.0, 0.0),
@@ -364,16 +366,14 @@ impl ApplicationHandler<SurfaceEvent> for App {
             WindowEvent::CloseRequested => event_loop.exit(),
 
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
-                self.scene
-                    .text()
-                    .lock()
-                    .unwrap()
-                    .set_scale(live.window.scale_factor() as f32);
+                let scale = normalized_scale(live.window.scale_factor() as f32);
+                live.painter.set_scale(scale);
                 live.window.request_redraw();
             }
 
             WindowEvent::CursorMoved { position, .. } => {
-                live.cursor = (position.x as f32, position.y as f32);
+                let scale = normalized_scale(live.window.scale_factor() as f32);
+                live.cursor = (position.x as f32 / scale, position.y as f32 / scale);
                 if self.inspect_mode {
                     if self.scene.inspect_hover(live.cursor.0, live.cursor.1) {
                         live.window.request_redraw();
@@ -406,9 +406,12 @@ impl ApplicationHandler<SurfaceEvent> for App {
                 // the content follows them: fingers moving up bring the
                 // content up, which is scrolling further down. A wheel
                 // reports notches, and a touchpad the distance itself.
+                let scale = normalized_scale(live.window.scale_factor() as f32);
                 let (dx, dy) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (-x * WHEEL_NOTCH, -y * WHEEL_NOTCH),
-                    MouseScrollDelta::PixelDelta(by) => (-by.x as f32, -by.y as f32),
+                    MouseScrollDelta::PixelDelta(by) => {
+                        (-by.x as f32 / scale, -by.y as f32 / scale)
+                    }
                 };
                 let wants = self.scene.pointer(PointerInput::Wheel {
                     x: live.cursor.0,
@@ -513,14 +516,17 @@ impl ApplicationHandler<SurfaceEvent> for App {
                     return;
                 };
 
-                let scale = live.window.scale_factor() as f32;
+                let scale = normalized_scale(live.window.scale_factor() as f32);
+                let logical_w = ((size.width as f32) / scale).round().max(1.0) as u32;
+                let logical_h = ((size.height as f32) / scale).round().max(1.0) as u32;
                 let frame = FrameEvent {
                     time_ms: self.started.elapsed().as_secs_f64() * 1000.0,
-                    width: size.width,
-                    height: size.height,
+                    width: logical_w,
+                    height: logical_h,
                     scale,
                 };
                 live.painter.resize(size.width as u16, size.height as u16);
+                live.painter.set_scale(scale);
                 let background = self.scene.background();
                 let mut raster_us = 0;
                 let mut command_count = 0;
@@ -551,8 +557,8 @@ impl ApplicationHandler<SurfaceEvent> for App {
                             if self.perf_mode
                                 && let Some(perf) = self.scene.perf_snapshot(
                                     self.frames,
-                                    size.width,
-                                    size.height,
+                                    logical_w,
+                                    logical_h,
                                     scale,
                                     raster_us,
                                     present_us,
@@ -596,6 +602,14 @@ impl ApplicationHandler<SurfaceEvent> for App {
             live.window.set_cursor(icon(cursor));
             live.shown = cursor;
         }
+    }
+}
+
+fn normalized_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.max(0.25)
+    } else {
+        1.0
     }
 }
 

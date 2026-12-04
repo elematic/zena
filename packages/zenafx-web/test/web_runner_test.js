@@ -777,12 +777,12 @@ suite('zenafx-web: ZenaFxCanvasSurface (demand-driven rAF + Canvas2D)', () => {
         'idle surface schedules no extra frames',
       );
 
-      // Click on the button in CSS coordinates (offset by canvas left/top, / DPR).
+      // Click on the button in CSS coordinates (offset by canvas left/top).
       const btn = engine
         .inspectFrame()
         .commands.filter((c) => c.type === 'quad')[1];
-      const cssX = 10 + (btn.x + btn.w / 2) / 2;
-      const cssY = 20 + (btn.y + btn.h / 2) / 2;
+      const cssX = 10 + btn.x + btn.w / 2;
+      const cssY = 20 + btn.y + btn.h / 2;
       listeners.get('pointerdown')({clientX: cssX, clientY: cssY, button: 0});
       await surface.runner.waitForDeliveries();
       assert.equal(
@@ -1246,6 +1246,7 @@ suite('zenafx-web: Phase 1 env, modifiers, and cancel parity', () => {
         prefersDark: true,
         prefersReducedMotion: true,
         prefersHighContrast: false,
+        isMac: true,
         textScale: 1.25,
       });
       runner.setModifiers({

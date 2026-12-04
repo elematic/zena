@@ -44,6 +44,9 @@ pub struct ScrollBlit {
 /// Abstract rasterization backend over a frame's display list.
 pub trait PaintBackend {
     fn resize(&mut self, width: u16, height: u16);
+    fn set_scale(&mut self, scale: f32) {
+        let _ = scale;
+    }
     fn size(&self) -> (u16, u16);
     fn draw(&mut self, commands: &[Command], background: Color, text: &TextEngine);
     fn draw_timed(&mut self, commands: &[Command], background: Color, text: &TextEngine) -> u64;
@@ -73,6 +76,7 @@ struct FrameCache {
     valid: bool,
     width: u16,
     height: u16,
+    scale: f32,
     background: Option<Color>,
     commands: Vec<CachedCmd>,
 }
@@ -95,6 +99,7 @@ pub struct Painter {
     pixmap: Pixmap,
     width: u16,
     height: u16,
+    scale: f32,
     cache: FrameCache,
     last_dirty_rects: usize,
     cache_hits: u64,
@@ -111,9 +116,28 @@ impl Painter {
             pixmap: Pixmap::new(width, height),
             width,
             height,
+            scale: 1.0,
             cache: FrameCache::default(),
             last_dirty_rects: 0,
             cache_hits: 0,
+        }
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Set the HiDPI rasterization scale factor (`physical_px / logical_px`).
+    /// Display-list commands remain in logical DIPs and are scaled during rasterization.
+    pub fn set_scale(&mut self, scale: f32) {
+        let next = if scale.is_finite() && scale > 0.0 {
+            scale.max(0.25)
+        } else {
+            1.0
+        };
+        if (self.scale - next).abs() > f32::EPSILON {
+            self.scale = next;
+            self.cache.valid = false;
         }
     }
 
@@ -170,11 +194,15 @@ impl Painter {
         #[cfg(target_arch = "wasm32")]
         let started = ();
 
-        let next = build_snapshot(commands, self.width, self.height, text);
+        let scale = self.scale.max(0.25);
+        let logical_w = ((self.width as f32 / scale).ceil() as u32).clamp(1, u16::MAX as u32) as u16;
+        let logical_h = ((self.height as f32 / scale).ceil() as u32).clamp(1, u16::MAX as u32) as u16;
+        let next = build_snapshot(commands, logical_w, logical_h, text);
 
         let can_incremental = self.cache.valid
             && self.cache.width == self.width
             && self.cache.height == self.height
+            && (self.cache.scale - scale).abs() <= f32::EPSILON
             && self.cache.background == Some(background);
 
         if can_incremental {
@@ -192,6 +220,7 @@ impl Painter {
                         &mut self.pixmap,
                         self.width,
                         self.height,
+                        scale,
                         &scroll,
                         &self.cache.commands,
                         &next,
@@ -204,7 +233,7 @@ impl Painter {
                 }
             } else {
                 for sb in explicit_scrolls {
-                    if let Some(uncovered) = blit_rect_scroll(&mut self.pixmap, sb) {
+                    if let Some(uncovered) = blit_rect_scroll(&mut self.pixmap, sb, scale) {
                         did_blit = true;
                         dirty_rects.push(uncovered);
                     }
@@ -214,11 +243,11 @@ impl Painter {
                 }
             }
 
-            let tiles = merge_dirty_rects(&dirty_rects, self.width, self.height);
+            let tiles = merge_dirty_rects(&dirty_rects, self.width, self.height, scale);
             if tiles.is_empty() && !did_blit {
                 self.cache_hits += 1;
                 self.last_dirty_rects = 0;
-                self.store_snapshot(next, background);
+                self.store_snapshot(next, background, scale);
                 return elapsed_us(started);
             }
 
@@ -229,14 +258,14 @@ impl Painter {
                 && dirty_px * 100 < total_px * 55
             {
                 for tile in &tiles {
-                    self.rasterize_tile(&next, background, text, *tile);
+                    self.rasterize_tile(&next, background, text, *tile, scale);
                 }
                 self.last_dirty_rects = tiles.len();
-                self.store_snapshot(next, background);
+                self.store_snapshot(next, background, scale);
                 return elapsed_us(started);
             } else if tiles.is_empty() && did_blit {
                 self.last_dirty_rects = 0;
-                self.store_snapshot(next, background);
+                self.store_snapshot(next, background, scale);
                 return elapsed_us(started);
             }
         }
@@ -248,19 +277,21 @@ impl Painter {
             &mut self.pixmap,
             self.width,
             self.height,
+            scale,
             commands,
             background,
             text,
         );
         self.last_dirty_rects = 1;
-        self.store_snapshot(next, background);
+        self.store_snapshot(next, background, scale);
         elapsed_us(started)
     }
 
-    fn store_snapshot(&mut self, commands: Vec<CachedCmd>, background: Color) {
+    fn store_snapshot(&mut self, commands: Vec<CachedCmd>, background: Color, scale: f32) {
         self.cache.valid = true;
         self.cache.width = self.width;
         self.cache.height = self.height;
+        self.cache.scale = scale;
         self.cache.background = Some(background);
         self.cache.commands = commands;
     }
@@ -271,20 +302,21 @@ impl Painter {
         background: Color,
         text: &TextEngine,
         tile: PixelRect,
+        scale: f32,
     ) {
         let tw = (tile.x1 - tile.x0) as u16;
         let th = (tile.y1 - tile.y0) as u16;
         if tw == 0 || th == 0 {
             return;
         }
+        let inv_scale = 1.0 / scale;
+        let pad_logical = 2.0 * inv_scale;
         let tile_frect = Rect {
-            x: tile.x0 as f32,
-            y: tile.y0 as f32,
-            width: tw as f32,
-            height: th as f32,
+            x: (tile.x0 as f32) * inv_scale - pad_logical,
+            y: (tile.y0 as f32) * inv_scale - pad_logical,
+            width: (tw as f32) * inv_scale + pad_logical * 2.0,
+            height: (th as f32) * inv_scale + pad_logical * 2.0,
         };
-        let ox = -(tile.x0 as f32);
-        let oy = -(tile.y0 as f32);
 
         let ctx = match self.tile_ctx.as_mut() {
             Some(c) => {
@@ -298,8 +330,13 @@ impl Painter {
             _ => self.tile_pixmap.insert(Pixmap::new(tw, th)),
         };
 
+        ctx.set_transform(Affine::IDENTITY);
         ctx.set_paint(alpha(background));
         ctx.fill_rect(&KRect::new(0.0, 0.0, tw as f64, th as f64));
+
+        let base_xf =
+            Affine::translate((-(tile.x0 as f64), -(tile.y0 as f64))) * Affine::scale(scale as f64);
+        ctx.set_transform(base_xf);
 
         // Lazily push clips only when at least one intersecting draw command sits
         // inside them, keeping clip stack balanced and skipping clipped subtrees.
@@ -332,12 +369,11 @@ impl Painter {
                     }
                     for pending in &mut clip_stack {
                         if !pending.emitted {
-                            let shifted = offset_rect(&pending.clip.rect, ox, oy);
-                            ctx.push_clip_path(&rounded_path(&shifted, pending.clip.radii));
+                            ctx.push_clip_path(&rounded_path(&pending.clip.rect, pending.clip.radii));
                             pending.emitted = true;
                         }
                     }
-                    draw_single_command(ctx, &mut self.resources, &entry.cmd, text, ox, oy);
+                    draw_single_command(ctx, &mut self.resources, &entry.cmd, text, base_xf);
                 }
             }
         }
@@ -414,6 +450,10 @@ impl PaintBackend for Painter {
         Painter::resize(self, width, height);
     }
 
+    fn set_scale(&mut self, scale: f32) {
+        Painter::set_scale(self, scale);
+    }
+
     fn size(&self) -> (u16, u16) {
         Painter::size(self)
     }
@@ -471,13 +511,18 @@ fn draw_full_into(
     pixmap: &mut Pixmap,
     width: u16,
     height: u16,
+    scale: f32,
     commands: &[Command],
     background: Color,
     text: &TextEngine,
 ) {
     ctx.reset();
+    ctx.set_transform(Affine::IDENTITY);
     ctx.set_paint(alpha(background));
     ctx.fill_rect(&KRect::new(0.0, 0.0, width as f64, height as f64));
+
+    let base_xf = Affine::scale(scale as f64);
+    ctx.set_transform(base_xf);
 
     // A component may leave clips unbalanced; the rasterizer must not be
     // left holding them, so they are counted and popped at the end.
@@ -494,7 +539,7 @@ fn draw_full_into(
                     clips -= 1;
                 }
             }
-            _ => draw_single_command(ctx, resources, command, text, 0.0, 0.0),
+            _ => draw_single_command(ctx, resources, command, text, base_xf),
         }
     }
     for _ in 0..clips {
@@ -511,15 +556,16 @@ fn draw_single_command(
     resources: &mut Resources,
     command: &Command,
     text: &TextEngine,
-    ox: f32,
-    oy: f32,
+    base_xf: Affine,
 ) {
     match command {
-        Command::Quad(q) => draw_quad(ctx, q, ox, oy),
-        Command::Glyphs(g) => draw_glyphs(ctx, resources, g.run, g.x, g.y, g.opacity, text, ox, oy),
-        Command::Vector(v) => draw_vector(ctx, v, ox, oy),
-        Command::Image(img) => draw_image(ctx, img, ox, oy),
-        Command::Decoration(d) => draw_decoration(ctx, d, ox, oy),
+        Command::Quad(q) => draw_quad(ctx, q, 0.0, 0.0),
+        Command::Glyphs(g) => {
+            draw_glyphs(ctx, resources, g.run, g.x, g.y, g.opacity, text, base_xf);
+        }
+        Command::Vector(v) => draw_vector(ctx, v, base_xf),
+        Command::Image(img) => draw_image(ctx, img, base_xf),
+        Command::Decoration(d) => draw_decoration(ctx, d, 0.0, 0.0),
         Command::PushClip(_) | Command::PopClip => {}
     }
 }
@@ -715,7 +761,7 @@ fn draw_borders(
     ctx.pop_clip_path();
 }
 
-/// Paint one registered run with its top-left at `(x + ox, y + oy)`.
+/// Paint one registered run with its top-left at logical `(x, y)` under `base_xf`.
 #[allow(clippy::too_many_arguments)]
 fn draw_glyphs(
     ctx: &mut RenderContext,
@@ -725,8 +771,7 @@ fn draw_glyphs(
     y: f32,
     opacity: f32,
     text: &TextEngine,
-    ox: f32,
-    oy: f32,
+    base_xf: Affine,
 ) {
     let opacity = opacity.clamp(0.0, 1.0);
     if opacity <= 0.0 {
@@ -735,7 +780,7 @@ fn draw_glyphs(
     let Some(registered) = text.get(run) else {
         return;
     };
-    ctx.set_transform(Affine::translate(((x + ox) as f64, (y + oy) as f64)));
+    ctx.set_transform(base_xf * Affine::translate((x as f64, y as f64)));
 
     for line in registered.paint_layout().lines() {
         for item in line.items() {
@@ -792,10 +837,10 @@ fn draw_glyphs(
             }
         }
     }
-    ctx.set_transform(Affine::IDENTITY);
+    ctx.set_transform(base_xf);
 }
 
-fn draw_vector(ctx: &mut RenderContext, v: &VectorCmd, ox: f32, oy: f32) {
+fn draw_vector(ctx: &mut RenderContext, v: &VectorCmd, base_xf: Affine) {
     let opacity = v.opacity.clamp(0.0, 1.0);
     if opacity <= 0.0
         || v.bounds.width <= 0.0
@@ -807,7 +852,7 @@ fn draw_vector(ctx: &mut RenderContext, v: &VectorCmd, ox: f32, oy: f32) {
     }
     let sx = (v.bounds.width / v.view_box.width) as f64;
     let sy = (v.bounds.height / v.view_box.height) as f64;
-    let transform = Affine::translate(((v.bounds.x + ox) as f64, (v.bounds.y + oy) as f64))
+    let transform = Affine::translate((v.bounds.x as f64, v.bounds.y as f64))
         * Affine::scale_non_uniform(sx, sy)
         * Affine::translate((-v.view_box.x as f64, -v.view_box.y as f64));
     let stroke_scale = ((sx + sy) * 0.5).max(0.001);
@@ -819,7 +864,7 @@ fn draw_vector(ctx: &mut RenderContext, v: &VectorCmd, ox: f32, oy: f32) {
         }
     };
 
-    ctx.set_transform(transform);
+    ctx.set_transform(base_xf * transform);
     for layer in &v.layers {
         if let Some(fill) = layer.fill {
             ctx.set_fill_rule(match layer.fill_rule {
@@ -851,10 +896,10 @@ fn draw_vector(ctx: &mut RenderContext, v: &VectorCmd, ox: f32, oy: f32) {
         }
     }
     ctx.set_fill_rule(Fill::NonZero);
-    ctx.set_transform(Affine::IDENTITY);
+    ctx.set_transform(base_xf);
 }
 
-fn draw_image(ctx: &mut RenderContext, img: &ImageCmd, ox: f32, oy: f32) {
+fn draw_image(ctx: &mut RenderContext, img: &ImageCmd, base_xf: Affine) {
     let opacity = img.opacity.clamp(0.0, 1.0);
     if opacity <= 0.0 || img.bounds.width <= 0.0 || img.bounds.height <= 0.0 {
         return;
@@ -864,7 +909,7 @@ fn draw_image(ctx: &mut RenderContext, img: &ImageCmd, ox: f32, oy: f32) {
     if iw <= 0.0 || ih <= 0.0 {
         return;
     }
-    let bounds = offset_rect(&img.bounds, ox, oy);
+    let bounds = img.bounds;
     let bw = bounds.width;
     let bh = bounds.height;
     let (sx, sy) = match img.fit {
@@ -889,7 +934,7 @@ fn draw_image(ctx: &mut RenderContext, img: &ImageCmd, ox: f32, oy: f32) {
         .unwrap_or_else(|| Corners::all(img.corner_radius));
     let clip_path = rounded_path(&bounds, radii);
     ctx.push_clip_path(&clip_path);
-    ctx.set_transform(Affine::IDENTITY);
+    ctx.set_transform(base_xf);
     ctx.set_paint_transform(
         Affine::translate((dx as f64, dy as f64))
             * Affine::scale_non_uniform(sx as f64, sy as f64),
@@ -1277,27 +1322,34 @@ fn detect_vertical_scroll(old: &[CachedCmd], next: &[CachedCmd]) -> Option<Scrol
     best.map(|(_, plan)| plan)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_vertical_scroll_blit(
     pixmap: &mut Pixmap,
     width: u16,
     height: u16,
+    scale: f32,
     scroll: &ScrollPlan,
     old: &[CachedCmd],
     next: &[CachedCmd],
     dirty_rects: &mut Vec<Rect>,
 ) -> bool {
+    let raw_shift = scroll.dy as f32 * scale;
+    let phys_dy = raw_shift.round() as i32;
+    if phys_dy == 0 || (raw_shift - phys_dy as f32).abs() > 1e-3 {
+        return false;
+    }
     let clip_rect = scroll.clip.rect;
-    let bx0 = clip_rect.x.ceil().clamp(0.0, width as f32) as usize;
-    let by0 = clip_rect.y.ceil().clamp(0.0, height as f32) as usize;
-    let bx1 = (clip_rect.x + clip_rect.width)
+    let bx0 = (clip_rect.x * scale).ceil().clamp(0.0, width as f32) as usize;
+    let by0 = (clip_rect.y * scale).ceil().clamp(0.0, height as f32) as usize;
+    let bx1 = ((clip_rect.x + clip_rect.width) * scale)
         .floor()
         .clamp(0.0, width as f32) as usize;
-    let by1 = (clip_rect.y + clip_rect.height)
+    let by1 = ((clip_rect.y + clip_rect.height) * scale)
         .floor()
         .clamp(0.0, height as f32) as usize;
     let bh = by1.saturating_sub(by0);
     let bw = bx1.saturating_sub(bx0);
-    let shift = scroll.dy.unsigned_abs() as usize;
+    let shift = phys_dy.unsigned_abs() as usize;
     if bw < 16 || bh < 16 || shift == 0 || shift >= bh {
         return false;
     }
@@ -1305,11 +1357,12 @@ fn try_vertical_scroll_blit(
     // Verify everything painted behind the scroll clip inside `clip_rect`
     // is a uniform solid fill (or clean surface background) so shifting pixels
     // vertically is exact.
+    let inv_scale = 1.0 / scale;
     let blit_frect = Rect {
-        x: bx0 as f32,
-        y: by0 as f32,
-        width: bw as f32,
-        height: bh as f32,
+        x: bx0 as f32 * inv_scale,
+        y: by0 as f32 * inv_scale,
+        width: bw as f32 * inv_scale,
+        height: bh as f32 * inv_scale,
     };
     let mut before_ok = true;
     for c in &next[..scroll.new_start] {
@@ -1336,39 +1389,42 @@ fn try_vertical_scroll_blit(
         return false;
     }
 
-    blit_vertical_slice(pixmap, bx0, by0, bx1, by1, scroll.dy);
+    blit_vertical_slice(pixmap, bx0, by0, bx1, by1, phys_dy);
 
-    let uncovered = if scroll.dy < 0 {
+    let pad_l = 2.0 * inv_scale;
+    let uncovered = if phys_dy < 0 {
+        let u_top = (by1 - shift) as f32 * inv_scale - inv_scale;
         Rect {
             x: clip_rect.x,
-            y: (by1 - shift) as f32 - 1.0,
+            y: u_top,
             width: clip_rect.width,
-            height: (clip_rect.y + clip_rect.height) - (by1 - shift) as f32 + 2.0,
+            height: (clip_rect.y + clip_rect.height) - u_top + pad_l,
         }
     } else {
+        let u_bot = (by0 + shift) as f32 * inv_scale;
         Rect {
             x: clip_rect.x,
             y: clip_rect.y,
             width: clip_rect.width,
-            height: (by0 + shift) as f32 - clip_rect.y + 2.0,
+            height: u_bot - clip_rect.y + pad_l,
         }
     };
     dirty_rects.push(uncovered);
 
-    if (by0 as f32 - clip_rect.y).abs() > 1e-3 || scroll.dy < 0 {
+    if (by0 as f32 * inv_scale - clip_rect.y).abs() > 1e-3 || phys_dy < 0 {
         dirty_rects.push(Rect {
             x: clip_rect.x,
             y: clip_rect.y,
             width: clip_rect.width,
-            height: 2.0,
+            height: pad_l,
         });
     }
-    if ((clip_rect.y + clip_rect.height) - by1 as f32).abs() > 1e-3 || scroll.dy > 0 {
+    if ((clip_rect.y + clip_rect.height) - by1 as f32 * inv_scale).abs() > 1e-3 || phys_dy > 0 {
         dirty_rects.push(Rect {
             x: clip_rect.x,
-            y: (by1 as f32 - 2.0).max(clip_rect.y),
+            y: (by1 as f32 * inv_scale - pad_l).max(clip_rect.y),
             width: clip_rect.width,
-            height: 3.0,
+            height: pad_l + inv_scale,
         });
     }
 
@@ -1432,35 +1488,41 @@ fn command_y(cmd: &Command) -> Option<f32> {
     }
 }
 
-fn blit_rect_scroll(pixmap: &mut Pixmap, sb: &ScrollBlit) -> Option<Rect> {
+fn blit_rect_scroll(pixmap: &mut Pixmap, sb: &ScrollBlit, scale: f32) -> Option<Rect> {
     if sb.dx != 0 || sb.dy == 0 {
+        return None;
+    }
+    let raw_shift = sb.dy as f32 * scale;
+    let phys_dy = raw_shift.round() as i32;
+    if phys_dy == 0 || (raw_shift - phys_dy as f32).abs() > 1e-3 {
         return None;
     }
     let w = pixmap.width() as f32;
     let h = pixmap.height() as f32;
-    let bx0 = sb.clip.x.ceil().clamp(0.0, w) as usize;
-    let by0 = sb.clip.y.ceil().clamp(0.0, h) as usize;
-    let bx1 = (sb.clip.x + sb.clip.width).floor().clamp(0.0, w) as usize;
-    let by1 = (sb.clip.y + sb.clip.height).floor().clamp(0.0, h) as usize;
+    let bx0 = (sb.clip.x * scale).ceil().clamp(0.0, w) as usize;
+    let by0 = (sb.clip.y * scale).ceil().clamp(0.0, h) as usize;
+    let bx1 = ((sb.clip.x + sb.clip.width) * scale).floor().clamp(0.0, w) as usize;
+    let by1 = ((sb.clip.y + sb.clip.height) * scale).floor().clamp(0.0, h) as usize;
     let bh = by1.saturating_sub(by0);
-    let shift = sb.dy.unsigned_abs() as usize;
+    let shift = phys_dy.unsigned_abs() as usize;
     if bx1 <= bx0 || shift == 0 || shift >= bh {
         return None;
     }
-    blit_vertical_slice(pixmap, bx0, by0, bx1, by1, sb.dy);
-    Some(if sb.dy < 0 {
+    blit_vertical_slice(pixmap, bx0, by0, bx1, by1, phys_dy);
+    let inv_scale = 1.0 / scale;
+    Some(if phys_dy < 0 {
         Rect {
-            x: bx0 as f32,
-            y: (by1 - shift) as f32,
-            width: (bx1 - bx0) as f32,
-            height: shift as f32,
+            x: bx0 as f32 * inv_scale,
+            y: (by1 - shift) as f32 * inv_scale,
+            width: (bx1 - bx0) as f32 * inv_scale,
+            height: shift as f32 * inv_scale,
         }
     } else {
         Rect {
-            x: bx0 as f32,
-            y: by0 as f32,
-            width: (bx1 - bx0) as f32,
-            height: shift as f32,
+            x: bx0 as f32 * inv_scale,
+            y: by0 as f32 * inv_scale,
+            width: (bx1 - bx0) as f32 * inv_scale,
+            height: shift as f32 * inv_scale,
         }
     })
 }
@@ -1492,18 +1554,19 @@ fn blit_vertical_slice(
     }
 }
 
-fn merge_dirty_rects(rects: &[Rect], width: u16, height: u16) -> Vec<PixelRect> {
+fn merge_dirty_rects(rects: &[Rect], width: u16, height: u16, scale: f32) -> Vec<PixelRect> {
     let w = width as i32;
     let h = height as i32;
+    let pad = ((DIRTY_PAD as f32) * scale).ceil() as i32;
     let mut out: Vec<PixelRect> = Vec::with_capacity(rects.len());
     for r in rects {
         if r.width <= 0.0 || r.height <= 0.0 {
             continue;
         }
-        let x0 = (r.x.floor() as i32 - DIRTY_PAD).clamp(0, w) as usize;
-        let y0 = (r.y.floor() as i32 - DIRTY_PAD).clamp(0, h) as usize;
-        let x1 = ((r.x + r.width).ceil() as i32 + DIRTY_PAD).clamp(0, w) as usize;
-        let y1 = ((r.y + r.height).ceil() as i32 + DIRTY_PAD).clamp(0, h) as usize;
+        let x0 = ((r.x * scale).floor() as i32 - pad).clamp(0, w) as usize;
+        let y0 = ((r.y * scale).floor() as i32 - pad).clamp(0, h) as usize;
+        let x1 = (((r.x + r.width) * scale).ceil() as i32 + pad).clamp(0, w) as usize;
+        let y1 = (((r.y + r.height) * scale).ceil() as i32 + pad).clamp(0, h) as usize;
         if x1 > x0 && y1 > y0 {
             out.push(PixelRect { x0, y0, x1, y1 });
         }
@@ -2371,5 +2434,142 @@ mod tests {
         let mut fresh = Painter::new(300, 180);
         fresh.draw(&f1, WHITE, &text);
         assert_eq!(inc.pixels(), fresh.pixels());
+    }
+
+    #[test]
+    fn hidpi_scale_transforms_quads_clips_glyphs_vectors_images_and_tiles() {
+        use crate::types::PaintedVectorLayer;
+        let mut text = TextEngine::new();
+        let run = text.register_run(
+            "HiDPI",
+            &TextStyle {
+                color: Color::rgb(0.1, 0.1, 0.1),
+                ..TextStyle::default()
+            },
+        );
+        let _ = text.measure_run(run, None);
+
+        // Build a 1x1 solid green pixmap for ImageCmd scaling check.
+        let mut img_pm = Pixmap::new(2, 2);
+        for px in img_pm.data_mut() {
+            *px = PremulRgba8 {
+                r: 0,
+                g: 200,
+                b: 0,
+                a: 255,
+            };
+        }
+        let img_arc = Arc::new(img_pm);
+
+        let mut path = BezPath::new();
+        path.move_to(Point::new(0.0, 0.0));
+        path.line_to(Point::new(10.0, 0.0));
+        path.line_to(Point::new(10.0, 10.0));
+        path.close_path();
+
+        let cmds_frame = |qx: f32| -> Vec<Command> {
+            vec![
+                quad(
+                    Rect {
+                        x: qx,
+                        y: 10.0,
+                        width: 20.0,
+                        height: 20.0,
+                    },
+                    Color::rgb(0.0, 0.0, 1.0),
+                ),
+                Command::PushClip(ClipRect::rect(Rect {
+                    x: 40.0,
+                    y: 10.0,
+                    width: 30.0,
+                    height: 30.0,
+                })),
+                Command::Image(ImageCmd {
+                    image: 1,
+                    pixmap: Arc::clone(&img_arc),
+                    bounds: Rect {
+                        x: 40.0,
+                        y: 10.0,
+                        width: 40.0,
+                        height: 40.0,
+                    },
+                    fit: ImageFit::Fill,
+                    opacity: 1.0,
+                    corner_radius: 0.0,
+                    corner_radii: None,
+                }),
+                Command::PopClip,
+                Command::Vector(VectorCmd {
+                    bounds: Rect {
+                        x: 90.0,
+                        y: 10.0,
+                        width: 20.0,
+                        height: 20.0,
+                    },
+                    view_box: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 10.0,
+                        height: 10.0,
+                    },
+                    color: Color::rgb(1.0, 0.0, 0.0),
+                    opacity: 1.0,
+                    layers: vec![PaintedVectorLayer {
+                        path: Arc::new(path.clone()),
+                        fill: Some(VectorPaint::CurrentColor(1.0)),
+                        stroke: None,
+                        fill_rule: FillRule::NonZero,
+                    }],
+                }),
+                Command::Glyphs(Glyphs {
+                    run,
+                    x: 10.0,
+                    y: 50.0,
+                    opacity: 1.0,
+                }),
+            ]
+        };
+
+        // Logical 150x100 rendered at scale 2.0 -> 300x200 physical buffer.
+        let mut p = Painter::new(300, 200);
+        p.set_scale(2.0);
+        let f0 = cmds_frame(5.0);
+        p.draw(&f0, WHITE, &text);
+
+        // Logical quad at (5..25, 10..30) covers physical (10..50, 20..60).
+        let q_in = at(&p, 45, 55);
+        assert_eq!((q_in.r, q_in.g, q_in.b), (0, 0, 255));
+        let q_out = at(&p, 55, 55);
+        assert_eq!((q_out.r, q_out.g, q_out.b), (255, 255, 255));
+
+        // Clipped green image at logical (40..70, 10..40) covers physical (80..140, 20..80),
+        // clipped outside x=70 logical (x=140 physical).
+        let img_in = at(&p, 100, 40);
+        assert_eq!((img_in.r, img_in.g, img_in.b), (0, 200, 0));
+        let img_clipped = at(&p, 150, 40);
+        assert_eq!((img_clipped.r, img_clipped.g, img_clipped.b), (255, 255, 255));
+
+        // Vector triangle upper-right at logical (108, 12) -> physical (216, 24).
+        let vec_in = at(&p, 216, 24);
+        assert_eq!((vec_in.r, vec_in.g, vec_in.b), (255, 0, 0));
+
+        // Glyphs painted at logical (10, 50) -> dark pixels exist in physical (20..120, 100..140).
+        let has_ink = (100..140).any(|py| {
+            (20..120).any(|px| {
+                let c = at(&p, px, py);
+                c.r < 200
+            })
+        });
+        assert!(has_ink, "glyphs should rasterize at 2x physical coords");
+
+        // Incremental tile damage at scale 2.0 must match a fresh full draw pixel-for-pixel.
+        let f1 = cmds_frame(8.0);
+        p.draw(&f1, WHITE, &text);
+        assert!(p.last_dirty_rects() > 0);
+
+        let mut fresh = Painter::new(300, 200);
+        fresh.set_scale(2.0);
+        fresh.draw(&f1, WHITE, &text);
+        assert_eq!(p.pixels(), fresh.pixels());
     }
 }

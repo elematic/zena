@@ -264,6 +264,10 @@ export function defineAttributeKind(kind: AttributeKind): u32 {
   return id;
 }
 
+export function hasStylesheetDef(id: u32): boolean {
+  return stylesheets.has(id);
+}
+
 export function defineStylesheetDef(def: StylesheetDef): void {
   stylesheets[def.id] = def;
   checkConditionsForWithin(def.conditions);
@@ -1156,7 +1160,27 @@ final class ScopeAttachment {
   new(this.attachNode, this.sheet) {}
 }
 
+function hasInteriorScopeSheet(leaf: LogicalNode): boolean {
+  var cur: LogicalNode | null = leaf;
+  while (cur != null) {
+    let n = cur;
+    for (let att in n.attachedSheets) {
+      if (att.reach == Reach.Scope) {
+        return true;
+      }
+    }
+    if (n.interiorOwner == 0 as u32) {
+      return false;
+    }
+    cur = getNode(n.parent);
+  }
+  return false;
+}
+
 function collectInteriorScopeSheets(leaf: LogicalNode, out: GrowableArray<ScopeAttachment>) {
+  if (!hasInteriorScopeSheet(leaf)) {
+    return;
+  }
   // Walk up inside the same widget interior (stop at the widget root where
   // `interiorOwner == 0`).
   let chain = new GrowableArray<LogicalNode>();
@@ -1246,7 +1270,8 @@ function isHostFlagAttr(ha: HostAttribute): boolean {
     || ha == HostAttribute.Focused
     || ha == HostAttribute.PrefersDark
     || ha == HostAttribute.PrefersReducedMotion
-    || ha == HostAttribute.PrefersHighContrast) {
+    || ha == HostAttribute.PrefersHighContrast
+    || ha == HostAttribute.IsMac) {
     return true;
   }
   return a11yStateBit(ha) != 0 as u32;
@@ -1276,6 +1301,9 @@ function readHostFlagAttr(node: LogicalNode, ha: HostAttribute): boolean {
   }
   if (ha == HostAttribute.PrefersHighContrast) {
     return hostEnv.prefersHighContrast;
+  }
+  if (ha == HostAttribute.IsMac) {
+    return hostEnv.isMac;
   }
   let bit = a11yStateBit(ha);
   if (bit != 0 as u32) {
@@ -1588,7 +1616,7 @@ function applySheetRules(node: LogicalNode, scopeRootId: u32, sheet: StylesheetD
   }
 }
 
-function evalDeclValue(node: LogicalNode, pid: u32, raw: StyleValue, visiting: HashMap<u32, boolean>): Option<StyleValue> {
+function evalDeclValue(node: LogicalNode, pid: u32, raw: StyleValue, visiting: HashMap<u32, boolean> | null): Option<StyleValue> {
   let expectedOpt = propValueType(pid);
   if (!(expectedOpt is Some<ValueType>)) {
     return none;
@@ -1599,7 +1627,13 @@ function evalDeclValue(node: LogicalNode, pid: u32, raw: StyleValue, visiting: H
   if (raw is StyleValueUseProp) {
     let targetPid = propertyIdOf(raw.value);
     if (targetPid != 0 as u32) {
-      resolved = resolvePropIdOnNode(node, targetPid, visiting);
+      let nextVisiting = if (visiting != null) {
+        visiting;
+      } else {
+        let m: HashMap<u32, boolean> = {pid => true};
+        m;
+      };
+      resolved = resolvePropIdOnNode(node, targetPid, nextVisiting);
     }
   } else if (raw is StyleValueUseAttribute) {
     resolved = readAttrAsValue(node, raw.value);
@@ -1623,52 +1657,81 @@ function evalDeclValue(node: LogicalNode, pid: u32, raw: StyleValue, visiting: H
  * 4. if inheriting, default declaration on nearest ancestor (`parent.effectiveDefault`)
  * 5. none (built-in initial/base values are applied during materialization)
  */
-function resolvePropIdOnNode(node: LogicalNode, pid: u32, visiting: HashMap<u32, boolean>): Option<StyleValue> {
-  if (visiting.has(pid)) {
-    // Cycle detected: neither declaration applies.
+function resolvePropIdOnNode(node: LogicalNode, pid: u32, visiting: HashMap<u32, boolean> | null): Option<StyleValue> {
+  if (visiting != null) {
+    if (visiting.has(pid)) {
+      // Cycle detected: neither declaration applies.
+      return none;
+    }
+    visiting[pid] = true;
+  }
+
+  let ownOrdEmpty = node.ownOrdinary.size == 0;
+  let ownDefEmpty = node.ownDefault.size == 0;
+  let inherits = isInheritingPropId(pid);
+  if (ownOrdEmpty && ownDefEmpty && !inherits) {
+    if (visiting != null) {
+      visiting.delete(pid);
+    }
     return none;
   }
-  visiting[pid] = true;
 
   var result: Option<StyleValue> = none;
 
   // 1. Ordinary declaration on this node.
-  if (let (true, rawOrd) = node.ownOrdinary.get(pid)) {
-    result = evalDeclValue(node, pid, rawOrd, visiting);
+  if (!ownOrdEmpty) {
+    if (let (true, rawOrd) = node.ownOrdinary.get(pid)) {
+      result = evalDeclValue(node, pid, rawOrd, visiting);
+    }
   }
 
-  let inherits = isInheritingPropId(pid);
-  let parent = getNode(node.parent);
+  let parent = if (inherits) {
+    getNode(node.parent);
+  } else {
+    null;
+  };
 
   // 2. Inherited ordinary declaration from nearest ancestor.
-  if (!(result is Some<StyleValue>) && inherits && parent != null) {
+  if (!(result is Some<StyleValue>)
+    && inherits
+    && parent != null
+    && parent.effectiveOrdinary.size > 0) {
     if (let (true, inhOrd) = parent.effectiveOrdinary.get(pid)) {
       result = some(inhOrd);
     }
   }
 
   // 3. Default declaration on this node.
-  if (!(result is Some<StyleValue>)) {
+  if (!(result is Some<StyleValue>) && !ownDefEmpty) {
     if (let (true, rawDef) = node.ownDefault.get(pid)) {
       result = evalDeclValue(node, pid, rawDef, visiting);
     }
   }
 
   // 4. Inherited default declaration from nearest ancestor.
-  if (!(result is Some<StyleValue>) && inherits && parent != null) {
+  if (!(result is Some<StyleValue>)
+    && inherits
+    && parent != null
+    && parent.effectiveDefault.size > 0) {
     if (let (true, inhDef) = parent.effectiveDefault.get(pid)) {
       result = some(inhDef);
     }
   }
 
   // 5. Platform standard inheriting property defaults.
-  if (!(result is Some<StyleValue>) && pid >= BP_COLOR_SCHEME && pid <= BP_FOCUS_RING_COLOR) {
+  if (!(result is Some<StyleValue>)
+    && pid >= BP_COLOR_SCHEME
+    && pid <= BP_FOCUS_RING_COLOR) {
     result = platformDefaultProperty(pid);
   }
 
-  visiting.delete(pid);
+  if (visiting != null) {
+    visiting.delete(pid);
+  }
   return result;
 }
+
+let emptyValueMap = new HashMap<u32, StyleValue>();
 
 function cloneValueMap(src: HashMap<u32, StyleValue>) {
   let out = new HashMap<u32, StyleValue>();
@@ -1679,71 +1742,93 @@ function cloneValueMap(src: HashMap<u32, StyleValue>) {
 }
 
 function resolveNodeAndSubtree(node: LogicalNode, ops: GrowableArray<RenderOp>): boolean {
-  let ownOrdinary = new HashMap<u32, StyleValue>();
-  let ownDefault = new HashMap<u32, StyleValue>();
-
-  // 1. Own widget interior `reach: scope` stylesheets (outermost -> innermost).
   let ownScopes = new GrowableArray<ScopeAttachment>();
   collectInteriorScopeSheets(node, ownScopes);
-  for (let sa in ownScopes) {
-    applySheetRules(node, sa.attachNode, sa.sheet, ownOrdinary, ownDefault);
-  }
-
-  // 2. Own `reach: node` stylesheets.
-  for (let att in node.attachedSheets) {
-    if (att.reach == Reach.Node) {
-      if (let (true, def) = stylesheets.get(att.sheetId)) {
-        applySheetRules(node, node.id, def, ownOrdinary, ownDefault);
-      }
-    }
-  }
-
-  // 3. Own inline declarations (`reach: node`).
-  for (let d in node.inlineDecls) {
-    recordDeclaration(d, ownOrdinary, ownDefault);
-  }
-
-  // 4. Parent/owner widget's `reach: scope` stylesheets (for child widget outer nodes;
-  //    parent rules come after child rules so parent wins on the child's outer node).
   let ownerScopes = new GrowableArray<ScopeAttachment>();
   collectOwnerScopeSheets(node, ownerScopes);
-  for (let sa in ownerScopes) {
-    applySheetRules(node, sa.attachNode, sa.sheet, ownOrdinary, ownDefault);
-  }
 
-  node.ownOrdinary = ownOrdinary;
-  node.ownDefault = ownDefault;
+  let mayHaveOwn = ownScopes.length > 0
+    || node.attachedSheets.length > 0
+    || node.inlineDecls.length > 0
+    || ownerScopes.length > 0;
+
+  if (mayHaveOwn) {
+    let ownOrdinary = new HashMap<u32, StyleValue>();
+    let ownDefault = new HashMap<u32, StyleValue>();
+
+    // 1. Own widget interior `reach: scope` stylesheets (outermost -> innermost).
+    for (let sa in ownScopes) {
+      applySheetRules(node, sa.attachNode, sa.sheet, ownOrdinary, ownDefault);
+    }
+
+    // 2. Own `reach: node` stylesheets.
+    for (let att in node.attachedSheets) {
+      if (att.reach == Reach.Node) {
+        if (let (true, def) = stylesheets.get(att.sheetId)) {
+          applySheetRules(node, node.id, def, ownOrdinary, ownDefault);
+        }
+      }
+    }
+
+    // 3. Own inline declarations (`reach: node`).
+    for (let d in node.inlineDecls) {
+      recordDeclaration(d, ownOrdinary, ownDefault);
+    }
+
+    // 4. Parent/owner widget's `reach: scope` stylesheets (for child widget outer nodes;
+    //    parent rules come after child rules so parent wins on the child's outer node).
+    for (let sa in ownerScopes) {
+      applySheetRules(node, sa.attachNode, sa.sheet, ownOrdinary, ownDefault);
+    }
+
+    node.ownOrdinary = if (ownOrdinary.size > 0) {
+      ownOrdinary;
+    } else {
+      emptyValueMap;
+    };
+    node.ownDefault = if (ownDefault.size > 0) {
+      ownDefault;
+    } else {
+      emptyValueMap;
+    };
+  } else {
+    node.ownOrdinary = emptyValueMap;
+    node.ownDefault = emptyValueMap;
+  }
 
   // Build effective inheriting maps (share parent maps when node declares no inheriting props).
   let parent = getNode(node.parent);
-  let parentOrd = parent?.effectiveOrdinary ?? new HashMap<u32, StyleValue>();
-  let parentDef = parent?.effectiveDefault ?? new HashMap<u32, StyleValue>();
+  let parentOrd = parent?.effectiveOrdinary ?? emptyValueMap;
+  let parentDef = parent?.effectiveDefault ?? emptyValueMap;
 
   var hasOwnInhOrd = false;
-  for (let pid in ownOrdinary.keys()) {
-    if (isInheritingPropId(pid)) {
-      hasOwnInhOrd = true;
-      break;
+  if (node.ownOrdinary.size > 0) {
+    for (let pid in node.ownOrdinary.keys()) {
+      if (isInheritingPropId(pid)) {
+        hasOwnInhOrd = true;
+        break;
+      }
     }
   }
   var hasOwnInhDef = false;
-  for (let pid in ownDefault.keys()) {
-    if (isInheritingPropId(pid)) {
-      hasOwnInhDef = true;
-      break;
+  if (node.ownDefault.size > 0) {
+    for (let pid in node.ownDefault.keys()) {
+      if (isInheritingPropId(pid)) {
+        hasOwnInhDef = true;
+        break;
+      }
     }
   }
 
   if (hasOwnInhOrd) {
     let nextOrd = cloneValueMap(parentOrd);
-    for (let pid in ownOrdinary.keys()) {
+    for (let pid in node.ownOrdinary.keys()) {
       if (isInheritingPropId(pid)) {
-        let visiting: HashMap<u32, boolean> = {pid => true};
         if (let Some {value} = evalDeclValue(
           node,
           pid,
-          ownOrdinary[pid],
-          visiting
+          node.ownOrdinary[pid],
+          null
         )) {
           nextOrd[pid] = value;
         }
@@ -1756,14 +1841,13 @@ function resolveNodeAndSubtree(node: LogicalNode, ops: GrowableArray<RenderOp>):
 
   if (hasOwnInhDef) {
     let nextDef = cloneValueMap(parentDef);
-    for (let pid in ownDefault.keys()) {
+    for (let pid in node.ownDefault.keys()) {
       if (isInheritingPropId(pid)) {
-        let visiting: HashMap<u32, boolean> = {pid => true};
         if (let Some {value} = evalDeclValue(
           node,
           pid,
-          ownDefault[pid],
-          visiting
+          node.ownDefault[pid],
+          null
         )) {
           nextDef[pid] = value;
         }
@@ -1776,6 +1860,7 @@ function resolveNodeAndSubtree(node: LogicalNode, ops: GrowableArray<RenderOp>):
 
   // Materialize built-in render properties and emit minimal `RenderOp` diffs.
   var changed = materializeBuiltins(node, ops);
+  evaluateWatchersForNode(node);
 
   // Recurse top-down to children.
   for (var i = 0; i < node.children.length; i += 1) {
@@ -1790,8 +1875,7 @@ function resolveNodeAndSubtree(node: LogicalNode, ops: GrowableArray<RenderOp>):
 }
 
 function getResolved(node: LogicalNode, pid: u32) {
-  let visiting = new HashMap<u32, boolean>();
-  return resolvePropIdOnNode(node, pid, visiting);
+  return resolvePropIdOnNode(node, pid, null);
 }
 
 function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): boolean {
@@ -1800,275 +1884,289 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
   }
 
   var changed = false;
+  let hasOwn = node.ownOrdinary.size > 0 || node.ownDefault.size > 0;
+  let hasAnyResolved = hasOwn
+    || node.effectiveOrdinary.size > 0
+    || node.effectiveDefault.size > 0;
 
   // --- Box ---
   let baseBox = node.ownBox;
-  let width: Length = if (let Some {value} = getResolved(node, BP_WIDTH)) {
-    if (value is StyleValueLength) {
-      value.value;
+  let nextBox = if (hasOwn) {
+    let width: Length = if (let Some {value} = getResolved(node, BP_WIDTH)) {
+      if (value is StyleValueLength) {
+        value.value;
+      } else {
+        baseBox.width;
+      };
     } else {
       baseBox.width;
     };
-  } else {
-    baseBox.width;
-  };
-  let height: Length = if (let Some {value} = getResolved(node, BP_HEIGHT)) {
-    if (value is StyleValueLength) {
-      value.value;
+    let height: Length = if (let Some {value} = getResolved(node, BP_HEIGHT)) {
+      if (value is StyleValueLength) {
+        value.value;
+      } else {
+        baseBox.height;
+      };
     } else {
       baseBox.height;
     };
-  } else {
-    baseBox.height;
-  };
-  let grow: f32 = if (let Some {value} = getResolved(node, BP_GROW)) {
-    if (value is StyleValueNumber) {
-      value.value;
+    let grow: f32 = if (let Some {value} = getResolved(node, BP_GROW)) {
+      if (value is StyleValueNumber) {
+        value.value;
+      } else {
+        baseBox.grow;
+      };
     } else {
       baseBox.grow;
     };
-  } else {
-    baseBox.grow;
-  };
-  let shrink: f32 = if (let Some {value} = getResolved(node, BP_SHRINK)) {
-    if (value is StyleValueNumber) {
-      value.value;
+    let shrink: f32 = if (let Some {value} = getResolved(node, BP_SHRINK)) {
+      if (value is StyleValueNumber) {
+        value.value;
+      } else {
+        baseBox.shrink;
+      };
     } else {
       baseBox.shrink;
     };
-  } else {
-    baseBox.shrink;
-  };
-  let pTop: f32 = if (let Some {value} = getResolved(node, BP_PADDING_TOP)) {
-    if (value is StyleValueNumber) {
-      value.value;
+    let pTop: f32 = if (let Some {value} = getResolved(node, BP_PADDING_TOP)) {
+      if (value is StyleValueNumber) {
+        value.value;
+      } else {
+        baseBox.padding.top;
+      };
     } else {
       baseBox.padding.top;
     };
-  } else {
-    baseBox.padding.top;
-  };
-  let pRight: f32 = if (let Some {value} = getResolved(
-    node,
-    BP_PADDING_RIGHT
-  )) {
-    if (value is StyleValueNumber) {
-      value.value;
+    let pRight: f32 = if (let Some {value} = getResolved(
+      node,
+      BP_PADDING_RIGHT
+    )) {
+      if (value is StyleValueNumber) {
+        value.value;
+      } else {
+        baseBox.padding.right;
+      };
     } else {
       baseBox.padding.right;
     };
-  } else {
-    baseBox.padding.right;
-  };
-  let pBottom: f32 = if (let Some {value} = getResolved(
-    node,
-    BP_PADDING_BOTTOM
-  )) {
-    if (value is StyleValueNumber) {
-      value.value;
+    let pBottom: f32 = if (let Some {value} = getResolved(
+      node,
+      BP_PADDING_BOTTOM
+    )) {
+      if (value is StyleValueNumber) {
+        value.value;
+      } else {
+        baseBox.padding.bottom;
+      };
     } else {
       baseBox.padding.bottom;
     };
-  } else {
-    baseBox.padding.bottom;
-  };
-  let pLeft: f32 = if (let Some {value} = getResolved(node, BP_PADDING_LEFT)) {
-    if (value is StyleValueNumber) {
-      value.value;
+    let pLeft: f32 = if (let Some {value} = getResolved(
+      node,
+      BP_PADDING_LEFT
+    )) {
+      if (value is StyleValueNumber) {
+        value.value;
+      } else {
+        baseBox.padding.left;
+      };
     } else {
       baseBox.padding.left;
     };
-  } else {
-    baseBox.padding.left;
-  };
-  let overX: Overflow = if (let Some {value} = getResolved(
-    node,
-    BP_OVERFLOW_X
-  )) {
-    if (value is StyleValueKeyword) {
-      decodeOverflow(value.value);
+    let overX: Overflow = if (let Some {value} = getResolved(
+      node,
+      BP_OVERFLOW_X
+    )) {
+      if (value is StyleValueKeyword) {
+        decodeOverflow(value.value);
+      } else {
+        baseBox.overflowX;
+      };
     } else {
       baseBox.overflowX;
     };
-  } else {
-    baseBox.overflowX;
-  };
-  let overY: Overflow = if (let Some {value} = getResolved(
-    node,
-    BP_OVERFLOW_Y
-  )) {
-    if (value is StyleValueKeyword) {
-      decodeOverflow(value.value);
+    let overY: Overflow = if (let Some {value} = getResolved(
+      node,
+      BP_OVERFLOW_Y
+    )) {
+      if (value is StyleValueKeyword) {
+        decodeOverflow(value.value);
+      } else {
+        baseBox.overflowY;
+      };
     } else {
       baseBox.overflowY;
     };
-  } else {
-    baseBox.overflowY;
-  };
 
-  let minWidth = if (let Some {value} = getResolved(node, BP_MIN_WIDTH)) {
-    if (value is StyleValueLength) {
-      value.value;
+    let minWidth = if (let Some {value} = getResolved(node, BP_MIN_WIDTH)) {
+      if (value is StyleValueLength) {
+        value.value;
+      } else {
+        baseBox.minWidth;
+      };
     } else {
       baseBox.minWidth;
     };
-  } else {
-    baseBox.minWidth;
-  };
-  let maxWidth = if (let Some {value} = getResolved(node, BP_MAX_WIDTH)) {
-    if (value is StyleValueLength) {
-      value.value;
+    let maxWidth = if (let Some {value} = getResolved(node, BP_MAX_WIDTH)) {
+      if (value is StyleValueLength) {
+        value.value;
+      } else {
+        baseBox.maxWidth;
+      };
     } else {
       baseBox.maxWidth;
     };
-  } else {
-    baseBox.maxWidth;
-  };
-  let minHeight = if (let Some {value} = getResolved(node, BP_MIN_HEIGHT)) {
-    if (value is StyleValueLength) {
-      value.value;
+    let minHeight = if (let Some {value} = getResolved(node, BP_MIN_HEIGHT)) {
+      if (value is StyleValueLength) {
+        value.value;
+      } else {
+        baseBox.minHeight;
+      };
     } else {
       baseBox.minHeight;
     };
-  } else {
-    baseBox.minHeight;
-  };
-  let maxHeight = if (let Some {value} = getResolved(node, BP_MAX_HEIGHT)) {
-    if (value is StyleValueLength) {
-      value.value;
+    let maxHeight = if (let Some {value} = getResolved(node, BP_MAX_HEIGHT)) {
+      if (value is StyleValueLength) {
+        value.value;
+      } else {
+        baseBox.maxHeight;
+      };
     } else {
       baseBox.maxHeight;
     };
-  } else {
-    baseBox.maxHeight;
-  };
-  let aspectRatio: Option<f32> = if (let Some {value} = getResolved(
-    node,
-    BP_ASPECT_RATIO
-  )) {
-    if (value is StyleValueNumber) {
-      some(value.value);
+    let aspectRatio: Option<f32> = if (let Some {value} = getResolved(
+      node,
+      BP_ASPECT_RATIO
+    )) {
+      if (value is StyleValueNumber) {
+        some(value.value);
+      } else {
+        baseBox.aspectRatio;
+      };
     } else {
       baseBox.aspectRatio;
     };
-  } else {
-    baseBox.aspectRatio;
-  };
-  let alignSelf: Option<Align> = if (let Some {value} = getResolved(
-    node,
-    BP_ALIGN_SELF
-  )) {
-    if (value is StyleValueKeyword) {
-      some(decodeAlign(value.value));
+    let alignSelf: Option<Align> = if (let Some {value} = getResolved(
+      node,
+      BP_ALIGN_SELF
+    )) {
+      if (value is StyleValueKeyword) {
+        some(decodeAlign(value.value));
+      } else {
+        baseBox.alignSelf;
+      };
     } else {
       baseBox.alignSelf;
     };
-  } else {
-    baseBox.alignSelf;
-  };
-  let mTop: f32 = if (let Some {value} = getResolved(node, BP_MARGIN_TOP)) {
-    if (value is StyleValueNumber) {
-      value.value;
+    let mTop: f32 = if (let Some {value} = getResolved(node, BP_MARGIN_TOP)) {
+      if (value is StyleValueNumber) {
+        value.value;
+      } else {
+        baseBox.margin.top;
+      };
     } else {
       baseBox.margin.top;
     };
-  } else {
-    baseBox.margin.top;
-  };
-  let mRight: f32 = if (let Some {value} = getResolved(node, BP_MARGIN_RIGHT)) {
-    if (value is StyleValueNumber) {
-      value.value;
+    let mRight: f32 = if (let Some {value} = getResolved(
+      node,
+      BP_MARGIN_RIGHT
+    )) {
+      if (value is StyleValueNumber) {
+        value.value;
+      } else {
+        baseBox.margin.right;
+      };
     } else {
       baseBox.margin.right;
     };
-  } else {
-    baseBox.margin.right;
-  };
-  let mBottom: f32 = if (let Some {value} = getResolved(
-    node,
-    BP_MARGIN_BOTTOM
-  )) {
-    if (value is StyleValueNumber) {
-      value.value;
+    let mBottom: f32 = if (let Some {value} = getResolved(
+      node,
+      BP_MARGIN_BOTTOM
+    )) {
+      if (value is StyleValueNumber) {
+        value.value;
+      } else {
+        baseBox.margin.bottom;
+      };
     } else {
       baseBox.margin.bottom;
     };
-  } else {
-    baseBox.margin.bottom;
-  };
-  let mLeft: f32 = if (let Some {value} = getResolved(node, BP_MARGIN_LEFT)) {
-    if (value is StyleValueNumber) {
-      value.value;
+    let mLeft: f32 = if (let Some {value} = getResolved(node, BP_MARGIN_LEFT)) {
+      if (value is StyleValueNumber) {
+        value.value;
+      } else {
+        baseBox.margin.left;
+      };
     } else {
       baseBox.margin.left;
     };
-  } else {
-    baseBox.margin.left;
-  };
-  let pos: Position = if (let Some {value} = getResolved(node, BP_POSITION)) {
-    if (value is StyleValueKeyword) {
-      decodePosition(value.value);
+    let pos: Position = if (let Some {value} = getResolved(node, BP_POSITION)) {
+      if (value is StyleValueKeyword) {
+        decodePosition(value.value);
+      } else {
+        baseBox.position;
+      };
     } else {
       baseBox.position;
     };
-  } else {
-    baseBox.position;
-  };
-  let insTop = if (let Some {value} = getResolved(node, BP_INSET_TOP)) {
-    if (value is StyleValueLength) {
-      value.value;
+    let insTop = if (let Some {value} = getResolved(node, BP_INSET_TOP)) {
+      if (value is StyleValueLength) {
+        value.value;
+      } else {
+        baseBox.inset.top;
+      };
     } else {
       baseBox.inset.top;
     };
-  } else {
-    baseBox.inset.top;
-  };
-  let insRight = if (let Some {value} = getResolved(node, BP_INSET_RIGHT)) {
-    if (value is StyleValueLength) {
-      value.value;
+    let insRight = if (let Some {value} = getResolved(node, BP_INSET_RIGHT)) {
+      if (value is StyleValueLength) {
+        value.value;
+      } else {
+        baseBox.inset.right;
+      };
     } else {
       baseBox.inset.right;
     };
-  } else {
-    baseBox.inset.right;
-  };
-  let insBottom = if (let Some {value} = getResolved(node, BP_INSET_BOTTOM)) {
-    if (value is StyleValueLength) {
-      value.value;
+    let insBottom = if (let Some {value} = getResolved(node, BP_INSET_BOTTOM)) {
+      if (value is StyleValueLength) {
+        value.value;
+      } else {
+        baseBox.inset.bottom;
+      };
     } else {
       baseBox.inset.bottom;
     };
-  } else {
-    baseBox.inset.bottom;
-  };
-  let insLeft = if (let Some {value} = getResolved(node, BP_INSET_LEFT)) {
-    if (value is StyleValueLength) {
-      value.value;
+    let insLeft = if (let Some {value} = getResolved(node, BP_INSET_LEFT)) {
+      if (value is StyleValueLength) {
+        value.value;
+      } else {
+        baseBox.inset.left;
+      };
     } else {
       baseBox.inset.left;
     };
-  } else {
-    baseBox.inset.left;
-  };
 
-  let nextBox = new Box(
-    width,
-    height,
-    minWidth,
-    maxWidth,
-    minHeight,
-    maxHeight,
-    aspectRatio,
-    grow,
-    shrink,
-    alignSelf,
-    new Edges(pTop, pRight, pBottom, pLeft),
-    new Edges(mTop, mRight, mBottom, mLeft),
-    pos,
-    new Inset(insTop, insRight, insBottom, insLeft),
-    overX,
-    overY
-  );
+    new Box(
+      width,
+      height,
+      minWidth,
+      maxWidth,
+      minHeight,
+      maxHeight,
+      aspectRatio,
+      grow,
+      shrink,
+      alignSelf,
+      new Edges(pTop, pRight, pBottom, pLeft),
+      new Edges(mTop, mRight, mBottom, mLeft),
+      pos,
+      new Inset(insTop, insRight, insBottom, insLeft),
+      overX,
+      overY
+    );
+  } else {
+    baseBox;
+  };
   if (!boxEqual(nextBox, node.flushedBox)) {
     node.flushedBox = nextBox;
     ops.push(new RenderOpSetBox(new BoxOp(node.renderId, nextBox)));
@@ -2077,7 +2175,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
 
   // --- Layout ---
   var nextLayout = node.layout;
-  if (node.layout is LayoutFlex) {
+  if (hasOwn && node.layout is LayoutFlex) {
     let f = (node.layout as LayoutFlex).value;
     let axis = if (let Some {value} = getResolved(node, BP_AXIS)) {
       if (value is StyleValueKeyword) {
@@ -2125,7 +2223,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
       f.gap;
     };
     nextLayout = new LayoutFlex(new Flex(axis, justify, align, wrap, gap));
-  } else if (node.layout is LayoutFlow) {
+  } else if (hasOwn && node.layout is LayoutFlow) {
     let fl = (node.layout as LayoutFlow).value;
     let ta = if (let Some {value} = getResolved(node, BP_TEXT_ALIGN)) {
       if (value is StyleValueKeyword) {
@@ -2159,7 +2257,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
   // --- Visual / Text Style ---
   let baseStyle = node.baseStyle;
   var nextStyle = baseStyle;
-  if (baseStyle is NodeStyleText) {
+  if (baseStyle is NodeStyleText && hasAnyResolved) {
     let tc = baseStyle.value;
     let baseTs = tc.style;
     let fam = if (let Some {value} = getResolved(node, BP_TEXT_FAMILY)) {
@@ -2245,7 +2343,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     };
     let nextTs = new TextStyle(fam, sz, wt, it, col, deco, ls, ws, tov);
     nextStyle = new NodeStyleText(new TextContent(tc.content, nextTs));
-  } else if (baseStyle is NodeStyleVector) {
+  } else if (baseStyle is NodeStyleVector && hasAnyResolved) {
     let vg = baseStyle.value;
     let col = if (let Some {value} = getResolved(node, BP_TEXT_COLOR)) {
       if (value is StyleValueColor) {
@@ -2256,9 +2354,13 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       vg.color;
     };
-    let opVal = if (let Some {value} = getResolved(node, BP_OPACITY)) {
-      if (value is StyleValueNumber) {
-        value.value;
+    let opVal = if (hasOwn) {
+      if (let Some {value} = getResolved(node, BP_OPACITY)) {
+        if (value is StyleValueNumber) {
+          value.value;
+        } else {
+          vg.opacity;
+        };
       } else {
         vg.opacity;
       };
@@ -2268,7 +2370,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     nextStyle = new NodeStyleVector(
       new VectorGraphic(vg.viewBox, vg.layers, col, opVal)
     );
-  } else if (baseStyle is NodeStyleImage) {
+  } else if (baseStyle is NodeStyleImage && hasOwn) {
     let ic = baseStyle.value;
     let opVal = if (let Some {value} = getResolved(node, BP_OPACITY)) {
       if (value is StyleValueNumber) {
@@ -2291,7 +2393,8 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     nextStyle = new NodeStyleImage(
       new ImageContent(ic.image, ic.fit, opVal, crVal, ic.cornerRadii)
     );
-  } else {
+  } else if (hasOwn
+    && (baseStyle is NodeStyleFill || baseStyle is NodeStyleNothing)) {
     let bgRes = getResolved(node, BP_BACKGROUND);
     let bcRes = getResolved(node, BP_BORDER_COLOR);
     let bcTopRes = getResolved(node, BP_BORDER_TOP_COLOR);
@@ -2381,17 +2484,41 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
           new BorderColors(none, none, none, none);
         };
         let ct: Option<Color> = if (let Some {value} = bcTopRes) {
-          if (value is StyleValueColor) { some(value.value); } else { baseBc.top; };
-        } else { baseBc.top; };
+          if (value is StyleValueColor) {
+            some(value.value);
+          } else {
+            baseBc.top;
+          };
+        } else {
+          baseBc.top;
+        };
         let crC: Option<Color> = if (let Some {value} = bcRightRes) {
-          if (value is StyleValueColor) { some(value.value); } else { baseBc.right; };
-        } else { baseBc.right; };
+          if (value is StyleValueColor) {
+            some(value.value);
+          } else {
+            baseBc.right;
+          };
+        } else {
+          baseBc.right;
+        };
         let cb: Option<Color> = if (let Some {value} = bcBottomRes) {
-          if (value is StyleValueColor) { some(value.value); } else { baseBc.bottom; };
-        } else { baseBc.bottom; };
+          if (value is StyleValueColor) {
+            some(value.value);
+          } else {
+            baseBc.bottom;
+          };
+        } else {
+          baseBc.bottom;
+        };
         let cl: Option<Color> = if (let Some {value} = bcLeftRes) {
-          if (value is StyleValueColor) { some(value.value); } else { baseBc.left; };
-        } else { baseBc.left; };
+          if (value is StyleValueColor) {
+            some(value.value);
+          } else {
+            baseBc.left;
+          };
+        } else {
+          baseBc.left;
+        };
         some(new BorderColors(ct, crC, cb, cl));
       } else {
         baseBs.borderColors;
@@ -2412,17 +2539,41 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
           new Edges(bw, bw, bw, bw);
         };
         let wt = if (let Some {value} = bwTopRes) {
-          if (value is StyleValueNumber) { value.value; } else { baseBw.top; };
-        } else { baseBw.top; };
+          if (value is StyleValueNumber) {
+            value.value;
+          } else {
+            baseBw.top;
+          };
+        } else {
+          baseBw.top;
+        };
         let wr = if (let Some {value} = bwRightRes) {
-          if (value is StyleValueNumber) { value.value; } else { baseBw.right; };
-        } else { baseBw.right; };
+          if (value is StyleValueNumber) {
+            value.value;
+          } else {
+            baseBw.right;
+          };
+        } else {
+          baseBw.right;
+        };
         let wb = if (let Some {value} = bwBottomRes) {
-          if (value is StyleValueNumber) { value.value; } else { baseBw.bottom; };
-        } else { baseBw.bottom; };
+          if (value is StyleValueNumber) {
+            value.value;
+          } else {
+            baseBw.bottom;
+          };
+        } else {
+          baseBw.bottom;
+        };
         let wl = if (let Some {value} = bwLeftRes) {
-          if (value is StyleValueNumber) { value.value; } else { baseBw.left; };
-        } else { baseBw.left; };
+          if (value is StyleValueNumber) {
+            value.value;
+          } else {
+            baseBw.left;
+          };
+        } else {
+          baseBw.left;
+        };
         some(new Edges(wt, wr, wb, wl));
       } else {
         baseBs.borderWidths;
@@ -2443,17 +2594,41 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
           new Corners(cr, cr, cr, cr);
         };
         let tl = if (let Some {value} = crTlRes) {
-          if (value is StyleValueNumber) { value.value; } else { baseCr.topLeft; };
-        } else { baseCr.topLeft; };
+          if (value is StyleValueNumber) {
+            value.value;
+          } else {
+            baseCr.topLeft;
+          };
+        } else {
+          baseCr.topLeft;
+        };
         let tr = if (let Some {value} = crTrRes) {
-          if (value is StyleValueNumber) { value.value; } else { baseCr.topRight; };
-        } else { baseCr.topRight; };
+          if (value is StyleValueNumber) {
+            value.value;
+          } else {
+            baseCr.topRight;
+          };
+        } else {
+          baseCr.topRight;
+        };
         let br = if (let Some {value} = crBrRes) {
-          if (value is StyleValueNumber) { value.value; } else { baseCr.bottomRight; };
-        } else { baseCr.bottomRight; };
+          if (value is StyleValueNumber) {
+            value.value;
+          } else {
+            baseCr.bottomRight;
+          };
+        } else {
+          baseCr.bottomRight;
+        };
         let bl = if (let Some {value} = crBlRes) {
-          if (value is StyleValueNumber) { value.value; } else { baseCr.bottomLeft; };
-        } else { baseCr.bottomLeft; };
+          if (value is StyleValueNumber) {
+            value.value;
+          } else {
+            baseCr.bottomLeft;
+          };
+        } else {
+          baseCr.bottomLeft;
+        };
         some(new Corners(tl, tr, br, bl));
       } else {
         baseBs.cornerRadii;
@@ -2470,29 +2645,73 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
       let sh: Option<Shadow> = if (anyShadow) {
         let baseSh = baseBs.shadow;
         let colOpt: Option<Color> = if (let Some {value} = shColRes) {
-          if (value is StyleValueColor) { some(value.value); } else { none; };
+          if (value is StyleValueColor) {
+            some(value.value);
+          } else {
+            none;
+          };
         } else if (let Some {value} = baseSh) {
           some(value.color);
         } else {
           none;
         };
         if (let Some {value} = colOpt) {
-          let defOx: f32 = if (let Some {value as bs} = baseSh) { bs.offsetX; } else { 0.0; };
-          let defOy: f32 = if (let Some {value as bs} = baseSh) { bs.offsetY; } else { 0.0; };
-          let defBl: f32 = if (let Some {value as bs} = baseSh) { bs.blur; } else { 0.0; };
-          let defSp: f32 = if (let Some {value as bs} = baseSh) { bs.spread; } else { 0.0; };
+          let defOx: f32 = if (let Some {value as bs} = baseSh) {
+            bs.offsetX;
+          } else {
+            0.0;
+          };
+          let defOy: f32 = if (let Some {value as bs} = baseSh) {
+            bs.offsetY;
+          } else {
+            0.0;
+          };
+          let defBl: f32 = if (let Some {value as bs} = baseSh) {
+            bs.blur;
+          } else {
+            0.0;
+          };
+          let defSp: f32 = if (let Some {value as bs} = baseSh) {
+            bs.spread;
+          } else {
+            0.0;
+          };
           let ox = if (let Some {value as v} = shOxRes) {
-            if (v is StyleValueNumber) { v.value; } else { defOx; };
-          } else { defOx; };
+            if (v is StyleValueNumber) {
+              v.value;
+            } else {
+              defOx;
+            };
+          } else {
+            defOx;
+          };
           let oy = if (let Some {value as v} = shOyRes) {
-            if (v is StyleValueNumber) { v.value; } else { defOy; };
-          } else { defOy; };
+            if (v is StyleValueNumber) {
+              v.value;
+            } else {
+              defOy;
+            };
+          } else {
+            defOy;
+          };
           let bl = if (let Some {value as v} = shBlurRes) {
-            if (v is StyleValueNumber) { v.value; } else { defBl; };
-          } else { defBl; };
+            if (v is StyleValueNumber) {
+              v.value;
+            } else {
+              defBl;
+            };
+          } else {
+            defBl;
+          };
           let sp = if (let Some {value as v} = shSpreadRes) {
-            if (v is StyleValueNumber) { v.value; } else { defSp; };
-          } else { defSp; };
+            if (v is StyleValueNumber) {
+              v.value;
+            } else {
+              defSp;
+            };
+          } else {
+            defSp;
+          };
           some(new Shadow(ox, oy, bl, sp, value));
         } else {
           none;
@@ -2502,22 +2721,55 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
       };
       let outl: Option<Outline> = if (anyOutline) {
         let baseOut = baseBs.outline;
-        let defW: f32 = if (let Some {value as bo} = baseOut) { bo.width; } else { 0.0; };
-        let defOff: f32 = if (let Some {value as bo} = baseOut) { bo.offset; } else { 0.0; };
+        let defW: f32 = if (let Some {value as bo} = baseOut) {
+          bo.width;
+        } else {
+          0.0;
+        };
+        let defOff: f32 = if (let Some {value as bo} = baseOut) {
+          bo.offset;
+        } else {
+          0.0;
+        };
         let ow = if (let Some {value as v} = outWRes) {
-          if (v is StyleValueNumber) { v.value; } else { defW; };
-        } else { defW; };
+          if (v is StyleValueNumber) {
+            v.value;
+          } else {
+            defW;
+          };
+        } else {
+          defW;
+        };
         let ooff = if (let Some {value as v} = outOffRes) {
-          if (v is StyleValueNumber) { v.value; } else { defOff; };
-        } else { defOff; };
+          if (v is StyleValueNumber) {
+            v.value;
+          } else {
+            defOff;
+          };
+        } else {
+          defOff;
+        };
         let ocolOpt: Option<Color> = if (let Some {value as v} = outColRes) {
-          if (v is StyleValueColor) { some(v.value); } else { none; };
+          if (v is StyleValueColor) {
+            some(v.value);
+          } else {
+            none;
+          };
         } else if (let Some {value as bo} = baseOut) {
           some(bo.color);
         } else if (ow > 0.0) {
-          if (let Some {value as frc} = getResolved(node, BP_FOCUS_RING_COLOR)) {
-            if (frc is StyleValueColor) { some(frc.value); } else { none; };
-          } else { none; };
+          if (let Some {value as frc} = getResolved(
+            node,
+            BP_FOCUS_RING_COLOR
+          )) {
+            if (frc is StyleValueColor) {
+              some(frc.value);
+            } else {
+              none;
+            };
+          } else {
+            none;
+          };
         } else {
           none;
         };
@@ -2566,9 +2818,13 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
   } else {
     parentNode?.resolvedCursor ?? Cursor.Default;
   };
-  let nextCursor = if (let Some {value} = getResolved(node, BP_CURSOR)) {
-    if (value is StyleValueKeyword) {
-      decodeCursor(value.value);
+  let nextCursor = if (hasAnyResolved) {
+    if (let Some {value} = getResolved(node, BP_CURSOR)) {
+      if (value is StyleValueKeyword) {
+        decodeCursor(value.value);
+      } else {
+        fallbackCursor;
+      };
     } else {
       fallbackCursor;
     };
@@ -2583,9 +2839,13 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
   // --- User-select (inheriting; does not require a paint frame by itself) ---
   let fallbackUnsel = node.ownUnselectable
     || (parentNode?.resolvedUnselectable ?? false);
-  let nextUnsel = if (let Some {value} = getResolved(node, BP_USER_SELECT)) {
-    if (value is StyleValueKeyword) {
-      value.value != 0 as u32;
+  let nextUnsel = if (hasAnyResolved) {
+    if (let Some {value} = getResolved(node, BP_USER_SELECT)) {
+      if (value is StyleValueKeyword) {
+        value.value != 0 as u32;
+      } else {
+        fallbackUnsel;
+      };
     } else {
       fallbackUnsel;
     };
@@ -2773,7 +3033,35 @@ final class PropertyWatcher {
 
 let conditionWatchers = new HashMap<u32, ConditionWatcher>();
 let propertyWatchers = new HashMap<u32, PropertyWatcher>();
+let condWatchersByNode = new HashMap<u32, GrowableArray<u32>>();
+let propWatchersByNode = new HashMap<u32, GrowableArray<u32>>();
 let pendingWatcherUpdates = new GrowableArray<WatcherUpdate>();
+
+function indexNodeWatcher(map: HashMap<u32, GrowableArray<u32>>, nodeId: u32, watcherId: u32) {
+  if (let (true, list) = map.get(nodeId)) {
+    list.push(watcherId);
+  } else {
+    let list = new GrowableArray<u32>();
+    list.push(watcherId);
+    map[nodeId] = list;
+  }
+}
+
+function unindexNodeWatcher(map: HashMap<u32, GrowableArray<u32>>, nodeId: u32, watcherId: u32) {
+  if (let (true, list) = map.get(nodeId)) {
+    let kept = new GrowableArray<u32>();
+    for (let wid in list) {
+      if (wid != watcherId) {
+        kept.push(wid);
+      }
+    }
+    if (kept.length == 0) {
+      map.delete(nodeId);
+    } else {
+      map[nodeId] = kept;
+    }
+  }
+}
 
 export function registerConditionWatcher(node: LogicalNode, watcherId: u32, conditions: Array<Condition>, root: u32, ops: GrowableArray<RenderOp>): boolean {
   styleEngineActive = true;
@@ -2789,6 +3077,7 @@ export function registerConditionWatcher(node: LogicalNode, watcherId: u32, cond
     root,
     holds
   );
+  indexNodeWatcher(condWatchersByNode, node.id, watcherId);
   return holds;
 }
 
@@ -2796,7 +3085,7 @@ export function registerPropertyWatcher(node: LogicalNode, watcherId: u32, key: 
   styleEngineActive = true;
   if (key is StyleKeyHost) {
     let bits = hostAttrWatchBit(key.value);
-    if (bits != (0 as u32)) {
+    if (bits != 0 as u32) {
       addWatchFlag(node.id, bits, ops);
     }
   }
@@ -2807,37 +3096,65 @@ export function registerPropertyWatcher(node: LogicalNode, watcherId: u32, key: 
     key,
     val
   );
+  indexNodeWatcher(propWatchersByNode, node.id, watcherId);
   return val;
 }
 
 export function removeWatcher(watcherId: u32): void {
-  conditionWatchers.delete(watcherId);
-  propertyWatchers.delete(watcherId);
+  if (let (true, w) = conditionWatchers.get(watcherId)) {
+    unindexNodeWatcher(condWatchersByNode, w.nodeId, watcherId);
+    conditionWatchers.delete(watcherId);
+  }
+  if (let (true, w) = propertyWatchers.get(watcherId)) {
+    unindexNodeWatcher(propWatchersByNode, w.nodeId, watcherId);
+    propertyWatchers.delete(watcherId);
+  }
 }
 
 export function recordEndedWatchersForNode(nodeId: u32): void {
-  let droppedCond = new GrowableArray<u32>();
-  for (let wid in conditionWatchers.keys()) {
-    let w = conditionWatchers[wid];
-    if (w.nodeId == nodeId) {
-      droppedCond.push(wid);
+  if (let (true, list) = condWatchersByNode.get(nodeId)) {
+    for (let wid in list) {
+      conditionWatchers.delete(wid);
+      pendingWatcherUpdates.push(new WatcherUpdateEnded(wid));
     }
+    condWatchersByNode.delete(nodeId);
   }
-  for (let wid in droppedCond) {
-    conditionWatchers.delete(wid);
-    pendingWatcherUpdates.push(new WatcherUpdateEnded(wid));
+  if (let (true, list) = propWatchersByNode.get(nodeId)) {
+    for (let wid in list) {
+      propertyWatchers.delete(wid);
+      pendingWatcherUpdates.push(new WatcherUpdateEnded(wid));
+    }
+    propWatchersByNode.delete(nodeId);
   }
+}
 
-  let droppedProp = new GrowableArray<u32>();
-  for (let wid in propertyWatchers.keys()) {
-    let w = propertyWatchers[wid];
-    if (w.nodeId == nodeId) {
-      droppedProp.push(wid);
+function evaluateWatchersForNode(n: LogicalNode): void {
+  if (let (true, list) = condWatchersByNode.get(n.id)) {
+    let scopeRoot = scopeWidgetOf(n);
+    for (let wid in list) {
+      if (let (true, w) = conditionWatchers.get(wid)) {
+        let holds = evalCondition(n, scopeRoot, w.conditions, w.root);
+        if (holds != w.lastHolds) {
+          w.lastHolds = holds;
+          pendingWatcherUpdates.push(
+            new WatcherUpdateCondition(new ConditionUpdate(wid, holds))
+          );
+        }
+      }
     }
   }
-  for (let wid in droppedProp) {
-    propertyWatchers.delete(wid);
-    pendingWatcherUpdates.push(new WatcherUpdateEnded(wid));
+  if (let (true, list) = propWatchersByNode.get(n.id)) {
+    for (let wid in list) {
+      if (let (true, w) = propertyWatchers.get(wid)) {
+        let val = queryResolvedProperty(n, w.key);
+        if (!optStyleValueEqual(val, w.lastValue)) {
+          w.lastValue = val;
+          pendingWatcherUpdates.push(
+            new WatcherUpdateProperty(new PropertyUpdate(wid, val))
+          );
+        }
+      }
+    }
   }
 }
 
@@ -2901,32 +3218,21 @@ export function refreshStyleTree(ops: GrowableArray<RenderOp>): boolean {
   return changed;
 }
 
-/** Re-resolve `node` and its subtree (falling back to the root only when `within` rules exist). */
+/** Re-resolve `node` and its subtree. */
 export function refreshFromNode(node: LogicalNode, ops: GrowableArray<RenderOp>): boolean {
   if (!styleEngineActive) {
     return false;
   }
-  if (hasWithinRule
-    && rootLogicalId != 0 as u32
-    && isAtOrBeneath(node.id, rootLogicalId)) {
-    return refreshStyleTree(ops);
-  }
-  let changed = resolveNodeAndSubtree(node, ops);
-  evaluateWatchers();
-  return changed;
+  return resolveNodeAndSubtree(node, ops);
 }
 
 /**
  * Re-resolve only the minimal set of dirty subtrees (pruning any dirty node
- * already covered by a dirty ancestor). Falls back to a full-tree pass when
- * any `within(...)` rule is active.
+ * already covered by a dirty ancestor).
  */
 export function refreshDirtyNodes(dirtyIds: GrowableArray<u32>, ops: GrowableArray<RenderOp>): boolean {
   if (!styleEngineActive || dirtyIds.length == 0) {
     return false;
-  }
-  if (hasWithinRule) {
-    return refreshStyleTree(ops);
   }
   // Deduplicate and prune nodes whose ancestor is also dirty.
   let unique = new GrowableArray<u32>();
@@ -2962,7 +3268,6 @@ export function refreshDirtyNodes(dirtyIds: GrowableArray<u32>, ops: GrowableArr
       }
     }
   }
-  evaluateWatchers();
   return changed;
 }
 

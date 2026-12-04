@@ -690,6 +690,7 @@ const readCoreEvents = (r) => {
         prefersDark: r.u8() !== 0,
         prefersReducedMotion: r.u8() !== 0,
         prefersHighContrast: r.u8() !== 0,
+        isMac: r.u8() !== 0,
         textScale: r.f32(),
       };
     } else if (tag === 6) {
@@ -859,7 +860,7 @@ export const writeCoreEventsToPlatform = (mem, realloc, events) => {
       view.setUint8(o + 4, ev.prefersDark ? 1 : 0);
       view.setUint8(o + 5, ev.prefersReducedMotion ? 1 : 0);
       view.setUint8(o + 6, ev.prefersHighContrast ? 1 : 0);
-      view.setUint8(o + 7, 0);
+      view.setUint8(o + 7, ev.isMac ? 1 : 0);
       view.setFloat32(o + 8, ev.textScale, true);
     } else if (ev.kind === 'overlayDismissed') {
       view.setUint32(o, 6, true);

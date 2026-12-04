@@ -2128,6 +2128,23 @@ impl RenderCore {
             if !self.nodes.contains_key(&ov_id) {
                 continue;
             }
+            if let Some(anchor) = spec.anchor
+                && (has_root || !self.nodes.contains_key(&anchor.target))
+                && !self.rects.contains_key(&anchor.target)
+            {
+                if let Some(node) = self.nodes.get_mut(&ov_id) {
+                    node.overlay = None;
+                    node.overlay_seq = 0;
+                }
+                self.overlay_solved.remove(&ov_id);
+                self.dirty = true;
+                self.pending_events
+                    .push(CoreEvent::OverlayDismissed(OverlayDismiss {
+                        id: ov_id,
+                        reason: OverlayDismissReason::OutsideClick,
+                    }));
+                continue;
+            }
             let scale = text.scale();
             let ov_stands = !was_unsolved
                 && !did_solve
@@ -4232,6 +4249,7 @@ mod tests {
             prefers_dark: true,
             prefers_reduced_motion: true,
             prefers_high_contrast: false,
+            is_mac: false,
             text_scale: 1.25,
         };
         let env_events = core.set_env(env);
@@ -4551,5 +4569,97 @@ mod tests {
         assert_eq!(core.cursor(), Cursor::Pointer);
         core.move_focus(false);
         assert_eq!(core.focused(), Some(3));
+    }
+
+    #[test]
+    fn anchored_overlay_auto_dismisses_when_anchor_detached() {
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        core.apply(
+            &[
+                RenderOp::Create(CreateOp {
+                    id: 1,
+                    def: RenderNodeDef::default(),
+                }),
+                RenderOp::Create(CreateOp {
+                    id: 2,
+                    def: box_def(
+                        Length::Px(80.0),
+                        Length::Px(24.0),
+                        Color::rgb(0.2, 0.2, 0.2),
+                    ),
+                }),
+                RenderOp::Create(CreateOp {
+                    id: 10,
+                    def: box_def(
+                        Length::Px(120.0),
+                        Length::Px(32.0),
+                        Color::rgb(0.1, 0.4, 0.9),
+                    ),
+                }),
+                RenderOp::SetChildren(ChildrenOp {
+                    parent: 1,
+                    children: vec![2],
+                }),
+                RenderOp::SetRoot(Some(1)),
+                RenderOp::SetOverlay(OverlayOp {
+                    id: 10,
+                    overlay: Some(OverlaySpec {
+                        tier: OverlayTier::Tooltip,
+                        anchor: Some(OverlayAnchor {
+                            target: 2,
+                            placement: Placement::BottomStart,
+                            main_offset: 4.0,
+                            cross_offset: 0.0,
+                            flip: true,
+                            shift: true,
+                        }),
+                        modal: false,
+                        scrim_color: None,
+                        dismiss_on_outside: true,
+                        dismiss_on_escape: true,
+                    }),
+                }),
+            ],
+            &mut text,
+        );
+        let cmds_open = core.draw(
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+            &mut text,
+        );
+        assert!(core.bounds(10).is_some(), "overlay rendered while anchor rooted");
+        assert!(cmds_open.len() >= 2);
+        let _ = core.take_events();
+
+        // Detach anchor node 2 from root (simulating CacheByDirective view park / route swap).
+        core.apply(
+            &[RenderOp::SetChildren(ChildrenOp {
+                parent: 1,
+                children: vec![],
+            })],
+            &mut text,
+        );
+        let cmds_detached = core.draw(
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+            &mut text,
+        );
+        assert!(
+            core.bounds(10).is_none(),
+            "orphaned anchored overlay must not paint at (0,0)"
+        );
+        assert_eq!(cmds_detached.len(), 0);
+        assert!(
+            core.take_events()
+                .contains(&CoreEvent::OverlayDismissed(OverlayDismiss {
+                    id: 10,
+                    reason: OverlayDismissReason::OutsideClick,
+                }))
+        );
     }
 }

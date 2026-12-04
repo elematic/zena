@@ -448,7 +448,7 @@ impl PlatformRuntime {
         let f_text_move_line = export_func(&instance, &mut store, &iface, "text-move-line")?;
         let f_text_word_bounds = export_func(&instance, &mut store, &iface, "text-word-bounds")?;
 
-        Ok(Self {
+        let mut rt = Self {
             store,
             core,
             text,
@@ -500,7 +500,10 @@ impl PlatformRuntime {
             f_text_range_rects,
             f_text_move_line,
             f_text_word_bounds,
-        })
+        };
+        let initial_env = rt.core.lock().unwrap().env();
+        let _ = rt.on_core_events(vec![CoreEvent::EnvChanged(initial_env)]);
+        Ok(rt)
     }
 
     pub fn core(&self) -> &Arc<Mutex<RenderCore>> {

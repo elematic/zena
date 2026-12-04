@@ -119,6 +119,7 @@ import {
   dropImage as hostDropImage,
   imageSize as hostImageSize,
   blur as hostBlur,
+  root as hostRoot,
 } from 'zenafx:host/scene';
 import {
   PointerKind,
@@ -136,10 +137,12 @@ import {
   StyleKeyBuiltin,
   StyleKeyHost,
   StyleValue,
+  StyleValueFlag,
   StyleValueKeyword,
   StyleValueNumber,
   attachStylesheet,
   detachStylesheet,
+  resolvedProperty as hostResolvedProperty,
   setDeclarations,
   setFlag,
   setState,
@@ -315,6 +318,7 @@ export {
   prefersDark,
   prefersReducedMotion,
   prefersHighContrast,
+  isMac,
   textScale,
   FlagAttribute,
   NumberAttribute,
@@ -400,6 +404,7 @@ export final class OverlayHandle {
   #node: Node;
   #content: Mountable;
   var #open: boolean = true;
+  var #disposed: boolean = false;
 
   new(node: Node, content: Mountable) : #node = node, #content = content {}
 
@@ -428,6 +433,10 @@ export final class OverlayHandle {
       this.#node.hideOverlay();
     }
     this.#content.unmount();
+    if (!this.#disposed) {
+      this.#disposed = true;
+      this.#node.[Disposable.dispose]();
+    }
   }
 }
 
@@ -444,6 +453,21 @@ export function openOverlay(content: Mountable, spec: OverlaySpec, anchorNode: N
   let handle = new OverlayHandle(node, content);
   pumpOverlayDismiss(stream, handle, onDismiss);
   return handle;
+}
+
+/** Return whether the host OS is macOS (for Mod shortcut key selection). */
+export function hostIsMac(): boolean {
+  let val = hostResolvedProperty(
+    hostRoot(),
+    0 as u32,
+    new StyleKeyHost(HostAttribute.IsMac)
+  );
+  if (let Some {value} = val) {
+    if (value is StyleValueFlag) {
+      return value.value;
+    }
+  }
+  return false;
 }
 
 export function createImage(bytes: FixedArray<u8>) {

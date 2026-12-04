@@ -24,6 +24,7 @@ struct EngineInstance {
     core: RenderCore,
     demo_scene: Option<FlatScene>,
     painter: Painter,
+    scale: f32,
     rgba_buf: Vec<u8>,
     out_buf: Vec<u8>,
     last_commands: Vec<Command>,
@@ -36,6 +37,7 @@ impl EngineInstance {
             core: RenderCore::new(),
             demo_scene: None,
             painter: Painter::new(1, 1),
+            scale: 1.0,
             rgba_buf: Vec::new(),
             out_buf: Vec::new(),
             last_commands: Vec::new(),
@@ -125,8 +127,14 @@ pub extern "C" fn engine_register_monospace_font(handle: u32, ptr: *const u8, le
 /// Set physical pixels per logical pixel (devicePixelRatio).
 #[unsafe(no_mangle)]
 pub extern "C" fn engine_set_scale(handle: u32, scale: f32) {
+    let next = if scale.is_finite() && scale > 0.0 {
+        scale.max(0.25)
+    } else {
+        1.0
+    };
     with_engine(handle, |eng| {
-        eng.text.set_scale(scale);
+        eng.scale = next;
+        eng.painter.set_scale(next);
     });
 }
 
@@ -415,7 +423,7 @@ pub extern "C" fn core_set_modifiers(handle: u32, bits: u32) {
 }
 
 /// Update host environment facts (`prefers_dark`, `prefers_reduced_motion`,
-/// `prefers_high_contrast`, `text_scale`) and encode any `CoreEvent::EnvChanged`
+/// `prefers_high_contrast`, `is_mac`, `text_scale`) and encode any `CoreEvent::EnvChanged`
 /// into `out_buf`. Returns whether `core.dirty` is set.
 #[unsafe(no_mangle)]
 pub extern "C" fn core_set_env(
@@ -423,12 +431,14 @@ pub extern "C" fn core_set_env(
     prefers_dark: u32,
     prefers_reduced_motion: u32,
     prefers_high_contrast: u32,
+    is_mac: u32,
     text_scale: f32,
 ) -> u32 {
     let env = HostEnv {
         prefers_dark: prefers_dark != 0,
         prefers_reduced_motion: prefers_reduced_motion != 0,
         prefers_high_contrast: prefers_high_contrast != 0,
+        is_mac: is_mac != 0,
         text_scale,
     };
     with_engine(handle, |eng| {
@@ -574,9 +584,16 @@ pub extern "C" fn engine_draw_frame(
             codec::encode_draw_outcome(&events, draw_hover, pos, &mut eng.out_buf);
             cmds
         };
-        eng.painter.resize(w, h);
+        let phys_w = ((w as f32) * eng.scale)
+            .round()
+            .clamp(1.0, u16::MAX as f32) as u16;
+        let phys_h = ((h as f32) * eng.scale)
+            .round()
+            .clamp(1.0, u16::MAX as f32) as u16;
+        eng.painter.resize(phys_w, phys_h);
+        eng.painter.set_scale(eng.scale);
         eng.painter.draw(&commands, bg, &eng.text);
-        let byte_len = w as usize * h as usize * 4;
+        let byte_len = phys_w as usize * phys_h as usize * 4;
         eng.rgba_buf.resize(byte_len, 0);
         eng.painter.blit_rgba_unpremul(&mut eng.rgba_buf);
         let count = commands.len() as u32;

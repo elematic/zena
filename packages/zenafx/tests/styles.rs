@@ -1348,6 +1348,7 @@ fn host_env_facts_platform_defaults_and_phase1a_style_properties() {
             prefers_dark: true,
             prefers_reduced_motion: true,
             prefers_high_contrast: false,
+            is_mac: false,
             text_scale: 1.25,
         });
     assert!(rt.on_core_events(events).unwrap());
@@ -1377,4 +1378,24 @@ fn host_env_facts_platform_defaults_and_phase1a_style_properties() {
     let qs2 = quads(&rt.draw(area).unwrap());
     assert_eq!(qs2[0].background, Some(dark_accent));
     assert_eq!(qs2[0].outline.unwrap().color, dark_ring);
+
+    // Host OS `is_mac` defaults to `cfg!(target_os = "macos")` and updates on set_env.
+    assert_eq!(
+        rt.resolved_property(root, 0, StyleKey::Host(HostAttribute::IsMac))
+            .unwrap(),
+        Some(StyleValue::Flag(cfg!(target_os = "macos")))
+    );
+    let mac_events = rt.core().lock().unwrap().set_env(HostEnv {
+        prefers_dark: true,
+        prefers_reduced_motion: true,
+        prefers_high_contrast: false,
+        is_mac: true,
+        text_scale: 1.25,
+    });
+    let _ = rt.on_core_events(mac_events).unwrap();
+    assert_eq!(
+        rt.resolved_property(root, 0, StyleKey::Host(HostAttribute::IsMac))
+            .unwrap(),
+        Some(StyleValue::Flag(true))
+    );
 }
