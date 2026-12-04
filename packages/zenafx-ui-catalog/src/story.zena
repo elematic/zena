@@ -12,7 +12,8 @@
  */
 
 import {some} from 'zena:core';
-import {signal} from 'zena:signals';
+import {Effect, signal} from 'zena:signals';
+import {milliseconds, sleep} from 'zena:time';
 import {
   Align,
   Axis,
@@ -25,6 +26,7 @@ import {
   CodeBlock,
   ControlSize,
   FlexWrap,
+  ForcedStates,
   Justify,
   Overflow,
   Role,
@@ -40,13 +42,11 @@ import {
   Text,
   TextInputView,
   View,
-  When,
   accentFillSoft,
   accentStrokeSubtle,
   accentText,
   backgroundProp,
   borderColorProp,
-  borderDefault,
   borderSubtle,
   borderWidth,
   borderWidthProp,
@@ -57,18 +57,15 @@ import {
   fontSizeXs,
   full,
   iconCode,
-  iconEye,
   iconMaximize,
   px,
   radiusLg,
-  radiusMd,
   radiusSm,
-  repeat,
+  setForcedStates,
   surfaceCanvas,
   surfaceChrome,
   surfaceRaised,
   surfaceSunken,
-  systemTheme,
   textColorProp,
   textMuted,
   textPrimary,
@@ -77,6 +74,12 @@ import {
   ui,
   useProp,
 } from 'zenafx-ui';
+import {
+  RedlineSnapshot,
+  collectRedlineSnapshot,
+  emptyRedlineSnapshot,
+  renderRedlineOverlays,
+} from './redlines.zena';
 
 /** Forced specimen pseudo-state selectable in a `Story` header. */
 export enum SpecimenState {
@@ -301,6 +304,7 @@ let knobCellStyle = Style {
   axis: Axis.Column,
   align: Align.Start,
   gap: 4.0,
+  padding: { y: 2.0 },
   minWidth: px(150.0),
   shrink: 0.0
 };
@@ -349,6 +353,182 @@ function parseZoomValue(raw: String): f32 {
   return 1.0;
 }
 
+function forcedStatesForSpecimen(state: SpecimenState): ForcedStates {
+  if (state == SpecimenState.Hover) {
+    return { hovered: true, pressed: false, focused: false };
+  }
+  if (state == SpecimenState.Focus) {
+    return { hovered: false, pressed: false, focused: true };
+  }
+  if (state == SpecimenState.Active) {
+    return { hovered: true, pressed: true, focused: false };
+  }
+  return { hovered: false, pressed: false, focused: false };
+}
+
+final class StoryStagePanel extends View {
+  #ctx: StoryContext;
+  #renderStage: (ctx: StoryContext) => TemplateInstance;
+  #onSnapshot: (snap: RedlineSnapshot) => void;
+  @signal var #viewportWidth: f32 = 0.0;
+  @signal var #viewportHeight: f32 = 0.0;
+  @signal var #innerHeight: f32 = 0.0;
+  @signal var #redlineSnap: RedlineSnapshot = emptyRedlineSnapshot;
+  var #syncToken: i32 = 0;
+  var #effect: Effect | null = null;
+
+  new(ctx: StoryContext, renderStage: (ctx: StoryContext) => TemplateInstance, onSnapshot: (snap: RedlineSnapshot) => void) : #ctx = ctx, #renderStage = renderStage, #onSnapshot = onSnapshot, super() {}
+
+  #applyForcedStates(): void {
+    if (this.hostNode() == null) {
+      return;
+    }
+    setForcedStates(
+      this,
+      forcedStatesForSpecimen(this.#ctx.specimenState),
+      true,
+      1 as u32
+    );
+  }
+
+  #measureRedlinesNow(): void {
+    if (this.hostNode() == null) {
+      return;
+    }
+    if (!this.#ctx.redlinesEnabled) {
+      this.#redlineSnap = emptyRedlineSnapshot;
+      this.#onSnapshot(emptyRedlineSnapshot);
+      return;
+    }
+    let snap = collectRedlineSnapshot(this, this.#ctx.zoomScale);
+    this.#redlineSnap = snap;
+    this.#onSnapshot(snap);
+  }
+
+  #scheduleSync(): void {
+    this.#syncToken += 1;
+    let tok = this.#syncToken;
+    this.#syncSoon(tok);
+  }
+
+  async #syncSoon(tok: i32): Future<void> {
+    await sleep(milliseconds(0 as i64));
+    if (tok != this.#syncToken || this.hostNode() == null) {
+      return;
+    }
+    this.#applyForcedStates();
+    this.#measureRedlinesNow();
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchSize(
+      0 as u32,
+      (w, h) => {
+        if (w != this.#viewportWidth) {
+          this.#viewportWidth = w;
+        }
+        if (h != this.#viewportHeight) {
+          this.#viewportHeight = h;
+        }
+        if (this.#ctx.redlinesEnabled) {
+          this.#measureRedlinesNow();
+        }
+      }
+    );
+    this.watchSize(
+      1 as u32,
+      (_w, h) => {
+        if (h != this.#innerHeight) {
+          this.#innerHeight = h;
+        }
+        if (this.#ctx.redlinesEnabled) {
+          this.#measureRedlinesNow();
+        }
+      }
+    );
+    if (this.#effect == null) {
+      this.#effect = new Effect(
+        () => {
+          let _st = this.#ctx.specimenState;
+          let _zoom = this.#ctx.zoomScale;
+          let _rl = this.#ctx.redlinesEnabled;
+          this.#applyForcedStates();
+          this.#scheduleSync();
+        }
+      );
+    }
+  }
+
+  #viewportStyle(): Style {
+    let sc = this.#ctx.zoomScale;
+    if (sc > 1.0 && this.#innerHeight > 1.0) {
+      return Style {
+        width: full,
+        height: px(this.#innerHeight * sc),
+        axis: Axis.Column,
+        align: Align.Start,
+        shrink: 0.0
+      };
+    }
+    return Style {
+      width: full,
+      axis: Axis.Column,
+      align: Align.Start,
+      shrink: 0.0
+    };
+  }
+
+  #zoomInnerStyle(): Style {
+    let sc = this.#ctx.zoomScale;
+    let w = if (sc > 1.0 && this.#viewportWidth > 80.0) {
+      px(this.#viewportWidth / sc);
+    } else {
+      full;
+    };
+    return Style {
+      width: w,
+      scale: sc,
+      axis: Axis.Column,
+      align: Align.Stretch,
+      shrink: 0.0
+    };
+  }
+
+  #renderTrackedStage(): TemplateInstance {
+    let _st = this.#ctx.specimenState;
+    let tpl = this.#renderStage(this.#ctx);
+    this.#scheduleSync();
+    return tpl;
+  }
+
+  #renderOverlayNodes(): Array<TemplateInstance> {
+    if (!this.#ctx.redlinesEnabled) {
+      return [];
+    }
+    return renderRedlineOverlays(
+      this.#redlineSnap,
+      this.#viewportWidth,
+      this.#viewportHeight
+    );
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      mark: 'story-redline-root',
+      style: $(this.#viewportStyle()),
+
+      Box {
+        mark: 'story-stage-zoom',
+        style: $(this.#zoomInnerStyle()),
+
+        $(this.#renderTrackedStage())
+      }
+      $(this.#renderOverlayNodes())
+    };
+  }
+}
+
 /**
  * Shoelace-inspired interactive specimen block combining a live `Stage`,
  * header inspection controls (`Redlines`, `Zoom`, `State`, `Code`), `Knobs`,
@@ -363,8 +543,9 @@ export class Story extends View {
   #overlayTheme: Style | null;
   #ctx: StoryContext;
   @signal var #showCode: boolean;
+  @signal var #redlineSummary: String = '';
 
-  new(title: String, description: String, renderStage: (ctx: StoryContext) => TemplateInstance, knobs: Array<StoryKnob> = [], code: () => String = () => '', initialShowCode: boolean = false, initialRedlines: boolean = false, overlayTheme: Style | null = systemTheme, onContextChange: ((ctx: StoryContext) => void) | null = null) : #title = title, #description = description, #renderStage = renderStage, #knobs = knobs, #codeProvider = code, #overlayTheme = overlayTheme, #ctx = new StoryContext(
+  new(title: String, description: String, renderStage: (ctx: StoryContext) => TemplateInstance, knobs: Array<StoryKnob> = [], code: () => String = () => '', initialShowCode: boolean = false, initialRedlines: boolean = false, overlayTheme: Style | null = null, onContextChange: ((ctx: StoryContext) => void) | null = null) : #title = title, #description = description, #renderStage = renderStage, #knobs = knobs, #codeProvider = code, #overlayTheme = overlayTheme, #ctx = new StoryContext(
     1.0,
     SpecimenState.Default,
     initialRedlines,
@@ -384,7 +565,7 @@ export class Story extends View {
         Text(label) { style: knobLabelStyle }
         Box {
           style: Style {
-            width: px(188.0),
+            width: px(208.0),
             axis: Axis.Column,
             align: Align.Stretch
           },
@@ -419,35 +600,39 @@ export class Story extends View {
         ))
       }
       case SliderKnob {label, min, max, step, getValue, setValue}: @ui Box {
-        style: Style {
-          axis: Axis.Column,
-          align: Align.Stretch,
-          gap: 4.0,
-          width: px(188.0),
-          shrink: 0.0
-        },
+        style: knobCellStyle,
 
-        $(new Slider(
-          getValue(),
-          min,
-          max,
-          false,
-          min,
-          max,
-          step,
-          0,
-          false,
-          2,
-          true,
-          label,
-          (v) => {
-            setValue(v);
+        Box {
+          style: Style {
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 4.0,
+            width: px(240.0),
+            shrink: 0.0
           },
-          null,
-          null,
-          null,
-          ControlSize.Sm
-        ))
+
+          $(new Slider(
+            getValue(),
+            min,
+            max,
+            false,
+            min,
+            max,
+            step,
+            0,
+            false,
+            2,
+            true,
+            label,
+            (v) => {
+              setValue(v);
+            },
+            null,
+            null,
+            null,
+            ControlSize.Sm
+          ))
+        }
       }
       case TextKnob {label, placeholder, getValue, setValue}: @ui Box {
         style: knobCellStyle,
@@ -455,7 +640,7 @@ export class Story extends View {
         Text(label) { style: knobLabelStyle }
         Box {
           style: Style {
-            width: px(188.0),
+            width: px(208.0),
             axis: Axis.Column,
             align: Align.Stretch
           },
@@ -497,9 +682,14 @@ export class Story extends View {
       && ctx.specimenState == SpecimenState.Default) {
       return null;
     }
+    let summary = if (ctx.redlinesEnabled && !this.#redlineSummary.isEmpty) {
+      ` · ${this.#redlineSummary}`;
+    } else {
+      '';
+    };
     let modeText = `zoom=${ctx.zoomLabel()} · state=${specimenStateLabel(
       ctx.specimenState
-    )} · redlines=${if (ctx.redlinesEnabled) 'on' else 'off'}`;
+    )} · redlines=${if (ctx.redlinesEnabled) 'on' else 'off'}${summary}`;
     let stateTone = if (ctx.isDisabled()) SemanticTone.Warning else SemanticTone.Accent;
     return @ui Box {
       style: storyRedlineBannerStyle,
@@ -615,7 +805,13 @@ export class Story extends View {
         style: $(if (ctx.redlinesEnabled) storyStageRedlineStyle else storyStageOuterStyle),
 
         $(this.#renderRedlineBar())
-        $(this.#renderStage(ctx))
+        $(new StoryStagePanel(
+          ctx,
+          this.#renderStage,
+          (snap) => {
+            this.#redlineSummary = snap.summary;
+          }
+        ))
       }
       $(this.#renderKnobsPane())
       $(this.#renderCodePane())
