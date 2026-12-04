@@ -4,7 +4,7 @@
  */
 
 import {growable} from 'zena:core';
-import {signal} from 'zena:signals';
+import {signal, untrack} from 'zena:signals';
 import {
   Align,
   Axis,
@@ -419,7 +419,7 @@ export class CompDataPage extends View {
 
             $(table)
           }
-          Text(this.#tableStatus) { style: monoReadoutStyle }
+          Text($(this.#tableStatus)) { style: monoReadoutStyle }
         };
       },
       knobs,
@@ -561,40 +561,45 @@ export class CompDataPage extends View {
         } else {
           SelectionMode.Single;
         };
-        let tree = new TreeView<FsEntry>(
-          buildSampleTreeRoots(),
-          (item) => item.name,
-          (row) => iconForFsKind(row.item.kind, row.expanded),
-          mode,
-          0.0,
-          4,
-          this.#treeShowGuides,
-          'Workspace files',
-          'Empty tree',
-          (ids) => {
-            if (ids.length > 0) {
-              this.#treeStatus = `Selected: ${ids[0]}`;
-            } else {
-              this.#treeStatus = 'Selected: none';
-            }
-          },
-          (row) => {
-            this.#treeStatus = `Activated: ${row.id}`;
+        let showGuides = this.#treeShowGuides;
+        return untrack(
+          () => {
+            let tree = new TreeView<FsEntry>(
+              buildSampleTreeRoots(),
+              (item) => item.name,
+              (row) => iconForFsKind(row.item.kind, row.expanded),
+              mode,
+              0.0,
+              4,
+              showGuides,
+              'Workspace files',
+              'Empty tree',
+              (ids) => {
+                if (ids.length > 0) {
+                  this.#treeStatus = `Selected: ${ids[0]}`;
+                } else {
+                  this.#treeStatus = 'Selected: none';
+                }
+              },
+              (row) => {
+                this.#treeStatus = `Activated: ${row.id}`;
+              }
+            );
+            tree.expand('src');
+            tree.expand('pages');
+            return @ui Box {
+              style: dataWellStyle,
+
+              Box {
+                mark: 'redline-box',
+                style: dataViewportStyle,
+
+                $(tree)
+              }
+              Text($(this.#treeStatus)) { style: monoReadoutStyle }
+            };
           }
         );
-        tree.model.expand('src');
-        tree.model.expand('pages');
-        return @ui Box {
-          style: dataWellStyle,
-
-          Box {
-            mark: 'redline-box',
-            style: dataViewportStyle,
-
-            $(tree)
-          }
-          Text(this.#treeStatus) { style: monoReadoutStyle }
-        };
       },
       knobs,
       () => `new TreeView<FsEntry>(\n  roots,\n  (e) => e.name,\n  (row) => iconForFsKind(row.item.kind, row.expanded),\n  SelectionMode.${this.#treeSelectMode},\n  0.0, 4, ${this.#treeShowGuides}\n)`,
@@ -606,28 +611,30 @@ export class CompDataPage extends View {
     );
 
     let compactStory = specimenStory(
-      (_ctx) => {
-        let compactTree = new TreeView<FsEntry>(
-          buildSampleTreeRoots(),
-          (item) => item.name,
-          (row) => iconForFsKind(row.item.kind, row.expanded),
-          SelectionMode.Single,
-          0.0,
-          4,
-          false,
-          'Compact tree'
-        );
-        compactTree.model.expand('docs');
-        return @ui Box {
-          style: dataWellStyle,
+      (_ctx) => untrack(
+        () => {
+          let compactTree = new TreeView<FsEntry>(
+            buildSampleTreeRoots(),
+            (item) => item.name,
+            (row) => iconForFsKind(row.item.kind, row.expanded),
+            SelectionMode.Single,
+            0.0,
+            4,
+            false,
+            'Compact tree'
+          );
+          compactTree.expand('docs');
+          return @ui Box {
+            style: dataWellStyle,
 
-          Box {
-            style: compactViewportStyle,
+            Box {
+              style: compactViewportStyle,
 
-            $(compactTree)
-          }
-        };
-      },
+              $(compactTree)
+            }
+          };
+        }
+      ),
       [],
       () => `let tree = new TreeView<FsEntry>(roots, (e) => e.name, iconFn, SelectionMode.Single, 0.0, 4, false);\ntree.model.expand('docs');`,
       false,
@@ -748,7 +755,7 @@ export class CompDataPage extends View {
 
             $(miller)
           }
-          Text(this.#millerStatus) { style: monoReadoutStyle }
+          Text($(this.#millerStatus)) { style: monoReadoutStyle }
         };
       },
       knobs,

@@ -755,6 +755,91 @@ export let tests = suite(
         };
       }
     );
+
+    test(
+      'TreeView selects and expands folders cleanly without rebuild churn or freezing Left Nav',
+      async () => {
+        let app = new CatalogApp(
+          new CatalogState(new CatalogConfig('components/tree-view'))
+        );
+        let host = await TestHost.mount(
+          app,
+          { width: 1440 as u32, height: 900 as u32 }
+        );
+        try {
+          await host.settle();
+          let initialSnap = host.sceneSnapshot();
+          isTrue(initialSnap.contains('TreeView'), 'expected TreeView page');
+          isTrue(
+            initialSnap.contains('main.zena'),
+            'expected expanded src child'
+          );
+          isTrue(
+            initialSnap.contains('styles_colors.zena'),
+            'expected expanded pages child'
+          );
+
+          let docsMatches = host.findText('docs', true);
+          isTrue(docsMatches.length >= 1, 'expected docs folder item');
+          await host.clickRect(docsMatches[0]);
+          await host.settle();
+          let afterDocsClick = host.sceneSnapshot();
+          isTrue(
+            afterDocsClick.contains('Selected: docs'),
+            `expected Selected: docs after clicking docs, got snap=${afterDocsClick}`
+          );
+          isTrue(
+            afterDocsClick.contains('main.zena'),
+            'expected src expansion preserved after selecting docs'
+          );
+
+          await host.clickRect(docsMatches[0]);
+          await host.clickRect(docsMatches[0]);
+          await host.settle();
+          let afterDocsExpand = host.sceneSnapshot();
+          isTrue(
+            afterDocsExpand.contains('Activated: docs'),
+            `expected Activated: docs on double-click, snap=${afterDocsExpand}`
+          );
+          isTrue(
+            afterDocsExpand.contains('README.md'),
+            'expected docs children visible after double-click expand'
+          );
+
+          let srcMatches = host.findText('src', true);
+          isTrue(srcMatches.length >= 1, 'expected src folder item');
+          let twistyX = srcMatches[0].x - 32.0;
+          let twistyY = srcMatches[0].y + srcMatches[0].height / 2.0;
+          await host.click(twistyX, twistyY);
+          await host.settle();
+          isFalse(
+            host.sceneSnapshot().contains('main.zena'),
+            'expected src collapsed after twisty click'
+          );
+
+          await host.click(twistyX, twistyY);
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('main.zena'),
+            'expected src re-expanded after second twisty click'
+          );
+
+          await host.clickText('Colors', true);
+          await host.settle();
+          equal(
+            app.state().routeId,
+            'styles/colors',
+            'expected Left Nav navigation after TreeView'
+          );
+          isTrue(
+            host.sceneSnapshot().contains('Semantic Intent Matrix'),
+            'expected Colors content after Left Nav navigation'
+          );
+        } finally {
+          host.unmount();
+        };
+      }
+    );
   }
 );
 
