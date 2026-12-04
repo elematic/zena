@@ -869,7 +869,7 @@ export final class Parser {
     // `async function f() {}`. `gen`/`async` alone still start an arrow
     // function expression, so the lookahead for `function` is what
     // distinguishes them.
-    if (this.#check(TokenType.Function) ||
+    if (this.#check(TokenType.Function) || this.#atReadonlyFunction() ||
         ((this.#check(TokenType.Gen) || this.#check(TokenType.Async)) &&
          this.#peek2().kind == TokenType.Function) ||
         // `async gen function`
@@ -1108,10 +1108,24 @@ export final class Parser {
    * declaration, and an expression body would just be a longer spelling of
    * `let name = (params) => expr`.
    */
+  /**
+   * Whether the next two tokens are `readonly function`. `readonly` is a
+   * contextual keyword: a modifier only directly before `function`, and a
+   * name anywhere else.
+   */
+  #atReadonlyFunction(): boolean {
+    return this.#check(TokenType.Identifier) && this.#peek().value == "readonly" &&
+        this.#peek2().kind == TokenType.Function;
+  }
+
   #parseFunctionDeclaration(exported: boolean, topLevel: boolean, startToken: Token): FunctionDeclaration {
     var isGenerator = false;
     var isAsync = false;
-    if (this.#match(TokenType.Gen)) {
+    var isReadonly = false;
+    if (this.#atReadonlyFunction()) {
+      isReadonly = true;
+      this.#advance();
+    } else if (this.#match(TokenType.Gen)) {
       isGenerator = true;
     } else if (this.#match(TokenType.Async)) {
       isAsync = true;
@@ -1155,7 +1169,7 @@ export final class Parser {
     let func = new FunctionExpression(
       typeParameters, params, returnType, body, isGenerator, isAsync, contracts,
       this.#makeLocation(startToken));
-    return new FunctionDeclaration(name, func, exported, this.#makeLocation(startToken));
+    return new FunctionDeclaration(name, func, exported, isReadonly, this.#makeLocation(startToken));
   }
 
   /** Whether the token `offset` past the current one is the name `word`. */
@@ -4361,6 +4375,27 @@ export final class Parser {
       this.#advance();
     }
 
+    // `readonly` is contextual, as `shared` is: a modifier when a member
+    // follows it, and a member name when `:`, `(`, `=`, `;` or `<` does.
+    var isReadonly = false;
+    if (this.#check(TokenType.Identifier) && this.#peek().value == "readonly") {
+      let next = this.#peek2().kind;
+      if (next != TokenType.Colon && next != TokenType.LParen &&
+          next != TokenType.Equals && next != TokenType.Semi &&
+          next != TokenType.Less) {
+        isReadonly = true;
+        this.#advance();
+        if (this.#check(TokenType.New)) {
+          throw this.#error("A constructor cannot be 'readonly'");
+        }
+        // What follows is a member's name. A `:` after it makes the
+        // member a field or an accessor.
+        if (this.#peek2().kind == TokenType.Colon) {
+          throw this.#error("'readonly' is for a method. A getter is read-only unless it is 'mutating get'.");
+        }
+      }
+    }
+
     // Generator/async method modifiers: gen name(...) / async name(...)
     var isGen = false;
     if (this.#match(TokenType.Gen)) {
@@ -4476,7 +4511,7 @@ export final class Parser {
         this.#consume(TokenType.RBracket, "Expected ']' after '[' in operator declaration");
         let opName = if (this.#match(TokenType.Equals)) "[]=" else "[]";
         let identifier = new Identifier(opName, this.#makeLocation(opStart));
-        return this.#parseMethodBody(identifier, null, isFinal, isAbstract, isDeclare, isStatic, isGen, isAsyncM, decorators, startToken, false, false, isShared);
+        return this.#parseMethodBody(identifier, null, isFinal, isAbstract, isDeclare, isStatic, isGen, isAsyncM, decorators, startToken, false, false, isShared, isReadonly);
       }
       
       // Other operators (==, +, -, etc.)
@@ -4487,7 +4522,7 @@ export final class Parser {
         opName = "==";
       }
       let identifier = new Identifier(opName, this.#makeLocation(opStart));
-      return this.#parseMethodBody(identifier, null, isFinal, isAbstract, isDeclare, isStatic, isGen, isAsyncM, decorators, startToken, false, false, isShared);
+      return this.#parseMethodBody(identifier, null, isFinal, isAbstract, isDeclare, isStatic, isGen, isAsyncM, decorators, startToken, false, false, isShared, isReadonly);
     }
     
     // Private field/method: #name
@@ -4498,13 +4533,13 @@ export final class Parser {
       
       // Private method: #name(params) { ... }
       if (this.#check(TokenType.LParen)) {
-        return this.#parseMethodBody(hashName, null, isFinal, isAbstract, isDeclare, isStatic, isGen, isAsyncM, decorators, startToken, false, false, isShared);
+        return this.#parseMethodBody(hashName, null, isFinal, isAbstract, isDeclare, isStatic, isGen, isAsyncM, decorators, startToken, false, false, isShared, isReadonly);
       }
       // Generic private method: #name<T>(params) { ... }
       if (this.#check(TokenType.Less) && this.#isGenericMethodStart()) {
         this.#advance(); // consume '<'
         let typeParams = this.#parseTypeParameterList();
-        return this.#parseMethodBody(hashName, typeParams, isFinal, isAbstract, isDeclare, isStatic, isGen, isAsyncM, decorators, startToken, false, false, isShared);
+        return this.#parseMethodBody(hashName, typeParams, isFinal, isAbstract, isDeclare, isStatic, isGen, isAsyncM, decorators, startToken, false, false, isShared, isReadonly);
       }
       if (isGen || isAsyncM) {
         throw this.#error("Expected '(' after generator/async method name");
@@ -4557,11 +4592,11 @@ export final class Parser {
       if (this.#check(TokenType.Less) && this.#isGenericMethodStart()) {
         this.#advance(); // consume '<'
         let typeParams = this.#parseTypeParameterList();
-        return this.#parseMethodBody(symPropName, typeParams, isFinal, isAbstract, isDeclare, isStatic, isGen, isAsyncM, decorators, startToken, false, false, isShared);
+        return this.#parseMethodBody(symPropName, typeParams, isFinal, isAbstract, isDeclare, isStatic, isGen, isAsyncM, decorators, startToken, false, false, isShared, isReadonly);
       }
       // Symbol-keyed method: [name](params) { ... }
       if (this.#check(TokenType.LParen)) {
-        return this.#parseMethodBody(symPropName, null, isFinal, isAbstract, isDeclare, isStatic, isGen, isAsyncM, decorators, startToken, false, false, isShared);
+        return this.#parseMethodBody(symPropName, null, isFinal, isAbstract, isDeclare, isStatic, isGen, isAsyncM, decorators, startToken, false, false, isShared, isReadonly);
       }
       if (isGen || isAsyncM) {
         throw this.#error("Expected '(' after generator/async method name");
@@ -4591,12 +4626,12 @@ export final class Parser {
     if (this.#check(TokenType.Less) && this.#isGenericMethodStart()) {
       this.#advance(); // consume '<'
       let typeParams = this.#parseTypeParameterList();
-      return this.#parseMethodBody(name, typeParams, isFinal, isAbstract, isDeclare, isStatic, isGen, isAsyncM, decorators, startToken, false, false, isShared);
+      return this.#parseMethodBody(name, typeParams, isFinal, isAbstract, isDeclare, isStatic, isGen, isAsyncM, decorators, startToken, false, false, isShared, isReadonly);
     }
     
     // Method: name(params) { ... }
     if (this.#check(TokenType.LParen)) {
-      return this.#parseMethodBody(name, null, isFinal, isAbstract, isDeclare, isStatic, isGen, isAsyncM, decorators, startToken, false, false, isShared);
+      return this.#parseMethodBody(name, null, isFinal, isAbstract, isDeclare, isStatic, isGen, isAsyncM, decorators, startToken, false, false, isShared, isReadonly);
     }
     if (isGen || isAsyncM) {
       throw this.#error("Expected '(' after generator/async method name");
@@ -4687,8 +4722,15 @@ export final class Parser {
     var getter: BlockStatement | null = null;
     var setter: Node | null = null;
     
+    var isMutating = false;
     while (!this.#check(TokenType.RBrace) && !this.#isAtEnd()) {
-      let keyword = this.#peek();
+      var keyword = this.#peek();
+      // `mutating get { … }`: a getter that may change something.
+      if (keyword.value == "mutating" && this.#peek2().value == "get") {
+        isMutating = true;
+        this.#advance();
+        keyword = this.#peek();
+      }
       if (keyword.value == "get") {
         if (getter != null) {
           throw this.#error("Duplicate getter");
@@ -4719,10 +4761,10 @@ export final class Parser {
     }
     
     this.#consume(TokenType.RBrace, "Expected '}' after accessor block");
-    return new AccessorDeclaration(name, typeAnnotation, getter, setter, isFinal, isStatic, decorators, this.#makeLocation(startToken));
+    return new AccessorDeclaration(name, typeAnnotation, getter, isMutating, setter, isFinal, isStatic, decorators, this.#makeLocation(startToken));
   }
   
-  #parseMethodBody(name: Node, typeParameters: GrowableArray<TypeParameter> | null, isFinal: boolean, isAbstract: boolean, isDeclare: boolean, isStatic: boolean, isGenerator: boolean, isAsync: boolean, decorators: GrowableArray<Decorator>, startToken: Token, isConstructor: boolean, inInterface: boolean = false, isShared: boolean = false): MethodDefinition {
+  #parseMethodBody(name: Node, typeParameters: GrowableArray<TypeParameter> | null, isFinal: boolean, isAbstract: boolean, isDeclare: boolean, isStatic: boolean, isGenerator: boolean, isAsync: boolean, decorators: GrowableArray<Decorator>, startToken: Token, isConstructor: boolean, inInterface: boolean = false, isShared: boolean = false, isReadonly: boolean = false): MethodDefinition {
     this.#consume(TokenType.LParen, "Expected '(' after method name");
 
     // An explicitly declared receiver: `dispose(this: Own<this>)`. It leads
@@ -4824,7 +4866,7 @@ export final class Parser {
           null
         };
         
-        return new MethodDefinition(name, typeParameters, receiver, params, null, body, initListResult, superInit, isFinal, isAbstract, isStatic, isDeclare, isGenerator, isAsync, decorators, true, isShared, constructorContracts, this.#makeLocation(startToken));
+        return new MethodDefinition(name, typeParameters, receiver, params, null, body, initListResult, superInit, isFinal, isAbstract, isStatic, isDeclare, isGenerator, isAsync, decorators, true, isShared, false, constructorContracts, this.#makeLocation(startToken));
       } else {
         returnType = this.#parseTypeAnnotation();
       }
@@ -4851,7 +4893,7 @@ export final class Parser {
       null
     };
     
-    return new MethodDefinition(name, typeParameters, receiver, params, returnType, body, thisInitResult, null, isFinal, isAbstract, isStatic, isDeclare, isGenerator, isAsync, decorators, isConstructor, isShared, contracts, this.#makeLocation(startToken));
+    return new MethodDefinition(name, typeParameters, receiver, params, returnType, body, thisInitResult, null, isFinal, isAbstract, isStatic, isDeclare, isGenerator, isAsync, decorators, isConstructor, isShared, isReadonly, contracts, this.#makeLocation(startToken));
   }
   
   #parseFieldInitializer(): FieldInitializer {
@@ -5122,13 +5164,25 @@ export final class Parser {
       return this.#parseMethodBody(ctorName, ctorTypeParams, false, false, false, false, false, false, new Array<Decorator>(0), startToken, true, true);
     }
 
+    // `readonly` before a method's signature. It is contextual, as in a
+    // class: a member name when `:`, `(`, `;` or `<` follows it.
+    var isReadonly = false;
+    if (this.#check(TokenType.Identifier) && this.#peek().value == "readonly") {
+      let next = this.#peek2().kind;
+      if (next != TokenType.Colon && next != TokenType.LParen &&
+          next != TokenType.Semi && next != TokenType.Less) {
+        isReadonly = true;
+        this.#advance();
+      }
+    }
+
     // Check for `var` modifier on interface fields
     var mutableField = false;
     if (this.#check(TokenType.Var)) {
       mutableField = true;
       this.#advance();
     }
-    
+
     // Operator signature: operator [](index: i32): T;  or  operator []=(index: i32, value: T): void;
     if (this.#check(TokenType.Operator)) {
       this.#advance();
@@ -5159,7 +5213,7 @@ export final class Parser {
       };
       let contracts = this.#parseFunctionContracts();
       this.#consume(TokenType.Semi, "Expected ';' after operator signature");
-      return new MethodSignature(operatorName, null, params, returnType, contracts, this.#makeLocation(startToken));
+      return new MethodSignature(operatorName, null, params, returnType, isReadonly, contracts, this.#makeLocation(startToken));
     }
     
     // Symbol-keyed method: [symbolName](params): ReturnType;
@@ -5182,7 +5236,7 @@ export final class Parser {
       };
       let symContracts = this.#parseFunctionContracts();
       this.#consume(TokenType.Semi, "Expected ';' after method signature");
-      return new MethodSignature(symPropName, null, symParams, symReturnType, symContracts, this.#makeLocation(startToken));
+      return new MethodSignature(symPropName, null, symParams, symReturnType, isReadonly, symContracts, this.#makeLocation(startToken));
     }
     
     let name = this.#parseIdentifier();
@@ -5212,13 +5266,16 @@ export final class Parser {
 
       this.#consume(TokenType.Semi, "Expected ';' after method signature");
 
-      return new MethodSignature(name, typeParameters, params, returnType, contracts, this.#makeLocation(startToken));
+      return new MethodSignature(name, typeParameters, params, returnType, isReadonly, contracts, this.#makeLocation(startToken));
     }
-    
+
     if (typeParameters != null) {
       throw this.#error("Fields cannot have type parameters.");
     }
-    
+    if (isReadonly) {
+      throw this.#error("'readonly' is for a method. A getter is read-only unless it is 'mutating get'.");
+    }
+
     // Field: name: Type;  or  Accessor: name: Type { get; set; }
     this.#rejectOptionalField();
     this.#consume(TokenType.Colon, "Expected ':' after field name");
@@ -5231,9 +5288,15 @@ export final class Parser {
       }
       var hasGetter = false;
       var hasSetter = false;
-      
+      var isMutating = false;
+
       while (!this.#match(TokenType.RBrace)) {
-        let id = this.#parseIdentifier();
+        var id = this.#parseIdentifier();
+        // `mutating get;`: an implementation's getter may change something.
+        if (id.name == "mutating" && this.#check(TokenType.Identifier) && this.#peek().value == "get") {
+          isMutating = true;
+          id = this.#parseIdentifier();
+        }
         if (id.name == "get") {
           hasGetter = true;
         } else if (id.name == "set") {
@@ -5244,7 +5307,7 @@ export final class Parser {
         this.#consume(TokenType.Semi, "Expected ';' after accessor specifier");
       }
       
-      return new AccessorSignature(name, typeAnnotation, hasGetter, hasSetter, this.#makeLocation(startToken));
+      return new AccessorSignature(name, typeAnnotation, hasGetter, isMutating, hasSetter, this.#makeLocation(startToken));
     }
     
     this.#consume(TokenType.Semi, "Expected ';' after field declaration");

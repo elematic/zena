@@ -185,4 +185,24 @@ let tests = suite('ast preservation', () => {
     preservesTree('let b = $(this.#count + 1);');
     preservesTree('class A {\n  x: i32;\n\n  new(v: i32) : x = v {}\n}');
   });
+
+  test('readonly and mutating', (t) => {
+    preservesTree('readonly function size(n: i32): i32 {\n  return n;\n}');
+    preservesTree('export readonly function size(n: i32): i32 {\n  return n;\n}');
+    preservesTree(
+      'class A {\n  readonly has(x: i32): boolean {\n    return true;\n  }\n\n' +
+        '  static readonly zero(): i32 {\n    return 0;\n  }\n\n' +
+        '  final readonly one(): i32 {\n    return 1;\n  }\n}'
+    );
+    preservesTree(
+      'class A {\n  next: i32 {\n    mutating get {\n      return 1;\n    }\n' +
+        '    set(v) {}\n  }\n\n  seen: i32 {\n    get {\n      return 1;\n    }\n  }\n}'
+    );
+    // An accessor signature keeps its block, which is what tells it from
+    // a field.
+    preservesTree(
+      'interface S<T> {\n  readonly has(value: T): boolean;\n  push(value: T): void;\n' +
+        '  length: i32 { get; }\n  cursor: i32 { mutating get; set; }\n  both: i32 { get; set; }\n}'
+    );
+  });
 });
