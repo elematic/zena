@@ -691,6 +691,9 @@ impl<'a> Reader<'a> {
         if (bits & (1 << 4)) != 0 {
             flags |= WatchFlags::SCROLL;
         }
+        if (bits & (1 << 5)) != 0 {
+            flags |= WatchFlags::FOCUS_VISIBLE;
+        }
         Some(flags)
     }
 
@@ -958,6 +961,10 @@ pub fn push_core_events(events: &[CoreEvent], out: &mut Vec<u8>) {
                     OverlayDismissReason::Escape => 1,
                 };
                 out.push(r);
+            }
+            CoreEvent::FocusVisible(vis) => {
+                out.push(7);
+                out.push(u8::from(*vis));
             }
         }
     }

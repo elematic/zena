@@ -13,7 +13,7 @@ use zenafx::loader::style::{
     PropertyUpdate, RangeTest, Reach, Rule, StyleKey, StyleValue, StylesheetDef, ValueType,
     WatcherUpdate,
 };
-use zenafx::ui::events::PointerInput;
+use zenafx::ui::events::{KeyEvent, Modifiers, PointerInput};
 use zenafx::ui::scene::{Cursor, NodeDef, NodeStyle, TextContent};
 use zenafx::ui::surface::Scene;
 use zenafx::ui::types::{
@@ -1565,4 +1565,152 @@ fn scale_mark_traversal_metrics_and_forced_states() {
     assert!(qs.iter().any(|q| q.background == Some(color(0.9, 0.1, 0.1))));
     let scaled_again = rt.logical_node_metrics(target_lid, None).unwrap().unwrap();
     assert!((scaled_again.scale - 2.5).abs() < 1e-3);
+}
+
+#[test]
+fn focus_visible_tracks_pointer_vs_keyboard_navigation() {
+    let mut rt = new_runtime();
+    let root = rt.root().unwrap();
+
+    let mut page = plain_box(Length::Px(320.0), Length::Px(140.0));
+    page.first_child = 1;
+    page.child_count = 2;
+
+    let mut btn1 = plain_box(Length::Px(100.0), Length::Px(36.0));
+    btn1.focusable = true;
+    let mut btn2 = plain_box(Length::Px(100.0), Length::Px(36.0));
+    btn2.focusable = true;
+
+    rt.render(
+        root,
+        TemplateRef::Fresh(TemplateDef {
+            id: 1,
+            nodes: vec![page, btn1, btn2],
+            bindings: vec![],
+        }),
+        vec![],
+    )
+    .unwrap();
+
+    let rest = color(0.2, 0.2, 0.2);
+    let ring = color(0.1, 0.5, 1.0);
+    let foc_border = color(0.2, 0.8, 0.4);
+    rt.define_stylesheet(StylesheetDef {
+        id: 88,
+        conditions: vec![
+            Condition::Flag(StyleKey::Host(HostAttribute::Focused)),
+            Condition::Flag(StyleKey::Host(HostAttribute::FocusVisible)),
+        ],
+        rules: vec![
+            Rule {
+                when: None,
+                then: vec![
+                    decl(
+                        StyleKey::Builtin(BuiltinProperty::Background),
+                        StyleValue::Color(rest),
+                    ),
+                    decl(
+                        StyleKey::Builtin(BuiltinProperty::OutlineWidth),
+                        StyleValue::Number(0.0),
+                    ),
+                ],
+            },
+            Rule {
+                when: Some(0), // focused
+                then: vec![decl(
+                    StyleKey::Builtin(BuiltinProperty::BorderColor),
+                    StyleValue::Color(foc_border),
+                )],
+            },
+            Rule {
+                when: Some(1), // focus-visible
+                then: vec![
+                    decl(
+                        StyleKey::Builtin(BuiltinProperty::OutlineWidth),
+                        StyleValue::Number(2.0),
+                    ),
+                    decl(
+                        StyleKey::Builtin(BuiltinProperty::OutlineColor),
+                        StyleValue::Color(ring),
+                    ),
+                ],
+            },
+        ],
+    })
+    .unwrap();
+    rt.attach_stylesheet(root, 1, 88, Reach::Node).unwrap();
+    rt.attach_stylesheet(root, 2, 88, Reach::Node).unwrap();
+
+    let area = Size {
+        width: 320.0,
+        height: 140.0,
+    };
+    let has_ring = |qs: &[Quad]| {
+        qs.iter()
+            .any(|q| q.outline.is_some_and(|o| o.color == ring && o.width == 2.0))
+    };
+
+    let q0 = quads(&rt.draw(area).unwrap());
+    assert!(!has_ring(&q0));
+
+    // Pointer press on button 1 focuses it (`foc_border`) without `:focus-visible` outline (`ring`).
+    let _ = rt
+        .pointer(PointerInput::Button {
+            x: 20.0,
+            y: 16.0,
+            button: 0,
+            down: true,
+        })
+        .unwrap();
+    let _ = rt
+        .pointer(PointerInput::Button {
+            x: 20.0,
+            y: 16.0,
+            button: 0,
+            down: false,
+        })
+        .unwrap();
+    // Simulate async guest focus() after click: must still suppress focus-visible.
+    assert!(rt.focus(root, 1).unwrap());
+    let q_click = quads(&rt.draw(area).unwrap());
+    assert!(
+        q_click.iter().any(|q| q.border_color == Some(foc_border)),
+        "clicked button still receives focused border"
+    );
+    assert!(
+        !has_ring(&q_click),
+        "clicked button must not draw :focus-visible ring: {q_click:?}"
+    );
+
+    // Tab moves focus to button 2 and turns `:focus-visible` ring on.
+    let _ = rt
+        .act_on_key(&KeyEvent {
+            key: "Tab".to_owned(),
+            code: "Tab".to_owned(),
+            text: None,
+            down: true,
+            repeat: false,
+            modifiers: Modifiers::default(),
+        })
+        .unwrap();
+    let q_tab = quads(&rt.draw(area).unwrap());
+    assert!(
+        has_ring(&q_tab),
+        "Tab-focused button must draw :focus-visible ring: {q_tab:?}"
+    );
+
+    // Clicking back on button 1 clears `:focus-visible` ring cleanly.
+    let _ = rt
+        .pointer(PointerInput::Button {
+            x: 20.0,
+            y: 16.0,
+            button: 0,
+            down: true,
+        })
+        .unwrap();
+    let q_reclick = quads(&rt.draw(area).unwrap());
+    assert!(
+        !has_ring(&q_reclick),
+        "pointer reclick must clear :focus-visible ring: {q_reclick:?}"
+    );
 }

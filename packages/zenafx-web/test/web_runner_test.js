@@ -1883,6 +1883,199 @@ suite(
         eng2.dispose();
       }
     });
+
+    test('tracks focus-visible modality across coreMoveFocus/corePointer/coreFocus and paints caret for empty editable text inside hidden overflow', async () => {
+      const writeBox = (w, widthPx, heightPx, overflowX = 0) => {
+        for (const len of [widthPx, heightPx, null, null, null, null]) {
+          if (len === null) {
+            w.u8(0);
+          } else {
+            w.u8(1);
+            w.f32(len);
+          }
+        }
+        w.u8(0);
+        w.f32(0);
+        w.f32(1);
+        w.u8(0);
+        for (let i = 0; i < 8; i++) w.f32(0);
+        w.u8(0);
+        for (let i = 0; i < 4; i++) w.u8(0);
+        w.u8(overflowX);
+        w.u8(0);
+        w.f32(1.0);
+      };
+      const writeCommon = (w, focusable, editable) => {
+        w.u8(0); // cursor: None
+        w.u8(focusable ? 1 : 0);
+        w.u8(editable ? 1 : 0);
+        w.u8(0); // unselectable
+        w.u8(0); // watched
+        w.u8(0); // opt_semantics: None
+        w.u16(0); // states
+      };
+      const engine = await createEngine();
+      try {
+        const w = new BinaryWriter();
+        w.u32(8);
+
+        // 1: container with Overflow::Hidden (1) on X
+        w.u8(0);
+        w.u32(1);
+        writeBox(w, 300, 120, 1);
+        w.u8(0);
+        w.u8(1); // Column
+        w.u8(0);
+        w.u8(0);
+        w.u8(0);
+        w.f32(4);
+        w.u8(1); // BoxStyle
+        w.u8(0);
+        w.u8(0);
+        w.u8(0);
+        w.f32(0);
+        w.u8(0);
+        w.f32(0);
+        w.u8(0);
+        w.f32(1);
+        w.u8(0);
+        w.u8(0);
+        writeCommon(w, false, false);
+
+        // 2: focusable non-editable box
+        w.u8(0);
+        w.u32(2);
+        writeBox(w, 120, 32, 0);
+        w.u8(0);
+        w.u8(1);
+        w.u8(0);
+        w.u8(0);
+        w.u8(0);
+        w.f32(0);
+        w.u8(1);
+        w.u8(0);
+        w.u8(0);
+        w.u8(0);
+        w.f32(0);
+        w.u8(0);
+        w.f32(0);
+        w.u8(0);
+        w.f32(1);
+        w.u8(0);
+        w.u8(0);
+        writeCommon(w, true, false);
+
+        // 3: empty editable Text inside Overflow::Hidden wrapper (node 1)
+        w.u8(0);
+        w.u32(3);
+        writeBox(w, null, null, 0);
+        w.u8(0);
+        w.u8(1);
+        w.u8(0);
+        w.u8(0);
+        w.u8(0);
+        w.f32(0);
+        w.u8(2); // Text
+        w.string('');
+        w.string('system-ui');
+        w.f32(14);
+        w.u16(400);
+        w.u8(0);
+        w.f32(0);
+        w.f32(0);
+        w.f32(0);
+        w.f32(1);
+        w.u8(0);
+        w.f32(0);
+        w.u8(0);
+        w.u8(0);
+        writeCommon(w, true, true);
+
+        // SetWatched(2, FOCUS(4) | FOCUS_VISIBLE(32))
+        w.u8(11);
+        w.u32(2);
+        w.u8(36);
+
+        // SetChildren(1, [2, 3])
+        w.u8(3);
+        w.u32(1);
+        w.u32(2);
+        w.u32(2);
+        w.u32(3);
+
+        // SetRoot(Some 1)
+        w.u8(2);
+        w.u8(1);
+        w.u32(1);
+
+        // SetTextCarets(3, [{ offset: 0, style: Bar(0), color: blue }])
+        w.u8(17);
+        w.u32(3);
+        w.u32(1);
+        w.u32(0);
+        w.u8(0);
+        w.f32(0.1);
+        w.f32(0.3);
+        w.f32(0.9);
+        w.f32(1.0);
+
+        // SetWatched(3, FOCUS | FOCUS_VISIBLE)
+        w.u8(11);
+        w.u32(3);
+        w.u8(36);
+
+        engine.coreApply(w.finish());
+        engine.drawFrame(300, 120, [1, 1, 1, 1]);
+
+        const mv = engine.coreMoveFocus(false);
+        assert.ok(
+          mv.events.some(
+            (e) => e.kind === 'focusVisible' && e.focusVisible === true,
+          ),
+        );
+
+        const clickOut = engine.corePointer({
+          type: 'button',
+          x: 20,
+          y: 16,
+          button: 0,
+          down: true,
+        });
+        assert.ok(
+          clickOut.events.some(
+            (e) => e.kind === 'focusVisible' && e.focusVisible === false,
+          ),
+        );
+        const asyncFocus = engine.coreFocus(2);
+        assert.equal(asyncFocus.focusVisible, false);
+
+        engine.coreNoticeKey({
+          key: 'Tab',
+          code: 'Tab',
+          text: null,
+          down: true,
+          repeat: false,
+          modifiers: {},
+        });
+        const kbFocus = engine.coreFocus(2);
+        assert.equal(kbFocus.focusVisible, true);
+
+        // Focus empty editable text inside Overflow::Hidden wrapper and verify caret quad emits.
+        const edFocus = engine.coreFocus(3);
+        assert.equal(edFocus.focusVisible, true);
+        engine.drawFrame(300, 120, [1, 1, 1, 1]);
+        const cmds = engine.inspectFrame().commands;
+        const caret = cmds.find(
+          (c) => c.type === 'quad' && c.w > 0.5 && c.w <= 3.0 && c.h > 8.0,
+        );
+        assert.ok(
+          caret,
+          'expected caret quad for focused empty text inside hidden overflow',
+        );
+      } finally {
+        engine.dispose();
+      }
+    });
   },
 );
 

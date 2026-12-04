@@ -701,6 +701,11 @@ const readCoreEvents = (r) => {
         id: r.u32(),
         reason: r.u8(),
       };
+    } else if (tag === 7) {
+      events[i] = {
+        kind: 'focusVisible',
+        focusVisible: r.u8() !== 0,
+      };
     } else {
       throw new Error(`Unknown CoreEvent tag ${tag}`);
     }
@@ -1033,6 +1038,9 @@ export const writeCoreEventsToPlatform = (mem, realloc, events) => {
       view.setUint32(o, 6, true);
       view.setUint32(o + 4, ev.id >>> 0, true);
       view.setUint8(o + 8, ev.reason & 0xff);
+    } else if (ev.kind === 'focusVisible') {
+      view.setUint32(o, 7, true);
+      view.setUint8(o + 4, ev.focusVisible ? 1 : 0);
     }
   }
   return {ptr: listPtr, len: events.length};

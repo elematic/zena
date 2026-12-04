@@ -58,6 +58,7 @@ import {
   itemTextSelected,
   lightTheme,
   neutralTokens,
+  radiusLg,
   radiusMd,
   radiusSm,
   shadowMd,
@@ -79,6 +80,12 @@ import {ThemeMode} from 'zenafx-ui/tokens/contrast';
 import {indigo, purple, slate} from 'zenafx-ui/tokens/palette';
 import {ThemeProvider} from 'zenafx-ui/tokens/provider';
 import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
+import {Button, ButtonVariant} from 'zenafx-ui/views/controls/button';
+import {ControlSize} from 'zenafx-ui/views/controls/common';
+import {Select} from 'zenafx-ui/views/controls/select';
+import {TextArea} from 'zenafx-ui/views/controls/text_area';
+import {TextInput} from 'zenafx-ui/views/controls/text_input';
+import {TabItem, TabVariant, Tabs} from 'zenafx-ui/views/layout/tabs';
 
 let fullColumnStyle = Style {
   width: full,
@@ -780,6 +787,100 @@ final class CustomSystemThemeHarness extends View {
   }
 }
 
+final class SpecimenPane extends View {
+  #isDark: boolean;
+  #inputCtrl: TextInput;
+  #selCtrl: Select | null;
+
+  new(isDark: boolean, inputCtrl: TextInput, selCtrl: Select | null) : #isDark = isDark, #inputCtrl = inputCtrl, #selCtrl = selCtrl, super() {}
+
+  build(): TemplateInstance {
+    return @ui ThemeProvider {
+      theme: if (this.#isDark) darkTheme else lightTheme,
+
+      Box {
+        style: Style {
+          width: px(436.0),
+          padding: { all: 16.0 },
+          gap: 14.0,
+          axis: Axis.Column,
+          align: Align.Stretch,
+
+          useProp(backgroundProp, surfaceChrome)
+          useProp(borderColorProp, borderSubtle)
+          useProp(borderWidthProp, borderWidth)
+          useProp(cornerRadiusProp, radiusLg)
+        },
+
+        Text(if (this.#isDark) 'Dark' else 'Light') {
+          style: Style {
+            fontWeight: 700,
+
+            useProp(textSizeProp, fontSizeLg)
+            useProp(textColorProp, textPrimary)
+          }
+        }
+        Box {
+          style: Style { axis: Axis.Row, gap: 10.0, align: Align.Center },
+
+          Button('Click Me', () => {}) { variant: ButtonVariant.Outline }
+          Button('Keyboard Ring', () => {}) { variant: ButtonVariant.Solid }
+        }
+        Tabs {
+          items: [
+            new TabItem('t1', 'First', null, null, false, false),
+            new TabItem('t2', 'Second', null, null, false, true)
+          ],
+          activeId: 't1',
+          variant: TabVariant.Document
+        }
+        $(this.#inputCtrl)
+        TextArea { value: '', placeholder: 'Border focus only' }
+        $(this.#selCtrl)
+      }
+    };
+  }
+}
+
+final class FocusSpecimenView extends View {
+  #emptyLight = new TextInput('', 'Type here...');
+  #emptyDark = new TextInput('', 'Type here...');
+  #selDark = new Select(
+    [
+      { value: 'alpha', label: 'Alpha' },
+      { value: 'beta', label: 'Beta' },
+      { value: 'gamma', label: 'Gamma' }
+    ],
+    'alpha',
+    'Pick...',
+    null,
+    ControlSize.Md,
+    false,
+    false,
+    'Dark select specimen',
+    null,
+    darkTheme
+  );
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        width: full,
+        height: full,
+        padding: { all: 16.0 },
+        gap: 16.0,
+        axis: Axis.Row,
+        align: Align.Start,
+
+        useProp(backgroundProp, surfaceCanvas)
+      },
+
+      SpecimenPane(false, this.#emptyLight, null) {}
+      SpecimenPane(true, this.#emptyDark, this.#selDark) {}
+    };
+  }
+}
+
 let tests = suite(
   'design system ThemeProvider and swatch board',
   () => {
@@ -988,6 +1089,39 @@ let tests = suite(
         greater(m.totalNodes as i32, 40);
         greater(m.quads as i32, 30);
         greater(m.glyphRuns as i32, 30);
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'renders focus-visible, empty TextInput caret, and Dark Select hover specimens',
+      async () => {
+        let host = await TestHost.mount(
+          new FocusSpecimenView(),
+          { width: 920 as u32, height: 520 as u32, scale: 2.0 as f32 }
+        );
+
+        let boxes = host.findRole('textbox');
+        isTrue(boxes.length >= 1);
+        await host.clickRect(boxes[0]);
+        await host.settle();
+        host.screenshot('out/focus_visible_clicked.png');
+
+        let clickBtn = host.getByText('Click Me', true);
+        await host.clickRect(clickBtn);
+        await host.settle();
+        await host.pressKey('Tab');
+        await host.settle();
+        host.screenshot('out/focus_visible_keyboard.png');
+
+        let combo = host.getByRole('combobox');
+        await host.clickRect(combo);
+        await host.settle();
+        let beta = host.getByText('Beta', true);
+        await host.move(beta.x + beta.width / 2.0, beta.y + beta.height / 2.0);
+        await host.settle();
+        host.screenshot('out/select_dark_hover.png');
 
         host.unmount();
       }
