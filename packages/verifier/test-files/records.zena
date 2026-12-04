@@ -1,0 +1,98 @@
+// Records, and calls through an interface, verified by
+// test/verify_test.zena.
+
+type Entry = {amount: i32, count: i32};
+
+// A record's fields are the values it was made with.
+export function made(n: i32): i32
+  ensures (result == n + 2)
+{
+  let entry = {amount: n, count: 2};
+  return entry.amount + entry.count;
+}
+
+// The clause is false: the fields are known, so it is shown to fail.
+export function madeWrong(n: i32): i32
+  ensures (result == n)
+{
+  let entry = {amount: n, count: 2};
+  return entry.amount + entry.count;
+}
+
+// A record the function was handed: a field read twice is one value.
+export function total(entry: Entry): i32
+  requires (0 <= entry.amount && entry.amount < 100)
+  requires (0 <= entry.count && entry.count < 100)
+  ensures (result >= 0 && result == entry.amount + entry.count)
+{
+  let amount = entry.amount;
+  return amount + entry.count;
+}
+
+// What such a record holds is not known beyond what a clause says.
+export function positive(entry: Entry): i32
+  ensures (result > 0)
+{
+  return entry.amount;
+}
+
+interface Meter {
+  readonly reading(): i32;
+  bump(): void;
+}
+
+final class Dial implements Meter {
+  var at: i32 = 0;
+
+  reading(): i32 {
+    return this.at;
+  }
+
+  bump(): void {
+    this.at += 1;
+  }
+}
+
+final class Counter {
+  var count: i32;
+
+  new(this.count);
+
+  reset(): void {
+    this.count = 0;
+  }
+}
+
+// A `readonly` method called through an interface changes nothing,
+// whichever class implements it.
+export function reads(counter: Counter, meter: Meter): i32
+  requires (counter.count == 5)
+  ensures (counter.count == 5)
+{
+  return meter.reading();
+}
+
+// Any other method of the interface may write anything.
+export function bumps(counter: Counter, meter: Meter): i32
+  requires (counter.count == 5)
+  ensures (counter.count == 5)
+{
+  meter.bump();
+  return 0;
+}
+
+// A record is the same after it: nothing changes one.
+export function keeps(entry: Entry, meter: Meter): i32
+  requires (entry.amount == 7)
+  ensures (result == 7)
+{
+  meter.bump();
+  return entry.amount;
+}
+
+export function main(): i32 {
+  let dial = new Dial();
+  let counter = new Counter(5);
+  return made(1) + madeWrong(1) + total({amount: 1, count: 2}) + positive({amount: 1, count: 0}) +
+    reads(counter, dial) + bumps(counter, dial) + keeps({amount: 7, count: 0}, dial);
+}

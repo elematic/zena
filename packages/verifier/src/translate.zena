@@ -20,7 +20,7 @@
  * the rest.
  */
 
-import {HashMap} from 'zena:collections';
+import {HashMap, HashSet} from 'zena:collections';
 import {
   BlockStatement,
   ContractClause,
@@ -38,6 +38,7 @@ import {ClassType} from 'compiler/types';
 import {
   IrBody,
   IrCallSite,
+  IrRecordReadSite,
   IrClauseCheck,
   IrOp,
   IrRefFunc,
@@ -284,6 +285,8 @@ final class CalleeView {
   heapAfter: ByField<Term>;
   /** The caller's array of an immutable field. */
   immutable: (field: WasmField) => Term;
+  /** The caller's array of the records' fields of a name and a width. */
+  record: (key: String, width: i32) => Term;
 
   new(
     this.terms,
@@ -293,6 +296,7 @@ final class CalleeView {
     this.heapBefore,
     this.heapAfter,
     this.immutable,
+    this.record,
   );
 }
 
@@ -609,6 +613,12 @@ final class Translator {
   #sites: Sites;
   /** The calls of open methods among them, by their last instruction. */
   #openCalls = new HashMap<i32, IrCallSite>();
+  /** The reads of records' fields lowering recorded, by their last instruction. */
+  #recordReads = new HashMap<i32, IrRecordReadSite>();
+  /** The arrays of the records' fields, by name and width, made when first read. */
+  #recordArrays = new HashMap<String, Term>();
+  /** The values an `iface_pack` made: fat pointers, which carry the term of the object in them. */
+  #packed = new HashSet<i32>();
 
   /**
    * By variable number: the block whose run gives the variable its value,
@@ -698,6 +708,9 @@ final class Translator {
     if (sources != null) {
       for (let call in sources.calls) {
         this.#openCalls[call.last] = call;
+      }
+      for (let read in sources.recordReads) {
+        this.#recordReads[read.last] = read;
       }
     }
     for (let block in this.#orderBlocks()) {
@@ -857,7 +870,64 @@ final class Translator {
       } else if (!isSet) {
         reached = this.#translateInstruction(inst, op, reached);
       }
+      if (let (true, read) = this.#recordReads.get(inst)) {
+        this.#translateRecordRead(read);
+      }
     }
+  }
+
+  /**
+   * A read of a record's field, which lowering recorded
+   * (`IrRecordReadSite`): the element at the record of the array that
+   * stands for every record's field of that name. A record never
+   * changes, so one array per name does for the whole body, as an
+   * immutable field's does. The record's own instructions say which
+   * struct it is and not which field the dispatch reads, so the name is
+   * what ties a read to the value the record was made with
+   * (`#translateAllocation`).
+   */
+  #translateRecordRead(site: IrRecordReadSite): void {
+    let body = this.#body;
+    let type = body.resultType(site.result);
+    let width = termWidth(type);
+    if (width == 0 || !this.#isReference(site.record)) {
+      return;
+    }
+    let value = this.#terms.select(
+      this.#recordArray(site.key, width), this.#referenceOf(site.record)
+    );
+    if (isReferenceType(type)) {
+      this.#references[site.result] = value;
+    } else {
+      this.#bits[site.result] = value;
+      this.#noteReadAt(site.access, value);
+    }
+  }
+
+  /**
+   * The array of the records' fields named `key` whose values are
+   * `width` bits wide. Two record types can give one name two types, so
+   * the width is part of what names the array.
+   */
+  #recordArray(key: String, width: i32): Term {
+    let view = this.#view;
+    if (view != null) {
+      return view.record(key, width);
+    }
+    let name = `${key}/${width}`;
+    if (let (true, known) = this.#recordArrays.get(name)) {
+      return known;
+    }
+    let array = this.#unknown(
+      `record field ${key}`,
+      Sort.array(Sort.bitVector(REFERENCE_WIDTH), Sort.bitVector(width)),
+      -1,
+    );
+    this.#recordArrays[name] = array;
+    // A record never changes, so what one holds is what it held at the
+    // call, for every record there was then.
+    this.#result.callState.push(array);
+    return array;
   }
 
   /**
@@ -1681,6 +1751,7 @@ final class Translator {
       heapBefore,
       this.#heapByField(),
       (field) => this.#immutableArray(field),
+      (key, width) => this.#recordArray(key, width),
     );
     let seen = new Translator(calleeBody, null, view);
     seen.run();
@@ -1834,8 +1905,24 @@ final class Translator {
       return reached;
     }
     if (op == IrOp.ref_is_null) {
-      if (this.#isReference(a)) {
+      if (this.#packed.has(a)) {
+        // A pointer just packed is not null, whatever is in it.
+        this.#truths[inst] = terms.booleanConstant(false);
+      } else if (this.#isReference(a)) {
         this.#truths[inst] = terms.equal(this.#referenceOf(a), this.#noObject());
+      }
+      return reached;
+    }
+    if (op == IrOp.iface_pack || op == IrOp.iface_instance) {
+      // An interface's or a record type's fat pointer is the object
+      // seen through that type, and `iface_instance` takes the object
+      // back out (ir.md). So a record read through the pointer finds
+      // what the record's struct was made with.
+      if (this.#isReference(a) && this.#isReference(inst)) {
+        this.#references[inst] = this.#referenceOf(a);
+        if (op == IrOp.iface_pack) {
+          this.#packed.add(inst);
+        }
       }
       return reached;
     }
@@ -1853,7 +1940,11 @@ final class Translator {
     }
     if (op == IrOp.ref_eq) {
       let b = body.b[inst];
-      if (this.#isReference(a) && this.#isReference(b)) {
+      // A fat pointer has the term of the object in it, and two
+      // pointers to one object are two pointers. So whether a pointer
+      // just packed is another reference is left unknown.
+      let comparesAPointer = this.#packed.has(a) || this.#packed.has(b);
+      if (this.#isReference(a) && this.#isReference(b) && !comparesAPointer) {
         this.#truths[inst] = terms.equal(this.#referenceOf(a), this.#referenceOf(b));
       }
       return reached;
@@ -1993,11 +2084,15 @@ final class Translator {
    */
   #noteRead(inst: i32, value: Term): void {
     let sources = this.#body.sources;
-    if (this.#view != null || sources == null || inst >= sources.nodes.length) {
+    if (sources == null || inst >= sources.nodes.length) {
       return;
     }
-    let node = sources.nodes[inst];
-    if (!(node is MemberExpression) || !this.#isOfCallState(value)) {
+    this.#noteReadAt(sources.nodes[inst], value);
+  }
+
+  /** `#noteRead` for a read whose source node is `node`. */
+  #noteReadAt(node: Node | null, value: Term): void {
+    if (this.#view != null || !(node is MemberExpression) || !this.#isOfCallState(value)) {
       return;
     }
     let text = pathOf(node);
@@ -2137,6 +2232,27 @@ final class Translator {
             after, terms.equal(terms.select(this.#heap[number], object), this.#termOf(argument))
           );
         }
+      }
+    }
+    // A record's or a tuple's struct: a read of a field goes by the
+    // field's name (`#translateRecordRead`), so what the struct was made
+    // with is said of the array of that name too. The struct of a class
+    // is left out, though no record read can reach one: its fields are
+    // read as fields.
+    if (made.classType == null && made.interfaceType == null) {
+      for (var index = 0; index < count && index < made.fields.length; index += 1) {
+        let field = made.fields[index];
+        let name = field.name;
+        let argument = body.extra[start + 1 + index];
+        let width = termWidth(field.type);
+        if (name == null || field.isMutable || width == 0 ||
+            termWidth(body.resultType(argument)) != width) {
+          continue;
+        }
+        after = this.#grant(
+          after,
+          terms.equal(terms.select(this.#recordArray(name, width), object), this.#termOf(argument)),
+        );
       }
     }
     return after;

@@ -770,11 +770,40 @@ export let tests = suite('zena-lang:verifier', () => {
     equal(open[0].line, 80);
   });
 
-  test('what a record holds is not known yet', async () => {
-    let verifier = await verified('fields.zena');
-    // A record's field is read by a call through a table.
-    let pair = resultFor(verifier, 'pair');
-    isTrue(pair.verdict == Verdict.NotProved);
-    isFalse(pair.isExact);
+  test("a record's fields are what it was made with", async () => {
+    isTrue(resultFor(await verified('fields.zena'), 'pair').verdict == Verdict.Proved);
+    let verifier = await verified('records.zena');
+    for (let skipped in verifier.skipped) {
+      throw new Error(`${skipped.functionName} was not read: ${skipped.reason}`);
+    }
+    isTrue(resultFor(verifier, 'made').verdict == Verdict.Proved);
+    // A false clause about a record the function made is shown to fail.
+    let wrong = resultFor(verifier, 'madeWrong');
+    isTrue(wrong.verdict == Verdict.NotProved);
+    isTrue(wrong.canFail);
+  });
+
+  test('a record the function was handed is known by its clauses', async () => {
+    let verifier = await verified('records.zena');
+    // Two reads of a field are one value, and `requires` says what it is.
+    isTrue(resultFor(verifier, 'total').verdict == Verdict.Proved);
+    // Without a clause the field can be anything.
+    let positive = resultFor(verifier, 'positive');
+    isTrue(positive.verdict == Verdict.NotProved);
+    isFalse(positive.canFail);
+    // The report names the field as the source does. A record cannot
+    // change, so what it holds is what it held at the call.
+    isTrue(positive.restsOnCallState);
+    equal(positive.atCall.length, 1);
+    equal(positive.atCall[0].name, 'entry.amount');
+  });
+
+  test('a readonly method called through an interface changes nothing', async () => {
+    let verifier = await verified('records.zena');
+    isTrue(resultFor(verifier, 'reads').verdict == Verdict.Proved);
+    // A method that does not promise it may write any field.
+    isTrue(resultFor(verifier, 'bumps').verdict == Verdict.NotProved);
+    // A record is as it was after either.
+    isTrue(resultFor(verifier, 'keeps').verdict == Verdict.Proved);
   });
 });

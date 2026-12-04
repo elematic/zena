@@ -244,10 +244,19 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   count of every other object is what it was, and `b.count` is too
   when `b` is known not to be `a`. A write through a reference the
   callee read out of a field may be to any object, and forgets the
-  field for all of them. A call through a function value or an
-  interface, and a call of a function outside the program, may write
-  any field. What is known of a forgotten field after the call is what
-  the callee ensures. An immutable field is never forgotten.
+  field for all of them. A call through a function value, and a call
+  of a function outside the program, may write any field. So may a
+  call through an interface, unless the member promises to change
+  nothing: a method declared `readonly`, or a getter that is not
+  `mutating`. After `meter.reading()`, for
+  `readonly reading(): i32` of an interface, every field is what it
+  was. What is known of a forgotten field after the call is what the
+  callee ensures. An immutable field is never forgotten.
+- **A record's fields are what it was made with**, and never change.
+  After `let entry = {amount: n, count: 2}`, `entry.amount` is `n`.
+  Two reads of a field of a record the function was handed are one
+  value, whatever was called in between, and a `requires` clause says
+  what such a record holds.
 - **A loop forgets the fields it may write**, as it does its variables,
   and an invariant says what stays true of them. An invariant about a
   field is proved by induction like any other. A call inside the loop
@@ -315,15 +324,17 @@ report says when that may be the case.
   to it, as `new(this.count)` and `new(count: i32) : #count = count` do.
   For a mutable field that needs a constructor with no body, in a class
   with no superclass: a body may write the field again.
-- **A record's fields**, which are read by a call through a table.
 - **A field that is not an `i32`, an `i64` or a reference**: a float, a
-  field of a narrow integer type.
+  field of a narrow integer type. The same goes for a record's field.
+- **Whether a record's optional field is there.**
 - **Which objects a call writes, when it writes through a field.** A
   callee that assigns `this.inner.left` forgets `left` for every
   object, also for one the callee cannot reach.
-- **What a call through an interface or a function value leaves
-  alone**: nothing, until a member can be declared to write nothing
-  (`docs/design/pure-functions.md`).
+- **What a call through a function value leaves alone**: nothing. A
+  call through an interface leaves everything alone when the member
+  is `readonly` or a getter, and nothing otherwise. What an interface's
+  method ensures is not known yet, for want of clauses on a method
+  without a body that the verifier can read (#929).
 - **That two references the function was given are two objects**,
   unless a clause says so. A new object is known to differ from every
   reference the function has by then. It is not known to differ from

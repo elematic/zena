@@ -29,8 +29,8 @@
  */
 
 import {HashMap} from 'zena:collections';
-import {MethodDefinition} from 'compiler/ast';
-import {IrBody, IrOp, IrRefField, IrRefFunc} from 'compiler/codegen/ir/ir';
+import {AccessorSignature, MethodDefinition, MethodSignature} from 'compiler/ast';
+import {IrBody, IrInterfaceCallSite, IrOp, IrRefField, IrRefFunc} from 'compiler/codegen/ir/ir';
 import {WasmField, WasmFunction} from 'compiler/codegen/wasm-module';
 
 /** The field a `struct_get` or `struct_set` names, or null when its struct has none of that name. */
@@ -89,6 +89,20 @@ export final class Sites {
       for (let site in sources.calls) {
         this.#mark(site.first, site.last, SiteKind.Call);
       }
+      // A record's field read is a dispatch through the record type's
+      // vtable in every program. It reads a field that never changes,
+      // and the translation gives its result a term of its own.
+      for (let site in sources.recordReads) {
+        this.#mark(site.first, site.last, SiteKind.Read);
+      }
+      // A call through an interface of a member that promises to change
+      // nothing is a read too. Any other is left as the `call_ref` it
+      // is, which may write anything.
+      for (let site in sources.interfaceCalls) {
+        if (promisesNoChange(site)) {
+          this.#mark(site.first, site.last, SiteKind.Read);
+        }
+      }
     }
   }
 
@@ -105,6 +119,25 @@ export final class Sites {
     }
     this.isLast[last] = true;
   }
+}
+
+/**
+ * Whether the member an interface call names promises to change
+ * nothing, whichever class implements it: a method declared `readonly`,
+ * which the checker holds every implementation to, and a getter that is
+ * not `mutating` (docs/design/pure-functions.md). The checker does not
+ * hold getters to that yet, so until it does a proof that rests on one
+ * holds for the classes whose getters change nothing.
+ */
+export function promisesNoChange(site: IrInterfaceCallSite): boolean {
+  let declaration = site.declaration;
+  if (declaration is MethodSignature) {
+    return declaration.isReadonly;
+  }
+  if (declaration is AccessorSignature) {
+    return site.key.startsWith('get#') && !declaration.isMutating;
+  }
+  return false;
 }
 
 /** Whether a function is a class's constructor, whose result is a new object. */
