@@ -9,8 +9,8 @@ import { suite, test } from 'zena:test';
 import { equal, isTrue, isFalse } from 'zena:assert';
 import { compileForVerification, LibraryRoots } from '../lib/codegen/verification.zena';
 import {
-  IrBody, IrCallSite, IrClauseCheck, IrEqualitySite, IrMemberSite, IrOp, IrRefFunc,
-  IrTypeTestSite, LoweredBodySink,
+  IrBody, IrCallSite, IrClauseCheck, IrEqualitySite, IrMemberSite, IrOp, IrRecordReadSite,
+  IrRefFunc, IrTypeTestSite, LoweredBodySink,
 } from '../lib/codegen/ir/ir.zena';
 import { HashMap, HashSet } from 'zena:collections';
 import { growable } from 'zena:core';
@@ -357,6 +357,20 @@ export function kind(account: Account): i32 {
   };
 }
 
+export function total(entry: {amount: i32}): i32 {
+  return entry.amount;
+}
+
+export function first(entry: {amount: i32}): i32 {
+  let charged: {amount: i32, fee: i32} = {amount: entry.amount, fee: 1};
+  return total(charged);
+}
+
+export function feeOf(entry: {amount: i32, fee: i32}): i32 {
+  let {fee} = entry;
+  return fee;
+}
+
 export function deposit(account: Account, amount: i32): void {
   account.balance = account.balance + amount;
 }
@@ -419,6 +433,33 @@ function expectTypeTestShape(body: IrBody, site: IrTypeTestSite) {
     for (let operand in operandsOf(body, inst)) {
       if (operand >= site.first && operand <= site.last) {
         equal(operand, site.result, `instruction ${inst} reads a value inside the test`);
+      }
+    }
+  }
+}
+
+/** Each record field read recorded in `body`, as `read amount`. */
+function recordReadsOf(body: IrBody) {
+  let reads = new Array<String>();
+  for (let site in sourcesOf(body).recordReads) {
+    reads.push(`read ${site.key}`);
+  }
+  return reads;
+}
+
+/**
+ * Asserts what `IrRecordReadSite` promises: the record is made before
+ * the read, and of the values its instructions define, only its result
+ * is read after them.
+ */
+function expectRecordReadShape(body: IrBody, site: IrRecordReadSite) {
+  isTrue(site.record < site.first, 'the record is made before the read');
+  isTrue(site.first <= site.result && site.result <= site.last,
+      'the result is made by the read');
+  for (var inst = site.last + 1; inst < body.instCount(); inst += 1) {
+    for (let operand in operandsOf(body, inst)) {
+      if (operand >= site.first && operand <= site.last) {
+        equal(operand, site.result, `instruction ${inst} reads a value inside the read`);
       }
     }
   }
@@ -542,6 +583,11 @@ function outsideSites(body: IrBody) {
         inside = true;
       }
     }
+    for (let site in sources.recordReads) {
+      if (inst >= site.first && inst <= site.last) {
+        inside = true;
+      }
+    }
     if (!inside) {
       outside.push(inst);
     }
@@ -604,6 +650,12 @@ function expectSameOutsideSites(name: String, a: IrBody, b: IrBody) {
   equal(testsA.length, testsB.length, `${name}: type-test sites`);
   for (var index = 0; index < testsA.length; index += 1) {
     toB[testsA[index].result] = testsB[index].result;
+  }
+  let readsA = sourcesOf(a).recordReads;
+  let readsB = sourcesOf(b).recordReads;
+  equal(readsA.length, readsB.length, `${name}: record reads`);
+  for (var index = 0; index < readsA.length; index += 1) {
+    toB[readsA[index].result] = readsB[index].result;
   }
   let outsideA = outsideSites(a);
   let outsideB = outsideSites(b);
@@ -1381,6 +1433,19 @@ export function run(): i32 {
     }
   });
 
+  test("records each read of a record's field", async () => {
+    let collector = await loweredPackage(bankSource);
+    // A read through a record type and a destructuring of a record.
+    for (let {name, read} in [
+      {name: 'total', read: 'read amount'},
+      {name: 'feeOf', read: 'read fee'},
+    ]) {
+      let body = collector.only(name);
+      equal(joined(recordReadsOf(body)), read, name);
+      expectRecordReadShape(body, sourcesOf(body).recordReads[0]);
+    }
+  });
+
   test("records no access a client's subclass cannot change", async () => {
     let collector = await loweredPackage(`
 import { Box } from 'zena:core';
@@ -1532,9 +1597,17 @@ export class LoudGuard extends Guard {
     return true;
   }
 }
+
+export function noted(): i32 {
+  let gift: {amount: i32, fee: i32, note: String} = {amount: 4, fee: 2, note: 'gift'};
+  return total(gift);
+}
 `);
+    // A record of another shape reaches `total` in the second compile;
+    // a read through the wider record type is lowered alike anyway.
     for (let name in ['deposit', 'add', 'name', 'balanceOf', 'charge', 'plus', 'label',
-        'close', 'same', 'sameGuard', 'hashOf', 'isNamed', 'asNamed', 'nicknameOf', 'kind']) {
+        'close', 'same', 'sameGuard', 'hashOf', 'isNamed', 'asNamed', 'nicknameOf', 'kind',
+        'total', 'first']) {
       let before = plain.only(name);
       let after = overridden.only(name);
       // Here the accesses and calls dispatch through the vtable.

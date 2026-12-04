@@ -38,7 +38,7 @@ import {
   getClassInterfaceKey, getClassKey, getClassMethodKey, getInterfaceKey,
   getSignatureKey, ClassKey, InterfaceKey, unwrapAliases,
 } from '../codegen-utils.zena';
-import { IrCallSite, IrEqualitySite, IrRefField, IrRefFunc, IrRefGlobal, IrRefType, IrSources, IrTypeTestSite } from './ir.zena';
+import { IrCallSite, IrEqualitySite, IrRecordReadSite, IrRefField, IrRefFunc, IrRefGlobal, IrRefType, IrSources, IrTypeTestSite } from './ir.zena';
 import { IrBuilder } from './builder.zena';
 import {
   GuardKind, accessorOverriddenIn, memberProvidedIn, vtableSlotIn, refConformsTo,
@@ -817,6 +817,19 @@ export final class LoweringContext {
         return exploded.values[fieldIdx];
       }
     }
+    // The verifier is told which field a read reads (`IrSources.recordReads`).
+    let sources = this.b.body.sources;
+    let first = if (sources != null && this.recordedSiteDepth == 0) this.b.body.instCount() else -1;
+    let result = this.#readRecordField(dispatch, fieldIdx, propName, receiver);
+    if (sources != null && first >= 0) {
+      sources.recordReads.push(new IrRecordReadSite(this.b.sourceNode, propName, receiver,
+          result, first, this.b.body.instCount() - 1));
+    }
+    return result;
+  }
+
+  #readRecordField(dispatch: RecordDispatchInfo, fieldIdx: i32, propName: String,
+      receiver: i32): i32 {
     if (dispatch.isTuple) {
       return this.b.emit(IrOp.struct_get, dispatch.fields[fieldIdx].type, receiver,
           this.b.addRef(new IrRefField(dispatch.concreteType, propName)));
