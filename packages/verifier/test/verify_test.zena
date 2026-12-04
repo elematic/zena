@@ -691,6 +691,24 @@ export let tests = suite('zena-lang:verifier', () => {
     isFalse(another[0].canFail);
   });
 
+  test("a report names what a callee's clause read, as the caller writes it", async () => {
+    let verifier = await verified('protocol.zena');
+    // `take` requires `this.#held != 0 && this.#lent == 0`, and at
+    // `slot.take()` its `this` is the caller's `slot`.
+    let another = callResults(verifier, 'takesFromAnother')[0];
+    isTrue(another.restsOnCallState);
+    isTrue(another.atCall.length >= 1);
+    for (let read in another.atCall) {
+      isTrue(read.name == 'slot.#held' || read.name == 'slot.#lent', read.name);
+    }
+    isTrue(
+      another.describe().contains('It fails when the function is called with slot.#'),
+      another.describe(),
+    );
+    // A call on an object the function made reads no state of the call.
+    equal(callResults(verifier, 'takesTwice')[3].atCall.length, 0);
+  });
+
   test('a failure that no unknown value avoids is a real one', async () => {
     let verifier = await verified('fields.zena');
     // The object is the function's own, and its field holds what the
