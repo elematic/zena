@@ -473,7 +473,11 @@ or from a compile's `LibraryRoots` ([library-proofs.md](./library-proofs.md),
 explosion), and each body lowered from a function's source is handed to
 a `LoweredBodySink` before any pass runs, with `IrBody.sources` filled
 in. A `gen` or `async` body is handed over before the split rewrites it,
-so `yield_` and `await_` are still there. Nothing is emitted.
+so `yield_` and `await_` are still there. Nothing is emitted. In a
+compile with `LibraryRoots`, the public generics are lowered at stand-in
+classes for their type parameters, and a body whose lowering depends on
+what a type argument is beyond its recorded operations is not handed
+over (library-proofs.md, "Stand-in type arguments").
 
 `IrSources` (`ir/ir.zena`) holds eleven tables:
 

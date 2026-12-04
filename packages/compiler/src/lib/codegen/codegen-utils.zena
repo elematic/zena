@@ -16,7 +16,7 @@ import {
 import { SemanticModel } from '../semantic-model.zena';
 import { Symbol, SymbolId, noSymbolId } from '../scope/symbol.zena';
 import { Program, CompilationUnit } from '../program.zena';
-import { HashMap } from 'zena:collections';
+import { HashMap, HashSet } from 'zena:collections';
 
 export { MixinKey } from '../types.zena';
 
@@ -678,6 +678,41 @@ export function declaringInterfaceOf(model: SemanticModel,
   if (!(declaration is InterfaceDeclaration)) { return null; }
   let declared = model.getNodeType(declaration);
   return if (declared is InterfaceType) declared else null;
+}
+
+/**
+ * Whether `t` is one of `classes` or names one anywhere inside: in type
+ * arguments, unions, tuples, records, arrays, function types and alias
+ * arguments.
+ */
+export function mentionsClassIn(t: Type, classes: HashSet<ClassType>): boolean {
+  let within = (types: Array<Type> | null): boolean => {
+    if (types != null) {
+      for (let sub in types) {
+        if (mentionsClassIn(sub, classes)) { return true; }
+      }
+    }
+    return false;
+  };
+  return match (t) {
+    case ClassType as ct: classes.has(ct) || within(ct.typeArguments)
+    case InterfaceType as it: within(it.typeArguments)
+    case ArrayType {elementType}: mentionsClassIn(elementType, classes)
+    case UnionType {types}: within(types)
+    case TupleType {elementTypes}: within(elementTypes)
+    case InlineTupleType {elementTypes}: within(elementTypes)
+    case InlineParamType {param}: mentionsClassIn(param, classes)
+    case InlineRecordType {record}: mentionsClassIn(record, classes)
+    case RecordType {properties}: {
+      for (let {value} in properties) {
+        if (mentionsClassIn(value, classes)) { return true; }
+      }
+      false
+    }
+    case FunctionType as ft: within(ft.parameters) || mentionsClassIn(ft.returnType, classes)
+    case TypeAliasType as ta: within(ta.typeArguments)
+    case _: false
+  };
 }
 
 export function getSpecializedName(baseName: String, typeArgs: Array<Type>): String {

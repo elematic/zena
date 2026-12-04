@@ -26,6 +26,7 @@ import {
   PackageConfig,
 } from '../lib/compiler.zena';
 import { openCompileSession } from '../lib/compile-file.zena';
+import { ClassType, Type } from '../lib/types.zena';
 
 type Lowered = {func: WasmFunction, body: IrBody};
 
@@ -116,6 +117,31 @@ final class Collector implements LoweredBodySink {
       throw new Error(`the clauses of ${name} arrived ${found.length} times; received:${this.listed()}`);
     }
     return found[0];
+  }
+
+  /**
+   * The one body received for `name`, a generic function or a method of
+   * a generic class, lowered at a stand-in; fails when there is not
+   * exactly one.
+   */
+  atStandIn(name: String): Lowered {
+    let found = new Array<Lowered>();
+    for (let entry in this.bodies) {
+      let full = entry.func.name ?? '';
+      let named = entry.func.methodName == name || full.startsWith(`${name}_spec_`);
+      if (named && full.contains('$standIn')) {
+        found.push(entry);
+      }
+    }
+    if (found.length != 1) {
+      throw new Error(`${name} arrived at a stand-in ${found.length} times; received:${this.listed()}`);
+    }
+    return found[0];
+  }
+
+  /** Whether some body was received for the generic function `name`, at any type arguments. */
+  hasGeneric(name: String): boolean {
+    return this.hasNameContaining(`${name}_spec_`);
   }
 
   /** The one body received for the method `name`; fails when there is not exactly one. */
@@ -459,6 +485,137 @@ export function run(): i32 {
   return shape.scaled(1) + tank.fill(1);
 }
 `;
+
+/**
+ * Public generics, each doing one operation on a value of its type
+ * parameter, and classes for the parameters' bounds.
+ */
+let genericsSource = `
+import { hash, Stringable } from 'zena:core';
+
+export class Shape {
+  area(): i32 {
+    return 0;
+  }
+
+  sides: i32 {
+    get {
+      return 0;
+    }
+  }
+}
+
+export class Keyed {
+  operator ==(other: Keyed): boolean {
+    return this === other;
+  }
+
+  hashCode(): i32 {
+    return 1;
+  }
+}
+
+export class Labeled implements Stringable {
+  [Stringable.toString](): String {
+    return 'labeled';
+  }
+}
+
+export final class Done {}
+
+export interface Named {
+  name(): String;
+}
+
+export class Box<T> {
+  value: T;
+
+  new(this.value);
+
+  get(): T {
+    return this.value;
+  }
+}
+
+export function identity<T>(value: T): T {
+  return value;
+}
+
+export class Link<T> {
+  next: T;
+
+  new(this.next);
+}
+
+export function linked<T extends Link<T>>(link: T): T {
+  return link.next;
+}
+
+export function wrapped<T>(value: T): Array<T> {
+  return [value];
+}
+
+export function same<T>(a: T, b: T): boolean {
+  return a == b;
+}
+
+export function named<T>(a: T): boolean {
+  return a is Named;
+}
+
+export function areaOf<T extends Shape>(shape: T): i32 {
+  return shape.area();
+}
+
+export function sidesOf<T extends Shape>(shape: T): i32 {
+  return shape.sides;
+}
+
+export function keyOf<T extends Keyed>(key: T): i32 {
+  return hash(key);
+}
+
+export function label<T extends Labeled>(labeled: T): String {
+  return \`\${labeled}\`;
+}
+
+export function hashOf<T>(a: T): i32 {
+  return hash(a);
+}
+
+export function show<T>(a: T): String {
+  return \`\${a}\`;
+}
+
+export function isShape<T>(a: T): boolean {
+  return a is Shape;
+}
+
+export function sidesIfShape<T>(a: T): i32 {
+  return match (a) {
+    case Shape {sides}: sides
+    case _: 0
+  };
+}
+
+export function asShape<T extends Shape>(shape: T): Shape {
+  return shape as Shape;
+}
+
+export function finished<T extends Done>(done: T): T {
+  return done;
+}
+
+export function nameOf<T extends Named>(named: T): String {
+  return named.name();
+}
+`;
+
+/** The stand-in a generic function was lowered at, for its one type parameter. */
+function standInOf(lowered: Lowered) {
+  let args = lowered.func.typeArguments as Array<Type>;
+  return args[0] as ClassType;
+}
 
 /** Each member access recorded in `body`, as `read Account.balance`. */
 function sitesOf(body: IrBody) {
@@ -1306,10 +1463,12 @@ export function run(): i32 {
       isTrue(names.has(name), `${name} is reached; received: ${collector.listed()}`);
     }
     isTrue(collector.constructs('Account'), "Account's constructor is reached");
+    // An exported generic function, at a stand-in for its type argument.
+    collector.atStandIn('identity');
     // An unexported function nothing calls, an export no public code
-    // calls, a private member nothing calls, a library no public one
-    // imports, and a generic function, which waits for stand-ins.
-    for (let name in ['unused', 'neverCalled', '#reset', 'scratch', 'identity']) {
+    // calls, a private member nothing calls, and a library no public one
+    // imports.
+    for (let name in ['unused', 'neverCalled', '#reset', 'scratch']) {
       isFalse(names.has(name), `${name} is not reached; received: ${collector.listed()}`);
     }
   });
@@ -1623,6 +1782,68 @@ export function run(): i32 {
       equal(joined(typeTestsOf(body)), test, name);
       expectTypeTestShape(body, sourcesOf(body).typeTests[0]);
     }
+  });
+
+  test('a public generic is lowered at a stand-in for each type parameter', async () => {
+    let collector = await loweredPackage(genericsSource);
+    // A generic class's members, and generic functions.
+    collector.atStandIn('get');
+    collector.atStandIn('identity');
+    collector.atStandIn('wrapped');
+    // A stand-in is abstract, and extends its parameter's class bound.
+    let unbounded = standInOf(collector.atStandIn('identity'));
+    isTrue(unbounded.isAbstract, 'a stand-in is abstract');
+    isTrue(unbounded.superType == null, 'an unbounded stand-in extends nothing');
+    let bounded = standInOf(collector.atStandIn('areaOf'));
+    equal(bounded.superType?.name, 'Shape', 'a stand-in extends its bound');
+    // A bound that names its own parameter names the stand-in instead.
+    let selfBounded = standInOf(collector.atStandIn('linked'));
+    let link = selfBounded.superType as ClassType;
+    equal(link.name, 'Link');
+    isTrue((link.typeArguments as Array<Type>)[0] === selfBounded,
+        'T extends Link<T> has a stand-in extending Link<T$standIn>');
+    // A parameter bound by a class no client can extend has no stand-in:
+    // every argument is a class the compile has. One bound by an
+    // interface waits for interface stand-ins.
+    for (let name in ['finished', 'nameOf']) {
+      isFalse(collector.hasGeneric(name), `${name} is not lowered; received: ${collector.listed()}`);
+    }
+  });
+
+  test('records the operations on a type parameter at its stand-in', async () => {
+    let collector = await loweredPackage(genericsSource);
+    // `==`, an interface type test, the bound's method and accessor, and
+    // `hash` and string conversion through a bound that has `hashCode`
+    // and `:toString`.
+    let same = collector.atStandIn('same').body;
+    equal(joined(equalitiesOf(same)), 'equal T$standIn');
+    expectEqualityShape(same, sourcesOf(same).equalities[0]);
+    let named = collector.atStandIn('named').body;
+    equal(joined(typeTestsOf(named)), 'is Named');
+    expectTypeTestShape(named, sourcesOf(named).typeTests[0]);
+    let sides = collector.atStandIn('sidesOf').body;
+    equal(joined(sitesOf(sides)), 'read T$standIn.sides');
+    for (let {name, call} in [
+      {name: 'areaOf', call: 'call T$standIn.area'},
+      {name: 'keyOf', call: 'call T$standIn.hashCode'},
+      {name: 'label', call: 'call T$standIn.:toString'},
+    ]) {
+      let body = collector.atStandIn(name).body;
+      equal(joined(callsOf(body)), call, name);
+      expectCallShape(body, sourcesOf(body).calls[0]);
+    }
+  });
+
+  test('a body that depends on its type argument beyond its records is not handed over', async () => {
+    let collector = await loweredPackage(genericsSource);
+    // `hash` and string conversion on a class without `hashCode` or
+    // `:toString`, a type test or a pattern against a class, and a cast
+    // to one: a program decides each from the class it passes.
+    for (let name in ['hashOf', 'show', 'isShape', 'sidesIfShape', 'asShape']) {
+      isFalse(collector.hasGeneric(name), `${name} is not handed over; received: ${collector.listed()}`);
+    }
+    // The others of the compile still are.
+    collector.atStandIn('identity');
   });
 
   test("records each read of a record's field", async () => {

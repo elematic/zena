@@ -138,6 +138,19 @@ parameter.
   `verification-lowering_test.zena` compares a body across two
   programs outside the records.
 
+- **A body lowered at a stand-in decides nothing from the stand-in's
+  class outside a record.** In the verifier's compile of a package,
+  a public generic is lowered at a stand-in class for each type
+  parameter (`cx.atStandIns`, `WasmModule.standIns`). A decision a
+  program makes from the class it passes has to be recorded as an
+  open site, or the body abandoned with `StandInAbandon`, which keeps
+  it from the verifier: `#typeArgumentDependence` gives the reason for
+  an expression, as it does for template mode, and
+  `convertClassToString` and `hashClassValue` raise it where they find
+  the stand-in has no `:toString` or `hashCode`. So a new decision of
+  that kind, the kind the paragraph on templates above describes,
+  needs one of the two here as well.
+
 - **SSA via block params, not phis.** The environment maps each
   variable symbol to its current value id; joins introduce block
   parameters for variables assigned in the joined regions; loop headers

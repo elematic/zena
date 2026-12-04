@@ -44,6 +44,7 @@ import { DiscoveryCounts, censusReport } from './ir/census.zena';
 import { propagationReport, runPropagationDevirt } from './ir/propagate.zena';
 import { dirName, normalizePath } from '../module-resolver.zena';
 import { lowerFunction, lowerWithTemplates } from './ir/lowering.zena';
+import { StandInAbandon } from './ir/lowering-context.zena';
 import { TemplateFamilies } from './ir/template.zena';
 import { IrBody, IrScratch, LoweredBodySink } from './ir/ir.zena';
 import { verifyIr } from './ir/verifier.zena';
@@ -798,6 +799,18 @@ export final class ModuleGenerator {
     this.templateFamilies = families;
     for (let wasmFunc in wasm.functions) {
       let tLowerStart = if (templateStats != null) nowMs() else 0.0;
+      if (sink != null) {
+        // Lowering hands the sink its copy, unless the body is lowered
+        // at a stand-in and abandoned (`StandInAbandon`).
+        try {
+          lowerFunction(wasm, wasmFunc);
+        } catch (e) {
+          if (!(e is StandInAbandon)) {
+            throw e;
+          }
+        }
+        continue;
+      }
       // Lowering failures throw: a bail is a compiler bug, not a
       // coverage gap.
       let body = if (families != null) {
@@ -805,8 +818,6 @@ export final class ModuleGenerator {
       } else {
         lowerFunction(wasm, wasmFunc)
       };
-      // Lowering handed the sink its copy.
-      if (sink != null) { continue; }
       let tLowered = if (templateStats != null) nowMs() else 0.0;
       if (templateStats != null) {
         templateStats.compare(wasmFunc, body);
