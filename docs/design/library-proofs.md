@@ -368,7 +368,12 @@ the call operation, lowering adds:
   `requires` checks, and a return block whose parameters are the
   results, with the `ensures` checks. It is recorded in
   `IrSources.clauses` like any function's, and handed to the verifier
-  but never emitted.
+  but never emitted. Built for the methods of non-generic interfaces
+  and classes, as `WasmFunction.isClauseOnly` functions
+  ([ir.md](./ir.md) §4.2). A generic declaration waits, and so does an
+  abstract method that takes on an interface's clauses, whose `this`
+  would be its receiver packed as the interface, which an abstract
+  class never is.
 - **For an override**, the clauses it inherits, lowered in its body
   with its own and recorded the same way, so that the body is verified
   against both ([verifier.md](./verifier.md), "Overrides"). Built, in

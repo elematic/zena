@@ -1182,6 +1182,10 @@ function lowerFunctionOrThrow(wasm: WasmModule, func: WasmFunction): IrBody {
   if (func.importWrapperTarget != null) {
     return lowerImportWrapper(func);
   }
+  if (func.isClauseOnly) {
+    let lowerer = new FunctionLowerer(wasm, func);
+    return lowerer.lowerClauseOnly();
+  }
   // Case-class synthesizers win over any carried node: a leaf variant
   // whose sealed base writes hashCode()/== keeps the base's METHOD
   // NODE attached while the flag says "synthesize structurally" —
@@ -1557,6 +1561,92 @@ export final class FunctionLowerer {
     let sink = this.wasm.loweredBodySink;
     if (sink != null) {
       // A copy, since the passes after lowering change the body in place.
+      sink.receive(this.func, body.clone());
+    }
+    return body;
+  }
+
+  /**
+   * The body made only of the clauses of a declaration without one
+   * (`WasmFunction.isClauseOnly`; library-proofs.md, "Clauses without a
+   * body"): the entry parameters, the receiver first, and the `requires`
+   * checks, which end in `unreachable` since nothing is known of what an
+   * implementation does; then a return block that no edge reaches, whose
+   * parameters are the results, with the `ensures` checks. The verifier
+   * reads it at a call as it reads a callee's body, and never verifies
+   * it.
+   */
+  lowerClauseOnly(): IrBody {
+    let node = this.func.node as Node;
+    this.b.sourceNode = node;
+    var params = new Array<Parameter>();
+    var contracts: GrowableArray<ContractClause> | null = null;
+    if (node is MethodDefinition) {
+      params = node.params;
+      contracts = node.contracts;
+    } else if (node is MethodSignature) {
+      params = node.params;
+      contracts = node.contracts;
+    }
+    let sig = this.func.signature;
+    let cx = this.#cx();
+    let model = this.func.model;
+    let entry = this.b.newBlock();
+    cx.thisValue = this.b.blockParam(entry, sig.params[0]);
+    let entryValues = new Array<i32>.fixed(params.length, NO_VALUE);
+    for (var i = 0; i < params.length; i += 1) {
+      let value = this.b.blockParam(entry, sig.params[i + 1]);
+      entryValues[i] = value;
+      let sym = model.resolveDeclaration(params[i].name);
+      if (sym != null) {
+        cx.env[sym.id] = value;
+        cx.symbols[sym.id] = sym;
+        cx.nameValue(value, sym);
+      }
+    }
+    this.b.switchTo(entry);
+    if (node is MethodDefinition) {
+      contracts = this.#withInheritedContracts(node, contracts, entryValues);
+    }
+    if (contracts != null) {
+      for (let clause in contracts) {
+        if (clause.kind == ContractKind.Requires) {
+          lowerContractClause(cx, clause);
+        }
+      }
+      this.#lowerOldValues(contracts);
+    }
+    if (cx.reachable) {
+      this.b.unreachable();
+    }
+
+    let returns = this.b.newBlock();
+    let results = new Array<i32>();
+    for (let vt in sig.returns) {
+      results.push(this.b.blockParam(returns, vt));
+    }
+    this.b.switchTo(returns);
+    cx.reachable = true;
+    if (contracts != null) {
+      for (let clause in contracts) {
+        if (clause.kind != ContractKind.Ensures) { continue; }
+        let result = model.resolveDeclaration(clause);
+        if (result != null && results.length == 1) {
+          cx.bindPatternSym(result, results[0]);
+        }
+        lowerContractClause(cx, clause);
+      }
+    }
+    if (cx.reachable) {
+      if (results.length == 0) {
+        this.b.retVoid();
+      } else {
+        this.b.ret(results[0]);
+      }
+    }
+    let body = this.b.finish();
+    let sink = this.wasm.loweredBodySink;
+    if (sink != null) {
       sink.receive(this.func, body.clone());
     }
     return body;

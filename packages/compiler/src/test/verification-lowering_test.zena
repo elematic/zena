@@ -101,6 +101,23 @@ final class Collector implements LoweredBodySink {
     return found[0].body;
   }
 
+  /**
+   * The one body made only of the clauses of the method `name`, which
+   * has no body of its own; fails when there is not exactly one.
+   */
+  clausesOf(name: String): IrBody {
+    let found = new Array<IrBody>();
+    for (let entry in this.bodies) {
+      if (entry.func.isClauseOnly && (entry.func.name ?? '').endsWith(`.${name}`)) {
+        found.push(entry.body);
+      }
+    }
+    if (found.length != 1) {
+      throw new Error(`the clauses of ${name} arrived ${found.length} times; received:${this.listed()}`);
+    }
+    return found[0];
+  }
+
   /** The one body received for the method `name`; fails when there is not exactly one. */
   onlyMethod(name: String): IrBody {
     let found = new Array<IrBody>();
@@ -393,6 +410,53 @@ export function balanceOf(account: Account): i32 {
   return match (account) {
     case Account {title: let title}: balance
   };
+}
+`;
+
+/**
+ * An interface's method and an abstract one with clauses, and the
+ * methods that implement and override them.
+ */
+let overridesSource = `
+export interface Shape {
+  sides: i32 { get; }
+
+  scaled(by: i32): i32
+    requires (by > 0)
+    ensures (result >= 0 && this.sides > 0);
+}
+
+export abstract class Tank {
+  var level: i32 = 0;
+
+  abstract fill(amount: i32): i32
+    static requires (amount > 0)
+    static ensures (result == this.level);
+}
+
+export class Square implements Shape {
+  sides: i32 {
+    get {
+      return 4;
+    }
+  }
+
+  scaled(by: i32): i32 ensures (result == by * 4) {
+    return by * 4;
+  }
+}
+
+export class Barrel extends Tank {
+  fill(amount: i32): i32 {
+    this.level += amount;
+    return this.level;
+  }
+}
+
+export function run(): i32 {
+  let shape: Shape = new Square();
+  let tank: Tank = new Barrel();
+  return shape.scaled(1) + tank.fill(1);
 }
 `;
 
@@ -989,48 +1053,7 @@ export function run(): i32 {
   });
 
   test('an override checks the clauses it takes on', async () => {
-    let collector = await lowered(`
-export interface Shape {
-  sides: i32 { get; }
-
-  scaled(by: i32): i32
-    requires (by > 0)
-    ensures (result >= 0 && this.sides > 0);
-}
-
-export abstract class Tank {
-  var level: i32 = 0;
-
-  abstract fill(amount: i32): i32
-    static requires (amount > 0)
-    static ensures (result == this.level);
-}
-
-export class Square implements Shape {
-  sides: i32 {
-    get {
-      return 4;
-    }
-  }
-
-  scaled(by: i32): i32 ensures (result == by * 4) {
-    return by * 4;
-  }
-}
-
-export class Barrel extends Tank {
-  fill(amount: i32): i32 {
-    this.level += amount;
-    return this.level;
-  }
-}
-
-export function run(): i32 {
-  let shape: Shape = new Square();
-  let tank: Tank = new Barrel();
-  return shape.scaled(1) + tank.fill(1);
-}
-`);
+    let collector = await lowered(overridesSource);
     // The interface's `requires` on entry, with its `by` bound to the
     // method's; at the return, the method's own `ensures` and then the
     // interface's, whose `this` is the receiver as a `Shape`.
@@ -1050,6 +1073,47 @@ export function run(): i32 {
       for (let check in sourcesOf(body).clauses) {
         expectCheckShape(body, check);
       }
+    }
+  });
+
+  test('a declaration without a body is handed over as its clauses', async () => {
+    let collector = await lowered(overridesSource);
+    // An interface's method: `this` is the receiver as a `Shape`.
+    let scaled = collector.clausesOf('scaled');
+    let scaledChecks = clauseMessages(scaled);
+    equal(scaledChecks, 'requires (by > 0) does not hold; ' +
+        'ensures (result >= 0 && this.sides > 0) does not hold', scaledChecks);
+    let reads = joined(interfaceCallsOf(scaled));
+    equal(reads, 'call Shape.get#sides', reads);
+    // An abstract method's.
+    let fill = collector.clausesOf('fill');
+    let fillChecks = clauseMessages(fill);
+    equal(fillChecks, 'static requires (amount > 0) does not hold; ' +
+        'static ensures (result == this.level) does not hold', fillChecks);
+    for (let body in [scaled, fill]) {
+      let clauses = sourcesOf(body).clauses;
+      for (let check in clauses) {
+        expectCheckShape(body, check);
+      }
+      // The `requires` checks end in `unreachable`: nothing is known of
+      // what an implementation does. The `ensures` checks are in a block
+      // no edge reaches, whose parameter is the result, and which
+      // returns it.
+      let requires = clauses[0];
+      let passed = body.blocks[requires.passes].insts;
+      equal(body.op(passed[passed.length - 1]), IrOp.unreachable);
+      let returns = body.instBlock[clauses[1].first];
+      equal(predecessors(body)[returns].length, 0);
+      equal(body.blocks[returns].params.length, 1);
+      isTrue(carries(body, returns, 'result'), 'the return block carries `result`');
+      var returned = false;
+      for (var block = 0; block < body.blocks.length; block += 1) {
+        let insts = body.blocks[block].insts;
+        if (body.op(insts[insts.length - 1]) == IrOp.ret) {
+          returned = true;
+        }
+      }
+      isTrue(returned, 'the body returns the result');
     }
   });
 

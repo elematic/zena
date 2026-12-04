@@ -505,7 +505,17 @@ so `yield_` and `await_` are still there. Nothing is emitted.
   takes on from the methods it overrides or implements, whose clause
   nodes belong to those declarations: their `requires` after its own,
   their `ensures` after its own (contracts.md, "Methods without a
-  body").
+  body"). A method without a body that has clauses (of a non-generic
+  interface, or an abstract or `declare` method of a non-generic class)
+  is handed over as a body made only of them
+  (`WasmFunction.isClauseOnly`, whose `node` is the declaration):
+  entry parameters, the receiver first and in an interface's the
+  interface value; the `requires` checks, ending in `unreachable`; and
+  a return block that no edge reaches, whose parameters are the
+  results, with the `ensures` checks and a `ret`. A call that names
+  the declaration reads it as it reads a callee's body. It has no
+  method name, so it is not the method a class's table resolves to,
+  and it is never emitted.
 - `olds`: each `old(e)` value an `ensures` clause reads, made on entry,
   after the `requires` checks (`IrOldValue`). At a call, the verifier
   evaluates the callee's `requires` checks with the call's arguments as
