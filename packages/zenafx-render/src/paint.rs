@@ -761,6 +761,20 @@ fn draw_quad(ctx: &mut RenderContext, q: &Quad, ox: f32, oy: f32) {
     }
 }
 
+fn rounded_ring_path(
+    outer_rect: &Rect,
+    outer_radii: Corners,
+    inner_rect: &Rect,
+    inner_radii: Corners,
+) -> BezPath {
+    let mut ring = rounded_path(outer_rect, outer_radii);
+    if inner_rect.width > 0.0 && inner_rect.height > 0.0 {
+        let inner_rev = rounded_path(inner_rect, inner_radii).reverse_subpaths();
+        ring.extend(inner_rev.elements().iter().copied());
+    }
+    ring
+}
+
 fn fill_rounded_ring(
     ctx: &mut RenderContext,
     outer_rect: &Rect,
@@ -772,11 +786,7 @@ fn fill_rounded_ring(
     if outer_rect.width <= 0.0 || outer_rect.height <= 0.0 {
         return;
     }
-    let mut ring = rounded_path(outer_rect, outer_radii);
-    if inner_rect.width > 0.0 && inner_rect.height > 0.0 {
-        let inner_rev = rounded_path(inner_rect, inner_radii).reverse_subpaths();
-        ring.extend(inner_rev.elements().iter().copied());
-    }
+    let ring = rounded_ring_path(outer_rect, outer_radii, inner_rect, inner_radii);
     ctx.set_paint(paint);
     ctx.fill_path(&ring);
 }
@@ -868,18 +878,11 @@ fn draw_borders(
         return;
     }
 
-    // General per-side path: clip to the exact border ring (outer rounded
-    // rect minus inner rounded rect using opposite winding) and paint each
-    // active side as a mitered trapezoid.
+    // General per-side path: compute exact rounded border ring once.
     let t = if has_top { widths.top.max(0.0) } else { 0.0 };
     let r = if has_right { widths.right.max(0.0) } else { 0.0 };
     let b = if has_bottom { widths.bottom.max(0.0) } else { 0.0 };
     let l = if has_left { widths.left.max(0.0) } else { 0.0 };
-
-    let x0 = bounds.x as f64;
-    let y0 = bounds.y as f64;
-    let x1 = (bounds.x + bounds.width) as f64;
-    let y1 = (bounds.y + bounds.height) as f64;
 
     let inner_w = (bounds.width - l - r).max(0.0);
     let inner_h = (bounds.height - t - b).max(0.0);
@@ -896,35 +899,102 @@ fn draw_borders(
         left: l,
     });
 
-    let mut ring = rounded_path(bounds, radii);
-    if inner_w > 0.0 && inner_h > 0.0 {
-        let inner_rev = rounded_path(&inner_rect, inner_radii).reverse_subpaths();
-        ring.extend(inner_rev.elements().iter().copied());
+    // If all 4 sides exist and share a single color, fill the exact ring directly
+    // without clipping or miter joins.
+    if has_top
+        && has_right
+        && has_bottom
+        && has_left
+        && colors.top == colors.right
+        && colors.top == colors.bottom
+        && colors.top == colors.left
+    {
+        let color = colors.top.expect("checked above");
+        fill_rounded_ring(
+            ctx,
+            bounds,
+            radii,
+            &inner_rect,
+            inner_radii,
+            scale_alpha(color, opacity),
+        );
+        return;
     }
 
-    let ix0 = (bounds.x + l).min(bounds.x + bounds.width) as f64;
-    let iy0 = (bounds.y + t).min(bounds.y + bounds.height) as f64;
-    let ix1 = (bounds.x + bounds.width - r).max(bounds.x) as f64;
-    let iy1 = (bounds.y + bounds.height - b).max(bounds.y) as f64;
+    let ring = rounded_ring_path(bounds, radii, &inner_rect, inner_radii);
+
+    let x0 = bounds.x as f64;
+    let y0 = bounds.y as f64;
+    let w = bounds.width.max(0.0) as f64;
+    let h = bounds.height.max(0.0) as f64;
+    let x1 = x0 + w;
+    let y1 = y0 + h;
+    let cr = clamped_radii(bounds.width, bounds.height, radii);
+
+    // Extend corner miter points past the outer corner radii so rounded corners
+    // inside `ring` are never clipped off by tight `(l, t)` inner trapezoids.
+    let corner_span = |a_has: bool, a_w: f32, b_has: bool, rad: f64| -> f64 {
+        if !a_has {
+            0.0
+        } else if b_has {
+            (a_w as f64).max(rad)
+        } else {
+            (a_w as f64) + rad
+        }
+    };
+    let mut tl_x = corner_span(has_left, l, has_top, cr.top_left);
+    let mut tr_x = corner_span(has_right, r, has_top, cr.top_right);
+    let mut bl_x = corner_span(has_left, l, has_bottom, cr.bottom_left);
+    let mut br_x = corner_span(has_right, r, has_bottom, cr.bottom_right);
+    let mut tl_y = corner_span(has_top, t, has_left, cr.top_left);
+    let mut tr_y = corner_span(has_top, t, has_right, cr.top_right);
+    let mut bl_y = corner_span(has_bottom, b, has_left, cr.bottom_left);
+    let mut br_y = corner_span(has_bottom, b, has_right, cr.bottom_right);
+
+    if tl_x + tr_x > w && tl_x + tr_x > 0.0 {
+        let s = w / (tl_x + tr_x);
+        tl_x *= s;
+        tr_x *= s;
+    }
+    if bl_x + br_x > w && bl_x + br_x > 0.0 {
+        let s = w / (bl_x + br_x);
+        bl_x *= s;
+        br_x *= s;
+    }
+    if tl_y + bl_y > h && tl_y + bl_y > 0.0 {
+        let s = h / (tl_y + bl_y);
+        tl_y *= s;
+        bl_y *= s;
+    }
+    if tr_y + br_y > h && tr_y + br_y > 0.0 {
+        let s = h / (tr_y + br_y);
+        tr_y *= s;
+        br_y *= s;
+    }
+
+    let (tl_ix, tl_iy) = (x0 + tl_x, y0 + tl_y);
+    let (tr_ix, tr_iy) = (x1 - tr_x, y0 + tr_y);
+    let (br_ix, br_iy) = (x1 - br_x, y1 - br_y);
+    let (bl_ix, bl_iy) = (x0 + bl_x, y1 - bl_y);
 
     ctx.push_clip_path(&ring);
     if has_top && let Some(c) = colors.top {
-        let trap = trapezoid((x0, y0), (x1, y0), (ix1, iy0), (ix0, iy0));
+        let trap = trapezoid((x0, y0), (x1, y0), (tr_ix, tr_iy), (tl_ix, tl_iy));
         ctx.set_paint(scale_alpha(c, opacity));
         ctx.fill_path(&trap);
     }
     if has_right && let Some(c) = colors.right {
-        let trap = trapezoid((x1, y0), (x1, y1), (ix1, iy1), (ix1, iy0));
+        let trap = trapezoid((x1, y0), (x1, y1), (br_ix, br_iy), (tr_ix, tr_iy));
         ctx.set_paint(scale_alpha(c, opacity));
         ctx.fill_path(&trap);
     }
     if has_bottom && let Some(c) = colors.bottom {
-        let trap = trapezoid((x1, y1), (x0, y1), (ix0, iy1), (ix1, iy1));
+        let trap = trapezoid((x1, y1), (x0, y1), (bl_ix, bl_iy), (br_ix, br_iy));
         ctx.set_paint(scale_alpha(c, opacity));
         ctx.fill_path(&trap);
     }
     if has_left && let Some(c) = colors.left {
-        let trap = trapezoid((x0, y1), (x0, y0), (ix0, iy0), (ix0, iy1));
+        let trap = trapezoid((x0, y1), (x0, y0), (tl_ix, tl_iy), (bl_ix, bl_iy));
         ctx.set_paint(scale_alpha(c, opacity));
         ctx.fill_path(&trap);
     }
@@ -2945,5 +3015,170 @@ mod tests {
         let mut fresh = Painter::new(140, 100);
         fresh.draw(&updated, WHITE, &text);
         assert_eq!(p.pixels(), fresh.pixels());
+    }
+
+    #[test]
+    fn rounded_borders_and_outlines_corner_parity_1x_and_2x() {
+        let text = TextEngine::new();
+        let assert_corner_matches_edge =
+            |p: &Painter, edge_px: (u16, u16), corner_x: std::ops::Range<u16>, corner_y: std::ops::Range<u16>, label: &str| {
+                let edge_delta = 255 - at(p, edge_px.0, edge_px.1).r;
+                assert!(edge_delta > 0, "{label}: expected painted edge pixel, got 0");
+                let mut corner_max = 0u8;
+                let mut arc_hits = 0u32;
+                for y in corner_y {
+                    for x in corner_x.clone() {
+                        let d = 255 - at(p, x, y).r;
+                        corner_max = corner_max.max(d);
+                        if d >= edge_delta / 2 {
+                            arc_hits += 1;
+                        }
+                    }
+                }
+                assert!(
+                    corner_max <= edge_delta + 1 && corner_max >= edge_delta - 2,
+                    "{label}: corner peak {corner_max} diverged from edge {edge_delta}"
+                );
+                assert!(arc_hits >= 3, "{label}: expected continuous corner arc pixels, got {arc_hits}");
+            };
+
+        // 1. 44x22, borderWidth: 1.0, cornerRadius: 4.0 (ring-only + translucent chip) at 1x & 2x.
+        let mut ring = Quad::plain(
+            Rect {
+                x: 10.0,
+                y: 10.0,
+                width: 44.0,
+                height: 22.0,
+            },
+            Color::rgba(0.2, 0.4, 0.9, 0.15),
+        );
+        ring.background = None;
+        ring.border_color = Some(Color::rgba(0.0, 0.0, 0.0, 0.5));
+        ring.border_width = 1.0;
+        ring.corner_radius = 4.0;
+
+        let mut p1 = Painter::new(80, 50);
+        p1.draw(&[Command::Quad(ring.clone())], WHITE, &text);
+        assert_corner_matches_edge(&p1, (30, 10), 10..15, 10..15, "1x 44x22 r=4 bw=1 ring");
+
+        let mut p2 = Painter::new(140, 90);
+        p2.set_scale(2.0);
+        p2.draw(&[Command::Quad(ring.clone())], WHITE, &text);
+        assert_corner_matches_edge(&p2, (60, 20), 20..28, 20..28, "2x 44x22 r=4 bw=1 ring");
+
+        let mut chip = ring;
+        chip.background = Some(Color::rgba(0.2, 0.4, 0.9, 0.15));
+        chip.border_color = Some(Color::rgba(0.2, 0.4, 0.9, 0.5));
+        let mut p_chip = Painter::new(140, 90);
+        p_chip.set_scale(2.0);
+        p_chip.draw(&[Command::Quad(chip)], WHITE, &text);
+        assert_corner_matches_edge(&p_chip, (60, 20), 20..28, 20..28, "2x 44x22 r=4 bw=1 chip");
+
+        // 2. 80x34, borderWidth: 1.0, cornerRadius: 6.0 + focus outline (2.0w / 2.0 offset) at 1x & 2x.
+        let mut btn = Quad::plain(
+            Rect {
+                x: 10.0,
+                y: 10.0,
+                width: 80.0,
+                height: 34.0,
+            },
+            Color::rgb(0.95, 0.96, 0.98),
+        );
+        btn.border_color = Some(Color::rgb(0.7, 0.75, 0.82));
+        btn.border_width = 1.0;
+        btn.corner_radius = 6.0;
+        btn.outline = Some(crate::types::Outline {
+            width: 2.0,
+            offset: 2.0,
+            color: Color::rgb(0.15, 0.4, 0.9),
+        });
+
+        let mut p_btn_1x = Painter::new(120, 60);
+        p_btn_1x.draw(&[Command::Quad(btn.clone())], WHITE, &text);
+        assert_corner_matches_edge(&p_btn_1x, (40, 6), 6..16, 6..16, "1x 80x34 r=6 outline");
+
+        let mut p_btn_2x = Painter::new(220, 120);
+        p_btn_2x.set_scale(2.0);
+        p_btn_2x.draw(&[Command::Quad(btn)], WHITE, &text);
+        assert_corner_matches_edge(&p_btn_2x, (80, 14), 12..28, 12..28, "2x 80x34 r=6 outline");
+
+        // 3. 80x34, cornerRadius: 6.0 per-side borders (uniform color & multi-color) at 2x
+        // must paint full rounded corners rather than clipping them at tight (l, t) corners.
+        let mut ps = Quad::plain(
+            Rect {
+                x: 10.0,
+                y: 10.0,
+                width: 80.0,
+                height: 34.0,
+            },
+            Color::rgb(0.95, 0.96, 0.98),
+        );
+        ps.border_widths = Some(Edges {
+            top: 1.0,
+            right: 1.0,
+            bottom: 2.0,
+            left: 1.0,
+        });
+        ps.border_color = Some(Color::rgba(0.0, 0.0, 0.0, 0.5));
+        ps.corner_radius = 6.0;
+
+        let mut p_ps_uni = Painter::new(220, 120);
+        p_ps_uni.set_scale(2.0);
+        p_ps_uni.draw(&[Command::Quad(ps.clone())], WHITE, &text);
+        assert_corner_matches_edge(&p_ps_uni, (80, 20), 20..32, 20..32, "2x 80x34 r=6 per-side same color");
+
+        ps.border_colors = Some(BorderColors {
+            top: Some(Color::rgba(0.0, 0.0, 0.0, 0.5)),
+            right: Some(Color::rgba(0.0, 0.0, 0.0, 0.5)),
+            bottom: Some(Color::rgba(0.0, 0.0, 0.0, 0.8)),
+            left: Some(Color::rgba(0.0, 0.0, 0.0, 0.5)),
+        });
+        let mut p_ps_multi = Painter::new(220, 120);
+        p_ps_multi.set_scale(2.0);
+        p_ps_multi.draw(&[Command::Quad(ps)], WHITE, &text);
+        assert_corner_matches_edge(&p_ps_multi, (80, 20), 20..32, 20..32, "2x 80x34 r=6 per-side multi color");
+
+        // Top-only border on a rounded top tab (r=6, t=2, l/r/b=0) paints curved left/right caps.
+        let mut top_only = Quad::plain(
+            Rect {
+                x: 10.0,
+                y: 10.0,
+                width: 80.0,
+                height: 34.0,
+            },
+            Color::rgb(1.0, 1.0, 1.0),
+        );
+        top_only.border_widths = Some(Edges {
+            top: 2.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        });
+        top_only.border_colors = Some(BorderColors {
+            top: Some(Color::rgb(0.1, 0.4, 0.9)),
+            right: None,
+            bottom: None,
+            left: None,
+        });
+        top_only.corner_radii = Some(Corners {
+            top_left: 6.0,
+            top_right: 6.0,
+            bottom_right: 0.0,
+            bottom_left: 0.0,
+        });
+        let mut p_top_only = Painter::new(220, 120);
+        p_top_only.set_scale(2.0);
+        p_top_only.draw(&[Command::Quad(top_only)], WHITE, &text);
+        // Straight top border occupies y_2x = 20..24; curved corner caps extend down to y_2x = 32.
+        let has_left_cap = (25..31).any(|y| {
+            (20..30).any(|x| {
+                let c = at(&p_top_only, x, y);
+                c.b > 200 && c.r < 60
+            })
+        });
+        assert!(
+            has_left_cap,
+            "2x top-only rounded border missing curved left cap below straight top edge"
+        );
     }
 }
