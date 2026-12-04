@@ -3,7 +3,7 @@
 // A `static` condition and the argument of `old` may read anything and
 // call any function that changes nothing outside itself.
 
-import {HashMap, Set} from 'zena:collections';
+import {HashMap, HashSet} from 'zena:collections';
 import {div, sqrt} from 'zena:math';
 import {Memory} from 'zena:memory';
 
@@ -254,12 +254,29 @@ function ofPrism(prism: Prism): i32
   return 0;
 }
 
-// The standard library's collection interfaces promise that a lookup
-// changes nothing.
-function through(ages: Map<String, i32>, items: Array<i32>, seen: Set<i32>): i32
+// The standard library's map and set classes say that a lookup changes
+// nothing, and so does the `Array` interface of an index read.
+function through(ages: HashMap<String, i32>, items: Array<i32>, seen: HashSet<i32>): i32
   static requires (ages.has('a') && ages['a'] > 0 && ages.getOr('b', 1) > 0)
   static requires (items[0] >= 0 && items[0..1].length == 1 && items.contentEquals(items))
   static requires (seen.has(1) || seen[2])
+{
+  if (let (true, age) = ages.get('a')) {
+    return age;
+  }
+  return 0;
+}
+
+// `Map` makes no such promise: a map may count its lookups, or fill a
+// cache in one. A function that needs lookups to change nothing asks
+// for a stricter interface, which extends `Map` and says so.
+interface Lookups<K, V> extends Map<K, V> {
+  readonly get(key: K): inline (true, V) | inline (false, _);
+  readonly has(key: K): boolean;
+}
+
+function strict(ages: Lookups<String, i32>): i32
+  static requires (ages.has('a'))
 {
   if (let (true, age) = ages.get('a')) {
     return age;

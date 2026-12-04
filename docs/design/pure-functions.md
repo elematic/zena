@@ -276,6 +276,50 @@ parameter only to return it or store it in its result. Function types
 do not carry the promise in this design; see
 [Open questions](#open-questions).
 
+### Which interfaces promise
+
+A `readonly` member of an interface binds every class that implements
+it, for good. So the promise goes on an interface only where no
+implementation should ever want out of it.
+
+`Map` and `Set` do not make it (decided 2026-12-04). A map that counts
+its lookups, or that computes a value on the first `get` and keeps it,
+is a reasonable `Map`, and `readonly get` on the interface would rule
+it out. `Array` keeps the promise on its index read, its slice and
+`contentEquals`: methods that take an `Array` and read it, as
+`contentEquals` and `String.fromParts` do, could not be known to
+change nothing without it.
+
+What says a lookup changes nothing, then:
+
+- **The class.** `HashMap`, `OrderedMap`, `HashSet` and
+  `OrderedHashSet` declare their lookups `readonly`, which holds a
+  subclass to it too. A value held as the class is known.
+- **A stricter interface.** An interface that extends another can
+  restate a member as `readonly`. A function that needs the promise of
+  whatever it is handed takes that interface, and a class that
+  implements only the plain one cannot be passed to it. The error for
+  a counting map is then at the call that passes it.
+- A call through an interface that says nothing is an effect, as a
+  call of a function value is.
+
+Considered and turned down, for a call through an interface that makes
+no promise:
+
+- **Judge it by every class in the compilation that implements the
+  interface.** One counting map anywhere in a program would then make
+  every `static` condition and `readonly` body that looks a `Map` up
+  through the interface an error, far from the class that caused it.
+- **The same after reachability**, by the classes the program uses as
+  the interface. That leaves out a class that is loaded and not used.
+  It does not help the program that uses its counting map, which is
+  the one that wrote it. The answer would also differ between two
+  programs for one library function, and a library by itself has no
+  program to ask.
+
+A requirement written where it is needed, without a named interface,
+is under [Open questions](#open-questions).
+
 ### Across packages
 
 A function in another package is inferred like any other, from its
@@ -409,8 +453,10 @@ finer analysis could show there is none:
   `mutating`, and a field. Such a use reads what can change and
   changes nothing. A member used on a value of a type parameter is
   looked up on the parameter's bound, and a method called on an array
-  on the class that backs it. The standard library's `Array`, `Map`
-  and `Set` mark their lookups `readonly`.
+  on the class that backs it. In the standard library `Array` marks
+  its index read, its slice and `contentEquals` `readonly`; `Map` and
+  `Set` mark nothing, and their classes mark their lookups
+  ([Which interfaces promise](#which-interfaces-promise)).
 - The `to_string` intrinsic on a value of a type parameter, which
   calls a method the analysis cannot name. So a template literal that
   formats a value that is not a number, a `boolean` or a `String` is
@@ -649,6 +695,27 @@ it means.
 
 ## Open questions
 
+- **A requirement where it is needed.** A function that needs the
+  `get` of the map it is handed to change nothing has to name an
+  interface that says so, and only a class that implements that
+  interface can be passed. A requirement written at the use would
+  accept any value whose `get` is known to change nothing, a
+  `HashMap` among them, with no interface to name:
+  `map: Map<K, V> where (readonly get)`, say, or as a clause,
+  `requires (readonly map.get)`. It is a fact about the type of what
+  is passed and cannot be checked when the program runs, so the caller
+  shows it from the static type of its argument. A parameter is not
+  the only place it is needed: a field that holds the map, a result
+  and a type parameter's bound want it too, which is the case for
+  writing it in the type. Not decided (raised 2026-12-04).
+- **Data flow inside a package.** Which classes reach a value can be
+  worked out for a package by itself, taking whatever a client
+  supplies as unknown: a public function's parameter, a subclass of a
+  class that is not `final`, a type argument. A `HashMap` made inside
+  the package and handed to a helper typed `Map` is then known there,
+  and only a value from outside needs a requirement. That would make
+  "changes nothing" something a package's verification decides and
+  not the checker, for the cases that need it. Not designed.
 - **Widening freshness.** A verdict says that a function writes and
   not through which parameter, or whether what it stores came from
   module state. So one store of a shared value in a body's own object

@@ -1888,13 +1888,39 @@ a type parameter with `==`, and hashing one, change nothing, whatever
 class the values have. A member used on a value of a type parameter
 with a bound is the bound's.
 
-The standard library's collection interfaces say which of their members
-change nothing: an index read of an `Array`, its slice by a range and
-`contentEquals`; `[]`, `get`, `getOr`, `getOption` and `has` of a
-`Map`; `[]` and `has` of a `Set`. So `ages.has('a')` is allowed in a
-`static` condition for `ages: Map<String, i32>` as it is for a
-`HashMap`. A method that takes a function, such as `map` or `forEach`,
-is not one of them: what the function does is not known.
+In the standard library, the `Array` interface says that an index read,
+a slice by a range and `contentEquals` change nothing. `Map` and `Set`
+make no such promise: a map may count its lookups, or compute and keep
+a value in one. Their classes do: the lookups of `HashMap`,
+`OrderedMap`, `HashSet` and `OrderedHashSet` are declared `readonly`.
+So `ages.has('a')` is allowed in a `static` condition for
+`ages: HashMap<String, i32>`, and for `ages: Map<String, i32>` it is an
+error:
+
+```
+A 'static requires' condition cannot have effects: it calls 'has'
+through the interface 'Map', which does not declare 'has' 'readonly'.
+```
+
+A function that needs the lookups of whatever map it is handed to
+change nothing asks for an interface that says so. One that extends
+another can restate a member as `readonly`:
+
+```zena
+interface Lookups<K, V> extends Map<K, V> {
+  readonly get(key: K): inline (true, V) | inline (false, _);
+  readonly has(key: K): boolean;
+}
+
+function oldest(ages: Lookups<String, i32>): i32
+  static requires (ages.has('a'))
+{ ... }
+```
+
+A class that implements `Lookups` is held to the promise, and one that
+implements only `Map` is not. A method that takes a function, such as
+`map` or `forEach`, cannot promise it: what the function does is not
+known.
 
 Reading linear memory changes nothing. Writing it, or growing it, is an
 effect.
