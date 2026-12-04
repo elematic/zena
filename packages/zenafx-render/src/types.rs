@@ -995,6 +995,8 @@ pub struct HostEnv {
     pub prefers_reduced_motion: bool,
     #[cfg_attr(feature = "wasmtime", component(name = "prefers-high-contrast"))]
     pub prefers_high_contrast: bool,
+    #[cfg_attr(feature = "wasmtime", component(name = "is-mac"))]
+    pub is_mac: bool,
     #[cfg_attr(feature = "wasmtime", component(name = "text-scale"))]
     pub text_scale: f32,
 }
@@ -1005,6 +1007,7 @@ impl Default for HostEnv {
             prefers_dark: false,
             prefers_reduced_motion: false,
             prefers_high_contrast: false,
+            is_mac: cfg!(target_os = "macos"),
             text_scale: 1.0,
         }
     }

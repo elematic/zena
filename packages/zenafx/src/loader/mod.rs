@@ -734,6 +734,11 @@ impl GuestScene {
         result
     }
 
+    /// Current host environment facts from [`RenderCore`].
+    pub fn env(&self) -> crate::ui::types::HostEnv {
+        self.core.lock().unwrap().env()
+    }
+
     /// Update host environment facts (dark mode, reduced motion, contrast, text scale).
     pub fn set_env(&mut self, env: crate::ui::types::HostEnv) -> bool {
         let (changed, updates) = {

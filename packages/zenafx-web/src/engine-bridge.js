@@ -420,6 +420,7 @@ export class RenderEngine {
         env.prefersDark ? 1 : 0,
         env.prefersReducedMotion ? 1 : 0,
         env.prefersHighContrast ? 1 : 0,
+        env.isMac ? 1 : 0,
         env.textScale ?? 1.0,
       ) !== 0;
     const events = decodeCoreEvents(this.#readOutBytes());

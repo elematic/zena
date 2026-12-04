@@ -109,6 +109,8 @@ pub enum HostAttribute {
     PrefersHighContrast,
     #[component(name = "text-scale")]
     TextScale,
+    #[component(name = "is-mac")]
+    IsMac,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ComponentType, Lift, Lower)]

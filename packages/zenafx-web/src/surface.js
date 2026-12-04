@@ -362,6 +362,11 @@ export class ZenaFxCanvasSurface {
     if (!this.#runner || typeof window === 'undefined' || !window.matchMedia) {
       return;
     }
+    const platform =
+      typeof navigator !== 'undefined'
+        ? (navigator.userAgentData?.platform ?? navigator.platform ?? '')
+        : '';
+    const isMac = /mac/i.test(platform);
     const dark = window.matchMedia('(prefers-color-scheme: dark)');
     const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
     const contrast = window.matchMedia('(prefers-contrast: more)');
@@ -371,6 +376,7 @@ export class ZenaFxCanvasSurface {
         prefersDark: Boolean(dark.matches),
         prefersReducedMotion: Boolean(motion.matches),
         prefersHighContrast: Boolean(contrast.matches),
+        isMac,
         textScale: 1.0,
       });
       if (dirty) {
@@ -410,26 +416,35 @@ export class ZenaFxCanvasSurface {
   #syncCanvasSize() {
     const dpr = Math.max(1, window.devicePixelRatio || 1);
     const rect = this.#canvas.getBoundingClientRect();
-    const w = Math.max(1, Math.round(rect.width * dpr));
-    const h = Math.max(1, Math.round(rect.height * dpr));
-    if (this.#canvas.width !== w || this.#canvas.height !== h) {
-      this.#canvas.width = w;
-      this.#canvas.height = h;
+    const logicalW = Math.max(1, Math.round(rect.width));
+    const logicalH = Math.max(1, Math.round(rect.height));
+    const physW = Math.max(1, Math.round(logicalW * dpr));
+    const physH = Math.max(1, Math.round(logicalH * dpr));
+    if (this.#canvas.width !== physW || this.#canvas.height !== physH) {
+      this.#canvas.width = physW;
+      this.#canvas.height = physH;
     }
     this.#engine.setScale(dpr);
-    return {width: w, height: h, scale: dpr};
+    return {
+      width: logicalW,
+      height: logicalH,
+      physWidth: physW,
+      physHeight: physH,
+      scale: dpr,
+    };
   }
 
   #renderFrame() {
     if (this.#disposed) return;
-    const {width, height, scale} = this.#syncCanvasSize();
+    const {width, height, physWidth, physHeight, scale} =
+      this.#syncCanvasSize();
     const t0 = performance.now();
     const result = this.#runner
       ? this.#runner.frame(width, height, this.#background)
       : this.#engine.drawFrame(width, height, this.#background);
-    this.#presenter.present(this.#engine, result.width, result.height);
+    this.#presenter.present(this.#engine, physWidth, physHeight);
     this.#syncCursor();
-    this.#syncAria(scale);
+    this.#syncAria(1);
     const elapsedMs = performance.now() - t0;
     this.#frames += 1;
 
@@ -456,8 +471,8 @@ export class ZenaFxCanvasSurface {
     const rect = this.#canvas.getBoundingClientRect();
     const dpr = this.#canvas.width / Math.max(1, rect.width);
     return {
-      x: (event.clientX - rect.left) * dpr,
-      y: (event.clientY - rect.top) * dpr,
+      x: event.clientX - rect.left,
+      y: event.clientY - rect.top,
       dpr,
     };
   }
@@ -618,14 +633,15 @@ export class ZenaFxCanvasSurface {
       (e) => {
         if (!this.#runner) return;
         e.preventDefault();
-        const {x, y, dpr} = this.#canvasCoords(e);
+        const {x, y} = this.#canvasCoords(e);
+        const rect = this.#canvas.getBoundingClientRect();
         // DOM deltaMode: 0 = pixel, 1 = line (~48px), 2 = page
         const mult =
           e.deltaMode === 1
-            ? 48 * dpr
+            ? 48
             : e.deltaMode === 2
-              ? this.#canvas.height
-              : dpr;
+              ? Math.max(1, rect.height)
+              : 1;
         const dirty = this.#runner.pointer({
           type: 'wheel',
           x,

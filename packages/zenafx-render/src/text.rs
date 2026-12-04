@@ -1310,4 +1310,38 @@ mod tests {
         let (ws, we) = text.word_bounds(id, 5);
         assert_eq!((ws, we), (4, 9));
     }
+
+    #[test]
+    fn flow_parts_preserve_weight_italic_and_strikethrough() {
+        let mut text = TextEngine::new();
+        let plain = TextStyle::default();
+        let bold = TextStyle {
+            weight: 700,
+            ..TextStyle::default()
+        };
+        let italic = TextStyle {
+            italic: true,
+            ..TextStyle::default()
+        };
+        let strike = TextStyle {
+            decoration: TextDecoration::LineThrough,
+            ..TextStyle::default()
+        };
+        let id = text.register_parts(
+            &[
+                ("Plain ", &plain),
+                ("Strong ", &bold),
+                ("Emphasis ", &italic),
+                ("Deprecated", &strike),
+            ],
+            &Flow::default(),
+        );
+        let measured = text.measure_run(id, None);
+        assert!(measured.width > 0.0 && measured.height > 0.0);
+        let run = text.get(id).expect("flow run registered");
+        assert_eq!(run.decorations_of(0), (false, false));
+        assert_eq!(run.decorations_of(1), (false, false));
+        assert_eq!(run.decorations_of(2), (false, false));
+        assert_eq!(run.decorations_of(3), (false, true));
+    }
 }

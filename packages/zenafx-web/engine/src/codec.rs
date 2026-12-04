@@ -944,6 +944,7 @@ pub fn push_core_events(events: &[CoreEvent], out: &mut Vec<u8>) {
                 out.push(u8::from(env.prefers_dark));
                 out.push(u8::from(env.prefers_reduced_motion));
                 out.push(u8::from(env.prefers_high_contrast));
+                out.push(u8::from(env.is_mac));
                 out.extend_from_slice(&env.text_scale.to_le_bytes());
             }
             CoreEvent::OverlayDismissed(ev) => {

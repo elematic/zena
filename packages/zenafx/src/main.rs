@@ -33,11 +33,11 @@ enum Command {
         #[arg(short = 'o', long = "output", value_name = "PNG")]
         output: String,
 
-        /// Viewport width in physical pixels.
+        /// Viewport width in logical pixels (DIPs).
         #[arg(long, default_value_t = 1280)]
         width: u32,
 
-        /// Viewport height in physical pixels.
+        /// Viewport height in logical pixels (DIPs).
         #[arg(long, default_value_t = 800)]
         height: u32,
 
@@ -96,11 +96,11 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         port: u16,
 
-        /// Initial viewport width in physical pixels.
+        /// Initial viewport width in logical pixels (DIPs).
         #[arg(long, default_value_t = 1280)]
         width: u32,
 
-        /// Initial viewport height in physical pixels.
+        /// Initial viewport height in logical pixels (DIPs).
         #[arg(long, default_value_t = 800)]
         height: u32,
 
@@ -146,11 +146,11 @@ enum Command {
         /// The .wasm driver component speaking `zenafx:host/driver@0.1.0`.
         driver: String,
 
-        /// Initial viewport width in physical pixels.
+        /// Initial viewport width in logical pixels (DIPs).
         #[arg(long, default_value_t = 1280)]
         width: u32,
 
-        /// Initial viewport height in physical pixels.
+        /// Initial viewport height in logical pixels (DIPs).
         #[arg(long, default_value_t = 800)]
         height: u32,
 
