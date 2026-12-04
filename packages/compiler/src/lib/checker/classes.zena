@@ -2194,6 +2194,16 @@ function checkFieldInitializer(
       initType
     };
     fieldInfo.type = inferredType;
+    // A `var(#x) x` field is read from outside the class through a
+    // getter under its public name, which was registered before the
+    // type was known (#1496).
+    let getterName = "get#" + fieldName;
+    if (lookupField != fieldName && members.has(getterName)) {
+      let getter = members[getterName];
+      if (getter is MethodInfo) {
+        getter.type = new FunctionType(new Array<Type>(), inferredType);
+      }
+    }
   } else if (!isAssignableTo(ctx, initType, fieldType)) {
     ctx.error(
       "Type mismatch: field '" + displayMemberName(fieldName) + "' has type '" +
