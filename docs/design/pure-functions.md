@@ -708,14 +708,17 @@ it means.
   the only place it is needed: a field that holds the map, a result
   and a type parameter's bound want it too, which is the case for
   writing it in the type. Not decided (raised 2026-12-04).
+  [unit-analysis.md](./unit-analysis.md), "Requirements", places it
+  beside the two ways that exist.
 - **Data flow inside a package.** Which classes reach a value can be
   worked out for a package by itself, taking whatever a client
   supplies as unknown: a public function's parameter, a subclass of a
   class that is not `final`, a type argument. A `HashMap` made inside
   the package and handed to a helper typed `Map` is then known there,
-  and only a value from outside needs a requirement. That would make
-  "changes nothing" something a package's verification decides and
-  not the checker, for the cases that need it. Not designed.
+  and only a value from outside needs a requirement. That would move
+  part of the read-only rule from the checker to a stage that analyses
+  a package or a program as a whole.
+  [unit-analysis.md](./unit-analysis.md) proposes it. Not decided.
 - **Widening freshness.** A verdict says that a function writes and
   not through which parameter, or whether what it stores came from
   module state. So one store of a shared value in a body's own object
