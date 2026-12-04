@@ -475,7 +475,7 @@ a `LoweredBodySink` before any pass runs, with `IrBody.sources` filled
 in. A `gen` or `async` body is handed over before the split rewrites it,
 so `yield_` and `await_` are still there. Nothing is emitted.
 
-`IrSources` (`ir/ir.zena`) holds nine tables:
+`IrSources` (`ir/ir.zena`) holds ten tables:
 
 - `nodes`, by instruction: the innermost statement or expression being
   lowered when the instruction was made, a contract clause for its
@@ -562,6 +562,16 @@ so `yield_` and `await_` are still there. Nothing is emitted.
   not implement `I`. They span blocks, entered at the first and left
   at the last; the value is made before them, and only the result is
   read after them.
+
+- `recordReads`, in every compile for the verifier: each read of a
+  record's field (`IrRecordReadSite`), from `p.x`, a record pattern or
+  a destructuring. The record holds the field's name, the record value
+  (the record type's fat pointer, or a tuple's struct), the result, and
+  the first and last instructions of the read: the getter loaded from
+  the record type's dispatch and called, or a tuple's `struct_get`.
+  These are lowered alike in every program; the record says which
+  field they read. Records are immutable, so the result is the field's
+  value.
 
 Outside these records, two programs lower a body the same way except
 for the numbers they give string literals: a literal is a `const_i32`,

@@ -972,6 +972,36 @@ export final class IrTypeTestSite {
 }
 
 /**
+ * A read of a record's field (`IrSources.recordReads`): `entry.amount`,
+ * a record pattern's property, or a destructuring. Records are
+ * immutable, so the result is the field's value whenever it is read.
+ *
+ * Unlike the other records, this one marks nothing a program can lower
+ * differently: a read goes through the record type's dispatch in every
+ * program (docs/design/library-proofs.md, "For records"). It is there so
+ * the verifier knows which field the dispatch reads. The instructions
+ * from `first` to `last` are the read: the getter loaded from the
+ * dispatch's vtable and called, or a tuple's `struct_get`. `record` is
+ * made before them, and only `result` is read after them.
+ */
+export final class IrRecordReadSite {
+  /** The node lowering was working on: the member expression or the pattern. */
+  access: Node | null;
+  /** The field's name. */
+  key: String;
+  /** The record value, as the record type's fat pointer (or a tuple's struct). */
+  record: i32;
+  /** The field's value. */
+  result: i32;
+  /** The read's first instruction. */
+  first: i32;
+  /** The read's last instruction. */
+  last: i32;
+
+  new(this.access, this.key, this.record, this.result, this.first, this.last);
+}
+
+/**
  * Where a body's instructions and values come from in the source, for
  * the verifier. Lowering records it only while a `LoweredBodySink` is
  * listening (`WasmModule.loweredBodySink`), and no pass keeps it up to
@@ -1029,6 +1059,11 @@ export final class IrSources {
    * interface, in the order lowering made them.
    */
   typeTests = new Array<IrTypeTestSite>();
+  /**
+   * In every compile for the verifier, every read of a record's field,
+   * in the order lowering made them.
+   */
+  recordReads = new Array<IrRecordReadSite>();
 
   /** Records `node` for instruction `inst`, the next one made. */
   noteInstruction(inst: i32, node: Node | null): void {

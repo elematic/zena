@@ -6,9 +6,11 @@ Status: **Partly built.** A package is checked on each of its targets
 the open operations, member reads and writes (`IrSources.members`),
 calls of class methods, `hashCode` among them (`IrSources.calls`),
 `==` on class values (`IrSources.equalities`) and type tests against
-an interface (`IrSources.typeTests`) are recorded. Record reads and
-the operations on a type parameter are not, and neither are stand-in
-type arguments, so the ZIR the verifier reads
+an interface (`IrSources.typeTests`) are recorded. A record's field
+read lowers alike in every program, and is recorded so the verifier
+knows the field (`IrSources.recordReads`). The operations on a type
+parameter are not recorded, and stand-in type arguments are not
+built, so the ZIR the verifier reads
 (`compileForVerification`, [ir.md](./ir.md) §4.2) still depends on the
 program in those ways. Of reachability summaries, the part #1312 made
 is built.
@@ -221,7 +223,7 @@ it is.
 | call an open method of a value of an open class, or a method through an open interface | `IrCallSite`, for a class method                | a call known by the clauses and the write bound (`readonly`) of the declaration the call names            |
 | `==` or `hashCode` on a value of an open class or of type `T`                          | `IrEqualitySite`, `IrCallSite`; not yet for `T` | a call of the `operator ==` or `hashCode` of the value's class, or identity when that class declares none |
 | `is` and `as` against an interface, or involving `T`                                   | `IrTypeTestSite`; not yet for `T`               | a test of the value's class                                                                               |
-| read a field of a record through a wider record type                                   | not yet                                         | the field's value                                                                                         |
+| read a field of a record through a wider record type                                   | `IrRecordReadSite`, though lowered alike        | the field's value                                                                                         |
 | `toString`, a template literal or `match` on a value of type `T`                       | not yet                                         | as its declaration says, or nothing known                                                                 |
 
 Each operation's meaning is written once, in [ir.md](./ir.md), when it
@@ -329,6 +331,20 @@ For type tests against an interface:
   choice and both forms.
 - A type test against a class is a `ref.test` of the class's struct,
   which no class a client adds can change.
+
+For records:
+
+- A field read through a record type, `entry.amount` on an
+  `{amount: i32}`, goes through that type's dispatch in every program:
+  the value as the type's fat pointer, and a call of the getter its
+  vtable holds for the field (`recordDispatchRead`). The dispatch is
+  found by the type's own shape (`findRecordDispatch`), not by the
+  shapes that reach it, and the value of a wider record is packed into
+  it where it is passed. So the read lowers alike whichever shapes a
+  program passes; the test that compares a body across programs passes
+  it a record of a third shape. Each read is recorded all the same
+  (`IrSources.recordReads`), in every compile for the verifier, so
+  that the verifier knows which field the dispatch reads.
 
 Not checked yet: anything else lowering decides from a class never
 being constructed in the program.
