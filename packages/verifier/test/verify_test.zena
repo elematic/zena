@@ -631,10 +631,56 @@ export let tests = suite('zena-lang:verifier', () => {
     equal(twice.length, 4);
     isTrue(twice[2].verdict == Verdict.Proved);
     isTrue(twice[3].verdict == Verdict.NotProved);
+    // The function made the slot, and the calls before say what it
+    // holds: every run breaks the rule, so each is a fault.
+    isTrue(whileLent[3].canFail);
+    isTrue(twice[3].canFail);
     // Nothing is known of a slot the function was handed.
     let another = callResults(verifier, 'takesFromAnother');
     equal(another.length, 1);
     isTrue(another[0].verdict == Verdict.NotProved);
+    isFalse(another[0].canFail);
+  });
+
+  test('a failure that no unknown value avoids is a real one', async () => {
+    let verifier = await verified('fields.zena');
+    // The object is the function's own, and its field holds what the
+    // constructor was given, whatever the solver chose for the rest.
+    let made = resultFor(verifier, 'freshWrong');
+    isTrue(made.verdict == Verdict.NotProved);
+    isTrue(made.canFail);
+    // There is no argument to name: every call fails.
+    equal(
+      made.describe(),
+      "freshWrong: 'ensures (result == 4)' is not proved. It always fails, where result = 3.",
+    );
+    // The same after a call, by what the callee ensures.
+    isTrue(resultFor(verifier, 'steppedWrong').canFail);
+    // And for a callee's precondition: the first call is proved, and the
+    // second, of a counter the first left at its limit, always fails.
+    let calls = callResults(verifier, 'overTheLimit');
+    equal(calls.length, 2);
+    isTrue(calls[0].verdict == Verdict.Proved);
+    isTrue(calls[1].canFail);
+    isTrue(
+      calls[1].describe().endsWith(
+        "'requires (this.count < this.limit)' is not proved. It always fails."
+      )
+    );
+    // What a constructor's body leaves in a field is not known, so the
+    // failure rests on a value the solver chose.
+    isFalse(resultFor(verifier, 'doubledValue').canFail);
+  });
+
+  test('what a later call ensures is not used to call a failure real', async () => {
+    let verifier = await verified('calls.zena');
+    // `refusesPositive` ensures its argument is not positive, which is
+    // true of the runs that get past it. The precondition before it
+    // fails for such a number, and holds in a run that stops later.
+    let calls = callResults(verifier, 'stopsLater');
+    equal(calls.length, 1);
+    isTrue(calls[0].verdict == Verdict.NotProved);
+    isFalse(calls[0].isExact);
   });
 
   test('a member of a class a client can extend is read as an unknown', async () => {

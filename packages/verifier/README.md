@@ -90,7 +90,11 @@ What it calls a fault depends on the clause:
   nothing relies on it unless it is proved. Either is a fault when the
   verifier shows that it fails: there are arguments, allowed by the
   function's `requires` clauses, with which the program stops at the
-  check, or would in a build that runs it. The report gives them.
+  check, or would in a build that runs it. The report gives them. A
+  failure that needs a particular value of something the verifier does
+  not know, such as what an object the function was handed holds or
+  what a call returns, shows nothing: the clause has to fail whatever
+  those are.
 - **A `static` clause** is never checked, so it is a fault unless it is
   proved, also when the verifier fails to prove it only for want of
   knowing something. A `static requires` is the exception inside its
@@ -244,6 +248,29 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
 - **A new object's fields are what the constructor's declaration gives
   them.** After `new Counter(3, 10)` the count is 3 and the limit 10,
   since the constructor is declared `new(this.count, this.limit);`.
+- **A failure about an object the function made is a fault.** What such
+  an object holds is known, from its constructor and from what the
+  calls on it ensure, so no value the verifier lacks can change the
+  outcome:
+
+  ```zena
+  export function stepped(): i32
+    ensures (result == 3)
+  {
+    let counter = new Counter(3, 10);
+    counter.increment();
+    return counter.count;
+  }
+  ```
+
+  ```
+  stepped: 'ensures (result == 3)' is not proved. It always fails, where result = 4.
+  ```
+
+  A call that breaks its callee's `requires` on such an object is a
+  fault in the same way: a second `increment()` of a counter made at
+  its limit, or a resource taken back twice.
+
 - **What a field holds when the function is called is unknown.** So
   `ensures (result > this.count)` on `return this.count + 1` is not
   proved, since the count may be the largest `i32`. The report is not a
