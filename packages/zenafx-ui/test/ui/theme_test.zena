@@ -22,6 +22,7 @@ import {
   borderColorProp,
   borderWidthProp,
   cornerRadiusProp,
+  createSystemTheme,
   full,
   gapProp,
   pct,
@@ -750,9 +751,101 @@ final class SystemThemeHarness extends View {
   }
 }
 
+final class CustomSystemThemeHarness extends View {
+  @signal var usePurple: boolean = true;
+  #customSys = createSystemTheme({ accent: purple, density: Density.Compact });
+  #defaultSys = createSystemTheme({ density: Density.Compact });
+
+  build(): TemplateInstance {
+    return @ui ThemeProvider {
+      theme: $(if (this.usePurple) this.#customSys else this.#defaultSys),
+      style: fullColumnStyle,
+
+      Box {
+        style: bodyStyle,
+
+        Box {
+          style: accentSolid,
+
+          Text('Custom Accent') { style: accentSolidText }
+        }
+        Box {
+          style: densityGapRowStyle,
+
+          Text('Gap A') { style: primaryTextStyle }
+          Text('Gap B') { style: primaryTextStyle }
+        }
+      }
+    };
+  }
+}
+
 let tests = suite(
   'design system ThemeProvider and swatch board',
   () => {
+    test(
+      'createSystemTheme preserves custom accent and density across HostEnv changes',
+      async () => {
+        let view = new CustomSystemThemeHarness();
+        let host = await TestHost.mount(
+          view,
+          { width: 480 as u32, height: 200 as u32 }
+        );
+
+        let a = host.getByText('Gap A', true);
+        let b = host.getByText('Gap B', true);
+        let compactGap = b.x - (a.x + a.width);
+        isTrue(
+          compactGap > 5.5 && compactGap < 6.5,
+          `expected compact gap ~6px from createSystemTheme, got ${compactGap}`
+        );
+
+        let purpleLight = host.inspectJson();
+
+        // Confirm custom purple accent differs from default blue system theme
+        view.usePurple = false;
+        await host.settle();
+        isFalse(
+          host.inspectJson() == purpleLight,
+          'createSystemTheme with purple accent must differ from default blue accent'
+        );
+        view.usePurple = true;
+        await host.settle();
+
+        // Dark mode must switch purple system theme to dark palette
+        host.setEnv(true, false, false, 1.0 as f32);
+        await host.settle();
+        let purpleDark = host.inspectJson();
+        isFalse(
+          purpleLight == purpleDark,
+          'createSystemTheme({ accent: purple, density: Compact }) must switch on prefersDark=true'
+        );
+
+        // Switching back to light restores light palette
+        host.setEnv(false, false, false, 1.0 as f32);
+        await host.settle();
+        let backToLight = host.inspectJson();
+        isTrue(
+          backToLight == purpleLight,
+          'createSystemTheme must return to light palette when prefersDark resets to false'
+        );
+
+        // High-contrast light & dark rules adapt as well
+        host.setEnv(false, false, true, 1.0 as f32);
+        await host.settle();
+        let hcLight = host.inspectJson();
+        isFalse(hcLight == purpleLight);
+
+        host.setEnv(true, false, true, 1.0 as f32);
+        await host.settle();
+        let hcDark = host.inspectJson();
+        isFalse(hcDark == purpleDark);
+        isFalse(hcDark == hcLight);
+
+        host.unmount();
+      }
+    );
+
     test(
       'systemTheme adapts reactively to HostEnv and platformAccentColor',
       async () => {

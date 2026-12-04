@@ -1505,6 +1505,13 @@ fn scale_mark_traversal_metrics_and_forced_states() {
         .expect("viewport node metrics");
     assert!((vp_m.visual_bounds.width - 160.0).abs() < 1e-3);
     assert!((vp_m.visual_bounds.height - 64.0).abs() < 1e-3);
+    assert!((vp_m.scale - 2.0).abs() < 1e-3);
+
+    let label_m = rt
+        .logical_node_metrics(label_lid, None)
+        .unwrap()
+        .expect("descendant text node metrics");
+    assert!((label_m.scale - 2.0).abs() < 1e-3);
 
     let tm = rt
         .logical_text_metrics(label_lid)
@@ -1513,7 +1520,7 @@ fn scale_mark_traversal_metrics_and_forced_states() {
     assert!(tm.width > 0.0 && tm.height > 0.0 && tm.ascent > 0.0 && tm.cap_height > 0.0);
     assert!(rt.logical_text_metrics(target_lid).unwrap().is_none());
 
-    // Forced pseudo-state (`hovered`) + `BuiltinProperty::Scale` via stylesheet
+    // Forced pseudo-state (`hovered`) + `BuiltinProperty::{Scale,PaddingLeft,Width}` via stylesheet
     rt.define_stylesheet(StylesheetDef {
         id: 77,
         conditions: vec![Condition::Flag(StyleKey::Host(HostAttribute::Hovered))],
@@ -1529,6 +1536,14 @@ fn scale_mark_traversal_metrics_and_forced_states() {
                         StyleKey::Builtin(BuiltinProperty::Scale),
                         StyleValue::Number(1.25),
                     ),
+                    decl(
+                        StyleKey::Builtin(BuiltinProperty::PaddingLeft),
+                        StyleValue::Number(12.0),
+                    ),
+                    decl(
+                        StyleKey::Builtin(BuiltinProperty::Width),
+                        StyleValue::Length(Length::Px(104.0)),
+                    ),
                 ],
             },
         ],
@@ -1538,6 +1553,14 @@ fn scale_mark_traversal_metrics_and_forced_states() {
     assert!(rt
         .set_forced_states(root, 0, Some(true), None, None, true)
         .unwrap());
+    // Immediately after mutating width/padding/scale and BEFORE calling rt.draw(area),
+    // logical_node_metrics must flush ensure_layout and return updated bounds + scale.
+    let immediate = rt.logical_node_metrics(target_lid, None).unwrap().unwrap();
+    assert!((immediate.scale - 2.5).abs() < 1e-3);
+    assert!((immediate.padding.left - 12.0).abs() < 1e-3);
+    assert!((immediate.bounds.width - 104.0).abs() < 1e-3);
+    assert!((immediate.visual_bounds.width - 260.0).abs() < 1e-3);
+
     let qs = quads(&rt.draw(area).unwrap());
     assert!(qs.iter().any(|q| q.background == Some(color(0.9, 0.1, 0.1))));
     let scaled_again = rt.logical_node_metrics(target_lid, None).unwrap().unwrap();
