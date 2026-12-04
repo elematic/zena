@@ -111,6 +111,8 @@ pub enum HostAttribute {
     TextScale,
     #[component(name = "is-mac")]
     IsMac,
+    #[component(name = "focus-visible")]
+    FocusVisible,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ComponentType, Lift, Lower)]

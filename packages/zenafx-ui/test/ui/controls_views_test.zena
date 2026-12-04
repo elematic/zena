@@ -573,6 +573,56 @@ let textNumericTests = suite(
         host.unmount();
       }
     );
+
+    test(
+      'empty TextInput click activates editing immediately and TextArea keeps border-only focus',
+      async () => {
+        var inputVal = '';
+        var areaVal = '';
+        let emptyInput = new TextInput(
+          '',
+          'Empty field',
+          (v) => {
+            inputVal = v;
+          }
+        );
+        let root = new WrapView(
+          () => @ui Box {
+            style: pageStyle,
+
+            $(emptyInput)
+            TextArea {
+              value: '',
+              placeholder: 'Notes...',
+              onChange: (v) => {
+                areaVal = v;
+              }
+            }
+          }
+        );
+        let host = await TestHost.mount(
+          root,
+          { width: 480 as u32, height: 280 as u32 }
+        );
+
+        let boxes = host.findRole('textbox');
+        isTrue(boxes.length >= 2);
+        await host.clickRect(boxes[0]);
+        await host.settle();
+        isTrue(host.inspectJson().contains('"focused":true'));
+        await host.typeText('hello');
+        await host.settle();
+        equal(inputVal, 'hello');
+
+        await host.clickRect(boxes[1]);
+        await host.settle();
+        await host.typeText('world');
+        await host.settle();
+        equal(areaVal, 'world');
+
+        host.unmount();
+      }
+    );
   }
 );
 
@@ -1030,6 +1080,80 @@ let selectionRangeTests = suite(
         await host.settle();
         isFalse(combo.open);
         equal(comboVal, 'ak');
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'Dark Select hover contrasts with overlay surface and preserves selected + hovered highlight',
+      async () => {
+        var selVal = 'apple';
+        let select = new Dropdown(
+          [
+            { value: 'apple', label: 'Apple' },
+            { value: 'banana', label: 'Banana' }
+          ],
+          'apple',
+          'Pick fruit...',
+          (v) => {
+            selVal = v;
+          },
+          ControlSize.Md,
+          false,
+          false,
+          'Dark fruit select',
+          null,
+          darkTheme
+        );
+        let root = new WrapView(
+          () => @ui Box {
+            style: Style { ...pageStyle, gap: 16.0 },
+
+            $(select)
+          }
+        );
+        let host = await TestHost.mount(
+          root,
+          { width: 420 as u32, height: 320 as u32 }
+        );
+        host.setEnv(true, false, false, 1.0 as f32, none);
+        await host.settle();
+
+        let trig = host.getByRole('combobox');
+        await host.clickRect(trig);
+        await host.settle();
+        isTrue(select.open);
+
+        // Hover unselected option ("Banana"): background must change to Dark itemBgHover (#383c44),
+        // distinct from Dark surfaceOverlay (#25282e).
+        let banana = host.getByText('Banana', true);
+        await host.move(
+          banana.x + banana.width / 2.0,
+          banana.y + banana.height / 2.0
+        );
+        await host.settle();
+        let hoverJson = host.inspectJson();
+        isTrue(
+          hoverJson.contains('"background":"#383c44"'),
+          `expected Dark itemBgHover #383c44 on hovered row: ${hoverJson}`
+        );
+
+        // Hover selected option ("Apple"): must NOT overwrite selected highlight with neutral #383c44.
+        let appleOpt = host.findText('Apple', true);
+        isTrue(appleOpt.length >= 2);
+        let popupApple = appleOpt[appleOpt.length - 1];
+        await host.move(
+          popupApple.x + popupApple.width / 2.0,
+          popupApple.y + popupApple.height / 2.0
+        );
+        await host.settle();
+        let selectedHoverJson = host.inspectJson();
+        isFalse(
+          selectedHoverJson.contains('"background":"#383c44"'),
+          `selected + hovered row must keep accent active fill rather than neutral hover #383c44: ${selectedHoverJson}`
+        );
+        equal(selVal, 'apple');
 
         host.unmount();
       }

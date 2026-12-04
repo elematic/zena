@@ -392,15 +392,15 @@ pub extern "C" fn core_capture_pointer(handle: u32, has_id: u32, id: u32) -> u32
     .unwrap_or(0)
 }
 
-/// `zenafx:core/render.focus(option<id>)`.
-/// Encodes resulting `CoreEvent`s into `out_buf` and returns whether `core.dirty` is set.
+/// `zenafx:core/render.focus(option<id>) -> bool`.
+/// Encodes resulting `CoreEvent`s into `out_buf` and returns bit 0=`dirty`, bit 1=`focus_visible`.
 #[unsafe(no_mangle)]
 pub extern "C" fn core_focus(handle: u32, has_id: u32, id: u32) -> u32 {
     let target = if has_id != 0 { Some(id) } else { None };
     with_engine(handle, |eng| {
         let events = eng.core.focus(target);
         codec::encode_core_events(&events, &mut eng.out_buf);
-        u32::from(eng.core.dirty)
+        u32::from(eng.core.dirty) | (u32::from(eng.core.focus_visible()) << 1)
     })
     .unwrap_or(0)
 }

@@ -337,14 +337,17 @@ export class RenderEngine {
   }
 
   coreFocus(renderId) {
-    const dirty =
-      this.#exports.core_focus(
-        this.#handle,
-        renderId !== null ? 1 : 0,
-        renderId ?? 0,
-      ) !== 0;
+    const flags = this.#exports.core_focus(
+      this.#handle,
+      renderId !== null ? 1 : 0,
+      renderId ?? 0,
+    );
     const events = decodeCoreEvents(this.#readOutBytes());
-    return {events, dirty};
+    return {
+      events,
+      dirty: (flags & 1) !== 0,
+      focusVisible: (flags & 2) !== 0,
+    };
   }
 
   coreHitTest(x, y) {

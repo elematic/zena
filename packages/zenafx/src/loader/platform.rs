@@ -288,8 +288,9 @@ pub fn add_core_to_linker(linker: &mut Linker<CoreHostState>) -> Result<()> {
     render.func_wrap(
         "focus",
         |caller: StoreContextMut<'_, CoreHostState>, (id,): (Option<u32>,)| {
-            let _ = caller.data().core.lock().unwrap().focus(id);
-            Ok(())
+            let mut core = caller.data().core.lock().unwrap();
+            let _ = core.focus(id);
+            Ok((core.focus_visible(),))
         },
     )?;
     render.func_wrap(

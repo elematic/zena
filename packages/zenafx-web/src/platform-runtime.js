@@ -147,7 +147,8 @@ export class PlatformModule {
         engine.coreCapturePointer(hasId !== 0 ? rid : null);
       },
       focus: (hasId, rid) => {
-        engine.coreFocus(hasId !== 0 ? rid : null);
+        const res = engine.coreFocus(hasId !== 0 ? rid : null);
+        return res.focusVisible ? 1 : 0;
       },
       'create-image': (bytesPtr, bytesLen, retptr) => {
         const slice =

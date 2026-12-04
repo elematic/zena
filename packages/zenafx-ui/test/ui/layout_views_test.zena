@@ -219,6 +219,7 @@ final class TabsHarness extends View {
   @signal var activeId: String = 'doc1';
   @signal var items: Array<TabItem>;
   closedIds = new GrowableArray<String>();
+  selectedIds = new GrowableArray<String>();
   tab1 = new StatefulCounterTab('One');
   tab2 = new StatefulCounterTab('Two');
   tab3 = new StatefulCounterTab('Three');
@@ -244,6 +245,7 @@ final class TabsHarness extends View {
           activeId: $(this.activeId),
           variant: TabVariant.Document,
           onSelect: (id) => {
+            this.selectedIds.push(id);
             this.activeId = id;
           },
           onClose: (id) => {
@@ -921,9 +923,34 @@ export let layoutStructuralTests = suite(
         await host.settle();
         equal(view.activeId, 'doc1', `tabs Home activeId=${view.activeId}`);
 
-        // Click close button for main.zena
+        // Re-clicking active tab keeps it focused without breaking selection.
+        await host.clickText('main.zena', true);
+        await host.settle();
+        equal(view.activeId, 'doc1');
+
+        // Closing inactive doc2 must stop propagation and NOT activate doc2.
+        let beforeCloseSelectCount = view.selectedIds.length;
+        var seenTop = 0;
+        var closedDoc2 = false;
+        for (let b in host.findRole('button')) {
+          if (b.y < 50.0) {
+            if (seenTop == 1) {
+              await host.clickRect(b);
+              closedDoc2 = true;
+              break;
+            }
+            seenTop += 1;
+          }
+        }
+        isTrue(closedDoc2, 'tabs second close button exists');
+        await host.settle();
+        equal(view.closedIds.length, 1);
+        equal(view.closedIds[0], 'doc2');
+        equal(view.activeId, 'doc1');
+        equal(view.selectedIds.length, beforeCloseSelectCount);
+
+        // Now close active main.zena (doc1) -> active moves to readme.md (doc3).
         let buttons = host.findRole('button');
-        isTrue(buttons.length >= 2, 'tabs close buttons exist');
         var clickedY: f32 = -1.0;
         var clickedW: f32 = -1.0;
         for (let b in buttons) {
@@ -937,17 +964,17 @@ export let layoutStructuralTests = suite(
         await host.settle();
         equal(
           view.closedIds.length,
-          1,
+          2,
           `tabs closedIds.length=${view.closedIds.length} btns=${buttons.length} clickedY=${clickedY as i32} clickedW=${clickedW as i32}`
         );
         equal(
-          view.closedIds[0],
+          view.closedIds[1],
           'doc1',
-          `tabs closedIds[0]=${view.closedIds[0]}`
+          `tabs closedIds[1]=${view.closedIds[1]}`
         );
         equal(
           view.activeId,
-          'doc2',
+          'doc3',
           `tabs afterClose activeId=${view.activeId}`
         );
 

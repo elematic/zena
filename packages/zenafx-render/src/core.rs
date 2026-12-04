@@ -210,6 +210,8 @@ wasmtime::component::flags! {
         const SIZE;
         #[component(name = "scroll")]
         const SCROLL;
+        #[component(name = "focus-visible")]
+        const FOCUS_VISIBLE;
     }
 }
 
@@ -225,6 +227,7 @@ impl WatchFlags {
     pub const FOCUSED: Self = Self(1 << 2);
     pub const SIZE: Self = Self(1 << 3);
     pub const SCROLL: Self = Self(1 << 4);
+    pub const FOCUS_VISIBLE: Self = Self(1 << 5);
 
     pub const fn empty() -> Self {
         Self(0)
@@ -507,6 +510,8 @@ pub enum CoreEvent {
     EnvChanged(HostEnv),
     #[cfg_attr(feature = "wasmtime", component(name = "overlay-dismissed"))]
     OverlayDismissed(OverlayDismiss),
+    #[cfg_attr(feature = "wasmtime", component(name = "focus-visible"))]
+    FocusVisible(bool),
 }
 
 /// Outcome of processing a pointer input in [`RenderCore`].
@@ -665,6 +670,8 @@ pub struct RenderCore {
     pressed: Option<u32>,
     captured: Option<u32>,
     focused: Option<u32>,
+    focus_visible: bool,
+    last_input_was_pointer: bool,
     pointer: (f32, f32),
     inside: bool,
     last_available: Option<Size>,
@@ -1665,7 +1672,7 @@ impl RenderCore {
             self.captured = None;
         }
         if self.focused == Some(gone) {
-            self.set_focus(None);
+            self.set_focus_state(None, false);
         }
         if self
             .selection
@@ -1987,11 +1994,23 @@ impl RenderCore {
             if opacity <= 0.0 {
                 continue;
             }
-            if clip.is_some_and(|c| !overlaps(c.rect, vrect)) {
+            let node = &self.nodes[&id];
+            // Keep zero-width empty editable text nodes eligible for painting so
+            // their caret quad is not culled inside `Overflow::Hidden` containers.
+            let cull_rect = if node.editable || !node.carets.is_empty() {
+                Rect {
+                    x: vrect.x,
+                    y: vrect.y,
+                    width: vrect.width.max(CARET_WIDTH * xf.scale),
+                    height: vrect.height.max(xf.scale),
+                }
+            } else {
+                vrect
+            };
+            if clip.is_some_and(|c| !overlaps(c.rect, cull_rect)) {
                 continue;
             }
             *visible_nodes += 1;
-            let node = &self.nodes[&id];
             let mut drawn: Vec<Command> = Vec::new();
             match &node.style {
                 NodeStyle::Fill(style) => {
@@ -2619,9 +2638,12 @@ impl RenderCore {
                 }
                 if button == 0 {
                     if down {
+                        self.last_input_was_pointer = true;
                         self.set_press(target);
                         let focus_target = self.nearest_focusable(target);
-                        self.set_focus(focus_target);
+                        let editable =
+                            focus_target.is_some_and(|f| self.editable_in(f).is_some());
+                        self.set_focus_state(focus_target, editable);
                     } else {
                         self.set_press(None);
                         if self.captured.is_some() {
@@ -2691,13 +2713,20 @@ impl RenderCore {
         }
     }
 
+    pub fn focus_visible(&self) -> bool {
+        self.focus_visible
+    }
+
     pub fn focus(&mut self, id: Option<u32>) -> Vec<CoreEvent> {
         let valid = id.filter(|i| self.nodes.get(i).is_some_and(|n| n.focusable));
-        self.set_focus(valid);
+        let editable = valid.is_some_and(|f| self.editable_in(f).is_some());
+        let visible = valid.is_some() && (!self.last_input_was_pointer || editable);
+        self.set_focus_state(valid, visible);
         self.take_events()
     }
 
     pub fn move_focus(&mut self, backwards: bool) -> Vec<CoreEvent> {
+        self.last_input_was_pointer = false;
         let order = self.focus_order();
         if order.is_empty() {
             return Vec::new();
@@ -2714,7 +2743,7 @@ impl RenderCore {
             None if backwards => order[order.len() - 1],
             None => order[0],
         };
-        self.set_focus(Some(next));
+        self.set_focus_state(Some(next), true);
         self.take_events()
     }
 
@@ -2722,15 +2751,46 @@ impl RenderCore {
         // Modifier key events report modifiers as they were before the key,
         // so the key's own down/up state determines that modifier's new state.
         let mut m = key.modifiers;
-        match key.key.as_str() {
-            "Shift" => m.shift = key.down,
-            "Control" => m.control = key.down,
-            "Alt" => m.alt = key.down,
-            "Meta" | "Super" => m.meta = key.down,
-            _ => {}
-        }
+        let is_modifier = match key.key.as_str() {
+            "Shift" => {
+                m.shift = key.down;
+                true
+            }
+            "Control" => {
+                m.control = key.down;
+                true
+            }
+            "Alt" => {
+                m.alt = key.down;
+                true
+            }
+            "Meta" | "Super" => {
+                m.meta = key.down;
+                true
+            }
+            _ => false,
+        };
         self.modifiers = m;
         self.shift = m.shift;
+        if key.down && !is_modifier {
+            self.last_input_was_pointer = false;
+            if matches!(
+                key.key.as_str(),
+                "Tab"
+                    | "ArrowLeft"
+                    | "ArrowRight"
+                    | "ArrowUp"
+                    | "ArrowDown"
+                    | "Home"
+                    | "End"
+                    | "PageUp"
+                    | "PageDown"
+            ) && self.focused.is_some()
+                && !self.focus_visible
+            {
+                self.set_focus_state(self.focused, true);
+            }
+        }
         if key.down && key.key == "Escape" {
             for (ov_id, spec) in self.sorted_overlays().into_iter().rev() {
                 if spec.dismiss_on_escape {
@@ -3076,38 +3136,49 @@ impl RenderCore {
         }
     }
 
-    fn set_focus(&mut self, next: Option<u32>) {
-        if self.focused == next {
+    fn set_focus_state(&mut self, next: Option<u32>, visible: bool) {
+        let next_vis = next.is_some() && visible;
+        if self.focused == next && self.focus_visible == next_vis {
             return;
         }
         let old = self.focused;
+        let old_vis = self.focus_visible;
         self.focused = next;
-        if next.is_some() {
-            self.reveal_focus = true;
-            self.dirty = true;
+        self.focus_visible = next_vis;
+        if old != next {
+            if next.is_some() {
+                self.reveal_focus = true;
+                self.dirty = true;
+            }
+            // Focusing a field whose selection is elsewhere moves the caret to the
+            // end of its editable text.
+            if let Some(f) = next
+                && let Some(field) = self.editable_in(f)
+                && self.selection.is_none_or(|s| s.focus.node != field)
+            {
+                let end = self.length_of(field);
+                self.set_selection(Some(Selected {
+                    anchor: Place {
+                        node: field,
+                        index: end,
+                    },
+                    focus: Place {
+                        node: field,
+                        index: end,
+                    },
+                }));
+                self.reveal = true;
+                self.dirty = true;
+            }
+            if self.watched_on_either_path(old, next, WatchFlags::FOCUSED) {
+                self.pending_events.push(CoreEvent::FocusTarget(next));
+            }
         }
-        // Focusing a field whose selection is elsewhere moves the caret to the
-        // end of its editable text.
-        if let Some(f) = next
-            && let Some(field) = self.editable_in(f)
-            && self.selection.is_none_or(|s| s.focus.node != field)
+        if old_vis != next_vis
+            && (self.watched_on_either_path(old, next, WatchFlags::FOCUS_VISIBLE)
+                || self.path_watches(self.focused, WatchFlags::FOCUS_VISIBLE))
         {
-            let end = self.length_of(field);
-            self.set_selection(Some(Selected {
-                anchor: Place {
-                    node: field,
-                    index: end,
-                },
-                focus: Place {
-                    node: field,
-                    index: end,
-                },
-            }));
-            self.reveal = true;
-            self.dirty = true;
-        }
-        if self.watched_on_either_path(old, next, WatchFlags::FOCUSED) {
-            self.pending_events.push(CoreEvent::FocusTarget(next));
+            self.pending_events.push(CoreEvent::FocusVisible(next_vis));
         }
     }
 
@@ -5898,5 +5969,217 @@ mod tests {
         assert!(tm.baseline > 6.0, "expected baseline offset by top padding: {tm:?}");
         assert!((tm.first_line_x - 10.0).abs() < 0.1);
         assert!(tm.ascent > 0.0 && tm.descent > 0.0 && tm.cap_height > 0.0 && tm.x_height > 0.0);
+    }
+
+    #[test]
+    fn focus_visible_tracks_pointer_vs_keyboard_modality() {
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        let focusable_box = |x_pos| RenderNodeDef {
+            own_box: OwnBox {
+                width: Length::Px(80.0),
+                height: Length::Px(32.0),
+                position: crate::types::Position::Absolute,
+                inset: crate::types::Inset {
+                    left: Length::Px(x_pos),
+                    ..crate::types::Inset::default()
+                },
+                ..OwnBox::default()
+            },
+            focusable: true,
+            style: NodeStyle::Fill(BoxStyle::default()),
+            ..RenderNodeDef::default()
+        };
+        let editable_text = RenderNodeDef {
+            own_box: OwnBox {
+                width: Length::Px(120.0),
+                height: Length::Px(28.0),
+                position: crate::types::Position::Absolute,
+                inset: crate::types::Inset {
+                    left: Length::Px(200.0),
+                    ..crate::types::Inset::default()
+                },
+                ..OwnBox::default()
+            },
+            focusable: true,
+            editable: true,
+            style: NodeStyle::Text(TextContent {
+                content: String::new(),
+                style: TextStyle::default(),
+            }),
+            ..RenderNodeDef::default()
+        };
+        core.apply(
+            &[
+                RenderOp::Create(CreateOp {
+                    id: 1,
+                    def: box_def(Length::Px(400.0), Length::Px(100.0), Color::rgb(1.0, 1.0, 1.0)),
+                }),
+                RenderOp::Create(CreateOp {
+                    id: 2,
+                    def: focusable_box(10.0),
+                }),
+                RenderOp::Create(CreateOp {
+                    id: 3,
+                    def: focusable_box(100.0),
+                }),
+                RenderOp::Create(CreateOp {
+                    id: 4,
+                    def: editable_text,
+                }),
+                RenderOp::SetChildren(ChildrenOp {
+                    parent: 1,
+                    children: vec![2, 3, 4],
+                }),
+                RenderOp::SetRoot(Some(1)),
+                RenderOp::SetWatched(WatchedOp {
+                    id: 2,
+                    watched: WatchFlags::FOCUSED | WatchFlags::FOCUS_VISIBLE,
+                }),
+                RenderOp::SetWatched(WatchedOp {
+                    id: 3,
+                    watched: WatchFlags::FOCUSED | WatchFlags::FOCUS_VISIBLE,
+                }),
+                RenderOp::SetWatched(WatchedOp {
+                    id: 4,
+                    watched: WatchFlags::FOCUSED | WatchFlags::FOCUS_VISIBLE,
+                }),
+            ],
+            &mut text,
+        );
+        let _ = core.draw(Size { width: 400.0, height: 100.0 }, &mut text);
+
+        // Keyboard focus shows focus-visible.
+        let evs = core.move_focus(false);
+        assert_eq!(core.focused(), Some(2));
+        assert!(core.focus_visible());
+        assert!(evs.contains(&CoreEvent::FocusVisible(true)));
+
+        // Pointer click on node 3 focuses it and clears focus-visible.
+        let out = core.pointer_at(
+            PointerInput::Button {
+                x: 120.0,
+                y: 16.0,
+                button: 0,
+                down: true,
+            },
+            &text,
+            10.0,
+        );
+        assert_eq!(core.focused(), Some(3));
+        assert!(!core.focus_visible());
+        assert!(out.events.contains(&CoreEvent::FocusVisible(false)));
+
+        // Simulated async onDown handler calling core.focus(Some(3)) stays non-visible.
+        let async_evs = core.focus(Some(3));
+        assert!(!core.focus_visible());
+        assert!(!async_evs.contains(&CoreEvent::FocusVisible(true)));
+
+        // Non-modifier key press switches modality back to keyboard, so subsequent
+        // focus() enables focus-visible.
+        core.notice_key(&crate::events::KeyEvent {
+            key: "Tab".to_owned(),
+            code: "Tab".to_owned(),
+            text: None,
+            down: true,
+            repeat: false,
+            modifiers: crate::events::Modifiers::default(),
+        });
+        let kb_evs = core.focus(Some(2));
+        assert!(core.focus_visible());
+        assert!(kb_evs.contains(&CoreEvent::FocusVisible(true)));
+
+        // Clicking an editable node preserves focus-visible = true.
+        let ed_out = core.pointer_at(
+            PointerInput::Button {
+                x: 210.0,
+                y: 14.0,
+                button: 0,
+                down: true,
+            },
+            &text,
+            20.0,
+        );
+        assert_eq!(core.focused(), Some(4));
+        assert!(core.focus_visible());
+        assert!(ed_out.events.contains(&CoreEvent::FocusTarget(Some(4))));
+
+        // Blur clears both focused and focus_visible.
+        let blur_evs = core.focus(None);
+        assert_eq!(core.focused(), None);
+        assert!(!core.focus_visible());
+        assert!(blur_evs.contains(&CoreEvent::FocusVisible(false)));
+    }
+
+    #[test]
+    fn empty_editable_text_inside_hidden_overflow_emits_caret_quad() {
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        core.apply(
+            &[
+                RenderOp::Create(CreateOp {
+                    id: 1,
+                    def: RenderNodeDef {
+                        own_box: OwnBox {
+                            width: Length::Px(160.0),
+                            height: Length::Px(28.0),
+                            padding: Edges {
+                                top: 4.0,
+                                right: 8.0,
+                                bottom: 4.0,
+                                left: 8.0,
+                            },
+                            overflow_x: Overflow::Hidden,
+                            ..OwnBox::default()
+                        },
+                        style: NodeStyle::Fill(BoxStyle {
+                            background: Some(Color::rgb(1.0, 1.0, 1.0)),
+                            ..BoxStyle::default()
+                        }),
+                        ..RenderNodeDef::default()
+                    },
+                }),
+                RenderOp::Create(CreateOp {
+                    id: 2,
+                    def: RenderNodeDef {
+                        focusable: true,
+                        editable: true,
+                        style: NodeStyle::Text(TextContent {
+                            content: String::new(),
+                            style: TextStyle::default(),
+                        }),
+                        ..RenderNodeDef::default()
+                    },
+                }),
+                RenderOp::SetChildren(ChildrenOp {
+                    parent: 1,
+                    children: vec![2],
+                }),
+                RenderOp::SetRoot(Some(1)),
+                RenderOp::SetTextCarets(TextCaretsOp {
+                    id: 2,
+                    carets: vec![crate::types::TextCaret {
+                        offset: 0,
+                        style: crate::types::CaretStyle::Bar,
+                        color: Color::rgb(0.1, 0.2, 0.9),
+                    }],
+                }),
+            ],
+            &mut text,
+        );
+        let _ = core.focus(Some(2));
+        let cmds = core.draw(Size { width: 160.0, height: 28.0 }, &mut text);
+        let carets: Vec<Quad> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                Command::Quad(q)
+                    if (q.bounds.width - CARET_WIDTH).abs() < 0.1 && q.bounds.height > 8.0 =>
+                {
+                    Some(*q)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(carets.len(), 1, "expected caret quad for empty editable text in hidden overflow: {cmds:?}");
     }
 }

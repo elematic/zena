@@ -66,6 +66,7 @@ import {
   CoreEventHoverTarget,
   CoreEventPressTarget,
   CoreEventFocusTarget,
+  CoreEventFocusVisible,
   CoreEventSizesChanged,
   CoreEventScrollChanged,
   CoreEventEnvChanged,
@@ -134,6 +135,7 @@ import {
   hoveredLogical,
   pressedLogical,
   focusedLogical,
+  focusVisibleState,
   lastHoverLogical,
   overlayDismissals,
   hostEnv,
@@ -145,6 +147,7 @@ import {
   setHoveredLogical,
   setPressedLogical,
   setFocusedLogical,
+  setFocusVisibleState,
   setLastHoverLogical,
   setHostEnv,
   setRootLogicalId,
@@ -997,36 +1000,36 @@ export function focus(id: u32, target: u32): boolean {
   if (tn == null || tn.isSlot || tn.renderId == 0 as u32 || !tn.focusable) {
     return false;
   }
-  coreFocus(some(tn.renderId));
+  let nextVis = coreFocus(some(tn.renderId));
   let prev = focusedLogical;
-  if (prev != tn.id) {
-    setFocusedLogical(tn.id);
-    if (styleEngineActive) {
-      let dirty = new GrowableArray<u32>();
-      collectBranchDiffRoots(prev, tn.id, dirty);
-      if (dirty.length > 0) {
-        let ops = new GrowableArray<RenderOp>();
-        refreshDirtyNodes(dirty, ops);
-        flushOps(ops);
-      }
+  let prevVis = focusVisibleState;
+  setFocusedLogical(tn.id);
+  setFocusVisibleState(nextVis);
+  if ((prev != tn.id || prevVis != nextVis) && styleEngineActive) {
+    let dirty = new GrowableArray<u32>();
+    collectBranchDiffRoots(prev, tn.id, dirty);
+    if (dirty.length > 0) {
+      let ops = new GrowableArray<RenderOp>();
+      refreshDirtyNodes(dirty, ops);
+      flushOps(ops);
     }
   }
   return true;
 }
 
 export function blur(): void {
-  coreFocus(none);
+  let nextVis = coreFocus(none);
   let prev = focusedLogical;
-  if (prev != 0 as u32) {
-    setFocusedLogical(0 as u32);
-    if (styleEngineActive) {
-      let dirty = new GrowableArray<u32>();
-      collectBranchDiffRoots(prev, 0 as u32, dirty);
-      if (dirty.length > 0) {
-        let ops = new GrowableArray<RenderOp>();
-        refreshDirtyNodes(dirty, ops);
-        flushOps(ops);
-      }
+  let prevVis = focusVisibleState;
+  setFocusedLogical(0 as u32);
+  setFocusVisibleState(nextVis);
+  if ((prev != 0 as u32 || prevVis != nextVis) && styleEngineActive) {
+    let dirty = new GrowableArray<u32>();
+    collectBranchDiffRoots(prev, 0 as u32, dirty);
+    if (dirty.length > 0) {
+      let ops = new GrowableArray<RenderOp>();
+      refreshDirtyNodes(dirty, ops);
+      flushOps(ops);
     }
   }
 }
@@ -1071,6 +1074,13 @@ export function onCoreEvents(events: Array<CoreEvent>): boolean {
         let prev = focusedLogical;
         setFocusedLogical(next);
         collectBranchDiffRoots(prev, next, dirty);
+      }
+    } else if (ev is CoreEventFocusVisible) {
+      if (ev.value != focusVisibleState) {
+        setFocusVisibleState(ev.value);
+        if (focusedLogical != 0 as u32) {
+          collectBranchDiffRoots(0 as u32, focusedLogical, dirty);
+        }
       }
     } else if (ev is CoreEventSizesChanged) {
       for (let ns in ev.value) {

@@ -63,6 +63,7 @@ import {
   watchFlagsFocused,
   watchFlagsSize,
   watchFlagsScroll,
+  watchFlagsFocusVisible,
   RenderOp,
   RenderOpSetBox,
   RenderOpSetLayout,
@@ -131,6 +132,7 @@ import {
   hoveredLogical,
   pressedLogical,
   focusedLogical,
+  focusVisibleState,
   hostEnv,
   defaultBoxStyle,
   getNode,
@@ -1045,6 +1047,9 @@ function hostAttrWatchBit(ha: HostAttribute) {
   if (ha == HostAttribute.Focused) {
     return watchFlagsFocused as u32;
   }
+  if (ha == HostAttribute.FocusVisible) {
+    return (watchFlagsFocused as u32) | watchFlagsFocusVisible as u32;
+  }
   if (ha == HostAttribute.Width || ha == HostAttribute.Height) {
     return watchFlagsSize as u32;
   }
@@ -1286,6 +1291,9 @@ export function forcedStateBit(ha: HostAttribute): u32 {
   if (ha == HostAttribute.Focused) {
     return 4 as u32;
   }
+  if (ha == HostAttribute.FocusVisible) {
+    return 8 as u32;
+  }
   return 0 as u32;
 }
 
@@ -1295,6 +1303,7 @@ function isHostFlagAttr(ha: HostAttribute): boolean {
     || ha == HostAttribute.Hovered
     || ha == HostAttribute.Pressed
     || ha == HostAttribute.Focused
+    || ha == HostAttribute.FocusVisible
     || ha == HostAttribute.PrefersDark
     || ha == HostAttribute.PrefersReducedMotion
     || ha == HostAttribute.PrefersHighContrast
@@ -1322,6 +1331,11 @@ function readHostFlagAttr(node: LogicalNode, ha: HostAttribute): boolean {
   if (ha == HostAttribute.Focused) {
     return isAtOrBeneath(focusedLogical, node.id)
       || (node.forcedStates & 4 as u32) != 0 as u32;
+  }
+  if (ha == HostAttribute.FocusVisible) {
+    return isAtOrBeneath(focusedLogical, node.id) && focusVisibleState
+      || (node.forcedStates & 4 as u32) != 0 as u32
+      || (node.forcedStates & 8 as u32) != 0 as u32;
   }
   if (ha == HostAttribute.PrefersDark) {
     return hostEnv.prefersDark;
@@ -3491,6 +3505,9 @@ function hostAttrName(ha: HostAttribute) {
   if (ha == HostAttribute.Focused) {
     return 'focused';
   }
+  if (ha == HostAttribute.FocusVisible) {
+    return 'focus-visible';
+  }
   if (ha == HostAttribute.Width) {
     return 'width';
   }
@@ -3734,6 +3751,7 @@ let HOST_FLAG_INSPECT_ATTRS: FixedArray<HostAttribute> = [
   HostAttribute.Hovered,
   HostAttribute.Pressed,
   HostAttribute.Focused,
+  HostAttribute.FocusVisible,
   HostAttribute.Checked,
   HostAttribute.Mixed,
   HostAttribute.Selected,
