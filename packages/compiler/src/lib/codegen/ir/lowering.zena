@@ -14,7 +14,7 @@ import { findDeclaration, collectValueExports, isArrayIntrinsic } from '../looku
  * variable assigned anywhere in the loop.
  */
 import {
-  Node, Statement, Expression, FunctionExpression, BlockStatement, UsingStatement, ShieldedStatement, ReturnStatement, YieldStatement, BreakStatement, ContinueStatement, IfStatement, WhileStatement, ExpressionStatement, VariableDeclaration, BinaryExpression, UnaryExpression, AssignmentExpression, Identifier, NumberLiteral, BooleanLiteral, IdentifierPattern, BindingPattern, CallExpression, IfExpression, AsExpression, ForStatement, ForInStatement, IndexExpression, TemplateLiteral, NullLiteral, StringLiteral, NewExpression, MemberExpression, MethodDefinition, ThisExpression, Parameter, ClassDeclaration, MixinDeclaration, FieldDefinition, FieldInitializer, SuperInitializer, TypeAnnotation, AccessorDeclaration, SetterInfo, MatchExpression, LiteralPattern, TupleLiteral, EnumDeclaration, getMemberPropertyName, IsExpression, RangeExpression, PipelineExpression, PipePlaceholder, SuperExpression, ArrayLiteral, RecordLiteral, MapLiteral, ThrowExpression, TryExpression, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ImportDeclaration, ImportSpecifier, Module, SpreadElement, LetPatternCondition, TuplePattern, ArrayPattern, RestPattern, PropertyAssignment, SealedVariant, RecordPattern, BindingProperty, AwaitExpression, SymbolPropertyName, ContractClause, ContractKind, isOldCallee,
+  Node, Statement, Expression, FunctionExpression, BlockStatement, UsingStatement, ShieldedStatement, ReturnStatement, YieldStatement, BreakStatement, ContinueStatement, IfStatement, WhileStatement, ExpressionStatement, VariableDeclaration, BinaryExpression, UnaryExpression, AssignmentExpression, Identifier, NumberLiteral, BooleanLiteral, IdentifierPattern, BindingPattern, CallExpression, IfExpression, AsExpression, ForStatement, ForInStatement, IndexExpression, TemplateLiteral, NullLiteral, StringLiteral, NewExpression, MemberExpression, MethodDefinition, ThisExpression, Parameter, ClassDeclaration, MixinDeclaration, FieldDefinition, FieldInitializer, SuperInitializer, TypeAnnotation, AccessorDeclaration, SetterInfo, MatchExpression, LiteralPattern, TupleLiteral, EnumDeclaration, getMemberPropertyName, IsExpression, RangeExpression, PipelineExpression, PipePlaceholder, SuperExpression, ArrayLiteral, RecordLiteral, MapLiteral, ThrowExpression, TryExpression, TaggedTemplateExpression, NodeLiteral, DecoratedExpression, ImportDeclaration, ImportSpecifier, Module, SpreadElement, LetPatternCondition, TuplePattern, ArrayPattern, RestPattern, PropertyAssignment, SealedVariant, RecordPattern, BindingProperty, AwaitExpression, SymbolPropertyName, ContractClause, ContractKind, isOldCallee, MethodSignature,
   hasOptionalChainStep, isMethodCallStep, isOptionalPostfixStep, postfixStepTarget, samePostfixChain,
 } from '../../ast.zena';
 import {
@@ -45,12 +45,12 @@ import {
   noCaptures,
 } from '../wasm-module.zena';
 import {
-  typeToValType, typeToValTypeWithSub, eraseTypeParameters, substituteTypeParamsInClassContext, substituteTypeParamsInFunctionContext, InlineLayout, inlineLayoutOf, inlineParamLayoutOf, inlineRecordParamOf, inlineRecordResultOf, getInterfaceTypeParameters, substituteTypeParamsInCodegen, nestedInlineTuple, nestedInlineRecord, nestedInlineUnion, inlineRecordUnionMembers, flattenInlineTuple, recordFieldsTuple, recordFieldNames, inlineRecordFieldsLayout, boxedRecordWithFields, boxedFieldType, pathIndex, getClosureStruct, getClosureKey, getNonNullableType, recordWasmFields, sortedOptionalNames, interfaceCallSlotName,
+  typeToValType, typeToValTypeWithSub, eraseTypeParameters, substituteTypeParamsInClassContext, substituteTypeParamsInFunctionContext, InlineLayout, inlineLayoutOf, inlineParamLayoutOf, inlineRecordParamOf, inlineRecordResultOf, getInterfaceTypeParameters, substituteTypeParamsInCodegen, nestedInlineTuple, nestedInlineRecord, nestedInlineUnion, inlineRecordUnionMembers, flattenInlineTuple, recordFieldsTuple, recordFieldNames, inlineRecordFieldsLayout, boxedRecordWithFields, boxedFieldType, pathIndex, getClosureStruct, getClosureKey, getNonNullableType, recordWasmFields, sortedOptionalNames, interfaceCallSlotName, findImplementedInterfaceType,
 } from '../type-mapping.zena';
 
 import { IrBody, IrOp, IrRefFunc, IrRefGlobal, IrRefType, IrRefField, IrRefTag, IrSources, IrOldValue, IrMemberSite } from './ir.zena';
 import {
-  getClassKey, getClassMethodKey, getClassPrivateFieldKey, getMemberRootClass, getInterfaceKey, InterfaceKey, getInterfaceConstructorBaseName, getClosureSpecializationKey, getSignatureKey, ClassKey, getTypeKeyForSpecialization, getTypeUniqueKey, collectMixinFields, findMixinDeclaration, mixinScopeOfNode, MixinKey, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getOverloadedFunctionKey, parseFloatLiteral, parseI32WithHex, parseI64OrU64Literal, unwrapAliases, isPresentWordName, presentWordCount, presentWordName,
+  getClassKey, getClassMethodKey, getClassPrivateFieldKey, getMemberRootClass, getInterfaceKey, InterfaceKey, getInterfaceConstructorBaseName, getClosureSpecializationKey, getSignatureKey, ClassKey, getTypeKeyForSpecialization, getTypeUniqueKey, collectMixinFields, findMixinDeclaration, mixinScopeOfNode, MixinKey, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getOverloadedFunctionKey, parseFloatLiteral, parseI32WithHex, parseI64OrU64Literal, unwrapAliases, isPresentWordName, presentWordCount, presentWordName, declaringInterfaceOf,
 } from '../codegen-utils.zena';
 import { IrBuilder } from './builder.zena';
 import { synthesizeScaffold } from './scaffold.zena';
@@ -1629,6 +1629,88 @@ export final class FunctionLowerer {
   }
 
   /**
+   * `own`, the method's clauses, followed by those it takes on from the
+   * methods it overrides or implements, the nearest first
+   * (`SemanticModel.inheritedContractsOf`). Each of those declarations'
+   * parameters is bound to this method's parameter in its position, so
+   * its clauses read the values this body was called with. Null when
+   * there are none of either.
+   */
+  #withInheritedContracts(method: MethodDefinition,
+      own: GrowableArray<ContractClause> | null,
+      entryValues: FixedArray<i32>): GrowableArray<ContractClause> | null {
+    let sources = this.func.model.inheritedContractsOf(method);
+    if (sources == null) { return own; }
+    let all = new Array<ContractClause>();
+    if (own != null) {
+      for (let clause in own) { all.push(clause); }
+    }
+    for (let source in sources) {
+      var sourceParams: GrowableArray<Parameter> | null = null;
+      var clauses: GrowableArray<ContractClause> | null = null;
+      var asInterface: InterfaceType | null = null;
+      if (source is MethodDefinition) {
+        sourceParams = source.params;
+        clauses = source.contracts;
+      } else if (source is MethodSignature) {
+        sourceParams = source.params;
+        clauses = source.contracts;
+        let declared = declaringInterfaceOf(this.func.model, source);
+        if (declared != null) {
+          asInterface = findImplementedInterfaceType(this.wasm,
+              this.func.classType as ClassType, declared);
+        }
+        if (asInterface == null) {
+          this.#bail('inherited clause: interface not implemented');
+        }
+      }
+      if (sourceParams == null || clauses == null) { continue; }
+      this.#bindInheritedParameters(sourceParams, method.params, entryValues);
+      for (let clause in clauses) {
+        all.push(clause);
+        if (asInterface != null) {
+          this.#cx().interfaceClauses[clause] = asInterface;
+        }
+      }
+    }
+    return all;
+  }
+
+  /**
+   * Binds the parameters of a declaration whose clauses this method takes
+   * on to this method's `params`, by position: a name to the value or
+   * slots the method's own parameter has, and a pattern destructured
+   * from its value.
+   */
+  #bindInheritedParameters(sourceParams: GrowableArray<Parameter>,
+      params: GrowableArray<Parameter>, entryValues: FixedArray<i32>): void {
+    let cx = this.#cx();
+    let model = this.func.model;
+    for (var i = 0; i < sourceParams.length && i < params.length; i += 1) {
+      let own = model.resolveDeclaration(params[i].name);
+      var value = entryValues[i];
+      var lanes: MultiValues | null = null;
+      if (own != null) {
+        if (let (true, held) = cx.env.get(own.id)) { value = held; }
+        if (let (true, multi) = cx.inlineBindings.get(own.id)) { lanes = multi; }
+      }
+      let sourceParam = sourceParams[i];
+      let source = model.resolveDeclaration(sourceParam.name);
+      if (source != null) {
+        cx.env[source.id] = value;
+        cx.symbols[source.id] = source;
+        if (lanes != null) {
+          cx.inlineBindings[source.id] = lanes;
+        }
+      }
+      let {pattern} = sourceParam;
+      if (pattern != null && value != NO_VALUE) {
+        this.#lowerPatternBindings(pattern as Node, value);
+      }
+    }
+  }
+
+  /**
    * Evaluates the operand of each `old(e)` in the function's `ensures`
    * clauses. The checker makes `old` the entry-value operator only
    * directly in a condition, so a function written inside one is not
@@ -1644,7 +1726,10 @@ export final class FunctionLowerer {
         if (n is CallExpression && isOldCallee(n.callee) && n.args.length == 1) {
           if (this.#cx().reachable) {
             let first = this.b.body.instCount();
-            let value = lowerExpr(this.#cx(), n.args[0], null);
+            let cx = this.#cx();
+            cx.thisAsInterface = cx.interfaceClauses.get(clause) ?? null;
+            let value = lowerExpr(cx, n.args[0], null);
+            cx.thisAsInterface = null;
             values[n.id as i32] = value;
             let {sources} = this.b.body;
             if (sources != null) {
@@ -1798,6 +1883,9 @@ export final class FunctionLowerer {
     }
     let patternParams = new Array<Node>();
     let patternValues = new Array<i32>();
+    // The value each parameter arrives as, which a clause this method
+    // takes on reads under the other declaration's parameter name.
+    let entryValues = new Array<i32>.fixed(params.length, NO_VALUE);
     let explodedIndexes = new Array<i32>();
     let explodedValues = new Array<GrowableArray<i32>>();
     // For an inline record parameter among them, its dispatch; an
@@ -1880,6 +1968,7 @@ export final class FunctionLowerer {
       let vt = sig.params[sigIndex];
       this.#requireSupported(vt, 'parameter type');
       let value = this.b.blockParam(entry, vt);
+      entryValues[i] = value;
       let sym = this.func.model.resolveDeclaration(p.name);
       if (sym != null) {
         this.#cx().env[sym.id] = value;
@@ -1937,6 +2026,7 @@ export final class FunctionLowerer {
       };
       let values = explodedValues[e];
       let record = this.#packRecord(d, values);
+      entryValues[explodedIndexes[e]] = record;
       this.#cx().explodedRecords[record] = new ExplodedRecord(d, values);
       let sym = this.func.model.resolveDeclaration(p.name);
       if (sym != null) {
@@ -1957,6 +2047,12 @@ export final class FunctionLowerer {
     // Destructuring parameters bind now that instructions can emit.
     for (var i = 0; i < patternParams.length; i += 1) {
       this.#lowerPatternBindings(patternParams[i], patternValues[i]);
+    }
+    // The clauses this method takes on from the methods it overrides or
+    // implements run with its own (docs/design/contracts.md, "Methods
+    // without a body"), before a parameter moves into a cell.
+    if (node is MethodDefinition && !node.isStatic && !node.isConstructor) {
+      contracts = this.#withInheritedContracts(node, contracts, entryValues);
     }
     // Celled parameters (captured and mutated through a closure) move
     // into their heap cells before any body code runs.
@@ -8269,6 +8365,15 @@ export final class FunctionLowerer {
    * captured-context field.
    */
   #lowerThis(expr: Expression): i32 {
+    let asInterface = this.#cx().thisAsInterface;
+    if (asInterface != null) {
+      // A clause taken on from an interface's method, where `this` is a
+      // value of the interface.
+      this.#cx().thisAsInterface = null;
+      let value = this.#lowerThis(expr);
+      this.#cx().thisAsInterface = asInterface;
+      return this.#cx().packInterface(value, this.func.classType as ClassType, asInterface);
+    }
     if (this.#cx().thisValue < 0) {
       // NOT checker-impossible: default-parameter expressions are
       // supplied by the CALLER (desugared into the call's argument

@@ -371,7 +371,8 @@ the call operation, lowering adds:
   but never emitted.
 - **For an override**, the clauses it inherits, lowered in its body
   with its own and recorded the same way, so that the body is verified
-  against both ([verifier.md](./verifier.md), "Overrides").
+  against both ([verifier.md](./verifier.md), "Overrides"). Built, in
+  every build (contracts.md, "Methods without a body").
 
 The parser and checker side of #929 is the verifier's work; the
 lowering side comes with the call operation.

@@ -584,13 +584,13 @@ before the body runs.)
 The checker rejects clauses in the following positions until their lowering or
 inheritance designs are completed:
 
-| Position                                                    | Status                                                             |
-| :---------------------------------------------------------- | :----------------------------------------------------------------- |
-| Methods without a body (`interface`, `abstract`, `declare`) | `static` clauses checked; unmarked and `debug` clauses rejected    |
-| Functions returning an `inline` record                      | `requires` supported; `ensures` rejected                           |
-| `old(...)` of an `inline` value                             | rejected                                                           |
-| Extension class constructors                                | `requires` supported; `ensures` rejected                           |
-| Constructor `ensures` clauses                               | `this` supported; `old(...)` inside constructor `ensures` rejected |
+| Position                                    | Status                                                             |
+| :------------------------------------------ | :----------------------------------------------------------------- |
+| `declare` methods, whose body is the host's | `static` clauses checked; unmarked and `debug` clauses rejected    |
+| Functions returning an `inline` record      | `requires` supported; `ensures` rejected                           |
+| `old(...)` of an `inline` value             | rejected                                                           |
+| Extension class constructors                | `requires` supported; `ensures` rejected                           |
+| Constructor `ensures` clauses               | `this` supported; `old(...)` inside constructor `ensures` rejected |
 
 ### Overriding and implementing
 
@@ -615,7 +615,16 @@ class Square implements Shape {
 }
 ```
 
-The clauses a method takes on are not checked in its body yet.
+A method runs the clauses it takes on with its own: their `requires` clauses on
+entry, and their `ensures` clauses where it returns, after its own. Their
+parameters stand for its own in the same position, and in an interface's clause
+`this` is the receiver as a value of the interface. So an interface method or an
+`abstract` one may have unmarked and `debug` clauses as well as `static` ones:
+each implementation checks them.
+
+A class that implements an interface's method with one it inherits from a
+superclass that does not implement the interface does not check the interface's
+clauses yet ([#1533](https://github.com/elematic/zena/issues/1533)).
 
 ## Planned static verification
 
