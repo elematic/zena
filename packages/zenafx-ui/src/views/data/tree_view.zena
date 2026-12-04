@@ -275,11 +275,6 @@ final class TreeItemRowView extends View {
 
       $(buildGuides(this.#state.depth))
       $(if (this.#state.hasChildren) {
-        let chevron = if (this.#state.expanded) {
-          iconChevronDown;
-        } else {
-          iconChevronRight;
-        };
         @ui Box {
           style: twistyBoxStyle,
           onPointerDown: (e: PointerEvent) => {
@@ -290,7 +285,12 @@ final class TreeItemRowView extends View {
             return Answer.Pass;
           },
 
-          Icon(chevron, IconSize.Xs) {}
+          Icon(
+            iconChevronRight,
+            IconSize.Xs
+          ) {
+            icon: $(if (this.#state.expanded) iconChevronDown else iconChevronRight)
+          }
         };
       } else {
         @ui Box { style: twistyBoxStyle };
@@ -330,6 +330,7 @@ export class TreeView<T> extends View {
   @signal var #isEmpty: boolean = false;
   var #rowStateCache = new HashMap<String, TreeRowState>();
   var #nodeById = new HashMap<String, TreeNode<T>>();
+  var #lastVisibleIds: Array<String> = [];
 
   new(roots: GrowableArray<TreeNode<T>> = new GrowableArray<TreeNode<T>>(), itemLabel: (item: T) => String, itemIcon: ((row: FlatTreeRow<T>) => IconSource | null) | null = null, selectionMode: SelectionMode = SelectionMode.Single, rowHeight: f64 = 0.0, overscan: i32 = 4, showGuides: boolean = true, ariaLabel: String = 'Tree view', emptyText: String = 'Empty', onSelectionChange: ((ids: GrowableArray<String>) => void) | null = null, onActivate: ((row: FlatTreeRow<T>) => void) | null = null, onLoadChildren: ((nodeId: String, item: T, model: TreeModel<T>) => void) | null = null) : #model = new TreeModel<T>(
     roots
@@ -567,6 +568,11 @@ export class TreeView<T> extends View {
     return result;
   }
 
+  dispose(): void {
+    this.#template = null;
+    super.dispose();
+  }
+
   #indexNodes(nodes: GrowableArray<TreeNode<T>>): void {
     for (let node in nodes) {
       this.#nodeById[node.id] = node;
@@ -623,6 +629,9 @@ export class TreeView<T> extends View {
       this.#selection.click(state.id);
     }
 
+    this.#syncVisibleWindow();
+    this.#emitSelectionChange();
+
     if (event.clickCount >= 2 as u8) {
       if (state.hasChildren) {
         this.toggle(state.id);
@@ -634,8 +643,6 @@ export class TreeView<T> extends View {
       }
     }
 
-    this.#syncVisibleWindow();
-    this.#emitSelectionChange();
     return Answer.StopPropagation;
   }
 
@@ -716,29 +723,55 @@ export class TreeView<T> extends View {
       this.#viewportHeight,
       this.#overscan
     );
-    this.#topSpacerPx = range.topSpacerPx;
-    this.#bottomSpacerPx = range.bottomSpacerPx;
+    if (this.#topSpacerPx != range.topSpacerPx) {
+      this.#topSpacerPx = range.topSpacerPx;
+    }
+    if (this.#bottomSpacerPx != range.bottomSpacerPx) {
+      this.#bottomSpacerPx = range.bottomSpacerPx;
+    }
 
     let focusedId = this.#model.focusedId;
+    var sameOrder = this.#lastVisibleIds.length == range.visibleCount;
     let nextVisible = new GrowableArray<TreeRowState>(range.visibleCount);
+    let nextIds = new GrowableArray<String>(range.visibleCount);
+    var outIdx = 0;
     for (let idx in range.startIndex..range.endIndex) {
       let row = rows[idx];
       let label = this.#itemLabel(row.item);
       let icon = this.#resolveIcon(row);
       let isSel = this.#selection.isSelected(row.id);
       let isFoc = focusedId !== null && focusedId == row.id;
+      if (sameOrder && this.#lastVisibleIds[outIdx] != row.id) {
+        sameOrder = false;
+      }
+      nextIds.push(row.id);
 
       if (let (true, existing) = this.#rowStateCache.get(row.id)) {
-        existing.depth = row.depth;
-        existing.hasChildren = row.hasChildren;
-        existing.expanded = row.expanded;
-        existing.label = label;
+        if (existing.depth != row.depth) {
+          existing.depth = row.depth;
+        }
+        if (existing.hasChildren != row.hasChildren) {
+          existing.hasChildren = row.hasChildren;
+        }
+        if (existing.expanded != row.expanded) {
+          existing.expanded = row.expanded;
+        }
+        if (existing.label != label) {
+          existing.label = label;
+        }
         existing.icon = icon;
-        existing.isSelected = isSel;
-        existing.isFocused = isFoc;
-        existing.rowHeight = this.#resolvedRowHeight;
+        if (existing.isSelected != isSel) {
+          existing.isSelected = isSel;
+        }
+        if (existing.isFocused != isFoc) {
+          existing.isFocused = isFoc;
+        }
+        if (existing.rowHeight != this.#resolvedRowHeight) {
+          existing.rowHeight = this.#resolvedRowHeight;
+        }
         nextVisible.push(existing);
       } else {
+        sameOrder = false;
         let created = new TreeRowState(
           row.id,
           row.depth,
@@ -753,7 +786,11 @@ export class TreeView<T> extends View {
         this.#rowStateCache[row.id] = created;
         nextVisible.push(created);
       }
+      outIdx += 1;
     }
-    this.#visibleRowStates = nextVisible;
+    if (!sameOrder) {
+      this.#lastVisibleIds = nextIds.toArray();
+      this.#visibleRowStates = nextVisible;
+    }
   }
 }
