@@ -3,8 +3,9 @@
 // A `static` condition and the argument of `old` may read anything and
 // call any function that changes nothing outside itself.
 
-import {HashMap} from 'zena:collections';
+import {HashMap, Set} from 'zena:collections';
 import {div, sqrt} from 'zena:math';
+import {Memory} from 'zena:memory';
 
 let limit = 10;
 var threshold = 5;
@@ -250,5 +251,60 @@ interface Prism extends Figure {
 function ofPrism(prism: Prism): i32
   static requires (prism.volume() >= prism.area())
 {
+  return 0;
+}
+
+// The standard library's collection interfaces promise that a lookup
+// changes nothing.
+function through(ages: Map<String, i32>, items: Array<i32>, seen: Set<i32>): i32
+  static requires (ages.has('a') && ages['a'] > 0 && ages.getOr('b', 1) > 0)
+  static requires (items[0] >= 0 && items[0..1].length == 1 && items.contentEquals(items))
+  static requires (seen.has(1) || seen[2])
+{
+  if (let (true, age) = ages.get('a')) {
+    return age;
+  }
+  return 0;
+}
+
+// `==` on values of a type parameter runs an `operator ==` that is
+// read-only whatever class the values have.
+function holds<T>(items: FixedArray<T>, wanted: T): boolean {
+  for (let item in items) {
+    if (item == wanted) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function found(names: FixedArray<String>): i32 static requires (holds<String>(names, 'a')) {
+  return 0;
+}
+
+// A method of the class that backs an array: a slice by a range, and
+// the comparison of two arrays' contents.
+function firstTwo(items: FixedArray<i32>, others: FixedArray<i32>): i32
+  static requires (items[0..2].length == 2)
+  static requires (items.slice(0, 2).contentEquals(others))
+{
+  return 0;
+}
+
+// A member read through a type parameter's bound is read through the
+// bound's promise.
+function widthOf<A extends Array<String>>(parts: A): i32 {
+  return if (parts.length > 0) parts[0].utf8.length else 0;
+}
+
+function joined(parts: FixedArray<String>): i32
+  static requires (widthOf<FixedArray<String>>(parts) >= 0)
+  static requires (String.fromParts(parts) != '')
+{
+  return 0;
+}
+
+// The size of linear memory is read, and reading changes nothing.
+function inMemory(memory: Memory): i32 static requires (memory.byteLength >= 0) {
   return 0;
 }

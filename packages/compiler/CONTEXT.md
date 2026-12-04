@@ -76,7 +76,12 @@ Where a member is used through an interface there is no body, and the
 analysis takes the interface's declaration for it
 (`#interfacePromisesReadOnly`): a `readonly` method, a getter that is
 not `mutating`, a field. `eq` and `hash` on a value of a type parameter
-change nothing.
+change nothing, and neither does `==` on values whose class is not
+known. A member used on a value of a type parameter is looked up on the
+parameter's bound (`#receiverType`). A method called on an array is
+looked up on the class that backs it (`#methodReceiver`), which the
+analysis finds in the checker's table of well-known types, handed to
+its constructor. Without the table such a call is an effect.
 
 `src/test/purity_test.zena` asks for verdicts directly, and
 `tests/language/semantics/contracts/static-*.zena` and `readonly.zena`
