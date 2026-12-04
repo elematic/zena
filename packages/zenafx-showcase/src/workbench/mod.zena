@@ -1,0 +1,72 @@
+/**
+ * Code Workbench & Desktop Explorer section root (`src/workbench/mod.zena`) for
+ * `zenafx-showcase`, resolving `--workbench-mode=explorer` (or `--mode=explorer`)
+ * from CLI arguments and hosting `CodeWorkbenchShell`.
+ */
+
+import {getArguments} from 'zena:cli';
+import {Option, Some, none} from 'zena:core';
+import {
+  Align,
+  Axis,
+  Box,
+  Style,
+  TemplateInstance,
+  View,
+  full,
+  ui,
+} from 'zenafx-ui';
+import {WorkbenchMode} from './data.zena';
+import {CodeWorkbenchShell} from './shell.zena';
+
+let hostStyle = Style {
+  width: full,
+  height: full,
+  grow: 1.0,
+  shrink: 1.0,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+function parseWorkbenchModeFromArgs() {
+  let args = getArguments();
+  var i = 0;
+  while (i < args.length) {
+    let arg = args[i];
+    if ((arg == '--workbench-mode' || arg == '--mode') && i + 1 < args.length) {
+      if (args[i + 1] == 'explorer') {
+        return WorkbenchMode.Explorer;
+      }
+    }
+    if (arg == '--workbench-mode=explorer' || arg == '--mode=explorer') {
+      return WorkbenchMode.Explorer;
+    }
+    i += 1;
+  }
+  return WorkbenchMode.Ide;
+}
+
+/**
+ * Code Workbench & Desktop Explorer section entry view.
+ */
+export class WorkbenchSection extends View {
+  #shell: CodeWorkbenchShell;
+
+  new(initialMode: Option<WorkbenchMode> = none) : #shell = new CodeWorkbenchShell(
+    if (let Some {value} = initialMode) value else parseWorkbenchModeFromArgs()
+  ), super() {}
+
+  shell: CodeWorkbenchShell {
+    get {
+      return this.#shell;
+    }
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: hostStyle,
+
+      $(this.#shell)
+    };
+  }
+}
