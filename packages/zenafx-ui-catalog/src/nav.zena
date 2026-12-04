@@ -3,6 +3,7 @@
  * grouped component categories, and live route search filtering.
  */
 
+import {HashMap} from 'zena:collections';
 import {GrowableArray} from 'zena:core';
 import {signal} from 'zena:signals';
 import {
@@ -41,6 +42,7 @@ import {
   borderWidthProp,
   backgroundProp,
   cornerRadiusProp,
+  fontSizeMd,
   fontSizeSm,
   fontSizeXs,
   full,
@@ -78,12 +80,19 @@ let sidebarRootStyle = Style {
   height: full,
   axis: Axis.Column,
   align: Align.Stretch,
-  padding: { all: 12.0 },
   gap: 10.0,
   borderWidths: { right: 1.0 },
 
   useProp(backgroundProp, surfaceChrome)
   useProp(borderColorProp, borderSubtle)
+};
+
+let searchAreaStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { left: 12.0, right: 12.0, top: 12.0 },
+  shrink: 0.0
 };
 
 let navScrollWrapStyle = Style {
@@ -101,7 +110,7 @@ let navListStackStyle = Style {
   axis: Axis.Column,
   align: Align.Stretch,
   gap: 2.0,
-  padding: { right: 10.0, bottom: 12.0 }
+  padding: { left: 12.0, right: 12.0, bottom: 12.0 }
 };
 
 let sectionHeaderStyle = Style {
@@ -135,17 +144,44 @@ let sectionTitleTextStyle = Style {
   whiteSpace: WhiteSpace.NoWrap,
 
   useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeMd)
+};
+
+let groupHeaderStyle = Style {
+  width: full,
+  minHeight: px(28.0),
+  axis: Axis.Row,
+  align: Align.Center,
+  padding: { left: 12.0, right: 8.0, top: 7.0, bottom: 3.0 },
+  gap: 6.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  shrink: 0.0,
+
+  useProp(cornerRadiusProp, radiusSm)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+  }
+};
+
+let groupHeaderTextStyle = Style {
+  fontWeight: 700,
+  whiteSpace: WhiteSpace.NoWrap,
+  grow: 1.0,
+  minWidth: px(0.0),
+
+  useProp(textColorProp, textPrimary)
   useProp(textSizeProp, fontSizeSm)
 };
 
 let groupLabelStyle = Style {
-  fontWeight: 600,
+  fontWeight: 700,
   padding: { left: 12.0, top: 10.0, bottom: 3.0 },
   whiteSpace: WhiteSpace.NoWrap,
   shrink: 0.0,
 
-  useProp(textColorProp, textSecondary)
-  useProp(textSizeProp, fontSizeXs)
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeSm)
 };
 
 let navItemIdleStyle = Style {
@@ -165,12 +201,46 @@ let navItemIdleStyle = Style {
   }
 };
 
+let navItemNestedIdleStyle = Style {
+  width: full,
+  minHeight: px(28.0),
+  axis: Axis.Row,
+  align: Align.Center,
+  padding: { left: 26.0, right: 8.0, top: 5.0, bottom: 5.0 },
+  gap: 8.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  shrink: 0.0,
+
+  useProp(cornerRadiusProp, radiusMd)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+  }
+};
+
 let navItemActiveStyle = Style {
   width: full,
   minHeight: px(28.0),
   axis: Axis.Row,
   align: Align.Center,
   padding: { left: 14.0, right: 8.0, top: 5.0, bottom: 5.0 },
+  gap: 8.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+  shrink: 0.0,
+
+  useProp(backgroundProp, accentFillSoft)
+  useProp(borderColorProp, accentStrokeSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+};
+
+let navItemNestedActiveStyle = Style {
+  width: full,
+  minHeight: px(28.0),
+  axis: Axis.Row,
+  align: Align.Center,
+  padding: { left: 26.0, right: 8.0, top: 5.0, bottom: 5.0 },
   gap: 8.0,
   cursor: Cursor.Pointer,
   unselectable: true,
@@ -226,16 +296,17 @@ final class CatalogNavRow extends View {
   #state: CatalogState;
   #page: CatalogPageMeta;
   #leadingIcon: IconDef | null;
+  #nested: boolean;
   #onSelect: (pageId: String) => void;
 
-  new(state: CatalogState, page: CatalogPageMeta, leadingIcon: IconDef | null, onSelect: (pageId: String) => void) : #state = state, #page = page, #leadingIcon = leadingIcon, #onSelect = onSelect, super() {}
+  new(state: CatalogState, page: CatalogPageMeta, leadingIcon: IconDef | null, onSelect: (pageId: String) => void, nested: boolean = false) : #state = state, #page = page, #leadingIcon = leadingIcon, #nested = nested, #onSelect = onSelect, super() {}
 
   #rowStyle(): Style {
-    return if (this.#state.routeId == this.#page.id) {
-      navItemActiveStyle;
-    } else {
-      navItemIdleStyle;
-    };
+    let active = this.#state.routeId == this.#page.id;
+    if (this.#nested) {
+      return if (active) navItemNestedActiveStyle else navItemNestedIdleStyle;
+    }
+    return if (active) navItemActiveStyle else navItemIdleStyle;
   }
 
   #labelStyle(): Style {
@@ -276,6 +347,29 @@ final class CatalogGroupLabel extends View {
   }
 }
 
+final class CatalogGroupHeader extends View {
+  #label: String;
+  #open: boolean;
+  #onToggle: () => void;
+
+  new(label: String, open: boolean, onToggle: () => void) : #label = label, #open = open, #onToggle = onToggle, super() {}
+
+  build(): TemplateInstance {
+    let chevron = if (this.#open) iconChevronDown else iconChevronRight;
+    return @ui Box {
+      style: groupHeaderStyle,
+      role: Role.Button,
+      ariaLabel: `Toggle ${this.#label}`,
+      onUp: () => {
+        this.#onToggle();
+      },
+
+      $(new Icon(chevron, IconSize.Xs))
+      Text(this.#label) { style: groupHeaderTextStyle }
+    };
+  }
+}
+
 final class CatalogNavBody extends View {
   #state: CatalogState;
   #query: () => String;
@@ -283,8 +377,28 @@ final class CatalogNavBody extends View {
   @signal var #stylesOpen: boolean = true;
   @signal var #componentsOpen: boolean = true;
   @signal var #patternsOpen: boolean = true;
+  #collapsedGroups: HashMap<String, boolean> = new HashMap<String, boolean>();
+  @signal var #groupVersion: i32 = 0;
 
   new(state: CatalogState, query: () => String, onSelect: (pageId: String) => void) : #state = state, #query = query, #onSelect = onSelect, super() {}
+
+  #groupKey(kind: CatalogSectionKind, group: String): String {
+    return `${sectionLabel(kind)}:${group}`;
+  }
+
+  #isGroupOpen(key: String): boolean {
+    let _ = this.#groupVersion;
+    if (let (true, collapsed) = this.#collapsedGroups.get(key)) {
+      return !collapsed;
+    }
+    return true;
+  }
+
+  #toggleGroup(key: String): void {
+    let collapsed = this.#isGroupOpen(key);
+    this.#collapsedGroups[key] = collapsed;
+    this.#groupVersion += 1;
+  }
 
   #renderSection(kind: CatalogSectionKind, icon: IconDef, open: boolean, toggle: () => void, grouped: boolean): TemplateInstance {
     let pages = pagesForSection(kind);
@@ -294,12 +408,27 @@ final class CatalogNavBody extends View {
     if (open) {
       let rows = new GrowableArray<View>();
       var lastGroup = '';
+      var currentGroupOpen = true;
       for (let page in pages) {
         if (grouped && page.group != lastGroup) {
           lastGroup = page.group;
-          rows.push(new CatalogGroupLabel(lastGroup));
+          let key = this.#groupKey(kind, lastGroup);
+          currentGroupOpen = this.#isGroupOpen(key);
+          rows.push(
+            new CatalogGroupHeader(
+              lastGroup,
+              currentGroupOpen,
+              () => {
+                this.#toggleGroup(key);
+              }
+            )
+          );
         }
-        rows.push(new CatalogNavRow(this.#state, page, null, this.#onSelect));
+        if (!grouped || currentGroupOpen) {
+          rows.push(
+            new CatalogNavRow(this.#state, page, null, this.#onSelect, grouped)
+          );
+        }
       }
       children = rows.toArray();
     }
@@ -482,12 +611,7 @@ export class CatalogSidebar extends View {
       ariaLabel: 'Catalog Navigation',
 
       Box {
-        style: Style {
-          width: full,
-          axis: Axis.Column,
-          align: Align.Stretch,
-          shrink: 0.0
-        },
+        style: searchAreaStyle,
 
         $(this.#search)
       }

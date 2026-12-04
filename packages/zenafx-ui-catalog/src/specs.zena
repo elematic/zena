@@ -30,6 +30,7 @@ import {
   TextMetrics,
   Vector,
   VectorStroke,
+  View,
   WhiteSpace,
   accentTextOnSolid,
   amber,
@@ -57,6 +58,13 @@ import {
   vectorLayer,
   withAlpha,
 } from 'zenafx-ui';
+import {nodeAttrs} from 'zenafx-ui/ui';
+
+/** Tag a mounted `View` as an explicit `Specs` inspection target via `attrs`. */
+export function specTarget(view: View): View {
+  view.attrs = nodeAttrs([('spec', 'target')]);
+  return view;
+}
 
 /** Laid-out flex sibling gap stripe measured between adjacent children. */
 export final class SpecsGapStripe {
@@ -176,6 +184,34 @@ function formatEdgesShort(e: Edges) {
     return `${t}/${r}`;
   }
   return `${t} ${r} ${b} ${l}`;
+}
+
+function isPrimaryControlBox(n: NodeRef, m: NodeMetrics): boolean {
+  if (n.isText || m.bounds.width < 12.0 || m.bounds.height < 12.0) {
+    return false;
+  }
+  return n.focusable
+    && (hasAnyEdge(m.padding)
+      || hasAnyEdge(m.borderWidths)
+      || hasAnyRadius(m.cornerRadii));
+}
+
+function isSecondaryControlBox(n: NodeRef, m: NodeMetrics, rootW: f32): boolean {
+  if (n.isText || m.bounds.width < 12.0 || m.bounds.height < 12.0) {
+    return false;
+  }
+  return hasAnyEdge(m.padding)
+    && (hasAnyEdge(m.borderWidths) || hasAnyRadius(m.cornerRadii))
+    && m.bounds.width < rootW - 2.0;
+}
+
+function boxContainsCenter(b: SpecsBoxEntry, vx: f32, vy: f32, vw: f32, vh: f32) {
+  let cx = vx + vw * 0.5;
+  let cy = vy + vh * 0.5;
+  return cx >= b.x - 1.0
+    && cx <= b.x + b.w + 1.0
+    && cy >= b.y - 1.0
+    && cy <= b.y + b.h + 1.0;
 }
 
 function isInterestingBox(n: NodeRef, m: NodeMetrics): boolean {
@@ -379,6 +415,7 @@ export function collectSpecsSnapshot(stageRoot: QueryNode, fallbackScale: f32 = 
   let markedTexts = new GrowableArray<NodeRef>();
   let autoBoxes = new GrowableArray<NodeRef>();
   let autoTexts = new GrowableArray<NodeRef>();
+  var hasAttrTarget = false;
 
   for (let n in allNodes) {
     if (n.mark == 'story-stage-zoom'
@@ -386,7 +423,13 @@ export function collectSpecsSnapshot(stageRoot: QueryNode, fallbackScale: f32 = 
       || n.mark == 'story-specs-root') {
       continue;
     }
-    if (n.mark.startsWith('redline') || n.mark.startsWith('specs')) {
+    let specAttr = n.attr('spec');
+    if (specAttr == 'target'
+      || n.mark.startsWith('redline')
+      || n.mark.startsWith('specs')) {
+      if (specAttr == 'target') {
+        hasAttrTarget = true;
+      }
       if (n.isText) {
         markedTexts.push(n);
       } else {
@@ -405,37 +448,70 @@ export function collectSpecsSnapshot(stageRoot: QueryNode, fallbackScale: f32 = 
   let chosenGaps = new GrowableArray<SpecsGapStripe>();
   let hasMarkedBoxes = markedBoxes.length > 0;
   let hasMarkedTexts = markedTexts.length > 0;
-  let boxSource = if (hasMarkedBoxes) markedBoxes else autoBoxes;
-  let maxBoxes = if (hasMarkedBoxes) 4 else 1;
 
-  for (let b in boxSource) {
-    if (chosenBoxes.length >= maxBoxes) {
-      break;
+  let pushBoxEntry = (b: NodeRef, m: NodeMetrics) => {
+    let sc = if (m.scale > 1.01) m.scale else fallbackScale;
+    let vx = m.visualBounds.x - rootX;
+    let vy = m.visualBounds.y - rootY;
+    chosenBoxes.push(
+      new SpecsBoxEntry(
+        b.mark,
+        vx,
+        vy,
+        m.visualBounds.width,
+        m.visualBounds.height,
+        m.bounds.width,
+        m.bounds.height,
+        sc,
+        m.margin,
+        m.padding,
+        m.borderWidths,
+        m.cornerRadii,
+        m.axis,
+        m.gap
+      )
+    );
+    collectGapsForBox(b, rootX, rootY, m, fallbackScale, chosenGaps);
+  };
+
+  if (hasMarkedBoxes) {
+    for (let b in markedBoxes) {
+      if (chosenBoxes.length >= 4) {
+        break;
+      }
+      let m = readNodeMetrics(b);
+      if (m != null) {
+        pushBoxEntry(b, m);
+      }
     }
-    let m = readNodeMetrics(b);
-    if (m != null && (hasMarkedBoxes || isInterestingBox(b, m))) {
-      let sc = if (m.scale > 1.01) m.scale else fallbackScale;
-      let vx = m.visualBounds.x - rootX;
-      let vy = m.visualBounds.y - rootY;
-      chosenBoxes.push(
-        new SpecsBoxEntry(
-          b.mark,
-          vx,
-          vy,
-          m.visualBounds.width,
-          m.visualBounds.height,
-          m.bounds.width,
-          m.bounds.height,
-          sc,
-          m.margin,
-          m.padding,
-          m.borderWidths,
-          m.cornerRadii,
-          m.axis,
-          m.gap
-        )
-      );
-      collectGapsForBox(b, rootX, rootY, m, fallbackScale, chosenGaps);
+  } else {
+    var picked = false;
+    for (let b in autoBoxes) {
+      let m = readNodeMetrics(b);
+      if (m != null && isPrimaryControlBox(b, m)) {
+        pushBoxEntry(b, m);
+        picked = true;
+        break;
+      }
+    }
+    if (!picked) {
+      for (let b in autoBoxes) {
+        let m = readNodeMetrics(b);
+        if (m != null && isSecondaryControlBox(b, m, rootM.bounds.width)) {
+          pushBoxEntry(b, m);
+          picked = true;
+          break;
+        }
+      }
+    }
+    if (!picked) {
+      for (let b in autoBoxes) {
+        let m = readNodeMetrics(b);
+        if (m != null && isInterestingBox(b, m)) {
+          pushBoxEntry(b, m);
+          break;
+        }
+      }
     }
   }
 
@@ -452,44 +528,93 @@ export function collectSpecsSnapshot(stageRoot: QueryNode, fallbackScale: f32 = 
   }
 
   let chosenTexts = new GrowableArray<SpecsTextEntry>();
-  if (showTextMetrics) {
+  let pushTextEntry = (t: NodeRef, m: NodeMetrics, tm: TextMetrics) => {
+    let sc = if (m.scale > 1.01) m.scale else fallbackScale;
+    let vx = m.visualBounds.x - rootX;
+    let vy = m.visualBounds.y - rootY;
+    let baseY = vy + tm.baseline * sc;
+    let ascY = baseY - tm.ascent * sc;
+    let capY = baseY - tm.capHeight * sc;
+    let xhY = baseY - tm.xHeight * sc;
+    let descY = baseY + tm.descent * sc;
+    let lx = vx + tm.firstLineX * sc;
+    let lw = maxF32(tm.width * sc, 24.0);
+    chosenTexts.push(
+      new SpecsTextEntry(
+        t.mark,
+        vx,
+        vy,
+        m.visualBounds.width,
+        m.visualBounds.height,
+        lx,
+        lw,
+        ascY,
+        capY,
+        xhY,
+        baseY,
+        descY,
+        tm
+      )
+    );
+  };
+
+  if (showTextMetrics || hasMarkedTexts) {
     let textSource = if (hasMarkedTexts) markedTexts else autoTexts;
     let maxTexts = if (hasMarkedTexts) 4 else 1;
+    let targetBox = if (!hasMarkedTexts
+      && chosenBoxes.length > 0) chosenBoxes[0] else null;
 
-    for (let t in textSource) {
-      if (chosenTexts.length >= maxTexts) {
-        break;
-      }
-      let m = readNodeMetrics(t);
-      let tm = readTextMetrics(t);
-      if (m != null && tm != null && tm.width >= 20.0 && tm.height >= 8.0) {
-        let sc = if (m.scale > 1.01) m.scale else fallbackScale;
-        let vx = m.visualBounds.x - rootX;
-        let vy = m.visualBounds.y - rootY;
-        let baseY = vy + tm.baseline * sc;
-        let ascY = baseY - tm.ascent * sc;
-        let capY = baseY - tm.capHeight * sc;
-        let xhY = baseY - tm.xHeight * sc;
-        let descY = baseY + tm.descent * sc;
-        let lx = vx + tm.firstLineX * sc;
-        let lw = maxF32(tm.width * sc, 24.0);
-        chosenTexts.push(
-          new SpecsTextEntry(
-            t.mark,
+    if (targetBox != null) {
+      for (let t in textSource) {
+        let m = readNodeMetrics(t);
+        let tm = readTextMetrics(t);
+        if (m != null && tm != null && tm.width >= 6.0 && tm.height >= 6.0) {
+          let vx = m.visualBounds.x - rootX;
+          let vy = m.visualBounds.y - rootY;
+          if (boxContainsCenter(
+            targetBox,
             vx,
             vy,
             m.visualBounds.width,
-            m.visualBounds.height,
-            lx,
-            lw,
-            ascY,
-            capY,
-            xhY,
-            baseY,
-            descY,
-            tm
-          )
-        );
+            m.visualBounds.height
+          )) {
+            pushTextEntry(t, m, tm);
+            break;
+          }
+        }
+      }
+    }
+
+    if (chosenTexts.length == 0) {
+      for (let t in textSource) {
+        if (chosenTexts.length >= maxTexts) {
+          break;
+        }
+        let m = readNodeMetrics(t);
+        let tm = readTextMetrics(t);
+        if (m != null && tm != null && tm.width >= 20.0 && tm.height >= 8.0) {
+          pushTextEntry(t, m, tm);
+        }
+      }
+    }
+  } else if ((!hasMarkedBoxes || hasAttrTarget) && chosenBoxes.length > 0) {
+    let targetBox = chosenBoxes[0];
+    for (let t in autoTexts) {
+      let m = readNodeMetrics(t);
+      let tm = readTextMetrics(t);
+      if (m != null && tm != null && tm.width >= 6.0 && tm.height >= 6.0) {
+        let vx = m.visualBounds.x - rootX;
+        let vy = m.visualBounds.y - rootY;
+        if (boxContainsCenter(
+          targetBox,
+          vx,
+          vy,
+          m.visualBounds.width,
+          m.visualBounds.height
+        )) {
+          pushTextEntry(t, m, tm);
+          break;
+        }
       }
     }
   }
