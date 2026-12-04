@@ -8,7 +8,7 @@
  * typography, and density-aware spacing.
  */
 
-import {StringBuilder} from 'zena:core';
+import {Option, Some, StringBuilder, none} from 'zena:core';
 import {signal} from 'zena:signals';
 import {
   Align,
@@ -37,6 +37,13 @@ import {
   ui,
   useProp,
 } from '../../ui.zena';
+import {
+  Platform,
+  defaultPlatform,
+  formatShortcutKeys,
+  isModShortcutSpec,
+  parseShortcut,
+} from '../../interaction.zena';
 import {black, withAlpha} from '../../tokens/palette.zena';
 import {controlHeightMd} from '../../tokens/density.zena';
 import {
@@ -205,6 +212,28 @@ let separatorTextStyle = Style {
 };
 
 /**
+ * Resolve `KbdInput` into display keycaps, formatting `'Mod+...'` shortcuts
+ * using `platform` (`⌘` on macOS, `Ctrl` elsewhere) while keeping explicit
+ * keycap strings such as `'Cmd+K'` verbatim.
+ */
+export function resolveKbdKeys(input: KbdInput, platform: Option<Platform> = none): GrowableArray<String> {
+  if (input is String) {
+    let hasExplicitPlatform = platform is Some<Platform>;
+    if (hasExplicitPlatform || isModShortcutSpec(input)) {
+      if (let (true, sc) = parseShortcut(input)) {
+        let resolvedPlatform = if (let Some {value} = platform) {
+          value;
+        } else {
+          defaultPlatform();
+        };
+        return formatShortcutKeys(sc, resolvedPlatform);
+      }
+    }
+  }
+  return parseKbdKeys(input);
+}
+
+/**
  * Renders one or more keyboard shortcut keycaps styled with Tier 2 surface,
  * hairline/bevel border, monospace typography, and density tokens.
  */
@@ -213,10 +242,11 @@ export class Kbd extends View {
   @signal var #size: KbdSize;
   @signal var #separator: String | null;
   @signal var #style: Style | null;
+  @signal var #platform: Option<Platform>;
 
-  new(keys: KbdInput = '', size: KbdSize = KbdSize.Md, separator: String | null = null, style: Style | null = null) : #keys = keys, #size = size, #separator = separator, #style = style, super() {}
+  new(keys: KbdInput = '', size: KbdSize = KbdSize.Md, separator: String | null = null, style: Style | null = null, platform: Option<Platform> = none) : #keys = keys, #size = size, #separator = separator, #style = style, #platform = platform, super() {}
 
-  /** Key or shortcut specification (`'Cmd+K'` or `['Cmd', 'K']`). */
+  /** Key or shortcut specification (`'Cmd+K'`, `'Mod+K'`, or `['Cmd', 'K']`). */
   keys: KbdInput {
     get {
       return this.#keys;
@@ -256,6 +286,16 @@ export class Kbd extends View {
     }
   }
 
+  /** Optional target `Platform` override when formatting `Mod` shortcuts. */
+  platform: Option<Platform> {
+    get {
+      return this.#platform;
+    }
+    set(v) {
+      this.#platform = v;
+    }
+  }
+
   #effectiveRowStyle(): Style {
     let extra = this.#style;
     if (extra != null) {
@@ -265,7 +305,7 @@ export class Kbd extends View {
   }
 
   #ariaSummary(): String {
-    let parsed = parseKbdKeys(this.#keys);
+    let parsed = resolveKbdKeys(this.#keys, this.#platform);
     let sb = new StringBuilder();
     for (let i in 0..parsed.length) {
       if (i > 0) {
@@ -277,7 +317,7 @@ export class Kbd extends View {
   }
 
   #parts(): GrowableArray<KbdPart> {
-    let parsed = parseKbdKeys(this.#keys);
+    let parsed = resolveKbdKeys(this.#keys, this.#platform);
     let sep = this.#separator;
     let out = new GrowableArray<KbdPart>();
     var nextId = 0;

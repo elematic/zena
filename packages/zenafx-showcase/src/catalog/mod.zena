@@ -50,10 +50,7 @@ import {TokensCatalogView} from './tokens_tab.zena';
 let primaryModeTabs: Array<NavTabSpec> = [
   new NavTabSpec('tokens', 'Tokens'),
   new NavTabSpec('components', 'Components'),
-  new NavTabSpec('sink-prose', 'Sink 1: Prose'),
-  new NavTabSpec('sink-forms', 'Sink 2: Forms'),
-  new NavTabSpec('sink-chrome', 'Sink 3: Chrome'),
-  new NavTabSpec('sink-data', 'Sink 4: Data')
+  new NavTabSpec('sinks', 'Kitchen Sinks')
 ];
 
 let tokenSubTabs: Array<NavTabSpec> = [
@@ -70,6 +67,13 @@ let componentSubTabs: Array<NavTabSpec> = [
   new NavTabSpec('layout', 'Layout'),
   new NavTabSpec('app', 'App'),
   new NavTabSpec('data', 'Data')
+];
+
+let sinkSubTabs: Array<NavTabSpec> = [
+  new NavTabSpec('sink-prose', 'Editorial Prose'),
+  new NavTabSpec('sink-forms', 'Settings Form'),
+  new NavTabSpec('sink-chrome', 'App Chrome'),
+  new NavTabSpec('sink-data', '1K Data Grid')
 ];
 
 let catalogRootStyle = Style {
@@ -159,19 +163,30 @@ export class CatalogSection extends View {
   @signal var #mode: String;
   @signal var #tokenSubTab: String;
   @signal var #componentSubTab: String;
+  @signal var #sinkSubTab: String;
   #overlayTheme: Style | null;
 
-  new(initialMode: String = 'tokens', initialSubTab: String = 'palette', overlayTheme: Style | null = systemTheme) : #mode = initialMode, #tokenSubTab = if (initialMode
+  new(initialMode: String = 'tokens', initialSubTab: String = 'palette', overlayTheme: Style | null = systemTheme) : #mode = if (initialMode.startsWith(
+    'sink-'
+  )) 'sinks' else initialMode, #tokenSubTab = if (initialMode
     == 'tokens') initialSubTab else 'palette', #componentSubTab = if (initialMode
-    == 'components') initialSubTab else 'text', #overlayTheme = overlayTheme, super() {}
+    == 'components') initialSubTab else 'text', #sinkSubTab = if (initialMode.startsWith(
+    'sink-'
+  )) initialMode else if (initialMode
+    == 'sinks') initialSubTab else 'sink-prose', #overlayTheme = overlayTheme, super() {}
 
-  /** Active top-level catalog mode (`tokens`, `components`, or `sink-*`). */
+  /** Active top-level catalog mode (`tokens`, `components`, or `sinks`). */
   mode: String {
     get {
       return this.#mode;
     }
     set(v) {
-      this.#mode = v;
+      if (v.startsWith('sink-')) {
+        this.#mode = 'sinks';
+        this.#sinkSubTab = v;
+      } else {
+        this.#mode = v;
+      }
     }
   }
 
@@ -195,14 +210,31 @@ export class CatalogSection extends View {
     }
   }
 
+  /** Active Kitchen Sinks sub-tab (`sink-prose`, `sink-forms`, `sink-chrome`, `sink-data`). */
+  sinkSubTab: String {
+    get {
+      return this.#sinkSubTab;
+    }
+    set(v) {
+      this.#sinkSubTab = v;
+    }
+  }
+
   /** Programmatically switch mode and optional sub-tab (`'palette'`, `'controls'`, etc.). */
   navigate(mode: String, subTab: String | null = null): void {
+    if (mode.startsWith('sink-')) {
+      this.#mode = 'sinks';
+      this.#sinkSubTab = mode;
+      return;
+    }
     this.#mode = mode;
     if (subTab != null) {
       if (mode == 'tokens') {
         this.#tokenSubTab = subTab;
       } else if (mode == 'components') {
         this.#componentSubTab = subTab;
+      } else if (mode == 'sinks') {
+        this.#sinkSubTab = subTab;
       }
     }
   }
@@ -214,6 +246,9 @@ export class CatalogSection extends View {
     }
     if (m == 'components') {
       return `components:${this.#componentSubTab}`;
+    }
+    if (m == 'sinks') {
+      return `sinks:${this.#sinkSubTab}`;
     }
     return m;
   }
@@ -278,7 +313,22 @@ export class CatalogSection extends View {
         $(pills)
       };
     }
-    return null;
+    let sinkPills = sinkSubTabs.map(
+      (spec) => navPill(
+        spec,
+        this.#sinkSubTab == spec.id,
+        (id) => {
+          this.#sinkSubTab = id;
+        }
+      )
+    );
+    return @ui Box {
+      style: subNavBarStyle,
+      role: Role.Navigation,
+      ariaLabel: 'Kitchen Sink Pages',
+
+      $(sinkPills)
+    };
   }
 
   #renderActiveBody(): View {
@@ -305,16 +355,17 @@ export class CatalogSection extends View {
       }
       return new TextCatalogView();
     }
-    if (m == 'sink-prose') {
-      return new KitchenSinkProseView();
-    }
-    if (m == 'sink-forms') {
+    let sink = this.#sinkSubTab;
+    if (sink == 'sink-forms') {
       return new KitchenSinkFormsView(this.#overlayTheme);
     }
-    if (m == 'sink-chrome') {
+    if (sink == 'sink-chrome') {
       return new KitchenSinkChromeView(this.#overlayTheme);
     }
-    return new KitchenSinkDataView();
+    if (sink == 'sink-data') {
+      return new KitchenSinkDataView();
+    }
+    return new KitchenSinkProseView();
   }
 
   build(): TemplateInstance {
