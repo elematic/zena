@@ -29,6 +29,7 @@ import {
   KbdSize,
   Orientation,
   Overflow,
+  Position,
   Role,
   SegmentOption,
   SegmentedControl,
@@ -150,7 +151,8 @@ let scrollWrapStyle = Style {
   width: full,
   grow: 1.0,
   minHeight: px(0.0),
-  axis: Axis.Row,
+  position: Position.Relative,
+  axis: Axis.Column,
   align: Align.Stretch
 };
 
@@ -160,15 +162,25 @@ let readingColumnOuterStyle = Style {
   align: Align.Center
 };
 
+let readingColumnOuterTocStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Center,
+  padding: { right: 232.0 }
+};
+
 let tocRailStyle = Style {
-  width: px(216.0),
+  position: Position.Absolute,
+  top: px(20.0),
+  right: px(22.0),
+  width: px(196.0),
   axis: Axis.Column,
   align: Align.Stretch,
-  padding: { x: 14.0, y: 24.0 },
-  gap: 6.0,
+  padding: { left: 12.0, right: 8.0, top: 8.0, bottom: 8.0 },
+  gap: 4.0,
   borderWidths: { left: 1.0 },
-  shrink: 0.0,
 
+  useProp(backgroundProp, surfaceCanvas)
   useProp(borderColorProp, borderSubtle)
 };
 
@@ -319,10 +331,11 @@ function buildCatalogCommands() {
 final class ScrollableReadingPane extends View {
   @signal var maxHeightPx: f32 = 760.0;
   #body: View;
+  #reserveTocSpace: () => boolean;
   var onScrollY: ((scrollY: f32, reachY: f32) => void) | null = null;
   var #inst: TemplateInstance | null = null;
 
-  new(body: View) : #body = body, super() {}
+  new(body: View, reserveTocSpace: () => boolean) : #body = body, #reserveTocSpace = reserveTocSpace, super() {}
 
   scrollToY(y: f32): void {
     let inst = this.#inst;
@@ -345,6 +358,14 @@ final class ScrollableReadingPane extends View {
     };
   }
 
+  #outerStyle(): Style {
+    return if (this.#reserveTocSpace()) {
+      readingColumnOuterTocStyle;
+    } else {
+      readingColumnOuterStyle;
+    };
+  }
+
   build(): TemplateInstance {
     let inst = @ui Box {
       style: $(this.#paneStyle()),
@@ -353,7 +374,7 @@ final class ScrollableReadingPane extends View {
 
       Box {
         mark: 'catalog-page-content',
-        style: readingColumnOuterStyle,
+        style: $(this.#outerStyle()),
 
         $(this.#body)
       }
@@ -380,14 +401,23 @@ final class ScrollableReadingPane extends View {
 final class PageScrollViewport extends View {
   @signal var #viewportWidthPx: f32 = 1120.0;
   #toc: CatalogToc;
-  #scrollPane: ScrollableReadingPane;
+  var #scrollPane: ScrollableReadingPane;
 
   new(body: View, toc: CatalogToc) : #toc = toc, #scrollPane = new ScrollableReadingPane(
-    body
+    body,
+    () => false
   ), super() {
+    this.#scrollPane = new ScrollableReadingPane(
+      body,
+      () => this.#hasFloatingToc()
+    );
     this.#scrollPane.onScrollY = (scrollY, reachY) => {
       this.#syncActiveSection(scrollY, reachY);
     };
+  }
+
+  #hasFloatingToc(): boolean {
+    return this.#toc.entries.length > 0 && this.#viewportWidthPx >= 860.0;
   }
 
   refresh(): void {
@@ -458,10 +488,10 @@ final class PageScrollViewport extends View {
   }
 
   #renderTocRail(): TemplateInstance | null {
-    let entries = this.#toc.entries;
-    if (entries.length == 0 || this.#viewportWidthPx < 860.0) {
+    if (!this.#hasFloatingToc()) {
       return null;
     }
+    let entries = this.#toc.entries;
     let activeId = this.#toc.activeId;
     let rows = entries.map(
       (entry) => {

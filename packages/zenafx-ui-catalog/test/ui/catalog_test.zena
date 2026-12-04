@@ -265,14 +265,14 @@ export let tests = suite(
             'expected sidebar Filter catalog searchbox'
           );
           await host.clickRect(searchBoxes[0]);
-          await host.typeText('Segmented');
+          await host.typeText('ToggleButton');
           await host.settle();
           equal(
             host.findText('Radii, Borders & Strokes', true).length,
             0,
             'expected unrelated sidebar rows hidden by search filter'
           );
-          await host.clickText('Button & SegmentedControl', true);
+          await host.clickText('Button', true);
           await host.settle();
           equal(
             app.state().routeId,
@@ -437,8 +437,15 @@ export let tests = suite(
         );
         try {
           isTrue(
-            host.sceneSnapshot().contains('Heading & Paragraph'),
+            host.sceneSnapshot().contains('Heading Levels'),
             'expected components/heading'
+          );
+
+          isTrue(app.navigate('components/paragraph'));
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('Lists & Descriptions'),
+            'expected components/paragraph'
           );
 
           isTrue(app.navigate('components/inline'));
@@ -447,6 +454,9 @@ export let tests = suite(
             host.sceneSnapshot().contains('Formatting Spans'),
             'expected components/inline'
           );
+
+          isTrue(app.navigate('components/link'));
+          await host.settle();
           await host.clickText('Read Design Tokens ↗', true);
           await host.settle();
           isTrue(
@@ -469,11 +479,25 @@ export let tests = suite(
             'expected box specs metrics on badge page'
           );
 
+          isTrue(app.navigate('components/tag'));
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('Removed 0x'),
+            'expected components/tag'
+          );
+
           isTrue(app.navigate('components/callout'));
           await host.settle();
           isTrue(
-            host.sceneSnapshot().contains('Semantic Tones & Alerts'),
+            host.sceneSnapshot().contains('Semantic Tones'),
             'expected components/callout'
+          );
+
+          isTrue(app.navigate('components/alert'));
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('Live-region Alert'),
+            'expected components/alert'
           );
 
           isTrue(app.navigate('components/code-block'));
@@ -558,11 +582,12 @@ export let tests = suite(
             'expected components/miller-columns'
           );
 
-          isTrue(app.navigate('components/toolbar-status'));
+          isTrue(app.navigate('components/toolbar'));
           await host.settle();
           isTrue(
-            host.sceneSnapshot().contains('StatusBar Semantic Tones'),
-            'expected components/toolbar-status'
+            host.sceneSnapshot().contains('Editor actions')
+              || host.sceneSnapshot().contains('Toolbar'),
+            'expected components/toolbar'
           );
           await host.clickText('Save', true);
           await host.settle();
@@ -571,11 +596,25 @@ export let tests = suite(
             'expected toolbar click readout'
           );
 
+          isTrue(app.navigate('components/activity-bar'));
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('Active Rail Section'),
+            'expected components/activity-bar'
+          );
+
+          isTrue(app.navigate('components/status-bar'));
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('StatusBar Semantic Tones'),
+            'expected components/status-bar'
+          );
+
           isTrue(app.navigate('components/menu'));
           await host.settle();
           let menuSnap = host.sceneSnapshot();
           isTrue(
-            menuSnap.contains('Inline MenuPanel'),
+            menuSnap.contains('Menu & MenuPanel'),
             'expected components/menu'
           );
           isTrue(
@@ -583,24 +622,50 @@ export let tests = suite(
             'expected inline MenuPanel row'
           );
 
-          isTrue(app.navigate('components/command-toast'));
+          isTrue(app.navigate('components/menu-bar'));
           await host.settle();
           isTrue(
-            host.sceneSnapshot().contains('Toast Tone Variants'),
-            'expected components/command-toast'
+            host.sceneSnapshot().contains('MenuBar'),
+            'expected components/menu-bar'
           );
-          await host.clickText('Show Toast', true);
+
+          isTrue(app.navigate('components/menu-button'));
           await host.settle();
           isTrue(
-            host.sceneSnapshot().contains('Enqueued info toast'),
-            'expected ToastHost enqueue log'
+            host.sceneSnapshot().contains('Actions'),
+            'expected components/menu-button'
           );
+
+          isTrue(app.navigate('components/context-menu'));
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('Right-click or Ctrl+click'),
+            'expected components/context-menu'
+          );
+
+          isTrue(app.navigate('components/command-palette'));
+          await host.settle();
           await host.clickText('Open Specimen Palette', true);
           await host.settle();
           equal(
             host.findRole('dialog').length,
             1,
             'expected specimen palette open'
+          );
+          await host.pressKey('Escape');
+          await host.settle();
+
+          isTrue(app.navigate('components/toast'));
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('Toast Tone Variants'),
+            'expected components/toast'
+          );
+          await host.clickText('Show Toast', true);
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('Enqueued info toast'),
+            'expected ToastHost enqueue log'
           );
         } finally {
           host.unmount();
@@ -834,6 +899,101 @@ export let tests = suite(
           isTrue(
             host.sceneSnapshot().contains('Semantic Intent Matrix'),
             'expected Colors content after Left Nav navigation'
+          );
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'Left Nav 2-level collapsible subsections, far-right viewport scrollbar, non-overlapping floating ToC, and widget Specs',
+      async () => {
+        let app = new CatalogApp(
+          new CatalogState(new CatalogConfig('components/button'))
+        );
+        let host = await TestHost.mount(
+          app,
+          { width: 1440 as u32, height: 900 as u32 }
+        );
+        try {
+          await host.settle();
+
+          isTrue(
+            host.findText('Heading', true).length >= 1,
+            'expected Text & Prose child expanded initially'
+          );
+          await host.clickText('Text & Prose', true);
+          await host.settle();
+          equal(
+            host.findText('Heading', true).length,
+            0,
+            'expected Text & Prose children collapsed after subsection header click'
+          );
+          await host.clickText('Text & Prose', true);
+          await host.settle();
+          isTrue(
+            host.findText('Heading', true).length >= 1,
+            'expected Text & Prose children restored after second click'
+          );
+
+          let viewports = host.findRole('region');
+          var foundFullRightViewport = false;
+          var tocRightEdge: f32 = 0.0;
+          var tocLeftEdge: f32 = 1440.0;
+          for (let r in viewports) {
+            if (r.x > 200.0 && r.x + r.width >= 1438.0) {
+              foundFullRightViewport = true;
+            }
+          }
+          isTrue(
+            foundFullRightViewport,
+            'expected full-width reading viewport extending to far-right window edge (1440px)'
+          );
+          let onThisPage = host.findText('On This Page', true);
+          isTrue(
+            onThisPage.length >= 1,
+            'expected floating On This Page header'
+          );
+          tocLeftEdge = onThisPage[0].x - 16.0;
+          tocRightEdge = onThisPage[0].x + onThisPage[0].width;
+          isTrue(
+            tocLeftEdge > 850.0,
+            'expected floating ToC anchored on right'
+          );
+          isTrue(
+            tocRightEdge < 1438.0,
+            'expected floating ToC clear of scrollbar'
+          );
+
+          let overviewBtns = host.findText('Deploy Build', true);
+          isTrue(overviewBtns.length >= 1);
+          isTrue(
+            overviewBtns[0].x + overviewBtns[0].width < tocLeftEdge,
+            'expected stage controls completely clear of floating ToC'
+          );
+
+          let specsBtns = host.findText('Specs', true);
+          let a11yBtns = host.findText('A11y', true);
+          isTrue(specsBtns.length >= 1 && a11yBtns.length >= 1);
+          await host.clickRect(specsBtns[0]);
+          await host.settle();
+          await host.clickRect(a11yBtns[0]);
+          await host.settle();
+          let btnSpecsSnap = host.sceneSnapshot();
+          isTrue(
+            btnSpecsSnap.contains('pad='),
+            `expected Button padding metric in Specs summary, got=${btnSpecsSnap}`
+          );
+          isTrue(
+            btnSpecsSnap.contains('base='),
+            `expected Button label text baseline in Specs summary, got=${btnSpecsSnap}`
+          );
+          isTrue(
+            btnSpecsSnap.contains('1x')
+              && btnSpecsSnap.contains('1.5x')
+              && btnSpecsSnap.contains('2x'),
+            'expected labeled Zoom slider stops 1x, 1.5x, 2x'
           );
         } finally {
           host.unmount();

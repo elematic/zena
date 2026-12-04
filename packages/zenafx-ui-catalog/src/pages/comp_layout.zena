@@ -1,6 +1,6 @@
 /**
- * Layout & Navigation linear documentation pages (`components/card-panel`
- * through `components/overlays`) for `packages/zenafx-ui-catalog`.
+ * Layout & Navigation linear documentation pages (`components/card`
+ * through `components/overlay`) for `packages/zenafx-ui-catalog`.
  */
 
 import {GrowableArray, none, some} from 'zena:core';
@@ -38,6 +38,11 @@ import {
   ListItem,
   ListView,
   Orientation,
+  OverlayAnchor,
+  OverlayDismissReason,
+  OverlayHandle,
+  OverlaySpec,
+  OverlayTier,
   Pane,
   Panel,
   Placement,
@@ -59,10 +64,12 @@ import {
   Tabs,
   TemplateInstance,
   Text,
+  ThemeProvider,
   Tooltip,
   VStack,
   View,
   backgroundProp,
+  black,
   borderColorProp,
   borderSubtle,
   borderWidth,
@@ -78,9 +85,12 @@ import {
   iconSparkles,
   iconTrash,
   iconWarning,
+  openOverlay,
   px,
   radiusMd,
+  shadowLg,
   surfaceChrome,
+  surfaceRaised,
   surfaceSunken,
   systemTheme,
   textColorProp,
@@ -88,10 +98,12 @@ import {
   textSecondary,
   ui,
   useProp,
+  withAlpha,
 } from 'zenafx-ui';
 import {CatalogPageMeta, findCatalogPage} from '../router.zena';
 import {
   SelectKnob,
+  Story,
   StoryContext,
   StoryDrawer,
   SwitchKnob,
@@ -189,13 +201,66 @@ function drawerSideCodeName(raw: String) {
 }
 
 function parsePlacement(raw: String) {
-  if (raw == 'top') {
+  if (raw == 'top-start' || raw == 'top') {
     return Placement.TopStart;
   }
-  if (raw == 'right') {
+  if (raw == 'top-center') {
+    return Placement.TopCenter;
+  }
+  if (raw == 'top-end') {
+    return Placement.TopEnd;
+  }
+  if (raw == 'bottom-center') {
+    return Placement.BottomCenter;
+  }
+  if (raw == 'bottom-end') {
+    return Placement.BottomEnd;
+  }
+  if (raw == 'left-start') {
+    return Placement.LeftStart;
+  }
+  if (raw == 'left-center') {
+    return Placement.LeftCenter;
+  }
+  if (raw == 'left-end') {
+    return Placement.LeftEnd;
+  }
+  if (raw == 'right-start' || raw == 'right') {
     return Placement.RightStart;
   }
+  if (raw == 'right-center') {
+    return Placement.RightCenter;
+  }
+  if (raw == 'right-end') {
+    return Placement.RightEnd;
+  }
   return Placement.BottomStart;
+}
+
+function parseOverlayTier(raw: String) {
+  if (raw == 'dialog') {
+    return OverlayTier.Dialog;
+  }
+  if (raw == 'drawer') {
+    return OverlayTier.Drawer;
+  }
+  if (raw == 'tooltip') {
+    return OverlayTier.Tooltip;
+  }
+  return OverlayTier.Popover;
+}
+
+function overlayTierCodeName(raw: String) {
+  if (raw == 'dialog') {
+    return 'Dialog';
+  }
+  if (raw == 'drawer') {
+    return 'Drawer';
+  }
+  if (raw == 'tooltip') {
+    return 'Tooltip';
+  }
+  return 'Popover';
 }
 
 let cardVariantOptions: Array<SelectOption> = [
@@ -226,6 +291,28 @@ let placementOptions: Array<SelectOption> = [
   { value: 'bottom', label: 'BottomStart' },
   { value: 'top', label: 'TopStart' },
   { value: 'right', label: 'RightStart' }
+];
+
+let fullPlacementOptions: Array<SelectOption> = [
+  { value: 'bottom-start', label: 'BottomStart' },
+  { value: 'bottom-center', label: 'BottomCenter' },
+  { value: 'bottom-end', label: 'BottomEnd' },
+  { value: 'top-start', label: 'TopStart' },
+  { value: 'top-center', label: 'TopCenter' },
+  { value: 'top-end', label: 'TopEnd' },
+  { value: 'left-start', label: 'LeftStart' },
+  { value: 'left-center', label: 'LeftCenter' },
+  { value: 'left-end', label: 'LeftEnd' },
+  { value: 'right-start', label: 'RightStart' },
+  { value: 'right-center', label: 'RightCenter' },
+  { value: 'right-end', label: 'RightEnd' }
+];
+
+let overlayTierOptions: Array<SelectOption> = [
+  { value: 'popover', label: 'Popover' },
+  { value: 'dialog', label: 'Dialog' },
+  { value: 'drawer', label: 'Drawer' },
+  { value: 'tooltip', label: 'Tooltip' }
 ];
 
 let paneTitleStyle = Style {
@@ -373,7 +460,7 @@ function buildCarouselSlides(): Array<CarouselSlide> {
 }
 
 /**
- * Interactive documentation pages for the 6 Layout & Navigation routes.
+ * Interactive documentation pages for the 15 Layout & Navigation routes.
  */
 export class LayoutComponentPage extends View {
   #meta: CatalogPageMeta;
@@ -394,6 +481,9 @@ export class LayoutComponentPage extends View {
   // Tabs & Breadcrumbs
   @signal var #tabVariant: String = 'underline';
   @signal var #activeTabId: String = 'overview';
+  @signal var #underlineTabId: String = 'one';
+  @signal var #pillTabId: String = 'two';
+  @signal var #documentTabId: String = 'three';
   @signal var #crumbSelected: String = 'button.zena';
 
   // Disclosure & Accordion
@@ -416,6 +506,17 @@ export class LayoutComponentPage extends View {
   @signal var #drawerSide: String = 'right';
   @signal var #popoverOpen: boolean = false;
   @signal var #popoverPlacement: String = 'bottom';
+  @signal var #tooltipClicks: i32 = 0;
+  @signal var #overlayTier: String = 'dialog';
+  @signal var #overlayModal: boolean = true;
+  @signal var #overlayDismissOutside: boolean = true;
+  @signal var #overlayDismissEscape: boolean = true;
+  @signal var #overlayLog: String = 'overlay=closed';
+  @signal var #anchorPlacement: String = 'bottom-start';
+  @signal var #anchorFlip: boolean = true;
+  @signal var #anchorShift: boolean = true;
+  @signal var #anchorOpen: boolean = false;
+  var #customOverlayHandle: OverlayHandle | null = null;
 
   new(meta: CatalogPageMeta, themeSignal: () => Style, densitySignal: () => Density, overlayTheme: Style = systemTheme, toc: CatalogToc | null = null) : #meta = meta, #themeSignal = themeSignal, #densitySignal = densitySignal, #overlayTheme = overlayTheme, #toc = toc, super() {
     untrack(
@@ -425,13 +526,25 @@ export class LayoutComponentPage extends View {
     );
   }
 
-  #renderCardPanelPage(): TemplateInstance {
+  #closeCustomOverlay(): void {
+    let h = this.#customOverlayHandle;
+    if (h != null) {
+      this.#customOverlayHandle = null;
+      h.close();
+    }
+  }
+
+  dispose(): void {
+    this.#closeCustomOverlay();
+    super.dispose();
+  }
+
+  #renderCardPage(): TemplateInstance {
     let overviewStory = specimenStory(
       (ctx) => {
         let disabled = ctx.isDisabled();
         let variant = parseCardVariant(this.#cardVariant);
         return @ui Box {
-          mark: 'specs-card-primary',
           style: wrapRowStyle,
 
           Card(
@@ -478,7 +591,6 @@ export class LayoutComponentPage extends View {
 
     let variantsStory = specimenStory(
       (_ctx) => @ui Box {
-        mark: 'specs-card-variants',
         style: Style {
           width: full,
           axis: Axis.Row,
@@ -553,6 +665,33 @@ export class LayoutComponentPage extends View {
       'Card Variants'
     );
 
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'COMPONENTS · LAYOUT & NAVIGATION',
+        this.#meta.title,
+        this.#meta.summary,
+        'Containers'
+      ))
+      $(catalogSection(
+        'overview',
+        'Overview',
+        'Interactive Card with configurable surface variant, header/footer slots, and pointer activation.',
+        overviewStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'variants',
+        'Card Variants',
+        'Raised, Outlined, and Subtle cards distinguish primary groupings from secondary recessed containers.',
+        variantsStory,
+        this.#toc
+      ))
+    };
+  }
+
+  #renderPanelPage(): TemplateInstance {
     let panelStackStory = specimenStory(
       (_ctx) => @ui Panel(
         'Collapsible Inspector Panel',
@@ -625,20 +764,6 @@ export class LayoutComponentPage extends View {
       ))
       $(catalogSection(
         'overview',
-        'Overview',
-        'Interactive Card with configurable surface variant, header/footer slots, and pointer activation.',
-        overviewStory,
-        this.#toc
-      ))
-      $(catalogSection(
-        'variants',
-        'Card Variants',
-        'Raised, Outlined, and Subtle cards distinguish primary groupings from secondary recessed containers.',
-        variantsStory,
-        this.#toc
-      ))
-      $(catalogSection(
-        'panel-stacks',
         'Panel, Pane & Stack Helpers',
         'Combine collapsible Panel chrome with VStack, HStack, Spacer, HairlineRule, and nested Pane regions.',
         panelStackStory,
@@ -647,7 +772,7 @@ export class LayoutComponentPage extends View {
     };
   }
 
-  #renderSplitScrollPage(): TemplateInstance {
+  #renderSplitViewPage(): TemplateInstance {
     let splitStory = specimenStory(
       (_ctx) => {
         let leftPane = @ui Box {
@@ -723,6 +848,26 @@ export class LayoutComponentPage extends View {
       'Nested SplitView'
     );
 
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'COMPONENTS · LAYOUT & NAVIGATION',
+        this.#meta.title,
+        this.#meta.summary,
+        'Panes'
+      ))
+      $(catalogSection(
+        'overview',
+        'Resizable SplitView',
+        'Compose horizontal and vertical SplitPanes with min/max bounds, collapse flags, and keyboard-draggable dividers.',
+        splitStory,
+        this.#toc
+      ))
+    };
+  }
+
+  #renderScrollViewPage(): TemplateInstance {
     let scrollStory = specimenStory(
       (_ctx) => {
         let scrollItems = new GrowableArray<TemplateInstance>();
@@ -788,17 +933,10 @@ export class LayoutComponentPage extends View {
         'COMPONENTS · LAYOUT & NAVIGATION',
         this.#meta.title,
         this.#meta.summary,
-        'Panes & Scroll'
+        'Scroll'
       ))
       $(catalogSection(
         'overview',
-        'Resizable SplitView',
-        'Compose horizontal and vertical SplitPanes with min/max bounds, collapse flags, and keyboard-draggable dividers.',
-        splitStory,
-        this.#toc
-      ))
-      $(catalogSection(
-        'scroll-view',
         'Constrained ScrollView',
         'ScrollView constrains vertical or horizontal overflow inside a fixed or flex viewport with live scroll callbacks.',
         scrollStory,
@@ -807,7 +945,72 @@ export class LayoutComponentPage extends View {
     };
   }
 
-  #renderTabsBreadcrumbsPage(): TemplateInstance {
+  #makeTabVariantStory(label: String, variant: TabVariant, variantName: String, getId: () => String, setId: (id: String) => void): Story {
+    return specimenStory(
+      (_ctx) => {
+        let items: Array<TabItem> = [
+          new TabItem(
+            'one',
+            'Files',
+            () => @ui Box {
+              style: Style { padding: { x: 12.0, y: 8.0 } },
+
+              Text(`${label}: workspace files view`) { style: captionTextStyle }
+            }
+          ),
+          new TabItem(
+            'two',
+            'Outline',
+            () => @ui Box {
+              style: Style { padding: { x: 12.0, y: 8.0 } },
+
+              Text(
+                `${label}: document symbol outline`
+              ) { style: captionTextStyle }
+            }
+          ),
+          new TabItem(
+            'three',
+            'History',
+            () => @ui Box {
+              style: Style { padding: { x: 12.0, y: 8.0 } },
+
+              Text(`${label}: revision timeline`) { style: captionTextStyle }
+            }
+          )
+        ];
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 8.0
+          },
+
+          Tabs(
+            items,
+            untrack(getId),
+            variant,
+            TabActivation.Automatic,
+            setId,
+            null,
+            `${label} tabs preview`,
+            Style { width: full, shrink: 0.0 }
+          ) { activeId: $(getId()) }
+          Text($(`activeTab=${getId()}`)) { style: monoReadoutStyle }
+        };
+      },
+      [],
+      () => `Tabs(items, '${getId()}', TabVariant.${variantName}, TabActivation.Automatic, onSelect)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      `${label} Tabs`
+    );
+  }
+
+  #renderTabsPage(): TemplateInstance {
     let overviewStory = specimenStory(
       (_ctx) => {
         let variant = parseTabVariant(this.#tabVariant);
@@ -899,60 +1102,75 @@ export class LayoutComponentPage extends View {
       'Interactive Tabs'
     );
 
-    let variantsStory = specimenStory(
-      (_ctx) => {
-        let previewItems: Array<TabItem> = [
-          new TabItem('one', 'Files'),
-          new TabItem('two', 'Outline'),
-          new TabItem('three', 'History')
-        ];
-        return @ui Box {
-          mark: 'specs-tab-variants',
-          style: Style {
-            width: full,
-            axis: Axis.Column,
-            align: Align.Stretch,
-            gap: 12.0
-          },
-
-          Tabs(
-            previewItems,
-            'one',
-            TabVariant.Underline,
-            TabActivation.Automatic,
-            null,
-            null,
-            'Underline tabs preview'
-          )
-          Tabs(
-            previewItems,
-            'two',
-            TabVariant.Pill,
-            TabActivation.Automatic,
-            null,
-            null,
-            'Pill tabs preview'
-          )
-          Tabs(
-            previewItems,
-            'three',
-            TabVariant.Document,
-            TabActivation.Automatic,
-            null,
-            null,
-            'Document tabs preview'
-          )
-        };
-      },
-      [],
-      () => `Tabs(items, 'one', TabVariant.Underline)\nTabs(items, 'two', TabVariant.Pill)\nTabs(items, 'three', TabVariant.Document)`,
-      false,
-      StoryDrawer.None,
-      false,
-      this.#overlayTheme,
-      'Tab Visual Variants'
+    let underlineStory = this.#makeTabVariantStory(
+      'Underline',
+      TabVariant.Underline,
+      'Underline',
+      () => this.#underlineTabId,
+      (nextId) => {
+        this.#underlineTabId = nextId;
+      }
+    );
+    let pillStory = this.#makeTabVariantStory(
+      'Pill',
+      TabVariant.Pill,
+      'Pill',
+      () => this.#pillTabId,
+      (nextId) => {
+        this.#pillTabId = nextId;
+      }
+    );
+    let documentStory = this.#makeTabVariantStory(
+      'Document',
+      TabVariant.Document,
+      'Document',
+      () => this.#documentTabId,
+      (nextId) => {
+        this.#documentTabId = nextId;
+      }
     );
 
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'COMPONENTS · LAYOUT & NAVIGATION',
+        this.#meta.title,
+        this.#meta.summary,
+        'Navigation'
+      ))
+      $(catalogSection(
+        'overview',
+        'Tabs Overview',
+        'WAI-ARIA tablist with leading icons, badge dots, disabled items, and reactive panel switching.',
+        overviewStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'underline',
+        'Underline',
+        'Full-width bottom hairline indicator suited for settings panes and section bars.',
+        underlineStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'pill',
+        'Pill',
+        'Compact rounded pill buttons for toolbar view switchers.',
+        pillStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'document',
+        'Document',
+        'Editor-style top-accented tabs designed for multi-file strips.',
+        documentStory,
+        this.#toc
+      ))
+    };
+  }
+
+  #renderBreadcrumbsPage(): TemplateInstance {
     let breadcrumbsStory = specimenStory(
       (_ctx) => {
         let crumbs: Array<BreadcrumbItem> = [
@@ -996,21 +1214,7 @@ export class LayoutComponentPage extends View {
       ))
       $(catalogSection(
         'overview',
-        'Tabs Overview',
-        'WAI-ARIA tablist with leading icons, badge dots, disabled items, and reactive panel switching.',
-        overviewStory,
-        this.#toc
-      ))
-      $(catalogSection(
-        'variants',
-        'Tab Variants',
-        'Underline, Pill, and Document styles adapt Tabs to full-width toolbars or tabbed editor strips.',
-        variantsStory,
-        this.#toc
-      ))
-      $(catalogSection(
-        'breadcrumbs',
-        'Breadcrumbs',
+        'Breadcrumbs Path Trail',
         'Path trail with folder/file icons and interactive segment callbacks.',
         breadcrumbsStory,
         this.#toc
@@ -1075,6 +1279,26 @@ export class LayoutComponentPage extends View {
       'Single Disclosure'
     );
 
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'COMPONENTS · LAYOUT & NAVIGATION',
+        this.#meta.title,
+        this.#meta.summary,
+        'Progressive Disclosure'
+      ))
+      $(catalogSection(
+        'overview',
+        'Disclosure Overview',
+        'Standalone collapsible section with leading icon, trailing badge slot, and controlled expanded state.',
+        disclosureStory,
+        this.#toc
+      ))
+    };
+  }
+
+  #renderAccordionPage(): TemplateInstance {
     let accordionStory = specimenStory(
       (_ctx) => {
         let accItems: Array<AccordionItem> = [
@@ -1154,13 +1378,6 @@ export class LayoutComponentPage extends View {
       ))
       $(catalogSection(
         'overview',
-        'Disclosure Overview',
-        'Standalone collapsible section with leading icon, trailing badge slot, and controlled expanded state.',
-        disclosureStory,
-        this.#toc
-      ))
-      $(catalogSection(
-        'accordion',
         'Accordion Group',
         'Coordinated multi-section Accordion supporting single or multi-expand mode and disabled headers.',
         accordionStory,
@@ -1169,7 +1386,7 @@ export class LayoutComponentPage extends View {
     };
   }
 
-  #renderListCarouselPage(): TemplateInstance {
+  #renderListViewPage(): TemplateInstance {
     let listStory = specimenStory(
       (_ctx) => {
         let items = buildSampleListItems();
@@ -1182,7 +1399,6 @@ export class LayoutComponentPage extends View {
           },
 
           Box {
-            mark: 'specs-list-box',
             style: Style {
               width: full,
               height: px(190.0),
@@ -1219,6 +1435,26 @@ export class LayoutComponentPage extends View {
       'Selectable ListView'
     );
 
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'COMPONENTS · LAYOUT & NAVIGATION',
+        this.#meta.title,
+        this.#meta.summary,
+        'Lists'
+      ))
+      $(catalogSection(
+        'overview',
+        'ListView Overview',
+        'Keyboard-accessible ListView backed by SelectionModel with leading icons and secondary descriptions.',
+        listStory,
+        this.#toc
+      ))
+    };
+  }
+
+  #renderCarouselPage(): TemplateInstance {
     let carouselStory = specimenStory(
       (_ctx) => {
         let slides = buildCarouselSlides();
@@ -1270,17 +1506,10 @@ export class LayoutComponentPage extends View {
         'COMPONENTS · LAYOUT & NAVIGATION',
         this.#meta.title,
         this.#meta.summary,
-        'Lists & Slides'
+        'Slides'
       ))
       $(catalogSection(
         'overview',
-        'ListView Overview',
-        'Keyboard-accessible ListView backed by SelectionModel with leading icons and secondary descriptions.',
-        listStory,
-        this.#toc
-      ))
-      $(catalogSection(
-        'carousel',
         'Carousel',
         'Multi-slide Carousel with previous/next steppers, indicator dots, and optional wrap-around looping.',
         carouselStory,
@@ -1289,7 +1518,7 @@ export class LayoutComponentPage extends View {
     };
   }
 
-  #renderOverlaysPage(): TemplateInstance {
+  #renderDialogPage(): TemplateInstance {
     let dialogStory = specimenStory(
       (ctx) => {
         let disabled = ctx.isDisabled();
@@ -1303,7 +1532,6 @@ export class LayoutComponentPage extends View {
           },
 
           Box {
-            mark: 'specs-overlay-dialogs',
             style: wrapRowStyle,
 
             $(new ButtonView(
@@ -1403,6 +1631,26 @@ export class LayoutComponentPage extends View {
       'Dialog & AlertDialog'
     );
 
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'COMPONENTS · LAYOUT & NAVIGATION',
+        this.#meta.title,
+        this.#meta.summary,
+        'Overlays'
+      ))
+      $(catalogSection(
+        'overview',
+        'Dialog & AlertDialog',
+        'Centered modal dialogs with focus trapping, scrim backdrop, Escape dismissal, and destructive confirmation prompts.',
+        dialogStory,
+        this.#toc
+      ))
+    };
+  }
+
+  #renderDrawerPage(): TemplateInstance {
     let drawerStory = specimenStory(
       (ctx) => {
         let disabled = ctx.isDisabled();
@@ -1484,6 +1732,26 @@ export class LayoutComponentPage extends View {
       'Edge Drawer'
     );
 
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'COMPONENTS · LAYOUT & NAVIGATION',
+        this.#meta.title,
+        this.#meta.summary,
+        'Overlays'
+      ))
+      $(catalogSection(
+        'overview',
+        'Edge Drawer',
+        'Slide-over sheets anchored to the left, right, or bottom viewport edge with backdrop dismissal.',
+        drawerStory,
+        this.#toc
+      ))
+    };
+  }
+
+  #renderPopoverPage(): TemplateInstance {
     let popoverStory = specimenStory(
       (ctx) => {
         let disabled = ctx.isDisabled();
@@ -1510,29 +1778,12 @@ export class LayoutComponentPage extends View {
           },
 
           Box {
-            mark: 'specs-popover-tooltip',
             style: wrapRowStyle,
 
             $(popoverTrigger)
-            Tooltip {
-              label: 'Save Snapshot',
-              shortcut: 'Mod+Enter',
-              placement: Placement.TopCenter,
-              delayMs: 100,
-              theme: $(this.#themeSignal()),
-
-              ButtonView(
-                'Hover for Tooltip',
-                null,
-                ButtonVariant.Outline,
-                ControlSize.Md,
-                iconInfo,
-                null,
-                false,
-                false,
-                disabled
-              )
-            }
+            Text(
+              $(`open=${this.#popoverOpen} · placement=${this.#popoverPlacement}`)
+            ) { style: monoReadoutStyle }
           }
           Popover {
             open: $(this.#popoverOpen),
@@ -1570,12 +1821,12 @@ export class LayoutComponentPage extends View {
           }
         )
       ],
-      () => `Popover { open: $(open), anchorView: trigger, content: ... }\nTooltip { label: 'Save Snapshot', shortcut: 'Mod+Enter' }`,
+      () => `Popover {\n  open: $(open),\n  anchorView: trigger,\n  placement: Placement.BottomStart,\n  content: () => ...\n}`,
       false,
       StoryDrawer.None,
       false,
       this.#overlayTheme,
-      'Popover & Tooltip'
+      'Anchored Popover'
     );
 
     return @ui Box {
@@ -1585,27 +1836,379 @@ export class LayoutComponentPage extends View {
         'COMPONENTS · LAYOUT & NAVIGATION',
         this.#meta.title,
         this.#meta.summary,
-        'Portals & Overlays'
+        'Overlays'
       ))
       $(catalogSection(
         'overview',
-        'Dialog & AlertDialog',
-        'Centered modal dialogs with focus trapping, scrim backdrop, Escape dismissal, and destructive confirmation prompts.',
-        dialogStory,
-        this.#toc
-      ))
-      $(catalogSection(
-        'drawer',
-        'Edge Drawer',
-        'Slide-over sheets anchored to the left, right, or bottom viewport edge.',
-        drawerStory,
-        this.#toc
-      ))
-      $(catalogSection(
-        'popover-tooltip',
-        'Popover & Tooltip',
-        'Anchor-positioned popovers for transient controls and hover/focus tooltips with keyboard shortcut badges.',
+        'Anchored Popover',
+        'Anchor-positioned transient Popover with configurable placement, collision flip/shift, and dismissal.',
         popoverStory,
+        this.#toc
+      ))
+    };
+  }
+
+  #renderTooltipPage(): TemplateInstance {
+    let tooltipStory = specimenStory(
+      (ctx) => {
+        let disabled = ctx.isDisabled();
+        return @ui Box {
+          style: wrapRowStyle,
+
+          Tooltip {
+            label: 'Save Snapshot',
+            shortcut: 'Mod+Enter',
+            placement: Placement.TopCenter,
+            delayMs: 100,
+            theme: $(this.#themeSignal()),
+
+            ButtonView(
+              'Hover for Tooltip',
+              () => {
+                this.#tooltipClicks += 1;
+              },
+              ButtonVariant.Outline,
+              ControlSize.Md,
+              iconInfo,
+              null,
+              false,
+              false,
+              disabled
+            )
+          }
+          Tooltip {
+            label: 'Inspector Hints',
+            shortcut: 'Mod+/',
+            placement: Placement.BottomStart,
+            delayMs: 100,
+            theme: $(this.#themeSignal()),
+
+            ButtonView(
+              'Bottom Hint',
+              null,
+              ButtonVariant.Subtle,
+              ControlSize.Md,
+              iconSparkles,
+              null,
+              false,
+              false,
+              disabled
+            )
+          }
+          Text(
+            $(`activations=${this.#tooltipClicks}`)
+          ) { style: monoReadoutStyle }
+        };
+      },
+      [],
+      () => `Tooltip {\n  label: 'Save Snapshot',\n  shortcut: 'Mod+Enter',\n  placement: Placement.TopCenter,\n  delayMs: 100\n} {\n  ButtonView('Hover for Tooltip', ...)\n}`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Tooltip & Shortcut Badge'
+    );
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'COMPONENTS · LAYOUT & NAVIGATION',
+        this.#meta.title,
+        this.#meta.summary,
+        'Overlays'
+      ))
+      $(catalogSection(
+        'overview',
+        'Hover & Focus Tooltips',
+        'Delayed hover/focus Tooltip with optional Mod+ shortcut badge and Placement anchoring.',
+        tooltipStory,
+        this.#toc
+      ))
+    };
+  }
+
+  #renderOverlaySpecPage(): TemplateInstance {
+    let specStory = specimenStory(
+      (ctx) => {
+        let disabled = ctx.isDisabled();
+        let tier = parseOverlayTier(this.#overlayTier);
+        let modal = this.#overlayModal;
+        let dismissOutside = this.#overlayDismissOutside;
+        let dismissEscape = this.#overlayDismissEscape;
+        let openCustom = () => {
+          this.#closeCustomOverlay();
+          let scrim = if (modal) some(withAlpha(black, 0.32 as f32)) else none;
+          let spec = new OverlaySpec(
+            tier,
+            none,
+            modal,
+            scrim,
+            dismissOutside,
+            dismissEscape
+          );
+          let content = @ui ThemeProvider(
+            untrack(() => this.#themeSignal()),
+            untrack(() => some(this.#densitySignal()))
+          ) {
+            Box {
+              style: Style {
+                width: px(320.0),
+                padding: { all: 16.0 },
+                axis: Axis.Column,
+                align: Align.Stretch,
+                gap: 10.0,
+                ...shadowLg,
+
+                useProp(backgroundProp, surfaceRaised)
+                useProp(borderColorProp, borderSubtle)
+                useProp(borderWidthProp, borderWidth)
+                useProp(cornerRadiusProp, radiusMd)
+              },
+
+              Text('openOverlay Top-Layer Surface') { style: paneTitleStyle }
+              Text(
+                `tier=${overlayTierCodeName(
+                  this.#overlayTier
+                )} · modal=${modal} · outside=${dismissOutside} · escape=${dismissEscape}`
+              ) { style: captionTextStyle }
+              HStack(8.0, Align.Center) {
+                Spacer()
+                ButtonView(
+                  'Close Overlay',
+                  () => {
+                    this.#overlayLog = 'overlay=closed-by-button';
+                    this.#closeCustomOverlay();
+                  },
+                  ButtonVariant.Solid,
+                  ControlSize.Sm
+                )
+              }
+            }
+          };
+          this.#overlayLog = `overlay=open (${overlayTierCodeName(
+            this.#overlayTier
+          )})`;
+          this.#customOverlayHandle = openOverlay(
+            content,
+            spec,
+            null,
+            (reason) => {
+              this.#overlayLog = if (reason == OverlayDismissReason.Escape) {
+                'overlay=dismissed (Escape)';
+              } else {
+                'overlay=dismissed (OutsideClick)';
+              };
+              this.#closeCustomOverlay();
+            }
+          );
+        };
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Start,
+            gap: 10.0
+          },
+
+          Box {
+            style: wrapRowStyle,
+
+            $(new ButtonView(
+              'Open via openOverlay',
+              openCustom,
+              ButtonVariant.Solid,
+              ControlSize.Md,
+              null,
+              null,
+              false,
+              false,
+              disabled
+            ))
+            $(new ButtonView(
+              'Close Active',
+              () => {
+                this.#overlayLog = 'overlay=closed';
+                this.#closeCustomOverlay();
+              },
+              ButtonVariant.Outline,
+              ControlSize.Md,
+              null,
+              null,
+              false,
+              false,
+              disabled
+            ))
+          }
+          Text($(this.#overlayLog)) { style: monoReadoutStyle }
+        };
+      },
+      [
+        new SelectKnob(
+          'tier',
+          'OverlayTier',
+          overlayTierOptions,
+          () => this.#overlayTier,
+          (v) => {
+            this.#overlayTier = v;
+          }
+        ),
+        new SwitchKnob(
+          'modal',
+          'Modal Scrim',
+          () => this.#overlayModal,
+          (v) => {
+            this.#overlayModal = v;
+          }
+        ),
+        new SwitchKnob(
+          'outside',
+          'Dismiss Outside',
+          () => this.#overlayDismissOutside,
+          (v) => {
+            this.#overlayDismissOutside = v;
+          }
+        ),
+        new SwitchKnob(
+          'escape',
+          'Dismiss Escape',
+          () => this.#overlayDismissEscape,
+          (v) => {
+            this.#overlayDismissEscape = v;
+          }
+        )
+      ],
+      () => `let spec = new OverlaySpec(\n  OverlayTier.${overlayTierCodeName(
+        this.#overlayTier
+      )},\n  none,\n  modal: ${this.#overlayModal},\n  scrimColor,\n  dismissOnOutside: ${this.#overlayDismissOutside},\n  dismissOnEscape: ${this.#overlayDismissEscape}\n);\nlet handle = openOverlay(content, spec, null, onDismiss);`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'openOverlay & OverlaySpec'
+    );
+
+    let anchorStory = specimenStory(
+      (ctx) => {
+        let disabled = ctx.isDisabled();
+        let placement = parsePlacement(this.#anchorPlacement);
+        let anchorTrigger = new ButtonView(
+          'Toggle Anchored Surface',
+          () => {
+            this.#anchorOpen = !this.#anchorOpen;
+          },
+          ButtonVariant.Outline,
+          ControlSize.Md,
+          null,
+          null,
+          false,
+          false,
+          disabled
+        );
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Center,
+            gap: 10.0,
+            padding: { y: 12.0 }
+          },
+
+          Box {
+            style: wrapRowStyle,
+
+            $(anchorTrigger)
+            Text(
+              $(`placement=${this.#anchorPlacement} · flip=${this.#anchorFlip} · shift=${this.#anchorShift}`)
+            ) { style: monoReadoutStyle }
+          }
+          Popover {
+            open: $(this.#anchorOpen),
+            anchorView: anchorTrigger,
+            placement: placement,
+            mainOffset: 8.0,
+            crossOffset: 0.0,
+            flip: this.#anchorFlip,
+            shift: this.#anchorShift,
+            theme: $(this.#themeSignal()),
+            density: $(some(this.#densitySignal())),
+            ariaLabel: 'Anchor placement preview',
+            onOpenChange: (next) => {
+              this.#anchorOpen = next;
+            },
+            content: () => @ui Box {
+              style: Style {
+                padding: { all: 10.0 },
+                axis: Axis.Column,
+                gap: 4.0
+              },
+
+              Text(
+                `Placement: ${this.#anchorPlacement}`
+              ) { style: paneTitleStyle }
+              Text(
+                'Positioned by OverlayAnchor (mainOffset=8, flip/shift).'
+              ) { style: captionTextStyle }
+            }
+          }
+        };
+      },
+      [
+        new SelectKnob(
+          'anchorPlacement',
+          'Placement',
+          fullPlacementOptions,
+          () => this.#anchorPlacement,
+          (v) => {
+            this.#anchorPlacement = v;
+          }
+        ),
+        new SwitchKnob(
+          'flip',
+          'Flip on Edge',
+          () => this.#anchorFlip,
+          (v) => {
+            this.#anchorFlip = v;
+          }
+        ),
+        new SwitchKnob(
+          'shift',
+          'Shift into Viewport',
+          () => this.#anchorShift,
+          (v) => {
+            this.#anchorShift = v;
+          }
+        )
+      ],
+      () => `new OverlayAnchor(\n  target,\n  Placement.${this.#anchorPlacement},\n  mainOffset: 8.0,\n  crossOffset: 0.0,\n  flip: ${this.#anchorFlip},\n  shift: ${this.#anchorShift}\n)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'OverlayAnchor & 12-Way Placement'
+    );
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'COMPONENTS · LAYOUT & NAVIGATION',
+        this.#meta.title,
+        this.#meta.summary,
+        'Top Layer'
+      ))
+      $(catalogSection(
+        'overview',
+        'openOverlay & OverlaySpec',
+        'Dialog, Drawer, Popover, Tooltip, and Menu share the host top-layer stack via openOverlay and OverlaySpec.',
+        specStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'placement',
+        'Anchor Positioning & Placement',
+        'OverlayAnchor resolves 12 edge-aligned Placements relative to any host Node with optional flip and viewport shift.',
+        anchorStory,
         this.#toc
       ))
     };
@@ -1613,36 +2216,72 @@ export class LayoutComponentPage extends View {
 
   build(): TemplateInstance {
     let id = this.#meta.id;
-    if (id == 'components/card-panel') {
-      return this.#renderCardPanelPage();
+    if (id == 'components/card') {
+      return this.#renderCardPage();
     }
-    if (id == 'components/split-scroll') {
-      return this.#renderSplitScrollPage();
+    if (id == 'components/panel') {
+      return this.#renderPanelPage();
     }
-    if (id == 'components/tabs-breadcrumbs') {
-      return this.#renderTabsBreadcrumbsPage();
+    if (id == 'components/split-view') {
+      return this.#renderSplitViewPage();
+    }
+    if (id == 'components/scroll-view') {
+      return this.#renderScrollViewPage();
+    }
+    if (id == 'components/tabs') {
+      return this.#renderTabsPage();
+    }
+    if (id == 'components/breadcrumbs') {
+      return this.#renderBreadcrumbsPage();
     }
     if (id == 'components/disclosure') {
       return this.#renderDisclosurePage();
     }
-    if (id == 'components/list-carousel') {
-      return this.#renderListCarouselPage();
+    if (id == 'components/accordion') {
+      return this.#renderAccordionPage();
     }
-    return this.#renderOverlaysPage();
+    if (id == 'components/list-view') {
+      return this.#renderListViewPage();
+    }
+    if (id == 'components/carousel') {
+      return this.#renderCarouselPage();
+    }
+    if (id == 'components/dialog') {
+      return this.#renderDialogPage();
+    }
+    if (id == 'components/drawer') {
+      return this.#renderDrawerPage();
+    }
+    if (id == 'components/popover') {
+      return this.#renderPopoverPage();
+    }
+    if (id == 'components/tooltip') {
+      return this.#renderTooltipPage();
+    }
+    return this.#renderOverlaySpecPage();
   }
 }
 
 /**
- * Render one of the 6 Layout & Navigation catalog pages (`components/card-panel`
- * .. `components/overlays`), or `null` if `pageId` belongs to another category.
+ * Render one of the 15 Layout & Navigation catalog pages (`components/card` ..
+ * `components/overlay`), or `null` if `pageId` belongs to another category.
  */
 export function renderLayoutComponentPage(pageId: String, themeSignal: () => Style, densitySignal: () => Density, overlayTheme: Style = systemTheme, toc: CatalogToc | null = null): TemplateInstance | null {
-  if (pageId == 'components/card-panel'
-    || pageId == 'components/split-scroll'
-    || pageId == 'components/tabs-breadcrumbs'
+  if (pageId == 'components/card'
+    || pageId == 'components/panel'
+    || pageId == 'components/split-view'
+    || pageId == 'components/scroll-view'
+    || pageId == 'components/tabs'
+    || pageId == 'components/breadcrumbs'
     || pageId == 'components/disclosure'
-    || pageId == 'components/list-carousel'
-    || pageId == 'components/overlays') {
+    || pageId == 'components/accordion'
+    || pageId == 'components/list-view'
+    || pageId == 'components/carousel'
+    || pageId == 'components/dialog'
+    || pageId == 'components/drawer'
+    || pageId == 'components/popover'
+    || pageId == 'components/tooltip'
+    || pageId == 'components/overlay') {
     if (let Some {value as meta} = findCatalogPage(pageId)) {
       let pageView = new LayoutComponentPage(
         meta,
