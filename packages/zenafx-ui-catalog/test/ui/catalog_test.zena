@@ -7,11 +7,21 @@
  */
 
 import {equal, isFalse, isTrue} from 'zena:assert';
-import {findNodesByMark, readNodeMetrics, readTextMetrics} from 'zenafx-ui';
+import {
+  Density,
+  findNodesByMark,
+  readNodeMetrics,
+  readTextMetrics,
+} from 'zenafx-ui';
 import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
 import {suite, test} from 'zena:test';
 import {CatalogApp} from '../../src/main.zena';
-import {CatalogConfig, CatalogState} from '../../src/router.zena';
+import {
+  CatalogAccent,
+  CatalogConfig,
+  CatalogState,
+  CatalogThemeKind,
+} from '../../src/router.zena';
 
 export let tests = suite(
   'zenafx-ui-catalog UI',
@@ -434,7 +444,7 @@ export let tests = suite(
           isTrue(app.navigate('components/inline'));
           await host.settle();
           isTrue(
-            host.sceneSnapshot().contains('Strong weight'),
+            host.sceneSnapshot().contains('Formatting Spans'),
             'expected components/inline'
           );
           await host.clickText('Read Design Tokens ↗', true);
@@ -447,7 +457,7 @@ export let tests = suite(
           isTrue(app.navigate('components/badge'));
           await host.settle();
           isTrue(
-            host.sceneSnapshot().contains('Tone × Variant Matrix'),
+            host.sceneSnapshot().contains('Tones & Variants'),
             'expected components/badge'
           );
           await host.clickText('Specs', true);
@@ -462,7 +472,7 @@ export let tests = suite(
           isTrue(app.navigate('components/callout'));
           await host.settle();
           isTrue(
-            host.sceneSnapshot().contains('Semantic Callout & Alert Gallery'),
+            host.sceneSnapshot().contains('Semantic Tones & Alerts'),
             'expected components/callout'
           );
 
@@ -476,7 +486,7 @@ export let tests = suite(
           isTrue(app.navigate('components/kbd'));
           await host.settle();
           isTrue(
-            host.sceneSnapshot().contains('macOS vs Cross-Platform Rendering'),
+            host.sceneSnapshot().contains('Platform Mapping'),
             'expected components/kbd'
           );
 
@@ -490,7 +500,7 @@ export let tests = suite(
           isTrue(app.navigate('components/icon'));
           await host.settle();
           isTrue(
-            host.sceneSnapshot().contains('Multi-color IDE file icons:'),
+            host.sceneSnapshot().contains('Multi-Color Layers'),
             'expected components/icon'
           );
 
@@ -504,7 +514,7 @@ export let tests = suite(
           isTrue(app.navigate('components/avatar'));
           await host.settle();
           isTrue(
-            host.sceneSnapshot().contains('Size & Status Gallery'),
+            host.sceneSnapshot().contains('Sizes, Photos & Presence'),
             'expected components/avatar'
           );
 
@@ -551,7 +561,7 @@ export let tests = suite(
           isTrue(app.navigate('components/toolbar-status'));
           await host.settle();
           isTrue(
-            host.sceneSnapshot().contains('Toolbar, ActivityBar & StatusBar'),
+            host.sceneSnapshot().contains('StatusBar Semantic Tones'),
             'expected components/toolbar-status'
           );
           await host.clickText('Save', true);
@@ -565,7 +575,7 @@ export let tests = suite(
           await host.settle();
           let menuSnap = host.sceneSnapshot();
           isTrue(
-            menuSnap.contains('Menu Event Readout'),
+            menuSnap.contains('Inline MenuPanel'),
             'expected components/menu'
           );
           isTrue(
@@ -576,7 +586,7 @@ export let tests = suite(
           isTrue(app.navigate('components/command-toast'));
           await host.settle();
           isTrue(
-            host.sceneSnapshot().contains('Inline Toast Tone Variants'),
+            host.sceneSnapshot().contains('Toast Tone Variants'),
             'expected components/command-toast'
           );
           await host.clickText('Show Toast', true);
@@ -591,6 +601,154 @@ export let tests = suite(
             host.findRole('dialog').length,
             1,
             'expected specimen palette open'
+          );
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'System theme + custom accent adapts reactively to host dark/light polarity',
+      async () => {
+        let app = new CatalogApp(
+          new CatalogState(
+            new CatalogConfig(
+              'styles/colors',
+              CatalogThemeKind.System,
+              CatalogAccent.Purple,
+              Density.Comfortable
+            )
+          )
+        );
+        let host = await TestHost.mount(
+          app,
+          { width: 1280 as u32, height: 800 as u32 }
+        );
+        try {
+          let lightTree = host.inspectJson();
+
+          host.setEnv(true, false, false, 1.0 as f32);
+          await host.settle();
+          let darkTree = host.inspectJson();
+          isFalse(
+            lightTree == darkTree,
+            'expected System + Purple theme to switch when host prefersDark=true'
+          );
+
+          host.setEnv(false, false, false, 1.0 as f32);
+          await host.settle();
+          equal(
+            host.inspectJson(),
+            lightTree,
+            'expected System + Purple theme to restore light surfaces when prefersDark=false'
+          );
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'Specs overlay re-measures coordinates immediately on 2x zoom + Params knob mutation',
+      async () => {
+        let app = new CatalogApp(
+          new CatalogState(new CatalogConfig('styles/spacing'))
+        );
+        let host = await TestHost.mount(
+          app,
+          { width: 1440 as u32, height: 900 as u32 }
+        );
+        try {
+          await host.clickText('Specs', true);
+          await host.settle();
+          await host.clickText('A11y', true);
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('pad=16'),
+            'expected initial spacing pad=16 in Specs summary'
+          );
+          isTrue(
+            host.sceneSnapshot().contains('gap=16'),
+            'expected initial spacing gap=16 in Specs summary'
+          );
+
+          let zoomTracks = findNodesByMark(app, 'story-zoom-track');
+          isTrue(
+            zoomTracks.length >= 1,
+            'expected story-zoom-track on styles/spacing'
+          );
+          let ztm = readNodeMetrics(zoomTracks[0]);
+          isTrue(ztm != null, 'expected Zoom track metrics');
+          if (ztm != null) {
+            let b = ztm.visualBounds;
+            await host.click(b.x + b.width - 4.0, b.y + b.height / 2.0);
+            await host.settle();
+          };
+          isTrue(
+            host.sceneSnapshot().contains('2x'),
+            'expected 2x zoom active'
+          );
+          let zoomNodes = findNodesByMark(app, 'story-stage-zoom');
+          isTrue(zoomNodes.length >= 1, 'expected story-stage-zoom');
+          let zmBefore = readNodeMetrics(zoomNodes[0]);
+          isTrue(zmBefore != null, 'expected metrics for story-stage-zoom');
+          if (zmBefore != null) {
+            isTrue(
+              zmBefore.scale > 1.9 as f32,
+              'expected effective scale=2.0 on zoom stage'
+            );
+          };
+
+          let rowBefore = findNodesByMark(app, 'redline-row');
+          equal(rowBefore.length, 1, 'expected redline-row on spacing stage');
+          let rmBefore = readNodeMetrics(rowBefore[0]);
+          isTrue(rmBefore != null, 'expected NodeMetrics on redline-row');
+          let initialHeight = if (rmBefore
+            != null) rmBefore.bounds.height else 0.0 as f32;
+
+          await host.clickText('Params', true);
+          await host.settle();
+          await host.clickText('space4 (16px)', true);
+          await host.settle();
+          await host.clickText('space8 (32px)', true);
+          await host.settle();
+
+          let chip32Rects = host.findText('32', true);
+          isTrue(
+            chip32Rects.length >= 1,
+            'expected Specs overlay chip to re-measure to 32 immediately at 2x zoom'
+          );
+
+          let rowAfter = findNodesByMark(app, 'redline-row');
+          equal(rowAfter.length, 1, 'expected redline-row after knob mutation');
+          let rmAfter = readNodeMetrics(rowAfter[0]);
+          isTrue(rmAfter != null, 'expected NodeMetrics after knob mutation');
+          if (rmAfter != null) {
+            isTrue(
+              rmAfter.padding.top > 31.5 as f32,
+              'expected 32px top padding reflected immediately in NodeMetrics'
+            );
+            isTrue(
+              rmAfter.gap > 31.5 as f32,
+              'expected 32px gap reflected immediately in NodeMetrics'
+            );
+            isTrue(
+              rmAfter.bounds.height > initialHeight + 20.0,
+              'expected larger redline-row height after 16px->32px padding change'
+            );
+          };
+
+          await host.clickText('A11y', true);
+          await host.settle();
+          let afterSnap = host.sceneSnapshot();
+          isTrue(
+            afterSnap.contains('pad=32'),
+            'expected Specs summary to update immediately to pad=32 at 2x zoom'
+          );
+          isTrue(
+            afterSnap.contains('gap=32'),
+            'expected Specs summary to update immediately to gap=32 at 2x zoom'
           );
         } finally {
           host.unmount();

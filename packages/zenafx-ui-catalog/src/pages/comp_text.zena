@@ -1,5 +1,5 @@
 /**
- * Text & Prose component specimen pages (`components/heading`, `components/inline`,
+ * Text & Prose component pages (`components/heading`, `components/inline`,
  * `components/badge`, `components/callout`, `components/code-block`,
  * `components/kbd`, `components/markdown`).
  */
@@ -30,7 +30,6 @@ import {
   DividerOrientation,
   Emphasis,
   FlexWrap,
-  Flow,
   Heading,
   InlineCode,
   Kbd,
@@ -50,10 +49,8 @@ import {
   Tag,
   TemplateInstance,
   Text,
-  TextAlign,
   Underline,
   View,
-  WhiteSpace,
   backgroundProp,
   borderColorProp,
   borderSubtle,
@@ -78,18 +75,20 @@ import {
 import {CatalogPageMeta} from '../router.zena';
 import {
   SelectKnob,
-  Story,
-  StoryContext,
+  StoryDrawer,
   StoryKnob,
   SwitchKnob,
   TextKnob,
+  specimenStory,
 } from '../story.zena';
 import {
+  CatalogToc,
   captionTextStyle,
   catalogPageHeader,
+  catalogSection,
+  currentCatalogToc,
   monoReadoutStyle,
   pageStackStyle,
-  tokenSectionCard,
   wrapRowStyle,
 } from '../styles.zena';
 
@@ -168,6 +167,13 @@ let stageWellStyle = Style {
   useProp(cornerRadiusProp, radiusMd)
 };
 
+let inlineParagraphStyle = Style {
+  lineHeight: 1.5,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeSm)
+};
+
 function parseTone(id: String) {
   if (id == 'accent') {
     return SemanticTone.Accent;
@@ -217,7 +223,7 @@ function codeSampleFor(lang: String) {
   if (lang == 'json') {
     return '{\n  "name": "zenafx-ui",\n  "tokens": { "radiusMd": 6, "gapDefault": 8 }\n}';
   }
-  return 'import {Heading, Paragraph, ui} from \'zenafx-ui\';\n\nlet title = new Heading(\'Typography\', 2);';
+  return 'import {Heading, Paragraph} from \'zenafx-ui\';\n\nlet title = new Heading(\'Typography\', 2);';
 }
 
 function markdownSampleFor(preset: String) {
@@ -230,22 +236,20 @@ function markdownSampleFor(preset: String) {
   return '# ZenaFX UI Prose\n\nComposable **declarative views** render with *crisp Parley glyph shaping* and `inline code` tokens.\n\n- Supports headings, lists, blockquotes, and fenced blocks\n- Interactive links, [[Wiki-Links]], and #design-tokens tags';
 }
 
-/** Renderer for all 7 Text & Prose component catalog pages. */
+/** Renderer for all 7 Text & Prose component documentation pages. */
 export class CompTextPage extends View {
   #meta: CatalogPageMeta;
   #overlayTheme: Style;
+  #toc: CatalogToc | null;
 
-  // Heading & Prose signals
   @signal var #headingText: String = 'Tokenized Typography Hierarchy';
   @signal var #headingLevel: String = '2';
   @signal var #quoteTone: String = 'accent';
 
-  // Inline & Link signals
   @signal var #linkText: String = 'Read Design Tokens';
   @signal var #externalLink: boolean = true;
   @signal var #linkClicks: i32 = 0;
 
-  // Badge & Tag signals
   @signal var #badgeLabel: String = 'Verified AA';
   @signal var #badgeTone: String = 'accent';
   @signal var #badgeVariant: String = 'soft';
@@ -253,27 +257,24 @@ export class CompTextPage extends View {
   @signal var #tagRemovable: boolean = true;
   @signal var #tagRemovedCount: i32 = 0;
 
-  // Callout & Alert signals
   @signal var #calloutTone: String = 'info';
   @signal var #calloutTitle: String = 'Contrast Verification';
   @signal var #calloutDismissed: boolean = false;
 
-  // CodeBlock signals
   @signal var #codeLang: String = 'zena';
   @signal var #showCodeHeader: boolean = true;
   @signal var #forceDarkCode: boolean = false;
   @signal var #copyNotice: String = 'Click copy in header';
 
-  // Kbd signals
   @signal var #kbdInput: String = 'Mod+Shift+P';
   @signal var #kbdSize: String = 'md';
   @signal var #kbdPlatform: String = 'auto';
 
-  // Markdown signals
   @signal var #mdPreset: String = 'overview';
   @signal var #mdEventLog: String = 'Click any link, wiki-link, or tag';
 
-  new(meta: CatalogPageMeta, overlayTheme: Style = systemTheme) : #meta = meta, #overlayTheme = overlayTheme, super() {}
+  new(meta: CatalogPageMeta, overlayTheme: Style = systemTheme, toc: CatalogToc | null = null) : #meta = meta, #overlayTheme = overlayTheme, #toc = toc
+    ?? currentCatalogToc(), super() {}
 
   #buildHeadingPage(): TemplateInstance {
     let knobs: Array<StoryKnob> = [
@@ -306,10 +307,8 @@ export class CompTextPage extends View {
       )
     ];
 
-    let story = new Story(
-      'Heading, Paragraph & Blockquote Specimen',
-      'Inspect semantic heading levels (1-4), body copy rhythm, and accented blockquotes.',
-      (_ctx: StoryContext) => {
+    let overviewStory = specimenStory(
+      (_ctx) => {
         let lvl = if (this.#headingLevel == '1') {
           1;
         } else if (this.#headingLevel == '3') {
@@ -339,10 +338,10 @@ export class CompTextPage extends View {
             $(new Heading(this.#headingText, lvl))
           }
           $(new Paragraph(
-            'Paragraph inherits textSecondary/textPrimary and lineHeight rhythm from ThemeProvider without manual color plumbing.'
+            'Paragraph inherits primary/secondary ink and line-height rhythm from ThemeProvider.'
           ))
           $(new Blockquote(
-            'Consistent typographic hierarchy keeps toolbars, panels, and long-form documentation legible across densities.',
+            'Consistent typographic hierarchy keeps toolbars, inspectors, and documentation legible across densities.',
             qTone
           ))
         };
@@ -351,8 +350,118 @@ export class CompTextPage extends View {
       () => `new Heading('${this.#headingText}', ${this.#headingLevel})\nnew Paragraph('...')\nnew Blockquote('...', BlockquoteTone.${if (this.#quoteTone
         == 'neutral') 'Neutral' else 'Accent'})`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Heading & Prose Overview Story'
+    );
+
+    let levelsStory = specimenStory(
+      (_ctx) => @ui Box {
+        style: stageWellStyle,
+
+        $(new Heading('Heading 1 · Display Title', 1))
+        $(new Heading('Heading 2 · Section Title', 2))
+        $(new Heading('Heading 3 · Subsection', 3))
+        $(new Heading('Heading 4 · Group Label', 4))
+      },
+      [],
+      () => `new Heading('Display Title', 1)\nnew Heading('Section Title', 2)\nnew Heading('Subsection', 3)\nnew Heading('Group Label', 4)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Heading Levels Story'
+    );
+
+    let listsStory = specimenStory(
+      (_ctx) => @ui Box {
+        style: Style {
+          width: full,
+          padding: { all: 16.0 },
+          axis: Axis.Row,
+          align: Align.Start,
+          flexWrap: FlexWrap.Wrap,
+          gap: 20.0,
+
+          useProp(backgroundProp, surfaceSunken)
+          useProp(borderColorProp, borderSubtle)
+          useProp(borderWidthProp, borderWidth)
+          useProp(cornerRadiusProp, radiusMd)
+        },
+
+        Box {
+          style: Style {
+            grow: 1.0,
+            minWidth: px(220.0),
+            axis: Axis.Column,
+            gap: 6.0
+          },
+
+          Text('BulletList & OrderedList') { style: captionTextStyle }
+          BulletList {
+            ProseListItem('Semantic surface and text tokens')
+            ProseListItem('Consistent vertical spacing rhythm')
+          }
+          OrderedList(1) {
+            ProseListItem('Define token scale in theme.zena')
+            ProseListItem('Compose views with useProp bindings')
+          }
+        }
+        Box {
+          style: Style {
+            grow: 1.0,
+            minWidth: px(220.0),
+            axis: Axis.Column,
+            gap: 6.0
+          },
+
+          Text('DescriptionList') { style: captionTextStyle }
+          DescriptionList {
+            DescriptionTerm('Type Engine')
+            DescriptionDetails('Parley shaping with Vello rasterization')
+            DescriptionTerm('Line Height')
+            DescriptionDetails('1.45 body default, 1.25 headings')
+          }
+        }
+      },
+      [],
+      () => `BulletList { ProseListItem('Semantic tokens') }\nOrderedList(1) { ProseListItem('Compose views') }\nDescriptionList {\n  DescriptionTerm('Type Engine')\n  DescriptionDetails('Parley shaping')\n}`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Prose Lists Story'
+    );
+
+    let dividersStory = specimenStory(
+      (_ctx) => @ui Box {
+        style: stageWellStyle,
+
+        $(new Divider(DividerOrientation.Horizontal, 'Section Break'))
+        Box {
+          style: Style {
+            width: full,
+            height: px(28.0),
+            axis: Axis.Row,
+            align: Align.Center,
+            gap: 12.0
+          },
+
+          Text('Left pane') { style: captionTextStyle }
+          $(new Divider(DividerOrientation.Vertical))
+          Text('Center pane') { style: captionTextStyle }
+          $(new Divider(DividerOrientation.Vertical))
+          Text('Right pane') { style: captionTextStyle }
+        }
+      },
+      [],
+      () => `new Divider(DividerOrientation.Horizontal, 'Section Break')\nnew Divider(DividerOrientation.Vertical)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Divider Story'
     );
 
     return @ui Box {
@@ -364,81 +473,49 @@ export class CompTextPage extends View {
         this.#meta.summary,
         'prose.zena'
       ))
-      $(story)
-      $(tokenSectionCard(
-        'Lists, Description Lists & Dividers',
-        'Structured prose primitives for documentation, inspectors, and specification tables.',
+      $(catalogSection(
+        'overview',
+        'Overview',
+        'Headings, paragraphs, and blockquotes inherit semantic surface and ink tokens directly from ThemeProvider.',
         () => @ui Box {
-          style: Style {
-            width: full,
-            axis: Axis.Column,
-            align: Align.Stretch,
-            gap: 14.0
-          },
+          style: Style { width: full, axis: Axis.Column },
 
-          Box {
-            style: Style {
-              width: full,
-              axis: Axis.Row,
-              align: Align.Start,
-              flexWrap: FlexWrap.Wrap,
-              gap: 20.0
-            },
+          $(overviewStory)
+        },
+        this.#toc
+      ))
+      $(catalogSection(
+        'levels',
+        'Heading Levels',
+        'Semantic levels 1 through 4 establish hierarchy across page titles, major sections, and inspector groups.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
 
-            Box {
-              style: Style {
-                grow: 1.0,
-                minWidth: px(240.0),
-                axis: Axis.Column,
-                gap: 6.0
-              },
+          $(levelsStory)
+        },
+        this.#toc
+      ))
+      $(catalogSection(
+        'lists',
+        'Lists & Descriptions',
+        'BulletList, OrderedList, and DescriptionList format structured documentation and key-value specifications.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
 
-              Text('BulletList & OrderedList') { style: captionTextStyle }
-              BulletList {
-                ProseListItem('Inheriting semantic surface & text tokens')
-                ProseListItem('Consistent vertical rhythm via ThemeProvider')
-              }
-              OrderedList(1) {
-                ProseListItem('Define token scale in theme.zena')
-                ProseListItem('Compose views with useProp bindings')
-              }
-            }
-            Box {
-              style: Style {
-                grow: 1.0,
-                minWidth: px(240.0),
-                axis: Axis.Column,
-                gap: 6.0
-              },
+          $(listsStory)
+        },
+        this.#toc
+      ))
+      $(catalogSection(
+        'dividers',
+        'Dividers',
+        'Horizontal labeled dividers separate prose sections while vertical rules partition inline toolbar regions.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
 
-              Text('DescriptionList') { style: captionTextStyle }
-              DescriptionList {
-                DescriptionTerm('Type Engine')
-                DescriptionDetails('Parley shaping with Vello rasterization')
-                DescriptionTerm('Line Height')
-                DescriptionDetails(
-                  '1.45 default for body copy, 1.25 for headings'
-                )
-              }
-            }
-          }
-          $(new Divider(DividerOrientation.Horizontal, 'Horizontal Divider'))
-          Box {
-            style: Style {
-              width: full,
-              height: px(28.0),
-              axis: Axis.Row,
-              align: Align.Center,
-              gap: 12.0
-            },
-
-            Text('Left pane') { style: captionTextStyle }
-            $(new Divider(DividerOrientation.Vertical))
-            Text('Center pane') { style: captionTextStyle }
-            $(new Divider(DividerOrientation.Vertical))
-            Text('Right pane') { style: captionTextStyle }
-          }
-        }
+          $(dividersStory)
+        },
+        this.#toc
       ))
     };
   }
@@ -464,33 +541,15 @@ export class CompTextPage extends View {
       )
     ];
 
-    let inlineParagraphStyle = Style {
-      lineHeight: 1.5,
-
-      useProp(textColorProp, textPrimary)
-      useProp(textSizeProp, fontSizeSm)
-    };
-
-    let story = new Story(
-      'Inline Formatting & Interactive Link Specimen',
-      'Combine Strong, Emphasis, Underline, Strike, InlineCode, and interactive Link spans inside Flow.',
-      (ctx: StoryContext) => @ui Box {
+    let overviewStory = specimenStory(
+      (ctx) => @ui Box {
         mark: 'redline-box',
         style: stageWellStyle,
 
         Box {
           style: wrapRowStyle,
 
-          Text('Inline prose:') { style: inlineParagraphStyle }
-          Strong('Strong weight')
-          Emphasis('Emphasis italic')
-          Underline('Underlined cues')
-          Strike('Deprecated tokens')
-          InlineCode('useProp(accentText)')
-        }
-        Box {
-          style: wrapRowStyle,
-
+          Text('Read the guide:') { style: inlineParagraphStyle }
           $(new Link(
             this.#linkText,
             'https://zena.dev/ui',
@@ -510,33 +569,44 @@ export class CompTextPage extends View {
         }
       },
       knobs,
-      () => `Flow(TextAlign.Start, 1.5) {\n  Strong('Strong weight')\n  InlineCode('useProp(accentText)')\n}\nnew Link('${this.#linkText}', 'https://zena.dev/ui', null, onPress, ${this.#externalLink})`,
+      () => `new Link(\n  '${this.#linkText}',\n  'https://zena.dev/ui',\n  null,\n  onPress,\n  ${this.#externalLink}\n)`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Inline Link Overview Story'
     );
 
-    return @ui Box {
-      style: pageStackStyle,
+    let spansStory = specimenStory(
+      (_ctx) => @ui Box {
+        style: stageWellStyle,
 
-      $(catalogPageHeader(
-        'COMPONENTS / TEXT & PROSE',
-        this.#meta.title,
-        this.#meta.summary,
-        'inline.zena'
-      ))
-      $(story)
-      $(tokenSectionCard(
-        'Individual Span Tokens',
-        'Each inline view can be embedded standalone or inside Flow runs.',
-        () => @ui Box {
+        Box {
           style: wrapRowStyle,
 
-          $(new Strong('Strong'))
-          $(new Emphasis('Emphasis'))
-          $(new Underline('Underline'))
-          $(new Strike('Strike'))
-          $(new InlineCode('ThemeMode.Dark'))
+          Strong('Strong')
+          Emphasis('Emphasis')
+          Underline('Underline')
+          Strike('Deprecated')
+          InlineCode('useProp(accentText)')
+        }
+      },
+      [],
+      () => `Strong('Strong')\nEmphasis('Emphasis')\nUnderline('Underline')\nStrike('Deprecated')\nInlineCode('useProp(accentText)')`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Formatting Spans Story'
+    );
+
+    let linksStory = specimenStory(
+      (_ctx) => @ui Box {
+        style: stageWellStyle,
+
+        Box {
+          style: wrapRowStyle,
+
           $(new Link('Internal Route', '#styles/colors'))
           $(new Link('External Docs', 'https://zena.dev', null, null, true))
           $(new Link(
@@ -548,6 +618,57 @@ export class CompTextPage extends View {
             true
           ))
         }
+      },
+      [],
+      () => `new Link('Internal Route', '#styles/colors')\nnew Link('External Docs', 'https://zena.dev', null, null, true)\nnew Link('Disabled Link', 'https://zena.dev', null, null, false, true)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Link States Story'
+    );
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'COMPONENTS / TEXT & PROSE',
+        this.#meta.title,
+        this.#meta.summary,
+        'inline.zena'
+      ))
+      $(catalogSection(
+        'overview',
+        'Overview',
+        'Interactive Link runs support internal routing, external affordance icons, and disabled states.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(overviewStory)
+        },
+        this.#toc
+      ))
+      $(catalogSection(
+        'spans',
+        'Formatting Spans',
+        'Composable inline views apply bold weight, italic emphasis, underlines, strikethroughs, and monospace pills.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(spansStory)
+        },
+        this.#toc
+      ))
+      $(catalogSection(
+        'links',
+        'Link States',
+        'Compare internal navigation links, external icon links, and disabled interactive links.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(linksStory)
+        },
+        this.#toc
       ))
     };
   }
@@ -600,10 +721,8 @@ export class CompTextPage extends View {
       )
     ];
 
-    let story = new Story(
-      'Badge & Tag Specimen',
-      'Inspect SemanticTone, Soft/Solid/Outline fills, Sm/Md sizes, leading icons, and removable tags.',
-      (ctx: StoryContext) => {
+    let overviewStory = specimenStory(
+      (ctx) => {
         let tone = parseTone(this.#badgeTone);
         let variant = parseBadgeVariant(this.#badgeVariant);
         let size = if (this.#badgeSize == 'sm') BadgeSize.Sm else BadgeSize.Md;
@@ -635,12 +754,128 @@ export class CompTextPage extends View {
         };
       },
       knobs,
-      () => `new Badge('${this.#badgeLabel}', SemanticTone.${this.#badgeTone}, BadgeVariant.${this.#badgeVariant}, BadgeSize.${if (this.#badgeSize
-        == 'sm') 'Sm' else 'Md'})\nnew Tag('${this.#badgeLabel}', SemanticTone.${this.#badgeTone}, BadgeVariant.${this.#badgeVariant}, BadgeSize.${if (this.#badgeSize
-        == 'sm') 'Sm' else 'Md'}, iconCheck, ${this.#tagRemovable})`,
+      () => `new Badge('${this.#badgeLabel}', SemanticTone.${this.#badgeTone}, BadgeVariant.${this.#badgeVariant})\nnew Tag('${this.#badgeLabel}', SemanticTone.${this.#badgeTone}, BadgeVariant.${this.#badgeVariant}, iconCheck, ${this.#tagRemovable})`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Badge & Tag Overview Story'
+    );
+
+    let variantsStory = specimenStory(
+      (_ctx) => @ui Box {
+        style: stageWellStyle,
+
+        Box {
+          style: wrapRowStyle,
+
+          $(new Badge(
+            'Neutral',
+            SemanticTone.Neutral,
+            BadgeVariant.Soft,
+            BadgeSize.Md
+          ))
+          $(new Badge(
+            'Accent',
+            SemanticTone.Accent,
+            BadgeVariant.Soft,
+            BadgeSize.Md
+          ))
+          $(new Badge(
+            'Success',
+            SemanticTone.Success,
+            BadgeVariant.Soft,
+            BadgeSize.Md
+          ))
+          $(new Badge(
+            'Warning',
+            SemanticTone.Warning,
+            BadgeVariant.Soft,
+            BadgeSize.Md
+          ))
+          $(new Badge(
+            'Danger',
+            SemanticTone.Danger,
+            BadgeVariant.Soft,
+            BadgeSize.Md
+          ))
+        }
+        Box {
+          style: wrapRowStyle,
+
+          $(new Badge(
+            'Neutral',
+            SemanticTone.Neutral,
+            BadgeVariant.Solid,
+            BadgeSize.Md
+          ))
+          $(new Badge(
+            'Accent',
+            SemanticTone.Accent,
+            BadgeVariant.Solid,
+            BadgeSize.Md
+          ))
+          $(new Badge(
+            'Success',
+            SemanticTone.Success,
+            BadgeVariant.Solid,
+            BadgeSize.Md
+          ))
+          $(new Badge(
+            'Warning',
+            SemanticTone.Warning,
+            BadgeVariant.Solid,
+            BadgeSize.Md
+          ))
+          $(new Badge(
+            'Danger',
+            SemanticTone.Danger,
+            BadgeVariant.Solid,
+            BadgeSize.Md
+          ))
+        }
+        Box {
+          style: wrapRowStyle,
+
+          $(new Tag(
+            'Neutral',
+            SemanticTone.Neutral,
+            BadgeVariant.Outline,
+            BadgeSize.Md
+          ))
+          $(new Tag(
+            'Accent',
+            SemanticTone.Accent,
+            BadgeVariant.Outline,
+            BadgeSize.Md
+          ))
+          $(new Tag(
+            'Success',
+            SemanticTone.Success,
+            BadgeVariant.Outline,
+            BadgeSize.Md
+          ))
+          $(new Tag(
+            'Warning',
+            SemanticTone.Warning,
+            BadgeVariant.Outline,
+            BadgeSize.Md
+          ))
+          $(new Tag(
+            'Danger',
+            SemanticTone.Danger,
+            BadgeVariant.Outline,
+            BadgeSize.Md
+          ))
+        }
+      },
+      [],
+      () => `new Badge('Success', SemanticTone.Success, BadgeVariant.Soft)\nnew Badge('Accent', SemanticTone.Accent, BadgeVariant.Solid)\nnew Tag('Warning', SemanticTone.Warning, BadgeVariant.Outline)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Badge Variants Story'
     );
 
     return @ui Box {
@@ -650,118 +885,29 @@ export class CompTextPage extends View {
         'COMPONENTS / TEXT & PROSE',
         this.#meta.title,
         this.#meta.summary,
-        'callout.zena'
+        'badge.zena'
       ))
-      $(story)
-      $(tokenSectionCard(
-        'Tone × Variant Matrix',
-        'All five semantic tones rendered across Soft, Solid, and Outline variants.',
+      $(catalogSection(
+        'overview',
+        'Overview',
+        'Compact status pills and interactive tags support leading icons, sizing, and optional remove triggers.',
         () => @ui Box {
-          style: Style { width: full, axis: Axis.Column, gap: 10.0 },
+          style: Style { width: full, axis: Axis.Column },
 
-          Box {
-            style: wrapRowStyle,
+          $(overviewStory)
+        },
+        this.#toc
+      ))
+      $(catalogSection(
+        'variants',
+        'Tones & Variants',
+        'Every semantic tone maps cleanly across Soft, Solid, and Outline visual treatments.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
 
-            $(new Badge(
-              'Neutral Soft',
-              SemanticTone.Neutral,
-              BadgeVariant.Soft,
-              BadgeSize.Md
-            ))
-            $(new Badge(
-              'Accent Soft',
-              SemanticTone.Accent,
-              BadgeVariant.Soft,
-              BadgeSize.Md
-            ))
-            $(new Badge(
-              'Success Soft',
-              SemanticTone.Success,
-              BadgeVariant.Soft,
-              BadgeSize.Md
-            ))
-            $(new Badge(
-              'Warning Soft',
-              SemanticTone.Warning,
-              BadgeVariant.Soft,
-              BadgeSize.Md
-            ))
-            $(new Badge(
-              'Danger Soft',
-              SemanticTone.Danger,
-              BadgeVariant.Soft,
-              BadgeSize.Md
-            ))
-          }
-          Box {
-            style: wrapRowStyle,
-
-            $(new Badge(
-              'Neutral Solid',
-              SemanticTone.Neutral,
-              BadgeVariant.Solid,
-              BadgeSize.Md
-            ))
-            $(new Badge(
-              'Accent Solid',
-              SemanticTone.Accent,
-              BadgeVariant.Solid,
-              BadgeSize.Md
-            ))
-            $(new Badge(
-              'Success Solid',
-              SemanticTone.Success,
-              BadgeVariant.Solid,
-              BadgeSize.Md
-            ))
-            $(new Badge(
-              'Warning Solid',
-              SemanticTone.Warning,
-              BadgeVariant.Solid,
-              BadgeSize.Md
-            ))
-            $(new Badge(
-              'Danger Solid',
-              SemanticTone.Danger,
-              BadgeVariant.Solid,
-              BadgeSize.Md
-            ))
-          }
-          Box {
-            style: wrapRowStyle,
-
-            $(new Tag(
-              'Neutral Outline',
-              SemanticTone.Neutral,
-              BadgeVariant.Outline,
-              BadgeSize.Md
-            ))
-            $(new Tag(
-              'Accent Outline',
-              SemanticTone.Accent,
-              BadgeVariant.Outline,
-              BadgeSize.Md
-            ))
-            $(new Tag(
-              'Success Outline',
-              SemanticTone.Success,
-              BadgeVariant.Outline,
-              BadgeSize.Md
-            ))
-            $(new Tag(
-              'Warning Outline',
-              SemanticTone.Warning,
-              BadgeVariant.Outline,
-              BadgeSize.Md
-            ))
-            $(new Tag(
-              'Danger Outline',
-              SemanticTone.Danger,
-              BadgeVariant.Outline,
-              BadgeSize.Md
-            ))
-          }
-        }
+          $(variantsStory)
+        },
+        this.#toc
       ))
     };
   }
@@ -788,10 +934,8 @@ export class CompTextPage extends View {
       )
     ];
 
-    let story = new Story(
-      'Callout & Alert Specimen',
-      'Structured status banners with semantic icon, optional dismiss button, and live region roles.',
-      (_ctx: StoryContext) => {
+    let overviewStory = specimenStory(
+      (_ctx) => {
         let tone = parseCalloutTone(this.#calloutTone);
         if (this.#calloutDismissed) {
           return @ui Box {
@@ -830,10 +974,51 @@ export class CompTextPage extends View {
         };
       },
       knobs,
-      () => `new Callout(\n  '${this.#calloutTitle}',\n  'Every semantic intent token satisfies >= 4.5:1 text contrast.',\n  CalloutTone.${this.#calloutTone}\n)`,
+      () => `new Callout(\n  '${this.#calloutTitle}',\n  'Every semantic intent token satisfies >= 4.5:1 contrast.',\n  CalloutTone.${this.#calloutTone}\n)`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Callout Overview Story'
+    );
+
+    let tonesStory = specimenStory(
+      (_ctx) => @ui Box {
+        style: stageWellStyle,
+
+        $(new Callout(
+          'Info',
+          'Informational note for design and architecture decisions.',
+          CalloutTone.Info
+        ))
+        $(new Callout(
+          'Success',
+          'Build and verification suite completed cleanly.',
+          CalloutTone.Success
+        ))
+        $(new Alert(
+          'Warning',
+          'Unsaved overrides remain active in this workspace.',
+          CalloutTone.Warning
+        ))
+        $(new Alert(
+          'Danger',
+          'Required configuration failed validation before saving.',
+          CalloutTone.Danger
+        ))
+        $(new Callout(
+          'Neutral',
+          'Supplemental reference block with neutral accent.',
+          CalloutTone.Neutral
+        ))
+      },
+      [],
+      () => `new Callout('Info', '...', CalloutTone.Info)\nnew Callout('Success', '...', CalloutTone.Success)\nnew Alert('Warning', '...', CalloutTone.Warning)\nnew Alert('Danger', '...', CalloutTone.Danger)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Callout Tones Story'
     );
 
     return @ui Box {
@@ -845,39 +1030,27 @@ export class CompTextPage extends View {
         this.#meta.summary,
         'callout.zena'
       ))
-      $(story)
-      $(tokenSectionCard(
-        'Semantic Callout & Alert Gallery',
-        'Callout (informative) and Alert (live assertive/polite) across all five tones.',
+      $(catalogSection(
+        'overview',
+        'Overview',
+        'Callouts emphasize inline guidance or status changes with semantic icons and optional dismiss actions.',
         () => @ui Box {
-          style: Style { width: full, axis: Axis.Column, gap: 10.0 },
+          style: Style { width: full, axis: Axis.Column },
 
-          $(new Callout(
-            'Info',
-            'Informational note for architecture decisions.',
-            CalloutTone.Info
-          ))
-          $(new Callout(
-            'Success',
-            'Build and test verification completed cleanly.',
-            CalloutTone.Success
-          ))
-          $(new Alert(
-            'Warning',
-            'Uncommitted token overrides remain active in this session.',
-            CalloutTone.Warning
-          ))
-          $(new Alert(
-            'Danger',
-            'Required field failed validation before saving.',
-            CalloutTone.Danger
-          ))
-          $(new Callout(
-            'Neutral',
-            'Supplemental neutral callout block.',
-            CalloutTone.Neutral
-          ))
-        }
+          $(overviewStory)
+        },
+        this.#toc
+      ))
+      $(catalogSection(
+        'tones',
+        'Semantic Tones & Alerts',
+        'Use Callout for static notes and Alert when announcing live status changes.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(tonesStory)
+        },
+        this.#toc
       ))
     };
   }
@@ -911,10 +1084,8 @@ export class CompTextPage extends View {
       )
     ];
 
-    let story = new Story(
-      'CodeBlock Specimen',
-      'Syntax-highlighted source viewer with optional header, language badge, copy callback, and dark override.',
-      (_ctx: StoryContext) => {
+    let overviewStory = specimenStory(
+      (_ctx) => {
         let darkOpt: Option<boolean> = if (this.#forceDarkCode) some(
           true
         ) else none;
@@ -936,10 +1107,32 @@ export class CompTextPage extends View {
         };
       },
       knobs,
-      () => `new CodeBlock(source, '${this.#codeLang}', ${this.#showCodeHeader}, onCopy, ${if (this.#forceDarkCode) 'some(true)' else 'none'})`,
+      () => `new CodeBlock(\n  source,\n  '${this.#codeLang}',\n  ${this.#showCodeHeader},\n  onCopy,\n  ${if (this.#forceDarkCode) 'some(true)' else 'none'}\n)`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'CodeBlock Overview Story'
+    );
+
+    let variantsStory = specimenStory(
+      (_ctx) => @ui Box {
+        style: stageWellStyle,
+
+        $(new CodeBlock('let gap = 8.0;\nlet pad = 16.0;', 'zena', true))
+        $(new CodeBlock(
+          '{\n  "surface": "raised",\n  "radius": 6\n}',
+          'json',
+          false
+        ))
+      },
+      [],
+      () => `new CodeBlock('let gap = 8.0;', 'zena', true)\nnew CodeBlock('{ "radius": 6 }', 'json', false)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'CodeBlock Header Variants Story'
     );
 
     return @ui Box {
@@ -951,7 +1144,28 @@ export class CompTextPage extends View {
         this.#meta.summary,
         'code_block.zena'
       ))
-      $(story)
+      $(catalogSection(
+        'overview',
+        'Overview',
+        'Syntax-highlighted code blocks render tokenized snippets with an optional language header and copy trigger.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(overviewStory)
+        },
+        this.#toc
+      ))
+      $(catalogSection(
+        'variants',
+        'Headerless Embeds',
+        'Toggle the language bar off for compact inline embeds without losing syntax coloring.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(variantsStory)
+        },
+        this.#toc
+      ))
     };
   }
 
@@ -986,10 +1200,8 @@ export class CompTextPage extends View {
       )
     ];
 
-    let story = new Story(
-      'Kbd Keycap Specimen',
-      'Platform-aware keycap badges formatting Mod, Shift, Alt, and navigation keys.',
-      (_ctx: StoryContext) => {
+    let overviewStory = specimenStory(
+      (_ctx) => {
         let size = if (this.#kbdSize == 'sm') KbdSize.Sm else KbdSize.Md;
         let plat: Option<Platform> = if (this.#kbdPlatform == 'mac') {
           some(Platform.Mac);
@@ -1007,17 +1219,53 @@ export class CompTextPage extends View {
 
             $(new Kbd(this.#kbdInput, size, null, null, plat))
             $(new Kbd('Mod+K', size, null, null, plat))
-            $(new Kbd('Mod+Shift+Enter', size, null, null, plat))
             $(new Kbd('Alt+ArrowDown', size, null, null, plat))
           }
         };
       },
       knobs,
       () => `new Kbd('${this.#kbdInput}', KbdSize.${if (this.#kbdSize
+        == 'sm') 'Sm' else 'Md'})\nnew Kbd('Mod+K', KbdSize.${if (this.#kbdSize
         == 'sm') 'Sm' else 'Md'})`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Kbd Overview Story'
+    );
+
+    let platformsStory = specimenStory(
+      (_ctx) => @ui Box {
+        style: stageWellStyle,
+
+        Box {
+          style: wrapRowStyle,
+
+          Text('macOS:') { style: captionTextStyle }
+          $(new Kbd('Mod+Alt+S', KbdSize.Md, null, null, some(Platform.Mac)))
+          $(new Kbd('Shift+Enter', KbdSize.Md, null, null, some(Platform.Mac)))
+        }
+        Box {
+          style: wrapRowStyle,
+
+          Text('Linux/Win:') { style: captionTextStyle }
+          $(new Kbd('Mod+Alt+S', KbdSize.Md, null, null, some(Platform.Other)))
+          $(new Kbd(
+            'Shift+Enter',
+            KbdSize.Md,
+            null,
+            null,
+            some(Platform.Other)
+          ))
+        }
+      },
+      [],
+      () => `new Kbd('Mod+Alt+S', KbdSize.Md, null, null, some(Platform.Mac))\nnew Kbd('Mod+Alt+S', KbdSize.Md, null, null, some(Platform.Other))`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Platform Keycap Rendering Story'
     );
 
     return @ui Box {
@@ -1029,18 +1277,27 @@ export class CompTextPage extends View {
         this.#meta.summary,
         'kbd.zena'
       ))
-      $(story)
-      $(tokenSectionCard(
-        'macOS vs Cross-Platform Rendering',
-        'Compare Platform.Mac glyphs against Ctrl/Alt keycap labels side by side.',
+      $(catalogSection(
+        'overview',
+        'Overview',
+        'Kbd formats modifier chords into raised keycaps that adapt Mod automatically to the host platform.',
         () => @ui Box {
-          style: wrapRowStyle,
+          style: Style { width: full, axis: Axis.Column },
 
-          Text('macOS:') { style: captionTextStyle }
-          $(new Kbd('Mod+Alt+S', KbdSize.Md, null, null, some(Platform.Mac)))
-          Text('Linux/Win:') { style: captionTextStyle }
-          $(new Kbd('Mod+Alt+S', KbdSize.Md, null, null, some(Platform.Other)))
-        }
+          $(overviewStory)
+        },
+        this.#toc
+      ))
+      $(catalogSection(
+        'platforms',
+        'Platform Mapping',
+        'Force macOS glyphs or Ctrl/Alt labels explicitly when documenting cross-platform shortcuts.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(platformsStory)
+        },
+        this.#toc
       ))
     };
   }
@@ -1058,10 +1315,8 @@ export class CompTextPage extends View {
       )
     ];
 
-    let story = new Story(
-      'MarkdownView Specimen',
-      'Full AST-backed Markdown renderer supporting headings, tasks, blockquotes, code blocks, wiki-links, and tags.',
-      (_ctx: StoryContext) => {
+    let overviewStory = specimenStory(
+      (_ctx) => {
         let src = markdownSampleFor(this.#mdPreset);
         return @ui Box {
           mark: 'redline-box',
@@ -1089,8 +1344,25 @@ export class CompTextPage extends View {
       knobs,
       () => `new MarkdownView(markdownSource, null, onLink, onWikiLink, onTag, onCopy)`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'MarkdownView Overview Story'
+    );
+
+    let extensionsStory = specimenStory(
+      (_ctx) => @ui Box {
+        style: stageWellStyle,
+
+        $(new MarkdownView(markdownSampleFor('checklist')))
+      },
+      [],
+      () => `new MarkdownView('- [x] Verify WCAG AA pairs\\n- [ ] Publish notes')`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Markdown Extensions Story'
     );
 
     return @ui Box {
@@ -1102,7 +1374,28 @@ export class CompTextPage extends View {
         this.#meta.summary,
         'markdown_view.zena'
       ))
-      $(story)
+      $(catalogSection(
+        'overview',
+        'Overview',
+        'AST-backed Markdown rendering composes native headings, prose runs, wiki-links, tags, and code blocks.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(overviewStory)
+        },
+        this.#toc
+      ))
+      $(catalogSection(
+        'extensions',
+        'Task Checklists & Tags',
+        'Interactive checklists, blockquotes, and inline tag tokens render seamlessly within native theme colors.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column },
+
+          $(extensionsStory)
+        },
+        this.#toc
+      ))
     };
   }
 
