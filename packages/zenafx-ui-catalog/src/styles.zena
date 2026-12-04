@@ -1,7 +1,10 @@
 /**
- * Shared layout styles and page-section helpers for `zenafx-ui-catalog`.
+ * Shared layout styles, linear document section blocks, and Right TOC tracking
+ * primitives for `zenafx-ui-catalog`.
  */
 
+import {GrowableArray, none} from 'zena:core';
+import {signal} from 'zena:signals';
 import {
   Align,
   Axis,
@@ -15,10 +18,12 @@ import {
   Heading,
   LayoutContent,
   Paragraph,
+  QueryNode,
   SemanticTone,
   Style,
   TemplateInstance,
   Text,
+  View,
   backgroundProp,
   borderColorProp,
   borderSubtle,
@@ -31,10 +36,6 @@ import {
   fontSizeSm,
   fontSizeXs,
   full,
-  gapDefault,
-  gapLoose,
-  gapTight,
-  panelPad,
   px,
   radiusLg,
   radiusMd,
@@ -42,29 +43,65 @@ import {
   surfaceChrome,
   surfaceRaised,
   surfaceSunken,
+  textColorProp,
   textMuted,
   textPrimary,
   textSecondary,
   textSizeProp,
-  textColorProp,
   ui,
   useProp,
 } from 'zenafx-ui';
 
+/** Registered section entry displayed in the page's right-hand `On This Page` TOC. */
+export final class TocEntry {
+  id: String;
+  title: String;
+  anchor: QueryNode;
+
+  new(this.id, this.title, this.anchor) {}
+}
+
+/** Reactive per-page Table of Contents registry shared with `PageScrollViewport`. */
+export final class CatalogToc {
+  @signal var entries: Array<TocEntry> = [];
+  @signal var activeId: String = '';
+  #list: GrowableArray<TocEntry> = new GrowableArray<TocEntry>();
+
+  register(id: String, title: String, anchor: QueryNode): void {
+    for (let existing in this.#list) {
+      if (existing.id == id) {
+        return;
+      }
+    }
+    this.#list.push(new TocEntry(id, title, anchor));
+    this.entries = this.#list.toArray();
+    if (this.activeId.isEmpty) {
+      this.activeId = id;
+    }
+  }
+
+  clear(): void {
+    this.#list.clear();
+    this.entries = [];
+    this.activeId = '';
+  }
+}
+
 export let pageStackStyle = Style {
   width: full,
+  maxWidth: px(880.0),
   axis: Axis.Column,
   align: Align.Stretch,
-  padding: { all: 24.0 },
-  gap: 20.0
+  padding: { x: 28.0, y: 24.0 },
+  gap: 26.0
 };
 
 export let pageHeaderBoxStyle = Style {
   width: full,
   axis: Axis.Column,
   align: Align.Stretch,
-  gap: 6.0,
-  padding: { bottom: 14.0 },
+  gap: 8.0,
+  padding: { bottom: 16.0 },
   borderWidths: { bottom: 1.0 },
   shrink: 0.0,
 
@@ -73,14 +110,13 @@ export let pageHeaderBoxStyle = Style {
 
 export let pageCategoryLabelStyle = Style {
   fontWeight: 600,
-  fontFamily: defaultFontMono,
 
   useProp(textColorProp, textMuted)
   useProp(textSizeProp, fontSizeXs)
 };
 
 export let pageSummaryStyle = Style {
-  lineHeight: 1.5,
+  lineHeight: 1.55,
 
   useProp(textColorProp, textSecondary)
   useProp(textSizeProp, fontSizeMd)
@@ -91,6 +127,21 @@ export let sectionTitleStyle = Style {
 
   useProp(textColorProp, textPrimary)
   useProp(textSizeProp, fontSizeLg)
+};
+
+export let sectionBlockStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 10.0,
+  shrink: 0.0
+};
+
+export let sectionIntroStyle = Style {
+  lineHeight: 1.55,
+
+  useProp(textColorProp, textSecondary)
+  useProp(textSizeProp, fontSizeSm)
 };
 
 export let captionTextStyle = Style {
@@ -186,7 +237,50 @@ export function catalogPageHeader(category: String, title: String, summary: Stri
   };
 }
 
-/** Render a titled card framing a token specimen or reference matrix. */
+/**
+ * Linear document section (`Heading(title, 3)` + optional prose + body) that
+ * automatically registers an anchor with the page's right-hand `CatalogToc`.
+ */
+export final class CatalogSection extends View {
+  #id: String;
+  #title: String;
+  #intro: String | null;
+  #body: LayoutContent;
+  #toc: CatalogToc | null;
+
+  new(id: String, title: String, intro: String | null, body: LayoutContent, toc: CatalogToc | null = null) : #id = id, #title = title, #intro = intro, #body = body, #toc = toc, super() {}
+
+  refresh(): void {
+    super.refresh();
+    let t = this.#toc;
+    if (t != null) {
+      t.register(this.#id, this.#title, this);
+    }
+  }
+
+  build(): TemplateInstance {
+    let introNode = if (this.#intro != null) {
+      new Paragraph(this.#intro, sectionIntroStyle);
+    } else {
+      null;
+    };
+    return @ui Box {
+      mark: `toc-${this.#id}`,
+      style: sectionBlockStyle,
+
+      $(new Heading(this.#title, 3))
+      $(introNode)
+      $(resolveLayoutContent(this.#body))
+    };
+  }
+}
+
+/** Construct an anchored linear documentation section registered with `toc`. */
+export function catalogSection(id: String, title: String, intro: String | null, body: LayoutContent, toc: CatalogToc | null = null): CatalogSection {
+  return new CatalogSection(id, title, intro, body, toc);
+}
+
+/** Compatibility card wrapper retained for pages not yet migrated to `catalogSection`. */
 export function tokenSectionCard(title: String, subtitle: String, body: LayoutContent): TemplateInstance {
   return @ui Card(
     CardVariant.Raised,

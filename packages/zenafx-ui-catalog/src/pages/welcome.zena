@@ -1,5 +1,5 @@
 /**
- * Welcome overview page for `zenafx-ui-catalog`.
+ * Linear, spacious Welcome overview page (`welcome`) for `zenafx-ui-catalog`.
  */
 
 import {some} from 'zena:core';
@@ -16,9 +16,6 @@ import {
   Card,
   CardVariant,
   ControlSize,
-  DescriptionDetails,
-  DescriptionList,
-  DescriptionTerm,
   FlexWrap,
   Icon,
   IconDef,
@@ -26,6 +23,7 @@ import {
   Justify,
   Kbd,
   KbdSize,
+  Paragraph,
   ProgressBar,
   ProgressTone,
   Role,
@@ -36,22 +34,18 @@ import {
   TemplateInstance,
   Text,
   View,
-  When,
   WhiteSpace,
   accentText,
   backgroundProp,
   borderColorProp,
-  borderDefault,
   borderSubtle,
   borderWidth,
   borderWidthProp,
   cornerRadiusProp,
-  defaultFontMono,
   fontSizeMd,
   fontSizeSm,
   fontSizeXs,
   full,
-  hovered,
   iconArrowRight,
   iconColumns,
   iconCommand,
@@ -59,10 +53,8 @@ import {
   iconSliders,
   iconSparkles,
   iconTerminal,
-  itemBgHover,
   px,
   radiusLg,
-  radiusMd,
   surfaceRaised,
   surfaceSunken,
   systemTheme,
@@ -79,17 +71,20 @@ import {
   SelectKnob,
   Story,
   StoryContext,
+  StoryDrawer,
   StoryKnob,
   SwitchKnob,
   TextKnob,
+  specimenStory,
 } from '../story.zena';
 import {
+  CatalogToc,
   captionTextStyle,
   catalogPageHeader,
+  catalogSection,
   chromeStripStyle,
   monoReadoutStyle,
   pageStackStyle,
-  tokenSectionCard,
   wrapRowStyle,
 } from '../styles.zena';
 
@@ -118,19 +113,6 @@ let quickCardRowStyle = Style {
   gap: 8.0
 };
 
-let playgroundStageStyle = Style {
-  width: full,
-  axis: Axis.Column,
-  align: Align.Stretch,
-  gap: 12.0,
-  padding: { all: 14.0 },
-
-  useProp(backgroundProp, surfaceSunken)
-  useProp(borderColorProp, borderSubtle)
-  useProp(borderWidthProp, borderWidth)
-  useProp(cornerRadiusProp, radiusMd)
-};
-
 let variantKnobOptions: Array<SelectOption> = [
   { value: 'solid', label: 'Solid' },
   { value: 'subtle', label: 'Subtle' },
@@ -153,17 +135,7 @@ function parseVariant(raw: String) {
   return ButtonVariant.Outline;
 }
 
-function variantEnumCode(raw: String) {
-  if (raw == 'solid') {
-    return 'ButtonVariant.Solid';
-  }
-  if (raw == 'subtle') {
-    return 'ButtonVariant.Subtle';
-  }
-  return 'ButtonVariant.Outline';
-}
-
-function parseControlSize(raw: String) {
+function parseSize(raw: String) {
   if (raw == 'sm') {
     return ControlSize.Sm;
   }
@@ -173,7 +145,17 @@ function parseControlSize(raw: String) {
   return ControlSize.Md;
 }
 
-function sizeEnumCode(raw: String) {
+function variantEnumName(raw: String) {
+  if (raw == 'solid') {
+    return 'ButtonVariant.Solid';
+  }
+  if (raw == 'subtle') {
+    return 'ButtonVariant.Subtle';
+  }
+  return 'ButtonVariant.Outline';
+}
+
+function sizeEnumName(raw: String) {
   if (raw == 'sm') {
     return 'ControlSize.Sm';
   }
@@ -183,74 +165,80 @@ function sizeEnumCode(raw: String) {
   return 'ControlSize.Md';
 }
 
-/** Welcome landing page with live token readout, quick jumps, and an interactive Story. */
+/** Welcome page introducing the ZenaFX design tokens, Story inspector, and directory. */
 export class WelcomePage extends View {
   #state: CatalogState;
   #overlayTheme: Style | null;
   #onNavigate: (routeId: String) => void;
-  @signal var #buttonLabel: String = 'Apply Tokens';
-  @signal var #variantId: String = 'solid';
-  @signal var #sizeId: String = 'md';
-  @signal var #showIcon: boolean = true;
-  @signal var #pressCount: i32 = 0;
+  #toc: CatalogToc | null;
+  @signal var #previewLabel: String = 'Apply Tokens';
+  @signal var #previewVariant: String = 'solid';
+  @signal var #previewSize: String = 'md';
+  @signal var #withIcon: boolean = true;
+  @signal var #switchOn: boolean = true;
+  @signal var #clicks: i32 = 0;
 
-  new(state: CatalogState, overlayTheme: Style | null = systemTheme, onNavigate: (routeId: String) => void) : #state = state, #overlayTheme = overlayTheme, #onNavigate = onNavigate, super() {}
+  new(state: CatalogState, overlayTheme: Style | null = systemTheme, onNavigate: (routeId: String) => void = (_) => {}, toc: CatalogToc | null = null) : #state = state, #overlayTheme = overlayTheme, #onNavigate = onNavigate, #toc = toc, super() {}
 
-  #quickCard(title: String, desc: String, routeId: String, badgeText: String, icon: IconDef): TemplateInstance {
-    return @ui Card(
-      CardVariant.Raised,
-      null,
-      null,
-      14.0,
-      true,
-      () => {
-        this.#onNavigate(routeId);
-      },
-      some(Role.Button),
-      `Open ${title}`,
-      Style { width: px(332.0), grow: 1.0, minWidth: px(316.0) }
-    ) {
-      Box {
-        style: Style {
-          width: full,
-          axis: Axis.Column,
-          align: Align.Stretch,
-          gap: 8.0
-        },
+  #quickLinkCard(title: String, category: String, summary: String, routeId: String, icon: IconDef): TemplateInstance {
+    return @ui Box {
+      style: Style { grow: 1.0, minWidth: px(240.0), shrink: 0.0 },
 
-        Box {
+      $(new Card(
+        CardVariant.Raised,
+        () => @ui Box {
           style: quickCardRowStyle,
 
           Box {
             style: Style { axis: Axis.Row, align: Align.Center, gap: 8.0 },
 
-            $(new Icon(icon, IconSize.Sm))
+            Icon(icon, IconSize.Sm)
             Text(title) { style: quickCardTitleStyle }
           }
           $(new Badge(
-            badgeText,
+            category,
             SemanticTone.Accent,
             BadgeVariant.Soft,
             BadgeSize.Sm
           ))
-        }
-        Text(desc) { style: captionTextStyle }
-        Box {
-          style: Style { axis: Axis.Row, align: Align.Center, gap: 4.0 },
+        },
+        () => @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 8.0
+          },
 
-          Text(`Open ${routeId}`) {
+          Text(summary) { style: captionTextStyle }
+          Box {
             style: Style {
-              fontFamily: defaultFontMono,
-              fontWeight: 500,
-              whiteSpace: WhiteSpace.NoWrap,
+              axis: Axis.Row,
+              align: Align.Center,
+              gap: 6.0,
+              padding: { top: 2.0 }
+            },
 
-              useProp(textColorProp, accentText)
-              useProp(textSizeProp, fontSizeXs)
+            Text(`Open ${routeId}`) {
+              style: Style {
+                fontWeight: 500,
+
+                useProp(textColorProp, accentText)
+                useProp(textSizeProp, fontSizeXs)
+              }
             }
+            Icon(iconArrowRight, IconSize.Xs)
           }
-          $(new Icon(iconArrowRight, IconSize.Xs))
-        }
-      }
+        },
+        14.0,
+        true,
+        () => {
+          this.#onNavigate(routeId);
+        },
+        none,
+        `Open ${title}`,
+        Style { width: full, shrink: 0.0 }
+      ))
     };
   }
 
@@ -259,78 +247,83 @@ export class WelcomePage extends View {
       new TextKnob(
         'label',
         'Button Label',
-        'Action label...',
-        () => this.#buttonLabel,
+        'Button label...',
+        () => this.#previewLabel,
         (v) => {
-          this.#buttonLabel = v;
+          this.#previewLabel = v;
         }
       ),
       new SelectKnob(
         'variant',
         'Variant',
         variantKnobOptions,
-        () => this.#variantId,
+        () => this.#previewVariant,
         (v) => {
-          this.#variantId = v;
+          this.#previewVariant = v;
         }
       ),
       new SelectKnob(
         'size',
         'Control Size',
         sizeKnobOptions,
-        () => this.#sizeId,
+        () => this.#previewSize,
         (v) => {
-          this.#sizeId = v;
+          this.#previewSize = v;
         }
       ),
       new SwitchKnob(
         'icon',
         'Leading Icon',
-        () => this.#showIcon,
+        () => this.#withIcon,
         (v) => {
-          this.#showIcon = v;
+          this.#withIcon = v;
         }
       )
     ];
 
-    return new Story(
-      'Interactive Token & Control Preview',
-      'Adjust knobs below to inspect live button variants, density-aware sizes, and generated Zena code.',
-      (ctx: StoryContext) => {
+    return specimenStory(
+      (ctx) => {
+        let iconOpt = if (this.#withIcon) iconSparkles else null;
+        let variant = parseVariant(this.#previewVariant);
+        let size = parseSize(this.#previewSize);
         let disabled = ctx.isDisabled();
-        let variant = parseVariant(this.#variantId);
-        let size = parseControlSize(this.#sizeId);
-        let leading = if (this.#showIcon) iconSparkles else null;
+
         return @ui Box {
-          style: playgroundStageStyle,
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 14.0
+          },
 
           Box {
             style: wrapRowStyle,
 
             $(new ButtonView(
-              this.#buttonLabel,
+              this.#previewLabel,
               () => {
-                this.#pressCount += 1;
+                this.#clicks += 1;
               },
               variant,
               size,
-              leading,
+              iconOpt,
               null,
               false,
               false,
               disabled
             ))
             $(new Badge(
-              `Pressed ${this.#pressCount}x`,
+              `Pressed ${this.#clicks}x`,
               SemanticTone.Success,
               BadgeVariant.Soft,
               BadgeSize.Md
             ))
             $(new Switch(
-              this.#showIcon,
+              this.#switchOn,
               'Icon Enabled',
-              (v) => {
-                this.#showIcon = v;
+              (next) => {
+                this.#switchOn = next;
+                this.#withIcon = next;
               },
               size,
               disabled
@@ -349,135 +342,157 @@ export class WelcomePage extends View {
         };
       },
       knobs,
-      () => `new ButtonView(\n  '${this.#buttonLabel}',\n  () => onApply(),\n  ${variantEnumCode(
-        this.#variantId
-      )},\n  ${sizeEnumCode(
-        this.#sizeId
-      )},\n  ${if (this.#showIcon) 'iconSparkles' else 'null'}\n)`,
-      true,
+      () => `new ButtonView(\n  '${this.#previewLabel}',\n  () => onApply(),\n  ${variantEnumName(
+        this.#previewVariant
+      )},\n  ${sizeEnumName(
+        this.#previewSize
+      )},\n  ${if (this.#withIcon) 'iconSparkles' else 'null'}\n)`,
       false,
-      this.#overlayTheme
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Quick Preview Story'
     );
   }
 
+  #buildStatusStrip(): TemplateInstance {
+    let themeName = themeKindId(this.#state.themeKind);
+    let accentName = accentId(this.#state.accent);
+    let densityName = densityId(this.#state.density);
+    return @ui Box {
+      style: chromeStripStyle,
+
+      Text('Active tokens:') { style: captionTextStyle }
+      $(new Badge(
+        `theme=${themeName}`,
+        SemanticTone.Accent,
+        BadgeVariant.Soft,
+        BadgeSize.Sm
+      ))
+      $(new Badge(
+        `accent=${accentName}`,
+        SemanticTone.Neutral,
+        BadgeVariant.Outline,
+        BadgeSize.Sm
+      ))
+      $(new Badge(
+        `density=${densityName}`,
+        SemanticTone.Success,
+        BadgeVariant.Soft,
+        BadgeSize.Sm
+      ))
+      Box {
+        style: Style {
+          grow: 1.0,
+          axis: Axis.Row,
+          align: Align.Center,
+          justify: Justify.End,
+          gap: 6.0
+        },
+
+        Text('Command palette:') { style: captionTextStyle }
+        $(new Kbd('Mod+K', KbdSize.Sm))
+      }
+    };
+  }
+
   build(): TemplateInstance {
+    let story = this.#buildPlaygroundStory();
     return @ui Box {
       style: pageStackStyle,
 
       $(catalogPageHeader(
         'WELCOME',
         'ZenaFX UI Catalog',
-        'Interactive design system reference and component specimen workbench built on Tier 2 inheriting tokens.',
+        'Reference design system and interactive component gallery built with Tier 2 inheriting tokens, Parley typography, and Vello vector rendering.',
         'zenafx-ui'
       ))
-      Box {
-        style: chromeStripStyle,
+      $(this.#buildStatusStrip())
+      $(catalogSection(
+        'quick-preview',
+        'Interactive Story Workbench',
+        'Every example includes a bottom toolbar to override Light or Dark stage polarity, toggle dashed layout Specs, scrub 1x–2x zoom, inspect Params, copy concise Zena Code, and read live A11y state.',
+        story,
+        this.#toc
+      ))
+      $(catalogSection(
+        'explore-sections',
+        'Catalog Sections',
+        'Jump straight into foundational token scales, individual view specimens, or multi-view workspace compositions.',
+        () => @ui Box {
+          style: quickGridStyle,
 
-        Text('Active tokens:') { style: captionTextStyle }
-        Badge(
-          'theme=system',
-          SemanticTone.Accent,
-          BadgeVariant.Soft,
-          BadgeSize.Sm
-        ) { label: $(`theme=${themeKindId(this.#state.themeKind)}`) }
-        Badge(
-          'accent=blue',
-          SemanticTone.Neutral,
-          BadgeVariant.Outline,
-          BadgeSize.Sm
-        ) { label: $(`accent=${accentId(this.#state.accent)}`) }
-        Badge(
-          'density=comfortable',
-          SemanticTone.Success,
-          BadgeVariant.Soft,
-          BadgeSize.Sm
-        ) { label: $(`density=${densityId(this.#state.density)}`) }
-        Box {
+          $(this.#quickLinkCard(
+            'Colors',
+            'Styles',
+            '13-stop perceptual color ramps, semantic intent fills, and live WCAG 2.1 contrast.',
+            'styles/colors',
+            iconSliders
+          ))
+          $(this.#quickLinkCard(
+            'Surfaces',
+            'Styles',
+            'Opaque layered canvas, chrome, raised, sunken, overlay, and scrim polarity tokens.',
+            'styles/surfaces',
+            iconColumns
+          ))
+          $(this.#quickLinkCard(
+            'Spacing & Layout Sizes',
+            'Styles',
+            '4px spacing grid driving flex gaps, container padding, and density-scaled controls.',
+            'styles/spacing',
+            iconLayoutGrid
+          ))
+          $(this.#quickLinkCard(
+            'Icons Catalog',
+            'Assets',
+            'Searchable 24x24 vector icon catalog with CurrentColor tinting and multi-color layers.',
+            'styles/icons',
+            iconSparkles
+          ))
+          $(this.#quickLinkCard(
+            'Buttons & Segmented',
+            'Components',
+            'Solid, Subtle, Outline, Ghost, and Danger button triggers, ButtonGroup, and SegmentedControl.',
+            'components/button',
+            iconCommand
+          ))
+          $(this.#quickLinkCard(
+            'Editor & Terminal',
+            'Patterns',
+            'Diagnostic CodeEditor paired with a live TerminalView console in a resizable SplitView.',
+            'patterns/editor-terminal',
+            iconTerminal
+          ))
+        },
+        this.#toc
+      ))
+      $(catalogSection(
+        'shortcuts',
+        'Workflow Tips',
+        'Switch System, Light, and Dark polarity, accent color, and density across every mounted subtree without rebuilding.',
+        () => @ui Box {
           style: Style {
+            width: full,
+            padding: { all: 14.0 },
             axis: Axis.Row,
             align: Align.Center,
-            gap: 6.0,
-            grow: 1.0,
-            justify: Justify.End
+            flexWrap: FlexWrap.Wrap,
+            gap: 12.0,
+
+            useProp(backgroundProp, surfaceSunken)
+            useProp(borderColorProp, borderSubtle)
+            useProp(borderWidthProp, borderWidth)
+            useProp(cornerRadiusProp, radiusLg)
           },
 
-          Text('Quick jump') { style: captionTextStyle }
+          Text('Press') { style: captionTextStyle }
           $(new Kbd('Mod+K', KbdSize.Sm))
-        }
-      }
-      $(this.#buildPlaygroundStory())
-      Box {
-        style: quickGridStyle,
-
-        $(this.#quickCard(
-          'Color & Surfaces',
-          '13-stop perceptual color ramps, opaque surface layering, semantic intents, and WCAG 2.1 checks.',
-          'styles/colors',
-          'Styles',
-          iconSparkles
-        ))
-        $(this.#quickCard(
-          'Spacing & Layout Sizes',
-          '4px spacing scale driving live flex gap, container padding, and density control dimensions.',
-          'styles/spacing',
-          'Styles',
-          iconSliders
-        ))
-        $(this.#quickCard(
-          'Icons Catalog',
-          '110 pure-Zena 24x24 vector icons with live filtering, sizing, and CurrentColor vs multi-color layers.',
-          'styles/icons',
-          'Assets',
-          iconLayoutGrid
-        ))
-        $(this.#quickCard(
-          'Buttons & Segmented',
-          'Solid, Soft, Outline, and Ghost buttons, ToggleButton, ButtonGroup, and SegmentedControl.',
-          'components/button',
-          'Components',
-          iconCommand
-        ))
-        $(this.#quickCard(
-          'Forms & Validation',
-          'Multi-field FormModel validation with required/length rules, Fieldset framing, and live error alerts.',
-          'patterns/forms',
-          'Patterns',
-          iconColumns
-        ))
-        $(this.#quickCard(
-          'Editor & Terminal',
-          'Diagnostic CodeEditor paired with a live TerminalView console in a resizable SplitView.',
-          'patterns/editor-terminal',
-          'Patterns',
-          iconTerminal
-        ))
-      }
-      $(tokenSectionCard(
-        'Catalog Shortcuts & Architecture',
-        'Every style token is an inheriting property on ThemeProvider, updating subtrees without re-rendering.',
-        () => @ui DescriptionList {
-          DescriptionTerm('Quick Navigation')
-          DescriptionDetails('') {
-            Box {
-              style: wrapRowStyle,
-
-              Kbd('Mod+K', KbdSize.Sm)
-              Text(
-                'Open Command Palette to jump to any Style, Component, or Pattern route.'
-              ) { style: captionTextStyle }
-            }
-          }
-          DescriptionTerm('Story Controls')
-          DescriptionDetails(
-            'Each Story header provides Redlines, Zoom (1x / 1.5x / 2x), pseudo-state selector, live Knobs, and collapsible CodeBlock output.'
-          )
-          DescriptionTerm('CLI Flags')
-          DescriptionDetails('') {
-            Text(
-              '--route=styles/colors --theme=dark --accent=indigo --density=compact'
-            ) { style: monoReadoutStyle }
-          }
-        }
+          Text(
+            'to jump routes, switch themes, or filter sidebar items by name.'
+          ) { style: captionTextStyle }
+        },
+        this.#toc
       ))
     };
   }

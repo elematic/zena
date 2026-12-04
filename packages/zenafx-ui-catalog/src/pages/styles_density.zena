@@ -55,15 +55,17 @@ import {
   SelectKnob,
   Story,
   StoryContext,
+  StoryDrawer,
   StoryKnob,
   SwitchKnob,
+  specimenStory,
 } from '../story.zena';
 import {
-  captionTextStyle,
+  CatalogToc,
   catalogPageHeader,
+  catalogSection,
   monoReadoutStyle,
   pageStackStyle,
-  tokenSectionCard,
   wrapRowStyle,
 } from '../styles.zena';
 
@@ -96,12 +98,13 @@ function densityEnumName(raw: String) {
 /** Density presets and motion duration tokens page (`styles/density`). */
 export class DensityPage extends View {
   #overlayTheme: Style | null;
+  #toc: CatalogToc | null;
   @signal var #presetId: String = 'comfortable';
   @signal var #reducedMotion: boolean = false;
   @signal var #previewSwitch: boolean = true;
   @signal var #sampleInput: String = 'Scoped density';
 
-  new(overlayTheme: Style | null = systemTheme) : #overlayTheme = overlayTheme, super() {}
+  new(overlayTheme: Style | null = systemTheme, toc: CatalogToc | null = null) : #overlayTheme = overlayTheme, #toc = toc, super() {}
 
   #densityColumn(title: String, preset: Density): TemplateInstance {
     let m = densityMetrics(preset);
@@ -190,10 +193,8 @@ export class DensityPage extends View {
       )
     ];
 
-    return new Story(
-      'Scoped ThemeProvider Density & Motion',
-      'Override density locally on a subtree without re-creating child widgets or changing the root theme.',
-      (ctx: StoryContext) => {
+    return specimenStory(
+      (ctx) => {
         let preset = parsePreset(this.#presetId);
         let disabled = ctx.isDisabled();
         let fastMs = if (this.#reducedMotion) '0ms' else '120ms';
@@ -299,22 +300,32 @@ export class DensityPage extends View {
         this.#presetId
       )})) {\n  new TextInputView('...')\n  new ButtonView('Apply Density', null, ButtonVariant.Solid)\n}`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Scoped Density & Motion Stage'
     );
   }
 
   build(): TemplateInstance {
+    let story = this.#buildDensityStory();
     return @ui Box {
       style: pageStackStyle,
 
       $(catalogPageHeader(
-        'STYLES / DENSITY & MOTION',
+        'STYLES / TOKENS',
         'Density & Motion',
         'Three inheriting density presets (Compact, Comfortable, Spacious) and reduced-motion duration tokens.'
       ))
-      $(this.#buildDensityStory())
-      $(tokenSectionCard(
+      $(catalogSection(
+        'scoped-density',
+        'Scoped ThemeProvider Density',
+        'Open Params to override density on a subtree without recreating child controls or changing the root theme.',
+        story,
+        this.#toc
+      ))
+      $(catalogSection(
+        'density-comparison',
         'Side-by-Side Density Comparison',
         'Identical controls mounted inside Compact, Comfortable, and Spacious ThemeProvider subtrees.',
         () => @ui Box {
@@ -323,9 +334,11 @@ export class DensityPage extends View {
           $(this.#densityColumn('Compact', Density.Compact))
           $(this.#densityColumn('Comfortable', Density.Comfortable))
           $(this.#densityColumn('Spacious', Density.Spacious))
-        }
+        },
+        this.#toc
       ))
-      $(tokenSectionCard(
+      $(catalogSection(
+        'motion-tokens',
         'Motion Timing Tokens',
         'motionDurationFast (120ms) and motionDurationNormal (200ms) collapse to 0ms when prefersReducedMotion is active.',
         () => @ui Box {
@@ -349,7 +362,8 @@ export class DensityPage extends View {
             BadgeVariant.Soft,
             BadgeSize.Md
           ))
-        }
+        },
+        this.#toc
       ))
     };
   }

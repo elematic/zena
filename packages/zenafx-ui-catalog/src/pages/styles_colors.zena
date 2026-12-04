@@ -1,5 +1,5 @@
 /**
- * Styles / Color & Surfaces page (`styles/colors`).
+ * Styles / Colors page (`styles/colors`).
  */
 
 import {GrowableArray} from 'zena:core';
@@ -11,10 +11,10 @@ import {
   BadgeSize,
   BadgeVariant,
   Box,
-  Color,
   FlexWrap,
   Justify,
   PropertyKey,
+  Color,
   SelectOption,
   SemanticPalette,
   SemanticTone,
@@ -36,8 +36,6 @@ import {
   allScales,
   backgroundProp,
   borderColorProp,
-  borderDefault,
-  borderStrong,
   borderSubtle,
   borderWidth,
   borderWidthProp,
@@ -55,7 +53,6 @@ import {
   dangerTextOnSolid,
   darkPalette,
   defaultFontMono,
-  fontSizeMd,
   fontSizeSm,
   fontSizeXs,
   full,
@@ -75,7 +72,6 @@ import {
   neutralText,
   neutralTextOnSolid,
   px,
-  radiusLg,
   radiusMd,
   radiusSm,
   semanticColorPairs,
@@ -89,15 +85,9 @@ import {
   successStrokeSubtle,
   successText,
   successTextOnSolid,
-  surfaceCanvas,
-  surfaceChrome,
-  surfaceOverlay,
-  surfaceRaised,
   surfaceSunken,
   systemTheme,
   textColorProp,
-  textDisabled,
-  textLink,
   textMuted,
   textPrimary,
   textSecondary,
@@ -116,13 +106,20 @@ import {
   warningText,
   warningTextOnSolid,
 } from 'zenafx-ui';
-import {SelectKnob, Story, StoryContext, StoryKnob} from '../story.zena';
 import {
-  captionTextStyle,
+  SelectKnob,
+  Story,
+  StoryContext,
+  StoryDrawer,
+  StoryKnob,
+  specimenStory,
+} from '../story.zena';
+import {
+  CatalogToc,
   catalogPageHeader,
+  catalogSection,
   monoReadoutStyle,
   pageStackStyle,
-  tokenSectionCard,
   wrapRowStyle,
 } from '../styles.zena';
 
@@ -142,14 +139,6 @@ let stopLabels: ImmutableArray<String> = [
   '1000'
 ];
 
-let surfaceOptions: Array<SelectOption> = [
-  { value: 'surfaceCanvas', label: 'surfaceCanvas' },
-  { value: 'surfaceChrome', label: 'surfaceChrome' },
-  { value: 'surfaceRaised', label: 'surfaceRaised' },
-  { value: 'surfaceSunken', label: 'surfaceSunken' },
-  { value: 'surfaceOverlay', label: 'surfaceOverlay' }
-];
-
 let intentOptions: Array<SelectOption> = [
   { value: 'accent', label: 'Accent' },
   { value: 'neutral', label: 'Neutral' },
@@ -157,22 +146,6 @@ let intentOptions: Array<SelectOption> = [
   { value: 'warning', label: 'Warning' },
   { value: 'danger', label: 'Danger' }
 ];
-
-function surfacePropById(id: String) {
-  if (id == 'surfaceChrome') {
-    return surfaceChrome;
-  }
-  if (id == 'surfaceRaised') {
-    return surfaceRaised;
-  }
-  if (id == 'surfaceSunken') {
-    return surfaceSunken;
-  }
-  if (id == 'surfaceOverlay') {
-    return surfaceOverlay;
-  }
-  return surfaceCanvas;
-}
 
 function intentBadgeTone(id: String) {
   if (id == 'neutral') {
@@ -238,6 +211,22 @@ function intentSoftBg(id: String) {
   return accentFillSoft;
 }
 
+function intentStrokeProp(id: String) {
+  if (id == 'neutral') {
+    return neutralStrokeStrong;
+  }
+  if (id == 'success') {
+    return successStrokeStrong;
+  }
+  if (id == 'warning') {
+    return warningStrokeStrong;
+  }
+  if (id == 'danger') {
+    return dangerStrokeStrong;
+  }
+  return accentStrokeStrong;
+}
+
 function intentTextProp(id: String) {
   if (id == 'neutral') {
     return neutralText;
@@ -254,52 +243,92 @@ function intentTextProp(id: String) {
   return accentText;
 }
 
-/** Colors, surfaces, semantic intents, and WCAG contrast verification page. */
+/** 13-stop color ramps, semantic intent tokens, and WCAG 2.1 contrast audit. */
 export class ColorsPage extends View {
   #overlayTheme: Style | null;
-  @signal var #selectedSurface: String = 'surfaceRaised';
+  #toc: CatalogToc | null;
   @signal var #selectedIntent: String = 'accent';
 
-  new(overlayTheme: Style | null = systemTheme) : #overlayTheme = overlayTheme, super() {}
+  new(overlayTheme: Style | null = systemTheme, toc: CatalogToc | null = null) : #overlayTheme = overlayTheme, #toc = toc, super() {}
 
-  #surfaceCard(name: String, bgProp: PropertyKey<Color>, borderProp: PropertyKey<Color>, detail: String): TemplateInstance {
-    return @ui Box {
-      style: Style {
-        grow: 1.0,
-        minWidth: px(176.0),
-        padding: { all: 12.0 },
-        axis: Axis.Column,
-        align: Align.Stretch,
-        gap: 6.0,
+  #buildIntentStory(): Story {
+    let knobs: Array<StoryKnob> = [
+      new SelectKnob(
+        'intent',
+        'Intent Role',
+        intentOptions,
+        () => this.#selectedIntent,
+        (v) => {
+          this.#selectedIntent = v;
+        }
+      )
+    ];
 
-        useProp(backgroundProp, bgProp)
-        useProp(borderColorProp, borderProp)
-        useProp(borderWidthProp, borderWidth)
-        useProp(cornerRadiusProp, radiusMd)
+    return specimenStory(
+      (_ctx) => {
+        let intentId = this.#selectedIntent;
+        let solidBg = intentSolidBg(intentId);
+        let solidFg = intentOnSolidText(intentId);
+        let softBg = intentSoftBg(intentId);
+        let stroke = intentStrokeProp(intentId);
+        let fgText = intentTextProp(intentId);
+        let tone = intentBadgeTone(intentId);
+
+        return @ui Box {
+          style: wrapRowStyle,
+
+          Box {
+            style: Style {
+              padding: { x: 14.0, y: 8.0 },
+
+              useProp(backgroundProp, solidBg)
+              useProp(cornerRadiusProp, radiusMd)
+            },
+
+            Text('Solid Action') {
+              style: Style {
+                fontWeight: 600,
+
+                useProp(textColorProp, solidFg)
+                useProp(textSizeProp, fontSizeSm)
+              }
+            }
+          }
+          Box {
+            style: Style {
+              padding: { x: 14.0, y: 8.0 },
+
+              useProp(backgroundProp, softBg)
+              useProp(borderColorProp, stroke)
+              useProp(borderWidthProp, borderWidth)
+              useProp(cornerRadiusProp, radiusMd)
+            },
+
+            Text('Soft Notice') {
+              style: Style {
+                fontWeight: 500,
+
+                useProp(textColorProp, fgText)
+                useProp(textSizeProp, fontSizeSm)
+              }
+            }
+          }
+          $(new Badge(
+            `tone=${intentId}`,
+            tone,
+            BadgeVariant.Outline,
+            BadgeSize.Md
+          ))
+        };
       },
-
-      Text(name) {
-        style: Style {
-          fontFamily: defaultFontMono,
-          fontWeight: 600,
-
-          useProp(textColorProp, textPrimary)
-          useProp(textSizeProp, fontSizeSm)
-        }
-      }
-      Text(detail) {
-        style: Style {
-          useProp(textColorProp, textSecondary)
-          useProp(textSizeProp, fontSizeXs)
-        }
-      }
-      Text('Muted sample · Link') {
-        style: Style {
-          useProp(textColorProp, textMuted)
-          useProp(textSizeProp, fontSizeXs)
-        }
-      }
-    };
+      knobs,
+      () => `Style {\n  useProp(backgroundProp, ${this.#selectedIntent}FillSolid)\n  useProp(textColorProp, ${this.#selectedIntent}TextOnSolid)\n  useProp(cornerRadiusProp, radiusMd)\n}`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Semantic Intent Pairing'
+    );
   }
 
   #intentChip(label: String, bgProp: PropertyKey<Color>, fgProp: PropertyKey<Color>, strokeProp: PropertyKey<Color>): TemplateInstance {
@@ -395,7 +424,7 @@ export class ColorsPage extends View {
         justify: Justify.SpaceBetween,
         flexWrap: FlexWrap.Wrap,
         gap: 10.0,
-        padding: { x: 10.0, y: 8.0 },
+        padding: { x: 12.0, y: 9.0 },
         shrink: 0.0,
 
         useProp(backgroundProp, surfaceSunken)
@@ -427,151 +456,6 @@ export class ColorsPage extends View {
         BadgeSize.Sm
       ))
     };
-  }
-
-  #buildColorStory(): Story {
-    let knobs: Array<StoryKnob> = [
-      new SelectKnob(
-        'surface',
-        'Surface Token',
-        surfaceOptions,
-        () => this.#selectedSurface,
-        (v) => {
-          this.#selectedSurface = v;
-        }
-      ),
-      new SelectKnob(
-        'intent',
-        'Intent Role',
-        intentOptions,
-        () => this.#selectedIntent,
-        (v) => {
-          this.#selectedIntent = v;
-        }
-      )
-    ];
-
-    return new Story(
-      'Surface & Semantic Intent Pairing',
-      'Combine any opaque surface token with a semantic intent fill/text pair.',
-      (_ctx: StoryContext) => {
-        let surfaceProp = surfacePropById(this.#selectedSurface);
-        let solidBg = intentSolidBg(this.#selectedIntent);
-        let solidFg = intentOnSolidText(this.#selectedIntent);
-        let softBg = intentSoftBg(this.#selectedIntent);
-        let fgText = intentTextProp(this.#selectedIntent);
-        let tone = intentBadgeTone(this.#selectedIntent);
-
-        return @ui Box {
-          style: Style {
-            width: full,
-            padding: { all: 16.0 },
-            axis: Axis.Column,
-            align: Align.Stretch,
-            gap: 10.0,
-
-            useProp(backgroundProp, surfaceProp)
-            useProp(borderColorProp, borderDefault)
-            useProp(borderWidthProp, borderWidth)
-            useProp(cornerRadiusProp, radiusLg)
-          },
-
-          Box {
-            style: Style {
-              width: full,
-              axis: Axis.Row,
-              align: Align.Center,
-              justify: Justify.SpaceBetween,
-              flexWrap: FlexWrap.Wrap,
-              gap: 8.0
-            },
-
-            Text(`Surface: ${this.#selectedSurface}`) {
-              style: Style {
-                fontFamily: defaultFontMono,
-                fontWeight: 600,
-
-                useProp(textColorProp, textPrimary)
-                useProp(textSizeProp, fontSizeMd)
-              }
-            }
-            $(new Badge(
-              this.#selectedIntent,
-              tone,
-              BadgeVariant.Soft,
-              BadgeSize.Sm
-            ))
-          }
-          Box {
-            style: wrapRowStyle,
-
-            Box {
-              style: Style {
-                padding: { x: 12.0, y: 7.0 },
-
-                useProp(backgroundProp, solidBg)
-                useProp(cornerRadiusProp, radiusMd)
-              },
-
-              Text('Solid Action') {
-                style: Style {
-                  fontWeight: 600,
-
-                  useProp(textColorProp, solidFg)
-                  useProp(textSizeProp, fontSizeSm)
-                }
-              }
-            }
-            Box {
-              style: Style {
-                padding: { x: 12.0, y: 7.0 },
-
-                useProp(backgroundProp, softBg)
-                useProp(cornerRadiusProp, radiusMd)
-              },
-
-              Text('Soft Status') {
-                style: Style {
-                  fontWeight: 500,
-
-                  useProp(textColorProp, fgText)
-                  useProp(textSizeProp, fontSizeSm)
-                }
-              }
-            }
-            Text('Primary copy') {
-              style: Style {
-                useProp(textColorProp, textPrimary)
-                useProp(textSizeProp, fontSizeSm)
-              }
-            }
-            Text('Secondary copy') {
-              style: Style {
-                useProp(textColorProp, textSecondary)
-                useProp(textSizeProp, fontSizeSm)
-              }
-            }
-            Text('Inline link') {
-              style: Style {
-                useProp(textColorProp, textLink)
-                useProp(textSizeProp, fontSizeSm)
-              }
-            }
-            Text('Disabled') {
-              style: Style {
-                useProp(textColorProp, textDisabled)
-                useProp(textSizeProp, fontSizeSm)
-              }
-            }
-          }
-        };
-      },
-      knobs,
-      () => `Style {\n  useProp(backgroundProp, ${this.#selectedSurface})\n  useProp(borderColorProp, borderDefault)\n  useProp(textColorProp, textPrimary)\n}`,
-      false,
-      false,
-      this.#overlayTheme
-    );
   }
 
   #renderPaletteMatrix(): TemplateInstance {
@@ -656,56 +540,26 @@ export class ColorsPage extends View {
   }
 
   build(): TemplateInstance {
+    let story = this.#buildIntentStory();
     return @ui Box {
       style: pageStackStyle,
 
       $(catalogPageHeader(
-        'STYLES / COLOR & SURFACES',
-        'Color & Surfaces',
-        'Perceptual 13-stop color scales, layered opaque surfaces, five semantic intents, and WCAG 2.1 contrast verification.'
+        'STYLES / TOKENS',
+        'Colors',
+        'Perceptual 13-stop neutral and chromatic color ramps, five semantic intent scales, and WCAG 2.1 contrast verification.'
       ))
-      $(this.#buildColorStory())
-      $(tokenSectionCard(
-        'Layered Opaque Surfaces',
-        'Nested surface hierarchy with subtle, default, and strong border tokens.',
-        () => @ui Box {
-          style: wrapRowStyle,
-
-          $(this.#surfaceCard(
-            'surfaceCanvas',
-            surfaceCanvas,
-            borderSubtle,
-            'App & page base'
-          ))
-          $(this.#surfaceCard(
-            'surfaceChrome',
-            surfaceChrome,
-            borderSubtle,
-            'Sidebars & toolbars'
-          ))
-          $(this.#surfaceCard(
-            'surfaceRaised',
-            surfaceRaised,
-            borderDefault,
-            'Cards & panels'
-          ))
-          $(this.#surfaceCard(
-            'surfaceSunken',
-            surfaceSunken,
-            borderSubtle,
-            'Inputs & recessed wells'
-          ))
-          $(this.#surfaceCard(
-            'surfaceOverlay',
-            surfaceOverlay,
-            borderStrong,
-            'Menus, popovers & dialogs'
-          ))
-        }
+      $(catalogSection(
+        'intent-story',
+        'Intent Role Pairing',
+        'Select any semantic intent to inspect how solid fills, soft surfaces, strokes, and on-solid text pair across Light and Dark polarity.',
+        story,
+        this.#toc
       ))
-      $(tokenSectionCard(
-        'Semantic Intent Scales',
-        'Each intent provides ghost, subtle, soft, solid, hover, active, stroke, and on-solid tokens.',
+      $(catalogSection(
+        'semantic-intents',
+        'Semantic Intent Matrix',
+        'Every semantic role exposes ghost, subtle, soft, solid, hover, active, stroke, and on-solid tokens.',
         () => @ui Box {
           style: Style {
             width: full,
@@ -779,11 +633,13 @@ export class ColorsPage extends View {
             dangerText,
             dangerTextOnSolid
           ))
-        }
+        },
+        this.#toc
       ))
-      $(tokenSectionCard(
-        'WCAG 2.1 Contrast Verification',
-        'Automated verification of every semantic foreground/background pair across all four palette modes.',
+      $(catalogSection(
+        'wcag-contrast',
+        'WCAG 2.1 Contrast Audit',
+        'Live runtime verification of every foreground/background pair across Light, Dark, and High Contrast palettes.',
         () => @ui Box {
           style: Style {
             width: full,
@@ -796,12 +652,15 @@ export class ColorsPage extends View {
           $(this.#contrastRow('Dark', darkPalette))
           $(this.#contrastRow('High Contrast Light', highContrastLightPalette))
           $(this.#contrastRow('High Contrast Dark', highContrastDarkPalette))
-        }
+        },
+        this.#toc
       ))
-      $(tokenSectionCard(
+      $(catalogSection(
+        'palette-ramps',
         '13-Stop Color Scales',
-        'Neutral (neutral, slate, gray, zinc) and semantic hues spanning s0..s1000.',
-        () => this.#renderPaletteMatrix()
+        'Neutral (neutral, slate, gray, zinc) and chromatic hue scales spanning stops s0 through s1000.',
+        () => this.#renderPaletteMatrix(),
+        this.#toc
       ))
     };
   }
