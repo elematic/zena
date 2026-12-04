@@ -1,0 +1,1787 @@
+/**
+ * Controls & Forms specimen pages (`components/button` through `components/form`)
+ * for `packages/zenafx-ui-catalog`.
+ */
+
+import {GrowableArray, Option, none, some} from 'zena:core';
+import {signal, untrack} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  Box,
+  ButtonGroup,
+  ButtonGroupItem,
+  ButtonVariant,
+  ButtonView,
+  Checkbox,
+  CodeDiagnostic,
+  CodeEditor,
+  CodeView,
+  Combobox,
+  ComboboxOption,
+  ControlSize,
+  Density,
+  DiagnosticSeverity,
+  FieldValidator,
+  Fieldset,
+  FieldsetVariant,
+  FlexWrap,
+  Form,
+  FormField,
+  FormFieldLayout,
+  FormModel,
+  LayoutContent,
+  NumberInputView,
+  Orientation,
+  ProgressBar,
+  ProgressTone,
+  RadioGroup,
+  RadioOption,
+  SearchInput,
+  SegmentOption,
+  SegmentedControl,
+  Select,
+  SelectOption,
+  SemanticTone,
+  Slider,
+  Spinner,
+  Style,
+  Switch,
+  SyntaxLanguage,
+  TemplateInstance,
+  Text,
+  TextArea,
+  TextInputView,
+  ToggleButton,
+  View,
+  full,
+  iconCheck,
+  iconCode,
+  iconCopy,
+  iconEdit,
+  iconPlus,
+  iconSearch,
+  iconSettings,
+  iconSparkles,
+  iconTrash,
+  minLength,
+  numberRange,
+  px,
+  required,
+  resolveLayoutContent,
+  systemTheme,
+  ui,
+} from 'zenafx-ui';
+import {CatalogPageMeta, findCatalogPage} from '../router.zena';
+import {
+  SelectKnob,
+  SliderKnob,
+  Story,
+  StoryContext,
+  StoryKnob,
+  SwitchKnob,
+  TextKnob,
+} from '../story.zena';
+import {
+  captionTextStyle,
+  catalogPageHeader,
+  monoReadoutStyle,
+  pageStackStyle,
+  sunkenFrameStyle,
+  wrapRowStyle,
+} from '../styles.zena';
+
+function parseControlSize(raw: String) {
+  if (raw == 'sm') {
+    return ControlSize.Sm;
+  }
+  if (raw == 'lg') {
+    return ControlSize.Lg;
+  }
+  return ControlSize.Md;
+}
+
+function parseButtonVariant(raw: String) {
+  if (raw == 'solid') {
+    return ButtonVariant.Solid;
+  }
+  if (raw == 'subtle') {
+    return ButtonVariant.Subtle;
+  }
+  if (raw == 'ghost') {
+    return ButtonVariant.Ghost;
+  }
+  if (raw == 'danger') {
+    return ButtonVariant.Danger;
+  }
+  return ButtonVariant.Outline;
+}
+
+function parseProgressTone(raw: String) {
+  if (raw == 'neutral') {
+    return ProgressTone.Neutral;
+  }
+  if (raw == 'success') {
+    return ProgressTone.Success;
+  }
+  if (raw == 'warning') {
+    return ProgressTone.Warning;
+  }
+  if (raw == 'danger') {
+    return ProgressTone.Danger;
+  }
+  return ProgressTone.Accent;
+}
+
+let sizeKnobOptions: Array<SelectOption> = [
+  { value: 'sm', label: 'Small (Sm)' },
+  { value: 'md', label: 'Medium (Md)' },
+  { value: 'lg', label: 'Large (Lg)' }
+];
+
+let variantKnobOptions: Array<SelectOption> = [
+  { value: 'solid', label: 'Solid' },
+  { value: 'subtle', label: 'Subtle' },
+  { value: 'outline', label: 'Outline' },
+  { value: 'ghost', label: 'Ghost' },
+  { value: 'danger', label: 'Danger' }
+];
+
+let toneKnobOptions: Array<SelectOption> = [
+  { value: 'accent', label: 'Accent' },
+  { value: 'neutral', label: 'Neutral' },
+  { value: 'success', label: 'Success' },
+  { value: 'warning', label: 'Warning' },
+  { value: 'danger', label: 'Danger' }
+];
+
+let segmentModeOptions: Array<SegmentOption> = [
+  { value: 'grid', label: 'Grid' },
+  { value: 'list', label: 'List' },
+  { value: 'board', label: 'Board' }
+];
+
+let segmentFormatOptions: Array<SegmentOption> = [
+  { value: 'bold', label: 'B', icon: null, disabled: false, ariaLabel: 'Bold' },
+  {
+    value: 'italic',
+    label: 'I',
+    icon: null,
+    disabled: false,
+    ariaLabel: 'Italic'
+  },
+  { value: 'code', label: 'Code', icon: iconCode }
+];
+
+let radioChannelOptions: Array<RadioOption> = [
+  {
+    value: 'stable',
+    label: 'Stable',
+    description: 'Recommended for production'
+  },
+  { value: 'beta', label: 'Beta', description: 'Weekly preview releases' },
+  {
+    value: 'nightly',
+    label: 'Nightly',
+    description: 'Disabled in locked workspaces',
+    disabled: true
+  }
+];
+
+let selectLanguageOptions: Array<SelectOption> = [
+  { value: 'zena', label: 'Zena', group: 'Languages' },
+  { value: 'rust', label: 'Rust', group: 'Languages' },
+  { value: 'ts', label: 'TypeScript', group: 'Languages' },
+  { value: 'wasm', label: 'WebAssembly (WIT)', group: 'Targets' },
+  { value: 'legacy', label: 'Legacy Target', disabled: true, group: 'Targets' }
+];
+
+let comboboxRegionOptions: Array<ComboboxOption> = [
+  { value: 'us-west', label: 'US West (Oregon)' },
+  { value: 'us-east', label: 'US East (Virginia)' },
+  { value: 'eu-central', label: 'EU Central (Frankfurt)' },
+  { value: 'ap-northeast', label: 'AP Northeast (Tokyo)' },
+  { value: 'ap-south', label: 'AP South (Mumbai)', disabled: true }
+];
+
+let codeSampleText = 'import {createTheme, ThemeMode} from \'zenafx-ui\';\nlet appTitle = \'Catalog Studio\';\nlet unusedFlag = true;\nlet activeTheme = createTheme({ mode: missingMode });\nexport function boot(): i32 {\n  return resolvePort(appTitle);\n}';
+
+let initialCodeDiags: Array<CodeDiagnostic> = [
+  new CodeDiagnostic(
+    87,
+    97,
+    DiagnosticSeverity.Warning,
+    'Unused binding `unusedFlag`'
+  ),
+  new CodeDiagnostic(
+    144,
+    155,
+    DiagnosticSeverity.Error,
+    'Unknown identifier `missingMode`'
+  ),
+  new CodeDiagnostic(
+    199,
+    210,
+    DiagnosticSeverity.Info,
+    'Inferred return port from config'
+  )
+];
+
+function wrapFieldBox(widthPx: f32, child: LayoutContent) {
+  return @ui Box {
+    style: Style {
+      width: px(widthPx),
+      axis: Axis.Column,
+      align: Align.Stretch,
+      shrink: 0.0
+    },
+
+    $(resolveLayoutContent(child))
+  };
+}
+
+function buildDemoFormModel() {
+  let model = new FormModel();
+  let nameValidators = new GrowableArray<FieldValidator>();
+  nameValidators.push(required('Workspace name is required'));
+  nameValidators.push(minLength(3, 'Use at least 3 characters'));
+  model.registerField('workspace', 'zenafx-app', nameValidators);
+
+  let portValidators = new GrowableArray<FieldValidator>();
+  portValidators.push(required('Port is required'));
+  portValidators.push(numberRange(1024.0, 65535.0, 'Port must be 1024..65535'));
+  model.registerField('port', '8080', portValidators);
+  return model;
+}
+
+/**
+ * Interactive showcase pages for the 7 Controls & Forms catalog routes.
+ */
+export class ControlsComponentPage extends View {
+  #meta: CatalogPageMeta;
+  #themeSignal: () => Style;
+  #densitySignal: () => Density;
+  #overlayTheme: Style;
+
+  // Button & SegmentedControl state
+  @signal var #btnVariant: String = 'solid';
+  @signal var #btnSize: String = 'md';
+  @signal var #btnLoading: boolean = false;
+  @signal var #btnLabel: String = 'Deploy Build';
+  @signal var #btnPresses: i32 = 0;
+  @signal var #togglePinned: boolean = true;
+  @signal var #segmentView: String = 'grid';
+  @signal var #segmentFormats: Array<String> = ['bold'];
+  @signal var #groupAction: String = 'Edit';
+
+  // TextInput & SearchInput state
+  @signal var #inputSize: String = 'md';
+  @signal var #inputClearable: boolean = true;
+  @signal var #inputInvalid: boolean = false;
+  @signal var #inputText: String = 'zenafx-ui';
+  @signal var #secretText: String = 'token-1234';
+  @signal var #searchQuery: String = 'button';
+  @signal var #searchClears: i32 = 0;
+
+  // NumberInput & TextArea state
+  @signal var #numSize: String = 'md';
+  @signal var #numStep: f64 = 1.0;
+  @signal var #numValue: f64 = 42.0;
+  @signal var #numPrecision: f64 = 0.0;
+  @signal var #areaText: String = 'Line 1: Auto-resizing notes\nLine 2: Press Enter for new lines';
+  @signal var #areaAutoIndent: boolean = true;
+
+  // Checkbox, Switch & Radio state
+  @signal var #selSize: String = 'md';
+  @signal var #cbStrict: boolean = true;
+  @signal var #cbMixed: boolean = true;
+  @signal var #swAutoSave: boolean = true;
+  @signal var #swTelemetry: boolean = false;
+  @signal var #radioChannel: String = 'stable';
+  @signal var #radioHoriz: boolean = false;
+
+  // Select & Combobox state
+  @signal var #selectSize: String = 'md';
+  @signal var #selectInvalid: boolean = false;
+  @signal var #selectedLang: String = 'zena';
+  @signal var #selectedRegion: String = 'us-west';
+  @signal var #comboQuery: String = '';
+
+  // Slider & Progress state
+  @signal var #sliderVal: f64 = 64.0;
+  @signal var #rangeLo: f64 = 20.0;
+  @signal var #rangeHi: f64 = 75.0;
+  @signal var #sliderTicks: boolean = true;
+  @signal var #progressTone: String = 'accent';
+
+  // Form & CodeEditor state
+  #formModel: FormModel = buildDemoFormModel();
+  @signal var #formNameVal: String = 'zenafx-app';
+  @signal var #formPortVal: String = '8080';
+  @signal var #formNameErr: String | null = null;
+  @signal var #formPortErr: String | null = null;
+  @signal var #formStatus: String = 'Ready to validate';
+  @signal var #codeText: String = codeSampleText;
+  @signal var #codeLineNums: boolean = true;
+  @signal var #codeWrap: boolean = false;
+  @signal var #codeDiagCount: i32 = 3;
+
+  new(meta: CatalogPageMeta, themeSignal: () => Style, densitySignal: () => Density, overlayTheme: Style = systemTheme) : #meta = meta, #themeSignal = themeSignal, #densitySignal = densitySignal, #overlayTheme = overlayTheme, super() {}
+
+  #renderButtonPage(): TemplateInstance {
+    let playStory = new Story(
+      'Button & SegmentedControl',
+      'Interactive playground across Solid, Subtle, Outline, Ghost, and Danger variants.',
+      (ctx: StoryContext) => {
+        let disabled = ctx.isDisabled();
+        let size = parseControlSize(this.#btnSize);
+        let variant = parseButtonVariant(this.#btnVariant);
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Start,
+            gap: 12.0
+          },
+
+          Box {
+            style: wrapRowStyle,
+
+            $(new ButtonView(
+              this.#btnLabel,
+              () => {
+                this.#btnPresses += 1;
+              },
+              variant,
+              size,
+              iconSparkles,
+              null,
+              false,
+              this.#btnLoading,
+              disabled
+            ))
+            $(new ToggleButton(
+              if (this.#togglePinned) 'Pinned' else 'Pin',
+              this.#togglePinned,
+              (pressed) => {
+                this.#togglePinned = pressed;
+              },
+              ButtonVariant.Outline,
+              size,
+              iconCheck,
+              null,
+              false,
+              disabled
+            ))
+            $(new ButtonView(
+              'Settings',
+              () => {
+                this.#btnPresses += 1;
+              },
+              ButtonVariant.Outline,
+              size,
+              iconSettings,
+              null,
+              true,
+              false,
+              disabled,
+              'Workspace settings'
+            ))
+            $(new Badge(
+              `presses=${this.#btnPresses}`,
+              SemanticTone.Accent,
+              BadgeVariant.Soft,
+              BadgeSize.Sm
+            ))
+          }
+          Box {
+            style: wrapRowStyle,
+
+            $(new SegmentedControl(
+              segmentModeOptions,
+              this.#segmentView,
+              [],
+              false,
+              (val) => {
+                this.#segmentView = val;
+              },
+              null,
+              size,
+              disabled,
+              'View mode'
+            ))
+            $(new SegmentedControl(
+              segmentFormatOptions,
+              '',
+              this.#segmentFormats,
+              true,
+              null,
+              (vals) => {
+                this.#segmentFormats = vals;
+              },
+              size,
+              disabled,
+              'Text formatting'
+            ))
+            Text(`mode=${this.#segmentView}`) { style: monoReadoutStyle }
+          }
+        };
+      },
+      [
+        new SelectKnob(
+          'variant',
+          'Variant',
+          variantKnobOptions,
+          () => this.#btnVariant,
+          (v) => {
+            this.#btnVariant = v;
+          }
+        ),
+        new SelectKnob(
+          'size',
+          'Size',
+          sizeKnobOptions,
+          () => this.#btnSize,
+          (v) => {
+            this.#btnSize = v;
+          }
+        ),
+        new SwitchKnob(
+          'loading',
+          'Loading',
+          () => this.#btnLoading,
+          (v) => {
+            this.#btnLoading = v;
+          }
+        ),
+        new TextKnob(
+          'label',
+          'Label',
+          'Button text...',
+          () => this.#btnLabel,
+          (v) => {
+            this.#btnLabel = v;
+          }
+        )
+      ],
+      () => `ButtonView(\n  '${this.#btnLabel}',\n  onPress,\n  ButtonVariant.${this.#btnVariant},\n  ControlSize.${this.#btnSize}\n)\nSegmentedControl(options, '${this.#segmentView}')`,
+      false,
+      false,
+      this.#overlayTheme
+    );
+
+    let matrixStory = new Story(
+      'Variant Matrix & ButtonGroup',
+      'All five variants, Sm/Md/Lg size ramp, disabled/loading states, and connected ButtonGroup.',
+      (ctx: StoryContext) => {
+        let disabled = ctx.isDisabled();
+        let groupItems: Array<ButtonGroupItem> = [
+          {
+            id: 'copy',
+            label: 'Copy',
+            leadingIcon: iconCopy,
+            onPress: () => {
+              this.#groupAction = 'Copy';
+            }
+          },
+          {
+            id: 'edit',
+            label: 'Edit',
+            leadingIcon: iconEdit,
+            onPress: () => {
+              this.#groupAction = 'Edit';
+            }
+          },
+          {
+            id: 'delete',
+            label: 'Delete',
+            leadingIcon: iconTrash,
+            onPress: () => {
+              this.#groupAction = 'Delete';
+            }
+          }
+        ];
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Start,
+            gap: 12.0
+          },
+
+          Box {
+            style: wrapRowStyle,
+
+            $(new ButtonView(
+              'Solid',
+              null,
+              ButtonVariant.Solid,
+              ControlSize.Md,
+              iconPlus,
+              null,
+              false,
+              false,
+              disabled
+            ))
+            $(new ButtonView(
+              'Subtle',
+              null,
+              ButtonVariant.Subtle,
+              ControlSize.Md,
+              null,
+              null,
+              false,
+              false,
+              disabled
+            ))
+            $(new ButtonView(
+              'Outline',
+              null,
+              ButtonVariant.Outline,
+              ControlSize.Md,
+              null,
+              null,
+              false,
+              false,
+              disabled
+            ))
+            $(new ButtonView(
+              'Ghost',
+              null,
+              ButtonVariant.Ghost,
+              ControlSize.Md,
+              null,
+              null,
+              false,
+              false,
+              disabled
+            ))
+            $(new ButtonView(
+              'Danger',
+              null,
+              ButtonVariant.Danger,
+              ControlSize.Md,
+              iconTrash,
+              null,
+              false,
+              false,
+              disabled
+            ))
+            $(new ButtonView(
+              'Saving...',
+              null,
+              ButtonVariant.Outline,
+              ControlSize.Md,
+              null,
+              null,
+              false,
+              true,
+              disabled
+            ))
+            $(new ButtonView(
+              'Disabled',
+              null,
+              ButtonVariant.Solid,
+              ControlSize.Md,
+              null,
+              null,
+              false,
+              false,
+              true
+            ))
+          }
+          Box {
+            style: wrapRowStyle,
+
+            $(new ButtonView(
+              'Small',
+              null,
+              ButtonVariant.Outline,
+              ControlSize.Sm,
+              null,
+              null,
+              false,
+              false,
+              disabled
+            ))
+            $(new ButtonView(
+              'Medium',
+              null,
+              ButtonVariant.Outline,
+              ControlSize.Md,
+              null,
+              null,
+              false,
+              false,
+              disabled
+            ))
+            $(new ButtonView(
+              'Large',
+              null,
+              ButtonVariant.Outline,
+              ControlSize.Lg,
+              null,
+              null,
+              false,
+              false,
+              disabled
+            ))
+            $(new ButtonGroup(
+              groupItems,
+              Orientation.Horizontal,
+              ButtonVariant.Outline,
+              ControlSize.Md,
+              disabled,
+              'Document actions'
+            ))
+            Text(`group=${this.#groupAction}`) { style: monoReadoutStyle }
+          }
+        };
+      },
+      [],
+      () => `ButtonGroup(items, Orientation.Horizontal, ButtonVariant.Outline, ControlSize.Md)`,
+      false,
+      false,
+      this.#overlayTheme
+    );
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'COMPONENTS · CONTROLS & FORMS',
+        this.#meta.title,
+        this.#meta.summary,
+        'Buttons'
+      ))
+      $(playStory)
+      $(matrixStory)
+    };
+  }
+
+  #renderInputPage(): TemplateInstance {
+    let playStory = new Story(
+      'TextInput & SearchInput',
+      'Single-line text fields with leading icons, clearable action, password masking, and validation states.',
+      (ctx: StoryContext) => {
+        let disabled = ctx.isDisabled();
+        let size = parseControlSize(this.#inputSize);
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Start,
+            gap: 12.0
+          },
+
+          Box {
+            style: wrapRowStyle,
+
+            $(wrapFieldBox(
+              240.0,
+              new TextInputView(
+                untrack(() => this.#inputText),
+                'Package name...',
+                (v) => {
+                  this.#inputText = v;
+                },
+                null,
+                null,
+                null,
+                size,
+                iconEdit,
+                null,
+                null,
+                null,
+                this.#inputClearable,
+                false,
+                this.#inputInvalid,
+                false,
+                disabled,
+                'Package name'
+              )
+            ))
+            $(wrapFieldBox(
+              220.0,
+              new SearchInput(
+                untrack(() => this.#searchQuery),
+                'Filter components...',
+                (v) => {
+                  this.#searchQuery = v;
+                },
+                null,
+                () => {
+                  this.#searchQuery = '';
+                  this.#searchClears += 1;
+                },
+                size,
+                disabled,
+                false,
+                false,
+                'Component filter'
+              )
+            ))
+            $(wrapFieldBox(
+              200.0,
+              new TextInputView(
+                untrack(() => this.#secretText),
+                'API token...',
+                (v) => {
+                  this.#secretText = v;
+                },
+                null,
+                null,
+                null,
+                size,
+                null,
+                null,
+                null,
+                null,
+                false,
+                true,
+                false,
+                false,
+                disabled,
+                'Secret token'
+              )
+            ))
+          }
+          Box {
+            style: wrapRowStyle,
+
+            Text(
+              $(`value="${this.#inputText}" · search="${this.#searchQuery}" · clears=${this.#searchClears}`)
+            ) { style: monoReadoutStyle }
+          }
+        };
+      },
+      [
+        new SelectKnob(
+          'size',
+          'Size',
+          sizeKnobOptions,
+          () => this.#inputSize,
+          (v) => {
+            this.#inputSize = v;
+          }
+        ),
+        new SwitchKnob(
+          'clearable',
+          'Clearable',
+          () => this.#inputClearable,
+          (v) => {
+            this.#inputClearable = v;
+          }
+        ),
+        new SwitchKnob(
+          'invalid',
+          'Invalid',
+          () => this.#inputInvalid,
+          (v) => {
+            this.#inputInvalid = v;
+          }
+        )
+      ],
+      () => `TextInputView('${this.#inputText}', 'Package name...', onChange, null, null, null, ControlSize.${this.#inputSize})\nSearchInput('${this.#searchQuery}', 'Filter components...')`,
+      false,
+      false,
+      this.#overlayTheme
+    );
+
+    let stateStory = new Story(
+      'Input Sizes & States',
+      'Sm, Md, and Lg heights paired with Readonly, Invalid, and Disabled states.',
+      (ctx: StoryContext) => {
+        let disabled = ctx.isDisabled();
+        return @ui Box {
+          style: wrapRowStyle,
+
+          $(wrapFieldBox(
+            170.0,
+            new TextInputView(
+              'Small (Sm)',
+              '',
+              null,
+              null,
+              null,
+              null,
+              ControlSize.Sm,
+              iconSearch,
+              null,
+              null,
+              null,
+              false,
+              false,
+              false,
+              false,
+              disabled,
+              'Small input'
+            )
+          ))
+          $(wrapFieldBox(
+            170.0,
+            new TextInputView(
+              'Readonly',
+              '',
+              null,
+              null,
+              null,
+              null,
+              ControlSize.Md,
+              null,
+              null,
+              null,
+              null,
+              false,
+              false,
+              false,
+              true,
+              disabled,
+              'Readonly input'
+            )
+          ))
+          $(wrapFieldBox(
+            170.0,
+            new TextInputView(
+              'Invalid',
+              '',
+              null,
+              null,
+              null,
+              null,
+              ControlSize.Md,
+              null,
+              null,
+              null,
+              null,
+              false,
+              false,
+              true,
+              false,
+              disabled,
+              'Invalid input'
+            )
+          ))
+          $(wrapFieldBox(
+            170.0,
+            new TextInputView(
+              'Disabled',
+              '',
+              null,
+              null,
+              null,
+              null,
+              ControlSize.Lg,
+              null,
+              null,
+              null,
+              null,
+              false,
+              false,
+              false,
+              false,
+              true,
+              'Disabled input'
+            )
+          ))
+        };
+      },
+      [],
+      () => `TextInputView('Invalid', '', null, null, null, null, ControlSize.Md, null, null, null, null, false, false, true)`,
+      false,
+      false,
+      this.#overlayTheme
+    );
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'COMPONENTS · CONTROLS & FORMS',
+        this.#meta.title,
+        this.#meta.summary,
+        'Inputs'
+      ))
+      $(playStory)
+      $(stateStory)
+    };
+  }
+
+  #renderNumberTextAreaPage(): TemplateInstance {
+    let playStory = new Story(
+      'NumberInput & TextArea',
+      'Bounded numeric stepper buttons with Pointer cursor isolation and multi-line auto-indent TextArea.',
+      (ctx: StoryContext) => {
+        let disabled = ctx.isDisabled();
+        let size = parseControlSize(this.#numSize);
+        let prec = this.#numPrecision as i32;
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Start,
+            gap: 12.0
+          },
+
+          Box {
+            style: wrapRowStyle,
+
+            $(wrapFieldBox(
+              140.0,
+              new NumberInputView(
+                untrack(() => this.#numValue),
+                some(0.0),
+                some(100.0),
+                this.#numStep,
+                prec,
+                '0..100',
+                (v) => {
+                  this.#numValue = v;
+                },
+                null,
+                size,
+                disabled,
+                false,
+                false,
+                'Bounded count'
+              )
+            ))
+            $(wrapFieldBox(
+              130.0,
+              new NumberInputView(
+                24.0,
+                some(0.0),
+                some(100.0),
+                1.0,
+                0,
+                '',
+                null,
+                null,
+                size,
+                false,
+                true,
+                false,
+                'Readonly number'
+              )
+            ))
+            $(wrapFieldBox(
+              130.0,
+              new NumberInputView(
+                120.0,
+                some(0.0),
+                some(100.0),
+                1.0,
+                0,
+                '',
+                null,
+                null,
+                size,
+                disabled,
+                false,
+                true,
+                'Invalid number'
+              )
+            ))
+            Text(
+              $(`value=${this.#numValue} (0..100)`)
+            ) { style: monoReadoutStyle }
+          }
+          $(wrapFieldBox(
+            420.0,
+            new TextArea(
+              untrack(() => this.#areaText),
+              'Enter multi-line notes...',
+              4,
+              this.#areaAutoIndent,
+              (v) => {
+                this.#areaText = v;
+              },
+              null,
+              size,
+              disabled,
+              false,
+              false,
+              'Multi-line notes'
+            )
+          ))
+          Text(
+            $(`chars=${this.#areaText.utf8.length}`)
+          ) { style: monoReadoutStyle }
+        };
+      },
+      [
+        new SelectKnob(
+          'size',
+          'Size',
+          sizeKnobOptions,
+          () => this.#numSize,
+          (v) => {
+            this.#numSize = v;
+          }
+        ),
+        new SliderKnob(
+          'step',
+          'Step',
+          1.0,
+          10.0,
+          1.0,
+          () => this.#numStep,
+          (v) => {
+            this.#numStep = v;
+          }
+        ),
+        new SwitchKnob(
+          'indent',
+          'Auto Indent',
+          () => this.#areaAutoIndent,
+          (v) => {
+            this.#areaAutoIndent = v;
+          }
+        )
+      ],
+      () => `NumberInputView(${this.#numValue}, some(0.0), some(100.0), ${this.#numStep})\nTextArea(text, 'Enter multi-line notes...', 4, ${this.#areaAutoIndent})`,
+      false,
+      false,
+      this.#overlayTheme
+    );
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'COMPONENTS · CONTROLS & FORMS',
+        this.#meta.title,
+        this.#meta.summary,
+        'Numeric & Multi-line'
+      ))
+      $(playStory)
+    };
+  }
+
+  #renderSelectionPage(): TemplateInstance {
+    let playStory = new Story(
+      'Checkbox, Switch & RadioGroup',
+      'Tri-state checkboxes, smooth toggle switches, and keyboard-roving RadioGroup options.',
+      (ctx: StoryContext) => {
+        let disabled = ctx.isDisabled();
+        let size = parseControlSize(this.#selSize);
+        let orient = if (this.#radioHoriz) Orientation.Horizontal else Orientation.Vertical;
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Start,
+            gap: 14.0
+          },
+
+          Box {
+            style: wrapRowStyle,
+
+            $(new Checkbox(
+              this.#cbStrict,
+              false,
+              'Enable strict checks',
+              (c) => {
+                this.#cbStrict = c;
+              },
+              size,
+              disabled
+            ))
+            $(new Checkbox(
+              false,
+              this.#cbMixed,
+              'Partial selection',
+              (c) => {
+                this.#cbMixed = !c && false;
+              },
+              size,
+              disabled
+            ))
+            $(new Checkbox(
+              false,
+              false,
+              'Invalid choice',
+              null,
+              size,
+              disabled,
+              true
+            ))
+            $(new Checkbox(false, false, 'Disabled', null, size, true))
+          }
+          Box {
+            style: wrapRowStyle,
+
+            $(new Switch(
+              this.#swAutoSave,
+              'Auto-save changes',
+              (on) => {
+                this.#swAutoSave = on;
+              },
+              size,
+              disabled
+            ))
+            $(new Switch(
+              this.#swTelemetry,
+              'Diagnostics stream',
+              (on) => {
+                this.#swTelemetry = on;
+              },
+              size,
+              disabled
+            ))
+            $(new Switch(true, 'Disabled On', null, size, true))
+          }
+          $(new RadioGroup(
+            radioChannelOptions,
+            this.#radioChannel,
+            orient,
+            (val) => {
+              this.#radioChannel = val;
+            },
+            size,
+            disabled,
+            false,
+            'Release channel'
+          ))
+          Text(
+            `strict=${this.#cbStrict} · autoSave=${this.#swAutoSave} · channel=${this.#radioChannel}`
+          ) { style: monoReadoutStyle }
+        };
+      },
+      [
+        new SelectKnob(
+          'size',
+          'Size',
+          sizeKnobOptions,
+          () => this.#selSize,
+          (v) => {
+            this.#selSize = v;
+          }
+        ),
+        new SwitchKnob(
+          'horiz',
+          'Horizontal Radio',
+          () => this.#radioHoriz,
+          (v) => {
+            this.#radioHoriz = v;
+          }
+        )
+      ],
+      () => `Checkbox(checked, mixed, 'Label')\nSwitch(on, 'Auto-save')\nRadioGroup(options, '${this.#radioChannel}')`,
+      false,
+      false,
+      this.#overlayTheme
+    );
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'COMPONENTS · CONTROLS & FORMS',
+        this.#meta.title,
+        this.#meta.summary,
+        'Selection'
+      ))
+      $(playStory)
+    };
+  }
+
+  #renderSelectPage(): TemplateInstance {
+    let playStory = new Story(
+      'Select & Combobox',
+      'Grouped dropdown Select popups and filterable Combobox menus with typeahead and keyboard navigation.',
+      (ctx: StoryContext) => {
+        let disabled = ctx.isDisabled();
+        let size = parseControlSize(this.#selectSize);
+        let theme = this.#themeSignal();
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Start,
+            gap: 12.0
+          },
+
+          Box {
+            style: wrapRowStyle,
+
+            $(wrapFieldBox(
+              220.0,
+              new Select(
+                selectLanguageOptions,
+                this.#selectedLang,
+                'Pick language...',
+                (v) => {
+                  this.#selectedLang = v;
+                },
+                size,
+                disabled,
+                this.#selectInvalid,
+                'Target language',
+                null,
+                theme
+              )
+            ))
+            $(wrapFieldBox(
+              240.0,
+              new Combobox(
+                comboboxRegionOptions,
+                this.#selectedRegion,
+                'Filter deployment regions...',
+                (v) => {
+                  this.#selectedRegion = v;
+                },
+                (q) => {
+                  this.#comboQuery = q;
+                },
+                size,
+                disabled,
+                this.#selectInvalid,
+                'Deployment region',
+                null,
+                theme
+              )
+            ))
+            $(wrapFieldBox(
+              180.0,
+              new Select(
+                selectLanguageOptions,
+                'rust',
+                'Disabled',
+                null,
+                size,
+                true,
+                false,
+                'Disabled select',
+                null,
+                theme
+              )
+            ))
+          }
+          Text(
+            `lang=${this.#selectedLang} · region=${this.#selectedRegion} · query="${this.#comboQuery}"`
+          ) { style: monoReadoutStyle }
+        };
+      },
+      [
+        new SelectKnob(
+          'size',
+          'Size',
+          sizeKnobOptions,
+          () => this.#selectSize,
+          (v) => {
+            this.#selectSize = v;
+          }
+        ),
+        new SwitchKnob(
+          'invalid',
+          'Invalid',
+          () => this.#selectInvalid,
+          (v) => {
+            this.#selectInvalid = v;
+          }
+        )
+      ],
+      () => `Select(options, '${this.#selectedLang}', 'Pick language...')\nCombobox(regions, '${this.#selectedRegion}', 'Filter...')`,
+      false,
+      false,
+      this.#overlayTheme
+    );
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'COMPONENTS · CONTROLS & FORMS',
+        this.#meta.title,
+        this.#meta.summary,
+        'Dropdowns'
+      ))
+      $(playStory)
+    };
+  }
+
+  #renderSliderPage(): TemplateInstance {
+    let playStory = new Story(
+      'Slider, ProgressBar & Spinner',
+      'Continuous and dual-thumb range sliders paired with semantic determinate/indeterminate ProgressBars and Spinners.',
+      (ctx: StoryContext) => {
+        let disabled = ctx.isDisabled();
+        let tone = parseProgressTone(this.#progressTone);
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 14.0
+          },
+
+          Box {
+            style: wrapRowStyle,
+
+            $(wrapFieldBox(
+              260.0,
+              @ui Slider(
+                untrack(() => this.#sliderVal),
+                0.0,
+                100.0,
+                false,
+                0.0,
+                100.0,
+                1.0,
+                0,
+                this.#sliderTicks,
+                5,
+                true,
+                'Opacity %',
+                (v) => {
+                  this.#sliderVal = v;
+                },
+                null,
+                null,
+                null,
+                ControlSize.Md,
+                disabled
+              ) { value: $(this.#sliderVal) }
+            ))
+            $(wrapFieldBox(
+              260.0,
+              new Slider(
+                0.0,
+                untrack(() => this.#rangeLo),
+                untrack(() => this.#rangeHi),
+                true,
+                0.0,
+                100.0,
+                5.0,
+                0,
+                this.#sliderTicks,
+                5,
+                true,
+                'Throughput Window',
+                null,
+                null,
+                (lo, hi) => {
+                  this.#rangeLo = lo;
+                  this.#rangeHi = hi;
+                },
+                null,
+                ControlSize.Md,
+                disabled
+              )
+            ))
+          }
+          Box {
+            style: wrapRowStyle,
+
+            $(wrapFieldBox(
+              220.0,
+              @ui ProgressBar(
+                untrack(() => this.#sliderVal as f32),
+                0.0,
+                100.0,
+                false,
+                ControlSize.Md,
+                tone,
+                'Build Completion',
+                true
+              ) { value: $(this.#sliderVal as f32) }
+            ))
+            $(wrapFieldBox(
+              180.0,
+              new ProgressBar(
+                0.0,
+                0.0,
+                100.0,
+                true,
+                ControlSize.Md,
+                ProgressTone.Accent,
+                'Syncing Artifacts',
+                false
+              )
+            ))
+            Box {
+              style: Style {
+                axis: Axis.Row,
+                align: Align.Center,
+                gap: 10.0,
+                shrink: 0.0
+              },
+
+              $(new Spinner(ControlSize.Sm, 'Small spinner'))
+              $(new Spinner(ControlSize.Md, 'Medium spinner'))
+              $(new Spinner(ControlSize.Lg, 'Large spinner'))
+            }
+          }
+        };
+      },
+      [
+        new SliderKnob(
+          'value',
+          'Value',
+          0.0,
+          100.0,
+          1.0,
+          () => this.#sliderVal,
+          (v) => {
+            this.#sliderVal = v;
+          }
+        ),
+        new SwitchKnob(
+          'ticks',
+          'Show Ticks',
+          () => this.#sliderTicks,
+          (v) => {
+            this.#sliderTicks = v;
+          }
+        ),
+        new SelectKnob(
+          'tone',
+          'Progress Tone',
+          toneKnobOptions,
+          () => this.#progressTone,
+          (v) => {
+            this.#progressTone = v;
+          }
+        )
+      ],
+      () => `Slider(${this.#sliderVal}, 0.0, 100.0, showTicks: ${this.#sliderTicks})\nProgressBar(${this.#sliderVal}, 0.0, 100.0, ProgressTone.${this.#progressTone})`,
+      false,
+      false,
+      this.#overlayTheme
+    );
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'COMPONENTS · CONTROLS & FORMS',
+        this.#meta.title,
+        this.#meta.summary,
+        'Range & Feedback'
+      ))
+      $(playStory)
+    };
+  }
+
+  #renderFormCodePage(): TemplateInstance {
+    let formStory = new Story(
+      'Form, Fieldset & FormField',
+      'Validated FormModel fields with required markers, helper descriptions, inline errors, and Submit/Reset actions.',
+      (ctx: StoryContext) => {
+        let disabled = ctx.isDisabled();
+        let model = this.#formModel;
+        return @ui Form(
+          model,
+          (m) => {
+            this.#formNameErr = m.error('workspace');
+            this.#formPortErr = m.error('port');
+            this.#formStatus = `Validated "${m.value(
+              'workspace'
+            )}" on port ${m.value('port')}`;
+          },
+          (m) => {
+            this.#formNameErr = m.error('workspace');
+            this.#formPortErr = m.error('port');
+            this.#formStatus = 'Fix highlighted validation errors';
+          },
+          (m) => {
+            this.#formNameVal = m.value('workspace');
+            this.#formPortVal = m.value('port');
+            this.#formNameErr = null;
+            this.#formPortErr = null;
+            this.#formStatus = 'Form reset to defaults';
+          },
+          disabled
+        ) {
+          Fieldset(
+            'Runtime Configuration',
+            'Clear Workspace Name or enter an out-of-range port to see validation errors.',
+            FieldsetVariant.Carded,
+            disabled
+          ) {
+            FormField(
+              'workspace',
+              'Workspace Name',
+              true,
+              'Minimum 3 characters.',
+              null,
+              model,
+              FormFieldLayout.Vertical
+            ) {
+              error: $(this.#formNameErr),
+
+              $(wrapFieldBox(
+                260.0,
+                @ui TextInputView(
+                  untrack(() => this.#formNameVal),
+                  'Enter name...',
+                  (v) => {
+                    this.#formNameVal = v;
+                    model.setValue('workspace', v);
+                    model.setTouched('workspace', true, true);
+                    this.#formNameErr = model.error('workspace');
+                  },
+                  null,
+                  null,
+                  null,
+                  ControlSize.Md,
+                  null,
+                  null,
+                  null,
+                  null,
+                  false,
+                  false,
+                  false,
+                  false,
+                  disabled
+                ) {
+                  value: $(this.#formNameVal),
+                  invalid: $(this.#formNameErr != null)
+                }
+              ))
+            }
+            FormField(
+              'port',
+              'Listen Port',
+              true,
+              'Valid TCP port between 1024 and 65535.',
+              null,
+              model,
+              FormFieldLayout.Horizontal
+            ) {
+              error: $(this.#formPortErr),
+
+              $(wrapFieldBox(
+                140.0,
+                @ui TextInputView(
+                  untrack(() => this.#formPortVal),
+                  '8080',
+                  (v) => {
+                    this.#formPortVal = v;
+                    model.setValue('port', v);
+                    model.setTouched('port', true, true);
+                    this.#formPortErr = model.error('port');
+                  },
+                  null,
+                  null,
+                  null,
+                  ControlSize.Md,
+                  null,
+                  null,
+                  null,
+                  null,
+                  false,
+                  false,
+                  false,
+                  false,
+                  disabled
+                ) {
+                  value: $(this.#formPortVal),
+                  invalid: $(this.#formPortErr != null)
+                }
+              ))
+            }
+            Box {
+              style: wrapRowStyle,
+
+              $(new ButtonView(
+                'Validate & Submit',
+                () => {
+                  model.setTouched('workspace', true, true);
+                  model.setTouched('port', true, true);
+                  let ok = model.validateAll();
+                  this.#formNameErr = model.error('workspace');
+                  this.#formPortErr = model.error('port');
+                  if (ok) {
+                    this.#formStatus = `Validated "${model.value(
+                      'workspace'
+                    )}" on port ${model.value('port')}`;
+                  } else {
+                    this.#formStatus = 'Fix highlighted validation errors';
+                  }
+                },
+                ButtonVariant.Solid,
+                ControlSize.Md,
+                iconCheck,
+                null,
+                false,
+                false,
+                disabled
+              ))
+              $(new ButtonView(
+                'Reset',
+                () => {
+                  model.reset();
+                  this.#formNameVal = model.value('workspace');
+                  this.#formPortVal = model.value('port');
+                  this.#formNameErr = null;
+                  this.#formPortErr = null;
+                  this.#formStatus = 'Form reset to defaults';
+                },
+                ButtonVariant.Outline,
+                ControlSize.Md,
+                null,
+                null,
+                false,
+                false,
+                disabled
+              ))
+              Text($(this.#formStatus)) { style: monoReadoutStyle }
+            }
+          }
+        };
+      },
+      [],
+      () => `Form(model) {\n  Fieldset('Runtime Configuration') {\n    FormField('workspace', 'Workspace Name', true) { TextInputView(...) }\n  }\n}`,
+      false,
+      false,
+      this.#overlayTheme
+    );
+
+    let editorStory = new Story(
+      'CodeEditor & CodeView',
+      'Syntax-highlighted CodeEditor with anchored diagnostic squiggles, multi-cursor, and readonly CodeView.',
+      (ctx: StoryContext) => {
+        let disabled = ctx.isDisabled();
+        let editor = new CodeEditor(
+          untrack(() => this.#codeText),
+          some(SyntaxLanguage.Zena),
+          initialCodeDiags,
+          'Write Zena code...',
+          this.#codeLineNums,
+          this.#codeWrap,
+          true,
+          2,
+          (nextVal) => {
+            this.#codeText = nextVal;
+          },
+          null,
+          disabled,
+          false,
+          false,
+          'Specimen code editor',
+          null,
+          Style { width: full, height: px(160.0), shrink: 0.0 }
+        );
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 10.0
+          },
+
+          $(editor)
+          Box {
+            style: sunkenFrameStyle,
+
+            Text('Readonly CodeView (JSON)') { style: captionTextStyle }
+            $(new CodeView(
+              '{\n  "name": "zenafx-ui-catalog",\n  "diagnostics": true\n}',
+              some(SyntaxLanguage.Json),
+              [],
+              true,
+              false,
+              'Readonly JSON preview',
+              Style { width: full, shrink: 0.0 }
+            ))
+          }
+          Text(
+            `diagnostics=${this.#codeDiagCount} · lineNumbers=${this.#codeLineNums} · wordWrap=${this.#codeWrap}`
+          ) { style: monoReadoutStyle }
+        };
+      },
+      [
+        new SwitchKnob(
+          'lines',
+          'Line Numbers',
+          () => this.#codeLineNums,
+          (v) => {
+            this.#codeLineNums = v;
+          }
+        ),
+        new SwitchKnob(
+          'wrap',
+          'Word Wrap',
+          () => this.#codeWrap,
+          (v) => {
+            this.#codeWrap = v;
+          }
+        )
+      ],
+      () => `CodeEditor(source, some(SyntaxLanguage.Zena), diags)\nCodeView(jsonSource, some(SyntaxLanguage.Json))`,
+      false,
+      false,
+      this.#overlayTheme
+    );
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'COMPONENTS · CONTROLS & FORMS',
+        this.#meta.title,
+        this.#meta.summary,
+        'Forms & Code'
+      ))
+      $(formStory)
+      $(editorStory)
+    };
+  }
+
+  build(): TemplateInstance {
+    let id = this.#meta.id;
+    if (id == 'components/button') {
+      return this.#renderButtonPage();
+    }
+    if (id == 'components/input') {
+      return this.#renderInputPage();
+    }
+    if (id == 'components/number-textarea') {
+      return this.#renderNumberTextAreaPage();
+    }
+    if (id == 'components/selection') {
+      return this.#renderSelectionPage();
+    }
+    if (id == 'components/select') {
+      return this.#renderSelectPage();
+    }
+    if (id == 'components/slider') {
+      return this.#renderSliderPage();
+    }
+    return this.#renderFormCodePage();
+  }
+}
+
+/**
+ * Render one of the 7 Controls & Forms catalog pages (`components/button` ..
+ * `components/form`), or `null` if `pageId` belongs to another category.
+ */
+export function renderControlsComponentPage(pageId: String, themeSignal: () => Style, densitySignal: () => Density, overlayTheme: Style = systemTheme): TemplateInstance | null {
+  if (pageId == 'components/button'
+    || pageId == 'components/input'
+    || pageId == 'components/number-textarea'
+    || pageId == 'components/selection'
+    || pageId == 'components/select'
+    || pageId == 'components/slider'
+    || pageId == 'components/form') {
+    if (let Some {value as meta} = findCatalogPage(pageId)) {
+      let pageView = new ControlsComponentPage(
+        meta,
+        themeSignal,
+        densitySignal,
+        overlayTheme
+      );
+      return @ui Box {
+        style: Style { width: full, axis: Axis.Column, align: Align.Stretch },
+
+        $(pageView)
+      };
+    }
+  }
+  return null;
+}

@@ -1,0 +1,452 @@
+/**
+ * TestHost UI verification suite and `@2.00x` screenshot captures for all 18
+ * Controls & Forms, Layout & Navigation, and Patterns pages dispatched by
+ * `renderPart2Page`.
+ */
+
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {suite, test} from 'zena:test';
+import {
+  Align,
+  Axis,
+  Box,
+  Density,
+  Role,
+  ScrollAxis,
+  ScrollView,
+  Style,
+  TemplateInstance,
+  ThemeProvider,
+  View,
+  cacheBy,
+  full,
+  lightTheme,
+  px,
+  ui,
+} from 'zenafx-ui';
+import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
+import {renderPart2Page} from '../../src/pages/part2_dispatch.zena';
+
+let harnessRootStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+final class Part2PageHarness extends View {
+  @signal var pageId: String;
+
+  new(pageId: String) : pageId = pageId, super() {}
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: harnessRootStyle,
+
+      ThemeProvider(
+        lightTheme,
+        some(Density.Comfortable),
+        harnessRootStyle,
+        true
+      ) {
+        ScrollView(
+          ScrollAxis.Vertical,
+          px(900.0),
+          null,
+          null,
+          Role.Region,
+          'Part2 Test Viewport',
+          Style { width: full, grow: 1.0, minHeight: px(0.0) }
+        ) {
+          $(cacheBy(
+            this.pageId,
+            () => renderPart2Page(
+              this.pageId,
+              () => lightTheme,
+              () => Density.Comfortable,
+              lightTheme
+            )
+          ))
+        }
+      }
+    };
+  }
+}
+
+final class SuiteSession {
+  var #harness: Part2PageHarness | null = null;
+  var #host: TestHost | null = null;
+
+  async go(pageId: String): Future<TestHost> {
+    let existingHost = this.#host;
+    let existingHarness = this.#harness;
+    if (existingHost != null && existingHarness != null) {
+      existingHarness.pageId = pageId;
+      await existingHost.settle();
+      return existingHost;
+    }
+    let harness = new Part2PageHarness(pageId);
+    let host = await TestHost.mount(
+      harness,
+      { width: 1280 as u32, height: 900 as u32, scale: 2.0 as f32 }
+    );
+    this.#harness = harness;
+    this.#host = host;
+    return host;
+  }
+
+  close(): void {
+    let h = this.#host;
+    this.#host = null;
+    this.#harness = null;
+    if (h != null) {
+      h.unmount();
+    }
+  }
+}
+
+export let controlsPagesSuite = suite(
+  'Catalog Part 2: Controls & Forms (7 pages)',
+  () => {
+    let session = new SuiteSession();
+
+    test(
+      'components/button renders variants, ToggleButton, ButtonGroup, and SegmentedControl',
+      async () => {
+        let host = await session.go('components/button');
+        await host.clickText('Deploy Build', true);
+        await host.settle();
+        isTrue(host.sceneSnapshot().contains('presses=1'));
+
+        await host.clickText('Board', true);
+        await host.settle();
+        isTrue(host.sceneSnapshot().contains('mode=board'));
+
+        await host.clickText('Edit', true);
+        await host.settle();
+        isTrue(host.sceneSnapshot().contains('group=Edit'));
+
+        host.screenshot('out/part2_comp_button.png');
+      }
+    );
+
+    test(
+      'components/input renders TextInput and SearchInput with clearable button',
+      async () => {
+        let host = await session.go('components/input');
+        isTrue(host.findRole('searchbox').length >= 1);
+        isTrue(host.findRole('textbox').length >= 1);
+        host.screenshot('out/part2_comp_input.png');
+      }
+    );
+
+    test(
+      'components/number-textarea steps NumberInput and marks TextArea editable',
+      async () => {
+        let host = await session.go('components/number-textarea');
+        let btns = host.findRole('button');
+        var clickedInc = false;
+        for (let b in btns) {
+          if (!clickedInc && b.width < 40.0 && b.height < 24.0) {
+            await host.clickRect(b);
+            clickedInc = true;
+          }
+        }
+        await host.settle();
+        isTrue(host.inspectJson().contains('"editable":true'));
+        host.screenshot('out/part2_comp_number_textarea.png');
+      }
+    );
+
+    test(
+      'components/selection toggles Checkbox, Switch, and RadioGroup',
+      async () => {
+        let host = await session.go('components/selection');
+        await host.clickText('Auto-save changes', true);
+        await host.settle();
+        isTrue(host.sceneSnapshot().contains('autoSave=false'));
+
+        await host.clickText('Beta', true);
+        await host.settle();
+        isTrue(host.sceneSnapshot().contains('channel=beta'));
+
+        host.screenshot('out/part2_comp_selection.png');
+      }
+    );
+
+    test(
+      'components/select opens Select options and mounts Combobox',
+      async () => {
+        let host = await session.go('components/select');
+        await host.clickText('Zena', true);
+        await host.settle();
+        await host.clickText('Rust', true);
+        await host.settle();
+        isTrue(host.sceneSnapshot().contains('lang=rust'));
+        host.screenshot('out/part2_comp_select.png');
+      }
+    );
+
+    test(
+      'components/slider renders Slider, ProgressBar, and Spinner',
+      async () => {
+        let host = await session.go('components/slider');
+        isTrue(host.findRole('slider').length >= 3);
+        isTrue(host.findRole('progressbar').length >= 2);
+        isTrue(host.findRole('status').length >= 3);
+        host.screenshot('out/part2_comp_slider.png');
+      }
+    );
+
+    test(
+      'components/form validates FormModel and renders diagnostic CodeEditor + CodeView',
+      async () => {
+        let host = await session.go('components/form');
+        try {
+          await host.clickText('Validate & Submit', true);
+          await host.settle();
+          let snap = host.sceneSnapshot();
+          isTrue(snap.contains('zenafx-app') && snap.contains('on port 8080'));
+          host.screenshot('out/part2_comp_form.png');
+        } finally {
+          session.close();
+        };
+      }
+    );
+  }
+);
+
+export let layoutPagesSuite = suite(
+  'Catalog Part 2: Layout & Navigation (6 pages)',
+  () => {
+    let session = new SuiteSession();
+
+    test(
+      'components/split-scroll renders SplitView and constrained ScrollView',
+      async () => {
+        let host = await session.go('components/split-scroll');
+        isTrue(host.sceneSnapshot().contains('split ratio=35% / 65%'));
+        isTrue(host.sceneSnapshot().contains('Scrollable row #1'));
+        host.screenshot('out/part2_comp_split_scroll.png');
+      }
+    );
+
+    test(
+      'components/tabs-breadcrumbs switches Tabs and updates Breadcrumbs',
+      async () => {
+        let host = await session.go('components/tabs-breadcrumbs');
+        await host.clickText('Settings', true);
+        await host.settle();
+        isTrue(host.sceneSnapshot().contains('activeTab=settings'));
+
+        await host.clickText('controls', true);
+        await host.settle();
+        isTrue(host.sceneSnapshot().contains('breadcrumb=controls'));
+        host.screenshot('out/part2_comp_tabs_breadcrumbs.png');
+      }
+    );
+
+    test(
+      'components/disclosure toggles Disclosure and Accordion sections',
+      async () => {
+        let host = await session.go('components/disclosure');
+        await host.clickText('Advanced Renderer Options', true);
+        await host.settle();
+        isTrue(host.sceneSnapshot().contains('disclosureOpen=false'));
+
+        await host.clickText('Keyboard & WAI-ARIA Support', true);
+        await host.settle();
+        isTrue(host.sceneSnapshot().contains('firstExpanded=accessibility'));
+        host.screenshot('out/part2_comp_disclosure.png');
+      }
+    );
+
+    test(
+      'components/list-carousel selects ListView item and advances Carousel slide',
+      async () => {
+        let host = await session.go('components/list-carousel');
+        await host.clickText('Style Engine', true);
+        await host.settle();
+        isTrue(host.sceneSnapshot().contains('selected=style'));
+
+        let btns = host.findRole('button');
+        var clickedNext = false;
+        for (let b in btns) {
+          if (b.width == 32.0 && b.height == 32.0 && b.x > 500.0) {
+            await host.clickRect(b);
+            clickedNext = true;
+          }
+        }
+        isTrue(clickedNext);
+        await host.settle();
+        isTrue(host.sceneSnapshot().contains('slideIndex=1'));
+        host.screenshot('out/part2_comp_list_carousel.png');
+      }
+    );
+
+    test(
+      'components/overlays opens and dismisses Dialog, AlertDialog, Drawer, and Popover',
+      async () => {
+        let host = await session.go('components/overlays');
+        await host.clickText('Open Dialog', true);
+        await host.settle();
+        isTrue(host.findText('Inspect Preferences', true).length == 1);
+        await host.pressKey('Escape');
+        await host.settle();
+        isTrue(host.findText('Inspect Preferences', true).length == 0);
+
+        await host.clickText('Open AlertDialog', true);
+        await host.settle();
+        await host.clickText('Confirm Reset', true);
+        await host.settle();
+        isTrue(host.sceneSnapshot().contains('alert=Confirmed'));
+
+        await host.clickText('Open Drawer', true);
+        await host.settle();
+        isTrue(host.findText('Edge Inspector Drawer', true).length == 1);
+        await host.clickText('Dismiss Drawer', true);
+        await host.settle();
+        isTrue(host.findText('Edge Inspector Drawer', true).length == 0);
+
+        await host.clickText('Open Popover', true);
+        await host.settle();
+        isTrue(host.findText('Anchored Popover', true).length == 1);
+        host.screenshot('out/part2_comp_overlays.png');
+        await host.pressKey('Escape');
+        await host.settle();
+      }
+    );
+
+    test(
+      'components/card-panel handles interactive Card clicks and collapsible Panel',
+      async () => {
+        let host = await session.go('components/card-panel');
+        try {
+          await host.clickText('Interactive Card', true);
+          await host.settle();
+          isTrue(host.sceneSnapshot().contains('clicks=1'));
+          host.screenshot('out/part2_comp_card_panel.png');
+        } finally {
+          session.close();
+        };
+      }
+    );
+  }
+);
+
+export let patternsPagesSuite = suite(
+  'Catalog Part 2: Patterns (5 pages) + dispatch bounds',
+  () => {
+    let session = new SuiteSession();
+
+    test(
+      'patterns/forms validates Deployment Settings form cleanly',
+      async () => {
+        let host = await session.go('patterns/forms');
+        await host.clickText('Validate & Save', true);
+        await host.settle();
+        let formSnap = host.sceneSnapshot();
+        isTrue(
+          formSnap.contains('zenafx-service') && formSnap.contains('prod:8443')
+        );
+        host.screenshot('out/part2_patterns_forms.png');
+      }
+    );
+
+    test(
+      'patterns/master-detail updates inspector detail from ListView selection',
+      async () => {
+        let host = await session.go('patterns/master-detail');
+        await host.clickText('Style Engine', true);
+        await host.settle();
+        await host.clickText('Run Health Check', true);
+        await host.settle();
+        isTrue(host.sceneSnapshot().contains('Inspects=1'));
+        host.screenshot('out/part2_patterns_master_detail.png');
+      }
+    );
+
+    test(
+      'patterns/editor-terminal jumps diagnostics and runs TerminalView commands',
+      async () => {
+        let host = await session.go('patterns/editor-terminal');
+        await host.clickText('[E201]');
+        await host.settle();
+        isTrue(host.sceneSnapshot().contains('jump=Line 4'));
+
+        await host.clickText('Terminal', true);
+        await host.settle();
+        let snap = host.sceneSnapshot();
+        isFalse(snap.contains('[1;36m') || snap.contains('[0m'));
+        await host.clickText('shell>');
+        await host.typeText('help');
+        await host.pressKey('Enter');
+        await host.settle();
+        isTrue(host.sceneSnapshot().contains('Commands: help, status, clear'));
+        host.screenshot('out/part2_patterns_editor_terminal.png');
+      }
+    );
+
+    test(
+      'patterns/markdown-doc renders split Markdown editor, preview, and outline',
+      async () => {
+        let host = await session.go('patterns/markdown-doc');
+        isTrue(host.sceneSnapshot().contains('Token Pipeline (H2)'));
+        await host.clickText('Token Pipeline (H2)', true);
+        await host.settle();
+        isTrue(host.sceneSnapshot().contains('outline=Token Pipeline'));
+        host.screenshot('out/part2_patterns_markdown_doc.png');
+
+        equal(
+          renderPart2Page(
+            'styles/colors',
+            () => lightTheme,
+            () => Density.Comfortable,
+            lightTheme
+          )
+            == null,
+          true
+        );
+        equal(
+          renderPart2Page(
+            'patterns/markdown-notes',
+            () => lightTheme,
+            () => Density.Comfortable,
+            lightTheme
+          )
+            != null,
+          true
+        );
+      }
+    );
+
+    test(
+      'patterns/commands-overlays coordinates Toolbar, Dialog, and ToastHost',
+      async () => {
+        let host = await session.go('patterns/commands-overlays');
+        try {
+          await host.clickText('Fire Toast', true);
+          await host.settle();
+          isTrue(host.findText('Build Verified', true).length >= 1);
+
+          await host.clickText('Confirm Publish', true);
+          await host.settle();
+          await host.clickText('Publish', true);
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('lastAction=Published snapshot')
+          );
+          host.screenshot('out/part2_patterns_commands_overlays.png');
+        } finally {
+          session.close();
+        };
+      }
+    );
+  }
+);
+
+export async function main(): Future<void> {
+  await runUiTests([controlsPagesSuite, layoutPagesSuite, patternsPagesSuite]);
+}
