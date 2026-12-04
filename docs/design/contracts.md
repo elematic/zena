@@ -259,8 +259,9 @@ The condition's own tests narrow as usual:
 
 The checker reports each of these:
 
-- Any clause on a method without a body: an interface method, or an
-  `abstract` or `declare` method (#929).
+- An unmarked or `debug` clause on a method without a body: an
+  interface method, or an `abstract` or `declare` method (#929). A
+  `static` one is checked ([Methods without a body](#methods-without-a-body)).
 - An `ensures` clause on a function whose return type is an inline
   record, or a union that mixes an inline tuple with another member
   (#932). An inline tuple result is bound as the lanes it is returned
@@ -269,12 +270,41 @@ The checker reports each of these:
 - An `ensures` clause on an extension class's constructor (#933).
 - `old` in a constructor's `ensures` condition (#934).
 
-The rule for the first is decided and not yet implemented. A method
-that overrides another, or implements an interface method, takes on
-its clauses. It may add `ensures` clauses of its own and may not add
-`requires` clauses: a caller that holds the supertype has met only the
-supertype's preconditions. [verifier.md](./verifier.md), "Overrides",
-has the reasoning.
+### Methods without a body
+
+A method that overrides another, or implements an interface method,
+takes on its clauses. It may add `ensures` clauses of its own and may
+not add `requires` clauses: a caller that holds the supertype has met
+only the supertype's preconditions. [verifier.md](./verifier.md),
+"Overrides", has the reasoning.
+
+What the checker does of this:
+
+- **A `static` clause on a method without a body is checked.** Its
+  condition resolves the method's parameters, `result` and `this`, and
+  follows the rules of any condition. For an interface's method `this`
+  is a value of the interface. The scope builder declares a
+  signature's parameters when it has clauses, which it otherwise has
+  no reason to.
+- **An unmarked or `debug` clause there is still an error.** It has to
+  run in each body that takes it on. Lowering does not put it there
+  yet, and a clause that is accepted and never runs would be worse than
+  one that is refused.
+- **A `requires` clause on a method that overrides or implements
+  another is an error**, at any distance up the superclasses and
+  through the interfaces each implements, whether or not the method
+  overridden has clauses.
+- **The model says which clauses a method takes on.**
+  `SemanticModel.inheritedContractsOf(method)` gives the declarations
+  with clauses among those the method overrides or implements, the
+  nearest first: each a `MethodDefinition` or an interface's
+  `MethodSignature`, in whichever library declares it
+  (`MethodInfo.contractSource` carries it through the type model). The
+  declaration's parameters stand for the method's own by position,
+  which is how lowering and the verifier are to bind them.
+
+A method with overloads is passed over for now: which signature a
+clause belongs to is not recorded.
 
 Two things a function with `ensures` clauses cannot do are rules and
 not gaps:

@@ -27,7 +27,9 @@ import {
   checkMethodSignature, validateDecoratorBody
 } from './classes.zena';
 import { BodyContext, CheckerContext, newEnumType } from './context.zena';
-import { rejectContracts } from './contracts.zena';
+import {
+  checkEnsuresClauses, checkRequiresClauses, rejectRunClausesWithoutBody
+} from './contracts.zena';
 import { checkExpression } from './expressions.zena';
 import { selfTypeOfClass } from './generics.zena';
 import {
@@ -887,7 +889,7 @@ export function checkInterfaceDeclaration(ctx: CheckerContext, id: InterfaceDecl
         registerInterfaceConstructor(ctx, ifaceType, md, ownConstructorNames);
       }
       case MethodSignature as ms: {
-        rejectContracts(ctx, ms.contracts, 'a method without a body');
+        rejectRunClausesWithoutBody(ctx, ms.contracts);
         ctx.enterScope();
         let typeParams = resolveTypeParameters(ctx, ms.typeParameters);
         let paramTypes = new Array<Type>();
@@ -927,6 +929,7 @@ export function checkInterfaceDeclaration(ctx: CheckerContext, id: InterfaceDecl
             false // isFinal
           );
           signatureInfo.isReadonly = ms.isReadonly;
+          if (ms.contracts != null) { signatureInfo.contractSource = ms; }
           ifaceType.members[methodName] = signatureInfo;
         }
         ctx.exitScope();
@@ -1162,6 +1165,9 @@ export function checkInterfaceConstructorBodies(ctx: CheckerContext, id: Interfa
   let ifaceType = resolved;
   let seen = new Set<String>();
   for (let member in id.body) {
+    if (member is MethodSignature) {
+      checkSignatureClauses(ctx, ifaceType, member);
+    }
     if (member is MethodDefinition) {
       let ctorName = if (let Identifier {name} = member.name) {
         name
@@ -1206,6 +1212,72 @@ export function checkInterfaceConstructorBodies(ctx: CheckerContext, id: Interfa
       ctx.exitNodeReferrer(member.id as i32);
     }
   }
+}
+
+/**
+ * Checks the clauses of an interface's method. There is no body, so
+ * the conditions are checked as the clauses of a body would be, with
+ * the parameters bound to the signature's types, `this` the interface
+ * and `result` the declared return type. Run with the constructor
+ * bodies, once every declaration of the module is registered: a
+ * condition may call a function declared below the interface.
+ *
+ * A method with overloads is passed over: which signature a clause
+ * belongs to is not recorded for it yet.
+ */
+function checkSignatureClauses(
+  ctx: CheckerContext,
+  ifaceType: InterfaceType,
+  ms: MethodSignature
+): void {
+  let {contracts} = ms;
+  if (contracts == null) {
+    return;
+  }
+  let methodName = getMemberName(ctx, ms.name);
+  if (!ifaceType.members.has(methodName)) {
+    return;
+  }
+  let methodType = ifaceType.members[methodName].type;
+  if (!(methodType is FunctionType)) {
+    return;
+  }
+  if (methodType.overloads != null || methodType.parameters.length != ms.params.length) {
+    return;
+  }
+  ctx.enterNodeReferrer(ms.id as i32);
+  ctx.enterScope();
+  let ownParameters = ifaceType.typeParameters;
+  if (ownParameters != null) {
+    for (let tp in ownParameters) {
+      ctx.declareTypeName(tp.name, tp);
+    }
+  }
+  let {typeParameters} = methodType;
+  if (typeParameters != null) {
+    for (let tp in typeParameters) {
+      ctx.declareTypeName(tp.name, tp);
+    }
+  }
+  var i = 0;
+  while (i < ms.params.length) {
+    let parameter = ctx.model.resolveDeclaration(ms.params[i]);
+    if (parameter != null) {
+      ctx.declareBinding(parameter, methodType.parameters[i]);
+    }
+    i += 1;
+  }
+  let body = new BodyContext();
+  body.returnType = methodType.returnType;
+  body.bodyThisType = ifaceType;
+  let prevBody = ctx.enterBody(body);
+  let prevFlowState = ctx.enterBodyFlow(false);
+  let ensuresFlow = checkRequiresClauses(ctx, contracts, ms.params);
+  checkEnsuresClauses(ctx, contracts, ms.params, methodType.returnType, ensuresFlow);
+  ctx.exitBody(prevBody);
+  ctx.exitBodyFlow(prevFlowState);
+  ctx.exitScope();
+  ctx.exitNodeReferrer(ms.id as i32);
 }
 
 /**

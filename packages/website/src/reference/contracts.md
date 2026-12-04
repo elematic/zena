@@ -586,11 +586,36 @@ inheritance designs are completed:
 
 | Position                                                    | Status                                                             |
 | :---------------------------------------------------------- | :----------------------------------------------------------------- |
-| Methods without a body (`interface`, `abstract`, `declare`) | `requires` and `ensures` rejected                                  |
+| Methods without a body (`interface`, `abstract`, `declare`) | `static` clauses checked; unmarked and `debug` clauses rejected    |
 | Functions returning an `inline` record                      | `requires` supported; `ensures` rejected                           |
 | `old(...)` of an `inline` value                             | rejected                                                           |
 | Extension class constructors                                | `requires` supported; `ensures` rejected                           |
 | Constructor `ensures` clauses                               | `this` supported; `old(...)` inside constructor `ensures` rejected |
+
+### Overriding and implementing
+
+A method that overrides another, or implements an interface's method, takes on
+that method's clauses. It may add `ensures` clauses of its own. It may not add
+`requires` clauses, whether or not the method it overrides has any: a caller
+that holds the wider type has met that type's preconditions and no others.
+
+```zena
+interface Shape {
+  scaled(by: f64): f64 static requires (by > 0.0) static ensures (result >= 0.0);
+}
+
+class Square implements Shape {
+  side: f64;
+  new(this.side);
+
+  // @error: 'scaled' implements a method of 'Shape', so it cannot add a 'requires' clause: a caller that holds the wider type does not know of it. It takes on that method's clauses, and may add 'ensures' clauses.
+  scaled(by: f64): f64 requires (by < 10.0) {
+    return this.side * by;
+  }
+}
+```
+
+The clauses a method takes on are not checked in its body yet.
 
 ## Planned static verification
 

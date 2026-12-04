@@ -1,0 +1,109 @@
+// @mode: check
+
+// `static` clauses on a method without a body: an interface's method
+// and an abstract one. The conditions are checked as a body's are, and
+// a method that implements or overrides one takes its clauses on.
+
+function isWhole(n: f64): boolean {
+  return n == 0.0 || n >= 1.0;
+}
+
+interface Shape {
+  sides: i32 { get; }
+
+  // `result`, a parameter, `this`, and a function declared elsewhere.
+  area(): f64 static ensures (result >= 0.0);
+  scaled(by: f64): f64
+    static requires (by > 0.0 && isWhole(by))
+    static ensures (result >= 0.0 && this.sides > 0);
+
+  // @error: Condition must be a boolean type, got 'i32'.
+  wrong(n: i32): i32 static requires (n + 1);
+
+  // @error: Variable 'missing' not found.
+  worse(n: i32): i32 static requires (missing);
+
+  // @error: 'result' has no value here: the function returns nothing.
+  reset(): void static ensures (result == 0);
+}
+
+abstract class Tank {
+  var level: i32 = 0;
+  capacity: i32;
+
+  new(this.capacity);
+
+  abstract fill(amount: i32): i32
+    static requires (amount > 0 && this.level + amount <= this.capacity)
+    static ensures (this.level == old(this.level) + amount && result == this.level);
+
+  // @error: Condition must be a boolean type, got 'i32'.
+  abstract drain(): i32 static ensures (this.level);
+}
+
+// An implementation may promise more, and may not ask for more.
+class Square implements Shape {
+  side: f64;
+
+  new(this.side);
+
+  sides: i32 {
+    get {
+      return 4;
+    }
+  }
+
+  area(): f64 ensures (result == this.side * this.side) {
+    return this.side * this.side;
+  }
+
+  // @error: 'scaled' implements a method of 'Shape', so it cannot add a 'requires' clause: a caller that holds the wider type does not know of it. It takes on that method's clauses, and may add 'ensures' clauses.
+  scaled(by: f64): f64 requires (by < 10.0) {
+    return this.side * by;
+  }
+
+  wrong(n: i32): i32 {
+    return n;
+  }
+
+  worse(n: i32): i32 {
+    return n;
+  }
+
+  reset(): void {}
+}
+
+class Barrel extends Tank {
+  new(capacity: i32) : super(capacity);
+
+  fill(amount: i32): i32 ensures (result > 0) {
+    this.level += amount;
+    return this.level;
+  }
+
+  drain(): i32 {
+    let held = this.level;
+    this.level = 0;
+    return held;
+  }
+}
+
+// At any distance, and whether or not the method overridden has
+// clauses of its own.
+class Keg extends Barrel {
+  new() : super(50);
+
+  // @error: 'drain' overrides a method of 'Barrel', so it cannot add a 'requires' clause: a caller that holds the wider type does not know of it. It takes on that method's clauses, and may add 'ensures' clauses.
+  drain(): i32 static requires (this.level > 0) {
+    return super.drain();
+  }
+}
+
+// A method that overrides nothing may ask for what it likes.
+class Gauge {
+  var reading: i32 = 0;
+
+  set(value: i32): void requires (value >= 0) {
+    this.reading = value;
+  }
+}

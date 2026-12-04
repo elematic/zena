@@ -1710,7 +1710,40 @@ an iterator, and the first `next()`, or the `for`-in that drives it,
 throws.
 
 A method without a body (an interface method, or an `abstract` or
-`declare` method) cannot have contract clauses yet.
+`declare` method) may have `static` clauses. Its conditions are checked
+as a body's are, with `this` the interface or the class:
+
+```zena
+interface Shape {
+  sides: i32 { get; }
+  scaled(by: f64): f64
+    static requires (by > 0.0)
+    static ensures (result >= 0.0 && this.sides > 0);
+}
+```
+
+An unmarked or `debug` clause there is not supported yet: it would run
+in each body that implements the method, and the compiler does not put
+it there yet.
+
+A method that overrides another, or implements an interface's method,
+takes on that method's clauses. It may add `ensures` clauses of its
+own, and may not add `requires` clauses, whether or not the method it
+overrides has any:
+
+```zena
+class Square implements Shape {
+  ...
+  scaled(by: f64): f64 requires (by < 10.0) { ... }
+  // error: 'scaled' implements a method of 'Shape', so it cannot add a
+  // 'requires' clause: a caller that holds the wider type does not know
+  // of it.
+}
+```
+
+A caller that holds a `Shape` has met `Shape`'s preconditions and no
+others. The clauses a method takes on are not checked in its body yet,
+and `zena verify` does not read them yet.
 
 #### Loop invariants: `invariant`
 
