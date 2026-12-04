@@ -2,9 +2,10 @@
 
 Status: **Partly implemented.** Inference, and the check on `static`
 clauses and `old`, are in the compiler
-(`packages/compiler/src/lib/analysis/purity.zena`). The `readonly`
-modifier, the rules for getters, `==` and `hashCode`, the evaluator and
-the hover are not; see [Implementation steps](#implementation-steps).
+(`packages/compiler/src/lib/analysis/purity.zena`), and so is the
+`readonly` modifier with its rules for interfaces and overrides. The
+rules for getters, `==` and `hashCode`, the evaluator and the hover are
+not; see [Implementation steps](#implementation-steps).
 
 A pure function is one the compiler may reason about as a mathematical
 function: its result depends on its arguments alone, and calling it
@@ -717,7 +718,9 @@ it means.
 3. `readonly`: parsed before `function` and before a member's name,
    stored on the declaration and the signature, checked against the
    body, printed by the formatter, and the interface and override
-   rules.
+   rules. **Done**, with the analysis following what an interface
+   promises. The standard library's interfaces do not say `readonly`
+   yet: the bootstrap compiler has to know the word first.
 4. Getters, `operator ==` and `hashCode` checked as read-only, and
    `mutating` on a getter. The standard library's getters that fail
    the check get `mutating` or become methods in the same change.

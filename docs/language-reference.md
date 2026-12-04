@@ -1940,12 +1940,34 @@ interface Cursor {
 }
 ```
 
-The compiler takes an interface at its word: where a `static`
-condition calls a `readonly` member or reads a getter through an
-interface, the call changes nothing. It does not check a body against
-either modifier yet: a `readonly` body that assigns a field, and a
-getter without `mutating` that does, compile today. The checks, and
-the rule that an override keeps the promise, are in
+A `readonly` function or method that changes something is an error,
+at what it does:
+
+```zena
+var calls = 0;
+
+readonly function counted(n: i32): i32 {
+  calls += 1; // error: The 'readonly' function 'counted' cannot change
+              // anything: it assigns the module variable 'calls'.
+  return n;
+}
+```
+
+The rule is the one for a `static` condition under
+[Contracts](#contracts): the body may read anything, may build and fill
+objects of its own, and may call what changes nothing.
+
+The promise is passed on. A method that implements a `readonly` method
+of an interface, or overrides a `readonly` method of a superclass at
+any distance, may not change anything either, whether or not it says
+`readonly` itself. A method that is not declared `readonly`, and
+overrides or implements nothing that is, may change what it likes, and
+so may an override of it.
+
+A getter is not checked yet: one without `mutating` that assigns a
+field compiles today. The compiler does take an interface at its word
+for one: where a `static` condition reads a getter through an
+interface, the read changes nothing. See
 `docs/design/pure-functions.md`.
 
 `readonly` and `mutating` are contextual keywords. `readonly` is a

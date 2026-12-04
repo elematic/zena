@@ -1,0 +1,141 @@
+// @mode: check
+
+// A function or a method declared `readonly` changes nothing its caller
+// can see. The error is at what the body does, and names the calls that
+// lead to it. A method that overrides a `readonly` method, or implements
+// one of an interface, makes the same promise without saying so.
+
+var calls = 0;
+
+function note(n: i32): i32 {
+  calls += 1;
+  return n;
+}
+
+// Reads are allowed: a parameter, a module variable, a field.
+readonly function seen(n: i32): i32 {
+  return n + calls;
+}
+
+// A function may fill an object it made itself.
+readonly function squares(n: i32): FixedArray<i32> {
+  let made = new FixedArray<i32>(n, 0);
+  var i = 0;
+  while (i < n) {
+    made[i] = i * i;
+    i += 1;
+  }
+  return made;
+}
+
+readonly function counted(n: i32): i32 {
+  // @error: The 'readonly' function 'counted' cannot change anything: it assigns the module variable 'calls'.
+  calls += 1;
+  return n;
+}
+
+readonly function relayed(n: i32): i32 {
+  // @error: The 'readonly' function 'relayed' cannot change anything: it calls 'note', which assigns the module variable 'calls'.
+  return note(n);
+}
+
+class Interval {
+  var lo: i32;
+  var hi: i32;
+
+  new(this.lo, this.hi);
+
+  readonly contains(x: i32): boolean {
+    return this.lo <= x && x <= this.hi;
+  }
+
+  readonly widen(by: i32): i32 {
+    // @error: The 'readonly' method 'widen' cannot change anything: it assigns the field 'hi'.
+    this.hi += by;
+    return this.hi;
+  }
+
+  static readonly unit(): i32 {
+    return 1;
+  }
+
+  static readonly tally(): i32 {
+    // @error: The 'readonly' method 'tally' cannot change anything: it assigns the module variable 'calls'.
+    calls += 1;
+    return calls;
+  }
+
+  // A method that does not say `readonly` may change what it likes.
+  reset(): void {
+    this.lo = 0;
+    this.hi = 0;
+  }
+}
+
+interface Figure {
+  readonly area(): i32;
+  scale(by: i32): void;
+}
+
+class Square implements Figure {
+  var side: i32;
+
+  new(this.side);
+
+  // Read-only, without saying so.
+  area(): i32 {
+    return this.side * this.side;
+  }
+
+  scale(by: i32): void {
+    this.side *= by;
+  }
+}
+
+class Sticky implements Figure {
+  var side: i32;
+  var asked: i32 = 0;
+
+  new(this.side);
+
+  area(): i32 {
+    // @error: 'area' implements a 'readonly' method of 'Figure', so it cannot change anything: it assigns the field 'asked'.
+    this.asked += 1;
+    return this.side;
+  }
+
+  scale(by: i32): void {
+    this.side *= by;
+  }
+}
+
+class Base {
+  var size: i32;
+
+  new(this.size);
+
+  readonly measure(): i32 {
+    return this.size;
+  }
+}
+
+class Kept extends Base {
+  new(size: i32) : super(size);
+
+  measure(): i32 {
+    return this.size + 1;
+  }
+}
+
+class Broken extends Kept {
+  var reads: i32 = 0;
+
+  new(size: i32) : super(size);
+
+  // The promise is `Base`'s, and `Kept` passed it on without a word.
+  measure(): i32 {
+    // @error: 'measure' overrides a 'readonly' method of 'Base', so it cannot change anything: it assigns the field 'reads'.
+    this.reads += 1;
+    return this.size;
+  }
+}

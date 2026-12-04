@@ -19,7 +19,7 @@ import {
   forInLowersToIndexLoop, isNullableType, isScopedType, isScopedValueType,
   isSecondClass, scopedInner, typeCarriesOwner, typeToString, unwrapAliases
 } from '../types.zena';
-import { SemanticModel } from '../semantic-model.zena';
+import { ReadOnlyObligation, SemanticModel } from '../semantic-model.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { WellKnown } from '../well-known.zena';
 import { Symbol } from '../scope/symbol.zena';
@@ -89,7 +89,14 @@ export function checkStatement(ctx: CheckerContext, stmt: Statement): void {
         }
       }
     }
-    case FunctionDeclaration {name as namePat, func}: {
+    case FunctionDeclaration {name as namePat, func, isReadonly}: {
+      if (isReadonly) {
+        // Whether the body keeps the promise depends on the bodies of
+        // what it calls, and is settled when every module is checked.
+        ctx.model.addReadOnlyObligation(new ReadOnlyObligation(
+          stmt, `The 'readonly' function '${namePat.name}'`
+        ));
+      }
       let info = ctx.model.resolveDeclaration(namePat);
       let pendingOvs = if (info != null) ctx.pendingFunctionOverloads(info.id) else null;
       if (info != null && pendingOvs != null && pendingOvs.length > 1 &&

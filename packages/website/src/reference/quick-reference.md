@@ -1713,8 +1713,9 @@ class Rectangle {
 A getter is meant to change nothing. One that has to, to count its
 reads or fill a cache, is written `mutating get { … }`. A method that
 changes nothing can say so with `readonly` before its name, and a
-function with `readonly function`. The compiler reads these modifiers
-and does not check them yet.
+function with `readonly function`. A `readonly` body that changes
+something is an error, and so is a method that overrides or implements
+a `readonly` one and changes something. A getter is not checked yet.
 
 ### Inheritance
 

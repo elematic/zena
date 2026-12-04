@@ -9,6 +9,7 @@ import {
   BooleanType, ClassType, ConditionalConformance, ConditionalConstraintInfo, DecoratedField, ErrorType, FieldInfo, FunctionDeclInfo, FunctionType, I32Type, InterfaceType, MethodInfo, MixinType, OwnershipHandle, ReceiverKind, Type, TypeParameterType, VoidType, instantiateClassType, isNullableType, isScopedType, mentionsTypeParams, ownershipHandleInner, ownershipHandleOf, requiredParameterCount, scopedFieldNames, scopedInner, scopedTypeParamsOf, soleNonNullMember, typeCarriesOwner, typeToString
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
+import { ReadOnlyObligation } from '../semantic-model.zena';
 import { SymbolId, noSymbolId } from '../scope/symbol.zena';
 import { WellKnown, isWellKnown } from '../well-known.zena';
 import { adaptToExpected, checkAndRegisterInterfaceAdaptation } from './adaptation.zena';
@@ -1504,6 +1505,7 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
                   md.isFinal
                 );
                 overrideInfo.receiverKind = receiverKind;
+                overrideInfo.isReadonly = md.isReadonly;
                 members[methodName] = overrideInfo;
                 targetOwnMethods.add(methodName);
               } else {
@@ -1549,6 +1551,7 @@ export function registerClassDeclaration(ctx: CheckerContext, cd: ClassDeclarati
                 md.isFinal
               );
               info.receiverKind = receiverKind;
+              info.isReadonly = md.isReadonly;
               members[methodName] = info;
               targetOwnMethods.add(methodName);
             }
@@ -2009,6 +2012,7 @@ function registerConditionalBlock(
         let isPrivate = methodName.length > 0 && methodName.sliceBytes(0, 1) == "#";
         let info = new MethodInfo(methodType, md.isAbstract, false, isPrivate, md.isFinal);
         info.receiverKind = receiverKind;
+        info.isReadonly = md.isReadonly;
         classType.members[methodName] = info;
         ownMethodNames.add(methodName);
         blockMemberNames.push(methodName);
@@ -3385,12 +3389,64 @@ function checkSuperInitArgs(
 /**
  * Check a method body: push method scope, declare params, check body.
  */
+/**
+ * Why a method's body must change nothing, as the start of the error
+ * for one that does, or null when nothing asks it to. A method declared
+ * `readonly` promises it. So does one that overrides a `readonly`
+ * method, at any distance up the superclasses, or implements a
+ * `readonly` method of an interface the class or a superclass
+ * implements: a caller holding the wider type was promised it
+ * (docs/design/pure-functions.md, "Declaration").
+ */
+function readOnlyPromiseOf(
+  ctx: CheckerContext, classType: ClassType, md: MethodDefinition
+): String | null {
+  let key = getMemberName(ctx, md.name);
+  let name = displayMemberName(key);
+  if (md.isReadonly) {
+    return `The 'readonly' method '${name}'`;
+  }
+  if (md.isStatic) {
+    return null;
+  }
+  var current: ClassType | null = classType;
+  var steps = 0;
+  while (current != null && steps < 10000) {
+    let cls = current;
+    if (cls !== classType && cls.members.has(key)) {
+      let inherited = cls.members[key];
+      if (inherited is MethodInfo && inherited.isReadonly) {
+        return `'${name}' overrides a 'readonly' method of '${cls.name}', so it`;
+      }
+    }
+    for (let implemented in cls.implementsList) {
+      if (implemented.members.has(key)) {
+        let declared = implemented.members[key];
+        if (declared is MethodInfo && declared.isReadonly) {
+          return `'${name}' implements a 'readonly' method of '${implemented.name}', so it`;
+        }
+      }
+    }
+    current = cls.superType;
+    steps += 1;
+  }
+  return null;
+}
+
 export function checkMethodBody(
   ctx: CheckerContext,
   classType: ClassType,
   methodType: FunctionType,
   md: MethodDefinition
 ): void {
+  if (!md.isConstructor) {
+    // Whether the body keeps the promise depends on the bodies of what
+    // it calls, and is settled when every module is checked.
+    let promise = readOnlyPromiseOf(ctx, classType, md);
+    if (promise != null) {
+      ctx.model.addReadOnlyObligation(new ReadOnlyObligation(md, promise));
+    }
+  }
   ctx.enterScope();
 
   let {typeParameters} = methodType;
