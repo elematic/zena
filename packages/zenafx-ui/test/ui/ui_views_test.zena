@@ -69,6 +69,12 @@ import {
   TextInput,
   blur,
 } from 'zenafx-ui';
+import {
+  findNodesByAttr,
+  nodeAttrs,
+  readNodeAttr,
+  readNodeAttrs,
+} from 'zenafx-ui/ui';
 import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
 
 let pageStyle = Style {
@@ -738,6 +744,83 @@ export let phase2Tests = suite(
   }
 );
 
+final class AttrBadgeView extends View {
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style { padding: { all: 6.0 } },
+      attrs: $(nodeAttrs([('inner', 'yes')])),
+
+      Text('Badge') {}
+    };
+  }
+}
+
+final class AttrMetadataHarness extends View {
+  @signal var status: String = 'idle';
+  badge: AttrBadgeView = new AttrBadgeView();
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: pageStyle,
+      attrs: $(nodeAttrs([('spec', 'card'), ('surface', 'surfaceElevated')])),
+
+      Text(
+        'Label'
+      ) {
+        style: statusStyle,
+        attrs: $(nodeAttrs([('spec', 'label'), ('font', 'fontSizeMd')]))
+      }
+      Box {
+        style: Style { padding: { all: 4.0 } },
+        attrs: $(nodeAttrs([('state', this.status)]))
+      }
+      $(this.badge)
+    };
+  }
+}
+
+let metadataTests = suite(
+  'Node metadata attributes',
+  () => {
+    test(
+      'attaches static and dynamic string attrs on Box, Text, and View and clears on unmount',
+      async () => {
+        let harness = new AttrMetadataHarness();
+        harness.badge.attrs = nodeAttrs(
+          [('spec', 'childView'), ('role', 'badge')]
+        );
+        let host = await TestHost.mount(
+          harness,
+          { width: 320 as u32, height: 180 as u32 }
+        );
+
+        let allSpec = findNodesByAttr(harness, 'spec');
+        equal(allSpec.length, 3);
+
+        let labelRefs = findNodesByAttr(harness, 'spec', 'label');
+        equal(labelRefs.length, 1);
+        equal(labelRefs[0].attr('font') ?? '', 'fontSizeMd');
+        equal(labelRefs[0].attrs().size, 2);
+
+        equal(readNodeAttr(harness.badge, 'role') ?? '', 'badge');
+        equal(readNodeAttr(harness.badge, 'inner') ?? '', 'yes');
+        equal(readNodeAttrs(harness.badge)['spec'], 'childView');
+
+        equal(findNodesByAttr(harness, 'state', 'idle').length, 1);
+        harness.status = 'active';
+        await host.settle();
+        equal(findNodesByAttr(harness, 'state', 'idle').length, 0);
+        equal(findNodesByAttr(harness, 'state', 'active').length, 1);
+
+        let capturedLabel = labelRefs[0];
+        host.unmount();
+        equal(capturedLabel.attr('font') ?? '', '');
+        equal(capturedLabel.attrs().size, 0);
+      }
+    );
+  }
+);
+
 export async function main(): Future<void> {
-  await runUiTests([tests, phase1Tests, phase2Tests]);
+  await runUiTests([tests, phase1Tests, phase2Tests, metadataTests]);
 }

@@ -362,28 +362,54 @@ impl Painter {
         let mut xf_stack: Vec<Affine> = Vec::new();
         ctx.set_transform(current_xf);
 
+        let (skip_border, pop_borders, trailing_borders) =
+            build_clip_border_plan(snapshot.len(), |i| &snapshot[i].cmd);
+        let draw_deferred_borders = |ctx: &mut RenderContext,
+                                     matched: &[(ScaleTransform, usize)]| {
+            for &(q_xf, q_idx) in matched {
+                let entry = &snapshot[q_idx];
+                if entry.bounds.width <= 0.0
+                    || entry.bounds.height <= 0.0
+                    || !rects_intersect(&entry.bounds, &tile_frect)
+                {
+                    continue;
+                }
+                if let Command::Quad(q) = &entry.cmd {
+                    ctx.set_transform(base_xf * scale_affine(q_xf));
+                    draw_quad_borders(ctx, q, 0.0, 0.0);
+                }
+            }
+        };
+
         // Lazily push clips only when at least one intersecting draw command sits
         // inside them, keeping clip stack balanced and skipping clipped subtrees.
         struct PendingClip<'a> {
             clip: &'a ClipRect,
             xf: Affine,
             emitted: bool,
+            cmd_idx: usize,
         }
         let mut clip_stack: Vec<PendingClip<'_>> = Vec::new();
-        for entry in snapshot {
+        for (idx, entry) in snapshot.iter().enumerate() {
             match &entry.cmd {
                 Command::PushClip(c) => {
                     clip_stack.push(PendingClip {
                         clip: c,
                         xf: current_xf,
                         emitted: false,
+                        cmd_idx: idx,
                     });
                 }
                 Command::PopClip => {
-                    if let Some(top) = clip_stack.pop()
-                        && top.emitted
-                    {
-                        ctx.pop_clip_path();
+                    if let Some(top) = clip_stack.pop() {
+                        if top.emitted {
+                            ctx.pop_clip_path();
+                        }
+                        if !pop_borders[idx].is_empty() {
+                            draw_deferred_borders(ctx, &pop_borders[idx]);
+                            ctx.set_transform(current_xf);
+                        }
+                        let _ = top.cmd_idx;
                     }
                 }
                 Command::PushTransform(t) => {
@@ -414,7 +440,14 @@ impl Painter {
                     if pushed_clip {
                         ctx.set_transform(current_xf);
                     }
-                    draw_single_command(ctx, &mut self.resources, &entry.cmd, text, current_xf);
+                    draw_single_command_with_border(
+                        ctx,
+                        &mut self.resources,
+                        &entry.cmd,
+                        text,
+                        current_xf,
+                        !skip_border[idx],
+                    );
                 }
             }
         }
@@ -422,6 +455,9 @@ impl Painter {
             if pending.emitted {
                 ctx.pop_clip_path();
             }
+        }
+        if !trailing_borders.is_empty() {
+            draw_deferred_borders(ctx, &trailing_borders);
         }
 
         ctx.set_transform(Affine::IDENTITY);
@@ -647,10 +683,13 @@ fn draw_full_into(
     let mut xf_stack: Vec<Affine> = Vec::new();
     ctx.set_transform(current_xf);
 
+    let (skip_border, pop_borders, trailing_borders) =
+        build_clip_border_plan(commands.len(), |i| &commands[i]);
+
     // A component may leave clips unbalanced; the rasterizer must not be
     // left holding them, so they are counted and popped at the end.
     let mut clips = 0usize;
-    for command in commands {
+    for (idx, command) in commands.iter().enumerate() {
         match command {
             Command::PushClip(c) => {
                 ctx.push_clip_path(&rounded_path(&c.rect, c.radii));
@@ -660,6 +699,15 @@ fn draw_full_into(
                 if clips > 0 {
                     ctx.pop_clip_path();
                     clips -= 1;
+                }
+                if !pop_borders[idx].is_empty() {
+                    for &(q_xf, q_idx) in &pop_borders[idx] {
+                        if let Command::Quad(q) = &commands[q_idx] {
+                            ctx.set_transform(base_xf * scale_affine(q_xf));
+                            draw_quad_borders(ctx, q, 0.0, 0.0);
+                        }
+                    }
+                    ctx.set_transform(current_xf);
                 }
             }
             Command::PushTransform(t) => {
@@ -671,11 +719,26 @@ fn draw_full_into(
                 current_xf = xf_stack.pop().unwrap_or(base_xf);
                 ctx.set_transform(current_xf);
             }
-            _ => draw_single_command(ctx, resources, command, text, current_xf),
+            _ => draw_single_command_with_border(
+                ctx,
+                resources,
+                command,
+                text,
+                current_xf,
+                !skip_border[idx],
+            ),
         }
     }
     for _ in 0..clips {
         ctx.pop_clip_path();
+    }
+    if !trailing_borders.is_empty() {
+        for &(q_xf, q_idx) in &trailing_borders {
+            if let Command::Quad(q) = &commands[q_idx] {
+                ctx.set_transform(base_xf * scale_affine(q_xf));
+                draw_quad_borders(ctx, q, 0.0, 0.0);
+            }
+        }
     }
 
     ctx.set_transform(Affine::IDENTITY);
@@ -695,15 +758,102 @@ fn compose_transforms(outer: ScaleTransform, inner: ScaleTransform) -> ScaleTran
     }
 }
 
-fn draw_single_command(
+fn quad_has_borders(q: &Quad) -> bool {
+    let widths = q.effective_border_widths();
+    let colors = q.effective_border_colors();
+    (widths.top > 0.0 && colors.top.is_some())
+        || (widths.right > 0.0 && colors.right.is_some())
+        || (widths.bottom > 0.0 && colors.bottom.is_some())
+        || (widths.left > 0.0 && colors.left.is_some())
+}
+
+fn rect_contains_eps(outer: Rect, inner: Rect) -> bool {
+    const EPS: f32 = 1e-2;
+    inner.x >= outer.x - EPS
+        && inner.y >= outer.y - EPS
+        && inner.x + inner.width <= outer.x + outer.width + EPS
+        && inner.y + inner.height <= outer.y + outer.height + EPS
+}
+
+/// Pair bordered `Quad` containers with the `PopClip` command that closes
+/// their clipped descendants so container borders paint on top of clipped
+/// flush children exactly once without double-blending or changing `Command`
+/// output.
+fn build_clip_border_plan<'a>(
+    len: usize,
+    mut get: impl FnMut(usize) -> &'a Command,
+) -> (
+    Vec<bool>,
+    Vec<Vec<(ScaleTransform, usize)>>,
+    Vec<(ScaleTransform, usize)>,
+) {
+    let mut skip_border = vec![false; len];
+    let mut pop_borders: Vec<Vec<(ScaleTransform, usize)>> = vec![Vec::new(); len];
+    let mut trailing_borders: Vec<(ScaleTransform, usize)> = Vec::new();
+    let mut pending_bordered: Vec<(ScaleTransform, usize, Rect)> = Vec::new();
+    let mut last_pop_for_quad: Vec<Option<(ScaleTransform, usize)>> = vec![None; len];
+    let mut clip_stack: Vec<Vec<(ScaleTransform, usize)>> = Vec::new();
+    let mut xf_stack: Vec<ScaleTransform> = Vec::new();
+    let mut cur_xf = ScaleTransform::identity();
+
+    for idx in 0..len {
+        match get(idx) {
+            Command::PushTransform(t) => {
+                xf_stack.push(cur_xf);
+                cur_xf = compose_transforms(cur_xf, *t);
+            }
+            Command::PopTransform => {
+                cur_xf = xf_stack.pop().unwrap_or_else(ScaleTransform::identity);
+            }
+            Command::Quad(q) if q.opacity > 0.0 && quad_has_borders(q) => {
+                pending_bordered.push((cur_xf, idx, cur_xf.map_rect(q.bounds)));
+            }
+            Command::PushClip(c) => {
+                let mut matched = Vec::new();
+                for &(q_xf, q_idx, v_out) in &pending_bordered {
+                    let clipped_inside = rect_contains_eps(v_out, c.rect)
+                        && (c.rect.width < v_out.width - 0.1 || c.rect.height < v_out.height - 0.1);
+                    if clipped_inside {
+                        skip_border[q_idx] = true;
+                        matched.push((q_xf, q_idx));
+                    }
+                }
+                clip_stack.push(matched);
+            }
+            Command::PopClip => {
+                if let Some(matched) = clip_stack.pop() {
+                    for (q_xf, q_idx) in matched {
+                        last_pop_for_quad[q_idx] = Some((q_xf, idx));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (q_idx, entry) in last_pop_for_quad.into_iter().enumerate() {
+        if let Some((q_xf, pop_idx)) = entry {
+            pop_borders[pop_idx].push((q_xf, q_idx));
+        } else if skip_border[q_idx] {
+            if let Some(&(q_xf, _, _)) = pending_bordered.iter().find(|&&(_, idx, _)| idx == q_idx) {
+                trailing_borders.push((q_xf, q_idx));
+            }
+        }
+    }
+
+    (skip_border, pop_borders, trailing_borders)
+}
+
+fn draw_single_command_with_border(
     ctx: &mut RenderContext,
     resources: &mut Resources,
     command: &Command,
     text: &TextEngine,
     base_xf: Affine,
+    draw_border: bool,
 ) {
     match command {
-        Command::Quad(q) => draw_quad(ctx, q, 0.0, 0.0),
+        Command::Quad(q) => draw_quad_inner(ctx, q, 0.0, 0.0, draw_border),
         Command::Glyphs(g) => {
             draw_glyphs(ctx, resources, g.run, g.x, g.y, g.opacity, text, base_xf);
         }
@@ -714,7 +864,19 @@ fn draw_single_command(
     }
 }
 
-fn draw_quad(ctx: &mut RenderContext, q: &Quad, ox: f32, oy: f32) {
+fn draw_quad_borders(ctx: &mut RenderContext, q: &Quad, ox: f32, oy: f32) {
+    let opacity = q.opacity.clamp(0.0, 1.0);
+    if opacity <= 0.0 {
+        return;
+    }
+    let bounds = offset_rect(&q.bounds, ox, oy);
+    let radii = q.effective_corner_radii();
+    let widths = q.effective_border_widths();
+    let colors = q.effective_border_colors();
+    draw_borders(ctx, &bounds, radii, widths, colors, opacity);
+}
+
+fn draw_quad_inner(ctx: &mut RenderContext, q: &Quad, ox: f32, oy: f32, draw_border: bool) {
     let opacity = q.opacity.clamp(0.0, 1.0);
     if opacity <= 0.0 {
         return;
@@ -735,9 +897,11 @@ fn draw_quad(ctx: &mut RenderContext, q: &Quad, ox: f32, oy: f32) {
     }
 
     // 3. Borders (uniform fast path or per-side widths/colors).
-    let widths = q.effective_border_widths();
-    let colors = q.effective_border_colors();
-    draw_borders(ctx, &bounds, radii, widths, colors, opacity);
+    if draw_border {
+        let widths = q.effective_border_widths();
+        let colors = q.effective_border_colors();
+        draw_borders(ctx, &bounds, radii, widths, colors, opacity);
+    }
 
     // 4. External focus ring / outline (painted outside box bounds as an exact
     // filled ring so rounded corners stay smooth without stroke-join artifacts).
