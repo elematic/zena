@@ -235,6 +235,30 @@ export function second<T>(value: T, n: i32): i32
     }
   });
 
+  test('proves nothing from the clauses of a method without a body', async (ctx) => {
+    let scratch = await Scratch.create('verify');
+    try {
+      await workspace(scratch);
+      // The compile hands the verifier the interface's clauses as a body
+      // of their own, for the calls that name the method. Nothing
+      // implements the method here, so nothing proves the clause.
+      await write(scratch.at('ws/src/sized.zena'), `export interface Sized {
+  size(): i32 static ensures (result >= 0);
+}
+`);
+      let zena = zenaIn(scratch, 'ws');
+
+      let result = await zena.run(['verify', 'src/sized.zena']);
+      equal(result.exitCode, 1, described(result));
+      isTrue(
+        result.stdout.contains("src/sized.zena:2:15: 'static ensures (result >= 0)' is not verified"),
+        described(result),
+      );
+    } finally {
+      await scratch.remove();
+    }
+  });
+
   test('reports files that do not compile and exits 1', async (ctx) => {
     let scratch = await Scratch.create('verify');
     try {

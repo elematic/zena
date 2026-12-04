@@ -1400,9 +1400,10 @@ library.
   ([Overrides](#overrides)). It has it now (contracts.md, "Methods
   without a body"), the model says which clauses a method takes on,
   and lowering checks them in each override's body with its own,
-  recorded in `IrSources.clauses`. Still to do (#929): lowering
-  records such a declaration's clauses in a body made only of them
-  (library-proofs.md, "Clauses without a body"), and the verifier then
+  recorded in `IrSources.clauses`. Lowering hands over such a
+  declaration's clauses as a body made only of them
+  (`WasmFunction.isClauseOnly`; library-proofs.md, "Clauses without a
+  body"), for non-generic ones. Still to do (#929): the verifier
   supposes what the method named at a dispatched call ensures.
 - **Functions with a `static requires` as values.** The obligation is
   at each call, and a call through a function value does not know what

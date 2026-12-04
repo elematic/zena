@@ -6,7 +6,7 @@ import {
 import { SemanticModel, SymbolDependencies, memberKeyOf } from '../../semantic-model.zena';
 import {
   Type, ClassType, InterfaceType, FunctionType, TypeId, makeTypeIdGenerator, TypeParameterType, MethodInfo, FieldInfo, isVoidOrNeverType, UnionType, TupleType, InlineTupleType, InlineParamType, InlineRecordType, ArrayType, RecordType, TypeAliasType, EnumType, TypeListTable, baseType, releaseMemberOf, isReleaseMemberName, hasReleaseMember, synthesizedRelease,
-  ownershipHandleOf, OwnershipHandle, soleNonNullMember,
+  ownershipHandleOf, OwnershipHandle, soleNonNullMember, MemberTable,
 } from '../../types.zena';
 import {
   Node, ClassDeclaration, InterfaceDeclaration, MixinDeclaration, MethodDefinition, AccessorDeclaration, FieldDefinition, VariableDeclaration, FunctionDeclaration, DeclareFunction, ImportDeclaration, IdentifierPattern, FunctionExpression, SealedVariant, SourceLocation, Module, Identifier, SymbolPropertyName, MemberExpression, CallExpression, ExportAllDeclaration, ExportFromDeclaration, IdGenerator, ShieldedStatement, TryExpression, MethodSignature, ContractClause,
@@ -1646,6 +1646,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
     // global, for a program with no tagged template in it.
 
     this.#rootComponentAbi();
+    this.#addClauseOnlyBodies();
 
     this.ensureAllHelperFunctionsReached();
 
@@ -5567,6 +5568,106 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
       for (let clause in clauses) {
         this.visitor.discoverNodeTypes(clause, model, resolveType);
       }
+    }
+  }
+
+  /**
+   * In the verifier's compile, a function made only of the clauses of
+   * each declaration without a body that has some (library-proofs.md,
+   * "Clauses without a body"): a method of a non-generic interface, or an
+   * abstract or `declare` method of a non-generic class. A call that names
+   * the declaration is known by it. Generic ones wait, as does an
+   * abstract method that takes on an interface's clauses, whose `this`
+   * would be the receiver packed as an interface an abstract class is
+   * never packed as.
+   */
+  #addClauseOnlyBodies(): void {
+    if (!this.wasm.lowersEveryClause) { return; }
+    for (let unit in this.program.units) {
+      let {model} = unit;
+      for (let stmt in unit.ast.body) {
+        if (stmt is ClassDeclaration) {
+          let classParams = stmt.typeParameters;
+          if (classParams != null && classParams.length > 0) { continue; }
+          let ct = this.getClassDeclType(stmt, model);
+          if (ct == null) { continue; }
+          for (let member in allClassMembers(stmt.body)) {
+            if (!(member is MethodDefinition) || member.body != null ||
+                member.isStatic || member.isConstructor) {
+              continue;
+            }
+            let contracts = member.contracts;
+            let ownParams = member.typeParameters;
+            if (contracts == null || (ownParams != null && ownParams.length > 0) ||
+                this.#takesOnInterfaceClauses(member, model)) {
+              continue;
+            }
+            this.#addClauseOnlyBody(member, member.name, ct, ct.name, ct.members, model);
+          }
+        } else if (stmt is InterfaceDeclaration) {
+          let interfaceParams = stmt.typeParameters;
+          if (interfaceParams != null && interfaceParams.length > 0) { continue; }
+          let it = model.getNodeType(stmt);
+          if (!(it is InterfaceType)) { continue; }
+          for (let member in stmt.body) {
+            if (!(member is MethodSignature)) { continue; }
+            let contracts = member.contracts;
+            let ownParams = member.typeParameters;
+            if (contracts == null || (ownParams != null && ownParams.length > 0)) {
+              continue;
+            }
+            this.#addClauseOnlyBody(member, member.name, it, it.name, it.members, model);
+          }
+        }
+      }
+    }
+  }
+
+  #takesOnInterfaceClauses(method: MethodDefinition, model: SemanticModel): boolean {
+    let sources = model.inheritedContractsOf(method);
+    if (sources == null) { return false; }
+    for (let source in sources) {
+      if (source is MethodSignature) { return true; }
+    }
+    return false;
+  }
+
+  /**
+   * Adds the clause-only function of `declaration`, a method of `owner`
+   * whose `members` hold its signature, and reaches it. Its declaration
+   * is walked as a node, which reaches what its clauses call and the
+   * messages they report, and the clauses it takes on with them
+   * (`#walkInheritedContracts`). A parameter that is not one value, or
+   * more than one result, waits.
+   */
+  #addClauseOnlyBody(declaration: Node, name: Node, owner: Type, ownerName: String,
+      members: MemberTable, model: SemanticModel): void {
+    let key = memberKeyOf(model, name);
+    let info = if (let (true, found) = members.get(key)) found else null;
+    if (!(info is MethodInfo)) { return; }
+    let declared = info.type;
+    if (!(declared is FunctionType)) { return; }
+    let params = growable<ValType>([typeToValType(this.wasm, owner)]);
+    for (let p in declared.parameters) {
+      let before = params.length;
+      mapParamTypeToWasmParams(this.wasm, p, params);
+      if (params.length != before + 1) { return; }
+    }
+    let results = new Array<ValType>();
+    mapReturnTypeToWasmResults(this.wasm, declared.returnType, results);
+    if (results.length > 1) { return; }
+    let func = new WasmFunction(this.wasm.getSignature(params, results), declaration, model);
+    func.isClauseOnly = true;
+    func.name = `${ownerName}.${key}`;
+    let savedReachable = this.currentReachable;
+    this.currentReachable = true;
+    this.markFunctionReached(func);
+    this.currentReachable = savedReachable;
+    // Set once it is reached and added, and with no method name: reaching
+    // it does not construct the class, and no class's method table holds
+    // it in place of the method.
+    if (owner is ClassType) {
+      func.classType = owner;
     }
   }
 

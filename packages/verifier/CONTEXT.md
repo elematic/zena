@@ -225,6 +225,14 @@ handed) is known by the callee's recorded clauses (`#translateCall`).
 only when its results are asked for, so a callee's body is at hand
 whichever arrived first.
 
+A method without a body that has clauses arrives as a body made only of
+them (`WasmFunction.isClauseOnly`, whose `node` is the declaration; ir.md
+§4.2). Its return block is reached by no edge, so `receive` keeps it for
+calls and does not verify it: its `ensures` would read as proved. Its
+clauses are then not in `clausesSeen`, and a clause nothing else checks
+is reported as not verified. Calls that dispatch do not read these bodies
+yet (#929).
+
 The callee's body is translated once more for the call, as a
 `CalleeView`: into the caller's `Terms`, with the callee's entry
 parameters bound to the call's arguments and the one parameter of its
