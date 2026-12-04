@@ -1,0 +1,126 @@
+// @mode: run
+// @result: 26
+// A method that implements an interface's method, or overrides another,
+// checks the clauses of the method it takes the place of, with its own
+// (docs/design/contracts.md, "Methods without a body").
+
+interface Shape {
+  sides: i32 { get; }
+
+  area(): i32 ensures (result >= 0);
+  scaled(by: i32): i32
+    requires (by > 0)
+    ensures (result >= 0 && this.sides > 0);
+}
+
+abstract class Tank {
+  var level: i32 = 0;
+  capacity: i32;
+
+  new(this.capacity);
+
+  abstract fill(amount: i32): i32
+    requires (amount > 0 && this.level + amount <= this.capacity)
+    ensures (this.level == old(this.level) + amount && result == this.level);
+}
+
+abstract class Store<T> {
+  abstract put(value: T): i32 ensures (result >= 0);
+}
+
+class Square implements Shape {
+  side: i32;
+
+  new(this.side);
+
+  sides: i32 {
+    get {
+      return 4;
+    }
+  }
+
+  area(): i32 {
+    return this.side * this.side;
+  }
+
+  // An implementation may promise more. The interface's `by` is its
+  // `factor`, by position.
+  scaled(factor: i32): i32 ensures (result == this.side * factor) {
+    return this.side * factor;
+  }
+}
+
+// Breaks the interface's postconditions.
+class Hole implements Shape {
+  sides: i32 {
+    get {
+      return 0;
+    }
+  }
+
+  area(): i32 {
+    return -1;
+  }
+
+  scaled(by: i32): i32 {
+    return by;
+  }
+}
+
+class Barrel extends Tank {
+  new(capacity: i32) : super(capacity);
+
+  fill(amount: i32): i32 {
+    this.level += amount;
+    return this.level;
+  }
+}
+
+// Takes on `Tank.fill`'s clauses through `Barrel`, which adds none.
+class Leaky extends Barrel {
+  new() : super(10);
+
+  fill(amount: i32): i32 {
+    this.level += amount - 1;
+    return this.level;
+  }
+}
+
+class Counts extends Store<i32> {
+  put(value: i32): i32 {
+    return value;
+  }
+}
+
+function violates(run: () => void): i32 {
+  try {
+    run();
+    return 0;
+  } catch (e) {
+    return if (e is ContractError) 1 else 2;
+  }
+}
+
+export function main(): i32 {
+  let square: Shape = new Square(3);
+  var score = square.area(); // 9
+  score += square.scaled(2); // +6
+  score += violates(() => { square.scaled(0); }); // +1
+  let hole: Shape = new Hole();
+  score += violates(() => { hole.area(); }); // +1
+  score += violates(() => { hole.scaled(1); }); // +1
+
+  let barrel: Tank = new Barrel(10);
+  score += barrel.fill(4); // +4
+  score += violates(() => { barrel.fill(0); }); // +1
+  score += violates(() => { barrel.fill(7); }); // +1
+  score += violates(() => { new Leaky().fill(2); }); // +1
+
+  // A call on the class itself, not through the wider type, checks them too.
+  score += violates(() => { new Square(2).scaled(-1); }); // +1
+
+  let counts: Store<i32> = new Counts();
+  score += counts.put(0); // +0
+  score += violates(() => { counts.put(-1); }); // +1
+  return score - 1;
+}

@@ -1709,27 +1709,30 @@ preconditions run then: a call with arguments that break one returns
 an iterator, and the first `next()`, or the `for`-in that drives it,
 throws.
 
-A method without a body (an interface method, or an `abstract` or
-`declare` method) may have `static` clauses. Its conditions are checked
-as a body's are, with `this` the interface or the class:
+An interface method or an `abstract` method may have clauses, though it
+has no body. Their conditions are checked as a body's are, with `this`
+the interface or the class:
 
 ```zena
 interface Shape {
   sides: i32 { get; }
   scaled(by: f64): f64
-    static requires (by > 0.0)
-    static ensures (result >= 0.0 && this.sides > 0);
+    requires (by > 0.0)
+    ensures (result >= 0.0 && this.sides > 0);
 }
 ```
 
-An unmarked or `debug` clause there is not supported yet: it would run
-in each body that implements the method, and the compiler does not put
-it there yet.
+A `declare` method may have only `static` clauses: its body is the
+host's, so nothing would run the others.
 
 A method that overrides another, or implements an interface's method,
-takes on that method's clauses. It may add `ensures` clauses of its
-own, and may not add `requires` clauses, whether or not the method it
-overrides has any:
+takes on that method's clauses, and runs them with its own: the
+`requires` clauses on entry, and the `ensures` clauses where it
+returns, after its own. Their parameters stand for its own in the same
+position, and in an interface's clause `this` is the receiver as a
+value of the interface. It may add `ensures` clauses of its own, and
+may not add `requires` clauses, whether or not the method it overrides
+has any:
 
 ```zena
 class Square implements Shape {
@@ -1742,8 +1745,9 @@ class Square implements Shape {
 ```
 
 A caller that holds a `Shape` has met `Shape`'s preconditions and no
-others. The clauses a method takes on are not checked in its body yet,
-and `zena verify` does not read them yet.
+others. A class that implements an interface's method with one it
+inherits from a superclass that does not implement the interface does
+not check the interface's clauses yet (#1533).
 
 #### Loop invariants: `invariant`
 

@@ -17,6 +17,7 @@ import { growable } from 'zena:core';
 import { WasmFunction } from '../lib/codegen/wasm-module.zena';
 import {
   BinaryExpression, ContractClause, ContractKind, ContractMode, MethodSignature,
+  contractFailureMessage,
 } from '../lib/ast.zena';
 import { Program, CompilationUnit } from '../lib/program.zena';
 import { makeStdlibCompiler, PlainHost, errorDiagnostics, stdlibRoot } from './test-utils.zena';
@@ -762,6 +763,16 @@ function blocksNaming(body: IrBody, name: String) {
 }
 
 /** `check`'s kind and mode, as `requires static`. */
+/** The clauses `body` checks, in order, by the messages their failures report. */
+function clauseMessages(body: IrBody) {
+  var line = '';
+  for (let check in sourcesOf(body).clauses) {
+    let message = contractFailureMessage(check.clause);
+    line = if (line.isEmpty) message else `${line}; ${message}`;
+  }
+  return line;
+}
+
 function describe(check: IrClauseCheck) {
   let kind = match (check.clause.kind) {
     case ContractKind.Requires: 'requires'
@@ -975,6 +986,71 @@ export function run(): i32 {
         'the old value is read after the requires checks');
     isTrue(sources.olds[0].value < sources.clauses[3].first,
         'the old value is read before the body');
+  });
+
+  test('an override checks the clauses it takes on', async () => {
+    let collector = await lowered(`
+export interface Shape {
+  sides: i32 { get; }
+
+  scaled(by: i32): i32
+    requires (by > 0)
+    ensures (result >= 0 && this.sides > 0);
+}
+
+export abstract class Tank {
+  var level: i32 = 0;
+
+  abstract fill(amount: i32): i32
+    static requires (amount > 0)
+    static ensures (result == this.level);
+}
+
+export class Square implements Shape {
+  sides: i32 {
+    get {
+      return 4;
+    }
+  }
+
+  scaled(by: i32): i32 ensures (result == by * 4) {
+    return by * 4;
+  }
+}
+
+export class Barrel extends Tank {
+  fill(amount: i32): i32 {
+    this.level += amount;
+    return this.level;
+  }
+}
+
+export function run(): i32 {
+  let shape: Shape = new Square();
+  let tank: Tank = new Barrel();
+  return shape.scaled(1) + tank.fill(1);
+}
+`);
+    // The interface's `requires` on entry, with its `by` bound to the
+    // method's; at the return, the method's own `ensures` and then the
+    // interface's, whose `this` is the receiver as a `Shape`.
+    let scaled = collector.onlyMethod('scaled');
+    let scaledChecks = clauseMessages(scaled);
+    equal(scaledChecks, 'requires (by > 0) does not hold; ' +
+        'ensures (result == by * 4) does not hold; ' +
+        'ensures (result >= 0 && this.sides > 0) does not hold', scaledChecks);
+    let reads = joined(interfaceCallsOf(scaled));
+    equal(reads, 'call Shape.get#sides', reads);
+    // An abstract method's `static` clauses, in the verifier's compile.
+    let fill = collector.onlyMethod('fill');
+    let fillChecks = clauseMessages(fill);
+    equal(fillChecks, 'static requires (amount > 0) does not hold; ' +
+        'static ensures (result == this.level) does not hold', fillChecks);
+    for (let body in [scaled, fill]) {
+      for (let check in sourcesOf(body).clauses) {
+        expectCheckShape(body, check);
+      }
+    }
   });
 
   test('a condition that branches is a region with one entry', async () => {

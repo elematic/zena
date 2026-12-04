@@ -9,17 +9,17 @@ import {
   ownershipHandleOf, OwnershipHandle, soleNonNullMember,
 } from '../../types.zena';
 import {
-  Node, ClassDeclaration, InterfaceDeclaration, MixinDeclaration, MethodDefinition, AccessorDeclaration, FieldDefinition, VariableDeclaration, FunctionDeclaration, DeclareFunction, ImportDeclaration, IdentifierPattern, FunctionExpression, SealedVariant, SourceLocation, Module, Identifier, SymbolPropertyName, MemberExpression, CallExpression, ExportAllDeclaration, ExportFromDeclaration, IdGenerator, ShieldedStatement, TryExpression,
+  Node, ClassDeclaration, InterfaceDeclaration, MixinDeclaration, MethodDefinition, AccessorDeclaration, FieldDefinition, VariableDeclaration, FunctionDeclaration, DeclareFunction, ImportDeclaration, IdentifierPattern, FunctionExpression, SealedVariant, SourceLocation, Module, Identifier, SymbolPropertyName, MemberExpression, CallExpression, ExportAllDeclaration, ExportFromDeclaration, IdGenerator, ShieldedStatement, TryExpression, MethodSignature, ContractClause,
 } from '../../ast.zena';
 import { capturedInCell } from '../../analysis/capture.zena';
 import { Set, HashMap, HashSet } from 'zena:collections';
 
 import { StringBuilder, growable } from 'zena:core';
 import {
-  getClassKey, getInterfaceKey, getClassMethodKey, getClassInterfaceKey, getClassInterfaceVTableName, getClassVTableName, getClassSingletonName, getInterfaceTrampolineName, getSignatureKey, collectMixinMembers, mixinScopeOfMember, mixinModelOfMember, getClassPrivateFieldKey, MixinKey, getFunctionAdaptationKey, ClassKey, ClassMethodKey, getTypeUniqueKey, getClosureSpecializationKey, isConcrete, getSpecializedName, containsErasedType, InterfaceKey, getMemberRootClass,
+  getClassKey, getInterfaceKey, getClassMethodKey, getClassInterfaceKey, getClassInterfaceVTableName, getClassVTableName, getClassSingletonName, getInterfaceTrampolineName, getSignatureKey, collectMixinMembers, mixinScopeOfMember, mixinModelOfMember, getClassPrivateFieldKey, MixinKey, getFunctionAdaptationKey, ClassKey, ClassMethodKey, getTypeUniqueKey, getClosureSpecializationKey, isConcrete, getSpecializedName, containsErasedType, InterfaceKey, getMemberRootClass, declaringInterfaceOf,
 } from '../codegen-utils.zena';
 import {
-  allClassMembers, classHasActiveMemberInCodegen, classMemberNodeIsActiveInCodegen, typeToValType, getClosureStruct, getInterfaceMemberSignature, interfaceMethodOverloads, pushInterfaceMethodSlots, interfaceSlotOverload, interfaceOverloadSignature, InterfaceSlotOverload, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClassTypeParameters, scopedFieldTypesAt, getInterfaceTypeParameters, getCellStruct, substituteTypeParamsInClassContext, getGenericInterfaceMemberSignature, getGenericInterfaceMethodType, substituteThisTypeInCodegen, getNonNullableType,
+  allClassMembers, classHasActiveMemberInCodegen, classMemberNodeIsActiveInCodegen, typeToValType, getClosureStruct, getInterfaceMemberSignature, interfaceMethodOverloads, pushInterfaceMethodSlots, interfaceSlotOverload, interfaceOverloadSignature, InterfaceSlotOverload, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClassTypeParameters, scopedFieldTypesAt, getInterfaceTypeParameters, getCellStruct, substituteTypeParamsInClassContext, getGenericInterfaceMemberSignature, getGenericInterfaceMethodType, substituteThisTypeInCodegen, getNonNullableType, findImplementedInterfaceType,
 } from '../type-mapping.zena';
 import { SymbolId, Symbol, noSymbolId } from '../../scope/symbol.zena';
 import {
@@ -5533,6 +5533,43 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
    * `Array.from<A>`'s body constructs an `Array<A>`, which at the
    * erasure is an `Array<anyref>` nothing ever instantiated.
    */
+  /**
+   * Walks the clauses a method of `classType` takes on from the methods
+   * it overrides or implements (`SemanticModel.inheritedContractsOf`),
+   * which lowering checks in its body. They belong to declarations that
+   * are never walked as a body of their own, so what their conditions
+   * call and the messages their checks report are reached here. In an
+   * interface's clauses `this` is a value of the interface, so the body
+   * packs its receiver as one.
+   */
+  #walkInheritedContracts(node: Node, model: SemanticModel,
+      classType: ClassType | null, resolveType: (t: Type) => Type): void {
+    if (!(node is MethodDefinition) || node.isStatic || node.isConstructor) {
+      return;
+    }
+    let sources = model.inheritedContractsOf(node);
+    if (sources == null) { return; }
+    for (let source in sources) {
+      var clauses: GrowableArray<ContractClause> | null = null;
+      if (source is MethodDefinition) {
+        clauses = source.contracts;
+      } else if (source is MethodSignature) {
+        clauses = source.contracts;
+        let declared = declaringInterfaceOf(model, source);
+        if (clauses != null && declared != null && classType != null) {
+          let implemented = findImplementedInterfaceType(this.wasm, classType, declared);
+          if (implemented != null) {
+            this.demandPackPair(classType, implemented);
+          }
+        }
+      }
+      if (clauses == null) { continue; }
+      for (let clause in clauses) {
+        this.visitor.discoverNodeTypes(clause, model, resolveType);
+      }
+    }
+  }
+
   #isMonomorphicStatic(mDef: MethodDefinition): boolean {
     if (!mDef.isStatic) { return false; }
     let tps = mDef.typeParameters;
@@ -5810,6 +5847,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
                   } else {
                     visitor.registerInstantiations(node, model, decResolver, ct);
                   }
+                  this.#walkInheritedContracts(node, model, classType, decResolver);
                   if (let (true, deps) = model.nodeDependencies.get(nodeId)) {
                     this.#traverseDependenciesFor(deps, model, classType, refTypeArgs, node, decInt);
                   }
@@ -5908,6 +5946,7 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
                   visitor.registerLiterals(node);
                   visitor.registerInstantiations(node, model, resolver, classType);
                 }
+                this.#walkInheritedContracts(node, model, classType, resolver);
               }
               if (decoratorInts.length == 0 && node is MethodDefinition && ref.classType != null && !refClassIsErasure) {
                 let ct = ref.classType as ClassType;

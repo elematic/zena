@@ -45,7 +45,10 @@ graph TD
   any other body gets the full `discoverNodeTypes` walk. The records
   name symbols only: they hold no instantiations, string literals or
   interface members. So a new fact RTA collects from nodes has to be
-  collected in both walks, as `noteInterfaceDispatch` is.
+  collected in both walks, as `noteInterfaceDispatch` is. A method's
+  body also runs the contract clauses it takes on from the methods it
+  overrides or implements, which belong to declarations no walk visits
+  as a body; `#walkInheritedContracts` walks them with it.
 - **`registerInstantiations` visits a body's sites, not its nodes.** A
   body is walked once for each specialization that reaches it, about
   seven times on average in the compiler's own compile, and two nodes

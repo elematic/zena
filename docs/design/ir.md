@@ -501,7 +501,11 @@ so `yield_` and `await_` are still there. Nothing is emitted.
   block every return reaches (its parameters are the returned values),
   and an `invariant` one at its loop's header. An ordinary build lowers
   only the clauses it runs, the same instructions, so nothing has to be
-  removed from its bodies.
+  removed from its bodies. A method's checks include the clauses it
+  takes on from the methods it overrides or implements, whose clause
+  nodes belong to those declarations: their `requires` after its own,
+  their `ensures` after its own (contracts.md, "Methods without a
+  body").
 - `olds`: each `old(e)` value an `ensures` clause reads, made on entry,
   after the `requires` checks (`IrOldValue`). At a call, the verifier
   evaluates the callee's `requires` checks with the call's arguments as

@@ -495,11 +495,11 @@ function search(items: FixedArray<i32>, target: i32): i32
 }
 ```
 
-A method without a body (an `interface` method, or an `abstract` or `declare`
-one) may have `static` clauses; unmarked and `debug` ones are not yet supported
-there. A method that overrides or implements another takes on its clauses, may
-add `ensures` clauses, and may not add `requires` clauses. `ensures` is not yet
-supported on `inline` record returns. See [Contracts](/reference/contracts/).
+An `interface` method or an `abstract` one may have clauses; a `declare` one
+only `static` clauses. A method that overrides or implements another takes on
+its clauses and checks them with its own, may add `ensures` clauses, and may not
+add `requires` clauses. `ensures` is not yet supported on `inline` record
+returns. See [Contracts](/reference/contracts/).
 
 ### Multi-Value Returns
 
