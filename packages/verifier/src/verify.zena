@@ -54,10 +54,12 @@ export final class ClauseResult {
   /** With `NotProved`: the function's parameters, and its result when there is one. */
   example: GrowableArray<ExampleValue>;
   /**
-   * Whether the verifier knew everything the failure depends on. When it
-   * did, the example is a real failure: calling the function with those
-   * arguments breaks the clause. When it did not, the example may rest on
-   * a value the body could never produce.
+   * Whether the failure depends on nothing the verifier does not know.
+   * When it does not, the example is a real failure: a call of the
+   * function with those arguments that gets to the check breaks the
+   * clause, whatever the objects it is handed hold and whatever its
+   * calls return. When it does, the example may rest on a value no run
+   * could have.
    */
   isExact: boolean;
   /** With `NotProved`: where the clause fails. `AtCheck` for every clause but a loop's invariant. */
@@ -182,14 +184,18 @@ export final class ClauseResult {
         'The verifier does not know whether the loop gets there.';
     }
     let place = if (this.stage == Stage.OnEntry) ' when the loop is entered' else '';
+    if (this.isExact) {
+      // With no argument to name, the failure is every run's: nothing
+      // the function is handed and nothing it calls can avoid it.
+      let how = if (values.isEmpty) 'always fails' else 'fails';
+      let given = if (values.isEmpty) '' else ` for ${values}`;
+      return `${subject} is not proved. It ${how}${place}${given}${result}.`;
+    }
     let detail = if (values.isEmpty) {
       `can fail${place}${result}`
     } else {
       `fails${place} for ${values}${result}`
     };
-    if (this.isExact) {
-      return `${subject} is not proved. It ${detail}.`;
-    }
     return `${subject} is not proved. The verifier does not know what a field holds when the ` +
       'function is called, what a call returns or writes, or what a loop leaves in its ' +
       `variables, and with those unknown it ${detail}.`;
@@ -420,16 +426,67 @@ export final class Verifier implements LoweredBodySink {
         turnStart.push(new ExampleValue(named.name, value));
       }
     }
-    // The example is a real run when the question is about the
-    // function's arguments and nothing the translation did not know.
-    // A clause's mark is not an unknown of the run: with it true or
-    // false, the values are ones the body computes.
-    var isExact = true;
-    for (let variable in terms.variablesIn(failed.fails)) {
-      if (!translation.arguments.contains(variable) && !marks.contains(variable)) {
-        isExact = false;
+    let isExact = this.#isReal(failed, translation, solver, supposed, marks);
+    return new ClauseResult(name, check.clause, verdict, example, isExact, failed.stage, turnStart);
+  }
+
+  /**
+   * Whether the failure the solver just found for `question` is one of
+   * a real run: the function, called with the example's arguments,
+   * breaks the clause if it gets to the check.
+   *
+   * It is when the question is about the arguments and nothing else.
+   * Otherwise the solver also chose values for what the translation
+   * does not know, such as a field of an object the function was handed
+   * or the result of a call, and a run may never see those values. So
+   * the solver is asked a second question, with the arguments held at
+   * the example's values: can any values of the unknowns avoid the
+   * failure? Only values a run could have count, which is what the
+   * question's `granted` says of them. With no answer, every run with
+   * these arguments fails as the example does.
+   *
+   * A clause's mark is not an unknown of the run and is held too: with
+   * it true or false, the values are ones the body computes.
+   */
+  #isReal(
+    question: Question,
+    translation: Translation,
+    solver: SmtSolver,
+    supposed: GrowableArray<Term>,
+    marks: GrowableArray<Term>,
+  ): boolean {
+    let terms = translation.terms;
+    let asked = new GrowableArray<Term>();
+    var hasUnknowns = false;
+    for (let variable in terms.variablesIn(question.fails)) {
+      if (translation.arguments.contains(variable)) {
+        let value = terms.bitVectorConstant(solver.value(variable), terms.width(variable));
+        asked.push(terms.equal(variable, value));
+      } else if (marks.contains(variable)) {
+        asked.push(if (solver.isTrue(variable)) variable else terms.not(variable));
+      } else {
+        hasUnknowns = true;
       }
     }
-    return new ClauseResult(name, check.clause, verdict, example, isExact, failed.stage, turnStart);
+    if (!hasUnknowns) {
+      return true;
+    }
+    // The second question means something only if what is granted can
+    // be true with these arguments. The values just found make it so,
+    // since each fact is also on the path it belongs to. Were they not
+    // to, "no values avoid the failure" could mean "no values at all".
+    if (!solver.isTrue(question.granted)) {
+      return false;
+    }
+    for (let term in supposed) {
+      asked.push(term);
+    }
+    asked.push(question.granted);
+    asked.push(terms.not(question.fails));
+    let assumptions = new FixedArray<Term>(asked.length, question.granted);
+    for (let index in 0..asked.length) {
+      assumptions[index] = asked[index];
+    }
+    return solver.check(assumptions, this.conflictBudget) == Answer.Unsatisfiable;
   }
 }

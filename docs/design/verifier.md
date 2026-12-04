@@ -105,7 +105,12 @@ program stops there for those arguments, or would in a build that runs
 the clause. That is a fault in the program whatever the clause's
 marker. A failure the verifier can only show by giving a value to
 something it does not know, such as a call's result, is not one: the
-clause is then simply not proved.
+clause is then simply not proved. So after it finds a failure it asks
+whether, with the same arguments, any values of what it does not know
+would avoid it. When none would, the failure is every run's with those
+arguments, and is a fault. That covers a function that misuses an
+object it made itself, where what the object holds is known from its
+constructor and from what the calls on it ensure.
 
 ## Assumptions
 

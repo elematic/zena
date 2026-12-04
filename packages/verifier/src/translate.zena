@@ -85,8 +85,18 @@ export final class Question {
    * example of a failure shows. Empty otherwise.
    */
   turnStart: GrowableArray<Term>;
+  /**
+   * What is true of the unknowns in every run that gets as far as the
+   * question: an object made on the way is new and holds what it was
+   * made with, and a call that returned kept what it ensures. `fails`
+   * has these on its own paths already. They are kept apart for the
+   * second question a failure gets, which asks whether any values of the
+   * unknowns avoid it: those values have to be ones a run could have
+   * (`Translator.#grant`).
+   */
+  granted: Term;
 
-  new(this.stage, this.fails, this.turnStart);
+  new(this.stage, this.fails, this.turnStart, this.granted);
 }
 
 /**
@@ -462,8 +472,10 @@ final class InvariantCheck {
   holds: Term;
   /** The questions of the clause's `ClauseCheck`, to fill. */
   questions: GrowableArray<Question>;
+  /** What was granted when the walk reached the check (`Question.granted`). */
+  granted: Term;
 
-  new(this.clause, this.header, this.reached, this.holds, this.questions);
+  new(this.clause, this.header, this.reached, this.holds, this.questions, this.granted);
 }
 
 final class Translator {
@@ -544,6 +556,8 @@ final class Translator {
   #invariants = new GrowableArray<InvariantCheck>();
   /** The block being translated. */
   var #block = 0;
+  /** What has been granted so far in the walk (`#grant`). */
+  var #granted: Term;
 
   new(
     body: IrBody,
@@ -560,7 +574,33 @@ final class Translator {
       #isFailure = new FixedArray<boolean>(body.blocks.length, false),
       #isLoopHeader = new FixedArray<boolean>(body.blocks.length, false),
       #definingBlock = new FixedArray<i32>(body.instCount(), 0),
-      #sites = new Sites(body);
+      #sites = new Sites(body),
+      #granted = this.#terms.booleanConstant(true);
+
+  /**
+   * `reached` narrowed by `fact`, where `fact` is true of every run that
+   * gets past the point `reached` is the formula of: no run goes on from
+   * there with it false. That an object just made is new is such a fact,
+   * and that a call which returned kept what it ensures.
+   *
+   * A fact is also kept in `#granted`, as "a run that got here has it".
+   * A question takes the facts granted before it (`Question.granted`),
+   * and never one granted later: what a call ensures is true of the runs
+   * that get past the call, and a check before the call is reached by
+   * runs in which the call then throws. The walk translates a block
+   * after every block that can run before it in a turn, so "granted so
+   * far" holds every fact of the path to a question, and the others are
+   * about points the path does not pass, where `reached` is false.
+   *
+   * What narrows a path because the run would otherwise have stopped is
+   * not granted: a divisor that was not zero, a condition the program
+   * checked. Whether a run gets past those is what a question asks.
+   */
+  #grant(reached: Term, fact: Term): Term {
+    let terms = this.#terms;
+    this.#granted = terms.and(this.#granted, terms.implies(reached, fact));
+    return terms.and(reached, fact);
+  }
 
   /** The formulas of the clause check whose `br_if` is `check`, when the walk reached it. */
   formulaOf(check: i32): inline (true, ClauseFormula) | (false, _) {
@@ -876,12 +916,19 @@ final class Translator {
       this.#result.checks.push(new ClauseCheck(clause, questions, established));
       if (clause.kind == ContractKind.Ensures) {
         questions.push(
-          new Question(Stage.AtCheck, terms.and(reached, terms.not(holds)), new GrowableArray<Term>())
+          new Question(
+            Stage.AtCheck,
+            terms.and(reached, terms.not(holds)),
+            new GrowableArray<Term>(),
+            this.#granted,
+          )
         );
       } else {
         // An invariant gets its questions when the loop's edges are all
         // known.
-        this.#invariants.push(new InvariantCheck(clause, record.header, reached, holds, questions));
+        this.#invariants.push(
+          new InvariantCheck(clause, record.header, reached, holds, questions, this.#granted)
+        );
       }
       this.#addEdge(
         passing.target,
@@ -1307,7 +1354,7 @@ final class Translator {
         // No edge comes back to the header, as in a loop whose body
         // always leaves it. Its parameters are then the entry edge's
         // arguments, and the check is asked about like any other.
-        check.questions.push(new Question(Stage.AtCheck, fails, none));
+        check.questions.push(new Question(Stage.AtCheck, fails, none, check.granted));
         continue;
       }
       let loop = this.#loopOf(check.header);
@@ -1316,13 +1363,19 @@ final class Translator {
       // the program checks them, and then the edge's formula says so.
       let held = terms.implies(check.reached, check.holds);
       let conditions = this.#edgeConditions[loop.header];
+      // What was granted when the walk reached the check is true of the
+      // turn the edge's formula is about, so it is granted as it stands.
+      // The facts of the rest of that turn, which the walk got to after
+      // the check, are left out. That grants less than could be.
       for (var edge = 0; edge < conditions.length; edge += 1) {
         let failsAfter = terms.and(conditions[edge], this.#afterEdge(fails, loop, edge));
         if (edge < loop.entryEdgeCount) {
-          check.questions.push(new Question(Stage.OnEntry, failsAfter, none));
+          check.questions.push(new Question(Stage.OnEntry, failsAfter, none, check.granted));
         } else {
           check.questions.push(
-            new Question(Stage.AfterTurn, terms.and(held, failsAfter), loop.variables)
+            new Question(
+              Stage.AfterTurn, terms.and(held, failsAfter), loop.variables, check.granted
+            )
           );
         }
       }
@@ -1426,6 +1479,10 @@ final class Translator {
     if (callee == null) {
       return reached;
     }
+    // A question about the callee's `requires` is asked of the runs
+    // that get to the call, and nothing this call grants is true of
+    // those.
+    let grantedBefore = this.#granted;
     // What the call's return is known by before any clause is read.
     let returned = this.#constructed(inst, callee, reached);
     // A call's operands are `[count, argument…]`.
@@ -1441,7 +1498,7 @@ final class Translator {
       sources.nodes[inst]?.loc ?? null
     };
     return this.#readClauses(
-      inst, callee, arguments, inst, callSite, heapBefore, reached, returned, true
+      inst, callee, arguments, inst, callSite, heapBefore, reached, returned, true, grantedBefore
     );
   }
 
@@ -1467,6 +1524,7 @@ final class Translator {
       reached,
       reached,
       false,
+      this.#granted,
     );
   }
 
@@ -1478,7 +1536,8 @@ final class Translator {
    * Each `requires` becomes a check of this body with a question at the
    * call, reached by `reached`. Returns `returned`, the formula for a
    * call that returned, with what the clauses allow to be supposed past
-   * the call when `supposes`.
+   * the call when `supposes`. `grantedBefore` is what was granted when
+   * the walk reached the call.
    */
   #readClauses(
     at: i32,
@@ -1490,6 +1549,7 @@ final class Translator {
     reached: Term,
     returned: Term,
     supposes: boolean,
+    grantedBefore: Term,
   ): Term {
     let body = this.#body;
     let terms = this.#terms;
@@ -1565,6 +1625,7 @@ final class Translator {
               Stage.AtCall,
               terms.and(reached, terms.and(formula.reached, terms.not(formula.holds))),
               new GrowableArray<Term>(),
+              grantedBefore,
             )
           );
           this.#result.checks.push(
@@ -1579,7 +1640,9 @@ final class Translator {
         } else if (
           supposes && clause.kind == ContractKind.Ensures && clause.mode != ContractMode.Debug
         ) {
-          after = terms.and(after, formula.holds);
+          // True of every call that returned, so granted. A `requires`
+          // above is not: a call it fails for does not return.
+          after = this.#grant(after, formula.holds);
         }
       }
     }
@@ -1626,7 +1689,7 @@ final class Translator {
       if (let (true, number) = this.#fieldNumbers.get(field)) {
         let argument = body.extra[start + 1 + index];
         if (termWidth(body.resultType(argument)) == termWidth(field.type)) {
-          after = terms.and(
+          after = this.#grant(
             after, terms.equal(terms.select(this.#heap[number], object), this.#termOf(argument))
           );
         }
@@ -1901,13 +1964,13 @@ final class Translator {
       older.push(value);
     }
     let object = this.#referenceOf(inst);
-    var after = terms.and(reached, terms.distinct(object, this.#noObject()));
+    var isNew = terms.distinct(object, this.#noObject());
     for (let other in older) {
       if (other != object) {
-        after = terms.and(after, terms.distinct(object, other));
+        isNew = terms.and(isNew, terms.distinct(object, other));
       }
     }
-    return after;
+    return this.#grant(reached, isNew);
   }
 
   /**
@@ -1944,7 +2007,7 @@ final class Translator {
             this.#unknownArray(number, this.#block)
           };
         } else if (fits) {
-          after = terms.and(
+          after = this.#grant(
             after, terms.equal(terms.select(this.#heap[number], object), this.#termOf(argument))
           );
         }

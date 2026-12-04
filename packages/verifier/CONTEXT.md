@@ -95,6 +95,64 @@ proved are asked about again while a round proves one. Nothing is
 circular in that: a clause joins the supposed ones only after its own
 proof, which used only clauses proved before it.
 
+## When a failure is a real one
+
+A question with an answer gives values that break the clause. Those
+are the function's integer arguments, and often also values of things
+the translation does not know: a field of an object the function was
+handed, a call's result, which edge a cast took. A run may never see
+the second kind, so the answer by itself shows nothing.
+
+`Verifier.#isReal` asks a second question. With the arguments held at
+the answer's values, can any values of the unknowns avoid the failure?
+With no answer to that, every run with those arguments that gets to
+the check fails there, and the result is exact (`ClauseResult.isExact`,
+`canFail`). A question about the arguments alone needs no second one.
+
+The unknowns of the second question have to be ones a run could have.
+`Translator.#grant` keeps what is true of them in every run that gets
+past a point, and each question takes what was granted before it
+(`Question.granted`):
+
+- an object just made is not null and is none of the older references
+  (`#madeNew`);
+- its fields hold what it was made with, where the translation
+  supposes that (`#translateAllocation`, `#constructed`);
+- a call that returned kept each `ensures` the translation supposes
+  (`#readClauses`).
+
+What it rests on:
+
+- **Only facts no run goes on without are granted.** A condition that
+  narrows a path because the run would otherwise have stopped is not
+  one: a divisor that was not zero, a callee's unmarked `requires`
+  past the call, an unmarked clause of the body past its check. Whether
+  a run gets past those is the question. Granting one would make "the
+  run stops earlier" read as "the clause fails".
+- **A question takes what was granted before it, never after.** What a
+  call ensures is true of the runs that get past the call. A check
+  before the call is reached by other runs too, the ones in which the
+  call then throws. The fixture's `stopsLater` is called a real failure
+  with the later facts granted, and is not one. The walk translates a
+  block after every block that can run before it in a turn, so "before
+  it in the walk" takes in every fact on a path to the question, and
+  the others are about points such a path does not pass, where their
+  `reached` is false. A question about a callee's `requires` takes what
+  was granted before the call's own facts.
+- **Each fact is also on its path** (`#grant` returns `reached` with
+  the fact). So the values of the first answer make what is granted
+  true, and the second question is not about an empty set of runs.
+  `#isReal` checks that on the answer and calls the failure not real
+  when it does not hold, as for an invariant's question, whose formula
+  is rewritten for an edge and whose facts are not.
+- **A clause's mark is held at the answer's value**, like an argument.
+  With it true the path supposes the clause, and a run in which the
+  clause is false is then no run of that path.
+- **"Gets to the check" is part of the claim.** The translation follows
+  a call as if it returns and does not model a cast that fails. A run
+  in which a callee throws before the check does not fail the clause.
+  That was so for a failure about the arguments alone too.
+
 ## How an open operation is read
 
 In a compile of libraries, lowering records each access and call that
@@ -332,8 +390,8 @@ Four things this rests on:
 - **Unknown means free.** Whatever the translation does not model has to
   be a new unknown, never a guess. A proof then holds whatever the
   unknown is. The cost is a clause reported as not proved. A report
-  knows to say so when the question it answered mentions a variable
-  that is not one of `Translation.arguments`.
+  says so unless the failure is the same whatever the unknowns are
+  ("When a failure is a real one").
 - **Exactly one edge out of a block is taken.** A branch the translation
   cannot read gets an unknown boolean per edge
   (`#translateUnknownBranch`). Giving both edges the block's own formula
