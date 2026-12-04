@@ -1,0 +1,1331 @@
+/**
+ * Standalone app component exercising low-level `VectorGraphic` (`pathSvg`,
+ * `pathCmds`, `currentColor`, `solidPaint`), decoded raster `Image` (`createImage`,
+ * `ImageFit.Contain/Cover/Fill/None`), and top-layer anchored `Overlay` tiers
+ * (`Drawer < Dialog < Popover < Menu < Toast < Tooltip`) with modal scrims and
+ * collision `flip`/`shift`.
+ */
+
+import {Option, none, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  Color,
+  Cursor,
+  FillRule,
+  FlexWrap,
+  Image,
+  ImageFit,
+  Justify,
+  LineCap,
+  LineJoin,
+  OverlayDismissReason,
+  OverlayHandle,
+  OverlaySpec,
+  OverlayTier,
+  Overflow,
+  Placement,
+  Position,
+  Rect,
+  Role,
+  Style,
+  TemplateInstance,
+  Text,
+  Vector,
+  VectorStroke,
+  View,
+  When,
+  backgroundProp,
+  borderColorProp,
+  closePath,
+  colorProperty,
+  createImage,
+  cubicTo,
+  currentColor,
+  dropImage,
+  flagAttribute,
+  full,
+  lineTo,
+  moveTo,
+  openOverlay,
+  pathCmds,
+  pathSvg,
+  prefersDark,
+  px,
+  quadTo,
+  rgb,
+  rgba,
+  runApp,
+  solidPaint,
+  textColorProp,
+  ui,
+  useProp,
+  vectorGraphic,
+  vectorLayer,
+} from 'zenafx-ui';
+
+let sampleEmblemPng: FixedArray<u8> = [
+  0x89 as u8,
+  0x50 as u8,
+  0x4e as u8,
+  0x47 as u8,
+  0x0d as u8,
+  0x0a as u8,
+  0x1a as u8,
+  0x0a as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x0d as u8,
+  0x49 as u8,
+  0x48 as u8,
+  0x44 as u8,
+  0x52 as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x10 as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x10 as u8,
+  0x08 as u8,
+  0x06 as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x1f as u8,
+  0xf3 as u8,
+  0xff as u8,
+  0x61 as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x01 as u8,
+  0xd3 as u8,
+  0x49 as u8,
+  0x44 as u8,
+  0x41 as u8,
+  0x54 as u8,
+  0x78 as u8,
+  0xda as u8,
+  0x9d as u8,
+  0xd3 as u8,
+  0xa1 as u8,
+  0x4d as u8,
+  0x2e as u8,
+  0x30 as u8,
+  0x14 as u8,
+  0x86 as u8,
+  0x61 as u8,
+  0x16 as u8,
+  0x62 as u8,
+  0x00 as u8,
+  0x06 as u8,
+  0x60 as u8,
+  0x00 as u8,
+  0x06 as u8,
+  0x60 as u8,
+  0x00 as u8,
+  0x34 as u8,
+  0x41 as u8,
+  0xa1 as u8,
+  0x28 as u8,
+  0xa6 as u8,
+  0x09 as u8,
+  0xe1 as u8,
+  0x37 as u8,
+  0xd4 as u8,
+  0x50 as u8,
+  0x4c as u8,
+  0x93 as u8,
+  0x1b as u8,
+  0x6a as u8,
+  0xa8 as u8,
+  0xa1 as u8,
+  0x98 as u8,
+  0x26 as u8,
+  0x84 as u8,
+  0x1a as u8,
+  0x6a as u8,
+  0x28 as u8,
+  0xe6 as u8,
+  0x4f as u8,
+  0x08 as u8,
+  0x35 as u8,
+  0xd4 as u8,
+  0x10 as u8,
+  0x24 as u8,
+  0x43 as u8,
+  0x9c as u8,
+  0xfb as u8,
+  0x36 as u8,
+  0x9c as u8,
+  0x05 as u8,
+  0xe0 as u8,
+  0x0c as u8,
+  0xf0 as u8,
+  0xe4 as u8,
+  0x15 as u8,
+  0xe7 as u8,
+  0xdb as u8,
+  0xd9 as u8,
+  0x35 as u8,
+  0xdf as u8,
+  0xb2 as u8,
+  0x67 as u8,
+  0xbe as u8,
+  0x64 as u8,
+  0xdf as u8,
+  0x7c as u8,
+  0xc8 as u8,
+  0x81 as u8,
+  0x79 as u8,
+  0x93 as u8,
+  0x43 as u8,
+  0xf3 as u8,
+  0x2a as u8,
+  0x47 as u8,
+  0xe6 as u8,
+  0x59 as u8,
+  0x4e as u8,
+  0xcc as u8,
+  0xa3 as u8,
+  0x9c as u8,
+  0x99 as u8,
+  0x07 as u8,
+  0xb9 as u8,
+  0x34 as u8,
+  0x77 as u8,
+  0x72 as u8,
+  0x6d as u8,
+  0xfe as u8,
+  0xc9 as u8,
+  0xad as u8,
+  0xb9 as u8,
+  0x91 as u8,
+  0x7b as u8,
+  0x73 as u8,
+  0x25 as u8,
+  0x4f as u8,
+  0xe6 as u8,
+  0x42 as u8,
+  0x5e as u8,
+  0xcc as u8,
+  0xb9 as u8,
+  0xbc as u8,
+  0x9b as u8,
+  0x53 as u8,
+  0xf9 as u8,
+  0x34 as u8,
+  0xc7 as u8,
+  0xb2 as u8,
+  0xb3 as u8,
+  0x6b as u8,
+  0x01 as u8,
+  0x2c as u8,
+  0x80 as u8,
+  0x05 as u8,
+  0xb0 as u8,
+  0x00 as u8,
+  0x16 as u8,
+  0xc0 as u8,
+  0x02 as u8,
+  0x58 as u8,
+  0x00 as u8,
+  0x0b as u8,
+  0x60 as u8,
+  0x01 as u8,
+  0x2c as u8,
+  0x80 as u8,
+  0x05 as u8,
+  0xb0 as u8,
+  0x00 as u8,
+  0x16 as u8,
+  0xc0 as u8,
+  0x02 as u8,
+  0x58 as u8,
+  0x00 as u8,
+  0xbb as u8,
+  0x80 as u8,
+  0x0d as u8,
+  0xc0 as u8,
+  0xe6 as u8,
+  0x4b as u8,
+  0x7e as u8,
+  0x7b as u8,
+  0xef as u8,
+  0x1b as u8,
+  0x80 as u8,
+  0xcd as u8,
+  0x02 as u8,
+  0x1c as u8,
+  0x80 as u8,
+  0xfb as u8,
+  0x01 as u8,
+  0x0e as u8,
+  0x1c as u8,
+  0x05 as u8,
+  0x8e as u8,
+  0x02 as u8,
+  0x47 as u8,
+  0x81 as u8,
+  0xa3 as u8,
+  0xc0 as u8,
+  0x51 as u8,
+  0xe0 as u8,
+  0x28 as u8,
+  0x70 as u8,
+  0x14 as u8,
+  0x38 as u8,
+  0x0a as u8,
+  0x1c as u8,
+  0x05 as u8,
+  0xee as u8,
+  0xe2 as u8,
+  0x07 as u8,
+  0x70 as u8,
+  0x00 as u8,
+  0x6e as u8,
+  0x01 as u8,
+  0x1e as u8,
+  0xc0 as u8,
+  0x2b as u8,
+  0xe0 as u8,
+  0x01 as u8,
+  0x3c as u8,
+  0x80 as u8,
+  0x07 as u8,
+  0xf0 as u8,
+  0x00 as u8,
+  0x1e as u8,
+  0xc0 as u8,
+  0x03 as u8,
+  0x78 as u8,
+  0x00 as u8,
+  0x0f as u8,
+  0xe0 as u8,
+  0x01 as u8,
+  0xbc as u8,
+  0x02 as u8,
+  0x1e as u8,
+  0xc0 as u8,
+  0x2f as u8,
+  0x20 as u8,
+  0x00 as u8,
+  0x04 as u8,
+  0x05 as u8,
+  0x02 as u8,
+  0x40 as u8,
+  0x00 as u8,
+  0x08 as u8,
+  0x00 as u8,
+  0x01 as u8,
+  0x20 as u8,
+  0x00 as u8,
+  0x04 as u8,
+  0x80 as u8,
+  0x00 as u8,
+  0x10 as u8,
+  0x00 as u8,
+  0x02 as u8,
+  0x40 as u8,
+  0x50 as u8,
+  0x20 as u8,
+  0x00 as u8,
+  0x84 as u8,
+  0x05 as u8,
+  0x44 as u8,
+  0x80 as u8,
+  0xa8 as u8,
+  0x40 as u8,
+  0x04 as u8,
+  0x88 as u8,
+  0x00 as u8,
+  0x11 as u8,
+  0x20 as u8,
+  0x02 as u8,
+  0x44 as u8,
+  0x80 as u8,
+  0x08 as u8,
+  0x10 as u8,
+  0x01 as u8,
+  0x22 as u8,
+  0x40 as u8,
+  0x04 as u8,
+  0x88 as u8,
+  0x0a as u8,
+  0x44 as u8,
+  0x80 as u8,
+  0xb8 as u8,
+  0x80 as u8,
+  0x04 as u8,
+  0x90 as u8,
+  0x14 as u8,
+  0x48 as u8,
+  0x00 as u8,
+  0x09 as u8,
+  0x20 as u8,
+  0x01 as u8,
+  0x24 as u8,
+  0x80 as u8,
+  0x04 as u8,
+  0x90 as u8,
+  0x00 as u8,
+  0x12 as u8,
+  0x40 as u8,
+  0x02 as u8,
+  0x48 as u8,
+  0x00 as u8,
+  0x49 as u8,
+  0x81 as u8,
+  0x04 as u8,
+  0x90 as u8,
+  0x16 as u8,
+  0x90 as u8,
+  0x01 as u8,
+  0xb2 as u8,
+  0x02 as u8,
+  0x19 as u8,
+  0x20 as u8,
+  0x03 as u8,
+  0x64 as u8,
+  0x80 as u8,
+  0x0c as u8,
+  0x90 as u8,
+  0x01 as u8,
+  0x32 as u8,
+  0x40 as u8,
+  0x06 as u8,
+  0xc8 as u8,
+  0x00 as u8,
+  0x19 as u8,
+  0x20 as u8,
+  0x2b as u8,
+  0x90 as u8,
+  0x01 as u8,
+  0xf2 as u8,
+  0x02 as u8,
+  0x0a as u8,
+  0x40 as u8,
+  0x51 as u8,
+  0xa0 as u8,
+  0x00 as u8,
+  0x14 as u8,
+  0x80 as u8,
+  0x02 as u8,
+  0x50 as u8,
+  0x00 as u8,
+  0x0a as u8,
+  0x40 as u8,
+  0x01 as u8,
+  0x28 as u8,
+  0x00 as u8,
+  0x05 as u8,
+  0xa0 as u8,
+  0x00 as u8,
+  0x14 as u8,
+  0x05 as u8,
+  0x0a as u8,
+  0x40 as u8,
+  0x59 as u8,
+  0x40 as u8,
+  0x05 as u8,
+  0xa8 as u8,
+  0x0a as u8,
+  0x54 as u8,
+  0x80 as u8,
+  0x0a as u8,
+  0x50 as u8,
+  0x01 as u8,
+  0x2a as u8,
+  0x40 as u8,
+  0x05 as u8,
+  0xa8 as u8,
+  0x00 as u8,
+  0x15 as u8,
+  0xa0 as u8,
+  0x02 as u8,
+  0x54 as u8,
+  0x80 as u8,
+  0xaa as u8,
+  0x40 as u8,
+  0x05 as u8,
+  0xa8 as u8,
+  0x0b as u8,
+  0x68 as u8,
+  0x00 as u8,
+  0x4d as u8,
+  0x81 as u8,
+  0x06 as u8,
+  0xd0 as u8,
+  0x00 as u8,
+  0x1a as u8,
+  0x40 as u8,
+  0x03 as u8,
+  0x68 as u8,
+  0x00 as u8,
+  0x0d as u8,
+  0xa0 as u8,
+  0x01 as u8,
+  0x34 as u8,
+  0x80 as u8,
+  0x06 as u8,
+  0xd0 as u8,
+  0x14 as u8,
+  0x68 as u8,
+  0x00 as u8,
+  0x6d as u8,
+  0x01 as u8,
+  0x1d as u8,
+  0xa0 as u8,
+  0x2b as u8,
+  0xd0 as u8,
+  0x01 as u8,
+  0x3a as u8,
+  0x40 as u8,
+  0x07 as u8,
+  0xe8 as u8,
+  0x00 as u8,
+  0x1d as u8,
+  0xa0 as u8,
+  0x03 as u8,
+  0x74 as u8,
+  0x80 as u8,
+  0x0e as u8,
+  0xd0 as u8,
+  0x01 as u8,
+  0xba as u8,
+  0x02 as u8,
+  0x1d as u8,
+  0xa0 as u8,
+  0x2f as u8,
+  0x60 as u8,
+  0x0b as u8,
+  0xb0 as u8,
+  0xfd as u8,
+  0xc3 as u8,
+  0x2b as u8,
+  0x6f as u8,
+  0x01 as u8,
+  0xb6 as u8,
+  0x0b as u8,
+  0x18 as u8,
+  0x00 as u8,
+  0x83 as u8,
+  0x31 as u8,
+  0x0d as u8,
+  0xc6 as u8,
+  0x34 as u8,
+  0x28 as u8,
+  0x18 as u8,
+  0x14 as u8,
+  0x0c as u8,
+  0x0a as u8,
+  0x06 as u8,
+  0x05 as u8,
+  0x83 as u8,
+  0x82 as u8,
+  0x41 as u8,
+  0xc1 as u8,
+  0xa0 as u8,
+  0x60 as u8,
+  0x50 as u8,
+  0x30 as u8,
+  0x28 as u8,
+  0x18 as u8,
+  0x8c as u8,
+  0x69 as u8,
+  0x30 as u8,
+  0xa6 as u8,
+  0x01 as u8,
+  0x30 as u8,
+  0x16 as u8,
+  0x30 as u8,
+  0x01 as u8,
+  0x26 as u8,
+  0xc0 as u8,
+  0x04 as u8,
+  0x98 as u8,
+  0x00 as u8,
+  0x13 as u8,
+  0x60 as u8,
+  0x02 as u8,
+  0x4c as u8,
+  0x80 as u8,
+  0x09 as u8,
+  0x30 as u8,
+  0x01 as u8,
+  0x26 as u8,
+  0xc0 as u8,
+  0x04 as u8,
+  0x98 as u8,
+  0x00 as u8,
+  0x13 as u8,
+  0x60 as u8,
+  0x02 as u8,
+  0x4c as u8,
+  0x80 as u8,
+  0x79 as u8,
+  0x2c as u8,
+  0xff as u8,
+  0x01 as u8,
+  0x7d as u8,
+  0xae as u8,
+  0x14 as u8,
+  0x4e as u8,
+  0xf4 as u8,
+  0x2f as u8,
+  0x2d as u8,
+  0xbf as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x00 as u8,
+  0x49 as u8,
+  0x45 as u8,
+  0x4e as u8,
+  0x44 as u8,
+  0xae as u8,
+  0x42 as u8,
+  0x60 as u8,
+  0x82 as u8
+];
+
+let pageBg = colorProperty('vec-page-bg', true);
+let cardBg = colorProperty('vec-card-bg', true);
+let wellBg = colorProperty('vec-well-bg', true);
+let hairline = colorProperty('vec-hairline', true);
+let inkPrimary = colorProperty('vec-ink-primary', true);
+let inkMuted = colorProperty('vec-ink-muted', true);
+let darkModeFlag = flagAttribute('vec-dark');
+
+let blue500 = rgb(0.18, 0.45, 0.94);
+let teal600 = rgb(0.06, 0.58, 0.52);
+let amber500 = rgb(0.92, 0.58, 0.10);
+let rose500 = rgb(0.88, 0.24, 0.34);
+let indigo500 = rgb(0.38, 0.34, 0.90);
+
+let rootStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { all: 18.0 },
+  gap: 12.0,
+  pageBg => rgb(0.96, 0.97, 0.98),
+  cardBg => rgb(1.0, 1.0, 1.0),
+  wellBg => rgb(0.92, 0.94, 0.96),
+  hairline => rgb(0.82, 0.85, 0.89),
+  inkPrimary => rgb(0.09, 0.11, 0.14),
+  inkMuted => rgb(0.36, 0.40, 0.48),
+
+  useProp(backgroundProp, pageBg)
+  When(
+    darkModeFlag
+  ) {
+    pageBg => rgb(0.08, 0.09, 0.11),
+    cardBg => rgb(0.12, 0.14, 0.17),
+    wellBg => rgb(0.16, 0.18, 0.22),
+    hairline => rgb(0.24, 0.27, 0.33),
+    inkPrimary => rgb(0.94, 0.95, 0.97),
+    inkMuted => rgb(0.66, 0.70, 0.77)
+  }
+  When(
+    prefersDark
+  ) {
+    pageBg => rgb(0.08, 0.09, 0.11),
+    cardBg => rgb(0.12, 0.14, 0.17),
+    wellBg => rgb(0.16, 0.18, 0.22),
+    hairline => rgb(0.24, 0.27, 0.33),
+    inkPrimary => rgb(0.94, 0.95, 0.97),
+    inkMuted => rgb(0.66, 0.70, 0.77)
+  }
+};
+
+let cardStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 10.0,
+  padding: { all: 14.0 },
+  borderWidth: 1.0,
+  cornerRadius: 10.0,
+
+  useProp(backgroundProp, cardBg)
+  useProp(borderColorProp, hairline)
+};
+
+let titleStyle = Style {
+  fontSize: 18.0,
+  fontWeight: 700,
+
+  useProp(textColorProp, inkPrimary)
+};
+
+let headingStyle = Style {
+  fontSize: 13.0,
+  fontWeight: 600,
+
+  useProp(textColorProp, inkPrimary)
+};
+
+let captionStyle = Style {
+  fontSize: 11.5,
+  fontWeight: 400,
+
+  useProp(textColorProp, inkMuted)
+};
+
+let fitBoxStyle = Style {
+  width: px(146.0),
+  height: px(72.0),
+  overflow: Overflow.Clip,
+  cornerRadius: 8.0,
+  borderWidth: 1.0,
+
+  useProp(backgroundProp, wellBg)
+  useProp(borderColorProp, hairline)
+};
+
+let overlayPanelStyle = Style {
+  padding: { all: 14.0 },
+  cornerRadius: 10.0,
+  borderWidth: 1.0,
+  borderColor: rgb(0.28, 0.34, 0.44),
+  background: rgb(1.0, 1.0, 1.0),
+  shadow: {
+    offsetX: 0.0,
+    offsetY: 8.0,
+    blur: 20.0,
+    spread: 0.0,
+    color: rgba(0.0, 0.0, 0.0, 0.22)
+  },
+  axis: Axis.Column,
+  gap: 8.0
+};
+
+let overlayDarkText = Style {
+  fontSize: 13.0,
+  fontWeight: 600,
+  color: rgb(0.09, 0.11, 0.14)
+};
+let overlayMutedText = Style { fontSize: 11.5, color: rgb(0.36, 0.40, 0.48) };
+
+let actionBtnStyle = Style {
+  padding: { x: 11.0, y: 6.0 },
+  cornerRadius: 6.0,
+  borderWidth: 1.0,
+  cursor: Cursor.Pointer,
+  unselectable: true,
+
+  useProp(backgroundProp, wellBg)
+  useProp(borderColorProp, hairline)
+};
+
+let actionLabelStyle = Style {
+  fontSize: 12.0,
+  fontWeight: 600,
+
+  useProp(textColorProp, inkPrimary)
+};
+
+final class AnchoredTriggerButton extends View {
+  #label: String;
+  #placement: Placement;
+  #tier: OverlayTier;
+  #panelTitle: String;
+  #panelDetail: String;
+  #onEvent: (msg: String) => void;
+  var #handle: OverlayHandle | null = null;
+
+  new(label: String, placement: Placement, tier: OverlayTier, panelTitle: String, panelDetail: String, onEvent: (msg: String) => void) : #label = label, #placement = placement, #tier = tier, #panelTitle = panelTitle, #panelDetail = panelDetail, #onEvent = onEvent, super() {}
+
+  #toggle(): void {
+    let existing = this.#handle;
+    if (existing != null) {
+      existing.close();
+      this.#handle = null;
+      this.#onEvent(`Closed ${this.#panelTitle}`);
+      return;
+    }
+    let content = @ui Box {
+      style: overlayPanelStyle,
+
+      Text(this.#panelTitle) { style: overlayDarkText }
+      Text(this.#panelDetail) { style: overlayMutedText }
+    };
+    this.#handle = this.showAnchoredOverlay(
+      content,
+      0 as u32,
+      this.#placement,
+      this.#tier,
+      8.0,
+      0.0,
+      true,
+      true,
+      false,
+      none,
+      true,
+      true,
+      (_reason) => {
+        this.#handle = null;
+        this.#onEvent(`Dismissed ${this.#panelTitle}`);
+      }
+    );
+    this.#onEvent(`Opened ${this.#panelTitle}`);
+  }
+
+  dispose(): void {
+    let h = this.#handle;
+    if (h != null) {
+      h.close();
+      this.#handle = null;
+    }
+    super.dispose();
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: actionBtnStyle,
+      role: Role.Button,
+      onDown: () => this.#toggle(),
+
+      Text(this.#label) { style: actionLabelStyle }
+    };
+  }
+}
+
+class VectorsOverlaysDemoPage extends View {
+  @signal var #dark: boolean = false;
+  @signal var #overlayStatus: String = 'Trigger overlays or inspect vector and ImageFit primitives.';
+
+  var #imageId: u32 = 0 as u32;
+  var #modalHandle: OverlayHandle | null = null;
+  var #drawerHandle: OverlayHandle | null = null;
+  var #toastHandle: OverlayHandle | null = null;
+  var #tooltipHandle: OverlayHandle | null = null;
+
+  new() : super() {}
+
+  #ensureImageId(): u32 {
+    if (this.#imageId == 0 as u32) {
+      if (let (true, id) = createImage(sampleEmblemPng)) {
+        this.#imageId = id;
+      }
+    }
+    return this.#imageId;
+  }
+
+  #toggleStyle(): Style {
+    return Style {
+      padding: { x: 12.0, y: 6.0 },
+      cornerRadius: 999.0,
+      borderWidth: 1.0,
+      cursor: Cursor.Pointer,
+      unselectable: true,
+      background: if (this.#dark) blue500 else rgb(1.0, 1.0, 1.0),
+      borderColor: if (this.#dark) blue500 else rgb(0.78, 0.82, 0.88)
+    };
+  }
+
+  #toggleTextStyle(): Style {
+    return Style {
+      fontSize: 12.0,
+      fontWeight: 600,
+      color: if (this.#dark) rgb(1.0, 1.0, 1.0) else rgb(0.12, 0.14, 0.18)
+    };
+  }
+
+  #openModal(): void {
+    this.#closeAllModalAndStacked();
+    let card = @ui Box {
+      style: Style {
+        width: full,
+        height: full,
+        justify: Justify.Center,
+        align: Align.Center
+      },
+
+      Box {
+        style: Style { width: px(320.0), ...overlayPanelStyle },
+
+        Text('Modal OverlayTier.Dialog') { style: overlayDarkText }
+        Text(
+          'Rendered with scrimColor and Escape / scrim outside dismissal.'
+        ) { style: overlayMutedText }
+        Box {
+          style: Style {
+            alignSelf: Align.End,
+            padding: { x: 12.0, y: 6.0 },
+            cornerRadius: 6.0,
+            background: blue500,
+            cursor: Cursor.Pointer
+          },
+          role: Role.Button,
+          onDown: () => {
+            let h = this.#modalHandle;
+            if (h != null) {
+              h.close();
+              this.#modalHandle = null;
+            }
+            this.#overlayStatus = 'Modal Dialog closed';
+          },
+
+          Text(
+            'Close Modal'
+          ) {
+            style: Style {
+              fontSize: 12.0,
+              fontWeight: 600,
+              color: rgb(1.0, 1.0, 1.0)
+            }
+          }
+        }
+      }
+    };
+    let spec = new OverlaySpec(
+      OverlayTier.Dialog,
+      none,
+      true,
+      some(rgba(0.0, 0.0, 0.0, 0.45)),
+      true,
+      true
+    );
+    this.#modalHandle = openOverlay(
+      card,
+      spec,
+      null,
+      (_r) => {
+        this.#modalHandle = null;
+        this.#overlayStatus = 'Modal Dialog dismissed';
+      }
+    );
+    this.#overlayStatus = 'Modal Dialog active';
+  }
+
+  #toggleStackedTiers(): void {
+    if (this.#drawerHandle != null
+      || this.#toastHandle != null
+      || this.#tooltipHandle != null) {
+      this.#closeAllModalAndStacked();
+      this.#overlayStatus = 'Cleared stacked overlay tiers';
+      return;
+    }
+
+    let drawerView = @ui Box {
+      style: Style {
+        width: full,
+        height: full,
+        justify: Justify.Center,
+        align: Align.Start,
+        padding: { left: 16.0 }
+      },
+
+      Box {
+        style: Style { width: px(210.0), ...overlayPanelStyle },
+
+        Text('Tier 1: Drawer') { style: overlayDarkText }
+        Text(
+          'Lowest overlay tier below Toast and Tooltip.'
+        ) { style: overlayMutedText }
+      }
+    };
+    this.#drawerHandle = openOverlay(
+      drawerView,
+      new OverlaySpec(OverlayTier.Drawer, none, false, none, true, true)
+    );
+
+    let toastView = @ui Box {
+      style: Style {
+        width: full,
+        height: full,
+        justify: Justify.End,
+        align: Align.End,
+        padding: { right: 20.0, bottom: 20.0 }
+      },
+
+      Box {
+        style: Style {
+          width: px(220.0),
+          ...overlayPanelStyle,
+          borderColor: teal600
+        },
+
+        Text('Tier 5: Toast') { style: overlayDarkText }
+        Text(
+          'Renders above Drawer/Dialog/Popover/Menu.'
+        ) { style: overlayMutedText }
+      }
+    };
+    this.#toastHandle = openOverlay(
+      toastView,
+      new OverlaySpec(OverlayTier.Toast, none, false, none, false, false)
+    );
+
+    let tipView = @ui Box {
+      style: Style {
+        width: full,
+        height: full,
+        justify: Justify.Start,
+        align: Align.Center,
+        padding: { top: 24.0 }
+      },
+
+      Box {
+        style: Style {
+          ...overlayPanelStyle,
+          background: rgb(0.11, 0.13, 0.17)
+        },
+
+        Text(
+          'Tier 6: Tooltip (Topmost)'
+        ) {
+          style: Style {
+            fontSize: 12.0,
+            fontWeight: 600,
+            color: rgb(1.0, 1.0, 1.0)
+          }
+        }
+      }
+    };
+    this.#tooltipHandle = openOverlay(
+      tipView,
+      new OverlaySpec(OverlayTier.Tooltip, none, false, none, false, false)
+    );
+    this.#overlayStatus = 'Stacked Drawer < Toast < Tooltip tiers';
+  }
+
+  #closeAllModalAndStacked(): void {
+    let m = this.#modalHandle;
+    if (m != null) {
+      m.close();
+      this.#modalHandle = null;
+    }
+    let d = this.#drawerHandle;
+    if (d != null) {
+      d.close();
+      this.#drawerHandle = null;
+    }
+    let t = this.#toastHandle;
+    if (t != null) {
+      t.close();
+      this.#toastHandle = null;
+    }
+    let tip = this.#tooltipHandle;
+    if (tip != null) {
+      tip.close();
+      this.#tooltipHandle = null;
+    }
+  }
+
+  dispose(): void {
+    this.#closeAllModalAndStacked();
+    if (this.#imageId != 0 as u32) {
+      dropImage(this.#imageId);
+      this.#imageId = 0 as u32;
+    }
+    super.dispose();
+  }
+
+  build(): TemplateInstance {
+    let imgId = this.#ensureImageId();
+    let proceduralWave = vectorGraphic(
+      new Rect(0.0, 0.0, 24.0, 24.0),
+      [
+        vectorLayer(
+          pathCmds(
+            [
+              moveTo(2.0, 16.0),
+              cubicTo(6.0, 4.0, 11.0, 4.0, 12.0, 12.0),
+              quadTo(15.0, 20.0, 22.0, 8.0)
+            ]
+          ),
+          none,
+          some(
+            new VectorStroke(
+              currentColor(1.0),
+              2.2,
+              LineCap.Round,
+              LineJoin.Round
+            )
+          )
+        )
+      ],
+      teal600
+    );
+
+    let multiColorBadge = vectorGraphic(
+      new Rect(0.0, 0.0, 24.0, 24.0),
+      [
+        vectorLayer(
+          pathSvg('M 12 2 L 21 7 V 17 L 12 22 L 3 17 V 7 Z'),
+          some(solidPaint(indigo500)),
+          none,
+          FillRule.NonZero
+        ),
+        vectorLayer(
+          pathSvg('M 12 6 L 17 12 L 12 18 L 7 12 Z'),
+          some(solidPaint(amber500)),
+          none,
+          FillRule.NonZero
+        ),
+        vectorLayer(
+          pathSvg('M 9.5 12 L 11.2 13.8 L 15 10'),
+          none,
+          some(
+            new VectorStroke(
+              solidPaint(rgb(1.0, 1.0, 1.0)),
+              1.9,
+              LineCap.Round,
+              LineJoin.Round
+            )
+          )
+        )
+      ]
+    );
+
+    let starSvg = 'M 12 2 L 15 8.5 L 22 9.3 L 17 14 L 18.2 21 L 12 17.6 L 5.8 21 L 7 14 L 2 9.3 L 9 8.5 Z';
+
+    return @ui Box {
+      style: rootStyle,
+      tags: $(if (this.#dark) [darkModeFlag] else []),
+
+      Box {
+        style: Style {
+          width: full,
+          axis: Axis.Row,
+          align: Align.Center,
+          justify: Justify.SpaceBetween
+        },
+
+        Box {
+          style: Style { axis: Axis.Column, gap: 2.0 },
+
+          Text(
+            'Vectors, ImageFit & Anchored Overlay Tiers'
+          ) { style: titleStyle }
+          Text(
+            'Low-level VectorGraphic (SVG + pathCmds + solidPaint), createImage ImageFit, and layered Overlays with flip/shift'
+          ) { style: captionStyle }
+        }
+        Box {
+          style: $(this.#toggleStyle()),
+          role: Role.Button,
+          onDown: () => {
+            this.#dark = !this.#dark;
+          },
+
+          Text(
+            $(if (this.#dark) 'Light Mode' else 'Dark Mode')
+          ) { style: $(this.#toggleTextStyle()) }
+        }
+      }
+      // 1. VectorGraphic specimens
+      Box {
+        style: cardStyle,
+
+        Text(
+          'VectorGraphic: SVG Paths, Procedural PathCmds, CurrentColor & Multi-Color Solid Layers'
+        ) { style: headingStyle }
+        Box {
+          style: Style {
+            width: full,
+            axis: Axis.Row,
+            align: Align.Center,
+            flexWrap: FlexWrap.Wrap,
+            gap: 18.0
+          },
+
+          Box {
+            style: Style { axis: Axis.Row, align: Align.Center, gap: 8.0 },
+
+            Vector {
+              svg: starSvg,
+              color: blue500,
+              style: Style { width: px(28.0), height: px(28.0) }
+            }
+            Text('CurrentColor (SVG)') { style: captionStyle }
+          }
+          Box {
+            style: Style { axis: Axis.Row, align: Align.Center, gap: 8.0 },
+
+            Vector {
+              graphic: proceduralWave,
+              color: teal600,
+              style: Style { width: px(32.0), height: px(32.0) }
+            }
+            Text('pathCmds (Cubic + Quad)') { style: captionStyle }
+          }
+          Box {
+            style: Style { axis: Axis.Row, align: Align.Center, gap: 8.0 },
+
+            Vector {
+              graphic: multiColorBadge,
+              style: Style { width: px(32.0), height: px(32.0) }
+            }
+            Text('Multi-Color Solid Layers') { style: captionStyle }
+          }
+        }
+      }
+      // 2. Decoded ImageFit modes
+      Box {
+        style: cardStyle,
+
+        Text(
+          $(`Decoded Raster ImageFit Modes (16x16 PNG id=${imgId} in 146x72 Frame)`)
+        ) { style: headingStyle }
+        Box {
+          style: Style {
+            width: full,
+            axis: Axis.Row,
+            align: Align.Start,
+            flexWrap: FlexWrap.Wrap,
+            gap: 14.0
+          },
+
+          Box {
+            style: Style { axis: Axis.Column, align: Align.Center, gap: 4.0 },
+
+            Box {
+              style: fitBoxStyle,
+
+              Image {
+                image: $(imgId),
+                fit: ImageFit.Contain,
+                cornerRadius: 8.0,
+                style: Style { width: full, height: full }
+              }
+            }
+            Text('ImageFit.Contain') { style: captionStyle }
+          }
+          Box {
+            style: Style { axis: Axis.Column, align: Align.Center, gap: 4.0 },
+
+            Box {
+              style: fitBoxStyle,
+
+              Image {
+                image: $(imgId),
+                fit: ImageFit.Cover,
+                cornerRadius: 8.0,
+                style: Style { width: full, height: full }
+              }
+            }
+            Text('ImageFit.Cover') { style: captionStyle }
+          }
+          Box {
+            style: Style { axis: Axis.Column, align: Align.Center, gap: 4.0 },
+
+            Box {
+              style: fitBoxStyle,
+
+              Image {
+                image: $(imgId),
+                fit: ImageFit.Fill,
+                cornerRadius: 8.0,
+                style: Style { width: full, height: full }
+              }
+            }
+            Text('ImageFit.Fill') { style: captionStyle }
+          }
+          Box {
+            style: Style { axis: Axis.Column, align: Align.Center, gap: 4.0 },
+
+            Box {
+              style: fitBoxStyle,
+
+              Image {
+                image: $(imgId),
+                fit: ImageFit.None,
+                cornerRadius: 8.0,
+                style: Style { width: full, height: full }
+              }
+            }
+            Text('ImageFit.None') { style: captionStyle }
+          }
+        }
+      }
+      // 3. Top-layer Overlays & Viewport Collision Flip/Shift
+      Box {
+        style: Style { ...cardStyle, grow: 1.0, justify: Justify.SpaceBetween },
+
+        Box {
+          style: Style { width: full, axis: Axis.Column, gap: 6.0 },
+
+          Box {
+            style: Style {
+              width: full,
+              axis: Axis.Row,
+              align: Align.Center,
+              justify: Justify.SpaceBetween
+            },
+
+            Text(
+              'Top-Layer Overlays, Modal Scrim & Collision Flip/Shift'
+            ) { style: headingStyle }
+            Text($(this.#overlayStatus)) { style: captionStyle }
+          }
+          Box {
+            style: Style {
+              width: full,
+              axis: Axis.Row,
+              align: Align.Center,
+              flexWrap: FlexWrap.Wrap,
+              gap: 10.0
+            },
+
+            AnchoredTriggerButton(
+              'Anchored Popover',
+              Placement.BottomStart,
+              OverlayTier.Popover,
+              'Popover Overlay',
+              'Anchored below trigger via OverlayAnchor.',
+              (msg) => {
+                this.#overlayStatus = msg;
+              }
+            )
+            Box {
+              style: actionBtnStyle,
+              role: Role.Button,
+              onDown: () => this.#openModal(),
+
+              Text('Modal Dialog + Scrim') { style: actionLabelStyle }
+            }
+            Box {
+              style: actionBtnStyle,
+              role: Role.Button,
+              onDown: () => this.#toggleStackedTiers(),
+
+              Text('Stack Drawer/Toast/Tooltip') { style: actionLabelStyle }
+            }
+          }
+        }
+        Box {
+          style: Style {
+            width: full,
+            axis: Axis.Row,
+            align: Align.End,
+            justify: Justify.End
+          },
+
+          AnchoredTriggerButton(
+            'Edge Flip/Shift Probe',
+            Placement.BottomStart,
+            OverlayTier.Menu,
+            'Flipped & Shifted Menu',
+            'Requests BottomStart near viewport bottom-right; host flips above and shifts inward.',
+            (msg) => {
+              this.#overlayStatus = msg;
+            }
+          )
+        }
+      }
+    };
+  }
+}
+
+export function main(): void {
+  runApp(new VectorsOverlaysDemoPage());
+}

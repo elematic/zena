@@ -1,0 +1,517 @@
+/**
+ * Standalone app component exercising low-level typography and rich-text
+ * primitives: `textDecoration` (`Underline`/`LineThrough`), `letterSpacing`,
+ * `WhiteSpace.NoWrap` + `TextOverflow.Ellipsis`, interactive inline `Flow`
+ * links, single-node `TextSpan` syntax runs, `RangeDecoration` pills/borders/
+ * solid/dashed/wavy underlines, and multi-caret `TextCaret` (`Bar`/`Block`/`Underline`).
+ */
+
+import {Option, none, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  CaretStyle,
+  Color,
+  Cursor,
+  DecorationLayer,
+  DecorationUnderline,
+  FlexWrap,
+  Flow,
+  Justify,
+  RangeDecoration,
+  Role,
+  Style,
+  TemplateInstance,
+  Text,
+  TextCaret,
+  TextDecoration,
+  TextOverflow,
+  TextSpan,
+  View,
+  When,
+  WhiteSpace,
+  backgroundProp,
+  borderColorProp,
+  colorProperty,
+  defaultFontMono,
+  flagAttribute,
+  full,
+  hovered,
+  prefersDark,
+  px,
+  rgb,
+  rgba,
+  runApp,
+  textColorProp,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+
+let pageBg = colorProperty('typo-page-bg', true);
+let cardBg = colorProperty('typo-card-bg', true);
+let wellBg = colorProperty('typo-well-bg', true);
+let hairline = colorProperty('typo-hairline', true);
+let inkPrimary = colorProperty('typo-ink-primary', true);
+let inkMuted = colorProperty('typo-ink-muted', true);
+let linkColor = colorProperty('typo-link', true);
+let darkModeFlag = flagAttribute('typo-dark');
+
+let blue500 = rgb(0.18, 0.45, 0.94);
+let teal600 = rgb(0.06, 0.56, 0.50);
+let amber600 = rgb(0.84, 0.50, 0.06);
+let rose500 = rgb(0.88, 0.24, 0.34);
+let purple600 = rgb(0.56, 0.28, 0.86);
+
+let rootStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { all: 18.0 },
+  gap: 12.0,
+  pageBg => rgb(0.96, 0.97, 0.98),
+  cardBg => rgb(1.0, 1.0, 1.0),
+  wellBg => rgb(0.93, 0.95, 0.97),
+  hairline => rgb(0.82, 0.85, 0.89),
+  inkPrimary => rgb(0.09, 0.11, 0.14),
+  inkMuted => rgb(0.36, 0.40, 0.48),
+  linkColor => rgb(0.12, 0.40, 0.86),
+
+  useProp(backgroundProp, pageBg)
+  When(
+    darkModeFlag
+  ) {
+    pageBg => rgb(0.08, 0.09, 0.11),
+    cardBg => rgb(0.12, 0.14, 0.17),
+    wellBg => rgb(0.16, 0.18, 0.22),
+    hairline => rgb(0.24, 0.27, 0.33),
+    inkPrimary => rgb(0.94, 0.95, 0.97),
+    inkMuted => rgb(0.66, 0.70, 0.77),
+    linkColor => rgb(0.42, 0.66, 0.98)
+  }
+  When(
+    prefersDark
+  ) {
+    pageBg => rgb(0.08, 0.09, 0.11),
+    cardBg => rgb(0.12, 0.14, 0.17),
+    wellBg => rgb(0.16, 0.18, 0.22),
+    hairline => rgb(0.24, 0.27, 0.33),
+    inkPrimary => rgb(0.94, 0.95, 0.97),
+    inkMuted => rgb(0.66, 0.70, 0.77),
+    linkColor => rgb(0.42, 0.66, 0.98)
+  }
+};
+
+let cardStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 8.0,
+  padding: { all: 14.0 },
+  borderWidth: 1.0,
+  cornerRadius: 10.0,
+
+  useProp(backgroundProp, cardBg)
+  useProp(borderColorProp, hairline)
+};
+
+let titleStyle = Style {
+  fontSize: 18.0,
+  fontWeight: 700,
+
+  useProp(textColorProp, inkPrimary)
+};
+
+let headingStyle = Style {
+  fontSize: 13.0,
+  fontWeight: 600,
+
+  useProp(textColorProp, inkPrimary)
+};
+
+let captionStyle = Style {
+  fontSize: 11.5,
+  fontWeight: 400,
+
+  useProp(textColorProp, inkMuted)
+};
+
+let bodyStyle = Style {
+  fontSize: 14.0,
+  fontWeight: 400,
+  lineHeight: 1.45,
+
+  useProp(textColorProp, inkPrimary)
+};
+
+let monoWellStyle = Style {
+  width: full,
+  padding: { x: 12.0, y: 10.0 },
+  borderWidth: 1.0,
+  cornerRadius: 6.0,
+
+  useProp(backgroundProp, wellBg)
+  useProp(borderColorProp, hairline)
+};
+
+let monoCodeStyle = Style {
+  fontFamily: defaultFontMono,
+  fontSize: 13.0,
+  fontWeight: 400,
+  lineHeight: 1.55,
+
+  useProp(textColorProp, inkPrimary)
+};
+
+let inlineLinkStyle = Style {
+  fontSize: 14.0,
+  fontWeight: 600,
+  textDecoration: TextDecoration.Underline,
+  cursor: Cursor.Pointer,
+
+  useProp(textColorProp, linkColor)
+  When(hovered) { color: amber600 }
+};
+
+let codeSample = '// Syntax runs on one Text node\nlet ratio: f64 = contrastRatio(ink, bg);\nif (ratio >= 4.5) { return "AA"; }';
+let decoSample = 'Decorations: [pill] + [border] + solid + dashed + wavy underline';
+let caretSample = 'Multi-caret editor buffer: Bar | Block | Underline';
+
+function findOffset(source: String, needle: String): i32 {
+  if (let (true, idx) = source.indexOf(needle)) {
+    return idx as i32;
+  }
+  return 0;
+}
+
+function spanRange(source: String, needle: String, color: Color, weight: i32 = 0, italic: boolean = false) {
+  let start = findOffset(source, needle);
+  let end = start + needle.length;
+  let wOpt: Option<u16> = if (weight > 0) some(weight as u16) else none;
+  let iOpt: Option<boolean> = if (italic) some(true) else none;
+  return new TextSpan(
+    start as u32,
+    end as u32,
+    some(color),
+    wOpt,
+    iOpt,
+    none,
+    none,
+    none
+  );
+}
+
+class TypographySpansDemoPage extends View {
+  @signal var #dark: boolean = false;
+  @signal var #activeLink: String = 'None clicked yet';
+
+  new() : super() {}
+
+  #toggleStyle(): Style {
+    return Style {
+      padding: { x: 12.0, y: 6.0 },
+      cornerRadius: 999.0,
+      borderWidth: 1.0,
+      cursor: Cursor.Pointer,
+      unselectable: true,
+      background: if (this.#dark) blue500 else rgb(1.0, 1.0, 1.0),
+      borderColor: if (this.#dark) blue500 else rgb(0.78, 0.82, 0.88)
+    };
+  }
+
+  #toggleTextStyle(): Style {
+    return Style {
+      fontSize: 12.0,
+      fontWeight: 600,
+      color: if (this.#dark) rgb(1.0, 1.0, 1.0) else rgb(0.12, 0.14, 0.18)
+    };
+  }
+
+  #buildSyntaxSpans(): Array<TextSpan> {
+    return [
+      spanRange(
+        codeSample,
+        '// Syntax runs on one Text node',
+        rgb(0.46, 0.52, 0.60),
+        0,
+        true
+      ),
+      spanRange(codeSample, 'let', purple600, 600),
+      spanRange(codeSample, 'f64', teal600, 600),
+      spanRange(codeSample, 'if', purple600, 600),
+      spanRange(codeSample, 'return', purple600, 600),
+      spanRange(codeSample, '4.5', amber600),
+      spanRange(codeSample, '"AA"', rgb(0.14, 0.62, 0.36))
+    ];
+  }
+
+  #buildDecorations(): Array<RangeDecoration> {
+    let pillIdx = findOffset(decoSample, '[pill]');
+    let borderIdx = findOffset(decoSample, '[border]');
+    let solidIdx = findOffset(decoSample, 'solid');
+    let dashedIdx = findOffset(decoSample, 'dashed');
+    let wavyIdx = findOffset(decoSample, 'wavy');
+    return [
+      new RangeDecoration(
+        pillIdx as u32,
+        pillIdx + 6 as u32,
+        some(rgba(0.18, 0.45, 0.94, 0.18)),
+        none,
+        0.0,
+        5.0,
+        DecorationUnderline.None,
+        none,
+        DecorationLayer.BehindText
+      ),
+      new RangeDecoration(
+        borderIdx as u32,
+        borderIdx + 8 as u32,
+        none,
+        some(teal600),
+        1.5,
+        4.0,
+        DecorationUnderline.None,
+        none,
+        DecorationLayer.OverText
+      ),
+      new RangeDecoration(
+        solidIdx as u32,
+        solidIdx + 5 as u32,
+        none,
+        none,
+        0.0,
+        0.0,
+        DecorationUnderline.Solid,
+        some(blue500),
+        DecorationLayer.OverText
+      ),
+      new RangeDecoration(
+        dashedIdx as u32,
+        dashedIdx + 6 as u32,
+        none,
+        none,
+        0.0,
+        0.0,
+        DecorationUnderline.Dashed,
+        some(amber600),
+        DecorationLayer.OverText
+      ),
+      new RangeDecoration(
+        wavyIdx as u32,
+        wavyIdx + 4 as u32,
+        none,
+        none,
+        0.0,
+        0.0,
+        DecorationUnderline.Wavy,
+        some(rose500),
+        DecorationLayer.OverText
+      )
+    ];
+  }
+
+  #buildCarets(): Array<TextCaret> {
+    let barIdx = findOffset(caretSample, 'Bar');
+    let blockIdx = findOffset(caretSample, 'Block');
+    let underIdx = findOffset(caretSample, 'Underline');
+    return [
+      new TextCaret(barIdx + 3 as u32, CaretStyle.Bar, blue500),
+      new TextCaret(
+        blockIdx as u32,
+        CaretStyle.Block,
+        rgba(0.06, 0.56, 0.50, 0.45)
+      ),
+      new TextCaret(underIdx as u32, CaretStyle.Underline, rose500)
+    ];
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: rootStyle,
+      tags: $(if (this.#dark) [darkModeFlag] else []),
+
+      Box {
+        style: Style {
+          width: full,
+          axis: Axis.Row,
+          align: Align.Center,
+          justify: Justify.SpaceBetween
+        },
+
+        Box {
+          style: Style { axis: Axis.Column, gap: 2.0 },
+
+          Text('Typography & Rich Text Primitives') { style: titleStyle }
+          Text(
+            'textDecoration, letterSpacing, Ellipsis truncation, Flow links, TextSpan, RangeDecoration & multi-caret TextCaret'
+          ) { style: captionStyle }
+        }
+        Box {
+          style: $(this.#toggleStyle()),
+          role: Role.Button,
+          onDown: () => {
+            this.#dark = !this.#dark;
+          },
+
+          Text(
+            $(if (this.#dark) 'Light Mode' else 'Dark Mode')
+          ) { style: $(this.#toggleTextStyle()) }
+        }
+      }
+      // 1. textDecoration, letterSpacing, WhiteSpace.NoWrap + TextOverflow.Ellipsis
+      Box {
+        style: cardStyle,
+
+        Text(
+          'TextDecoration, LetterSpacing & Ellipsis Overflow'
+        ) { style: headingStyle }
+        Box {
+          style: Style {
+            width: full,
+            axis: Axis.Row,
+            align: Align.Center,
+            flexWrap: FlexWrap.Wrap,
+            gap: 18.0
+          },
+
+          Text('Underline decoration') {
+            style: Style {
+              fontSize: 14.0,
+              textDecoration: TextDecoration.Underline,
+
+              useProp(textColorProp, inkPrimary)
+            }
+          }
+          Text('LineThrough decoration') {
+            style: Style {
+              fontSize: 14.0,
+              textDecoration: TextDecoration.LineThrough,
+
+              useProp(textColorProp, inkMuted)
+            }
+          }
+          Text('Tight (-0.5)') {
+            style: Style {
+              fontSize: 14.0,
+              letterSpacing: -0.5,
+
+              useProp(textColorProp, inkPrimary)
+            }
+          }
+          Text(
+            'TRACKED (+2.8)'
+          ) {
+            style: Style {
+              fontSize: 12.5,
+              fontWeight: 600,
+              letterSpacing: 2.8,
+              color: teal600
+            }
+          }
+          Box {
+            style: Style {
+              width: px(230.0),
+              padding: { x: 8.0, y: 4.0 },
+              borderWidth: 1.0,
+              cornerRadius: 6.0,
+
+              useProp(backgroundProp, wellBg)
+              useProp(borderColorProp, hairline)
+            },
+
+            Text('Single-line NoWrap string clipped cleanly with ellipsis') {
+              style: Style {
+                width: full,
+                fontSize: 13.0,
+                whiteSpace: WhiteSpace.NoWrap,
+                textOverflow: TextOverflow.Ellipsis,
+
+                useProp(textColorProp, inkPrimary)
+              }
+            }
+          }
+        }
+      }
+      // 2. Interactive inline Flow links
+      Box {
+        style: cardStyle,
+
+        Box {
+          style: Style {
+            width: full,
+            axis: Axis.Row,
+            align: Align.Center,
+            justify: Justify.SpaceBetween
+          },
+
+          Text('Interactive Inline Flow Links') { style: headingStyle }
+          Text($(`Activated: ${this.#activeLink}`)) { style: captionStyle }
+        }
+        Flow {
+          style: Style { width: full, lineHeight: 1.55 },
+
+          Text('Inline links sit inside a ') { style: bodyStyle }
+          Text('Flow container') {
+            style: inlineLinkStyle,
+            role: Role.Link,
+            onDown: () => {
+              this.#activeLink = 'Flow container';
+            }
+          }
+          Text(' so hover highlights and ') { style: bodyStyle }
+          Text('click hit-testing') {
+            style: inlineLinkStyle,
+            role: Role.Link,
+            onDown: () => {
+              this.#activeLink = 'click hit-testing';
+            }
+          }
+          Text(
+            ' wrap across natural line breaks without splitting paragraphs.'
+          ) { style: bodyStyle }
+        }
+      }
+      // 3. Single-node syntax TextSpans
+      Box {
+        style: cardStyle,
+
+        Text('Single-Node Syntax TextSpan Runs') { style: headingStyle }
+        Box {
+          style: monoWellStyle,
+
+          Text(
+            codeSample
+          ) { style: monoCodeStyle, spans: this.#buildSyntaxSpans() }
+        }
+      }
+      // 4. RangeDecorations + Multi-caret TextCaret
+      Box {
+        style: cardStyle,
+
+        Text(
+          'RangeDecorations (Pill, Border, Solid/Dashed/Wavy) & Multi-Caret Rendering'
+        ) { style: headingStyle }
+        Box {
+          style: monoWellStyle,
+
+          Text(
+            decoSample
+          ) { style: monoCodeStyle, decorations: this.#buildDecorations() }
+        }
+        Box {
+          style: monoWellStyle,
+
+          Text(
+            caretSample
+          ) { style: monoCodeStyle, carets: this.#buildCarets() }
+        }
+      }
+    };
+  }
+}
+
+export function main(): void {
+  runApp(new TypographySpansDemoPage());
+}

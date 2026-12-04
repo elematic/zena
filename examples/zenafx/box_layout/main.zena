@@ -1,0 +1,674 @@
+/**
+ * Standalone app component exercising low-level `Box` and layout rendering
+ * primitives: per-side `borderWidths` and `borderColors`, asymmetric
+ * `cornerRadii`, rounded `Overflow.Clip` (`PushClip`), `opacity` layers,
+ * blurred `shadow` elevation, external `outline` rings, `Position.Absolute`
+ * with `inset`, `flexWrap`, `alignSelf`, `Justify.SpaceAround`, and
+ * `Justify.SpaceEvenly`.
+ */
+
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  Color,
+  Cursor,
+  FlexWrap,
+  Justify,
+  Overflow,
+  Position,
+  Role,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  backgroundProp,
+  borderColorProp,
+  flagAttribute,
+  full,
+  prefersDark,
+  px,
+  rgb,
+  rgba,
+  runApp,
+  textColorProp,
+  ui,
+  useProp,
+  colorProperty,
+} from 'zenafx-ui';
+
+let pageBg = colorProperty('demo-page-bg', true);
+let cardBg = colorProperty('demo-card-bg', true);
+let wellBg = colorProperty('demo-well-bg', true);
+let hairline = colorProperty('demo-hairline', true);
+let inkPrimary = colorProperty('demo-ink-primary', true);
+let inkMuted = colorProperty('demo-ink-muted', true);
+let darkModeFlag = flagAttribute('demo-dark');
+
+let blue500 = rgb(0.18, 0.45, 0.94);
+let teal500 = rgb(0.08, 0.68, 0.62);
+let amber500 = rgb(0.92, 0.58, 0.10);
+let rose500 = rgb(0.88, 0.24, 0.34);
+let indigo500 = rgb(0.38, 0.34, 0.90);
+let emerald500 = rgb(0.14, 0.66, 0.40);
+
+let rootStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { all: 18.0 },
+  gap: 12.0,
+  pageBg => rgb(0.96, 0.97, 0.98),
+  cardBg => rgb(1.0, 1.0, 1.0),
+  wellBg => rgb(0.92, 0.94, 0.96),
+  hairline => rgb(0.82, 0.85, 0.89),
+  inkPrimary => rgb(0.09, 0.11, 0.14),
+  inkMuted => rgb(0.36, 0.40, 0.48),
+
+  useProp(backgroundProp, pageBg)
+  When(
+    darkModeFlag
+  ) {
+    pageBg => rgb(0.08, 0.09, 0.11),
+    cardBg => rgb(0.12, 0.14, 0.17),
+    wellBg => rgb(0.16, 0.18, 0.22),
+    hairline => rgb(0.24, 0.27, 0.33),
+    inkPrimary => rgb(0.94, 0.95, 0.97),
+    inkMuted => rgb(0.66, 0.70, 0.77)
+  }
+  When(
+    prefersDark
+  ) {
+    pageBg => rgb(0.08, 0.09, 0.11),
+    cardBg => rgb(0.12, 0.14, 0.17),
+    wellBg => rgb(0.16, 0.18, 0.22),
+    hairline => rgb(0.24, 0.27, 0.33),
+    inkPrimary => rgb(0.94, 0.95, 0.97),
+    inkMuted => rgb(0.66, 0.70, 0.77)
+  }
+};
+
+let cardStyle = Style {
+  grow: 1.0,
+  minWidth: px(280.0),
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 10.0,
+  padding: { all: 14.0 },
+  borderWidth: 1.0,
+  cornerRadius: 10.0,
+
+  useProp(backgroundProp, cardBg)
+  useProp(borderColorProp, hairline)
+};
+
+let titleStyle = Style {
+  fontSize: 18.0,
+  fontWeight: 700,
+
+  useProp(textColorProp, inkPrimary)
+};
+
+let headingStyle = Style {
+  fontSize: 13.0,
+  fontWeight: 600,
+
+  useProp(textColorProp, inkPrimary)
+};
+
+let captionStyle = Style {
+  fontSize: 11.5,
+  fontWeight: 400,
+
+  useProp(textColorProp, inkMuted)
+};
+
+let pillLabelStyle = Style {
+  fontSize: 11.0,
+  fontWeight: 600,
+  color: rgb(1.0, 1.0, 1.0)
+};
+
+function rowStyle() {
+  return Style {
+    width: full,
+    axis: Axis.Row,
+    align: Align.Stretch,
+    flexWrap: FlexWrap.Wrap,
+    gap: 12.0
+  };
+}
+
+class BoxLayoutDemoPage extends View {
+  @signal var #dark: boolean = false;
+  @signal var #outlineActive: boolean = true;
+
+  new() : super() {}
+
+  #toggleStyle(): Style {
+    return Style {
+      padding: { x: 12.0, y: 6.0 },
+      cornerRadius: 999.0,
+      borderWidth: 1.0,
+      cursor: Cursor.Pointer,
+      unselectable: true,
+      background: if (this.#dark) blue500 else rgb(1.0, 1.0, 1.0),
+      borderColor: if (this.#dark) blue500 else rgb(0.78, 0.82, 0.88)
+    };
+  }
+
+  #toggleTextStyle(): Style {
+    return Style {
+      fontSize: 12.0,
+      fontWeight: 600,
+      color: if (this.#dark) rgb(1.0, 1.0, 1.0) else rgb(0.12, 0.14, 0.18)
+    };
+  }
+
+  #focusRingBoxStyle(): Style {
+    return Style {
+      padding: { x: 14.0, y: 10.0 },
+      cornerRadius: 8.0,
+      borderWidth: 1.0,
+      cursor: Cursor.Pointer,
+      unselectable: true,
+      outline: if (this.#outlineActive) {
+        { width: 3.0, color: blue500, offset: 3.0 };
+      } else {
+        { width: 1.0, color: rgba(0.0, 0.0, 0.0, 0.0), offset: 0.0 };
+      },
+
+      useProp(backgroundProp, wellBg)
+      useProp(borderColorProp, hairline)
+    };
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: rootStyle,
+      tags: $(if (this.#dark) [darkModeFlag] else []),
+
+      Box {
+        style: Style {
+          width: full,
+          axis: Axis.Row,
+          align: Align.Center,
+          justify: Justify.SpaceBetween
+        },
+
+        Box {
+          style: Style { axis: Axis.Column, gap: 2.0 },
+
+          Text('Box & Layout Rendering Primitives') { style: titleStyle }
+          Text(
+            'Per-side borders, asymmetric radii, PushClip, opacity, shadows, outlines, absolute inset & flex distribution'
+          ) { style: captionStyle }
+        }
+        Box {
+          style: $(this.#toggleStyle()),
+          role: Role.Button,
+          onDown: () => {
+            this.#dark = !this.#dark;
+          },
+
+          Text(
+            $(if (this.#dark) 'Light Mode' else 'Dark Mode')
+          ) { style: $(this.#toggleTextStyle()) }
+        }
+      }
+      Box {
+        style: rowStyle(),
+
+        // 1. Per-side borderWidths & borderColors + asymmetric cornerRadii
+        Box {
+          style: cardStyle,
+
+          Text('Per-Side Borders & Asymmetric Radii') { style: headingStyle }
+          Box {
+            style: Style {
+              width: full,
+              axis: Axis.Row,
+              align: Align.Center,
+              gap: 14.0
+            },
+
+            Box {
+              style: Style {
+                width: px(136.0),
+                height: px(76.0),
+                padding: { all: 8.0 },
+                justify: Justify.Center,
+                align: Align.Center,
+                borderWidths: { top: 5.0, right: 2.0, bottom: 3.0, left: 7.0 },
+                borderColors: {
+                  top: blue500,
+                  right: teal500,
+                  bottom: amber500,
+                  left: rose500
+                },
+                cornerRadius: 6.0,
+
+                useProp(backgroundProp, wellBg)
+              },
+
+              Text('4/2/3/7 Borders') { style: captionStyle }
+            }
+            Box {
+              style: Style {
+                width: px(136.0),
+                height: px(76.0),
+                padding: { all: 8.0 },
+                justify: Justify.Center,
+                align: Align.Center,
+                borderWidth: 2.0,
+                borderColor: indigo500,
+                cornerRadii: {
+                  topLeft: 22.0,
+                  topRight: 4.0,
+                  bottomRight: 18.0,
+                  bottomLeft: 2.0
+                },
+
+                useProp(backgroundProp, wellBg)
+              },
+
+              Text('22 / 4 / 18 / 2 Radii') { style: captionStyle }
+            }
+          }
+        }
+        // 2. Rounded PushClip (Overflow.Clip) & Opacity layers
+        Box {
+          style: cardStyle,
+
+          Text('Rounded PushClip & Box Opacity Layers') { style: headingStyle }
+          Box {
+            style: Style {
+              width: full,
+              axis: Axis.Row,
+              align: Align.Center,
+              gap: 14.0
+            },
+
+            Box {
+              style: Style {
+                width: px(146.0),
+                height: px(76.0),
+                overflow: Overflow.Clip,
+                cornerRadii: {
+                  topLeft: 20.0,
+                  topRight: 6.0,
+                  bottomRight: 20.0,
+                  bottomLeft: 6.0
+                },
+                borderWidth: 1.5,
+                borderColor: blue500,
+                axis: Axis.Column,
+
+                useProp(backgroundProp, wellBg)
+              },
+
+              Box {
+                style: Style {
+                  width: full,
+                  height: px(26.0),
+                  background: blue500,
+                  justify: Justify.Center,
+                  padding: { left: 10.0 }
+                },
+
+                Text('Clipped Top') { style: pillLabelStyle }
+              }
+              Box {
+                style: Style {
+                  width: full,
+                  height: px(26.0),
+                  background: teal500,
+                  justify: Justify.Center,
+                  padding: { left: 10.0 }
+                },
+
+                Text('Mid Band') { style: pillLabelStyle }
+              }
+              Box {
+                style: Style {
+                  width: full,
+                  height: px(26.0),
+                  background: amber500,
+                  justify: Justify.Center,
+                  padding: { left: 10.0 }
+                },
+
+                Text('Clipped Bottom') { style: pillLabelStyle }
+              }
+            }
+            Box {
+              style: Style {
+                width: px(136.0),
+                height: px(76.0),
+                cornerRadius: 8.0,
+                background: indigo500,
+                padding: { all: 8.0 },
+                axis: Axis.Row,
+                align: Align.Center,
+                gap: 6.0
+              },
+
+              Box {
+                style: Style {
+                  width: px(34.0),
+                  height: px(56.0),
+                  cornerRadius: 6.0,
+                  background: rgb(1.0, 1.0, 1.0),
+                  opacity: 0.92
+                }
+              }
+              Box {
+                style: Style {
+                  width: px(34.0),
+                  height: px(56.0),
+                  cornerRadius: 6.0,
+                  background: rgb(1.0, 1.0, 1.0),
+                  opacity: 0.62
+                }
+              }
+              Box {
+                style: Style {
+                  width: px(34.0),
+                  height: px(56.0),
+                  cornerRadius: 6.0,
+                  background: rgb(1.0, 1.0, 1.0),
+                  opacity: 0.34
+                }
+              }
+            }
+          }
+        }
+      }
+      Box {
+        style: rowStyle(),
+
+        // 3. Blurred Elevation Shadows & External Focus Outline
+        Box {
+          style: cardStyle,
+
+          Text(
+            'Blurred Elevation Shadows & Focus Outline'
+          ) { style: headingStyle }
+          Box {
+            style: Style {
+              width: full,
+              axis: Axis.Row,
+              align: Align.Center,
+              flexWrap: FlexWrap.Wrap,
+              gap: 14.0
+            },
+
+            Box {
+              style: Style {
+                width: px(84.0),
+                height: px(52.0),
+                cornerRadius: 8.0,
+                justify: Justify.Center,
+                align: Align.Center,
+                shadow: {
+                  offsetX: 0.0,
+                  offsetY: 2.0,
+                  blur: 6.0,
+                  spread: 0.0,
+                  color: rgba(0.0, 0.0, 0.0, 0.16)
+                },
+
+                useProp(backgroundProp, cardBg)
+              },
+
+              Text('Sm (2/6)') { style: captionStyle }
+            }
+            Box {
+              style: Style {
+                width: px(84.0),
+                height: px(52.0),
+                cornerRadius: 8.0,
+                justify: Justify.Center,
+                align: Align.Center,
+                shadow: {
+                  offsetX: 0.0,
+                  offsetY: 8.0,
+                  blur: 18.0,
+                  spread: 0.0,
+                  color: rgba(0.0, 0.0, 0.0, 0.24)
+                },
+
+                useProp(backgroundProp, cardBg)
+              },
+
+              Text('Lg (8/18)') { style: captionStyle }
+            }
+            Box {
+              style: $(this.#focusRingBoxStyle()),
+              role: Role.Button,
+              onDown: () => {
+                this.#outlineActive = !this.#outlineActive;
+              },
+
+              Text(
+                $(if (this.#outlineActive) 'Outline 3px / +3' else 'Outline Off')
+              ) { style: headingStyle }
+            }
+          }
+        }
+        // 4. Position.Absolute + inset
+        Box {
+          style: cardStyle,
+
+          Text('Position.Absolute with Inset Anchors') { style: headingStyle }
+          Box {
+            style: Style {
+              width: full,
+              height: px(78.0),
+              cornerRadius: 8.0,
+              borderWidth: 1.0,
+              justify: Justify.Center,
+              align: Align.Center,
+
+              useProp(backgroundProp, wellBg)
+              useProp(borderColorProp, hairline)
+            },
+
+            Text('Relative Container') { style: captionStyle }
+            Box {
+              style: Style {
+                position: Position.Absolute,
+                top: px(8.0),
+                left: px(8.0),
+                padding: { x: 8.0, y: 3.0 },
+                cornerRadius: 999.0,
+                background: emerald500
+              },
+
+              Text('top:8 left:8') { style: pillLabelStyle }
+            }
+            Box {
+              style: Style {
+                position: Position.Absolute,
+                bottom: px(8.0),
+                right: px(8.0),
+                padding: { x: 8.0, y: 3.0 },
+                cornerRadius: 999.0,
+                background: rose500
+              },
+
+              Text('bottom:8 right:8') { style: pillLabelStyle }
+            }
+          }
+        }
+      }
+      // 5. flexWrap, alignSelf, SpaceAround & SpaceEvenly
+      Box {
+        style: cardStyle,
+
+        Text(
+          'FlexWrap, AlignSelf, SpaceAround & SpaceEvenly'
+        ) { style: headingStyle }
+        Box {
+          style: Style {
+            width: full,
+            axis: Axis.Row,
+            align: Align.Stretch,
+            gap: 14.0,
+            flexWrap: FlexWrap.Wrap
+          },
+
+          Box {
+            style: Style {
+              grow: 1.0,
+              minWidth: px(220.0),
+              height: px(74.0),
+              padding: { x: 8.0, y: 6.0 },
+              axis: Axis.Row,
+              gap: 8.0,
+              cornerRadius: 6.0,
+
+              useProp(backgroundProp, wellBg)
+            },
+
+            Box {
+              style: Style {
+                alignSelf: Align.Start,
+                padding: { x: 8.0, y: 4.0 },
+                cornerRadius: 4.0,
+                background: blue500
+              },
+
+              Text('Start') { style: pillLabelStyle }
+            }
+            Box {
+              style: Style {
+                alignSelf: Align.Center,
+                padding: { x: 8.0, y: 4.0 },
+                cornerRadius: 4.0,
+                background: teal500
+              },
+
+              Text('Center') { style: pillLabelStyle }
+            }
+            Box {
+              style: Style {
+                alignSelf: Align.End,
+                padding: { x: 8.0, y: 4.0 },
+                cornerRadius: 4.0,
+                background: amber500
+              },
+
+              Text('End') { style: pillLabelStyle }
+            }
+            Box {
+              style: Style {
+                alignSelf: Align.Stretch,
+                padding: { x: 8.0, y: 4.0 },
+                cornerRadius: 4.0,
+                background: indigo500,
+                justify: Justify.Center
+              },
+
+              Text('Stretch') { style: pillLabelStyle }
+            }
+          }
+          Box {
+            style: Style {
+              grow: 1.0,
+              minWidth: px(260.0),
+              axis: Axis.Column,
+              gap: 6.0
+            },
+
+            Box {
+              style: Style {
+                width: full,
+                padding: { y: 6.0 },
+                axis: Axis.Row,
+                justify: Justify.SpaceAround,
+                cornerRadius: 6.0,
+
+                useProp(backgroundProp, wellBg)
+              },
+
+              Box {
+                style: Style {
+                  padding: { x: 8.0, y: 3.0 },
+                  cornerRadius: 4.0,
+                  background: blue500
+                },
+
+                Text('Around A') { style: pillLabelStyle }
+              }
+              Box {
+                style: Style {
+                  padding: { x: 8.0, y: 3.0 },
+                  cornerRadius: 4.0,
+                  background: blue500
+                },
+
+                Text('Around B') { style: pillLabelStyle }
+              }
+              Box {
+                style: Style {
+                  padding: { x: 8.0, y: 3.0 },
+                  cornerRadius: 4.0,
+                  background: blue500
+                },
+
+                Text('Around C') { style: pillLabelStyle }
+              }
+            }
+            Box {
+              style: Style {
+                width: full,
+                padding: { y: 6.0 },
+                axis: Axis.Row,
+                justify: Justify.SpaceEvenly,
+                cornerRadius: 6.0,
+
+                useProp(backgroundProp, wellBg)
+              },
+
+              Box {
+                style: Style {
+                  padding: { x: 8.0, y: 3.0 },
+                  cornerRadius: 4.0,
+                  background: teal500
+                },
+
+                Text('Evenly A') { style: pillLabelStyle }
+              }
+              Box {
+                style: Style {
+                  padding: { x: 8.0, y: 3.0 },
+                  cornerRadius: 4.0,
+                  background: teal500
+                },
+
+                Text('Evenly B') { style: pillLabelStyle }
+              }
+              Box {
+                style: Style {
+                  padding: { x: 8.0, y: 3.0 },
+                  cornerRadius: 4.0,
+                  background: teal500
+                },
+
+                Text('Evenly C') { style: pillLabelStyle }
+              }
+            }
+          }
+        }
+      }
+    };
+  }
+}
+
+export function main(): void {
+  runApp(new BoxLayoutDemoPage());
+}

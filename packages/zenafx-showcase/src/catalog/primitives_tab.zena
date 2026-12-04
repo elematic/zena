@@ -1,0 +1,755 @@
+/**
+ * Render Primitives catalog tab surfacing live specimens that mirror the three
+ * standalone `examples/zenafx/` app components (`box_layout`,
+ * `typography_spans`, and `vectors_overlays`).
+ */
+
+import {Option, none, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  Box,
+  CaretStyle,
+  Color,
+  Cursor,
+  DecorationLayer,
+  DecorationUnderline,
+  FillRule,
+  FlexWrap,
+  Flow,
+  Image,
+  ImageFit,
+  Justify,
+  LineCap,
+  LineJoin,
+  Overflow,
+  OverlayHandle,
+  OverlayTier,
+  Placement,
+  Position,
+  RangeDecoration,
+  Rect,
+  Role,
+  SemanticTone,
+  Style,
+  TemplateInstance,
+  Text,
+  TextCaret,
+  TextDecoration,
+  TextOverflow,
+  TextSpan,
+  Vector,
+  VectorStroke,
+  View,
+  When,
+  WhiteSpace,
+  amber,
+  backgroundProp,
+  blue,
+  borderColorProp,
+  borderSubtle,
+  closePath,
+  cornerRadiusProp,
+  createImage,
+  cubicTo,
+  currentColor,
+  defaultFontMono,
+  dropImage,
+  full,
+  green,
+  hovered,
+  indigo,
+  lineTo,
+  moveTo,
+  neutral,
+  pathCmds,
+  pathSvg,
+  px,
+  quadTo,
+  radiusLg,
+  radiusMd,
+  red,
+  rgba,
+  solidPaint,
+  surfaceRaised,
+  surfaceSunken,
+  teal,
+  textColorProp,
+  textLink,
+  textMuted,
+  textPrimary,
+  ui,
+  useProp,
+  vectorGraphic,
+  vectorLayer,
+  white,
+} from 'zenafx-ui';
+import {
+  captionTextStyle,
+  insetStripStyle,
+  monoReadoutStyle,
+  pageIntro,
+  pageStackStyle,
+  sampleEmblemPng,
+  specimenCard,
+  wrapRowStyle,
+} from './styles.zena';
+
+let primitiveCode = 'let alpha: f32 = 0.85;\nlet label = "ZenaFX";';
+let primitiveDeco = 'Decorations: [pill] + [outline] + solid + dashed + wavy';
+let primitiveCarets = 'Multi-caret: Bar | Block | Underline';
+
+function findStrOffset(source: String, needle: String): i32 {
+  if (let (true, idx) = source.indexOf(needle)) {
+    return idx as i32;
+  }
+  return 0;
+}
+
+function mkSpan(source: String, needle: String, c: Color, weight: i32 = 0) {
+  let start = findStrOffset(source, needle);
+  let wOpt: Option<u16> = if (weight > 0) some(weight as u16) else none;
+  return new TextSpan(
+    start as u32,
+    start + needle.length as u32,
+    some(c),
+    wOpt,
+    none,
+    none,
+    none,
+    none
+  );
+}
+
+let monoBoxStyle = Style {
+  width: full,
+  padding: { x: 10.0, y: 8.0 },
+  borderWidth: 1.0,
+
+  useProp(backgroundProp, surfaceSunken)
+  useProp(borderColorProp, borderSubtle)
+  useProp(cornerRadiusProp, radiusMd)
+};
+
+let monoLineStyle = Style {
+  fontFamily: defaultFontMono,
+  fontSize: 12.5,
+  lineHeight: 1.5,
+
+  useProp(textColorProp, textPrimary)
+};
+
+let flowBodyStyle = Style {
+  fontSize: 13.5,
+  lineHeight: 1.5,
+
+  useProp(textColorProp, textPrimary)
+};
+
+let flowLinkStyle = Style {
+  fontSize: 13.5,
+  fontWeight: 600,
+  textDecoration: TextDecoration.Underline,
+  cursor: Cursor.Pointer,
+
+  useProp(textColorProp, textLink)
+  When(hovered) { color: amber.s600 }
+};
+
+let fitThumbFrameStyle = Style {
+  width: px(124.0),
+  height: px(60.0),
+  overflow: Overflow.Clip,
+  borderWidth: 1.0,
+
+  useProp(backgroundProp, surfaceSunken)
+  useProp(borderColorProp, borderSubtle)
+  useProp(cornerRadiusProp, radiusMd)
+};
+
+final class AnchorProbeButton extends View {
+  #onStatus: (msg: String) => void;
+  var #handle: OverlayHandle | null = null;
+
+  new(onStatus: (msg: String) => void) : #onStatus = onStatus, super() {}
+
+  #toggle(): void {
+    let cur = this.#handle;
+    if (cur != null) {
+      cur.close();
+      this.#handle = null;
+      this.#onStatus('Closed low-level OverlayTier.Popover');
+      return;
+    }
+    let panel = @ui Box {
+      style: Style {
+        padding: { all: 12.0 },
+        borderWidth: 1.0,
+        background: white,
+        borderColor: neutral.s300,
+        cornerRadius: 10.0,
+        shadow: {
+          offsetX: 0.0,
+          offsetY: 6.0,
+          blur: 16.0,
+          spread: 0.0,
+          color: rgba(0.0, 0.0, 0.0, 0.20)
+        },
+        axis: Axis.Column,
+        gap: 4.0
+      },
+
+      Text(
+        'Direct openOverlay / OverlayAnchor'
+      ) {
+        style: Style { fontSize: 13.0, fontWeight: 600, color: neutral.s900 }
+      }
+      Text(
+        'Placed via OverlayTier.Popover with flip + shift.'
+      ) {
+        style: Style {
+          fontFamily: defaultFontMono,
+          fontSize: 12.0,
+          color: neutral.s600
+        }
+      }
+    };
+    this.#handle = this.showAnchoredOverlay(
+      panel,
+      0 as u32,
+      Placement.BottomStart,
+      OverlayTier.Popover,
+      6.0,
+      0.0,
+      true,
+      true,
+      false,
+      none,
+      true,
+      true,
+      (_r) => {
+        this.#handle = null;
+        this.#onStatus('Dismissed low-level Overlay');
+      }
+    );
+    this.#onStatus('Opened low-level OverlayTier.Popover');
+  }
+
+  dispose(): void {
+    let h = this.#handle;
+    if (h != null) {
+      h.close();
+      this.#handle = null;
+    }
+    super.dispose();
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style {
+        padding: { x: 10.0, y: 6.0 },
+        borderWidth: 1.0,
+        cursor: Cursor.Pointer,
+
+        useProp(backgroundProp, surfaceSunken)
+        useProp(borderColorProp, borderSubtle)
+        useProp(cornerRadiusProp, radiusMd)
+      },
+      role: Role.Button,
+      onDown: () => this.#toggle(),
+
+      Text('Probe OverlayAnchor') { style: captionTextStyle }
+    };
+  }
+}
+
+/**
+ * Showcase Catalog tab presenting low-level rendering primitives alongside
+ * links to the standalone `examples/zenafx/` components.
+ */
+export class PrimitivesCatalogView extends View {
+  @signal var #statusMsg: String = 'Click the focus-outline box, inline Flow links, or anchored overlay probe.';
+  @signal var #ringEnabled: boolean = true;
+
+  var #imageId: u32 = 0 as u32;
+
+  new() : super() {}
+
+  #ensureImageId(): u32 {
+    if (this.#imageId == 0 as u32) {
+      if (let (true, id) = createImage(sampleEmblemPng)) {
+        this.#imageId = id;
+      }
+    }
+    return this.#imageId;
+  }
+
+  dispose(): void {
+    if (this.#imageId != 0 as u32) {
+      dropImage(this.#imageId);
+      this.#imageId = 0 as u32;
+    }
+    super.dispose();
+  }
+
+  build(): TemplateInstance {
+    let imgId = this.#ensureImageId();
+    let waveGraphic = vectorGraphic(
+      new Rect(0.0, 0.0, 24.0, 24.0),
+      [
+        vectorLayer(
+          pathCmds(
+            [
+              moveTo(2.0, 16.0),
+              cubicTo(6.0, 4.0, 11.0, 4.0, 12.0, 12.0),
+              quadTo(15.0, 20.0, 22.0, 8.0)
+            ]
+          ),
+          none,
+          some(
+            new VectorStroke(
+              currentColor(1.0),
+              2.2,
+              LineCap.Round,
+              LineJoin.Round
+            )
+          )
+        )
+      ],
+      teal.s600
+    );
+
+    let badgeGraphic = vectorGraphic(
+      new Rect(0.0, 0.0, 24.0, 24.0),
+      [
+        vectorLayer(
+          pathSvg('M 12 2 L 21 7 V 17 L 12 22 L 3 17 V 7 Z'),
+          some(solidPaint(indigo.s500)),
+          none,
+          FillRule.NonZero
+        ),
+        vectorLayer(
+          pathSvg('M 12 6 L 17 12 L 12 18 L 7 12 Z'),
+          some(solidPaint(amber.s500)),
+          none,
+          FillRule.NonZero
+        )
+      ]
+    );
+
+    let spans: Array<TextSpan> = [
+      mkSpan(primitiveCode, 'let', indigo.s500, 600),
+      mkSpan(primitiveCode, 'f32', teal.s600, 600),
+      mkSpan(primitiveCode, '0.85', amber.s600),
+      mkSpan(primitiveCode, '"ZenaFX"', green.s600)
+    ];
+
+    let pillStart = findStrOffset(primitiveDeco, '[pill]');
+    let outlineStart = findStrOffset(primitiveDeco, '[outline]');
+    let solidStart = findStrOffset(primitiveDeco, 'solid');
+    let dashedStart = findStrOffset(primitiveDeco, 'dashed');
+    let wavyStart = findStrOffset(primitiveDeco, 'wavy');
+    let decorations: Array<RangeDecoration> = [
+      new RangeDecoration(
+        pillStart as u32,
+        pillStart + 6 as u32,
+        some(rgba(0.18, 0.45, 0.94, 0.18)),
+        none,
+        0.0,
+        4.0,
+        DecorationUnderline.None,
+        none,
+        DecorationLayer.BehindText
+      ),
+      new RangeDecoration(
+        outlineStart as u32,
+        outlineStart + 9 as u32,
+        none,
+        some(teal.s600),
+        1.5,
+        4.0,
+        DecorationUnderline.None,
+        none,
+        DecorationLayer.OverText
+      ),
+      new RangeDecoration(
+        solidStart as u32,
+        solidStart + 5 as u32,
+        none,
+        none,
+        0.0,
+        0.0,
+        DecorationUnderline.Solid,
+        some(blue.s500),
+        DecorationLayer.OverText
+      ),
+      new RangeDecoration(
+        dashedStart as u32,
+        dashedStart + 6 as u32,
+        none,
+        none,
+        0.0,
+        0.0,
+        DecorationUnderline.Dashed,
+        some(amber.s600),
+        DecorationLayer.OverText
+      ),
+      new RangeDecoration(
+        wavyStart as u32,
+        wavyStart + 4 as u32,
+        none,
+        none,
+        0.0,
+        0.0,
+        DecorationUnderline.Wavy,
+        some(red.s500),
+        DecorationLayer.OverText
+      )
+    ];
+
+    let barOff = findStrOffset(primitiveCarets, 'Bar');
+    let blockOff = findStrOffset(primitiveCarets, 'Block');
+    let underOff = findStrOffset(primitiveCarets, 'Underline');
+    let carets: Array<TextCaret> = [
+      new TextCaret(barOff + 3 as u32, CaretStyle.Bar, blue.s500),
+      new TextCaret(
+        blockOff as u32,
+        CaretStyle.Block,
+        rgba(0.06, 0.56, 0.50, 0.42)
+      ),
+      new TextCaret(underOff as u32, CaretStyle.Underline, red.s500)
+    ];
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(pageIntro(
+        'Low-Level Rendering Primitives',
+        'Direct host scene primitives mirroring standalone apps under examples/zenafx/{box_layout,typography_spans,vectors_overlays}.'
+      ))
+      Box {
+        style: insetStripStyle,
+
+        Badge(
+          'examples/zenafx/box_layout',
+          SemanticTone.Accent,
+          BadgeVariant.Soft,
+          BadgeSize.Sm
+        )
+        Badge(
+          'examples/zenafx/typography_spans',
+          SemanticTone.Success,
+          BadgeVariant.Soft,
+          BadgeSize.Sm
+        )
+        Badge(
+          'examples/zenafx/vectors_overlays',
+          SemanticTone.Warning,
+          BadgeVariant.Soft,
+          BadgeSize.Sm
+        )
+        Text($(this.#statusMsg)) { style: monoReadoutStyle }
+      }
+      $(specimenCard(
+        'Box & Layout Primitives (`examples/zenafx/box_layout`)',
+        'Per-side borderWidths/borderColors, asymmetric cornerRadii, rounded Overflow.Clip, opacity, shadows, outline, Position.Absolute, and SpaceEvenly.',
+        @ui Box {
+          style: Style { width: full, axis: Axis.Column, gap: 10.0 },
+
+          Box {
+            style: wrapRowStyle,
+
+            Box {
+              style: Style {
+                width: px(124.0),
+                height: px(64.0),
+                justify: Justify.Center,
+                align: Align.Center,
+                borderWidths: { top: 4.0, right: 2.0, bottom: 2.0, left: 6.0 },
+                borderColors: {
+                  top: blue.s500,
+                  right: teal.s500,
+                  bottom: amber.s500,
+                  left: red.s500
+                },
+                cornerRadii: {
+                  topLeft: 18.0,
+                  topRight: 4.0,
+                  bottomRight: 16.0,
+                  bottomLeft: 4.0
+                },
+
+                useProp(backgroundProp, surfaceSunken)
+              },
+
+              Text('Per-side + Radii') { style: captionTextStyle }
+            }
+            Box {
+              style: Style {
+                width: px(136.0),
+                height: px(64.0),
+                overflow: Overflow.Clip,
+                cornerRadii: {
+                  topLeft: 16.0,
+                  topRight: 4.0,
+                  bottomRight: 16.0,
+                  bottomLeft: 4.0
+                },
+                borderWidth: 1.0,
+                borderColor: blue.s500,
+                axis: Axis.Column
+              },
+
+              Box {
+                style: Style {
+                  width: full,
+                  height: px(32.0),
+                  background: blue.s500
+                }
+              }
+              Box {
+                style: Style {
+                  width: full,
+                  height: px(32.0),
+                  background: teal.s500,
+                  opacity: 0.72
+                }
+              }
+            }
+            Box {
+              style: $(Style {
+                padding: { x: 12.0, y: 10.0 },
+                borderWidth: 1.0,
+                cursor: Cursor.Pointer,
+                shadow: {
+                  offsetX: 0.0,
+                  offsetY: 6.0,
+                  blur: 14.0,
+                  spread: 0.0,
+                  color: rgba(0.0, 0.0, 0.0, 0.16)
+                },
+                outline: if (this.#ringEnabled) {
+                  { width: 2.5, color: blue.s500, offset: 3.0 };
+                } else {
+                  { width: 0.0, color: rgba(0.0, 0.0, 0.0, 0.0), offset: 0.0 };
+                },
+
+                useProp(backgroundProp, surfaceSunken)
+                useProp(borderColorProp, borderSubtle)
+                useProp(cornerRadiusProp, radiusMd)
+              }),
+              role: Role.Button,
+              onDown: () => {
+                this.#ringEnabled = !this.#ringEnabled;
+                this.#statusMsg = `External outline ring = ${this.#ringEnabled}`;
+              },
+
+              Text(
+                $(if (this.#ringEnabled) 'Outline On + Shadow' else 'Outline Off + Shadow')
+              ) { style: captionTextStyle }
+            }
+            Box {
+              style: Style {
+                width: px(160.0),
+                height: px(64.0),
+                borderWidth: 1.0,
+                justify: Justify.Center,
+                align: Align.Center,
+
+                useProp(backgroundProp, surfaceSunken)
+                useProp(borderColorProp, borderSubtle)
+                useProp(cornerRadiusProp, radiusMd)
+              },
+
+              Text('Absolute inset') { style: captionTextStyle }
+              Box {
+                style: Style {
+                  position: Position.Absolute,
+                  top: px(5.0),
+                  right: px(6.0),
+                  padding: { x: 6.0, y: 2.0 },
+                  cornerRadius: 999.0,
+                  background: indigo.s500
+                },
+
+                Text(
+                  'top:5 right:6'
+                ) {
+                  style: Style {
+                    fontSize: 10.0,
+                    fontWeight: 600,
+                    color: rgba(1.0, 1.0, 1.0, 1.0)
+                  }
+                }
+              }
+            }
+          }
+          Box {
+            style: Style {
+              width: full,
+              padding: { y: 6.0 },
+              axis: Axis.Row,
+              justify: Justify.SpaceEvenly,
+
+              useProp(backgroundProp, surfaceSunken)
+              useProp(cornerRadiusProp, radiusMd)
+            },
+
+            Text('Justify.SpaceEvenly A') { style: captionTextStyle }
+            Text('Justify.SpaceEvenly B') { style: captionTextStyle }
+            Text('Justify.SpaceEvenly C') { style: captionTextStyle }
+          }
+        }
+      ))
+      $(specimenCard(
+        'Typography & Rich Text Primitives (`examples/zenafx/typography_spans`)',
+        'TextDecoration, letterSpacing, NoWrap + Ellipsis, interactive Flow links, single-node TextSpan, RangeDecoration, and multi-caret TextCaret.',
+        @ui Box {
+          style: Style { width: full, axis: Axis.Column, gap: 8.0 },
+
+          Box {
+            style: wrapRowStyle,
+
+            Text('Underline') {
+              style: Style {
+                fontSize: 13.0,
+                textDecoration: TextDecoration.Underline,
+
+                useProp(textColorProp, textPrimary)
+              }
+            }
+            Text('LineThrough') {
+              style: Style {
+                fontSize: 13.0,
+                textDecoration: TextDecoration.LineThrough,
+
+                useProp(textColorProp, textMuted)
+              }
+            }
+            Text(
+              'LETTER SPACING'
+            ) {
+              style: Style {
+                fontSize: 12.0,
+                fontWeight: 600,
+                letterSpacing: 2.2,
+                color: teal.s600
+              }
+            }
+            Box {
+              style: Style {
+                width: px(190.0),
+                padding: { x: 8.0, y: 3.0 },
+                borderWidth: 1.0,
+
+                useProp(backgroundProp, surfaceSunken)
+                useProp(borderColorProp, borderSubtle)
+                useProp(cornerRadiusProp, radiusMd)
+              },
+
+              Text('Ellipsis truncation inside fixed width') {
+                style: Style {
+                  width: full,
+                  fontSize: 12.5,
+                  whiteSpace: WhiteSpace.NoWrap,
+                  textOverflow: TextOverflow.Ellipsis,
+
+                  useProp(textColorProp, textPrimary)
+                }
+              }
+            }
+          }
+          Flow {
+            style: Style { width: full },
+
+            Text('Click inline ') { style: flowBodyStyle }
+            Text('Flow Link Primitive') {
+              style: flowLinkStyle,
+              role: Role.Link,
+              onDown: () => {
+                this.#statusMsg = 'Clicked Flow Link Primitive';
+              }
+            }
+            Text(' inside mixed-style paragraph flow.') { style: flowBodyStyle }
+          }
+          Box {
+            style: monoBoxStyle,
+
+            Text(primitiveCode) { style: monoLineStyle, spans: spans }
+          }
+          Box {
+            style: monoBoxStyle,
+
+            Text(
+              primitiveDeco
+            ) { style: monoLineStyle, decorations: decorations }
+          }
+          Box {
+            style: monoBoxStyle,
+
+            Text(primitiveCarets) { style: monoLineStyle, carets: carets }
+          }
+        }
+      ))
+      $(specimenCard(
+        'Vectors, ImageFit & Anchored Overlays (`examples/zenafx/vectors_overlays`)',
+        'Direct VectorGraphic (`pathCmds` + `solidPaint`), `createImage` + `ImageFit` modes, and anchored `OverlayTier.Popover`.',
+        @ui Box {
+          style: Style { width: full, axis: Axis.Column, gap: 10.0 },
+
+          Box {
+            style: wrapRowStyle,
+
+            Vector {
+              graphic: waveGraphic,
+              style: Style { width: px(28.0), height: px(28.0) }
+            }
+            Vector {
+              graphic: badgeGraphic,
+              style: Style { width: px(28.0), height: px(28.0) }
+            }
+            Box {
+              style: fitThumbFrameStyle,
+
+              Image {
+                image: $(imgId),
+                fit: ImageFit.Contain,
+                cornerRadius: 6.0,
+                style: Style { width: full, height: full }
+              }
+            }
+            Box {
+              style: fitThumbFrameStyle,
+
+              Image {
+                image: $(imgId),
+                fit: ImageFit.Cover,
+                cornerRadius: 6.0,
+                style: Style { width: full, height: full }
+              }
+            }
+            Box {
+              style: fitThumbFrameStyle,
+
+              Image {
+                image: $(imgId),
+                fit: ImageFit.Fill,
+                cornerRadius: 6.0,
+                style: Style { width: full, height: full }
+              }
+            }
+            AnchorProbeButton(
+              (msg) => {
+                this.#statusMsg = msg;
+              }
+            )
+          }
+        }
+      ))
+    };
+  }
+}
