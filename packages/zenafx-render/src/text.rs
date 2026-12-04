@@ -456,7 +456,15 @@ impl TextEngine {
             };
         };
         let rebroke = break_at(run, available_width);
-        let measured = measured_of(&run.layout);
+        let mut measured = measured_of(&run.layout);
+        if run.style().white_space == WhiteSpace::NoWrap {
+            // Ensure `Taffy`'s integer pixel rounding cannot round an
+            // unconstrained `NoWrap` node narrower than `prepare_ellipsis`'s
+            // `calculate_content_widths().max`, which would otherwise trigger
+            // self-truncation at the text's own intrinsic width.
+            let full_w = run.layout.calculate_content_widths().max;
+            measured.width = measured.width.max(full_w).ceil();
+        }
         if rebroke {
             let ver = self.bump_version();
             if let Some(run) = self.runs.get_mut(id as usize).and_then(Option::as_mut) {
@@ -1259,6 +1267,17 @@ mod tests {
         let run = text.get(nw).unwrap();
         assert!(run.is_ellipsized(), "should ellipsize when constrained to 60px");
         assert!(run.paint_layout().width() <= 61.0, "ellipsized width should fit: {}", run.paint_layout().width());
+
+        // Regression test: `NoWrap` + `Ellipsis` measured unconstrained and placed
+        // via Taffy's layout solver must never self-truncate to `...`.
+        let label = text.register_run("Port Window", &nowrap);
+        let m = text.measure_run(label, None);
+        text.prepare_ellipsis(label, m.width);
+        assert!(
+            !text.get(label).unwrap().is_ellipsized(),
+            "unconstrained NoWrap+Ellipsis run must fit its own measured width ({})",
+            m.width
+        );
     }
 
     #[test]
