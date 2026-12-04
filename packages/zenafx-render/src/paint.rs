@@ -21,7 +21,8 @@ use vello_cpu::{Image, ImageSource, Pixmap, RenderContext, Resources};
 use super::text::TextEngine;
 use super::types::{
     BorderColors, ClipRect, Color, Command, Corners, DecorationCmd, DecorationUnderline, Edges,
-    FillRule, ImageCmd, ImageFit, LineCap, LineJoin, Quad, Rect, Shadow, VectorCmd, VectorPaint,
+    FillRule, ImageCmd, ImageFit, LineCap, LineJoin, Quad, Rect, ScaleTransform, Shadow,
+    VectorCmd, VectorPaint,
 };
 
 /// Pixel padding around a dirty bounding box to capture AA fringes and strokes.
@@ -357,12 +358,15 @@ impl Painter {
 
         let base_xf =
             Affine::translate((-(tile.x0 as f64), -(tile.y0 as f64))) * Affine::scale(scale as f64);
-        ctx.set_transform(base_xf);
+        let mut current_xf = base_xf;
+        let mut xf_stack: Vec<Affine> = Vec::new();
+        ctx.set_transform(current_xf);
 
         // Lazily push clips only when at least one intersecting draw command sits
         // inside them, keeping clip stack balanced and skipping clipped subtrees.
         struct PendingClip<'a> {
             clip: &'a ClipRect,
+            xf: Affine,
             emitted: bool,
         }
         let mut clip_stack: Vec<PendingClip<'_>> = Vec::new();
@@ -371,6 +375,7 @@ impl Painter {
                 Command::PushClip(c) => {
                     clip_stack.push(PendingClip {
                         clip: c,
+                        xf: current_xf,
                         emitted: false,
                     });
                 }
@@ -381,6 +386,15 @@ impl Painter {
                         ctx.pop_clip_path();
                     }
                 }
+                Command::PushTransform(t) => {
+                    xf_stack.push(current_xf);
+                    current_xf *= scale_affine(*t);
+                    ctx.set_transform(current_xf);
+                }
+                Command::PopTransform => {
+                    current_xf = xf_stack.pop().unwrap_or(base_xf);
+                    ctx.set_transform(current_xf);
+                }
                 _ => {
                     if entry.bounds.width <= 0.0
                         || entry.bounds.height <= 0.0
@@ -388,13 +402,19 @@ impl Painter {
                     {
                         continue;
                     }
+                    let mut pushed_clip = false;
                     for pending in &mut clip_stack {
                         if !pending.emitted {
+                            ctx.set_transform(pending.xf);
                             ctx.push_clip_path(&rounded_path(&pending.clip.rect, pending.clip.radii));
                             pending.emitted = true;
+                            pushed_clip = true;
                         }
                     }
-                    draw_single_command(ctx, &mut self.resources, &entry.cmd, text, base_xf);
+                    if pushed_clip {
+                        ctx.set_transform(current_xf);
+                    }
+                    draw_single_command(ctx, &mut self.resources, &entry.cmd, text, current_xf);
                 }
             }
         }
@@ -623,7 +643,9 @@ fn draw_full_into(
     ctx.fill_rect(&KRect::new(0.0, 0.0, width as f64, height as f64));
 
     let base_xf = Affine::scale(scale as f64);
-    ctx.set_transform(base_xf);
+    let mut current_xf = base_xf;
+    let mut xf_stack: Vec<Affine> = Vec::new();
+    ctx.set_transform(current_xf);
 
     // A component may leave clips unbalanced; the rasterizer must not be
     // left holding them, so they are counted and popped at the end.
@@ -640,7 +662,16 @@ fn draw_full_into(
                     clips -= 1;
                 }
             }
-            _ => draw_single_command(ctx, resources, command, text, base_xf),
+            Command::PushTransform(t) => {
+                xf_stack.push(current_xf);
+                current_xf *= scale_affine(*t);
+                ctx.set_transform(current_xf);
+            }
+            Command::PopTransform => {
+                current_xf = xf_stack.pop().unwrap_or(base_xf);
+                ctx.set_transform(current_xf);
+            }
+            _ => draw_single_command(ctx, resources, command, text, current_xf),
         }
     }
     for _ in 0..clips {
@@ -650,6 +681,18 @@ fn draw_full_into(
     ctx.set_transform(Affine::IDENTITY);
     ctx.flush();
     ctx.render(pixmap, resources);
+}
+
+fn scale_affine(t: ScaleTransform) -> Affine {
+    Affine::translate((t.tx as f64, t.ty as f64)) * Affine::scale(t.scale as f64)
+}
+
+fn compose_transforms(outer: ScaleTransform, inner: ScaleTransform) -> ScaleTransform {
+    ScaleTransform {
+        tx: outer.tx + outer.scale * inner.tx,
+        ty: outer.ty + outer.scale * inner.ty,
+        scale: outer.scale * inner.scale,
+    }
 }
 
 fn draw_single_command(
@@ -667,7 +710,7 @@ fn draw_single_command(
         Command::Vector(v) => draw_vector(ctx, v, base_xf),
         Command::Image(img) => draw_image(ctx, img, base_xf),
         Command::Decoration(d) => draw_decoration(ctx, d, 0.0, 0.0),
-        Command::PushClip(_) | Command::PopClip => {}
+        Command::PushClip(_) | Command::PopClip | Command::PushTransform(_) | Command::PopTransform => {}
     }
 }
 
@@ -1137,15 +1180,18 @@ fn build_snapshot(commands: &[Command], width: u16, height: u16, text: &TextEngi
         height: height as f32,
     };
     let mut clip_stack = vec![viewport];
+    let mut xf_stack = vec![ScaleTransform::identity()];
     let mut out = Vec::with_capacity(commands.len());
     for cmd in commands {
+        let cur_xf = *xf_stack.last().unwrap_or(&ScaleTransform::identity());
         match cmd {
             Command::PushClip(c) => {
                 let cur = *clip_stack.last().unwrap_or(&viewport);
-                clip_stack.push(intersect_rect(&cur, &c.rect));
+                let mapped = cur_xf.map_rect(c.rect);
+                clip_stack.push(intersect_rect(&cur, &mapped));
                 out.push(CachedCmd {
                     cmd: cmd.clone(),
-                    bounds: c.rect,
+                    bounds: mapped,
                     run_version: 0,
                 });
             }
@@ -1164,9 +1210,38 @@ fn build_snapshot(commands: &[Command], width: u16, height: u16, text: &TextEngi
                     run_version: 0,
                 });
             }
+            Command::PushTransform(t) => {
+                let next_xf = compose_transforms(cur_xf, *t);
+                xf_stack.push(next_xf);
+                out.push(CachedCmd {
+                    cmd: cmd.clone(),
+                    bounds: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 0.0,
+                        height: 0.0,
+                    },
+                    run_version: 0,
+                });
+            }
+            Command::PopTransform => {
+                if xf_stack.len() > 1 {
+                    xf_stack.pop();
+                }
+                out.push(CachedCmd {
+                    cmd: Command::PopTransform,
+                    bounds: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 0.0,
+                        height: 0.0,
+                    },
+                    run_version: 0,
+                });
+            }
             _ => {
                 let cur = *clip_stack.last().unwrap_or(&viewport);
-                let outer = command_outer_bounds(cmd, text);
+                let outer = cur_xf.map_rect(command_outer_bounds(cmd, text));
                 let bounds = intersect_rect(&cur, &outer);
                 let run_version = match cmd {
                     Command::Glyphs(g) => text.run_version(g.run),
@@ -1239,7 +1314,7 @@ fn command_outer_bounds(cmd: &Command, text: &TextEngine) -> Rect {
         Command::Image(img) => expand_rect(&img.bounds, 2.0),
         Command::Decoration(d) => expand_rect(&d.bounds, d.border_width.max(0.0) * 0.5 + 3.0),
         Command::PushClip(c) => c.rect,
-        Command::PopClip => Rect {
+        Command::PopClip | Command::PushTransform(_) | Command::PopTransform => Rect {
             x: 0.0,
             y: 0.0,
             width: 0.0,
@@ -1301,6 +1376,8 @@ fn cached_cmd_eq(a: &CachedCmd, b: &CachedCmd, dy: i32) -> bool {
             offset_rect(&ca.rect, 0.0, dy_f) == cb.rect && ca.radii == cb.radii
         }
         (Command::PopClip, Command::PopClip) => true,
+        (Command::PushTransform(ta), Command::PushTransform(tb)) => dy == 0 && ta == tb,
+        (Command::PopTransform, Command::PopTransform) => true,
         _ => false,
     }
 }
@@ -1372,6 +1449,13 @@ fn detect_vertical_scroll(old: &[CachedCmd], next: &[CachedCmd]) -> Option<Scrol
         let Some(&(_oc, os, oe)) = old_clips.iter().find(|(c, _, _)| *c == *nc) else {
             continue;
         };
+        let has_transform = old[os..oe]
+            .iter()
+            .chain(&next[*ns..*ne])
+            .any(|c| matches!(c.cmd, Command::PushTransform(_) | Command::PopTransform));
+        if has_transform {
+            continue;
+        }
         // Look for a dominant integer vertical delta among matching runs/quads.
         let mut dy_counts: Vec<(i32, usize)> = Vec::new();
         for nj in *ns..*ne {
@@ -1585,7 +1669,10 @@ fn command_y(cmd: &Command) -> Option<f32> {
         Command::Decoration(d) => Some(d.bounds.y),
         Command::Vector(v) => Some(v.bounds.y),
         Command::Image(img) => Some(img.bounds.y),
-        Command::PushClip(_) | Command::PopClip => None,
+        Command::PushClip(_)
+        | Command::PopClip
+        | Command::PushTransform(_)
+        | Command::PopTransform => None,
     }
 }
 
@@ -2721,5 +2808,58 @@ mod tests {
                 "unexpected 2x crop pixel at ({cx}, {cy}): {hp:?}"
             );
         }
+    }
+
+    #[test]
+    fn subtree_scale_transform_paints_crisp_scaled_quad_glyphs_and_tiles() {
+        let mut text = TextEngine::new();
+        let run = text.register_run(
+            "Zoom",
+            &TextStyle {
+                color: Color::rgb(0.0, 0.0, 0.0),
+                size: 14.0,
+                ..TextStyle::default()
+            },
+        );
+        let _ = text.measure_run(run, None);
+
+        // Box designed at 1x (20, 10, 30x20), scaled 2.0 around (20, 10) -> visual (20..80, 10..50).
+        let xf = ScaleTransform::identity().compose_local(20.0, 10.0, 2.0);
+        let frame = |fill: Color| -> Vec<Command> {
+            vec![
+                Command::PushTransform(xf),
+                Command::Quad(Quad::plain(
+                    Rect {
+                        x: 20.0,
+                        y: 10.0,
+                        width: 30.0,
+                        height: 20.0,
+                    },
+                    fill,
+                )),
+                Command::Glyphs(Glyphs {
+                    run,
+                    x: 22.0,
+                    y: 12.0,
+                    opacity: 1.0,
+                }),
+                Command::PopTransform,
+            ]
+        };
+
+        let mut p = Painter::new(140, 100);
+        p.draw(&frame(Color::rgb(0.1, 0.5, 0.9)), WHITE, &text);
+        // Inside scaled box (x=70 > unscaled 50, y=42 > unscaled 30).
+        let inside = at(&p, 70, 42);
+        assert!(inside.b > 200 && inside.r < 50, "expected scaled quad at (70,42): {inside:?}");
+        let outside = at(&p, 85, 42);
+        assert_eq!((outside.r, outside.g, outside.b), (255, 255, 255));
+
+        // Incremental tile damage must track scaled bounds and match full frame pixels.
+        let updated = frame(Color::rgb(0.9, 0.2, 0.2));
+        p.draw(&updated, WHITE, &text);
+        let mut fresh = Painter::new(140, 100);
+        fresh.draw(&updated, WHITE, &text);
+        assert_eq!(p.pixels(), fresh.pixels());
     }
 }

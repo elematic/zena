@@ -229,6 +229,7 @@ let BP_ACCENT_COLOR = 70 as u32;
 let BP_CARET_COLOR = 71 as u32;
 let BP_SELECTION_BACKGROUND = 72 as u32;
 let BP_FOCUS_RING_COLOR = 73 as u32;
+let BP_SCALE = 74 as u32;
 
 var nextCustomKeyId = 1 as u32;
 let customProperties = new HashMap<u32, PropertyDef>();
@@ -500,7 +501,10 @@ function builtinId(bp: BuiltinProperty) {
   if (bp == BuiltinProperty.SelectionBackground) {
     return BP_SELECTION_BACKGROUND;
   }
-  return BP_FOCUS_RING_COLOR;
+  if (bp == BuiltinProperty.FocusRingColor) {
+    return BP_FOCUS_RING_COLOR;
+  }
+  return BP_SCALE;
 }
 
 function propertyIdOf(key: StyleKey) {
@@ -640,7 +644,8 @@ function propValueType(pid: u32): Option<ValueType> {
     || pid == BP_OPACITY
     || pid == BP_TEXT_SIZE
     || pid == BP_TEXT_WEIGHT
-    || pid == BP_LETTER_SPACING) {
+    || pid == BP_LETTER_SPACING
+    || pid == BP_SCALE) {
     return some(ValueType.Number);
   }
   if (pid == BP_OVERFLOW_X
@@ -1271,6 +1276,19 @@ export function a11yStateBit(ha: HostAttribute): u32 {
   return 0 as u32;
 }
 
+export function forcedStateBit(ha: HostAttribute): u32 {
+  if (ha == HostAttribute.Hovered) {
+    return 1 as u32;
+  }
+  if (ha == HostAttribute.Pressed) {
+    return 2 as u32;
+  }
+  if (ha == HostAttribute.Focused) {
+    return 4 as u32;
+  }
+  return 0 as u32;
+}
+
 function isHostFlagAttr(ha: HostAttribute): boolean {
   if (ha == HostAttribute.Text
     || ha == HostAttribute.Box
@@ -1294,13 +1312,16 @@ function readHostFlagAttr(node: LogicalNode, ha: HostAttribute): boolean {
     return !node.isSlot && !(node.baseStyle is NodeStyleText);
   }
   if (ha == HostAttribute.Hovered) {
-    return isAtOrBeneath(hoveredLogical, node.id);
+    return isAtOrBeneath(hoveredLogical, node.id)
+      || (node.forcedStates & 1 as u32) != 0 as u32;
   }
   if (ha == HostAttribute.Pressed) {
-    return isAtOrBeneath(pressedLogical, node.id);
+    return isAtOrBeneath(pressedLogical, node.id)
+      || (node.forcedStates & 2 as u32) != 0 as u32;
   }
   if (ha == HostAttribute.Focused) {
-    return isAtOrBeneath(focusedLogical, node.id);
+    return isAtOrBeneath(focusedLogical, node.id)
+      || (node.forcedStates & 4 as u32) != 0 as u32;
   }
   if (ha == HostAttribute.PrefersDark) {
     return hostEnv.prefersDark;
@@ -2154,6 +2175,15 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.inset.left;
     };
+    let scale = if (let Some {value} = getResolved(node, BP_SCALE)) {
+      if (value is StyleValueNumber && value.value > 0.0) {
+        value.value;
+      } else {
+        baseBox.scale;
+      };
+    } else {
+      baseBox.scale;
+    };
 
     new Box(
       width,
@@ -2171,7 +2201,8 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
       pos,
       new Inset(insTop, insRight, insBottom, insLeft),
       overX,
-      overY
+      overY,
+      scale
     );
   } else {
     baseBox;
@@ -2915,6 +2946,9 @@ export function queryResolvedProperty(node: LogicalNode, key: StyleKey): Option<
   }
   if (pid == BP_PADDING_LEFT) {
     return someVal(new StyleValueNumber(node.flushedBox.padding.left));
+  }
+  if (pid == BP_SCALE) {
+    return someVal(new StyleValueNumber(node.flushedBox.scale));
   }
   if (pid == BP_GAP && node.flushedLayout is LayoutFlex) {
     return someVal(

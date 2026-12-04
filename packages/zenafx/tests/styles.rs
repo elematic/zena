@@ -1399,3 +1399,147 @@ fn host_env_facts_platform_defaults_and_phase1a_style_properties() {
         Some(StyleValue::Flag(true))
     );
 }
+
+#[test]
+fn scale_mark_traversal_metrics_and_forced_states() {
+    let mut rt = new_runtime();
+    let area = Size {
+        width: 500.0,
+        height: 300.0,
+    };
+
+    let root = rt.root().unwrap();
+    let zoom_node = NodeDef {
+        own_box: OwnBox {
+            padding: zenafx::ui::types::Edges::all(10.0),
+            scale: 2.0,
+            ..OwnBox::default()
+        },
+        layout: Layout::Flex(Flex {
+            axis: Axis::Column,
+            gap: 8.0,
+            ..Flex::default()
+        }),
+        child_count: 2,
+        ..plain_box(Length::Auto, Length::Auto)
+    };
+    let child_box = NodeDef {
+        own_box: OwnBox {
+            width: Length::Px(80.0),
+            height: Length::Px(32.0),
+            ..OwnBox::default()
+        },
+        style: NodeStyle::Fill(BoxStyle {
+            background: Some(color(0.2, 0.2, 0.2)),
+            ..BoxStyle::default()
+        }),
+        ..plain_box(Length::Px(80.0), Length::Px(32.0))
+    };
+    let txt = text_def("Ag");
+
+    rt.render(
+        root,
+        TemplateRef::Fresh(TemplateDef {
+            id: 901,
+            nodes: vec![
+                NodeDef {
+                    first_child: 1,
+                    child_count: 1,
+                    ..plain_box(Length::Px(500.0), Length::Px(300.0))
+                },
+                NodeDef {
+                    first_child: 2,
+                    child_count: 2,
+                    ..zoom_node
+                },
+                child_box,
+                txt,
+            ],
+            bindings: vec![],
+        }),
+        vec![],
+    )
+    .unwrap();
+
+    // Mark & traversal
+    assert!(rt.set_mark(root, 1, "zoom".to_string()).unwrap());
+    assert!(rt.set_mark(root, 2, "target".to_string()).unwrap());
+    assert!(rt.set_mark(root, 3, "label".to_string()).unwrap());
+
+    let zoom_lid = rt.resolve_logical(root, 1).unwrap().unwrap();
+    let target_lid = rt.resolve_logical(root, 2).unwrap().unwrap();
+    let label_lid = rt.resolve_logical(root, 3).unwrap().unwrap();
+
+    let found = rt
+        .find_logical_nodes(root, Some("target".to_string()))
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, target_lid);
+    assert_eq!(found[0].kind, "box");
+
+    let children = rt.logical_children(zoom_lid).unwrap();
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0].mark, "target");
+    assert_eq!(children[1].mark, "label");
+    assert!(children[1].is_text);
+
+    // Draw & check metrics
+    let cmds = rt.draw(area).unwrap();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::PushTransform(t) if (t.scale - 2.0).abs() < 1e-4)),
+        "expected PushTransform(2.0)"
+    );
+
+    let m = rt
+        .logical_node_metrics(target_lid, Some(zoom_lid))
+        .unwrap()
+        .expect("node metrics");
+    assert!((m.bounds.width - 80.0).abs() < 1e-3);
+    assert!((m.visual_bounds.width - 80.0).abs() < 1e-3);
+    assert!((m.scale - 2.0).abs() < 1e-3);
+
+    let vp_m = rt
+        .logical_node_metrics(target_lid, None)
+        .unwrap()
+        .expect("viewport node metrics");
+    assert!((vp_m.visual_bounds.width - 160.0).abs() < 1e-3);
+    assert!((vp_m.visual_bounds.height - 64.0).abs() < 1e-3);
+
+    let tm = rt
+        .logical_text_metrics(label_lid)
+        .unwrap()
+        .expect("text metrics");
+    assert!(tm.width > 0.0 && tm.height > 0.0 && tm.ascent > 0.0 && tm.cap_height > 0.0);
+    assert!(rt.logical_text_metrics(target_lid).unwrap().is_none());
+
+    // Forced pseudo-state (`hovered`) + `BuiltinProperty::Scale` via stylesheet
+    rt.define_stylesheet(StylesheetDef {
+        id: 77,
+        conditions: vec![Condition::Flag(StyleKey::Host(HostAttribute::Hovered))],
+        rules: vec![
+            Rule {
+                when: Some(0),
+                then: vec![
+                    decl(
+                        StyleKey::Builtin(BuiltinProperty::Background),
+                        StyleValue::Color(color(0.9, 0.1, 0.1)),
+                    ),
+                    decl(
+                        StyleKey::Builtin(BuiltinProperty::Scale),
+                        StyleValue::Number(1.25),
+                    ),
+                ],
+            },
+        ],
+    })
+    .unwrap();
+    rt.attach_stylesheet(root, 2, 77, Reach::Node).unwrap();
+    assert!(rt
+        .set_forced_states(root, 0, Some(true), None, None, true)
+        .unwrap());
+    let qs = quads(&rt.draw(area).unwrap());
+    assert!(qs.iter().any(|q| q.background == Some(color(0.9, 0.1, 0.1))));
+    let scaled_again = rt.logical_node_metrics(target_lid, None).unwrap().unwrap();
+    assert!((scaled_again.scale - 2.5).abs() < 1e-3);
+}

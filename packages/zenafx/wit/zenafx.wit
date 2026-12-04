@@ -202,6 +202,20 @@ interface style {
     end: u32,
   }
 
+  /// Real shaped font and line metrics for a text or flow node in 1x DIPs.
+  record text-metrics {
+    width: f32,
+    height: f32,
+    baseline: f32,
+    ascent: f32,
+    descent: f32,
+    cap-height: f32,
+    x-height: f32,
+    line-height: f32,
+    first-line-x: f32,
+    first-line-y: f32,
+  }
+
   enum caret-style {
     bar,
     block,
@@ -304,6 +318,8 @@ interface style {
     inset: inset,
     overflow-x: overflow,
     overflow-y: overflow,
+    /// Subtree visual display multiplier around the node's top-left origin (default `1.0`).
+    scale: f32,
   }
 
   /// Children as items in a row or a column.
@@ -537,14 +553,18 @@ package zenafx:host@0.1.0 {
   interface scene {
     use zenafx:ui/geometry@0.1.0.{rect, size};
     use zenafx:ui/style@0.1.0.{
+      axis,
       box,
       box-style,
       color,
+      corners,
+      edges,
       image-content,
       image-id,
       layout,
       range-decoration,
       text-caret,
+      text-metrics,
       text-range,
       text-span,
       text-style,
@@ -1056,7 +1076,47 @@ package zenafx:host@0.1.0 {
 
       /// Word byte range surrounding `offset`.
       text-word-bounds: func(target: u32, offset: u32) -> text-range;
+
+      /// Set or clear an optional non-visual metadata `mark` tag on `target`.
+      set-mark: func(target: u32, mark: string);
+
+      /// Resolve `target` within this node to a non-owning logical node ID.
+      logical-id: func(target: u32) -> option<u32>;
     }
+
+    /// Non-owning summary of a mounted node returned by tree traversal queries.
+    record node-summary {
+      id: u32,
+      mark: string,
+      kind: string,
+      focusable: bool,
+      is-text: bool,
+    }
+
+    /// Computed layout, visual bounds, box-model, and flex metrics for a mounted node.
+    record node-metrics {
+      bounds: rect,
+      visual-bounds: rect,
+      margin: edges,
+      padding: edges,
+      border-widths: edges,
+      corner-radii: corners,
+      axis: axis,
+      gap: f32,
+      scale: f32,
+    }
+
+    /// Direct non-slot child summaries of mounted logical node `id`.
+    node-children: func(id: u32) -> list<node-summary>;
+
+    /// Descendant and self summaries under `root` (filtered by `mark` when `some`).
+    find-nodes: func(root: u32, mark: option<string>) -> list<node-summary>;
+
+    /// Computed layout and box-model metrics for mounted logical node `id`.
+    get-node-metrics: func(id: u32, relative-to: option<u32>) -> option<node-metrics>;
+
+    /// Shaped text font and line metrics for mounted text/flow logical node `id`.
+    get-text-metrics: func(id: u32) -> option<text-metrics>;
 
     /// Decode PNG, JPEG, or WebP image bytes into a retained RGBA texture handle.
     create-image: func(bytes: list<u8>) -> result<image-id, string>;
@@ -1222,6 +1282,7 @@ package zenafx:host@0.1.0 {
       caret-color,
       selection-background,
       focus-ring-color,
+      scale,
     }
 
     variant style-key {
@@ -1288,6 +1349,14 @@ package zenafx:host@0.1.0 {
     detach-stylesheet: func(target-node: borrow<node>, target: u32, stylesheet: u32) -> bool;
     set-flag: func(target-node: borrow<node>, target: u32, key: u32, value: bool) -> bool;
     set-state: func(target-node: borrow<node>, target: u32, state: host-attribute, value: bool) -> bool;
+    set-forced-states: func(
+      target-node: borrow<node>,
+      target: u32,
+      hovered: option<bool>,
+      pressed: option<bool>,
+      focused: option<bool>,
+      subtree: bool,
+    ) -> bool;
     set-number: func(target-node: borrow<node>, target: u32, key: u32, value: option<f32>) -> bool;
     set-declarations: func(target-node: borrow<node>, target: u32, decls: list<declaration>) -> bool;
     set-scope-owner: func(target-node: borrow<node>, owner: borrow<node>) -> bool;

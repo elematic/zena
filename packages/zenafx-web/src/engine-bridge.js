@@ -11,7 +11,9 @@ import {
   decodePointerOutcome,
   decodeRect,
   decodeRectList,
+  decodeRenderNodeMetrics,
   decodeSize,
+  decodeTextMetrics,
   decodeTextRange,
   decodeU32,
   decodeU32List,
@@ -231,6 +233,18 @@ export class RenderEngine {
     const ok = this.#exports.core_bounds(this.#handle, renderId >>> 0);
     if (!ok) return null;
     return decodeRect(this.#readOutBytes());
+  }
+
+  coreNodeMetrics(renderId) {
+    const ok = this.#exports.core_node_metrics(this.#handle, renderId >>> 0);
+    if (!ok) return null;
+    return decodeRenderNodeMetrics(this.#readOutBytes());
+  }
+
+  coreTextMetrics(renderId) {
+    const ok = this.#exports.core_text_metrics(this.#handle, renderId >>> 0);
+    if (!ok) return null;
+    return decodeTextMetrics(this.#readOutBytes());
   }
 
   coreCreateImage(bytes) {

@@ -785,6 +785,73 @@ export class ZenaFxComponentRunner {
         view.setUint32(retptr + 4, r.end >>> 0, true);
       },
 
+      '[method]node.set-mark': (node, target, markPtr, markLen) => {
+        if (cm.memory === null) {
+          throw new Error('Guest component has no linear memory');
+        }
+        this.#platform.setMarkFromGuest(
+          cm.memory,
+          node,
+          target,
+          markPtr,
+          markLen,
+        );
+      },
+
+      '[method]node.logical-id': (node, target, retptr) => {
+        if (cm.memory === null) {
+          throw new Error('Guest component has no linear memory');
+        }
+        this.#platform.resolveLogicalToGuest(cm.memory, node, target, retptr);
+      },
+
+      'node-children': (id, retptr) => {
+        if (cm.memory === null || cm.realloc === null) {
+          throw new Error('Guest component has no linear memory or realloc');
+        }
+        this.#platform.logicalChildrenToGuest(
+          cm.memory,
+          cm.realloc,
+          id,
+          retptr,
+        );
+      },
+
+      'find-nodes': (root, hasMark, markPtr, markLen, retptr) => {
+        if (cm.memory === null || cm.realloc === null) {
+          throw new Error('Guest component has no linear memory or realloc');
+        }
+        this.#platform.findLogicalNodesFromGuest(
+          cm.memory,
+          cm.realloc,
+          root,
+          hasMark !== 0,
+          markPtr,
+          markLen,
+          retptr,
+        );
+      },
+
+      'get-node-metrics': (id, hasRel, rel, retptr) => {
+        if (cm.memory === null) {
+          throw new Error('Guest component has no linear memory');
+        }
+        this.#platform.logicalNodeMetricsToGuest(
+          cm.memory,
+          id,
+          hasRel !== 0,
+          rel,
+          retptr,
+        );
+      },
+
+      'get-text-metrics': (id, retptr) => {
+        if (cm.memory === null) {
+          throw new Error('Guest component has no linear memory');
+        }
+        this.#platform.logicalTextMetricsToGuest(cm.memory, id, retptr);
+      },
+
       'create-image': (bytesPtr, bytesLen, retptr) => {
         if (cm.memory === null || cm.realloc === null) {
           throw new Error('Guest component has no linear memory or realloc');
@@ -863,6 +930,32 @@ export class ZenaFxComponentRunner {
 
       'set-state': (node, target, state, value) => {
         const ok = this.#platform.setState(node, target, state, value !== 0);
+        if (ok) this.#afterSceneMutation();
+        return ok ? 1 : 0;
+      },
+
+      'set-forced-states': (
+        node,
+        target,
+        hasHovered,
+        hovered,
+        hasPressed,
+        pressed,
+        hasFocused,
+        focused,
+        subtree,
+      ) => {
+        const ok = this.#platform.setForcedStates(
+          node,
+          target,
+          hasHovered !== 0,
+          hovered !== 0,
+          hasPressed !== 0,
+          pressed !== 0,
+          hasFocused !== 0,
+          focused !== 0,
+          subtree !== 0,
+        );
         if (ok) this.#afterSceneMutation();
         return ok ? 1 : 0;
       },

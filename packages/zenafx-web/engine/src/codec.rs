@@ -12,9 +12,10 @@ use zenafx_render::types::{
     DecorationLayer, DecorationUnderline, Edges, FillRule, Flex, FlexWrap, Flow,
     ImageContent, ImageFit, Inset, Justify, Layout, Length, LineCap, LineJoin, LiveRegion,
     Outline, Overflow, OverlayAnchor, OverlayDismissReason, OverlaySpec, OverlayTier, OwnBox,
-    PathCmd, PathData, Placement, Point, Position, QuadCurve, RangeDecoration, Rect, Role,
-    Semantics, Shadow, TextAlign, TextCaret, TextDecoration, TextOverflow, TextSpan, TextStyle,
-    VectorGraphic, VectorLayer, VectorPaint, VectorStroke, WhiteSpace,
+    PathCmd, PathData, Placement, Point, Position, QuadCurve, RangeDecoration, Rect,
+    RenderNodeMetrics, Role, Semantics, Shadow, TextAlign, TextCaret, TextDecoration,
+    TextMetrics, TextOverflow, TextSpan, TextStyle, VectorGraphic, VectorLayer, VectorPaint,
+    VectorStroke, WhiteSpace,
 };
 
 pub struct Reader<'a> {
@@ -354,6 +355,7 @@ impl<'a> Reader<'a> {
         let inset = self.inset()?;
         let overflow_x = self.overflow()?;
         let overflow_y = self.overflow()?;
+        let scale = self.f32()?;
         Some(OwnBox {
             width,
             height,
@@ -371,6 +373,7 @@ impl<'a> Reader<'a> {
             inset,
             overflow_x,
             overflow_y,
+            scale,
         })
     }
 
@@ -1026,4 +1029,60 @@ pub fn encode_rects(rects: &[Rect], out: &mut Vec<u8>) {
         out.extend_from_slice(&r.width.to_le_bytes());
         out.extend_from_slice(&r.height.to_le_bytes());
     }
+}
+
+pub fn encode_node_metrics(m: &RenderNodeMetrics, out: &mut Vec<u8>) {
+    out.clear();
+    for v in [
+        m.design_bounds.x,
+        m.design_bounds.y,
+        m.design_bounds.width,
+        m.design_bounds.height,
+        m.visual_bounds.x,
+        m.visual_bounds.y,
+        m.visual_bounds.width,
+        m.visual_bounds.height,
+        m.margin.top,
+        m.margin.right,
+        m.margin.bottom,
+        m.margin.left,
+        m.padding.top,
+        m.padding.right,
+        m.padding.bottom,
+        m.padding.left,
+        m.border_widths.top,
+        m.border_widths.right,
+        m.border_widths.bottom,
+        m.border_widths.left,
+        m.corner_radii.top_left,
+        m.corner_radii.top_right,
+        m.corner_radii.bottom_right,
+        m.corner_radii.bottom_left,
+    ] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.push(match m.axis {
+        Axis::Row => 0,
+        Axis::Column => 1,
+    });
+    out.extend_from_slice(&m.gap.to_le_bytes());
+    out.extend_from_slice(&m.scale.to_le_bytes());
+}
+
+pub fn encode_text_metrics(tm: &TextMetrics, out: &mut Vec<u8>) {
+    encode_f32_slice(
+        &[
+            tm.width,
+            tm.height,
+            tm.baseline,
+            tm.ascent,
+            tm.descent,
+            tm.cap_height,
+            tm.x_height,
+            tm.line_height,
+            tm.first_line_x,
+            tm.first_line_y,
+        ],
+        out,
+    );
 }

@@ -12,14 +12,17 @@ package zenafx:platform@0.1.0;
 interface runtime {
   use zenafx:core/render@0.1.0.{
     a11y-states,
+    axis,
     box,
     box-style,
     caret-style,
     color,
     core-event,
+    corners,
     cursor,
     decoration-layer,
     decoration-underline,
+    edges,
     fill-rule,
     host-env,
     image-content,
@@ -41,10 +44,12 @@ interface runtime {
     cubic-curve,
     range-decoration,
     rect,
+    render-node-metrics,
     role,
     semantics,
     size,
     text-caret,
+    text-metrics,
     text-range,
     text-selection,
     text-span,
@@ -307,6 +312,8 @@ interface runtime {
     caret-color,
     selection-background,
     focus-ring-color,
+    // Subtree visual zoom multiplier (default 1.0)
+    scale,
   }
 
   /// Identity of a property or attribute.
@@ -522,6 +529,46 @@ interface runtime {
   /// Word byte range surrounding `offset`.
   text-word-bounds: func(id: u32, target: u32, offset: u32) -> text-range;
 
+  /// Attach or clear an optional non-visual metadata `mark` tag on `target` of `node`.
+  set-mark: func(node: u32, target: u32, mark: string) -> bool;
+
+  /// Non-owning summary of a mounted logical node returned by tree queries.
+  record node-summary {
+    id: u32,
+    mark: string,
+    kind: string,
+    focusable: bool,
+    is-text: bool,
+  }
+
+  /// Computed layout, visual bounds, box-model, and flex metrics relative to an optional container.
+  record node-metrics {
+    bounds: rect,
+    visual-bounds: rect,
+    margin: edges,
+    padding: edges,
+    border-widths: edges,
+    corner-radii: corners,
+    axis: axis,
+    gap: f32,
+    scale: f32,
+  }
+
+  /// Resolve `(node, target)` to its non-owning logical node ID.
+  resolve-logical: func(node: u32, target: u32) -> option<u32>;
+
+  /// Direct non-slot logical children of logical node `id`.
+  logical-children: func(id: u32) -> list<node-summary>;
+
+  /// All non-slot logical nodes in the subtree rooted at `root` (filtered by `mark` when `some`).
+  find-logical-nodes: func(root: u32, mark: option<string>) -> list<node-summary>;
+
+  /// Query computed layout and box-model metrics for logical node `id`.
+  logical-node-metrics: func(id: u32, relative-to: option<u32>) -> option<node-metrics>;
+
+  /// Query real shaped text font/line metrics for logical node `id`.
+  logical-text-metrics: func(id: u32) -> option<text-metrics>;
+
   /// Process watched-state notifications from `zenafx:core/render` on the
   /// window thread, recompute resolved styles, and flush ops to the core.
   /// Returns whether any style or layout changed.
@@ -568,10 +615,22 @@ interface runtime {
   /// Set a custom boolean flag fact on template position `target` of `node`.
   set-flag: func(node: u32, target: u32, key: u32, value: bool) -> bool;
 
-  /// Set a standard widget/accessibility state flag (`checked`, `mixed`,
-  /// `selected`, `expanded`, `disabled`, `invalid`, `readonly`, `modal`,
-  /// `busy`) on template position `target` of `node`.
+  /// Set a standard widget/accessibility or forced interaction state flag
+  /// (`checked`, `mixed`, `selected`, `expanded`, `disabled`, `invalid`,
+  /// `readonly`, `modal`, `busy`, `hovered`, `pressed`, `focused`) on template
+  /// position `target` of `node`.
   set-state: func(node: u32, target: u32, state: host-attribute, value: bool) -> bool;
+
+  /// Force or clear interaction pseudo-states (`hovered`, `pressed`, `focused`)
+  /// on `target` of `node` (and optionally across its mounted subtree).
+  set-forced-states: func(
+    node: u32,
+    target: u32,
+    hovered: option<bool>,
+    pressed: option<bool>,
+    focused: option<bool>,
+    subtree: bool,
+  ) -> bool;
 
   /// Set (or clear when `none`) a custom numeric fact on `target` of `node`.
   set-number: func(node: u32, target: u32, key: u32, value: option<f32>) -> bool;
