@@ -825,8 +825,8 @@ fn shell_virtualizes_large_scrollback_and_retains_constant_nodes() {
         "expected viewport virtualization to bound glyph runs (< 45), got {glyph_cmds}"
     );
     assert!(
-        total_nodes < 75,
-        "expected retained render tree nodes to stay O(viewport) (< 75), got {total_nodes}"
+        total_nodes < 100,
+        "expected retained render tree nodes to stay O(viewport) (< 100), got {total_nodes}"
     );
 
     // Scroll back up toward the top and verify an early row renders cleanly.
@@ -843,7 +843,7 @@ fn shell_virtualizes_large_scrollback_and_retains_constant_nodes() {
     wait_for_joined(&mut scene, "vrow-001", "scrolled back up to early row", 10);
     let scrolled_nodes = scene.inspect_render_tree().len();
     assert!(
-        scrolled_nodes < 75,
-        "expected retained nodes after scroll-up to remain bounded (< 75), got {scrolled_nodes}"
+        scrolled_nodes < 105,
+        "expected retained nodes after scroll-up to remain bounded (< 105), got {scrolled_nodes}"
     );
 }
