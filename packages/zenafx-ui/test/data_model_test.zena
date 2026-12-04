@@ -1,5 +1,6 @@
 import {HashSet} from 'zena:collections';
 import {growable} from 'zena:core';
+import {Effect} from 'zena:signals';
 import {suite, test} from 'zena:test';
 import {equal, isFalse, isNull, isTrue} from 'zena:assert';
 import {
@@ -253,6 +254,33 @@ export let tests = suite(
 
             sel.selectAll(keys);
             isTrue(sel.isEmpty);
+          }
+        );
+
+        test(
+          'notifies reactive observers when selection mutates externally',
+          () => {
+            let sel = new SelectionModel<String>(SelectionMode.Single);
+            sel.click('a');
+            var observed = false;
+            var runs = 0;
+            let eff = new Effect(
+              () => {
+                observed = sel.isSelected('b');
+                runs += 1;
+              }
+            );
+            isFalse(observed);
+            equal(runs, 1);
+
+            sel.click('b');
+            isTrue(observed);
+            equal(runs, 2);
+
+            sel.clear();
+            isFalse(observed);
+            equal(runs, 3);
+            eff.dispose();
           }
         );
       }

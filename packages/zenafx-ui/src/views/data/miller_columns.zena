@@ -297,6 +297,7 @@ export class MillerColumns<T> extends View {
   #columnWidth: f64;
   #previewWidth: f64;
   #ariaLabel: String;
+  #previewBranches: boolean;
 
   #onSelect: ((path: GrowableArray<TreeNode<T>>, preview: TreeNode<T> | null) => void) | null;
   #onActivate: ((node: TreeNode<T>) => void) | null;
@@ -308,11 +309,11 @@ export class MillerColumns<T> extends View {
   @signal var #columnStates: Array<MillerColumnState> = [];
   @signal var #previewNode: TreeNode<T> | null = null;
 
-  new(roots: GrowableArray<TreeNode<T>> = new GrowableArray<TreeNode<T>>(), itemLabel: (item: T) => String, itemIcon: ((node: TreeNode<T>) => IconSource | null) | null = null, itemSubtitle: ((item: T) => String) | null = null, previewBuilder: ((node: TreeNode<T>) => Mountable) | null = null, columnWidth: f64 = 200.0, previewWidth: f64 = 260.0, ariaLabel: String = 'Miller columns', onSelect: ((path: GrowableArray<TreeNode<T>>, preview: TreeNode<T> | null) => void) | null = null, onActivate: ((node: TreeNode<T>) => void) | null = null, onLoadChildren: ((node: TreeNode<T>, model: MillerModel<T>) => void) | null = null) : #model = new MillerModel<T>(
+  new(roots: GrowableArray<TreeNode<T>> = new GrowableArray<TreeNode<T>>(), itemLabel: (item: T) => String, itemIcon: ((node: TreeNode<T>) => IconSource | null) | null = null, itemSubtitle: ((item: T) => String) | null = null, previewBuilder: ((node: TreeNode<T>) => Mountable) | null = null, columnWidth: f64 = 200.0, previewWidth: f64 = 260.0, ariaLabel: String = 'Miller columns', onSelect: ((path: GrowableArray<TreeNode<T>>, preview: TreeNode<T> | null) => void) | null = null, onActivate: ((node: TreeNode<T>) => void) | null = null, onLoadChildren: ((node: TreeNode<T>, model: MillerModel<T>) => void) | null = null, previewBranches: boolean = false) : #model = new MillerModel<T>(
     roots
   ), #itemLabel = itemLabel, #itemIcon = itemIcon, #itemSubtitle = itemSubtitle, #previewBuilder = previewBuilder, #columnWidth = if (columnWidth
     > 80.0) columnWidth else 200.0, #previewWidth = if (previewWidth
-    > 120.0) previewWidth else 260.0, #ariaLabel = ariaLabel, #onSelect = onSelect, #onActivate = onActivate, #onLoadChildren = onLoadChildren, super() {
+    > 120.0) previewWidth else 260.0, #ariaLabel = ariaLabel, #previewBranches = previewBranches, #onSelect = onSelect, #onActivate = onActivate, #onLoadChildren = onLoadChildren, super() {
     this.#syncColumns();
   }
 
@@ -401,9 +402,14 @@ export class MillerColumns<T> extends View {
   }
 
   build(): TemplateInstance {
-    let previewStyle = Style {
-      ...previewPaneBaseStyle,
-      width: px(this.#previewWidth as f32)
+    let previewStyle = if (this.#previewBranches) {
+      Style {
+        ...previewPaneBaseStyle,
+        minWidth: px(this.#previewWidth as f32),
+        grow: 1.0
+      };
+    } else {
+      Style { ...previewPaneBaseStyle, width: px(this.#previewWidth as f32) };
     };
 
     let renderPreview = (node: TreeNode<T>) => {
@@ -585,11 +591,15 @@ export class MillerColumns<T> extends View {
       );
     }
     this.#columnStates = next;
-    this.#previewNode = this.#model.previewNode;
+    this.#previewNode = if (this.#previewBranches) {
+      this.#model.previewNode ?? this.#model.activeColumn.selectedNode;
+    } else {
+      this.#model.previewNode;
+    };
   }
 
   #autoScrollColumns(): void {
-    let hasPreview = this.#model.previewNode !== null;
+    let hasPreview = this.#previewNode !== null;
     let colCount = this.#model.columnCount;
     let totalContentWidth = (colCount as f64) * this.#columnWidth
       + (if (hasPreview) this.#previewWidth else 0.0);
