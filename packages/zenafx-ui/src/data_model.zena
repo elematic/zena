@@ -8,6 +8,7 @@
 import {HashMap, HashSet, OrderedHashSet} from 'zena:collections';
 import {Hashable} from 'zena:core';
 import {ceil, floor} from 'zena:math';
+import {signal} from 'zena:signals';
 
 /** Clamps `value` into `[low, high]`. */
 function clampI32(value: i32, low: i32, high: i32): i32 {
@@ -120,12 +121,14 @@ export final class SelectionModel<K extends Hashable> {
   #selected = new OrderedHashSet<K>();
   var #active: Option<K> = none;
   var #anchor: Option<K> = none;
+  @signal var #version: i32 = 0;
 
   new(this.mode = SelectionMode.Multiple) {}
 
   /** Number of currently selected keys. */
   count: i32 {
     get {
+      let _v = this.#version;
       return this.#selected.size;
     }
   }
@@ -133,6 +136,7 @@ export final class SelectionModel<K extends Hashable> {
   /** Whether no keys are selected. */
   isEmpty: boolean {
     get {
+      let _v = this.#version;
       return this.#selected.size == 0;
     }
   }
@@ -140,6 +144,7 @@ export final class SelectionModel<K extends Hashable> {
   /** The most recently focused or interacted key, if any. */
   active: Option<K> {
     get {
+      let _v = this.#version;
       return this.#active;
     }
   }
@@ -147,17 +152,20 @@ export final class SelectionModel<K extends Hashable> {
   /** The starting key for `rangeTo` (Shift+click) selection, if any. */
   anchor: Option<K> {
     get {
+      let _v = this.#version;
       return this.#anchor;
     }
   }
 
   /** Whether `key` is currently selected. */
   isSelected(key: K): boolean {
+    let _v = this.#version;
     return this.#selected.has(key);
   }
 
   /** Returns a snapshot of selected keys in insertion order. */
   selectedKeys(): GrowableArray<K> {
+    let _v = this.#version;
     let out = new GrowableArray<K>(this.#selected.size);
     for (let key in this.#selected) {
       out.push(key);
@@ -168,6 +176,7 @@ export final class SelectionModel<K extends Hashable> {
   /** Moves the active indicator without modifying the selected set. */
   setActive(key: Option<K>): void {
     this.#active = key;
+    this.#version += 1;
   }
 
   /** Replaces the selection with `key` and sets both `active` and `anchor` to `key`. */
@@ -176,6 +185,7 @@ export final class SelectionModel<K extends Hashable> {
     this.#selected.add(key);
     this.#active = some(key);
     this.#anchor = some(key);
+    this.#version += 1;
   }
 
   /**
@@ -194,6 +204,7 @@ export final class SelectionModel<K extends Hashable> {
       }
       this.#active = some(key);
       this.#anchor = some(key);
+      this.#version += 1;
       return;
     }
 
@@ -204,6 +215,7 @@ export final class SelectionModel<K extends Hashable> {
     }
     this.#active = some(key);
     this.#anchor = some(key);
+    this.#version += 1;
   }
 
   /**
@@ -251,6 +263,7 @@ export final class SelectionModel<K extends Hashable> {
       this.#selected.add(target);
       this.#anchor = some(target);
       this.#active = some(target);
+      this.#version += 1;
       return;
     }
 
@@ -263,6 +276,7 @@ export final class SelectionModel<K extends Hashable> {
       this.#selected.add(orderedKeys[i]);
     }
     this.#active = some(target);
+    this.#version += 1;
   }
 
   /**
@@ -284,6 +298,7 @@ export final class SelectionModel<K extends Hashable> {
       this.#anchor = none;
       this.#active = none;
     }
+    this.#version += 1;
   }
 
   /** Clears all selected keys along with `active` and `anchor`. */
@@ -291,10 +306,12 @@ export final class SelectionModel<K extends Hashable> {
     this.#selected.clear();
     this.#active = none;
     this.#anchor = none;
+    this.#version += 1;
   }
 
   /** Removes any selected, active, or anchor keys absent from `validKeys`. */
   prune(validKeys: HashSet<K>): void {
+    var changed = false;
     let toRemove = new GrowableArray<K>();
     for (let key in this.#selected) {
       if (!validKeys.has(key)) {
@@ -303,16 +320,22 @@ export final class SelectionModel<K extends Hashable> {
     }
     for (let key in toRemove) {
       this.#selected.delete(key);
+      changed = true;
     }
     if (let Some {value} = this.#active) {
       if (!validKeys.has(value)) {
         this.#active = none;
+        changed = true;
       }
     }
     if (let Some {value} = this.#anchor) {
       if (!validKeys.has(value)) {
         this.#anchor = none;
+        changed = true;
       }
+    }
+    if (changed) {
+      this.#version += 1;
     }
   }
 }
@@ -973,19 +996,49 @@ export final class TableModel<T> {
     if (this.#sorts.length == 0 || this.#projectedIndices.length <= 1) {
       return;
     }
+    let rows = this.#rows;
+    if (this.#sorts.length == 1) {
+      let spec = this.#sorts[0];
+      if (let (true, col) = this.#columnById.get(spec.columnId)) {
+        let cmp = col.compare;
+        if (cmp != null) {
+          let isDesc = spec.direction == SortDirection.Desc;
+          this.#projectedIndices.sort(
+            (idxA, idxB) => {
+              let order = cmp(rows[idxA], rows[idxB]);
+              if (order != 0) {
+                return if (isDesc) 0 - order else order;
+              }
+              return idxA - idxB;
+            }
+          );
+          return;
+        }
+      }
+    }
+    let resolvedCols = new GrowableArray<TableColumn<T>>(this.#sorts.length);
+    let resolvedDesc = new GrowableArray<boolean>(this.#sorts.length);
+    for (let spec in this.#sorts) {
+      if (let (true, col) = this.#columnById.get(spec.columnId)) {
+        if (col.compare != null) {
+          resolvedCols.push(col);
+          resolvedDesc.push(spec.direction == SortDirection.Desc);
+        }
+      }
+    }
+    if (resolvedCols.length == 0) {
+      return;
+    }
     this.#projectedIndices.sort(
       (idxA, idxB) => {
-        let rowA = this.#rows[idxA];
-        let rowB = this.#rows[idxB];
-        for (let spec in this.#sorts) {
-          if (let (true, col) = this.#columnById.get(spec.columnId)) {
-            let cmp = col.compare;
-            if (cmp != null) {
-              let order = cmp(rowA, rowB);
-              if (order != 0) {
-                return if (spec.direction
-                  == SortDirection.Desc) 0 - order else order;
-              }
+        let rowA = rows[idxA];
+        let rowB = rows[idxB];
+        for (let i in 0..resolvedCols.length) {
+          let cmp = resolvedCols[i].compare;
+          if (cmp != null) {
+            let order = cmp(rowA, rowB);
+            if (order != 0) {
+              return if (resolvedDesc[i]) 0 - order else order;
             }
           }
         }

@@ -6,7 +6,7 @@
  */
 
 import {HashSet} from 'zena:collections';
-import {StringIndex} from 'zena:core';
+import {StringBuilder, StringIndex} from 'zena:core';
 import {isUnicodeWhitespace} from 'zena:string';
 
 /** Clamps `value` into `[low, high]`. */
@@ -364,6 +364,26 @@ export enum Platform {
   Other
 }
 
+var activeDefaultPlatform = Platform.Mac;
+
+/** Returns the default `Platform` used when formatting `Mod` shortcuts. */
+export function defaultPlatform(): Platform {
+  return activeDefaultPlatform;
+}
+
+/** Overrides the process-wide default `Platform` used for `Mod` shortcut display. */
+export function setDefaultPlatform(platform: Platform): void {
+  activeDefaultPlatform = platform;
+}
+
+/** Returns `true` when `spec` uses a cross-platform `Mod` / `CmdOrCtrl` / `Primary` token. */
+export function isModShortcutSpec(spec: String): boolean {
+  let lower = spec.toLowerCase();
+  return lower.contains('mod+')
+    || lower.contains('cmdorctrl+')
+    || lower.contains('primary+');
+}
+
 /** Key event fields matched against a parsed `Shortcut`. */
 export type ShortcutKeyEvent = {key: String, shift?: boolean, control?: boolean, alt?: boolean, meta?: boolean};
 
@@ -568,7 +588,7 @@ export function matchesShortcut(shortcut: Shortcut, event: ShortcutKeyEvent, pla
  * Formats `shortcut` into display keycap tokens ordered for `platform`
  * (e.g. `['⇧', '⌘', 'P']` on macOS, `['Ctrl', 'Shift', 'P']` elsewhere).
  */
-export function formatShortcutKeys(shortcut: Shortcut, platform: Platform = Platform.Mac): GrowableArray<String> {
+export function formatShortcutKeys(shortcut: Shortcut, platform: Platform = defaultPlatform()): GrowableArray<String> {
   let out = new GrowableArray<String>();
   let isMac = platform == Platform.Mac;
   let hasMeta = shortcut.meta || shortcut.mod && isMac;
@@ -602,6 +622,26 @@ export function formatShortcutKeys(shortcut: Shortcut, platform: Platform = Plat
   }
   out.push(displayKeycap(shortcut.key, platform));
   return out;
+}
+
+/**
+ * Formats a shortcut string into a compact inline label for `platform`
+ * (e.g. `'⌘K'` on macOS, `'Ctrl+K'` elsewhere).
+ */
+export function formatShortcutLabel(spec: String, platform: Platform = defaultPlatform()): String {
+  if (let (true, sc) = parseShortcut(spec)) {
+    let keys = formatShortcutKeys(sc, platform);
+    let sb = new StringBuilder();
+    let sep = if (platform == Platform.Mac) '' else '+';
+    for (let i in 0..keys.length) {
+      if (i > 0 && !sep.isEmpty) {
+        sb.append(sep);
+      }
+      sb.append(keys[i]);
+    }
+    return sb.toString();
+  }
+  return spec;
 }
 
 // ---------------------------------------------------------------------------
