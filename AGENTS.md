@@ -460,8 +460,9 @@ Subcommands (`./target/release/zena <subcommand>`):
   `requires` is asked about at each direct call of it, and reported at
   the call. A first version: it knows integer arithmetic, branches,
   loops by their invariants, calls by their callees' clauses and the
-  integer and reference fields of objects, and not arrays, records or
-  calls through an interface (see the package's README).
+  integer and reference fields of objects and of records, and not
+  arrays or what a call through an interface returns (see the
+  package's README).
 - **`pkg <command>`**: The package commands, under one noun.
   - **`pkg init [dir] [--name <name>] [--scope <scope>]`**: Make the
     current directory, or `dir` (made if need be), a package: write its

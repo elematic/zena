@@ -217,6 +217,47 @@ so `Sites` (`src/writes.zena`) marks them, and nothing reads them:
 A program's compile records none, and every class is as the program
 has it.
 
+## Records, and calls through an interface
+
+Lowering records two more kinds of operation, in every compile for the
+verifier and not only a compile of libraries. Neither is lowered
+differently in another program. They are recorded because their
+instructions, a vtable's slot read and a `call_ref`, do not say what
+is read or called. `Sites` marks both as reads, so none of their
+instructions gets a term and nothing is forgotten.
+
+- **A record's field read** (`IrSources.recordReads`) is the element,
+  at the record, of an array for every record's field of that name
+  and width (`#translateRecordRead`, `#recordArray`). A record never
+  changes, so the array is one unknown for the whole body, as an
+  immutable field's is, and is part of `Translation.callState`. The
+  name is the key, and not a `WasmField`, because the read goes
+  through the record type's dispatch: which struct is behind it is not
+  known where the read is.
+- **A record's making** is a `struct_new` of a struct with no class and
+  no interface. Each of its immutable named fields is granted to hold
+  the value given, in the array of its name (`#translateAllocation`).
+- **A fat pointer has the term of the object in it.** `iface_pack`
+  wraps an object and `iface_instance` takes it back out (ir.md,
+  "Interfaces"), so both give the term of their operand. That is how
+  a read through a record's pointer finds what its struct was made
+  with. Two pointers to one object are still two pointers, so a
+  `ref_eq` with a pointer packed in the body gets no term, and a
+  `ref_is_null` of one is false.
+- **A call through an interface** (`IrSources.interfaceCalls`) is
+  marked as a read when the member promises to change nothing
+  (`promisesNoChange` in `src/writes.zena`): a method declared
+  `readonly`, which the checker holds every implementation to, or a
+  getter that is not `mutating`, which it does not hold them to yet.
+  Any other is left as the `call_ref` it is, which forgets every field.
+  Its result is an unknown either way: what an interface's method
+  ensures cannot be read until a declaration without a body has its
+  clauses lowered (#929).
+
+Getting `promisesNoChange` wrong in the direction of "changes nothing"
+keeps a fact across a call that breaks it. The fixture's `bumps` is the
+clause that would then be proved.
+
 ## How a call is read
 
 A direct call (`IrOp.call` of a function whose body the verifier was
