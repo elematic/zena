@@ -10,9 +10,11 @@ import {State, signal, untrack} from 'zena:signals';
 import {
   CodeDocument,
   DeleteStep,
+  EditDelta,
   MoveDirection,
   SelectionRange,
   SelectionSet,
+  remapRangeThroughEdits,
 } from '../../code_editing.zena';
 import {
   SyntaxLanguage,
@@ -402,8 +404,9 @@ final class CodeTextSurface extends View {
   @signal var carets: Array<TextCaret>;
   @signal var isDisabled: boolean;
   @signal var wordWrap: boolean;
+  #isEditable: boolean;
 
-  new(text: String, spans: Array<TextSpan>, decorations: Array<RangeDecoration>, carets: Array<TextCaret>, isDisabled: boolean, wordWrap: boolean) : text = text, spans = spans, decorations = decorations, carets = carets, isDisabled = isDisabled, wordWrap = wordWrap, super() {}
+  new(text: String, spans: Array<TextSpan>, decorations: Array<RangeDecoration>, carets: Array<TextCaret>, isDisabled: boolean, wordWrap: boolean, isEditable: boolean = false) : text = text, spans = spans, decorations = decorations, carets = carets, isDisabled = isDisabled, wordWrap = wordWrap, #isEditable = isEditable, super() {}
 
   indexAt(x: f32, y: f32): i32 {
     return this.textIndexAt(CODE_TEXT_BFS, x, y) as i32;
@@ -418,10 +421,22 @@ final class CodeTextSurface extends View {
   }
 
   build(): TemplateInstance {
-    return @ui Box {
-      style: Style { align: Align.Stretch, shrink: 0.0 },
-
-      Text(
+    let textNode = if (this.#isEditable) {
+      @ui Text(
+        $(this.text)
+      ) {
+        editable: true,
+        style: $(Style {
+          ...codeTextStyle,
+          whiteSpace: if (this.wordWrap) WhiteSpace.Normal else WhiteSpace.NoWrap
+        }),
+        tags: $(buildStateTags(this.isDisabled)),
+        spans: $(this.spans),
+        decorations: $(this.decorations),
+        carets: $(this.carets)
+      };
+    } else {
+      @ui Text(
         $(this.text)
       ) {
         style: $(Style {
@@ -432,7 +447,12 @@ final class CodeTextSurface extends View {
         spans: $(this.spans),
         decorations: $(this.decorations),
         carets: $(this.carets)
-      }
+      };
+    };
+    return @ui Box {
+      style: Style { align: Align.Stretch, shrink: 0.0 },
+
+      $(textNode)
     };
   }
 }
@@ -608,13 +628,14 @@ export class CodeEditor extends View {
 
   var #onChange: ((value: String) => void) | null;
   var #onSelectionChange: ((selections: SelectionSet) => void) | null;
+  var #onContextMenu: ((x: f32, y: f32) => void) | null;
   var #dragAnchor: i32 = 0;
   var #dragging: boolean = false;
-  #surface = new CodeTextSurface('', [], [], [], false, false);
+  #surface = new CodeTextSurface('', [], [], [], false, false, true);
 
   new(value: String = '', language: Option<SyntaxLanguage> = some(
     SyntaxLanguage.Zena
-  ), diagnostics: Array<CodeDiagnostic> = [], placeholder: String = '', showLineNumbers: boolean = true, wordWrap: boolean = false, autoIndent: boolean = true, tabSize: i32 = 2, onChange: ((value: String) => void) | null = null, onSelectionChange: ((selections: SelectionSet) => void) | null = null, disabled: boolean = false, readonly: boolean = false, invalid: boolean = false, ariaLabel: String = 'Code editor', ariaDescription: String | null = null, style: Style | null = null) : #doc = new CodeDocument(
+  ), diagnostics: Array<CodeDiagnostic> = [], placeholder: String = '', showLineNumbers: boolean = true, wordWrap: boolean = false, autoIndent: boolean = true, tabSize: i32 = 2, onChange: ((value: String) => void) | null = null, onSelectionChange: ((selections: SelectionSet) => void) | null = null, disabled: boolean = false, readonly: boolean = false, invalid: boolean = false, ariaLabel: String = 'Code editor', ariaDescription: String | null = null, style: Style | null = null, onContextMenu: ((x: f32, y: f32) => void) | null = null) : #doc = new CodeDocument(
     value,
     null,
     tabSize
@@ -622,7 +643,8 @@ export class CodeEditor extends View {
     0
   ), #lineCount = 1, #language = language, #diagnosticsState = new State<Array<CodeDiagnostic>>(
     diagnostics
-  ), #placeholder = placeholder, #showLineNumbers = showLineNumbers, #wordWrap = wordWrap, #autoIndent = autoIndent, #onChange = onChange, #onSelectionChange = onSelectionChange, #disabled = disabled, #readonly = readonly, #invalid = invalid, #ariaLabel = ariaLabel, #ariaDescription = ariaDescription, #style = style, super() {
+  ), #placeholder = placeholder, #showLineNumbers = showLineNumbers, #wordWrap = wordWrap, #autoIndent = autoIndent, #onChange = onChange, #onSelectionChange = onSelectionChange, #disabled = disabled, #readonly = readonly, #invalid = invalid, #ariaLabel = ariaLabel, #ariaDescription = ariaDescription, #style = style, #onContextMenu = onContextMenu, super() {
+    this.#bindDocEdits();
     this.#selections = this.#doc.selections;
     this.#lineCount = this.#doc.lineCount;
     this.#syncSurface();
@@ -640,6 +662,7 @@ export class CodeEditor extends View {
             return;
           }
           this.#doc = new CodeDocument(nextVal, null, this.#doc.tabSize);
+          this.#bindDocEdits();
           this.#text = this.#doc.text;
           this.#selections = this.#doc.selections;
           this.#lineCount = this.#doc.lineCount;
@@ -755,6 +778,15 @@ export class CodeEditor extends View {
     }
   }
 
+  onContextMenu: ((x: f32, y: f32) => void) | null {
+    get {
+      return this.#onContextMenu;
+    }
+    set(v) {
+      this.#onContextMenu = v;
+    }
+  }
+
   focus(): boolean {
     if (this.#effectiveDisabled()) {
       return false;
@@ -775,6 +807,32 @@ export class CodeEditor extends View {
     let changed = this.#doc.selectNextOccurrence();
     this.#syncFromDoc(this.#doc.text, prevSel);
     return changed;
+  }
+
+  /** Select the entire document text and refresh editor highlights. */
+  selectAll(): void {
+    let prevSel = this.#doc.selections;
+    this.#doc.selectAll();
+    this.#syncFromDoc(this.#doc.text, prevSel);
+  }
+
+  #bindDocEdits(): void {
+    this.#doc.onEdit = (deltas) => {
+      this.#remapDiagnostics(deltas);
+    };
+  }
+
+  #remapDiagnostics(deltas: Array<EditDelta>): void {
+    let current = this.#diagnosticsState.get();
+    if (current.length == 0 || deltas.length == 0) {
+      return;
+    }
+    let next = new GrowableArray<CodeDiagnostic>(current.length);
+    for (let d in current) {
+      let (s, e) = remapRangeThroughEdits(d.start, d.end, deltas);
+      next.push(new CodeDiagnostic(s, e, d.severity, d.message));
+    }
+    this.#diagnosticsState.set(next);
   }
 
   #effectiveDisabled(): boolean {
@@ -1070,7 +1128,21 @@ export class CodeEditor extends View {
       Box {
         style: codeScrollAreaStyle,
         onPointerDown: (e) => {
-          if (e.button != 0 as u8 || this.#effectiveDisabled()) {
+          if (this.#effectiveDisabled()) {
+            return Answer.Pass;
+          }
+          if (e.button == 2 as u8) {
+            let ctxCb = this.#onContextMenu;
+            if (ctxCb != null) {
+              ctxCb(e.x, e.y);
+              return Answer.StopPropagation;
+            }
+            return Answer.Pass;
+          }
+          if (e.button != 0 as u8) {
+            return Answer.Pass;
+          }
+          if (e.modifiers.control && this.#onContextMenu == null) {
             return Answer.Pass;
           }
           this.focusAt(0 as u32);

@@ -3,11 +3,13 @@ import {equal, isFalse, isTrue} from 'zena:assert';
 import {
   CodeDocument,
   DeleteStep,
+  EditDelta,
   LineCol,
   LineIndex,
   MoveDirection,
   SelectionRange,
   SelectionSet,
+  remapRangeThroughEdits,
 } from '../src/code_editing.zena';
 
 /** Helper asserting a single-line or multi-cursor document's selection offsets. */
@@ -635,6 +637,81 @@ export let tests = suite(
             equal(doc.selections.length, 2);
             equal(doc.selections[0].focus, 3);
             equal(doc.selections[1].focus, 7);
+          }
+        );
+
+        test(
+          'remapRangeThroughEdits and onEdit track anchored ranges through inserts, deletes, indent, and undo/redo',
+          () => {
+            // Pure unit cases for remapRangeThroughEdits
+            equal(
+              remapRangeThroughEdits(10, 15, [new EditDelta(0, 0, 4)]),
+              (14, 19)
+            );
+            equal(
+              remapRangeThroughEdits(10, 15, [new EditDelta(10, 10, 12)]),
+              (12, 17)
+            );
+            equal(
+              remapRangeThroughEdits(10, 15, [new EditDelta(15, 15, 18)]),
+              (10, 15)
+            );
+            equal(
+              remapRangeThroughEdits(10, 15, [new EditDelta(12, 12, 14)]),
+              (10, 17)
+            );
+            equal(
+              remapRangeThroughEdits(10, 15, [new EditDelta(8, 12, 8)]),
+              (8, 11)
+            );
+            equal(
+              remapRangeThroughEdits(10, 15, [new EditDelta(13, 18, 13)]),
+              (10, 13)
+            );
+            equal(
+              remapRangeThroughEdits(10, 15, [new EditDelta(10, 15, 10)]),
+              (10, 10)
+            );
+
+            // End-to-end CodeDocument transaction + undo/redo tracking
+            let doc = new CodeDocument('let a = 1;\nlet target = badToken;');
+            var diagStart = 24;
+            var diagEnd = 32; // 'badToken'
+            doc.onEdit = (deltas) => {
+              let (s, e) = remapRangeThroughEdits(diagStart, diagEnd, deltas);
+              diagStart = s;
+              diagEnd = e;
+            };
+
+            // Typing before diagnostic shifts it forward
+            doc.setCursor(0);
+            doc.insertText('a');
+            doc.insertText('b');
+            doc.insertText('\n');
+            equal(doc.text.sliceBytes(diagStart, diagEnd), 'badToken');
+
+            // Indent both lines -> shifts line 1 by +2 spaces
+            doc.selectAll();
+            doc.indentLines();
+            equal(doc.text.sliceBytes(diagStart, diagEnd), 'badToken');
+
+            // Dedent restores
+            doc.dedentLines();
+            equal(doc.text.sliceBytes(diagStart, diagEnd), 'badToken');
+
+            // Undo newline and coalesced 'ab'
+            isTrue(doc.undo()); // dedent
+            isTrue(doc.undo()); // indent
+            isTrue(doc.undo()); // newline
+            isTrue(doc.undo()); // 'ab'
+            equal(diagStart, 24);
+            equal(diagEnd, 32);
+            equal(doc.text.sliceBytes(diagStart, diagEnd), 'badToken');
+
+            // Redo all the way back
+            isTrue(doc.redo());
+            isTrue(doc.redo());
+            equal(doc.text.sliceBytes(diagStart, diagEnd), 'badToken');
           }
         );
       }
