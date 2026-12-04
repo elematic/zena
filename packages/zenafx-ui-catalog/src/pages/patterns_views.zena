@@ -1,8 +1,8 @@
 /**
  * Interactive composition pattern pages (`patterns/forms`,
  * `patterns/master-detail`, `patterns/editor-terminal`,
- * `patterns/markdown-doc`, `patterns/commands-overlays`) for
- * `packages/zenafx-ui-catalog`.
+ * `patterns/markdown-doc`, `patterns/commands-overlays`) in linear
+ * documentation style for `packages/zenafx-ui-catalog`.
  */
 
 import {GrowableArray, none, some} from 'zena:core';
@@ -34,7 +34,6 @@ import {
   FieldValidator,
   Fieldset,
   FieldsetVariant,
-  FlexWrap,
   Form,
   FormField,
   FormFieldLayout,
@@ -47,7 +46,6 @@ import {
   Orientation,
   Placement,
   Popover,
-  PopoverContent,
   Role,
   ScrollAxis,
   ScrollView,
@@ -93,7 +91,6 @@ import {
   iconCommand,
   iconFileCode,
   iconFilter,
-  iconFolder,
   iconSettings,
   iconSparkles,
   iconTerminal,
@@ -105,20 +102,27 @@ import {
   radiusMd,
   required,
   resolveLayoutContent,
-  surfaceChrome,
   surfaceSunken,
   systemTheme,
-  textPrimary,
   textColorProp,
+  textPrimary,
   ui,
   useProp,
   withAlpha,
 } from 'zenafx-ui';
 import {CatalogPageMeta, findCatalogPage} from '../router.zena';
-import {Story, StoryContext, StoryKnob, SwitchKnob} from '../story.zena';
 import {
+  StoryContext,
+  StoryDrawer,
+  StoryKnob,
+  SwitchKnob,
+  specimenStory,
+} from '../story.zena';
+import {
+  CatalogToc,
   captionTextStyle,
   catalogPageHeader,
+  catalogSection,
   monoReadoutStyle,
   pageStackStyle,
   sunkenFrameStyle,
@@ -252,13 +256,14 @@ let outlineTitleStyle = Style {
 };
 
 /**
- * Interactive implementations for the 5 Patterns catalog routes.
+ * Interactive linear pattern documentation for the 5 Patterns routes.
  */
 export class PatternsGalleryPage extends View {
   #meta: CatalogPageMeta;
   #themeSignal: () => Style;
   #densitySignal: () => Density;
   #overlayTheme: Style;
+  #toc: CatalogToc | null;
 
   // Pattern 1: Forms & Validation
   #patFormModel: FormModel = buildPatternFormModel();
@@ -296,7 +301,7 @@ export class PatternsGalleryPage extends View {
   @signal var #cmdLastAction: String = 'No command executed yet';
   #toastHost: ToastHost;
 
-  new(meta: CatalogPageMeta, themeSignal: () => Style, densitySignal: () => Density, overlayTheme: Style = systemTheme) : #meta = meta, #themeSignal = themeSignal, #densitySignal = densitySignal, #overlayTheme = overlayTheme, #toastHost = new ToastHost(
+  new(meta: CatalogPageMeta, themeSignal: () => Style, densitySignal: () => Density, overlayTheme: Style = systemTheme, toc: CatalogToc | null = null) : #meta = meta, #themeSignal = themeSignal, #densitySignal = densitySignal, #overlayTheme = overlayTheme, #toc = toc, #toastHost = new ToastHost(
     ToastPlacement.BottomRight,
     4,
     16.0,
@@ -570,10 +575,120 @@ export class PatternsGalleryPage extends View {
           CalloutTone.Success
         ) {
           body: $(this.#patFormOutcome),
-          tone: $(if (this.#patFormValid) CalloutTone.Success else CalloutTone.Danger),
-          style: Style { width: full, shrink: 0.0 }
+          tone: $(if (this.#patFormValid) CalloutTone.Success else CalloutTone.Danger)
         }
       }
+    };
+  }
+
+  #buildFormsPage(): TemplateInstance {
+    let knobs: Array<StoryKnob> = [
+      new SwitchKnob(
+        'strict',
+        'Strict Mode',
+        () => this.#patStrict,
+        (v) => {
+          this.#patStrict = v;
+        }
+      )
+    ];
+
+    let overviewStory = specimenStory(
+      (ctx) => this.#renderFormsPattern(ctx),
+      knobs,
+      () => `Form(model) {\n  Fieldset('Deployment Settings') {\n    FormField('project', 'Service Name', true) { TextInputView(...) }\n    FormField('port', 'HTTP Port', true) { TextInputView(...) }\n  }\n}`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Deployment Settings Form'
+    );
+
+    let rulesStory = specimenStory(
+      (_ctx) => @ui Box {
+        style: sunkenFrameStyle,
+
+        Text(
+          $(`project="${this.#patProject}" · port=${this.#patPort} · env=${this.#patEnv} · strict=${this.#patStrict}`)
+        ) { style: monoReadoutStyle }
+        Text($(`outcome=${this.#patFormOutcome}`)) { style: captionTextStyle }
+      },
+      [],
+      () => `model.registerField('project', 'zenafx-service', [required(...), minLength(3, ...)])\nmodel.registerField('port', '8443', [required(...), numberRange(1024.0, 65535.0, ...)])`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'FormModel State Readout'
+    );
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'PATTERNS',
+        this.#meta.title,
+        this.#meta.summary,
+        'Composition'
+      ))
+      $(catalogSection(
+        'overview',
+        'Deployment Settings',
+        'Multi-field FormModel coordinates synchronous validators, touched feedback, Select/Switch inputs, and reset.',
+        overviewStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'rules',
+        'Live Model Summary',
+        'Inspect current FormModel values and validation status decoupled from widget chrome.',
+        rulesStory,
+        this.#toc
+      ))
+    };
+  }
+
+  #renderDetailBody(disabled: boolean): TemplateInstance {
+    let entry = this.#findSubsystem(this.#masterSelectedId);
+    let tone = if (entry.status
+      == 'Warning') SemanticTone.Warning else SemanticTone.Success;
+    return @ui Box {
+      style: Style {
+        width: full,
+        axis: Axis.Column,
+        align: Align.Start,
+        gap: 10.0
+      },
+
+      Box {
+        style: wrapRowStyle,
+
+        $(new Heading(entry.title, 3))
+        $(new Badge(entry.status, tone, BadgeVariant.Soft, BadgeSize.Sm))
+        $(new Badge(
+          entry.category,
+          SemanticTone.Neutral,
+          BadgeVariant.Outline,
+          BadgeSize.Sm
+        ))
+      }
+      Text(entry.summary) { style: captionTextStyle }
+      Text(
+        `Maintainer: ${entry.owner} · Inspects=${this.#masterInspectCount}`
+      ) { style: monoReadoutStyle }
+      ButtonView(
+        'Run Health Check',
+        () => {
+          this.#masterInspectCount += 1;
+        },
+        ButtonVariant.Outline,
+        ControlSize.Sm,
+        iconSparkles,
+        null,
+        false,
+        false,
+        disabled
+      )
     };
   }
 
@@ -656,47 +771,119 @@ export class PatternsGalleryPage extends View {
     );
   }
 
-  #renderDetailBody(disabled: boolean): TemplateInstance {
-    let entry = this.#findSubsystem(this.#masterSelectedId);
-    let tone = if (entry.status
-      == 'Warning') SemanticTone.Warning else SemanticTone.Success;
-    return @ui Box {
-      style: Style {
-        width: full,
-        axis: Axis.Column,
-        align: Align.Start,
-        gap: 10.0
-      },
+  #buildMasterDetailPage(): TemplateInstance {
+    let overviewStory = specimenStory(
+      (ctx) => this.#renderMasterDetailPattern(ctx),
+      [],
+      () => `SplitView([\n  SplitPane('master', filterableList, 0.36),\n  SplitPane('detail', detailInspector, 0.64)\n], Orientation.Horizontal)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Master-Detail Split Shell'
+    );
 
-      Box {
-        style: wrapRowStyle,
-
-        $(new Heading(entry.title, 3))
-        $(new Badge(entry.status, tone, BadgeVariant.Soft, BadgeSize.Sm))
-        $(new Badge(
-          entry.category,
-          SemanticTone.Neutral,
-          BadgeVariant.Outline,
-          BadgeSize.Sm
-        ))
-      }
-      Text(entry.summary) { style: captionTextStyle }
-      Text(
-        `Maintainer: ${entry.owner} · Inspects=${this.#masterInspectCount}`
-      ) { style: monoReadoutStyle }
-      ButtonView(
-        'Run Health Check',
+    let rosterStory = specimenStory(
+      (_ctx) => untrack(
         () => {
-          this.#masterInspectCount += 1;
-        },
-        ButtonVariant.Outline,
-        ControlSize.Sm,
-        iconSparkles,
-        null,
-        false,
-        false,
-        disabled
-      )
+          let rows = new GrowableArray<SubsystemEntry>();
+          for (let s in subsystemEntries) {
+            rows.push(s);
+          }
+          let cols = new GrowableArray<DataColumn<SubsystemEntry>>();
+          cols.push(
+            new DataColumn<SubsystemEntry>(
+              'name',
+              'Subsystem',
+              (s) => s.title,
+              150.0
+            )
+          );
+          cols.push(
+            new DataColumn<SubsystemEntry>(
+              'cat',
+              'Category',
+              (s) => s.category,
+              110.0
+            )
+          );
+          cols.push(
+            new DataColumn<SubsystemEntry>(
+              'owner',
+              'Owner',
+              (s) => s.owner,
+              120.0
+            )
+          );
+          cols.push(
+            new DataColumn<SubsystemEntry>(
+              'status',
+              'Status',
+              (s) => s.status,
+              100.0
+            )
+          );
+          return @ui Box {
+            style: Style {
+              width: full,
+              height: px(160.0),
+              borderWidth: 1.0,
+
+              useProp(borderColorProp, borderSubtle)
+              useProp(cornerRadiusProp, radiusMd)
+            },
+
+            $(new DataTable<SubsystemEntry>(
+              cols,
+              rows,
+              (s, _i) => s.id,
+              SelectionMode.Single,
+              28.0,
+              4,
+              'Subsystem roster table',
+              'No subsystems',
+              null,
+              (keys) => {
+                if (keys.length > 0) {
+                  this.#masterSelectedId = keys[0];
+                }
+              }
+            ))
+          };
+        }
+      ),
+      [],
+      () => `DataTable(columns, rows, (s, _i) => s.id, SelectionMode.Single)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Subsystem Inventory Table'
+    );
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'PATTERNS',
+        this.#meta.title,
+        this.#meta.summary,
+        'Composition'
+      ))
+      $(catalogSection(
+        'overview',
+        'Filterable Split Shell',
+        'SearchInput filters a reactive ListView inside a horizontal SplitView while updating the detail inspector.',
+        overviewStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'roster',
+        'Subsystem Inventory',
+        'Companion DataTable synced to the active subsystem selection.',
+        rosterStory,
+        this.#toc
+      ))
     };
   }
 
@@ -1033,6 +1220,101 @@ export class PatternsGalleryPage extends View {
     );
   }
 
+  #buildEditorTerminalPage(): TemplateInstance {
+    let overviewStory = specimenStory(
+      (ctx) => this.#renderEditorTerminalPattern(ctx),
+      [],
+      () => `SplitView([\n  SplitPane('editor', CodeEditor(...), 0.54),\n  SplitPane('bottom', Tabs([Problems, TerminalView]), 0.46)\n], Orientation.Vertical)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'CodeEditor & Terminal Workbench'
+    );
+
+    let ansiStory = specimenStory(
+      (_ctx) => untrack(
+        () => {
+          let previewTerm = new TerminalView(
+            { columns: 72, rows: 5, fontSize: 12.0 }
+          );
+          previewTerm.writeLine(
+            `${PAT_ESC}[1;36mINFO${PAT_ESC}[0m  ANSI SGR cyan bold header`
+          );
+          previewTerm.writeLine(
+            `${PAT_ESC}[32mPASS${PAT_ESC}[0m  18/18 component suites green`
+          );
+          previewTerm.writeLine(
+            `${PAT_ESC}[33mWARN${PAT_ESC}[0m  Unused variable detected`
+          );
+          previewTerm.writeLine(
+            `${PAT_ESC}[31mERR ${PAT_ESC}[0m  Missing configuration key`
+          );
+          return @ui Box {
+            style: Style { width: full, height: px(136.0), shrink: 0.0 },
+
+            $(previewTerm)
+          };
+        }
+      ),
+      [],
+      () => `term.writeLine('\\x1b[32mPASS\\x1b[0m  18/18 component suites green')`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'ANSI Terminal Output Preview'
+    );
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'PATTERNS',
+        this.#meta.title,
+        this.#meta.summary,
+        'Composition'
+      ))
+      $(catalogSection(
+        'overview',
+        'Workbench Split',
+        'Vertical SplitView pairing tabbed CodeEditor files with clickable diagnostics and an interactive TerminalView.',
+        overviewStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'ansi-output',
+        'ANSI SGR Styling',
+        'TerminalView parses SGR escape codes into styled TextSpan runs with crisp contrast on dark console chrome.',
+        ansiStory,
+        this.#toc
+      ))
+    };
+  }
+
+  #renderOutlineButtons(): TemplateInstance {
+    let headings = extractHeadings(parseMarkdown(this.#mdSource));
+    let items = new GrowableArray<TemplateInstance>();
+    for (let h in headings) {
+      items.push(
+        @ui ButtonView(
+          `${h.text} (H${h.level})`,
+          () => {
+            this.#mdActiveHeading = h.text;
+          },
+          if (this.#mdActiveHeading
+            == h.text) ButtonVariant.Subtle else ButtonVariant.Outline,
+          ControlSize.Sm
+        )
+      );
+    }
+    return @ui Box {
+      style: wrapRowStyle,
+
+      $(items.toArray())
+    };
+  }
+
   #renderMarkdownDocPattern(ctx: StoryContext): TemplateInstance {
     let disabled = ctx.isDisabled();
     let editorPane = @ui Box {
@@ -1073,12 +1355,8 @@ export class PatternsGalleryPage extends View {
     let previewPane = @ui Box {
       style: patternPaneStyle,
 
-      Box {
-        style: wrapRowStyle,
-
-        Text('Live Preview & Outline') { style: outlineTitleStyle }
-        $(this.#renderOutlineButtons())
-      }
+      Text('Live Preview & Outline') { style: outlineTitleStyle }
+      $(this.#renderOutlineButtons())
       ScrollView(
         ScrollAxis.Vertical,
         px(300.0),
@@ -1124,6 +1402,64 @@ export class PatternsGalleryPage extends View {
       Text(
         $(`outline=${this.#mdActiveHeading} · chars=${this.#mdSource.utf8.length}`)
       ) { style: monoReadoutStyle }
+    };
+  }
+
+  #buildMarkdownDocPage(): TemplateInstance {
+    let overviewStory = specimenStory(
+      (ctx) => this.#renderMarkdownDocPattern(ctx),
+      [],
+      () => `SplitView([\n  SplitPane('source', CodeEditor(mdSource, some(SyntaxLanguage.Markdown)), 0.48),\n  SplitPane('preview', MarkdownView(mdSource), 0.52)\n], Orientation.Horizontal)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Split Markdown Editor & Preview'
+    );
+
+    let outlineStory = specimenStory(
+      (_ctx) => {
+        let headings = extractHeadings(parseMarkdown(this.#mdSource));
+        return @ui Box {
+          style: sunkenFrameStyle,
+
+          Text(
+            $(`headings=${headings.length} · activeHeading="${this.#mdActiveHeading}"`)
+          ) { style: monoReadoutStyle }
+        };
+      },
+      [],
+      () => `let headings = extractHeadings(parseMarkdown(source));`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Extracted Outline Metadata'
+    );
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'PATTERNS',
+        this.#meta.title,
+        this.#meta.summary,
+        'Composition'
+      ))
+      $(catalogSection(
+        'overview',
+        'Split Editor & Preview',
+        'Live two-pane Markdown document editor paired with MarkdownView and interactive outline navigation.',
+        overviewStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'outline',
+        'Heading Extraction',
+        'extractHeadings parses Markdown AST heading nodes for live table-of-contents synchronization.',
+        outlineStory,
+        this.#toc
+      ))
     };
   }
 
@@ -1319,65 +1655,61 @@ export class PatternsGalleryPage extends View {
     };
   }
 
-  #renderOutlineButtons(): TemplateInstance {
-    let headings = extractHeadings(parseMarkdown(this.#mdSource));
-    let items = new GrowableArray<TemplateInstance>();
-    for (let h in headings) {
-      items.push(
-        @ui ButtonView(
-          `${h.text} (H${h.level})`,
-          () => {
-            this.#mdActiveHeading = h.text;
-          },
-          if (this.#mdActiveHeading
-            == h.text) ButtonVariant.Subtle else ButtonVariant.Outline,
-          ControlSize.Sm
-        )
-      );
-    }
-    return @ui Box {
-      style: wrapRowStyle,
+  #buildCommandsOverlaysPage(): TemplateInstance {
+    let overviewStory = specimenStory(
+      (ctx) => this.#renderCommandsOverlaysPattern(ctx),
+      [],
+      () => `ToolbarView {\n  ButtonView('Command Palette', () => open = true)\n  Popover { open: $(filterOpen), anchorView: filterBtn }\n  Dialog { open: $(confirmOpen), title: 'Publish Snapshot?' }\n  ToastHost(ToastPlacement.BottomRight)\n}`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Toolbar, Popover, Dialog, and ToastHost'
+    );
 
-      $(items.toArray())
-    };
-  }
+    let registryStory = specimenStory(
+      (_ctx) => @ui Box {
+        style: sunkenFrameStyle,
 
-  build(): TemplateInstance {
-    let knobs: Array<StoryKnob> = [
-      new SwitchKnob(
-        'strict',
-        'Strict Mode',
-        () => this.#patStrict,
-        (v) => {
-          this.#patStrict = v;
-        }
-      )
-    ];
+        Text(
+          $(`Registered palette commands (Mod+J) · filter=${this.#cmdFilterTag}`)
+        ) { style: monoReadoutStyle }
+        Box {
+          style: wrapRowStyle,
 
-    let story = new Story(
-      this.#meta.title,
-      this.#meta.summary,
-      (ctx: StoryContext) => {
-        let id = this.#meta.id;
-        if (id == 'patterns/forms') {
-          return this.#renderFormsPattern(ctx);
+          $(new Badge(
+            'Publish Snapshot',
+            SemanticTone.Accent,
+            BadgeVariant.Soft,
+            BadgeSize.Sm
+          ))
+          $(new Badge(
+            'Run Contrast Audit',
+            SemanticTone.Success,
+            BadgeVariant.Soft,
+            BadgeSize.Sm
+          ))
+          $(new Badge(
+            'Clear Notifications',
+            SemanticTone.Neutral,
+            BadgeVariant.Outline,
+            BadgeSize.Sm
+          ))
+          $(new Badge(
+            'Open Quick Filter',
+            SemanticTone.Neutral,
+            BadgeVariant.Outline,
+            BadgeSize.Sm
+          ))
         }
-        if (id == 'patterns/master-detail') {
-          return this.#renderMasterDetailPattern(ctx);
-        }
-        if (id == 'patterns/editor-terminal') {
-          return this.#renderEditorTerminalPattern(ctx);
-        }
-        if (id == 'patterns/markdown-doc' || id == 'patterns/markdown-notes') {
-          return this.#renderMarkdownDocPattern(ctx);
-        }
-        return this.#renderCommandsOverlaysPattern(ctx);
       },
-      knobs,
-      () => `// Interactive pattern: ${this.#meta.id}`,
+      [],
+      () => `reg.register(new CommandItem('cmd:deploy', 'Publish Snapshot', 'Actions'))`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Registered Palette Actions'
     );
 
     return @ui Box {
@@ -1389,8 +1721,38 @@ export class PatternsGalleryPage extends View {
         this.#meta.summary,
         'Composition'
       ))
-      $(story)
+      $(catalogSection(
+        'overview',
+        'Toolbar & Overlay Coordination',
+        'Coordinate CommandPalette, anchored Popover filters, confirmation Dialogs, and transient ToastHost feedback.',
+        overviewStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'commands',
+        'Command Registry',
+        'CommandRegistry items surface searchable actions inside the Mod+J CommandPalette.',
+        registryStory,
+        this.#toc
+      ))
     };
+  }
+
+  build(): TemplateInstance {
+    let id = this.#meta.id;
+    if (id == 'patterns/forms') {
+      return this.#buildFormsPage();
+    }
+    if (id == 'patterns/master-detail') {
+      return this.#buildMasterDetailPage();
+    }
+    if (id == 'patterns/editor-terminal') {
+      return this.#buildEditorTerminalPage();
+    }
+    if (id == 'patterns/markdown-doc' || id == 'patterns/markdown-notes') {
+      return this.#buildMarkdownDocPage();
+    }
+    return this.#buildCommandsOverlaysPage();
   }
 }
 
@@ -1399,7 +1761,7 @@ export class PatternsGalleryPage extends View {
  * `patterns/master-detail`, `patterns/editor-terminal`, `patterns/markdown-doc`,
  * `patterns/commands-overlays`), or `null` if `pageId` belongs elsewhere.
  */
-export function renderPatternGalleryPage(pageId: String, themeSignal: () => Style, densitySignal: () => Density, overlayTheme: Style = systemTheme): TemplateInstance | null {
+export function renderPatternGalleryPage(pageId: String, themeSignal: () => Style, densitySignal: () => Density, overlayTheme: Style = systemTheme, toc: CatalogToc | null = null): TemplateInstance | null {
   let normalizedId = if (pageId
     == 'patterns/markdown-notes') 'patterns/markdown-doc' else pageId;
   if (normalizedId == 'patterns/forms'
@@ -1412,7 +1774,8 @@ export function renderPatternGalleryPage(pageId: String, themeSignal: () => Styl
         meta,
         themeSignal,
         densitySignal,
-        overlayTheme
+        overlayTheme,
+        toc
       );
       return @ui Box {
         style: Style { width: full, axis: Axis.Column, align: Align.Stretch },
