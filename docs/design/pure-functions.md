@@ -407,13 +407,19 @@ finer analysis could show there is none:
   promise is read-only. One it does promise is followed by the
   promise: a `readonly` method or operator, a getter that is not
   `mutating`, and a field. Such a use reads what can change and
-  changes nothing.
+  changes nothing. A member used on a value of a type parameter is
+  looked up on the parameter's bound, and a method called on an array
+  on the class that backs it. The standard library's `Array`, `Map`
+  and `Set` mark their lookups `readonly`.
 - The `to_string` intrinsic on a value of a type parameter, which
   calls a method the analysis cannot name. So a template literal that
   formats a value that is not a number, a `boolean` or a `String` is
-  an effect. The `eq` and `hash` intrinsics are not: `operator ==` and
-  `hashCode` are read-only for every class, so a lookup in a
-  `HashMap` changes nothing.
+  an effect. The `eq` and `hash` intrinsics are not, and neither is
+  `==` on values of a type parameter, an interface or a union:
+  `operator ==` and `hashCode` are read-only for every class, so a
+  lookup in a `HashMap` changes nothing.
+- A write of linear memory, and growing it. A read of it, and of its
+  size, is a read of state that can change.
 - A module variable a function fills on first use. Whoever calls the
   function sees one result, and the analysis sees an assignment.
 - `items.push(shared)` on a fresh `items` makes `items` hold a value

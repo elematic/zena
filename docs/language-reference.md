@@ -1885,7 +1885,19 @@ declared `readonly`, a getter that is not `mutating`, and a field
 (see [`readonly` and `mutating`](#readonly-and-mutating)). Any other
 member used through an interface is an effect. Comparing two values of
 a type parameter with `==`, and hashing one, change nothing, whatever
-class the values have.
+class the values have. A member used on a value of a type parameter
+with a bound is the bound's.
+
+The standard library's collection interfaces say which of their members
+change nothing: an index read of an `Array`, its slice by a range and
+`contentEquals`; `[]`, `get`, `getOr`, `getOption` and `has` of a
+`Map`; `[]` and `has` of a `Set`. So `ages.has('a')` is allowed in a
+`static` condition for `ages: Map<String, i32>` as it is for a
+`HashMap`. A method that takes a function, such as `map` or `forEach`,
+is not one of them: what the function does is not known.
+
+Reading linear memory changes nothing. Writing it, or growing it, is an
+effect.
 
 `requires`, `ensures`, `invariant` and `debug` are contextual keywords
 and stay available as identifiers; `static` is a keyword, and means a

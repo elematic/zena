@@ -345,7 +345,16 @@ export final class PurityAnalysis {
   var #holdsShared: boolean = false;
   var #foundSharedStore: boolean = false;
 
-  new(index: ModelIndex) : #index = index;
+  /**
+   * The standard library's well-known types by `WellKnown`, as the
+   * checker recorded them (`SharedCheckerState.wellKnownTypes`), or null
+   * when the caller has none: a method called on an array is then not
+   * followed.
+   */
+  #wellKnown: HashMap<i32, Type> | null;
+
+  new(index: ModelIndex, wellKnown: HashMap<i32, Type> | null = null)
+    : #index = index, #wellKnown = wellKnown;
 
   /**
    * The verdict of a declaration with a body: a `FunctionDeclaration`,
@@ -544,7 +553,8 @@ export final class PurityAnalysis {
 
   /**
    * The type a member is looked up on: `t` without its aliases, its
-   * `| null` and its ownership handle.
+   * `| null` and its ownership handle. A type parameter's members are
+   * its bound's, and an array's are those of the class that backs it.
    */
   #receiverType(t: Type): Type {
     var current = unwrapAliases(t);
@@ -561,9 +571,47 @@ export final class PurityAnalysis {
         current = unwrapAliases(nonNull);
         continue;
       }
+      if (current is TypeParameterType) {
+        let bound = current.constraint;
+        if (bound != null) {
+          current = unwrapAliases(bound);
+          continue;
+        }
+      }
       break;
     }
     return current;
+  }
+
+  /** The type a method is looked up on: `#receiverType`, with an array's backing class for the array. */
+  #methodReceiver(t: Type): Type {
+    let receiver = this.#receiverType(t);
+    if (receiver is ArrayType) {
+      let backing = this.#backingClass(receiver);
+      if (backing != null) {
+        return backing;
+      }
+    }
+    return receiver;
+  }
+
+  /**
+   * The class whose members an array has: `FixedArray` for one whose
+   * elements can change and `ImmutableArray` for one whose cannot, or
+   * null in a compilation that has neither.
+   */
+  #backingClass(array: ArrayType): ClassType | null {
+    let wellKnown = this.#wellKnown;
+    if (wellKnown == null) {
+      return null;
+    }
+    let which = if (array.elementsMutable) WellKnown.FixedArrayClass else WellKnown.ImmutableArrayClass;
+    if (let (true, backing) = wellKnown.get(which as i32)) {
+      if (backing is ClassType) {
+        return backing;
+      }
+    }
+    return null;
   }
 
   /** Where `binding`, which `owner` declares, is bound. */
@@ -1242,8 +1290,12 @@ export final class PurityAnalysis {
     } else if (name == "array.set" || name == "array.copy" || name == "array.fill" ||
         name.startsWith("array.init")) {
       frame.write("writes the elements of an array", loc);
-    } else if (name.startsWith("memory.") || name.contains(".load") || name.contains(".store")) {
-      frame.effect("reads or writes linear memory", loc);
+    } else if (name == "memory.size" || name.contains(".load")) {
+      // Linear memory is state any function can change, and a read of
+      // it changes nothing.
+      this.#readsOnly(frame, "reads linear memory", loc);
+    } else if (name.startsWith("memory.") || name.contains(".store")) {
+      frame.effect("writes or grows linear memory", loc);
     } else if (name == "release_owned" || name == "share_reference" || name == "cancel.raise") {
       frame.effect("releases, shares or cancels, which the analysis does not follow", loc);
     } else if (name == "eq" || name == "hash") {
@@ -1382,7 +1434,7 @@ export final class PurityAnalysis {
       frame.effect(`calls '${name}' on a value the analysis does not follow`, call.loc);
       return;
     }
-    let receiver = this.#receiverType(objectType);
+    let receiver = this.#methodReceiver(objectType);
     if (receiver is ClassType) {
       let isStatic = frame.model.isStaticAccess(callee);
       let key = accessKeyOf(frame.model, callee);
@@ -2456,7 +2508,10 @@ export final class PurityAnalysis {
     }
     if (isEquality &&
         (receiver is TypeParameterType || receiver is InterfaceType || receiver is UnionType)) {
-      frame.effect("compares values of a type the analysis does not follow", loc);
+      // Which `operator ==` runs is not known here, and need not be:
+      // it is read-only for every class (pure-functions.md, "Members
+      // that are read-only without saying so").
+      this.#readsOnly(frame, "compares values with an 'operator ==' the analysis does not follow", loc);
     }
   }
 

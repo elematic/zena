@@ -1716,6 +1716,8 @@ changes nothing can say so with `readonly` before its name, and a
 function with `readonly function`. A `readonly` body that changes
 something is an error, and so is a method that overrides or implements
 a `readonly` one and changes something. A getter is not checked yet.
+The lookups of the standard library's `Array`, `Map` and `Set`
+interfaces (`[]`, `get`, `has` and the like) are `readonly`.
 
 ### Inheritance
 
