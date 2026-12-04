@@ -692,19 +692,40 @@ export function createTheme(options: ThemeOptions = {}): Style {
   );
 }
 
-function buildSystemTheme() {
+/**
+ * Create an adaptive system theme `Style` driven by host environment facts
+ * (`prefersDark`, `prefersHighContrast`, `prefersReducedMotion`) while
+ * applying custom `accent`, `neutral`, `density`, `radiusScale`, and font
+ * options across all adaptive modes. `mode` in `options` is ignored.
+ */
+export function createSystemTheme(options: ThemeOptions = {}): Style {
+  let accent = if (let {accent as v} = options) v else blue;
+  let hasCustomAccent = if (let {accent: _} = options) true else false;
+  let neutral = if (let {neutral as v} = options) v else defaultNeutral;
+  let density = if (let {density as v} = options) v else Density.Comfortable;
+  let radiusScale: f32 = if (let {radiusScale as v} = options) v else 1.0;
+  let sans = if (let {fontSans as v} = options) v else defaultFontSans;
+  let mono = if (let {fontMono as v} = options) v else defaultFontMono;
+  let reducedMotion = if (let {reducedMotion as v} = options) v else false;
+  let inheritPlatform = !hasCustomAccent;
+
+  let lp = buildSemanticPalette(ThemeMode.Light, accent, neutral);
+  let dp = buildSemanticPalette(ThemeMode.Dark, accent, neutral);
+  let hcl = buildSemanticPalette(ThemeMode.HighContrastLight, accent, neutral);
+  let hcd = buildSemanticPalette(ThemeMode.HighContrastDark, accent, neutral);
+
   let lightBase = themeFromPalette(
-    lightPalette,
-    Density.Comfortable,
-    1.0,
-    defaultFontSans,
-    defaultFontMono,
-    false,
-    true
+    lp,
+    density,
+    radiusScale,
+    sans,
+    mono,
+    reducedMotion,
+    inheritPlatform
   );
-  let darkColors = colorStyleFromPalette(darkPalette, true);
-  let hcLightColors = colorStyleFromPalette(highContrastLightPalette, false);
-  let hcDarkColors = colorStyleFromPalette(highContrastDarkPalette, false);
+  let darkColors = colorStyleFromPalette(dp, inheritPlatform);
+  let hcLightColors = colorStyleFromPalette(hcl, false);
+  let hcDarkColors = colorStyleFromPalette(hcd, false);
 
   let rules = new GrowableArray<CompiledRule>();
   for (let r in lightBase.condRules) {
@@ -769,4 +790,4 @@ export let highContrastDarkTheme = themeFromPalette(highContrastDarkPalette);
  * `prefersHighContrast`, `prefersReducedMotion`) and platform standard
  * inheriting properties (`platformAccentColor`, `platformFocusRingColor`).
  */
-export let systemTheme = buildSystemTheme();
+export let systemTheme = createSystemTheme();

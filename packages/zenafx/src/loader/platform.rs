@@ -364,7 +364,11 @@ pub fn add_core_to_linker(linker: &mut Linker<CoreHostState>) -> Result<()> {
     render.func_wrap(
         "get-node-metrics",
         |caller: StoreContextMut<'_, CoreHostState>, (id,): (u32,)| {
-            let core = caller.data().core.lock().unwrap();
+            let mut core = caller.data().core.lock().unwrap();
+            if core.is_dirty() {
+                let mut text = caller.data().text.lock().unwrap();
+                core.ensure_layout(&mut text);
+            }
             let metrics: Option<RenderNodeMetrics> = core.node_metrics(id);
             Ok((metrics,))
         },
@@ -372,8 +376,11 @@ pub fn add_core_to_linker(linker: &mut Linker<CoreHostState>) -> Result<()> {
     render.func_wrap(
         "get-text-metrics",
         |caller: StoreContextMut<'_, CoreHostState>, (id,): (u32,)| {
-            let core = caller.data().core.lock().unwrap();
-            let text = caller.data().text.lock().unwrap();
+            let mut core = caller.data().core.lock().unwrap();
+            let mut text = caller.data().text.lock().unwrap();
+            if core.is_dirty() {
+                core.ensure_layout(&mut text);
+            }
             let metrics: Option<TextMetrics> = core.text_metrics(id, &text);
             Ok((metrics,))
         },

@@ -636,6 +636,17 @@ impl RenderNode {
     }
 }
 
+struct LayerRender {
+    order: Vec<u32>,
+    rects: Vec<Rect>,
+    visual_rects: Vec<Rect>,
+    clips: Vec<Option<ClipRect>>,
+    opacities: Vec<f32>,
+    transforms: Vec<ScaleTransform>,
+    placed: Vec<Placed>,
+    scrim: Option<Color>,
+}
+
 /// Flat retained render tree owned by the native core.
 #[derive(Default)]
 pub struct RenderCore {
@@ -656,6 +667,7 @@ pub struct RenderCore {
     focused: Option<u32>,
     pointer: (f32, f32),
     inside: bool,
+    last_available: Option<Size>,
     solved: Option<Solved>,
     overlay_solved: HashMap<u32, Solved>,
     retained_layout: RetainedLayout,
@@ -663,6 +675,7 @@ pub struct RenderCore {
     layout_children_pending: Vec<u32>,
     text_dirty: Vec<u32>,
     unsolved: bool,
+    metrics_dirty: bool,
     pub solves: u32,
     selection: Option<Selected>,
     selecting: Option<Selecting>,
@@ -721,12 +734,70 @@ impl RenderCore {
         self.rects.get(&id).copied()
     }
 
+    /// Whether visual state, layout, or cached metrics need a fresh pass.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty || self.unsolved || self.metrics_dirty
+    }
+
+    /// Accumulate ancestor scale factors down to `id` (stopping at overlay
+    /// layer roots and ignoring flow-child local scales, matching `commit_layer`).
+    fn effective_scale(&self, id: u32) -> f32 {
+        let mut scale = 1.0_f32;
+        let mut cur = Some(id);
+        let mut steps = 0usize;
+        while let Some(nid) = cur {
+            if steps > self.nodes.len() {
+                break;
+            }
+            steps += 1;
+            let Some(node) = self.nodes.get(&nid) else {
+                break;
+            };
+            let parent_is_flow = node
+                .parent
+                .and_then(|p| self.nodes.get(&p))
+                .is_some_and(|p| p.layout.flow().is_some());
+            if !parent_is_flow {
+                let s = node.own_box.scale;
+                if s.is_finite() && s > 0.0 {
+                    let s = s.max(0.01);
+                    if (s - 1.0).abs() > 1e-4 {
+                        scale *= s;
+                    }
+                }
+            }
+            if node.overlay.is_some() {
+                break;
+            }
+            cur = node.parent;
+        }
+        scale
+    }
+
+    /// Flush any pending layout, box, scroll, or scale changes against the most
+    /// recent viewport size so `node_metrics` and `text_metrics` observe
+    /// up-to-date coordinates before the next frame draws. Preserves `self.dirty`.
+    pub fn ensure_layout(&mut self, text: &mut TextEngine) -> bool {
+        let Some(available) = self.last_available else {
+            return false;
+        };
+        let scale_changed = self
+            .solved
+            .as_ref()
+            .is_some_and(|s| s.scale != text.scale());
+        if !self.unsolved && !self.metrics_dirty && !scale_changed {
+            return false;
+        }
+        let _ = self.solve_and_commit_layers(available, text);
+        true
+    }
+
     /// Computed layout, visual bounds, box-model, and flex metrics for `id`.
     pub fn node_metrics(&self, id: u32) -> Option<RenderNodeMetrics> {
         let node = self.nodes.get(&id)?;
         let visual_bounds = self.rects.get(&id).copied()?;
         let design_bounds = self.design_rects.get(&id).copied().unwrap_or(visual_bounds);
-        let scale = self.transforms.get(&id).map_or(1.0, |xf| xf.scale);
+        let scale = self.effective_scale(id);
         let (border_widths, corner_radii) = match &node.style {
             NodeStyle::Fill(bs) => (bs.effective_border_widths(), bs.effective_corner_radii()),
             NodeStyle::Image(ic) => (
@@ -1197,6 +1268,7 @@ impl RenderCore {
                     };
                     node.own_box = *own_box;
                     if only_scale_changed {
+                        self.metrics_dirty = true;
                         self.dirty = true;
                     } else {
                         self.layout_pending.push(*id);
@@ -1512,6 +1584,7 @@ impl RenderCore {
 
     fn mark_unsolved(&mut self) {
         self.unsolved = true;
+        self.metrics_dirty = true;
         self.dirty = true;
     }
 
@@ -2169,23 +2242,26 @@ impl RenderCore {
         }
     }
 
-    /// Solve layout at `available` and return the display list.
-    ///
-    /// Also detects watched `SIZE` and `SCROLL` changes and hover changes
-    /// caused by layout moving boxes under a stationary pointer, queueing them
-    /// for [`RenderCore::take_events`].
-    pub fn draw(&mut self, available: Size, text: &mut TextEngine) -> Vec<Command> {
-        for run_id in self.inspect_label_runs.drain(..) {
-            text.release_run(run_id);
-        }
-
+    fn solve_and_commit_layers(
+        &mut self,
+        available: Size,
+        text: &mut TextEngine,
+    ) -> (Vec<LayerRender>, bool, u64) {
+        self.last_available = Some(available);
         let has_root = self.root.is_some_and(|r| self.nodes.contains_key(&r));
         let overlays = self.sorted_overlays();
         if !has_root && overlays.is_empty() {
+            self.rects.clear();
+            self.design_rects.clear();
+            self.transforms.clear();
+            self.clips.clear();
+            self.reaches.clear();
+            self.flow_span_rects.clear();
             self.painted.clear();
             self.painted_layers.clear();
-            self.dirty = false;
-            return Vec::new();
+            self.unsolved = false;
+            self.metrics_dirty = false;
+            return (Vec::new(), false, 0);
         }
 
         let mut size_changes: Vec<NodeSize> = Vec::new();
@@ -2199,16 +2275,6 @@ impl RenderCore {
         self.painted.clear();
         self.painted_layers.clear();
 
-        struct LayerRender {
-            order: Vec<u32>,
-            rects: Vec<Rect>,
-            visual_rects: Vec<Rect>,
-            clips: Vec<Option<ClipRect>>,
-            opacities: Vec<f32>,
-            transforms: Vec<ScaleTransform>,
-            placed: Vec<Placed>,
-            scrim: Option<Color>,
-        }
         self.flush_retained_layout();
 
         let was_unsolved = self.unsolved;
@@ -2300,7 +2366,6 @@ impl RenderCore {
             });
         }
 
-        let list_start = now_us();
         self.overlay_solved
             .retain(|id, _| overlays.iter().any(|(ov_id, _)| ov_id == id));
         for (ov_id, spec) in overlays {
@@ -2415,6 +2480,29 @@ impl RenderCore {
             self.pending_events
                 .push(CoreEvent::ScrollChanged(scroll_changes));
         }
+
+        self.unsolved = false;
+        self.metrics_dirty = false;
+        (layer_renders, did_solve, solve_us)
+    }
+
+    /// Solve layout at `available` and return the display list.
+    ///
+    /// Also detects watched `SIZE` and `SCROLL` changes and hover changes
+    /// caused by layout moving boxes under a stationary pointer, queueing them
+    /// for [`RenderCore::take_events`].
+    pub fn draw(&mut self, available: Size, text: &mut TextEngine) -> Vec<Command> {
+        for run_id in self.inspect_label_runs.drain(..) {
+            text.release_run(run_id);
+        }
+
+        let (layer_renders, did_solve, solve_us) = self.solve_and_commit_layers(available, text);
+        if layer_renders.is_empty() {
+            self.dirty = false;
+            return Vec::new();
+        }
+
+        let list_start = now_us();
 
         // Re-check what is under a stationary pointer after layout moved boxes.
         self.draw_hover = None;
@@ -2818,6 +2906,7 @@ impl RenderCore {
         let ny = if y.is_finite() { y.max(0.0) } else { 0.0 };
         if node.scroll != (nx, ny) {
             node.scroll = (nx, ny);
+            self.metrics_dirty = true;
             self.dirty = true;
         }
     }
@@ -3129,6 +3218,7 @@ impl RenderCore {
             if nx != node.scroll.0 || ny != node.scroll.1 {
                 node.scroll = (nx, ny);
                 moved = true;
+                self.metrics_dirty = true;
                 if node.watched.contains(WatchFlags::SCROLL) {
                     let sc = (nx, ny, reach.width, reach.height);
                     if node.last_scroll != Some(sc) {
@@ -5627,7 +5717,7 @@ mod tests {
         assert_eq!(m2.gap, 6.0);
 
         // Child 3 design origin: (24+8, 24+8) = (32, 32), 40x20.
-        // Scaled 2.0x around (24, 24) -> visual (40, 40, 80x40).
+        // Scaled 2.0x around (24, 24) -> visual (40, 40, 80x40), inheriting ancestor scale 2.0.
         let m3 = core.node_metrics(3).expect("node 3 metrics");
         assert_eq!(m3.design_bounds.x, 32.0);
         assert_eq!(m3.design_bounds.width, 40.0);
@@ -5635,11 +5725,132 @@ mod tests {
         assert_eq!(m3.visual_bounds.y, 40.0);
         assert_eq!(m3.visual_bounds.width, 80.0);
         assert_eq!(m3.visual_bounds.height, 40.0);
+        assert_eq!(m3.scale, 2.0);
 
         // Hit testing matches scaled visual rect (point (115, 75) is inside 40..120 x 40..80).
         assert_eq!(core.hit_test(115.0, 75.0), Some(3));
         assert_eq!(core.hit_test(210.0, 130.0), Some(2));
         assert_eq!(core.hit_test(230.0, 150.0), Some(1));
+    }
+
+    #[test]
+    fn ensure_layout_flushes_dirty_box_and_ancestor_scale_before_draw() {
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        let vp = Size {
+            width: 500.0,
+            height: 400.0,
+        };
+        core.apply(
+            &[
+                RenderOp::Create(CreateOp {
+                    id: 1,
+                    def: RenderNodeDef {
+                        own_box: OwnBox {
+                            width: Length::Px(500.0),
+                            height: Length::Px(400.0),
+                            padding: Edges::all(10.0),
+                            ..OwnBox::default()
+                        },
+                        layout: Layout::Flex(Flex {
+                            axis: Axis::Column,
+                            ..Flex::default()
+                        }),
+                        ..RenderNodeDef::default()
+                    },
+                }),
+                RenderOp::Create(CreateOp {
+                    id: 2,
+                    def: RenderNodeDef {
+                        own_box: OwnBox {
+                            width: Length::Px(120.0),
+                            height: Length::Px(60.0),
+                            padding: Edges::all(8.0),
+                            ..OwnBox::default()
+                        },
+                        layout: Layout::Flex(Flex {
+                            axis: Axis::Row,
+                            ..Flex::default()
+                        }),
+                        ..RenderNodeDef::default()
+                    },
+                }),
+                RenderOp::Create(CreateOp {
+                    id: 3,
+                    def: RenderNodeDef {
+                        own_box: OwnBox {
+                            width: Length::Px(40.0),
+                            height: Length::Px(20.0),
+                            ..OwnBox::default()
+                        },
+                        ..RenderNodeDef::default()
+                    },
+                }),
+                RenderOp::SetChildren(ChildrenOp {
+                    parent: 1,
+                    children: vec![2],
+                }),
+                RenderOp::SetChildren(ChildrenOp {
+                    parent: 2,
+                    children: vec![3],
+                }),
+                RenderOp::SetRoot(Some(1)),
+            ],
+            &mut text,
+        );
+        let _ = core.draw(vp, &mut text);
+        assert!(!core.is_dirty());
+        assert_eq!(core.node_metrics(3).unwrap().scale, 1.0);
+
+        // Mutate ancestor padding + scale and child width without calling draw().
+        core.apply(
+            &[
+                RenderOp::SetBox(BoxOp {
+                    id: 1,
+                    own_box: OwnBox {
+                        width: Length::Px(500.0),
+                        height: Length::Px(400.0),
+                        padding: Edges::all(24.0),
+                        ..OwnBox::default()
+                    },
+                }),
+                RenderOp::SetBox(BoxOp {
+                    id: 2,
+                    own_box: OwnBox {
+                        width: Length::Px(120.0),
+                        height: Length::Px(60.0),
+                        padding: Edges::all(8.0),
+                        scale: 2.0,
+                        ..OwnBox::default()
+                    },
+                }),
+                RenderOp::SetBox(BoxOp {
+                    id: 3,
+                    own_box: OwnBox {
+                        width: Length::Px(60.0),
+                        height: Length::Px(20.0),
+                        ..OwnBox::default()
+                    },
+                }),
+            ],
+            &mut text,
+        );
+        assert!(core.is_dirty());
+        assert!(core.ensure_layout(&mut text));
+        // Preserves self.dirty so the host still paints the updated frame, while a
+        // second ensure_layout call is a no-op.
+        assert!(core.is_dirty());
+        assert!(!core.ensure_layout(&mut text));
+
+        let m3 = core.node_metrics(3).expect("updated child metrics");
+        assert_eq!(m3.scale, 2.0);
+        assert_eq!(m3.design_bounds.x, 32.0);
+        assert_eq!(m3.design_bounds.y, 32.0);
+        assert_eq!(m3.design_bounds.width, 60.0);
+        assert_eq!(m3.visual_bounds.x, 40.0);
+        assert_eq!(m3.visual_bounds.y, 40.0);
+        assert_eq!(m3.visual_bounds.width, 120.0);
+        assert_eq!(m3.visual_bounds.height, 40.0);
     }
 
     #[test]

@@ -230,14 +230,19 @@ pub extern "C" fn core_bounds(handle: u32, id: u32) -> u32 {
 /// `zenafx:core/render.get-node-metrics(id)`.
 #[unsafe(no_mangle)]
 pub extern "C" fn core_node_metrics(handle: u32, id: u32) -> u32 {
-    with_engine(handle, |eng| match eng.core.node_metrics(id) {
-        Some(m) => {
-            codec::encode_node_metrics(&m, &mut eng.out_buf);
-            1
+    with_engine(handle, |eng| {
+        if eng.core.is_dirty() {
+            eng.core.ensure_layout(&mut eng.text);
         }
-        None => {
-            eng.out_buf.clear();
-            0
+        match eng.core.node_metrics(id) {
+            Some(m) => {
+                codec::encode_node_metrics(&m, &mut eng.out_buf);
+                1
+            }
+            None => {
+                eng.out_buf.clear();
+                0
+            }
         }
     })
     .unwrap_or(0)
@@ -246,14 +251,19 @@ pub extern "C" fn core_node_metrics(handle: u32, id: u32) -> u32 {
 /// `zenafx:core/render.get-text-metrics(id)`.
 #[unsafe(no_mangle)]
 pub extern "C" fn core_text_metrics(handle: u32, id: u32) -> u32 {
-    with_engine(handle, |eng| match eng.core.text_metrics(id, &eng.text) {
-        Some(tm) => {
-            codec::encode_text_metrics(&tm, &mut eng.out_buf);
-            1
+    with_engine(handle, |eng| {
+        if eng.core.is_dirty() {
+            eng.core.ensure_layout(&mut eng.text);
         }
-        None => {
-            eng.out_buf.clear();
-            0
+        match eng.core.text_metrics(id, &eng.text) {
+            Some(tm) => {
+                codec::encode_text_metrics(&tm, &mut eng.out_buf);
+                1
+            }
+            None => {
+                eng.out_buf.clear();
+                0
+            }
         }
     })
     .unwrap_or(0)
