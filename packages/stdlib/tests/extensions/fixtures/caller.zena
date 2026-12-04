@@ -15,6 +15,18 @@ import { Session, Sessions } from 'test:ext/sessions';
 
 let fixtures = 'packages/stdlib/tests/extensions/fixtures';
 
+/** The `wait` calls in flight, and the most there have been at once. */
+var waiting = 0;
+var mostWaiting = 0;
+/**
+ * How many `wait` calls have to be in flight before one starts its
+ * sleep, for a scenario that needs calls to overlap. A call holds for
+ * the others for five seconds at most. Whether the calls overlapped is
+ * then read from `mostWaiting`, and does not turn on how fast the
+ * machine got the second call going.
+ */
+var waitTogether = 0;
+
 /**
  * What the caller serves to one extension: the object its plugin
  * object vends, which knows which extension it serves.
@@ -30,7 +42,17 @@ export class Callbacks implements Disposable {
   }
 
   async wait(ms: u32): Future<void> {
+    waiting += 1;
+    if (waiting > mostWaiting) {
+      mostWaiting = waiting;
+    }
+    var holds = 0;
+    while (waiting < waitTogether && holds < 500) {
+      await sleep(milliseconds(10));
+      holds += 1;
+    }
     await sleep(milliseconds(ms as i64));
+    waiting -= 1;
   }
 
   [Disposable.dispose](): void {
@@ -269,15 +291,15 @@ async function timed(ops: Ops, ms: u32, x: i32): Future<(Result<i32, String>, bo
 /** Two calls in flight at once, each with its own call back. */
 async function concurrent(): Future<void> {
   let ops = Ops.attach((await load('child.wasm')).handle);
-  let started = monotonic();
+  waitTogether = 2;
   let both = await Future.all([timed(ops, 150 as u32, 5), timed(ops, 150 as u32, 7)]);
-  let elapsed = monotonic() - started;
+  waitTogether = 0;
   showI32('slow(5)', both[0][0]);
   showI32('slow(7)', both[1][0]);
-  // Each call waited its own 150ms, and the two waited together:
-  // serialized they would take 300ms and more.
+  // Each call waited its own 150ms, and the two were waiting at once:
+  // serialized, the second would start its wait after the first ended.
   console.log(`each waited: ${both[0][1] && both[1][1]}`);
-  console.log(`overlapped: ${!(elapsed - milliseconds(280)).isPositive()}`);
+  console.log(`overlapped: ${mostWaiting == 2}`);
 }
 
 /** A time limit stops the instance, with every call on it. */
