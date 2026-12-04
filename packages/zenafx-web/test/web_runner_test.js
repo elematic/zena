@@ -22,6 +22,7 @@ import {
   ZenaFxComponentRunner,
   ZenaFxCanvasSurface,
 } from '../src/index.js';
+import {PlatformModule} from '../src/platform-runtime.js';
 import {
   BinaryWriter,
   copyRangeDecorationsTo,
@@ -1303,6 +1304,7 @@ suite(
       for (let i = 0; i < 4; i++) w.u8(0); // inset all Auto
       w.u8(0); // overflow-x Clip
       w.u8(0); // overflow-y Clip
+      w.f32(1.0); // scale
     };
 
     const writeColumnFlexLayout = (w) => {
@@ -1691,6 +1693,194 @@ suite(
       } finally {
         runner.dispose();
         engine.dispose();
+      }
+    });
+
+    test('supports OwnBox.scale transforms, core/platform node+text metrics, marks, traversal, and forced states', async () => {
+      const writeBox = (w, widthPx, heightPx, scale = 1.0) => {
+        for (const len of [widthPx, heightPx, null, null, null, null]) {
+          if (len === null) {
+            w.u8(0);
+          } else {
+            w.u8(1);
+            w.f32(len);
+          }
+        }
+        w.u8(0);
+        w.f32(0);
+        w.f32(1);
+        w.u8(0);
+        for (let i = 0; i < 8; i++) w.f32(0);
+        w.u8(0);
+        for (let i = 0; i < 4; i++) w.u8(0);
+        w.u8(0);
+        w.u8(0);
+        w.f32(scale);
+      };
+      const writeColFlex = (w) => {
+        w.u8(0);
+        w.u8(1);
+        w.u8(0);
+        w.u8(0);
+        w.u8(0);
+        w.f32(8);
+      };
+      const writeCommon = (w) => {
+        w.u8(0);
+        w.u8(0);
+        w.u8(0);
+        w.u8(0);
+        w.u8(0);
+        w.u8(0);
+        w.u16(0);
+      };
+
+      const engine = await createEngine();
+      try {
+        // 1. Test coreApply OwnBox.scale=2.0 + coreNodeMetrics + coreTextMetrics + PushTransform/PopTransform
+        const w = new BinaryWriter();
+        w.u32(4); // 4 ops: create root, create scaled text, set-children, set-root
+
+        // create root(1)
+        w.u8(0);
+        w.u32(1);
+        writeBox(w, 400, 240, 1.0);
+        writeColFlex(w);
+        w.u8(1); // BoxStyle
+        w.u8(0);
+        w.u8(0);
+        w.u8(0);
+        w.f32(0);
+        w.u8(0);
+        w.f32(0);
+        w.u8(0);
+        w.f32(1);
+        w.u8(0);
+        w.u8(0);
+        writeCommon(w);
+
+        // create scaled text(2) with scale=2.0
+        w.u8(0);
+        w.u32(2);
+        writeBox(w, null, null, 2.0);
+        writeColFlex(w);
+        w.u8(2); // NodeStyle::Text
+        w.string('Ag');
+        w.string('system-ui');
+        w.f32(18.0);
+        w.u16(400);
+        w.u8(0);
+        w.f32(0);
+        w.f32(0);
+        w.f32(0);
+        w.f32(1);
+        w.u8(0);
+        w.f32(0);
+        w.u8(0);
+        w.u8(0);
+        writeCommon(w);
+
+        // set-children(1, [2])
+        w.u8(3);
+        w.u32(1);
+        w.u32(1);
+        w.u32(2);
+
+        // set-root(some 1)
+        w.u8(2);
+        w.u8(1);
+        w.u32(1);
+
+        engine.coreApply(w.finish());
+        engine.drawFrame(400, 240, [1, 1, 1, 1]);
+
+        const frame = engine.inspectFrame();
+        assert.ok(
+          frame.commands.some(
+            (c) => c.type === 'pushTransform' && Math.abs(c.scale - 2.0) < 1e-4,
+          ),
+        );
+        assert.ok(frame.commands.some((c) => c.type === 'popTransform'));
+
+        const nm = engine.coreNodeMetrics(2);
+        assert.ok(nm !== null);
+        assert.ok(Math.abs(nm.scale - 2.0) < 1e-4);
+        assert.ok(
+          Math.abs(nm.visualBounds.width - nm.designBounds.width * 2.0) < 0.1,
+        );
+
+        const tm = engine.coreTextMetrics(2);
+        assert.ok(tm !== null);
+        assert.ok(
+          tm.width > 0 && tm.height > 0 && tm.ascent > 0 && tm.capHeight > 0,
+        );
+        assert.equal(engine.coreTextMetrics(1), null);
+      } finally {
+        engine.dispose();
+      }
+
+      // 2. Test PlatformRuntime query/mark/forced-state ABI
+      const platformMod = await PlatformModule.compile(
+        fs.readFileSync(platformWasmPath),
+      );
+      const eng2 = await createEngine();
+      try {
+        const plat = await platformMod.instantiate(eng2);
+        const rootId = plat.root();
+        const mem = new WebAssembly.Memory({initial: 2});
+        let top = 256;
+        const realloc = (_p, _o, align, sz) => {
+          const a = Math.max(1, align);
+          top = (top + a - 1) & ~(a - 1);
+          const p = top;
+          top += sz;
+          return p;
+        };
+        const mBytes = new TextEncoder().encode('hero-root');
+        new Uint8Array(mem.buffer, 64, mBytes.length).set(mBytes);
+        assert.equal(
+          plat.setMarkFromGuest(mem, rootId, 0, 64, mBytes.length),
+          true,
+        );
+        plat.resolveLogicalToGuest(mem, rootId, 0, 128);
+        const v = new DataView(mem.buffer);
+        assert.equal(v.getUint8(128), 1);
+        const resolvedRoot = v.getUint32(132, true);
+        assert.equal(resolvedRoot, rootId);
+
+        plat.findLogicalNodesFromGuest(
+          mem,
+          realloc,
+          resolvedRoot,
+          true,
+          64,
+          mBytes.length,
+          160,
+        );
+        const listLen = v.getUint32(164, true);
+        assert.equal(listLen, 1);
+
+        plat.drawWithOwed(400, 300, [1, 1, 1, 1]);
+        plat.logicalNodeMetricsToGuest(mem, resolvedRoot, false, 0, 192);
+        assert.equal(v.getUint8(192), 1);
+        assert.ok(Math.abs(v.getFloat32(196 + 104, true) - 1.0) < 1e-4);
+
+        assert.equal(
+          plat.setForcedStates(
+            rootId,
+            0,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            true,
+          ),
+          true,
+        );
+      } finally {
+        eng2.dispose();
       }
     });
   },

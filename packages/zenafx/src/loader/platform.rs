@@ -27,8 +27,8 @@ use zenafx_render::events::{
 use zenafx_render::scene::{Binding, BindingValue, NodeDef, TextSelection};
 use zenafx_render::text::TextEngine;
 use zenafx_render::types::{
-    Color, Command, HostEnv, OverlayDismissReason, OverlayTier, Placement, RangeDecoration, Rect,
-    Size, TextCaret, TextRange, TextSpan,
+    Axis, Color, Command, Corners, Edges, HostEnv, OverlayDismissReason, OverlayTier, Placement,
+    RangeDecoration, Rect, RenderNodeMetrics, Size, TextCaret, TextMetrics, TextRange, TextSpan,
 };
 
 /// Anchor record on `zenafx:platform/runtime`.
@@ -44,6 +44,36 @@ pub struct PlatformOverlayAnchor {
     pub cross_offset: f32,
     pub flip: bool,
     pub shift: bool,
+}
+
+/// Non-owning node summary shared between `zenafx:platform/runtime` and `zenafx:host/scene`.
+#[derive(Clone, Debug, PartialEq, Eq, ComponentType, Lift, Lower)]
+#[component(record)]
+pub struct PlatformNodeSummary {
+    pub id: u32,
+    pub mark: String,
+    pub kind: String,
+    pub focusable: bool,
+    #[component(name = "is-text")]
+    pub is_text: bool,
+}
+
+/// Computed layout and box-model metrics shared between `zenafx:platform/runtime` and `zenafx:host/scene`.
+#[derive(Copy, Clone, Debug, PartialEq, ComponentType, Lift, Lower)]
+#[component(record)]
+pub struct PlatformNodeMetrics {
+    pub bounds: Rect,
+    #[component(name = "visual-bounds")]
+    pub visual_bounds: Rect,
+    pub margin: Edges,
+    pub padding: Edges,
+    #[component(name = "border-widths")]
+    pub border_widths: Edges,
+    #[component(name = "corner-radii")]
+    pub corner_radii: Corners,
+    pub axis: Axis,
+    pub gap: f32,
+    pub scale: f32,
 }
 
 /// Overlay specification on `zenafx:platform/runtime`.
@@ -331,6 +361,23 @@ pub fn add_core_to_linker(linker: &mut Linker<CoreHostState>) -> Result<()> {
             Ok((core.text_word_bounds(id, offset, &text),))
         },
     )?;
+    render.func_wrap(
+        "get-node-metrics",
+        |caller: StoreContextMut<'_, CoreHostState>, (id,): (u32,)| {
+            let core = caller.data().core.lock().unwrap();
+            let metrics: Option<RenderNodeMetrics> = core.node_metrics(id);
+            Ok((metrics,))
+        },
+    )?;
+    render.func_wrap(
+        "get-text-metrics",
+        |caller: StoreContextMut<'_, CoreHostState>, (id,): (u32,)| {
+            let core = caller.data().core.lock().unwrap();
+            let text = caller.data().text.lock().unwrap();
+            let metrics: Option<TextMetrics> = core.text_metrics(id, &text);
+            Ok((metrics,))
+        },
+    )?;
     Ok(())
 }
 
@@ -393,6 +440,13 @@ pub struct PlatformRuntime {
     f_text_word_bounds: TypedFunc<(u32, u32, u32), (TextRange,)>,
     f_inspect_styles: TypedFunc<(u32, bool), (Option<PlatformInspectNodeStyles>,)>,
     f_logical_id_for_render: TypedFunc<(u32,), (Option<u32>,)>,
+    f_set_forced_states: TypedFunc<(u32, u32, Option<bool>, Option<bool>, Option<bool>, bool), (bool,)>,
+    f_set_mark: TypedFunc<(u32, u32, String), (bool,)>,
+    f_resolve_logical: TypedFunc<(u32, u32), (Option<u32>,)>,
+    f_logical_children: TypedFunc<(u32,), (Vec<PlatformNodeSummary>,)>,
+    f_find_logical_nodes: TypedFunc<(u32, Option<String>), (Vec<PlatformNodeSummary>,)>,
+    f_logical_node_metrics: TypedFunc<(u32, Option<u32>), (Option<PlatformNodeMetrics>,)>,
+    f_logical_text_metrics: TypedFunc<(u32,), (Option<TextMetrics>,)>,
     last_style_us: u64,
 }
 
@@ -537,6 +591,17 @@ impl PlatformRuntime {
         let f_inspect_styles = export_func(&instance, &mut store, &iface, "inspect-styles")?;
         let f_logical_id_for_render =
             export_func(&instance, &mut store, &iface, "logical-id-for-render")?;
+        let f_set_forced_states =
+            export_func(&instance, &mut store, &iface, "set-forced-states")?;
+        let f_set_mark = export_func(&instance, &mut store, &iface, "set-mark")?;
+        let f_resolve_logical = export_func(&instance, &mut store, &iface, "resolve-logical")?;
+        let f_logical_children = export_func(&instance, &mut store, &iface, "logical-children")?;
+        let f_find_logical_nodes =
+            export_func(&instance, &mut store, &iface, "find-logical-nodes")?;
+        let f_logical_node_metrics =
+            export_func(&instance, &mut store, &iface, "logical-node-metrics")?;
+        let f_logical_text_metrics =
+            export_func(&instance, &mut store, &iface, "logical-text-metrics")?;
 
         let mut rt = Self {
             store,
@@ -592,6 +657,13 @@ impl PlatformRuntime {
             f_text_word_bounds,
             f_inspect_styles,
             f_logical_id_for_render,
+            f_set_forced_states,
+            f_set_mark,
+            f_resolve_logical,
+            f_logical_children,
+            f_find_logical_nodes,
+            f_logical_node_metrics,
+            f_logical_text_metrics,
             last_style_us: 0,
         };
         let initial_env = rt.core.lock().unwrap().env();
@@ -982,6 +1054,63 @@ impl PlatformRuntime {
             .f_logical_id_for_render
             .call(&mut self.store, (render_id,))?;
         Ok(res)
+    }
+
+    pub fn set_forced_states(
+        &mut self,
+        node: u32,
+        target: u32,
+        hovered: Option<bool>,
+        pressed: Option<bool>,
+        focused: Option<bool>,
+        subtree: bool,
+    ) -> Result<bool> {
+        let (ok,) = self
+            .f_set_forced_states
+            .call(&mut self.store, (node, target, hovered, pressed, focused, subtree))?;
+        Ok(ok)
+    }
+
+    pub fn set_mark(&mut self, node: u32, target: u32, mark: String) -> Result<bool> {
+        let (ok,) = self.f_set_mark.call(&mut self.store, (node, target, mark))?;
+        Ok(ok)
+    }
+
+    pub fn resolve_logical(&mut self, node: u32, target: u32) -> Result<Option<u32>> {
+        let (id,) = self.f_resolve_logical.call(&mut self.store, (node, target))?;
+        Ok(id)
+    }
+
+    pub fn logical_children(&mut self, id: u32) -> Result<Vec<PlatformNodeSummary>> {
+        let (list,) = self.f_logical_children.call(&mut self.store, (id,))?;
+        Ok(list)
+    }
+
+    pub fn find_logical_nodes(
+        &mut self,
+        root: u32,
+        mark: Option<String>,
+    ) -> Result<Vec<PlatformNodeSummary>> {
+        let (list,) = self
+            .f_find_logical_nodes
+            .call(&mut self.store, (root, mark))?;
+        Ok(list)
+    }
+
+    pub fn logical_node_metrics(
+        &mut self,
+        id: u32,
+        relative_to: Option<u32>,
+    ) -> Result<Option<PlatformNodeMetrics>> {
+        let (metrics,) = self
+            .f_logical_node_metrics
+            .call(&mut self.store, (id, relative_to))?;
+        Ok(metrics)
+    }
+
+    pub fn logical_text_metrics(&mut self, id: u32) -> Result<Option<TextMetrics>> {
+        let (metrics,) = self.f_logical_text_metrics.call(&mut self.store, (id,))?;
+        Ok(metrics)
     }
 
     pub fn last_style_us(&self) -> u64 {

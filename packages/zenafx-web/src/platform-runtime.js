@@ -26,9 +26,13 @@ import {
   readU32ListFromPlatform,
   readWatcherUpdatesFromPlatform,
   snapshotOptStyleValue,
+  snapshotNodeSummaries,
   transcodeRenderOps,
   transcodeShowOverlayArgs,
   writeCoreEventsToPlatform,
+  writeNodeSummariesToGuest,
+  writeOptRenderNodeMetrics,
+  writeOptTextMetrics,
   writeSnapshottedOptStyleValue,
 } from './cabi.js';
 
@@ -234,6 +238,16 @@ export class PlatformModule {
         const view = new DataView(memory.buffer);
         view.setUint32(retptr, range.start >>> 0, true);
         view.setUint32(retptr + 4, range.end >>> 0, true);
+      },
+      'get-node-metrics': (rid, retptr) => {
+        const metrics = engine.coreNodeMetrics(rid >>> 0);
+        const view = new DataView(memory.buffer);
+        writeOptRenderNodeMetrics(view, retptr, metrics);
+      },
+      'get-text-metrics': (rid, retptr) => {
+        const metrics = engine.coreTextMetrics(rid >>> 0);
+        const view = new DataView(memory.buffer);
+        writeOptTextMetrics(view, retptr, metrics);
       },
     };
 
@@ -677,6 +691,103 @@ export class PlatformRuntime {
     return range;
   }
 
+  setMarkFromGuest(guestMemory, node, target, markPtr, markLen) {
+    let p = 0;
+    const len = markLen >>> 0;
+    if (len > 0) {
+      p = this.#realloc(0, 0, 1, len) >>> 0;
+      new Uint8Array(this.#memory.buffer, p, len).set(
+        new Uint8Array(guestMemory.buffer, markPtr >>> 0, len),
+      );
+    }
+    return (
+      this.#exports.setMark$componentExport(
+        node >>> 0,
+        target >>> 0,
+        p,
+        len,
+      ) !== 0
+    );
+  }
+
+  resolveLogicalToGuest(guestMemory, node, target, retptr) {
+    const pRet = this.#exports.resolveLogical_export_sync$componentLift(
+      node >>> 0,
+      target >>> 0,
+    );
+    const srcView = new DataView(this.#memory.buffer);
+    const has = srcView.getUint8(pRet) !== 0;
+    const id = has ? srcView.getUint32(pRet + 4, true) : 0;
+    this.#postReturn(pRet);
+    const dstView = new DataView(guestMemory.buffer);
+    if (has) {
+      dstView.setUint8(retptr, 1);
+      dstView.setUint32(retptr + 4, id >>> 0, true);
+    } else {
+      dstView.setUint8(retptr, 0);
+      dstView.setUint32(retptr + 4, 0, true);
+    }
+  }
+
+  logicalChildrenToGuest(guestMemory, guestRealloc, id, retptr) {
+    const pRet = this.#exports.logicalChildren_export_sync$componentLift(
+      id >>> 0,
+    );
+    const items = snapshotNodeSummaries(this.#memory, pRet);
+    this.#postReturn(pRet);
+    writeNodeSummariesToGuest(guestMemory, guestRealloc, items, retptr);
+  }
+
+  findLogicalNodesFromGuest(
+    guestMemory,
+    guestRealloc,
+    root,
+    hasMark,
+    markPtr,
+    markLen,
+    retptr,
+  ) {
+    let p = 0;
+    const len = markLen >>> 0;
+    if (hasMark && len > 0) {
+      p = this.#realloc(0, 0, 1, len) >>> 0;
+      new Uint8Array(this.#memory.buffer, p, len).set(
+        new Uint8Array(guestMemory.buffer, markPtr >>> 0, len),
+      );
+    }
+    const pRet = this.#exports.findLogicalNodes_export_sync$componentLift(
+      root >>> 0,
+      hasMark ? 1 : 0,
+      p,
+      len,
+    );
+    const items = snapshotNodeSummaries(this.#memory, pRet);
+    this.#postReturn(pRet);
+    writeNodeSummariesToGuest(guestMemory, guestRealloc, items, retptr);
+  }
+
+  logicalNodeMetricsToGuest(guestMemory, id, hasRel, rel, retptr) {
+    const pRet = this.#exports.logicalNodeMetrics_export_sync$componentLift(
+      id >>> 0,
+      hasRel ? 1 : 0,
+      rel >>> 0,
+    );
+    new Uint8Array(guestMemory.buffer, retptr >>> 0, 112).set(
+      new Uint8Array(this.#memory.buffer, pRet >>> 0, 112),
+    );
+    this.#postReturn(pRet);
+  }
+
+  logicalTextMetricsToGuest(guestMemory, id, retptr) {
+    const pRet = this.#exports.logicalTextMetrics_export_sync$componentLift(
+      id >>> 0,
+    );
+    new Uint8Array(guestMemory.buffer, retptr >>> 0, 44).set(
+      new Uint8Array(this.#memory.buffer, pRet >>> 0, 44),
+    );
+    this.#postReturn(pRet);
+  }
+
   // --------------------------------------------------------------------------
   // Style engine operations (`zenafx:host/style@0.1.0`)
   // --------------------------------------------------------------------------
@@ -763,6 +874,32 @@ export class PlatformRuntime {
         target >>> 0,
         state >>> 0,
         value ? 1 : 0,
+      ) !== 0
+    );
+  }
+
+  setForcedStates(
+    node,
+    target,
+    hasHovered,
+    hovered,
+    hasPressed,
+    pressed,
+    hasFocused,
+    focused,
+    subtree,
+  ) {
+    return (
+      this.#exports.setForcedStates_export_sync$componentLift(
+        node >>> 0,
+        target >>> 0,
+        hasHovered ? 1 : 0,
+        hovered ? 1 : 0,
+        hasPressed ? 1 : 0,
+        pressed ? 1 : 0,
+        hasFocused ? 1 : 0,
+        focused ? 1 : 0,
+        subtree ? 1 : 0,
       ) !== 0
     );
   }

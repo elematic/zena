@@ -81,10 +81,13 @@ import {
   DecorationUnderline,
   DecorationLayer,
   RangeDecoration,
+  TextMetrics,
 } from 'zenafx:ui/style';
 import {
   Node,
   NodeDef,
+  NodeMetrics,
+  NodeSummary,
   NodeStyle,
   NodeStyleNothing,
   NodeStyleFill,
@@ -120,6 +123,10 @@ import {
   imageSize as hostImageSize,
   blur as hostBlur,
   root as hostRoot,
+  nodeChildren as hostNodeChildren,
+  findNodes as hostFindNodes,
+  getNodeMetrics as hostNodeMetrics,
+  getTextMetrics as hostTextMetrics,
 } from 'zenafx:host/scene';
 import {
   PointerKind,
@@ -146,6 +153,7 @@ import {
   setDeclarations,
   setFlag,
   setState,
+  setForcedStates as hostSetForcedStates,
   watchCondition as hostWatchCondition,
   watchProperty as hostWatchProperty,
 } from 'zenafx:host/style';
@@ -241,9 +249,12 @@ export {
   DecorationUnderline,
   DecorationLayer,
   RangeDecoration,
+  TextMetrics,
 } from 'zenafx:ui/style';
 export {
   Node,
+  NodeMetrics,
+  NodeSummary,
   Cursor,
   Role,
   LiveRegion,
@@ -295,6 +306,7 @@ export {
   outlineWidthProp,
   outlineColorProp,
   outlineOffsetProp,
+  scaleProp,
   platformColorScheme,
   platformAccentColor,
   platformCaretColor,
@@ -745,6 +757,138 @@ export abstract class View extends ViewBase {
 /** Clear keyboard focus from the window. */
 export function blur(): void {
   hostBlur();
+}
+
+/** Non-owning handle to a mounted logical node returned by tree queries. */
+export final class NodeRef {
+  id: u32;
+  mark: String;
+  kind: String;
+  focusable: boolean;
+  isText: boolean;
+
+  new(this.id, this.mark = '', this.kind = 'box', this.focusable = false, this.isText = false) {}
+}
+
+/** Targets accepted by runtime node traversal and metric query helpers. */
+export type QueryNode = NodeRef | View | TemplateInstance | Node;
+
+/** Optional forced pseudo-state overrides (`hovered`, `pressed`, `focused`). */
+export type ForcedStates = {hovered?: boolean, pressed?: boolean, focused?: boolean};
+
+function resolveQueryId(node: QueryNode, target: u32 = 0 as u32): Option<u32> {
+  if (node is NodeRef) {
+    return some(node.id);
+  }
+  let hn = if (node is View) {
+    node.hostNode();
+  } else if (node is TemplateInstance) {
+    node.hostNode();
+  } else {
+    node;
+  };
+  if (hn != null) {
+    return hn.logicalId(target);
+  }
+  return none;
+}
+
+function toNodeRefList(summaries: Array<NodeSummary>): Array<NodeRef> {
+  let out = new GrowableArray<NodeRef>();
+  for (let s in summaries) {
+    out.push(new NodeRef(s.id, s.mark, s.kind, s.focusable, s.isText));
+  }
+  return out;
+}
+
+/** Resolve a mounted `View`, `TemplateInstance`, or host `Node` at BFS `bfsTarget` to a `NodeRef`. */
+export function nodeRef(target: View | TemplateInstance | Node, bfsTarget: u32 = 0 as u32): NodeRef | null {
+  if (let Some {value} = resolveQueryId(target, bfsTarget)) {
+    return new NodeRef(value);
+  }
+  return null;
+}
+
+/** Direct non-slot child references of a mounted node. */
+export function nodeChildren(node: QueryNode): Array<NodeRef> {
+  if (let Some {value as lid} = resolveQueryId(node)) {
+    return toNodeRefList(hostNodeChildren(lid));
+  }
+  return [];
+}
+
+/** Descendant and self references under `root` in pre-order (flattening slots). */
+export function findNodes(root: QueryNode): Array<NodeRef> {
+  if (let Some {value as lid} = resolveQueryId(root)) {
+    return toNodeRefList(hostFindNodes(lid, none));
+  }
+  return [];
+}
+
+/** Descendant and self references under `root` matching metadata `mark`. */
+export function findNodesByMark(root: QueryNode, mark: String): Array<NodeRef> {
+  if (let Some {value as lid} = resolveQueryId(root)) {
+    return toNodeRefList(hostFindNodes(lid, some(mark)));
+  }
+  return [];
+}
+
+/** Computed layout, visual bounds, box-model, and flex metrics for a mounted node. */
+export function readNodeMetrics(node: QueryNode, relativeTo: QueryNode | null = null): NodeMetrics | null {
+  if (let Some {value as lid} = resolveQueryId(node)) {
+    let relId: Option<u32> = if (relativeTo != null) {
+      resolveQueryId(relativeTo);
+    } else {
+      none;
+    };
+    if (let Some {value as m} = hostNodeMetrics(lid, relId)) {
+      return m;
+    }
+  }
+  return null;
+}
+
+/** Shaped font and first-line metrics for a mounted `Text` or `Flow` node. */
+export function readTextMetrics(node: QueryNode): TextMetrics | null {
+  if (let Some {value as lid} = resolveQueryId(node)) {
+    if (let Some {value as m} = hostTextMetrics(lid)) {
+      return m;
+    }
+  }
+  return null;
+}
+
+/**
+ * Force or clear synthetic `hovered`, `pressed`, and/or `focused` pseudo-states
+ * across a mounted node (and its non-slot descendants when `subtree` is true).
+ */
+export function setForcedStates(root: View | TemplateInstance | Node, states: ForcedStates, subtree: boolean = true, target: u32 = 0 as u32): boolean {
+  let hn = if (root is View) {
+    root.hostNode();
+  } else if (root is TemplateInstance) {
+    root.hostNode();
+  } else {
+    root;
+  };
+  if (hn == null) {
+    return false;
+  }
+  let hov: Option<boolean> = if (let {hovered} = states) {
+    some(hovered);
+  } else {
+    none;
+  };
+  let prs: Option<boolean> = if (let {pressed} = states) {
+    some(pressed);
+  } else {
+    none;
+  };
+  let foc: Option<boolean> = if (let {focused} = states) {
+    some(focused);
+  } else {
+    none;
+  };
+  return hostSetForcedStates(hn, target, hov, prs, foc, subtree);
 }
 
 /** Optional accessibility semantics record accepted by `HostElement.semantics`. */
@@ -1319,6 +1463,13 @@ final class StaticTextCarets {
   new(this.bfsNode, this.carets) {}
 }
 
+final class StaticMark {
+  bfsNode: u32;
+  mark: String;
+
+  new(this.bfsNode, this.mark) {}
+}
+
 final class PendingWatcher {
   target: u32;
   cond: CondInput;
@@ -1535,7 +1686,8 @@ function bindingValueEqual(a: BindingValue, b: BindingValue): boolean {
       && lengthEq(ba.inset.bottom, bb.inset.bottom)
       && lengthEq(ba.inset.left, bb.inset.left)
       && ba.overflowX == bb.overflowX
-      && ba.overflowY == bb.overflowY;
+      && ba.overflowY == bb.overflowY
+      && ba.scale == bb.scale;
   }
   if (a is BindingValueLayout && b is BindingValueLayout) {
     let la = a.value;
@@ -1695,8 +1847,9 @@ export final class CompiledTemplate {
   staticSpans: GrowableArray<StaticTextSpans>;
   staticDecorations: GrowableArray<StaticTextDecorations>;
   staticCarets: GrowableArray<StaticTextCarets>;
+  staticMarks: GrowableArray<StaticMark>;
 
-  new(this.template, this.preToBfsNode, this.preToBfsSlot, this.projectionSlot, this.nodeBindings, this.initialNodes, this.staticNodeStyles, this.staticScopeSheets, this.staticTags, this.staticSpans, this.staticDecorations, this.staticCarets) {}
+  new(this.template, this.preToBfsNode, this.preToBfsSlot, this.projectionSlot, this.nodeBindings, this.initialNodes, this.staticNodeStyles, this.staticScopeSheets, this.staticTags, this.staticSpans, this.staticDecorations, this.staticCarets, this.staticMarks) {}
 
   instantiate(): TemplateInstance {
     return new TemplateInstance(this);
@@ -1760,11 +1913,20 @@ export final class TemplateInstance implements Mountable {
   #dynamicSpans = new HashMap<i32, Array<TextSpan>>();
   #dynamicDecorations = new HashMap<i32, Array<RangeDecoration>>();
   #dynamicCarets = new HashMap<i32, Array<TextCaret>>();
+  #dynamicMarks = new HashMap<i32, String>();
 
   new(this.compiled) {}
 
   hostNode(): Node | null {
     return this.#node;
+  }
+
+  setDynamicMark(bfsNode: i32, mark: String): void {
+    this.#dynamicMarks[bfsNode] = mark;
+    let node = this.#node;
+    if (!this.#mounting && node != null) {
+      node.setMark(bfsNode as u32, mark);
+    }
   }
 
   setDynamicTextSpans(bfsNode: i32, spans: Array<TextSpan>): void {
@@ -2262,6 +2424,12 @@ export final class TemplateInstance implements Mountable {
     for (let bfsNode in this.#dynamicCarets.keys()) {
       node.setTextCarets(bfsNode as u32, this.#dynamicCarets[bfsNode]);
     }
+    for (let entry in this.compiled.staticMarks) {
+      node.setMark(entry.bfsNode, entry.mark);
+    }
+    for (let bfsNode in this.#dynamicMarks.keys()) {
+      node.setMark(bfsNode as u32, this.#dynamicMarks[bfsNode]);
+    }
 
     // Start registered condition and property watchers.
     for (let w in this.#watchers) {
@@ -2567,6 +2735,8 @@ export class HostElement {
   var _inset: Inset = defaultInset;
   var _overflowX: Overflow = Overflow.Clip;
   var _overflowY: Overflow = Overflow.Clip;
+  var _scale: f32 = 1.0;
+  var _mark: String = '';
 
   var _axis: Axis = Axis.Column;
   var _justify: Justify = Justify.Start;
@@ -2630,6 +2800,8 @@ export class HostElement {
   bind(propName: String): void {
     if (propName == 'content') {
       this._boundContent = true;
+    } else if (propName == 'scale') {
+      this._boundBox = true;
     } else if (propName == 'style') {
       this._boundStyle = true;
       this._boundBox = true;
@@ -2686,6 +2858,7 @@ export class HostElement {
     this._inset = def.box.inset;
     this._overflowX = def.box.overflowX;
     this._overflowY = def.box.overflowY;
+    this._scale = def.box.scale;
     this._semantics = def.semantics;
     match (def.layout) {
       case LayoutFlex {value}: {
@@ -2747,7 +2920,8 @@ export class HostElement {
       this._position,
       this._inset,
       this._overflowX,
-      this._overflowY
+      this._overflowY,
+      this._scale
     );
   }
 
@@ -2871,6 +3045,15 @@ export class HostElement {
     let ov = s.overflow ?? Overflow.Clip;
     this._overflowX = s.overflowX ?? ov;
     this._overflowY = s.overflowY ?? ov;
+    this._scale = if (let {scale} = s) {
+      if (scale > 0.0) {
+        scale;
+      } else {
+        1.0 as f32;
+      };
+    } else {
+      1.0 as f32;
+    };
     this._cursor = if (let {cursor} = s) {
       some(cursor);
     } else {
@@ -3614,6 +3797,42 @@ export class HostElement {
       }
     }
   }
+  /** Optional non-visual query mark tag set on the live mounted node. */
+  mark: String {
+    get {
+      return this._mark;
+    }
+    set(v) {
+      this._mark = v;
+      let target = this._patchTarget;
+      if (target != null) {
+        target.setDynamicMark(this._bfsNodeIndex, v);
+      }
+    }
+  }
+
+  /** Subtree visual scale transform factor around this node's top-left origin (`1.0` = unscaled). */
+  scale: f32 {
+    get {
+      return this._scale;
+    }
+    set(v) {
+      this._scale = if (v > 0.0) {
+        v;
+      } else {
+        1.0 as f32;
+      };
+      let target = this._patchTarget;
+      if (target != null) {
+        target.writeBinding(
+          this._bfsNodeIndex,
+          BindingTarget.Box,
+          new BindingValueBox(this._ownBox())
+        );
+      }
+    }
+  }
+
   carets: Array<TextCaret> {
     get {
       return this._textCarets;
@@ -3941,6 +4160,7 @@ export final class UiTag {
     let staticSpans = new GrowableArray<StaticTextSpans>();
     let staticDecorations = new GrowableArray<StaticTextDecorations>();
     let staticCarets = new GrowableArray<StaticTextCarets>();
+    let staticMarks = new GrowableArray<StaticMark>();
     let nodeBindings = new GrowableArray<NodeBindings>();
     let bfsSlotOrder = new GrowableArray<HostElement>();
     var projectionSlot = -1;
@@ -4014,6 +4234,9 @@ export final class UiTag {
       if (el._textCarets.length > 0) {
         staticCarets.push(new StaticTextCarets(n as u32, el._textCarets));
       }
+      if (el._mark.length > 0) {
+        staticMarks.push(new StaticMark(n as u32, el._mark));
+      }
 
       if (n > 0 && el._isSlot) {
         let slotIdx = bfsSlotOrder.length;
@@ -4068,7 +4291,8 @@ export final class UiTag {
       staticTags,
       staticSpans,
       staticDecorations,
-      staticCarets
+      staticCarets,
+      staticMarks
     );
   }
 }

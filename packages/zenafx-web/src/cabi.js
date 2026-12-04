@@ -9,12 +9,13 @@ const textDecoder = new TextDecoder('utf-8');
 const textEncoder = new TextEncoder();
 
 // Canonical ABI struct sizes (bytes)
-export const CABI_NODE_DEF_SIZE = 488;
+export const CABI_NODE_DEF_SIZE = 492;
 export const CABI_BINDING_SIZE = 8;
 export const CABI_BINDING_UPDATE_SIZE = 248;
 export const CABI_DELIVERY_SIZE = 28;
 export const CABI_KEY_DELIVERY_SIZE = 44;
-export const CABI_RENDER_OP_SIZE = 492;
+export const CABI_RENDER_OP_SIZE = 496;
+export const CABI_NODE_SUMMARY_SIZE = 24;
 export const CABI_CORE_EVENT_SIZE = 12;
 export const CABI_NODE_SIZE_SIZE = 12;
 export const CABI_NODE_SCROLL_SIZE = 20;
@@ -399,6 +400,7 @@ const copyBox = (view, offset, out) => {
   copyInset(view, offset + 104, out); // inset: 104..136
   out.u8(view.getUint8(offset + 136)); // overflow-x
   out.u8(view.getUint8(offset + 137)); // overflow-y
+  out.f32(view.getFloat32(offset + 140, true)); // scale
 };
 
 const copyLayout = (view, offset, out) => {
@@ -504,16 +506,16 @@ const copyOptSemantics = (memBytes, view, offset, out) => {
 };
 
 const copyRenderNodeDef = (memBytes, view, offset, out) => {
-  copyBox(view, offset, out); // 0..140
-  copyLayout(view, offset + 140, out); // 140..156
-  copyNodeStyle(memBytes, view, offset + 156, out); // 156..400
-  out.u8(view.getUint8(offset + 400)); // cursor
-  out.u8(view.getUint8(offset + 401) ? 1 : 0); // focusable
-  out.u8(view.getUint8(offset + 402) ? 1 : 0); // editable
-  out.u8(view.getUint8(offset + 403) ? 1 : 0); // unselectable
-  out.u8(view.getUint8(offset + 404)); // watched flags
-  copyOptSemantics(memBytes, view, offset + 408, out); // semantics 408..480
-  out.u16(view.getUint16(offset + 480, true)); // states (u16) 480..482
+  copyBox(view, offset, out); // 0..144
+  copyLayout(view, offset + 144, out); // 144..160
+  copyNodeStyle(memBytes, view, offset + 160, out); // 160..404
+  out.u8(view.getUint8(offset + 404)); // cursor
+  out.u8(view.getUint8(offset + 405) ? 1 : 0); // focusable
+  out.u8(view.getUint8(offset + 406) ? 1 : 0); // editable
+  out.u8(view.getUint8(offset + 407) ? 1 : 0); // unselectable
+  out.u8(view.getUint8(offset + 408)); // watched flags
+  copyOptSemantics(memBytes, view, offset + 412, out); // semantics 412..484
+  out.u16(view.getUint16(offset + 484, true)); // states (u16) 484..486
 };
 
 /**
@@ -763,6 +765,171 @@ export const decodeSize = (bytes) => {
 export const decodeRect = (bytes) => {
   const r = new BinaryReader(bytes);
   return {x: r.f32(), y: r.f32(), width: r.f32(), height: r.f32()};
+};
+
+const readRectFrom = (r) => ({
+  x: r.f32(),
+  y: r.f32(),
+  width: r.f32(),
+  height: r.f32(),
+});
+
+const readEdgesFrom = (r) => ({
+  top: r.f32(),
+  right: r.f32(),
+  bottom: r.f32(),
+  left: r.f32(),
+});
+
+const readCornersFrom = (r) => ({
+  topLeft: r.f32(),
+  topRight: r.f32(),
+  bottomRight: r.f32(),
+  bottomLeft: r.f32(),
+});
+
+export const decodeRenderNodeMetrics = (bytes) => {
+  const r = new BinaryReader(bytes);
+  return {
+    designBounds: readRectFrom(r),
+    visualBounds: readRectFrom(r),
+    margin: readEdgesFrom(r),
+    padding: readEdgesFrom(r),
+    borderWidths: readEdgesFrom(r),
+    cornerRadii: readCornersFrom(r),
+    axis: r.u8(),
+    gap: r.f32(),
+    scale: r.f32(),
+  };
+};
+
+export const decodeTextMetrics = (bytes) => {
+  const r = new BinaryReader(bytes);
+  return {
+    width: r.f32(),
+    height: r.f32(),
+    baseline: r.f32(),
+    ascent: r.f32(),
+    descent: r.f32(),
+    capHeight: r.f32(),
+    xHeight: r.f32(),
+    lineHeight: r.f32(),
+    firstLineX: r.f32(),
+    firstLineY: r.f32(),
+  };
+};
+
+export const writeOptRenderNodeMetrics = (view, retptr, m) => {
+  if (m === null) {
+    view.setUint8(retptr, 0);
+    return;
+  }
+  view.setUint8(retptr, 1);
+  const b = retptr + 4;
+  const writeRect = (off, r) => {
+    view.setFloat32(off, r.x, true);
+    view.setFloat32(off + 4, r.y, true);
+    view.setFloat32(off + 8, r.width, true);
+    view.setFloat32(off + 12, r.height, true);
+  };
+  const writeEdges = (off, e) => {
+    view.setFloat32(off, e.top, true);
+    view.setFloat32(off + 4, e.right, true);
+    view.setFloat32(off + 8, e.bottom, true);
+    view.setFloat32(off + 12, e.left, true);
+  };
+  const writeCorners = (off, c) => {
+    view.setFloat32(off, c.topLeft, true);
+    view.setFloat32(off + 4, c.topRight, true);
+    view.setFloat32(off + 8, c.bottomRight, true);
+    view.setFloat32(off + 12, c.bottomLeft, true);
+  };
+  writeRect(b, m.designBounds);
+  writeRect(b + 16, m.visualBounds);
+  writeEdges(b + 32, m.margin);
+  writeEdges(b + 48, m.padding);
+  writeEdges(b + 64, m.borderWidths);
+  writeCorners(b + 80, m.cornerRadii);
+  view.setUint8(b + 96, m.axis & 0xff);
+  view.setFloat32(b + 100, m.gap, true);
+  view.setFloat32(b + 104, m.scale, true);
+};
+
+export const writeOptTextMetrics = (view, retptr, tm) => {
+  if (tm === null) {
+    view.setUint8(retptr, 0);
+    return;
+  }
+  view.setUint8(retptr, 1);
+  const b = retptr + 4;
+  view.setFloat32(b, tm.width, true);
+  view.setFloat32(b + 4, tm.height, true);
+  view.setFloat32(b + 8, tm.baseline, true);
+  view.setFloat32(b + 12, tm.ascent, true);
+  view.setFloat32(b + 16, tm.descent, true);
+  view.setFloat32(b + 20, tm.capHeight, true);
+  view.setFloat32(b + 24, tm.xHeight, true);
+  view.setFloat32(b + 28, tm.lineHeight, true);
+  view.setFloat32(b + 32, tm.firstLineX, true);
+  view.setFloat32(b + 36, tm.firstLineY, true);
+};
+
+export const snapshotNodeSummaries = (mem, retptr) => {
+  const view = new DataView(mem.buffer);
+  const memBytes = new Uint8Array(mem.buffer);
+  const listPtr = view.getUint32(retptr, true);
+  const listLen = view.getUint32(retptr + 4, true);
+  const items = new Array(listLen);
+  for (let i = 0; i < listLen; i++) {
+    const o = listPtr + i * CABI_NODE_SUMMARY_SIZE;
+    items[i] = {
+      id: view.getUint32(o, true),
+      markBytes: readStringBytes(memBytes, view, o + 4),
+      kindBytes: readStringBytes(memBytes, view, o + 12),
+      focusable: view.getUint8(o + 20) !== 0,
+      isText: view.getUint8(o + 21) !== 0,
+    };
+  }
+  return items;
+};
+
+export const writeNodeSummariesToGuest = (
+  guestMem,
+  guestRealloc,
+  items,
+  retptr,
+) => {
+  const count = items.length;
+  const allocd = items.map((item) => {
+    const allocSlice = (bytes) => {
+      if (bytes.length === 0) return {ptr: 0, len: 0};
+      const p = guestRealloc(0, 0, 1, bytes.length) >>> 0;
+      new Uint8Array(guestMem.buffer, p, bytes.length).set(bytes);
+      return {ptr: p, len: bytes.length};
+    };
+    return {
+      mark: allocSlice(item.markBytes),
+      kind: allocSlice(item.kindBytes),
+    };
+  });
+  const listPtr =
+    count > 0 ? guestRealloc(0, 0, 4, count * CABI_NODE_SUMMARY_SIZE) >>> 0 : 0;
+  const view = new DataView(guestMem.buffer);
+  for (let i = 0; i < count; i++) {
+    const item = items[i];
+    const s = allocd[i];
+    const o = listPtr + i * CABI_NODE_SUMMARY_SIZE;
+    view.setUint32(o, item.id >>> 0, true);
+    view.setUint32(o + 4, s.mark.ptr >>> 0, true);
+    view.setUint32(o + 8, s.mark.len >>> 0, true);
+    view.setUint32(o + 12, s.kind.ptr >>> 0, true);
+    view.setUint32(o + 16, s.kind.len >>> 0, true);
+    view.setUint8(o + 20, item.focusable ? 1 : 0);
+    view.setUint8(o + 21, item.isText ? 1 : 0);
+    view.setUint16(o + 22, 0, true);
+  }
+  view.setUint32(retptr, listPtr, true);
+  view.setUint32(retptr + 4, count >>> 0, true);
 };
 
 export const decodeRectList = (bytes) => {
@@ -1220,26 +1387,26 @@ export const copyNodeDefsTo = (srcMem, srcPtr, count, dstMem, dstRealloc) => {
     let content = null;
     let family = null;
     let vectorLayers = null;
-    // node-style at +156; tag=2 is text, tag=3 is vector
-    const styleTag = srcView.getUint8(sOff + 156);
+    // node-style at +160; tag=2 is text, tag=3 is vector
+    const styleTag = srcView.getUint8(sOff + 160);
     if (styleTag === 2) {
-      const cPtr = srcView.getUint32(sOff + 160, true);
-      const cLen = srcView.getUint32(sOff + 164, true);
-      const fPtr = srcView.getUint32(sOff + 168, true);
-      const fLen = srcView.getUint32(sOff + 172, true);
+      const cPtr = srcView.getUint32(sOff + 164, true);
+      const cLen = srcView.getUint32(sOff + 168, true);
+      const fPtr = srcView.getUint32(sOff + 172, true);
+      const fLen = srcView.getUint32(sOff + 176, true);
       content = copyStringSlice(srcMem, cPtr, cLen, dstMem, dstRealloc);
       family = copyStringSlice(srcMem, fPtr, fLen, dstMem, dstRealloc);
     } else if (styleTag === 3) {
-      const lPtr = srcView.getUint32(sOff + 176, true);
-      const lLen = srcView.getUint32(sOff + 180, true);
+      const lPtr = srcView.getUint32(sOff + 180, true);
+      const lLen = srcView.getUint32(sOff + 184, true);
       vectorLayers = copyVectorLayersTo(srcMem, lPtr, lLen, dstMem, dstRealloc);
     }
     let semName = null;
     let semDesc = null;
     let semValText = null;
-    // semantics: option<semantics> at +416
-    if (srcView.getUint8(sOff + 416) !== 0) {
-      const semOff = sOff + 420;
+    // semantics: option<semantics> at +420
+    if (srcView.getUint8(sOff + 420) !== 0) {
+      const semOff = sOff + 424;
       semName = copyOptStr(srcMem, srcView, semOff + 4, dstMem, dstRealloc);
       semDesc = copyOptStr(srcMem, srcView, semOff + 16, dstMem, dstRealloc);
       semValText = copyOptStr(srcMem, srcView, semOff + 56, dstMem, dstRealloc);
@@ -1261,18 +1428,18 @@ export const copyNodeDefsTo = (srcMem, srcPtr, count, dstMem, dstRealloc) => {
     for (const p of patches) {
       const dOff = dstPtr + p.i * CABI_NODE_DEF_SIZE;
       if (p.content) {
-        dstView.setUint32(dOff + 160, p.content.ptr, true);
-        dstView.setUint32(dOff + 164, p.content.len, true);
+        dstView.setUint32(dOff + 164, p.content.ptr, true);
+        dstView.setUint32(dOff + 168, p.content.len, true);
       }
       if (p.family) {
-        dstView.setUint32(dOff + 168, p.family.ptr, true);
-        dstView.setUint32(dOff + 172, p.family.len, true);
+        dstView.setUint32(dOff + 172, p.family.ptr, true);
+        dstView.setUint32(dOff + 176, p.family.len, true);
       }
       if (p.vectorLayers) {
-        dstView.setUint32(dOff + 176, p.vectorLayers.ptr, true);
-        dstView.setUint32(dOff + 180, p.vectorLayers.len, true);
+        dstView.setUint32(dOff + 180, p.vectorLayers.ptr, true);
+        dstView.setUint32(dOff + 184, p.vectorLayers.len, true);
       }
-      const dSem = dOff + 420;
+      const dSem = dOff + 424;
       if (p.semName) {
         dstView.setUint32(dSem + 8, p.semName.ptr, true);
         dstView.setUint32(dSem + 12, p.semName.len, true);

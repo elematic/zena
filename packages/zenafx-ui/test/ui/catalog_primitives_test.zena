@@ -1,0 +1,444 @@
+/**
+ * In-process Zena UI tests verifying runtime catalog primitives over `TestHost`:
+ * - per-node `scale` transform with 1x design layout, scaled visual bounds, and
+ *   scaled pointer hit-testing + local event coordinates
+ * - node `mark`, slot-flattening `nodeChildren`, `findNodes`, `findNodesByMark`
+ * - `readNodeMetrics` (including `relativeTo`) and real Parley `readTextMetrics`
+ * - `setForcedStates` (`hovered`, `pressed`, `focused`, `subtree`) on styled boxes
+ *   and controls (`Button`, `Checkbox`, `TextInput`)
+ */
+
+import {suite, test} from 'zena:test';
+import {equal, greater, isFalse, isTrue} from 'zena:assert';
+import {Option, Some, none, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  Justify,
+  NodeRef,
+  PointerEvent,
+  Style,
+  TemplateInstance,
+  Text,
+  TextInput,
+  View,
+  When,
+  focused,
+  full,
+  hovered,
+  nodeChildren,
+  findNodes,
+  findNodesByMark,
+  backgroundProp,
+  outlineWidthProp,
+  pressed,
+  px,
+  readNodeMetrics,
+  readTextMetrics,
+  rgb,
+  setForcedStates,
+  ui,
+} from 'zenafx-ui';
+import {
+  StyleValue,
+  StyleValueColor,
+  StyleValueNumber,
+  resolvedProperty,
+} from 'zenafx:host/style';
+import {Button} from 'zenafx-ui/views/controls/button';
+import {Checkbox} from 'zenafx-ui/views/controls/checkbox';
+import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
+
+let stageStyle = Style {
+  width: full,
+  height: full,
+  padding: { all: 20.0 },
+  axis: Axis.Column,
+  align: Align.Start,
+  gap: 12.0,
+  background: rgb(0.96, 0.97, 0.98)
+};
+
+let zoomRootStyle = Style {
+  padding: { all: 10.0 },
+  axis: Axis.Column,
+  align: Align.Start,
+  gap: 8.0,
+  background: rgb(0.92, 0.94, 0.97)
+};
+
+let clickTargetStyle = Style {
+  width: px(80.0),
+  height: px(32.0),
+  padding: { top: 4.0, right: 6.0, bottom: 4.0, left: 6.0 },
+  margin: { top: 2.0, right: 3.0, bottom: 4.0, left: 5.0 },
+  borderWidth: 2.0,
+  borderColor: rgb(0.2, 0.4, 0.8),
+  cornerRadii: {
+    topLeft: 3.0,
+    topRight: 4.0,
+    bottomRight: 5.0,
+    bottomLeft: 6.0
+  },
+  background: rgb(0.15, 0.45, 0.9)
+};
+
+let sampleTextStyle = Style {
+  fontSize: 18.0,
+  fontWeight: 600,
+  color: rgb(0.1, 0.12, 0.16),
+  padding: { top: 5.0, left: 7.0 }
+};
+
+let forcedRootStyle = Style {
+  width: full,
+  height: full,
+  padding: { all: 24.0 },
+  axis: Axis.Column,
+  align: Align.Start,
+  gap: 12.0,
+  background: rgb(0.98, 0.98, 0.99)
+};
+
+let specimenStageStyle = Style {
+  axis: Axis.Column,
+  align: Align.Start,
+  gap: 10.0,
+  padding: { all: 12.0 }
+};
+
+let forcedStateBoxStyle = Style {
+  width: px(120.0),
+  height: px(40.0),
+  background: rgb(0.85, 0.86, 0.88),
+  cornerRadius: 6.0,
+
+  When(hovered) { background: rgb(0.95, 0.35, 0.25) }
+  When(pressed) { background: rgb(0.25, 0.65, 0.35) }
+  When(
+    focused
+  ) {
+    outlineWidth: 2.5,
+    outlineColor: rgb(0.15, 0.45, 0.95),
+    outlineOffset: 2.0
+  }
+};
+
+final class ZoomAndMetricsDemo extends View {
+  @signal var scaleValue: f32 = 2.0;
+  var downCount: i32 = 0;
+  var lastLocalX: f32 = 0.0;
+  var lastLocalY: f32 = 0.0;
+  var buttonClicks: i32 = 0;
+
+  build(): TemplateInstance {
+    return @ui Box {
+      mark: 'stage',
+      style: stageStyle,
+
+      Box {
+        mark: 'zoom-root',
+        scale: $(this.scaleValue),
+        style: zoomRootStyle,
+
+        Box {
+          mark: 'click-target',
+          style: clickTargetStyle,
+          onPointerDown: (e: PointerEvent) => {
+            this.downCount += 1;
+            this.lastLocalX = e.x;
+            this.lastLocalY = e.y;
+            return Answer.StopPropagation;
+          }
+        }
+        Button(
+          'Zoomed Action',
+          () => {
+            this.buttonClicks += 1;
+          }
+        ) {}
+      }
+      Text('Ag') { mark: 'sample-text', style: sampleTextStyle }
+    };
+  }
+}
+
+final class ForcedStatesDemo extends View {
+  @signal var checkedState: boolean = false;
+
+  build(): TemplateInstance {
+    return @ui Box {
+      mark: 'forced-root',
+      style: forcedRootStyle,
+
+      Box {
+        mark: 'specimen-stage',
+        style: specimenStageStyle,
+
+        Box { mark: 'hover-box', focusable: true, style: forcedStateBoxStyle }
+        Button('Forced Button', () => {}) {}
+        Checkbox(
+          false,
+          false,
+          'Forced Checkbox',
+          (next: boolean) => {
+            this.checkedState = next;
+          }
+        ) {}
+        TextInput('Forced Input', (v: String) => {}, (v: String) => {}) {}
+      }
+    };
+  }
+}
+
+function approxEq(a: f32, b: f32, eps: f32 = 0.05 as f32) {
+  let diff = a - b;
+  return diff >= -eps && diff <= eps;
+}
+
+let tests = suite(
+  'catalog runtime primitives',
+  () => {
+    test(
+      'scale transforms visualBounds, hit-testing, local pointer coords, and updates reactively',
+      async () => {
+        let view = new ZoomAndMetricsDemo();
+        let host = await TestHost.mount(
+          view,
+          { width: 720 as u32, height: 520 as u32 }
+        );
+
+        let stageNodes = findNodesByMark(view, 'stage');
+        equal(stageNodes.length, 1);
+        let stageRef = stageNodes[0];
+
+        let targetNodes = findNodesByMark(view, 'click-target');
+        equal(targetNodes.length, 1);
+        let targetRef = targetNodes[0];
+
+        let mOpt = readNodeMetrics(targetRef, stageRef);
+        isTrue(mOpt != null);
+        if (mOpt != null) {
+          let m = mOpt;
+          isTrue(approxEq(m.scale, 2.0 as f32));
+          // 1x design dimensions stay 80x32 despite 2x scale
+          isTrue(approxEq(m.bounds.width, 80.0 as f32));
+          isTrue(approxEq(m.bounds.height, 32.0 as f32));
+          // 2x visual bounds relative to stage double the width & height
+          isTrue(approxEq(m.visualBounds.width, 160.0 as f32));
+          isTrue(approxEq(m.visualBounds.height, 64.0 as f32));
+          // Margin, padding, border widths, corner radii stay in 1x design DIPs
+          isTrue(approxEq(m.margin.top, 2.0 as f32));
+          isTrue(approxEq(m.margin.right, 3.0 as f32));
+          isTrue(approxEq(m.margin.bottom, 4.0 as f32));
+          isTrue(approxEq(m.margin.left, 5.0 as f32));
+          isTrue(approxEq(m.padding.top, 4.0 as f32));
+          isTrue(approxEq(m.padding.right, 6.0 as f32));
+          isTrue(approxEq(m.borderWidths.top, 2.0 as f32));
+          isTrue(approxEq(m.cornerRadii.topLeft, 3.0 as f32));
+          isTrue(approxEq(m.cornerRadii.bottomLeft, 6.0 as f32));
+        }
+
+        // Click at visual (vx + 120, vy + 40), outside unscaled 80x32 box.
+        let vpOpt = readNodeMetrics(targetRef);
+        isTrue(vpOpt != null);
+        if (vpOpt != null) {
+          let vp = vpOpt;
+          await host.pointerDown(
+            vp.visualBounds.x + (120.0 as f32),
+            vp.visualBounds.y + (40.0 as f32)
+          );
+          await host.pointerUp(
+            vp.visualBounds.x + (120.0 as f32),
+            vp.visualBounds.y + (40.0 as f32)
+          );
+          equal(view.downCount, 1);
+          // Local pointer coordinates inside 2x subtree are divided by scale -> (60, 20)
+          isTrue(approxEq(view.lastLocalX, 60.0 as f32, 0.5 as f32));
+          isTrue(approxEq(view.lastLocalY, 20.0 as f32, 0.5 as f32));
+        }
+
+        // Reactive Button inside the zoomed container is also hit-tested at 2x scale
+        let btnRect = host.getByText('Zoomed Action', true);
+        await host.click(
+          btnRect.x + btnRect.width * (0.75 as f32),
+          btnRect.y + btnRect.height * (0.5 as f32)
+        );
+        equal(view.buttonClicks, 1);
+
+        // Reactive scale update (2.0 -> 1.5)
+        view.scaleValue = 1.5 as f32;
+        await host.settle();
+        let afterOpt = readNodeMetrics(targetRef, stageRef);
+        isTrue(afterOpt != null);
+        if (afterOpt != null) {
+          isTrue(approxEq(afterOpt.scale, 1.5 as f32));
+          isTrue(approxEq(afterOpt.bounds.width, 80.0 as f32));
+          isTrue(approxEq(afterOpt.visualBounds.width, 120.0 as f32));
+          isTrue(approxEq(afterOpt.visualBounds.height, 48.0 as f32));
+        }
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'queries mark, nodeChildren, findNodes, node metrics, and real Parley text metrics',
+      async () => {
+        let view = new ZoomAndMetricsDemo();
+        let host = await TestHost.mount(
+          view,
+          { width: 720 as u32, height: 520 as u32 }
+        );
+
+        let children = nodeChildren(view);
+        equal(children.length, 2);
+        equal(children[0].mark, 'zoom-root');
+        equal(children[1].mark, 'sample-text');
+        isFalse(children[0].isText);
+        isTrue(children[1].isText);
+        equal(children[1].kind, 'text');
+
+        let zoomMetrics = readNodeMetrics(children[0]);
+        isTrue(zoomMetrics != null);
+        if (zoomMetrics != null) {
+          equal(zoomMetrics.axis, Axis.Column);
+          isTrue(approxEq(zoomMetrics.gap, 8.0 as f32));
+        }
+
+        let all = findNodes(view);
+        greater(all.length, 4);
+
+        let tmOpt = readTextMetrics(children[1]);
+        isTrue(tmOpt != null);
+        if (tmOpt != null) {
+          let tm = tmOpt;
+          isTrue(tm.width > 5.0 as f32);
+          isTrue(tm.height > 10.0 as f32);
+          isTrue(tm.ascent > 5.0 as f32);
+          isTrue(tm.descent > 1.0 as f32);
+          isTrue(tm.baseline > 10.0 as f32);
+          isTrue(tm.capHeight > 4.0 as f32);
+          isTrue(tm.xHeight > 3.0 as f32);
+          isTrue(tm.lineHeight >= tm.ascent);
+          isTrue(approxEq(tm.firstLineX, 7.0 as f32, 1.0 as f32));
+          isTrue(approxEq(tm.firstLineY, 5.0 as f32, 1.0 as f32));
+        }
+
+        // Non-text node returns null for readTextMetrics
+        isTrue(readTextMetrics(children[0]) == null);
+
+        host.unmount();
+      }
+    );
+
+    test(
+      'setForcedStates forces hovered, pressed, and focused styles across subtrees',
+      async () => {
+        let view = new ForcedStatesDemo();
+        let host = await TestHost.mount(
+          view,
+          { width: 640 as u32, height: 480 as u32 }
+        );
+
+        let hn = view.hostNode();
+        isTrue(hn != null);
+        if (hn != null) {
+          // BFS node indices in ForcedStatesDemo:
+          // 0: forced-root, 1: specimen-stage, 2: hover-box, ...
+          let bgBase = resolvedProperty(hn, 2 as u32, backgroundProp.hostKey());
+          if (let Some {value} = bgBase) {
+            isTrue(value is StyleValueColor);
+            if (value is StyleValueColor) {
+              isTrue(approxEq(value.value.r, 0.85 as f32));
+            }
+          } else {
+            isTrue(false);
+          }
+
+          // Force hovered across specimen subtree
+          isTrue(setForcedStates(view, { hovered: true }));
+          await host.settle();
+          let bgHover = resolvedProperty(
+            hn,
+            2 as u32,
+            backgroundProp.hostKey()
+          );
+          if (let Some {value} = bgHover) {
+            isTrue(value is StyleValueColor);
+            if (value is StyleValueColor) {
+              isTrue(approxEq(value.value.r, 0.95 as f32));
+            }
+          } else {
+            isTrue(false);
+          }
+
+          // Force pressed (clearing hovered)
+          isTrue(setForcedStates(view, { hovered: false, pressed: true }));
+          await host.settle();
+          let bgPress = resolvedProperty(
+            hn,
+            2 as u32,
+            backgroundProp.hostKey()
+          );
+          if (let Some {value} = bgPress) {
+            isTrue(value is StyleValueColor);
+            if (value is StyleValueColor) {
+              isTrue(approxEq(value.value.g, 0.65 as f32));
+            }
+          } else {
+            isTrue(false);
+          }
+
+          // Force focused (clearing pressed) -> triggers outlineWidth 2.5
+          isTrue(setForcedStates(view, { pressed: false, focused: true }));
+          await host.settle();
+          let olWidth = resolvedProperty(
+            hn,
+            2 as u32,
+            outlineWidthProp.hostKey()
+          );
+          if (let Some {value} = olWidth) {
+            isTrue(value is StyleValueNumber);
+            if (value is StyleValueNumber) {
+              isTrue(approxEq(value.value, 2.5 as f32));
+            }
+          } else {
+            isTrue(false);
+          }
+
+          // Clear all forced states back to default
+          isTrue(
+            setForcedStates(
+              view,
+              { hovered: false, pressed: false, focused: false }
+            )
+          );
+          await host.settle();
+          let bgRestored = resolvedProperty(
+            hn,
+            2 as u32,
+            backgroundProp.hostKey()
+          );
+          if (let Some {value} = bgRestored) {
+            isTrue(value is StyleValueColor);
+            if (value is StyleValueColor) {
+              isTrue(approxEq(value.value.r, 0.85 as f32));
+            }
+          } else {
+            isTrue(false);
+          }
+        }
+
+        host.unmount();
+      }
+    );
+  }
+);
+
+export async function main(): Future<void> {
+  await runUiTests([tests]);
+}

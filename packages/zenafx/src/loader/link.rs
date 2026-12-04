@@ -19,7 +19,8 @@ use std::sync::{Arc, Mutex};
 use super::devtools::{DevToolsDockMode, DevToolsHost};
 use super::listeners::{DeliveryRecord, HostReply, KeyDeliveryRecord, Listeners, Replies};
 use super::platform::{
-    BindingUpdate, PlatformOverlayAnchor, PlatformOverlaySpec, PlatformRuntime, TemplateRef,
+    BindingUpdate, PlatformNodeMetrics, PlatformNodeSummary, PlatformOverlayAnchor,
+    PlatformOverlaySpec, PlatformRuntime, TemplateRef,
 };
 use super::style::{
     AttributeKind, Condition, Declaration, HostAttribute, PropertyDef, Reach, StyleKey,
@@ -30,7 +31,8 @@ use crate::ui::scene::TextSelection;
 use crate::ui::surface::Wake;
 use crate::ui::text::TextEngine;
 use zenafx_render::types::{
-    Color, OverlayTier, Placement, RangeDecoration, Rect, Size, TextCaret, TextRange, TextSpan,
+    Color, OverlayTier, Placement, RangeDecoration, Rect, Size, TextCaret, TextMetrics, TextRange,
+    TextSpan,
 };
 
 #[derive(Copy, Clone, Debug, PartialEq, wasmtime::component::ComponentType, wasmtime::component::Lift)]
@@ -803,6 +805,85 @@ pub fn add_host_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
         },
     )?;
     scene.func_wrap(
+        "[method]node.set-mark",
+        |caller: StoreContextMut<'_, UiHostState>,
+         (node, target, mark): (Resource<HostNode>, u32, String)| {
+            caller
+                .data()
+                .platform
+                .lock()
+                .unwrap()
+                .set_mark(node.rep(), target, mark)
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            Ok(())
+        },
+    )?;
+    scene.func_wrap(
+        "[method]node.logical-id",
+        |caller: StoreContextMut<'_, UiHostState>, (node, target): (Resource<HostNode>, u32)| {
+            let id: Option<u32> = caller
+                .data()
+                .platform
+                .lock()
+                .unwrap()
+                .resolve_logical(node.rep(), target)
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            Ok((id,))
+        },
+    )?;
+    scene.func_wrap(
+        "node-children",
+        |caller: StoreContextMut<'_, UiHostState>, (id,): (u32,)| {
+            let list: Vec<PlatformNodeSummary> = caller
+                .data()
+                .platform
+                .lock()
+                .unwrap()
+                .logical_children(id)
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            Ok((list,))
+        },
+    )?;
+    scene.func_wrap(
+        "find-nodes",
+        |caller: StoreContextMut<'_, UiHostState>, (root, mark): (u32, Option<String>)| {
+            let list: Vec<PlatformNodeSummary> = caller
+                .data()
+                .platform
+                .lock()
+                .unwrap()
+                .find_logical_nodes(root, mark)
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            Ok((list,))
+        },
+    )?;
+    scene.func_wrap(
+        "get-node-metrics",
+        |caller: StoreContextMut<'_, UiHostState>, (id, relative_to): (u32, Option<u32>)| {
+            let metrics: Option<PlatformNodeMetrics> = caller
+                .data()
+                .platform
+                .lock()
+                .unwrap()
+                .logical_node_metrics(id, relative_to)
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            Ok((metrics,))
+        },
+    )?;
+    scene.func_wrap(
+        "get-text-metrics",
+        |caller: StoreContextMut<'_, UiHostState>, (id,): (u32,)| {
+            let metrics: Option<TextMetrics> = caller
+                .data()
+                .platform
+                .lock()
+                .unwrap()
+                .logical_text_metrics(id)
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            Ok((metrics,))
+        },
+    )?;
+    scene.func_wrap(
         "ready",
         |mut caller: StoreContextMut<'_, UiHostState>, (): ()| {
             caller.data_mut().ready.store(true, Ordering::Relaxed);
@@ -915,6 +996,31 @@ pub fn add_host_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
                 .lock()
                 .unwrap()
                 .set_state(node.rep(), target, state, value)
+                .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+            if ok {
+                data.writes.fetch_add(1, Ordering::Relaxed);
+                data.changed();
+            }
+            Ok((ok,))
+        },
+    )?;
+    style.func_wrap(
+        "set-forced-states",
+        |caller: StoreContextMut<'_, UiHostState>,
+         (node, target, hovered, pressed, focused, subtree): (
+            Resource<HostNode>,
+            u32,
+            Option<bool>,
+            Option<bool>,
+            Option<bool>,
+            bool,
+        )| {
+            let data = caller.data();
+            let ok = data
+                .platform
+                .lock()
+                .unwrap()
+                .set_forced_states(node.rep(), target, hovered, pressed, focused, subtree)
                 .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
             if ok {
                 data.writes.fetch_add(1, Ordering::Relaxed);

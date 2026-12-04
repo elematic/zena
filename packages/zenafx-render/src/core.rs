@@ -27,11 +27,11 @@ use super::layout::{Placed, RetainedLayout, measure_text};
 use super::scene::{Cursor, NodeStyle, TextSelection};
 use super::text::TextEngine;
 use super::types::{
-    A11yStates, CaretStyle, ClipRect, Color, Command, Content, Corners, DecorationCmd,
+    A11yStates, Axis, CaretStyle, ClipRect, Color, Command, Content, Corners, DecorationCmd,
     DecorationLayer, Edges, Flex, Glyphs, HostEnv, ImageCmd, Layout, Measured, Overflow,
     OverlayAnchor, OverlayDismiss, OverlayDismissReason, OverlaySpec, OwnBox, PaintedVectorLayer,
-    PathCmd, PathData, Placement, Quad, RangeDecoration, Rect, Semantics, Size, TextCaret,
-    TextRange, TextSpan, TextStyle, VectorCmd,
+    PathCmd, PathData, Placement, Quad, RangeDecoration, Rect, RenderNodeMetrics, ScaleTransform,
+    Semantics, Size, TextCaret, TextMetrics, TextRange, TextSpan, TextStyle, VectorCmd,
 };
 
 /// Scrollbar thumb geometry and colours, matching `scene.rs`.
@@ -643,6 +643,8 @@ pub struct RenderCore {
     root: Option<u32>,
     pub dirty: bool,
     rects: HashMap<u32, Rect>,
+    design_rects: HashMap<u32, Rect>,
+    transforms: HashMap<u32, ScaleTransform>,
     clips: HashMap<u32, Option<Rect>>,
     reaches: HashMap<u32, Size>,
     flow_span_rects: HashMap<u32, Vec<Rect>>,
@@ -717,6 +719,48 @@ impl RenderCore {
 
     pub fn bounds(&self, id: u32) -> Option<Rect> {
         self.rects.get(&id).copied()
+    }
+
+    /// Computed layout, visual bounds, box-model, and flex metrics for `id`.
+    pub fn node_metrics(&self, id: u32) -> Option<RenderNodeMetrics> {
+        let node = self.nodes.get(&id)?;
+        let visual_bounds = self.rects.get(&id).copied()?;
+        let design_bounds = self.design_rects.get(&id).copied().unwrap_or(visual_bounds);
+        let scale = self.transforms.get(&id).map_or(1.0, |xf| xf.scale);
+        let (border_widths, corner_radii) = match &node.style {
+            NodeStyle::Fill(bs) => (bs.effective_border_widths(), bs.effective_corner_radii()),
+            NodeStyle::Image(ic) => (
+                Edges::default(),
+                ic.corner_radii
+                    .unwrap_or_else(|| Corners::all(ic.corner_radius)),
+            ),
+            _ => (Edges::default(), Corners::default()),
+        };
+        let (axis, gap) = match node.layout {
+            Layout::Flex(f) => (f.axis, f.gap),
+            Layout::Flow(_) => (Axis::Row, 0.0),
+        };
+        Some(RenderNodeMetrics {
+            design_bounds,
+            visual_bounds,
+            margin: node.own_box.margin,
+            padding: node.own_box.padding,
+            border_widths,
+            corner_radii,
+            axis,
+            gap,
+            scale,
+        })
+    }
+
+    /// Real shaped font and first-line metrics for text/flow node `id` in `1x` DIPs.
+    pub fn text_metrics(&self, id: u32, text: &TextEngine) -> Option<TextMetrics> {
+        let (run, padding, _, _) = self.text_target_run(id)?;
+        let mut tm = text.text_metrics(run)?;
+        tm.baseline += padding.top;
+        tm.first_line_x += padding.left;
+        tm.first_line_y += padding.top;
+        Some(tm)
     }
 
     pub fn env(&self) -> HostEnv {
@@ -1070,6 +1114,8 @@ impl RenderCore {
                         self.root = None;
                     }
                     self.rects.remove(id);
+                    self.design_rects.remove(id);
+                    self.transforms.remove(id);
                     self.clips.remove(id);
                     self.reaches.remove(id);
                     self.flow_span_rects.remove(id);
@@ -1144,9 +1190,18 @@ impl RenderCore {
                 if let Some(node) = self.nodes.get_mut(id)
                     && node.own_box != *own_box
                 {
+                    let only_scale_changed = node.own_box.scale != own_box.scale && {
+                        let mut prev = node.own_box;
+                        prev.scale = own_box.scale;
+                        prev == *own_box
+                    };
                     node.own_box = *own_box;
-                    self.layout_pending.push(*id);
-                    self.mark_unsolved();
+                    if only_scale_changed {
+                        self.dirty = true;
+                    } else {
+                        self.layout_pending.push(*id);
+                        self.mark_unsolved();
+                    }
                 }
             }
             RenderOp::SetLayout(LayoutOp { id, layout }) => {
@@ -1656,22 +1711,30 @@ impl RenderCore {
         text: &mut TextEngine,
         size_changes: &mut Vec<NodeSize>,
         scroll_changes: &mut Vec<NodeScroll>,
-    ) -> (Vec<Rect>, Vec<Option<ClipRect>>, Vec<f32>) {
+    ) -> (
+        Vec<Rect>,
+        Vec<Rect>,
+        Vec<Option<ClipRect>>,
+        Vec<f32>,
+        Vec<ScaleTransform>,
+    ) {
         let mut parent_of = vec![usize::MAX; order.len()];
         for (idx, children) in children_of.iter().enumerate() {
             for child in children {
                 parent_of[position_of[child] as usize] = idx;
             }
         }
-        let mut passed_down: Vec<((f32, f32), Option<ClipRect>, f32)> =
+        let mut passed_down: Vec<((f32, f32), Option<ClipRect>, f32, ScaleTransform)> =
             Vec::with_capacity(order.len());
-        let mut rects: Vec<Rect> = Vec::with_capacity(order.len());
+        let mut design_rects: Vec<Rect> = Vec::with_capacity(order.len());
+        let mut visual_rects: Vec<Rect> = Vec::with_capacity(order.len());
         let mut clips: Vec<Option<ClipRect>> = Vec::with_capacity(order.len());
         let mut opacities: Vec<f32> = Vec::with_capacity(order.len());
+        let mut transforms: Vec<ScaleTransform> = Vec::with_capacity(order.len());
 
         for (idx, &id) in order.iter().enumerate() {
-            let (shift, clip, parent_opacity) = match parent_of[idx] {
-                usize::MAX => ((0.0, 0.0), None, 1.0),
+            let (shift, clip, parent_opacity, parent_xf) = match parent_of[idx] {
+                usize::MAX => ((0.0, 0.0), None, 1.0, ScaleTransform::identity()),
                 p => passed_down[p],
             };
             let Placed {
@@ -1733,6 +1796,8 @@ impl RenderCore {
                 _ => 1.0,
             };
             let effective_opacity = (parent_opacity * node_opacity).clamp(0.0, 1.0);
+            let node_xf = parent_xf.compose_local(rect.x, rect.y, node.own_box.scale);
+            let visual_rect = node_xf.map_rect(rect);
 
             let inner_shift = (shift.0 + node.scroll.0, shift.1 + node.scroll.1);
             let (bw, inner_radii) = match &node.style {
@@ -1756,24 +1821,27 @@ impl RenderCore {
                 width: (rect.width - bw.left - bw.right).max(0.0),
                 height: (rect.height - bw.top - bw.bottom).max(0.0),
             };
-            let inner_clip = cut_clip(
-                clip,
-                ClipRect {
-                    rect: inside,
-                    radii: inner_radii,
-                },
-                expects_more || spills,
-            );
-            passed_down.push((inner_shift, inner_clip, effective_opacity));
-            rects.push(rect);
+            let visual_inside = node_xf.map_clip(ClipRect {
+                rect: inside,
+                radii: inner_radii,
+            });
+            let inner_clip = cut_clip(clip, visual_inside, expects_more || spills);
+            passed_down.push((inner_shift, inner_clip, effective_opacity, node_xf));
+            design_rects.push(rect);
+            visual_rects.push(visual_rect);
             clips.push(clip);
             opacities.push(effective_opacity);
+            transforms.push(node_xf);
         }
 
         for (idx, &id) in order.iter().enumerate() {
-            let rect = rects[idx];
+            let drect = design_rects[idx];
+            let vrect = visual_rects[idx];
+            let xf = transforms[idx];
             let clip_rect = clips[idx].map(|c| c.rect);
-            self.rects.insert(id, rect);
+            self.design_rects.insert(id, drect);
+            self.transforms.insert(id, xf);
+            self.rects.insert(id, vrect);
             self.clips.insert(id, clip_rect);
             self.reaches.insert(id, placed[idx].reach);
 
@@ -1784,12 +1852,12 @@ impl RenderCore {
             if let Some(run) = run
                 && !flow_ranges.is_empty()
             {
-                let content_w = (rect.width - padding.left - padding.right).max(0.0);
+                let content_w = (drect.width - padding.left - padding.right).max(0.0);
                 text.prepare_ellipsis(run, content_w);
-                let tx = rect.x + padding.left;
-                let ty = rect.y + padding.top;
+                let tx = drect.x + padding.left;
+                let ty = drect.y + padding.top;
                 for (child_id, start, end) in flow_ranges {
-                    let span_rects: Vec<Rect> = text
+                    let design_spans: Vec<Rect> = text
                         .selection(run, start, end)
                         .into_iter()
                         .map(|r| Rect {
@@ -1798,19 +1866,24 @@ impl RenderCore {
                             ..r
                         })
                         .collect();
-                    let union = union_rects(&span_rects).unwrap_or(Rect {
+                    let span_rects: Vec<Rect> =
+                        design_spans.iter().map(|&r| xf.map_rect(r)).collect();
+                    let design_union = union_rects(&design_spans).unwrap_or(Rect {
                         x: tx,
                         y: ty,
                         width: 0.0,
                         height: 0.0,
                     });
+                    let union = union_rects(&span_rects).unwrap_or_else(|| xf.map_rect(design_union));
+                    self.design_rects.insert(child_id, design_union);
+                    self.transforms.insert(child_id, xf);
                     self.rects.insert(child_id, union);
                     self.clips.insert(child_id, clip_rect);
                     self.flow_span_rects.insert(child_id, span_rects);
                 }
             }
         }
-        (rects, clips, opacities)
+        (design_rects, visual_rects, clips, opacities, transforms)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1818,21 +1891,30 @@ impl RenderCore {
         &self,
         order: &[u32],
         rects: &[Rect],
+        visual_rects: &[Rect],
         clips: &[Option<ClipRect>],
         opacities: &[f32],
+        transforms: &[ScaleTransform],
         placed: &[Placed],
         selected: &[(u32, u32, u32, Option<u32>)],
         text: &mut TextEngine,
         commands: &mut Vec<Command>,
         visible_nodes: &mut u32,
     ) {
-        let mut open: Option<ClipRect> = None;
+        let mut open_clip: Option<ClipRect> = None;
+        let mut open_xf = ScaleTransform::identity();
         for (idx, &id) in order.iter().enumerate() {
-            let (rect, clip, opacity) = (rects[idx], clips[idx], opacities[idx]);
+            let (rect, vrect, clip, opacity, xf) = (
+                rects[idx],
+                visual_rects[idx],
+                clips[idx],
+                opacities[idx],
+                transforms[idx],
+            );
             if opacity <= 0.0 {
                 continue;
             }
-            if clip.is_some_and(|c| !overlaps(c.rect, rect)) {
+            if clip.is_some_and(|c| !overlaps(c.rect, vrect)) {
                 continue;
             }
             *visible_nodes += 1;
@@ -1984,28 +2066,50 @@ impl RenderCore {
                 None if drawn.is_empty() => continue,
                 None => {}
             }
-            if clip != open {
-                if open.is_some() {
+            if clip != open_clip {
+                if !open_xf.is_identity() {
+                    commands.push(Command::PopTransform);
+                    open_xf = ScaleTransform::identity();
+                }
+                if open_clip.is_some() {
                     commands.push(Command::PopClip);
                 }
                 if let Some(c) = clip {
                     commands.push(Command::PushClip(c));
                 }
-                open = clip;
+                open_clip = clip;
+            }
+            if xf != open_xf {
+                if !open_xf.is_identity() {
+                    commands.push(Command::PopTransform);
+                }
+                if !xf.is_identity() {
+                    commands.push(Command::PushTransform(xf));
+                }
+                open_xf = xf;
             }
             commands.extend(drawn);
         }
-        if open.is_some() {
+        if !open_xf.is_identity() {
+            commands.push(Command::PopTransform);
+        }
+        if open_clip.is_some() {
             commands.push(Command::PopClip);
         }
 
         // Scrollbar thumbs on top of content.
         for (idx, &id) in order.iter().enumerate() {
-            let (rect, clip, opacity) = (rects[idx], clips[idx], opacities[idx]);
+            let (rect, vrect, clip, opacity, xf) = (
+                rects[idx],
+                visual_rects[idx],
+                clips[idx],
+                opacities[idx],
+                transforms[idx],
+            );
             if opacity <= 0.0 {
                 continue;
             }
-            if clip.is_some_and(|c| !overlaps(c.rect, rect)) {
+            if clip.is_some_and(|c| !overlaps(c.rect, vrect)) {
                 continue;
             }
             let node = &self.nodes[&id];
@@ -2038,6 +2142,9 @@ impl RenderCore {
             if let Some(c) = clip {
                 commands.push(Command::PushClip(c));
             }
+            if !xf.is_identity() {
+                commands.push(Command::PushTransform(xf));
+            }
             commands.extend(thumbs.into_iter().map(|bounds| {
                 Command::Quad(Quad {
                     bounds,
@@ -2053,6 +2160,9 @@ impl RenderCore {
                     outline: None,
                 })
             }));
+            if !xf.is_identity() {
+                commands.push(Command::PopTransform);
+            }
             if clip.is_some() {
                 commands.push(Command::PopClip);
             }
@@ -2081,6 +2191,8 @@ impl RenderCore {
         let mut size_changes: Vec<NodeSize> = Vec::new();
         let mut scroll_changes: Vec<NodeScroll> = Vec::new();
         self.rects.clear();
+        self.design_rects.clear();
+        self.transforms.clear();
         self.clips.clear();
         self.reaches.clear();
         self.flow_span_rects.clear();
@@ -2090,8 +2202,10 @@ impl RenderCore {
         struct LayerRender {
             order: Vec<u32>,
             rects: Vec<Rect>,
+            visual_rects: Vec<Rect>,
             clips: Vec<Option<ClipRect>>,
             opacities: Vec<f32>,
+            transforms: Vec<ScaleTransform>,
             placed: Vec<Placed>,
             scrim: Option<Color>,
         }
@@ -2158,7 +2272,7 @@ impl RenderCore {
                 self.bring_caret_into_sight(&placed, &position_of, text);
             }
 
-            let (rects, clips, opacities) = self.commit_layer(
+            let (rects, visual_rects, clips, opacities, transforms) = self.commit_layer(
                 &order,
                 &children_of,
                 &position_of,
@@ -2177,8 +2291,10 @@ impl RenderCore {
             layer_renders.push(LayerRender {
                 order,
                 rects,
+                visual_rects,
                 clips,
                 opacities,
+                transforms,
                 placed,
                 scrim: None,
             });
@@ -2263,7 +2379,7 @@ impl RenderCore {
                     p.rect.y += dy;
                 }
             }
-            let (rects, clips, opacities) = self.commit_layer(
+            let (rects, visual_rects, clips, opacities, transforms) = self.commit_layer(
                 &order,
                 &children_of,
                 &position_of,
@@ -2282,8 +2398,10 @@ impl RenderCore {
             layer_renders.push(LayerRender {
                 order,
                 rects,
+                visual_rects,
                 clips,
                 opacities,
+                transforms,
                 placed,
                 scrim: spec.scrim_color,
             });
@@ -2325,8 +2443,10 @@ impl RenderCore {
             self.emit_layer_commands(
                 &lr.order,
                 &lr.rects,
+                &lr.visual_rects,
                 &lr.clips,
                 &lr.opacities,
+                &lr.transforms,
                 &lr.placed,
                 &selected,
                 text,
@@ -2345,6 +2465,8 @@ impl RenderCore {
                 Command::Glyphs(_) => glyph_runs += 1,
                 Command::PushClip(_)
                 | Command::PopClip
+                | Command::PushTransform(_)
+                | Command::PopTransform
                 | Command::Vector(_)
                 | Command::Image(_)
                 | Command::Decoration(_) => {}
@@ -2430,11 +2552,13 @@ impl RenderCore {
                 self.pointer = (x, y);
                 self.inside = true;
                 let target = self.captured.or_else(|| self.hit(x, y));
-                if let Some(t) = target
-                    && self.scroll_from(t, dx, dy)
-                {
-                    needs_redraw = true;
-                    self.dirty = true;
+                if let Some(t) = target {
+                    let xf = self.transforms.get(&t).copied().unwrap_or_default();
+                    let inv = 1.0 / xf.scale.max(0.01);
+                    if self.scroll_from(t, dx * inv, dy * inv) {
+                        needs_redraw = true;
+                        self.dirty = true;
+                    }
                 }
                 target
             }
@@ -3189,9 +3313,11 @@ impl RenderCore {
     fn place_at(&self, id: u32, x: f32, y: f32, text: &TextEngine) -> Option<Place> {
         let node = self.nodes.get(&id)?;
         let run = node.run?;
-        let rect = self.rects.get(&id)?;
-        let lx = x - rect.x - node.own_box.padding.left;
-        let ly = y - rect.y - node.own_box.padding.top;
+        let drect = self.design_rects.get(&id)?;
+        let xf = self.transforms.get(&id).copied().unwrap_or_default();
+        let (dx, dy) = xf.inv_point(x, y);
+        let lx = dx - drect.x - node.own_box.padding.left;
+        let ly = dy - drect.y - node.own_box.padding.top;
         Some(Place {
             node: id,
             index: text.index_at(run, lx, ly),
@@ -5396,5 +5522,170 @@ mod tests {
         for run_id in label_runs {
             assert!(text.get(run_id).is_none(), "inspect label run {run_id} should be released");
         }
+    }
+
+    #[test]
+    fn node_scale_transforms_visual_bounds_hit_testing_and_node_metrics() {
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        let vp = Size {
+            width: 500.0,
+            height: 400.0,
+        };
+        core.apply(
+            &[
+                RenderOp::Create(CreateOp {
+                    id: 1,
+                    def: RenderNodeDef {
+                        own_box: OwnBox {
+                            width: Length::Px(500.0),
+                            height: Length::Px(400.0),
+                            padding: Edges::all(20.0),
+                            ..OwnBox::default()
+                        },
+                        layout: Layout::Flex(Flex {
+                            axis: Axis::Column,
+                            gap: 12.0,
+                            ..Flex::default()
+                        }),
+                        ..RenderNodeDef::default()
+                    },
+                }),
+                RenderOp::Create(CreateOp {
+                    id: 2,
+                    def: RenderNodeDef {
+                        own_box: OwnBox {
+                            width: Length::Px(100.0),
+                            height: Length::Px(60.0),
+                            padding: Edges::all(8.0),
+                            margin: Edges::all(4.0),
+                            scale: 2.0,
+                            ..OwnBox::default()
+                        },
+                        layout: Layout::Flex(Flex {
+                            axis: Axis::Row,
+                            gap: 6.0,
+                            ..Flex::default()
+                        }),
+                        style: NodeStyle::Fill(BoxStyle {
+                            background: Some(Color::rgb(0.2, 0.3, 0.4)),
+                            border_width: 2.0,
+                            corner_radius: 10.0,
+                            ..BoxStyle::default()
+                        }),
+                        ..RenderNodeDef::default()
+                    },
+                }),
+                RenderOp::Create(CreateOp {
+                    id: 3,
+                    def: RenderNodeDef {
+                        own_box: OwnBox {
+                            width: Length::Px(40.0),
+                            height: Length::Px(20.0),
+                            ..OwnBox::default()
+                        },
+                        style: NodeStyle::Fill(BoxStyle {
+                            background: Some(Color::rgb(0.8, 0.2, 0.2)),
+                            ..BoxStyle::default()
+                        }),
+                        ..RenderNodeDef::default()
+                    },
+                }),
+                RenderOp::SetChildren(ChildrenOp {
+                    parent: 1,
+                    children: vec![2],
+                }),
+                RenderOp::SetChildren(ChildrenOp {
+                    parent: 2,
+                    children: vec![3],
+                }),
+                RenderOp::SetRoot(Some(1)),
+            ],
+            &mut text,
+        );
+        let cmds = core.draw(vp, &mut text);
+        assert!(
+            cmds.iter().any(|c| matches!(c, Command::PushTransform(_))),
+            "expected PushTransform for scaled subtree"
+        );
+
+        // Node 2 design origin: padding(20) + margin(4) = (24, 24), size 100x60.
+        // At 2.0x around (24, 24), visual bounds are (24, 24, 200x120).
+        let m2 = core.node_metrics(2).expect("node 2 metrics");
+        assert_eq!(m2.design_bounds.width, 100.0);
+        assert_eq!(m2.design_bounds.height, 60.0);
+        assert_eq!(m2.visual_bounds.x, 24.0);
+        assert_eq!(m2.visual_bounds.y, 24.0);
+        assert_eq!(m2.visual_bounds.width, 200.0);
+        assert_eq!(m2.visual_bounds.height, 120.0);
+        assert_eq!(m2.scale, 2.0);
+        assert_eq!(m2.margin, Edges::all(4.0));
+        assert_eq!(m2.padding, Edges::all(8.0));
+        assert_eq!(m2.border_widths, Edges::all(2.0));
+        assert_eq!(m2.corner_radii, Corners::all(10.0));
+        assert_eq!(m2.axis, Axis::Row);
+        assert_eq!(m2.gap, 6.0);
+
+        // Child 3 design origin: (24+8, 24+8) = (32, 32), 40x20.
+        // Scaled 2.0x around (24, 24) -> visual (40, 40, 80x40).
+        let m3 = core.node_metrics(3).expect("node 3 metrics");
+        assert_eq!(m3.design_bounds.x, 32.0);
+        assert_eq!(m3.design_bounds.width, 40.0);
+        assert_eq!(m3.visual_bounds.x, 40.0);
+        assert_eq!(m3.visual_bounds.y, 40.0);
+        assert_eq!(m3.visual_bounds.width, 80.0);
+        assert_eq!(m3.visual_bounds.height, 40.0);
+
+        // Hit testing matches scaled visual rect (point (115, 75) is inside 40..120 x 40..80).
+        assert_eq!(core.hit_test(115.0, 75.0), Some(3));
+        assert_eq!(core.hit_test(210.0, 130.0), Some(2));
+        assert_eq!(core.hit_test(230.0, 150.0), Some(1));
+    }
+
+    #[test]
+    fn text_metrics_matches_padded_text_and_flow_nodes() {
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        core.apply(
+            &[
+                RenderOp::Create(CreateOp {
+                    id: 1,
+                    def: RenderNodeDef {
+                        own_box: OwnBox {
+                            width: Length::Px(300.0),
+                            height: Length::Px(100.0),
+                            padding: Edges {
+                                top: 6.0,
+                                right: 4.0,
+                                bottom: 6.0,
+                                left: 10.0,
+                            },
+                            ..OwnBox::default()
+                        },
+                        style: NodeStyle::Text(TextContent {
+                            content: "Typography Redlines".to_owned(),
+                            style: TextStyle {
+                                size: 20.0,
+                                ..TextStyle::default()
+                            },
+                        }),
+                        ..RenderNodeDef::default()
+                    },
+                }),
+                RenderOp::SetRoot(Some(1)),
+            ],
+            &mut text,
+        );
+        let _ = core.draw(
+            Size {
+                width: 300.0,
+                height: 100.0,
+            },
+            &mut text,
+        );
+        let tm = core.text_metrics(1, &text).expect("text metrics");
+        assert!(tm.baseline > 6.0, "expected baseline offset by top padding: {tm:?}");
+        assert!((tm.first_line_x - 10.0).abs() < 0.1);
+        assert!(tm.ascent > 0.0 && tm.descent > 0.0 && tm.cap_height > 0.0 && tm.x_height > 0.0);
     }
 }

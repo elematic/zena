@@ -65,6 +65,7 @@ import {
   TextStyle,
   WatchFlags,
   RenderNodeDef,
+  RenderNodeMetrics,
   ChildrenOp,
   WatchedOp,
   RenderOp,
@@ -72,6 +73,7 @@ import {
   RenderOpSetWatched,
   apply,
   bounds as coreBounds,
+  getNodeMetrics as coreNodeMetrics,
 } from 'zenafx:core/render';
 import {
   Declaration,
@@ -117,7 +119,8 @@ export let defaultBox = new Box(
   Position.Relative,
   defaultInset,
   Overflow.Clip,
-  Overflow.Clip
+  Overflow.Clip,
+  1.0
 );
 
 export let defaultLayout: Layout = new LayoutFlex(
@@ -172,6 +175,10 @@ export final class LogicalNode {
   renderId: u32;
   isSlot: boolean;
   guestOwned: boolean;
+  /** Optional non-visual query mark tag set via `node.set-mark`. */
+  var mark: String;
+  /** Bitmask of forced pseudo-states (1 = hovered, 2 = pressed, 4 = focused). */
+  var forcedStates: u32;
   /** Logical parent ID (`0` when root or detached). */
   var parent: u32;
   /** Owning widget root ID if this node was created as an interior child of a template (`0` for widget roots / detached). */
@@ -230,7 +237,7 @@ export final class LogicalNode {
   var pointerListeners: GrowableArray<PointerListenerReg>;
   var keyListeners: GrowableArray<KeyListenerReg>;
 
-  new(this.id, this.renderId, this.isSlot, this.guestOwned) : parent = 0 as u32, interiorOwner = 0 as u32, scopeOwner = 0 as u32, slotIndex = -1, children = new GrowableArray<u32>(), interior = null, ownBox = defaultBox, layout = defaultLayout, baseStyle = new NodeStyleNothing(), ownCursor = none, focusable = false, editable = false, ownUnselectable = false, semantics = none, a11yStates = 0 as u32, flushedBox = defaultBox, flushedLayout = defaultLayout, activeStyle = new NodeStyleNothing(), resolvedCursor = Cursor.Default, resolvedUnselectable = false, watchedFlags = 0 as u32, flags = new HashMap<u32, boolean>(), numbers = new HashMap<u32, f32>(), attachedSheets = new GrowableArray<AttachedSheet>(), inlineDecls = new GrowableArray<Declaration>(), hasSize = false, measuredWidth = 0.0, measuredHeight = 0.0, hasScroll = false, scrollX = 0.0, scrollY = 0.0, scrollRangeX = 0.0, scrollRangeY = 0.0, ownOrdinary = new HashMap<u32, StyleValue>(), ownDefault = new HashMap<u32, StyleValue>(), effectiveOrdinary = new HashMap<u32, StyleValue>(), effectiveDefault = new HashMap<u32, StyleValue>(), pointerListeners = new GrowableArray<PointerListenerReg>(), keyListeners = new GrowableArray<KeyListenerReg>() {}
+  new(this.id, this.renderId, this.isSlot, this.guestOwned) : mark = '', forcedStates = 0 as u32, parent = 0 as u32, interiorOwner = 0 as u32, scopeOwner = 0 as u32, slotIndex = -1, children = new GrowableArray<u32>(), interior = null, ownBox = defaultBox, layout = defaultLayout, baseStyle = new NodeStyleNothing(), ownCursor = none, focusable = false, editable = false, ownUnselectable = false, semantics = none, a11yStates = 0 as u32, flushedBox = defaultBox, flushedLayout = defaultLayout, activeStyle = new NodeStyleNothing(), resolvedCursor = Cursor.Default, resolvedUnselectable = false, watchedFlags = 0 as u32, flags = new HashMap<u32, boolean>(), numbers = new HashMap<u32, f32>(), attachedSheets = new GrowableArray<AttachedSheet>(), inlineDecls = new GrowableArray<Declaration>(), hasSize = false, measuredWidth = 0.0, measuredHeight = 0.0, hasScroll = false, scrollX = 0.0, scrollY = 0.0, scrollRangeX = 0.0, scrollRangeY = 0.0, ownOrdinary = new HashMap<u32, StyleValue>(), ownDefault = new HashMap<u32, StyleValue>(), effectiveOrdinary = new HashMap<u32, StyleValue>(), effectiveDefault = new HashMap<u32, StyleValue>(), pointerListeners = new GrowableArray<PointerListenerReg>(), keyListeners = new GrowableArray<KeyListenerReg>() {}
 }
 
 // ============================================================================
@@ -452,13 +459,39 @@ export function emitFlatChildren(boxNode: LogicalNode, ops: GrowableArray<Render
   ops.push(new RenderOpSetChildren(new ChildrenOp(boxNode.renderId, flat)));
 }
 
+export function effectiveScale(node: LogicalNode): f32 {
+  var total: f32 = 1.0;
+  var cur: LogicalNode | null = node;
+  while (cur != null) {
+    let s = cur.flushedBox.scale;
+    if (s > 0.0) {
+      total *= s;
+    }
+    if (cur.parent == 0 as u32) {
+      break;
+    }
+    cur = getNode(cur.parent);
+  }
+  return total;
+}
+
 export function localCoords(nodeId: u32, wx: f32, wy: f32): (f32, f32) {
   let rn = nearestRenderLogical(nodeId);
   if (rn != null) {
+    if (let Some {value as rm} = coreNodeMetrics(rn.renderId)) {
+      let r = rm.visualBounds;
+      let s = if (rm.scale > 0.0) {
+        rm.scale;
+      } else {
+        effectiveScale(rn);
+      };
+      return ((wx - r.x) / s, (wy - r.y) / s);
+    }
     let b = coreBounds(rn.renderId);
     if (b is Some<Rect>) {
       let r = b.value;
-      return (wx - r.x, wy - r.y);
+      let s = effectiveScale(rn);
+      return ((wx - r.x) / s, (wy - r.y) / s);
     }
   }
   return (wx, wy);
@@ -607,7 +640,8 @@ export function boxEqual(a: Box, b: Box) {
     && a.position == b.position
     && insetEqual(a.inset, b.inset)
     && a.overflowX == b.overflowX
-    && a.overflowY == b.overflowY;
+    && a.overflowY == b.overflowY
+    && a.scale == b.scale;
 }
 
 export function layoutEqual(a: Layout, b: Layout): boolean {

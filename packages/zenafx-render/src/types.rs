@@ -501,6 +501,7 @@ pub struct OwnBox {
     pub overflow_x: Overflow,
     #[cfg_attr(feature = "wasmtime", component(name = "overflow-y"))]
     pub overflow_y: Overflow,
+    pub scale: f32,
 }
 
 impl Default for OwnBox {
@@ -524,6 +525,7 @@ impl Default for OwnBox {
             inset: Inset::default(),
             overflow_x: Overflow::Clip,
             overflow_y: Overflow::Clip,
+            scale: 1.0,
         }
     }
 }
@@ -1572,12 +1574,136 @@ pub struct Glyphs {
     pub opacity: f32,
 }
 
+/// Uniform scale + translation transform in logical viewport coordinates:
+/// `(x, y) -> (x * scale + tx, y * scale + ty)`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ScaleTransform {
+    pub tx: f32,
+    pub ty: f32,
+    pub scale: f32,
+}
+
+impl Default for ScaleTransform {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+impl ScaleTransform {
+    pub const fn identity() -> Self {
+        Self {
+            tx: 0.0,
+            ty: 0.0,
+            scale: 1.0,
+        }
+    }
+
+    pub fn is_identity(self) -> bool {
+        (self.scale - 1.0).abs() <= 1e-4 && self.tx.abs() <= 1e-4 && self.ty.abs() <= 1e-4
+    }
+
+    /// Compose `self` outside a local uniform scale centered at design-space `(ox, oy)`.
+    pub fn compose_local(self, ox: f32, oy: f32, local_scale: f32) -> Self {
+        let s = if local_scale.is_finite() && local_scale > 0.0 {
+            local_scale.max(0.01)
+        } else {
+            1.0
+        };
+        if (s - 1.0).abs() <= 1e-4 {
+            return self;
+        }
+        Self {
+            tx: self.tx + self.scale * ox * (1.0 - s),
+            ty: self.ty + self.scale * oy * (1.0 - s),
+            scale: self.scale * s,
+        }
+    }
+
+    pub fn map_point(self, x: f32, y: f32) -> (f32, f32) {
+        (x * self.scale + self.tx, y * self.scale + self.ty)
+    }
+
+    pub fn inv_point(self, x: f32, y: f32) -> (f32, f32) {
+        let inv = 1.0 / self.scale.max(0.01);
+        ((x - self.tx) * inv, (y - self.ty) * inv)
+    }
+
+    pub fn map_rect(self, r: Rect) -> Rect {
+        if self.is_identity() {
+            return r;
+        }
+        Rect {
+            x: r.x * self.scale + self.tx,
+            y: r.y * self.scale + self.ty,
+            width: r.width * self.scale,
+            height: r.height * self.scale,
+        }
+    }
+
+    pub fn map_clip(self, clip: ClipRect) -> ClipRect {
+        if self.is_identity() {
+            return clip;
+        }
+        ClipRect {
+            rect: self.map_rect(clip.rect),
+            radii: Corners {
+                top_left: clip.radii.top_left * self.scale,
+                top_right: clip.radii.top_right * self.scale,
+                bottom_right: clip.radii.bottom_right * self.scale,
+                bottom_left: clip.radii.bottom_left * self.scale,
+            },
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct RenderNodeMetrics {
+    #[cfg_attr(feature = "wasmtime", component(name = "design-bounds"))]
+    pub design_bounds: Rect,
+    #[cfg_attr(feature = "wasmtime", component(name = "visual-bounds"))]
+    pub visual_bounds: Rect,
+    pub margin: Edges,
+    pub padding: Edges,
+    #[cfg_attr(feature = "wasmtime", component(name = "border-widths"))]
+    pub border_widths: Edges,
+    #[cfg_attr(feature = "wasmtime", component(name = "corner-radii"))]
+    pub corner_radii: Corners,
+    pub axis: Axis,
+    pub gap: f32,
+    pub scale: f32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "wasmtime", derive(ComponentType, Lift, Lower))]
+#[cfg_attr(feature = "wasmtime", component(record))]
+pub struct TextMetrics {
+    pub width: f32,
+    pub height: f32,
+    pub baseline: f32,
+    pub ascent: f32,
+    pub descent: f32,
+    #[cfg_attr(feature = "wasmtime", component(name = "cap-height"))]
+    pub cap_height: f32,
+    #[cfg_attr(feature = "wasmtime", component(name = "x-height"))]
+    pub x_height: f32,
+    #[cfg_attr(feature = "wasmtime", component(name = "line-height"))]
+    pub line_height: f32,
+    #[cfg_attr(feature = "wasmtime", component(name = "first-line-x"))]
+    pub first_line_x: f32,
+    #[cfg_attr(feature = "wasmtime", component(name = "first-line-y"))]
+    pub first_line_y: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Quad(Quad),
     Glyphs(Glyphs),
     PushClip(ClipRect),
     PopClip,
+    PushTransform(ScaleTransform),
+    PopTransform,
     Vector(VectorCmd),
     Image(ImageCmd),
     Decoration(DecorationCmd),

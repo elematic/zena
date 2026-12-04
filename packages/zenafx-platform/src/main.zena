@@ -21,9 +21,11 @@ import {
   OverlayOp,
   RangeDecoration,
   Rect,
+  RenderNodeMetrics,
   Size,
   TextCaret,
   TextContent,
+  TextMetrics,
   TextRange,
   TextSelection,
   TextSpan,
@@ -80,6 +82,8 @@ import {
   textRangeRects as coreTextRangeRects,
   textMoveLine as coreTextMoveLine,
   textWordBounds as coreTextWordBounds,
+  getNodeMetrics as coreNodeMetrics,
+  getTextMetrics as coreTextMetrics,
 } from 'zenafx:core/render';
 import {
   BindingValueContent,
@@ -97,6 +101,8 @@ import {
   HostAttribute,
   Modifiers,
   NodeDef,
+  NodeMetrics,
+  NodeSummary,
   OverlayDismissEvent,
   OverlaySpec as RuntimeOverlaySpec,
   Phase,
@@ -163,6 +169,7 @@ import {
   styleEngineActive,
   markStyleEngineActive,
   a11yStateBit,
+  forcedStateBit,
   hasStylesheetDef,
   definePropertyDef,
   defineAttributeKind,
@@ -1383,27 +1390,83 @@ export function setState(node: u32, target: u32, state: HostAttribute, value: bo
     return false;
   }
   let bit = a11yStateBit(state);
-  if (bit == 0 as u32) {
+  if (bit != 0 as u32) {
+    markStyleEngineActive();
+    let prev = tn.a11yStates;
+    let next = if (value) {
+      prev | bit;
+    } else if ((prev & bit) != 0 as u32) {
+      prev ^ bit;
+    } else {
+      prev;
+    };
+    let ops = new GrowableArray<RenderOp>();
+    if (next != prev) {
+      tn.a11yStates = next;
+      if (!tn.isSlot && tn.renderId != 0 as u32) {
+        ops.push(
+          new RenderOpSetStates(new StatesOp(tn.renderId, next as A11yStates))
+        );
+      }
+    }
+    refreshFromNode(tn, ops);
+    flushOps(ops);
+    return true;
+  }
+  let fbit = forcedStateBit(state);
+  if (fbit == 0 as u32) {
     return false;
   }
   markStyleEngineActive();
-  let prev = tn.a11yStates;
-  let next = if (value) {
-    prev | bit;
-  } else if ((prev & bit) != 0 as u32) {
-    prev ^ bit;
+  let prev = tn.forcedStates;
+  tn.forcedStates = if (value) {
+    prev | fbit;
+  } else if ((prev & fbit) != 0 as u32) {
+    prev ^ fbit;
   } else {
     prev;
   };
   let ops = new GrowableArray<RenderOp>();
-  if (next != prev) {
-    tn.a11yStates = next;
-    if (!tn.isSlot && tn.renderId != 0 as u32) {
-      ops.push(
-        new RenderOpSetStates(new StatesOp(tn.renderId, next as A11yStates))
-      );
+  refreshFromNode(tn, ops);
+  flushOps(ops);
+  return true;
+}
+
+function updateForcedBit(cur: u32, bit: u32, opt: Option<boolean>) {
+  if (let Some {value} = opt) {
+    if (value) {
+      return cur | bit;
+    }
+    if ((cur & bit) != 0 as u32) {
+      return cur ^ bit;
     }
   }
+  return cur;
+}
+
+function applyForcedStatesSubtree(node: LogicalNode, hovered: Option<boolean>, pressed: Option<boolean>, focused: Option<boolean>, subtree: boolean): void {
+  var next = updateForcedBit(node.forcedStates, 1 as u32, hovered);
+  next = updateForcedBit(next, 2 as u32, pressed);
+  next = updateForcedBit(next, 4 as u32, focused);
+  node.forcedStates = next;
+  if (!subtree) {
+    return;
+  }
+  for (var i = 0; i < node.children.length; i += 1) {
+    let child = getNode(node.children[i]);
+    if (child != null) {
+      applyForcedStatesSubtree(child, hovered, pressed, focused, true);
+    }
+  }
+}
+
+export function setForcedStates(node: u32, target: u32, hovered: Option<boolean>, pressed: Option<boolean>, focused: Option<boolean>, subtree: boolean): boolean {
+  let tn = resolveTarget(node, target);
+  if (tn == null) {
+    return false;
+  }
+  applyForcedStatesSubtree(tn, hovered, pressed, focused, subtree);
+  let ops = new GrowableArray<RenderOp>();
   refreshFromNode(tn, ops);
   flushOps(ops);
   return true;
@@ -1668,4 +1731,158 @@ export function logicalIdForRender(renderId: u32): Option<u32> {
     return some(lid);
   }
   return none;
+}
+
+export function setMark(node: u32, target: u32, mark: String): boolean {
+  let tn = resolveTarget(node, target);
+  if (tn == null) {
+    return false;
+  }
+  tn.mark = mark;
+  return true;
+}
+
+export function resolveLogical(node: u32, target: u32): Option<u32> {
+  let tn = resolveTarget(node, target);
+  if (tn == null) {
+    return none;
+  }
+  return some(tn.id);
+}
+
+function nodeKindString(node: LogicalNode) {
+  if (node.baseStyle is NodeStyleText) {
+    return 'text';
+  }
+  if (node.baseStyle is NodeStyleVector) {
+    return 'vector';
+  }
+  if (node.baseStyle is NodeStyleImage) {
+    return 'image';
+  }
+  return 'box';
+}
+
+function summarizeLogicalNode(node: LogicalNode) {
+  return new NodeSummary(
+    node.id,
+    node.mark,
+    nodeKindString(node),
+    node.focusable,
+    node.baseStyle is NodeStyleText
+  );
+}
+
+function collectFlatLogicalChildren(node: LogicalNode, out: GrowableArray<NodeSummary>): void {
+  for (var i = 0; i < node.children.length; i += 1) {
+    let child = getNode(node.children[i]);
+    if (child == null) {
+      continue;
+    }
+    if (child.isSlot) {
+      collectFlatLogicalChildren(child, out);
+    } else {
+      out.push(summarizeLogicalNode(child));
+    }
+  }
+}
+
+export function logicalChildren(id: u32): Array<NodeSummary> {
+  let out = new GrowableArray<NodeSummary>();
+  let node = getNode(id);
+  if (node == null) {
+    return out;
+  }
+  collectFlatLogicalChildren(node, out);
+  return out;
+}
+
+function collectSubtreeMatches(node: LogicalNode, filterMark: Option<String>, out: GrowableArray<NodeSummary>): void {
+  if (!node.isSlot) {
+    let matches = if (let Some {value as m} = filterMark) {
+      node.mark == m;
+    } else {
+      true;
+    };
+    if (matches) {
+      out.push(summarizeLogicalNode(node));
+    }
+  }
+  for (var i = 0; i < node.children.length; i += 1) {
+    let child = getNode(node.children[i]);
+    if (child != null) {
+      collectSubtreeMatches(child, filterMark, out);
+    }
+  }
+}
+
+export function findLogicalNodes(root: u32, mark: Option<String>): Array<NodeSummary> {
+  let out = new GrowableArray<NodeSummary>();
+  let node = getNode(root);
+  if (node == null) {
+    return out;
+  }
+  collectSubtreeMatches(node, mark, out);
+  return out;
+}
+
+export function logicalNodeMetrics(id: u32, relativeTo: Option<u32>): Option<NodeMetrics> {
+  let tn = getNode(id);
+  if (tn == null || tn.isSlot || tn.renderId == 0 as u32) {
+    return none;
+  }
+  let opt = coreNodeMetrics(tn.renderId);
+  if (!(opt is Some<RenderNodeMetrics>)) {
+    return none;
+  }
+  let rm = opt.value;
+  var bounds = rm.designBounds;
+  var visualBounds = rm.visualBounds;
+  if (let Some {value as relId} = relativeTo) {
+    let relNode = getNode(relId);
+    if (relNode != null && !relNode.isSlot && relNode.renderId != 0 as u32) {
+      if (let Some {value as relMetrics} = coreNodeMetrics(relNode.renderId)) {
+        let rb = relMetrics.designBounds;
+        let rv = relMetrics.visualBounds;
+        let rs: f32 = if (relMetrics.scale > 0.0) {
+          relMetrics.scale;
+        } else {
+          1.0 as f32;
+        };
+        bounds = new Rect(
+          bounds.x - rb.x,
+          bounds.y - rb.y,
+          bounds.width,
+          bounds.height
+        );
+        visualBounds = new Rect(
+          (visualBounds.x - rv.x) / rs,
+          (visualBounds.y - rv.y) / rs,
+          visualBounds.width / rs,
+          visualBounds.height / rs
+        );
+      }
+    }
+  }
+  return some(
+    new NodeMetrics(
+      bounds,
+      visualBounds,
+      rm.margin,
+      rm.padding,
+      rm.borderWidths,
+      rm.cornerRadii,
+      rm.axis,
+      rm.gap,
+      rm.scale
+    )
+  );
+}
+
+export function logicalTextMetrics(id: u32): Option<TextMetrics> {
+  let tn = getNode(id);
+  if (tn == null || tn.isSlot || tn.renderId == 0 as u32) {
+    return none;
+  }
+  return coreTextMetrics(tn.renderId);
 }

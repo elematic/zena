@@ -263,6 +263,8 @@ pub enum BuiltinProperty {
     SelectionBackground,
     #[component(name = "focus-ring-color")]
     FocusRingColor,
+    #[component(name = "scale")]
+    Scale,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ComponentType, Lift, Lower)]

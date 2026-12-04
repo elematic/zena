@@ -15,8 +15,8 @@ use parley::{
 };
 
 use super::types::{
-    Color, Flow, Measured, Rect, TextAlign, TextDecoration, TextOverflow, TextSpan, TextStyle,
-    WhiteSpace,
+    Color, Flow, Measured, Rect, TextAlign, TextDecoration, TextMetrics, TextOverflow, TextSpan,
+    TextStyle, WhiteSpace,
 };
 
 /// One stretch of a run's content, in one style.
@@ -700,6 +700,69 @@ impl TextEngine {
         self.word_at(id, offset)
     }
 
+    /// Real shaped font and first-line metrics for `id` in `1x` DIPs.
+    pub fn text_metrics(&self, id: u32) -> Option<TextMetrics> {
+        let run = self.get(id)?;
+        let layout = run.paint_layout();
+        let font_size = run.style().size.max(1.0);
+        if let Some(line) = layout.get(0) {
+            let lm = line.metrics();
+            let mut run_metrics = None;
+            for item in line.items() {
+                if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+                    run_metrics = Some(*gr.run().metrics());
+                    break;
+                }
+            }
+            let ascent = lm.ascent.max(0.0);
+            let descent = lm.descent.max(0.0);
+            let baseline = lm.baseline.max(0.0);
+            let line_height = lm.line_height.max(ascent + descent);
+            let fallback_ascent = if ascent > 0.0 { ascent } else { font_size * 0.8 };
+            let (cap_height, x_height) = match run_metrics {
+                Some(rm) => {
+                    let ch = rm
+                        .cap_height
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or((rm.ascent * 0.90).max(font_size * 0.70));
+                    let xh = rm
+                        .x_height
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or((rm.ascent * 0.68).max(font_size * 0.50));
+                    (ch, xh)
+                }
+                None => (fallback_ascent * 0.90, fallback_ascent * 0.68),
+            };
+            Some(TextMetrics {
+                width: layout.width(),
+                height: layout.height(),
+                baseline,
+                ascent,
+                descent,
+                cap_height,
+                x_height,
+                line_height,
+                first_line_x: lm.offset,
+                first_line_y: (baseline - ascent).max(0.0),
+            })
+        } else {
+            let ascent = font_size * 0.8;
+            let descent = font_size * 0.2;
+            Some(TextMetrics {
+                width: layout.width(),
+                height: layout.height().max(font_size),
+                baseline: ascent,
+                ascent,
+                descent,
+                cap_height: ascent * 0.90,
+                x_height: ascent * 0.68,
+                line_height: ascent + descent,
+                first_line_x: 0.0,
+                first_line_y: 0.0,
+            })
+        }
+    }
+
     /// The boxes that cover `id`'s content between two places, one for each
     /// line the selection touches. Empty when the two are the same place.
     pub fn selection(&self, id: u32, anchor: u32, focus: u32) -> Vec<Rect> {
@@ -1362,5 +1425,31 @@ mod tests {
         assert_eq!(run.decorations_of(1), (false, false));
         assert_eq!(run.decorations_of(2), (false, false));
         assert_eq!(run.decorations_of(3), (false, true));
+    }
+
+    #[test]
+    fn text_metrics_reports_real_parley_font_metrics() {
+        let mut text = TextEngine::new();
+        let style = TextStyle {
+            size: 24.0,
+            ..TextStyle::default()
+        };
+        let id = text.register_run("Hxp Baseline", &style);
+        let measured = text.measure_run(id, None);
+        let m = text.text_metrics(id).expect("text_metrics for shaped run");
+        assert!((m.width - measured.width).abs() < 0.01);
+        assert!((m.height - measured.height).abs() < 0.01);
+        assert!(m.baseline > 0.0, "expected positive baseline: {m:?}");
+        assert!(m.ascent > 0.0, "expected positive ascent: {m:?}");
+        assert!(m.descent > 0.0, "expected positive descent: {m:?}");
+        assert!(m.cap_height > 0.0 && m.cap_height <= m.ascent + 2.0);
+        assert!(m.x_height > 0.0 && m.x_height < m.cap_height);
+        assert!(m.line_height >= m.ascent + m.descent - 0.5);
+
+        // Empty run also returns positive fallback metrics cleanly.
+        let empty_id = text.register_run("", &style);
+        let _ = text.measure_run(empty_id, None);
+        let empty_m = text.text_metrics(empty_id).expect("metrics for empty run");
+        assert!(empty_m.baseline > 0.0 && empty_m.cap_height > 0.0 && empty_m.x_height > 0.0);
     }
 }
