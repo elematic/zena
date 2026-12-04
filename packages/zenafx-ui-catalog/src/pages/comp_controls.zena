@@ -1,9 +1,9 @@
 /**
- * Controls & Forms specimen pages (`components/button` through `components/form`)
- * for `packages/zenafx-ui-catalog`.
+ * Controls & Forms linear documentation pages (`components/button` through
+ * `components/form`) for `packages/zenafx-ui-catalog`.
  */
 
-import {GrowableArray, Option, none, some} from 'zena:core';
+import {GrowableArray, none, some} from 'zena:core';
 import {signal, untrack} from 'zena:signals';
 import {
   Align,
@@ -79,15 +79,18 @@ import {CatalogPageMeta, findCatalogPage} from '../router.zena';
 import {
   SelectKnob,
   SliderKnob,
-  Story,
   StoryContext,
+  StoryDrawer,
   StoryKnob,
   SwitchKnob,
   TextKnob,
+  specimenStory,
 } from '../story.zena';
 import {
+  CatalogToc,
   captionTextStyle,
   catalogPageHeader,
+  catalogSection,
   monoReadoutStyle,
   pageStackStyle,
   sunkenFrameStyle,
@@ -120,6 +123,32 @@ function parseButtonVariant(raw: String) {
   return ButtonVariant.Outline;
 }
 
+function buttonVariantCodeName(raw: String) {
+  if (raw == 'solid') {
+    return 'Solid';
+  }
+  if (raw == 'subtle') {
+    return 'Subtle';
+  }
+  if (raw == 'ghost') {
+    return 'Ghost';
+  }
+  if (raw == 'danger') {
+    return 'Danger';
+  }
+  return 'Outline';
+}
+
+function controlSizeCodeName(raw: String) {
+  if (raw == 'sm') {
+    return 'Sm';
+  }
+  if (raw == 'lg') {
+    return 'Lg';
+  }
+  return 'Md';
+}
+
 function parseProgressTone(raw: String) {
   if (raw == 'neutral') {
     return ProgressTone.Neutral;
@@ -134,6 +163,22 @@ function parseProgressTone(raw: String) {
     return ProgressTone.Danger;
   }
   return ProgressTone.Accent;
+}
+
+function progressToneCodeName(raw: String) {
+  if (raw == 'neutral') {
+    return 'Neutral';
+  }
+  if (raw == 'success') {
+    return 'Success';
+  }
+  if (raw == 'warning') {
+    return 'Warning';
+  }
+  if (raw == 'danger') {
+    return 'Danger';
+  }
+  return 'Accent';
 }
 
 let sizeKnobOptions: Array<SelectOption> = [
@@ -165,46 +210,30 @@ let segmentModeOptions: Array<SegmentOption> = [
 ];
 
 let segmentFormatOptions: Array<SegmentOption> = [
-  { value: 'bold', label: 'B', icon: null, disabled: false, ariaLabel: 'Bold' },
-  {
-    value: 'italic',
-    label: 'I',
-    icon: null,
-    disabled: false,
-    ariaLabel: 'Italic'
-  },
+  { value: 'bold', label: 'Bold' },
+  { value: 'italic', label: 'Italic' },
   { value: 'code', label: 'Code', icon: iconCode }
 ];
 
 let radioChannelOptions: Array<RadioOption> = [
-  {
-    value: 'stable',
-    label: 'Stable',
-    description: 'Recommended for production'
-  },
-  { value: 'beta', label: 'Beta', description: 'Weekly preview releases' },
-  {
-    value: 'nightly',
-    label: 'Nightly',
-    description: 'Disabled in locked workspaces',
-    disabled: true
-  }
+  { value: 'stable', label: 'Stable' },
+  { value: 'beta', label: 'Beta' },
+  { value: 'nightly', label: 'Nightly' },
+  { value: 'legacy', label: 'Legacy (Disabled)', disabled: true }
 ];
 
 let selectLanguageOptions: Array<SelectOption> = [
-  { value: 'zena', label: 'Zena', group: 'Languages' },
-  { value: 'rust', label: 'Rust', group: 'Languages' },
-  { value: 'ts', label: 'TypeScript', group: 'Languages' },
-  { value: 'wasm', label: 'WebAssembly (WIT)', group: 'Targets' },
-  { value: 'legacy', label: 'Legacy Target', disabled: true, group: 'Targets' }
+  { value: 'zena', label: 'Zena' },
+  { value: 'rust', label: 'Rust' },
+  { value: 'ts', label: 'TypeScript' },
+  { value: 'sql', label: 'SQL' }
 ];
 
 let comboboxRegionOptions: Array<ComboboxOption> = [
   { value: 'us-west', label: 'US West (Oregon)' },
   { value: 'us-east', label: 'US East (Virginia)' },
   { value: 'eu-central', label: 'EU Central (Frankfurt)' },
-  { value: 'ap-northeast', label: 'AP Northeast (Tokyo)' },
-  { value: 'ap-south', label: 'AP South (Mumbai)', disabled: true }
+  { value: 'ap-northeast', label: 'AP Northeast (Tokyo)' }
 ];
 
 let codeSampleText = 'import {createTheme, ThemeMode} from \'zenafx-ui\';\nlet appTitle = \'Catalog Studio\';\nlet unusedFlag = true;\nlet activeTheme = createTheme({ mode: missingMode });\nexport function boot(): i32 {\n  return resolvePort(appTitle);\n}';
@@ -214,19 +243,19 @@ let initialCodeDiags: Array<CodeDiagnostic> = [
     87,
     97,
     DiagnosticSeverity.Warning,
-    'Unused binding `unusedFlag`'
+    'Unused local variable `unusedFlag`'
   ),
   new CodeDiagnostic(
     144,
     155,
     DiagnosticSeverity.Error,
-    'Unknown identifier `missingMode`'
+    'Cannot resolve `missingMode`'
   ),
   new CodeDiagnostic(
     199,
     210,
     DiagnosticSeverity.Info,
-    'Inferred return port from config'
+    'Returns configured TCP port'
   )
 ];
 
@@ -258,13 +287,14 @@ function buildDemoFormModel() {
 }
 
 /**
- * Interactive showcase pages for the 7 Controls & Forms catalog routes.
+ * Interactive documentation pages for the 7 Controls & Forms routes.
  */
 export class ControlsComponentPage extends View {
   #meta: CatalogPageMeta;
   #themeSignal: () => Style;
   #densitySignal: () => Density;
   #overlayTheme: Style;
+  #toc: CatalogToc | null;
 
   // Button & SegmentedControl state
   @signal var #btnVariant: String = 'solid';
@@ -329,105 +359,32 @@ export class ControlsComponentPage extends View {
   @signal var #codeWrap: boolean = false;
   @signal var #codeDiagCount: i32 = 3;
 
-  new(meta: CatalogPageMeta, themeSignal: () => Style, densitySignal: () => Density, overlayTheme: Style = systemTheme) : #meta = meta, #themeSignal = themeSignal, #densitySignal = densitySignal, #overlayTheme = overlayTheme, super() {}
+  new(meta: CatalogPageMeta, themeSignal: () => Style, densitySignal: () => Density, overlayTheme: Style = systemTheme, toc: CatalogToc | null = null) : #meta = meta, #themeSignal = themeSignal, #densitySignal = densitySignal, #overlayTheme = overlayTheme, #toc = toc, super() {}
 
   #renderButtonPage(): TemplateInstance {
-    let playStory = new Story(
-      'Button & SegmentedControl',
-      'Interactive playground across Solid, Subtle, Outline, Ghost, and Danger variants.',
-      (ctx: StoryContext) => {
-        let disabled = ctx.isDisabled();
-        let size = parseControlSize(this.#btnSize);
+    let overviewStory = specimenStory(
+      (ctx) => {
         let variant = parseButtonVariant(this.#btnVariant);
+        let size = parseControlSize(this.#btnSize);
+        let disabled = ctx.isDisabled();
         return @ui Box {
-          style: Style {
-            width: full,
-            axis: Axis.Column,
-            align: Align.Start,
-            gap: 12.0
-          },
+          mark: 'specs-btn-primary',
+          style: wrapRowStyle,
 
-          Box {
-            style: wrapRowStyle,
-
-            $(new ButtonView(
-              this.#btnLabel,
-              () => {
-                this.#btnPresses += 1;
-              },
-              variant,
-              size,
-              iconSparkles,
-              null,
-              false,
-              this.#btnLoading,
-              disabled
-            ))
-            $(new ToggleButton(
-              if (this.#togglePinned) 'Pinned' else 'Pin',
-              this.#togglePinned,
-              (pressed) => {
-                this.#togglePinned = pressed;
-              },
-              ButtonVariant.Outline,
-              size,
-              iconCheck,
-              null,
-              false,
-              disabled
-            ))
-            $(new ButtonView(
-              'Settings',
-              () => {
-                this.#btnPresses += 1;
-              },
-              ButtonVariant.Outline,
-              size,
-              iconSettings,
-              null,
-              true,
-              false,
-              disabled,
-              'Workspace settings'
-            ))
-            $(new Badge(
-              `presses=${this.#btnPresses}`,
-              SemanticTone.Accent,
-              BadgeVariant.Soft,
-              BadgeSize.Sm
-            ))
-          }
-          Box {
-            style: wrapRowStyle,
-
-            $(new SegmentedControl(
-              segmentModeOptions,
-              this.#segmentView,
-              [],
-              false,
-              (val) => {
-                this.#segmentView = val;
-              },
-              null,
-              size,
-              disabled,
-              'View mode'
-            ))
-            $(new SegmentedControl(
-              segmentFormatOptions,
-              '',
-              this.#segmentFormats,
-              true,
-              null,
-              (vals) => {
-                this.#segmentFormats = vals;
-              },
-              size,
-              disabled,
-              'Text formatting'
-            ))
-            Text(`mode=${this.#segmentView}`) { style: monoReadoutStyle }
-          }
+          $(new ButtonView(
+            this.#btnLabel,
+            () => {
+              this.#btnPresses += 1;
+            },
+            variant,
+            size,
+            iconSparkles,
+            null,
+            false,
+            this.#btnLoading,
+            disabled
+          ))
+          Text($(`presses=${this.#btnPresses}`)) { style: monoReadoutStyle }
         };
       },
       [
@@ -460,23 +417,204 @@ export class ControlsComponentPage extends View {
         new TextKnob(
           'label',
           'Label',
-          'Button text...',
+          'Button label',
           () => this.#btnLabel,
           (v) => {
             this.#btnLabel = v;
           }
         )
       ],
-      () => `ButtonView(\n  '${this.#btnLabel}',\n  onPress,\n  ButtonVariant.${this.#btnVariant},\n  ControlSize.${this.#btnSize}\n)\nSegmentedControl(options, '${this.#segmentView}')`,
+      () => `ButtonView(\n  '${this.#btnLabel}',\n  () => count += 1,\n  ButtonVariant.${buttonVariantCodeName(
+        this.#btnVariant
+      )},\n  ControlSize.${controlSizeCodeName(
+        this.#btnSize
+      )},\n  iconSparkles\n)`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Primary Button'
     );
 
-    let matrixStory = new Story(
-      'Variant Matrix & ButtonGroup',
-      'All five variants, Sm/Md/Lg size ramp, disabled/loading states, and connected ButtonGroup.',
-      (ctx: StoryContext) => {
+    let variantsStory = specimenStory(
+      (ctx) => {
+        let disabled = ctx.isDisabled();
+        return @ui Box {
+          mark: 'specs-btn-variants',
+          style: wrapRowStyle,
+
+          $(new ButtonView(
+            'Solid',
+            null,
+            ButtonVariant.Solid,
+            ControlSize.Md,
+            iconPlus,
+            null,
+            false,
+            false,
+            disabled
+          ))
+          $(new ButtonView(
+            'Subtle',
+            null,
+            ButtonVariant.Subtle,
+            ControlSize.Md,
+            null,
+            null,
+            false,
+            false,
+            disabled
+          ))
+          $(new ButtonView(
+            'Outline',
+            null,
+            ButtonVariant.Outline,
+            ControlSize.Md,
+            null,
+            null,
+            false,
+            false,
+            disabled
+          ))
+          $(new ButtonView(
+            'Ghost',
+            null,
+            ButtonVariant.Ghost,
+            ControlSize.Md,
+            null,
+            null,
+            false,
+            false,
+            disabled
+          ))
+          $(new ButtonView(
+            'Danger',
+            null,
+            ButtonVariant.Danger,
+            ControlSize.Md,
+            iconTrash,
+            null,
+            false,
+            false,
+            disabled
+          ))
+        };
+      },
+      [],
+      () => `ButtonView('Solid', onPress, ButtonVariant.Solid)\nButtonView('Subtle', onPress, ButtonVariant.Subtle)\nButtonView('Outline', onPress, ButtonVariant.Outline)\nButtonView('Ghost', onPress, ButtonVariant.Ghost)\nButtonView('Danger', onPress, ButtonVariant.Danger, ControlSize.Md, iconTrash)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Button Variants'
+    );
+
+    let sizesStory = specimenStory(
+      (ctx) => {
+        let disabled = ctx.isDisabled();
+        return @ui Box {
+          mark: 'specs-btn-sizes',
+          style: wrapRowStyle,
+
+          $(new ButtonView(
+            'Small (Sm)',
+            null,
+            ButtonVariant.Outline,
+            ControlSize.Sm,
+            null,
+            null,
+            false,
+            false,
+            disabled
+          ))
+          $(new ButtonView(
+            'Medium (Md)',
+            null,
+            ButtonVariant.Outline,
+            ControlSize.Md,
+            null,
+            null,
+            false,
+            false,
+            disabled
+          ))
+          $(new ButtonView(
+            'Large (Lg)',
+            null,
+            ButtonVariant.Outline,
+            ControlSize.Lg,
+            null,
+            null,
+            false,
+            false,
+            disabled
+          ))
+        };
+      },
+      [],
+      () => `ButtonView('Small (Sm)', onPress, ButtonVariant.Outline, ControlSize.Sm)\nButtonView('Medium (Md)', onPress, ButtonVariant.Outline, ControlSize.Md)\nButtonView('Large (Lg)', onPress, ButtonVariant.Outline, ControlSize.Lg)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Button Sizes'
+    );
+
+    let statesStory = specimenStory(
+      (ctx) => {
+        let disabled = ctx.isDisabled();
+        return @ui Box {
+          mark: 'specs-btn-states',
+          style: wrapRowStyle,
+
+          $(new ToggleButton(
+            if (this.#togglePinned) 'Pinned' else 'Pin',
+            this.#togglePinned,
+            (pressed) => {
+              this.#togglePinned = pressed;
+            },
+            ButtonVariant.Outline,
+            ControlSize.Md,
+            iconCheck,
+            null,
+            false,
+            disabled
+          ))
+          $(new ButtonView(
+            'Saving...',
+            null,
+            ButtonVariant.Outline,
+            ControlSize.Md,
+            null,
+            null,
+            false,
+            true,
+            disabled
+          ))
+          $(new ButtonView(
+            'Disabled',
+            null,
+            ButtonVariant.Solid,
+            ControlSize.Md,
+            null,
+            null,
+            false,
+            false,
+            true
+          ))
+        };
+      },
+      [],
+      () => `ToggleButton('Pinned', pressed, onToggle)\nButtonView('Saving...', null, ButtonVariant.Outline, ControlSize.Md, null, null, false, true)\nButtonView('Disabled', null, ButtonVariant.Solid, ControlSize.Md, null, null, false, false, true)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Toggle, Loading, and Disabled Buttons'
+    );
+
+    let groupStory = specimenStory(
+      (ctx) => {
         let disabled = ctx.isDisabled();
         let groupItems: Array<ButtonGroupItem> = [
           {
@@ -513,122 +651,41 @@ export class ControlsComponentPage extends View {
           },
 
           Box {
+            mark: 'specs-segmented-row',
             style: wrapRowStyle,
 
-            $(new ButtonView(
-              'Solid',
+            $(new SegmentedControl(
+              segmentModeOptions,
+              this.#segmentView,
+              [],
+              false,
+              (val) => {
+                this.#segmentView = val;
+              },
               null,
-              ButtonVariant.Solid,
               ControlSize.Md,
-              iconPlus,
-              null,
-              false,
-              false,
-              disabled
+              disabled,
+              'View mode'
             ))
-            $(new ButtonView(
-              'Subtle',
-              null,
-              ButtonVariant.Subtle,
-              ControlSize.Md,
-              null,
-              null,
-              false,
-              false,
-              disabled
-            ))
-            $(new ButtonView(
-              'Outline',
-              null,
-              ButtonVariant.Outline,
-              ControlSize.Md,
-              null,
-              null,
-              false,
-              false,
-              disabled
-            ))
-            $(new ButtonView(
-              'Ghost',
-              null,
-              ButtonVariant.Ghost,
-              ControlSize.Md,
-              null,
-              null,
-              false,
-              false,
-              disabled
-            ))
-            $(new ButtonView(
-              'Danger',
-              null,
-              ButtonVariant.Danger,
-              ControlSize.Md,
-              iconTrash,
-              null,
-              false,
-              false,
-              disabled
-            ))
-            $(new ButtonView(
-              'Saving...',
-              null,
-              ButtonVariant.Outline,
-              ControlSize.Md,
-              null,
-              null,
-              false,
+            $(new SegmentedControl(
+              segmentFormatOptions,
+              '',
+              this.#segmentFormats,
               true,
-              disabled
-            ))
-            $(new ButtonView(
-              'Disabled',
               null,
-              ButtonVariant.Solid,
+              (vals) => {
+                this.#segmentFormats = vals;
+              },
               ControlSize.Md,
-              null,
-              null,
-              false,
-              false,
-              true
+              disabled,
+              'Text formatting'
             ))
+            Text($(`mode=${this.#segmentView}`)) { style: monoReadoutStyle }
           }
           Box {
+            mark: 'specs-btn-group-row',
             style: wrapRowStyle,
 
-            $(new ButtonView(
-              'Small',
-              null,
-              ButtonVariant.Outline,
-              ControlSize.Sm,
-              null,
-              null,
-              false,
-              false,
-              disabled
-            ))
-            $(new ButtonView(
-              'Medium',
-              null,
-              ButtonVariant.Outline,
-              ControlSize.Md,
-              null,
-              null,
-              false,
-              false,
-              disabled
-            ))
-            $(new ButtonView(
-              'Large',
-              null,
-              ButtonVariant.Outline,
-              ControlSize.Lg,
-              null,
-              null,
-              false,
-              false,
-              disabled
-            ))
             $(new ButtonGroup(
               groupItems,
               Orientation.Horizontal,
@@ -637,15 +694,17 @@ export class ControlsComponentPage extends View {
               disabled,
               'Document actions'
             ))
-            Text(`group=${this.#groupAction}`) { style: monoReadoutStyle }
+            Text($(`group=${this.#groupAction}`)) { style: monoReadoutStyle }
           }
         };
       },
       [],
-      () => `ButtonGroup(items, Orientation.Horizontal, ButtonVariant.Outline, ControlSize.Md)`,
+      () => `SegmentedControl(modeOptions, '${this.#segmentView}', [], false, onSelect)\nSegmentedControl(formatOptions, '', selectedFormats, true, null, onMulti)\nButtonGroup(items, Orientation.Horizontal, ButtonVariant.Outline, ControlSize.Md)`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'SegmentedControl & ButtonGroup'
     );
 
     return @ui Box {
@@ -657,105 +716,82 @@ export class ControlsComponentPage extends View {
         this.#meta.summary,
         'Buttons'
       ))
-      $(playStory)
-      $(matrixStory)
+      $(catalogSection(
+        'overview',
+        'Overview',
+        'Use ButtonView for primary actions, destructive confirmations, and toolbar triggers.',
+        overviewStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'variants',
+        'Variants',
+        'Five semantic variants balance emphasis from primary solid calls to subtle inline actions.',
+        variantsStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'sizes',
+        'Sizes',
+        'ControlSize presets match companion text inputs and select triggers at each density scale.',
+        sizesStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'states',
+        'Toggle & Loading States',
+        'ToggleButton tracks pressed state, while loading spinners preserve button width without layout jitter.',
+        statesStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'groups',
+        'SegmentedControl & ButtonGroup',
+        'Pair exclusive or multi-select SegmentedControl pills with joined ButtonGroup toolbars.',
+        groupStory,
+        this.#toc
+      ))
     };
   }
 
   #renderInputPage(): TemplateInstance {
-    let playStory = new Story(
-      'TextInput & SearchInput',
-      'Single-line text fields with leading icons, clearable action, password masking, and validation states.',
-      (ctx: StoryContext) => {
-        let disabled = ctx.isDisabled();
+    let overviewStory = specimenStory(
+      (ctx) => {
         let size = parseControlSize(this.#inputSize);
+        let disabled = ctx.isDisabled();
         return @ui Box {
           style: Style {
             width: full,
             axis: Axis.Column,
             align: Align.Start,
-            gap: 12.0
+            gap: 10.0
           },
 
-          Box {
-            style: wrapRowStyle,
-
-            $(wrapFieldBox(
-              240.0,
-              new TextInputView(
-                untrack(() => this.#inputText),
-                'Package name...',
-                (v) => {
-                  this.#inputText = v;
-                },
-                null,
-                null,
-                null,
-                size,
-                iconEdit,
-                null,
-                null,
-                null,
-                this.#inputClearable,
-                false,
-                this.#inputInvalid,
-                false,
-                disabled,
-                'Package name'
-              )
-            ))
-            $(wrapFieldBox(
-              220.0,
-              new SearchInput(
-                untrack(() => this.#searchQuery),
-                'Filter components...',
-                (v) => {
-                  this.#searchQuery = v;
-                },
-                null,
-                () => {
-                  this.#searchQuery = '';
-                  this.#searchClears += 1;
-                },
-                size,
-                disabled,
-                false,
-                false,
-                'Component filter'
-              )
-            ))
-            $(wrapFieldBox(
-              200.0,
-              new TextInputView(
-                untrack(() => this.#secretText),
-                'API token...',
-                (v) => {
-                  this.#secretText = v;
-                },
-                null,
-                null,
-                null,
-                size,
-                null,
-                null,
-                null,
-                null,
-                false,
-                true,
-                false,
-                false,
-                disabled,
-                'Secret token'
-              )
-            ))
-          }
-          Box {
-            style: wrapRowStyle,
-
-            Text(
-              $(`value="${this.#inputText}" · search="${this.#searchQuery}" · clears=${this.#searchClears}`)
-            ) { style: monoReadoutStyle }
-          }
+          $(wrapFieldBox(
+            280.0,
+            new TextInputView(
+              untrack(() => this.#inputText),
+              'Package name...',
+              (v) => {
+                this.#inputText = v;
+              },
+              null,
+              null,
+              null,
+              size,
+              iconEdit,
+              null,
+              null,
+              null,
+              this.#inputClearable,
+              false,
+              this.#inputInvalid,
+              false,
+              disabled,
+              'Package name'
+            )
+          ))
+          Text($(`value="${this.#inputText}"`)) { style: monoReadoutStyle }
         };
       },
       [
@@ -785,22 +821,25 @@ export class ControlsComponentPage extends View {
           }
         )
       ],
-      () => `TextInputView('${this.#inputText}', 'Package name...', onChange, null, null, null, ControlSize.${this.#inputSize})\nSearchInput('${this.#searchQuery}', 'Filter components...')`,
+      () => `TextInputView(\n  '${this.#inputText}',\n  'Package name...',\n  (v) => value = v,\n  null, null, null,\n  ControlSize.${controlSizeCodeName(
+        this.#inputSize
+      )},\n  iconEdit\n)`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Basic TextInput'
     );
 
-    let stateStory = new Story(
-      'Input Sizes & States',
-      'Sm, Md, and Lg heights paired with Readonly, Invalid, and Disabled states.',
-      (ctx: StoryContext) => {
+    let sizesStory = specimenStory(
+      (ctx) => {
         let disabled = ctx.isDisabled();
         return @ui Box {
+          mark: 'specs-input-sizes',
           style: wrapRowStyle,
 
           $(wrapFieldBox(
-            170.0,
+            180.0,
             new TextInputView(
               'Small (Sm)',
               '',
@@ -822,60 +861,38 @@ export class ControlsComponentPage extends View {
             )
           ))
           $(wrapFieldBox(
-            170.0,
+            180.0,
             new TextInputView(
-              'Readonly',
+              'Medium (Md)',
               '',
               null,
               null,
               null,
               null,
               ControlSize.Md,
-              null,
+              iconSearch,
               null,
               null,
               null,
               false,
               false,
               false,
-              true,
+              false,
               disabled,
-              'Readonly input'
+              'Medium input'
             )
           ))
           $(wrapFieldBox(
-            170.0,
+            180.0,
             new TextInputView(
-              'Invalid',
-              '',
-              null,
-              null,
-              null,
-              null,
-              ControlSize.Md,
-              null,
-              null,
-              null,
-              null,
-              false,
-              false,
-              true,
-              false,
-              disabled,
-              'Invalid input'
-            )
-          ))
-          $(wrapFieldBox(
-            170.0,
-            new TextInputView(
-              'Disabled',
+              'Large (Lg)',
               '',
               null,
               null,
               null,
               null,
               ControlSize.Lg,
-              null,
+              iconSearch,
               null,
               null,
               null,
@@ -883,17 +900,177 @@ export class ControlsComponentPage extends View {
               false,
               false,
               false,
-              true,
-              'Disabled input'
+              disabled,
+              'Large input'
             )
           ))
         };
       },
       [],
-      () => `TextInputView('Invalid', '', null, null, null, null, ControlSize.Md, null, null, null, null, false, false, true)`,
+      () => `TextInputView('Small (Sm)', '', null, null, null, null, ControlSize.Sm)\nTextInputView('Medium (Md)', '', null, null, null, null, ControlSize.Md)\nTextInputView('Large (Lg)', '', null, null, null, null, ControlSize.Lg)`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Input Sizes'
+    );
+
+    let addonsStory = specimenStory(
+      (ctx) => {
+        let disabled = ctx.isDisabled();
+        return @ui Box {
+          mark: 'specs-input-addons',
+          style: wrapRowStyle,
+
+          $(wrapFieldBox(
+            230.0,
+            new TextInputView(
+              untrack(() => this.#secretText),
+              'API token...',
+              (v) => {
+                this.#secretText = v;
+              },
+              null,
+              null,
+              null,
+              ControlSize.Md,
+              null,
+              null,
+              null,
+              null,
+              false,
+              true,
+              false,
+              false,
+              disabled,
+              'Secret token'
+            )
+          ))
+          $(wrapFieldBox(
+            230.0,
+            new TextInputView(
+              'docs/guide',
+              'Slug...',
+              null,
+              null,
+              null,
+              null,
+              ControlSize.Md,
+              null,
+              null,
+              @ui Text('https://') { style: captionTextStyle },
+              @ui Text('.dev') { style: captionTextStyle },
+              false,
+              false,
+              false,
+              false,
+              disabled,
+              'URL slug input'
+            )
+          ))
+        };
+      },
+      [],
+      () => `TextInputView(token, 'API token...', onChange, ..., secret: true)\nTextInputView('docs/guide', 'Slug...', null, ..., prefix: 'https://', suffix: '.dev')`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Secret Toggle & Prefix/Suffix'
+    );
+
+    let searchStatesStory = specimenStory(
+      (ctx) => {
+        let disabled = ctx.isDisabled();
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Start,
+            gap: 10.0
+          },
+
+          Box {
+            mark: 'specs-search-states',
+            style: wrapRowStyle,
+
+            $(wrapFieldBox(
+              220.0,
+              new SearchInput(
+                untrack(() => this.#searchQuery),
+                'Filter components...',
+                (v) => {
+                  this.#searchQuery = v;
+                },
+                null,
+                () => {
+                  this.#searchQuery = '';
+                  this.#searchClears += 1;
+                },
+                ControlSize.Md,
+                disabled,
+                false,
+                false,
+                'Component filter'
+              )
+            ))
+            $(wrapFieldBox(
+              170.0,
+              new TextInputView(
+                'Readonly',
+                '',
+                null,
+                null,
+                null,
+                null,
+                ControlSize.Md,
+                null,
+                null,
+                null,
+                null,
+                false,
+                false,
+                false,
+                true,
+                disabled,
+                'Readonly input'
+              )
+            ))
+            $(wrapFieldBox(
+              170.0,
+              new TextInputView(
+                'Invalid',
+                '',
+                null,
+                null,
+                null,
+                null,
+                ControlSize.Md,
+                null,
+                null,
+                null,
+                null,
+                false,
+                false,
+                true,
+                false,
+                disabled,
+                'Invalid input'
+              )
+            ))
+          }
+          Text(
+            $(`search="${this.#searchQuery}" · clears=${this.#searchClears}`)
+          ) { style: monoReadoutStyle }
+        };
+      },
+      [],
+      () => `SearchInput('${this.#searchQuery}', 'Filter components...', onChange, null, onClear)\nTextInputView('Readonly', '', null, ..., readOnly: true)\nTextInputView('Invalid', '', null, ..., invalid: true)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'SearchInput & Field States'
     );
 
     return @ui Box {
@@ -903,112 +1080,71 @@ export class ControlsComponentPage extends View {
         'COMPONENTS · CONTROLS & FORMS',
         this.#meta.title,
         this.#meta.summary,
-        'Inputs'
+        'Text Fields'
       ))
-      $(playStory)
-      $(stateStory)
+      $(catalogSection(
+        'overview',
+        'Overview',
+        'Single-line text input with optional clear button, validation state, and leading icon.',
+        overviewStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'sizes',
+        'Sizes',
+        'Small, medium, and large field heights align cleanly alongside buttons and selects.',
+        sizesStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'addons',
+        'Secret Reveal & Affixes',
+        'Password fields add a visibility toggle, while prefix and suffix labels sit inline inside the border.',
+        addonsStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'search-states',
+        'SearchInput & States',
+        'SearchInput wires clear-on-click and searchbox semantics, paired with readonly and invalid states.',
+        searchStatesStory,
+        this.#toc
+      ))
     };
   }
 
   #renderNumberTextAreaPage(): TemplateInstance {
-    let playStory = new Story(
-      'NumberInput & TextArea',
-      'Bounded numeric stepper buttons with Pointer cursor isolation and multi-line auto-indent TextArea.',
-      (ctx: StoryContext) => {
-        let disabled = ctx.isDisabled();
+    let overviewStory = specimenStory(
+      (ctx) => {
         let size = parseControlSize(this.#numSize);
+        let disabled = ctx.isDisabled();
         let prec = this.#numPrecision as i32;
         return @ui Box {
-          style: Style {
-            width: full,
-            axis: Axis.Column,
-            align: Align.Start,
-            gap: 12.0
-          },
+          mark: 'specs-number-primary',
+          style: wrapRowStyle,
 
-          Box {
-            style: wrapRowStyle,
-
-            $(wrapFieldBox(
-              140.0,
-              new NumberInputView(
-                untrack(() => this.#numValue),
-                some(0.0),
-                some(100.0),
-                this.#numStep,
-                prec,
-                '0..100',
-                (v) => {
-                  this.#numValue = v;
-                },
-                null,
-                size,
-                disabled,
-                false,
-                false,
-                'Bounded count'
-              )
-            ))
-            $(wrapFieldBox(
-              130.0,
-              new NumberInputView(
-                24.0,
-                some(0.0),
-                some(100.0),
-                1.0,
-                0,
-                '',
-                null,
-                null,
-                size,
-                false,
-                true,
-                false,
-                'Readonly number'
-              )
-            ))
-            $(wrapFieldBox(
-              130.0,
-              new NumberInputView(
-                120.0,
-                some(0.0),
-                some(100.0),
-                1.0,
-                0,
-                '',
-                null,
-                null,
-                size,
-                disabled,
-                false,
-                true,
-                'Invalid number'
-              )
-            ))
-            Text(
-              $(`value=${this.#numValue} (0..100)`)
-            ) { style: monoReadoutStyle }
-          }
           $(wrapFieldBox(
-            420.0,
-            new TextArea(
-              untrack(() => this.#areaText),
-              'Enter multi-line notes...',
-              4,
-              this.#areaAutoIndent,
+            180.0,
+            new NumberInputView(
+              untrack(() => this.#numValue),
+              some(0.0),
+              some(100.0),
+              this.#numStep,
+              prec,
+              '0..100',
               (v) => {
-                this.#areaText = v;
+                this.#numValue = v;
               },
               null,
               size,
               disabled,
               false,
               false,
-              'Multi-line notes'
+              'Bounded count'
             )
           ))
           Text(
-            $(`chars=${this.#areaText.utf8.length}`)
+            $(`value=${this.#numValue} (0..100)`)
           ) { style: monoReadoutStyle }
         };
       },
@@ -1033,19 +1169,149 @@ export class ControlsComponentPage extends View {
             this.#numStep = v;
           }
         ),
+        new SliderKnob(
+          'precision',
+          'Decimals',
+          0.0,
+          2.0,
+          1.0,
+          () => this.#numPrecision,
+          (v) => {
+            this.#numPrecision = v;
+          }
+        )
+      ],
+      () => `NumberInputView(${this.#numValue}, some(0.0), some(100.0), ${this.#numStep}, ${this.#numPrecision as i32})`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'NumberInput Stepper'
+    );
+
+    let statesStory = specimenStory(
+      (ctx) => {
+        let disabled = ctx.isDisabled();
+        return @ui Box {
+          mark: 'specs-number-states',
+          style: wrapRowStyle,
+
+          $(wrapFieldBox(
+            140.0,
+            new NumberInputView(
+              24.0,
+              some(0.0),
+              some(100.0),
+              1.0,
+              0,
+              '',
+              null,
+              null,
+              ControlSize.Md,
+              false,
+              true,
+              false,
+              'Readonly number'
+            )
+          ))
+          $(wrapFieldBox(
+            140.0,
+            new NumberInputView(
+              120.0,
+              some(0.0),
+              some(100.0),
+              1.0,
+              0,
+              '',
+              null,
+              null,
+              ControlSize.Md,
+              disabled,
+              false,
+              true,
+              'Invalid number'
+            )
+          ))
+          $(wrapFieldBox(
+            140.0,
+            new NumberInputView(
+              10.0,
+              some(0.0),
+              some(100.0),
+              1.0,
+              0,
+              '',
+              null,
+              null,
+              ControlSize.Md,
+              true,
+              false,
+              false,
+              'Disabled number'
+            )
+          ))
+        };
+      },
+      [],
+      () => `NumberInputView(24.0, some(0.0), some(100.0), 1.0, 0, '', null, null, ControlSize.Md, false, true)\nNumberInputView(120.0, some(0.0), some(100.0), 1.0, 0, '', null, null, ControlSize.Md, false, false, true)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'NumberInput States'
+    );
+
+    let textAreaStory = specimenStory(
+      (ctx) => {
+        let size = parseControlSize(this.#numSize);
+        let disabled = ctx.isDisabled();
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Start,
+            gap: 8.0
+          },
+
+          $(wrapFieldBox(
+            440.0,
+            new TextArea(
+              untrack(() => this.#areaText),
+              'Enter multi-line notes...',
+              4,
+              this.#areaAutoIndent,
+              (v) => {
+                this.#areaText = v;
+              },
+              null,
+              size,
+              disabled,
+              false,
+              false,
+              'Multi-line notes'
+            )
+          ))
+          Text(
+            $(`chars=${this.#areaText.utf8.length}`)
+          ) { style: monoReadoutStyle }
+        };
+      },
+      [
         new SwitchKnob(
           'indent',
-          'Auto Indent',
+          'Auto-Indent',
           () => this.#areaAutoIndent,
           (v) => {
             this.#areaAutoIndent = v;
           }
         )
       ],
-      () => `NumberInputView(${this.#numValue}, some(0.0), some(100.0), ${this.#numStep})\nTextArea(text, 'Enter multi-line notes...', 4, ${this.#areaAutoIndent})`,
+      () => `TextArea(\n  initialNotes,\n  'Enter multi-line notes...',\n  4,\n  ${this.#areaAutoIndent},\n  (v) => notes = v\n)`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Auto-Sizing TextArea'
     );
 
     return @ui Box {
@@ -1057,31 +1323,49 @@ export class ControlsComponentPage extends View {
         this.#meta.summary,
         'Numeric & Multi-line'
       ))
-      $(playStory)
+      $(catalogSection(
+        'overview',
+        'NumberInput Overview',
+        'Bounded numeric field with pointer stepper buttons, configurable step increments, and decimal precision.',
+        overviewStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'states',
+        'NumberInput States',
+        'Readonly, invalid, and disabled variations preserve clear visual boundaries around stepper controls.',
+        statesStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'textarea',
+        'Auto-Sizing TextArea',
+        'Multi-line editor with configurable initial rows, optional newline auto-indentation, and editable semantics.',
+        textAreaStory,
+        this.#toc
+      ))
     };
   }
 
   #renderSelectionPage(): TemplateInstance {
-    let playStory = new Story(
-      'Checkbox, Switch & RadioGroup',
-      'Tri-state checkboxes, smooth toggle switches, and keyboard-roving RadioGroup options.',
-      (ctx: StoryContext) => {
-        let disabled = ctx.isDisabled();
+    let overviewStory = specimenStory(
+      (ctx) => {
         let size = parseControlSize(this.#selSize);
-        let orient = if (this.#radioHoriz) Orientation.Horizontal else Orientation.Vertical;
+        let disabled = ctx.isDisabled();
         return @ui Box {
           style: Style {
             width: full,
             axis: Axis.Column,
-            align: Align.Start,
-            gap: 14.0
+            align: Align.Stretch,
+            gap: 10.0
           },
 
           Box {
+            mark: 'specs-selection-primary',
             style: wrapRowStyle,
 
             $(new Checkbox(
-              this.#cbStrict,
+              untrack(() => this.#cbStrict),
               false,
               'Enable strict checks',
               (c) => {
@@ -1090,32 +1374,8 @@ export class ControlsComponentPage extends View {
               size,
               disabled
             ))
-            $(new Checkbox(
-              false,
-              this.#cbMixed,
-              'Partial selection',
-              (c) => {
-                this.#cbMixed = !c && false;
-              },
-              size,
-              disabled
-            ))
-            $(new Checkbox(
-              false,
-              false,
-              'Invalid choice',
-              null,
-              size,
-              disabled,
-              true
-            ))
-            $(new Checkbox(false, false, 'Disabled', null, size, true))
-          }
-          Box {
-            style: wrapRowStyle,
-
             $(new Switch(
-              this.#swAutoSave,
+              untrack(() => this.#swAutoSave),
               'Auto-save changes',
               (on) => {
                 this.#swAutoSave = on;
@@ -1123,31 +1383,9 @@ export class ControlsComponentPage extends View {
               size,
               disabled
             ))
-            $(new Switch(
-              this.#swTelemetry,
-              'Diagnostics stream',
-              (on) => {
-                this.#swTelemetry = on;
-              },
-              size,
-              disabled
-            ))
-            $(new Switch(true, 'Disabled On', null, size, true))
           }
-          $(new RadioGroup(
-            radioChannelOptions,
-            this.#radioChannel,
-            orient,
-            (val) => {
-              this.#radioChannel = val;
-            },
-            size,
-            disabled,
-            false,
-            'Release channel'
-          ))
           Text(
-            `strict=${this.#cbStrict} · autoSave=${this.#swAutoSave} · channel=${this.#radioChannel}`
+            $(`strict=${this.#cbStrict} · autoSave=${this.#swAutoSave}`)
           ) { style: monoReadoutStyle }
         };
       },
@@ -1160,20 +1398,134 @@ export class ControlsComponentPage extends View {
           (v) => {
             this.#selSize = v;
           }
-        ),
+        )
+      ],
+      () => `Checkbox(${this.#cbStrict}, false, 'Enable strict checks', onChange)\nSwitch(${this.#swAutoSave}, 'Auto-save changes', onToggle)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Checkbox & Switch Overview'
+    );
+
+    let checkboxStatesStory = specimenStory(
+      (ctx) => {
+        let size = parseControlSize(this.#selSize);
+        let disabled = ctx.isDisabled();
+        return @ui Box {
+          mark: 'specs-checkbox-states',
+          style: wrapRowStyle,
+
+          $(new Checkbox(true, false, 'Checked', null, size, disabled))
+          $(new Checkbox(
+            false,
+            this.#cbMixed,
+            'Partial selection',
+            (c) => {
+              this.#cbMixed = !c && false;
+            },
+            size,
+            disabled
+          ))
+          $(new Checkbox(
+            false,
+            false,
+            'Invalid choice',
+            null,
+            size,
+            disabled,
+            true
+          ))
+          $(new Checkbox(false, false, 'Disabled', null, size, true))
+        };
+      },
+      [],
+      () => `Checkbox(true, false, 'Checked')\nCheckbox(false, true, 'Partial selection')\nCheckbox(false, false, 'Invalid choice', null, ControlSize.Md, false, true)\nCheckbox(false, false, 'Disabled', null, ControlSize.Md, true)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Checkbox States'
+    );
+
+    let switchSizesStory = specimenStory(
+      (ctx) => {
+        let disabled = ctx.isDisabled();
+        return @ui Box {
+          mark: 'specs-switch-sizes',
+          style: wrapRowStyle,
+
+          $(new Switch(true, 'Small', null, ControlSize.Sm, disabled))
+          $(new Switch(
+            this.#swTelemetry,
+            'Diagnostics stream',
+            (on) => {
+              this.#swTelemetry = on;
+            },
+            ControlSize.Md,
+            disabled
+          ))
+          $(new Switch(true, 'Large', null, ControlSize.Lg, disabled))
+          $(new Switch(true, 'Disabled On', null, ControlSize.Md, true))
+        };
+      },
+      [],
+      () => `Switch(true, 'Small', null, ControlSize.Sm)\nSwitch(telemetry, 'Diagnostics stream', onToggle, ControlSize.Md)\nSwitch(true, 'Large', null, ControlSize.Lg)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Switch Sizes'
+    );
+
+    let radioStory = specimenStory(
+      (ctx) => {
+        let size = parseControlSize(this.#selSize);
+        let orient = if (this.#radioHoriz) {
+          Orientation.Horizontal;
+        } else {
+          Orientation.Vertical;
+        };
+        let disabled = ctx.isDisabled();
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Start,
+            gap: 10.0
+          },
+
+          $(new RadioGroup(
+            radioChannelOptions,
+            this.#radioChannel,
+            orient,
+            (val) => {
+              this.#radioChannel = val;
+            },
+            size,
+            disabled,
+            false,
+            'Release channel'
+          ))
+          Text($(`channel=${this.#radioChannel}`)) { style: monoReadoutStyle }
+        };
+      },
+      [
         new SwitchKnob(
           'horiz',
-          'Horizontal Radio',
+          'Horizontal RadioGroup',
           () => this.#radioHoriz,
           (v) => {
             this.#radioHoriz = v;
           }
         )
       ],
-      () => `Checkbox(checked, mixed, 'Label')\nSwitch(on, 'Auto-save')\nRadioGroup(options, '${this.#radioChannel}')`,
+      () => `RadioGroup(channelOptions, '${this.#radioChannel}', Orientation.${if (this.#radioHoriz) 'Horizontal' else 'Vertical'}, onSelect)`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'RadioGroup Selection'
     );
 
     return @ui Box {
@@ -1185,85 +1537,69 @@ export class ControlsComponentPage extends View {
         this.#meta.summary,
         'Selection'
       ))
-      $(playStory)
+      $(catalogSection(
+        'overview',
+        'Overview',
+        'Primary binary controls for boolean settings and immediate preference toggles.',
+        overviewStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'checkbox-states',
+        'Checkbox States',
+        'Checked, indeterminate tri-state, invalid, and disabled states for multi-item selection lists.',
+        checkboxStatesStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'switches',
+        'Switch Sizes',
+        'Three track sizes align switches inside compact toolbars, settings rows, or spacious cards.',
+        switchSizesStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'radio-group',
+        'RadioGroup',
+        'Mutually exclusive choice lists supporting vertical stacks, horizontal rows, and per-option disabling.',
+        radioStory,
+        this.#toc
+      ))
     };
   }
 
   #renderSelectPage(): TemplateInstance {
-    let playStory = new Story(
-      'Select & Combobox',
-      'Grouped dropdown Select popups and filterable Combobox menus with typeahead and keyboard navigation.',
-      (ctx: StoryContext) => {
-        let disabled = ctx.isDisabled();
+    let overviewStory = specimenStory(
+      (ctx) => {
         let size = parseControlSize(this.#selectSize);
+        let disabled = ctx.isDisabled();
         let theme = this.#themeSignal();
         return @ui Box {
           style: Style {
             width: full,
             axis: Axis.Column,
             align: Align.Start,
-            gap: 12.0
+            gap: 10.0
           },
 
-          Box {
-            style: wrapRowStyle,
-
-            $(wrapFieldBox(
-              220.0,
-              new Select(
-                selectLanguageOptions,
-                this.#selectedLang,
-                'Pick language...',
-                (v) => {
-                  this.#selectedLang = v;
-                },
-                size,
-                disabled,
-                this.#selectInvalid,
-                'Target language',
-                null,
-                theme
-              )
-            ))
-            $(wrapFieldBox(
-              240.0,
-              new Combobox(
-                comboboxRegionOptions,
-                this.#selectedRegion,
-                'Filter deployment regions...',
-                (v) => {
-                  this.#selectedRegion = v;
-                },
-                (q) => {
-                  this.#comboQuery = q;
-                },
-                size,
-                disabled,
-                this.#selectInvalid,
-                'Deployment region',
-                null,
-                theme
-              )
-            ))
-            $(wrapFieldBox(
-              180.0,
-              new Select(
-                selectLanguageOptions,
-                'rust',
-                'Disabled',
-                null,
-                size,
-                true,
-                false,
-                'Disabled select',
-                null,
-                theme
-              )
-            ))
-          }
-          Text(
-            `lang=${this.#selectedLang} · region=${this.#selectedRegion} · query="${this.#comboQuery}"`
-          ) { style: monoReadoutStyle }
+          $(wrapFieldBox(
+            240.0,
+            new Select(
+              selectLanguageOptions,
+              this.#selectedLang,
+              'Pick language...',
+              (v) => {
+                this.#selectedLang = v;
+              },
+              size,
+              disabled,
+              this.#selectInvalid,
+              'Target language',
+              null,
+              theme
+            )
+          ))
+          Text($(`lang=${this.#selectedLang}`)) { style: monoReadoutStyle }
         };
       },
       [
@@ -1285,10 +1621,125 @@ export class ControlsComponentPage extends View {
           }
         )
       ],
-      () => `Select(options, '${this.#selectedLang}', 'Pick language...')\nCombobox(regions, '${this.#selectedRegion}', 'Filter...')`,
+      () => `Select(\n  languageOptions,\n  '${this.#selectedLang}',\n  'Pick language...',\n  (v) => selected = v,\n  ControlSize.${controlSizeCodeName(
+        this.#selectSize
+      )}\n)`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Select Menu'
+    );
+
+    let comboboxStory = specimenStory(
+      (ctx) => {
+        let size = parseControlSize(this.#selectSize);
+        let disabled = ctx.isDisabled();
+        let theme = this.#themeSignal();
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Start,
+            gap: 10.0
+          },
+
+          $(wrapFieldBox(
+            260.0,
+            new Combobox(
+              comboboxRegionOptions,
+              this.#selectedRegion,
+              'Filter deployment regions...',
+              (v) => {
+                this.#selectedRegion = v;
+              },
+              (q) => {
+                this.#comboQuery = q;
+              },
+              size,
+              disabled,
+              false,
+              'Deployment region',
+              null,
+              theme
+            )
+          ))
+          Text(
+            $(`region=${this.#selectedRegion} · query="${this.#comboQuery}"`)
+          ) { style: monoReadoutStyle }
+        };
+      },
+      [],
+      () => `Combobox(regionOptions, '${this.#selectedRegion}', 'Filter deployment regions...', onSelect, onQuery)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Filterable Combobox'
+    );
+
+    let statesStory = specimenStory(
+      (ctx) => {
+        let disabled = ctx.isDisabled();
+        let theme = this.#themeSignal();
+        return @ui Box {
+          mark: 'specs-select-states',
+          style: wrapRowStyle,
+
+          $(wrapFieldBox(
+            180.0,
+            new Select(
+              selectLanguageOptions,
+              'zena',
+              'Small',
+              null,
+              ControlSize.Sm,
+              disabled,
+              false,
+              'Small select',
+              null,
+              theme
+            )
+          ))
+          $(wrapFieldBox(
+            180.0,
+            new Select(
+              selectLanguageOptions,
+              'ts',
+              'Invalid',
+              null,
+              ControlSize.Md,
+              disabled,
+              true,
+              'Invalid select',
+              null,
+              theme
+            )
+          ))
+          $(wrapFieldBox(
+            180.0,
+            new Select(
+              selectLanguageOptions,
+              'rust',
+              'Disabled',
+              null,
+              ControlSize.Md,
+              true,
+              false,
+              'Disabled select',
+              null,
+              theme
+            )
+          ))
+        };
+      },
+      [],
+      () => `Select(options, 'zena', 'Small', null, ControlSize.Sm)\nSelect(options, 'ts', 'Invalid', null, ControlSize.Md, false, true)\nSelect(options, 'rust', 'Disabled', null, ControlSize.Md, true)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Select Sizes & States'
     );
 
     return @ui Box {
@@ -1300,122 +1751,68 @@ export class ControlsComponentPage extends View {
         this.#meta.summary,
         'Dropdowns'
       ))
-      $(playStory)
+      $(catalogSection(
+        'overview',
+        'Select Overview',
+        'Themed dropdown trigger opening an anchored keyboard-navigable listbox.',
+        overviewStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'combobox',
+        'Filterable Combobox',
+        'Typeahead Combobox narrows large option sets as the user types.',
+        comboboxStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'states',
+        'Sizes & States',
+        'Compact triggers, invalid error outlines, and disabled readouts.',
+        statesStory,
+        this.#toc
+      ))
     };
   }
 
   #renderSliderPage(): TemplateInstance {
-    let playStory = new Story(
-      'Slider, ProgressBar & Spinner',
-      'Continuous and dual-thumb range sliders paired with semantic determinate/indeterminate ProgressBars and Spinners.',
-      (ctx: StoryContext) => {
+    let overviewStory = specimenStory(
+      (ctx) => {
         let disabled = ctx.isDisabled();
-        let tone = parseProgressTone(this.#progressTone);
         return @ui Box {
           style: Style {
             width: full,
             axis: Axis.Column,
-            align: Align.Stretch,
-            gap: 14.0
+            align: Align.Start,
+            gap: 10.0
           },
 
-          Box {
-            style: wrapRowStyle,
-
-            $(wrapFieldBox(
-              260.0,
-              @ui Slider(
-                untrack(() => this.#sliderVal),
-                0.0,
-                100.0,
-                false,
-                0.0,
-                100.0,
-                1.0,
-                0,
-                this.#sliderTicks,
-                5,
-                true,
-                'Opacity %',
-                (v) => {
-                  this.#sliderVal = v;
-                },
-                null,
-                null,
-                null,
-                ControlSize.Md,
-                disabled
-              ) { value: $(this.#sliderVal) }
-            ))
-            $(wrapFieldBox(
-              260.0,
-              new Slider(
-                0.0,
-                untrack(() => this.#rangeLo),
-                untrack(() => this.#rangeHi),
-                true,
-                0.0,
-                100.0,
-                5.0,
-                0,
-                this.#sliderTicks,
-                5,
-                true,
-                'Throughput Window',
-                null,
-                null,
-                (lo, hi) => {
-                  this.#rangeLo = lo;
-                  this.#rangeHi = hi;
-                },
-                null,
-                ControlSize.Md,
-                disabled
-              )
-            ))
-          }
-          Box {
-            style: wrapRowStyle,
-
-            $(wrapFieldBox(
-              220.0,
-              @ui ProgressBar(
-                untrack(() => this.#sliderVal as f32),
-                0.0,
-                100.0,
-                false,
-                ControlSize.Md,
-                tone,
-                'Build Completion',
-                true
-              ) { value: $(this.#sliderVal as f32) }
-            ))
-            $(wrapFieldBox(
-              180.0,
-              new ProgressBar(
-                0.0,
-                0.0,
-                100.0,
-                true,
-                ControlSize.Md,
-                ProgressTone.Accent,
-                'Syncing Artifacts',
-                false
-              )
-            ))
-            Box {
-              style: Style {
-                axis: Axis.Row,
-                align: Align.Center,
-                gap: 10.0,
-                shrink: 0.0
+          $(wrapFieldBox(
+            320.0,
+            new Slider(
+              untrack(() => this.#sliderVal),
+              0.0,
+              0.0,
+              false,
+              0.0,
+              100.0,
+              1.0,
+              0,
+              this.#sliderTicks,
+              5,
+              true,
+              'Opacity %',
+              (v) => {
+                this.#sliderVal = v;
               },
-
-              $(new Spinner(ControlSize.Sm, 'Small spinner'))
-              $(new Spinner(ControlSize.Md, 'Medium spinner'))
-              $(new Spinner(ControlSize.Lg, 'Large spinner'))
-            }
-          }
+              null,
+              null,
+              null,
+              ControlSize.Md,
+              disabled
+            )
+          ))
+          Text($(`val=${this.#sliderVal}`)) { style: monoReadoutStyle }
         };
       },
       [
@@ -1437,7 +1834,125 @@ export class ControlsComponentPage extends View {
           (v) => {
             this.#sliderTicks = v;
           }
-        ),
+        )
+      ],
+      () => `Slider(\n  ${this.#sliderVal},\n  0.0, 0.0, false,\n  0.0, 100.0, 1.0, 0,\n  showTicks: ${this.#sliderTicks}\n)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Continuous Slider'
+    );
+
+    let rangeStory = specimenStory(
+      (ctx) => {
+        let disabled = ctx.isDisabled();
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Start,
+            gap: 10.0
+          },
+
+          $(wrapFieldBox(
+            320.0,
+            new Slider(
+              0.0,
+              untrack(() => this.#rangeLo),
+              untrack(() => this.#rangeHi),
+              true,
+              0.0,
+              100.0,
+              5.0,
+              0,
+              this.#sliderTicks,
+              5,
+              true,
+              'Throughput Window',
+              null,
+              null,
+              (lo, hi) => {
+                this.#rangeLo = lo;
+                this.#rangeHi = hi;
+              },
+              null,
+              ControlSize.Md,
+              disabled
+            )
+          ))
+          Text(
+            $(`range=${this.#rangeLo}..${this.#rangeHi}`)
+          ) { style: monoReadoutStyle }
+        };
+      },
+      [],
+      () => `Slider(0.0, ${this.#rangeLo}, ${this.#rangeHi}, true, 0.0, 100.0, 5.0)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Dual-Handle Range Slider'
+    );
+
+    let progressStory = specimenStory(
+      (_ctx) => {
+        let tone = parseProgressTone(this.#progressTone);
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Start,
+            gap: 14.0
+          },
+
+          Box {
+            mark: 'specs-progress-bars',
+            style: wrapRowStyle,
+
+            $(wrapFieldBox(
+              240.0,
+              @ui ProgressBar(
+                untrack(() => this.#sliderVal as f32),
+                0.0,
+                100.0,
+                false,
+                ControlSize.Md,
+                tone,
+                'Build Completion',
+                true
+              ) { value: $(this.#sliderVal as f32) }
+            ))
+            $(wrapFieldBox(
+              200.0,
+              new ProgressBar(
+                0.0,
+                0.0,
+                100.0,
+                true,
+                ControlSize.Md,
+                ProgressTone.Accent,
+                'Syncing Artifacts',
+                false
+              )
+            ))
+          }
+          Box {
+            mark: 'specs-spinners',
+            style: Style {
+              axis: Axis.Row,
+              align: Align.Center,
+              gap: 12.0,
+              shrink: 0.0
+            },
+
+            $(new Spinner(ControlSize.Sm, 'Small spinner'))
+            $(new Spinner(ControlSize.Md, 'Medium spinner'))
+            $(new Spinner(ControlSize.Lg, 'Large spinner'))
+          }
+        };
+      },
+      [
         new SelectKnob(
           'tone',
           'Progress Tone',
@@ -1448,10 +1963,14 @@ export class ControlsComponentPage extends View {
           }
         )
       ],
-      () => `Slider(${this.#sliderVal}, 0.0, 100.0, showTicks: ${this.#sliderTicks})\nProgressBar(${this.#sliderVal}, 0.0, 100.0, ProgressTone.${this.#progressTone})`,
+      () => `ProgressBar(${this.#sliderVal}, 0.0, 100.0, false, ControlSize.Md, ProgressTone.${progressToneCodeName(
+        this.#progressTone
+      )})\nSpinner(ControlSize.Md, 'Medium spinner')`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'ProgressBar & Spinner'
     );
 
     return @ui Box {
@@ -1463,59 +1982,55 @@ export class ControlsComponentPage extends View {
         this.#meta.summary,
         'Range & Feedback'
       ))
-      $(playStory)
+      $(catalogSection(
+        'overview',
+        'Slider Overview',
+        'Discrete or continuous single-thumb Slider with optional step ticks and non-wrapping value labels.',
+        overviewStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'range',
+        'Range Slider',
+        'Dual-handle range mode tracks lower and upper bounds independently.',
+        rangeStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'progress-spinner',
+        'ProgressBar & Spinner',
+        'Determinate completion bars, indeterminate activity tracks, and animated Spinner sizes.',
+        progressStory,
+        this.#toc
+      ))
     };
   }
 
   #renderFormCodePage(): TemplateInstance {
-    let formStory = new Story(
-      'Form, Fieldset & FormField',
-      'Validated FormModel fields with required markers, helper descriptions, inline errors, and Submit/Reset actions.',
-      (ctx: StoryContext) => {
+    let model = this.#formModel;
+
+    let formStory = specimenStory(
+      (ctx) => {
         let disabled = ctx.isDisabled();
-        let model = this.#formModel;
-        return @ui Form(
-          model,
-          (m) => {
-            this.#formNameErr = m.error('workspace');
-            this.#formPortErr = m.error('port');
-            this.#formStatus = `Validated "${m.value(
-              'workspace'
-            )}" on port ${m.value('port')}`;
-          },
-          (m) => {
-            this.#formNameErr = m.error('workspace');
-            this.#formPortErr = m.error('port');
-            this.#formStatus = 'Fix highlighted validation errors';
-          },
-          (m) => {
-            this.#formNameVal = m.value('workspace');
-            this.#formPortVal = m.value('port');
-            this.#formNameErr = null;
-            this.#formPortErr = null;
-            this.#formStatus = 'Form reset to defaults';
-          },
-          disabled
-        ) {
+        return @ui Form(model) {
           Fieldset(
             'Runtime Configuration',
-            'Clear Workspace Name or enter an out-of-range port to see validation errors.',
-            FieldsetVariant.Carded,
-            disabled
+            'Validated via FormModel field rules.',
+            FieldsetVariant.Carded
           ) {
             FormField(
               'workspace',
               'Workspace Name',
               true,
-              'Minimum 3 characters.',
+              'Minimum 3 characters required.',
               null,
               model,
-              FormFieldLayout.Vertical
+              FormFieldLayout.Horizontal
             ) {
               error: $(this.#formNameErr),
 
               $(wrapFieldBox(
-                260.0,
+                220.0,
                 @ui TextInputView(
                   untrack(() => this.#formNameVal),
                   'Enter name...',
@@ -1636,16 +2151,16 @@ export class ControlsComponentPage extends View {
         };
       },
       [],
-      () => `Form(model) {\n  Fieldset('Runtime Configuration') {\n    FormField('workspace', 'Workspace Name', true) { TextInputView(...) }\n  }\n}`,
+      () => `Form(model) {\n  Fieldset('Runtime Configuration') {\n    FormField('workspace', 'Workspace Name', true) {\n      TextInputView(...)\n    }\n  }\n}`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Validated Form'
     );
 
-    let editorStory = new Story(
-      'CodeEditor & CodeView',
-      'Syntax-highlighted CodeEditor with anchored diagnostic squiggles, multi-cursor, and readonly CodeView.',
-      (ctx: StoryContext) => {
+    let editorStory = specimenStory(
+      (ctx) => {
         let disabled = ctx.isDisabled();
         let editor = new CodeEditor(
           untrack(() => this.#codeText),
@@ -1676,22 +2191,8 @@ export class ControlsComponentPage extends View {
           },
 
           $(editor)
-          Box {
-            style: sunkenFrameStyle,
-
-            Text('Readonly CodeView (JSON)') { style: captionTextStyle }
-            $(new CodeView(
-              '{\n  "name": "zenafx-ui-catalog",\n  "diagnostics": true\n}',
-              some(SyntaxLanguage.Json),
-              [],
-              true,
-              false,
-              'Readonly JSON preview',
-              Style { width: full, shrink: 0.0 }
-            ))
-          }
           Text(
-            `diagnostics=${this.#codeDiagCount} · lineNumbers=${this.#codeLineNums} · wordWrap=${this.#codeWrap}`
+            $(`diagnostics=${this.#codeDiagCount} · lineNumbers=${this.#codeLineNums} · wordWrap=${this.#codeWrap}`)
           ) { style: monoReadoutStyle }
         };
       },
@@ -1713,10 +2214,36 @@ export class ControlsComponentPage extends View {
           }
         )
       ],
-      () => `CodeEditor(source, some(SyntaxLanguage.Zena), diags)\nCodeView(jsonSource, some(SyntaxLanguage.Json))`,
+      () => `CodeEditor(\n  source,\n  some(SyntaxLanguage.Zena),\n  diagnostics,\n  'Write Zena code...',\n  ${this.#codeLineNums},\n  ${this.#codeWrap}\n)`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'CodeEditor with Diagnostics'
+    );
+
+    let codeViewStory = specimenStory(
+      (_ctx) => @ui Box {
+        style: sunkenFrameStyle,
+
+        Text('Readonly CodeView (JSON)') { style: captionTextStyle }
+        $(new CodeView(
+          '{\n  "name": "zenafx-ui-catalog",\n  "diagnostics": true\n}',
+          some(SyntaxLanguage.Json),
+          [],
+          true,
+          false,
+          'Readonly JSON preview',
+          Style { width: full, shrink: 0.0 }
+        ))
+      },
+      [],
+      () => `CodeView(jsonSource, some(SyntaxLanguage.Json), [], true)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Readonly CodeView'
     );
 
     return @ui Box {
@@ -1728,8 +2255,27 @@ export class ControlsComponentPage extends View {
         this.#meta.summary,
         'Forms & Code'
       ))
-      $(formStory)
-      $(editorStory)
+      $(catalogSection(
+        'overview',
+        'Form Validation',
+        'FormModel coordinates synchronous field validators, touched tracking, error messages, and full-form reset.',
+        formStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'code-editor',
+        'CodeEditor & Diagnostics',
+        'Syntax-highlighted CodeEditor anchors diagnostic squiggles across edits alongside line-number and wrap options.',
+        editorStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'code-view',
+        'Readonly CodeView',
+        'CodeView reuses the same gutter and tokenizer pipeline for non-editable inspection panes.',
+        codeViewStory,
+        this.#toc
+      ))
     };
   }
 
@@ -1761,7 +2307,7 @@ export class ControlsComponentPage extends View {
  * Render one of the 7 Controls & Forms catalog pages (`components/button` ..
  * `components/form`), or `null` if `pageId` belongs to another category.
  */
-export function renderControlsComponentPage(pageId: String, themeSignal: () => Style, densitySignal: () => Density, overlayTheme: Style = systemTheme): TemplateInstance | null {
+export function renderControlsComponentPage(pageId: String, themeSignal: () => Style, densitySignal: () => Density, overlayTheme: Style = systemTheme, toc: CatalogToc | null = null): TemplateInstance | null {
   if (pageId == 'components/button'
     || pageId == 'components/input'
     || pageId == 'components/number-textarea'
@@ -1774,7 +2320,8 @@ export function renderControlsComponentPage(pageId: String, themeSignal: () => S
         meta,
         themeSignal,
         densitySignal,
-        overlayTheme
+        overlayTheme,
+        toc
       );
       return @ui Box {
         style: Style { width: full, axis: Axis.Column, align: Align.Stretch },

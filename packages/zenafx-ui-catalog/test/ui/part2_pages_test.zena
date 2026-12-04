@@ -13,21 +13,35 @@ import {
   Axis,
   Box,
   Density,
+  Overflow,
   Role,
-  ScrollAxis,
-  ScrollView,
   Style,
   TemplateInstance,
+  Text,
   ThemeProvider,
   View,
+  backgroundProp,
+  borderColorProp,
+  borderSubtle,
   cacheBy,
+  findNodesByMark,
+  fontSizeSm,
+  fontSizeXs,
   full,
   lightTheme,
   px,
+  readNodeMetrics,
+  surfaceChrome,
+  textColorProp,
+  textMuted,
+  textSecondary,
+  textSizeProp,
   ui,
+  useProp,
 } from 'zenafx-ui';
 import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
 import {renderPart2Page} from '../../src/pages/part2_dispatch.zena';
+import {CatalogToc, TocEntry} from '../../src/styles.zena';
 
 let harnessRootStyle = Style {
   width: full,
@@ -35,6 +49,135 @@ let harnessRootStyle = Style {
   axis: Axis.Column,
   align: Align.Stretch
 };
+
+let harnessBodyRowStyle = Style {
+  width: full,
+  grow: 1.0,
+  minHeight: px(0.0),
+  axis: Axis.Row,
+  align: Align.Stretch
+};
+
+let harnessTocRailStyle = Style {
+  width: px(210.0),
+  padding: { x: 16.0, y: 24.0 },
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 8.0,
+  borderWidths: { left: 1.0 },
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceChrome)
+  useProp(borderColorProp, borderSubtle)
+};
+
+let harnessTocHeaderStyle = Style {
+  fontWeight: 600,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let harnessTocItemStyle = Style {
+  useProp(textColorProp, textSecondary)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+final class HarnessViewport extends View {
+  #content: TemplateInstance | null;
+  #toc: CatalogToc;
+  var #scrollInst: TemplateInstance | null = null;
+
+  new(content: TemplateInstance | null, toc: CatalogToc) : #content = content, #toc = toc, super() {}
+
+  #jumpTo(entry: TocEntry): void {
+    let inst = this.#scrollInst;
+    if (inst == null) {
+      return;
+    }
+    let roots = findNodesByMark(this, 'harness-scroll-content');
+    if (roots.length == 0) {
+      return;
+    }
+    let m = readNodeMetrics(entry.anchor, roots[0]);
+    if (m != null) {
+      let y: f32 = if (m.bounds.y > 16.0) {
+        m.bounds.y - (16.0 as f32);
+      } else {
+        0.0 as f32;
+      };
+      inst.setScroll(0 as u32, 0.0, y);
+    }
+  }
+
+  #renderToc(): TemplateInstance | null {
+    let entries = this.#toc.entries;
+    if (entries.length == 0) {
+      return null;
+    }
+    let rows = entries.map(
+      (e) => @ui Box {
+        role: Role.Button,
+        ariaLabel: `Jump to ${e.title}`,
+        onDown: () => {
+          this.#jumpTo(e);
+        },
+
+        Text(e.title) { style: harnessTocItemStyle }
+      }
+    );
+    return @ui Box {
+      style: harnessTocRailStyle,
+      role: Role.Region,
+      ariaLabel: 'On this page',
+
+      Text('On This Page') { style: harnessTocHeaderStyle }
+      $(rows)
+    };
+  }
+
+  build(): TemplateInstance {
+    let scrollInst = @ui Box {
+      style: Style {
+        width: full,
+        grow: 1.0,
+        minWidth: px(0.0),
+        minHeight: px(0.0),
+        maxHeight: px(900.0),
+        axis: Axis.Column,
+        align: Align.Stretch,
+        overflowX: Overflow.Hidden,
+        overflowY: Overflow.Scroll
+      },
+      role: Role.Region,
+      ariaLabel: 'Part2 Test Viewport',
+
+      Box {
+        mark: 'harness-scroll-content',
+        style: Style {
+          width: full,
+          axis: Axis.Column,
+          align: Align.Stretch,
+          shrink: 0.0
+        },
+
+        $(this.#content)
+      }
+    };
+    this.#scrollInst = scrollInst;
+    return @ui Box {
+      style: harnessBodyRowStyle,
+
+      $(scrollInst)
+      $(this.#renderToc())
+    };
+  }
+
+  dispose(): void {
+    this.#scrollInst = null;
+    super.dispose();
+  }
+}
 
 final class Part2PageHarness extends View {
   @signal var pageId: String;
@@ -51,25 +194,20 @@ final class Part2PageHarness extends View {
         harnessRootStyle,
         true
       ) {
-        ScrollView(
-          ScrollAxis.Vertical,
-          px(900.0),
-          null,
-          null,
-          Role.Region,
-          'Part2 Test Viewport',
-          Style { width: full, grow: 1.0, minHeight: px(0.0) }
-        ) {
-          $(cacheBy(
-            this.pageId,
-            () => renderPart2Page(
+        $(cacheBy(
+          this.pageId,
+          () => {
+            let toc = new CatalogToc();
+            let content = renderPart2Page(
               this.pageId,
               () => lightTheme,
               () => Density.Comfortable,
-              lightTheme
-            )
-          ))
-        }
+              lightTheme,
+              toc
+            );
+            return new HarnessViewport(content, toc);
+          }
+        ))
       }
     };
   }
@@ -97,6 +235,10 @@ final class SuiteSession {
     return host;
   }
 
+  harness(): Part2PageHarness | null {
+    return this.#harness;
+  }
+
   close(): void {
     let h = this.#host;
     this.#host = null;
@@ -113,9 +255,13 @@ export let controlsPagesSuite = suite(
     let session = new SuiteSession();
 
     test(
-      'components/button renders variants, ToggleButton, ButtonGroup, and SegmentedControl',
+      'components/button renders linear sections, Right TOC, Specs zero-shift, Zoom 2x, ToggleButton, ButtonGroup, and SegmentedControl',
       async () => {
         let host = await session.go('components/button');
+        isTrue(
+          host.sceneSnapshot().contains('On This Page'),
+          'expected Right TOC rail on components/button'
+        );
         let deployMatches = host.findText('Deploy Build', true);
         isTrue(deployMatches.length >= 1);
         var deployBtn = deployMatches[0];
@@ -128,6 +274,54 @@ export let controlsPagesSuite = suite(
         await host.settle();
         isTrue(host.sceneSnapshot().contains('presses=1'));
 
+        host.screenshot('out/part2_comp_button.png');
+
+        // Test Specs zero-shift + Zoom 2x on the first Overview story
+        let specsBtns = host.findText('Specs', true);
+        isTrue(specsBtns.length >= 1, 'expected Specs button');
+        var topSpecs = specsBtns[0];
+        for (let r in specsBtns) {
+          if (r.y < topSpecs.y) {
+            topSpecs = r;
+          }
+        }
+        let deployBefore = host.findText('Deploy Build', true)[0];
+        await host.clickRect(topSpecs);
+        await host.settle();
+        let deployAfter = host.findText('Deploy Build', true)[0];
+        equal(deployAfter.x, deployBefore.x, 'expected zero X shift on Specs');
+        equal(deployAfter.y, deployBefore.y, 'expected zero Y shift on Specs');
+
+        let harness = session.harness();
+        if (harness != null) {
+          let tracks = findNodesByMark(harness, 'story-zoom-track');
+          if (tracks.length >= 1) {
+            let tm = readNodeMetrics(tracks[0]);
+            if (tm != null) {
+              let b = tm.visualBounds;
+              await host.click(b.x + b.width - 4.0, b.y + b.height / 2.0);
+              await host.settle();
+            }
+          }
+        }
+        isTrue(
+          host.sceneSnapshot().contains('2x'),
+          'expected 2x zoom readout on components/button'
+        );
+        host.screenshot('out/part2_comp_button_specs_2x.png');
+
+        // Jump via Right TOC to SegmentedControl & ButtonGroup section
+        let tocGroups = host.findText('SegmentedControl & ButtonGroup', true);
+        isTrue(tocGroups.length >= 2, 'expected heading + TOC item');
+        var rightToc = tocGroups[0];
+        for (let r in tocGroups) {
+          if (r.x > rightToc.x) {
+            rightToc = r;
+          }
+        }
+        await host.clickRect(rightToc);
+        await host.settle();
+
         await host.clickText('Board', true);
         await host.settle();
         isTrue(host.sceneSnapshot().contains('mode=board'));
@@ -135,8 +329,6 @@ export let controlsPagesSuite = suite(
         await host.clickText('Edit', true);
         await host.settle();
         isTrue(host.sceneSnapshot().contains('group=Edit'));
-
-        host.screenshot('out/part2_comp_button.png');
       }
     );
 
@@ -188,11 +380,20 @@ export let controlsPagesSuite = suite(
       'components/select opens Select options and mounts Combobox',
       async () => {
         let host = await session.go('components/select');
-        await host.clickText('Zena', true);
+        let zenaMatches = host.findText('Zena', true);
+        isTrue(zenaMatches.length >= 1);
+        var topZena = zenaMatches[0];
+        for (let r in zenaMatches) {
+          if (r.y < topZena.y) {
+            topZena = r;
+          }
+        }
+        await host.clickRect(topZena);
         await host.settle();
-        await host.clickText('Rust', true);
+        host.screenshot('out/part2_comp_select_open.png');
+        await host.clickText('SQL', true);
         await host.settle();
-        isTrue(host.sceneSnapshot().contains('lang=rust'));
+        isTrue(host.sceneSnapshot().contains('lang=sql'));
         host.screenshot('out/part2_comp_select.png');
       }
     );

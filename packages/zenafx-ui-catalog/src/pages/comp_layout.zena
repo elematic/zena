@@ -1,6 +1,6 @@
 /**
- * Layout & Navigation specimen pages (`components/card-panel` through
- * `components/overlays`) for `packages/zenafx-ui-catalog`.
+ * Layout & Navigation linear documentation pages (`components/card-panel`
+ * through `components/overlays`) for `packages/zenafx-ui-catalog`.
  */
 
 import {GrowableArray, none, some} from 'zena:core';
@@ -42,7 +42,6 @@ import {
   Panel,
   Placement,
   Popover,
-  PopoverContent,
   Role,
   ScrollAxis,
   ScrollView,
@@ -84,17 +83,25 @@ import {
   surfaceChrome,
   surfaceSunken,
   systemTheme,
+  textColorProp,
   textPrimary,
   textSecondary,
-  textColorProp,
   ui,
   useProp,
 } from 'zenafx-ui';
 import {CatalogPageMeta, findCatalogPage} from '../router.zena';
-import {SelectKnob, Story, StoryContext, SwitchKnob} from '../story.zena';
 import {
+  SelectKnob,
+  StoryContext,
+  StoryDrawer,
+  SwitchKnob,
+  specimenStory,
+} from '../story.zena';
+import {
+  CatalogToc,
   captionTextStyle,
   catalogPageHeader,
+  catalogSection,
   monoReadoutStyle,
   pageStackStyle,
   sunkenFrameStyle,
@@ -111,6 +118,16 @@ function parseCardVariant(raw: String) {
   return CardVariant.Raised;
 }
 
+function cardVariantCodeName(raw: String) {
+  if (raw == 'outlined') {
+    return 'Outlined';
+  }
+  if (raw == 'subtle') {
+    return 'Subtle';
+  }
+  return 'Raised';
+}
+
 function parseTabVariant(raw: String) {
   if (raw == 'pill') {
     return TabVariant.Pill;
@@ -119,6 +136,16 @@ function parseTabVariant(raw: String) {
     return TabVariant.Document;
   }
   return TabVariant.Underline;
+}
+
+function tabVariantCodeName(raw: String) {
+  if (raw == 'pill') {
+    return 'Pill';
+  }
+  if (raw == 'document') {
+    return 'Document';
+  }
+  return 'Underline';
 }
 
 function parseDialogSize(raw: String) {
@@ -131,6 +158,16 @@ function parseDialogSize(raw: String) {
   return DialogSize.Md;
 }
 
+function dialogSizeCodeName(raw: String) {
+  if (raw == 'sm') {
+    return 'Sm';
+  }
+  if (raw == 'lg') {
+    return 'Lg';
+  }
+  return 'Md';
+}
+
 function parseDrawerSide(raw: String) {
   if (raw == 'left') {
     return DrawerSide.Left;
@@ -139,6 +176,16 @@ function parseDrawerSide(raw: String) {
     return DrawerSide.Bottom;
   }
   return DrawerSide.Right;
+}
+
+function drawerSideCodeName(raw: String) {
+  if (raw == 'left') {
+    return 'Left';
+  }
+  if (raw == 'bottom') {
+    return 'Bottom';
+  }
+  return 'Right';
 }
 
 function parsePlacement(raw: String) {
@@ -170,9 +217,9 @@ let dialogSizeOptions: Array<SelectOption> = [
 ];
 
 let drawerSideOptions: Array<SelectOption> = [
-  { value: 'left', label: 'Left' },
-  { value: 'right', label: 'Right' },
-  { value: 'bottom', label: 'Bottom' }
+  { value: 'right', label: 'Right Edge' },
+  { value: 'left', label: 'Left Edge' },
+  { value: 'bottom', label: 'Bottom Sheet' }
 ];
 
 let placementOptions: Array<SelectOption> = [
@@ -193,7 +240,7 @@ let paneBodyStyle = Style {
 
 let splitBoxStyle = Style {
   width: full,
-  height: px(220.0),
+  height: px(210.0),
   shrink: 0.0,
 
   useProp(borderColorProp, borderSubtle)
@@ -326,13 +373,14 @@ function buildCarouselSlides(): Array<CarouselSlide> {
 }
 
 /**
- * Interactive showcase pages for the 6 Layout & Navigation catalog routes.
+ * Interactive documentation pages for the 6 Layout & Navigation routes.
  */
 export class LayoutComponentPage extends View {
   #meta: CatalogPageMeta;
   #themeSignal: () => Style;
   #densitySignal: () => Density;
   #overlayTheme: Style;
+  #toc: CatalogToc | null;
 
   // Card & Panel
   @signal var #cardVariant: String = 'raised';
@@ -369,7 +417,7 @@ export class LayoutComponentPage extends View {
   @signal var #popoverOpen: boolean = false;
   @signal var #popoverPlacement: String = 'bottom';
 
-  new(meta: CatalogPageMeta, themeSignal: () => Style, densitySignal: () => Density, overlayTheme: Style = systemTheme) : #meta = meta, #themeSignal = themeSignal, #densitySignal = densitySignal, #overlayTheme = overlayTheme, super() {
+  new(meta: CatalogPageMeta, themeSignal: () => Style, densitySignal: () => Density, overlayTheme: Style = systemTheme, toc: CatalogToc | null = null) : #meta = meta, #themeSignal = themeSignal, #densitySignal = densitySignal, #overlayTheme = overlayTheme, #toc = toc, super() {
     untrack(
       () => {
         this.#listSelection.click('renderer');
@@ -378,112 +426,32 @@ export class LayoutComponentPage extends View {
   }
 
   #renderCardPanelPage(): TemplateInstance {
-    let playStory = new Story(
-      'Card, Panel & Stack',
-      'Surface variants (Raised, Outlined, Filled), interactive Card clicks, collapsible Panel, and Stack helpers.',
-      (ctx: StoryContext) => {
+    let overviewStory = specimenStory(
+      (ctx) => {
         let disabled = ctx.isDisabled();
         let variant = parseCardVariant(this.#cardVariant);
         return @ui Box {
-          style: Style {
-            width: full,
-            axis: Axis.Column,
-            align: Align.Stretch,
-            gap: 14.0
-          },
+          mark: 'specs-card-primary',
+          style: wrapRowStyle,
 
-          Box {
-            style: Style {
-              width: full,
-              axis: Axis.Row,
-              align: Align.Stretch,
-              flexWrap: FlexWrap.Wrap,
-              gap: 12.0
+          Card(
+            variant,
+            () => @ui Text('Interactive Card') { style: paneTitleStyle },
+            () => @ui Text(
+              $(`clicks=${this.#cardClicks}`)
+            ) { style: monoReadoutStyle },
+            14.0,
+            !disabled,
+            () => {
+              this.#cardClicks += 1;
             },
-
-            $(new Card(
-              variant,
-              () => @ui Text('Interactive Card') { style: paneTitleStyle },
-              () => @ui Text(
-                $(`clicks=${this.#cardClicks}`)
-              ) { style: monoReadoutStyle },
-              14.0,
-              !disabled,
-              () => {
-                this.#cardClicks += 1;
-              },
-              none,
-              'Interactive sample card',
-              Style { width: px(220.0), shrink: 0.0 }
-            ))
-            $(new Card(
-              CardVariant.Outlined,
-              () => @ui Text('Outlined Card') { style: paneTitleStyle },
-              () => @ui Text(
-                'Hairline border container.'
-              ) { style: paneBodyStyle },
-              14.0,
-              false,
-              null,
-              none,
-              null,
-              Style { width: px(220.0), shrink: 0.0 }
-            ))
-            $(new Card(
-              CardVariant.Subtle,
-              () => @ui Text('Subtle Card') { style: paneTitleStyle },
-              () => @ui Text(
-                'Low-contrast sunken surface.'
-              ) { style: paneBodyStyle },
-              14.0,
-              false,
-              null,
-              none,
-              null,
-              Style { width: px(220.0), shrink: 0.0 }
-            ))
-          }
-          Panel(
-            'Collapsible Inspector Panel',
-            'Includes subtitle, header icon, trailing badge, and collapse state',
-            iconSettings,
-            true,
-            untrack(() => this.#panelCollapsed),
-            (c) => {
-              this.#panelCollapsed = c;
-            },
-            () => @ui Badge(
-              'Live',
-              SemanticTone.Success,
-              BadgeVariant.Soft,
-              BadgeSize.Sm
-            ),
-            Style { width: full, shrink: 0.0 }
+            none,
+            'Interactive sample card',
+            Style { width: px(280.0), shrink: 0.0 }
           ) {
-            collapsed: $(this.#panelCollapsed),
-
-            VStack(8.0) {
-              HStack(8.0, Align.Center) {
-                Text('HStack + Spacer alignment:') { style: paneBodyStyle }
-                Spacer()
-                $(new Badge(
-                  'Right-aligned',
-                  SemanticTone.Neutral,
-                  BadgeVariant.Outline,
-                  BadgeSize.Sm
-                ))
-              }
-              HairlineRule {}
-              Pane(
-                'Nested Pane Section',
-                Role.Region,
-                Style { width: full, shrink: 0.0 }
-              ) {
-                Text(
-                  'Pane section inside collapsible Panel.'
-                ) { style: captionTextStyle }
-              }
-            }
+            Text(
+              'Supports header, body, footer slots, and pointer activation.'
+            ) { style: paneBodyStyle }
           }
         };
       },
@@ -496,7 +464,139 @@ export class LayoutComponentPage extends View {
           (v) => {
             this.#cardVariant = v;
           }
+        )
+      ],
+      () => `Card(\n  CardVariant.${cardVariantCodeName(
+        this.#cardVariant
+      )},\n  () => Text('Interactive Card'),\n  () => Text('Footer'),\n  14.0,\n  true,\n  onClick\n) {\n  Text('Card body content.')\n}`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Interactive Card Overview'
+    );
+
+    let variantsStory = specimenStory(
+      (_ctx) => @ui Box {
+        mark: 'specs-card-variants',
+        style: Style {
+          width: full,
+          axis: Axis.Row,
+          align: Align.Stretch,
+          flexWrap: FlexWrap.Wrap,
+          gap: 12.0
+        },
+
+        Card(
+          CardVariant.Raised,
+          () => @ui Text('Raised Card') { style: paneTitleStyle },
+          () => @ui Badge(
+            'surfaceRaised',
+            SemanticTone.Accent,
+            BadgeVariant.Soft,
+            BadgeSize.Sm
+          ),
+          14.0,
+          false,
+          null,
+          none,
+          null,
+          Style { width: px(210.0), shrink: 0.0 }
+        ) {
+          Text('Elevated primary card on canvas.') { style: paneBodyStyle }
+        }
+        Card(
+          CardVariant.Outlined,
+          () => @ui Text('Outlined Card') { style: paneTitleStyle },
+          () => @ui Badge(
+            'borderDefault',
+            SemanticTone.Neutral,
+            BadgeVariant.Outline,
+            BadgeSize.Sm
+          ),
+          14.0,
+          false,
+          null,
+          none,
+          null,
+          Style { width: px(210.0), shrink: 0.0 }
+        ) {
+          Text(
+            'Hairline border container without fill.'
+          ) { style: paneBodyStyle }
+        }
+        Card(
+          CardVariant.Subtle,
+          () => @ui Text('Subtle Card') { style: paneTitleStyle },
+          () => @ui Badge(
+            'surfaceSunken',
+            SemanticTone.Neutral,
+            BadgeVariant.Soft,
+            BadgeSize.Sm
+          ),
+          14.0,
+          false,
+          null,
+          none,
+          null,
+          Style { width: px(210.0), shrink: 0.0 }
+        ) {
+          Text('Low-contrast recessed well surface.') { style: paneBodyStyle }
+        }
+      },
+      [],
+      () => `Card(CardVariant.Raised, header) { Text('Body') }\nCard(CardVariant.Outlined, header) { Text('Body') }\nCard(CardVariant.Subtle, header) { Text('Body') }`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Card Variants'
+    );
+
+    let panelStackStory = specimenStory(
+      (_ctx) => @ui Panel(
+        'Collapsible Inspector Panel',
+        'Includes subtitle, header icon, trailing badge, and collapse state',
+        iconSettings,
+        true,
+        untrack(() => this.#panelCollapsed),
+        (c) => {
+          this.#panelCollapsed = c;
+        },
+        () => @ui Badge(
+          'Live',
+          SemanticTone.Success,
+          BadgeVariant.Soft,
+          BadgeSize.Sm
         ),
+        Style { width: full, shrink: 0.0 }
+      ) {
+        collapsed: $(this.#panelCollapsed),
+
+        VStack(8.0) {
+          HStack(8.0, Align.Center) {
+            Text('HStack + Spacer alignment:') { style: paneBodyStyle }
+            Spacer()
+            $(new Badge(
+              'Right-aligned',
+              SemanticTone.Neutral,
+              BadgeVariant.Outline,
+              BadgeSize.Sm
+            ))
+          }
+          HairlineRule {}
+          Pane(
+            'Nested Pane Section',
+            Role.Region,
+            Style { width: full, shrink: 0.0 }
+          ) {
+            Text(
+              'Pane section inside collapsible Panel.'
+            ) { style: captionTextStyle }
+          }
+        }
+      },
+      [
         new SwitchKnob(
           'collapsed',
           'Collapse Panel',
@@ -506,10 +606,12 @@ export class LayoutComponentPage extends View {
           }
         )
       ],
-      () => `Card(CardVariant.${this.#cardVariant}, header, footer, interactive: true)\nPanel('Inspector', subtitle, iconSettings, collapsible: true)`,
+      () => `Panel('Inspector', subtitle, iconSettings, collapsible: true) {\n  VStack(8.0) {\n    HStack(8.0) { Text('Left'); Spacer(); Badge('Right') }\n    HairlineRule {}\n    Pane('Nested Pane Section') { ... }\n  }\n}`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Panel, Pane, and Stack Helpers'
     );
 
     return @ui Box {
@@ -521,15 +623,33 @@ export class LayoutComponentPage extends View {
         this.#meta.summary,
         'Containers'
       ))
-      $(playStory)
+      $(catalogSection(
+        'overview',
+        'Overview',
+        'Interactive Card with configurable surface variant, header/footer slots, and pointer activation.',
+        overviewStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'variants',
+        'Card Variants',
+        'Raised, Outlined, and Subtle cards distinguish primary groupings from secondary recessed containers.',
+        variantsStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'panel-stacks',
+        'Panel, Pane & Stack Helpers',
+        'Combine collapsible Panel chrome with VStack, HStack, Spacer, HairlineRule, and nested Pane regions.',
+        panelStackStory,
+        this.#toc
+      ))
     };
   }
 
   #renderSplitScrollPage(): TemplateInstance {
-    let playStory = new Story(
-      'SplitView & ScrollView',
-      'Draggable horizontal and vertical SplitView panes paired with constrained vertical ScrollView.',
-      (_ctx: StoryContext) => {
+    let splitStory = specimenStory(
+      (_ctx) => {
         let leftPane = @ui Box {
           style: splitPaneFillStyle,
 
@@ -580,7 +700,31 @@ export class LayoutComponentPage extends View {
           },
           splitBoxStyle
         );
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 10.0
+          },
 
+          $(mainSplit)
+          Text(
+            $(`split ratio=${this.#splitSummary}`)
+          ) { style: monoReadoutStyle }
+        };
+      },
+      [],
+      () => `SplitView([\n  SplitPane('left', leftPane, 0.35, 110.0),\n  SplitPane('right', rightPane, 0.65, 220.0)\n], Orientation.Horizontal)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Nested SplitView'
+    );
+
+    let scrollStory = specimenStory(
+      (_ctx) => {
         let scrollItems = new GrowableArray<TemplateInstance>();
         for (let i in 1..15) {
           scrollItems.push(
@@ -600,46 +744,41 @@ export class LayoutComponentPage extends View {
             }
           );
         }
-
         return @ui Box {
-          style: Style {
-            width: full,
-            axis: Axis.Column,
-            align: Align.Stretch,
-            gap: 14.0
-          },
+          style: sunkenFrameStyle,
 
-          $(mainSplit)
           Text(
-            $(`split ratio=${this.#splitSummary}`)
+            $(`ScrollView (maxHeight=150px) · ${this.#scrollYReadout}`)
           ) { style: monoReadoutStyle }
-          Box {
-            style: sunkenFrameStyle,
+          ScrollView(
+            ScrollAxis.Vertical,
+            px(150.0),
+            null,
+            (_x, y) => {
+              this.#scrollYReadout = `y=${y as i32}`;
+            },
+            Role.Region,
+            'Bounded scroll list',
+            Style {
+              width: full,
+              height: px(150.0),
+              borderWidth: 1.0,
 
-            Text(
-              $(`ScrollView (maxHeight=130px) · ${this.#scrollYReadout}`)
-            ) { style: monoReadoutStyle }
-            ScrollView(
-              ScrollAxis.Vertical,
-              px(130.0),
-              null,
-              (scrollY, reachY) => {
-                this.#scrollYReadout = `y=${scrollY as i32} / ${reachY as i32}`;
-              },
-              Role.Region,
-              'Scrollable demo list',
-              Style { width: full, shrink: 0.0 }
-            ) {
-              $(scrollItems.toArray())
+              useProp(borderColorProp, borderSubtle)
+              useProp(cornerRadiusProp, radiusMd)
             }
+          ) {
+            $(scrollItems.toArray())
           }
         };
       },
       [],
-      () => `SplitView([SplitPane('left', paneA, 0.35, 110.0), SplitPane('right', paneB, 0.65, 220.0)])\nScrollView(ScrollAxis.Vertical, px(130.0))`,
+      () => `ScrollView(ScrollAxis.Vertical, px(150.0)) {\n  // overflow rows\n}`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Bounded ScrollView'
     );
 
     return @ui Box {
@@ -649,18 +788,28 @@ export class LayoutComponentPage extends View {
         'COMPONENTS · LAYOUT & NAVIGATION',
         this.#meta.title,
         this.#meta.summary,
-        'Split & Scroll'
+        'Panes & Scroll'
       ))
-      $(playStory)
+      $(catalogSection(
+        'overview',
+        'Resizable SplitView',
+        'Compose horizontal and vertical SplitPanes with min/max bounds, collapse flags, and keyboard-draggable dividers.',
+        splitStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'scroll-view',
+        'Constrained ScrollView',
+        'ScrollView constrains vertical or horizontal overflow inside a fixed or flex viewport with live scroll callbacks.',
+        scrollStory,
+        this.#toc
+      ))
     };
   }
 
   #renderTabsBreadcrumbsPage(): TemplateInstance {
-    let playStory = new Story(
-      'Tabs & Breadcrumbs',
-      'Underline, Pill, and Document tab variants (including dirty/closable/disabled tabs) paired with interactive Breadcrumbs.',
-      (ctx: StoryContext) => {
-        let disabled = ctx.isDisabled();
+    let overviewStory = specimenStory(
+      (_ctx) => {
         let variant = parseTabVariant(this.#tabVariant);
         let tabItems: Array<TabItem> = [
           new TabItem(
@@ -670,23 +819,23 @@ export class LayoutComponentPage extends View {
               style: Style { padding: { all: 12.0 } },
 
               Text(
-                'Overview panel content · keyboard ArrowLeft/ArrowRight navigation supported.'
+                'Summary telemetry and component availability.'
               ) { style: captionTextStyle }
             },
             iconInfo
           ),
           new TabItem(
-            'editor',
-            'main.zena',
+            'metrics',
+            'Metrics',
             () => @ui Box {
               style: Style { padding: { all: 12.0 } },
 
               Text(
-                'Document tab showing unsaved dot indicator and close affordance.'
+                'Frame render times stay below 2.4ms on desktop hosts.'
               ) { style: captionTextStyle }
             },
-            iconFileCode,
-            true,
+            iconSparkles,
+            false,
             true
           ),
           new TabItem(
@@ -703,18 +852,12 @@ export class LayoutComponentPage extends View {
           ),
           new TabItem('locked', 'Locked', null, null, false, false, true)
         ];
-        let crumbs: Array<BreadcrumbItem> = [
-          new BreadcrumbItem('packages', 'packages', iconFolder),
-          new BreadcrumbItem('ui', 'zenafx-ui', iconFolder),
-          new BreadcrumbItem('controls', 'controls', iconFolder),
-          new BreadcrumbItem('button.zena', 'button.zena', iconFileCode)
-        ];
         return @ui Box {
           style: Style {
             width: full,
             axis: Axis.Column,
             align: Align.Stretch,
-            gap: 14.0
+            gap: 10.0
           },
 
           Tabs(
@@ -732,20 +875,7 @@ export class LayoutComponentPage extends View {
             activeId: $(this.#activeTabId),
             variant: $(parseTabVariant(this.#tabVariant))
           }
-          Box {
-            style: sunkenFrameStyle,
-
-            $(new Breadcrumbs(
-              crumbs,
-              (id, _idx) => {
-                this.#crumbSelected = id;
-              },
-              'File path breadcrumbs'
-            ))
-            Text(
-              $(`activeTab=${this.#activeTabId} · breadcrumb=${this.#crumbSelected} · disabledMode=${disabled}`)
-            ) { style: monoReadoutStyle }
-          }
+          Text($(`activeTab=${this.#activeTabId}`)) { style: monoReadoutStyle }
         };
       },
       [
@@ -759,10 +889,100 @@ export class LayoutComponentPage extends View {
           }
         )
       ],
-      () => `Tabs(items, 'overview', TabVariant.${this.#tabVariant})\nBreadcrumbs(crumbs, onSelect)`,
+      () => `Tabs(items, '${this.#activeTabId}', TabVariant.${tabVariantCodeName(
+        this.#tabVariant
+      )}, TabActivation.Automatic)`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Interactive Tabs'
+    );
+
+    let variantsStory = specimenStory(
+      (_ctx) => {
+        let previewItems: Array<TabItem> = [
+          new TabItem('one', 'Files'),
+          new TabItem('two', 'Outline'),
+          new TabItem('three', 'History')
+        ];
+        return @ui Box {
+          mark: 'specs-tab-variants',
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 12.0
+          },
+
+          Tabs(
+            previewItems,
+            'one',
+            TabVariant.Underline,
+            TabActivation.Automatic,
+            null,
+            null,
+            'Underline tabs preview'
+          )
+          Tabs(
+            previewItems,
+            'two',
+            TabVariant.Pill,
+            TabActivation.Automatic,
+            null,
+            null,
+            'Pill tabs preview'
+          )
+          Tabs(
+            previewItems,
+            'three',
+            TabVariant.Document,
+            TabActivation.Automatic,
+            null,
+            null,
+            'Document tabs preview'
+          )
+        };
+      },
+      [],
+      () => `Tabs(items, 'one', TabVariant.Underline)\nTabs(items, 'two', TabVariant.Pill)\nTabs(items, 'three', TabVariant.Document)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Tab Visual Variants'
+    );
+
+    let breadcrumbsStory = specimenStory(
+      (_ctx) => {
+        let crumbs: Array<BreadcrumbItem> = [
+          new BreadcrumbItem('packages', 'packages', iconFolder),
+          new BreadcrumbItem('ui', 'zenafx-ui', iconFolder),
+          new BreadcrumbItem('controls', 'controls', iconFolder),
+          new BreadcrumbItem('button.zena', 'button.zena', iconFileCode)
+        ];
+        return @ui Box {
+          style: sunkenFrameStyle,
+
+          $(new Breadcrumbs(
+            crumbs,
+            (id, _idx) => {
+              this.#crumbSelected = id;
+            },
+            'File path breadcrumbs'
+          ))
+          Text(
+            $(`breadcrumb=${this.#crumbSelected}`)
+          ) { style: monoReadoutStyle }
+        };
+      },
+      [],
+      () => `Breadcrumbs(crumbs, (id, _idx) => activePath = id)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Breadcrumbs Navigation'
     );
 
     return @ui Box {
@@ -774,16 +994,89 @@ export class LayoutComponentPage extends View {
         this.#meta.summary,
         'Navigation'
       ))
-      $(playStory)
+      $(catalogSection(
+        'overview',
+        'Tabs Overview',
+        'WAI-ARIA tablist with leading icons, badge dots, disabled items, and reactive panel switching.',
+        overviewStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'variants',
+        'Tab Variants',
+        'Underline, Pill, and Document styles adapt Tabs to full-width toolbars or tabbed editor strips.',
+        variantsStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'breadcrumbs',
+        'Breadcrumbs',
+        'Path trail with folder/file icons and interactive segment callbacks.',
+        breadcrumbsStory,
+        this.#toc
+      ))
     };
   }
 
   #renderDisclosurePage(): TemplateInstance {
-    let playStory = new Story(
-      'Disclosure & Accordion',
-      'Collapsible Disclosure sections and single/multi-expand Accordion groups with RovingFocus navigation.',
-      (ctx: StoryContext) => {
+    let disclosureStory = specimenStory(
+      (ctx) => {
         let disabled = ctx.isDisabled();
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 10.0
+          },
+
+          Disclosure(
+            'Advanced Renderer Options',
+            untrack(() => this.#discOpen),
+            (open) => {
+              this.#discOpen = open;
+            },
+            iconSettings,
+            () => @ui Badge(
+              'Optional',
+              SemanticTone.Neutral,
+              BadgeVariant.Soft,
+              BadgeSize.Sm
+            ),
+            disabled,
+            Style { width: full, shrink: 0.0 }
+          ) {
+            open: $(this.#discOpen),
+
+            Text(
+              'Tile caching, incremental dirty rects, and scale transforms run directly inside the host rasterizer.'
+            ) { style: captionTextStyle }
+          }
+          Text(
+            $(`disclosureOpen=${this.#discOpen}`)
+          ) { style: monoReadoutStyle }
+        };
+      },
+      [
+        new SwitchKnob(
+          'discOpen',
+          'Expanded',
+          () => this.#discOpen,
+          (v) => {
+            this.#discOpen = v;
+          }
+        )
+      ],
+      () => `Disclosure('Advanced Renderer Options', ${this.#discOpen}, onToggle) {\n  Text('Optional settings content')\n}`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Single Disclosure'
+    );
+
+    let accordionStory = specimenStory(
+      (_ctx) => {
         let accItems: Array<AccordionItem> = [
           new AccordionItem(
             'architecture',
@@ -814,31 +1107,9 @@ export class LayoutComponentPage extends View {
             width: full,
             axis: Axis.Column,
             align: Align.Stretch,
-            gap: 14.0
+            gap: 10.0
           },
 
-          Disclosure(
-            'Advanced Renderer Options',
-            untrack(() => this.#discOpen),
-            (open) => {
-              this.#discOpen = open;
-            },
-            iconSettings,
-            () => @ui Badge(
-              'Optional',
-              SemanticTone.Neutral,
-              BadgeVariant.Soft,
-              BadgeSize.Sm
-            ),
-            disabled,
-            Style { width: full, shrink: 0.0 }
-          ) {
-            open: $(this.#discOpen),
-
-            Text(
-              'Tile caching, incremental dirty rects, and scale transforms run directly inside the host rasterizer.'
-            ) { style: captionTextStyle }
-          }
           $(new Accordion(
             accItems,
             this.#accMulti,
@@ -850,32 +1121,26 @@ export class LayoutComponentPage extends View {
             Style { width: full, shrink: 0.0 }
           ))
           Text(
-            $(`disclosureOpen=${this.#discOpen} · allowMultiple=${this.#accMulti} · firstExpanded=${this.#accExpanded}`)
+            $(`allowMultiple=${this.#accMulti} · firstExpanded=${this.#accExpanded}`)
           ) { style: monoReadoutStyle }
         };
       },
       [
         new SwitchKnob(
-          'discOpen',
-          'Expanded',
-          () => this.#discOpen,
-          (v) => {
-            this.#discOpen = v;
-          }
-        ),
-        new SwitchKnob(
           'multi',
-          'Multi-open',
+          'Allow Multiple',
           () => this.#accMulti,
           (v) => {
             this.#accMulti = v;
           }
         )
       ],
-      () => `Disclosure('Advanced Renderer Options', ${this.#discOpen})\nAccordion(items, allowMultiple: ${this.#accMulti})`,
+      () => `Accordion(items, allowMultiple: ${this.#accMulti}, ['architecture'])`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Accordion Group'
     );
 
     return @ui Box {
@@ -887,26 +1152,37 @@ export class LayoutComponentPage extends View {
         this.#meta.summary,
         'Progressive Disclosure'
       ))
-      $(playStory)
+      $(catalogSection(
+        'overview',
+        'Disclosure Overview',
+        'Standalone collapsible section with leading icon, trailing badge slot, and controlled expanded state.',
+        disclosureStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'accordion',
+        'Accordion Group',
+        'Coordinated multi-section Accordion supporting single or multi-expand mode and disabled headers.',
+        accordionStory,
+        this.#toc
+      ))
     };
   }
 
   #renderListCarouselPage(): TemplateInstance {
-    let playStory = new Story(
-      'ListView & Carousel',
-      'Selectable ListView backed by SelectionModel alongside a multi-slide Carousel with loop controls.',
-      (_ctx: StoryContext) => {
+    let listStory = specimenStory(
+      (_ctx) => {
         let items = buildSampleListItems();
-        let slides = buildCarouselSlides();
         return @ui Box {
           style: Style {
             width: full,
             axis: Axis.Column,
             align: Align.Stretch,
-            gap: 14.0
+            gap: 10.0
           },
 
           Box {
+            mark: 'specs-list-box',
             style: Style {
               width: full,
               height: px(190.0),
@@ -932,6 +1208,28 @@ export class LayoutComponentPage extends View {
           Text(
             $(`selected=${this.#selectedListIds}`)
           ) { style: monoReadoutStyle }
+        };
+      },
+      [],
+      () => `ListView(items, 36.0, selection, SelectionMode.Single, onSelectionChange)`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Selectable ListView'
+    );
+
+    let carouselStory = specimenStory(
+      (_ctx) => {
+        let slides = buildCarouselSlides();
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Stretch,
+            gap: 10.0
+          },
+
           $(new Carousel(
             slides,
             untrack(() => this.#carouselIndex),
@@ -957,10 +1255,12 @@ export class LayoutComponentPage extends View {
           }
         )
       ],
-      () => `ListView(items, 36.0, selection, SelectionMode.Single)\nCarousel(slides, 0, loop: ${this.#carouselLoop})`,
+      () => `Carousel(slides, ${this.#carouselIndex}, loop: ${this.#carouselLoop}, onSlideChange)`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Slide Carousel'
     );
 
     return @ui Box {
@@ -972,41 +1272,38 @@ export class LayoutComponentPage extends View {
         this.#meta.summary,
         'Lists & Slides'
       ))
-      $(playStory)
+      $(catalogSection(
+        'overview',
+        'ListView Overview',
+        'Keyboard-accessible ListView backed by SelectionModel with leading icons and secondary descriptions.',
+        listStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'carousel',
+        'Carousel',
+        'Multi-slide Carousel with previous/next steppers, indicator dots, and optional wrap-around looping.',
+        carouselStory,
+        this.#toc
+      ))
     };
   }
 
   #renderOverlaysPage(): TemplateInstance {
-    let playStory = new Story(
-      'Dialog, AlertDialog, Drawer, Popover & Tooltip',
-      'Live triggers opening modal dialogs, edge drawers, anchored popovers, and hover/focus tooltips.',
-      (ctx: StoryContext) => {
+    let dialogStory = specimenStory(
+      (ctx) => {
         let disabled = ctx.isDisabled();
         let dlgSize = parseDialogSize(this.#dialogSize);
-        let side = parseDrawerSide(this.#drawerSide);
-        let placement = parsePlacement(this.#popoverPlacement);
-        let popoverTrigger = new ButtonView(
-          'Open Popover',
-          () => {
-            this.#popoverOpen = !this.#popoverOpen;
-          },
-          ButtonVariant.Outline,
-          ControlSize.Md,
-          null,
-          null,
-          false,
-          false,
-          disabled
-        );
         return @ui Box {
           style: Style {
             width: full,
             axis: Axis.Column,
             align: Align.Start,
-            gap: 12.0
+            gap: 10.0
           },
 
           Box {
+            mark: 'specs-overlay-dialogs',
             style: wrapRowStyle,
 
             $(new ButtonView(
@@ -1035,42 +1332,9 @@ export class LayoutComponentPage extends View {
               false,
               disabled
             ))
-            $(new ButtonView(
-              'Open Drawer',
-              () => {
-                this.#drawerOpen = true;
-              },
-              ButtonVariant.Subtle,
-              ControlSize.Md,
-              null,
-              null,
-              false,
-              false,
-              disabled
-            ))
-            $(popoverTrigger)
-            Tooltip {
-              label: 'Save Snapshot',
-              shortcut: 'Mod+Enter',
-              placement: Placement.TopCenter,
-              delayMs: 100,
-              theme: $(this.#themeSignal()),
-
-              ButtonView(
-                'Hover for Tooltip',
-                null,
-                ButtonVariant.Outline,
-                ControlSize.Md,
-                iconInfo,
-                null,
-                false,
-                false,
-                disabled
-              )
-            }
           }
           Text(
-            $(`alert=${this.#alertResult} · dialogSize=${this.#dialogSize} · drawerSide=${this.#drawerSide}`)
+            $(`alert=${this.#alertResult} · dialogSize=${this.#dialogSize}`)
           ) { style: monoReadoutStyle }
           Dialog {
             open: $(this.#dialogOpen),
@@ -1116,6 +1380,61 @@ export class LayoutComponentPage extends View {
               this.#alertOpen = next;
             }
           }
+        };
+      },
+      [
+        new SelectKnob(
+          'dlgSize',
+          'Dialog Size',
+          dialogSizeOptions,
+          () => this.#dialogSize,
+          (v) => {
+            this.#dialogSize = v;
+          }
+        )
+      ],
+      () => `Dialog { open: $(open), size: DialogSize.${dialogSizeCodeName(
+        this.#dialogSize
+      )}, title: 'Inspect Preferences' }\nAlertDialog { open: $(alertOpen), intent: DialogIntent.Danger }`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Dialog & AlertDialog'
+    );
+
+    let drawerStory = specimenStory(
+      (ctx) => {
+        let disabled = ctx.isDisabled();
+        let side = parseDrawerSide(this.#drawerSide);
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Start,
+            gap: 10.0
+          },
+
+          Box {
+            style: wrapRowStyle,
+
+            $(new ButtonView(
+              'Open Drawer',
+              () => {
+                this.#drawerOpen = true;
+              },
+              ButtonVariant.Subtle,
+              ControlSize.Md,
+              null,
+              null,
+              false,
+              false,
+              disabled
+            ))
+            Text(
+              $(`drawerSide=${this.#drawerSide}`)
+            ) { style: monoReadoutStyle }
+          }
           Drawer {
             open: $(this.#drawerOpen),
             side: side,
@@ -1139,6 +1458,79 @@ export class LayoutComponentPage extends View {
                 },
                 ButtonVariant.Outline,
                 ControlSize.Sm
+              )
+            }
+          }
+        };
+      },
+      [
+        new SelectKnob(
+          'drawerSide',
+          'Drawer Side',
+          drawerSideOptions,
+          () => this.#drawerSide,
+          (v) => {
+            this.#drawerSide = v;
+          }
+        )
+      ],
+      () => `Drawer {\n  open: $(open),\n  side: DrawerSide.${drawerSideCodeName(
+        this.#drawerSide
+      )},\n  size: 280.0,\n  title: 'Edge Inspector Drawer'\n}`,
+      false,
+      StoryDrawer.None,
+      false,
+      this.#overlayTheme,
+      'Edge Drawer'
+    );
+
+    let popoverStory = specimenStory(
+      (ctx) => {
+        let disabled = ctx.isDisabled();
+        let placement = parsePlacement(this.#popoverPlacement);
+        let popoverTrigger = new ButtonView(
+          'Open Popover',
+          () => {
+            this.#popoverOpen = !this.#popoverOpen;
+          },
+          ButtonVariant.Outline,
+          ControlSize.Md,
+          null,
+          null,
+          false,
+          false,
+          disabled
+        );
+        return @ui Box {
+          style: Style {
+            width: full,
+            axis: Axis.Column,
+            align: Align.Start,
+            gap: 10.0
+          },
+
+          Box {
+            mark: 'specs-popover-tooltip',
+            style: wrapRowStyle,
+
+            $(popoverTrigger)
+            Tooltip {
+              label: 'Save Snapshot',
+              shortcut: 'Mod+Enter',
+              placement: Placement.TopCenter,
+              delayMs: 100,
+              theme: $(this.#themeSignal()),
+
+              ButtonView(
+                'Hover for Tooltip',
+                null,
+                ButtonVariant.Outline,
+                ControlSize.Md,
+                iconInfo,
+                null,
+                false,
+                false,
+                disabled
               )
             }
           }
@@ -1169,24 +1561,6 @@ export class LayoutComponentPage extends View {
       },
       [
         new SelectKnob(
-          'dlgSize',
-          'Dialog Size',
-          dialogSizeOptions,
-          () => this.#dialogSize,
-          (v) => {
-            this.#dialogSize = v;
-          }
-        ),
-        new SelectKnob(
-          'drawerSide',
-          'Drawer Side',
-          drawerSideOptions,
-          () => this.#drawerSide,
-          (v) => {
-            this.#drawerSide = v;
-          }
-        ),
-        new SelectKnob(
           'placement',
           'Popover Placement',
           placementOptions,
@@ -1196,10 +1570,12 @@ export class LayoutComponentPage extends View {
           }
         )
       ],
-      () => `Dialog { open: $(open), size: DialogSize.${this.#dialogSize} }\nDrawer { open: $(open), side: DrawerSide.${this.#drawerSide} }\nPopover { open: $(open), anchorView: btn }`,
+      () => `Popover { open: $(open), anchorView: trigger, content: ... }\nTooltip { label: 'Save Snapshot', shortcut: 'Mod+Enter' }`,
       false,
+      StoryDrawer.None,
       false,
-      this.#overlayTheme
+      this.#overlayTheme,
+      'Popover & Tooltip'
     );
 
     return @ui Box {
@@ -1211,7 +1587,27 @@ export class LayoutComponentPage extends View {
         this.#meta.summary,
         'Portals & Overlays'
       ))
-      $(playStory)
+      $(catalogSection(
+        'overview',
+        'Dialog & AlertDialog',
+        'Centered modal dialogs with focus trapping, scrim backdrop, Escape dismissal, and destructive confirmation prompts.',
+        dialogStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'drawer',
+        'Edge Drawer',
+        'Slide-over sheets anchored to the left, right, or bottom viewport edge.',
+        drawerStory,
+        this.#toc
+      ))
+      $(catalogSection(
+        'popover-tooltip',
+        'Popover & Tooltip',
+        'Anchor-positioned popovers for transient controls and hover/focus tooltips with keyboard shortcut badges.',
+        popoverStory,
+        this.#toc
+      ))
     };
   }
 
@@ -1240,7 +1636,7 @@ export class LayoutComponentPage extends View {
  * Render one of the 6 Layout & Navigation catalog pages (`components/card-panel`
  * .. `components/overlays`), or `null` if `pageId` belongs to another category.
  */
-export function renderLayoutComponentPage(pageId: String, themeSignal: () => Style, densitySignal: () => Density, overlayTheme: Style = systemTheme): TemplateInstance | null {
+export function renderLayoutComponentPage(pageId: String, themeSignal: () => Style, densitySignal: () => Density, overlayTheme: Style = systemTheme, toc: CatalogToc | null = null): TemplateInstance | null {
   if (pageId == 'components/card-panel'
     || pageId == 'components/split-scroll'
     || pageId == 'components/tabs-breadcrumbs'
@@ -1252,7 +1648,8 @@ export function renderLayoutComponentPage(pageId: String, themeSignal: () => Sty
         meta,
         themeSignal,
         densitySignal,
-        overlayTheme
+        overlayTheme,
+        toc
       );
       return @ui Box {
         style: Style { width: full, axis: Axis.Column, align: Align.Stretch },
