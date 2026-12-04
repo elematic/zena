@@ -306,7 +306,7 @@ final class Grid {
   cols: i32;
   #trees: FixedArray<boolean>;
 
-  new(this.rows, this.cols, trees: FixedArray<boolean>) : #trees = trees {}
+  new(this.rows, this.cols, this.#trees) {}
 
   hasTree(r: i32, c: i32): boolean {
     return this.#trees[r * this.cols + c];
@@ -399,6 +399,115 @@ export async function main() {
       });
       assert.match(logs[1], new RegExp(`^Part 1: ${expectedP1} \\(.+\\)$`));
       assert.match(logs[2], new RegExp(`^Part 2: ${expectedP2} \\(.+\\)$`));
+    }
+  });
+
+  it('runs the Day 4 Perilous Pier Part 1 solution against examples', async () => {
+    const timerSource = `
+import {monotonic, Duration} from 'zena:time';
+import {div} from 'zena:math';
+
+export function formatDuration(d: Duration): String {
+  let ns = d as i64;
+  if (ns <= (0 as i64)) {
+    return '0 µs';
+  }
+  if (ns < (1000 as i64)) {
+    return \`\${ns} ns\`;
+  }
+  if (ns < (1000000 as i64)) {
+    let us = div(ns, 1000 as i64);
+    return \`\${us} µs\`;
+  }
+  let tenths = div(ns, 100000 as i64);
+  return \`\${div(tenths, 10 as i64)}.\${tenths % (10 as i64)} ms\`;
+}
+
+export function time<T>(fn: () => T): (T, String) {
+  let start = monotonic();
+  let result = fn();
+  let elapsed = monotonic() - start;
+  return (result, formatDuration(elapsed));
+}
+`;
+    const mainSource = `
+import {readFile} from 'zena:fs';
+import {min} from 'zena:math';
+import {time} from './timer.zena';
+
+let wildcard = '?'.utf8[0];
+
+function isValidPeriod(bytes: StringUtf8View, p: i32) {
+  let n = bytes.length;
+  let limit = min(p, n - p);
+  for (let r in 0..limit) {
+    var expected: u8 = 0;
+    for (var i = r; i < n; i += p) {
+      let b = bytes[i];
+      if (b != wildcard) {
+        if (expected == 0) {
+          expected = b;
+        } else if (b != expected) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+function minInstructions(barcode: String) {
+  let bytes = barcode.utf8;
+  let n = bytes.length;
+  for (let p in 1..n) {
+    if (isValidPeriod(bytes, p)) {
+      return p;
+    }
+  }
+  return n;
+}
+
+function parseBarcodes(input: String) {
+  return new Array.from(
+    input
+      .trim()
+      .split('\\n')
+      .map((line) => line.trim())
+      .filter((line) => !line.isEmpty)
+  );
+}
+
+function part1(barcodes: Array<String>) {
+  var total = 0;
+  for (let barcode in barcodes) {
+    total += minInstructions(barcode);
+  }
+  return total;
+}
+
+export async function main() {
+  let input = await readFile('input.txt');
+  let (barcodes, parseTime) = time(() => parseBarcodes(input));
+  let (p1, t1) = time(() => part1(barcodes));
+  console.log(\`Parse: \${parseTime}\`);
+  console.log(\`Part 1: \${p1} (\${t1})\`);
+}
+`;
+    for (const [input, expectedP1] of [
+      ['rgbrgbrgbr\n?rv\no??v???y\n??bg?v??\n??b?????\n???\n', 16],
+      ['rgbrgbrgbr\n', 3],
+      ['?rv\n', 2],
+      ['o??v???y\n', 5],
+      ['??bg?v??\n', 4],
+      ['??b?????\n', 1],
+      ['???\n', 1],
+    ] as const) {
+      const logs = await runPlaygroundSnippet(mainSource, {
+        'main.zena': mainSource,
+        'timer.zena': timerSource,
+        'input.txt': input,
+      });
+      assert.match(logs[1], new RegExp(`^Part 1: ${expectedP1} \\(.+\\)$`));
     }
   });
 });
