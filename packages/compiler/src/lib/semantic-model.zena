@@ -489,11 +489,44 @@ export final class PurityObligation(
   inEnsures: boolean
 )
 
+/**
+ * A function or method whose body must change nothing: one declared
+ * `readonly`, or a method that overrides a `readonly` method or
+ * implements a `readonly` method of an interface
+ * (docs/design/pure-functions.md, "Declaration"). Settled with the
+ * `PurityObligation`s, for the same reason: the answer depends on the
+ * bodies of what the body calls.
+ */
+export final class ReadOnlyObligation(
+  /** A `FunctionDeclaration` or a `MethodDefinition`. */
+  declaration: Node,
+  /** What made the promise, to begin the error with: "The 'readonly' function 'size'". */
+  subject: String
+)
+
 export final class SemanticModel {
   var typeIdGenerator: IdGenerator<TypeId> | null = null;
 
   /** The expressions of this module that must be free of effects. */
   purityObligations = new Array<PurityObligation>();
+
+  /** The functions and methods of this module that must change nothing. */
+  readOnlyObligations = new Array<ReadOnlyObligation>();
+
+  /** Records `obligation`, once however often its declaration is checked. */
+  addReadOnlyObligation(obligation: ReadOnlyObligation): void {
+    for (let recorded in this.readOnlyObligations) {
+      if (recorded.declaration === obligation.declaration) { return; }
+    }
+    this.readOnlyObligations.push(obligation);
+  }
+
+  /** Whether settling this module's obligations needs the bodies of other modules. */
+  hasPurityObligations: boolean {
+    get {
+      return this.purityObligations.length > 0 || this.readOnlyObligations.length > 0;
+    }
+  }
 
   /** Records `obligation`, once however often its expression is checked. */
   addPurityObligation(obligation: PurityObligation): void {

@@ -49,14 +49,32 @@ and `checkPurityObligations` in `compiler.zena` settles them after the
 check loop, adding its diagnostics to the library's result. A library
 that already has errors is passed over.
 
+A body that must change nothing is recorded the same way, as a
+`ReadOnlyObligation`: a function or method declared `readonly`
+(`checker/statements.zena`, `checkMethodBody`), and a method that
+overrides a `readonly` method or implements one of an interface
+(`readOnlyPromiseOf` in `checker/classes.zena`, which reads
+`MethodInfo.isReadonly` up the superclasses and through the interfaces
+each implements). The checker has to be the one to record it, and not
+the analysis to find it afterwards, for the reason in the next
+paragraph.
+
 A verdict depends on bodies, and an export signature says nothing about
 a body. So an incremental check that checks anything again also checks
-again every library whose previous result holds an obligation
-(`checkCompilation`, where `mustCheck` is built). A new analysis is
-made per check; nothing of it is carried from one to the next.
+again every library whose previous result holds an obligation of either
+kind (`SemanticModel.hasPurityObligations`; `checkCompilation`, where
+`mustCheck` is built). A new analysis is made per check; nothing of it
+is carried from one to the next.
+
+Where a member is used through an interface there is no body, and the
+analysis takes the interface's declaration for it
+(`#interfacePromisesReadOnly`): a `readonly` method, a getter that is
+not `mutating`, a field. `eq` and `hash` on a value of a type parameter
+change nothing.
 
 `src/test/purity_test.zena` asks for verdicts directly, and
-`tests/language/semantics/contracts/static-*.zena` are the programs.
+`tests/language/semantics/contracts/static-*.zena` and `readonly.zena`
+are the programs.
 
 ## WebAssembly Code Generation
 
