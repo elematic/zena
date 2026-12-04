@@ -10724,6 +10724,9 @@ export final class FunctionLowerer {
         args.push(value);
       }
     }
+    // The verifier is told which member of which interface the call
+    // names (`IrSources.interfaceCalls`).
+    let first = this.#cx().interfaceCallStart();
     let vt = this.b.emit(IrOp.iface_vtable, fatPtr.fields[1].type, recv, -1);
     let fieldRef = this.b.addRef(new IrRefField(vst, memberName));
     let callee = this.b.emit(
@@ -10733,6 +10736,7 @@ export final class FunctionLowerer {
         this.#requireSupported(r, 'interface result type');
       }
       let projs = this.b.callRefMulti(callee, args, sig.returns);
+      this.#cx().noteInterfaceCall(first, it, memberName, recv, args, projs);
       let outs = multiOut as GrowableArray<i32>;
       for (let pj in projs) {
         outs.push(pj);
@@ -10744,7 +10748,10 @@ export final class FunctionLowerer {
       this.#requireSupported(sig.returns[0], 'interface result type');
       resultType = sig.returns[0];
     }
-    return this.b.callRef(callee, args, resultType);
+    let result = this.b.callRef(callee, args, resultType);
+    let results = if (resultType != null) growable<i32>([result]) else new GrowableArray<i32>();
+    this.#cx().noteInterfaceCall(first, it, memberName, recv, args, results);
+    return result;
   }
 
   #classTypeOfValue(value: i32): ClassType | null {

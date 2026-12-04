@@ -1,9 +1,10 @@
 import { Set, HashMap, HashSet } from 'zena:collections';
 import {
   Node, Expression, NodeId, ImportSpecifier, FunctionExpression, MethodDefinition, DeclareFunction, VariableDeclaration, FunctionDeclaration, IdentifierPattern,
-  ContractClause, ContractKind, ContractMode,
+  ContractClause, ContractKind, ContractMode, InterfaceDeclaration, MethodSignature,
+  AccessorSignature,
 } from '../ast.zena';
-import { SemanticModel } from '../semantic-model.zena';
+import { SemanticModel, memberKeyOf } from '../semantic-model.zena';
 import { SymbolId, noSymbolId } from '../scope/symbol.zena';
 import { ByteBuffer, growable, i32ToString } from 'zena:core';
 import {
@@ -411,6 +412,9 @@ function getStructKey(name: String | null, fields: GrowableArray<WasmField>) {
 function getArrayKey(elementType: ValType, isMutable: boolean) {
   return new ArrayKey(elementType, isMutable);
 }
+
+/** An interface's declaration, with the model of the library that declares it. */
+final class DeclaredInterface(declaration: InterfaceDeclaration, model: SemanticModel)
 
 export final class WasmStruct extends WasmType {
   var superStruct: WasmStruct | null = null;
@@ -1736,6 +1740,72 @@ export final class WasmModule {
   globalMap = new Map<SymbolId, WasmGlobal>();
 
   var program: Program | null = null;
+
+  /**
+   * By symbol, the interfaces the program's libraries declare, with the
+   * model of each (`interfaceMemberDeclaration`); built on first use.
+   */
+  var #interfaceDeclarations: HashMap<SymbolId, DeclaredInterface> | null = null;
+
+  /**
+   * The declaration of the member `key` (a method's name, or `get#name`
+   * and `set#name` for an accessor) of the interface `it`, or of an
+   * interface it extends: a `MethodSignature` or an `AccessorSignature`.
+   * Null when no signature has that key, as for an overload's slot, whose
+   * key adds the signature's.
+   */
+  interfaceMemberDeclaration(it: InterfaceType, key: String): Node | null {
+    let declared = this.#declaredInterface(it);
+    if (declared != null) {
+      for (let member in declared.declaration.body) {
+        if (member is MethodSignature && memberKeyOf(declared.model, member.name) == key) {
+          return member;
+        }
+        if (member is AccessorSignature) {
+          let name = memberKeyOf(declared.model, member.name);
+          if ((member.hasGetter && key == `get#${name}`) ||
+              (member.hasSetter && key == `set#${name}`)) {
+            return member;
+          }
+        }
+      }
+    }
+    for (let parent in it.extendsList) {
+      let found = this.interfaceMemberDeclaration(parent, key);
+      if (found != null) {
+        return found;
+      }
+    }
+    return null;
+  }
+
+  #declaredInterface(it: InterfaceType): DeclaredInterface | null {
+    var declarations = this.#interfaceDeclarations;
+    if (declarations == null) {
+      let found = new HashMap<SymbolId, DeclaredInterface>();
+      let program = this.program;
+      if (program != null) {
+        for (let unit in program.units) {
+          for (let stmt in unit.ast.body) {
+            if (stmt is InterfaceDeclaration) {
+              let interfaceSymbol = unit.model.resolve(stmt);
+              if (interfaceSymbol != null) {
+                found[interfaceSymbol.id] = new DeclaredInterface(stmt, unit.model);
+              }
+            }
+          }
+        }
+      }
+      this.#interfaceDeclarations = found;
+      declarations = found;
+    }
+    var source = it;
+    while (source.genericSource != null) {
+      source = source.genericSource as InterfaceType;
+    }
+    return declarations.get(source.symbolId) ?? null;
+  }
+
   var target: String = "";
   var stringClass: ClassType | null = null;
   var templateStringsArrayClass: ClassType | null = null;

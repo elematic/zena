@@ -1002,6 +1002,52 @@ export final class IrRecordReadSite {
 }
 
 /**
+ * A call through an interface (`IrSources.interfaceCalls`): a method
+ * call, an accessor read or write, or the iteration protocol's
+ * `:iterator` and `next`, on a value held as the interface. It
+ * dispatches through the interface's vtable in every program, so, like
+ * a record read, it marks nothing a program can lower differently; it
+ * tells the verifier which member of which interface is called, whose
+ * declaration has the clauses every implementation keeps.
+ *
+ * The instructions from `first` to `last` are the call: the vtable
+ * loaded from the fat pointer, the member's slot read, and the
+ * `call_ref`. `receiver` and the arguments are made before them, and
+ * only the results are read after them.
+ */
+export final class IrInterfaceCallSite {
+  /** The node lowering was working on: the call, the member expression, or the `for` loop. */
+  access: Node | null;
+  /** The interface called through. */
+  interfaceType: InterfaceType;
+  /**
+   * The member's slot: its name for a method (with a signature key for
+   * an overload), `get#name` or `set#name` for an accessor.
+   */
+  key: String;
+  /**
+   * The member's declaration in the interface or one it extends, a
+   * `MethodSignature` or an `AccessorSignature`; null for an overload,
+   * whose slot names one of several signatures, and for a member the
+   * compile does not declare (a field).
+   */
+  declaration: Node | null;
+  /** The value held as the interface: its fat pointer. */
+  receiver: i32;
+  /** The instance taken out of the fat pointer, then the arguments. */
+  args: GrowableArray<i32>;
+  /** The call's values: none, one, or one per lane of an inline tuple. */
+  results: GrowableArray<i32>;
+  /** The call's first instruction. */
+  first: i32;
+  /** The call's last instruction. */
+  last: i32;
+
+  new(this.access, this.interfaceType, this.key, this.declaration, this.receiver,
+      this.args, this.results, this.first, this.last);
+}
+
+/**
  * Where a body's instructions and values come from in the source, for
  * the verifier. Lowering records it only while a `LoweredBodySink` is
  * listening (`WasmModule.loweredBodySink`), and no pass keeps it up to
@@ -1064,6 +1110,11 @@ export final class IrSources {
    * in the order lowering made them.
    */
   recordReads = new Array<IrRecordReadSite>();
+  /**
+   * In every compile for the verifier, every call through an interface,
+   * in the order lowering made them.
+   */
+  interfaceCalls = new Array<IrInterfaceCallSite>();
 
   /** Records `node` for instruction `inst`, the next one made. */
   noteInstruction(inst: i32, node: Node | null): void {

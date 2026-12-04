@@ -7,8 +7,9 @@ the open operations, member reads and writes (`IrSources.members`),
 calls of class methods, `hashCode` among them (`IrSources.calls`),
 `==` on class values (`IrSources.equalities`) and type tests against
 an interface (`IrSources.typeTests`) are recorded. A record's field
-read lowers alike in every program, and is recorded so the verifier
-knows the field (`IrSources.recordReads`). The operations on a type
+read and a call through an interface lower alike in every program,
+and are recorded so the verifier knows the field and the member
+(`IrSources.recordReads`, `IrSources.interfaceCalls`). The operations on a type
 parameter are not recorded, and stand-in type arguments are not
 built, so the ZIR the verifier reads
 (`compileForVerification`, [ir.md](./ir.md) §4.2) still depends on the
@@ -220,7 +221,7 @@ it is.
 | open operation                                                                         | recorded as                                     | what the verifier takes it to mean                                                                        |
 | -------------------------------------------------------------------------------------- | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | read or write an open member of a value of an open class                               | `IrMemberSite`                                  | the field, or a call of an accessor a subclass declares, known by the member's declaration                |
-| call an open method of a value of an open class, or a method through an open interface | `IrCallSite`, for a class method                | a call known by the clauses and the write bound (`readonly`) of the declaration the call names            |
+| call an open method of a value of an open class, or a method through an open interface | `IrCallSite`; `IrInterfaceCallSite`             | a call known by the clauses and the write bound (`readonly`) of the declaration the call names            |
 | `==` or `hashCode` on a value of an open class or of type `T`                          | `IrEqualitySite`, `IrCallSite`; not yet for `T` | a call of the `operator ==` or `hashCode` of the value's class, or identity when that class declares none |
 | `is` and `as` against an interface, or involving `T`                                   | `IrTypeTestSite`; not yet for `T`               | a test of the value's class                                                                               |
 | read a field of a record through a wider record type                                   | `IrRecordReadSite`, though lowered alike        | the field's value                                                                                         |
@@ -314,9 +315,11 @@ For calls:
   call only as a call it has no body or clauses for.
 - A call through an interface dispatches in every program, so its
   instructions do not depend on the program: an interface method call,
-  and the iteration protocol's `:iterator` and `next`, which a `for`
-  loop calls on the value packed as `Iterable`. It is not recorded, and
-  the verifier would need a record to know the declaration it names.
+  an accessor read or write through an interface, and the iteration
+  protocol's `:iterator` and `next`, which a `for` loop calls on the
+  value packed as `Iterable`. Each is recorded all the same, in every
+  compile for the verifier (`IrSources.interfaceCalls`), with the
+  member's declaration, so that the verifier can read its clauses.
 
 For type tests against an interface:
 

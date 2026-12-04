@@ -475,7 +475,7 @@ a `LoweredBodySink` before any pass runs, with `IrBody.sources` filled
 in. A `gen` or `async` body is handed over before the split rewrites it,
 so `yield_` and `await_` are still there. Nothing is emitted.
 
-`IrSources` (`ir/ir.zena`) holds ten tables:
+`IrSources` (`ir/ir.zena`) holds eleven tables:
 
 - `nodes`, by instruction: the innermost statement or expression being
   lowered when the instruction was made, a contract clause for its
@@ -572,6 +572,18 @@ so `yield_` and `await_` are still there. Nothing is emitted.
   These are lowered alike in every program; the record says which
   field they read. Records are immutable, so the result is the field's
   value.
+
+- `interfaceCalls`, in every compile for the verifier: each call
+  through an interface (`IrInterfaceCallSite`): a method call, an
+  accessor read or write through an interface, and the iteration
+  protocol's `:iterator` and `next`. The record holds the interface,
+  the member's slot key (`name`, `get#name`, `set#name`, or a name with
+  an overload's signature key), its declaration (a `MethodSignature`
+  or `AccessorSignature` of the interface or one it extends; null for
+  an overload's slot), the fat pointer, the arguments (the instance
+  first), the results, and the first and last instructions: the
+  vtable's load, the slot's read and the `call_ref`. These are lowered
+  alike in every program; the record says which member they call.
 
 Outside these records, two programs lower a body the same way except
 for the numbers they give string literals: a literal is a `const_i32`,
