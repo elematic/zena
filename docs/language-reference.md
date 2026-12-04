@@ -1873,11 +1873,19 @@ function keep(n: i32): i32 static requires (positive(n)) { ... }
 ```
 
 The compiler follows the bodies of the functions a condition calls to
-decide this. It cannot follow a call of a function value, a call
-through an interface, a `for`/`in` loop over anything but an array or
-an integer range, or a host function, and treats each as an effect. A function may build and
+decide this. It cannot follow a call of a function value, a `for`/`in`
+loop over anything but an array or an integer range, or a host
+function, and treats each as an effect. A function may build and
 fill objects of its own: one that collects its result in a new array
 only reads, as far as its callers can tell.
+
+A call through an interface has no one body to follow. It counts as
+changing nothing when the interface says so: a method or operator
+declared `readonly`, a getter that is not `mutating`, and a field
+(see [`readonly` and `mutating`](#readonly-and-mutating)). Any other
+member used through an interface is an effect. Comparing two values of
+a type parameter with `==`, and hashing one, change nothing, whatever
+class the values have.
 
 `requires`, `ensures`, `invariant` and `debug` are contextual keywords
 and stay available as identifiers; `static` is a keyword, and means a
@@ -1932,10 +1940,13 @@ interface Cursor {
 }
 ```
 
-The compiler reads both modifiers and does not check them yet: a
-`readonly` body that assigns a field, and a getter without `mutating`
-that does, compile today. The checks, and the rule that an override
-keeps the promise, are in `docs/design/pure-functions.md`.
+The compiler takes an interface at its word: where a `static`
+condition calls a `readonly` member or reads a getter through an
+interface, the call changes nothing. It does not check a body against
+either modifier yet: a `readonly` body that assigns a field, and a
+getter without `mutating` that does, compile today. The checks, and
+the rule that an override keeps the promise, are in
+`docs/design/pure-functions.md`.
 
 `readonly` and `mutating` are contextual keywords. `readonly` is a
 modifier only directly before `function` or before a member's name, and
