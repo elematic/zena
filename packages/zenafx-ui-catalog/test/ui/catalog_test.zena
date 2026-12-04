@@ -6,6 +6,7 @@
  */
 
 import {equal, isFalse, isTrue} from 'zena:assert';
+import {findNodesByMark, readNodeMetrics, readTextMetrics} from 'zenafx-ui';
 import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
 import {suite, test} from 'zena:test';
 import {CatalogApp} from '../../src/main.zena';
@@ -26,29 +27,55 @@ export let tests = suite(
         );
         try {
           let snap = host.sceneSnapshot();
-          isTrue(snap.contains('ZenaFX UI Catalog'));
-          isTrue(snap.contains('Interactive Token & Control Preview'));
-          isTrue(snap.contains('Pressed 0x'));
+          isTrue(snap.contains('ZenaFX UI Catalog'), 'expected catalog title');
+          isTrue(
+            snap.contains('Interactive Token & Control Preview'),
+            'expected story title'
+          );
+          isTrue(snap.contains('Pressed 0x'), 'expected Pressed 0x');
 
-          await host.clickText('Apply Tokens', true);
+          let applyRects = host.findText('Apply Tokens', true);
+          isTrue(applyRects.length >= 1, 'expected Apply Tokens node');
+          var applyTarget = applyRects[0];
+          for (let r in applyRects) {
+            if (r.y < applyTarget.y) {
+              applyTarget = r;
+            }
+          }
+          await host.clickRect(applyTarget);
           await host.settle();
-          isTrue(host.sceneSnapshot().contains('Pressed 1x'));
+          isTrue(
+            host.sceneSnapshot().contains('Pressed 1x'),
+            'expected Pressed 1x after clicking Apply Tokens'
+          );
 
           await host.clickText('Redlines', true);
           await host.settle();
-          isTrue(host.sceneSnapshot().contains('redlines=on'));
+          isTrue(
+            host.sceneSnapshot().contains('redlines=on'),
+            'expected redlines=on banner'
+          );
 
           await host.clickText('2x', true);
           await host.settle();
-          isTrue(host.sceneSnapshot().contains('zoom=2x'));
+          isTrue(
+            host.sceneSnapshot().contains('zoom=2x'),
+            'expected zoom=2x banner'
+          );
 
           await host.clickText('Code', true);
           await host.settle();
-          isFalse(host.sceneSnapshot().contains('new ButtonView('));
+          isFalse(
+            host.sceneSnapshot().contains('new ButtonView('),
+            'expected Code pane collapsed'
+          );
 
           await host.clickText('Code', true);
           await host.settle();
-          isTrue(host.sceneSnapshot().contains('ButtonView'));
+          isTrue(
+            host.sceneSnapshot().contains('ButtonView'),
+            'expected Code pane reopened'
+          );
         } finally {
           host.unmount();
         };
@@ -206,6 +233,339 @@ export let tests = suite(
           isTrue(
             host.sceneSnapshot().contains('Button & SegmentedControl Specimen'),
             'expected specimen title on components/button'
+          );
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'applies Story 2x zoom scale, forced Hover/Focus states, and live Redlines for typography and spacing',
+      async () => {
+        let app = new CatalogApp(
+          new CatalogState(new CatalogConfig('styles/typography'))
+        );
+        let host = await TestHost.mount(
+          app,
+          { width: 1440 as u32, height: 900 as u32 }
+        );
+        try {
+          await host.clickText('Redlines', true);
+          await host.settle();
+          let typoSnap = host.sceneSnapshot();
+          isTrue(
+            typoSnap.contains('redlines=on'),
+            'expected typography redlines=on'
+          );
+          isTrue(
+            typoSnap.contains('asc='),
+            'expected typography ascent metric'
+          );
+          isTrue(
+            typoSnap.contains('cap='),
+            'expected typography capHeight metric'
+          );
+          isTrue(
+            typoSnap.contains('xH='),
+            'expected typography xHeight metric'
+          );
+          isTrue(
+            typoSnap.contains('base='),
+            'expected typography baseline metric'
+          );
+          isTrue(
+            typoSnap.contains('desc='),
+            'expected typography descent metric'
+          );
+          isTrue(
+            typoSnap.contains('base:'),
+            'expected typography redline chip'
+          );
+          let typoTexts = findNodesByMark(app, 'redline-text');
+          equal(typoTexts.length, 1, 'expected marked typography text node');
+          let tm = readTextMetrics(typoTexts[0]);
+          isTrue(tm != null, 'expected Parley TextMetrics on redline-text');
+          if (tm != null) {
+            isTrue(tm.baseline > 10.0 as f32, 'expected positive baseline');
+            isTrue(tm.capHeight > 5.0 as f32, 'expected positive capHeight');
+            isTrue(tm.xHeight > 4.0 as f32, 'expected positive xHeight');
+          };
+
+          isTrue(
+            app.navigate('styles/spacing'),
+            'expected navigate to styles/spacing'
+          );
+          await host.settle();
+          await host.clickText('Redlines', true);
+          await host.settle();
+          let spaceSnap = host.sceneSnapshot();
+          isTrue(
+            spaceSnap.contains('pad=16'),
+            'expected spacing pad=16 readout'
+          );
+          isTrue(
+            spaceSnap.contains('margin=4'),
+            'expected spacing margin=4 readout'
+          );
+          isTrue(
+            spaceSnap.contains('gap=16'),
+            'expected spacing gap=16 readout'
+          );
+          let spaceRows = findNodesByMark(app, 'redline-row');
+          equal(spaceRows.length, 1, 'expected marked spacing row');
+          let sm = readNodeMetrics(spaceRows[0]);
+          isTrue(sm != null, 'expected NodeMetrics on redline-row');
+          if (sm != null) {
+            isTrue(sm.padding.top > 15.5 as f32, 'expected 16px top padding');
+            isTrue(sm.margin.top > 3.5 as f32, 'expected 4px top margin');
+            isTrue(sm.gap > 15.5 as f32, 'expected 16px flex gap');
+          };
+
+          isTrue(app.navigate('welcome'), 'expected navigate to welcome');
+          await host.settle();
+          await host.clickText('2x', true);
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('zoom=2x'),
+            'expected zoom=2x banner on welcome'
+          );
+          let zoomNodes = findNodesByMark(app, 'story-stage-zoom');
+          equal(zoomNodes.length, 1, 'expected story-stage-zoom node');
+          let zm = readNodeMetrics(zoomNodes[0]);
+          isTrue(zm != null, 'expected metrics for story-stage-zoom');
+          if (zm != null) {
+            isTrue(zm.scale > 1.9 as f32, 'expected scale=2.0 on zoom stage');
+            isTrue(
+              zm.bounds.width < 600.0 as f32,
+              'expected 1x layout width reflowed for 2x zoom'
+            );
+            isTrue(
+              zm.visualBounds.width > 950.0 as f32,
+              'expected 2x visual width expanded back to card width'
+            );
+          };
+
+          let defaultRects = host.findText('Default', true);
+          isTrue(
+            defaultRects.length >= 1,
+            'expected State Select Default trigger'
+          );
+          var stateSelectRect = defaultRects[0];
+          for (let r in defaultRects) {
+            if (r.y < stateSelectRect.y) {
+              stateSelectRect = r;
+            }
+          }
+          await host.clickRect(stateSelectRect);
+          await host.settle();
+          await host.clickText('Focus', true);
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('state=Focus'),
+            'expected state=Focus banner'
+          );
+
+          let focusRects = host.findText('Focus', true);
+          isTrue(focusRects.length >= 1, 'expected State Select Focus trigger');
+          var focusSelectRect = focusRects[0];
+          for (let r in focusRects) {
+            if (r.y < focusSelectRect.y) {
+              focusSelectRect = r;
+            }
+          }
+          await host.clickRect(focusSelectRect);
+          await host.settle();
+          await host.clickText('Hover', true);
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('state=Hover'),
+            'expected state=Hover banner'
+          );
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'renders all 17 Text, Media, Data, and App component pages and exercises interactive controls',
+      async () => {
+        let app = new CatalogApp(
+          new CatalogState(new CatalogConfig('components/heading'))
+        );
+        let host = await TestHost.mount(
+          app,
+          { width: 1440 as u32, height: 900 as u32 }
+        );
+        try {
+          isTrue(
+            host
+              .sceneSnapshot()
+              .contains('Heading, Paragraph & Blockquote Specimen'),
+            'expected components/heading'
+          );
+
+          isTrue(app.navigate('components/inline'));
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('Strong weight'),
+            'expected components/inline'
+          );
+          await host.clickText('Read Design Tokens ↗', true);
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('Activated 1x'),
+            'expected Link press count update'
+          );
+
+          isTrue(app.navigate('components/badge'));
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('Tone × Variant Matrix'),
+            'expected components/badge'
+          );
+          await host.clickText('Redlines', true);
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('box '),
+            'expected box redline metrics on badge page'
+          );
+
+          isTrue(app.navigate('components/callout'));
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('Semantic Callout & Alert Gallery'),
+            'expected components/callout'
+          );
+
+          isTrue(app.navigate('components/code-block'));
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('CodeBlock Specimen'),
+            'expected components/code-block'
+          );
+
+          isTrue(app.navigate('components/kbd'));
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('macOS vs Cross-Platform Rendering'),
+            'expected components/kbd'
+          );
+
+          isTrue(app.navigate('components/markdown'));
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('MarkdownView Specimen'),
+            'expected components/markdown'
+          );
+
+          isTrue(app.navigate('components/icon'));
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('Multi-color IDE file icons:'),
+            'expected components/icon'
+          );
+
+          isTrue(app.navigate('components/image'));
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('decoded 8x8 PNG'),
+            'expected components/image'
+          );
+
+          isTrue(app.navigate('components/avatar'));
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('Size & Status Gallery'),
+            'expected components/avatar'
+          );
+
+          isTrue(app.navigate('components/figure'));
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('Figure & Figcaption Specimen'),
+            'expected components/figure'
+          );
+
+          isTrue(app.navigate('components/data-table'));
+          await host.settle();
+          let tableSnap = host.sceneSnapshot();
+          isTrue(
+            tableSnap.contains('DataTable Specimen'),
+            'expected components/data-table'
+          );
+          isTrue(
+            tableSnap.contains('zenafx-ui-catalog'),
+            'expected table row data'
+          );
+
+          isTrue(app.navigate('components/tree-view'));
+          await host.settle();
+          let treeSnap = host.sceneSnapshot();
+          isTrue(
+            treeSnap.contains('TreeView Specimen'),
+            'expected components/tree-view'
+          );
+          isTrue(
+            treeSnap.contains('story.zena'),
+            'expected expanded tree child'
+          );
+
+          isTrue(app.navigate('components/miller-columns'));
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('MillerColumns Specimen'),
+            'expected components/miller-columns'
+          );
+
+          isTrue(app.navigate('components/toolbar-status'));
+          await host.settle();
+          isTrue(
+            host
+              .sceneSnapshot()
+              .contains('Toolbar, ActivityBar & StatusBar Specimen'),
+            'expected components/toolbar-status'
+          );
+          await host.clickText('Save', true);
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('Toolbar: Save pressed'),
+            'expected toolbar click readout'
+          );
+
+          isTrue(app.navigate('components/menu'));
+          await host.settle();
+          let menuSnap = host.sceneSnapshot();
+          isTrue(
+            menuSnap.contains(
+              'MenuBar, MenuButton, MenuPanel & ContextMenu Specimen'
+            ),
+            'expected components/menu'
+          );
+          isTrue(
+            menuSnap.contains('Save Workspace'),
+            'expected inline MenuPanel row'
+          );
+
+          isTrue(app.navigate('components/command-toast'));
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('Inline Toast Tone Variants'),
+            'expected components/command-toast'
+          );
+          await host.clickText('Show Toast', true);
+          await host.settle();
+          isTrue(
+            host.sceneSnapshot().contains('Enqueued info toast'),
+            'expected ToastHost enqueue log'
+          );
+          await host.clickText('Open Specimen Palette', true);
+          await host.settle();
+          equal(
+            host.findRole('dialog').length,
+            1,
+            'expected specimen palette open'
           );
         } finally {
           host.unmount();

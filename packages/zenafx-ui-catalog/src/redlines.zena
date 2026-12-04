@@ -1,0 +1,811 @@
+/**
+ * Live runtime layout & typography redline inspector (`src/redlines.zena`).
+ *
+ * Queries real laid-out nodes (`findNodes`, `findNodesByMark`, `nodeChildren`,
+ * `readNodeMetrics`, and `readTextMetrics`) and renders crisp non-blocking
+ * visual overlays for margins, padding, gaps, radii, dimensions, and Parley
+ * text metrics (`ascent`, `capHeight`, `xHeight`, `baseline`, `descent`).
+ */
+
+import {Color, Edges} from 'zenafx:ui/style';
+import {
+  Align,
+  Axis,
+  Box,
+  Corners,
+  NodeMetrics,
+  NodeRef,
+  Position,
+  QueryNode,
+  Style,
+  TemplateInstance,
+  Text,
+  TextMetrics,
+  WhiteSpace,
+  accentTextOnSolid,
+  amber,
+  blue,
+  defaultFontMono,
+  findNodes,
+  full,
+  green,
+  indigo,
+  nodeChildren,
+  purple,
+  px,
+  readNodeMetrics,
+  readTextMetrics,
+  red,
+  teal,
+  textColorProp,
+  ui,
+  useProp,
+  withAlpha,
+} from 'zenafx-ui';
+
+/** Laid-out flex sibling gap stripe measured between adjacent children. */
+export final class RedlineGapStripe {
+  x: f32;
+  y: f32;
+  w: f32;
+  h: f32;
+  pxValue: f32;
+  isRow: boolean;
+
+  new(this.x, this.y, this.w, this.h, this.pxValue, this.isRow) {}
+}
+
+/** Measured box-model specimen entry in viewport-relative pixels. */
+export final class RedlineBoxEntry {
+  mark: String;
+  x: f32;
+  y: f32;
+  w: f32;
+  h: f32;
+  designW: f32;
+  designH: f32;
+  scale: f32;
+  margin: Edges;
+  padding: Edges;
+  borderWidths: Edges;
+  cornerRadii: Corners;
+  axis: Axis;
+  gap: f32;
+
+  new(this.mark, this.x, this.y, this.w, this.h, this.designW, this.designH, this.scale, this.margin, this.padding, this.borderWidths, this.cornerRadii, this.axis, this.gap) {}
+}
+
+/** Measured Parley text specimen entry in viewport-relative pixels. */
+export final class RedlineTextEntry {
+  mark: String;
+  x: f32;
+  y: f32;
+  w: f32;
+  h: f32;
+  lineX: f32;
+  lineW: f32;
+  ascentY: f32;
+  capY: f32;
+  xHeightY: f32;
+  baselineY: f32;
+  descentY: f32;
+  metrics: TextMetrics;
+
+  new(this.mark, this.x, this.y, this.w, this.h, this.lineX, this.lineW, this.ascentY, this.capY, this.xHeightY, this.baselineY, this.descentY, this.metrics) {}
+}
+
+/** Full set of measured redline overlays for one `Story` stage pass. */
+export final class RedlineSnapshot {
+  boxes: Array<RedlineBoxEntry>;
+  gaps: Array<RedlineGapStripe>;
+  texts: Array<RedlineTextEntry>;
+  summary: String;
+
+  new(this.boxes, this.gaps, this.texts, this.summary) {}
+}
+
+export let emptyRedlineSnapshot = new RedlineSnapshot([], [], [], '');
+
+function maxF32(a: f32, b: f32) {
+  return if (a > b) a else b;
+}
+
+function minF32(a: f32, b: f32) {
+  return if (a < b) a else b;
+}
+
+function clampF32(v: f32, lo: f32, hi: f32) {
+  if (v < lo) {
+    return lo;
+  }
+  if (v > hi) {
+    return hi;
+  }
+  return v;
+}
+
+/** Format a floating-point pixel metric cleanly (`12` or `12.5`). */
+export function formatMetricPx(v: f32): String {
+  let scaled = v * 10.0;
+  let tenths = (if (scaled >= 0.0) scaled + 0.5 else scaled - 0.5) as i32;
+  let whole = tenths / 10;
+  let frac = tenths - whole * 10;
+  let absFrac = if (frac < 0) -frac else frac;
+  if (absFrac == 0) {
+    return `${whole}`;
+  }
+  return `${whole}.${absFrac}`;
+}
+
+function hasAnyEdge(e: Edges) {
+  return e.top > 0.5 || e.right > 0.5 || e.bottom > 0.5 || e.left > 0.5;
+}
+
+function hasAnyRadius(c: Corners) {
+  return c.topLeft > 0.5
+    || c.topRight > 0.5
+    || c.bottomRight > 0.5
+    || c.bottomLeft > 0.5;
+}
+
+function formatEdgesShort(e: Edges) {
+  let t = formatMetricPx(e.top);
+  let r = formatMetricPx(e.right);
+  let b = formatMetricPx(e.bottom);
+  let l = formatMetricPx(e.left);
+  if (t == r && r == b && b == l) {
+    return t;
+  }
+  if (t == b && l == r) {
+    return `${t}/${r}`;
+  }
+  return `${t} ${r} ${b} ${l}`;
+}
+
+function isInterestingBox(n: NodeRef, m: NodeMetrics): boolean {
+  if (n.isText) {
+    return false;
+  }
+  if (m.bounds.width < 12.0 || m.bounds.height < 12.0) {
+    return false;
+  }
+  if (n.mark.startsWith('redline')) {
+    return true;
+  }
+  return n.focusable
+    || hasAnyEdge(m.margin)
+    || hasAnyEdge(m.padding)
+    || m.gap > 0.5
+    || hasAnyRadius(m.cornerRadii);
+}
+
+function collectGapsForBox(boxNode: NodeRef, rootX: f32, rootY: f32, m: NodeMetrics, out: GrowableArray<RedlineGapStripe>) {
+  if (m.gap <= 0.5) {
+    return;
+  }
+  let children = nodeChildren(boxNode);
+  if (children.length < 2) {
+    return;
+  }
+  var prev: NodeMetrics | null = null;
+  var count = 0;
+  for (let child in children) {
+    let cm = readNodeMetrics(child);
+    if (cm != null
+      && cm.visualBounds.width > 1.0
+      && cm.visualBounds.height > 1.0) {
+      if (prev != null && count < 4) {
+        let pm = prev;
+        let px0 = pm.visualBounds.x - rootX;
+        let py0 = pm.visualBounds.y - rootY;
+        let pw0 = pm.visualBounds.width;
+        let ph0 = pm.visualBounds.height;
+        let cx1 = cm.visualBounds.x - rootX;
+        let cy1 = cm.visualBounds.y - rootY;
+        let cw1 = cm.visualBounds.width;
+        let ch1 = cm.visualBounds.height;
+        if (m.axis == Axis.Row) {
+          let gapW = cx1 - (px0 + pw0);
+          let sameRow = cy1 < py0 + ph0 && cy1 + ch1 > py0;
+          if (sameRow && gapW >= 1.5 && gapW <= m.gap * m.scale + 4.0) {
+            let yTop = maxF32(py0, cy1);
+            let yBot = minF32(py0 + ph0, cy1 + ch1);
+            if (yBot - yTop >= 4.0) {
+              out.push(
+                new RedlineGapStripe(
+                  px0 + pw0,
+                  yTop,
+                  gapW,
+                  yBot - yTop,
+                  m.gap,
+                  true
+                )
+              );
+              count += 1;
+            }
+          }
+        } else {
+          let gapH = cy1 - (py0 + ph0);
+          let sameCol = cx1 < px0 + pw0 && cx1 + cw1 > px0;
+          if (sameCol && gapH >= 1.5 && gapH <= m.gap * m.scale + 4.0) {
+            let xLeft = maxF32(px0, cx1);
+            let xRight = minF32(px0 + pw0, cx1 + cw1);
+            if (xRight - xLeft >= 4.0) {
+              out.push(
+                new RedlineGapStripe(
+                  xLeft,
+                  py0 + ph0,
+                  xRight - xLeft,
+                  gapH,
+                  m.gap,
+                  false
+                )
+              );
+              count += 1;
+            }
+          }
+        }
+      }
+      prev = cm;
+    }
+  }
+}
+
+function buildSummary(boxes: Array<RedlineBoxEntry>, texts: Array<RedlineTextEntry>) {
+  let parts = new GrowableArray<String>();
+  if (boxes.length > 0) {
+    let b = boxes[0];
+    parts.push(`box ${formatMetricPx(b.designW)}x${formatMetricPx(b.designH)}`);
+    if (hasAnyEdge(b.padding)) {
+      parts.push(`pad=${formatEdgesShort(b.padding)}`);
+    }
+    if (hasAnyEdge(b.margin)) {
+      parts.push(`margin=${formatEdgesShort(b.margin)}`);
+    }
+    if (b.gap > 0.5) {
+      parts.push(`gap=${formatMetricPx(b.gap)}`);
+    }
+    if (hasAnyRadius(b.cornerRadii)) {
+      parts.push(`r=${formatMetricPx(b.cornerRadii.topLeft)}`);
+    }
+  }
+  if (texts.length > 0) {
+    let t = texts[0];
+    let tm = t.metrics;
+    parts.push(
+      `text asc=${formatMetricPx(
+        tm.ascent
+      )} cap=${formatMetricPx(
+        tm.capHeight
+      )} xH=${formatMetricPx(
+        tm.xHeight
+      )} base=${formatMetricPx(tm.baseline)} desc=${formatMetricPx(tm.descent)}`
+    );
+  }
+  if (parts.length == 0) {
+    return 'No laid-out nodes measured';
+  }
+  var joined = '';
+  for (let p in parts) {
+    if (joined.isEmpty) {
+      joined = p;
+    } else {
+      joined = `${joined} · ${p}`;
+    }
+  }
+  return joined;
+}
+
+/**
+ * Measure live boxes, flex gaps, and shaped text metrics inside `stageRoot`.
+ * Explicit nodes marked with `redline*` take priority; otherwise primary
+ * containers and text elements are sampled cleanly without clutter.
+ */
+export function collectRedlineSnapshot(stageRoot: QueryNode, fallbackScale: f32 = 1.0): RedlineSnapshot {
+  let rootM = readNodeMetrics(stageRoot);
+  if (rootM == null) {
+    return emptyRedlineSnapshot;
+  }
+  let rootX = rootM.visualBounds.x;
+  let rootY = rootM.visualBounds.y;
+
+  let allNodes = findNodes(stageRoot);
+  let markedBoxes = new GrowableArray<NodeRef>();
+  let markedTexts = new GrowableArray<NodeRef>();
+  let autoBoxes = new GrowableArray<NodeRef>();
+  let autoTexts = new GrowableArray<NodeRef>();
+
+  for (let n in allNodes) {
+    if (n.mark == 'story-stage-zoom' || n.mark == 'story-redline-root') {
+      continue;
+    }
+    if (n.mark.startsWith('redline')) {
+      if (n.isText) {
+        markedTexts.push(n);
+      } else {
+        markedBoxes.push(n);
+      }
+      continue;
+    }
+    if (n.isText) {
+      autoTexts.push(n);
+    } else {
+      autoBoxes.push(n);
+    }
+  }
+
+  let chosenBoxes = new GrowableArray<RedlineBoxEntry>();
+  let chosenGaps = new GrowableArray<RedlineGapStripe>();
+  let hasMarkedBoxes = markedBoxes.length > 0;
+  let hasMarkedTexts = markedTexts.length > 0;
+  let boxSource = if (hasMarkedBoxes) markedBoxes else autoBoxes;
+  let maxBoxes = if (hasMarkedBoxes) 4 else 1;
+
+  for (let b in boxSource) {
+    if (chosenBoxes.length >= maxBoxes) {
+      break;
+    }
+    let m = readNodeMetrics(b);
+    if (m != null && (hasMarkedBoxes || isInterestingBox(b, m))) {
+      let sc = if (m.scale > 0.0) m.scale else fallbackScale;
+      let vx = m.visualBounds.x - rootX;
+      let vy = m.visualBounds.y - rootY;
+      chosenBoxes.push(
+        new RedlineBoxEntry(
+          b.mark,
+          vx,
+          vy,
+          m.visualBounds.width,
+          m.visualBounds.height,
+          m.bounds.width,
+          m.bounds.height,
+          sc,
+          m.margin,
+          m.padding,
+          m.borderWidths,
+          m.cornerRadii,
+          m.axis,
+          m.gap
+        )
+      );
+      collectGapsForBox(b, rootX, rootY, m, chosenGaps);
+    }
+  }
+
+  if (markedBoxes.length > 0 && chosenGaps.length == 0) {
+    for (let b in autoBoxes) {
+      let m = readNodeMetrics(b);
+      if (m != null && m.gap > 0.5) {
+        collectGapsForBox(b, rootX, rootY, m, chosenGaps);
+        if (chosenGaps.length > 0) {
+          break;
+        }
+      }
+    }
+  }
+
+  let chosenTexts = new GrowableArray<RedlineTextEntry>();
+  let skipAutoTexts = hasMarkedBoxes && !hasMarkedTexts;
+  if (!skipAutoTexts) {
+    let textSource = if (hasMarkedTexts) markedTexts else autoTexts;
+    let maxTexts = if (hasMarkedTexts) 4 else 1;
+
+    for (let t in textSource) {
+      if (chosenTexts.length >= maxTexts) {
+        break;
+      }
+      let m = readNodeMetrics(t);
+      let tm = readTextMetrics(t);
+      if (m != null && tm != null && tm.width >= 20.0 && tm.height >= 8.0) {
+        let sc = if (m.scale > 0.0) m.scale else fallbackScale;
+        let vx = m.visualBounds.x - rootX;
+        let vy = m.visualBounds.y - rootY;
+        let baseY = vy + tm.baseline * sc;
+        let ascY = baseY - tm.ascent * sc;
+        let capY = baseY - tm.capHeight * sc;
+        let xhY = baseY - tm.xHeight * sc;
+        let descY = baseY + tm.descent * sc;
+        let lx = vx + tm.firstLineX * sc;
+        let lw = maxF32(tm.width * sc, 24.0);
+        chosenTexts.push(
+          new RedlineTextEntry(
+            t.mark,
+            vx,
+            vy,
+            m.visualBounds.width,
+            m.visualBounds.height,
+            lx,
+            lw,
+            ascY,
+            capY,
+            xhY,
+            baseY,
+            descY,
+            tm
+          )
+        );
+      }
+    }
+  }
+
+  let boxesArr = chosenBoxes.toArray();
+  let gapsArr = chosenGaps.toArray();
+  let textsArr = chosenTexts.toArray();
+  let summary = buildSummary(boxesArr, textsArr);
+  return new RedlineSnapshot(boxesArr, gapsArr, textsArr, summary);
+}
+
+let stretchLayerStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let shrinkLayerStyle = Style {
+  axis: Axis.Column,
+  align: Align.Start,
+  shrink: 0.0
+};
+
+let chipTextStyle = Style {
+  fontFamily: defaultFontMono,
+  fontSize: 9.5,
+  fontWeight: 600,
+  whiteSpace: WhiteSpace.NoWrap,
+
+  useProp(textColorProp, accentTextOnSolid)
+};
+
+function makeBand(x: f32, y: f32, w: f32, h: f32, fill: Color) {
+  // Render at BFS depth >= 7 so overlays paint above stage containers without
+  // placing a full-stage box that would intercept pointer events.
+  let leaf = @ui Box {
+    style: Style { width: full, height: full, background: fill, shrink: 0.0 }
+  };
+  return @ui Box {
+    style: Style {
+      position: Position.Absolute,
+      left: px(x),
+      top: px(y),
+      width: px(w),
+      height: px(h),
+      shrink: 0.0
+    },
+
+    Box {
+      style: stretchLayerStyle,
+
+      Box {
+        style: stretchLayerStyle,
+
+        Box {
+          style: stretchLayerStyle,
+
+          Box {
+            style: stretchLayerStyle,
+
+            Box {
+              style: stretchLayerStyle,
+
+              Box {
+                style: stretchLayerStyle,
+
+                $(leaf)
+              }
+            }
+          }
+        }
+      }
+    }
+  };
+}
+
+function makeRuleLine(x: f32, y: f32, w: f32, thickness: f32, fill: Color) {
+  return makeBand(x, y, w, thickness, fill);
+}
+
+function makeCalloutChip(x: f32, y: f32, label: String, bg: Color) {
+  let leaf = @ui Box {
+    style: Style {
+      padding: { x: 4.0, y: 1.0 },
+      background: bg,
+      cornerRadius: 3.0,
+      shrink: 0.0
+    },
+
+    Text(label) { style: chipTextStyle }
+  };
+  return @ui Box {
+    style: Style {
+      position: Position.Absolute,
+      left: px(x),
+      top: px(y),
+      shrink: 0.0
+    },
+
+    Box {
+      style: shrinkLayerStyle,
+
+      Box {
+        style: shrinkLayerStyle,
+
+        Box {
+          style: shrinkLayerStyle,
+
+          Box {
+            style: shrinkLayerStyle,
+
+            Box {
+              style: shrinkLayerStyle,
+
+              Box {
+                style: shrinkLayerStyle,
+
+                Box {
+                  style: shrinkLayerStyle,
+
+                  $(leaf)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  };
+}
+
+function pushOutlineEdges(out: GrowableArray<TemplateInstance>, x: f32, y: f32, w: f32, h: f32, stroke: Color, viewW: f32, viewH: f32) {
+  let cx = clampF32(x, 0.0, maxF32(viewW - 1.0, 0.0));
+  let cy = clampF32(y, 0.0, maxF32(viewH - 1.0, 0.0));
+  let cw = clampF32(w, 1.0, maxF32(viewW - cx, 1.0));
+  let ch = clampF32(h, 1.0, maxF32(viewH - cy, 1.0));
+  out.push(makeBand(cx, cy, cw, 1.0, stroke));
+  out.push(makeBand(cx, maxF32(cy + ch - 1.0, cy), cw, 1.0, stroke));
+  out.push(makeBand(cx, cy, 1.0, ch, stroke));
+  out.push(makeBand(maxF32(cx + cw - 1.0, cx), cy, 1.0, ch, stroke));
+}
+
+function pushEdgeBands(out: GrowableArray<TemplateInstance>, outerX: f32, outerY: f32, outerW: f32, outerH: f32, top: f32, right: f32, bottom: f32, left: f32, fill: Color, viewW: f32, viewH: f32) {
+  if (top >= 1.0) {
+    let bx = clampF32(outerX, 0.0, viewW);
+    let by = clampF32(outerY, 0.0, viewH);
+    let bw = clampF32(outerW, 0.0, maxF32(viewW - bx, 0.0));
+    let bh = clampF32(top, 0.0, maxF32(viewH - by, 0.0));
+    if (bw >= 1.0 && bh >= 1.0) {
+      out.push(makeBand(bx, by, bw, bh, fill));
+    }
+  }
+  if (bottom >= 1.0) {
+    let bx = clampF32(outerX, 0.0, viewW);
+    let by = clampF32(outerY + outerH - bottom, 0.0, viewH);
+    let bw = clampF32(outerW, 0.0, maxF32(viewW - bx, 0.0));
+    let bh = clampF32(bottom, 0.0, maxF32(viewH - by, 0.0));
+    if (bw >= 1.0 && bh >= 1.0) {
+      out.push(makeBand(bx, by, bw, bh, fill));
+    }
+  }
+  let midY = outerY + top;
+  let midH = maxF32(outerH - top - bottom, 0.0);
+  if (midH >= 1.0) {
+    if (left >= 1.0) {
+      let bx = clampF32(outerX, 0.0, viewW);
+      let by = clampF32(midY, 0.0, viewH);
+      let bw = clampF32(left, 0.0, maxF32(viewW - bx, 0.0));
+      let bh = clampF32(midH, 0.0, maxF32(viewH - by, 0.0));
+      if (bw >= 1.0 && bh >= 1.0) {
+        out.push(makeBand(bx, by, bw, bh, fill));
+      }
+    }
+    if (right >= 1.0) {
+      let bx = clampF32(outerX + outerW - right, 0.0, viewW);
+      let by = clampF32(midY, 0.0, viewH);
+      let bw = clampF32(right, 0.0, maxF32(viewW - bx, 0.0));
+      let bh = clampF32(midH, 0.0, maxF32(viewH - by, 0.0));
+      if (bw >= 1.0 && bh >= 1.0) {
+        out.push(makeBand(bx, by, bw, bh, fill));
+      }
+    }
+  }
+}
+
+/**
+ * Render non-blocking `Position.Absolute` redline bands, typography metric rules,
+ * and dimension chips directly over `story-redline-root`.
+ */
+export function renderRedlineOverlays(snap: RedlineSnapshot, viewportW: f32, viewportH: f32): Array<TemplateInstance> {
+  if (viewportW < 8.0 || viewportH < 8.0) {
+    return [];
+  }
+  let out = new GrowableArray<TemplateInstance>();
+  let marginFill = withAlpha(amber.s500, 0.24 as f32);
+  let paddingFill = withAlpha(green.s500, 0.20 as f32);
+  let gapFill = withAlpha(indigo.s500, 0.22 as f32);
+  let boxStroke = withAlpha(blue.s600, 0.85 as f32);
+  let textFrameStroke = withAlpha(purple.s500, 0.45 as f32);
+  let ascentColor = withAlpha(teal.s600, 0.85 as f32);
+  let capColor = withAlpha(indigo.s600, 0.90 as f32);
+  let xhColor = withAlpha(purple.s600, 0.90 as f32);
+  let baseColor = withAlpha(red.s600, 0.95 as f32);
+  let descColor = withAlpha(teal.s700, 0.85 as f32);
+
+  for (let b in snap.boxes) {
+    let sc = b.scale;
+    // Margin bands outside border box
+    let mt = b.margin.top * sc;
+    let mr = b.margin.right * sc;
+    let mb = b.margin.bottom * sc;
+    let ml = b.margin.left * sc;
+    if (mt >= 1.0 || mr >= 1.0 || mb >= 1.0 || ml >= 1.0) {
+      pushEdgeBands(
+        out,
+        b.x - ml,
+        b.y - mt,
+        b.w + ml + mr,
+        b.h + mt + mb,
+        mt,
+        mr,
+        mb,
+        ml,
+        marginFill,
+        viewportW,
+        viewportH
+      );
+    }
+
+    // Padding bands inside border box
+    let bt = b.borderWidths.top * sc;
+    let br = b.borderWidths.right * sc;
+    let bb = b.borderWidths.bottom * sc;
+    let bl = b.borderWidths.left * sc;
+    let pt = b.padding.top * sc;
+    let pr = b.padding.right * sc;
+    let pb = b.padding.bottom * sc;
+    let pl = b.padding.left * sc;
+    if (pt >= 1.0 || pr >= 1.0 || pb >= 1.0 || pl >= 1.0) {
+      pushEdgeBands(
+        out,
+        b.x + bl,
+        b.y + bt,
+        maxF32(b.w - bl - br, 0.0),
+        maxF32(b.h - bt - bb, 0.0),
+        pt,
+        pr,
+        pb,
+        pl,
+        paddingFill,
+        viewportW,
+        viewportH
+      );
+    }
+
+    // 1px perimeter outline edges (leaves interior clickable)
+    pushOutlineEdges(out, b.x, b.y, b.w, b.h, boxStroke, viewportW, viewportH);
+
+    // Compact callout badge on top-right or top-left of box
+    var badgeText = `${formatMetricPx(b.designW)}x${formatMetricPx(b.designH)}`;
+    if (hasAnyEdge(b.padding)) {
+      badgeText = `${badgeText} p:${formatEdgesShort(b.padding)}`;
+    }
+    if (hasAnyRadius(b.cornerRadii)) {
+      badgeText = `${badgeText} r:${formatMetricPx(b.cornerRadii.topLeft)}`;
+    }
+    let chipX = clampF32(b.x, 2.0, maxF32(viewportW - 150.0, 2.0));
+    let chipY = clampF32(
+      if (b.y >= 16.0) b.y - 15.0 else b.y + 2.0,
+      2.0,
+      maxF32(viewportH - 16.0, 2.0)
+    );
+    out.push(
+      makeCalloutChip(
+        chipX,
+        chipY,
+        badgeText,
+        withAlpha(blue.s700, 0.90 as f32)
+      )
+    );
+  }
+
+  for (let g in snap.gaps) {
+    let gx = clampF32(g.x, 0.0, viewportW);
+    let gy = clampF32(g.y, 0.0, viewportH);
+    let gw = clampF32(g.w, 1.0, maxF32(viewportW - gx, 1.0));
+    let gh = clampF32(g.h, 1.0, maxF32(viewportH - gy, 1.0));
+    out.push(makeBand(gx, gy, gw, gh, gapFill));
+    let labelX = clampF32(gx, 2.0, maxF32(viewportW - 36.0, 2.0));
+    let labelY = clampF32(
+      gy + gh * 0.5 - 7.0,
+      2.0,
+      maxF32(viewportH - 16.0, 2.0)
+    );
+    out.push(
+      makeCalloutChip(
+        labelX,
+        labelY,
+        `${formatMetricPx(g.pxValue)}`,
+        withAlpha(indigo.s700, 0.92 as f32)
+      )
+    );
+  }
+
+  for (let t in snap.texts) {
+    let lx = clampF32(t.lineX, 0.0, maxF32(viewportW - 12.0, 0.0));
+    let lw = clampF32(t.lineW + 8.0, 12.0, maxF32(viewportW - lx, 12.0));
+    pushOutlineEdges(
+      out,
+      t.x,
+      t.y,
+      t.w,
+      t.h,
+      textFrameStroke,
+      viewportW,
+      viewportH
+    );
+    out.push(
+      makeRuleLine(
+        lx,
+        clampF32(t.ascentY, 0.0, viewportH - 1.0),
+        lw,
+        1.0,
+        ascentColor
+      )
+    );
+    out.push(
+      makeRuleLine(
+        lx,
+        clampF32(t.capY, 0.0, viewportH - 1.0),
+        lw,
+        1.0,
+        capColor
+      )
+    );
+    out.push(
+      makeRuleLine(
+        lx,
+        clampF32(t.xHeightY, 0.0, viewportH - 1.0),
+        lw,
+        1.0,
+        xhColor
+      )
+    );
+    out.push(
+      makeRuleLine(
+        lx,
+        clampF32(t.baselineY, 0.0, viewportH - 2.0),
+        lw,
+        1.5,
+        baseColor
+      )
+    );
+    out.push(
+      makeRuleLine(
+        lx,
+        clampF32(t.descentY, 0.0, viewportH - 1.0),
+        lw,
+        1.0,
+        descColor
+      )
+    );
+
+    let chipX = clampF32(
+      lx + minF32(lw + 4.0, maxF32(viewportW - lx - 140.0, 0.0)),
+      2.0,
+      maxF32(viewportW - 142.0, 2.0)
+    );
+    let chipY = clampF32(
+      if (t.y >= 16.0) t.y - 15.0 else t.y + t.h + 2.0,
+      2.0,
+      maxF32(viewportH - 16.0, 2.0)
+    );
+    let tm = t.metrics;
+    let label = `base:${formatMetricPx(
+      tm.baseline
+    )} xH:${formatMetricPx(tm.xHeight)} cap:${formatMetricPx(tm.capHeight)}`;
+    out.push(
+      makeCalloutChip(chipX, chipY, label, withAlpha(red.s700, 0.90 as f32))
+    );
+  }
+
+  return out;
+}

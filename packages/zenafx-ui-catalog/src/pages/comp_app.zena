@@ -1,0 +1,768 @@
+/**
+ * App & Menus component specimen pages (`components/toolbar-status`,
+ * `components/menu`, `components/command-toast`).
+ */
+
+import {none} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  ActivityBar,
+  ActivityBarItem,
+  Align,
+  Axis,
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  Box,
+  ButtonVariant,
+  ButtonView,
+  CommandItem,
+  CommandPalette,
+  CommandRegistry,
+  ContextMenu,
+  ControlSize,
+  FlexWrap,
+  MenuBar,
+  MenuButton,
+  MenuButtonVariant,
+  MenuEntry,
+  MenuPanel,
+  Orientation,
+  Placement,
+  SelectOption,
+  SemanticTone,
+  StatusBar,
+  StatusSegment,
+  StatusTone,
+  Style,
+  TemplateInstance,
+  Text,
+  Toast,
+  ToastHost,
+  ToastItem,
+  ToastPlacement,
+  ToastTone,
+  ToolbarGroup,
+  ToolbarSeparator,
+  ToolbarSpacer,
+  ToolbarView,
+  View,
+  backgroundProp,
+  black,
+  borderColorProp,
+  borderSubtle,
+  borderWidth,
+  borderWidthProp,
+  cornerRadiusProp,
+  defaultPlatform,
+  full,
+  iconBell,
+  iconCheckCircle,
+  iconCommand,
+  iconFileCode,
+  iconFolder,
+  iconGitBranch,
+  iconPlay,
+  iconSave,
+  iconSearch,
+  iconSettings,
+  iconSparkles,
+  iconTerminal,
+  menuBarItem,
+  menuCheckbox,
+  menuItem,
+  menuRadio,
+  menuSection,
+  menuSeparator,
+  menuSubmenu,
+  px,
+  radiusLg,
+  radiusMd,
+  surfaceRaised,
+  surfaceSunken,
+  systemTheme,
+  ui,
+  useProp,
+  withAlpha,
+} from 'zenafx-ui';
+import {CatalogPageMeta} from '../router.zena';
+import {
+  SelectKnob,
+  Story,
+  StoryContext,
+  StoryKnob,
+  SwitchKnob,
+} from '../story.zena';
+import {
+  captionTextStyle,
+  catalogPageHeader,
+  monoReadoutStyle,
+  pageStackStyle,
+  tokenSectionCard,
+  wrapRowStyle,
+} from '../styles.zena';
+
+let menuVariantOptions: Array<SelectOption> = [
+  { value: 'default', label: 'Default' },
+  { value: 'primary', label: 'Primary' },
+  { value: 'ghost', label: 'Ghost' }
+];
+
+let toastToneOptions: Array<SelectOption> = [
+  { value: 'neutral', label: 'Neutral' },
+  { value: 'info', label: 'Info' },
+  { value: 'success', label: 'Success' },
+  { value: 'warning', label: 'Warning' },
+  { value: 'danger', label: 'Danger' }
+];
+
+let appWellStyle = Style {
+  width: full,
+  padding: { all: 14.0 },
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 12.0,
+
+  useProp(backgroundProp, surfaceSunken)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+};
+
+let chromeShellStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  borderWidth: 1.0,
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderSubtle)
+  useProp(cornerRadiusProp, radiusLg)
+};
+
+function parseToastTone(id: String) {
+  if (id == 'info') {
+    return ToastTone.Info;
+  }
+  if (id == 'success') {
+    return ToastTone.Success;
+  }
+  if (id == 'warning') {
+    return ToastTone.Warning;
+  }
+  if (id == 'danger') {
+    return ToastTone.Danger;
+  }
+  return ToastTone.Neutral;
+}
+
+/** Renderer for all 3 App & Menus component catalog pages. */
+export class CompAppPage extends View {
+  #meta: CatalogPageMeta;
+  #overlayTheme: Style;
+
+  // Toolbar, ActivityBar & StatusBar
+  @signal var #activeRailId: String = 'files';
+  @signal var #showBarBorders: boolean = true;
+  @signal var #barStatus: String = 'Click toolbar, activity rail, or status segment';
+
+  // Menus
+  @signal var #menuVariant: String = 'default';
+  @signal var #menuSplit: boolean = true;
+  @signal var #wordWrapChecked: boolean = true;
+  @signal var #densityRadio: String = 'comfortable';
+  @signal var #menuLog: String = 'Select any menu item, toggle, or submenu';
+
+  // CommandPalette & Toast
+  @signal var #paletteOpen: boolean = false;
+  @signal var #toastTone: String = 'info';
+  @signal var #toastLog: String = 'Trigger a toast or open the specimen palette';
+  #toastHost: ToastHost;
+  #specimenRegistry: CommandRegistry = new CommandRegistry();
+
+  new(meta: CatalogPageMeta, overlayTheme: Style = systemTheme) : #meta = meta, #overlayTheme = overlayTheme, #toastHost = new ToastHost(
+    ToastPlacement.BottomRight,
+    4,
+    16.0,
+    overlayTheme
+  ), super() {
+    this.#specimenRegistry.register(
+      new CommandItem('build.run', 'Run Workspace Build', 'Build', 'Mod+B')
+    );
+    this.#specimenRegistry.register(
+      new CommandItem('test.ui', 'Execute UI Test Suite', 'Test', 'Mod+T')
+    );
+    this.#specimenRegistry.register(
+      new CommandItem(
+        'fmt.check',
+        'Verify Source Formatting',
+        'Lint',
+        'Mod+Shift+F'
+      )
+    );
+    this.#specimenRegistry.register(
+      new CommandItem('theme.toggle', 'Toggle Appearance Mode', 'Appearance')
+    );
+  }
+
+  #buildMenuEntries(): Array<MenuEntry> {
+    return [
+      menuSection('DOCUMENT'),
+      menuItem(
+        'save',
+        'Save Workspace',
+        () => {
+          this.#menuLog = 'Activated: Save Workspace';
+        },
+        iconSave,
+        'Mod+S'
+      ),
+      menuItem(
+        'run',
+        'Run Checks',
+        () => {
+          this.#menuLog = 'Activated: Run Checks';
+        },
+        iconPlay,
+        'Mod+Return'
+      ),
+      menuSeparator(),
+      menuCheckbox(
+        'wrap',
+        'Word Wrap',
+        this.#wordWrapChecked,
+        (next) => {
+          this.#wordWrapChecked = next;
+          this.#menuLog = `Word Wrap = ${next}`;
+        },
+        null,
+        'Alt+Z'
+      ),
+      menuSection('DENSITY'),
+      menuRadio(
+        'd-compact',
+        'Compact',
+        'density',
+        'compact',
+        this.#densityRadio == 'compact',
+        (v) => {
+          this.#densityRadio = v;
+          this.#menuLog = `Density radio = ${v}`;
+        }
+      ),
+      menuRadio(
+        'd-comfortable',
+        'Comfortable',
+        'density',
+        'comfortable',
+        this.#densityRadio == 'comfortable',
+        (v) => {
+          this.#densityRadio = v;
+          this.#menuLog = `Density radio = ${v}`;
+        }
+      ),
+      menuSeparator(),
+      menuSubmenu(
+        'export',
+        'Export Bundle',
+        [
+          menuItem(
+            'export-wasm',
+            'WASM Component',
+            () => {
+              this.#menuLog = 'Exported WASM Component';
+            }
+          ),
+          menuItem(
+            'export-json',
+            'Token JSON',
+            () => {
+              this.#menuLog = 'Exported Token JSON';
+            }
+          )
+        ]
+      )
+    ];
+  }
+
+  #buildToolbarStatusPage(): TemplateInstance {
+    let knobs: Array<StoryKnob> = [
+      new SwitchKnob(
+        'border',
+        'Show Toolbar Border',
+        () => this.#showBarBorders,
+        (v) => {
+          this.#showBarBorders = v;
+        }
+      )
+    ];
+
+    let story = new Story(
+      'Toolbar, ActivityBar & StatusBar Specimen',
+      'Application chrome bars pairing ToolbarGroup, ToolbarSpacer, ActivityBar rail, and semantic StatusBar segments.',
+      (ctx: StoryContext) => {
+        let railItems: Array<ActivityBarItem> = [
+          new ActivityBarItem('files', iconFolder, 'Explorer'),
+          new ActivityBarItem('search', iconSearch, 'Search', 3),
+          new ActivityBarItem('git', iconGitBranch, 'Source Control', 0, '2'),
+          new ActivityBarItem('term', iconTerminal, 'Terminal')
+        ];
+        let leftSegments: Array<StatusSegment> = [
+          new StatusSegment(
+            'branch',
+            'main',
+            iconGitBranch,
+            StatusTone.Neutral
+          ),
+          new StatusSegment(
+            'checks',
+            'All checks green',
+            iconCheckCircle,
+            StatusTone.Success
+          )
+        ];
+        let rightSegments: Array<StatusSegment> = [
+          new StatusSegment('warn', '1 notice', null, StatusTone.Warning),
+          new StatusSegment('pos', 'Ln 42, Col 8', null, StatusTone.Accent)
+        ];
+        return @ui Box {
+          style: appWellStyle,
+
+          Box {
+            mark: 'redline-box',
+            style: chromeShellStyle,
+
+            ToolbarView(
+              Orientation.Horizontal,
+              this.#showBarBorders,
+              'Editor actions'
+            ) {
+              ToolbarGroup(Orientation.Horizontal, 6.0, 'Primary') {
+                $(new ButtonView(
+                  'Save',
+                  () => {
+                    this.#barStatus = 'Toolbar: Save pressed';
+                  },
+                  ButtonVariant.Subtle,
+                  ControlSize.Sm,
+                  iconSave,
+                  null,
+                  ctx.isDisabled()
+                ))
+                $(new ButtonView(
+                  'Run',
+                  () => {
+                    this.#barStatus = 'Toolbar: Run pressed';
+                  },
+                  ButtonVariant.Solid,
+                  ControlSize.Sm,
+                  iconPlay,
+                  null,
+                  ctx.isDisabled()
+                ))
+              }
+              ToolbarSeparator(Orientation.Horizontal)
+              ToolbarSpacer()
+              $(new Badge(
+                `Rail: ${this.#activeRailId}`,
+                SemanticTone.Accent,
+                BadgeVariant.Soft,
+                BadgeSize.Sm
+              ))
+            }
+            Box {
+              style: Style {
+                width: full,
+                height: px(200.0),
+                axis: Axis.Row,
+                align: Align.Stretch
+              },
+
+              $(new ActivityBar(
+                railItems,
+                this.#activeRailId,
+                (id) => {
+                  this.#activeRailId = id;
+                  this.#barStatus = `Activity rail switched to ${id}`;
+                }
+              ))
+              Box {
+                style: Style {
+                  grow: 1.0,
+                  padding: { all: 16.0 },
+                  axis: Axis.Column,
+                  align: Align.Start,
+                  gap: 6.0
+                },
+
+                Text(
+                  `Active Rail Section: ${this.#activeRailId}`
+                ) { style: captionTextStyle }
+                Text(this.#barStatus) { style: monoReadoutStyle }
+              }
+            }
+            $(new StatusBar(
+              leftSegments,
+              rightSegments,
+              (id) => {
+                this.#barStatus = `Status segment clicked: ${id}`;
+              },
+              'Workspace Status'
+            ))
+          }
+        };
+      },
+      knobs,
+      () => `ToolbarView(Orientation.Horizontal, ${this.#showBarBorders}) { ... }\nnew ActivityBar(railItems, '${this.#activeRailId}', onSelect)\nnew StatusBar(leftSegments, rightSegments, onSelect)`,
+      false,
+      false,
+      this.#overlayTheme
+    );
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'COMPONENTS / APP & MENUS',
+        this.#meta.title,
+        this.#meta.summary,
+        'toolbar.zena'
+      ))
+      $(story)
+    };
+  }
+
+  #buildMenuPage(): TemplateInstance {
+    let knobs: Array<StoryKnob> = [
+      new SelectKnob(
+        'variant',
+        'MenuButton Variant',
+        menuVariantOptions,
+        () => this.#menuVariant,
+        (v) => {
+          this.#menuVariant = v;
+        }
+      ),
+      new SwitchKnob(
+        'split',
+        'Split MenuButton',
+        () => this.#menuSplit,
+        (v) => {
+          this.#menuSplit = v;
+        }
+      )
+    ];
+
+    let story = new Story(
+      'MenuBar, MenuButton, MenuPanel & ContextMenu Specimen',
+      'Inspect anchored MenuBar and MenuButton triggers, inline MenuPanel rows (items, checkboxes, radios, submenus), and right-click ContextMenu zones.',
+      (ctx: StoryContext) => {
+        let items = this.#buildMenuEntries();
+        let variant = if (this.#menuVariant == 'primary') {
+          MenuButtonVariant.Primary;
+        } else if (this.#menuVariant == 'ghost') {
+          MenuButtonVariant.Ghost;
+        } else {
+          MenuButtonVariant.Default;
+        };
+        let menus = [
+          menuBarItem(
+            'file',
+            'File',
+            [
+              menuItem('new', 'New File', null, iconFileCode, 'Mod+N'),
+              menuItem('save', 'Save', null, iconSave, 'Mod+S')
+            ]
+          ),
+          menuBarItem('edit', 'Edit', items),
+          menuBarItem(
+            'view',
+            'View',
+            [menuItem('prefs', 'Preferences', null, iconSettings, 'Mod+,')]
+          )
+        ];
+        return @ui Box {
+          mark: 'redline-box',
+          style: appWellStyle,
+
+          $(new MenuBar(
+            menus,
+            (menuId, itemId) => {
+              this.#menuLog = `MenuBar: ${menuId} -> ${itemId}`;
+            },
+            this.#overlayTheme,
+            none,
+            null,
+            'Specimen MenuBar'
+          ))
+          Box {
+            style: wrapRowStyle,
+
+            $(new MenuButton(
+              'Actions',
+              items,
+              (id) => {
+                this.#menuLog = `MenuButton item: ${id}`;
+              },
+              () => {
+                this.#menuLog = 'MenuButton primary action pressed';
+              },
+              this.#menuSplit,
+              iconSparkles,
+              variant,
+              Placement.BottomStart,
+              false,
+              null,
+              ctx.isDisabled(),
+              this.#overlayTheme
+            ))
+            ContextMenu(
+              items,
+              (id) => {
+                this.#menuLog = `ContextMenu selected: ${id}`;
+              },
+              null,
+              ctx.isDisabled(),
+              true,
+              true,
+              null,
+              this.#overlayTheme
+            ) {
+              Box {
+                style: Style {
+                  padding: { x: 14.0, y: 10.0 },
+                  borderWidth: 1.0,
+
+                  useProp(backgroundProp, surfaceRaised)
+                  useProp(borderColorProp, borderSubtle)
+                  useProp(cornerRadiusProp, radiusMd)
+                },
+
+                Text(
+                  'Right-click or Ctrl+click here for ContextMenu'
+                ) { style: captionTextStyle }
+              }
+            }
+          }
+          Box {
+            style: Style {
+              axis: Axis.Row,
+              align: Align.Start,
+              flexWrap: FlexWrap.Wrap,
+              gap: 16.0,
+              width: full
+            },
+
+            $(new MenuPanel(
+              items,
+              this.#overlayTheme,
+              none,
+              null,
+              'Inline MenuPanel',
+              defaultPlatform(),
+              false,
+              false,
+              false,
+              false,
+              (id) => {
+                this.#menuLog = `Inline panel selected: ${id}`;
+              }
+            ))
+            Box {
+              style: Style {
+                grow: 1.0,
+                minWidth: px(200.0),
+                axis: Axis.Column,
+                gap: 6.0
+              },
+
+              Text('Menu Event Readout') { style: captionTextStyle }
+              Text(this.#menuLog) { style: monoReadoutStyle }
+            }
+          }
+        };
+      },
+      knobs,
+      () => `new MenuButton('Actions', items, onSelect, onPrimary, ${this.#menuSplit}, iconSparkles, MenuButtonVariant.${this.#menuVariant})\nnew MenuPanel(items, theme)`,
+      false,
+      false,
+      this.#overlayTheme
+    );
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'COMPONENTS / APP & MENUS',
+        this.#meta.title,
+        this.#meta.summary,
+        'menu.zena'
+      ))
+      $(story)
+    };
+  }
+
+  #buildCommandToastPage(): TemplateInstance {
+    let knobs: Array<StoryKnob> = [
+      new SelectKnob(
+        'tone',
+        'Toast Tone',
+        toastToneOptions,
+        () => this.#toastTone,
+        (v) => {
+          this.#toastTone = v;
+        }
+      )
+    ];
+
+    let story = new Story(
+      'CommandPalette & Toast Specimen',
+      'Trigger fuzzy-filter CommandPalette overlays and enqueue semantic Toast notifications via ToastHost.',
+      (ctx: StoryContext) => {
+        let tone = parseToastTone(this.#toastTone);
+        return @ui Box {
+          mark: 'redline-box',
+          style: appWellStyle,
+
+          Box {
+            style: wrapRowStyle,
+
+            $(new ButtonView(
+              'Open Specimen Palette',
+              () => {
+                this.#paletteOpen = true;
+              },
+              ButtonVariant.Solid,
+              ControlSize.Md,
+              iconCommand,
+              null,
+              ctx.isDisabled()
+            ))
+            $(new ButtonView(
+              'Show Toast',
+              () => {
+                this.#toastHost.show(
+                  'Token Snapshot Ready',
+                  `Triggered ${this.#toastTone} toast notification.`,
+                  tone,
+                  4000,
+                  true,
+                  'Inspect',
+                  () => {
+                    this.#toastLog = 'Toast action button clicked';
+                  }
+                );
+                this.#toastLog = `Enqueued ${this.#toastTone} toast`;
+              },
+              ButtonVariant.Outline,
+              ControlSize.Md,
+              iconBell,
+              null,
+              ctx.isDisabled()
+            ))
+          }
+          Text(this.#toastLog) { style: monoReadoutStyle }
+        };
+      },
+      knobs,
+      () => `toastHost.show('Token Snapshot Ready', 'Triggered notification.', ToastTone.${this.#toastTone})\nCommandPalette(registry, open, onOpenChange, onExecute)`,
+      false,
+      false,
+      this.#overlayTheme
+    );
+
+    return @ui Box {
+      style: pageStackStyle,
+
+      $(catalogPageHeader(
+        'COMPONENTS / APP & MENUS',
+        this.#meta.title,
+        this.#meta.summary,
+        'toast.zena'
+      ))
+      $(this.#toastHost)
+      CommandPalette(
+        this.#specimenRegistry,
+        false,
+        (next) => {
+          this.#paletteOpen = next;
+        },
+        (cmd) => {
+          this.#toastLog = `Executed palette command: ${cmd.id}`;
+        },
+        null,
+        'Filter workspace commands...',
+        'No matching commands',
+        true,
+        true,
+        true,
+        false,
+        null,
+        0 as u32,
+        none,
+        withAlpha(black, 0.45 as f32),
+        this.#overlayTheme
+      ) { open: $(this.#paletteOpen) }
+      $(story)
+      $(tokenSectionCard(
+        'Inline Toast Tone Variants',
+        'Static Toast previews across Neutral, Info, Success, Warning, and Danger tones.',
+        () => @ui Box {
+          style: Style { width: full, axis: Axis.Column, gap: 10.0 },
+
+          $(new Toast(
+            new ToastItem(
+              't1',
+              'Neutral Notice',
+              'Background task queued.',
+              ToastTone.Neutral
+            )
+          ))
+          $(new Toast(
+            new ToastItem(
+              't2',
+              'Info Update',
+              'Theme tokens synchronized across panes.',
+              ToastTone.Info
+            )
+          ))
+          $(new Toast(
+            new ToastItem(
+              't3',
+              'Build Succeeded',
+              'All test targets passed cleanly.',
+              ToastTone.Success
+            )
+          ))
+          $(new Toast(
+            new ToastItem(
+              't4',
+              'Contrast Warning',
+              'High-contrast outline override active.',
+              ToastTone.Warning
+            )
+          ))
+          $(new Toast(
+            new ToastItem(
+              't5',
+              'Validation Error',
+              'Could not persist empty configuration.',
+              ToastTone.Danger
+            )
+          ))
+        }
+      ))
+    };
+  }
+
+  build(): TemplateInstance {
+    let id = this.#meta.id;
+    if (id == 'components/menu') {
+      return this.#buildMenuPage();
+    }
+    if (id == 'components/command-toast') {
+      return this.#buildCommandToastPage();
+    }
+    return this.#buildToolbarStatusPage();
+  }
+}
