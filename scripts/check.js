@@ -28,8 +28,8 @@
  */
 
 import {execFileSync, spawnSync} from 'node:child_process';
-import {existsSync, readFileSync} from 'node:fs';
-import {join} from 'node:path';
+import {existsSync, readFileSync, readdirSync} from 'node:fs';
+import {dirname, join} from 'node:path';
 
 const PRETTIER_EXTENSIONS = /\.(cjs|html|js|json|md|ts)$/;
 const LINTED = /^packages\/.*\.zena$/;
@@ -227,7 +227,9 @@ if (linted.length > 0) {
       // not reported by those tests (#510), but lint checks each file on its
       // own and says so. Libraries for the js target cannot check under the
       // default one, and a library moved without an edit is not this
-      // change's to fix.
+      // change's to fix. A library built against a WIT world imports the
+      // world's interfaces, which only its build command names, so a
+      // library not found beside a `.wit` file is left to that build.
       const unchecked = /^(.+?): does not check \((.*)\); skipped$/.exec(
         finding,
       );
@@ -235,7 +237,13 @@ if (linted.length > 0) {
         unchecked &&
         touched.get(unchecked[1])?.size > 0 &&
         !/(^|[-/])js(-[a-z]+)?\.zena$/.test(unchecked[1]) &&
-        !unchecked[2].includes("'zena:js'")
+        !unchecked[2].includes("'zena:js'") &&
+        !(
+          unchecked[2].includes('Library not found') &&
+          readdirSync(dirname(unchecked[1])).some((name) =>
+            name.endsWith('.wit'),
+          )
+        )
       ) {
         errors.push(
           `${unchecked[1]}: has a type error, line ${unchecked[2]} ` +
