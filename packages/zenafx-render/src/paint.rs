@@ -739,19 +739,46 @@ fn draw_quad(ctx: &mut RenderContext, q: &Quad, ox: f32, oy: f32) {
     let colors = q.effective_border_colors();
     draw_borders(ctx, &bounds, radii, widths, colors, opacity);
 
-    // 4. External focus ring / outline (painted outside box bounds).
+    // 4. External focus ring / outline (painted outside box bounds as an exact
+    // filled ring so rounded corners stay smooth without stroke-join artifacts).
     if let Some(outline) = q.outline
         && outline.width > 0.0
         && outline.color.a > 0.0
     {
-        let expand = outline.offset + outline.width / 2.0;
-        let outline_rect = expand_rect(&bounds, expand);
-        let outline_radii = radii.expand_by(expand);
-        let path = rounded_path(&outline_rect, outline_radii);
-        ctx.set_paint(scale_alpha(outline.color, opacity));
-        ctx.set_stroke(Stroke::new(outline.width as f64));
-        ctx.stroke_path(&path);
+        let outer_expand = outline.offset + outline.width;
+        let outer_rect = expand_rect(&bounds, outer_expand);
+        let outer_radii = radii.expand_by(outer_expand);
+        let inner_rect = expand_rect(&bounds, outline.offset);
+        let inner_radii = radii.expand_by(outline.offset);
+        fill_rounded_ring(
+            ctx,
+            &outer_rect,
+            outer_radii,
+            &inner_rect,
+            inner_radii,
+            scale_alpha(outline.color, opacity),
+        );
     }
+}
+
+fn fill_rounded_ring(
+    ctx: &mut RenderContext,
+    outer_rect: &Rect,
+    outer_radii: Corners,
+    inner_rect: &Rect,
+    inner_radii: Corners,
+    paint: AlphaColor<Srgb>,
+) {
+    if outer_rect.width <= 0.0 || outer_rect.height <= 0.0 {
+        return;
+    }
+    let mut ring = rounded_path(outer_rect, outer_radii);
+    if inner_rect.width > 0.0 && inner_rect.height > 0.0 {
+        let inner_rev = rounded_path(inner_rect, inner_radii).reverse_subpaths();
+        ring.extend(inner_rev.elements().iter().copied());
+    }
+    ctx.set_paint(paint);
+    ctx.fill_path(&ring);
 }
 
 fn draw_shadow(
@@ -828,17 +855,16 @@ fn draw_borders(
     {
         let w = widths.top;
         let color = colors.top.expect("checked above");
-        let inset = inset_rect(bounds, w / 2.0);
-        let inset_radii = Corners {
-            top_left: (radii.top_left - w / 2.0).max(0.0),
-            top_right: (radii.top_right - w / 2.0).max(0.0),
-            bottom_right: (radii.bottom_right - w / 2.0).max(0.0),
-            bottom_left: (radii.bottom_left - w / 2.0).max(0.0),
-        };
-        let path = rounded_path(&inset, inset_radii);
-        ctx.set_paint(scale_alpha(color, opacity));
-        ctx.set_stroke(Stroke::new(w as f64));
-        ctx.stroke_path(&path);
+        let inner_rect = inset_rect(bounds, w);
+        let inner_radii = radii.inset_by(Edges::all(w));
+        fill_rounded_ring(
+            ctx,
+            bounds,
+            radii,
+            &inner_rect,
+            inner_radii,
+            scale_alpha(color, opacity),
+        );
         return;
     }
 
@@ -1916,9 +1942,9 @@ fn rounded_path(r: &Rect, radii: Corners) -> BezPath {
             KRect::new(x0, y0, x1, y1),
             clamped_radii(r.width, r.height, radii),
         )
-        .to_path(0.1)
+        .to_path(0.01)
     } else {
-        KRect::new(x0, y0, x1, y1).to_path(0.1)
+        KRect::new(x0, y0, x1, y1).to_path(0.01)
     }
 }
 
@@ -2293,6 +2319,64 @@ mod tests {
         // Shadow darkens pixels below the box (around y = 51).
         let sh_px = at(&p, 30, 51);
         assert!(sh_px.r < 250, "shadow {sh_px:?}");
+
+        // Rounded external focus ring and pill 1px border have continuous corner arcs at 1x and 2x.
+        for scale in [1.0_f32, 2.0_f32] {
+            let w = (160.0 * scale) as u16;
+            let h = (80.0 * scale) as u16;
+            let mut pr = Painter::new(w, h);
+            pr.set_scale(scale);
+            let ring_quad = Quad {
+                bounds: Rect {
+                    x: 20.0,
+                    y: 20.0,
+                    width: 100.0,
+                    height: 36.0,
+                },
+                background: Some(WHITE),
+                border_color: Some(Color::rgb(0.85, 0.15, 0.15)),
+                border_colors: None,
+                border_width: 1.0,
+                border_widths: None,
+                corner_radius: 9999.0,
+                corner_radii: None,
+                opacity: 1.0,
+                shadow: None,
+                outline: Some(crate::types::Outline {
+                    width: 2.0,
+                    color: Color::rgb(0.1, 0.45, 0.95),
+                    offset: 2.0,
+                }),
+            };
+            pr.draw(&[Command::Quad(ring_quad)], WHITE, &text);
+            // Sample every 22.5-degree point along top-left corner arc of focus ring
+            // Center of top-left corner is (40, 38) with outer radius 22, inner radius 20 -> midline r = 21
+            let cx = 20.0 + 18.0;
+            let cy = 20.0 + 18.0;
+            let r_mid = 18.0 + 2.0 + 1.0;
+            for step in 1..=5 {
+                let theta = std::f32::consts::FRAC_PI_2 * (step as f32 / 6.0);
+                let px_x = ((cx - r_mid * theta.cos()) * scale).floor() as u16;
+                let px_y = ((cy - r_mid * theta.sin()) * scale).floor() as u16;
+                let c = at(&pr, px_x, px_y);
+                assert!(
+                    c.b > 180 && c.b.saturating_sub(c.r) > 90,
+                    "expected continuous blue focus ring at scale={scale} step={step} ({px_x},{px_y}), got {c:?}"
+                );
+            }
+            // Check 1px pill border midline along top-left corner arc (r = 18 - 0.5 = 17.5)
+            let b_mid = 17.5_f32;
+            for step in 1..=5 {
+                let theta = std::f32::consts::FRAC_PI_2 * (step as f32 / 6.0);
+                let px_x = ((cx - b_mid * theta.cos()) * scale).floor() as u16;
+                let px_y = ((cy - b_mid * theta.sin()) * scale).floor() as u16;
+                let c = at(&pr, px_x, px_y);
+                assert!(
+                    c.r > 150 && c.r.saturating_sub(c.b) > 70,
+                    "expected continuous red pill border at scale={scale} step={step} ({px_x},{px_y}), got {c:?}"
+                );
+            }
+        }
 
         // Rounded clip leaves corner pixel untouched.
         let mut p2 = Painter::new(40, 40);

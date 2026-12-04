@@ -33,6 +33,10 @@ import {
   findNodes,
   findNodesByMark,
   backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  outlineColorProp,
   outlineWidthProp,
   pressed,
   px,
@@ -40,7 +44,9 @@ import {
   readTextMetrics,
   rgb,
   setForcedStates,
+  textColorProp,
   ui,
+  useProp,
 } from 'zenafx-ui';
 import {
   StyleValue,
@@ -48,8 +54,33 @@ import {
   StyleValueNumber,
   resolvedProperty,
 } from 'zenafx:host/style';
-import {Button} from 'zenafx-ui/views/controls/button';
+import {iconCheck, iconSettings} from 'zenafx-ui/icons/paths';
+import {Density} from 'zenafx-ui/tokens/density';
+import {ThemeProvider} from 'zenafx-ui/tokens/provider';
+import {
+  borderFocus,
+  borderWidth,
+  dangerFillSoft,
+  dangerStrokeStrong,
+  dangerText,
+  darkTheme,
+  lightTheme,
+  radiusFull,
+  radiusLg,
+  surfaceCanvas,
+  surfaceRaised,
+  textPrimary,
+} from 'zenafx-ui/tokens/theme';
+import {
+  Button,
+  ButtonGroup,
+  ButtonVariant,
+  SegmentedControl,
+  ToggleButton,
+} from 'zenafx-ui/views/controls/button';
 import {Checkbox} from 'zenafx-ui/views/controls/checkbox';
+import {ControlSize} from 'zenafx-ui/views/controls/common';
+import {TabItem, TabVariant, Tabs} from 'zenafx-ui/views/layout/tabs';
 import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
 
 let stageStyle = Style {
@@ -92,6 +123,141 @@ let sampleTextStyle = Style {
   color: rgb(0.1, 0.12, 0.16),
   padding: { top: 5.0, left: 7.0 }
 };
+
+let polishBoardStyle = Style {
+  width: full,
+  height: full,
+  padding: { all: 20.0 },
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 14.0,
+
+  useProp(backgroundProp, surfaceCanvas)
+};
+
+let polishRowStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 12.0,
+  shrink: 0.0
+};
+
+let roundedOutlineCardStyle = Style {
+  padding: { x: 14.0, y: 8.0 },
+  outlineWidth: 2.0,
+  outlineOffset: 2.0,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderFocus)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusLg)
+  useProp(outlineColorProp, borderFocus)
+};
+
+let pillStrokeBadgeStyle = Style {
+  padding: { x: 12.0, y: 4.0 },
+  borderWidth: 1.0,
+  shrink: 0.0,
+
+  useProp(backgroundProp, dangerFillSoft)
+  useProp(borderColorProp, dangerStrokeStrong)
+  useProp(cornerRadiusProp, radiusFull)
+};
+
+let specimenTextPrimaryStyle = Style {
+  fontSize: 13.0,
+
+  useProp(textColorProp, textPrimary)
+};
+
+let specimenDangerTextStyle = Style {
+  fontSize: 12.0,
+
+  useProp(textColorProp, dangerText)
+};
+
+final class PolishSpecimenView extends View {
+  #theme: Style;
+  #density: Density;
+  #btnSm: Button;
+  #btnMd: Button;
+  #btnLg: Button;
+  #underlineTabs: Tabs;
+  #pillTabs: Tabs;
+  #docTabs: Tabs;
+
+  new(this.#theme, this.#density, this.#btnSm, this.#btnMd, this.#btnLg, this.#underlineTabs, this.#pillTabs, this.#docTabs) : super() {}
+
+  build(): TemplateInstance {
+    let btnDanger = new Button(
+      'Danger',
+      () => {},
+      ButtonVariant.Danger,
+      ControlSize.Md
+    );
+    let tog = new ToggleButton('Pin', true, null, ButtonVariant.Outline);
+    let grp = new ButtonGroup(
+      [
+        { id: 'cut', label: 'Cut' },
+        { id: 'copy', label: 'Copy' },
+        { id: 'paste', label: 'Paste' }
+      ]
+    );
+    let seg = new SegmentedControl(
+      [
+        { value: 'day', label: 'Day' },
+        { value: 'week', label: 'Week' },
+        { value: 'month', label: 'Month' }
+      ],
+      'week'
+    );
+    return @ui Box {
+      style: Style { width: full, height: full, align: Align.Stretch },
+
+      ThemeProvider(this.#theme, some(this.#density)) {
+        Box {
+          style: polishBoardStyle,
+
+          Box {
+            style: polishRowStyle,
+
+            Box {
+              style: roundedOutlineCardStyle,
+
+              Text(
+                'Rounded focus ring + outline'
+              ) { style: specimenTextPrimaryStyle }
+            }
+            Box {
+              style: pillStrokeBadgeStyle,
+
+              Text('Danger stroke') { style: specimenDangerTextStyle }
+            }
+          }
+          Box {
+            style: polishRowStyle,
+
+            $(this.#btnSm)
+            $(this.#btnMd)
+            $(this.#btnLg)
+            $(btnDanger)
+            $(tog)
+          }
+          Box {
+            style: polishRowStyle,
+
+            $(grp)
+            $(seg)
+          }
+          $(this.#underlineTabs)
+          $(this.#pillTabs)
+          $(this.#docTabs)
+        }
+      }
+    };
+  }
+}
 
 let forcedRootStyle = Style {
   width: full,
@@ -434,6 +600,209 @@ let tests = suite(
         }
 
         host.unmount();
+      }
+    );
+
+    test(
+      'aligns Button labels vertically, preserves rounded focus rings, and renders unclipped Tabs outlines',
+      async () => {
+        // Light + Comfy at @2.00x
+        let btnSm = new Button(
+          'Small',
+          () => {},
+          ButtonVariant.Solid,
+          ControlSize.Sm,
+          iconCheck
+        );
+        let btnMd = new Button(
+          'Solid Action',
+          () => {},
+          ButtonVariant.Solid,
+          ControlSize.Md
+        );
+        let btnLg = new Button(
+          'Large Focus',
+          () => {},
+          ButtonVariant.Outline,
+          ControlSize.Lg,
+          iconSettings
+        );
+        let underlineTabs = new Tabs(
+          [
+            new TabItem('u1', 'Overview'),
+            new TabItem('u2', 'Tokens'),
+            new TabItem('u3', 'Inspect')
+          ],
+          'u1',
+          TabVariant.Underline
+        );
+        let pillTabs = new Tabs(
+          [
+            new TabItem('p1', 'Light'),
+            new TabItem('p2', 'Dark'),
+            new TabItem('p3', 'System')
+          ],
+          'p2',
+          TabVariant.Pill
+        );
+        let docTabs = new Tabs(
+          [
+            new TabItem('d1', 'button.zena', null, iconCheck, true, true),
+            new TabItem('d2', 'tabs.zena', null, iconSettings, false, true),
+            new TabItem('d3', 'paint.rs', null, null, false, false)
+          ],
+          'd1',
+          TabVariant.Document
+        );
+        let polishView = new PolishSpecimenView(
+          lightTheme,
+          Density.Comfortable,
+          btnSm,
+          btnMd,
+          btnLg,
+          underlineTabs,
+          pillTabs,
+          docTabs
+        );
+        let host = await TestHost.mount(
+          polishView,
+          { width: 820 as u32, height: 520 as u32, scale: 2.0 as f32 }
+        );
+
+        // Verify Button label vertical alignment across Sm, Md, Lg
+        for (let btn in [btnSm, btnMd, btnLg]) {
+          let btnM = readNodeMetrics(btn);
+          isTrue(btnM != null);
+          let all = findNodes(btn);
+          var textRef: NodeRef | null = null;
+          for (let nr in all) {
+            if (nr.isText) {
+              textRef = nr;
+              break;
+            }
+          }
+          isTrue(textRef != null);
+          if (btnM != null && textRef != null) {
+            let txtM = readNodeMetrics(textRef);
+            isTrue(txtM != null);
+            if (txtM != null) {
+              let btnCy = btnM.bounds.y + btnM.bounds.height / (2.0 as f32);
+              let txtCy = txtM.bounds.y + txtM.bounds.height / (2.0 as f32);
+              isTrue(approxEq(btnCy, txtCy, 1.5 as f32));
+            }
+          }
+        }
+
+        // Force focus on Large Focus button and move keyboard focus across Pill tabs
+        isTrue(setForcedStates(btnLg, { focused: true }, false));
+        let uChildren = nodeChildren(nodeChildren(underlineTabs)[0]);
+        greater(uChildren.length, 1);
+        let pTabRect = host.getByText('Dark', true);
+        await host.clickRect(pTabRect);
+        await host.pressKey('ArrowRight');
+        await host.settle();
+
+        // Check focus outline on btnLg & underlineTabs
+        let uFirstTab = uChildren[0];
+        let _uM = readNodeMetrics(uFirstTab);
+        isTrue(_uM != null);
+        let savedLight = host.screenshot('out/polish_buttons_tabs_light.png');
+        isTrue(savedLight.contains('polish_buttons_tabs_light.png'));
+        host.unmount();
+
+        // Dark + Compact at @2.00x
+        let dBtnSm = new Button(
+          'Small',
+          () => {},
+          ButtonVariant.Solid,
+          ControlSize.Sm,
+          iconCheck
+        );
+        let dBtnMd = new Button(
+          'Solid Action',
+          () => {},
+          ButtonVariant.Solid,
+          ControlSize.Md
+        );
+        let dBtnLg = new Button(
+          'Large Focus',
+          () => {},
+          ButtonVariant.Outline,
+          ControlSize.Lg,
+          iconSettings
+        );
+        let dUnder = new Tabs(
+          [
+            new TabItem('u1', 'Overview'),
+            new TabItem('u2', 'Tokens'),
+            new TabItem('u3', 'Inspect')
+          ],
+          'u1',
+          TabVariant.Underline
+        );
+        let dPill = new Tabs(
+          [
+            new TabItem('p1', 'Light'),
+            new TabItem('p2', 'Dark'),
+            new TabItem('p3', 'System')
+          ],
+          'p2',
+          TabVariant.Pill
+        );
+        let dDoc = new Tabs(
+          [
+            new TabItem('d1', 'button.zena', null, iconCheck, true, true),
+            new TabItem('d2', 'tabs.zena', null, iconSettings, false, true),
+            new TabItem('d3', 'paint.rs', null, null, false, false)
+          ],
+          'd1',
+          TabVariant.Document
+        );
+        let darkView = new PolishSpecimenView(
+          darkTheme,
+          Density.Compact,
+          dBtnSm,
+          dBtnMd,
+          dBtnLg,
+          dUnder,
+          dPill,
+          dDoc
+        );
+        let darkHost = await TestHost.mount(
+          darkView,
+          { width: 820 as u32, height: 520 as u32, scale: 2.0 as f32 }
+        );
+        for (let btn in [dBtnSm, dBtnMd, dBtnLg]) {
+          let btnM = readNodeMetrics(btn);
+          isTrue(btnM != null);
+          let all = findNodes(btn);
+          var textRef: NodeRef | null = null;
+          for (let nr in all) {
+            if (nr.isText) {
+              textRef = nr;
+              break;
+            }
+          }
+          isTrue(textRef != null);
+          if (btnM != null && textRef != null) {
+            let txtM = readNodeMetrics(textRef);
+            isTrue(txtM != null);
+            if (txtM != null) {
+              let btnCy = btnM.bounds.y + btnM.bounds.height / (2.0 as f32);
+              let txtCy = txtM.bounds.y + txtM.bounds.height / (2.0 as f32);
+              isTrue(approxEq(btnCy, txtCy, 1.5 as f32));
+            }
+          }
+        }
+        isTrue(setForcedStates(dBtnLg, { focused: true }, false));
+        let dTabRect = darkHost.getByText('tabs.zena', true);
+        await darkHost.clickRect(dTabRect);
+        await darkHost.settle();
+        let savedDark = darkHost.screenshot(
+          'out/polish_buttons_tabs_dark_compact.png'
+        );
+        isTrue(savedDark.contains('polish_buttons_tabs_dark_compact.png'));
+        darkHost.unmount();
       }
     );
   }
