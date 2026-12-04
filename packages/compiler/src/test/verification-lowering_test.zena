@@ -10,7 +10,7 @@ import { equal, isTrue, isFalse } from 'zena:assert';
 import { compileForVerification, LibraryRoots } from '../lib/codegen/verification.zena';
 import {
   IrBody, IrCallSite, IrClauseCheck, IrEqualitySite, IrMemberSite, IrOp, IrRefFunc,
-  LoweredBodySink,
+  IrTypeTestSite, LoweredBodySink,
 } from '../lib/codegen/ir/ir.zena';
 import { HashMap, HashSet } from 'zena:collections';
 import { growable } from 'zena:core';
@@ -330,6 +330,33 @@ export function hashOf(account: Account): i32 {
   return hash(account);
 }
 
+export interface Named {
+  nickname(): String;
+}
+
+export function isNamed(account: Account): boolean {
+  return account is Named;
+}
+
+export function asNamed(account: Account): Named {
+  return account as Named;
+}
+
+export function nicknameOf(account: Account): String {
+  if (account is Named) {
+    let named: Named = account;
+    return named.nickname();
+  }
+  return '';
+}
+
+export function kind(account: Account): i32 {
+  return match (account) {
+    case Named: 1
+    case _: 0
+  };
+}
+
 export function deposit(account: Account, amount: i32): void {
   account.balance = account.balance + amount;
 }
@@ -367,6 +394,34 @@ function callsOf(body: IrBody) {
     calls.push(`call ${site.receiverClass.name}.${site.key}`);
   }
   return calls;
+}
+
+/** Each interface type test recorded in `body`, as `is Named` or `as Named`. */
+function typeTestsOf(body: IrBody) {
+  let tests = new Array<String>();
+  for (let site in sourcesOf(body).typeTests) {
+    let kind = if (site.isCast) 'as' else 'is';
+    tests.push(`${kind} ${site.interfaceType.name}`);
+  }
+  return tests;
+}
+
+/**
+ * Asserts what `IrTypeTestSite` promises: the value is made before the
+ * test, and of the values its instructions define, only its result is
+ * read after them.
+ */
+function expectTypeTestShape(body: IrBody, site: IrTypeTestSite) {
+  isTrue(site.value < site.first, 'the value is made before the test');
+  isTrue(site.first <= site.result && site.result <= site.last,
+      'the result is made by the test');
+  for (var inst = site.last + 1; inst < body.instCount(); inst += 1) {
+    for (let operand in operandsOf(body, inst)) {
+      if (operand >= site.first && operand <= site.last) {
+        equal(operand, site.result, `instruction ${inst} reads a value inside the test`);
+      }
+    }
+  }
 }
 
 /** Each `==` recorded in `body`, as `equal Account`. */
@@ -482,6 +537,11 @@ function outsideSites(body: IrBody) {
         inside = true;
       }
     }
+    for (let site in sources.typeTests) {
+      if (inst >= site.first && inst <= site.last) {
+        inside = true;
+      }
+    }
     if (!inside) {
       outside.push(inst);
     }
@@ -490,52 +550,77 @@ function outsideSites(body: IrBody) {
 }
 
 /**
- * Asserts that `a` and `b` are one body outside their member and call
- * sites: the same instructions in the same order, reading the same
- * values, where a site's results stand for the same site's results in
- * the other body.
+ * Whether the constant `inst` is a string literal's number in the
+ * module's pool, which the next instruction passes to
+ * `get_string_literal`. Each program numbers its literals itself, so the
+ * same literal can have another number in another program.
  */
-function expectSameOutsideSites(a: IrBody, b: IrBody) {
+function isStringLiteralNumber(body: IrBody, inst: i32) {
+  let next = inst + 1;
+  if (next >= body.instCount() || body.op(next) != IrOp.call) {
+    return false;
+  }
+  if (let IrRefFunc {target} = body.refTable[body.b[next]]) {
+    let operands = operandsOf(body, next);
+    return target.name == 'get_string_literal' && operands.length == 1 &&
+        operands[0] == inst;
+  }
+  return false;
+}
+
+/**
+ * Asserts that `a` and `b`, two bodies of the function `name`, are one
+ * body outside their recorded operations: the same instructions in the
+ * same order, reading the same values, where an operation's results
+ * stand for the same operation's results in the other body.
+ */
+function expectSameOutsideSites(name: String, a: IrBody, b: IrBody) {
   let sitesA = sourcesOf(a).members;
   let sitesB = sourcesOf(b).members;
-  equal(sitesA.length, sitesB.length);
+  equal(sitesA.length, sitesB.length, `${name}: member sites`);
   let toB = new HashMap<i32, i32>();
   for (var index = 0; index < sitesA.length; index += 1) {
     toB[sitesA[index].result] = sitesB[index].result;
   }
   let callsA = sourcesOf(a).calls;
   let callsB = sourcesOf(b).calls;
-  equal(callsA.length, callsB.length);
+  equal(callsA.length, callsB.length, `${name}: call sites`);
   for (var index = 0; index < callsA.length; index += 1) {
     let resultsA = callsA[index].results;
     let resultsB = callsB[index].results;
-    equal(resultsA.length, resultsB.length);
+    equal(resultsA.length, resultsB.length, `${name}: a call's results`);
     for (var result = 0; result < resultsA.length; result += 1) {
       toB[resultsA[result]] = resultsB[result];
     }
   }
   let equalitiesA = sourcesOf(a).equalities;
   let equalitiesB = sourcesOf(b).equalities;
-  equal(equalitiesA.length, equalitiesB.length);
+  equal(equalitiesA.length, equalitiesB.length, `${name}: equality sites`);
   for (var index = 0; index < equalitiesA.length; index += 1) {
     toB[equalitiesA[index].result] = equalitiesB[index].result;
   }
+  let testsA = sourcesOf(a).typeTests;
+  let testsB = sourcesOf(b).typeTests;
+  equal(testsA.length, testsB.length, `${name}: type-test sites`);
+  for (var index = 0; index < testsA.length; index += 1) {
+    toB[testsA[index].result] = testsB[index].result;
+  }
   let outsideA = outsideSites(a);
   let outsideB = outsideSites(b);
-  equal(outsideA.length, outsideB.length);
+  equal(outsideA.length, outsideB.length, `${name}: instructions outside the sites`);
   for (var index = 0; index < outsideA.length; index += 1) {
     let instA = outsideA[index];
     let instB = outsideB[index];
-    equal(a.op(instA) as i32, b.op(instB) as i32);
-    if (a.op(instA) == IrOp.const_i32) {
-      equal(a.a[instA], b.a[instB]);
+    equal(a.op(instA) as i32, b.op(instB) as i32, `${name}: instruction ${instA}`);
+    if (a.op(instA) == IrOp.const_i32 && !isStringLiteralNumber(a, instA)) {
+      equal(a.a[instA], b.a[instB], `${name}: constant ${instA}`);
     }
     let operandsA = operandsOf(a, instA);
     let operandsB = operandsOf(b, instB);
-    equal(operandsA.length, operandsB.length);
+    equal(operandsA.length, operandsB.length, `${name}: operands of ${instA}`);
     for (var operand = 0; operand < operandsA.length; operand += 1) {
       equal(toB.get(operandsA[operand]) ?? -1, operandsB[operand],
-          `instruction ${instA} reads another value`);
+          `${name}: instruction ${instA} reads another value`);
     }
     toB[instA] = instB;
   }
@@ -1281,6 +1366,21 @@ export function run(): i32 {
         'Guards compare by identity');
   });
 
+  test('records each test of a value against an interface', async () => {
+    let collector = await loweredPackage(bankSource);
+    // `is`, `as`, a narrowed value bound at the interface, and `case I`.
+    for (let {name, test} in [
+      {name: 'isNamed', test: 'is Named'},
+      {name: 'asNamed', test: 'as Named'},
+      {name: 'nicknameOf', test: 'is Named, as Named'},
+      {name: 'kind', test: 'is Named'},
+    ]) {
+      let body = collector.only(name);
+      equal(joined(typeTestsOf(body)), test, name);
+      expectTypeTestShape(body, sourcesOf(body).typeTests[0]);
+    }
+  });
+
   test("records no access a client's subclass cannot change", async () => {
     let collector = await loweredPackage(`
 import { Box } from 'zena:core';
@@ -1378,7 +1478,7 @@ export function unbox(box: Box<i32>): i32 {
     let plain = await loweredPackage(bankSource);
     // The same package, with a subclass that overrides both fields.
     let overridden = await loweredPackage(`${bankSource}
-export class FeeAccount extends Account {
+export class FeeAccount extends Account implements Named {
   var #held: i32 = 0;
   var #title: String | null = null;
 
@@ -1419,6 +1519,10 @@ export class FeeAccount extends Account {
   hashCode(): i32 {
     return 0;
   }
+
+  nickname(): String {
+    return 'fees';
+  }
 }
 
 export class LoudGuard extends Guard {
@@ -1430,7 +1534,7 @@ export class LoudGuard extends Guard {
 }
 `);
     for (let name in ['deposit', 'add', 'name', 'balanceOf', 'charge', 'plus', 'label',
-        'close', 'same', 'sameGuard', 'hashOf']) {
+        'close', 'same', 'sameGuard', 'hashOf', 'isNamed', 'asNamed', 'nicknameOf', 'kind']) {
       let before = plain.only(name);
       let after = overridden.only(name);
       // Here the accesses and calls dispatch through the vtable.
@@ -1447,13 +1551,16 @@ export class LoudGuard extends Guard {
       // `==` calls the subclass's operator: through the vtable when the
       // class's own is overridden, or after a test for the subclass when
       // the subclass is the first to declare one.
+      for (let site in sourcesOf(after).typeTests) {
+        expectTypeTestShape(after, site);
+      }
       for (let site in sourcesOf(after).equalities) {
         expectEqualityShape(after, site);
         isTrue(makes(after, site.first, site.last, IrOp.call_ref) ||
             makes(after, site.first, site.last, IrOp.ref_test),
             `${name}: == reaches the subclass's operator`);
       }
-      expectSameOutsideSites(before, after);
+      expectSameOutsideSites(name, before, after);
     }
   });
 
@@ -1466,10 +1573,11 @@ export function open(): i32 {
 }
 `);
     for (let name in ['deposit', 'add', 'name', 'charge', 'plus', 'label', 'close', 'same',
-        'hashOf', 'open']) {
+        'hashOf', 'isNamed', 'asNamed', 'nicknameOf', 'kind', 'open']) {
       equal(sitesOf(collector.only(name)).length, 0);
       equal(callsOf(collector.only(name)).length, 0);
       equal(equalitiesOf(collector.only(name)).length, 0);
+      equal(typeTestsOf(collector.only(name)).length, 0);
     }
   });
 });

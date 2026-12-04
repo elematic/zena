@@ -7728,9 +7728,18 @@ export final class FunctionLowerer {
     // An interface target means "the value's class implements it"
     // when some class can answer true (docs/design/
     // interface-type-tests.md); with no such class the fat pointer
-    // test below is the whole answer.
-    if (targetBase is InterfaceType && this.#cx().typeTestHasSlot(targetBase)) {
-      return this.#cx().typeTestImplements(value, targetBase);
+    // test is the whole answer. Which it is depends on the classes of
+    // this compile, so a library compile records the test with both
+    // forms inside (`IrSources.typeTests`).
+    if (targetBase is InterfaceType) {
+      let first = this.#cx().typeTestSiteStart();
+      let answer = if (this.#cx().typeTestHasSlot(targetBase)) {
+        this.#cx().typeTestImplements(value, targetBase)
+      } else {
+        this.#refTestOf(value, sourceBase, targetBase, targetType)
+      };
+      this.#cx().noteTypeTestSite(first, targetBase, false, false, value, answer);
+      return answer;
     }
     if (targetBase is TupleType && targetBase.elementTypes.length > 0 &&
         isTupleTag(targetBase.elementTypes[0])) {
@@ -7743,6 +7752,11 @@ export final class FunctionLowerer {
         return elementwise;
       }
     }
+    return this.#refTestOf(value, sourceBase, targetBase, targetType);
+  }
+
+  /** `value is targetType` as a `ref.test` of the value's representation. */
+  #refTestOf(value: i32, sourceBase: Type, targetBase: Type, targetType: Type): i32 {
     let targetVt = typeToValTypeWithSub(this.wasm, targetType, this.func);
     let target = refTargetOf(targetVt);
     if (target == null) {

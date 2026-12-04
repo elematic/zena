@@ -38,7 +38,7 @@ import {
   getClassInterfaceKey, getClassKey, getClassMethodKey, getInterfaceKey,
   getSignatureKey, ClassKey, InterfaceKey, unwrapAliases,
 } from '../codegen-utils.zena';
-import { IrCallSite, IrEqualitySite, IrRefField, IrRefFunc, IrRefGlobal, IrRefType, IrSources } from './ir.zena';
+import { IrCallSite, IrEqualitySite, IrRefField, IrRefFunc, IrRefGlobal, IrRefType, IrSources, IrTypeTestSite } from './ir.zena';
 import { IrBuilder } from './builder.zena';
 import {
   GuardKind, accessorOverriddenIn, memberProvidedIn, vtableSlotIn, refConformsTo,
@@ -957,6 +957,35 @@ export final class LoweringContext {
   }
 
   /**
+   * The id the next instruction gets, when the body records interface
+   * type tests (`IrSources.typeTests`); otherwise -1. Whether a test
+   * reads type info (`typeTestHasSlot`), and where, is a fact about
+   * this compile's classes, which a client's class changes, so a caller
+   * asks it inside the test it records.
+   */
+  typeTestSiteStart(): i32 {
+    if (this.wasm.openWorld == null || this.b.body.sources == null ||
+        this.recordedSiteDepth > 0) {
+      return -1;
+    }
+    return this.b.body.instCount();
+  }
+
+  /**
+   * Records the type test that `typeTestSiteStart` returned `first` for,
+   * whose instructions are the ones made since.
+   */
+  noteTypeTestSite(first: i32, it: InterfaceType, isCast: boolean,
+      nullable: boolean, value: i32, result: i32): void {
+    if (first < 0) {
+      return;
+    }
+    let sources = this.b.body.sources as IrSources;
+    sources.typeTests.push(new IrTypeTestSite(this.b.sourceNode, it, isCast,
+        nullable, value, result, first, this.b.body.instCount() - 1));
+  }
+
+  /**
    * Whether a type test against `it` reads type info: some class can
    * answer it true (ReachabilityAnalysis's #markTypeTestPairs). When
    * none can, the test is the fat pointer test alone, and a value
@@ -1080,6 +1109,9 @@ export final class LoweringContext {
    * the interface, `typeTestPack` packs the value through its class's
    * type info. Otherwise the value is cast down to the fat pointer.
    * Returns -1 when `want` is not an interface's fat pointer.
+   *
+   * Which of the two it is depends on the classes of this compile, so a
+   * library compile records either as a cast (`IrSources.typeTests`).
    */
   typeTestPackForSlot(value: i32, want: ValType): i32 {
     let stOpt = asWasmStruct(want);
@@ -1089,36 +1121,41 @@ export final class LoweringContext {
     let st = stOpt;
     // A value that is that fat pointer already (nullable, say) is the
     // caller's cast or re-assertion, not a pack.
-    if (asWasmStruct(this.valueTypeOf(value)) === st) {
+    let have = this.valueTypeOf(value);
+    if (asWasmStruct(have) === st) {
       return -1;
     }
-    var key: InterfaceKey | null = null;
-    for (let pair in this.wasm.interfaceStructs) {
-      if (pair.value === st) {
-        key = pair.key;
-        break;
-      }
-    }
-    if (key == null) {
+    let ifaceOpt = st.interfaceType;
+    if (ifaceOpt == null) {
       return -1;
     }
+    let iface = ifaceOpt;
+    let key = getInterfaceKey(iface);
+    let nullable = want is ValTypeRefNull;
+    let first = this.typeTestSiteStart();
+    var converted = -1;
     for (let it in this.wasm.typeTestSlotInterfaces) {
-      if (getInterfaceKey(it) == (key as InterfaceKey)) {
-        return this.typeTestPack(value, it, want is ValTypeRefNull);
+      if (converted < 0 && getInterfaceKey(it) == key) {
+        converted = this.typeTestPack(value, it, nullable);
       }
     }
-    if (let (true, it) = this.wasm.typeTestChained.get(key as InterfaceKey)) {
-      return this.typeTestPack(value, it, want is ValTypeRefNull);
+    if (converted < 0) {
+      if (let (true, it) = this.wasm.typeTestChained.get(key)) {
+        converted = this.typeTestPack(value, it, nullable);
+      }
     }
     // No class implements the interface, so the test only let through a
     // value that is the fat pointer already. A value held as anything
     // else, an instance or another interface's fat pointer, never passed
     // it: the read does not run, and a cast, which would trap, stands
     // for it.
-    if (isRefValType(this.valueTypeOf(value))) {
-      return this.b.emit(IrOp.ref_cast, want, value, this.b.internType(want));
+    if (converted < 0 && isRefValType(have)) {
+      converted = this.b.emit(IrOp.ref_cast, want, value, this.b.internType(want));
     }
-    return -1;
+    if (converted >= 0) {
+      this.noteTypeTestSite(first, iface, true, nullable, value, converted);
+    }
+    return converted;
   }
 
   /** Whether `st` is some interface's fat pointer struct. */

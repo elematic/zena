@@ -1198,10 +1198,21 @@ export function lowerAs(cx: LoweringContext, expr: AsExpression): i32 {
     // (docs/design/interface-type-tests.md). Without a class that can
     // answer, the ref.cast below traps unless the value is an `I`
     // fat pointer already, which is the same answer.
+    // Which of the two it is depends on the classes of this compile, so
+    // a library compile records the cast (`IrSources.typeTests`).
     if (dstSemOpt != null) {
       let dstBase = getNonNullableType(baseType(dstSemOpt));
-      if (dstBase is InterfaceType && cx.typeTestHasSlot(dstBase)) {
-        return cx.typeTestPack(value, dstBase, dstVt is ValTypeRefNull);
+      if (dstBase is InterfaceType) {
+        let nullable = dstVt is ValTypeRefNull;
+        let first = cx.typeTestSiteStart();
+        let cast = if (cx.typeTestHasSlot(dstBase)) {
+          cx.typeTestPack(value, dstBase, nullable)
+        } else {
+          checkedTupleCast(cx, expr, cx.b.emit(IrOp.ref_cast, dstVt, value,
+              cx.b.internType(dstVt)), dstVt)
+        };
+        cx.noteTypeTestSite(first, dstBase, true, nullable, value, cast);
+        return cast;
       }
     }
     // A value held as an interface (or a record) is a fat POINTER — the

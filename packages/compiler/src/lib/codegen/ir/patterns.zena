@@ -81,18 +81,22 @@ export let branchUnless = (cx: LoweringContext, cond: i32, failB: i32): void => 
   cx.b.switchTo(contB);
 };
 
-/** ref.test `value` against `st`, branching to `failB` on failure. */
-let emitRefTest = (cx: LoweringContext, value: i32, st: WasmStruct,
-    failB: i32): void => {
+/** Whether `value` is a `st`, as an i32 from a `ref.test`. */
+function refTestValue(cx: LoweringContext, value: i32, st: WasmStruct) {
   let vt = cx.valueTypeOf(value);
   if (!isRefValType(vt)) {
     bail(cx, 'type test operand');
   }
   let targetVt = new ValTypeRef(st) as ValType;
-  let cond = cx.b.emit(IrOp.ref_test, new ValTypeI32(), value,
+  return cx.b.emit(IrOp.ref_test, new ValTypeI32(), value,
       cx.b.internType(targetVt));
-  branchUnless(cx, cond, failB);
-};
+}
+
+/** ref.test `value` against `st`, branching to `failB` on failure. */
+function emitRefTest(cx: LoweringContext, value: i32, st: WasmStruct,
+    failB: i32) {
+  branchUnless(cx, refTestValue(cx, value, st), failB);
+}
 
 /** The struct a class lowers to; ZirUnsupported when undiscovered. */
 let classStructOf = (cx: LoweringContext, ct: ClassType): WasmStruct => {
@@ -112,20 +116,26 @@ let lowerNamedTypeTest = (cx: LoweringContext, patType: Type, value: i32,
   if (patType is ClassType) {
     emitRefTest(cx, value, classStructOf(cx, patType), failB);
   } else if (patType is InterfaceType) {
+    // `case I:` means the value's class implements `I`
+    // (docs/design/interface-type-tests.md), read from type info when
+    // some class can answer true, and otherwise a test of the fat
+    // pointer alone. Which it is depends on the classes of this compile,
+    // so a library compile records the test (`IrSources.typeTests`).
+    let first = cx.typeTestSiteStart();
+    var cond = -1;
     if (cx.typeTestHasSlot(patType)) {
-      // `case I:` means the value's class implements `I`
-      // (docs/design/interface-type-tests.md).
-      let cond = cx.typeTestImplements(value, patType);
-      branchUnless(cx, cond, failB);
+      cond = cx.typeTestImplements(value, patType);
     } else {
       let targetVt = typeToValTypeWithSub(cx.wasm, patType, cx.func);
       let stOpt = asWasmStruct(targetVt);
       if (stOpt == null) {
         bail(cx, 'pattern interface not discovered');
       } else {
-        emitRefTest(cx, value, stOpt, failB);
+        cond = refTestValue(cx, value, stOpt);
       }
     }
+    cx.noteTypeTestSite(first, patType, false, false, value, cond);
+    branchUnless(cx, cond, failB);
   }
 };
 

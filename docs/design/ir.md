@@ -475,7 +475,7 @@ a `LoweredBodySink` before any pass runs, with `IrBody.sources` filled
 in. A `gen` or `async` body is handed over before the split rewrites it,
 so `yield_` and `await_` are still there. Nothing is emitted.
 
-`IrSources` (`ir/ir.zena`) holds eight tables:
+`IrSources` (`ir/ir.zena`) holds nine tables:
 
 - `nodes`, by instruction: the innermost statement or expression being
   lowered when the instruction was made, a contract clause for its
@@ -550,6 +550,23 @@ so `yield_` and `await_` are still there. Nothing is emitted.
   recorded in `calls`. They can span blocks, entered at the first and
   left at the last; the operands are made before them, and only the
   result is read after them.
+- `typeTests`, in a compile of libraries: each `x is I`, `x as I`,
+  `case I` and narrowed read or binding at an interface `I`
+  (`IrTypeTestSite`), which asks whether the value's class implements
+  `I`. The record holds the interface, whether it is a cast, whether a
+  null passes a cast, the value, the result (0 or 1 for a test, the
+  `I` fat pointer for a cast), and the first and last instructions:
+  a read of the class's type info at the slot this compile gave `I`,
+  when some class in the compile implements `I`, and otherwise a test
+  or cast of the fat pointer alone. A cast traps when the class does
+  not implement `I`. They span blocks, entered at the first and left
+  at the last; the value is made before them, and only the result is
+  read after them.
+
+Outside these records, two programs lower a body the same way except
+for the numbers they give string literals: a literal is a `const_i32`,
+its number in the module's pool, passed to `get_string_literal`, and
+each program numbers its own literals.
 
 An ordinary compile records none of it: `sources` stays null, and the
 only cost is the builder's null test per instruction. No pass keeps the
