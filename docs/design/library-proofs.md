@@ -4,10 +4,11 @@ Status: **Partly built.** A package is checked on each of its targets
 (`Compiler.checkPackage`), and reachability starts from its public API
 (`LibraryRoots`, `CompileSession.compilePackageForVerification`). Of
 the open operations, member reads and writes (`IrSources.members`),
-calls of class methods, `hashCode` among them (`IrSources.calls`), and
-`==` on class values (`IrSources.equalities`) are recorded. Type
-tests, record reads and the operations on a type parameter are not,
-and neither are stand-in type arguments, so the ZIR the verifier reads
+calls of class methods, `hashCode` among them (`IrSources.calls`),
+`==` on class values (`IrSources.equalities`) and type tests against
+an interface (`IrSources.typeTests`) are recorded. Record reads and
+the operations on a type parameter are not, and neither are stand-in
+type arguments, so the ZIR the verifier reads
 (`compileForVerification`, [ir.md](./ir.md) §4.2) still depends on the
 program in those ways. Of reachability summaries, the part #1312 made
 is built.
@@ -207,15 +208,19 @@ an open class, an open member, an open interface or a type parameter,
 it also records the operation in `IrSources`: the values the operation
 reads and makes, and the instructions lowering made for it. A program
 with another subclass can make other instructions there, and lowers
-the rest of the body the same way. So the verifier reads a recorded
-operation by its meaning, below, and every other instruction as it is.
+the rest of the body the same way, except for the numbers it gives its
+string literals: a literal is a constant, its number in the module's
+pool, passed to `get_string_literal`, and each program numbers its own
+literals. So the verifier reads a recorded operation by its meaning,
+below, a string literal by its text, and every other instruction as
+it is.
 
 | open operation                                                                         | recorded as                                     | what the verifier takes it to mean                                                                        |
 | -------------------------------------------------------------------------------------- | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | read or write an open member of a value of an open class                               | `IrMemberSite`                                  | the field, or a call of an accessor a subclass declares, known by the member's declaration                |
 | call an open method of a value of an open class, or a method through an open interface | `IrCallSite`, for a class method                | a call known by the clauses and the write bound (`readonly`) of the declaration the call names            |
 | `==` or `hashCode` on a value of an open class or of type `T`                          | `IrEqualitySite`, `IrCallSite`; not yet for `T` | a call of the `operator ==` or `hashCode` of the value's class, or identity when that class declares none |
-| `is` and `as` against an interface, or involving `T`                                   | not yet                                         | a test of the value's class                                                                               |
+| `is` and `as` against an interface, or involving `T`                                   | `IrTypeTestSite`; not yet for `T`               | a test of the value's class                                                                               |
 | read a field of a record through a wider record type                                   | not yet                                         | the field's value                                                                                         |
 | `toString`, a template literal or `match` on a value of type `T`                       | not yet                                         | as its declaration says, or nothing known                                                                 |
 
@@ -311,8 +316,22 @@ For calls:
   loop calls on the value packed as `Iterable`. It is not recorded, and
   the verifier would need a record to know the declaration it names.
 
-Not checked yet: anything lowering decides from a class never being
-constructed in the program, such as a type test it folds to false.
+For type tests against an interface:
+
+- `x is I` asks whether the value's class implements `I`. Lowering
+  reads it from the class's type info, at the slot this compile gave
+  `I`, when some class in the compile implements `I`, and otherwise
+  tests only whether the value is an `I` fat pointer already
+  (`LoweringContext.typeTestHasSlot`). Four places choose: `is`
+  (`#isTestOf`), `as` (`lowerAs`), a `case I` pattern
+  (`lowerNamedTypeTest`), and a narrowed read or binding at `I`
+  (`typeTestPackForSlot`). Each records an `IrTypeTestSite` around the
+  choice and both forms.
+- A type test against a class is a `ref.test` of the class's struct,
+  which no class a client adds can change.
+
+Not checked yet: anything else lowering decides from a class never
+being constructed in the program.
 
 The operations land one question at a time, each with its record, its
 meaning in `ir.md`, a test that compares a body across programs, and

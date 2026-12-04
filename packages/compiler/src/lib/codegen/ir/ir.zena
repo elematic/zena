@@ -93,7 +93,7 @@ import { ValType, WasmType, WideArithOpcode } from '../wasm.zena';
 import { WasmStruct, WasmFunction, WasmGlobal, WasmTag } from '../wasm-module.zena';
 import { CallExpression, ContractClause, Node } from '../../ast.zena';
 import { Symbol } from '../../scope/symbol.zena';
-import { ClassType } from '../../types.zena';
+import { ClassType, InterfaceType } from '../../types.zena';
 
 export enum IrOp {
   nop,
@@ -934,6 +934,44 @@ export final class IrEqualitySite {
 }
 
 /**
+ * A type test against an interface, `value is I` or `value as I`
+ * (`IrSources.typeTests`), which asks whether the value's class
+ * implements `I` (docs/design/interface-type-tests.md). A client's class
+ * can implement `I`, and lowering answers from the classes of this
+ * compile: the slot each tested interface has in the classes' type
+ * info, and a test that no class here can pass folds to the fat-pointer
+ * test alone.
+ *
+ * The instructions from `first` to `last` are that test. They span
+ * blocks, entered at `first` and left at `last`; `value` is made before
+ * them, and only `result` is read after them. A test is 1 when the
+ * value's class implements `I` and 0 otherwise. A cast is the value as
+ * an `I`, and traps when its class does not implement `I`; with
+ * `nullable`, a null value is null.
+ */
+export final class IrTypeTestSite {
+  /** The node lowering was working on: the `is`, the `as`, or the pattern. */
+  access: Node | null;
+  /** The interface tested. */
+  interfaceType: InterfaceType;
+  /** Whether it is a cast (`as`, a pattern's binding) rather than a test. */
+  isCast: boolean;
+  /** For a cast, whether a null value passes as null. */
+  nullable: boolean;
+  /** The value tested. */
+  value: i32;
+  /** The test's answer, or the cast value. */
+  result: i32;
+  /** The test's first instruction. */
+  first: i32;
+  /** The test's last instruction. */
+  last: i32;
+
+  new(this.access, this.interfaceType, this.isCast, this.nullable, this.value,
+      this.result, this.first, this.last);
+}
+
+/**
  * Where a body's instructions and values come from in the source, for
  * the verifier. Lowering records it only while a `LoweredBodySink` is
  * listening (`WasmModule.loweredBodySink`), and no pass keeps it up to
@@ -986,6 +1024,11 @@ export final class IrSources {
    * class, in the order lowering made them.
    */
   equalities = new Array<IrEqualitySite>();
+  /**
+   * In a compile of libraries, every type test and cast against an
+   * interface, in the order lowering made them.
+   */
+  typeTests = new Array<IrTypeTestSite>();
 
   /** Records `node` for instruction `inst`, the next one made. */
   noteInstruction(inst: i32, node: Node | null): void {

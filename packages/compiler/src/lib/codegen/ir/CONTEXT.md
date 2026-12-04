@@ -125,9 +125,11 @@ parameter.
   `IrSources.calls` (`LoweringContext.callSiteStart` and `noteCallSite`
   around the call: a method call, an operator, a template's
   `:toString`, a `dispose`, a `hash`), and every `==` between class
-  values in `IrSources.equalities` (`lowerClassEquality`), because
-  another program can lower those
-  instructions differently. A new path that reads a class member
+  values in `IrSources.equalities` (`lowerClassEquality`), and every
+  type test against an interface in `IrSources.typeTests`
+  (`typeTestSiteStart` and `noteTypeTestSite` around the
+  `typeTestHasSlot` choice and both its forms), because another
+  program can lower those instructions differently. A new path that reads a class member
   goes through `#readClassMember` (from another module, the
   `readClassMember` seam), which records it; one that writes has to
   record it too, and keep the receiver and a written value outside the
