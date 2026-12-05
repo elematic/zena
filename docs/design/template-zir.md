@@ -111,16 +111,18 @@ specialization time.
 ### Families
 
 A **candidate** is a non-static method or constructor of a generic
-class or extension class specialization, written in the class, that is
-not a generator or async function, a closure, an explosion core or
+class or extension class specialization, written in the class, or a
+specialization of a generic top-level function, that is not a
+generator or async function, a closure, an explosion core or
 forwarder, a mixin method, or one of the roles lowering synthesizes
 (`notCandidate`). A constructor's phases are candidates too: the value
 phase `<ctor-init>`, which returns the class's field values for a
 subclass to allocate with, and the written body `<ctor-body>`. Each
 lowers as its phase on the template path as it does directly
-(`ctorPhaseOf`). A **family** is the candidates lowered from one method
-node, with one method name, whose type arguments agree on their
-**pins**:
+(`ctorPhaseOf`). A **family** is the candidates lowered from one
+declaration node, with one method name (or none, for a function),
+whose type arguments (the class's, or the function's own) agree on
+their **pins**:
 
 | type argument                                       | pin                               | varies within a family? |
 | --------------------------------------------------- | --------------------------------- | ----------------------- |
@@ -205,9 +207,12 @@ intrinsic other than `eq` and `hash` whose types mention one, and the
 take or store of a `scoped T` field, which empties the field or
 releases the value it replaces only at some type arguments. The family
 is then lowered directly (`families without a template` in the stats).
-Calls to other generic functions need no gate: a callee that differs
-between the representatives is not a class method, cannot be learned,
-and stops the family.
+Calls to other generic functions need no gate. A callee that differs
+between the representatives is learned as a specialization found by
+its key (`RSpecialized`), the function's name with its type
+arguments' keys as `getSpecializedName` joins them, so a pattern
+finds each argument's key in it. A callee found neither that way nor
+as a class method stops the family.
 
 ### Specialization
 
@@ -486,8 +491,12 @@ this section's design for a cache of lowered code.
    specialization instead, and covering classes with their own `==`,
    remain.
 3. More candidates. Extension classes' methods and constructors, with
-   their phases: done. Closures, mixin methods, and generic functions
-   and methods remain.
+   their phases: done. Generic top-level functions: done, mostly as a
+   check rather than for speed, since few are specialized at three
+   classes of one pin (one more template in the self-compile); their
+   check is what proofs at a stand-in rest on
+   ([library-proofs.md](./library-proofs.md), "Soundness"). Closures,
+   mixin methods, and generic methods remain.
 4. Discovery summaries (Addendum): extraction and replay of RTA's
    walks, behind a check mode, measured against the 1.9 s of repeat
    walks before anything depends on them.

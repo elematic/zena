@@ -41,13 +41,13 @@ import {
   IrRefField, IrRefClassInterface, IrRefStringLit, irOpName,
 } from './ir.zena';
 import { valTypesStrictlyEqual } from './builder.zena';
-import { MethodDefinition } from '../../ast.zena';
+import { FunctionExpression, MethodDefinition, Node } from '../../ast.zena';
 import {
   ClassType, InterfaceType, Type, UnionType, RecordType, TupleType,
 } from '../../types.zena';
 import {
   ClassKey, InterfaceKey, ClassMethodKey, ClassInterfaceKey, getClassKey,
-  getTypeKeyForSpecialization, compareStrings,
+  getTypeKeyForSpecialization, compareStrings, SpecializedFunctionKey, getSpecializedName,
 } from '../codegen-utils.zena';
 
 /**
@@ -240,6 +240,11 @@ sealed class WasmRecipe {
 sealed class RefRecipe {
   case RSame(ref: IrRef)
   case RMethod(classKey: KeyPattern, method: String, isStatic: boolean)
+  /**
+   * A generic function's specialization, found by its key as text
+   * (`specializationText`) in `specializedFunctions`.
+   */
+  case RSpecialized(key: KeyPattern)
   case RClassVTableGlobal(classKey: KeyPattern)
   case RSingletonGlobal(classKey: KeyPattern)
   case RPairGlobal(classKey: KeyPattern, ifaceKey: KeyPattern)
@@ -327,9 +332,16 @@ export final class ReasonCounts {
   }
 }
 
-/** Why `func` is not a template candidate, or null when it is one. */
+/**
+ * Why `func` is not a template candidate, or null when it is one: a
+ * method of a generic class's specialization, or a generic function's
+ * specialization.
+ */
 export function notCandidate(func: WasmFunction): String | null {
   let node = func.node;
+  if (node is FunctionExpression && !func.isClosure && func.classType == null) {
+    return notCandidateFunction(func, node);
+  }
   if (node == null || !(node is MethodDefinition)) {
     return if (func.isClosure) 'closure' else 'not a method';
   }
@@ -370,6 +382,24 @@ export function notCandidate(func: WasmFunction): String | null {
   return null;
 }
 
+/** Why a top-level function is not a template candidate, or null when it is one. */
+function notCandidateFunction(func: WasmFunction, node: FunctionExpression): String | null {
+  let args = func.typeArguments;
+  if (args == null || args.length == 0) {
+    return 'function not generic';
+  }
+  if (node.isGenerator || node.isAsync || func.isGeneratorRamp || func.isAsyncRamp) {
+    return 'generator or async';
+  }
+  if (func.explosion != null) {
+    return 'exploded';
+  }
+  if (func.intrinsic != null || func.isImport || func.isClauseOnly) {
+    return 'synthesized role';
+  }
+  return null;
+}
+
 /**
  * How a type argument enters its family's key. A class or interface
  * type varies within a family (`C`, `I`): its struct is its own, and
@@ -403,19 +433,23 @@ function pinOf(wasm: WasmModule, t: Type): String {
   return '=' + getTypeKeyForSpecialization(t);
 }
 
-/** The keys of a function's class type arguments. */
+/**
+ * The keys of a candidate's type arguments: a method's class's, or a
+ * generic function's own.
+ */
 function argKeys(func: WasmFunction): GrowableArray<String> {
   let keys = new GrowableArray<String>();
-  let ct = func.classType;
-  if (ct != null) {
-    let args = ct.typeArguments;
-    if (args != null) {
-      for (let a in args) {
-        keys.push(getTypeKeyForSpecialization(a));
-      }
-    }
+  for (let a in candidateArguments(func)) {
+    keys.push(getTypeKeyForSpecialization(a));
   }
   return keys;
+}
+
+/** A candidate's type arguments: a method's class's, or a generic function's own. */
+function candidateArguments(func: WasmFunction): Array<Type> {
+  let ct = func.classType;
+  let args = if (ct != null) ct.typeArguments else func.typeArguments;
+  return args ?? new GrowableArray<Type>();
 }
 
 function ms(v: f64): String {
@@ -477,9 +511,9 @@ export final class TemplateFamilies {
 
   /**
    * The family a function's body belongs to, or null when the function
-   * is not a candidate (`notCandidate`). The key names the method's
-   * node, the method, and each class type argument as `pinOf` enters
-   * it.
+   * is not a candidate (`notCandidate`). The key names the declaration's
+   * node, the method (or `function`), and each type argument, the
+   * class's or the function's own, as `pinOf` enters it.
    */
   #keyOf(func: WasmFunction): String | null {
     if (let (true, k) = this.#keys.get(func.uid)) {
@@ -489,10 +523,10 @@ export final class TemplateFamilies {
       this.#keys[func.uid] = '';
       return null;
     }
-    let md = func.node as MethodDefinition;
-    let args = (func.classType as ClassType).typeArguments as GrowableArray<Type>;
-    var key = `${i32ToString(md.id as i32)}|${func.methodName as String}`;
-    for (let arg in args) {
+    let node = func.node as Node;
+    let name = func.methodName ?? 'function';
+    var key = `${i32ToString(node.id as i32)}|${name}`;
+    for (let arg in candidateArguments(func)) {
       key = `${key}|${pinOf(this.wasm, arg)}`;
     }
     this.#keys[func.uid] = key;
@@ -902,6 +936,54 @@ export final class TemplateFamilies {
     this.#globalRoles = roles;
     return roles;
   }
+
+  /** Each generic function's specialization by `specializationText`, and the reverse. */
+  var #specializations: HashMap<String, WasmFunction> | null = null;
+  var #specializationTexts: HashMap<i32, String> | null = null;
+
+  #indexSpecializations(): HashMap<String, WasmFunction> {
+    let existing = this.#specializations;
+    if (existing != null) {
+      return existing;
+    }
+    let byText = new HashMap<String, WasmFunction>();
+    let texts = new HashMap<i32, String>();
+    for (let {key, value} in this.wasm.specializedFunctions) {
+      let text = specializationText(key);
+      byText[text] = value;
+      texts[value.uid] = text;
+    }
+    this.#specializations = byText;
+    this.#specializationTexts = texts;
+    return byText;
+  }
+
+  /** The specialization of a generic function whose key as text is `text`, if there is one. */
+  specializationNamed(text: String): WasmFunction | null {
+    if (let (true, f) = this.#indexSpecializations().get(text)) {
+      return f;
+    }
+    return null;
+  }
+
+  /** `func`'s key as text when it is a generic function's specialization, or null. */
+  specializationTextOf(func: WasmFunction): String | null {
+    this.#indexSpecializations();
+    if (let (true, text) = (this.#specializationTexts as HashMap<i32, String>).get(func.uid)) {
+      return text;
+    }
+    return null;
+  }
+}
+
+/**
+ * A generic function specialization's key as text: its name and the
+ * keys of its type arguments joined with `_` (`getSpecializedName`), so
+ * a template's pattern finds each argument's key as a component
+ * (`generalize`).
+ */
+function specializationText(key: SpecializedFunctionKey): String {
+  return getSpecializedName(key.baseName, key.typeArgs);
 }
 
 /**
@@ -1097,8 +1179,18 @@ final class Learner {
     return null;
   }
 
-  /** A method of the class specialization, found by key in `classMethodMap`. */
+  /**
+   * A method of the class specialization, found by key in
+   * `classMethodMap`, or a generic function's specialization, found by
+   * key in `specializedFunctions`.
+   */
   #func(f1: WasmFunction, f2: WasmFunction): RefRecipe | null {
+    let s1 = this.families.specializationTextOf(f1);
+    let s2 = this.families.specializationTextOf(f2);
+    if (s1 != null && s2 != null) {
+      let p = this.#pattern(s1, s2);
+      return if (p == null) null else new RSpecialized(p);
+    }
     let c1 = f1.classType;
     let c2 = f2.classType;
     let m1 = f1.methodName;
@@ -1231,6 +1323,10 @@ final class Resolver {
           return new IrRefFunc(f);
         }
         null
+      }
+      case RSpecialized as s: {
+        let f = this.families.specializationNamed(s.key.apply(this.args));
+        if (f == null) null else new IrRefFunc(f) as IrRef
       }
       case RClassVTableGlobal as g: {
         let info = this.#classInfo(g.classKey);
