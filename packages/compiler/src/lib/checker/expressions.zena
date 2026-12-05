@@ -1430,13 +1430,31 @@ function checkExpressionInner(
 
     // Check each element and collect their types.
     let elementTypes = new Array<Type>();
+    let cleanedExpectedElements = new Array<Type | null>();
     var i = 0;
     while (i < elements.length) {
-      let elemExpected: Type | null = if (expectedElementTypes != null && i < expectedElementTypes.length) {
+      var elemExpected: Type | null = if (expectedElementTypes != null && i < expectedElementTypes.length) {
         expectedElementTypes[i]
       } else {
         null
       };
+      // For `(cond, val)` against `(true, T) | (false, _)`, `getTuplePatternElementTypes`
+      // merges slot 1 to `T | _`. Strip `_` so `val` gets `T` as its contextual type.
+      if (elemExpected != null && elemExpected is UnionT) {
+        let nonHoles = new Array<Type>();
+        var sawHole = false;
+        for (let m in elemExpected.types) {
+          if (m is HoleType) {
+            sawHole = true;
+          } else {
+            nonHoles.push(m);
+          }
+        }
+        if (sawHole && nonHoles.length > 0) {
+          elemExpected = if (nonHoles.length == 1) nonHoles[0] else createUnionType(nonHoles);
+        }
+      }
+      cleanedExpectedElements.push(elemExpected);
       let elemType = checkExpression(ctx, elements[i], elemExpected);
       // An owner, or a tuple holding one, moves into the tuple (#495).
       recordArgumentMove(ctx, elements[i], elemType);
@@ -1455,6 +1473,16 @@ function checkExpressionInner(
           adaptTupleLiteralElements(ctx, elements, elementTypes, baseExpected.elementTypes);
           return baseExpected;
         }
+        if (inlineMemberExpected == null && elementTypes.length >= 2 &&
+            elementTypes[0] is BooleanType && isAssignableTo(ctx, inlineT, nonNullExpected)) {
+          for (var k = 1; k < elements.length && k < cleanedExpectedElements.length; k += 1) {
+            let expEl = cleanedExpectedElements[k];
+            if (expEl != null && !(expEl is HoleType) &&
+                isAssignableTo(ctx, elementTypes[k], expEl)) {
+              adaptToExpected(ctx, elements[k], elementTypes[k], expEl);
+            }
+          }
+        }
       }
       return inlineT;
     }
@@ -1468,6 +1496,16 @@ function checkExpressionInner(
       if (baseExpected is TupleT && isAssignableTo(ctx, tupleT, baseExpected)) {
         adaptTupleLiteralElements(ctx, elements, elementTypes, baseExpected.elementTypes);
         return baseExpected;
+      }
+      if (memberExpected == null && elementTypes.length >= 2 &&
+          elementTypes[0] is BooleanType && isAssignableTo(ctx, tupleT, nonNullExpected)) {
+        for (var k = 1; k < elements.length && k < cleanedExpectedElements.length; k += 1) {
+          let expEl = cleanedExpectedElements[k];
+          if (expEl != null && !(expEl is HoleType) &&
+              isAssignableTo(ctx, elementTypes[k], expEl)) {
+            adaptToExpected(ctx, elements[k], elementTypes[k], expEl);
+          }
+        }
       }
     }
     tupleT

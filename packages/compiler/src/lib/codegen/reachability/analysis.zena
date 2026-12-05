@@ -5,7 +5,7 @@ import {
 } from '../wasm-module.zena';
 import { SemanticModel, SymbolDependencies, memberKeyOf } from '../../semantic-model.zena';
 import {
-  Type, ClassType, InterfaceType, FunctionType, TypeId, makeTypeIdGenerator, TypeParameterType, MethodInfo, FieldInfo, isVoidOrNeverType, UnionType, TupleType, InlineTupleType, InlineParamType, InlineRecordType, ArrayType, RecordType, TypeAliasType, EnumType, TypeListTable, baseType, releaseMemberOf, isReleaseMemberName, hasReleaseMember, synthesizedRelease,
+  Type, BoolLiteralType, BooleanType, ClassType, HoleType, InterfaceType, FunctionType, TypeId, makeTypeIdGenerator, TypeParameterType, MethodInfo, FieldInfo, isVoidOrNeverType, UnionType, TupleType, InlineTupleType, InlineParamType, InlineRecordType, ArrayType, RecordType, TypeAliasType, EnumType, TypeListTable, baseType, holdsOwner, releaseMemberOf, isReleaseMemberName, hasReleaseMember, synthesizedRelease,
   ownershipHandleOf, OwnershipHandle, soleNonNullMember, MemberTable, instantiateClassType,
 } from '../../types.zena';
 import {
@@ -16,7 +16,7 @@ import { Set, HashMap, HashSet } from 'zena:collections';
 
 import { StringBuilder, growable } from 'zena:core';
 import {
-  getClassKey, getInterfaceKey, getClassMethodKey, getClassInterfaceKey, getClassInterfaceVTableName, getClassVTableName, getClassSingletonName, getInterfaceTrampolineName, getSignatureKey, collectMixinMembers, mixinScopeOfMember, mixinModelOfMember, getClassPrivateFieldKey, MixinKey, getFunctionAdaptationKey, ClassKey, ClassMethodKey, getTypeUniqueKey, getClosureSpecializationKey, isConcrete, getSpecializedName, containsErasedType, InterfaceKey, getMemberRootClass, declaringInterfaceOf,
+  getClassKey, getInterfaceKey, getClassMethodKey, getClassInterfaceKey, getClassInterfaceVTableName, getClassVTableName, getClassSingletonName, getInterfaceTrampolineName, getSignatureKey, collectMixinMembers, mixinScopeOfMember, mixinModelOfMember, getClassPrivateFieldKey, MixinKey, getFunctionAdaptationKey, ClassKey, ClassMethodKey, getTypeUniqueKey, getClosureSpecializationKey, isConcrete, getSpecializedName, containsErasedType, InterfaceKey, getMemberRootClass, declaringInterfaceOf, unwrapAliases,
 } from '../codegen-utils.zena';
 import {
   allClassMembers, classHasActiveMemberInCodegen, classMemberNodeIsActiveInCodegen, typeToValType, getClosureStruct, getInterfaceMemberSignature, interfaceMethodOverloads, pushInterfaceMethodSlots, interfaceSlotOverload, interfaceOverloadSignature, InterfaceSlotOverload, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClassTypeParameters, scopedFieldTypesAt, getInterfaceTypeParameters, getCellStruct, substituteTypeParamsInClassContext, getGenericInterfaceMemberSignature, getGenericInterfaceMethodType, substituteThisTypeInCodegen, getNonNullableType, findImplementedInterfaceType,
@@ -5424,10 +5424,26 @@ export final class ReachabilityAnalysis implements ReachabilityContext {
         resolvedTargetStruct = tgtCs;
         this.reachablyNamedClosures.add(tgtCs);
       }
+      // A boolean-tagged tuple return coerced to a boolean-tagged union needs
+      // a wrapper whenever the target is boxed (repacking to the matching arm
+      // struct) or any owned element is dropped into a `_` hole.
+      let btRet = booleanTupleReturnNeedsWrapper(src.returnType, tgt.returnType);
+      if (btRet != null) {
+        let (trueArm, falseArm, boxedTarget, dropsOwners) = btRet;
+        if (dropsOwners) {
+          this.noteReleaseTargets(src.returnType, model);
+        }
+        if (boxedTarget) {
+          this.typeLowerer.discoverType(src.returnType, model);
+          this.typeLowerer.discoverType(trueArm, model);
+          this.typeLowerer.discoverType(falseArm, model);
+        }
+      }
       // A closure that already is one of the target type needs no wrapper:
       // two function types can differ only in what shares a wasm type, such
-      // as tuple types that meet (#1137). Lowering passes the value on.
-      if (actualClosureStruct === resolvedTargetStruct) {
+      // as tuple types that meet (#1137). Lowering passes the value on —
+      // unless a boolean-tuple return must repack or release a dropped owner.
+      if (actualClosureStruct === resolvedTargetStruct && btRet == null) {
         continue;
       }
 
@@ -6563,4 +6579,64 @@ function collectNamedClasses(t: Type, out: GrowableArray<ClassType>,
     }
     case _: {}
   }
+}
+
+/**
+ * If `srcRet` is a `boolean`-tagged tuple adapted to a `UnionType` `tgtRet`
+ * with `true`/`false` tuple arms and requires a wrapper (boxed repacking or
+ * releasing an owned element dropped into a `_` hole), returns
+ * `(trueArm, falseArm, boxedTarget, dropsOwners)`; otherwise null.
+ */
+function booleanTupleReturnNeedsWrapper(srcRet: Type,
+    tgtRet: Type): (Type, Type, boolean, boolean) | null {
+  let s = unwrapAliases(srcRet);
+  let t = unwrapAliases(tgtRet);
+  if (!(t is UnionType)) { return null; }
+  let srcElems = match (s) {
+    case InlineTupleType {elementTypes}: elementTypes
+    case TupleType {elementTypes, row}: if (row == null) elementTypes else null
+    case _: null
+  };
+  if (srcElems == null || srcElems.length < 2 || !(srcElems[0] is BooleanType)) {
+    return null;
+  }
+  let arity = srcElems.length;
+  var trueArm: Type | null = null;
+  var falseArm: Type | null = null;
+  var trueElems: Array<Type> | null = null;
+  var falseElems: Array<Type> | null = null;
+  var boxedTarget = false;
+  for (let member in t.types) {
+    let resolved = unwrapAliases(member);
+    let elems = match (resolved) {
+      case InlineTupleType {elementTypes}: elementTypes
+      case TupleType {elementTypes, row}: if (row == null) elementTypes else null
+      case _: null
+    };
+    if (elems == null || elems.length != arity) { continue; }
+    if (let BoolLiteralType {value} = elems[0]) {
+      if (value) {
+        trueArm = resolved;
+        trueElems = elems;
+        if (resolved is TupleType) { boxedTarget = true; }
+      } else {
+        falseArm = resolved;
+        falseElems = elems;
+        if (resolved is TupleType) { boxedTarget = true; }
+      }
+    }
+  }
+  if (trueArm == null || falseArm == null || trueElems == null || falseElems == null) {
+    return null;
+  }
+  var dropsOwners = false;
+  let tElems = trueElems;
+  let fElems = falseElems;
+  for (var i = 1; i < arity; i += 1) {
+    if ((tElems[i] is HoleType || fElems[i] is HoleType) && holdsOwner(srcElems[i])) {
+      dropsOwners = true;
+    }
+  }
+  if (!boxedTarget && !dropsOwners) { return null; }
+  return (trueArm, falseArm, boxedTarget, dropsOwners);
 }

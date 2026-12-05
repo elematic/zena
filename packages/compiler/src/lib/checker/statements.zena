@@ -221,9 +221,17 @@ export function checkStatement(ctx: CheckerContext, stmt: Statement): void {
         checkExpression(ctx, argument, null);
       } else if (argument != null) {
         // When expectedReturn is VoidType (or we are inferring), do not pass it down
-        // as expectedType since it will force if-expressions to void.
+        // as expectedType since it will force if-expressions to void. While inferring
+        // an inline contextual return with open type parameters, pass that context
+        // down so returned tuple/record literals still type as inline.
         let isInferring = ctx.inferringReturn;
-        let passedExpected = if (isInferring || expectedReturn is VoidType) { null } else { expectedReturn };
+        let passedExpected = if (isInferring) {
+          ctx.body.returnContext
+        } else if (expectedReturn is VoidType) {
+          null
+        } else {
+          expectedReturn
+        };
         let argType = checkExpression(ctx, argument, passedExpected);
         if (isTail) {
           checkTailReturnType(ctx, argType, expectedReturn, loc);

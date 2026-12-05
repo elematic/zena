@@ -1,0 +1,210 @@
+// @mode: run
+// @result: 0
+
+// Coercing `(boolean, Own<R>)` to `(true, Own<R>) | (false, _)` (inline,
+// boxed, through a local, through inline and boxed function adapters, flipped
+// polarity, 3-tuple, and generic specialization) must release the resource on
+// the hole arm and transfer ownership cleanly on the live arm — zero leaks,
+// zero double-disposes.
+import {Own, Disposable} from 'zena:core';
+
+var disposedMask = 0;
+var disposedCount = 0;
+
+resource class Res {
+  id: i32;
+  new(this.id);
+  [Disposable.dispose](this: Own<this>): void {
+    disposedMask = disposedMask | (1 << this.id);
+    disposedCount += 1;
+  }
+}
+
+function makeRes(id: i32): Own<Res> {
+  return new Res(id);
+}
+
+function maybeInline(cond: boolean, r: Own<Res>): inline (true, Own<Res>) | inline (false, _) {
+  return (cond, r);
+}
+
+function maybeInlineLocal(cond: boolean, r: Own<Res>): inline (true, Own<Res>) | inline (false, _) {
+  let t = (cond, r);
+  return t;
+}
+
+function maybeBoxed(cond: boolean, r: Own<Res>): (true, Own<Res>) | (false, _) {
+  return (cond, r);
+}
+
+function maybeFlipped(cond: boolean, r: Own<Res>): inline (true, _) | inline (false, Own<Res>) {
+  return (cond, r);
+}
+
+function maybeEither(cond: boolean, a: Own<Res>, b: Own<Res>): inline (true, Own<Res>, _) | inline (false, _, Own<Res>) {
+  return (cond, a, b);
+}
+
+function wrapGeneric<scoped T>(cond: boolean, v: T): inline (true, T) | inline (false, _) {
+  return (cond, v);
+}
+
+function invokeGeneric<scoped T>(
+  f: (id: i32) => inline (true, T) | inline (false, _),
+  id: i32,
+  read: (v: T) => i32
+): i32 {
+  if (let (true, v) = f(id)) {
+    return read(v);
+  }
+  return -1;
+}
+
+function check(cond: boolean, code: i32): i32 {
+  return if (cond) 0 else code;
+}
+
+export function main(): i32 {
+  // 1. Direct inline return: false arm disposes immediately, true arm keeps live until caller exits.
+  {
+    if (let (true, r) = maybeInline(false, makeRes(0))) {
+      return 1;
+    }
+    if (disposedCount != 1 || disposedMask != (1 << 0)) { return 2; }
+
+    if (let (true, r) = maybeInline(true, makeRes(1))) {
+      if (disposedCount != 1) { return 3; }
+      if (r.id != 1) { return 4; }
+    } else {
+      return 5;
+    }
+    if (disposedCount != 2 || disposedMask != ((1 << 0) | (1 << 1))) { return 6; }
+  }
+
+  // 2. Held inline local `let t = (cond, r); return t;`.
+  {
+    if (let (true, r) = maybeInlineLocal(false, makeRes(2))) {
+      return 7;
+    }
+    if (disposedCount != 3) { return 8; }
+
+    if (let (true, r) = maybeInlineLocal(true, makeRes(3))) {
+      if (disposedCount != 3 || r.id != 3) { return 9; }
+    } else {
+      return 10;
+    }
+    if (disposedCount != 4) { return 11; }
+  }
+
+  // 3. Boxed boolean tuple union.
+  {
+    let b1 = maybeBoxed(false, makeRes(4));
+    if (disposedCount != 5) { return 12; }
+    if (let (true, r) = b1) { return 13; }
+
+    let b2 = maybeBoxed(true, makeRes(5));
+    if (disposedCount != 5) { return 14; }
+    if (let (true, r) = b2) {
+      if (r.id != 5) { return 15; }
+    } else {
+      return 16;
+    }
+  }
+  if (disposedCount != 6) { return 17; }
+
+  // 4. Flipped polarity: true arm disposes, false arm keeps.
+  {
+    if (let (false, r) = maybeFlipped(true, makeRes(6))) {
+      return 18;
+    }
+    if (disposedCount != 7) { return 19; }
+
+    if (let (false, r) = maybeFlipped(false, makeRes(7))) {
+      if (disposedCount != 7 || r.id != 7) { return 20; }
+    } else {
+      return 21;
+    }
+    if (disposedCount != 8) { return 22; }
+  }
+
+  // 5. 3-tuple: drops the unused resource on each branch.
+  {
+    if (let (true, a, _) = maybeEither(true, makeRes(8), makeRes(9))) {
+      // id 9 disposed immediately; id 8 stays live until block exit.
+      if (disposedCount != 9 || (disposedMask & (1 << 9)) == 0 || (disposedMask & (1 << 8)) != 0) {
+        return 23;
+      }
+      if (a.id != 8) { return 24; }
+    } else {
+      return 25;
+    }
+    if (disposedCount != 10) { return 26; }
+
+    if (let (false, _, b) = maybeEither(false, makeRes(10), makeRes(11))) {
+      // id 10 disposed immediately; id 11 stays live until block exit.
+      if (disposedCount != 11 || (disposedMask & (1 << 10)) == 0 || (disposedMask & (1 << 11)) != 0) {
+        return 27;
+      }
+      if (b.id != 11) { return 28; }
+    } else {
+      return 29;
+    }
+    if (disposedCount != 12) { return 30; }
+  }
+
+  // 6. Generic specialization `wrapGeneric<Own<Res>>`.
+  {
+    if (let (true, r) = wrapGeneric(false, makeRes(12))) {
+      return 31;
+    }
+    if (disposedCount != 13) { return 32; }
+    if (let (true, r) = wrapGeneric(true, makeRes(13))) {
+      if (disposedCount != 13 || r.id != 13) { return 33; }
+    } else {
+      return 34;
+    }
+    if (disposedCount != 14) { return 35; }
+  }
+
+  // 7. Inline function-adapter coercion with generic inference (block-bodied arrow
+  //    returning `inline (boolean, Own<Res>)` adapted to `inline (true, Own<Res>) | inline (false, _)`).
+  let r14 = invokeGeneric(
+    (id) => {
+      let r = makeRes(id);
+      return (id % 2 == 1, r);
+    },
+    14,
+    (r) => r.id
+  );
+  if (r14 != -1 || disposedCount != 15) { return 36; }
+  let r15 = invokeGeneric(
+    (id) => {
+      let r = makeRes(id);
+      return (id % 2 == 1, r);
+    },
+    15,
+    (r) => r.id
+  );
+  if (r15 != 15 || disposedCount != 16) { return 37; }
+
+  // 8. Boxed function-adapter coercion: `(id: i32) => (boolean, Own<Res>)`
+  //    adapted to `(id: i32) => (true, Own<Res>) | (false, _)`.
+  let invokeBoxed = (f: (id: i32) => (true, Own<Res>) | (false, _), id: i32): i32 => {
+    if (let (true, r) = f(id)) {
+      return r.id;
+    }
+    return -1;
+  };
+  let makeBoxed = (id: i32) => {
+    let r = makeRes(id);
+    return (id % 2 == 1, r);
+  };
+  let r16 = invokeBoxed(makeBoxed, 16);
+  if (r16 != -1 || disposedCount != 17) { return 38; }
+  let r17 = invokeBoxed(makeBoxed, 17);
+  if (r17 != 17 || disposedCount != 18) { return 39; }
+
+  // All 18 resources (0..17) disposed exactly once.
+  let expectedMask = (1 << 18) - 1;
+  return check(disposedCount == 18 && disposedMask == expectedMask, 40);
+}

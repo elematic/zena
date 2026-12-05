@@ -1,6 +1,6 @@
 import { BlockStatement, Expression, ExpressionStatement, Node } from '../ast.zena';
 import {
-  ArrayType as ArrayT, BooleanType, ClassType, ErrorType, FunctionType, InterfaceType, RecordType as RecordT, TupleType as TupleT, Type, TypeParameterType, UnionType as UnionT, baseType, instantiateClassType, isNullableType, isNumericType, typeContainsTypeParameter, typeToString, unwrapAliases
+  ArrayType as ArrayT, BoolLiteralType, BooleanType, ClassType, ErrorType, FunctionType, HoleType, InlineTupleType as InlineTupleT, InterfaceType, RecordType as RecordT, TupleType as TupleT, Type, TypeParameterType, UnionType as UnionT, baseType, holdsOwner, instantiateClassType, isNullableType, isNumericType, isOwnershipWrapper, ownershipHandleInner, typeContainsTypeParameter, typeToString, unwrapAliases
 } from '../types.zena';
 import { BoxAdaptation, FunctionAdaptationDependency, TupleWidening } from '../semantic-model.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
@@ -384,6 +384,146 @@ export function checkAndRegisterInterfaceAdaptation(ctx: CheckerContext, node: N
       ctx.model.setRecordUnionAdaptation(node, members, declaredTgt,
           sourceIsNullable);
     }
+  }
+
+  // A `boolean`-tagged tuple coerced to a boolean-tagged tuple union
+  // (`(boolean, T)` → `(true, T) | (false, _)`): record the adaptation so
+  // boxed targets repack to the matching arm struct and reachability roots
+  // `:dispose` for any owned element dropped into a `_` hole.
+  recordBooleanTupleAdaptation(ctx, node, effectiveSource, declaredTgt);
+  if (sourceType is FunctionType && effectiveTarget is FunctionType) {
+    rootBooleanTupleReturnDeps(ctx, sourceType.returnType, effectiveTarget.returnType);
+  }
+}
+
+/**
+ * Matches a `boolean`-tagged tuple `source` against a `UnionT` `target`
+ * containing `true`-tagged and `false`-tagged tuple arms of the same arity.
+ */
+function findBooleanTupleArms(source: Type, target: Type): (Array<Type>, Type, Type, boolean) | null {
+  let s = unwrapAliases(source);
+  let t = unwrapAliases(target);
+  if (!(t is UnionT)) { return null; }
+  let srcElems = match (s) {
+    case InlineTupleT {elementTypes}: elementTypes
+    case TupleT {elementTypes, row}: if (row == null) elementTypes else null
+    case _: null
+  };
+  if (srcElems == null || srcElems.length < 2 || !(srcElems[0] is BooleanType)) {
+    return null;
+  }
+  let arity = srcElems.length;
+  var trueArm: Type | null = null;
+  var falseArm: Type | null = null;
+  var boxedTarget = false;
+  for (let member in t.types) {
+    let resolved = unwrapAliases(member);
+    let elems = match (resolved) {
+      case InlineTupleT {elementTypes}: elementTypes
+      case TupleT {elementTypes, row}: if (row == null) elementTypes else null
+      case _: null
+    };
+    if (elems == null || elems.length != arity) { continue; }
+    if (let BoolLiteralType {value} = elems[0]) {
+      if (value) {
+        trueArm = resolved;
+        if (resolved is TupleT) { boxedTarget = true; }
+      } else {
+        falseArm = resolved;
+        if (resolved is TupleT) { boxedTarget = true; }
+      }
+    }
+  }
+  if (trueArm == null || falseArm == null) { return null; }
+  return (srcElems, trueArm, falseArm, boxedTarget);
+}
+
+/** Roots `:dispose` / `:release` for every owner reachable inside `t`. */
+function rootOwnedReleaseDeps(ctx: CheckerContext, t: Type): void {
+  var cur = unwrapAliases(t);
+  while (isOwnershipWrapper(cur)) {
+    let inner = ownershipHandleInner(cur);
+    if (inner == null) { break; }
+    cur = unwrapAliases(inner);
+  }
+  match (cur) {
+    case ClassType as ct: {
+      if (ct.isResource && ct.members.has(":dispose")) {
+        ctx.referenceClassMethod(ct, ":dispose");
+      } else if (ct.members.has(":release")) {
+        ctx.referenceClassMethod(ct, ":release");
+      }
+    }
+    case UnionT {types}: {
+      for (let m in types) { rootOwnedReleaseDeps(ctx, m); }
+    }
+    case TupleT {elementTypes}: {
+      for (let el in elementTypes) { rootOwnedReleaseDeps(ctx, el); }
+    }
+    case InlineTupleT {elementTypes}: {
+      for (let el in elementTypes) { rootOwnedReleaseDeps(ctx, el); }
+    }
+    case _: {}
+  }
+}
+
+function tupleElementsOf(t: Type): Array<Type> | null {
+  return match (unwrapAliases(t)) {
+    case InlineTupleT {elementTypes}: elementTypes
+    case TupleT {elementTypes}: elementTypes
+    case _: null
+  };
+}
+
+function recordBooleanTupleAdaptation(ctx: CheckerContext, node: Node,
+    source: Type, target: Type): void {
+  let matched = findBooleanTupleArms(source, target);
+  if (matched == null) { return; }
+  let (srcElems, trueArm, falseArm, boxedTarget) = matched;
+  let trueElems = tupleElementsOf(trueArm);
+  let falseElems = tupleElementsOf(falseArm);
+  var anyHole = false;
+  if (trueElems != null && falseElems != null) {
+    for (var i = 1; i < srcElems.length; i += 1) {
+      if (trueElems[i] is HoleType || falseElems[i] is HoleType) {
+        anyHole = true;
+        if (holdsOwner(srcElems[i])) {
+          rootOwnedReleaseDeps(ctx, srcElems[i]);
+        }
+      }
+    }
+  }
+  // Boxed targets always repack (even without holes, each arm can have its own
+  // struct); inline targets need the record whenever a hole may hold an owner
+  // (including a type parameter specialized to an owner later).
+  if (boxedTarget || anyHole) {
+    ctx.model.setBooleanTupleAdaptation(node, source, trueArm, falseArm, boxedTarget);
+    let deps = ctx.currentDependencies();
+    if (deps != null && boxedTarget) {
+      deps.referencedTypes.add(trueArm);
+      deps.referencedTypes.add(falseArm);
+    }
+  }
+}
+
+function rootBooleanTupleReturnDeps(ctx: CheckerContext, srcRet: Type, tgtRet: Type): void {
+  let matched = findBooleanTupleArms(srcRet, tgtRet);
+  if (matched == null) { return; }
+  let (srcElems, trueArm, falseArm, boxedTarget) = matched;
+  let trueElems = tupleElementsOf(trueArm);
+  let falseElems = tupleElementsOf(falseArm);
+  if (trueElems != null && falseElems != null) {
+    for (var i = 1; i < srcElems.length; i += 1) {
+      if ((trueElems[i] is HoleType || falseElems[i] is HoleType) &&
+          holdsOwner(srcElems[i])) {
+        rootOwnedReleaseDeps(ctx, srcElems[i]);
+      }
+    }
+  }
+  let deps = ctx.currentDependencies();
+  if (deps != null && boxedTarget) {
+    deps.referencedTypes.add(trueArm);
+    deps.referencedTypes.add(falseArm);
   }
 }
 
