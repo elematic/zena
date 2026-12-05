@@ -274,7 +274,12 @@ gets a term.
   `readonly`, which the checker holds every implementation to, or a
   getter that is not `mutating`, which it does not hold them to yet.
   Any other is marked as a call, which forgets every field at its last
-  instruction.
+  instruction. For a member with overloads the declaration lowering
+  records is the name's first signature, whichever overload is called,
+  since that is the one the checker reads `readonly` from for all of
+  them (#1573). The fixture's `unheldOverload` calls a `readonly`
+  overload whose name's first signature is not, and nothing may rest
+  on that `readonly`.
 - **Its clauses are read at its last instruction**
   (`#translateInterfaceCall`), when the member's declaration has a
   body made of them (next section): from the heap before that
