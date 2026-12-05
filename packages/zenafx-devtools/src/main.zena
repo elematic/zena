@@ -1,0 +1,478 @@
+/**
+ * Entry point for `packages/zenafx-devtools`:
+ * sleek theme-aware DevTools inspector component hosting Elements, Box Model &
+ * Styles, Performance, Accessibility, Picker/Measure toggles, Screenshots, and
+ * adaptive Right/Bottom/Window docking.
+ */
+
+import {Some, some} from 'zena:core';
+import {signal, untrack} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  ButtonVariant,
+  ButtonView,
+  ControlSize,
+  Density,
+  Justify,
+  Orientation,
+  Overflow,
+  Role,
+  SegmentOption,
+  SegmentedControl,
+  SplitPane,
+  SplitView,
+  Style,
+  TabActivation,
+  TabItem,
+  TabVariant,
+  Tabs,
+  TemplateInstance,
+  Text,
+  ThemeProvider,
+  ToggleButton,
+  ToolbarSpacer,
+  ToolbarView,
+  View,
+  WhiteSpace,
+  accentText,
+  backgroundProp,
+  borderSubtle,
+  borderTopColorProp,
+  cacheBy,
+  createSystemTheme,
+  dangerText,
+  defaultFontMono,
+  fontSizeXs,
+  full,
+  hostIsMac,
+  iconImage,
+  iconRefresh,
+  iconSearch,
+  px,
+  runApp,
+  surfaceCanvas,
+  surfaceChrome,
+  syncDefaultPlatformFromHost,
+  textColorProp,
+  textMuted,
+  textSecondary,
+  textSizeProp,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {
+  DevToolsStore,
+  DockMode,
+  dockModeEquals,
+  formatFixed1,
+  formatMs,
+  nodeShortLabel,
+} from './model.zena';
+import {PerfPanel} from './perf_panel.zena';
+import {BoxModelStylesPanel} from './styles_panel.zena';
+import {A11yPanel, ElementsTreePanel} from './tree_panel.zena';
+
+let shellRootStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  overflow: Overflow.Hidden,
+
+  useProp(backgroundProp, surfaceCanvas)
+};
+
+let toolbarCompactStyle = Style { width: full, shrink: 0.0 };
+
+let toolbarLeftGroupStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 4.0,
+  shrink: 0.0
+};
+
+let tabsHeaderStyle = Style {
+  width: full,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceChrome)
+};
+
+let bodyWrapStyle = Style {
+  width: full,
+  height: full,
+  grow: 1.0,
+  shrink: 1.0,
+  minHeight: px(0.0),
+  minWidth: px(0.0),
+  overflow: Overflow.Hidden,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let splitWrapStyle = Style {
+  width: full,
+  height: full,
+  grow: 1.0,
+  shrink: 1.0,
+  minHeight: px(0.0),
+  minWidth: px(0.0),
+  overflow: Overflow.Hidden
+};
+
+let statusFooterStyle = Style {
+  width: full,
+  shrink: 0.0,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  gap: 8.0,
+  padding: { x: 8.0, y: 4.0 },
+  borderWidths: { top: 1.0 },
+
+  useProp(backgroundProp, surfaceChrome)
+  useProp(borderTopColorProp, borderSubtle)
+};
+
+let footerLeftStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 8.0,
+  grow: 1.0,
+  shrink: 1.0,
+  minWidth: px(0.0),
+  overflow: Overflow.Hidden
+};
+
+let footerSelectionStyle = Style {
+  shrink: 1.0,
+  minWidth: px(0.0),
+  overflow: Overflow.Hidden,
+  fontFamily: defaultFontMono,
+  whiteSpace: WhiteSpace.NoWrap,
+
+  useProp(textSizeProp, fontSizeXs)
+  useProp(textColorProp, accentText)
+};
+
+let footerMetaStyle = Style {
+  shrink: 0.0,
+  fontFamily: defaultFontMono,
+  whiteSpace: WhiteSpace.NoWrap,
+
+  useProp(textSizeProp, fontSizeXs)
+  useProp(textColorProp, textMuted)
+};
+
+let footerSuccessStyle = Style {
+  shrink: 1.0,
+  minWidth: px(0.0),
+  overflow: Overflow.Hidden,
+  fontFamily: defaultFontMono,
+  whiteSpace: WhiteSpace.NoWrap,
+
+  useProp(textSizeProp, fontSizeXs)
+  useProp(textColorProp, textSecondary)
+};
+
+let footerErrorStyle = Style {
+  shrink: 1.0,
+  minWidth: px(0.0),
+  overflow: Overflow.Hidden,
+  whiteSpace: WhiteSpace.NoWrap,
+
+  useProp(textSizeProp, fontSizeXs)
+  useProp(textColorProp, dangerText)
+};
+
+function dockModeId(mode: DockMode) {
+  return match (mode) {
+    case DockMode.Right: 'right'
+    case DockMode.Bottom: 'bottom'
+    case DockMode.Window: 'window'
+  };
+}
+
+function dockModeFromId(id: String) {
+  if (id == 'bottom') {
+    return DockMode.Bottom;
+  }
+  if (id == 'window') {
+    return DockMode.Window;
+  }
+  return DockMode.Right;
+}
+
+/**
+ * Root DevTools UI view wiring host inspection controls, responsive panel
+ * splits, Elements, Styles/Box Model, Performance, and Accessibility tabs.
+ */
+export class DevToolsApp extends View {
+  #store: DevToolsStore;
+  #elementsPanel: ElementsTreePanel;
+  #stylesPanel: BoxModelStylesPanel;
+  #perfPanel: PerfPanel;
+  #a11yPanel: A11yPanel;
+  #theme: Style;
+
+  @signal var #viewportWidth: f32 = 420.0;
+  @signal var #viewportHeight: f32 = 720.0;
+  var #watchStarted: boolean = false;
+
+  new(store: DevToolsStore = new DevToolsStore()) : #store = store, #elementsPanel = new ElementsTreePanel(
+    store
+  ), #stylesPanel = new BoxModelStylesPanel(
+    store
+  ), #perfPanel = new PerfPanel(
+    store
+  ), #a11yPanel = new A11yPanel(store), #theme = createSystemTheme(), super() {}
+
+  /** Expose the reactive `DevToolsStore` for tests and automation. */
+  store(): DevToolsStore {
+    return this.#store;
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchSize(
+      0 as u32,
+      (w, h) => {
+        this.#viewportWidth = w;
+        this.#viewportHeight = h;
+      }
+    );
+    if (!this.#watchStarted) {
+      this.#watchStarted = true;
+      this.#store.startWatchLoop();
+    }
+  }
+
+  #isHorizontalLayout(): boolean {
+    if (this.#viewportWidth < 520.0) {
+      return false;
+    }
+    let dock = this.#store.dockMode;
+    return dockModeEquals(dock, DockMode.Bottom)
+      || dockModeEquals(dock, DockMode.Window)
+      || this.#viewportWidth >= 600.0;
+  }
+
+  #dockOptions(): Array<SegmentOption> {
+    return [
+      { value: 'right', label: 'Right', ariaLabel: 'Dock Right' },
+      { value: 'bottom', label: 'Bot', ariaLabel: 'Dock Bottom' },
+      { value: 'window', label: 'Win', ariaLabel: 'Open Window' }
+    ];
+  }
+
+  #selectionSummary(): String {
+    if (let Some {value as sel} = this.#store.selectedId) {
+      let info = this.#store.nodeInfo(sel);
+      if (info != null) {
+        return nodeShortLabel(info);
+      }
+      return `#${sel}`;
+    }
+    return 'No selection';
+  }
+
+  #sceneSummary(): String {
+    let snap = this.#store.snapshot;
+    let stats = this.#store.frameStats;
+    let prefix = if (snap != null) {
+      `${snap.width}x${snap.height} @${formatFixed1(snap.scale as f64, true)}x`;
+    } else {
+      '';
+    };
+    if (stats != null) {
+      let msText = formatMs(stats.totalMs);
+      return if (prefix.isEmpty) msText else `${prefix} · ${msText}`;
+    }
+    return prefix;
+  }
+
+  #renderActiveTab(): TemplateInstance {
+    let tab = this.#store.activeTab;
+    if (tab == 'performance') {
+      return @ui Box {
+        style: bodyWrapStyle,
+
+        $(this.#perfPanel)
+      };
+    }
+    if (tab == 'a11y') {
+      return @ui Box {
+        style: bodyWrapStyle,
+
+        $(this.#a11yPanel)
+      };
+    }
+    let panes: Array<SplitPane> = [
+      new SplitPane('elements', this.#elementsPanel, 0.48, 120.0),
+      new SplitPane('styles', this.#stylesPanel, 0.52, 140.0)
+    ];
+    return @ui Box {
+      style: bodyWrapStyle,
+
+      SplitView(
+        panes,
+        if (untrack(
+          () => this.#isHorizontalLayout()
+        )) Orientation.Horizontal else Orientation.Vertical,
+        5.0,
+        null,
+        null,
+        splitWrapStyle
+      ) {
+        orientation: $(if (this.#isHorizontalLayout()) Orientation.Horizontal else Orientation.Vertical)
+      }
+    };
+  }
+
+  build(): TemplateInstance {
+    let tabItems: Array<TabItem> = [
+      new TabItem('elements', 'Elements'),
+      new TabItem('performance', 'Performance'),
+      new TabItem('a11y', 'A11y')
+    ];
+    let dockOpts = this.#dockOptions();
+    let initialDockId = untrack(() => dockModeId(this.#store.dockMode));
+    let initialActiveTab = untrack(() => this.#store.activeTab);
+    let initialInspect = untrack(() => this.#store.inspectEnabled);
+    let initialMeasure = untrack(() => this.#store.measureEnabled);
+
+    return @ui Box {
+      style: shellRootStyle,
+      mark: 'devtools-root',
+
+      ThemeProvider(this.#theme, some(Density.Compact), shellRootStyle, true) {
+        ToolbarView(
+          Orientation.Horizontal,
+          true,
+          'DevTools controls',
+          toolbarCompactStyle
+        ) {
+          Box {
+            style: toolbarLeftGroupStyle,
+
+            ToggleButton(
+              'Pick',
+              initialInspect,
+              (_next) => {
+                this.#store.togglePicker();
+              },
+              ButtonVariant.Outline,
+              ControlSize.Sm,
+              iconSearch,
+              null,
+              false,
+              false,
+              'Toggle element picker'
+            ) { pressed: $(this.#store.inspectEnabled) }
+            ToggleButton(
+              'Alt',
+              initialMeasure,
+              (_next) => {
+                this.#store.toggleMeasure();
+              },
+              ButtonVariant.Outline,
+              ControlSize.Sm,
+              null,
+              null,
+              false,
+              false,
+              'Toggle spacing measure overlay'
+            ) { pressed: $(this.#store.measureEnabled) }
+            ButtonView(
+              'Shot',
+              () => {
+                this.#store.capture(false);
+              },
+              ButtonVariant.Outline,
+              ControlSize.Sm,
+              iconImage,
+              null,
+              false,
+              false,
+              false,
+              'Capture viewport screenshot'
+            )
+            ButtonView(
+              'Refresh',
+              () => {
+                this.#store.refresh();
+              },
+              ButtonVariant.Ghost,
+              ControlSize.Sm,
+              iconRefresh,
+              null,
+              true,
+              false,
+              false,
+              'Refresh DevTools snapshot'
+            )
+          }
+          ToolbarSpacer()
+          SegmentedControl(
+            dockOpts,
+            initialDockId,
+            [],
+            false,
+            (id) => {
+              this.#store.switchDock(dockModeFromId(id));
+            },
+            null,
+            ControlSize.Sm,
+            false,
+            'DevTools dock position'
+          ) { value: $(dockModeId(this.#store.dockMode)) }
+        }
+        Tabs(
+          tabItems,
+          initialActiveTab,
+          TabVariant.Underline,
+          TabActivation.Automatic,
+          (id) => {
+            this.#store.activeTab = id;
+          },
+          null,
+          'DevTools sections',
+          tabsHeaderStyle
+        ) { activeId: $(this.#store.activeTab) }
+        Box {
+          style: bodyWrapStyle,
+
+          $(cacheBy(this.#store.activeTab, () => this.#renderActiveTab()))
+        }
+        Box {
+          style: statusFooterStyle,
+          mark: 'devtools-status-footer',
+
+          Box {
+            style: footerLeftStyle,
+
+            Text($(this.#selectionSummary())) { style: footerSelectionStyle }
+            $(if (!this.#store.statusError.isEmpty) {
+              @ui Text(this.#store.statusError) { style: footerErrorStyle };
+            } else if (!this.#store.lastScreenshotMsg.isEmpty) {
+              @ui Text(
+                `Saved ${this.#store.lastScreenshotMsg}`
+              ) { style: footerSuccessStyle };
+            } else {
+              null;
+            })
+          }
+          Text($(this.#sceneSummary())) { style: footerMetaStyle }
+        }
+      }
+    };
+  }
+}
+
+export function main(): void {
+  syncDefaultPlatformFromHost(hostIsMac());
+  let store = new DevToolsStore();
+  runApp(new DevToolsApp(store));
+}

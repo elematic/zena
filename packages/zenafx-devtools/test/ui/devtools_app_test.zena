@@ -1,0 +1,181 @@
+/**
+ * End-to-end `TestHost` suite for `packages/zenafx-devtools` executed under
+ * `zfx --test` against the `devtools-test` world.
+ */
+
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {Some, some} from 'zena:core';
+import {suite, test} from 'zena:test';
+import {findNodesByMark} from 'zenafx-ui';
+import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
+import {DevToolsApp} from '../../src/main.zena';
+import {
+  DockMode,
+  dockModeEquals,
+  formatFixed1,
+  formatFixed2,
+  formatMs,
+  formatPx,
+} from '../../src/model.zena';
+
+function assertSingleRowToolbarButtonsFit(host: TestHost) {
+  let pickRect = host.getByText('Pick', true);
+  let altRect = host.getByText('Alt', true);
+  let shotRect = host.getByText('Shot', true);
+  isTrue(pickRect.width > 0.0 && pickRect.height > 0.0, 'Pick button visible');
+  isTrue(altRect.x > pickRect.x, 'Alt button to right of Pick');
+  isTrue(shotRect.x > altRect.x, 'Shot button to right of Alt');
+}
+
+export let tests = suite(
+  'zenafx-devtools UI',
+  () => {
+    test(
+      'mounts in narrow Right dock, refreshes live tree, filters, expands/selects, and switches tabs and dock modes',
+      async () => {
+        let app = new DevToolsApp();
+        let host = await TestHost.mount(
+          app,
+          { width: 380 as u32, height: 720 as u32 }
+        );
+        try {
+          let store = app.store();
+          store.refresh();
+          await host.settle();
+
+          let snap = store.snapshot;
+          isTrue(snap != null, 'snapshot should not be null');
+          assertSingleRowToolbarButtonsFit(host);
+
+          let rootMarks = findNodesByMark(app, 'devtools-root');
+          isTrue(rootMarks.length > 0, 'devtools-root mark should exist');
+
+          if (snap != null) {
+            isTrue(snap.nodes.length > 5, 'snapshot should have > 5 nodes');
+
+            let secondNodeId = snap.nodes[1].id;
+            let rowMarks = findNodesByMark(
+              app,
+              `devtools-tree-row-${secondNodeId}`
+            );
+            isTrue(
+              rowMarks.length > 0,
+              `tree row mark for #${secondNodeId} should exist`
+            );
+
+            let rowRect = host.getByText(`#${secondNodeId}`, true);
+            await host.clickRect(rowRect);
+            await host.settle();
+
+            if (let Some {value as sel} = store.selectedId) {
+              equal(sel, secondNodeId, 'selectedId updates on row click');
+            } else {
+              isTrue(false, 'selectedId should be Some after row click');
+            };
+          };
+
+          store.searchQuery = 'Pick';
+          await host.settle();
+          isTrue(host.findText('Pick').length >= 1, 'filtered Pick visible');
+          store.searchQuery = '';
+          await host.settle();
+
+          isFalse(store.inspectEnabled, 'inspectEnabled initially false');
+          await host.clickText('Pick', true);
+          await host.settle();
+          isTrue(store.inspectEnabled, 'inspectEnabled true after Pick click');
+
+          isFalse(store.measureEnabled, 'measureEnabled initially false');
+          await host.clickText('Alt', true);
+          await host.settle();
+          isTrue(store.measureEnabled, 'measureEnabled true after Alt click');
+
+          await host.clickText('Performance', true);
+          await host.settle();
+          equal(store.activeTab, 'performance', 'activeTab performance');
+
+          await host.clickText('A11y', true);
+          await host.settle();
+          equal(store.activeTab, 'a11y', 'activeTab a11y');
+          isTrue(
+            host.findText('Focus Node', true).length > 0,
+            'Focus Node button visible'
+          );
+
+          await host.clickText('Elements', true);
+          await host.settle();
+          equal(store.activeTab, 'elements', 'activeTab elements');
+
+          await host.clickText('Bot', true);
+          await host.settle();
+          isTrue(
+            dockModeEquals(store.dockMode, DockMode.Bottom),
+            'dockMode switches to Bottom'
+          );
+
+          await host.resize(1200 as u32, 320 as u32);
+          await host.settle();
+          isTrue(host.findText('Right', true).length > 0, 'Right visible');
+          isTrue(host.findText('Bot', true).length > 0, 'Bot visible');
+          isTrue(host.findText('Win', true).length > 0, 'Win visible');
+
+          store.capture(false, some('/tmp/zenafx_devtools_test_shot.png'));
+          await host.settle();
+          equal(store.statusError, '');
+          equal(store.lastScreenshotMsg, '/tmp/zenafx_devtools_test_shot.png');
+
+          store.switchDock(DockMode.Right);
+          await host.settle();
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'supports dark theme switching via HostEnv prefersDark',
+      async () => {
+        let app = new DevToolsApp();
+        let host = await TestHost.mount(
+          app,
+          { width: 420 as u32, height: 700 as u32 }
+        );
+        try {
+          host.setEnv(true);
+          app.store().refresh();
+          await host.settle();
+          let darkSnap = app.store().snapshot;
+          isTrue(darkSnap != null, 'dark snapshot should exist');
+          if (darkSnap != null) {
+            for (let n in darkSnap.nodes) {
+              isFalse(n.spilled, `node #${n.id} (${n.kind}) should not spill`);
+            }
+          };
+          isTrue(host.findText('Pick', true).length > 0);
+          isTrue(host.findText('Elements', true).length > 0);
+        } finally {
+          host.unmount();
+        };
+      }
+    );
+
+    test(
+      'formats numbers, pixel dimensions, and millisecond timings cleanly',
+      () => {
+        equal(formatFixed1(96.2), '96.2');
+        equal(formatFixed1(12.0, true), '12');
+        equal(formatFixed1(12.5, true), '12.5');
+        equal(formatFixed1(-3.4), '-3.4');
+        equal(formatFixed2(2.68), '2.68');
+        equal(formatFixed2(0.08), '0.08');
+        equal(formatPx(24.0 as f32), '24');
+        equal(formatPx(12.5 as f32), '12.5');
+        equal(formatMs(1.05), '1.05 ms');
+      }
+    );
+  }
+);
+
+export async function main(): Future<void> {
+  await runUiTests([tests]);
+}
