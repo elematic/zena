@@ -289,6 +289,54 @@ pub struct DriverSession {
     last_commands: Vec<Command>,
 }
 
+fn blit_rgba_rect(
+    dst: &mut [u8],
+    dst_stride: usize,
+    dst_h: usize,
+    dst_x: usize,
+    dst_y: usize,
+    src_w: usize,
+    src_h: usize,
+    src: &[u8],
+) {
+    let copy_w = src_w.min(dst_stride.saturating_sub(dst_x));
+    let copy_h = src_h.min(dst_h.saturating_sub(dst_y));
+    if copy_w == 0 || copy_h == 0 {
+        return;
+    }
+    let row_bytes = copy_w * 4;
+    for row in 0..copy_h {
+        let src_start = row * src_w * 4;
+        let dst_start = ((dst_y + row) * dst_stride + dst_x) * 4;
+        if src_start + row_bytes <= src.len() && dst_start + row_bytes <= dst.len() {
+            dst[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&src[src_start..src_start + row_bytes]);
+        }
+    }
+}
+
+fn fill_rgba_rect(
+    dst: &mut [u8],
+    dst_stride: usize,
+    dst_h: usize,
+    rect: crate::ui::types::Rect,
+    rgba: [u8; 4],
+) {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    let x0 = (rect.x.max(0.0) as usize).min(dst_stride);
+    let y0 = (rect.y.max(0.0) as usize).min(dst_h);
+    let x1 = ((rect.x + rect.width).ceil().max(0.0) as usize).min(dst_stride);
+    let y1 = ((rect.y + rect.height).ceil().max(0.0) as usize).min(dst_h);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let idx = (y * dst_stride + x) * 4;
+            dst[idx..idx + 4].copy_from_slice(&rgba);
+        }
+    }
+}
+
 fn physical_surface_size(width: u32, height: u32, scale: f32) -> (u16, u16) {
     let s = if scale.is_finite() && scale > 0.0 {
         scale.max(0.25)
@@ -644,6 +692,132 @@ impl DriverSession {
             paint_cache_hits: self.painter.cache_hits(),
         });
         ctrl
+    }
+
+    /// Load a `devtools.wasm` component bound to this session's
+    /// [`SceneDevToolsController`] into its own headless [`DriverSession`].
+    pub fn open_devtools(
+        &self,
+        devtools_path: &Path,
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) -> Result<DriverSession> {
+        let eng = crate::loader::engine(false)?;
+        let ctrl = self.devtools_controller();
+        let scene = GuestScene::load_devtools(&eng, devtools_path, ctrl)?;
+        Ok(Self::from_scene(scene, width, height, scale))
+    }
+
+    /// Composite this session and a docked `devtools` session into a single
+    /// RGBA PNG matching [`crate::ui::surface::compute_docked_layout`].
+    pub fn composite_docked_devtools_png(
+        &mut self,
+        devtools: &mut DriverSession,
+        total_w: u32,
+        total_h: u32,
+        scale: f32,
+        mode: crate::loader::devtools::DevToolsDockMode,
+    ) -> Result<Vec<u8>> {
+        let (total_pw, total_ph) = physical_surface_size(total_w, total_h, scale);
+        let Some(dp) = crate::ui::surface::compute_docked_layout(
+            total_pw as u32,
+            total_ph as u32,
+            scale,
+            mode,
+        ) else {
+            self.resize(total_w, total_h, Some(scale));
+            let _ = self.settle(DEFAULT_SETTLE_TIMEOUT)?;
+            self.frame();
+            return self.screenshot_png();
+        };
+
+        self.resize(dp.app_log_w, dp.app_log_h, Some(scale));
+        let _ = self.settle(DEFAULT_SETTLE_TIMEOUT)?;
+        devtools.resize(dp.dev_log_w, dp.dev_log_h, Some(scale));
+        let _ = devtools.settle(DEFAULT_SETTLE_TIMEOUT)?;
+
+        let total_pw = total_pw as usize;
+        let total_ph = total_ph as usize;
+        let mut out_rgba = vec![0u8; total_pw * total_ph * 4];
+
+        self.painter.resize(dp.app_px_w as u16, dp.app_px_h as u16);
+        self.painter.set_scale(scale);
+        let app_ev = FrameEvent {
+            time_ms: self.started.elapsed().as_secs_f64() * 1000.0,
+            width: dp.app_log_w,
+            height: dp.app_log_h,
+            scale,
+        };
+        let app_bg = self.scene.background();
+        let app_painter = &mut self.painter;
+        self.scene.with_frame(app_ev, |cmds, text| {
+            app_painter.draw(cmds, app_bg, text);
+        });
+        let (aw, ah) = self.painter.size();
+        let mut app_rgba = vec![0u8; (aw as usize) * (ah as usize) * 4];
+        self.painter.blit_rgba_unpremul(&mut app_rgba);
+        blit_rgba_rect(
+            &mut out_rgba,
+            total_pw,
+            total_ph,
+            0,
+            0,
+            aw as usize,
+            ah as usize,
+            &app_rgba,
+        );
+
+        fill_rgba_rect(&mut out_rgba, total_pw, total_ph, dp.div_px, [0x2d, 0x33, 0x3b, 0xff]);
+
+        devtools.painter.resize(dp.dev_px_w as u16, dp.dev_px_h as u16);
+        devtools.painter.set_scale(scale);
+        let dev_ev = FrameEvent {
+            time_ms: devtools.started.elapsed().as_secs_f64() * 1000.0,
+            width: dp.dev_log_w,
+            height: dp.dev_log_h,
+            scale,
+        };
+        let dev_bg = devtools.scene.background();
+        let dev_painter = &mut devtools.painter;
+        devtools.scene.with_frame(dev_ev, |cmds, text| {
+            dev_painter.draw(cmds, dev_bg, text);
+        });
+        let (dw, dh) = devtools.painter.size();
+        let mut dev_rgba = vec![0u8; (dw as usize) * (dh as usize) * 4];
+        devtools.painter.blit_rgba_unpremul(&mut dev_rgba);
+        blit_rgba_rect(
+            &mut out_rgba,
+            total_pw,
+            total_ph,
+            dp.dev_px_x,
+            dp.dev_px_y,
+            dw as usize,
+            dh as usize,
+            &dev_rgba,
+        );
+
+        encode_rgba_png(total_pw as u32, total_ph as u32, &out_rgba)
+    }
+
+    /// Save a composited docked DevTools PNG to `path`.
+    pub fn save_docked_devtools_screenshot(
+        &mut self,
+        devtools: &mut DriverSession,
+        total_w: u32,
+        total_h: u32,
+        scale: f32,
+        mode: crate::loader::devtools::DevToolsDockMode,
+        path: &Path,
+    ) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let bytes = self.composite_docked_devtools_png(devtools, total_w, total_h, scale, mode)?;
+        std::fs::write(path, bytes)
+            .with_context(|| format!("failed to write docked screenshot to {}", path.display()))
     }
 
     /// Save a PNG screenshot of the full viewport or cropped cleanly to `node_id`'s
