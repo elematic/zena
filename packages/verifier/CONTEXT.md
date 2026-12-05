@@ -215,11 +215,13 @@ so `Sites` (`src/writes.zena`) marks them, and nothing reads them:
 - **A write, and a call, forget every mutable field** at the
   operation's last instruction, and count as writing anything in the
   function's own bound.
-- **A call's `requires` are still asked about** (`#translateOpenCall`),
-  from the method the call names: an override may not add one. What it
-  ensures is not supposed, and neither is an unmarked `requires` past
-  the call, until the checker makes an override take on the clauses of
-  the method it overrides (#929).
+- **A call's clauses are read as a direct callee's are**
+  (`#translateOpenCall`), from the method the call names: an override
+  may not add a `requires`, and it checks the clauses it takes on in
+  its own body (contracts.md, "Methods without a body"). For an
+  abstract method the method the call names is a vtable slot's stub
+  with no node, and `#openCallee` finds the body made of its clauses
+  through the class's member table (`MethodInfo.contractSource`).
 
 A program's compile records none, and every class is as the program
 has it.
@@ -230,8 +232,8 @@ Lowering records two more kinds of operation, in every compile for the
 verifier and not only a compile of libraries. Neither is lowered
 differently in another program. They are recorded because their
 instructions, a vtable's slot read and a `call_ref`, do not say what
-is read or called. `Sites` marks both as reads, so none of their
-instructions gets a term and nothing is forgotten.
+is read or called. `Sites` marks both, so none of their instructions
+gets a term.
 
 - **A record's field read** (`IrSources.recordReads`) is the element,
   at the record, of an array for every record's field of that name
@@ -256,10 +258,13 @@ instructions gets a term and nothing is forgotten.
   (`promisesNoChange` in `src/writes.zena`): a method declared
   `readonly`, which the checker holds every implementation to, or a
   getter that is not `mutating`, which it does not hold them to yet.
-  Any other is left as the `call_ref` it is, which forgets every field.
-  Its result is an unknown either way: what an interface's method
-  ensures cannot be read until a declaration without a body has its
-  clauses lowered (#929).
+  Any other is marked as a call, which forgets every field at its last
+  instruction.
+- **Its clauses are read at its last instruction**
+  (`#translateInterfaceCall`), when the member's declaration has a
+  body made of them (next section): from the heap before that
+  instruction to the heap after it, with the value held as the
+  interface as the receiver. Without one the result is an unknown.
 
 Getting `promisesNoChange` wrong in the direction of "changes nothing"
 keeps a fact across a call that breaks it. The fixture's `bumps` is the
@@ -278,8 +283,27 @@ them (`WasmFunction.isClauseOnly`, whose `node` is the declaration; ir.md
 §4.2). Its return block is reached by no edge, so `receive` keeps it for
 calls and does not verify it: its `ensures` would read as proved. Its
 clauses are then not in `clausesSeen`, and a clause nothing else checks
-is reported as not verified. Calls that dispatch do not read these bodies
-yet (#929).
+is reported as not verified.
+
+`Verifier` keeps these functions by their declaration's node id
+(`#declared`), and a call that dispatches reads one as a callee's body:
+a call through an interface by the declaration lowering recorded
+(`IrInterfaceCallSite.declaration`), and a call of an abstract method
+by the class's member table. Two things differ from a callee with a
+body of its own:
+
+- **No edge reaches its return block.** A view is given that block, so
+  `#orderBlocks` walks it after the blocks the entry reaches, and
+  `#translateBlock` translates it with no edge into it. After them,
+  because an `ensures` reads the `old` values the entry made.
+- **What is supposed rests on every implementation.** Each one checks
+  the unmarked clauses it takes on, and its own verification reports
+  the others. The fixture's `Leaky.level` is the implementation that
+  breaks a clause, and is reported in its own body.
+
+In a program's compile a call of a method that a subclass overrides is
+a `call_ref` through the class's vtable, which lowering does not
+record, so its clauses are not read.
 
 The callee's body is translated once more for the call, as a
 `CalleeView`: into the caller's `Terms`, with the callee's entry

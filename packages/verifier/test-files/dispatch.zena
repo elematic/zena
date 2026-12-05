@@ -1,0 +1,114 @@
+// Calls that dispatch, read by the clauses of the declaration they
+// name, verified by test/verify_test.zena as a compile of libraries.
+
+/** A method without a body: its clauses are every implementation's. */
+export interface Gauge {
+  level(scale: i32): i32
+    requires (scale > 0)
+    ensures (result >= 0);
+
+  readonly peek(): i32 ensures (result < 100);
+
+  // No clause: a call of it is known by nothing.
+  raw(): i32;
+}
+
+export final class Holder {
+  var count: i32;
+
+  new(this.count);
+}
+
+// What the interface's method ensures is known after the call.
+export function throughInterface(gauge: Gauge): i32 ensures (result >= 0) {
+  return gauge.level(2);
+}
+
+// Its `requires` is asked about at the call.
+export function levelOfAnything(gauge: Gauge, scale: i32): i32 {
+  return gauge.level(scale);
+}
+
+// An implementation checks the `requires` it takes on, so it held if
+// the call returned.
+export function pastTheCall(gauge: Gauge, scale: i32): i32 ensures (result > 0) {
+  gauge.level(scale);
+  return scale;
+}
+
+// A method that does not promise to change nothing may write any
+// field, whatever it ensures.
+export function levelWrites(gauge: Gauge, holder: Holder): i32
+  requires (holder.count == 5)
+  ensures (result >= 0)
+  ensures (holder.count == 5)
+{
+  return gauge.level(1);
+}
+
+// A `readonly` one changes nothing, and what it ensures is known too.
+export function peeks(gauge: Gauge, holder: Holder): i32
+  requires (holder.count == 5)
+  ensures (result < 100)
+  ensures (holder.count == 5)
+{
+  return gauge.peek();
+}
+
+// A method with no clause says nothing of its result.
+export function rawLevel(gauge: Gauge): i32 ensures (result >= 0) {
+  return gauge.raw();
+}
+
+/** An abstract method's clauses are every subclass's. */
+export abstract class Shape {
+  abstract area(scale: i32): i32
+    requires (scale > 0)
+    ensures (result >= 0);
+}
+
+export function areaOf(shape: Shape): i32 ensures (result >= 0) {
+  return shape.area(3);
+}
+
+export function areaOfAnything(shape: Shape, scale: i32): i32 {
+  return shape.area(scale);
+}
+
+// An implementation is verified against the clauses it takes on.
+export final class Tank implements Gauge {
+  var held: i32;
+
+  new(this.held);
+
+  level(scale: i32): i32 {
+    return if (this.held < 0) 0 else this.held & 1023;
+  }
+
+  peek(): i32 {
+    return this.held & 63;
+  }
+
+  raw(): i32 {
+    return this.held;
+  }
+}
+
+// One that does not keep them is found where it is written.
+export final class Leaky implements Gauge {
+  var held: i32;
+
+  new(this.held);
+
+  level(scale: i32): i32 {
+    return this.held;
+  }
+
+  peek(): i32 {
+    return 5;
+  }
+
+  raw(): i32 {
+    return this.held;
+  }
+}
