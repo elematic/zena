@@ -18,11 +18,11 @@ class: the public API's generic functions and classes are lowered at
 them, with `==`, type tests against an interface, the bound's members,
 and `hash` and string conversion through a bound that declares them
 recorded on the stand-in. A body that does any other operation on a
-value of its type parameter is not handed to the verifier. Interface
-stand-ins, generic methods, and the template check for generic
-functions are not built, so a proof of a body at a stand-in does not
-yet rest on evidence that a program lowers it alike. Of reachability
-summaries, the part #1312 made is built.
+value of its type parameter is not handed to the verifier. Template
+ZIR's check covers generic functions as well as the methods of generic
+classes ([Soundness](#soundness)). Interface stand-ins and generic
+methods are not built. Of reachability summaries, the part #1312 made
+is built.
 
 A package's author should be able to run `zena verify` once and have
 its proofs hold in every program that uses the package, so that the
@@ -488,12 +488,17 @@ arguments of the same pin.
   that would).
 - **Replacing a stand-in**: lowering treats a stand-in as any class of
   its pin, and template ZIR's check mode shows, for the methods of
-  generic classes, that the members of a family lower alike up to the
-  recorded decisions, which here are open operations. That is evidence
-  across the members a program has, not a comparison with the
-  stand-in's body in another compile. Generic functions and generic
-  methods, which template ZIR does not cover, need the same check
-  before their proofs rely on a stand-in.
+  generic classes and for generic functions, that the members of a
+  family lower alike up to the recorded decisions, which here are open
+  operations. That is evidence across the members a program has, not
+  a comparison with the stand-in's body in another compile. Check mode
+  runs in the self-hosted build and in the portable execution tests,
+  and `template_test.zena` has generic functions at four classes doing
+  the operations a stand-in records: `==`, `hash` and the bound's
+  members. A body template mode gives up on (a type test or a template
+  literal on `T`, among others; template-zir.md, "The gate") has no
+  such evidence. At a stand-in those are recorded or left out, so a
+  proof does not rest on them. Generic methods are not covered yet.
 
 ## Reachability summaries
 
@@ -564,9 +569,10 @@ Two tracks that do not depend on each other:
       reads and writes come first, since `deposit` needs them (built);
       then calls, for their write bound, with the clauses of
       declarations without a body and inherited clauses (after #929).
-   3. Stand-in type arguments (class stand-ins built), the remaining
-      operations on `T` recorded, interface stand-ins, generic methods,
-      and the template check extended to generic functions.
+   3. Stand-in type arguments (class stand-ins built), the template
+      check extended to generic functions (built), the remaining
+      operations on `T` recorded, interface stand-ins, and generic
+      methods.
 2. **Reachability.**
    1. Summaries as [template-zir.md](./template-zir.md) designs them,
       gated on byte-identical modules, measured on an idle machine.

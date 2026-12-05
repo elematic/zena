@@ -143,6 +143,87 @@ export let tests = suite('template lowering', () => {
     isTrue(families.specialized >= 6);
   });
 
+  test('generic functions specialized at four classes copy from templates', async () => {
+    let families = await compileBothWays(`
+      class A { n: i32; new(this.n); }
+      class B { n: i32; new(this.n); }
+      class C { n: i32; new(this.n); }
+      class D { n: i32; new(this.n); }
+      class Slot<T> {
+        value: T;
+        new(this.value);
+      }
+      function pick<T>(first: T, second: T, takeFirst: boolean): T {
+        return if (takeFirst) first else second;
+      }
+      // Calls another generic function's specialization, at its own
+      // type argument.
+      function same<T>(value: T): T {
+        return pick(value, value, true);
+      }
+      // Builds a generic class's specialization.
+      function wrap<T>(value: T): Slot<T> {
+        return new Slot<T>(value);
+      }
+      export let run = (): i32 => {
+        let a = wrap(same(new A(1)));
+        let b = wrap(same(new B(2)));
+        let c = wrap(same(new C(3)));
+        let d = wrap(same(new D(4)));
+        return a.value.n + b.value.n + c.value.n + d.value.n;
+      };
+    `);
+    // pick, same and wrap, and Slot's constructor: two of each family's
+    // four members teach it, and the other two copy.
+    isTrue(families.templates >= 4,
+        `templates: ${families.templates}; stopped: ${families.stopped.format()}`);
+    isTrue(families.specialized >= 8, `specialized: ${families.specialized}`);
+  });
+
+  test('generic functions doing operations on a bounded type parameter copy from templates', async () => {
+    // The operations a stand-in records (library-proofs.md, "The
+    // operations on `T`"): `==`, `hash` through the bound's `hashCode`,
+    // and the bound's method and accessor.
+    let families = await compileBothWaysWithStdlib(`
+      import { hash } from 'zena:core';
+      class Shape {
+        side: i32;
+        new(this.side);
+        area(): i32 { return this.side * this.side; }
+        sides: i32 { get { return 4; } }
+        hashCode(): i32 { return this.side; }
+      }
+      class A extends Shape { new(side: i32) : super(side); }
+      class B extends Shape { new(side: i32) : super(side); }
+      class C extends Shape { new(side: i32) : super(side); }
+      class D extends Shape { new(side: i32) : super(side); }
+      function same<T extends Shape>(a: T, b: T): boolean {
+        return a == b;
+      }
+      function hashOf<T extends Shape>(a: T): i32 {
+        return hash(a);
+      }
+      function areaOf<T extends Shape>(a: T): i32 {
+        return a.area() + a.sides;
+      }
+      export let run = (): i32 => {
+        let a = new A(1);
+        let b = new B(2);
+        let c = new C(3);
+        let d = new D(4);
+        var total = areaOf(a) + areaOf(b) + areaOf(c) + areaOf(d);
+        total += hashOf(a) + hashOf(b) + hashOf(c) + hashOf(d);
+        if (same(a, a) && same(b, b) && same(c, c) && same(d, d)) {
+          total += 1;
+        }
+        return total;
+      };
+    `);
+    isTrue(families.templates >= 3,
+        `templates: ${families.templates}; stopped: ${families.stopped.format()}`);
+    isTrue(families.specialized >= 6, `specialized: ${families.specialized}`);
+  });
+
   test('methods of an extension class specialized at four classes copy from one template', async () => {
     // `this` is an array whose element type is the type argument, so
     // each member's receiver is a different array type, learned like a
