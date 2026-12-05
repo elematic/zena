@@ -2,7 +2,7 @@ import { Set, HashMap, HashSet } from 'zena:collections';
 import {
   Node, Expression, NodeId, ImportSpecifier, FunctionExpression, MethodDefinition, DeclareFunction, VariableDeclaration, FunctionDeclaration, IdentifierPattern,
   ContractClause, ContractKind, ContractMode, InterfaceDeclaration, MethodSignature,
-  AccessorSignature,
+  AccessorSignature, AccessorDeclaration, ClassDeclaration,
 } from '../ast.zena';
 import { SemanticModel, memberKeyOf } from '../semantic-model.zena';
 import { SymbolId, noSymbolId } from '../scope/symbol.zena';
@@ -415,6 +415,8 @@ function getArrayKey(elementType: ValType, isMutable: boolean) {
 
 /** An interface's declaration, with the model of the library that declares it. */
 final class DeclaredInterface(declaration: InterfaceDeclaration, model: SemanticModel)
+
+final class DeclaredClass(declaration: ClassDeclaration, model: SemanticModel)
 
 export final class WasmStruct extends WasmType {
   var superStruct: WasmStruct | null = null;
@@ -1794,6 +1796,61 @@ export final class WasmModule {
       }
     }
     return null;
+  }
+
+  /**
+   * The declaration of the method or accessor `key` that a value of
+   * `ct` has, from its own class or the nearest class above it that
+   * declares one: a `MethodDefinition`, abstract ones included, or an
+   * `AccessorDeclaration`. Null when none is written (a member the
+   * compiler synthesizes).
+   */
+  classMemberDeclaration(ct: ClassType, key: String): Node | null {
+    var current: ClassType | null = ct;
+    while (current != null) {
+      let declared = this.#declaredClass(current);
+      if (declared != null) {
+        for (let member in declared.declaration.body) {
+          if (member is MethodDefinition && !member.isConstructor &&
+              memberKeyOf(declared.model, member.name) == key) {
+            return member;
+          }
+          if (member is AccessorDeclaration) {
+            let name = memberKeyOf(declared.model, member.name);
+            if ((member.getter != null && key == `get#${name}`) ||
+                (member.setter != null && key == `set#${name}`)) {
+              return member;
+            }
+          }
+        }
+      }
+      current = current.superType;
+    }
+    return null;
+  }
+
+  var #classDeclarations: HashMap<SymbolId, DeclaredClass> | null = null;
+
+  #declaredClass(ct: ClassType): DeclaredClass | null {
+    var declarations = this.#classDeclarations;
+    if (declarations == null) {
+      let found = new HashMap<SymbolId, DeclaredClass>();
+      let program = this.program;
+      if (program != null) {
+        for (let unit in program.units) {
+          for (let {key, value} in unit.model.classDeclarations) {
+            found[key] = new DeclaredClass(value, unit.model);
+          }
+        }
+      }
+      this.#classDeclarations = found;
+      declarations = found;
+    }
+    var source = ct;
+    while (source.genericSource != null) {
+      source = source.genericSource as ClassType;
+    }
+    return declarations.get(source.symbolId) ?? null;
   }
 
   #declaredInterface(it: InterfaceType): DeclaredInterface | null {

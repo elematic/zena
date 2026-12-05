@@ -476,7 +476,9 @@ A body lowered at a stand-in that reaches one of these is not handed to
 the verifier (`StandInAbandon`), so it waits for the operation's
 record, as every generic body did before stand-ins. Its clauses are
 reported as not verified, as those of any function with no body in
-the compile are (`clausesWithoutBody`).
+the compile are (`clausesWithoutBody`), and the verifier is told what
+the body does that kept it out (`LoweredBodySink.leftOut`, kept in
+`Verifier.leftOutBodies`).
 
 ### Soundness
 
