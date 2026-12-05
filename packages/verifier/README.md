@@ -390,8 +390,12 @@ report says when that may be the case.
 - **A field that is not an `i32`, an `i64` or a reference**: a float, a
   field of a narrow integer type. The same goes for a record's field
   and for a module variable.
-- **What a module `let` was given.** For `let limit = 10;`, two reads
-  of `limit` are one value, and which value is not known.
+- **What a module `let` was given, unless it is a literal.** After
+  `let limit = 10;`, `limit` is 10 in every function, and so for
+  `true` and `false`. A `let` given anything else, `-1` and a call
+  among them, is set by code that runs when the program starts, and a
+  function that runs before that reads zero. The verifier treats such
+  a `let` as it does a `var`.
 - **Whether a record's optional field is there.**
 - **Which objects a call writes, when it writes through a field.** A
   callee that assigns `this.inner.left` forgets `left` for every
