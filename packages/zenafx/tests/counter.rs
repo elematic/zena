@@ -3,7 +3,7 @@
 //!
 //! `examples/zenafx/counter/` registers a two-node template, instantiates it
 //! per counter, and writes one binding when a counter's sleep comes due. What
-//! these assertions cover is the half of the design the widgets example cannot
+//! these assertions cover is the half of the design the cards example cannot
 //! show: that an update patches one node rather than rebuilding a tree, and
 //! that the rate belongs to the component rather than to the frame loop.
 //!

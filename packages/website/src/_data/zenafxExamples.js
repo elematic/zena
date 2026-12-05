@@ -8,7 +8,7 @@ const examplesDir = path.resolve(__dirname, '../../../../examples/zenafx');
 const DEMOS = [
   {id: 'button', label: 'Button'},
   {id: 'counter', label: 'Counter'},
-  {id: 'widgets', label: 'Widgets'},
+  {id: 'cards', label: 'Cards'},
   {id: 'input', label: 'Input'},
   {id: 'styles', label: 'Styles'},
   {id: 'disclosure', label: 'Disclosure'},

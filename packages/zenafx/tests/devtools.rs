@@ -141,14 +141,14 @@ fn devtools_measurement_mode_highlights_two_cards_with_distance_guides() {
     let eng = engine(false).expect("engine");
     let mut session = DriverSession::load(
         &eng,
-        &wasm_path("widgets"),
+        &wasm_path("cards"),
         None,
         Capabilities::default(),
         800,
         600,
         1.0,
     )
-    .expect("load widgets.wasm");
+    .expect("load cards.wasm");
     session.settle(DEFAULT_SETTLE_TIMEOUT).expect("settle");
     let base_perf = session.frame();
 
@@ -162,7 +162,7 @@ fn devtools_measurement_mode_highlights_two_cards_with_distance_guides() {
                     .is_some_and(|b| b.width > 120.0 && b.height > 80.0 && b.width < 700.0)
         })
         .collect();
-    assert!(cards.len() >= 2, "expected at least 2 cards in widgets.wasm");
+    assert!(cards.len() >= 2, "expected at least 2 cards in cards.wasm");
     let first = cards[0].bounds.expect("card 0 bounds");
     let second = cards[1].bounds.expect("card 1 bounds");
 
@@ -214,14 +214,14 @@ fn devtools_hidpi_scale2_screenshot_and_measure_overlay() {
     let eng = engine(false).expect("engine");
     let mut session = DriverSession::load(
         &eng,
-        &wasm_path("widgets"),
+        &wasm_path("cards"),
         None,
         Capabilities::default(),
         800,
         600,
         2.0,
     )
-    .expect("load widgets.wasm at 2x");
+    .expect("load cards.wasm at 2x");
     session.settle(DEFAULT_SETTLE_TIMEOUT).expect("settle");
     session.frame();
 
@@ -235,7 +235,7 @@ fn devtools_hidpi_scale2_screenshot_and_measure_overlay() {
                     .is_some_and(|b| b.width > 120.0 && b.height > 80.0 && b.width < 700.0)
         })
         .collect();
-    assert!(cards.len() >= 2, "expected at least 2 cards in widgets.wasm");
+    assert!(cards.len() >= 2, "expected at least 2 cards in cards.wasm");
     let first = cards[0].bounds.expect("card 0 bounds");
     let second = cards[1].bounds.expect("card 1 bounds");
 
@@ -308,14 +308,14 @@ fn devtools_open_devtools_docked_composite_and_host_relayout_wakes() {
     let eng = engine(false).expect("engine");
     let mut app = DriverSession::load(
         &eng,
-        &wasm_path("widgets"),
+        &wasm_path("cards"),
         None,
         Capabilities::default(),
         960,
         640,
         1.0,
     )
-    .expect("load widgets.wasm");
+    .expect("load cards.wasm");
     app.settle(DEFAULT_SETTLE_TIMEOUT).expect("settle app");
 
     let ctrl = app.devtools_controller();

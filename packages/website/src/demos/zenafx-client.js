@@ -53,7 +53,7 @@ const replaceCanvas = () => {
 const ASSET_BASE = '/demos/zenafx';
 const DEMO_URLS = {
   button: `${ASSET_BASE}/examples/button.wasm`,
-  widgets: `${ASSET_BASE}/examples/widgets.wasm`,
+  cards: `${ASSET_BASE}/examples/cards.wasm`,
   counter: `${ASSET_BASE}/examples/counter.wasm`,
   scroll: `${ASSET_BASE}/examples/scroll.wasm`,
   split: `${ASSET_BASE}/examples/split.wasm`,

@@ -4,7 +4,7 @@
  * Runs in Node.js v26 against:
  *   - the REAL wasm32 `zenafx_web_engine.wasm` (Taffy + Parley + Vello CPU + Scene)
  *   - a real TTF font registered via `RenderEngine.registerFont`
- *   - ALL FOUR unmodified ZenaFX `.wasm` components (`widgets.wasm`, `button.wasm`,
+ *   - ALL FOUR unmodified ZenaFX `.wasm` components (`cards.wasm`, `button.wasm`,
  *     `counter.wasm`, `scroll.wasm`) compiled by `zena build --target component`
  *
  * Mirrors the native assertions in `packages/zenafx/tests/{app,button,counter,scroll}.rs`.
@@ -167,9 +167,9 @@ suite('zenafx-web: built-in hello demo (wasm32 engine)', () => {
   });
 });
 
-suite('zenafx-web: widgets.wasm component', () => {
+suite('zenafx-web: cards.wasm component', () => {
   test('renders 3 cards, 7 quads, 7 glyph runs and resizes without re-entering guest', async () => {
-    const {engine, runner} = await loadComponent('widgets');
+    const {engine, runner} = await loadComponent('cards');
     try {
       assert.equal(runner.guestEntries, 1);
       runner.frame(800, 600);
@@ -1229,8 +1229,8 @@ suite('zenafx-web: terminal.wasm component', () => {
 });
 
 suite('zenafx-web: Phase 1 env, modifiers, and cancel parity', () => {
-  test('widgets.wasm loads with Role/set-state, handles setEnv, setModifiers, and pointer cancel', async () => {
-    const {engine, runner} = await loadComponent('widgets');
+  test('cards.wasm loads with Role/set-state, handles setEnv, setModifiers, and pointer cancel', async () => {
+    const {engine, runner} = await loadComponent('cards');
     try {
       runner.frame(800, 600);
       await runner.waitForDeliveries();
@@ -1641,7 +1641,7 @@ suite(
   'zenafx-web: DevTools inspectTree, inspectState, and captureScreenshot',
   () => {
     test('inspectTree exposes box-model stats, measurement overlay runs, and cropped PNG bytes', async () => {
-      const {engine, runner} = await loadComponent('widgets');
+      const {engine, runner} = await loadComponent('cards');
       try {
         runner.frame(800, 600);
         const tree = engine.inspectTree();

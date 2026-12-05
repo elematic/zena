@@ -2,7 +2,7 @@
 //!
 //! Exercises the reusable `zenafx-ui` views (`Toolbar`, `Button`, `TextInput`)
 //! inside `packages/zenafx-chrome` (`out/chrome.wasm`) hosting standard
-//! application components (`button.wasm`, `widgets.wasm`, `styles.wasm`) over
+//! application components (`button.wasm`, `cards.wasm`, `styles.wasm`) over
 //! one shared `PlatformRuntime` / `RenderCore`.
 
 use std::path::PathBuf;
@@ -227,7 +227,7 @@ fn clicking_inside_framed_app_works_without_disturbing_chrome() {
 #[test]
 fn location_bar_navigates_and_history_back_forward_reload_work() {
     let button = out_wasm("button.wasm");
-    let _widgets = out_wasm("widgets.wasm");
+    let _cards = out_wasm("cards.wasm");
     let eng = engine(false).expect("engine");
     let mut browser =
         GuestScene::load_browser_default(&eng, Some(&button)).expect("load browser chrome");
@@ -238,7 +238,7 @@ fn location_bar_navigates_and_history_back_forward_reload_work() {
     assert!(find_text(&mut browser, "1").is_some());
 
     // Navigate to a sibling component by relative filename in the location bar.
-    navigate_via_location_bar(&mut browser, "widgets.wasm");
+    navigate_via_location_bar(&mut browser, "cards.wasm");
     assert!(
         find_text(&mut browser, "First card").is_some(),
         "navigated app renders in viewport"
@@ -248,8 +248,8 @@ fn location_bar_navigates_and_history_back_forward_reload_work() {
         "previous app was torn down"
     );
     assert!(
-        has_text_containing(&mut browser, "widgets.wasm"),
-        "location bar updated to widgets.wasm"
+        has_text_containing(&mut browser, "cards.wasm"),
+        "location bar updated to cards.wasm"
     );
 
     // Back returns to button.wasm (freshly mounted at count 0).
@@ -265,12 +265,12 @@ fn location_bar_navigates_and_history_back_forward_reload_work() {
     );
     assert!(find_text(&mut browser, "First card").is_none());
 
-    // Forward returns to widgets.wasm.
+    // Forward returns to cards.wasm.
     let (fwd_x, fwd_y) = find_text(&mut browser, "→").expect("Forward button");
     click(&mut browser, fwd_x + 4.0, fwd_y + 6.0);
     assert!(
         find_text(&mut browser, "First card").is_some(),
-        "Forward navigated forward to widgets.wasm"
+        "Forward navigated forward to cards.wasm"
     );
 
     // Back to button.wasm, increment to 1, then Reload resets to 0.

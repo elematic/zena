@@ -68,12 +68,12 @@ given some interfaces and not others, and so that a binding to another
 component can go through a host trampoline.
 
 ```bash
-npm run build:widgets -w @zena-lang/zenafx    # compiles it to out/widgets.wasm
-npm run zfx -w @zena-lang/zenafx -- --app out/widgets.wasm
+npm run build:cards -w @zena-lang/zenafx    # compiles it to out/cards.wasm
+npm run zfx -w @zena-lang/zenafx -- --app out/cards.wasm
 ```
 
-There is one build script per example, so `build:widgets` compiles only the
-widgets example and `build:counter` only the counter. `build:examples` does both, and is
+There is one build script per example, so `build:cards` compiles only the
+cards example and `build:counter` only the counter. `build:examples` does both, and is
 what `npm test` depends on.
 
 `zfx --ui` shows the same scene assembled in Rust by `ui::demo`, with no Wasm
@@ -93,7 +93,7 @@ requested.
 
 ### Views inside one component
 
-[`examples/zenafx/widgets/`](../../examples/zenafx/widgets/) is one
+[`examples/zenafx/cards/`](../../examples/zenafx/cards/) is one
 component holding three view classes, composed in the language: a page of
 three cards, each with its own title, accent colour and content, and one of
 them holding two labels in its slot.
@@ -739,7 +739,7 @@ and not built. Milestone 1 of the UI design says what else that leaves out.
 
 Everything but the window is covered by tests that need no display, including
 rasterization: `src/ui/` has unit tests for each primitive, and
-`tests/app.rs` loads the widgets component and asserts its geometry against
+`tests/app.rs` loads the cards component and asserts its geometry against
 the same numbers the Rust scene is asserted against. The two windowed paths have
 `#[ignore]`d smoke tests that watch for the first presented frame:
 
