@@ -768,7 +768,23 @@ impl TextEngine {
 
     /// The boxes that cover `id`'s content between two places, one for each
     /// line the selection touches. Empty when the two are the same place.
+    ///
+    /// A line that was broken at a space has that space after its last
+    /// glyph, and the box of a selection that goes on past the line covers
+    /// it, so that a selected space shows.
     pub fn selection(&self, id: u32, anchor: u32, focus: u32) -> Vec<Rect> {
+        self.covered(id, anchor, focus, true)
+    }
+
+    /// As [`Self::selection`], with each box ending where its line's last
+    /// glyph does. This is what a span's fill covers: the space a line was
+    /// broken at is not drawn, so a fill that ran over it would stick out
+    /// past the word.
+    pub fn glyph_boxes(&self, id: u32, start: u32, end: u32) -> Vec<Rect> {
+        self.covered(id, start, end, false)
+    }
+
+    fn covered(&self, id: u32, anchor: u32, focus: u32, with_line_end_space: bool) -> Vec<Rect> {
         let Some(run) = self.get(id) else {
             return Vec::new();
         };
@@ -790,11 +806,17 @@ impl TextEngine {
                     if let Some(line) = run.layout.get(line_idx) {
                         let metrics = line.metrics();
                         let range = line.text_range();
-                        if metrics.trailing_whitespace > 0.0 && sel_end >= range.end {
-                            let full_end = metrics.offset + metrics.advance + metrics.trailing_whitespace;
-                            if full_end > r.x + r.width {
-                                r.width = full_end - r.x;
-                            }
+                        // A line's advance takes in the space it was broken
+                        // at, which comes after its last glyph.
+                        let line_end = metrics.offset + metrics.advance;
+                        let glyphs_end = line_end - metrics.trailing_whitespace;
+                        if !with_line_end_space {
+                            r.width = r.width.min((glyphs_end - r.x).max(0.0));
+                        } else if metrics.trailing_whitespace > 0.0
+                            && sel_end >= range.end
+                            && line_end > r.x + r.width
+                        {
+                            r.width = line_end - r.x;
                         }
                     }
                     r
@@ -803,10 +825,14 @@ impl TextEngine {
         } else {
             Vec::new()
         };
+        if !with_line_end_space {
+            out.retain(|r| r.width > 0.0);
+            return out;
+        }
 
         // Parley collapses selection geometry to empty/0-width on whitespace-only
-        // runs (since `advance` excludes trailing whitespace). Cover the run's
-        // full advance so selected spaces highlight visually.
+        // runs. Cover the run's full advance, which takes in the trailing
+        // whitespace, so selected spaces highlight visually.
         if out.iter().all(|r| r.width <= 0.0) {
             out.clear();
             for line in run.layout.lines() {
@@ -817,7 +843,7 @@ impl TextEngine {
                     continue;
                 }
                 let metrics = line.metrics();
-                let full_w = metrics.advance + metrics.trailing_whitespace;
+                let full_w = metrics.advance;
                 let line_len = range.end.saturating_sub(range.start);
                 if full_w > 0.0 && line_len > 0 {
                     let frac_start = (overlap_start - range.start) as f32 / line_len as f32;
@@ -1209,6 +1235,31 @@ mod tests {
         assert!((forwards[0].x + forwards[0].width - edge(4)).abs() < 0.5);
         assert_eq!(text.selection(id, 4, 1), forwards, "made backwards");
         assert!(text.selection(id, 3, 3).is_empty());
+    }
+
+    /// "one two" broken after "one " has the space at the end of its first
+    /// line. A selection of both words covers that space, so that it shows
+    /// as selected. The glyph boxes of the same range stop at the "e".
+    #[test]
+    fn glyph_boxes_leave_out_the_space_a_line_was_broken_at() {
+        let mut text = TextEngine::new();
+        let (_, one) = a_line(&mut text, "one");
+        let id = text.register_run("one two", &TextStyle::default());
+        // Room for either word and not for both.
+        text.measure_run(id, Some(one.width * 1.5));
+
+        let (_, one_and_space) = a_line(&mut text, "one two");
+        let space = one_and_space.width - one.width - a_line(&mut text, "two").1.width;
+
+        let selected = text.selection(id, 0, 7);
+        let boxes = text.glyph_boxes(id, 0, 7);
+        assert_eq!((selected.len(), boxes.len()), (2, 2), "two lines");
+        assert!((boxes[0].width - one.width).abs() < 0.5, "{boxes:?}");
+        assert!(
+            (selected[0].width - (one.width + space)).abs() < 0.5,
+            "the word and one space: {selected:?}"
+        );
+        assert_eq!(selected[1], boxes[1], "the last line ends with a glyph");
     }
 
     /// A run with no content is still a line: it has a height for the box

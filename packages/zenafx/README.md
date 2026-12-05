@@ -656,22 +656,54 @@ and finish on the next. The container is a box in every other way: it has a
 width, padding and a fill, and its parent places it.
 
 ```zena
-flow({lineHeight: 1.5}, [
-  text('Text in a flow container is ', plain),
-  text('one piece of text', bold),
-  text('. A phrase can be ', plain),
-  text('in another colour', coloured),
-])
+Flow {
+  style: Style { lineHeight: 1.5 },
+
+  Text('Text in a flow container is ') { style: plain }
+  Text('one piece of text') { style: bold }
+  Text('. A phrase can be ') { style: plain }
+  Text('in another colour') { style: coloured }
+}
 ```
 
 To the selection a flow container is one text. A second press on a word that
 is half in one child and half in the next selects the word, and what is copied
 from a paragraph has nothing between its parts.
 
-This is the first step of
+A text child is a node the pointer can be over: it can be hovered, pressed
+and focused, and have a listener and a cursor of its own.
+
+A flow container inside a flow container is a span. Its texts are part of the
+lines of the container round it, and the span is one node for all of them: a
+link that holds a bold word has one role, is one stop for the focus and has
+one listener. The pointer over any of its texts is over the span, and its
+fill and outline are drawn for each line it is on.
+
+```zena
+Flow {
+  Text('Read ') { style: plain }
+  Flow {
+    style: link,          // a cursor, and a fill while hovered
+    role: Role.Link,
+    focusable: true,
+    onDown: () => open(),
+
+    Text('the ') { style: plain }
+    Text('docs') { style: bold }
+  }
+  Text(' first.') { style: plain }
+}
+```
+
+[`examples/zenafx/typography_spans/`](../../examples/zenafx/typography_spans/)
+has such a link. A span's colour reaches its texts when it is declared to the
+style engine, as `useProp(textColorProp, ...)` or inside a `When(...)`; a
+plain `color` on a `Flow` is not handed on.
+
+These are the first two steps of
 [zenafx-text-flow.md](../../docs/design/zenafx-text-flow.md). A text child
-cannot yet be hovered, listened to or left out of selecting by itself, and a
-child that is not text is not shown. `tests/richtext.rs` checks the example's
+cannot be left out of selecting by itself, and a child that is neither text
+nor a flow container is not shown. `tests/richtext.rs` checks the example's
 paragraphs with no window.
 
 Whether a bold or italic word looks different depends on the fonts installed.
