@@ -58,8 +58,10 @@ reaches is not compiled, and its clauses are no fault, since no client
 can run it.
 
 A package's class that is exported and not `final` is one a client can
-extend, and the command reads what the client's subclass could change
-as unknown (`docs/design/library-proofs.md`, "Open operations"):
+extend, and so is a class that such a class extends, exported or not:
+the client's subclass is one of those too. The command reads what the
+client's subclass could change as unknown
+(`docs/design/library-proofs.md`, "Open operations"):
 
 - **A read of a member of such a class** gives a value nothing is known
   of, since a subclass may give the member a getter. So

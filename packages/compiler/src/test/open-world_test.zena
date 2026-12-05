@@ -1,0 +1,168 @@
+/**
+ * `OpenWorld`: which classes and interfaces of a package a client's
+ * class could extend or implement (docs/design/unit-analysis.md, "Where
+ * a client comes in").
+ */
+import { suite, test } from 'zena:test';
+import { isTrue, isFalse } from 'zena:assert';
+import { HashMap } from 'zena:collections';
+import { growable } from 'zena:core';
+import { ClassDeclaration, InterfaceDeclaration } from '../lib/ast.zena';
+import { LibraryRoots, OpenWorld } from '../lib/codegen/open-world.zena';
+import { ModuleExport, PackageConfig } from '../lib/compiler.zena';
+import { Program } from '../lib/program.zena';
+import { ClassType, InterfaceType } from '../lib/types.zena';
+import { makeStdlibCompiler, PlainHost, errorDiagnostics } from './test-utils.zena';
+
+/** A package's program with its `OpenWorld`, to ask about its declarations by name. */
+final class World {
+  program: Program;
+  world: OpenWorld;
+
+  new(this.program, this.world);
+
+  classNamed(name: String): ClassType {
+    for (let unit in this.program.units) {
+      for (let statement in unit.ast.body) {
+        if (statement is ClassDeclaration && statement.name.name == name) {
+          let declared = unit.model.getNodeType(statement);
+          if (declared is ClassType) {
+            return declared;
+          }
+        }
+      }
+    }
+    throw new Error(`no class named ${name}`);
+  }
+
+  interfaceNamed(name: String): InterfaceType {
+    for (let unit in this.program.units) {
+      for (let statement in unit.ast.body) {
+        if (statement is InterfaceDeclaration && statement.name.name == name) {
+          let declared = unit.model.getNodeType(statement);
+          if (declared is InterfaceType) {
+            return declared;
+          }
+        }
+      }
+    }
+    throw new Error(`no interface named ${name}`);
+  }
+
+  isOpenClass(name: String): boolean {
+    return this.world.isOpenClass(this.classNamed(name));
+  }
+
+  isOpenInterface(name: String): boolean {
+    return this.world.isOpenInterface(this.interfaceNamed(name));
+  }
+}
+
+/** The closed package `shapes`, whose one public library is `source`. */
+async function packageOf(source: String): Future<World> {
+  let host = new PlainHost();
+  host.addFile('pkgs/shapes/api.zena', source);
+  let exports: HashMap<String, ModuleExport> = {'api' => new ModuleExport(null)};
+  let packages: HashMap<String, PackageConfig> = {
+    'shapes' => new PackageConfig('pkgs/shapes', exports),
+  };
+  let check = (await makeStdlibCompiler(host, packages).checkPackage(
+      {package: 'shapes', targets: growable(['core'])}))[0];
+  let errors = errorDiagnostics(check.checked.diagnostics);
+  if (errors.length > 0) {
+    throw new Error(`the fixture does not compile: ${errors[0].message}`);
+  }
+  let program = check.program();
+  let roots = new LibraryRoots(check.libraries, false, check.localDirectory);
+  return new World(program, new OpenWorld(program, roots));
+}
+
+let source = `
+// Classes.
+class Base {}
+export class Derived extends Base {}
+class Hidden {
+  size(): i32 { return 1; }
+}
+class HiddenChild extends Hidden {}
+class Sealing {}
+export final class Sealed extends Sealing {}
+class Root {}
+class Middle extends Root {}
+export class Leaf extends Middle {}
+
+// Interfaces.
+export interface Gauge { level(): i32; }
+interface Quiet { reading(): i32; }
+class QuietDial implements Quiet {
+  reading(): i32 { return 1; }
+}
+interface Meter { reading(): i32; }
+export class Dial implements Meter {
+  reading(): i32 { return 1; }
+}
+interface Stamp { mark(): i32; }
+export final class Fixed implements Stamp {
+  mark(): i32 { return 1; }
+}
+interface Wide { width(): i32; }
+export interface Narrow extends Wide { depth(): i32; }
+interface Inner { inner(): i32; }
+interface Outer extends Inner { outer(): i32; }
+
+export function use(): i32 {
+  return new QuietDial().reading() + new HiddenChild().size();
+}
+`;
+
+export let tests = suite('OpenWorld', () => {
+  test('an exported class that is not final is open', async () => {
+    let world = await packageOf(source);
+    isTrue(world.isOpenClass('Derived'));
+    isFalse(world.isOpenClass('Sealed'));
+  });
+
+  test('a class is open when a class a client can extend extends it', async () => {
+    let world = await packageOf(source);
+    // A client's subclass of `Derived` is a `Base`.
+    isTrue(world.isOpenClass('Base'));
+    // Through a class in between too.
+    isTrue(world.isOpenClass('Middle'));
+    isTrue(world.isOpenClass('Root'));
+  });
+
+  test('a class is closed when every class that can extend it is in the compile', async () => {
+    let world = await packageOf(source);
+    isFalse(world.isOpenClass('Hidden'));
+    isFalse(world.isOpenClass('HiddenChild'));
+    // Its one subclass is final.
+    isFalse(world.isOpenClass('Sealing'));
+  });
+
+  test('an exported interface is open', async () => {
+    let world = await packageOf(source);
+    isTrue(world.isOpenInterface('Gauge'));
+    isTrue(world.isOpenInterface('Narrow'));
+  });
+
+  test('an interface is open when an open interface extends it', async () => {
+    let world = await packageOf(source);
+    // A client's class that implements `Narrow` implements `Wide`.
+    isTrue(world.isOpenInterface('Wide'));
+  });
+
+  test('an interface is open when a class a client can extend implements it', async () => {
+    let world = await packageOf(source);
+    // A client's subclass of `Dial` is a `Meter`.
+    isTrue(world.isOpenInterface('Meter'));
+  });
+
+  test('an interface is closed when every class that can implement it is in the compile', async () => {
+    let world = await packageOf(source);
+    isFalse(world.isOpenInterface('Quiet'));
+    // Its one implementer is final.
+    isFalse(world.isOpenInterface('Stamp'));
+    isFalse(world.isOpenInterface('Inner'));
+    isFalse(world.isOpenInterface('Outer'));
+  });
+});
