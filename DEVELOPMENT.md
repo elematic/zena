@@ -7,12 +7,23 @@ see [README.md](./README.md); for agent-focused rules, see
 ## Prerequisites
 
 The supported environment is the **Nix flake**: `nix develop` (or
-`direnv allow`) provides Node.js, Rust/cargo, wasmtime, and
-wasm-tools at pinned versions. Without Nix you need Node.js 25+ and a
-Rust toolchain; wasmtime and wasm-tools are only required for WASI
-testing and wasm debugging.
+`direnv allow`) provides Node.js, Rust/cargo, `lld`, `wasmtime`, and
+`wasm-tools` at pinned versions.
+
+Without Nix, you will need:
+
+- Latest stable [Rust](https://www.rust-lang.org/) via
+  [rustup](https://rustup.rs/), with the Wasm target installed
+  (`rustup target add wasm32-unknown-unknown`) and `lld` (for `zenafx-web`)
+- Node.js 25+ and npm
+- [wasmtime](https://wasmtime.dev/) (for running standalone WASI binaries
+  and WASI tests)
+- [wasm-tools](https://github.com/bytecodealliance/wasm-tools) (for
+  WebAssembly validation, component tooling, and debugging)
+- `pkg-config` and `fontconfig` development headers on Linux (for `zfx`)
 
 ```bash
+nix develop          # or: direnv allow
 npm ci
 cargo build --release -p zena
 ./target/release/zena build
@@ -38,9 +49,9 @@ a prebuilt, checked-in build of the CLI module and the only prebuilt
 artifact in the repository.
 
 ```
-cargo build          → zena, zena-run       (Rust/wasmtime hosts, from source)
-zena + bootstrap → zena/out/cli.wasm        (Stage A: the working compiler)
-zena/out/cli.wasm    → out/zena.wasm, and rest  (CLI module, stdlib tests, LSP, …)
+cargo build                   → target/release/zena, zena-run   (Rust/wasmtime hosts, from source)
+zena + bootstrap              → packages/compiler/out/cli.wasm  (Stage A: the working compiler)
+packages/compiler/out/cli.wasm → packages/cli/out/zena.wasm, …  (CLI module, stdlib tests, LSP, …)
 ```
 
 Before `packages/cli/out/zena.wasm` is built, `zena` falls back
@@ -119,7 +130,7 @@ matches one of these:
 
 ## Where things live
 
-- `packages/compiler` — the compiler (Zena). `zena/lib/codegen/`
+- `packages/compiler` — the compiler (Zena). `src/lib/codegen/`
   has its own CONTEXT.md files.
 - `packages/runtime-wasmtime` — Rust library: what a compiled Zena module
   needs from its wasmtime host (engine flags, `.cwasm` cache, the
