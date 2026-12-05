@@ -4,7 +4,6 @@
  */
 
 import {None} from 'zena:core';
-import {signal} from 'zena:signals';
 import {
   Align,
   Axis,
@@ -12,6 +11,7 @@ import {
   Color,
   FlexWrap,
   Justify,
+  Overflow,
   Style,
   TemplateInstance,
   Text,
@@ -62,15 +62,20 @@ import {
 
 let panelRootStyle = Style {
   width: full,
-  height: full,
+  grow: 1.0,
+  shrink: 1.0,
+  minWidth: px(0.0),
+  minHeight: px(0.0),
+  overflow: Overflow.Hidden,
   axis: Axis.Column,
   align: Align.Stretch
 };
 
 let scrollBodyStyle = Style {
   width: full,
-  padding: { top: 10.0, right: 14.0, bottom: 10.0, left: 10.0 },
-  gap: 10.0,
+  minWidth: px(0.0),
+  padding: { top: 8.0, right: 10.0, bottom: 10.0, left: 8.0 },
+  gap: 8.0,
   axis: Axis.Column,
   align: Align.Stretch
 };
@@ -297,30 +302,8 @@ function renderStageBar(label: String, ms: f64, denom: f64, color: Color) {
  */
 export class PerfPanel extends View {
   #store: DevToolsStore;
-  @signal var #panelWidth: f32 = 0.0;
 
   new(store: DevToolsStore) : #store = store, super() {}
-
-  refresh(): void {
-    super.refresh();
-    this.watchSize(
-      0 as u32,
-      (w, _h) => {
-        if (w > 0.0
-          && (w - this.#panelWidth > 0.5 || this.#panelWidth - w > 0.5)) {
-          this.#panelWidth = w;
-        }
-      }
-    );
-  }
-
-  #scrollBodyStyle(): Style {
-    let pw = this.#panelWidth;
-    if (pw > 16.0) {
-      return Style { ...scrollBodyStyle, width: px(pw) };
-    }
-    return scrollBodyStyle;
-  }
 
   #renderStageBreakdown(stats: FrameTimings): TemplateInstance {
     let stageSum = stats.guestMs
@@ -569,10 +552,16 @@ export class PerfPanel extends View {
 
       ScrollView {
         axis: ScrollAxis.Vertical,
-        style: Style { width: full, grow: 1.0 },
+        style: Style {
+          width: full,
+          grow: 1.0,
+          shrink: 1.0,
+          minWidth: px(0.0),
+          minHeight: px(0.0)
+        },
 
         Box {
-          style: $(this.#scrollBodyStyle()),
+          style: scrollBodyStyle,
 
           $(this.#renderStatsContent())
           $(this.#renderCaptureCard())
