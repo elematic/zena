@@ -2,10 +2,12 @@
 
 ## Status
 
-Proposal, with its first step built: a flow container whose text children
-are laid out as one piece of text, each in its own style.
-[Build order](#build-order) says what that step leaves out. Spans and boxes
-in a line are not built.
+Proposal, with its first two steps built. A flow container lays its text
+children out as one piece of text, each in its own style. A flow container
+inside a flow container is a span: its text is part of the lines round it,
+and it has a rectangle for each line it is on.
+[Build order](#build-order) says what those steps leave out. Boxes in a line
+are not built.
 
 It asks for four decisions:
 
@@ -203,6 +205,14 @@ Where the rest of the design speaks of a node's box, a span has these.
 | the position a listener is given   | measured from the corner of the smallest rectangle that holds them all |
 | the `width` and `height` facts     | of that smallest rectangle                                             |
 
+The interface has no kind of node for a span. A span is a node whose `layout`
+is the `flow` case and whose parent's is too, as the table under
+[How a node sits in its parent](#how-a-node-sits-in-its-parent) has it. The
+lines belong to the outermost of the flow containers: it is the one its
+parent's layout places, and its `align` and `line-height` are the ones read.
+A span taken out of a flow container and put in a row is a flow container
+with lines of its own, so a link written as a span also works by itself.
+
 ### Boxes in a line
 
 Any other node in a flow container is placed in a line as one box: an icon, a
@@ -256,11 +266,18 @@ layout.
   where a node for each would be thousands of nodes. The first line and the
   first letter of a paragraph, which are known only once the lines are broken.
   CSS has the Custom Highlight API for the first and pseudo-elements for the
-  others. The highlight the host draws for the selection is already of the
-  first kind.
+  others. The highlight the host draws for the selection is of the first
+  kind, and the first kind has since been built for components too: a text
+  node takes a list of ranges, each with a colour, a weight and so on
+  (`set-text-spans`), and a list of ranges to draw a background or an
+  underline for (`set-text-decorations`). The interface calls such a range a
+  `text-span`. It is a range of one text and no node, so nothing can be over
+  it and it has no rules or listeners, where a span in this document is a
+  node.
 - **Editing rich text.** A text field's text is one run, as it is today.
-- **Cutting text that does not fit**, with an ellipsis or after a number of
-  lines.
+- **Cutting text that does not fit after a number of lines.** One line cut
+  with an ellipsis has since been built, as the `text-overflow` of a text
+  style.
 - **Vertical text and ruby.**
 
 ## Alternatives considered
@@ -300,13 +317,36 @@ Each step works without the next.
    the alignment of its lines and their height. A hole can write a node's
    layout, in the case the node already has.
 
-   What this step leaves out: a text child is not a node the pointer can be
-   over, so it has no hovered style, no listener and no cursor of its own. It
-   cannot be left out of selecting by itself. A child that is not text is not
-   shown. `text-indent` is not built.
+   A text child is a node the pointer can be over. It has a rectangle for
+   each line it is on, and it can be hovered, pressed and focused, and have a
+   listener and a cursor of its own. It cannot be left out of selecting by
+   itself, and `text-indent` is not built.
 
-2. **Spans.** Nodes with a rectangle for each line: state, listeners, a
-   cursor and a background. A link works after this step.
+2. **Spans.** Built. A flow container inside a flow container is a span, to
+   any depth. Its texts are part of the lines of the outermost flow
+   container, and it has a rectangle for each line they are on. The pointer
+   over any of its texts is over it, so it has state, listeners and a cursor,
+   and its fill and outline are drawn for each rectangle, under the text. A
+   link that holds a bold word is one span: one role, one stop for the focus,
+   one listener. `examples/zenafx/typography_spans/` has one.
+
+   What this step leaves out:
+
+   - A span takes no room of its own in a line. Its padding, margin and
+     border widths are not read, and a border is drawn inside the rectangles
+     of its text.
+   - A component that watches a span's size is not told it.
+   - A child that is neither text nor a flow container is not shown.
+   - In `zenafx-ui`, a span's text properties reach its texts only when they
+     are declared to the style engine, as `textColorProp => colour` or inside
+     a `When(...)`. A plain `color` or `fontWeight` on a `Flow` is written
+     into the node's own fields, which hold no text properties, and is lost.
+     The library has keys for a text's colour and size and none yet for its
+     weight, so a span cannot make its texts bold: the bold text says so
+     itself. This goes when the built-in properties are declarations, the
+     first step of
+     [Changes to what exists](./zenafx-styles.md#changes-to-what-exists).
+
 3. **Boxes in a line.** This needs the host to lay out a subtree while it
    builds a text layout, which the simple interface to the layout library in
    `packages/zenafx-render/src/layout.rs` does not allow. The lower-level

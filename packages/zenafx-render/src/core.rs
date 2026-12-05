@@ -978,12 +978,13 @@ impl RenderCore {
     /// Inspect a single render node's box model, layout, and interaction state.
     pub fn inspect_node(&self, id: u32) -> Option<RenderNodeInspect> {
         let node = self.nodes.get(&id)?;
-        let kind = node_kind_label(node);
+        let kind = self.kind_of(id, node);
         let text = match &node.style {
             NodeStyle::Text(tc) => Some(tc.content.clone()),
-            _ if node.layout.flow().is_some() && !node.joined.is_empty() => {
-                Some(node.joined.clone())
-            }
+            _ if node.layout.flow().is_some() => self
+                .content_of(id)
+                .filter(|content| !content.is_empty())
+                .map(str::to_owned),
             _ => None,
         };
         Some(RenderNodeInspect {
@@ -1229,6 +1230,9 @@ impl RenderCore {
                         node.parent = None;
                     }
                 }
+                // The parents a child was taken from, whose lines may have
+                // held its text.
+                let mut left: Vec<u32> = Vec::new();
                 for &child in children {
                     // If the child belonged to another parent, detach it there.
                     let prev_parent = self.nodes.get(&child).and_then(|n| n.parent);
@@ -1238,29 +1242,21 @@ impl RenderCore {
                     {
                         old_p.children.retain(|c| *c != child);
                         self.layout_children_pending.push(pp);
+                        left.push(pp);
                     }
                     if let Some(node) = self.nodes.get_mut(&child) {
                         node.parent = Some(*parent);
                     }
                 }
-                let is_flow = self
-                    .nodes
-                    .get(parent)
-                    .is_some_and(|p| p.layout.flow().is_some());
-                if is_flow {
-                    // Children of a flow container are shaped jointly on the
-                    // container, not individually.
-                    for &child in children {
-                        if let Some(node) = self.nodes.get_mut(&child)
-                            && let Some(run) = node.run.take()
-                        {
-                            text.release_run(run);
-                        }
+                left.dedup();
+                for old_parent in left {
+                    if let Some(container) = self.lines_of(old_parent) {
+                        self.reflow_lines(container, text);
                     }
-                    self.reflow(*parent, text);
-                    self.layout_pending.push(*parent);
-                    self.text_dirty.push(*parent);
                 }
+                // What is inline is shaped with the flow container whose
+                // lines it is in, and everything else by itself.
+                self.settle_children(*parent, text);
                 self.layout_children_pending.push(*parent);
                 self.mark_unsolved();
             }
@@ -1298,15 +1294,9 @@ impl RenderCore {
                     return;
                 }
                 if now_flow {
-                    let children = self.nodes.get(id).map(|n| n.children.clone()).unwrap_or_default();
-                    for child in children {
-                        if let Some(c) = self.nodes.get_mut(&child)
-                            && let Some(run) = c.run.take()
-                        {
-                            text.release_run(run);
-                        }
-                    }
-                    self.reflow(*id, text);
+                    // Its children are text in lines: its own lines, or as
+                    // a span those of the flow container above it.
+                    self.settle_children(*id, text);
                 } else if was_flow {
                     if let Some(node) = self.nodes.get_mut(id) {
                         if let Some(run) = node.run.take() {
@@ -1315,18 +1305,12 @@ impl RenderCore {
                         node.joined.clear();
                         node.flow_child_ranges.clear();
                     }
-                    let children = self.nodes.get(id).map(|n| n.children.clone()).unwrap_or_default();
-                    for child in children {
-                        if let Some(c) = self.nodes.get_mut(&child)
-                            && c.run.is_none()
-                            && let NodeStyle::Text(tc) = &c.style
-                        {
-                            c.run = Some(if c.spans.is_empty() {
-                                text.register_run(&tc.content, &tc.style)
-                            } else {
-                                text.register_run_with_spans(&tc.content, &tc.style, &c.spans)
-                            });
-                        }
+                    // Its children are items now, each shaped by itself.
+                    self.settle_children(*id, text);
+                    // It was a span if its parent is a flow container, and
+                    // its text leaves that container's lines.
+                    if let Some(container) = self.flow_above(*id) {
+                        self.reflow_lines(container, text);
                     }
                 }
                 self.layout_pending.push(*id);
@@ -1385,7 +1369,12 @@ impl RenderCore {
                         | NodeStyle::Fill(_)
                         | NodeStyle::Vector(_)
                         | NodeStyle::Image(_) => {
-                            if let Some(run) = node.run.take() {
+                            // A node that was text gives up its run. A flow
+                            // container's run is its children's text, and
+                            // stays whatever the container's own fill is.
+                            if prev_was_text
+                                && let Some(run) = node.run.take()
+                            {
                                 text.release_run(run);
                             }
                             if prev_was_text || size_changed {
@@ -1397,10 +1386,11 @@ impl RenderCore {
                             }
                         }
                     }
+                } else if !prev_was_text && !matches!(node.style, NodeStyle::Text(_)) {
+                    // A span's fill: the lines it is in stay as they are.
+                    self.dirty = true;
                 } else if let Some(container) = flow_parent {
-                    self.reflow(container, text);
-                    self.layout_pending.push(container);
-                    self.text_dirty.push(container);
+                    self.reflow_lines(container, text);
                     self.mark_unsolved();
                 }
                 self.keep_selection_in_text();
@@ -1595,40 +1585,123 @@ impl RenderCore {
         self.dirty = true;
     }
 
-    fn flow_above(&self, id: u32) -> Option<u32> {
-        let parent = self.nodes.get(&id)?.parent?;
-        self.nodes
-            .get(&parent)?
-            .layout
-            .flow()
-            .is_some()
-            .then_some(parent)
+    /// What kind of node `id` is, for the inspector: `node_kind_label`, with
+    /// a flow container inside a flow container named a span.
+    fn kind_of(&self, id: u32, node: &RenderNode) -> &'static str {
+        match node_kind_label(node) {
+            "flow" if self.flow_above(id).is_some() => "span",
+            kind => kind,
+        }
     }
 
+    /// The flow container whose lines `id` is part of: the outermost of the
+    /// flow containers above it that have nothing else between them and it.
+    /// `None` for a node whose parent is not a flow container.
+    ///
+    /// A flow container inside another is a span, and its text is part of
+    /// the lines of the outermost.
+    fn flow_above(&self, id: u32) -> Option<u32> {
+        let mut found = None;
+        let mut at = self.nodes.get(&id)?.parent;
+        // A node is its own ancestor only in a tree that is wrong, and the
+        // count keeps this from going round one for ever.
+        for _ in 0..=self.nodes.len() {
+            let Some(node) = at.and_then(|above| self.nodes.get(&above)) else {
+                break;
+            };
+            if node.layout.flow().is_none() {
+                break;
+            }
+            found = at;
+            at = node.parent;
+        }
+        found
+    }
+
+    /// The node that lays out the lines `id`'s children are part of, if
+    /// they are part of any: the flow container above `id` when it is a
+    /// span, and `id` itself when it is a flow container with none above.
+    fn lines_of(&self, id: u32) -> Option<u32> {
+        self.nodes.get(&id)?.layout.flow()?;
+        Some(self.flow_above(id).unwrap_or(id))
+    }
+
+    /// Walk what is inline beneath `parent` in the order of the tree, to
+    /// `depth` spans down. A text adds its string to `joined`. A span adds
+    /// the strings of what it holds. `ranges` gets where each begins and
+    /// ends in `joined`, a span before what it holds. `shaped_alone` gets
+    /// each node that still has a run from when it was not inline.
+    fn gather_inline(
+        &self,
+        parent: u32,
+        depth: usize,
+        joined: &mut String,
+        ranges: &mut Vec<(u32, u32, u32)>,
+        shaped_alone: &mut Vec<u32>,
+    ) {
+        let Some(node) = self.nodes.get(&parent) else {
+            return;
+        };
+        for &child in &node.children {
+            let Some(child_node) = self.nodes.get(&child) else {
+                continue;
+            };
+            let start = joined.len() as u32;
+            if let NodeStyle::Text(tc) = &child_node.style {
+                joined.push_str(&tc.content);
+                ranges.push((child, start, joined.len() as u32));
+            } else if child_node.layout.flow().is_some() && depth < self.nodes.len() {
+                let at = ranges.len();
+                ranges.push((child, start, start));
+                self.gather_inline(child, depth + 1, joined, ranges, shaped_alone);
+                ranges[at].2 = joined.len() as u32;
+            } else {
+                // A box in a line, which is not shown yet.
+                continue;
+            }
+            if child_node.run.is_some() || !child_node.flow_child_ranges.is_empty() {
+                shaped_alone.push(child);
+            }
+        }
+    }
+
+    /// Shape a flow container's text again: the strings of its text
+    /// children and of the texts in its spans, joined in the order of the
+    /// tree, each in its own style. `container` is one that lays out lines
+    /// of its own.
     fn reflow(&mut self, container: u32, text: &mut TextEngine) {
-        let Some((flow, children, existing_run, container_spans)) =
+        let Some((flow, existing_run, container_spans)) =
             self.nodes.get(&container).and_then(|n| {
                 let flow = n.layout.flow()?;
-                Some((flow, n.children.clone(), n.run, n.spans.clone()))
+                Some((flow, n.run, n.spans.clone()))
             })
         else {
             return;
         };
-        let mut parts: Vec<(&str, &TextStyle)> = Vec::new();
         let mut ranges: Vec<(u32, u32, u32)> = Vec::new();
-        let mut all_spans = container_spans;
+        let mut shaped_alone: Vec<u32> = Vec::new();
         let mut joined = String::new();
-        for &child in &children {
-            let Some(child_node) = self.nodes.get(&child) else {
+        self.gather_inline(container, 0, &mut joined, &mut ranges, &mut shaped_alone);
+        // An inline node is shaped with the container, so the run it had
+        // when it was laid out by itself goes.
+        for id in shaped_alone {
+            if let Some(node) = self.nodes.get_mut(&id) {
+                if let Some(run) = node.run.take() {
+                    text.release_run(run);
+                }
+                node.joined.clear();
+                node.flow_child_ranges.clear();
+            }
+        }
+        let mut parts: Vec<(&str, &TextStyle)> = Vec::new();
+        let mut all_spans = container_spans;
+        for &(id, start, _) in &ranges {
+            let Some(node) = self.nodes.get(&id) else {
                 continue;
             };
-            if let NodeStyle::Text(tc) = &child_node.style {
-                let start = joined.len() as u32;
-                joined.push_str(&tc.content);
-                let end = joined.len() as u32;
+            if let NodeStyle::Text(tc) = &node.style {
                 parts.push((tc.content.as_str(), &tc.style));
-                ranges.push((child, start, end));
-                for span in &child_node.spans {
+                for span in &node.spans {
                     all_spans.push(TextSpan {
                         start: start + span.start,
                         end: start + span.end,
@@ -1658,6 +1731,54 @@ impl RenderCore {
             node.run = new_run;
             node.joined = joined;
             node.flow_child_ranges = ranges;
+        }
+    }
+
+    /// [`Self::reflow`], and have the layout measure the container again.
+    fn reflow_lines(&mut self, container: u32, text: &mut TextEngine) {
+        self.reflow(container, text);
+        self.layout_pending.push(container);
+        self.text_dirty.push(container);
+    }
+
+    /// Shape `id` for a place that is not inside a flow container. A text
+    /// there has a run of its own, and a flow container there lays out
+    /// lines of its own. A node that was inline has neither yet.
+    fn shape_alone(&mut self, id: u32, text: &mut TextEngine) {
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        if node.run.is_some() {
+            return;
+        }
+        if let NodeStyle::Text(tc) = &node.style {
+            node.run = Some(if node.spans.is_empty() {
+                text.register_run(&tc.content, &tc.style)
+            } else {
+                text.register_run_with_spans(&tc.content, &tc.style, &node.spans)
+            });
+            self.layout_pending.push(id);
+            self.text_dirty.push(id);
+        } else if node.layout.flow().is_some() && !node.children.is_empty() {
+            self.reflow_lines(id, text);
+        }
+    }
+
+    /// Shape again the text that depends on which children `id` has. In a
+    /// flow container or a span they are part of the lines of the
+    /// outermost flow container. Anywhere else each is shaped by itself.
+    fn settle_children(&mut self, id: u32, text: &mut TextEngine) {
+        if let Some(container) = self.lines_of(id) {
+            self.reflow_lines(container, text);
+            return;
+        }
+        let children = self
+            .nodes
+            .get(&id)
+            .map(|node| node.children.clone())
+            .unwrap_or_default();
+        for child in children {
+            self.shape_alone(child, text);
         }
     }
 
@@ -2079,6 +2200,29 @@ impl RenderCore {
                         y: r.y + y,
                         ..r
                     };
+                    // A span's fill and outline, for each line it is on.
+                    for &(inline, start, end) in &node.flow_child_ranges {
+                        let Some(NodeStyle::Fill(style)) =
+                            self.nodes.get(&inline).map(|span| &span.style)
+                        else {
+                            continue;
+                        };
+                        for r in text.glyph_boxes(run, start, end) {
+                            drawn.push(Command::Quad(Quad {
+                                bounds: placed_rect(r),
+                                background: style.background,
+                                border_color: style.border_color,
+                                border_colors: style.border_colors,
+                                border_width: style.border_width,
+                                border_widths: style.border_widths,
+                                corner_radius: style.corner_radius,
+                                corner_radii: style.corner_radii,
+                                opacity: opacity * style.opacity.clamp(0.0, 1.0),
+                                shadow: style.shadow,
+                                outline: style.outline,
+                            }));
+                        }
+                    }
                     for dec in &node.decorations {
                         if dec.layer == DecorationLayer::BehindText {
                             for r in text.selection(run, dec.start, dec.end) {
@@ -3331,7 +3475,19 @@ impl RenderCore {
     fn content_of(&self, id: u32) -> Option<&str> {
         let node = self.nodes.get(&id)?;
         if node.layout.flow().is_some() {
-            Some(&node.joined)
+            // A span's text is its part of the text of the lines it is in.
+            match self.flow_above(id) {
+                Some(container) => {
+                    let lines = self.nodes.get(&container)?;
+                    let (_, start, end) = lines
+                        .flow_child_ranges
+                        .iter()
+                        .copied()
+                        .find(|&(inline, _, _)| inline == id)?;
+                    lines.joined.get(start as usize..end as usize)
+                }
+                None => Some(&node.joined),
+            }
         } else if let NodeStyle::Text(tc) = &node.style {
             Some(&tc.content)
         } else {
@@ -3961,7 +4117,7 @@ impl RenderCore {
             && let (Some(&srect), Some(snode)) = (self.rects.get(&sid), self.nodes.get(&sid))
         {
             if hovered_id == Some(sid) || hovered_id.is_none() {
-                let label = format_inspect_badge(sid, snode, srect);
+                let label = format_inspect_badge(sid, self.kind_of(sid, snode), snode, srect);
                 emit_inspect_box_model(
                     commands,
                     text,
@@ -3994,7 +4150,7 @@ impl RenderCore {
             && hovered_id != selected_id
             && let (Some(&hrect), Some(hnode)) = (self.rects.get(&hid), self.nodes.get(&hid))
         {
-            let label = format_inspect_badge(hid, hnode, hrect);
+            let label = format_inspect_badge(hid, self.kind_of(hid, hnode), hnode, hrect);
             emit_inspect_box_model(
                 commands,
                 text,
@@ -4050,8 +4206,7 @@ fn node_kind_label(node: &RenderNode) -> &'static str {
     }
 }
 
-fn format_inspect_badge(id: u32, node: &RenderNode, rect: Rect) -> String {
-    let kind = node_kind_label(node);
+fn format_inspect_badge(id: u32, kind: &str, node: &RenderNode, rect: Rect) -> String {
     let role_prefix = node
         .semantics
         .as_ref()
@@ -6343,5 +6498,403 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn create(id: u32, def: RenderNodeDef) -> RenderOp {
+        RenderOp::Create(CreateOp { id, def })
+    }
+
+    fn children(parent: u32, children: &[u32]) -> RenderOp {
+        RenderOp::SetChildren(ChildrenOp {
+            parent,
+            children: children.to_vec(),
+        })
+    }
+
+    /// A flow container with no size of its own, which is how a span is
+    /// written.
+    fn flow_def() -> RenderNodeDef {
+        RenderNodeDef {
+            layout: Layout::Flow(Flow::default()),
+            ..RenderNodeDef::default()
+        }
+    }
+
+    fn flow_of_width(width: f32) -> RenderNodeDef {
+        RenderNodeDef {
+            own_box: OwnBox {
+                width: Length::Px(width),
+                ..OwnBox::default()
+            },
+            ..flow_def()
+        }
+    }
+
+    fn window() -> Size {
+        Size {
+            width: 400.0,
+            height: 300.0,
+        }
+    }
+
+    /// The nodes of "Read the docs now.": the flow container 1 holds the
+    /// text 2, the span 3 and the text 6, and the span holds the texts 4
+    /// and 5. Nothing is a child of anything yet.
+    fn read_the_docs(span: RenderNodeDef) -> Vec<RenderOp> {
+        vec![
+            create(1, flow_of_width(300.0)),
+            create(2, text_def("Read ")),
+            create(3, span),
+            create(4, text_def("the ")),
+            create(5, text_def("docs")),
+            create(6, text_def(" now.")),
+        ]
+    }
+
+    fn all_text(core: &mut RenderCore) -> Option<String> {
+        core.select_all_text();
+        core.selected_text()
+    }
+
+    fn glyph_runs(commands: &[Command]) -> usize {
+        commands
+            .iter()
+            .filter(|c| matches!(c, Command::Glyphs(_)))
+            .count()
+    }
+
+    fn centre(rect: Rect) -> (f32, f32) {
+        (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
+    }
+
+    /// A flow container inside a flow container is a span. Its texts are
+    /// part of the lines of the container round it, so the sentence is one
+    /// run. The span is where its texts are, and a point in one of them is
+    /// in that text first.
+    #[test]
+    fn a_flow_container_in_a_flow_container_is_a_span() {
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        let mut ops = read_the_docs(RenderNodeDef {
+            cursor: Cursor::Pointer,
+            focusable: true,
+            ..flow_def()
+        });
+        ops.extend([
+            children(3, &[4, 5]),
+            children(1, &[2, 3, 6]),
+            RenderOp::SetRoot(Some(1)),
+        ]);
+        core.apply(&ops, &mut text);
+        let drawn = core.draw(window(), &mut text);
+
+        assert_eq!(glyph_runs(&drawn), 1, "one run for the sentence");
+        assert_eq!(all_text(&mut core).as_deref(), Some("Read the docs now."));
+
+        let (the, docs) = (core.bounds(4).unwrap(), core.bounds(5).unwrap());
+        let span = core.bounds(3).expect("a span has bounds");
+        assert!(the.width > 0.0 && docs.width > 0.0, "{the:?} {docs:?}");
+        assert!((span.x - the.x).abs() < 0.5, "{span:?} starts at {the:?}");
+        assert!(
+            (span.x + span.width - (docs.x + docs.width)).abs() < 0.5,
+            "{span:?} ends with {docs:?}"
+        );
+
+        let (x, y) = centre(docs);
+        assert_eq!(core.hit(x, y), Some(5), "the text, which is in the span");
+        core.pointer_at(PointerInput::Moved { x, y }, &text, 10.0);
+        assert_eq!(core.cursor(), Cursor::Pointer, "the span's cursor");
+        core.move_focus(false);
+        assert_eq!(core.focused(), Some(3));
+    }
+
+    /// A span that is a child of its container before it has children of
+    /// its own comes to the same as one that is filled first.
+    #[test]
+    fn a_span_can_be_filled_before_or_after_it_is_placed() {
+        let placed = |filled_first: bool| {
+            let mut core = RenderCore::new();
+            let mut text = TextEngine::new();
+            let mut ops = read_the_docs(flow_def());
+            if filled_first {
+                ops.extend([children(3, &[4, 5]), children(1, &[2, 3, 6])]);
+            } else {
+                ops.extend([children(1, &[2, 3, 6]), children(3, &[4, 5])]);
+            }
+            ops.push(RenderOp::SetRoot(Some(1)));
+            core.apply(&ops, &mut text);
+            let drawn = core.draw(window(), &mut text);
+            (glyph_runs(&drawn), all_text(&mut core), core.bounds(5))
+        };
+
+        let first = placed(true);
+        assert_eq!(first.0, 1);
+        assert_eq!(first.1.as_deref(), Some("Read the docs now."));
+        assert_eq!(placed(false), first);
+    }
+
+    /// A span in a span: the text of the inner one is part of the same
+    /// lines, and both spans are where that text is.
+    #[test]
+    fn a_span_holds_spans() {
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        core.apply(
+            &[
+                create(1, flow_of_width(300.0)),
+                create(2, flow_def()),
+                create(3, text_def("a ")),
+                create(4, flow_def()),
+                create(5, text_def("b")),
+                create(6, text_def(" c")),
+                children(4, &[5]),
+                children(2, &[3, 4, 6]),
+                children(1, &[2]),
+                RenderOp::SetRoot(Some(1)),
+            ],
+            &mut text,
+        );
+        let drawn = core.draw(window(), &mut text);
+
+        assert_eq!(glyph_runs(&drawn), 1);
+        assert_eq!(all_text(&mut core).as_deref(), Some("a b c"));
+        assert_eq!(core.bounds(4), core.bounds(5));
+        let (x, y) = centre(core.bounds(5).unwrap());
+        assert_eq!(core.hit(x, y), Some(5));
+        let outer = core.bounds(2).unwrap();
+        let last = core.bounds(6).unwrap();
+        assert!((outer.x + outer.width - (last.x + last.width)).abs() < 0.5);
+    }
+
+    /// A span on two lines has a rectangle for each, and its fill is drawn
+    /// for each, under the text.
+    #[test]
+    fn a_spans_fill_is_drawn_for_each_line_it_is_on() {
+        let green = Color::rgb(0.0, 1.0, 0.0);
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        core.apply(
+            &[
+                create(1, flow_of_width(120.0)),
+                create(2, text_def("Before ")),
+                create(
+                    3,
+                    RenderNodeDef {
+                        style: NodeStyle::Fill(BoxStyle {
+                            background: Some(green),
+                            opacity: 1.0,
+                            ..BoxStyle::default()
+                        }),
+                        ..flow_def()
+                    },
+                ),
+                create(4, text_def("a span long enough to be on several lines")),
+                children(3, &[4]),
+                children(1, &[2, 3]),
+                RenderOp::SetRoot(Some(1)),
+            ],
+            &mut text,
+        );
+        let drawn = core.draw(window(), &mut text);
+
+        let fills: Vec<(usize, Rect)> = drawn
+            .iter()
+            .enumerate()
+            .filter_map(|(at, c)| match c {
+                Command::Quad(q) if q.background == Some(green) => Some((at, q.bounds)),
+                _ => None,
+            })
+            .collect();
+        assert!(fills.len() >= 2, "a fill for each line: {fills:?}");
+        let glyphs = drawn
+            .iter()
+            .position(|c| matches!(c, Command::Glyphs(_)))
+            .expect("the text");
+        assert!(fills.iter().all(|(at, _)| *at < glyphs), "under the text");
+        let tops: Vec<f32> = fills.iter().map(|(_, r)| r.y).collect();
+        assert!(tops.windows(2).all(|pair| pair[0] < pair[1]), "{tops:?}");
+
+        // A point in the second line's rectangle is in the span's text.
+        let (x, y) = centre(fills[1].1);
+        assert_eq!(core.hit(x, y), Some(4));
+    }
+
+    /// A new fill on a span is painted without the text being laid out
+    /// again, which is what a link's hovered background costs.
+    #[test]
+    fn a_spans_new_fill_is_painted_without_a_solve() {
+        let fill = |colour| {
+            NodeStyle::Fill(BoxStyle {
+                background: Some(colour),
+                opacity: 1.0,
+                ..BoxStyle::default()
+            })
+        };
+        let (plain, hovered) = (Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        let mut ops = read_the_docs(RenderNodeDef {
+            style: fill(plain),
+            ..flow_def()
+        });
+        ops.extend([
+            children(3, &[4, 5]),
+            children(1, &[2, 3, 6]),
+            RenderOp::SetRoot(Some(1)),
+        ]);
+        core.apply(&ops, &mut text);
+        core.draw(window(), &mut text);
+        let solves = core.solves;
+
+        core.apply(
+            &[RenderOp::SetStyle(StyleOp {
+                id: 3,
+                style: fill(hovered),
+            })],
+            &mut text,
+        );
+        let drawn = core.draw(window(), &mut text);
+
+        assert_eq!(core.solves, solves, "nothing was laid out again");
+        assert!(
+            drawn
+                .iter()
+                .any(|c| matches!(c, Command::Quad(q) if q.background == Some(hovered))),
+            "the new fill is drawn"
+        );
+    }
+
+    /// A flow container with lines of its own keeps them when its fill
+    /// changes, as a link by itself does when the pointer comes over it.
+    #[test]
+    fn a_flow_containers_new_fill_keeps_its_text() {
+        let fill = |colour| {
+            NodeStyle::Fill(BoxStyle {
+                background: Some(colour),
+                opacity: 1.0,
+                ..BoxStyle::default()
+            })
+        };
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        core.apply(
+            &[
+                create(
+                    1,
+                    RenderNodeDef {
+                        style: fill(Color::rgb(0.0, 1.0, 0.0)),
+                        ..flow_of_width(300.0)
+                    },
+                ),
+                create(2, text_def("a link by itself")),
+                children(1, &[2]),
+                RenderOp::SetRoot(Some(1)),
+            ],
+            &mut text,
+        );
+        assert_eq!(glyph_runs(&core.draw(window(), &mut text)), 1);
+        let solves = core.solves;
+
+        core.apply(
+            &[RenderOp::SetStyle(StyleOp {
+                id: 1,
+                style: fill(Color::rgb(0.0, 0.0, 1.0)),
+            })],
+            &mut text,
+        );
+        let drawn = core.draw(window(), &mut text);
+
+        assert_eq!(glyph_runs(&drawn), 1, "the text is still drawn");
+        assert_eq!(all_text(&mut core).as_deref(), Some("a link by itself"));
+        assert_eq!(core.solves, solves, "and was not laid out again");
+    }
+
+    /// A flow container that is not inside another lays out lines of its
+    /// own, whether it began there or was a span and has been moved.
+    #[test]
+    fn a_span_taken_out_of_a_flow_container_has_lines_of_its_own() {
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        let mut ops = read_the_docs(flow_def());
+        ops.extend([
+            create(10, RenderNodeDef::default()),
+            children(3, &[4, 5]),
+            children(1, &[2, 3, 6]),
+            children(10, &[1]),
+            RenderOp::SetRoot(Some(10)),
+        ]);
+        core.apply(&ops, &mut text);
+        core.draw(window(), &mut text);
+
+        // The span leaves the sentence and goes beneath it in the column.
+        core.apply(&[children(1, &[2, 6]), children(10, &[1, 3])], &mut text);
+        let drawn = core.draw(window(), &mut text);
+
+        assert_eq!(glyph_runs(&drawn), 2, "the sentence and the span");
+        assert_eq!(
+            all_text(&mut core).as_deref(),
+            Some("Read  now.\nthe docs"),
+            "the span's text is no longer in the sentence"
+        );
+        let (sentence, span) = (core.bounds(1).unwrap(), core.bounds(3).unwrap());
+        assert!(span.width > 0.0 && span.y >= sentence.y + sentence.height);
+        let (x, y) = centre(core.bounds(5).unwrap());
+        assert_eq!(core.hit(x, y), Some(5));
+    }
+
+    /// A text taken out of a flow container and put in a column is shaped
+    /// by itself again.
+    #[test]
+    fn a_text_taken_out_of_a_flow_container_is_shaped_by_itself() {
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        core.apply(
+            &[
+                create(10, RenderNodeDef::default()),
+                create(1, flow_of_width(300.0)),
+                create(2, text_def("one ")),
+                create(3, text_def("two")),
+                children(1, &[2, 3]),
+                children(10, &[1]),
+                RenderOp::SetRoot(Some(10)),
+            ],
+            &mut text,
+        );
+        core.draw(window(), &mut text);
+
+        core.apply(&[children(1, &[2]), children(10, &[1, 3])], &mut text);
+        let drawn = core.draw(window(), &mut text);
+
+        assert_eq!(glyph_runs(&drawn), 2);
+        let moved = core.bounds(3).unwrap();
+        assert!(moved.width > 0.0 && moved.height > 0.0, "{moved:?}");
+    }
+
+    /// A span that goes away takes its text out of the sentence, and one
+    /// that stops being a flow container is no longer shown in it.
+    #[test]
+    fn a_span_that_goes_takes_its_text_with_it() {
+        let sentence = |op: RenderOp| {
+            let mut core = RenderCore::new();
+            let mut text = TextEngine::new();
+            let mut ops = read_the_docs(flow_def());
+            ops.extend([
+                children(3, &[4, 5]),
+                children(1, &[2, 3, 6]),
+                RenderOp::SetRoot(Some(1)),
+            ]);
+            core.apply(&ops, &mut text);
+            core.draw(window(), &mut text);
+            core.apply(&[op], &mut text);
+            core.draw(window(), &mut text);
+            all_text(&mut core)
+        };
+
+        assert_eq!(sentence(RenderOp::Remove(3)).as_deref(), Some("Read  now."));
+        let as_a_box = RenderOp::SetLayout(LayoutOp {
+            id: 3,
+            layout: Layout::default(),
+        });
+        assert_eq!(sentence(as_a_box).as_deref(), Some("Read  now."));
     }
 }

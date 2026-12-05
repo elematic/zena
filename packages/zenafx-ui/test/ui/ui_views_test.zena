@@ -59,6 +59,7 @@ import {
   hostIsMac,
   useProp,
   backgroundProp,
+  textColorProp,
   outlineWidthProp,
   outlineColorProp,
   platformAccentColor,
@@ -821,6 +822,109 @@ let metadataTests = suite(
   }
 );
 
+let spanLinkFill = rgb(1.0 as f32, 0.8 as f32, 0.4 as f32);
+
+/**
+ * The colour is written with the style engine's key, since it is the engine
+ * that hands a span's text properties on to the texts in it.
+ */
+let spanLinkStyle = Style {
+  cursor: Cursor.Pointer,
+  textColorProp => rgb(0.15 as f32, 0.45 as f32, 0.9 as f32),
+
+  When(hovered) { background: spanLinkFill }
+};
+
+/**
+ * A sentence with a link in it that is a span: a `Flow` inside a `Flow`,
+ * holding three texts, the middle one bold. The sentence is narrow enough
+ * that the link is on more than one line.
+ */
+final class SpanLinkView extends View {
+  var presses: i32 = 0;
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: Style { width: full, height: full, padding: { all: 16.0 } },
+
+      Flow {
+        style: Style { width: px(170.0) },
+
+        Text('Before the link, ') {}
+        Flow {
+          style: spanLinkStyle,
+          role: Role.Link,
+          focusable: true,
+          onPointerDown: (e) => {
+            this.presses += 1;
+            return Answer.StopPropagation;
+          },
+
+          Text('a link with a ') {}
+          Text('bold') { style: Style { fontWeight: 700 } }
+          Text(' word in it') {}
+        }
+        Text(', and after it.') {}
+      }
+      Text('Next') { focusable: true }
+    };
+  }
+}
+
+let spanTests = suite(
+  'ZenaFX UI spans',
+  () => {
+    test(
+      'a Flow inside a Flow is a span: one link over several texts and lines',
+      async () => {
+        let view = new SpanLinkView();
+        let host = await TestHost.mount(
+          view,
+          { width: 320 as u32, height: 200 as u32 }
+        );
+
+        // The span's texts are part of the sentence's lines.
+        let sentence = 'Before the link, a link with a bold word in it, and after it.';
+        equal(host.findText(sentence, true).length, 1);
+
+        // It is one node with the link's role, as tall as the lines it is on.
+        let links = host.findRole('link');
+        equal(links.length, 1);
+        let word = host.getByText('bold', true);
+        isTrue(links[0].height > word.height * (1.5 as f32));
+        isTrue(host.sceneSnapshot().contains('span ['));
+
+        // The link is one stop for the focus, whatever it holds.
+        await host.pressKey('Tab');
+        await host.settle();
+        isTrue(
+          host.sceneSnapshot().contains('"a link with a bold word in it" :focused')
+        );
+        await host.pressKey('Tab');
+        await host.settle();
+        isTrue(host.sceneSnapshot().contains('"Next" :focused'));
+
+        // The pointer over one of its texts is over the span: its hovered
+        // style holds, and its fill is drawn for each line.
+        isTrue(!host.sceneSnapshot().contains('bg=#ffcc66'));
+        let plain = host.metrics().quads;
+        await host.hoverRect(word);
+        await host.settle();
+        isTrue(host.sceneSnapshot().contains('bg=#ffcc66'));
+        greater(host.metrics().quads as i32, (plain as i32) + 1);
+
+        // A press on a text inside it is heard by the span's listener.
+        await host.clickRect(word);
+        await host.settle();
+        equal(view.presses, 1);
+
+        host.screenshot('out/span_link.png');
+        host.unmount();
+      }
+    );
+  }
+);
+
 export async function main(): Future<void> {
-  await runUiTests([tests, phase1Tests, phase2Tests, metadataTests]);
+  await runUiTests([tests, phase1Tests, phase2Tests, metadataTests, spanTests]);
 }
