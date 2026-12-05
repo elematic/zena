@@ -199,11 +199,12 @@ class's key, which ends in a number that differs between compiles.
 
 ## How an open operation is read
 
-In a compile of libraries, lowering records each access and call that
-a client's subclass could change (`IrSources.members`,
-`IrSources.calls`; library-proofs.md, "Open operations"). In another
-program the instructions of such an operation are other instructions,
-so `Sites` (`src/writes.zena`) marks them, and nothing reads them:
+In a compile of libraries, lowering records each operation that a
+client's class could change (`IrSources.members`, `IrSources.calls`,
+`IrSources.equalities`, `IrSources.typeTests`; library-proofs.md, "Open
+operations"). In another program the instructions of such an operation
+are other instructions, so `Sites` (`src/writes.zena`) marks them, and
+nothing reads them:
 
 - **No instruction of an operation gets a term.** Its result is then an
   unknown where something reads it. A terminator among them is still
@@ -222,9 +223,22 @@ so `Sites` (`src/writes.zena`) marks them, and nothing reads them:
   abstract method the method the call names is a vtable slot's stub
   with no node, and `#openCallee` finds the body made of its clauses
   through the class's member table (`MethodInfo.contractSource`).
+- **An `==` on an open class, and a test or cast against an
+  interface, are reads.** In this compile the first is identity when
+  no class declares `operator ==`, and the second is answered from the
+  classes that implement the interface here. A client's class can
+  change both. Read from its instructions, `a == a` on an open class is
+  proved to hold, which the fixture's `sameShape` shows it must not
+  be. A cast's result is an unknown too, though it is the value cast:
+  nothing reads a field through an interface.
 
 A program's compile records none, and every class is as the program
 has it.
+
+A generic function or class arrives at a stand-in class for each type
+parameter (`T$standIn`, library-proofs.md, "Stand-in type arguments"),
+which is open, so a value of type `T` is read through the same
+records. `displayName` gives such a function its declaration's name.
 
 ## Records, and calls through an interface
 

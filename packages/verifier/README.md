@@ -72,16 +72,30 @@ as unknown (`docs/design/library-proofs.md`, "Open operations"):
   at the call and what it ensures is supposed after it, as for any
   call.
 
-Those are the two kinds of operation the compiler records so far. The
-proofs do not yet cover the others, `==` and `hashCode` on such a
-class among them, or a type argument that a client supplies, and the
-command's last line says so. Naming files and directories compiles
-them the same way, with no program around them.
+- **`==` between values of such a class** answers what its
+  `operator ==` says, and a client's subclass may declare one. So
+  `a == a` is not known to hold. The comparison changes nothing.
+- **Whether a value's class implements an interface** (`shape is
+Named`, `shape as Named`) is not known, since a client's class may
+  implement it.
 
-Some functions have no body in such a compile: a generic function, a
-method of a mixin that nothing applies, and an interface's constructor.
-The command reports their clauses as not verified. They are verified
-where a program uses them.
+Naming files and directories compiles them the same way, with no
+program around them.
+
+A generic function or class is verified once, with a stand-in class
+for each type parameter that a client's class takes the place of. A
+value of the parameter's type is read like a value of a class a client
+can extend: a method of the parameter's bound is known by its clauses,
+and `==` on it is not known. The report names the function as the
+source does (`first`, not the compiler's name for one specialization).
+
+Some functions have no body in such a compile: a method of a mixin
+that nothing applies, an interface's constructor, a generic method,
+and a generic whose body depends on the class passed for a type
+parameter (a test or a cast against a class, a `match` on it), or
+whose type parameter is bounded by an interface or by a class nothing
+can extend. The command reports their clauses as not verified. They
+are verified where a program uses them.
 
 What it calls a fault depends on the clause:
 

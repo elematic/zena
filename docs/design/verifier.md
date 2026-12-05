@@ -1048,12 +1048,15 @@ more than a build does: every clause, and code no program reaches yet.
   its public API ([A verified package](#a-verified-package)).
 
 Both forms exist. A function with no body in a compile of libraries is
-reported as not verified: a generic function until stand-in type
-arguments exist, and likewise a mixin's method and an interface's
-constructor (library-proofs.md, "Roots"). The form with no paths proves
-a package as it is compiled on its own. Until open operations and
-stand-ins exist, that is not yet a proof for every program that uses
-the package, and the command says so.
+reported as not verified: a mixin's method, an interface's constructor,
+a generic method, and a generic that lowering could not make a body of
+at stand-in type arguments (library-proofs.md, "Roots", "Stand-in type
+arguments"). The form with no paths proves a package as it is compiled
+on its own, reading each recorded open operation as a client's class
+could make it. Where lowering still decides something from the
+compile's own classes outside a recorded operation, that is not yet a
+proof for every program that uses the package (library-proofs.md,
+"Open operations").
 
 ### Cost, the cache and parallel proofs
 

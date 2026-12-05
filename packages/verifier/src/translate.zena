@@ -35,7 +35,7 @@ import {
   SourceLocation,
   ThisExpression
 } from 'compiler/ast';
-import {ClassType, MethodInfo} from 'compiler/types';
+import {ClassType, MethodInfo, typeToString} from 'compiler/types';
 import {
   IrBody,
   IrCallSite,
@@ -195,12 +195,35 @@ export final class Translation {
  * A function's name for a report: a method's as `Class.method`, with
  * the class named as the source names it. The compiler's own name for a
  * method has the class's key, which ends in a number.
+ *
+ * A generic function is named as its declaration names it. The
+ * compiler's name is that of one specialization
+ * (`first_spec_T$standIn_s1879048193`). In a compile of libraries the
+ * type arguments are stand-ins for whatever a client passes, which the
+ * report has no use for; a program's own are shown, since it may hold
+ * several specializations of one function.
  */
 export function displayName(func: WasmFunction): String {
   let owner = func.classType;
   let method = func.methodName;
   if (owner != null && method != null) {
     return `${owner.name}.${method}`;
+  }
+  let specialized = func.name;
+  let typeArguments = func.typeArguments;
+  if (typeArguments != null && specialized != null && specialized.contains('_spec_')) {
+    var given = '';
+    var isOfStandIns = true;
+    for (let argument in typeArguments) {
+      if (!(argument is ClassType && argument.name.endsWith('$standIn'))) {
+        isOfStandIns = false;
+      }
+      given = if (given == '') typeToString(argument) else `${given}, ${typeToString(argument)}`;
+    }
+    // The compiler's name is the declaration's, then `_spec_` and the
+    // type arguments' keys (`getSpecializedName`).
+    let name = specialized.split('_spec_')[0];
+    return if (isOfStandIns) name else `${name}<${given}>`;
   }
   return func.name ?? '<unnamed>';
 }
