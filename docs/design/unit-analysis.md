@@ -499,7 +499,7 @@ or classes would have to carry that fact at run time
 
 | Fact                        | Checker (`analysis/purity.zena`, syntax tree)                                                    | Verifier (`packages/verifier`, ZIR)                              | Optimizer (`codegen/ir`, ZIR, `-O2`, programs) |
 | :-------------------------- | :----------------------------------------------------------------------------------------------- | :--------------------------------------------------------------- | :--------------------------------------------- |
-| What a function may change  | four facts per body, with the chain of calls                                                     | `writes.zena`: fields and of which objects, per function         | none                                           |
+| What a function may change  | four facts per body, with the chain of calls                                                     | `writes.zena`: fields, of which objects, and module variables    | none                                           |
 | The objects a function owns | a `let` bound to `new`, an array literal or an allocating call; `this` in a constructor          | `writes.zena`, `translate.zena`: `struct_new`, constructor calls | `escape.zena`, `sroa.zena`                     |
 | What reaches a value        | none. A class's method: every override in the compilation. An interface's: its declaration alone | none. A call through an interface may write anything             | `propagate.zena`                               |
 | Where a client can come in  | none                                                                                             | the operations lowering recorded as a client's to change         | not asked                                      |
@@ -507,9 +507,11 @@ or classes would have to carry that fact at run time
 Three things follow from the table:
 
 - "What may this function change" is computed twice, by different
-  rules, on different forms of the code. They already differ: an
-  assignment to a module variable is in the checker's answer and not
-  in the verifier's write bound
+  rules, on different forms of the code. They already differ: a call
+  of the host and a read of state that can change are in the checker's
+  answer and not in the verifier's write bound, and the bound says
+  which fields of which objects are written where the checker says
+  only that something is
   ([verifier.md](./verifier.md), "What a call may write").
 - The one analysis that knows what reaches a value runs only in
   optimized builds of programs.
@@ -562,8 +564,10 @@ Each step is useful by itself. Sizes are rough guesses.
    change that set.
 4. **Effects on ZIR.** Extend the verifier's write bounds with changes
    that are not fields, with reads, and with the chain of calls for
-   messages. Several PRs. The verifier wants the module variables
-   whatever is decided about the read-only rule.
+   messages. Several PRs. Module variables are done: a bound names
+   the ones a function may assign, and the verifier has a value for
+   each. Left are a call of the host, a read of state that can change,
+   and the chain of calls.
 5. **The read-only rule moves.** The checker keeps the half that
    declarations settle and records the rest, and verification decides
    it from step 4. Several PRs.

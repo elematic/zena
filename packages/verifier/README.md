@@ -139,11 +139,12 @@ for (let result in verifier.results) {
 ## What it proves today
 
 An `ensures` clause, unmarked, `debug` or `static`, of a function whose
-body works on `i32` and `i64` values and on the fields of objects:
-arithmetic, comparisons, bitwise operations, shifts, conversions between
-the two widths, `if`, `&&` and `||`, early returns, field reads and
-writes, and `===` and `!==` of references. The function's unmarked and
-`static` `requires` clauses are assumed.
+body works on `i32` and `i64` values, on the fields of objects and on
+module variables: arithmetic, comparisons, bitwise operations, shifts,
+conversions between the two widths, `if`, `&&` and `||`, early returns,
+field reads and writes, reads of and assignments to module variables,
+and `===` and `!==` of references. The function's unmarked and `static`
+`requires` clauses are assumed.
 
 A clause is proved for every argument at once, with arithmetic that
 wraps as the program's does. When it is not proved, the report gives
@@ -291,6 +292,21 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   `readonly reading(): i32` of an interface, every field is what it
   was. What is known of a forgotten field after the call is what the
   callee ensures. An immutable field is never forgotten.
+- **A module variable holds what was last assigned to it**, until a
+  call that may assign it. After `count = n`, `count` is `n`, and
+  a clause can speak of one before and after:
+  `ensures (count == old(count) + 1)`. A call forgets the module
+  variables its callee's body assigns and the ones the functions it
+  calls may assign, and no others: after a call of a function that
+  assigns only `total`, `count` is what it was. A call that may write
+  any field may assign any module variable, and a loop forgets the
+  ones it may assign. A report gives what a module variable held when
+  the function was called, as it does for a field:
+
+  ```
+  grows: 'ensures (count > old(count))' is not proved. It fails when the function is called with count = 2147483647. Nothing the verifier knows rules that out.
+  ```
+
 - **A record's fields are what it was made with**, and never change.
   After `let entry = {amount: n, count: 2}`, `entry.amount` is `n`.
   Two reads of a field of a record the function was handed are one
@@ -372,7 +388,10 @@ report says when that may be the case.
   For a mutable field that needs a constructor with no body, in a class
   with no superclass: a body may write the field again.
 - **A field that is not an `i32`, an `i64` or a reference**: a float, a
-  field of a narrow integer type. The same goes for a record's field.
+  field of a narrow integer type. The same goes for a record's field
+  and for a module variable.
+- **What a module `let` was given.** For `let limit = 10;`, two reads
+  of `limit` are one value, and which value is not known.
 - **Whether a record's optional field is there.**
 - **Which objects a call writes, when it writes through a field.** A
   callee that assigns `this.inner.left` forgets `left` for every

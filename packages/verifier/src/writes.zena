@@ -1,13 +1,15 @@
 /**
- * Which fields a call of a function may write, and of which objects.
+ * Which fields a call of a function may write, and of which objects, and
+ * which module variables.
  *
- * After a call, what the verifier knew of a mutable field holds only if
- * the callee could not have written the field
+ * After a call, what the verifier knew of a mutable field or of a module
+ * variable holds only if the callee could not have written it
  * (docs/design/verifier.md, "What a call may write"). `WriteBounds`
  * reads the bodies of one compile and gives each function a bound: the
- * fields its own `struct_set`s name, and the bounds of the functions it
- * calls. A function that calls through a function value or a table, or
- * calls a function whose body is not at hand, may write any field.
+ * fields its own `struct_set`s name, the module variables its own
+ * `global_set`s name, and the bounds of the functions it calls. A
+ * function that calls through a function value or a table, or calls a
+ * function whose body is not at hand, may write any of them.
  *
  * A write is kept with where it happens. A method that assigns
  * `this.count` writes `count` of the object it was handed as its first
@@ -30,8 +32,10 @@
 
 import {HashMap} from 'zena:collections';
 import {AccessorSignature, MethodDefinition, MethodSignature} from 'compiler/ast';
-import {IrBody, IrInterfaceCallSite, IrOp, IrRefField, IrRefFunc} from 'compiler/codegen/ir/ir';
-import {WasmField, WasmFunction} from 'compiler/codegen/wasm-module';
+import {
+  IrBody, IrInterfaceCallSite, IrOp, IrRefField, IrRefFunc, IrRefGlobal,
+} from 'compiler/codegen/ir/ir';
+import {WasmField, WasmFunction, WasmGlobal} from 'compiler/codegen/wasm-module';
 
 /** The field a `struct_get` or `struct_set` names, or null when its struct has none of that name. */
 export function fieldOf(body: IrBody, inst: i32): WasmField | null {
@@ -43,6 +47,12 @@ export function fieldOf(body: IrBody, inst: i32): WasmField | null {
     }
   }
   return null;
+}
+
+/** The module variable a `global_get` or `global_set` names. */
+export function globalOf(body: IrBody, inst: i32): WasmGlobal | null {
+  let reference = body.refTable[body.b[inst]];
+  return if (reference is IrRefGlobal) reference.target else null;
 }
 
 /**
@@ -201,18 +211,54 @@ export final class FieldWrite {
   }
 }
 
-/** The fields a function may write, each with where, or every field of every object. */
-export final class FieldSet {
-  /** Whether every field of every object is in the set. */
+/**
+ * What a function may write: fields, each with where, and module
+ * variables. Or everything: every field of every object and every
+ * module variable.
+ */
+export final class WriteSet {
+  /** Whether everything is in the set. */
   var(#isAll) isAll = false;
-  /** The writes in the set, when it is not everything. A `WasmField` has no hash, and a set is small. */
+  /** The field writes in the set, when it is not everything. A `WasmField` has no hash, and a set is small. */
   #writes = new GrowableArray<FieldWrite>();
+  /** The module variables in the set, when it is not everything. A `WasmGlobal` has no hash either. */
+  #globals = new GrowableArray<WasmGlobal>();
 
-  /** The writes, when the set is not everything. */
+  /** The field writes, when the set is not everything. */
   writes: GrowableArray<FieldWrite> {
     get {
       return this.#writes;
     }
+  }
+
+  /** The module variables, when the set is not everything. */
+  globals: GrowableArray<WasmGlobal> {
+    get {
+      return this.#globals;
+    }
+  }
+
+  /** Whether the module variable `global` may be written. */
+  mayWriteGlobal(global: WasmGlobal): boolean {
+    return this.#isAll || this.#holds(global);
+  }
+
+  /** Adds a write of the module variable `global`. Returns whether the set grew. */
+  addGlobal(global: WasmGlobal): boolean {
+    if (this.#isAll || this.#holds(global)) {
+      return false;
+    }
+    this.#globals.push(global);
+    return true;
+  }
+
+  #holds(global: WasmGlobal): boolean {
+    for (let known in this.#globals) {
+      if (known === global) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Where `field` may be written, or null when it is not written or the set is everything. */
@@ -289,13 +335,13 @@ export final class WriteBound {
    * What it may have written when it returns. This is what a caller
    * forgets where the call is followed by the next instruction.
    */
-  returning = new FieldSet();
+  returning = new WriteSet();
   /**
    * What it may have written when it returns or throws. A function that
    * catches what a callee throws goes on after writes the callee made on
    * a path that did not return.
    */
-  leaving = new FieldSet();
+  leaving = new WriteSet();
   /** Its direct calls from a block that can reach a return, and from any block. */
   callsReturning = new GrowableArray<CallSite>();
   callsLeaving = new GrowableArray<CallSite>();
@@ -346,13 +392,18 @@ export final class WriteBounds {
    * object the caller made, which no one the caller answers to can have
    * a reference to, or any object. Returns whether `into` grew.
    */
-  #take(into: FieldSet, call: CallSite, whenLeaving: boolean): boolean {
+  #take(into: WriteSet, call: CallSite, whenLeaving: boolean): boolean {
     if (let (true, bound) = this.#bounds.get(call.callee)) {
       let written = if (whenLeaving) bound.leaving else bound.returning;
       if (written.isAll) {
         return into.addAll();
       }
       var grew = false;
+      for (let global in written.globals) {
+        if (into.addGlobal(global)) {
+          grew = true;
+        }
+      }
       for (let write in written.writes) {
         if (write.anywhere) {
           if (into.addAnywhere(write.field)) {
@@ -416,6 +467,19 @@ function ownWrites(body: IrBody): WriteBound {
             addWrite(bound.returning, field, origin);
           }
         }
+      } else if (op == IrOp.global_set) {
+        let global = globalOf(body, inst);
+        if (global == null) {
+          bound.leaving.addAll();
+          if (returns[block]) {
+            bound.returning.addAll();
+          }
+        } else {
+          bound.leaving.addGlobal(global);
+          if (returns[block]) {
+            bound.returning.addGlobal(global);
+          }
+        }
       } else if (op == IrOp.call_ref || op == IrOp.ret_call_ref) {
         // What runs is not known.
         bound.leaving.addAll();
@@ -449,7 +513,7 @@ function ownWrites(body: IrBody): WriteBound {
   return bound;
 }
 
-function addWrite(into: FieldSet, field: WasmField, origin: i32): void {
+function addWrite(into: WriteSet, field: WasmField, origin: i32): void {
   if (origin >= 0) {
     into.addAt(field, origin);
   } else if (origin == ANY_OBJECT) {

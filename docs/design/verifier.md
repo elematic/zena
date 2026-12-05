@@ -408,19 +408,18 @@ needs a bound on what each callee writes.
 
 For a call of one known function (a top-level function, a constructor,
 a method that cannot be overridden) the bound is inferred: the set of
-fields the function and the functions it calls may write. The verifier
-forgets those maps and keeps the rest.
+fields and module variables the function and the functions it calls
+may write. The verifier forgets those and keeps the rest.
 
 The verifier infers the set from the ZIR it is handed, which names
-each field written and each function called
+each field and module variable written and each function called
 (`packages/verifier/src/writes.zena`). This is a second inference
 beside the checker's (pure-functions.md, "Inference"), which reads
 syntax and answers whether a function writes anything. The two have to
 agree where both speak, and a later step can have the checker's
 inference keep the set too, so that a hover and the verifier say the
 same. [unit-analysis.md](./unit-analysis.md) proposes the reverse: one
-inference on ZIR, which the checker's rule reads. Module variables are
-not in the set yet, since the verifier has no model of them.
+inference on ZIR, which the checker's rule reads.
 
 The set also says of which objects each field may be written. Most
 methods write the fields of the object they are called on and nothing
@@ -1591,8 +1590,9 @@ library.
 6. Casts to refinements as obligations, and predicates as assumptions,
    once refinement types exist.
 7. Mutable state: arrays and unknown functions in the solver; field
-   maps, the set of fields a function may write, and `await` in the
-   verifier; then new objects that differ from the ones there were and
+   maps, module variables, the set of fields and module variables a
+   function may write, and `await` in the verifier; then new objects
+   that differ from the ones there were and
    keep their fields until they leave the body; then the contents and
    lengths of `ImmutableArray` and `FixedArray`, with the index of a
    range or array loop known to be in bounds.

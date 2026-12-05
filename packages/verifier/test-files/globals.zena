@@ -1,0 +1,158 @@
+// Module variables, verified by test/verify_test.zena.
+
+var count = 0;
+var total = 0;
+let limit = 10;
+
+final class Cell {
+  var held: i32;
+
+  new(this.held);
+}
+
+function twice(n: i32) {
+  return n + n;
+}
+
+function bump() {
+  count += 1;
+}
+
+function bumpsThroughACall() {
+  bump();
+}
+
+// An assignment is read back.
+export function assigned(n: i32): i32 ensures (result == n) {
+  count = n;
+  return count;
+}
+
+// What a module variable held at the call is the same at two reads.
+export function readTwice(): boolean ensures (result) {
+  return count == count;
+}
+
+// A clause can speak of a module variable before and after.
+export function increments(): void static ensures (count == old(count) + 1) {
+  count += 1;
+}
+
+// A call of a function that writes no module variable leaves them alone.
+export function callKeeps(): i32 requires (count == 5) ensures (count == 5) {
+  return twice(count);
+}
+
+// A call that writes one module variable leaves the other alone.
+export function callWritesTheOther(): void requires (total == 3) ensures (total == 3) {
+  bump();
+}
+
+// The call writes the variable the clause is about.
+export function callWrites(): void requires (count == 3) ensures (count == 3) {
+  bump();
+}
+
+// So does a call of a function that calls the writer.
+export function callWritesFurtherDown(): void requires (count == 3) ensures (count == 3) {
+  bumpsThroughACall();
+}
+
+// A write to a field leaves the module variables alone.
+export function fieldWriteKeeps(cell: Cell): void requires (count == 1) ensures (count == 1) {
+  cell.held = 2;
+}
+
+// A write to a module variable leaves the fields alone.
+export function variableWriteKeeps(cell: Cell): void
+  requires (cell.held == 2)
+  ensures (cell.held == 2)
+{
+  total = 7;
+}
+
+// A module variable that holds a reference.
+var current: Cell | null = null;
+
+export function holdsWhatWasAssigned(cell: Cell): boolean ensures (result) {
+  current = cell;
+  return current === cell;
+}
+
+// A new object is not the one the module variable held before.
+export function newIsNotCurrent(): boolean ensures (result) {
+  let before = current;
+  let made = new Cell(1);
+  return before !== made;
+}
+
+// It may be the one read after it was made: something between could
+// have put it there.
+function keep(cell: Cell) {
+  current = cell;
+}
+
+export function newMayBeCurrent(): boolean ensures (result) {
+  let made = new Cell(1);
+  keep(made);
+  return current !== made;
+}
+
+// False whenever `count` is at its largest: the failure rests on what
+// the module variable held at the call.
+export function grows(): void ensures (count > old(count)) {
+  count += 1;
+}
+
+// A loop that writes a module variable: what it held before the loop is
+// not what it holds after.
+export function loopWrites(n: i32): void requires (count == 0) ensures (count == 0) {
+  for (var i = 0; i < n; i += 1) {
+    count += 1;
+  }
+}
+
+// A loop that leaves a module variable alone.
+export function loopKeeps(n: i32): void requires (count == 4) ensures (count == 4) {
+  for (var i = 0; i < n; i += 1) {
+    total += i;
+  }
+}
+
+// An invariant about a module variable the loop writes.
+export function loopCounts(n: i32): void
+  requires (n >= 0)
+  requires (n < 1000)
+  static ensures (count == n)
+{
+  count = 0;
+  while (count < n) static invariant (count <= n) {
+    count += 1;
+  }
+}
+
+// The callee's clause is about a module variable.
+function needsRoom() requires (count < limit) {}
+
+export function hasRoom(): void requires (count == 2) requires (limit == 10) {
+  needsRoom();
+}
+
+function bumpEnsures() ensures (count == old(count) + 1) {
+  count += 1;
+}
+
+export function readsACalleesClause(): void
+  requires (count == 1)
+  ensures (count == 2)
+{
+  bumpEnsures();
+}
+
+// A function value may write anything.
+export function callsAValue(action: () => void): void
+  requires (count == 1)
+  ensures (count == 1)
+{
+  action();
+}

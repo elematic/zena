@@ -659,6 +659,61 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'loopWrites').verdict == Verdict.NotProved);
   });
 
+  test('a module variable holds what was last assigned to it', async () => {
+    let verifier = await verified('globals.zena');
+    for (let skipped in verifier.skipped) {
+      throw new Error(`${skipped.functionName} was not read: ${skipped.reason}`);
+    }
+    isTrue(resultFor(verifier, 'assigned').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'readTwice').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'increments', 'static ensures').verdict == Verdict.Proved);
+    // Fields and module variables are apart.
+    isTrue(resultFor(verifier, 'fieldWriteKeeps').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'variableWriteKeeps').verdict == Verdict.Proved);
+    // A reference, and what a new object is known not to be.
+    isTrue(resultFor(verifier, 'holdsWhatWasAssigned').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'newIsNotCurrent').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'newMayBeCurrent').verdict == Verdict.NotProved);
+  });
+
+  test('a call forgets the module variables its callee may write, and no others', async () => {
+    let verifier = await verified('globals.zena');
+    isTrue(resultFor(verifier, 'callKeeps').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'callWritesTheOther').verdict == Verdict.Proved);
+    // These clauses are false: the callee writes the variable.
+    isTrue(resultFor(verifier, 'callWrites').verdict == Verdict.NotProved);
+    isTrue(resultFor(verifier, 'callWritesFurtherDown').verdict == Verdict.NotProved);
+    // A function value may write anything.
+    isTrue(resultFor(verifier, 'callsAValue').verdict == Verdict.NotProved);
+  });
+
+  test('a loop forgets the module variables it may write', async () => {
+    let verifier = await verified('globals.zena');
+    isTrue(resultFor(verifier, 'loopKeeps').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'loopWrites').verdict == Verdict.NotProved);
+    // An invariant says what the loop leaves in one.
+    isTrue(resultFor(verifier, 'loopCounts', 'static invariant').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'loopCounts', 'static ensures').verdict == Verdict.Proved);
+  });
+
+  test("a callee's clauses about a module variable are read at a call", async () => {
+    let verifier = await verified('globals.zena');
+    let calls = callResults(verifier, 'hasRoom');
+    equal(calls.length, 1);
+    isTrue(calls[0].verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'readsACalleesClause').verdict == Verdict.Proved);
+  });
+
+  test('a failure shows what a module variable held at the call', async () => {
+    let verifier = await verified('globals.zena');
+    let grows = resultFor(verifier, 'grows');
+    isTrue(grows.verdict == Verdict.NotProved);
+    isTrue(grows.restsOnCallState);
+    equal(grows.atCall.length, 1);
+    equal(grows.atCall[0].name, 'count');
+    equal(grows.atCall[0].value, 2147483647 as i64);
+  });
+
   test("a class's rules of use, written as clauses, are checked at each call", async () => {
     let verifier = await verified('protocol.zena');
     for (let skipped in verifier.skipped) {
