@@ -303,6 +303,16 @@ What the checker does of this:
   declaration's parameters stand for the method's own by position,
   which is how lowering and the verifier are to bind them.
 
+- **A class cannot implement an interface's method that has clauses
+  with a method it inherits** from a class that does not implement the
+  interface. A method takes on the clauses of the interfaces its own
+  class and that class's superclasses implement, so such a method took
+  on nothing of this interface, and a call through the interface would
+  run it unchecked (#1533). The class overrides it, and the override,
+  which may just call `super`, takes the clauses on. The same holds
+  for a `readonly` method of an interface, unless the inherited method
+  is declared `readonly` itself (`checkInheritedImplementation`).
+
 A method with overloads is passed over for now: which signature a
 clause belongs to is not recorded.
 
