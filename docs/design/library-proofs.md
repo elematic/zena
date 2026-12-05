@@ -150,8 +150,11 @@ outside this compile can extend it:
 
 - it cannot be extended at all: it is `final`, a case class, or
   `sealed` with every variant closed by these rules; or
-- it is declared in this package and no code outside the package can
-  name it: no library of the public API declares or re-exports it.
+- it is declared in this package, no code outside the package can
+  name it (no library of the public API declares or re-exports it),
+  and every class of the package that extends it is closed too. With
+  `class Base` kept private and `export class Derived extends Base`, a
+  client's subclass of `Derived` is a `Base`, so `Base` is open.
 
 Every other class is **open**, whichever package declares it. A
 function here that takes a `Box<i32>` reads members of a standard
@@ -172,8 +175,10 @@ Mixins and interfaces follow the same rule. An exported mixin is open:
 a program applies it to its own class, which can override the mixin's
 methods, so `this` in the mixin's body is any host. An exported
 interface is open, since an interface cannot be `final` or `sealed`. An
-interface that no code outside the package can name is closed: every
-class that implements it is in this compile.
+interface that no code outside the package can name is closed when
+every class that implements it is in this compile: no open interface
+extends it, and no open class implements it
+(`OpenWorld.isOpenInterface`).
 
 Some members of an open class are closed, because no subclass can
 override them:

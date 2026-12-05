@@ -153,13 +153,18 @@ say what it needs, and the client's unit checks each call against that
 A package's analysis has to know where a client's code or values can
 come in. There are three ways.
 
-**A subclass.** A client can extend a class unless the class cannot be
-extended at all (it is `final`, a case class, an extension class, or
-sealed over variants that are themselves closed), or the public edge
-does not name it. `OpenWorld.isOpenClass` answers this today.
+**A subclass.** A client's class can be a subclass of a class unless
+the class cannot be extended at all (it is `final`, a case class, an
+extension class, or sealed over variants that are themselves closed),
+or the public edge names neither it nor an extendable class of the
+package that extends it. With `class Base` kept private and
+`export class Derived extends Base`, a client's subclass of `Derived`
+is a `Base`. `OpenWorld.isOpenClass` answers this.
 
-**An implementation.** A client can implement an interface unless the
-public edge does not name it. Not built.
+**An implementation.** A client's class can implement an interface
+when the public edge names the interface or one that extends it, or
+when a class of the package that a client can extend implements it.
+`OpenWorld.isOpenInterface` answers this.
 
 **A value.** A client's value enters the package at:
 
@@ -519,10 +524,10 @@ in dependencies inside it.
 
 Each step is useful by itself. Sizes are rough guesses.
 
-1. **One object that says where a client can come in.** Extend
-   `OpenWorld` with whether a client can implement an interface, and
-   give an app an instance that answers no. One PR, a few hundred
-   lines.
+1. **One object that says where a client can come in.** `OpenWorld`
+   says whether a client's class can extend a class or implement an
+   interface. Done. An app has no `OpenWorld`, which the analyses of
+   step 2 read as "nothing is open".
 2. **Class flow in the verifier's compile.** Run `propagate.zena`
    there, with the places a client's value enters as unknown, and a
    dependency's public edge treated as the package's own is. One or
