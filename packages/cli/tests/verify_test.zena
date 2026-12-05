@@ -196,8 +196,54 @@ class Counter {
     let scratch = await Scratch.create('verify');
     try {
       await workspace(scratch);
-      // A generic function has a body only where something uses it.
-      await write(scratch.at('ws/src/generic.zena'), `export function first<T>(value: T, n: i32): i32
+      // A mixin's methods have a body only in a class that applies it.
+      await write(scratch.at('ws/src/counting.zena'), `export mixin Counting {
+  count(n: i32): i32
+    requires (n >= 0)
+    ensures (result >= 0)
+  {
+    return n;
+  }
+
+  same(n: i32): i32
+    static ensures (result == n)
+  {
+    return n;
+  }
+}
+`);
+      let zena = zenaIn(scratch, 'ws');
+
+      let result = await zena.run(['verify', 'src/counting.zena']);
+      // The `static` clause has to be proved, and it was not looked at.
+      equal(result.exitCode, 1, described(result));
+      isTrue(
+        result.stdout.contains("src/counting.zena:10:5: 'static ensures (result == n)' is not verified"),
+        described(result),
+      );
+      // The unmarked ones are counted, and listed with `--verbose`.
+      isFalse(result.stdout.contains("'ensures (result >= 0)'"), described(result));
+      isTrue(
+        result.stdout.contains('2 clauses in 1 file: 0 proved, 1 fault, 1 not proved'),
+        described(result),
+      );
+      let verbose = await zena.run(['verify', '--verbose', 'src/counting.zena']);
+      isTrue(
+        verbose.stdout.contains("src/counting.zena:4:5: 'ensures (result >= 0)' is not verified"),
+        described(verbose),
+      );
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('verifies a generic function at a stand-in for its type parameter', async (ctx) => {
+    let scratch = await Scratch.create('verify');
+    try {
+      await workspace(scratch);
+      await write(scratch.at('ws/src/generic.zena'), `export class Shape {}
+
+export function first<T>(value: T, n: i32): i32
   requires (n >= 0)
   ensures (result >= 0)
 {
@@ -209,26 +255,30 @@ export function second<T>(value: T, n: i32): i32
 {
   return n;
 }
+
+export function third<T>(value: T, n: i32): i32
+  static ensures (result == n)
+{
+  if (value is Shape) {
+    return n;
+  }
+  return n;
+}
 `);
       let zena = zenaIn(scratch, 'ws');
 
-      let result = await zena.run(['verify', 'src/generic.zena']);
-      // The `static` clause has to be proved, and it was not looked at.
+      let result = await zena.run(['verify', '--verbose', 'src/generic.zena']);
+      // `first` and `second` are proved for every class a client passes.
+      // A test against a class depends on the class, so `third` is not
+      // verified yet, and its `static` clause is a fault.
       equal(result.exitCode, 1, described(result));
       isTrue(
-        result.stdout.contains("src/generic.zena:9:3: 'static ensures (result == n)' is not verified"),
+        result.stdout.contains("src/generic.zena:17:3: 'static ensures (result == n)' is not verified"),
         described(result),
       );
-      // The unmarked ones are counted, and listed with `--verbose`.
-      isFalse(result.stdout.contains("'ensures (result >= 0)'"), described(result));
       isTrue(
-        result.stdout.contains('2 clauses in 1 file: 0 proved, 1 fault, 1 not proved'),
+        result.stdout.contains('3 clauses in 1 file: 2 proved, 1 fault'),
         described(result),
-      );
-      let verbose = await zena.run(['verify', '--verbose', 'src/generic.zena']);
-      isTrue(
-        verbose.stdout.contains("src/generic.zena:3:3: 'ensures (result >= 0)' is not verified"),
-        described(verbose),
       );
     } finally {
       await scratch.remove();

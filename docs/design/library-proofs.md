@@ -9,12 +9,20 @@ calls of class methods, `hashCode` among them (`IrSources.calls`),
 an interface (`IrSources.typeTests`) are recorded. A record's field
 read and a call through an interface lower alike in every program,
 and are recorded so the verifier knows the field and the member
-(`IrSources.recordReads`, `IrSources.interfaceCalls`). The operations on a type
-parameter are not recorded, and stand-in type arguments are not
-built, so the ZIR the verifier reads
-(`compileForVerification`, [ir.md](./ir.md) §4.2) still depends on the
-program in those ways. Of reachability summaries, the part #1312 made
-is built.
+(`IrSources.recordReads`, `IrSources.interfaceCalls`). An override
+checks the clauses it takes on, and a non-generic method without a body
+arrives as a body made only of its clauses
+([Clauses without a body](#clauses-without-a-body)). Stand-in type
+arguments are built for a parameter with no bound or bound by an open
+class: the public API's generic functions and classes are lowered at
+them, with `==`, type tests against an interface, the bound's members,
+and `hash` and string conversion through a bound that declares them
+recorded on the stand-in. A body that does any other operation on a
+value of its type parameter is not handed to the verifier. Interface
+stand-ins, generic methods, and the template check for generic
+functions are not built, so a proof of a body at a stand-in does not
+yet rest on evidence that a program lowers it alike. Of reachability
+summaries, the part #1312 made is built.
 
 A package's author should be able to run `zena verify` once and have
 its proofs hold in every program that uses the package, so that the
@@ -124,8 +132,10 @@ Some declarations with source bodies are not lowered yet, and a
 compile's caller reports them as not verified (it gets each target's
 `LibraryCheck`, whose program holds every declaration):
 
-- a generic function or class, which waits for stand-in type
-  arguments ([Stand-in type arguments](#stand-in-type-arguments));
+- a generic function or class with a parameter that has no stand-in
+  yet, a generic method, and a generic body that does an operation on
+  its type parameter that is not recorded yet
+  ([Stand-in type arguments](#stand-in-type-arguments));
 - a mixin's methods, which need a host class to be applied to. A
   stand-in host, a class that applies the mixin and nothing else, would
   root them, as a stand-in argument roots a generic;
@@ -222,10 +232,11 @@ it is.
 | -------------------------------------------------------------------------------------- | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | read or write an open member of a value of an open class                               | `IrMemberSite`                                  | the field, or a call of an accessor a subclass declares, known by the member's declaration                |
 | call an open method of a value of an open class, or a method through an open interface | `IrCallSite`; `IrInterfaceCallSite`             | a call known by the clauses and the write bound (`readonly`) of the declaration the call names            |
-| `==` or `hashCode` on a value of an open class or of type `T`                          | `IrEqualitySite`, `IrCallSite`; not yet for `T` | a call of the `operator ==` or `hashCode` of the value's class, or identity when that class declares none |
-| `is` and `as` against an interface, or involving `T`                                   | `IrTypeTestSite`; not yet for `T`               | a test of the value's class                                                                               |
+| `==` or `hashCode` on a value of an open class or of type `T`                          | `IrEqualitySite`, `IrCallSite`                  | a call of the `operator ==` or `hashCode` of the value's class, or identity when that class declares none |
+| `is` and `as` against an interface, or involving `T`                                   | `IrTypeTestSite`; for `T`, against an interface | a test of the value's class                                                                               |
 | read a field of a record through a wider record type                                   | `IrRecordReadSite`, though lowered alike        | the field's value                                                                                         |
-| `toString`, a template literal or `match` on a value of type `T`                       | not yet                                         | as its declaration says, or nothing known                                                                 |
+| a template literal on a value of type `T`                                              | `IrCallSite` of the bound's `:toString`         | as its declaration says                                                                                   |
+| `match`, or `is` and `as` against a class, on a value of type `T`                      | not yet                                         | nothing known                                                                                             |
 
 Each operation's meaning is written once, in [ir.md](./ir.md), when it
 is built, with the ways a program can lower it; the verifier's reading
@@ -420,6 +431,48 @@ any other. It takes the place of the symbolic type table in
 representatives"): lowering always runs on a whole compile, here one
 rooted at the package's public API.
 
+**Declaring one.** Reachability declares the stand-ins before it
+registers the program's classes (`ReachabilityAnalysis.#declareStandIns`),
+one for each type parameter of a generic class or function of the
+compile's own libraries. A stand-in is an abstract class named
+`T$standIn`, whose declaration the compile writes: an empty
+`ClassDeclaration` with ids from a range of its own, registered with
+the generic's library like that library's classes, though the library
+does not declare it, so `OpenWorld` counts it open. It extends its
+parameter's class bound, with the generic's parameters replaced by
+their stand-ins, so `T extends Node<T>` gets one that extends
+`Node<T$standIn>`. A parameter bound by a closed class gets none, since
+every class a client can pass is one the compile has; one bound by an
+interface waits for interface stand-ins. A generic with a parameter
+that has none is not rooted. The public API's generic functions and
+classes are rooted at their stand-ins (`#rootGenericFunction`,
+`#rootClass`), and `WasmModule.standIns` lists them for lowering.
+Generic methods are not rooted yet.
+
+**The operations on `T`.** A stand-in is an open class with no members
+of its own, so lowering records most operations on a value of type `T`
+as the open operations above: `==` as an `IrEqualitySite` of the
+stand-in, a type test or cast against an interface as an
+`IrTypeTestSite`, a method or accessor of the bound as an `IrCallSite`
+or `IrMemberSite`, and `hash` and string conversion as calls of the
+bound's `hashCode` and `:toString`. The rest are decided by the class a
+program passes, and are not recorded yet:
+
+- a type test, pattern or cast against a class, whose answer a program
+  may know from its argument's class;
+- `match` on `T`;
+- `hash` where the bound declares no `hashCode`, which lowers only for
+  a class that has one, and string conversion where it declares no
+  `:toString`, which for a class without one is the class's name;
+- the constructs template mode abandons for the same reason
+  (`FunctionLowerer.#typeArgumentDependence`).
+
+A body lowered at a stand-in that reaches one of these is not handed to
+the verifier (`StandInAbandon`), so it waits for the operation's
+record, as every generic body did before stand-ins. Its clauses are
+reported as not verified, as those of any function with no body in
+the compile are (`clausesWithoutBody`).
+
 ### Soundness
 
 A proof of a body in the library compile holds in a program `P` when
@@ -511,8 +564,9 @@ Two tracks that do not depend on each other:
       reads and writes come first, since `deposit` needs them (built);
       then calls, for their write bound, with the clauses of
       declarations without a body and inherited clauses (after #929).
-   3. Stand-in type arguments, and the template check extended to
-      generic functions.
+   3. Stand-in type arguments (class stand-ins built), the remaining
+      operations on `T` recorded, interface stand-ins, generic methods,
+      and the template check extended to generic functions.
 2. **Reachability.**
    1. Summaries as [template-zir.md](./template-zir.md) designs them,
       gated on byte-identical modules, measured on an idle machine.
@@ -579,7 +633,8 @@ It costs a pass over every body in every build.
   target, so a package is verified for a target. Which targets
   `zena verify` checks by default is open.
 - **F-bounded parameters.** A stand-in for `T extends Comparable<T>`
-  has to implement `Comparable` of itself.
+  has to implement `Comparable` of itself. One bound by a class,
+  `T extends Node<T>`, extends `Node` of itself, which is built.
 - **Host functions.** An `@external` function's body is the host's, so
   the verifier knows it only by its declaration. A verified mark has to
   say what it assumed of the host.
