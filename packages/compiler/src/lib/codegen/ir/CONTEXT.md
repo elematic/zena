@@ -151,6 +151,22 @@ parameter.
   that kind, the kind the paragraph on templates above describes,
   needs one of the two here as well.
 
+- **Type propagation has a second reader, which needs the whole set.**
+  `propagate.zena` also runs in the verifier's compile, as class flow
+  (`ClassFlow`, `ClassFlowSink`; docs/design/type-propagation.md, "In
+  the verifier's compile"). The build acts on a `call_ref` with exactly
+  one callee; class flow's reader takes every callee, so a set that
+  misses one is a wrong answer and not a missed rewrite. In a compile
+  of libraries the client is outside (`../client-edge.zena`,
+  `Propagation.client`): a new way for a value to reach a node, or for
+  code to run, has to be given to the client too. The cases so far are
+  listed in the design document, and `class-flow_test.zena` has a test
+  for most. The model is not complete: `ClassFlow.calleesOf` answers
+  nothing in a compile of libraries, or where a flow was lost
+  (`isRelied`), and only `modelledCalleesOf` says what the model has.
+  Do not turn that off without a review that finds no client the model
+  leaves out.
+
 - **SSA via block params, not phis.** The environment maps each
   variable symbol to its current value id; joins introduce block
   parameters for variables assigned in the joined regions; loop headers

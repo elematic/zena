@@ -10,6 +10,7 @@ import {
   WasmModule, WasmFunction, WasmSignature, WasmExport, WasmGlobal, WasmStruct, VTableInit, WasmArray, StringLiteralLocation,
 } from './wasm-module.zena';
 import { ByteBuffer, growable } from 'zena:core';
+import { HashMap } from 'zena:collections';
 import { ReachabilityAnalysis } from './reachability/analysis.zena';
 import { LibraryRoots, OpenWorld } from './open-world.zena';
 import { rowInstantiationCounts, rowInstantiationReport } from './row-stats.zena';
@@ -41,7 +42,10 @@ import { WasmEmitter, ImportItem } from './wasm-emitter.zena';
 import { performance, nowMs } from '../time.zena';
 import { TemplateStats } from './template-stats.zena';
 import { DiscoveryCounts, censusReport } from './ir/census.zena';
-import { propagationReport, runPropagationDevirt } from './ir/propagate.zena';
+import {
+  ClassFlowSink, KeptBodies, classFlowOf, propagationReport, runPropagationDevirt,
+} from './ir/propagate.zena';
+import { ClientEdge } from './client-edge.zena';
 import { dirName, normalizePath } from '../module-resolver.zena';
 import { lowerFunction, lowerWithTemplates } from './ir/lowering.zena';
 import { StandInAbandon } from './ir/lowering-context.zena';
@@ -453,7 +457,17 @@ export final class ModuleGenerator {
     wasm.debugContracts = this.debugContracts;
     wasm.importedStringConstants = this.importedStringConstants;
     let sink = this.loweredBodySink;
-    wasm.loweredBodySink = sink;
+    // A sink that wants class flow gets it over the bodies it received,
+    // which carry the records of what a client's class could change
+    // (`IrBody.sources`): lowering hands the sink a copy and keeps none.
+    var kept: KeptBodies | null = null;
+    if (sink != null) {
+      let wantsClassFlow = sink is ClassFlowSink;
+      if (wantsClassFlow) {
+        kept = new KeptBodies(sink);
+      }
+    }
+    wasm.loweredBodySink = kept ?? sink;
     wasm.lowersEveryClause = sink != null;
     let libraryRoots = this.libraryRoots;
     if (libraryRoots != null) {
@@ -787,6 +801,12 @@ export final class ModuleGenerator {
     var zirBlocksRemoved = 0;
     var zirDceRemoved = 0;
     let bodies = new Array<IrBody>();
+    // In the verifier's compile, per function: whether the body kept
+    // here has the instructions of the one the sink received.
+    let sinkBodiesAreExact = new GrowableArray<boolean>();
+    // The libraries with a body lowering abandoned at a stand-in: code
+    // of theirs runs in a program that the compile has no body for.
+    let abandonedIn = new HashMap<String, String>();
     let templateStats = if (this.zirStats) new TemplateStats() else null;
     let discovered = if (this.zirStats) new DiscoveryCounts(wasm) else null;
     // A body made from a template has no `sources`, so the verifier's
@@ -801,13 +821,26 @@ export final class ModuleGenerator {
       let tLowerStart = if (templateStats != null) nowMs() else 0.0;
       if (sink != null) {
         // Lowering hands the sink its copy, unless the body is lowered
-        // at a stand-in and abandoned (`StandInAbandon`).
+        // at a stand-in and abandoned (`StandInAbandon`). The bodies are
+        // kept for class flow, an abandoned one as a function with no
+        // body, which the analysis reads as code it cannot see.
         try {
-          lowerFunction(wasm, wasmFunc);
+          let lowered = lowerFunction(wasm, wasmFunc);
+          // A `gen` or `async` function's body is the state machine the
+          // split made, which is what the rest of the module calls. The
+          // sink received the body from before the split.
+          let isSplit = wasmFunc.isGeneratorRamp || wasmFunc.isGeneratorNext ||
+              wasmFunc.isAsyncRamp || wasmFunc.isAsyncStep || wasmFunc.isAsyncMainWrapper;
+          let handed = if (kept == null || isSplit) null else kept.of(wasmFunc);
+          bodies.push(handed ?? lowered);
+          sinkBodiesAreExact.push(handed != null);
         } catch (e) {
           if (!(e is StandInAbandon)) {
             throw e;
           }
+          bodies.push(new IrBody());
+          sinkBodiesAreExact.push(false);
+          abandonedIn[wasmFunc.model.sourcePath] = 'a body abandoned at a stand-in type argument';
         }
         continue;
       }
@@ -860,7 +893,31 @@ export final class ModuleGenerator {
       zirLowered += 1;
     }
     performance.end(tLower);
-    if (sink != null) { return; }
+    if (sink != null) {
+      // The verifier's compile ends here. A sink that wants class flow
+      // gets it over the bodies as lowering made them
+      // (docs/design/unit-analysis.md, "The unit analyses").
+      if (sink is ClassFlowSink) {
+        let started = nowMs();
+        let hostRoots = new Array<WasmFunction>();
+        for (let e in functionExports) {
+          hostRoots.push(e.func);
+        }
+        let world = wasm.openWorld;
+        let program = this.program;
+        let clientFor = if (libraryRoots != null && world != null) {
+          (open: HashMap<String, String>) =>
+            new ClientEdge(program, world, libraryRoots, wasm, bodies, open)
+        } else {
+          null
+        };
+        let flow = classFlowOf(wasm, bodies, hostRoots, clientFor, abandonedIn,
+            sinkBodiesAreExact);
+        flow.elapsedMs = nowMs() - started;
+        sink.receiveClassFlow(flow);
+      }
+      return;
+    }
     if (templateStats != null) {
       for (let line in templateStats.report()) {
         console.log(line);

@@ -1,0 +1,466 @@
+/**
+ * What code outside a compile of libraries can call, read and assign by
+ * name: the edge class flow treats as a client's
+ * (docs/design/unit-analysis.md, "Where a client comes in").
+ */
+import { HashMap, HashSet } from 'zena:collections';
+import {
+  AccessorDeclaration, ClassDeclaration, FieldDefinition, FunctionDeclaration,
+  FunctionExpression, MethodDefinition, MixinDeclaration, Node, NodeId, VariableDeclaration,
+} from '../ast.zena';
+import { Program, CompilationUnit } from '../program.zena';
+import { Symbol, SymbolId } from '../scope/symbol.zena';
+import { memberKeyOf } from '../semantic-model.zena';
+import { ClassType, Type } from '../types.zena';
+import { IrBody } from './ir/ir.zena';
+import { collectValueExports } from './lookup.zena';
+import { LibraryRoots, OpenWorld } from './open-world.zena';
+import { allClassMembers } from './type-mapping.zena';
+import { WasmFunction, WasmModule } from './wasm-module.zena';
+
+/**
+ * The functions and module variables that code outside the compile can
+ * name, and the libraries whose code the compile holds in full.
+ *
+ * Two kinds of code are outside. A client, which can name what a root
+ * library exports. And code of the program that the compile did not
+ * lower, which a client can run:
+ *
+ * - **Another library's.** Reachability keeps only what the compile's
+ *   own code reaches, so a dependency's other functions, constructors
+ *   and methods are missing. Such a library is not `isOwn`: its private
+ *   state is as open as its public API.
+ * - **The compile's own**, where reachability or lowering left it out:
+ *   a generic with no stand-in for a type parameter, a generic method, a
+ *   body abandoned at a stand-in, a mixin a client can apply, a member a
+ *   client reaches through a supertype it can name, a constructor its
+ *   subclass runs (`#findMissing`). A library with such code is
+ *   **incomplete** and is read as another library's is. Its unseen code
+ *   can also name what every library of the compile exports, so those
+ *   exports are open too.
+ *
+ * With `LibraryRoots.everyFunction` every function and variable of the
+ * root libraries is taken as nameable, as `zena verify <paths>` verifies
+ * each one whatever calls it.
+ *
+ * An object's members are another matter: code outside reaches those
+ * through an object it holds, which class flow follows.
+ */
+export final class ClientEdge {
+  world: OpenWorld;
+  #roots: LibraryRoots;
+  /** The function expressions of the functions code outside can call by name. */
+  #callable = new HashSet<NodeId>();
+  /**
+   * The module variables code outside the compile can read: the ones a
+   * client can name, and every variable of a library the compile does
+   * not hold in full.
+   */
+  readable = new GrowableArray<SymbolId>();
+  #readableSet = new HashSet<SymbolId>();
+  /** Those of them it can assign: the ones declared `var`. */
+  assignable = new HashSet<SymbolId>();
+  /** The compile's own libraries with code a client can run that the compile lacks. */
+  #incomplete = new HashSet<String>();
+  /** With an incomplete library: the classes any library of the compile exports. */
+  #exportedClasses = new HashSet<ClassType>();
+  /**
+   * Each incomplete library with the first piece of code found missing
+   * in it, as `path: what`, for a report.
+   */
+  incompleteBecause = new GrowableArray<String>();
+
+  /**
+   * `bodies` are the compile's bodies, one per function of `wasm` in
+   * order, empty for a function with none. `open` holds the libraries
+   * already known to be incomplete, each with what it lacks: one with a
+   * body lowering abandoned, and one class flow found a client to hold
+   * an object of with a member left out.
+   */
+  new(program: Program, this.world, roots: LibraryRoots, wasm: WasmModule,
+      bodies: GrowableArray<IrBody>, open: HashMap<String, String>) : #roots = roots {
+    for (let {key, value} in open) {
+      if (roots.isOwn(key)) {
+        this.#incomplete.add(key);
+        this.incompleteBecause.push(`${key}: ${value}`);
+      }
+    }
+    // What a client can name, to look for the code of it the compile
+    // lacks; and again when a library turns out to lack some, since its
+    // unseen code names more.
+    this.#collectNames(program);
+    let known = this.#incomplete.size;
+    this.#findMissing(program, wasm, bodies);
+    if (this.#incomplete.size > known || known > 0) {
+      this.#collectNames(program);
+    }
+  }
+
+  /** Notes what code outside can name in each library (see the class comment). */
+  #collectNames(program: Program): void {
+    let roots = this.#roots;
+    let hasIncomplete = this.#incomplete.size > 0;
+    for (let unit in program.units) {
+      let path = unit.ast.path;
+      if (!this.isOwn(path) || (roots.has(path) && roots.everyFunction)) {
+        // Every declaration: a client can run the library's code that
+        // the compile did not reach, which names all of them.
+        for (let {key, value} in unit.model.globalDeclarations) {
+          this.#note(unit, key, value);
+        }
+        continue;
+      }
+      if (!roots.has(path) && !hasIncomplete) {
+        // A library the package keeps to itself. What a root library
+        // re-exports from it is found from the root library.
+        continue;
+      }
+      let exports = new HashMap<String, Symbol>();
+      collectValueExports(program, unit, exports);
+      for (let {value} in exports) {
+        let target = value.resolveTarget();
+        if (let (true, declaring) = program.unitsByPath.get(target.modulePath)) {
+          if (let (true, declaration) = declaring.model.globalDeclarations.get(target.id)) {
+            this.#note(declaring, target.id, declaration);
+          }
+        }
+      }
+      if (hasIncomplete) {
+        for (let {value} in unit.model.exportTypes) {
+          if (value is ClassType) {
+            this.#exportedClasses.add(value.canonical());
+          }
+        }
+      }
+    }
+  }
+
+  #note(unit: CompilationUnit, id: SymbolId, declaration: Node): void {
+    if (declaration is FunctionDeclaration) {
+      // The model keeps one declaration of an overloaded function. The
+      // others have its name.
+      for (let statement in unit.ast.body) {
+        if (statement is FunctionDeclaration && statement.name.name == declaration.name.name) {
+          this.#callable.add(statement.func.id);
+        }
+      }
+      return;
+    }
+    if (declaration is VariableDeclaration) {
+      let value = declaration.init;
+      if (value is FunctionExpression) {
+        // `export let f = (x) => …` is a function with no variable behind it.
+        this.#callable.add(value.id);
+      }
+      if (this.#readableSet.has(id)) {
+        return;
+      }
+      this.#readableSet.add(id);
+      this.readable.push(id);
+      if (declaration.kind == 'var') {
+        this.assignable.add(id);
+      }
+    }
+  }
+
+  /**
+   * Whether some library of the compile's own is incomplete. Its unseen
+   * code can name the compile's private classes, so nothing is kept from
+   * outside by a type argument only the compile can write.
+   */
+  hasIncomplete: boolean {
+    get {
+      return this.#incomplete.size > 0;
+    }
+  }
+
+  /**
+   * Whether the compile holds every function of the library at `path`
+   * that a client can run: one of the compile's own libraries that is
+   * not incomplete.
+   */
+  isOwn(path: String): boolean {
+    return this.#roots.isOwn(path) && !this.#incomplete.has(path);
+  }
+
+  /**
+   * Whether code outside the compile can call `func` by name, with
+   * arguments of its own:
+   *
+   * - any function of a library the compile does not hold in full;
+   * - an exported function;
+   * - a member that is not private of a class a client can name, or can
+   *   extend through a subclass it can name: its subclass's object is
+   *   `this` in the class's methods.
+   *
+   * This is by name alone. A generic is called from outside only at
+   * type arguments code outside can come by, which class flow decides:
+   * a client that cannot name a class can still hold an object of it,
+   * and make a `Box` of it by inference (`Propagation.#isObtainable`).
+   */
+  isCallable(func: WasmFunction): boolean {
+    if (!this.isOwn(func.model.sourcePath)) {
+      return true;
+    }
+    let owner = func.classType;
+    if (owner == null) {
+      let node = func.node;
+      return node != null && this.#callable.has(node.id);
+    }
+    let declaration = owner.canonical();
+    if (!this.isOwn(declaration.sourcePath)) {
+      return true;
+    }
+    let name = func.methodName;
+    if (name != null && isPrivateMember(name)) {
+      return false;
+    }
+    return this.world.canName(declaration) || this.world.isOpenClass(declaration) ||
+        this.#exportedClasses.has(declaration);
+  }
+
+  /**
+   * Whether `func` is the constructor of a class a client can extend.
+   * A client's subclass runs the constructor's code on its own object,
+   * through phases the compile may not hold, so the object the
+   * constructor makes stands for the subclass's too.
+   */
+  isOpenConstructor(func: WasmFunction): boolean {
+    let owner = func.classType;
+    let name = func.methodName;
+    return owner != null && name != null && isConstructorName(name) &&
+        this.world.isOpenClass(owner.canonical());
+  }
+
+  /**
+   * Marks the compile's own libraries that have code a client can run
+   * and the compile has no body for (see the class comment). The check
+   * is by declaration: a function or member's body is in the compile
+   * when some function made from its node has one, at stand-ins for
+   * every type argument when it is generic.
+   */
+  #findMissing(program: Program, wasm: WasmModule, bodies: GrowableArray<IrBody>): void {
+    // The declarations with a body that holds for every client: not one
+    // made for type arguments the compile's own code chose.
+    let present = new HashSet<NodeId>();
+    // The constructors with the phases a subclass's constructor runs.
+    let presentPhases = new HashSet<NodeId>();
+    // The classes with a synthesized constructor's phases.
+    let synthesizedPhases = new HashSet<ClassType>();
+    for (var index = 0; index < wasm.functions.length; index += 1) {
+      let func = wasm.functions[index];
+      if (bodies[index].blocks.length == 0 || !isOpenInstance(func)) {
+        continue;
+      }
+      let node = func.node;
+      let name = func.methodName;
+      // A subclass's constructor runs the phases. Where the compile has
+      // no subclass it has only the constructor itself, which runs the
+      // same code on an object it makes; class flow reads that object
+      // as one a client's subclass may have made (`isOpenConstructor`).
+      let isPhase = name != null && (name.startsWith('<ctor-init>') ||
+          name.startsWith('<ctor-body>') || isConstructorName(name));
+      if (node != null) {
+        present.add(node.id);
+        if (isPhase) {
+          presentPhases.add(node.id);
+        }
+      } else if (isPhase) {
+        let owner = func.classType;
+        if (owner != null) {
+          synthesizedPhases.add(owner.canonical());
+        }
+      }
+    }
+    // The classes whose members a client can reach: one it can name or
+    // extend, one that implements an interface it can use, and every
+    // class such a class extends, whose members it inherits.
+    let reachable = new HashSet<ClassType>();
+    for (let unit in program.units) {
+      for (let statement in unit.ast.body) {
+        if (!(statement is ClassDeclaration)) {
+          continue;
+        }
+        let declared = unit.model.getNodeType(statement);
+        if (!(declared is ClassType)) {
+          continue;
+        }
+        let declaration = declared.canonical();
+        if (!this.#isReached(declaration)) {
+          continue;
+        }
+        var ancestor: ClassType | null = declaration;
+        while (ancestor != null) {
+          reachable.add(ancestor.canonical());
+          ancestor = ancestor.superType;
+        }
+      }
+    }
+    for (let unit in program.units) {
+      let path = unit.ast.path;
+      if (!this.#roots.isOwn(path) || this.#incomplete.has(path)) {
+        continue;
+      }
+      let lacking = this.#lacksCode(unit, present, presentPhases, synthesizedPhases, reachable);
+      if (lacking != null) {
+        this.#incomplete.add(path);
+        this.incompleteBecause.push(`${path}: ${lacking}`);
+      }
+    }
+  }
+
+  /** Whether a client can name or extend `declaration`, or use it through an interface. */
+  #isReached(declaration: ClassType): boolean {
+    if (this.world.canName(declaration) || this.world.isOpenClass(declaration)) {
+      return true;
+    }
+    var owner: ClassType | null = declaration;
+    while (owner != null) {
+      for (let implemented in owner.implementsList) {
+        if (this.world.isOpenInterface(implemented)) {
+          return true;
+        }
+      }
+      owner = owner.superType;
+    }
+    return false;
+  }
+
+  #lacksCode(
+    unit: CompilationUnit,
+    present: HashSet<NodeId>,
+    presentPhases: HashSet<NodeId>,
+    synthesizedPhases: HashSet<ClassType>,
+    reachable: HashSet<ClassType>,
+  ): String | null {
+    for (let statement in unit.ast.body) {
+      if (statement is MixinDeclaration) {
+        // A client's class that applies the mixin runs its methods. The
+        // compile has them for its own applications alone.
+        return `the mixin '${statement.name.name}'`;
+      }
+      // A function a client can call by name, from whichever library a
+      // root library exports it.
+      if (statement is FunctionDeclaration) {
+        if (this.#callable.has(statement.func.id) && !present.has(statement.func.id)) {
+          return `the function '${statement.name.name}'`;
+        }
+        continue;
+      }
+      if (statement is VariableDeclaration) {
+        let value = statement.init;
+        if (value is FunctionExpression && this.#callable.has(value.id) &&
+            !present.has(value.id)) {
+          return 'a function a variable holds';
+        }
+        continue;
+      }
+      if (!(statement is ClassDeclaration)) {
+        continue;
+      }
+      let declared = unit.model.getNodeType(statement);
+      if (!(declared is ClassType)) {
+        continue;
+      }
+      let declaration = declared.canonical();
+      if (!reachable.has(declaration)) {
+        continue;
+      }
+      let isOpen = this.world.isOpenClass(declaration);
+      let className = statement.name.name;
+      var declaresConstructor = false;
+      var initializesFields = false;
+      for (let member in allClassMembers(statement.body)) {
+        if (member is FieldDefinition) {
+          if (member.value != null && !member.isStatic) {
+            initializesFields = true;
+          }
+          continue;
+        }
+        if (member is AccessorDeclaration) {
+          if (!present.has(member.id) && !isPrivateName(unit, member.name)) {
+            return `an accessor of '${className}'`;
+          }
+          continue;
+        }
+        if (!(member is MethodDefinition)) {
+          continue;
+        }
+        if (member.isConstructor) {
+          declaresConstructor = true;
+          // A client's subclass runs the constructor's phases on its
+          // own object. A client that only makes the class runs the
+          // constructor itself.
+          if (isOpen) {
+            if (!presentPhases.has(member.id)) {
+              return `a constructor of '${className}', as a subclass runs it`;
+            }
+          } else if (!statement.isAbstract && !present.has(member.id)) {
+            return `a constructor of '${className}'`;
+          }
+          continue;
+        }
+        if (member.body == null || isPrivateName(unit, member.name)) {
+          continue;
+        }
+        let memberName = memberKeyOf(unit.model, member.name);
+        let ownParameters = member.typeParameters;
+        if (ownParameters != null && ownParameters.length > 0) {
+          // A generic method is made only at the type arguments the
+          // compile's own code calls it with.
+          return `the generic method '${className}.${memberName}'`;
+        }
+        if (!present.has(member.id)) {
+          return `the method '${className}.${memberName}'`;
+        }
+      }
+      // With no constructor declared, the one the compiler writes runs
+      // the fields' initializers, and nothing when there are none.
+      if (isOpen && !declaresConstructor && initializesFields &&
+          !synthesizedPhases.has(declaration)) {
+        return `the field initializers of '${className}', as a subclass runs them`;
+      }
+    }
+    return null;
+  }
+}
+
+/** Whether `name` is a `#` member's: a method's name, or an accessor's (`get##count`). */
+export function isPrivateMember(name: String): boolean {
+  return name.startsWith('#') || name.startsWith('get##') || name.startsWith('set##');
+}
+
+/** Whether `name` is a constructor's: the unnamed one's, or a named one's (`<constructor>.with`). */
+function isConstructorName(name: String): boolean {
+  return name == '<constructor>' || name.startsWith('<constructor>.');
+}
+
+/** Whether a member of a class of `unit`, named by the node `name`, is a `#` member. */
+function isPrivateName(unit: CompilationUnit, name: Node): boolean {
+  return memberKeyOf(unit.model, name).startsWith('#');
+}
+
+/**
+ * Whether `func` is one a client's own classes run through: not a
+ * generic's body made for type arguments the compile chose. A generic's
+ * body holds for every client only at stand-ins for all its type
+ * arguments (library-proofs.md, "Stand-in type arguments").
+ */
+function isOpenInstance(func: WasmFunction): boolean {
+  if (!areStandIns(func.typeArguments)) {
+    return false;
+  }
+  let owner = func.classType;
+  return owner == null || areStandIns(owner.typeArguments);
+}
+
+function areStandIns(types: Array<Type> | null): boolean {
+  if (types != null) {
+    for (let type in types) {
+      if (!(type is ClassType && type.name.endsWith('$standIn'))) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
