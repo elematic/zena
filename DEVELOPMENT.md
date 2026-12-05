@@ -122,7 +122,7 @@ matches one of these:
 - **A script's output missing after a cache restore.** A script fails
   because a file another script declares as its output is not there,
   although that script's result was restored from Zebra's cache: for
-  example `zenafx:test` reporting `out/widgets.wasm is missing`. Rerun
+  example `zenafx:test` reporting `out/cards.wasm is missing`. Rerun
   when the change touches none of the missing file's inputs.
 
 `WARNING: recompiling … deserialization failed` is not a failure: a

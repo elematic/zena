@@ -1423,7 +1423,7 @@ from before and after the change:
 | -------------------------------------- | --------: | --------: |
 | the compiler, `-O1`                    | 2,031,487 | 1,943,518 |
 | the compiler, `-O2`                    | 2,042,259 | 2,012,800 |
-| `examples/zenafx/widgets` component    |    53,634 |    32,014 |
+| `examples/zenafx/cards` component      |    53,634 |    32,014 |
 | `test-files/component/print.zena`      |     7,968 |     7,907 |
 | `test-files/component/async-noop.zena` |     4,770 |     4,770 |
 

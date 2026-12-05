@@ -6,7 +6,7 @@
   binds its `zenafx:host` imports and shows the window it draws. Text, flexbox
   layout, painting and the window are real ([Host primitives](#host-primitives)),
   and so is the retained tree: templates, holes, slots and one box per view,
-  driven by `examples/zenafx/counter/` and `examples/zenafx/widgets/`.
+  driven by `examples/zenafx/counter/` and `examples/zenafx/cards/`.
   [Implementation status of the protocol](#implementation-status-of-the-protocol)
   says which parts of [The scene protocol](#the-scene-protocol) are built.
   The host holds the node tree, and
@@ -2179,7 +2179,7 @@ thrashing cannot be expressed.
 ### Implementation status of the protocol
 
 `render`, `content`, `root` and `ready` are built, with the `node` resource and
-one-box-per-view. `examples/zenafx/counter/` and `examples/zenafx/widgets/`
+one-box-per-view. `examples/zenafx/counter/` and `examples/zenafx/cards/`
 drive them.
 
 `create-node`, `set-slot`, `apply`, and the state resources are designed and
@@ -2639,7 +2639,7 @@ The work, in the order it was done. Step 6 is done for one component.
 7. ~~**Host: the scene.**~~ `ui/scene.rs`: the node arena, templates and their
    holes, slots and their content, the walk that builds the flat list the solve
    takes, and the walk that builds the display list.
-8. ~~**The application.**~~ `examples/zenafx/widgets/` and
+8. ~~**The application.**~~ `examples/zenafx/cards/` and
    `examples/zenafx/counter/`, with their worlds.
 9. ~~**Build wiring.**~~ Two separate mechanisms have to be set up, and
    confusing them is the likely first stumble. A Zena `import {...} from
@@ -2655,9 +2655,9 @@ The work, in the order it was done. Step 6 is done for one component.
    Then:
 
    ```bash
-   zena build examples/zenafx/widgets/main.zena -o widgets.wasm \
-       --target component --wit examples/zenafx/widgets.wit --world app
-   zfx --app widgets.wasm
+   zena build examples/zenafx/cards/main.zena -o cards.wasm \
+       --target component --wit examples/zenafx/cards.wit --world app
+   zfx --app cards.wasm
    ```
 
    The world document can `import zenafx:host/scene@0.1.0` by name without the
@@ -2670,7 +2670,7 @@ The work, in the order it was done. Step 6 is done for one component.
 The world the application is checked against:
 
 ```wit
-// examples/zenafx/widgets.wit
+// examples/zenafx/cards.wit
 package example:views@0.1.0;
 
 world app {
@@ -2681,7 +2681,7 @@ world app {
 ```
 
 The application is written against [The scene protocol](#the-scene-protocol).
-`examples/zenafx/widgets/` is the one that centres text in a window;
+`examples/zenafx/cards/` is the one that centres text in a window;
 `examples/zenafx/counter/` adds a value that changes over time. The spellings
 follow the WIT-typed module conventions the compiler already uses: a `record`
 becomes a case class, a `variant` a sealed class whose cases are named for the
@@ -2691,7 +2691,7 @@ variant and the case together, and an `option<T>` becomes `Option<T>` with
 A WIT `resource` becomes a `final class` implementing `Disposable`, which is how
 `node` reaches Zena.
 
-Milestone 1 is done: `zfx --app packages/zenafx/out/widgets.wasm` shows the
+Milestone 1 is done: `zfx --app packages/zenafx/out/cards.wasm` shows the
 window and re-centres on resize, which puts the layout solve, the measure
 callback and the demand-driven redraw all on the path. `tests/app.rs` asserts
 the component's geometry against the same numbers `ui::demo`'s tests assert, so
@@ -2751,8 +2751,8 @@ packages/zenafx/
       demo.rs                 # a scene built in Rust, for `--ui`
 examples/zenafx/
   framework.zena              # views, templates and holes over the protocol
-  widgets.wit, counter.wit, button.wit
-  widgets/                    # main, view, card, label
+  cards.wit, counter.wit, button.wit
+  cards/                      # main, card, label
   counter/
   button/
 ```

@@ -90,7 +90,7 @@ The surface is the node literal syntax (`Type [arg] { ... }`) from
 [declarative.md](./declarative.md#typed-node-block-grammar), prefixed with the
 `@ui` tag. A type identifier opens a node, named entries are its properties,
 nested node entries are its children, and `$(...)` marks reactive bindings and
-dynamic children. `examples/zenafx/widgets/card.zena` becomes:
+dynamic children. `examples/zenafx/cards/card.zena` becomes:
 
 ```zena
 build(): TemplateResult {
@@ -126,7 +126,7 @@ Four provisions of that syntax carry the weight here:
   constructor call cannot take an argument that way.
 - **Properties are named, so defaulting is ordinary record behaviour.** A node's
   `box` and `flex` have eleven fields between them and a call site usually sets
-  two. `boxOf` and `flexOf` in `examples/zenafx/widgets/view.zena` exist only to
+  two. `boxOf` and `flexOf` in `examples/zenafx/cards/view.zena` exist only to
   fill in the rest, and presence-optional fields
   ([record-presence.md](./record-presence.md)) retire them.
 

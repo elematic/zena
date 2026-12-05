@@ -109,7 +109,7 @@ self-hosted UI engine in Zena:
 ::: info Current prototype state
 In the current monorepo prototype (`packages/zenafx`), the `zfx` Rust binary
 already hosts both raw WebGPU components and retained-UI Zena components
-(`counter` and `widgets` examples) with per-instance `Linker` isolation and
+(`counter` and `cards` examples) with per-instance `Linker` isolation and
 demand-driven redraw, while temporarily delegating layout and text measurement
 to Rust crates (`taffy`, `parley`, `vello_cpu`, and `winit`). Migrating the
 scene graph, layout, and styling layers from Rust into Zena is an active part of

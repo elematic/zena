@@ -2,7 +2,7 @@
  * Runtime WebAssembly Component Model Async host for ZenaFX components in the
  * browser (and Node.js v26+).
  *
- * Loads unmodified ZenaFX `.wasm` components (`widgets.wasm`, `button.wasm`,
+ * Loads unmodified ZenaFX `.wasm` components (`cards.wasm`, `button.wasm`,
  * `counter.wasm`, `scroll.wasm`, `styles.wasm`, `terminal.wasm`, `shell.wasm`,
  * etc.), runs the ZenaFX platform component (`platform.wasm`) over the wasm32
  * `RenderEngine` (`RenderCore`), shares `CmAsyncRuntime` for the Component

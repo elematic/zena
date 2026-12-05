@@ -1,7 +1,7 @@
 # zenafx-web
 
 Prototype web runner for **ZenaFX**: runs the exact same unmodified `.wasm`
-ZenaFX application components (`widgets.wasm`, `button.wasm`, `counter.wasm`,
+ZenaFX application components (`cards.wasm`, `button.wasm`, `counter.wasm`,
 `scroll.wasm`) in a browser or Node.js v26+.
 
 ## Architecture
@@ -45,7 +45,7 @@ ZenaFX's Rust host is split into two layers:
 ```
 
 Open `http://127.0.0.1:8787` in a browser with WebAssembly GC support (Chrome,
-Firefox, Safari) to switch between `button`, `widgets`, `counter`, `scroll`, the
+Firefox, Safari) to switch between `button`, `cards`, `counter`, `scroll`, the
 built-in Rust `hello` demo, or load any local `.wasm` ZenaFX component file.
 
 ## Alignment with upcoming ZenaFX branches

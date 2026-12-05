@@ -27,7 +27,7 @@ In progress. Three pieces are built today:
 - **Guest `@ui` + style builder integration (built in `examples/zenafx/style.zena` and `examples/zenafx/ui.zena`):**
   all 12 ZenaFX examples (`button`, `counter`, `cursors`, `directives`,
   `disclosure`, `input`, `richtext`, `scroll`, `selection`, `split`, `styles`,
-  `widgets`) build with `@ui`, `Style`, `When`, `Rule`, and `Stylesheet` on top
+  `cards`) build with `@ui`, `Style`, `When`, `Rule`, and `Stylesheet` on top
   of `zenafx:host/style@0.1.0` with zero legacy `state-style` records.
 
 Remaining work: Step 2 isolated window-component functions over

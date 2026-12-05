@@ -49,7 +49,7 @@ const setStatus = (msg) => {
 
 const DEMO_URLS = {
   button: '/packages/zenafx/out/button.wasm',
-  widgets: '/packages/zenafx/out/widgets.wasm',
+  cards: '/packages/zenafx/out/cards.wasm',
   counter: '/packages/zenafx/out/counter.wasm',
   scroll: '/packages/zenafx/out/scroll.wasm',
   split: '/packages/zenafx/out/split.wasm',

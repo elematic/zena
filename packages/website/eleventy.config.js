@@ -175,7 +175,7 @@ export default async function (eleventyConfig) {
       'demos/zenafx/zenafx_web_engine.wasm',
     '../zenafx/out/platform.wasm': 'demos/zenafx/platform.wasm',
     '../zenafx/out/button.wasm': 'demos/zenafx/examples/button.wasm',
-    '../zenafx/out/widgets.wasm': 'demos/zenafx/examples/widgets.wasm',
+    '../zenafx/out/cards.wasm': 'demos/zenafx/examples/cards.wasm',
     '../zenafx/out/counter.wasm': 'demos/zenafx/examples/counter.wasm',
     '../zenafx/out/scroll.wasm': 'demos/zenafx/examples/scroll.wasm',
     '../zenafx/out/split.wasm': 'demos/zenafx/examples/split.wasm',

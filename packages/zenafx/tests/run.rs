@@ -64,15 +64,15 @@ fn ui_demo_presents_a_frame() {
 fn app_component_presents_a_frame() {
     use std::path::PathBuf;
 
-    let wasm = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("out/widgets.wasm");
+    let wasm = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("out/cards.wasm");
     assert!(
         wasm.exists(),
-        "{} is missing; build it with `./target/release/zena build ./packages/zenafx:build:widgets`",
+        "{} is missing; build it with `./target/release/zena build ./packages/zenafx:build:cards`",
         wasm.display()
     );
     assert!(
         wait_for_line(&["--app", wasm.to_str().unwrap()], "presented frame 1"),
-        "timed out waiting for the first frame from the widgets component"
+        "timed out waiting for the first frame from the cards component"
     );
 }
 
