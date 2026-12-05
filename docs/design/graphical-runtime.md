@@ -21,7 +21,7 @@ implemented via host crates from the
 
 This document covers the host: the window, the GPU, and the interfaces `zfx`
 serves. The retained-mode UI system above it — a scene graph, layout, text and
-a widget model, divided between a Zena component and Rust host primitives — is
+a view model, divided between a Zena component and Rust host primitives — is
 designed in [zenafx-ui.md](./zenafx-ui.md).
 
 ---

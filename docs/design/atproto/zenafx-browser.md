@@ -154,7 +154,7 @@ world zenafx-atproto-app {
 Separating read, embed, and write permissions keeps casual browsing safe:
 
 - **Anonymous read-only viewer (default).** Receives `repo-read` (public records and blobs via the browser's cache/Slingshot/PDS fetcher), `identity`, and `viewer-target`. Receives no `session`, no arbitrary `wasi:http`, and no local filesystem. A malicious viewer cannot steal credentials, exfiltrate private data, or post on the user's behalf.
-- **Embedded child widget (custom embeds).** A feed client component can spawn a child viewer component for an unfamiliar embedded record (for example, a poll, code snippet, or collaborative doc card inside a social feed) using ZenaFX's child-component slot (`content::child`). The host restricts the child component: it receives only `repo-read` scoped to the embedded record's DID/blobs, no `navigation` grant (so an embed cannot hijack the whole window), and a tight frame-time and memory budget.
+- **Embedded child view (custom embeds).** A feed client component can spawn a child viewer component for an unfamiliar embedded record (for example, a poll, code snippet, or collaborative doc card inside a social feed) using ZenaFX's child-component slot (`content::child`). The host restricts the child component: it receives only `repo-read` scoped to the embedded record's DID/blobs, no `navigation` grant (so an embed cannot hijack the whole window), and a tight frame-time and memory budget.
 - **Interactive app with scoped writes.** When the user clicks "Sign in" or attempts an edit, the host checks the component's requested AT Protocol OAuth scopes (such as `repo:com.example.doc.edit` or `rpc:dev.zena-lang.registry.*`), asks the user to confirm in host chrome, and binds `session` strictly limited to those scopes. The component never sees DPoP keys, refresh tokens, or raw OAuth credentials.
 
 ## Assets and blobs
@@ -175,7 +175,7 @@ Because both `packages/zenafx` and `packages/zenafx-web` run unmodified WASI 0.3
 
 ## Open questions
 
-- **Component-to-component communication for embeds.** When an embedded widget (such as a poll or payment button) completes an action, how should it notify its parent component without breaking isolation? A typed, host-mediated message or simply refreshing the underlying AT Protocol record via `subscribe-updates`?
+- **Component-to-component communication for embeds.** When an embedded view (such as a poll or payment button) completes an action, how should it notify its parent component without breaking isolation? A typed, host-mediated message or simply refreshing the underlying AT Protocol record via `subscribe-updates`?
 - **Caching and offline editing.** Should the browser's local AT Protocol cache support offline read-only browsing of previously visited repos and queued local drafts that commit once connectivity returns?
 - **Bandwidth and cold-start size in `zenafx-web`.** Native `zfx` compiles and caches `.cwasm` once; in `zenafx-web`, downloading a large Wasm component per unfamiliar Lexicon record could feel slow. Keeping viewer components small (Zena's Wasm-GC output is compact because the runtime and UI renderer live in the host) and sharing common library components across viewers will matter here.
 - **Accessibility and text selection.** Because ZenaFX renders through `zenafx-render` with no browser DOM, the host's accessibility tree and clipboard handling must expose record text and links so an AT Protocol browser works with screen readers and copy/paste.

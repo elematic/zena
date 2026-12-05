@@ -16,7 +16,7 @@ Implemented (Track A Steps A1–A3 and Track B Style Engine):
   `packages/zenafx/src/loader/platform.rs` and tested end-to-end in
   `packages/zenafx/tests/platform.rs`.
 - **Step A3 (done):** `GuestScene` (`packages/zenafx/src/loader/`) routes all
-  app and widget components through the Zena platform component into
+  app and view components through the Zena platform component into
   `RenderCore`, `packages/zenafx/build.rs` supports `--features bundled`
   embedding of `out/platform.wasm`, and `zfx --platform <FILE>` allows testing
   an upgraded platform component independently of the native binary.
@@ -25,7 +25,7 @@ Implemented (Track A Steps A1–A3 and Track B Style Engine):
 - **Track B (done):** `packages/zenafx-platform/src/style.zena` implements the
   declarative style engine from [zenafx-styles.md](./zenafx-styles.md) (built-in
   and custom properties, unified inheritance and default priority, `use-prop`,
-  `use-fact`, scoped stylesheets with widget-boundary isolation, responsive
+  `use-fact`, scoped stylesheets with view-boundary isolation, responsive
   size/scroll/index facts, and reactive `watch-condition` / `watch-property`
   streams) with zero changes required to `RenderCore` (`zenafx-render`).
 
@@ -35,7 +35,7 @@ In the prototype described in [zenafx-ui.md](./zenafx-ui.md), the Rust crate
 `packages/zenafx-render` holds both the low-level rendering primitives (`taffy`
 layout, `parley` text shaping, `vello_cpu` rasterization, hit testing,
 scrolling, selection) and the higher-level UI scene semantics (templates,
-bindings, holes, slots, detached nodes, state styles, and widget event
+bindings, holes, slots, detached nodes, state styles, and view event
 routing). Keeping all of those in the native binary couples UI features to
 native binary releases: adding a style rule engine, multi-slot projection, or
 better style caches requires shipping a new `zfx` binary.
@@ -45,18 +45,18 @@ while letting the UI layer evolve independently in WebAssembly:
 
 ```
 +------------------------------------------------------------------------+
-|  App & widget components (user-authored, loaded on the fly, any lang)  |
-|  - Own worker thread(s), widget state, signals, event handlers         |
+|  App & view components (user-authored, loaded on the fly, any lang)  |
+|  - Own worker thread(s), view state, signals, event handlers         |
 +------------------------------------------------------------------------+
                           | zenafx:platform/scene@X
                           v
 +------------------------------------------------------------------------+
 |  Platform component (Zena/Wasm, bundled with zfx, versioned/upgraded)  |
-|  - Synchronous window-thread store (never blocks on widget threads)    |
+|  - Synchronous window-thread store (never blocks on view threads)    |
 |  - Templates, holes, slots (incl. future multi-slot projection)        |
 |  - All styling: built-in & custom properties, inheritance, defaults,   |
 |    facts, stylesheets, rules, `borrow<style-node>`, caches             |
-|  - Logical event routing over slots and widget scopes                  |
+|  - Logical event routing over slots and view scopes                  |
 +------------------------------------------------------------------------+
                           | zenafx:core/render@0.1.0
                           v
@@ -73,7 +73,7 @@ while letting the UI layer evolve independently in WebAssembly:
 
 | Concern                   | Native core (`zenafx:core`)                                                                                                   | Platform component (`zenafx:platform`)                                                                                                                   |
 | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Tree topology             | Flat boxes and text runs (`set-children`)                                                                                     | Logical widget tree, templates, holes, slots, detached nodes, future multi-slot projection                                                               |
+| Tree topology             | Flat boxes and text runs (`set-children`)                                                                                     | Logical view tree, templates, holes, slots, detached nodes, future multi-slot projection                                                                 |
 | Properties and styling    | Flat resolved built-ins (`box`, `layout`, `style`, `cursor`, `focusable`, `editable`, `unselectable`)                         | Built-in and custom property definitions, inheritance, defaults, facts, stylesheets, rules, window-component predicates, style caches                    |
 | Layout, text, paint       | `taffy`, `parley`, `vello_cpu` / `vello`, clips, scrollbars                                                                   | Receives size/scroll notifications only for watched nodes                                                                                                |
 | Pointer, focus, selection | Hit testing, wheel scroll, pointer capture, caret/selection drawing, word/line selection, clipboard copy, Tab focus traversal | Logical ancestor walks across slots, `hovered`/`pressed`/`focused` propagation, listener matching (`enter`/`leave`/`intercept`/`bubble`), delivery plans |
@@ -146,7 +146,7 @@ unwatched frames inside Rust:
 
 ## Threading and locking model
 
-App and widget components run on worker thread(s) inside Wasmtime's
+App and view components run on worker thread(s) inside Wasmtime's
 `Store::run_concurrent` so timers, network fetches, and event streams never
 block the window thread (see `packages/zenafx/src/loader/mod.rs`).
 
@@ -155,7 +155,7 @@ entered only for short, synchronous, bounded calls behind an
 `Arc<Mutex<PlatformRuntime>>`, mirroring how `UiHostState` already guards
 `Arc<Mutex<Scene>>`:
 
-- When a widget component calls `node.render(...)` or `node.set-slot(...)` from
+- When a view component calls `node.render(...)` or `node.set-slot(...)` from
   its worker thread, the loader trampoline locks `PlatformRuntime`, runs the
   platform export (which updates the logical scene/style state and flushes
   `render-op`s into `RenderCore`), releases the lock, and wakes the window.
@@ -163,8 +163,8 @@ entered only for short, synchronous, bounded calls behind an
   event, it locks `PlatformRuntime` briefly, runs the synchronous platform
   hook, and proceeds with layout and paint.
 
-Because a widget component never holds the platform lock while executing its
-own code or awaiting I/O, a slow or stuck widget cannot freeze hover feedback,
+Because a view component never holds the platform lock while executing its
+own code or awaiting I/O, a slow or stuck view cannot freeze hover feedback,
 scrolling, or resizing. The same synchronous model works without modification
 in headless `cargo test` suites (no `winit` event loop) and in single-threaded
 browser execution (`packages/zenafx-web`).
@@ -195,7 +195,7 @@ such as `--platform <path>` for development and testing).
    slots, stopgap `state-style` restyling, and logical event routing. Verify
    with Wasmtime integration tests against `RenderCore`.
 3. **Step A3 (Loader switchover and cleanup):** Bundle `platform.wasm` into
-   `packages/zenafx`, switch `GuestScene` to route widget components through
+   `packages/zenafx`, switch `GuestScene` to route view components through
    the platform component into `RenderCore`, verify all existing `zfx` and
    `zenafx-web` tests pass, and retire `packages/zenafx-render/src/scene.rs`.
    The full style engine from [zenafx-styles.md](./zenafx-styles.md) is then

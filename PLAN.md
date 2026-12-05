@@ -307,7 +307,7 @@ Features that distinguish Zena from TypeScript:
   - **ZenaFX**, the retained-mode UI system above `zfx`: an application is a
     tree of components sharing one window, linked at run time rather than
     composed ahead of it, so the host binds each component's imports itself and
-    decides per instance what it reaches. The scene graph, widget model and
+    decides per instance what it reaches. The scene graph, the views and the
     scheduler are written in Zena, with layout (`taffy`), text (`parley`) and
     rasterization (`vello`) as Rust host primitives behind WIT. Design and
     milestones in [zenafx-ui.md](docs/design/zenafx-ui.md); the first milestone

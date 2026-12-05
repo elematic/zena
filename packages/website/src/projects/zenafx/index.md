@@ -19,7 +19,7 @@ operating system.
 
 ## Isolation and the shared scene graph
 
-In ZenaFX, an application—or an individual widget, panel, or embedded
+In ZenaFX, an application—or an individual view, panel, or embedded
 micro-app—is a WebAssembly component instantiated with its own linear memories,
 GC heap, and WIT capability table. Components never share memory and cannot
 read or mutate nodes owned by sibling components.
@@ -43,60 +43,51 @@ shaders alongside retained UI subtrees.
 
 ## Authoring components
 
-In ZenaFX's current guest library (`examples/zenafx`), a widget class declares
-its interior structure once as a `Template` and fills dynamic holes on each
-render. A `Card` widget, for example, shares one template across every card on
-screen while supplying its own title, accent style, and slotted child widgets:
+In ZenaFX's guest library (`packages/zenafx-ui`), a view class declares its
+interior structure once as an `@ui` node literal. The compiler extracts the
+static template, which every instance shares, and the code that fills its
+dynamic holes for each one. A `Card` view, for example, shares one template
+across every card on screen while supplying its own title and accent style, and
+has a slot for child views:
 
 ```zena
-import {Color, Align} from 'zenafx:ui/style';
 import {
-  Binding, BindingTarget, BindingValueContent, BindingValueTextStyle,
-} from 'zenafx:host/scene';
-import {Rendering, Widget} from './framework.zena';
-import {box, slot, text, template} from './widget.zena';
+  ui, View, Box, Text, Slot, TemplateInstance, Style, Color,
+} from 'zenafx-ui';
 
-let cardTemplate = template(
-  box({style: cardStyle, align: Align.Stretch, gap: 10.0, padding: cardPadding}, [
-    text('', titleStyle(surface)),
-    box({style: wellStyle, align: Align.Stretch, padding: wellPadding}, [slot()]),
-  ]),
-  [
-    new Binding(1 as u32, BindingTarget.Content),
-    new Binding(1 as u32, BindingTarget.Style),
-  ],
-);
-
-export class Card extends Widget {
+export class Card extends View {
   #title: String;
   #accent: Color;
-  #content: Array<Widget>;
 
-  new(title: String, accent: Color, content: Array<Widget>)
-      : #title = title, #accent = accent, #content = content, super();
+  new(title: String, accent: Color) : #title = title, #accent = accent, super() {}
 
-  build(): Rendering {
-    return new Rendering(
-      cardTemplate,
-      [
-        new BindingValueContent(this.#title),
-        new BindingValueTextStyle(titleStyle(this.#accent)),
-      ],
-      [this.#content],
-    );
+  build(): TemplateInstance {
+    return @ui Box {
+      style: cardStyle,
+
+      Text(this.#title) { style: titleStyle(this.#accent) }
+      Box {
+        style: wellStyle,
+
+        Slot {}
+      }
+    };
   }
 }
 ```
 
-`Card` places `#content` into its `slot()` without seeing any scene node IDs
-inside its children—the host projects child subtrees into the slot and sizes the
-card around them in a single layout pass.
+A parent writes a card's children inside its braces:
 
-Today templates are built with helper calls (`box`, `text`, `slot`) and manual
-breadth-first node indices (`1 as u32`) in the binding list. We may add JSX or a
-declarative builder syntax to Zena so components can write trees with inline
-bindings while the compiler extracts static templates and hole indices
-automatically.
+```zena
+Card('Third card', rust) {
+  Label('Two children', bodyStyle)
+  Label('in one slot', bodyStyle)
+}
+```
+
+`Card` says where its children go with `Slot {}` and has no field or method to
+inspect them—the host projects child subtrees into the slot and sizes the card
+around them in a single layout pass.
 
 ## Architecture: Rust host and Zena engine
 
@@ -163,4 +154,4 @@ Planned milestones include:
 → Source: [`packages/zenafx`](https://github.com/elematic/zena/tree/main/packages/zenafx) ·
 [`examples/zenafx`](https://github.com/elematic/zena/tree/main/examples/zenafx) ·
 Design: [`docs/design/zenafx-ui.md`](https://github.com/elematic/zena/blob/main/docs/design/zenafx-ui.md) ·
-[`docs/design/zenafx-widget-authoring.md`](https://github.com/elematic/zena/blob/main/docs/design/zenafx-widget-authoring.md)
+[`docs/design/zenafx-view-authoring.md`](https://github.com/elematic/zena/blob/main/docs/design/zenafx-view-authoring.md)

@@ -116,7 +116,7 @@ interface navigable {
 ```
 
 Any component may call `navigate` today, which is what makes a link
-component possible without a privileged widget. That is deliberately
+component possible without a privileged view. That is deliberately
 permissive and deliberately temporary: navigation is a capability like any
 other, and when the policy check of §6.2 exists, a component that was not
 granted it will not have the interface bound at all. A component embedded
@@ -138,7 +138,7 @@ from the same display list primitives with the host building the commands.
 
 ### A link component
 
-With `navigation` bound, a link is an ordinary widget: a slot for its label,
+With `navigation` bound, a link is an ordinary view: a slot for its label,
 a pointer handler, and one call.
 
 ```zena

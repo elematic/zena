@@ -5,7 +5,7 @@
 - **Status**: Proposed, and partly built. `zfx --app` loads a Zena component,
   binds its `zenafx:host` imports and shows the window it draws. Text, flexbox
   layout, painting and the window are real ([Host primitives](#host-primitives)),
-  and so is the retained tree: templates, holes, slots and one box per widget,
+  and so is the retained tree: templates, holes, slots and one box per view,
   driven by `examples/zenafx/counter/` and `examples/zenafx/widgets/`.
   [Implementation status of the protocol](#implementation-status-of-the-protocol)
   says which parts of [The scene protocol](#the-scene-protocol) are built.
@@ -21,11 +21,11 @@
   [State styles](#state-styles). Keys reach the listeners of the node that has
   the focus, and the host moves the focus:
   [The keyboard and the focus](#the-keyboard-and-the-focus). A text field is a
-  widget in the component, with the host drawing its caret:
-  [Text fields](#text-fields). Widget-defined events, context, style rules,
+  view in the component, with the host drawing its caret:
+  [Text fields](#text-fields). View-defined events, context, style rules,
   navigation and assets do not exist. The authoring surface in
-  [zenafx-widget-authoring.md](./zenafx-widget-authoring.md) does not exist, so a
-  widget is written by hand against the protocol.
+  [zenafx-view-authoring.md](./zenafx-view-authoring.md) does not exist, so a
+  view is written by hand against the protocol.
 - **Date**: 2026-10-02
 - **Scope**: a retained-mode UI system whose applications are trees of
   WebAssembly components linked at run time; which parts of it are written in
@@ -58,7 +58,7 @@
     - [Serialization across components](#serialization-across-components)
   - [Events and context](#events-and-context)
     - [Geometry and style types](#geometry-and-style-types)
-    - [Events: input, and what a widget reports](#events-input-and-what-a-widget-reports)
+    - [Events: input, and what a view reports](#events-input-and-what-a-view-reports)
       - [Handlers stay in the guest; registrations cross](#handlers-stay-in-the-guest-registrations-cross)
       - [Scope, not per-type bubbling](#scope-not-per-type-bubbling)
       - [Why this survives the boundary moving](#why-this-survives-the-boundary-moving)
@@ -84,7 +84,7 @@
   - [The scene protocol](#the-scene-protocol)
     - [Reasons for a retained tree](#reasons-for-a-retained-tree)
     - [Templates, nodes and bindings](#templates-nodes-and-bindings)
-    - [One box per widget](#one-box-per-widget)
+    - [One box per view](#one-box-per-view)
     - [Interior and content](#interior-and-content)
     - [Detached nodes and slot assignment](#detached-nodes-and-slot-assignment)
     - [Identity and host state](#identity-and-host-state)
@@ -121,7 +121,7 @@ link either resolves or visibly does not.
 ZenaFX is a UI system in which an application is a graph of WebAssembly
 components that share one window. Each component holds private state and
 private UI nodes: the boxes and runs of text that layout positions and paint
-draws. A widget — a button, a card, a label — occupies one node and owns what
+draws. A view — a button, a card, a label — occupies one node and owns what
 hangs beneath it. A component receives the authority to draw from whoever
 granted it, and cannot reach into another component's nodes.
 
@@ -146,8 +146,8 @@ the compositor clips it there in hardware, so many mutually untrusted components
 can share one window.
 
 The division of labour is the other half of the design. There are two trees.
-The widget tree, with each widget's state, its handlers and the order widgets
-update in, is written in Zena and lives in the component that owns the widgets.
+The view tree, with each view's state, its handlers and the order views
+update in, is written in Zena and lives in the component that owns the views.
 The node tree, with layout, text shaping, hit testing, painting and the OS event
 loop, is held by the Rust host behind one WIT interface, `zenafx:host/scene`.
 [Division of labour](#division-of-labour-between-zena-and-rust) gives the rule
@@ -156,11 +156,11 @@ that produced that split and what it costs.
 ## Terms
 
 - **Component** always means a WebAssembly component in the sense of the
-  [Component Model][component-model]. It never means a UI widget. An instance of
-  one is a running program holding any number of widget definitions and widget
+  [Component Model][component-model]. It never means a UI view. An instance of
+  one is a running program holding any number of view definitions and view
   instances, with no I/O it was not granted.
-- **Widget** is the unit of UI: private state, a template, and an update
-  function. A widget may be a component of its own or one of many inside a
+- **View** is the unit of UI: private state, a template, and an update
+  function. A view may be a component of its own or one of many inside a
   component, and [Moving the component boundary](#moving-the-component-boundary) is
   about why that choice is free.
 - **Node** is an entry in the retained tree: a box, a text run, a slot, a
@@ -168,8 +168,8 @@ that produced that split and what it costs.
 - **Node tree** is the tree of nodes for one window. The host holds it. A
   component reaches a node only through a `node` handle the host gave it, and
   the handle is its authority over that node and what is beneath it.
-- **Widget tree** is the tree of widget instances inside one component. The
-  host never sees it. It has one entry per widget, where the node tree has one
+- **View tree** is the tree of view instances inside one component. The
+  host never sees it. It has one entry per view, where the node tree has one
   per box and text run.
 - **Display list** is a flat sequence of paint commands for one frame:
   rounded quads, glyph runs, clip pushes and pops. The host builds it from the
@@ -194,7 +194,7 @@ clients to their bounds so a misbehaving one cannot draw over its neighbours.
 ZenaFX takes the bounded-view model, the parent-grants-authority rule, and the
 compositor-enforced clip.
 
-**[Lit][lit]** treats a widget as a function from state to a
+**[Lit][lit]** treats a view as a function from state to a
 [template][lit-templates], separates the template's fixed structure from its
 changing values, and sends only the changed values on update. ZenaFX takes
 that, for a reason specific to the component boundary: sending a whole tree
@@ -238,7 +238,7 @@ Unicode tables, bidi, OpenType feature application and glyph outline
 extraction, and [`parley`][parley] already has them — it composes
 [`fontique`][parley] for font enumeration and fallback,
 [`harfrust`][harfrust] for shaping and [`skrifa`][skrifa] for outlines.
-Writing that in Zena would take months and produce a worse result. A widget
+Writing that in Zena would take months and produce a worse result. A view
 tree with state, handlers and an update queue is bookkeeping with no external
 dependency, and writing it in Zena exercises the language on a real program.
 
@@ -268,11 +268,11 @@ applies the two rules to the tree itself.
 | Scroll offsets, transitions, text editing   | Rust           | have to reach the screen without entering a component               |
 | The accessibility tree                      | Rust           | derived from the node tree, sent to the OS by the host              |
 | Which component may reach which node        | Rust           | the host mints every `node` handle                                  |
-| Widget instances, props, state, lifecycle   | Zena           | application semantics; no external dependency                       |
+| View instances, props, state, lifecycle     | Zena           | application semantics; no external dependency                       |
 | Templates and which holes changed           | Zena           | the target `html` blocks lower to                                   |
-| Update order among widgets                  | Zena           | ordering policy over the widget tree                                |
+| Update order among views                    | Zena           | ordering policy over the view tree                                  |
 | Event handlers, key bindings, focus policy  | Zena           | closures and policy; the host delivers events as data               |
-| The widget library                          | Zena           | versioned with the application that uses it                         |
+| The view library                            | Zena           | versioned with the application that uses it                         |
 
 Transitions, text editing and the accessibility tree are not built. The table
 says where each goes.
@@ -288,11 +288,11 @@ says where each goes.
 
 The host holds the node tree, in `Scene` in
 [`ui/scene.rs`](../../packages/zenafx/src/ui/scene.rs). A component holds its
-widget tree. The two are different trees and neither is a copy of the other:
+view tree. The two are different trees and neither is a copy of the other:
 
-|              | Widget tree, in a component                                 | Node tree, in the host                                    |
+|              | View tree, in a component                                   | Node tree, in the host                                    |
 | ------------ | ----------------------------------------------------------- | --------------------------------------------------------- |
-| Entries      | one per widget instance                                     | one per box, text run or slot                             |
+| Entries      | one per view instance                                       | one per box, text run or slot                             |
 | Holds        | state, handlers, the template shown, each hole's last value | layout, style, rectangles, shaped text, hover, listeners  |
 | Changes when | an event or a timer runs the component's code               | a write arrives, the window resizes, or the pointer moves |
 
@@ -333,8 +333,8 @@ stays, and the interface carries it:
   applications pay for the extra component, and the host does not accumulate
   versions. This is not built, and it depends on every later version being able
   to express what an earlier one could.
-- **What changes often is already in the component.** The widget model,
-  reactivity, the widget library and key bindings are Zena, linked into the
+- **What changes often is already in the component.** The view model,
+  reactivity, the view library and key bindings are Zena, linked into the
   application and versioned with it. The web has the same split: a page ships
   its framework and not the DOM.
 - **A version is defined by tests.** "The behaviour of `@0.1`" is a claim that
@@ -348,14 +348,14 @@ adapter above, which does not exist yet.
 
 ### What the split costs
 
-One boundary lies between a widget and its pixels: the component's calls to
+One boundary lies between a view and its pixels: the component's calls to
 `zenafx:host/scene`. It has to stay cheap.
 
-A component sends the values that changed and not its tree. A widget whose
+A component sends the values that changed and not its tree. A view whose
 update changes three holes sends three values, and
 [Batching and the frame](#batching-and-the-frame) puts a frame's writes in one
-call. Building a subtree costs one `render` for each widget in it, since a
-template carries a widget's whole interior.
+call. Building a subtree costs one `render` for each view in it, since a
+template carries a view's whole interior.
 
 The host calls a component only to deliver an event a listener asked for.
 Layout, painting and hit testing make no calls, because the host has everything
@@ -392,7 +392,7 @@ nothing a component calls carries a display list.
    |  Application root  |  child's   |  Child component          |
    |  (Zena)            |  own world |  (any language)           |
    |                    +----------->|                           |
-   |  widget tree,      |            |  its own widgets,         |
+   |  view tree,      |            |  its own views,         |
    |  framework library |            |  rendered into the nodes  |
    |                    |            |  its parent handed it     |
    +--------------------+            +---------------------------+
@@ -570,7 +570,7 @@ outer call is suspended still has nothing to run.
 
 The call direction between components is therefore fixed: a parent calls into
 the child it handed a node to, and a child reaches its parent through an event
-the host delivers ([Events](#events-input-and-what-a-widget-reports)). Every
+the host delivers ([Events](#events-input-and-what-a-view-reports)). Every
 component calls the host, and the host calls a component only to start it and to
 deliver an event.
 
@@ -694,7 +694,7 @@ with no field in one affecting the other. That separation is what lets the host 
 layout solve when only colours changed, and skip re-measuring text when only a
 parent's background changed.
 
-### Events: input, and what a widget reports
+### Events: input, and what a view reports
 
 [Call direction](#call-direction-within-a-frame) fixes the call direction: parents call children, components call the
 host, and nothing calls back into a component whose activation is still on the
@@ -746,7 +746,7 @@ every descendant's. The DOM meets that need by having two event types,
 One event type can then be heard either way by different listeners, the host
 filters by scope before it calls anything, and there is no per-type table to
 remember. Scope is a degenerate predicate, so the selector algebra in
-[zenafx-widget-authoring.md](./zenafx-widget-authoring.md#selectors-as-data)
+[zenafx-view-authoring.md](./zenafx-view-authoring.md#selectors-as-data)
 could express more of it later without a second mechanism.
 
 A **phase** on the registration covers interception — a modal that swallows
@@ -757,8 +757,8 @@ registration rather than a flag on every listener that mostly wants the default.
 Two properties of the DOM model disappear rather than being decided. Propagation
 has no composed-versus-local distinction, because the scene path _is_ the
 composed path and there is no second tree. And an event type is identified by a
-WIT type rather than a string: a widget that raises one declares it in an
-interface, a widget that listens imports the same interface, and the loader
+WIT type rather than a string: a view that raises one declares it in an
+interface, a view that listens imports the same interface, and the loader
 assigns the identity when it links them. Matching is static and a misspelling is
 a compile error.
 
@@ -825,7 +825,7 @@ interface events {
   listen: func(target: node, kind: u32, in-scope: scope, at: phase);
   unlisten: func(target: node, kind: u32);
 
-  /// Raise a widget-defined event at one of this component's own nodes. The
+  /// Raise a view-defined event at one of this component's own nodes. The
   /// host queues it and dispatches after the current delivery returns.
   raise: func(source: node, kind: u32, payload: list<u8>);
 }
@@ -847,7 +847,7 @@ sequential, and an event raised while handling one is queued rather than nested.
 
 The `payload: list<u8>` is the one place this falls short of the typing described
 above, and [Open questions](#open-questions) keeps it. The candidates are a
-closed variant of built-in input events with an opaque tail for widget-defined
+closed variant of built-in input events with an opaque tail for view-defined
 ones, which keeps the common cases typed and gives up on the rest, and a
 generated interface per event type, which is fully typed and grows the world with
 every event a program declares.
@@ -903,7 +903,7 @@ resource node {
   one element type, so here each family of events whose payload has a shape of
   its own gets a method that returns a stream of that payload:
   `listen-pointer` for the five pointer kinds, and later ones for keys, for
-  the wheel and for events a widget defines. The alternative that keeps one
+  the wheel and for events a view defines. The alternative that keeps one
   `listen` is a `variant` of every payload as the stream's element. Every
   listener would then test a discriminant, and adding a family would change
   the type every listener reads.
@@ -917,7 +917,7 @@ resource node {
   happened is a record, read without a call, and only the answer is a resource.
 - **The payload is a `pointer-event` record** and the kind is an enum of `down`,
   `up`, `move`, `enter` and `leave`. This is the typed half of the closed variant
-  that the third open question describes. `raise` and widget-defined events are
+  that the third open question describes. `raise` and view-defined events are
   not built, so nothing yet needs the opaque half.
 - **A position is measured from the listening node's box.** A component
   therefore does not learn where its nodes sit in the window, which is the
@@ -1013,9 +1013,9 @@ one store.
 
 `node` and `of` are separate so that one node can follow another's state: a
 label that changes colour while its button is hovered names itself in `node`
-and position 0 in `of`. Both are positions in one template, so a widget can
+and position 0 in `of`. Both are positions in one template, so a view can
 restyle only its own interior. This is the `in-state` fact from
-[Selectors as data](./zenafx-widget-authoring.md#selectors-as-data) with the
+[Selectors as data](./zenafx-view-authoring.md#selectors-as-data) with the
 predicate fixed to "this node, or that node of the same template". The rule
 sets designed there would replace the list.
 
@@ -1157,14 +1157,14 @@ design is:
   later sibling does not cover a badge.
 - An extra box is laid out by itself after the main solve, and then placed.
 
-The anchor of an extra box is always its own node's main box, so a widget
+The anchor of an extra box is always its own node's main box, so a view
 never names a node it does not own.
 
 Two alternatives were considered for content placed outside. A node could
 declare how far it extends past its box on each side, which makes the author
 state a bound the host can find for itself. And a node could be anchored to
 any other node, as CSS anchor positioning allows, which needs a way to name a
-node in another widget.
+node in another view.
 
 Not designed: whether an extra box past the end of a scrolling box's content
 adds to how far it scrolls, moving a menu that does not fit to the other side
@@ -1324,7 +1324,7 @@ Five decisions are in that interface.
   the focus.
 - **One stream carries every key, down and up.** A listener is not added for
   one key. The handler compares `key` and passes on what it does not want,
-  so each key pressed while the focus is in a widget is an event to each key
+  so each key pressed while the focus is in a view is an event to each key
   listener on the path. The disclosure has two listeners on each summary, one
   for `Enter` and one for a space, and `tests/disclosure.rs` counts two events
   for a `Tab` it passes on. Registering for a list of keys would let the scene
@@ -1350,7 +1350,7 @@ Five decisions are in that interface.
   busy, and has a key listener on the path, delays its own `Tab`. A key that
   reaches no listener is acted on at once, on the window's thread. Acting
   first and telling the component afterwards would never wait, and would leave
-  a widget no way to keep `Tab`. There is no time limit on an answer yet, which
+  a view no way to keep `Tab`. There is no time limit on an answer yet, which
   is the budget [Open questions](#open-questions) asks for.
 - **A press moves the focus before its listeners hear it.** A listener cannot
   keep a press from moving the focus, as a DOM handler can by cancelling
@@ -1386,7 +1386,7 @@ Not built:
 
 #### Text fields
 
-A text field is a widget in the component. `examples/zenafx/input/` has one,
+A text field is a view in the component. `examples/zenafx/input/` has one,
 in Zena. The work is divided in two.
 
 **The text is the component's**, and so is what each key does to it.
@@ -1460,7 +1460,7 @@ Five decisions are in that.
   library that shapes text, has an editor of its own, and an editable text
   node could do its own editing and report its text when it changes. That
   gives every component in any language a field for nothing. It also puts a
-  widget's behaviour in the host: what Enter does, which characters a field
+  view's behaviour in the host: what Enter does, which characters a field
   accepts and how a value is formatted as it is typed would each need an
   option on the node or an event to ask the component. Here the component
   decides those in its own code.
@@ -1522,10 +1522,10 @@ component that drew it does nothing for that and is told nothing.
 `examples/zenafx/selection/` is a page of text with no code about either.
 
 This is what the host holding the tree gives for nothing. The scene has every
-text and where it was drawn, so the pointer can select across widgets, and
+text and where it was drawn, so the pointer can select across views, and
 across components once there is more than one, without any of them learning
 what the others say. A toolkit that hands the host pixels or a display list
-each frame has to build selection in every widget that wants it, which is why
+each frame has to build selection in every view that wants it, which is why
 text in most native applications cannot be selected.
 
 The selection is the one a text field uses: one for the window, kept by the
@@ -1786,7 +1786,7 @@ tractable. The first milestones use `taffy` in the host; [Tiers beyond boxes and
 
 Text is registered, not passed per frame. `register-run` shapes a string under
 a `text-style` and returns an id; the id then stands for the shaped run through
-measurement, painting and hit testing until `release-run`. A widget that changes
+measurement, painting and hit testing until `release-run`. A view that changes
 a label calls `update-run`, which reshapes in place and keeps the id.
 
 This is what keeps the per-frame display list small: a glyph run in the display
@@ -1915,7 +1915,7 @@ and its consumer, so the event streams need no new compiler work.
 The host holds the tree. A component describes what it draws once, and afterwards
 sends only the values that changed. `zenafx:host/scene` is that interface.
 
-Nothing in it names a signal, a closure, a component or a widget. A framework of
+Nothing in it names a signal, a closure, a component or a view. A framework of
 any shape has to be able to target it, and the test applied throughout is whether
 a framework that re-renders, such as lit or React in any language, can drive this
 protocol as well as one built on fine-grained subscriptions. Both write holes.
@@ -1931,12 +1931,12 @@ only.
 
 Layout is the second reason, and it was measured. A solve needs the size of a text
 run, and the run belongs to whoever owns the text. An earlier implementation gave
-every widget its own component and asked each one to measure itself. One frame of
+every view its own component and asked each one to measure itself. One frame of
 a card containing a label cost:
 
 |                           | `solve` calls | cross-component `measure` calls |
 | ------------------------- | ------------- | ------------------------------- |
-| one component per widget  | 6             | 54                              |
+| one component per view    | 6             | 54                              |
 | retained tree in the host | 0             | 0                               |
 
 Taffy queries a text leaf four or more times per solve, every component boundary
@@ -1950,9 +1950,9 @@ A resize costs nothing in the guest for the same reason.
 count stays at one; `the_entry_is_called_once` asserts the same for a component
 that is still running work.
 
-One component per widget is finer than any real deployment would be, so those
+One component per view is finer than any real deployment would be, so those
 numbers are an upper bound on what a boundary costs. What they support is putting
-a component boundary where isolation is wanted and nowhere else. Widgets that trust each other
+a component boundary where isolation is wanted and nowhere else. Views that trust each other
 compose in the language, inside one component, and
 [Moving the component boundary](#moving-the-component-boundary) is why that choice
 is free.
@@ -2023,11 +2023,11 @@ templates and one on screen has sent one.
 entry to return, because a component that keeps working never returns — see
 [Scheduling](#scheduling).
 
-### One box per widget
+### One box per view
 
 Node 0 of a template describes the node being rendered into, which is the box CSS
 would reach with `:host`. Nodes 1 and up are its interior and hang beneath it. A
-widget therefore occupies exactly one box in the tree.
+view therefore occupies exactly one box in the tree.
 
 A slot contributes no geometry. `<slot>` in shadow DOM defaults to
 `display: contents`, and a ZenaFX slot behaves the same way: layout splices what
@@ -2043,8 +2043,8 @@ whole implementation.
 
 ### Interior and content
 
-A widget's **interior** is what its own template describes. Its **content** is
-what its parent put in it. The two never mix: a widget authors its interior, is
+A view's **interior** is what its own template describes. Its **content** is
+what its parent put in it. The two never mix: a view authors its interior, is
 handed its content, and can name a node in neither of the other's.
 
 `content(slot, nodes)` gives a parent one node per child to render into. It makes
@@ -2063,7 +2063,7 @@ the only one the ownership rule permits: neither side has an id for the other's
 nodes, and the host holds both.
 
 The solve walks into content like any other subtree, so sizing a slot needs no call
-to whoever filled it. The subtree is clipped to the box the declaring widget's
+to whoever filled it. The subtree is clipped to the box the declaring view's
 layout chose, so content cannot paint outside what it was given, which is the
 compositor half of [Capabilities and isolation](#capabilities-and-isolation).
 
@@ -2094,7 +2094,7 @@ from a slot detaches it again while keeping its interior and shaped runs alive
 for as long as the guest holds the `own<node>` handle. Dropping the handle
 frees the node and its interior in the host.
 
-Passing a child widget a non-owning handle preserves the ownership rule from
+Passing a child view a non-owning handle preserves the ownership rule from
 [Interior and content](#interior-and-content): only the creator holds the
 owning handle, so a child cannot destroy a slot node its parent owns.
 
@@ -2125,7 +2125,7 @@ there is no host-side reconciliation.
 
 Keys are what React, Flutter and Solid use to decide which existing instance a
 new description refers to. Two properties keep keys out of the host protocol.
-Guest-side widget state is reached by ordinary references rather than by
+Guest-side view state is reached by ordinary references rather than by
 position in a framework tree, so recreating a node loses no state. And the host
 holds nothing on a node that it could not rebuild: a node carries its layout,
 its style, its children and a shaped text run, and the run is a cache.
@@ -2142,7 +2142,7 @@ resource scroll-view { … }  // its offset
 resource media { … }        // its decoder
 ```
 
-A guest creates a `text-field`, holds the handle for as long as that widget
+A guest creates a `text-field`, holds the handle for as long as that view
 lives, and renders a node that shows it. Rebuilding that node, rendering a
 different template, or reordering the list it sits in leaves the field's cursor
 alone, because the cursor was never in the node. Focus becomes a request naming
@@ -2179,7 +2179,7 @@ thrashing cannot be expressed.
 ### Implementation status of the protocol
 
 `render`, `content`, `root` and `ready` are built, with the `node` resource and
-one-box-per-widget. `examples/zenafx/counter/` and `examples/zenafx/widgets/`
+one-box-per-view. `examples/zenafx/counter/` and `examples/zenafx/widgets/`
 drive them.
 
 `create-node`, `set-slot`, `apply`, and the state resources are designed and
@@ -2188,29 +2188,29 @@ is what `apply` batches.
 
 ### Moving the component boundary
 
-A widget and a component are different things ([Terms](#terms)), and which widgets get their own
+A view and a component are different things ([Terms](#terms)), and which views get their own
 component is a deployment decision rather than a structural one. An application
-of three hundred widgets can be one component, one component per widget, or
+of three hundred views can be one component, one component per view, or
 anything between, and it behaves the same. That is a requirement, not an
 observation: a team should be able to develop against fine-grained components and
-ship a bundle, or promote one widget to its own component because it came from
-somewhere else, without rewriting the widgets on either side.
+ship a bundle, or promote one view to its own component because it came from
+somewhere else, without rewriting the views on either side.
 
 Four things make it hold, and each is a property of an earlier decision rather
 than new machinery:
 
 - **Nodes.** `content` gives a parent one `node` handle per child and says
-  nothing about who renders into it. A widget in the same component holds that
+  nothing about who renders into it. A view in the same component holds that
   handle exactly as a child component would, with the same clipping, so the
   authority structure does not change when the boundary moves.
 - **Context.** [Context](#context-values-that-inherit-down-the-tree) resolves against nodes in the host's tree, not against
-  components. A widget's nodes sit at the same place in that tree either way, so
+  components. A view's nodes sit at the same place in that tree either way, so
   `inherited` returns the same value.
 - **Events.** A registration is the host's either way, so a listener in the same
   component and a listener in another are reached by the same synchronous
   dispatch, in the same order, with the same latency. Fusing two components
   removes a boundary crossing and changes nothing observable. This is why
-  [Events](#events-input-and-what-a-widget-reports) dispatches rather than having
+  [Events](#events-input-and-what-a-view-reports) dispatches rather than having
   a parent poll its children: a poll is a direct in-language call on one side of
   a boundary and a host-mediated one on the other, which matches in synchrony but
   not in cost.
@@ -2220,16 +2220,16 @@ than new machinery:
 What makes all four hold is a constraint on interposition rather than a ban on
 it.
 
-**The host may interpose on any binding, including one between two widgets.**
-That is deliberate. A deployment that mixes widgets from sources which do not
+**The host may interpose on any binding, including one between two views.**
+That is deliberate. A deployment that mixes views from sources which do not
 trust each other equally needs the host between them, deciding per call what is
 allowed to pass, and [Runtime linking](#runtime-linking-and-import-interposition)'s per-instance binding is what supplies it. A policy
 that wants to mediate every userland call can have exactly that.
 
 **Keeping components unbundled is therefore itself a security choice.** Bundling
-two widgets into one component removes the host from between them: no binding is
+two views into one component removes the host from between them: no binding is
 left to mediate, the two share a memory, and nothing remains for a policy to
-check. So whether a given pair of widgets _may_ be bundled is a question for
+check. So whether a given pair of views _may_ be bundled is a question for
 policy, not for whoever is optimising the build. Within one trust domain the
 boundary is free to move; across one it is mandatory, and the separation is the
 feature rather than an overhead to remove.
@@ -2246,60 +2246,60 @@ registration and makes every delivery, so a mediator can deny a delivery or
 rewrite a payload and neither side can tell it was there, and bundling two
 components changes which boundary is crossed rather than when a handler runs.
 
-It is also why [Events](#events-input-and-what-a-widget-reports) confines the
+It is also why [Events](#events-input-and-what-a-view-reports) confines the
 deferred-push binding to return-free interfaces: the absence of a result is what
 says the caller is not waiting, so there is no synchronous expectation for
 deferral to violate.
 
 Three things still do not survive bundling.
 
-**Isolation does not**, which is the same point from the other side. Widgets in
+**Isolation does not**, which is the same point from the other side. Views in
 one component share one linear memory and one GC heap, so [Capabilities and isolation](#capabilities-and-isolation)'s guarantees hold
-between components and not inside one. A widget from a third party stays its own
+between components and not inside one. A view from a third party stays its own
 component, and that is a decision about trust rather than about performance.
 
 **The total update order does not.** [Scheduling](#scheduling)'s invariant holds either way: a parent
-widget updates before anything beneath it. The full ordering does not. Separate,
-a parent component's deepest widgets update before a child component's shallowest
+view updates before anything beneath it. The full ordering does not. Separate,
+a parent component's deepest views update before a child component's shallowest
 ones, because the parent's update is one call; bundled, a single depth-ordered
-queue interleaves them. Sibling widgets are independent by construction — neither
+queue interleaves them. Sibling views are independent by construction — neither
 is an ancestor of the other — so nothing observable should depend on which runs
-first, and a widget that does depend on it is relying on something the design
+first, and a view that does depend on it is relying on something the design
 never offered.
 
-**A widget whose public properties are not WIT-expressible cannot be split
+**A view whose public properties are not WIT-expressible cannot be split
 out at all.** The four properties above are about what stays the same when a
-boundary moves; this one is about whether it can move. A widget's inputs cross a
+boundary moves; this one is about whether it can move. A view's inputs cross a
 component boundary as WIT, so `title: String` survives extraction and a property
 whose type is a closure, or a rich Zena object with methods, does not. Nothing
-stops such a widget being written — within one component its inputs are ordinary
+stops such a view being written — within one component its inputs are ordinary
 Zena values — and nothing reports the problem until someone tries to extract it,
 at which point the fix is a change to its public interface rather than to the
 build.
 
-That makes "which widgets get their own component is a deployment decision"
-conditional rather than free. A widget meant to be extractable should say so, so
+That makes "which views get their own component is a deployment decision"
+conditional rather than free. A view meant to be extractable should say so, so
 that its properties can be checked against WIT expressibility when it is
 compiled rather than when it is split. The check is the same one
 [Compiler prerequisites](#compiler-prerequisites) already needs for a component's
-exported interface; what is missing is applying it to a widget that is not yet a
+exported interface; what is missing is applying it to a view that is not yet a
 component.
 
 `wac` and `wasm-tools compose` sit between the two options, and the difference
 matters for the same reason. Their output is one file containing several
-sub-component instances, so the widgets keep their separate memories and their
+sub-component instances, so the views keep their separate memories and their
 isolation. What they lose is the host: the bindings are wired statically inside
 the composed component, so nothing can mediate them any more. A policy that needs
-to see every call between two widgets therefore rules out static composition as
+to see every call between two views therefore rules out static composition as
 well as bundling, even though static composition preserves the memory boundary.
 
 A true merge into one instance is a build-time decision rather than a linking
-one: it needs both widgets compiled from source by a single toolchain, which is
-available for Zena widgets and not across languages.
+one: it needs both views compiled from source by a single toolchain, which is
+available for Zena views and not across languages.
 
 ## Scheduling
 
-Updating widgets in the order their invalidations arrived causes two problems.
+Updating views in the order their invalidations arrived causes two problems.
 
 **Shearing.** A parent and its child both read a shared value. The value
 changes; the child updates first, so it renders with the new shared value and
@@ -2310,7 +2310,7 @@ out the same way, by ordering the graph.
 **Duplicate work.** The parent then updates, forwards a new prop, and the
 child updates a second time in the same frame.
 
-ZenaFX updates widgets in tree order instead, and gets that ordering from two
+ZenaFX updates views in tree order instead, and gets that ordering from two
 places.
 
 Ordering across components comes from the call direction
@@ -2328,9 +2328,9 @@ therefore land in different frames. Whether that needs a mechanism, such as a
 write the host holds until a named set of components has answered, is under
 [Open questions](#open-questions).
 
-Within a component the widgets need an explicit order, because invalidations
+Within a component the views need an explicit order, because invalidations
 arrive from event handlers in arbitrary order. The scheduler keeps a queue
-keyed by the widget's depth in its own widget tree and pops the shallowest first.
+keyed by the view's depth in its own view tree and pops the shallowest first.
 When a parent's update removes a child from the tree, the child is dropped
 from the queue rather than updated and discarded.
 
@@ -2353,7 +2353,7 @@ that read it. Writing one marks those holes dirty, and the frame flush sends the
 Signals need no WIT and no host support, because a hole is already addressable
 from the guest — see [Batching and the frame](#batching-and-the-frame) — and they
 are what makes the guest side of
-[widget authoring](zenafx-widget-authoring.md) work without re-running a build
+[view authoring](zenafx-view-authoring.md) work without re-running a build
 function.
 
 Shared state across components is a typed interface the owning component
@@ -2389,10 +2389,10 @@ own component-model handle table. It cannot be forged or guessed, and the host
 minted it. A parent gets a handle for each child from `content`, and a
 component cannot obtain a handle for a node it was not given.
 
-**Slots.** A widget that wants its parent to supply content declares a slot in
-its template. The parent fills the slot through `content`. The widget decides
+**Slots.** A view that wants its parent to supply content declares a slot in
+its template. The parent fills the slot through `content`. The view decides
 where the slot sits and cannot read or change what is put there, and the parent
-cannot read the widget's interior. This is how a panel gets its buttons from
+cannot read the view's interior. This is how a panel gets its buttons from
 its parent without either side gaining access to the other's nodes.
 [Interior and content](#interior-and-content) has the mechanism.
 
@@ -2576,14 +2576,14 @@ type 13: type index out of bounds", in the instance section that groups the
 exported interface's types. Replacing the resource with a plain function over
 the same types validates. Until this is fixed the host cannot hold a handle
 to anything inside a component, which is why `zenafx:host/app` hands back a
-tree rather than a root widget, and why the method-less form — which fails
+tree rather than a root view, and why the method-less form — which fails
 earlier still, with "Type 'Root' not found" — is untested.
 
 **A `use` that brings in what it depends on.** `use scene.{node}` puts `node`
 in scope but not the types `node` is made of, so the build fails with
 "declares no type 'axis'" until every transitive type is named by hand.
 
-**Deferrable exports.** [Events](#events-input-and-what-a-widget-reports)'s deferred delivery is the host's doing, but a
+**Deferrable exports.** [Events](#events-input-and-what-a-view-reports)'s deferred delivery is the host's doing, but a
 Zena component on either end has to tolerate it: an exported return-free
 function that the host may call at a time of its choosing, and an imported one
 whose call returns before the callee has run.
@@ -2671,7 +2671,7 @@ The world the application is checked against:
 
 ```wit
 // examples/zenafx/widgets.wit
-package example:widgets@0.1.0;
+package example:views@0.1.0;
 
 world app {
   import zenafx:host/scene@0.1.0;
@@ -2708,8 +2708,8 @@ for the pointer, [Scrolling](#scrolling) for the wheel,
 [Pointer capture](#pointer-capture) for a drag, and
 [The keyboard and the focus](#the-keyboard-and-the-focus). Text input is not.
 
-**Milestone 3: widgets, templates and the scheduler.** Template registration,
-positional bindings, per-widget dirty checking, the depth-ordered queue. A counter
+**Milestone 3: views, templates and the scheduler.** Template registration,
+positional bindings, per-view dirty checking, the depth-ordered queue. A counter
 whose label updates on click, making exactly one `apply` call per click.
 Templates and bindings are built; the queue and `apply` are not.
 
@@ -2718,8 +2718,8 @@ component's world, hands it a node from one of its slots, fills the slot the
 child declares, and receives an event from it — two instances in
 the graph, with the child named by URL, fetched, cached by content hash, and
 checked against a policy before instantiation. This is the milestone that tests
-[Events](#events-input-and-what-a-widget-reports), [Context](#context-values-that-inherit-down-the-tree) and the capability model rather than describing them. The child should
-be written in something other than Zena, so that the dispatch choice in [Events](#events-input-and-what-a-widget-reports) is
+[Events](#events-input-and-what-a-view-reports), [Context](#context-values-that-inherit-down-the-tree) and the capability model rather than describing them. The child should
+be written in something other than Zena, so that the dispatch choice in [Events](#events-input-and-what-a-view-reports) is
 exercised rather than assumed.
 
 **Milestone 5: Tier 2 and Tier 3.** Path commands in the display list, and a
@@ -2750,18 +2750,18 @@ packages/zenafx/
       paint.rs                # vello_cpu + softbuffer
       demo.rs                 # a scene built in Rust, for `--ui`
 examples/zenafx/
-  framework.zena              # widgets, templates and holes over the protocol
+  framework.zena              # views, templates and holes over the protocol
   widgets.wit, counter.wit, button.wit
-  widgets/                    # main, widget, card, label
+  widgets/                    # main, view, card, label
   counter/
   button/
 ```
 
-`framework.zena` is the widget side of the design: the widget tree, and the code
-that turns a widget's `build` into `render` and `content` calls. It is a library
+`framework.zena` is the view side of the design: the view tree, and the code
+that turns a view's `build` into `render` and `content` calls. It is a library
 each example links in, so it is versioned with the application. It becomes a
 package when the authoring surface in
-[zenafx-widget-authoring.md](./zenafx-widget-authoring.md) replaces it.
+[zenafx-view-authoring.md](./zenafx-view-authoring.md) replaces it.
 
 ## Prior implementations
 
@@ -2771,8 +2771,8 @@ deserves to know why they went rather than inferring that nobody thought about
 it. [Alternatives considered](#alternatives-considered) covers designs rejected
 on paper; these were running code.
 
-**One widget per component.** A component exported `zenafx:host/widget` —
-`render(width, height)` and `measure(request)` — so a component _was_ a widget.
+**One view per component.** A component exported `zenafx:host/view` —
+`render(width, height)` and `measure(request)` — so a component _was_ a view.
 `zenafx:host/children` embedded one in another: `spawn` by filename, `fill-slot`
 by string name, `place` into a rect, `place-slot` to draw what was put there.
 `layout.content` had `child` and `slot` cases so a solve could reach a leaf
@@ -2784,15 +2784,15 @@ It worked, and
 measurement: three components drawing one card cost 6 solves and 54
 cross-component `measure` calls per frame, where one retained component cost
 nothing. It was removed because the unit was wrong rather than because the
-numbers were bad — a widget and a component are different things, and a component
-that wants isolation still wants many widgets inside it.
+numbers were bad — a view and a component are different things, and a component
+that wants isolation still wants many views inside it.
 
 Removed with it: the `render`/`measure` interface, the `children` interface, the
-`child` and `slot` content cases, the host's widget table, clip and origin stack,
+`child` and `slot` content cases, the host's view table, clip and origin stack,
 spawn queue and cross-boundary counters, and the three-component example that
 produced the numbers. `UiHostState` went from eleven fields to four.
 
-**Polling for upward events.** [Events](#events-input-and-what-a-widget-reports)
+**Polling for upward events.** [Events](#events-input-and-what-a-view-reports)
 previously inverted upward communication into a poll: a child accumulated events
 and exposed `take-events`, and its parent read the list during the pass. The
 reasoning about call direction survives and is still in that section; the
@@ -2892,13 +2892,13 @@ The frame loop lived in the application root:
 
 ```
 await for each frame event from zenafx:host/surface:
-    run this component's pending widget updates
+    run this component's pending view updates
     call each dirty child component's update export
     call scene.flush()          // runtime solves layout and presents
 ```
 
 A frame was then one pass from the root down through components, which fixed
-the order widgets in different components updated in. The cost was that every
+the order views in different components updated in. The cost was that every
 frame entered the root, and a resize, a hover or a scroll entered at least two
 components.
 
@@ -2929,7 +2929,7 @@ re-run a build function and the framework would match new descriptions against
 existing instances. Rejected because it needs machinery that this protocol makes
 unnecessary: keys to decide which instance a description refers to, a framework
 tree of instances to match against, and a split between stateless and stateful
-widgets so that the framework knows what survives a rebuild. The guest here
+views so that the framework knows what survives a rebuild. The guest here
 subscribes a hole instead, and writes it when the value changes.
 
 **Positional state, as React hooks and Jetpack Compose do.** State would live in a
@@ -2958,7 +2958,7 @@ assignment](#detached-nodes-and-slot-assignment) replaces it with `create-node`
 and `set-slot`, which let guest directives implement lazy `cache()` and keyed
 `repeat()` with one smaller host primitive.
 
-**A global registry, so a template can name a child widget by tag.** Rejected
+**A global registry, so a template can name a child view by tag.** Rejected
 because it reintroduces the collision described in [Prior art](#prior-art): a component that wants
 a child imports that child's world, and two libraries that each supply a
 button then coexist.
@@ -2984,13 +2984,13 @@ button then coexist.
    text runs for every detached node indefinitely or evict cached glyph layouts
    under memory pressure and re-shape on reattachment.
 3. **What WIT type an event payload has.** The `handle` export in
-   [Events](#events-input-and-what-a-widget-reports) takes `list<u8>`, which is
+   [Events](#events-input-and-what-a-view-reports) takes `list<u8>`, which is
    the untyped envelope the rest of that section argues against. A closed variant
-   of built-in input events with an opaque tail for widget-defined ones keeps the
+   of built-in input events with an opaque tail for view-defined ones keeps the
    common cases typed and gives up on the rest. A generated dispatch interface per
    event type is fully typed and grows the world with every event a program
    declares. Neither is obviously right, and the choice is visible to every
-   widget that raises or listens.
+   view that raises or listens.
 4. **Whether the loader should refuse a cyclic binding outright.** [Call direction](#call-direction-within-a-frame) settles
    what happens when one is exercised — `do_not_enter` and
    `Trap::CannotBlockSyncTask`, so a deadlock rather than corruption. What is
@@ -3082,7 +3082,7 @@ button then coexist.
   emitted, and the `--wit`/`--world` surface
 - [declarative.md](./declarative.md) — unified node literals (`Type { ... }`),
   tagged node literals (`@ui Box { ... }`), `$(...)` bindings, and markup sugar
-- [zenafx-widget-authoring.md](./zenafx-widget-authoring.md) — what a widget
+- [zenafx-view-authoring.md](./zenafx-view-authoring.md) — what a view
   looks like written with `@ui` tagged node literals and `$(...)` bindings, how
   signals and guest directives (`cache`, `repeat`) drive the scene protocol,
   and selectors shipped as data. An exploration; nothing in it is built.

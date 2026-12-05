@@ -568,7 +568,7 @@ fn custom_facts_boolean_combinators_and_scoped_under_within() {
 }
 
 #[test]
-fn widget_boundary_isolation_and_projected_slot_scope() {
+fn view_boundary_isolation_and_projected_slot_scope() {
     let mut rt = new_runtime();
     let page = rt.root().unwrap();
 
@@ -719,7 +719,7 @@ fn widget_boundary_isolation_and_projected_slot_scope() {
             .unwrap(),
         Some(StyleValue::Color(page_accent))
     );
-    // ...yet inheriting properties STILL cross widget boundaries from Card -> Label!
+    // ...yet inheriting properties STILL cross view boundaries from Card -> Label!
     assert_eq!(
         rt.resolved_property(label, 0, StyleKey::Builtin(BuiltinProperty::TextColor))
             .unwrap(),

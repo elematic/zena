@@ -180,7 +180,7 @@ Keeping control flow inside `$(...)` has three consequences:
 - Nested templates carry an explicit `@ui` tag rather than inheriting one from an enclosing block, so extracting a branch into a helper method preserves its meaning and return type.
 - `.zconf` files and `@ui` templates share the exact same node grammar, differing only in whether runtime expressions and `$(...)` bindings are permitted.
 
-See [zenafx-widget-authoring.md](./zenafx-widget-authoring.md) for how ZenaFX uses `@ui`, one-shot vs. reactive `$(...)` bindings, and guest directives (`cache`, `repeat`).
+See [zenafx-view-authoring.md](./zenafx-view-authoring.md) for how ZenaFX uses `@ui`, one-shot vs. reactive `$(...)` bindings, and guest directives (`cache`, `repeat`).
 
 ### Markup Sugar and Component Sigil
 

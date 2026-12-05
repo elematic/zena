@@ -6,7 +6,7 @@
 //!
 //! `ui::scene` has unit tests for the clip, the wheel and the hit test. What
 //! these cover is the same thing through a real component: that a list of
-//! widgets in a slot scrolls as a list of boxes does, that scrolling writes
+//! views in a slot scrolls as a list of boxes does, that scrolling writes
 //! no event to the component, and that a press after scrolling reaches the
 //! row the person can see under the pointer.
 

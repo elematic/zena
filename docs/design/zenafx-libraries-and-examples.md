@@ -9,7 +9,7 @@
 - **Scope**: the host libraries behind [zenafx-ui.md](./zenafx-ui.md), and the
   examples under `examples/zenafx/`. The protocol and the authoring surface
   are designed in that document and in
-  [zenafx-widget-authoring.md](./zenafx-widget-authoring.md).
+  [zenafx-view-authoring.md](./zenafx-view-authoring.md).
 
 ## Overview
 
@@ -73,7 +73,7 @@ reports changes to the component as events. This is the shape of HTML's
 `<input>`. The alternative is to expose run queries (offset to rectangle,
 point to offset) and let a component write an editor. That needs a call per
 key press and per pointer move, and it leaves input method support to every
-widget author.
+view author.
 
 ### AccessKit
 
@@ -88,7 +88,7 @@ host can send AccessKit the nodes that changed.
 
 What it requires of the protocol is a role and a label on a node. `node-def` in
 [`zenafx.wit`](../../packages/zenafx/wit/zenafx.wit) should gain them before
-more widgets are written against it, because adding a required field later
+more views are written against it, because adding a required field later
 touches every template. The host derives the accessibility tree from the node
 tree it holds ([The node tree in the host](./zenafx-ui.md#the-node-tree-in-the-host)),
 and a component supplies only the role and label.
@@ -145,7 +145,7 @@ pointer events already has. Compare them before adding pointer capture and
 drag: if they fit, capture and drag come with them.
 
 `understory_style` needs a comparison with
-[Selectors as data](./zenafx-widget-authoring.md#selectors-as-data) before
+[Selectors as data](./zenafx-view-authoring.md#selectors-as-data) before
 rules are built. The post describes an experiment
 ([xilem#75](https://github.com/linebender/xilem/pull/75)) in which selectors
 compile to a state machine that evaluates incrementally, and says it gives up
@@ -217,7 +217,7 @@ allocating one is a system call, so a layer per node would be slower.
 
 **Masonry**, the widget layer under Xilem, has a text field, scrolling and
 AccessKit support. Its widgets are Rust traits in the host's process. A ZenaFX
-widget is a template in a guest, with ownership the host enforces per widget,
+view is a template in a guest, with ownership the host enforces per view,
 so Masonry's widget tree could not be the scene. Its source is still the best
 reference for how Parley's editor and AccessKit fit together.
 
@@ -238,7 +238,7 @@ These come from the post and apply whichever libraries are taken.
    with a bulk mutation interface" in place of the DOM. ZenaFX makes one
    `render` call per node. `apply`, which sends a frame's writes in one call,
    is step 2 of
-   [What to prototype](./zenafx-widget-authoring.md#what-to-prototype-in-what-order)
+   [What to prototype](./zenafx-view-authoring.md#what-to-prototype-in-what-order)
    and should stay early.
 2. **Roles and labels on nodes**, as under AccessKit above.
 3. **Sparse style declarations.** Grid, margins and size limits would take
@@ -392,7 +392,7 @@ A playing video inside a scrolling page, with text over it.
 
 - [zenafx-ui.md](./zenafx-ui.md) — the architecture, the protocol and the
   milestones
-- [zenafx-widget-authoring.md](./zenafx-widget-authoring.md) — the authoring
+- [zenafx-view-authoring.md](./zenafx-view-authoring.md) — the authoring
   surface, events from an author's side, and selectors
 - [zenafx-navigation-and-assets.md](./zenafx-navigation-and-assets.md) — the
   assets interface the gallery needs

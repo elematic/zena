@@ -1,6 +1,6 @@
 //! The retained scene: the tree of trees the host holds and draws from.
 //!
-//! Every widget occupies one node. Beneath it are its **interior** — the nodes
+//! Every view occupies one node. Beneath it are its **interior** — the nodes
 //! its own template describes — and, in the slots that interior declares, the
 //! **content** its parent put there. Those are a node's two child axes, and
 //! [`Scene::render`] writes only the first: what a node renders replaces its
@@ -482,7 +482,7 @@ struct Retained {
     /// The node this one hangs under, slots included, which makes the path
     /// an event travels the tree's own and not layout's. `None` for the root.
     parent: Option<u32>,
-    /// What this node hears. Registered by the widget whose interior the node
+    /// What this node hears. Registered by the view whose interior the node
     /// belongs to, and dropped with that interior.
     listeners: Vec<Listener>,
     /// What this node hears of the keyboard, while the focus is on it or
@@ -528,7 +528,7 @@ struct Retained {
 
 impl Retained {
     /// A node with nothing in it: what the root is before the first render, and
-    /// what a slot's content is before its widget renders.
+    /// what a slot's content is before its view renders.
     fn empty() -> Self {
         Self {
             own_box: OwnBox::default(),
@@ -762,7 +762,7 @@ impl Scene {
     /// children back the same nodes, and the diffing each one does still holds.
     ///
     /// Slots are numbered by the order they appear in the template, skipping
-    /// node 0, which is the widget's own box. Returns `None` for a node with no
+    /// node 0, which is the view's own box. Returns `None` for a node with no
     /// interior yet, or an index past its slots — a guest bug rather than
     /// something to paper over.
     pub fn content(
@@ -991,7 +991,7 @@ impl Scene {
             }
         }
 
-        // Index 0 is the node itself, which is what makes a widget one box
+        // Index 0 is the node itself, which is what makes a view one box
         // rather than a box inside a box.
         let mut ids = vec![node];
         for (def, part) in filled.iter().zip(&in_flow).skip(1) {
@@ -2723,7 +2723,7 @@ impl Scene {
     ///
     /// A slot contributes no geometry — it is `display: contents` — so what
     /// hangs in it lays out as a child of whatever contains the slot. That is
-    /// what keeps one box per widget: the widget's own node is a box, and the
+    /// what keeps one box per view: the view's own node is a box, and the
     /// slot its parent put it in is not.
     fn layout_children(&self, id: u32) -> Vec<u32> {
         let Some(node) = self.get(id) else {
@@ -4860,7 +4860,7 @@ mod tests {
     /// A template's own node can name a cursor, and a different template
     /// rendered into the node takes the cursor away with the rest.
     #[test]
-    fn a_widgets_own_box_can_name_a_cursor() {
+    fn a_views_own_box_can_name_a_cursor() {
         let mut text = TextEngine::new();
         let mut scene = Scene::new();
         let root = scene.root();

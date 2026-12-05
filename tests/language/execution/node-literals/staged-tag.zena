@@ -128,9 +128,9 @@ interface MockMountable {
   tag(): String;
 }
 
-class MockWidget implements MockMountable {
+class MockView implements MockMountable {
   var projected: GrowableArray<MockMountable> | null = null;
-  tag(): String { return 'widget'; }
+  tag(): String { return 'view'; }
 }
 
 final class MockTemplate {
@@ -147,8 +147,8 @@ final class MockInstance implements MockMountable {
   patches = new GrowableArray<String>();
   effects = new GrowableArray<Effect>();
   slotChildren = new GrowableArray<MockMountable>();
-  dynamicSlots = new GrowableArray<() => MockInstance | MockWidget | null>();
-  var lastDynamic: MockInstance | MockWidget | null = null;
+  dynamicSlots = new GrowableArray<() => MockInstance | MockView | null>();
+  var lastDynamic: MockInstance | MockView | null = null;
 
   new(this.template);
 
@@ -171,7 +171,7 @@ final class MockInstance implements MockMountable {
     this.slotChildren.push(child);
   }
 
-  bindSlot(slotIdx: i32, fn: () => MockInstance | MockWidget | null): void {
+  bindSlot(slotIdx: i32, fn: () => MockInstance | MockView | null): void {
     this.dynamicSlots.push(fn);
     let eff = new Effect(() => {
       this.lastDynamic = fn();
@@ -183,8 +183,8 @@ final class MockInstance implements MockMountable {
     }
   }
 
-  project(widget: MockWidget, children: Array<MockMountable>): void {
-    widget.projected = GrowableArray.from(children);
+  project(view: MockView, children: Array<MockMountable>): void {
+    view.projected = GrowableArray.from(children);
   }
 }
 
@@ -210,14 +210,14 @@ final class MockUiTag {
 let ui = new MockUiTag();
 let defaultGap: f32 = 8.0;
 
-class Badge extends MockWidget {
+class Badge extends MockView {
   label: String;
   @signal var count: i32 = 0;
 
   new(this.label) : super();
 }
 
-class Card extends MockWidget {
+class Card extends MockView {
   title: String;
   @signal var open: boolean = false;
   @signal var note: Option<String> = none;
@@ -241,7 +241,7 @@ class Card extends MockWidget {
   }
 }
 
-class HostPage extends MockWidget {
+class HostPage extends MockView {
   @signal var badgeCount: i32 = 1;
 
   build(): MockInstance {
@@ -256,7 +256,7 @@ class HostPage extends MockWidget {
   }
 }
 
-class StyledWidget extends MockWidget {
+class StyledView extends MockView {
   dynamicGap: f32;
 
   new(this.dynamicGap) : super();
@@ -311,7 +311,7 @@ export function main(): i32 {
   c1.open = false;
   if (i1.lastDynamic != null) { return 19; }
 
-  // 4. Child widget with reactive prop + projected children
+  // 4. Child view with reactive prop + projected children
   let page = new HostPage();
   let pi = page.build();
   if (pi.slotChildren.length != 1) { return 20; }
@@ -324,7 +324,7 @@ export function main(): i32 {
   if (proj == null || proj.length != 2) { return 24; }
 
   // 5. Static vs dynamic record literal (including spread) folding
-  let sw = new StyledWidget(20.0);
+  let sw = new StyledView(20.0);
   let si = sw.build();
   let sroot = si.template.root;
   if (sroot.gap != 12.0 || sroot.align != Align.Stretch) { return 25; }
