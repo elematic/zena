@@ -1,0 +1,583 @@
+/**
+ * Frame timing stage breakdown, recent frame budget history, render/damage
+ * telemetry counters, and viewport/node PNG capture controls (`PerfPanel`).
+ */
+
+import {None} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  Color,
+  FlexWrap,
+  Justify,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  WhiteSpace,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  full,
+  pct,
+  px,
+  repeat,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {amber, blue, green, purple, red, teal} from 'zenafx-ui/tokens/palette';
+import {
+  borderSubtle,
+  borderWidth,
+  dangerFillSoft,
+  dangerText,
+  defaultFontMono,
+  fontSizeSm,
+  fontSizeXs,
+  neutralFillSoft,
+  neutralFillSubtle,
+  radiusMd,
+  radiusSm,
+  successFillSoft,
+  successText,
+  textMuted,
+  textPrimary,
+  textSecondary,
+} from 'zenafx-ui/tokens/theme';
+import {Button, ButtonVariant} from 'zenafx-ui/views/controls/button';
+import {ControlSize} from 'zenafx-ui/views/controls/common';
+import {ScrollAxis, ScrollView} from 'zenafx-ui/views/layout/scroll_view';
+import {Badge, BadgeSize, SemanticTone} from 'zenafx-ui/views/text/callout';
+import {
+  DevToolsStore,
+  FrameTimings,
+  formatFixed1,
+  formatMs,
+} from './model.zena';
+
+let panelRootStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let scrollBodyStyle = Style {
+  width: full,
+  padding: { top: 10.0, right: 14.0, bottom: 10.0, left: 10.0 },
+  gap: 10.0,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let cardStyle = Style {
+  width: full,
+  padding: { all: 10.0 },
+  gap: 8.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  shrink: 0.0,
+
+  useProp(backgroundProp, neutralFillSubtle)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+};
+
+let wrapRowStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  flexWrap: FlexWrap.Wrap,
+  align: Align.Center,
+  gap: 8.0,
+  shrink: 0.0
+};
+
+let headingStyle = Style {
+  fontWeight: 600,
+  shrink: 0.0,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let kpiTileStyle = Style {
+  minWidth: px(108.0),
+  grow: 1.0,
+  padding: { x: 8.0, y: 6.0 },
+  gap: 2.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+
+  useProp(backgroundProp, neutralFillSoft)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusSm)
+};
+
+let kpiLabelStyle = Style {
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let kpiValueStyle = Style {
+  fontFamily: defaultFontMono,
+  fontWeight: 600,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let stageRowStyle = Style {
+  width: full,
+  gap: 3.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  shrink: 0.0
+};
+
+let stageHeaderRowStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  gap: 6.0
+};
+
+let stageLabelStyle = Style {
+  fontWeight: 500,
+  shrink: 0.0,
+
+  useProp(textColorProp, textSecondary)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let stageValueStyle = Style {
+  fontFamily: defaultFontMono,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let stageTrackStyle = Style {
+  width: full,
+  height: px(6.0),
+  axis: Axis.Row,
+  align: Align.Stretch,
+
+  useProp(backgroundProp, neutralFillSoft)
+  useProp(cornerRadiusProp, radiusSm)
+};
+
+let historyStripStyle = Style {
+  width: full,
+  height: px(42.0),
+  padding: { x: 6.0, y: 4.0 },
+  gap: 2.0,
+  axis: Axis.Row,
+  align: Align.End,
+  justify: Justify.Start,
+
+  useProp(backgroundProp, neutralFillSoft)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusSm)
+};
+
+let statusSuccessBannerStyle = Style {
+  width: full,
+  padding: { x: 8.0, y: 6.0 },
+
+  useProp(backgroundProp, successFillSoft)
+  useProp(cornerRadiusProp, radiusSm)
+};
+
+let statusErrorBannerStyle = Style {
+  width: full,
+  padding: { x: 8.0, y: 6.0 },
+
+  useProp(backgroundProp, dangerFillSoft)
+  useProp(cornerRadiusProp, radiusSm)
+};
+
+function budgetTone(totalMs: f64) {
+  if (totalMs <= 16.67) {
+    return SemanticTone.Success;
+  }
+  if (totalMs <= 33.33) {
+    return SemanticTone.Warning;
+  }
+  return SemanticTone.Danger;
+}
+
+function budgetLabel(totalMs: f64) {
+  if (totalMs <= 16.67) {
+    return '60fps OK';
+  }
+  if (totalMs <= 33.33) {
+    return '30-60fps';
+  }
+  return 'Over 33ms';
+}
+
+function renderKpiTile(label: String, value: String) {
+  return @ui Box {
+    style: kpiTileStyle,
+
+    Text(label) { style: kpiLabelStyle }
+    Text(value) { style: kpiValueStyle }
+  };
+}
+
+function renderStageBar(label: String, ms: f64, denom: f64, color: Color) {
+  let rawPct = if (denom > 0.0) ms / denom * 100.0 else 0.0;
+  let clampedPct = if (rawPct < 0.0) {
+    0.0;
+  } else if (rawPct > 100.0) {
+    100.0;
+  } else {
+    rawPct;
+  };
+  let barPct = if (ms > 0.0
+    && clampedPct < 2.0) 2.0 as f32 else clampedPct as f32;
+  return @ui Box {
+    style: stageRowStyle,
+
+    Box {
+      style: stageHeaderRowStyle,
+
+      Box {
+        style: Style { axis: Axis.Row, align: Align.Center, gap: 6.0 },
+
+        Box {
+          style: Style {
+            width: px(8.0),
+            height: px(8.0),
+            background: color,
+            cornerRadius: 2.0
+          }
+        }
+        Text(label) { style: stageLabelStyle }
+      }
+      Text(
+        `${formatMs(ms)} (${formatFixed1(clampedPct, true)}%)`
+      ) { style: stageValueStyle }
+    }
+    Box {
+      style: stageTrackStyle,
+
+      Box {
+        style: Style {
+          width: pct(barPct),
+          height: full,
+          background: color,
+          cornerRadius: 3.0
+        }
+      }
+    }
+  };
+}
+
+/**
+ * Displays live frame stage timings (`guestMs`, `styleMs`, `layoutMs`,
+ * `displayListMs`, `rasterMs`, `presentMs`), frame history, render/damage
+ * counters, and viewport/node PNG capture controls.
+ */
+export class PerfPanel extends View {
+  #store: DevToolsStore;
+  @signal var #panelWidth: f32 = 0.0;
+
+  new(store: DevToolsStore) : #store = store, super() {}
+
+  refresh(): void {
+    super.refresh();
+    this.watchSize(
+      0 as u32,
+      (w, _h) => {
+        if (w > 0.0
+          && (w - this.#panelWidth > 0.5 || this.#panelWidth - w > 0.5)) {
+          this.#panelWidth = w;
+        }
+      }
+    );
+  }
+
+  #scrollBodyStyle(): Style {
+    let pw = this.#panelWidth;
+    if (pw > 16.0) {
+      return Style { ...scrollBodyStyle, width: px(pw) };
+    }
+    return scrollBodyStyle;
+  }
+
+  #renderStageBreakdown(stats: FrameTimings): TemplateInstance {
+    let stageSum = stats.guestMs
+      + stats.styleMs
+      + stats.layoutMs
+      + stats.displayListMs
+      + stats.rasterMs
+      + stats.presentMs;
+    var denom = if (stats.totalMs > stageSum) stats.totalMs else stageSum;
+    if (denom < 0.01) {
+      denom = 0.01;
+    }
+    return @ui Box {
+      style: cardStyle,
+
+      Box {
+        style: stageHeaderRowStyle,
+
+        Text('FRAME TIMINGS BREAKDOWN') { style: headingStyle }
+        Badge {
+          label: budgetLabel(stats.totalMs),
+          tone: budgetTone(stats.totalMs),
+          size: BadgeSize.Sm
+        }
+      }
+      $(renderStageBar('Guest', stats.guestMs, denom, blue.s500))
+      $(renderStageBar('Style', stats.styleMs, denom, purple.s500))
+      $(renderStageBar('Layout', stats.layoutMs, denom, teal.s500))
+      $(renderStageBar('Display List', stats.displayListMs, denom, amber.s500))
+      $(renderStageBar('Raster', stats.rasterMs, denom, red.s500))
+      $(renderStageBar('Present', stats.presentMs, denom, green.s500))
+    };
+  }
+
+  #renderHistorySparkline(): TemplateInstance {
+    let history = this.#store.statsHistory;
+    var maxMs = 16.67;
+    for (let sample in history) {
+      if (sample.totalMs > maxMs) {
+        maxMs = sample.totalMs;
+      }
+    }
+    let indices = new GrowableArray<i32>();
+    for (let i in 0..history.length) {
+      indices.push(i);
+    }
+    let ceilMs = maxMs;
+    return @ui Box {
+      style: cardStyle,
+
+      Box {
+        style: stageHeaderRowStyle,
+
+        Text(`FRAME HISTORY (${history.length} frames)`) { style: headingStyle }
+        Text(`scale: ${formatMs(ceilMs)}`) { style: kpiLabelStyle }
+      }
+      Box {
+        style: historyStripStyle,
+
+        $(repeat(
+          indices,
+          (i) => `hist:${i}:${history[i].frameIndex}`,
+          (i) => {
+            let s = history[i];
+            let ratio = if (ceilMs > 0.0) s.totalMs / ceilMs else 0.0;
+            let barH = ratio * 32.0 as f32;
+            let clampedH = if (barH
+              < 3.0) 3.0 as f32 else if (barH > 32.0) 32.0 as f32 else barH;
+            let barColor = if (s.totalMs <= 16.67) {
+              green.s500;
+            } else if (s.totalMs <= 33.33) {
+              amber.s500;
+            } else {
+              red.s500;
+            };
+            return @ui Box {
+              style: Style {
+                width: px(4.0),
+                height: px(clampedH),
+                background: barColor,
+                cornerRadius: 1.0,
+                shrink: 0.0
+              }
+            };
+          }
+        ))
+      }
+    };
+  }
+
+  #renderCountersCard(stats: FrameTimings): TemplateInstance {
+    return @ui Box {
+      style: cardStyle,
+
+      Text('RENDER & DAMAGE COUNTERS') { style: headingStyle }
+      Box {
+        style: wrapRowStyle,
+
+        $(renderKpiTile(
+          'Nodes (Vis / Tot)',
+          `${stats.visibleNodes} / ${stats.totalNodes}`
+        ))
+        $(renderKpiTile('Quads', `${stats.quads}`))
+        $(renderKpiTile('Glyph Runs', `${stats.glyphRuns}`))
+        $(renderKpiTile('Layout Solves', `${stats.solves}`))
+        $(renderKpiTile('Dirty Rects', `${stats.dirtyRects}`))
+        $(renderKpiTile('Scroll Blits', `${stats.scrollBlits}`))
+        $(renderKpiTile('Cache Hits', `${stats.paintCacheHits}`))
+        $(renderKpiTile('Guest Entries', `${stats.guestEntries}`))
+        $(renderKpiTile('Host Writes', `${stats.writes}`))
+        $(renderKpiTile('Events Delivered', `${stats.eventsDelivered}`))
+      }
+    };
+  }
+
+  #renderCaptureCard(): TemplateInstance {
+    let store = this.#store;
+    let hasSel = !(store.selectedId is None);
+    let savedMsg = store.lastScreenshotMsg;
+    let errMsg = store.statusError;
+    return @ui Box {
+      style: cardStyle,
+
+      Text('CAPTURE CONTROLS') { style: headingStyle }
+      Box {
+        style: wrapRowStyle,
+
+        Button {
+          label: 'Capture Viewport PNG',
+          variant: ButtonVariant.Outline,
+          size: ControlSize.Sm,
+          onPress: () => {
+            store.capture(false);
+          }
+        }
+        Button {
+          label: 'Capture Selected Node PNG',
+          variant: ButtonVariant.Subtle,
+          size: ControlSize.Sm,
+          disabled: !hasSel,
+          onPress: () => {
+            store.capture(true);
+          }
+        }
+      }
+      $(if (savedMsg.length > 0) {
+        @ui Box {
+          style: statusSuccessBannerStyle,
+
+          Text(`Saved PNG: ${savedMsg}`) {
+            style: Style {
+              useProp(textColorProp, successText)
+              useProp(textSizeProp, fontSizeXs)
+            }
+          }
+        };
+      } else {
+        null;
+      })
+      $(if (errMsg.length > 0) {
+        @ui Box {
+          style: statusErrorBannerStyle,
+
+          Text(errMsg) {
+            style: Style {
+              useProp(textColorProp, dangerText)
+              useProp(textSizeProp, fontSizeXs)
+            }
+          }
+        };
+      } else {
+        null;
+      })
+    };
+  }
+
+  #renderStatsContent(): TemplateInstance {
+    let store = this.#store;
+    let stats = store.frameStats;
+    if (stats == null) {
+      return @ui Box {
+        style: cardStyle,
+
+        Text('No frame telemetry yet') { style: headingStyle }
+        Button {
+          label: 'Refresh Stats',
+          variant: ButtonVariant.Outline,
+          size: ControlSize.Sm,
+          onPress: () => {
+            store.refreshStats();
+          }
+        }
+      };
+    }
+    return @ui Box {
+      style: Style {
+        width: full,
+        gap: 10.0,
+        axis: Axis.Column,
+        align: Align.Stretch
+      },
+
+      Box {
+        style: cardStyle,
+
+        Box {
+          style: stageHeaderRowStyle,
+
+          Box {
+            style: Style { axis: Axis.Row, align: Align.Center, gap: 10.0 },
+
+            Text(`Frame #${stats.frameIndex}`) { style: kpiValueStyle }
+            Text(`Total: ${formatMs(stats.totalMs)}`) { style: stageLabelStyle }
+          }
+          Box {
+            style: Style { axis: Axis.Row, align: Align.Center, gap: 6.0 },
+
+            Button {
+              label: 'Sample Stats',
+              variant: ButtonVariant.Outline,
+              size: ControlSize.Sm,
+              onPress: () => {
+                store.refreshStats();
+              }
+            }
+            Button {
+              label: 'Refresh All',
+              variant: ButtonVariant.Subtle,
+              size: ControlSize.Sm,
+              onPress: () => {
+                store.refresh();
+              }
+            }
+          }
+        }
+      }
+      $(this.#renderStageBreakdown(stats))
+      $(this.#renderHistorySparkline())
+      $(this.#renderCountersCard(stats))
+    };
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: panelRootStyle,
+
+      ScrollView {
+        axis: ScrollAxis.Vertical,
+        style: Style { width: full, grow: 1.0 },
+
+        Box {
+          style: $(this.#scrollBodyStyle()),
+
+          $(this.#renderStatsContent())
+          $(this.#renderCaptureCard())
+        }
+      }
+    };
+  }
+}
