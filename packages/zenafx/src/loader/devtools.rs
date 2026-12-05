@@ -809,7 +809,7 @@ pub struct SceneDevToolsController {
     pub measure_enabled: Arc<AtomicBool>,
     pub dock_mode: Arc<Mutex<DevToolsDockMode>>,
     pub target_wake: Arc<Mutex<Option<Wake>>>,
-    pub host_relayout: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>,
+    pub host_relayout: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     pub subscribers: InspectSubscribers,
 }
 
@@ -830,10 +830,12 @@ impl SceneDevToolsController {
     }
 
     pub fn wake_target(&self) {
-        if let Some(wake) = self.target_wake.lock().unwrap().as_ref() {
+        let wake = self.target_wake.lock().unwrap().clone();
+        if let Some(wake) = wake {
             wake();
         }
-        if let Some(cb) = self.host_relayout.lock().unwrap().as_ref() {
+        let relayout = self.host_relayout.lock().unwrap().clone();
+        if let Some(cb) = relayout {
             cb();
         }
     }
@@ -872,7 +874,7 @@ impl SceneDevToolsController {
     }
 
     pub fn set_host_relayout(&self, cb: Box<dyn Fn() + Send + Sync>) {
-        *self.host_relayout.lock().unwrap() = Some(cb);
+        *self.host_relayout.lock().unwrap() = Some(Arc::from(cb));
     }
 }
 

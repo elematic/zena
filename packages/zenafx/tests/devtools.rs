@@ -277,3 +277,82 @@ fn devtools_hidpi_scale2_screenshot_and_measure_overlay() {
     let _ = std::fs::remove_file(&full_path);
     let _ = std::fs::remove_file(&crop_path);
 }
+
+#[test]
+fn devtools_open_devtools_docked_composite_and_host_relayout_wakes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zenafx::ui::surface::compute_docked_layout;
+
+    let eng = engine(false).expect("engine");
+    let mut app = DriverSession::load(
+        &eng,
+        &wasm_path("widgets"),
+        None,
+        Capabilities::default(),
+        960,
+        640,
+        1.0,
+    )
+    .expect("load widgets.wasm");
+    app.settle(DEFAULT_SETTLE_TIMEOUT).expect("settle app");
+
+    let ctrl = app.devtools_controller();
+    let relayout_hits = Arc::new(AtomicUsize::new(0));
+    let counter = relayout_hits.clone();
+    ctrl.set_host_relayout(Box::new(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    ctrl.set_inspect_mode(true, false);
+    ctrl.select_node(Some(1));
+    ctrl.hover_node(Some(2));
+    ctrl.set_dock_mode(DevToolsDockMode::Bottom);
+    assert_eq!(relayout_hits.load(Ordering::Relaxed), 4);
+    assert_eq!(ctrl.get_dock_mode(), DevToolsDockMode::Bottom);
+
+    let mut devtools = app
+        .open_devtools(&wasm_path("button"), 345, 640, 1.0)
+        .expect("open_devtools");
+    devtools
+        .settle(DEFAULT_SETTLE_TIMEOUT)
+        .expect("settle devtools");
+
+    // 1x Right dock composite
+    let right_png = app
+        .composite_docked_devtools_png(&mut devtools, 960, 640, 1.0, DevToolsDockMode::Right)
+        .expect("right docked composite");
+    let (rw, rh, r_rgba) = decode_rgba_png(&right_png).expect("decode right png");
+    assert_eq!((rw, rh), (960, 640));
+    let right_layout =
+        compute_docked_layout(960, 640, 1.0, DevToolsDockMode::Right).expect("right layout");
+    let div_idx = ((320 * 960) + right_layout.div_px.x as usize) * 4;
+    assert_eq!(&r_rgba[div_idx..div_idx + 4], &[0x2d, 0x33, 0x3b, 0xff]);
+    let dev_x0 = right_layout.dev_px_x;
+    let right_sample = &r_rgba[dev_x0 * 4..dev_x0 * 4 + 4];
+    let has_dev_content = (0..640).any(|py| {
+        (dev_x0..960).any(|px| {
+            let idx = (py * 960 + px) * 4;
+            &r_rgba[idx..idx + 4] != right_sample
+        })
+    });
+    assert!(has_dev_content, "expected painted pixels inside right DevTools pane");
+
+    // 2x Bottom dock composite
+    let bottom_png = app
+        .composite_docked_devtools_png(&mut devtools, 960, 640, 2.0, DevToolsDockMode::Bottom)
+        .expect("bottom docked composite");
+    let (bw, bh, b_rgba) = decode_rgba_png(&bottom_png).expect("decode 2x bottom png");
+    assert_eq!((bw, bh), (1920, 1280));
+    let bottom_layout =
+        compute_docked_layout(1920, 1280, 2.0, DevToolsDockMode::Bottom).expect("bottom layout");
+    let div_y_idx = ((bottom_layout.div_px.y as usize) * 1920 + 100) * 4;
+    assert_eq!(&b_rgba[div_y_idx..div_y_idx + 4], &[0x2d, 0x33, 0x3b, 0xff]);
+
+    // Window mode composite falls back to app viewport
+    let win_png = app
+        .composite_docked_devtools_png(&mut devtools, 960, 640, 1.0, DevToolsDockMode::Window)
+        .expect("window fallback composite");
+    let (ww, wh, _) = decode_rgba_png(&win_png).expect("decode window fallback png");
+    assert_eq!((ww, wh), (960, 640));
+}
