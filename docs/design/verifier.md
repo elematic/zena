@@ -1404,8 +1404,12 @@ library.
   recorded in `IrSources.clauses`. Lowering hands over such a
   declaration's clauses as a body made only of them
   (`WasmFunction.isClauseOnly`; library-proofs.md, "Clauses without a
-  body"), for non-generic ones. Still to do (#929): the verifier
-  supposes what the method named at a dispatched call ensures.
+  body"), for non-generic ones, and the verifier reads it at a call
+  through an interface and at a call of a method a client's subclass
+  could override. Still to do: a generic declaration, an abstract
+  method that implements an interface's method with clauses, and, in
+  a program, a call of a method that a subclass in the program
+  overrides, which lowering does not record.
 - **Functions with a `static requires` as values.** The obligation is
   at each call, and a call through a function value does not know what
   it calls. Either such a function cannot be used as a value, or

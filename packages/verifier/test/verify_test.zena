@@ -768,10 +768,11 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'openRead').verdict == Verdict.Proved);
   });
 
-  test('a call of a method a client can override may do anything', async () => {
+  test('a call of a method a client can override may write anything', async () => {
     let verifier = await verifiedAsLibrary('open.zena');
-    // What `fee` ensures is not supposed, and no field is as it was.
-    isTrue(resultFor(verifier, 'openFee', 'ensures (result').verdict == Verdict.NotProved);
+    // An override takes on what `fee` ensures, so that is known after
+    // the call. No field is as it was.
+    isTrue(resultFor(verifier, 'openFee', 'ensures (result').verdict == Verdict.Proved);
     isTrue(resultFor(verifier, 'openFee', 'ensures (ledger').verdict == Verdict.NotProved);
     // On a final class the call is of one known method.
     isTrue(resultFor(verifier, 'closedFee', 'ensures (result').verdict == Verdict.Proved);
@@ -823,5 +824,58 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'bumps').verdict == Verdict.NotProved);
     // A record is as it was after either.
     isTrue(resultFor(verifier, 'keeps').verdict == Verdict.Proved);
+  });
+
+  test("a call through an interface is known by the method's clauses", async () => {
+    let verifier = await verifiedAsLibrary('dispatch.zena');
+    for (let skipped in verifier.skipped) {
+      throw new Error(`${skipped.functionName} was not read: ${skipped.reason}`);
+    }
+    // What the declaration ensures holds of whichever class runs.
+    isTrue(resultFor(verifier, 'throughInterface').verdict == Verdict.Proved);
+    let proved = callResults(verifier, 'throughInterface');
+    equal(proved.length, 1);
+    isTrue(proved[0].verdict == Verdict.Proved);
+    // Its `requires` is asked about at the call, and names the method.
+    let open = callResults(verifier, 'levelOfAnything');
+    equal(open.length, 1);
+    isTrue(open[0].verdict == Verdict.NotProved);
+    isTrue(open[0].canFail);
+    equal(open[0].callee, 'Gauge.level');
+    equal(open[0].line, 29);
+    // Every implementation checks it, so it held if the call returned.
+    isTrue(resultFor(verifier, 'pastTheCall').verdict == Verdict.Proved);
+    // A method with no clause says nothing.
+    isTrue(resultFor(verifier, 'rawLevel').verdict == Verdict.NotProved);
+    equal(callResults(verifier, 'rawLevel').length, 0);
+  });
+
+  test('what a dispatched call may write does not depend on its clauses', async () => {
+    let verifier = await verifiedAsLibrary('dispatch.zena');
+    isTrue(resultFor(verifier, 'levelWrites', 'ensures (result').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'levelWrites', 'ensures (holder').verdict == Verdict.NotProved);
+    // A `readonly` method changes nothing, and its clauses are read too.
+    isTrue(resultFor(verifier, 'peeks', 'ensures (result').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'peeks', 'ensures (holder').verdict == Verdict.Proved);
+  });
+
+  test("a call of an abstract method is known by the method's clauses", async () => {
+    let verifier = await verifiedAsLibrary('dispatch.zena');
+    isTrue(resultFor(verifier, 'areaOf').verdict == Verdict.Proved);
+    let open = callResults(verifier, 'areaOfAnything');
+    equal(open.length, 1);
+    isTrue(open[0].verdict == Verdict.NotProved);
+    isTrue(open[0].canFail);
+  });
+
+  test('an implementation is verified against the clauses it takes on', async () => {
+    let verifier = await verifiedAsLibrary('dispatch.zena');
+    isTrue(resultFor(verifier, 'Tank.level').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'Tank.peek').verdict == Verdict.Proved);
+    // What a call supposes of every implementation rests on this: one
+    // that can break the clause is reported, in its own body.
+    let leaky = resultFor(verifier, 'Leaky.level');
+    isTrue(leaky.verdict == Verdict.NotProved);
+    equal(leaky.line, 8);
   });
 });

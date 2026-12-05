@@ -31,13 +31,15 @@ import {
   MemberExpression,
   MethodDefinition,
   Node,
+  NodeId,
   SourceLocation,
   ThisExpression
 } from 'compiler/ast';
-import {ClassType} from 'compiler/types';
+import {ClassType, MethodInfo} from 'compiler/types';
 import {
   IrBody,
   IrCallSite,
+  IrInterfaceCallSite,
   IrRecordReadSite,
   IrSources,
   IrClauseCheck,
@@ -217,14 +219,21 @@ export function displayName(func: WasmFunction): String {
  *
  * `hasReceiver` says the body is a method's, whose first parameter is
  * `this`. Lowering records no name for it, and a report wants one.
+ *
+ * `declared` holds, by declaration, the function made only of the
+ * clauses of a method without a body (`WasmFunction.isClauseOnly`),
+ * whose body is among `bodies`. With it a call through an interface,
+ * and a call of an abstract method, is known by the declaration's
+ * clauses.
  */
 export function translate(
   body: IrBody,
   bodies: HashMap<WasmFunction, IrBody> | null = null,
   bounds: WriteBounds | null = null,
   hasReceiver: boolean = false,
+  declared: HashMap<NodeId, WasmFunction> | null = null,
 ): Translation {
-  return new Translator(body, bodies, null, bounds, hasReceiver).run();
+  return new Translator(body, bodies, null, bounds, hasReceiver, declared).run();
 }
 
 /**
@@ -592,6 +601,8 @@ final class Translator {
   #result: Translation;
   /** The bodies of the functions this one may call, or null to know no callee. */
   #bodies: HashMap<WasmFunction, IrBody> | null;
+  /** By declaration: the function made only of a bodiless method's clauses. */
+  #declared: HashMap<NodeId, WasmFunction> | null;
   /** What a call of each function may write, or null when a call may write anything. */
   #bounds: WriteBounds | null;
   /** Set when this body is a callee's, translated for one call of it. */
@@ -651,6 +662,11 @@ final class Translator {
   #sites: Sites;
   /** The calls of open methods among them, by their last instruction. */
   #openCalls = new HashMap<i32, IrCallSite>();
+  /**
+   * The calls through an interface whose member's declaration has
+   * clauses to read, by their last instruction.
+   */
+  #interfaceCalls = new HashMap<i32, IrInterfaceCallSite>();
   /** The reads of records' fields lowering recorded, by their last instruction. */
   #recordReads = new HashMap<i32, IrRecordReadSite>();
   /** The arrays of the records' fields, by name and width, made when first read. */
@@ -681,12 +697,14 @@ final class Translator {
     view: CalleeView | null,
     bounds: WriteBounds | null = null,
     hasReceiver: boolean = false,
+    declared: HashMap<NodeId, WasmFunction> | null = null,
   )
     : #body = body,
       #hasReceiver = hasReceiver,
       #terms = view?.terms ?? new Terms(),
       #result = new Translation(this.#terms),
       #bodies = bodies,
+      #declared = declared,
       #bounds = bounds,
       #view = view,
       #isFailure = new FixedArray<boolean>(body.blocks.length, false),
@@ -747,6 +765,11 @@ final class Translator {
       for (let call in sources.calls) {
         this.#openCalls[call.last] = call;
       }
+      for (let call in sources.interfaceCalls) {
+        if (this.#declaredClauses(call.declaration) != null) {
+          this.#interfaceCalls[call.last] = call;
+        }
+      }
       for (let read in sources.recordReads) {
         this.#recordReads[read.last] = read;
       }
@@ -786,18 +809,38 @@ final class Translator {
    * The blocks reachable from the entry, each after every block with a
    * forward edge to it. An edge to a block that is still being walked
    * comes back from inside a loop, and marks that block as a loop header.
+   *
+   * In a view of a body made only of a method's clauses, no edge reaches
+   * the return block: the body ends where a method's own would begin.
+   * The block is given in a view, so it is walked too, with what it
+   * reaches, after the blocks the entry reaches: an `ensures` reads the
+   * `old` values the entry made.
    */
   #orderBlocks(): GrowableArray<i32> {
-    let body = this.#body;
     // 0 not seen, 1 being walked, 2 done.
-    let state = new FixedArray<i32>(body.blocks.length, 0);
+    let state = new FixedArray<i32>(this.#body.blocks.length, 0);
+    let order = new GrowableArray<i32>();
+    this.#orderFrom(0, state, order);
+    let view = this.#view;
+    if (view != null && view.returnBlock >= 0 && state[view.returnBlock] == 0) {
+      this.#orderFrom(view.returnBlock, state, order);
+    }
+    return order;
+  }
+
+  /**
+   * Adds to `order` the blocks reachable from `root` that `state` has
+   * not seen, each after every block with a forward edge to it.
+   */
+  #orderFrom(root: i32, state: FixedArray<i32>, order: GrowableArray<i32>): void {
+    let body = this.#body;
     let postOrder = new GrowableArray<i32>();
     // The blocks being walked, and how many successors of each have been taken.
     let walking = new GrowableArray<i32>();
     let taken = new GrowableArray<i32>();
-    walking.push(0);
+    walking.push(root);
     taken.push(0);
-    state[0] = 1;
+    state[root] = 1;
     while (walking.length > 0) {
       let block = walking[walking.length - 1];
       let next = taken[taken.length - 1];
@@ -821,11 +864,9 @@ final class Translator {
         taken.pop();
       }
     }
-    let order = new GrowableArray<i32>();
     for (var index = postOrder.length - 1; index >= 0; index -= 1) {
       order.push(postOrder[index]);
     }
-    return order;
   }
 
   #terminatorOf(block: i32): i32 {
@@ -862,7 +903,8 @@ final class Translator {
     let body = this.#body;
     let terms = this.#terms;
     let conditions = this.#edgeConditions[block];
-    if (block != 0 && conditions.length == 0) {
+    let isGiven = this.#isGiven(block);
+    if (block != 0 && conditions.length == 0 && !isGiven) {
       // Nothing reaches the block by an edge the translation kept.
       return;
     }
@@ -870,11 +912,15 @@ final class Translator {
       // A clause's failure is asked about where the clause is checked.
       return;
     }
-    var reached = if (block == 0) terms.booleanConstant(true) else conditions[0];
+    var reached = if (block == 0 || conditions.length == 0) {
+      terms.booleanConstant(true)
+    } else {
+      conditions[0]
+    };
     for (var edge = 1; edge < conditions.length; edge += 1) {
       reached = terms.or(reached, conditions[edge]);
     }
-    if (this.#isGiven(block)) {
+    if (isGiven) {
       // A callee's return block, for a call that has returned.
       reached = terms.booleanConstant(true);
     }
@@ -889,6 +935,11 @@ final class Translator {
       // either way. After a write or a call, any field may have been
       // written.
       let isSet = sites.kinds[inst] != SiteKind.None;
+      // A call through an interface whose clauses are read: they speak
+      // of the heap before the call and the one after, and the call's
+      // last instruction is where the heap is forgotten.
+      let dispatched = this.#interfaceCalls.get(inst) ?? null;
+      let heapBefore = if (dispatched == null) null else this.#heapByField();
       if (sites.endsAWrite(inst)) {
         if (let (true, call) = this.#openCalls.get(inst)) {
           reached = this.#translateOpenCall(call, reached);
@@ -907,6 +958,9 @@ final class Translator {
         this.#translateUnknownBranch(inst, reached);
       } else if (!isSet) {
         reached = this.#translateInstruction(inst, op, reached);
+      }
+      if (dispatched != null && heapBefore != null) {
+        reached = this.#translateInterfaceCall(dispatched, heapBefore, reached);
       }
       if (let (true, read) = this.#recordReads.get(inst)) {
         this.#translateRecordRead(read);
@@ -1200,6 +1254,25 @@ final class Translator {
         }
       }
     }
+    // The clauses read at a call that dispatches name fields too.
+    let sources = body.sources;
+    if (withCallees && sources != null) {
+      for (let site in sources.calls) {
+        let calleeBody = this.#bodyWithClauses(this.#openCallee(site));
+        if (calleeBody != null) {
+          this.#collectFields(calleeBody, false);
+        }
+      }
+      for (let site in sources.interfaceCalls) {
+        let declared = this.#declaredClauses(site.declaration);
+        if (declared != null) {
+          let calleeBody = this.#bodyWithClauses(declared);
+          if (calleeBody != null) {
+            this.#collectFields(calleeBody, false);
+          }
+        }
+      }
+    }
   }
 
   #addField(field: WasmField): void {
@@ -1462,6 +1535,45 @@ final class Translator {
     return if (reference is IrRefFunc) reference.target else null;
   }
 
+  /**
+   * The function made only of the clauses of `declaration`, a method
+   * without a body, when the compile made one and its body is at hand.
+   */
+  #declaredClauses(declaration: Node | null): WasmFunction | null {
+    let declared = this.#declared;
+    let bodies = this.#bodies;
+    if (declaration == null || declared == null || bodies == null) {
+      return null;
+    }
+    if (let (true, func) = declared.get(declaration.id)) {
+      return if (bodies.has(func)) func else null;
+    }
+    return null;
+  }
+
+  /**
+   * The function whose body holds the clauses of an open call: the
+   * method the call names, or, for a method without a body, the
+   * function made of its declaration's clauses. The class's member
+   * table has that declaration (`MethodInfo.contractSource`): the
+   * method the call names is then a vtable slot's stub, with no node.
+   */
+  #openCallee(site: IrCallSite): WasmFunction {
+    let bodies = this.#bodies;
+    if (bodies != null && bodies.has(site.method)) {
+      return site.method;
+    }
+    if (let (true, info) = site.receiverClass.members.get(site.key)) {
+      if (info is MethodInfo) {
+        let declared = this.#declaredClauses(info.contractSource);
+        if (declared != null) {
+          return declared;
+        }
+      }
+    }
+    return site.method;
+  }
+
   /** A function's body, when it is at hand and records clauses to read. */
   #bodyWithClauses(callee: WasmFunction): IrBody | null {
     let bodies = this.#bodies;
@@ -1691,9 +1803,11 @@ final class Translator {
    * A call of an open method, which lowering recorded (`IrCallSite`):
    * in another program a subclass's body may be what runs. It may write
    * anything. The clauses of the method the call names are the ones
-   * every override keeps, so its `requires` are asked about here as at
-   * any call. What it ensures is not supposed yet: nothing checks an
-   * override against the clauses it takes on (#929).
+   * every override takes on and checks in its own body (contracts.md,
+   * "Methods without a body"), so they are read as a direct callee's
+   * are: its `requires` are asked about here, and what it ensures is
+   * supposed past the call. For an abstract method they are read from
+   * the body made of its clauses.
    */
   #translateOpenCall(site: IrCallSite, reached: Term): Term {
     let heapBefore = this.#heapByField();
@@ -1701,14 +1815,53 @@ final class Translator {
     let result = if (site.results.length == 1) site.results[0] else -1;
     return this.#readClauses(
       site.last,
-      site.method,
+      this.#openCallee(site),
       site.args,
       result,
       site.access?.loc ?? null,
       heapBefore,
       reached,
       reached,
-      false,
+      true,
+      this.#granted,
+    );
+  }
+
+  /**
+   * A call through an interface, which lowering recorded
+   * (`IrInterfaceCallSite`), of a method whose declaration has clauses.
+   * Every class that implements the method takes the clauses on, so
+   * they are read as a direct callee's are, from the body made of them.
+   *
+   * `heapBefore` is the heap before the call's last instruction, and
+   * the heap now is the one after it: forgotten, or as it was when the
+   * method promises to change nothing (`Sites`).
+   * The body's first parameter is the value held as the interface, and
+   * the call's first argument is the instance taken out of it.
+   */
+  #translateInterfaceCall(
+    site: IrInterfaceCallSite, heapBefore: ByField<Term>, reached: Term,
+  ): Term {
+    let callee = this.#declaredClauses(site.declaration);
+    if (callee == null) {
+      return reached;
+    }
+    let arguments = new GrowableArray<i32>();
+    arguments.push(site.receiver);
+    for (var index = 1; index < site.args.length; index += 1) {
+      arguments.push(site.args[index]);
+    }
+    let result = if (site.results.length == 1) site.results[0] else -1;
+    return this.#readClauses(
+      site.last,
+      callee,
+      arguments,
+      result,
+      site.access?.loc ?? null,
+      heapBefore,
+      reached,
+      reached,
+      true,
       this.#granted,
     );
   }
@@ -1760,7 +1913,9 @@ final class Translator {
     // shows: `this.count` in `increment`'s clause is `counter.count`
     // at the call `counter.increment()`.
     let written = new HashMap<String, String>();
-    let calleeHasReceiver = callee.classType != null && !callee.isStatic;
+    // A body made of a method's clauses has the receiver first, whether
+    // the method is a class's or an interface's.
+    let calleeHasReceiver = callee.isClauseOnly || (callee.classType != null && !callee.isStatic);
     for (var index = 0; index < count; index += 1) {
       let argument = arguments[index];
       let width = termWidth(body.resultType(argument));
