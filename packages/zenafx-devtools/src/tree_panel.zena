@@ -1,0 +1,1039 @@
+/**
+ * Elements tree panel (`ElementsTreePanel`) and Accessibility panel
+ * (`A11yPanel`) for `zenafx-devtools`.
+ */
+
+import {HashMap} from 'zena:collections';
+import {Option, Some, some, none} from 'zena:core';
+import {
+  Align,
+  Answer,
+  Axis,
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  Box,
+  ButtonVariant,
+  ButtonView,
+  Child,
+  ControlSize,
+  Cursor,
+  FlexWrap,
+  Icon,
+  IconSize,
+  Justify,
+  Overflow,
+  Role,
+  ScrollAxis,
+  ScrollView,
+  SearchInput,
+  SemanticTone,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  When,
+  WhiteSpace,
+  accentFillSoft,
+  accentStrokeStrong,
+  accentText,
+  backgroundProp,
+  borderBottomColorProp,
+  borderColorProp,
+  borderLeftColorProp,
+  borderSubtle,
+  cornerRadiusProp,
+  defaultFontMono,
+  fontSizeSm,
+  fontSizeXs,
+  full,
+  hovered,
+  iconChevronDown,
+  iconChevronRight,
+  itemBgActive,
+  itemBgHover,
+  px,
+  radiusMd,
+  radiusSm,
+  repeat,
+  surfaceCanvas,
+  surfaceChrome,
+  surfaceRaised,
+  surfaceSunken,
+  textColorProp,
+  textMuted,
+  textPrimary,
+  textSecondary,
+  textSizeProp,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {
+  DevToolsStore,
+  InspectNodeDetail,
+  InspectNodeInfo,
+  formatFixed1,
+  nodeShortLabel,
+} from './model.zena';
+
+class FlatTreeRow(node: InspectNodeInfo, depth: i32, hasChildren: boolean, expanded: boolean, matched: boolean)
+
+let panelRootStyle = Style {
+  width: full,
+  height: full,
+  grow: 1.0,
+  minHeight: px(0.0),
+  minWidth: px(0.0),
+  axis: Axis.Column,
+  align: Align.Stretch,
+
+  useProp(backgroundProp, surfaceCanvas)
+};
+
+let filterBarStyle = Style {
+  width: full,
+  shrink: 0.0,
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 6.0,
+  padding: { x: 8.0, y: 6.0 },
+  borderWidths: { bottom: 1.0 },
+
+  useProp(backgroundProp, surfaceChrome)
+  useProp(borderBottomColorProp, borderSubtle)
+};
+
+let searchInputWrapStyle = Style { grow: 1.0, shrink: 1.0, minWidth: px(80.0) };
+
+let scrollAreaStyle = Style {
+  width: full,
+  height: full,
+  grow: 1.0,
+  minHeight: px(0.0)
+};
+
+let treeListWrapStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { x: 4.0, y: 4.0 },
+  gap: 1.0
+};
+
+let rowBaseStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 5.0,
+  padding: { x: 6.0, y: 3.0 },
+  cursor: Cursor.Pointer,
+  borderWidths: { left: 2.0 },
+
+  useProp(cornerRadiusProp, radiusSm)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+  }
+};
+
+let rowSelectedStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 5.0,
+  padding: { x: 6.0, y: 3.0 },
+  cursor: Cursor.Pointer,
+  borderWidths: { left: 2.0 },
+
+  useProp(cornerRadiusProp, radiusSm)
+  useProp(backgroundProp, accentFillSoft)
+  useProp(borderLeftColorProp, accentStrokeStrong)
+};
+
+let rowHoveredStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 5.0,
+  padding: { x: 6.0, y: 3.0 },
+  cursor: Cursor.Pointer,
+  borderWidths: { left: 2.0 },
+
+  useProp(cornerRadiusProp, radiusSm)
+  useProp(backgroundProp, itemBgHover)
+};
+
+let disclosureBoxStyle = Style {
+  width: px(16.0),
+  height: px(18.0),
+  shrink: 0.0,
+  align: Align.Center,
+  justify: Justify.Center,
+  cursor: Cursor.Pointer,
+
+  useProp(cornerRadiusProp, radiusSm)
+  When(hovered) {
+    useProp(backgroundProp, itemBgActive)
+  }
+};
+
+let disclosureEmptyStyle = Style {
+  width: px(16.0),
+  height: px(18.0),
+  shrink: 0.0
+};
+
+let nodeIdTextStyle = Style {
+  shrink: 0.0,
+  fontFamily: defaultFontMono,
+  fontWeight: 600,
+  whiteSpace: WhiteSpace.NoWrap,
+
+  useProp(textSizeProp, fontSizeXs)
+  useProp(textColorProp, textMuted)
+};
+
+let nodeKindStyle = Style {
+  shrink: 0.0,
+  fontFamily: defaultFontMono,
+  fontWeight: 600,
+  whiteSpace: WhiteSpace.NoWrap,
+
+  useProp(textSizeProp, fontSizeXs)
+  useProp(textColorProp, textPrimary)
+};
+
+let nodeKindMatchedStyle = Style {
+  shrink: 0.0,
+  fontFamily: defaultFontMono,
+  fontWeight: 700,
+  whiteSpace: WhiteSpace.NoWrap,
+
+  useProp(textSizeProp, fontSizeXs)
+  useProp(textColorProp, accentText)
+};
+
+let nodeTextPreviewStyle = Style {
+  shrink: 1.0,
+  minWidth: px(0.0),
+  overflow: Overflow.Hidden,
+  whiteSpace: WhiteSpace.NoWrap,
+
+  useProp(textSizeProp, fontSizeXs)
+  useProp(textColorProp, textSecondary)
+};
+
+let countTextStyle = Style {
+  shrink: 0.0,
+  fontFamily: defaultFontMono,
+  whiteSpace: WhiteSpace.NoWrap,
+
+  useProp(textSizeProp, fontSizeXs)
+  useProp(textColorProp, textMuted)
+};
+
+let emptyBoxStyle = Style {
+  width: full,
+  padding: { x: 16.0, y: 24.0 },
+  axis: Axis.Column,
+  align: Align.Center,
+  justify: Justify.Center,
+  gap: 6.0
+};
+
+let emptyTextStyle = Style {
+  useProp(textSizeProp, fontSizeSm)
+  useProp(textColorProp, textMuted)
+};
+
+let a11yScrollContentStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  padding: { x: 12.0, y: 10.0 },
+  gap: 10.0
+};
+
+let a11yCardStyle = Style {
+  width: full,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  gap: 8.0,
+  padding: { x: 10.0, y: 10.0 },
+  borderWidth: 1.0,
+
+  useProp(backgroundProp, surfaceRaised)
+  useProp(borderColorProp, borderSubtle)
+  useProp(cornerRadiusProp, radiusMd)
+};
+
+let a11yHeaderRowStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  flexWrap: FlexWrap.Wrap,
+  gap: 8.0
+};
+
+let a11yHeaderLeftStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  flexWrap: FlexWrap.Wrap,
+  gap: 6.0,
+  grow: 1.0,
+  shrink: 1.0,
+  minWidth: px(0.0)
+};
+
+let sectionTitleStyle = Style {
+  fontWeight: 600,
+  whiteSpace: WhiteSpace.NoWrap,
+
+  useProp(textSizeProp, fontSizeXs)
+  useProp(textColorProp, textMuted)
+};
+
+let kvRowStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Start,
+  gap: 10.0,
+  padding: { x: 0.0, y: 3.0 },
+  borderWidths: { bottom: 1.0 },
+
+  useProp(borderBottomColorProp, borderSubtle)
+};
+
+let kvKeyStyle = Style {
+  width: px(96.0),
+  shrink: 0.0,
+  whiteSpace: WhiteSpace.NoWrap,
+
+  useProp(textSizeProp, fontSizeXs)
+  useProp(textColorProp, textMuted)
+};
+
+let kvValStyle = Style {
+  grow: 1.0,
+  shrink: 1.0,
+  minWidth: px(0.0),
+  fontFamily: defaultFontMono,
+
+  useProp(textSizeProp, fontSizeXs)
+  useProp(textColorProp, textPrimary)
+};
+
+let chipsWrapStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  flexWrap: FlexWrap.Wrap,
+  gap: 6.0
+};
+
+let jumpChipStyle = Style {
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 4.0,
+  padding: { x: 8.0, y: 4.0 },
+  cursor: Cursor.Pointer,
+  borderWidth: 1.0,
+
+  useProp(backgroundProp, surfaceSunken)
+  useProp(borderColorProp, borderSubtle)
+  useProp(cornerRadiusProp, radiusSm)
+  When(hovered) {
+    useProp(backgroundProp, itemBgHover)
+  }
+};
+
+let jumpChipTextStyle = Style {
+  fontFamily: defaultFontMono,
+  whiteSpace: WhiteSpace.NoWrap,
+
+  useProp(textSizeProp, fontSizeXs)
+  useProp(textColorProp, accentText)
+};
+
+function isOptionId(opt: Option<u32>, id: u32): boolean {
+  if (let Some {value} = opt) {
+    return value == id;
+  }
+  return false;
+}
+
+function optStringOr(opt: Option<String>, fallback: String) {
+  if (let Some {value} = opt) {
+    let trimmed = value.trim();
+    if (!trimmed.isEmpty) {
+      return trimmed;
+    }
+  }
+  return fallback;
+}
+
+function previewText(opt: Option<String>) {
+  if (let Some {value} = opt) {
+    let trimmed = value.trim();
+    if (!trimmed.isEmpty) {
+      if (trimmed.length > 32) {
+        return `"${trimmed.sliceBytes(0, 32)}..."`;
+      }
+      return `"${trimmed}"`;
+    }
+  }
+  return '';
+}
+
+function matchesQuery(node: InspectNodeInfo, needle: String): boolean {
+  let idText = `#${node.id}`;
+  if (idText.contains(needle) || `${node.id}`.contains(needle)) {
+    return true;
+  }
+  if (node.kind.toLowerCase().contains(needle)) {
+    return true;
+  }
+  if (let Some {value} = node.text) {
+    if (value.toLowerCase().contains(needle)) {
+      return true;
+    }
+  }
+  if (let Some {value} = node.role) {
+    if (value.toLowerCase().contains(needle)) {
+      return true;
+    }
+  }
+  if (let Some {value} = node.a11yName) {
+    if (value.toLowerCase().contains(needle)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function markAncestors(store: DevToolsStore, id: u32, include: HashMap<u32, boolean>) {
+  include[id] = true;
+  var cur = store.nodeInfo(id);
+  var steps = 0;
+  while (cur != null && steps < 128) {
+    steps += 1;
+    if (let Some {value as pid} = cur.parent) {
+      include[pid] = true;
+      cur = store.nodeInfo(pid);
+    } else {
+      cur = null;
+    }
+  }
+}
+
+function collectRows(store: DevToolsStore, node: InspectNodeInfo, depth: i32, filtering: boolean, includeMap: HashMap<u32, boolean>, matchedMap: HashMap<u32, boolean>, visited: HashMap<u32, boolean>, out: GrowableArray<FlatTreeRow>): void {
+  if (visited.has(node.id)) {
+    return;
+  }
+  visited[node.id] = true;
+
+  if (filtering && !includeMap.has(node.id)) {
+    return;
+  }
+
+  let hasChildren = node.children.length > 0;
+  let expanded = if (filtering) true else store.isExpanded(node.id);
+  let matched = if (filtering) matchedMap.has(node.id) else false;
+  out.push(new FlatTreeRow(node, depth, hasChildren, expanded, matched));
+
+  if (hasChildren && expanded) {
+    for (let cid in node.children) {
+      let child = store.nodeInfo(cid);
+      if (child != null) {
+        collectRows(
+          store,
+          child,
+          depth + 1,
+          filtering,
+          includeMap,
+          matchedMap,
+          visited,
+          out
+        );
+      }
+    }
+  }
+}
+
+final class ElementsRowView extends View {
+  #row: FlatTreeRow;
+  #store: DevToolsStore;
+
+  new(row: FlatTreeRow, store: DevToolsStore) : #row = row, #store = store, super() {}
+
+  #rowStyle(): Style {
+    if (isOptionId(this.#store.selectedId, this.#row.node.id)) {
+      return rowSelectedStyle;
+    }
+    if (isOptionId(this.#store.hoveredId, this.#row.node.id)) {
+      return rowHoveredStyle;
+    }
+    return rowBaseStyle;
+  }
+
+  build(): TemplateInstance {
+    let row = this.#row;
+    let node = row.node;
+    let indentPx = row.depth * 14 as f32;
+    let indentStyle = Style { width: px(indentPx), shrink: 0.0 };
+    let textPreview = previewText(node.text);
+    let roleLabel = optStringOr(node.role, '');
+
+    return @ui Box {
+      style: $(this.#rowStyle()),
+      role: Role.TreeItem,
+      mark: `devtools-tree-row-${node.id}`,
+      onPointerDown: (e) => {
+        this.#store.selectAndInspect(node.id);
+        return Answer.StopPropagation;
+      },
+      onEnter: () => {
+        this.#store.hoverPreview(some(node.id));
+      },
+      onLeave: () => {
+        if (isOptionId(this.#store.hoveredId, node.id)) {
+          this.#store.hoverPreview(none);
+        }
+      },
+
+      Box { style: indentStyle }
+      $(if (row.hasChildren) {
+        @ui Box {
+          style: disclosureBoxStyle,
+          mark: `devtools-tree-toggle-${node.id}`,
+          onPointerDown: (e) => {
+            this.#store.toggleExpanded(node.id);
+            return Answer.StopPropagation;
+          },
+
+          Icon(
+            if (row.expanded) iconChevronDown else iconChevronRight,
+            IconSize.Xs
+          )
+        };
+      } else {
+        @ui Box { style: disclosureEmptyStyle };
+      })
+      Text(`#${node.id}`) { style: nodeIdTextStyle }
+      Text(
+        node.kind
+      ) { style: if (row.matched) nodeKindMatchedStyle else nodeKindStyle }
+      $(if (!textPreview.isEmpty) {
+        @ui Text(textPreview) { style: nodeTextPreviewStyle };
+      } else {
+        null;
+      })
+      $(if (!roleLabel.isEmpty) {
+        new Badge(
+          roleLabel,
+          SemanticTone.Neutral,
+          BadgeVariant.Outline,
+          BadgeSize.Sm
+        );
+      } else {
+        null;
+      })
+      $(if (node.focused) {
+        new Badge(
+          'focused',
+          SemanticTone.Accent,
+          BadgeVariant.Soft,
+          BadgeSize.Sm
+        );
+      } else {
+        null;
+      })
+      $(if (node.hovered) {
+        new Badge(
+          'hovered',
+          SemanticTone.Neutral,
+          BadgeVariant.Soft,
+          BadgeSize.Sm
+        );
+      } else {
+        null;
+      })
+      $(if (node.spilled) {
+        new Badge(
+          'spilled',
+          SemanticTone.Warning,
+          BadgeVariant.Soft,
+          BadgeSize.Sm
+        );
+      } else {
+        null;
+      })
+    };
+  }
+}
+
+/**
+ * Filterable hierarchical scene tree inspector synced with host selection and
+ * hover highlights.
+ */
+export class ElementsTreePanel extends View {
+  #store: DevToolsStore;
+
+  new(store: DevToolsStore) : #store = store, super() {}
+
+  #visibleRows(): Array<FlatTreeRow> {
+    let _exp = this.#store.expandedVersion;
+    let snap = this.#store.snapshot;
+    if (snap == null || snap.nodes.length == 0) {
+      return [];
+    }
+
+    let needle = this.#store.searchQuery.trim().toLowerCase();
+    let filtering = !needle.isEmpty;
+    let includeMap = new HashMap<u32, boolean>();
+    let matchedMap = new HashMap<u32, boolean>();
+
+    if (filtering) {
+      for (let node in snap.nodes) {
+        if (matchesQuery(node, needle)) {
+          matchedMap[node.id] = true;
+          markAncestors(this.#store, node.id, includeMap);
+        }
+      }
+    }
+
+    let visited = new HashMap<u32, boolean>();
+    let out = new GrowableArray<FlatTreeRow>();
+    collectRows(
+      this.#store,
+      snap.nodes[0],
+      0,
+      filtering,
+      includeMap,
+      matchedMap,
+      visited,
+      out
+    );
+    return out.toArray();
+  }
+
+  #nodeCountLabel(): String {
+    let snap = this.#store.snapshot;
+    if (snap == null) {
+      return '0 nodes';
+    }
+    return `${snap.nodes.length} nodes`;
+  }
+
+  #expandAll(): void {
+    let snap = this.#store.snapshot;
+    if (snap == null) {
+      return;
+    }
+    for (let node in snap.nodes) {
+      if (node.children.length > 0) {
+        this.#store.treeExpandedIds[node.id] = true;
+      }
+    }
+    this.#store.expandedVersion += 1;
+  }
+
+  #collapseAll(): void {
+    let snap = this.#store.snapshot;
+    if (snap == null || snap.nodes.length == 0) {
+      return;
+    }
+    this.#store.treeExpandedIds.clear();
+    this.#store.treeExpandedIds[snap.nodes[0].id] = true;
+    this.#store.expandedVersion += 1;
+  }
+
+  #renderTreeBody(): Child {
+    let rows = this.#visibleRows();
+    if (rows.length == 0) {
+      return @ui Box {
+        style: emptyBoxStyle,
+
+        Text('No matching elements in the scene.') { style: emptyTextStyle }
+      };
+    }
+    return repeat(
+      rows,
+      (r) => `${r.node.id}:${r.depth}:${if (r.expanded) 1 else 0}:${if (r.matched) 1 else 0}`,
+      (r) => new ElementsRowView(r, this.#store)
+    );
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: panelRootStyle,
+      role: Role.Region,
+      ariaLabel: 'Elements tree',
+
+      Box {
+        style: filterBarStyle,
+
+        Box {
+          style: searchInputWrapStyle,
+
+          SearchInput(
+            this.#store.searchQuery,
+            'Filter nodes...',
+            (v) => {
+              this.#store.searchQuery = v;
+            },
+            null,
+            () => {
+              this.#store.searchQuery = '';
+            },
+            ControlSize.Sm,
+            false,
+            false,
+            false,
+            'Filter Elements tree'
+          ) { value: $(this.#store.searchQuery) }
+        }
+        ButtonView(
+          '+',
+          () => {
+            this.#expandAll();
+          },
+          ButtonVariant.Ghost,
+          ControlSize.Sm,
+          null,
+          null,
+          false,
+          false,
+          false,
+          'Expand all nodes'
+        )
+        ButtonView(
+          '-',
+          () => {
+            this.#collapseAll();
+          },
+          ButtonVariant.Ghost,
+          ControlSize.Sm,
+          null,
+          null,
+          false,
+          false,
+          false,
+          'Collapse all nodes'
+        )
+        Text($(this.#nodeCountLabel())) { style: countTextStyle }
+      }
+      ScrollView(
+        ScrollAxis.Both,
+        null,
+        null,
+        null,
+        Role.Tree,
+        'DOM elements tree',
+        scrollAreaStyle
+      ) {
+        Box {
+          style: treeListWrapStyle,
+
+          $(this.#renderTreeBody())
+        }
+      }
+    };
+  }
+}
+
+function formatA11yValue(node: InspectNodeInfo) {
+  var hasAny = false;
+  var out = '';
+  if (let Some {value} = node.a11yValueText) {
+    out = `"${value}"`;
+    hasAny = true;
+  }
+  if (let Some {value} = node.a11yValueNow) {
+    let nowStr = formatFixed1(value as f64, true);
+    out = if (hasAny) `${out} (now=${nowStr})` else `now=${nowStr}`;
+    hasAny = true;
+  }
+  if (let Some {value} = node.a11yValueMin) {
+    let minStr = formatFixed1(value as f64, true);
+    out = if (hasAny) `${out}, min=${minStr}` else `min=${minStr}`;
+    hasAny = true;
+  }
+  if (let Some {value} = node.a11yValueMax) {
+    let maxStr = formatFixed1(value as f64, true);
+    out = if (hasAny) `${out}, max=${maxStr}` else `max=${maxStr}`;
+    hasAny = true;
+  }
+  return if (hasAny) out else '—';
+}
+
+function renderKV(key: String, val: String) {
+  return @ui Box {
+    style: kvRowStyle,
+
+    Text(key) { style: kvKeyStyle }
+    Text(val) { style: kvValStyle }
+  };
+}
+
+function renderJumpChip(store: DevToolsStore, id: u32) {
+  let info = store.nodeInfo(id);
+  let label = if (info != null) nodeShortLabel(info) else `#${id}`;
+  return @ui Box {
+    style: jumpChipStyle,
+    role: Role.Button,
+    mark: `devtools-a11y-jump-${id}`,
+    onPointerDown: (e) => {
+      store.selectAndInspect(id);
+      return Answer.StopPropagation;
+    },
+
+    Text(label) { style: jumpChipTextStyle }
+  };
+}
+
+/**
+ * Accessibility inspector showing WAI-ARIA role, name, description, states,
+ * value range, focus trigger, and clickable accessibility parent/child links.
+ */
+export class A11yPanel extends View {
+  #store: DevToolsStore;
+
+  new(store: DevToolsStore) : #store = store, super() {}
+
+  #renderChildChips(children: Array<u32>): Array<TemplateInstance> {
+    let chips = new GrowableArray<TemplateInstance>(children.length);
+    for (let cid in children) {
+      chips.push(renderJumpChip(this.#store, cid));
+    }
+    return chips.toArray();
+  }
+
+  #renderDetail(detail: InspectNodeDetail): TemplateInstance {
+    let node = detail.node;
+    let roleText = optStringOr(node.role, 'none');
+    let nameText = optStringOr(node.a11yName, '—');
+    let descText = optStringOr(node.a11yDescription, '—');
+    let liveText = optStringOr(node.a11yLive, '—');
+    let levelText = if (let Some {value} = node.a11yLevel) `h${value}` else '—';
+    let valueText = formatA11yValue(node);
+    let anyFlag = node.focused
+      || node.hovered
+      || node.pressed
+      || node.editable
+      || node.unselectable
+      || node.spilled;
+
+    return @ui Box {
+      style: a11yScrollContentStyle,
+
+      Box {
+        style: a11yCardStyle,
+
+        Box {
+          style: a11yHeaderRowStyle,
+
+          Box {
+            style: a11yHeaderLeftStyle,
+
+            Text(`#${node.id}`) { style: nodeIdTextStyle }
+            Text(node.kind) { style: nodeKindStyle }
+            Badge(
+              roleText,
+              SemanticTone.Accent,
+              BadgeVariant.Soft,
+              BadgeSize.Sm
+            )
+            $(if (node.focusable) {
+              new Badge(
+                'focusable',
+                SemanticTone.Success,
+                BadgeVariant.Outline,
+                BadgeSize.Sm
+              );
+            } else {
+              new Badge(
+                'not focusable',
+                SemanticTone.Neutral,
+                BadgeVariant.Outline,
+                BadgeSize.Sm
+              );
+            })
+          }
+          ButtonView(
+            'Focus Node',
+            () => {
+              this.#store.focusSelected();
+            },
+            ButtonVariant.Outline,
+            ControlSize.Sm,
+            null,
+            null,
+            false,
+            false,
+            !node.focusable,
+            'Move focus to selected node'
+          )
+        }
+        $(renderKV('Role', roleText))
+        $(renderKV('Name', nameText))
+        $(renderKV('Description', descText))
+        $(renderKV('Heading Level', levelText))
+        $(renderKV('Live Region', liveText))
+        $(renderKV('Value', valueText))
+      }
+      Box {
+        style: a11yCardStyle,
+
+        Text('A11y States') { style: sectionTitleStyle }
+        $(if (node.a11yStates.length == 0) {
+          @ui Text('No active accessibility states.') { style: emptyTextStyle };
+        } else {
+          @ui Box {
+            style: chipsWrapStyle,
+
+            $(repeat(
+              node.a11yStates,
+              (st) => st,
+              (st) => new Badge(
+                st,
+                SemanticTone.Accent,
+                BadgeVariant.Soft,
+                BadgeSize.Sm
+              )
+            ))
+          };
+        })
+        Text('Node Flags') { style: sectionTitleStyle }
+        Box {
+          style: chipsWrapStyle,
+
+          $(if (node.focused) {
+            new Badge(
+              'focused',
+              SemanticTone.Accent,
+              BadgeVariant.Solid,
+              BadgeSize.Sm
+            );
+          } else {
+            null;
+          })
+          $(if (node.hovered) {
+            new Badge(
+              'hovered',
+              SemanticTone.Neutral,
+              BadgeVariant.Soft,
+              BadgeSize.Sm
+            );
+          } else {
+            null;
+          })
+          $(if (node.pressed) {
+            new Badge(
+              'pressed',
+              SemanticTone.Neutral,
+              BadgeVariant.Soft,
+              BadgeSize.Sm
+            );
+          } else {
+            null;
+          })
+          $(if (node.editable) {
+            new Badge(
+              'editable',
+              SemanticTone.Success,
+              BadgeVariant.Soft,
+              BadgeSize.Sm
+            );
+          } else {
+            null;
+          })
+          $(if (node.unselectable) {
+            new Badge(
+              'unselectable',
+              SemanticTone.Neutral,
+              BadgeVariant.Soft,
+              BadgeSize.Sm
+            );
+          } else {
+            null;
+          })
+          $(if (node.spilled) {
+            new Badge(
+              'spilled',
+              SemanticTone.Warning,
+              BadgeVariant.Soft,
+              BadgeSize.Sm
+            );
+          } else {
+            null;
+          })
+          $(if (!anyFlag) {
+            @ui Text('None active') { style: emptyTextStyle };
+          } else {
+            null;
+          })
+        }
+      }
+      Box {
+        style: a11yCardStyle,
+
+        Text('Accessibility Tree') { style: sectionTitleStyle }
+        Text('Parent') { style: kvKeyStyle }
+        $(if (let Some {value as pid} = detail.a11yParent) {
+          @ui Box {
+            style: chipsWrapStyle,
+
+            $(renderJumpChip(this.#store, pid))
+          };
+        } else {
+          @ui Text('None (accessibility root)') { style: emptyTextStyle };
+        })
+        Text(`Children (${detail.a11yChildren.length})`) { style: kvKeyStyle }
+        $(if (detail.a11yChildren.length == 0) {
+          @ui Text('No accessibility children.') { style: emptyTextStyle };
+        } else {
+          @ui Box {
+            style: chipsWrapStyle,
+
+            $(this.#renderChildChips(detail.a11yChildren))
+          };
+        })
+      }
+    };
+  }
+
+  #renderA11yBody(): TemplateInstance {
+    let detail = this.#store.selectedDetail;
+    if (detail == null) {
+      return @ui Box {
+        style: emptyBoxStyle,
+
+        Text(
+          'Select a node in Elements or enable Pick to inspect accessibility metadata.'
+        ) { style: emptyTextStyle }
+      };
+    }
+    return this.#renderDetail(detail);
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: panelRootStyle,
+      role: Role.Region,
+      ariaLabel: 'Accessibility inspector',
+
+      ScrollView(
+        ScrollAxis.Vertical,
+        null,
+        null,
+        null,
+        Role.Generic,
+        'A11y details',
+        scrollAreaStyle
+      ) {
+        $(this.#renderA11yBody())
+      }
+    };
+  }
+}
