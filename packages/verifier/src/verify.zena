@@ -306,6 +306,11 @@ export final class Verifier implements LoweredBodySink {
   #skipped = new GrowableArray<Skipped>();
   /** Every body handed over, by its function: a call is known by its callee's clauses. */
   #bodies = new HashMap<WasmFunction, IrBody>();
+  /**
+   * By declaration: the function made only of the clauses of a method
+   * without a body, which a call that names the declaration is read by.
+   */
+  #declared = new HashMap<NodeId, WasmFunction>();
   /** The bodies still to verify. */
   #waiting = new GrowableArray<Waiting>();
   /** How many conflicts the solver may have on one clause before giving up. */
@@ -354,6 +359,10 @@ export final class Verifier implements LoweredBodySink {
     // that name the declaration, and has nothing of its own to prove:
     // its return block is reached by no edge.
     if (func.isClauseOnly) {
+      let declaration = func.node;
+      if (declaration != null) {
+        this.#declared[declaration.id] = func;
+      }
       return;
     }
     let includes = this.includes;
@@ -390,7 +399,7 @@ export final class Verifier implements LoweredBodySink {
   }
 
   #verify(name: String, body: IrBody, bounds: WriteBounds, hasReceiver: boolean): void {
-    let translation = translate(body, this.#bodies, bounds, hasReceiver);
+    let translation = translate(body, this.#bodies, bounds, hasReceiver, this.#declared);
     if (translation.checks.length == 0) {
       return;
     }

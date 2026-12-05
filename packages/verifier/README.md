@@ -67,9 +67,10 @@ as unknown (`docs/design/library-proofs.md`, "Open operations"):
   for a method that assigns `this.balance`, where it is for a `final`
   class or a `#balance` field.
 - **A write of one, and a call of a method of such a class**, may run a
-  body the client wrote, which may write any field. What the method
-  ensures is not supposed after the call yet. Its `requires` is asked
-  about at the call as at any call.
+  body the client wrote, which may write any field. The method's
+  clauses are every override's too, so its `requires` is asked about
+  at the call and what it ensures is supposed after it, as for any
+  call.
 
 Those are the two kinds of operation the compiler records so far. The
 proofs do not yet cover the others, `==` and `hashCode` on such a
@@ -192,6 +193,28 @@ export function quarter(n: i32): i32
 - **What the callee ensures is supposed after the call**, for an
   unmarked `ensures`, which the callee checks before it returns, and
   for a `static` one, which is the callee's to prove.
+
+- **A call through an interface is known by the clauses of the
+  interface's method**, and a call of an abstract method by the
+  method's own. Every class that implements or overrides the method
+  takes its clauses on, and is verified against them in its own body.
+
+  ```zena
+  interface Gauge {
+    level(scale: i32): i32
+      requires (scale > 0)
+      ensures (result >= 0);
+  }
+
+  export function reading(gauge: Gauge): i32 ensures (result >= 0) {
+    return gauge.level(2);
+  }
+  ```
+
+  `reading`'s clause is proved, and so is the question its call asks
+  about `requires (scale > 0)`. A method of a generic interface or
+  class is not read this way yet, nor is an abstract method that
+  implements an interface's method with clauses.
 
 A function with no clauses tells its callers nothing: the verifier does
 not read a callee's body for them.
@@ -325,9 +348,8 @@ report says when that may be the case.
 - **What a call returns, beyond what its callee ensures.** That covers
   a callee with no `ensures`, a callee's `debug ensures` (a release
   build does not check it, and a caller is not told whether it was
-  proved), and every call that is not a direct call of a function: a
-  call through an interface, of a method a subclass overrides, or of a
-  function value.
+  proved), a call of a function value, and, in a program, a call of a
+  method that a subclass in the program overrides.
 - **What a constructor's body or initializers compute.** A new object's
   field is known where the constructor's declaration hands a parameter
   to it, as `new(this.count)` and `new(count: i32) : #count = count` do.
@@ -341,9 +363,7 @@ report says when that may be the case.
   object, also for one the callee cannot reach.
 - **What a call through a function value leaves alone**: nothing. A
   call through an interface leaves everything alone when the member
-  is `readonly` or a getter, and nothing otherwise. What an interface's
-  method ensures is not known yet, for want of clauses on a method
-  without a body that the verifier can read (#929).
+  is `readonly` or a getter, and nothing otherwise.
 - **That two references the function was given are two objects**,
   unless a clause says so. A new object is known to differ from every
   reference the function has by then. It is not known to differ from

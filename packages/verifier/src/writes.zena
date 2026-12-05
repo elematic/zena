@@ -58,7 +58,10 @@ export enum SiteKind {
   Read,
   /** Part of a write of an open member. */
   Write,
-  /** Part of a call of an open method. */
+  /**
+   * Part of a call of an open method, or of a call through an interface
+   * of a member that does not promise to change nothing.
+   */
   Call,
 }
 
@@ -96,12 +99,13 @@ export final class Sites {
         this.#mark(site.first, site.last, SiteKind.Read);
       }
       // A call through an interface of a member that promises to change
-      // nothing is a read too. Any other is left as the `call_ref` it
-      // is, which may write anything.
+      // nothing is a read too. Any other is a call that may write
+      // anything. Its instructions load a vtable and a slot of it,
+      // which say nothing of the program's values, so none is read.
       for (let site in sources.interfaceCalls) {
-        if (promisesNoChange(site)) {
-          this.#mark(site.first, site.last, SiteKind.Read);
-        }
+        this.#mark(
+          site.first, site.last, if (promisesNoChange(site)) SiteKind.Read else SiteKind.Call
+        );
       }
     }
   }
