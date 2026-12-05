@@ -1,0 +1,211 @@
+/**
+ * In-process Zena UI tests for `BoxModelStylesPanel` and `PerfPanel` over
+ * `TestHost` and `zenafx:host/devtools@0.1.0`, verifying box-model rendering,
+ * property origin filtering, frame timings breakdown, capture controls, and
+ * Light/Dark @2x visuals.
+ */
+
+import {suite, test} from 'zena:test';
+import {greater, isTrue} from 'zena:assert';
+import {Some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  Overflow,
+  Style,
+  TemplateInstance,
+  Text,
+  View,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  full,
+  px,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {TestHost, runUiTests} from 'zenafx-ui/testing/test_host';
+import {ThemeProvider} from 'zenafx-ui/tokens/provider';
+import {
+  borderSubtle,
+  borderWidth,
+  darkTheme,
+  lightTheme,
+  radiusMd,
+  surfaceCanvas,
+  surfaceChrome,
+} from 'zenafx-ui/tokens/theme';
+import {Button, ButtonVariant} from 'zenafx-ui/views/controls/button';
+import {ControlSize} from 'zenafx-ui/views/controls/common';
+import {DevToolsStore} from '../../src/model.zena';
+import {PerfPanel} from '../../src/perf_panel.zena';
+import {BoxModelStylesPanel} from '../../src/styles_panel.zena';
+
+let rootStyle = Style {
+  width: px(1080.0),
+  height: px(760.0),
+  padding: { all: 12.0 },
+  gap: 10.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+
+  useProp(backgroundProp, surfaceCanvas)
+};
+
+let targetBarStyle = Style {
+  width: full,
+  padding: { x: 12.0, y: 8.0 },
+  gap: 12.0,
+  axis: Axis.Row,
+  align: Align.Center,
+  shrink: 0.0,
+
+  useProp(backgroundProp, surfaceChrome)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+};
+
+let splitRowStyle = Style {
+  width: full,
+  grow: 1.0,
+  gap: 12.0,
+  axis: Axis.Row,
+  align: Align.Stretch
+};
+
+let halfPaneStyle = Style {
+  grow: 1.0,
+  width: px(0.0),
+  height: full,
+  overflow: Overflow.Hidden,
+  axis: Axis.Column,
+  align: Align.Stretch,
+
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+};
+
+final class PanelsHarnessView extends View {
+  @signal var dark: boolean = false;
+  store: DevToolsStore;
+  #stylesPanel: BoxModelStylesPanel;
+  #perfPanel: PerfPanel;
+
+  new(s: DevToolsStore = new DevToolsStore()) : store = s, #stylesPanel = new BoxModelStylesPanel(
+    s
+  ), #perfPanel = new PerfPanel(s), super() {}
+
+  build(): TemplateInstance {
+    return @ui ThemeProvider {
+      theme: $(if (this.dark) darkTheme else lightTheme),
+
+      Box {
+        style: rootStyle,
+
+        Box {
+          style: targetBarStyle,
+
+          Button {
+            label: 'Inspect Target',
+            variant: ButtonVariant.Solid,
+            size: ControlSize.Md,
+            onPress: () => {}
+          }
+          Text('DevTools Panels Specimen') {}
+        }
+        Box {
+          style: splitRowStyle,
+
+          Box {
+            style: halfPaneStyle,
+
+            $(this.#stylesPanel)
+          }
+          Box {
+            style: halfPaneStyle,
+
+            $(this.#perfPanel)
+          }
+        }
+      }
+    };
+  }
+}
+
+let tests = suite(
+  'zenafx-devtools BoxModelStylesPanel and PerfPanel',
+  () => {
+    test(
+      'renders box model, filters resolved properties, displays frame timings, and supports Light/Dark themes',
+      async () => {
+        let view = new PanelsHarnessView();
+        let host = await TestHost.mount(
+          view,
+          { width: 1080 as u32, height: 760 as u32, scale: 2.0 as f32 }
+        );
+        host.setEnv(false, false, false, 1.0 as f32);
+
+        view.store.refresh();
+        let targetMatches = host.findText('Inspect Target', true);
+        greater(targetMatches.length, 0);
+        let textId = targetMatches[0].id;
+        var targetId = textId;
+        let textInfo = view.store.nodeInfo(textId);
+        if (textInfo != null) {
+          if (let Some {value as pid} = textInfo.parent) {
+            targetId = pid;
+          }
+        }
+        view.store.selectAndInspect(targetId);
+        view.store.refreshStats();
+        await host.settle();
+
+        let snap1 = host.sceneSnapshot();
+        isTrue(snap1.contains('BOX MODEL & LAYOUT'));
+        isTrue(snap1.contains('margin'));
+        isTrue(snap1.contains('padding'));
+        isTrue(snap1.contains('Matched Rules'));
+        isTrue(snap1.contains('Resolved Properties'));
+        isTrue(snap1.contains('FRAME TIMINGS BREAKDOWN'));
+        isTrue(snap1.contains('RENDER & DAMAGE COUNTERS'));
+        isTrue(snap1.contains('Capture Viewport PNG'));
+
+        let detail = view.store.selectedDetail;
+        isTrue(detail != null);
+        if (detail != null) {
+          let totalProps = detail.resolvedProperties.length;
+          greater(totalProps, 0);
+          isTrue(snap1.contains(`(${totalProps}/${totalProps})`));
+
+          view.store.propFilter = 'background';
+          await host.settle();
+          let filteredSnap = host.sceneSnapshot();
+          isTrue(filteredSnap.contains('background'));
+          isTrue(!filteredSnap.contains(`(${totalProps}/${totalProps})`));
+          view.store.propFilter = '';
+          await host.settle();
+        }
+
+        let lightShot = host.screenshot('out/devtools_panels_light_2x.png');
+        isTrue(lightShot.contains('devtools_panels_light_2x.png'));
+
+        view.dark = true;
+        host.setEnv(true, false, false, 1.0 as f32);
+        await host.settle();
+        let darkShot = host.screenshot('out/devtools_panels_dark_2x.png');
+        isTrue(darkShot.contains('devtools_panels_dark_2x.png'));
+
+        host.unmount();
+      }
+    );
+  }
+);
+
+export async function main(): Future<void> {
+  await runUiTests([tests]);
+}

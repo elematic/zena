@@ -1,0 +1,1062 @@
+/**
+ * Chrome DevTools-inspired Box Model visualizer, matched/inline/resolved style
+ * inspector, and flag/token breakdown (`BoxModelStylesPanel`) for `zenafx-devtools`.
+ */
+
+import {Some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {
+  Align,
+  Axis,
+  Box,
+  Child,
+  FlexWrap,
+  Justify,
+  Style,
+  TemplateInstance,
+  Text,
+  TextOverflow,
+  View,
+  WhiteSpace,
+  backgroundProp,
+  borderColorProp,
+  borderWidthProp,
+  cornerRadiusProp,
+  full,
+  px,
+  pct,
+  repeat,
+  textColorProp,
+  textSizeProp,
+  ui,
+  useProp,
+} from 'zenafx-ui';
+import {blue, fromHex, withAlpha} from 'zenafx-ui/tokens/palette';
+import {
+  accentFillSoft,
+  accentStrokeSubtle,
+  accentText,
+  borderDefault,
+  borderSubtle,
+  borderWidth,
+  defaultFontMono,
+  fontSizeSm,
+  fontSizeXs,
+  neutralFillSoft,
+  neutralFillSubtle,
+  radiusMd,
+  radiusSm,
+  successFillSoft,
+  successStrokeSubtle,
+  textMuted,
+  textPrimary,
+  textSecondary,
+} from 'zenafx-ui/tokens/theme';
+import {Button, ButtonVariant} from 'zenafx-ui/views/controls/button';
+import {ControlSize} from 'zenafx-ui/views/controls/common';
+import {SearchInput} from 'zenafx-ui/views/controls/text_input';
+import {Disclosure} from 'zenafx-ui/views/layout/disclosure';
+import {ScrollAxis, ScrollView} from 'zenafx-ui/views/layout/scroll_view';
+import {
+  Badge,
+  BadgeSize,
+  BadgeVariant,
+  SemanticTone,
+} from 'zenafx-ui/views/text/callout';
+import {
+  DevToolsStore,
+  InspectDecl,
+  InspectFlag,
+  InspectNodeDetail,
+  InspectNodeInfo,
+  InspectNumber,
+  MatchedRule,
+  Rect,
+  ResolvedProperty,
+  formatFixed2,
+  formatPx,
+} from './model.zena';
+
+let panelRootStyle = Style {
+  width: full,
+  height: full,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let scrollBodyStyle = Style {
+  width: full,
+  padding: { top: 10.0, right: 14.0, bottom: 10.0, left: 10.0 },
+  gap: 10.0,
+  axis: Axis.Column,
+  align: Align.Stretch
+};
+
+let sectionCardStyle = Style {
+  width: full,
+  padding: { all: 10.0 },
+  gap: 8.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  shrink: 0.0,
+
+  useProp(backgroundProp, neutralFillSubtle)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusMd)
+};
+
+let wrapRowStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  flexWrap: FlexWrap.Wrap,
+  align: Align.Center,
+  gap: 6.0,
+  shrink: 0.0
+};
+
+let headerTitleStyle = Style {
+  fontFamily: defaultFontMono,
+  fontWeight: 600,
+  shrink: 0.0,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeSm)
+};
+
+let sectionHeadingStyle = Style {
+  fontWeight: 600,
+  shrink: 0.0,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let mutedCaptionStyle = Style {
+  shrink: 0.0,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let monoKeyStyle = Style {
+  fontFamily: defaultFontMono,
+  fontWeight: 500,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+
+  useProp(textColorProp, accentText)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let monoValStyle = Style {
+  fontFamily: defaultFontMono,
+  shrink: 1.0,
+  textOverflow: TextOverflow.Ellipsis,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let monoDefaultValStyle = Style {
+  fontFamily: defaultFontMono,
+  shrink: 1.0,
+  textOverflow: TextOverflow.Ellipsis,
+
+  useProp(textColorProp, textMuted)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let metaValStyle = Style {
+  fontFamily: defaultFontMono,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let marginBoxStyle = Style {
+  width: full,
+  padding: { x: 6.0, y: 4.0 },
+  gap: 3.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  background: withAlpha(fromHex(0xFB923C), 0.16 as f32),
+  borderColor: withAlpha(fromHex(0xF97316), 0.55 as f32),
+  borderWidth: 1.0,
+
+  useProp(cornerRadiusProp, radiusSm)
+};
+
+let borderBoxStyle = Style {
+  width: full,
+  padding: { x: 6.0, y: 4.0 },
+  gap: 3.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  background: withAlpha(fromHex(0xFDE047), 0.22 as f32),
+  borderColor: withAlpha(fromHex(0xEAB308), 0.58 as f32),
+  borderWidth: 1.0,
+
+  useProp(cornerRadiusProp, radiusSm)
+};
+
+let paddingBoxStyle = Style {
+  width: full,
+  padding: { x: 6.0, y: 4.0 },
+  gap: 3.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  borderWidth: 1.0,
+
+  useProp(backgroundProp, successFillSoft)
+  useProp(borderColorProp, successStrokeSubtle)
+  useProp(cornerRadiusProp, radiusSm)
+};
+
+let contentBoxStyle = Style {
+  width: full,
+  minHeight: px(32.0),
+  padding: { x: 8.0, y: 6.0 },
+  gap: 2.0,
+  axis: Axis.Column,
+  align: Align.Center,
+  justify: Justify.Center,
+  borderWidth: 1.0,
+
+  useProp(backgroundProp, accentFillSoft)
+  useProp(borderColorProp, accentStrokeSubtle)
+  useProp(cornerRadiusProp, radiusSm)
+};
+
+let boxBandTopRowStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween
+};
+
+let boxBandMiddleRowStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 4.0
+};
+
+let boxEdgeTextStyle = Style {
+  fontFamily: defaultFontMono,
+  minWidth: px(24.0),
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+
+  useProp(textColorProp, textPrimary)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let boxBandTagStyle = Style {
+  width: px(52.0),
+  fontWeight: 600,
+  whiteSpace: WhiteSpace.NoWrap,
+  shrink: 0.0,
+
+  useProp(textColorProp, textSecondary)
+  useProp(textSizeProp, fontSizeXs)
+};
+
+let metaGridRowStyle = Style {
+  width: full,
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  gap: 8.0,
+  shrink: 0.0
+};
+
+let ruleCardStyle = Style {
+  width: full,
+  padding: { all: 8.0 },
+  gap: 4.0,
+  axis: Axis.Column,
+  align: Align.Stretch,
+  shrink: 0.0,
+
+  useProp(backgroundProp, neutralFillSoft)
+  useProp(borderColorProp, borderSubtle)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusSm)
+};
+
+let declRowStyle = Style {
+  width: full,
+  padding: { x: 4.0, y: 2.0 },
+  axis: Axis.Row,
+  align: Align.Center,
+  gap: 6.0,
+  shrink: 0.0
+};
+
+let propRowStyle = Style {
+  width: full,
+  padding: { x: 6.0, y: 4.0 },
+  axis: Axis.Row,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  gap: 8.0,
+  shrink: 0.0,
+  borderWidths: { bottom: 1.0 },
+
+  useProp(borderColorProp, borderSubtle)
+};
+
+let swatchChipStyle = Style {
+  width: px(12.0),
+  height: px(12.0),
+  shrink: 0.0,
+
+  useProp(borderColorProp, borderDefault)
+  useProp(borderWidthProp, borderWidth)
+  useProp(cornerRadiusProp, radiusSm)
+};
+
+function fmtEdge(v: f32) {
+  if (v > -0.05 && v < 0.05) {
+    return '-';
+  }
+  return formatPx(v);
+}
+
+function fmtRectSummary(r: Rect) {
+  return `(${formatPx(
+    r.x
+  )}, ${formatPx(r.y)}) ${formatPx(r.width)} × ${formatPx(r.height)}`;
+}
+
+function originTone(origin: String) {
+  let lower = origin.toLowerCase();
+  if (lower.contains('inline')) {
+    return SemanticTone.Success;
+  }
+  if (lower.contains('stylesheet') || lower.contains('rule')) {
+    return SemanticTone.Accent;
+  }
+  if (lower.contains('platform')) {
+    return SemanticTone.Warning;
+  }
+  return SemanticTone.Neutral;
+}
+
+function buildBoxBand(label: String, topVal: f32, rightVal: f32, bottomVal: f32, leftVal: f32, bandStyle: Style, innerChild: Child) {
+  return @ui Box {
+    style: bandStyle,
+
+    Box {
+      style: boxBandTopRowStyle,
+
+      Text(label) { style: boxBandTagStyle }
+      Text(fmtEdge(topVal)) { style: boxEdgeTextStyle }
+      Box { style: Style { width: px(52.0), shrink: 0.0 } }
+    }
+    Box {
+      style: boxBandMiddleRowStyle,
+
+      Text(fmtEdge(leftVal)) { style: boxEdgeTextStyle }
+      Box {
+        style: Style { grow: 1.0, align: Align.Stretch },
+
+        $(innerChild)
+      }
+      Text(fmtEdge(rightVal)) { style: boxEdgeTextStyle }
+    }
+    Box {
+      style: Style { width: full, align: Align.Center },
+
+      Text(fmtEdge(bottomVal)) { style: boxEdgeTextStyle }
+    }
+  };
+}
+
+function renderMetaRow(label: String, value: String) {
+  return @ui Box {
+    style: metaGridRowStyle,
+
+    Text(label) { style: mutedCaptionStyle }
+    Text(value) { style: metaValStyle }
+  };
+}
+
+function renderDeclRow(decl: InspectDecl) {
+  let valStyle = if (decl.isDefault) monoDefaultValStyle else monoValStyle;
+  return @ui Box {
+    style: declRowStyle,
+
+    Text(`${decl.property}:`) { style: monoKeyStyle }
+    Text(decl.value) { style: valStyle }
+  };
+}
+
+function renderMatchedRuleCard(rule: MatchedRule) {
+  let condLabel = if (rule.condition.isEmpty) 'always' else rule.condition;
+  let decls = rule.declarations;
+  let indices = new GrowableArray<i32>();
+  for (let i in 0..decls.length) {
+    indices.push(i);
+  }
+  return @ui Box {
+    style: ruleCardStyle,
+
+    Box {
+      style: wrapRowStyle,
+
+      Badge {
+        label: `#${rule.stylesheetId} r${rule.ruleIndex}`,
+        tone: SemanticTone.Neutral,
+        size: BadgeSize.Sm
+      }
+      Badge { label: rule.reach, tone: SemanticTone.Accent, size: BadgeSize.Sm }
+      Badge { label: condLabel, tone: SemanticTone.Warning, size: BadgeSize.Sm }
+    }
+    $(repeat(indices, (i) => `decl:${i}`, (i) => renderDeclRow(decls[i])))
+  };
+}
+
+function parseHexColor(raw: String): (boolean, i32) {
+  let s = raw.trim();
+  if (!s.startsWith('#') || s.length != 7 && s.length != 9) {
+    return (false, 0);
+  }
+  var acc = 0;
+  var i = 1;
+  while (i < 7) {
+    let ch = s.sliceBytes(i, i + 1).toLowerCase();
+    var digit = 0;
+    if (ch == '0') {
+      digit = 0;
+    } else if (ch == '1') {
+      digit = 1;
+    } else if (ch == '2') {
+      digit = 2;
+    } else if (ch == '3') {
+      digit = 3;
+    } else if (ch == '4') {
+      digit = 4;
+    } else if (ch == '5') {
+      digit = 5;
+    } else if (ch == '6') {
+      digit = 6;
+    } else if (ch == '7') {
+      digit = 7;
+    } else if (ch == '8') {
+      digit = 8;
+    } else if (ch == '9') {
+      digit = 9;
+    } else if (ch == 'a') {
+      digit = 10;
+    } else if (ch == 'b') {
+      digit = 11;
+    } else if (ch == 'c') {
+      digit = 12;
+    } else if (ch == 'd') {
+      digit = 13;
+    } else if (ch == 'e') {
+      digit = 14;
+    } else if (ch == 'f') {
+      digit = 15;
+    } else {
+      return (false, 0);
+    }
+    acc = acc * 16 + digit;
+    i += 1;
+  }
+  return (true, acc);
+}
+
+function renderColorRow(label: String, value: String) {
+  let (ok, hex24) = parseHexColor(value);
+  return @ui Box {
+    style: metaGridRowStyle,
+
+    Text(label) { style: mutedCaptionStyle }
+    Box {
+      style: Style { axis: Axis.Row, align: Align.Center, gap: 6.0 },
+
+      Box {
+        style: if (ok) {
+          Style { ...swatchChipStyle, background: fromHex(hex24) };
+        } else {
+          Style { ...swatchChipStyle, background: blue.s400 };
+        }
+      }
+      Text(value) { style: monoValStyle }
+    }
+  };
+}
+
+/**
+ * Displays the selected node's Chrome DevTools-style Box Model diagram,
+ * layout/paint geometry, matched stylesheet rules, inline declarations,
+ * filterable resolved properties with origins, and active flags/numbers.
+ */
+export class BoxModelStylesPanel extends View {
+  #store: DevToolsStore;
+  #filterInput: SearchInput;
+  @signal var #panelWidth: f32 = 0.0;
+
+  new(store: DevToolsStore) : #store = store, #filterInput = new SearchInput(
+    store.propFilter,
+    'Filter property, value, or origin...',
+    (v) => {
+      store.propFilter = v;
+    },
+    null,
+    () => {
+      store.propFilter = '';
+    },
+    ControlSize.Sm,
+    false,
+    false,
+    false,
+    'Filter resolved properties'
+  ), super() {}
+
+  #renderStateBadges(node: InspectNodeInfo, detail: InspectNodeDetail): TemplateInstance {
+    return @ui Box {
+      style: wrapRowStyle,
+
+      Badge {
+        label: `#${node.id} ${node.kind}`,
+        tone: SemanticTone.Accent,
+        size: BadgeSize.Sm
+      }
+      $(if (let Some {value as lid} = node.logicalId) {
+        new Badge(
+          `logical #${lid}`,
+          SemanticTone.Neutral,
+          BadgeVariant.Outline,
+          BadgeSize.Sm
+        );
+      } else {
+        null;
+      })
+      $(if (detail.isSlot) {
+        new Badge(
+          'slot',
+          SemanticTone.Warning,
+          BadgeVariant.Soft,
+          BadgeSize.Sm
+        );
+      } else {
+        null;
+      })
+      $(if (node.focused) {
+        new Badge(
+          'focused',
+          SemanticTone.Success,
+          BadgeVariant.Soft,
+          BadgeSize.Sm
+        );
+      } else {
+        null;
+      })
+      $(if (node.hovered) {
+        new Badge(
+          'hovered',
+          SemanticTone.Accent,
+          BadgeVariant.Soft,
+          BadgeSize.Sm
+        );
+      } else {
+        null;
+      })
+      $(if (node.pressed) {
+        new Badge(
+          'pressed',
+          SemanticTone.Accent,
+          BadgeVariant.Solid,
+          BadgeSize.Sm
+        );
+      } else {
+        null;
+      })
+      $(if (node.spilled) {
+        new Badge(
+          'spilled',
+          SemanticTone.Danger,
+          BadgeVariant.Soft,
+          BadgeSize.Sm
+        );
+      } else {
+        null;
+      })
+    };
+  }
+
+  #renderOwnerButtons(detail: InspectNodeDetail): TemplateInstance {
+    let store = this.#store;
+    return @ui Box {
+      style: wrapRowStyle,
+
+      $(if (let Some {value as lp} = detail.logicalParent) {
+        new Button(
+          `parent #${lp}`,
+          () => {
+            store.selectAndInspect(lp);
+          },
+          ButtonVariant.Subtle,
+          ControlSize.Sm
+        );
+      } else {
+        null;
+      })
+      $(if (let Some {value as io} = detail.interiorOwner) {
+        new Button(
+          `interior #${io}`,
+          () => {
+            store.selectAndInspect(io);
+          },
+          ButtonVariant.Subtle,
+          ControlSize.Sm
+        );
+      } else {
+        null;
+      })
+      $(if (let Some {value as so} = detail.scopeOwner) {
+        new Button(
+          `scope #${so}`,
+          () => {
+            store.selectAndInspect(so);
+          },
+          ButtonVariant.Subtle,
+          ControlSize.Sm
+        );
+      } else {
+        null;
+      })
+    };
+  }
+
+  #renderBoxModelCard(detail: InspectNodeDetail): TemplateInstance {
+    let node = detail.node;
+    let dimText = if (let Some {value as b} = node.bounds) {
+      `${formatPx(b.width)} × ${formatPx(b.height)}`;
+    } else {
+      'unmeasured';
+    };
+    let originText = if (let Some {value as b} = node.bounds) {
+      `x:${formatPx(b.x)} y:${formatPx(b.y)}`;
+    } else {
+      'no rect';
+    };
+    let contentView = @ui Box {
+      style: contentBoxStyle,
+
+      Text(dimText) { style: headerTitleStyle }
+      Text(originText) { style: mutedCaptionStyle }
+    };
+    let padView = buildBoxBand(
+      'padding',
+      node.padding.top,
+      node.padding.right,
+      node.padding.bottom,
+      node.padding.left,
+      paddingBoxStyle,
+      contentView
+    );
+    let borderView = buildBoxBand(
+      'border',
+      node.borderWidths.top,
+      node.borderWidths.right,
+      node.borderWidths.bottom,
+      node.borderWidths.left,
+      borderBoxStyle,
+      padView
+    );
+    let marginView = buildBoxBand(
+      'margin',
+      node.margin.top,
+      node.margin.right,
+      node.margin.bottom,
+      node.margin.left,
+      marginBoxStyle,
+      borderView
+    );
+    let r = node.cornerRadii;
+    let radiiSummary = `${formatPx(
+      r.topLeft
+    )} / ${formatPx(
+      r.topRight
+    )} / ${formatPx(r.bottomRight)} / ${formatPx(r.bottomLeft)}`;
+    let clipSummary = if (let Some {value as c} = node.clip) {
+      fmtRectSummary(c);
+    } else {
+      'none';
+    };
+    let scrollSummary = `(${formatPx(
+      node.scrollX
+    )}, ${formatPx(
+      node.scrollY
+    )}) / reach ${formatPx(node.reachWidth)}×${formatPx(node.reachHeight)}`;
+
+    return @ui Box {
+      style: sectionCardStyle,
+
+      Text('BOX MODEL & LAYOUT') { style: sectionHeadingStyle }
+      $(marginView)
+      $(renderMetaRow('Clip', clipSummary))
+      $(renderMetaRow('Scroll / Reach', scrollSummary))
+      $(renderMetaRow('Overflow', `${node.overflowX} / ${node.overflowY}`))
+      $(renderMetaRow('Corner Radii', radiiSummary))
+      $(renderMetaRow(
+        'Opacity / Cursor',
+        `${formatFixed2(node.opacity as f64)} · ${node.cursor}`
+      ))
+      $(if (let Some {value as bg} = node.background) {
+        renderColorRow('Background', bg);
+      } else {
+        null;
+      })
+      $(if (let Some {value as bc} = node.borderColor) {
+        renderColorRow('Border Color', bc);
+      } else {
+        null;
+      })
+      $(if (detail.attachedStylesheets.length > 0) {
+        renderMetaRow(
+          'Stylesheets',
+          `${detail.attachedStylesheets.length} attached`
+        );
+      } else {
+        null;
+      })
+      $(this.#renderOwnerButtons(detail))
+    };
+  }
+
+  #renderMatchedRulesSection(detail: InspectNodeDetail): TemplateInstance {
+    let rules = detail.matchedRules;
+    let indices = new GrowableArray<i32>();
+    for (let i in 0..rules.length) {
+      indices.push(i);
+    }
+    return @ui Disclosure {
+      summary: `Matched Rules (${rules.length})`,
+      open: true,
+      style: Style { width: full },
+
+      $(if (rules.length == 0) {
+        @ui Box {
+          style: Style { padding: { all: 4.0 } },
+
+          Text(
+            'No stylesheet rules matched this node.'
+          ) { style: mutedCaptionStyle }
+        };
+      } else {
+        @ui Box {
+          style: Style {
+            width: full,
+            gap: 6.0,
+            axis: Axis.Column,
+            align: Align.Stretch
+          },
+
+          $(repeat(
+            indices,
+            (i) => `rule:${i}:${rules[i].stylesheetId}:${rules[i].ruleIndex}`,
+            (i) => renderMatchedRuleCard(rules[i])
+          ))
+        };
+      })
+    };
+  }
+
+  #renderInlineSection(detail: InspectNodeDetail): TemplateInstance {
+    let decls = detail.inlineDeclarations;
+    let indices = new GrowableArray<i32>();
+    for (let i in 0..decls.length) {
+      indices.push(i);
+    }
+    return @ui Disclosure {
+      summary: `Inline Declarations (${decls.length})`,
+      open: decls.length > 0,
+      style: Style { width: full },
+
+      $(if (decls.length == 0) {
+        @ui Box {
+          style: Style { padding: { all: 4.0 } },
+
+          Text('No inline style declarations.') { style: mutedCaptionStyle }
+        };
+      } else {
+        @ui Box {
+          style: Style {
+            width: full,
+            gap: 2.0,
+            axis: Axis.Column,
+            align: Align.Stretch
+          },
+
+          $(repeat(
+            indices,
+            (i) => `inline:${i}:${decls[i].property}`,
+            (i) => renderDeclRow(decls[i])
+          ))
+        };
+      })
+    };
+  }
+
+  #filteredProperties(detail: InspectNodeDetail): GrowableArray<ResolvedProperty> {
+    let needle = this.#store.propFilter.trim().toLowerCase();
+    let out = new GrowableArray<ResolvedProperty>();
+    for (let prop in detail.resolvedProperties) {
+      if (needle.isEmpty
+        || prop.property.toLowerCase().contains(needle)
+        || prop.value.toLowerCase().contains(needle)
+        || prop.origin.toLowerCase().contains(needle)) {
+        out.push(prop);
+      }
+    }
+    return out;
+  }
+
+  #renderResolvedRows(): TemplateInstance {
+    let detail = this.#store.selectedDetail;
+    if (detail == null) {
+      return @ui Box {
+        style: Style { width: full, padding: { all: 4.0 } },
+
+        Text(
+          'Select a node to inspect resolved properties.'
+        ) { style: mutedCaptionStyle }
+      };
+    }
+    let items = this.#filteredProperties(detail);
+    if (items.length == 0) {
+      return @ui Box {
+        style: Style { width: full, padding: { all: 4.0 } },
+
+        Text(
+          'No properties match the active filter.'
+        ) { style: mutedCaptionStyle }
+      };
+    }
+    let indices = new GrowableArray<i32>();
+    for (let i in 0..items.length) {
+      indices.push(i);
+    }
+    return @ui Box {
+      style: Style { width: full, axis: Axis.Column, align: Align.Stretch },
+
+      $(repeat(
+        indices,
+        (i) => `prop:${i}:${items[i].property}:${items[i].value}:${items[i].origin}`,
+        (i) => {
+          let p = items[i];
+          let valStyle = if (p.isDefault) monoDefaultValStyle else monoValStyle;
+          return @ui Box {
+            style: propRowStyle,
+
+            Box {
+              style: Style {
+                grow: 1.0,
+                shrink: 1.0,
+                gap: 2.0,
+                axis: Axis.Column,
+                align: Align.Stretch
+              },
+
+              Text(p.property) { style: monoKeyStyle }
+              Text(p.value) { style: valStyle }
+            }
+            Box {
+              style: Style {
+                axis: Axis.Row,
+                align: Align.Center,
+                gap: 4.0,
+                shrink: 0.0
+              },
+
+              $(if (p.inherits) {
+                new Badge(
+                  'inh',
+                  SemanticTone.Neutral,
+                  BadgeVariant.Outline,
+                  BadgeSize.Sm
+                );
+              } else {
+                null;
+              })
+              Badge {
+                label: p.origin,
+                tone: originTone(p.origin),
+                size: BadgeSize.Sm
+              }
+            }
+          };
+        }
+      ))
+    };
+  }
+
+  #renderFlagsAndNumbers(detail: InspectNodeDetail): TemplateInstance {
+    let flags = detail.activeFlags;
+    let nums = detail.numbers;
+    let flagIndices = new GrowableArray<i32>();
+    for (let i in 0..flags.length) {
+      flagIndices.push(i);
+    }
+    let numIndices = new GrowableArray<i32>();
+    for (let i in 0..nums.length) {
+      numIndices.push(i);
+    }
+    return @ui Disclosure {
+      summary: `Flags & Numbers (${flags.length} flags, ${nums.length} numbers)`,
+      open: flags.length > 0 || nums.length > 0,
+      style: Style { width: full },
+
+      Box {
+        style: Style {
+          width: full,
+          gap: 8.0,
+          axis: Axis.Column,
+          align: Align.Stretch
+        },
+
+        $(if (flags.length > 0) {
+          @ui Box {
+            style: wrapRowStyle,
+
+            $(repeat(
+              flagIndices,
+              (i) => `flag:${i}:${flags[i].name}:${flags[i].value}`,
+              (i) => {
+                let f = flags[i];
+                return @ui Badge {
+                  label: if (f.value) f.name else `!${f.name}`,
+                  tone: if (f.value) SemanticTone.Accent else SemanticTone.Neutral,
+                  variant: if (f.value) BadgeVariant.Soft else BadgeVariant.Outline,
+                  size: BadgeSize.Sm
+                };
+              }
+            ))
+          };
+        } else {
+          @ui Text('No flags recorded.') { style: mutedCaptionStyle };
+        })
+        $(if (nums.length > 0) {
+          @ui Box {
+            style: Style {
+              width: full,
+              gap: 2.0,
+              axis: Axis.Column,
+              align: Align.Stretch
+            },
+
+            $(repeat(
+              numIndices,
+              (i) => `num:${i}:${nums[i].name}`,
+              (i) => {
+                let n = nums[i];
+                return @ui Box {
+                  style: declRowStyle,
+
+                  Text(`${n.name}:`) { style: monoKeyStyle }
+                  Text(formatPx(n.value)) { style: monoValStyle }
+                };
+              }
+            ))
+          };
+        } else {
+          null;
+        })
+      }
+    };
+  }
+
+  #renderSelection(): TemplateInstance {
+    let detail = this.#store.selectedDetail;
+    if (detail == null) {
+      return @ui Box {
+        style: sectionCardStyle,
+
+        Text('No node selected') { style: sectionHeadingStyle }
+        Text(
+          'Pick a node in the scene or select one from the Elements tree to inspect its box model and styles.'
+        ) { style: mutedCaptionStyle }
+      };
+    }
+    return @ui Box {
+      style: Style {
+        width: full,
+        gap: 10.0,
+        axis: Axis.Column,
+        align: Align.Stretch
+      },
+
+      Box {
+        style: sectionCardStyle,
+
+        $(this.#renderStateBadges(detail.node, detail))
+      }
+      $(this.#renderBoxModelCard(detail))
+      $(this.#renderMatchedRulesSection(detail))
+      $(this.#renderInlineSection(detail))
+      $(this.#renderFlagsAndNumbers(detail))
+    };
+  }
+
+  #resolvedSummaryLabel(): String {
+    let detail = this.#store.selectedDetail;
+    if (detail == null) {
+      return 'Resolved Properties (0)';
+    }
+    let filtered = this.#filteredProperties(detail);
+    return `Resolved Properties (${filtered.length}/${detail.resolvedProperties.length})`;
+  }
+
+  refresh(): void {
+    super.refresh();
+    this.watchSize(
+      0 as u32,
+      (w, _h) => {
+        if (w > 0.0
+          && (w - this.#panelWidth > 0.5 || this.#panelWidth - w > 0.5)) {
+          this.#panelWidth = w;
+        }
+      }
+    );
+  }
+
+  #scrollBodyStyle(): Style {
+    let pw = this.#panelWidth;
+    if (pw > 16.0) {
+      return Style { ...scrollBodyStyle, width: px(pw) };
+    }
+    return scrollBodyStyle;
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: panelRootStyle,
+
+      ScrollView {
+        axis: ScrollAxis.Vertical,
+        style: Style { width: full, grow: 1.0 },
+
+        Box {
+          style: $(this.#scrollBodyStyle()),
+
+          $(this.#renderSelection())
+          Box {
+            style: sectionCardStyle,
+
+            Text($(this.#resolvedSummaryLabel())) { style: sectionHeadingStyle }
+            $(this.#filterInput)
+            $(this.#renderResolvedRows())
+          }
+        }
+      }
+    };
+  }
+}
