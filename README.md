@@ -101,21 +101,42 @@ Zena is implemented primarily through generative AI paired with human architectu
 
 ## Getting Started
 
-### Prerequisites
+### Try Zena
 
-- Node.js v25+
-- npm
-- [wasmtime](https://wasmtime.dev/) (for running standalone or WASI binaries)
+- **In your browser:** Try the [Online Playground](https://zena-lang.dev/playground/) or visit [zena-lang.dev](https://zena-lang.dev/) and the [Getting Started guide](https://zena-lang.dev/guide/getting-started/).
+- **Install a published release:** Download prebuilt archives from [GitHub Releases](https://github.com/elematic/zena/releases) or use the installer script:
+  - macOS & Linux: `curl -fsSL https://zena-lang.dev/install.sh | sh`
+  - Windows (PowerShell): `irm https://zena-lang.dev/install.ps1 | iex`
 
-### Building from Source
+### Try the Latest from Source (Nix)
+
+If you have [Nix](https://nixos.org/) with flakes enabled and want to build the latest toolchain (`zena`, `zena-run`, and `zfx`) from source hermetically without setting up a local dev environment:
 
 ```bash
 git clone https://github.com/elematic/zena.git
 cd zena
-npm ci
-npm run build
-npm test
+nix build
+./result/bin/zena --help
 ```
+
+> [!NOTE]
+> `nix build` compiles into an immutable snapshot in the Nix store (linked at `./result/bin/`) that does not share build artifacts with your working tree's `./target/release/`. If you plan to modify Zena or run incremental builds with `zena build`, skip `nix build` and follow the development workflow below instead.
+
+### Developing Zena
+
+For local development and incremental builds, enter the Nix dev shell (`nix develop` or `direnv allow`), install JS dependencies, compile the `zena` Rust host binary (which boots from the checked-in `packages/cli/bootstrap/zena.wasm` module), and drive builds and tests with Zebra:
+
+```bash
+git clone https://github.com/elematic/zena.git
+cd zena
+nix develop          # or: direnv allow
+npm ci
+cargo build --release -p zena
+./target/release/zena build
+./target/release/zena test
+```
+
+See [DEVELOPMENT.md](DEVELOPMENT.md) for non-Nix prerequisites, bootstrapping details, Zebra caching, and Rust workspace setup.
 
 ## License
 
