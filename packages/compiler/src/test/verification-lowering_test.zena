@@ -16,8 +16,8 @@ import { HashMap, HashSet } from 'zena:collections';
 import { growable } from 'zena:core';
 import { WasmFunction } from '../lib/codegen/wasm-module.zena';
 import {
-  BinaryExpression, ContractClause, ContractKind, ContractMode, MethodSignature,
-  contractFailureMessage,
+  BinaryExpression, ContractClause, ContractKind, ContractMode, MethodDefinition, MethodSignature,
+  Node, contractFailureMessage,
 } from '../lib/ast.zena';
 import { Program, CompilationUnit } from '../lib/program.zena';
 import { makeStdlibCompiler, PlainHost, errorDiagnostics, stdlibRoot } from './test-utils.zena';
@@ -33,9 +33,25 @@ type Lowered = {func: WasmFunction, body: IrBody};
 /** Keeps every body it receives, in order. */
 final class Collector implements LoweredBodySink {
   bodies = new Array<Lowered>();
+  /** Each function left out, by its name, with why. */
+  leftOutReasons = new HashMap<String, String>();
 
   receive(func: WasmFunction, body: IrBody): void {
     this.bodies.push({func: func, body: body});
+  }
+
+  leftOut(func: WasmFunction, node: Node | null, reason: String): void {
+    this.leftOutReasons[func.name ?? '<unnamed>'] = reason;
+  }
+
+  /** Why the generic function `name` was left out at a stand-in; fails when it was not. */
+  whyLeftOut(name: String): String {
+    for (let {key, value} in this.leftOutReasons) {
+      if (key.startsWith(`${name}_spec_`)) {
+        return value;
+      }
+    }
+    throw new Error(`${name} was not left out`);
   }
 
   /** The bodies received for the function named `name`. */
@@ -1838,9 +1854,18 @@ export function run(): i32 {
     let collector = await loweredPackage(genericsSource);
     // `hash` and string conversion on a class without `hashCode` or
     // `:toString`, a type test or a pattern against a class, and a cast
-    // to one: a program decides each from the class it passes.
-    for (let name in ['hashOf', 'show', 'isShape', 'sidesIfShape', 'asShape']) {
+    // to one: a program decides each from the class it passes. The sink
+    // is told what the body does, in the source's terms.
+    for (let {name, reason} in [
+      {name: 'hashOf', reason: "hashes a value of `T`, which needs a 'hashCode' the type parameter's bound does not declare"},
+      {name: 'show', reason: "converts a value of `T` to a string, which needs a 'toString' the type parameter's bound does not declare"},
+      {name: 'isShape', reason: 'tests `a` against the class `Shape`'},
+      {name: 'sidesIfShape', reason: 'matches on `a`'},
+      {name: 'asShape', reason: 'casts `shape` to the class `Shape`'},
+    ]) {
       isFalse(collector.hasGeneric(name), `${name} is not handed over; received: ${collector.listed()}`);
+      let why = collector.whyLeftOut(name);
+      equal(why, reason, why);
     }
     // The others of the compile still are.
     collector.atStandIn('identity');
@@ -2063,7 +2088,70 @@ export function noted(): i32 {
     }
   });
 
-  test("a program's compile records no member access or call", async () => {
+  test("a program's compile records a call that dispatches", async () => {
+    let collector = await lowered(`
+export class Meter {
+  reading(): i32 ensures (result >= 0) {
+    return 0;
+  }
+}
+
+export class Doubled extends Meter {
+  reading(): i32 {
+    return 2;
+  }
+}
+
+export abstract class Gauge {
+  abstract level(): i32 static ensures (result >= 0);
+}
+
+export class Tank extends Gauge {
+  level(): i32 {
+    return 1;
+  }
+}
+
+export class Well extends Gauge {
+  level(): i32 {
+    return 3;
+  }
+}
+
+export class Plain {
+  value(): i32 {
+    return 1;
+  }
+}
+
+export function read(meter: Meter, gauge: Gauge, plain: Plain): i32 {
+  return meter.reading() + gauge.level() + plain.value();
+}
+
+export function run(): i32 {
+  return read(new Doubled(), new Tank(), new Plain()) + read(new Meter(), new Well(), new Plain());
+}
+`);
+    // `reading` is overridden in the program and `level` has two
+    // implementations, so both go through the vtable; `value` has one
+    // target and is a direct call, which the verifier reads by its body.
+    let read = collector.only('read');
+    let calls = joined(callsOf(read));
+    equal(calls, 'call Meter.reading, call Gauge.level', calls);
+    let sites = sourcesOf(read).calls;
+    for (let site in sites) {
+      expectCallShape(read, site);
+    }
+    // Each names its declaration: the method, or for the abstract one,
+    // whose slot holds a stub with no node, the abstract declaration.
+    let reading = sites[0].declaration;
+    isTrue(reading is MethodDefinition && !reading.isAbstract, 'reading is declared in Meter');
+    let level = sites[1].declaration;
+    isTrue(level is MethodDefinition && level.isAbstract, 'level is declared abstract in Gauge');
+    isTrue(sites[1].method.node == null, 'the call of level names the slot stub');
+  });
+
+  test("a program's compile records no member access, and no call that does not dispatch", async () => {
     let collector = await lowered(`${bankSource}
 export function open(): i32 {
   let account = new Account();
@@ -2073,10 +2161,12 @@ export function open(): i32 {
 `);
     for (let name in ['deposit', 'add', 'name', 'charge', 'plus', 'label', 'close', 'same',
         'hashOf', 'isNamed', 'asNamed', 'nicknameOf', 'kind', 'open']) {
-      equal(sitesOf(collector.only(name)).length, 0);
-      equal(callsOf(collector.only(name)).length, 0);
-      equal(equalitiesOf(collector.only(name)).length, 0);
-      equal(typeTestsOf(collector.only(name)).length, 0);
+      let body = collector.only(name);
+      let records = [joined(sitesOf(body)), joined(callsOf(body)), joined(equalitiesOf(body)),
+          joined(typeTestsOf(body))];
+      for (let found in records) {
+        equal(found, '', `${name}: ${found}`);
+      }
     }
   });
 });

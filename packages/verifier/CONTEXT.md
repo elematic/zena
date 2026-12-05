@@ -232,8 +232,9 @@ nothing reads them:
   be. A cast's result is an unknown too, though it is the value cast:
   nothing reads a field through an interface.
 
-A program's compile records none, and every class is as the program
-has it.
+A program's compile records none of these but its calls that go
+through a class's vtable ("How a call is read"), and every class is as
+the program has it.
 
 A generic function or class arrives at a stand-in class for each type
 parameter (`T$standIn`, library-proofs.md, "Stand-in type arguments"),
@@ -316,8 +317,16 @@ body of its own:
   breaks a clause, and is reported in its own body.
 
 In a program's compile a call of a method that a subclass overrides is
-a `call_ref` through the class's vtable, which lowering does not
-record, so its clauses are not read.
+a `call_ref` through the class's vtable, and lowering records it in
+`IrSources.calls` as it does an open call, so it is read the same way:
+by the clauses of the method it names. Each record also names the
+declaration (`IrCallSite.declaration`), the abstract one for a slot's
+stub, so the member-table lookup above can read that instead.
+
+Lowering also tells the verifier which bodies it left out at a stand-in
+and why (`leftOut`, kept in `leftOutBodies`): the construct and what it
+does, as a phrase that follows "the body". Printing it after a clause
+that is not verified is not done yet.
 
 The callee's body is translated once more for the call, as a
 `CalleeView`: into the caller's `Terms`, with the callee's entry

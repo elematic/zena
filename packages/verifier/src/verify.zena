@@ -18,7 +18,7 @@
  */
 
 import {HashMap, HashSet} from 'zena:collections';
-import {ContractClause, ContractMode, NodeId, SourceLocation} from 'compiler/ast';
+import {ContractClause, ContractMode, Node, NodeId, SourceLocation} from 'compiler/ast';
 import {IrBody, LoweredBodySink} from 'compiler/codegen/ir/ir';
 import {WasmFunction} from 'compiler/codegen/wasm-module';
 import {columnAt, lineAt} from 'compiler/line-index';
@@ -300,10 +300,27 @@ export final class Skipped {
   new(this.functionName, this.reason);
 }
 
+/**
+ * A function lowering left out of the compile, and why: its body is at a
+ * stand-in type argument and does something there that depends on the
+ * class a client passes (`LoweredBodySink.leftOut`).
+ */
+export final class LeftOut {
+  func: WasmFunction;
+  /** The construct, where there is one. */
+  node: Node | null;
+  /** What the body does, as a phrase that follows "the body". */
+  reason: String;
+
+  new(this.func, this.node, this.reason);
+}
+
 /** Verifies each body it is handed, and keeps what it found. */
 export final class Verifier implements LoweredBodySink {
   #results = new GrowableArray<ClauseResult>();
   #skipped = new GrowableArray<Skipped>();
+  /** The functions lowering left out, in the order it left them out. */
+  leftOutBodies = new GrowableArray<LeftOut>();
   /** Every body handed over, by its function: a call is known by its callee's clauses. */
   #bodies = new HashMap<WasmFunction, IrBody>();
   /**
@@ -349,6 +366,10 @@ export final class Verifier implements LoweredBodySink {
       this.#verifyWaiting();
       return this.#skipped;
     }
+  }
+
+  leftOut(func: WasmFunction, node: Node | null, reason: String): void {
+    this.leftOutBodies.push(new LeftOut(func, node, reason));
   }
 
   receive(func: WasmFunction, body: IrBody): void {

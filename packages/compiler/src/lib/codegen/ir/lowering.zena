@@ -591,6 +591,26 @@ export function lowerWithTemplates(wasm: WasmModule, families: TemplateFamilies,
 }
 
 /** Entry block with one param per signature slot; leaves it current. */
+/**
+ * `e` as it is written when it is a name, `this`, or a member path of
+ * them (`this.item.count`), or null.
+ */
+function pathText(e: Node): String | null {
+  if (e is Identifier) {
+    return e.name;
+  }
+  if (e is ThisExpression) {
+    return 'this';
+  }
+  if (e is MemberExpression && !e.isSymbolAccess) {
+    let object = pathText(e.object);
+    if (object != null) {
+      return `${object}.${e.property.name}`;
+    }
+  }
+  return null;
+}
+
 function synthEntryParams(b: IrBuilder, func: WasmFunction) {
   let entry = b.newBlock();
   let params = new Array<i32>();
@@ -7157,6 +7177,49 @@ export final class FunctionLowerer {
     return null;
   }
 
+  /**
+   * What `expr` does that `#typeArgumentDependence` gave `reason` for,
+   * as a phrase that follows "the body", in the source's terms:
+   * "tests `value` against the class `Shape`".
+   */
+  #describeDependence(expr: Expression, reason: String): String {
+    let model = this.func.model;
+    let named = (t: Type | null) => {
+      if (t == null) { return 'a type'; }
+      let shown = `\`${typeToString(t)}\``;
+      return match (getNonNullableType(baseType(t))) {
+        case ClassType: `the class ${shown}`
+        case InterfaceType: `the interface ${shown}`
+        case _: shown
+      };
+    };
+    let operand = (e: Node) => {
+      let path = pathText(e);
+      if (path != null) { return `\`${path}\``; }
+      let t = model.getNodeType(e);
+      return if (t == null) 'a value' else `a value of \`${typeToString(t)}\``;
+    };
+    if (expr is IsExpression) {
+      return `tests ${operand(expr.expression)} against ${named(model.getNodeType(expr.typeAnnotation))}`;
+    }
+    if (expr is AsExpression) {
+      return `casts ${operand(expr.expression)} to ${named(model.getNodeType(expr))}`;
+    }
+    if (expr is MatchExpression) {
+      return `matches on ${operand(expr.discriminant)}`;
+    }
+    if (expr is AssignmentExpression) {
+      return `stores into ${operand(expr.left)}, a 'scoped' field of a type parameter's type`;
+    }
+    if (expr is MemberExpression) {
+      return `takes ${operand(expr)}, an owner field of a type parameter's type`;
+    }
+    if (reason.startsWith('intrinsic ')) {
+      return `calls the intrinsic \`${reason.sliceBytes(10, reason.length)}\` at a type parameter`;
+    }
+    return `uses a ${reason}`;
+  }
+
   #lowerExpressionDispatch(expr: Expression): i32 {
     if (this.b.recorder != null) {
       let reason = this.#typeArgumentDependence(expr, false);
@@ -7167,7 +7230,7 @@ export final class FunctionLowerer {
     if (this.#cx().atStandIns) {
       let reason = this.#typeArgumentDependence(expr, true);
       if (reason != null) {
-        throw new StandInAbandon(reason);
+        throw new StandInAbandon(expr, this.#describeDependence(expr, reason));
       }
     }
     let outer = this.b.sourceNode;

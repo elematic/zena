@@ -477,7 +477,10 @@ so `yield_` and `await_` are still there. Nothing is emitted. In a
 compile with `LibraryRoots`, the public generics are lowered at stand-in
 classes for their type parameters, and a body whose lowering depends on
 what a type argument is beyond its recorded operations is not handed
-over (library-proofs.md, "Stand-in type arguments").
+over (library-proofs.md, "Stand-in type arguments"). The sink is told
+instead, with the construct and what it does in the source's terms
+(`LoweredBodySink.leftOut`: "tests `value` against the class
+`Shape`").
 
 `IrSources` (`ir/ir.zena`) holds eleven tables:
 
@@ -545,19 +548,24 @@ over (library-proofs.md, "Stand-in type arguments").
   it replaces under a null test, so a write's instructions can span
   blocks, entered at the first and left at the last. A compound
   assignment is a read site, the operation, then a write site.
-- `calls`, in a compile of libraries: each call of a class method that
-  a client's subclass could override (`IrCallSite`): a method call
-  `a.f(x)`, a class's operator, a template's `:toString` of a class
-  value, and the `dispose` that releases a resource. The record holds
-  the node the call is made for, the method's key, the method it was
-  resolved to in the receiver's class (its `WasmFunction`, whose `node`
-  is the declaration), that class, the receiver and the arguments, the
-  results, and the first and last instructions of the call: a direct
-  call, or a call through the vtable when a subclass in the compile
-  overrides the method. The receiver and the arguments are made before
-  them, and only the results are read after them. A template's direct
-  call, and the `hash` of a class value, convert the receiver among
-  their instructions.
+- `calls`: in a compile of libraries, each call of a class method that
+  a client's subclass could override; in a program's compile, each
+  call of a class method that goes through the vtable, because a
+  subclass in the program overrides it (`IrCallSite`). Either is a
+  method call `a.f(x)`, a class's operator, a template's `:toString`
+  of a class value, the `dispose` that releases a resource, or the
+  `hash` of a class value. The record holds the node the call is made
+  for, the method's key, the method it was resolved to in the
+  receiver's class (its `WasmFunction`), the declaration it names (that
+  function's `node`, or for an abstract method, whose slot holds a stub
+  with no node, the abstract declaration), that class, the receiver
+  and the arguments, the results, and the first and last instructions
+  of the call: a direct call, or a call through the vtable. The
+  receiver and the arguments are made before them, and only the
+  results are read after them. A template's direct call, and the
+  `hash` of a class value, convert the receiver among their
+  instructions. Either way a call is known by the clauses of the
+  declaration it names, which every override takes on.
 - `equalities`, in a compile of libraries: each `==` between values of
   a class that a client's class could give an `operator ==`
   (`IrEqualitySite`), from `==`, `!=` and the `eq` intrinsic. The

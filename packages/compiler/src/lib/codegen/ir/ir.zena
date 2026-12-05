@@ -854,14 +854,18 @@ export final class IrMemberSite {
 }
 
 /**
- * A call of a class method that a client's subclass could override
- * (`IrSources.calls`): the receiver's class and the method are open
+ * A call of a class method whose target is not one known function
+ * (`IrSources.calls`). In a compile of libraries, a call that a client's
+ * subclass could override: the receiver's class and the method are open
  * (docs/design/library-proofs.md, "Open classes and members"). Lowering
  * made it a direct call, or a call through the vtable when a subclass in
  * this compile overrides the method, and a program with another
- * subclass can make the other. The instructions from `first` to `last`
- * are that call and nothing else: the receiver and the arguments are
- * made before them, and only the results are read after them.
+ * subclass can make the other. In a program's compile, a call through
+ * the vtable: a subclass in the program overrides the method. Either
+ * way the call is known by the clauses of the method it names, which
+ * every override takes on. The instructions from `first` to `last` are
+ * that call and nothing else: the receiver and the arguments are made
+ * before them, and only the results are read after them.
  */
 export final class IrCallSite {
   /**
@@ -880,6 +884,13 @@ export final class IrCallSite {
    * override keeps.
    */
   method: WasmFunction;
+  /**
+   * The declaration of the method the call names: `method`'s node, or,
+   * when `method` is a vtable slot's stub for an abstract method, the
+   * abstract `MethodDefinition` (`WasmModule.classMemberDeclaration`).
+   * Null when no declaration is written, as for a case class's `==`.
+   */
+  declaration: Node | null;
   /** The class the method was looked up in: the receiver's, as lowering knows it. */
   receiverClass: ClassType;
   /**
@@ -894,8 +905,8 @@ export final class IrCallSite {
   /** The call's last instruction. */
   last: i32;
 
-  new(this.access, this.key, this.method, this.receiverClass, this.args,
-      this.results, this.first, this.last);
+  new(this.access, this.key, this.method, this.declaration, this.receiverClass,
+      this.args, this.results, this.first, this.last);
 }
 
 /**
@@ -1151,6 +1162,16 @@ export interface LoweredBodySink {
    * change it afterwards.
    */
   receive(func: WasmFunction, body: IrBody): void;
+
+  /**
+   * `func` was lowered and not handed over: a body at a stand-in type
+   * argument that does an operation its records do not cover
+   * (`StandInAbandon`; library-proofs.md, "Stand-in type arguments").
+   * `node` is the construct, and `reason` says what it does in the
+   * source's terms, as a phrase that follows "the body":
+   * "tests `value` against the class `Shape`".
+   */
+  leftOut(func: WasmFunction, node: Node | null, reason: String): void;
 }
 
 export final class IrBody {
