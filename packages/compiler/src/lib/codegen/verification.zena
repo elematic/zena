@@ -5,15 +5,54 @@
  * not a lowering of its own. Nothing is emitted.
  */
 import { ByteBuffer } from 'zena:core';
+import { BooleanLiteral, NumberLiteral } from '../ast.zena';
 import { Program } from '../program.zena';
 import { TypeInterner } from '../types.zena';
 import { BinaryEmitter } from './binary-emitter.zena';
+import { parseI32WithHex, parseI64OrU64Literal } from './codegen-utils.zena';
 import { ModuleGenerator } from './module-generator.zena';
 import { LoweredBodySink } from './ir/ir.zena';
 import { LibraryRoots } from './open-world.zena';
+import { ValTypeI32, ValTypeI64 } from './wasm.zena';
+import { WasmGlobal } from './wasm-module.zena';
 
 export { LibraryRoots } from './open-world.zena';
 export { ClassFlow, ClassFlowSink } from './ir/propagate.zena';
+
+/**
+ * The value a module `let` holds for the whole of a run, when it is
+ * given an integer or boolean literal and is an `i32` or an `i64` in
+ * WebAssembly. Such a literal is the global's own initializer
+ * (`ModuleGenerator`'s global section, which reads it with the parsers
+ * used here), and no source assigns a `let`.
+ *
+ * Any other module variable can hold more than one value in a run. A
+ * `var` is assigned. A `let` with another initializer is set by start
+ * code, and holds its type's default until then.
+ */
+export function constantOf(global: WasmGlobal): inline (true, i64) | (false, _) {
+  if (!global.isLetBinding) {
+    return (false, _);
+  }
+  let {initExpr, type} = global;
+  if (initExpr is BooleanLiteral && type is ValTypeI32) {
+    return (true, if (initExpr.value) 1 as i64 else 0 as i64);
+  }
+  if (initExpr is NumberLiteral) {
+    if (type is ValTypeI32) {
+      let (ok, value) = parseI32WithHex(initExpr.raw);
+      if (ok) {
+        return (true, value as i64);
+      }
+    } else if (type is ValTypeI64) {
+      let (ok, value) = parseI64OrU64Literal(initExpr.raw);
+      if (ok) {
+        return (true, value);
+      }
+    }
+  }
+  return (false, _);
+}
 
 /**
  * Runs reachability over `program` for `target` and lowers what it

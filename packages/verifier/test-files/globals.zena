@@ -131,11 +131,54 @@ export function loopCounts(n: i32): void
   }
 }
 
-// The callee's clause is about a module variable.
+// The callee's clause is about a module variable, and about a module
+// `let`, whose literal is known.
 function needsRoom() requires (count < limit) {}
 
-export function hasRoom(): void requires (count == 2) requires (limit == 10) {
+export function hasRoom(): void requires (count == 2) {
   needsRoom();
+}
+
+// A module `let` given a literal holds it for the whole of a run.
+let enabled = true;
+let wide: i64 = 7;
+let low = -1;
+
+export function knowsLimit(): i32 ensures (result == 10) {
+  return limit;
+}
+
+export function knowsEnabled(): boolean ensures (result) {
+  return enabled;
+}
+
+export function knowsWide(): boolean ensures (result) {
+  return wide == (7 as i64);
+}
+
+// `-1` is a negation, not a literal. Start code computes it, as it
+// does `twice(4)` below.
+export function negativeIsNotKnown(): i32 ensures (result == -1) {
+  return low;
+}
+
+// Also after a call that may write anything.
+export function letAfterACall(action: () => void): i32 ensures (result == 10) {
+  action();
+  return limit;
+}
+
+// A `var` given a literal may have been assigned since.
+export function varIsNotKnown(): i32 ensures (result == 0) {
+  return count;
+}
+
+// A `let` given anything else is set by start code, and a function
+// that runs before that reads zero.
+let computed = twice(4);
+
+export function computedIsNotKnown(): i32 ensures (result == 8) {
+  return computed;
 }
 
 function bumpEnsures() ensures (count == old(count) + 1) {

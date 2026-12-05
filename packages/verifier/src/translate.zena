@@ -59,6 +59,7 @@ import {
   ValTypeRefNull,
   ValTypeStructRef
 } from 'compiler/codegen/wasm';
+import {constantOf} from 'compiler/codegen/verification';
 import {WasmField, WasmFunction, WasmGlobal, WasmStruct} from 'compiler/codegen/wasm-module';
 import {Sort, Term, TermKind, Terms} from 'zena-lang:smt';
 import {SiteKind, Sites, WriteBounds, WriteSet, fieldOf, globalOf} from './writes.zena';
@@ -356,6 +357,21 @@ final class CalleeView {
     this.record,
     this.noteRead,
   );
+}
+
+/**
+ * Whether a module variable holds one value for the whole of a run: a
+ * global that WebAssembly declares immutable, or a module `let` given a
+ * literal (`constantOf`).
+ */
+function isFixed(global: WasmGlobal): boolean {
+  if (!global.isMutable) {
+    return true;
+  }
+  if (let (true, _) = constantOf(global)) {
+    return true;
+  }
+  return false;
 }
 
 /** 32 or 64 for an integer type, and 0 for any other. */
@@ -1345,7 +1361,7 @@ final class Translator {
   // A module variable that never changes has no place in the heap
   // (`#immutableGlobal`).
   #addGlobal(global: WasmGlobal): void {
-    if (!global.isMutable || termWidth(global.type) == 0 || this.#globalNumbers.has(global)) {
+    if (isFixed(global) || termWidth(global.type) == 0 || this.#globalNumbers.has(global)) {
       return;
     }
     this.#globalNumbers[global] = this.#globals.length;
@@ -1370,9 +1386,14 @@ final class Translator {
     if (let (true, known) = this.#immutableGlobals.get(global)) {
       return known;
     }
-    let value = this.#unknown(
-      `module variable ${global.zenaName}`, Sort.bitVector(termWidth(global.type)), -1
-    );
+    let width = termWidth(global.type);
+    if (let (true, constant) = constantOf(global)) {
+      // A module `let` given a literal: the literal.
+      let value = this.#terms.bitVectorConstant(constant, width);
+      this.#immutableGlobals[global] = value;
+      return value;
+    }
+    let value = this.#unknown(`module variable ${global.zenaName}`, Sort.bitVector(width), -1);
     this.#immutableGlobals[global] = value;
     // What it holds is what it held at the call.
     this.#result.callState.push(value);
@@ -2431,7 +2452,7 @@ final class Translator {
     if (global == null || termWidth(type) == 0 || termWidth(type) != termWidth(global.type)) {
       return;
     }
-    if (!global.isMutable) {
+    if (isFixed(global)) {
       this.#bindGlobalRead(inst, this.#immutableGlobal(global));
     } else if (let (true, number) = this.#globalNumbers.get(global)) {
       this.#bindGlobalRead(inst, this.#heap[this.#slotOf(number)]);
