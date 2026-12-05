@@ -719,7 +719,8 @@ function isInstantiationSite(n: Node, model: SemanticModel): boolean {
     return true;
   }
   return model.getRecordAdaptation(n) != null ||
-      model.getRecordUnionAdaptation(n) != null;
+      model.getRecordUnionAdaptation(n) != null ||
+      model.getBooleanTupleAdaptation(n) != null;
 }
 
 export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
@@ -1136,6 +1137,40 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         this.pass.wasm.getAdaptedRecordDispatch(model,
             inFields, sortedOptionalNames(srcRec),
             outFields, sortedOptionalNames(tgtRec));
+      }
+    }
+    let boolTuple = model.getBooleanTupleAdaptation(n);
+    if (boolTuple != null) {
+      let srcResolved = unwrapAliases(resolveType(boolTuple.source));
+      let trueResolved = unwrapAliases(resolveType(boolTuple.trueArm));
+      let falseResolved = unwrapAliases(resolveType(boolTuple.falseArm));
+      if (boolTuple.boxedTarget) {
+        typeLowerer.discoverType(srcResolved, model);
+        typeLowerer.discoverType(trueResolved, model);
+        typeLowerer.discoverType(falseResolved, model);
+      }
+      let srcElems = match (srcResolved) {
+        case InlineTupleType {elementTypes}: elementTypes
+        case TupleType {elementTypes}: elementTypes
+        case _: null
+      };
+      let trueElems = match (trueResolved) {
+        case InlineTupleType {elementTypes}: elementTypes
+        case TupleType {elementTypes}: elementTypes
+        case _: null
+      };
+      let falseElems = match (falseResolved) {
+        case InlineTupleType {elementTypes}: elementTypes
+        case TupleType {elementTypes}: elementTypes
+        case _: null
+      };
+      if (srcElems != null && trueElems != null && falseElems != null) {
+        for (var i = 1; i < srcElems.length && i < trueElems.length && i < falseElems.length; i += 1) {
+          if ((trueElems[i] is HoleType || falseElems[i] is HoleType) &&
+              holdsOwner(srcElems[i])) {
+            this.pass.noteReleaseTargets(srcElems[i], model);
+          }
+        }
       }
     }
   }

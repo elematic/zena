@@ -10,7 +10,7 @@ import {
   TypeParameterType, U16Type, U32Type, U64Type, U8Type, UnionType as UnionT,
   UnknownType, V128Type, VoidType, baseType, isFloatType, isFutureClassType,
   isNumericType, isOwnershipWrapper, isScopedType, ownershipHandleInner,
-  ownershipHandleOf, sameNumericLiteralRaw, scopedInner, typeContainsTypeParameter, typeToString, isNullableType, unwrapAliases
+  ownershipHandleOf, sameNumericLiteralRaw, scopedInner, typeContainsScoped, typeContainsTypeParameter, typeToString, isNullableType, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { WellKnown } from '../well-known.zena';
@@ -1164,12 +1164,14 @@ export function isAssignableTo(ctx: CheckerContext, source: Type, target: Type):
     return true;
   }
 
-  // Union target: source must be assignable to at least one member.
+  // Union target: source must be assignable to at least one member, or be a
+  // `boolean`-tagged tuple whose `true` and `false` halves each match a member
+  // (dropping non-scoped elements into `_` holes).
   if (let UnionT {types as targetTypes} = target) {
     for (let tt in targetTypes) {
       if (isAssignableTo(ctx, source, tt)) { return true; }
     }
-    return false;
+    return booleanTupleAssignableToUnion(ctx, source, targetTypes);
   }
 
   // Numeric: allow implicit widening in some cases.
@@ -1424,6 +1426,63 @@ export function isAssignableTo(ctx: CheckerContext, source: Type, target: Type):
   }
 
   return false;
+}
+
+/**
+ * Whether `source`, a tuple whose leading element is `boolean`, is assignable
+ * to a union containing both a `true`-tagged and a `false`-tagged tuple of the
+ * same arity: each remaining element must match each arm's slot, or be
+ * non-scoped when that arm holds `_` (codegen releases owned elements on the
+ * hole arm).
+ */
+function booleanTupleAssignableToUnion(ctx: CheckerContext, source: Type,
+    targetTypes: Array<Type>): boolean {
+  let srcElems = match (source) {
+    case InlineTupleT {elementTypes}: elementTypes
+    case TupleT {elementTypes, row}: if (row == null) elementTypes else null
+    case _: null
+  };
+  if (srcElems == null || srcElems.length < 2 || !(srcElems[0] is BooleanType)) {
+    return false;
+  }
+  let arity = srcElems.length;
+  var trueElems: Array<Type> | null = null;
+  var falseElems: Array<Type> | null = null;
+  for (let tt in targetTypes) {
+    let resolved = unwrapAliases(tt);
+    let elems = match (resolved) {
+      case InlineTupleT {elementTypes}: elementTypes
+      case TupleT {elementTypes, row}: if (row == null) elementTypes else null
+      case _: null
+    };
+    if (elems == null || elems.length != arity) { continue; }
+    if (let BoolLiteralType {value} = elems[0]) {
+      if (value) {
+        trueElems = elems;
+      } else {
+        falseElems = elems;
+      }
+    }
+  }
+  if (trueElems == null || falseElems == null) {
+    return false;
+  }
+  let tElems = trueElems;
+  let fElems = falseElems;
+  for (var i = 1; i < arity; i += 1) {
+    let sEl = srcElems[i];
+    if (tElems[i] is HoleType) {
+      if (typeContainsScoped(sEl)) { return false; }
+    } else if (!isAssignableTo(ctx, sEl, tElems[i])) {
+      return false;
+    }
+    if (fElems[i] is HoleType) {
+      if (typeContainsScoped(sEl)) { return false; }
+    } else if (!isAssignableTo(ctx, sEl, fElems[i])) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**

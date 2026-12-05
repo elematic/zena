@@ -1,0 +1,110 @@
+// @mode: run
+// @result: 42
+
+function maybeInline(cond: boolean, s: String): inline (true, String) | inline (false, _) {
+  return (cond, s);
+}
+
+function maybeInlineLocal(cond: boolean, s: String): inline (true, String) | inline (false, _) {
+  let t = (cond, s);
+  return t;
+}
+
+function maybeBoxed(cond: boolean, n: i32): (true, i32) | (false, _) {
+  return (cond, n);
+}
+
+function maybeFlipped(cond: boolean, n: i32): inline (true, _) | inline (false, i32) {
+  return (cond, n);
+}
+
+function maybeBothSides(cond: boolean, a: i32, b: i32): inline (true, i32, _) | inline (false, _, i32) {
+  return (cond, a, b);
+}
+
+function maybeArray(cond: boolean): inline (true, Array<i32>) | inline (false, _) {
+  return (cond, [1, 2, 3]);
+}
+
+export function main(): i32 {
+  var score = 0;
+
+  // 1. Block-bodied arrow in generic filterMap with `return if (...) (false, _) else (true, l)`.
+  let a = '  alpha \n\n  beta  \n'.trim().split('\n').filterMap((line) => {
+    let l = line.trim();
+    return if (l.isEmpty) (false, _) else (true, l);
+  });
+  if (a.length == 2 && a[0] == 'alpha' && a[1] == 'beta') {
+    score += 6;
+  }
+
+  // 2. Block-bodied arrow with separate return statements.
+  let b = ['x', '', 'yz'].filterMap((line) => {
+    if (line.isEmpty) {
+      return (false, _);
+    }
+    return (true, line.utf8.length);
+  });
+  if (b.length == 2 && b[0] == 1 && b[1] == 2) {
+    score += 6;
+  }
+
+  // 3. Block-bodied arrow returning `(boolean, T)` into `inline (true, U) | inline (false, _)`.
+  let c = '  foo \n\n  bar  \n'.trim().split('\n').filterMap((line) => {
+    let l = line.trim();
+    return (!l.isEmpty, l);
+  });
+  if (c.length == 2 && c[0] == 'foo' && c[1] == 'bar') {
+    score += 6;
+  }
+
+  // 4. Expression-bodied arrow returning `(boolean, T)`.
+  let d = [-2, 3, 0, 5].filterMap((n) => (n > 0, n * 2));
+  if (d.length == 2 && d[0] == 6 && d[1] == 10) {
+    score += 6;
+  }
+
+  // 5. Direct inline return and held inline local.
+  if (let (true, s) = maybeInline(true, 'ok')) {
+    if (s == 'ok') { score += 3; }
+  }
+  if (let (false, _) = maybeInline(false, 'skip')) {
+    score += 3;
+  }
+  if (let (true, s) = maybeInlineLocal(true, 'hi')) {
+    if (s == 'hi') { score += 2; }
+  }
+  if (let (false, _) = maybeInlineLocal(false, 'no')) {
+    score += 2;
+  }
+
+  // 6. Boxed boolean tuple union + pattern matching both arms.
+  let bx1 = maybeBoxed(true, 7);
+  let bx2 = maybeBoxed(false, 9);
+  if (let (true, n) = bx1) {
+    if (n == 7) { score += 2; }
+  }
+  if (let (false, _) = bx2) {
+    score += 2;
+  }
+
+  // 7. Flipped polarity, 3-tuple, and contextual element adaptation.
+  if (let (false, n) = maybeFlipped(false, 11)) {
+    if (n == 11) { score += 1; }
+  }
+  if (let (true, _) = maybeFlipped(true, 11)) {
+    score += 1;
+  }
+  if (let (true, x, _) = maybeBothSides(true, 10, 20)) {
+    if (x == 10) { score += 1; }
+  }
+  if (let (false, _, y) = maybeBothSides(false, 10, 20)) {
+    if (y == 20) {
+      if (let (true, arr) = maybeArray(true)) {
+        if (arr.length == 3) { score += 1; }
+      }
+    }
+  }
+
+  return score;
+}

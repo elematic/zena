@@ -292,6 +292,7 @@ export function checkFunctionExpression(
   // Resolve return type annotation.
   var retType: Type = new VoidType();
   var needsInference = false;
+  var contextualInlineRet: Type | null = null;
   if (returnTypeAnn != null) {
     retType = resolveTypeAnnotation(ctx, returnTypeAnn, true);
   } else if (contextualFn != null && isInlineType(contextualFn.returnType) &&
@@ -299,7 +300,16 @@ export function checkFunctionExpression(
     // Inference never produces an inline type, and inline-ness is part of
     // a function type, so an arrow written where one is expected returns
     // it: `let f: () => inline (i32, i32) = () => (1, 2)`.
-    retType = contextualFn.returnType;
+    // When the contextual return type still contains open type parameters
+    // (generic call inference, e.g. `filterMap((x) => { ... })`), pass it
+    // down as context for returned expressions while still inferring
+    // `retType` from the body so the enclosing call can bind them.
+    if (typeContainsTypeParameter(contextualFn.returnType)) {
+      contextualInlineRet = contextualFn.returnType;
+      needsInference = true;
+    } else {
+      retType = contextualFn.returnType;
+    }
   } else {
     needsInference = true;
   }
@@ -430,6 +440,7 @@ export function checkFunctionExpression(
   bodyCtx.suspensionRelaxed = scopedReturnRelaxed;
   bodyCtx.returnType = retType;
   bodyCtx.inferringReturn = needsInference;
+  bodyCtx.returnContext = contextualInlineRet;
   if (isGenerator) { bodyCtx.yieldType = declaredYieldType; }
   if (isAsync) {
     bodyCtx.asyncValueType = retType;
@@ -565,8 +576,9 @@ export function checkFunctionExpression(
       if (ctx.asyncValueType == null) {
         registerOwnParamCandidates(ctx, fe.params, paramTypes);
       }
-      // If we don't have an expected type, don't pass retType (which is VoidType by default).
-      let expectedBodyType = if (needsInference) { null } else { retType };
+      // If we don't have an expected type, pass contextual inline return context
+      // (if any), not retType (which is VoidType by default).
+      let expectedBodyType = if (needsInference) { contextualInlineRet } else { retType };
       let bodyType = checkExpression(ctx, bodyExpr, expectedBodyType);
 
       // Expression body: validate return type if annotated

@@ -19,7 +19,7 @@ import {
 } from '../../ast.zena';
 import {
   Type, VoidType, NeverType, ClassType, InterfaceType, FunctionType, FieldInfo, MethodInfo, ArrayType, InlineTupleType, InlineRecordType, TypeAliasType, TupleType, RecordType, EnumType, TypeParameterType, UnionType, baseType, isVoidOrNeverType, isRefType, AnyRefType, EqRefType, arrayElementType, isSignedNarrowIntType, typeToString,
-  ownershipHandleOf, OwnershipHandle, soleNonNullMember, NullType, BoolLiteralType, NumLiteralType, HoleType, isIntegerType, isNullableType,
+  ownershipHandleOf, OwnershipHandle, soleNonNullMember, NullType, BoolLiteralType, BooleanType, NumLiteralType, HoleType, isIntegerType, isNullableType, holdsOwner,
   typeContainsTypeParameter, representsRestricted, parseTupleIndexLiteral, sameNumericLiteralRaw,
 } from '../../types.zena';
 import {
@@ -28,7 +28,7 @@ import {
 } from './template.zena';
 import { nowMs } from '../../time.zena';
 import {
-  RecordAdaptation, RecordUnionAdaptation, FunctionAdaptation, SemanticModel,
+  RecordAdaptation, RecordUnionAdaptation, BooleanTupleAdaptation, FunctionAdaptation, SemanticModel,
   memberKeyOf, accessKeyOf,
 } from '../../semantic-model.zena';
 import { SymbolId, Symbol, noSymbolId } from '../../scope/symbol.zena';
@@ -92,7 +92,7 @@ import {
   returnMultiThroughFinally,
   collectAffineDropFields, emitMarkDropped, lowerFieldDropRegions,
   lowerSyntheticRelease, disposeOwnerClasses, emitMaybeDispose, emitDrop, dropPlanOf, emitSlotsDrop,
-  emitScopedFieldReplace,
+  emitReleaseOwned, emitScopedFieldReplace,
   emitExitDrops, lowerLetCondition, lowerMatch, lowerParamDropRegions,
   lowerStatementRange, lowerTryExpression,
   lowerShieldedRegion, lowerUsingRegion, lowerValueNode, lowerWhile,
@@ -249,7 +249,8 @@ function lowerFunctionAdaptation(wasm: WasmModule, func: WasmFunction) {
   if (actualSig == null) {
     throw new ZirUnsupported('adaptation source shape');
   }
-  let b = new IrBuilder();
+  let lowerer = new FunctionLowerer(wasm, func);
+  let b = lowerer.b;
   let entry = b.newBlock();
   let params = new Array<i32>();
   for (let vt in func.signature.params) {
@@ -301,6 +302,28 @@ function lowerFunctionAdaptation(wasm: WasmModule, func: WasmFunction) {
   }
   let resultPack = adaptationPackAt(wasm, func, -1);
   if (resultPack == null) {
+    let targetFt = func.functionAdaptationTarget;
+    if (targetFt != null) {
+      let srcRet = unwrapAliases(actualFt.returnType);
+      let tgtRet = unwrapAliases(targetFt.returnType);
+      let srcLayout = inlineLayoutOf(wasm, srcRet);
+      let tgtLayout = inlineLayoutOf(wasm, tgtRet);
+      if (srcLayout != null && tgtLayout != null &&
+          layoutConversionDropsOwners(srcLayout, tgtLayout)) {
+        let projs = b.callRefMulti(funcVal, args, actualSig.returns);
+        let converted = lowerer.convertInlineSlotsForAdapter(projs, srcLayout, tgtLayout);
+        b.retMulti(converted);
+        return b.finish();
+      }
+      let boxedArms = findBoxedBooleanTupleArms(srcRet, tgtRet);
+      if (boxedArms != null) {
+        let (srcTuple, trueArm, falseArm) = boxedArms;
+        let raw = b.callRef(funcVal, args, actualSig.returns[0]);
+        let adapted = lowerer.lowerBoxedBooleanTupleForAdapter(raw, srcTuple, trueArm, falseArm);
+        b.ret(adapted);
+        return b.finish();
+      }
+    }
     if (actualSig.returns.length == 1 && func.signature.returns.length == 1 &&
         !isValSubtype(actualSig.returns[0], func.signature.returns[0])) {
       let wantRet = func.signature.returns[0];
@@ -3753,7 +3776,9 @@ export final class FunctionLowerer {
     }
     let held = this.#heldInline(arg);
     if (held != null) {
-      if (layout == null || this.#slotsForwardDirectly(held.values, slotVts)) {
+      if (layout == null ||
+          (this.#slotsForwardDirectly(held.values, slotVts) &&
+           !layoutConversionDropsOwners(held.layout, layout))) {
         return held.values;
       }
       return this.#convertInlineSlots(held.values, held.layout as InlineLayout, layout);
@@ -3797,7 +3822,8 @@ export final class FunctionLowerer {
         }
       }
       if (layout != null && calleeLayout != null &&
-          !this.#slotsForwardDirectly(flat, slotVts)) {
+          (!this.#slotsForwardDirectly(flat, slotVts) ||
+           layoutConversionDropsOwners(calleeLayout, layout))) {
         flat = this.#convertInlineSlots(flat, calleeLayout as InlineLayout, layout);
       }
       if (flat.length != slotVts.length) {
@@ -3841,7 +3867,8 @@ export final class FunctionLowerer {
         this.#bail('multi-value return');
       }
       let mv = unboxed as MultiValues;
-      if (this.#slotsForwardDirectly(mv.values, slotVts)) {
+      if (this.#slotsForwardDirectly(mv.values, slotVts) &&
+          !layoutConversionDropsOwners(mv.layout, layout)) {
         return mv.values;
       }
       return this.#convertInlineSlots(mv.values, mv.layout as InlineLayout,
@@ -3919,7 +3946,7 @@ export final class FunctionLowerer {
           values[s] = this.#defaultValueOf(shape.slots[s]);
         }
       }
-      return values;
+      return this.#emitBooleanTupleHoleDrops(shape, candidates, values);
     }
     if (arg.elements.length != slotVts.length) {
       this.#bail('multi-value return arity');
@@ -4158,7 +4185,148 @@ export final class FunctionLowerer {
         out.push(this.#defaultValueOf(to.slots[d]));
       }
     }
+    var hasBoolTag = false;
+    for (let orig in from.originals) {
+      if (orig.elementTypes.length >= 2 && orig.elementTypes[0] is BooleanType) {
+        hasBoolTag = true;
+      }
+    }
+    if (hasBoolTag) {
+      let combined = new Array<boolean>();
+      for (var m = 0; m < to.originals.length; m += 1) {
+        combined.push(false);
+      }
+      for (let orig in from.originals) {
+        let matched = inlineMembersLike(to, orig);
+        for (var m = 0; m < matched.length && m < combined.length; m += 1) {
+          if (matched[m]) { combined[m] = true; }
+        }
+      }
+      return this.#emitBooleanTupleHoleDrops(to, combined, out);
+    }
     return out;
+  }
+
+  /** Adapter entrypoint for inline boolean-tuple-to-union conversion. */
+  convertInlineSlotsForAdapter(values: GrowableArray<i32>, from: InlineLayout,
+      to: InlineLayout): GrowableArray<i32> {
+    return this.#convertInlineSlots(values, from, to);
+  }
+
+  /** Adapter entrypoint for boxed boolean-tuple-to-union conversion. */
+  lowerBoxedBooleanTupleForAdapter(value: i32, srcTuple: TupleType,
+      trueArm: TupleType, falseArm: TupleType): i32 {
+    return this.#lowerBoxedBooleanTuple(value, srcTuple, trueArm, falseArm);
+  }
+
+  /**
+   * When a `boolean`-tagged inline tuple is lowered into a discriminated
+   * boolean-tagged union (`(true, Own<R>) | (false, _)`), releases any owned
+   * element on the arm whose target slot is a `_` hole and clears that slot to
+   * its default value. Returns `values` unchanged when no slot drops an owner.
+   */
+  #emitBooleanTupleHoleDrops(layout: InlineLayout,
+      candidates: GrowableArray<boolean>,
+      values: GrowableArray<i32>): GrowableArray<i32> {
+    var trueMember = -1;
+    var falseMember = -1;
+    for (var m = 0; m < layout.originals.length && m < candidates.length; m += 1) {
+      if (!candidates[m]) { continue; }
+      let orig = layout.originals[m];
+      if (orig.elementTypes.length < 2) { continue; }
+      if (let BoolLiteralType {value} = orig.elementTypes[0]) {
+        if (value) { trueMember = m; } else { falseMember = m; }
+      }
+    }
+    if (trueMember < 0 || falseMember < 0) {
+      return values;
+    }
+    let tagSlot = layout.slotOf(trueMember, 0);
+    if (tagSlot < 0 || tagSlot >= values.length) {
+      return values;
+    }
+    let dropWhenFalseSlots = new Array<i32>();
+    let dropWhenFalseTypes = new Array<Type>();
+    let trueFlat = layout.members[trueMember].elementTypes;
+    for (var p = 0; p < trueFlat.length; p += 1) {
+      let s = layout.memberSlots[trueMember][p];
+      let path = layout.memberPaths[trueMember][p];
+      if (s >= 0 && s != tagSlot && holdsOwner(trueFlat[p]) &&
+          layout.slotAt(falseMember, path) < 0) {
+        dropWhenFalseSlots.push(s);
+        dropWhenFalseTypes.push(trueFlat[p]);
+      }
+    }
+    let dropWhenTrueSlots = new Array<i32>();
+    let dropWhenTrueTypes = new Array<Type>();
+    let falseFlat = layout.members[falseMember].elementTypes;
+    for (var p = 0; p < falseFlat.length; p += 1) {
+      let s = layout.memberSlots[falseMember][p];
+      let path = layout.memberPaths[falseMember][p];
+      if (s >= 0 && s != tagSlot && holdsOwner(falseFlat[p]) &&
+          layout.slotAt(trueMember, path) < 0) {
+        dropWhenTrueSlots.push(s);
+        dropWhenTrueTypes.push(falseFlat[p]);
+      }
+    }
+    if (dropWhenFalseSlots.length == 0 && dropWhenTrueSlots.length == 0) {
+      return values;
+    }
+    // Track which slots are cleared in at least one branch so joinB only
+    // introduces block parameters for those slots.
+    let clearedSlots = new Array<i32>();
+    for (let s in dropWhenFalseSlots) {
+      if (!clearedSlots.contains(s)) { clearedSlots.push(s); }
+    }
+    for (let s in dropWhenTrueSlots) {
+      if (!clearedSlots.contains(s)) { clearedSlots.push(s); }
+    }
+    let trueB = this.b.newBlock();
+    let falseB = this.b.newBlock();
+    let joinB = this.b.newBlock();
+    let merged = new Array<i32>();
+    for (var s = 0; s < values.length; s += 1) {
+      merged.push(values[s]);
+    }
+    for (let s in clearedSlots) {
+      merged[s] = this.b.blockParam(joinB, layout.slots[s]);
+    }
+    this.b.brIf(values[tagSlot], trueB, this.#noArgs(), falseB, this.#noArgs());
+
+    this.b.switchTo(trueB);
+    var di = dropWhenTrueSlots.length - 1;
+    while (di >= 0) {
+      emitReleaseOwned(this.#cx(), values[dropWhenTrueSlots[di]], dropWhenTrueTypes[di]);
+      di -= 1;
+    }
+    let trueArgs = new Array<i32>();
+    for (let s in clearedSlots) {
+      if (dropWhenTrueSlots.contains(s)) {
+        trueArgs.push(this.#defaultValueOf(layout.slots[s]));
+      } else {
+        trueArgs.push(this.#conformToSlot(values[s], layout.slots[s], 'boolean tuple merge'));
+      }
+    }
+    this.b.br(joinB, trueArgs);
+
+    this.b.switchTo(falseB);
+    di = dropWhenFalseSlots.length - 1;
+    while (di >= 0) {
+      emitReleaseOwned(this.#cx(), values[dropWhenFalseSlots[di]], dropWhenFalseTypes[di]);
+      di -= 1;
+    }
+    let falseArgs = new Array<i32>();
+    for (let s in clearedSlots) {
+      if (dropWhenFalseSlots.contains(s)) {
+        falseArgs.push(this.#defaultValueOf(layout.slots[s]));
+      } else {
+        falseArgs.push(this.#conformToSlot(values[s], layout.slots[s], 'boolean tuple merge'));
+      }
+    }
+    this.b.br(joinB, falseArgs);
+
+    this.b.switchTo(joinB);
+    return merged;
   }
 
   /**
@@ -6410,6 +6578,10 @@ export final class FunctionLowerer {
     if (ruOpt != null) {
       v = this.#applyRecordUnionAdaptation(ruOpt, v);
     }
+    let btaOpt = this.func.model.getBooleanTupleAdaptation(expr);
+    if (btaOpt != null && btaOpt.boxedTarget) {
+      v = this.#applyBooleanTupleAdaptation(btaOpt, v);
+    }
     v = this.#applyInterfaceAdaptation(expr, v);
     let faOpt = this.func.model.getFunctionAdaptation(expr);
     if (faOpt != null) {
@@ -6425,6 +6597,109 @@ export final class FunctionLowerer {
    * were generated for the target shape (registered during discovery
    * — a missing registration bails).
    */
+  #applyBooleanTupleAdaptation(bta: BooleanTupleAdaptation, value: i32): i32 {
+    let subSrc = unwrapAliases(substituteTypeParamsInFunctionContext(
+        this.wasm, this.func, bta.source));
+    let subTrue = unwrapAliases(substituteTypeParamsInFunctionContext(
+        this.wasm, this.func, bta.trueArm));
+    let subFalse = unwrapAliases(substituteTypeParamsInFunctionContext(
+        this.wasm, this.func, bta.falseArm));
+    let srcTuple = match (subSrc) {
+      case TupleType as tt: tt
+      case InlineTupleType {elementTypes}: new TupleType(elementTypes, null, 0)
+      case _: null
+    };
+    if (srcTuple == null || !(subTrue is TupleType) || !(subFalse is TupleType)) {
+      return value;
+    }
+    return this.#lowerBoxedBooleanTuple(value, srcTuple, subTrue, subFalse);
+  }
+
+  /**
+   * Repacks a boxed `(boolean, T, ...)` tuple into a boxed discriminated union
+   * `(true, ...) | (false, ...)`: branches on field 0, releases any owned
+   * element dropped into a `_` hole on the taken arm, and constructs that arm's
+   * tuple struct.
+   */
+  #lowerBoxedBooleanTuple(value: i32, srcTuple: TupleType,
+      trueArm: TupleType, falseArm: TupleType): i32 {
+    let srcStruct = this.#tupleStruct(srcTuple);
+    let srcVt = new ValTypeRef(srcStruct) as ValType;
+    let srcVal = if (isValSubtype(this.#valueType(value), srcVt)) {
+      value
+    } else {
+      this.b.emit(IrOp.ref_cast, srcVt, value, this.b.internType(srcVt))
+    };
+    let arity = srcTuple.elementTypes.length;
+    let elems = new Array<i32>(arity);
+    for (var i = 0; i < arity; i += 1) {
+      let name = i32ToString(i);
+      let idx = srcStruct.fieldIndexByName(name);
+      if (idx >= 0) {
+        elems.push(this.b.emit(IrOp.struct_get, srcStruct.fields[idx].type,
+            srcVal, this.b.addRef(new IrRefField(srcStruct, name))));
+      } else {
+        elems.push(NO_VALUE);
+      }
+    }
+    let trueStruct = this.#tupleStruct(trueArm);
+    let falseStruct = this.#tupleStruct(falseArm);
+    let unionType = new UnionType(growable<Type>([trueArm as Type, falseArm as Type]));
+    let resultVt = typeToValTypeWithSub(this.wasm, unionType, this.func);
+    let trueB = this.b.newBlock();
+    let falseB = this.b.newBlock();
+    let joinB = this.b.newBlock();
+    let result = this.b.blockParam(joinB, resultVt);
+    this.b.brIf(elems[0], trueB, this.#noArgs(), falseB, this.#noArgs());
+
+    this.b.switchTo(trueB);
+    var di = arity - 1;
+    while (di >= 1) {
+      if (trueArm.elementTypes[di] is HoleType &&
+          holdsOwner(srcTuple.elementTypes[di]) && elems[di] != NO_VALUE) {
+        emitReleaseOwned(this.#cx(), elems[di], srcTuple.elementTypes[di]);
+      }
+      di -= 1;
+    }
+    let trueBox = this.#buildBoxedArmStruct(trueStruct, trueArm, elems);
+    this.b.br(joinB, growable<i32>([
+      this.#conformToSlot(trueBox, resultVt, 'boolean tuple union merge')]));
+
+    this.b.switchTo(falseB);
+    di = arity - 1;
+    while (di >= 1) {
+      if (falseArm.elementTypes[di] is HoleType &&
+          holdsOwner(srcTuple.elementTypes[di]) && elems[di] != NO_VALUE) {
+        emitReleaseOwned(this.#cx(), elems[di], srcTuple.elementTypes[di]);
+      }
+      di -= 1;
+    }
+    let falseBox = this.#buildBoxedArmStruct(falseStruct, falseArm, elems);
+    this.b.br(joinB, growable<i32>([
+      this.#conformToSlot(falseBox, resultVt, 'boolean tuple union merge')]));
+
+    this.b.switchTo(joinB);
+    return result;
+  }
+
+  #buildBoxedArmStruct(armStruct: WasmStruct, armTuple: TupleType,
+      srcElems: Array<i32>): i32 {
+    let args = new Array<i32>();
+    for (var i = 0; i < armTuple.elementTypes.length; i += 1) {
+      let name = i32ToString(i);
+      let idx = armStruct.fieldIndexByName(name);
+      if (idx < 0) { continue; }
+      let fieldVt = armStruct.fields[idx].type;
+      if (armTuple.elementTypes[i] is HoleType || srcElems[i] == NO_VALUE) {
+        args.push(this.#defaultValueOf(fieldVt));
+      } else {
+        args.push(this.#conformToSlot(srcElems[i], fieldVt, 'boolean tuple field'));
+      }
+    }
+    return this.b.emit(IrOp.struct_new, new ValTypeRef(armStruct) as ValType,
+        this.b.pushArgList(args), this.b.addRef(new IrRefType(armStruct)));
+  }
+
   /**
    * The value a record pattern's `...rest` binds: the matched record
    * converted to the rest's type, which the checker recorded on it.
@@ -14247,6 +14522,84 @@ function literalsAgree(a: InlineTupleType, b: InlineTupleType): boolean {
 
 function sameNumberLiteral(a: String, b: String): boolean {
   return sameNumericLiteralRaw(a, b);
+}
+
+/**
+ * Whether converting inline slots from `from` to `to` must branch to release
+ * an owned element dropped into a `_` hole on one arm of a boolean-tagged
+ * union.
+ */
+function layoutConversionDropsOwners(from: InlineLayout | null,
+    to: InlineLayout): boolean {
+  if (from == null) { return false; }
+  for (let orig in from.originals) {
+    if (orig.elementTypes.length < 2 || !(orig.elementTypes[0] is BooleanType)) {
+      continue;
+    }
+    let candidates = inlineMembersLike(to, orig);
+    if (inlineLayoutHasBooleanHoleOwnerDrop(to, candidates)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function inlineLayoutHasBooleanHoleOwnerDrop(layout: InlineLayout,
+    candidates: GrowableArray<boolean>): boolean {
+  var trueMember = -1;
+  var falseMember = -1;
+  for (var m = 0; m < layout.originals.length && m < candidates.length; m += 1) {
+    if (!candidates[m]) { continue; }
+    let orig = layout.originals[m];
+    if (orig.elementTypes.length < 2) { continue; }
+    if (let BoolLiteralType {value} = orig.elementTypes[0]) {
+      if (value) { trueMember = m; } else { falseMember = m; }
+    }
+  }
+  if (trueMember < 0 || falseMember < 0) { return false; }
+  let tagSlot = layout.slotOf(trueMember, 0);
+  let trueFlat = layout.members[trueMember].elementTypes;
+  for (var p = 0; p < trueFlat.length; p += 1) {
+    let s = layout.memberSlots[trueMember][p];
+    let path = layout.memberPaths[trueMember][p];
+    if (s >= 0 && s != tagSlot && holdsOwner(trueFlat[p]) &&
+        layout.slotAt(falseMember, path) < 0) {
+      return true;
+    }
+  }
+  let falseFlat = layout.members[falseMember].elementTypes;
+  for (var p = 0; p < falseFlat.length; p += 1) {
+    let s = layout.memberSlots[falseMember][p];
+    let path = layout.memberPaths[falseMember][p];
+    if (s >= 0 && s != tagSlot && holdsOwner(falseFlat[p]) &&
+        layout.slotAt(trueMember, path) < 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findBoxedBooleanTupleArms(srcRet: Type,
+    tgtRet: Type): (TupleType, TupleType, TupleType) | null {
+  if (!(srcRet is TupleType) || !(tgtRet is UnionType)) { return null; }
+  if (srcRet.row != null || srcRet.elementTypes.length < 2 ||
+      !(srcRet.elementTypes[0] is BooleanType)) {
+    return null;
+  }
+  let arity = srcRet.elementTypes.length;
+  var trueArm: TupleType | null = null;
+  var falseArm: TupleType | null = null;
+  for (let m in tgtRet.types) {
+    let resolved = unwrapAliases(m);
+    if (resolved is TupleType && resolved.row == null &&
+        resolved.elementTypes.length == arity) {
+      if (let BoolLiteralType {value} = resolved.elementTypes[0]) {
+        if (value) { trueArm = resolved; } else { falseArm = resolved; }
+      }
+    }
+  }
+  if (trueArm == null || falseArm == null) { return null; }
+  return (srcRet, trueArm, falseArm);
 }
 
 /**
