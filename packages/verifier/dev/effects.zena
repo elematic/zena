@@ -1,0 +1,139 @@
+/**
+ * Prints what each function written in the named files does to the
+ * program's state, as the verifier's bounds have it (`src/effects.zena`),
+ * beside what the checker's purity analysis says of the same function,
+ * and counts where the two differ. For working on `src/writes.zena`, and
+ * for seeing what stands between the two analyses
+ * (docs/design/unit-analysis.md, "Read-only bodies").
+ *
+ *   zena run --dir . packages/verifier/dev/effects.zena <file.zena>... [--differences]
+ *
+ * With `--differences`, only the functions the two disagree about are
+ * printed.
+ */
+
+import {getArguments} from 'zena:cli';
+import {HashSet} from 'zena:collections';
+import {PurityAnalysis, PurityReason} from 'compiler/analysis/purity';
+import {defaultTarget, openCompileSession} from 'compiler/compile-file';
+import {describeCause, effectsOf} from '../src/effects.zena';
+import {displayName} from '../src/translate.zena';
+import {Verifier} from '../src/verify.zena';
+import {Cause, WriteBounds} from '../src/writes.zena';
+
+/** How many functions the two analyses agree and disagree about, for one question. */
+final class Tally {
+  question: String;
+  var agree = 0;
+  /** The verifier's bound says yes and the checker no. */
+  var onlyBound = 0;
+  /** The checker says yes and the verifier's bound no. */
+  var onlyChecker = 0;
+
+  new(this.question);
+
+  /** Counts one function. Returns whether the two differ. */
+  count(bound: boolean, checker: boolean): boolean {
+    if (bound == checker) {
+      this.agree += 1;
+      return false;
+    }
+    if (bound) {
+      this.onlyBound += 1;
+    } else {
+      this.onlyChecker += 1;
+    }
+    return true;
+  }
+
+  print(): void {
+    console.log(
+      `${this.question}: ${this.agree} agree, ${this.onlyBound} only by the bound, ` +
+        `${this.onlyChecker} only by the checker`
+    );
+  }
+}
+
+export async function main(): Future<void> {
+  let files = new GrowableArray<String>();
+  var onlyDifferences = false;
+  let args = getArguments();
+  for (var index = 1; index < args.length; index += 1) {
+    if (args[index] == '--differences') {
+      onlyDifferences = true;
+    } else {
+      files.push(args[index]);
+    }
+  }
+  if (files.length == 0) {
+    console.error('usage: effects.zena <file.zena>... [--differences]');
+    return;
+  }
+  let session = await openCompileSession({
+    entry: files[0],
+    outPath: '',
+    target: defaultTarget,
+    stdlibRoot: 'packages/stdlib/zena',
+  });
+  if (session == null) {
+    console.error('the compile session did not open');
+    return;
+  }
+  let verifier = new Verifier();
+  let check = await session.compileLibrariesForVerification(files, verifier);
+  if (check == null) {
+    return;
+  }
+  let named = new HashSet<String>();
+  for (let file in files) {
+    named.add(file);
+  }
+  let bodies = verifier.bodies;
+  let bounds = new WriteBounds(bodies);
+  let state = check.checked.sharedState;
+  let analysis = new PurityAnalysis(state.modelIndex, state.wellKnownTypes);
+  let changes = new Tally('changes something');
+  let impure = new Tally('is not pure');
+  var skipped = 0;
+  for (let {key} in bodies) {
+    let func = key;
+    let declaration = func.node;
+    if (declaration == null || func.isClauseOnly || !named.has(func.model.sourcePath)) {
+      continue;
+    }
+    if (let (true, bound) = bounds.of(func)) {
+      let ours = effectsOf(bound);
+      let theirs = try {
+        analysis.verdictOf(declaration, func.model)
+      } catch (error) {
+        skipped += 1;
+        continue;
+      };
+      let changeDiffers = changes.count(!ours.changesNothing, !theirs.changesNothing);
+      let pureDiffers = impure.count(!ours.isPure, !theirs.isPure);
+      if (onlyDifferences && !changeDiffers && !pureDiffers) {
+        continue;
+      }
+      let mark = if (changeDiffers || pureDiffers) ' (differs)' else '';
+      console.log(`${displayName(func)}${mark}`);
+      let line = (fact: String, cause: Cause | null, isRead: boolean, reason: PurityReason | null) => {
+        if (cause == null && reason == null) {
+          return;
+        }
+        let bound = if (cause == null) 'no' else describeCause(cause, bodies, isRead);
+        let checker = if (reason == null) 'no' else reason.render();
+        console.log(`  ${fact}: ${bound}`);
+        console.log(`    checker: ${checker}`);
+      };
+      line('effect', ours.effect, false, theirs.effect);
+      line('write', ours.write, false, theirs.write);
+      line('state read', ours.stateRead, true, theirs.stateRead);
+      line('mutable read', ours.mutableRead, true, theirs.mutableRead);
+    }
+  }
+  changes.print();
+  impure.print();
+  if (skipped > 0) {
+    console.log(`${skipped} functions the checker's analysis could not be asked about`);
+  }
+}

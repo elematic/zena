@@ -18,7 +18,9 @@ use the language as it is now.
   each body it is handed and asks the solver about each check, and
   `ClauseResult`, what it found.
 - `src/writes.zena`: `WriteBounds`, which fields and module variables
-  a call of each function may write.
+  a call of each function may write, what it may read, and why.
+- `src/effects.zena`: `effectsOf`, a function's bound as the four
+  facts of the checker's purity analysis, and `describeCause`.
 - `src/coverage.zena`: `clausesWithoutBody`, the clauses that are in the
   source of the files verified and in no body the verifier was handed.
 - `src/main.zena`: the main library, which re-exports the others.
@@ -29,6 +31,8 @@ use the language as it is now.
 - `dev/dump.zena`: prints the ZIR the verifier receives for a file,
   with the variable names of its values. Start here when the translation
   of a function looks wrong.
+- `dev/effects.zena`: prints what each function of the files it is
+  given does to the program's state, beside the checker's answer.
 
 ## How a body becomes formulas
 
@@ -457,7 +461,7 @@ whose bound names it. `test-files/globals.zena` has a clause for each.
 - **A global that WebAssembly declares immutable has one unknown for
   the whole body** (`#immutableGlobal`), as an immutable field has one
   array.
-- **A module `let` given a literal is the literal** (`isFixed`, and
+- **A module `let` given a literal is the literal** (`canChange`, and
   `constantOf` in the compiler's `codegen/verification.zena`). Every
   module variable is a mutable global in WebAssembly, so the compiler
   marks the ones the source cannot assign (`WasmGlobal.isLetBinding`).
@@ -488,12 +492,13 @@ its function calls and every body has to be at hand.
 
 - **A body's own writes are its `struct_set`s and its `global_set`s.**
   An allocation is no write to an object that was there. A module
-  variable is in a set or not (`WriteSet.mayWriteGlobal`): there is no
+  variable is in a set or not (`StateSet.hasGlobal`): there is no
   "of which object" to keep.
-- **A write is kept with where it happens** (`FieldWrite`,
+- **A write is kept with where it happens** (`FieldPlaces`,
   `originOf`). The object written is one of the function's entry
   parameters, seen through casts; or an object the body made, by a
-  `struct_new` or a constructor call; or anything else. A write to an
+  `struct_new`, an array allocation or a constructor call; or anything
+  else. A write to an
   object the body made is left out of the bound: no caller has a
   reference to it when it calls. A write through anything else, such
   as a reference read out of a field or a block parameter that joins
@@ -519,9 +524,43 @@ its function calls and every body has to be at hand.
   fixture's `afterACatch` is a false clause that is proved without
   this.
 - **Unknown code writes anything**: a `call_ref`, and a call of a
-  function with no body among the ones the compile lowered.
+  function with no body among the ones the compile lowered. The one
+  exception is a helper the compiler makes and marks as changing
+  nothing (`WasmFunction.isInertHelper`): `get_string_literal`, which
+  every string literal calls. It gets an empty bound. Without it a
+  string literal forgets every field (`literalKeeps` in the fixture).
 - **The sets only grow**, so taking callees' bounds in until nothing
   changes ends, also for functions that call each other.
+
+## What a function does to the state
+
+A bound holds more than the verifier's formulas use, for
+`src/effects.zena`, which reads a bound as the four facts the
+checker's purity analysis keeps (docs/design/unit-analysis.md,
+"Effects on ZIR beside the checker's"). Nothing rests on them yet.
+
+- **A set also holds the elements of arrays and linear memory**
+  (`StateSet.elements`, `memoryCause`). Elements are kept with of
+  which array, as a field is with of which object. The translation
+  has no model of either, so it reads neither.
+- **`WriteBound.reads` is what a function may read** of state that can
+  change and was there at the call: a mutable field, a module variable
+  that can change (`canChange`), an element of an array whose type
+  lets one be assigned. It follows callees as the writes do. A read of
+  an open member, and a call through an interface of a member that
+  promises to change nothing, may read anything (`Sites.endsARead`).
+- **`WriteBound.suspends`** is set by an `await_` or a `yield_`, in the
+  body or in a callee.
+- **Everything in a set has its `Cause`**: the instruction that put it
+  there, and for a call the cause it has in the callee's set. A cause
+  is made when a thing is first added, from the cause the callee's
+  set has by then, so a chain ends at an instruction that writes or
+  reads and never goes round. `describeCause` writes one as "calls
+  'bump', which assigns the module variable 'count'".
+- **`dev/effects.zena`** prints both analyses' facts for the functions
+  of the files it is given, and counts where they differ. Run it
+  after a change here: a function only the checker says changes
+  something would be a hole in the bounds.
 
 A bound comes from a body and not from a declaration. A proof can then
 rest on the body of another function, and an edit there can undo it.

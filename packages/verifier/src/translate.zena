@@ -62,7 +62,7 @@ import {
 import {constantOf} from 'compiler/codegen/verification';
 import {WasmField, WasmFunction, WasmGlobal, WasmStruct} from 'compiler/codegen/wasm-module';
 import {Sort, Term, TermKind, Terms} from 'zena-lang:smt';
-import {SiteKind, Sites, WriteBounds, WriteSet, fieldOf, globalOf} from './writes.zena';
+import {SiteKind, Sites, StateSet, WriteBounds, canChange, fieldOf, globalOf} from './writes.zena';
 
 /**
  * How many bits the bit-vector that stands for a reference has. Nothing
@@ -357,21 +357,6 @@ final class CalleeView {
     this.record,
     this.noteRead,
   );
-}
-
-/**
- * Whether a module variable holds one value for the whole of a run: a
- * global that WebAssembly declares immutable, or a module `let` given a
- * literal (`constantOf`).
- */
-function isFixed(global: WasmGlobal): boolean {
-  if (!global.isMutable) {
-    return true;
-  }
-  if (let (true, _) = constantOf(global)) {
-    return true;
-  }
-  return false;
 }
 
 /** 32 or 64 for an integer type, and 0 for any other. */
@@ -1361,7 +1346,7 @@ final class Translator {
   // A module variable that never changes has no place in the heap
   // (`#immutableGlobal`).
   #addGlobal(global: WasmGlobal): void {
-    if (isFixed(global) || termWidth(global.type) == 0 || this.#globalNumbers.has(global)) {
+    if (!canChange(global) || termWidth(global.type) == 0 || this.#globalNumbers.has(global)) {
       return;
     }
     this.#globalNumbers[global] = this.#globals.length;
@@ -1540,12 +1525,12 @@ final class Translator {
         let bound = if (op == IrOp.call) this.#boundOf(inst) else null;
         if (bound != null) {
           for (var number = 0; number < fields.length; number += 1) {
-            if (bound.mayWrite(fields[number])) {
+            if (bound.hasField(fields[number])) {
               written[number] = true;
             }
           }
           for (var number = 0; number < globals.length; number += 1) {
-            if (bound.mayWriteGlobal(globals[number])) {
+            if (bound.hasGlobal(globals[number])) {
               written[this.#slotOf(number)] = true;
             }
           }
@@ -1589,7 +1574,7 @@ final class Translator {
    * something ran that may have written them. With `written`, the bound
    * of the callee of `call`, only what it names is forgotten.
    */
-  #forgetHeap(written: WriteSet | null = null, call: i32 = -1): void {
+  #forgetHeap(written: StateSet | null = null, call: i32 = -1): void {
     this.#heap = this.#forgottenHeap(written, call);
   }
 
@@ -1603,13 +1588,13 @@ final class Translator {
    * array but for those objects (`#writtenAt`). A module variable in
    * `written` has a new unknown value, and any other keeps its value.
    */
-  #forgottenHeap(written: WriteSet | null = null, call: i32 = -1): FixedArray<Term> {
+  #forgottenHeap(written: StateSet | null = null, call: i32 = -1): FixedArray<Term> {
     let fields = this.#fields;
     let globals = this.#globals;
     let heap = new FixedArray<Term>(fields.length + globals.length, 0 as Term);
     for (var number = 0; number < globals.length; number += 1) {
       let slot = this.#slotOf(number);
-      heap[slot] = if (written == null || written.mayWriteGlobal(globals[number])) {
+      heap[slot] = if (written == null || written.hasGlobal(globals[number])) {
         this.#unknownGlobal(number, this.#block)
       } else {
         this.#heap[slot]
@@ -1672,7 +1657,7 @@ final class Translator {
    * What the callee of a `call` may have written when the call returns,
    * or null when that is not known and it may be any field.
    */
-  #boundOf(inst: i32): WriteSet | null {
+  #boundOf(inst: i32): StateSet | null {
     let bounds = this.#bounds;
     let callee = this.#calleeOf(inst);
     if (bounds == null || callee == null) {
@@ -2452,7 +2437,7 @@ final class Translator {
     if (global == null || termWidth(type) == 0 || termWidth(type) != termWidth(global.type)) {
       return;
     }
-    if (isFixed(global)) {
+    if (!canChange(global)) {
       this.#bindGlobalRead(inst, this.#immutableGlobal(global));
     } else if (let (true, number) = this.#globalNumbers.get(global)) {
       this.#bindGlobalRead(inst, this.#heap[this.#slotOf(number)]);

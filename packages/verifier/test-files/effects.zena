@@ -1,0 +1,133 @@
+// What a function does to the program's state, read by
+// test/verify_test.zena from each function's bound.
+
+var count = 0;
+let limit = 10;
+
+@external("env", "now")
+declare function hostNow(): i32;
+
+final class Cell {
+  var held: i32;
+  size: i32;
+
+  new(this.held, this.size);
+
+  bump(): void {
+    this.held += 1;
+  }
+
+  peek(): i32 {
+    return this.held;
+  }
+}
+
+// Pure: arithmetic on its arguments.
+export function twice(n: i32): i32 {
+  return n + n;
+}
+
+// Pure: a module `let` given a literal, and a field that never changes.
+export function readsFixed(cell: Cell): i32 {
+  return cell.size + limit;
+}
+
+// Pure: the object it writes and reads is one it made.
+export function makesAndWrites(n: i32): i32 {
+  let cell = new Cell(n, 1);
+  cell.held = n + 1;
+  cell.bump();
+  return cell.peek();
+}
+
+// Reads a field that can change.
+export function readsField(cell: Cell): i32 {
+  return cell.held;
+}
+
+// The same through a call.
+export function readsThroughACall(cell: Cell): i32 {
+  return cell.peek();
+}
+
+// Reads a module variable that can change.
+export function readsCount(): i32 {
+  return count;
+}
+
+// Writes a field of an object it was handed.
+export function writesField(cell: Cell): void {
+  cell.held = 0;
+}
+
+// The same two calls down.
+function bumpsTwice(cell: Cell) {
+  cell.bump();
+  cell.bump();
+}
+
+export function writesThroughCalls(cell: Cell): void {
+  bumpsTwice(cell);
+}
+
+// Assigns a module variable.
+export function assignsCount(): void {
+  count = 1;
+}
+
+function assignsBelow() {
+  assignsCount();
+}
+
+export function assignsThroughCalls(): void {
+  assignsBelow();
+}
+
+// Calls the host.
+export function callsHost(): i32 {
+  return hostNow();
+}
+
+// Calls a function value.
+export function callsValue(action: () => void): void {
+  action();
+}
+
+// Writes an element of an array it was handed.
+export function writesElement(values: FixedArray<i32>): void {
+  values[0] = 1;
+}
+
+// Reads one.
+export function readsElement(values: FixedArray<i32>): i32 {
+  return values[0];
+}
+
+// Pure: the array is its own.
+export function fillsItsOwn(n: i32): i32 {
+  let values = new FixedArray<i32>(4, n);
+  values[1] = n + 1;
+  return values[1];
+}
+
+// Pure: the array a callee writes is one this function made.
+function fill(values: FixedArray<i32>, n: i32) {
+  values[0] = n;
+}
+
+export function fillsThroughACall(n: i32): i32 {
+  let values = new FixedArray<i32>(2, 0);
+  fill(values, n);
+  return values[0];
+}
+
+// Pure: a string literal is read from a cache the compiler keeps, which
+// no program can see change.
+export function names(n: i32): String {
+  return if (n > 0) 'positive' else 'not positive';
+}
+
+// Suspends.
+export async function waits(ready: Future<i32>): Future<i32> {
+  return await ready;
+}
