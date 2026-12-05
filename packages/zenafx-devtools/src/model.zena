@@ -1,0 +1,421 @@
+/**
+ * Reactive DevTools state store and helpers over `zenafx:host/devtools@0.1.0`.
+ */
+
+import {HashMap} from 'zena:collections';
+import {Option, Some, some, none} from 'zena:core';
+import {floor} from 'zena:math';
+import {signal} from 'zena:signals';
+import {Rect} from 'zenafx:ui/geometry';
+import {Edges, Corners} from 'zenafx:ui/style';
+import {
+  DockMode,
+  InspectDecl,
+  MatchedRule,
+  ResolvedProperty,
+  InspectFlag,
+  InspectNumber,
+  InspectNodeInfo,
+  InspectNodeDetail,
+  FrameTimings,
+  InspectSnapshot,
+  InspectEvent,
+  inspectTree,
+  inspectNode,
+  frameStats as hostFrameStats,
+  setInspectMode,
+  pickNode as hostPickNode,
+  selectNode as hostSelectNode,
+  hoverNode as hostHoverNode,
+  selectedNode as hostSelectedNode,
+  hoveredNode as hostHoveredNode,
+  focusNode as hostFocusNode,
+  watchInspect,
+  setDockMode as hostSetDockMode,
+  getDockMode as hostGetDockMode,
+  captureScreenshot as hostCaptureScreenshot,
+} from 'zenafx:host/devtools';
+
+export {Rect} from 'zenafx:ui/geometry';
+export {Edges, Corners} from 'zenafx:ui/style';
+export {
+  DockMode,
+  InspectDecl,
+  MatchedRule,
+  ResolvedProperty,
+  InspectFlag,
+  InspectNumber,
+  InspectNodeInfo,
+  InspectNodeDetail,
+  FrameTimings,
+  InspectSnapshot,
+  InspectEvent,
+} from 'zenafx:host/devtools';
+
+let maxStatsHistory = 60;
+
+/** Format a floating-point value with 1 decimal place (trimmed `.0` when `trimInt` is true). */
+export function formatFixed1(v: f64, trimInt: boolean = false): String {
+  let scaled = if (v >= 0.0) floor(v * 10.0 + 0.5) else -floor(-v * 10.0 + 0.5);
+  let neg = scaled < 0.0;
+  let absScaled = (if (neg) -scaled else scaled) as i64;
+  let whole = absScaled / 10;
+  let frac = absScaled % 10;
+  let sign = if (neg) '-' else '';
+  if (trimInt && frac == 0) {
+    return `${sign}${whole}`;
+  }
+  return `${sign}${whole}.${frac}`;
+}
+
+/** Format a floating-point value with 2 decimal places. */
+export function formatFixed2(v: f64): String {
+  let scaled = if (v
+    >= 0.0) floor(v * 100.0 + 0.5) else -floor(-v * 100.0 + 0.5);
+  let neg = scaled < 0.0;
+  let absScaled = (if (neg) -scaled else scaled) as i64;
+  let whole = absScaled / 100;
+  let frac = absScaled % 100;
+  let sign = if (neg) '-' else '';
+  let pad = if (frac < 10) '0' else '';
+  return `${sign}${whole}.${pad}${frac}`;
+}
+
+/** Format a pixel dimension cleanly (`12` for integers, `12.5` for halves). */
+export function formatPx(v: f32): String {
+  return formatFixed1(v as f64, true);
+}
+
+/** Format a millisecond duration cleanly (`0.42 ms`). */
+export function formatMs(v: f64): String {
+  return `${formatFixed2(v)} ms`;
+}
+
+/** Return display label for a `DockMode`. */
+export function dockModeLabel(mode: DockMode): String {
+  return match (mode) {
+    case DockMode.Right: 'Right'
+    case DockMode.Bottom: 'Bottom'
+    case DockMode.Window: 'Window'
+  };
+}
+
+/** Compare two `DockMode` values by variant. */
+export function dockModeEquals(a: DockMode, b: DockMode): boolean {
+  return dockModeLabel(a) == dockModeLabel(b);
+}
+
+/** Format a compact node summary like `#12 Box` or `#12 Text "Save"`. */
+export function nodeShortLabel(node: InspectNodeInfo): String {
+  if (let Some {value} = node.text) {
+    let trimmed = value.trim();
+    if (trimmed.length > 0) {
+      let preview = if (trimmed.length
+        > 24) `${trimmed.sliceBytes(0, 24)}...` else trimmed;
+      return `#${node.id} ${node.kind} "${preview}"`;
+    }
+  }
+  if (let Some {value} = node.role) {
+    return `#${node.id} ${node.kind} [${value}]`;
+  }
+  return `#${node.id} ${node.kind}`;
+}
+
+function optionU32Equals(a: Option<u32>, b: Option<u32>): boolean {
+  if (let Some {value as av} = a) {
+    if (let Some {value as bv} = b) {
+      return av == bv;
+    }
+    return false;
+  }
+  if (let Some {value: _} = b) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Shared reactive state store coordinating Elements, Styles/Box Model,
+ * Performance, A11y, and host DevTools controls.
+ */
+export class DevToolsStore {
+  @signal var snapshot: InspectSnapshot | null = null;
+  @signal var selectedId: Option<u32> = none;
+  @signal var hoveredId: Option<u32> = none;
+  @signal var selectedDetail: InspectNodeDetail | null = null;
+  @signal var frameStats: FrameTimings | null = null;
+  @signal var inspectEnabled: boolean = false;
+  @signal var measureEnabled: boolean = false;
+  @signal var dockMode: DockMode = DockMode.Right;
+  @signal var searchQuery: String = '';
+  @signal var propFilter: String = '';
+  @signal var activeTab: String = 'elements';
+  @signal var treeExpandedIds: HashMap<u32, boolean> = new HashMap<u32, boolean>();
+  @signal var expandedVersion: i32 = 0;
+  @signal var lastScreenshotMsg: String = '';
+  @signal var statusError: String = '';
+  @signal var statsHistory: GrowableArray<FrameTimings> = new GrowableArray<FrameTimings>();
+
+  #nodeIndex = new HashMap<u32, InspectNodeInfo>();
+  var #watching: boolean = false;
+  var #seededExpansion: boolean = false;
+
+  new() {
+    this.refresh();
+  }
+
+  /** Look up an `InspectNodeInfo` from the latest snapshot in O(1). */
+  nodeInfo(id: u32): InspectNodeInfo | null {
+    if (let (true, info) = this.#nodeIndex.get(id)) {
+      return info;
+    }
+    return null;
+  }
+
+  /** Whether a node row is currently expanded in the Elements tree. */
+  isExpanded(id: u32): boolean {
+    if (let (true, open) = this.treeExpandedIds.get(id)) {
+      return open;
+    }
+    return false;
+  }
+
+  /** Toggle expanded/collapsed state of a tree node row. */
+  toggleExpanded(id: u32): void {
+    let open = this.isExpanded(id);
+    this.treeExpandedIds[id] = !open;
+    this.expandedVersion += 1;
+  }
+
+  /** Set explicit expansion state for a tree node row. */
+  setExpanded(id: u32, open: boolean): void {
+    this.treeExpandedIds[id] = open;
+    this.expandedVersion += 1;
+  }
+
+  /** Expand all ancestor nodes of `id` so it is visible in the Elements tree. */
+  expandAncestors(id: u32): void {
+    var changed = false;
+    var cur = this.nodeInfo(id);
+    var depth = 0;
+    while (cur != null && depth < 128) {
+      depth += 1;
+      if (let Some {value as parentId} = cur.parent) {
+        if (!this.isExpanded(parentId)) {
+          this.treeExpandedIds[parentId] = true;
+          changed = true;
+        }
+        cur = this.nodeInfo(parentId);
+      } else {
+        cur = null;
+      }
+    }
+    if (changed) {
+      this.expandedVersion += 1;
+    }
+  }
+
+  /** Pull the latest scene snapshot, timings, dock mode, and selected detail. */
+  refresh(): void {
+    let snap = inspectTree();
+    this.#nodeIndex.clear();
+    for (let node in snap.nodes) {
+      this.#nodeIndex[node.id] = node;
+    }
+    if (!this.#seededExpansion && snap.nodes.length > 0) {
+      this.#seedInitialExpansion(snap.nodes);
+      this.#seededExpansion = true;
+    }
+
+    this.snapshot = snap;
+    this.frameStats = snap.stats;
+    this.#pushStatsSample(snap.stats);
+    this.inspectEnabled = snap.inspectEnabled;
+    this.measureEnabled = snap.measureEnabled;
+    this.dockMode = hostGetDockMode();
+    this.hoveredId = snap.hoveredNode;
+
+    var nextSel = snap.selectedNode;
+    if (let Some {value as sel} = nextSel) {
+      if (this.nodeInfo(sel) == null && snap.nodes.length > 0) {
+        nextSel = none;
+      }
+    } else if (let Some {value as prev} = this.selectedId) {
+      if (this.nodeInfo(prev) != null) {
+        nextSel = some(prev);
+      }
+    } else if (snap.nodes.length > 0) {
+      nextSel = some(snap.nodes[0].id);
+    }
+
+    this.selectedId = nextSel;
+    if (let Some {value as sel} = nextSel) {
+      this.expandAncestors(sel);
+      this.#loadDetail(sel);
+    } else {
+      this.selectedDetail = null;
+    }
+  }
+
+  /** Fetch only fresh `FrameTimings` and append to history. */
+  refreshStats(): void {
+    let stats = hostFrameStats();
+    this.frameStats = stats;
+    this.#pushStatsSample(stats);
+  }
+
+  /** Select a node in both DevTools UI and the inspected host scene. */
+  selectAndInspect(id: u32): void {
+    this.selectedId = some(id);
+    hostSelectNode(some(id));
+    this.expandAncestors(id);
+    this.#loadDetail(id);
+  }
+
+  /** Clear the current node selection in both UI and host. */
+  clearSelection(): void {
+    this.selectedId = none;
+    this.selectedDetail = null;
+    hostSelectNode(none);
+  }
+
+  /** Highlight a hovered node in the inspected host scene. */
+  hoverPreview(id: Option<u32>): void {
+    if (!optionU32Equals(this.hoveredId, id)) {
+      this.hoveredId = id;
+      hostHoverNode(id);
+    }
+  }
+
+  /** Pick and select the node at viewport coordinates `(x, y)` via host hit-testing. */
+  pickAt(x: f32, y: f32): Option<u32> {
+    let picked = hostPickNode(x, y);
+    if (let Some {value as id} = picked) {
+      this.selectAndInspect(id);
+    }
+    return picked;
+  }
+
+  /** Toggle element picker mode on the inspected host. */
+  togglePicker(): void {
+    let next = !this.inspectEnabled;
+    this.inspectEnabled = next;
+    setInspectMode(next, this.measureEnabled);
+  }
+
+  /** Toggle Alt/measure spacing overlay mode on the inspected host. */
+  toggleMeasure(): void {
+    let next = !this.measureEnabled;
+    this.measureEnabled = next;
+    setInspectMode(this.inspectEnabled, next);
+  }
+
+  /** Switch DevTools host dock mode (`Right`, `Bottom`, `Window`). */
+  switchDock(mode: DockMode): void {
+    this.dockMode = mode;
+    hostSetDockMode(mode);
+  }
+
+  /** Capture a full-viewport or selected-node PNG screenshot via the host. */
+  capture(nodeOnly: boolean, path: Option<String> = none): void {
+    var target: Option<u32> = none;
+    if (nodeOnly) {
+      if (let Some {value as sel} = this.selectedId) {
+        target = some(sel);
+      } else {
+        this.statusError = 'Select a node before capturing node bounds';
+        return;
+      }
+    }
+    let res = hostCaptureScreenshot(target, path);
+    if (let (true, savedPath) = res) {
+      this.lastScreenshotMsg = savedPath;
+      this.statusError = '';
+    } else if (let (false, err) = res) {
+      this.statusError = err;
+    }
+  }
+
+  /** Move keyboard focus to the currently selected node in the inspected scene. */
+  focusSelected(): boolean {
+    if (let Some {value as sel} = this.selectedId) {
+      let ok = hostFocusNode(sel);
+      if (ok) {
+        this.statusError = '';
+        this.refresh();
+      } else {
+        this.statusError = `Node #${sel} could not be focused`;
+      }
+      return ok;
+    }
+    this.statusError = 'No node selected';
+    return false;
+  }
+
+  /** Listen for host `InspectEvent` updates and keep the store synchronized. */
+  async startWatchLoop(): Future<void> {
+    if (this.#watching) {
+      return;
+    }
+    this.#watching = true;
+    let stream = watchInspect();
+    for await (let ev in stream) {
+      this.inspectEnabled = ev.enabled;
+      this.measureEnabled = ev.measure;
+      this.hoveredId = ev.hoveredNode;
+
+      if (ev.treeChanged) {
+        this.refresh();
+      } else if (!optionU32Equals(this.selectedId, ev.selectedNode)) {
+        this.selectedId = ev.selectedNode;
+        if (let Some {value as sel} = ev.selectedNode) {
+          this.expandAncestors(sel);
+          this.#loadDetail(sel);
+        } else {
+          this.selectedDetail = null;
+        }
+      }
+    }
+    this.#watching = false;
+  }
+
+  #loadDetail(id: u32): void {
+    let detail = inspectNode(id);
+    if (let Some {value} = detail) {
+      this.selectedDetail = value;
+      this.statusError = '';
+    } else {
+      this.selectedDetail = null;
+      this.statusError = `Node #${id} is no longer in the tree`;
+    }
+  }
+
+  #seedInitialExpansion(nodes: Array<InspectNodeInfo>): void {
+    // Expand root and top two levels so the initial tree is immediately scannable.
+    let root = nodes[0];
+    this.treeExpandedIds[root.id] = true;
+    for (let childId in root.children) {
+      this.treeExpandedIds[childId] = true;
+      if (let (true, child) = this.#nodeIndex.get(childId)) {
+        for (let grandId in child.children) {
+          this.treeExpandedIds[grandId] = true;
+        }
+      }
+    }
+    this.expandedVersion += 1;
+  }
+
+  #pushStatsSample(stats: FrameTimings): void {
+    let next = new GrowableArray<FrameTimings>();
+    let cur = this.statsHistory;
+    let start = if (cur.length
+      >= maxStatsHistory) cur.length - maxStatsHistory + 1 else 0;
+    var i = start;
+    while (i < cur.length) {
+      next.push(cur[i]);
+      i += 1;
+    }
+    next.push(stats);
+    this.statsHistory = next;
+  }
+}
