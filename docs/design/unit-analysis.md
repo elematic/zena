@@ -528,16 +528,30 @@ Each step is useful by itself. Sizes are rough guesses.
    says whether a client's class can extend a class or implement an
    interface. Done. An app has no `OpenWorld`, which the analyses of
    step 2 read as "nothing is open".
-2. **Class flow in the verifier's compile.** Run `propagate.zena`
-   there, with the places a client's value enters as unknown, and a
-   dependency's public edge treated as the package's own is. One or
-   two PRs. Today it runs once, on a program's ZIR after inlining,
-   where it takes 400 ms of a 19.9 s compile of the compiler
-   ([type-propagation.md](./type-propagation.md)). What it costs on
-   ZIR straight from lowering, and how many dispatched calls it
-   resolves there, is not known, and this step measures both on the
-   standard library's packages. Generic code is not in the measure
-   until stand-in type arguments land.
+2. **Class flow in the verifier's compile.** Built, and not relied
+   on yet. `propagate.zena` runs there for a sink that asks for it
+   (`ClassFlowSink`), with a model of a package's client outside the
+   compile ([type-propagation.md](./type-propagation.md), "In the
+   verifier's compile"). On eleven packages of this repository the
+   model has the callees of 77 of 419 dispatched calls, and takes from
+   2 ms to 2.5 s; the two slowest hold the compiler. Most of the calls
+   it does not have read an options record or call a plugin that a
+   client passes in.
+
+   Three reviews, each by a reader asked to find a client that makes a
+   call run a function the answer leaves out, found such a client each
+   time. So `ClassFlow.calleesOf`, which a proof would read, gives no
+   answer in a compile of libraries, nor in any compile where the
+   analysis lost track of a value. Two things stand between the model
+   and an answer a proof can rest on:
+
+   - the compile has to hold all of a package's code that a client can
+     run ([What a package's compile does not hold](#what-a-packages-compile-does-not-hold));
+   - a value the analysis lost track of has to be told apart from a
+     value from outside. When it is the callee of a call, the function
+     that runs is the package's own, and the analysis gives that
+     function's parameters nothing of the call.
+
 3. **The verifier reads class flow.** A call through an interface
    whose set of functions is known takes the union of their write
    bounds, where today it may write anything. One PR. The proof cache
@@ -562,10 +576,59 @@ Each step is useful by itself. Sizes are rough guesses.
    they do is not examined yet.
 
 Steps 1 to 4 change no rule of the language and wait on no decision.
+Step 3 waits on step 2's answers being ones a proof can rest on, which
+they are not yet. Step 4 does not need class flow and can go ahead.
 Step 5 waits on the open questions "Whether the read-only rule moves"
 and "Code nothing reaches", and on stand-in type arguments. Step 6
 waits on "What a unit may read of a dependency". One lowering is the
 lowering work's to plan and is in no step here.
+
+## What a package's compile does not hold
+
+Step 2 showed that "inside a unit every body is at hand" is not yet
+true of a package compiled by itself. Reachability keeps the functions
+something reaches, from the roots it is given. A client can run code
+those roots do not reach:
+
+- **A dependency's code the package does not use.** A constructor of a
+  standard library class that the package never calls, a method that
+  changes an object's private state. So class flow reads every
+  library that is not the package's own as open: its functions are
+  called from outside, its variables are read and assigned from
+  outside, and a private field of its classes may hold anything in an
+  object a client made or holds. That is the price of having no
+  summaries yet (step 6).
+- **The package's own code that reachability or lowering leaves
+  out**: a generic whose type parameter has no stand-in, a generic
+  method, a body lowering abandons at a stand-in, a mixin a client
+  applies to its own class, a member a client reaches only through a
+  supertype it can name, the constructor phases a client's subclass
+  runs, and a member of a class the client holds that the package
+  itself never calls: `put` of a `Cell<i32>` the package only ever
+  reads. These bodies are not verified either. Class flow looks for
+  them, by declaration (`ClientEdge`) and, for an object a client
+  comes to hold, by the members of its class
+  (`Propagation.#isPartial`), and reads a library that has one as it
+  reads a dependency. That search is not complete. A third review
+  found three more kinds it misses: a private generic that a client's
+  instance of a public generic calls at the client's type argument, a
+  member a client's instance of a generic subclass inherits from a
+  private base, and a default argument's expression, which is lowered
+  where the client calls. The fix is to root all of them
+  ([library-proofs.md](./library-proofs.md), "Roots"), which is the
+  lowering work's, and which the link step of one lowering would
+  replace: a program's instances would then be made from the
+  package's own bodies, in the compile.
+
+Two rules came out of it that the analyses after this one inherit:
+
+- **A value from outside is unknown all the way down.** A read of a
+  field or an element from an object a client may have made is
+  unknown too, where code outside could have written it.
+- **A client can use a type it cannot name.** It can hold an object of
+  a private class, and make a `Box` of it by inference. So a generic
+  is called from outside at a type argument once the client holds an
+  object of that class, and not before.
 
 ## Alternatives considered
 

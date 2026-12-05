@@ -1,0 +1,96 @@
+/**
+ * Prints what class flow finds in a package compiled on its own, as
+ * `zena verify` compiles it: how many of the package's dispatched calls
+ * it knows the callees of, and what the analysis cost
+ * (docs/design/unit-analysis.md, "Order of work", step 2).
+ *
+ *   zena run --dir . packages/verifier/dev/flow.zena zena-lang:semver packages/semver
+ *
+ * The second argument is the package's directory, whose files are the
+ * ones counted. With `--calls`, each dispatched call of those files is
+ * listed with its callees.
+ */
+
+import {getArguments} from 'zena:cli';
+import {defaultTarget, openCompileSession} from 'compiler/compile-file';
+import {IrBody, IrOp, LoweredBodySink} from 'compiler/codegen/ir/ir';
+import {ClassFlow, ClassFlowSink} from 'compiler/codegen/verification';
+import {WasmFunction} from 'compiler/codegen/wasm-module';
+
+type Received = {func: WasmFunction, body: IrBody};
+
+/** Keeps the bodies of the package's own files, and prints the class flow over them. */
+final class Reporter implements LoweredBodySink, ClassFlowSink {
+  #directory: String;
+  #listsCalls: boolean;
+  #bodies = new GrowableArray<Received>();
+
+  new(directory: String, listsCalls: boolean) : #directory = directory, #listsCalls = listsCalls;
+
+  #isOwn(func: WasmFunction): boolean {
+    return func.model.sourcePath.startsWith(`${this.#directory}/`);
+  }
+
+  receive(func: WasmFunction, body: IrBody): void {
+    if (this.#isOwn(func)) {
+      this.#bodies.push({func: func, body: body});
+    }
+  }
+
+  receiveClassFlow(flow: ClassFlow): void {
+    for (let line in flow.report((func) => this.#isOwn(func))) {
+      console.log(line);
+    }
+    console.log(`  time: ${flow.elapsedMs as i32} ms`);
+    if (!this.#listsCalls) {
+      return;
+    }
+    for (let {func, body} in this.#bodies) {
+      if (!flow.covers(func)) {
+        console.log(`${func.name ?? '<unnamed>'}: not covered`);
+        continue;
+      }
+      for (let block in body.blocks) {
+        for (let inst in block.insts) {
+          if (body.op(inst) != IrOp.call_ref) {
+            continue;
+          }
+          let callees = flow.modelledCalleesOf(func, inst);
+          var listed = if (flow.isFromOutside(func, inst)) ' from outside' else ' reached by nothing';
+          if (callees != null) {
+            listed = '';
+            for (let callee in callees) {
+              listed = `${listed} ${callee.name ?? '<unnamed>'}`;
+            }
+          }
+          console.log(`${func.name ?? '<unnamed>'} %${inst}:${listed}`);
+        }
+      }
+    }
+  }
+}
+
+export async function main(): Future<void> {
+  let args = getArguments();
+  if (args.length < 3) {
+    console.error('usage: flow.zena <package name> <package directory> [--calls]');
+    return;
+  }
+  let session = await openCompileSession({
+    entry: '',
+    outPath: '',
+    target: defaultTarget,
+    stdlibRoot: 'packages/stdlib/zena',
+    projectRoot: '.',
+  });
+  if (session == null) {
+    console.error('the compile session did not open');
+    return;
+  }
+  let reporter = new Reporter(args[2], args.length > 3 && args[3] == '--calls');
+  let targets = new GrowableArray<String>();
+  targets.push(defaultTarget);
+  if (await session.compilePackageForVerification(args[1], targets, (target) => reporter) == null) {
+    console.error(`${args[1]} did not compile`);
+  }
+}

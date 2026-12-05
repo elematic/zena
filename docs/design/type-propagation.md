@@ -269,6 +269,83 @@ keeps the lists interface-typed because they "are assigned from many
 sources"; in this build every one of those sources assigns a
 `GrowableArray`.
 
+## In the verifier's compile
+
+The verifier's compile (`compileForVerification`) runs the analysis
+too, for a sink that asks for it (`ClassFlowSink`), over the bodies as
+lowering made them. `ClassFlow.modelledCalleesOf` says which functions
+a `call_ref` can call, or null. Three things differ from the build's
+run.
+
+No proof may rest on it yet. `ClassFlow.calleesOf`, which a proof
+would read, answers null in a compile of libraries and in any compile
+where the analysis lost track of a value (`ClassFlow.isRelied`). Three
+reviews each found a client that makes a call run a function the
+model leaves out; unit-analysis.md, "Order of work", step 2, says what
+is missing.
+
+**The answer is the whole set.** The build acts on a site with exactly
+one function. A reader of the set, which takes the union of the
+callees' effects, is wrong when one is missing. So an empty set is no
+answer, and neither is a set that holds something that is no function.
+A load or a call whose result nothing reaches is one the analysis has
+lost track of, and its result is read as from outside
+(`solveStrictly`): left empty, it would join another value's set as if
+it added nothing.
+
+**A package's client is outside**, as the host is
+([unit-analysis.md](./unit-analysis.md), "Where a client comes in").
+In a compile of libraries the host node stands for the client too, and
+`ClientEdge` says what it can name:
+
+- A function it can call by name gets parameters from outside, and
+  what it returns leaves for the client. That is an exported function,
+  and a member that is not private of a class the client can name or
+  extend.
+- An object that leaves is one the client holds. It can call the
+  methods of the object's class and read its fields, and assign the
+  mutable ones. An array's elements are read and assigned, and a
+  vtable's functions called.
+- A load from an object or an array the client may have made is from
+  outside, where code outside could have written the field.
+- An operation lowering recorded as a client's to change, a call of a
+  method a subclass can override or an access of such a member, hands
+  its operands over and yields something from outside.
+- A constructor of a class a client can extend stands for the
+  subclass's constructor: where it hands `this` on, an object from
+  outside may be handed on, and what a method called on `this` hands
+  back is from outside, since the subclass may override it.
+- A generic is called from outside at a type argument the client can
+  write or can come by: the class of an object it holds, or a type in
+  the signature of something it can call.
+- A copy of an array from outside holds what the array held.
+
+**Code the compile does not hold is outside too.** A library that is
+not the compile's own has functions reachability did not keep, and so
+does one of its own with code a client can run that has no body in
+the compile (unit-analysis.md, "What a package's compile does not
+hold"). Every function of such a library is called from outside, and
+the private fields of its classes are open.
+
+A class of the compile's own can lack a member too, at the type
+arguments the compile's own code chose: reachability keeps `fire` of a
+`Cell<i32>` and not `put`, which nothing in the package calls. An
+object of such a class that a client holds is as open as a
+dependency's, and its library is read as open in a further round of
+the analysis.
+
+A `gen` or `async` function's body is the state machine the split
+made, which is what the rest of the module calls, and the sink
+received the body from before the split. The analysis reads the
+first and gives no answer for a call inside the second. The split
+body has no record of the operations a client's class can change, so
+in a compile of libraries every reference in it is read as from
+outside.
+
+A fat pointer that an upcast between interfaces made holds a vtable
+built where it was made, which no global is. The analysis reads that
+vtable as unknown.
+
 ## Decision and next steps
 
 The rewrite runs at `-O2`. It costs 2% of an -O2 compile and about 36

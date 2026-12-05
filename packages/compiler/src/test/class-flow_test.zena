@@ -1,0 +1,573 @@
+/**
+ * Class flow in the verifier's compile (`ClassFlow`,
+ * docs/design/unit-analysis.md, "The unit analyses"): which functions a
+ * dispatched call can run, with a package's client outside the compile.
+ */
+import { suite, test } from 'zena:test';
+import { equal, isTrue } from 'zena:assert';
+import { HashMap } from 'zena:collections';
+import { growable } from 'zena:core';
+import { IrBody, IrOp, LoweredBodySink } from '../lib/codegen/ir/ir.zena';
+import { ClassFlow, ClassFlowSink } from '../lib/codegen/ir/propagate.zena';
+import { compileForVerification, LibraryRoots } from '../lib/codegen/verification.zena';
+import { WasmFunction } from '../lib/codegen/wasm-module.zena';
+import { ModuleExport, PackageConfig } from '../lib/compiler.zena';
+import { makeStdlibCompiler, PlainHost, errorDiagnostics } from './test-utils.zena';
+
+type Received = {func: WasmFunction, body: IrBody};
+
+/** Keeps the bodies it is handed, and the class flow over them. */
+final class Flows implements LoweredBodySink, ClassFlowSink {
+  bodies = new GrowableArray<Received>();
+  var flow: ClassFlow | null = null;
+
+  receive(func: WasmFunction, body: IrBody): void {
+    this.bodies.push({func: func, body: body});
+  }
+
+  receiveClassFlow(flow: ClassFlow): void {
+    this.flow = flow;
+  }
+
+  /**
+   * What is known of each dispatched call of the function named `name`,
+   * in the order of its body: the callees' names, sorted and joined, or
+   * `?` when they are not known.
+   */
+  dispatchesOf(name: String): GrowableArray<String> {
+    let flow = this.flow;
+    if (flow == null) {
+      throw new Error('the compile handed over no class flow');
+    }
+    for (let {func, body} in this.bodies) {
+      if (func.name != name) {
+        continue;
+      }
+      let found = new GrowableArray<String>();
+      for (let block in body.blocks) {
+        for (let inst in block.insts) {
+          if (body.op(inst) != IrOp.call_ref) {
+            continue;
+          }
+          // The model's answer: `calleesOf` gives none in a compile of
+          // libraries until the model is known to be complete.
+          let callees = flow.modelledCalleesOf(func, inst);
+          if (callees == null) {
+            // With why, when the library is read as open: a test that
+            // expects an answer then says what stood in its way.
+            var why = '?';
+            for (let library in flow.openLibraries()) {
+              why = `${why} (${library})`;
+            }
+            found.push(why);
+            continue;
+          }
+          let names = new GrowableArray<String>();
+          for (let callee in callees) {
+            names.push(callee.name ?? '<unnamed>');
+          }
+          names.sort((a, b) => a.compareTo(b));
+          var joined = '';
+          for (let calleeName in names) {
+            joined = if (joined == '') calleeName else `${joined} ${calleeName}`;
+          }
+          found.push(joined);
+        }
+      }
+      return found;
+    }
+    throw new Error(`no body was received for ${name}`);
+  }
+
+  /** How many dispatched calls of the bodies received `calleesOf` answers for. */
+  answersGiven(): i32 {
+    let flow = this.flow;
+    if (flow == null) {
+      throw new Error('the compile handed over no class flow');
+    }
+    var given = 0;
+    for (let {func, body} in this.bodies) {
+      for (let block in body.blocks) {
+        for (let inst in block.insts) {
+          if (body.op(inst) == IrOp.call_ref && flow.calleesOf(func, inst) != null) {
+            given += 1;
+          }
+        }
+      }
+    }
+    return given;
+  }
+
+  /** The one dispatched call of the function named `name`. */
+  dispatchOf(name: String): String {
+    let found = this.dispatchesOf(name);
+    equal(found.length, 1, `${name} has ${found.length} dispatched calls`);
+    return found[0];
+  }
+
+  /** The one dispatched call of the method named `name`, whichever class it is of. */
+  dispatchOfMethod(name: String): String {
+    for (let {func} in this.bodies) {
+      if (func.methodName == name) {
+        return this.dispatchOf(func.name ?? '');
+      }
+    }
+    throw new Error(`no body was received for a method ${name}`);
+  }
+}
+
+/** The class flow of the closed package `shapes`, whose one public library is `source`. */
+async function flowsOf(source: String): Future<Flows> {
+  let host = new PlainHost();
+  host.addFile('pkgs/shapes/api.zena', source);
+  let exports: HashMap<String, ModuleExport> = {'api' => new ModuleExport(null)};
+  let packages: HashMap<String, PackageConfig> = {
+    'shapes' => new PackageConfig('pkgs/shapes', exports),
+  };
+  let check = (await makeStdlibCompiler(host, packages).checkPackage(
+      {package: 'shapes', targets: growable(['core'])}))[0];
+  let errors = errorDiagnostics(check.checked.diagnostics);
+  if (errors.length > 0) {
+    throw new Error(`the fixture does not compile: ${errors[0].message}`);
+  }
+  let flows = new Flows();
+  compileForVerification(check.program(), 'core', check.checked.sharedState.interner, flows,
+      new LibraryRoots(check.libraries, false, check.localDirectory));
+  return flows;
+}
+
+let source = `
+interface Lookup {
+  has(key: i32): boolean;
+}
+
+class Table implements Lookup {
+  has(key: i32): boolean {
+    return key > 0;
+  }
+}
+
+class Counting implements Lookup {
+  var seen: i32 = 0;
+
+  has(key: i32): boolean {
+    this.seen += 1;
+    return true;
+  }
+}
+
+// One caller, which passes a Table.
+function sizeOfOne(entries: Lookup): i32 {
+  return if (entries.has(1)) 1 else 0;
+}
+
+export function one(): i32 {
+  return sizeOfOne(new Table());
+}
+
+// Two callers, with two classes.
+function sizeOfTwo(entries: Lookup): i32 {
+  return if (entries.has(1)) 1 else 0;
+}
+
+export function two(): i32 {
+  return sizeOfTwo(new Table()) + sizeOfTwo(new Counting());
+}
+
+// A client can implement Gauge, and can pass its own to read.
+export interface Gauge {
+  level(): i32;
+}
+
+class Dial implements Gauge {
+  level(): i32 {
+    return 1;
+  }
+}
+
+export function read(gauge: Gauge): i32 {
+  return gauge.level();
+}
+
+// A Dial made here is a Dial, whoever else can implement Gauge.
+function levelOf(gauge: Gauge): i32 {
+  return gauge.level();
+}
+
+export function own(): i32 {
+  return levelOf(new Dial());
+}
+
+// A private class's field holds what the package put there.
+class Keeper {
+  var gauge: Gauge;
+
+  new(this.gauge);
+}
+
+function levelKept(keeper: Keeper): i32 {
+  return keeper.gauge.level();
+}
+
+export function kept(): i32 {
+  return levelKept(new Keeper(new Dial()));
+}
+
+// A client can make a Holder of its own, around its own Gauge.
+export final class Holder {
+  var gauge: Gauge;
+
+  new(this.gauge);
+}
+
+function levelHeld(holder: Holder): i32 {
+  return holder.gauge.level();
+}
+
+export function held(): i32 {
+  return levelHeld(new Holder(new Dial()));
+}
+
+// A function value.
+function applyOwn(change: (n: i32) => i32, n: i32): i32 {
+  return change(n);
+}
+
+export function doubled(n: i32): i32 {
+  return applyOwn((value) => value * 2, n);
+}
+
+export function applied(change: (n: i32) => i32, n: i32): i32 {
+  return change(n);
+}
+
+// An array: the package's own, and one a client hands in.
+class Shelf {
+  #dials: FixedArray<Lookup>;
+
+  new() : #dials = new FixedArray<Lookup>(2, new Table());
+
+  first(): boolean {
+    return this.#dials[0].has(1);
+  }
+}
+
+export function shelved(): boolean {
+  return new Shelf().first();
+}
+
+export function firstOf(gauges: FixedArray<Gauge>): i32 {
+  return gauges[0].level();
+}
+
+// A class a client can extend: a client's override of pick may hand
+// back the client's own Gauge.
+export class Picker {
+  pick(): Gauge {
+    return new Dial();
+  }
+}
+
+export function levelPicked(picker: Picker): i32 {
+  return picker.pick().level();
+}
+
+// A class nothing can extend has the one pick.
+export final class FixedPicker {
+  pick(): Gauge {
+    return new Dial();
+  }
+}
+
+export function levelFixed(picker: FixedPicker): i32 {
+  return picker.pick().level();
+}
+
+// A static field a client can assign.
+export final class Settings {
+  static var gauge: Gauge = new Dial();
+}
+
+export function levelSet(): i32 {
+  return Settings.gauge.level();
+}
+`;
+
+// A package with code a client can run that the compile may not hold:
+// `install`, which nothing in the package calls, reached through an
+// exported interface.
+let hiddenSource = `
+export interface Gauge {
+  level(): i32;
+}
+
+class Dial implements Gauge {
+  level(): i32 {
+    return 1;
+  }
+}
+
+export interface Panel {
+  install(gauge: Gauge): void;
+  shown(): i32;
+}
+
+class Board implements Panel {
+  var #gauge: Gauge = new Dial();
+
+  install(gauge: Gauge): void {
+    this.#gauge = gauge;
+  }
+
+  shown(): i32 {
+    return this.#gauge.level();
+  }
+}
+
+export function make(): Panel {
+  return new Board();
+}
+
+export function probe(): i32 {
+  return make().shown();
+}
+`;
+
+// The second review's cases. Each is a package of its own: a library
+// found to lack code is read as open, which would hide the others.
+
+// A generic at a type argument the package chose: the package calls
+// `fire` on its `Cell<i32>` and never `put`, so `put` is not in the
+// compile, and a client that holds the cell calls it.
+let cellSource = `
+export interface Gauge {
+  level(): i32;
+}
+
+class Dial implements Gauge {
+  level(): i32 {
+    return 1;
+  }
+}
+
+export final class Cell<T> {
+  var #gauge: Gauge = new Dial();
+
+  put(gauge: Gauge): void {
+    this.#gauge = gauge;
+  }
+
+  fire(): i32 {
+    return this.#gauge.level();
+  }
+}
+
+let shared = new Cell<i32>();
+
+export function cell(): Cell<i32> {
+  return shared;
+}
+
+export function go(): i32 {
+  return shared.fire();
+}
+`;
+
+// A class the client holds and cannot name.
+let heldSource = `
+export interface Gauge {
+  level(): i32;
+}
+
+class Dial implements Gauge {
+  level(): i32 {
+    return 1;
+  }
+}
+
+class Hidden {
+  var #gauge: Gauge = new Dial();
+
+  poke(gauge: Gauge): void {
+    this.#gauge = gauge;
+  }
+
+  run(): i32 {
+    return this.#gauge.level();
+  }
+}
+
+let one = new Hidden();
+
+export function make(): Hidden {
+  return one;
+}
+
+export function go(): i32 {
+  return one.run();
+}
+`;
+
+// A constructor that calls a method a client's subclass overrides.
+let constructorSource = `
+export interface Gauge {
+  level(): i32;
+}
+
+class Dial implements Gauge {
+  level(): i32 {
+    return 1;
+  }
+}
+
+export class Station {
+  var #current: Gauge;
+
+  new() : #current = new Dial() {
+    this.#current = this.make();
+  }
+
+  make(): Gauge {
+    return new Dial();
+  }
+
+  run(): i32 {
+    return this.#current.level();
+  }
+}
+`;
+
+// The rest of an array a client made.
+let restSource = `
+export interface Gauge {
+  level(): i32;
+}
+
+class Dial implements Gauge {
+  level(): i32 {
+    return 1;
+  }
+}
+
+let defaults = [new Dial() as Gauge];
+
+export function own(): i32 {
+  return defaults[0].level();
+}
+
+export function levelOfRest(gauges: Array<Gauge>): i32 {
+  let [first, ...rest] = gauges;
+  return rest[0].level();
+}
+`;
+
+export let tests = suite('class flow', () => {
+  test('no reader is given an answer for a package yet', async () => {
+    // The tests below ask the model (`modelledCalleesOf`). Three
+    // reviews each found calls a client can make that the model left
+    // out, so `calleesOf`, which a proof would read, answers nothing in
+    // a compile of libraries.
+    let flows = await flowsOf(source);
+    let flow = flows.flow;
+    isTrue(flow != null && !flow.isRelied);
+    equal(flows.answersGiven(), 0);
+  });
+
+  test('a private function called with one class dispatches to that class', async () => {
+    let flows = await flowsOf(source);
+    isTrue(flows.dispatchOf('sizeOfOne').contains('Table'), flows.dispatchOf('sizeOfOne'));
+    isTrue(!flows.dispatchOf('sizeOfOne').contains('Counting'));
+  });
+
+  test('one called with two classes dispatches to either', async () => {
+    let flows = await flowsOf(source);
+    let callees = flows.dispatchOf('sizeOfTwo');
+    isTrue(callees.contains('Table') && callees.contains('Counting'), callees);
+  });
+
+  test("an exported function's parameter is whatever a client passes", async () => {
+    let flows = await flowsOf(source);
+    equal(flows.dispatchOf('read'), '?', `read: ${flows.dispatchOf('read')}`);
+    equal(flows.dispatchOf('applied'), '?', `applied: ${flows.dispatchOf('applied')}`);
+  });
+
+  test('an object the package made is known, whoever else can implement its interface', async () => {
+    let flows = await flowsOf(source);
+    isTrue(flows.dispatchOf('levelOf').contains('Dial'), flows.dispatchOf('levelOf'));
+  });
+
+  test("a private class's field holds what the package put there", async () => {
+    let flows = await flowsOf(source);
+    isTrue(flows.dispatchOf('levelKept').contains('Dial'), flows.dispatchOf('levelKept'));
+  });
+
+  test("a class a client can make holds what the client gave it", async () => {
+    let flows = await flowsOf(source);
+    equal(flows.dispatchOf('levelHeld'), '?', `levelHeld: ${flows.dispatchOf('levelHeld')}`);
+  });
+
+  test('a function value the package made is known', async () => {
+    let flows = await flowsOf(source);
+    isTrue(flows.dispatchOf('applyOwn') != '?', flows.dispatchOf('applyOwn'));
+  });
+
+  test("an array holds what its maker put in it", async () => {
+    let flows = await flowsOf(source);
+    // The package's own, in a private field.
+    let own = flows.dispatchOfMethod('first');
+    isTrue(own.contains('Table'), own);
+    // One a client made.
+    equal(flows.dispatchOf('firstOf'), '?', `firstOf: ${flows.dispatchOf('firstOf')}`);
+  });
+
+  test("a method a client's subclass can override may hand back anything", async () => {
+    let flows = await flowsOf(source);
+    equal(flows.dispatchOf('levelPicked'), '?', `levelPicked: ${flows.dispatchOf('levelPicked')}`);
+    // A final class's method is the one the package wrote.
+    isTrue(flows.dispatchOf('levelFixed').contains('Dial'), flows.dispatchOf('levelFixed'));
+  });
+
+  test('a static field a client can assign holds anything', async () => {
+    let flows = await flowsOf(source);
+    equal(flows.dispatchOf('levelSet'), '?', `levelSet: ${flows.dispatchOf('levelSet')}`);
+  });
+
+  test('a private field is open to a method a client reaches through an interface', async () => {
+    let flows = await flowsOf(hiddenSource);
+    // A client calls `install` on the Panel `make` handed it, whether or
+    // not the package's own code ever does.
+    let shown = flows.dispatchOfMethod('shown');
+    isTrue(shown.startsWith('?'), `shown: ${shown}`);
+  });
+
+  test('a member the package does not call on its own generic is still a client\'s to call', async () => {
+    let flows = await flowsOf(cellSource);
+    let fire = flows.dispatchOfMethod('fire');
+    isTrue(fire.startsWith('?'), `fire: ${fire}`);
+  });
+
+  test('a class a client holds and cannot name has its members called', async () => {
+    let flows = await flowsOf(heldSource);
+    let run = flows.dispatchOfMethod('run');
+    isTrue(run.startsWith('?'), `run: ${run}`);
+  });
+
+  test("a constructor's call of a method a subclass overrides hands back anything", async () => {
+    let flows = await flowsOf(constructorSource);
+    let run = flows.dispatchOfMethod('run');
+    isTrue(run.startsWith('?'), `run: ${run}`);
+  });
+
+  test("the rest of an array a client made is the client's", async () => {
+    let flows = await flowsOf(restSource);
+    // The pattern's own calls on the array, and then the call on an
+    // element of the copy it made.
+    let dispatches = flows.dispatchesOf('levelOfRest');
+    isTrue(dispatches.length > 0);
+    for (let dispatch in dispatches) {
+      isTrue(dispatch.startsWith('?'), `levelOfRest: ${dispatch}`);
+    }
+    // The package's own array is still known.
+    isTrue(flows.dispatchOf('own').contains('Dial'), flows.dispatchOf('own'));
+  });
+});

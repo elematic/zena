@@ -7,7 +7,7 @@
 import { HashMap, HashSet } from 'zena:collections';
 import { ClassDeclaration, InterfaceDeclaration } from '../ast.zena';
 import { Program } from '../program.zena';
-import { ClassType, InterfaceType, MethodInfo, unwrapAliases } from '../types.zena';
+import { ClassType, InterfaceType, MethodInfo, Type, unwrapAliases } from '../types.zena';
 
 /**
  * What a compile of libraries for the verifier roots reachability at, in
@@ -224,6 +224,45 @@ export final class OpenWorld {
       }
     }
     return false;
+  }
+
+  /**
+   * Whether a library outside the compile can write the type `type`: a
+   * class or an interface it can name, with type arguments it can write
+   * too. A client can make and fill a `Box<Shape>` of its own only when
+   * it can name both. Any other kind of type is taken to be one it can
+   * write.
+   */
+  canName(type: Type): boolean {
+    let named = unwrapAliases(type);
+    if (named is ClassType) {
+      let declaration = named.canonical();
+      if (this.#roots.isOwn(declaration.sourcePath) && !this.#nameable.has(declaration)) {
+        return false;
+      }
+      return this.canNameAll(named.typeArguments);
+    }
+    if (named is InterfaceType) {
+      let declaration = canonicalInterface(named);
+      if (this.#roots.isOwn(declaration.sourcePath) &&
+          !this.#nameableInterfaces.has(declaration)) {
+        return false;
+      }
+      return this.canNameAll(named.typeArguments);
+    }
+    return true;
+  }
+
+  /** Whether a library outside the compile can write every one of `types`. */
+  canNameAll(types: Array<Type> | null): boolean {
+    if (types != null) {
+      for (let type in types) {
+        if (!this.canName(type)) {
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   /** Whether every variant of the sealed class `ct` is linked to it and closed. */

@@ -48,13 +48,16 @@
 import { i32ToString, growable } from 'zena:core';
 import { HashMap, HashSet } from 'zena:collections';
 import {
-  IrBody, IrOp, IrRef, IrRefFunc, IrRefGlobal, IrRefType, IrRefField,
+  IrBody, IrOp, IrRef, IrRefFunc, IrRefGlobal, IrRefType, IrRefField, LoweredBodySink,
 } from './ir.zena';
 import {
   WasmModule, WasmFunction, WasmGlobal, WasmStruct, WasmArray, VTableInit,
 } from '../wasm-module.zena';
 import { ValType, isRefValType, refTargetOf } from '../wasm.zena';
-import { getClassKey } from '../codegen-utils.zena';
+import { ClassKey, getClassKey, getClassMethodKey } from '../codegen-utils.zena';
+import { ClientEdge, isPrivateMember } from '../client-edge.zena';
+import { ClassType, InterfaceType, MethodInfo, Type, unwrapAliases } from '../../types.zena';
+import { noSymbolId } from '../../scope/symbol.zena';
 import { CallKinds } from './census.zena';
 import { rewriteToCall } from './devirt.zena';
 
@@ -63,6 +66,11 @@ enum AtomKind {
   Struct,
   Global,
   Function,
+  /**
+   * An array type some `array_new` allocates. Made only with a client,
+   * to know when an array leaves for it under a type that is no array's.
+   */
+  Array,
 }
 
 /** The flow graph and its sets. */
@@ -186,7 +194,11 @@ final class ArrayNode {
 
 /** A load or call whose result depends on the atoms reaching one node. */
 final class Constraint {
-  /** 0 `<vtable>` load, 1 vtable slot load, 2 fat pointer vtable, 3 fat pointer instance, 4 call_ref. */
+  /**
+   * 0 `<vtable>` load, 1 vtable slot load, 2 fat pointer vtable, 3 fat
+   * pointer instance, 4 call_ref, 5 a load from an object or an array a
+   * client may have made (with a client only).
+   */
   kind: i32;
   dst: i32;
   /** For a slot load: the slot's field name. */
@@ -228,12 +240,70 @@ final class Propagation {
   #vtableOf = new HashMap<i32, WasmGlobal>();
   /** Uids of the class and interface vtable structs. */
   #vtableStructs = new HashSet<i32>();
+  /** Uids of the interfaces' fat pointer structs. */
+  #fatPointers = new HashSet<i32>();
+  /** With a client: the array type of each array atom. */
+  atomArray = new GrowableArray<WasmArray | null>();
+  #arrayAtoms = new HashMap<i32, i32>();
   /** The node values reach when they leave for the host. */
   var hostNode: i32 = -1;
   /** Per body: whether something reaches it, and so whether its instructions are in the graph. */
   reached = new GrowableArray<boolean>();
   /** Bodies reached but not built yet. */
   #pending = new GrowableArray<i32>();
+  /**
+   * In a compile of libraries, what a client can name. The host node
+   * then stands for the client too: a value that reaches it is one the
+   * client holds (`#exposeAtom`). Null in a program's compile.
+   */
+  var client: ClientEdge | null = null;
+  /** With a client: each class's methods, by the class's key. */
+  #methodsOf = new HashMap<ClassKey, GrowableArray<WasmFunction>>();
+  /** With a client: the atoms and array types already exposed to it. */
+  #exposedAtoms = new HashSet<i32>();
+  #exposedArrays = new HashSet<i32>();
+  /**
+   * With a client: the objects that constructors of classes a client
+   * can extend make, by value node (`#standsForSubclass`).
+   */
+  #subclassObjects = new HashSet<i32>();
+  /**
+   * With a client: the classes and interfaces it cannot name and holds
+   * an object of all the same, by declaration. It can then make a
+   * generic at them by inference.
+   */
+  #obtained = new HashSet<Type>();
+  /**
+   * With a client: the functions it can name but not yet call, for
+   * want of a type argument it can come by, by index. -1 once called.
+   */
+  #gated = new GrowableArray<i32>();
+  /**
+   * Whether the reader takes whole sets (class flow) and not single
+   * callees (the build): see `solveStrictly`.
+   */
+  var strict = false;
+  /**
+   * How many values the analysis lost track of and read as from
+   * outside: the result of an instruction it does not model, the
+   * vtable or the instance of a fat pointer an upcast made, a result
+   * nothing reaches. Such a value is one of the compile's own, which
+   * "from outside" does not say: as a callee, its function is one the
+   * compile holds, and gets nothing of the call. So a reader of whole
+   * sets has no answer it can rely on in a compile with any
+   * (`ClassFlow.isRelied`).
+   */
+  var lostFlows = 0;
+  /** Whether `#obtained` has grown since `#gated` was last looked through. */
+  var #obtainedGrew = false;
+  /**
+   * With a client: the compile's own libraries found, while solving, to
+   * have code a client can run that the compile has no body for, each
+   * with what was missing (`#isPartial`).
+   */
+  partialLibraries = new HashMap<String, String>();
+  /** By struct uid: whether `#isPartial` holds. */
+  #partial = new HashMap<i32, boolean>();
 
   new(this.wasm, this.bodies) {
     for (var i = 0; i < this.wasm.functions.length; i += 1) {
@@ -251,6 +321,9 @@ final class Propagation {
     }
     for (let entry in this.wasm.interfaceVTableStructs) {
       this.#vtableStructs.add(entry.value.uid);
+    }
+    for (let entry in this.wasm.interfaceStructs) {
+      this.#fatPointers.add(entry.value.uid);
     }
   }
 
@@ -284,11 +357,22 @@ final class Propagation {
     return a;
   }
 
+  arrayAtom(array: WasmArray): i32 {
+    if (let (true, a) = this.#arrayAtoms.get(array.uid)) {
+      return a;
+    }
+    let a = this.#newAtom(AtomKind.Array);
+    this.atomArray[a] = array;
+    this.#arrayAtoms[array.uid] = a;
+    return a;
+  }
+
   #newAtom(kind: AtomKind): i32 {
     this.atomKind.push(kind);
     this.atomStruct.push(null);
     this.atomGlobal.push(null);
     this.atomFunc.push(null);
+    this.atomArray.push(null);
     return this.atomKind.length - 1;
   }
 
@@ -415,6 +499,9 @@ final class Propagation {
       let arg = body.extra[argsAt + k];
       if (arg >= 0 && this.#isRef(body, arg)) {
         this.g.edge(this.value(b, arg), this.value(fi, params[k]));
+        if (this.#subclassObjects.has(this.value(b, arg))) {
+          this.g.setTop(this.value(fi, params[k]));
+        }
       }
     }
     let res = this.results[fi];
@@ -457,7 +544,13 @@ final class Propagation {
     return out;
   }
 
-  build(roots: GrowableArray<WasmFunction>): void {
+  /**
+   * Builds the graph from `roots`, the functions the host calls. With
+   * `client`, the compile is one of libraries, and whatever a client can
+   * name is called, read and assigned from outside as well.
+   */
+  build(roots: GrowableArray<WasmFunction>, client: ClientEdge | null = null): void {
+    this.client = client;
     var total = 0;
     for (let body in this.bodies) {
       this.base.push(total);
@@ -489,7 +582,144 @@ final class Propagation {
     for (let key in this.wasm.exportGlobalMap.keys()) {
       this.g.edge(this.globalNode(this.wasm.exportGlobalMap[key]), this.hostNode);
     }
+    if (client != null) {
+      this.#openToClient(client);
+    }
     this.#buildPending();
+  }
+
+  /**
+   * What a client can reach by name: the functions it can call, with
+   * anything, and the module variables it can read and assign. What a
+   * thrown value carries comes from the client's throws as well as the
+   * compile's own, and the client catches the compile's.
+   */
+  #openToClient(client: ClientEdge): void {
+    for (var f = 0; f < this.wasm.functions.length; f += 1) {
+      let func = this.wasm.functions[f];
+      let owner = func.classType;
+      if (owner != null) {
+        let key = getClassKey(owner);
+        if (let (true, methods) = this.#methodsOf.get(key)) {
+          methods.push(func);
+        } else {
+          let methods = new GrowableArray<WasmFunction>();
+          methods.push(func);
+          this.#methodsOf[key] = methods;
+        }
+      }
+      if (client.isCallable(func)) {
+        if (client.hasIncomplete || this.#hasObtainableArguments(func)) {
+          this.#callFromHost(f);
+        } else {
+          this.#gated.push(f);
+        }
+      }
+    }
+    for (let id in client.readable) {
+      if (let (true, variable) = this.wasm.globalMap.get(id)) {
+        let node = this.globalNode(variable);
+        this.#leaves(node, variable.type);
+        if (client.assignable.has(id)) {
+          this.g.setTop(node);
+        }
+      }
+    }
+    let payload = this.wasm.exceptionPayload;
+    if (payload != null) {
+      let node = this.globalNode(payload);
+      this.g.setTop(node);
+      this.g.edge(node, this.hostNode);
+    }
+    // A class's static field is a global with no symbol. Whether code
+    // outside can name it is not looked into: each is read and assigned
+    // from there.
+    for (let variable in this.wasm.globals) {
+      if (variable.symbolId == noSymbolId && variable.isMutable && !variable.isImport &&
+          variable.initVTable == null && variable.initSingletonStruct == null &&
+          isRefValType(variable.type)) {
+        let node = this.globalNode(variable);
+        this.#leaves(node, variable.type);
+        this.g.setTop(node);
+      }
+    }
+  }
+
+  /**
+   * Body `fi`, just built, is the constructor of a class a client can
+   * extend. A subclass's constructor runs the same code on the
+   * subclass's object, through phases the compile may not hold. So
+   * wherever the body hands on the object it makes, a field, a variable
+   * or a callee's parameter, an object from outside may be handed on.
+   * What the constructor returns stays the object it made: the
+   * compile's own `new` of the class makes that class.
+   */
+  #standsForSubclass(fi: i32): void {
+    let body = this.bodies[fi];
+    let owner = this.wasm.functions[fi].classType;
+    if (owner == null) {
+      return;
+    }
+    if (let (true, info) = this.wasm.classInfos.get(getClassKey(owner))) {
+      let results = this.results[fi];
+      for (let block in body.blocks) {
+        for (let inst in block.insts) {
+          let op = body.op(inst);
+          if (op != IrOp.struct_new && op != IrOp.struct_new_default) {
+            continue;
+          }
+          let made = body.refTable[body.b[inst]];
+          if (!(made is IrRefType && made.target === info.structType)) {
+            continue;
+          }
+          let object = this.value(fi, inst);
+          // A call the solver wires later hands it on too (`#wireCall`).
+          this.#subclassObjects.add(object);
+          let successors = this.g.succ[object];
+          if (successors != null) {
+            for (let successor in successors) {
+              if (!results.contains(successor)) {
+                this.g.setTop(successor);
+              }
+            }
+          }
+          this.#callsOnMayBeOverridden(fi, inst);
+        }
+      }
+    }
+  }
+
+  /**
+   * In body `fi`, a constructor, `object` is the object it makes.
+   * Lowering knows that object's class exactly, so a call of a method
+   * on it is direct and is not recorded as a client's to change. On a
+   * subclass's object the subclass's override runs. So what each call
+   * that takes the object hands back is from outside.
+   */
+  #callsOnMayBeOverridden(fi: i32, object: i32): void {
+    let body = this.bodies[fi];
+    for (let block in body.blocks) {
+      for (let inst in block.insts) {
+        let op = body.op(inst);
+        var first = -1;
+        var count = 0;
+        let a = body.a[inst];
+        if (op == IrOp.call) {
+          first = a + 1;
+          count = body.extra[a];
+        } else if (op == IrOp.call_ref) {
+          first = a + 2;
+          count = body.extra[a + 1];
+        }
+        for (var k = 0; k < count; k += 1) {
+          if (body.extra[first + k] == object) {
+            for (let result in this.#resultNodes(fi, inst)) {
+              this.g.setTop(result);
+            }
+          }
+        }
+      }
+    }
   }
 
   /** Body `fi` is called by the host, with anything. */
@@ -500,7 +730,295 @@ final class Propagation {
     for (let p in this.bodies[fi].blocks[0].params) {
       this.g.setTop(this.value(fi, p));
     }
+    if (this.client != null) {
+      // A client that can call the function sees its parameters' types.
+      for (let parameter in this.wasm.functions[fi].signature.params) {
+        this.#obtainStatic(parameter);
+      }
+      // A client holds what the function hands back.
+      let returns = this.wasm.functions[fi].signature.returns;
+      let results = this.results[fi];
+      for (var k = 0; k < results.length && k < returns.length; k += 1) {
+        this.#leaves(results[k], returns[k]);
+      }
+    }
     this.#reach(fi);
+  }
+
+  /**
+   * What reaches `node`, a value of type `type`, leaves for the client.
+   * An object's members are opened when its atom arrives at the host
+   * node (`#exposeAtom`). An array has no atom, so its elements are
+   * opened here, by its type.
+   */
+  #leaves(node: i32, type: ValType): void {
+    if (!isRefValType(type)) {
+      return;
+    }
+    this.g.edge(node, this.hostNode);
+    this.#exposeArray(type);
+    this.#obtainStatic(type);
+  }
+
+  /**
+   * A client that holds an array of type `type` reads its elements, and
+   * assigns them when the array is mutable.
+   */
+  #exposeArray(type: ValType): void {
+    let target = refTargetOf(type);
+    if (target is WasmArray) {
+      this.#exposeArrayType(target);
+    }
+  }
+
+  #exposeArrayType(array: WasmArray): void {
+    if (this.#exposedArrays.has(array.uid)) {
+      return;
+    }
+    this.#exposedArrays.add(array.uid);
+    let node = this.arrayNode(array);
+    if (array.isMutable) {
+      this.g.setTop(node);
+    }
+    this.#leaves(node, array.elementType);
+  }
+
+  /**
+   * An atom has reached the host node, so a client holds what it stands
+   * for, and can use it as far as its type lets it:
+   *
+   * - a function: call it, with anything (`#callFromHost`);
+   * - an object: call the methods of its class and of the classes that
+   *   one extends, read its fields, and assign the mutable ones. `#`
+   *   members of the compile's own classes are left out: no code outside
+   *   the class's library can name them, and the compile holds that
+   *   library's code. A record's fields are all read, and so are a
+   *   closure's, which costs the closure's captured variables their
+   *   sets;
+   * - a vtable, which a value held as an interface carries: call the
+   *   functions it installs.
+   */
+  #exposeAtom(atom: i32): void {
+    if (this.#exposedAtoms.has(atom)) {
+      return;
+    }
+    this.#exposedAtoms.add(atom);
+    let func = this.atomFunc[atom];
+    if (func != null) {
+      this.#callFromHost(this.funcIndex(func));
+      return;
+    }
+    let table = this.atomGlobal[atom];
+    if (table != null) {
+      this.#exposeVTable(table);
+      return;
+    }
+    let array = this.atomArray[atom];
+    if (array != null) {
+      // An array that left under a type that is no array's: as an
+      // `Iterable`, in a union.
+      this.#exposeArrayType(array);
+      return;
+    }
+    let object = this.atomStruct[atom];
+    if (object == null) {
+      return;
+    }
+    // An object of another library's class is open to that library's
+    // code the compile did not reach, `#` members and all.
+    let objectClass = object.classType;
+    if (objectClass != null) {
+      this.#obtain(objectClass);
+    }
+    var isForeign = objectClass != null && this.#isForeign(objectClass);
+    if (objectClass != null && !isForeign) {
+      // One of the compile's own classes with a member left out is as
+      // open as another library's: the client runs code the compile
+      // does not hold on the object. That code can also do what any
+      // code of its library can, so the library is read as open in the
+      // next round (`classFlowOf`).
+      let missing = this.#missingMember(object);
+      if (missing != null) {
+        isForeign = true;
+        let path = objectClass.canonical().sourcePath;
+        if (!this.partialLibraries.has(path)) {
+          this.partialLibraries[path] = `${missing}, which a client calls on an object it holds`;
+        }
+      }
+    }
+    for (let field in object.fields) {
+      let name = field.name;
+      if (name == null || name == '<vtable>' || (name.contains('#') && !isForeign)) {
+        continue;
+      }
+      let node = this.fieldNode(object, name);
+      this.#leaves(node, field.type);
+      if (field.isMutable && isRefValType(field.type)) {
+        this.g.setTop(node);
+      }
+    }
+    if (let (true, classTable) = this.#vtableOf.get(object.uid)) {
+      this.#exposeVTable(classTable);
+    }
+    var owner = object.classType;
+    while (owner != null) {
+      // Code the compile does not hold of the class's own library calls
+      // the class's `#` methods too.
+      let ownerIsForeign = this.#isForeign(owner);
+      if (let (true, methods) = this.#methodsOf.get(getClassKey(owner))) {
+        for (let method in methods) {
+          let name = method.methodName;
+          if (name == null || ownerIsForeign || !isPrivateMember(name)) {
+            this.#callFromHost(this.funcIndex(method));
+          }
+        }
+      }
+      owner = owner.superType;
+    }
+  }
+
+  /**
+   * A client has a value whose type is `held`, so it can come by the
+   * class, the classes it extends, the interfaces those implement and
+   * the type arguments of each, whether or not it can name them: by
+   * inference from the value. It need not hold an object for that: the
+   * type of what a function it can call returns is enough.
+   */
+  #obtain(held: ClassType): void {
+    var owner: ClassType | null = held;
+    while (owner != null) {
+      if (!this.#obtained.has(owner.canonical())) {
+        this.#obtained.add(owner.canonical());
+        this.#obtainedGrew = true;
+      }
+      this.#obtainTypes(owner.typeArguments);
+      for (let implemented in owner.implementsList) {
+        this.#obtainInterface(implemented);
+      }
+      owner = owner.superType;
+    }
+  }
+
+  /** Adds `held`, its type arguments and the interfaces it extends to `#obtained`. */
+  #obtainInterface(held: InterfaceType): void {
+    this.#obtainTypes(held.typeArguments);
+    let declaration = interfaceDeclarationOf(held);
+    if (this.#obtained.has(declaration)) {
+      return;
+    }
+    this.#obtained.add(declaration);
+    this.#obtainedGrew = true;
+    for (let parent in declaration.extendsList) {
+      this.#obtainInterface(parent);
+    }
+  }
+
+  #obtainTypes(types: Array<Type> | null): void {
+    if (types == null) {
+      return;
+    }
+    for (let type in types) {
+      let named = unwrapAliases(type);
+      if (named is ClassType) {
+        // A class already obtained has had its arguments obtained with
+        // it, except at other type arguments: those are walked here.
+        this.#obtainTypes(named.typeArguments);
+        if (!this.#obtained.has(named.canonical())) {
+          this.#obtain(named);
+        }
+      } else if (named is InterfaceType) {
+        this.#obtainInterface(named);
+      }
+    }
+  }
+
+  /**
+   * A client sees a value of the wasm type `type`: a parameter or a
+   * result of a function it can call, a field or an element it can
+   * read. The class or interface behind the type is one it can come
+   * by, with its type arguments.
+   */
+  #obtainStatic(type: ValType): void {
+    if (!isRefValType(type)) {
+      return;
+    }
+    let target = refTargetOf(type);
+    if (target is WasmStruct) {
+      let shown = target.classType;
+      if (shown != null) {
+        this.#obtain(shown);
+      }
+      let held = target.interfaceType;
+      if (held != null) {
+        this.#obtainInterface(held);
+      }
+    }
+  }
+
+  /**
+   * Calls the generics a client could not call for want of a type
+   * argument, now that it can come by more types.
+   */
+  #regate(): void {
+    this.#obtainedGrew = false;
+    for (var index = 0; index < this.#gated.length; index += 1) {
+      let f = this.#gated[index];
+      if (f >= 0 && this.#hasObtainableArguments(this.wasm.functions[f])) {
+        this.#gated[index] = -1;
+        this.#callFromHost(f);
+      }
+    }
+  }
+
+  /**
+   * Whether code outside can come by every type argument of `func` and
+   * of its class: write it, or infer it from an object it holds.
+   */
+  #hasObtainableArguments(func: WasmFunction): boolean {
+    let owner = func.classType;
+    return this.#areObtainable(func.typeArguments) &&
+        (owner == null || this.#areObtainable(owner.typeArguments));
+  }
+
+  #areObtainable(types: Array<Type> | null): boolean {
+    if (types != null) {
+      for (let type in types) {
+        if (!this.#isObtainable(type)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  #isObtainable(type: Type): boolean {
+    let client = this.client;
+    if (client == null) {
+      return true;
+    }
+    let named = unwrapAliases(type);
+    if (named is ClassType) {
+      let declaration = named.canonical();
+      return (client.world.canName(declaration) || this.#obtained.has(declaration)) &&
+          this.#areObtainable(named.typeArguments);
+    }
+    if (named is InterfaceType) {
+      let declaration = interfaceDeclarationOf(named);
+      return (client.world.canName(declaration) || this.#obtained.has(declaration)) &&
+          this.#areObtainable(named.typeArguments);
+    }
+    // Any other kind of type is taken to be one code outside can write.
+    return true;
+  }
+
+  /** A client that holds a vtable's object calls the functions the vtable installs. */
+  #exposeVTable(table: WasmGlobal): void {
+    let init = table.initVTable;
+    if (init != null) {
+      for (let func in init.funcs) {
+        this.#callFromHost(this.funcIndex(func));
+      }
+    }
   }
 
   #buildBody(b: i32): void {
@@ -509,6 +1027,86 @@ final class Propagation {
       for (let inst in body.blocks[blk].insts) {
         this.#buildInst(b, inst);
       }
+    }
+    let client = this.client;
+    let func = this.wasm.functions[b];
+    if (client != null && client.isOpenConstructor(func)) {
+      this.#standsForSubclass(b);
+    }
+    if (client != null && (func.isGeneratorRamp || func.isGeneratorNext || func.isAsyncRamp ||
+        func.isAsyncStep || func.isAsyncMainWrapper)) {
+      // A `gen` or `async` function's body is the state machine the
+      // split made, which has no record of the operations a client's
+      // class can change. So every reference in it is read as from
+      // outside, and as handed to a client.
+      for (let block in body.blocks) {
+        for (let inst in block.insts) {
+          let type = body.resultType(inst);
+          if (body.producesValue(inst) && type != null && isRefValType(type)) {
+            this.g.setTop(this.value(b, inst));
+            this.#leaves(this.value(b, inst), type);
+          }
+        }
+      }
+      return;
+    }
+    let sources = body.sources;
+    if (client == null || sources == null) {
+      return;
+    }
+    // The operations a client's class can change (library-proofs.md,
+    // "Open operations"): what the body's own instructions say of them
+    // holds in this compile alone. A client's method or accessor may be
+    // what runs, with the receiver and the arguments, and may hand back
+    // anything.
+    for (let site in sources.calls) {
+      // A recorded call can also be one that only dispatches among the
+      // compile's own classes.
+      if (!client.world.isOpenMethod(site.receiverClass, site.key)) {
+        continue;
+      }
+      for (let argument in site.args) {
+        this.#handedOver(b, argument);
+      }
+      for (let result in site.results) {
+        this.#fromOutside(b, result);
+      }
+    }
+    for (let site in sources.members) {
+      this.#handedOver(b, site.receiver);
+      if (site.isWrite) {
+        this.#handedOver(b, site.value);
+      }
+      this.#fromOutside(b, site.result);
+    }
+    // A client's `operator ==` is handed both operands.
+    for (let site in sources.equalities) {
+      this.#handedOver(b, site.left);
+      this.#handedOver(b, site.right);
+    }
+    // A call through an interface needs no such care. It dispatches
+    // through the value's own vtable in every program, so a client's
+    // implementation runs only where a client's object arrives, and that
+    // is a value from outside (`#apply`).
+  }
+
+  /** The value `v` of body `b` is handed to code a client wrote. */
+  #handedOver(b: i32, v: i32): void {
+    let body = this.bodies[b];
+    if (v < 0 || v >= body.instCount()) {
+      return;
+    }
+    let type = body.resultType(v);
+    if (type != null) {
+      this.#leaves(this.value(b, v), type);
+    }
+  }
+
+  /** The value `v` of body `b` is what code a client wrote handed back. */
+  #fromOutside(b: i32, v: i32): void {
+    let body = this.bodies[b];
+    if (v >= 0 && v < body.instCount() && this.#isRef(body, v)) {
+      this.g.setTop(this.value(b, v));
     }
   }
 
@@ -554,6 +1152,11 @@ final class Propagation {
         this.#constrain(this.value(b, a), new Constraint(1, v, f.fieldName, b, inst));
       } else {
         this.g.edge(this.fieldNode(f.owner, f.fieldName), v);
+        if (this.client != null && this.#isClientWritten(f.owner, f.fieldName)) {
+          // The field's node holds what this compile stored. An object
+          // a client made holds what the client stored.
+          this.#constrain(this.value(b, a), new Constraint(5, v, '', b, inst));
+        }
       }
       return;
     }
@@ -572,6 +1175,9 @@ final class Propagation {
       if (rt != null && rt is WasmArray) {
         let arr = rt as WasmArray;
         let n = this.arrayNode(arr);
+        if (this.client != null) {
+          this.g.add(v, this.arrayAtom(arr));
+        }
         if (op == IrOp.array_new) {
           let init = body.extra[a + 1];
           if (init >= 0 && this.#isRef(body, init)) {
@@ -599,6 +1205,10 @@ final class Propagation {
         return;
       }
       this.g.edge(this.arrayNode(arr as WasmArray), v);
+      if (this.client != null) {
+        // An array a client made holds what the client put in it.
+        this.#constrain(this.value(b, a), new Constraint(5, v, '', b, inst));
+      }
       return;
     }
     if (op == IrOp.array_set) {
@@ -619,6 +1229,12 @@ final class Propagation {
       let src = this.#arrayOf(body, body.extra[a + 2]);
       if (dst != null && src != null) {
         this.g.edge(this.arrayNode(src as WasmArray), this.arrayNode(dst as WasmArray));
+        if (this.client != null) {
+          // An array a client made holds what the client put in it,
+          // and the copy then holds that too.
+          this.#constrain(this.value(b, body.extra[a + 2]),
+              new Constraint(5, this.arrayNode(dst), '', b, inst));
+        }
       }
       return;
     }
@@ -792,7 +1408,103 @@ final class Propagation {
     if (body.producesValue(inst) && this.#isRef(body, inst) &&
         op != IrOp.ref_null) {
       this.g.setTop(v);
+      this.lostFlows += 1;
     }
+  }
+
+  /**
+   * Whether the compile lacks a body for a constructor or a member that
+   * is not private of the class of `object`, at its type arguments.
+   * Reachability keeps the members something in the compile uses. A
+   * client that holds a `Cell<i32>`, or can make one, calls the others:
+   * `put`, when the compile's own code only ever calls `fire`. Their
+   * code is then outside the compile, and what it stores in the
+   * object's private fields is not known.
+   */
+  #isPartial(object: WasmStruct): boolean {
+    if (let (true, known) = this.#partial.get(object.uid)) {
+      return known;
+    }
+    let answer = this.#missingMember(object) != null;
+    this.#partial[object.uid] = answer;
+    return answer;
+  }
+
+  /** The first such constructor or member of `object`'s class, or null. */
+  #missingMember(object: WasmStruct): String | null {
+    let client = this.client;
+    let made = object.classType;
+    if (client == null || made == null || this.#isForeign(made)) {
+      return null;
+    }
+    if (!made.canonical().isAbstract && !this.#hasBody(made, '<constructor>', false)) {
+      return `the constructor of '${made.name}'`;
+    }
+    var owner: ClassType | null = made;
+    while (owner != null && !this.#isForeign(owner)) {
+      // The declaration lists the members; the body looked for is the
+      // one made for this class's type arguments.
+      let declaration = owner.canonical();
+      for (let {key, value} in declaration.members.own) {
+        // `==` and `hashCode` change nothing, whoever wrote them
+        // (pure-functions.md), so one the compile lacks stores nothing.
+        if (key == '==' || key == 'hashCode') {
+          continue;
+        }
+        if (value is MethodInfo && !value.isAbstract && !isPrivateMember(key) &&
+            !this.#hasBody(owner, key, false)) {
+          return `'${owner.name}.${key}'`;
+        }
+      }
+      for (let {key, value} in declaration.staticMembers.own) {
+        if (value is MethodInfo && !isPrivateMember(key) && !this.#hasBody(owner, key, true)) {
+          return `'${owner.name}.${key}'`;
+        }
+      }
+      owner = owner.superType;
+    }
+    return null;
+  }
+
+  /** Whether the compile has a body for the method `key` of the class `owner`. */
+  #hasBody(owner: ClassType, key: String, isStatic: boolean): boolean {
+    let methods = if (isStatic) this.wasm.staticMethodMap else this.wasm.classMethodMap;
+    if (let (true, method) = methods.get(getClassMethodKey(getClassKey(owner), key))) {
+      let index = this.funcIndex(method);
+      return index >= 0 && this.bodies[index].blocks.length > 0;
+    }
+    return false;
+  }
+
+  /** Whether `ct` is a class of a library that is not the compile's own. */
+  #isForeign(ct: ClassType): boolean {
+    let client = this.client;
+    return client != null && !client.isOwn(ct.canonical().sourcePath);
+  }
+
+  /**
+   * Whether code outside the compile can have stored the field `name`
+   * of an object of type `owner` that a client made: any field of a
+   * struct that is no class's (a closure, a record, a tuple), which the
+   * client builds itself; any field of a class of another library; and
+   * a field of one of the compile's own classes that is mutable and not
+   * a `#` one, which a client's subclass assigns. The other fields of
+   * the compile's own classes are set by the classes' own code, a
+   * client's object's too, and the compile holds that code.
+   */
+  #isClientWritten(owner: WasmStruct, name: String): boolean {
+    let ownerClass = owner.classType;
+    if (ownerClass == null || this.#isForeign(ownerClass) || this.#isPartial(owner)) {
+      // A class of another library has constructors and methods this
+      // compile did not reach, which a client can run on its object.
+      // So has one of the compile's own with a member left out.
+      return true;
+    }
+    if (name.contains('#')) {
+      return false;
+    }
+    let index = owner.fieldIndexByName(name);
+    return index >= 0 && owner.fields[index].isMutable;
   }
 
   /** A class or interface vtable struct: what a vtable global's initializer fills. */
@@ -819,8 +1531,14 @@ final class Propagation {
   solve(): void {
     let g = this.g;
     while (true) {
+      if (this.#obtainedGrew) {
+        this.#regate();
+      }
       this.#buildPending();
       if (g.head >= g.queue.length) {
+        if (this.#obtainedGrew) {
+          continue;
+        }
         break;
       }
       let n = g.queue[g.head];
@@ -849,8 +1567,13 @@ final class Propagation {
       }
       if (n == this.hostNode && set != null) {
         // A function whose reference leaves for the host can be called
-        // from there with anything.
+        // from there with anything. A client can do more with what it
+        // holds.
         for (let atom in set as GrowableArray<i32>) {
+          if (this.client != null) {
+            this.#exposeAtom(atom);
+            continue;
+          }
           let f = this.atomFunc[atom];
           if (f != null) {
             this.#callFromHost(this.funcIndex(f as WasmFunction));
@@ -858,6 +1581,58 @@ final class Propagation {
         }
       }
     }
+  }
+
+  /**
+   * Solves, for a reader of whole sets. A load or a call whose result
+   * nothing reaches is one whose value the analysis has lost track of:
+   * a flow it does not model fed the source. Left empty, the result
+   * would join another value's set as if it added nothing. So each such
+   * result is from outside, and the graph is solved again until none is
+   * left. The build's reader acts on single callees and has no need of
+   * this.
+   */
+  solveStrictly(): void {
+    let g = this.g;
+    while (true) {
+      this.solve();
+      var changed = false;
+      for (let c in this.constraints) {
+        if (c.kind == 5 || !this.reached[c.body]) {
+          continue;
+        }
+        if (c.kind == 4) {
+          let body = this.bodies[c.body];
+          if (body.op(c.inst) == IrOp.ret_call_ref) {
+            continue;
+          }
+          for (let result in this.#resultNodes(c.body, c.inst)) {
+            // A result that is no reference has no set to be empty.
+            if (this.#isRef(body, result - this.base[c.body]) && this.#isEmpty(result)) {
+              g.setTop(result);
+              this.lostFlows += 1;
+              changed = true;
+            }
+          }
+        } else if (this.#isEmpty(c.dst)) {
+          g.setTop(c.dst);
+          this.lostFlows += 1;
+          changed = true;
+        }
+      }
+      if (!changed) {
+        return;
+      }
+    }
+  }
+
+  /** Whether nothing reaches node `n`: no atom, and nothing from outside. */
+  #isEmpty(n: i32): boolean {
+    if (this.g.top[n]) {
+      return false;
+    }
+    let set = this.g.sets[n];
+    return set == null || set.length == 0;
   }
 
   #apply(c: Constraint, set: GrowableArray<i32> | null, isTop: boolean): void {
@@ -868,11 +1643,16 @@ final class Propagation {
         for (let r in this.#callResults(c)) {
           g.setTop(r);
         }
+        if (this.client != null) {
+          this.#handOverArguments(c);
+        }
       } else {
         g.setTop(c.dst);
       }
     }
-    if (set == null) {
+    if (set == null || c.kind == 5) {
+      // A load from an object of the compile's own reads the field's or
+      // the element's node, which an edge already does.
       return;
     }
     for (let atom in set as GrowableArray<i32>) {
@@ -890,7 +1670,9 @@ final class Propagation {
           } else {
             g.setTop(c.dst);
           }
-        } else {
+        } else if (!(this.strict && kind == AtomKind.Global)) {
+          // A vtable global that travels with a fat pointer held as an
+          // instance is no object, and has no class vtable to give.
           g.setTop(c.dst);
         }
       } else if (c.kind == 1) {
@@ -916,14 +1698,30 @@ final class Propagation {
       } else if (c.kind == 2) {
         if (kind == AtomKind.Global) {
           g.add(c.dst, atom);
+        } else if (this.#isMadeFatPointer(atom)) {
+          // A fat pointer an upcast made holds a vtable built where it
+          // was made, which no global is (`repackInterfaceValue`).
+          g.setTop(c.dst);
+          this.lostFlows += 1;
         }
       } else if (c.kind == 3) {
-        if (kind == AtomKind.Struct) {
+        if (this.#isMadeFatPointer(atom)) {
+          // Its instance is in its field, not the struct itself.
+          g.setTop(c.dst);
+          this.lostFlows += 1;
+        } else if (kind == AtomKind.Struct || kind == AtomKind.Array ||
+            (this.strict && kind == AtomKind.Global)) {
+          // For a reader of whole sets, a vtable global too: the
+          // instance can be a fat pointer itself, a record held as a
+          // wider record type, whose own vtable travels with it.
           g.add(c.dst, atom);
         }
       } else {
         let f = this.atomFunc[atom];
         if (f == null) {
+          if (this.client != null) {
+            this.#handOverArguments(c);
+          }
           for (let r in this.#callResults(c)) {
             g.setTop(r);
           }
@@ -935,6 +1733,25 @@ final class Propagation {
             this.#callResults(c));
       }
     }
+  }
+
+  /**
+   * The callee of the `call_ref` of `c` may be a function the compile
+   * does not hold, a client's, which then holds the arguments.
+   */
+  #handOverArguments(c: Constraint): void {
+    let body = this.bodies[c.body];
+    let at = body.a[c.inst];
+    let argc = body.extra[at + 1];
+    for (var k = 0; k < argc; k += 1) {
+      this.#handedOver(c.body, body.extra[at + 2 + k]);
+    }
+  }
+
+  /** Whether `atom` is a fat pointer struct, which a `struct_new` made in place of an `iface_pack`. */
+  #isMadeFatPointer(atom: i32): boolean {
+    let made = this.atomStruct[atom];
+    return made != null && this.#fatPointers.has(made.uid);
   }
 
   #callResults(c: Constraint): GrowableArray<i32> {
@@ -1014,6 +1831,299 @@ export function runPropagationDevirt(wasm: WasmModule, bodies: GrowableArray<IrB
     }
   }
   return count;
+}
+
+/** An interface's declaration: `it` itself, or the generic one it is an instantiation of. */
+function interfaceDeclarationOf(it: InterfaceType) {
+  var declaration = it;
+  while (declaration.genericSource != null) {
+    declaration = declaration.genericSource as InterfaceType;
+  }
+  return declaration;
+}
+
+/**
+ * A sink of the verifier's compile (`LoweredBodySink`) that also wants
+ * class flow: which functions each dispatched call of the bodies it
+ * received can run (docs/design/unit-analysis.md, "The unit analyses").
+ * The compile runs the analysis only for a sink that implements this.
+ */
+export interface ClassFlowSink {
+  /** Called once, after every body has been handed over. */
+  receiveClassFlow(flow: ClassFlow): void;
+}
+
+/**
+ * Passes each body on to a sink and keeps it, by its function. Lowering
+ * hands a sink a copy of a body and keeps no other with the records of
+ * its open operations (`IrBody.sources`), which class flow reads.
+ */
+export final class KeptBodies implements LoweredBodySink {
+  #sink: LoweredBodySink;
+  #bodies = new HashMap<i32, IrBody>();
+
+  new(sink: LoweredBodySink) : #sink = sink;
+
+  receive(func: WasmFunction, body: IrBody): void {
+    this.#bodies[func.uid] = body;
+    this.#sink.receive(func, body);
+  }
+
+  /** The body the sink received for `func`, or null when it received none. */
+  of(func: WasmFunction): IrBody | null {
+    return this.#bodies.get(func.uid) ?? null;
+  }
+}
+
+/**
+ * Class flow over the bodies of a compile for the verifier, as lowering
+ * made them.
+ *
+ * In a compile of libraries the client is outside, as the host is:
+ * what it can name it calls with anything, and what it holds it uses as
+ * far as the type lets it (`Propagation.client`). So an answer here
+ * holds in every program that uses the libraries.
+ */
+export final class ClassFlow {
+  #flow: Propagation;
+  /**
+   * Per function: whether the body the analysis read has the
+   * instructions of the body the sink received. A `gen` or `async`
+   * function's is rewritten into a state machine in between, and a body
+   * abandoned at a stand-in was never made.
+   */
+  #isExact: GrowableArray<boolean>;
+  /** How long building and solving took, in milliseconds. */
+  var elapsedMs: f64 = 0.0;
+
+  new(flow: Propagation, isExact: GrowableArray<boolean>) : #flow = flow, #isExact = isExact;
+
+  /**
+   * Whether `calleesOf` gives answers for this compile. It does not
+   * yet, in two cases:
+   *
+   * - **A compile of libraries.** The model of a client
+   *   (`Propagation.client`) is not known to be complete. Three reviews
+   *   each found calls a client can make that it left out, and the
+   *   compile does not hold all of a package's code that a client can
+   *   run (docs/design/unit-analysis.md, "What a package's compile does
+   *   not hold").
+   * - **A compile in which the analysis lost a flow**: a fat pointer an
+   *   upcast made, a result nothing reaches, an instruction it does not
+   *   model. Such a value is read as from outside. When it is the
+   *   callee of a call, the function that runs is one of the compile's
+   *   own, and the analysis gives its parameters nothing of that call.
+   *
+   * What the model would answer is still to be had, for tests and for
+   * measuring (`modelledCalleesOf`).
+   */
+  isRelied: boolean {
+    get {
+      return this.#flow.client == null && this.#flow.lostFlows == 0;
+    }
+  }
+
+  /**
+   * The functions the `call_ref` at `inst` of `func`'s body can call, or
+   * null when that is not known. It is not known for any call of a
+   * compile `isRelied` is false for.
+   */
+  calleesOf(func: WasmFunction, inst: i32): GrowableArray<WasmFunction> | null {
+    return if (this.isRelied) this.modelledCalleesOf(func, inst) else null;
+  }
+
+  /**
+   * What the analysis has for the `call_ref` at `inst` of `func`'s body:
+   * the functions it can call, or null when something from a client or
+   * the host reaches the callee, nothing the analysis follows does, or
+   * the body is not one it can speak for. An empty set is never an
+   * answer: it would say the call runs nothing. No reader of a proof
+   * may use this: see `isRelied`.
+   */
+  modelledCalleesOf(func: WasmFunction, inst: i32): GrowableArray<WasmFunction> | null {
+    let flow = this.#flow;
+    let b = flow.funcIndex(func);
+    if (b < 0 || !flow.reached[b] || !this.#isExact[b]) {
+      return null;
+    }
+    let body = flow.bodies[b];
+    if (inst < 0 || inst >= body.instCount() || body.op(inst) != IrOp.call_ref) {
+      return null;
+    }
+    let callee = flow.value(b, body.extra[body.a[inst]]);
+    if (flow.g.top[callee]) {
+      return null;
+    }
+    let set = flow.g.sets[callee];
+    if (set == null) {
+      return null;
+    }
+    let callees = new GrowableArray<WasmFunction>();
+    for (let atom in set) {
+      let target = flow.atomFunc[atom];
+      if (target == null) {
+        // Something that is no function reaches the callee: the
+        // analysis has lost track of the value.
+        return null;
+      }
+      callees.push(target);
+    }
+    return if (callees.length == 0) null else callees;
+  }
+
+  /**
+   * The compile's own libraries that are read as open, each with the
+   * first piece of code a client can run that the compile has no body
+   * for (`ClientEdge`). In such a library every function is called from
+   * outside and no private state is known. Empty in a program's
+   * compile.
+   */
+  openLibraries(): GrowableArray<String> {
+    return this.#flow.client?.incompleteBecause ?? new GrowableArray<String>();
+  }
+
+  /**
+   * Whether something from a client or the host reaches the callee of
+   * the `call_ref` at `inst` of `func`'s body, which is why
+   * `calleesOf` has no answer for it. False for a body the analysis
+   * does not cover.
+   */
+  isFromOutside(func: WasmFunction, inst: i32): boolean {
+    return this.covers(func) && this.#flow.calleeCount(this.#flow.funcIndex(func), inst) < 0;
+  }
+
+  /**
+   * Whether the analysis speaks for `func`'s body: something reaches it,
+   * and its instructions are the ones the sink received.
+   */
+  covers(func: WasmFunction): boolean {
+    let b = this.#flow.funcIndex(func);
+    return b >= 0 && this.#flow.reached[b] && this.#isExact[b];
+  }
+
+  /**
+   * How the dispatched calls of the functions `isCounted` accepts came
+   * out in the model, for measuring the analysis: how many it has the
+   * callees of, and how many it does not and why. The last line says
+   * whether a reader may rely on them (`isRelied`).
+   */
+  report(isCounted: (func: WasmFunction) => boolean): GrowableArray<String> {
+    let flow = this.#flow;
+    var bodies = 0;
+    var unreached = 0;
+    var inexact = 0;
+    var one = 0;
+    var several = 0;
+    var outside = 0;
+    var nothing = 0;
+    var fieldReads = 0;
+    for (var b = 0; b < flow.bodies.length; b += 1) {
+      let func = flow.wasm.functions[b];
+      let body = flow.bodies[b];
+      if (body.blocks.length == 0 || !isCounted(func)) {
+        continue;
+      }
+      bodies += 1;
+      if (!flow.reached[b]) {
+        unreached += 1;
+        continue;
+      }
+      if (!this.#isExact[b]) {
+        inexact += 1;
+        continue;
+      }
+      // A record's field read is a dispatch through the record type's
+      // vtable, and is read as the field it is.
+      let recordReads = new HashSet<i32>();
+      let sources = body.sources;
+      if (sources != null) {
+        for (let site in sources.recordReads) {
+          for (var inst = site.first; inst <= site.last; inst += 1) {
+            recordReads.add(inst);
+          }
+        }
+      }
+      for (let block in body.blocks) {
+        for (let inst in block.insts) {
+          if (body.op(inst) != IrOp.call_ref) {
+            continue;
+          }
+          if (recordReads.has(inst)) {
+            fieldReads += 1;
+            continue;
+          }
+          let callees = this.modelledCalleesOf(func, inst);
+          if (callees != null) {
+            if (callees.length == 1) {
+              one += 1;
+            } else {
+              several += 1;
+            }
+          } else if (flow.calleeCount(b, inst) < 0) {
+            outside += 1;
+          } else {
+            nothing += 1;
+          }
+        }
+      }
+    }
+    let sites = one + several + outside + nothing;
+    let lines = growable<String>([
+      `class flow: ${i32ToString(bodies)} bodies (${i32ToString(unreached)} not reached, ` +
+        `${i32ToString(inexact)} rewritten after lowering), ${i32ToString(sites)} dispatched calls, ` +
+        `${i32ToString(fieldReads)} reads of a record's field`,
+      `  callees known: ${i32ToString(one + several)} (${i32ToString(one)} with one function, ` +
+        `${i32ToString(several)} with several)`,
+      `  not known: ${i32ToString(outside)} reached from a client or the host, ` +
+        `${i32ToString(nothing)} reached by nothing the analysis follows`,
+      `  graph: ${i32ToString(flow.g.sets.length)} nodes, ${i32ToString(flow.atomKind.length)} atoms`,
+    ]);
+    for (let library in this.openLibraries()) {
+      lines.push(`  read as open, for want of ${library}`);
+    }
+    lines.push(
+      `  flows lost: ${i32ToString(flow.lostFlows)}; these are the model's answers, ` +
+        (if (this.isRelied) 'and a reader may rely on them' else 'and no reader may rely on them yet')
+    );
+    return lines;
+  }
+}
+
+/**
+ * Runs class flow over `bodies`, one per function of `wasm` in order,
+ * from `roots`. `isExact` says which bodies the sink received as they
+ * are.
+ *
+ * In a compile of libraries `clientFor` makes the edge of what a client
+ * can name, given the libraries to read as open, each with why. It
+ * starts with `open`, the libraries known to have code the compile
+ * lacks. Solving can find more: a client comes to hold an object of a
+ * class with a member left out. The analysis then runs again with that
+ * class's library open, until a round finds none.
+ */
+export function classFlowOf(wasm: WasmModule, bodies: GrowableArray<IrBody>,
+    roots: GrowableArray<WasmFunction>,
+    clientFor: ((open: HashMap<String, String>) => ClientEdge) | null,
+    open: HashMap<String, String>, isExact: GrowableArray<boolean>): ClassFlow {
+  while (true) {
+    let client = if (clientFor == null) null else clientFor(open);
+    let flow = new Propagation(wasm, bodies);
+    flow.strict = true;
+    flow.build(roots, client);
+    flow.solveStrictly();
+    var grew = false;
+    if (client != null) {
+      for (let {key, value} in flow.partialLibraries) {
+        if (client.isOwn(key)) {
+          open[key] = value;
+          grew = true;
+        }
+      }
+    }
+    if (!grew) {
+      return new ClassFlow(flow, isExact);
+    }
+  }
 }
 
 /**
