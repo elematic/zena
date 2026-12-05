@@ -868,6 +868,42 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(open[0].canFail);
   });
 
+  test('a generic is verified at a stand-in, under the name the source gives it', async () => {
+    let verifier = await verifiedAsLibrary('generic.zena');
+    for (let skipped in verifier.skipped) {
+      throw new Error(`${skipped.functionName} was not read: ${skipped.reason}`);
+    }
+    // `resultFor` matches the whole name: no `_spec_` and no number.
+    isTrue(resultFor(verifier, 'first').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'Box.size').verdict == Verdict.Proved);
+    // A method of the type parameter's bound is known by its clauses.
+    isTrue(resultFor(verifier, 'areaOf').verdict == Verdict.Proved);
+    // A program's own specializations are told apart by their arguments.
+    let program = await verified('calls.zena');
+    isTrue(resultFor(program, 'pick<i32>').verdict == Verdict.Proved);
+    isTrue(resultFor(program, 'pick<boolean>').verdict == Verdict.Proved);
+    isTrue(resultFor(program, 'picks').verdict == Verdict.Proved);
+  });
+
+  test("what `==` answers is not known where a client's class may declare it", async () => {
+    let verifier = await verifiedAsLibrary('generic.zena');
+    // In this compile `==` on `Shape` is identity, and `a == a` holds.
+    // A client's subclass can declare `operator ==`.
+    isTrue(resultFor(verifier, 'sameShape', 'ensures (result').verdict == Verdict.NotProved);
+    isTrue(resultFor(verifier, 'same', 'ensures (result').verdict == Verdict.NotProved);
+    // It changes nothing.
+    isTrue(resultFor(verifier, 'sameShape', 'ensures (tally').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'same', 'ensures (tally').verdict == Verdict.Proved);
+  });
+
+  test("whether a value's class implements an interface is not known either", async () => {
+    let verifier = await verifiedAsLibrary('generic.zena');
+    // No class here implements `Named`, and a client's subclass can.
+    let named = resultFor(verifier, 'isNamed');
+    isTrue(named.verdict == Verdict.NotProved);
+    isFalse(named.canFail);
+  });
+
   test('an implementation is verified against the clauses it takes on', async () => {
     let verifier = await verifiedAsLibrary('dispatch.zena');
     isTrue(resultFor(verifier, 'Tank.level').verdict == Verdict.Proved);

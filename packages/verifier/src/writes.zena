@@ -49,12 +49,17 @@ export function fieldOf(body: IrBody, inst: i32): WasmField | null {
  * What an instruction is to an open operation: an access or a call that
  * a client's subclass could change (docs/design/library-proofs.md, "Open
  * operations"). Lowering records them in a compile of libraries
- * (`IrSources.members`, `IrSources.calls`).
+ * (`IrSources.members`, `IrSources.calls`, `IrSources.equalities`,
+ * `IrSources.typeTests`).
  */
 export enum SiteKind {
   /** Part of no recorded operation. */
   None,
-  /** Part of a read of an open member. */
+  /**
+   * Part of an operation that changes nothing and whose result is not
+   * read from its instructions: a read of an open member, an `==` on an
+   * open class, a type test against an interface.
+   */
   Read,
   /** Part of a write of an open member. */
   Write,
@@ -96,6 +101,19 @@ export final class Sites {
       // vtable in every program. It reads a field that never changes,
       // and the translation gives its result a term of its own.
       for (let site in sources.recordReads) {
+        this.#mark(site.first, site.last, SiteKind.Read);
+      }
+      // `==` between values of an open class is identity here, or a
+      // call of an `operator ==` this compile's classes declare, and a
+      // client's class can declare another. A test against an interface
+      // is answered from the classes of this compile, and a client's
+      // class can implement the interface. Neither changes anything:
+      // `operator ==` is read-only (pure-functions.md). So each is a
+      // read whose result is not known.
+      for (let site in sources.equalities) {
+        this.#mark(site.first, site.last, SiteKind.Read);
+      }
+      for (let site in sources.typeTests) {
         this.#mark(site.first, site.last, SiteKind.Read);
       }
       // A call through an interface of a member that promises to change

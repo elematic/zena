@@ -19,10 +19,13 @@
  * print too: the proved ones, and the ones the verifier could neither
  * prove nor show to fail.
  *
- * Some functions have no body in a compile of libraries: a generic
- * function, a method of a mixin nothing applies, an interface's
- * constructor. Their clauses are reported as not verified, and a
- * `static` one among them is a fault like any other that is not proved.
+ * A generic function or class is verified with a stand-in class for
+ * each type parameter, which a client's class takes the place of. Some
+ * functions have no body in a compile of libraries: a method of a mixin
+ * nothing applies, an interface's constructor, a generic method, and a
+ * generic the compiler could not lower for every class a client may
+ * pass. Their clauses are reported as not verified, and a `static` one
+ * among them is a fault like any other that is not proved.
  * In a package, a function its public API does not reach has no body
  * either. No client can run it, so its clauses are no fault.
  *
@@ -145,14 +148,14 @@ async function verifyPackage(target: String, listAll: boolean): Future<i32> {
   }
   files.sort((a, b) => a.compareTo(b));
   let code = report(verifier, program, files, true, listAll);
-  // The verifier reads the open operations lowering records, member
-  // accesses and method calls, as a client's subclass could make them.
-  // Lowering still decides the others from the classes of this compile
-  // (docs/design/library-proofs.md, "Open operations").
+  // The verifier reads the open operations lowering records as a
+  // client's class could make them: member accesses, method calls, `==`
+  // and tests against an interface, on a class a client can extend and
+  // on a stand-in for a type parameter (docs/design/library-proofs.md,
+  // "Open operations").
   console.log(
-    `${name} was verified as it is compiled on its own. A client's subclass is covered where ` +
-    'it overrides a member or a method. Its `==` and `hashCode`, and a type argument that a ' +
-    'client supplies, are not covered yet.'
+    `${name} was verified as it is compiled on its own. What a client's subclass overrides, ` +
+    'and the class a client passes for a type parameter, are read as unknown.'
   );
   return code;
 }
@@ -248,8 +251,9 @@ function lineForMissing(missing: MissingClause, isFault: boolean) {
   let line = if (loc == null) 0 else lineAt(loc.path, loc.start);
   let column = if (loc == null) 0 else columnAt(loc.path, loc.start);
   let reason = if (missing.waitsForUse) {
-    "its function has no body here. A generic function, a mixin's method and an interface's " +
-    'constructor are verified where a program uses them.'
+    "its function has no body here. A mixin's method, an interface's constructor, a generic " +
+    'method, and a generic whose body depends on the class passed for a type parameter are ' +
+    'verified where a program uses them.'
   } else {
     "nothing in the package's public API reaches its function."
   };
