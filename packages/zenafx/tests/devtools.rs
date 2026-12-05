@@ -3,6 +3,7 @@
 //! PNG screenshot capture (`capture-screenshot`).
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use zenafx::driver::{DEFAULT_SETTLE_TIMEOUT, DriverAction, DriverSession, decode_rgba_png};
 use zenafx::loader::devtools::{DevToolsDockMode, DevToolsHost};
@@ -35,11 +36,24 @@ fn devtools_controller_inspects_styles_origins_timings_and_cropped_png() {
         1.0,
     )
     .expect("load styles.wasm");
-    session.settle(DEFAULT_SETTLE_TIMEOUT).expect("settle");
-    session.frame();
-
     let ctrl = session.devtools_controller();
-    let snap = ctrl.inspect_tree();
+    // Wait until styles.wasm's layout-driven watchCondition (`Narrow` -> `Wide`)
+    // settles before snapshotting node bounds.
+    let settle_deadline = Instant::now() + DEFAULT_SETTLE_TIMEOUT;
+    let snap = loop {
+        session.settle(DEFAULT_SETTLE_TIMEOUT).expect("settle");
+        session.frame();
+        let candidate = ctrl.inspect_tree();
+        if candidate
+            .nodes
+            .iter()
+            .any(|n| n.text.as_deref() == Some("Wide"))
+            || Instant::now() >= settle_deadline
+        {
+            break candidate;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
     assert_eq!((snap.width, snap.height), (900, 640));
     assert!(!snap.nodes.is_empty());
     assert!(snap.stats.total_nodes > 0);
@@ -69,14 +83,21 @@ fn devtools_controller_inspects_styles_origins_timings_and_cropped_png() {
         "expected active flags on styled node"
     );
 
-    // Pick a placed non-root leaf node and capture cropped PNG vs full viewport PNG.
+    // Pick a placed non-root node contained within the viewport and capture cropped PNG vs full PNG.
     let target = snap
         .nodes
         .iter()
         .find(|n| {
             n.parent.is_some()
-                && n.bounds
-                    .is_some_and(|b| b.width >= 20.0 && b.height >= 16.0 && b.width < 800.0)
+                && n.bounds.is_some_and(|b| {
+                    b.width >= 20.0
+                        && b.height >= 16.0
+                        && b.width < 800.0
+                        && b.x >= 0.0
+                        && b.y >= 0.0
+                        && b.x + b.width <= snap.width as f32
+                        && b.y + b.height <= snap.height as f32
+                })
         })
         .expect("placed non-root target node");
     let bounds = target.bounds.expect("bounds");
