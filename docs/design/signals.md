@@ -758,5 +758,5 @@ their own scheduling, such as running effects once per frame.
   a `Watcher` today; a scheduler hook on `Effect` would let effects use
   the same queue.
 - **A loading boundary in ZenaFX.** A hole that reads a computed whose
-  value is `NotReady` could show a fallback. That belongs to the widget
-  design ([zenafx-widget-authoring.md](zenafx-widget-authoring.md)).
+  value is `NotReady` could show a fallback. That belongs to the view
+  design ([zenafx-view-authoring.md](zenafx-view-authoring.md)).

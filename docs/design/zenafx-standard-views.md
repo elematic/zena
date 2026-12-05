@@ -1,40 +1,40 @@
-# ZenaFX Elements: A Standard Library of Widgets
+# ZenaFX Standard Views
 
 ## Status
 
-Proposal. None of it is built. There is no library of widgets today: each
-example under `examples/zenafx/` defines its own over
-`examples/zenafx/framework.zena`.
+Proposal, since built in part. `packages/zenafx-ui` is a library of views
+with most of the ones listed here and more, and a node has a role. The
+`activate` event is not built. This document has not been brought up to date
+with the library: where the two differ, the library is what exists.
 
 It asks for four decisions:
 
-1. The host has capabilities and no widgets. It does not know what a button
+1. The host has capabilities and no views. It does not know what a button
    or a heading is. See [What the host provides](#what-the-host-provides).
 2. What a node means to assistive technology is a role, a name and some
-   state on the node, and not the type of the widget that made it. See
+   state on the node, and not the type of the view that made it. See
    [Roles](#roles).
-3. A standard set of widgets, called elements here, is a Zena package beside
-   the host's interface, compiled into each component that uses it. See
+3. A standard set of views is a Zena package beside the host's interface,
+   compiled into each component that uses it. See
    [The package](#the-package).
-4. The set is the list under [The elements](#the-elements).
+4. The set is the list under [The standard views](#the-standard-views).
 
-[The word for a widget](#the-word-for-a-widget) asks whether "widget" should
-give way to "element" everywhere.
+[The word for a view](#the-word-for-a-view) says why the word is "view".
 
 ## Overview
 
 A ZenaFX window has two programs in it. The **host** is the Rust process: it
 holds the tree of nodes, lays it out, paints it and reads input. A
 **component** is the application, a WebAssembly component that describes the
-tree through the interface in `packages/zenafx/wit/zenafx.wit`. A **widget** is
+tree through the interface in `packages/zenafx/wit/zenafx.wit`. A **view** is
 a class in the component with a template for its nodes, as
-[zenafx-widget-authoring.md](./zenafx-widget-authoring.md) describes.
+[zenafx-view-authoring.md](./zenafx-view-authoring.md) describes.
 
-Three things call for a standard set of widgets.
+Three things call for a standard set of views.
 
-- **Text and controls that agree.** Two widgets written by different people
+- **Text and controls that agree.** Two views written by different people
   should set a heading in the same size and move through a list of tabs with
-  the same keys. A rule cannot reach into another widget
+  the same keys. A rule cannot reach into another view
   ([Where rules attach](./zenafx-styles.md#where-rules-attach)), so the two
   agree by being built from the same parts.
 - **A document format.** A format in the manner of HTML needs a fixed list of
@@ -44,16 +44,16 @@ Three things call for a standard set of widgets.
   gets by writing `Button`.
 
 The proposal is three layers. The host gives every node the same abilities.
-The elements are a small library of widgets over those abilities. An
-application, or another library of widgets, is built from the elements and
-from nodes of its own.
+The standard views are a small library over those abilities. An application,
+or another library of views, is built from the standard views and from nodes
+of its own.
 
 ## Terms
 
 - **Node**: one item in the tree the host holds.
-- **Widget**: a class in a component, with a template that describes its
+- **View**: a class in a component, with a template that describes its
   nodes.
-- **Element**: a widget in the standard library this document proposes.
+- **Standard view**: a view in the library this document proposes.
 - **Capability**: something the host does for any node that asks: scroll it,
   give it the focus, keep a caret in it.
 - **Role**: what a node is to assistive technology, such as a button or a
@@ -62,7 +62,7 @@ from nodes of its own.
 ## What the host provides
 
 The host's part is capabilities. Each is a property or a field of a node, or
-a call on one, and any widget can use it.
+a call on one, and any view can use it.
 
 | Capability                                    | State                                                                     |
 | --------------------------------------------- | ------------------------------------------------------------------------- |
@@ -82,8 +82,8 @@ a call on one, and any widget can use it.
 | Images                                        | not designed                                                              |
 | Menus, dialogs and tooltips above other nodes | sketched in [Drawing outside a box](./zenafx-ui.md#drawing-outside-a-box) |
 
-The host has no widgets because a widget in the host cannot be changed
-without a new host, and because each choice a widget makes would need an
+The host has no views because a view in the host cannot be changed
+without a new host, and because each choice a view makes would need an
 option in the interface: what `Enter` does in a text field, which characters
 it accepts, how a value is shown. `examples/zenafx/input/` is a text field
 whose editing is in Zena for that reason. The host does the parts that need
@@ -92,13 +92,13 @@ platform's clipboard holds.
 
 ### Activation
 
-A button is pressed by the pointer, by `Enter` and by a space. Today a widget
+A button is pressed by the pointer, by `Enter` and by a space. Today a view
 listens for all three itself, as `examples/zenafx/disclosure/` does. Every
 control needs this, and platforms differ in the details, such as whether a
 space acts when the key goes down or when it comes up.
 
 The proposal is one event, `activate`, that the host sends to a node that can
-have the focus when it is pressed in any of those ways. A widget listens for
+have the focus when it is pressed in any of those ways. A view listens for
 it and for nothing else. The same event is what assistive technology sends
 when a person asks it to press a control.
 
@@ -147,20 +147,20 @@ nodes it holds, and hands it to the platform through AccessKit, as
 component supplies the role, the name and the facts. It is told nothing about
 who is reading.
 
-An element sets its own role, so an author who writes `Button` has said
-`button`. A widget that is not built from elements sets a role on its node
-itself.
+A standard view sets its own role, so an author who writes `Button` has said
+`button`. A view that is not built from standard views sets a role on its
+node itself.
 
-## The elements
+## The standard views
 
-An element is in the set for one of two reasons. A document format needs to
+A view is in the set for one of two reasons. A document format needs to
 name it. Or nearly every application needs it and it should behave the same
 in all of them.
 
 **Text.** Each is a flow container, in the sense of
 [zenafx-text-flow.md](./zenafx-text-flow.md), with a role and a style.
 
-| Element               | Role                |
+| View                  | Role                |
 | --------------------- | ------------------- |
 | `Heading`, of a level | `heading`           |
 | `Paragraph`           | `paragraph`         |
@@ -170,7 +170,7 @@ in all of them.
 
 **In a line.** Each is a span or a box in a line.
 
-| Element              | Role    |
+| View                 | Role    |
 | -------------------- | ------- |
 | `Emphasis`, `Strong` | `none`  |
 | `Code`               | `code`  |
@@ -179,7 +179,7 @@ in all of them.
 
 **Controls.**
 
-| Element     | Role         | A prototype today         |
+| View        | Role         | A prototype today         |
 | ----------- | ------------ | ------------------------- |
 | `Button`    | `button`     | `examples/zenafx/button/` |
 | `Checkbox`  | `checkbox`   |                           |
@@ -190,7 +190,7 @@ in all of them.
 
 **Containers.**
 
-| Element      | Role                           | A prototype today             |
+| View         | Role                           | A prototype today             |
 | ------------ | ------------------------------ | ----------------------------- |
 | `ScrollView` | `none`                         | `examples/zenafx/scroll/`     |
 | `Disclosure` | `button` on its summary        | `examples/zenafx/disclosure/` |
@@ -201,75 +201,81 @@ A table of data, a date picker and an editor for rich text are not in the
 set. An application needs one of them only sometimes, and each can be a
 library built from these.
 
-### How elements are styled
+### How the standard views are styled
 
-An element comes with rules for its own nodes: a heading's size, a button's
+A standard view comes with rules for its own nodes: a heading's size, a button's
 fill, a ring round what has the focus.
 
 The values in those rules are properties of a theme: a scale of text sizes, a
 unit of spacing, a few colours. They inherit, as
-[Inheritance](./zenafx-styles.md#inheritance) describes, and each element
-declares the theme's own value as a default. An application that sets them at
-its root changes every element in the window, in its own widgets and in
-anyone else's.
+[Inheritance](./zenafx-styles.md#inheritance) describes, and each standard
+view declares the theme's own value as a default. An application that sets
+them at its root changes every standard view in the window, those its own
+views use and those anyone else's do.
 
-That is how text is the same across widgets that know nothing of each other.
+That is how text is the same across views that know nothing of each other.
 Both use `Heading`. `Heading` reads its size from the theme. The theme is set
 once, above both.
 
 ## The package
 
-The elements are a Zena package, kept in this repository beside
-`packages/zenafx`. The classes every widget is built on, which are in
-`examples/zenafx/framework.zena` today, become a package too, and the
-elements depend on it.
+The standard views are a Zena package, kept in this repository beside
+`packages/zenafx`. The classes every view is built on, which were in
+`examples/zenafx/framework.zena` when this was written, become a package too,
+and the standard views depend on it.
 
 The package is compiled into each component that uses it. An application can
-take a new version of the elements with the host it already has, and a host
-can change without the elements changing.
+take a new version of the standard views with the host it already has, and a
+host can change without the standard views changing.
 
 **Other languages.** A component written in Rust cannot use a Zena package.
-It needs the elements written again in Rust. What keeps the two alike is how
+It needs the standard views written again in Rust. What keeps the two alike is how
 much the host does: the focus, activation, text input, selection, scrolling
 and roles are the same for both. A theme's properties and a stylesheet are
 data, and both can use the same ones.
 
-**A document format.** An importer for a format in the manner of HTML makes an
-element for each thing the document names, and adds the flow containers that
+**A document format.** An importer for a format in the manner of HTML makes a
+view for each thing the document names, and adds the flow containers that
 [What a flow container holds](./zenafx-text-flow.md#what-a-flow-container-holds)
-leaves to it. The list of elements is the list of things such a document can
-say.
+leaves to it. The list of standard views is the list of things such a
+document can say.
 
-## The word for a widget
+## The word for a view
 
-"Widget" suits a button. It reads oddly for a paragraph and for an
-emphasised word, which this document also makes widgets. "Component" is taken
-by WebAssembly. A document format will call the things it names elements
-whatever the code calls them.
+The class an author writes is a **view**. `View` is the class it extends in
+`packages/zenafx-ui`.
 
-One answer is to say "element" for all of them: the class an author writes,
-the ones in the standard library, and what a document names. "Node" stays the
-word for an item in the host's tree, as "node" and "element" are two words in
-the DOM. It would be a change of names across the documents and the examples,
-and nothing else. This document keeps "widget" until that is decided.
+The earlier documents and the interface said "widget", which suits a button
+and reads oddly for a paragraph or an emphasised word. This document once
+proposed "element" for all of them. "View" is what SwiftUI, UIKit and Android
+call the same thing, and it reads as well for a paragraph as for a button.
+"Component" is taken by WebAssembly.
+
+"Element" is kept for two other things. A document format will call the
+things it names elements whatever the code calls them, and an importer makes
+a view for each. In `packages/zenafx-ui` a `HostElement` describes one node
+of a template: a `Box`, a `Flow`, a `Text`.
+
+"Node" is the word for an item in the host's tree. "Widget" is still used
+where a document describes another toolkit that calls its own things widgets.
 
 ## Alternatives considered
 
-- **Widgets in the host**, as a browser implements `<input>` and `<select>`.
+- **Views in the host**, as a browser implements `<input>` and `<select>`.
   Every language gets them and they are the same everywhere. A change to one
-  needs a new host. Each choice a widget makes becomes an option in the
+  needs a new host. Each choice a view makes becomes an option in the
   interface. And the host would hold a second kind of thing beside nodes.
-- **Meaning from the type of a widget.** A role would not be needed if the
-  host knew which widget made a node. That is HTML's arrangement before ARIA,
-  and it fails in the same place: a widget that is not one of the standard
+- **Meaning from the type of a view.** A role would not be needed if the
+  host knew which view made a node. That is HTML's arrangement before ARIA,
+  and it fails in the same place: a view that is not one of the standard
   ones has no way to say what it is.
-- **The elements as one component that others share.** One copy would serve
-  every component in a window, in any language. A widget across a boundary
-  between components needs one component to place nodes inside another's
-  tree, which [Interior and content](./zenafx-ui.md#interior-and-content)
-  designs and nothing builds, and each call to an element would cross that
-  boundary.
-- **No standard set.** Each library of widgets would bring its own heading
+- **The standard views as one component that others share.** One copy would
+  serve every component in a window, in any language. A view across a
+  boundary between components needs one component to place nodes inside
+  another's tree, which
+  [Interior and content](./zenafx-ui.md#interior-and-content) designs and
+  nothing builds, and each call to a standard view would cross that boundary.
+- **No standard set.** Each library of views would bring its own heading
   and its own button. Text would differ between them, and a document format
   would have nothing to map to.
 
@@ -277,12 +283,12 @@ and nothing else. This document keeps "widget" until that is decided.
 
 1. Roles and names on nodes, and the tree for assistive technology in the
    host. [AccessKit](./zenafx-libraries-and-examples.md#accesskit) gives the
-   reason to do this before more widgets are written: a field added to
+   reason to do this before more views are written: a field added to
    `node-def` later touches every template.
-2. The classes every widget is built on, moved from the examples into a
+2. The classes every view is built on, moved from the examples into a
    package.
 3. `Button` and `TextInput`, from the examples, with `activate`.
-4. The text elements and the elements in a line, as
+4. The text views and the views in a line, as
    [Build order](./zenafx-text-flow.md#build-order) in the text flow design
    allows.
 5. A theme, once [zenafx-styles.md](./zenafx-styles.md) has properties that
@@ -291,7 +297,6 @@ and nothing else. This document keeps "widget" until that is decided.
 
 ## Open questions
 
-- **The word**, as under [The word for a widget](#the-word-for-a-widget).
 - **Which states the host names.** `checked`, `selected`, `expanded` and
   `disabled` are a start. ARIA has many more.
 - **A reader across components.** A parent cannot read its child's nodes, and
@@ -299,5 +304,5 @@ and nothing else. This document keeps "widget" until that is decided.
   [zenafx-libraries-and-examples.md](./zenafx-libraries-and-examples.md)
   already asks this.
 - **What `activate` does on a link, a checkbox and a tab.** Each could be left
-  to its element, or the host could do more for a role it knows.
+  to its view, or the host could do more for a role it knows.
 - **Names for the packages.**

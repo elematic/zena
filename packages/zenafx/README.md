@@ -73,7 +73,7 @@ npm run zfx -w @zena-lang/zenafx -- --app out/widgets.wasm
 ```
 
 There is one build script per example, so `build:widgets` compiles only the
-widgets and `build:counter` only the counter. `build:examples` does both, and is
+widgets example and `build:counter` only the counter. `build:examples` does both, and is
 what `npm test` depends on.
 
 `zfx --ui` shows the same scene assembled in Rust by `ui::demo`, with no Wasm
@@ -91,10 +91,10 @@ new size rather than scaled. Close the window to exit. Nothing is drawn
 between frames — the loop waits, and a frame happens only when a redraw was
 requested.
 
-### Widgets inside one component
+### Views inside one component
 
 [`examples/zenafx/widgets/`](../../examples/zenafx/widgets/) is one
-component holding three widget classes, composed in the language: a page of
+component holding three view classes, composed in the language: a page of
 three cards, each with its own title, accent colour and content, and one of
 them holding two labels in its slot.
 
@@ -105,9 +105,9 @@ corner radius — stay module-level, because every card draws them the same
 way. `tests/app.rs` measures the three title runs and asserts they differ,
 which is the assertion a module-level title fails.
 
-A widget there is an ordinary Zena object with one method, `build(): Rendering`,
-which names the template to show, one value per hole in it, and the widgets for
-each of its slots. The template is module-level, built once per widget class, and
+A view there is an ordinary Zena object with one method, `build(): Rendering`,
+which names the template to show, one value per hole in it, and the views for
+each of its slots. The template is module-level, built once per view class, and
 a box tree is written with nested calls and flattened into the flat node list the
 host takes. Options are a record with every field optional, so a box names what it
 cares about and nothing else.
@@ -129,7 +129,7 @@ contributes no geometry, so its content lays out in whatever contains the slot �
 the same reason a `<slot>` gets wrapped in a styled `<div>`.
 
 A box says how it looks as well as how it lays out, so the host paints the same
-tree it solved — no widget builds a display list and none handles a shaped run.
+tree it solved — no view builds a display list and none handles a shaped run.
 
 The component exports `zenafx:host/app`, which is one function:
 
@@ -137,7 +137,7 @@ The component exports `zenafx:host/app`, which is one function:
 main: async func();
 ```
 
-It builds its root widget, renders it, and calls `ready`. `async func` is about
+It builds its root view, renders it, and calls `ready`. `async func` is about
 the lift rather than the body: it is what lets the host re-enter a component that
 started work, so an ordinary synchronous `main` can arm a timer and return — see
 `examples/zenafx/counter/`. A component that starts nothing never needs
@@ -155,7 +155,7 @@ resource node {
 
 `render` creates, patches or replaces, and the host decides which by comparing
 template identity against what the node already shows — the guest never says
-which it meant. Node 0 of a template _is_ the node rendered into, so a widget is
+which it meant. Node 0 of a template _is_ the node rendered into, so a view is
 one box; the rest is its interior. `content` is how a parent gives each of its
 children a node, and the only place a child is added or removed. A template's
 definition travels with its first use and afterwards only its id does.
@@ -171,7 +171,7 @@ through its callback is not another call to `main`.
 [`examples/zenafx/counter/`](../../examples/zenafx/counter/) is the other half:
 two counters in a row, one template used twice, each advancing on its own timer.
 
-The rate belongs to the widget. A counter arms a `sleep` from `zena:time` over
+The rate belongs to the view. A counter arms a `sleep` from `zena:time` over
 `wasi:clocks` — 500ms for one and 1500ms for the other — and ZenaFX declares no
 timer interface of its own; the display's refresh rate has nothing to do with
 either. When a period comes due the counter advances its count and calls
@@ -202,7 +202,7 @@ count back to zero.
 ./target/release/zfx --app packages/zenafx/out/button.wasm
 ```
 
-A handler is a function, and a function cannot cross to the host. So a widget
+A handler is a function, and a function cannot cross to the host. So a view
 describes each one: which node of its template hears, and which kind of event.
 
 ```zena
@@ -229,7 +229,7 @@ resource reply { stop-propagation: func(); }
 The host writes each event the listener hears to its stream. The framework
 reads the stream in a loop and calls the handler with each event. Dropping the
 stream removes the listener. When the node goes away, the host removes the
-listener and ends the stream, and the framework's loop finishes. A widget has
+listener and ends the stream, and the framework's loop finishes. A view has
 no cleanup of its own to do for its listeners.
 
 The host remembers the layout: the rectangle each node was given in the last
@@ -714,9 +714,9 @@ The host asks for the weight and the style, and draws the face it is given.
 A window shows one component. Embedding one component in another is designed
 in [Interior and content](../../docs/design/zenafx-ui.md#interior-and-content) and
 not implemented: an earlier prototype did it by
-having each component export `render` and `measure`, which fixed one widget
+having each component export `render` and `measure`, which fixed one view
 to one component, and that was removed. Whatever replaces it will embed
-components of this shape, each holding as many widgets as it likes.
+components of this shape, each holding as many views as it likes.
 
 That prototype was also where the cost of a component boundary was measured —
 three components drawing one card came to 6 solves and 54 cross-component

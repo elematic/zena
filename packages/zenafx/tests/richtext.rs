@@ -7,7 +7,7 @@
 //! flow container does with its children.
 //!
 //! What these cover is the whole of it through a real component, written in
-//! Zena with the helpers a widget uses: that a paragraph of nine text nodes is
+//! Zena with the helpers a view uses: that a paragraph of nine text nodes is
 //! drawn as one run that wraps at the card's width, and that a word made of
 //! three text nodes is one word to select and copy.
 

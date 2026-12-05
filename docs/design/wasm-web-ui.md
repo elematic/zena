@@ -159,7 +159,7 @@ This design has the same goal. A module here has no DOM to distort, and
 the boundary is the Wasm sandbox, which the engine enforces.
 
 **ZenaFX's scene protocol** ([zenafx-ui.md](zenafx-ui.md)) renders Zena
-widgets into a retained node tree across a component boundary with the same
+views into a retained node tree across a component boundary with the same
 three ideas: a template sent once and named by identity afterwards, holes
 written with values, and listeners that stay in the guest. It writes holes
 sparsely, because every value that crosses a canonical ABI call is copied.

@@ -12,8 +12,8 @@ function types, capture checking, and multi-artifact extraction are not.
 
 ## Overview
 
-A ZenaFX widget often needs a style rule whose condition depends on live window
-state and a local parameter from the widget:
+A ZenaFX view often needs a style rule whose condition depends on live window
+state and a local parameter from the view:
 
 ```zena
 let Card = (minWidth: f32) => @ui Box {
@@ -25,9 +25,9 @@ let Card = (minWidth: f32) => @ui Box {
 };
 ```
 
-In ZenaFX, an app or widget component runs on its own thread and may be blocked
+In ZenaFX, an app or view component runs on its own thread and may be blocked
 on I/O or application logic while the window thread handles pointer hover,
-resizing, layout, and painting. The window thread never waits for a widget
+resizing, layout, and painting. The window thread never waits for a view
 component and cannot call into that component's WebAssembly instance. To run
 the condition in `When` and the `lighten` call during a frame, the compiler
 extracts those two functions into a separate WebAssembly component that the
@@ -303,14 +303,14 @@ world window-component {
 
 Passing `borrow<style-node>` as a WIT resource has four consequences:
 
-- **Language-agnostic contract.** Widgets written in Rust, C++, Go, or any
+- **Language-agnostic contract.** Views written in Rust, C++, Go, or any
   other WebAssembly language can implement `window-component` directly with no
   custom compiler analysis, parameter lifting, or macro rewriting.
 - **Zero-copy handle and strict encapsulation.** `borrow<style-node>` crosses
   WIT as a single `i32` handle in both today's linear-memory ABI and future GC
   Component Model ABIs. The resource exposes only the current node's facts and
   inherited properties — with no `parent()` or `children()` methods — so a
-  predicate or style function cannot walk the tree or inspect another widget's
+  predicate or style function cannot walk the tree or inspect another view's
   interior.
 - **No compiler body rewriting.** Helper functions such as
   `isWide(node: StyleNode)` compile as ordinary functions inside the window
@@ -370,9 +370,9 @@ For each isolated function discovered during type checking, the compiler:
 
 When a compilation contains isolated functions for a target profile, the
 compiler emits the companion artifact alongside the main output (for example, a
-ZenaFX window component alongside the widget component).
+ZenaFX window component alongside the view component).
 
-Two sites with structurally identical bodies — such as two widgets both writing
+Two sites with structurally identical bodies — such as two views both writing
 `When((n) => n.hovered && !n.fact(disabled))` — share one entry ID in the
 companion artifact. Parameterized predicates such as
 `(n) => n.use(panelWidth) >= minWidth` share one entry ID parameterized by the
@@ -407,11 +407,11 @@ WebAssembly functions.
   and shaders.
 - **Opaque callbacks receiving a live scene node handle.** Passing a full scene
   node handle with parent/child navigation into an app component lets
-  predicates walk outside their widget's scope, prevents dependency tracking,
+  predicates walk outside their view's scope, prevents dependency tracking,
   and blocks frames when the app thread is busy. A `borrow<style-node>`
   resource running in a window component exposes only the current node's facts
   and inherited properties on the window thread and records every read.
-- **Shared-everything WebAssembly threads calling the widget instance.**
+- **Shared-everything WebAssembly threads calling the view instance.**
   Shared-everything threads would avoid instantiating a separate window
   component once supported by WebAssembly runtimes. Even then, a frame-time
   function still cannot block on application locks or mutate application state,
@@ -429,9 +429,9 @@ WebAssembly functions.
   a contextual type site use a single modifier (`isolated<Window>`) or
   context-specific markers (`@cond`, `macro`, `sendable`, `shader`) backed by
   the same compiler pass.
-- **Companion artifact packaging.** How a ZenaFX widget component bundles its
+- **Companion artifact packaging.** How a ZenaFX view component bundles its
   generated window component: as a sidecar `.wasm` asset, embedded as a custom
-  section in the widget component, or composed into a single Component Model
+  section in the view component, or composed into a single Component Model
   package.
 - **Capture serialization.** Host-facing targets (`window`, `shader`) pass
   captures through the target's fixed ABI (WIT `list<value>` or uniform

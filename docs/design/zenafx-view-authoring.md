@@ -1,4 +1,4 @@
-# ZenaFX Widget Authoring
+# ZenaFX View Authoring
 
 ## Status
 
@@ -8,9 +8,9 @@ says which parts — and the surface described here is not. `examples/zenafx/`
 builds templates by hand through convenience functions, which is what this
 document replaces.
 
-It covers the Zena side: how a widget is written, where its state lives, how an
+It covers the Zena side: how a view is written, where its state lives, how an
 update reaches the host, how control flow and guest directives compose inside
-templates, how children reach the widget that places them, how a subtree
+templates, how children reach the view that places them, how a subtree
 appears twice, how a handler is attached, and how a subtree is styled.
 
 The surface is the general-purpose node literal and `@` tag syntax from
@@ -19,35 +19,35 @@ call-site-cached template with one-shot block-evaluation bindings and reactive
 `$(...)` bindings. The scene protocol is in
 [zenafx-ui.md](./zenafx-ui.md), under
 [The scene protocol](./zenafx-ui.md#the-scene-protocol) and
-[Events](./zenafx-ui.md#events-input-and-what-a-widget-reports). Where the two
+[Events](./zenafx-ui.md#events-input-and-what-a-view-reports). Where the two
 documents would say the same thing, this one links.
 
 ## Trees in play
 
 Three trees exist and they are not interchangeable.
 
-**The widget tree** is Zena objects in the guest's heap, holding private state.
-Neither the host nor the framework holds a registry of it; a widget is reachable
+**The view tree** is Zena objects in the guest's heap, holding private state.
+Neither the host nor the framework holds a registry of it; a view is reachable
 from whatever refers to it, like any other object.
 
-**The template** is a widget's fixed interior structure, built once per `@ui`
+**The template** is a view's fixed interior structure, built once per `@ui`
 call site, with a binding where each instance-specific or reactive value
 arrives. [Template identity](#template-identity) gives the rules for templates,
 one-shot bindings, constant folding, and reactive `$(...)` bindings.
 
 **The scene tree** is what the host retains: nodes carrying layout and
-style, each with an id. A widget occupies exactly one node — the template's
+style, each with an id. A view occupies exactly one node — the template's
 node 0 is the node it is rendered into — and the rest of the template hangs
-beneath it. A node also records the widget that owns it, which is what makes input
+beneath it. A node also records the view that owns it, which is what makes input
 routable: a hit test turns a position into a node, and the node has to say who to
 tell.
 
 The layout result and the display list are per frame and belong to the host.
 
-### Widget ownership
+### View ownership
 
-A widget declares its interior and the slots in it. What hangs in a slot belongs
-to whoever supplied it, and the host does the projection, so a widget can name
+A view declares its interior and the slots in it. What hangs in a slot belongs
+to whoever supplied it, and the host does the projection, so a view can name
 nothing inside its own content: it is handed a node per child and reads nothing
 through it.
 
@@ -57,18 +57,18 @@ rendered are separate things: the container has an object for the first and no i
 for the second. Across a component boundary a child is not an object at all, and
 the container refers to the node it gave away instead.
 
-Whether a container should be able to introspect its content is open. A widget
+Whether a container should be able to introspect its content is open. A view
 that needs to is plausible and nothing here forecloses it.
 
 ### Reference, not expansion
 
-A widget reference in a tree could be _expanded_ — called, its result spliced in,
+A view reference in a tree could be _expanded_ — called, its result spliced in,
 recursively, until only primitives remain, which is React's model and leaves no
-widget in the tree. Or it could stay a **reference**: a real node that owns a
+view in the tree. Or it could stay a **reference**: a real node that owns a
 region, which is the web's.
 
 ZenaFX is the second, and parts of the existing design only work that way.
-[Interior and content](./zenafx-ui.md#interior-and-content) has each widget
+[Interior and content](./zenafx-ui.md#interior-and-content) has each view
 render into the one node it was handed.
 [Context](./zenafx-ui.md#context-values-that-inherit-down-the-tree) says the
 host holds the whole tree "including nodes belonging to other components".
@@ -126,7 +126,7 @@ Four provisions of that syntax carry the weight here:
   constructor call cannot take an argument that way.
 - **Properties are named, so defaulting is ordinary record behaviour.** A node's
   `box` and `flex` have eleven fields between them and a call site usually sets
-  two. `boxOf` and `flexOf` in `examples/zenafx/widgets/widget.zena` exist only to
+  two. `boxOf` and `flexOf` in `examples/zenafx/widgets/view.zena` exist only to
   fill in the rest, and presence-optional fields
   ([record-presence.md](./record-presence.md)) retire them.
 
@@ -148,7 +148,7 @@ type. The compiler needs no built-in knowledge of ZenaFX.
 
 ## State and updates
 
-A widget's `build` runs once. It returns a `TemplateResult` pairing a cached
+A view's `build` runs once. It returns a `TemplateResult` pairing a cached
 template with the instance's one-shot bindings and reactive `$(...)` bindings.
 A later state change reaches the host by writing a binding, so nothing re-runs
 `build` and nothing compares two descriptions.
@@ -201,7 +201,7 @@ Inside `@ui`, expressions have two visible evaluation times:
     the returned signal inside the same `Effect`, tracking both the outer reads
     and the returned signal.
   - If the initial run records no signal sources (`hasSources == false`, such as
-    a one-shot dynamic child `$(this.#footerWidget)`), the framework applies the
+    a one-shot dynamic child `$(this.#footerView)`), the framework applies the
     value once and discards the thunk with no retained `Effect` or dependency
     `Link`s.
 
@@ -211,24 +211,24 @@ ordinary Phase 2 expressions evaluated once at mount with no extra wrapper.
 ### Consequences of building once
 
 **There is no reconciliation.** Nothing matches a new description against an
-existing instance, so no widget needs a key and no framework tree exists to walk.
+existing instance, so no view needs a key and no framework tree exists to walk.
 [Identity and host state](./zenafx-ui.md#identity-and-host-state) gives the
 protocol side of the same property.
 
-**There is no distinction between a stateless and a stateful widget.** Flutter
+**There is no distinction between a stateless and a stateful view.** Flutter
 separates `StatelessWidget` from `StatefulWidget` because it re-runs `build` and
 has to know what survives. Nothing survives a rebuild here, because there is no
 rebuild.
 
-**A widget is kept alive by what refers to it.** A signal read by a binding keeps
+**A view is kept alive by what refers to it.** A signal read by a binding keeps
 the signal alive; a timer continuation or an event handler that captured `this`
-keeps the widget alive; a parent that intends to call a method on a child refers
-to it. A widget that no one can act on is garbage, which needs no framework
+keeps the view alive; a parent that intends to call a method on a child refers
+to it. A view that no one can act on is garbage, which needs no framework
 bookkeeping. Flutter's element tree pins every `State` object whether or not
 anything can reach it.
 
 **A parent refers to a child only when it needs to.** Calling a method on a child —
-`dialog.open()`, `list.scrollTo(…)` — needs a reference to the widget, because a
+`dialog.open()`, `list.scrollTo(…)` — needs a reference to the view, because a
 node handle has no such method. Within one component that reference is an ordinary
 field. Across a component boundary it is a WIT resource, with handles and no shared
 heap.
@@ -249,7 +249,7 @@ at its declaration.
 
 ## Template identity
 
-A widget's interior structure is fixed per `@ui` call site. The fixed template
+A view's interior structure is fixed per `@ui` call site. The fixed template
 travels to the host once and is named by its id afterwards; instance-specific
 and reactive values arrive as binding updates (`record hole` in the current
 WIT).
@@ -324,8 +324,8 @@ per-instance mount data (`TemplateResult`):
 | `Slot { … }`                       | a node marked as a slot              | project parent content                               |
 | `$(expr)` in child position        | a slot node                          | mount `SlotPart`; run thunk/directive; update slot   |
 
-A property of a child _widget_ is passed or updated by a typed Zena call on
-that widget rather than by writing a host binding, because the host neither
+A property of a child _view_ is passed or updated by a typed Zena call on
+that view rather than by writing a host binding, because the host neither
 lays it out nor paints it. Binding indices therefore number only the bindings
 the host sees.
 
@@ -360,7 +360,7 @@ build(): TemplateResult {
       }
     ))
 
-    // Arbitrary helper method returning a TemplateResult, Widget, or Child.
+    // Arbitrary helper method returning a TemplateResult, View, or Child.
     $(this.#renderFooter())
   };
 }
@@ -391,7 +391,7 @@ instance alive across updates:
 ```zena
 export type Child =
   | TemplateResult
-  | Widget
+  | View
   | Iterable<Child>
   | DirectiveResult
   | null;
@@ -431,9 +431,9 @@ policy in guest libraries, and lets directives compose as ordinary expressions.
 
 ## Children and slots
 
-A widget's build asks the host for one node per child in each slot its template
+A view's build asks the host for one node per child in each slot its template
 declares, through `node.content(slot, …)`, and renders each child into the node it
-was handed. The widget can read nothing through those nodes: no id for anything a
+was handed. The view can read nothing through those nodes: no id for anything a
 child rendered, and no way to reach one.
 
 Children are written where they are used:
@@ -442,14 +442,14 @@ Children are written where they are used:
 Card {
   title: 'First card',
 
-  Label 'One child widget in this slot'
+  Label 'One child view in this slot'
 }
 ```
 
-and the widget declares where they go, with no field for them at all:
+and the view declares where they go, with no field for them at all:
 
 ```zena
-export class Card implements Widget {
+export class Card implements View {
   #title: String;
   build(): TemplateResult {
     return @ui Box {
@@ -462,10 +462,10 @@ export class Card implements Widget {
 }
 ```
 
-**The host does the projection.** The enclosing widget's tree carries both the
+**The host does the projection.** The enclosing view's tree carries both the
 `Card` and the content for it; the host, which holds Card's interior and its slot,
 matches them. That is the only arrangement that works, because the enclosing
-widget has no id for Card's slot node — it is inside Card's instance, which Card
+view has no id for Card's slot node — it is inside Card's instance, which Card
 created. It is also shadow DOM's arrangement, where the outer author declares
 children of the host element and never references the `<slot>`.
 
@@ -501,7 +501,7 @@ filmstrip shows every slide as a thumbnail while one is also on the canvas. HTML
 resolves the first by copying the option's content into `<selectedcontent>`, and
 a copy goes stale whenever the original changes.
 
-Copying is avoidable, and neither purity nor immutability is the reason. Widgets
+Copying is avoidable, and neither purity nor immutability is the reason. Views
 are not pure — `build` is a method on an object with private state. What makes a
 mirror current is that **it is not a copy**: it references one scene subtree,
 which the host resolves when it solves and paints, so a mutation is visible
@@ -548,7 +548,7 @@ and a mirror's geometry is not readable.
 ## Events, from an author's side
 
 The protocol is
-[Events](./zenafx-ui.md#events-input-and-what-a-widget-reports): the host
+[Events](./zenafx-ui.md#events-input-and-what-a-view-reports): the host
 dispatches along the scene path to registrations it holds as data. What matters
 here is what an author writes.
 
@@ -626,8 +626,8 @@ is. Shadow DOM draws both lines in the same places.
 Both are stated about an **edge**, which is what makes them free: a slot is a node
 whose children are owned by someone else, the host already keeps an owner per
 node, and comparing a node's owner with its parent's is the whole test. Nothing
-declares itself a boundary. It holds between a parent widget and a child widget in
-one component as well, since ownership is per widget — so the encapsulation
+declares itself a boundary. It holds between a parent view and a child view in
+one component as well, since ownership is per view — so the encapsulation
 arrives without needing a component boundary.
 
 ## Selectors as data
@@ -657,12 +657,12 @@ an algebra with composition.
 CSS matches on names the author invents, and that layer is worth avoiding. The
 facts here can be ones the system already knows.
 
-**Kind** — box, text, or a widget type. Free; it is in the node.
+**Kind** — box, text, or a view type. Free; it is in the node.
 
-**Origin** — the template the node came from, which is to say the widget class
+**Origin** — the template the node came from, which is to say the view class
 that declared it. This is the interesting one, and it replaces most of what
 classes are for: `Text` within `Card` is expressible with nothing named, cannot be
-misspelled, and is how a widget author already thinks. Instantiation records it
+misspelled, and is how a view author already thinks. Instantiation records it
 per node range, so it costs nothing.
 
 **State** — hovered, focused, pressed, disabled. A closed set the host owns,
@@ -740,7 +740,7 @@ export let cardStyles = rules {
 };
 ```
 
-`>>` is descendant, `>` is child, `when` tests state. The type names are widget
+`>>` is descendant, `>` is child, `when` tests state. The type names are view
 classes and node kinds, which is what makes this different from CSS rather than a
 reimplementation of it.
 
@@ -771,7 +771,7 @@ boundary, so composition happens at compile time regardless.
    ZenaFX is its first consumer.
 4. **`@signal` field decorator.** Wire the field decorator lowering over
    `zena:signals`'s `Tracker` ([signals.md](./signals.md#signals-as-class-fields),
-   [decorators.md](./decorators.md)) so widget state reads directly as
+   [decorators.md](./decorators.md)) so view state reads directly as
    `@signal var count: i32 = 0`.
 5. **Input routing, with registration as data.** Hit test, the scene path,
    `listen` with a scope, one exported entry point per component. Built for the
@@ -835,7 +835,7 @@ attachment wins.
   [Detached nodes and slot assignment](./zenafx-ui.md#detached-nodes-and-slot-assignment),
   [Identity and host state](./zenafx-ui.md#identity-and-host-state),
   [Reactive state](./zenafx-ui.md#reactive-state) and
-  [Events](./zenafx-ui.md#events-input-and-what-a-widget-reports).
+  [Events](./zenafx-ui.md#events-input-and-what-a-view-reports).
 - [declarative.md](./declarative.md) — unified node literals, `@`-tagged
   templates, `$(...)` bindings, and template files.
 - [signals.md](./signals.md) — `zena:signals` (`State`, `Computed`, `Effect`,

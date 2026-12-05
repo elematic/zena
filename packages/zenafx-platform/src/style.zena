@@ -1108,11 +1108,11 @@ export function propagateWatchBits(node: LogicalNode, reach: Reach, bits: u32, o
   if (reach == Reach.Node) {
     return;
   }
-  let owner = scopeWidgetOf(node);
+  let owner = scopeViewOf(node);
   propagateWatchBitsInScope(node, owner, bits, ops);
 }
 
-function propagateWatchBitsInScope(cur: LogicalNode, ownerWidget: u32, bits: u32, ops: GrowableArray<RenderOp>): void {
+function propagateWatchBitsInScope(cur: LogicalNode, ownerView: u32, bits: u32, ops: GrowableArray<RenderOp>): void {
   for (var i = 0; i < cur.children.length; i += 1) {
     let c = getNode(cur.children[i]);
     if (c == null) {
@@ -1120,7 +1120,7 @@ function propagateWatchBitsInScope(cur: LogicalNode, ownerWidget: u32, bits: u32
     }
     let child = c;
     if (child.isSlot) {
-      // Slot itself is transparent; visit its children (which are in `ownerWidget`'s scope
+      // Slot itself is transparent; visit its children (which are in `ownerView`'s scope
       // unless projected with another `scopeOwner`).
       for (var j = 0; j < child.children.length; j += 1) {
         let sc = getNode(child.children[j]);
@@ -1128,26 +1128,26 @@ function propagateWatchBitsInScope(cur: LogicalNode, ownerWidget: u32, bits: u32
           let effOwner = if (sc.scopeOwner != 0 as u32) {
             sc.scopeOwner;
           } else {
-            ownerWidget;
+            ownerView;
           };
-          if (effOwner == ownerWidget) {
+          if (effOwner == ownerView) {
             addWatchFlag(sc.id, bits, ops);
           }
         }
       }
-    } else if (child.interiorOwner == ownerWidget) {
+    } else if (child.interiorOwner == ownerView) {
       addWatchFlag(child.id, bits, ops);
-      propagateWatchBitsInScope(child, ownerWidget, bits, ops);
+      propagateWatchBitsInScope(child, ownerView, bits, ops);
     }
   }
 }
 
 // ============================================================================
-// Widget Scope Boundaries
+// View Scope Boundaries
 // ============================================================================
 
-/** The widget root that owns `node`'s interior (`node.id` if `node` is a widget root). */
-function scopeWidgetOf(node: LogicalNode): u32 {
+/** The view root that owns `node`'s interior (`node.id` if `node` is a view root). */
+function scopeViewOf(node: LogicalNode): u32 {
   if (node.interiorOwner != 0 as u32) {
     return node.interiorOwner;
   }
@@ -1155,7 +1155,7 @@ function scopeWidgetOf(node: LogicalNode): u32 {
 }
 
 /**
- * Return the enclosing widget's slot ancestor if `node` is a slot child
+ * Return the enclosing view's slot ancestor if `node` is a slot child
  * (placed in a parent's slot), or `null` if `node` is an interior child or root.
  */
 function enclosingSlot(node: LogicalNode): LogicalNode | null {
@@ -1170,7 +1170,7 @@ function enclosingSlot(node: LogicalNode): LogicalNode | null {
 }
 
 /**
- * Collect `reach: scope` attachments from `widgetRoot` down to `leaf` along
+ * Collect `reach: scope` attachments from `viewRoot` down to `leaf` along
  * the interior chain, outermost first.
  */
 final class ScopeAttachment {
@@ -1200,7 +1200,7 @@ function collectInteriorScopeSheets(leaf: LogicalNode, out: GrowableArray<ScopeA
   if (!hasInteriorScopeSheet(leaf)) {
     return;
   }
-  // Walk up inside the same widget interior (stop at the widget root where
+  // Walk up inside the same view interior (stop at the view root where
   // `interiorOwner == 0`).
   let chain = new GrowableArray<LogicalNode>();
   var cur: LogicalNode | null = leaf;
@@ -1227,7 +1227,7 @@ function collectInteriorScopeSheets(leaf: LogicalNode, out: GrowableArray<ScopeA
 }
 
 /**
- * Collect parent/owner widget's `reach: scope` attachments that reach a slot
+ * Collect parent/owner view's `reach: scope` attachments that reach a slot
  * child `node`.
  */
 function collectOwnerScopeSheets(node: LogicalNode, out: GrowableArray<ScopeAttachment>) {
@@ -1242,7 +1242,7 @@ function collectOwnerScopeSheets(node: LogicalNode, out: GrowableArray<ScopeAtta
     }
     return;
   }
-  // Default: the slot belongs to the enclosing widget's interior.
+  // Default: the slot belongs to the enclosing view's interior.
   collectInteriorScopeSheets(slot, out);
 }
 
@@ -1800,7 +1800,7 @@ function resolveNodeAndSubtree(node: LogicalNode, ops: GrowableArray<RenderOp>):
     let ownOrdinary = new HashMap<u32, StyleValue>();
     let ownDefault = new HashMap<u32, StyleValue>();
 
-    // 1. Own widget interior `reach: scope` stylesheets (outermost -> innermost).
+    // 1. Own view interior `reach: scope` stylesheets (outermost -> innermost).
     for (let sa in ownScopes) {
       applySheetRules(node, sa.attachNode, sa.sheet, ownOrdinary, ownDefault);
     }
@@ -1819,7 +1819,7 @@ function resolveNodeAndSubtree(node: LogicalNode, ops: GrowableArray<RenderOp>):
       recordDeclaration(d, ownOrdinary, ownDefault);
     }
 
-    // 4. Parent/owner widget's `reach: scope` stylesheets (for child widget outer nodes;
+    // 4. Parent/owner view's `reach: scope` stylesheets (for child view outer nodes;
     //    parent rules come after child rules so parent wins on the child's outer node).
     for (let sa in ownerScopes) {
       applySheetRules(node, sa.attachNode, sa.sheet, ownOrdinary, ownDefault);
@@ -3125,7 +3125,7 @@ export function registerConditionWatcher(node: LogicalNode, watcherId: u32, cond
   checkConditionsForWithin(conditions);
   let bits = conditionsWatchBits(conditions);
   addWatchFlag(node.id, bits, ops);
-  let scopeRoot = scopeWidgetOf(node);
+  let scopeRoot = scopeViewOf(node);
   let holds = evalCondition(node, scopeRoot, conditions, root);
   conditionWatchers[watcherId] = new ConditionWatcher(
     watcherId,
@@ -3187,7 +3187,7 @@ export function recordEndedWatchersForNode(nodeId: u32): void {
 
 function evaluateWatchersForNode(n: LogicalNode): void {
   if (let (true, list) = condWatchersByNode.get(n.id)) {
-    let scopeRoot = scopeWidgetOf(n);
+    let scopeRoot = scopeViewOf(n);
     for (let wid in list) {
       if (let (true, w) = conditionWatchers.get(wid)) {
         let holds = evalCondition(n, scopeRoot, w.conditions, w.root);
@@ -3222,7 +3222,7 @@ export function evaluateWatchers(): void {
     if (n == null) {
       continue;
     }
-    let scopeRoot = scopeWidgetOf(n);
+    let scopeRoot = scopeViewOf(n);
     let holds = evalCondition(n, scopeRoot, w.conditions, w.root);
     if (holds != w.lastHolds) {
       w.lastHolds = holds;

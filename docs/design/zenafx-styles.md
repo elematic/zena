@@ -5,18 +5,18 @@
 In progress. Three pieces are built today:
 
 - The legacy list of state styles described under [Styles today](#styles-today),
-  retained for backward compatibility while existing example widgets migrate.
+  retained for backward compatibility while existing example views migrate.
 - Step 1 of the guest [Authoring surface](#authoring-surface): untagged node
   literal builders in the compiler, unified `Style` / `When` / `Rule` /
   `Stylesheet` builders and the `Condition` algebra with flat post-order
   serialization in `examples/zenafx/style.zena` and `examples/zenafx/ui.zena`,
-  and the updated `@ui` example widgets.
+  and the updated `@ui` example views.
 - **Platform style engine (Track B, built in `packages/zenafx-platform/src/style.zena`):**
   built-in and custom properties (`define-property`, `define-fact`), unified
-  5-step resolution (ordinary declarations, inheritance across slots/widget
+  5-step resolution (ordinary declarations, inheritance across slots/view
   boundaries, default priority, `use-prop`, `use-fact`, cycle safety),
   declarative flat post-order conditions (`flag`, `range`, `under`, `within`,
-  `all`, `any`, `negate`), standalone scoped stylesheets with widget-boundary
+  `all`, `any`, `negate`), standalone scoped stylesheets with view-boundary
   isolation (`reach: node | scope`, `set-scope-owner`), automatic `watch-flags`
   derivation into `RenderCore` (`hovered`, `pressed`, `focused`, `size`,
   `scroll`), slot `index` facts, and reactive `watch-condition` / `watch-property`
@@ -49,8 +49,8 @@ The rest of this document asks for nine platform-protocol decisions:
    handle, and never by a name. See [Keys](#keys).
 4. A rule is a condition and a set of declarations. Rules are attached to a
    node, and apply to that node alone or to the subtree rooted at that node,
-   stopping at the interior boundary of any nested widget. Only inheriting
-   properties cross widget boundaries. See [Rules](#rules).
+   stopping at the interior boundary of any nested view. Only inheriting
+   properties cross view boundaries. See [Rules](#rules).
 5. The platform component evaluates conditions, and there is no separate
    selector language. Fixed structural facts are resolved once per static
    fragment; dynamic predicates can be declarative tests or pure functions
@@ -91,7 +91,7 @@ A ZenaFX window is structured in three layers:
 2. **The platform component (WebAssembly, written in Zena).** Bundled with
    `zfx` and independently versioned and upgradeable, running on the window
    thread directly above the native core. It exposes the component-facing UI
-   API to apps and widgets written in any language, resolves slots (including
+   API to apps and views written in any language, resolves slots (including
    future multi-slot projection) into the flat render tree, and owns all
    styling — built-in and custom properties, inheritance, defaults, facts,
    stylesheets, Stage-1/Stage-2 rules, `style-node` resources, and caches. On
@@ -101,9 +101,9 @@ A ZenaFX window is structured in three layers:
    splitting the platform component out is part of the target architecture. In
    the sections below, "host" refers to this platform/scene layer unless
    "native core" is named explicitly.)_
-3. **App and widget components (user-authored, loaded on the fly in any
-   language).** The root app component and any child widget components it
-   loads. They run on their own thread(s), hold widget state and event
+3. **App and view components (user-authored, loaded on the fly in any
+   language).** The root app component and any child view components it
+   loads. They run on their own thread(s), hold view state and event
    handlers, and talk to the platform component.
 
 A button that changes colour under the pointer is styled by a condition: this
@@ -115,8 +115,8 @@ selectors, pseudo-classes and media or container queries.
 Three constraints shape the answer here.
 
 - **A resize, a scroll, a hover and an animation frame must not call an app or
-  widget component.** Each can happen sixty or more times a second, and the
-  window's thread does not wait for app or widget threads.
+  view component.** Each can happen sixty or more times a second, and the
+  window's thread does not wait for app or view threads.
 - **The native core stays small, and the platform layer stays upgradeable.**
   Layout, text shaping, paint, hit testing, and scrolling stay in Rust over a
   flat resolved render tree; slots, styling, inheritance, and caches live in
@@ -143,14 +143,14 @@ are evaluated on demand as those inputs change.
 ## Terms
 
 - **Node**: one box or one run of text in the tree the host holds.
-- **Template**: the description of a widget's nodes, shared by every instance
-  of that widget. A component sends a template once.
+- **Template**: the description of a view's nodes, shared by every instance
+  of that view. A component sends a template once.
 - **Hole**: a place in a template that is filled in for each instance and can
   be filled in again later. A child hole takes nodes and a property hole takes
   a value for a node the template has. [Holes](#holes) says how each reaches
   the host.
-- **Interior**: the nodes a widget's templates put beneath its own node.
-- **Content**: nodes in a slot of a widget's interior, which another widget
+- **Interior**: the nodes a view's templates put beneath its own node.
+- **Content**: nodes in a slot of a view's interior, which another view
   supplied.
 - **Property**: a declared value a node has. It has a key and a type, and it
   inherits or does not.
@@ -206,7 +206,7 @@ Four limits of the wire protocol are what the rest of the document removes.
 ## Authoring surface
 
 Even before the host protocol moves from fixed records (`box`, `layout`,
-`box-style`, `text-style`) to sparse declarations, widget authoring in Zena
+`box-style`, `text-style`) to sparse declarations, view authoring in Zena
 runs into two ergonomic problems when it mirrors the wire records directly.
 
 First, placing layout properties directly on `Box` and `Flow` (`width`,
@@ -313,7 +313,7 @@ soon as styles carry rules:
 - Shallow record spread (`{ ...a, ...b }`) overwrites nested state objects
   wholesale rather than concatenating rules so declarations combine
   property-by-property.
-- Scoped rules matching descendants within a widget's scope need a condition
+- Scoped rules matching descendants within a view's scope need a condition
   per rule and a `scope` reach rather than one flat property bag.
 
 Zena's untagged node-literal grammar ([declarative.md](./declarative.md))
@@ -403,19 +403,19 @@ Stylesheet {
 ```
 
 Structural nesting (`Rule(card) { Rule(title) { ... } }`) stays declarative
-data evaluated across the attached node's subtree (stopping at nested widget
+data evaluated across the attached node's subtree (stopping at nested view
 boundaries). For each lambda passed to `When(...)` or to a style property —
 typed via `ConditionFn = Isolated<Window, (node: StyleNode) => boolean>` and
 `StyleValueFn<T>` so ordinary closures are rejected — the compiler checks
 purity and captures and extracts the function and its pure callees (such as
-`isWide` and `lighten`) into the widget's companion window component. At the
+`isWide` and `lighten`) into the view's companion window component. At the
 call site, the lambda lowers to a `call` record carrying the export index and
 any captured immutable values from the enclosing scope.
 
 Because `StyleNode` is a fixed WIT resource (`borrow<style-node>`) with runtime
 dependency recording in the platform component, no compiler access-analysis or
 body rewriting is needed: `isWide` compiles as an ordinary helper function, and
-widgets written in Rust or other languages implement the exact same WIT
+views written in Rust or other languages implement the exact same WIT
 interface without compiler or macro support. Predicates can express modulo
 (`node.index % 2 == 0`), aspect ratios (`node.width / node.height > 1.5`), and
 comparisons between two live facts (`node.scrollY >= node.scrollRangeY - 500.0`)
@@ -511,7 +511,7 @@ tables that make it so.
 
 ### Defaults
 
-A widget often wants a value of its own that anything above it can replace: a
+A view often wants a value of its own that anything above it can replace: a
 button is blue unless the application has a theme. An ordinary declaration on
 the button's node cannot say that, because it wins over whatever is above. So
 a declaration can be marked as a default, as Sass marks a variable with
@@ -529,8 +529,8 @@ makes the button the theme's colour. Among defaults the nearest wins, so a
 button inside a card that has a default `accent` of its own keeps the
 button's.
 
-This is the default a class gives a field. It belongs to the widget, two
-widgets give the same property different ones, and the widget's parent or
+This is the default a class gives a field. It belongs to the view, two
+views give the same property different ones, and the view's parent or
 anything above can still say otherwise.
 
 CSS has no such priority. A declaration on an element always wins over an
@@ -555,14 +555,14 @@ One of an application's properties has none. Its definition says what it is
 and nothing about what value it has, and a node is responsible for its own
 defaults. There are two reasons.
 
-- The widget that uses a property is the one that knows what it should look
-  like when nobody has said. Two widgets can want different fallbacks for the
+- The view that uses a property is the one that knows what it should look
+  like when nobody has said. Two views can want different fallbacks for the
   same property, and a value in the definition would be a second place to
   look for a default, after the node's own.
 - Nothing is lost. A theme package still says what `accent` is when nobody
-  sets it: its property carries that value in source, and a widget that
+  sets it: its property carries that value in source, and a view that
   mentions the property declares it as a default on its own node. The
-  declaration is part of the widget's template, so it is sent once and shared
+  declaration is part of the view's template, so it is sent once and shared
   by every instance.
 
 ### Where definitions live
@@ -579,7 +579,7 @@ so there is no key without a definition.
 // In the package acme:theme.
 export let accent = property<Color>({inherits: true, default: blue});
 
-// In a widget library that uses the theme.
+// In a view library that uses the theme.
 import { accent } from 'acme:theme';
 
 // Private to this library, because it is not exported.
@@ -653,7 +653,7 @@ interface tokens {
 }
 ```
 
-An application and a widget component that both import `acme:theme/tokens`,
+An application and a view component that both import `acme:theme/tokens`,
 and are given the same instance of it, get handles to the same keys, and each
 passes them to `declare` as `given`. No text names a property anywhere. The
 theme's Zena library wraps the import, so source still reads
@@ -741,8 +741,8 @@ background does not: a card's background is not its children's.
 
 The node above is the parent in the host's tree. Content placed in a slot is
 beneath the node that holds the slot, so a label placed in a button takes the
-button's text colour, and neither widget knows about the other. Inheritance
-crosses from one widget to the next and from one component to the next, which
+button's text colour, and neither view knows about the other. Inheritance
+crosses from one view to the next and from one component to the next, which
 a rule does not.
 
 Sparse declarations need this as soon as they exist. Today every text node
@@ -753,7 +753,7 @@ its size needs a size from somewhere, and the node above is the useful place.
 **A theme is a set of inheriting properties.** A theme package defines
 `surface`, `ink` and `accent` as colours that inherit, with defaults that are
 its default style. An application gives them other values at its
-root, and a widget uses them without knowing what they are:
+root, and a view uses them without knowing what they are:
 
 ```
 surface: #16181d, ink: #e8eaf0       on the root, when flag(dark)
@@ -763,7 +763,7 @@ background: use(accent)              in a button's template
 
 Three things follow from the values being in the host.
 
-- **Switching theme calls no widget.** `dark` is a fact the application sets
+- **Switching theme calls no view.** `dark` is a fact the application sets
   on its root, so a switch is one hole write there. The host works out the
   styles that use the changed properties again and draws a frame. A host fact
   for the system's light or dark setting would make a switch that follows the
@@ -771,8 +771,8 @@ Three things follow from the values being in the host.
 - **A part of a window can have its own theme.** A dark sidebar in a light
   window declares the properties again on its own root, and everything in it
   follows.
-- **A template stays shared.** A widget's template is sent once and used by
-  every instance. If a widget read the theme and sent the colours themselves,
+- **A template stays shared.** A view's template is sent once and used by
+  every instance. If a view read the theme and sent the colours themselves,
   two instances under different themes would need two templates.
 
 **What a change costs.** The host works out a node's values from the rules
@@ -911,7 +911,7 @@ node's style out in one pass.
 ### Facts from a node above
 
 A grid changes its columns with the width of the panel it is in, and the panel
-is another widget's. A fact does not inherit, so the panel offers its width as
+is another view's. A fact does not inherit, so the panel offers its width as
 a property that does:
 
 ```
@@ -930,8 +930,8 @@ piece of text, and code can set, read or test a property or a fact only if it
 holds the key.
 
 - **Inside a component** a key is private unless the library that made it
-  exports it. A widget's tags for its own nodes are keys nothing else holds.
-  A key a widget's library exports is one other widgets can use on purpose:
+  exports it. A view's tags for its own nodes are keys nothing else holds.
+  A key a view's library exports is one other views can use on purpose:
   a list exports `selected`, sets it on the rows it places, and a row's own
   rules test it.
 - **Between components** a key is shared by handing over a handle to it. The
@@ -960,9 +960,9 @@ CSS's names for classes and custom properties are text that anyone can
 write, so two libraries can pick the same name without knowing, and custom
 properties are given prefixes by convention to avoid it. That matters wherever
 one party's key meets another party's nodes: in a property that inherits into
-other widgets, and in a rule that applies to a child widget's node. A symbol
+other views, and in a rule that applies to a child view's node. A symbol
 removes the problem there, and costs nothing where a rule only tests the
-facts of its own widget's nodes.
+facts of its own view's nodes.
 
 A key is therefore a capability in both places. Inside a component it is a
 variable that a library exports or does not. Between components it is a
@@ -1035,7 +1035,7 @@ Interactive states (`hovered`, `focused`, `pressed`), layout sizes, scroll
 positions, slot `index`, and facts written through dynamic holes change
 afterwards. So the platform component evaluates a condition in two stages:
 
-1. When nodes are attached in a rule's scope (stopping at nested widget
+1. When nodes are attached in a rule's scope (stopping at nested view
    boundaries), the platform component evaluates the part of each condition
    that reads only fixed facts, producing the candidate rules that can apply to
    each node. When a subtree comes from a reusable static template fragment,
@@ -1047,7 +1047,7 @@ afterwards. So the platform component evaluates a condition in two stages:
 The first stage runs once per static fragment or node attachment, whatever the
 number of instances on screen, and never re-runs when the pointer moves or the
 window changes size. The platform component's condition evaluator is shared by
-all apps and widgets regardless of guest language.
+all apps and views regardless of guest language.
 
 ### Evaluation
 
@@ -1138,7 +1138,7 @@ enum reach {
   /// The node the rules are attached to, and no other.
   node,
   /// The subtree rooted at that node, stopping at the interior boundary of
-  /// any nested widget.
+  /// any nested view.
   scope,
 }
 
@@ -1155,45 +1155,45 @@ record node-def {
 ```
 
 A node carries its rules directly. Whether a node was created from a single
-template, from several composed templates, or through a widget-independent node
+template, from several composed templates, or through a view-independent node
 API, the scope rule is the same: rules with reach `scope` attached to a node
 apply throughout that node's subtree and stop at the lower boundary of any
-nested widget. Only inheriting properties cross widget boundaries.
+nested view. Only inheriting properties cross view boundaries.
 
-**Subtree and widget boundaries.** A widget owns the nodes it places (whether
+**Subtree and view boundaries.** A view owns the nodes it places (whether
 from its root template, composed sub-templates, or direct node calls),
-including the outer node of each child widget it instantiates or passes into a
-slot. It does not reach into a child widget's interior: that interior belongs
-to the child widget's scope.
+including the outer node of each child view it instantiates or passes into a
+slot. It does not reach into a child view's interior: that interior belongs
+to the child view's scope.
 
 So rules a page attaches to its own node, with the reach `scope`, apply to the
 page's boxes and text, to the node of a card the page uses, and to the node of
 a label the page put in that card. They do not apply to the title the card
-draws for itself. A scope never reaches into a widget's interior from outside.
+draws for itself. A scope never reaches into a view's interior from outside.
 This is where shadow DOM draws the line: a stylesheet applies to the elements
 of its own tree, the host elements of the components in it included, and to
 nothing inside those components.
 
-**A widget's own node** is the widest place it can attach rules, and they
+**A view's own node** is the widest place it can attach rules, and they
 then reach its whole interior. That is the nearest thing here to a shadow
-root. It is not a separate object, because a widget's node is both the box its
+root. It is not a separate object, because a view's node is both the box its
 parent placed and the root of its interior. Rules attached to a node inside
 the interior reach less, so a toolbar's rules do not apply to the rest of its
-widget.
+view.
 
-**A child widget's node is in two scopes.** The child's own rules apply to it,
+**A child view's node is in two scopes.** The child's own rules apply to it,
 as the root of the child's interior. The parent's rules apply to it, as a node
 the parent placed. That is how a parent says how a child sits in its layout:
 whether it grows, how it is aligned, the room around it. The parent can set
 facts of its own on that node, as a page puts a class on a custom element, and
 its conditions can test those and any fact the child set under a key the
 parent holds. Where both give the same property a value, the parent's wins, as
-it does in CSS, so what a widget says about its own node is a default.
+it does in CSS, so what a view says about its own node is a default.
 
 **Why a scope stops at an interior.**
-[Where each one stops](./zenafx-widget-authoring.md#where-each-one-stops)
-gives the reason: a widget's interior is not something another widget should
-depend on, and a widget cannot read the content it is given. What should cross
+[Where each one stops](./zenafx-view-authoring.md#where-each-one-stops)
+gives the reason: a view's interior is not something another view should
+depend on, and a view cannot read the content it is given. What should cross
 that edge, a text colour or a theme, crosses by
 [Inheritance](#inheritance).
 
@@ -1208,7 +1208,7 @@ pressed border combine, which whole-record state styles cannot do. The order is:
 2. within one rule set, the rules in the order they are listed
 3. a rule set with the reach `node` after every scope's rules, as an inline
    style comes last in CSS
-4. on a child widget's node, the parent's rules after the child's
+4. on a child view's node, the parent's rules after the child's
 
 There is no specificity to compute. Two rules are told apart by where they are
 attached and where they are listed.
@@ -1222,7 +1222,7 @@ same thing as ordinary ones, with a condition.
 ### What the host is sent
 
 Rules are attached to nodes, and a template is how a component describes
-nodes: it is sent once, and each instance of a widget is a copy of the nodes
+nodes: it is sent once, and each instance of a view is a copy of the nodes
 it describes. So a template is where rule sets are written down, each on the
 node that carries it, and every instance has them on its own nodes. The
 conditions those rules name are in one list beside the template's nodes.
@@ -1234,21 +1234,21 @@ node in a scope are outside the template, and are tested when they are
 rendered:
 
 - A dynamic child binding (such as a `repeat` list or conditional branch)
-  renders nested `@ui` templates into a slot. Those nodes belong to the widget
+  renders nested `@ui` templates into a slot. Those nodes belong to the view
   that rendered them. The host keeps the answer for each pair of a rule set and
   a child template.
-- A child widget's node has the facts the child's template fixed and the ones
+- A child view's node has the facts the child's template fixed and the ones
   the parent set on it.
 
 ### Holes
 
 A binding (written `hole` in the current WIT record) is a place in a template
 that is filled in for each instance and can be filled in again later.
-[Rules for templates and bindings](./zenafx-widget-authoring.md#rules-for-templates-and-bindings)
+[Rules for templates and bindings](./zenafx-view-authoring.md#rules-for-templates-and-bindings)
 has two kinds, and they reach the host in different ways.
 
-- **A child hole** is a place where nodes go: a child widget, the items of a
-  loop, a branch of a condition. In the interface it is a slot. The widget
+- **A child hole** is a place where nodes go: a child view, the items of a
+  loop, a branch of a condition. In the interface it is a slot. The view
   asks the host for a number of nodes in the slot, with `content`, and renders
   a template into each, with `render`. A text node arrives this way, as part
   of whatever template is rendered there.
@@ -1284,23 +1284,23 @@ export let cardStyles = [
 This is a sketch. `card`, `title`, `hovered` and `accent` are keys, which are
 ordinary values, and `rule`, `all` and `within` are ordinary functions that
 build the records. A stylesheet is an ordinary value that a library exports
-and another imports. [Selectors as data](./zenafx-widget-authoring.md#selectors-as-data)
+and another imports. [Selectors as data](./zenafx-view-authoring.md#selectors-as-data)
 proposes a pattern syntax for the same thing, which could be added over these
 functions and is not needed for them.
 
-A widget that tags a box `card` and a text node `title` attaches the
+A view that tags a box `card` and a text node `title` attaches the
 stylesheet to its node and gets the card's style without being a `Card`
-widget. It can do so only if it holds the keys, so a stylesheet's tags are
+view. It can do so only if it holds the keys, so a stylesheet's tags are
 shared on purpose: exported from the library that owns the stylesheet. In the
 terms of
-[What a predicate matches on](./zenafx-widget-authoring.md#what-a-predicate-matches-on),
-a rule on a widget class's own tag is like naming a class, and a rule on an
+[What a predicate matches on](./zenafx-view-authoring.md#what-a-predicate-matches-on),
+a rule on a view class's own tag is like naming a class, and a rule on an
 exported tag is like naming an interface: any node can opt in.
 
 The platform component is sent a stylesheet once, independently of any
 template, and gets an ID that any node across the app can attach. There is no
 structural coupling between a stylesheet and a template: a stylesheet applies
-to the subtree rooted at the node it is attached to, stopping at nested widget
+to the subtree rooted at the node it is attached to, stopping at nested view
 boundaries. When a subtree happens to come from a reusable static template
 fragment, the platform component caches the Stage-1 static-tag matches per
 `(stylesheet, fragment)` pair purely as an internal optimization.
@@ -1310,9 +1310,9 @@ Zena library defined, given the same records and handles to the same keys.
 
 Two things a stylesheet cannot do, both for reasons already given.
 
-- **Reach into another widget.** A card cannot style the content placed in it
+- **Reach into another view.** A card cannot style the content placed in it
   beyond the nodes it placed itself, and an application cannot restyle the
-  inside of a widget it uses. A widget offers what it wants restyled as
+  inside of a view it uses. A view offers what it wants restyled as
   properties.
 - **Count the children of a slot.** "Every second row" depends on which row a
   node is in. The host writes an `index` number fact on each child of a slot;
@@ -1349,7 +1349,7 @@ their inputs are known.
   too. An application that declares `accent` on its root declares
   `accent-soft` beside it, computed by the same code at the same moment. Most
   values derived from a theme are derived once, where the theme is set.
-- A widget that needs its own function of a value it only inherits is the case
+- A view that needs its own function of a value it only inherits is the case
   left over. The value is known in the host, on the window's thread, and the
   component runs on another thread that the window's thread never waits for.
   So the host cannot call a function in the component's instance. The
@@ -1358,7 +1358,7 @@ their inputs are known.
 
 **Structural attachment is data; dynamic predicates can be compiled window
 functions.** The first stage of a condition — matching fixed tags, `under`,
-`within`, and widget scope boundaries — is declarative data so the platform
+`within`, and view scope boundaries — is declarative data so the platform
 component resolves it without calling guest code. The second stage can use
 either the small declarative tests (`flag`, `range`) or a pure function
 compiled into a window component reading `borrow<style-node>`
@@ -1372,8 +1372,8 @@ a frame — a function over style values, a dynamic condition predicate, or a
 layout algorithm — is a component of its own that the platform component runs
 on the window's thread.
 
-It is apart from the app or widget component because the window's thread never
-waits for widget threads, which
+It is apart from the app or view component because the window's thread never
+waits for view threads, which
 [Alternatives considered](#alternatives-considered) goes into. Four rules
 follow from where it runs.
 
@@ -1398,10 +1398,10 @@ follow from where it runs.
 
 ### The flow of a value
 
-1. A widget component writes a value into the platform component (statically on
+1. A view component writes a value into the platform component (statically on
    a node or dynamically through a hole).
 2. The platform component keeps the value on the node. If its property
-   inherits, every node beneath can read it (crossing widget boundaries).
+   inherits, every node beneath can read it (crossing view boundaries).
 3. A declaration or condition on some node reads it, with `use` or via
    `node.use(key)` inside a window-component function.
 4. The platform component resolves all properties — built-in and custom,
@@ -1415,7 +1415,7 @@ follow from where it runs.
    declarations and predicates subscribed to that key, hitting its memoization
    trie across nodes with equal inputs.
 
-The widget component runs in step 1 and in no later step.
+The view component runs in step 1 and in no later step.
 
 ### Calling a function from a declaration or condition
 
@@ -1444,24 +1444,24 @@ function over `StyleNode`:
 `background: (node) => lighten(node.use(accent), 0.2)` or
 `When((node) => node.hovered && !node.fact(disabled))`. The compiler verifies
 purity and captures, extracts the function and its pure callees into the
-widget's window component, and emits the `call` record above
+view's window component, and emits the `call` record above
 ([isolated-functions.md](./isolated-functions.md#type-representation)). A color
 library exports one pure `lighten(color, amount)` function, which runs in the
-widget component on constant colors and in the window component when called
+view component on constant colors and in the window component when called
 inside a `(node) => ...` style function. Non-Zena guests implement the same
 `window-component` WIT world directly without any compiler plugin or macro.
 
 ### What is not designed
 
-- **How a window component reaches the platform component.** A widget names the
-  ones it uses, and two widgets that name the same one share an instance. Where
+- **How a window component reaches the platform component.** A view names the
+  ones it uses, and two views that name the same one share an instance. Where
   the bytes come from is the question
   [zenafx-navigation-and-assets.md](./zenafx-navigation-and-assets.md) asks of
   every asset.
 - **Packaging compiler-generated window components.**
   [isolated-functions.md](./isolated-functions.md) designs how the compiler
   extracts pure style functions and predicates into a window component; whether
-  those bytes ship as a sidecar component or bundled inside the widget
+  those bytes ship as a sidecar component or bundled inside the view
   component is still open.
 - **The cost of a call** from the platform component into a window component on
   its own thread, including `borrow<style-node>` getter reads on cache misses.
@@ -1470,7 +1470,7 @@ inside a `(node) => ...` style function. Non-Zena guests implement the same
 
 ## What the platform component keeps
 
-A window can hold a thousand instances of one widget, each mentioning the same
+A window can hold a thousand instances of one view, each mentioning the same
 properties and carrying the same rules. A further instance should cost a few
 table lookups and no new copy of anything that is the same as before. Five
 tables (plus the Stage-2 predicate subscription/memoization tables under
@@ -1685,7 +1685,7 @@ one of an application's own.
 - **Keys that are text.** A tag or a property named by a string that anyone
   can write, as a CSS class or custom property is. It needs no declaration of
   keys and reads well in a debugger. Two libraries can then pick the same name
-  without knowing, a widget's tags are open to anything that can guess them,
+  without knowing, a view's tags are open to anything that can guess them,
   and the host compares strings or interns them.
 - **A fixed list of properties, with inheritance fixed by the interface.** One
   variant case for each built-in property, a short list of the ones that
@@ -1696,11 +1696,11 @@ one of an application's own.
   would never be without a value. But the value would be part of the
   definition, so two versions of a package with different defaults would
   define two properties or need something to choose between them, and a
-  widget could not have a default of its own. Default declarations give the
+  view could not have a default of its own. Default declarations give the
   same fallback and belong to the node.
 - **A set of definitions on each node, inherited down the tree**, as values
   are. Two definitions that differ could then live in different parts of a
-  window. What a widget's rules mean would depend on where the widget is
+  window. What a view's rules mean would depend on where the view is
   placed, so a template could not be checked once when it arrives, and content
   moved to another place would have to be checked again. With one definition
   for each key there is nothing left for a place in the tree to decide, and
@@ -1712,11 +1712,11 @@ one of an application's own.
   key public to anything that can spell it. And two components can then give
   the host two definitions for one name, so the host needs a rule: refuse the
   second, or treat definitions that differ as different properties.
-- **A widget's default written with the inherited value.** CSS is gaining
+- **A view's default written with the inherited value.** CSS is gaining
   `inherit()`, which reads the value a property has on the parent, so a
-  widget can declare `accent` as the inherited `accent` or else blue. The
+  view can declare `accent` as the inherited `accent` or else blue. The
   declaration is an ordinary one, so the blue it settles on is then what
-  everything beneath the widget inherits. A button placed in a card that did
+  everything beneath the view inherits. A button placed in a card that did
   this takes the card's fallback and never reaches its own, though neither
   meant to theme the other. A default priority keeps the two apart: any
   ordinary declaration wins over any default, and among defaults the nearest
@@ -1730,15 +1730,15 @@ one of an application's own.
   the first stage and send each rule with the nodes it applies to. The host
   would hold no tags. Each language would need the library, a stylesheet could
   not be attached by a component in another language without it, and the
-  parent's rules for a child widget's node would have to be matched by the
+  parent's rules for a child view's node would have to be matched by the
   parent with facts the child set, which it cannot read.
-- **Rules that reach into other widgets' interiors.** This is a stylesheet on
+- **Rules that reach into other views' interiors.** This is a stylesheet on
   a document in CSS, before shadow DOM. An application could restyle the
-  inside of a widget it did not write. With keys that are symbols a rule could
-  only match what the widget exported, so it would be less open than it is in
-  CSS. It still makes two scopes' rules apply deep inside a widget, and every
+  inside of a view it did not write. With keys that are symbols a rule could
+  only match what the view exported, so it would be less open than it is in
+  CSS. It still makes two scopes' rules apply deep inside a view, and every
   render would be tested against the rules of every scope above it. Properties
-  that inherit are how an application reaches a widget's inside here.
+  that inherit are how an application reaches a view's inside here.
 - **The component on the window's thread.** A window has two threads today.
   The window's thread runs the operating system's event loop, finds what the
   pointer is over, lays out, paints and presents. The component's thread runs
@@ -1776,12 +1776,12 @@ one of an application's own.
   host is sent their results. The one thing they cannot do, a function of a
   value known only in the host, is a function of that same language run by
   the host.
-- **Opaque selector functions supplied by the widget component.** The platform
-  component would call a function in the widget's instance with a navigable
+- **Opaque selector functions supplied by the view component.** The platform
+  component would call a function in the view's instance with a navigable
   node handle to ask whether a node matches. The platform cannot tell what such
   a function reads, so it would have to call it again after any change nearby.
   A function that walks the tree would read content that belongs to other
-  widgets, and a busy widget component would hold up hover feedback. Stage-2
+  views, and a busy view component would hold up hover feedback. Stage-2
   predicates in a window component
   ([isolated-functions.md](./isolated-functions.md)) avoid all three: the
   function runs on the window thread, receives a `borrow<style-node>` resource
@@ -1809,11 +1809,11 @@ one of an application's own.
   state usually changes several properties at once, so the condition would be
   repeated for each. A rule holds the declarations and names the condition
   once.
-- **The component resolves the theme.** Each widget would read the theme when
+- **The component resolves the theme.** Each view would read the theme when
   it builds its template and send the colours themselves. A switch of theme
   would then send every template again or write a hole for every instance, in
   every component, and each component would have to be told. Two instances of
-  a widget under different themes could not share a template.
+  a view under different themes could not share a template.
 
 ## Changes to what exists
 
@@ -1852,9 +1852,9 @@ In the order they could be made, each working without the next:
 - **The parent's rules on a child's node.** They can set any property there,
   as in CSS, and win over the child's own. Whether a child should be able to
   keep some properties of its own node from its parent is open.
-- **Order between a stylesheet and a widget's own rules.** Both can be attached
+- **Order between a stylesheet and a view's own rules.** Both can be attached
   to the same node with the reach `scope`. Which comes later decides which
-  wins, and [Open questions](./zenafx-widget-authoring.md#open-questions) in
+  wins, and [Open questions](./zenafx-view-authoring.md#open-questions) in
   the authoring document asks the same of stylesheets attached at different
   depths.
 - **Turning the focus and editing off by a condition.** A disabled button

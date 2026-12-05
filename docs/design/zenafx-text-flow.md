@@ -157,7 +157,7 @@ CSS allows more. A `<div>` can hold loose text beside a `<p>`, and a `<span>`
 can hold a `<div>`. The engine makes that work by adding boxes the document
 does not have, around a stretch of loose text, and by cutting an inline
 element in two where a block appears inside it. This document leaves both out
-of the host. A tree here is always made by code, a widget or an importer for a
+of the host. A tree here is always made by code, a view or an importer for a
 document format, and that code can make the container the loose text needs.
 
 ## Inline nodes
@@ -301,7 +301,7 @@ layout.
   from flow to a column, under a condition.
 - **A paragraph as a kind of node.** What a paragraph needs from the host is
   what any flow container has. A paragraph, a heading and a list item differ
-  in role and in style, which belong to the widgets that make them.
+  in role and in style, which belong to the views that make them.
 - **Collapsing white space as HTML does.** It serves a source format written
   by hand. An importer for such a format can do it before it writes a run.
 

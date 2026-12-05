@@ -1,7 +1,7 @@
-//! The widget-tree application component, loaded and rendered with no
+//! The view-tree application component, loaded and rendered with no
 //! window.
 //!
-//! `examples/zenafx/widgets/` is one component holding three widget
+//! `examples/zenafx/widgets/` is one component holding three view
 //! classes. It hands the host a tree when it starts, and these assertions
 //! are made against what the host solves and paints from that tree: the
 //! host primitives do not know or care which side of the canonical ABI
@@ -104,7 +104,7 @@ fn the_first_frame_is_complete() {
 /// No clips, and one quad or glyph run per node that draws: the page, three
 /// cards and three wells; three titles and four labels.
 ///
-/// Clips are what the host puts round an embedded component. Widgets in one
+/// Clips are what the host puts round an embedded component. Views in one
 /// component need none, so there are none.
 #[test]
 fn the_tree_paints_every_node_once_and_clips_nothing() {
@@ -249,7 +249,7 @@ fn the_stack_of_cards_is_centred() {
 }
 
 #[test]
-fn the_widget_tree_rasterizes() {
+fn the_view_tree_rasterizes() {
     let mut app = widgets();
     let commands = app.frame(frame_at(WIDTH, HEIGHT));
     let mut painter = Painter::new(WIDTH as u16, HEIGHT as u16);

@@ -13,9 +13,9 @@
  *     into the element tree and dynamic/reactive properties marked via
  *     `.bind(propName)`. Patched per-instance in Phase 2 through
  *     `Element.patch(inst, preOrderNodeIdx)` using the element's real setters.
- *   - Child component / widget class (e.g. `Counter`, `Button`, `Card`): any
+ *   - Child component / view class (e.g. `Counter`, `Button`, `Card`): any
  *     other class. Occupies a placeholder `tag.slot()` in Phase 1, is
- *     constructed with `new WidgetClass(args...)` in Phase 2, has its named
+ *     constructed with `new ViewClass(args...)` in Phase 2, has its named
  *     properties set directly (or reactively via `inst.react(...)`), projects
  *     its children via `inst.project(w, [...])`, and mounts via
  *     `inst.setSlotChild(preSlotIdx, w)`.
@@ -630,7 +630,7 @@ function hasPureValueConstructor(ctx: CheckerContext, callee: Identifier, cls: C
 /**
  * Synthesizes Phase 1 (call-site-cached template construction) and Phase 2
  * (per-instance instantiation, one-shot setters, reactive thunks, child
- * widgets, and projected children) for a single `@ui` expression.
+ * views, and projected children) for a single `@ui` expression.
  */
 final class UiSynthesizer {
   ctx: CheckerContext;
@@ -863,20 +863,20 @@ final class UiSynthesizer {
         if (isHostElementClass(cls)) {
           return this.#compileHostElement(type as Identifier, cls, typeArguments, args, properties, children, loc);
         }
-        // Root is a Widget: wrap in `tag.wrapSlot()`.
+        // Root is a View: wrap in `tag.wrapSlot()`.
         let wrapCall = this.#methodCall(this.#tagRef(), "wrapSlot", new GrowableArray<Expression>(), loc);
         let rootSym = this.#declareLocal(this.templateStmts, "__ui_n", wrapCall, loc);
         this.#nodeCounter += 2; // root container + its child slot
         let slotIdx = this.#slotCounter;
         this.#slotCounter += 1;
-        this.#compileWidgetIntoSlot(slotIdx, type as Identifier, cls, typeArguments, args, properties, children, loc);
+        this.#compileViewIntoSlot(slotIdx, type as Identifier, cls, typeArguments, args, properties, children, loc);
         return rootSym;
       }
       case CallExpression {callee, typeArguments, args, loc}: {
         let cls = resolveClassFromExpr(this.ctx, callee);
         if (cls == null) {
           this.ctx.error(
-            "Expected a node or widget class after '@ui'.",
+            "Expected a node or view class after '@ui'.",
             DiagnosticCode.TypeMismatch,
             callee.loc
           );
@@ -892,7 +892,7 @@ final class UiSynthesizer {
         this.#nodeCounter += 2;
         let slotIdx = this.#slotCounter;
         this.#slotCounter += 1;
-        this.#compileWidgetIntoSlot(slotIdx, callee as Identifier, cls, typeArguments, args, emptyProps, emptyChildren, loc);
+        this.#compileViewIntoSlot(slotIdx, callee as Identifier, cls, typeArguments, args, emptyProps, emptyChildren, loc);
         return rootSym;
       }
       case _: {
@@ -1085,14 +1085,14 @@ final class UiSynthesizer {
           }
         } else {
           let slotIdx = this.#emitPlaceholderSlot(parentSym, loc);
-          this.#compileWidgetIntoSlot(slotIdx, type as Identifier, cls, typeArguments, args, properties, children, loc);
+          this.#compileViewIntoSlot(slotIdx, type as Identifier, cls, typeArguments, args, properties, children, loc);
         }
       }
       case CallExpression {callee, typeArguments, args, loc}: {
         let cls = resolveClassFromExpr(this.ctx, callee);
         if (cls == null) {
           this.ctx.error(
-            "Expected a node or widget class in '@ui' child position; wrap dynamic expressions in '$(...)'.",
+            "Expected a node or view class in '@ui' child position; wrap dynamic expressions in '$(...)'.",
             DiagnosticCode.TypeMismatch,
             loc
           );
@@ -1107,7 +1107,7 @@ final class UiSynthesizer {
           }
         } else {
           let slotIdx = this.#emitPlaceholderSlot(parentSym, loc);
-          this.#compileWidgetIntoSlot(slotIdx, callee as Identifier, cls, typeArguments, args, emptyProps, emptyChildren, loc);
+          this.#compileViewIntoSlot(slotIdx, callee as Identifier, cls, typeArguments, args, emptyProps, emptyChildren, loc);
         }
       }
       case BindingExpression {expression, loc}: {
@@ -1137,7 +1137,7 @@ final class UiSynthesizer {
     }
   }
 
-  #compileWidgetExpr(
+  #compileViewExpr(
     typeIdent: Identifier,
     cls: ClassType,
     typeArguments: GrowableArray<TypeAnnotation> | null,
@@ -1165,21 +1165,21 @@ final class UiSynthesizer {
       }
     }
 
-    let newWidget = this.#newExpr(typeIdent, classSym, typeArguments, ctorArgs, loc);
-    let widgetSym = this.#declareLocal(this.instanceStmts, "__ui_w", newWidget, loc);
+    let newView = this.#newExpr(typeIdent, classSym, typeArguments, ctorArgs, loc);
+    let viewSym = this.#declareLocal(this.instanceStmts, "__ui_w", newView, loc);
 
     for (let prop in properties) {
       match (prop) {
         case PropertyAssignment {name, value, loc as propLoc}: {
           if (value is BindingExpression) {
-            this.#emitReactAssign(widgetSym, name.name, value.expression, propLoc);
+            this.#emitReactAssign(viewSym, name.name, value.expression, propLoc);
           } else {
-            this.#emitAssign(this.instanceStmts, widgetSym, name.name, value, propLoc);
+            this.#emitAssign(this.instanceStmts, viewSym, name.name, value, propLoc);
           }
         }
         case SpreadElement {loc as spreadLoc}: {
           this.ctx.error(
-            "Spread properties are not yet supported on widgets in '@ui'.",
+            "Spread properties are not yet supported on views in '@ui'.",
             DiagnosticCode.TypeMismatch,
             spreadLoc
           );
@@ -1201,16 +1201,16 @@ final class UiSynthesizer {
         this.#setParent(el, arr);
       }
       let projArgs = new GrowableArray<Expression>();
-      projArgs.push(this.#cloneSymIdent(widgetSym.name, widgetSym, null));
+      projArgs.push(this.#cloneSymIdent(viewSym.name, viewSym, null));
       projArgs.push(arr);
       let projCall = this.#methodCall(this.#instRef(), "project", projArgs, loc);
       this.#emitStmt(this.instanceStmts, projCall, loc);
     }
 
-    return widgetSym;
+    return viewSym;
   }
 
-  #compileWidgetIntoSlot(
+  #compileViewIntoSlot(
     slotIdx: i32,
     typeIdent: Identifier,
     cls: ClassType,
@@ -1220,13 +1220,13 @@ final class UiSynthesizer {
     children: GrowableArray<Expression>,
     loc: SourceLocation | null
   ): void {
-    let widgetSym = this.#compileWidgetExpr(typeIdent, cls, typeArguments, args, properties, children, loc);
-    if (widgetSym == null) {
+    let viewSym = this.#compileViewExpr(typeIdent, cls, typeArguments, args, properties, children, loc);
+    if (viewSym == null) {
       return;
     }
     let setArgs = new GrowableArray<Expression>();
     setArgs.push(this.#intLit(slotIdx, loc));
-    setArgs.push(this.#cloneSymIdent(widgetSym.name, widgetSym, null));
+    setArgs.push(this.#cloneSymIdent(viewSym.name, viewSym, null));
     let call = this.#methodCall(this.#instRef(), "setSlotChild", setArgs, loc);
     this.#emitStmt(this.instanceStmts, call, loc);
   }
@@ -1246,7 +1246,7 @@ final class UiSynthesizer {
         if (isHostElementClass(cls)) {
           return this.#wrapAsNestedUi(child, loc);
         }
-        let wSym = this.#compileWidgetExpr(type as Identifier, cls, typeArguments, args, properties, children, loc);
+        let wSym = this.#compileViewExpr(type as Identifier, cls, typeArguments, args, properties, children, loc);
         if (wSym == null) { return null; }
         return this.#cloneSymIdent(wSym.name, wSym, loc);
       }
@@ -1254,7 +1254,7 @@ final class UiSynthesizer {
         let cls = resolveClassFromExpr(this.ctx, callee);
         if (cls == null) {
           this.ctx.error(
-            "Expected a node or widget class in projected child; wrap dynamic expressions in '$(...)'.",
+            "Expected a node or view class in projected child; wrap dynamic expressions in '$(...)'.",
             DiagnosticCode.TypeMismatch,
             loc
           );
@@ -1263,7 +1263,7 @@ final class UiSynthesizer {
         if (isHostElementClass(cls)) {
           return this.#wrapAsNestedUi(child, loc);
         }
-        let wSym = this.#compileWidgetExpr(
+        let wSym = this.#compileViewExpr(
           callee as Identifier, cls, typeArguments, args,
           new GrowableArray<Node>(), new GrowableArray<Expression>(), loc
         );

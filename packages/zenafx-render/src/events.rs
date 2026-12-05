@@ -7,7 +7,7 @@
 //! loader then makes them, writing one event to a listener's stream per
 //! [`Call`].
 //!
-//! "Events: input, and what a widget reports" in `docs/design/zenafx-ui.md`.
+//! "Events: input, and what a view reports" in `docs/design/zenafx-ui.md`.
 
 #[cfg(feature = "wasmtime")]
 use wasmtime::component::{ComponentType, Lift, Lower};

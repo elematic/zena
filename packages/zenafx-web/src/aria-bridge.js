@@ -3,7 +3,7 @@
  *
  * Projects a lightweight hidden ARIA DOM synchronized from `RenderEngine`
  * semantic snapshots (`engine.inspectA11y()`) so browser screen readers and
- * keyboard users can inspect and activate widgets rendered on `<canvas>`, and
+ * keyboard users can inspect and activate views rendered on `<canvas>`, and
  * forwards DOM `click`, `focus`, and `input` actions back to
  * `ZenaFxComponentRunner`.
  */
