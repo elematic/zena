@@ -1,0 +1,270 @@
+/**
+ * `ZFX;` APC wire protocol parser/formatter and streaming UTF-8 decoder for
+ * `zenafx-terminal`.
+ *
+ * Frame syntax (see `docs/design/zenafx-terminal.md`):
+ *   ESC _ ZFX;<key=value,key=value>[;<base64-payload>] ESC \
+ */
+
+import {HashMap} from 'zena:collections';
+import {StringBuilder} from 'zena:core';
+import {base64} from 'zena:encoding';
+
+function makeEsc() {
+  let sb = new StringBuilder(1);
+  sb.appendByte(27);
+  return sb.toString();
+}
+
+let ESC = makeEsc();
+
+/** Parsed `ZFX;` APC frame. */
+export final class ApcFrame {
+  action: String;
+  params: HashMap<String, String>;
+  payload: String;
+
+  new(this.action, this.params, this.payload);
+
+  param(key: String, fallback: String = ''): String {
+    return this.params.get(key) ?? fallback;
+  }
+
+  hasParam(key: String): boolean {
+    return this.params.has(key);
+  }
+
+  intParam(key: String, fallback: i32 = 0): i32 {
+    if (let (true, raw) = this.params.get(key)) {
+      return parseAsciiInt(raw, fallback);
+    }
+    return fallback;
+  }
+}
+
+export function parseAsciiInt(raw: String, fallback: i32): i32 {
+  if (raw.length == 0) {
+    return fallback;
+  }
+  var value = 0;
+  var i = 0;
+  while (i < raw.length) {
+    let b = raw.getByteAt(i);
+    if (b < 48 || b > 57) {
+      return fallback;
+    }
+    value = value * 10 + (b - 48);
+    i += 1;
+  }
+  return value;
+}
+
+/**
+ * Parse the body of an APC sequence (after stripping `ESC _` and `ESC \`).
+ * Returns `null` if the APC does not begin with `ZFX;`.
+ */
+export function parseZfxApc(raw: String): ApcFrame | null {
+  if (raw.length < 4 || raw.sliceBytes(0, 4) != 'ZFX;') {
+    return null;
+  }
+  let rest = raw.sliceBytes(4, raw.length);
+  var semi = -1;
+  var i = 0;
+  while (i < rest.length) {
+    if (rest.getByteAt(i) == 59) {
+      semi = i;
+      break;
+    }
+    i += 1;
+  }
+  let header = if (semi >= 0) rest.sliceBytes(0, semi) else rest;
+  let payload = if (semi >= 0 && semi + 1 <= rest.length) {
+    rest.sliceBytes(semi + 1, rest.length);
+  } else {
+    '';
+  };
+
+  let params = new HashMap<String, String>();
+  var start = 0;
+  var idx = 0;
+  while (idx <= header.length) {
+    let atEnd = idx == header.length;
+    let isComma = !atEnd && header.getByteAt(idx) == 44;
+    if (atEnd || isComma) {
+      if (idx > start) {
+        let entry = header.sliceBytes(start, idx);
+        var eq = -1;
+        var k = 0;
+        while (k < entry.length) {
+          if (entry.getByteAt(k) == 61) {
+            eq = k;
+            break;
+          }
+          k += 1;
+        }
+        if (eq > 0) {
+          let key = entry.sliceBytes(0, eq);
+          let val = entry.sliceBytes(eq + 1, entry.length);
+          params[key] = val;
+        }
+      }
+      start = idx + 1;
+    }
+    idx += 1;
+  }
+
+  let action = params.get('a') ?? '';
+  if (action.length == 0) {
+    return null;
+  }
+  return new ApcFrame(action, params, payload);
+}
+
+/** Format an APC reply frame (`ESC _ ZFX;<header>[;<payload>] ESC \`). */
+export function formatZfxApc(header: String, payload: String = ''): String {
+  if (payload.length > 0) {
+    return `${ESC}_ZFX;${header};${payload}${ESC}\\`;
+  }
+  return `${ESC}_ZFX;${header}${ESC}\\`;
+}
+
+/** Encode arbitrary bytes as standard RFC 4648 base64. */
+export function encodeBytesBase64(bytes: FixedArray<u8>): String {
+  return base64.encode(bytes);
+}
+
+/** Encode a UTF-8 string as standard RFC 4648 base64. */
+export function encodeTextBase64(text: String): String {
+  return base64.encode(text.toBytes());
+}
+
+/** Decode base64 text to bytes, stripping any embedded ASCII whitespace. */
+export function decodeBytesBase64(text: String): FixedArray<u8> | null {
+  let clean = stripAsciiWhitespace(text);
+  if (clean.length == 0) {
+    return new FixedArray<u8>(0, 0 as u8);
+  }
+  try {
+    return base64.decode(clean);
+  } catch (e) {
+    return null;
+  }
+}
+
+/** Decode base64 text to a UTF-8 string, or return `fallback` on invalid input. */
+export function decodeTextBase64(text: String, fallback: String = ''): String {
+  let bytes = decodeBytesBase64(text);
+  if (bytes == null) {
+    return fallback;
+  }
+  return bytesToString(bytes);
+}
+
+export function bytesToString(bytes: FixedArray<u8>): String {
+  let sb = new StringBuilder(bytes.length);
+  var i = 0;
+  while (i < bytes.length) {
+    sb.appendByte(bytes[i] as i32);
+    i += 1;
+  }
+  return sb.toString();
+}
+
+function stripAsciiWhitespace(s: String): String {
+  var needsStrip = false;
+  var i = 0;
+  while (i < s.length) {
+    let b = s.getByteAt(i);
+    if (b == 32 || b == 9 || b == 10 || b == 13) {
+      needsStrip = true;
+      break;
+    }
+    i += 1;
+  }
+  if (!needsStrip) {
+    return s;
+  }
+  let sb = new StringBuilder(s.length);
+  var j = 0;
+  while (j < s.length) {
+    let b = s.getByteAt(j);
+    if (b != 32 && b != 9 && b != 10 && b != 13) {
+      sb.appendByte(b);
+    }
+    j += 1;
+  }
+  return sb.toString();
+}
+
+/**
+ * Streaming UTF-8 decoder that carries trailing incomplete multibyte codepoint
+ * bytes across arbitrary PTY read chunks.
+ */
+export final class Utf8ChunkDecoder {
+  var #carry = new GrowableArray<u8>();
+
+  decode(buf: FixedArray<u8>, len: i32): String {
+    let total = this.#carry.length + len;
+    if (total == 0) {
+      return '';
+    }
+    let combined = new FixedArray<u8>(total, 0 as u8);
+    var i = 0;
+    while (i < this.#carry.length) {
+      combined[i] = this.#carry[i];
+      i += 1;
+    }
+    var j = 0;
+    while (j < len) {
+      combined[i + j] = buf[j];
+      j += 1;
+    }
+    this.#carry = new GrowableArray<u8>();
+
+    let sb = new StringBuilder(total);
+    var pos = 0;
+    while (pos < total) {
+      let b0 = combined[pos] as i32;
+      let seqLen = if (b0 < 0x80) {
+        1;
+      } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+        2;
+      } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+        3;
+      } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+        4;
+      } else {
+        1;
+      };
+      if (pos + seqLen > total) {
+        var k = pos;
+        while (k < total) {
+          this.#carry.push(combined[k]);
+          k += 1;
+        }
+        break;
+      }
+      var k = 0;
+      while (k < seqLen) {
+        sb.appendByte(combined[pos + k] as i32);
+        k += 1;
+      }
+      pos += seqLen;
+    }
+    return sb.toString();
+  }
+
+  flush(): String {
+    if (this.#carry.length == 0) {
+      return '';
+    }
+    let sb = new StringBuilder(this.#carry.length);
+    var i = 0;
+    while (i < this.#carry.length) {
+      sb.appendByte(this.#carry[i] as i32);
+      i += 1;
+    }
+    this.#carry = new GrowableArray<u8>();
+    return sb.toString();
+  }
+}

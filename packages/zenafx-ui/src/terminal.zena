@@ -6,6 +6,7 @@
  */
 
 import {KeyEvent} from 'zenafx:host/events';
+import {Node} from 'zenafx:host/scene';
 import {HashMap} from 'zena:collections';
 import {Some, StringBuilder, none, some} from 'zena:core';
 import {signal} from 'zena:signals';
@@ -29,11 +30,13 @@ import {
 import {
   Align,
   Answer,
+  Axis,
   Box,
   Color,
   Cursor,
   DecorationLayer,
   DecorationUnderline,
+  Justify,
   KeyAnswer,
   Overflow,
   Position,
@@ -50,6 +53,7 @@ import {
   colorProperty,
   focused,
   full,
+  hostNode,
   prefersReducedMotion,
   px,
   repeat,
@@ -231,12 +235,29 @@ function buildRichLine(lineSpans: Array<TerminalSpan>, theme: TerminalTheme, inv
   return new TerminalRichLine(sb.toString(), spans, decorations);
 }
 
+/**
+ * Live or collapsed inline ZenaFX micro-app anchored to a scrollback row in
+ * `TerminalView`.
+ */
+export final class TerminalInlineBlock {
+  id: i32;
+  viewport: Node;
+  @signal var title: String;
+  @signal var status: String = 'running';
+  @signal var heightPx: f32;
+  @signal var collapsedSummary: String = '';
+  onClose: (() => void) | null;
+
+  new(this.id, this.viewport, title: String = 'Micro-app', heightPx: f32 = 0.0, this.onClose = null) : title = title, heightPx = heightPx {}
+}
+
 final class TerminalRowState {
   id: i32;
   @signal var rich: TerminalRichLine;
   @signal var cursorCol: i32 = -1;
   @signal var cursorFilled: boolean = false;
   @signal var cursorBlinkOn: boolean = true;
+  @signal var inlineBlock: TerminalInlineBlock | null = null;
   var sourceLine: TerminalLine;
   var targetCursorCol: i32 = -1;
   var targetOverlayKey: String = '';
@@ -247,6 +268,85 @@ final class TerminalRowState {
 
   new(this.id, this.sourceLine, rich: TerminalRichLine) : rich = rich {}
 }
+
+let inlineCardStyle = Style {
+  width: full,
+  shrink: 0.0,
+  margin: { top: 4.0, bottom: 4.0 },
+  borderWidth: 1.0,
+  borderColor: rgb(0.24, 0.28, 0.40),
+  cornerRadius: 6.0,
+  background: rgb(0.10, 0.11, 0.16),
+  align: Align.Stretch,
+  overflow: Overflow.Hidden,
+  cursor: Cursor.Default
+};
+
+let inlineHeaderStyle = Style {
+  axis: Axis.Row,
+  width: full,
+  shrink: 0.0,
+  padding: { x: 8.0, y: 4.0 },
+  gap: 8.0,
+  align: Align.Center,
+  justify: Justify.SpaceBetween,
+  background: rgb(0.13, 0.15, 0.22),
+  borderColor: rgb(0.20, 0.24, 0.34)
+};
+
+let inlineHeaderLeftStyle = Style {
+  axis: Axis.Row,
+  gap: 8.0,
+  align: Align.Center
+};
+
+let inlineTitleStyle = Style {
+  fontSize: 12.0,
+  fontWeight: 600,
+  color: rgb(0.86, 0.89, 0.96),
+  unselectable: true
+};
+
+let inlineStatusStyle = Style {
+  fontSize: 11.0,
+  fontWeight: 500,
+  color: rgb(0.55, 0.72, 0.98),
+  unselectable: true
+};
+
+let inlineCloseStyle = Style {
+  padding: { x: 6.0, y: 1.0 },
+  cornerRadius: 4.0,
+  background: rgb(0.20, 0.23, 0.32),
+  cursor: Cursor.Pointer
+};
+
+let inlineCloseTextStyle = Style {
+  fontSize: 11.0,
+  fontWeight: 600,
+  color: rgb(0.82, 0.85, 0.94),
+  unselectable: true
+};
+
+let inlineSummaryStyle = Style {
+  axis: Axis.Row,
+  width: full,
+  shrink: 0.0,
+  margin: { top: 2.0, bottom: 2.0 },
+  padding: { x: 8.0, y: 3.0 },
+  gap: 8.0,
+  align: Align.Center,
+  cornerRadius: 4.0,
+  background: rgb(0.12, 0.15, 0.21),
+  borderWidth: 1.0,
+  borderColor: rgb(0.22, 0.27, 0.38)
+};
+
+let inlineSummaryTextStyle = Style {
+  fontFamily: 'monospace',
+  fontSize: 12.0,
+  color: rgb(0.62, 0.82, 0.50)
+};
 
 /**
  * Renders one logical row of the terminal buffer as a single `Text` node
@@ -315,6 +415,72 @@ final class TerminalRowView extends View {
     let getRowH = this.#rowHeight;
     let fontSize = this.#fontSize;
     let fg = this.#theme.foreground;
+    let block = this.#state.inlineBlock;
+    if (block != null) {
+      let closeFn = block.onClose;
+      return @ui Box {
+        style: Style { width: full, shrink: 0.0, align: Align.Stretch },
+        onPointerDown: (_e) => Answer.StopPropagation,
+
+        $(if (block.collapsedSummary.length > 0) {
+          @ui Box {
+            style: inlineSummaryStyle,
+
+            Text($(`✓ ${block.title}: ${block.collapsedSummary}`)) {
+              style: inlineSummaryTextStyle
+            }
+          };
+        } else {
+          @ui Box {
+            style: inlineCardStyle,
+
+            Box {
+              style: inlineHeaderStyle,
+
+              Box {
+                style: inlineHeaderLeftStyle,
+
+                Text($(block.title)) { style: inlineTitleStyle }
+                Text($(`[${block.status}]`)) { style: inlineStatusStyle }
+              }
+              $(if (closeFn != null) {
+                @ui Box {
+                  style: inlineCloseStyle,
+                  onPointerDown: (_e) => {
+                    closeFn();
+                    return Answer.StopPropagation;
+                  },
+
+                  Text('×') { style: inlineCloseTextStyle }
+                };
+              } else {
+                null;
+              })
+            }
+            Box {
+              style: $(if (block.heightPx > 0.0) {
+                Style {
+                  width: full,
+                  height: px(block.heightPx),
+                  shrink: 0.0,
+                  align: Align.Stretch,
+                  overflow: Overflow.Hidden
+                };
+              } else {
+                Style {
+                  width: full,
+                  shrink: 0.0,
+                  align: Align.Stretch,
+                  overflow: Overflow.Hidden
+                };
+              }),
+
+              $(hostNode(block.viewport))
+            }
+          };
+        })
+      };
+    }
     return @ui Box {
       style: $(Style { width: full, height: px(getRowH()), shrink: 0.0 }),
 
@@ -375,7 +541,7 @@ final class MonospaceProbe extends View {
 // TerminalView options & main view
 // ---------------------------------------------------------------------------
 
-export type TerminalOptions = {columns?: i32, rows?: i32, maxScrollback?: i32, fontSize?: f32, theme?: TerminalTheme, rawMode?: boolean, inputEnabled?: boolean, echoInput?: boolean, onData?: (data: String) => void, onLine?: (line: String) => void, onInterrupt?: () => void, onEof?: () => void, onTab?: (line: String, cursor: i32) => void, onResize?: (columns: i32, rows: i32) => void};
+export type TerminalOptions = {columns?: i32, rows?: i32, maxScrollback?: i32, fontSize?: f32, theme?: TerminalTheme, rawMode?: boolean, implicitCrOnLf?: boolean, inputEnabled?: boolean, echoInput?: boolean, onData?: (data: String) => void, onLine?: (line: String) => void, onInterrupt?: () => void, onEof?: () => void, onTab?: (line: String, cursor: i32) => void, onResize?: (columns: i32, rows: i32) => void, onApc?: (payload: String) => void, onOsc?: (code: i32, payload: String) => void, onReply?: (data: String) => void};
 
 let probeWrapStyle = Style {
   height: px(0.0),
@@ -430,6 +596,8 @@ export class TerminalView extends View {
   #theme: TerminalTheme;
   #fontSize: f32;
   #rowMap = new HashMap<i32, TerminalRowState>();
+  #inlineBlocks = new HashMap<i32, TerminalInlineBlock>();
+  var #nextInlineBlockId: i32 = 1;
   var #allRows: Array<TerminalRowState> = [];
 
   @signal var #visibleRows: Array<TerminalRowState> = [];
@@ -476,6 +644,10 @@ export class TerminalView extends View {
     ?? null, #onEof = options.onEof
     ?? null, #onTab = options.onTab
     ?? null, #onResize = options.onResize ?? null, super() {
+    this.#buffer.implicitCrOnLf = options.implicitCrOnLf ?? true;
+    this.#buffer.onApc = options.onApc ?? null;
+    this.#buffer.onOsc = options.onOsc ?? null;
+    this.#buffer.onReply = options.onReply ?? null;
     this.#syncRows();
   }
 
@@ -590,6 +762,33 @@ export class TerminalView extends View {
     }
   }
 
+  onApc: ((payload: String) => void) | null {
+    get {
+      return this.#buffer.onApc;
+    }
+    set(fn) {
+      this.#buffer.onApc = fn;
+    }
+  }
+
+  onOsc: ((code: i32, payload: String) => void) | null {
+    get {
+      return this.#buffer.onOsc;
+    }
+    set(fn) {
+      this.#buffer.onOsc = fn;
+    }
+  }
+
+  onReply: ((data: String) => void) | null {
+    get {
+      return this.#buffer.onReply;
+    }
+    set(fn) {
+      this.#buffer.onReply = fn;
+    }
+  }
+
   /** Write a chunk of UTF-8 / ANSI output to the terminal screen. */
   write(chunk: String): void {
     this.#buffer.write(chunk);
@@ -639,6 +838,35 @@ export class TerminalView extends View {
   /** Append a command to the cooked-mode line editor's history. */
   pushHistory(line: String): void {
     this.#editor.pushHistory(line);
+  }
+
+  /**
+   * Anchor a live embedded ZenaFX micro-app viewport to the current scrollback
+   * row and scroll it into view.
+   */
+  attachInlineBlock(
+    viewport: Node,
+    title: String = 'Micro-app',
+    heightPx: f32 = 0.0,
+    onClose: (() => void) | null = null,
+  ): TerminalInlineBlock {
+    let id = this.#nextInlineBlockId;
+    this.#nextInlineBlockId += 1;
+    let block = new TerminalInlineBlock(id, viewport, title, heightPx, onClose);
+    this.#inlineBlocks[id] = block;
+    this.#buffer.insertInlineBlock(id);
+    this.#syncRows();
+    if (this.#pinnedToBottom) {
+      this.scrollToBottom();
+    }
+    return block;
+  }
+
+  /** Remove an inline micro-app block row from the scrollback buffer. */
+  removeInlineBlock(blockId: i32): void {
+    this.#inlineBlocks.delete(blockId);
+    this.#buffer.removeInlineBlock(blockId);
+    this.#syncRows();
   }
 
   /** Programmatically focus the terminal view. */
@@ -868,7 +1096,11 @@ export class TerminalView extends View {
     let input = toVtKeyInput(event);
 
     if (this.#rawMode) {
-      let encoded = encodeVtKey(input);
+      let encoded = encodeVtKey(
+        input,
+        this.#buffer.applicationCursorKeys,
+        this.#buffer.bracketedPaste
+      );
       if (encoded == null) {
         return KeyAnswer.Pass;
       }
@@ -981,6 +1213,9 @@ export class TerminalView extends View {
   }
 
   #buildRowRichLine(state: TerminalRowState): void {
+    if (state.inlineBlock != null) {
+      return;
+    }
     let line = state.sourceLine;
     let invertCursor = this.#isFocused && this.#cursorBlinkOn;
     if (state.lastLineVersion == line.version
@@ -1030,7 +1265,17 @@ export class TerminalView extends View {
       let id = line.id;
       liveIds[id] = true;
 
-      let isCursorRow = i == activeAbsRow;
+      let inlineBlock: TerminalInlineBlock | null = if (line.isInlineBlock) {
+        if (let (true, blk) = this.#inlineBlocks.get(line.inlineBlockId)) {
+          blk;
+        } else {
+          null;
+        };
+      } else {
+        null;
+      };
+
+      let isCursorRow = i == activeAbsRow && inlineBlock == null;
       let cursorCol = if (isCursorRow && showBufferCursor) {
         this.#buffer.cursorCol;
       } else if (isCursorRow && showCookedCursor) {
@@ -1042,6 +1287,7 @@ export class TerminalView extends View {
 
       if (let (true, existing) = this.#rowMap.get(id)) {
         existing.sourceLine = line;
+        existing.inlineBlock = inlineBlock;
         existing.targetCursorCol = cursorCol;
         existing.targetOverlayKey = rowOverlay;
         existing.cursorCol = cursorCol;
@@ -1050,6 +1296,7 @@ export class TerminalView extends View {
         nextRows.push(existing);
       } else {
         let state = new TerminalRowState(id, line, emptyRichLine);
+        state.inlineBlock = inlineBlock;
         state.targetCursorCol = cursorCol;
         state.targetOverlayKey = rowOverlay;
         state.cursorCol = cursorCol;
@@ -1096,6 +1343,34 @@ export class TerminalView extends View {
     var rowH = this.#rowHeight;
     if (rowH <= 0.0) {
       rowH = this.#fontSize * 1.4;
+    }
+
+    // When inline micro-app blocks are mounted, keep all rows rendered directly
+    // (no spacer approximation) so variable-height inline components keep their
+    // exact layout and stay mounted across scroll positions.
+    if (this.#inlineBlocks.size > 0 && total <= 500) {
+      var sliceChanged = total != this.#visibleRows.length;
+      let nextVisible = new GrowableArray<TerminalRowState>(total);
+      var i = 0;
+      while (i < total) {
+        let state = rows[i];
+        this.#buildRowRichLine(state);
+        if (!sliceChanged && this.#visibleRows[i].id != state.id) {
+          sliceChanged = true;
+        }
+        nextVisible.push(state);
+        i += 1;
+      }
+      if (this.#topSpacerHeight != 0.0) {
+        this.#topSpacerHeight = 0.0;
+      }
+      if (this.#bottomSpacerHeight != 0.0) {
+        this.#bottomSpacerHeight = 0.0;
+      }
+      if (sliceChanged) {
+        this.#visibleRows = nextVisible;
+      }
+      return;
     }
     var vpH = this.#viewportHeight;
     if (vpH <= 0.0) {
