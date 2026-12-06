@@ -217,6 +217,18 @@ function generalize(k1: String, k2: String, a1: GrowableArray<String>,
   return null;
 }
 
+/** Whether two arguments that vary between the representatives (`!same`) have one key in `keys`. */
+function argumentsAlike(keys: GrowableArray<String>, same: GrowableArray<boolean>): boolean {
+  for (var i = 0; i < keys.length; i += 1) {
+    for (var j = i + 1; j < keys.length; j += 1) {
+      if (!same[i] && !same[j] && keys[i] == keys[j]) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** How to compute a value type for a member. */
 sealed class TypeRecipe {
   case TSame(vt: ValType)
@@ -707,6 +719,13 @@ export final class TemplateFamilies {
     for (var i = 0; i < a1.length; i += 1) {
       same.push(a1[i] == a2[i]);
       shared.push(a1[i]);
+    }
+    // A pattern finds an argument by its key (`generalize`). When two
+    // arguments that vary have one key in a representative, a key that
+    // names one of them cannot say which, and a later member whose two
+    // differ would get the other's.
+    if (argumentsAlike(a1, same) || argumentsAlike(a2, same)) {
+      return 'type arguments alike';
     }
     let learner = new Learner(this, a1, a2, same);
     let types = new GrowableArray<TypeRecipe>();
