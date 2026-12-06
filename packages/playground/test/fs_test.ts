@@ -402,7 +402,7 @@ export async function main() {
     }
   });
 
-  it('runs the Day 4 Perilous Pier Part 1 solution against examples', async () => {
+  it('runs the Day 4 Perilous Pier Part 1 and Part 2 solutions against examples', async () => {
     const timerSource = `
 import {monotonic, Duration} from 'zena:time';
 import {div} from 'zena:math';
@@ -431,25 +431,27 @@ export function time<T>(fn: () => T): (T, String) {
 }
 `;
     const mainSource = `
+import {join} from 'zena:core';
 import {readFile} from 'zena:fs';
 import {min} from 'zena:math';
 import {time} from './timer.zena';
 
 let wildcard = '?'.utf8[0];
 
-function isValidPeriod(bytes: StringUtf8View, p: i32) {
-  let n = bytes.length;
-  let limit = min(p, n - p);
-  for (let r in 0..limit) {
-    var expected: u8 = 0;
-    for (var i = r; i < n; i += p) {
-      let b = bytes[i];
-      if (b != wildcard) {
-        if (expected == 0) {
-          expected = b;
-        } else if (b != expected) {
-          return false;
-        }
+function fitsPeriod(bytes: StringUtf8View, period: i32) {
+  let len = bytes.length;
+  let limit = min(period, len - period);
+  for (let offset in 0..limit) {
+    var color: u8 = 0;
+    for (var i = offset; i < len; i += period) {
+      let byte = bytes[i];
+      if (byte == wildcard) {
+        continue;
+      }
+      if (color == 0) {
+        color = byte;
+      } else if (byte != color) {
+        return false;
       }
     }
   }
@@ -458,26 +460,27 @@ function isValidPeriod(bytes: StringUtf8View, p: i32) {
 
 function minInstructions(barcode: String) {
   let bytes = barcode.utf8;
-  let n = bytes.length;
-  for (let p in 1..n) {
-    if (isValidPeriod(bytes, p)) {
-      return p;
+  let len = bytes.length;
+  for (let period in 1..len) {
+    if (fitsPeriod(bytes, period)) {
+      return period;
     }
   }
-  return n;
+  return len;
 }
 
 function parseBarcodes(input: String) {
-  return new Array.from(
-    input
-      .trim()
-      .split('\\n')
-      .map((line) => line.trim())
-      .filter((line) => !line.isEmpty)
-  );
+  return input
+    .split('\\n')
+    .filterMap(
+      (line) => {
+        let trimmed = line.trim();
+        return (!trimmed.isEmpty, trimmed);
+      }
+    );
 }
 
-function part1(barcodes: Array<String>) {
+function part1(barcodes: GrowableArray<String>) {
   var total = 0;
   for (let barcode in barcodes) {
     total += minInstructions(barcode);
@@ -485,22 +488,32 @@ function part1(barcodes: Array<String>) {
   return total;
 }
 
+function part2(barcodes: GrowableArray<String>) {
+  return minInstructions(join(barcodes));
+}
+
 export async function main() {
   let input = await readFile('input.txt');
   let (barcodes, parseTime) = time(() => parseBarcodes(input));
   let (p1, t1) = time(() => part1(barcodes));
+  let (p2, t2) = time(() => part2(barcodes));
   console.log(\`Parse: \${parseTime}\`);
   console.log(\`Part 1: \${p1} (\${t1})\`);
+  console.log(\`Part 2: \${p2} (\${t2})\`);
 }
 `;
-    for (const [input, expectedP1] of [
-      ['rgbrgbrgbr\n?rv\no??v???y\n??bg?v??\n??b?????\n???\n', 16],
-      ['rgbrgbrgbr\n', 3],
-      ['?rv\n', 2],
-      ['o??v???y\n', 5],
-      ['??bg?v??\n', 4],
-      ['??b?????\n', 1],
-      ['???\n', 1],
+    for (const [input, expectedP1, expectedP2] of [
+      ['rgbrgbrgbr\n', 3, 3],
+      ['?rv\n', 2, 2],
+      ['o??v???y\n', 5, 5],
+      ['??bg?v??\n', 4, 4],
+      ['??b?????\n', 1, 1],
+      ['???\n', 1, 1],
+      [
+        'rro??\n?g\n?g???\n??r?????\n??g?\n??\nyy?v?o\n???v\nb?g??\n?y??v?or\n????r?o\n??\n?????\n?r??v?r\n',
+        31,
+        16,
+      ],
     ] as const) {
       const logs = await runPlaygroundSnippet(mainSource, {
         'main.zena': mainSource,
@@ -508,6 +521,13 @@ export async function main() {
         'input.txt': input,
       });
       assert.match(logs[1], new RegExp(`^Part 1: ${expectedP1} \\(.+\\)$`));
+      assert.match(logs[2], new RegExp(`^Part 2: ${expectedP2} \\(.+\\)$`));
     }
+    const p1Logs = await runPlaygroundSnippet(mainSource, {
+      'main.zena': mainSource,
+      'timer.zena': timerSource,
+      'input.txt': 'rgbrgbrgbr\n?rv\no??v???y\n??bg?v??\n??b?????\n???\n',
+    });
+    assert.match(p1Logs[1], /^Part 1: 16 \(.+\)$/);
   });
 });
