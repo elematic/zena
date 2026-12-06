@@ -1,0 +1,47 @@
+// @mode: run
+// @result: 30
+// One class packed directly as an interface, and another that reaches
+// the same parameter by an upcast from an interface that extends it
+// (#1563). The upcast builds the wider interface's vtable with
+// `struct.new`, so no vtable global holds it, and -O2 must not read the
+// globals as every vtable the call can dispatch through.
+
+interface Base {
+  run(): i32;
+}
+
+interface Ext extends Base {
+  more(): i32;
+}
+
+class A implements Base {
+  run(): i32 {
+    return 1;
+  }
+}
+
+class B implements Ext {
+  run(): i32 {
+    return 2;
+  }
+
+  more(): i32 {
+    return 0;
+  }
+}
+
+// A loop keeps this from being inlined into its two callers.
+function go(x: Base, turns: i32): i32 {
+  var total = 0;
+  var i = 0;
+  while (i < turns) {
+    total += x.run();
+    i += 1;
+  }
+  return total;
+}
+
+export function main(): i32 {
+  let e: Ext = new B();
+  return go(new A(), 10) + go(e, 10);
+}

@@ -281,7 +281,9 @@ final class Propagation {
   #gated = new GrowableArray<i32>();
   /**
    * Whether the reader takes whole sets (class flow) and not single
-   * callees (the build): see `solveStrictly`.
+   * callees (the build). Class flow keeps the vtable global of a fat
+   * pointer held as another one's instance (`#apply`, kinds 0 and 3);
+   * the build reads what that loses as from outside (`solveWhole`).
    */
   var strict = false;
   /**
@@ -1585,15 +1587,20 @@ final class Propagation {
   }
 
   /**
-   * Solves, for a reader of whole sets. A load or a call whose result
-   * nothing reaches is one whose value the analysis has lost track of:
-   * a flow it does not model fed the source. Left empty, the result
-   * would join another value's set as if it added nothing. So each such
-   * result is from outside, and the graph is solved again until none is
-   * left. The build's reader acts on single callees and has no need of
-   * this.
+   * Solves, so that no set is short of a value the analysis lost. A
+   * load or a call whose result nothing reaches is one whose value the
+   * analysis has lost track of: a flow it does not model fed the
+   * source. Left empty, the result would join another value's set as
+   * if it added nothing. So each such result is from outside, and the
+   * graph is solved again until none is left.
+   *
+   * Both readers need this. Class flow takes the union of a set's
+   * callees, and the build makes a call direct when its set holds one
+   * function, which a set short of a lost value can: a class instance
+   * read from an existential record, joined with an instance of another
+   * class, was dispatched to the other class's method (#1563).
    */
-  solveStrictly(): void {
+  solveWhole(): void {
     let g = this.g;
     while (true) {
       this.solve();
@@ -1811,7 +1818,7 @@ export function runPropagationDevirt(wasm: WasmModule, bodies: GrowableArray<IrB
     roots: GrowableArray<WasmFunction>, changed: GrowableArray<boolean>): i32 {
   let p = new Propagation(wasm, bodies);
   p.build(roots);
-  p.solve();
+  p.solveWhole();
   var count = 0;
   for (var b = 0; b < bodies.length; b += 1) {
     if (!p.reached[b]) {
@@ -2115,7 +2122,7 @@ export function classFlowOf(wasm: WasmModule, bodies: GrowableArray<IrBody>,
     let flow = new Propagation(wasm, bodies);
     flow.strict = true;
     flow.build(roots, client);
-    flow.solveStrictly();
+    flow.solveWhole();
     var grew = false;
     if (client != null) {
       for (let {key, value} in flow.partialLibraries) {
@@ -2143,7 +2150,7 @@ export function propagationReport(wasm: WasmModule, bodies: GrowableArray<IrBody
     roots: GrowableArray<WasmFunction>): GrowableArray<String> {
   let p = new Propagation(wasm, bodies);
   p.build(roots);
-  p.solve();
+  p.solveWhole();
   let kinds = new CallKinds(wasm);
   let tallies = growable<SiteTally>([
     new SiteTally('class dispatch'), new SiteTally('interface dispatch'),
