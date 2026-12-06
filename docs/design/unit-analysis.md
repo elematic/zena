@@ -522,6 +522,46 @@ analysis and the optimizer's take the whole compilation. The
 verifier's compile takes a package by itself, with the code it reaches
 in dependencies inside it.
 
+### Effects on ZIR beside the checker's
+
+Step 4 of [Order of work](#order-of-work) made the verifier's bounds
+answer the checker's four questions, so the two can be set side by
+side. `packages/verifier/dev/effects.zena` does that for the functions
+written in the files it is given, each compiled as a library is. For
+six packages of this repository (`sat`, `smt`, `markdown`, `terminal`,
+`changes`, `semver`), 832 functions:
+
+| Question                  | Both say the same | Only the bound says yes | Only the checker says yes |
+| :------------------------ | :---------------- | :---------------------- | :------------------------ |
+| Does it change something? | 693               | 139                     | 0                         |
+| Is it anything but pure?  | 721               | 111                     | 0                         |
+
+The bound never calls a function read-only that the checker says
+changes something. Where it is stricter, the first cause it gives is
+one of four:
+
+| Functions | What the bound sees                                                                      | Why the checker does not                                                                  |
+| :-------- | :--------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------- |
+| 91        | Making an `Error` captures a stack trace, by a call of a function value or of the host   | It excuses `Error`'s constructor by name                                                  |
+| 27        | A call of a method that a client's class can override                                    | It takes the overrides the compilation holds                                              |
+| 17        | A call of a constructor or an accessor the compiler makes, whose body is not handed over | It reads the declaration                                                                  |
+| 4         | A write to an array held by an object the function made, as `push` on a new list is      | It follows what a new object holds ([The unit analyses](#the-unit-analyses), "Ownership") |
+
+So before the read-only rule can rest on ZIR
+([Read-only bodies](#read-only-bodies)), three things are needed, and
+one is a decision:
+
+- a way to say that a host function, or a function value, changes
+  nothing a program can see
+  ([Open questions](#open-questions), "Host functions");
+- the bodies the compiler makes handed to the verifier, or a summary of
+  each;
+- the ownership analysis.
+
+The second row is the difference the design is about: a package's
+client can override the method, and only a declaration can promise
+what an override does.
+
 ## Order of work
 
 Each step is useful by itself. Sizes are rough guesses.
@@ -564,10 +604,25 @@ Each step is useful by itself. Sizes are rough guesses.
    change that set.
 4. **Effects on ZIR.** Extend the verifier's write bounds with changes
    that are not fields, with reads, and with the chain of calls for
-   messages. Several PRs. Module variables are done: a bound names
-   the ones a function may assign, and the verifier has a value for
-   each. Left are a call of the host, a read of state that can change,
-   and the chain of calls.
+   messages. Built, and read by nothing but the verifier's own
+   formulas yet:
+
+   - a bound names the module variables a function may assign, and the
+     verifier has a value for each;
+   - a bound also holds the elements of arrays and linear memory a
+     function may write, what it may read of the state there was at
+     the call, and whether it suspends;
+   - each thing in a bound has its cause: the chain of calls that ends
+     at the instruction that writes or reads
+     (`packages/verifier/src/writes.zena`);
+   - `packages/verifier/src/effects.zena` reads a bound as the four
+     facts the checker's analysis keeps, and
+     `packages/verifier/dev/effects.zena` prints both analyses'
+     answers for the functions of the files it is given.
+
+   [Effects on ZIR beside the checker's](#effects-on-zir-beside-the-checkers)
+   has what the two answer for six packages of this repository.
+
 5. **The read-only rule moves.** The checker keeps the half that
    declarations settle and records the rest, and verification decides
    it from step 4. Several PRs.
@@ -748,3 +803,11 @@ message, and no identity to reason about.
   The cost is a format to keep stable across compiler versions, and a
   registry that either runs the analysis or takes the publisher's word
   ([verifier.md](./verifier.md), "A verified package").
+- **Host functions.** A call of the host may do anything, so a
+  function that makes an `Error` is not read-only on ZIR: the
+  constructor captures a stack trace through the host, or through a
+  function value the embedder sets
+  ([Effects on ZIR beside the checker's](#effects-on-zir-beside-the-checkers)).
+  The checker excuses that constructor by name. A declaration could
+  say it of any host function, as `readonly declare function` would,
+  and nothing could check the promise. Not decided.

@@ -1,0 +1,211 @@
+/**
+ * What a function does to the program's state, as four facts read from
+ * its bound (`writes.zena`), each with why: the chain of calls that
+ * ends at the instruction that does it.
+ *
+ * The four are the ones the checker's purity analysis keeps
+ * (`compiler/analysis/purity`, docs/design/pure-functions.md), found
+ * here on ZIR instead of on the syntax tree
+ * (docs/design/unit-analysis.md, "The unit analyses"). Nothing rests on
+ * them yet: the read-only rule is the checker's. `dev/effects.zena`
+ * prints where the two differ.
+ *
+ * ```zena
+ * let bounds = new WriteBounds(bodies);
+ * if (let (true, bound) = bounds.of(func)) {
+ *   let change = effectsOf(bound).changesBecause;
+ *   if (change != null) {
+ *     console.log(describeCause(change, bounds.bodies, false));
+ *   }
+ * }
+ * ```
+ */
+
+import {HashMap} from 'zena:collections';
+import {SourceLocation} from 'compiler/ast';
+import {IrBody, IrOp, IrRefFunc} from 'compiler/codegen/ir/ir';
+import {WasmFunction} from 'compiler/codegen/wasm-module';
+import {displayName} from './translate.zena';
+import {Cause, SiteKind, Sites, WriteBound, fieldOf, globalOf} from './writes.zena';
+
+/**
+ * What a call of one function may do, each fact with the cause it was
+ * first found by, or null when the function does not do it.
+ *
+ * `write` and `mutableRead` are about objects that were there before
+ * the call and that the caller can name: a caller that hands over only
+ * objects it made itself is not touched by them.
+ */
+export final class Effects {
+  /**
+   * A change that is not to an object's field or an array's element, or
+   * something that may be one: an assignment to a module variable, a
+   * write to linear memory, a call of code the compile does not hold (a
+   * function value, the host, a method a client's class can override),
+   * a suspension.
+   */
+  effect: Cause | null;
+  /** A write to a field or an element of an object that was there before the call. */
+  write: Cause | null;
+  /**
+   * A read of a module variable that can change, of linear memory, or
+   * by code the compile does not hold, which may read anything.
+   */
+  stateRead: Cause | null;
+  /** A read of a field or an element that can change, of an object that was there before the call. */
+  mutableRead: Cause | null;
+
+  new(this.effect, this.write, this.stateRead, this.mutableRead);
+
+  /** Whether nothing a caller can see is different after a call: the function only reads. */
+  changesNothing: boolean {
+    get {
+      return this.effect == null && this.write == null;
+    }
+  }
+
+  /** Whether a call changes nothing and its result depends on its arguments alone. */
+  isPure: boolean {
+    get {
+      return this.effect == null && this.write == null && this.stateRead == null &&
+        this.mutableRead == null;
+    }
+  }
+
+  /** Why the function changes something, or null when it only reads. */
+  changesBecause: Cause | null {
+    get {
+      return this.effect ?? this.write;
+    }
+  }
+
+  /** Whether `cause` is one of the two about reads. */
+  isRead(cause: Cause): boolean {
+    return cause === this.stateRead || cause === this.mutableRead;
+  }
+}
+
+/** The four facts of the function whose bound is `bound`. */
+export function effectsOf(bound: WriteBound): Effects {
+  let written = bound.leaving;
+  let read = bound.reads;
+  return new Effects(
+    bound.suspends ?? written.allCause ?? written.globalCause ?? written.memoryCause,
+    written.fieldCause ?? written.elementsCause,
+    read.allCause ?? read.globalCause ?? read.memoryCause,
+    read.fieldCause ?? read.elementsCause,
+  );
+}
+
+/**
+ * A cause as a phrase that follows a function's name: "calls 'bump',
+ * which assigns the module variable 'count'". `isRead` says the cause
+ * is from a set of reads, which an instruction that both reads and
+ * writes needs.
+ */
+export function describeCause(
+  cause: Cause, bodies: HashMap<WasmFunction, IrBody>, isRead: boolean,
+): String {
+  let {next} = cause;
+  if (next != null) {
+    return `calls '${displayName(next.func)}', which ${describeCause(next, bodies, isRead)}`;
+  }
+  if (let (true, body) = bodies.get(cause.func)) {
+    return describeInstruction(body, cause.inst, isRead);
+  }
+  return 'does something the verifier has no body for';
+}
+
+/** Where in the source the first instruction of a cause is, when lowering recorded it. */
+export function locationOf(
+  cause: Cause, bodies: HashMap<WasmFunction, IrBody>
+): SourceLocation | null {
+  if (let (true, body) = bodies.get(cause.func)) {
+    let sources = body.sources;
+    if (sources != null && cause.inst < sources.nodes.length) {
+      return sources.nodes[cause.inst]?.loc ?? null;
+    }
+  }
+  return null;
+}
+
+/** What the instruction that ends a chain of causes does. */
+function describeInstruction(body: IrBody, inst: i32, isRead: boolean): String {
+  let op = body.op(inst);
+  let sites = new Sites(body);
+  if (sites.kinds[inst] != SiteKind.None) {
+    return describeSite(body, sites, inst);
+  }
+  if (op == IrOp.struct_set || op == IrOp.struct_get) {
+    let name = fieldOf(body, inst)?.name ?? null;
+    let verb = if (op == IrOp.struct_set) 'writes' else 'reads';
+    return if (name == null) `${verb} a field` else `${verb} the field '${name}'`;
+  }
+  if (op == IrOp.global_set || op == IrOp.global_get) {
+    let name = globalOf(body, inst)?.zenaName ?? null;
+    let verb = if (op == IrOp.global_set) 'assigns' else 'reads';
+    return if (name == null) `${verb} a module variable` else `${verb} the module variable '${name}'`;
+  }
+  if (op == IrOp.array_set) {
+    return 'writes an element of an array';
+  }
+  if (op == IrOp.array_copy) {
+    return if (isRead) 'reads the elements of an array' else 'writes the elements of an array';
+  }
+  if (op == IrOp.array_get || op == IrOp.array_get_u || op == IrOp.array_get_s) {
+    return 'reads an element of an array';
+  }
+  if (op == IrOp.await_) {
+    return 'awaits';
+  }
+  if (op == IrOp.yield_) {
+    return 'yields';
+  }
+  if (op == IrOp.call_ref || op == IrOp.ret_call_ref) {
+    return 'calls a function the instruction does not name';
+  }
+  if (op == IrOp.call || op == IrOp.ret_call) {
+    let reference = body.refTable[body.b[inst]];
+    if (reference is IrRefFunc) {
+      let callee = reference.target;
+      let module = callee.importModule;
+      if (callee.isImport && module != null) {
+        return `calls the host function '${module}.${callee.importName ?? '?'}'`;
+      }
+      return `calls '${displayName(callee)}', whose body the verifier was not handed`;
+    }
+    return 'calls a function the instruction does not name';
+  }
+  return if (isRead) 'reads linear memory' else 'writes linear memory';
+}
+
+/**
+ * What a recorded operation that ends at `inst` does: a use of a member
+ * a client's class can declare, or a call through an interface.
+ */
+function describeSite(body: IrBody, sites: Sites, inst: i32): String {
+  let sources = body.sources;
+  if (sources != null) {
+    for (let site in sources.interfaceCalls) {
+      if (site.last == inst) {
+        return `calls '${site.key}' through an interface`;
+      }
+    }
+    for (let site in sources.calls) {
+      if (site.last == inst) {
+        return `calls '${site.key}', which a subclass can override`;
+      }
+    }
+    for (let site in sources.members) {
+      if (site.last == inst) {
+        let verb = if (site.isWrite) 'assigns' else 'reads';
+        return `${verb} '${site.key}', which a client's class can declare`;
+      }
+    }
+  }
+  return if (sites.endsAWrite(inst)) {
+    "does something a client's class can change"
+  } else {
+    "reads something a client's class can change"
+  };
+}

@@ -6,7 +6,8 @@ import {Node} from 'compiler/ast';
 import {IrBody, LoweredBodySink} from 'compiler/codegen/ir/ir';
 import {WasmFunction} from 'compiler/codegen/wasm-module';
 import {
-  ClauseResult, ExampleValue, Stage, Translation, Verdict, Verifier, translate,
+  Cause, ClauseResult, ExampleValue, Stage, Translation, Verdict, Verifier, WriteBounds,
+  describeCause, displayName, effectsOf, translate,
 } from 'zena-lang:verifier';
 
 /** What the verifier found in each file asked about so far. A file is compiled once. */
@@ -139,6 +140,48 @@ function valueIn(values: GrowableArray<ExampleValue>, name: String): i64 {
     }
   }
   throw new Error(`the example has no ${name}`);
+}
+
+/**
+ * What a function does to the program's state: each of the four facts
+ * as the phrase that says why, or '' when the function does not do it.
+ */
+final class Facts {
+  effect: String;
+  write: String;
+  stateRead: String;
+  mutableRead: String;
+
+  new(this.effect, this.write, this.stateRead, this.mutableRead);
+
+  isPure: boolean {
+    get {
+      return this.effect == '' && this.write == '' && this.stateRead == '' &&
+        this.mutableRead == '';
+    }
+  }
+}
+
+/** The facts of the function named `name` among the bodies `verifier` was handed. */
+function factsOf(verifier: Verifier, name: String): Facts {
+  let bodies = verifier.bodies;
+  let bounds = new WriteBounds(bodies);
+  let phrase = (cause: Cause | null, isRead: boolean) =>
+    if (cause == null) '' else describeCause(cause, bodies, isRead);
+  for (let {key} in bodies) {
+    if (displayName(key) == name) {
+      if (let (true, bound) = bounds.of(key)) {
+        let effects = effectsOf(bound);
+        return new Facts(
+          phrase(effects.effect, false),
+          phrase(effects.write, false),
+          phrase(effects.stateRead, true),
+          phrase(effects.mutableRead, true),
+        );
+      }
+    }
+  }
+  throw new Error(`no function named ${name}`);
 }
 
 export let tests = suite('zena-lang:verifier', () => {
@@ -726,6 +769,66 @@ export let tests = suite('zena-lang:verifier', () => {
     equal(grows.atCall.length, 1);
     equal(grows.atCall[0].name, 'count');
     equal(grows.atCall[0].value, 2147483647 as i64);
+  });
+
+  test('a function that touches no state that was there is pure', async () => {
+    let verifier = await verified('effects.zena');
+    isTrue(factsOf(verifier, 'twice').isPure);
+    // A module `let` given a literal, and a field that never changes.
+    isTrue(factsOf(verifier, 'readsFixed').isPure);
+    // An object and an array the function made, also through a callee
+    // that writes what it is handed.
+    isTrue(factsOf(verifier, 'makesAndWrites').isPure);
+    isTrue(factsOf(verifier, 'fillsItsOwn').isPure);
+    isTrue(factsOf(verifier, 'fillsThroughACall').isPure);
+    // A string literal, which is a call of a helper the compiler makes.
+    isTrue(factsOf(verifier, 'names').isPure);
+  });
+
+  test('a read of state that can change is found, with the calls that lead to it', async () => {
+    let verifier = await verified('effects.zena');
+    let field = factsOf(verifier, 'readsField');
+    equal(field.mutableRead, "reads the field 'held'");
+    equal(field.effect, '');
+    equal(field.write, '');
+    equal(field.stateRead, '');
+    equal(
+      factsOf(verifier, 'readsThroughACall').mutableRead,
+      "calls 'Cell.peek', which reads the field 'held'",
+    );
+    equal(factsOf(verifier, 'readsCount').stateRead, "reads the module variable 'count'");
+    equal(factsOf(verifier, 'readsElement').mutableRead, 'reads an element of an array');
+  });
+
+  test('a write is found, with the calls that lead to it', async () => {
+    let verifier = await verified('effects.zena');
+    let field = factsOf(verifier, 'writesField');
+    equal(field.write, "writes the field 'held'");
+    equal(field.effect, '');
+    equal(
+      factsOf(verifier, 'writesThroughCalls').write,
+      "calls 'bumpsTwice', which calls 'Cell.bump', which writes the field 'held'",
+    );
+    equal(factsOf(verifier, 'writesElement').write, 'writes an element of an array');
+  });
+
+  test('an effect is found, with the calls that lead to it', async () => {
+    let verifier = await verified('effects.zena');
+    equal(factsOf(verifier, 'assignsCount').effect, "assigns the module variable 'count'");
+    equal(
+      factsOf(verifier, 'assignsThroughCalls').effect,
+      "calls 'assignsBelow', which calls 'assignsCount', which assigns the module variable 'count'",
+    );
+    equal(factsOf(verifier, 'callsHost').effect, "calls the host function 'env.now'");
+    equal(
+      factsOf(verifier, 'callsValue').effect, 'calls a function the instruction does not name'
+    );
+    equal(factsOf(verifier, 'waits').effect, 'awaits');
+  });
+
+  test('a string literal leaves the fields alone', async () => {
+    let verifier = await verified('writes.zena');
+    isTrue(resultFor(verifier, 'literalKeeps').verdict == Verdict.Proved);
   });
 
   test("a class's rules of use, written as clauses, are checked at each call", async () => {
