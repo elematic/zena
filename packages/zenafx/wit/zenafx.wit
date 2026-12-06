@@ -1657,6 +1657,123 @@ package zenafx:host@0.1.0 {
     capture-screenshot: func(node-id: option<u32>, path: option<string>) -> result<string, string>;
   }
 
+  /// Native OS pseudoterminal (PTY) capability.
+  ///
+  /// Granted only when explicitly enabled (`--allow-pty`), never to ordinary
+  /// application components or embedded micro-apps.
+  interface pty {
+    record spawn-options {
+      /// Program to execute; defaults to `$SHELL` (or `/bin/zsh` on macOS,
+      /// `/bin/sh` elsewhere).
+      program: option<string>,
+      /// Arguments passed to the program (excluding `argv[0]`).
+      args: list<string>,
+      /// Initial working directory; defaults to the host's current directory.
+      cwd: option<string>,
+      /// Additional environment variables merged over the host environment.
+      env: list<tuple<string, string>>,
+      /// Initial terminal width in columns.
+      columns: u16,
+      /// Initial terminal height in rows.
+      rows: u16,
+    }
+
+    resource session {
+      /// Raw byte stream read from the PTY master fd.
+      output: func() -> stream<u8>;
+      /// Write bytes (keystrokes, paste, VT/APC replies) to the PTY master fd.
+      write: async func(data: list<u8>) -> bool;
+      /// Update the PTY window size (`TIOCSWINSZ`), delivering `SIGWINCH`.
+      resize: func(columns: u16, rows: u16);
+      /// Send a POSIX signal number to the foreground process group.
+      signal: func(sig: u32);
+      /// Wait for the child process to exit and return its exit code (or
+      /// `-signal` when terminated by a signal).
+      wait: async func() -> s32;
+    }
+
+    spawn: func(options: spawn-options) -> result<session, string>;
+  }
+
+  /// Bidirectional message channel exposed to micro-apps mounted via
+  /// `zenafx:host/embed`.
+  interface channel {
+    /// Initial payload bytes supplied in `embed.mount-options.init-data`.
+    init-data: func() -> list<u8>;
+    /// Stream of messages delivered from the embedder.
+    incoming: func() -> stream<list<u8>>;
+    /// Send a message back to the embedder.
+    send: async func(payload: list<u8>) -> bool;
+    /// Report completion and an optional collapsed summary string.
+    finish: func(summary: option<string>);
+  }
+
+  /// Multi-slot component embedding capability for hosting zero-capability
+  /// ZenaFX micro-apps inside arbitrary scene viewports.
+  ///
+  /// Granted only when explicitly enabled (`--allow-embed`), never to
+  /// embedded micro-apps themselves.
+  interface embed {
+    use scene.{node};
+
+    record mount-options {
+      /// Initial payload bytes exposed via `zenafx:host/channel.init-data`.
+      init-data: list<u8>,
+      /// Optional human-readable label for diagnostics and chrome.
+      title: option<string>,
+    }
+
+    enum exit-kind {
+      finished,
+      closed,
+      trapped,
+    }
+
+    record embed-exit {
+      kind: exit-kind,
+      summary: option<string>,
+      message: string,
+    }
+
+    resource embedded-app {
+      /// Stream of messages sent by the micro-app via `channel.send`.
+      messages: func() -> stream<list<u8>>;
+      /// Deliver a message to the micro-app's `channel.incoming` stream.
+      send: async func(payload: list<u8>) -> bool;
+      /// Wait until the micro-app calls `channel.finish`, is closed, or traps.
+      wait: async func() -> embed-exit;
+      /// Stop the micro-app worker immediately.
+      close: func();
+    }
+
+    /// Mount a zero-capability micro-app from raw `.wasm` bytes into
+    /// `viewport`, caching compiled artifacts by SHA-256 content hash.
+    mount-bytes: func(
+      viewport: borrow<node>,
+      wasm: list<u8>,
+      options: mount-options,
+    ) -> result<embedded-app, string>;
+
+    /// Mount a zero-capability micro-app from a local `.wasm` file path into
+    /// `viewport`.
+    mount-path: func(
+      viewport: borrow<node>,
+      path: string,
+      options: mount-options,
+    ) -> result<embedded-app, string>;
+
+    /// Return whether a `.wasm` component with the given lowercase hex SHA-256
+    /// digest is already cached on the host.
+    has-cached: func(sha256: string) -> bool;
+
+    /// Mount a previously cached component by its lowercase hex SHA-256 digest.
+    mount-cached: func(
+      viewport: borrow<node>,
+      sha256: string,
+      options: mount-options,
+    ) -> result<embedded-app, string>;
+  }
+
   /// How a component is started.
   ///
   /// One function and no types: a component builds its own tree through
