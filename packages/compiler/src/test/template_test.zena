@@ -180,6 +180,52 @@ export let tests = suite('template lowering', () => {
     isTrue(families.specialized >= 8, `specialized: ${families.specialized}`);
   });
 
+  test('representatives whose type arguments are alike teach no template', async () => {
+    // The first two members of `listIn`'s family pass the same class for
+    // both type parameters, so a key that names one of them cannot say
+    // which. A template learned from them would give the third member,
+    // whose arguments differ, `GrowableArray<A>` where it needs
+    // `GrowableArray<B>`. Check mode compares the copy with direct
+    // lowering, and the module with one compiled without templates.
+    let families = await compileBothWaysWithStdlib(`
+      import { HashMap } from 'zena:collections';
+      import { Hashable } from 'zena:core';
+      class A implements Hashable {
+        n: i32;
+        new(this.n);
+        operator ==(other: A): boolean { return this === other; }
+        hashCode(): i32 { return this.n; }
+      }
+      class B implements Hashable {
+        n: i32;
+        new(this.n);
+        operator ==(other: B): boolean { return this === other; }
+        hashCode(): i32 { return this.n; }
+      }
+      function listIn<K extends Hashable, V>(map: HashMap<K, GrowableArray<V>>, key: K): GrowableArray<V> {
+        if (let (true, list) = map.get(key)) {
+          return list;
+        }
+        let list = new GrowableArray<V>();
+        map[key] = list;
+        return list;
+      }
+      export let run = (): i32 => {
+        let byA = new HashMap<A, GrowableArray<A>>();
+        let byB = new HashMap<B, GrowableArray<B>>();
+        let mixed = new HashMap<A, GrowableArray<B>>();
+        let a = new A(1);
+        let b = new B(2);
+        listIn(byA, a).push(a);
+        listIn(byB, b).push(b);
+        listIn(mixed, a).push(b);
+        return listIn(byA, a).length + listIn(byB, b).length + listIn(mixed, a).length;
+      };
+    `);
+    isTrue(families.stopped.format().contains('type arguments alike'),
+        `stopped: ${families.stopped.format()}`);
+  });
+
   test('generic functions doing operations on a bounded type parameter copy from templates', async () => {
     // The operations a stand-in records (library-proofs.md, "The
     // operations on `T`"): `==`, `hash` through the bound's `hashCode`,
