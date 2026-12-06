@@ -437,19 +437,20 @@ import {time} from './timer.zena';
 
 let wildcard = '?'.utf8[0];
 
-function isValidPeriod(bytes: StringUtf8View, p: i32) {
-  let n = bytes.length;
-  let limit = min(p, n - p);
-  for (let r in 0..limit) {
-    var expected: u8 = 0;
-    for (var i = r; i < n; i += p) {
-      let b = bytes[i];
-      if (b != wildcard) {
-        if (expected == 0) {
-          expected = b;
-        } else if (b != expected) {
-          return false;
-        }
+function fitsPeriod(bytes: StringUtf8View, period: i32) {
+  let len = bytes.length;
+  let limit = min(period, len - period);
+  for (let offset in 0..limit) {
+    var color: u8 = 0;
+    for (var i = offset; i < len; i += period) {
+      let byte = bytes[i];
+      if (byte == wildcard) {
+        continue;
+      }
+      if (color == 0) {
+        color = byte;
+      } else if (byte != color) {
+        return false;
       }
     }
   }
@@ -458,26 +459,27 @@ function isValidPeriod(bytes: StringUtf8View, p: i32) {
 
 function minInstructions(barcode: String) {
   let bytes = barcode.utf8;
-  let n = bytes.length;
-  for (let p in 1..n) {
-    if (isValidPeriod(bytes, p)) {
-      return p;
+  let len = bytes.length;
+  for (let period in 1..len) {
+    if (fitsPeriod(bytes, period)) {
+      return period;
     }
   }
-  return n;
+  return len;
 }
 
 function parseBarcodes(input: String) {
-  return new Array.from(
-    input
-      .trim()
-      .split('\\n')
-      .map((line) => line.trim())
-      .filter((line) => !line.isEmpty)
-  );
+  return input
+    .split('\\n')
+    .filterMap(
+      (line) => {
+        let trimmed = line.trim();
+        return (!trimmed.isEmpty, trimmed);
+      }
+    );
 }
 
-function part1(barcodes: Array<String>) {
+function part1(barcodes: GrowableArray<String>) {
   var total = 0;
   for (let barcode in barcodes) {
     total += minInstructions(barcode);
