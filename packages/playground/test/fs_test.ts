@@ -433,7 +433,7 @@ export function time<T>(fn: () => T): (T, String) {
     const mainSource = `
 import {join} from 'zena:core';
 import {readFile} from 'zena:fs';
-import {PI, cos, min, sin} from 'zena:math';
+import {min} from 'zena:math';
 import {time} from './timer.zena';
 
 let wildcard = '?'.utf8[0];
@@ -469,126 +469,6 @@ function minInstructions(barcode: String) {
   return len;
 }
 
-function colorCode(byte: u8): f64 {
-  return match (byte) {
-    case 114: 1.0
-    case 111: 2.0
-    case 121: 3.0
-    case 103: 4.0
-    case 98: 5.0
-    case 118: 6.0
-    case _: 0.0
-  };
-}
-
-function fft(re: FixedArray<f64>, im: FixedArray<f64>, invert: boolean) {
-  let n = re.length;
-  var j = 0;
-  for (let i in 1..n) {
-    var bit = n >> 1;
-    while ((j & bit) != 0) {
-      j = j ^ bit;
-      bit = bit >> 1;
-    }
-    j = j ^ bit;
-    if (i < j) {
-      let tr = re[i];
-      re[i] = re[j];
-      re[j] = tr;
-      let ti = im[i];
-      im[i] = im[j];
-      im[j] = ti;
-    }
-  }
-
-  let sign = if (invert) 2.0 * PI else -2.0 * PI;
-  var len = 2;
-  while (len <= n) {
-    let half = len >> 1;
-    let angle = sign / (len as f64);
-    let wLenRe = cos(angle);
-    let wLenIm = sin(angle);
-    for (var i = 0; i < n; i += len) {
-      var wRe = 1.0;
-      var wIm = 0.0;
-      for (let k in 0..half) {
-        let u = i + k;
-        let v = u + half;
-        let vr = re[v] * wRe - im[v] * wIm;
-        let vi = re[v] * wIm + im[v] * wRe;
-        re[v] = re[u] - vr;
-        im[v] = im[u] - vi;
-        re[u] = re[u] + vr;
-        im[u] = im[u] + vi;
-        let nextRe = wRe * wLenRe - wIm * wLenIm;
-        wIm = wRe * wLenIm + wIm * wLenRe;
-        wRe = nextRe;
-      }
-    }
-    len = len << 1;
-  }
-
-  if (invert) {
-    let invN = 1.0 / (n as f64);
-    for (let i in 0..n) {
-      re[i] = re[i] * invN;
-      im[i] = im[i] * invN;
-    }
-  }
-}
-
-function minInstructionsFFT(barcode: String) {
-  let bytes = barcode.utf8;
-  let len = bytes.length;
-  if (len <= 1) {
-    return len;
-  }
-  var size = 1;
-  while (size < len * 2) {
-    size = size << 1;
-  }
-
-  let re1 = new Array.fixed(size, 0.0);
-  let im1 = new Array.fixed(size, 0.0);
-  let re2 = new Array.fixed(size, 0.0);
-  let im2 = new Array.fixed(size, 0.0);
-  for (let i in 0..len) {
-    let a = colorCode(bytes[i]);
-    if (a != 0.0) {
-      let a2 = a * a;
-      re1[i] = a;
-      im1[i] = a2 * a;
-      re2[i] = a2;
-    }
-  }
-  fft(re1, im1, false);
-  fft(re2, im2, false);
-
-  let mask = size - 1;
-  for (let k in 0..size) {
-    let nk = size - k & mask;
-    let cross = 0.5 * (re1[nk] * im1[k] + im1[nk] * re1[k]);
-    let sq = re2[k] * re2[k] + im2[k] * im2[k];
-    re2[k] = cross - sq;
-    im2[k] = 0.0;
-  }
-  fft(re2, im2, true);
-
-  for (let period in 1..len) {
-    var ok = true;
-    for (var d = period; d < len; d += period) {
-      if (re2[d] > 0.5) {
-        ok = false;
-        break;
-      }
-    }
-    if (ok) {
-      return period;
-    }
-  }
-  return len;
-}
-
 function parseBarcodes(input: String) {
   return input
     .split('\\n')
@@ -609,7 +489,7 @@ function part1(barcodes: GrowableArray<String>) {
 }
 
 function part2(barcodes: GrowableArray<String>) {
-  return minInstructionsFFT(join(barcodes));
+  return minInstructions(join(barcodes));
 }
 
 export async function main() {
