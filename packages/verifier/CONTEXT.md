@@ -17,8 +17,8 @@ use the language as it is now.
 - `src/verify.zena`: `Verifier`, the `LoweredBodySink` that translates
   each body it is handed and asks the solver about each check, and
   `ClauseResult`, what it found.
-- `src/writes.zena`: `WriteBounds`, which fields a call of each
-  function may write.
+- `src/writes.zena`: `WriteBounds`, which fields and module variables
+  a call of each function may write.
 - `src/coverage.zena`: `clausesWithoutBody`, the clauses that are in the
   source of the files verified and in no body the verifier was handed.
 - `src/main.zena`: the main library, which re-exports the others.
@@ -382,7 +382,7 @@ exact, since the verifier cannot choose which objects exist.
 A field is an array from reference to value (`zena-lang:smt`,
 `Sort.array`), keyed by its `WasmField`, which a class and its
 subclasses share. The fields a body names are numbered before the walk
-(`#collectFields`), with those of the callees whose clauses it reads,
+(`#collectState`), with those of the callees whose clauses it reads,
 and `#heap` holds each one's array where the walk has got to.
 
 - **An immutable field has one array for the whole body**, an unknown.
@@ -440,6 +440,35 @@ and `#heap` holds each one's array where the walk has got to.
   fixture's `doubledValue` and `taggedCount` are false clauses that a
   wider rule would prove.
 
+## How module variables are read
+
+A module variable is a `WasmGlobal`, read by `global_get` and assigned
+by `global_set`. A mutable one has a place in `#heap` after the fields
+(`#slotOf`), which holds its value where the walk has got to, so
+everything above about a mutable field's array holds for it: an unknown
+at the entry, the value of the edge taken at a join, a new unknown at
+the header of a loop that may assign it, and a new unknown after a call
+whose bound names it. `test-files/globals.zena` has a clause for each.
+
+- **A `global_set` replaces the value**, and a `global_get` gives the
+  value the heap has (`#translateGlobalWrite`, `#translateGlobalRead`).
+  No array is needed: a module variable is one place, so nothing else
+  names it.
+- **A global that WebAssembly declares immutable has one unknown for
+  the whole body** (`#immutableGlobal`), as an immutable field has one
+  array. Its initializer is not read, so what a module `let` was given
+  is not known.
+- **A callee's view gets the caller's values** with the fields' arrays
+  (`State`), before the call and after it.
+- **A read in the body is kept for reports** under the name the source
+  reads the variable by (`#bindGlobalRead`), when its value is the one
+  at the call. A read in a callee's clause is not: the callee's name
+  for a module variable need not be one the caller can write.
+- **A reference read out of a module variable** is in the list a new
+  object differs from only when it was read before the allocation, as
+  for a field. `newMayBeCurrent` is the false clause a wider rule
+  would prove.
+
 ## What a call may write
 
 `src/writes.zena` gives each function of the compile a `WriteBound`,
@@ -447,8 +476,10 @@ from the bodies `Verifier` kept. It is computed once, when the results
 are first asked for, since a bound takes in the bounds of the functions
 its function calls and every body has to be at hand.
 
-- **A body's own writes are its `struct_set`s.** An allocation is no
-  write to an object that was there.
+- **A body's own writes are its `struct_set`s and its `global_set`s.**
+  An allocation is no write to an object that was there. A module
+  variable is in a set or not (`WriteSet.mayWriteGlobal`): there is no
+  "of which object" to keep.
 - **A write is kept with where it happens** (`FieldWrite`,
   `originOf`). The object written is one of the function's entry
   parameters, seen through casts; or an object the body made, by a

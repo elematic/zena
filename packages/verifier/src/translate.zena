@@ -16,7 +16,8 @@
  * Besides integers it knows references, as values that are equal or
  * not, and the integer and reference fields of objects: a field is an
  * array from reference to value (`zena-lang:smt`), which an assignment
- * stores into. See "What it does not know" in the package's README for
+ * stores into. A module variable is a value, which an assignment
+ * replaces. See "What it does not know" in the package's README for
  * the rest.
  */
 
@@ -58,9 +59,9 @@ import {
   ValTypeRefNull,
   ValTypeStructRef
 } from 'compiler/codegen/wasm';
-import {WasmField, WasmFunction, WasmStruct} from 'compiler/codegen/wasm-module';
+import {WasmField, WasmFunction, WasmGlobal, WasmStruct} from 'compiler/codegen/wasm-module';
 import {Sort, Term, TermKind, Terms} from 'zena-lang:smt';
-import {FieldSet, SiteKind, Sites, WriteBounds, fieldOf} from './writes.zena';
+import {SiteKind, Sites, WriteBounds, WriteSet, fieldOf, globalOf} from './writes.zena';
 
 /**
  * How many bits the bit-vector that stands for a reference has. Nothing
@@ -260,37 +261,48 @@ export function translate(
 }
 
 /**
- * Values by field. A field is known by its `WasmField`, which a class
- * and its subclasses share and which has no hash. A body names few
- * fields, so this is a list that is searched.
+ * Values by a key that is known by which object it is and has no hash:
+ * a `WasmField`, which a class and its subclasses share, or a
+ * `WasmGlobal`. A body names few of either, so this is a list that is
+ * searched.
  */
-final class ByField<V> {
-  #fields = new GrowableArray<WasmField>();
+final class ByIdentity<K, V> {
+  #keys = new GrowableArray<K>();
   #values = new GrowableArray<V>();
 
-  get(field: WasmField): inline (true, V) | (false, _) {
-    for (var index = 0; index < this.#fields.length; index += 1) {
-      if (this.#fields[index] === field) {
+  get(key: K): inline (true, V) | (false, _) {
+    for (var index = 0; index < this.#keys.length; index += 1) {
+      if (this.#keys[index] === key) {
         return (true, this.#values[index]);
       }
     }
     return (false, _);
   }
 
-  has(field: WasmField): boolean {
-    for (let known in this.#fields) {
-      if (known === field) {
+  has(key: K): boolean {
+    for (let known in this.#keys) {
+      if (known === key) {
         return true;
       }
     }
     return false;
   }
 
-  /** Gives a field its value. The field has none yet. */
-  operator []=(field: WasmField, value: V): void requires (!this.has(field)) {
-    this.#fields.push(field);
+  /** Gives a key its value. The key has none yet. */
+  operator []=(key: K, value: V): void requires (!this.has(key)) {
+    this.#keys.push(key);
     this.#values.push(value);
   }
+}
+
+/**
+ * The state a caller hands a callee's view: the arrays of the mutable
+ * fields and the values of the mutable module variables, at one point
+ * of the caller's body.
+ */
+final class State {
+  fields = new ByIdentity<WasmField, Term>();
+  globals = new ByIdentity<WasmGlobal, Term>();
 }
 
 /**
@@ -313,11 +325,16 @@ final class CalleeView {
   returnBlock: i32;
   /** Makes an unknown that belongs to the caller's block holding the call. */
   makeUnknown: (name: String, sort: Sort) => Term;
-  /** The caller's arrays of the mutable fields as the call begins, and once it has returned. */
-  heapBefore: ByField<Term>;
-  heapAfter: ByField<Term>;
+  /**
+   * The caller's arrays of the mutable fields and values of the mutable
+   * module variables as the call begins, and once it has returned.
+   */
+  heapBefore: State;
+  heapAfter: State;
   /** The caller's array of an immutable field. */
   immutable: (field: WasmField) => Term;
+  /** The caller's value of a module variable that never changes. */
+  immutableGlobal: (global: WasmGlobal) => Term;
   /** The caller's array of the records' fields of a name and a width. */
   record: (key: String, width: i32) => Term;
   /**
@@ -335,6 +352,7 @@ final class CalleeView {
     this.heapBefore,
     this.heapAfter,
     this.immutable,
+    this.immutableGlobal,
     this.record,
     this.noteRead,
   );
@@ -590,11 +608,12 @@ final class Loop {
   variables = new GrowableArray<Term>();
   parameterIndexes = new GrowableArray<i32>();
   /**
-   * The fields the loop may write: the variables that stand for their
-   * arrays at the start of a turn, and the fields' numbers.
+   * The fields and module variables the loop may write: the variables
+   * that stand for them at the start of a turn, and their places in the
+   * heap.
    */
   heapVariables = new GrowableArray<Term>();
-  heapFields = new GrowableArray<i32>();
+  heapSlots = new GrowableArray<i32>();
   /** How many of the header's edges enter the loop. The others come back to it. */
   var entryEdgeCount = 0;
 
@@ -640,23 +659,34 @@ final class Translator {
   /** By value: the term of a reference. Null is 0. */
   #references = new HashMap<i32, Term>();
 
-  // The heap. A field is an array from reference to value.
+  // The heap. A field is an array from reference to value, and a module
+  // variable is a value.
   /**
    * The fields with a term for their values that the body reads, writes
    * or allocates, and the ones a callee whose clauses it reads does.
    */
   #fields = new GrowableArray<WasmField>();
-  #fieldNumbers = new ByField<i32>();
+  #fieldNumbers = new ByIdentity<WasmField, i32>();
   /**
-   * By field number: the field's array where the walk of the block being
-   * translated has got to. An immutable field's is one variable
-   * throughout.
+   * The mutable module variables with a term for their values that the
+   * body reads or writes, and the ones a callee whose clauses it reads
+   * does.
+   */
+  #globals = new GrowableArray<WasmGlobal>();
+  #globalNumbers = new ByIdentity<WasmGlobal, i32>();
+  /**
+   * What the walk of the block being translated knows of the state:
+   * by field number, the field's array, and after the fields, by module
+   * variable number, the variable's value (`#slotOf`). An immutable
+   * field's array is one variable throughout.
    */
   var #heap = new FixedArray<Term>(0, 0 as Term);
   /** By block and by edge into it: the heap the edge arrives with. */
   #edgeHeaps = new GrowableArray<GrowableArray<FixedArray<Term>>>();
   /** The arrays of the immutable fields, made when first read. */
-  #immutables = new ByField<Term>();
+  #immutables = new ByIdentity<WasmField, Term>();
+  /** The values of the module variables that never change, made when first read. */
+  #immutableGlobals = new ByIdentity<WasmGlobal, Term>();
 
   // By block.
   /** Whether the block reports a failed clause. */
@@ -781,7 +811,7 @@ final class Translator {
         this.#definingBlock[inst] = block;
       }
     }
-    this.#collectFields(body, true);
+    this.#collectState(body, true);
     this.#readClauseChecks();
     let sources = body.sources;
     if (sources != null) {
@@ -962,7 +992,7 @@ final class Translator {
       // of the heap before the call and the one after, and the call's
       // last instruction is where the heap is forgotten.
       let dispatched = this.#interfaceCalls.get(inst) ?? null;
-      let heapBefore = if (dispatched == null) null else this.#heapByField();
+      let heapBefore = if (dispatched == null) null else this.#stateNow();
       if (sites.endsAWrite(inst)) {
         if (let (true, call) = this.#openCalls.get(inst)) {
           reached = this.#translateOpenCall(call, reached);
@@ -1236,16 +1266,22 @@ final class Translator {
 
   /**
    * Numbers the fields `body` reads, writes or allocates that have a term
-   * for their values. With `withCallees`, also those of the callees whose
-   * clauses this translation reads at a call: a clause may be about a
-   * field this body never names, and two calls have to agree on its
-   * array.
+   * for their values, and the mutable module variables it reads or
+   * writes. With `withCallees`, also those of the callees whose clauses
+   * this translation reads at a call: a clause may be about a field or
+   * a module variable this body never names, and two calls have to
+   * agree on its term.
    */
-  #collectFields(body: IrBody, withCallees: boolean): void {
+  #collectState(body: IrBody, withCallees: boolean): void {
     for (let block in body.blocks) {
       for (let inst in block.insts) {
         let op = body.op(inst);
-        if (op == IrOp.struct_get || op == IrOp.struct_set) {
+        if (op == IrOp.global_get || op == IrOp.global_set) {
+          let global = globalOf(body, inst);
+          if (global != null) {
+            this.#addGlobal(global);
+          }
+        } else if (op == IrOp.struct_get || op == IrOp.struct_set) {
           let field = fieldOf(body, inst);
           if (field != null) {
             this.#addField(field);
@@ -1271,7 +1307,7 @@ final class Translator {
             }
             let calleeBody = this.#bodyWithClauses(callee);
             if (calleeBody != null) {
-              this.#collectFields(calleeBody, false);
+              this.#collectState(calleeBody, false);
             }
           }
         }
@@ -1283,7 +1319,7 @@ final class Translator {
       for (let site in sources.calls) {
         let calleeBody = this.#bodyWithClauses(this.#openCallee(site));
         if (calleeBody != null) {
-          this.#collectFields(calleeBody, false);
+          this.#collectState(calleeBody, false);
         }
       }
       for (let site in sources.interfaceCalls) {
@@ -1291,7 +1327,7 @@ final class Translator {
         if (declared != null) {
           let calleeBody = this.#bodyWithClauses(declared);
           if (calleeBody != null) {
-            this.#collectFields(calleeBody, false);
+            this.#collectState(calleeBody, false);
           }
         }
       }
@@ -1304,6 +1340,51 @@ final class Translator {
     }
     this.#fieldNumbers[field] = this.#fields.length;
     this.#fields.push(field);
+  }
+
+  // A module variable that never changes has no place in the heap
+  // (`#immutableGlobal`).
+  #addGlobal(global: WasmGlobal): void {
+    if (!global.isMutable || termWidth(global.type) == 0 || this.#globalNumbers.has(global)) {
+      return;
+    }
+    this.#globalNumbers[global] = this.#globals.length;
+    this.#globals.push(global);
+  }
+
+  /**
+   * The place in the heap of the module variable numbered `number`. The
+   * fields come first, and every field and module variable is numbered
+   * before a heap is made.
+   */
+  #slotOf(number: i32): i32 {
+    return this.#fields.length + number;
+  }
+
+  /** The value of a module variable that no assignment and no call changes. */
+  #immutableGlobal(global: WasmGlobal): Term {
+    let view = this.#view;
+    if (view != null) {
+      return view.immutableGlobal(global);
+    }
+    if (let (true, known) = this.#immutableGlobals.get(global)) {
+      return known;
+    }
+    let value = this.#unknown(
+      `module variable ${global.zenaName}`, Sort.bitVector(termWidth(global.type)), -1
+    );
+    this.#immutableGlobals[global] = value;
+    // What it holds is what it held at the call.
+    this.#result.callState.push(value);
+    return value;
+  }
+
+  /** A new unknown value for a mutable module variable, as `block` leaves it. */
+  #unknownGlobal(number: i32, block: i32): Term {
+    let global = this.#globals[number];
+    return this.#unknown(
+      `module variable ${global.zenaName}`, Sort.bitVector(termWidth(global.type)), block
+    );
   }
 
   /** The sort of a field's array: from reference to the field's values. */
@@ -1338,15 +1419,25 @@ final class Translator {
     return this.#unknown(`field ${field.name ?? '?'}`, this.#arraySort(field), block);
   }
 
+  /** A new unknown for the heap's place `slot`, as `block` leaves it. */
+  #unknownSlot(slot: i32, block: i32): Term {
+    let fieldCount = this.#fields.length;
+    return if (slot < fieldCount) {
+      this.#unknownArray(slot, block)
+    } else {
+      this.#unknownGlobal(slot - fieldCount, block)
+    };
+  }
+
   /**
    * Sets the heap a block starts with:
    *
-   * - the entry starts with unknown arrays: what the fields hold when the
-   *   function is called;
-   * - a loop header starts with a new unknown array for each field the
-   *   loop may write, which stands for the field at the start of any
-   *   turn, as the header's parameters do for the loop's variables;
-   * - any other block, and a loop header for the fields the loop leaves
+   * - the entry starts with unknowns: what the fields and the module
+   *   variables hold when the function is called;
+   * - a loop header starts with a new unknown for each field and module
+   *   variable the loop may write, which stands for it at the start of
+   *   any turn, as the header's parameters do for the loop's variables;
+   * - any other block, and a loop header for what the loop leaves
    *   alone, starts with the heap of the edge that was taken;
    * - in a callee's view, the entry starts with the caller's heap at the
    *   call, and the return block with the caller's heap after it.
@@ -1354,54 +1445,63 @@ final class Translator {
   #enterHeap(block: i32): void {
     let terms = this.#terms;
     let fields = this.#fields;
-    let heap = new FixedArray<Term>(fields.length, 0 as Term);
+    let globals = this.#globals;
+    let count = fields.length + globals.length;
+    let heap = new FixedArray<Term>(count, 0 as Term);
     this.#heap = heap;
     let view = this.#view;
     let conditions = this.#edgeConditions[block];
     let arriving = this.#edgeHeaps[block];
     let isHeader = this.#isLoopHeader[block];
     let written = if (isHeader) this.#loopWrites(this.#loopOf(block)) else null;
-    for (var number = 0; number < fields.length; number += 1) {
-      let field = fields[number];
-      if (!field.isMutable) {
-        heap[number] = this.#immutableArray(field);
+    for (var slot = 0; slot < count; slot += 1) {
+      let isField = slot < fields.length;
+      if (isField && !fields[slot].isMutable) {
+        heap[slot] = this.#immutableArray(fields[slot]);
       } else if (view != null && (block == 0 || this.#isGiven(block))) {
         let given = if (block == 0) view.heapBefore else view.heapAfter;
-        heap[number] = given.get(field) ?? this.#unknownArray(number, block);
+        heap[slot] = if (isField) {
+          given.fields.get(fields[slot]) ?? this.#unknownSlot(slot, block)
+        } else {
+          given.globals.get(globals[slot - fields.length]) ?? this.#unknownSlot(slot, block)
+        };
       } else if (block == 0) {
-        let atCall = this.#unknownArray(number, 0);
-        heap[number] = atCall;
+        let atCall = this.#unknownSlot(slot, 0);
+        heap[slot] = atCall;
         this.#result.callState.push(atCall);
-      } else if (written != null && written[number]) {
-        let variable = this.#unknownArray(number, block);
-        heap[number] = variable;
+      } else if (written != null && written[slot]) {
+        let variable = this.#unknownSlot(slot, block);
+        heap[slot] = variable;
         let loop = this.#loopOf(block);
         loop.heapVariables.push(variable);
-        loop.heapFields.push(number);
+        loop.heapSlots.push(slot);
       } else {
-        var array = arriving[0][number];
+        var value = arriving[0][slot];
         for (var edge = 1; edge < conditions.length; edge += 1) {
-          let other = arriving[edge][number];
-          if (other != array) {
-            array = terms.ifThenElse(conditions[edge], other, array);
+          let other = arriving[edge][slot];
+          if (other != value) {
+            value = terms.ifThenElse(conditions[edge], other, value);
           }
         }
-        heap[number] = array;
+        heap[slot] = value;
       }
     }
   }
 
   /**
-   * By field number: whether a turn of `loop` may write the field. A
-   * store and an allocation write the fields they name, and a call what
-   * its callee's bound says. A call with no bound may write any field,
-   * and so may whatever runs while the function is suspended or before
-   * an exception is caught.
+   * By place in the heap: whether a turn of `loop` may write the field
+   * or the module variable there. A store and an allocation write the
+   * fields they name, a `global_set` its module variable, and a call
+   * what its callee's bound says. A call with no bound may write
+   * anything, and so may whatever runs while the function is suspended
+   * or before an exception is caught.
    */
   #loopWrites(loop: Loop): FixedArray<boolean> {
     let body = this.#body;
     let fields = this.#fields;
-    let written = new FixedArray<boolean>(fields.length, false);
+    let globals = this.#globals;
+    let count = fields.length + globals.length;
+    let written = new FixedArray<boolean>(count, false);
     for (var block = 0; block < body.blocks.length; block += 1) {
       if (!loop.isMember[block]) {
         continue;
@@ -1412,7 +1512,7 @@ final class Translator {
           // An open operation: its instructions say nothing, and a
           // write or a call may write anything.
           if (this.#sites.endsAWrite(inst)) {
-            return new FixedArray<boolean>(fields.length, true);
+            return new FixedArray<boolean>(count, true);
           }
           continue;
         }
@@ -1423,12 +1523,25 @@ final class Translator {
               written[number] = true;
             }
           }
+          for (var number = 0; number < globals.length; number += 1) {
+            if (bound.mayWriteGlobal(globals[number])) {
+              written[this.#slotOf(number)] = true;
+            }
+          }
           continue;
         }
         if (isCall(op) || op == IrOp.yield_ || op == IrOp.await_ || op == IrOp.try_br) {
-          return new FixedArray<boolean>(fields.length, true);
+          return new FixedArray<boolean>(count, true);
         }
-        if (op == IrOp.struct_set) {
+        if (op == IrOp.global_set) {
+          let global = globalOf(body, inst);
+          if (global == null) {
+            return new FixedArray<boolean>(count, true);
+          }
+          if (let (true, number) = this.#globalNumbers.get(global)) {
+            written[this.#slotOf(number)] = true;
+          }
+        } else if (op == IrOp.struct_set) {
           let field = fieldOf(body, inst);
           if (field != null) {
             if (let (true, number) = this.#fieldNumbers.get(field)) {
@@ -1451,11 +1564,11 @@ final class Translator {
   }
 
   /**
-   * Forgets what the mutable fields hold: something ran that may have
-   * written them. With `written`, the bound of the callee of `call`,
-   * only what it names is forgotten.
+   * Forgets what the mutable fields and the module variables hold:
+   * something ran that may have written them. With `written`, the bound
+   * of the callee of `call`, only what it names is forgotten.
    */
-  #forgetHeap(written: FieldSet | null = null, call: i32 = -1): void {
+  #forgetHeap(written: WriteSet | null = null, call: i32 = -1): void {
     this.#heap = this.#forgottenHeap(written, call);
   }
 
@@ -1466,11 +1579,21 @@ final class Translator {
    * a new unknown array. Otherwise a field that is not in `written`
    * keeps its array, one written of any object has a new unknown array,
    * and one written only of the objects the callee was handed keeps its
-   * array but for those objects (`#writtenAt`).
+   * array but for those objects (`#writtenAt`). A module variable in
+   * `written` has a new unknown value, and any other keeps its value.
    */
-  #forgottenHeap(written: FieldSet | null = null, call: i32 = -1): FixedArray<Term> {
+  #forgottenHeap(written: WriteSet | null = null, call: i32 = -1): FixedArray<Term> {
     let fields = this.#fields;
-    let heap = new FixedArray<Term>(fields.length, 0 as Term);
+    let globals = this.#globals;
+    let heap = new FixedArray<Term>(fields.length + globals.length, 0 as Term);
+    for (var number = 0; number < globals.length; number += 1) {
+      let slot = this.#slotOf(number);
+      heap[slot] = if (written == null || written.mayWriteGlobal(globals[number])) {
+        this.#unknownGlobal(number, this.#block)
+      } else {
+        this.#heap[slot]
+      };
+    }
     for (var number = 0; number < fields.length; number += 1) {
       let field = fields[number];
       if (!field.isMutable) {
@@ -1528,7 +1651,7 @@ final class Translator {
    * What the callee of a `call` may have written when the call returns,
    * or null when that is not known and it may be any field.
    */
-  #boundOf(inst: i32): FieldSet | null {
+  #boundOf(inst: i32): WriteSet | null {
     let bounds = this.#bounds;
     let callee = this.#calleeOf(inst);
     if (bounds == null || callee == null) {
@@ -1540,16 +1663,20 @@ final class Translator {
     return null;
   }
 
-  /** The mutable fields' arrays, by field, for a callee's view. */
-  #heapByField(): ByField<Term> {
+  /** The mutable fields' arrays and the mutable module variables' values, for a callee's view. */
+  #stateNow(): State {
     let fields = this.#fields;
-    let byField = new ByField<Term>();
+    let globals = this.#globals;
+    let state = new State();
     for (var number = 0; number < fields.length; number += 1) {
       if (fields[number].isMutable) {
-        byField[fields[number]] = this.#heap[number];
+        state.fields[fields[number]] = this.#heap[number];
       }
     }
-    return byField;
+    for (var number = 0; number < globals.length; number += 1) {
+      state.globals[globals[number]] = this.#heap[this.#slotOf(number)];
+    }
+    return state;
   }
 
   /** The function a `call` of this body calls, when the call names one. */
@@ -1744,7 +1871,7 @@ final class Translator {
       if (place >= 0) {
         replacements.push(arguments[place]);
       } else if (heapPlace >= 0) {
-        replacements.push(arriving[loop.heapFields[heapPlace]]);
+        replacements.push(arriving[loop.heapSlots[heapPlace]]);
       } else {
         replacements.push(
           this.#unknown(`${terms.variableName(variable)}'`, terms.sort(variable), -1)
@@ -1793,7 +1920,7 @@ final class Translator {
     // The callee may write the mutable fields in its bound, or any of
     // them when it has none. What its clauses say of the fields is said
     // of the heap before the call and the one after.
-    let heapBefore = this.#heapByField();
+    let heapBefore = this.#stateNow();
     this.#forgetHeap(this.#boundOf(inst), inst);
     let callee = this.#calleeOf(inst);
     if (callee == null) {
@@ -1833,7 +1960,7 @@ final class Translator {
    * the body made of its clauses.
    */
   #translateOpenCall(site: IrCallSite, reached: Term): Term {
-    let heapBefore = this.#heapByField();
+    let heapBefore = this.#stateNow();
     this.#forgetHeap();
     let result = if (site.results.length == 1) site.results[0] else -1;
     return this.#readClauses(
@@ -1863,7 +1990,7 @@ final class Translator {
    * the call's first argument is the instance taken out of it.
    */
   #translateInterfaceCall(
-    site: IrInterfaceCallSite, heapBefore: ByField<Term>, reached: Term,
+    site: IrInterfaceCallSite, heapBefore: State, reached: Term,
   ): Term {
     let callee = this.#declaredClauses(site.declaration);
     if (callee == null) {
@@ -1906,7 +2033,7 @@ final class Translator {
     arguments: GrowableArray<i32>,
     result: i32,
     callSite: SourceLocation | null,
-    heapBefore: ByField<Term>,
+    heapBefore: State,
     reached: Term,
     returned: Term,
     supposes: boolean,
@@ -1976,8 +2103,9 @@ final class Translator {
       returnBlock,
       (name, sort) => this.#unknown(`${name} in call %${inst}`, sort, block),
       heapBefore,
-      this.#heapByField(),
+      this.#stateNow(),
       (field) => this.#immutableArray(field),
+      (global) => this.#immutableGlobal(global),
       (key, width) => this.#recordArray(key, width),
       (node, value) => {
         let text = pathOf(node, written);
@@ -2120,6 +2248,14 @@ final class Translator {
       // A call through a function value or a vtable: what runs is not
       // known, and it may write any mutable field.
       this.#forgetHeap();
+      return reached;
+    }
+    if (op == IrOp.global_get) {
+      this.#translateGlobalRead(inst);
+      return reached;
+    }
+    if (op == IrOp.global_set) {
+      this.#translateGlobalWrite(inst);
       return reached;
     }
     if (op == IrOp.struct_get) {
@@ -2280,6 +2416,67 @@ final class Translator {
       case _: {}
     }
     return reached;
+  }
+
+  /**
+   * A read of a module variable: the value the walk has for it, which
+   * is the last one assigned on the path, or an unknown since the entry,
+   * a call or a loop header that may have written it. A module variable
+   * that never changes has one value throughout.
+   */
+  #translateGlobalRead(inst: i32): void {
+    let body = this.#body;
+    let global = globalOf(body, inst);
+    let type = body.resultType(inst);
+    if (global == null || termWidth(type) == 0 || termWidth(type) != termWidth(global.type)) {
+      return;
+    }
+    if (!global.isMutable) {
+      this.#bindGlobalRead(inst, this.#immutableGlobal(global));
+    } else if (let (true, number) = this.#globalNumbers.get(global)) {
+      this.#bindGlobalRead(inst, this.#heap[this.#slotOf(number)]);
+    }
+  }
+
+  #bindGlobalRead(inst: i32, value: Term): void {
+    let body = this.#body;
+    if (isReferenceType(body.resultType(inst))) {
+      this.#references[inst] = value;
+      return;
+    }
+    this.#bits[inst] = value;
+    // A report shows what the variable held at the call, by the name the
+    // source reads it by. A read in a callee's clause is not kept: the
+    // callee's name for a module variable need not be one the caller can
+    // write.
+    let sources = body.sources;
+    if (this.#view == null && sources != null && inst < sources.nodes.length) {
+      let node = sources.nodes[inst];
+      if (node is Identifier) {
+        this.#keepRead(node.name, value);
+      }
+    }
+  }
+
+  /** An assignment to a module variable: its value from here on. */
+  #translateGlobalWrite(inst: i32): void {
+    let body = this.#body;
+    let global = globalOf(body, inst);
+    if (global == null) {
+      // Which module variable was written is not known, so none is.
+      this.#forgetHeap();
+      return;
+    }
+    if (let (true, number) = this.#globalNumbers.get(global)) {
+      let value = body.a[inst];
+      this.#heap[this.#slotOf(number)] = if (
+        termWidth(body.resultType(value)) == termWidth(global.type)
+      ) {
+        this.#termOf(value)
+      } else {
+        this.#unknownGlobal(number, this.#block)
+      };
+    }
   }
 
   /**
