@@ -1,0 +1,57 @@
+// @mode: run
+// @result: 42
+// A class instance read from an existential record, joined with
+// another class's instance, then dispatched on. The existential's
+// value holds the record's own fat pointer as its instance, whose
+// table -O2's type propagation does not follow; the getter's result
+// must then count as unknown, or it reaches the join as nothing and
+// the call is made direct to the other class's method (#1563).
+
+class Base {
+  run(): i32 {
+    return 1;
+  }
+}
+
+class Other extends Base {
+  run(): i32 {
+    return 2;
+  }
+}
+
+type Holder = {item: Base, ...};
+
+// Loops keep these from being inlined into their callers.
+function pick(h: Holder, turns: i32): Base {
+  var found: Base = new Base();
+  var i = 0;
+  while (i < turns) {
+    found = h.item;
+    i += 1;
+  }
+  return found;
+}
+
+function total(h: Holder, useHolder: boolean, turns: i32): i32 {
+  let chosen = if (useHolder) pick(h, turns) else new Base();
+  var sum = 0;
+  var i = 0;
+  while (i < turns) {
+    sum += chosen.run();
+    i += 1;
+  }
+  return sum;
+}
+
+// Two shapes, held in an array, so that no pass sees which record is
+// behind `h`.
+export function main(): i32 {
+  let holders = new GrowableArray<Holder>();
+  holders.push({item: new Other(), extra: 5});
+  holders.push({item: new Other(), tag: true});
+  var sum = 0;
+  for (let h in holders) {
+    sum += total(h, true, 10) + total(h, false, 1);
+  }
+  return sum;
+}

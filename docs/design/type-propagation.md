@@ -288,10 +288,15 @@ is missing.
 one function. A reader of the set, which takes the union of the
 callees' effects, is wrong when one is missing. So an empty set is no
 answer, and neither is a set that holds something that is no function.
-A load or a call whose result nothing reaches is one the analysis has
-lost track of, and its result is read as from outside
-(`solveStrictly`): left empty, it would join another value's set as if
-it added nothing.
+
+Both readers need every set whole. A load or a call whose result
+nothing reaches is one the analysis has lost track of, and its result
+is read as from outside (`solveWhole`): left empty, it would join
+another value's set as if it added nothing, and the set it joins can
+then hold one function where the program can call two. The build did
+not do this at first, and a class instance read from an existential
+record, joined with another class's instance, was dispatched to the
+other class's method (#1563).
 
 **A package's client is outside**, as the host is
 ([unit-analysis.md](./unit-analysis.md), "Where a client comes in").

@@ -19,12 +19,16 @@
  * - **Hierarchy.** Otherwise, the runtime vtable is some global whose
  *   struct type is the slot's owner or extends it (subclass vtable
  *   structs extend their superclass's; interface pair vtables share
- *   the interface's). RTA materializes a vtable global for exactly the
- *   classes and pairs that can exist at runtime, so the candidates are
- *   every such global in the module, and the slot devirtualizes when
- *   they all install the same function. This is the closed-world
+ *   the interface's). RTA materializes a vtable global for every class
+ *   and pair that can exist at runtime, so the candidates are every
+ *   such global in the module, and the slot devirtualizes when they
+ *   all install the same function. This is the closed-world
  *   single-implementation rule, computed from the module's globals
- *   rather than a hierarchy walk.
+ *   rather than a hierarchy walk. It holds only for a slot whose
+ *   vtables no body builds: an interface upcast makes the wider
+ *   interface's vtable with `struct_new`, from the slots of a pair
+ *   global of the narrower interface, so a function a `Base` slot can
+ *   hold may be in no `Base` global at all (#1563).
  *
  * A rewrite also requires the target's signature to equal the slot's
  * exactly: wasm permits a stored function's signature to be a subtype
@@ -52,16 +56,62 @@ final class VTableCandidate {
   new(this.global, this.init);
 }
 
-/** Per-module state for the pass: the vtable globals, in order. */
+/**
+ * Per-module state for the pass: the vtable globals, in order, and the
+ * structs some body builds a value of.
+ */
 export final class DevirtContext {
   candidates = new Array<VTableCandidate>();
-  new(wasm: WasmModule) {
+
+  /**
+   * Every struct that some body allocates, and every struct one of
+   * those extends. A vtable of such a struct can be a value no global
+   * holds: an interface upcast builds the wider interface's vtable with
+   * `struct_new` (`repackInterfaceValue`), copying its slots out of the
+   * narrower one's (#1563).
+   */
+  #built = new HashSet<WasmStruct>();
+
+  new(wasm: WasmModule, bodies: GrowableArray<IrBody>) {
     for (let g in wasm.globals) {
       let init = g.initVTable;
       if (init != null) {
         this.candidates.push(new VTableCandidate(g, init));
       }
     }
+    let allocated = new HashSet<WasmStruct>();
+    for (let body in bodies) {
+      let count = body.instCount();
+      for (var inst = 0; inst < count; inst += 1) {
+        let op = body.op(inst);
+        if (op != IrOp.struct_new && op != IrOp.struct_new_default) {
+          continue;
+        }
+        let ref = body.refTable[body.b[inst]];
+        if (!(ref is IrRefType) || !(ref.target is WasmStruct)) {
+          continue;
+        }
+        let s = ref.target as WasmStruct;
+        if (allocated.has(s)) {
+          continue;
+        }
+        allocated.add(s);
+        var cur: WasmStruct | null = s;
+        while (cur != null && !this.#built.has(cur)) {
+          this.#built.add(cur);
+          cur = cur.superStruct;
+        }
+      }
+    }
+  }
+
+  /**
+   * Whether the module's vtable globals are every vtable a slot of
+   * `owner` can be read from: no body builds a value of `owner` or of
+   * a struct that extends it.
+   */
+  globalsHoldEvery(owner: WasmStruct): boolean {
+    return !this.#built.has(owner);
   }
 }
 
@@ -194,7 +244,12 @@ function resolveCallee(cx: DevirtContext, body: IrBody,
   }
 
   // Hierarchy: every vtable global whose struct is `vst` or extends
-  // it could be the runtime vtable; they must agree on the slot.
+  // it could be the runtime vtable; they must agree on the slot. When
+  // some body builds a vtable of that kind, the globals are not all of
+  // them.
+  if (!cx.globalsHoldEvery(vst)) {
+    return null;
+  }
   var agreed: WasmFunction | null = null;
   var agreedUid = -1;
   for (let cand in cx.candidates) {
@@ -221,10 +276,13 @@ function resolveCallee(cx: DevirtContext, body: IrBody,
  * `owner` or extends it install at field `slot` of `owner`: the
  * implementations a dispatch through that slot can reach, as far as
  * the module's globals say. -1 when some candidate has no function
- * there.
+ * there, or when some body builds a vtable of `owner`'s kind.
  */
 export function slotImplementationCount(cx: DevirtContext, owner: WasmStruct,
     slot: i32): i32 {
+  if (!cx.globalsHoldEvery(owner)) {
+    return -1;
+  }
   let seen = new HashSet<i32>();
   for (let cand in cx.candidates) {
     if (!extendsStruct(cand.init.structType, owner)) {
