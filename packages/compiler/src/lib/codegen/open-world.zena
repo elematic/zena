@@ -132,7 +132,17 @@ export final class OpenWorld {
       siblings.push(declaration);
     }
     for (let implemented in declaration.implementsList) {
-      listIn(this.#implementers, canonicalInterface(implemented)).push(declaration);
+      // Not `listIn`: this would be its third pair of type arguments,
+      // and the compiler copies a third specialization with the wrong
+      // types (#1575), which made its own module invalid.
+      let key = canonicalInterface(implemented);
+      if (let (true, classes) = this.#implementers.get(key)) {
+        classes.push(declaration);
+      } else {
+        let classes = new GrowableArray<ClassType>();
+        classes.push(declaration);
+        this.#implementers[key] = classes;
+      }
     }
     let variants = declaration.sealedVariants;
     if (variants != null) {
