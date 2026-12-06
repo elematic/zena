@@ -407,5 +407,131 @@ export let tests = suite(
         equal(ed.handleKey({key: 'l', control: true}).kind, LineEditorKind.ClearScreen);
       }
     );
+
+    test(
+      'parses APC, OSC title, DCS skip, charset designation, and PTY bare LF',
+      () => {
+        let buf = new TerminalBuffer(20, 6);
+        buf.implicitCrOnLf = false;
+
+        let apcPayloads = new GrowableArray<String>();
+        let oscEvents = new GrowableArray<String>();
+        buf.onApc = (payload) => {
+          apcPayloads.push(payload);
+        };
+        buf.onOsc = (code, payload) => {
+          oscEvents.push(`${code}:${payload}`);
+        };
+
+        // Bare LF preserves column when implicitCrOnLf is false.
+        buf.write('ab\ncd\r\nef');
+        equal(buf.lineAt(0).plainText(), 'ab');
+        equal(buf.lineAt(1).plainText(), '  cd');
+        equal(buf.lineAt(2).plainText(), 'ef');
+
+        // OSC 2 sets window title; ESC ( B charset designator does not print 'B';
+        // DCS is skipped; APC invokes onApc without touching cells.
+        buf.write(
+          `${E}]2;my-zsh${byteStr(7)}`
+            + `${E}(B`
+            + `${E}Pignored-dcs${E}\\`
+            + `${E}_ZFX;a=probe${E}\\`
+            + '!'
+        );
+        equal(buf.title, 'my-zsh');
+        equal(oscEvents.length, 1);
+        equal(oscEvents[0], '2:my-zsh');
+        equal(apcPayloads.length, 1);
+        equal(apcPayloads[0], 'ZFX;a=probe');
+        equal(buf.lineAt(2).plainText(), 'ef!');
+      }
+    );
+
+    test(
+      'supports alt screen (?1049), scroll regions (DECSTBM), IL/DL, ICH/DCH/ECH, and DSR/DA1',
+      () => {
+        let buf = new TerminalBuffer(20, 5);
+        buf.implicitCrOnLf = false;
+        let replies = new GrowableArray<String>();
+        buf.onReply = (data) => {
+          replies.push(data);
+        };
+
+        buf.write('primary-0\r\nprimary-1');
+        equal(buf.cursorRow, 1);
+        equal(buf.cursorCol, 9);
+
+        // Enter alt screen, draw inside a scroll region [2..4], test IL/DL/RI.
+        buf.write(`${E}[?1049h`);
+        isTrue(buf.inAltScreen);
+        buf.write('HDR\r\nrow1\r\nrow2\r\nrow3\r\nFTR');
+        buf.write(`${E}[2;4r`); // scroll region rows 2..4 (0-based 1..3)
+        buf.write(`${E}[4;1H\n`); // LF at bottom of scroll region scrolls rows 1..3 up
+        equal(buf.lineAt(0).plainText(), 'HDR');
+        equal(buf.lineAt(1).plainText(), 'row2');
+        equal(buf.lineAt(2).plainText(), 'row3');
+        equal(buf.lineAt(3).plainText(), '');
+        equal(buf.lineAt(4).plainText(), 'FTR');
+
+        // Reverse index at top of scroll region scrolls region down.
+        buf.write(`${E}[2;1H${E}Mtop`);
+        equal(buf.lineAt(1).plainText(), 'top');
+        equal(buf.lineAt(2).plainText(), 'row2');
+        equal(buf.lineAt(4).plainText(), 'FTR');
+
+        // ICH, DCH, ECH on row 1.
+        buf.write(`${E}[2;2H${E}[2@XY`); // insert 2 spaces at col 1, write XY -> 'tXYop'
+        equal(buf.lineAt(1).plainText(), 'tXYop');
+        buf.write(`${E}[2;2H${E}[2P`); // delete 2 chars at col 1 -> 'top'
+        equal(buf.lineAt(1).plainText(), 'top');
+        buf.write(`${E}[2;2H${E}[1X`); // erase 1 char at col 1 -> 't p'
+        equal(buf.lineAt(1).plainText(), 't p');
+
+        // DSR cursor position & DA1 reply.
+        buf.write(`${E}[2;3H${E}[6n${E}[c`);
+        equal(replies.length, 2);
+        equal(replies[0], `${E}[2;3R`);
+        equal(replies[1], `${E}[?62;22c`);
+
+        // Leave alt screen restores primary buffer & cursor.
+        buf.write(`${E}[?1049l`);
+        isFalse(buf.inAltScreen);
+        equal(buf.lineAt(0).plainText(), 'primary-0');
+        equal(buf.lineAt(1).plainText(), 'primary-1');
+        equal(buf.cursorRow, 1);
+        equal(buf.cursorCol, 9);
+
+        // DECCKM and bracketed paste modes affect encodeVtKey.
+        buf.write(`${E}[?1h${E}[?2004h`);
+        isTrue(buf.applicationCursorKeys);
+        isTrue(buf.bracketedPaste);
+        equal(encodeVtKey({key: 'ArrowUp'}, buf.applicationCursorKeys, buf.bracketedPaste), `${E}OA`);
+        equal(
+          encodeVtKey({key: 'Paste', text: 'abc'}, buf.applicationCursorKeys, buf.bracketedPaste),
+          `${E}[200~abc${E}[201~`
+        );
+      }
+    );
+
+    test('anchors inline micro-app blocks and preserves them across reflow', () => {
+      let buf = new TerminalBuffer(12, 6);
+      buf.write('before');
+      let lineId = buf.insertInlineBlock(7);
+      buf.write('after');
+
+      equal(buf.lineAt(0).plainText(), 'before');
+      isTrue(buf.lineAt(1).isInlineBlock);
+      equal(buf.lineAt(1).inlineBlockId, 7);
+      equal(buf.lineAt(1).id, lineId);
+      equal(buf.lineAt(2).plainText(), 'after');
+
+      buf.resize(8, 6);
+      isTrue(buf.lineAt(1).isInlineBlock);
+      equal(buf.lineAt(1).inlineBlockId, 7);
+
+      buf.removeInlineBlock(7);
+      equal(buf.lineAt(0).plainText(), 'before');
+      equal(buf.lineAt(1).plainText(), 'after');
+    });
   }
 );

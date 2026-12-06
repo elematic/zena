@@ -150,15 +150,22 @@ export final class TerminalSpan {
 // Terminal line
 // ---------------------------------------------------------------------------
 
-/** One logical row of styled character cells in the terminal buffer. */
+/** One logical row of styled character cells (or an inline micro-app anchor) in the terminal buffer. */
 export final class TerminalLine {
   id: i32;
   var version: i32 = 0;
   var softWrapped: boolean = false;
+  var inlineBlockId: i32 = 0;
   var #chars = new GrowableArray<String>();
   var #styles = new GrowableArray<CellStyle>();
 
   new(this.id);
+
+  isInlineBlock: boolean {
+    get {
+      return this.inlineBlockId != 0;
+    }
+  }
 
   length: i32 {
     get {
@@ -234,6 +241,90 @@ export final class TerminalLine {
     if (this.#chars.length > 0) {
       this.#chars = new GrowableArray<String>();
       this.#styles = new GrowableArray<CellStyle>();
+      this.version += 1;
+    }
+  }
+
+  /** Insert `count` blank cells at `atCol`, shifting cells right and truncating at `maxCols` (`ICH`). */
+  insertChars(atCol: i32, count: i32, maxCols: i32): void {
+    if (count <= 0 || atCol < 0 || atCol >= maxCols) {
+      return;
+    }
+    while (this.#chars.length < atCol) {
+      this.#chars.push(' ');
+      this.#styles.push(defaultCellStyle);
+    }
+    let nextChars = new GrowableArray<String>();
+    let nextStyles = new GrowableArray<CellStyle>();
+    var i = 0;
+    while (i < atCol && i < this.#chars.length) {
+      nextChars.push(this.#chars[i]);
+      nextStyles.push(this.#styles[i]);
+      i += 1;
+    }
+    var k = 0;
+    while (k < count && nextChars.length < maxCols) {
+      nextChars.push(' ');
+      nextStyles.push(defaultCellStyle);
+      k += 1;
+    }
+    while (i < this.#chars.length && nextChars.length < maxCols) {
+      nextChars.push(this.#chars[i]);
+      nextStyles.push(this.#styles[i]);
+      i += 1;
+    }
+    this.#chars = nextChars;
+    this.#styles = nextStyles;
+    this.softWrapped = false;
+    this.version += 1;
+  }
+
+  /** Delete `count` cells starting at `atCol`, shifting remaining cells left (`DCH`). */
+  deleteChars(atCol: i32, count: i32): void {
+    if (count <= 0 || atCol < 0 || atCol >= this.#chars.length) {
+      return;
+    }
+    let nextChars = new GrowableArray<String>();
+    let nextStyles = new GrowableArray<CellStyle>();
+    var i = 0;
+    while (i < atCol) {
+      nextChars.push(this.#chars[i]);
+      nextStyles.push(this.#styles[i]);
+      i += 1;
+    }
+    var j = atCol + count;
+    while (j < this.#chars.length) {
+      nextChars.push(this.#chars[j]);
+      nextStyles.push(this.#styles[j]);
+      j += 1;
+    }
+    this.#chars = nextChars;
+    this.#styles = nextStyles;
+    this.softWrapped = false;
+    this.version += 1;
+  }
+
+  /** Replace `count` cells starting at `atCol` with blank default cells (`ECH`). */
+  eraseChars(atCol: i32, count: i32): void {
+    if (count <= 0 || atCol < 0) {
+      return;
+    }
+    let limit = if (atCol + count < this.#chars.length) {
+      atCol + count;
+    } else {
+      this.#chars.length;
+    };
+    var changed = false;
+    var i = atCol;
+    while (i < limit) {
+      if (this.#chars[i] != ' ' || !this.#styles[i].isDefault) {
+        this.#chars[i] = ' ';
+        this.#styles[i] = defaultCellStyle;
+        changed = true;
+      }
+      i += 1;
+    }
+    if (changed) {
       this.version += 1;
     }
   }
@@ -353,19 +444,39 @@ function splitCsiParams(raw: String) {
   return result;
 }
 
+function makeEsc() {
+  let sb = new StringBuilder(1);
+  sb.appendByte(27);
+  return sb.toString();
+}
+
+function makeByteString(b: i32) {
+  let sb = new StringBuilder(1);
+  sb.appendByte(b);
+  return sb.toString();
+}
+
+let VT_ESC = makeEsc();
+let VT_DEL = makeByteString(127);
+
 let PARSE_GROUND: i32 = 0;
 let PARSE_ESC: i32 = 1;
 let PARSE_CSI: i32 = 2;
 let PARSE_OSC: i32 = 3;
 let PARSE_OSC_ESC: i32 = 4;
+let PARSE_APC: i32 = 5;
+let PARSE_APC_ESC: i32 = 6;
+let PARSE_IGNORE_STR: i32 = 7;
+let PARSE_IGNORE_STR_ESC: i32 = 8;
+let PARSE_CHARSET: i32 = 9;
 
 // ---------------------------------------------------------------------------
 // TerminalBuffer
 // ---------------------------------------------------------------------------
 
 /**
- * Stateful terminal screen buffer with scrollback history and streaming
- * ANSI/VT parser.
+ * Stateful terminal screen buffer with scrollback history, alternate screen,
+ * scroll regions, inline micro-app anchors, and streaming ANSI/VT/OSC/APC parser.
  */
 export final class TerminalBuffer {
   var #columns: i32;
@@ -381,12 +492,104 @@ export final class TerminalBuffer {
   var #nextLineId: i32 = 1;
   var #version: i32 = 0;
 
+  // Scroll region (0-based inclusive rows within active screen).
+  var #scrollTop: i32 = 0;
+  var #scrollBottom: i32;
+
+  // Saved primary screen state while alternate screen (`?1049`) is active.
+  var #inAltScreen: boolean = false;
+  var #savedPrimaryLines: GrowableArray<TerminalLine> | null = null;
+  var #savedPrimaryScreenTop: i32 = 0;
+  var #savedPrimaryCursorRow: i32 = 0;
+  var #savedPrimaryCursorCol: i32 = 0;
+  var #savedPrimaryPendingWrap: boolean = false;
+  var #savedPrimaryStyle: CellStyle = defaultCellStyle;
+
+  // DECSC / DECRC saved cursor.
+  var #savedCursorRow: i32 = 0;
+  var #savedCursorCol: i32 = 0;
+  var #savedCursorStyle: CellStyle = defaultCellStyle;
+  var #savedCursorPendingWrap: boolean = false;
+
+  // Terminal input/display modes.
+  var #implicitCrOnLf: boolean = true;
+  var #applicationCursorKeys: boolean = false;
+  var #bracketedPaste: boolean = false;
+  var #title: String = '';
+
+  // Protocol callbacks.
+  var #onApc: ((payload: String) => void) | null = null;
+  var #onOsc: ((code: i32, payload: String) => void) | null = null;
+  var #onReply: ((data: String) => void) | null = null;
+
   var #parseState: i32 = PARSE_GROUND;
   var #csiBuf = new StringBuilder(32);
+  var #oscBuf = new StringBuilder(64);
+  var #apcBuf = new StringBuilder(128);
   var #utf8Carry: String = '';
 
-  new(columns: i32 = 80, rows: i32 = 24, maxScrollback: i32 = 2000) : #columns = if (columns > 0) columns else 80, #rows = if (rows > 0) rows else 24, #maxScrollback = if (maxScrollback >= 0) maxScrollback else 0 {
+  new(columns: i32 = 80, rows: i32 = 24, maxScrollback: i32 = 2000) : #columns = if (columns > 0) columns else 80, #rows = if (rows > 0) rows else 24, #maxScrollback = if (maxScrollback >= 0) maxScrollback else 0, #scrollBottom = (if (rows > 0) rows else 24) - 1 {
     this.#lines.push(this.#allocLine());
+  }
+
+  implicitCrOnLf: boolean {
+    get {
+      return this.#implicitCrOnLf;
+    }
+    set(v) {
+      this.#implicitCrOnLf = v;
+    }
+  }
+
+  applicationCursorKeys: boolean {
+    get {
+      return this.#applicationCursorKeys;
+    }
+  }
+
+  bracketedPaste: boolean {
+    get {
+      return this.#bracketedPaste;
+    }
+  }
+
+  inAltScreen: boolean {
+    get {
+      return this.#inAltScreen;
+    }
+  }
+
+  title: String {
+    get {
+      return this.#title;
+    }
+  }
+
+  onApc: ((payload: String) => void) | null {
+    get {
+      return this.#onApc;
+    }
+    set(fn) {
+      this.#onApc = fn;
+    }
+  }
+
+  onOsc: ((code: i32, payload: String) => void) | null {
+    get {
+      return this.#onOsc;
+    }
+    set(fn) {
+      this.#onOsc = fn;
+    }
+  }
+
+  onReply: ((data: String) => void) | null {
+    get {
+      return this.#onReply;
+    }
+    set(fn) {
+      this.#onReply = fn;
+    }
   }
 
   columns: i32 {
@@ -508,13 +711,32 @@ export final class TerminalBuffer {
       return;
     }
     if (nextCols != this.#columns) {
+      if (this.#inAltScreen) {
+        this.#columns = nextCols;
+        this.#rows = nextRows;
+        this.#scrollTop = 0;
+        this.#scrollBottom = this.#rows - 1;
+        if (this.#cursorRow >= this.#rows) {
+          this.#cursorRow = this.#rows - 1;
+        }
+        if (this.#cursorCol >= this.#columns) {
+          this.#cursorCol = this.#columns - 1;
+        }
+        this.#pendingWrap = false;
+        this.#version += 1;
+        return;
+      }
       this.#reflow(nextCols, nextRows);
+      this.#scrollTop = 0;
+      this.#scrollBottom = this.#rows - 1;
       this.#version += 1;
       return;
     }
 
     let absRow = this.#screenTop + this.#cursorRow;
     this.#rows = nextRows;
+    this.#scrollTop = 0;
+    this.#scrollBottom = this.#rows - 1;
     if (absRow >= this.#screenTop + this.#rows) {
       this.#screenTop = absRow - this.#rows + 1;
     } else if (this.#lines.length < this.#screenTop + this.#rows) {
@@ -558,10 +780,10 @@ export final class TerminalBuffer {
         end += 1;
       }
 
-      // Fast path: an unwrapped single row that still fits within `nextCols`
-      // needs no reflow at all — keep the exact `TerminalLine` (same id &
-      // version) so `TerminalView` does zero work for untouched rows.
-      if (start == end && this.#lines[start].length <= nextCols) {
+      // Fast path: inline micro-app blocks and unwrapped single rows that still
+      // fit within `nextCols` need no reflow — keep the exact `TerminalLine`.
+      if (this.#lines[start].isInlineBlock
+        || (start == end && this.#lines[start].length <= nextCols)) {
         let kept = this.#lines[start];
         let outRow = newLines.length;
         newLines.push(kept);
@@ -707,6 +929,74 @@ export final class TerminalBuffer {
     this.#trimScrollback();
   }
 
+  /** Insert an inline micro-app block anchor at the current cursor position. */
+  insertInlineBlock(blockId: i32): i32 {
+    if (this.#inAltScreen) {
+      this.#leaveAltScreen();
+    }
+    this.#pendingWrap = false;
+    // Start a new row if the current line already has text or another block.
+    let current = this.#ensureCurrentLine();
+    if (current.length > 0 || current.isInlineBlock) {
+      this.#cursorCol = 0;
+      this.#lineFeed();
+    }
+    // Always allocate a fresh `TerminalLine` with a new `id` so `TerminalView`
+    // creates an inline-block row view rather than reusing a text row view.
+    let blockLine = this.#allocLine();
+    blockLine.inlineBlockId = blockId;
+    blockLine.version = 1;
+    let abs = this.#screenTop + this.#cursorRow;
+    this.#ensureScreenRow(this.#cursorRow);
+    this.#lines[abs] = blockLine;
+    let lineId = blockLine.id;
+
+    // Move the cursor onto a fresh text row directly beneath the inline block.
+    this.#cursorCol = 0;
+    this.#lineFeed();
+    this.#version += 1;
+    return lineId;
+  }
+
+  /** Remove an inline micro-app block row from the scrollback buffer. */
+  removeInlineBlock(blockId: i32): void {
+    var idx = -1;
+    var i = 0;
+    while (i < this.#lines.length) {
+      if (this.#lines[i].inlineBlockId == blockId) {
+        idx = i;
+        break;
+      }
+      i += 1;
+    }
+    if (idx < 0) {
+      return;
+    }
+    let kept = new GrowableArray<TerminalLine>(this.#lines.length);
+    var j = 0;
+    while (j < this.#lines.length) {
+      if (j != idx) {
+        kept.push(this.#lines[j]);
+      }
+      j += 1;
+    }
+    if (kept.length == 0) {
+      kept.push(this.#allocLine());
+    }
+    this.#lines = kept;
+    if (idx < this.#screenTop && this.#screenTop > 0) {
+      this.#screenTop -= 1;
+    } else if (idx >= this.#screenTop
+      && idx < this.#screenTop + this.#cursorRow
+      && this.#cursorRow > 0) {
+      this.#cursorRow -= 1;
+    }
+    if (this.#screenTop >= this.#lines.length) {
+      this.#screenTop = this.#lines.length - 1;
+    }
+    this.#version += 1;
+  }
+
   /** Clear scrollback and active screen, moving cursor to (0, 0). */
   clear(): void {
     this.#lines = new GrowableArray<TerminalLine>();
@@ -715,15 +1005,24 @@ export final class TerminalBuffer {
     this.#cursorRow = 0;
     this.#cursorCol = 0;
     this.#pendingWrap = false;
+    this.#scrollTop = 0;
+    this.#scrollBottom = this.#rows - 1;
     this.#version += 1;
   }
 
   /** Reset parser state, SGR style, cursor visibility, and clear the buffer. */
   reset(): void {
+    this.#inAltScreen = false;
+    this.#savedPrimaryLines = null;
+    this.#applicationCursorKeys = false;
+    this.#bracketedPaste = false;
+    this.#title = '';
     this.#style = defaultCellStyle;
     this.#cursorVisible = true;
     this.#parseState = PARSE_GROUND;
     this.#csiBuf = new StringBuilder(32);
+    this.#oscBuf = new StringBuilder(64);
+    this.#apcBuf = new StringBuilder(128);
     this.#utf8Carry = '';
     this.clear();
   }
@@ -753,10 +1052,11 @@ export final class TerminalBuffer {
           this.#pendingWrap = false;
           i += 1;
         } else if (b == 10 || b == 11 || b == 12) {
-          // Implicit ONLCR: WASI streams emit bare `\n`, so LF also resets column 0.
           this.#pendingWrap = false;
           this.#ensureCurrentLine().softWrapped = false;
-          this.#cursorCol = 0;
+          if (this.#implicitCrOnLf) {
+            this.#cursorCol = 0;
+          }
           this.#lineFeed();
           i += 1;
         } else if (b == 8) {
@@ -795,14 +1095,51 @@ export final class TerminalBuffer {
         } else if (b == 93) {
           // ']' -> OSC
           this.#parseState = PARSE_OSC;
+          this.#oscBuf = new StringBuilder(64);
+        } else if (b == 95) {
+          // '_' -> APC (`ESC _ ... ESC \`)
+          this.#parseState = PARSE_APC;
+          this.#apcBuf = new StringBuilder(128);
+        } else if (b == 80 || b == 88 || b == 94) {
+          // 'P' (DCS), 'X' (SOS), '^' (PM) -> ignore until ST
+          this.#parseState = PARSE_IGNORE_STR;
+        } else if (b == 40 || b == 41 || b == 42 || b == 43) {
+          // '(', ')', '*', '+' -> charset designation (consume next byte)
+          this.#parseState = PARSE_CHARSET;
+        } else if (b == 55) {
+          // '7' -> DECSC save cursor
+          this.#saveCursor();
+          this.#parseState = PARSE_GROUND;
+        } else if (b == 56) {
+          // '8' -> DECRC restore cursor
+          this.#restoreCursor();
+          this.#parseState = PARSE_GROUND;
+        } else if (b == 68) {
+          // 'D' -> IND (index / line feed)
+          this.#pendingWrap = false;
+          this.#lineFeed();
+          this.#parseState = PARSE_GROUND;
+        } else if (b == 69) {
+          // 'E' -> NEL (next line)
+          this.#pendingWrap = false;
+          this.#cursorCol = 0;
+          this.#lineFeed();
+          this.#parseState = PARSE_GROUND;
+        } else if (b == 77) {
+          // 'M' -> RI (reverse index)
+          this.#reverseIndex();
+          this.#parseState = PARSE_GROUND;
         } else if (b == 99) {
           // ESC c -> full reset (RIS)
           this.#parseState = PARSE_GROUND;
           this.reset();
         } else {
-          // Ignore other 2-byte ESC sequences cleanly.
+          // Ignore other 2-byte ESC sequences cleanly (e.g. ESC =, ESC >).
           this.#parseState = PARSE_GROUND;
         }
+        i += 1;
+      } else if (this.#parseState == PARSE_CHARSET) {
+        this.#parseState = PARSE_GROUND;
         i += 1;
       } else if (this.#parseState == PARSE_CSI) {
         if (b >= 0x40 && b <= 0x7E) {
@@ -820,21 +1157,64 @@ export final class TerminalBuffer {
           this.#cursorCol = 0;
           this.#pendingWrap = false;
         } else if (b == 10) {
-          this.#cursorCol = 0;
+          if (this.#implicitCrOnLf) {
+            this.#cursorCol = 0;
+          }
           this.#pendingWrap = false;
           this.#lineFeed();
         }
         i += 1;
       } else if (this.#parseState == PARSE_OSC) {
         if (b == 7) {
+          let raw = this.#oscBuf.toString();
+          this.#oscBuf = new StringBuilder(64);
           this.#parseState = PARSE_GROUND;
+          this.#dispatchOsc(raw);
         } else if (b == 27) {
           this.#parseState = PARSE_OSC_ESC;
+        } else {
+          this.#oscBuf.appendByte(b);
+        }
+        i += 1;
+      } else if (this.#parseState == PARSE_OSC_ESC) {
+        let raw = this.#oscBuf.toString();
+        this.#oscBuf = new StringBuilder(64);
+        this.#parseState = PARSE_GROUND;
+        if (b == 92) {
+          this.#dispatchOsc(raw);
+        }
+        i += 1;
+      } else if (this.#parseState == PARSE_APC) {
+        if (b == 27) {
+          this.#parseState = PARSE_APC_ESC;
+        } else {
+          this.#apcBuf.appendByte(b);
+        }
+        i += 1;
+      } else if (this.#parseState == PARSE_APC_ESC) {
+        if (b == 92) {
+          let payload = this.#apcBuf.toString();
+          this.#apcBuf = new StringBuilder(128);
+          this.#parseState = PARSE_GROUND;
+          let cb = this.#onApc;
+          if (cb != null) {
+            cb(payload);
+          }
+        } else {
+          // ESC inside APC not followed by '\': keep buffering or resync.
+          this.#apcBuf.appendByte(27);
+          this.#apcBuf.appendByte(b);
+          this.#parseState = PARSE_APC;
+        }
+        i += 1;
+      } else if (this.#parseState == PARSE_IGNORE_STR) {
+        if (b == 27) {
+          this.#parseState = PARSE_IGNORE_STR_ESC;
         }
         i += 1;
       } else {
-        // PARSE_OSC_ESC: expecting '\' (ST) to terminate OSC.
-        this.#parseState = PARSE_GROUND;
+        // PARSE_IGNORE_STR_ESC: expecting '\' (ST).
+        this.#parseState = if (b == 92) PARSE_GROUND else PARSE_IGNORE_STR;
         i += 1;
       }
     }
@@ -847,18 +1227,195 @@ export final class TerminalBuffer {
     return new TerminalLine(id);
   }
 
-  #ensureCurrentLine(): TerminalLine {
-    let abs = this.#screenTop + this.#cursorRow;
+  #ensureScreenRow(row: i32): TerminalLine {
+    let abs = this.#screenTop + row;
     while (this.#lines.length <= abs) {
       this.#lines.push(this.#allocLine());
     }
     return this.#lines[abs];
   }
 
-  #lineFeed(): void {
-    if (this.#cursorRow + 1 < this.#rows) {
-      this.#cursorRow += 1;
+  #ensureCurrentLine(): TerminalLine {
+    return this.#ensureScreenRow(this.#cursorRow);
+  }
+
+  #saveCursor(): void {
+    this.#savedCursorRow = this.#cursorRow;
+    this.#savedCursorCol = this.#cursorCol;
+    this.#savedCursorStyle = this.#style;
+    this.#savedCursorPendingWrap = this.#pendingWrap;
+  }
+
+  #restoreCursor(): void {
+    this.#cursorRow = if (this.#savedCursorRow < 0) {
+      0;
+    } else if (this.#savedCursorRow >= this.#rows) {
+      this.#rows - 1;
     } else {
+      this.#savedCursorRow;
+    };
+    this.#cursorCol = if (this.#savedCursorCol < 0) {
+      0;
+    } else if (this.#savedCursorCol >= this.#columns) {
+      this.#columns - 1;
+    } else {
+      this.#savedCursorCol;
+    };
+    this.#style = this.#savedCursorStyle;
+    this.#pendingWrap = this.#savedCursorPendingWrap;
+    this.#ensureCurrentLine();
+  }
+
+  #enterAltScreen(): void {
+    if (this.#inAltScreen) {
+      return;
+    }
+    this.#savedPrimaryLines = this.#lines;
+    this.#savedPrimaryScreenTop = this.#screenTop;
+    this.#savedPrimaryCursorRow = this.#cursorRow;
+    this.#savedPrimaryCursorCol = this.#cursorCol;
+    this.#savedPrimaryPendingWrap = this.#pendingWrap;
+    this.#savedPrimaryStyle = this.#style;
+
+    this.#inAltScreen = true;
+    this.#lines = new GrowableArray<TerminalLine>(this.#rows);
+    var r = 0;
+    while (r < this.#rows) {
+      this.#lines.push(this.#allocLine());
+      r += 1;
+    }
+    this.#screenTop = 0;
+    this.#cursorRow = 0;
+    this.#cursorCol = 0;
+    this.#pendingWrap = false;
+    this.#scrollTop = 0;
+    this.#scrollBottom = this.#rows - 1;
+  }
+
+  #leaveAltScreen(): void {
+    if (!this.#inAltScreen) {
+      return;
+    }
+    this.#inAltScreen = false;
+    let saved = this.#savedPrimaryLines;
+    this.#savedPrimaryLines = null;
+    if (saved != null) {
+      this.#lines = saved;
+      this.#screenTop = this.#savedPrimaryScreenTop;
+      this.#cursorRow = this.#savedPrimaryCursorRow;
+      this.#cursorCol = this.#savedPrimaryCursorCol;
+      this.#pendingWrap = this.#savedPrimaryPendingWrap;
+      this.#style = this.#savedPrimaryStyle;
+    } else {
+      this.clear();
+    }
+    this.#scrollTop = 0;
+    this.#scrollBottom = this.#rows - 1;
+    if (this.#cursorRow >= this.#rows) {
+      this.#cursorRow = this.#rows - 1;
+    }
+    if (this.#cursorCol >= this.#columns) {
+      this.#cursorCol = this.#columns - 1;
+    }
+    this.#ensureCurrentLine();
+  }
+
+  #scrollRegionUp(topRow: i32, bottomRow: i32, count: i32): void {
+    if (count <= 0 || topRow < 0 || bottomRow >= this.#rows || topRow > bottomRow) {
+      return;
+    }
+    let span = bottomRow - topRow + 1;
+    let n = if (count > span) span else count;
+
+    // Full primary screen scrolling pushes evicted top lines into scrollback.
+    if (!this.#inAltScreen && topRow == 0 && bottomRow == this.#rows - 1) {
+      var k = 0;
+      while (k < n) {
+        this.#screenTop += 1;
+        this.#trimScrollback();
+        this.#ensureScreenRow(this.#rows - 1);
+        k += 1;
+      }
+      return;
+    }
+
+    // Ensure every row in the region exists before shifting.
+    this.#ensureScreenRow(bottomRow);
+    let absTop = this.#screenTop + topRow;
+    let absBot = this.#screenTop + bottomRow;
+    var r = absTop;
+    while (r <= absBot - n) {
+      this.#lines[r] = this.#lines[r + n];
+      r += 1;
+    }
+    while (r <= absBot) {
+      this.#lines[r] = this.#allocLine();
+      r += 1;
+    }
+  }
+
+  #scrollRegionDown(topRow: i32, bottomRow: i32, count: i32): void {
+    if (count <= 0 || topRow < 0 || bottomRow >= this.#rows || topRow > bottomRow) {
+      return;
+    }
+    let span = bottomRow - topRow + 1;
+    let n = if (count > span) span else count;
+    this.#ensureScreenRow(bottomRow);
+    let absTop = this.#screenTop + topRow;
+    let absBot = this.#screenTop + bottomRow;
+    var r = absBot;
+    while (r >= absTop + n) {
+      this.#lines[r] = this.#lines[r - n];
+      r -= 1;
+    }
+    while (r >= absTop) {
+      this.#lines[r] = this.#allocLine();
+      r -= 1;
+    }
+  }
+
+  #reverseIndex(): void {
+    this.#pendingWrap = false;
+    if (this.#cursorRow == this.#scrollTop) {
+      this.#scrollRegionDown(this.#scrollTop, this.#scrollBottom, 1);
+    } else if (this.#cursorRow > 0) {
+      this.#cursorRow -= 1;
+    }
+    this.#ensureCurrentLine();
+  }
+
+  #dispatchOsc(raw: String): void {
+    var sep = -1;
+    var i = 0;
+    while (i < raw.length) {
+      if (raw.getByteAt(i) == 59) {
+        sep = i;
+        break;
+      }
+      i += 1;
+    }
+    let codeStr = if (sep >= 0) raw.sliceBytes(0, sep) else raw;
+    let payload = if (sep >= 0 && sep + 1 <= raw.length) {
+      raw.sliceBytes(sep + 1, raw.length);
+    } else {
+      '';
+    };
+    let code = parseIntOr(codeStr, -1);
+    if (code == 0 || code == 2) {
+      this.#title = payload;
+    }
+    let cb = this.#onOsc;
+    if (cb != null) {
+      cb(code, payload);
+    }
+  }
+
+  #lineFeed(): void {
+    if (this.#cursorRow == this.#scrollBottom) {
+      this.#scrollRegionUp(this.#scrollTop, this.#scrollBottom, 1);
+    } else if (this.#cursorRow + 1 < this.#rows) {
+      this.#cursorRow += 1;
+    } else if (!this.#inAltScreen) {
       this.#screenTop += 1;
       this.#trimScrollback();
     }
@@ -901,17 +1458,34 @@ export final class TerminalBuffer {
     if (rawParams.length > 0 && rawParams.getByteAt(0) == 63) {
       let body = rawParams.sliceBytes(1, rawParams.length);
       let params = splitCsiParams(body);
-      for (let p in params) {
-        if (p == 25) {
-          if (final == 104) {
-            // 'h' -> DECTCEM show cursor
-            this.#cursorVisible = true;
-          } else if (final == 108) {
-            // 'l' -> DECTCEM hide cursor
-            this.#cursorVisible = false;
+      let enable = final == 104;
+      let disable = final == 108;
+      if (enable || disable) {
+        for (let p in params) {
+          if (p == 1) {
+            // DECCKM: application cursor keys
+            this.#applicationCursorKeys = enable;
+          } else if (p == 25) {
+            // DECTCEM: show/hide cursor
+            this.#cursorVisible = enable;
+          } else if (p == 2004) {
+            // Bracketed paste mode
+            this.#bracketedPaste = enable;
+          } else if (p == 47 || p == 1047 || p == 1049) {
+            if (enable) {
+              this.#enterAltScreen();
+            } else {
+              this.#leaveAltScreen();
+            }
           }
         }
       }
+      return;
+    }
+
+    // Secondary/tertiary DA (`CSI > c`, `CSI = c`) — ignore cleanly.
+    if (rawParams.length > 0
+      && (rawParams.getByteAt(0) == 62 || rawParams.getByteAt(0) == 61)) {
       return;
     }
 
@@ -964,6 +1538,12 @@ export final class TerminalBuffer {
       this.#pendingWrap = false;
       let target = (if (p0 <= 0) 1 else p0) - 1;
       this.#cursorCol = if (target < 0) 0 else if (target >= this.#columns) this.#columns - 1 else target;
+    } else if (final == 100) {
+      // 'd' -> VPA (vertical position absolute, 1-based row)
+      this.#pendingWrap = false;
+      let target = (if (p0 <= 0) 1 else p0) - 1;
+      this.#cursorRow = if (target < 0) 0 else if (target >= this.#rows) this.#rows - 1 else target;
+      this.#ensureCurrentLine();
     } else if (final == 72 || final == 102) {
       // 'H' / 'f' -> CUP / HVP (1-based row;col)
       this.#pendingWrap = false;
@@ -1018,6 +1598,83 @@ export final class TerminalBuffer {
       } else if (p0 == 3) {
         // Erase entire screen and scrollback.
         this.clear();
+      }
+    } else if (final == 64) {
+      // '@' -> ICH (insert blank characters)
+      this.#pendingWrap = false;
+      let n = if (p0 <= 0) 1 else p0;
+      this.#ensureCurrentLine().insertChars(this.#cursorCol, n, this.#columns);
+    } else if (final == 80) {
+      // 'P' -> DCH (delete characters)
+      this.#pendingWrap = false;
+      let n = if (p0 <= 0) 1 else p0;
+      this.#ensureCurrentLine().deleteChars(this.#cursorCol, n);
+    } else if (final == 88) {
+      // 'X' -> ECH (erase characters)
+      this.#pendingWrap = false;
+      let n = if (p0 <= 0) 1 else p0;
+      this.#ensureCurrentLine().eraseChars(this.#cursorCol, n);
+    } else if (final == 76) {
+      // 'L' -> IL (insert lines within scroll region)
+      this.#pendingWrap = false;
+      if (this.#cursorRow >= this.#scrollTop && this.#cursorRow <= this.#scrollBottom) {
+        let n = if (p0 <= 0) 1 else p0;
+        this.#scrollRegionDown(this.#cursorRow, this.#scrollBottom, n);
+      }
+    } else if (final == 77) {
+      // 'M' -> DL (delete lines within scroll region)
+      this.#pendingWrap = false;
+      if (this.#cursorRow >= this.#scrollTop && this.#cursorRow <= this.#scrollBottom) {
+        let n = if (p0 <= 0) 1 else p0;
+        this.#scrollRegionUp(this.#cursorRow, this.#scrollBottom, n);
+      }
+    } else if (final == 83) {
+      // 'S' -> SU (scroll up within scroll region)
+      this.#pendingWrap = false;
+      let n = if (p0 <= 0) 1 else p0;
+      this.#scrollRegionUp(this.#scrollTop, this.#scrollBottom, n);
+    } else if (final == 84) {
+      // 'T' -> SD (scroll down within scroll region)
+      this.#pendingWrap = false;
+      let n = if (p0 <= 0) 1 else p0;
+      this.#scrollRegionDown(this.#scrollTop, this.#scrollBottom, n);
+    } else if (final == 114) {
+      // 'r' -> DECSTBM (set top and bottom scroll margins, 1-based inclusive)
+      this.#pendingWrap = false;
+      let top = (if (p0 <= 0) 1 else p0) - 1;
+      let bot = (if (p1 <= 0) this.#rows else p1) - 1;
+      let clampedTop = if (top < 0) 0 else if (top >= this.#rows) this.#rows - 1 else top;
+      let clampedBot = if (bot < 0) 0 else if (bot >= this.#rows) this.#rows - 1 else bot;
+      if (clampedTop < clampedBot) {
+        this.#scrollTop = clampedTop;
+        this.#scrollBottom = clampedBot;
+      } else {
+        this.#scrollTop = 0;
+        this.#scrollBottom = this.#rows - 1;
+      }
+      this.#cursorRow = 0;
+      this.#cursorCol = 0;
+    } else if (final == 115) {
+      // 's' -> SCOSC (save cursor)
+      this.#saveCursor();
+    } else if (final == 117) {
+      // 'u' -> SCORC (restore cursor)
+      this.#restoreCursor();
+    } else if (final == 110) {
+      // 'n' -> DSR (device status report)
+      let cb = this.#onReply;
+      if (cb != null) {
+        if (p0 == 5) {
+          cb(`${VT_ESC}[0n`);
+        } else if (p0 == 6) {
+          cb(`${VT_ESC}[${this.#cursorRow + 1};${this.#cursorCol + 1}R`);
+        }
+      }
+    } else if (final == 99 && p0 == 0) {
+      // 'c' -> DA1 (primary device attributes)
+      let cb = this.#onReply;
+      if (cb != null) {
+        cb(`${VT_ESC}[?62;22c`);
       }
     }
   }
@@ -1115,28 +1772,17 @@ export type VtKeyInput = {
   meta?: boolean,
 };
 
-function makeEsc() {
-  let sb = new StringBuilder(1);
-  sb.appendByte(27);
-  return sb.toString();
-}
-
-function makeByteString(b: i32) {
-  let sb = new StringBuilder(1);
-  sb.appendByte(b);
-  return sb.toString();
-}
-
-let VT_ESC = makeEsc();
-let VT_DEL = makeByteString(127);
-
 /**
  * Convert a ZenaFX keyboard event into the VT byte sequence expected by
  * raw-mode terminal applications (including `zena-lang:terminal`'s `KeyDecoder`).
  *
  * Returns `null` for modifier-only keys or events with no VT representation.
  */
-export function encodeVtKey(input: VtKeyInput): String? {
+export function encodeVtKey(
+  input: VtKeyInput,
+  applicationCursorKeys: boolean = false,
+  bracketedPaste: boolean = false,
+): String? {
   let key = input.key;
   let shift = input.shift ?? false;
   let control = input.control ?? false;
@@ -1145,7 +1791,14 @@ export function encodeVtKey(input: VtKeyInput): String? {
 
   if (key == 'Paste') {
     if (let {text} = input) {
-      return if (text.length > 0) text else null;
+      if (text.length == 0) {
+        return null;
+      }
+      return if (bracketedPaste) {
+        `${VT_ESC}[200~${text}${VT_ESC}[201~`;
+      } else {
+        text;
+      };
     }
     return null;
   }
@@ -1175,17 +1828,18 @@ export function encodeVtKey(input: VtKeyInput): String? {
   if (key == 'Tab') {
     return if (shift) `${VT_ESC}[Z` else '\t';
   }
+  let cursorPrefix = if (applicationCursorKeys) `${VT_ESC}O` else `${VT_ESC}[`;
   if (key == 'ArrowUp') {
-    return `${VT_ESC}[A`;
+    return `${cursorPrefix}A`;
   }
   if (key == 'ArrowDown') {
-    return `${VT_ESC}[B`;
+    return `${cursorPrefix}B`;
   }
   if (key == 'ArrowRight') {
-    return `${VT_ESC}[C`;
+    return `${cursorPrefix}C`;
   }
   if (key == 'ArrowLeft') {
-    return `${VT_ESC}[D`;
+    return `${cursorPrefix}D`;
   }
   if (key == 'Home') {
     return `${VT_ESC}[H`;

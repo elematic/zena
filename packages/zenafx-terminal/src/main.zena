@@ -1,0 +1,735 @@
+/**
+ * Native ZenaFX terminal emulator backed by an OS PTY (`zenafx:host/pty`) and
+ * zero-capability inline/fullscreen micro-app hosting (`zenafx:host/embed`).
+ */
+
+import {Future, TaskGroup} from 'zena:async';
+import {getArguments} from 'zena:cli';
+import {HashMap} from 'zena:collections';
+import {
+  Disposable,
+  Option,
+  Some,
+  StringBuilder,
+  none,
+  some,
+} from 'zena:core';
+import {signal} from 'zena:signals';
+import {Stream} from 'zena:stream';
+import {
+  EmbeddedApp,
+  ExitKind,
+  MountOptions,
+  hasCached,
+  mountBytes,
+  mountCached,
+  mountPath,
+} from 'zenafx:host/embed';
+import {Session, SpawnOptions, spawn} from 'zenafx:host/pty';
+import {Node, createNode, ready, root} from 'zenafx:host/scene';
+import {
+  Align,
+  Answer,
+  Axis,
+  Box,
+  Cursor,
+  Justify,
+  Overflow,
+  Position,
+  Style,
+  TemplateInstance,
+  TerminalInlineBlock,
+  TerminalView,
+  Text,
+  View,
+  defaultTerminalTheme,
+  full,
+  hostNode,
+  px,
+  rgb,
+  ui,
+} from 'zenafx-ui';
+import {
+  ApcFrame,
+  Utf8ChunkDecoder,
+  decodeBytesBase64,
+  decodeTextBase64,
+  encodeBytesBase64,
+  encodeTextBase64,
+  formatZfxApc,
+  parseZfxApc,
+} from './apc.zena';
+
+let shellBg = rgb(0.063, 0.071, 0.102);
+let headerBg = rgb(0.094, 0.106, 0.149);
+let borderTone = rgb(0.165, 0.184, 0.263);
+let inkPrimary = rgb(0.882, 0.902, 0.953);
+let inkMuted = rgb(0.545, 0.592, 0.710);
+let accentBlue = rgb(0.478, 0.635, 0.969);
+let accentGreen = rgb(0.620, 0.808, 0.416);
+
+let rootStyle = Style {
+  width: full,
+  height: full,
+  background: shellBg,
+  padding: { all: 6.0 },
+  gap: 6.0,
+  align: Align.Stretch
+};
+
+let headerStyle = Style {
+  axis: Axis.Row,
+  width: full,
+  shrink: 0.0,
+  background: headerBg,
+  borderColor: borderTone,
+  borderWidth: 1.0,
+  cornerRadius: 6.0,
+  padding: { x: 10.0, y: 5.0 },
+  gap: 10.0,
+  align: Align.Center,
+  justify: Justify.SpaceBetween
+};
+
+let headerGroupStyle = Style {
+  axis: Axis.Row,
+  gap: 10.0,
+  align: Align.Center
+};
+
+let titleStyle = Style {
+  fontSize: 12.0,
+  fontWeight: 600,
+  color: inkPrimary,
+  unselectable: true
+};
+
+let dimStyle = Style {
+  fontFamily: 'monospace',
+  fontSize: 11.0,
+  color: inkMuted,
+  unselectable: true
+};
+
+let statusStyle = Style {
+  fontFamily: 'monospace',
+  fontSize: 11.0,
+  fontWeight: 600,
+  color: accentGreen,
+  unselectable: true
+};
+
+let buttonStyle = Style {
+  padding: { x: 8.0, y: 3.0 },
+  cornerRadius: 4.0,
+  background: rgb(0.15, 0.17, 0.24),
+  borderColor: borderTone,
+  borderWidth: 1.0,
+  cursor: Cursor.Pointer
+};
+
+let buttonTextStyle = Style {
+  fontSize: 11.0,
+  fontWeight: 600,
+  color: inkPrimary,
+  unselectable: true
+};
+
+let returnButtonStyle = Style {
+  padding: { x: 8.0, y: 3.0 },
+  cornerRadius: 4.0,
+  background: rgb(0.22, 0.30, 0.50),
+  borderColor: accentBlue,
+  borderWidth: 1.0,
+  cursor: Cursor.Pointer
+};
+
+let bodyStyle = Style {
+  width: full,
+  height: px(0.0),
+  grow: 1.0,
+  shrink: 1.0,
+  align: Align.Stretch
+};
+
+let fullscreenWrapStyle = Style {
+  position: Position.Absolute,
+  top: px(0.0),
+  left: px(0.0),
+  right: px(0.0),
+  bottom: px(0.0),
+  background: shellBg,
+  borderWidth: 1.0,
+  borderColor: accentBlue,
+  cornerRadius: 6.0,
+  overflow: Overflow.Hidden,
+  align: Align.Stretch
+};
+
+final class PendingOpen {
+  id: String;
+  mode: String;
+  hash: String;
+  path: String;
+  title: String;
+  initData: FixedArray<u8>;
+  heightPx: f32;
+  noreply: boolean;
+  chunks = new StringBuilder(1024);
+
+  new(
+    this.id,
+    this.mode,
+    this.hash,
+    this.path,
+    this.title,
+    this.initData,
+    this.heightPx,
+    this.noreply,
+  );
+}
+
+final class MountedMicroApp {
+  id: String;
+  mode: String;
+  title: String;
+  noreply: boolean;
+  viewport: Node;
+  inlineBlock: TerminalInlineBlock | null;
+  app: EmbeddedApp;
+  var closed: boolean = false;
+
+  new(
+    this.id,
+    this.mode,
+    this.title,
+    this.noreply,
+    this.viewport,
+    this.inlineBlock,
+    this.app,
+  );
+}
+
+final class NativeTerminalApp extends View {
+  #terminal: TerminalView;
+  var #pty: Session | null = null;
+  #writeQueue = new GrowableArray<FixedArray<u8>>();
+  var #writing: boolean = false;
+
+  #pendingOpens = new HashMap<String, PendingOpen>();
+  #mounted = new HashMap<String, MountedMicroApp>();
+
+  @signal var #title: String = 'ZenaFX Terminal';
+  @signal var #status: String = '[starting]';
+  @signal var #dims: String = '80x24';
+  @signal var #fullscreenApp: MountedMicroApp | null = null;
+
+  new() : #terminal = new TerminalView({
+    columns: 80,
+    rows: 24,
+    maxScrollback: 4000,
+    fontSize: 14.0,
+    theme: defaultTerminalTheme,
+    rawMode: true,
+    implicitCrOnLf: false,
+    inputEnabled: true,
+    echoInput: false,
+  }), super() {
+    this.#terminal.onData = (data) => {
+      this.#enqueuePtyWrite(data.toBytes());
+    };
+    this.#terminal.onReply = (data) => {
+      this.#enqueuePtyWrite(data.toBytes());
+    };
+    this.#terminal.onResize = (cols, rows) => {
+      this.#dims = `${cols}x${rows}`;
+      let session = this.#pty;
+      if (session != null) {
+        session.resize(cols as u16, rows as u16);
+      }
+    };
+    this.#terminal.onOsc = (code, payload) => {
+      if ((code == 0 || code == 2) && payload.length > 0) {
+        this.#title = payload;
+      }
+    };
+    this.#terminal.onApc = (raw) => {
+      this.#handleApc(raw);
+    };
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: rootStyle,
+
+      Box {
+        style: headerStyle,
+
+        Box {
+          style: headerGroupStyle,
+
+          Text($(this.#title)) { style: titleStyle }
+          Text($(this.#status)) { style: statusStyle }
+          Text($(this.#dims)) { style: dimStyle }
+        }
+        Box {
+          style: headerGroupStyle,
+
+          $(if (this.#fullscreenApp != null) {
+            @ui Box {
+              style: returnButtonStyle,
+              onPointerDown: (_e) => {
+                let active = this.#fullscreenApp;
+                if (active != null) {
+                  this.#closeMicroApp(active.id, false, '', true);
+                }
+                return Answer.StopPropagation;
+              },
+
+              Text('Return to terminal') { style: buttonTextStyle }
+            };
+          } else {
+            null;
+          })
+          Box {
+            style: buttonStyle,
+            onPointerDown: (_e) => {
+              this.#terminal.clear();
+              this.#terminal.focus();
+              return Answer.StopPropagation;
+            },
+
+            Text('Clear') { style: buttonTextStyle }
+          }
+        }
+      }
+      Box {
+        style: bodyStyle,
+
+        $(this.#terminal)
+        $(if (this.#fullscreenApp != null) {
+          let fs = this.#fullscreenApp;
+          if (fs != null) {
+            @ui Box {
+              style: fullscreenWrapStyle,
+
+              $(hostNode(fs.viewport))
+            };
+          } else {
+            null;
+          };
+        } else {
+          null;
+        })
+      }
+    };
+  }
+
+  async start(): Future<void> {
+    let cliArgs = getArguments();
+    var program: Option<String> = none;
+    let childArgs = new GrowableArray<String>();
+    if (cliArgs.length > 1) {
+      program = some(cliArgs[1]);
+      var i = 2;
+      while (i < cliArgs.length) {
+        childArgs.push(cliArgs[i]);
+        i += 1;
+      }
+    }
+
+    let cols = if (this.#terminal.columns > 0) this.#terminal.columns else 80;
+    let rows = if (this.#terminal.rows > 0) this.#terminal.rows else 24;
+    let emptyEnv: Array<(String, String)> = [];
+
+    let res = spawn(
+      new SpawnOptions(
+        program,
+        childArgs,
+        none,
+        emptyEnv,
+        cols as u16,
+        rows as u16
+      )
+    );
+
+    if (let (true, session) = res) {
+      this.#pty = session;
+      this.#status = '[live]';
+      this.#terminal.focus();
+
+      let outStream = session.output();
+      try {
+        let group = new TaskGroup();
+        group.spawn(() => this.#pumpPtyOutput(outStream));
+        let code = await session.wait();
+        await group.join();
+        this.#status = `[exited:${code}]`;
+        this.#terminal.writeLine(`\r\n[process exited with status ${code}]`);
+      } finally {
+        this.#pty = null;
+        session.[Disposable.dispose]();
+      }
+    } else if (let (false, err) = res) {
+      this.#status = '[error]';
+      this.#terminal.writeLine(`Failed to start PTY: ${err}`);
+    }
+  }
+
+  async #pumpPtyOutput(stream: Stream<u8>): Future<void> {
+    let decoder = new Utf8ChunkDecoder();
+    let buf = new FixedArray<u8>(4096, 0 as u8);
+    while (true) {
+      let n = await stream.read(buf);
+      if (n <= 0) {
+        break;
+      }
+      let text = decoder.decode(buf, n);
+      if (text.length > 0) {
+        this.#terminal.write(text);
+      }
+    }
+    let tail = decoder.flush();
+    if (tail.length > 0) {
+      this.#terminal.write(tail);
+    }
+  }
+
+  #enqueuePtyWrite(bytes: FixedArray<u8>): void {
+    if (bytes.length == 0 || this.#pty == null) {
+      return;
+    }
+    this.#writeQueue.push(bytes);
+    if (!this.#writing) {
+      this.#writing = true;
+      this.#drainPtyWrites();
+    }
+  }
+
+  async #drainPtyWrites(): Future<void> {
+    while (this.#writeQueue.length > 0) {
+      let session = this.#pty;
+      if (session == null) {
+        this.#writeQueue.clear();
+        break;
+      }
+      // Shift from front in FIFO order.
+      let next = this.#writeQueue[0];
+      let rest = new GrowableArray<FixedArray<u8>>();
+      var i = 1;
+      while (i < this.#writeQueue.length) {
+        rest.push(this.#writeQueue[i]);
+        i += 1;
+      }
+      this.#writeQueue.clear();
+      for (let item in rest) {
+        this.#writeQueue.push(item);
+      }
+      await session.write(next);
+    }
+    this.#writing = false;
+  }
+
+  #sendApcReply(header: String, payload: String = ''): void {
+    let frame = formatZfxApc(header, payload);
+    this.#enqueuePtyWrite(frame.toBytes());
+  }
+
+  #handleApc(raw: String): void {
+    let frame = parseZfxApc(raw);
+    if (frame == null) {
+      return;
+    }
+    let action = frame.action;
+    if (action == 'probe') {
+      this.#sendApcReply('a=probe,v=1,cap=inline+fullscreen+cache');
+      return;
+    }
+    if (action == 'query') {
+      let hash = frame.param('h');
+      let ok = if (hash.length == 64 && hasCached(hash)) '1' else '0';
+      this.#sendApcReply(`a=query,h=${hash},ok=${ok}`);
+      return;
+    }
+    if (action == 'open') {
+      this.#handleOpen(frame);
+      return;
+    }
+    if (action == 'chunk') {
+      this.#handleChunk(frame);
+      return;
+    }
+    if (action == 'msg') {
+      let id = frame.param('id');
+      if (let (true, entry) = this.#mounted.get(id)) {
+        if (!entry.closed) {
+          let bytes = decodeBytesBase64(frame.payload);
+          if (bytes != null) {
+            this.#deliverToMicroApp(entry.app, bytes);
+          }
+        }
+      }
+      return;
+    }
+    if (action == 'close') {
+      let id = frame.param('id');
+      let keep = frame.intParam('keep', 1) != 0;
+      let summary = if (frame.hasParam('summary')) {
+        decodeTextBase64(frame.param('summary'));
+      } else {
+        '';
+      };
+      this.#closeMicroApp(id, keep, summary, false);
+    }
+  }
+
+  #handleOpen(frame: ApcFrame): void {
+    let id = frame.param('id', 'app');
+    let mode = frame.param('m', 'inline');
+    let hash = frame.param('h');
+    let path = frame.param('p');
+    let title = if (frame.hasParam('t')) {
+      decodeTextBase64(frame.param('t'), 'Micro-app');
+    } else {
+      'Micro-app';
+    };
+    let initData = if (frame.hasParam('init')) {
+      decodeBytesBase64(frame.param('init')) ?? new FixedArray<u8>(0, 0 as u8);
+    } else {
+      new FixedArray<u8>(0, 0 as u8);
+    };
+    let heightPx = frame.intParam('px', 0) as f32;
+    let noreply = frame.intParam('noreply', 0) != 0;
+    let more = frame.intParam('c', 0) != 0;
+
+    let pending = new PendingOpen(
+      id,
+      mode,
+      hash,
+      path,
+      title,
+      initData,
+      heightPx,
+      noreply
+    );
+    if (frame.payload.length > 0) {
+      pending.chunks.append(frame.payload);
+    }
+    if (more) {
+      this.#pendingOpens[id] = pending;
+    } else {
+      this.#pendingOpens.delete(id);
+      this.#mountPending(pending);
+    }
+  }
+
+  #handleChunk(frame: ApcFrame): void {
+    let id = frame.param('id');
+    if (let (true, pending) = this.#pendingOpens.get(id)) {
+      if (frame.payload.length > 0) {
+        pending.chunks.append(frame.payload);
+      }
+      let more = frame.intParam('c', 0) != 0;
+      if (!more) {
+        this.#pendingOpens.delete(id);
+        this.#mountPending(pending);
+      }
+    }
+  }
+
+  #finishMount(
+    pending: PendingOpen,
+    viewport: Node,
+    app: EmbeddedApp,
+  ): void {
+    let appId = pending.id;
+    let inlineBlock: TerminalInlineBlock | null = if (pending.mode == 'fullscreen') {
+      null;
+    } else {
+      this.#terminal.attachInlineBlock(
+        viewport,
+        pending.title,
+        pending.heightPx,
+        () => {
+          this.#closeMicroApp(appId, false, '', true);
+        }
+      );
+    };
+
+    let mounted = new MountedMicroApp(
+      appId,
+      pending.mode,
+      pending.title,
+      pending.noreply,
+      viewport,
+      inlineBlock,
+      app
+    );
+    this.#mounted[appId] = mounted;
+
+    if (pending.mode == 'fullscreen') {
+      this.#fullscreenApp = mounted;
+    }
+
+    if (!pending.noreply) {
+      this.#sendApcReply(`a=open,id=${appId},ok=1`);
+    }
+
+    let msgStream = app.messages();
+    this.#runMicroAppLifecycle(mounted, msgStream);
+  }
+
+  async #runMicroAppLifecycle(
+    mounted: MountedMicroApp,
+    msgStream: Stream<FixedArray<u8>>,
+  ): Future<void> {
+    try {
+      await this.#pumpMicroAppMessages(mounted, msgStream);
+      await this.#watchMicroAppExit(mounted);
+    } finally {
+      mounted.app.[Disposable.dispose]();
+    }
+  }
+
+  #failMount(pending: PendingOpen, viewport: Node, err: String): void {
+    viewport.[Disposable.dispose]();
+    if (!pending.noreply) {
+      this.#sendApcReply(
+        `a=open,id=${pending.id},ok=0,err=${encodeTextBase64(err)}`
+      );
+    }
+    this.#terminal.writeLine(`[zfx] failed to mount ${pending.title}: ${err}`);
+  }
+
+  #mountPending(pending: PendingOpen): void {
+    // Replace any previous micro-app sharing the same ID.
+    if (this.#mounted.has(pending.id)) {
+      this.#closeMicroApp(pending.id, false, '', false);
+    }
+
+    let viewport = createNode();
+    let mountOpts = new MountOptions(pending.initData, some(pending.title));
+
+    let b64 = pending.chunks.toString();
+    if (b64.length > 0) {
+      let wasm = decodeBytesBase64(b64);
+      if (wasm == null) {
+        this.#failMount(pending, viewport, 'invalid base64 wasm payload');
+        return;
+      }
+      match (mountBytes(viewport, wasm, mountOpts)) {
+        case (true, let app): this.#finishMount(pending, viewport, app)
+        case (false, let err): this.#failMount(pending, viewport, err)
+      }
+      return;
+    }
+
+    if (pending.hash.length == 64) {
+      match (mountCached(viewport, pending.hash, mountOpts)) {
+        case (true, let app): this.#finishMount(pending, viewport, app)
+        case (false, let err): this.#failMount(pending, viewport, err)
+      }
+      return;
+    }
+
+    if (pending.path.length > 0) {
+      match (mountPath(viewport, pending.path, mountOpts)) {
+        case (true, let app): this.#finishMount(pending, viewport, app)
+        case (false, let err): this.#failMount(pending, viewport, err)
+      }
+      return;
+    }
+
+    this.#failMount(pending, viewport, 'missing wasm payload, hash, or path');
+  }
+
+  async #deliverToMicroApp(app: EmbeddedApp, payload: FixedArray<u8>): Future<void> {
+    await app.send(payload);
+  }
+
+  async #pumpMicroAppMessages(mounted: MountedMicroApp, stream: Stream<FixedArray<u8>>): Future<void> {
+    while (true) {
+      let ev = await stream.readOne();
+      if (ev is Some<FixedArray<u8>>) {
+        if (!mounted.noreply) {
+          let encoded = encodeBytesBase64(ev.value);
+          this.#sendApcReply(`a=msg,id=${mounted.id}`, encoded);
+        }
+      } else {
+        break;
+      }
+    }
+  }
+
+  async #watchMicroAppExit(mounted: MountedMicroApp): Future<void> {
+    let exit = await mounted.app.wait();
+    if (mounted.closed) {
+      return;
+    }
+    let kindStr = match (exit.kind) {
+      case ExitKind.Finished: 'finished'
+      case ExitKind.Closed: 'closed'
+      case ExitKind.Trapped: 'trapped'
+    };
+    let summary = if (let Some {value} = exit.summary) value else '';
+
+    if (!mounted.noreply) {
+      if (summary.length > 0) {
+        this.#sendApcReply(
+          `a=close,id=${mounted.id},kind=${kindStr},summary=${encodeTextBase64(summary)}`
+        );
+      } else {
+        this.#sendApcReply(`a=close,id=${mounted.id},kind=${kindStr}`);
+      }
+    }
+
+    let blk = mounted.inlineBlock;
+    if (blk != null) {
+      blk.status = kindStr;
+      if (summary.length > 0) {
+        blk.collapsedSummary = summary;
+      }
+    }
+    if (this.#fullscreenApp == mounted) {
+      this.#fullscreenApp = null;
+    }
+    this.#terminal.focus();
+  }
+
+  #closeMicroApp(id: String, keepBlock: boolean, summary: String, notifyPty: boolean): void {
+    if (let (true, mounted) = this.#mounted.get(id)) {
+      this.#mounted.delete(id);
+      if (!mounted.closed) {
+        mounted.closed = true;
+        mounted.app.close();
+      }
+      if (notifyPty && !mounted.noreply) {
+        this.#sendApcReply(`a=close,id=${id},kind=closed`);
+      }
+      if (this.#fullscreenApp == mounted) {
+        this.#fullscreenApp = null;
+      }
+      let blk = mounted.inlineBlock;
+      if (blk != null) {
+        if (keepBlock && summary.length > 0) {
+          blk.status = 'done';
+          blk.collapsedSummary = summary;
+        } else if (!keepBlock) {
+          this.#terminal.removeInlineBlock(blk.id);
+        }
+      }
+      if (!keepBlock) {
+        mounted.viewport.[Disposable.dispose]();
+      }
+      this.#terminal.focus();
+    }
+  }
+}
+
+export async function main(): Future<void> {
+  let app = new NativeTerminalApp();
+  app.placeIn(root());
+  app.refresh();
+  ready();
+  await app.start();
+}

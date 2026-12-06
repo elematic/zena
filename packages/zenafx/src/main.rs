@@ -280,6 +280,21 @@ struct Cli {
     #[arg(long = "allow-wasm", alias = "allow-spawn")]
     allow_wasm: bool,
 
+    /// Allow the application component to spawn native OS pseudoterminal (PTY)
+    /// sessions via zenafx:host/pty.
+    #[arg(long = "allow-pty")]
+    allow_pty: bool,
+
+    /// Allow the application component to embed zero-capability child ZenaFX
+    /// micro-apps via zenafx:host/embed.
+    #[arg(long = "allow-embed")]
+    allow_embed: bool,
+
+    /// Launch the native ZenaFX terminal emulator (`out/terminal-app.wasm`)
+    /// with PTY and inline micro-app embedding enabled.
+    #[arg(long)]
+    terminal: bool,
+
     /// Directory to pre-open for the component, as HOST or HOST::GUEST
     /// (repeatable).
     #[arg(long = "dir", value_name = "HOST[::GUEST]")]
@@ -449,6 +464,7 @@ fn load_driver_session(
         dirs: dir_mappings,
         args: app_args,
         debug,
+        ..Default::default()
     };
     let scene = if with_chrome {
         match chrome {
@@ -705,6 +721,8 @@ fn main() -> Result<()> {
         app_args.extend_from_slice(&cli.args);
         let capabilities = zenafx::loader::Capabilities {
             allow_wasm: cli.allow_wasm,
+            allow_pty: cli.allow_pty,
+            allow_embed: cli.allow_embed,
             dirs,
             args: app_args,
             debug: cli.debug,
@@ -743,6 +761,67 @@ fn main() -> Result<()> {
         );
     }
 
+    if cli.terminal {
+        let terminal_wasm = std::env::var("ZENAFX_TERMINAL_WASM")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| {
+                zenafx::loader::platform::repo_package_dir().join("out/terminal-app.wasm")
+            });
+        if !terminal_wasm.exists() {
+            anyhow::bail!(
+                "Terminal component not found at {}. Build it with `./target/release/zena run ./packages/zenafx:build:terminal-app`.",
+                terminal_wasm.display()
+            );
+        }
+        let plat_path = match cli.platform {
+            Some(ref plat) => {
+                let p = Path::new(plat);
+                if !p.exists() {
+                    anyhow::bail!("Platform component not found: {plat}");
+                }
+                Some(p)
+            }
+            None => None,
+        };
+        let engine = zenafx::loader::engine(cli.debug)?;
+        let mut app_args = vec![terminal_wasm.display().to_string()];
+        app_args.extend_from_slice(&cli.args);
+        let capabilities = zenafx::loader::Capabilities {
+            allow_wasm: cli.allow_wasm,
+            allow_pty: true,
+            allow_embed: true,
+            dirs: cli
+                .dirs
+                .iter()
+                .map(|d| zena_runtime::DirMapping::parse(d))
+                .collect(),
+            args: app_args,
+            debug: cli.debug,
+        };
+        let mut scene = zenafx::loader::GuestScene::load_with_options(
+            &engine,
+            &terminal_wasm,
+            plat_path,
+            capabilities,
+        )?;
+        match zenafx::ui::clipboard::System::new() {
+            Ok(clipboard) => scene.use_clipboard(Box::new(clipboard)),
+            Err(e) => log::warn!("no platform clipboard: {e}"),
+        }
+        return zenafx::ui::surface::run(
+            zenafx::ui::surface::WindowConfig {
+                title: "ZenaFX Terminal".to_owned(),
+                width: 960,
+                height: 640,
+                inspect: cli.inspect,
+                perf: cli.perf,
+                devtools: devtools_path,
+                devtools_dock,
+            },
+            scene,
+        );
+    }
+
     if let Some(app) = cli.app {
         let app_path = if app.is_empty() {
             None
@@ -776,6 +855,8 @@ fn main() -> Result<()> {
         app_args.extend_from_slice(&cli.args);
         let capabilities = zenafx::loader::Capabilities {
             allow_wasm: cli.allow_wasm,
+            allow_pty: cli.allow_pty,
+            allow_embed: cli.allow_embed,
             dirs,
             args: app_args,
             debug: cli.debug,

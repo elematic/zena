@@ -31,9 +31,11 @@
 
 pub mod devtools;
 pub mod driver_host;
+pub mod embed;
 pub mod link;
 pub mod listeners;
 pub mod platform;
+pub mod pty;
 pub mod style;
 
 pub use driver_host::{run_driver_component, run_test_component};
@@ -42,7 +44,7 @@ pub use platform::{BindingUpdate, PlatformRuntime, TemplateDef, TemplateRef};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -60,9 +62,14 @@ use crate::ui::surface::{Scene, Wake};
 use crate::ui::text::TextEngine;
 use crate::ui::types::{Color, Command, FrameEvent, Size};
 use devtools::DevToolsHost;
+use embed::{
+    ChannelState, EmbedHost, EmbeddedAppHandle, MountOptions, cached_microapp_wasm_path,
+    persist_cached_microapp, resolve_embed_path, sha256_hex,
+};
 use link::{
     BrowserHost, UiHostState, add_browser_to_linker, add_capabilities_to_linker,
-    add_devtools_to_linker, add_host_to_linker, build_component_state,
+    add_devtools_to_linker, add_embedded_channel_to_linker, add_host_to_linker,
+    build_component_state,
 };
 use listeners::{Heard, Listeners, Offered};
 use zenafx_render::core::RenderCore;
@@ -271,6 +278,7 @@ struct BrowserController {
     initial_location: String,
     base_dir: Mutex<Option<PathBuf>>,
     active_app: Arc<Mutex<Option<ComponentHandle>>>,
+    embedded_apps: Arc<Mutex<HashMap<u32, ComponentHandle>>>,
     app_capabilities: Capabilities,
 }
 
@@ -306,10 +314,18 @@ impl BrowserHost for BrowserController {
         let display = resolved.display().to_string();
         let component = load_component_cached(&self.engine, &resolved)
             .map_err(|e| format!("Could not load {display}: {e}"))?;
-        let state = self
+        let mut state = self
             .shared
             .state_for(&self.engine, viewport, None, &self.app_capabilities)
             .map_err(|e| format!("{e}"))?;
+        if self.app_capabilities.allow_embed {
+            let embed_host: Arc<dyn EmbedHost> = Arc::new(EmbedController::new(
+                self.engine.clone(),
+                self.shared.clone(),
+                self.embedded_apps.clone(),
+            ));
+            state = state.with_embed(embed_host);
+        }
         let handle = spawn_component(
             &self.engine,
             component,
@@ -327,6 +343,155 @@ impl BrowserHost for BrowserController {
             *self.base_dir.lock().unwrap() = Some(parent.to_path_buf());
         }
         Ok(display)
+    }
+}
+
+/// Host implementation of `zenafx:host/embed@0.1.0` for mounting zero-capability
+/// ZenaFX micro-apps into arbitrary viewport nodes.
+struct EmbedController {
+    engine: Engine,
+    shared: SharedHost,
+    embedded_apps: Arc<Mutex<HashMap<u32, ComponentHandle>>>,
+    next_embed_id: AtomicU32,
+}
+
+impl EmbedController {
+    fn new(
+        engine: Engine,
+        shared: SharedHost,
+        embedded_apps: Arc<Mutex<HashMap<u32, ComponentHandle>>>,
+    ) -> Self {
+        Self {
+            engine,
+            shared,
+            embedded_apps,
+            next_embed_id: AtomicU32::new(1),
+        }
+    }
+
+    fn mount_component(
+        &self,
+        viewport: u32,
+        component: Component,
+        display: String,
+        options: MountOptions,
+    ) -> std::result::Result<Arc<EmbeddedAppHandle>, String> {
+        let embed_id = self.next_embed_id.fetch_add(1, Ordering::Relaxed);
+        let (incoming_tx, incoming_rx) = unbounded_channel::<Vec<u8>>();
+        let (outgoing_tx, outgoing_rx) = unbounded_channel::<Vec<u8>>();
+        let (exit_tx, exit_rx) = tokio::sync::watch::channel(None);
+        let exited = Arc::new(AtomicBool::new(false));
+        let channel = Arc::new(ChannelState::new(
+            options.init_data,
+            incoming_rx,
+            outgoing_tx,
+            exited,
+            exit_tx,
+        ));
+
+        // Embedded micro-apps always run with zero non-UI host capabilities
+        // (UI + channel only).
+        let zero_caps = Capabilities::default();
+        let state = self
+            .shared
+            .state_for(&self.engine, viewport, None, &zero_caps)
+            .map_err(|e| format!("{e}"))?
+            .with_channel(Arc::clone(&channel));
+
+        let handle = spawn_component(
+            &self.engine,
+            component,
+            display,
+            state,
+            false,
+            zero_caps,
+        )
+        .map_err(|e| format!("{e}"))?;
+
+        self.embedded_apps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(embed_id, handle);
+
+        let registry = Arc::clone(&self.embedded_apps);
+        let stop_cb = Box::new(move || {
+            let removed = registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&embed_id);
+            drop(removed);
+        });
+
+        Ok(Arc::new(EmbeddedAppHandle::new(
+            embed_id,
+            incoming_tx,
+            outgoing_rx,
+            exit_rx,
+            channel,
+            stop_cb,
+        )))
+    }
+}
+
+impl EmbedHost for EmbedController {
+    fn mount_bytes(
+        &self,
+        viewport: u32,
+        wasm: Vec<u8>,
+        options: MountOptions,
+    ) -> std::result::Result<Arc<EmbeddedAppHandle>, String> {
+        let digest = sha256_hex(&wasm);
+        let display = options
+            .title
+            .clone()
+            .unwrap_or_else(|| format!("microapp:{:.12}", digest));
+        let component = match persist_cached_microapp(&digest, &wasm) {
+            Some(path) => load_component_cached(&self.engine, &path)
+                .map_err(|e| format!("Could not compile {display}: {e}"))?,
+            None => Component::from_binary(&self.engine, &wasm)
+                .map_err(|e| format!("Could not compile {display}: {e}"))?,
+        };
+        self.mount_component(viewport, component, display, options)
+    }
+
+    fn mount_path(
+        &self,
+        viewport: u32,
+        path: &str,
+        options: MountOptions,
+    ) -> std::result::Result<Arc<EmbeddedAppHandle>, String> {
+        let resolved = resolve_embed_path(path)?;
+        let display = options
+            .title
+            .clone()
+            .unwrap_or_else(|| resolved.display().to_string());
+        let component = load_component_cached(&self.engine, &resolved)
+            .map_err(|e| format!("Could not load {display}: {e}"))?;
+        self.mount_component(viewport, component, display, options)
+    }
+
+    fn has_cached(&self, sha256: &str) -> bool {
+        cached_microapp_wasm_path(sha256).is_some_and(|p| p.is_file())
+    }
+
+    fn mount_cached(
+        &self,
+        viewport: u32,
+        sha256: &str,
+        options: MountOptions,
+    ) -> std::result::Result<Arc<EmbeddedAppHandle>, String> {
+        let path = cached_microapp_wasm_path(sha256)
+            .ok_or_else(|| format!("Invalid SHA-256 digest: {sha256}"))?;
+        if !path.is_file() {
+            return Err(format!("Cached micro-app not found: {sha256}"));
+        }
+        let display = options
+            .title
+            .clone()
+            .unwrap_or_else(|| format!("microapp:{:.12}", sha256));
+        let component = load_component_cached(&self.engine, &path)
+            .map_err(|e| format!("Could not load cached {display}: {e}"))?;
+        self.mount_component(viewport, component, display, options)
     }
 }
 
@@ -387,6 +552,8 @@ pub struct GuestScene {
     root_component: Option<ComponentHandle>,
     /// Active application component mounted inside the browser chrome, if any.
     active_app: Arc<Mutex<Option<ComponentHandle>>>,
+    /// Active micro-app components mounted via `zenafx:host/embed`.
+    embedded_apps: Arc<Mutex<HashMap<u32, ComponentHandle>>>,
     /// Optional lazily-created DevTools controller attached to this scene.
     devtools: Arc<Mutex<Option<Arc<devtools::SceneDevToolsController>>>>,
     /// Last seen tree write count for DevTools tree-change notifications.
@@ -407,11 +574,22 @@ impl Drop for GuestScene {
                 handle.signal_stop();
             }
         }
+        if let Ok(mut embedded) = self.embedded_apps.lock() {
+            for handle in embedded.values_mut() {
+                handle.signal_stop();
+            }
+        }
         self.deliveries.take();
         self.root_component.take();
         if let Ok(mut app) = self.active_app.lock() {
             app.take();
         }
+        let drained_embedded: Vec<ComponentHandle> = self
+            .embedded_apps
+            .lock()
+            .map(|mut map| map.drain().map(|(_, h)| h).collect())
+            .unwrap_or_default();
+        drop(drained_embedded);
         if let Some(dispatcher) = self.dispatcher.take() {
             let _ = dispatcher.join();
         }
@@ -535,7 +713,8 @@ impl GuestScene {
         let root_component =
             spawn_component(engine, component, display, state, false, Capabilities::default())?;
         let active_app = Arc::new(Mutex::new(None));
-        Self::finish(shared, root_component, active_app)
+        let embedded_apps = Arc::new(Mutex::new(HashMap::new()));
+        Self::finish(shared, root_component, active_app, embedded_apps)
     }
 
     fn load_with_runtime(
@@ -546,7 +725,16 @@ impl GuestScene {
     ) -> Result<Self> {
         let root_node = platform.root()?;
         let shared = SharedHost::new(platform);
-        let state = shared.state_for(engine, root_node, None, &capabilities)?;
+        let embedded_apps = Arc::new(Mutex::new(HashMap::new()));
+        let mut state = shared.state_for(engine, root_node, None, &capabilities)?;
+        if capabilities.allow_embed {
+            let embed_host: Arc<dyn EmbedHost> = Arc::new(EmbedController::new(
+                engine.clone(),
+                shared.clone(),
+                embedded_apps.clone(),
+            ));
+            state = state.with_embed(embed_host);
+        }
         let display = path.display().to_string();
         let component = load_component_cached(engine, path)
             .map_err(|e| anyhow!("could not load a component from {display}: {e:?}"))?;
@@ -554,7 +742,7 @@ impl GuestScene {
         let root_component =
             spawn_component(engine, component, display, state, false, capabilities)?;
         let active_app = Arc::new(Mutex::new(None));
-        Self::finish(shared, root_component, active_app)
+        Self::finish(shared, root_component, active_app, embedded_apps)
     }
 
     fn load_browser_runtime(
@@ -568,6 +756,7 @@ impl GuestScene {
         let root_node = platform.root()?;
         let shared = SharedHost::new(platform);
         let active_app = Arc::new(Mutex::new(None));
+        let embedded_apps = Arc::new(Mutex::new(HashMap::new()));
         let initial_location = initial_app
             .map(|p| p.display().to_string())
             .unwrap_or_default();
@@ -580,6 +769,7 @@ impl GuestScene {
             initial_location,
             base_dir: Mutex::new(base_dir),
             active_app: active_app.clone(),
+            embedded_apps: embedded_apps.clone(),
             app_capabilities,
         });
         let chrome_caps = Capabilities::default();
@@ -592,13 +782,14 @@ impl GuestScene {
             true,
             chrome_caps,
         )?;
-        Self::finish(shared, root_component, active_app)
+        Self::finish(shared, root_component, active_app, embedded_apps)
     }
 
     fn finish(
         shared: SharedHost,
         root_component: ComponentHandle,
         active_app: Arc<Mutex<Option<ComponentHandle>>>,
+        embedded_apps: Arc<Mutex<HashMap<u32, ComponentHandle>>>,
     ) -> Result<Self> {
         let undelivered = Arc::new(AtomicU32::new(0));
         let (deliveries_tx, deliveries_rx) = unbounded_channel::<Input>();
@@ -625,6 +816,7 @@ impl GuestScene {
             clipboard: Box::new(Memory::default()),
             root_component: Some(root_component),
             active_app,
+            embedded_apps,
             devtools: Arc::new(Mutex::new(None)),
             last_notified_writes: AtomicU32::new(0),
             dispatcher: Some(dispatcher),
@@ -853,6 +1045,7 @@ fn spawn_component(
     capabilities: Capabilities,
 ) -> Result<ComponentHandle> {
     let ready = state.ready.clone();
+    let channel = state.channel.clone();
     let (failed_tx, failed_rx) = mpsc::channel::<anyhow::Error>();
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
 
@@ -860,6 +1053,8 @@ fn spawn_component(
     let thread_display = display.clone();
     let thread_name = if grant_browser {
         "zenafx-chrome"
+    } else if channel.is_some() {
+        "zenafx-microapp"
     } else {
         "zenafx-component"
     };
@@ -876,6 +1071,9 @@ fn spawn_component(
                 stop_rx,
             ) {
                 log::error!("{thread_display} stopped: {e:?}");
+                if let Some(ref ch) = channel {
+                    ch.report_trapped(format!("{e:#}"));
+                }
                 let _ = failed_tx.send(e);
             }
         })
@@ -949,6 +1147,7 @@ fn run_component(
     stop: oneshot::Receiver<()>,
 ) -> Result<()> {
     let has_devtools = state.devtools.is_some();
+    let has_channel = state.channel.is_some();
     let mut linker: Linker<UiHostState> = Linker::new(engine);
     add_host_to_linker(&mut linker)?;
     add_capabilities_to_linker(&mut linker, capabilities)?;
@@ -957,6 +1156,9 @@ fn run_component(
     }
     if has_devtools {
         add_devtools_to_linker(&mut linker)?;
+    }
+    if has_channel {
+        add_embedded_channel_to_linker(&mut linker)?;
     }
 
     let entries = state.guest_entries.clone();

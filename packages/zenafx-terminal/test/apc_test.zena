@@ -1,0 +1,47 @@
+import {suite, test} from 'zena:test';
+import {equal, isNull, isTrue} from 'zena:assert';
+import {
+  bytesToString,
+  decodeBytesBase64,
+  decodeTextBase64,
+  encodeTextBase64,
+  formatZfxApc,
+  parseZfxApc,
+} from '../src/apc.zena';
+
+export let tests = suite('ZFX APC wire protocol', () => {
+  test('parses probe, query, open, msg, and close frames', () => {
+    isNull(parseZfxApc('G;a=T'));
+    isNull(parseZfxApc('ZFX;'));
+
+    let probe = parseZfxApc('ZFX;a=probe');
+    isTrue(probe != null);
+    if (probe != null) {
+      equal(probe.action, 'probe');
+      equal(probe.payload, '');
+    }
+
+    let payloadB64 = encodeTextBase64('hello;world=1');
+    let open = parseZfxApc(`ZFX;a=open,id=app-1,m=inline,px=180,c=0;${payloadB64}`);
+    isTrue(open != null);
+    if (open != null) {
+      equal(open.action, 'open');
+      equal(open.param('id'), 'app-1');
+      equal(open.param('m'), 'inline');
+      equal(open.intParam('px', 0), 180);
+      equal(open.intParam('c', 0), 0);
+      equal(decodeTextBase64(open.payload), 'hello;world=1');
+    }
+  });
+
+  test('formats replies and round-trips base64 with whitespace', () => {
+    let encoded = encodeTextBase64('selected: alpha');
+    let decoded = decodeBytesBase64(` ${encoded}\r\n`);
+    isTrue(decoded != null);
+    if (decoded != null) {
+      equal(bytesToString(decoded), 'selected: alpha');
+    }
+    let reply = formatZfxApc('a=open,id=1,ok=1');
+    isTrue(reply.length > 16);
+  });
+});

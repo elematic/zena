@@ -1,0 +1,179 @@
+/**
+ * Interactive inline ZenaFX micro-app demo (`quick-prompt`).
+ *
+ * Reads an initial prompt label from `zenafx:host/channel.init-data`, renders
+ * a compact dark inline card with a text input, quick-pick buttons, and
+ * Submit / Cancel actions, sends the user's answer back over
+ * `zenafx:host/channel.send`, and calls `finish(...)`.
+ */
+
+import {Some, StringBuilder, some} from 'zena:core';
+import {signal} from 'zena:signals';
+import {finish, incoming, initData, send} from 'zenafx:host/channel';
+import {ready, root} from 'zenafx:host/scene';
+import {
+  Align,
+  Axis,
+  Box,
+  Button,
+  Justify,
+  Style,
+  TemplateInstance,
+  Text,
+  TextInput,
+  View,
+  full,
+  rgb,
+  ui,
+} from 'zenafx-ui';
+
+function bytesToText(bytes: FixedArray<u8>) {
+  let sb = new StringBuilder(bytes.length);
+  var i = 0;
+  while (i < bytes.length) {
+    sb.appendByte(bytes[i] as i32);
+    i += 1;
+  }
+  return sb.toString();
+}
+
+let cardStyle = Style {
+  width: full,
+  padding: { x: 12.0, y: 10.0 },
+  gap: 8.0,
+  background: rgb(0.10, 0.11, 0.16),
+  align: Align.Stretch
+};
+
+let promptStyle = Style {
+  fontSize: 13.0,
+  fontWeight: 600,
+  color: rgb(0.90, 0.92, 0.97)
+};
+
+let rowStyle = Style {
+  axis: Axis.Row,
+  gap: 8.0,
+  align: Align.Center,
+  justify: Justify.Start
+};
+
+let hintStyle = Style {
+  fontSize: 11.0,
+  color: rgb(0.56, 0.62, 0.74)
+};
+
+export class QuickPromptApp extends View {
+  @signal var #prompt: String;
+  var #value: String = '';
+  @signal var #status: String = 'Enter a value or pick a preset';
+  @signal var #done: boolean = false;
+
+  new(prompt: String) : #prompt = prompt, super() {}
+
+  #setValue(v: String): void {
+    this.#value = v;
+  }
+
+  build(): TemplateInstance {
+    return @ui Box {
+      style: cardStyle,
+
+      Text($(this.#prompt)) { style: promptStyle }
+      Box {
+        style: rowStyle,
+
+        TextInput(
+          'Type a response...',
+          (v) => {
+            this.#setValue(v);
+          },
+          (v) => {
+            this.#submit(v);
+          }
+        ) { grow: 1.0 }
+        Button(
+          'Submit',
+          () => {
+            this.#submit(this.#value);
+          }
+        ) { disabled: $(this.#done) }
+        Button(
+          'Cancel',
+          () => {
+            this.#cancel();
+          }
+        ) { disabled: $(this.#done) }
+      }
+      Box {
+        style: rowStyle,
+
+        Button(
+          'Approve',
+          () => {
+            this.#submit('approve');
+          }
+        ) { disabled: $(this.#done) }
+        Button(
+          'Staging',
+          () => {
+            this.#submit('staging');
+          }
+        ) { disabled: $(this.#done) }
+        Button(
+          'Production',
+          () => {
+            this.#submit('production');
+          }
+        ) { disabled: $(this.#done) }
+      }
+      Text($(this.#status)) { style: hintStyle }
+    };
+  }
+
+  async #submit(raw: String): Future<void> {
+    if (this.#done) {
+      return;
+    }
+    let answer = if (raw.length > 0) raw else 'default';
+    this.#done = true;
+    this.#status = `Submitted: ${answer}`;
+    await send(answer.toBytes());
+    finish(some(answer));
+  }
+
+  async #cancel(): Future<void> {
+    if (this.#done) {
+      return;
+    }
+    this.#done = true;
+    this.#status = 'Cancelled';
+    await send('cancelled'.toBytes());
+    finish(some('cancelled'));
+  }
+
+  async listenIncoming(): Future<void> {
+    let stream = incoming();
+    while (true) {
+      let ev = await stream.readOne();
+      if (ev is Some<FixedArray<u8>>) {
+        let msg = bytesToText(ev.value);
+        if (msg.length > 0) {
+          this.#status = msg;
+        }
+      } else {
+        break;
+      }
+    }
+  }
+}
+
+export async function main(): Future<void> {
+  let raw = bytesToText(initData());
+  let prompt = if (raw.length > 0) raw else 'Deploy target?';
+  let app = new QuickPromptApp(prompt);
+  app.placeIn(root());
+  app.refresh();
+  ready();
+  await app.listenIncoming();
+}
