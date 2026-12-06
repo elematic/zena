@@ -456,8 +456,18 @@ whose bound names it. `test-files/globals.zena` has a clause for each.
   names it.
 - **A global that WebAssembly declares immutable has one unknown for
   the whole body** (`#immutableGlobal`), as an immutable field has one
-  array. Its initializer is not read, so what a module `let` was given
-  is not known.
+  array.
+- **A module `let` given a literal is the literal** (`isFixed`, and
+  `constantOf` in the compiler's `codegen/verification.zena`). Every
+  module variable is a mutable global in WebAssembly, so the compiler
+  marks the ones the source cannot assign (`WasmGlobal.isLetBinding`).
+  Only an integer or boolean literal is the global's own initializer.
+  Start code sets any other, so a function that runs before it reads
+  the type's default, and such a `let` is read as a `var` is. Reading
+  it as fixed would also be wrong for an `async` function that start
+  code begins and that goes on after it. The fixture's
+  `computedIsNotKnown` and `negativeIsNotKnown` are the clauses a
+  wider rule would prove.
 - **A callee's view gets the caller's values** with the fields' arrays
   (`State`), before the call and after it.
 - **A read in the body is kept for reports** under the name the source
