@@ -7,7 +7,7 @@
 //! [`super::Capabilities::default()`] (UI + optional `channel` only).
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,6 +23,13 @@ use wasmtime::component::{
 };
 
 use super::link::{HostNode, UiHostState};
+
+/// Maximum recursive embedding depth (`root -> child -> ...`) allowed through
+/// `zenafx:host/embed@0.1.0`.
+pub const MAX_EMBED_DEPTH: u8 = 8;
+
+/// Default memory cap (linear memory + GC heap) per embedded child store.
+pub const DEFAULT_EMBED_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Marker type for `zenafx:host/embed@0.1.0`'s `embedded-app` resource.
 pub struct HostEmbeddedApp;
@@ -54,6 +61,8 @@ pub enum EmbedExitKind {
 #[component(record)]
 pub struct EmbedExit {
     pub kind: EmbedExitKind,
+    #[component(name = "exit-code")]
+    pub exit_code: i32,
     pub summary: Option<String>,
     pub message: String,
 }
@@ -101,7 +110,7 @@ impl ChannelState {
         guard.as_ref().is_some_and(|tx| tx.send(payload).is_ok())
     }
 
-    pub fn finish(&self, summary: Option<String>) {
+    pub fn done(&self, exit_code: i32, summary: Option<String>) {
         // Close the outgoing message stream so the embedder drains every
         // queued `channel.send` payload in order before observing `Finished`.
         let _ = self
@@ -112,6 +121,7 @@ impl ChannelState {
         if !self.exited.swap(true, Ordering::AcqRel) {
             let _ = self.exit_tx.send(Some(EmbedExit {
                 kind: EmbedExitKind::Finished,
+                exit_code,
                 summary,
                 message: String::new(),
             }));
@@ -127,6 +137,7 @@ impl ChannelState {
         if !self.exited.swap(true, Ordering::AcqRel) {
             let _ = self.exit_tx.send(Some(EmbedExit {
                 kind: EmbedExitKind::Trapped,
+                exit_code: 1,
                 summary: None,
                 message,
             }));
@@ -142,6 +153,7 @@ impl ChannelState {
         if !self.exited.swap(true, Ordering::AcqRel) {
             let _ = self.exit_tx.send(Some(EmbedExit {
                 kind: EmbedExitKind::Closed,
+                exit_code: 1,
                 summary: None,
                 message: String::new(),
             }));
@@ -257,19 +269,12 @@ impl Drop for EmbeddedApps {
     }
 }
 
-/// Host capability backing `zenafx:host/embed@0.1.0`.
+/// Host API backing `zenafx:host/embed@0.1.0`.
 pub trait EmbedHost: Send + Sync {
     fn mount_bytes(
         &self,
         viewport: u32,
         wasm: Vec<u8>,
-        options: MountOptions,
-    ) -> std::result::Result<Arc<EmbeddedAppHandle>, String>;
-
-    fn mount_path(
-        &self,
-        viewport: u32,
-        path: &str,
         options: MountOptions,
     ) -> std::result::Result<Arc<EmbeddedAppHandle>, String>;
 
@@ -445,10 +450,10 @@ pub fn add_channel_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
     })?;
 
     ch.func_wrap(
-        "finish",
-        |caller: StoreContextMut<'_, UiHostState>, (summary,): (Option<String>,)| {
+        "done",
+        |caller: StoreContextMut<'_, UiHostState>, (exit_code, summary): (i32, Option<String>)| {
             if let Some(ref channel) = caller.data().channel {
-                channel.finish(summary);
+                channel.done(exit_code, summary);
             }
             Ok(())
         },
@@ -457,7 +462,8 @@ pub fn add_channel_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
     Ok(())
 }
 
-/// Bind `zenafx:host/embed@0.1.0` on `linker` for privileged host apps.
+/// Bind `zenafx:host/embed@0.1.0` on `linker` (default-on for all ZenaFX
+/// components).
 pub fn add_embed_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
     let mut embed = linker.instance("zenafx:host/embed@0.1.0")?;
 
@@ -475,7 +481,7 @@ pub fn add_embed_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
     let host_from = |data: &UiHostState| -> wasmtime::Result<Arc<dyn EmbedHost>> {
         data.embed
             .clone()
-            .ok_or_else(|| wasmtime::Error::msg("embed capability not granted"))
+            .ok_or_else(|| wasmtime::Error::msg("embed host unavailable in this context"))
     };
 
     embed.func_wrap(
@@ -484,22 +490,6 @@ pub fn add_embed_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
               (viewport, wasm, options): (Resource<HostNode>, Vec<u8>, MountOptions)| {
             let host = host_from(caller.data())?;
             let res = match host.mount_bytes(viewport.rep(), wasm, options) {
-                Ok(app) => {
-                    let id = caller.data_mut().embedded_apps.insert(app);
-                    Ok(Resource::<HostEmbeddedApp>::new_own(id))
-                }
-                Err(e) => Err(e),
-            };
-            Ok((res,))
-        },
-    )?;
-
-    embed.func_wrap(
-        "mount-path",
-        move |mut caller: StoreContextMut<'_, UiHostState>,
-              (viewport, path, options): (Resource<HostNode>, String, MountOptions)| {
-            let host = host_from(caller.data())?;
-            let res = match host.mount_path(viewport.rep(), &path, options) {
                 Ok(app) => {
                     let id = caller.data_mut().embedded_apps.insert(app);
                     Ok(Resource::<HostEmbeddedApp>::new_own(id))
@@ -575,6 +565,7 @@ pub fn add_embed_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
                 let Some(mut rx) = rx else {
                     return Ok((EmbedExit {
                         kind: EmbedExitKind::Closed,
+                        exit_code: 1,
                         summary: None,
                         message: String::new(),
                     },));
@@ -586,6 +577,7 @@ pub fn add_embed_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
                     if rx.changed().await.is_err() {
                         return Ok((EmbedExit {
                             kind: EmbedExitKind::Closed,
+                            exit_code: 1,
                             summary: None,
                             message: String::new(),
                         },));
@@ -606,17 +598,4 @@ pub fn add_embed_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
     )?;
 
     Ok(())
-}
-
-/// Resolve a micro-app file path for `mount-path`.
-pub fn resolve_embed_path(raw: &str) -> std::result::Result<PathBuf, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Empty micro-app path".to_owned());
-    }
-    let path = Path::new(trimmed);
-    if path.is_file() {
-        return Ok(path.to_path_buf());
-    }
-    Err(format!("Micro-app component not found: {trimmed}"))
 }

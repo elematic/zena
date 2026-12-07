@@ -23,7 +23,6 @@ import {
   hasCached,
   mountBytes,
   mountCached,
-  mountPath,
 } from 'zenafx:host/embed';
 import {Session, SpawnOptions, spawn} from 'zenafx:host/pty';
 import {Node, createNode, ready, root} from 'zenafx:host/scene';
@@ -170,7 +169,6 @@ final class PendingOpen {
   id: String;
   mode: String;
   hash: String;
-  path: String;
   title: String;
   initData: FixedArray<u8>;
   heightPx: f32;
@@ -181,7 +179,6 @@ final class PendingOpen {
     this.id,
     this.mode,
     this.hash,
-    this.path,
     this.title,
     this.initData,
     this.heightPx,
@@ -487,7 +484,6 @@ final class NativeTerminalApp extends View {
     let id = frame.param('id', 'app');
     let mode = frame.param('m', 'inline');
     let hash = frame.param('h');
-    let path = frame.param('p');
     let title = if (frame.hasParam('t')) {
       decodeTextBase64(frame.param('t'), 'Micro-app');
     } else {
@@ -506,7 +502,6 @@ final class NativeTerminalApp extends View {
       id,
       mode,
       hash,
-      path,
       title,
       initData,
       heightPx,
@@ -632,15 +627,7 @@ final class NativeTerminalApp extends View {
       return;
     }
 
-    if (pending.path.length > 0) {
-      match (mountPath(viewport, pending.path, mountOpts)) {
-        case (true, let app): this.#finishMount(pending, viewport, app)
-        case (false, let err): this.#failMount(pending, viewport, err)
-      }
-      return;
-    }
-
-    this.#failMount(pending, viewport, 'missing wasm payload, hash, or path');
+    this.#failMount(pending, viewport, 'missing wasm payload or cached sha256');
   }
 
   async #deliverToMicroApp(app: EmbeddedApp, payload: FixedArray<u8>): Future<void> {
@@ -676,10 +663,10 @@ final class NativeTerminalApp extends View {
     if (!mounted.noreply) {
       if (summary.length > 0) {
         this.#sendApcReply(
-          `a=close,id=${mounted.id},kind=${kindStr},summary=${encodeTextBase64(summary)}`
+          `a=close,id=${mounted.id},kind=${kindStr},code=${exit.exitCode},summary=${encodeTextBase64(summary)}`
         );
       } else {
-        this.#sendApcReply(`a=close,id=${mounted.id},kind=${kindStr}`);
+        this.#sendApcReply(`a=close,id=${mounted.id},kind=${kindStr},code=${exit.exitCode}`);
       }
     }
 
@@ -704,7 +691,7 @@ final class NativeTerminalApp extends View {
         mounted.app.close();
       }
       if (notifyPty && !mounted.noreply) {
-        this.#sendApcReply(`a=close,id=${id},kind=closed`);
+        this.#sendApcReply(`a=close,id=${id},kind=closed,code=1`);
       }
       if (this.#fullscreenApp == mounted) {
         this.#fullscreenApp = null;

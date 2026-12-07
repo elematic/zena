@@ -107,9 +107,6 @@ pub struct Capabilities {
     /// Allow spawning native OS pseudoterminal (PTY) sessions via
     /// `zenafx:host/pty@0.1.0`.
     pub allow_pty: bool,
-    /// Allow mounting zero-capability child ZenaFX micro-apps into scene
-    /// viewports via `zenafx:host/embed@0.1.0`.
-    pub allow_embed: bool,
     /// Host directories to pre-open for the component (`HOST` or `HOST::GUEST`).
     pub dirs: Vec<DirMapping>,
     /// Arguments exposed via `wasi:cli/environment.get-arguments`.
@@ -172,12 +169,14 @@ pub struct UiHostState {
     /// Optional DevTools inspection host, bound only for `devtools.wasm` and
     /// in-process `zfx --test` suites.
     pub devtools: Option<Arc<dyn DevToolsHost>>,
-    /// Optional multi-slot micro-app embedder host, bound only when
-    /// `Capabilities::allow_embed` is granted.
+    /// Multi-slot iframe embedder host (`zenafx:host/embed@0.1.0`), attached by
+    /// default to every ZenaFX component (root and embedded children).
     pub embed: Option<Arc<dyn EmbedHost>>,
     /// Optional bidirectional channel state, bound only inside embedded
     /// micro-apps mounted via `zenafx:host/embed`.
     pub channel: Option<Arc<ChannelState>>,
+    /// Optional memory limits applied to embedded component stores.
+    pub store_limits: Option<wasmtime::StoreLimits>,
     /// Live OS PTY sessions owned by this component store.
     pub pty_sessions: PtySessions,
     /// Live embedded micro-app handles owned by this component store.
@@ -230,6 +229,7 @@ impl UiHostState {
             devtools: None,
             embed: None,
             channel: None,
+            store_limits: None,
             pty_sessions: PtySessions::default(),
             embedded_apps: EmbeddedApps::default(),
             writes: Arc::new(AtomicU32::new(0)),
@@ -268,6 +268,7 @@ impl UiHostState {
             devtools: None,
             embed: None,
             channel: None,
+            store_limits: None,
             pty_sessions: PtySessions::default(),
             embedded_apps: EmbeddedApps::default(),
             writes,
@@ -296,6 +297,12 @@ impl UiHostState {
     /// Attach a [`ChannelState`] to this host state (for embedded micro-apps).
     pub fn with_channel(mut self, channel: Arc<ChannelState>) -> Self {
         self.channel = Some(channel);
+        self
+    }
+
+    /// Attach per-store memory limits (used for embedded child components).
+    pub fn with_store_limits(mut self, limits: wasmtime::StoreLimits) -> Self {
+        self.store_limits = Some(limits);
         self
     }
 
@@ -1174,6 +1181,8 @@ pub fn add_host_to_linker(linker: &mut Linker<UiHostState>) -> Result<()> {
         },
     )?;
 
+    add_embed_to_linker(linker)?;
+
     Ok(())
 }
 
@@ -1196,9 +1205,6 @@ pub fn add_capabilities_to_linker(
     }
     if capabilities.allow_pty {
         add_pty_to_linker(linker)?;
-    }
-    if capabilities.allow_embed {
-        add_embed_to_linker(linker)?;
     }
     Ok(())
 }

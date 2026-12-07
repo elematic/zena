@@ -159,17 +159,15 @@ fn type_line(scene: &mut GuestScene, line: &str) {
 }
 
 #[test]
-fn default_load_rejects_pty_and_embed_capabilities() {
+fn default_load_rejects_pty_capability() {
     let wasm = out_wasm("terminal-app.wasm");
     let eng = engine(false).expect("engine");
     let err = GuestScene::load(&eng, &wasm)
         .err()
-        .expect("GuestScene::load must not grant zenafx:host/pty or zenafx:host/embed by default");
+        .expect("GuestScene::load must not grant zenafx:host/pty by default");
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("instantiate")
-            || msg.contains("zenafx:host/pty")
-            || msg.contains("zenafx:host/embed"),
+        msg.contains("instantiate") || msg.contains("zenafx:host/pty"),
         "unexpected error: {msg}"
     );
 }
@@ -188,7 +186,6 @@ fn native_terminal_runs_pty_shell_and_inline_microapp_over_apc() {
         &terminal_wasm,
         Capabilities {
             allow_pty: true,
-            allow_embed: true,
             args: vec![terminal_wasm.display().to_string(), "/bin/sh".to_owned()],
             ..Capabilities::default()
         },
@@ -205,7 +202,7 @@ fn native_terminal_runs_pty_shell_and_inline_microapp_over_apc() {
 
     // Launch the zero-capability micro-app inline via APC (cold transfer -> cached by SHA-256).
     let cmd = format!(
-        "ANS=$(python3 {} {} --title 'Deploy Check' --init 'Pick environment'); echo RESULT:$ANS",
+        "ANS=$(python3 {} {} --title 'Deploy Check' --init 'Pick environment'); EC=$?; echo RESULT:$ANS:$EC",
         launcher.display(),
         microapp_wasm.display()
     );
@@ -224,12 +221,12 @@ fn native_terminal_runs_pty_shell_and_inline_microapp_over_apc() {
     let (bx, by) = find_text(&mut scene, "Staging").expect("Staging button coordinates");
     click(&mut scene, bx + 12.0, by + 6.0);
 
-    // Micro-app sends `staging` over `zenafx:host/channel`, collapses to a summary,
-    // and the shell command receives `RESULT:staging`.
+    // Micro-app sends `staging` over `zenafx:host/channel`, calls `done(0, ...)`,
+    // collapses to a summary, and the shell command receives `RESULT:staging:0`.
     wait_for_joined(
         &mut scene,
-        "RESULT:staging",
-        "shell received micro-app reply",
+        "RESULT:staging:0",
+        "shell received micro-app reply and exit code 0",
         20,
     );
     wait_for_joined(
@@ -241,7 +238,7 @@ fn native_terminal_runs_pty_shell_and_inline_microapp_over_apc() {
 
     // Run a second time to exercise the client SHA-256 cache hit path (`a=query` -> ok=1).
     let cmd2 = format!(
-        "ANS=$(python3 {} {} --title 'Second Run' --init 'Pick again'); echo SECOND:$ANS",
+        "ANS=$(python3 {} {} --title 'Second Run' --init 'Pick again'); EC=$?; echo SECOND:$ANS:$EC",
         launcher.display(),
         microapp_wasm.display()
     );
@@ -262,8 +259,27 @@ fn native_terminal_runs_pty_shell_and_inline_microapp_over_apc() {
     click(&mut scene, px + 12.0, py + 6.0);
     wait_for_joined(
         &mut scene,
-        "SECOND:production",
+        "SECOND:production:0",
         "second cached micro-app reply",
+        20,
+    );
+
+    // Run a third time and click `Cancel` to verify non-zero exit code propagation (`done(1, ...)`).
+    let cmd3 = format!(
+        "python3 {} {} --title 'Abort Check' --init 'Press abort'; echo CANCELLED:$?",
+        launcher.display(),
+        microapp_wasm.display()
+    );
+    type_line(&mut scene, &cmd3);
+    wait_for_joined(&mut scene, "Abort Check", "abort micro-app header", 20);
+    wait_for_joined(&mut scene, "Press abort", "abort micro-app prompt", 15);
+    wait_for_joined(&mut scene, "Cancel", "cancel micro-app button", 15);
+    let (cx, cy) = find_text(&mut scene, "Cancel").expect("Cancel button coordinates");
+    click(&mut scene, cx + 12.0, cy + 6.0);
+    wait_for_joined(
+        &mut scene,
+        "CANCELLED:1",
+        "non-zero exit code propagated from channel.done(1)",
         20,
     );
 

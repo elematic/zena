@@ -63,8 +63,8 @@ use crate::ui::text::TextEngine;
 use crate::ui::types::{Color, Command, FrameEvent, Size};
 use devtools::DevToolsHost;
 use embed::{
-    ChannelState, EmbedHost, EmbeddedAppHandle, MountOptions, cached_microapp_wasm_path,
-    persist_cached_microapp, resolve_embed_path, sha256_hex,
+    ChannelState, DEFAULT_EMBED_MEMORY_LIMIT, EmbedHost, EmbeddedAppHandle, MAX_EMBED_DEPTH,
+    MountOptions, cached_microapp_wasm_path, persist_cached_microapp, sha256_hex,
 };
 use link::{
     BrowserHost, UiHostState, add_browser_to_linker, add_capabilities_to_linker,
@@ -314,18 +314,16 @@ impl BrowserHost for BrowserController {
         let display = resolved.display().to_string();
         let component = load_component_cached(&self.engine, &resolved)
             .map_err(|e| format!("Could not load {display}: {e}"))?;
-        let mut state = self
+        let embed_host: Arc<dyn EmbedHost> = Arc::new(EmbedController::new(
+            self.engine.clone(),
+            self.shared.clone(),
+            self.embedded_apps.clone(),
+        ));
+        let state = self
             .shared
             .state_for(&self.engine, viewport, None, &self.app_capabilities)
-            .map_err(|e| format!("{e}"))?;
-        if self.app_capabilities.allow_embed {
-            let embed_host: Arc<dyn EmbedHost> = Arc::new(EmbedController::new(
-                self.engine.clone(),
-                self.shared.clone(),
-                self.embedded_apps.clone(),
-            ));
-            state = state.with_embed(embed_host);
-        }
+            .map_err(|e| format!("{e}"))?
+            .with_embed(embed_host);
         let handle = spawn_component(
             &self.engine,
             component,
@@ -347,12 +345,14 @@ impl BrowserHost for BrowserController {
 }
 
 /// Host implementation of `zenafx:host/embed@0.1.0` for mounting zero-capability
-/// ZenaFX micro-apps into arbitrary viewport nodes.
+/// child ZenaFX components into arbitrary viewport nodes (including recursive
+/// nesting up to [`MAX_EMBED_DEPTH`]).
 struct EmbedController {
     engine: Engine,
     shared: SharedHost,
     embedded_apps: Arc<Mutex<HashMap<u32, ComponentHandle>>>,
-    next_embed_id: AtomicU32,
+    next_embed_id: Arc<AtomicU32>,
+    depth: u8,
 }
 
 impl EmbedController {
@@ -365,7 +365,18 @@ impl EmbedController {
             engine,
             shared,
             embedded_apps,
-            next_embed_id: AtomicU32::new(1),
+            next_embed_id: Arc::new(AtomicU32::new(1)),
+            depth: 0,
+        }
+    }
+
+    fn child_controller(&self) -> Self {
+        Self {
+            engine: self.engine.clone(),
+            shared: self.shared.clone(),
+            embedded_apps: Arc::clone(&self.embedded_apps),
+            next_embed_id: Arc::clone(&self.next_embed_id),
+            depth: self.depth.saturating_add(1),
         }
     }
 
@@ -376,6 +387,12 @@ impl EmbedController {
         display: String,
         options: MountOptions,
     ) -> std::result::Result<Arc<EmbeddedAppHandle>, String> {
+        if self.depth >= MAX_EMBED_DEPTH {
+            return Err(format!(
+                "Maximum embedded component nesting depth ({MAX_EMBED_DEPTH}) exceeded"
+            ));
+        }
+
         let embed_id = self.next_embed_id.fetch_add(1, Ordering::Relaxed);
         let (incoming_tx, incoming_rx) = unbounded_channel::<Vec<u8>>();
         let (outgoing_tx, outgoing_rx) = unbounded_channel::<Vec<u8>>();
@@ -389,14 +406,20 @@ impl EmbedController {
             exit_tx,
         ));
 
-        // Embedded micro-apps always run with zero non-UI host capabilities
-        // (UI + channel only).
+        // Embedded child components always run with zero ambient non-UI host
+        // capabilities (UI, `channel`, and bounded recursive `embed` only).
         let zero_caps = Capabilities::default();
+        let child_embed: Arc<dyn EmbedHost> = Arc::new(self.child_controller());
+        let limits = wasmtime::StoreLimitsBuilder::new()
+            .memory_size(DEFAULT_EMBED_MEMORY_LIMIT)
+            .build();
         let state = self
             .shared
             .state_for(&self.engine, viewport, None, &zero_caps)
             .map_err(|e| format!("{e}"))?
-            .with_channel(Arc::clone(&channel));
+            .with_embed(child_embed)
+            .with_channel(Arc::clone(&channel))
+            .with_store_limits(limits);
 
         let handle = spawn_component(
             &self.engine,
@@ -451,22 +474,6 @@ impl EmbedHost for EmbedController {
             None => Component::from_binary(&self.engine, &wasm)
                 .map_err(|e| format!("Could not compile {display}: {e}"))?,
         };
-        self.mount_component(viewport, component, display, options)
-    }
-
-    fn mount_path(
-        &self,
-        viewport: u32,
-        path: &str,
-        options: MountOptions,
-    ) -> std::result::Result<Arc<EmbeddedAppHandle>, String> {
-        let resolved = resolve_embed_path(path)?;
-        let display = options
-            .title
-            .clone()
-            .unwrap_or_else(|| resolved.display().to_string());
-        let component = load_component_cached(&self.engine, &resolved)
-            .map_err(|e| format!("Could not load {display}: {e}"))?;
         self.mount_component(viewport, component, display, options)
     }
 
@@ -704,16 +711,22 @@ impl GuestScene {
         let mut platform = PlatformRuntime::load_default(engine)?;
         let root_node = platform.root()?;
         let shared = SharedHost::new(platform);
+        let embedded_apps = Arc::new(Mutex::new(HashMap::new()));
+        let embed_host: Arc<dyn EmbedHost> = Arc::new(EmbedController::new(
+            engine.clone(),
+            shared.clone(),
+            embedded_apps.clone(),
+        ));
         let state = shared
             .state_for(engine, root_node, None, &Capabilities::default())?
-            .with_devtools(target_host);
+            .with_devtools(target_host)
+            .with_embed(embed_host);
         let display = path.display().to_string();
         let component = load_component_cached(engine, path)
             .map_err(|e| anyhow!("could not load devtools component from {display}: {e:?}"))?;
         let root_component =
             spawn_component(engine, component, display, state, false, Capabilities::default())?;
         let active_app = Arc::new(Mutex::new(None));
-        let embedded_apps = Arc::new(Mutex::new(HashMap::new()));
         Self::finish(shared, root_component, active_app, embedded_apps)
     }
 
@@ -726,15 +739,14 @@ impl GuestScene {
         let root_node = platform.root()?;
         let shared = SharedHost::new(platform);
         let embedded_apps = Arc::new(Mutex::new(HashMap::new()));
-        let mut state = shared.state_for(engine, root_node, None, &capabilities)?;
-        if capabilities.allow_embed {
-            let embed_host: Arc<dyn EmbedHost> = Arc::new(EmbedController::new(
-                engine.clone(),
-                shared.clone(),
-                embedded_apps.clone(),
-            ));
-            state = state.with_embed(embed_host);
-        }
+        let embed_host: Arc<dyn EmbedHost> = Arc::new(EmbedController::new(
+            engine.clone(),
+            shared.clone(),
+            embedded_apps.clone(),
+        ));
+        let state = shared
+            .state_for(engine, root_node, None, &capabilities)?
+            .with_embed(embed_host);
         let display = path.display().to_string();
         let component = load_component_cached(engine, path)
             .map_err(|e| anyhow!("could not load a component from {display}: {e:?}"))?;
@@ -773,7 +785,14 @@ impl GuestScene {
             app_capabilities,
         });
         let chrome_caps = Capabilities::default();
-        let chrome_state = shared.state_for(engine, root_node, Some(controller), &chrome_caps)?;
+        let chrome_embed: Arc<dyn EmbedHost> = Arc::new(EmbedController::new(
+            engine.clone(),
+            shared.clone(),
+            embedded_apps.clone(),
+        ));
+        let chrome_state = shared
+            .state_for(engine, root_node, Some(controller), &chrome_caps)?
+            .with_embed(chrome_embed);
         let root_component = spawn_component(
             engine,
             chrome,
@@ -1162,7 +1181,11 @@ fn run_component(
     }
 
     let entries = state.guest_entries.clone();
+    let has_limits = state.store_limits.is_some();
     let mut store = Store::new(engine, state);
+    if has_limits {
+        store.limiter(|s| s.store_limits.as_mut().unwrap());
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
