@@ -574,6 +574,22 @@ export final class Parser {
   }
 
   /**
+   * Consumes `;` after a statement. When recovering, accepts a line break,
+   * `}`, or end of file in its place and records the error so the parsed
+   * statement stays in the AST.
+   */
+  #consumeStatementSemi(message: String): void {
+    if (this.#check(TokenType.Semi)) {
+      this.#advance();
+    } else if (this.#recover &&
+        (this.#atLineBreak() || this.#check(TokenType.RBrace) || this.#isAtEnd())) {
+      this.#recordSyntaxError(this.#error(message));
+    } else {
+      this.#consume(TokenType.Semi, message);
+    }
+  }
+
+  /**
    * Report an error at a point the parser knows how to recover from.
    *
    * A parser not constructed to recover throws, as `#consume` would
@@ -975,15 +991,15 @@ export final class Parser {
     }
     if (this.#match(TokenType.Yield)) {
       let argument = this.#parseExpression();
-      this.#consume(TokenType.Semi, "Expected ';' after yield value");
+      this.#consumeStatementSemi("Expected ';' after yield value");
       return new YieldStatement(argument, this.#makeLocation(startToken));
     }
     if (this.#match(TokenType.Break)) {
-      this.#consume(TokenType.Semi, "Expected ';' after break");
+      this.#consumeStatementSemi("Expected ';' after break");
       return new BreakStatement(this.#makeLocation(startToken));
     }
     if (this.#match(TokenType.Continue)) {
-      this.#consume(TokenType.Semi, "Expected ';' after continue");
+      this.#consumeStatementSemi("Expected ';' after continue");
       return new ContinueStatement(this.#makeLocation(startToken));
     }
     if (this.#match(TokenType.If)) {
@@ -1314,13 +1330,14 @@ export final class Parser {
   }
 
   #parseReturnStatement(startToken: Token, isTail: boolean): ReturnStatement {
-    let argument: Expression | null = if (!this.#check(TokenType.Semi)) {
+    let argument: Expression | null = if (!this.#check(TokenType.Semi) &&
+        !(this.#recover && (this.#check(TokenType.RBrace) || this.#isAtEnd()))) {
       this.#parseExpression()
     } else {
       null
     };
 
-    this.#consume(TokenType.Semi, "Expected ';' after return statement");
+    this.#consumeStatementSemi("Expected ';' after return statement");
 
     if (isTail && argument == null) {
       throw this.#error("'tail return' needs a call to return: write 'tail return f(x);'.");
@@ -2658,8 +2675,13 @@ export final class Parser {
         } else if (this.#match(TokenType.Hash)) {
           // Private field access: obj.#field
           let hashToken = this.#previous();
-          let fieldId = this.#parseIdentifier();
-          let name = new Identifier("#" + fieldId.name, this.#makeLocation(hashToken));
+          let name = if (!this.#isIdentifier() && this.#recover) {
+            this.#recordSyntaxError(this.#error("Expected identifier"));
+            new Identifier("#", this.#makeLocation(hashToken))
+          } else {
+            let fieldId = this.#parseIdentifier();
+            new Identifier("#" + fieldId.name, this.#makeLocation(hashToken))
+          };
           expr = new MemberExpression(expr, name, false, false, null, this.#makeLocation(callStart));
         } else {
           let name = if (this.#isIdentifier()) {
@@ -2698,11 +2720,22 @@ export final class Parser {
         } else if (this.#match(TokenType.Hash)) {
           // Private field access with optional chaining: obj?.#field
           let hashToken = this.#previous();
-          let fieldId = this.#parseIdentifier();
-          let name = new Identifier("#" + fieldId.name, this.#makeLocation(hashToken));
+          let name = if (!this.#isIdentifier() && this.#recover) {
+            this.#recordSyntaxError(this.#error("Expected identifier"));
+            new Identifier("#", this.#makeLocation(hashToken))
+          } else {
+            let fieldId = this.#parseIdentifier();
+            new Identifier("#" + fieldId.name, this.#makeLocation(hashToken))
+          };
           expr = new MemberExpression(expr, name, true, false, null, this.#makeLocation(callStart));
         } else {
-          let name = this.#parseIdentifier();
+          let name = if (!this.#isIdentifier() && this.#recover) {
+            this.#recordSyntaxError(this.#error("Expected identifier"));
+            let startToken = this.#peek();
+            new Identifier("", this.#makeLocation(startToken))
+          } else {
+            this.#parseIdentifier()
+          };
           expr = new MemberExpression(expr, name, true, false, null, this.#makeLocation(callStart));
         }
       } else if (this.#match(TokenType.QuestionLBracket)) {

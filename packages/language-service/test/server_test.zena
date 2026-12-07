@@ -162,4 +162,26 @@ export let tests = suite('language server', () => {
     await server.handle('{not json');
     equal(parsed(sent[0]).intAt('error.code') ?? 0, -32700);
   });
+
+  test('member completion works after return without a semicolon', async () => {
+    let {server, sent} = serverSession();
+    let uri = 'file:///nowhere/return_comp.zena';
+    await server.handle(`{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"${uri}","text":"export function total(masses: Array<i32>): i32 {\\n  return masses.\\n}\\n"}}}`);
+    await server.handle(`{"jsonrpc":"2.0","id":1,"method":"textDocument/completion","params":{"textDocument":{"uri":"${uri}"},"position":{"line":1,"character":16}}}`);
+    let items = arrayIn(parsed(sent[1]), 'result');
+    var sawMap = false;
+    var sawLet = false;
+    for (let i in 0..items.length) {
+      let item = items[i] as JsonObject;
+      let label = item.stringAt('label') ?? '';
+      if (label == 'map') {
+        sawMap = true;
+      }
+      if (label == 'let') {
+        sawLet = true;
+      }
+    }
+    isTrue(sawMap);
+    isFalse(sawLet);
+  });
 });
