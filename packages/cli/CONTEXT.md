@@ -130,9 +130,17 @@ the `zena` command. The design is in
      `zena:wasm`, with the preopens `zc` expects. Build scripts use it to
      pick a compiler (`build:self-hosted` uses stage A, the fixpoint check
      uses stage B).
-   - `run`, `test` and `bench` compile through a cache (`compileCached`): a
-     module plus a `.deps` file listing every file the compile read, with
-     modification time and size. `build` always compiles.
+   - `run`, `test` and `bench` compile through a content-addressed cache
+     (`compileCached`): compiled modules live under `blobs/<sha256>.wasm`
+     (with Wasmtime's `.cwasm` beside them) and `entries/<stem>_<slot>.deps`
+     records the blob hash and SHA-256 of every canonicalized file the
+     compile read. Under `ZENA_PROJECT_CACHE` in a Git repository or linked
+     worktree, compile and package caches are shared under
+     `<git-common-dir>/zena-cache/` (falling back to `.zena/` outside Git;
+     `ZENA_LOCAL_CACHE` forces per-checkout `.zena/`). A throttled LRU sweep
+     bounds the compile cache to `ZENA_CACHE_MAX_MB` (default 2048 MiB),
+     evicting oldest blob groups (`.wasm`, `.cwasm`, `.lock`), dangling
+     entries, and legacy flat v1 files. `build` always compiles.
    - `build:module` deletes `out/zena.wasm` before it runs (Zebra's
      default `clean`); while `out/zena.wasm` is absent, `cli_module`
      falls back to `bootstrap/zena.wasm`.

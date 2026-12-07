@@ -254,20 +254,22 @@ the configuration reference in
 [`packages/registry`'s README](../registry/README.md#configuration-reference)
 lists with their values in the demo, staging and production.
 
-| Variable                           | Effect                                                                                                                           |
-| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `ZENA_CACHE_DIR`                   | The cache directory, holding fetched packages under `packages/`. Defaults to `$XDG_CACHE_HOME/zena`, or `~/.cache/zena`.         |
-| `ZENA_PROJECT_CACHE`               | When set, caches go in `.zena/` in the workspace.                                                                                |
-| `ZENA_PLC_DIRECTORY`               | The PLC directory DIDs are resolved with, in place of `https://plc.directory`, for mirrors and tests.                            |
-| `ZENA_DNS_OVER_HTTPS`              | The DNS-over-HTTPS endpoint handles are resolved with, in place of Cloudflare's.                                                 |
-| `ZENA_CONFIG_DIR`                  | Where `login` keeps the session. Defaults to `$XDG_CONFIG_HOME/zena`, or `~/.config/zena`.                                       |
-| `ZENA_APP_PASSWORD`                | The app password `login` uses when `--password-stdin` is not given.                                                              |
-| `ZENA_REGISTRY_TOKEN`              | An automation account's token, from `zena pkg ci create`, which `publish` calls the registry with, as CI, in place of a session. |
-| `ZENA_DENY_PRIVATE_EGRESS`         | `1`: outgoing requests, the command's and those of the programs it runs, connect only to public addresses.                       |
-| `ZENA_ALLOW_EGRESS`                | Host names exempt from `ZENA_DENY_PRIVATE_EGRESS`, separated by commas.                                                          |
-| `ZENA_HTTP_HEADER_TIMEOUT_SECONDS` | How long a connection to a server a program runs may take to send a request's headers before it is closed. 30 by default.        |
-| `ZENA_HTTP_MAX_CONNECTIONS`        | How many connections such a server keeps open at once; the next waits. 1024 by default.                                          |
-| `ZENA_REGISTRY`                    | The registry the `zena pkg` commands call, in place of the Zena project's App View, `https://pkg.zena-lang.dev`.                 |
+| Variable                           | Effect                                                                                                                                                                                                        |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ZENA_CACHE_DIR`                   | The cache directory, holding compiled modules under `wasm_objects/` and fetched packages under `packages/`. Defaults to `$XDG_CACHE_HOME/zena`, or `~/.cache/zena`.                                           |
+| `ZENA_PROJECT_CACHE`               | When set in a Git repository or linked worktree, compile and package caches are shared under `<git-common-dir>/zena-cache/` (falling back to `.zena/` outside Git); `/tmp` stays per-checkout in `.zena/tmp`. |
+| `ZENA_LOCAL_CACHE`                 | When set, keeps compile and package caches strictly inside `.zena/` in the current checkout.                                                                                                                  |
+| `ZENA_CACHE_MAX_MB`                | Maximum size in MiB for the compile cache (`wasm_objects/blobs/`) before LRU eviction prunes oldest entries down to 75%. Defaults to `2048`; set to `0` to disable pruning.                                   |
+| `ZENA_PLC_DIRECTORY`               | The PLC directory DIDs are resolved with, in place of `https://plc.directory`, for mirrors and tests.                                                                                                         |
+| `ZENA_DNS_OVER_HTTPS`              | The DNS-over-HTTPS endpoint handles are resolved with, in place of Cloudflare's.                                                                                                                              |
+| `ZENA_CONFIG_DIR`                  | Where `login` keeps the session. Defaults to `$XDG_CONFIG_HOME/zena`, or `~/.config/zena`.                                                                                                                    |
+| `ZENA_APP_PASSWORD`                | The app password `login` uses when `--password-stdin` is not given.                                                                                                                                           |
+| `ZENA_REGISTRY_TOKEN`              | An automation account's token, from `zena pkg ci create`, which `publish` calls the registry with, as CI, in place of a session.                                                                              |
+| `ZENA_DENY_PRIVATE_EGRESS`         | `1`: outgoing requests, the command's and those of the programs it runs, connect only to public addresses.                                                                                                    |
+| `ZENA_ALLOW_EGRESS`                | Host names exempt from `ZENA_DENY_PRIVATE_EGRESS`, separated by commas.                                                                                                                                       |
+| `ZENA_HTTP_HEADER_TIMEOUT_SECONDS` | How long a connection to a server a program runs may take to send a request's headers before it is closed. 30 by default.                                                                                     |
+| `ZENA_HTTP_MAX_CONNECTIONS`        | How many connections such a server keeps open at once; the next waits. 1024 by default.                                                                                                                       |
+| `ZENA_REGISTRY`                    | The registry the `zena pkg` commands call, in place of the Zena project's App View, `https://pkg.zena-lang.dev`.                                                                                              |
 
 ## Development and Architecture
 

@@ -7,31 +7,34 @@
  * check builds the compiler with itself. That compiler is run through
  * `zena:wasm` with the same flags and preopens `zc` has always had.
  *
- * `zena run`, `zena test` and `zena bench` compile through a cache. An
- * entry is the module plus a list of every file the compile read, with
- * each file's modification time and size, and it is fresh while all of
- * them still match. The key covers everything else that changes the
- * output: the source path, the flags, and this module's own identity,
- * since the compiler is part of it.
+ * `zena run`, `zena test` and `zena bench` compile through a content-addressed
+ * cache. Compiled modules live under `blobs/<sha256>.wasm` (with Wasmtime's
+ * `.cwasm` beside them) and `entries/<stem>_<slot>.deps` records the blob hash
+ * plus the SHA-256 of every canonicalized file the compile read. Because keys
+ * and dependency lists are worktree-independent, linked Git worktrees share
+ * one `<git-common-dir>/zena-cache/` automatically under `ZENA_PROJECT_CACHE`,
+ * and an LRU sweep caps cache growth (`ZENA_CACHE_MAX_MB`, default 2048 MB).
  */
 
+import { now } from 'wasi:clocks/system-clock';
 import { Future } from 'zena:async';
 import { getEnv } from 'zena:cli';
 import { HashMap, HashSet } from 'zena:collections';
+import { StringBuilder, parseI64 } from 'zena:core';
+import { sha256Hex, sha256HexOfString, toHex } from 'zena:crypto';
 import {
-  GlobOptions, exists, glob, isDirectory, isFile, mkdir, readFile, readFileBytes, rename, stat,
-  unlink, writeFile
+  GlobOptions, exists, glob, isDirectory, isFile, listDir, mkdir, readFile, readFileBytes, rename,
+  stat, unlink, writeFile
 } from 'zena:fs';
 import { AbsolutePath, basename, dirname, extname } from 'zena:path';
-import { monotonic } from 'zena:time';
+import { randomBytes } from 'zena:random';
 import { runModule } from 'zena:wasm';
 import {
   CompileFileOptions, CompileSession, compileFile, defaultOptLevel, defaultTarget,
   openCompileSession, parseOptLevel
 } from 'compiler/compile-file';
 import { targetEmitsComponent } from 'compiler/targets';
-import { sha256Hex, sha256HexOfString } from 'zena:crypto';
-import { StringBuilder } from 'zena:core';
+import { resolveGitCommonDir } from 'zebra/disk-cache';
 import {
   Options, cliModule, envSet, repoRelative, workspaceRoot, resolveUserPath, stdlibDir
 } from './env.zena';
@@ -172,6 +175,7 @@ export async function compileBatch(
 }
 
 var runtimeMemoryModuleThisProcess: AbsolutePath | null = null;
+var runtimeMemoryDepsThisProcess: Array<String> | null = null;
 
 /**
  * The component runtime memory module, through the compile cache.
@@ -188,7 +192,7 @@ var runtimeMemoryModuleThisProcess: AbsolutePath | null = null;
  * put it so that an installed `zena` can reach it, and when it is
  * stale. Its `.deps` records the standard library files the module
  * read, so editing the allocator rebuilds it; the key covers the
- * compiler's own identity, so a new compiler does too. The request's
+ * compiler's own content hash, so a new compiler does too. The request's
  * target is `core`, which is not a component target, so this
  * does not recurse.
  */
@@ -201,10 +205,12 @@ async function cachedRuntimeMemoryModule(options: Options): Future<AbsolutePath>
       new AbsolutePath(`${stdlibDir().value}/component-runtime/memory.zena`));
   request.target = 'core';
   let path = await compileCached(request, options);
+  let deps = await recordedDepsForRequest(request, options);
   // Held for the process: the standard library cannot change under a
   // running command, and `compileCached` asks about it twice — once
   // before a program's own freshness check, once while compiling.
   runtimeMemoryModuleThisProcess = path;
+  runtimeMemoryDepsThisProcess = deps;
   return path;
 }
 
@@ -228,28 +234,37 @@ async function runtimeMemoryModuleFor(request: CompileRequest, options: Options)
 }
 
 /**
- * The files a cached entry recorded reading, from its `.deps`.
+ * The resolved source paths a cached entry recorded reading, from its
+ * `entries/<name>.deps` file.
  *
- * Empty when there is no `.deps` beside the module, which is what a
- * compile that was not cached leaves — the caller then records nothing
- * and its own entry is rebuilt next time, which is safe.
+ * Empty when there is no `.deps` entry (such as when `ZENA_COMPILER_WASM`
+ * bypassed the cache), in which case dependents record nothing and rebuild
+ * next time.
  */
-async function recordedDeps(modulePath: AbsolutePath): Future<GrowableArray<String>> {
+async function recordedDepsForRequest(
+  request: CompileRequest,
+  options: Options,
+): Future<GrowableArray<String>> {
   let paths = new GrowableArray<String>();
-  let depsPath = `${modulePath.value.sliceBytes(0, modulePath.value.length - 5)}.deps`;
+  if (getEnv('ZENA_COMPILER_WASM') != null) {
+    return paths;
+  }
+  let dir = await cacheDir();
+  let depsPath = `${dir}/entries/${await cacheName(request, options)}.deps`;
   if (!(await isFile(depsPath))) {
     return paths;
   }
-  for (let line in (await readFile(depsPath)).split('\n')) {
+  let lines = (await readFile(depsPath)).split('\n');
+  for (var i = 1; i < lines.length; i += 1) {
+    let line = lines[i];
     if (line == '') {
       continue;
     }
-    // "<modified> <size> <path>"; the path may contain spaces.
-    let second = spaceAfter(line, spaceAfter(line, 0) + 1);
-    if (second < 0) {
+    let sp = spaceAfter(line, 0);
+    if (sp < 0) {
       continue;
     }
-    paths.push(line.sliceBytes(second + 1, line.length));
+    paths.push(resolveDepPath(line.sliceBytes(sp + 1, line.length)));
   }
   return paths;
 }
@@ -326,8 +341,11 @@ async function compileFileOptions(
     // an ordering a refactor could break without any test noticing,
     // and the symptom would be a program embedding an allocator that
     // no longer matches its source.
-    for (let path in await recordedDeps(runtime)) {
-      onRead(path);
+    let runtimeDeps = runtimeMemoryDepsThisProcess;
+    if (runtimeDeps != null) {
+      for (let path in runtimeDeps) {
+        onRead(path);
+      }
     }
     runtime.value
   };
@@ -336,7 +354,7 @@ async function compileFileOptions(
     outPath: out.value,
     stdlibRoot: stdlibDir().value,
     projectRoot: workspaceRoot().value,
-    packageCache: packageCacheDir(),
+    packageCache: await packageCacheDir(),
     testMode: request.testMode,
     time: request.time,
     debugNames: options.debug,
@@ -470,33 +488,86 @@ export async function ensureDir(path: String): Future<void> {
   }
 }
 
+let DEFAULT_CACHE_MAX_MB = 2048 as i64;
+let GC_INTERVAL_NANOS = 60000000000 as i64;
+let GC_MIN_AGE_NANOS = 30000000000 as i64;
+let ORPHAN_TMP_AGE_NANOS = 600000000000 as i64;
+let LRU_TOUCH_INTERVAL_NANOS = 3600000000000 as i64;
+
+var projectCacheRootChecked = false;
+var resolvedProjectCacheRoot: String | null = null;
+
+function nowNanos() {
+  let instant = now();
+  return instant.seconds * (1000000000 as i64) + (instant.nanoseconds as i64);
+}
+
+function uniqueToken() {
+  return toHex(randomBytes(8));
+}
+
 /**
- * Where compiled modules are cached: `.zena/cache` in the repository
- * when ZENA_PROJECT_CACHE or ZENA_LOCAL_CACHE is set, and otherwise
- * `zena/wasm_objects` under the user's cache directory.
+ * Resolves the shared per-repository cache directory (`<git-common-dir>/zena-cache`)
+ * when running inside a Git repository or linked worktree and that directory is
+ * writable, or `null` to fall back to `<workspaceRoot>/.zena/`.
  */
-export function cacheDir(): String {
-  return cacheSubdir('cache', 'wasm_objects');
+export async function resolveSharedProjectCacheRoot(
+  root: String = workspaceRoot().value,
+): Future<String | null> {
+  let commonDir = await resolveGitCommonDir(root);
+  if (commonDir == null) {
+    return null;
+  }
+  let candidate = `${commonDir}/zena-cache`;
+  try {
+    await ensureDir(candidate);
+    if (await isDirectory(candidate)) {
+      return candidate;
+    }
+  } catch (e) {
+    // Fall back to per-workspace `.zena/` when the git common directory is not writable.
+  }
+  return null;
+}
+
+async function sharedProjectCacheRoot(): Future<String | null> {
+  if (!projectCacheRootChecked) {
+    projectCacheRootChecked = true;
+    resolvedProjectCacheRoot = await resolveSharedProjectCacheRoot(workspaceRoot().value);
+  }
+  return resolvedProjectCacheRoot;
+}
+
+/**
+ * Where compiled modules are cached: `<git-common-dir>/zena-cache/wasm_objects`
+ * (or `.zena/cache` outside Git) when `ZENA_PROJECT_CACHE` is set, `.zena/cache`
+ * when `ZENA_LOCAL_CACHE` is set, and otherwise `wasm_objects` under
+ * `$ZENA_CACHE_DIR`, `$XDG_CACHE_HOME/zena`, or `$HOME/.cache/zena`.
+ */
+export async function cacheDir(): Future<String> {
+  return await cacheSubdir('cache', 'wasm_objects');
 }
 
 /**
  * Where `zena pkg fetch` keeps packages and the compiler reads them:
- * `.zena/packages` in the repository when ZENA_PROJECT_CACHE or
- * ZENA_LOCAL_CACHE is set, and otherwise `zena/packages` under the
- * user's cache directory.
+ * `<git-common-dir>/zena-cache/packages` (or `.zena/packages` outside Git) when
+ * `ZENA_PROJECT_CACHE` is set, `.zena/packages` when `ZENA_LOCAL_CACHE` is set,
+ * and otherwise `packages` under `$ZENA_CACHE_DIR`, `$XDG_CACHE_HOME/zena`, or
+ * `$HOME/.cache/zena`.
  */
-export function packageCacheDir(): String {
-  return cacheSubdir('packages', 'packages');
+export async function packageCacheDir(): Future<String> {
+  return await cacheSubdir('packages', 'packages');
 }
 
-/**
- * `.zena/<inProject>` in the repository when ZENA_PROJECT_CACHE or
- * ZENA_LOCAL_CACHE is set or there is no user cache directory, and
- * otherwise `<inUserCache>` under $ZENA_CACHE_DIR, $XDG_CACHE_HOME/zena
- * or $HOME/.cache/zena.
- */
-function cacheSubdir(inProject: String, inUserCache: String): String {
-  if (envSet('ZENA_PROJECT_CACHE') || envSet('ZENA_LOCAL_CACHE')) {
+async function cacheSubdir(inProject: String, inUserCache: String): Future<String> {
+  if (envSet('ZENA_LOCAL_CACHE')) {
+    return `${workspaceRoot().value}/.zena/${inProject}`;
+  }
+  if (envSet('ZENA_PROJECT_CACHE')) {
+    let shared = await sharedProjectCacheRoot();
+    if (shared != null) {
+      return `${shared}/${inUserCache}`;
+    }
     return `${workspaceRoot().value}/.zena/${inProject}`;
   }
   let custom = getEnv('ZENA_CACHE_DIR');
@@ -514,7 +585,7 @@ function cacheSubdir(inProject: String, inUserCache: String): String {
   return `${home}/.cache/zena/${inUserCache}`;
 }
 
-/** A file's identity for the cache: its modification time and size. */
+/** A file's stat identity: its modification time and size. */
 async function identity(
   path: String,
   memo: HashMap<String, String> | null = null,
@@ -532,24 +603,161 @@ async function identity(
   return stamp;
 }
 
-/** What decides the module a compile produces, apart from its sources. */
+/** Content hash of `path`, memoized per process in `memo` when provided. */
+async function fileSha256(
+  path: String,
+  memo: HashMap<String, String> | null = null,
+): Future<String> {
+  if (memo != null) {
+    if (let (true, hit) = memo.get(path)) {
+      return hit;
+    }
+  }
+  let digest = sha256Hex(await readFileBytes(path));
+  if (memo != null) {
+    memo[path] = digest;
+  }
+  return digest;
+}
+
+/**
+ * Content hash of the compiler module, memoized on disk by `(modified, size)`
+ * so warm processes skip re-reading the multi-megabyte compiler binary.
+ */
+async function compilerContentHash(
+  compilerPath: String,
+  dir: String,
+  memo: HashMap<String, String> | null = null,
+): Future<String> {
+  let memoKey = `compiler:${compilerPath}`;
+  if (memo != null) {
+    if (let (true, hit) = memo.get(memoKey)) {
+      return hit;
+    }
+  }
+  var stamp = '';
+  try {
+    stamp = await identity(compilerPath);
+  } catch (e) {
+    return 'missing';
+  }
+  let pathTag = sha256HexOfString(compilerPath).sliceBytes(0, 16);
+  let diskMemo = `${dir}/compiler_${pathTag}.memo`;
+  try {
+    if (await isFile(diskMemo)) {
+      let lines = (await readFile(diskMemo)).split('\n');
+      if (lines.length >= 2 && lines[0] == stamp && lines[1].length == 64) {
+        if (memo != null) {
+          memo[memoKey] = lines[1];
+        }
+        return lines[1];
+      }
+    }
+  } catch (e) {
+    // Recompute on unreadable memo.
+  }
+  let digest = try { sha256Hex(await readFileBytes(compilerPath)) } catch (e) { 'missing' };
+  if (digest != 'missing') {
+    try {
+      await ensureDir(dir);
+      let tmp = `${diskMemo}.tmp-${uniqueToken()}`;
+      await writeFile(tmp, `${stamp}\n${digest}\n`);
+      await rename(tmp, diskMemo);
+    } catch (e) {
+      // Disk memo is a warm-run optimization only.
+    }
+  }
+  if (memo != null) {
+    memo[memoKey] = digest;
+  }
+  return digest;
+}
+
+/**
+ * Encodes a dependency or source path relative to `stdlibDir()` or
+ * `workspaceRoot()` so entries stay portable across linked Git worktrees.
+ */
+function canonicalDepPath(path: String) {
+  let stdlib = stdlibDir().value;
+  if (path == stdlib) {
+    return 'stdlib:';
+  }
+  let stdlibPrefix = `${stdlib}/`;
+  if (path.startsWith(stdlibPrefix)) {
+    return `stdlib:${path.sliceBytes(stdlibPrefix.length, path.length)}`;
+  }
+  let ws = workspaceRoot().value;
+  if (path == ws) {
+    return 'ws:';
+  }
+  let wsPrefix = `${ws}/`;
+  if (path.startsWith(wsPrefix)) {
+    return `ws:${path.sliceBytes(wsPrefix.length, path.length)}`;
+  }
+  if (!path.startsWith('/')) {
+    return `ws:${path}`;
+  }
+  return `abs:${path}`;
+}
+
+/** Decodes a canonical path written by `canonicalDepPath` in the current workspace. */
+function resolveDepPath(encoded: String): String {
+  if (encoded.startsWith('stdlib:')) {
+    let rel = encoded.sliceBytes(7, encoded.length);
+    return if (rel == '') stdlibDir().value else `${stdlibDir().value}/${rel}`;
+  }
+  if (encoded.startsWith('ws:')) {
+    let rel = encoded.sliceBytes(3, encoded.length);
+    return if (rel == '') '.' else rel;
+  }
+  if (encoded.startsWith('abs:')) {
+    return encoded.sliceBytes(4, encoded.length);
+  }
+  return encoded;
+}
+
+/** What decides a compile's entry slot across worktrees. */
 async function cacheKey(
   request: CompileRequest,
   options: Options,
+  dir: String,
   compilerOverride: AbsolutePath | null = null,
-  identityMemo: HashMap<String, String> | null = null,
+  shaMemo: HashMap<String, String> | null = null,
 ): Future<String> {
   let defaultCli = if (compilerOverride != null) compilerOverride.value else cliModule().value;
   let compiler = getEnv('ZENA_COMPILER_WASM') ?? defaultCli;
-  var key = `zena-cache-1\n${request.source.value}\n`;
-  key = key + `test=${request.testMode} debug=${options.debug}\n`;
-  key = key + `target=${request.target ?? ''} opt=${optLevelText(options)}\n`;
-  key = key + `strings=${request.importedStringConstants ?? ''}\n`;
-  key = key + `compact=${request.compactImports}\n`;
-  key = key + `wide=${envSet('ZENA_WIDE_ARITHMETIC')}\n`;
   let compilerPath = resolveUserPath(compiler).value;
-  key = `${key}${compiler} ${await identity(compilerPath, identityMemo)}\n`;
-  return sha256HexOfString(key).sliceBytes(0, 16);
+  let compilerHash = await compilerContentHash(compilerPath, dir, shaMemo);
+  let sourceHash = try {
+    await fileSha256(request.source.value, shaMemo)
+  } catch (e) {
+    'missing'
+  };
+  let wit = request.wit;
+  let sb = new StringBuilder(256);
+  sb.append('zena-cache-v2\n');
+  sb.append(canonicalDepPath(request.source.value));
+  sb.append('\nsource=');
+  sb.append(sourceHash);
+  sb.append(`\ntest=${request.testMode} debug=${options.debug}\n`);
+  sb.append(`target=${request.target ?? ''} opt=${optLevelText(options)}\n`);
+  sb.append('wit=');
+  if (wit != null) {
+    sb.append(canonicalDepPath(wit.value));
+  }
+  sb.append(`\nworld=${request.world ?? ''}\n`);
+  for (let extWit in request.extensionWits) {
+    sb.append('extwit=');
+    sb.append(canonicalDepPath(extWit.value));
+    sb.append('\n');
+  }
+  sb.append(`strings=${request.importedStringConstants ?? ''}\n`);
+  sb.append(`compact=${request.compactImports}\n`);
+  sb.append(`wide=${envSet('ZENA_WIDE_ARITHMETIC')}\n`);
+  sb.append('compiler=');
+  sb.append(compilerHash);
+  sb.append('\n');
+  return sha256HexOfString(sb.toString()).sliceBytes(0, 16);
 }
 
 /** The index of the first space at or after `from`, or -1. */
@@ -566,57 +774,90 @@ function spaceAfter(text: String, from: i32): i32 {
 }
 
 function joinLines(lines: Array<String>) {
-  var text = '';
+  let sb = new StringBuilder();
   for (let line in lines) {
-    text = `${text}${line}\n`;
+    sb.append(line);
+    sb.append('\n');
   }
-  return text;
+  return sb.toString();
 }
 
 /**
- * Whether every file a cache entry lists still has the modification
- * time and size it had when the entry was written.
+ * Checks whether `depsPath` is a valid v2 entry whose blob exists and whose
+ * recorded dependency content hashes all match on disk. Returns the cached
+ * blob path on a hit, or `null` on a miss.
  */
-async function entryIsFresh(
+async function freshBlobForEntry(
+  dir: String,
   depsPath: String,
-  modulePath: String,
-  identityMemo: HashMap<String, String> | null = null,
-): Future<boolean> {
-  if (!(await isFile(depsPath)) || !(await isFile(modulePath))) {
-    return false;
+  shaMemo: HashMap<String, String> | null = null,
+): Future<AbsolutePath | null> {
+  if (!(await isFile(depsPath))) {
+    return null;
   }
-  let lines = (await readFile(depsPath)).split('\n');
+  let text = try { await readFile(depsPath) } catch (e) { '' };
+  if (text == '') {
+    return null;
+  }
+  let lines = text.split('\n');
+  if (lines.length < 2 || !lines[0].startsWith('v2 ')) {
+    return null;
+  }
+  let wasmSha = lines[0].sliceBytes(3, lines[0].length);
+  if (wasmSha.length != 64) {
+    return null;
+  }
+  let blobPath = `${dir}/blobs/${wasmSha}.wasm`;
+  if (!(await isFile(blobPath))) {
+    return null;
+  }
   var checked = 0;
-  for (let line in lines) {
+  for (var i = 1; i < lines.length; i += 1) {
+    let line = lines[i];
     if (line == '') {
       continue;
     }
-    // "<modified> <size> <path>"; the path may contain spaces.
-    let first = spaceAfter(line, 0);
-    let second = spaceAfter(line, first + 1);
-    if (first < 0 || second < 0) {
-      return false;
+    let sp = spaceAfter(line, 0);
+    if (sp < 0) {
+      return null;
     }
-    let path = line.sliceBytes(second + 1, line.length);
-    let recorded = line.sliceBytes(0, second);
-    let current = try { await identity(path, identityMemo) } catch (e) { '' };
+    let recorded = line.sliceBytes(0, sp);
+    let resolved = resolveDepPath(line.sliceBytes(sp + 1, line.length));
+    let current = try { await fileSha256(resolved, shaMemo) } catch (e) { '' };
     if (current != recorded) {
-      return false;
+      return null;
     }
     checked += 1;
   }
-  return checked > 0;
+  if (checked == 0) {
+    return null;
+  }
+  // Refresh the entry's mtime at most once per hour so LRU pruning keeps
+  // actively reused blobs across worktrees without rewriting on hot hits.
+  try {
+    let info = await stat(depsPath);
+    if (nowNanos() - info.modified > LRU_TOUCH_INTERVAL_NANOS) {
+      let tmp = `${depsPath}.tmp-${uniqueToken()}`;
+      await writeFile(tmp, text);
+      await rename(tmp, depsPath);
+    }
+  } catch (e) {
+    // Best-effort LRU refresh only.
+  }
+  return new AbsolutePath(blobPath);
 }
 
-/** The name of `request`'s entry in the cache, before `.wasm` and `.deps`. */
+/** The name of `request`'s entry in `entries/`, before `.deps`. */
 async function cacheName(
   request: CompileRequest,
   options: Options,
   compilerOverride: AbsolutePath | null = null,
-  identityMemo: HashMap<String, String> | null = null,
+  shaMemo: HashMap<String, String> | null = null,
+  dirOverride: String | null = null,
 ): Future<String> {
+  let dir = dirOverride ?? (await cacheDir());
   let stem = basename(request.source.value, extname(request.source.value));
-  return `${stem}_${await cacheKey(request, options, compilerOverride, identityMemo)}`;
+  return `${stem}_${await cacheKey(request, options, dir, compilerOverride, shaMemo)}`;
 }
 
 /** Whether the cache holds a fresh module for `request`. */
@@ -624,8 +865,9 @@ export async function isCached(
   request: CompileRequest,
   options: Options,
   compilerOverride: AbsolutePath | null = null,
+  shaMemo: HashMap<String, String> | null = null,
 ): Future<boolean> {
-  return (await cachedModuleIfFresh(request, options, compilerOverride)) != null;
+  return (await cachedModuleIfFresh(request, options, compilerOverride, shaMemo)) != null;
 }
 
 /**
@@ -636,17 +878,15 @@ export async function cachedModuleIfFresh(
   request: CompileRequest,
   options: Options,
   compilerOverride: AbsolutePath | null = null,
-  identityMemo: HashMap<String, String> | null = null,
+  shaMemo: HashMap<String, String> | null = null,
 ): Future<AbsolutePath | null> {
   if (getEnv('ZENA_COMPILER_WASM') != null) {
     return null;
   }
-  let name = `${cacheDir()}/${await cacheName(request, options, compilerOverride, identityMemo)}`;
-  let modulePath = `${name}.wasm`;
-  if (await entryIsFresh(`${name}.deps`, modulePath, identityMemo)) {
-    return new AbsolutePath(modulePath);
-  }
-  return null;
+  let dir = await cacheDir();
+  let name = await cacheName(request, options, compilerOverride, shaMemo, dir);
+  let depsPath = `${dir}/entries/${name}.deps`;
+  return await freshBlobForEntry(dir, depsPath, shaMemo);
 }
 
 /**
@@ -689,7 +929,7 @@ export async function compilerFingerprint(
     }
   }
 
-  let dir = cacheDir();
+  let dir = await cacheDir();
   let memoKey = sha256HexOfString(`runner-fp-v1\n${flagsKey}\n${compilerPath}\n`).sliceBytes(0, 16);
   let memoPath = `${dir}/runner_${memoKey}.memo`;
   if (allStated && await isFile(memoPath)) {
@@ -736,8 +976,7 @@ export async function compilerFingerprint(
       for (let stamp in stamps) {
         memoLines.push(stamp);
       }
-      let unique = i64ToString(monotonic() as i64);
-      let tmpMemo = `${memoPath}.tmp-${unique}`;
+      let tmpMemo = `${memoPath}.tmp-${uniqueToken()}`;
       await writeFile(tmpMemo, joinLines(memoLines));
       await rename(tmpMemo, memoPath);
     } catch (e) {
@@ -756,6 +995,44 @@ export async function testRunnerFingerprint(
 }
 
 /**
+ * Moves `tempModule` into `blobs/<sha256>.wasm` (keeping an existing identical
+ * blob untouched so its sibling `.cwasm` stays fresh) and atomically writes
+ * `entries/<name>.deps`.
+ */
+async function storeBlobAndEntry(
+  dir: String,
+  name: String,
+  tempModule: String,
+  depLines: Array<String>,
+): Future<AbsolutePath> {
+  let blobsDir = `${dir}/blobs`;
+  let entriesDir = `${dir}/entries`;
+  await ensureDir(blobsDir);
+  await ensureDir(entriesDir);
+  let wasmSha = sha256Hex(await readFileBytes(tempModule));
+  let blobPath = `${blobsDir}/${wasmSha}.wasm`;
+  if (await isFile(blobPath)) {
+    try {
+      await unlink(tempModule);
+    } catch (e) {
+      // Best-effort cleanup of duplicate temp file.
+    }
+  } else {
+    await rename(tempModule, blobPath);
+  }
+  let entryLines = new GrowableArray<String>();
+  entryLines.push(`v2 ${wasmSha}`);
+  for (let line in depLines) {
+    entryLines.push(line);
+  }
+  let depsPath = `${entriesDir}/${name}.deps`;
+  let tempDeps = `${entriesDir}/${name}.tmp-${uniqueToken()}.deps`;
+  await writeFile(tempDeps, joinLines(entryLines));
+  await rename(tempDeps, depsPath);
+  return new AbsolutePath(blobPath);
+}
+
+/**
  * Compiles through the cache and returns the cached module's path.
  * A module that is already there and fresh is not compiled again.
  */
@@ -765,47 +1042,53 @@ export async function compileCached(
   noCache: boolean = false,
   quiet: boolean = true,
 ): Future<AbsolutePath> {
-  let dir = cacheDir();
-  await ensureDir(dir);
-  let name = await cacheName(request, options);
-  let modulePath = `${dir}/${name}.wasm`;
-  let depsPath = `${dir}/${name}.deps`;
-  if (!noCache && getEnv('ZENA_COMPILER_WASM') == null &&
-      (await entryIsFresh(depsPath, modulePath))) {
-    return new AbsolutePath(modulePath);
+  let dir = await cacheDir();
+  let blobsDir = `${dir}/blobs`;
+  await ensureDir(blobsDir);
+  let shaMemo = new HashMap<String, String>();
+  let name = await cacheName(request, options, null, shaMemo, dir);
+  let depsPath = `${dir}/entries/${name}.deps`;
+  if (!noCache && getEnv('ZENA_COMPILER_WASM') == null) {
+    let hit = await freshBlobForEntry(dir, depsPath, shaMemo);
+    if (hit != null) {
+      return hit;
+    }
   }
 
-  // Written beside the entry and renamed into place, so a reader never
-  // sees half a module. Two processes compiling the same file at once
-  // both compile it, and the second rename wins.
-  let unique = i64ToString(monotonic() as i64);
-  let tempModule = `${dir}/${name}.tmp-${unique}.wasm`;
+  let tempModule = `${blobsDir}/.tmp-${uniqueToken()}.wasm`;
   let readPaths = new GrowableArray<String>();
   let seen = new HashSet<String>();
-  await compileRecording(
-    request,
-    options,
-    new AbsolutePath(tempModule),
-    quiet,
-    (path) => {
-      if (seen.add(path)) {
-        readPaths.push(path);
+  try {
+    await compileRecording(
+      request,
+      options,
+      new AbsolutePath(tempModule),
+      quiet,
+      (path) => {
+        if (seen.add(path)) {
+          readPaths.push(path);
+        }
+      },
+    );
+  } catch (e) {
+    try {
+      if (await exists(tempModule)) {
+        await unlink(tempModule);
       }
-    },
-  );
+    } catch (_) {}
+    throw e;
+  }
   let deps = new GrowableArray<String>();
   for (let path in readPaths) {
     try {
-      deps.push(`${await identity(path)} ${path}`);
+      deps.push(`${await fileSha256(path, shaMemo)} ${canonicalDepPath(path)}`);
     } catch (e) {
       // A file that cannot be read fails the compile anyway.
     }
   }
-  await rename(tempModule, modulePath);
-  let tempDeps = `${dir}/${name}.tmp-${unique}.deps`;
-  await writeFile(tempDeps, joinLines(deps));
-  await rename(tempDeps, depsPath);
-  return new AbsolutePath(modulePath);
+  let blob = await storeBlobAndEntry(dir, name, tempModule, deps);
+  await maybePruneCache(dir);
+  return blob;
 }
 
 /**
@@ -820,7 +1103,7 @@ export async function compileCached(
  * what the session read before its first compile (the workspace's
  * manifests, the WIT, the runtime memory module's sources) and the files
  * its own program is made of (`CompileSession.sources`), each with its
- * identity from when the compiler read it, so an edit made since leaves
+ * content hash from when the compiler read it, so an edit made since leaves
  * the entry stale and never wrongly fresh.
  *
  * A request that does not compile is left out of the cache, and
@@ -836,20 +1119,22 @@ export async function compileIntoCache(
   if (requests.length == 0 || getEnv('ZENA_COMPILER_WASM') != null) {
     return;
   }
-  let dir = cacheDir();
-  await ensureDir(dir);
+  let dir = await cacheDir();
+  let blobsDir = `${dir}/blobs`;
+  await ensureDir(blobsDir);
+  let shaMemo = new HashMap<String, String>();
   let stale = new GrowableArray<CompileRequest>();
   for (let request in requests) {
-    if (noCache || !(await isCached(request, options))) {
+    if (noCache || !(await isCached(request, options, null, shaMemo))) {
       stale.push(request);
     }
   }
   if (stale.length == 0) {
     return;
   }
-  // Each file's identity when the compiler last read it, and the files
+  // Each file's content hash when the compiler last read it, and the files
   // the session read before its first compile.
-  let identities = new HashMap<String, String>();
+  let hashes = new HashMap<String, String>();
   let pendingReads = new GrowableArray<String>();
   var flushedReads = 0;
   let setup = new GrowableArray<String>();
@@ -865,18 +1150,17 @@ export async function compileIntoCache(
       let path = pendingReads[flushedReads];
       flushedReads += 1;
       try {
-        identities[path] = await identity(path);
+        hashes[path] = await fileSha256(path, shaMemo);
       } catch (e) {
         // A file that cannot be read fails the compile anyway.
       }
     }
   };
-  let unique = i64ToString(monotonic() as i64);
   let first = stale[0];
   var opening: CompileSession | null = null;
+  let probeOut = new AbsolutePath(`${blobsDir}/.tmp-open-${uniqueToken()}.wasm`);
   try {
-    let out = new AbsolutePath(`${dir}/${await cacheName(first, options)}.tmp-${unique}.wasm`);
-    opening = await openCompileSession(await compileFileOptions(first, options, out, onRead));
+    opening = await openCompileSession(await compileFileOptions(first, options, probeOut, onRead));
   } catch (e) {
     // The compile `compileCached` runs for each of them reports it.
   }
@@ -886,9 +1170,10 @@ export async function compileIntoCache(
     return;
   }
   let session = opening;
+  var wroteAny = false;
   for (let request in stale) {
-    let name = await cacheName(request, options);
-    let tempModule = `${dir}/${name}.tmp-${unique}.wasm`;
+    let name = await cacheName(request, options, null, shaMemo, dir);
+    let tempModule = `${blobsDir}/.tmp-${uniqueToken()}.wasm`;
     var status = 1;
     try {
       status = await session.compile(repoRelative(request.source), tempModule);
@@ -898,37 +1183,298 @@ export async function compileIntoCache(
     }
     await flushReads();
     if (status != 0 || !(await isFile(tempModule))) {
-      if (await exists(tempModule)) {
-        await unlink(tempModule);
-      }
+      try {
+        if (await exists(tempModule)) {
+          await unlink(tempModule);
+        }
+      } catch (_) {}
       continue;
     }
     let seen = new HashSet<String>();
     let deps = new GrowableArray<String>();
     for (let path in setup) {
-      recordDep(path, identities, seen, deps);
+      recordDep(path, hashes, seen, deps);
     }
     for (let path in session.sources) {
-      recordDep(path, identities, seen, deps);
+      recordDep(path, hashes, seen, deps);
     }
-    await rename(tempModule, `${dir}/${name}.wasm`);
-    let tempDeps = `${dir}/${name}.tmp-${unique}.deps`;
-    await writeFile(tempDeps, joinLines(deps));
-    await rename(tempDeps, `${dir}/${name}.deps`);
+    await storeBlobAndEntry(dir, name, tempModule, deps);
+    wroteAny = true;
+  }
+  if (wroteAny) {
+    await maybePruneCache(dir);
   }
 }
 
-/** Adds `path`'s `.deps` line, with the identity it was read with, once. */
+/** Adds `path`'s `.deps` line, with the content hash it was read with, once. */
 function recordDep(
   path: String,
-  identities: HashMap<String, String>,
+  hashes: HashMap<String, String>,
   seen: HashSet<String>,
   deps: GrowableArray<String>,
 ): void {
   if (!seen.add(path)) {
     return;
   }
-  if (let (true, recorded) = identities.get(path)) {
-    deps.push(`${recorded} ${path}`);
+  if (let (true, recorded) = hashes.get(path)) {
+    deps.push(`${recorded} ${canonicalDepPath(path)}`);
+  }
+}
+
+class BlobGroup {
+  sha: String;
+  var size: i64 = 0 as i64;
+  var lastUsed: i64 = 0 as i64;
+  files = new GrowableArray<String>();
+
+  new(this.sha);
+}
+
+/** Sorts `items` by `lastUsed` ascending (oldest first) using merge sort. */
+function sortBlobGroupsByLastUsed(items: GrowableArray<BlobGroup>): GrowableArray<BlobGroup> {
+  if (items.length <= 1) {
+    return items;
+  }
+  let mid = items.length >> 1;
+  let left = new GrowableArray<BlobGroup>();
+  let right = new GrowableArray<BlobGroup>();
+  for (var i = 0; i < mid; i += 1) {
+    left.push(items[i]);
+  }
+  for (var i = mid; i < items.length; i += 1) {
+    right.push(items[i]);
+  }
+  let sortedLeft = sortBlobGroupsByLastUsed(left);
+  let sortedRight = sortBlobGroupsByLastUsed(right);
+  let merged = new GrowableArray<BlobGroup>();
+  var li = 0;
+  var ri = 0;
+  while (li < sortedLeft.length && ri < sortedRight.length) {
+    if (sortedLeft[li].lastUsed <= sortedRight[ri].lastUsed) {
+      merged.push(sortedLeft[li]);
+      li += 1;
+    } else {
+      merged.push(sortedRight[ri]);
+      ri += 1;
+    }
+  }
+  while (li < sortedLeft.length) {
+    merged.push(sortedLeft[li]);
+    li += 1;
+  }
+  while (ri < sortedRight.length) {
+    merged.push(sortedRight[ri]);
+    ri += 1;
+  }
+  return merged;
+}
+
+/** Parses `ZENA_CACHE_MAX_MB` (`0` disables pruning; unset defaults to 2048 MB). */
+function configuredCacheMaxBytes() {
+  let raw = getEnv('ZENA_CACHE_MAX_MB');
+  if (raw == null || raw == '') {
+    return DEFAULT_CACHE_MAX_MB * (1024 as i64) * (1024 as i64);
+  }
+  if (let (true, mb) = parseI64(raw)) {
+    if (mb <= (0 as i64)) {
+      return 0 as i64;
+    }
+    return mb * (1024 as i64) * (1024 as i64);
+  }
+  return DEFAULT_CACHE_MAX_MB * (1024 as i64) * (1024 as i64);
+}
+
+function isLegacyFlatCacheFile(name: String) {
+  return name.endsWith('.wasm') || name.endsWith('.cwasm') ||
+    name.endsWith('.deps') || name.endsWith('.lock') || name.contains('.tmp-');
+}
+
+function blobShaOfFileName(name: String): String | null {
+  if (name.length > 65 && name.getByteAt(64) == 46) {
+    return name.sliceBytes(0, 64);
+  }
+  return null;
+}
+
+/**
+ * Throttled LRU prune of `dir`: runs at most once per `GC_INTERVAL_NANOS`
+ * (tracked by `<dir>/.gc-stamp`) and keeps total blob storage within
+ * `ZENA_CACHE_MAX_MB` (default 2048 MB).
+ */
+async function maybePruneCache(dir: String): Future<void> {
+  let maxBytes = configuredCacheMaxBytes();
+  if (maxBytes <= (0 as i64)) {
+    return;
+  }
+  let stampPath = `${dir}/.gc-stamp`;
+  let currentNow = nowNanos();
+  try {
+    if (await isFile(stampPath)) {
+      let info = await stat(stampPath);
+      if (currentNow - info.modified < GC_INTERVAL_NANOS) {
+        return;
+      }
+    }
+    let tmp = `${stampPath}.tmp-${uniqueToken()}`;
+    await writeFile(tmp, `${i64ToString(currentNow)}\n`);
+    await rename(tmp, stampPath);
+  } catch (e) {
+    return;
+  }
+  try {
+    await pruneCompileCache(dir, maxBytes, GC_MIN_AGE_NANOS);
+  } catch (e) {
+    // Pruning is best-effort and must never fail a build or test run.
+  }
+}
+
+/**
+ * Evicts oldest-used `<sha>.{wasm,cwasm,lock}` blob groups from `dir` down to
+ * 75% of `maxBytes`, removes dangling `entries/*.deps`, and sweeps legacy v1
+ * flat files and expired temp files.
+ */
+export async function pruneCompileCache(
+  dir: String,
+  maxBytes: i64,
+  minAgeNanos: i64 = GC_MIN_AGE_NANOS,
+): Future<void> {
+  let currentNow = nowNanos();
+
+  // 1. Sweep legacy v1 flat files directly in `dir` (not blobs/entries/memos).
+  if (await isDirectory(dir)) {
+    for (let entry in await listDir(dir)) {
+      if (!isLegacyFlatCacheFile(entry.name)) {
+        continue;
+      }
+      let full = `${dir}/${entry.name}`;
+      try {
+        let info = await stat(full);
+        if (currentNow - info.modified >= minAgeNanos) {
+          await unlink(full);
+        }
+      } catch (e) {
+        // Ignore files removed concurrently.
+      }
+    }
+  }
+
+  // 2. Scan `entries/` for per-blob last-used timestamps and orphan temp files.
+  let entriesDir = `${dir}/entries`;
+  let blobLastUsed = new HashMap<String, i64>();
+  let entryList = new GrowableArray<(String, String, i64)>();
+  if (await isDirectory(entriesDir)) {
+    for (let entry in await listDir(entriesDir)) {
+      let full = `${entriesDir}/${entry.name}`;
+      try {
+        let info = await stat(full);
+        if (entry.name.contains('.tmp-')) {
+          if (currentNow - info.modified >= ORPHAN_TMP_AGE_NANOS) {
+            await unlink(full);
+          }
+          continue;
+        }
+        if (!entry.name.endsWith('.deps')) {
+          continue;
+        }
+        let text = await readFile(full);
+        let lines = text.split('\n');
+        let firstLine = if (lines.length > 0) lines[0] else '';
+        if (firstLine.startsWith('v2 ') && firstLine.length == 67) {
+          let sha = firstLine.sliceBytes(3, 67);
+          entryList.push((full, sha, info.modified));
+          if (let (true, prev) = blobLastUsed.get(sha)) {
+            if (info.modified > prev) {
+              blobLastUsed[sha] = info.modified;
+            }
+          } else {
+            blobLastUsed[sha] = info.modified;
+          }
+        } else if (currentNow - info.modified >= minAgeNanos) {
+          await unlink(full);
+        }
+      } catch (e) {
+        // Ignore entries removed concurrently.
+      }
+    }
+  }
+
+  // 3. Group `blobs/` files by content SHA-256 and compute total size.
+  let blobsDir = `${dir}/blobs`;
+  let groupsBySha = new HashMap<String, BlobGroup>();
+  var totalBytes = 0 as i64;
+  if (await isDirectory(blobsDir)) {
+    for (let entry in await listDir(blobsDir)) {
+      let full = `${blobsDir}/${entry.name}`;
+      try {
+        let info = await stat(full);
+        if (entry.name.startsWith('.tmp-') || entry.name.contains('.tmp-')) {
+          if (currentNow - info.modified >= ORPHAN_TMP_AGE_NANOS) {
+            await unlink(full);
+          }
+          continue;
+        }
+        let sha = blobShaOfFileName(entry.name);
+        if (sha == null) {
+          continue;
+        }
+        let group = if (let (true, existing) = groupsBySha.get(sha)) {
+          existing
+        } else {
+          let created = new BlobGroup(sha);
+          if (let (true, used) = blobLastUsed.get(sha)) {
+            created.lastUsed = used;
+          }
+          groupsBySha[sha] = created;
+          created
+        };
+        group.files.push(full);
+        group.size = group.size + info.size;
+        if (info.modified > group.lastUsed) {
+          group.lastUsed = info.modified;
+        }
+        totalBytes = totalBytes + info.size;
+      } catch (e) {
+        // Ignore files removed concurrently.
+      }
+    }
+  }
+
+  // 4. Evict oldest blob groups down to 75% of budget.
+  let evicted = new HashSet<String>();
+  if (totalBytes > maxBytes) {
+    let targetBytes = (maxBytes >> (2 as i64)) * (3 as i64);
+    let groups = new GrowableArray<BlobGroup>();
+    groupsBySha.forEach((_, g) => {
+      groups.push(g);
+    });
+    let sorted = sortBlobGroupsByLastUsed(groups);
+    for (let group in sorted) {
+      if (totalBytes <= targetBytes) {
+        break;
+      }
+      if (currentNow - group.lastUsed < minAgeNanos) {
+        continue;
+      }
+      for (let file in group.files) {
+        try {
+          await unlink(file);
+        } catch (e) {
+          // Ignore files removed concurrently.
+        }
+      }
+      totalBytes = totalBytes - group.size;
+      evicted.add(group.sha);
+    }
+  }
+
+  // 5. Remove entries whose blob was evicted or no longer exists.
+  for (let (entryPath, sha, modified) in entryList) {
+    if (evicted.has(sha) || (!groupsBySha.has(sha) && currentNow - modified >= minAgeNanos)) {
+      try {
+        await unlink(entryPath);
+      } catch (e) {
+        // Ignore entries removed concurrently.
+      }
+    }
   }
 }

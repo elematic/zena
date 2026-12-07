@@ -36,8 +36,8 @@ function fakeBrowserSource() {
  * The fake browser, as `BROWSER`, compiled into the fixtures' cache, and
  * keeping its log in `scratch`, which it sees as `/scratch`.
  */
-function fakeBrowser(scratch: Scratch) {
-  return `env ZENA_CACHE_DIR=${fixtureCache()} ${zenaBinary()} run --dir ${scratch.host()}::/scratch ` +
+async function fakeBrowser(scratch: Scratch): Future<String> {
+  return `env ZENA_CACHE_DIR=${await fixtureCache()} ${zenaBinary()} run --dir ${scratch.host()}::/scratch ` +
       `${fakeBrowserSource()} /scratch/browser.log`;
 }
 
@@ -104,7 +104,7 @@ export let tests = suite('zena pkg login and zena pkg logout', () => {
         .set('ZENA_DNS_OVER_HTTPS', addresses['dns'] as String)
         .set('ZENA_REGISTRY', addresses['registry'] as String)
         .set('ZENA_CONFIG_DIR', scratch.host('config'))
-        .set('BROWSER', fakeBrowser(scratch));
+        .set('BROWSER', await fakeBrowser(scratch));
       let session = scratch.at('config/session.json');
 
       // The browser approves at the PDS, whose answer the callback page
@@ -146,7 +146,7 @@ export let tests = suite('zena pkg login and zena pkg logout', () => {
       let pasting = zena.spawnShell(
           'mkfifo "$2" && "$1" pkg login --no-browser "$3" < "$2" | ' +
             'env ZENA_CACHE_DIR="$4" "$1" run --dir "$5::/scratch" "$6" --paste /scratch/paste.log > "$2"',
-          [scratch.host('answer'), ALICE, fixtureCache(), scratch.host(), fakeBrowserSource()]);
+          [scratch.host('answer'), ALICE, await fixtureCache(), scratch.host(), fakeBrowserSource()]);
       let pasted = await pasting.waitFor(120000 as i64);
       let pasteLog = scratch.at('paste.log');
       let pastedText = if (await exists(pasteLog)) await read(pasteLog) else '';

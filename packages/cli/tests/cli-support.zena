@@ -19,6 +19,7 @@ import {dirname} from 'zena:path';
 import {Process, ProcessResult, run, spawnWith} from 'zena:process';
 import {milliseconds, sleep} from 'zena:time';
 import {randomU64} from 'zena:random';
+import {resolveGitCommonDir} from 'zebra/disk-cache';
 
 /**
  * A program's entry point, for the programs tests write. `zena test` takes
@@ -102,9 +103,9 @@ export final class Scratch {
 
 /** Variables the command reads that a test must set itself, or not at all. */
 let INHERITED_SETTINGS = [
-  'ZENA_PROJECT_CACHE', 'ZENA_LOCAL_CACHE', 'ZENA_COMPILER_WASM', 'XDG_CACHE_HOME',
-  'ZENA_OPT_LEVEL', 'ZENA_PLC_DIRECTORY', 'ZENA_DNS_OVER_HTTPS', 'ZENA_CONFIG_DIR',
-  'XDG_CONFIG_HOME', 'ZENA_APP_PASSWORD',
+  'ZENA_PROJECT_CACHE', 'ZENA_LOCAL_CACHE', 'ZENA_CACHE_MAX_MB', 'ZENA_COMPILER_WASM',
+  'XDG_CACHE_HOME', 'ZENA_OPT_LEVEL', 'ZENA_PLC_DIRECTORY', 'ZENA_DNS_OVER_HTTPS',
+  'ZENA_CONFIG_DIR', 'XDG_CONFIG_HOME', 'ZENA_APP_PASSWORD',
   'ZEBRA_CACHE', 'ZEBRA_CACHE_DIR', 'ZEBRA_CACHE_READ_ONLY', 'ZEBRA_GITHUB_CUSTODIAN_URL',
   'WIREIT_CACHE_GITHUB_CUSTODIAN_PORT',
 ];
@@ -189,13 +190,24 @@ export function described(result: ProcessResult): String {
 }
 
 /**
- * Where the fixtures compile: one cache for every test and every run, so a
- * fixture compiles again only when it, its imports or the compiler change.
- * The cache's key covers the compiler and its entries record their
- * sources, and concurrent writers rename their entries into place, so
- * tests can share it.
+ * Where the fixtures compile: one shared cache for every test and linked
+ * worktree, so a fixture compiles again only when it, its imports or the
+ * compiler change. Resolves to `<git-common-dir>/zena-cache` in Git
+ * repositories (falling back to `.zena/test-fixture-cache`).
  */
-export function fixtureCache(): String {
+export async function fixtureCache(): Future<String> {
+  let commonDir = await resolveGitCommonDir(repoRoot());
+  if (commonDir != null) {
+    let shared = `${commonDir}/zena-cache`;
+    try {
+      await ensureDir(shared);
+      if (await isDirectory(shared)) {
+        return shared;
+      }
+    } catch (e) {
+      // Fall back to checkout-local fixture cache when commonDir is not writable.
+    }
+  }
   return `${repoRoot()}/.zena/test-fixture-cache`;
 }
 
@@ -210,7 +222,7 @@ export function fixtureCache(): String {
 export async function startFakePds(scratch: Scratch, fixture: String, web: String | null = null,
     env: Array<(String, String)> = []): Future<Own<Process>> {
   await ensureDir(scratch.at('pds'));
-  let command = new ZenaCommand('.', fixtureCache());
+  let command = new ZenaCommand('.', await fixtureCache());
   for (let (name, value) in env) {
     command.set(name, value);
   }
