@@ -285,13 +285,8 @@ struct Cli {
     #[arg(long = "allow-pty")]
     allow_pty: bool,
 
-    /// Allow the application component to embed zero-capability child ZenaFX
-    /// micro-apps via zenafx:host/embed.
-    #[arg(long = "allow-embed")]
-    allow_embed: bool,
-
     /// Launch the native ZenaFX terminal emulator (`out/terminal-app.wasm`)
-    /// with PTY and inline micro-app embedding enabled.
+    /// backed by an OS PTY.
     #[arg(long)]
     terminal: bool,
 
@@ -722,7 +717,6 @@ fn main() -> Result<()> {
         let capabilities = zenafx::loader::Capabilities {
             allow_wasm: cli.allow_wasm,
             allow_pty: cli.allow_pty,
-            allow_embed: cli.allow_embed,
             dirs,
             args: app_args,
             debug: cli.debug,
@@ -789,7 +783,6 @@ fn main() -> Result<()> {
         let capabilities = zenafx::loader::Capabilities {
             allow_wasm: cli.allow_wasm,
             allow_pty: true,
-            allow_embed: true,
             dirs: cli
                 .dirs
                 .iter()
@@ -856,7 +849,6 @@ fn main() -> Result<()> {
         let capabilities = zenafx::loader::Capabilities {
             allow_wasm: cli.allow_wasm,
             allow_pty: cli.allow_pty,
-            allow_embed: cli.allow_embed,
             dirs,
             args: app_args,
             debug: cli.debug,

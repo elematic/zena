@@ -3,15 +3,18 @@
 ## Status
 
 - **Status**: Proposed (Phase 1 implementation in progress).
-- **Date**: 2026-12-06
+- **Date**: 2026-12-07
 - **Scope**: Turning ZenaFX's terminal widget (`packages/zenafx-ui/src/terminal.zena`)
   into a real desktop terminal emulator backed by an OS pseudoterminal (PTY),
-  with a pure-Zena VT100/xterm emulator and a Kitty-style APC protocol for
-  running sandboxed ZenaFX micro-apps inline in terminal scrollback (locally
-  and over SSH).
+  with a pure-Zena VT100/xterm emulator, a default-on iframe-like embedding API
+  for zero-capability ZenaFX components, and a Kitty-style APC protocol for
+  running ZenaFX micro-apps inline in terminal scrollback (locally and over
+  SSH).
 - **Related**:
   - [zenafx-ui.md](./zenafx-ui.md) — ZenaFX scene protocol, multi-component
     `SharedHost`, and capability-gated runtime linking.
+  - [runtime-components.md](./runtime-components.md) — `zena:host/extensions`
+    typed WIT dynamic component loading across stores.
   - [zenafx-platform-core.md](./zenafx-platform-core.md) — `PlatformRuntime`
     and `RenderCore` architecture.
 
@@ -32,9 +35,9 @@ ZenaFX already has the ingredients of a terminal emulator:
 
 Because child ZenaFX components mount directly into host scene nodes, a
 ZenaFX terminal can embed interactive GUI micro-apps directly inside its
-scrollback stream as real UI trees. A micro-app can render native text,
-buttons, inputs, and charts at arbitrary height inside the terminal's output
-flow, scroll with surrounding command output, and talk back to the CLI process
+scrollback stream as real UI trees. A micro-app renders native text, buttons,
+inputs, and charts at arbitrary height inside the terminal's output flow,
+scrolls with surrounding command output, and talks back to the CLI process
 that launched it over the same PTY — locally or over `ssh`, with no extra
 server or authentication.
 
@@ -54,23 +57,110 @@ Rust VT library (`alacritty_terminal` or `vt100`):
    scrollback model in Zena lets variable-height embedded component blocks sit
    directly between text rows, survive resize reflows cleanly, and keep their
    own layout and focus state.
-3. **Minimal host surface**: the Rust host only exposes a thin OS PTY handle
-   (`zenafx:host/pty`) and a multi-slot component mounter (`zenafx:host/embed`).
+3. **Minimal host surface**: the Rust host only adds a thin OS PTY handle
+   (`zenafx:host/pty`) on top of ZenaFX's general component embedding API.
 
-### Capability isolation for micro-apps
+### Two-half CLI ↔ UI architecture (enforced locally and over SSH)
 
-A terminal emulator needs privileged OS access (spawning a login shell on a
-PTY, mounting child components). Micro-apps launched from terminal output —
-especially over `ssh` — must be treated as untrusted UI code:
+Every micro-app CLI runs as two separate halves communicating over a
+bidirectional pipe:
 
-- `zenafx:host/pty@0.1.0` is bound only when explicitly granted (`--allow-pty`).
-- `zenafx:host/embed@0.1.0` is bound only when explicitly granted
-  (`--allow-embed`).
-- Components mounted through `zenafx:host/embed` run in isolated
-  `wasmtime::Store` instances with `Capabilities::default()` (no filesystem,
-  no network, no `zena:wasm`, no `pty`, no `embed`). Their only I/O is their
-  assigned viewport `node` and an optional bidirectional message channel
-  (`zenafx:host/channel@0.1.0`) back to the terminal that mounted them.
+1. **CLI half** (runs wherever the shell runs — local machine, remote host
+   over `ssh`, or container; can be written in Zena, Rust, Python, Go, or any
+   other language): holds the user's normal OS permissions (files, git,
+   network, credentials), owns command logic, streams state or updates over
+   the pipe, and reacts to user actions returned from the UI.
+2. **UI half** (a zero-capability ZenaFX `.wasm` component running in the
+   client terminal window): renders into its assigned viewport `node`, reads
+   and writes frames on the pipe, and signals a finite lifecycle event (`done`
+   with an exit code and optional collapsed summary) when finished.
+
+Local commands use the exact same two-half split and communication pipe as
+remote SSH commands. The UI half never receives direct filesystem, network, or
+process capabilities locally. Because the local path exercises the same byte
+pipe and zero-capability sandbox as remote execution, any micro-app CLI that
+works locally works over `ssh` without code changes. (A future local-only
+transport optimization — such as negotiating a Unix domain socket inside the
+CLI helper library for high-bandwidth streaming — can sit transparently
+underneath the same pipe API without changing either half.)
+
+### Two-layer ZenaFX component composition model
+
+ZenaFX supports two complementary layers for composing multiple WebAssembly
+components in one window, both using **one `wasmtime::Store` per component
+instance** over the window's shared `PlatformRuntime` and `Listeners`:
+
+- **Why one `Store` per component**: a `Store` holds a component's linear
+  memory, GC heap, resource handles, memory/fuel limits, and trap state, and
+  can only be entered by one thread at a time. Giving each embedded component
+  its own `Store` provides fault isolation (a trap or OOM kills only the
+  child, leaving the parent and terminal intact), clean memory reclamation
+  when a component closes, and concurrency between components. Because a
+  `zenafx:host/scene.node` handle is only a `u32` ID into the shared host
+  scene tree, transferring a viewport node across stores is an integer lookup
+  with no data copying.
+
+#### Layer 1: General typed-WIT component nesting (future, orthogonal to terminal)
+
+Arbitrary ZenaFX applications that compose trusted or semi-trusted child
+components with domain-specific APIs should talk over typed WIT interfaces
+using Zena's `zena:host/extensions` model
+([runtime-components.md](./runtime-components.md)), extended with:
+
+- `load-bytes` (loading components from in-memory bytes rather than only
+  filesystem paths),
+- pluggable host interface registration so `zfx` can expose
+  `zenafx:host/{scene,events,style}` to child stores,
+- transferring shared host resources (`zenafx:host/scene.node`) across stores
+  in typed WIT calls, and
+- a standing callback inbox on the parent's `Store::run_concurrent` loop so
+  child UI event handlers can invoke parent-served typed WIT methods even
+  after initial mount returns.
+
+#### Layer 2: Narrow, iframe-like embedding API (`zenafx:host/embed` + `zenafx:host/channel`)
+
+Independent of typed-WIT extensions, many UI use cases — terminal micro-apps,
+sandboxed previews, document embeds, and remote widgets — want an iframe-like
+boundary: the embedder hands a child component a viewport `node`, exchanges
+opaque frames over a pipe, and receives a small, fixed set of lifecycle events
+(`done` with an exit code and optional summary) with no arbitrary callbacks
+into the embedder.
+
+This layer is exposed as a general ZenaFX host API (`zenafx:host/embed` and
+`zenafx:host/channel`) built in Phase 1:
+
+- **Default-on for every ZenaFX component (no `--allow-embed` flag)**: a
+  parent component's authority to draw is already bounded by the `scene.node`
+  handles it holds. Mounting a child component from in-memory bytes into a
+  `node` the parent already owns — with zero ambient host capabilities for the
+  child — does not escalate authority. Every ZenaFX component (both root apps
+  and embedded children, up to `MAX_EMBED_DEPTH = 8`) receives
+  `zenafx:host/embed@0.1.0` by default, enabling arbitrary recursive nesting
+  (`A → B → C`).
+- **Bytes and content-addressed cache only (no host-path mounting)**:
+  `zenafx:host/embed` exposes only `mount-bytes`, `has-cached`, and
+  `mount-cached`. There is no `mount-path` escape hatch that bypasses
+  `wasi:filesystem`; a parent with filesystem access reads `.wasm` bytes
+  through its own preopened directories and passes them to `mount-bytes`.
+- **Resource limits**: each embedded child runs in its own `Store` with a
+  bounded memory limit (64 MiB default) and nesting depth cap so an untrusted
+  child cannot exhaust host memory or recurse indefinitely.
+- **Zero ambient capabilities**: embedded children receive only
+  `zenafx:host/{scene,events,style}`, `zenafx:host/channel`,
+  `zenafx:host/embed` (subject to the depth cap), and safe WASI
+  clocks/random. They never receive `zenafx:host/pty`, `wasi:filesystem`,
+  `zena:wasm`, `zenafx:host/browser`, or `zenafx:host/devtools`. Explicit
+  capability delegation from parent to child is left to future capability work
+  and is not needed for micro-apps.
+
+### PTY capability scope
+
+`zenafx:host/pty@0.1.0` is a privileged OS capability. Today it is bound only
+to the root component explicitly launched with `--allow-pty` (the same model
+as `--allow-wasm` and `--dir`). Embedded children never inherit
+`zenafx:host/pty`. Longer term, PTY is not hardcoded as root-only; it is
+simply an explicit host capability that would only reach a child if explicit
+capability delegation is added later.
 
 ## Host WIT interfaces
 
@@ -81,7 +171,7 @@ Three interfaces are added to `zenafx:host@0.1.0` in
 
 Provides a real OS pseudoterminal backed by POSIX `openpty` + `setsid` +
 `TIOCSCTTY` + `TIOCSWINSZ` (via `libc`, already in the workspace) on macOS and
-Linux.
+Linux. Bound only when `--allow-pty` is granted.
 
 ```wit
 interface pty {
@@ -126,29 +216,32 @@ child process group so no orphan shell processes survive window close.
 
 ### `zenafx:host/channel@0.1.0`
 
-Bound only to components mounted via `zenafx:host/embed`. Ordinary standalone
-ZenaFX components that do not import `zenafx:host/channel` still mount cleanly
-as display-only or self-contained widgets.
+Narrow iframe-like interface bound to components mounted via
+`zenafx:host/embed`. Ordinary standalone ZenaFX components that do not import
+`zenafx:host/channel` still mount cleanly as display-only or self-contained
+widgets.
 
 ```wit
 interface channel {
   /// Initial payload bytes passed in `embed.mount-options.init-data`.
   init-data: func() -> list<u8>;
-  /// Stream of messages sent from the embedder (for example, from a remote CLI
-  /// over PTY APC frames).
+  /// Stream of messages sent from the embedder (for example, from a local or
+  /// remote CLI over PTY APC frames).
   incoming: func() -> stream<list<u8>>;
   /// Send a message back to the embedder (forwarded to the CLI over PTY stdin).
   send: async func(payload: list<u8>) -> bool;
-  /// Signal normal completion and optional summary text for collapsed scrollback.
-  finish: func(summary: option<string>);
+  /// Emit the finite `done` lifecycle event with an exit code (`0` for
+  /// success, non-zero for cancel or error) and optional summary text for
+  /// collapsed display.
+  done: func(exit-code: s32, summary: option<string>);
 }
 ```
 
 ### `zenafx:host/embed@0.1.0`
 
-Generalizes `zenafx:host/browser` to allow any number of concurrent embedded
-child components inside one `GuestScene`, sharing the same `PlatformRuntime`
-and `SharedHost`.
+Default-on multi-slot iframe embedding API available to every ZenaFX component
+(root and embedded children up to `MAX_EMBED_DEPTH`), sharing the window's
+`PlatformRuntime` and `SharedHost`.
 
 ```wit
 interface embed {
@@ -169,34 +262,29 @@ interface embed {
 
   record embed-exit {
     kind: exit-kind,
+    /// Exit code reported by `channel.done` (`0` for success; non-zero for
+    /// cancel, host close, or trap).
+    exit-code: s32,
     summary: option<string>,
     message: string,
   }
 
   resource embedded-app {
-    /// Messages sent by the micro-app via `zenafx:host/channel.send`.
+    /// Messages sent by the embedded component via `zenafx:host/channel.send`.
     messages: func() -> stream<list<u8>>;
-    /// Deliver a message to the micro-app's `zenafx:host/channel.incoming` stream.
+    /// Deliver a message to the embedded component's `zenafx:host/channel.incoming` stream.
     send: async func(payload: list<u8>) -> bool;
-    /// Wait until the micro-app calls `channel.finish`, is closed, or traps.
+    /// Wait until the embedded component calls `channel.done`, is closed, or traps.
     wait: async func() -> embed-exit;
-    /// Stop the micro-app worker immediately.
+    /// Stop the embedded component worker immediately.
     close: func();
   }
 
-  /// Mount a zero-capability micro-app component from raw `.wasm` bytes into
+  /// Mount a zero-capability child component from raw `.wasm` bytes into
   /// `viewport`. Compiled artifacts are cached by SHA-256 content hash.
   mount-bytes: func(
     viewport: borrow<node>,
     wasm: list<u8>,
-    options: mount-options,
-  ) -> result<embedded-app, string>;
-
-  /// Mount a zero-capability micro-app component from a local `.wasm` file path
-  /// into `viewport`.
-  mount-path: func(
-    viewport: borrow<node>,
-    path: string,
     options: mount-options,
   ) -> result<embedded-app, string>;
 
@@ -215,21 +303,21 @@ interface embed {
 
 #### Component caching for transferred micro-apps
 
-When `mount-bytes` receives a `.wasm` binary over APC (for example over SSH),
+When `mount-bytes` receives a `.wasm` binary (for example, streamed over APC),
 the host computes its SHA-256 digest and stores both `<sha256>.wasm` and its
 precompiled `<sha256>.zenafx.cwasm` under the user's cache directory
 (`$XDG_CACHE_HOME/zenafx/microapps/` or `~/Library/Caches/zenafx/microapps/`).
 Subsequent runs of the same micro-app hit `has-cached(sha256)` and mount via
 `mount-cached` in milliseconds without re-transferring bytes or running
-Cranelift.
+Cranelift. `sha256` is strictly validated as 64 lowercase ASCII hex digits.
 
 #### Shutdown and lock safety
 
 `GuestScene` maintains an `Arc<Mutex<HashMap<u32, ComponentHandle>>>` of all
-active embedded component workers. Dropping `GuestScene` signals stop on the
-root component, `active_app`, and every embedded worker before closing the
-input dispatcher channel, ensuring no worker thread holds an unanswered
-listener reply during teardown.
+active embedded component workers (at any nesting depth). Dropping
+`GuestScene` signals stop on the root component, `active_app`, and every
+embedded worker before closing the input dispatcher channel, ensuring no
+worker thread holds an unanswered listener reply during teardown.
 
 ## Wire protocol (APC over PTY)
 
@@ -253,40 +341,34 @@ base64-encoded.
 
 ### Actions (`a=...`)
 
-| Action    | Direction      | Fields                                                                                                                 | Meaning                                                                                    |
-| :-------- | :------------- | :--------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------- |
-| `a=probe` | CLI → Terminal | —                                                                                                                      | Query whether the terminal supports ZFX micro-apps.                                        |
-| `a=probe` | Terminal → CLI | `v=1,cap=inline+fullscreen+cache`                                                                                      | Advertise protocol version and supported modes.                                            |
-| `a=query` | CLI → Terminal | `h=<sha256>`                                                                                                           | Ask whether the client cache already holds `<sha256>`.                                     |
-| `a=query` | Terminal → CLI | `h=<sha256>,ok=0\|1`                                                                                                   | Report cache hit (`1`) or miss (`0`).                                                      |
-| `a=open`  | CLI → Terminal | `id=<id>,m=inline\|fullscreen[,h=<sha256>][,p=<path>][,t=<b64-title>][,init=<b64>][,px=<height>][,c=0\|1][,noreply=1]` | Open a micro-app. Optional payload carries the `.wasm` bytes (or first chunk if `c=1`).    |
-| `a=chunk` | CLI → Terminal | `id=<id>,c=0\|1` + `;base64`                                                                                           | Subsequent chunk of `.wasm` bytes for a pending `a=open`. `c=0` finalizes and mounts.      |
-| `a=open`  | Terminal → CLI | `id=<id>,ok=1` or `id=<id>,ok=0,err=<b64>`                                                                             | Confirm mount or report error (suppressed if `noreply=1`).                                 |
-| `a=msg`   | Bidirectional  | `id=<id>` + `;base64`                                                                                                  | Deliver one application message between the CLI and the micro-app's `zenafx:host/channel`. |
-| `a=close` | CLI → Terminal | `id=<id>[,keep=0\|1][,summary=<b64>]`                                                                                  | Close the micro-app from the CLI side.                                                     |
-| `a=close` | Terminal → CLI | `id=<id>,kind=finished\|closed\|trapped[,summary=<b64>]`                                                               | Notify the CLI that the micro-app finished, was closed by the user, or trapped.            |
+| Action    | Direction      | Fields                                                                                                      | Meaning                                                                                    |
+| :-------- | :------------- | :---------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------- |
+| `a=probe` | CLI → Terminal | —                                                                                                           | Query whether the terminal supports ZFX micro-apps.                                        |
+| `a=probe` | Terminal → CLI | `v=1,cap=inline+fullscreen+cache`                                                                           | Advertise protocol version and supported modes.                                            |
+| `a=query` | CLI → Terminal | `h=<sha256>`                                                                                                | Ask whether the client cache already holds `<sha256>`.                                     |
+| `a=query` | Terminal → CLI | `h=<sha256>,ok=0\|1`                                                                                        | Report cache hit (`1`) or miss (`0`).                                                      |
+| `a=open`  | CLI → Terminal | `id=<id>,m=inline\|fullscreen[,h=<sha256>][,t=<b64-title>][,init=<b64>][,px=<height>][,c=0\|1][,noreply=1]` | Open a micro-app. Optional payload carries the `.wasm` bytes (or first chunk if `c=1`).    |
+| `a=chunk` | CLI → Terminal | `id=<id>,c=0\|1` + `;base64`                                                                                | Subsequent chunk of `.wasm` bytes for a pending `a=open`. `c=0` finalizes and mounts.      |
+| `a=open`  | Terminal → CLI | `id=<id>,ok=1` or `id=<id>,ok=0,err=<b64>`                                                                  | Confirm mount or report error (suppressed if `noreply=1`).                                 |
+| `a=msg`   | Bidirectional  | `id=<id>` + `;base64`                                                                                       | Deliver one application message between the CLI and the micro-app's `zenafx:host/channel`. |
+| `a=close` | CLI → Terminal | `id=<id>[,keep=0\|1][,summary=<b64>]`                                                                       | Close the micro-app from the CLI side.                                                     |
+| `a=close` | Terminal → CLI | `id=<id>,kind=finished\|closed\|trapped,code=<exit-code>[,summary=<b64>]`                                   | Notify the CLI that the micro-app finished, was closed by the user, or trapped.            |
 
 ### Interactive vs. fire-and-forget lifecycle
 
 1. **Fire-and-forget widget** (e.g. an interactive sparkline, table, or diff
    viewer): the CLI emits `a=open` with `noreply=1` (plus `a=chunk` if
    streaming bytes) and exits immediately. The micro-app stays live and
-   interactive inside the terminal scrollback.
+   interactive inside the terminal scrollback, and closing it does not send
+   `a=msg` or `a=close` back to the cooked shell prompt.
 2. **Interactive request/response micro-app** (e.g. a form, commit picker, or
    deployment approval card): the CLI puts its stdin into raw mode (disabling
    local echo so APC replies do not print to the screen), sends `a=open`,
-   reads `a=msg` / `a=close` frames from stdin, restores cooked mode, and
-   prints or acts on the result. When the micro-app finishes, the terminal
-   can collapse the inline block to its `summary` line or leave it visible in
-   scrollback, and automatically restores keyboard focus to the PTY.
-
-### Trust boundary for local paths (`p=<path>`)
-
-Local path mounting (`p=<path>`) skips base64 encoding for fast local
-iteration. Because an untrusted remote host over `ssh` could emit `p=/...`
-pointing at a local file, the terminal gates `p=<path>` behind a local-trust
-check (disabled by default in strict/SSH mode, where `a=query` + `a=open` with
-content-addressed bytes works universally).
+   reads `a=msg` / `a=close` frames from stdin, restores cooked mode, prints
+   or acts on the received messages, and exits with the `code=<exit-code>`
+   reported by `a=close`. When the micro-app finishes, the terminal collapses
+   the inline block to its `summary` line and automatically restores keyboard
+   focus to the PTY.
 
 ## Pure-Zena VT emulator upgrades (`terminal_buffer.zena`)
 
@@ -361,12 +443,13 @@ micro-apps fit into this list as dedicated block rows:
 
 ## Milestones
 
-### Phase 1: Native PTY terminal + inline micro-app MVP
+### Phase 1: Native PTY terminal + iframe embedding API + inline micro-apps
 
-1. **Host capabilities**: implement `zenafx:host/pty@0.1.0`,
-   `zenafx:host/embed@0.1.0`, and `zenafx:host/channel@0.1.0` in
-   `packages/zenafx` (gated behind `--allow-pty` and `--allow-embed`), with
-   SHA-256 `.zenafx.cwasm` caching for `mount-bytes` / `mount-cached`.
+1. **Host APIs**: implement `zenafx:host/pty@0.1.0` (gated behind
+   `--allow-pty`) and default-on `zenafx:host/embed@0.1.0` +
+   `zenafx:host/channel@0.1.0` (byte/cache-only, recursive nesting with depth
+   and memory limits, `done(exit-code, summary)` lifecycle event, SHA-256
+   `.zenafx.cwasm` cache) in `packages/zenafx`.
 2. **VT emulator upgrades**: add `implicitCrOnLf`, APC/OSC/DCS parsing, alt
    screen (`?1049`), scroll regions (`DECSTBM`), `IL`/`DL`/`ICH`/`DCH`/`ECH`/
    `SU`/`SD`/`RI`/`VPA`, `DECSC`/`DECRC`, `DECCKM`, bracketed paste, and
@@ -376,20 +459,26 @@ micro-apps fit into this list as dedicated block rows:
    fullscreen takeover inside `packages/zenafx-ui/src/terminal.zena`.
 4. **Native terminal app (`packages/zenafx-terminal`)**: a ZenaFX application
    component (`out/terminal-app.wasm`) wired to `zfx --terminal` (or
-   `zfx --app out/terminal-app.wasm --allow-pty --allow-embed`) that spawns
-   `$SHELL` on a real PTY, handles resize/title/shortcuts, and implements the
-   `ZFX;` APC protocol.
+   `zfx --app out/terminal-app.wasm --allow-pty`) that spawns `$SHELL` on a
+   real PTY, handles resize/title/shortcuts, and implements the `ZFX;` APC
+   protocol.
 5. **Inline micro-app demo + CLI helper**: a small interactive ZenaFX
-   micro-app (input + buttons + live response over `zenafx:host/channel`) and
-   a CLI launcher that detects ZenaFX via `a=probe`, transfers/caches the
-   `.wasm` via APC, exchanges messages with the micro-app, and prints the
-   user's selection back to the shell.
+   micro-app (input + buttons + Cancel exit code over `zenafx:host/channel`)
+   and a CLI launcher (`zfx-inline.py`) that enforces the same pipe locally
+   and over SSH, detects ZenaFX via `a=probe`, transfers/caches the `.wasm`
+   via APC, exchanges messages with the micro-app, and exits with the
+   micro-app's exit code.
 6. **End-to-end tests**: headless Rust integration tests in
    `packages/zenafx/tests/` exercising real PTY spawn + shell commands +
-   inline micro-app mount + bidirectional APC messaging + fullscreen takeover.
+   inline micro-app mount + bidirectional APC messaging + exit code
+   propagation + fullscreen takeover + default-on component embedding without
+   privileged flags.
 
-### Phase 2: Daily-driver macOS polish
+### Phase 2: Daily-driver polish and Layer 1 typed-WIT nesting
 
+- Layer 1 general typed-WIT component nesting in ZenaFX (bridging
+  `zena:host/extensions` with `load-bytes`, `zenafx:host/{scene,events,style}`,
+  transferable `scene.node`, and standing callbacks).
 - Unicode wide characters (`wcwidth`) and combining marks.
 - Mouse reporting (`?1000`/`?1006`) and DEC line-drawing charset.
 - Tabs, split panes, and multi-window support in `zfx`.

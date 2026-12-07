@@ -169,9 +169,11 @@ def main() -> int:
             return 1
 
         messages: list[str] = []
+        exit_code = 0
         while True:
             frame = read_apc_frame(tty_fd, buf, timeout=3600.0)
             if frame is None:
+                exit_code = 1
                 break
             params, payload = frame
             if params.get("id") != app_id:
@@ -180,6 +182,10 @@ def main() -> int:
             if action == "msg":
                 messages.append(payload.decode("utf-8", errors="replace"))
             elif action == "close":
+                try:
+                    exit_code = int(params.get("code", "0"))
+                except ValueError:
+                    exit_code = 1
                 break
     finally:
         termios.tcsetattr(tty_fd, termios.TCSADRAIN, old_attrs)
@@ -188,7 +194,7 @@ def main() -> int:
     for m in messages:
         sys.stdout.write(m + "\n")
     sys.stdout.flush()
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

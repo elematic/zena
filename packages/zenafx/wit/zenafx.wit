@@ -1695,24 +1695,29 @@ package zenafx:host@0.1.0 {
     spawn: func(options: spawn-options) -> result<session, string>;
   }
 
-  /// Bidirectional message channel exposed to micro-apps mounted via
-  /// `zenafx:host/embed`.
+  /// Narrow iframe-like bidirectional channel and lifecycle interface exposed
+  /// to components mounted via `zenafx:host/embed`.
   interface channel {
     /// Initial payload bytes supplied in `embed.mount-options.init-data`.
     init-data: func() -> list<u8>;
-    /// Stream of messages delivered from the embedder.
+    /// Stream of messages delivered from the embedder (for example, from a
+    /// local or remote CLI over PTY APC frames).
     incoming: func() -> stream<list<u8>>;
     /// Send a message back to the embedder.
     send: async func(payload: list<u8>) -> bool;
-    /// Report completion and an optional collapsed summary string.
-    finish: func(summary: option<string>);
+    /// Emit the finite `done` lifecycle event with an exit code (`0` for
+    /// success, non-zero for cancel or error) and optional summary text for
+    /// collapsed display.
+    done: func(exit-code: s32, summary: option<string>);
   }
 
-  /// Multi-slot component embedding capability for hosting zero-capability
-  /// ZenaFX micro-apps inside arbitrary scene viewports.
+  /// Multi-slot iframe-like component embedding API for hosting zero-capability
+  /// child ZenaFX components inside any caller-owned scene viewport.
   ///
-  /// Granted only when explicitly enabled (`--allow-embed`), never to
-  /// embedded micro-apps themselves.
+  /// Available to every ZenaFX component by default (both root apps and
+  /// embedded children, up to the host nesting depth cap). Embedded children
+  /// receive zero ambient host capabilities (UI, `channel`, and bounded
+  /// `embed` only).
   interface embed {
     use scene.{node};
 
@@ -1731,34 +1736,29 @@ package zenafx:host@0.1.0 {
 
     record embed-exit {
       kind: exit-kind,
+      /// Exit code reported by `channel.done` (`0` for success; non-zero for
+      /// cancel, host close, or trap).
+      exit-code: s32,
       summary: option<string>,
       message: string,
     }
 
     resource embedded-app {
-      /// Stream of messages sent by the micro-app via `channel.send`.
+      /// Stream of messages sent by the embedded component via `channel.send`.
       messages: func() -> stream<list<u8>>;
-      /// Deliver a message to the micro-app's `channel.incoming` stream.
+      /// Deliver a message to the embedded component's `channel.incoming` stream.
       send: async func(payload: list<u8>) -> bool;
-      /// Wait until the micro-app calls `channel.finish`, is closed, or traps.
+      /// Wait until the embedded component calls `channel.done`, is closed, or traps.
       wait: async func() -> embed-exit;
-      /// Stop the micro-app worker immediately.
+      /// Stop the embedded component worker immediately.
       close: func();
     }
 
-    /// Mount a zero-capability micro-app from raw `.wasm` bytes into
+    /// Mount a zero-capability child component from raw `.wasm` bytes into
     /// `viewport`, caching compiled artifacts by SHA-256 content hash.
     mount-bytes: func(
       viewport: borrow<node>,
       wasm: list<u8>,
-      options: mount-options,
-    ) -> result<embedded-app, string>;
-
-    /// Mount a zero-capability micro-app from a local `.wasm` file path into
-    /// `viewport`.
-    mount-path: func(
-      viewport: borrow<node>,
-      path: string,
       options: mount-options,
     ) -> result<embedded-app, string>;
 
