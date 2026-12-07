@@ -4,5 +4,6 @@
 //! testing on their own — currently the host primitives in [`ui`].
 
 pub mod driver;
+pub mod inline_cli;
 pub mod loader;
 pub mod ui;

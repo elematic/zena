@@ -2866,13 +2866,18 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
   }
 
   // --- Cursor (inheriting; does not require a paint frame by itself) ---
+  // Precedence: own stylesheet/inline `cursor` rule > own `NodeDef.cursor` >
+  // parent's already-resolved cursor (which carries inherited stylesheet or
+  // `NodeDef` cursor values down the tree).
   let parentNode = getNode(node.parent);
   let fallbackCursor = if (let Some {value} = node.ownCursor) {
     value;
   } else {
     parentNode?.resolvedCursor ?? Cursor.Default;
   };
-  let nextCursor = if (hasAnyResolved) {
+  let hasOwnCursorRule = node.ownOrdinary.has(BP_CURSOR)
+    || node.ownDefault.has(BP_CURSOR);
+  let nextCursor = if (hasOwnCursorRule && hasAnyResolved) {
     if (let Some {value} = getResolved(node, BP_CURSOR)) {
       if (value is StyleValueKeyword) {
         decodeCursor(value.value);

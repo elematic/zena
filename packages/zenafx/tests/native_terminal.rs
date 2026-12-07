@@ -8,20 +8,12 @@ use std::time::{Duration, Instant};
 
 use zenafx::loader::{Capabilities, GuestScene, engine};
 use zenafx::ui::events::{KeyEvent, Modifiers, PointerInput};
+use zenafx::ui::scene::Cursor;
 use zenafx::ui::surface::Scene;
 use zenafx::ui::types::{Command, FrameEvent};
 
 const WIDTH: u32 = 960;
 const HEIGHT: u32 = 640;
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("packages/")
-        .parent()
-        .expect("repo root")
-        .to_path_buf()
-}
 
 fn out_wasm(name: &str) -> PathBuf {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -177,8 +169,8 @@ fn default_load_rejects_pty_capability() {
 fn native_terminal_runs_pty_shell_and_inline_microapp_over_apc() {
     let terminal_wasm = out_wasm("terminal-app.wasm");
     let microapp_wasm = out_wasm("quick-prompt.wasm");
-    let launcher = repo_root().join("packages/zenafx-terminal/bin/zfx-inline.py");
-    assert!(launcher.exists(), "missing {}", launcher.display());
+    let zfx_bin = PathBuf::from(env!("CARGO_BIN_EXE_zfx"));
+    assert!(zfx_bin.exists(), "missing {}", zfx_bin.display());
 
     let eng = engine(false).expect("engine");
     let mut scene = GuestScene::load_with_capabilities(
@@ -200,10 +192,25 @@ fn native_terminal_runs_pty_shell_and_inline_microapp_over_apc() {
     type_line(&mut scene, "echo hello-from-real-pty");
     wait_for_joined(&mut scene, "hello-from-real-pty", "PTY echo output", 15);
 
-    // Launch the zero-capability micro-app inline via APC (cold transfer -> cached by SHA-256).
+    // Terminal text rows should show the text beam cursor.
+    let (tx, ty) = find_text(&mut scene, "hello-from-real-pty").expect("terminal text coordinates");
+    scene.pointer(PointerInput::Moved {
+        x: tx + 10.0,
+        y: ty + 5.0,
+    });
+    settle(&mut scene);
+    frame(&mut scene);
+    assert_eq!(
+        scene.cursor(),
+        Cursor::Text,
+        "terminal text rows should show Text cursor"
+    );
+
+    // Launch the zero-capability micro-app inline via `zfx` auto-detecting
+    // `TERM_PROGRAM=zenafx` (zero flags needed; cold transfer -> cached by SHA-256).
     let cmd = format!(
-        "ANS=$(python3 {} {} --title 'Deploy Check' --init 'Pick environment'); EC=$?; echo RESULT:$ANS:$EC",
-        launcher.display(),
+        "ANS=$({} {} --title 'Deploy Check' --init 'Pick environment'); EC=$?; echo RESULT:$ANS:$EC",
+        zfx_bin.display(),
         microapp_wasm.display()
     );
     type_line(&mut scene, &cmd);
@@ -217,8 +224,33 @@ fn native_terminal_runs_pty_shell_and_inline_microapp_over_apc() {
     );
     wait_for_joined(&mut scene, "Staging", "inline micro-app button", 15);
 
-    // Click the `Staging` button inside the inline micro-app.
+    // Verify cursors inside the embedded inline micro-app: Default over card
+    // background and Pointer over buttons (not inherited Text from terminal).
     let (bx, by) = find_text(&mut scene, "Staging").expect("Staging button coordinates");
+    let (px_bg, py_bg) =
+        find_text(&mut scene, "Pick environment").expect("Prompt text coordinates");
+    scene.pointer(PointerInput::Moved {
+        x: px_bg + 5.0,
+        y: py_bg + 5.0,
+    });
+    settle(&mut scene);
+    frame(&mut scene);
+    assert_eq!(
+        scene.cursor(),
+        Cursor::Default,
+        "micro-app background should show Default cursor, not terminal Text cursor"
+    );
+    scene.pointer(PointerInput::Moved {
+        x: bx + 12.0,
+        y: by + 6.0,
+    });
+    settle(&mut scene);
+    frame(&mut scene);
+    assert_eq!(
+        scene.cursor(),
+        Cursor::Pointer,
+        "micro-app buttons should show Pointer cursor"
+    );
     click(&mut scene, bx + 12.0, by + 6.0);
 
     // Micro-app sends `staging` over `zenafx:host/channel`, calls `done(0, ...)`,
@@ -238,8 +270,8 @@ fn native_terminal_runs_pty_shell_and_inline_microapp_over_apc() {
 
     // Run a second time to exercise the client SHA-256 cache hit path (`a=query` -> ok=1).
     let cmd2 = format!(
-        "ANS=$(python3 {} {} --title 'Second Run' --init 'Pick again'); EC=$?; echo SECOND:$ANS:$EC",
-        launcher.display(),
+        "ANS=$({} {} --title 'Second Run' --init 'Pick again'); EC=$?; echo SECOND:$ANS:$EC",
+        zfx_bin.display(),
         microapp_wasm.display()
     );
     type_line(&mut scene, &cmd2);
@@ -266,8 +298,8 @@ fn native_terminal_runs_pty_shell_and_inline_microapp_over_apc() {
 
     // Run a third time and click `Cancel` to verify non-zero exit code propagation (`done(1, ...)`).
     let cmd3 = format!(
-        "python3 {} {} --title 'Abort Check' --init 'Press abort'; echo CANCELLED:$?",
-        launcher.display(),
+        "{} {} --title 'Abort Check' --init 'Press abort'; echo CANCELLED:$?",
+        zfx_bin.display(),
         microapp_wasm.display()
     );
     type_line(&mut scene, &cmd3);
@@ -285,8 +317,8 @@ fn native_terminal_runs_pty_shell_and_inline_microapp_over_apc() {
 
     // Fullscreen takeover mode + host-owned `Return to terminal` escape hatch.
     let fs_cmd = format!(
-        "python3 {} {} --mode fullscreen --detach --title 'Fullscreen Demo' --init 'Takeover view'",
-        launcher.display(),
+        "{} {} --fullscreen --detach --title 'Fullscreen Demo' --init 'Takeover view'",
+        zfx_bin.display(),
         microapp_wasm.display()
     );
     type_line(&mut scene, &fs_cmd);
