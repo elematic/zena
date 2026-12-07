@@ -225,7 +225,7 @@ impl TtySession {
         let mut raw = saved;
         raw.c_lflag &= !(libc::ICANON | libc::ECHO);
         raw.c_iflag &= !(libc::ICRNL | libc::IXON);
-        raw.c_cc[libc::VMIN] = 0;
+        raw.c_cc[libc::VMIN] = 1;
         raw.c_cc[libc::VTIME] = 0;
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
             let err = std::io::Error::last_os_error();
@@ -282,19 +282,36 @@ impl TtySession {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
-            let mut pfd = libc::pollfd {
-                fd: self.fd,
-                events: libc::POLLIN,
-                revents: 0,
+            // Use `select(2)` rather than `poll(2)`: on macOS (XNU), `poll()` on
+            // `/dev/tty` returns `POLLNVAL` immediately instead of waiting for
+            // readable bytes.
+            if self.fd >= libc::FD_SETSIZE as i32 {
+                bail!("tty file descriptor {} exceeds FD_SETSIZE", self.fd);
+            }
+            let mut readfds: libc::fd_set = unsafe { std::mem::zeroed() };
+            unsafe {
+                libc::FD_ZERO(&mut readfds);
+                libc::FD_SET(self.fd, &mut readfds);
+            }
+            let mut tv = libc::timeval {
+                tv_sec: remaining.as_secs().min(i64::MAX as u64) as libc::time_t,
+                tv_usec: remaining.subsec_micros() as libc::suseconds_t,
             };
-            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            let rc = unsafe {
+                libc::select(
+                    self.fd + 1,
+                    &mut readfds,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut tv,
+                )
+            };
             if rc < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
-                bail!("poll(/dev/tty) failed: {err}");
+                bail!("select(/dev/tty) failed: {err}");
             }
             if rc == 0 {
                 return Ok(None);
