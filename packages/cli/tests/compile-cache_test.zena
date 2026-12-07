@@ -19,11 +19,11 @@
  */
 
 import {suite, test} from 'zena:test';
-import {isTrue} from 'zena:assert';
+import {equal, isFalse, isTrue} from 'zena:assert';
 import {Future} from 'zena:async';
-import {listDir, readFile, stat, writeFile} from 'zena:fs';
+import {exists, isFile, listDir, readFile, stat, writeFile, writeFileBytes} from 'zena:fs';
 import {run} from 'zena:process';
-import {MAIN, Scratch, ZenaCommand, described, repoRoot, write} from './cli-support.zena';
+import {MAIN, Scratch, ZenaCommand, described, ensureDir, repoRoot, write} from './cli-support.zena';
 
 /** A copy of the standard library the test may edit, and a program. */
 async function fixture(name: String): Future<Scratch> {
@@ -35,7 +35,7 @@ async function fixture(name: String): Future<Scratch> {
 
 /**
  * Compiles and runs `prog.zena` through the cache, as `zena run` does,
- * and returns the cache entry's module, as the test names it.
+ * and returns the cache entry's `.deps` path.
  */
 async function runProgram(scratch: Scratch): Future<String> {
   let result = await new ZenaCommand(scratch.path, scratch.host('cache'))
@@ -43,10 +43,10 @@ async function runProgram(scratch: Scratch): Future<String> {
     .run(['run', scratch.host('prog.zena')]);
   isTrue(result.succeeded(), described(result));
   var found: String | null = null;
-  for (let entry in await listDir(scratch.at('cache/wasm_objects'))) {
-    if (entry.name.startsWith('prog_') && entry.name.endsWith('.wasm')) {
+  for (let entry in await listDir(scratch.at('cache/wasm_objects/entries'))) {
+    if (entry.name.startsWith('prog_') && entry.name.endsWith('.deps')) {
       isTrue(found == null, 'two cache entries for one program');
-      found = scratch.at(`cache/wasm_objects/${entry.name}`);
+      found = scratch.at(`cache/wasm_objects/entries/${entry.name}`);
     }
   }
   if (found == null) {
@@ -55,31 +55,63 @@ async function runProgram(scratch: Scratch): Future<String> {
   return found;
 }
 
-/** The source paths the `.deps` file beside `module` lists. */
-async function dependencyPaths(module: String): Future<GrowableArray<String>> {
-  let deps = `${module.sliceBytes(0, module.length - '.wasm'.length)}.deps`;
+/** Parses the v2 `.deps` header and returns `(wasmSha, depPaths)`. */
+async function parseEntry(depsPath: String): Future<(String, GrowableArray<String>)> {
+  let lines = (await readFile(depsPath)).split('\n');
+  isTrue(lines.length >= 2 && lines[0].startsWith('v2 '), `missing v2 header in ${depsPath}`);
+  let wasmSha = lines[0].sliceBytes(3, lines[0].length);
+  equal(wasmSha.length, 64);
   let paths = new GrowableArray<String>();
-  for (let line in (await readFile(deps)).split('\n')) {
+  for (var i = 1; i < lines.length; i += 1) {
+    let line = lines[i];
     if (line == '') {
       continue;
     }
-    // "<modified> <size> <path>"; the path may contain spaces.
-    let fields = line.split(' ');
-    isTrue(fields.length >= 3, `a .deps line without two spaces: ${line}`);
-    paths.push(line.sliceBytes(fields[0].length + fields[1].length + 2, line.length));
+    var sp = -1;
+    for (var j = 0; j < line.length; j += 1) {
+      if (line.getByteAt(j) == 32) {
+        sp = j;
+        break;
+      }
+    }
+    isTrue(sp == 64, `a .deps line without a 64-char sha256: ${line}`);
+    paths.push(line.sliceBytes(sp + 1, line.length));
   }
   isTrue(paths.length > 0, 'the entry listed no sources at all');
-  return paths;
+  return (wasmSha, paths);
+}
+
+async function listEntries(dir: String): Future<GrowableArray<String>> {
+  let out = new GrowableArray<String>();
+  for (let entry in await listDir(dir)) {
+    if (entry.name.endsWith('.deps')) {
+      out.push(entry.name);
+    }
+  }
+  return out;
+}
+
+async function listWasmBlobs(dir: String): Future<GrowableArray<String>> {
+  let out = new GrowableArray<String>();
+  for (let entry in await listDir(dir)) {
+    if (entry.name.endsWith('.wasm')) {
+      out.push(entry.name);
+    }
+  }
+  return out;
 }
 
 export let tests = suite('zena: the compile cache', () => {
   test("a component's entry depends on the runtime memory module's sources", async (ctx) => {
     let scratch = await fixture('cache-deps');
     try {
-      let paths = await dependencyPaths(await runProgram(scratch));
+      let depsPath = await runProgram(scratch);
+      let (wasmSha, paths) = await parseEntry(depsPath);
+      isTrue(await isFile(scratch.at(`cache/wasm_objects/blobs/${wasmSha}.wasm`)));
       var listed = false;
       for (let path in paths) {
-        listed = listed || path.endsWith('/component-runtime/memory.zena');
+        listed = listed || path.endsWith('/component-runtime/memory.zena') ||
+            path == 'stdlib:component-runtime/memory.zena';
         isTrue(!path.endsWith('.wasm'),
             `the entry lists a compiled module, ${path}, where it should list the sources behind it`);
       }
@@ -92,17 +124,152 @@ export let tests = suite('zena: the compile cache', () => {
   test('a change only the runtime memory module reads invalidates the program', async (ctx) => {
     let scratch = await fixture('cache-stale');
     try {
-      let module = await runProgram(scratch);
-      let before = (await stat(module)).modified;
+      let depsPath = await runProgram(scratch);
+      let beforeContent = await readFile(depsPath);
 
       // Nothing a program can import reaches this file, so only the runtime
       // memory module's own compile reads it.
       let source = scratch.at('stdlib/component-runtime/memory.zena');
       await writeFile(source, `${await readFile(source)}\n// A change the program cannot see.\n`);
 
-      isTrue((await runProgram(scratch)) == module, 'the cache key changed, which is not the point');
-      isTrue((await stat(module)).modified != before,
+      let afterPath = await runProgram(scratch);
+      equal(afterPath, depsPath);
+      isTrue((await readFile(afterPath)) != beforeContent,
           'the program was served from the cache after a change to the allocator it embeds');
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('linked git worktrees share compiled blobs and entries under ZENA_PROJECT_CACHE', async (ctx) => {
+    let scratch = await Scratch.create('cache-worktrees');
+    try {
+      let mainRepo = 'repo';
+      let wtB = 'wt-b';
+      // Main checkout `.git` directory and linked worktree `.git` pointer file.
+      await ensureDir(scratch.at(`${mainRepo}/.git/worktrees/wt-b`));
+      await write(scratch.at(`${mainRepo}/.git/worktrees/wt-b/commondir`), '../..\n');
+      await write(scratch.at(`${wtB}/.git`), `gitdir: ${scratch.host(`${mainRepo}/.git/worktrees/wt-b`)}\n`);
+
+      let manifest = '{"name": "wt-demo", "version": "0.1.0"}\n';
+      let libSrc = 'export function answer(): i32 { return 42; }\n';
+      let progSrc = "import {answer} from './lib.zena';\n" + `${MAIN} { return answer() - 42; }\n`;
+
+      for (let dir in [mainRepo, wtB]) {
+        await write(scratch.at(`${dir}/zena-package.json`), manifest);
+        await write(scratch.at(`${dir}/lib.zena`), libSrc);
+        await write(scratch.at(`${dir}/prog.zena`), progSrc);
+      }
+      // Give worktree B older mtimes than the main checkout to verify content-hashed sharing.
+      let touch = await run(['touch', '-t', '202001010000', scratch.host(`${wtB}/prog.zena`), scratch.host(`${wtB}/lib.zena`)]);
+      isTrue(touch.succeeded(), described(touch));
+
+      let runMain = await new ZenaCommand(scratch.at(mainRepo), scratch.host('unused-cache'))
+        .set('ZENA_PROJECT_CACHE', '1')
+        .run(['run', 'prog.zena']);
+      isTrue(runMain.succeeded(), described(runMain));
+
+      let sharedEntries = scratch.at(`${mainRepo}/.git/zena-cache/wasm_objects/entries`);
+      let sharedBlobs = scratch.at(`${mainRepo}/.git/zena-cache/wasm_objects/blobs`);
+      isFalse(await exists(scratch.at(`${mainRepo}/.zena/cache`)));
+
+      let entriesAfterMain = await listEntries(sharedEntries);
+      let blobsAfterMain = await listWasmBlobs(sharedBlobs);
+      var progEntryName = '';
+      for (let name in entriesAfterMain) {
+        if (name.startsWith('prog_')) {
+          progEntryName = name;
+        }
+      }
+      isTrue(progEntryName != '', 'expected prog entry in shared git common dir cache');
+      let entryBefore = (await stat(`${sharedEntries}/${progEntryName}`)).modified;
+
+      // Running in worktree B hits the exact same shared entry and blob without recompiling.
+      let runWtB = await new ZenaCommand(scratch.at(wtB), scratch.host('unused-cache'))
+        .set('ZENA_PROJECT_CACHE', '1')
+        .run(['run', 'prog.zena']);
+      isTrue(runWtB.succeeded(), described(runWtB));
+      isFalse(await exists(scratch.at(`${wtB}/.zena/cache`)));
+      equal((await listEntries(sharedEntries)).length, entriesAfterMain.length);
+      equal((await listWasmBlobs(sharedBlobs)).length, blobsAfterMain.length);
+      equal((await stat(`${sharedEntries}/${progEntryName}`)).modified, entryBefore);
+
+      // Diverging worktree B's prog.zena creates its own slot without clobbering main's.
+      await write(scratch.at(`${wtB}/prog.zena`),
+          "import {answer} from './lib.zena';\n" + `${MAIN} { let x = answer(); return x - 42; }\n`);
+      let runWtBEdited = await new ZenaCommand(scratch.at(wtB), scratch.host('unused-cache'))
+        .set('ZENA_PROJECT_CACHE', '1')
+        .run(['run', 'prog.zena']);
+      isTrue(runWtBEdited.succeeded(), described(runWtBEdited));
+      isTrue(await isFile(`${sharedEntries}/${progEntryName}`));
+      isTrue((await listEntries(sharedEntries)).length > entriesAfterMain.length);
+
+      // ZENA_LOCAL_CACHE keeps the cache strictly inside the worktree.
+      let runLocal = await new ZenaCommand(scratch.at(wtB), scratch.host('unused-cache'))
+        .set('ZENA_LOCAL_CACHE', '1')
+        .run(['run', 'prog.zena']);
+      isTrue(runLocal.succeeded(), described(runLocal));
+      isTrue(await exists(scratch.at(`${wtB}/.zena/cache/entries`)));
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('ZENA_CACHE_MAX_MB evicts oldest blob groups, dangling entries, and legacy flat files', async (ctx) => {
+    let scratch = await Scratch.create('cache-prune');
+    try {
+      await write(scratch.at('ws/zena-package.json'), '{"name": "prune-demo", "version": "0.1.0"}\n');
+      await write(scratch.at('ws/prog.zena'), `${MAIN} { return 0; }\n`);
+
+      let cacheRoot = scratch.at('cache/wasm_objects');
+      let blobsDir = `${cacheRoot}/blobs`;
+      let entriesDir = `${cacheRoot}/entries`;
+      await ensureDir(blobsDir);
+      await ensureDir(entriesDir);
+
+      // Seed an old 2 MB blob group (.wasm + .cwasm + .lock + .deps) and a legacy v1 flat file.
+      let oldSha = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+      let twoMb = new FixedArray<u8>(2 * 1024 * 1024, 65 as u8);
+      await writeFileBytes(`${blobsDir}/${oldSha}.wasm`, new FixedArray<u8>(128, 0 as u8));
+      await writeFileBytes(`${blobsDir}/${oldSha}.cwasm`, twoMb);
+      await writeFile(`${blobsDir}/${oldSha}.lock`, '');
+      await writeFile(`${entriesDir}/stale_0000000000000000.deps`, `v2 ${oldSha}\n${oldSha} ws:prog.zena\n`);
+      await writeFileBytes(`${cacheRoot}/legacy_deadbeef.cwasm`, new FixedArray<u8>(1024, 1 as u8));
+
+      // Backdate seeded files past the 30-second protection window.
+      let backdate = await run([
+        'touch', '-t', '202001010000',
+        scratch.host(`cache/wasm_objects/blobs/${oldSha}.wasm`),
+        scratch.host(`cache/wasm_objects/blobs/${oldSha}.cwasm`),
+        scratch.host(`cache/wasm_objects/blobs/${oldSha}.lock`),
+        scratch.host('cache/wasm_objects/entries/stale_0000000000000000.deps'),
+        scratch.host('cache/wasm_objects/legacy_deadbeef.cwasm'),
+      ]);
+      isTrue(backdate.succeeded(), described(backdate));
+
+      let result = await new ZenaCommand(scratch.at('ws'), scratch.host('cache'))
+        .set('ZENA_CACHE_MAX_MB', '1')
+        .run(['run', 'prog.zena']);
+      isTrue(result.succeeded(), described(result));
+
+      isFalse(await exists(`${blobsDir}/${oldSha}.cwasm`), 'expected old .cwasm to be evicted');
+      isFalse(await exists(`${blobsDir}/${oldSha}.wasm`), 'expected old .wasm to be evicted');
+      isFalse(await exists(`${blobsDir}/${oldSha}.lock`), 'expected old .lock to be evicted');
+      isFalse(await exists(`${entriesDir}/stale_0000000000000000.deps`), 'expected dangling entry to be evicted');
+      isFalse(await exists(`${cacheRoot}/legacy_deadbeef.cwasm`), 'expected legacy flat .cwasm to be swept');
+
+      // Freshly compiled prog entry and its blob remain intact.
+      var freshEntry: String | null = null;
+      for (let name in await listEntries(entriesDir)) {
+        if (name.startsWith('prog_')) {
+          freshEntry = `${entriesDir}/${name}`;
+        }
+      }
+      isTrue(freshEntry != null, 'expected fresh prog entry to remain after pruning');
+      if (freshEntry != null) {
+        let (freshSha, _) = await parseEntry(freshEntry);
+        isTrue(await isFile(`${blobsDir}/${freshSha}.wasm`), 'expected fresh prog blob to remain');
+      }
     } finally {
       await scratch.remove();
     }
