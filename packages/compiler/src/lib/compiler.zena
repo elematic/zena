@@ -2203,35 +2203,40 @@ export function resolveObjectType(
 }
 
 /**
+ * Finds the innermost ClassType whose declaration spans `offset`, or null
+ * when `offset` is not inside a class.
+ */
+export function findEnclosingClassAtOffset(
+  ast: Module,
+  offset: i32,
+  model: SemanticModel,
+): ClassType | null {
+  var found: ClassType | null = null;
+  walk(ast, (node): boolean => {
+    if (node.loc != null) {
+      let loc = node.loc as SourceLocation;
+      if (offset < loc.start || offset >= loc.end) {
+        return false;
+      }
+      if (node is ClassDeclaration) {
+        let t = model.getNodeType(node);
+        if (t is ClassType) {
+          found = t;
+        }
+      }
+      return true;
+    }
+    return true;
+  }, (node) => {});
+  return found;
+}
+
+/**
  * Find the ClassType for the enclosing class of a `this` expression.
- *
- * Walks the module's top-level declarations to find the ClassDeclaration
- * whose span contains the ThisExpression, then looks up the class name's
- * type from the SemanticModel.
  */
 function findEnclosingClassType(ast: Module, thisExpr: Expression, model: SemanticModel): Type | null {
   if (thisExpr.loc == null) { return null; }
-  let thisLoc = thisExpr.loc as SourceLocation;
-  let thisOffset = thisLoc.start;
-
-  var i = 0;
-  while (i < ast.body.length) {
-    match (ast.body[i]) {
-      case ClassDeclaration as cd: {
-        if (cd.loc != null) {
-          let cdLoc = cd.loc as SourceLocation;
-          if (thisOffset >= cdLoc.start && thisOffset < cdLoc.end) {
-            // Found the enclosing class. The checker stores the ClassType
-            // on the ClassDeclaration node via declareBinding → setNodeType.
-            return model.getNodeType(ast.body[i]);
-          }
-        }
-      }
-      case _: {}
-    }
-    i += 1;
-  }
-  return null;
+  return findEnclosingClassAtOffset(ast, (thisExpr.loc as SourceLocation).start, model);
 }
 
 
