@@ -80,7 +80,7 @@ export interface HoverInfo {
  * A completion proposal.
  *
  * `kind` is an LSP `CompletionItemKind` — 3 function, 2 method, 7 class,
- * 14 keyword, 6 variable.
+ * 10 property, 14 keyword, 6 variable.
  */
 export interface CompletionItem {
   label: string;

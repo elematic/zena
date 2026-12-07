@@ -6,8 +6,9 @@
 
 import { Set } from 'zena:collections';
 import {
-  ProgramCheckResult, findMemberExpressionAtOffset, resolveObjectType,
+  ProgramCheckResult, findEnclosingClassAtOffset, findMemberExpressionAtOffset, resolveObjectType,
 } from 'compiler/compiler';
+import { isIdentifierStart, isIdentifierPart } from 'compiler/tokenizer';
 import { ClassType, InterfaceType, EnumType, MemberInfo, MemberTable, MethodInfo } from 'compiler/types';
 import { ScopeResult } from 'compiler/scope';
 import {
@@ -24,6 +25,7 @@ export enum CompletionItemKind {
   Function = 3,
   Variable = 6,
   Class = 7,
+  Property = 10,
   Keyword = 14,
 }
 
@@ -71,9 +73,25 @@ let builtins = [
   ('console', 'Console'),
 ];
 
+/** Whether `name` is a plain identifier that can follow a `.`. */
+function isIdentifierName(name: String): boolean {
+  if (name.length == 0 || !isIdentifierStart(name.getByteAt(0))) {
+    return false;
+  }
+  for (let i in 1..name.length) {
+    if (!isIdentifierPart(name.getByteAt(i))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Collects members for completion, each name once: a class's own member
- * hides the same name on its superclass.
+ * hides the same name on its superclass. Accessor table keys (`get#x`,
+ * `set#x`) are exposed under `x`, private `#` members only when
+ * `allowPrivate` is true, and non-identifier keys (operators, symbols,
+ * mixin-scoped storage keys) are skipped.
  */
 class MemberCompletions {
   #prefix: String;
@@ -82,14 +100,33 @@ class MemberCompletions {
 
   new(prefix: String) : #prefix = prefix;
 
-  add(members: MemberTable): void {
-    for (let name in members.keys()) {
+  add(members: MemberTable, allowPrivate: boolean): void {
+    for (let key in members.keys()) {
+      let isAccessor = key.startsWith('get#') || key.startsWith('set#');
+      let name = if (isAccessor) {
+        key.sliceBytes(4, key.length)
+      } else {
+        key
+      };
+      if (name.startsWith('#')) {
+        if (!allowPrivate || !isIdentifierName(name.sliceBytes(1, name.length))) {
+          continue;
+        }
+      } else if (!isIdentifierName(name)) {
+        continue;
+      }
       if (this.#seen.has(name) || !name.startsWith(this.#prefix)) {
         continue;
       }
       this.#seen.add(name);
-      let isMethod = if (let (true, info) = members.get(name)) { info is MethodInfo } else { false };
-      let kind = if (isMethod) { CompletionItemKind.Method } else { CompletionItemKind.Variable };
+      let isMethod = if (let (true, info) = members.get(key)) { info is MethodInfo } else { false };
+      let kind = if (isAccessor) {
+        CompletionItemKind.Property
+      } else if (isMethod) {
+        CompletionItemKind.Method
+      } else {
+        CompletionItemKind.Variable
+      };
       this.items.push(new CompletionItem(name, kind, 'member', ''));
     }
   }
@@ -119,28 +156,31 @@ export function memberCompletions(
     return null;
   }
   let objectType = resolveObjectType(access.object, file.model, scopes, access.loc, file.ast, program.sharedState);
+  let enclosingClass = findEnclosingClassAtOffset(file.ast, access.loc?.start ?? offset, file.model);
   let typed = if (let Identifier {name} = access.property) { name } else { '' };
   let completions = new MemberCompletions(typed);
   if (objectType is ClassType) {
     var current: ClassType | null = objectType;
     while (current != null) {
-      completions.add(current.members);
+      let allowPrivate = enclosingClass != null &&
+          current.canonical() == enclosingClass.canonical();
+      completions.add(current.members, allowPrivate);
       for (let iface in current.implementsList) {
-        completions.add(iface.members);
+        completions.add(iface.members, false);
       }
       current = current.superType;
     }
     return completions.items;
   }
   if (objectType is InterfaceType) {
-    completions.add(objectType.members);
+    completions.add(objectType.members, false);
     for (let parent in objectType.extendsList) {
-      completions.add(parent.members);
+      completions.add(parent.members, false);
     }
     return completions.items;
   }
   if (objectType is EnumType) {
-    completions.add(objectType.members);
+    completions.add(objectType.members, false);
     return completions.items;
   }
   return null;

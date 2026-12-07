@@ -54,6 +54,8 @@ function toVsCodeCompletionKind(lspKind: number): vscode.CompletionItemKind {
       return vscode.CompletionItemKind.Variable;
     case 7:
       return vscode.CompletionItemKind.Class;
+    case 10:
+      return vscode.CompletionItemKind.Property;
     case 14:
       return vscode.CompletionItemKind.Keyword;
     default:

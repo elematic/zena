@@ -1,0 +1,239 @@
+// Member completions: accessor names, private visibility, and filtering of
+// non-identifier keys.
+import { suite, test } from 'zena:test';
+import { equal, isTrue, isFalse } from 'zena:assert';
+import { HashSet } from 'zena:collections';
+import { readFile } from 'zena:fs';
+import {
+  CompletionItem, CompletionItemKind, createLanguageService,
+} from '../src/service.zena';
+
+async function readOrNull(path: String): Future<String | null> {
+  try {
+    return await readFile(path);
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * Checks `source` and returns completions at the position of `<|>` in it
+ * (which is removed before checking).
+ */
+async function completionsAt(source: String): Future<Array<CompletionItem>> {
+  let marker = '<|>';
+  let markerOffset = if (let (true, idx) = source.indexOf(marker)) {
+    idx as i32
+  } else {
+    throw new Error('test source must contain <|>');
+  };
+  let clean = source.sliceBytes(0, markerOffset) +
+      source.sliceBytes(markerOffset + marker.length, source.length);
+  let path = '/nowhere/completion_test.zena';
+  let service = createLanguageService('packages/stdlib/zena', readOrNull, 'zena-component');
+  await service.check(path, clean);
+  return service.getCompletions(path, markerOffset);
+}
+
+function findItem(items: Array<CompletionItem>, label: String): CompletionItem | null {
+  for (let item in items) {
+    if (item.label == label) {
+      return item;
+    }
+  }
+  return null;
+}
+
+function countLabel(items: Array<CompletionItem>, label: String) {
+  var count = 0;
+  for (let item in items) {
+    if (item.label == label) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function hasLabel(items: Array<CompletionItem>, label: String) {
+  return findItem(items, label) != null;
+}
+
+export let tests = suite('member completions', () => {
+  test('String completions expose getter names and hide internal keys', async () => {
+    let items = await completionsAt(`export function f(line: String): boolean {
+  return line.<|>;
+}
+`);
+    let isEmpty = findItem(items, 'isEmpty');
+    isTrue(isEmpty != null);
+    equal((isEmpty as CompletionItem).kind, CompletionItemKind.Property);
+    isTrue(hasLabel(items, 'length'));
+    isTrue(hasLabel(items, 'utf8'));
+    isTrue(hasLabel(items, 'codePoints'));
+    isTrue(hasLabel(items, 'contains'));
+    isTrue(hasLabel(items, 'split'));
+
+    let seen = new HashSet<String>();
+    for (let item in items) {
+      isFalse(seen.has(item.label), `duplicate completion: ${item.label}`);
+      seen.add(item.label);
+      isFalse(item.label.startsWith('get#'), `internal getter key leaked: ${item.label}`);
+      isFalse(item.label.startsWith('set#'), `internal setter key leaked: ${item.label}`);
+      isFalse(item.label.startsWith('#'), `private member leaked: ${item.label}`);
+      isFalse(item.label.startsWith(':'), `symbol key leaked: ${item.label}`);
+      isFalse(item.label == '+', 'operator + leaked');
+      isFalse(item.label == '==', 'operator == leaked');
+      isFalse(item.label == '[]', 'operator [] leaked');
+    }
+  });
+
+  test('prefix filtering matches getter names', async () => {
+    let items = await completionsAt(`export function f(line: String): boolean {
+  return line.is<|>;
+}
+`);
+    isTrue(hasLabel(items, 'isEmpty'));
+    for (let item in items) {
+      isTrue(item.label.startsWith('is'), `unexpected completion: ${item.label}`);
+    }
+  });
+
+  test('a getter and setter pair appears once as a property', async () => {
+    let items = await completionsAt(`class Box {
+  var #v: i32 = 0;
+  value: i32 {
+    get { return this.#v; }
+    set(v) { this.#v = v; }
+  }
+}
+export function f(b: Box): i32 {
+  return b.<|>;
+}
+`);
+    equal(countLabel(items, 'value'), 1);
+    let valueItem = findItem(items, 'value') as CompletionItem;
+    equal(valueItem.kind, CompletionItemKind.Property);
+    isFalse(hasLabel(items, '#v'));
+  });
+
+  test('private members appear only inside the declaring class', async () => {
+    let cls = `class Counter {
+  var #secret: i32 = 0;
+  var(#count) count: i32 = 0;
+  #bump(): void {
+    this.#secret += 1;
+  }
+  #privAcc: i32 {
+    get { return this.#secret; }
+    set(v) { this.#secret = v; }
+  }
+  inc(): i32 {
+    return this.<|>;
+  }
+}
+`;
+    let inside = await completionsAt(cls);
+    isTrue(hasLabel(inside, '#secret'));
+    isTrue(hasLabel(inside, '#count'));
+    isTrue(hasLabel(inside, 'count'));
+    isTrue(hasLabel(inside, '#bump'));
+    isTrue(hasLabel(inside, '#privAcc'));
+    equal(countLabel(inside, '#privAcc'), 1);
+    equal((findItem(inside, '#bump') as CompletionItem).kind, CompletionItemKind.Method);
+    equal((findItem(inside, '#privAcc') as CompletionItem).kind, CompletionItemKind.Property);
+
+    let insideHash = await completionsAt(`class Counter {
+  var #secret: i32 = 0;
+  #bump(): void {}
+  inc(): i32 {
+    return this.#s<|>;
+  }
+}
+`);
+    isTrue(hasLabel(insideHash, '#secret'));
+    isFalse(hasLabel(insideHash, '#bump'));
+    isFalse(hasLabel(insideHash, 'inc'));
+
+    let outside = await completionsAt(`class Counter {
+  var #secret: i32 = 0;
+  var(#count) count: i32 = 0;
+  #bump(): void {}
+  #privAcc: i32 {
+    get { return this.#secret; }
+  }
+  inc(): i32 { return 0; }
+}
+export function f(c: Counter): i32 {
+  return c.<|>;
+}
+`);
+    isTrue(hasLabel(outside, 'count'));
+    isTrue(hasLabel(outside, 'inc'));
+    isFalse(hasLabel(outside, '#secret'));
+    isFalse(hasLabel(outside, '#count'));
+    isFalse(hasLabel(outside, '#bump'));
+    isFalse(hasLabel(outside, '#privAcc'));
+  });
+
+  test('subclasses do not see superclass privates, while superclasses see own privates on subclass instances', async () => {
+    let subInside = await completionsAt(`class Base {
+  #baseSecret: i32 = 1;
+  basePub(): i32 { return this.#baseSecret; }
+}
+class Sub extends Base {
+  #subSecret: i32 = 2;
+  subPub(): i32 {
+    return this.<|>;
+  }
+}
+`);
+    isTrue(hasLabel(subInside, '#subSecret'));
+    isTrue(hasLabel(subInside, 'basePub'));
+    isFalse(hasLabel(subInside, '#baseSecret'));
+
+    let baseOnSub = await completionsAt(`class Base {
+  #baseSecret: i32 = 1;
+  read(s: Sub): i32 {
+    return s.<|>;
+  }
+}
+class Sub extends Base {
+  #subSecret: i32 = 2;
+}
+`);
+    isTrue(hasLabel(baseOnSub, '#baseSecret'));
+    isFalse(hasLabel(baseOnSub, '#subSecret'));
+  });
+
+  test('generic class sees its own privates on another specialization', async () => {
+    let items = await completionsAt(`class Box<T> {
+  #val: T;
+  new(this.#val);
+  peek(other: Box<i32>): i32 {
+    return other.<|>;
+  }
+}
+`);
+    isTrue(hasLabel(items, '#val'));
+  });
+
+  test('mixin-scoped private keys are not offered on host classes', async () => {
+    let items = await completionsAt(`mixin Tag {
+  #tagSecret: i32 = 1;
+  tagName(): String { return 'tag'; }
+}
+class Host with Tag {
+  #hostSecret: i32 = 2;
+  check(): String {
+    return this.<|>;
+  }
+}
+`);
+    isTrue(hasLabel(items, 'tagName'));
+    isTrue(hasLabel(items, '#hostSecret'));
+    isFalse(hasLabel(items, '#tagSecret'));
+    for (let item in items) {
+      isFalse(item.label.contains('::'), `mixin-scoped key leaked: ${item.label}`);
+    }
+  });
+});
