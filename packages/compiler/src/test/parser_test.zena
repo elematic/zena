@@ -6,7 +6,7 @@ import { equal, equalText, isTrue, isFalse, throws, greater } from 'zena:assert'
 import { parse, parseRecovering, parseAllowingStatements, ParseCompleteness } from '../lib/parser.zena';
 import { SourceSpan } from '../lib/diagnostics.zena';
 import {
-  VariableDeclaration, Identifier, IdentifierPattern, NumberLiteral, StringLiteral, BooleanLiteral, BinaryExpression, ExpressionStatement, MemberExpression, BlockStatement, FunctionExpression, ClassDeclaration, TypeAnnotation, NamedTypeAnnotation, CallExpression, ImportDeclaration, SourceLocation,
+  VariableDeclaration, FunctionDeclaration, ReturnStatement, YieldStatement, Identifier, IdentifierPattern, NumberLiteral, StringLiteral, BooleanLiteral, BinaryExpression, ExpressionStatement, MemberExpression, BlockStatement, FunctionExpression, ClassDeclaration, TypeAnnotation, NamedTypeAnnotation, CallExpression, ImportDeclaration, SourceLocation,
 } from '../lib/ast.zena';
 
 // ============================================================================
@@ -554,6 +554,90 @@ export let tests = suite('Parser', () => {
       equal(result.diagnostics.length, 2);
       equal((result.diagnostics[0].location as SourceSpan).line, 3);
       equal((result.diagnostics[1].location as SourceSpan).line, 4);
+    });
+
+    test('should recover from a return statement missing its semicolon before }', (ctx) => {
+      let result = parseRecovering(
+        'export function total(masses: Array<i32>): i32 {\n  return masses.\n}\n',
+        'test.zena'
+      );
+
+      equal(result.completeness, ParseCompleteness.Recovered);
+      greater(result.diagnostics.length, 0);
+      equal(result.ast.body.length, 1);
+      let fn = result.ast.body[0] as FunctionDeclaration;
+      let body = fn.func.body as BlockStatement;
+      equal(body.body.length, 1);
+      let ret = body.body[0] as ReturnStatement;
+      let access = ret.argument as MemberExpression;
+      equal((access.object as Identifier).name, 'masses');
+      equal(access.property.name, '');
+    });
+
+    test('should recover from a return statement missing its semicolon at a line break', (ctx) => {
+      let result = parseRecovering(
+        'export function total(masses: Array<i32>): i32 {\n  return masses.\n  let y = 1;\n}\n',
+        'test.zena'
+      );
+
+      equal(result.completeness, ParseCompleteness.Recovered);
+      greater(result.diagnostics.length, 0);
+      let fn = result.ast.body[0] as FunctionDeclaration;
+      let body = fn.func.body as BlockStatement;
+      equal(body.body.length, 2);
+      let ret = body.body[0] as ReturnStatement;
+      let access = ret.argument as MemberExpression;
+      equal((access.object as Identifier).name, 'masses');
+      equal(access.property.name, '');
+      isTrue(body.body[1] is VariableDeclaration);
+    });
+
+    test('should recover from a yield statement missing its semicolon before }', (ctx) => {
+      let result = parseRecovering(
+        'export gen function items(masses: Array<i32>) {\n  yield masses.\n}\n',
+        'test.zena'
+      );
+
+      equal(result.completeness, ParseCompleteness.Recovered);
+      greater(result.diagnostics.length, 0);
+      let fn = result.ast.body[0] as FunctionDeclaration;
+      let body = fn.func.body as BlockStatement;
+      equal(body.body.length, 1);
+      let y = body.body[0] as YieldStatement;
+      let access = y.argument as MemberExpression;
+      equal((access.object as Identifier).name, 'masses');
+      equal(access.property.name, '');
+    });
+
+    test('should recover from a trailing .# or ?. member access', (ctx) => {
+      let hashResult = parseRecovering(
+        'export function f(x: i32) {\n  return x.#\n}\n',
+        'test.zena'
+      );
+      equal(hashResult.completeness, ParseCompleteness.Recovered);
+      let hashFn = hashResult.ast.body[0] as FunctionDeclaration;
+      let hashRet = (hashFn.func.body as BlockStatement).body[0] as ReturnStatement;
+      let hashAccess = hashRet.argument as MemberExpression;
+      equal((hashAccess.object as Identifier).name, 'x');
+      equal(hashAccess.property.name, '#');
+
+      let optResult = parseRecovering(
+        'export function f(x: i32) {\n  return x?.\n}\n',
+        'test.zena'
+      );
+      equal(optResult.completeness, ParseCompleteness.Recovered);
+      let optFn = optResult.ast.body[0] as FunctionDeclaration;
+      let optRet = (optFn.func.body as BlockStatement).body[0] as ReturnStatement;
+      let optAccess = optRet.argument as MemberExpression;
+      equal((optAccess.object as Identifier).name, 'x');
+      equal(optAccess.property.name, '');
+      isTrue(optAccess.optional);
+    });
+
+    test('should still throw on a return statement missing its semicolon in plain parse', (ctx) => {
+      throws(() => {
+        parse('export function f(): i32 {\n  return 1\n}\n', 'test.zena');
+      });
     });
   });
 
