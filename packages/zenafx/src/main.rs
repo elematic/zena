@@ -290,6 +290,38 @@ struct Cli {
     #[arg(long)]
     terminal: bool,
 
+    /// Mount the component inline in the current ZenaFX terminal scrollback
+    /// over APC (auto-detected when `TERM_PROGRAM=zenafx`).
+    #[arg(long)]
+    inline: bool,
+
+    /// Mount the component in fullscreen takeover inside the current ZenaFX
+    /// terminal over APC.
+    #[arg(long)]
+    fullscreen: bool,
+
+    /// Force opening a standalone OS window even when running inside a ZenaFX
+    /// terminal (`TERM_PROGRAM=zenafx`).
+    #[arg(long)]
+    window: bool,
+
+    /// Header title for terminal inline/fullscreen mode.
+    #[arg(long, value_name = "TITLE")]
+    title: Option<String>,
+
+    /// Initial payload text exposed via `zenafx:host/channel.init-data` in
+    /// terminal inline/fullscreen mode.
+    #[arg(long, value_name = "TEXT")]
+    init: Option<String>,
+
+    /// Fixed viewport height in CSS pixels for inline mode (`0` = auto-size).
+    #[arg(long, value_name = "PX", default_value_t = 0)]
+    height: u32,
+
+    /// Fire-and-forget mode (`noreply=1`): exit immediately after mounting.
+    #[arg(long)]
+    detach: bool,
+
     /// Directory to pre-open for the component, as HOST or HOST::GUEST
     /// (repeatable).
     #[arg(long = "dir", value_name = "HOST[::GUEST]")]
@@ -813,6 +845,40 @@ fn main() -> Result<()> {
             },
             scene,
         );
+    }
+
+    let explicit_terminal_embed = cli.inline || cli.fullscreen;
+    let auto_terminal_embed = !cli.window
+        && cli.devtools.is_none()
+        && !cli.inspect
+        && cli.chrome.is_none()
+        && !cli.no_chrome
+        && zenafx::inline_cli::is_zenafx_terminal_env();
+    let embed_target = cli
+        .app
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(cli.file.as_deref());
+    if (explicit_terminal_embed || auto_terminal_embed)
+        && let Some(target) = embed_target
+    {
+        let mode = if cli.fullscreen {
+            zenafx::inline_cli::InlineMode::Fullscreen
+        } else {
+            zenafx::inline_cli::InlineMode::Inline
+        };
+        let opts = zenafx::inline_cli::InlineOptions {
+            mode,
+            title: cli.title.clone(),
+            init: cli.init.clone(),
+            height_px: cli.height,
+            detach: cli.detach,
+        };
+        let code = zenafx::inline_cli::run_inline_microapp(Path::new(target), &opts)?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
     }
 
     if let Some(app) = cli.app {

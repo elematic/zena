@@ -362,13 +362,29 @@ base64-encoded.
    interactive inside the terminal scrollback, and closing it does not send
    `a=msg` or `a=close` back to the cooked shell prompt.
 2. **Interactive request/response micro-app** (e.g. a form, commit picker, or
-   deployment approval card): the CLI puts its stdin into raw mode (disabling
-   local echo so APC replies do not print to the screen), sends `a=open`,
-   reads `a=msg` / `a=close` frames from stdin, restores cooked mode, prints
-   or acts on the received messages, and exits with the `code=<exit-code>`
-   reported by `a=close`. When the micro-app finishes, the terminal collapses
-   the inline block to its `summary` line and automatically restores keyboard
-   focus to the PTY.
+   deployment approval card): the CLI puts `/dev/tty` into no-echo cbreak input
+   mode (`ICANON | ECHO` cleared, keeping `OPOST | ONLCR` enabled so normal
+   stdout/stderr lines written while the GUI is open render cleanly on lines
+   below the inline block without stair-stepping), sends `a=open`, reads
+   `a=msg` / `a=close` frames from `/dev/tty`, restores termios, writes
+   messages to stdout, and exits with the `code=<exit-code>` reported by
+   `a=close`. When the micro-app finishes, the terminal collapses the inline
+   block to its `summary` line and automatically restores keyboard focus to
+   the PTY.
+
+### Native `zfx` launcher (`--inline`, `--fullscreen`, auto-detection)
+
+`zfx` implements the APC client natively (`packages/zenafx/src/inline_cli.rs`):
+
+- When `zfx <component.wasm>` runs inside a ZenaFX terminal
+  (`TERM_PROGRAM=zenafx`), it auto-detects the terminal and mounts the
+  component inline in scrollback without extra flags.
+- `--inline` and `--fullscreen` force terminal embedding (for example, over
+  `ssh` if `TERM_PROGRAM` was not forwarded), while `--window` forces a
+  standalone desktop window even from inside a ZenaFX terminal.
+- `--title`, `--init`, `--height`, and `--detach` configure the mount.
+- APC frames travel over `/dev/tty` so `stdout` remains clean for command
+  substitution (`choice=$(zfx quick-prompt.wasm)`) and shell pipelines.
 
 ## Pure-Zena VT emulator upgrades (`terminal_buffer.zena`)
 
@@ -462,12 +478,13 @@ micro-apps fit into this list as dedicated block rows:
    `zfx --app out/terminal-app.wasm --allow-pty`) that spawns `$SHELL` on a
    real PTY, handles resize/title/shortcuts, and implements the `ZFX;` APC
    protocol.
-5. **Inline micro-app demo + CLI helper**: a small interactive ZenaFX
-   micro-app (input + buttons + Cancel exit code over `zenafx:host/channel`)
-   and a CLI launcher (`zfx-inline.py`) that enforces the same pipe locally
-   and over SSH, detects ZenaFX via `a=probe`, transfers/caches the `.wasm`
-   via APC, exchanges messages with the micro-app, and exits with the
-   micro-app's exit code.
+5. **Inline micro-app demo + native `zfx` launcher**: a small interactive
+   ZenaFX micro-app (input + buttons + Cancel exit code over
+   `zenafx:host/channel`) and native `zfx` terminal embedding mode
+   (`TERM_PROGRAM=zenafx` auto-detection, `--inline`, `--fullscreen`,
+   `--window`) that enforces the same pipe locally and over SSH, detects
+   ZenaFX via `a=probe`, transfers/caches the `.wasm` via APC, exchanges
+   messages with the micro-app, and exits with the micro-app's exit code.
 6. **End-to-end tests**: headless Rust integration tests in
    `packages/zenafx/tests/` exercising real PTY spawn + shell commands +
    inline micro-app mount + bidirectional APC messaging + exit code
