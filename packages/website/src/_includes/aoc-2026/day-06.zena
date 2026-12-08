@@ -1,0 +1,134 @@
+// Advent of Code 2026 — Day 6: Obscured Airfield (Part 1 Solution)
+// https://adventofcode.com/2026/day/6
+import {Set} from 'zena:collections';
+import {dedent} from 'zena:core';
+import {readFile} from 'zena:fs';
+import {div} from 'zena:math';
+import {time} from './timer.zena';
+
+function addEdge(neighbors: Map<String, GrowableArray<String>>, from: String, to: String) {
+  if (let (true, list) = neighbors.get(from)) {
+    if (!list.contains(to)) {
+      list.push(to);
+    }
+  } else {
+    neighbors[from] = new Array.from([to]);
+  }
+}
+
+// Parse the wire manual into an undirected adjacency map (`id -> neighbors`).
+function parseConnections(input: String) {
+  let neighbors = new Map<String, GrowableArray<String>>();
+  for (let rawLine in input.split('\n')) {
+    let line = rawLine.trim();
+    if (line.isEmpty) {
+      continue;
+    }
+    let parts = line.split('-');
+    if (parts.length != 2) {
+      continue;
+    }
+    let light = parts[0].trim();
+    for (let rawPeer in parts[1].split(',')) {
+      let peer = rawPeer.trim();
+      if (!peer.isEmpty) {
+        addEdge(neighbors, light, peer);
+        addEdge(neighbors, peer, light);
+      }
+    }
+  }
+  return neighbors;
+}
+
+// The unfolded square grid of airfield lights, stored row-major.
+final class LightGrid {
+  size: i32;
+  #lights: Array<String>;
+
+  new(this.size, this.#lights) {}
+
+  // Returns the light ID at `(row, col)`.
+  at(row: i32, col: i32): String {
+    return this.#lights[row * this.size + col];
+  }
+
+  // Unfold the wire manual by walking one border from a corner (degree 2) to
+  // find the side length, then placing each subsequent row beneath the one
+  // above it.
+  static parse(input: String): LightGrid {
+    let neighbors = parseConnections(input);
+    let visited = new Set<String>();
+
+    // Start at any corner light (the 4 corners are the only degree-2 lights).
+    var corner = '';
+    for (let entry in neighbors) {
+      if (entry.value.length == 2) {
+        corner = entry.key;
+        break;
+      }
+    }
+    if (corner.isEmpty) {
+      throw new Error('no corner light found');
+    }
+
+    // Walk along one edge until reaching the adjacent corner.
+    var current = neighbors[corner][0];
+    let firstRow = new Array.from([corner, current]);
+    visited.add(corner);
+    visited.add(current);
+
+    while (neighbors[current].length > 2) {
+      for (let candidate in neighbors[current]) {
+        if (!visited.has(candidate) && neighbors[candidate].length <= 3) {
+          firstRow.push(candidate);
+          visited.add(candidate);
+          current = candidate;
+          break;
+        }
+      }
+    }
+
+    let size = firstRow.length;
+    let lights = new Array.fixed(size * size, '');
+    for (let col in 0..size) {
+      lights[col] = firstRow[col];
+    }
+
+    // Once row `row - 1` is filled, each light in it has already placed its
+    // up, left, and right neighbors, so its only unvisited neighbor sits
+    // directly below it at `(row, col)`.
+    for (let row in 1..size) {
+      let prevOffset = (row - 1) * size;
+      let offset = row * size;
+      for (let col in 0..size) {
+        let above = lights[prevOffset + col];
+        for (let candidate in neighbors[above]) {
+          if (visited.add(candidate)) {
+            lights[offset + col] = candidate;
+            break;
+          }
+        }
+      }
+    }
+
+    return new LightGrid(size, lights);
+  }
+}
+
+// Part 1: What is the ID of the light exactly in the middle of the grid?
+function part1(grid: LightGrid) {
+  let center = div(grid.size, 2);
+  return grid.at(center, center);
+}
+
+export async function main() {
+  let input = await readFile('input.txt');
+  let (grid, parseTime) = time(() => LightGrid.parse(input));
+  let (part1Light, part1Time) = time(() => part1(grid));
+  console.log(
+    dedent`
+      Parse: ${parseTime}
+      Part 1: ${part1Light} (${part1Time})
+    `
+  );
+}
