@@ -662,6 +662,9 @@ loop optimizer uses.
 - **A clause in statement position.** [verifier.md](./verifier.md),
   "Intermediate assertions", proposes `assert (c);` with the same three
   kinds as the clauses here.
+- **A clause on a class.** [class-invariants.md](./class-invariants.md)
+  proposes `invariant (c);` as a member of a class, for a condition
+  that holds of every object of the class.
 - **A generator's preconditions at the call.** They run at the first
   step today (see [Preconditions](#preconditions)). Running them at the
   call means lowering them into the generator's ramp.

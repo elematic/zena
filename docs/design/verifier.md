@@ -698,8 +698,8 @@ each model field.
   (`static this.text = this.text.concat(added);`). This suits a class
   whose storage is too irregular to describe in one expression. What
   ties the field to the real fields is then a condition the class
-  holds between its methods (a class invariant,
-  [Open questions](#open-questions)), and until that is proved, the
+  holds between its methods (a class invariant over state that
+  changes, [Open questions](#open-questions)), and until that is proved, the
   clauses say what the class is meant to do without a proof that it
   does.
 
@@ -1566,10 +1566,13 @@ library.
   See "Finer write bounds" above. A `modifies` clause on every open
   method of a package's API is the other end, and more to write than
   the language asks for anywhere else.
-- **Class invariants.** A condition that holds of an object between
-  its methods (refinement-types.md, "`where` on a class declaration")
-  is a clause the verifier would assume at entry to each method and
-  prove at each return.
+- **Class invariants.** [class-invariants.md](./class-invariants.md)
+  designs the ones over state that cannot change: proved at each
+  constructor, and assumed of every object of the class. A condition
+  over fields that methods assign holds of an object between its
+  methods, and is a clause the verifier would assume at entry to each
+  method and prove at each return. That part is not designed
+  (class-invariants.md, "Later steps").
 - **The language service.** It could show unproved obligations in an
   editor as the author types. That needs lowering and proofs on demand
   for one function.
