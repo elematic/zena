@@ -1,7 +1,7 @@
 // Advent of Code 2026 — Day 5: Rhythmic Factory (Part 1 & 2 Solution)
 // https://adventofcode.com/2026/day/5
 import {Set} from 'zena:collections';
-import {join} from 'zena:core';
+import {dedent, join} from 'zena:core';
 import {readFile} from 'zena:fs';
 import {I32_MAX, I64_MAX, div} from 'zena:math';
 import {time} from './timer.zena';
@@ -10,11 +10,54 @@ import {time} from './timer.zena';
 // `[A->B]`, `[oct]`, and `[bksp]`).
 sealed class Button {
   case Append(digits: i64, scale: i64)
-  case Mul(factor: i64)
-  case Div(divisor: i64)
+  case Multiply(factor: i64)
+  case Divide(divisor: i64)
   case Replace(from: String, to: String)
-  case Oct
+  case Octal
   case Backspace
+
+  // Parse a single button label (the text inside `[...]`).
+  static parse(label: String): Button {
+    if (label == 'oct') {
+      return new Octal();
+    }
+    if (label == 'bksp') {
+      return new Backspace();
+    }
+    if (label.startsWith('*')) {
+      return new Multiply(
+        parseNumber(label[label.indexAfter(label.startIndex)..])
+      );
+    }
+    if (label.startsWith('/')) {
+      return new Divide(
+        parseNumber(label[label.indexAfter(label.startIndex)..])
+      );
+    }
+    let parts = label.split('->');
+    if (parts.length == 2) {
+      return new Replace(parts[0], parts[1]);
+    }
+    // Precompute 10^len(digits) so appending onto `value` is
+    // `value * scale + digits`, which also replaces 0 with `digits`.
+    var scale: i64 = 1;
+    for (let _digit in 0..label.utf8.length) {
+      scale *= 10;
+    }
+    return new Append(parseNumber(label), scale);
+  }
+
+  // Apply this button press to the currently displayed microwave value.
+  press(value: i64): i64 {
+    return match (this) {
+      case let Append {digits, scale}: value * scale + digits
+      case let Multiply {factor}: value * factor
+      case let Divide {divisor}: div(value, divisor)
+      case let Replace {from, to}: replaceDigits(value, from, to)
+      case Octal: toOctalDigits(value)
+      case Backspace: div(value, 10)
+    };
+  }
 }
 
 function parseNumber(text: String) {
@@ -22,32 +65,6 @@ function parseNumber(text: String) {
     return value;
   }
   throw new Error(`invalid integer: ${text}`);
-}
-
-function parseButton(label: String): Button {
-  if (label == 'oct') {
-    return new Oct();
-  }
-  if (label == 'bksp') {
-    return new Backspace();
-  }
-  if (label.startsWith('*')) {
-    return new Mul(parseNumber(label[label.indexAfter(label.startIndex)..]));
-  }
-  if (label.startsWith('/')) {
-    return new Div(parseNumber(label[label.indexAfter(label.startIndex)..]));
-  }
-  let parts = label.split('->');
-  if (parts.length == 2) {
-    return new Replace(parts[0], parts[1]);
-  }
-  // Precompute 10^len(digits) so appending onto `value` is
-  // `value * scale + digits`, which also replaces 0 with `digits`.
-  var scale: i64 = 1;
-  for (let _i in 0..label.utf8.length) {
-    scale *= 10;
-  }
-  return new Append(parseNumber(label), scale);
 }
 
 // Extract every `[...]` button label on the microwave regardless of spacing or
@@ -58,7 +75,7 @@ function parseButtons(input: String) {
     .filterMap(
       (chunk) => {
         if (let (true, close) = chunk.indexOf(']')) {
-          return (true, parseButton(chunk[..close].trim()));
+          return (true, Button.parse(chunk[..close].trim()));
         }
         return (false, _);
       }
@@ -68,13 +85,13 @@ function parseButtons(input: String) {
 // Implements `[oct]`: re-encode `value`'s base-8 digits as a base-10 integer
 // (e.g. 123 -> 0o173 -> 173).
 function toOctalDigits(value: i64) {
-  var n = value;
+  var remaining = value;
   var result: i64 = 0;
   var place: i64 = 1;
-  while (n > 0) {
-    result += (n & 7) * place;
+  while (remaining > 0) {
+    result += (remaining & 7) * place;
     place *= 10;
-    n = n >> 3;
+    remaining = remaining >> 3;
   }
   return result;
 }
@@ -94,18 +111,6 @@ function replaceDigits(value: i64, from: String, to: String) {
   return value;
 }
 
-// Apply a single microwave button press to the currently displayed value.
-function press(value: i64, button: Button) {
-  return match (button) {
-    case let Append {digits, scale}: value * scale + digits
-    case let Mul {factor}: value * factor
-    case let Div {divisor}: div(value, divisor)
-    case let Replace {from, to}: replaceDigits(value, from, to)
-    case Oct: toOctalDigits(value)
-    case Backspace: div(value, 10)
-  };
-}
-
 // BFS from 0, returning the sum of every distinct reachable display value
 // within `maxPresses` presses and the screen limit `maxDisplay`.
 function reachableSum(buttons: Array<Button>, maxPresses: i32, maxDisplay: i64) {
@@ -118,7 +123,7 @@ function reachableSum(buttons: Array<Button>, maxPresses: i32, maxDisplay: i64) 
     let next = new Array<i64>();
     for (let value in frontier) {
       for (let button in buttons) {
-        let result = press(value, button);
+        let result = button.press(value);
         if (result <= maxDisplay && seen.add(result)) {
           next.push(result);
         }
@@ -150,9 +155,13 @@ function part2(buttons: Array<Button>) {
 export async function main() {
   let input = await readFile('input.txt');
   let (buttons, parseTime) = time(() => parseButtons(input));
-  let (p1, t1) = time(() => part1(buttons));
-  let (p2, t2) = time(() => part2(buttons));
-  console.log(`Parse: ${parseTime}`);
-  console.log(`Part 1: ${p1} (${t1})`);
-  console.log(`Part 2: ${p2} (${t2})`);
+  let (part1Sum, part1Time) = time(() => part1(buttons));
+  let (part2Sum, part2Time) = time(() => part2(buttons));
+  console.log(
+    dedent`
+    Parse: ${parseTime}
+    Part 1: ${part1Sum} (${part1Time})
+    Part 2: ${part2Sum} (${part2Time})
+  `
+  );
 }
