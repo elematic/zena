@@ -1,0 +1,38 @@
+// @mode: run
+// @result: 42
+
+// Regression test for #841: `JsonObject` and `JsonArray` are non-generic
+// classes whose nullable fields (`#locations: HashMap<String, SourceLocation> | null`
+// and `GrowableArray<SourceLocation> | null`) are laid out in Pass 1.05 before
+// `JsonDoer.doIt()` is walked during interface vtable settlement. Because those
+// generic specializations were not yet registered, struct layout baked the
+// fields as `structref`. `ErasedFieldBake` / `refreshErasedFieldTypes` must
+// track and re-resolve nullable unions as well as direct class fields so ZIR
+// lowering sees the settled `(ref null $HashMap)` / `(ref null $GrowableArray)`.
+
+import { JsonArray, JsonObject, parseJson } from 'zena:json';
+
+interface Doer {
+  doIt(): i32;
+}
+
+final class JsonDoer implements Doer {
+  doIt(): i32 {
+    let v = parseJson('{"a": [42]}', { trackLocations: true });
+    if (v is JsonObject) {
+      if (let (true, arr) = v.arrayAt('a')) {
+        let loc = v.locationOf('a');
+        let elemLoc = arr.locationOf(0);
+        if (loc != null && elemLoc != null && arr[0] is Box<f64>) {
+          return (arr[0] as Box<f64>).value as i32;
+        }
+      }
+    }
+    return 0;
+  }
+}
+
+export function main(): i32 {
+  let d: Doer = new JsonDoer();
+  return d.doIt();
+}
