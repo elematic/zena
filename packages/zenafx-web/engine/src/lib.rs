@@ -320,19 +320,21 @@ pub extern "C" fn core_image_size(handle: u32, id: u32) -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn core_text_index_at(handle: u32, id: u32, x: f32, y: f32) -> u32 {
-    with_engine(handle, |eng| eng.core.text_index_at(id, x, y, &eng.text)).unwrap_or(0)
+    with_engine(handle, |eng| eng.core.text_index_at(id, x, y, &mut eng.text)).unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn core_text_caret_rect(handle: u32, id: u32, offset: u32) -> u32 {
-    with_engine(handle, |eng| match eng.core.text_caret_rect(id, offset, &eng.text) {
-        Some(r) => {
-            codec::encode_f32_slice(&[r.x, r.y, r.width, r.height], &mut eng.out_buf);
-            1
-        }
-        None => {
-            eng.out_buf.clear();
-            0
+    with_engine(handle, |eng| {
+        match eng.core.text_caret_rect(id, offset, &mut eng.text) {
+            Some(r) => {
+                codec::encode_f32_slice(&[r.x, r.y, r.width, r.height], &mut eng.out_buf);
+                1
+            }
+            None => {
+                eng.out_buf.clear();
+                0
+            }
         }
     })
     .unwrap_or(0)
@@ -341,7 +343,7 @@ pub extern "C" fn core_text_caret_rect(handle: u32, id: u32, offset: u32) -> u32
 #[unsafe(no_mangle)]
 pub extern "C" fn core_text_range_rects(handle: u32, id: u32, start: u32, end: u32) -> u32 {
     with_engine(handle, |eng| {
-        let rects = eng.core.text_range_rects(id, start, end, &eng.text);
+        let rects = eng.core.text_range_rects(id, start, end, &mut eng.text);
         codec::encode_rects(&rects, &mut eng.out_buf);
         1
     })
@@ -362,8 +364,10 @@ pub extern "C" fn core_text_move_line(
     } else {
         None
     };
-    with_engine(handle, |eng| eng.core.text_move_line(id, offset, delta, pref, &eng.text))
-        .unwrap_or(offset)
+    with_engine(handle, |eng| {
+        eng.core.text_move_line(id, offset, delta, pref, &mut eng.text)
+    })
+    .unwrap_or(offset)
 }
 
 #[unsafe(no_mangle)]

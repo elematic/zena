@@ -325,24 +325,24 @@ pub fn add_core_to_linker(linker: &mut Linker<CoreHostState>) -> Result<()> {
         "text-index-at",
         |caller: StoreContextMut<'_, CoreHostState>, (id, x, y): (u32, f32, f32)| {
             let core = caller.data().core.lock().unwrap();
-            let text = caller.data().text.lock().unwrap();
-            Ok((core.text_index_at(id, x, y, &text),))
+            let mut text = caller.data().text.lock().unwrap();
+            Ok((core.text_index_at(id, x, y, &mut text),))
         },
     )?;
     render.func_wrap(
         "text-caret-rect",
         |caller: StoreContextMut<'_, CoreHostState>, (id, offset): (u32, u32)| {
             let core = caller.data().core.lock().unwrap();
-            let text = caller.data().text.lock().unwrap();
-            Ok((core.text_caret_rect(id, offset, &text),))
+            let mut text = caller.data().text.lock().unwrap();
+            Ok((core.text_caret_rect(id, offset, &mut text),))
         },
     )?;
     render.func_wrap(
         "text-range-rects",
         |caller: StoreContextMut<'_, CoreHostState>, (id, start, end): (u32, u32, u32)| {
             let core = caller.data().core.lock().unwrap();
-            let text = caller.data().text.lock().unwrap();
-            Ok((core.text_range_rects(id, start, end, &text),))
+            let mut text = caller.data().text.lock().unwrap();
+            Ok((core.text_range_rects(id, start, end, &mut text),))
         },
     )?;
     render.func_wrap(
@@ -350,8 +350,8 @@ pub fn add_core_to_linker(linker: &mut Linker<CoreHostState>) -> Result<()> {
         |caller: StoreContextMut<'_, CoreHostState>,
          (id, offset, delta, preferred_x): (u32, u32, i32, Option<f32>)| {
             let core = caller.data().core.lock().unwrap();
-            let text = caller.data().text.lock().unwrap();
-            Ok((core.text_move_line(id, offset, delta, preferred_x, &text),))
+            let mut text = caller.data().text.lock().unwrap();
+            Ok((core.text_move_line(id, offset, delta, preferred_x, &mut text),))
         },
     )?;
     render.func_wrap(

@@ -2949,8 +2949,23 @@ impl RenderCore {
         }
     }
 
+    /// Ensure `id`'s underlying text run has broken lines using its last known
+    /// content width, so text geometry queries immediately after `SetContent`
+    /// return accurate coordinates instead of a degenerate top-left rect.
+    pub fn ensure_text_broken(&self, id: u32, text: &mut TextEngine) {
+        let Some((run, padding, _, _)) = self.text_target_run(id) else {
+            return;
+        };
+        let fallback_width = self.design_rects.get(&id).and_then(|r| {
+            let w = r.width - padding.left - padding.right;
+            (w > 0.0).then_some(w)
+        });
+        text.ensure_broken(run, fallback_width);
+    }
+
     /// Character/byte index at `(x, y)` in `id`'s local coordinates.
-    pub fn text_index_at(&self, id: u32, x: f32, y: f32, text: &TextEngine) -> u32 {
+    pub fn text_index_at(&self, id: u32, x: f32, y: f32, text: &mut TextEngine) -> u32 {
+        self.ensure_text_broken(id, text);
         let Some((run, padding, flow_offset, flow_len)) = self.text_target_run(id) else {
             return 0;
         };
@@ -2961,7 +2976,8 @@ impl RenderCore {
     }
 
     /// Caret bounding rectangle at byte `offset` in `id`'s local coordinates.
-    pub fn text_caret_rect(&self, id: u32, offset: u32, text: &TextEngine) -> Option<Rect> {
+    pub fn text_caret_rect(&self, id: u32, offset: u32, text: &mut TextEngine) -> Option<Rect> {
+        self.ensure_text_broken(id, text);
         let (run, padding, flow_offset, flow_len) = self.text_target_run(id)?;
         let r = text.caret(run, offset.min(flow_len) + flow_offset, CARET_WIDTH)?;
         Some(Rect {
@@ -2977,8 +2993,9 @@ impl RenderCore {
         id: u32,
         start: u32,
         end: u32,
-        text: &TextEngine,
+        text: &mut TextEngine,
     ) -> Vec<Rect> {
+        self.ensure_text_broken(id, text);
         let Some((run, padding, flow_offset, flow_len)) = self.text_target_run(id) else {
             return Vec::new();
         };
@@ -3001,8 +3018,9 @@ impl RenderCore {
         offset: u32,
         delta: i32,
         preferred_x: Option<f32>,
-        text: &TextEngine,
+        text: &mut TextEngine,
     ) -> u32 {
+        self.ensure_text_broken(id, text);
         let Some((run, padding, flow_offset, flow_len)) = self.text_target_run(id) else {
             return 0;
         };
@@ -3412,25 +3430,39 @@ impl RenderCore {
         let mut current = Some(target);
         let mut scrolled_changes = Vec::new();
         let mut moved = false;
+        let mut rem_dx = dx;
+        let mut rem_dy = dy;
         while let Some(id) = current {
-            let Some(reach) = self.reaches.get(&id).copied() else {
-                break;
-            };
             let Some(node) = self.nodes.get_mut(&id) else {
                 break;
             };
             let parent = node.parent;
-            let nx = if node.own_box.overflow_x == Overflow::Scroll && reach.width > 0.0 {
-                within(node.scroll.0 + dx, reach.width, Overflow::Scroll)
+            // Inline flow children (e.g. text/link/code spans inside Flow
+            // containers) are hit-tested via `flow_span_rects` and do not have
+            // their own layout `reaches` entry; walk up to their parent block.
+            let Some(reach) = self.reaches.get(&id).copied() else {
+                current = parent;
+                continue;
+            };
+            let nx = if rem_dx != 0.0
+                && node.own_box.overflow_x == Overflow::Scroll
+                && reach.width > 0.0
+            {
+                within(node.scroll.0 + rem_dx, reach.width, Overflow::Scroll)
             } else {
                 node.scroll.0
             };
-            let ny = if node.own_box.overflow_y == Overflow::Scroll && reach.height > 0.0 {
-                within(node.scroll.1 + dy, reach.height, Overflow::Scroll)
+            let ny = if rem_dy != 0.0
+                && node.own_box.overflow_y == Overflow::Scroll
+                && reach.height > 0.0
+            {
+                within(node.scroll.1 + rem_dy, reach.height, Overflow::Scroll)
             } else {
                 node.scroll.1
             };
-            if nx != node.scroll.0 || ny != node.scroll.1 {
+            let moved_x = nx != node.scroll.0;
+            let moved_y = ny != node.scroll.1;
+            if moved_x || moved_y {
                 node.scroll = (nx, ny);
                 moved = true;
                 self.metrics_dirty = true;
@@ -3447,7 +3479,15 @@ impl RenderCore {
                         });
                     }
                 }
-                break;
+                if moved_x {
+                    rem_dx = 0.0;
+                }
+                if moved_y {
+                    rem_dy = 0.0;
+                }
+                if rem_dx == 0.0 && rem_dy == 0.0 {
+                    break;
+                }
             }
             current = parent;
         }
@@ -5530,8 +5570,8 @@ mod tests {
 
         // Text geometry queries
         assert_eq!(core.text_word_bounds(4, 1, &text), TextRange { start: 0, end: 5 });
-        assert!(!core.text_range_rects(4, 0, 5, &text).is_empty());
-        assert!(core.text_caret_rect(4, 2, &text).is_some());
+        assert!(!core.text_range_rects(4, 0, 5, &mut text).is_empty());
+        assert!(core.text_caret_rect(4, 2, &mut text).is_some());
     }
 
     #[test]
@@ -6896,5 +6936,194 @@ mod tests {
             layout: Layout::default(),
         });
         assert_eq!(sentence(as_a_box).as_deref(), Some("Read  now."));
+    }
+
+    #[test]
+    fn wheel_over_inline_flow_child_scrolls_ancestor_container() {
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        let scroller = RenderNodeDef {
+            own_box: OwnBox {
+                width: Length::Px(200.0),
+                height: Length::Px(60.0),
+                overflow_y: Overflow::Scroll,
+                ..OwnBox::default()
+            },
+            layout: Layout::Flex(Flex {
+                axis: Axis::Column,
+                ..Flex::default()
+            }),
+            watched: WatchFlags::SCROLL,
+            ..RenderNodeDef::default()
+        };
+        let mut flow = flow_of_width(200.0);
+        flow.own_box.height = Length::Px(30.0);
+        flow.own_box.shrink = 0.0;
+        let mut spacer = box_def(Length::Px(200.0), Length::Px(180.0), Color::rgb(0.9, 0.9, 0.9));
+        spacer.own_box.shrink = 0.0;
+
+        core.apply(
+            &[
+                create(1, scroller),
+                create(2, flow),
+                create(3, text_def("Read ")),
+                create(
+                    4,
+                    RenderNodeDef {
+                        cursor: Cursor::Pointer,
+                        ..text_def("the docs")
+                    },
+                ),
+                create(5, spacer),
+                children(2, &[3, 4]),
+                children(1, &[2, 5]),
+                RenderOp::SetRoot(Some(1)),
+            ],
+            &mut text,
+        );
+        let _ = core.draw(
+            Size {
+                width: 200.0,
+                height: 60.0,
+            },
+            &mut text,
+        );
+        let _ = core.take_events();
+
+        let link_bounds = core.bounds(4).expect("inline flow child bounds");
+        let (cx, cy) = centre(link_bounds);
+        assert_eq!(core.hit(cx, cy), Some(4));
+
+        let out = core.pointer(
+            PointerInput::Wheel {
+                x: cx,
+                y: cy,
+                dx: 0.0,
+                dy: 32.0,
+            },
+            &text,
+        );
+        assert!(out.needs_redraw, "wheel over inline span must scroll ancestor");
+        assert!(
+            matches!(
+                out.events.as_slice(),
+                [CoreEvent::ScrollChanged(changes)] if changes[0].id == 1 && changes[0].scroll_y > 0.0
+            ),
+            "expected scroll change on ancestor container 1, got {:?}",
+            out.events
+        );
+    }
+
+    #[test]
+    fn diagonal_wheel_chains_remaining_axis_to_outer_scroller() {
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        let outer = RenderNodeDef {
+            own_box: OwnBox {
+                width: Length::Px(120.0),
+                height: Length::Px(100.0),
+                overflow_y: Overflow::Scroll,
+                ..OwnBox::default()
+            },
+            watched: WatchFlags::SCROLL,
+            ..RenderNodeDef::default()
+        };
+        let inner = RenderNodeDef {
+            own_box: OwnBox {
+                width: Length::Px(120.0),
+                height: Length::Px(240.0),
+                shrink: 0.0,
+                overflow_x: Overflow::Scroll,
+                ..OwnBox::default()
+            },
+            watched: WatchFlags::SCROLL,
+            ..RenderNodeDef::default()
+        };
+        let mut wide = box_def(Length::Px(300.0), Length::Px(240.0), Color::rgb(0.2, 0.4, 0.6));
+        wide.own_box.shrink = 0.0;
+
+        core.apply(
+            &[
+                create(1, outer),
+                create(2, inner),
+                create(3, wide),
+                children(2, &[3]),
+                children(1, &[2]),
+                RenderOp::SetRoot(Some(1)),
+            ],
+            &mut text,
+        );
+        let _ = core.draw(
+            Size {
+                width: 120.0,
+                height: 100.0,
+            },
+            &mut text,
+        );
+        let _ = core.take_events();
+
+        let out = core.pointer(
+            PointerInput::Wheel {
+                x: 40.0,
+                y: 40.0,
+                dx: 24.0,
+                dy: 36.0,
+            },
+            &text,
+        );
+        assert!(out.needs_redraw);
+        let changes = match out.events.as_slice() {
+            [CoreEvent::ScrollChanged(c)] => c,
+            other => panic!("expected ScrollChanged, got {other:?}"),
+        };
+        let inner_sc = changes.iter().find(|c| c.id == 2).expect("inner x scroll");
+        let outer_sc = changes.iter().find(|c| c.id == 1).expect("outer y scroll");
+        assert_eq!(inner_sc.scroll_x, 24.0);
+        assert_eq!(outer_sc.scroll_y, 36.0);
+    }
+
+    #[test]
+    fn text_geometry_after_set_content_breaks_lines_before_layout() {
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        let mut tdef = text_def("Line 1");
+        tdef.own_box.width = Length::Px(200.0);
+        core.apply(
+            &[create(1, tdef), RenderOp::SetRoot(Some(1))],
+            &mut text,
+        );
+        let _ = core.draw(
+            Size {
+                width: 200.0,
+                height: 120.0,
+            },
+            &mut text,
+        );
+
+        // Update text to three lines WITHOUT running draw() yet.
+        let multi = "Line 1\nLine 2\nLine 3";
+        core.apply(
+            &[RenderOp::SetContent(ContentOp {
+                id: 1,
+                content: multi.to_owned(),
+            })],
+            &mut text,
+        );
+
+        let end_caret = core
+            .text_caret_rect(1, multi.len() as u32, &mut text)
+            .expect("caret rect at end of multi-line text");
+        let start_caret = core
+            .text_caret_rect(1, 0, &mut text)
+            .expect("caret rect at start of multi-line text");
+        assert!(
+            end_caret.height > 0.0,
+            "caret height must be positive, got {end_caret:?}"
+        );
+        assert!(
+            end_caret.y > start_caret.y + start_caret.height,
+            "line 3 caret ({end_caret:?}) must sit below line 1 ({start_caret:?})"
+        );
+        assert!(!core.text_range_rects(1, 0, multi.len() as u32, &mut text).is_empty());
     }
 }
