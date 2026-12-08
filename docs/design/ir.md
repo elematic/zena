@@ -479,8 +479,7 @@ classes for their type parameters, and a body whose lowering depends on
 what a type argument is beyond its recorded operations is not handed
 over (library-proofs.md, "Stand-in type arguments"). The sink is told
 instead, with the construct and what it does in the source's terms
-(`LoweredBodySink.leftOut`: "tests `value` against the class
-`Shape`").
+(`LoweredBodySink.leftOut`: "casts `value` to the class `Shape`").
 
 `IrSources` (`ir/ir.zena`) holds eleven tables:
 
@@ -587,7 +586,12 @@ instead, with the construct and what it does in the source's terms
   or cast of the fat pointer alone. A cast traps when the class does
   not implement `I`. They span blocks, entered at the first and left
   at the last; the value is made before them, and only the result is
-  read after them.
+  read after them. In a body lowered at a stand-in, `x is C` for a
+  class `C` is recorded here too, with the class in place of the
+  interface, when `x`'s type or `C` names a type parameter and both
+  are classes: a `ref.test`, which a program that knows the class it
+  passes may come to answer without one (library-proofs.md, "Stand-in
+  type arguments").
 
 - `recordReads`, in every compile for the verifier: each read of a
   record's field (`IrRecordReadSite`), from `p.x`, a record pattern or

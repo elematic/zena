@@ -233,15 +233,15 @@ literals. So the verifier reads a recorded operation by its meaning,
 below, a string literal by its text, and every other instruction as
 it is.
 
-| open operation                                                                         | recorded as                                     | what the verifier takes it to mean                                                                        |
-| -------------------------------------------------------------------------------------- | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| read or write an open member of a value of an open class                               | `IrMemberSite`                                  | the field, or a call of an accessor a subclass declares, known by the member's declaration                |
-| call an open method of a value of an open class, or a method through an open interface | `IrCallSite`; `IrInterfaceCallSite`             | a call known by the clauses and the write bound (`readonly`) of the declaration the call names            |
-| `==` or `hashCode` on a value of an open class or of type `T`                          | `IrEqualitySite`, `IrCallSite`                  | a call of the `operator ==` or `hashCode` of the value's class, or identity when that class declares none |
-| `is` and `as` against an interface, or involving `T`                                   | `IrTypeTestSite`; for `T`, against an interface | a test of the value's class                                                                               |
-| read a field of a record through a wider record type                                   | `IrRecordReadSite`, though lowered alike        | the field's value                                                                                         |
-| a template literal on a value of type `T`                                              | `IrCallSite` of the bound's `:toString`         | as its declaration says                                                                                   |
-| `match`, or `is` and `as` against a class, on a value of type `T`                      | not yet                                         | nothing known                                                                                             |
+| open operation                                                                         | recorded as                              | what the verifier takes it to mean                                                                        |
+| -------------------------------------------------------------------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| read or write an open member of a value of an open class                               | `IrMemberSite`                           | the field, or a call of an accessor a subclass declares, known by the member's declaration                |
+| call an open method of a value of an open class, or a method through an open interface | `IrCallSite`; `IrInterfaceCallSite`      | a call known by the clauses and the write bound (`readonly`) of the declaration the call names            |
+| `==` or `hashCode` on a value of an open class or of type `T`                          | `IrEqualitySite`, `IrCallSite`           | a call of the `operator ==` or `hashCode` of the value's class, or identity when that class declares none |
+| `is` and `as` against an interface, or `is` against a class involving `T`              | `IrTypeTestSite`                         | a test of the value's class                                                                               |
+| read a field of a record through a wider record type                                   | `IrRecordReadSite`, though lowered alike | the field's value                                                                                         |
+| a template literal on a value of type `T`                                              | `IrCallSite` of the bound's `:toString`  | as its declaration says                                                                                   |
+| `match`, or `as` against a class, on a value of type `T`                               | not yet                                  | nothing known                                                                                             |
 
 Each operation's meaning is written once, in [ir.md](./ir.md), when it
 is built, with the ways a program can lower it; the verifier's reading
@@ -460,11 +460,37 @@ as the open operations above: `==` as an `IrEqualitySite` of the
 stand-in, a type test or cast against an interface as an
 `IrTypeTestSite`, a method or accessor of the bound as an `IrCallSite`
 or `IrMemberSite`, and `hash` and string conversion as calls of the
-bound's `hashCode` and `:toString`. The rest are decided by the class a
-program passes, and are not recorded yet:
+bound's `hashCode` and `:toString`.
 
-- a type test, pattern or cast against a class, whose answer a program
-  may know from its argument's class;
+A test of a class's value against a class, `value is Shape` for a
+`value` of type `T`, or `shape is T`, is an `IrTypeTestSite` too
+(`FunctionLowerer.#testsClassAgainstClass`). It is one `ref.test` at
+the stand-in and at every class a program passes, and the record keeps
+a proof from resting on that: a program knows the class it passes, so
+its lowering may come to answer the test without one. The verifier
+reads the answer as not known, so `first` below is proved for every
+class and `second` for none:
+
+```zena
+function first<T>(value: T, n: i32): i32 ensures (result == n) {
+  if (value is Shape) {
+    return n;
+  }
+  return n;
+}
+
+function second<T>(value: T): i32 ensures (result == 0) {
+  return if (value is Shape) 1 else 0;
+}
+```
+
+The rest are decided by the class a program passes, and are not
+recorded yet:
+
+- a pattern or cast against a class, whose answer a program may know
+  from its argument's class, and a type test where the value or the
+  type tested is not a class with a struct of its own (a union, a
+  record, a tuple, a `String`, an extension class);
 - `match` on `T`;
 - `hash` where the bound declares no `hashCode`, which lowers only for
   a class that has one, and string conversion where it declares no
@@ -505,7 +531,10 @@ arguments of the same pin.
   members. A body template mode gives up on (a type test or a template
   literal on `T`, among others; template-zir.md, "The gate") has no
   such evidence. At a stand-in those are recorded or left out, so a
-  proof does not rest on them. Generic methods are not covered yet.
+  proof does not rest on them. For a test against a class,
+  `verification-lowering_test.zena` compares the stand-in's body with
+  a program's at a subclass of the class tested and at a class that is
+  not one. Generic methods are not covered yet.
 
 ## Reachability summaries
 

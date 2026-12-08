@@ -26,7 +26,7 @@ import {
   PackageConfig,
 } from '../lib/compiler.zena';
 import { openCompileSession } from '../lib/compile-file.zena';
-import { ClassType, Type } from '../lib/types.zena';
+import { ClassType, InterfaceType, Type } from '../lib/types.zena';
 
 type Lowered = {func: WasmFunction, body: IrBody};
 
@@ -158,6 +158,17 @@ final class Collector implements LoweredBodySink {
   /** Whether some body was received for the generic function `name`, at any type arguments. */
   hasGeneric(name: String): boolean {
     return this.hasNameContaining(`${name}_spec_`);
+  }
+
+  /** The bodies received for the generic function `name`, one for each of its type arguments. */
+  generic(name: String): GrowableArray<IrBody> {
+    let found = new Array<IrBody>();
+    for (let entry in this.bodies) {
+      if ((entry.func.name ?? '').startsWith(`${name}_spec_`)) {
+        found.push(entry.body);
+      }
+    }
+    return found;
   }
 
   /** The one body received for the method `name`; fails when there is not exactly one. */
@@ -652,12 +663,16 @@ function callsOf(body: IrBody) {
   return calls;
 }
 
-/** Each interface type test recorded in `body`, as `is Named` or `as Named`. */
+/** Each type test recorded in `body`, as `is Named` or `as Named`. */
 function typeTestsOf(body: IrBody) {
   let tests = new Array<String>();
   for (let site in sourcesOf(body).typeTests) {
     let kind = if (site.isCast) 'as' else 'is';
-    tests.push(`${kind} ${site.interfaceType.name}`);
+    let name = match (site.tested) {
+      case ClassType {name}: name
+      case InterfaceType {name}: name
+    };
+    tests.push(`${kind} ${name}`);
   }
   return tests;
 }
@@ -965,6 +980,24 @@ function expectSameOutsideSites(name: String, a: IrBody, b: IrBody) {
           `${name}: instruction ${instA} reads another value`);
     }
     toB[instA] = instB;
+  }
+}
+
+/**
+ * Asserts that `a` and `b`, two bodies of the function `name`, are the
+ * same instructions in the same order, reading the same values.
+ */
+function expectSameInstructions(name: String, a: IrBody, b: IrBody) {
+  equal(a.instCount(), b.instCount(), `${name}: instructions`);
+  for (let inst in 0..a.instCount()) {
+    equal(a.op(inst) as i32, b.op(inst) as i32, `${name}: instruction ${inst}`);
+    let operandsA = operandsOf(a, inst);
+    let operandsB = operandsOf(b, inst);
+    equal(operandsA.length, operandsB.length, `${name}: operands of ${inst}`);
+    for (let operand in 0..operandsA.length) {
+      equal(operandsA[operand], operandsB[operand],
+          `${name}: instruction ${inst} reads another value`);
+    }
   }
 }
 
@@ -1837,6 +1870,11 @@ export function run(): i32 {
     let named = collector.atStandIn('named').body;
     equal(joined(typeTestsOf(named)), 'is Named');
     expectTypeTestShape(named, sourcesOf(named).typeTests[0]);
+    // A test against a class, which a program may answer from the class
+    // it passes.
+    let isShape = collector.atStandIn('isShape').body;
+    equal(joined(typeTestsOf(isShape)), 'is Shape');
+    expectTypeTestShape(isShape, sourcesOf(isShape).typeTests[0]);
     let sides = collector.atStandIn('sidesOf').body;
     equal(joined(sitesOf(sides)), 'read T$standIn.sides');
     for (let {name, call} in [
@@ -1853,13 +1891,12 @@ export function run(): i32 {
   test('a body that depends on its type argument beyond its records is not handed over', async () => {
     let collector = await loweredPackage(genericsSource);
     // `hash` and string conversion on a class without `hashCode` or
-    // `:toString`, a type test or a pattern against a class, and a cast
-    // to one: a program decides each from the class it passes. The sink
-    // is told what the body does, in the source's terms.
+    // `:toString`, a pattern against a class, and a cast to one: a
+    // program decides each from the class it passes. The sink is told
+    // what the body does, in the source's terms.
     for (let {name, reason} in [
       {name: 'hashOf', reason: "hashes a value of `T`, which needs a 'hashCode' the type parameter's bound does not declare"},
       {name: 'show', reason: "converts a value of `T` to a string, which needs a 'toString' the type parameter's bound does not declare"},
-      {name: 'isShape', reason: 'tests `a` against the class `Shape`'},
       {name: 'sidesIfShape', reason: 'matches on `a`'},
       {name: 'asShape', reason: 'casts `shape` to the class `Shape`'},
     ]) {
@@ -1869,6 +1906,25 @@ export function run(): i32 {
     }
     // The others of the compile still are.
     collector.atStandIn('identity');
+  });
+
+  test('a test against a class is lowered at a stand-in as it is at each class', async () => {
+    let atStandIn = (await loweredPackage(genericsSource)).atStandIn('isShape').body;
+    // A program that passes a subclass of the class tested, and a class
+    // that is not one.
+    let program = await lowered(`${genericsSource}
+export class Square extends Shape {}
+
+export function run(): boolean {
+  return isShape(new Square()) || isShape(new Done());
+}
+`);
+    let bodies = program.generic('isShape');
+    equal(bodies.length, 2, program.listed());
+    for (let body in bodies) {
+      isTrue(makes(body, 0, body.instCount() - 1, IrOp.ref_test), 'the test is a ref_test');
+      expectSameInstructions('isShape', atStandIn, body);
+    }
   });
 
   test("records each read of a record's field", async () => {

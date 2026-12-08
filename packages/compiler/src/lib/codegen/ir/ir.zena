@@ -953,18 +953,24 @@ export final class IrEqualitySite {
  * info, and a test that no class here can pass folds to the fat-pointer
  * test alone.
  *
+ * Also a test against a class, `value is C`, in a body lowered at a
+ * stand-in, where the value's type or `C` names a type parameter
+ * (docs/design/library-proofs.md, "Stand-in type arguments"). A program
+ * knows the class it passes for the parameter, and so may know the
+ * answer.
+ *
  * The instructions from `first` to `last` are that test. They span
  * blocks, entered at `first` and left at `last`; `value` is made before
  * them, and only `result` is read after them. A test is 1 when the
- * value's class implements `I` and 0 otherwise. A cast is the value as
- * an `I`, and traps when its class does not implement `I`; with
- * `nullable`, a null value is null.
+ * value's class implements `I`, or is `C` or a subclass of it, and 0
+ * otherwise. A cast is the value as an `I`, and traps when its class
+ * does not implement `I`; with `nullable`, a null value is null.
  */
 export final class IrTypeTestSite {
   /** The node lowering was working on: the `is`, the `as`, or the pattern. */
   access: Node | null;
-  /** The interface tested. */
-  interfaceType: InterfaceType;
+  /** The interface or the class tested. */
+  tested: InterfaceType | ClassType;
   /** Whether it is a cast (`as`, a pattern's binding) rather than a test. */
   isCast: boolean;
   /** For a cast, whether a null value passes as null. */
@@ -978,7 +984,7 @@ export final class IrTypeTestSite {
   /** The test's last instruction. */
   last: i32;
 
-  new(this.access, this.interfaceType, this.isCast, this.nullable, this.value,
+  new(this.access, this.tested, this.isCast, this.nullable, this.value,
       this.result, this.first, this.last);
 }
 
@@ -1115,7 +1121,8 @@ export final class IrSources {
   equalities = new Array<IrEqualitySite>();
   /**
    * In a compile of libraries, every type test and cast against an
-   * interface, in the order lowering made them.
+   * interface, and every test against a class that a type parameter's
+   * stand-in is part of, in the order lowering made them.
    */
   typeTests = new Array<IrTypeTestSite>();
   /**

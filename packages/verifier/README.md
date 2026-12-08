@@ -88,20 +88,23 @@ A generic function or class is verified once, with a stand-in class
 for each type parameter that a client's class takes the place of. A
 value of the parameter's type is read like a value of a class a client
 can extend: a method of the parameter's bound is known by its clauses,
-and `==` on it is not known. The report names the function as the
-source does (`first`, not the compiler's name for one specialization).
+and `==` on it is not known. Whether it is of some class (`value is
+Shape`) is not known either, since a client chooses the class it
+passes. A clause that holds whichever way such a test goes is proved
+for every class. The report names the function as the source does
+(`first`, not the compiler's name for one specialization).
 
 Some functions have no body in such a compile: a method of a mixin
 that nothing applies, an interface's constructor, a generic method,
 and a generic whose body depends on the class passed for a type
-parameter (a test or a cast against a class, a `match` on it), or
-whose type parameter is bounded by an interface or by a class nothing
-can extend. The command reports their clauses as not verified. They
-are verified where a program uses them. For a generic whose body
-depends on the class, the report says what in the body does:
+parameter (a cast to a class, a `match` on it), or whose type
+parameter is bounded by an interface or by a class nothing can extend.
+The command reports their clauses as not verified. They are verified
+where a program uses them. For a generic whose body depends on the
+class, the report says what in the body does:
 
 ```
-src/generic.zena:17:3: 'static ensures (result == n)' is not verified: its function's body tests `value` against the class `Shape`, which depends on the class passed for a type parameter. It is verified where a program uses it.
+src/generic.zena:26:3: 'static ensures (result == n)' is not verified: its function's body casts `value` to the class `Shape`, which depends on the class passed for a type parameter. It is verified where a program uses it.
 ```
 
 What it calls a fault depends on the clause:
