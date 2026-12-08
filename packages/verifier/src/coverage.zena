@@ -14,13 +14,14 @@
  * `clausesWithoutBody` finds it.
  */
 
+import {HashMap} from 'zena:collections';
 import {
   ClassDeclaration, ContractClause, ContractKind, FunctionExpression, InterfaceDeclaration,
-  MethodDefinition, MixinDeclaration, Node, TypeParameter,
+  MethodDefinition, MixinDeclaration, Node, NodeId, TypeParameter,
 } from 'compiler/ast';
 import {Program} from 'compiler/program';
 import {walk} from 'compiler/visitor';
-import {Verifier} from './verify.zena';
+import {LeftOut, Verifier} from './verify.zena';
 
 /** A clause that was in no body the verifier was handed. */
 export final class MissingClause {
@@ -32,8 +33,16 @@ export final class MissingClause {
    * it.
    */
   waitsForUse: boolean;
+  /**
+   * What lowering left the clause's function out for, when it did: the
+   * function was lowered at stand-in type arguments, and its body does
+   * something that depends on the class a client passes
+   * (`Verifier.leftOutBodies`). Null when the function has no body for
+   * another reason.
+   */
+  leftOut: LeftOut | null;
 
-  new(this.clause, this.waitsForUse);
+  new(this.clause, this.waitsForUse, this.leftOut);
 }
 
 /**
@@ -51,6 +60,24 @@ export function clausesWithoutBody(
   verifier: Verifier,
 ): GrowableArray<MissingClause> {
   let missing = new GrowableArray<MissingClause>();
+  // By clause: the function lowering left out that the clause is
+  // written in.
+  let leftOut = new HashMap<NodeId, LeftOut>();
+  for (let left in verifier.leftOutBodies) {
+    let declaration = left.func.node;
+    if (declaration != null) {
+      walk(
+        declaration,
+        (node) => {
+          if (node is ContractClause && !leftOut.has(node.id)) {
+            leftOut[node.id] = left;
+          }
+          return true;
+        },
+        (node) => {},
+      );
+    }
+  }
   for (let file in files) {
     let unit = program.unitFor(file);
     if (unit == null) {
@@ -69,7 +96,7 @@ export function clausesWithoutBody(
           node is ContractClause && node.kind != ContractKind.Requires &&
           !verifier.clausesSeen.has(node.id)
         ) {
-          missing.push(new MissingClause(node, waiting > 0));
+          missing.push(new MissingClause(node, waiting > 0, leftOut.get(node.id) ?? null));
         }
         return true;
       },

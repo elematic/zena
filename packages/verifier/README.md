@@ -97,7 +97,12 @@ and a generic whose body depends on the class passed for a type
 parameter (a test or a cast against a class, a `match` on it), or
 whose type parameter is bounded by an interface or by a class nothing
 can extend. The command reports their clauses as not verified. They
-are verified where a program uses them.
+are verified where a program uses them. For a generic whose body
+depends on the class, the report says what in the body does:
+
+```
+src/generic.zena:17:3: 'static ensures (result == n)' is not verified: its function's body tests `value` against the class `Shape`, which depends on the class passed for a type parameter. It is verified where a program uses it.
+```
 
 What it calls a fault depends on the clause:
 
