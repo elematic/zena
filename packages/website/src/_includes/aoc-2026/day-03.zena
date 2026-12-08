@@ -1,13 +1,14 @@
 // Advent of Code 2026 — Day 3: Foggy Forest (Part 1 & 2 Solution)
 // https://adventofcode.com/2026/day/3
+import {IterableUtils, dedent} from 'zena:core';
 import {readFile} from 'zena:fs';
 import {min} from 'zena:math';
 import {time} from './timer.zena';
 
 // The 2D forest map of trees (`#`) and clearings (`.`).
-// Trees are stored in a flat row-major boolean array (`r * cols + c`) for
+// Trees are stored in a flat row-major boolean array (`row * cols + col`) for
 // compact memory and O(1) coordinate lookups.
-final class Grid {
+final class Grid with IterableUtils<(i32, i32)> implements Iterable<(i32, i32)> {
   rows: i32;
   cols: i32;
   #trees: FixedArray<boolean>;
@@ -31,64 +32,71 @@ final class Grid {
     let cols = lines[0].utf8.length;
     let trees = new Array.fixed(rows * cols, false);
     let treeChar = '#'.utf8[0];
-    for (let r in 0..rows) {
-      let bytes = lines[r].utf8;
-      let offset = r * cols;
-      for (let c in 0..cols) {
-        trees[offset + c] = bytes[c] == treeChar;
+    for (let row in 0..rows) {
+      let bytes = lines[row].utf8;
+      let offset = row * cols;
+      for (let col in 0..cols) {
+        trees[offset + col] = bytes[col] == treeChar;
       }
     }
     return new Grid(rows, cols, trees);
   }
 
-  // Returns whether there is a tree (`#`) at row `r`, column `c`.
-  hasTree(r: i32, c: i32): boolean {
-    return this.#trees[r * this.cols + c];
+  // Returns whether there is a tree (`#`) at `(row, col)`.
+  hasTree(row: i32, col: i32): boolean {
+    return this.#trees[row * this.cols + col];
+  }
+
+  // Yield `(row, col)` for every tree in the forest.
+  gen [Iterable.iterator](): Iterator<(i32, i32)> {
+    for (let row in 0..this.rows) {
+      for (let col in 0..this.cols) {
+        if (this.hasTree(row, col)) {
+          yield (row, col);
+        }
+      }
+    }
   }
 }
 
 // Part 1: How many axis-aligned squares have a tree at all four corners?
 function part1(grid: Grid) {
   var count = 0;
-  for (let r in 0..grid.rows) {
-    for (let c in 0..grid.cols) {
-      if (!grid.hasTree(r, c)) {
-        continue;
-      }
-      // Largest grid-aligned square with top-left corner at (r, c).
-      let maxSize = min(grid.rows - 1 - r, grid.cols - 1 - c);
-      for (let s in 1..maxSize + 1) {
-        if (grid.hasTree(r, c + s)
-          && grid.hasTree(r + s, c)
-          && grid.hasTree(r + s, c + s)) {
-          count += 1;
-        }
+  for (let (row, col) in grid) {
+    // Largest grid-aligned square with top-left corner at (row, col).
+    let maxSize = min(grid.rows - 1 - row, grid.cols - 1 - col);
+    for (let size in 1..maxSize + 1) {
+      if (grid.hasTree(row, col + size)
+        && grid.hasTree(row + size, col)
+        && grid.hasTree(row + size, col + size)) {
+        count += 1;
       }
     }
   }
   return count;
 }
 
-// Part 2: How many squares of any orientation (including tilted) have trees at all four corners?
+// Part 2: How many squares of any orientation (including tilted) have trees at
+// all four corners?
 function part2(grid: Grid) {
   var count = 0;
-  // Every square has a unique top-most (left-most on tie) corner (r, c) and
-  // clockwise edge vector (dr, dc) with dr >= 0 and dc > 0.
-  for (let r in 0..grid.rows) {
-    for (let c in 0..grid.cols) {
-      if (!grid.hasTree(r, c)) {
-        continue;
-      }
-      // Keep all four corners in bounds: c - dr >= 0 and r + dr + dc < rows.
-      let maxDr = min(c, grid.rows - 2 - r);
-      for (let dr in 0..maxDr + 1) {
-        let maxDc = min(grid.cols - 1 - c, grid.rows - 1 - r - dr);
-        for (let dc in 1..maxDc + 1) {
-          if (grid.hasTree(r + dr, c + dc)
-            && grid.hasTree(r + dr + dc, c + dc - dr)
-            && grid.hasTree(r + dc, c - dr)) {
-            count += 1;
-          }
+  // Every square has a unique top-most (left-most on tie) corner (row, col)
+  // and clockwise edge vector (rowDelta, colDelta) with rowDelta >= 0 and
+  // colDelta > 0.
+  for (let (row, col) in grid) {
+    // Keep all four corners in bounds:
+    // col - rowDelta >= 0 and row + rowDelta + colDelta < rows.
+    let maxRowDelta = min(col, grid.rows - 2 - row);
+    for (let rowDelta in 0..maxRowDelta + 1) {
+      let maxColDelta = min(
+        grid.cols - 1 - col,
+        grid.rows - 1 - row - rowDelta
+      );
+      for (let colDelta in 1..maxColDelta + 1) {
+        if (grid.hasTree(row + rowDelta, col + colDelta)
+          && grid.hasTree(row + rowDelta + colDelta, col + colDelta - rowDelta)
+          && grid.hasTree(row + colDelta, col - rowDelta)) {
+          count += 1;
         }
       }
     }
@@ -99,9 +107,13 @@ function part2(grid: Grid) {
 export async function main() {
   let input = await readFile('input.txt');
   let (grid, parseTime) = time(() => Grid.parse(input));
-  let (p1, t1) = time(() => part1(grid));
-  let (p2, t2) = time(() => part2(grid));
-  console.log(`Parse: ${parseTime}`);
-  console.log(`Part 1: ${p1} (${t1})`);
-  console.log(`Part 2: ${p2} (${t2})`);
+  let (part1Count, part1Time) = time(() => part1(grid));
+  let (part2Count, part2Time) = time(() => part2(grid));
+  console.log(
+    dedent`
+    Parse: ${parseTime}
+    Part 1: ${part1Count} (${part1Time})
+    Part 2: ${part2Count} (${part2Time})
+  `
+  );
 }

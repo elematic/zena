@@ -199,8 +199,10 @@ export async function main() {
       ],
     ] as const) {
       const logs = await runAocSolution('day-03.zena', input);
-      assert.match(logs[1], new RegExp(`^Part 1: ${expectedP1} \\(.+\\)$`));
-      assert.match(logs[2], new RegExp(`^Part 2: ${expectedP2} \\(.+\\)$`));
+      const lines = logs[0].split('\n');
+      assert.match(lines[0], /^Parse: .+$/);
+      assert.match(lines[1], new RegExp(`^Part 1: ${expectedP1} \\(.+\\)$`));
+      assert.match(lines[2], new RegExp(`^Part 2: ${expectedP2} \\(.+\\)$`));
     }
   });
 
