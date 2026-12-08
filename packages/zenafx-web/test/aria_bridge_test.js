@@ -443,6 +443,7 @@ suite('zenafx-web: ZenaFxCanvasSurface + ARIA mirror E2E', () => {
     const surface = await ZenaFxCanvasSurface.create(canvas, engine, {
       backend: 'canvas2d',
       document: doc,
+      ariaSyncDelayMs: 0,
     });
     await surface.loadComponent(fs.readFileSync(examplePath(componentName)));
     flushRaf();
@@ -564,6 +565,95 @@ suite('zenafx-web: ZenaFxCanvasSurface + ARIA mirror E2E', () => {
       );
     } finally {
       ctx.cleanup();
+    }
+  });
+
+  test('debounces ARIA sync off rAF and skips unchanged hover frames', async () => {
+    const doc = createMockDocument();
+    const container = doc.createElement('div');
+    const canvas = doc.createElement('canvas');
+    canvas.getBoundingClientRect = () => ({
+      left: 0,
+      top: 0,
+      width: 800,
+      height: 600,
+    });
+    canvas.getContext = (kind) =>
+      kind === '2d'
+        ? {
+            createImageData: (w, h) => ({
+              width: w,
+              height: h,
+              data: new Uint8ClampedArray(w * h * 4),
+            }),
+            putImageData: () => {},
+          }
+        : null;
+    container.appendChild(canvas);
+
+    const rafQueue = [];
+    const prevWindow = globalThis.window;
+    const prevRaf = globalThis.requestAnimationFrame;
+    const prevCancelRaf = globalThis.cancelAnimationFrame;
+    globalThis.window = {devicePixelRatio: 1};
+    globalThis.requestAnimationFrame = (cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    };
+    globalThis.cancelAnimationFrame = () => {};
+
+    const flushRaf = () => {
+      const batch = rafQueue.splice(0);
+      for (const cb of batch) cb(performance.now());
+    };
+
+    const engine = await engineModule.instantiate();
+    engine.registerFont(fontBytes);
+    engine.registerMonospaceFont(monoFontBytes);
+
+    let inspectCalls = 0;
+    const origInspect = engine.inspectA11y.bind(engine);
+    engine.inspectA11y = () => {
+      inspectCalls += 1;
+      return origInspect();
+    };
+
+    let surface;
+    try {
+      surface = await ZenaFxCanvasSurface.create(canvas, engine, {
+        backend: 'canvas2d',
+        document: doc,
+        ariaSyncDelayMs: 40,
+      });
+      await surface.loadComponent(fs.readFileSync(examplePath('button')));
+      flushRaf();
+
+      // Deferred off the synchronous rAF path.
+      assert.equal(
+        inspectCalls,
+        0,
+        'rAF frame must not run inspectA11y synchronously',
+      );
+
+      // flushAria() runs the pending sync immediately.
+      surface.flushAria();
+      assert.equal(inspectCalls, 1, 'flushAria syncs pending ARIA snapshot');
+
+      // A clean redraw with unchanged solves/nodes/guestEntries/events skips ARIA.
+      surface.requestRedraw();
+      flushRaf();
+      surface.flushAria();
+      assert.equal(
+        inspectCalls,
+        1,
+        'unchanged frame skips ARIA sync completely',
+      );
+    } finally {
+      surface?.dispose();
+      engine.dispose();
+      globalThis.window = prevWindow;
+      globalThis.requestAnimationFrame = prevRaf;
+      globalThis.cancelAnimationFrame = prevCancelRaf;
     }
   });
 });

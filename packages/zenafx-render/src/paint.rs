@@ -69,6 +69,9 @@ pub trait PaintBackend {
     fn last_scroll_blits(&self) -> usize {
         0
     }
+    fn last_damage_rect(&self) -> Option<(u16, u16, u16, u16)> {
+        None
+    }
     fn cache_hits(&self) -> u64 {
         0
     }
@@ -113,6 +116,7 @@ pub struct Painter {
     cache: FrameCache,
     last_dirty_rects: usize,
     last_scroll_blits: usize,
+    last_damage: Option<(u16, u16, u16, u16)>,
     cache_hits: u64,
 }
 
@@ -131,6 +135,7 @@ impl Painter {
             cache: FrameCache::default(),
             last_dirty_rects: 0,
             last_scroll_blits: 0,
+            last_damage: None,
             cache_hits: 0,
         }
     }
@@ -171,6 +176,12 @@ impl Painter {
     /// Cumulative clean-frame cache hits (frames skipped in full).
     pub fn cache_hits(&self) -> u64 {
         self.cache_hits
+    }
+
+    /// Physical pixel bounding box `(x, y, width, height)` of pixels modified by
+    /// the most recent draw call, or `None` on a clean cache hit.
+    pub fn last_damage_rect(&self) -> Option<(u16, u16, u16, u16)> {
+        self.last_damage
     }
 
     pub fn resize(&mut self, width: u16, height: u16) {
@@ -225,12 +236,35 @@ impl Painter {
         if can_incremental {
             let mut dirty_rects: Vec<Rect> = explicit_dirty.to_vec();
             let mut blits: usize = 0;
+            let mut scroll_damage: Option<PixelRect> = None;
+
+            let union_px = |acc: &mut Option<PixelRect>, r: PixelRect| {
+                if r.x1 <= r.x0 || r.y1 <= r.y0 {
+                    return;
+                }
+                *acc = Some(match *acc {
+                    Some(a) => PixelRect {
+                        x0: a.x0.min(r.x0),
+                        y0: a.y0.min(r.y0),
+                        x1: a.x1.max(r.x1),
+                        y1: a.y1.max(r.y1),
+                    },
+                    None => r,
+                });
+            };
+            let rect_to_px = |r: Rect, w: u16, h: u16| PixelRect {
+                x0: (r.x * scale).floor().clamp(0.0, w as f32) as usize,
+                y0: (r.y * scale).floor().clamp(0.0, h as f32) as usize,
+                x1: ((r.x + r.width) * scale).ceil().clamp(0.0, w as f32) as usize,
+                y1: ((r.y + r.height) * scale).ceil().clamp(0.0, h as f32) as usize,
+            };
 
             if explicit_dirty.is_empty() && explicit_scrolls.is_empty() {
                 if snapshots_equal(&self.cache.commands, &next) {
                     self.cache_hits += 1;
                     self.last_dirty_rects = 0;
                     self.last_scroll_blits = 0;
+                    self.last_damage = None;
                     return elapsed_us(started);
                 }
                 if let Some(scroll) = detect_vertical_scroll(&self.cache.commands, &next)
@@ -246,6 +280,10 @@ impl Painter {
                     )
                 {
                     blits = 1;
+                    union_px(
+                        &mut scroll_damage,
+                        rect_to_px(scroll.clip.rect, self.width, self.height),
+                    );
                 } else {
                     diff_commands(&self.cache.commands, &next, 0, &mut dirty_rects);
                 }
@@ -253,6 +291,10 @@ impl Painter {
                 for sb in explicit_scrolls {
                     if let Some(uncovered) = blit_rect_scroll(&mut self.pixmap, sb, scale) {
                         blits += 1;
+                        union_px(
+                            &mut scroll_damage,
+                            rect_to_px(sb.clip, self.width, self.height),
+                        );
                         dirty_rects.push(uncovered);
                     }
                 }
@@ -266,6 +308,7 @@ impl Painter {
                 self.cache_hits += 1;
                 self.last_dirty_rects = 0;
                 self.last_scroll_blits = 0;
+                self.last_damage = None;
                 self.store_snapshot(next, background, scale);
                 return elapsed_us(started);
             }
@@ -276,16 +319,34 @@ impl Painter {
                 && tiles.len() <= MAX_DIRTY_TILES
                 && dirty_px * 100 < total_px * 55
             {
+                let mut damage = scroll_damage;
                 for tile in &tiles {
                     self.rasterize_tile(&next, background, text, *tile, scale);
+                    union_px(&mut damage, *tile);
                 }
                 self.last_dirty_rects = tiles.len();
                 self.last_scroll_blits = blits;
+                self.last_damage = damage.map(|r| {
+                    (
+                        r.x0 as u16,
+                        r.y0 as u16,
+                        (r.x1 - r.x0) as u16,
+                        (r.y1 - r.y0) as u16,
+                    )
+                });
                 self.store_snapshot(next, background, scale);
                 return elapsed_us(started);
             } else if tiles.is_empty() && blits > 0 {
                 self.last_dirty_rects = 0;
                 self.last_scroll_blits = blits;
+                self.last_damage = scroll_damage.map(|r| {
+                    (
+                        r.x0 as u16,
+                        r.y0 as u16,
+                        (r.x1 - r.x0) as u16,
+                        (r.y1 - r.y0) as u16,
+                    )
+                });
                 self.store_snapshot(next, background, scale);
                 return elapsed_us(started);
             }
@@ -305,6 +366,7 @@ impl Painter {
         );
         self.last_dirty_rects = 1;
         self.last_scroll_blits = 0;
+        self.last_damage = Some((0, 0, self.width, self.height));
         self.store_snapshot(next, background, scale);
         elapsed_us(started)
     }
@@ -644,6 +706,10 @@ impl PaintBackend for Painter {
 
     fn last_scroll_blits(&self) -> usize {
         Painter::last_scroll_blits(self)
+    }
+
+    fn last_damage_rect(&self) -> Option<(u16, u16, u16, u16)> {
+        Painter::last_damage_rect(self)
     }
 
     fn cache_hits(&self) -> u64 {
@@ -2804,11 +2870,13 @@ mod tests {
         p.draw(&cmds, WHITE, &text);
         assert_eq!(p.cache_hits(), 0);
         assert_eq!(p.last_dirty_rects(), 1);
+        assert_eq!(p.last_damage_rect(), Some((0, 0, 120, 60)));
         let snap = p.pixels().to_vec();
 
         p.draw(&cmds, WHITE, &text);
         assert_eq!(p.cache_hits(), 1);
         assert_eq!(p.last_dirty_rects(), 0);
+        assert_eq!(p.last_damage_rect(), None);
         assert_eq!(p.pixels(), snap.as_slice());
 
         // Also works via the PaintBackend trait.
@@ -2860,8 +2928,11 @@ mod tests {
 
         let mut inc = Painter::new(320, 240);
         inc.draw(&frame_with_caret, WHITE, &text);
+        assert_eq!(inc.last_damage_rect(), Some((0, 0, 320, 240)));
         inc.draw(&frame_without_caret, WHITE, &text);
         assert_eq!(inc.last_dirty_rects(), 1);
+        let dmg = inc.last_damage_rect().expect("sub-rect damage on caret blink");
+        assert!(dmg.2 < 320 && dmg.3 < 240, "expected sub-rect damage, got {dmg:?}");
 
         let mut fresh = Painter::new(320, 240);
         fresh.draw(&frame_without_caret, WHITE, &text);

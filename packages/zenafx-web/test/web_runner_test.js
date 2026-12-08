@@ -980,6 +980,223 @@ suite('zenafx-web: ZenaFxCanvasSurface (demand-driven rAF + Canvas2D)', () => {
       }
     }
   });
+
+  test('defaults to WebGPU when available, skips clean cache-hit presents, and uploads damage sub-rects', async () => {
+    const putCalls = [];
+    const writeCalls = [];
+    const mockCanvas2d = {
+      width: 0,
+      height: 0,
+      getBoundingClientRect: () => ({
+        left: 0,
+        top: 0,
+        width: 400,
+        height: 300,
+      }),
+      getContext: (kind) =>
+        kind === '2d'
+          ? {
+              createImageData: (w, h) => ({
+                width: w,
+                height: h,
+                data: new Uint8ClampedArray(w * h * 4),
+              }),
+              putImageData: (img, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH) => {
+                putCalls.push({img, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH});
+              },
+            }
+          : null,
+      addEventListener: () => {},
+    };
+    const mockCanvasGpu = {
+      width: 0,
+      height: 0,
+      getBoundingClientRect: () => ({
+        left: 0,
+        top: 0,
+        width: 400,
+        height: 300,
+      }),
+      getContext: (kind) =>
+        kind === 'webgpu'
+          ? {
+              configure: () => {},
+              unconfigure: () => {},
+              getCurrentTexture: () => ({createView: () => ({})}),
+            }
+          : null,
+      addEventListener: () => {},
+    };
+    const mockDevice = {
+      createShaderModule: () => ({}),
+      createRenderPipeline: () => ({getBindGroupLayout: () => ({})}),
+      createSampler: () => ({}),
+      createTexture: () => ({createView: () => ({}), destroy: () => {}}),
+      createBindGroup: () => ({}),
+      createCommandEncoder: () => ({
+        beginRenderPass: () => ({
+          setPipeline: () => {},
+          setBindGroup: () => {},
+          draw: () => {},
+          end: () => {},
+        }),
+        finish: () => ({}),
+      }),
+      queue: {
+        writeTexture: (dest, data, layout, size) => {
+          writeCalls.push({dest, byteLength: data.byteLength, layout, size});
+        },
+        submit: () => {},
+      },
+      destroy: () => {},
+    };
+
+    const rafQueue = [];
+    const prevWindow = globalThis.window;
+    const prevRaf = globalThis.requestAnimationFrame;
+    const prevCancelRaf = globalThis.cancelAnimationFrame;
+    const prevGpuUsage = globalThis.GPUTextureUsage;
+    const prevImageData = globalThis.ImageData;
+    const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+    let imageDataCtorCalls = 0;
+    class FakeImageData {
+      constructor(data, width, height) {
+        imageDataCtorCalls += 1;
+        this.data = data;
+        this.width = width;
+        this.height = height;
+      }
+    }
+
+    globalThis.window = {devicePixelRatio: 1};
+    globalThis.requestAnimationFrame = (cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    };
+    globalThis.cancelAnimationFrame = () => {};
+    globalThis.GPUTextureUsage = {TEXTURE_BINDING: 0x04, COPY_DST: 0x02};
+    globalThis.ImageData = FakeImageData;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        gpu: {
+          requestAdapter: async () => ({
+            requestDevice: async () => mockDevice,
+          }),
+          getPreferredCanvasFormat: () => 'bgra8unorm',
+        },
+      },
+    });
+
+    const flushRaf = () => {
+      const batch = rafQueue.splice(0);
+      for (const cb of batch) cb(performance.now());
+    };
+
+    const engineGpu = await createEngine();
+    const engine2d = await createEngine();
+    let surfaceGpu;
+    let surface2d;
+    try {
+      // 1. Omitting `backend` defaults to WebGPU when available.
+      const gpuFrames = [];
+      surfaceGpu = await ZenaFxCanvasSurface.create(mockCanvasGpu, engineGpu, {
+        onFrame: (s) => gpuFrames.push(s),
+      });
+      assert.equal(surfaceGpu.backend, 'webgpu');
+      await surfaceGpu.loadComponent(fs.readFileSync(examplePath('button')));
+      flushRaf();
+      assert.equal(writeCalls.length, 1);
+      assert.equal(gpuFrames.at(-1).presented, true);
+      assert.equal(writeCalls[0].size.width, 400);
+      assert.equal(writeCalls[0].size.height, 300);
+
+      // Clean cache hit skips writeTexture completely.
+      surfaceGpu.requestRedraw();
+      flushRaf();
+      assert.equal(writeCalls.length, 1, 'clean cache hit skips WebGPU upload');
+      assert.equal(gpuFrames.at(-1).presented, false);
+
+      // Clicking updates only a sub-rect -> WebGPU uploads only that sub-rect.
+      const btnGpu = engineGpu
+        .inspectFrame()
+        .commands.filter((c) => c.type === 'quad')[1];
+      surfaceGpu.runner.pointer({
+        type: 'button',
+        x: btnGpu.x + btnGpu.w / 2,
+        y: btnGpu.y + btnGpu.h / 2,
+        button: 0,
+        down: true,
+        modifiers: {},
+      });
+      await surfaceGpu.runner.waitForDeliveries();
+      flushRaf();
+      assert.equal(writeCalls.length, 2);
+      assert.ok(
+        writeCalls[1].size.width < 400 || writeCalls[1].size.height < 300,
+        `expected sub-rect WebGPU upload, got ${JSON.stringify(writeCalls[1].size)}`,
+      );
+
+      // 2. Canvas 2D uses zero-copy ImageData, skips cache hits, and blits dirty rect.
+      const c2dFrames = [];
+      surface2d = await ZenaFxCanvasSurface.create(mockCanvas2d, engine2d, {
+        backend: 'canvas2d',
+        onFrame: (s) => c2dFrames.push(s),
+      });
+      await surface2d.loadComponent(fs.readFileSync(examplePath('button')));
+      flushRaf();
+      assert.equal(putCalls.length, 1);
+      assert.equal(
+        imageDataCtorCalls,
+        1,
+        'zero-copy ImageData constructor used',
+      );
+      assert.equal(c2dFrames.at(-1).presented, true);
+
+      // Clean cache hit skips putImageData completely.
+      surface2d.requestRedraw();
+      flushRaf();
+      assert.equal(putCalls.length, 1, 'clean cache hit skips Canvas2D blit');
+      assert.equal(c2dFrames.at(-1).presented, false);
+
+      // Incremental update uses 7-arg dirty-rect putImageData.
+      const btn2d = engine2d
+        .inspectFrame()
+        .commands.filter((c) => c.type === 'quad')[1];
+      surface2d.runner.pointer({
+        type: 'button',
+        x: btn2d.x + btn2d.w / 2,
+        y: btn2d.y + btn2d.h / 2,
+        button: 0,
+        down: true,
+        modifiers: {},
+      });
+      await surface2d.runner.waitForDeliveries();
+      flushRaf();
+      assert.equal(putCalls.length, 2);
+      assert.ok(
+        putCalls[1].dirtyW > 0 &&
+          (putCalls[1].dirtyW < 400 || putCalls[1].dirtyH < 300),
+        `expected dirty-rect putImageData, got ${JSON.stringify(putCalls[1])}`,
+      );
+    } finally {
+      surfaceGpu?.dispose();
+      surface2d?.dispose();
+      engineGpu.dispose();
+      engine2d.dispose();
+      globalThis.window = prevWindow;
+      globalThis.requestAnimationFrame = prevRaf;
+      globalThis.cancelAnimationFrame = prevCancelRaf;
+      globalThis.GPUTextureUsage = prevGpuUsage;
+      globalThis.ImageData = prevImageData;
+      if (navDesc) {
+        Object.defineProperty(globalThis, 'navigator', navDesc);
+      } else {
+        delete globalThis.navigator;
+      }
+    }
+  });
 });
 
 suite('zenafx-web: richtext.wasm component (flow containers)', () => {

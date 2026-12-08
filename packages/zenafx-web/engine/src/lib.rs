@@ -26,6 +26,8 @@ struct EngineInstance {
     painter: Painter,
     scale: f32,
     rgba_buf: Vec<u8>,
+    rgba_dirty: bool,
+    last_bg_opaque: bool,
     out_buf: Vec<u8>,
     last_commands: Vec<Command>,
 }
@@ -39,6 +41,8 @@ impl EngineInstance {
             painter: Painter::new(1, 1),
             scale: 1.0,
             rgba_buf: Vec::new(),
+            rgba_dirty: true,
+            last_bg_opaque: true,
             out_buf: Vec::new(),
             last_commands: Vec::new(),
         }
@@ -635,9 +639,11 @@ pub extern "C" fn engine_draw_frame(
         eng.painter.resize(phys_w, phys_h);
         eng.painter.set_scale(eng.scale);
         eng.painter.draw(&commands, bg, &eng.text);
-        let byte_len = phys_w as usize * phys_h as usize * 4;
-        eng.rgba_buf.resize(byte_len, 0);
-        eng.painter.blit_rgba_unpremul(&mut eng.rgba_buf);
+        let is_opaque = bg.a >= 1.0;
+        if eng.painter.last_damage_rect().is_some() || eng.last_bg_opaque != is_opaque {
+            eng.rgba_dirty = true;
+        }
+        eng.last_bg_opaque = is_opaque;
         let count = commands.len() as u32;
         eng.last_commands = commands;
         count
@@ -646,15 +652,29 @@ pub extern "C" fn engine_draw_frame(
 }
 
 /// Pointer to the unpremultiplied RGBA8 framebuffer produced by the last [`engine_draw_frame`].
+/// When the background is opaque (`bg.a >= 1.0`), every pixel has alpha 255 so the
+/// premultiplied `vello_cpu` pixmap is already unpremultiplied RGBA8 (zero-copy).
 #[unsafe(no_mangle)]
 pub extern "C" fn engine_rgba_ptr(handle: u32) -> *const u8 {
-    with_engine(handle, |eng| eng.rgba_buf.as_ptr()).unwrap_or(std::ptr::null())
+    with_engine(handle, |eng| {
+        if eng.last_bg_opaque {
+            return eng.painter.pixels_rgba_bytes().as_ptr();
+        }
+        let byte_len = eng.painter.pixels_rgba_bytes().len();
+        if eng.rgba_dirty || eng.rgba_buf.len() != byte_len {
+            eng.rgba_buf.resize(byte_len, 0);
+            eng.painter.blit_rgba_unpremul(&mut eng.rgba_buf);
+            eng.rgba_dirty = false;
+        }
+        eng.rgba_buf.as_ptr()
+    })
+    .unwrap_or(std::ptr::null())
 }
 
 /// Byte length of the RGBA8 framebuffer (`width * height * 4`).
 #[unsafe(no_mangle)]
 pub extern "C" fn engine_rgba_len(handle: u32) -> usize {
-    with_engine(handle, |eng| eng.rgba_buf.len()).unwrap_or(0)
+    with_engine(handle, |eng| eng.painter.pixels_rgba_bytes().len()).unwrap_or(0)
 }
 
 /// Pointer to the premultiplied RGBA8 framebuffer inside `vello_cpu::Pixmap`
@@ -663,6 +683,46 @@ pub extern "C" fn engine_rgba_len(handle: u32) -> usize {
 pub extern "C" fn engine_premul_ptr(handle: u32) -> *const u8 {
     with_engine(handle, |eng| eng.painter.pixels_rgba_bytes().as_ptr())
         .unwrap_or(std::ptr::null())
+}
+
+/// Byte length of the premultiplied RGBA8 framebuffer (`width * height * 4`).
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_premul_len(handle: u32) -> usize {
+    with_engine(handle, |eng| eng.painter.pixels_rgba_bytes().len()).unwrap_or(0)
+}
+
+/// Damage rect (physical pixels) modified by the last [`engine_draw_frame`].
+/// Returns `0` for `w`/`h` on a clean cache hit (no pixels changed).
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_damage_x(handle: u32) -> u32 {
+    with_engine(handle, |eng| {
+        eng.painter.last_damage_rect().map_or(0, |r| r.0 as u32)
+    })
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_damage_y(handle: u32) -> u32 {
+    with_engine(handle, |eng| {
+        eng.painter.last_damage_rect().map_or(0, |r| r.1 as u32)
+    })
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_damage_w(handle: u32) -> u32 {
+    with_engine(handle, |eng| {
+        eng.painter.last_damage_rect().map_or(0, |r| r.2 as u32)
+    })
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_damage_h(handle: u32) -> u32 {
+    with_engine(handle, |eng| {
+        eng.painter.last_damage_rect().map_or(0, |r| r.3 as u32)
+    })
+    .unwrap_or(0)
 }
 
 /// Pointer to the engine's scratch output buffer.
