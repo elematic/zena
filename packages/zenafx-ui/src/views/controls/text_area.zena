@@ -179,7 +179,7 @@ export class TextArea extends View {
   var #dragging: boolean = false;
   var #viewportHeight: f32 = 0.0;
   var #scrollY: f32 = 0.0;
-  #scrollReachY: f32 = 0.0;
+  var #scrollReachY: f32 = 0.0;
 
   new(value: String = '', placeholder: String = '', rows: i32 = 4, autoIndent: boolean = false, onChange: ((value: String) => void) | null = null, onSelectionChange: ((selections: SelectionSet) => void) | null = null, size: ControlSize = ControlSize.Md, disabled: boolean = false, readonly: boolean = false, invalid: boolean = false, ariaLabel: String = 'Text area', ariaDescription: String | null = null, style: Style | null = null) : #doc = new CodeDocument(
     value
@@ -204,6 +204,13 @@ export class TextArea extends View {
           this.#doc = new CodeDocument(nextVal);
           this.#text = this.#doc.text;
           this.#selections = this.#doc.selections;
+          if (nextVal.isEmpty) {
+            this.#scrollY = 0.0;
+            let node = this.hostNode();
+            if (node != null) {
+              node.setScroll(TEXT_AREA_SCROLL_BFS, 0.0, 0.0);
+            }
+          }
         }
       );
     }
@@ -423,6 +430,9 @@ export class TextArea extends View {
           TEXT_AREA_TEXT_BFS,
           focusOff
         )) {
+          if (rect.height <= 0.0) {
+            return;
+          }
           var nextY = this.#scrollY;
           let topPad: f32 = 4.0;
           let botPad: f32 = 6.0;
@@ -431,6 +441,9 @@ export class TextArea extends View {
           } else if (rect.y + rect.height
             > nextY + this.#viewportHeight - botPad) {
             nextY = rect.y + rect.height - this.#viewportHeight + botPad;
+          }
+          if (nextY < 0.0) {
+            nextY = 0.0;
           }
           if (nextY != this.#scrollY) {
             this.#scrollY = nextY;
@@ -618,7 +631,7 @@ export class TextArea extends View {
 
   build(): TemplateInstance {
     let effDisabled = this.#effectiveDisabled();
-    return @ui Box {
+    let inst = @ui Box {
       style: $(this.#outerStyle()),
       focusable: true,
       semantics: $(this.#semantics()),
@@ -703,5 +716,17 @@ export class TextArea extends View {
         }
       }
     };
+    inst.watchScroll(
+      TEXT_AREA_SCROLL_BFS,
+      (y, reach) => {
+        untrack(
+          () => {
+            this.#scrollY = y;
+            this.#scrollReachY = reach;
+          }
+        );
+      }
+    );
+    return inst;
   }
 }
