@@ -886,12 +886,38 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'loopWrites').verdict == Verdict.NotProved);
   });
 
-  test('what an array is made with by a constructor call is not known yet', async () => {
+  test('a new FixedArray has the length and the value it was made with', async () => {
     // `new FixedArray<i32>(n, 7)` is a call of the class's constructor,
-    // which has no clause. These clauses are true, and are not proved.
+    // known by its declaration: `super(__array_new(length, value))`.
     let verifier = await verified('arrays.zena');
-    isTrue(resultFor(verifier, 'madeWithLength').verdict == Verdict.NotProved);
-    isTrue(resultFor(verifier, 'madeWithFill').verdict == Verdict.NotProved);
+    isTrue(resultFor(verifier, 'madeWithLength').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'madeWithFill').verdict == Verdict.Proved);
+    // At an index that is not a constant, and for a reference.
+    isTrue(resultFor(verifier, 'filledAtAnyIndex').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'filledWithAReference').verdict == Verdict.Proved);
+    // It is new: an array the function was handed is another array.
+    isTrue(resultFor(verifier, 'newIsNotOld').verdict == Verdict.Proved);
+  });
+
+  test('an element assigned since the array was made is not the fill', async () => {
+    let verifier = await verified('arrays.zena');
+    isTrue(resultFor(verifier, 'filledThenAssigned').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'filledElsewhere').verdict == Verdict.Proved);
+    // Two false clauses, which a fill said of too much would prove: the
+    // value is another, and the element was assigned.
+    let another = resultFor(verifier, 'filledWithAnother');
+    isTrue(another.verdict == Verdict.NotProved);
+    isTrue(another.isExact);
+    let overwritten = resultFor(verifier, 'filledIsOverwritten');
+    isTrue(overwritten.verdict == Verdict.NotProved);
+    isTrue(overwritten.isExact);
+  });
+
+  test('a call that may write the elements forgets what a new array was made with', async () => {
+    // True, and not proved: which elements the callee writes is not
+    // kept.
+    let verifier = await verified('arrays.zena');
+    isTrue(resultFor(verifier, 'filledThenACall').verdict == Verdict.NotProved);
   });
 
   test("a class's rules of use, written as clauses, are checked at each call", async () => {

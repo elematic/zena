@@ -474,8 +474,18 @@ their operations are instructions: `array_len`, `array_get`,
 - **A new array is a new reference** (`#translateArrayAllocation`,
   `#madeNew`) with its length granted. A literal's elements are
   stored, or granted for an immutable type, which is sound because the
-  array is new. What `array_new` fills an array with is not said: the
-  solver has no array that holds one value everywhere.
+  array is new.
+- **"Every element is the value" is said one index at a time.** The
+  solver has no array that holds one value everywhere and no
+  quantifier. So an array made with one value is kept (`Fill`,
+  `#noteFill`): the array, the value, and the type's elements as they
+  were when it was made. Each later read of an element of that type,
+  at index `i`, grants that those elements held the value at the array
+  and `i` (`#grantFills`). A read of the new array then finds the
+  value under the stores made since, and a read of another array is
+  not touched. A callee's view shares its caller's list. Said of too
+  much, this proves the fixture's `filledWithAnother` or
+  `filledIsOverwritten`, which are false.
 - **A call forgets an array type's elements whole** when its callee's
   bound says it may write an element of an array of that type
   (`#mayWriteElements`): any array, or the ones handed over as some of
@@ -485,11 +495,16 @@ their operations are instructions: `array_len`, `array_get`,
 - **`#loopWrites` lists `array_set`, `array_copy` and
   `array_new_fixed`**, each of which changes `#heap`.
 - **`new FixedArray<T>(n, v)` is a call** of the class's constructor,
-  whose body is the `array_new`. A call is known by clauses, and the
-  constructor has none, so the result's length and elements are
-  unknown. Reading `super(__array_new(length, value))` from the
-  constructor's declaration, as `#constructed` reads a class's, is the
-  next step.
+  whose body is the `array_new`. It is known by the constructor's
+  declaration, `new(length, value) : super(__array_new(length, value))`
+  with no body (`arrayConstructorOf`, `#arrayConstructed`), as a
+  class's constructor is by its parameters and initializer list: the
+  result is new, has that length, and is a `Fill` of that value. The
+  callee's body is looked at for one thing, that the `__array_new` is
+  the compiler's and not a function of the program with that name
+  (`makesArrayAs`). An extension class is told from a class by
+  `ClassType.isExtension`: its constructor's function has a struct
+  too.
 
 ## How module variables are read
 
