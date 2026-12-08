@@ -530,4 +530,165 @@ export async function main() {
     });
     assert.match(p1Logs[1], /^Part 1: 16 \(.+\)$/);
   });
+
+  it('runs the Day 5 Rhythmic Factory Part 1 solution against the example', async () => {
+    const timerSource = `
+import {monotonic, Duration} from 'zena:time';
+import {div} from 'zena:math';
+
+export function formatDuration(d: Duration): String {
+  let ns = d as i64;
+  if (ns <= (0 as i64)) {
+    return '0 µs';
+  }
+  if (ns < (1000 as i64)) {
+    return \`\${ns} ns\`;
+  }
+  if (ns < (1000000 as i64)) {
+    let us = div(ns, 1000 as i64);
+    return \`\${us} µs\`;
+  }
+  let tenths = div(ns, 100000 as i64);
+  return \`\${div(tenths, 10 as i64)}.\${tenths % (10 as i64)} ms\`;
+}
+
+export function time<T>(fn: () => T): (T, String) {
+  let start = monotonic();
+  let result = fn();
+  let elapsed = monotonic() - start;
+  return (result, formatDuration(elapsed));
+}
+`;
+    const mainSource = `
+import {Set} from 'zena:collections';
+import {i64ToString, join, parseI64} from 'zena:core';
+import {readFile} from 'zena:fs';
+import {div} from 'zena:math';
+import {time} from './timer.zena';
+
+sealed class Button {
+  case Append(digits: i64, scale: i64)
+  case Mul(factor: i64)
+  case Div(divisor: i64)
+  case Replace(from: String, to: String)
+  case Oct
+  case Backspace
+}
+
+function parseNumber(text: String) {
+  if (let (true, value) = parseI64(text)) {
+    return value;
+  }
+  throw new Error(\`invalid integer: \${text}\`);
+}
+
+function parseButton(label: String): Button {
+  if (label == 'oct') {
+    return new Oct();
+  }
+  if (label == 'bksp') {
+    return new Backspace();
+  }
+  if (label.startsWith('*')) {
+    return new Mul(parseNumber(label[label.indexAfter(label.startIndex)..]));
+  }
+  if (label.startsWith('/')) {
+    return new Div(parseNumber(label[label.indexAfter(label.startIndex)..]));
+  }
+  let parts = label.split('->');
+  if (parts.length == 2) {
+    return new Replace(parts[0], parts[1]);
+  }
+  var scale: i64 = 1;
+  for (let _i in 0..label.utf8.length) {
+    scale *= 10;
+  }
+  return new Append(parseNumber(label), scale);
+}
+
+function parseButtons(input: String) {
+  return input
+    .split('[')
+    .filterMap(
+      (chunk) => {
+        if (let (true, close) = chunk.indexOf(']')) {
+          return (true, parseButton(chunk[..close].trim()));
+        }
+        return (false, _);
+      }
+    );
+}
+
+function toOctalDigits(value: i64) {
+  var n = value;
+  var result: i64 = 0;
+  var place: i64 = 1;
+  while (n > 0) {
+    result += (n & 7) * place;
+    place *= 10;
+    n = n >> 3;
+  }
+  return result;
+}
+
+function replaceDigits(value: i64, from: String, to: String) {
+  let text = i64ToString(value);
+  if (!text.contains(from)) {
+    return value;
+  }
+  return parseNumber(join(text.split(from), to));
+}
+
+function press(value: i64, button: Button) {
+  return match (button) {
+    case let Append {digits, scale}: value * scale + digits
+    case let Mul {factor}: value * factor
+    case let Div {divisor}: div(value, divisor)
+    case let Replace {from, to}: replaceDigits(value, from, to)
+    case Oct: toOctalDigits(value)
+    case Backspace: div(value, 10)
+  };
+}
+
+function part1(buttons: Array<Button>) {
+  let seen = new Set<i64>();
+  seen.add(0);
+  var frontier: Array<i64> = [0];
+
+  for (let _press in 0..3) {
+    let next = new Array<i64>();
+    for (let value in frontier) {
+      for (let button in buttons) {
+        let result = press(value, button);
+        if (seen.add(result)) {
+          next.push(result);
+        }
+      }
+    }
+    frontier = next;
+  }
+
+  var sum: i64 = 0;
+  for (let value in seen) {
+    sum += value;
+  }
+  return sum;
+}
+
+export async function main() {
+  let input = await readFile('input.txt');
+  let (buttons, parseTime) = time(() => parseButtons(input));
+  let (p1, t1) = time(() => part1(buttons));
+  console.log(\`Parse: \${parseTime}\`);
+  console.log(\`Part 1: \${p1} (\${t1})\`);
+}
+`;
+    const logs = await runPlaygroundSnippet(mainSource, {
+      'main.zena': mainSource,
+      'timer.zena': timerSource,
+      'input.txt': '[9] [*9] [/2] [1->9] [oct] [bksp]\n',
+    });
+    assert.match(logs[0], /^Parse: .+$/);
+    assert.match(logs[1], /^Part 1: 4268 \(.+\)$/);
+  });
 });
