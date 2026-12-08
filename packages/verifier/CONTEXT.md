@@ -444,6 +444,53 @@ and `#heap` holds each one's array where the walk has got to.
   fixture's `doubledValue` and `taggedCount` are false clauses that a
   wider rule would prove.
 
+## How arrays are read
+
+`FixedArray<T>` and `ImmutableArray<T>` are WebAssembly arrays, so
+their operations are instructions: `array_len`, `array_get`,
+`array_set`, and `array_new_fixed` for a literal.
+`test-files/arrays.zena` has a clause for each point below.
+
+- **A length is the element, at the array, of one array of lengths**
+  (`#lengthsArray`), an unknown for the whole body, as an immutable
+  field's array is: a length never changes. It is granted to be at
+  least zero as an `i32` (`#grantLength`), which rests on no array
+  having 2^31 elements (verifier.md, "What is trusted").
+- **The elements of an array type are one array from a key to an
+  element** (`#elementsSort`), and the key is the array's reference
+  above the index (`#elementKey`). The solver's arrays have one index,
+  so two are made one.
+- **An array type whose elements can be assigned has a place in the
+  heap** after the module variables (`#arrays`, `#elementSlotOf`), per
+  `WasmArray`: such a type has no subtype, so arrays of two types are
+  two arrays. An `array_set` replaces it by a `store`.
+- **An array type whose elements cannot be assigned shares one array
+  per element width** (`#immutableElementsOf`), which nothing stores
+  into and no call forgets.
+- **Past a read or a write the index is in bounds**
+  (`#pastElementAccess`): the instruction traps otherwise. The
+  comparison is unsigned, as WebAssembly's is, and with the length at
+  least zero it gives `i >= 0 && i < length`.
+- **A new array is a new reference** (`#translateArrayAllocation`,
+  `#madeNew`) with its length granted. A literal's elements are
+  stored, or granted for an immutable type, which is sound because the
+  array is new. What `array_new` fills an array with is not said: the
+  solver has no array that holds one value everywhere.
+- **A call forgets an array type's elements whole** when its callee's
+  bound says it may write an element of an array of that type
+  (`#mayWriteElements`): any array, or the ones handed over as some of
+  its parameters, whose types the arguments have. Which elements are
+  written is not kept, so there is nothing like `#writtenAt` here.
+  `array_copy` forgets its destination's type the same way.
+- **`#loopWrites` lists `array_set`, `array_copy` and
+  `array_new_fixed`**, each of which changes `#heap`.
+- **`new FixedArray<T>(n, v)` is a call** of the class's constructor,
+  whose body is the `array_new`. A call is known by clauses, and the
+  constructor has none, so the result's length and elements are
+  unknown. Reading `super(__array_new(length, value))` from the
+  constructor's declaration, as `#constructed` reads a class's, is the
+  next step.
+
 ## How module variables are read
 
 A module variable is a `WasmGlobal`, read by `global_get` and assigned

@@ -139,12 +139,13 @@ for (let result in verifier.results) {
 ## What it proves today
 
 An `ensures` clause, unmarked, `debug` or `static`, of a function whose
-body works on `i32` and `i64` values, on the fields of objects and on
-module variables: arithmetic, comparisons, bitwise operations, shifts,
-conversions between the two widths, `if`, `&&` and `||`, early returns,
-field reads and writes, reads of and assignments to module variables,
-and `===` and `!==` of references. The function's unmarked and `static`
-`requires` clauses are assumed.
+body works on `i32` and `i64` values, on the fields of objects, on
+module variables and on arrays: arithmetic, comparisons, bitwise
+operations, shifts, conversions between the two widths, `if`, `&&` and
+`||`, early returns, field reads and writes, reads of and assignments
+to module variables, an array's length and its elements, and `===` and
+`!==` of references. The function's unmarked and `static` `requires`
+clauses are assumed.
 
 A clause is proved for every argument at once, with arithmetic that
 wraps as the program's does. When it is not proved, the report gives
@@ -307,6 +308,20 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   grows: 'ensures (count > old(count))' is not proved. It fails when the function is called with count = 2147483647. Nothing the verifier knows rules that out.
   ```
 
+- **An array's element holds what was last assigned to it**, and its
+  length never changes. After `values[0] = n`, `values[0]` is `n` and
+  `values[1]` is what it was. Two arrays of one type may be one array,
+  as two objects may: after `values[0] = 5`, `others[0]` is known only
+  where `others` is known not to be `values`. An array literal holds
+  the values written, and has as many.
+  - An `ImmutableArray`'s elements never change, whatever is called.
+  - A `FixedArray`'s elements are forgotten by a call that may write an
+    element of an array of the same type, and by a loop that does.
+    Which elements a callee writes is not kept, so `setFirst(others)`
+    forgets `values[1]` too. An array of another element type is
+    another array, and is left alone.
+  - An element read or assignment that returned was in bounds:
+    after `values[i]`, `i >= 0 && i < values.length`.
 - **A record's fields are what it was made with**, and never change.
   After `let entry = {amount: n, count: 2}`, `entry.amount` is `n`.
   Two reads of a field of a record the function was handed are one
@@ -408,4 +423,12 @@ report says when that may be the case.
   reference the function has by then. It is not known to differ from
   one the function reads later out of a field, though that object is
   older too when the field was written before.
-- **Array elements, strings, floats.**
+- **What `new FixedArray<T>(length, value)` makes.** It is a call of
+  the class's constructor, which has no clause, so neither the new
+  array's length nor what it is filled with is known. An array literal
+  is known.
+- **An array's elements that are not `i32`, `i64` or references**: an
+  array of bytes, of floats.
+- **A `GrowableArray`'s elements**, which are in an array it holds in a
+  field.
+- **Strings, floats.**

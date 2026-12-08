@@ -831,6 +831,69 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'literalKeeps').verdict == Verdict.Proved);
   });
 
+  test("an array's length never changes, and a new array has the length it was made with", async () => {
+    let verifier = await verified('arrays.zena');
+    for (let skipped in verifier.skipped) {
+      throw new Error(`${skipped.functionName} was not read: ${skipped.reason}`);
+    }
+    isTrue(resultFor(verifier, 'lengthTwice').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'literalLength').verdict == Verdict.Proved);
+  });
+
+  test('an element holds what was last assigned to it', async () => {
+    let verifier = await verified('arrays.zena');
+    isTrue(resultFor(verifier, 'assigned').verdict == Verdict.Proved);
+    // Another element of the array is as it was.
+    isTrue(resultFor(verifier, 'otherElement').verdict == Verdict.Proved);
+    // An element that is a reference.
+    isTrue(resultFor(verifier, 'holdsWhatWasPut').verdict == Verdict.Proved);
+    // A literal's elements are the values written.
+    isTrue(resultFor(verifier, 'literal').verdict == Verdict.Proved);
+    // Two arrays of one type may be one array, and the report says so.
+    let other = resultFor(verifier, 'otherArray');
+    isTrue(other.verdict == Verdict.NotProved);
+    isTrue(other.describe().contains('values and others the same object'));
+  });
+
+  test('an element access that returned was in bounds', async () => {
+    let verifier = await verified('arrays.zena');
+    isTrue(resultFor(verifier, 'readInBounds').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'writeInBounds').verdict == Verdict.Proved);
+  });
+
+  test("an immutable array's elements are kept across any call", async () => {
+    let verifier = await verified('arrays.zena');
+    isTrue(resultFor(verifier, 'immutableTwice').verdict == Verdict.Proved);
+  });
+
+  test('a call forgets the elements of the array types it may write', async () => {
+    let verifier = await verified('arrays.zena');
+    isTrue(resultFor(verifier, 'callKeeps').verdict == Verdict.Proved);
+    // The callee writes an element of an array of the same type, which
+    // may be this array: the clause is false.
+    isTrue(resultFor(verifier, 'callWrites').verdict == Verdict.NotProved);
+    // An array of another type is another array.
+    isTrue(resultFor(verifier, 'callWritesAnotherType').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'callsAValue').verdict == Verdict.NotProved);
+    // What the callee ensures of an element is known after the call.
+    isTrue(resultFor(verifier, 'putFirst').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'readsACalleesClause').verdict == Verdict.Proved);
+  });
+
+  test('a loop forgets the elements it may write', async () => {
+    let verifier = await verified('arrays.zena');
+    isTrue(resultFor(verifier, 'loopKeeps').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'loopWrites').verdict == Verdict.NotProved);
+  });
+
+  test('what an array is made with by a constructor call is not known yet', async () => {
+    // `new FixedArray<i32>(n, 7)` is a call of the class's constructor,
+    // which has no clause. These clauses are true, and are not proved.
+    let verifier = await verified('arrays.zena');
+    isTrue(resultFor(verifier, 'madeWithLength').verdict == Verdict.NotProved);
+    isTrue(resultFor(verifier, 'madeWithFill').verdict == Verdict.NotProved);
+  });
+
   test("a class's rules of use, written as clauses, are checked at each call", async () => {
     let verifier = await verified('protocol.zena');
     for (let skipped in verifier.skipped) {
