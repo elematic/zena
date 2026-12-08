@@ -17,34 +17,44 @@ sealed class Button {
   case Backspace
 
   // Parse a single button label (the text inside `[...]`).
-  static parse(label: String): Button {
-    if (label == 'oct') {
-      return new Octal();
-    }
-    if (label == 'bksp') {
-      return new Backspace();
-    }
-    if (label.startsWith('*')) {
-      return new Multiply(
-        parseNumber(label[label.indexAfter(label.startIndex)..])
-      );
-    }
-    if (label.startsWith('/')) {
-      return new Divide(
-        parseNumber(label[label.indexAfter(label.startIndex)..])
-      );
-    }
-    let parts = label.split('->');
-    if (parts.length == 2) {
-      return new Replace(parts[0], parts[1]);
-    }
-    // Precompute 10^len(digits) so appending onto `value` is
-    // `value * scale + digits`, which also replaces 0 with `digits`.
-    var scale: i64 = 1;
-    for (let _digit in 0..label.utf8.length) {
-      scale *= 10;
-    }
-    return new Append(parseNumber(label), scale);
+  static parse(label: String): inline (true, Button) | inline (false, _) {
+    return match (label) {
+      case 'oct': (true, new Octal())
+      case 'bksp': (true, new Backspace())
+      case let text if text.startsWith('*'): {
+        let rest = text[text.indexAfter(text.startIndex)..];
+        if (let (true, factor) = parseI64(rest)) {
+          (true, new Multiply(factor));
+        } else {
+          (false, _);
+        };
+      }
+      case let text if text.startsWith('/'): {
+        let rest = text[text.indexAfter(text.startIndex)..];
+        if (let (true, divisor) = parseI64(rest)) {
+          (true, new Divide(divisor));
+        } else {
+          (false, _);
+        };
+      }
+      case let text if text.contains('->'): {
+        let parts = text.split('->');
+        if (parts.length == 2) {
+          (true, new Replace(parts[0], parts[1]));
+        } else {
+          (false, _);
+        };
+      }
+      case let text: {
+        // Precompute 10^len(digits) so appending onto `value` is
+        // `value * scale + digits`, which also replaces 0 with `digits`.
+        if (let (true, digits) = parseI64(text)) {
+          (true, new Append(digits, 10 ** (text.utf8.length as i64)));
+        } else {
+          (false, _);
+        };
+      }
+    };
   }
 
   // Apply this button press to the currently displayed microwave value.
@@ -60,13 +70,6 @@ sealed class Button {
   }
 }
 
-function parseNumber(text: String) {
-  if (let (true, value) = parseI64(text)) {
-    return value;
-  }
-  throw new Error(`invalid integer: ${text}`);
-}
-
 // Extract every `[...]` button label on the microwave regardless of spacing or
 // line breaks.
 function parseButtons(input: String) {
@@ -75,7 +78,7 @@ function parseButtons(input: String) {
     .filterMap(
       (chunk) => {
         if (let (true, close) = chunk.indexOf(']')) {
-          return (true, Button.parse(chunk[..close].trim()));
+          return Button.parse(chunk[..close].trim());
         }
         return (false, _);
       }
@@ -99,7 +102,7 @@ function toOctalDigits(value: i64) {
 // Implements `[A->B]`: replace all occurrences of `from` in the displayed
 // digits with `to`.
 function replaceDigits(value: i64, from: String, to: String) {
-  let text = i64ToString(value);
+  let text = toString(value);
   if (!text.contains(from)) {
     return value;
   }
