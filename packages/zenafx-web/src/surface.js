@@ -118,7 +118,7 @@ class WebGpuPresenter {
       this.#texHeight === height &&
       this.#texture
     ) {
-      return;
+      return false;
     }
     this.#texture?.destroy();
     this.#texture = this.#device.createTexture({
@@ -135,16 +135,35 @@ class WebGpuPresenter {
     });
     this.#texWidth = width;
     this.#texHeight = height;
+    return true;
   }
 
-  present(engine, width, height) {
-    this.#ensureTexture(width, height);
+  present(engine, width, height, damage = null, forceFull = false) {
+    const recreated = this.#ensureTexture(width, height);
+    if (!recreated && !forceFull && damage === null) {
+      return false;
+    }
     const bytes = engine.premulPixels();
+    let dx = 0;
+    let dy = 0;
+    let dw = width;
+    let dh = height;
+    if (!recreated && !forceFull && damage) {
+      dx = Math.max(0, Math.min(width, damage.x));
+      dy = Math.max(0, Math.min(height, damage.y));
+      dw = Math.max(0, Math.min(width - dx, damage.width));
+      dh = Math.max(0, Math.min(height - dy, damage.height));
+      if (dw === 0 || dh === 0) {
+        return false;
+      }
+    }
+    const bytesPerRow = width * 4;
+    const offset = (dy * width + dx) * 4;
     this.#device.queue.writeTexture(
-      {texture: this.#texture},
+      {texture: this.#texture, origin: {x: dx, y: dy, z: 0}},
       bytes,
-      {bytesPerRow: width * 4, rowsPerImage: height},
-      {width, height, depthOrArrayLayers: 1},
+      {offset, bytesPerRow, rowsPerImage: height},
+      {width: dw, height: dh, depthOrArrayLayers: 1},
     );
     const encoder = this.#device.createCommandEncoder();
     const pass = encoder.beginRenderPass({
@@ -162,6 +181,7 @@ class WebGpuPresenter {
     pass.draw(3);
     pass.end();
     this.#device.queue.submit([encoder.finish()]);
+    return true;
   }
 
   dispose() {
@@ -179,6 +199,8 @@ class WebGpuPresenter {
 class Canvas2dPresenter {
   #ctx;
   #imageData = null;
+  #lastWidth = 0;
+  #lastHeight = 0;
 
   constructor(canvas) {
     const ctx = canvas.getContext('2d', {alpha: false});
@@ -188,16 +210,46 @@ class Canvas2dPresenter {
     this.#ctx = ctx;
   }
 
-  present(engine, width, height) {
-    if (
-      !this.#imageData ||
-      this.#imageData.width !== width ||
-      this.#imageData.height !== height
-    ) {
-      this.#imageData = this.#ctx.createImageData(width, height);
+  present(engine, width, height, damage = null, forceFull = false) {
+    const resized = width !== this.#lastWidth || height !== this.#lastHeight;
+    const full = resized || forceFull;
+    if (!full && damage === null) {
+      return false;
     }
-    this.#imageData.data.set(engine.rgbaPixels());
-    this.#ctx.putImageData(this.#imageData, 0, 0);
+    const pixels = engine.rgbaPixels();
+    const canZeroCopy =
+      typeof ImageData === 'function' &&
+      (typeof SharedArrayBuffer === 'undefined' ||
+        !(pixels.buffer instanceof SharedArrayBuffer));
+    let img;
+    if (canZeroCopy) {
+      img = new ImageData(pixels, width, height);
+    } else {
+      if (
+        !this.#imageData ||
+        this.#imageData.width !== width ||
+        this.#imageData.height !== height
+      ) {
+        this.#imageData = this.#ctx.createImageData(width, height);
+      }
+      this.#imageData.data.set(pixels);
+      img = this.#imageData;
+    }
+    if (!full && damage) {
+      const dx = Math.max(0, Math.min(width, damage.x));
+      const dy = Math.max(0, Math.min(height, damage.y));
+      const dw = Math.max(0, Math.min(width - dx, damage.width));
+      const dh = Math.max(0, Math.min(height - dy, damage.height));
+      if (dw === 0 || dh === 0) {
+        return false;
+      }
+      this.#ctx.putImageData(img, 0, 0, dx, dy, dw, dh);
+    } else {
+      this.#ctx.putImageData(img, 0, 0);
+    }
+    this.#lastWidth = width;
+    this.#lastHeight = height;
+    return true;
   }
 
   dispose() {}
@@ -222,9 +274,15 @@ export class ZenaFxCanvasSurface {
   #rafId = 0;
   #frames = 0;
   #disposed = false;
+  #presentedOnce = false;
   #shownCursor = 'default';
   #resizeObserver = null;
   #abortController = new AbortController();
+  #ariaSyncDelayMs;
+  #ariaTimer = null;
+  #ariaPending = false;
+  #ariaForceDirty = true;
+  #lastAriaKey = '';
 
   constructor(canvas, engine, presenter, backendName, options = {}) {
     this.#canvas = canvas;
@@ -233,6 +291,10 @@ export class ZenaFxCanvasSurface {
     this.#backendName = backendName;
     this.#onFrame = options.onFrame ?? (() => {});
     this.#background = options.background ?? {r: 1, g: 1, b: 1, a: 1};
+    this.#ariaSyncDelayMs =
+      typeof options.ariaSyncDelayMs === 'number'
+        ? options.ariaSyncDelayMs
+        : 120;
 
     const doc = options.document ?? globalThis.document ?? null;
     if (options.aria !== false && (doc || options.ariaRoot)) {
@@ -241,24 +303,28 @@ export class ZenaFxCanvasSurface {
         root: options.ariaRoot,
         onClick: (nodeId) => {
           if (!this.#runner) return;
+          this.#ariaForceDirty = true;
           if (this.#runner.clickNode(nodeId)) {
             this.requestRedraw();
           }
         },
         onFocus: (nodeId) => {
           if (!this.#runner) return;
+          this.#ariaForceDirty = true;
           if (this.#runner.focusNode(nodeId)) {
             this.requestRedraw();
           }
         },
         onSetValue: (nodeId, value) => {
           if (!this.#runner) return;
+          this.#ariaForceDirty = true;
           if (this.#runner.setNodeValue(nodeId, value)) {
             this.requestRedraw();
           }
         },
         onScrollIntoView: (nodeId) => {
           if (!this.#runner) return;
+          this.#ariaForceDirty = true;
           if (this.#runner.scrollNodeIntoView(nodeId)) {
             this.requestRedraw();
           }
@@ -273,18 +339,21 @@ export class ZenaFxCanvasSurface {
   /**
    * Create a surface attached to `canvas`.
    *
+   * Defaults to WebGPU when available, falling back automatically to Canvas 2D.
+   * Pass `{backend: 'canvas2d'}` to force Canvas 2D.
+   *
    * Note: per the HTML Canvas spec, a `<canvas>` element permanently locks its
    * context type on the first `getContext()` call. Pass a freshly created
    * `<canvas>` element when switching between `'canvas2d'` and `'webgpu'`.
    *
    * @param {HTMLCanvasElement} canvas
    * @param {import('./engine-bridge.js').RenderEngine} engine
-   * @param {{backend?: 'canvas2d' | 'webgpu', onFrame?: (stats: any) => void, background?: {r: number, g: number, b: number, a: number}}} [options]
+   * @param {{backend?: 'canvas2d' | 'webgpu', onFrame?: (stats: any) => void, background?: {r: number, g: number, b: number, a: number}, ariaSyncDelayMs?: number}} [options]
    */
   static async create(canvas, engine, options = {}) {
     let presenter = null;
     let backendName = 'canvas2d';
-    if (options.backend === 'webgpu') {
+    if (options.backend !== 'canvas2d') {
       presenter = await WebGpuPresenter.create(canvas);
       if (presenter) {
         backendName = 'webgpu';
@@ -325,6 +394,10 @@ export class ZenaFxCanvasSurface {
    * @param {ConstructorParameters<typeof ZenaFxComponentRunner>[1]} [runnerOptions]
    */
   async loadComponent(componentBytes, runnerOptions = {}) {
+    this.#clearAriaTimer();
+    this.#ariaForceDirty = true;
+    this.#lastAriaKey = '';
+    this.#presentedOnce = false;
     this.#runner?.dispose();
     this.#syncCanvasSize();
     let memoryClipboard = null;
@@ -395,6 +468,8 @@ export class ZenaFxCanvasSurface {
    * @param {string} [message]
    */
   loadHelloDemo(message) {
+    this.#clearAriaTimer();
+    this.#presentedOnce = false;
     this.#runner?.dispose();
     this.#runner = null;
     this.#syncCanvasSize();
@@ -420,9 +495,11 @@ export class ZenaFxCanvasSurface {
     const logicalH = Math.max(1, Math.round(rect.height));
     const physW = Math.max(1, Math.round(logicalW * dpr));
     const physH = Math.max(1, Math.round(logicalH * dpr));
+    let resized = false;
     if (this.#canvas.width !== physW || this.#canvas.height !== physH) {
       this.#canvas.width = physW;
       this.#canvas.height = physH;
+      resized = true;
     }
     this.#engine.setScale(dpr);
     return {
@@ -431,20 +508,36 @@ export class ZenaFxCanvasSurface {
       physWidth: physW,
       physHeight: physH,
       scale: dpr,
+      resized,
     };
   }
 
   #renderFrame() {
     if (this.#disposed) return;
-    const {width, height, physWidth, physHeight, scale} =
+    const {width, height, physWidth, physHeight, scale, resized} =
       this.#syncCanvasSize();
     const t0 = performance.now();
     const result = this.#runner
       ? this.#runner.frame(width, height, this.#background)
       : this.#engine.drawFrame(width, height, this.#background);
-    this.#presenter.present(this.#engine, physWidth, physHeight);
+    const damage = this.#engine.damageRect();
+    const forceFull = resized || !this.#presentedOnce;
+    const presented = this.#presenter.present(
+      this.#engine,
+      physWidth,
+      physHeight,
+      damage,
+      forceFull,
+    );
+    if (presented) {
+      this.#presentedOnce = true;
+    }
     this.#syncCursor();
-    this.#syncAria(1);
+    const solves = this.#engine.solves();
+    const nodes = this.#engine.nodeCount();
+    const guestEntries = this.#runner?.guestEntries ?? 0;
+    const eventsDelivered = this.#runner?.eventsDelivered ?? 0;
+    this.#scheduleAriaSync(solves, nodes, guestEntries, eventsDelivered);
     const elapsedMs = performance.now() - t0;
     this.#frames += 1;
 
@@ -454,10 +547,11 @@ export class ZenaFxCanvasSurface {
       height: result.height,
       scale,
       commandCount: result.commandCount,
-      solves: this.#engine.solves(),
-      nodes: this.#engine.nodeCount(),
-      guestEntries: this.#runner?.guestEntries ?? 0,
-      eventsDelivered: this.#runner?.eventsDelivered ?? 0,
+      solves,
+      nodes,
+      guestEntries,
+      eventsDelivered,
+      presented,
       frameTimeMs: elapsedMs,
       backend: this.#backendName,
     });
@@ -484,6 +578,52 @@ export class ZenaFxCanvasSurface {
       if (this.#canvas.style) {
         this.#canvas.style.cursor = next;
       }
+    }
+  }
+
+  #clearAriaTimer() {
+    if (this.#ariaTimer !== null) {
+      clearTimeout(this.#ariaTimer);
+      this.#ariaTimer = null;
+    }
+    this.#ariaPending = false;
+  }
+
+  #scheduleAriaSync(solves, nodes, guestEntries, eventsDelivered) {
+    if (!this.#aria || !this.#runner) return;
+    const key = `${solves}:${nodes}:${guestEntries}:${eventsDelivered}`;
+    if (!this.#ariaForceDirty && key === this.#lastAriaKey) {
+      return;
+    }
+    this.#lastAriaKey = key;
+    this.#ariaForceDirty = false;
+    if (this.#ariaSyncDelayMs <= 0) {
+      this.#syncAria(1);
+      return;
+    }
+    this.#ariaPending = true;
+    if (this.#ariaTimer !== null) {
+      clearTimeout(this.#ariaTimer);
+    }
+    this.#ariaTimer = setTimeout(() => {
+      this.#ariaTimer = null;
+      this.#ariaPending = false;
+      if (!this.#disposed) {
+        this.#syncAria(1);
+      }
+    }, this.#ariaSyncDelayMs);
+  }
+
+  /**
+   * Immediately run any pending debounced ARIA mirror synchronization.
+   */
+  flushAria() {
+    if (!this.#aria || !this.#runner || this.#disposed) return;
+    const wasPending = this.#ariaPending || this.#ariaForceDirty;
+    this.#clearAriaTimer();
+    this.#ariaForceDirty = false;
+    if (wasPending) {
+      this.#syncAria(1);
     }
   }
 
@@ -739,6 +879,7 @@ export class ZenaFxCanvasSurface {
       const dirty = this.#runner.key(ev, {skipClipboardPaste});
       this.#syncCursor();
       if (dirty) {
+        this.#ariaForceDirty = true;
         this.requestRedraw();
       }
     };
@@ -790,6 +931,7 @@ export class ZenaFxCanvasSurface {
       cancelAnimationFrame(this.#rafId);
       this.#rafId = 0;
     }
+    this.#clearAriaTimer();
     this.#abortController.abort();
     this.#resizeObserver?.disconnect();
     this.#aria?.dispose();

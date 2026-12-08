@@ -527,8 +527,27 @@ export class RenderEngine {
 
   premulPixels() {
     const ptr = this.#exports.engine_premul_ptr(this.#handle);
-    const len = this.#exports.engine_rgba_len(this.#handle);
+    const len = this.#exports.engine_premul_len(this.#handle);
     return new Uint8Array(this.#memory.buffer, ptr, len);
+  }
+
+  /**
+   * Physical-pixel bounding box modified by the most recent `drawFrame`, or
+   * `null` on a clean cache hit (no pixels changed).
+   * @returns {{x: number, y: number, width: number, height: number} | null}
+   */
+  damageRect() {
+    const width = this.#exports.engine_damage_w(this.#handle) >>> 0;
+    const height = this.#exports.engine_damage_h(this.#handle) >>> 0;
+    if (width === 0 || height === 0) {
+      return null;
+    }
+    return {
+      x: this.#exports.engine_damage_x(this.#handle) >>> 0,
+      y: this.#exports.engine_damage_y(this.#handle) >>> 0,
+      width,
+      height,
+    };
   }
 
   inspectFrame() {
