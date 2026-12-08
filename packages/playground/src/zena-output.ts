@@ -11,6 +11,7 @@ import '@radica/ui/components/tab-panel/tab-panel.js';
 import '@radica/bootstrap-icons/icons/gear.svg.js';
 import {PlaygroundConnectedElement} from './connected-element.js';
 import type {OptLevel} from './types.js';
+import {formatByteSize, formatCompileTime} from './util.js';
 
 export const OPT_LEVEL_OPTIONS: ReadonlyArray<{
   value: OptLevel;
@@ -40,7 +41,7 @@ export class ZenaOutput extends PlaygroundConnectedElement {
   static override styles = css`
     :host {
       display: grid;
-      grid-template-rows: min-content 1fr;
+      grid-template-rows: min-content 1fr min-content;
       min-width: 280px;
       min-height: 120px;
       height: 100%;
@@ -199,8 +200,44 @@ export class ZenaOutput extends PlaygroundConnectedElement {
         -apple-system,
         sans-serif
       );
-      font-size: 0.78rem;
+      font-size: 0.72rem;
       color: var(--rad-neutral-text-muted, #94a3b8);
+    }
+
+    .output-footer {
+      grid-row: 3;
+      padding: 0 12px;
+      height: 24px;
+      min-height: 24px;
+      background: var(--rad-surface-chrome);
+      border-top: 1px solid var(--rad-neutral-stroke-faint);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      box-sizing: border-box;
+      font-family: var(
+        --rad-font-family-mono,
+        'JetBrains Mono',
+        'Fira Code',
+        Consolas,
+        monospace
+      );
+      font-size: 0.72rem;
+      color: var(--rad-neutral-text-muted, #94a3b8);
+    }
+
+    .build-stats {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .build-stats-sep {
+      opacity: 0.5;
     }
 
     .dot {
@@ -459,6 +496,7 @@ export class ZenaOutput extends PlaygroundConnectedElement {
     ).length;
     const status = project?.status ?? 'loading';
     const optLevel: OptLevel = project?.optLevel ?? 1;
+    const stats = project?.lastCompileStats;
     const shortcutLabel = this.isMac ? '⌘↵' : 'Ctrl+Enter';
     const hasPreview = this.preview || this.zenafx || this.server;
     const hasModeTabs = hasPreview || this.terminal;
@@ -575,29 +613,6 @@ export class ZenaOutput extends PlaygroundConnectedElement {
                 </div>
 
                 <div class="header-controls">
-                  <div class="status-indicator">
-                    <span
-                      class="dot ${
-                        status === 'ready'
-                          ? 'dot-ready'
-                          : status === 'checking'
-                            ? 'dot-checking'
-                            : 'dot-error'
-                      }"
-                    ></span>
-                    <span>
-                      ${
-                        status === 'loading'
-                          ? 'Loading...'
-                          : status === 'checking'
-                            ? 'Checking...'
-                            : status === 'error'
-                              ? 'Error'
-                              : 'Ready'
-                      }
-                    </span>
-                  </div>
-
                   <rad-button
                     size="small"
                     variant="success"
@@ -703,6 +718,55 @@ export class ZenaOutput extends PlaygroundConnectedElement {
           ?hidden=${!showConsolePane}
         ></zena-console>
       </div>
+
+      ${
+        !this.hideHeader
+          ? html`
+              <div class="output-footer">
+                <div class="status-indicator">
+                  <span
+                    class="dot ${
+                      status === 'ready'
+                        ? 'dot-ready'
+                        : status === 'checking'
+                          ? 'dot-checking'
+                          : 'dot-error'
+                    }"
+                  ></span>
+                  <span>
+                    ${
+                      status === 'loading'
+                        ? 'Loading...'
+                        : status === 'checking'
+                          ? 'Checking...'
+                          : status === 'error'
+                            ? 'Error'
+                            : 'Ready'
+                    }
+                  </span>
+                </div>
+
+                <div class="build-stats">
+                  <span>-O${stats?.optLevel ?? optLevel}</span>
+                  ${
+                    stats
+                      ? html`
+                          <span class="build-stats-sep">·</span>
+                          <span title="Compile time"
+                            >${formatCompileTime(stats.compileTimeMs)}</span
+                          >
+                          <span class="build-stats-sep">·</span>
+                          <span title="Compiled Wasm module size"
+                            >${formatByteSize(stats.wasmBytes)}</span
+                          >
+                        `
+                      : nothing
+                  }
+                </div>
+              </div>
+            `
+          : nothing
+      }
     `;
   }
 }

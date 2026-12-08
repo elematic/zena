@@ -1,6 +1,7 @@
 import {suite, test} from 'node:test';
 import assert from 'node:assert';
 import {ZenaProject} from '../lib/zena-project.js';
+import {formatByteSize, formatCompileTime} from '../lib/util.js';
 
 suite('ZenaProject file management', () => {
   test('initializes with default file if none provided', () => {
@@ -230,5 +231,52 @@ suite('ZenaProject file management', () => {
     );
     assert.ok(checkMessage);
     assert.strictEqual(checkMessage.optLevel, 2);
+  });
+
+  test('tracks lastCompileStats from worker responses and formats status values', () => {
+    const project = new ZenaProject();
+    project.files = {'main.zena': 'export function main(): i32 { return 1; }'};
+    assert.strictEqual(project.lastCompileStats, undefined);
+
+    let statusEvents = 0;
+    project.addEventListener('status-changed', () => {
+      statusEvents += 1;
+    });
+
+    (project as any).handleWorkerResponse({
+      type: 'compile-stats',
+      stats: {optLevel: 2, compileTimeMs: 42.3, wasmBytes: 22400},
+    });
+    assert.deepStrictEqual(project.lastCompileStats, {
+      optLevel: 2,
+      compileTimeMs: 42.3,
+      wasmBytes: 22400,
+    });
+    assert.strictEqual(statusEvents, 1);
+
+    // Switching files clears stale build stats
+    project.files = {'main.zena': 'export function main(): i32 { return 2; }'};
+    assert.strictEqual(project.lastCompileStats, undefined);
+
+    // Compile response also records compileStats
+    (project as any).handleWorkerResponse({
+      type: 'compile',
+      id: 999,
+      wasm: new Uint8Array(1024),
+      diagnostics: [],
+      compileStats: {optLevel: 1, compileTimeMs: 18.4, wasmBytes: 1024},
+    });
+    assert.deepStrictEqual(project.lastCompileStats, {
+      optLevel: 1,
+      compileTimeMs: 18.4,
+      wasmBytes: 1024,
+    });
+
+    assert.strictEqual(formatCompileTime(4.26), '4.3 ms');
+    assert.strictEqual(formatCompileTime(42.3), '42 ms');
+    assert.strictEqual(formatCompileTime(1250), '1.25 s');
+    assert.strictEqual(formatByteSize(512), '512 B');
+    assert.strictEqual(formatByteSize(22426), '21.9 KB');
+    assert.strictEqual(formatByteSize(1572864), '1.50 MB');
   });
 });

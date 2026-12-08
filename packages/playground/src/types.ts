@@ -129,11 +129,23 @@ export interface CompletionsResponse {
   completions: CompletionItem[];
 }
 
+export interface CompileStats {
+  optLevel: OptLevel;
+  compileTimeMs: number;
+  wasmBytes: number;
+}
+
+export interface CompileStatsResponse {
+  type: 'compile-stats';
+  stats: CompileStats;
+}
+
 export interface CompileResponse {
   type: 'compile';
   id: number;
   wasm: Uint8Array<ArrayBuffer> | null;
   diagnostics: Diagnostic[];
+  compileStats?: CompileStats;
 }
 
 export interface FormatResponse {
@@ -156,6 +168,7 @@ export type WorkerResponse =
   | HoverResponse
   | CompletionsResponse
   | CompileResponse
+  | CompileStatsResponse
   | FormatResponse
   | ErrorResponse;
 

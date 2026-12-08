@@ -41,3 +41,25 @@ export function unindent(text: string): string {
 
   return lines.join('\n');
 }
+
+/** Formats a compile duration in milliseconds for the playground status bar. */
+export function formatCompileTime(ms: number): string {
+  if (ms < 10) {
+    return `${ms.toFixed(1)} ms`;
+  }
+  if (ms < 1000) {
+    return `${Math.round(ms)} ms`;
+  }
+  return `${(ms / 1000).toFixed(2)} s`;
+}
+
+/** Formats a compiled Wasm module size in bytes for the playground status bar. */
+export function formatByteSize(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}

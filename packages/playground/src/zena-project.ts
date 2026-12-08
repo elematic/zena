@@ -2,6 +2,7 @@ import {LitElement, html, css, type PropertyValues} from 'lit';
 import {customElement, property, state} from 'lit/decorators.js';
 import {compilerWasmUrl} from '@zena-lang/compiler';
 import type {
+  CompileStats,
   CompletionItem,
   ConsoleEntry,
   ConsoleLevel,
@@ -216,6 +217,10 @@ export class ZenaProject extends LitElement {
   @state()
   diagnostics: Diagnostic[] = [];
 
+  /** Compile time and output size from the most recent successful compile. */
+  @state()
+  lastCompileStats?: CompileStats;
+
   /** Console log entries accumulated from runs. */
   @state()
   consoleLogs: ConsoleEntry[] = [];
@@ -313,6 +318,7 @@ export class ZenaProject extends LitElement {
     super.updated(changedProperties);
     if (changedProperties.has('optLevel')) {
       this.compiledWasmCache.clear();
+      this.lastCompileStats = undefined;
       this.#dispatchStatusChanged();
     }
     if (changedProperties.has('allowUnusedVariables')) {
@@ -350,6 +356,7 @@ export class ZenaProject extends LitElement {
       this._files.map((file) => [file.name, file.content]),
     );
     this.compiledWasmCache.clear();
+    this.lastCompileStats = undefined;
 
     if (this._files.length > 0) {
       const selectedFile = this._files.find((f) => f.selected)?.name;
@@ -521,6 +528,7 @@ export class ZenaProject extends LitElement {
       this._files.map((file) => [file.name, file.content]),
     );
     this.compiledWasmCache.clear();
+    this.lastCompileStats = undefined;
 
     if (explicitSelected) {
       this.activeFile = explicitSelected;
@@ -582,7 +590,7 @@ export class ZenaProject extends LitElement {
       );
 
       this.worker.onmessage = (e: MessageEvent<WorkerResponse>) =>
-        this.#handleWorkerResponse(e.data);
+        this.handleWorkerResponse(e.data);
 
       this.worker.onerror = (err) => {
         this.status = 'error';
@@ -617,7 +625,7 @@ export class ZenaProject extends LitElement {
     }
   }
 
-  #handleWorkerResponse(res: WorkerResponse) {
+  private handleWorkerResponse(res: WorkerResponse) {
     switch (res.type) {
       case 'ready':
         this.status = 'ready';
@@ -658,6 +666,9 @@ export class ZenaProject extends LitElement {
           ? 'error'
           : 'ready';
         this.diagnostics = res.diagnostics;
+        if (res.compileStats) {
+          this.lastCompileStats = res.compileStats;
+        }
         this.#dispatchStatusChanged();
         this.dispatchEvent(
           new CustomEvent('diagnostics-changed', {
@@ -668,6 +679,10 @@ export class ZenaProject extends LitElement {
         );
         this.pendingCompiles.get(res.id)?.(res.wasm);
         this.pendingCompiles.delete(res.id);
+        break;
+      case 'compile-stats':
+        this.lastCompileStats = res.stats;
+        this.#dispatchStatusChanged();
         break;
       case 'format':
         this.pendingFormats.get(res.id)?.(res.formatted);
