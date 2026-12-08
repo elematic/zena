@@ -1,0 +1,90 @@
+// Advent of Code 2026 — Day 3: Foggy Forest (Part 1 & 2 Solution)
+// https://adventofcode.com/2026/day/3
+import {readFile} from 'zena:fs';
+import {min} from 'zena:math';
+import {time} from './timer.zena';
+
+final class Grid {
+  rows: i32;
+  cols: i32;
+  #trees: FixedArray<boolean>;
+
+  new(this.rows, this.cols, this.#trees) {}
+
+  hasTree(r: i32, c: i32): boolean {
+    return this.#trees[r * this.cols + c];
+  }
+}
+
+function parseGrid(input: String) {
+  let lines = input.trim().split('\n');
+  let rows = lines.length;
+  let cols = if (rows > 0) lines[0].trim().utf16.length else 0;
+  let trees = new Array.fixed(rows * cols, false);
+  let treeChar = '#'.utf16[0];
+  for (let r in 0..rows) {
+    let units = lines[r].trim().utf16;
+    let offset = r * cols;
+    for (let c in 0..cols) {
+      trees[offset + c] = units[c] == treeChar;
+    }
+  }
+  return new Grid(rows, cols, trees);
+}
+
+function part1(grid: Grid) {
+  var count = 0;
+  for (let r in 0..grid.rows) {
+    for (let c in 0..grid.cols) {
+      if (!grid.hasTree(r, c)) {
+        continue;
+      }
+      // Largest grid-aligned square with top-left corner at (r, c).
+      let maxSize = min(grid.rows - 1 - r, grid.cols - 1 - c);
+      for (let s in 1..maxSize + 1) {
+        if (grid.hasTree(r, c + s)
+          && grid.hasTree(r + s, c)
+          && grid.hasTree(r + s, c + s)) {
+          count += 1;
+        }
+      }
+    }
+  }
+  return count;
+}
+
+function part2(grid: Grid) {
+  var count = 0;
+  // Every square has a unique top-most (left-most on tie) corner (r, c) and
+  // clockwise edge vector (dr, dc) with dr >= 0 and dc > 0.
+  for (let r in 0..grid.rows) {
+    for (let c in 0..grid.cols) {
+      if (!grid.hasTree(r, c)) {
+        continue;
+      }
+      // Keep all four corners in bounds: c - dr >= 0 and r + dr + dc < rows.
+      let maxDr = min(c, grid.rows - 2 - r);
+      for (let dr in 0..maxDr + 1) {
+        let maxDc = min(grid.cols - 1 - c, grid.rows - 1 - r - dr);
+        for (let dc in 1..maxDc + 1) {
+          if (grid.hasTree(r + dr, c + dc)
+            && grid.hasTree(r + dr + dc, c + dc - dr)
+            && grid.hasTree(r + dc, c - dr)) {
+            count += 1;
+          }
+        }
+      }
+    }
+  }
+  return count;
+}
+
+export async function main() {
+  let input = await readFile('input.txt');
+  let (grid, parseTime) = time(() => parseGrid(input));
+  let (p1, t1) = time(() => part1(grid));
+  let (p2, t2) = time(() => part2(grid));
+  console.log(`Parse: ${parseTime}`);
+  console.log(`Part 1: ${p1} (${t1})`);
+  console.log(`Part 2: ${p2} (${t2})`);
+}

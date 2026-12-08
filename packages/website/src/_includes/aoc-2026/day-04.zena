@@ -1,0 +1,80 @@
+// Advent of Code 2026 — Day 4: Perilous Pier (Part 1 & 2 Solution)
+// https://adventofcode.com/2026/day/4
+import {join} from 'zena:core';
+import {readFile} from 'zena:fs';
+import {min} from 'zena:math';
+import {time} from './timer.zena';
+
+let wildcard = '?'.utf8[0];
+
+// A repeating sequence of length `period` reproduces `bytes` iff every
+// residue class `offset, offset + period, ...` agrees on a single color
+// (ignoring `?` wildcards). Offsets >= len - period occur only once.
+function fitsPeriod(bytes: StringUtf8View, period: i32) {
+  let len = bytes.length;
+  let limit = min(period, len - period);
+  for (let offset in 0..limit) {
+    // 0 = no known color seen in this residue class yet (ASCII letters are non-zero).
+    var color: u8 = 0;
+    for (var i = offset; i < len; i += period) {
+      let byte = bytes[i];
+      if (byte == wildcard) {
+        continue;
+      }
+      if (color == 0) {
+        color = byte;
+      } else if (byte != color) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Find the shortest repeating instruction sequence matching all known colors
+// in `barcode`. Period `len` always fits because no offset repeats.
+function minInstructions(barcode: String) {
+  let bytes = barcode.utf8;
+  let len = bytes.length;
+  for (let period in 1..len) {
+    if (fitsPeriod(bytes, period)) {
+      return period;
+    }
+  }
+  return len;
+}
+
+// Split lines, trim whitespace, and drop blank lines in a single pass.
+function parseBarcodes(input: String) {
+  return input
+    .split('\n')
+    .filterMap(
+      (line) => {
+        let trimmed = line.trim();
+        return (!trimmed.isEmpty, trimmed);
+      }
+    );
+}
+
+function part1(barcodes: GrowableArray<String>) {
+  var total = 0;
+  for (let barcode in barcodes) {
+    total += minInstructions(barcode);
+  }
+  return total;
+}
+
+// Part 2 joins all lines into one barcode and reuses the same period check.
+function part2(barcodes: GrowableArray<String>) {
+  return minInstructions(join(barcodes));
+}
+
+export async function main() {
+  let input = await readFile('input.txt');
+  let (barcodes, parseTime) = time(() => parseBarcodes(input));
+  let (p1, t1) = time(() => part1(barcodes));
+  let (p2, t2) = time(() => part2(barcodes));
+  console.log(`Parse: ${parseTime}`);
+  console.log(`Part 1: ${p1} (${t1})`);
+  console.log(`Part 2: ${p2} (${t2})`);
+}
