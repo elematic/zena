@@ -90,7 +90,7 @@ export final class Specializer implements SpecializerInterface {
   refreshErasedFieldTypes(): void {
     for (let bake in this.#erasedFieldBakes) {
       let valType = typeToValType(this.pass.wasm, bake.fieldType);
-      if (valType is ValTypeRef) {
+      if (!(valType is ValTypeStructRef)) {
         bake.field.type = valType;
       }
     }
@@ -2211,12 +2211,13 @@ export final class Specializer implements SpecializerInterface {
           true
         };
         let wf = new WasmField(fName, valType, fieldIsMutable);
-        // `structref` for a class-typed field means the class had no
-        // registration yet — discovery may still produce one, and then
+        // `structref` means the field's class or interface type (including
+        // nullable unions like `HashMap<K, V> | null` and type aliases) had
+        // no registration yet — discovery may still produce one, and then
         // its method signatures would be precise while this field is
         // erased. Remember the bake so it can be re-resolved once
         // discovery settles.
-        if (valType is ValTypeStructRef && resolvedType is ClassType) {
+        if (valType is ValTypeStructRef) {
           this.#erasedFieldBakes.push(new ErasedFieldBake(wf, resolvedType));
         }
         fields.push(wf);
