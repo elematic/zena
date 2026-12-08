@@ -2268,6 +2268,25 @@ function exitClassBodyScope(ctx: CheckerContext, prevBodyThis: Type | null) {
 }
 
 /**
+ * Whether a class's method of type `candidate` implements an
+ * interface's method of type `expected`: it can be used as one, and
+ * takes as many parameters. A function value with fewer parameters can
+ * stand in for one with more, since its caller's extra arguments are
+ * dropped where the value is made. A method fills a vtable slot, whose
+ * callers pass every argument, and lowering has no trampoline that
+ * drops one (#1591).
+ */
+function implementsSignature(ctx: CheckerContext, candidate: Type, expected: Type): boolean {
+  if (
+    candidate is FunctionType && expected is FunctionType &&
+    candidate.parameters.length != expected.parameters.length
+  ) {
+    return false;
+  }
+  return isAssignableTo(ctx, candidate, expected);
+}
+
+/**
  * Reports a class that implements an interface's method with a method
  * it inherits, when the interface's method makes a promise the
  * inherited one was never held to: contract clauses, or `readonly`.
@@ -2364,7 +2383,7 @@ function checkInterfaceConformance(
         let classSignatures = functionSignatures(classMethod);
         let expectedSignatures = functionSignatures(expectedMethodType);
         for (let expected in expectedSignatures) {
-          if (classSignatures.some((candidate) => isAssignableTo(ctx, candidate, expected))) {
+          if (classSignatures.some((candidate) => implementsSignature(ctx, candidate, expected))) {
             continue;
           }
           let method = `Class '${className}' incorrectly implements interface '${ifaceType.name}': Method '${displayMemberName(methodName)}'`;
@@ -3525,8 +3544,7 @@ function readOnlyPromiseOf(
  * arguments. The method takes the place of each signature with as many
  * parameters that it has the parameters of, or can be used as, which is
  * what makes a class implement an interface's method
- * (`checkInterfaceImplementation`). That check also accepts a method
- * with fewer parameters, which no vtable slot can hold (#1591).
+ * (`implementsSignature`).
  *
  * Null when the member has one signature, and when the method matches
  * none of its overloads, which a class that does not implement the

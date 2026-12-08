@@ -1,15 +1,39 @@
 // @mode: check
-// A method with fewer parameters than the interface's is accepted as
-// implementing it, and lowering then has no trampoline for the slot
-// (#1591). The error below is the one the checker should report.
+// A method implements an interface's method when it takes the
+// interface's parameters. One with fewer does not: a function value
+// with fewer parameters can stand in for one with more, and a vtable
+// slot cannot hold it (#1591).
 
 interface Scale {
   at(index: i32, reset: boolean): i32;
 }
 
-// @missing-error: Class 'Fewer' incorrectly implements interface 'Scale'
+// @error: Class 'Fewer' incorrectly implements interface 'Scale': Method 'at' is type '(index: i32) => i32' but expected '(i32, boolean) => i32'.
 class Fewer implements Scale {
   at(index: i32): i32 {
     return index;
   }
+}
+
+// One method does not stand for two signatures either.
+interface Dial {
+  turn(steps: i32): i32;
+
+  turn(steps: i32, fast: boolean): i32;
+}
+
+// @error: Class 'OnlyOne' incorrectly implements interface 'Dial': Method 'turn' has no overload of type '(i32, boolean) => i32'.
+class OnlyOne implements Dial {
+  turn(steps: i32): i32 {
+    return steps;
+  }
+}
+
+// A function value with fewer parameters is still one with more.
+function apply(action: (index: i32, reset: boolean) => i32): i32 {
+  return action(1, true);
+}
+
+export function main(): i32 {
+  return apply((index) => index);
 }
