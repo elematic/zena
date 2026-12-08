@@ -38,6 +38,7 @@ export {
 
 export {default as STDLIB_FILES} from './stdlib-data.json' with {type: 'json'};
 export type {
+  CompileStats,
   CompletionItem,
   ConsoleEntry,
   ConsoleLevel,

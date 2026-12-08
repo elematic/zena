@@ -17,6 +17,7 @@ import {
 import stdlibFiles from '../stdlib-data.json' with {type: 'json'};
 import type {
   ConsoleLevel,
+  OptLevel,
   WorkerRequest,
   WorkerResponse,
   InitRequest,
@@ -249,6 +250,8 @@ function compile(request: CompileRequest): void {
     const hasErrors = all.some((d) => d.severity === 'error');
     const isComponent =
       request.target === 'component' || request.target === 'zena-component';
+    const optLevel: OptLevel = request.optLevel ?? 1;
+    const start = performance.now();
     const wasm = hasErrors
       ? null
       : isComponent
@@ -256,17 +259,21 @@ function compile(request: CompileRequest): void {
             target: request.target,
             witSource: request.witSource,
             worldName: request.worldName,
-            optLevel: request.optLevel,
+            optLevel,
           })
         : await service.compileToWasm(request.path, request.source, {
             target: request.target,
-            optLevel: request.optLevel,
+            optLevel,
           });
+    const compileTimeMs = performance.now() - start;
     post({
       type: 'compile',
       id: request.id,
       wasm,
       diagnostics: filtered,
+      compileStats: wasm
+        ? {optLevel, compileTimeMs, wasmBytes: wasm.byteLength}
+        : undefined,
     });
   });
 }
@@ -309,13 +316,19 @@ async function runProgram(
   path: string,
   source: string,
   files?: Record<string, string>,
-  optLevel?: number,
+  optLevel: OptLevel = 1,
 ): Promise<void> {
+  const start = performance.now();
   const bytes = await service.compileToWasm(path, source, {optLevel});
+  const compileTimeMs = performance.now() - start;
   if (!bytes) {
     sendLog('error', 'The program failed to compile.');
     return;
   }
+  post({
+    type: 'compile-stats',
+    stats: {optLevel, compileTimeMs, wasmBytes: bytes.byteLength},
+  });
 
   let programExports: WebAssembly.Exports | undefined;
   let readString: ((strRef: unknown, length: number) => string) | undefined;
