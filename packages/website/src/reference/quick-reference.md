@@ -2151,6 +2151,10 @@ interface Seq {
 }
 ```
 
+`readonly` and contract clauses belong to the signature they are written on: a
+method takes on those of the signature it implements or overrides, and nothing
+of the name's other signatures.
+
 ## Mixins
 
 Mixins provide reusable chunks of functionality that can be composed into

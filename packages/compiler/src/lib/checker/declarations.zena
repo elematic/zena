@@ -908,7 +908,12 @@ export function checkInterfaceDeclaration(ctx: CheckerContext, id: InterfaceDecl
           retType = resolveTypeAnnotation(ctx, returnType, true);
         }
         let methodName = getMemberName(ctx, ms.name);
-        let ft = new FunctionType(paramTypes, retType, null, typeParams);
+        // The type remembers its signature: an overloaded method's
+        // signatures share one `MethodInfo`, and `readonly` and the
+        // contract clauses belong to one of them.
+        let declInfo = new FunctionDeclInfo(null);
+        declInfo.declaration = ms;
+        let ft = new FunctionType(paramTypes, retType, declInfo, typeParams);
         // A second signature with the same name is an overload, collected
         // the way a class's are. The first one in this pass replaces any
         // earlier registration, so registering twice adds nothing.
@@ -1214,6 +1219,28 @@ export function checkInterfaceConstructorBodies(ctx: CheckerContext, id: Interfa
 }
 
 /**
+ * The type of the signature `ms` among the signatures `memberType`
+ * stands for: the member's type, or the one of its overloads that `ms`
+ * declares. Null when none is `ms`'s, as for a signature whose
+ * registration failed.
+ */
+function signatureTypeOf(memberType: Type, ms: MethodSignature): FunctionType | null {
+  if (!(memberType is FunctionType)) {
+    return null;
+  }
+  let {overloads} = memberType;
+  if (overloads == null) {
+    return memberType;
+  }
+  for (let overload in overloads) {
+    if (overload.info?.declaration === (ms as Node)) {
+      return overload;
+    }
+  }
+  return null;
+}
+
+/**
  * Checks the clauses of an interface's method. There is no body, so
  * the conditions are checked as the clauses of a body would be, with
  * the parameters bound to the signature's types, `this` the interface
@@ -1221,8 +1248,9 @@ export function checkInterfaceConstructorBodies(ctx: CheckerContext, id: Interfa
  * bodies, once every declaration of the module is registered: a
  * condition may call a function declared below the interface.
  *
- * A method with overloads is passed over: which signature a clause
- * belongs to is not recorded for it yet.
+ * A method with overloads has one type for each signature, and a
+ * signature's clauses are checked against its own
+ * (`FunctionDeclInfo.declaration`).
  */
 function checkSignatureClauses(
   ctx: CheckerContext,
@@ -1237,11 +1265,8 @@ function checkSignatureClauses(
   if (!ifaceType.members.has(methodName)) {
     return;
   }
-  let methodType = ifaceType.members[methodName].type;
-  if (!(methodType is FunctionType)) {
-    return;
-  }
-  if (methodType.overloads != null || methodType.parameters.length != ms.params.length) {
+  let methodType = signatureTypeOf(ifaceType.members[methodName].type, ms);
+  if (methodType == null || methodType.parameters.length != ms.params.length) {
     return;
   }
   ctx.enterNodeReferrer(ms.id as i32);

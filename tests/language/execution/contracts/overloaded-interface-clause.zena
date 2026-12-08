@@ -1,18 +1,31 @@
 // @mode: run
-// @result: 1
-// @skip: #1573: a clause on an overloaded interface method fails the compile ("untyped match binding")
-// An overload's clause belongs to its own signature, and an
-// implementation of that overload takes it on.
+// @result: 30
+// An overload's clause belongs to its own signature. A method that
+// implements or overrides that signature takes the clause on, and one
+// that implements another signature of the name does not.
 
-export interface Scale {
+import {ContractError} from 'zena:core';
+
+interface Scale {
   at(index: i32): i32 ensures (result >= 0);
 
   at(name: String): i32;
 }
 
-export final class Fixed implements Scale {
+class Fixed implements Scale {
   at(index: i32): i32 {
-    return 1;
+    return index + 1;
+  }
+
+  at(name: String): i32 {
+    return -5;
+  }
+}
+
+// Breaks the clause of the first signature.
+class Sunk implements Scale {
+  at(index: i32): i32 {
+    return -1;
   }
 
   at(name: String): i32 {
@@ -20,7 +33,50 @@ export final class Fixed implements Scale {
   }
 }
 
+// The same for a class's overloads that a subclass overrides, with the
+// clause on the second signature.
+abstract class Gauge {
+  abstract level(scale: i32): i32;
+
+  abstract level(scale: i32, floor: i32): i32
+    requires (floor >= 0)
+    ensures (result >= floor);
+}
+
+class Tank extends Gauge {
+  level(scale: i32): i32 {
+    return -scale;
+  }
+
+  level(scale: i32, floor: i32): i32 {
+    return if (scale > floor) scale else floor - 1;
+  }
+}
+
+function violates(action: () => void): i32 {
+  try {
+    action();
+    return 0;
+  } catch (e) {
+    return if (e is ContractError) 1 else 2;
+  }
+}
+
 export function main(): i32 {
   let scale: Scale = new Fixed();
-  return scale.at(2);
+  var score = scale.at(2); // 3
+  // The second signature has no clause, so a negative result is fine.
+  score += scale.at('low') + 5; // +0
+  let sunk: Scale = new Sunk();
+  score += violates(() => { sunk.at(1); }); // +1
+  score += sunk.at('ok'); // +2
+
+  let gauge: Gauge = new Tank();
+  // No clause on the first signature.
+  score += gauge.level(3) + 3; // +0
+  score += gauge.level(20, 4); // +20
+  score += violates(() => { gauge.level(1, 4); }); // +1: the result is under the floor
+  score += violates(() => { gauge.level(9, -1); }); // +1: `requires`
+  score += violates(() => { gauge.level(5); }) + 2; // +2: no clause to break
+  return score;
 }

@@ -415,7 +415,9 @@ export final class MethodInfo extends MemberInfo {
   /**
    * Whether the method is declared `readonly`: it changes nothing a
    * caller can see, and an override or an implementation may not either
-   * (docs/design/pure-functions.md, "Declaration").
+   * (docs/design/pure-functions.md, "Declaration"). For a method with
+   * overloads this is its first signature's, and each signature's own
+   * is on its declaration (`FunctionDeclInfo.declaration`).
    */
   var isReadonly: boolean = false;
 
@@ -424,7 +426,8 @@ export final class MethodInfo extends MemberInfo {
    * `MethodDefinition`, or an interface's `MethodSignature`. A method
    * that overrides or implements this one takes those clauses on
    * (docs/design/contracts.md, "Methods without a body"). Null for a
-   * method with no clause.
+   * method with no clause. For a method with overloads this is its
+   * first signature's, as `isReadonly` is.
    */
   var contractSource: Node | null = null;
 
@@ -1123,7 +1126,8 @@ export final class RecordType(
  * type written in source), shared by every instantiation and
  * substitution of its type: these never change under substitution,
  * and copying them onto each result was most of what a FunctionType
- * carried. Immutable.
+ * carried. Immutable, but for `declaration`, which the code that
+ * registers a method sets once.
  */
 export final class FunctionDeclInfo {
   parameterNames: GrowableArray<String> | null;
@@ -1132,6 +1136,14 @@ export final class FunctionDeclInfo {
   optionalParameters: GrowableArray<boolean> | null;
   isFinal: boolean;
   isAbstract: boolean;
+  /**
+   * For a method: the `MethodDefinition` or the interface's
+   * `MethodSignature` that declares this signature, where its
+   * `readonly` and its contract clauses are written. A method's
+   * overloads share one `MethodInfo`, and each has its own type and so
+   * its own declaration here. Null for any other function.
+   */
+  var declaration: Node | null = null;
   /**
    * The declaration's instantiations and substitutions, by the
    * identities of their parts (`internFunctionType`): memo state, not

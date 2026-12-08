@@ -313,8 +313,15 @@ What the checker does of this:
   for a `readonly` method of an interface, unless the inherited method
   is declared `readonly` itself (`checkInheritedImplementation`).
 
-A method with overloads is passed over for now: which signature a
-clause belongs to is not recorded.
+A clause belongs to one signature of a method with overloads, and so
+does `readonly`. Each signature has a type of its own, which remembers
+its declaration (`FunctionDeclInfo.declaration`). A method takes on the
+clauses of the signatures it takes the place of: those with as many
+parameters whose parameters it has, or that it can be used as
+(`overloadsTakenBy`). The method that implements `at(index: i32)`
+takes on nothing of `at(name: String)`. The rule about an inherited
+method above does not tell signatures apart: a promise on any
+signature of the name asks for the override.
 
 What lowering does of it: a method's body checks the clauses it takes
 on with its own (`FunctionLowerer.#withInheritedContracts`). Each
