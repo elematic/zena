@@ -135,5 +135,16 @@ describe('markdown custom element parsing', async () => {
     assert.match(html, /filename="main\.zena"/);
     assert.match(html, /filename="input\.txt"/);
     assert.match(html, /data-solution/);
+
+    const {default: loadAoc2026} = await import('../src/_data/aoc2026.js');
+    const aoc2026 = await loadAoc2026();
+    assert.ok(aoc2026.timer, 'Expected timer.zena in aoc2026 data');
+    for (const match of content.matchAll(/aoc2026\['([^']+)'\]/g)) {
+      const key = match[1];
+      assert.ok(
+        aoc2026[key],
+        `Expected ${key}.zena in aoc2026 data for aoc-2026-puzzles.njk`,
+      );
+    }
   });
 });

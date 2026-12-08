@@ -1,0 +1,55 @@
+// Advent of Code 2026 — Day 2: Fulminating Farmland (Part 1 & 2 Solution)
+// https://adventofcode.com/2026/day/2
+import {readFile} from 'zena:fs';
+import {time} from './timer.zena';
+
+let colors = {'r' => 0, 'o' => 1, 'y' => 2, 'g' => 3, 'b' => 4, 'v' => 5};
+
+function part1(steps: GrowableArray<i32>) {
+  var pos = 0;
+  var distance = 0;
+  for (let next in steps) {
+    // Forward distance to `next` (1..6); matching colors wrap around all 6.
+    let step = (next - pos + 6) % 6;
+    distance += if (step == 0) 6 else step;
+    pos = next;
+  }
+  return distance;
+}
+
+function part2(steps: GrowableArray<i32>) {
+  let counts = new Array.fixed(6, 0);
+  for (let color in steps) {
+    counts[color] += 1;
+  }
+  var pos = 0;
+  var distance = 0;
+  var remaining = steps.length;
+  // Greedily move to the farthest remaining color (d = 6 down to 1).
+  while (remaining > 0) {
+    for (var d = 6; d >= 1; d -= 1) {
+      let next = (pos + d) % 6;
+      if (counts[next] > 0) {
+        // Once at `next`, each remaining copy adds 6, so consume them all.
+        distance += d + (counts[next] - 1) * 6;
+        remaining -= counts[next];
+        counts[next] = 0;
+        pos = next;
+        break;
+      }
+    }
+  }
+  return distance;
+}
+
+export async function main() {
+  let input = await readFile('input.txt');
+  let (steps, parseTime) = time(
+    () => input.toArray().filterMap((ch) => colors.get(ch))
+  );
+  let (p1, t1) = time(() => part1(steps));
+  let (p2, t2) = time(() => part2(steps));
+  console.log(`Parse: ${parseTime}`);
+  console.log(`Part 1: ${p1} (${t1})`);
+  console.log(`Part 2: ${p2} (${t2})`);
+}

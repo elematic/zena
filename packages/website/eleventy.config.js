@@ -152,6 +152,7 @@ export default async function (eleventyConfig) {
   // Inside this package, so it doesn't move chokidar's watch root (see
   // bundleAssets). esbuild does the rebuild; this is what triggers the reload.
   eleventyConfig.addWatchTarget('./src/css/');
+  eleventyConfig.addWatchTarget('./src/_includes/aoc-2026/');
 
   // esbuild owns the stylesheet tree and demo client scripts; Eleventy would
   // otherwise turn docs/scripts in there into pages.
