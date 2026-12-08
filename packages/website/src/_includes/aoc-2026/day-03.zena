@@ -4,6 +4,9 @@ import {readFile} from 'zena:fs';
 import {min} from 'zena:math';
 import {time} from './timer.zena';
 
+// The 2D forest map of trees (`#`) and clearings (`.`).
+// Trees are stored in a flat row-major boolean array (`r * cols + c`) for
+// compact memory and O(1) coordinate lookups.
 final class Grid {
   rows: i32;
   cols: i32;
@@ -11,27 +14,40 @@ final class Grid {
 
   new(this.rows, this.cols, this.#trees) {}
 
+  // Parse an ASCII forest map, trimming lines and rejecting empty input.
+  static parse(input: String): Grid {
+    let lines = input
+      .split('\n')
+      .filterMap(
+        (line) => {
+          let trimmed = line.trim();
+          return (!trimmed.isEmpty, trimmed);
+        }
+      );
+    let rows = lines.length;
+    if (rows == 0) {
+      throw new Error('empty forest grid');
+    }
+    let cols = lines[0].utf8.length;
+    let trees = new Array.fixed(rows * cols, false);
+    let treeChar = '#'.utf8[0];
+    for (let r in 0..rows) {
+      let bytes = lines[r].utf8;
+      let offset = r * cols;
+      for (let c in 0..cols) {
+        trees[offset + c] = bytes[c] == treeChar;
+      }
+    }
+    return new Grid(rows, cols, trees);
+  }
+
+  // Returns whether there is a tree (`#`) at row `r`, column `c`.
   hasTree(r: i32, c: i32): boolean {
     return this.#trees[r * this.cols + c];
   }
 }
 
-function parseGrid(input: String) {
-  let lines = input.trim().split('\n');
-  let rows = lines.length;
-  let cols = if (rows > 0) lines[0].trim().utf16.length else 0;
-  let trees = new Array.fixed(rows * cols, false);
-  let treeChar = '#'.utf16[0];
-  for (let r in 0..rows) {
-    let units = lines[r].trim().utf16;
-    let offset = r * cols;
-    for (let c in 0..cols) {
-      trees[offset + c] = units[c] == treeChar;
-    }
-  }
-  return new Grid(rows, cols, trees);
-}
-
+// Part 1: How many axis-aligned squares have a tree at all four corners?
 function part1(grid: Grid) {
   var count = 0;
   for (let r in 0..grid.rows) {
@@ -53,6 +69,7 @@ function part1(grid: Grid) {
   return count;
 }
 
+// Part 2: How many squares of any orientation (including tilted) have trees at all four corners?
 function part2(grid: Grid) {
   var count = 0;
   // Every square has a unique top-most (left-most on tie) corner (r, c) and
@@ -81,7 +98,7 @@ function part2(grid: Grid) {
 
 export async function main() {
   let input = await readFile('input.txt');
-  let (grid, parseTime) = time(() => parseGrid(input));
+  let (grid, parseTime) = time(() => Grid.parse(input));
   let (p1, t1) = time(() => part1(grid));
   let (p2, t2) = time(() => part2(grid));
   console.log(`Parse: ${parseTime}`);
