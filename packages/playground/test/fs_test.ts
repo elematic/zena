@@ -229,12 +229,17 @@ export async function main() {
     assert.match(p1Logs[1], /^Part 1: 16 \(.+\)$/);
   });
 
-  it('runs the Day 5 Rhythmic Factory Part 1 solution against the example', async () => {
+  it('runs the Day 5 Rhythmic Factory Part 1 and Part 2 solutions against examples', async () => {
     const logs = await runAocSolution(
       'day-05.zena',
       '[9] [*9] [/2] [1->9] [oct] [bksp]\n',
     );
     assert.match(logs[0], /^Parse: .+$/);
     assert.match(logs[1], /^Part 1: 4268 \(.+\)$/);
+    assert.match(logs[2], /^Part 2: 35332647 \(.+\)$/);
+
+    // Verify 4-digit cap blocks 8192 * 2 = 16384 while keeping 0, 4096, 8192.
+    const capLogs = await runAocSolution('day-05.zena', '[4096] [*2]\n');
+    assert.match(capLogs[2], /^Part 2: 12288 \(.+\)$/);
   });
 });

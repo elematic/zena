@@ -1,9 +1,9 @@
-// Advent of Code 2026 — Day 5: Rhythmic Factory (Part 1 Solution)
+// Advent of Code 2026 — Day 5: Rhythmic Factory (Part 1 & 2 Solution)
 // https://adventofcode.com/2026/day/5
 import {Set} from 'zena:collections';
 import {join} from 'zena:core';
 import {readFile} from 'zena:fs';
-import {div} from 'zena:math';
+import {I32_MAX, I64_MAX, div} from 'zena:math';
 import {time} from './timer.zena';
 
 sealed class Button {
@@ -80,7 +80,11 @@ function replaceDigits(value: i64, from: String, to: String) {
   if (!text.contains(from)) {
     return value;
   }
-  return parseNumber(join(text.split(from), to));
+  if (let (true, next) = parseI64(join(text.split(from), to))) {
+    return next;
+  }
+  // Overflowing i64 means the replacement exceeds any display limit, so leave value unchanged.
+  return value;
 }
 
 function press(value: i64, button: Button) {
@@ -94,23 +98,27 @@ function press(value: i64, button: Button) {
   };
 }
 
-// BFS for up to 3 button presses from 0, expanding only newly reached values at each step.
-function part1(buttons: Array<Button>) {
+// BFS from 0, returning the sum of every distinct reachable display value.
+// `maxPresses` caps search depth (Part 1); `maxDisplay` ignores results that
+// exceed the screen's 4-digit limit (Part 2).
+function reachableSum(buttons: Array<Button>, maxPresses: i32, maxDisplay: i64) {
   let seen = new Set<i64>();
   seen.add(0);
   var frontier: Array<i64> = [0];
+  var steps = 0;
 
-  for (let _press in 0..3) {
+  while (frontier.length > 0 && steps < maxPresses) {
     let next = new Array<i64>();
     for (let value in frontier) {
       for (let button in buttons) {
         let result = press(value, button);
-        if (seen.add(result)) {
+        if (result <= maxDisplay && seen.add(result)) {
           next.push(result);
         }
       }
     }
     frontier = next;
+    steps += 1;
   }
 
   var sum: i64 = 0;
@@ -120,10 +128,20 @@ function part1(buttons: Array<Button>) {
   return sum;
 }
 
+function part1(buttons: Array<Button>) {
+  return reachableSum(buttons, 3, I64_MAX);
+}
+
+function part2(buttons: Array<Button>) {
+  return reachableSum(buttons, I32_MAX, 9999);
+}
+
 export async function main() {
   let input = await readFile('input.txt');
   let (buttons, parseTime) = time(() => parseButtons(input));
   let (p1, t1) = time(() => part1(buttons));
+  let (p2, t2) = time(() => part2(buttons));
   console.log(`Parse: ${parseTime}`);
   console.log(`Part 1: ${p1} (${t1})`);
+  console.log(`Part 2: ${p2} (${t2})`);
 }
