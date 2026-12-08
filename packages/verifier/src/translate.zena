@@ -26,6 +26,7 @@
 import {HashMap, HashSet} from 'zena:collections';
 import {
   BlockStatement,
+  CallExpression,
   ContractClause,
   ContractKind,
   ContractMode,
@@ -36,6 +37,7 @@ import {
   Node,
   NodeId,
   SourceLocation,
+  SuperInitializer,
   ThisExpression
 } from 'compiler/ast';
 import {ClassType, MethodInfo, typeToString} from 'compiler/types';
@@ -346,6 +348,8 @@ final class CalleeView {
   lengths: () => Term;
   /** The caller's array of the elements, of a width, of arrays whose elements never change. */
   immutableElements: (width: i32) => Term;
+  /** The arrays the caller made with one value at every index, up to the call. */
+  fills: GrowableArray<Fill>;
   /** The caller's array of the records' fields of a name and a width. */
   record: (key: String, width: i32) => Term;
   /**
@@ -366,6 +370,7 @@ final class CalleeView {
     this.immutableGlobal,
     this.lengths,
     this.immutableElements,
+    this.fills,
     this.record,
     this.noteRead,
   );
@@ -539,6 +544,107 @@ function rootIn(roots: HashMap<String, String> | null, name: String): String | n
 function hasNoBody(declaration: MethodDefinition) {
   let body = declaration.body;
   return body == null || (body is BlockStatement && body.body.length == 0);
+}
+
+/**
+ * A constructor whose declaration says it makes a new array of a given
+ * length with one value at every index: the numbers of the parameters
+ * that are the length and the value.
+ */
+final class ArrayConstructor(lengthParameter: i32, valueParameter: i32)
+
+/**
+ * What a constructor's declaration says of the array it makes, when
+ * the declaration is `FixedArray`'s:
+ *
+ * ```zena
+ * new(length: i32, value: T) : super(__array_new(length, value));
+ * ```
+ *
+ * with no body. `__array_new` is the compiler's name for `array.new`,
+ * which makes a new array of that length with the value at every
+ * index. Null for any other constructor. The initializer list is what
+ * a caller sees, as for a class's constructor (`fieldGiven`).
+ */
+function arrayConstructorOf(declaration: MethodDefinition): ArrayConstructor | null {
+  let initializers = declaration.initializerList;
+  if (
+    !declaration.isConstructor || !hasNoBody(declaration) ||
+    (initializers != null && initializers.length > 0)
+  ) {
+    return null;
+  }
+  let entry = declaration.superInitializer;
+  if (!(entry is SuperInitializer) || entry.args.length != 1) {
+    return null;
+  }
+  let made = entry.args[0];
+  if (!(made is CallExpression) || made.args.length != 2) {
+    return null;
+  }
+  let callee = made.callee;
+  if (!(callee is Identifier) || callee.name != '__array_new') {
+    return null;
+  }
+  let length = parameterNamed(declaration, made.args[0]);
+  let value = parameterNamed(declaration, made.args[1]);
+  return if (length < 0 || value < 0) null else new ArrayConstructor(length, value);
+}
+
+/** The number of the parameter of `declaration` that `expression` names, or -1. */
+function parameterNamed(declaration: MethodDefinition, expression: Node): i32 {
+  if (expression is Identifier) {
+    for (var index = 0; index < declaration.params.length; index += 1) {
+      if (declaration.params[index].name.name == expression.name) {
+        return index;
+      }
+    }
+  }
+  return -1;
+}
+
+/**
+ * Whether `body`, the body of a constructor whose declaration reads as
+ * `shape`, is what the declaration says: one `array_new` of the two
+ * parameters, returned. A function of the program named `__array_new`
+ * would make the declaration read the same and the body another.
+ */
+function makesArrayAs(body: IrBody, shape: ArrayConstructor): boolean {
+  let parameters = body.blocks[0].params;
+  if (
+    body.blocks.length != 1 || shape.lengthParameter >= parameters.length ||
+    shape.valueParameter >= parameters.length
+  ) {
+    return false;
+  }
+  let insts = body.blocks[0].insts;
+  if (insts.length != 2 || body.op(insts[0]) != IrOp.array_new || body.op(insts[1]) != IrOp.ret) {
+    return false;
+  }
+  // The operands are `[length, initial value or -1]`.
+  let start = body.a[insts[0]];
+  return body.extra[start] == parameters[shape.lengthParameter] &&
+    body.extra[start + 1] == parameters[shape.valueParameter] &&
+    body.a[insts[1]] == insts[0];
+}
+
+/**
+ * A new array that was made with one value at every index: the array,
+ * the value, the array type, and the type's elements as they were when
+ * the array was made.
+ *
+ * The solver has no array that holds one value everywhere, so "every
+ * element is the value" is said one index at a time, at each later
+ * read of an element of an array of the type
+ * (`Translator.#grantFills`).
+ */
+final class Fill {
+  array: Term;
+  value: Term;
+  type: WasmArray;
+  elements: Term;
+
+  new(this.array, this.value, this.type, this.elements);
 }
 
 /** Whether an instruction may run code this body does not hold: a call of any kind. */
@@ -805,6 +911,12 @@ final class Translator {
   var #granted: Term;
   /** Whether the body's first parameter is a method's `this`. */
   #hasReceiver: boolean;
+  /**
+   * The arrays made so far in the walk with one value at every index.
+   * A callee's view has its caller's list: a clause of the callee may
+   * read an element of an array the caller made.
+   */
+  #fills: GrowableArray<Fill>;
 
   new(
     body: IrBody,
@@ -826,6 +938,7 @@ final class Translator {
       #isLoopHeader = new FixedArray<boolean>(body.blocks.length, false),
       #definingBlock = new FixedArray<i32>(body.instCount(), 0),
       #sites = new Sites(body),
+      #fills = view?.fills ?? new GrowableArray<Fill>(),
       #granted = this.#terms.booleanConstant(true);
 
   /**
@@ -1362,7 +1475,13 @@ final class Translator {
           this.#addArray(arrayTypeOf(body, body.extra[body.a[inst]]));
         } else if (op == IrOp.array_new || op == IrOp.array_new_fixed || op == IrOp.array_new_data) {
           this.#addArray(arrayMadeBy(body, inst));
-        } else if (op == IrOp.call && withCallees) {
+        }
+        if (op == IrOp.call) {
+          // A call of an array's constructor returns a new array
+          // (`#arrayConstructed`).
+          this.#addArray(arrayTypeOf(body, inst));
+        }
+        if (op == IrOp.call && withCallees) {
           let callee = this.#calleeOf(inst);
           if (callee != null) {
             // A constructor's declaration speaks of its class's fields
@@ -2346,6 +2465,7 @@ final class Translator {
       (global) => this.#immutableGlobal(global),
       () => this.#lengthsArray(),
       (width) => this.#immutableElementsOf(width),
+      this.#fills,
       (key, width) => this.#recordArray(key, width),
       (node, value) => {
         let text = pathOf(node, written);
@@ -2416,7 +2536,15 @@ final class Translator {
     let terms = this.#terms;
     let declaration = callee.node;
     let made = callee.structType;
-    if (!(declaration is MethodDefinition) || made == null || !this.#isReference(inst)) {
+    if (!(declaration is MethodDefinition) || !this.#isReference(inst)) {
+      return reached;
+    }
+    if (callee.classType?.isExtension ?? false) {
+      // An extension class's constructor makes what the class extends,
+      // and not an object with the class's fields.
+      return this.#arrayConstructed(inst, callee, declaration, reached);
+    }
+    if (made == null) {
       return reached;
     }
     let start = body.a[inst];
@@ -2442,6 +2570,95 @@ final class Translator {
             after, terms.equal(terms.select(this.#heap[number], object), this.#termOf(argument))
           );
         }
+      }
+    }
+    return after;
+  }
+
+  /**
+   * What an array constructor's declaration says of the array a call
+   * of it returns (`arrayConstructorOf`): it is new, has the length
+   * given, and holds the value given at every index. Anything else the
+   * constructor's declaration says is left unread.
+   *
+   * The callee's body is looked at for one thing: that the
+   * `__array_new` its declaration names is the compiler's
+   * (`makesArrayAs`). Without the body nothing is supposed.
+   */
+  #arrayConstructed(
+    inst: i32, callee: WasmFunction, declaration: MethodDefinition, reached: Term,
+  ): Term {
+    let body = this.#body;
+    let shape = arrayConstructorOf(declaration);
+    let type = arrayTypeOf(body, inst);
+    let bodies = this.#bodies;
+    if (shape == null || type == null || bodies == null) {
+      return reached;
+    }
+    let start = body.a[inst];
+    if (body.extra[start] != declaration.params.length) {
+      return reached;
+    }
+    if (let (true, calleeBody) = bodies.get(callee)) {
+      if (!makesArrayAs(calleeBody, shape)) {
+        return reached;
+      }
+    } else {
+      return reached;
+    }
+    let length = body.extra[start + 1 + shape.lengthParameter];
+    if (widthIn(body, length) != 32) {
+      return reached;
+    }
+    var after = this.#madeNew(inst, reached);
+    let made = this.#referenceOf(inst);
+    after = this.#grant(
+      after,
+      this.#terms.equal(this.#terms.select(this.#lengthsArray(), made), this.#bitsOf(length)),
+    );
+    this.#noteFill(made, body.extra[start + 1 + shape.valueParameter], type);
+    return after;
+  }
+
+  /**
+   * Records that the new array `made`, of type `type`, holds `value` at
+   * every index, for the reads that follow (`#grantFills`). The type's
+   * elements as they are now are the ones the array was made into.
+   */
+  #noteFill(made: Term, value: i32, type: WasmArray): void {
+    let width = termWidth(type.elementType);
+    if (width == 0 || termWidth(this.#body.resultType(value)) != width) {
+      return;
+    }
+    if (let (true, elements) = this.#elementsOf(type, width)) {
+      this.#fills.push(new Fill(made, this.#termOf(value), type, elements));
+    }
+  }
+
+  /**
+   * `reached` with what the arrays made with one value hold at `index`:
+   * for each such array of type `type`, the element at `index` was the
+   * value when the array was made. A read at `index` of an array that
+   * is one of them, with no assignment to that element since, then
+   * gives the value.
+   *
+   * It is true of every run, so it is granted: when the array was made
+   * it held the value at every index it has. An index it does not have
+   * names no element, and nothing else speaks of one: the array was
+   * new, so no earlier store and no fact about the elements before it
+   * was made is about it.
+   */
+  #grantFills(reached: Term, type: WasmArray, index: Term): Term {
+    let terms = this.#terms;
+    var after = reached;
+    for (let fill in this.#fills) {
+      if (fill.type === type) {
+        after = this.#grant(
+          after,
+          terms.equal(
+            terms.select(fill.elements, this.#elementKey(fill.array, index)), fill.value
+          ),
+        );
       }
     }
     return after;
@@ -2768,7 +2985,8 @@ final class Translator {
         }
       }
     }
-    return this.#pastElementAccess(reached, reference, position);
+    let after = this.#pastElementAccess(reached, reference, position);
+    return if (type == null) after else this.#grantFills(after, type, position);
   }
 
   /**
@@ -2821,8 +3039,8 @@ final class Translator {
   /**
    * A new array: a new reference, with the length it was made with.
    * An array literal's elements are the values given (`array_new_fixed`).
-   * What `array_new` fills an array with is not said yet: its elements
-   * are unknown.
+   * What `array_new` fills an array with is kept for the reads that
+   * follow (`#noteFill`).
    *
    * The length, and an element of an array whose elements never change,
    * are statements about arrays no store ever changes. They are sound
@@ -2842,6 +3060,11 @@ final class Translator {
     if (op == IrOp.array_new) {
       // The operands are `[length, initial value or -1]`.
       let given = body.extra[start];
+      let value = body.extra[start + 1];
+      let type = arrayMadeBy(body, inst);
+      if (value >= 0 && type != null) {
+        this.#noteFill(made, value, type);
+      }
       return if (widthIn(body, given) == 32) {
         this.#grant(after, terms.equal(length, this.#bitsOf(given)))
       } else {

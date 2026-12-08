@@ -318,7 +318,9 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   `values[1]` is what it was. Two arrays of one type may be one array,
   as two objects may: after `values[0] = 5`, `others[0]` is known only
   where `others` is known not to be `values`. An array literal holds
-  the values written, and has as many.
+  the values written, and has as many. After
+  `new FixedArray<i32>(n, 7)` the array's length is `n` and every
+  element is 7, until one is assigned.
   - An `ImmutableArray`'s elements never change, whatever is called.
   - A `FixedArray`'s elements are forgotten by a call that may write an
     element of an array of the same type, and by a loop that does.
@@ -428,10 +430,9 @@ report says when that may be the case.
   reference the function has by then. It is not known to differ from
   one the function reads later out of a field, though that object is
   older too when the field was written before.
-- **What `new FixedArray<T>(length, value)` makes.** It is a call of
-  the class's constructor, which has no clause, so neither the new
-  array's length nor what it is filled with is known. An array literal
-  is known.
+- **Which elements a call writes.** A call that may write an element
+  of one `i32` array forgets the elements of every `i32` array, also of
+  one the function made and never handed over.
 - **An array's elements that are not `i32`, `i64` or references**: an
   array of bytes, of floats.
 - **A `GrowableArray`'s elements**, which are in an array it holds in a
