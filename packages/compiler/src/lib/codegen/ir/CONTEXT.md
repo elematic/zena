@@ -148,9 +148,13 @@ parameter.
   it from the verifier: `#typeArgumentDependence` gives the reason for
   an expression, as it does for template mode, and
   `convertClassToString` and `hashClassValue` raise it where they find
-  the stand-in has no `:toString` or `hashCode`. So a new decision of
-  that kind, the kind the paragraph on templates above describes,
-  needs one of the two here as well.
+  the stand-in has no `:toString` or `hashCode`. A test of a class's
+  value against a class that names a type parameter, `value is Shape`
+  for a `value` of type `T`, is recorded as a type test
+  (`#testsClassAgainstClass`, in `#lowerIs`), though it is one
+  `ref_test` at every class today. So a new decision of that kind, the
+  kind the paragraph on templates above describes, needs one of the
+  two here as well.
 
 - **Type propagation has a second reader, which needs the whole set.**
   `propagate.zena` also runs in the verifier's compile, as class flow

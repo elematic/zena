@@ -264,29 +264,44 @@ export function third<T>(value: T, n: i32): i32
   }
   return n;
 }
+
+export function fourth<T extends Shape>(value: T, n: i32): i32
+  static ensures (result == n)
+{
+  let shape = value as Shape;
+  return n;
+}
 `);
       let zena = zenaIn(scratch, 'ws');
 
       let result = await zena.run(['verify', '--verbose', 'src/generic.zena']);
-      // `first` and `second` are proved for every class a client passes.
-      // A test against a class depends on the class, so `third` is not
-      // verified yet, and its `static` clause is a fault.
+      // `first`, `second` and `third` are proved for every class a client
+      // passes: what `third`'s test answers is not known, and it returns
+      // `n` either way. Whether a cast to a class is needed depends on
+      // the class, so `fourth` is not verified yet, and its `static`
+      // clause is a fault.
       equal(result.exitCode, 1, described(result));
       // A generic is named as the source names it.
       isTrue(
         result.stdout.contains("src/generic.zena:5:3: first: 'ensures (result >= 0)' is proved."),
         described(result),
       );
+      isTrue(
+        result.stdout.contains(
+          "src/generic.zena:17:3: third: 'static ensures (result == n)' is proved."
+        ),
+        described(result),
+      );
       // The report says what in the body depends on the class.
       isTrue(
         result.stdout.contains(
-          "src/generic.zena:17:3: 'static ensures (result == n)' is not verified: its function's " +
-            'body tests `value` against the class `Shape`'
+          "src/generic.zena:26:3: 'static ensures (result == n)' is not verified: its function's " +
+            'body casts `value` to the class `Shape`'
         ),
         described(result),
       );
       isTrue(
-        result.stdout.contains('3 clauses in 1 file: 2 proved, 1 fault'),
+        result.stdout.contains('4 clauses in 1 file: 3 proved, 1 fault'),
         described(result),
       );
     } finally {

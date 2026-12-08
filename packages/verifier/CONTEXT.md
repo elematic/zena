@@ -243,7 +243,13 @@ the program has it.
 A generic function or class arrives at a stand-in class for each type
 parameter (`T$standIn`, library-proofs.md, "Stand-in type arguments"),
 which is open, so a value of type `T` is read through the same
-records. `displayName` gives such a function its declaration's name.
+records. A test of such a value against a class, `value is Shape`, is
+recorded as a type test too, and is a read whose result is not known:
+the stand-in is no `Shape`, and a client can pass one. The fixture's
+`eitherWay` is proved because both answers give its result, and
+`neverShape` is the clause a reading of the stand-in's own answer
+would prove. `displayName` gives such a function its declaration's
+name.
 
 ## Records, and calls through an interface
 
@@ -337,8 +343,7 @@ and why (`leftOut`, kept in `leftOutBodies`): the construct and what it
 does, as a phrase that follows "the body". `clausesWithoutBody` gives
 each clause of such a function its record (`MissingClause.leftOut`),
 and `zena verify` prints the phrase after the clause: "is not
-verified: its function's body tests `value` against the class
-`Shape`".
+verified: its function's body casts `value` to the class `Shape`".
 
 The callee's body is translated once more for the call, as a
 `CalleeView`: into the caller's `Terms`, with the callee's entry
