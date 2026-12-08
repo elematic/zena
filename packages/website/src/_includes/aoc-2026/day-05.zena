@@ -6,6 +6,8 @@ import {readFile} from 'zena:fs';
 import {I32_MAX, I64_MAX, div} from 'zena:math';
 import {time} from './timer.zena';
 
+// The six button kinds on the fancy microwave (`[A]`, `[*A]`, `[/A]`,
+// `[A->B]`, `[oct]`, and `[bksp]`).
 sealed class Button {
   case Append(digits: i64, scale: i64)
   case Mul(factor: i64)
@@ -48,7 +50,7 @@ function parseButton(label: String): Button {
   return new Append(parseNumber(label), scale);
 }
 
-// Extract every `[...]` button label regardless of spacing or line breaks.
+// Extract every `[...]` button label on the microwave regardless of spacing or line breaks.
 function parseButtons(input: String) {
   return input
     .split('[')
@@ -62,7 +64,8 @@ function parseButtons(input: String) {
     );
 }
 
-// Re-encode `value`'s base-8 digits as a base-10 integer (e.g. 123 -> 0o173 -> 173).
+// Implements `[oct]`: re-encode `value`'s base-8 digits as a base-10 integer
+// (e.g. 123 -> 0o173 -> 173).
 function toOctalDigits(value: i64) {
   var n = value;
   var result: i64 = 0;
@@ -75,6 +78,7 @@ function toOctalDigits(value: i64) {
   return result;
 }
 
+// Implements `[A->B]`: replace all occurrences of `from` in the displayed digits with `to`.
 function replaceDigits(value: i64, from: String, to: String) {
   let text = i64ToString(value);
   if (!text.contains(from)) {
@@ -87,6 +91,7 @@ function replaceDigits(value: i64, from: String, to: String) {
   return value;
 }
 
+// Apply a single microwave button press to the currently displayed value.
 function press(value: i64, button: Button) {
   return match (button) {
     case let Append {digits, scale}: value * scale + digits
@@ -98,9 +103,8 @@ function press(value: i64, button: Button) {
   };
 }
 
-// BFS from 0, returning the sum of every distinct reachable display value.
-// `maxPresses` caps search depth (Part 1); `maxDisplay` ignores results that
-// exceed the screen's 4-digit limit (Part 2).
+// BFS from 0, returning the sum of every distinct reachable display value
+// within `maxPresses` presses and the screen limit `maxDisplay`.
 function reachableSum(buttons: Array<Button>, maxPresses: i32, maxDisplay: i64) {
   let seen = new Set<i64>();
   seen.add(0);
@@ -128,10 +132,13 @@ function reachableSum(buttons: Array<Button>, maxPresses: i32, maxDisplay: i64) 
   return sum;
 }
 
+// Part 1: What is the sum of all distinct numbers reachable in at most 3 button presses?
 function part1(buttons: Array<Button>) {
   return reachableSum(buttons, 3, I64_MAX);
 }
 
+// Part 2: With the screen capped at 4 digits (0..9999), what is the sum of all
+// distinct numbers reachable in any number of button presses?
 function part2(buttons: Array<Button>) {
   return reachableSum(buttons, I32_MAX, 9999);
 }
