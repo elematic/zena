@@ -282,6 +282,8 @@ export class Link extends View {
   var #onActivate: ((url: String, newTab: boolean) => void) | null;
   var #onPress: (() => void) | null;
   var #pointerPressed: boolean = false;
+  var #pressX: f32 = 0.0;
+  var #pressY: f32 = 0.0;
 
   new(label: String = '', url: String = '', onActivate: ((url: String, newTab: boolean) => void) | null = null, onPress: (() => void) | null = null, external: boolean = false, disabled: boolean = false, style: Style | null = null) : #label = label, #url = url, #onActivate = onActivate, #onPress = onPress, #external = external, #disabled = disabled, #style = style, super() {}
 
@@ -335,7 +337,7 @@ export class Link extends View {
     }
   }
 
-  /** Callback invoked on click or `Enter`; `newTab` is `true` for `Cmd`/`Ctrl`. */
+  /** Callback invoked on click, middle-click, or `Enter`; `newTab` is `true` for middle-click or `Cmd`/`Ctrl`/`Shift`. */
   onActivate: ((url: String, newTab: boolean) => void) | null {
     get {
       return this.#onActivate;
@@ -389,23 +391,33 @@ export class Link extends View {
         [];
       }),
       onPointerDown: (event) => {
-        if (this.#disabled || event.button != 0 as u8) {
+        if (this.#disabled || (event.button != 0 as u8 && event.button != 1 as u8)) {
           return Answer.Pass;
         }
         this.#pointerPressed = true;
+        this.#pressX = event.x;
+        this.#pressY = event.y;
         this.focusAt(0 as u32);
         return Answer.StopPropagation;
       },
       onPointerUp: (event) => {
-        if (this.#disabled || event.button != 0 as u8) {
+        if (this.#disabled || (event.button != 0 as u8 && event.button != 1 as u8)) {
           this.#pointerPressed = false;
           return Answer.Pass;
         }
         let wasPressed = this.#pointerPressed;
         this.#pointerPressed = false;
         if (wasPressed) {
-          let newTab = event.modifiers.meta || event.modifiers.control;
-          this.#activate(newTab);
+          let dx = event.x - this.#pressX;
+          let dy = event.y - this.#pressY;
+          if (dx * dx + dy * dy <= 36.0) {
+            let newTab =
+              event.button == 1 as u8 ||
+              event.modifiers.meta ||
+              event.modifiers.control ||
+              event.modifiers.shift;
+            this.#activate(newTab);
+          }
           return Answer.StopPropagation;
         }
         return Answer.Pass;
@@ -415,7 +427,10 @@ export class Link extends View {
       },
       onKey: (event) => {
         if (!this.#disabled && event.down && event.key == 'Enter') {
-          let newTab = event.modifiers.meta || event.modifiers.control;
+          let newTab =
+            event.modifiers.meta ||
+            event.modifiers.control ||
+            event.modifiers.shift;
           this.#activate(newTab);
           return KeyAnswer.Used;
         }
