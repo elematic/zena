@@ -747,16 +747,19 @@ export class ZenaOutput extends PlaygroundConnectedElement {
                 </div>
 
                 <div class="build-stats">
-                  <span>-O${stats?.optLevel ?? optLevel}</span>
+                  <span title="Compiler optimization level"
+                    >-O${stats?.optLevel ?? optLevel}</span
+                  >
                   ${
                     stats
                       ? html`
                           <span class="build-stats-sep">·</span>
-                          <span title="Compile time"
-                            >${formatCompileTime(stats.compileTimeMs)}</span
+                          <span title="Time to compile to WebAssembly"
+                            >Compiled in
+                            ${formatCompileTime(stats.compileTimeMs)}</span
                           >
                           <span class="build-stats-sep">·</span>
-                          <span title="Compiled Wasm module size"
+                          <span title="Compiled WebAssembly module size"
                             >${formatByteSize(stats.wasmBytes)}</span
                           >
                         `
