@@ -2,6 +2,7 @@ import {html, css, nothing, type PropertyValues} from 'lit';
 import {customElement, property, query} from 'lit/decorators.js';
 import {compilerWasmUrl} from '@zena-lang/compiler';
 import {PlaygroundConnectedElement} from './connected-element.js';
+import type {OptLevel} from './types.js';
 import {ZenaProject} from './zena-project.js';
 import './zena-project.js';
 import './zena-tab-bar.js';
@@ -353,6 +354,10 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
   @property({type: String})
   theme = 'one-dark';
 
+  /** Optimization level for compiling and running Zena code (`0`, `1`, or `2`). */
+  @property({type: Number, attribute: 'opt-level'})
+  optLevel: OptLevel = 1;
+
   /** Whether to suppress unused variable warnings. */
   @property({type: Boolean, attribute: 'allow-unused-variables'})
   allowUnusedVariables = false;
@@ -472,6 +477,9 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
       if (changedProperties.has('allowUnusedVariables')) {
         target.allowUnusedVariables = this.allowUnusedVariables;
       }
+      if (changedProperties.has('optLevel')) {
+        target.optLevel = this.optLevel;
+      }
       if (
         (this.preview || this.zenafx || this.server) &&
         (changedProperties.has('files') ||
@@ -589,6 +597,12 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
   private onThemeChange = (e: CustomEvent<{theme: string}>) => {
     if (e.detail?.theme) {
       this.theme = e.detail.theme;
+    }
+  };
+
+  private onOptLevelChange = (e: CustomEvent<{optLevel: OptLevel}>) => {
+    if (e.detail?.optLevel !== undefined) {
+      this.optLevel = e.detail.optLevel;
     }
   };
 
@@ -791,6 +805,7 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
           .sandboxBaseUrl=${this.sandboxBaseUrl}
           .zenafxBaseUrl=${this.zenafxBaseUrl}
           .shellBaseUrl=${this.shellBaseUrl}
+          @opt-level-change=${this.onOptLevelChange}
         >
           <slot name="output-actions" slot="actions"></slot>
         </zena-output>
@@ -807,6 +822,7 @@ export class ZenaPlayground extends PlaygroundConnectedElement {
               <zena-project
                 id="internal-project"
                 .wasmUrl=${this.wasmUrl}
+                .optLevel=${this.optLevel}
                 ?allow-unused-variables=${this.allowUnusedVariables}
                 ?preview=${this.preview}
                 ?zenafx=${this.zenafx}

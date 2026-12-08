@@ -194,7 +194,13 @@ function check(request: CheckRequest): void {
     // Gated on *all* errors: an error in an imported module fails the
     // compile too, however far from this document it is.
     if (request.run && !all.some((d) => d.severity === 'error')) {
-      void runProgram(service, request.path, request.source, request.files);
+      void runProgram(
+        service,
+        request.path,
+        request.source,
+        request.files,
+        request.optLevel,
+      );
     }
   });
 }
@@ -250,12 +256,12 @@ function compile(request: CompileRequest): void {
             target: request.target,
             witSource: request.witSource,
             worldName: request.worldName,
+            optLevel: request.optLevel,
           })
-        : await service.compileToWasm(
-            request.path,
-            request.source,
-            request.target,
-          );
+        : await service.compileToWasm(request.path, request.source, {
+            target: request.target,
+            optLevel: request.optLevel,
+          });
     post({
       type: 'compile',
       id: request.id,
@@ -303,8 +309,9 @@ async function runProgram(
   path: string,
   source: string,
   files?: Record<string, string>,
+  optLevel?: number,
 ): Promise<void> {
-  const bytes = await service.compileToWasm(path, source);
+  const bytes = await service.compileToWasm(path, source, {optLevel});
   if (!bytes) {
     sendLog('error', 'The program failed to compile.');
     return;

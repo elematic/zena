@@ -7,6 +7,7 @@ import type {
   ConsoleLevel,
   Diagnostic,
   HoverInfo,
+  OptLevel,
   PlaygroundStatus,
   ProjectManifest,
   SampleFile,
@@ -179,6 +180,10 @@ export class ZenaProject extends LitElement {
   @property({type: String, attribute: 'wasm-url'})
   wasmUrl = compilerWasmUrl;
 
+  /** Optimization level for compiling and running Zena code (`0`, `1`, or `2`). */
+  @property({type: Number, attribute: 'opt-level'})
+  optLevel: OptLevel = 1;
+
   /** Whether to suppress unused variable / never-mutated variable warnings. */
   @property({type: Boolean, attribute: 'allow-unused-variables'})
   allowUnusedVariables = false;
@@ -306,6 +311,10 @@ export class ZenaProject extends LitElement {
 
   override updated(changedProperties: PropertyValues) {
     super.updated(changedProperties);
+    if (changedProperties.has('optLevel')) {
+      this.compiledWasmCache.clear();
+      this.#dispatchStatusChanged();
+    }
     if (changedProperties.has('allowUnusedVariables')) {
       this.dispatchEvent(
         new CustomEvent('diagnostics-changed', {
@@ -985,6 +994,7 @@ export class ZenaProject extends LitElement {
       source: entrySource,
       files,
       run: shouldRun,
+      optLevel: this.optLevel,
     } satisfies WorkerRequest);
   }
 
@@ -1018,7 +1028,7 @@ export class ZenaProject extends LitElement {
     const witSource =
       options?.witSource ?? (this.zenafx ? this.getWitSource() : undefined);
     const worldName = options?.worldName ?? (witSource ? 'app' : undefined);
-    const cacheKey = `${target}::${worldName ?? ''}::${entry}`;
+    const cacheKey = `${target}::${worldName ?? ''}::O${this.optLevel}::${entry}`;
     const cached = this.compiledWasmCache.get(cacheKey);
     if (cached !== undefined) {
       return cached;
@@ -1042,6 +1052,7 @@ export class ZenaProject extends LitElement {
           target,
           witSource,
           worldName,
+          optLevel: this.optLevel,
         } satisfies WorkerRequest);
       });
     })();
@@ -1053,7 +1064,8 @@ export class ZenaProject extends LitElement {
    * Compiles a `.zena` file in the project to a WebAssembly binary (`Uint8Array`).
    */
   async compileFile(filename: string): Promise<Uint8Array<ArrayBuffer> | null> {
-    const cached = this.compiledWasmCache.get(filename);
+    const cacheKey = `O${this.optLevel}::${filename}`;
+    const cached = this.compiledWasmCache.get(cacheKey);
     if (cached !== undefined) {
       return cached;
     }
@@ -1073,10 +1085,11 @@ export class ZenaProject extends LitElement {
           path: filename,
           source,
           files,
+          optLevel: this.optLevel,
         } satisfies WorkerRequest);
       });
     })();
-    this.compiledWasmCache.set(filename, promise);
+    this.compiledWasmCache.set(cacheKey, promise);
     return promise;
   }
 

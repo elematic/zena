@@ -1,10 +1,25 @@
 import {html, css, nothing, type PropertyValues} from 'lit';
 import {customElement, property, state} from 'lit/decorators.js';
 import '@radica/ui/components/button/button.js';
+import '@radica/ui/components/dropdown/dropdown.js';
+import '@radica/ui/components/icon-button/icon-button.js';
+import '@radica/ui/components/menu/menu.js';
+import '@radica/ui/components/menu-item/menu-item.js';
 import '@radica/ui/components/tab-group/tab-group.js';
 import '@radica/ui/components/tab/tab.js';
 import '@radica/ui/components/tab-panel/tab-panel.js';
+import '@radica/bootstrap-icons/icons/gear.svg.js';
 import {PlaygroundConnectedElement} from './connected-element.js';
+import type {OptLevel} from './types.js';
+
+export const OPT_LEVEL_OPTIONS: ReadonlyArray<{
+  value: OptLevel;
+  label: string;
+}> = [
+  {value: 0, label: '-O0 (None)'},
+  {value: 1, label: '-O1 (Default)'},
+  {value: 2, label: '-O2 (Full)'},
+];
 import './zena-console.js';
 import './zena-preview.js';
 import './zena-fx-preview.js';
@@ -142,6 +157,36 @@ export class ZenaOutput extends PlaygroundConnectedElement {
       display: flex;
       align-items: center;
       gap: 8px;
+    }
+
+    rad-dropdown.settings-dropdown {
+      display: inline-flex;
+    }
+
+    rad-dropdown.settings-dropdown rad-icon-button {
+      color: var(--rad-neutral-text-muted, #94a3b8);
+      transition: color 0.15s ease;
+    }
+
+    rad-dropdown.settings-dropdown rad-icon-button:hover,
+    rad-dropdown.settings-dropdown rad-icon-button:focus-visible {
+      color: var(--rad-neutral-text-normal, #f8fafc);
+    }
+
+    .menu-section-label {
+      padding: 4px 12px;
+      font-family: var(
+        --rad-font-family-sans,
+        system-ui,
+        -apple-system,
+        sans-serif
+      );
+      font-size: 0.7rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--rad-neutral-text-muted, #94a3b8);
+      user-select: none;
     }
 
     .status-indicator {
@@ -387,6 +432,23 @@ export class ZenaOutput extends PlaygroundConnectedElement {
     this.projectElement?.clearConsole();
   }
 
+  private selectOptLevel(level: OptLevel) {
+    const project = this.projectElement;
+    if (project) {
+      project.optLevel = level;
+    }
+    this.dispatchEvent(
+      new CustomEvent('opt-level-change', {
+        detail: {optLevel: level},
+        bubbles: true,
+        composed: true,
+      }),
+    );
+    if (project && (this.preview || this.zenafx || this.server)) {
+      project.run();
+    }
+  }
+
   override render() {
     const project = this.projectElement;
     const diagnostics =
@@ -396,6 +458,7 @@ export class ZenaOutput extends PlaygroundConnectedElement {
       (d) => d.severity === 'warning',
     ).length;
     const status = project?.status ?? 'loading';
+    const optLevel: OptLevel = project?.optLevel ?? 1;
     const shortcutLabel = this.isMac ? '⌘↵' : 'Ctrl+Enter';
     const hasPreview = this.preview || this.zenafx || this.server;
     const hasModeTabs = hasPreview || this.terminal;
@@ -551,6 +614,32 @@ export class ZenaOutput extends PlaygroundConnectedElement {
                       >${shortcutLabel}</span
                     >
                   </rad-button>
+
+                  <rad-dropdown class="settings-dropdown">
+                    <rad-icon-button
+                      slot="trigger"
+                      icon-name="gear"
+                      size="small"
+                      variant="text"
+                      title=${`Compiler Settings (Optimization: -O${optLevel})`}
+                      aria-label="Compiler Settings"
+                    ></rad-icon-button>
+                    <rad-menu>
+                      <div class="menu-section-label">Optimization</div>
+                      ${OPT_LEVEL_OPTIONS.map(
+                        (opt) => html`
+                          <rad-menu-item
+                            value=${String(opt.value)}
+                            ?checked=${optLevel === opt.value}
+                            checkable
+                            @click=${() => this.selectOptLevel(opt.value)}
+                          >
+                            ${opt.label}
+                          </rad-menu-item>
+                        `,
+                      )}
+                    </rad-menu>
+                  </rad-dropdown>
 
                   ${
                     !hasPreview || showConsolePane
