@@ -444,6 +444,18 @@ impl TextEngine {
         self.runs.get(id as usize).and_then(Option::as_ref)
     }
 
+    /// Ensure `id` has broken lines before geometry queries (`caret`, `index_at`,
+    /// `move_line`, `selection`). After a text update leaves `broken_at` as `NaN`,
+    /// breaking at `fallback_width` avoids returning a degenerate zero-height rect
+    /// at the top of the run before the next layout pass.
+    pub fn ensure_broken(&mut self, id: u32, fallback_width: Option<f32>) {
+        if let Some(run) = self.runs.get_mut(id as usize).and_then(Option::as_mut)
+            && run.broken_at.is_some_and(f32::is_nan)
+        {
+            let _ = break_at(run, fallback_width);
+        }
+    }
+
     /// Break `id` at `available_width` and report what it occupies. `None`
     /// asks for the unconstrained size.
     ///
