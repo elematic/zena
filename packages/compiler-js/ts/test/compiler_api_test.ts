@@ -649,6 +649,43 @@ suite('@zena-lang/compiler primary exports and bundled stdlib', () => {
     assert.ok(bytes && bytes.byteLength > 0);
   });
 
+  test('compileToWasm honors optLevel (0, 1, 2) and -O2 produces smaller output than -O0', async () => {
+    const compiler = await createCompiler();
+    const source = [
+      'function double(n: i32) { return n + n; }',
+      'function sum(items: Array<i32>) {',
+      '  var total = 0;',
+      '  for (let x in items) {',
+      '    total += double(x);',
+      '  }',
+      '  return total;',
+      '}',
+      'export function main(): i32 {',
+      '  let arr = new Array<i32>();',
+      '  arr.push(10);',
+      '  arr.push(11);',
+      '  return sum(arr);',
+      '}',
+      '',
+    ].join('\n');
+    const o0 = await compiler.compileToWasm('/virtual/opt.zena', source, {
+      optLevel: 0,
+    });
+    const o1 = await compiler.compileToWasm('/virtual/opt.zena', source, {
+      optLevel: 1,
+    });
+    const o2 = await compiler.compileToWasm('/virtual/opt.zena', source, {
+      optLevel: 2,
+    });
+    assert.ok(o0 && o0.byteLength > 0);
+    assert.ok(o1 && o1.byteLength > 0);
+    assert.ok(o2 && o2.byteLength > 0);
+    assert.ok(
+      o2.byteLength < o0.byteLength,
+      `expected -O2 (${o2.byteLength}B) to be smaller than -O0 (${o0.byteLength}B)`,
+    );
+  });
+
   test('createCompiler({target: "zena-component"}) synthesizes bundled WIT modules and resolves workspace packages', async () => {
     const standalone = await createCompiler({target: 'zena-component'});
     const fetchDiags = await standalone.check(

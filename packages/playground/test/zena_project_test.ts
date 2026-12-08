@@ -187,4 +187,48 @@ suite('ZenaProject file management', () => {
     assert.strictEqual(htmlFormatted, null);
     assert.strictEqual(project.getAllFiles()['index.html'], '<h1>Hi</h1>');
   });
+
+  test('forwards optLevel to worker compile/check requests and invalidates cache on change', async () => {
+    const project = new ZenaProject();
+    assert.strictEqual(project.optLevel, 1);
+    project.files = {
+      'main.zena': 'export function main(): i32 { return 1; }',
+    };
+
+    const postedMessages: any[] = [];
+    (project as any).worker = {
+      postMessage(msg: any) {
+        postedMessages.push(msg);
+        if (msg.type === 'compile') {
+          (project as any).pendingCompiles.get(msg.id)?.(
+            new Uint8Array([0, 97, 115, 109]),
+          );
+          (project as any).pendingCompiles.delete(msg.id);
+        }
+      },
+      terminate() {},
+    };
+    (project as any).workerReadyDeferred.resolve();
+    project.status = 'ready';
+
+    await project.compileFile('main.zena');
+    assert.strictEqual(
+      postedMessages.find((m) => m.type === 'compile')?.optLevel,
+      1,
+    );
+
+    project.optLevel = 2;
+    await project.compileFile('main.zena');
+    const compileMessages = postedMessages.filter((m) => m.type === 'compile');
+    assert.strictEqual(compileMessages.length, 2);
+    assert.strictEqual(compileMessages[1].optLevel, 2);
+
+    project.run();
+    await new Promise((r) => setTimeout(r, 10));
+    const checkMessage = postedMessages.find(
+      (m) => m.type === 'check' && m.run === true,
+    );
+    assert.ok(checkMessage);
+    assert.strictEqual(checkMessage.optLevel, 2);
+  });
 });

@@ -225,12 +225,26 @@ export interface CompilerExports extends WebAssembly.Exports {
     source: unknown,
     target: unknown,
   ): Promise<unknown>;
+  compileToWasmWithOptLevel?(
+    path: unknown,
+    source: unknown,
+    target: unknown,
+    optLevel: number,
+  ): Promise<unknown>;
   compileToComponent?(
     path: unknown,
     source: unknown,
     target: unknown,
     witSource: unknown,
     worldName: unknown,
+  ): Promise<unknown>;
+  compileToComponentWithOptLevel?(
+    path: unknown,
+    source: unknown,
+    target: unknown,
+    witSource: unknown,
+    worldName: unknown,
+    optLevel: number,
   ): Promise<unknown>;
   format(source: unknown): unknown;
   getByteArrayLength(bytes: unknown): number;
@@ -816,23 +830,38 @@ export class ZenaCompiler {
   async compileToWasm(
     path: string,
     source?: string,
-    target?: string,
+    targetOrOptions?: string | {target?: string; optLevel?: number},
   ): Promise<Uint8Array<ArrayBuffer> | null> {
     if (source !== undefined) {
       this.openDocument(path, source);
     }
     const srcText = await this.#sourceOf(path);
+    const target =
+      typeof targetOrOptions === 'string'
+        ? targetOrOptions
+        : targetOrOptions?.target;
+    const optLevel =
+      typeof targetOrOptions === 'object'
+        ? targetOrOptions?.optLevel
+        : undefined;
     const handle =
-      target !== undefined && this.#exports.compileToWasmForTarget
-        ? await this.#exports.compileToWasmForTarget(
+      optLevel !== undefined && this.#exports.compileToWasmWithOptLevel
+        ? await this.#exports.compileToWasmWithOptLevel(
             this.#writeString(path),
             this.#writeString(srcText),
-            this.#writeString(target),
+            this.#writeString(target ?? ''),
+            optLevel,
           )
-        : await this.#exports.compileToWasm(
-            this.#writeString(path),
-            this.#writeString(srcText),
-          );
+        : target !== undefined && this.#exports.compileToWasmForTarget
+          ? await this.#exports.compileToWasmForTarget(
+              this.#writeString(path),
+              this.#writeString(srcText),
+              this.#writeString(target),
+            )
+          : await this.#exports.compileToWasm(
+              this.#writeString(path),
+              this.#writeString(srcText),
+            );
     return this.#readByteArray(handle);
   }
 
@@ -843,7 +872,12 @@ export class ZenaCompiler {
   async compileToComponent(
     path: string,
     source?: string,
-    options?: {target?: string; witSource?: string; worldName?: string},
+    options?: {
+      target?: string;
+      witSource?: string;
+      worldName?: string;
+      optLevel?: number;
+    },
   ): Promise<Uint8Array<ArrayBuffer> | null> {
     if (source !== undefined) {
       this.openDocument(path, source);
@@ -852,21 +886,32 @@ export class ZenaCompiler {
     const target = options?.target ?? 'zena-component';
     const witSource = options?.witSource ?? '';
     const worldName = options?.worldName ?? '';
-    const handle = this.#exports.compileToComponent
-      ? await this.#exports.compileToComponent(
-          this.#writeString(path),
-          this.#writeString(srcText),
-          this.#writeString(target),
-          this.#writeString(witSource),
-          this.#writeString(worldName),
-        )
-      : this.#exports.compileToWasmForTarget
-        ? await this.#exports.compileToWasmForTarget(
+    const optLevel = options?.optLevel;
+    const handle =
+      optLevel !== undefined && this.#exports.compileToComponentWithOptLevel
+        ? await this.#exports.compileToComponentWithOptLevel(
             this.#writeString(path),
             this.#writeString(srcText),
             this.#writeString(target),
+            this.#writeString(witSource),
+            this.#writeString(worldName),
+            optLevel,
           )
-        : null;
+        : this.#exports.compileToComponent
+          ? await this.#exports.compileToComponent(
+              this.#writeString(path),
+              this.#writeString(srcText),
+              this.#writeString(target),
+              this.#writeString(witSource),
+              this.#writeString(worldName),
+            )
+          : this.#exports.compileToWasmForTarget
+            ? await this.#exports.compileToWasmForTarget(
+                this.#writeString(path),
+                this.#writeString(srcText),
+                this.#writeString(target),
+              )
+            : null;
     return this.#readByteArray(handle);
   }
 

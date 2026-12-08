@@ -9,7 +9,7 @@ export {ZenaProject, DEFAULT_ZENAFX_WIT} from './zena-project.js';
 export {ZenaPlayground} from './zena-playground.js';
 export {ZenaFileEditor} from './zena-file-editor.js';
 export {ZenaConsole} from './zena-console.js';
-export {ZenaOutput} from './zena-output.js';
+export {ZenaOutput, OPT_LEVEL_OPTIONS} from './zena-output.js';
 export {ZenaPreview, parsePreviewAddress} from './zena-preview.js';
 export {ZenaFxPreview} from './zena-fx-preview.js';
 export {
@@ -45,6 +45,7 @@ export type {
   FormatRequest,
   FormatResponse,
   HoverInfo,
+  OptLevel,
   PlaygroundStatus,
   ProjectManifest,
   SampleFile,

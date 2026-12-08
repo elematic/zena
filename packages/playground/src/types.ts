@@ -36,6 +36,8 @@ export interface InitRequest {
   extraFiles?: Record<string, string>;
 }
 
+export type OptLevel = 0 | 1 | 2;
+
 /** Checks a document, and runs it too if `run` is set and it has no errors. */
 export interface CheckRequest {
   type: 'check';
@@ -44,6 +46,8 @@ export interface CheckRequest {
   source: string;
   files?: Record<string, string>;
   run: boolean;
+  /** Optimization level when `run` is true (0, 1, or 2; defaults to 1). */
+  optLevel?: OptLevel;
 }
 
 export interface HoverRequest {
@@ -76,6 +80,8 @@ export interface CompileRequest {
   witSource?: string;
   /** Optional world name inside `witSource`. */
   worldName?: string;
+  /** Optimization level (0, 1, or 2; defaults to 1). */
+  optLevel?: OptLevel;
 }
 
 /** Formats a `.zena` document. */
