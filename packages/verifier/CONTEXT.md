@@ -334,8 +334,11 @@ stub, so the member-table lookup above can read that instead.
 
 Lowering also tells the verifier which bodies it left out at a stand-in
 and why (`leftOut`, kept in `leftOutBodies`): the construct and what it
-does, as a phrase that follows "the body". Printing it after a clause
-that is not verified is not done yet.
+does, as a phrase that follows "the body". `clausesWithoutBody` gives
+each clause of such a function its record (`MissingClause.leftOut`),
+and `zena verify` prints the phrase after the clause: "is not
+verified: its function's body tests `value` against the class
+`Shape`".
 
 The callee's body is translated once more for the call, as a
 `CalleeView`: into the caller's `Terms`, with the callee's entry
