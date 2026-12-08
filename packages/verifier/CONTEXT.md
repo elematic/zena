@@ -279,11 +279,11 @@ gets a term.
   getter that is not `mutating`, which it does not hold them to yet.
   Any other is marked as a call, which forgets every field at its last
   instruction. For a member with overloads the declaration lowering
-  records is the name's first signature, whichever overload is called,
-  since that is the one the checker reads `readonly` from for all of
-  them (#1573). The fixture's `unheldOverload` calls a `readonly`
-  overload whose name's first signature is not, and nothing may rest
-  on that `readonly`.
+  records is the signature the call names, and its `readonly` and its
+  clauses are what the checker holds a method that implements that
+  signature to (`overloadsTakenBy`, checker/classes.zena). The
+  fixture's `Dial` has one `readonly` signature and one that is not,
+  and a clause on one of them.
 - **Its clauses are read at its last instruction**
   (`#translateInterfaceCall`), when the member's declaration has a
   body made of them (next section): from the heap before that

@@ -1,0 +1,74 @@
+// @mode: check
+// `readonly` belongs to one signature of an overloaded method. A method
+// that implements or overrides that signature is held to it, and one
+// that implements another signature of the name is not.
+
+interface Scale {
+  readonly at(index: i32): i32;
+
+  at(index: i32, reset: boolean): i32;
+}
+
+class Marks implements Scale {
+  var reads: i32 = 0;
+
+  at(index: i32): i32 {
+    // @error: 'at' implements a 'readonly' method of 'Scale', so it cannot change anything: it assigns the field 'reads'.
+    this.reads += 1;
+    return index;
+  }
+
+  // The signature this implements is not `readonly`.
+  at(index: i32, reset: boolean): i32 {
+    if (reset) {
+      this.reads = 0;
+    }
+    return index;
+  }
+}
+
+// The `readonly` signature is the second one.
+interface Dial {
+  turn(steps: i32): i32;
+
+  readonly turn(name: String): i32;
+}
+
+class Knob implements Dial {
+  var at: i32 = 0;
+
+  turn(steps: i32): i32 {
+    this.at += steps;
+    return this.at;
+  }
+
+  turn(name: String): i32 {
+    // @error: 'turn' implements a 'readonly' method of 'Dial', so it cannot change anything: it assigns the field 'at'.
+    this.at = 0;
+    return this.at;
+  }
+}
+
+// The same for a class's overloads that a subclass overrides.
+abstract class Gauge {
+  abstract readonly level(scale: i32): i32;
+
+  abstract level(scale: i32, settle: boolean): i32;
+}
+
+class Tank extends Gauge {
+  var held: i32 = 0;
+
+  level(scale: i32): i32 {
+    // @error: 'level' overrides a 'readonly' method of 'Gauge', so it cannot change anything: it assigns the field 'held'.
+    this.held += 1;
+    return this.held * scale;
+  }
+
+  level(scale: i32, settle: boolean): i32 {
+    if (settle) {
+      this.held = 0;
+    }
+    return this.held * scale;
+  }
+}

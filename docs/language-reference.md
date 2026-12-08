@@ -4574,6 +4574,20 @@ final class Nums implements Seq {
 An implementation may return a narrower type than the interface declares, as
 `Nums` does above: a call through `Seq` still gets a `Seq`.
 
+`readonly` and contract clauses belong to the signature they are written on. A
+method takes on those of the signature it implements or overrides, and nothing
+of the name's other signatures:
+
+```zena
+interface Scale {
+  readonly at(index: i32): i32 ensures (result >= 0);
+  at(index: i32, reset: boolean): i32;
+}
+```
+
+A class's `at(index: i32)` may change nothing and checks `result >= 0`. Its
+`at(index: i32, reset: boolean)` is held to neither.
+
 ````
 
 - **Fields**: Immutable by default. Use `var` for mutable fields. See [Field Mutability](#field-mutability).

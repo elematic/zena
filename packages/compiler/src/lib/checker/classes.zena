@@ -2302,7 +2302,10 @@ function checkInheritedImplementation(
     return;
   }
   let name = displayMemberName(key);
-  if (promised.contractSource != null) {
+  // Which of an overloaded method's signatures the inherited method
+  // stands for is not worked out here: a promise on any of them asks
+  // for the override.
+  if (promised.contractSource != null || someSignature(promised, hasClauses)) {
     ctx.error(
       `Class '${className}' implements '${name}' of interface '${ifaceType.name}' with a ` +
           `method it inherits, which does not take on the clauses '${ifaceType.name}' gives ` +
@@ -2313,7 +2316,8 @@ function checkInheritedImplementation(
     );
     return;
   }
-  if (promised.isReadonly && !(implementing is MethodInfo && implementing.isReadonly)) {
+  let promisesNoChange = promised.isReadonly || someSignature(promised, isDeclaredReadonly);
+  if (promisesNoChange && !(implementing is MethodInfo && implementing.isReadonly)) {
     ctx.error(
       `Class '${className}' implements the 'readonly' method '${name}' of interface ` +
           `'${ifaceType.name}' with a method it inherits that is not declared 'readonly'. ` +
@@ -3256,12 +3260,12 @@ export function checkMethodSignature(
     pi += 1;
   }
 
-  let ft = new FunctionType(paramTypes, retType,
-      new FunctionDeclInfo(paramNames, paramSymbols,
-          if (hasInitializers) initializers else null,
-          if (hasOptionals) optionals else null,
-          md.isFinal, md.isAbstract),
-      resolvedTypeParams);
+  let declInfo = new FunctionDeclInfo(paramNames, paramSymbols,
+      if (hasInitializers) initializers else null,
+      if (hasOptionals) optionals else null,
+      md.isFinal, md.isAbstract);
+  declInfo.declaration = md;
+  let ft = new FunctionType(paramTypes, retType, declInfo, resolvedTypeParams);
   ctx.setNodeType(md, ft);
   ctx.exitScope();
   return ft;
@@ -3474,7 +3478,7 @@ function checkSuperInitArgs(
  * (docs/design/pure-functions.md, "Declaration").
  */
 function readOnlyPromiseOf(
-  ctx: CheckerContext, classType: ClassType, md: MethodDefinition
+  ctx: CheckerContext, classType: ClassType, methodType: FunctionType, md: MethodDefinition
 ): String | null {
   let key = getMemberName(ctx, md.name);
   let name = displayMemberName(key);
@@ -3490,14 +3494,14 @@ function readOnlyPromiseOf(
     let cls = current;
     if (cls !== classType && cls.members.has(key)) {
       let inherited = cls.members[key];
-      if (inherited is MethodInfo && inherited.isReadonly) {
+      if (inherited is MethodInfo && promisesReadOnly(ctx, cls, inherited, methodType)) {
         return `'${name}' overrides a 'readonly' method of '${cls.name}', so it`;
       }
     }
     for (let implemented in cls.implementsList) {
       if (implemented.members.has(key)) {
         let declared = implemented.members[key];
-        if (declared is MethodInfo && declared.isReadonly) {
+        if (declared is MethodInfo && promisesReadOnly(ctx, implemented, declared, methodType)) {
           return `'${name}' implements a 'readonly' method of '${implemented.name}', so it`;
         }
       }
@@ -3506,6 +3510,153 @@ function readOnlyPromiseOf(
     steps += 1;
   }
   return null;
+}
+
+/**
+ * The declarations of the signatures of `member` that a method of type
+ * `methodType` takes the place of, when `member` has overloads.
+ * `readonly` and contract clauses are written on one signature, and a
+ * method takes on those of the signatures it overrides or implements
+ * and of no other overload.
+ *
+ * `member` is a method of `owner`, a superclass of the method's class
+ * or an interface one of them implements. Its signatures are kept as
+ * the declaration wrote them, so they are read at `owner`'s type
+ * arguments. The method takes the place of each signature with as many
+ * parameters that it has the parameters of, or can be used as, which is
+ * what makes a class implement an interface's method
+ * (`checkInterfaceImplementation`). That check also accepts a method
+ * with fewer parameters, which no vtable slot can hold (#1591).
+ *
+ * Null when the member has one signature, and when the method matches
+ * none of its overloads, which a class that does not implement the
+ * interface gets, with its own error. The caller then reads the
+ * member as one signature, the first.
+ */
+function overloadsTakenBy(
+  ctx: CheckerContext, owner: Type, member: MethodInfo, methodType: FunctionType
+): GrowableArray<Node> | null {
+  let type = member.type;
+  if (!(type is FunctionType)) {
+    return null;
+  }
+  let {overloads} = type;
+  if (overloads == null) {
+    return null;
+  }
+  var typeParameters: Array<TypeParameterType> | null = null;
+  var typeArguments: Array<Type> | null = null;
+  if (owner is ClassType) {
+    typeParameters = owner.typeParameters;
+    typeArguments = owner.typeArguments;
+  } else if (owner is InterfaceType) {
+    typeParameters = owner.typeParameters;
+    typeArguments = owner.typeArguments;
+  }
+  let taken = new GrowableArray<Node>();
+  // A method that overrides one of several signatures has the others
+  // as its overloads and is not among them itself.
+  let signatures = new GrowableArray<FunctionType>();
+  signatures.push(type);
+  for (let overload in overloads) {
+    if (overload !== type) {
+      signatures.push(overload);
+    }
+  }
+  for (let signature in signatures) {
+    let declaration = signature.info?.declaration ?? null;
+    if (declaration == null) {
+      continue;
+    }
+    let concrete = substituteTypeParams(typeParameters, typeArguments, signature);
+    if (
+      concrete is FunctionType &&
+      concrete.parameters.length == methodType.parameters.length &&
+      (hasSameSignature(concrete, methodType) || isAssignableTo(ctx, methodType, concrete))
+    ) {
+      taken.push(declaration);
+    }
+  }
+  return if (taken.length == 0) null else taken;
+}
+
+/** Whether a signature of `member` that a method of type `methodType` takes the place of is `readonly`. */
+function promisesReadOnly(
+  ctx: CheckerContext, owner: Type, member: MethodInfo, methodType: FunctionType
+): boolean {
+  let taken = overloadsTakenBy(ctx, owner, member, methodType);
+  if (taken == null) {
+    return member.isReadonly;
+  }
+  for (let declaration in taken) {
+    if (isDeclaredReadonly(declaration)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Whether the declaration of some overload of `member` passes `test`. False for a method with one signature. */
+function someSignature(member: MethodInfo, test: (declaration: Node) => boolean): boolean {
+  let type = member.type;
+  if (!(type is FunctionType)) {
+    return false;
+  }
+  let {overloads} = type;
+  if (overloads == null) {
+    return false;
+  }
+  for (let overload in overloads) {
+    let declaration = overload.info?.declaration ?? null;
+    if (declaration != null && test(declaration)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Whether a method's declaration, a `MethodDefinition` or a `MethodSignature`, says `readonly`. */
+function isDeclaredReadonly(declaration: Node): boolean {
+  if (declaration is MethodDefinition) {
+    return declaration.isReadonly;
+  }
+  return declaration is MethodSignature && declaration.isReadonly;
+}
+
+/** Whether a method's declaration, a `MethodDefinition` or a `MethodSignature`, has contract clauses. */
+function hasClauses(declaration: Node): boolean {
+  if (declaration is MethodDefinition) {
+    return declaration.contracts != null;
+  }
+  return declaration is MethodSignature && declaration.contracts != null;
+}
+
+/**
+ * Adds to `sources` the declarations whose clauses a method of type
+ * `methodType`, declared by `md`, takes on from `member`: the
+ * signatures it takes the place of that have clauses.
+ */
+function addClausesTakenFrom(
+  ctx: CheckerContext,
+  owner: Type,
+  member: MethodInfo,
+  methodType: FunctionType,
+  md: MethodDefinition,
+  sources: GrowableArray<Node>,
+) {
+  let taken = overloadsTakenBy(ctx, owner, member, methodType);
+  if (taken == null) {
+    let source = member.contractSource;
+    if (source != null && source !== (md as Node) && !holdsNode(sources, source)) {
+      sources.push(source);
+    }
+    return;
+  }
+  for (let declaration in taken) {
+    if (hasClauses(declaration) && declaration !== (md as Node) && !holdsNode(sources, declaration)) {
+      sources.push(declaration);
+    }
+  }
 }
 
 /** Whether `node` itself is in `nodes`. `==` on nodes compares what they hold. */
@@ -3537,7 +3688,9 @@ final class ContractsTakenOn(
  * type was promised those clauses (docs/design/verifier.md,
  * "Overrides").
  */
-function contractsTakenOn(ctx: CheckerContext, classType: ClassType, md: MethodDefinition) {
+function contractsTakenOn(
+  ctx: CheckerContext, classType: ClassType, methodType: FunctionType, md: MethodDefinition
+) {
   let sources = new Array<Node>();
   let key = getMemberName(ctx, md.name);
   if (md.isStatic || md.isConstructor || key.length == 0 || key.startsWith("#")) {
@@ -3554,10 +3707,7 @@ function contractsTakenOn(ctx: CheckerContext, classType: ClassType, md: MethodD
         if (inherits == null) {
           inherits = `overrides a method of '${cls.name}'`;
         }
-        let source = inherited.contractSource;
-        if (source != null && source !== (md as Node) && !holdsNode(sources, source)) {
-          sources.push(source);
-        }
+        addClausesTakenFrom(ctx, cls, inherited, methodType, md, sources);
       }
     }
     for (let implemented in cls.implementsList) {
@@ -3567,10 +3717,7 @@ function contractsTakenOn(ctx: CheckerContext, classType: ClassType, md: MethodD
           if (inherits == null) {
             inherits = `implements a method of '${implemented.name}'`;
           }
-          let source = declared.contractSource;
-          if (source != null && !holdsNode(sources, source)) {
-            sources.push(source);
-          }
+          addClausesTakenFrom(ctx, implemented, declared, methodType, md, sources);
         }
       }
     }
@@ -3589,12 +3736,12 @@ export function checkMethodBody(
   if (!md.isConstructor && md.body != null) {
     // Whether the body keeps the promise depends on the bodies of what
     // it calls, and is settled when every module is checked.
-    let promise = readOnlyPromiseOf(ctx, classType, md);
+    let promise = readOnlyPromiseOf(ctx, classType, methodType, md);
     if (promise != null) {
       ctx.model.addReadOnlyObligation(new ReadOnlyObligation(md, promise));
     }
   }
-  let taken = contractsTakenOn(ctx, classType, md);
+  let taken = contractsTakenOn(ctx, classType, methodType, md);
   let inherits = taken.inherits;
   if (inherits != null) {
     rejectAddedRequires(
