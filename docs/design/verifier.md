@@ -1218,7 +1218,11 @@ build relies on proofs, an error in one of these produces wrong code:
 - purity inference, for what a call may write. It reads the syntax
   tree today and has known gaps (pure-functions.md, "What the analysis
   does not follow"). Moving it onto ZIR would remove a second reading
-  of the source.
+  of the source;
+- that no array has 2^31 elements or more. An array's length is an
+  `i32` to a program, and the verifier takes it for one that is not
+  negative. WebAssembly allows a longer array, and no runtime Zena runs
+  on makes one: an `i8` array of that length is two gigabytes.
 
 The damage a wrong proof can do is bounded by WebAssembly's own type
 checks. Narrowing a reference still compiles to a cast or a null check

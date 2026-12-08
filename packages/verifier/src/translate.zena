@@ -17,8 +17,10 @@
  * not, and the integer and reference fields of objects: a field is an
  * array from reference to value (`zena-lang:smt`), which an assignment
  * stores into. A module variable is a value, which an assignment
- * replaces. See "What it does not know" in the package's README for
- * the rest.
+ * replaces. An array type's elements are an array from a reference and
+ * an index to the element, and every array's length is in one array
+ * that never changes. See "What it does not know" in the package's
+ * README for the rest.
  */
 
 import {HashMap, HashSet} from 'zena:collections';
@@ -60,7 +62,9 @@ import {
   ValTypeStructRef
 } from 'compiler/codegen/wasm';
 import {constantOf} from 'compiler/codegen/verification';
-import {WasmField, WasmFunction, WasmGlobal, WasmStruct} from 'compiler/codegen/wasm-module';
+import {
+  WasmArray, WasmField, WasmFunction, WasmGlobal, WasmStruct,
+} from 'compiler/codegen/wasm-module';
 import {Sort, Term, TermKind, Terms} from 'zena-lang:smt';
 import {SiteKind, Sites, StateSet, WriteBounds, canChange, fieldOf, globalOf} from './writes.zena';
 
@@ -304,6 +308,8 @@ final class ByIdentity<K, V> {
 final class State {
   fields = new ByIdentity<WasmField, Term>();
   globals = new ByIdentity<WasmGlobal, Term>();
+  /** The elements of the arrays of each array type whose elements can be assigned. */
+  elements = new ByIdentity<WasmArray, Term>();
 }
 
 /**
@@ -336,6 +342,10 @@ final class CalleeView {
   immutable: (field: WasmField) => Term;
   /** The caller's value of a module variable that never changes. */
   immutableGlobal: (global: WasmGlobal) => Term;
+  /** The caller's array of the arrays' lengths. */
+  lengths: () => Term;
+  /** The caller's array of the elements, of a width, of arrays whose elements never change. */
+  immutableElements: (width: i32) => Term;
   /** The caller's array of the records' fields of a name and a width. */
   record: (key: String, width: i32) => Term;
   /**
@@ -354,10 +364,43 @@ final class CalleeView {
     this.heapAfter,
     this.immutable,
     this.immutableGlobal,
+    this.lengths,
+    this.immutableElements,
     this.record,
     this.noteRead,
   );
 }
+
+/** The array type of a value that is an array, or null for any other value. */
+function arrayTypeOf(body: IrBody, value: i32): WasmArray | null {
+  let type = body.resultType(value);
+  let target = if (type is ValTypeRef) {
+    type.target
+  } else if (type is ValTypeRefNull) {
+    type.target
+  } else {
+    null
+  };
+  return if (target is WasmArray) target else null;
+}
+
+/** The array type an `array_new`, `array_new_fixed` or `array_new_data` makes, or null when it is not known. */
+function arrayMadeBy(body: IrBody, inst: i32): WasmArray | null {
+  let reference = body.refTable[body.b[inst]];
+  if (reference is IrRefType) {
+    let target = reference.target;
+    if (target is WasmArray) {
+      return target;
+    }
+  }
+  return null;
+}
+
+/**
+ * How many bits a key of an array's elements has: the array's
+ * reference above the element's index.
+ */
+let ELEMENT_KEY_WIDTH = 64;
 
 /** 32 or 64 for an integer type, and 0 for any other. */
 function integerWidth(type: ValType | null): i32 {
@@ -688,6 +731,24 @@ final class Translator {
   #immutables = new ByIdentity<WasmField, Term>();
   /** The values of the module variables that never change, made when first read. */
   #immutableGlobals = new ByIdentity<WasmGlobal, Term>();
+  /**
+   * The array types whose elements can be assigned and have a term,
+   * among those of the arrays the body reads, writes or makes, and of
+   * the ones a callee whose clauses it reads does. Each has a place in
+   * the heap after the module variables (`#elementSlotOf`): an array
+   * from an array's reference and an index to the element there.
+   */
+  #arrays = new GrowableArray<WasmArray>();
+  #arrayNumbers = new ByIdentity<WasmArray, i32>();
+  /** The array of the arrays' lengths, once `#hasLengths`. A length never changes. */
+  var #lengths = 0 as Term;
+  /** Whether a length was read, which makes `#lengths`. */
+  var #hasLengths = false;
+  /**
+   * By element width: the elements of the arrays whose elements never
+   * change, made when first read.
+   */
+  #immutableElements = new HashMap<i32, Term>();
 
   // By block.
   /** Whether the block reports a failed clause. */
@@ -1294,6 +1355,13 @@ final class Translator {
               this.#addField(field);
             }
           }
+        } else if (op == IrOp.array_get) {
+          this.#addArray(arrayTypeOf(body, body.a[inst]));
+        } else if (op == IrOp.array_set || op == IrOp.array_copy) {
+          // The first operand is the array written.
+          this.#addArray(arrayTypeOf(body, body.extra[body.a[inst]]));
+        } else if (op == IrOp.array_new || op == IrOp.array_new_fixed || op == IrOp.array_new_data) {
+          this.#addArray(arrayMadeBy(body, inst));
         } else if (op == IrOp.call && withCallees) {
           let callee = this.#calleeOf(inst);
           if (callee != null) {
@@ -1353,13 +1421,96 @@ final class Translator {
     this.#globals.push(global);
   }
 
+  // An array type whose elements never change has no place in the heap
+  // (`#immutableElementsOf`), and neither has one whose elements have
+  // no term.
+  #addArray(array: WasmArray | null): void {
+    if (
+      array == null || !array.isMutable || termWidth(array.elementType) == 0 ||
+      this.#arrayNumbers.has(array)
+    ) {
+      return;
+    }
+    this.#arrayNumbers[array] = this.#arrays.length;
+    this.#arrays.push(array);
+  }
+
   /**
    * The place in the heap of the module variable numbered `number`. The
-   * fields come first, and every field and module variable is numbered
-   * before a heap is made.
+   * fields come first, and every field, module variable and array type
+   * is numbered before a heap is made.
    */
   #slotOf(number: i32): i32 {
     return this.#fields.length + number;
+  }
+
+  /** The place in the heap of the elements of the array type numbered `number`, after the module variables. */
+  #elementSlotOf(number: i32): i32 {
+    return this.#fields.length + this.#globals.length + number;
+  }
+
+  /** How many places the heap has. */
+  #slotCount(): i32 {
+    return this.#fields.length + this.#globals.length + this.#arrays.length;
+  }
+
+  /** The sort of an array type's elements: from a reference and an index to an element. */
+  #elementsSort(width: i32): Sort {
+    return Sort.array(Sort.bitVector(ELEMENT_KEY_WIDTH), Sort.bitVector(width));
+  }
+
+  /** The key of the element at `index` of the array `array`: the reference above the index. */
+  #elementKey(array: Term, index: Term): Term {
+    return this.#terms.concat(array, index);
+  }
+
+  /**
+   * The array of the arrays' lengths, from reference to length. A
+   * length never changes, so there is one for the whole body, as there
+   * is for an immutable field.
+   */
+  #lengthsArray(): Term {
+    let view = this.#view;
+    if (view != null) {
+      return view.lengths();
+    }
+    if (this.#hasLengths) {
+      return this.#lengths;
+    }
+    let lengths = this.#unknown(
+      'array lengths', Sort.array(Sort.bitVector(REFERENCE_WIDTH), Sort.bitVector(32)), -1
+    );
+    this.#lengths = lengths;
+    this.#hasLengths = true;
+    // What an array's length is is what it was at the call.
+    this.#result.callState.push(lengths);
+    return lengths;
+  }
+
+  /**
+   * The elements, `width` bits wide, of the arrays whose elements never
+   * change. Nothing stores into it, so one array per width does for
+   * every such array type and for the whole body.
+   */
+  #immutableElementsOf(width: i32): Term {
+    let view = this.#view;
+    if (view != null) {
+      return view.immutableElements(width);
+    }
+    if (let (true, known) = this.#immutableElements.get(width)) {
+      return known;
+    }
+    let elements = this.#unknown(`immutable elements/${width}`, this.#elementsSort(width), -1);
+    this.#immutableElements[width] = elements;
+    this.#result.callState.push(elements);
+    return elements;
+  }
+
+  /** A new unknown array for the elements of a mutable array type, as `block` leaves it. */
+  #unknownElements(number: i32, block: i32): Term {
+    return this.#unknown(
+      `elements/${number}`, this.#elementsSort(termWidth(this.#arrays[number].elementType)), block
+    );
   }
 
   /** The value of a module variable that no assignment and no call changes. */
@@ -1428,11 +1579,48 @@ final class Translator {
   /** A new unknown for the heap's place `slot`, as `block` leaves it. */
   #unknownSlot(slot: i32, block: i32): Term {
     let fieldCount = this.#fields.length;
+    let globalCount = this.#globals.length;
     return if (slot < fieldCount) {
       this.#unknownArray(slot, block)
-    } else {
+    } else if (slot < fieldCount + globalCount) {
       this.#unknownGlobal(slot - fieldCount, block)
+    } else {
+      this.#unknownElements(slot - fieldCount - globalCount, block)
     };
+  }
+
+  /**
+   * Whether a call whose callee's bound is `written` may write an
+   * element of an array of type `array`. The bound says of which arrays
+   * the callee writes elements: any, or the ones handed over as some of
+   * its parameters. An array type whose elements can be assigned has no
+   * subtype, so an argument's type is its array's.
+   */
+  #mayWriteElements(written: StateSet, call: i32, array: WasmArray): boolean {
+    let places = written.elements;
+    if (written.isAll || places.anywhere) {
+      return true;
+    }
+    if (places.parameters.length == 0) {
+      return false;
+    }
+    if (call < 0) {
+      return true;
+    }
+    let body = this.#body;
+    let start = body.a[call];
+    let count = body.extra[start];
+    for (let parameter in places.parameters) {
+      if (parameter >= count) {
+        return true;
+      }
+      let type = arrayTypeOf(body, body.extra[start + 1 + parameter]);
+      // An argument held as a wider type may be an array of any type.
+      if (type == null || type === array) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -1452,7 +1640,7 @@ final class Translator {
     let terms = this.#terms;
     let fields = this.#fields;
     let globals = this.#globals;
-    let count = fields.length + globals.length;
+    let count = this.#slotCount();
     let heap = new FixedArray<Term>(count, 0 as Term);
     this.#heap = heap;
     let view = this.#view;
@@ -1462,14 +1650,18 @@ final class Translator {
     let written = if (isHeader) this.#loopWrites(this.#loopOf(block)) else null;
     for (var slot = 0; slot < count; slot += 1) {
       let isField = slot < fields.length;
+      let isGlobal = !isField && slot < fields.length + globals.length;
       if (isField && !fields[slot].isMutable) {
         heap[slot] = this.#immutableArray(fields[slot]);
       } else if (view != null && (block == 0 || this.#isGiven(block))) {
         let given = if (block == 0) view.heapBefore else view.heapAfter;
         heap[slot] = if (isField) {
           given.fields.get(fields[slot]) ?? this.#unknownSlot(slot, block)
-        } else {
+        } else if (isGlobal) {
           given.globals.get(globals[slot - fields.length]) ?? this.#unknownSlot(slot, block)
+        } else {
+          given.elements.get(this.#arrays[slot - fields.length - globals.length]) ??
+            this.#unknownSlot(slot, block)
         };
       } else if (block == 0) {
         let atCall = this.#unknownSlot(slot, 0);
@@ -1506,7 +1698,8 @@ final class Translator {
     let body = this.#body;
     let fields = this.#fields;
     let globals = this.#globals;
-    let count = fields.length + globals.length;
+    let arrays = this.#arrays;
+    let count = this.#slotCount();
     let written = new FixedArray<boolean>(count, false);
     for (var block = 0; block < body.blocks.length; block += 1) {
       if (!loop.isMember[block]) {
@@ -1534,12 +1727,36 @@ final class Translator {
               written[this.#slotOf(number)] = true;
             }
           }
+          for (var number = 0; number < arrays.length; number += 1) {
+            if (this.#mayWriteElements(bound, inst, arrays[number])) {
+              written[this.#elementSlotOf(number)] = true;
+            }
+          }
           continue;
         }
         if (isCall(op) || op == IrOp.yield_ || op == IrOp.await_ || op == IrOp.try_br) {
           return new FixedArray<boolean>(count, true);
         }
-        if (op == IrOp.global_set) {
+        if (op == IrOp.array_new_fixed) {
+          // A new array's elements are stored as it is made.
+          let made = arrayMadeBy(body, inst);
+          if (made != null) {
+            if (let (true, number) = this.#arrayNumbers.get(made)) {
+              written[this.#elementSlotOf(number)] = true;
+            }
+          }
+        } else if (op == IrOp.array_set || op == IrOp.array_copy) {
+          // The first operand is the array written.
+          let array = arrayTypeOf(body, body.extra[body.a[inst]]);
+          if (array == null) {
+            // An array held as a wider type: any array type's elements.
+            for (var number = 0; number < arrays.length; number += 1) {
+              written[this.#elementSlotOf(number)] = true;
+            }
+          } else if (let (true, number) = this.#arrayNumbers.get(array)) {
+            written[this.#elementSlotOf(number)] = true;
+          }
+        } else if (op == IrOp.global_set) {
           let global = globalOf(body, inst);
           if (global == null) {
             return new FixedArray<boolean>(count, true);
@@ -1591,11 +1808,23 @@ final class Translator {
   #forgottenHeap(written: StateSet | null = null, call: i32 = -1): FixedArray<Term> {
     let fields = this.#fields;
     let globals = this.#globals;
-    let heap = new FixedArray<Term>(fields.length + globals.length, 0 as Term);
+    let arrays = this.#arrays;
+    let heap = new FixedArray<Term>(this.#slotCount(), 0 as Term);
     for (var number = 0; number < globals.length; number += 1) {
       let slot = this.#slotOf(number);
       heap[slot] = if (written == null || written.hasGlobal(globals[number])) {
         this.#unknownGlobal(number, this.#block)
+      } else {
+        this.#heap[slot]
+      };
+    }
+    // The elements of an array type are forgotten whole when the callee
+    // may write an element of an array of that type: which elements it
+    // writes is not kept.
+    for (var number = 0; number < arrays.length; number += 1) {
+      let slot = this.#elementSlotOf(number);
+      heap[slot] = if (written == null || this.#mayWriteElements(written, call, arrays[number])) {
+        this.#unknownElements(number, this.#block)
       } else {
         this.#heap[slot]
       };
@@ -1681,6 +1910,9 @@ final class Translator {
     }
     for (var number = 0; number < globals.length; number += 1) {
       state.globals[globals[number]] = this.#heap[this.#slotOf(number)];
+    }
+    for (var number = 0; number < this.#arrays.length; number += 1) {
+      state.elements[this.#arrays[number]] = this.#heap[this.#elementSlotOf(number)];
     }
     return state;
   }
@@ -2112,6 +2344,8 @@ final class Translator {
       this.#stateNow(),
       (field) => this.#immutableArray(field),
       (global) => this.#immutableGlobal(global),
+      () => this.#lengthsArray(),
+      (width) => this.#immutableElementsOf(width),
       (key, width) => this.#recordArray(key, width),
       (node, value) => {
         let text = pathOf(node, written);
@@ -2273,6 +2507,24 @@ final class Translator {
     if (op == IrOp.struct_new) {
       return this.#translateAllocation(inst, reached);
     }
+    if (op == IrOp.array_len) {
+      return this.#translateArrayLength(inst, reached);
+    }
+    if (op == IrOp.array_get) {
+      return this.#translateElementRead(inst, reached);
+    }
+    if (op == IrOp.array_set) {
+      return this.#translateElementWrite(inst, reached);
+    }
+    if (op == IrOp.array_new || op == IrOp.array_new_fixed || op == IrOp.array_new_data) {
+      return this.#translateArrayAllocation(inst, op, reached);
+    }
+    if (op == IrOp.array_copy) {
+      // Which elements the copy writes is not followed: the elements of
+      // the destination's array type are forgotten.
+      this.#forgetElements(arrayTypeOf(body, body.extra[a]));
+      return reached;
+    }
     if (op == IrOp.ref_null) {
       if (this.#isReference(inst)) {
         this.#references[inst] = this.#noObject();
@@ -2422,6 +2674,217 @@ final class Translator {
       case _: {}
     }
     return reached;
+  }
+
+  /**
+   * The formula for going on past an instruction that reads or writes
+   * the element at `index` of `array`. The instruction traps for null
+   * and for an index that is not below the length, read as an unsigned
+   * number, so past it the array is not null and the index is in
+   * bounds.
+   */
+  #pastElementAccess(reached: Term, array: Term, index: Term): Term {
+    let terms = this.#terms;
+    let length = terms.select(this.#lengthsArray(), array);
+    let after = terms.and(
+      terms.and(reached, terms.distinct(array, this.#noObject())),
+      terms.unsignedLess(index, length),
+    );
+    return this.#grantLength(after, length);
+  }
+
+  /**
+   * `reached` with what is true of every array's length: read as the
+   * `i32` a program reads it as, it is not negative. An array with
+   * 2^31 elements or more would break that. No runtime Zena runs on
+   * makes one, and the verifier trusts it
+   * (docs/design/verifier.md, "What is trusted").
+   */
+  #grantLength(reached: Term, length: Term): Term {
+    let terms = this.#terms;
+    return this.#grant(
+      reached, terms.signedGreaterOrEqual(length, terms.bitVectorConstant(0, 32))
+    );
+  }
+
+  /**
+   * An array's length: the element at the array of the array of lengths,
+   * which nothing changes.
+   */
+  #translateArrayLength(inst: i32, reached: Term): Term {
+    let array = this.#body.a[inst];
+    if (!this.#isReference(array)) {
+      return reached;
+    }
+    let terms = this.#terms;
+    let reference = this.#referenceOf(array);
+    let length = terms.select(this.#lengthsArray(), reference);
+    this.#bits[inst] = length;
+    // A read through null traps, so past it the array is not null.
+    return this.#grantLength(
+      terms.and(reached, terms.distinct(reference, this.#noObject())), length
+    );
+  }
+
+  /**
+   * The elements of the arrays of type `array`, `width` bits wide, where
+   * the walk has got to: the heap's for a type whose elements can be
+   * assigned, and otherwise the one array of the elements that never
+   * change. Nothing for a type with no place in the heap.
+   */
+  #elementsOf(array: WasmArray, width: i32): inline (true, Term) | (false, _) {
+    if (!array.isMutable) {
+      return (true, this.#immutableElementsOf(width));
+    }
+    if (let (true, number) = this.#arrayNumbers.get(array)) {
+      return (true, this.#heap[this.#elementSlotOf(number)]);
+    }
+    return (false, _);
+  }
+
+  /**
+   * A read of an array's element: the element of the array type's
+   * elements at the array and the index.
+   */
+  #translateElementRead(inst: i32, reached: Term): Term {
+    let body = this.#body;
+    let array = body.a[inst];
+    let index = body.b[inst];
+    if (!this.#isReference(array) || widthIn(body, index) != 32) {
+      return reached;
+    }
+    let reference = this.#referenceOf(array);
+    let position = this.#bitsOf(index);
+    let type = arrayTypeOf(body, array);
+    let resultType = body.resultType(inst);
+    let width = termWidth(resultType);
+    if (type != null && width != 0 && width == termWidth(type.elementType)) {
+      if (let (true, elements) = this.#elementsOf(type, width)) {
+        let value = this.#terms.select(elements, this.#elementKey(reference, position));
+        if (isReferenceType(resultType)) {
+          this.#references[inst] = value;
+        } else {
+          this.#bits[inst] = value;
+        }
+      }
+    }
+    return this.#pastElementAccess(reached, reference, position);
+  }
+
+  /**
+   * An assignment to an array's element: the array type's elements with
+   * the one at the array and the index replaced. A read through another
+   * reference then gives the new value exactly when the two are one
+   * array and the indexes are equal.
+   */
+  #translateElementWrite(inst: i32, reached: Term): Term {
+    let body = this.#body;
+    let start = body.a[inst];
+    let array = body.extra[start];
+    let index = body.extra[start + 1];
+    let value = body.extra[start + 2];
+    let type = arrayTypeOf(body, array);
+    if (!this.#isReference(array) || widthIn(body, index) != 32 || type == null) {
+      // Which element was written is not known, so none is.
+      this.#forgetElements(type);
+      return reached;
+    }
+    let reference = this.#referenceOf(array);
+    let position = this.#bitsOf(index);
+    if (let (true, number) = this.#arrayNumbers.get(type)) {
+      let slot = this.#elementSlotOf(number);
+      this.#heap[slot] = if (
+        termWidth(body.resultType(value)) == termWidth(type.elementType)
+      ) {
+        this.#terms.store(
+          this.#heap[slot], this.#elementKey(reference, position), this.#termOf(value)
+        )
+      } else {
+        this.#unknownElements(number, this.#block)
+      };
+    }
+    return this.#pastElementAccess(reached, reference, position);
+  }
+
+  /**
+   * Forgets the elements of the arrays of type `array`, or of every
+   * array type when the type is not known.
+   */
+  #forgetElements(array: WasmArray | null): void {
+    for (var number = 0; number < this.#arrays.length; number += 1) {
+      if (array == null || this.#arrays[number] === array) {
+        this.#heap[this.#elementSlotOf(number)] = this.#unknownElements(number, this.#block);
+      }
+    }
+  }
+
+  /**
+   * A new array: a new reference, with the length it was made with.
+   * An array literal's elements are the values given (`array_new_fixed`).
+   * What `array_new` fills an array with is not said yet: its elements
+   * are unknown.
+   *
+   * The length, and an element of an array whose elements never change,
+   * are statements about arrays no store ever changes. They are sound
+   * because the array is new, as for an object's immutable field
+   * (`#translateAllocation`).
+   */
+  #translateArrayAllocation(inst: i32, op: IrOp, reached: Term): Term {
+    let body = this.#body;
+    let terms = this.#terms;
+    if (!this.#isReference(inst)) {
+      return reached;
+    }
+    var after = this.#madeNew(inst, reached);
+    let made = this.#referenceOf(inst);
+    let start = body.a[inst];
+    let length = terms.select(this.#lengthsArray(), made);
+    if (op == IrOp.array_new) {
+      // The operands are `[length, initial value or -1]`.
+      let given = body.extra[start];
+      return if (widthIn(body, given) == 32) {
+        this.#grant(after, terms.equal(length, this.#bitsOf(given)))
+      } else {
+        after
+      };
+    }
+    if (op == IrOp.array_new_data) {
+      // The operands are `[offset, length, data index]`.
+      let given = body.extra[start + 1];
+      return if (widthIn(body, given) == 32) {
+        this.#grant(after, terms.equal(length, this.#bitsOf(given)))
+      } else {
+        after
+      };
+    }
+    // `array_new_fixed`: the operands are `[count, element…]`.
+    let count = body.extra[start];
+    after = this.#grant(after, terms.equal(length, terms.bitVectorConstant(count as i64, 32)));
+    let type = arrayMadeBy(body, inst);
+    if (type == null) {
+      return after;
+    }
+    let width = termWidth(type.elementType);
+    if (width == 0) {
+      return after;
+    }
+    for (var index = 0; index < count; index += 1) {
+      let element = body.extra[start + 1 + index];
+      if (termWidth(body.resultType(element)) != width) {
+        continue;
+      }
+      let key = this.#elementKey(made, terms.bitVectorConstant(index as i64, 32));
+      if (!type.isMutable) {
+        after = this.#grant(
+          after,
+          terms.equal(terms.select(this.#immutableElementsOf(width), key), this.#termOf(element)),
+        );
+      } else if (let (true, number) = this.#arrayNumbers.get(type)) {
+        let slot = this.#elementSlotOf(number);
+        this.#heap[slot] = terms.store(this.#heap[slot], key, this.#termOf(element));
+      }
+    }
+    return after;
   }
 
   /**

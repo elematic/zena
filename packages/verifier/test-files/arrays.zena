@@ -1,0 +1,189 @@
+// Arrays, verified by test/verify_test.zena.
+
+// An array's length does not change.
+export function lengthTwice(values: FixedArray<i32>): boolean ensures (result) {
+  return values.length == values.length;
+}
+
+// A new array has the length it was made with.
+export function madeWithLength(n: i32): i32 requires (n >= 0) ensures (result == n) {
+  let values = new FixedArray<i32>(n, 0);
+  return values.length;
+}
+
+// And holds what it was filled with.
+export function madeWithFill(n: i32): i32 requires (n > 2) ensures (result == 7) {
+  let values = new FixedArray<i32>(n, 7);
+  return values[1];
+}
+
+// An element holds what was last assigned to it.
+export function assigned(values: FixedArray<i32>, n: i32): i32
+  requires (values.length > 0)
+  ensures (result == n)
+{
+  values[0] = n;
+  return values[0];
+}
+
+// Another element is as it was.
+export function otherElement(values: FixedArray<i32>): boolean
+  requires (values.length > 1)
+  ensures (result)
+{
+  let before = values[1];
+  values[0] = 5;
+  return values[1] == before;
+}
+
+// The other array may be the same array.
+export function otherArray(values: FixedArray<i32>, others: FixedArray<i32>): boolean
+  requires (values.length > 0)
+  requires (others.length > 0)
+  ensures (result)
+{
+  let before = others[0];
+  values[0] = 5;
+  return others[0] == before;
+}
+
+// A read is in bounds if it returned.
+export function readInBounds(values: FixedArray<i32>, i: i32): i32
+  ensures (i >= 0 && i < values.length)
+{
+  return values[i];
+}
+
+// An immutable array's elements never change.
+export function immutableTwice(values: ImmutableArray<i32>, action: () => void): boolean
+  requires (values.length > 0)
+  ensures (result)
+{
+  let before = values[0];
+  action();
+  return values[0] == before;
+}
+
+// A literal holds its elements.
+export function literal(): i32 ensures (result == 20) {
+  let values = [10, 20, 30];
+  return values[1];
+}
+
+// And has as many as were written.
+export function literalLength(): i32 ensures (result == 3) {
+  let values = [10, 20, 30];
+  return values.length;
+}
+
+// A write is in bounds if it returned.
+export function writeInBounds(values: FixedArray<i32>, i: i32): void
+  ensures (i >= 0 && i < values.length)
+{
+  values[i] = 1;
+}
+
+final class Cell {
+  held: i32;
+
+  new(this.held);
+}
+
+// An element that is a reference.
+export function holdsWhatWasPut(cells: FixedArray<Cell>, cell: Cell): boolean
+  requires (cells.length > 0)
+  ensures (result)
+{
+  cells[0] = cell;
+  return cells[0] === cell;
+}
+
+function twice(n: i32) {
+  return n + n;
+}
+
+function setFirst(values: FixedArray<i32>, n: i32) {
+  values[0] = n;
+}
+
+function setWide(values: FixedArray<i64>, n: i64) {
+  values[0] = n;
+}
+
+// A call that writes no element leaves the elements alone.
+export function callKeeps(values: FixedArray<i32>): i32
+  requires (values.length > 0)
+  requires (values[0] == 5)
+  ensures (values[0] == 5)
+{
+  return twice(values[0]);
+}
+
+// A call that writes an element of an array of this type may have
+// written this one: the other array may be this array.
+export function callWrites(values: FixedArray<i32>, others: FixedArray<i32>): void
+  requires (values.length > 0)
+  requires (others.length > 0)
+  requires (values[0] == 5)
+  ensures (values[0] == 5)
+{
+  setFirst(others, 1);
+}
+
+// An array of another type is another array.
+export function callWritesAnotherType(values: FixedArray<i32>, wide: FixedArray<i64>): void
+  requires (values.length > 0)
+  requires (wide.length > 0)
+  requires (values[0] == 5)
+  ensures (values[0] == 5)
+{
+  setWide(wide, 1 as i64);
+}
+
+// A function value may write anything.
+export function callsAValue(values: FixedArray<i32>, action: () => void): void
+  requires (values.length > 0)
+  requires (values[0] == 5)
+  ensures (values[0] == 5)
+{
+  action();
+}
+
+// The callee's clause is about an element.
+function putFirst(values: FixedArray<i32>, n: i32)
+  requires (values.length > 0)
+  ensures (values[0] == n)
+{
+  values[0] = n;
+}
+
+export function readsACalleesClause(values: FixedArray<i32>): void
+  requires (values.length > 0)
+  ensures (values[0] == 9)
+{
+  putFirst(values, 9);
+}
+
+// A loop that only reads leaves the elements alone.
+export function loopKeeps(values: FixedArray<i32>): i32
+  requires (values.length > 0)
+  requires (values[0] == 5)
+  ensures (values[0] == 5)
+{
+  var total = 0;
+  for (let i in 0..values.length) {
+    total += values[i];
+  }
+  return total;
+}
+
+// A loop that writes them does not.
+export function loopWrites(values: FixedArray<i32>): void
+  requires (values.length > 0)
+  requires (values[0] == 5)
+  ensures (values[0] == 5)
+{
+  for (let i in 0..values.length) {
+    values[i] = 0;
+  }
+}

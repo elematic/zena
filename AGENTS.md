@@ -463,8 +463,8 @@ Subcommands (`./target/release/zena <subcommand>`):
   call. A first version: it knows integer arithmetic, branches, loops
   by their invariants, calls by their callees' clauses (a call through
   an interface by the interface method's), the integer and
-  reference fields of objects and of records, and module variables,
-  and not arrays (see the package's README).
+  reference fields of objects and of records, module variables, and
+  the lengths and elements of arrays (see the package's README).
 - **`pkg <command>`**: The package commands, under one noun.
   - **`pkg init [dir] [--name <name>] [--scope <scope>]`**: Make the
     current directory, or `dir` (made if need be), a package: write its
