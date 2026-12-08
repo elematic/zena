@@ -244,4 +244,13 @@ export async function main() {
     const capLogs = await runAocSolution('day-05.zena', '[4096] [*2]\n');
     assert.match(capLogs[2], /^Part 2: 12288 \(.+\)$/);
   });
+
+  it('runs the Day 6 Obscured Airfield Part 1 solution against the example', async () => {
+    const logs = await runAocSolution(
+      'day-06.zena',
+      '7-8\n6-9,8\n1-4,6\n5-7,6,2\n9-2,4\n3-1\n8-3\n',
+    );
+    assert.match(logs[0], /^Parse: .+$/);
+    assert.match(logs[1], /^Part 1: 6 \(.+\)$/);
+  });
 });
