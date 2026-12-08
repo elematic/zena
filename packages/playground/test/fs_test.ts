@@ -76,11 +76,12 @@ const runAocSolution = async (
     readFile(aoc2026Url(dayFile), 'utf8'),
     readFile(aoc2026Url('timer.zena'), 'utf8'),
   ]);
-  return runPlaygroundSnippet(mainSource, {
+  const logs = await runPlaygroundSnippet(mainSource, {
     'main.zena': mainSource,
     'timer.zena': timerSource,
     'input.txt': input,
   });
+  return logs.flatMap((line) => line.split('\n'));
 };
 
 describe('playground zena:fs host support', () => {
@@ -198,8 +199,7 @@ export async function main() {
         196,
       ],
     ] as const) {
-      const logs = await runAocSolution('day-03.zena', input);
-      const lines = logs[0].split('\n');
+      const lines = await runAocSolution('day-03.zena', input);
       assert.match(lines[0], /^Parse: .+$/);
       assert.match(lines[1], new RegExp(`^Part 1: ${expectedP1} \\(.+\\)$`));
       assert.match(lines[2], new RegExp(`^Part 2: ${expectedP2} \\(.+\\)$`));
