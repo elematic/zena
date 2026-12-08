@@ -230,6 +230,101 @@ export function taggedTag(): i32
   return new Tagged(3, 5, 7).tag;
 }
 
+// A constructor's clause is about the object a call of it returns.
+final class Clamped {
+  value: i32;
+  var uses: i32;
+
+  new(n: i32)
+    ensures (this.value >= 0)
+    ensures (this.uses == 0)
+    debug ensures (this.value < 256)
+    : value = n & 255, uses = 0 {}
+
+  use(): i32 {
+    this.uses += 1;
+    return this.value;
+  }
+}
+
+export function clampedValue(n: i32): i32
+  ensures (result >= 0)
+{
+  return new Clamped(n).value;
+}
+
+// A mutable field as well: the clause is checked as the constructor
+// returns, after any body of it.
+export function clampedUses(n: i32): i32
+  ensures (result == 0)
+{
+  return new Clamped(n).uses;
+}
+
+// True, and not proved. Only the clauses are read, and a `debug` one
+// is not supposed: that the value is masked is in the constructor's
+// initializer list, which a caller does not read.
+export function clampedSmall(n: i32): i32
+  ensures (result < 256)
+{
+  return new Clamped(n).value;
+}
+
+// The same of a constructor with a body, of a named one, and of one of
+// a subclass, whose superclass's constructor runs a body too.
+class Tally {
+  var count: i32;
+
+  new(start: i32)
+    ensures (this.count >= 0)
+    : count = start
+  {
+    if (this.count < 0) {
+      this.count = 0;
+    }
+  }
+
+  new empty()
+    ensures (this.count == 0)
+    : count = 0 {}
+}
+
+final class Scored extends Tally {
+  bonus: i32;
+
+  new(start: i32, bonus: i32)
+    ensures (this.count >= 0)
+    ensures (this.bonus >= 0 && this.bonus < 16)
+    : bonus = bonus & 15, super(start) {}
+}
+
+export function talliedCount(start: i32): i32
+  ensures (result >= 0)
+{
+  return new Tally(start).count;
+}
+
+export function emptyCount(): i32
+  ensures (result == 0)
+{
+  return new Tally.empty().count;
+}
+
+// True, and not proved: a read of an inherited `var` field on the
+// subclass is a call of an accessor the verifier has no body for
+// (#1610), here and in the constructor's clause.
+export function scoredCount(start: i32, bonus: i32): i32
+  ensures (result >= 0)
+{
+  return new Scored(start, bonus).count;
+}
+
+export function scoredBonus(start: i32, bonus: i32): i32
+  ensures (result < 16)
+{
+  return new Scored(start, bonus).bonus;
+}
+
 // A new object is none of the objects there were, so a write to it
 // changes none of them.
 export function newIsAnother(counter: Counter): i32
@@ -337,5 +432,6 @@ export function main(): i32 {
     untouched(counter, 3) + pair(4) + caught(counter) + countOr(null, 1) + doubledValue() +
     newIsAnother(counter) + twoNew() + sameThroughAField(new Holder(counter)) +
     doubledGiven() + Hidden.made(1) + HiddenToo.madeToo(1) + taggedCount() + taggedTag() +
-    freshWrong() + steppedWrong() + overTheLimit();
+    freshWrong() + steppedWrong() + overTheLimit() + clampedValue(1) + clampedUses(1) +
+    clampedSmall(1) + talliedCount(1) + emptyCount() + scoredCount(1, 2) + scoredBonus(1, 2);
 }

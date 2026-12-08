@@ -378,6 +378,20 @@ What this rests on:
   it. A build cannot have an unproved one.
 - **A view sees no callees of its own.** A call inside a callee's
   clause is an unknown there.
+- **A constructor's clause is about the object it made, which is not
+  the return block's parameter.** In a constructor's body `this` is
+  the value of its `struct_new`, and the clauses in the return block
+  read that value. So for a class's constructor the view also binds
+  the value every edge hands the return block, when a `struct_new`
+  made it, to the call's value (`objectReturnedBy`), and
+  `#referenceOf` reads a view's bound values. Without it the clause
+  is about an unknown object and says nothing of the call's
+  (`clampedValue` in the fixture). That the object returned is `this`
+  is the language's rule for a constructor. What the `struct_new` was
+  given is still not read: the view's entry block is translated and
+  its facts dropped, so `clampedSmall` stays not proved. An extension
+  class's constructor is left out: it returns the value of its
+  `super(...)`, and cannot have an `ensures` yet.
 
 The whole callee is translated for each call of it, which is simple and
 costs a pass over the callee per call. Translating only the blocks its
@@ -450,7 +464,8 @@ and `#heap` holds each one's array where the walk has got to.
   a class with no superclass. A superclass's constructor may run a
   body, and that body may call a method the subclass overrides. The
   fixture's `doubledValue` and `taggedCount` are false clauses that a
-  wider rule would prove.
+  wider rule would prove. What the declaration does not give, the
+  constructor's `ensures` clauses do ("How a call is read").
 
 ## How arrays are read
 
