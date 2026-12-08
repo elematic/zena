@@ -629,6 +629,36 @@ function makesArrayAs(body: IrBody, shape: ArrayConstructor): boolean {
 }
 
 /**
+ * The object a constructor's body makes, when that is what every
+ * return of it hands back: the one value every edge into `returnBlock`
+ * gives the block's parameter, where a `struct_new` made it. Otherwise
+ * -1.
+ *
+ * A constructor's clauses are about `this`, which in its body is this
+ * value and not the return block's parameter.
+ */
+function objectReturnedBy(body: IrBody, returnBlock: i32): i32 {
+  var made = -1;
+  for (let block in body.blocks) {
+    let insts = block.insts;
+    if (insts.length == 0) {
+      continue;
+    }
+    for (let successor in body.successors(insts[insts.length - 1])) {
+      if (successor.target != returnBlock) {
+        continue;
+      }
+      let value = body.extra[successor.argStart];
+      if (made >= 0 && made != value) {
+        return -1;
+      }
+      made = value;
+    }
+  }
+  return if (made >= 0 && body.op(made) == IrOp.struct_new) made else -1;
+}
+
+/**
  * A new array that was made with one value at every index: the array,
  * the value, the array type, and the type's elements as they were when
  * the array was made.
@@ -2451,6 +2481,16 @@ final class Translator {
         handed.length == 1 && width != 0 && width == termWidth(calleeBody.resultType(handed[0]))
       ) {
         bound[handed[0]] = this.#termOf(result);
+        // A constructor returns the object it made, and its clauses are
+        // about that object, `this`. That the two are one is the
+        // language's rule for a constructor and no reading of its body.
+        let declaration = callee.node;
+        let isConstructor = declaration is MethodDefinition && declaration.isConstructor &&
+          !(callee.classType?.isExtension ?? false);
+        let made = if (isConstructor) objectReturnedBy(calleeBody, returnBlock) else -1;
+        if (made >= 0) {
+          bound[made] = this.#termOf(result);
+        }
       }
     }
     let block = this.#block;
@@ -3467,6 +3507,15 @@ final class Translator {
   #referenceOf(value: i32): Term requires (this.#isReference(value)) {
     if (let (true, known) = this.#references.get(value)) {
       return known;
+    }
+    // In a view of a constructor, the object the body makes is the
+    // call's value (`objectReturnedBy`).
+    let view = this.#view;
+    if (view != null) {
+      if (let (true, term) = view.bound.get(value)) {
+        this.#references[value] = term;
+        return term;
+      }
     }
     let unknown = this.#unknown(
       `%${value}`, Sort.bitVector(REFERENCE_WIDTH), this.#definingBlock[value]

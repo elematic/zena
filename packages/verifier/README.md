@@ -344,6 +344,32 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
 - **A new object's fields are what the constructor's declaration gives
   them.** After `new Counter(3, 10)` the count is 3 and the limit 10,
   since the constructor is declared `new(this.count, this.limit);`.
+- **A constructor's `ensures` is about the object `new` returns.** The
+  constructor proves it in its own body, and each caller supposes it of
+  the object it gets, as it does a function's `ensures` of the result:
+
+  ```zena
+  final class Grid {
+    cells: FixedArray<i32>;
+
+    new(rows: i32, columns: i32)
+      requires (rows >= 0 && rows < 1000 && columns >= 0 && columns < 1000)
+      ensures (this.cells.length == rows * columns)
+      : cells = new FixedArray<i32>(rows * columns, 0) {}
+  }
+
+  export function cellCount(): i32
+    ensures (result == 12)
+  {
+    return new Grid(3, 4).cells.length;
+  }
+  ```
+
+  The clause holds as the constructor returns. For a field that cannot
+  be assigned it then holds for as long as the object lives. For a
+  `var` field it is forgotten at the first call that may write the
+  field.
+
 - **A failure about an object the function made is a fault.** What such
   an object holds is known, from its constructor and from what the
   calls on it ensure, so no value the verifier lacks can change the
@@ -411,7 +437,10 @@ report says when that may be the case.
   field is known where the constructor's declaration hands a parameter
   to it, as `new(this.count)` and `new(count: i32) : #count = count` do.
   For a mutable field that needs a constructor with no body, in a class
-  with no superclass: a body may write the field again.
+  with no superclass: a body may write the field again. Anything else
+  a caller should know, such as `: value = n & 255`, takes an `ensures`
+  on the constructor. A constructor of an extension class cannot have
+  one yet (#933).
 - **A field that is not an `i32`, an `i64` or a reference**: a float, a
   field of a narrow integer type. The same goes for a record's field
   and for a module variable.

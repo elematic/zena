@@ -651,6 +651,31 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'taggedTag').verdict == Verdict.Proved);
   });
 
+  test("a constructor's clause is about the object a call of it returns", async () => {
+    let verifier = await verified('fields.zena');
+    // The constructor proves its clauses in its own body.
+    for (let clause in ['ensures (this.value >= 0)', 'ensures (this.uses', 'debug ensures']) {
+      isTrue(resultFor(verifier, 'Clamped.<constructor>', clause).verdict == Verdict.Proved);
+    }
+    // A caller of `new` supposes them of the object it gets: of a field
+    // the initializer list computes, and of a mutable one.
+    isTrue(resultFor(verifier, 'clampedValue').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'clampedUses').verdict == Verdict.Proved);
+    // A `debug` clause is not supposed, and the constructor's own
+    // initializer list is not read.
+    isTrue(resultFor(verifier, 'clampedSmall').verdict == Verdict.NotProved);
+    // A constructor with a body, a named one, and a subclass's.
+    for (let name in ['talliedCount', 'emptyCount', 'scoredBonus']) {
+      isTrue(resultFor(verifier, name).verdict == Verdict.Proved, name);
+    }
+    // An inherited `var` field read on the subclass is a call with no
+    // body (#1610). When that is fixed this is proved.
+    isTrue(resultFor(verifier, 'scoredCount').verdict == Verdict.NotProved);
+    // The clause may be about an array a field holds.
+    let arrays = await verified('arrays.zena');
+    isTrue(resultFor(arrays, 'gridCells').verdict == Verdict.Proved);
+  });
+
   test('a call forgets the fields its callee may write, and no others', async () => {
     let verifier = await verified('writes.zena');
     for (let skipped in verifier.skipped) {
