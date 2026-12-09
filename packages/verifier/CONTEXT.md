@@ -464,7 +464,12 @@ and `#heap` holds each one's array where the walk has got to.
   a class with no superclass. A superclass's constructor may run a
   body, and that body may call a method the subclass overrides. The
   fixture's `doubledValue` and `taggedCount` are false clauses that a
-  wider rule would prove. What the declaration does not give, the
+  wider rule would prove. A field the initializer list sets more than
+  once is supposed to hold nothing (`settersOf`): an entry replaces
+  what a `this.` parameter gave the field, which the parser also
+  writes as an entry, and the checker accepts two entries for one
+  field (#1619). `scaledWidth` and `twiceFirst` are the false clauses
+  proved without that. What the declaration does not give, the
   constructor's `ensures` clauses do ("How a call is read").
 
 ## How arrays are read

@@ -420,6 +420,65 @@ export function caught(counter: Counter): i32
   return counter.count;
 }
 
+// An entry of the initializer list replaces what a `this.` parameter
+// gave the field, so the field is not the argument.
+final class Scaled {
+  width: i32;
+
+  new(this.width, scale: i32) : width = width * scale;
+}
+
+// False: the field holds 6.
+export function scaledWidth(): i32
+  ensures (result == 3)
+{
+  return new Scaled(3, 2).width;
+}
+
+// Two entries for one field, which the checker accepts (#1619).
+final class Twice {
+  x: i32;
+
+  new(a: i32, b: i32) : x = a, x = b;
+}
+
+// False of one of the two at least, and with both supposed, proved.
+export function twiceFirst(): i32
+  ensures (result == 1)
+{
+  return new Twice(1, 2).x;
+}
+
+export function twiceSecond(): i32
+  ensures (result == 2)
+{
+  return new Twice(1, 2).x;
+}
+
+// A decorator puts a getter in the field's place, over storage of its
+// own that the `this.` parameter sets.
+decorator doubled(value: i32) {
+  #value: i32;
+  value: i32 {
+    get {
+      return this.#value * 2;
+    }
+  }
+}
+
+final class Boxed {
+  @doubled n: i32;
+
+  new(this.n);
+}
+
+// False: the getter gives 42.
+export function boxedN(): i32
+  ensures (result == 21)
+{
+  return new Boxed(21).n;
+}
+
 export function main(): i32 {
   let counter = new Counter(0, 10);
   counter.increment();
@@ -433,5 +492,6 @@ export function main(): i32 {
     newIsAnother(counter) + twoNew() + sameThroughAField(new Holder(counter)) +
     doubledGiven() + Hidden.made(1) + HiddenToo.madeToo(1) + taggedCount() + taggedTag() +
     freshWrong() + steppedWrong() + overTheLimit() + clampedValue(1) + clampedUses(1) +
-    clampedSmall(1) + talliedCount(1) + emptyCount() + scoredCount(1, 2) + scoredBonus(1, 2);
+    clampedSmall(1) + talliedCount(1) + emptyCount() + scoredCount(1, 2) + scoredBonus(1, 2) +
+    scaledWidth() + twiceFirst() + twiceSecond() + boxedN();
 }

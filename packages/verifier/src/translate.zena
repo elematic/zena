@@ -470,25 +470,53 @@ function fieldNamed(struct: WasmStruct, declaredIn: ClassType | null, name: Stri
  * parameter number `index`, or null when it sets none: a parameter
  * written `this.x`, or one that an entry of the initializer list hands
  * to a field as it is, `: #x = x`.
+ *
+ * Null also for a field the declaration sets more than once. An entry
+ * of the list replaces what a `this.` parameter gave its field
+ * (`new(this.width, scale: i32) : width = width * scale`), and the
+ * checker accepts two entries for one field (#1619), so the field is
+ * then not known to hold this parameter.
  */
 function fieldGiven(declaration: MethodDefinition, index: i32): String | null {
   let parameter = declaration.params[index];
-  if (parameter.isThisParam) {
-    return parameter.name.name;
-  }
   let initializers = declaration.initializerList;
-  if (initializers == null) {
-    return null;
-  }
-  for (let entry in initializers) {
-    if (entry is FieldInitializer) {
-      let value = entry.value;
-      if (value is Identifier && value.name == parameter.name.name) {
-        return entry.field.name;
+  var given: String | null = null;
+  if (parameter.isThisParam) {
+    given = parameter.name.name;
+  } else if (initializers != null) {
+    for (let entry in initializers) {
+      if (entry is FieldInitializer) {
+        let value = entry.value;
+        if (value is Identifier && value.name == parameter.name.name) {
+          given = entry.field.name;
+          break;
+        }
       }
     }
   }
-  return null;
+  if (given == null) {
+    return null;
+  }
+  return if (settersOf(declaration, given) == 1) given else null;
+}
+
+/**
+ * How many times a constructor's declaration sets the field `name`:
+ * the entries of its initializer list for that field. The parser puts
+ * an entry there for each `this.` parameter, `x = x`, ahead of the
+ * written ones.
+ */
+function settersOf(declaration: MethodDefinition, name: String): i32 {
+  var count = 0;
+  let initializers = declaration.initializerList;
+  if (initializers != null) {
+    for (let entry in initializers) {
+      if (entry is FieldInitializer && entry.field.name == name) {
+        count += 1;
+      }
+    }
+  }
+  return count;
 }
 
 /**
