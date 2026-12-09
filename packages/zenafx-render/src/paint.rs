@@ -35,11 +35,12 @@ const MAX_DIRTY_TILES: usize = 6;
 const MIN_SCROLL_BLIT_CMDS: usize = 4;
 
 /// A vertical or horizontal pixel scroll region that can be blitted in-place.
+/// `dx`/`dy` are the content shift in logical DIPs (scrolling down -> `dy < 0`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ScrollBlit {
     pub clip: Rect,
-    pub dx: i32,
-    pub dy: i32,
+    pub dx: f32,
+    pub dy: f32,
 }
 
 /// Abstract rasterization backend over a frame's display list.
@@ -75,12 +76,21 @@ pub trait PaintBackend {
     fn cache_hits(&self) -> u64 {
         0
     }
+    fn last_tile_reallocs(&self) -> usize {
+        0
+    }
+    fn last_damage_px(&self) -> u64 {
+        0
+    }
 }
 
 #[derive(Clone)]
 struct CachedCmd {
     cmd: Command,
     bounds: Rect,
+    active_clip: Rect,
+    is_clipped: bool,
+    has_transform: bool,
     run_version: u64,
 }
 
@@ -102,12 +112,17 @@ struct PixelRect {
     y1: usize,
 }
 
+/// Maximum cached scratch tiles kept across frames to avoid reallocating
+/// multi-megabyte `Pixmap`s when dirty tile dimensions jitter by a few pixels.
+const TILE_POOL_CAP: usize = 4;
+/// Round scratch tile dimensions up to multiples of this many physical pixels.
+const TILE_BUCKET_PX: u16 = 64;
+
 /// A CPU rasterizer sized to one surface, with snapshot-based dirty-rect and
 /// scroll-blit damage caching.
 pub struct Painter {
     ctx: RenderContext,
-    tile_ctx: Option<RenderContext>,
-    tile_pixmap: Option<Pixmap>,
+    tile_pool: Vec<(RenderContext, Pixmap)>,
     resources: Resources,
     pixmap: Pixmap,
     width: u16,
@@ -117,6 +132,9 @@ pub struct Painter {
     last_dirty_rects: usize,
     last_scroll_blits: usize,
     last_damage: Option<(u16, u16, u16, u16)>,
+    last_damage_px: u64,
+    last_tile_reallocs: usize,
+    total_tile_reallocs: u64,
     cache_hits: u64,
 }
 
@@ -125,8 +143,7 @@ impl Painter {
         let (width, height) = (width.max(1), height.max(1));
         Self {
             ctx: RenderContext::new(width, height),
-            tile_ctx: None,
-            tile_pixmap: None,
+            tile_pool: Vec::with_capacity(TILE_POOL_CAP),
             resources: Resources::new(),
             pixmap: Pixmap::new(width, height),
             width,
@@ -136,6 +153,9 @@ impl Painter {
             last_dirty_rects: 0,
             last_scroll_blits: 0,
             last_damage: None,
+            last_damage_px: 0,
+            last_tile_reallocs: 0,
+            total_tile_reallocs: 0,
             cache_hits: 0,
         }
     }
@@ -184,12 +204,28 @@ impl Painter {
         self.last_damage
     }
 
+    /// Physical pixel count rasterized during the most recent draw call.
+    pub fn last_damage_px(&self) -> u64 {
+        self.last_damage_px
+    }
+
+    /// Number of scratch tile buffer allocations during the most recent draw call.
+    pub fn last_tile_reallocs(&self) -> usize {
+        self.last_tile_reallocs
+    }
+
+    /// Cumulative scratch tile buffer allocations across all draw calls.
+    pub fn total_tile_reallocs(&self) -> u64 {
+        self.total_tile_reallocs
+    }
+
     pub fn resize(&mut self, width: u16, height: u16) {
         let (width, height) = (width.max(1), height.max(1));
         if (width, height) == (self.width, self.height) {
             return;
         }
         self.ctx.reset_and_resize(width, height);
+        self.tile_pool.clear();
         self.pixmap = Pixmap::new(width, height);
         self.width = width;
         self.height = height;
@@ -221,6 +257,8 @@ impl Painter {
         let started = std::time::Instant::now();
         #[cfg(target_arch = "wasm32")]
         let started = ();
+
+        self.last_tile_reallocs = 0;
 
         let scale = self.scale.max(0.25);
         let logical_w = ((self.width as f32 / scale).ceil() as u32).clamp(1, u16::MAX as u32) as u16;
@@ -265,9 +303,10 @@ impl Painter {
                     self.last_dirty_rects = 0;
                     self.last_scroll_blits = 0;
                     self.last_damage = None;
+                    self.last_damage_px = 0;
                     return elapsed_us(started);
                 }
-                if let Some(scroll) = detect_vertical_scroll(&self.cache.commands, &next)
+                if let Some(scroll) = detect_vertical_scroll(&self.cache.commands, &next, scale)
                     && try_vertical_scroll_blit(
                         &mut self.pixmap,
                         self.width,
@@ -285,7 +324,27 @@ impl Painter {
                         rect_to_px(scroll.clip.rect, self.width, self.height),
                     );
                 } else {
-                    diff_commands(&self.cache.commands, &next, 0, &mut dirty_rects);
+                    diff_commands(&self.cache.commands, &next, 0.0, &mut dirty_rects);
+                }
+            } else if explicit_dirty.is_empty() && explicit_scrolls.len() == 1 {
+                let sb = &explicit_scrolls[0];
+                if try_explicit_vertical_scroll_blit(
+                    &mut self.pixmap,
+                    self.width,
+                    self.height,
+                    scale,
+                    sb,
+                    &self.cache.commands,
+                    &next,
+                    &mut dirty_rects,
+                ) {
+                    blits = 1;
+                    union_px(
+                        &mut scroll_damage,
+                        rect_to_px(sb.clip, self.width, self.height),
+                    );
+                } else {
+                    diff_commands(&self.cache.commands, &next, 0.0, &mut dirty_rects);
                 }
             } else {
                 for sb in explicit_scrolls {
@@ -299,7 +358,7 @@ impl Painter {
                     }
                 }
                 if dirty_rects.is_empty() && blits == 0 {
-                    diff_commands(&self.cache.commands, &next, 0, &mut dirty_rects);
+                    diff_commands(&self.cache.commands, &next, 0.0, &mut dirty_rects);
                 }
             }
 
@@ -309,6 +368,7 @@ impl Painter {
                 self.last_dirty_rects = 0;
                 self.last_scroll_blits = 0;
                 self.last_damage = None;
+                self.last_damage_px = 0;
                 self.store_snapshot(next, background, scale);
                 return elapsed_us(started);
             }
@@ -326,6 +386,7 @@ impl Painter {
                 }
                 self.last_dirty_rects = tiles.len();
                 self.last_scroll_blits = blits;
+                self.last_damage_px = dirty_px as u64;
                 self.last_damage = damage.map(|r| {
                     (
                         r.x0 as u16,
@@ -339,6 +400,7 @@ impl Painter {
             } else if tiles.is_empty() && blits > 0 {
                 self.last_dirty_rects = 0;
                 self.last_scroll_blits = blits;
+                self.last_damage_px = 0;
                 self.last_damage = scroll_damage.map(|r| {
                     (
                         r.x0 as u16,
@@ -366,6 +428,7 @@ impl Painter {
         );
         self.last_dirty_rects = 1;
         self.last_scroll_blits = 0;
+        self.last_damage_px = (self.width as u64) * (self.height as u64);
         self.last_damage = Some((0, 0, self.width, self.height));
         self.store_snapshot(next, background, scale);
         elapsed_us(started)
@@ -402,19 +465,43 @@ impl Painter {
             height: (th as f32) * inv_scale + pad_logical * 2.0,
         };
 
-        let ctx = match self.tile_ctx.as_mut() {
-            Some(c) => {
-                c.reset_and_resize(tw, th);
-                c
+        let bw = tw
+            .saturating_add(TILE_BUCKET_PX - 1)
+            .checked_div(TILE_BUCKET_PX)
+            .unwrap_or(1)
+            .saturating_mul(TILE_BUCKET_PX)
+            .clamp(tw, self.width);
+        let bh = th
+            .saturating_add(TILE_BUCKET_PX - 1)
+            .checked_div(TILE_BUCKET_PX)
+            .unwrap_or(1)
+            .saturating_mul(TILE_BUCKET_PX)
+            .clamp(th, self.height);
+
+        let slot_idx = if let Some(idx) = self
+            .tile_pool
+            .iter()
+            .position(|(_, p)| p.width() == bw && p.height() == bh)
+        {
+            self.tile_pool[idx].0.reset();
+            idx
+        } else {
+            self.last_tile_reallocs += 1;
+            self.total_tile_reallocs += 1;
+            let entry = (RenderContext::new(bw, bh), Pixmap::new(bw, bh));
+            if self.tile_pool.len() < TILE_POOL_CAP {
+                self.tile_pool.push(entry);
+                self.tile_pool.len() - 1
+            } else {
+                self.tile_pool.remove(0);
+                self.tile_pool.push(entry);
+                self.tile_pool.len() - 1
             }
-            None => self.tile_ctx.insert(RenderContext::new(tw, th)),
         };
-        let pixmap = match self.tile_pixmap.as_mut() {
-            Some(p) if p.width() == tw && p.height() == th => p,
-            _ => self.tile_pixmap.insert(Pixmap::new(tw, th)),
-        };
+        let (ctx, pixmap) = &mut self.tile_pool[slot_idx];
 
         ctx.set_transform(Affine::IDENTITY);
+        ctx.push_clip_path(&KRect::new(0.0, 0.0, tw as f64, th as f64).to_path(0.1));
         ctx.set_paint(alpha(background));
         ctx.fill_rect(&KRect::new(0.0, 0.0, tw as f64, th as f64));
 
@@ -523,17 +610,19 @@ impl Painter {
         }
 
         ctx.set_transform(Affine::IDENTITY);
+        ctx.pop_clip_path();
         ctx.flush();
-        ctx.render(pixmap, &mut self.resources);
+        ctx.render(&mut *pixmap, &mut self.resources);
 
         // Copy tile scanlines into the main surface pixmap.
         let full_w = self.width as usize;
         let tw_usize = tw as usize;
+        let src_stride = pixmap.width() as usize;
         let dst = self.pixmap.data_mut();
-        let src = self.tile_pixmap.as_ref().expect("tile pixmap allocated").data();
+        let src = pixmap.data();
         for row in 0..(th as usize) {
             let dst_off = (tile.y0 + row) * full_w + tile.x0;
-            let src_off = row * tw_usize;
+            let src_off = row * src_stride;
             dst[dst_off..dst_off + tw_usize].copy_from_slice(&src[src_off..src_off + tw_usize]);
         }
     }
@@ -714,6 +803,14 @@ impl PaintBackend for Painter {
 
     fn cache_hits(&self) -> u64 {
         Painter::cache_hits(self)
+    }
+
+    fn last_tile_reallocs(&self) -> usize {
+        Painter::last_tile_reallocs(self)
+    }
+
+    fn last_damage_px(&self) -> u64 {
+        Painter::last_damage_px(self)
     }
 }
 
@@ -1510,14 +1607,19 @@ fn build_snapshot(commands: &[Command], width: u16, height: u16, text: &TextEngi
     let mut out = Vec::with_capacity(commands.len());
     for cmd in commands {
         let cur_xf = *xf_stack.last().unwrap_or(&ScaleTransform::identity());
+        let has_transform = !cur_xf.is_identity();
         match cmd {
             Command::PushClip(c) => {
                 let cur = *clip_stack.last().unwrap_or(&viewport);
                 let mapped = cur_xf.map_rect(c.rect);
-                clip_stack.push(intersect_rect(&cur, &mapped));
+                let next_clip = intersect_rect(&cur, &mapped);
+                clip_stack.push(next_clip);
                 out.push(CachedCmd {
                     cmd: cmd.clone(),
                     bounds: mapped,
+                    active_clip: next_clip,
+                    is_clipped: true,
+                    has_transform,
                     run_version: 0,
                 });
             }
@@ -1525,6 +1627,7 @@ fn build_snapshot(commands: &[Command], width: u16, height: u16, text: &TextEngi
                 if clip_stack.len() > 1 {
                     clip_stack.pop();
                 }
+                let cur = *clip_stack.last().unwrap_or(&viewport);
                 out.push(CachedCmd {
                     cmd: Command::PopClip,
                     bounds: Rect {
@@ -1533,12 +1636,16 @@ fn build_snapshot(commands: &[Command], width: u16, height: u16, text: &TextEngi
                         width: 0.0,
                         height: 0.0,
                     },
+                    active_clip: cur,
+                    is_clipped: clip_stack.len() > 1,
+                    has_transform,
                     run_version: 0,
                 });
             }
             Command::PushTransform(t) => {
                 let next_xf = compose_transforms(cur_xf, *t);
                 xf_stack.push(next_xf);
+                let cur = *clip_stack.last().unwrap_or(&viewport);
                 out.push(CachedCmd {
                     cmd: cmd.clone(),
                     bounds: Rect {
@@ -1547,6 +1654,9 @@ fn build_snapshot(commands: &[Command], width: u16, height: u16, text: &TextEngi
                         width: 0.0,
                         height: 0.0,
                     },
+                    active_clip: cur,
+                    is_clipped: clip_stack.len() > 1,
+                    has_transform: !next_xf.is_identity(),
                     run_version: 0,
                 });
             }
@@ -1554,6 +1664,8 @@ fn build_snapshot(commands: &[Command], width: u16, height: u16, text: &TextEngi
                 if xf_stack.len() > 1 {
                     xf_stack.pop();
                 }
+                let cur = *clip_stack.last().unwrap_or(&viewport);
+                let now_xf = *xf_stack.last().unwrap_or(&ScaleTransform::identity());
                 out.push(CachedCmd {
                     cmd: Command::PopTransform,
                     bounds: Rect {
@@ -1562,6 +1674,9 @@ fn build_snapshot(commands: &[Command], width: u16, height: u16, text: &TextEngi
                         width: 0.0,
                         height: 0.0,
                     },
+                    active_clip: cur,
+                    is_clipped: clip_stack.len() > 1,
+                    has_transform: !now_xf.is_identity(),
                     run_version: 0,
                 });
             }
@@ -1576,6 +1691,9 @@ fn build_snapshot(commands: &[Command], width: u16, height: u16, text: &TextEngi
                 out.push(CachedCmd {
                     cmd: cmd.clone(),
                     bounds,
+                    active_clip: cur,
+                    is_clipped: clip_stack.len() > 1,
+                    has_transform,
                     run_version,
                 });
             }
@@ -1650,14 +1768,21 @@ fn command_outer_bounds(cmd: &Command, text: &TextEngine) -> Rect {
 }
 
 fn snapshots_equal(a: &[CachedCmd], b: &[CachedCmd]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| cached_cmd_eq(x, y, 0))
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| cached_cmd_eq(x, y, 0.0))
 }
 
-fn cached_cmd_eq(a: &CachedCmd, b: &CachedCmd, dy: i32) -> bool {
+fn rect_approx_eq(a: &Rect, b: &Rect) -> bool {
+    (a.x - b.x).abs() <= 1e-3
+        && (a.y - b.y).abs() <= 1e-3
+        && (a.width - b.width).abs() <= 1e-3
+        && (a.height - b.height).abs() <= 1e-3
+}
+
+fn cached_cmd_eq(a: &CachedCmd, b: &CachedCmd, dy: f32) -> bool {
     if a.run_version != b.run_version {
         return false;
     }
-    if dy == 0 {
+    if dy == 0.0 {
         return match (&a.cmd, &b.cmd) {
             (Command::Image(ia), Command::Image(ib)) => {
                 ia == ib && Arc::ptr_eq(&ia.pixmap, &ib.pixmap)
@@ -1665,51 +1790,65 @@ fn cached_cmd_eq(a: &CachedCmd, b: &CachedCmd, dy: i32) -> bool {
             _ => a.cmd == b.cmd,
         };
     }
-    let dy_f = dy as f32;
     match (&a.cmd, &b.cmd) {
         (Command::Quad(qa), Command::Quad(qb)) => {
-            let mut shifted = *qa;
-            shifted.bounds.y += dy_f;
-            shifted == *qb
+            rect_approx_eq(&offset_rect(&qa.bounds, 0.0, dy), &qb.bounds)
+                && qa.background == qb.background
+                && qa.border_color == qb.border_color
+                && qa.border_colors == qb.border_colors
+                && qa.border_width == qb.border_width
+                && qa.border_widths == qb.border_widths
+                && qa.corner_radius == qb.corner_radius
+                && qa.corner_radii == qb.corner_radii
+                && qa.opacity == qb.opacity
+                && qa.shadow == qb.shadow
+                && qa.outline == qb.outline
         }
         (Command::Glyphs(ga), Command::Glyphs(gb)) => {
-            let mut shifted = *ga;
-            shifted.y += dy_f;
-            shifted == *gb
+            ga.run == gb.run
+                && (ga.x - gb.x).abs() <= 1e-3
+                && ((ga.y + dy) - gb.y).abs() <= 1e-3
+                && ga.opacity == gb.opacity
         }
         (Command::Decoration(da), Command::Decoration(db)) => {
-            let mut shifted = *da;
-            shifted.bounds.y += dy_f;
-            shifted == *db
+            rect_approx_eq(&offset_rect(&da.bounds, 0.0, dy), &db.bounds)
+                && da.background == db.background
+                && da.border_color == db.border_color
+                && da.border_width == db.border_width
+                && da.corner_radius == db.corner_radius
+                && da.underline_style == db.underline_style
+                && da.underline_color == db.underline_color
+                && da.opacity == db.opacity
         }
         (Command::Vector(va), Command::Vector(vb)) => {
             va.view_box == vb.view_box
                 && va.color == vb.color
                 && va.opacity == vb.opacity
-                && offset_rect(&va.bounds, 0.0, dy_f) == vb.bounds
+                && rect_approx_eq(&offset_rect(&va.bounds, 0.0, dy), &vb.bounds)
                 && va.layers == vb.layers
         }
         (Command::Image(ia), Command::Image(ib)) => {
             Arc::ptr_eq(&ia.pixmap, &ib.pixmap)
                 && ia.image == ib.image
-                && offset_rect(&ia.bounds, 0.0, dy_f) == ib.bounds
+                && rect_approx_eq(&offset_rect(&ia.bounds, 0.0, dy), &ib.bounds)
                 && ia.fit == ib.fit
                 && ia.opacity == ib.opacity
                 && ia.corner_radius == ib.corner_radius
                 && ia.corner_radii == ib.corner_radii
         }
         (Command::PushClip(ca), Command::PushClip(cb)) => {
-            offset_rect(&ca.rect, 0.0, dy_f) == cb.rect && ca.radii == cb.radii
+            ca.radii == cb.radii
+                && (ca.rect == cb.rect || rect_approx_eq(&offset_rect(&ca.rect, 0.0, dy), &cb.rect))
         }
         (Command::PopClip, Command::PopClip) => true,
-        (Command::PushTransform(ta), Command::PushTransform(tb)) => dy == 0 && ta == tb,
+        (Command::PushTransform(ta), Command::PushTransform(tb)) => dy == 0.0 && ta == tb,
         (Command::PopTransform, Command::PopTransform) => true,
         _ => false,
     }
 }
 
-fn diff_commands(old: &[CachedCmd], next: &[CachedCmd], dy: i32, dirty: &mut Vec<Rect>) {
-    const WINDOW: usize = 16;
+fn diff_commands(old: &[CachedCmd], next: &[CachedCmd], dy: f32, dirty: &mut Vec<Rect>) {
+    const WINDOW: usize = 64;
     let mut i = 0usize;
     let mut j = 0usize;
     while i < old.len() && j < next.len() {
@@ -1760,10 +1899,10 @@ struct ScrollPlan {
     old_end: usize,
     new_start: usize,
     new_end: usize,
-    dy: i32,
+    dy: f32,
 }
 
-fn detect_vertical_scroll(old: &[CachedCmd], next: &[CachedCmd]) -> Option<ScrollPlan> {
+fn detect_vertical_scroll(old: &[CachedCmd], next: &[CachedCmd], scale: f32) -> Option<ScrollPlan> {
     let old_clips = find_top_scroll_clips(old);
     let new_clips = find_top_scroll_clips(next);
 
@@ -1782,8 +1921,8 @@ fn detect_vertical_scroll(old: &[CachedCmd], next: &[CachedCmd]) -> Option<Scrol
         if has_transform {
             continue;
         }
-        // Look for a dominant integer vertical delta among matching runs/quads.
-        let mut dy_counts: Vec<(i32, usize)> = Vec::new();
+        // Look for a dominant physical-pixel-aligned vertical delta among matching runs/quads.
+        let mut dy_counts: Vec<(i32, f32, usize)> = Vec::new();
         for nj in *ns..*ne {
             let Some(ny) = command_y(&next[nj].cmd) else {
                 continue;
@@ -1796,24 +1935,26 @@ fn detect_vertical_scroll(old: &[CachedCmd], next: &[CachedCmd]) -> Option<Scrol
                     continue;
                 };
                 let delta = ny - oy;
-                let dy = delta.round() as i32;
-                if dy == 0 || (delta - dy as f32).abs() > 1e-3 {
+                let phys_raw = delta * scale;
+                let phys_dy = phys_raw.round() as i32;
+                if phys_dy == 0 || (phys_raw - phys_dy as f32).abs() > 1e-3 {
                     continue;
                 }
-                if dy.abs() >= nc.rect.height as i32 {
+                if delta.abs() >= nc.rect.height {
                     continue;
                 }
-                if cached_cmd_eq(&old[oi], &next[nj], dy) {
-                    if let Some(entry) = dy_counts.iter_mut().find(|(d, _)| *d == dy) {
-                        entry.1 += 1;
+                let logical_dy = phys_dy as f32 / scale;
+                if cached_cmd_eq(&old[oi], &next[nj], logical_dy) {
+                    if let Some(entry) = dy_counts.iter_mut().find(|(p, _, _)| *p == phys_dy) {
+                        entry.2 += 1;
                     } else {
-                        dy_counts.push((dy, 1));
+                        dy_counts.push((phys_dy, logical_dy, 1));
                     }
                     break;
                 }
             }
         }
-        if let Some((dy, count)) = dy_counts.into_iter().max_by_key(|(_, c)| *c)
+        if let Some((_, dy, count)) = dy_counts.into_iter().max_by_key(|(_, _, c)| *c)
             && count >= MIN_SCROLL_BLIT_CMDS
             && best.as_ref().is_none_or(|(bc, _)| count > *bc)
         {
@@ -1844,7 +1985,7 @@ fn try_vertical_scroll_blit(
     next: &[CachedCmd],
     dirty_rects: &mut Vec<Rect>,
 ) -> bool {
-    let raw_shift = scroll.dy as f32 * scale;
+    let raw_shift = scroll.dy * scale;
     let phys_dy = raw_shift.round() as i32;
     if phys_dy == 0 || (raw_shift - phys_dy as f32).abs() > 1e-3 {
         return false;
@@ -1942,7 +2083,7 @@ fn try_vertical_scroll_blit(
     diff_commands(
         &old[..scroll.old_start],
         &next[..scroll.new_start],
-        0,
+        0.0,
         dirty_rects,
     );
     diff_commands(
@@ -1954,7 +2095,7 @@ fn try_vertical_scroll_blit(
     diff_commands(
         &old[scroll.old_end..],
         &next[scroll.new_end..],
-        0,
+        0.0,
         dirty_rects,
     );
 
@@ -1966,6 +2107,193 @@ fn try_vertical_scroll_blit(
             dirty_rects.push(c.bounds);
         }
     }
+    true
+}
+
+fn is_draw_cmd(cmd: &Command) -> bool {
+    !matches!(
+        cmd,
+        Command::PushClip(_) | Command::PopClip | Command::PushTransform(_) | Command::PopTransform
+    )
+}
+
+/// Blit an explicit vertical scroll region supplied by `RenderCore::draw`,
+/// handling fragmented nested clips (rounded tables, code blocks, spilled
+/// icons), physical-pixel fractional deltas (e.g. `.5` at 2x Retina),
+/// scrollbar thumbs, and overlapping overlays in $O(N)$.
+#[allow(clippy::too_many_arguments)]
+fn try_explicit_vertical_scroll_blit(
+    pixmap: &mut Pixmap,
+    width: u16,
+    height: u16,
+    scale: f32,
+    sb: &ScrollBlit,
+    old: &[CachedCmd],
+    next: &[CachedCmd],
+    dirty_rects: &mut Vec<Rect>,
+) -> bool {
+    if sb.dx.abs() > 1e-4 || sb.dy.abs() <= 1e-4 {
+        return false;
+    }
+    let raw_shift = sb.dy * scale;
+    let phys_dy = raw_shift.round() as i32;
+    if phys_dy == 0 || (raw_shift - phys_dy as f32).abs() > 1e-3 {
+        return false;
+    }
+    let clip_rect = sb.clip;
+    let bx0 = (clip_rect.x * scale).ceil().clamp(0.0, width as f32) as usize;
+    let by0 = (clip_rect.y * scale).ceil().clamp(0.0, height as f32) as usize;
+    let bx1 = ((clip_rect.x + clip_rect.width) * scale)
+        .floor()
+        .clamp(0.0, width as f32) as usize;
+    let by1 = ((clip_rect.y + clip_rect.height) * scale)
+        .floor()
+        .clamp(0.0, height as f32) as usize;
+    let bh = by1.saturating_sub(by0);
+    let bw = bx1.saturating_sub(bx0);
+    let shift = phys_dy.unsigned_abs() as usize;
+    if bw < 16 || bh < 16 || shift == 0 || shift >= bh {
+        return false;
+    }
+
+    let is_inside = |c: &CachedCmd| c.is_clipped && rect_contains(&clip_rect, &c.active_clip);
+    let first_inside_old = old
+        .iter()
+        .position(|c| is_draw_cmd(&c.cmd) && is_inside(c))
+        .unwrap_or(old.len());
+    let first_inside_new = next
+        .iter()
+        .position(|c| is_draw_cmd(&c.cmd) && is_inside(c))
+        .unwrap_or(next.len());
+    if first_inside_old == old.len() || first_inside_new == next.len() {
+        return false;
+    }
+
+    let inv_scale = 1.0 / scale;
+    let blit_frect = Rect {
+        x: bx0 as f32 * inv_scale,
+        y: by0 as f32 * inv_scale,
+        width: bw as f32 * inv_scale,
+        height: bh as f32 * inv_scale,
+    };
+
+    // Everything painted behind the scroll clip inside `blit_frect` must be
+    // uniform solid fill so vertical pixel shifting is exact.
+    for c in &next[..first_inside_new] {
+        if !is_draw_cmd(&c.cmd) || !rects_intersect(&c.bounds, &blit_frect) {
+            continue;
+        }
+        match &c.cmd {
+            Command::Quad(q)
+                if q.shadow.is_none()
+                    && q.outline.is_none()
+                    && q.border_width <= 0.0
+                    && q.border_widths.is_none()
+                    && rect_contains(&q.bounds, &blit_frect)
+                    && q.corner_radius <= 0.0
+                    && q.corner_radii.is_none() => {}
+            _ => return false,
+        }
+    }
+
+    // Reject if any inside command uses a non-identity transform.
+    if old[first_inside_old..]
+        .iter()
+        .chain(&next[first_inside_new..])
+        .any(|c| is_draw_cmd(&c.cmd) && is_inside(c) && c.has_transform)
+    {
+        return false;
+    }
+
+    blit_vertical_slice(pixmap, bx0, by0, bx1, by1, phys_dy);
+
+    let pad_l = 2.0 * inv_scale;
+    let uncovered = if phys_dy < 0 {
+        let u_top = (by1 - shift) as f32 * inv_scale - inv_scale;
+        Rect {
+            x: clip_rect.x,
+            y: u_top,
+            width: clip_rect.width,
+            height: (clip_rect.y + clip_rect.height) - u_top + pad_l,
+        }
+    } else {
+        let u_bot = (by0 + shift) as f32 * inv_scale;
+        Rect {
+            x: clip_rect.x,
+            y: clip_rect.y,
+            width: clip_rect.width,
+            height: u_bot - clip_rect.y + pad_l,
+        }
+    };
+    dirty_rects.push(uncovered);
+
+    if (by0 as f32 * inv_scale - clip_rect.y).abs() > 1e-3 || phys_dy < 0 {
+        dirty_rects.push(Rect {
+            x: clip_rect.x,
+            y: clip_rect.y,
+            width: clip_rect.width,
+            height: pad_l,
+        });
+    }
+    if ((clip_rect.y + clip_rect.height) - by1 as f32 * inv_scale).abs() > 1e-3 || phys_dy > 0 {
+        dirty_rects.push(Rect {
+            x: clip_rect.x,
+            y: (by1 as f32 * inv_scale - pad_l).max(clip_rect.y),
+            width: clip_rect.width,
+            height: pad_l + inv_scale,
+        });
+    }
+
+    // Partition draw commands into before / inside / after so fragmented nested
+    // clips inside the scroll container are diffed uniformly at `sb.dy`, while
+    // scrollbar thumbs and overlays painted on top are diffed at `0.0` and
+    // repainted wherever they overlap `blit_frect`.
+    let old_before: Vec<CachedCmd> = old[..first_inside_old]
+        .iter()
+        .filter(|c| is_draw_cmd(&c.cmd))
+        .cloned()
+        .collect();
+    let next_before: Vec<CachedCmd> = next[..first_inside_new]
+        .iter()
+        .filter(|c| is_draw_cmd(&c.cmd))
+        .cloned()
+        .collect();
+
+    let mut old_inside = Vec::new();
+    let mut old_after = Vec::new();
+    for c in &old[first_inside_old..] {
+        if !is_draw_cmd(&c.cmd) {
+            continue;
+        }
+        if is_inside(c) {
+            old_inside.push(c.clone());
+        } else {
+            old_after.push(c.clone());
+        }
+    }
+
+    let mut next_inside = Vec::new();
+    let mut next_after = Vec::new();
+    for c in &next[first_inside_new..] {
+        if !is_draw_cmd(&c.cmd) {
+            continue;
+        }
+        if is_inside(c) {
+            next_inside.push(c.clone());
+        } else {
+            if c.bounds.width > 0.0
+                && c.bounds.height > 0.0
+                && rects_intersect(&c.bounds, &blit_frect)
+            {
+                dirty_rects.push(c.bounds);
+            }
+            next_after.push(c.clone());
+        }
+    }
+
+    diff_commands(&old_before, &next_before, 0.0, dirty_rects);
+    diff_commands(&old_inside, &next_inside, sb.dy, dirty_rects);
+    diff_commands(&old_after, &next_after, 0.0, dirty_rects);
     true
 }
 
@@ -2003,10 +2331,10 @@ fn command_y(cmd: &Command) -> Option<f32> {
 }
 
 fn blit_rect_scroll(pixmap: &mut Pixmap, sb: &ScrollBlit, scale: f32) -> Option<Rect> {
-    if sb.dx != 0 || sb.dy == 0 {
+    if sb.dx.abs() > 1e-4 || sb.dy.abs() <= 1e-4 {
         return None;
     }
-    let raw_shift = sb.dy as f32 * scale;
+    let raw_shift = sb.dy * scale;
     let phys_dy = raw_shift.round() as i32;
     if phys_dy == 0 || (raw_shift - phys_dy as f32).abs() > 1e-3 {
         return None;
@@ -3414,6 +3742,103 @@ mod tests {
         assert!(
             has_left_cap,
             "2x top-only rounded border missing curved left cap below straight top edge"
+        );
+    }
+
+    #[test]
+    fn explicit_scroll_blit_handles_2x_half_pixel_deltas_and_nested_clips_pixel_exact() {
+        let text = TextEngine::new();
+        let clip_rect = Rect {
+            x: 10.0,
+            y: 10.0,
+            width: 180.0,
+            height: 180.0,
+        };
+        let make_cmds = |scroll_y: f32| -> Vec<Command> {
+            let mut cmds = vec![
+                Command::Quad(Quad::plain(clip_rect, WHITE)),
+                Command::PushClip(ClipRect::rect(clip_rect)),
+            ];
+            for i in 0..8 {
+                let y = 14.0 + i as f32 * 30.0 - scroll_y;
+                if i == 3 {
+                    // Simulate a nested rounded box (like a Markdown table/code block)
+                    // that fragments the scroll clip into multiple PushClip regions.
+                    let sub = Rect {
+                        x: 20.0,
+                        y,
+                        width: 150.0,
+                        height: 22.0,
+                    };
+                    cmds.push(Command::PopClip);
+                    cmds.push(Command::PushClip(ClipRect {
+                        rect: intersect_rect(&clip_rect, &sub),
+                        radii: Corners::all(4.0),
+                    }));
+                    cmds.push(Command::Quad(Quad::plain(sub, Color::rgb(0.2, 0.4, 0.8))));
+                    cmds.push(Command::PopClip);
+                    cmds.push(Command::PushClip(ClipRect::rect(clip_rect)));
+                } else {
+                    cmds.push(Command::Quad(Quad::plain(
+                        Rect {
+                            x: 20.0,
+                            y,
+                            width: 150.0,
+                            height: 20.0,
+                        },
+                        Color::rgb(0.15 * (i as f32 % 5.0), 0.3, 0.5),
+                    )));
+                }
+            }
+            cmds.push(Command::PopClip);
+            // Overlay scrollbar thumb painted outside the scroll clip on top of content.
+            cmds.push(Command::Quad(Quad::plain(
+                Rect {
+                    x: 181.0,
+                    y: 13.0 + scroll_y * 0.4,
+                    width: 6.0,
+                    height: 60.0,
+                },
+                Color::rgba(0.0, 0.0, 0.0, 0.3),
+            )));
+            cmds
+        };
+
+        let mut inc = Painter::new(400, 400);
+        inc.set_scale(2.0);
+        inc.draw(&make_cmds(0.0), WHITE, &text);
+
+        // Scroll by fractional 4.5 logical px (exact 9 physical px at 2x Retina).
+        let cmds_next = make_cmds(4.5);
+        let blits = [ScrollBlit {
+            clip: clip_rect,
+            dx: 0.0,
+            dy: -4.5,
+        }];
+        let _ = inc.draw_with_damage_timed(&cmds_next, WHITE, &text, &[], &blits);
+        assert_eq!(inc.last_scroll_blits(), 1, "explicit 2x .5 scroll should blit");
+
+        let mut fresh = Painter::new(400, 400);
+        fresh.set_scale(2.0);
+        fresh.draw(&cmds_next, WHITE, &text);
+        assert_eq!(
+            inc.pixels(),
+            fresh.pixels(),
+            "explicit scroll-blit pixels must match full-frame render"
+        );
+
+        // Repeated scroll ticks should stabilize inside the bounded tile pool
+        // instead of reallocating scratch pixmaps on every step.
+        for step in 2..=20 {
+            let y = step as f32 * 4.5;
+            let cmds_step = make_cmds(y);
+            let _ = inc.draw_with_damage_timed(&cmds_step, WHITE, &text, &[], &blits);
+            assert_eq!(inc.last_scroll_blits(), 1);
+        }
+        assert!(
+            inc.total_tile_reallocs() <= TILE_POOL_CAP as u64,
+            "tile pool should stay bounded at <= {TILE_POOL_CAP} allocations across 20 scroll ticks, got {}",
+            inc.total_tile_reallocs()
         );
     }
 }

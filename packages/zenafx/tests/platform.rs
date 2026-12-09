@@ -768,3 +768,108 @@ fn vector_image_overlay_and_text_extensions_through_platform() {
     rt.drop_image(img_id).unwrap();
     assert_eq!(rt.image_size(img_id).unwrap(), None);
 }
+
+#[test]
+fn scroll_property_watcher_skips_subtree_style_resolution() {
+    use zenafx::loader::style::WatcherUpdate;
+    use zenafx_render::types::Overflow;
+
+    let mut rt = platform();
+    let root = rt.root().unwrap();
+    let mut nodes = vec![NodeDef {
+        own_box: OwnBox {
+            width: Length::Px(200.0),
+            height: Length::Px(100.0),
+            overflow_y: Overflow::Scroll,
+            ..OwnBox::default()
+        },
+        layout: Layout::Flex(Flex {
+            axis: Axis::Column,
+            ..Flex::default()
+        }),
+        style: NodeStyle::Fill(BoxStyle {
+            background: Some(Color::rgb(1.0, 1.0, 1.0)),
+            opacity: 1.0,
+            ..BoxStyle::default()
+        }),
+        first_child: 1,
+        child_count: 10,
+        is_slot: false,
+        cursor: None,
+        focusable: false,
+        editable: false,
+        unselectable: false,
+        semantics: None,
+    }];
+    for _ in 0..10 {
+        nodes.push(NodeDef {
+            own_box: OwnBox {
+                width: Length::Px(180.0),
+                height: Length::Px(40.0),
+                shrink: 0.0,
+                ..OwnBox::default()
+            },
+            layout: Layout::Flex(Flex::default()),
+            style: NodeStyle::Fill(BoxStyle {
+                background: Some(Color::rgb(0.9, 0.9, 0.9)),
+                opacity: 1.0,
+                ..BoxStyle::default()
+            }),
+            first_child: 0,
+            child_count: 0,
+            is_slot: false,
+            cursor: None,
+            focusable: false,
+            editable: false,
+            unselectable: false,
+            semantics: None,
+        });
+    }
+    rt.render(
+        root,
+        TemplateRef::Fresh(TemplateDef {
+            id: 42,
+            nodes,
+            bindings: vec![],
+        }),
+        vec![],
+    )
+    .unwrap();
+
+    // Register a property watcher on ScrollY (the exact pattern used by TextArea / ScrollView).
+    let _ = rt
+        .watch_property(root, 0, 77, StyleKey::Host(HostAttribute::ScrollY))
+        .unwrap();
+    let _ = rt.draw(Size {
+        width: 200.0,
+        height: 100.0,
+    });
+    let _ = rt.take_watcher_updates().unwrap();
+    let _ = rt.take_platform_stats();
+
+    // Wheel-scroll the container; watcher must receive the new ScrollY,
+    // while zero logical nodes undergo style cascade resolution!
+    let (_, needs_redraw) = rt
+        .pointer(PointerInput::Wheel {
+            x: 50.0,
+            y: 50.0,
+            dx: 0.0,
+            dy: 40.0,
+        })
+        .unwrap();
+    assert!(needs_redraw);
+    let stats = rt.take_platform_stats();
+    assert_eq!(
+        stats.style_nodes_visited, 0,
+        "pure ScrollY property watcher must not trigger resolveNodeAndSubtree"
+    );
+    let updates = rt.take_watcher_updates().unwrap();
+    assert!(
+        updates.iter().any(|u| matches!(
+            u,
+            WatcherUpdate::Property(p)
+                if p.watcher == 77 && matches!(p.value, Some(StyleValue::Number(y)) if (y - 40.0).abs() < 0.5)
+        )),
+        "expected ScrollY watcher update with value 40.0, got {updates:?}"
+    );
+}

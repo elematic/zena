@@ -389,6 +389,19 @@ pub fn add_core_to_linker(linker: &mut Linker<CoreHostState>) -> Result<()> {
     Ok(())
 }
 
+/// Platform component counters returned by `take-platform-stats`.
+#[derive(Copy, Clone, Debug, Default, ComponentType, Lift, Lower)]
+#[component(record)]
+pub struct PlatformStats {
+    #[component(name = "style-nodes-visited")]
+    pub style_nodes_visited: u32,
+    pub stylesheets: u32,
+    #[component(name = "logical-nodes")]
+    pub logical_nodes: u32,
+    pub listeners: u32,
+    pub watchers: u32,
+}
+
 /// A live instance of the ZenaFX platform component running synchronously over
 /// [`RenderCore`].
 pub struct PlatformRuntime {
@@ -455,7 +468,11 @@ pub struct PlatformRuntime {
     f_find_logical_nodes: TypedFunc<(u32, Option<String>), (Vec<PlatformNodeSummary>,)>,
     f_logical_node_metrics: TypedFunc<(u32, Option<u32>), (Option<PlatformNodeMetrics>,)>,
     f_logical_text_metrics: TypedFunc<(u32,), (Option<TextMetrics>,)>,
+    f_take_platform_stats: Option<TypedFunc<(), (PlatformStats,)>>,
     last_style_us: u64,
+    pointer_style_us: u64,
+    draw_style_us: u64,
+    wit_calls_frame: u32,
 }
 
 fn export_func<Params, Results>(
@@ -545,6 +562,7 @@ impl PlatformRuntime {
         let core = state.core.clone();
         let text = state.text.clone();
         let mut store = Store::new(engine, state);
+        let _ = zena_runtime::engine::reserve_gc_heap_or(&mut store, 16);
 
         let instance = linker
             .instantiate(&mut store, component)
@@ -619,6 +637,7 @@ impl PlatformRuntime {
             export_func(&instance, &mut store, &iface, "logical-node-metrics")?;
         let f_logical_text_metrics =
             export_func(&instance, &mut store, &iface, "logical-text-metrics")?;
+        let f_take_platform_stats = export_func(&instance, &mut store, &iface, "take-platform-stats").ok();
 
         let mut rt = Self {
             store,
@@ -681,7 +700,11 @@ impl PlatformRuntime {
             f_find_logical_nodes,
             f_logical_node_metrics,
             f_logical_text_metrics,
+            f_take_platform_stats,
             last_style_us: 0,
+            pointer_style_us: 0,
+            draw_style_us: 0,
+            wit_calls_frame: 0,
         };
         let initial_env = rt.core.lock().unwrap().env();
         let _ = rt.on_core_events(vec![CoreEvent::EnvChanged(initial_env)]);
@@ -1138,33 +1161,76 @@ impl PlatformRuntime {
         std::mem::take(&mut self.last_style_us)
     }
 
+    pub fn take_pointer_style_us(&mut self) -> u64 {
+        std::mem::take(&mut self.pointer_style_us)
+    }
+
+    pub fn take_draw_style_us(&mut self) -> u64 {
+        std::mem::take(&mut self.draw_style_us)
+    }
+
+    pub fn take_wit_calls_frame(&mut self) -> u32 {
+        std::mem::take(&mut self.wit_calls_frame)
+    }
+
+    pub fn platform_gc_heap_bytes(&self) -> u64 {
+        self.store.gc_heap_capacity() as u64
+    }
+
+    pub fn take_platform_stats(&mut self) -> PlatformStats {
+        if let Some(ref f) = self.f_take_platform_stats {
+            match f.call(&mut self.store, ()) {
+                Ok((stats,)) => return stats,
+                Err(e) => log::warn!("platform take-platform-stats failed: {e:?}"),
+            }
+        }
+        PlatformStats::default()
+    }
+
     /// Solve and draw one frame in [`RenderCore`], flushing any watched core
-    /// events into the platform component and returning any `enter`/`leave`
-    /// deliveries owed because layout moved nodes under a stationary pointer.
-    pub fn draw_with_owed(&mut self, available: Size) -> Result<(Vec<Command>, Vec<Delivery>)> {
-        let (mut cmds, events, draw_hover, pos) = {
+    /// events into the platform component and returning explicit scroll-blit
+    /// hints plus any `enter`/`leave` deliveries owed because layout moved
+    /// nodes under a stationary pointer.
+    pub fn draw_with_owed(
+        &mut self,
+        available: Size,
+    ) -> Result<(Vec<Command>, Vec<zenafx_render::paint::ScrollBlit>, Vec<Delivery>)> {
+        let (mut cmds, mut scroll_blits, events, draw_hover, pos) = {
             let mut core = self.core.lock().unwrap();
             let mut text = self.text.lock().unwrap();
             let cmds = core.draw(available, &mut text);
+            let scroll_blits = core.take_scroll_blits();
             let events = core.take_events();
             let draw_hover = core.take_draw_hover();
             let pos = core.pointer_pos();
-            (cmds, events, draw_hover, pos)
+            (cmds, scroll_blits, events, draw_hover, pos)
         };
         if !events.is_empty() {
             let t0 = Instant::now();
+            self.wit_calls_frame = self.wit_calls_frame.saturating_add(1);
             let restyled = self.on_core_events(events)?;
-            self.last_style_us = self.last_style_us.saturating_add(t0.elapsed().as_micros() as u64);
+            let us = t0.elapsed().as_micros() as u64;
+            self.last_style_us = self.last_style_us.saturating_add(us);
+            self.draw_style_us = self.draw_style_us.saturating_add(us);
             if restyled {
                 let mut core = self.core.lock().unwrap();
                 let mut text = self.text.lock().unwrap();
                 cmds = core.draw(available, &mut text);
+                if core.last_draw_stats().did_solve {
+                    scroll_blits.clear();
+                } else {
+                    let extra = core.take_scroll_blits();
+                    if !extra.is_empty() {
+                        scroll_blits = extra;
+                    }
+                }
                 let _ = core.take_events();
             }
         }
         let owed = match draw_hover {
             Some(under) => {
                 let mods = self.core.lock().unwrap().modifiers();
+                self.wit_calls_frame = self.wit_calls_frame.saturating_add(1);
                 let (deliveries,) = self.f_route_pointer.call(
                     &mut self.store,
                     (PointerKind::Enter, under, pos.0, pos.1, 0, mods, 0, false),
@@ -1173,12 +1239,12 @@ impl PlatformRuntime {
             }
             None => Vec::new(),
         };
-        Ok((cmds, owed))
+        Ok((cmds, scroll_blits, owed))
     }
 
     /// Solve and draw one frame in [`RenderCore`], discarding owed deliveries.
     pub fn draw(&mut self, available: Size) -> Result<Vec<Command>> {
-        let (cmds, _) = self.draw_with_owed(available)?;
+        let (cmds, _, _) = self.draw_with_owed(available)?;
         Ok(cmds)
     }
 
@@ -1193,7 +1259,17 @@ impl PlatformRuntime {
             let pos = core.pointer_pos();
             (outcome, was_captured, pos)
         };
-        let restyled = self.on_core_events(outcome.events)?;
+        let restyled = if !outcome.events.is_empty() {
+            let t0 = Instant::now();
+            self.wit_calls_frame = self.wit_calls_frame.saturating_add(1);
+            let r = self.on_core_events(outcome.events)?;
+            let us = t0.elapsed().as_micros() as u64;
+            self.last_style_us = self.last_style_us.saturating_add(us);
+            self.pointer_style_us = self.pointer_style_us.saturating_add(us);
+            r
+        } else {
+            false
+        };
         let (kind, x, y, button) = match input {
             PointerInput::Moved { x, y } => (PointerKind::Move, x, y, 0),
             PointerInput::Button {
@@ -1212,6 +1288,7 @@ impl PlatformRuntime {
             PointerInput::Left => (PointerKind::Leave, 0.0, 0.0, 0),
             PointerInput::Cancel => (PointerKind::Cancel, pos.0, pos.1, 0),
         };
+        self.wit_calls_frame = self.wit_calls_frame.saturating_add(1);
         let (deliveries,) = self.f_route_pointer.call(
             &mut self.store,
             (
@@ -1238,26 +1315,44 @@ impl PlatformRuntime {
         button: u8,
         click_count: u8,
     ) -> Result<Vec<Delivery>> {
+        self.route_pointer_with_capture(kind, target, x, y, button, click_count, false)
+    }
+
+    /// Route a synthetic pointer event directly to a target render node ID with
+    /// explicit `captured` scope matching.
+    pub fn route_pointer_with_capture(
+        &mut self,
+        kind: PointerKind,
+        target: Option<u32>,
+        x: f32,
+        y: f32,
+        button: u8,
+        click_count: u8,
+        captured: bool,
+    ) -> Result<Vec<Delivery>> {
         let mods = self.core.lock().unwrap().modifiers();
         let (deliveries,) = self.f_route_pointer.call(
             &mut self.store,
-            (kind, target, x, y, button, mods, click_count, false),
+            (kind, target, x, y, button, mods, click_count, captured),
         )?;
         Ok(deliveries)
     }
 
     /// Capture the pointer for the node owning `listener_id`, restoring any
     /// text selection started by the press and restyling if needed.
-    pub fn capture_listener(&mut self, listener_id: u32) -> Result<bool> {
+    ///
+    /// Returns `(needs_redraw, captured)`. When `captured` is `false`, the
+    /// pointer button was already released before the listener replied.
+    pub fn capture_listener(&mut self, listener_id: u32) -> Result<(bool, bool)> {
         let target = self.capture_target(listener_id)?;
-        let events = {
+        let (captured, events) = {
             let mut core = self.core.lock().unwrap();
-            core.capture_pointer(target);
-            core.take_events()
+            let captured = core.capture_pointer(target);
+            (captured, core.take_events())
         };
         let restyled = self.on_core_events(events)?;
         let dirty = self.core.lock().unwrap().dirty;
-        Ok(restyled || dirty)
+        Ok((restyled || dirty, captured))
     }
 
     /// Perform the native default action for a key whose default was not

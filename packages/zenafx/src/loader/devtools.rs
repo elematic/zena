@@ -756,7 +756,7 @@ pub fn capture_scene_png_to_file(
             }
             prev
         };
-        let (commands, _) = rt
+        let (commands, _, _) = rt
             .draw_with_owed(size)
             .map_err(|e| format!("platform draw failed: {e:?}"))?;
         let crop_rect = if let Some(nid) = node_id {

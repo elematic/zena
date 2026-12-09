@@ -43,6 +43,7 @@ export class ScrollView extends View {
   var #scrollY: f32 = 0.0;
   var #reachY: f32 = 0.0;
   var #mountedInstance: TemplateInstance | null = null;
+  var #scrollWatched: boolean = false;
 
   new(axis: ScrollAxis = ScrollAxis.Vertical, maxHeight: Length | null = null, maxWidth: Length | null = null, onScroll: ((scrollY: f32, reachY: f32) => void) | null = null, role: Role = Role.Generic, ariaLabel: String | null = null, style: Style | null = null) : #axis = axis, #maxHeight = maxHeight, #maxWidth = maxWidth, #onScroll = onScroll, #role = role, #ariaLabel = ariaLabel, #style = style, super() {}
 
@@ -88,12 +89,16 @@ export class ScrollView extends View {
     }
     set(v) {
       this.#onScroll = v;
+      if (v != null) {
+        this.#ensureScrollWatch();
+      }
     }
   }
 
   /** Latest reported vertical scroll offset in logical pixels. */
   scrollY: f32 {
     get {
+      this.#ensureScrollWatch();
       return this.#scrollY;
     }
   }
@@ -101,8 +106,35 @@ export class ScrollView extends View {
   /** Latest reported vertical scroll reach in logical pixels. */
   scrollReachY: f32 {
     get {
+      this.#ensureScrollWatch();
       return this.#reachY;
     }
+  }
+
+  #ensureScrollWatch(): void {
+    if (this.#scrollWatched) {
+      return;
+    }
+    let inst = this.#mountedInstance;
+    if (inst == null) {
+      return;
+    }
+    this.#scrollWatched = true;
+    inst.watchScroll(
+      0 as u32,
+      (y, reach) => {
+        unowned(
+          () => {
+            this.#scrollY = y;
+            this.#reachY = reach;
+            let cb = this.#onScroll;
+            if (cb != null) {
+              cb(y, reach);
+            }
+          }
+        );
+      }
+    );
   }
 
   /** Scroll the container to `(x, y)`, clamped by the host to valid scroll reach. */
@@ -151,26 +183,16 @@ export class ScrollView extends View {
       Slot {}
     };
     this.#mountedInstance = inst;
-    inst.watchScroll(
-      0 as u32,
-      (y, reach) => {
-        unowned(
-          () => {
-            this.#scrollY = y;
-            this.#reachY = reach;
-            let cb = this.#onScroll;
-            if (cb != null) {
-              cb(y, reach);
-            }
-          }
-        );
-      }
-    );
+    this.#scrollWatched = false;
+    if (this.#onScroll != null) {
+      this.#ensureScrollWatch();
+    }
     return inst;
   }
 
   dispose(): void {
     this.#mountedInstance = null;
+    this.#scrollWatched = false;
     super.dispose();
   }
 }

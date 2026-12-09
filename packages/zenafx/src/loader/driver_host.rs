@@ -143,18 +143,23 @@ impl TestDriverInner {
             height: self.height as f32,
         };
         let (raster_us, owed, updates, dismissals) = {
-            let mut rt = self.platform.lock().unwrap();
-            let (commands, owed) = rt.draw_with_owed(size).unwrap_or_else(|e| {
-                log::error!("platform draw failed in test driver: {e:?}");
-                (Vec::new(), Vec::new())
-            });
-            let updates = rt.take_watcher_updates().unwrap_or_default();
-            let dismissals = rt.take_overlay_dismissals().unwrap_or_default();
+            let (commands, scroll_blits, owed, updates, dismissals) = {
+                let mut rt = self.platform.lock().unwrap();
+                let (commands, scroll_blits, owed) = rt.draw_with_owed(size).unwrap_or_else(|e| {
+                    log::error!("platform draw failed in test driver: {e:?}");
+                    (Vec::new(), Vec::new(), Vec::new())
+                });
+                let updates = rt.take_watcher_updates().unwrap_or_default();
+                let dismissals = rt.take_overlay_dismissals().unwrap_or_default();
+                (commands, scroll_blits, owed, updates, dismissals)
+            };
             let text_guard = self.text.lock().unwrap();
-            let raster_us = self.painter.draw_timed(
+            let raster_us = self.painter.draw_with_damage_timed(
                 &commands,
                 crate::ui::types::Color::rgb(1.0, 1.0, 1.0),
                 &text_guard,
+                &[],
+                &scroll_blits,
             );
             (raster_us, owed, updates, dismissals)
         };

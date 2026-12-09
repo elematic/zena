@@ -78,6 +78,10 @@ enum Command {
         #[arg(long)]
         perf: bool,
 
+        /// Write structured per-frame performance history JSON (`{summary, frames}`) to this file.
+        #[arg(long = "perf-json", value_name = "JSON")]
+        perf_json: Option<String>,
+
         /// Allow child .wasm execution via zena:wasm.
         #[arg(long = "allow-wasm", alias = "allow-spawn")]
         allow_wasm: bool,
@@ -181,6 +185,10 @@ enum Command {
         /// Print per-frame render performance timings to stderr.
         #[arg(long)]
         perf: bool,
+
+        /// Write structured per-frame performance history JSON (`{summary, frames}`) to this file.
+        #[arg(long = "perf-json", value_name = "JSON")]
+        perf_json: Option<String>,
 
         /// Allow child .wasm execution via zena:wasm in the target app.
         #[arg(long = "allow-wasm", alias = "allow-spawn")]
@@ -560,6 +568,7 @@ fn main() -> Result<()> {
                 platform,
                 font_dir,
                 perf,
+                perf_json,
                 allow_wasm,
                 dirs,
                 args,
@@ -626,6 +635,10 @@ fn main() -> Result<()> {
                     let json = serde_json::to_string_pretty(&session.inspect_tree())?;
                     std::fs::write(tree_path, json)?;
                 }
+                if let Some(ref perf_path) = perf_json {
+                    let json = serde_json::to_string_pretty(&session.perf_history())?;
+                    std::fs::write(perf_path, json)?;
+                }
                 Ok(())
             }
             Command::Driver {
@@ -672,6 +685,7 @@ fn main() -> Result<()> {
                 platform,
                 font_dir,
                 perf,
+                perf_json,
                 allow_wasm,
                 dirs,
                 args,
@@ -713,6 +727,10 @@ fn main() -> Result<()> {
                 if perf {
                     let final_perf = session.frame();
                     eprintln!("{}", zenafx::driver::format_perf_line(&final_perf));
+                }
+                if let Some(ref perf_path) = perf_json {
+                    let json = serde_json::to_string_pretty(&session.perf_history())?;
+                    std::fs::write(perf_path, json)?;
                 }
                 if code != 0 {
                     std::process::exit(code);

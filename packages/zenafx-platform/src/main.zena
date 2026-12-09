@@ -123,6 +123,7 @@ import {
   Delivery,
   WatcherUpdate,
   InspectNodeStyles,
+  PlatformStats,
 } from 'zenafx:platform/runtime';
 import {GrowableArray, HashMap} from 'zena:collections';
 import {Option, Some, some, none} from 'zena:core';
@@ -139,6 +140,7 @@ import {
   lastHoverLogical,
   overlayDismissals,
   hostEnv,
+  nodes,
   nodes,
   renderToLogical,
   templates,
@@ -162,6 +164,7 @@ import {
   nearestRenderLogical,
   isAtOrBeneath,
   addWatchFlag,
+  addStyleWatchFlag,
   emitFlatChildren,
   localCoords,
   copyU32Array,
@@ -184,6 +187,9 @@ import {
   refreshFromNode,
   refreshDirtyNodes,
   applyInheritedScopeWatchBits,
+  nodeNeedsScrollStyle,
+  nodeNeedsSizeStyle,
+  evaluateWatchersForNode,
   queryResolvedProperty,
   registerConditionWatcher,
   registerPropertyWatcher,
@@ -191,6 +197,9 @@ import {
   recordEndedWatchersForNode,
   drainWatcherUpdates,
   inspectNodeStyles,
+  takeStyleNodesVisited,
+  stylesheetCount,
+  watcherCount,
 } from './style.zena';
 
 // ============================================================================
@@ -1043,16 +1052,17 @@ function collectBranchDiffRoots(oldId: u32, nextId: u32, out: GrowableArray<u32>
     && oldPath[common] == newPath[common]) {
     common += 1;
   }
-  if (common < oldPath.length) {
-    out.push(oldPath[common]);
+  for (var i = common; i < oldPath.length; i += 1) {
+    out.push(oldPath[i]);
   }
-  if (common < newPath.length) {
-    out.push(newPath[common]);
+  for (var i = common; i < newPath.length; i += 1) {
+    out.push(newPath[i]);
   }
 }
 
 export function onCoreEvents(events: Array<CoreEvent>): boolean {
   let dirty = new GrowableArray<u32>();
+  var envChanged = false;
   for (let ev in events) {
     if (ev is CoreEventHoverTarget) {
       let next = logicalForRender(ev.value);
@@ -1093,7 +1103,11 @@ export function onCoreEvents(events: Array<CoreEvent>): boolean {
             n.hasSize = true;
             n.measuredWidth = ns.width;
             n.measuredHeight = ns.height;
-            dirty.push(lid);
+            if (nodeNeedsSizeStyle(n)) {
+              dirty.push(lid);
+            } else if (styleEngineActive) {
+              evaluateWatchersForNode(n);
+            }
           }
         }
       }
@@ -1112,16 +1126,18 @@ export function onCoreEvents(events: Array<CoreEvent>): boolean {
             n.scrollY = sc.scrollY;
             n.scrollRangeX = sc.reachX;
             n.scrollRangeY = sc.reachY;
-            dirty.push(lid);
+            if (nodeNeedsScrollStyle(n)) {
+              dirty.push(lid);
+            } else if (styleEngineActive) {
+              evaluateWatchersForNode(n);
+            }
           }
         }
       }
     } else if (ev is CoreEventEnvChanged) {
       if (!hostEnvEqual(hostEnv, ev.value)) {
         setHostEnv(ev.value);
-        if (rootLogicalId != 0 as u32) {
-          dirty.push(rootLogicalId);
-        }
+        envChanged = true;
       }
     } else if (ev is CoreEventOverlayDismissed) {
       let lid = logicalForRenderId(ev.value.id);
@@ -1130,11 +1146,15 @@ export function onCoreEvents(events: Array<CoreEvent>): boolean {
       }
     }
   }
-  if (dirty.length == 0 || !styleEngineActive) {
+  if ((!envChanged && dirty.length == 0) || !styleEngineActive) {
     return false;
   }
   let ops = new GrowableArray<RenderOp>();
-  let changed = refreshDirtyNodes(dirty, ops);
+  let changed = if (envChanged) {
+    refreshStyleTree(ops);
+  } else {
+    refreshDirtyNodes(dirty, ops);
+  };
   flushOps(ops);
   return changed;
 }
@@ -1512,7 +1532,7 @@ export function setDeclarations(node: u32, target: u32, decls: Array<Declaration
   tn.inlineDecls = copy;
   let ops = new GrowableArray<RenderOp>();
   let bits = declsWatchBits(decls);
-  addWatchFlag(tn.id, bits, ops);
+  addStyleWatchFlag(tn.id, bits, ops);
   refreshFromNode(tn, ops);
   flushOps(ops);
   return true;
@@ -1741,6 +1761,16 @@ export function logicalIdForRender(renderId: u32): Option<u32> {
     return some(lid);
   }
   return none;
+}
+
+export function takePlatformStats(): PlatformStats {
+  return new PlatformStats(
+    takeStyleNodesVisited(),
+    stylesheetCount(),
+    nodes.size as u32,
+    listenerOwner.size as u32,
+    watcherCount()
+  );
 }
 
 export function setMark(node: u32, target: u32, mark: String): boolean {

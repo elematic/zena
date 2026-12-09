@@ -262,6 +262,35 @@ fn zfx_driver_http_server_and_screenshot_cli_work() {
     let (pw, ph, _) = decode_rgba_png(&png).expect("png from /screenshot");
     assert_eq!((pw, ph), (600, 400));
 
+    // Verify new observability endpoints: /perf/history, /perf/reset, /state, /input/batch, settle:false.
+    let (status, state_body) = http_request(port, "GET", "/state", None);
+    assert_eq!(status, 200);
+    let state_json: serde_json::Value = serde_json::from_slice(&state_body).expect("state json");
+    assert!(state_json["render_nodes"].as_u64().unwrap_or(0) > 0);
+    assert!(state_json["platform_gc_heap_bytes"].as_u64().unwrap_or(0) > 0);
+    assert!(state_json["app_gc_heap_bytes"].as_u64().unwrap_or(0) > 0);
+
+    let (status, _) = http_request(port, "POST", "/perf/reset", Some("{}"));
+    assert_eq!(status, 200);
+    let (status, batch_body) = http_request(
+        port,
+        "POST",
+        "/input/batch",
+        Some(r#"{"events":[{"kind":"move","x":10,"y":10},{"kind":"wheel","x":10,"y":10,"dx":0,"dy":10}],"frame":true}"#),
+    );
+    assert_eq!(status, 200);
+    let batch_json: serde_json::Value = serde_json::from_slice(&batch_body).expect("batch json");
+    assert_eq!(batch_json["events"].as_u64(), Some(2));
+    assert_eq!(batch_json["frames"].as_u64(), Some(1));
+
+    let (status, hist_body) = http_request(port, "GET", "/perf/history", None);
+    assert_eq!(status, 200);
+    let hist_json: serde_json::Value = serde_json::from_slice(&hist_body).expect("history json");
+    assert_eq!(hist_json["summary"]["frame_count"].as_u64(), Some(1));
+    assert!(hist_json["frames"][0]["commit_us"].is_u64());
+    assert!(hist_json["frames"][0]["pointer_style_us"].is_u64());
+    assert!(hist_json["frames"][0]["draw_style_us"].is_u64());
+
     let (status, _) = http_request(port, "POST", "/shutdown", Some("{}"));
     assert_eq!(status, 200);
     let exit = child.wait().expect("wait driver exit");

@@ -73,7 +73,8 @@ import {
   defineAttribute,
   defineStylesheet,
 } from 'zenafx:host/style';
-import {Builder, Option, Some, some, none} from 'zena:core';
+import {HashMap} from 'zena:collections';
+import {Builder, Option, Some, StringBuilder, some, none} from 'zena:core';
 
 /** Edge insets (padding, margin, border widths) in pixels: `all`, `x`/`y`, and per-side overrides. */
 export type Insets = {all?: f32, x?: f32, y?: f32, top?: f32, right?: f32, bottom?: f32, left?: f32};
@@ -1780,8 +1781,114 @@ export function stylePropsToDeclarations(s: StyleProps, custom: Array<CustomDecl
   return out;
 }
 
+let registeredFlatSheetIds = new HashMap<String, u32>();
+
+function appendStyleKey(sb: StringBuilder, key: StyleKey) {
+  if (key is StyleKeyHost) {
+    sb.append(`H:${(key.value as i32)}`);
+  } else if (key is StyleKeyBuiltin) {
+    sb.append(`B:${(key.value as i32)}`);
+  } else if (key is StyleKeyCustom) {
+    sb.append(`C:${key.value}`);
+  }
+}
+
+function appendStyleValue(sb: StringBuilder, val: StyleValue) {
+  if (val is StyleValueFlag) {
+    sb.append(if (val.value) 'f:1' else 'f:0');
+  } else if (val is StyleValueNumber) {
+    sb.append(`n:${val.value}`);
+  } else if (val is StyleValueLength) {
+    let l = val.value;
+    if (l is LengthAuto) {
+      sb.append('l:a');
+    } else if (l is LengthPx) {
+      sb.append(`l:p:${l.value}`);
+    } else if (l is LengthPercent) {
+      sb.append(`l:%:${l.value}`);
+    }
+  } else if (val is StyleValueColor) {
+    let c = val.value;
+    sb.append(`c:${c.r},${c.g},${c.b},${c.a}`);
+  } else if (val is StyleValueKeyword) {
+    sb.append(`k:${val.value}`);
+  } else if (val is StyleValueText) {
+    sb.append(`t:${val.value.utf8.length}:${val.value}`);
+  } else if (val is StyleValueUseProp) {
+    sb.append('up:');
+    appendStyleKey(sb, val.value);
+  } else if (val is StyleValueUseAttribute) {
+    sb.append('ua:');
+    appendStyleKey(sb, val.value);
+  }
+}
+
+function appendWitCondition(sb: StringBuilder, c: WitCondition) {
+  if (c is ConditionFlag) {
+    sb.append('F(');
+    appendStyleKey(sb, c.value);
+    sb.append(')');
+  } else if (c is ConditionRange) {
+    let r = c.value;
+    sb.append('R(');
+    appendStyleKey(sb, r.key);
+    sb.append(',');
+    if (let Some {value} = r.min) {
+      sb.append(`${value}`);
+    }
+    sb.append(if (r.minInclusive) ',1,' else ',0,');
+    if (let Some {value} = r.max) {
+      sb.append(`${value}`);
+    }
+    sb.append(if (r.maxInclusive) ',1)' else ',0)');
+  } else if (c is ConditionUnder) {
+    sb.append(`U(${c.value})`);
+  } else if (c is ConditionWithin) {
+    sb.append(`W(${c.value})`);
+  } else if (c is ConditionAll) {
+    sb.append('A(');
+    for (let idx in c.value) {
+      sb.append(`${idx},`);
+    }
+    sb.append(')');
+  } else if (c is ConditionAny) {
+    sb.append('O(');
+    for (let idx in c.value) {
+      sb.append(`${idx},`);
+    }
+    sb.append(')');
+  } else if (c is ConditionNegate) {
+    sb.append(`N(${c.value})`);
+  }
+}
+
+function flatRuleSetKey(witConds: Array<WitCondition>, witRules: Array<WitRule>) {
+  let sb = new StringBuilder(128);
+  sb.append(`C${witConds.length}[`);
+  for (let c in witConds) {
+    appendWitCondition(sb, c);
+    sb.append(';');
+  }
+  sb.append(`]R${witRules.length}[`);
+  for (let r in witRules) {
+    if (let Some {value} = r.when) {
+      sb.append(`@${value}:`);
+    } else {
+      sb.append('@*:');
+    }
+    for (let d in r.then) {
+      appendStyleKey(sb, d.property);
+      sb.append(if (d.isDefault) '?=' else '=');
+      appendStyleValue(sb, d.value);
+      sb.append(';');
+    }
+    sb.append('|');
+  }
+  sb.append(']');
+  return sb.toString();
+}
+
 function registerFlatRuleSet(flat: FlatRuleSet) {
-  let id = allocStylesheetId();
   let witConds = new GrowableArray<WitCondition>();
   for (let fc in flat.conditions) {
     witConds.push(flatConditionToWit(fc));
@@ -1793,7 +1900,13 @@ function registerFlatRuleSet(flat: FlatRuleSet) {
       witRules.push(new WitRule(fr.when, decls));
     }
   }
+  let key = flatRuleSetKey(witConds, witRules);
+  if (let (true, existing) = registeredFlatSheetIds.get(key)) {
+    return existing;
+  }
+  let id = allocStylesheetId();
   defineStylesheet(new StylesheetDef(id, witConds, witRules));
+  registeredFlatSheetIds[key] = id;
   return id;
 }
 
