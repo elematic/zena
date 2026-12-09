@@ -1,0 +1,215 @@
+// @mode: run
+// @result: 190
+
+// Issue #1633: static method tear-offs as first-class function values.
+
+sealed class Clue {
+  case At(value: i32)
+
+  static parse(line: String): inline (true, Clue) | inline (false, _) {
+    if (line.utf8.length == 0) {
+      return (false, _);
+    }
+    return (true, new At(line.utf8.length));
+  }
+}
+
+function parseAll(lines: Array<String>) {
+  return lines.filterMap(Clue.parse);
+}
+
+final class MathUtil {
+  static double(x: i32): i32 {
+    return x * 2;
+  }
+
+  static add(a: i32, b: i32): i32 {
+    return a + b;
+  }
+
+  static pair(x: i32): inline (i32, i32) {
+    return (x, x + 1);
+  }
+
+  static area(r: {w: i32, h: i32}): i32 {
+    return r.w * r.h;
+  }
+
+  static var acc: i32 = 0;
+
+  static addToAcc(x: i32): void {
+    MathUtil.acc += x;
+  }
+
+  static #triple(x: i32): i32 {
+    return x * 3;
+  }
+
+  static applyTriple(xs: Array<i32>): Array<i32> {
+    return xs.map(MathUtil.#triple);
+  }
+
+  // Static field and static getter of function type must still work alongside
+  // static method tear-offs.
+  static fieldFn: (x: i32) => i32 = (x) => x + 2;
+
+  static getterFn: (x: i32) => i32 {
+    get {
+      return (x) => x + 3;
+    }
+  }
+}
+
+class Base {
+  value: i32;
+  new(this.value);
+
+  static offset(x: i32): i32 {
+    return x + 10;
+  }
+}
+
+class Sub extends Base {
+  new(v: i32) : super(v);
+
+  static make(x: i32): Sub {
+    return new Sub(x);
+  }
+}
+
+class Holder<T> {
+  value: T;
+  new(this.value);
+
+  static makeScore(x: i32): i32 {
+    return x + 1;
+  }
+}
+
+class SubHolder<T> extends Holder<T> {
+  new(v: T) : super(v);
+}
+
+class Utils {
+  static identity<A>(x: A): A {
+    return x;
+  }
+}
+
+class SymHost {
+  static symbol op;
+
+  static [SymHost.op](x: i32): i32 {
+    return x + 7;
+  }
+}
+
+extension class Tag on i32 {
+  static bump(x: i32): i32 {
+    return x + 5;
+  }
+}
+
+// Module-level binding initialized from a static method tear-off.
+let topDouble = MathUtil.double;
+
+function getDoubler(): (x: i32) => i32 {
+  return MathUtil.double;
+}
+
+function runEach(xs: Array<i32>, fn: (x: i32) => void): void {
+  for (let x in xs) {
+    fn(x);
+  }
+}
+
+function applyIdentity<T>(x: T): T {
+  let id: (v: T) => T = Utils.identity;
+  return id(x);
+}
+
+export function main(): i32 {
+  // 1. Sealed class static method returning inline (true, Clue) | inline (false, _)
+  //    passed directly to Array.filterMap (#1633).
+  let clues = parseAll(['ab', '', 'cde']);
+  var clueSum = 0;
+  for (let c in clues) {
+    match (c) {
+      case At {value}: clueSum += value
+    }
+  }
+  // clueSum = 2 + 3 = 5
+
+  // 2. Final class static method passed to Array.map.
+  let doubled = [1, 2, 3].map(MathUtil.double);
+  let doubledSum = doubled[0] + doubled[1] + doubled[2]; // 2 + 4 + 6 = 12
+
+  // 3. Local variable binding and calling.
+  let addFn = MathUtil.add;
+  let sum = addFn(4, 6); // 10
+
+  // 4. Returning a static method as a function value.
+  let f = getDoubler();
+  let retVal = f(7); // 14
+
+  // 5. Inherited static method tear-off.
+  let off = Sub.offset;
+  let offVal = off(5); // 15
+
+  // 6. Static method on an uninstantiated generic class and generic subclass.
+  let mk = Holder.makeScore;
+  let mkSub = SubHolder.makeScore;
+  let score = mk(9) + mkSub(4); // 10 + 5 = 15
+
+  // 7. Extension class static method tear-off.
+  let bump = Tag.bump;
+  let bumped = bump(4); // 9
+
+  // 8. Void-returning static method tear-off.
+  runEach([3, 4], MathUtil.addToAcc);
+  let accVal = MathUtil.acc; // 7
+
+  // 9. Private static method tear-off inside class.
+  let tripled = MathUtil.applyTriple([2, 4]);
+  let tripledSum = tripled[0] + tripled[1]; // 6 + 12 = 18
+
+  // 10. Static method returning an inline tuple.
+  let mkPair = MathUtil.pair;
+  let (pa, pb) = mkPair(4);
+  let pairSum = pa + pb; // 4 + 5 = 9
+
+  // 11. Static method with record parameter (both direct literal call for
+  //     argument explosion and torn-off callback).
+  let directArea = MathUtil.area({w: 2, h: 3}); // 6
+  let areas = [{w: 2, h: 4}, {w: 3, h: 2}].map(MathUtil.area);
+  let areaSum = directArea + areas[0] + areas[1]; // 6 + 8 + 6 = 20
+
+  // 12. Covariant return type adaptation on a static method tear-off.
+  let makeBase: (x: i32) => Base = Sub.make;
+  let baseVal = makeBase(11).value; // 11
+
+  // 13. Generic static method tear-off (concrete and inside a generic function
+  //     at multiple type arguments).
+  let idI32: (x: i32) => i32 = Utils.identity;
+  let genSum = idI32(4) + applyIdentity<i32>(3) + applyIdentity<String>('ab').utf8.length; // 4 + 3 + 2 = 9
+
+  // 14. Static field and static getter of function type.
+  let ff = MathUtil.fieldFn;
+  let gf = MathUtil.getterFn;
+  let fgSum = ff(3) + gf(4); // 5 + 7 = 12
+
+  // 15. Symbol-keyed static method tear-off.
+  let symFn = SymHost.[SymHost.op];
+  let symVal = symFn(5); // 12
+
+  // 16. Module-level binding initialized from a static method tear-off.
+  let topVal = topDouble(6); // 12
+
+  // 17. Fresh closure pair per tear-off (matches top-level function values).
+  let idCheck = if (MathUtil.double === MathUtil.double) 1000 else 0;
+
+  // 5 + 12 + 10 + 14 + 15 + 15 + 9 + 7 + 18 + 9 + 20 + 11 + 9 + 12 + 12 + 12 + 0 = 190
+  return clueSum + doubledSum + sum + retVal + offVal + score + bumped +
+      accVal + tripledSum + pairSum + areaSum + baseVal + genSum + fgSum +
+      symVal + topVal + idCheck;
+}

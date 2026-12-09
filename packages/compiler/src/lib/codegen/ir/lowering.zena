@@ -50,7 +50,7 @@ import {
 
 import { IrBody, IrOp, IrRefFunc, IrRefGlobal, IrRefType, IrRefField, IrRefTag, IrSources, IrOldValue, IrMemberSite } from './ir.zena';
 import {
-  getClassKey, getClassMethodKey, getClassPrivateFieldKey, getMemberRootClass, getInterfaceKey, InterfaceKey, getInterfaceConstructorBaseName, getClosureSpecializationKey, getSignatureKey, ClassKey, getTypeKeyForSpecialization, getTypeUniqueKey, collectMixinFields, findMixinDeclaration, mixinScopeOfNode, MixinKey, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getOverloadedFunctionKey, parseFloatLiteral, parseI32WithHex, parseI64OrU64Literal, unwrapAliases, isPresentWordName, presentWordCount, presentWordName, declaringInterfaceOf,
+  getClassKey, getClassMethodKey, getClassPrivateFieldKey, getMemberRootClass, getInterfaceKey, InterfaceKey, getInterfaceConstructorBaseName, getClosureSpecializationKey, getSignatureKey, ClassKey, getTypeKeyForSpecialization, getTypeUniqueKey, collectMixinFields, findMixinDeclaration, mixinScopeOfNode, MixinKey, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, parseFloatLiteral, parseI32WithHex, parseI64OrU64Literal, unwrapAliases, isPresentWordName, presentWordCount, presentWordName, declaringInterfaceOf,
 } from '../codegen-utils.zena';
 import { IrBuilder } from './builder.zena';
 import { synthesizeScaffold } from './scaffold.zena';
@@ -9989,13 +9989,19 @@ export final class FunctionLowerer {
   }
 
   /**
-   * Static member reads: a static getter registered in the class
-   * hierarchy wins; otherwise the field's module global (named
-   * '<ClassName>_<prop>'), cast to the member's checked type when the
-   * global's declared type is wider — streaming's shape.
+   * Static member reads: a static method tear-off yields a fresh closure pair
+   * around its discovery-registered value wrapper; a static getter registered
+   * in the class hierarchy calls the getter; otherwise the field's module
+   * global (named '<ClassName>_<prop>'), cast to the member's checked type
+   * when the global's declared type is wider — streaming's shape.
    */
   #lowerStaticMemberRead(member: MemberExpression, ct: ClassType): i32 {
     let propName = accessKeyOf(this.func.model, member);
+    if (let (true, memberInfo) = ct.staticMembers.get(propName)) {
+      if (memberInfo is MethodInfo && memberInfo.isStatic) {
+        return this.#lowerStaticMethodValue(member, ct, propName, memberInfo);
+      }
+    }
     var getter: WasmFunction | null = null;
     var currClass: ClassType | null = ct;
     while (currClass != null && getter == null) {
@@ -10034,6 +10040,63 @@ export final class FunctionLowerer {
       return this.b.emit(IrOp.ref_cast, want, raw, this.b.internType(want));
     }
     return this.#bailValue('static member type');
+  }
+
+  /**
+   * Static method referenced as a value (`Clue.parse`): wrap the
+   * discovery-registered value wrapper in a fresh closure pair with null ctx,
+   * matching top-level function references.
+   */
+  #lowerStaticMethodValue(member: MemberExpression, ct: ClassType,
+      propName: String, mi: MethodInfo): i32 {
+    let memberT = this.#substitutedNodeType(member);
+    if (!(memberT is FunctionType)) {
+      this.#bail('static method value type');
+    }
+    var slotName = propName;
+    if (mi.type is FunctionType) {
+      let miFt = mi.type as FunctionType;
+      let {typeParameters} = miFt;
+      if (typeParameters != null && typeParameters.length > 0) {
+        let {typeArguments} = memberT;
+        if (typeArguments == null || typeArguments.length == 0) {
+          this.#bail('unspecialized generic static method value');
+        }
+        slotName = getSpecializedName(propName, typeArguments as GrowableArray<Type>);
+      } else if (miFt.overloads != null) {
+        slotName = propName + getSignatureKey(memberT);
+      }
+    }
+    var target: WasmFunction | null = null;
+    var curr: ClassType | null = ct;
+    while (curr != null && target == null) {
+      let key = getClassMethodKey(getClassKey(curr), slotName);
+      if (let (true, f) = this.wasm.staticMethodMap.get(key)) {
+        if (f.isStatic) {
+          target = f;
+        }
+      }
+      curr = curr.superType;
+    }
+    if (target == null) {
+      this.#bail('static method not found');
+    }
+    let keyName = getStaticMethodWrapperKeyName(
+        target.classType as ClassType, target.methodName as String);
+    let wrapperKey = getFunctionValueWrapperKey(keyName, memberT);
+    if (let (true, wrapper) = this.wasm.functionValueWrappers.get(wrapperKey)) {
+      let closureStruct = getClosureStruct(this.wasm, memberT);
+      let funcVal = this.b.emit(IrOp.ref_func,
+          closureStruct.fields[0].type, -1,
+          this.b.addRef(new IrRefFunc(wrapper)));
+      let nullCtx = this.b.emit(IrOp.ref_null,
+          new ValTypeStructRef() as ValType, -1, -1);
+      return this.b.emit(IrOp.struct_new,
+          new ValTypeRef(closureStruct) as ValType,
+          this.b.pushArgList(this.#twoValues(funcVal, nullCtx)),
+          this.b.addRef(new IrRefType(closureStruct)));
+    }
+    return this.#bailValue('static method wrapper not found');
   }
 
   /** The module global backing a static field, walking the supers. */
