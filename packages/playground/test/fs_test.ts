@@ -254,4 +254,50 @@ export async function main() {
     assert.match(logs[1], /^Part 1: 6 \(.+\)$/);
     assert.match(logs[2], /^Part 2: 12,22 \(.+\)$/);
   });
+
+  it('runs the Day 7 Lava Flows Part 1 and Part 2 solutions against examples and coupled equations', async () => {
+    const exampleLogs = await runAocSolution(
+      'day-07.zena',
+      [
+        'A is at 10606,13707',
+        'B is +17,-161 from A',
+        'C is -91,+60 from D',
+        'E is at 10379,13888',
+        'G is +0,-0 from H',
+        'SHOVEL is between F and C',
+        'F is at 9960,13817',
+        'D is between E and B',
+        '',
+      ].join('\n'),
+    );
+    assert.match(exampleLogs[0], /^Parse: .+$/);
+    assert.match(exampleLogs[1], /^Solve: .+$/);
+    assert.match(exampleLogs[2], /^Part 1: 10185,13797 \(.+\)$/);
+    assert.match(exampleLogs[3], /^Part 2: \(not in input\) \(.+\)$/);
+
+    // Exercises reverse deductions, cyclic noise, aliasing (`NP` from both `X`
+    // and `T1`), and a coupled trisection (`T1 = (P + T2)/2`, `T2 = (T1 + Q)/2`).
+    const coupledLogs = await runAocSolution(
+      'day-07.zena',
+      [
+        'U is +1,+1 from V',
+        'V is -1,-1 from U',
+        'M is at 5,10',
+        'A is at 2,4',
+        'M is between A and B',
+        'N is at -10,-20',
+        'N is between C and B',
+        'C is +3,-5 from SHOVEL',
+        'P is at 0,0',
+        'Q is at 9,15',
+        'T1 is between P and T2',
+        'T2 is between T1 and Q',
+        'NP is +7,-216 from X',
+        'NP is +7,-216 from T1',
+        '',
+      ].join('\n'),
+    );
+    assert.match(coupledLogs[2], /^Part 1: -31,-51 \(.+\)$/);
+    assert.match(coupledLogs[3], /^Part 2: 3,5 \(.+\)$/);
+  });
 });

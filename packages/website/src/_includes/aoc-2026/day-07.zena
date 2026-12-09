@@ -1,0 +1,279 @@
+// Advent of Code 2026 — Day 7: Lava Flows (Part 1 & 2 Solution)
+// https://adventofcode.com/2026/day/7
+import {Set} from 'zena:collections';
+import {dedent} from 'zena:core';
+import {readFile} from 'zena:fs';
+import {I32_MAX, abs, nearest} from 'zena:math';
+import {time} from './timer.zena';
+
+// Coefficients smaller than this are treated as zero after elimination.
+let EPSILON = 0.000000001;
+
+// A 2D coordinate or relative `(dx, dy)` offset, stored as `f64` so both axes
+// can be solved together during linear elimination.
+final class Point {
+  x: f64;
+  y: f64;
+
+  new(this.x, this.y) {}
+
+  // Parse an integer `x,y` coordinate or signed offset pair.
+  static parse(text: String): inline (true, Point) | inline (false, _) {
+    let parts = text.split(',', { trim: true });
+    if (parts.length != 2) {
+      return (false, _);
+    }
+    if (let (true, x) = parseI64(parts[0])) {
+      if (let (true, y) = parseI64(parts[1])) {
+        return (true, new Point(x as f64, y as f64));
+      }
+    }
+    return (false, _);
+  }
+
+  operator -(other: Point): Point {
+    return new Point(this.x - other.x, this.y - other.y);
+  }
+
+  operator *(scale: f64): Point {
+    return new Point(this.x * scale, this.y * scale);
+  }
+
+  operator /(divisor: f64): Point {
+    return new Point(this.x / divisor, this.y / divisor);
+  }
+
+  // Format as rounded integer `x,y` coordinates for puzzle answers.
+  format(): String {
+    return `${nearest(this.x) as i64},${nearest(this.y) as i64}`;
+  }
+}
+
+// A sparse linear equation `sum(coeff_i * location_i) = constant`. Both `x`
+// and `y` coordinates share identical left-hand side coefficients, so
+// elimination runs on both axes at once.
+final class Equation {
+  terms = new Map<String, f64>();
+  var constant: Point;
+
+  new(this.constant) {}
+
+  // Add `delta` to `name`'s coefficient, dropping entries that cancel to zero.
+  addTerm(name: String, delta: f64): void {
+    let next = this.terms.getOr(name, 0.0) + delta;
+    if (abs(next) < EPSILON) {
+      this.terms.delete(name);
+    } else {
+      this.terms[name] = next;
+    }
+  }
+
+  // Divide every term and the right-hand side by `divisor`.
+  scale(divisor: f64): void {
+    for (let entry in this.terms) {
+      entry.value = entry.value / divisor;
+    }
+    this.constant = this.constant / divisor;
+  }
+}
+
+// A single location instruction from the Elves' list:
+// - `X is at x,y`          -> `X = (x, y)`
+// - `Y is dx,dy from X`    -> `Y - X = (dx, dy)`
+// - `Z is between X and Y` -> `2*Z - X - Y = (0, 0)`
+sealed class Clue {
+  case At(location: String, point: Point)
+  case Offset(target: String, base: String, delta: Point)
+  case Midpoint(target: String, first: String, second: String)
+
+  // Parse a single instruction line into a `Clue`.
+  static parse(line: String): inline (true, Clue) | inline (false, _) {
+    let words = line.split(' ', { omitEmpty: true });
+    if (words.length < 4 || words[1] != 'is') {
+      return (false, _);
+    }
+    return match (words[2]) {
+      case 'at' if words.length == 4: {
+        if (let (true, point) = Point.parse(words[3])) {
+          (true, new At(words[0], point));
+        } else {
+          (false, _);
+        };
+      }
+      case 'between' if words.length == 6
+        && words[4] == 'and': (true, new Midpoint(words[0], words[3], words[5]))
+      case let offsetText if words.length == 5 && words[3] == 'from': {
+        if (let (true, delta) = Point.parse(offsetText)) {
+          (true, new Offset(words[0], words[4], delta));
+        } else {
+          (false, _);
+        };
+      }
+      case _: (false, _)
+    };
+  }
+
+  // Convert this instruction into its equivalent linear equation.
+  toEquation(): Equation {
+    return match (this) {
+      case let At {location, point}: {
+        let equation = new Equation(point);
+        equation.addTerm(location, 1.0);
+        equation;
+      }
+      case let Offset {target, base, delta}: {
+        let equation = new Equation(delta);
+        equation.addTerm(target, 1.0);
+        equation.addTerm(base, -1.0);
+        equation;
+      }
+      case let Midpoint {target, first, second}: {
+        let equation = new Equation(new Point(0.0, 0.0));
+        equation.addTerm(target, 2.0);
+        equation.addTerm(first, -1.0);
+        equation.addTerm(second, -1.0);
+        equation;
+      }
+    };
+  }
+}
+
+// Parse all non-empty instruction lines into `Clue` values.
+function parseClues(input: String) {
+  return input
+    .split('\n', { trim: true, omitEmpty: true })
+    .filterMap(Clue.parse);
+}
+
+// Record that equation `rowIndex` references `name`.
+function addRowReference(rowsByLocation: Map<String, Set<i32>>, name: String, rowIndex: i32) {
+  if (let (true, set) = rowsByLocation.get(name)) {
+    set.add(rowIndex);
+  } else {
+    let set = new Set<i32>();
+    set.add(rowIndex);
+    rowsByLocation[name] = set;
+  }
+}
+
+// Choose a pivot location from `row` that appears in the fewest equations
+// (breaking ties by largest magnitude) to keep fill-in minimal.
+function choosePivot(row: Equation, rowsByLocation: Map<String, Set<i32>>) {
+  var bestName = '';
+  var bestCount = I32_MAX;
+  var bestMagnitude = -1.0;
+  for (let entry in row.terms) {
+    let count = rowsByLocation[entry.key].size;
+    let magnitude = abs(entry.value);
+    if (count < bestCount || count == bestCount && magnitude > bestMagnitude) {
+      bestName = entry.key;
+      bestCount = count;
+      bestMagnitude = magnitude;
+    }
+  }
+  return bestName;
+}
+
+// Solve the clues via sparse Gauss-Jordan elimination (RREF). Any location
+// whose final reduced equation has only a single remaining variable is
+// uniquely determined; underdetermined/unrelated components are left out.
+function solveLocations(clues: Array<Clue>) {
+  let rows = clues.map((clue) => clue.toEquation());
+  let rowsByLocation = new Map<String, Set<i32>>();
+  for (let i in 0..rows.length) {
+    for (let entry in rows[i].terms) {
+      addRowReference(rowsByLocation, entry.key, i);
+    }
+  }
+
+  for (let i in 0..rows.length) {
+    let row = rows[i];
+    if (row.terms.size == 0) {
+      continue;
+    }
+    let pivot = choosePivot(row, rowsByLocation);
+    let pivotCoefficient = row.terms[pivot];
+    if (pivotCoefficient != 1.0) {
+      row.scale(pivotCoefficient);
+    }
+
+    for (let otherIndex in rowsByLocation[pivot]) {
+      if (otherIndex == i) {
+        continue;
+      }
+      let other = rows[otherIndex];
+      let factor = other.terms[pivot];
+      other.terms.delete(pivot);
+      if (abs(factor) < EPSILON) {
+        continue;
+      }
+      for (let entry in row.terms) {
+        let location = entry.key;
+        if (location == pivot) {
+          continue;
+        }
+        let nextCoefficient = other.terms.getOr(location, 0.0)
+          - factor * entry.value;
+        if (abs(nextCoefficient) < EPSILON) {
+          if (other.terms.delete(location)) {
+            rowsByLocation[location].delete(otherIndex);
+          }
+        } else {
+          if (!other.terms.has(location)) {
+            addRowReference(rowsByLocation, location, otherIndex);
+          }
+          other.terms[location] = nextCoefficient;
+        }
+      }
+      other.constant = other.constant - row.constant * factor;
+    }
+
+    // Only row `i` still mentions `pivot`.
+    let pivotOnly = new Set<i32>();
+    pivotOnly.add(i);
+    rowsByLocation[pivot] = pivotOnly;
+  }
+
+  let locations = new Map<String, Point>();
+  for (let row in rows) {
+    if (row.terms.size == 1) {
+      for (let entry in row.terms) {
+        locations[entry.key] = row.constant;
+      }
+    }
+  }
+  return locations;
+}
+
+// Part 1: What are the `x,y` coordinates of the `SHOVEL`?
+function part1(locations: Map<String, Point>) {
+  if (let (true, shovel) = locations.get('SHOVEL')) {
+    return shovel.format();
+  }
+  throw new Error('SHOVEL location could not be determined');
+}
+
+// Part 2: What are the `x,y` coordinates of the giant `X`? (The Part 1 example
+// input does not contain `X`, so return a placeholder when absent.)
+function part2(locations: Map<String, Point>) {
+  if (let (true, mark) = locations.get('X')) {
+    return mark.format();
+  }
+  return '(not in input)';
+}
+
+export async function main() {
+  let input = await readFile('input.txt');
+  let (clues, parseTime) = time(() => parseClues(input));
+  let (locations, solveTime) = time(() => solveLocations(clues));
+  let (part1Coords, part1Time) = time(() => part1(locations));
+  let (part2Coords, part2Time) = time(() => part2(locations));
+  console.log(
+    dedent`
+      Parse: ${parseTime}
+      Solve: ${solveTime}
+      Part 1: ${part1Coords} (${part1Time})
+      Part 2: ${part2Coords} (${part2Time})
+    `
+  );
+}
