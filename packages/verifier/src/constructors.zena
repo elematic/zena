@@ -1,0 +1,310 @@
+/**
+ * Which functions make the objects of each class, for the facts every
+ * object of a class has because a constructor made it
+ * (docs/design/class-invariants.md, "Facts from constructors").
+ *
+ * A class's constructor is lowered to a function that takes the
+ * constructor's arguments, checks its `requires` clauses, computes each
+ * field's value and makes the object with one `struct_new`. Every
+ * object of the class was made by a run of one of those functions that
+ * got to its `struct_new`. A subclass's function makes its own objects,
+ * and runs the superclass's checks and initializers through another
+ * function lowered from the same declaration, so what the superclass's
+ * function shows of the superclass's fields holds for a subclass's
+ * object too.
+ *
+ * `Constructors` holds, by a class's struct, the functions of all its
+ * constructors, for the classes where that reading is sound and
+ * allowed:
+ *
+ * - every constructor of the class has a body at hand. With one
+ *   missing, an object may have been made in a way nothing here shows.
+ *   The compiler makes a constructor for a case class, for a class that
+ *   declares none, and for a subclass that declares none, and hands
+ *   over no body for it (#1627), so those classes are not read;
+ * - no other function makes an object of the struct or of a struct
+ *   under it, and no function whose body is not at hand returns one,
+ *   as the compiler's helper for a string literal returns a `String`
+ *   it made with no constructor;
+ * - the class has a field. The compiler makes the one object of a
+ *   sealed class's case without parameters itself, with no constructor
+ *   run, when no class above the case has a field;
+ * - the class is not generic. Two classes made from one generic class
+ *   can share a struct, and their constructors need not agree;
+ * - the class is no extension class, whose values no constructor of it
+ *   need have made;
+ * - the class is in a file being verified. A fact read from a
+ *   constructor is used in the package it is in, and of another
+ *   package only what it declares is (docs/design/verifier.md, "Facts
+ *   across a package boundary").
+ *
+ * ```zena
+ * let constructors = new Constructors(bodies, null);
+ * if (let (true, makers) = constructors.of(struct)) {
+ *   // An object of `struct` got past `maker.allocation` in one of them.
+ * }
+ * ```
+ *
+ * A superclass's function is read for a subclass's object, and gives
+ * two things that are not true of one: its `struct_new` stores the
+ * superclass's own vtable (`VTABLE_FIELD`), and its `static requires`
+ * is supposed though a subclass's constructor the compiler made is a
+ * caller nothing asks (`Maker.takesStatic`). The translation leaves
+ * both out.
+ */
+
+import {HashMap, HashSet} from 'zena:collections';
+import {IrBody, IrOp, IrRefField, IrRefFunc, IrRefType} from 'compiler/codegen/ir/ir';
+import {WasmFunction, WasmStruct, asWasmStruct} from 'compiler/codegen/wasm-module';
+
+/**
+ * The name of the field of a class's struct that holds the object's
+ * vtable, which says which class the object is of.
+ */
+export let VTABLE_FIELD = '<vtable>';
+
+/** The struct a `struct_new` or a `struct_new_default` makes, or null when it is not known. */
+export function structOf(body: IrBody, inst: i32): WasmStruct | null {
+  let reference = body.refTable[body.b[inst]];
+  if (reference is IrRefType) {
+    let target = reference.target;
+    if (target is WasmStruct) {
+      return target;
+    }
+  }
+  return null;
+}
+
+/** The struct a `struct_get` or a `struct_set` reads its field by, or null when it is not known. */
+export function ownerOf(body: IrBody, inst: i32): WasmStruct | null {
+  let reference = body.refTable[body.b[inst]];
+  return if (reference is IrRefField) reference.owner else null;
+}
+
+/** A constructor of a class, as the function that makes an object. */
+export final class Maker {
+  func: WasmFunction;
+  body: IrBody;
+  /** The function's one `struct_new` of the class's struct. */
+  allocation: i32;
+  /**
+   * Whether a `static requires` of the constructor is true of every
+   * object it had a part in making. Such a clause is every caller's to
+   * prove, and a subclass that declares no constructor gets one from
+   * the compiler that calls this one with nothing asking whether the
+   * call meets the clause (#1627). A `final` class has no subclass.
+   */
+  takesStatic: boolean;
+
+  new(this.func, this.body, this.allocation, this.takesStatic);
+}
+
+/** Whether `func` is the function a constructor of a class is lowered to. */
+function isConstructorFunction(func: WasmFunction): boolean {
+  let name = func.methodName;
+  let type = func.classType;
+  if (name == null || func.isClauseOnly || type == null || func.structType == null) {
+    return false;
+  }
+  // An extension class's constructor makes no object of its own: it
+  // hands back the value of its `super(...)`.
+  if (type.isExtension) {
+    return false;
+  }
+  return name == '<constructor>' || name.startsWith('<constructor>.');
+}
+
+/** The name of the function the constructor `name` of a class is lowered to. */
+function functionNameOf(name: String) {
+  return if (name == '<constructor>') name else `<constructor>.${name}`;
+}
+
+/**
+ * Whether `makers` are the functions of every constructor of one class
+ * that may be read for facts.
+ *
+ * The constructors are the checker's (`ClassType.constructors`), which
+ * has the ones the compiler makes too: a case class's own, and the one
+ * a subclass that declares none gets from its superclass. Those are
+ * lowered with no body handed to the verifier (#1627), so a class with
+ * one has a constructor missing here and is not read. A class with no
+ * superclass that declares no constructor has none in the checker's
+ * table, and no function here either.
+ */
+function coversItsClass(makers: GrowableArray<Maker>): boolean {
+  let type = makers[0].func.classType;
+  if (type == null) {
+    return false;
+  }
+  if (type.typeArguments != null || type.typeParameters != null) {
+    return false;
+  }
+  for (let maker in makers) {
+    if (!(maker.func.classType === type)) {
+      return false;
+    }
+  }
+  if (makers.length != type.constructors.size) {
+    return false;
+  }
+  for (let {key as name} in type.constructors) {
+    let functionName = functionNameOf(name);
+    var isMade = false;
+    for (let maker in makers) {
+      if (maker.func.methodName == functionName) {
+        isMade = true;
+      }
+    }
+    if (!isMade) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Whether an object of `struct` has a field a class declares. Every
+ * class's struct has the hidden field for its vtable.
+ */
+function hasDeclaredField(struct: WasmStruct): boolean {
+  for (let field in struct.fields) {
+    if (field.name != VTABLE_FIELD) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The class structs a call of `callee` may hand back an object of that
+ * no constructor made: the ones in the results of a function whose body
+ * is not at hand and that is no constructor. The compiler's helper for
+ * a string literal is one, and makes a `String` with a `struct_new` of
+ * its own.
+ */
+function structsReturnedBy(callee: WasmFunction, into: HashSet<WasmStruct>) {
+  let name = callee.methodName;
+  if (
+    callee.classType != null && name != null &&
+    (name == '<constructor>' || name.startsWith('<constructor>.') ||
+      name.startsWith('<ctor-init>') || name.startsWith('<ctor-body>'))
+  ) {
+    // A constructor the compiler made, or one of the two functions a
+    // subclass's constructor runs its superclass's through. Its class
+    // is not read (`coversItsClass`), and it runs the superclass's
+    // checks and initializers as a declared one does. What it hands
+    // back besides the object it made, it was handed.
+    return;
+  }
+  for (let type in callee.signature.returns) {
+    let struct = asWasmStruct(type);
+    if (struct != null && struct.classType != null) {
+      into.add(struct);
+    }
+  }
+}
+
+/** The functions that make each class's objects, for the classes they may be read for. */
+export final class Constructors {
+  #makers = new HashMap<WasmStruct, GrowableArray<Maker>>();
+  /** The bodies of the compile, by function: a constructor's function is read with its callees. */
+  bodies: HashMap<WasmFunction, IrBody>;
+
+  /**
+   * `bodies` are the bodies of the compile, by function. `includes`
+   * says which files are being verified, by the path the compiler read
+   * the file by, and null takes every file.
+   */
+  new(this.bodies, includes: ((path: String) => boolean)?)
+  {
+    let found = new HashMap<WasmStruct, GrowableArray<Maker>>();
+    // The structs something makes in a way that is no reading of a
+    // constructor: twice in a constructor's function, or in another
+    // function. And every struct above one of those: an object of a
+    // struct is an object of the structs above it.
+    let unread = new HashSet<WasmStruct>();
+    // The structs a function with no body here may have made an object
+    // of (`structsReturnedBy`).
+    let handedBack = new HashSet<WasmStruct>();
+    for (let {key as func, value as body} in bodies) {
+      let made = if (isConstructorFunction(func)) func.structType else null;
+      var allocation = -1;
+      for (let block in body.blocks) {
+        for (let inst in block.insts) {
+          let op = body.op(inst);
+          if (op == IrOp.call) {
+            let reference = body.refTable[body.b[inst]];
+            if (reference is IrRefFunc && !bodies.has(reference.target)) {
+              structsReturnedBy(reference.target, handedBack);
+            }
+            continue;
+          }
+          if (op != IrOp.struct_new && op != IrOp.struct_new_default) {
+            continue;
+          }
+          let struct = structOf(body, inst);
+          if (struct == null || struct.classType == null) {
+            continue;
+          }
+          if (struct === made && op == IrOp.struct_new && allocation < 0) {
+            allocation = inst;
+            continue;
+          }
+          var above: WasmStruct | null = struct;
+          while (above != null) {
+            unread.add(above);
+            above = above.superStruct;
+          }
+        }
+      }
+      if (made != null && allocation >= 0 && body.sources != null) {
+        let type = func.classType;
+        let maker = new Maker(func, body, allocation, type != null && type.isFinal);
+        if (let (true, makers) = found.get(made)) {
+          makers.push(maker);
+        } else {
+          let makers = new GrowableArray<Maker>();
+          makers.push(maker);
+          found[made] = makers;
+        }
+      } else if (made != null) {
+        // A constructor's function that cannot be read.
+        unread.add(made);
+      }
+    }
+    // An object handed back as a class's may be a subclass's, and is an
+    // object of each class above it.
+    for (let struct in handedBack) {
+      var above = struct.superStruct;
+      while (above != null) {
+        unread.add(above);
+        above = above.superStruct;
+      }
+    }
+    for (let {key as struct, value as makers} in found) {
+      if (unread.has(struct) || !hasDeclaredField(struct) || !coversItsClass(makers)) {
+        continue;
+      }
+      var isHandedBack = false;
+      var at: WasmStruct | null = struct;
+      while (at != null) {
+        if (handedBack.has(at)) {
+          isHandedBack = true;
+        }
+        at = at.superStruct;
+      }
+      if (isHandedBack) {
+        continue;
+      }
+      if (includes != null && !includes(makers[0].func.model.sourcePath)) {
+        continue;
+      }
+      this.#makers[struct] = makers;
+    }
+  }
+
+  /** The functions of every constructor of the class whose struct is `struct`, when they may be read. */
+  of(struct: WasmStruct): inline (true, GrowableArray<Maker>) | (false, _) {
+    return this.#makers.get(struct);
+  }
+}

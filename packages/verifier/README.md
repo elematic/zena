@@ -370,6 +370,58 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   `var` field it is forgotten at the first call that may write the
   field.
 
+- **An object has what its class's constructors give every object.**
+  An object a function was handed, `this` among them, was made by one
+  of its class's constructors, from arguments that met the
+  constructor's `requires`, and a field without `var` still holds what
+  the constructor stored in it. So the clauses below are proved with
+  no `ensures` on the constructor:
+
+  ```zena
+  final class Table {
+    rows: i32;
+    columns: i32;
+    #cells: FixedArray<i32>;
+
+    new(this.rows, this.columns)
+      requires (rows >= 0 && rows < 1000 && columns >= 0 && columns < 1000)
+      : #cells = new FixedArray<i32>(rows * columns, 0);
+
+    size(): i32
+      ensures (result == this.rows * this.columns)
+    {
+      return this.#cells.length;
+    }
+  }
+
+  export function rowsOf(table: Table): i32
+    ensures (result >= 0 && result < 1000)
+  {
+    return table.rows;
+  }
+  ```
+
+  For a class with several constructors a clause has to hold whichever
+  made the object. A subclass's object also has what the superclass's
+  constructor gives, since the subclass's constructor runs it.
+
+  The constructor ran at an earlier time, so what it read of a `var`
+  field, of a module variable that can change or of an array's
+  element says nothing of now, and a field with `var` holds whatever
+  was last written to it. A `debug requires` is not taken, since a
+  release build does not check it. A `static requires` is taken for a
+  `final` class only (#1627). A call in an initializer is known by
+  what its callee ensures.
+
+  This is used for the classes of the files being verified: with no
+  path, the package's own. A class of another package is known by
+  what it declares, such as an `ensures` on its constructor, so that a
+  release of that package that changes no declaration breaks no proof
+  here. A generic class and an extension class are not read this way.
+  Neither is a class with a constructor the compiler makes (#1627): a
+  case class, a class that declares no constructor, and a subclass
+  that declares none.
+
 - **A failure about an object the function made is a fault.** What such
   an object holds is known, from its constructor and from what the
   calls on it ensure, so no value the verifier lacks can change the
@@ -433,14 +485,20 @@ report says when that may be the case.
   build does not check it, and a caller is not told whether it was
   proved), a call of a function value, and, in a program, a call of a
   method that a subclass in the program overrides.
-- **What a constructor's body or initializers compute.** A new object's
-  field is known where the constructor's declaration hands a parameter
-  to it, as `new(this.count)` and `new(count: i32) : #count = count` do.
-  For a mutable field that needs a constructor with no body, in a class
-  with no superclass: a body may write the field again. Anything else
-  a caller should know, such as `: value = n & 255`, takes an `ensures`
-  on the constructor. A constructor of an extension class cannot have
-  one yet (#933).
+- **What a constructor's body computes, and what its initializers give
+  a field with `var`.** A field with `var` of a new object is known
+  where the constructor's declaration hands a parameter to it, as
+  `new(this.count)` and `new(count: i32) : #count = count` do, and the
+  constructor has no body, in a class with no superclass: a body may
+  write the field again. Anything else a caller should know about such
+  a field takes an `ensures` on the constructor. So does what the
+  initializers give any field of a generic class, or of a class of
+  another package. A constructor of an extension class cannot have an
+  `ensures` yet (#933).
+- **What a superclass's constructor is given by a subclass's.** An
+  object of a subclass has what the superclass's constructor requires
+  and stores. That the subclass passed it `id + 1` is not known of the
+  superclass's fields.
 - **A field that is not an `i32`, an `i64` or a reference**: a float, a
   field of a narrow integer type. The same goes for a record's field
   and for a module variable.

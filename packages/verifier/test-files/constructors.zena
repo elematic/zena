@@ -1,0 +1,441 @@
+// What a class's constructors say of every object of the class
+// (docs/design/class-invariants.md, "Facts from constructors").
+
+// The motivating class: the array's length is the product of two
+// fields, and nothing but the constructor says so.
+final class Table {
+  rows: i32;
+  columns: i32;
+  #cells: FixedArray<i32>;
+
+  new(rows: i32, columns: i32)
+    requires (rows >= 0 && rows < 1000 && columns >= 0 && columns < 1000)
+    : rows = rows, columns = columns, #cells = new FixedArray<i32>(rows * columns, 0);
+
+  // `this` was made by the constructor, whatever its arguments were.
+  size(): i32
+    ensures (result == this.rows * this.columns)
+  {
+    return this.#cells.length;
+  }
+
+  // From the `requires` and the initializer `rows = rows`.
+  rowCount(): i32
+    ensures (result >= 0)
+  {
+    return this.rows;
+  }
+
+  // False: nothing bounds `rows` below 1000 more tightly.
+  fewRows(): i32
+    ensures (result < 10)
+  {
+    return this.rows;
+  }
+}
+
+// A parameter is an object the function did not make.
+export function tableSize(table: Table): i32
+  ensures (result >= 0)
+  ensures (result < 1000)
+{
+  return table.rows;
+}
+
+// A field computed from the arguments.
+final class Span {
+  start: i32;
+  width: i32;
+  end: i32;
+
+  new(start: i32, width: i32)
+    requires (start >= 0 && start < 1000 && width > 0 && width < 1000)
+    : start = start, width = width, end = start + width;
+}
+
+export function spanOrder(span: Span): boolean
+  ensures (result)
+{
+  return span.start < span.end;
+}
+
+export function spanWidth(span: Span): i32
+  ensures (result == span.width)
+{
+  return span.end - span.start;
+}
+
+// State that can change is not taken: the bound was true of `limit`
+// when the object was made.
+var limit = 10;
+
+final class Slot {
+  n: i32;
+
+  new(this.n) requires (n < limit);
+}
+
+// False once `limit` is assigned.
+export function slotUnderLimit(slot: Slot): boolean
+  ensures (result)
+{
+  return slot.n < limit;
+}
+
+export function lowerLimit(): void {
+  limit = 0;
+}
+
+// A `var` field says nothing of what it holds now.
+export final class Meter {
+  var reading: i32;
+  scale: i32;
+
+  new(scale: i32) requires (scale > 0) : reading = 0, scale = scale;
+
+  bump(): void {
+    this.reading += 1;
+  }
+}
+
+// False: `bump` may have run.
+export function meterReading(meter: Meter): i32
+  ensures (result == 0)
+{
+  return meter.reading;
+}
+
+export function meterScale(meter: Meter): i32
+  ensures (result > 0)
+{
+  return meter.scale;
+}
+
+// Two constructors: a proof has to hold for each.
+final class Ratio {
+  top: i32;
+  bottom: i32;
+
+  new(this.top, this.bottom) requires (bottom > 0 && bottom < 100);
+  new whole(n: i32) : top = n, bottom = 1;
+}
+
+export function ratioBottom(ratio: Ratio): i32
+  ensures (result > 0)
+{
+  return ratio.bottom;
+}
+
+// False: `whole` gives 1 and the other gives up to 99.
+export function ratioIsWhole(ratio: Ratio): i32
+  ensures (result == 1)
+{
+  return ratio.bottom;
+}
+
+// A subclass's object was made through the superclass's constructor.
+class Base {
+  #id: i32;
+
+  new(id: i32) requires (id > 0) : #id = id;
+
+  id(): i32
+    ensures (result > 0)
+  {
+    return this.#id;
+  }
+}
+
+final class Named extends Base {
+  rank: i32;
+
+  new(id: i32, rank: i32)
+    requires (rank >= 0 && id >= 0 && id < 1000)
+    : rank = rank, super(id + 1);
+}
+
+export function namedRank(named: Named): i32
+  ensures (result >= 0)
+{
+  return named.rank;
+}
+
+// A `debug requires` is not checked in a release build, so an object
+// may have been made without it.
+final class Loose {
+  n: i32;
+
+  new(this.n) debug requires (n > 0);
+}
+
+// True in a test build only.
+export function looseN(loose: Loose): i32
+  ensures (result > 0)
+{
+  return loose.n;
+}
+
+// A call in an initializer is known by what its callee ensures.
+function clamp(n: i32)
+  ensures (result >= 0 && result < 16)
+{
+  return n & 15;
+}
+
+final class Nibble {
+  value: i32;
+
+  new(n: i32) : value = clamp(n);
+}
+
+export function nibbleValue(nibble: Nibble): i32
+  ensures (result < 16)
+{
+  return nibble.value;
+}
+
+// A callee's `requires` about a field of an argument is proved at the
+// call from what the argument's constructor says.
+function needsRows(table: Table)
+  requires (table.rows >= 0)
+{
+  return table.rows;
+}
+
+export function passesTable(table: Table): i32 {
+  return needsRows(table);
+}
+
+// An object a loop's variable holds: each turn's object was made by the
+// constructor, with arguments of its own.
+export function widest(first: Span, second: Span, turns: i32): i32
+  ensures (result > 0)
+{
+  var span = first;
+  var best = first.width;
+  for (var turn = 0; turn < turns; turn += 1) invariant (best > 0) {
+    best = span.width;
+    span = if (span === first) second else first;
+  }
+  return best;
+}
+
+// A field without `var` was given an object that was there before this
+// one, so it does not hold this one.
+final class Link {
+  next: Link | null;
+
+  new(this.next);
+}
+
+export function linkIsAnother(link: Link): boolean
+  ensures (result)
+{
+  return !(link.next === link);
+}
+
+// A generic class is not read: two classes made from it can share a
+// struct, and their constructors need not agree. True, and not proved.
+final class Tagged<T> {
+  n: i32;
+  tag: T;
+
+  new(this.n, this.tag) requires (n > 0);
+}
+
+export function taggedN(tagged: Tagged<i32>): i32
+  ensures (result > 0)
+{
+  return tagged.n;
+}
+
+// An abstract class: every object of it is a subclass's, made through
+// its constructor.
+abstract class Sized {
+  size: i32;
+
+  new(this.size) requires (size > 0);
+}
+
+final class Crate extends Sized {
+  new(size: i32) requires (size > 0) : super(size);
+}
+
+export function sizedSize(sized: Sized): i32
+  ensures (result > 0)
+{
+  return sized.size;
+}
+
+// An extension class's value need not have gone through the extension's
+// constructor: a cast makes one of any `Span`.
+final extension class Wide on Span {
+  new(span: Span) requires (span.width > 10) : super(span);
+
+  static of(span: Span): Wide {
+    return span as Wide;
+  }
+
+  span(): Span {
+    return this as Span;
+  }
+}
+
+// False for the `Wide` that `Wide.of` makes of a narrow span.
+export function wideWidth(wide: Wide): i32
+  ensures (result > 10)
+{
+  return wide.span().width;
+}
+
+// A superclass's constructor gives the hidden field that says which
+// class an object is of the superclass's own value, and a subclass's
+// object has another. False for a `Plain` and a `Stamped`.
+interface Marked {}
+
+class Plain {
+  n: i32;
+
+  new(this.n);
+}
+
+final class Stamped extends Plain implements Marked {
+  new(n: i32) : super(n);
+}
+
+export function sameMark(first: Plain, second: Plain): boolean
+  ensures (result)
+{
+  return first.n != second.n || (first is Marked) == (second is Marked);
+}
+
+// A case class's own constructor is made by the compiler, and its
+// function is not at hand: the class is not read. False for
+// `new Cell(1, 2)`.
+class Cell(row: i32, column: i32) {
+  new origin() : row = 0, column = 0;
+}
+
+export function cellRow(cell: Cell): i32
+  ensures (result == 0)
+{
+  return cell.row;
+}
+
+// A `static requires` is every caller's to prove, and the constructor
+// the compiler makes for `Forwarded` is a caller nothing asks. So a
+// `static requires` is taken of a `final` class only. False for
+// `new Forwarded(-1)`.
+class Positive {
+  n: i32;
+
+  new(this.n) static requires (n > 0);
+}
+
+class Forwarded extends Positive {}
+
+export function positiveN(positive: Positive): i32
+  ensures (result > 0)
+{
+  return positive.n;
+}
+
+final class Strict {
+  n: i32;
+
+  new(this.n) static requires (n > 0);
+}
+
+export function strictN(strict: Strict): i32
+  ensures (result > 0)
+{
+  return strict.n;
+}
+
+// A class with no constructor of its own gets one from the compiler,
+// whose function is not at hand. True, and not proved.
+final class Preset {
+  n: i32 = 4;
+}
+
+export function presetN(preset: Preset): i32
+  ensures (result == 4)
+{
+  return preset.n;
+}
+
+// A sealed class with a field: each case's object is made through the
+// sealed class's constructor, as a subclass's is.
+sealed class Level {
+  rank: i32;
+
+  new() : rank = 1;
+
+  case Low
+  case High(by: i32)
+}
+
+export function levelRank(level: Level): i32
+  ensures (result > 0)
+{
+  return level.rank;
+}
+
+// A case without parameters of a class with no fields at all has one
+// object, which the compiler makes without running a constructor. So a
+// class with no fields is not read. False for `new Idle()`.
+let floor = 0;
+
+class Root {
+  new() requires (floor > 0);
+}
+
+final class Odd extends Root implements Marked {}
+
+final class Even extends Root implements Marked {}
+
+sealed class Mode extends Root {
+  case Idle
+}
+
+export function rootIsMarked(root: Root): boolean
+  ensures (result)
+{
+  return root is Marked;
+}
+
+export function main(): i32 {
+  let table = new Table(3, 4);
+  let span = new Span(1, 2);
+  let slot = new Slot(1);
+  lowerLimit();
+  let meter = new Meter(2);
+  meter.bump();
+  let ratio = new Ratio.whole(3);
+  let named = new Named(1, 2);
+  var total = table.size() + table.rowCount() + table.fewRows() + tableSize(table);
+  if (spanOrder(span) && slotUnderLimit(slot)) {
+    total += 1;
+  }
+  let link = new Link(new Link(null));
+  if (linkIsAnother(link)) {
+    total += 1;
+  }
+  return total + spanWidth(span) + meterReading(meter) + meterScale(meter) + ratioBottom(ratio) +
+    ratioIsWhole(new Ratio(1, 2)) + named.id() + namedRank(named) + looseN(new Loose(1)) +
+    nibbleValue(new Nibble(40)) + passesTable(table) + widest(span, new Span(2, 3), 4) +
+    taggedN(new Tagged<i32>(1, 2)) + wideWidth(Wide.of(span)) + wideWidth(new Wide(new Span(0, 20))) +
+    sizedSize(new Crate(1)) + marks() + cellRow(new Cell(1, 2)) + cellRow(new Cell.origin()) +
+    positiveN(new Forwarded(0 - 1)) + positiveN(new Positive(1)) + strictN(new Strict(1)) +
+    presetN(new Preset()) + levelRank(new High(3)) + levelRank(new Low());
+}
+
+function marks(): i32 {
+  var count = if (sameMark(new Plain(1), new Stamped(1))) 1 else 0;
+  for (let root in [new Idle(), new Root(), new Odd(), new Even()]) {
+    if (rootIsMarked(root)) {
+      count += 1;
+    }
+  }
+  return count;
+}

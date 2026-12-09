@@ -19,6 +19,9 @@ use the language as it is now.
   `ClauseResult`, what it found.
 - `src/writes.zena`: `WriteBounds`, which fields and module variables
   a call of each function may write, what it may read, and why.
+- `src/constructors.zena`: `Constructors`, the functions that make
+  each class's objects, for the classes whose constructors may be read
+  for what every object of the class has.
 - `src/effects.zena`: `effectsOf`, a function's bound as the four
   facts of the checker's purity analysis, and `describeCause`.
 - `src/coverage.zena`: `clausesWithoutBody`, the clauses that are in the
@@ -123,7 +126,13 @@ past a point, and each question takes what was granted before it
 - its fields hold what it was made with, where the translation
   supposes that (`#translateAllocation`, `#constructed`);
 - a call that returned kept each `ensures` the translation supposes
-  (`#readClauses`).
+  (`#readClauses`);
+- an object whose field was read was made by a constructor of its
+  class (`#supposeMade`). A view's facts of this kind are handed to
+  the body the view is for (`supposedOfObjects`), and a question about
+  a callee's `requires` takes them: the clause read the field, and
+  without the fact the second question could be avoided by an object
+  no constructor made. `overTheLimit` is the report that shows it.
 
 What it rests on:
 
@@ -388,10 +397,13 @@ What this rests on:
   is about an unknown object and says nothing of the call's
   (`clampedValue` in the fixture). That the object returned is `this`
   is the language's rule for a constructor. What the `struct_new` was
-  given is still not read: the view's entry block is translated and
-  its facts dropped, so `clampedSmall` stays not proved. An extension
-  class's constructor is left out: it returns the value of its
-  `super(...)`, and cannot have an `ensures` yet.
+  given is not read here: the view's entry block is translated and
+  its facts dropped. For a field without `var` of a class of the files
+  verified it is read where the field is read ("What a constructor
+  says of every object"), which is what proves `clampedSmall`, and
+  `probeCount` stays not proved. An extension class's constructor is
+  left out: it returns the value of its `super(...)`, and cannot have
+  an `ensures` yet.
 
 The whole callee is translated for each call of it, which is simple and
 costs a pass over the callee per call. Translating only the blocks its
@@ -471,6 +483,106 @@ and `#heap` holds each one's array where the walk has got to.
   field (#1619). `scaledWidth` and `twiceFirst` are the false clauses
   proved without that. What the declaration does not give, the
   constructor's `ensures` clauses do ("How a call is read").
+
+## What a constructor says of every object
+
+An object a function did not make was still made by a constructor of
+its class (docs/design/class-invariants.md, "Facts from
+constructors"). `test-files/constructors.zena` has a clause for each
+point below.
+
+- **A constructor is read as the function it is lowered to.** The
+  function takes the constructor's arguments, checks its `requires`,
+  computes each field's value and makes the object with one
+  `struct_new` (`Maker.allocation`). `Constructors`
+  (`src/constructors.zena`) finds these functions by a class's
+  struct. Nothing is read from the source, so an entry of the
+  initializer list that replaces what a `this.` parameter gave is read
+  as what it is.
+- **At a `struct_get`, the object read is supposed made**
+  (`#supposeMade`): by a constructor of the class of the struct the
+  read names, and of each struct above it. A subclass's function runs
+  the superclass's checks and initializers through `<ctor-init>`,
+  lowered from the same declaration, so the superclass's function
+  speaks for a subclass's object too. A read is where the fact is
+  wanted, and an object nothing reads costs nothing.
+- **"Made by a constructor" is a view of its function**
+  (`#pastAllocation`): the body translated as a callee's is, with the
+  value of the `struct_new` bound to the object, and the formula for
+  going on past that instruction taken (`Translator.watch`). The
+  `requires` checks on the way narrow it: an unmarked one is supposed
+  and a `debug` one is not, as in any body. The allocation gives each
+  immutable field its operand (`#translateAllocation`). A class with
+  several constructors gets the "or" of their formulas.
+- **Two things the function shows are not true of a subclass's
+  object**, and the view leaves them out (`Translator.watch`). Its
+  `struct_new` stores the class's own vtable, and a subclass's object
+  has another. And a `static requires` is every caller's to prove,
+  while the constructor the compiler makes for a subclass that
+  declares none is a caller nothing asks (#1627): the clause is
+  supposed for a `final` class only (`Maker.takesStatic`).
+  `positiveN` is the false clause proved without that, and `strictN`
+  the one a `final` class still gets.
+- **The view starts from a state of unknowns** (an empty `State`).
+  The constructor ran earlier, so a mutable field, a module variable
+  that can change or an array's element it read is unknown, and its
+  own list of `Fill`s is dropped. What never changes is the caller's:
+  immutable fields' arrays, lengths, a module `let` given a literal.
+  `slotUnderLimit` is the false clause proved if the module variable
+  were read as it is now.
+- **An argument stored as it is in an immutable field is bound to the
+  field's read**, and gets no unknown. `rows * columns` in an
+  initializer is then the term a clause's `this.rows * this.columns`
+  is. With an unknown for each argument the solver has to find that
+  two multipliers of equal numbers agree, and gave up on
+  `Table.size`.
+- **The view is given the bodies of the compile**, so a call in an
+  initializer is known by its callee's clauses and
+  `new FixedArray<T>(n, v)` by its length. It asks for no facts from
+  constructors itself (`CalleeView.madeBy` answers true), which ends
+  the reading for a class whose initializer reads another object of
+  the class.
+- **An object's formula is made once for a body** (`#madeBy`,
+  `#made`) and granted in each block that reads a field of the
+  object. A clause view asks its caller for it. One set of unknowns
+  for the constructor's arguments does for every read, since the term
+  is one object in a run. For a loop, see the comment on `#madeBy`:
+  a formula the header's check rests on, about an object of the loop,
+  was made in the header, so `#afterEdge` rewrites its unknowns with
+  the object's. `widest` is the clause for an object that a loop's
+  variable holds.
+- **Which classes are read is `Constructors`' to say**, and its file
+  comment lists the conditions: the function of every constructor is
+  at hand; no `struct_new` of the struct, or of one under it, is
+  outside those functions, and no function without a body here
+  returns one; the class has a field; the class is not generic and no
+  extension class; and the class is in a file being verified
+  (`Verifier.includes`), which is the rule of
+  docs/design/verifier.md, "Facts across a package boundary". Getting
+  one wrong in the direction of "read" supposes a fact of an object
+  that does not have it. `taggedN`, `wideWidth` and the test of
+  `constructors-client.zena` are the clauses for the last three.
+- **A constructor the compiler makes has no function here** (#1627):
+  a case class's own, the one of a class that declares none, and the
+  one a subclass that declares none gets from its superclass. Such a
+  class is not read. The constructors counted are the checker's
+  (`ClassType.constructors`), which has the compiler's too, and not
+  the declaration's: `Cell` declares one constructor and has two, and
+  `cellRow` is the false clause proved by counting the declaration's.
+  `presetN` is true and not proved.
+- **Two of the conditions have no clause that fails without them.**
+  A type test is lowered to `ref.test`, so nothing the translation
+  reads gets to the vtable field, and a class with no field has no
+  other read. `sameMark` and `rootIsMarked` are there for when one
+  does.
+- **The object is not one of the references its constructor read**
+  (`#madeNew` in the view). They were there before it was. So a field
+  without `var` does not hold its own object (`linkIsAnother`).
+
+Not done: the relation between a subclass's `super(...)` arguments
+and the superclass's fields (the value comes back through `mv.get`,
+which has no term), and a report that says which constructor a proof
+rested on.
 
 ## How arrays are read
 
