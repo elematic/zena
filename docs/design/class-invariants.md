@@ -1,11 +1,14 @@
 # Class invariants
 
-Status: **Proposed.** Nothing here is built. Two parts are designed in
-full, both about state that cannot change: the facts the verifier
-takes from a class's constructors, which need nothing written, and
-invariants a class declares. Invariants over state that can change are
-listed under [Later steps](#later-steps) with the questions they
-raise, and are not designed.
+Status: **Partly built.** Two parts are designed in full, both about
+state that cannot change: the facts the verifier takes from a class's
+constructors, which need nothing written, and invariants a class
+declares. The first is built in `packages/verifier`
+(`src/constructors.zena`), for classes that are not generic, with the
+limits under [In ZIR](#in-zir). Declared invariants are proposed and
+not built. Invariants over state that can change are listed under
+[Later steps](#later-steps) with the questions they raise, and are
+not designed.
 
 ## Overview
 
@@ -297,40 +300,102 @@ would have to run a constructor.
 
 ### In ZIR
 
-For a class that has a subclass, the compiler already lowers the part
-of a constructor that computes the fields as a function of its own,
-from the constructor's arguments to the values of the class's fields,
-which the subclass's constructor calls (contracts.md, "Preconditions",
-describes these phases). The checks of the `requires` clauses are in
-it, and so are the initializers in field declarations and the fields
-a mixin adds. In the verifier's compile the compiler would make that
-function for every class.
+The compiler lowers each constructor to a function that takes the
+constructor's arguments, checks its `requires` clauses, computes every
+field's value, and makes the object with one instruction that is
+given those values. The initializers in field declarations and the
+fields a mixin adds are computed there too. The verifier's compile
+hands the verifier that function for every constructor a class
+declares that a program can reach, so the rule needs no change to the
+compiler for those. A constructor the compiler makes is not handed
+over, which the list of conditions below comes back to.
 
-The verifier reads it with unknown arguments, in a state of the
-program of which it knows nothing, and equates the values it returns
-with the object's fields. Reading the function, and not the source,
-is what makes "the value the constructor stored" exact: the function
-returns one value per field.
+For a class that has a subclass, the compiler lowers the same
+declaration a second time, as a function from the constructor's
+arguments to the values of the class's fields, which the subclass's
+constructor calls (contracts.md, "Preconditions", describes these
+phases). It checks the same `requires` clauses. So what the first
+function shows of the class's fields holds for an object of a
+subclass, and the verifier reads only the first.
 
-It does this at the first read of one of an object's fields, and not
-when it first meets the object. A class whose initializer makes
-another object of the same class, such as a list's node, then costs
-one reading for each object whose fields the function reads.
+The verifier reads the function with unknown arguments, in a state of
+the program of which it knows nothing, up to the instruction that
+makes the object, and takes the object it is asking about to be the
+one made there. Reading the function, and not the source, is what
+makes "the value the constructor stored" exact: the instruction is
+given one value per field.
 
-The verifier does a narrow form of this today. After
+It does this where a function reads one of an object's fields, and
+not when it first meets the object, once for each object a function
+reads. Inside the reading it does not ask what a constructor says of
+the other objects the function reads, so a class whose initializer
+reads another object of the same class, such as a list's node, costs
+one reading.
+
+An argument that the constructor stores as it is in a field without
+`var` is written as that field of the object, and not as an unknown
+the field equals. `rows * columns` in `Grid`'s initializer is then
+the expression `this.rows * this.columns` that a clause writes, and
+the solver is not asked whether two multiplications of equal numbers
+are equal, which it is slow to answer.
+
+The verifier reads a class's constructors only when all of these
+hold, and otherwise knows the class's objects by clauses, as before:
+
+- every constructor of the class has its function in the compile.
+  The compiler makes three kinds of constructor and hands the
+  verifier no function for them
+  ([#1627](https://github.com/elematic/zena/issues/1627)): a case
+  class's own, the one of a class that declares none, and the one a
+  subclass that declares none gets from its superclass. A class with
+  one is not read;
+- no other function makes an object of the class or of a subclass
+  directly, which the verifier checks over every function it is
+  handed, and no function it is not handed returns one. The compiler's
+  helper for a string literal is such a function: it makes a `String`
+  with no constructor;
+- the class has a field. The compiler makes the one object of a
+  sealed class's case without parameters itself, with no constructor
+  run, when no class above the case has a field;
+- the class is not generic. Two classes made from one generic class
+  can share one layout, and their constructors need not compute the
+  same values;
+- the class is in a file being verified ("What it costs" below).
+
+The function of a class that has a subclass shows two things that are
+not true of a subclass's object, and the verifier leaves both out.
+The instruction that makes the object stores which class it is of,
+and a subclass's object is of the subclass. And a `static requires`
+is each caller's to prove, where an unmarked one is checked by the
+constructor itself. A subclass's constructor is a caller, and when
+the compiler made it nothing asks whether its call meets the clause.
+So a constructor's `static requires` is taken for a `final` class
+only, until those constructors are handed over.
+
+One relation is not read: what a subclass's constructor passes to
+`super(...)`. An object of the subclass has what the superclass's
+constructor requires and stores for any arguments, and not that the
+arguments were the ones the subclass computes.
+
+The verifier had a narrow form of this first, which it keeps. After
 `new Counter(3, 10)` it knows the fields that the constructor's
 declaration hands a parameter to (`packages/verifier/CONTEXT.md`, "How
 fields are read"). That rule treats a constructor's parameters and
 initializers as the part of it a caller can see, where the verifier
-otherwise knows a callee by its clauses. This design reads the same
+otherwise knows a callee by its clauses, and it also holds for a
+class of another package. The rule of this section reads the same
 part in ZIR, for an initializer that computes as well as one that
 hands a parameter over, and for an object the function received as
 well as one it made.
 
-Two things are not checked: whether the function for a generic class
-reaches the verifier for each instantiation, and what it is in a
-package verified by itself with the stand-in type arguments of
-library-proofs.md.
+Not built: a generic class. The verifier would have to know that the
+function it reads is the one for the object's own type arguments, in
+a program and in a package verified by itself with the stand-in type
+arguments of library-proofs.md. Also not built: a class with a
+constructor the compiler makes, which is every case class, and a
+`static requires` of a class that is not `final`. Both wait for the
+compiler to hand those constructors over. A report also does not yet
+say which constructor a proof rested on ("What it costs" below).
 
 ### What it costs
 

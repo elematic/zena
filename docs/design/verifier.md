@@ -1193,8 +1193,11 @@ calls them _derived facts_:
 
 A derived fact is written nowhere, so the author of the code it comes
 from does not see which proofs rest on it. This section says where
-the verifier may use one. None of it is built. The rule and the tool
-are decided (2026-12-09). Clauses for a dependency are proposed.
+the verifier may use one. The rule and the tool are decided
+(2026-12-09), and clauses for a dependency are proposed. Of the rule,
+one part is built: the verifier reads a class's constructors for
+facts only when the class is in a file being verified. The tool and
+the clauses for a dependency are not built.
 
 ### The rule
 
@@ -1228,7 +1231,7 @@ Two things stay as they are:
   knows the fields those parameters name. The verifier today also
   reads an entry of the initializer list that hands a parameter over
   (`packages/verifier/CONTEXT.md`, "How fields are read"). For a class
-  of another package that stops when this rule is built.
+  of another package that is to stop, and has not yet.
 
 The standard library is a package like any other under this rule.
 
