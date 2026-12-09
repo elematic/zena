@@ -651,6 +651,24 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'taggedTag').verdict == Verdict.Proved);
   });
 
+  test('a field the declaration sets twice is not known to hold a parameter', async () => {
+    let verifier = await verified('fields.zena');
+    // `new(this.width, scale: i32) : width = width * scale;`: the entry
+    // replaces what the `this.` parameter gave. The clause is false.
+    isTrue(resultFor(verifier, 'scaledWidth').verdict == Verdict.NotProved);
+    // `: x = a, x = b`. With both supposed, the two facts contradict
+    // each other and every clause after the call is proved.
+    isTrue(resultFor(verifier, 'twiceFirst').verdict == Verdict.NotProved);
+    isTrue(resultFor(verifier, 'twiceSecond').verdict == Verdict.NotProved);
+  });
+
+  test("a decorated field's read is its getter's result", async () => {
+    let verifier = await verified('fields.zena');
+    // `@doubled n: i32` with `new(this.n)`: the object stores 21 and
+    // the read gives 42. The clause is false.
+    isTrue(resultFor(verifier, 'boxedN').verdict == Verdict.NotProved);
+  });
+
   test("a constructor's clause is about the object a call of it returns", async () => {
     let verifier = await verified('fields.zena');
     // The constructor proves its clauses in its own body.
