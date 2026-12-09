@@ -170,6 +170,14 @@ the solver's task, and it can fail there as in any proof: verifier.md
 ("Limits") notes that a condition that multiplies two unknown numbers
 may exhaust the solver's budget.
 
+No range is worked out ahead of a question. For a field
+`z = x * y + 1` the verifier takes the equation and nothing more. When
+a clause needs `z > 0`, the solver is asked whether the equation, and
+what is known of `x` and `y`, leave any way for `z` to be zero or
+less. An analysis that runs forward over the code has to decide which
+kinds of fact to keep at each step, ranges or relations, and loses the
+others. A solver that starts from the question does not.
+
 In general, for an object of a class `C`, the verifier supposes that
 one of `C`'s constructors made it, at some earlier moment, from some
 arguments. It reads that constructor as of that moment and takes:
@@ -340,6 +348,22 @@ library-proofs.md.
 - **Work for the verifier.** Each object of the class that a function
   reads costs a reading of the class's initializer lists. The verifier
   reads a callee's clauses once per call in the same way.
+
+What an edit to an initializer can break is limited by the clause's
+marker (verifier.md, "Builds"). A proof that is lost never makes a
+program wrong:
+
+- an unmarked clause that is no longer proved is checked when the
+  program runs, as it was before it was proved;
+- a `debug` clause is checked in the builds that test the program;
+- a `static` clause that is no longer proved is an error, in the
+  package that was edited when the clause is there, and in a dependent
+  package when it next builds against the new version.
+
+So the cost is a `static` clause that stops building, most often in
+the package being edited, where `zena verify` reports it with the
+edit. [Open questions](#open-questions) lists ways to make the facts
+that other packages rely on visible to the author.
 
 ### Precedent
 
@@ -1077,12 +1101,39 @@ would say nothing about the value those reads give, and
   initializers, or says something an invariant would say to every
   function. `zena lint` could suggest removing it in the first case
   and an invariant in the second.
-- **Which facts a dependent package may use.** A proof in one package
-  can rest on an initializer of a private field in another. A stricter
-  rule would give other packages only the facts about public fields,
-  or only declared invariants. library-proofs.md decides what a
-  package's proofs may read of its dependencies, and should decide
-  this with it.
+- **Facts another package relies on.** A proof in one package can rest
+  on an initializer in another, and the author of the initializer does
+  not see that. verifier.md accepts the same for what a function is
+  inferred to write: a package is verified for exact versions of its
+  dependencies ("A verified package"). Three ways to do better, which
+  can be combined:
+  - **Only what is declared crosses a package boundary.** Inside a
+    package the verifier uses every fact from constructors. Another
+    package gets declared invariants and clauses only. Swift draws
+    this line for a library that has to stay compatible with programs
+    built against an older version of it: another module uses a
+    function's body only when the function is marked `@inlinable`
+    ([Library Evolution in Swift](https://swift.org/blog/library-evolution/)).
+  - **A tool writes the clauses.** `zena verify` knows which facts
+    from constructors a proof in a dependent package could use: the
+    ones about public fields. A command or a lint fix could write
+    them into the source as invariants, so that the author sees them
+    and has to remove one to break it. The .NET checker turns the
+    postconditions it infers into a short, readable form for that
+    purpose
+    ([Logozzo, 2013](https://www.microsoft.com/en-us/research/publication/technology-for-inferring-contracts-from-code/)),
+    and Houdini was built to write annotations into the source.
+  - **A record of the facts, checked in.** The command writes what a
+    package's public classes say of their objects into a file beside
+    the manifest, and fails when the file is out of date. The source
+    stays free of clauses, and a change to a fact shows up in review
+    as a change to that file.
+- **Methods read by their bodies.** `Grid.size()` needs its `ensures`
+  only because the verifier knows a call by the callee's clauses.
+  verifier.md ("Open questions", "Helpers without clauses") has the
+  proposal to read the body of a small function that cannot be
+  overridden. The three ways above apply to it as they do to facts
+  from constructors.
 - **Narrowing.** An unmarked `requires (x != null)` narrows `x` in the
   body (contracts.md, "What a precondition narrows"). An invariant
   `this.parent != null` could narrow `this.parent` in every method. A
