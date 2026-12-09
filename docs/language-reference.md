@@ -3388,7 +3388,7 @@ class TreeNode {
   var left: TreeNode?;
   var right: TreeNode?;
 
-  new(value: i32) : value = value {}
+  new(this.value);
 }
 ```
 
@@ -3615,7 +3615,7 @@ class Point3D extends Point {
   let z: i32;
 
   // Initialize z, then call super
-  new(x: i32, y: i32, z: i32) : z = z, super(x, y) {
+  new(x: i32, y: i32, this.z) : super(x, y) {
     // Body runs after super(), full this access
   }
 }
@@ -3664,13 +3664,14 @@ constructor with no parameters; don't write an empty one.
 #### `this.` Constructor Parameters
 
 For the common pattern of constructor parameters that directly assign to fields,
-use Dart-style `this.field` parameters. The type is inferred from the field declaration:
+use Dart-style `this.field` (or `this.#field` for private fields) parameters.
+The type is inferred from the field declaration:
 
 ```zena
 class Point {
   let x: i32;
-  let y: i32;
-  new(this.x, this.y);
+  let #y: i32;
+  new(this.x, this.#y);
 }
 ```
 
@@ -3679,8 +3680,8 @@ This is equivalent to:
 ```zena
 class Point {
   let x: i32;
-  let y: i32;
-  new(x: i32, y: i32) : x = x, y = y;
+  let #y: i32;
+  new(x: i32, y: i32) : x = x, #y = y;
 }
 ```
 
@@ -4019,7 +4020,7 @@ abstract class Base {
 
 class Derived extends Base {
   id: i32;
-  new(id: i32) : id = id, super() {}
+  new(this.id) : super();
 }
 ```
 
@@ -4031,9 +4032,7 @@ Classes can be generic by specifying type parameters:
 class Box<T> {
   value: T;
 
-  new(value: T) {
-    this.value = value;
-  }
+  new(this.value);
 
   getValue(): T {
     return this.value;
@@ -4565,7 +4564,7 @@ interface Seq {
 
 final class Nums implements Seq {
   #items: FixedArray<i32>;
-  new(items: FixedArray<i32>) : #items = items;
+  new(this.#items);
   operator [](index: i32): i32 { return this.#items[index]; }
   operator [](r: BoundedRange): Nums { return new Nums(this.#items[r]); }
 }
