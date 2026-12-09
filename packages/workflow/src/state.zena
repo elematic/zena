@@ -18,15 +18,33 @@ export class StepRecord(
 )
 
 /**
- * Prior-run state: each step's cache key and output manifest. Plain
+ * What the engine remembers about one step that suspended mid-run: its
+ * config and cache key at suspension time, the event `token` it is
+ * waiting on, opaque `savedState` to hand back on resume, and the
+ * resolved inputs at suspension time.
+ */
+export class SuspendedRecord(
+  config: Fingerprint,
+  cacheKey: CacheKey,
+  token: String,
+  savedState: String,
+  inputs: Array<ResolvedInput>,
+)
+
+/**
+ * Prior-run state: each completed step's cache key and output manifest,
+ * plus any suspended steps waiting for external resume tokens. Plain
  * data — hosts persist it between runs and hand it back; an empty
  * state is a valid first run. Iteration order is insertion order, so
  * serialization is deterministic.
  */
 export class EngineState {
   #records: OrderedHashMap<String, StepRecord>;
+  #suspensions: OrderedHashMap<String, SuspendedRecord>;
 
-  new() : #records = new OrderedHashMap<String, StepRecord>();
+  new()
+      : #records = new OrderedHashMap<String, StepRecord>(),
+        #suspensions = new OrderedHashMap<String, SuspendedRecord>();
 
   static empty(): EngineState {
     return new EngineState();
@@ -35,6 +53,18 @@ export class EngineState {
   size: i32 {
     get {
       return this.#records.size;
+    }
+  }
+
+  suspendedSize: i32 {
+    get {
+      return this.#suspensions.size;
+    }
+  }
+
+  hasSuspensions: boolean {
+    get {
+      return this.#suspensions.size > 0;
     }
   }
 
@@ -51,5 +81,35 @@ export class EngineState {
 
   forEach(callback: (key: String, record: StepRecord) => void): void {
     this.#records.forEach(callback);
+  }
+
+  suspensionOf(key: StepKey): SuspendedRecord? {
+    if (let (true, record) = this.#suspensions.get(key.value)) {
+      return record;
+    }
+    return null;
+  }
+
+  setSuspension(key: StepKey, record: SuspendedRecord): void {
+    this.#suspensions[key.value] = record;
+  }
+
+  deleteSuspension(key: StepKey): boolean {
+    return this.#suspensions.delete(key.value);
+  }
+
+  forEachSuspension(callback: (key: String, record: SuspendedRecord) => void): void {
+    this.#suspensions.forEach(callback);
+  }
+
+  /** Returns the first suspended `(stepKey, record)` waiting on `token`, or null. */
+  findSuspendedByToken(token: String): (StepKey, SuspendedRecord)? {
+    var found: (StepKey, SuspendedRecord)? = null;
+    this.#suspensions.forEach((key, record) => {
+      if (found == null && record.token == token) {
+        found = (new StepKey(key), record);
+      }
+    });
+    return found;
   }
 }

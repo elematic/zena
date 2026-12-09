@@ -1,0 +1,289 @@
+/**
+ * Pure, deterministic JSON serialization for `EngineState`, `StepRecord`,
+ * `SuspendedRecord`, and `OutputManifest` so durable workflow hosts can
+ * persist and restore runs across process restarts.
+ */
+
+import {Box} from 'zena:core';
+import {
+  JsonArray,
+  JsonBuilder,
+  JsonObject,
+  JsonValue,
+  parseJson,
+} from 'zena:json';
+import {ResolvedInput} from './canonical.zena';
+import {WorkflowError} from './errors.zena';
+import {CacheKey, Fingerprint} from './fingerprint.zena';
+import {OutputEntry, OutputManifest} from './manifest.zena';
+import {EngineState, StepRecord, SuspendedRecord} from './state.zena';
+import {StepKey} from './step.zena';
+
+/** Format version of workflow state snapshots. */
+export let SNAPSHOT_VERSION = 1;
+
+function appendInputs(b: JsonBuilder, inputs: Array<ResolvedInput>) {
+  b.beginArray();
+  for (let input in inputs) {
+    b.beginArray();
+    b.string(input.name);
+    b.string(input.fingerprint.value);
+    b.endArray();
+  }
+  b.endArray();
+}
+
+function appendManifest(b: JsonBuilder, manifest: OutputManifest) {
+  b.beginArray();
+  for (let entry in manifest.outputs) {
+    b.beginObject();
+    b.key('name');
+    b.string(entry.name);
+    b.key('fp');
+    b.string(entry.fingerprint.value);
+    let deps = entry.dependsOn;
+    if (deps != null) {
+      b.key('dependsOn');
+      b.beginArray();
+      for (let dep in deps) {
+        b.string(dep);
+      }
+      b.endArray();
+    }
+    if (entry.executable) {
+      b.key('executable');
+      b.bool(true);
+    }
+    b.endObject();
+  }
+  b.endArray();
+}
+
+function appendStepRecord(b: JsonBuilder, record: StepRecord) {
+  b.beginObject();
+  b.key('config');
+  b.string(record.config.value);
+  b.key('cacheKey');
+  b.string(record.cacheKey.value);
+  b.key('inputs');
+  appendInputs(b, record.inputs);
+  b.key('outputs');
+  appendManifest(b, record.manifest);
+  b.endObject();
+}
+
+function appendSuspendedRecord(b: JsonBuilder, record: SuspendedRecord) {
+  b.beginObject();
+  b.key('config');
+  b.string(record.config.value);
+  b.key('cacheKey');
+  b.string(record.cacheKey.value);
+  b.key('token');
+  b.string(record.token);
+  b.key('savedState');
+  b.string(record.savedState);
+  b.key('inputs');
+  appendInputs(b, record.inputs);
+  b.endObject();
+}
+
+/** Serializes an `OutputManifest` to JSON. */
+export function manifestToJson(manifest: OutputManifest): String {
+  let b = new JsonBuilder();
+  appendManifest(b, manifest);
+  return b.toString();
+}
+
+/** Serializes a `StepRecord` to JSON. */
+export function stepRecordToJson(record: StepRecord): String {
+  let b = new JsonBuilder();
+  appendStepRecord(b, record);
+  return b.toString();
+}
+
+/** Serializes a `SuspendedRecord` to JSON. */
+export function suspendedRecordToJson(record: SuspendedRecord): String {
+  let b = new JsonBuilder();
+  appendSuspendedRecord(b, record);
+  return b.toString();
+}
+
+/**
+ * Serializes `EngineState` (completed step records and suspended step
+ * records) to deterministic JSON.
+ */
+export function stateToJson(state: EngineState): String {
+  let b = new JsonBuilder();
+  b.beginObject();
+  b.key('version');
+  b.i32(SNAPSHOT_VERSION);
+  b.key('steps');
+  b.beginObject();
+  state.forEach((key, record) => {
+    b.key(key);
+    appendStepRecord(b, record);
+  });
+  b.endObject();
+  if (state.hasSuspensions) {
+    b.key('suspended');
+    b.beginObject();
+    state.forEachSuspension((key, record) => {
+      b.key(key);
+      appendSuspendedRecord(b, record);
+    });
+    b.endObject();
+  }
+  b.endObject();
+  return b.toString();
+}
+
+function parseJsonOrThrow(text: String, what: String): JsonValue {
+  try {
+    return parseJson(text);
+  } catch (e) {
+    throw new WorkflowError(`workflow snapshot (${what}): invalid JSON: ${e.message}`);
+  }
+}
+
+function asString(value: JsonValue, what: String): String {
+  if (value is String) {
+    return value;
+  }
+  throw new WorkflowError(`workflow snapshot: expected string for ${what}`);
+}
+
+function asArray(value: JsonValue, what: String): JsonArray {
+  if (value is JsonArray) {
+    return value;
+  }
+  throw new WorkflowError(`workflow snapshot: expected array for ${what}`);
+}
+
+function asObject(value: JsonValue, what: String): JsonObject {
+  if (value is JsonObject) {
+    return value;
+  }
+  throw new WorkflowError(`workflow snapshot: expected object for ${what}`);
+}
+
+function inputsFromJsonValue(value: JsonValue, what: String): Array<ResolvedInput> {
+  let arr = asArray(value, what);
+  let inputs = new GrowableArray<ResolvedInput>();
+  for (var i = 0; i < arr.length; i += 1) {
+    let pair = asArray(arr[i], `${what} entry`);
+    if (pair.length != 2) {
+      throw new WorkflowError(`workflow snapshot: ${what} entry must have 2 elements`);
+    }
+    inputs.push(new ResolvedInput(
+      asString(pair[0], `${what} name`),
+      new Fingerprint(asString(pair[1], `${what} fp`)),
+    ));
+  }
+  return inputs;
+}
+
+/** Deserializes an `OutputManifest` from a parsed `JsonValue`. */
+export function manifestFromJsonValue(value: JsonValue): OutputManifest {
+  let entries = asArray(value, 'outputs');
+  let outputs = new GrowableArray<OutputEntry>();
+  for (var i = 0; i < entries.length; i += 1) {
+    let obj = asObject(entries[i], 'output entry');
+    var dependsOn: Array<String>? = null;
+    let rawDeps = obj['dependsOn'];
+    if (rawDeps != null) {
+      let depsArr = asArray(rawDeps, 'dependsOn');
+      let deps = new GrowableArray<String>();
+      for (var j = 0; j < depsArr.length; j += 1) {
+        deps.push(asString(depsArr[j], 'dependsOn entry'));
+      }
+      dependsOn = deps;
+    }
+    let rawExecutable = obj['executable'];
+    let executable = rawExecutable is Box<boolean> && rawExecutable.value;
+    outputs.push(new OutputEntry(
+      asString(obj['name'], 'output name'),
+      new Fingerprint(asString(obj['fp'], 'output fp')),
+      dependsOn,
+      executable,
+    ));
+  }
+  return new OutputManifest(outputs);
+}
+
+/** Deserializes an `OutputManifest` from JSON text. */
+export function manifestFromJson(text: String): OutputManifest {
+  return manifestFromJsonValue(parseJsonOrThrow(text, 'manifest'));
+}
+
+function stepRecordFromJsonValue(value: JsonValue, label: String) {
+  let obj = asObject(value, label);
+  return new StepRecord(
+    new Fingerprint(asString(obj['config'], `${label}.config`)),
+    new CacheKey(asString(obj['cacheKey'], `${label}.cacheKey`)),
+    manifestFromJsonValue(obj['outputs']),
+    inputsFromJsonValue(obj['inputs'], `${label}.inputs`),
+  );
+}
+
+/** Deserializes a `StepRecord` from JSON text. */
+export function stepRecordFromJson(text: String): StepRecord {
+  return stepRecordFromJsonValue(parseJsonOrThrow(text, 'stepRecord'), 'stepRecord');
+}
+
+function suspendedRecordFromJsonValue(value: JsonValue, label: String) {
+  let obj = asObject(value, label);
+  return new SuspendedRecord(
+    new Fingerprint(asString(obj['config'], `${label}.config`)),
+    new CacheKey(asString(obj['cacheKey'], `${label}.cacheKey`)),
+    asString(obj['token'], `${label}.token`),
+    asString(obj['savedState'], `${label}.savedState`),
+    inputsFromJsonValue(obj['inputs'], `${label}.inputs`),
+  );
+}
+
+/** Deserializes a `SuspendedRecord` from JSON text. */
+export function suspendedRecordFromJson(text: String): SuspendedRecord {
+  return suspendedRecordFromJsonValue(
+    parseJsonOrThrow(text, 'suspendedRecord'),
+    'suspendedRecord',
+  );
+}
+
+/**
+ * Deserializes an `EngineState` (completed steps and any suspended steps)
+ * from JSON text produced by `stateToJson`.
+ */
+export function stateFromJson(text: String): EngineState {
+  let root = asObject(parseJsonOrThrow(text, 'state'), 'state root');
+  let version = root['version'];
+  if (!(version is Box<f64>)) {
+    throw new WorkflowError('workflow snapshot: missing version');
+  }
+  if (version.value != (SNAPSHOT_VERSION as f64)) {
+    throw new WorkflowError(
+      `workflow snapshot: unsupported version ${f64ToString(version.value)}`,
+    );
+  }
+  let state = new EngineState();
+  let rawSteps = root['steps'];
+  if (rawSteps != null) {
+    let steps = asObject(rawSteps, 'steps');
+    steps.forEach((key, value) => {
+      state.setRecord(
+        new StepKey(key),
+        stepRecordFromJsonValue(value, `steps.${key}`),
+      );
+    });
+  }
+  let rawSuspended = root['suspended'];
+  if (rawSuspended != null) {
+    let suspended = asObject(rawSuspended, 'suspended');
+    suspended.forEach((key, value) => {
+      state.setSuspension(
+        new StepKey(key),
+        suspendedRecordFromJsonValue(value, `suspended.${key}`),
+      );
+    });
+  }
+  return state;
+}
