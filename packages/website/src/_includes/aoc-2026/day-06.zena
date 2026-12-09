@@ -1,43 +1,87 @@
-// Advent of Code 2026 — Day 6: Obscured Airfield (Part 1 Solution)
+// Advent of Code 2026 — Day 6: Obscured Airfield (Part 1 & 2 Solution)
 // https://adventofcode.com/2026/day/6
 import {Set} from 'zena:collections';
-import {dedent} from 'zena:core';
+import {dedent, growable} from 'zena:core';
 import {readFile} from 'zena:fs';
 import {div} from 'zena:math';
 import {time} from './timer.zena';
 
-function addEdge(neighbors: Map<String, GrowableArray<String>>, from: String, to: String) {
-  if (let (true, list) = neighbors.get(from)) {
-    if (!list.contains(to)) {
-      list.push(to);
-    }
-  } else {
-    neighbors[from] = new Array.from([to]);
-  }
-}
+// A known light ID and its target `(x, y)` coordinates in the oriented grid.
+type Anchor = {id: String, x: i32, y: i32};
 
-// Parse the wire manual into an undirected adjacency map (`id -> neighbors`).
-function parseConnections(input: String) {
-  let neighbors = new Map<String, GrowableArray<String>>();
-  for (let rawLine in input.split('\n')) {
-    let line = rawLine.trim();
-    if (line.isEmpty) {
-      continue;
-    }
-    let parts = line.split('-');
-    if (parts.length != 2) {
-      continue;
-    }
-    let light = parts[0].trim();
-    for (let rawPeer in parts[1].split(',')) {
-      let peer = rawPeer.trim();
-      if (!peer.isEmpty) {
-        addEdge(neighbors, light, peer);
-        addEdge(neighbors, peer, light);
+// The 8 rigid square orientations (rotations and flips): `(a, b, c, d)` maps
+// grid coordinates `(row, col)` to `(a * row + b * col, c * row + d * col)`.
+let orientations = [
+  (1, 0, 0, 1),
+  (1, 0, 0, -1),
+  (-1, 0, 0, 1),
+  (-1, 0, 0, -1),
+  (0, 1, 1, 0),
+  (0, 1, -1, 0),
+  (0, -1, 1, 0),
+  (0, -1, -1, 0)
+];
+
+// Undirected graph of wire connections between airfield lights.
+final class WireGraph {
+  #neighbors = new Map<String, GrowableArray<String>>();
+
+  // Parse the wire manual (`id-peer1,peer2,...`) into an undirected graph.
+  static parse(input: String): WireGraph {
+    let graph = new WireGraph();
+    let entries = input
+      .split('\n')
+      .filterMap(
+        (rawLine) => {
+          let parts = rawLine.trim().split('-');
+          if (parts.length != 2) {
+            return (false, _);
+          }
+          let light = parts[0].trim();
+          let peers = parts[1]
+            .split(',')
+            .filterMap(
+              (rawPeer) => {
+                let peer = rawPeer.trim();
+                return (!peer.isEmpty, peer);
+              }
+            );
+          return (true, (light, peers));
+        }
+      );
+    for (let (light, peers) in entries) {
+      for (let peer in peers) {
+        graph.addEdge(light, peer);
+        graph.addEdge(peer, light);
       }
     }
+    return graph;
   }
-  return neighbors;
+
+  addEdge(from: String, to: String): void {
+    if (let (true, list) = this.#neighbors.get(from)) {
+      if (!list.contains(to)) {
+        list.push(to);
+      }
+    } else {
+      this.#neighbors[from] = growable([to]);
+    }
+  }
+
+  // Returns the light IDs directly wired to `lightId`.
+  neighborsOf(lightId: String): Array<String> {
+    return this.#neighbors[lightId];
+  }
+
+  // Find any corner light (the 4 grid corners are the only degree-2 lights).
+  findCorner(): String {
+    for (let entry in this.#neighbors) {
+      if (entry.value.length == 2) {
+        return entry.key;
+      }
+    }
+    throw new Error('no corner light found');
+  }
 }
 
 // The unfolded square grid of airfield lights, stored row-major.
@@ -52,34 +96,33 @@ final class LightGrid {
     return this.#lights[row * this.size + col];
   }
 
-  // Unfold the wire manual by walking one border from a corner (degree 2) to
-  // find the side length, then placing each subsequent row beneath the one
-  // above it.
-  static parse(input: String): LightGrid {
-    let neighbors = parseConnections(input);
-    let visited = new Set<String>();
-
-    // Start at any corner light (the 4 corners are the only degree-2 lights).
-    var corner = '';
-    for (let entry in neighbors) {
-      if (entry.value.length == 2) {
-        corner = entry.key;
-        break;
+  // Returns `(true, (row, col))` for `lightId`, or `(false, _)` if absent.
+  positionOf(lightId: String): inline (true, (i32, i32)) | inline (false, _) {
+    for (let row in 0..this.size) {
+      let offset = row * this.size;
+      for (let col in 0..this.size) {
+        if (this.#lights[offset + col] == lightId) {
+          return (true, (row, col));
+        }
       }
     }
-    if (corner.isEmpty) {
-      throw new Error('no corner light found');
-    }
+    return (false, _);
+  }
 
-    // Walk along one edge until reaching the adjacent corner.
-    var current = neighbors[corner][0];
-    let firstRow = new Array.from([corner, current]);
+  // Unfold a wire graph by walking one border from a corner to find the side
+  // length, then placing each subsequent row beneath the one above it.
+  static unfold(graph: WireGraph): LightGrid {
+    let visited = new Set<String>();
+    let corner = graph.findCorner();
+    var current = graph.neighborsOf(corner)[0];
+    let firstRow = growable([corner, current]);
     visited.add(corner);
     visited.add(current);
 
-    while (neighbors[current].length > 2) {
-      for (let candidate in neighbors[current]) {
-        if (!visited.has(candidate) && neighbors[candidate].length <= 3) {
+    while (graph.neighborsOf(current).length > 2) {
+      for (let candidate in graph.neighborsOf(current)) {
+        if (!visited.has(candidate)
+          && graph.neighborsOf(candidate).length <= 3) {
           firstRow.push(candidate);
           visited.add(candidate);
           current = candidate;
@@ -102,7 +145,7 @@ final class LightGrid {
       let offset = row * size;
       for (let col in 0..size) {
         let above = lights[prevOffset + col];
-        for (let candidate in neighbors[above]) {
+        for (let candidate in graph.neighborsOf(above)) {
           if (visited.add(candidate)) {
             lights[offset + col] = candidate;
             break;
@@ -115,20 +158,80 @@ final class LightGrid {
   }
 }
 
+// Orient `grid` so every anchor light lands on its target `(x, y)` position,
+// then return the oriented `"x,y"` coordinates of `targetId`.
+function locateLight(grid: LightGrid, anchors: Array<Anchor>, targetId: String) {
+  let placed = anchors.filterMap(
+    (anchor) => {
+      if (let (true, position) = grid.positionOf(anchor.id)) {
+        return (true, (position, anchor));
+      }
+      return (false, _);
+    }
+  );
+  if (placed.length != anchors.length) {
+    throw new Error('missing anchor light in grid');
+  }
+  if (let (true, (targetRow, targetCol)) = grid.positionOf(targetId)) {
+    let ((row0, col0), anchor0) = placed[0];
+    for (let (a, b, c, d) in orientations) {
+      let originX = anchor0.x - (a * row0 + b * col0);
+      let originY = anchor0.y - (c * row0 + d * col0);
+      var allMatch = true;
+      for (let ((row, col), anchor) in placed) {
+        if (originX + a * row + b * col != anchor.x
+          || originY + c * row + d * col != anchor.y) {
+          allMatch = false;
+          break;
+        }
+      }
+      if (allMatch) {
+        let targetX = originX + a * targetRow + b * targetCol;
+        let targetY = originY + c * targetRow + d * targetCol;
+        return `${targetX},${targetY}`;
+      }
+    }
+    throw new Error('no valid grid orientation matches the anchor lights');
+  }
+  throw new Error(`target light not found: ${targetId}`);
+}
+
 // Part 1: What is the ID of the light exactly in the middle of the grid?
 function part1(grid: LightGrid) {
   let center = div(grid.size, 2);
   return grid.at(center, center);
 }
 
+// Part 2: After flipping and rotating the grid so lights 1, 2, and 3 sit at
+// their target coordinates, where is light 2026? (Falls back to the 3x3
+// example's anchors and target light 7 when light 2026 is not present.)
+function part2(grid: LightGrid) {
+  if (let (true, _) = grid.positionOf('2026')) {
+    let anchors: Array<Anchor> = [
+      { id: '1', x: 47, y: 30 },
+      { id: '2', x: 29, y: 59 },
+      { id: '3', x: 56, y: 35 }
+    ];
+    return locateLight(grid, anchors, '2026');
+  }
+  let exampleAnchors: Array<Anchor> = [
+    { id: '1', x: 11, y: 20 },
+    { id: '2', x: 10, y: 22 },
+    { id: '3', x: 12, y: 20 }
+  ];
+  return locateLight(grid, exampleAnchors, '7');
+}
+
 export async function main() {
   let input = await readFile('input.txt');
-  let (grid, parseTime) = time(() => LightGrid.parse(input));
+  let (grid, parseTime) = time(() => LightGrid.unfold(WireGraph.parse(input)));
   let (part1Light, part1Time) = time(() => part1(grid));
+  let (part2Coords, part2Time) = time(() => part2(grid));
   console.log(
     dedent`
       Parse: ${parseTime}
       Part 1: ${part1Light} (${part1Time})
+      Part 2: ${part2Coords} (${part2Time})
     `
   );
 }
