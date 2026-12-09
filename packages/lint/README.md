@@ -47,6 +47,9 @@ let report = await lintFile(project, 'src/main.zena', options);
 | `arrow-body`                 | `(x) => { return e; }` → `(x) => e`                                                         |
 | `prefer-let`                 | `var` never assigned again → `let`                                                          |
 | `immutable-field`            | `var` field nothing assigns → immutable field (`#private`, or the class is not exported)    |
+| `private-setter-field`       | `var #x: T` + `x: T { get { return this.#x; } }` → `var(#x) x: T`                           |
+| `initializing-param`         | `new(x: T) : x = x` / `: #x = x` → `new(this.x)` / `new(this.#x)`                           |
+| `field-initializer`          | constant constructor initializer `x = e` → field initializer `x: T = e`                     |
 | `empty-constructor`          | `new() {}` on a class with no other constructor → removed; the default is synthesized       |
 
 ## Libraries

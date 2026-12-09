@@ -1,0 +1,183 @@
+/**
+ * A constructor field initializer that does not depend on constructor
+ * parameters moves to the field declaration.
+ *
+ *     class Counter {                      class Counter {
+ *       var #count: i32;                     var #count: i32 = 0;
+ *       new() : #count = 0;        →         new();
+ *     }                                    }
+ *
+ * Only single-constructor classes are rewritten, and only when the
+ * initializer expression is pure (no calls with side effects) and
+ * mentions neither `this` nor any constructor parameter. Once all
+ * initializers move up, `empty-constructor` removes `new();` on the
+ * next pass.
+ */
+
+import {
+  Node, ClassDeclaration, FieldDefinition, MethodDefinition,
+  FieldInitializer, Identifier, ThisExpression, MapLiteral, MapEntry,
+} from 'compiler/ast';
+import { walkEnter } from 'compiler/visitor';
+import { Symbol } from 'compiler/compiler';
+import { Set } from 'zena:collections';
+import { RuleContext } from '../context.zena';
+import { explicitInitializers, removeInitializerEntries } from './initializer-list.zena';
+
+let SEMICOLON = 59;
+
+export function fieldInitializers(ctx: RuleContext): void {
+  walkEnter(ctx.ast, (n) => {
+    if (n is ClassDeclaration) {
+      rewriteClass(ctx, n);
+    }
+  });
+}
+
+function rewriteClass(ctx: RuleContext, decl: ClassDeclaration): void {
+  if (decl.isExtension) {
+    return;
+  }
+  var constructorCount = 0;
+  var ctor: MethodDefinition | null = null;
+  let fieldsByName = new Map<String, FieldDefinition>();
+
+  for (let member in decl.body) {
+    match (member) {
+      case MethodDefinition {isConstructor}: {
+        if (isConstructor) {
+          constructorCount += 1;
+          ctor = member;
+        }
+      }
+      case FieldDefinition {}: {
+        let field = member;
+        if (field.isStatic || field.isAbstract || field.isDeclare ||
+            field.isShared || field.value != null) {
+          continue;
+        }
+        if (let Identifier {name} = field.name) {
+          fieldsByName[name] = field;
+        }
+        if (field.setterName != null) {
+          if (let Identifier {name as setterName} = field.setterName as Node) {
+            fieldsByName[setterName] = field;
+          }
+        }
+      }
+      case _: {}
+    }
+  }
+
+  if (constructorCount != 1 || ctor == null || fieldsByName.size == 0) {
+    return;
+  }
+  let method = ctor;
+  if (method.isDeclare) {
+    return;
+  }
+  let initList = explicitInitializers(method);
+  if (initList.length == 0) {
+    return;
+  }
+
+  let paramSymbols = new Array<Symbol>();
+  for (let param in method.params) {
+    let sym = ctx.declaredSymbol(param);
+    if (sym != null) {
+      paramSymbols.push(sym);
+    }
+    if (param.pattern != null) {
+      for (let ps in ctx.patternSymbols(param.pattern as Node)) {
+        paramSymbols.push(ps);
+      }
+    }
+  }
+
+  let removed = new Set<i32>();
+  let insertPositions = new Array<i32>();
+  let insertTexts = new Array<String>();
+  let seenFields = new Set<i32>();
+
+  var i = 0;
+  while (i < initList.length) {
+    let item = initList[i];
+    if (let FieldInitializer {field as fieldId, value} = item) {
+      if (!ctx.hasComment(item) && isPureInitializer(ctx, value) &&
+          !mentionsThis(value) && !ctx.mentionsAny(value, paramSymbols)) {
+        if (let (true, fieldDef) = fieldsByName.get(fieldId.name)) {
+          let fieldKey = fieldDef.id as i32;
+          if (!seenFields.has(fieldKey)) {
+            let pos = initializerInsertPos(ctx, fieldDef);
+            if (pos >= 0) {
+              seenFields.add(fieldKey);
+              removed.add(i);
+              insertPositions.push(pos);
+              insertTexts.push(` = ${ctx.text(value)}`);
+            }
+          }
+        }
+      }
+    }
+    i += 1;
+  }
+
+  if (removed.size == 0) {
+    return;
+  }
+
+  ctx.beginGroup();
+  if (!removeInitializerEntries(ctx, method, removed)) {
+    ctx.endGroup();
+    return;
+  }
+  var k = 0;
+  while (k < insertPositions.length) {
+    ctx.replaceRange(insertPositions[k], insertPositions[k], insertTexts[k]);
+    k += 1;
+  }
+  ctx.endGroup();
+}
+
+function initializerInsertPos(ctx: RuleContext, field: FieldDefinition): i32 {
+  if (field.typeAnnotation != null) {
+    return ctx.end(field.typeAnnotation as Node);
+  }
+  let end = ctx.end(field);
+  if (end <= 0) {
+    return -1;
+  }
+  if (ctx.source.getByteAt(end - 1) == SEMICOLON) {
+    return end - 1;
+  }
+  return end;
+}
+
+function isPureInitializer(ctx: RuleContext, expr: Node): boolean {
+  if (ctx.isPure(expr)) {
+    return true;
+  }
+  if (let MapLiteral {entries} = expr) {
+    for (let entry in entries) {
+      if (let MapEntry {key, value} = entry) {
+        if (!isPureInitializer(ctx, key) || !isPureInitializer(ctx, value)) {
+          return false;
+        }
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+function mentionsThis(expr: Node): boolean {
+  var found = false;
+  walkEnter(expr, (n) => {
+    if (n is ThisExpression) {
+      found = true;
+    }
+  });
+  return found;
+}

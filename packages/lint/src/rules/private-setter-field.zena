@@ -1,0 +1,177 @@
+/**
+ * A private `var` field paired with a read-only getter that only returns
+ * it becomes a private-setter field.
+ *
+ *     class Counter {                      class Counter {
+ *       var #count: i32 = 0;                 var(#count) count: i32 = 0;
+ *       count: i32 {               →       }
+ *         get {
+ *           return this.#count;
+ *         }
+ *       }
+ *     }
+ *
+ * `var(#count) count` keeps `#count` as the underlying field (so reads and
+ * writes of `this.#count` inside the class keep working) and synthesizes
+ * the public getter `count`. When the getter returns a wider type than the
+ * field (e.g. an interface), or has a doc comment directly above it, it is
+ * left alone.
+ */
+
+import {
+  Node, ClassDeclaration, FieldDefinition, AccessorDeclaration,
+  BlockStatement, ReturnStatement, MemberExpression, ThisExpression,
+  Identifier,
+} from 'compiler/ast';
+import { walkEnter } from 'compiler/visitor';
+import { Set } from 'zena:collections';
+import { RuleContext } from '../context.zena';
+import { skipWhitespace, lineStart } from '../source.zena';
+
+export function privateSetterFields(ctx: RuleContext): void {
+  walkEnter(ctx.ast, (n) => {
+    if (n is ClassDeclaration) {
+      rewriteClass(ctx, n);
+    }
+  });
+}
+
+function rewriteClass(ctx: RuleContext, decl: ClassDeclaration): void {
+  if (decl.isExtension) {
+    return;
+  }
+  let privateFields = new Map<String, FieldDefinition>();
+  for (let member in decl.body) {
+    if (!(member is FieldDefinition)) {
+      continue;
+    }
+    let field = member;
+    if (field.mutability != 'var' || field.setterName != null || field.isStatic ||
+        field.isShared || field.isAbstract || field.isDeclare ||
+        field.decorators.length != 0) {
+      continue;
+    }
+    if (let Identifier {name} = field.name) {
+      if (name.startsWith('#')) {
+        privateFields[name] = field;
+      }
+    }
+  }
+  if (privateFields.size == 0) {
+    return;
+  }
+
+  let claimedFields = new Set<i32>();
+  for (let member in decl.body) {
+    if (!(member is AccessorDeclaration)) {
+      continue;
+    }
+    let accessor = member;
+    if (accessor.setter != null || accessor.getter == null || accessor.isStatic ||
+        accessor.isMutating || accessor.decorators.length != 0) {
+      continue;
+    }
+    if (!(accessor.name is Identifier)) {
+      continue;
+    }
+    let accessorName = (accessor.name as Identifier).name;
+    if (accessorName.startsWith('#')) {
+      continue;
+    }
+    if (ctx.hasComment(accessor) || hasAdjacentLeadingComment(ctx, accessor)) {
+      continue;
+    }
+    let returned = returnedPrivateField(accessor.getter as BlockStatement);
+    if (returned == null) {
+      continue;
+    }
+    let fieldName = returned.property.name;
+    if (!fieldName.startsWith('#')) {
+      continue;
+    }
+    if (let (true, fieldDef) = privateFields.get(fieldName)) {
+      let fieldKey = fieldDef.id as i32;
+      if (claimedFields.has(fieldKey)) {
+        continue;
+      }
+      if (accessor.isFinal != fieldDef.isFinal && !decl.isFinal) {
+        continue;
+      }
+      if (!sameDeclaredType(ctx, fieldDef, accessor, returned)) {
+        continue;
+      }
+      let varPos = findVarStart(ctx, fieldDef);
+      let nameEnd = ctx.end(fieldDef.name);
+      if (varPos < 0 || nameEnd <= varPos) {
+        continue;
+      }
+      claimedFields.add(fieldKey);
+      ctx.beginGroup();
+      ctx.replaceRange(varPos, nameEnd, `var(${fieldName}) ${accessorName}`);
+      ctx.removeLines(accessor);
+      ctx.endGroup();
+    }
+  }
+}
+
+/**
+ * If `getter` is `{ return this.#field; }`, returns the `MemberExpression`;
+ * otherwise null.
+ */
+function returnedPrivateField(getter: BlockStatement): MemberExpression | null {
+  if (getter.body.length != 1) {
+    return null;
+  }
+  if (let ReturnStatement {argument} = getter.body[0]) {
+    if (argument != null) {
+      if (let MemberExpression {object, optional, isSymbolAccess} = argument) {
+        if (!optional && !isSymbolAccess && object is ThisExpression) {
+          return argument as MemberExpression;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function sameDeclaredType(
+    ctx: RuleContext,
+    fieldDef: FieldDefinition,
+    accessor: AccessorDeclaration,
+    returned: MemberExpression): boolean {
+  if (fieldDef.typeAnnotation != null &&
+      ctx.text(fieldDef.typeAnnotation as Node) == ctx.text(accessor.typeAnnotation)) {
+    return true;
+  }
+  let fieldType = ctx.typeOf(returned);
+  let accessorType = ctx.typeOf(accessor.typeAnnotation) ?? ctx.typeOf(accessor);
+  return fieldType != null && accessorType != null && ctx.sameType(fieldType, accessorType);
+}
+
+function findVarStart(ctx: RuleContext, field: FieldDefinition): i32 {
+  var pos = ctx.start(field);
+  if (pos < 0) {
+    return -1;
+  }
+  if (field.isFinal && ctx.slice(pos, pos + 5) == 'final') {
+    pos = skipWhitespace(ctx.source, pos + 5);
+  }
+  if (ctx.slice(pos, pos + 3) != 'var') {
+    return -1;
+  }
+  return pos;
+}
+
+/**
+ * Whether a comment sits on the line immediately preceding `node` (with no
+ * blank line in between), e.g. a doc comment attached to the getter.
+ */
+function hasAdjacentLeadingComment(ctx: RuleContext, node: Node): boolean {
+  let start = lineStart(ctx.source, ctx.start(node));
+  if (start <= 0) {
+    return false;
+  }
+  let prevLineEnd = start - 1;
+  let prevLineStart = lineStart(ctx.source, prevLineEnd);
+  return ctx.hasCommentIn(prevLineStart, prevLineEnd);
+}

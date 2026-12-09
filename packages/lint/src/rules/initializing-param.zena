@@ -1,0 +1,239 @@
+/**
+ * A constructor parameter whose initializer list entry just copies it
+ * into the same-named field becomes a `this.` initializing parameter.
+ *
+ *     class Point {                       class Point {
+ *       x: i32;                             x: i32;
+ *       #y: i32;                            #y: i32;
+ *       new(x: i32, y: i32)         →       new(this.x, this.#y);
+ *         : x = x, #y = y;                }
+ *     }
+ *
+ * For a public field `x`, `this.x` keeps `x` in scope in the rest of the
+ * constructor; for a private field `#y`, `this.#y` binds `#y` rather than
+ * `y`, so `y` is only rewritten when nothing else in the constructor
+ * (other initializers, `super`, contracts, default values, body) refers
+ * to it. If the parameter's type is narrower than the field's, its type
+ * annotation is kept (`this.x: Narrow`).
+ */
+
+import {
+  Node, ClassDeclaration, FieldDefinition, MethodDefinition, Parameter,
+  FieldInitializer, Identifier,
+} from 'compiler/ast';
+import { walkEnter } from 'compiler/visitor';
+import { Symbol } from 'compiler/compiler';
+import { Set } from 'zena:collections';
+import { RuleContext } from '../context.zena';
+import { explicitInitializers, removeInitializerEntries } from './initializer-list.zena';
+
+export function initializingParams(ctx: RuleContext): void {
+  walkEnter(ctx.ast, (n) => {
+    if (n is ClassDeclaration) {
+      rewriteClass(ctx, n);
+    }
+  });
+}
+
+function rewriteClass(ctx: RuleContext, decl: ClassDeclaration): void {
+  if (decl.isExtension) {
+    return;
+  }
+  let fieldsByName = new Map<String, FieldDefinition>();
+  for (let member in decl.body) {
+    if (!(member is FieldDefinition)) {
+      continue;
+    }
+    let field = member;
+    if (field.isStatic || field.isAbstract || field.isDeclare || field.isShared) {
+      continue;
+    }
+    if (let Identifier {name} = field.name) {
+      fieldsByName[name] = field;
+    }
+    if (field.setterName != null) {
+      if (let Identifier {name as setterName} = field.setterName as Node) {
+        fieldsByName[setterName] = field;
+      }
+    }
+  }
+  if (fieldsByName.size == 0) {
+    return;
+  }
+  for (let member in decl.body) {
+    if (let MethodDefinition {isConstructor, isDeclare} = member) {
+      if (isConstructor && !isDeclare) {
+        rewriteConstructor(ctx, member as MethodDefinition, fieldsByName);
+      }
+    }
+  }
+}
+
+function rewriteConstructor(
+    ctx: RuleContext,
+    method: MethodDefinition,
+    fieldsByName: HashMap<String, FieldDefinition>): void {
+  let initList = explicitInitializers(method);
+  if (initList.length == 0 || method.params.length == 0) {
+    return;
+  }
+
+  let paramBySym = new Map<i32, Parameter>();
+  for (let param in method.params) {
+    if (param.isThisParam || param.pattern != null) {
+      continue;
+    }
+    let sym = ctx.declaredSymbol(param);
+    if (sym != null) {
+      paramBySym[sym.id as i32] = param;
+    }
+  }
+  if (paramBySym.size == 0) {
+    return;
+  }
+
+  let removed = new Set<i32>();
+  let paramReplacements = new Map<i32, String>();
+  let matchedParams = new Array<Parameter>();
+  let matchedTexts = new Array<String>();
+
+  var i = 0;
+  while (i < initList.length) {
+    let item = initList[i];
+    if (let FieldInitializer {field as fieldId, value} = item) {
+      if (value is Identifier && !ctx.hasComment(item)) {
+        let sym = ctx.symbolOf(value);
+        if (sym != null) {
+          let symKey = sym.id as i32;
+          if (!paramReplacements.has(symKey)) {
+            if (let (true, param) = paramBySym.get(symKey)) {
+              if (let (true, fieldDef) = fieldsByName.get(fieldId.name)) {
+                let target = targetParamName(ctx, method, i, param, sym, fieldId.name, fieldDef);
+                if (target != null && !ctx.hasComment(param)) {
+                  let text = buildParamText(ctx, param, fieldDef, target);
+                  paramReplacements[symKey] = text;
+                  matchedParams.push(param);
+                  matchedTexts.push(text);
+                  removed.add(i);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    i += 1;
+  }
+
+  if (removed.size == 0) {
+    return;
+  }
+
+  ctx.beginGroup();
+  if (!removeInitializerEntries(ctx, method, removed)) {
+    ctx.endGroup();
+    return;
+  }
+  var p = 0;
+  while (p < matchedParams.length) {
+    ctx.replace(matchedParams[p], matchedTexts[p]);
+    p += 1;
+  }
+  ctx.endGroup();
+}
+
+/**
+ * The field name to put after `this.`, or null when the parameter cannot
+ * become an initializing parameter.
+ */
+function targetParamName(
+    ctx: RuleContext,
+    method: MethodDefinition,
+    initIndex: i32,
+    param: Parameter,
+    paramSym: Symbol,
+    initFieldName: String,
+    fieldDef: FieldDefinition): String | null {
+  let paramName = param.name.name;
+  if (initFieldName == paramName) {
+    return initFieldName;
+  }
+  if (initFieldName.startsWith('#') &&
+      initFieldName.sliceBytes(1, initFieldName.length) == paramName) {
+    // For `var(#foo) foo`, `this.foo` initializes the field and keeps `foo` in scope.
+    if (fieldDef.setterName != null) {
+      if (let Identifier {name} = fieldDef.name) {
+        if (name == paramName) {
+          return paramName;
+        }
+      }
+    }
+    // `this.#foo` does not bind `foo` in scope; make sure nothing else uses it.
+    if (usedOutsideInit(ctx, method, initIndex, param, paramSym)) {
+      return null;
+    }
+    return initFieldName;
+  }
+  return null;
+}
+
+/** Whether `paramSym` is referenced anywhere in `method` other than `initializerList[initIndex]`. */
+function usedOutsideInit(
+    ctx: RuleContext,
+    method: MethodDefinition,
+    initIndex: i32,
+    selfParam: Parameter,
+    paramSym: Symbol): boolean {
+  for (let p in method.params) {
+    if (p !== selfParam && p.defaultValue != null &&
+        ctx.mentions(p.defaultValue as Node, paramSym)) {
+      return true;
+    }
+  }
+  let contracts = method.contracts;
+  if (contracts != null) {
+    for (let c in contracts) {
+      if (ctx.mentions(c, paramSym)) {
+        return true;
+      }
+    }
+  }
+  let initList = explicitInitializers(method);
+  var i = 0;
+  while (i < initList.length) {
+    if (i != initIndex && ctx.mentions(initList[i], paramSym)) {
+      return true;
+    }
+    i += 1;
+  }
+  if (method.superInitializer != null &&
+      ctx.mentions(method.superInitializer as Node, paramSym)) {
+    return true;
+  }
+  return method.body != null && ctx.mentions(method.body as Node, paramSym);
+}
+
+/** Formats `this.name`, keeping `: Type` only if narrower than the field, and `= default`. */
+function buildParamText(
+    ctx: RuleContext,
+    param: Parameter,
+    fieldDef: FieldDefinition,
+    targetName: String): String {
+  var out = `this.${targetName}`;
+  if (param.typeAnnotation != null) {
+    let paramType = ctx.bindingTypeOf(param);
+    let fieldType = ctx.typeOf(fieldDef) ?? ctx.typeOf(fieldDef.name);
+    let same = paramType != null && fieldType != null && ctx.sameType(paramType, fieldType);
+    // Also check textual equality of type annotations when the field has one
+    // and the semantic model didn't record a node type on the FieldDefinition.
+    let sameAnnotation = !same && fieldDef.typeAnnotation != null &&
+        ctx.text(param.typeAnnotation as Node) == ctx.text(fieldDef.typeAnnotation as Node);
+    if (!same && !sameAnnotation) {
+      out = `${out}: ${ctx.text(param.typeAnnotation as Node)}`;
+    }
+  }
+  if (param.defaultValue != null) {
+    out = `${out} = ${ctx.text(param.defaultValue as Node)}`;
+  }
+  return out;
+}
