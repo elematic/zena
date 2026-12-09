@@ -1435,10 +1435,32 @@ library.
   is the common case, and a declared bound for it (a list of what the
   method modifies, say) would keep most facts.
 - **Helpers without clauses.** A private function called from one
-  place gives its caller nothing unless it has an `ensures`. Reading
-  the body of a non-recursive function in the same library would avoid
-  writing clauses for every helper, at the cost of proofs that depend
-  on those bodies.
+  place gives its caller nothing unless it has an `ensures`, and
+  neither does a getter such as
+  `size: i32 { get { return this.#cells.length; } }`, whose clause
+  would repeat its body. Reading the body of a non-recursive function
+  would avoid writing those clauses, at the cost of proofs that depend
+  on the bodies. The verifier already unfolds a pure function called
+  in a condition ([Pure functions in conditions](#pure-functions-in-conditions)),
+  so the mechanism exists. A rule that keeps the cost small: read the
+  body of a function when a call of it can reach no other body (it
+  cannot be overridden), it is not recursive, it changes nothing, and
+  it is in the package being verified. Two verifiers do this:
+  - SPARK takes the expression of an expression function as the
+    postcondition of its result, and analyses a local subprogram that
+    has no contract in the context of each call, because every call
+    of a local subprogram is known
+    ([Proof of Program Integrity](https://learn.adacore.com/courses/intro-to-spark/chapters/03_Proof_Of_Program_Integrity.html)).
+  - Dafny shows a caller the body of a function, and has `opaque` to
+    hide one. Its guide to proofs that break under unrelated edits
+    recommends hiding definitions that a proof does not need
+    ([Avoiding verification brittleness](https://dafny.org/blog/2023/12/01/avoiding-verification-brittleness/)).
+
+  Whether a body is read across a package boundary is the question of
+  the first entry of this list, and class-invariants.md ("Open
+  questions", "Facts another package relies on") lists three answers
+  to it.
+
 - **Quantifier syntax.** Whether a quantifier is an expression form,
   as sketched, or a call of a standard library function over an arrow
   function.
