@@ -460,10 +460,19 @@ impl DriverSession {
         };
         let bg = self.scene.background();
         let painter = &mut self.painter;
-        let (raster_us, commands) = self.scene.with_frame_blits(ev, |commands, blits, text| {
-            let raster_us = painter.draw_with_damage_timed(commands, bg, text, &[], blits);
-            (raster_us, commands.to_vec())
-        });
+        let (raster_us, commands) =
+            self.scene
+                .with_frame_blits(ev, |commands, blits, cmd_scrollers, text| {
+                    let raster_us = painter.draw_with_scrollers_timed(
+                        commands,
+                        bg,
+                        text,
+                        &[],
+                        blits,
+                        cmd_scrollers,
+                    );
+                    (raster_us, commands.to_vec())
+                });
         self.frame_index += 1;
         let (solves, stats) = self.scene.render_stats();
         let extras = self.scene.take_frame_extras(

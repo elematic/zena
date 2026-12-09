@@ -623,16 +623,18 @@ pub extern "C" fn engine_draw_frame(
         a: bg_a,
     };
     with_engine(handle, |eng| {
-        let commands = if let Some(demo) = &eng.demo_scene {
+        let (commands, scroll_blits, cmd_scrollers) = if let Some(demo) = &eng.demo_scene {
             eng.out_buf.clear();
-            demo.display_list(available, &mut eng.text)
+            (demo.display_list(available, &mut eng.text), Vec::new(), Vec::new())
         } else {
             let cmds = eng.core.draw(available, &mut eng.text);
+            let blits = eng.core.take_scroll_blits();
+            let scrollers = eng.core.take_cmd_scrollers();
             let events = eng.core.take_events();
             let draw_hover = eng.core.take_draw_hover();
             let pos = eng.core.pointer_pos();
             codec::encode_draw_outcome(&events, draw_hover, pos, &mut eng.out_buf);
-            cmds
+            (cmds, blits, scrollers)
         };
         let phys_w = ((w as f32) * eng.scale)
             .round()
@@ -642,7 +644,14 @@ pub extern "C" fn engine_draw_frame(
             .clamp(1.0, u16::MAX as f32) as u16;
         eng.painter.resize(phys_w, phys_h);
         eng.painter.set_scale(eng.scale);
-        eng.painter.draw(&commands, bg, &eng.text);
+        let _ = eng.painter.draw_with_scrollers_timed(
+            &commands,
+            bg,
+            &eng.text,
+            &[],
+            &scroll_blits,
+            &cmd_scrollers,
+        );
         let is_opaque = bg.a >= 1.0;
         if eng.painter.last_damage_rect().is_some() || eng.last_bg_opaque != is_opaque {
             eng.rgba_dirty = true;

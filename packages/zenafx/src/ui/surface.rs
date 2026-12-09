@@ -63,9 +63,14 @@ pub trait Scene {
     fn with_frame_blits_text(
         &mut self,
         frame: FrameEvent,
-        f: &mut dyn FnMut(&[Command], &[zenafx_render::paint::ScrollBlit], &TextEngine),
+        f: &mut dyn FnMut(
+            &[Command],
+            &[zenafx_render::paint::ScrollBlit],
+            &[Option<u32>],
+            &TextEngine,
+        ),
     ) {
-        self.with_frame_text(frame, &mut |commands, text| f(commands, &[], text));
+        self.with_frame_text(frame, &mut |commands, text| f(commands, &[], &[], text));
     }
 
     /// The runs this scene's display list refers to.
@@ -1402,17 +1407,20 @@ impl ApplicationHandler<SurfaceEvent> for App {
                 let background = self.scene.background();
                 let mut raster_us = 0;
                 let mut command_count = 0;
-                self.scene
-                    .with_frame_blits_text(frame, &mut |commands, scroll_blits, text| {
+                self.scene.with_frame_blits_text(
+                    frame,
+                    &mut |commands, scroll_blits, cmd_scrollers, text| {
                         command_count = commands.len();
-                        raster_us = live.painter.draw_with_damage_timed(
+                        raster_us = live.painter.draw_with_scrollers_timed(
                             commands,
                             background,
                             text,
                             &[],
                             scroll_blits,
+                            cmd_scrollers,
                         );
-                    });
+                    },
+                );
                 if live.a11y.is_active()
                     && let Some(snapshot) = self.scene.a11y_snapshot(&self.config.title)
                     && let Some(update) = live.a11y.build_incremental_update(&snapshot)

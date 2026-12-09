@@ -36,8 +36,11 @@ const MIN_SCROLL_BLIT_CMDS: usize = 4;
 
 /// A vertical or horizontal pixel scroll region that can be blitted in-place.
 /// `dx`/`dy` are the content shift in logical DIPs (scrolling down -> `dy < 0`).
+/// `node_id` identifies the scrolled container (`0` when unspecified, falling
+/// back to clip-containment partitioning).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ScrollBlit {
+    pub node_id: u32,
     pub clip: Rect,
     pub dx: f32,
     pub dy: f32,
@@ -91,6 +94,7 @@ struct CachedCmd {
     active_clip: Rect,
     is_clipped: bool,
     has_transform: bool,
+    scroller: Option<u32>,
     run_version: u64,
 }
 
@@ -253,6 +257,23 @@ impl Painter {
         explicit_dirty: &[Rect],
         explicit_scrolls: &[ScrollBlit],
     ) -> u64 {
+        self.draw_with_scrollers_timed(commands, background, text, explicit_dirty, explicit_scrolls, &[])
+    }
+
+    /// As [`Painter::draw_with_damage_timed`], accepting per-command scroll
+    /// container ownership (`cmd_scrollers[i] == Some(scroll_node_id)` for
+    /// commands belonging to descendants of `scroll_node_id`) so scroll-blits
+    /// cleanly separate scrolled children from stationary container backgrounds
+    /// and overlay scrollbar thumbs that share the same clip rect.
+    pub fn draw_with_scrollers_timed(
+        &mut self,
+        commands: &[Command],
+        background: Color,
+        text: &TextEngine,
+        explicit_dirty: &[Rect],
+        explicit_scrolls: &[ScrollBlit],
+        cmd_scrollers: &[Option<u32>],
+    ) -> u64 {
         #[cfg(not(target_arch = "wasm32"))]
         let started = std::time::Instant::now();
         #[cfg(target_arch = "wasm32")]
@@ -263,7 +284,7 @@ impl Painter {
         let scale = self.scale.max(0.25);
         let logical_w = ((self.width as f32 / scale).ceil() as u32).clamp(1, u16::MAX as u32) as u16;
         let logical_h = ((self.height as f32 / scale).ceil() as u32).clamp(1, u16::MAX as u32) as u16;
-        let next = build_snapshot(commands, logical_w, logical_h, text);
+        let next = build_snapshot(commands, cmd_scrollers, logical_w, logical_h, text);
 
         let can_incremental = self.cache.valid
             && self.cache.width == self.width
@@ -324,7 +345,7 @@ impl Painter {
                         rect_to_px(scroll.clip.rect, self.width, self.height),
                     );
                 } else {
-                    diff_commands(&self.cache.commands, &next, 0.0, &mut dirty_rects);
+                    diff_commands(&self.cache.commands, &next, 0.0, None, &mut dirty_rects);
                 }
             } else if explicit_dirty.is_empty() && explicit_scrolls.len() == 1 {
                 let sb = &explicit_scrolls[0];
@@ -344,7 +365,7 @@ impl Painter {
                         rect_to_px(sb.clip, self.width, self.height),
                     );
                 } else {
-                    diff_commands(&self.cache.commands, &next, 0.0, &mut dirty_rects);
+                    diff_commands(&self.cache.commands, &next, 0.0, None, &mut dirty_rects);
                 }
             } else {
                 for sb in explicit_scrolls {
@@ -358,7 +379,7 @@ impl Painter {
                     }
                 }
                 if dirty_rects.is_empty() && blits == 0 {
-                    diff_commands(&self.cache.commands, &next, 0.0, &mut dirty_rects);
+                    diff_commands(&self.cache.commands, &next, 0.0, None, &mut dirty_rects);
                 }
             }
 
@@ -478,10 +499,17 @@ impl Painter {
             .saturating_mul(TILE_BUCKET_PX)
             .clamp(th, self.height);
 
-        let slot_idx = if let Some(idx) = self
+        let bucket_area = (bw as usize) * (bh as usize);
+        let slot_idx = if let Some((idx, _)) = self
             .tile_pool
             .iter()
-            .position(|(_, p)| p.width() == bw && p.height() == bh)
+            .enumerate()
+            .filter(|(_, (_, p))| {
+                p.width() >= tw
+                    && p.height() >= th
+                    && (p.width() as usize) * (p.height() as usize) <= bucket_area * 2
+            })
+            .min_by_key(|(_, (_, p))| (p.width() as usize) * (p.height() as usize))
         {
             self.tile_pool[idx].0.reset();
             idx
@@ -1595,7 +1623,13 @@ fn draw_decoration(ctx: &mut RenderContext, d: &DecorationCmd, ox: f32, oy: f32)
     }
 }
 
-fn build_snapshot(commands: &[Command], width: u16, height: u16, text: &TextEngine) -> Vec<CachedCmd> {
+fn build_snapshot(
+    commands: &[Command],
+    cmd_scrollers: &[Option<u32>],
+    width: u16,
+    height: u16,
+    text: &TextEngine,
+) -> Vec<CachedCmd> {
     let viewport = Rect {
         x: 0.0,
         y: 0.0,
@@ -1605,9 +1639,10 @@ fn build_snapshot(commands: &[Command], width: u16, height: u16, text: &TextEngi
     let mut clip_stack = vec![viewport];
     let mut xf_stack = vec![ScaleTransform::identity()];
     let mut out = Vec::with_capacity(commands.len());
-    for cmd in commands {
+    for (idx, cmd) in commands.iter().enumerate() {
         let cur_xf = *xf_stack.last().unwrap_or(&ScaleTransform::identity());
         let has_transform = !cur_xf.is_identity();
+        let scroller = cmd_scrollers.get(idx).copied().flatten();
         match cmd {
             Command::PushClip(c) => {
                 let cur = *clip_stack.last().unwrap_or(&viewport);
@@ -1620,6 +1655,7 @@ fn build_snapshot(commands: &[Command], width: u16, height: u16, text: &TextEngi
                     active_clip: next_clip,
                     is_clipped: true,
                     has_transform,
+                    scroller: None,
                     run_version: 0,
                 });
             }
@@ -1639,6 +1675,7 @@ fn build_snapshot(commands: &[Command], width: u16, height: u16, text: &TextEngi
                     active_clip: cur,
                     is_clipped: clip_stack.len() > 1,
                     has_transform,
+                    scroller: None,
                     run_version: 0,
                 });
             }
@@ -1657,6 +1694,7 @@ fn build_snapshot(commands: &[Command], width: u16, height: u16, text: &TextEngi
                     active_clip: cur,
                     is_clipped: clip_stack.len() > 1,
                     has_transform: !next_xf.is_identity(),
+                    scroller: None,
                     run_version: 0,
                 });
             }
@@ -1677,6 +1715,7 @@ fn build_snapshot(commands: &[Command], width: u16, height: u16, text: &TextEngi
                     active_clip: cur,
                     is_clipped: clip_stack.len() > 1,
                     has_transform: !now_xf.is_identity(),
+                    scroller: None,
                     run_version: 0,
                 });
             }
@@ -1694,6 +1733,7 @@ fn build_snapshot(commands: &[Command], width: u16, height: u16, text: &TextEngi
                     active_clip: cur,
                     is_clipped: clip_stack.len() > 1,
                     has_transform,
+                    scroller,
                     run_version,
                 });
             }
@@ -1847,8 +1887,26 @@ fn cached_cmd_eq(a: &CachedCmd, b: &CachedCmd, dy: f32) -> bool {
     }
 }
 
-fn diff_commands(old: &[CachedCmd], next: &[CachedCmd], dy: f32, dirty: &mut Vec<Rect>) {
+fn diff_commands(
+    old: &[CachedCmd],
+    next: &[CachedCmd],
+    dy: f32,
+    old_clip: Option<Rect>,
+    dirty: &mut Vec<Rect>,
+) {
     const WINDOW: usize = 64;
+    let push_old = |r: &Rect, dirty: &mut Vec<Rect>| {
+        if dy != 0.0 {
+            let shifted = offset_rect(r, 0.0, dy);
+            let clipped = match old_clip {
+                Some(clip) => intersect_rect(&shifted, &clip),
+                None => shifted,
+            };
+            push_non_empty(&clipped, dirty);
+        } else {
+            push_non_empty(r, dirty);
+        }
+    };
     let mut i = 0usize;
     let mut j = 0usize;
     while i < old.len() && j < next.len() {
@@ -1869,7 +1927,7 @@ fn diff_commands(old: &[CachedCmd], next: &[CachedCmd], dy: f32, dirty: &mut Vec
             }
             if i + k < old.len() && cached_cmd_eq(&old[i + k], &next[j], dy) {
                 for item in &old[i..i + k] {
-                    push_non_empty(&item.bounds, dirty);
+                    push_old(&item.bounds, dirty);
                 }
                 i += k;
                 matched = true;
@@ -1877,14 +1935,14 @@ fn diff_commands(old: &[CachedCmd], next: &[CachedCmd], dy: f32, dirty: &mut Vec
             }
         }
         if !matched {
-            push_non_empty(&old[i].bounds, dirty);
+            push_old(&old[i].bounds, dirty);
             push_non_empty(&next[j].bounds, dirty);
             i += 1;
             j += 1;
         }
     }
     while i < old.len() {
-        push_non_empty(&old[i].bounds, dirty);
+        push_old(&old[i].bounds, dirty);
         i += 1;
     }
     while j < next.len() {
@@ -2016,28 +2074,9 @@ fn try_vertical_scroll_blit(
         width: bw as f32 * inv_scale,
         height: bh as f32 * inv_scale,
     };
-    let mut before_ok = true;
-    for c in &next[..scroll.new_start] {
-        if !rects_intersect(&c.bounds, &blit_frect) {
-            continue;
-        }
-        match &c.cmd {
-            Command::PushClip(_) | Command::PopClip => {}
-            Command::Quad(q)
-                if q.shadow.is_none()
-                    && q.outline.is_none()
-                    && q.border_width <= 0.0
-                    && q.border_widths.is_none()
-                    && rect_contains(&q.bounds, &blit_frect)
-                    && q.corner_radius <= 0.0
-                    && q.corner_radii.is_none() => {}
-            _ => {
-                before_ok = false;
-                break;
-            }
-        }
-    }
-    if !before_ok {
+    if !is_uniform_behind_blit(&old[..scroll.old_start], &blit_frect)
+        || !is_uniform_behind_blit(&next[..scroll.new_start], &blit_frect)
+    {
         return false;
     }
 
@@ -2084,29 +2123,31 @@ fn try_vertical_scroll_blit(
         &old[..scroll.old_start],
         &next[..scroll.new_start],
         0.0,
+        None,
         dirty_rects,
     );
     diff_commands(
         &old[scroll.old_start..scroll.old_end],
         &next[scroll.new_start..scroll.new_end],
         scroll.dy,
+        Some(clip_rect),
         dirty_rects,
     );
     diff_commands(
         &old[scroll.old_end..],
         &next[scroll.new_end..],
         0.0,
+        None,
         dirty_rects,
     );
 
-    for c in &next[scroll.new_end..] {
-        if c.bounds.width > 0.0
-            && c.bounds.height > 0.0
-            && rects_intersect(&c.bounds, &blit_frect)
-        {
-            dirty_rects.push(c.bounds);
-        }
-    }
+    dirty_overlaid_after_blit(
+        &old[scroll.old_end..],
+        &next[scroll.new_end..],
+        &blit_frect,
+        scroll.dy,
+        dirty_rects,
+    );
     true
 }
 
@@ -2115,6 +2156,143 @@ fn is_draw_cmd(cmd: &Command) -> bool {
         cmd,
         Command::PushClip(_) | Command::PopClip | Command::PushTransform(_) | Command::PopTransform
     )
+}
+
+/// Exact rendered bounds of `c` without the `+2px` AA padding that
+/// `command_outer_bounds` adds to plain quads/images, so touching adjacent
+/// sibling panes (breadcrumb bars, split dividers, status bars, side-by-side
+/// panes) do not falsely appear to overlap a scroll-blit region.
+fn command_visual_bounds(c: &CachedCmd) -> Rect {
+    match &c.cmd {
+        Command::Quad(q) if !c.has_transform => {
+            let has_halo = q.shadow.is_some_and(|s| s.color.a > 0.0)
+                || q.outline.is_some_and(|o| o.width > 0.0 && o.color.a > 0.0);
+            if has_halo {
+                c.bounds
+            } else {
+                intersect_rect(&c.active_clip, &q.bounds)
+            }
+        }
+        Command::Image(img) if !c.has_transform => intersect_rect(&c.active_clip, &img.bounds),
+        _ => c.bounds,
+    }
+}
+
+/// Check that every draw command painted behind `blit_frect` either does not
+/// visually intersect `blit_frect` or is a uniform solid fill covering all of
+/// `blit_frect` (without borders, rounded corners, shadows, or outlines inside
+/// the blitted region).
+fn is_uniform_behind_blit(cmds: &[CachedCmd], blit_frect: &Rect) -> bool {
+    for c in cmds {
+        if !is_draw_cmd(&c.cmd) {
+            continue;
+        }
+        let vis = command_visual_bounds(c);
+        if vis.width <= 0.0 || vis.height <= 0.0 || !rects_intersect(&vis, blit_frect) {
+            continue;
+        }
+        match &c.cmd {
+            Command::Quad(q) if !c.has_transform => {
+                let has_halo = q.shadow.is_some_and(|s| s.color.a > 0.0)
+                    || q.outline.is_some_and(|o| o.width > 0.0 && o.color.a > 0.0);
+                if has_halo {
+                    return false;
+                }
+                let bc = q.border_colors.unwrap_or(BorderColors {
+                    top: q.border_color,
+                    right: q.border_color,
+                    bottom: q.border_color,
+                    left: q.border_color,
+                });
+                let raw_bw = q.border_widths.unwrap_or(Edges::all(q.border_width.max(0.0)));
+                let bw_l = if bc.left.is_some_and(|col| col.a > 0.0) {
+                    raw_bw.left.max(0.0)
+                } else {
+                    0.0
+                };
+                let bw_r = if bc.right.is_some_and(|col| col.a > 0.0) {
+                    raw_bw.right.max(0.0)
+                } else {
+                    0.0
+                };
+                let bw_t = if bc.top.is_some_and(|col| col.a > 0.0) {
+                    raw_bw.top.max(0.0)
+                } else {
+                    0.0
+                };
+                let bw_b = if bc.bottom.is_some_and(|col| col.a > 0.0) {
+                    raw_bw.bottom.max(0.0)
+                } else {
+                    0.0
+                };
+                let has_fill = q.background.is_some_and(|bg| bg.a > 0.0);
+                if !has_fill && bw_l <= 0.0 && bw_r <= 0.0 && bw_t <= 0.0 && bw_b <= 0.0 {
+                    continue;
+                }
+                let radii = q
+                    .corner_radii
+                    .unwrap_or(Corners::all(q.corner_radius.max(0.0)));
+                let max_r = radii
+                    .top_left
+                    .max(radii.top_right)
+                    .max(radii.bottom_right)
+                    .max(radii.bottom_left);
+                let inset_l = bw_l.max(max_r);
+                let inset_r = bw_r.max(max_r);
+                let inset_t = bw_t.max(max_r);
+                let inset_b = bw_b.max(max_r);
+                let interior = Rect {
+                    x: q.bounds.x + inset_l,
+                    y: q.bounds.y + inset_t,
+                    width: (q.bounds.width - inset_l - inset_r).max(0.0),
+                    height: (q.bounds.height - inset_t - inset_b).max(0.0),
+                };
+                if rect_contains(&c.active_clip, blit_frect)
+                    && rect_contains(&interior, blit_frect)
+                {
+                    continue;
+                }
+                return false;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Mark dirty any regions inside `blit_frect` affected by commands painted on
+/// top of the scroll container (e.g. scrollbar thumbs, overlays): both where
+/// previous-frame pixels were shifted by `dy` (clearing ghosts) and where
+/// current-frame commands sit (repainting them cleanly over scrolled content).
+/// Touching sibling panes painted after the scroll view do not visually
+/// intersect `blit_frect` and are ignored.
+fn dirty_overlaid_after_blit(
+    old_after: &[CachedCmd],
+    next_after: &[CachedCmd],
+    blit_frect: &Rect,
+    dy: f32,
+    dirty_rects: &mut Vec<Rect>,
+) {
+    for c in old_after {
+        if !is_draw_cmd(&c.cmd) {
+            continue;
+        }
+        let vis = command_visual_bounds(c);
+        if vis.width > 0.0 && vis.height > 0.0 && rects_intersect(&vis, blit_frect) {
+            let clipped = intersect_rect(&c.bounds, blit_frect);
+            let shifted = intersect_rect(&offset_rect(&clipped, 0.0, dy), blit_frect);
+            push_non_empty(&shifted, dirty_rects);
+        }
+    }
+    for c in next_after {
+        if !is_draw_cmd(&c.cmd) {
+            continue;
+        }
+        let vis = command_visual_bounds(c);
+        if vis.width > 0.0 && vis.height > 0.0 && rects_intersect(&vis, blit_frect) {
+            push_non_empty(&c.bounds, dirty_rects);
+        }
+    }
 }
 
 /// Blit an explicit vertical scroll region supplied by `RenderCore::draw`,
@@ -2156,7 +2334,16 @@ fn try_explicit_vertical_scroll_blit(
         return false;
     }
 
-    let is_inside = |c: &CachedCmd| c.is_clipped && rect_contains(&clip_rect, &c.active_clip);
+    let has_scroller_tags = sb.node_id != 0
+        && old.iter().any(|c| c.scroller == Some(sb.node_id))
+        && next.iter().any(|c| c.scroller == Some(sb.node_id));
+    let is_inside = |c: &CachedCmd| {
+        if has_scroller_tags {
+            c.scroller == Some(sb.node_id)
+        } else {
+            c.is_clipped && rect_contains(&clip_rect, &c.active_clip)
+        }
+    };
     let first_inside_old = old
         .iter()
         .position(|c| is_draw_cmd(&c.cmd) && is_inside(c))
@@ -2177,23 +2364,12 @@ fn try_explicit_vertical_scroll_blit(
         height: bh as f32 * inv_scale,
     };
 
-    // Everything painted behind the scroll clip inside `blit_frect` must be
-    // uniform solid fill so vertical pixel shifting is exact.
-    for c in &next[..first_inside_new] {
-        if !is_draw_cmd(&c.cmd) || !rects_intersect(&c.bounds, &blit_frect) {
-            continue;
-        }
-        match &c.cmd {
-            Command::Quad(q)
-                if q.shadow.is_none()
-                    && q.outline.is_none()
-                    && q.border_width <= 0.0
-                    && q.border_widths.is_none()
-                    && rect_contains(&q.bounds, &blit_frect)
-                    && q.corner_radius <= 0.0
-                    && q.corner_radii.is_none() => {}
-            _ => return false,
-        }
+    // Everything painted behind the scroll clip inside `blit_frect` (both old
+    // and next frame) must be uniform solid fill or lie outside `blit_frect`.
+    if !is_uniform_behind_blit(&old[..first_inside_old], &blit_frect)
+        || !is_uniform_behind_blit(&next[..first_inside_new], &blit_frect)
+    {
+        return false;
     }
 
     // Reject if any inside command uses a non-identity transform.
@@ -2247,7 +2423,8 @@ fn try_explicit_vertical_scroll_blit(
     // Partition draw commands into before / inside / after so fragmented nested
     // clips inside the scroll container are diffed uniformly at `sb.dy`, while
     // scrollbar thumbs and overlays painted on top are diffed at `0.0` and
-    // repainted wherever they overlap `blit_frect`.
+    // repainted wherever they (or their shifted previous-frame pixels) overlap
+    // `blit_frect`.
     let old_before: Vec<CachedCmd> = old[..first_inside_old]
         .iter()
         .filter(|c| is_draw_cmd(&c.cmd))
@@ -2281,19 +2458,20 @@ fn try_explicit_vertical_scroll_blit(
         if is_inside(c) {
             next_inside.push(c.clone());
         } else {
-            if c.bounds.width > 0.0
-                && c.bounds.height > 0.0
-                && rects_intersect(&c.bounds, &blit_frect)
-            {
-                dirty_rects.push(c.bounds);
-            }
             next_after.push(c.clone());
         }
     }
 
-    diff_commands(&old_before, &next_before, 0.0, dirty_rects);
-    diff_commands(&old_inside, &next_inside, sb.dy, dirty_rects);
-    diff_commands(&old_after, &next_after, 0.0, dirty_rects);
+    diff_commands(&old_before, &next_before, 0.0, None, dirty_rects);
+    diff_commands(
+        &old_inside,
+        &next_inside,
+        sb.dy,
+        Some(clip_rect),
+        dirty_rects,
+    );
+    diff_commands(&old_after, &next_after, 0.0, None, dirty_rects);
+    dirty_overlaid_after_blit(&old_after, &next_after, &blit_frect, sb.dy, dirty_rects);
     true
 }
 
@@ -2420,17 +2598,26 @@ fn merge_dirty_rects(rects: &[Rect], width: u16, height: u16, scale: f32) -> Vec
             let mut j = i + 1;
             while j < out.len() {
                 if pixel_rects_near(&out[i], &out[j], DIRTY_MERGE_GAP) {
-                    let b = out.remove(j);
-                    out[i] = PixelRect {
-                        x0: out[i].x0.min(b.x0),
-                        y0: out[i].y0.min(b.y0),
-                        x1: out[i].x1.max(b.x1),
-                        y1: out[i].y1.max(b.y1),
+                    let u = PixelRect {
+                        x0: out[i].x0.min(out[j].x0),
+                        y0: out[i].y0.min(out[j].y0),
+                        x1: out[i].x1.max(out[j].x1),
+                        y1: out[i].y1.max(out[j].y1),
                     };
-                    merged_any = true;
-                } else {
-                    j += 1;
+                    let area_i = (out[i].x1 - out[i].x0) * (out[i].y1 - out[i].y0);
+                    let area_j = (out[j].x1 - out[j].x0) * (out[j].y1 - out[j].y0);
+                    let area_u = (u.x1 - u.x0) * (u.y1 - u.y0);
+                    // Avoid L-shaped merges (e.g. a full-width scroll strip +
+                    // narrow vertical scrollbar thumb) that would blow up the
+                    // rasterized area by 10x+.
+                    if area_u * 2 <= (area_i + area_j) * 3 {
+                        out.remove(j);
+                        out[i] = u;
+                        merged_any = true;
+                        continue;
+                    }
                 }
+                j += 1;
             }
             i += 1;
         }
@@ -3811,6 +3998,7 @@ mod tests {
         // Scroll by fractional 4.5 logical px (exact 9 physical px at 2x Retina).
         let cmds_next = make_cmds(4.5);
         let blits = [ScrollBlit {
+            node_id: 0,
             clip: clip_rect,
             dx: 0.0,
             dy: -4.5,

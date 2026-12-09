@@ -677,6 +677,7 @@ struct LayerRender {
     clips: Vec<Option<ClipRect>>,
     opacities: Vec<f32>,
     transforms: Vec<ScaleTransform>,
+    scrollers: Vec<Option<u32>>,
     placed: Vec<Placed>,
     scrim: Option<Color>,
 }
@@ -735,6 +736,7 @@ pub struct RenderCore {
     next_overlay_seq: u64,
     prev_drawn_scrolls: HashMap<u32, (f32, f32)>,
     last_scroll_blits: Vec<ScrollBlit>,
+    last_cmd_scrollers: Vec<Option<u32>>,
     render_ops_since_take: u32,
 }
 
@@ -778,6 +780,12 @@ impl RenderCore {
     /// Take explicit scroll-blit hints computed during the most recent `draw()`.
     pub fn take_scroll_blits(&mut self) -> Vec<ScrollBlit> {
         std::mem::take(&mut self.last_scroll_blits)
+    }
+
+    /// Take per-command scroll-container ownership tags parallel to the most
+    /// recent `draw()` display list.
+    pub fn take_cmd_scrollers(&mut self) -> Vec<Option<u32>> {
+        std::mem::take(&mut self.last_cmd_scrollers)
     }
 
     /// Inspect the latest scroll-blit hints without consuming them.
@@ -1158,6 +1166,7 @@ impl RenderCore {
         self.draw_hover = None;
         self.prev_drawn_scrolls.clear();
         self.last_scroll_blits.clear();
+        self.last_cmd_scrollers.clear();
         self.solves = 0;
         self.dirty = true;
     }
@@ -2026,6 +2035,7 @@ impl RenderCore {
         Vec<Option<ClipRect>>,
         Vec<f32>,
         Vec<ScaleTransform>,
+        Vec<Option<u32>>,
     ) {
         let scale = text.scale().max(0.25);
         let mut parent_of = vec![usize::MAX; order.len()];
@@ -2034,17 +2044,18 @@ impl RenderCore {
                 parent_of[position_of[child] as usize] = idx;
             }
         }
-        let mut passed_down: Vec<((f32, f32), Option<ClipRect>, f32, ScaleTransform)> =
+        let mut passed_down: Vec<((f32, f32), Option<ClipRect>, f32, ScaleTransform, Option<u32>)> =
             Vec::with_capacity(order.len());
         let mut design_rects: Vec<Rect> = Vec::with_capacity(order.len());
         let mut visual_rects: Vec<Rect> = Vec::with_capacity(order.len());
         let mut clips: Vec<Option<ClipRect>> = Vec::with_capacity(order.len());
         let mut opacities: Vec<f32> = Vec::with_capacity(order.len());
         let mut transforms: Vec<ScaleTransform> = Vec::with_capacity(order.len());
+        let mut scrollers: Vec<Option<u32>> = Vec::with_capacity(order.len());
 
         for (idx, &id) in order.iter().enumerate() {
-            let (shift, clip, parent_opacity, parent_xf) = match parent_of[idx] {
-                usize::MAX => ((0.0, 0.0), None, 1.0, ScaleTransform::identity()),
+            let (shift, clip, parent_opacity, parent_xf, parent_scroller) = match parent_of[idx] {
+                usize::MAX => ((0.0, 0.0), None, 1.0, ScaleTransform::identity(), None),
                 p => passed_down[p],
             };
             let Placed {
@@ -2160,18 +2171,31 @@ impl RenderCore {
                     && ic.rect.height >= 16.0
                 {
                     scroll_blits.push(ScrollBlit {
+                        node_id: id,
                         clip: ic.rect,
                         dx: 0.0,
                         dy: prev_ey - eff_scroll.1,
                     });
                 }
             }
-            passed_down.push((inner_shift, inner_clip, effective_opacity, node_xf));
+            let child_scroller = if over_y == Overflow::Scroll && reach.height > 0.0 {
+                Some(id)
+            } else {
+                parent_scroller
+            };
+            passed_down.push((
+                inner_shift,
+                inner_clip,
+                effective_opacity,
+                node_xf,
+                child_scroller,
+            ));
             design_rects.push(rect);
             visual_rects.push(visual_rect);
             clips.push(clip);
             opacities.push(effective_opacity);
             transforms.push(node_xf);
+            scrollers.push(parent_scroller);
         }
 
         for (idx, &id) in order.iter().enumerate() {
@@ -2223,7 +2247,7 @@ impl RenderCore {
                 }
             }
         }
-        (design_rects, visual_rects, clips, opacities, transforms)
+        (design_rects, visual_rects, clips, opacities, transforms, scrollers)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2235,10 +2259,12 @@ impl RenderCore {
         clips: &[Option<ClipRect>],
         opacities: &[f32],
         transforms: &[ScaleTransform],
+        scrollers: &[Option<u32>],
         placed: &[Placed],
         selected: &[(u32, u32, u32, Option<u32>)],
         text: &mut TextEngine,
         commands: &mut Vec<Command>,
+        cmd_scrollers: &mut Vec<Option<u32>>,
         visible_nodes: &mut u32,
     ) {
         let mut open_clip: Option<ClipRect> = None;
@@ -2449,32 +2475,41 @@ impl RenderCore {
             if clip != open_clip {
                 if !open_xf.is_identity() {
                     commands.push(Command::PopTransform);
+                    cmd_scrollers.push(None);
                     open_xf = ScaleTransform::identity();
                 }
                 if open_clip.is_some() {
                     commands.push(Command::PopClip);
+                    cmd_scrollers.push(None);
                 }
                 if let Some(c) = clip {
                     commands.push(Command::PushClip(c));
+                    cmd_scrollers.push(None);
                 }
                 open_clip = clip;
             }
             if xf != open_xf {
                 if !open_xf.is_identity() {
                     commands.push(Command::PopTransform);
+                    cmd_scrollers.push(None);
                 }
                 if !xf.is_identity() {
                     commands.push(Command::PushTransform(xf));
+                    cmd_scrollers.push(None);
                 }
                 open_xf = xf;
             }
+            let drawn_len = drawn.len();
             commands.extend(drawn);
+            cmd_scrollers.extend(std::iter::repeat_n(scrollers[idx], drawn_len));
         }
         if !open_xf.is_identity() {
             commands.push(Command::PopTransform);
+            cmd_scrollers.push(None);
         }
         if open_clip.is_some() {
             commands.push(Command::PopClip);
+            cmd_scrollers.push(None);
         }
 
         // Scrollbar thumbs on top of content.
@@ -2575,6 +2610,7 @@ impl RenderCore {
                 commands.push(Command::PopClip);
             }
         }
+        cmd_scrollers.resize(commands.len(), None);
     }
 
     fn solve_and_commit_layers(
@@ -2598,6 +2634,7 @@ impl RenderCore {
             if record_scroll_blits {
                 self.prev_drawn_scrolls.clear();
                 self.last_scroll_blits.clear();
+                self.last_cmd_scrollers.clear();
             }
             self.unsolved = false;
             self.metrics_dirty = false;
@@ -2683,7 +2720,7 @@ impl RenderCore {
             }
 
             let commit_start = now_us();
-            let (rects, visual_rects, clips, opacities, transforms) = self.commit_layer(
+            let (rects, visual_rects, clips, opacities, transforms, scrollers) = self.commit_layer(
                 &order,
                 &children_of,
                 &position_of,
@@ -2710,6 +2747,7 @@ impl RenderCore {
                 clips,
                 opacities,
                 transforms,
+                scrollers,
                 placed,
                 scrim: None,
             });
@@ -2794,7 +2832,7 @@ impl RenderCore {
                 }
             }
             let commit_start = now_us();
-            let (rects, visual_rects, clips, opacities, transforms) = self.commit_layer(
+            let (rects, visual_rects, clips, opacities, transforms, scrollers) = self.commit_layer(
                 &order,
                 &children_of,
                 &position_of,
@@ -2821,6 +2859,7 @@ impl RenderCore {
                 clips,
                 opacities,
                 transforms,
+                scrollers,
                 placed,
                 scrim: spec.scrim_color,
             });
@@ -2858,6 +2897,7 @@ impl RenderCore {
         let (layer_renders, did_solve, solve_us, commit_us) =
             self.solve_and_commit_layers(available, text, true);
         if layer_renders.is_empty() {
+            self.last_cmd_scrollers.clear();
             self.dirty = false;
             return Vec::new();
         }
@@ -2877,6 +2917,7 @@ impl RenderCore {
 
         let selected = self.selected_ranges();
         let mut commands = Vec::new();
+        let mut cmd_scrollers = Vec::new();
         let mut visible_nodes: u32 = 0;
         let viewport_rect = Rect {
             x: 0.0,
@@ -2887,6 +2928,7 @@ impl RenderCore {
         for lr in &layer_renders {
             if let Some(scrim) = lr.scrim {
                 commands.push(Command::Quad(Quad::plain(viewport_rect, scrim)));
+                cmd_scrollers.push(None);
             }
             self.emit_layer_commands(
                 &lr.order,
@@ -2895,15 +2937,19 @@ impl RenderCore {
                 &lr.clips,
                 &lr.opacities,
                 &lr.transforms,
+                &lr.scrollers,
                 &lr.placed,
                 &selected,
                 text,
                 &mut commands,
+                &mut cmd_scrollers,
                 &mut visible_nodes,
             );
         }
 
         self.emit_active_inspect_overlays(available, text, &mut commands);
+        cmd_scrollers.resize(commands.len(), None);
+        self.last_cmd_scrollers = cmd_scrollers;
 
         let mut quads: u32 = 0;
         let mut glyph_runs: u32 = 0;
@@ -7791,5 +7837,186 @@ mod tests {
             &text,
         );
         assert_eq!(core.selection_in(2), None);
+    }
+
+    #[test]
+    fn split_pane_touching_sibling_and_shared_clip_scroll_view_fires_scroll_blit() {
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        let white = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+        let pane_bg = Color { r: 0.96, g: 0.96, b: 0.98, a: 1.0 };
+        let bar_bg = Color { r: 0.90, g: 0.90, b: 0.93, a: 1.0 };
+        let code_bg = Color { r: 0.14, g: 0.16, b: 0.20, a: 1.0 };
+
+        // Root column (300x200):
+        //   - top touching sibling bar (300x30) BEFORE split row
+        //   - middle split row (300x150):
+        //       left touching sibling pane (100x150) BEFORE scroll
+        //       middle Overflow::Hidden wrapper (150x150) sharing the EXACT same
+        //         clip_rect as its child ScrollView (150x150) with fragmented
+        //         rounded Overflow::Hidden inner clips (tables/code blocks)
+        //       right touching sibling pane (50x150) AFTER scroll
+        //   - bottom touching status bar (300x20) AFTER split row
+        let mut root = box_def(Length::Px(300.0), Length::Px(200.0), white);
+        root.layout = Layout::Flex(Flex {
+            axis: Axis::Column,
+            ..Flex::default()
+        });
+        let mut top_bar = box_def(Length::Px(300.0), Length::Px(30.0), bar_bg);
+        top_bar.own_box.shrink = 0.0;
+        let mut split_row = box_def(Length::Px(300.0), Length::Px(150.0), white);
+        split_row.own_box.shrink = 0.0;
+        split_row.layout = Layout::Flex(Flex {
+            axis: Axis::Row,
+            ..Flex::default()
+        });
+        let mut left_pane = box_def(Length::Px(100.0), Length::Px(150.0), bar_bg);
+        left_pane.own_box.shrink = 0.0;
+        let mut mid_wrapper = box_def(Length::Px(150.0), Length::Px(150.0), pane_bg);
+        mid_wrapper.own_box.shrink = 0.0;
+        mid_wrapper.own_box.overflow_x = Overflow::Hidden;
+        mid_wrapper.own_box.overflow_y = Overflow::Hidden;
+        let mut scroll = box_def(Length::Px(150.0), Length::Px(150.0), pane_bg);
+        scroll.own_box.shrink = 0.0;
+        scroll.own_box.overflow_y = Overflow::Scroll;
+        scroll.layout = Layout::Flex(Flex {
+            axis: Axis::Column,
+            ..Flex::default()
+        });
+        let mut right_pane = box_def(Length::Px(50.0), Length::Px(150.0), bar_bg);
+        right_pane.own_box.shrink = 0.0;
+        let mut status_bar = box_def(Length::Px(300.0), Length::Px(20.0), bar_bg);
+        status_bar.own_box.shrink = 0.0;
+
+        let mut ops = vec![
+            create(1, root),
+            create(2, top_bar),
+            create(3, split_row),
+            create(4, left_pane),
+            create(5, mid_wrapper),
+            create(6, scroll),
+            create(7, right_pane),
+            create(8, status_bar),
+        ];
+        let mut child_ids = Vec::new();
+        for i in 0..20u32 {
+            let cid = 20 + i * 2;
+            let mut item = box_def(
+                Length::Px(130.0),
+                Length::Px(28.0),
+                Color {
+                    r: 0.2 + (i % 4) as f32 * 0.15,
+                    g: 0.35,
+                    b: 0.65,
+                    a: 1.0,
+                },
+            );
+            item.own_box.shrink = 0.0;
+            // Every 3rd item is a rounded Overflow::Hidden container with a child
+            // (mimicking code blocks / tables that fragment the clip stack).
+            if i % 3 == 0 {
+                item.own_box.overflow_x = Overflow::Hidden;
+                item.own_box.overflow_y = Overflow::Hidden;
+                item.style = NodeStyle::Fill(BoxStyle {
+                    background: Some(code_bg),
+                    corner_radius: 6.0,
+                    ..BoxStyle::default()
+                });
+                let inner_id = cid + 1;
+                let mut inner = box_def(
+                    Length::Px(110.0),
+                    Length::Px(16.0),
+                    Color { r: 0.85, g: 0.90, b: 0.98, a: 1.0 },
+                );
+                inner.own_box.shrink = 0.0;
+                ops.push(create(cid, item));
+                ops.push(create(inner_id, inner));
+                ops.push(RenderOp::SetChildren(ChildrenOp {
+                    parent: cid,
+                    children: vec![inner_id],
+                }));
+            } else {
+                ops.push(create(cid, item));
+            }
+            child_ids.push(cid);
+        }
+        ops.push(RenderOp::SetChildren(ChildrenOp {
+            parent: 1,
+            children: vec![2, 3, 8],
+        }));
+        ops.push(RenderOp::SetChildren(ChildrenOp {
+            parent: 3,
+            children: vec![4, 5, 7],
+        }));
+        ops.push(RenderOp::SetChildren(ChildrenOp {
+            parent: 5,
+            children: vec![6],
+        }));
+        ops.push(RenderOp::SetChildren(ChildrenOp {
+            parent: 6,
+            children: child_ids,
+        }));
+        ops.push(RenderOp::SetRoot(Some(1)));
+        core.apply(&ops, &mut text);
+
+        let avail = Size {
+            width: 300.0,
+            height: 200.0,
+        };
+        text.set_scale(2.0);
+        let mut inc = crate::paint::Painter::new(600, 400);
+        inc.set_scale(2.0);
+
+        // Initial render at scroll_y = 0.
+        let cmds0 = core.draw(avail, &mut text);
+        let blits0 = core.take_scroll_blits();
+        let scrollers0 = core.take_cmd_scrollers();
+        let _ = inc.draw_with_scrollers_timed(&cmds0, white, &text, &[], &blits0, &scrollers0);
+
+        // Step 1: scroll down by 80px to place the scrollbar thumb near the middle
+        // of the track, then step 2: scroll down by 24.5px (49 physical px at 2x),
+        // then step 3: scroll back up by 18.5px (37 physical px at 2x).
+        // Every step must fire scroll-blit with tiny damage_px and match full-frame
+        // rasterization pixel-for-pixel (no ghost scrollbar thumb, no sibling bleed).
+        let pane_phys_px = (150 * 2) * (150 * 2); // 90_000 px
+        for (step_idx, dy) in [(1, 80.0_f32), (2, 24.5_f32), (3, -18.5_f32)] {
+            let out = core.pointer(
+                PointerInput::Wheel {
+                    x: 175.0,
+                    y: 100.0,
+                    dx: 0.0,
+                    dy,
+                },
+                &text,
+            );
+            assert!(out.needs_redraw);
+            let cmds = core.draw(avail, &mut text);
+            let blits = core.take_scroll_blits();
+            let scrollers = core.take_cmd_scrollers();
+            assert_eq!(blits.len(), 1, "step {step_idx} must emit one ScrollBlit");
+            assert_eq!(blits[0].node_id, 6);
+            let _ = inc.draw_with_scrollers_timed(&cmds, white, &text, &[], &blits, &scrollers);
+            assert_eq!(
+                inc.last_scroll_blits(),
+                1,
+                "step {step_idx} (dy={dy}): ScrollView inside SplitView with touching siblings and shared clip_rect must fire scroll-blit"
+            );
+            if step_idx >= 2 {
+                assert!(
+                    (inc.last_damage_px() as usize) < pane_phys_px * 45 / 100,
+                    "step {step_idx} (dy={dy}): expected tiny damage_px (<45% of pane), got {} vs pane {}",
+                    inc.last_damage_px(),
+                    pane_phys_px
+                );
+            }
+            let mut fresh = crate::paint::Painter::new(600, 400);
+            fresh.set_scale(2.0);
+            fresh.draw(&cmds, white, &text);
+            assert_eq!(
+                inc.pixels(),
+                fresh.pixels(),
+                "step {step_idx} (dy={dy}): scroll-blitted frame must match full-frame render pixel-for-pixel"
+            );
+        }
     }
 }
