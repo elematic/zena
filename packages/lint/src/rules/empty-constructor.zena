@@ -9,7 +9,8 @@
  * The compiler synthesizes the default constructor for a class that
  * declares no constructor at all. A class with a named constructor does
  * not get one (language-reference.md §"Namespace and Default Constructor
- * Rules"), so there the empty `new()` stays.
+ * Rules"), so there the empty `new()` stays. So does one with a
+ * contract clause, `new() requires (ready);`.
  */
 
 import {
@@ -50,8 +51,15 @@ function rewrite(ctx: RuleContext, decl: ClassDeclaration): void {
   ctx.removeLines(empty);
 }
 
-/** `new() {}` or `new();`: no parameters, no initializers, no statements. */
+/**
+ * `new() {}` or `new();`: no parameters, no initializers, no statements,
+ * and no contract clauses, which the synthesized constructor would not
+ * check.
+ */
 function isEmptyDefault(method: MethodDefinition): boolean {
+  if (method.contracts != null) {
+    return false;
+  }
   if (method.params.length != 0 || method.typeParameters != null ||
       method.receiver != null || method.superInitializer != null ||
       method.decorators.length != 0 || method.isDeclare || method.isAbstract ||
