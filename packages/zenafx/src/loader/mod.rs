@@ -998,25 +998,26 @@ impl GuestScene {
     pub fn with_frame_blits<R>(
         &mut self,
         frame: FrameEvent,
-        f: impl FnOnce(&[Command], &[zenafx_render::paint::ScrollBlit], &TextEngine) -> R,
+        f: impl FnOnce(&[Command], &[zenafx_render::paint::ScrollBlit], &[Option<u32>], &TextEngine) -> R,
     ) -> R {
         let size = Size {
             width: frame.width as f32,
             height: frame.height as f32,
         };
-        let (commands, scroll_blits, owed, updates, dismissals) = {
+        let (commands, scroll_blits, cmd_scrollers, owed, updates, dismissals) = {
             let mut rt = self.platform.lock().unwrap();
-            let (commands, scroll_blits, owed) = rt.draw_with_owed(size).unwrap_or_else(|e| {
-                log::error!("platform draw failed: {e:?}");
-                (Vec::new(), Vec::new(), Vec::new())
-            });
+            let (commands, scroll_blits, cmd_scrollers, owed) =
+                rt.draw_with_owed(size).unwrap_or_else(|e| {
+                    log::error!("platform draw failed: {e:?}");
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                });
             let updates = rt.take_watcher_updates().unwrap_or_default();
             let dismissals = rt.take_overlay_dismissals().unwrap_or_default();
-            (commands, scroll_blits, owed, updates, dismissals)
+            (commands, scroll_blits, cmd_scrollers, owed, updates, dismissals)
         };
         let result = {
             let text = self.text.lock().unwrap();
-            f(&commands, &scroll_blits, &text)
+            f(&commands, &scroll_blits, &cmd_scrollers, &text)
         };
         if !updates.is_empty() {
             self.watcher_updates_frame
@@ -1035,7 +1036,7 @@ impl GuestScene {
         frame: FrameEvent,
         f: impl FnOnce(&[Command], &TextEngine) -> R,
     ) -> R {
-        self.with_frame_blits(frame, |commands, _, text| f(commands, text))
+        self.with_frame_blits(frame, |commands, _, _, text| f(commands, text))
     }
 
     /// Gather and reset per-frame style, platform, WIT, memory, and damage
@@ -1505,9 +1506,9 @@ impl Scene for GuestScene {
         };
         let (commands, owed, updates, dismissals) = {
             let mut rt = self.platform.lock().unwrap();
-            let (commands, _, owed) = rt.draw_with_owed(size).unwrap_or_else(|e| {
+            let (commands, _, _, owed) = rt.draw_with_owed(size).unwrap_or_else(|e| {
                 log::error!("platform draw failed: {e:?}");
-                (Vec::new(), Vec::new(), Vec::new())
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
             });
             let updates = rt.take_watcher_updates().unwrap_or_default();
             let dismissals = rt.take_overlay_dismissals().unwrap_or_default();
@@ -1530,9 +1531,16 @@ impl Scene for GuestScene {
     fn with_frame_blits_text(
         &mut self,
         frame: FrameEvent,
-        f: &mut dyn FnMut(&[Command], &[zenafx_render::paint::ScrollBlit], &TextEngine),
+        f: &mut dyn FnMut(
+            &[Command],
+            &[zenafx_render::paint::ScrollBlit],
+            &[Option<u32>],
+            &TextEngine,
+        ),
     ) {
-        self.with_frame_blits(frame, |commands, blits, text| f(commands, blits, text));
+        self.with_frame_blits(frame, |commands, blits, scrollers, text| {
+            f(commands, blits, scrollers, text)
+        });
     }
 
     fn text(&self) -> Arc<Mutex<TextEngine>> {

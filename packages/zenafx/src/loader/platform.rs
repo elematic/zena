@@ -1194,16 +1194,22 @@ impl PlatformRuntime {
     pub fn draw_with_owed(
         &mut self,
         available: Size,
-    ) -> Result<(Vec<Command>, Vec<zenafx_render::paint::ScrollBlit>, Vec<Delivery>)> {
-        let (mut cmds, mut scroll_blits, events, draw_hover, pos) = {
+    ) -> Result<(
+        Vec<Command>,
+        Vec<zenafx_render::paint::ScrollBlit>,
+        Vec<Option<u32>>,
+        Vec<Delivery>,
+    )> {
+        let (mut cmds, mut scroll_blits, mut cmd_scrollers, events, draw_hover, pos) = {
             let mut core = self.core.lock().unwrap();
             let mut text = self.text.lock().unwrap();
             let cmds = core.draw(available, &mut text);
             let scroll_blits = core.take_scroll_blits();
+            let cmd_scrollers = core.take_cmd_scrollers();
             let events = core.take_events();
             let draw_hover = core.take_draw_hover();
             let pos = core.pointer_pos();
-            (cmds, scroll_blits, events, draw_hover, pos)
+            (cmds, scroll_blits, cmd_scrollers, events, draw_hover, pos)
         };
         if !events.is_empty() {
             let t0 = Instant::now();
@@ -1216,6 +1222,7 @@ impl PlatformRuntime {
                 let mut core = self.core.lock().unwrap();
                 let mut text = self.text.lock().unwrap();
                 cmds = core.draw(available, &mut text);
+                cmd_scrollers = core.take_cmd_scrollers();
                 if core.last_draw_stats().did_solve {
                     scroll_blits.clear();
                 } else {
@@ -1239,12 +1246,12 @@ impl PlatformRuntime {
             }
             None => Vec::new(),
         };
-        Ok((cmds, scroll_blits, owed))
+        Ok((cmds, scroll_blits, cmd_scrollers, owed))
     }
 
     /// Solve and draw one frame in [`RenderCore`], discarding owed deliveries.
     pub fn draw(&mut self, available: Size) -> Result<Vec<Command>> {
-        let (cmds, _, _) = self.draw_with_owed(available)?;
+        let (cmds, _, _, _) = self.draw_with_owed(available)?;
         Ok(cmds)
     }
 
