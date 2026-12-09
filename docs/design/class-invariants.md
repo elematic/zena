@@ -178,9 +178,10 @@ less. An analysis that runs forward over the code has to decide which
 kinds of fact to keep at each step, ranges or relations, and loses the
 others. A solver that starts from the question does not.
 
-In general, for an object of a class `C`, the verifier supposes that
-one of `C`'s constructors made it, at some earlier moment, from some
-arguments. It reads that constructor as of that moment and takes:
+In general, for an object of a class `C` of the package being
+verified, the verifier supposes that one of `C`'s constructors made
+it, at some earlier moment, from some arguments. It reads that
+constructor as of that moment and takes:
 
 - **Its `requires` clauses** of those arguments, unmarked and
   `static`. An unmarked one was checked when the object was made, and
@@ -337,11 +338,13 @@ library-proofs.md.
   initializer can make a clause of a method unprovable, and the report
   is at the method. The report has to say which facts from which
   constructor the verifier had, so that the edit can be found.
-- **A proof in one package depends on an initializer in another.**
-  The verifier already accepts that for what a function writes, which
-  it reads from the function's body (verifier.md, "What a call may
-  write"). A class that wants its users to depend on a condition, and
-  not on its initializers, declares an invariant.
+- **The facts stay inside a package.** A proof in one package that
+  rested on an initializer in another would break with a release that
+  changed no declaration. So the verifier uses the facts from
+  constructors only for the classes of the package it is verifying
+  (verifier.md, "Facts across a package boundary", decided
+  2026-12-09). Another package gets the invariants the class
+  declares, and a command writes those from the facts.
 - **A value from a function with no clauses is unknown**, as in
   `Index` in the overview. A declared invariant, or an `ensures` on
   that function, supplies the condition.
@@ -356,14 +359,10 @@ program wrong:
 - an unmarked clause that is no longer proved is checked when the
   program runs, as it was before it was proved;
 - a `debug` clause is checked in the builds that test the program;
-- a `static` clause that is no longer proved is an error, in the
-  package that was edited when the clause is there, and in a dependent
-  package when it next builds against the new version.
+- a `static` clause that is no longer proved is an error.
 
-So the cost is a `static` clause that stops building, most often in
-the package being edited, where `zena verify` reports it with the
-edit. [Open questions](#open-questions) lists ways to make the facts
-that other packages rely on visible to the author.
+So the cost is a `static` clause that stops building, in the package
+being edited, where `zena verify` reports it with the edit.
 
 ### Precedent
 
@@ -838,11 +837,14 @@ rule under [Assumptions](#assumptions): the unmarked ones because the
 program's build evaluates them, the others as it assumes any `static`
 or `debug` clause of a dependency.
 
-The [facts from constructors](#facts-from-constructors) hold in that
-program for the first reason: an object of the program's subclass was
-made through a constructor of the package's class, and the facts are
-about the fields that constructor set. They are about stored values,
-so a field the subclass overrides with a getter does not affect them.
+The [facts from constructors](#facts-from-constructors) that the
+package's own proofs used hold in that program for the first reason:
+an object of the program's subclass was made through a constructor of
+the package's class, and the facts are about the fields that
+constructor set. They are about stored values, so a field the subclass
+overrides with a getter does not affect them. The program's own
+verification does not use them: of another package's class it uses
+what is declared (verifier.md, "Facts across a package boundary").
 
 ## Related features
 
@@ -1101,39 +1103,12 @@ would say nothing about the value those reads give, and
   initializers, or says something an invariant would say to every
   function. `zena lint` could suggest removing it in the first case
   and an invariant in the second.
-- **Facts another package relies on.** A proof in one package can rest
-  on an initializer in another, and the author of the initializer does
-  not see that. verifier.md accepts the same for what a function is
-  inferred to write: a package is verified for exact versions of its
-  dependencies ("A verified package"). Three ways to do better, which
-  can be combined:
-  - **Only what is declared crosses a package boundary.** Inside a
-    package the verifier uses every fact from constructors. Another
-    package gets declared invariants and clauses only. Swift draws
-    this line for a library that has to stay compatible with programs
-    built against an older version of it: another module uses a
-    function's body only when the function is marked `@inlinable`
-    ([Library Evolution in Swift](https://swift.org/blog/library-evolution/)).
-  - **A tool writes the clauses.** `zena verify` knows which facts
-    from constructors a proof in a dependent package could use: the
-    ones about public fields. A command or a lint fix could write
-    them into the source as invariants, so that the author sees them
-    and has to remove one to break it. The .NET checker turns the
-    postconditions it infers into a short, readable form for that
-    purpose
-    ([Logozzo, 2013](https://www.microsoft.com/en-us/research/publication/technology-for-inferring-contracts-from-code/)),
-    and Houdini was built to write annotations into the source.
-  - **A record of the facts, checked in.** The command writes what a
-    package's public classes say of their objects into a file beside
-    the manifest, and fails when the file is out of date. The source
-    stays free of clauses, and a change to a fact shows up in review
-    as a change to that file.
 - **Methods read by their bodies.** `Grid.size()` needs its `ensures`
   only because the verifier knows a call by the callee's clauses.
   verifier.md ("Open questions", "Helpers without clauses") has the
   proposal to read the body of a small function that cannot be
-  overridden. The three ways above apply to it as they do to facts
-  from constructors.
+  overridden. verifier.md ("Facts across a package boundary") treats
+  what such a body says as it treats the facts from constructors.
 - **Narrowing.** An unmarked `requires (x != null)` narrows `x` in the
   body (contracts.md, "What a precondition narrows"). An invariant
   `this.parent != null` could narrow `this.parent` in every method. A
