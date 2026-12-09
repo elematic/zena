@@ -1,0 +1,246 @@
+/**
+ * Local package link overrides (`.zena/links.json`) at a workspace root.
+ *
+ * `zena pkg link <path>` records `packageName -> path` mappings in the
+ * gitignored `.zena/links.json` file without modifying `zena-package.json`
+ * or `zena-lock.json`. The compiler, package manager, and Zebra read these
+ * overrides so consumer workspaces can develop against local checkouts of
+ * external packages across repositories.
+ *
+ * ```json
+ * {
+ *   "version": 1,
+ *   "links": {
+ *     "zenafx-ui": "/path/to/zena/packages/zenafx-ui",
+ *     "zena-lang:markdown": "/path/to/zena/packages/markdown"
+ *   }
+ * }
+ * ```
+ */
+
+import {Future} from 'zena:async';
+import {OrderedHashMap} from 'zena:collections';
+import {Box} from 'zena:core';
+import {JsonObject, JsonValue, parseJson, stringify} from 'zena:json';
+import {join2, normalize} from 'zena:path';
+import {Manifest, readManifest} from './manifest.zena';
+import {isValidLocalName} from './records.zena';
+import {WorkspaceFiles} from './workspace.zena';
+
+let MANIFEST_FILE = 'zena-package.json';
+
+/** Format version of `.zena/links.json`. */
+export let LINKS_VERSION = 1;
+
+/** Path of the local links file relative to a workspace root. */
+export let LINKS_FILE = '.zena/links.json';
+
+/** Raised when `.zena/links.json` or a link target manifest is invalid. */
+export class LinksError extends Error {
+  new(message: String) : super(message);
+}
+
+/**
+ * Parses `.zena/links.json` text into a `localName -> path` map.
+ * A null `text` (no links file) returns an empty map. Throws `LinksError`
+ * on malformed JSON, unsupported version, or invalid entries.
+ */
+export function readLinks(text: String | null): OrderedHashMap<String, String> {
+  let links = new OrderedHashMap<String, String>();
+  if (text == null) {
+    return links;
+  }
+  var json: JsonValue = null;
+  try {
+    json = parseJson(text);
+  } catch (e) {
+    throw new LinksError(`${LINKS_FILE} is not JSON: ${e.message}`);
+  }
+  if (!(json is JsonObject)) {
+    throw new LinksError(`${LINKS_FILE} is not a JSON object`);
+  }
+  let root = json;
+  checkLinksVersion(root['version']);
+  let rawLinks = root['links'];
+  if (rawLinks == null) {
+    return links;
+  }
+  if (!(rawLinks is JsonObject)) {
+    throw new LinksError(`${LINKS_FILE}: "links" is not an object`);
+  }
+  rawLinks.forEach((name, value) => {
+    if (!isValidLocalName(name)) {
+      throw new LinksError(`${LINKS_FILE}: '${name}' is not a valid package name`);
+    }
+    if (!(value is String) || value == '') {
+      throw new LinksError(`${LINKS_FILE}: link '${name}' is not a non-empty path string`);
+    }
+    links[name] = value;
+  });
+  return links;
+}
+
+function checkLinksVersion(value: JsonValue): void {
+  if (value == null) {
+    throw new LinksError(`${LINKS_FILE} has no "version"`);
+  }
+  if (!(value is Box<f64>) || value.value != ((value.value as i32) as f64) || value.value < 1.0) {
+    throw new LinksError(`${LINKS_FILE}: "version" is not a whole number of at least 1`);
+  }
+  let version = value.value as i32;
+  if (version != LINKS_VERSION) {
+    throw new LinksError(
+        `${LINKS_FILE} is version ${version}, expected ${LINKS_VERSION}`);
+  }
+}
+
+/** Sorts a list of strings in lexicographical order (in place). */
+export function sortStrings(items: GrowableArray<String>): void {
+  for (var i = 1; i < items.length; i += 1) {
+    let key = items[i];
+    var j = i - 1;
+    while (j >= 0 && items[j].compareTo(key) > 0) {
+      items[j + 1] = items[j];
+      j -= 1;
+    }
+    items[j + 1] = key;
+  }
+}
+
+/** Formats `links` as deterministic `.zena/links.json` text (keys sorted). */
+export function writeLinks(links: OrderedHashMap<String, String>): String {
+  let keys = new GrowableArray<String>();
+  for (let name in links.keys()) {
+    keys.push(name);
+  }
+  sortStrings(keys);
+  let linksObj = new JsonObject();
+  for (let name in keys) {
+    linksObj[name] = links[name];
+  }
+  let root = new JsonObject();
+  root['version'] = new Box<f64>(LINKS_VERSION as f64);
+  root['links'] = linksObj;
+  return stringify(root, '  ') + '\n';
+}
+
+/** Reads `<root>/.zena/links.json` through `files`, or an empty map if absent. */
+export async function readWorkspaceLinks(
+  root: String,
+  files: WorkspaceFiles,
+): Future<OrderedHashMap<String, String>> {
+  let text = await files.read(join2(root, LINKS_FILE));
+  return readLinks(text);
+}
+
+/** Full local name of a manifest (`scope:name` or `name`), or null if unnamed. */
+function manifestLocalName(manifest: Manifest): String | null {
+  let name = manifest.name;
+  if (name == null) {
+    return null;
+  }
+  let scope = manifest.scope;
+  return if (scope != null) `${scope}:${name}` else name;
+}
+
+/**
+ * Discovers the linkable package(s) at `targetDir`:
+ * - A single named package directory (when `all` is false and it has a `"name"`).
+ * - All named workspace member packages (plus the root if named) when
+ *   `all` is true OR when `targetDir` is an unnamed workspace root declaring
+ *   `workspace.packages`.
+ *
+ * Returns a deterministic `localName -> normalizedDir` map. Throws `LinksError`
+ * if `targetDir` has no `zena-package.json`, no linkable named packages, or
+ * duplicate package names.
+ */
+export async function discoverLinkablePackages(
+  targetDir: String,
+  files: WorkspaceFiles,
+  all: boolean = false,
+): Future<OrderedHashMap<String, String>> {
+  let dir = normalize(targetDir);
+  let manifestPath = join2(dir, MANIFEST_FILE);
+  let text = await files.read(manifestPath);
+  if (text == null) {
+    throw new LinksError(`${dir} has no ${MANIFEST_FILE}`);
+  }
+  var manifest: Manifest | null = null;
+  try {
+    manifest = readManifest(text);
+  } catch (e) {
+    throw new LinksError(`${dir}/${e.message}`);
+  }
+  let rootManifest = manifest;
+  let rootName = manifestLocalName(rootManifest);
+  let hasWorkspace = rootManifest.workspacePackages.length > 0;
+
+  let found = new OrderedHashMap<String, String>();
+  let record = (name: String, pkgDir: String) => {
+    if (let (true, existing) = found.get(name)) {
+      if (existing != pkgDir) {
+        throw new LinksError(`duplicate package name '${name}' in ${existing} and ${pkgDir}`);
+      }
+      return;
+    }
+    found[name] = pkgDir;
+  };
+
+  if (!all && rootName != null) {
+    record(rootName, dir);
+    return found;
+  }
+
+  if (rootName != null) {
+    record(rootName, dir);
+  }
+
+  if (hasWorkspace) {
+    let memberDirs = new GrowableArray<String>();
+    for (let entry in rootManifest.workspacePackages) {
+      if (entry.endsWith('/*')) {
+        let parent = normalize(join2(dir, entry.sliceBytes(0, entry.length - 2)));
+        let names = await files.list(parent);
+        if (names == null) {
+          throw new LinksError(
+              `${manifestPath}: workspace.packages names ${parent}, which is not a directory`);
+        }
+        let sorted = new GrowableArray<String>();
+        for (let name in names) {
+          sorted.push(name);
+        }
+        sortStrings(sorted);
+        for (let name in sorted) {
+          let memberDir = normalize(join2(parent, name));
+          if ((await files.read(join2(memberDir, MANIFEST_FILE))) != null) {
+            memberDirs.push(memberDir);
+          }
+        }
+      } else {
+        memberDirs.push(normalize(join2(dir, entry)));
+      }
+    }
+    for (let memberDir in memberDirs) {
+      let memberText = await files.read(join2(memberDir, MANIFEST_FILE));
+      if (memberText == null) {
+        throw new LinksError(`${memberDir} has no ${MANIFEST_FILE}`);
+      }
+      var memberManifest: Manifest | null = null;
+      try {
+        memberManifest = readManifest(memberText);
+      } catch (e) {
+        throw new LinksError(`${memberDir}/${e.message}`);
+      }
+      let memberName = manifestLocalName(memberManifest);
+      if (memberName != null) {
+        record(memberName, memberDir);
+      }
+    }
+  }
+
+  if (found.size == 0) {
+    throw new LinksError(
+        `${manifestPath} has no "name" (pass --name <local> to link it)`);
+  }
+  return found;
+}

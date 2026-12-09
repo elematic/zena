@@ -4,10 +4,11 @@
 // `package.json` Wireit configs, and a Wireit migration converter.
 
 import {Future} from 'zena:async';
-import {HashSet} from 'zena:collections';
+import {HashMap, HashSet} from 'zena:collections';
 import {Box, StringBuilder, join} from 'zena:core';
 import {FileType, isDirectory, isFile, listDir, readFile, writeFile} from 'zena:fs';
 import {JsonArray, JsonObject, JsonValue, stringify} from 'zena:json';
+import {isAbsolute, join2, normalize} from 'zena:path';
 import {compareStrings, sortBy} from 'workflow/canonical';
 import {ConcurrencyGroupConfig} from 'workflow/concurrency';
 import {ensureParentDir, joinWorkspace, withRoot} from './fs-util.zena';
@@ -45,6 +46,45 @@ export let ZEBRA_CONFIG_FILE = 'zebra.json';
 
 /** File name of a Zena package manifest. */
 export let ZENA_PACKAGE_FILE = 'zena-package.json';
+
+/** Path of the gitignored local package links file relative to the workspace root. */
+export let ZENA_LINKS_FILE = '.zena/links.json';
+
+/** Resolved local package overrides loaded from `.zena/links.json`. */
+export class WorkspaceLinks {
+  byName: HashMap<String, String>;
+  byDid: HashMap<String, String>;
+  orderedDirs: Array<String>;
+  hasLinksFile: boolean;
+
+  new(
+    this.byName,
+    this.byDid,
+    this.orderedDirs,
+    this.hasLinksFile,
+  );
+
+  static empty(): WorkspaceLinks {
+    return new WorkspaceLinks(
+      new HashMap<String, String>(),
+      new HashMap<String, String>(),
+      new GrowableArray<String>(),
+      false,
+    );
+  }
+
+  resolve(localName: String, did: String?): String? {
+    if (let (true, dir) = this.byName.get(localName)) {
+      return dir;
+    }
+    if (did != null) {
+      if (let (true, dir) = this.byDid.get(did)) {
+        return dir;
+      }
+    }
+    return null;
+  }
+}
 
 function isZebraTopKey(key: String) {
   return key == 'scripts' || key == 'filesets' || key == 'locks' ||
@@ -520,12 +560,17 @@ export function synthesizeZenaSourceFileset(
   packageDir: String,
   path: String,
   manifest: JsonObject,
+  links: WorkspaceLinks? = null,
 ): ScriptConfig {
   let ref = new ScriptRef(packageDir, 'source');
+  let externalPkg = isAbsolute(packageDir);
   let files = new GrowableArray<String>();
   files.push(ZENA_PACKAGE_FILE);
-  if (packageDir != '') {
+  if (!externalPkg && packageDir != '') {
     files.push(`${upToWorkspaceRoot(packageDir)}${ZENA_PACKAGE_FILE}`);
+  }
+  if (!externalPkg && links != null && links.hasLinksFile) {
+    files.push(`${upToWorkspaceRoot(packageDir)}${ZENA_LINKS_FILE}`);
   }
 
   let sourceDir: String? = if (manifest['source'] != null) {
@@ -554,6 +599,7 @@ export function synthesizeZenaSourceFileset(
   }
 
   let deps = new GrowableArray<DependencySpec>();
+  let seenDepDirs = new HashSet<String>();
   let rawDeps = manifest['dependencies'];
   if (rawDeps != null) {
     if (!(rawDeps is JsonObject)) {
@@ -567,6 +613,20 @@ export function synthesizeZenaSourceFileset(
         throw new ConfigError(
           `${path}: dependency "${localName}" must be an object`,
         );
+      }
+      let witPath = value['wit'];
+      if (witPath == null && links != null) {
+        let rawDid = value['did'];
+        let depDid: String? = if (rawDid is String) rawDid else null;
+        let linkedDir = links.resolve(localName, depDid);
+        if (linkedDir != null) {
+          if (seenDepDirs.add(linkedDir)) {
+            deps.push(
+              new DependencySpec(new ScriptRef(linkedDir, 'source'), true),
+            );
+          }
+          return;
+        }
       }
       let depPath = value['path'];
       if (depPath != null) {
@@ -582,11 +642,11 @@ export function synthesizeZenaSourceFileset(
           cleaned
         else
           `./${cleaned}`;
-        deps.push(
-          new DependencySpec(resolveDependency(packageDir, `${prefix}:source`), true),
-        );
+        let depRef = resolveDependency(packageDir, `${prefix}:source`);
+        if (seenDepDirs.add(depRef.packageDir)) {
+          deps.push(new DependencySpec(depRef, true));
+        }
       }
-      let witPath = value['wit'];
       if (witPath != null) {
         if (!(witPath is String)) {
           throw new ConfigError(
@@ -595,7 +655,7 @@ export function synthesizeZenaSourceFileset(
         }
         let cleanedWit = stripTrailingSlashes(witPath);
         let wsWit = joinWorkspace(packageDir, cleanedWit);
-        if (wsWit.startsWith('..') || cleanedWit.startsWith('/')) {
+        if (cleanedWit.startsWith('/') || (!externalPkg && wsWit.startsWith('..'))) {
           throw new ConfigError(
             `${path}: dependency "${localName}".wit "${witPath}" escapes the workspace`,
           );
@@ -609,6 +669,16 @@ export function synthesizeZenaSourceFileset(
         }
       }
     });
+  }
+
+  if (!externalPkg && links != null) {
+    for (let linkedDir in links.orderedDirs) {
+      if (seenDepDirs.add(linkedDir)) {
+        deps.push(
+          new DependencySpec(new ScriptRef(linkedDir, 'source'), true),
+        );
+      }
+    }
   }
 
   return new ScriptConfig(
@@ -708,13 +778,80 @@ class LoadedPackage {
 export class ZebraWorkspace {
   #readFile: (path: String) => Future<String?>;
   #rules: RuleRegistry;
+  #workspaceRoot: String?;
   #packages = new HashMap<String, LoadedPackage>();
+  var #linksLoaded = false;
+  var #links = WorkspaceLinks.empty();
 
   new(
     readFile: (path: String) => Future<String?>,
     rules: RuleRegistry? = null,
+    workspaceRoot: String? = null,
   ) : #readFile = readFile,
-      #rules = rules ?? defaultRuleRegistry();
+      #rules = rules ?? defaultRuleRegistry(),
+      #workspaceRoot = workspaceRoot;
+
+  async #loadLinks(): Future<WorkspaceLinks> {
+    if (this.#linksLoaded) {
+      return this.#links;
+    }
+    this.#linksLoaded = true;
+    let readFile = this.#readFile;
+    let content = await readFile(ZENA_LINKS_FILE);
+    if (content == null) {
+      return this.#links;
+    }
+    let root = parseJsonObject(ZENA_LINKS_FILE, content);
+    let rawVersion = root['version'];
+    if (!(rawVersion is Box<f64>) || rawVersion.value != 1.0) {
+      throw new ConfigError(`${ZENA_LINKS_FILE}: expected "version": 1`);
+    }
+    let byName = new HashMap<String, String>();
+    let byDid = new HashMap<String, String>();
+    let dirs = new GrowableArray<String>();
+    let seenDirs = new HashSet<String>();
+    let rawLinks = root['links'];
+    if (rawLinks != null) {
+      if (!(rawLinks is JsonObject)) {
+        throw new ConfigError(`${ZENA_LINKS_FILE}: "links" must be an object`);
+      }
+      let wsRoot = this.#workspaceRoot;
+      rawLinks.forEach((name, value) => {
+        if (isCommentKey(name)) {
+          return;
+        }
+        if (!(value is String) || value == '') {
+          throw new ConfigError(
+            `${ZENA_LINKS_FILE}: link "${name}" must be a non-empty path string`,
+          );
+        }
+        let targetDir = if (isAbsolute(value))
+          normalize(value)
+        else if (wsRoot != null && wsRoot != '')
+          normalize(join2(wsRoot, value))
+        else
+          joinWorkspace('', value);
+        byName[name] = targetDir;
+        if (seenDirs.add(targetDir)) {
+          dirs.push(targetDir);
+        }
+      });
+    }
+    sortBy(dirs, (a, b) => compareStrings(a, b));
+    for (let dir in dirs) {
+      let manifestPath = joinWorkspace(dir, ZENA_PACKAGE_FILE);
+      let manifestText = await readFile(manifestPath);
+      if (manifestText != null) {
+        let parsed = parseJsonObject(manifestPath, manifestText);
+        let rawDid = parsed['did'];
+        if (rawDid is String && rawDid != '') {
+          byDid[rawDid] = dir;
+        }
+      }
+    }
+    this.#links = new WorkspaceLinks(byName, byDid, dirs, true);
+    return this.#links;
+  }
 
   async #loadPackage(packageDir: String): Future<LoadedPackage> {
     if (let (true, cached) = this.#packages.get(packageDir)) {
@@ -885,7 +1022,8 @@ export class ZebraWorkspace {
         }
       }
       if (ref.script == 'source') {
-        return synthesizeZenaSourceFileset(ref.packageDir, zenaPath, zenaJson);
+        let links = await this.#loadLinks();
+        return synthesizeZenaSourceFileset(ref.packageDir, zenaPath, zenaJson, links);
       }
     }
 

@@ -510,7 +510,7 @@ fn load_driver_session(
             }
             None => match plat_path {
                 Some(plat) => {
-                    let default_chrome = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    let default_chrome = zenafx::loader::platform::repo_package_dir()
                         .join("out/chrome.wasm");
                     zenafx::loader::GuestScene::load_browser_with_capabilities(
                         engine,

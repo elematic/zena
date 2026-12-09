@@ -1,0 +1,178 @@
+import {suite, test} from 'zena:test';
+import {equal, fail, isFalse, isTrue} from 'zena:assert';
+import {Future} from 'zena:async';
+import {isFile, writeFile} from 'zena:fs';
+import {monotonic} from 'zena:time';
+import {RunResult, StepSource, Succeeded} from 'workflow/engine';
+import {StepKey} from 'workflow/step';
+import {stateDirOf} from 'zebra/disk-cache';
+import {ensureDir, ensureParentDir, removeTreeIfExists} from 'zebra/fs-util';
+import {expandGlobs} from 'zebra/fs-walk';
+import {buildTarget} from 'zebra/runner';
+import {ScriptRef, refKey} from 'zebra/wireit-config';
+import {ZebraWorkspace} from 'zebra/zebra-config';
+
+async function writeFixture(path: String, content: String): Future<void> {
+  await ensureParentDir(path);
+  await writeFile(path, content);
+}
+
+function sourceOf(result: RunResult, key: String): StepSource {
+  let outcome = result.outcomeOf(new StepKey(key));
+  if (outcome is Succeeded) {
+    return outcome.source;
+  }
+  fail('step did not succeed: ' + key);
+}
+
+export let tests = suite('zebra/linked-packages', () => {
+  test('stateDirOf maps absolute linked package dirs inside consumer .zebra/external/', () => {
+    let dir = stateDirOf('/other/repo/packages/ui:source');
+    isTrue(dir.startsWith('.zebra/external/'), dir);
+    isFalse(dir.contains('/other/repo'), dir);
+    equal(stateDirOf('packages/app:build'), 'packages/app/.zebra');
+    equal(stateDirOf(':build'), '.zebra');
+  });
+
+  test('ZebraWorkspace follows .zena/links.json and transitive path/wit deps across external roots', async () => {
+    let files = {
+      'zena-package.json' => '{"workspace": {"packages": ["packages/*"]}}',
+      'packages/app/zena-package.json' => `{
+        "name": "app",
+        "dependencies": {
+          "zenafx-ui": {"did": "did:plc:ui1234", "version": "^0.1.0"}
+        }
+      }`,
+      '.zena/links.json' => `{
+        "version": 1,
+        "links": {
+          "zenafx-ui": "/ext/packages/zenafx-ui"
+        }
+      }`,
+      '/ext/packages/zenafx-ui/zena-package.json' => `{
+        "name": "zenafx-ui",
+        "did": "did:plc:ui1234",
+        "dependencies": {
+          "zenafx": {"wit": "../zenafx/wit"},
+          "helper": {"path": "../helper"}
+        }
+      }`,
+      '/ext/packages/helper/zena-package.json' => '{"name": "helper"}',
+    };
+
+    let ws = new ZebraWorkspace(async (path: String): Future<String?> => {
+      if (let (true, text) = files.get(path)) {
+        return text;
+      }
+      return null;
+    }, null, '/consumer');
+
+    let configs = await ws.collect([new ScriptRef('packages/app', 'source')]);
+    let keys = new GrowableArray<String>();
+    for (let cfg in configs) {
+      keys.push(refKey(cfg.ref));
+    }
+    isTrue(keys.contains('packages/app:source'));
+    isTrue(keys.contains('/ext/packages/zenafx-ui:source'));
+    isTrue(keys.contains('/ext/packages/helper:source'));
+
+    // Verify zenafx-ui's transitive wit glob was collected without failing escape check.
+    var foundWit = false;
+    for (let cfg in configs) {
+      if (refKey(cfg.ref) == '/ext/packages/zenafx-ui:source') {
+        for (let glob in cfg.files) {
+          if (glob == '../zenafx/wit/**/*.wit') {
+            foundWit = true;
+          }
+        }
+      }
+    }
+    isTrue(foundWit, 'expected transitive wit glob on external linked package');
+  });
+
+  test('incremental rebuild triggers when a file in an external linked package changes', async () => {
+    let base = `/tmp/zebra-links-${i64ToString(monotonic() as i64)}`;
+    let consumer = `${base}/consumer`;
+    let external = `${base}/external`;
+    try {
+      await ensureDir(consumer);
+      await ensureDir(external);
+
+      await writeFixture(
+        `${external}/packages/ui/zena-package.json`,
+        '{"name": "ext-ui", "dependencies": {"ext-wit": {"wit": "../wit-pkg/wit"}}}',
+      );
+      await writeFixture(
+        `${external}/packages/ui/src/lib.zena`,
+        'export function greeting(): String { return "v1"; }\n',
+      );
+      await writeFixture(
+        `${external}/packages/wit-pkg/wit/api.wit`,
+        'package ext:api@0.1.0;\n',
+      );
+
+      await writeFixture(
+        `${consumer}/zena-package.json`,
+        `{
+          "name": "consumer",
+          "scripts": {
+            "build": {
+              "command": "cat ../external/packages/ui/src/lib.zena > out.txt",
+              "output": ["out.txt"],
+              "dependencies": ["source"]
+            }
+          }
+        }`,
+      );
+      await writeFixture(
+        `${consumer}/src/main.zena`,
+        'export function ' + 'main(): i32 { return 0; }\n',
+      );
+      await writeFixture(
+        `${consumer}/.zena/links.json`,
+        `{"version": 1, "links": {"ext-ui": "${external}/packages/ui"}}`,
+      );
+
+      // Verify expandGlobs works across external package roots.
+      let extFiles = await expandGlobs(consumer, `${external}/packages/ui`, [
+        'src/**/*.zena',
+        '../wit-pkg/wit/**/*.wit',
+      ]);
+      equal(extFiles.length, 2);
+      equal(extFiles[0], `${external}/packages/ui/src/lib.zena`);
+      equal(extFiles[1], `${external}/packages/wit-pkg/wit/api.wit`);
+
+      // Build 1: executes.
+      let run1 = await buildTarget(consumer, new ScriptRef('', 'build'), {useCache: true});
+      isTrue(run1.result.allSucceeded);
+      isTrue(sourceOf(run1.result, ':build') == StepSource.Ran);
+      // External repo must not have any .zebra state written inside it.
+      isFalse(await isFile(`${external}/packages/ui/.zebra/state.json`));
+
+      // Build 2: fresh (no edits).
+      let run2 = await buildTarget(consumer, new ScriptRef('', 'build'), {useCache: true});
+      isTrue(run2.result.allSucceeded);
+      isTrue(sourceOf(run2.result, ':build') == StepSource.Fresh);
+
+      // Edit linked external source file -> Build 3 MUST re-execute!
+      await writeFixture(
+        `${external}/packages/ui/src/lib.zena`,
+        'export function greeting(): String { return "v2"; }\n',
+      );
+      let run3 = await buildTarget(consumer, new ScriptRef('', 'build'), {useCache: true});
+      isTrue(run3.result.allSucceeded);
+      isTrue(sourceOf(run3.result, ':build') == StepSource.Ran);
+
+      // Edit transitive WIT file in external repo -> Build 4 MUST re-execute!
+      await writeFixture(
+        `${external}/packages/wit-pkg/wit/api.wit`,
+        'package ext:api@0.1.0;\n// updated\n',
+      );
+      let run4 = await buildTarget(consumer, new ScriptRef('', 'build'), {useCache: true});
+      isTrue(run4.result.allSucceeded);
+      isTrue(sourceOf(run4.result, ':build') == StepSource.Ran);
+    } finally {
+      await removeTreeIfExists(base);
+    }
+  });
+});
