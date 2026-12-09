@@ -108,6 +108,49 @@ lists what it needs.
 - **A class that cannot be extended**: a `final` class or a case
   class (`class Point(x: f64, y: f64)`).
 
+## Where a condition is written
+
+`rows >= 0` can be written in three places on `Grid`, and each says
+something different:
+
+| Written as                                    | Says                             | Made true by        | Known to the verifier in           |
+| --------------------------------------------- | -------------------------------- | ------------------- | ---------------------------------- |
+| `requires (rows >= 0)` on the constructor     | the argument of this call is…    | the caller of `new` | the constructor                    |
+| `ensures (this.rows >= 0)` on the constructor | the object this call returns is… | the constructor     | the function that called `new`     |
+| `invariant (this.rows >= 0);`                 | every `Grid` is…                 | every constructor   | every function that holds a `Grid` |
+
+So:
+
+- A limit on what a caller may pass is a `requires`.
+- A condition on the object's own fields that cannot change, which the
+  class's methods or its users depend on, is an `invariant`.
+- A condition that relates the object to the arguments of one call
+  (`this.rows == rows`), or that reads a `var` field, is an `ensures`
+  on the constructor. Neither can be an invariant: the arguments do
+  not exist outside the call, and a `var` field changes.
+
+`ensures (this.rows >= 0)` on a constructor is allowed, and since
+`rows` cannot change it stays true of that object. The verifier still
+knows it only in the function that called `new`. The reason is how the
+verifier works: it proves one function at a time, and what it knows of
+the rest of the program while it reads a function is what declarations
+say. In the body of `at` it has a `Grid` and the declarations of
+`Grid`. An `ensures` belongs to one constructor and says nothing about
+objects another constructor made. An invariant is the declaration that
+speaks for all of them.
+
+Proving `this.rows >= 0` at the constructor costs the verifier nothing:
+the `requires` says `rows >= 0` and the initializer list says
+`rows = rows`. Stating it is the part that is left to the author, and
+[Invariants inferred from constructors](#invariants-inferred-from-constructors)
+says why it is not derived.
+
+`Grid` states `rows >= 0` twice, once as a `requires` and once in an
+invariant. The two are different promises, by the caller and by the
+class, and for a constructor that hands its arguments to fields
+unchanged they have the same text.
+[Open questions](#open-questions) has this.
+
 ## Syntax
 
 An invariant is a member of a class: the word `invariant`, a condition
@@ -632,14 +675,50 @@ function that called `new`.
 
 ### Invariants inferred from constructors
 
-The verifier could derive the condition with no declaration. If a
-class's only constructor has `requires (lo <= hi)` and gives `lo` and
-`hi` to fields that cannot change, then `lo <= hi` holds of every
-object. The class's author would not have written the condition that
-other code then depends on. An edit to the constructor would change
-it with no change to any declaration. With two constructors the
-derived condition is a disjunction of what each implies. A declared
-invariant is one line.
+The verifier could work out conditions that hold of every object with
+no declaration. Two forms of that:
+
+- **From what the constructors compute.** `Grid`'s constructor has
+  `requires (rows >= 0)` and the initializer `rows = rows`, and `rows`
+  cannot change, so `rows >= 0` holds of every `Grid`.
+- **From the constructors' `ensures` clauses.** A condition that every
+  constructor ensures, and that reads only fields that cannot change,
+  holds of every object.
+
+Both are sound in the common case, and the proofs are as easy as the
+ones this design asks for. The design still asks for a declaration,
+for four reasons:
+
+- **Choosing the conditions is the hard part.** The conditions that
+  are true of every `Grid` have no end: `rows >= 0`, `rows < 1000`,
+  `rows * columns < 1000000`,
+  `#cells.length == rows * columns`, and every consequence of those.
+  A derivation has to pick the ones some method will need. Picking
+  ranges of single fields is practical, and verifier.md describes an
+  analysis of that kind for the integers of one function ("Interval
+  analysis"). The
+  condition `at` needs relates three fields, and a derivation that
+  finds such relations has to search for them.
+- **Where a mistake is reported.** Suppose a second constructor is
+  added that allows a negative `rows`. With a declared invariant the
+  verifier reports that constructor: it does not establish the
+  invariant. With derived conditions, the condition quietly becomes
+  weaker, and the report appears in `at`, as a read that may be out of
+  bounds, in a method nobody edited.
+- **What a class promises.** Code in other packages comes to depend
+  on what holds of a class's objects. A declared invariant is a
+  promise its author made and can keep while rewriting constructors.
+  A derived condition changes with any edit to a constructor, and the
+  author has no list of what clients rely on.
+- **A constructor's `ensures` is evaluated late.** It runs after the
+  constructor's body. A body that stores `this` in a field of another
+  object, and whose `ensures` then fails, leaves an object that other
+  code can reach and that does not meet the condition. An invariant is
+  evaluated before any body runs.
+
+Deriving ranges of single fields could still be added beside declared
+invariants, as extra facts the verifier uses and no class promises.
+That is an open question.
 
 ### Invariants without run-time checks
 
@@ -693,6 +772,23 @@ would say nothing about the value those reads give, and
   (language-reference.md, "Abstract fields"). An invariant of the
   declaring class cannot read it under this design. Allowing it would
   need every subclass's field to pass the rules.
+- **A `requires` that repeats an invariant.** `Grid` writes
+  `rows >= 0` on its constructor and again in an invariant. Without
+  the `requires`, the verifier reports the constructor, since the
+  invariant can be false for some arguments. A shorthand could say
+  that a constructor requires whatever its class's invariants need of
+  the arguments it hands straight to fields. Whether the repetition
+  is common enough to need one is not known until classes are
+  written this way.
+- **A lint for a misplaced `ensures`.** A constructor's `ensures` that
+  reads only fields of `this` that cannot change, and no parameter,
+  says something an invariant would say to every function. `zena lint`
+  could suggest the invariant, with a fix when the class has one
+  constructor.
+- **Derived facts beside declared ones.** See
+  [Invariants inferred from constructors](#invariants-inferred-from-constructors):
+  ranges of single fields, derived from constructors and used by the
+  verifier without being part of what the class promises.
 - **Narrowing.** An unmarked `requires (x != null)` narrows `x` in the
   body (contracts.md, "What a precondition narrows"). An invariant
   `this.parent != null` could narrow `this.parent` in every method. A
