@@ -1179,6 +1179,188 @@ How a registry records the statement, and whether it runs the command
 or accepts the publisher's word, are for
 [package-manager.md](./package-manager.md).
 
+## Facts across a package boundary
+
+The verifier knows some things that no clause states. This document
+calls them _derived facts_:
+
+- what a class's constructors say of every object of the class
+  ([class-invariants.md](./class-invariants.md), "Facts from
+  constructors");
+- what the body of a function says of its result, where the verifier
+  reads the body in place of clauses
+  ([Open questions](#open-questions), "Helpers without clauses").
+
+A derived fact is written nowhere, so the author of the code it comes
+from does not see which proofs rest on it. This section says where
+the verifier may use one. None of it is built. The rule and the tool
+are decided (2026-12-09). Clauses for a dependency are proposed.
+
+### The rule
+
+In the package being verified, the verifier uses every derived fact.
+An edit that removes one is in the package that loses the proof, and
+`zena verify` reports the proof with the edit.
+
+Of a class or a function of another package, it uses only what is
+declared: clauses, invariants, `readonly`, and types. A declared
+clause may read private members, and the verifier reads it as written.
+So `ensures (result == this.#cells.length)` on a public method,
+beside an invariant over `#cells`, tells another package what the
+method returns in terms of the invariant's other fields.
+
+The author of a package can then read, in its source, everything a
+proof in another package may rest on, and a release that changes no
+declaration breaks no such proof. Swift draws this line for a library
+that has to stay compatible with programs built against an older
+version of it: another module uses a function's body only when the
+function is marked `@inlinable`
+([Library Evolution in Swift](https://swift.org/blog/library-evolution/)).
+
+Two things stay as they are:
+
+- **What a call may write** is inferred from bodies across packages,
+  as decided on 2026-12-02 ([What a call may write](#what-a-call-may-write)).
+  Nearly every proof needs it, and it has no declared form yet for a
+  function that writes.
+- **A constructor's `this.` parameters** are part of its declaration.
+  After `new Counter(3, 10)` of another package's class the verifier
+  knows the fields those parameters name. The verifier today also
+  reads an entry of the initializer list that hands a parameter over
+  (`packages/verifier/CONTEXT.md`, "How fields are read"). For a class
+  of another package that stops when this rule is built.
+
+The standard library is a package like any other under this rule.
+
+### Clauses written by a tool
+
+A command writes a package's derived facts into its source as clauses,
+for the classes and functions of its public API. The name is not
+decided. `zena verify --declare` is used here.
+
+- **For a class**, an invariant for what its constructors say. A fact
+  from a constructor is about the constructor's arguments. Where a
+  field holds an argument as it is, the field stands for the argument:
+
+  ```zena
+  static invariant (
+    0 <= this.rows && this.rows < 1000 && 0 <= this.columns && this.columns < 1000
+  );
+  static invariant (this.#cells.length == this.rows * this.columns);
+  ```
+
+  A fact about an argument that no field holds cannot be written and
+  is left out. With several constructors the tool writes what all of
+  them say.
+
+- **For a function whose body the verifier reads**, an `ensures` that
+  states the body: `static ensures (result == this.#cells.length)`.
+
+The clauses are `static`. The verifier proved each before writing it,
+so none needs a check when the program runs, and an edit that breaks
+one is an error at the clause. The author has to remove the clause to
+make the edit, which is the point of writing it down.
+
+The command changes source files, and the author reviews the change
+like any other. It writes a clause only where the language allows one.
+An invariant cannot read a public field of a class that can be
+extended (class-invariants.md, "Fields a subclass can replace"), and
+the command says so in place of writing it.
+
+Two tools did this before. The static checker of .NET Code Contracts
+turns the postconditions it infers into a short, readable form to show
+the programmer
+([Logozzo, 2013](https://www.microsoft.com/en-us/research/publication/technology-for-inferring-contracts-from-code/)).
+Houdini was built to write the annotations it finds into the source
+([Flanagan and Leino, 2001](https://link.springer.com/doi/10.1007/3-540-45251-6_29)).
+
+An alternative keeps the source free of clauses: the command writes a
+package's derived facts into a file beside the manifest and fails when
+the file is out of date, so that a changed fact shows up in review as
+a change to that file. It was not chosen. A clause in the source is
+where a reader of the class looks, and `zenadoc` can print it.
+
+### Clauses for a dependency
+
+A package `app` depends on a package `grid`, and a `static` clause in
+`app` needs a fact that `grid` does not declare. By the rule the
+clause is not proved. `zena verify` then does three things:
+
+1. **It asks again with `grid`'s derived facts allowed.** If the
+   clause is still not proved, the report is the one it would have
+   been. If it is proved, the report says that the clause holds by
+   what `grid`'s code says, and names the functions and classes of
+   `grid` that the proof read.
+2. **It works out the clauses** that `zena verify --declare` would
+   write for those functions and classes, were it run in `grid`.
+3. **It offers the developer two things to do with them**, which are
+   not exclusive.
+
+**Keep them in `app`.** The command writes the clauses to a file in
+`app`, each with the declaration of `grid` it belongs to, and with
+`grid`'s version and content hash from `zena-lock.json`:
+
+```
+clauses for grid 1.4.2 (bafy…)
+
+  Grid:
+    static invariant (this.#cells.length == this.rows * this.columns);
+  Grid.size:
+    static ensures (result == this.#cells.length);
+```
+
+The file's format is not designed. A clause in it is read in the
+scope of the declaration it names, as if it were written there, so it
+can name `grid`'s private members.
+
+On every run `zena verify` treats each clause in the file as a
+`static` clause of `grid`'s declaration: it proves the clause against
+`grid`'s code, and then uses it in `app`'s proofs. Nothing is taken on
+trust. `grid` is compiled from source into `app`'s program at the
+version the lockfile pins, so the code the clause was proved against
+is the code that runs. The proof is redone when the lockfile's entry
+for `grid` changes. If it then fails, the report is at the file: the
+clause no longer holds of `grid` 1.5.0.
+
+The file applies to `app`'s verification only. A package that depends
+on `app` and on `grid` gets nothing from it.
+
+**Propose them to `grid`.** The command prints the same clauses as a
+change to `grid`'s source, with a sentence on what needed them, for
+its author to send as an issue or a pull request to the address
+`grid`'s manifest gives. Sending it is the developer's act. Once a
+release of `grid` declares a clause, `zena verify` reports the copy in
+`app`'s file as no longer needed.
+
+A developer can also write a clause into the file by hand. It is
+proved against `grid`'s code like the others.
+
+What this changes in [A verified package](#a-verified-package): a
+package's proofs depend on the exact version of a dependency only for
+the clauses in this file and for inferred write bounds. Every other
+proof holds for any version with the same declarations.
+
+Other tools:
+
+- Prusti, a verifier for Rust, has `#[extern_spec]` for giving a
+  specification to a function of another crate. Prusti does not check
+  it against the function
+  ([Prusti user guide](https://viperproject.github.io/prusti-dev/user-guide/verify/trusted.html)).
+  A clause in `app`'s file is proved.
+- `patch-package` keeps a patch to an npm dependency in the project
+  that needs it, and has an option that opens a draft issue at the
+  dependency's repository from the patch
+  ([patch-package](https://github.com/ds300/patch-package)).
+
+Not decided:
+
+- whether step 1 runs whenever a `static` clause fails, or only when
+  asked for, since it reads more of the dependency;
+- the file's name, place and format;
+- what the command does for a clause that is unmarked: such a clause
+  is no fault when it is not proved, so the developer may never see
+  that a dependency's code would prove it.
+
 ## Reports
 
 A report names the condition, the values that break it, and the path
@@ -1456,10 +1638,9 @@ library.
     recommends hiding definitions that a proof does not need
     ([Avoiding verification brittleness](https://dafny.org/blog/2023/12/01/avoiding-verification-brittleness/)).
 
-  Whether a body is read across a package boundary is the question of
-  the first entry of this list, and class-invariants.md ("Open
-  questions", "Facts another package relies on") lists three answers
-  to it.
+  What such a body says is a derived fact, and
+  [Facts across a package boundary](#facts-across-a-package-boundary)
+  says where it may be used.
 
 - **Quantifier syntax.** Whether a quantifier is an expression form,
   as sketched, or a call of a standard library function over an arrow
