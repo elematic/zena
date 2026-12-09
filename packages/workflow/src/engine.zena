@@ -5,13 +5,16 @@ import {ResolvedInput, cacheKeyFor, manifestFingerprint} from './canonical.zena'
 import {CACHE_CONCURRENCY_GROUP, ConcurrencyGroups, ConcurrencyPermit} from './concurrency.zena';
 import {InputDelta, computeDelta, staleOutputNames} from './delta.zena';
 import {WorkflowError} from './errors.zena';
-import {Digest, Fingerprint} from './fingerprint.zena';
+import {Digest, Fingerprint, CacheKey} from './fingerprint.zena';
 import {Graph} from './graph.zena';
 import {OutputManifest} from './manifest.zena';
-import {EngineState, StepRecord} from './state.zena';
+import {EngineState, StepRecord, SuspendedRecord} from './state.zena';
 import {
+  Completed,
+  ConditionContext,
   LeafInput,
   LeafSet,
+  ResumeInput,
   RunContext,
   ServiceContext,
   ServiceHandle,
@@ -20,6 +23,8 @@ import {
   StepKey,
   StepOrder,
   StepOutputs,
+  Suspend,
+  TaskResult,
   TaskStep,
 } from './step.zena';
 
@@ -35,7 +40,7 @@ export enum StepSource {
 
 /** The result of one step in a run. */
 export sealed class StepOutcome {
-  case Succeeded, Failed, Skipped
+  case Succeeded, Failed, Skipped, Suspended
 }
 
 /**
@@ -48,8 +53,12 @@ export final class Succeeded(manifest: OutputManifest, source: StepSource)
 
 export final class Failed(error: Error) extends StepOutcome
 
-/** Not run because a dependency failed or was skipped. */
+/** Not run because a dependency failed, suspended, was skipped, or a `when` gate returned false. */
 export final class Skipped(reason: String) extends StepOutcome
+
+/** Suspended mid-run waiting for an external event matching `token`. */
+export final class Suspended(token: String, savedState: String)
+    extends StepOutcome
 
 /** A running service held in a `ServicePool` across watch iterations. */
 export class PinnedService(identity: Fingerprint, handle: ServiceHandle)
@@ -158,6 +167,12 @@ export class RunOptions {
    * set to `parallelism` and `'cache'` set to `16`.
    */
   concurrencyGroups: ConcurrencyGroups?;
+  /**
+   * Optional delivered resume event payloads keyed by suspension token.
+   * When a step suspended on `token` in `previous` and its cache key still
+   * matches, delivering `events[token]` resumes that step with `ResumeInput`.
+   */
+  events: Map<String, String>?;
 
   new(
     parallelism: i32 = 8,
@@ -167,13 +182,15 @@ export class RunOptions {
     onStepStart: ((step: StepKey) => void)? = null,
     onStepFinish: ((step: StepKey, outcome: StepOutcome) => void)? = null,
     concurrencyGroups: ConcurrencyGroups? = null,
+    events: Map<String, String>? = null,
   ) : parallelism = parallelism,
       force = force,
       verifyOutputs = verifyOutputs,
       servicePool = servicePool,
       onStepStart = onStepStart,
       onStepFinish = onStepFinish,
-      concurrencyGroups = concurrencyGroups;
+      concurrencyGroups = concurrencyGroups,
+      events = events;
 }
 
 /** The result of an engine run. */
@@ -203,6 +220,41 @@ export class RunResult {
       });
       return ok;
     }
+  }
+
+  hasFailed: boolean {
+    get {
+      var failed = false;
+      this.#outcomes.forEach((key, outcome) => {
+        if (outcome is Failed) {
+          failed = true;
+        }
+      });
+      return failed;
+    }
+  }
+
+  hasSuspended: boolean {
+    get {
+      var suspended = false;
+      this.#outcomes.forEach((key, outcome) => {
+        if (outcome is Suspended) {
+          suspended = true;
+        }
+      });
+      return suspended;
+    }
+  }
+
+  /** Returns all `(stepKey, token)` pairs suspended in this run. */
+  suspendedTokens(): Array<(StepKey, String)> {
+    let out = new GrowableArray<(StepKey, String)>();
+    this.#outcomes.forEach((key, outcome) => {
+      if (outcome is Suspended) {
+        out.push((new StepKey(key), outcome.token));
+      }
+    });
+    return out;
   }
 }
 
@@ -284,6 +336,33 @@ export class Engine {
   #cache: StepCache;
 
   new(digest: Digest, cache: StepCache) : #digest = digest, #cache = cache;
+
+  /**
+   * Resumes a run from `previous` by delivering external event payloads keyed
+   * by suspension token. Wakes only suspended steps whose tokens appear in
+   * `events` and advances downstream dependents while keeping completed steps
+   * `Fresh`.
+   */
+  async resume(
+    graph: Graph,
+    leaves: Map<String, Fingerprint>,
+    previous: EngineState,
+    events: Map<String, String>,
+    options: RunOptions? = null,
+  ): Future<RunResult> {
+    let base = options ?? new RunOptions();
+    let merged = new RunOptions(
+      base.parallelism,
+      base.force,
+      base.verifyOutputs,
+      base.servicePool,
+      base.onStepStart,
+      base.onStepFinish,
+      base.concurrencyGroups,
+      events,
+    );
+    return await this.run(graph, leaves, previous, merged);
+  }
 
   /**
    * Runs the graph against a snapshot of leaf fingerprints. `previous`
@@ -484,13 +563,18 @@ export class Engine {
             resolved.push(new ResolvedInput('service:' + depKey, identity));
           } else {
             var manifest: OutputManifest? = null;
+            var depReason = `dependency "${depKey}" did not succeed`;
             if (let (true, depOutcome) = rs.outcomes.get(depKey)) {
               if (depOutcome is Succeeded) {
                 manifest = depOutcome.manifest;
+              } else if (depOutcome is Suspended) {
+                depReason = `dependency "${depKey}" is suspended`;
+              } else if (depOutcome is Skipped) {
+                depReason = `dependency "${depKey}" was skipped`;
               }
             }
             if (manifest == null) {
-              return new Skipped(`dependency "${depKey}" did not succeed`);
+              return new Skipped(depReason);
             }
             resolved.push(new ResolvedInput(
               'step:' + depKey,
@@ -506,13 +590,18 @@ export class Engine {
             }
           } else {
             var succeeded = false;
+            var depReason = `dependency "${depKey}" did not succeed`;
             if (let (true, depOutcome) = rs.outcomes.get(depKey)) {
               if (depOutcome is Succeeded) {
                 succeeded = true;
+              } else if (depOutcome is Suspended) {
+                depReason = `dependency "${depKey}" is suspended`;
+              } else if (depOutcome is Skipped) {
+                depReason = `dependency "${depKey}" was skipped`;
               }
             }
             if (!succeeded) {
-              return new Skipped(`dependency "${depKey}" did not succeed`);
+              return new Skipped(depReason);
             }
           }
         }
@@ -562,6 +651,77 @@ export class Engine {
     }
   }
 
+  /** Collects the `OutputManifest` of each succeeded upstream task dependency. */
+  #collectUpstreamManifests(step: Step, rs: RunState): HashMap<String, OutputManifest> {
+    let manifests = new HashMap<String, OutputManifest>();
+    for (let input in step.inputs) {
+      match (input) {
+        case StepOutputs as dep: {
+          if (let (true, depOutcome) = rs.outcomes.get(dep.step.value)) {
+            if (depOutcome is Succeeded) {
+              manifests[dep.step.value] = depOutcome.manifest;
+            }
+          }
+        }
+        case StepOrder as dep: {
+          if (let (true, depOutcome) = rs.outcomes.get(dep.step.value)) {
+            if (depOutcome is Succeeded) {
+              manifests[dep.step.value] = depOutcome.manifest;
+            }
+          }
+        }
+        case _: {}
+      }
+    }
+    return manifests;
+  }
+
+  /** Evaluates `step.when` if present; returns `Skipped` when false, else null. */
+  #evaluateWhen(
+    step: TaskStep,
+    resolved: Array<ResolvedInput>,
+    rs: RunState,
+  ): StepOutcome? {
+    let gate = step.when;
+    if (gate == null) {
+      return null;
+    }
+    let condCtx = new ConditionContext(
+      resolved,
+      rs.leaves,
+      this.#collectUpstreamManifests(step, rs),
+    );
+    if (!gate(condCtx)) {
+      return new Skipped(`condition not met for step "${step.key.value}"`);
+    }
+    return null;
+  }
+
+  /** Extracts `(token, savedState)` from `TaskResult` when suspended, else null. */
+  #extractSuspend(result: TaskResult): (String, String)? {
+    return if (let Suspend {token, savedState} = result) {
+      (token, savedState)
+    } else {
+      null
+    };
+  }
+
+  /** Extracts `OutputManifest` from a completed `TaskResult`, else null. */
+  #extractCompleted(result: TaskResult): OutputManifest? {
+    return if (let Completed {manifest} = result) manifest else null;
+  }
+
+  /** Looks up a delivered resume payload for `token`, or null if absent. */
+  #lookupEvent(events: Map<String, String>?, token: String): String? {
+    if (events == null) {
+      return null;
+    }
+    if (let (true, payload) = events.get(token)) {
+      return payload;
+    }
+    return null;
+  }
+
   async #execute(step: TaskStep, rs: RunState): Future<StepOutcome> {
     // Wait for every dependency to settle: tasks complete, services
     // resolve their identity (they are not started for this).
@@ -583,12 +743,42 @@ export class Engine {
       }
     }
 
+    let skippedByWhen = this.#evaluateWhen(step, resolved, rs);
+    if (skippedByWhen != null) {
+      return skippedByWhen;
+    }
+
     let cacheKey = cacheKeyFor(step.config, resolved, this.#digest);
+
+    // Check whether this step suspended on the exact same inputs in a prior run.
+    let priorSuspension = rs.previous.suspensionOf(step.key);
+    var resumeInput: ResumeInput? = null;
+    if (
+      !rs.options.force &&
+      priorSuspension != null &&
+      priorSuspension.cacheKey.value == cacheKey.value
+    ) {
+      let delivered = this.#lookupEvent(rs.options.events, priorSuspension.token);
+      if (delivered == null) {
+        rs.next.setSuspension(step.key, priorSuspension);
+        return new Suspended(priorSuspension.token, priorSuspension.savedState);
+      }
+      resumeInput = new ResumeInput(
+        priorSuspension.token,
+        priorSuspension.savedState,
+        delivered,
+      );
+    }
 
     // Fresh: the previous run recorded the same key, and any host output
     // check confirms the recorded outputs are still intact.
     let prior = rs.previous.recordOf(step.key);
-    if (!rs.options.force && prior != null && prior.cacheKey.value == cacheKey.value) {
+    if (
+      resumeInput == null &&
+      !rs.options.force &&
+      prior != null &&
+      prior.cacheKey.value == cacheKey.value
+    ) {
       let verify = rs.options.verifyOutputs;
       let intact = if (verify != null) await verify(step.key, prior.manifest) else true;
       if (intact) {
@@ -597,7 +787,7 @@ export class Engine {
       }
     }
 
-    if (!rs.options.force) {
+    if (resumeInput == null && !rs.options.force) {
       let cachePermit = await rs.groups.acquire(CACHE_CONCURRENCY_GROUP);
       let cached = try {
         await this.#cache.get(step.key, cacheKey)
@@ -614,6 +804,7 @@ export class Engine {
     }
 
     var produced: OutputManifest | null = null;
+    var suspendedOutcome: StepOutcome? = null;
     let runPermit = await rs.groups.acquireOptional(step.concurrencyGroup);
     try {
       // Only now is the step certain to execute, so only now are its
@@ -627,28 +818,49 @@ export class Engine {
       if (onStart != null) {
         onStart(step.key);
       }
-      let ctx = this.#runContext(step, prior, resolved, rs.groups);
-      let manifest = await step.run(ctx);
-      // Fingerprinting validates duplicate output names loudly here, at
-      // the producer, instead of at the first dependent; the carry-over
-      // check catches a step whose output changed although its records
-      // claim no input it depends on did. Both run before the result
-      // can reach the cache.
-      manifestFingerprint(manifest, this.#digest);
-      this.#verifyCarryOver(step, ctx, manifest);
-      produced = manifest;
+      let ctx = this.#runContext(step, prior, resolved, rs.groups, resumeInput);
+      let taskResult = await step.execute(ctx);
+      let suspendInfo = this.#extractSuspend(taskResult);
+      if (suspendInfo != null) {
+        let (token, savedState) = suspendInfo;
+        rs.next.setSuspension(
+          step.key,
+          new SuspendedRecord(step.config, cacheKey, token, savedState, resolved),
+        );
+        suspendedOutcome = new Suspended(token, savedState);
+      } else {
+        let manifest = this.#extractCompleted(taskResult) as OutputManifest;
+        // Fingerprinting validates duplicate output names loudly here, at
+        // the producer, instead of at the first dependent; the carry-over
+        // check catches a step whose output changed although its records
+        // claim no input it depends on did. Both run before the result
+        // can reach the cache.
+        manifestFingerprint(manifest, this.#digest);
+        this.#verifyCarryOver(step, ctx, manifest);
+        produced = manifest;
+      }
     } finally {
       if (runPermit != null) {
         runPermit.release();
       }
     }
 
+    let suspended = suspendedOutcome;
+    if (suspended != null) {
+      return suspended;
+    }
+
     let manifest = produced as OutputManifest;
-    let putPermit = await rs.groups.acquire(CACHE_CONCURRENCY_GROUP);
-    try {
-      await this.#cache.put(step.key, cacheKey, manifest);
-    } finally {
-      putPermit.release();
+    // Do not write resumed results into the shared cache under a pre-event key
+    // (their outputs depend on the delivered resume payload); `EngineState`
+    // keeps the completed step `Fresh` for this workflow run.
+    if (resumeInput == null) {
+      let putPermit = await rs.groups.acquire(CACHE_CONCURRENCY_GROUP);
+      try {
+        await this.#cache.put(step.key, cacheKey, manifest);
+      } finally {
+        putPermit.release();
+      }
     }
     rs.next.setRecord(
       step.key,
@@ -667,9 +879,10 @@ export class Engine {
     prior: StepRecord?,
     resolved: GrowableArray<ResolvedInput>,
     groups: ConcurrencyGroups,
+    resume: ResumeInput? = null,
   ): RunContext {
     if (prior == null || prior.config.value != step.config.value) {
-      return new RunContext(null, null, null, resolved, groups);
+      return new RunContext(null, null, null, resolved, groups, resume);
     }
     let delta = computeDelta(prior.inputs, resolved);
     return new RunContext(
@@ -678,6 +891,7 @@ export class Engine {
       staleOutputNames(prior.manifest, delta),
       resolved,
       groups,
+      resume,
     );
   }
 

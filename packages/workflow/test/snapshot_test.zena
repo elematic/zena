@@ -1,0 +1,198 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {ResolvedInput} from 'workflow/canonical';
+import {CacheKey, Fingerprint} from 'workflow/fingerprint';
+import {OutputEntry, OutputManifest} from 'workflow/manifest';
+import {
+  SNAPSHOT_VERSION,
+  manifestFromJson,
+  manifestToJson,
+  stateFromJson,
+  stateToJson,
+  stepRecordFromJson,
+  stepRecordToJson,
+  suspendedRecordFromJson,
+  suspendedRecordToJson,
+} from 'workflow/snapshot';
+import {EngineState, StepRecord, SuspendedRecord} from 'workflow/state';
+import {StepKey} from 'workflow/step';
+
+export let tests = suite('workflow/snapshot', () => {
+  test('round-trips OutputManifest preserving dependsOn and executable flags', () => {
+    let manifest = new OutputManifest([
+      new OutputEntry('bin/app', new Fingerprint('sha256:aaa'), ['leaf:src/main.zena', 'step:lib'], true),
+      new OutputEntry('out/empty', new Fingerprint('sha256:bbb'), new GrowableArray<String>(), false),
+      new OutputEntry('out/plain', new Fingerprint('sha256:ccc'), null, false),
+    ]);
+
+    let json = manifestToJson(manifest);
+    let restored = manifestFromJson(json);
+    equal(restored.outputs.length, 3);
+
+    let e0 = restored.outputs[0];
+    equal(e0.name, 'bin/app');
+    equal(e0.fingerprint.value, 'sha256:aaa');
+    isTrue(e0.executable);
+    let deps0 = e0.dependsOn;
+    isTrue(deps0 != null);
+    if (deps0 != null) {
+      equal(deps0.length, 2);
+      equal(deps0[0], 'leaf:src/main.zena');
+      equal(deps0[1], 'step:lib');
+    }
+
+    let e1 = restored.outputs[1];
+    equal(e1.name, 'out/empty');
+    isFalse(e1.executable);
+    let deps1 = e1.dependsOn;
+    isTrue(deps1 != null);
+    if (deps1 != null) {
+      equal(deps1.length, 0);
+    }
+
+    let e2 = restored.outputs[2];
+    equal(e2.name, 'out/plain');
+    isTrue(e2.dependsOn == null);
+    isFalse(e2.executable);
+  });
+
+  test('round-trips StepRecord and SuspendedRecord with escaped savedState', () => {
+    let record = new StepRecord(
+      new Fingerprint('cfg:1'),
+      new CacheKey('ck:1'),
+      new OutputManifest([new OutputEntry('out', new Fingerprint('fp:1'))]),
+      [new ResolvedInput('leaf:a', new Fingerprint('fa'))],
+    );
+    let restoredRecord = stepRecordFromJson(stepRecordToJson(record));
+    equal(restoredRecord.config.value, 'cfg:1');
+    equal(restoredRecord.cacheKey.value, 'ck:1');
+    equal(restoredRecord.inputs.length, 1);
+    equal(restoredRecord.inputs[0].name, 'leaf:a');
+    equal(restoredRecord.inputs[0].fingerprint.value, 'fa');
+    equal(restoredRecord.manifest.outputs.length, 1);
+    equal(restoredRecord.manifest.outputs[0].name, 'out');
+
+    let payload = '{"round":2,"prompt":"approve \\"deploy\\"\\nnow"}';
+    let suspended = new SuspendedRecord(
+      new Fingerprint('cfg:2'),
+      new CacheKey('ck:2'),
+      'tok-approval-42',
+      payload,
+      [
+        new ResolvedInput('step:prepare', new Fingerprint('fp:prep')),
+        new ResolvedInput('leaf:env', new Fingerprint('fp:prod')),
+      ],
+    );
+    let restoredSuspended = suspendedRecordFromJson(suspendedRecordToJson(suspended));
+    equal(restoredSuspended.config.value, 'cfg:2');
+    equal(restoredSuspended.cacheKey.value, 'ck:2');
+    equal(restoredSuspended.token, 'tok-approval-42');
+    equal(restoredSuspended.savedState, payload);
+    equal(restoredSuspended.inputs.length, 2);
+    equal(restoredSuspended.inputs[0].name, 'step:prepare');
+    equal(restoredSuspended.inputs[1].fingerprint.value, 'fp:prod');
+  });
+
+  test('round-trips EngineState with completed and suspended steps deterministically', () => {
+    let state = EngineState.empty();
+    state.setRecord(
+      new StepKey('prepare'),
+      new StepRecord(
+        new Fingerprint('cfg:prep'),
+        new CacheKey('ck:prep'),
+        new OutputManifest([new OutputEntry('plan', new Fingerprint('fp:plan'))]),
+        [new ResolvedInput('leaf:spec', new Fingerprint('fp:spec'))],
+      ),
+    );
+    state.setRecord(
+      new StepKey('audit'),
+      new StepRecord(
+        new Fingerprint('cfg:audit'),
+        new CacheKey('ck:audit'),
+        OutputManifest.empty(),
+        new GrowableArray<ResolvedInput>(),
+      ),
+    );
+    state.setSuspension(
+      new StepKey('approve'),
+      new SuspendedRecord(
+        new Fingerprint('cfg:approve'),
+        new CacheKey('ck:approve'),
+        'approve-tok-1',
+        '{"step":"waiting","note":"line1\\nline2"}',
+        [new ResolvedInput('step:prepare', new Fingerprint('fp:plan'))],
+      ),
+    );
+
+    let json1 = stateToJson(state);
+    let restored = stateFromJson(json1);
+    equal(restored.size, 2);
+    equal(restored.suspendedSize, 1);
+    isTrue(restored.hasSuspensions);
+
+    // Deterministic re-serialization produces byte-identical JSON.
+    let json2 = stateToJson(restored);
+    equal(json2, json1);
+
+    let prep = restored.recordOf(new StepKey('prepare'));
+    isTrue(prep != null);
+    if (prep != null) {
+      equal(prep.cacheKey.value, 'ck:prep');
+      equal(prep.manifest.outputs[0].fingerprint.value, 'fp:plan');
+    }
+
+    let susp = restored.suspensionOf(new StepKey('approve'));
+    isTrue(susp != null);
+    if (susp != null) {
+      equal(susp.token, 'approve-tok-1');
+      equal(susp.savedState, '{"step":"waiting","note":"line1\\nline2"}');
+    }
+
+    let found = restored.findSuspendedByToken('approve-tok-1');
+    isTrue(found != null);
+    if (found != null) {
+      let (stepKey, rec) = found;
+      equal(stepKey.value, 'approve');
+      equal(rec.cacheKey.value, 'ck:approve');
+    }
+    isTrue(restored.findSuspendedByToken('unknown') == null);
+  });
+
+  test('omits suspended key when empty and accepts snapshots without suspended section', () => {
+    let empty = EngineState.empty();
+    let json = stateToJson(empty);
+    isFalse(json.contains('"suspended"'), json);
+
+    let restored = stateFromJson(json);
+    equal(restored.size, 0);
+    equal(restored.suspendedSize, 0);
+    isFalse(restored.hasSuspensions);
+  });
+
+  test('rejects malformed snapshots and unsupported versions', () => {
+    var badVersion = '';
+    try {
+      stateFromJson('{"version": 99, "steps": {}}');
+    } catch (e) {
+      badVersion = e.message;
+    }
+    isTrue(badVersion.contains('unsupported version'), badVersion);
+
+    var badJson = '';
+    try {
+      stateFromJson('{not json');
+    } catch (e) {
+      badJson = e.message;
+    }
+    isTrue(badJson.contains('invalid JSON'), badJson);
+
+    var missingVersion = '';
+    try {
+      stateFromJson('{"steps": {}}');
+    } catch (e) {
+      missingVersion = e.message;
+    }
+    isTrue(missingVersion.contains('missing version'), missingVersion);
+    equal(SNAPSHOT_VERSION, 1);
+  });
+});

@@ -1,3 +1,4 @@
+import {HashMap} from 'zena:collections';
 import {ResolvedInput} from './canonical.zena';
 import {ConcurrencyGroups, DEFAULT_CONCURRENCY_GROUP} from './concurrency.zena';
 import {InputDelta} from './delta.zena';
@@ -51,6 +52,61 @@ export final class StepOutputs(step: StepKey) extends InputRef
 export final class StepOrder(step: StepKey) extends InputRef
 
 /**
+ * What a durable task step's execution callback returns: either a completed
+ * `OutputManifest` or a suspension waiting for an external event identified
+ * by `token`, carrying opaque host-serialized `savedState`.
+ */
+export sealed class TaskResult {
+  case Completed(manifest: OutputManifest)
+  case Suspend(token: String, savedState: String)
+}
+
+/**
+ * Resume payload delivered to a suspended task step when its `token` fires:
+ * the opaque `savedState` the step returned when it suspended, and the
+ * external event `payload` delivered for `token`.
+ */
+export class ResumeInput(
+  token: String,
+  savedState: String,
+  payload: String,
+)
+
+/**
+ * Context passed to a step's optional `when` entry-condition predicate once
+ * all upstream dependencies have resolved.
+ */
+export class ConditionContext {
+  /** This run's resolved inputs (`leaf:`, `step:`, `service:`). */
+  inputs: Array<ResolvedInput>;
+  #leaves: Map<String, Fingerprint>;
+  #upstreamManifests: HashMap<String, OutputManifest>;
+
+  new(
+    this.inputs,
+    leaves: Map<String, Fingerprint>,
+    upstreamManifests: HashMap<String, OutputManifest>,
+  ) : #leaves = leaves,
+      #upstreamManifests = upstreamManifests;
+
+  /** Returns the fingerprint of a leaf input, or null if absent. */
+  leafOf(name: String): Fingerprint? {
+    if (let (true, fp) = this.#leaves.get(name)) {
+      return fp;
+    }
+    return null;
+  }
+
+  /** Returns the `OutputManifest` produced by a succeeded upstream step, or null. */
+  manifestOf(step: StepKey): OutputManifest? {
+    if (let (true, manifest) = this.#upstreamManifests.get(step.value)) {
+      return manifest;
+    }
+    return null;
+  }
+}
+
+/**
  * What a task step's run callback receives. When the last recorded run
  * had the same config fingerprint, the engine supplies the input delta
  * against it; the callback may then regenerate only the stale outputs
@@ -86,17 +142,25 @@ export class RunContext {
    */
   concurrency: ConcurrencyGroups?;
 
+  /**
+   * Non-null when this step is waking from a prior `Suspend(token, savedState)`
+   * with a delivered event payload for `token`.
+   */
+  resume: ResumeInput?;
+
   new(
     delta: InputDelta? = null,
     previous: OutputManifest? = null,
     staleOutputs: Array<String>? = null,
     inputs: Array<ResolvedInput>? = null,
     concurrency: ConcurrencyGroups? = null,
+    resume: ResumeInput? = null,
   ) : delta = delta,
       previous = previous,
       staleOutputs = staleOutputs,
       inputs = inputs ?? new GrowableArray<ResolvedInput>(),
-      concurrency = concurrency;
+      concurrency = concurrency,
+      resume = resume;
 }
 
 /** What a service step's start callback receives. */
@@ -134,27 +198,61 @@ export sealed class Step {
   new(this.key, this.config, this.inputs);
 }
 
+async function wrapManifestRun(
+  run: (ctx: RunContext) => Future<OutputManifest>,
+  ctx: RunContext,
+): Future<TaskResult> {
+  return new Completed(await run(ctx));
+}
+
 /**
- * A unit of work: runs to completion and produces an output manifest.
- * The run callback is supplied by the host and performs all I/O; the
- * library only decides whether and when to invoke it.
+ * A unit of work: runs to completion and produces an output manifest, or
+ * (when constructed with `TaskStep.durable`) may suspend waiting for an
+ * external event token. The callback is supplied by the host and performs
+ * all I/O; the library only decides whether and when to invoke it.
  */
 export final class TaskStep extends Step {
-  run: (ctx: RunContext) => Future<OutputManifest>;
+  #execute: (ctx: RunContext) => Future<TaskResult>;
   /**
    * Concurrency group acquired while `run` executes, or `null` for
    * coordinator/aggregate steps that either do no work or acquire permits
    * for their own sub-tasks via `ctx.concurrency`.
    */
   concurrencyGroup: String?;
+  /**
+   * Optional entry condition evaluated once all upstream dependencies
+   * resolve. Returning `false` marks the step `Skipped` without executing.
+   */
+  when: ((ctx: ConditionContext) => boolean)?;
 
   new(
     key: StepKey,
     config: Fingerprint,
     inputs: Array<InputRef>,
-    this.run,
-    this.concurrencyGroup = DEFAULT_CONCURRENCY_GROUP,
-  ) : super(key, config, inputs);
+    run: (ctx: RunContext) => Future<OutputManifest>,
+    concurrencyGroup: String? = DEFAULT_CONCURRENCY_GROUP,
+    when: ((ctx: ConditionContext) => boolean)? = null,
+  ) : #execute = (ctx: RunContext) => wrapManifestRun(run, ctx),
+      concurrencyGroup = concurrencyGroup,
+      when = when,
+      super(key, config, inputs);
+
+  new durable(
+    key: StepKey,
+    config: Fingerprint,
+    inputs: Array<InputRef>,
+    run: (ctx: RunContext) => Future<TaskResult>,
+    concurrencyGroup: String? = DEFAULT_CONCURRENCY_GROUP,
+    when: ((ctx: ConditionContext) => boolean)? = null,
+  ) : #execute = run,
+      concurrencyGroup = concurrencyGroup,
+      when = when,
+      super(key, config, inputs);
+
+  execute(ctx: RunContext): Future<TaskResult> {
+    let fn = this.#execute;
+    return fn(ctx);
+  }
 }
 
 /**
