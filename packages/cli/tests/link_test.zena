@@ -1,0 +1,133 @@
+/**
+ * End-to-end tests for `zena pkg link`, `unlink`, `links`, cross-repo CLI
+ * invocation, transitive path/WIT dependencies, and incremental rebuilds.
+ */
+
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {exists} from 'zena:fs';
+import {MAIN, Scratch, described, read, repoRoot, write, zenaIn} from './cli-support.zena';
+
+export let tests = suite('zena pkg link', () => {
+  test('links single packages and workspaces without modifying manifests, compiles, runs, and rebuilds on edit', async (ctx) => {
+    let scratch = await Scratch.create('pkg-link');
+    try {
+      // External provider repo with a workspace, two packages, and a transitive path dep.
+      await write(scratch.at('provider/zena-package.json'),
+          '{"workspace": {"packages": ["packages/*"]}}\n');
+      await write(scratch.at('provider/packages/greeter/zena-package.json'), `{
+        "name": "acme:greeter",
+        "did": "did:plc:greeter1234567890123456",
+        "version": "0.1.0",
+        "dependencies": {
+          "prefix": {"path": "../prefix"}
+        }
+      }\n`);
+      await write(scratch.at('provider/packages/greeter/src/main.zena'),
+          "import {prefix} from 'prefix';\nexport function greet(who: String): String { return `${prefix()} ${who}`; }\n");
+      await write(scratch.at('provider/packages/prefix/zena-package.json'),
+          '{"name": "prefix", "version": "0.1.0"}\n');
+      await write(scratch.at('provider/packages/prefix/src/main.zena'),
+          "export function prefix(): String { return 'Hello'; }\n");
+
+      // Consumer repo (separate workspace) with a DID dependency and a test suite.
+      let consumerManifest = `{
+        "name": "consumer-app",
+        "dependencies": {
+          "acme:greeter": {"did": "did:plc:greeter1234567890123456", "version": "^0.1.0"}
+        }
+      }\n`;
+      await write(scratch.at('consumer/zena-package.json'), consumerManifest);
+      await write(scratch.at('consumer/src/main.zena'),
+          `import {greet} from 'acme:greeter';\n${MAIN} { console.log(greet('world')); return 0; }\n`);
+      await write(scratch.at('consumer/test/app_test.zena'),
+          `import {suite, test} from 'zena:test';
+import {equal} from 'zena:assert';
+import {greet} from 'acme:greeter';
+
+export let tests = suite('consumer', () => {
+  test('uses linked package', () => {
+    equal(greet('zena'), 'Hello zena');
+  });
+});
+`);
+
+      let zena = zenaIn(scratch, 'consumer');
+
+      // Initially no links.
+      let emptyLinks = await zena.run(['pkg', 'links']);
+      isTrue(emptyLinks.succeeded() && emptyLinks.stdout.contains('No linked packages.'), described(emptyLinks));
+
+      // Link single package by relative path.
+      let linkRes = await zena.run(['pkg', 'link', '../provider/packages/greeter']);
+      isTrue(linkRes.succeeded() && linkRes.stdout.contains('Linked acme:greeter ->'), described(linkRes));
+
+      // Manifest untouched, lockfile not created, links.json created under .zena/.
+      equal(await read(scratch.at('consumer/zena-package.json')), consumerManifest);
+      isFalse(await exists(scratch.at('consumer/zena-lock.json')));
+      isTrue(await exists(scratch.at('consumer/.zena/links.json')));
+
+      // `zena pkg links` and `zena pkg list` show the link.
+      let listRes = await zena.run(['pkg', 'list']);
+      isTrue(listRes.succeeded() && listRes.stdout.contains('acme:greeter ->'), described(listRes));
+      let jsonRes = await zena.run(['pkg', 'links', '--json']);
+      isTrue(jsonRes.succeeded() && jsonRes.stdout.contains('"version": 1') && jsonRes.stdout.contains('"acme:greeter"'),
+          described(jsonRes));
+
+      // `zena run` resolves linked package + transitive path dependency without lockfile.
+      let run1 = await zena.run(['run', 'src/main.zena']);
+      isTrue(run1.succeeded() && run1.stdout.contains('Hello world'), described(run1));
+
+      // `zena test` runs through Zebra and passes.
+      let test1 = await zena.run(['test']);
+      isTrue(test1.succeeded(), described(test1));
+
+      // Edit transitive dependency inside external provider repo: both `zena run`
+      // (compile cache) and `zena test` (Zebra) must pick up the change!
+      await write(scratch.at('provider/packages/prefix/src/main.zena'),
+          "export function prefix(): String { return 'Hi'; }\n");
+      let run2 = await zena.run(['run', 'src/main.zena']);
+      isTrue(run2.succeeded() && run2.stdout.contains('Hi world'), described(run2));
+
+      // Test now fails because expected 'Hello zena' vs 'Hi zena', proving Zebra invalidated!
+      let test2 = await zena.run(['test']);
+      isFalse(test2.succeeded(), described(test2));
+
+      // Update provider back to 'Hello' -> Zebra passes again.
+      await write(scratch.at('provider/packages/prefix/src/main.zena'),
+          "export function prefix(): String { return 'Hello'; }\n");
+      let test3 = await zena.run(['test']);
+      isTrue(test3.succeeded(), described(test3));
+
+      // Linking workspace root discovers all named member packages.
+      let wsLink = await zena.run(['pkg', 'link', '../provider']);
+      isTrue(wsLink.succeeded() && wsLink.stdout.contains('Linked acme:greeter ->') && wsLink.stdout.contains('Linked prefix ->'),
+          described(wsLink));
+
+      // Unlink one, then unlink --all removes .zena/links.json.
+      let unlinkOne = await zena.run(['pkg', 'unlink', 'prefix']);
+      isTrue(unlinkOne.succeeded() && unlinkOne.stdout.contains('Unlinked prefix'), described(unlinkOne));
+      isTrue(await exists(scratch.at('consumer/.zena/links.json')));
+
+      let unlinkAll = await zena.run(['pkg', 'unlink', '--all']);
+      isTrue(unlinkAll.succeeded() && unlinkAll.stdout.contains('Unlinked 1 package.'), described(unlinkAll));
+      isFalse(await exists(scratch.at('consumer/.zena/links.json')));
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('works with ZENA_ROOT override when invoked from an external workspace', async (ctx) => {
+    let scratch = await Scratch.create('zena-root-ext');
+    try {
+      await write(scratch.at('ext-app/zena-package.json'), '{"name": "ext-app"}\n');
+      await write(scratch.at('ext-app/src/main.zena'),
+          `${MAIN} { console.log('external ok'); return 0; }\n`);
+      let zena = zenaIn(scratch, 'ext-app').set('ZENA_ROOT', repoRoot());
+      let res = await zena.run(['run', 'src/main.zena']);
+      isTrue(res.succeeded() && res.stdout.contains('external ok'), described(res));
+    } finally {
+      await scratch.remove();
+    }
+  });
+});

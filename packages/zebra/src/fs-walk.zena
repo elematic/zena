@@ -62,7 +62,8 @@ export function splitBase(pattern: String): GlobBase {
     }
     rest.append(segments[i]);
   }
-  return new GlobBase(base.toString(), rest.toString());
+  let baseStr = if (literal == 1 && pattern.startsWith('/')) '/' else base.toString();
+  return new GlobBase(baseStr, rest.toString());
 }
 
 /** Directories never worth walking for build inputs or outputs. */
@@ -78,6 +79,7 @@ function prepareGlobs(
   let rewritten = new GrowableArray<String>();
   let bases = new GrowableArray<String>();
   let seenBases = new HashSet<String>();
+  let externalPkg = isAbsolute(packageDir);
   for (let raw in globs) {
     var pattern = raw;
     var negated = false;
@@ -85,9 +87,14 @@ function prepareGlobs(
       negated = true;
       pattern = pattern.sliceBytes(1, pattern.length);
     }
+    if (isAbsolute(pattern)) {
+      throw new ConfigError(
+        `glob "${raw}" in ${packageDir} escapes the workspace`,
+      );
+    }
     let trailingSlash = pattern.endsWith('/');
     let workspaceRelative = joinWorkspace(packageDir, pattern);
-    if (workspaceRelative.startsWith('..') || isAbsolute(workspaceRelative)) {
+    if (workspaceRelative.startsWith('..') || (!externalPkg && isAbsolute(workspaceRelative))) {
       throw new ConfigError(
         `glob "${raw}" in ${packageDir} escapes the workspace`,
       );
@@ -198,13 +205,19 @@ export async function hashFile(root: String, path: String): Future<Fingerprint> 
 
 /** Validates glob patterns up front so escaping globs fail at plan time. */
 export function validateGlobs(packageDir: String, globs: Array<String>): void {
+  let externalPkg = isAbsolute(packageDir);
   for (let raw in globs) {
     var pattern = raw;
     if (pattern.startsWith('!')) {
       pattern = pattern.sliceBytes(1, pattern.length);
     }
+    if (isAbsolute(pattern)) {
+      throw new ConfigError(
+        `glob "${raw}" in ${packageDir} escapes the workspace`,
+      );
+    }
     let workspaceRelative = joinWorkspace(packageDir, pattern);
-    if (workspaceRelative.startsWith('..') || isAbsolute(workspaceRelative)) {
+    if (workspaceRelative.startsWith('..') || (!externalPkg && isAbsolute(workspaceRelative))) {
       throw new ConfigError(
         `glob "${raw}" in ${packageDir} escapes the workspace`,
       );

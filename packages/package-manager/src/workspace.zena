@@ -14,6 +14,7 @@ import {HashMap, OrderedHashMap} from 'zena:collections';
 import {isDirectory, isFile, listDir, readFile} from 'zena:fs';
 import {join2, normalize} from 'zena:path';
 import {Manifest, ManifestError, readManifest} from './manifest.zena';
+import {LINKS_FILE, readWorkspaceLinks} from './links.zena';
 import {Requirement} from './resolve.zena';
 import {Resolution, ResolutionError} from './resolution.zena';
 
@@ -75,13 +76,21 @@ export final class Workspace {
    * the ones `workspace.packages` lists, and the ones they depend on by path.
    */
   packages: GrowableArray<WorkspacePackage>;
+  /** Local package link overrides from `.zena/links.json`, keyed by local name. */
+  links: OrderedHashMap<String, String>;
 
-  new(root: WorkspacePackage, packages: GrowableArray<WorkspacePackage>)
-      : root = root, packages = packages;
+  new(root: WorkspacePackage, packages: GrowableArray<WorkspacePackage>,
+      links: OrderedHashMap<String, String> = new OrderedHashMap<String, String>())
+      : root = root, packages = packages, links = links;
 
   /** The path of the lockfile. */
   lockfilePath(): String {
     return join2(this.root.dir, LOCKFILE);
+  }
+
+  /** The path of the local links file. */
+  linksFilePath(): String {
+    return join2(this.root.dir, LINKS_FILE);
   }
 
   /** What every package requires of published packages. */
@@ -179,7 +188,8 @@ export async function readWorkspace(root: String, files: WorkspaceFiles): Future
       await reader.read(join2(rootPackage.dir, entry), false);
     }
   }
-  return new Workspace(rootPackage, reader.packages);
+  let links = await readWorkspaceLinks(rootPackage.dir, files);
+  return new Workspace(rootPackage, reader.packages, links);
 }
 
 /** Reads packages once each, following their path dependencies. */

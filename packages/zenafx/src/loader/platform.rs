@@ -476,11 +476,20 @@ where
         .map_err(|e| anyhow!("platform export `{name}` has unexpected signature: {e:?}"))
 }
 
-/// Resolves `packages/zenafx` for the checkout that holds the running binary
-/// (so a cached `zfx` binary restored into another git worktree loads that
+/// Resolves `packages/zenafx` from `ZENA_ROOT` if set, otherwise for the
+/// checkout that holds the running binary (so a cached `zfx` binary restored
+/// into another git worktree or invoked from an external repo loads that
 /// worktree's `out/platform.wasm` and `out/chrome.wasm`), falling back to
 /// `CARGO_MANIFEST_DIR` when run from outside a checkout.
 pub fn repo_package_dir() -> PathBuf {
+    if let Ok(root) = std::env::var("ZENA_ROOT")
+        && !root.is_empty()
+    {
+        let pkg = PathBuf::from(&root).join("packages/zenafx");
+        if pkg.join("Cargo.toml").is_file() {
+            return std::fs::canonicalize(&pkg).unwrap_or(pkg);
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         let canonical = std::fs::canonicalize(&exe).unwrap_or(exe);
         if let Some(root) = canonical

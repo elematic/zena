@@ -1,0 +1,208 @@
+/**
+ * `zena pkg link`, `zena pkg unlink`, and `zena pkg links` (alias `list`):
+ * manage local package overrides in `<workspaceRoot>/.zena/links.json` without
+ * modifying committed `zena-package.json` or `zena-lock.json`.
+ */
+
+import { ParsedArgs } from 'zena:args';
+import { Future } from 'zena:async';
+import { HashSet, OrderedHashMap } from 'zena:collections';
+import { isDirectory, isFile, readFile, unlink, writeFile } from 'zena:fs';
+import { dirname, join2 } from 'zena:path';
+import {
+  LINKS_FILE, discoverLinkablePackages, readLinks, sortStrings, writeLinks
+} from 'package-manager/links';
+import { readManifest } from 'package-manager/manifest';
+import { isValidLocalName } from 'package-manager/records';
+import { DiskFiles, MANIFEST } from 'package-manager/workspace';
+import { ensureDir } from '../compile.zena';
+import { Options, resolveUserPath, workspaceRoot } from '../env.zena';
+
+function linksFilePath() {
+  return join2(workspaceRoot().value, LINKS_FILE);
+}
+
+async function readCurrentLinks(path: String): Future<OrderedHashMap<String, String>> {
+  if (!(await isFile(path))) {
+    return new OrderedHashMap<String, String>();
+  }
+  return readLinks(await readFile(path));
+}
+
+/**
+ * `zena pkg link <path...> [--name <local>] [--all]`: record local package
+ * overrides in `<workspaceRoot>/.zena/links.json`.
+ */
+export async function linkCommand(args: ParsedArgs, options: Options): Future<i32> {
+  if (args.rest.length == 0) {
+    console.error('Error: zena pkg link needs a package or workspace directory.');
+    console.error('Usage: zena pkg link <path...> [--name <local>] [--all]');
+    return 2;
+  }
+  let all = args.getFlag('all');
+  var explicitName: String | null = null;
+  if (let (true, given) = args.getOption('name')) {
+    explicitName = given;
+  }
+  if (explicitName != null) {
+    if (all) {
+      console.error('Error: --name cannot be combined with --all.');
+      return 2;
+    }
+    if (args.rest.length != 1) {
+      console.error('Error: --name takes a single package path.');
+      return 2;
+    }
+    if (!isValidLocalName(explicitName)) {
+      console.error(`Error: '${explicitName}' is not a valid package name.`);
+      return 1;
+    }
+  }
+
+  let path = linksFilePath();
+  let links = await readCurrentLinks(path);
+  let added = new OrderedHashMap<String, String>();
+  let files = new DiskFiles();
+
+  let chosenName = explicitName;
+  if (chosenName != null) {
+    let targetDir = resolveUserPath(args.rest[0]).value;
+    if (!(await isDirectory(targetDir))) {
+      console.error(`Error: no such directory: ${args.rest[0]}`);
+      return 1;
+    }
+    let manifestPath = join2(targetDir, MANIFEST);
+    if (!(await isFile(manifestPath))) {
+      console.error(`Error: ${targetDir} has no ${MANIFEST}.`);
+      return 1;
+    }
+    readManifest(await readFile(manifestPath));
+    links[chosenName] = targetDir;
+    added[chosenName] = targetDir;
+  } else {
+    for (let raw in args.rest) {
+      let targetDir = resolveUserPath(raw).value;
+      if (!(await isDirectory(targetDir))) {
+        console.error(`Error: no such directory: ${raw}`);
+        return 1;
+      }
+      let discovered = await discoverLinkablePackages(targetDir, files, all);
+      for (let name in discovered.keys()) {
+        let dir = discovered[name];
+        links[name] = dir;
+        added[name] = dir;
+      }
+    }
+  }
+
+  await ensureDir(dirname(path));
+  await writeFile(path, writeLinks(links));
+
+  let sorted = new GrowableArray<String>();
+  for (let name in added.keys()) {
+    sorted.push(name);
+  }
+  sortStrings(sorted);
+  for (let name in sorted) {
+    console.log(`Linked ${name} -> ${added[name]}`);
+  }
+  return 0;
+}
+
+/**
+ * `zena pkg unlink <name...> | --all`: remove local package overrides from
+ * `<workspaceRoot>/.zena/links.json`.
+ */
+export async function unlinkCommand(args: ParsedArgs, options: Options): Future<i32> {
+  let all = args.getFlag('all');
+  if (all && args.rest.length > 0) {
+    console.error('Error: zena pkg unlink --all takes no package names.');
+    return 2;
+  }
+  if (!all && args.rest.length == 0) {
+    console.error('Error: zena pkg unlink needs a package name or --all.');
+    console.error('Usage: zena pkg unlink <name...> | --all');
+    return 2;
+  }
+
+  let path = linksFilePath();
+  let links = await readCurrentLinks(path);
+
+  if (all) {
+    let count = links.size;
+    if (count == 0) {
+      console.log('No linked packages.');
+      return 0;
+    }
+    if (await isFile(path)) {
+      await unlink(path);
+    }
+    let noun = if (count == 1) 'package' else 'packages';
+    console.log(`Unlinked ${i32ToString(count)} ${noun}.`);
+    return 0;
+  }
+
+  let toRemove = new HashSet<String>();
+  for (let name in args.rest) {
+    if (!links.has(name)) {
+      console.error(`Error: '${name}' is not linked.`);
+      return 1;
+    }
+    toRemove.add(name);
+  }
+
+  let remaining = new OrderedHashMap<String, String>();
+  for (let name in links.keys()) {
+    if (!toRemove.has(name)) {
+      remaining[name] = links[name];
+    }
+  }
+
+  if (remaining.size == 0) {
+    if (await isFile(path)) {
+      await unlink(path);
+    }
+  } else {
+    await ensureDir(dirname(path));
+    await writeFile(path, writeLinks(remaining));
+  }
+
+  for (let name in args.rest) {
+    console.log(`Unlinked ${name}`);
+  }
+  return 0;
+}
+
+/**
+ * `zena pkg links [--json]` (and `zena pkg list [--json]`): list active local
+ * package overrides from `<workspaceRoot>/.zena/links.json`.
+ */
+export async function linksCommand(args: ParsedArgs, options: Options): Future<i32> {
+  if (args.rest.length > 0) {
+    console.error('Error: zena pkg links takes no positional arguments.');
+    return 2;
+  }
+  let links = await readCurrentLinks(linksFilePath());
+  if (args.getFlag('json')) {
+    let text = writeLinks(links);
+    let trimmed = if (text.endsWith('\n')) text.sliceBytes(0, text.length - 1) else text;
+    console.log(trimmed);
+    return 0;
+  }
+  if (links.size == 0) {
+    console.log('No linked packages.');
+    return 0;
+  }
+  let sorted = new GrowableArray<String>();
+  for (let name in links.keys()) {
+    sorted.push(name);
+  }
+  sortStrings(sorted);
+  for (let name in sorted) {
+    let dir = links[name];
+    let ok = await isFile(join2(dir, MANIFEST));
+    let suffix = if (ok) '' else ' (missing)';
+    console.log(`${name} -> ${dir}${suffix}`);
+  }
+  return 0;
+}
