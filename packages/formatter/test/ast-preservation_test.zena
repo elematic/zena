@@ -205,4 +205,36 @@ let tests = suite('ast preservation', () => {
         '  length: i32 { get; }\n  cursor: i32 { mutating get; set; }\n  both: i32 { get; set; }\n}'
     );
   });
+
+  test('operator methods and signatures', (t) => {
+    preservesTree(
+      'final class Point {\n  x: i64;\n  y: i64;\n  new(this.x, this.y) {}\n\n' +
+        '  operator -(): Point {\n    return new Point(-this.x, -this.y);\n  }\n\n' +
+        '  operator +(other: Point): Point {\n    return new Point(this.x + other.x, this.y + other.y);\n  }\n\n' +
+        '  operator ==(other: Point): boolean {\n    return this.x == other.x && this.y == other.y;\n  }\n\n' +
+        '  readonly operator [](index: i32): i64 {\n    return this.x;\n  }\n\n' +
+        '  operator []=(index: i32, value: i64): void {}\n}'
+    );
+    preservesTree(
+      'abstract class Base {\n  abstract operator +(other: Base): Base;\n' +
+        '  final operator ==(other: Base): boolean {\n    return this === other;\n  }\n}'
+    );
+    preservesTree(
+      "extension class Mem on i32 {\n  declare length: i32;\n  @intrinsic('i32.load8_u')\n" +
+        "  declare operator [](index: i32): i32;\n  @intrinsic('i32.store8')\n" +
+        '  declare operator []=(index: i32, value: i32): void;\n  declare static len(): i32;\n}'
+    );
+    preservesTree(
+      'interface Indexed<T> {\n  readonly operator [](index: i32): T;\n' +
+        '  operator []=(index: i32, value: T): void;\n  operator ==(other: this): boolean;\n}'
+    );
+    preservesTree(
+      'mixin Ops {\n  operator +(other: i32): i32 {\n    return other;\n  }\n}\n' +
+        'class Box<T> {\n  value: T;\n  when (T extends Equatable) {\n' +
+        '    operator ==(other: Box<T>): boolean {\n      return this.value == other.value;\n    }\n  }\n}'
+    );
+    preservesTree(
+      'class Names {\n  _helper(): i32 {\n    return 1;\n  }\n  $slot(): i32 {\n    return 2;\n  }\n  #priv(): i32 {\n    return 3;\n  }\n}'
+    );
+  });
 });

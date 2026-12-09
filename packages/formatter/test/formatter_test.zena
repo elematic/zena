@@ -1829,6 +1829,167 @@ let tests = suite('formatter', () => {
       }
     `);
   });
+
+  test('preserves operator keyword on operator method declarations', (t) => {
+    checkFormat('class binary operator', 'final class Point{x:i64;y:i64;new(this.x,this.y){}operator +(other:Point):Point{return new Point(this.x+other.x,this.y+other.y);}}', dedentRaw`
+      final class Point {
+        x: i64;
+        y: i64;
+        new(this.x, this.y) {}
+        operator +(other: Point): Point {
+          return new Point(this.x + other.x, this.y + other.y);
+        }
+      }
+    `);
+    checkStable('unary, binary, comparison, bitwise, and equality operators', dedentRaw`
+      final class Vec {
+        v: i64;
+        new(this.v) {}
+
+        operator -(): Vec {
+          return new Vec(-this.v);
+        }
+
+        operator +(other: Vec): Vec {
+          return new Vec(this.v + other.v);
+        }
+
+        operator -(other: Vec): Vec {
+          return new Vec(this.v - other.v);
+        }
+
+        operator *(scale: i64): Vec {
+          return new Vec(this.v * scale);
+        }
+
+        operator /(d: i64): Vec {
+          return new Vec(this.v);
+        }
+
+        operator %(m: i64): Vec {
+          return new Vec(this.v % m);
+        }
+
+        operator **(exp: i32): Vec {
+          return new Vec(this.v);
+        }
+
+        operator ==(other: Vec): boolean {
+          return this.v == other.v;
+        }
+
+        operator <(other: Vec): boolean {
+          return this.v < other.v;
+        }
+
+        operator <=(other: Vec): boolean {
+          return this.v <= other.v;
+        }
+
+        operator >(other: Vec): boolean {
+          return this.v > other.v;
+        }
+
+        operator >=(other: Vec): boolean {
+          return this.v >= other.v;
+        }
+
+        operator &(other: Vec): Vec {
+          return new Vec(this.v & other.v);
+        }
+
+        operator |(other: Vec): Vec {
+          return new Vec(this.v | other.v);
+        }
+
+        operator ^(other: Vec): Vec {
+          return new Vec(this.v ^ other.v);
+        }
+
+        operator <<(bits: i32): Vec {
+          return new Vec(this.v << bits);
+        }
+
+        operator >>(bits: i32): Vec {
+          return new Vec(this.v >> bits);
+        }
+
+        operator >>>(bits: i32): Vec {
+          return new Vec(this.v >>> bits);
+        }
+      }
+    `);
+    checkStable('index operators and modifiers', dedentRaw`
+      abstract class Table<K, V> {
+        abstract operator +(other: Table<K, V>): Table<K, V>;
+
+        final operator ==(other: Table<K, V>): boolean {
+          return this === other;
+        }
+
+        readonly operator [](key: K): V {
+          return this.#get(key);
+        }
+
+        operator []=(key: K, value: V): void {}
+
+        #get(key: K): V {
+          return key as V;
+        }
+      }
+    `);
+    checkStable('declare operator and declare members', dedentRaw`
+      extension class Bytes on i32 {
+        declare length: i32;
+
+        @intrinsic('i32.load8_u') declare operator [](index: i32): i32;
+
+        @intrinsic('i32.store8') declare operator []=(index: i32, value: i32): void;
+
+        declare static size(): i32;
+      }
+    `);
+    checkStable('interface operator signatures', dedentRaw`
+      interface Seq<T> {
+        readonly operator [](index: i32): T;
+        operator []=(index: i32, value: T): void;
+        operator ==(other: this): boolean;
+      }
+    `);
+    checkStable('mixin and conditional conformance operators', dedentRaw`
+      mixin Addable {
+        operator +(other: i32): i32 {
+          return other;
+        }
+      }
+
+      class Box<T> {
+        value: T;
+        new(this.value) {}
+
+        when (T extends Equatable) {
+          operator ==(other: Box<T>): boolean {
+            return this.value == other.value;
+          }
+        }
+      }
+    `);
+    checkStable('methods starting with underscore, dollar, or hash are not operators', dedentRaw`
+      class Helpers {
+        _internal(): i32 {
+          return 1;
+        }
+
+        $render(): i32 {
+          return 2;
+        }
+
+        #secret(): i32 {
+          return 3;
+        }
+      }
+    `);
+  });
 });
 
 // Written out because a fixture above contains the text of an exported
