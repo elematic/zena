@@ -59,6 +59,15 @@ pub trait Scene {
         f(&commands, &guard);
     }
 
+    /// Produce the display list plus explicit scroll-blit hints for one frame.
+    fn with_frame_blits_text(
+        &mut self,
+        frame: FrameEvent,
+        f: &mut dyn FnMut(&[Command], &[zenafx_render::paint::ScrollBlit], &TextEngine),
+    ) {
+        self.with_frame_text(frame, &mut |commands, text| f(commands, &[], text));
+    }
+
     /// The runs this scene's display list refers to.
     ///
     /// A scene owns its text engine: the ids in a `Glyphs` command mean
@@ -114,6 +123,7 @@ pub trait Scene {
     }
 
     /// Optional per-frame performance telemetry for `--perf` output.
+    #[allow(clippy::too_many_arguments)]
     fn perf_snapshot(
         &self,
         _frame_index: u64,
@@ -122,6 +132,11 @@ pub trait Scene {
         _scale: f32,
         _raster_us: u64,
         _present_us: u64,
+        _dirty_rects: usize,
+        _scroll_blits: usize,
+        _damage_px: u64,
+        _tile_reallocs: usize,
+        _paint_cache_hits: u64,
     ) -> Option<crate::driver::FramePerf> {
         None
     }
@@ -577,6 +592,9 @@ struct Live {
     /// The modifier keys held, which winit reports apart from the keys they
     /// are held with.
     modifiers: Modifiers,
+    /// Coalesced wheel delta `(x, y, dx, dy)` accumulated between redraws so
+    /// high-rate trackpad events do not stall the event loop one-by-one.
+    pending_wheel: Option<(f32, f32, f32, f32)>,
 }
 
 struct App {
@@ -693,6 +711,7 @@ impl App {
                         cursor: (0.0, 0.0),
                         shown: Cursor::Default,
                         modifiers: Modifiers::default(),
+                        pending_wheel: None,
                     });
                 }
             }
@@ -986,6 +1005,7 @@ impl ApplicationHandler<SurfaceEvent> for App {
             cursor: (0.0, 0.0),
             shown: Cursor::Default,
             modifiers: Modifiers::default(),
+            pending_wheel: None,
         });
         self.started = Instant::now();
         self.sync_devtools_window(event_loop);
@@ -1099,6 +1119,14 @@ impl ApplicationHandler<SurfaceEvent> for App {
             }
 
             WindowEvent::CursorMoved { position, .. } => {
+                if let Some((wx, wy, dx, dy)) = live.pending_wheel.take() {
+                    let _ = self.scene.pointer(PointerInput::Wheel {
+                        x: wx,
+                        y: wy,
+                        dx,
+                        dy,
+                    });
+                }
                 let scale = normalized_scale(live.window.scale_factor() as f32);
                 live.cursor = (position.x as f32 / scale, position.y as f32 / scale);
                 if let Some((dx, dy)) = point_in_devtools(live.cursor.0, live.cursor.1)
@@ -1127,6 +1155,14 @@ impl ApplicationHandler<SurfaceEvent> for App {
             }
 
             WindowEvent::CursorLeft { .. } => {
+                if let Some((wx, wy, dx, dy)) = live.pending_wheel.take() {
+                    let _ = self.scene.pointer(PointerInput::Wheel {
+                        x: wx,
+                        y: wy,
+                        dx,
+                        dy,
+                    });
+                }
                 if let Some(dev_scene) = self.devtools_scene.as_mut() {
                     let _ = dev_scene.pointer(PointerInput::Left);
                 }
@@ -1166,19 +1202,33 @@ impl ApplicationHandler<SurfaceEvent> for App {
                         live.window.request_redraw();
                     }
                 } else {
-                    let wants = self.scene.pointer(PointerInput::Wheel {
-                        x: live.cursor.0,
-                        y: live.cursor.1,
-                        dx,
-                        dy,
-                    });
-                    if wants {
-                        live.window.request_redraw();
+                    // Coalesce consecutive MouseWheel deltas at the current pointer
+                    // position and flush once before RedrawRequested so 120Hz
+                    // trackpad bursts never build an event-loop backlog.
+                    match &mut live.pending_wheel {
+                        Some((wx, wy, acc_dx, acc_dy)) => {
+                            *wx = live.cursor.0;
+                            *wy = live.cursor.1;
+                            *acc_dx += dx;
+                            *acc_dy += dy;
+                        }
+                        None => {
+                            live.pending_wheel = Some((live.cursor.0, live.cursor.1, dx, dy));
+                        }
                     }
+                    live.window.request_redraw();
                 }
             }
 
             WindowEvent::MouseInput { state, button, .. } => {
+                if let Some((wx, wy, dx, dy)) = live.pending_wheel.take() {
+                    let _ = self.scene.pointer(PointerInput::Wheel {
+                        x: wx,
+                        y: wy,
+                        dx,
+                        dy,
+                    });
+                }
                 if let Some((dx, dy)) = point_in_devtools(live.cursor.0, live.cursor.1)
                     && let Some(dev_scene) = self.devtools_scene.as_mut()
                 {
@@ -1310,6 +1360,14 @@ impl ApplicationHandler<SurfaceEvent> for App {
             }
 
             WindowEvent::RedrawRequested => {
+                if let Some((wx, wy, dx, dy)) = live.pending_wheel.take() {
+                    let _ = self.scene.pointer(PointerInput::Wheel {
+                        x: wx,
+                        y: wy,
+                        dx,
+                        dy,
+                    });
+                }
                 let size = live.window.inner_size();
                 let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
                 else {
@@ -1344,10 +1402,17 @@ impl ApplicationHandler<SurfaceEvent> for App {
                 let background = self.scene.background();
                 let mut raster_us = 0;
                 let mut command_count = 0;
-                self.scene.with_frame_text(frame, &mut |commands, text| {
-                    command_count = commands.len();
-                    raster_us = live.painter.draw_timed(commands, background, text);
-                });
+                self.scene
+                    .with_frame_blits_text(frame, &mut |commands, scroll_blits, text| {
+                        command_count = commands.len();
+                        raster_us = live.painter.draw_with_damage_timed(
+                            commands,
+                            background,
+                            text,
+                            &[],
+                            scroll_blits,
+                        );
+                    });
                 if live.a11y.is_active()
                     && let Some(snapshot) = self.scene.a11y_snapshot(&self.config.title)
                     && let Some(update) = live.a11y.build_incremental_update(&snapshot)
@@ -1436,6 +1501,11 @@ impl ApplicationHandler<SurfaceEvent> for App {
                                     scale,
                                     raster_us,
                                     present_us,
+                                    live.painter.last_dirty_rects(),
+                                    live.painter.last_scroll_blits(),
+                                    live.painter.last_damage_px(),
+                                    live.painter.last_tile_reallocs(),
+                                    live.painter.cache_hits(),
                                 )
                             {
                                 eprintln!("{}", crate::driver::format_perf_line(&perf));

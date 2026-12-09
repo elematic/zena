@@ -208,6 +208,10 @@ export final class LogicalNode {
   var resolvedCursor: Cursor;
   var resolvedUnselectable: boolean;
   var watchedFlags: u32;
+  /** Subset of `watchedFlags` requested by stylesheets or inline declarations (excluding pure property/condition watchers). */
+  var styleWatchedFlags: u32;
+  /** Whether this node has been resolved at least once by the style engine. */
+  var styleResolved: boolean;
 
   // Style engine per-node state (`docs/design/zenafx-styles.md`)
   flags: HashMap<u32, boolean>;
@@ -237,7 +241,7 @@ export final class LogicalNode {
   var pointerListeners: GrowableArray<PointerListenerReg>;
   var keyListeners: GrowableArray<KeyListenerReg>;
 
-  new(this.id, this.renderId, this.isSlot, this.guestOwned) : mark = '', forcedStates = 0 as u32, parent = 0 as u32, interiorOwner = 0 as u32, scopeOwner = 0 as u32, slotIndex = -1, children = new GrowableArray<u32>(), interior = null, ownBox = defaultBox, layout = defaultLayout, baseStyle = new NodeStyleNothing(), ownCursor = none, focusable = false, editable = false, ownUnselectable = false, semantics = none, a11yStates = 0 as u32, flushedBox = defaultBox, flushedLayout = defaultLayout, activeStyle = new NodeStyleNothing(), resolvedCursor = Cursor.Default, resolvedUnselectable = false, watchedFlags = 0 as u32, flags = new HashMap<u32, boolean>(), numbers = new HashMap<u32, f32>(), attachedSheets = new GrowableArray<AttachedSheet>(), inlineDecls = new GrowableArray<Declaration>(), hasSize = false, measuredWidth = 0.0, measuredHeight = 0.0, hasScroll = false, scrollX = 0.0, scrollY = 0.0, scrollRangeX = 0.0, scrollRangeY = 0.0, ownOrdinary = new HashMap<u32, StyleValue>(), ownDefault = new HashMap<u32, StyleValue>(), effectiveOrdinary = new HashMap<u32, StyleValue>(), effectiveDefault = new HashMap<u32, StyleValue>(), pointerListeners = new GrowableArray<PointerListenerReg>(), keyListeners = new GrowableArray<KeyListenerReg>() {}
+  new(this.id, this.renderId, this.isSlot, this.guestOwned) : mark = '', forcedStates = 0 as u32, parent = 0 as u32, interiorOwner = 0 as u32, scopeOwner = 0 as u32, slotIndex = -1, children = new GrowableArray<u32>(), interior = null, ownBox = defaultBox, layout = defaultLayout, baseStyle = new NodeStyleNothing(), ownCursor = none, focusable = false, editable = false, ownUnselectable = false, semantics = none, a11yStates = 0 as u32, flushedBox = defaultBox, flushedLayout = defaultLayout, activeStyle = new NodeStyleNothing(), resolvedCursor = Cursor.Default, resolvedUnselectable = false, watchedFlags = 0 as u32, styleWatchedFlags = 0 as u32, styleResolved = false, flags = new HashMap<u32, boolean>(), numbers = new HashMap<u32, f32>(), attachedSheets = new GrowableArray<AttachedSheet>(), inlineDecls = new GrowableArray<Declaration>(), hasSize = false, measuredWidth = 0.0, measuredHeight = 0.0, hasScroll = false, scrollX = 0.0, scrollY = 0.0, scrollRangeX = 0.0, scrollRangeY = 0.0, ownOrdinary = new HashMap<u32, StyleValue>(), ownDefault = new HashMap<u32, StyleValue>(), effectiveOrdinary = new HashMap<u32, StyleValue>(), effectiveDefault = new HashMap<u32, StyleValue>(), pointerListeners = new GrowableArray<PointerListenerReg>(), keyListeners = new GrowableArray<KeyListenerReg>() {}
 }
 
 // ============================================================================
@@ -419,6 +423,17 @@ export function isAtOrBeneath(leafId: u32, ancestorId: u32): boolean {
     cur = n.parent;
   }
   return false;
+}
+
+export function addStyleWatchFlag(targetId: u32, bit: u32, ops: GrowableArray<RenderOp>) {
+  if (bit == 0 as u32) {
+    return;
+  }
+  let n = getNode(targetId);
+  if (n != null) {
+    n.styleWatchedFlags = n.styleWatchedFlags | bit;
+  }
+  addWatchFlag(targetId, bit, ops);
 }
 
 export function addWatchFlag(targetId: u32, bit: u32, ops: GrowableArray<RenderOp>) {

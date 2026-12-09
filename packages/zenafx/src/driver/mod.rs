@@ -11,6 +11,7 @@ pub mod devtools;
 pub mod http;
 pub mod png_io;
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -25,11 +26,17 @@ use crate::ui::types::{Command, FrameEvent};
 use zenafx_render::core::RenderNodeInspect;
 use zenafx_render::scene::NodeStyle;
 
-pub use devtools::{FramePerf, format_color, format_node_inspection, format_perf_line, format_scene_snapshot};
+pub use devtools::{
+    CaretSnapshot, FramePerf, FramePerfExtras, LatencyDistribution, PerfHistory, PerfSummary,
+    ScrollSnapshot, SelectionSnapshot, StateSnapshot, current_rss_kb, format_color,
+    format_node_inspection, format_perf_line, format_scene_snapshot,
+};
 pub use png_io::{ScreenshotDiff, compare_painter_to_golden, decode_rgba_png, diff_rgba, encode_rgba_png, painter_to_png};
 
 /// Default settle timeout for headless driver actions.
 pub const DEFAULT_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum number of recent [`FramePerf`] samples kept in [`DriverSession`].
+pub const PERF_HISTORY_CAP: usize = 512;
 
 /// JSON-serializable bounding rectangle.
 #[derive(Copy, Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -286,6 +293,7 @@ pub struct DriverSession {
     started: Instant,
     frame_index: u64,
     last_perf: FramePerf,
+    perf_history: VecDeque<FramePerf>,
     last_commands: Vec<Command>,
 }
 
@@ -373,6 +381,7 @@ impl DriverSession {
             started: Instant::now(),
             frame_index: 0,
             last_perf: FramePerf::default(),
+            perf_history: VecDeque::with_capacity(PERF_HISTORY_CAP),
             last_commands: Vec::new(),
         }
     }
@@ -451,12 +460,19 @@ impl DriverSession {
         };
         let bg = self.scene.background();
         let painter = &mut self.painter;
-        let (raster_us, commands) = self.scene.with_frame(ev, |commands, text| {
-            let raster_us = painter.draw_timed(commands, bg, text);
+        let (raster_us, commands) = self.scene.with_frame_blits(ev, |commands, blits, text| {
+            let raster_us = painter.draw_with_damage_timed(commands, bg, text, &[], blits);
             (raster_us, commands.to_vec())
         });
         self.frame_index += 1;
         let (solves, stats) = self.scene.render_stats();
+        let extras = self.scene.take_frame_extras(
+            self.painter.last_dirty_rects(),
+            self.painter.last_scroll_blits(),
+            self.painter.last_damage_px(),
+            self.painter.last_tile_reallocs(),
+            self.painter.cache_hits(),
+        );
         let perf = FramePerf::from_parts(
             self.frame_index,
             self.width,
@@ -469,9 +485,14 @@ impl DriverSession {
             self.scene.guest_entries(),
             self.scene.writes(),
             self.scene.events_delivered(),
+            extras,
         );
         self.last_commands = commands;
         self.last_perf = perf;
+        if self.perf_history.len() >= PERF_HISTORY_CAP {
+            self.perf_history.pop_front();
+        }
+        self.perf_history.push_back(perf);
         perf
     }
 
@@ -514,8 +535,50 @@ impl DriverSession {
         self.last_perf
     }
 
+    pub fn perf_history(&self) -> PerfHistory {
+        PerfHistory::from_frames(self.perf_history.iter().copied().collect())
+    }
+
+    pub fn reset_perf_history(&mut self) {
+        self.perf_history.clear();
+    }
+
+    pub fn state_snapshot(&self) -> StateSnapshot {
+        self.scene.state_snapshot()
+    }
+
     pub fn last_commands(&self) -> &[Command] {
         &self.last_commands
+    }
+
+    /// Inject a pointer move without running `settle()` (for burst testing).
+    pub fn pointer_move_raw(&mut self, x: f32, y: f32) -> bool {
+        self.scene.pointer(PointerInput::Moved { x, y })
+    }
+
+    /// Inject a pointer button press without running `settle()`.
+    pub fn pointer_down_raw(&mut self, x: f32, y: f32, button: u8) -> bool {
+        self.scene.pointer(PointerInput::Button {
+            x,
+            y,
+            button,
+            down: true,
+        })
+    }
+
+    /// Inject a pointer button release without running `settle()`.
+    pub fn pointer_up_raw(&mut self, x: f32, y: f32, button: u8) -> bool {
+        self.scene.pointer(PointerInput::Button {
+            x,
+            y,
+            button,
+            down: false,
+        })
+    }
+
+    /// Inject a wheel event without running `settle()` (for 120Hz burst testing).
+    pub fn wheel_raw(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
+        self.scene.pointer(PointerInput::Wheel { x, y, dx, dy })
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32) -> Result<FramePerf> {
@@ -684,7 +747,7 @@ impl DriverSession {
             scale: self.scale,
             frame_index: self.frame_index,
             guest_us: 0,
-            style_us: 0,
+            style_us: self.last_perf.style_us(),
             raster_us: self.last_perf.raster_us,
             present_us: 0,
             dirty_rects: self.painter.last_dirty_rects() as u32,

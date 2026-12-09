@@ -44,7 +44,7 @@ pub use platform::{BindingUpdate, PlatformRuntime, TemplateDef, TemplateRef};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -196,6 +196,8 @@ struct SharedHost {
     text: Arc<Mutex<TextEngine>>,
     writes: Arc<AtomicU32>,
     entries: Arc<AtomicU32>,
+    app_gc_heap_bytes: Arc<AtomicU64>,
+    guest_wit_calls_frame: Arc<AtomicU32>,
     wake: Arc<Mutex<Option<Wake>>>,
     listeners: Listeners,
     watchers: style::Watchers,
@@ -212,6 +214,8 @@ impl SharedHost {
             text,
             writes: Arc::new(AtomicU32::new(0)),
             entries: Arc::new(AtomicU32::new(0)),
+            app_gc_heap_bytes: Arc::new(AtomicU64::new(0)),
+            guest_wit_calls_frame: Arc::new(AtomicU32::new(0)),
             wake: Arc::new(Mutex::new(None)),
             listeners: Listeners::default(),
             watchers: style::Watchers::default(),
@@ -240,6 +244,10 @@ impl SharedHost {
             self.listeners.clone(),
             self.watchers.clone(),
             runtime,
+        )
+        .with_perf_counters(
+            self.app_gc_heap_bytes.clone(),
+            self.guest_wit_calls_frame.clone(),
         ))
     }
 }
@@ -537,6 +545,9 @@ pub struct GuestScene {
     text: Arc<Mutex<TextEngine>>,
     writes: Arc<AtomicU32>,
     entries: Arc<AtomicU32>,
+    app_gc_heap_bytes: Arc<AtomicU64>,
+    guest_wit_calls_frame: Arc<AtomicU32>,
+    watcher_updates_frame: AtomicU32,
     background: Color,
     /// Where the window thread hands the input dispatcher what an input leads
     /// to. Dropping it asks the dispatcher thread to stop.
@@ -826,6 +837,9 @@ impl GuestScene {
             text: shared.text,
             writes: shared.writes,
             entries: shared.entries,
+            app_gc_heap_bytes: shared.app_gc_heap_bytes,
+            guest_wit_calls_frame: shared.guest_wit_calls_frame,
+            watcher_updates_frame: AtomicU32::new(0),
             background: Color::rgb(1.0, 1.0, 1.0),
             deliveries: Some(deliveries_tx),
             undelivered,
@@ -978,37 +992,145 @@ impl GuestScene {
         self.core.lock().unwrap().reset_interaction();
     }
 
-    /// Produce the display list for one frame and invoke `f` while holding the
-    /// platform and text-engine locks together (`platform` -> `text`).
-    ///
-    /// Because every guest-driven text update also runs under `self.platform`,
-    /// no background component thread can free a `TextRunId` referenced by
-    /// `commands` before `f` finishes inspecting or rasterizing it.
-    pub fn with_frame<R>(
+    /// Produce the display list and explicit scroll-blit hints for one frame,
+    /// releasing `self.platform` before locking `self.text` for rasterization
+    /// so guest/input threads are not stalled across CPU raster.
+    pub fn with_frame_blits<R>(
         &mut self,
         frame: FrameEvent,
-        f: impl FnOnce(&[Command], &TextEngine) -> R,
+        f: impl FnOnce(&[Command], &[zenafx_render::paint::ScrollBlit], &TextEngine) -> R,
     ) -> R {
         let size = Size {
             width: frame.width as f32,
             height: frame.height as f32,
         };
-        let (result, owed, updates, dismissals) = {
+        let (commands, scroll_blits, owed, updates, dismissals) = {
             let mut rt = self.platform.lock().unwrap();
-            let (commands, owed) = rt.draw_with_owed(size).unwrap_or_else(|e| {
+            let (commands, scroll_blits, owed) = rt.draw_with_owed(size).unwrap_or_else(|e| {
                 log::error!("platform draw failed: {e:?}");
-                (Vec::new(), Vec::new())
+                (Vec::new(), Vec::new(), Vec::new())
             });
             let updates = rt.take_watcher_updates().unwrap_or_default();
             let dismissals = rt.take_overlay_dismissals().unwrap_or_default();
-            let text = self.text.lock().unwrap();
-            let result = f(&commands, &text);
-            (result, owed, updates, dismissals)
+            (commands, scroll_blits, owed, updates, dismissals)
         };
+        let result = {
+            let text = self.text.lock().unwrap();
+            f(&commands, &scroll_blits, &text)
+        };
+        if !updates.is_empty() {
+            self.watcher_updates_frame
+                .fetch_add(updates.len() as u32, Ordering::Relaxed);
+        }
         self.watchers.flush(updates);
         self.watchers.flush_overlays(dismissals);
         self.hand_over(owed);
         result
+    }
+
+    /// Produce the display list for one frame and invoke `f` with the locked
+    /// [`TextEngine`].
+    pub fn with_frame<R>(
+        &mut self,
+        frame: FrameEvent,
+        f: impl FnOnce(&[Command], &TextEngine) -> R,
+    ) -> R {
+        self.with_frame_blits(frame, |commands, _, text| f(commands, text))
+    }
+
+    /// Gather and reset per-frame style, platform, WIT, memory, and damage
+    /// counters into [`crate::driver::FramePerfExtras`].
+    pub fn take_frame_extras(
+        &self,
+        dirty_rects: usize,
+        scroll_blits: usize,
+        damage_px: u64,
+        tile_reallocs: usize,
+        paint_cache_hits: u64,
+    ) -> crate::driver::FramePerfExtras {
+        let (pointer_style_us, draw_style_us, platform_wit, platform_gc, pstats) = {
+            let mut rt = self.platform.lock().unwrap();
+            let p_us = rt.take_pointer_style_us();
+            let d_us = rt.take_draw_style_us();
+            let p_wit = rt.take_wit_calls_frame();
+            let p_gc = rt.platform_gc_heap_bytes();
+            let stats = rt.take_platform_stats();
+            (p_us, d_us, p_wit, p_gc, stats)
+        };
+        let render_ops = self.core.lock().unwrap().take_render_ops_count();
+        let guest_wit = self.guest_wit_calls_frame.swap(0, Ordering::Relaxed);
+        let watcher_updates = self.watcher_updates_frame.swap(0, Ordering::Relaxed);
+        crate::driver::FramePerfExtras {
+            pointer_style_us,
+            draw_style_us,
+            style_nodes_visited: pstats.style_nodes_visited,
+            render_ops,
+            dirty_rects: dirty_rects as u32,
+            scroll_blits: scroll_blits as u32,
+            damage_px,
+            tile_reallocs: tile_reallocs as u32,
+            paint_cache_hits,
+            watcher_updates,
+            wit_calls_frame: platform_wit.saturating_add(guest_wit),
+            platform_gc_heap_bytes: platform_gc,
+            app_gc_heap_bytes: self.app_gc_heap_bytes.load(Ordering::Relaxed),
+            rss_kb: crate::driver::current_rss_kb(),
+        }
+    }
+
+    /// Snapshot live focus/hover/capture/selection/caret/scroll and resource
+    /// counts for `GET /state`.
+    pub fn state_snapshot(&self) -> crate::driver::StateSnapshot {
+        let (platform_gc, pstats) = {
+            let mut rt = self.platform.lock().unwrap();
+            let p_gc = rt.platform_gc_heap_bytes();
+            let stats = rt.take_platform_stats();
+            (p_gc, stats)
+        };
+        let core = self.core.lock().unwrap();
+        let selection = core.active_selection().map(|(node, anchor, focus)| {
+            crate::driver::SelectionSnapshot {
+                node,
+                anchor,
+                focus,
+            }
+        });
+        let carets = core
+            .active_carets()
+            .into_iter()
+            .map(|(node, offset)| crate::driver::CaretSnapshot { node, offset })
+            .collect();
+        let scrolls = core
+            .scrolled_nodes()
+            .into_iter()
+            .map(|(node, scroll_x, scroll_y, reach_x, reach_y)| {
+                crate::driver::ScrollSnapshot {
+                    node,
+                    scroll_x,
+                    scroll_y,
+                    reach_x,
+                    reach_y,
+                }
+            })
+            .collect();
+        crate::driver::StateSnapshot {
+            focused_node: core.focused(),
+            hovered_node: core.hovered(),
+            captured_node: core.captured(),
+            selection,
+            carets,
+            scrolls,
+            render_nodes: core.len() as u32,
+            logical_nodes: pstats.logical_nodes,
+            stylesheets: pstats.stylesheets,
+            listeners: pstats.listeners,
+            watchers: pstats.watchers,
+            svg_cache: core.svg_cache_len() as u32,
+            images: core.images_len() as u32,
+            platform_gc_heap_bytes: platform_gc,
+            app_gc_heap_bytes: self.app_gc_heap_bytes.load(Ordering::Relaxed),
+            rss_kb: crate::driver::current_rss_kb(),
+        }
     }
 
     /// Current host environment facts from [`RenderCore`].
@@ -1181,11 +1303,14 @@ fn run_component(
     }
 
     let entries = state.guest_entries.clone();
+    let app_gc_heap_bytes = state.app_gc_heap_bytes.clone();
     let has_limits = state.store_limits.is_some();
     let mut store = Store::new(engine, state);
     if has_limits {
         store.limiter(|s| s.store_limits.as_mut().unwrap());
     }
+    let _ = zena_runtime::engine::reserve_gc_heap_or(&mut store, 16);
+    app_gc_heap_bytes.store(store.gc_heap_capacity() as u64, Ordering::Relaxed);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1196,6 +1321,7 @@ fn run_component(
             .instantiate_async(&mut store, &component)
             .await
             .map_err(|e| anyhow!("could not instantiate {display}: {e:?}"))?;
+        app_gc_heap_bytes.store(store.gc_heap_capacity() as u64, Ordering::Relaxed);
 
         let app = instance
             .get_export_index(&mut store, None, APP)
@@ -1275,11 +1401,40 @@ async fn deliver(
             }
             let answer = answer.await.unwrap_or_default();
             if answer.capture {
-                let restyled = platform
-                    .lock()
-                    .unwrap()
-                    .capture_listener(call.listener)
-                    .unwrap_or(false);
+                let (restyled, cancel_deliveries) = {
+                    let mut rt = platform.lock().unwrap();
+                    let (restyled, captured) = rt
+                        .capture_listener(call.listener)
+                        .unwrap_or((false, false));
+                    let cancel_deliveries = if !captured {
+                        let target = rt.capture_target(call.listener).ok().flatten();
+                        let pos = rt.core().lock().unwrap().pointer_pos();
+                        rt.route_pointer_with_capture(
+                            crate::ui::events::PointerKind::Cancel,
+                            target,
+                            pos.0,
+                            pos.1,
+                            0,
+                            0,
+                            true,
+                        )
+                        .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    (restyled, cancel_deliveries)
+                };
+                for d in &cancel_deliveries {
+                    for c in &d.calls {
+                        listeners.offer(
+                            c.listener,
+                            Offered {
+                                event: Heard::Pointer(c.event),
+                                answered: None,
+                            },
+                        );
+                    }
+                }
                 if let (true, Some(wake)) = (restyled, wake.lock().unwrap().as_ref()) {
                     wake();
                 }
@@ -1350,14 +1505,18 @@ impl Scene for GuestScene {
         };
         let (commands, owed, updates, dismissals) = {
             let mut rt = self.platform.lock().unwrap();
-            let (commands, owed) = rt.draw_with_owed(size).unwrap_or_else(|e| {
+            let (commands, _, owed) = rt.draw_with_owed(size).unwrap_or_else(|e| {
                 log::error!("platform draw failed: {e:?}");
-                (Vec::new(), Vec::new())
+                (Vec::new(), Vec::new(), Vec::new())
             });
             let updates = rt.take_watcher_updates().unwrap_or_default();
             let dismissals = rt.take_overlay_dismissals().unwrap_or_default();
             (commands, owed, updates, dismissals)
         };
+        if !updates.is_empty() {
+            self.watcher_updates_frame
+                .fetch_add(updates.len() as u32, Ordering::Relaxed);
+        }
         self.watchers.flush(updates);
         self.watchers.flush_overlays(dismissals);
         self.hand_over(owed);
@@ -1366,6 +1525,14 @@ impl Scene for GuestScene {
 
     fn with_frame_text(&mut self, frame: FrameEvent, f: &mut dyn FnMut(&[Command], &TextEngine)) {
         self.with_frame(frame, |commands, text| f(commands, text));
+    }
+
+    fn with_frame_blits_text(
+        &mut self,
+        frame: FrameEvent,
+        f: &mut dyn FnMut(&[Command], &[zenafx_render::paint::ScrollBlit], &TextEngine),
+    ) {
+        self.with_frame_blits(frame, |commands, blits, text| f(commands, blits, text));
     }
 
     fn text(&self) -> Arc<Mutex<TextEngine>> {
@@ -1387,6 +1554,10 @@ impl Scene for GuestScene {
             let dismissals = rt.take_overlay_dismissals().unwrap_or_default();
             (deliveries, restyled, updates, dismissals)
         };
+        if !updates.is_empty() {
+            self.watcher_updates_frame
+                .fetch_add(updates.len() as u32, Ordering::Relaxed);
+        }
         self.watchers.flush(updates);
         self.watchers.flush_overlays(dismissals);
         self.hand_over(deliveries);
@@ -1449,8 +1620,20 @@ impl Scene for GuestScene {
         scale: f32,
         raster_us: u64,
         present_us: u64,
+        dirty_rects: usize,
+        scroll_blits: usize,
+        damage_px: u64,
+        tile_reallocs: usize,
+        paint_cache_hits: u64,
     ) -> Option<crate::driver::FramePerf> {
         let (solves, stats) = self.render_stats();
+        let extras = self.take_frame_extras(
+            dirty_rects,
+            scroll_blits,
+            damage_px,
+            tile_reallocs,
+            paint_cache_hits,
+        );
         Some(crate::driver::FramePerf::from_parts(
             frame_index,
             width,
@@ -1463,6 +1646,7 @@ impl Scene for GuestScene {
             self.guest_entries(),
             self.writes(),
             self.events_delivered(),
+            extras,
         ))
     }
 

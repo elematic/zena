@@ -148,6 +148,7 @@ struct PointerReq {
     y2: Option<f32>,
     steps: Option<u32>,
     button: Option<u8>,
+    settle: Option<bool>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -156,6 +157,48 @@ struct WheelReq {
     y: f32,
     dx: f32,
     dy: f32,
+    settle: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum BatchInputEvent {
+    Move {
+        x: f32,
+        y: f32,
+    },
+    Down {
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        button: u8,
+    },
+    Up {
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        button: u8,
+    },
+    Wheel {
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        dx: f32,
+        #[serde(default)]
+        dy: f32,
+    },
+    Frame,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct InputBatchReq {
+    events: Vec<BatchInputEvent>,
+    /// Whether to run one `frame()` at the end of the batch (default: `true`).
+    #[serde(default)]
+    frame: Option<bool>,
+    /// Whether to run `settle()` instead of a single `frame()` at the end (default: `false`).
+    #[serde(default)]
+    settle: Option<bool>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -211,6 +254,58 @@ fn dispatch(
             ("200 OK", "application/json", bytes, true)
         }
         ("GET", "/metrics") => json_ok(&session.last_perf()),
+        ("GET", "/perf/history") => json_ok(&session.perf_history()),
+        ("POST", "/perf/reset") => {
+            session.reset_perf_history();
+            json_ok(&serde_json::json!({ "ok": true }))
+        }
+        ("GET", "/state") => json_ok(&session.state_snapshot()),
+        ("POST", "/input/batch") => {
+            let req: InputBatchReq = match parse_body(body) {
+                Ok(r) => r,
+                Err(e) => return json_err("400 Bad Request", &e),
+            };
+            let mut frames_run: u32 = 0;
+            for ev in &req.events {
+                match *ev {
+                    BatchInputEvent::Move { x, y } => {
+                        session.pointer_move_raw(x, y);
+                    }
+                    BatchInputEvent::Down { x, y, button } => {
+                        session.pointer_down_raw(x, y, button);
+                    }
+                    BatchInputEvent::Up { x, y, button } => {
+                        session.pointer_up_raw(x, y, button);
+                    }
+                    BatchInputEvent::Wheel { x, y, dx, dy } => {
+                        session.wheel_raw(x, y, dx, dy);
+                    }
+                    BatchInputEvent::Frame => {
+                        session.frame();
+                        frames_run += 1;
+                    }
+                }
+            }
+            let perf = if req.settle.unwrap_or(false) {
+                match session.settle(DEFAULT_SETTLE_TIMEOUT) {
+                    Ok(p) => {
+                        frames_run += 1;
+                        p
+                    }
+                    Err(e) => return json_err("500 Internal Server Error", &e.to_string()),
+                }
+            } else if req.frame.unwrap_or(true) {
+                frames_run += 1;
+                session.frame()
+            } else {
+                session.last_perf()
+            };
+            json_ok(&serde_json::json!({
+                "events": req.events.len(),
+                "frames": frames_run,
+                "perf": perf,
+            }))
+        }
         ("GET", "/snapshot/scene") => {
             let snap = session.scene_snapshot();
             ("200 OK", "text/plain; charset=utf-8", snap.into_bytes(), false)
@@ -269,6 +364,46 @@ fn dispatch(
                 Err(e) => return json_err("400 Bad Request", &e),
             };
             let btn = req.button.unwrap_or(0);
+            let do_settle = req.settle.unwrap_or(true);
+            if !do_settle {
+                match req.action.as_str() {
+                    "move" => {
+                        session.pointer_move_raw(req.x, req.y);
+                        return json_ok(&session.last_perf());
+                    }
+                    "down" => {
+                        session.pointer_down_raw(req.x, req.y, btn);
+                        return json_ok(&session.last_perf());
+                    }
+                    "up" => {
+                        session.pointer_up_raw(req.x, req.y, btn);
+                        return json_ok(&session.last_perf());
+                    }
+                    "click" => {
+                        session.pointer_move_raw(req.x, req.y);
+                        session.pointer_down_raw(req.x, req.y, btn);
+                        session.pointer_up_raw(req.x, req.y, btn);
+                        return json_ok(&session.last_perf());
+                    }
+                    "drag" => {
+                        let x2 = req.x2.unwrap_or(req.x);
+                        let y2 = req.y2.unwrap_or(req.y);
+                        let steps = req.steps.unwrap_or(8).max(1);
+                        session.pointer_move_raw(req.x, req.y);
+                        session.pointer_down_raw(req.x, req.y, btn);
+                        for i in 1..=steps {
+                            let t = (i as f32) / (steps as f32);
+                            session.pointer_move_raw(
+                                req.x + (x2 - req.x) * t,
+                                req.y + (y2 - req.y) * t,
+                            );
+                        }
+                        session.pointer_up_raw(x2, y2, btn);
+                        return json_ok(&session.last_perf());
+                    }
+                    _ => {}
+                }
+            }
             let res = match req.action.as_str() {
                 "move" => session.pointer_move(req.x, req.y),
                 "down" => session.pointer_down(req.x, req.y, btn),
@@ -294,6 +429,10 @@ fn dispatch(
                 Ok(r) => r,
                 Err(e) => return json_err("400 Bad Request", &e),
             };
+            if !req.settle.unwrap_or(true) {
+                session.wheel_raw(req.x, req.y, req.dx, req.dy);
+                return json_ok(&session.last_perf());
+            }
             match session.wheel(req.x, req.y, req.dx, req.dy) {
                 Ok(perf) => json_ok(&perf),
                 Err(e) => json_err("500 Internal Server Error", &e.to_string()),

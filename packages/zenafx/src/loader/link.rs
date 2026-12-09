@@ -13,7 +13,7 @@ use wasmtime_wasi::{FsPerms, WasiCtxBuilder, WasiCtxView, WasiView};
 use zena_runtime::component::ComponentState;
 use zena_runtime::{DirMapping, Grant};
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::devtools::{DevToolsDockMode, DevToolsHost};
@@ -203,6 +203,10 @@ pub struct UiHostState {
     pub watchers: Watchers,
     /// The replies the component holds and has not answered with yet.
     pub replies: Replies,
+    /// Most recently observed Wasmtime GC heap capacity (bytes) of this app store.
+    pub app_gc_heap_bytes: Arc<AtomicU64>,
+    /// Per-frame counter of guest -> host WIT calls.
+    pub wit_calls_frame: Arc<AtomicU32>,
     /// Embedded `zena-runtime` store state backing WASI 0.3 (`cli`, `clocks`,
     /// `filesystem`, `random`) and, when granted, `zena:wasm/*` /
     /// `zena:host/wasm`.
@@ -239,6 +243,8 @@ impl UiHostState {
             listeners: Listeners::default(),
             watchers: Watchers::default(),
             replies: Replies::default(),
+            app_gc_heap_bytes: Arc::new(AtomicU64::new(0)),
+            wit_calls_frame: Arc::new(AtomicU32::new(0)),
             runtime,
         })
     }
@@ -278,8 +284,21 @@ impl UiHostState {
             listeners,
             watchers,
             replies: Replies::default(),
+            app_gc_heap_bytes: Arc::new(AtomicU64::new(0)),
+            wit_calls_frame: Arc::new(AtomicU32::new(0)),
             runtime,
         }
+    }
+
+    /// Attach shared per-frame observability counters.
+    pub fn with_perf_counters(
+        mut self,
+        app_gc_heap_bytes: Arc<AtomicU64>,
+        wit_calls_frame: Arc<AtomicU32>,
+    ) -> Self {
+        self.app_gc_heap_bytes = app_gc_heap_bytes;
+        self.wit_calls_frame = wit_calls_frame;
+        self
     }
 
     /// Attach a [`DevToolsHost`] capability to this host state.
@@ -316,6 +335,7 @@ impl UiHostState {
     /// of listeners whose nodes the write dropped are ended, watcher updates
     /// are delivered, and the window is asked for a frame, if there is a window.
     fn changed(&self) {
+        self.wit_calls_frame.fetch_add(1, Ordering::Relaxed);
         let (ended, updates, dismissals) = {
             let mut rt = self.platform.lock().unwrap();
             let ended = rt.take_ended_listeners().unwrap_or_default();

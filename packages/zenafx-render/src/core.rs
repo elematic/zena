@@ -24,6 +24,7 @@ use wasmtime::component::{ComponentType, Lift, Lower};
 
 use super::events::{KeyEvent, Modifiers, PointerInput};
 use super::layout::{Placed, RetainedLayout, measure_text};
+use super::paint::ScrollBlit;
 use super::scene::{Cursor, NodeStyle, TextSelection};
 use super::text::TextEngine;
 use super::types::{
@@ -36,7 +37,9 @@ use super::types::{
 
 /// Scrollbar thumb geometry and colours, matching `scene.rs`.
 const THUMB_WIDTH: f32 = 6.0;
+const THUMB_ACTIVE_WIDTH: f32 = 8.0;
 const THUMB_INSET: f32 = 3.0;
+const THUMB_HIT_WIDTH: f32 = 12.0;
 const THUMB_DARK: Color = Color {
     r: 0.0,
     g: 0.0,
@@ -163,6 +166,7 @@ pub struct DrawStats {
     pub glyph_runs: u32,
     pub did_solve: bool,
     pub solve_us: u64,
+    pub commit_us: u64,
     pub display_list_us: u64,
 }
 
@@ -565,6 +569,31 @@ struct Press {
     count: u8,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ScrollAxis {
+    Vertical,
+    Horizontal,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct ScrollbarDrag {
+    node: u32,
+    axis: ScrollAxis,
+    /// Offset from the thumb's start (`at`) to the grab point along the track
+    /// in the node's local (unscaled) coordinate space.
+    grab_offset: f32,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct ScrollbarHit {
+    node: u32,
+    axis: ScrollAxis,
+    on_thumb: bool,
+    local_pos: f32,
+    thumb_start: f32,
+    thumb_len: f32,
+}
+
 struct DecodedImage {
     width: u32,
     height: u32,
@@ -669,6 +698,8 @@ pub struct RenderCore {
     hovered: Option<u32>,
     pressed: Option<u32>,
     captured: Option<u32>,
+    scrollbar_drag: Option<ScrollbarDrag>,
+    hovered_scrollbar: Option<(u32, ScrollAxis)>,
     focused: Option<u32>,
     focus_visible: bool,
     last_input_was_pointer: bool,
@@ -702,6 +733,9 @@ pub struct RenderCore {
     next_image_id: u32,
     svg_cache: HashMap<String, Arc<BezPath>>,
     next_overlay_seq: u64,
+    prev_drawn_scrolls: HashMap<u32, (f32, f32)>,
+    last_scroll_blits: Vec<ScrollBlit>,
+    render_ops_since_take: u32,
 }
 
 impl RenderCore {
@@ -739,6 +773,66 @@ impl RenderCore {
 
     pub fn bounds(&self, id: u32) -> Option<Rect> {
         self.rects.get(&id).copied()
+    }
+
+    /// Take explicit scroll-blit hints computed during the most recent `draw()`.
+    pub fn take_scroll_blits(&mut self) -> Vec<ScrollBlit> {
+        std::mem::take(&mut self.last_scroll_blits)
+    }
+
+    /// Inspect the latest scroll-blit hints without consuming them.
+    pub fn last_scroll_blits(&self) -> &[ScrollBlit] {
+        &self.last_scroll_blits
+    }
+
+    /// Number of `RenderOp`s applied since the last call to `take_render_ops_count()`.
+    pub fn take_render_ops_count(&mut self) -> u32 {
+        std::mem::take(&mut self.render_ops_since_take)
+    }
+
+    /// Active selection `(node_id, anchor, focus)` if any.
+    pub fn active_selection(&self) -> Option<(u32, u32, u32)> {
+        let sel = self.selection?;
+        Some((sel.focus.node, sel.anchor.index, sel.focus.index))
+    }
+
+    /// All guest-managed carets `(node_id, byte_offset)` currently set on nodes.
+    pub fn active_carets(&self) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        for (&id, node) in &self.nodes {
+            for c in &node.carets {
+                out.push((id, c.offset));
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// Scroll state `(node_id, scroll_x, scroll_y, reach_x, reach_y)` for all
+    /// currently laid-out scrollable containers with positive scroll reach.
+    pub fn scrolled_nodes(&self) -> Vec<(u32, f32, f32, f32, f32)> {
+        let mut out = Vec::new();
+        for (&id, &reach) in &self.reaches {
+            if reach.width <= 0.0 && reach.height <= 0.0 {
+                continue;
+            }
+            if let Some(node) = self.nodes.get(&id)
+                && (node.own_box.overflow_x == Overflow::Scroll
+                    || node.own_box.overflow_y == Overflow::Scroll)
+            {
+                out.push((id, node.scroll.0, node.scroll.1, reach.width, reach.height));
+            }
+        }
+        out.sort_unstable_by_key(|t| t.0);
+        out
+    }
+
+    pub fn svg_cache_len(&self) -> usize {
+        self.svg_cache.len()
+    }
+
+    pub fn images_len(&self) -> usize {
+        self.images.len()
     }
 
     /// Whether visual state, layout, or cached metrics need a fresh pass.
@@ -795,7 +889,7 @@ impl RenderCore {
         if !self.unsolved && !self.metrics_dirty && !scale_changed {
             return false;
         }
-        let _ = self.solve_and_commit_layers(available, text);
+        let _ = self.solve_and_commit_layers(available, text, false);
         true
     }
 
@@ -1052,6 +1146,8 @@ impl RenderCore {
         self.hovered = None;
         self.pressed = None;
         self.captured = None;
+        self.scrollbar_drag = None;
+        self.hovered_scrollbar = None;
         self.focused = None;
         self.selection = None;
         self.selecting = None;
@@ -1060,6 +1156,8 @@ impl RenderCore {
         self.inspect = InspectOverlayState::default();
         self.pending_events.clear();
         self.draw_hover = None;
+        self.prev_drawn_scrolls.clear();
+        self.last_scroll_blits.clear();
         self.solves = 0;
         self.dirty = true;
     }
@@ -1082,6 +1180,7 @@ impl RenderCore {
 
     /// Apply a batch of flat render-tree mutations in order.
     pub fn apply(&mut self, ops: &[RenderOp], text: &mut TextEngine) {
+        self.render_ops_since_take = self.render_ops_since_take.saturating_add(ops.len() as u32);
         for op in ops {
             self.apply_one(op, text);
         }
@@ -1792,8 +1891,14 @@ impl RenderCore {
         if self.captured == Some(gone) {
             self.captured = None;
         }
+        if self.scrollbar_drag.is_some_and(|d| d.node == gone) {
+            self.scrollbar_drag = None;
+        }
+        if self.hovered_scrollbar.is_some_and(|(n, _)| n == gone) {
+            self.hovered_scrollbar = None;
+        }
         if self.focused == Some(gone) {
-            self.set_focus_state(None, false);
+            self.set_focus_state(None, false, false);
         }
         if self
             .selection
@@ -1912,6 +2017,9 @@ impl RenderCore {
         text: &mut TextEngine,
         size_changes: &mut Vec<NodeSize>,
         scroll_changes: &mut Vec<NodeScroll>,
+        next_drawn_scrolls: &mut Option<HashMap<u32, (f32, f32)>>,
+        scroll_blits: &mut Vec<ScrollBlit>,
+        can_blit: bool,
     ) -> (
         Vec<Rect>,
         Vec<Rect>,
@@ -1919,6 +2027,7 @@ impl RenderCore {
         Vec<f32>,
         Vec<ScaleTransform>,
     ) {
+        let scale = text.scale().max(0.25);
         let mut parent_of = vec![usize::MAX; order.len()];
         for (idx, children) in children_of.iter().enumerate() {
             for child in children {
@@ -2000,7 +2109,14 @@ impl RenderCore {
             let node_xf = parent_xf.compose_local(rect.x, rect.y, node.own_box.scale);
             let visual_rect = node_xf.map_rect(rect);
 
-            let inner_shift = (shift.0 + node.scroll.0, shift.1 + node.scroll.1);
+            // Quantize painted scroll shift to physical pixels so fractional
+            // HiDPI trackpad deltas (e.g. `.5` at 2x Retina) align with exact
+            // integer physical-pixel shifts for crisp text and scroll-blitting.
+            let eff_scroll = (
+                (node.scroll.0 * scale).round() / scale,
+                (node.scroll.1 * scale).round() / scale,
+            );
+            let inner_shift = (shift.0 + eff_scroll.0, shift.1 + eff_scroll.1);
             let (bw, inner_radii) = match &node.style {
                 NodeStyle::Fill(style) => {
                     let widths = style.effective_border_widths();
@@ -2027,6 +2143,29 @@ impl RenderCore {
                 radii: inner_radii,
             });
             let inner_clip = cut_clip(clip, visual_inside, expects_more || spills);
+            if let Some(drawn_scrolls) = next_drawn_scrolls.as_mut()
+                && (over_x == Overflow::Scroll || over_y == Overflow::Scroll)
+            {
+                drawn_scrolls.insert(id, eff_scroll);
+                if can_blit
+                    && node_xf.is_identity()
+                    && over_y == Overflow::Scroll
+                    && reach.height > 0.0
+                    && let Some(&(prev_ex, prev_ey)) = self.prev_drawn_scrolls.get(&id)
+                    && (eff_scroll.0 - prev_ex).abs() < 1e-4
+                    && (eff_scroll.1 - prev_ey).abs() > 1e-4
+                    && let Some(ic) = inner_clip
+                    && ic.radii.is_zero()
+                    && ic.rect.width >= 16.0
+                    && ic.rect.height >= 16.0
+                {
+                    scroll_blits.push(ScrollBlit {
+                        clip: ic.rect,
+                        dx: 0.0,
+                        dy: prev_ey - eff_scroll.1,
+                    });
+                }
+            }
             passed_down.push((inner_shift, inner_clip, effective_opacity, node_xf));
             design_rects.push(rect);
             visual_rects.push(visual_rect);
@@ -2244,7 +2383,12 @@ impl RenderCore {
                         .find(|(text_node, ..)| *text_node == id)
                         .map(|(_, from, to, caret)| (*from, *to, *caret))
                         .filter(|_| !node.editable || self.is_at_or_beneath(id, self.focused));
-                    if let Some((from, to, _)) = sel {
+                    // Guest-managed editors that paint their own `carets` also paint
+                    // their own selection via `decorations`; keep `self.selection` in
+                    // sync for clipboard/inspect without double-painting the host wash.
+                    if let Some((from, to, _)) = sel
+                        && !(node.editable && !node.carets.is_empty())
+                    {
                         let covered = text.selection(run, from, to);
                         drawn.extend(
                             covered
@@ -2352,36 +2496,64 @@ impl RenderCore {
             let reach = placed[idx].reach;
             let across = node.own_box.overflow_x == Overflow::Scroll && reach.width > 0.0;
             let down = node.own_box.overflow_y == Overflow::Scroll && reach.height > 0.0;
-            let mut thumbs = Vec::new();
+            let mut thumbs: Vec<(Rect, f32, Color)> = Vec::new();
+            let base_thumb_color = self.scrollbar_thumb_color(id);
+            let thumb_visual = |axis: ScrollAxis| -> (f32, Color) {
+                let active = self
+                    .scrollbar_drag
+                    .is_some_and(|d| d.node == id && d.axis == axis);
+                let hovered = self.hovered_scrollbar == Some((id, axis));
+                let width = if active || hovered {
+                    THUMB_ACTIVE_WIDTH
+                } else {
+                    THUMB_WIDTH
+                };
+                let mut color = base_thumb_color;
+                if active {
+                    color.a = (color.a * 2.0).min(0.80);
+                } else if hovered {
+                    color.a = (color.a * 1.65).min(0.68);
+                }
+                (width, color)
+            };
             if down {
                 let (at, length) = thumb(rect.height, reach.height, node.scroll.1);
-                thumbs.push(Rect {
-                    x: rect.x + rect.width - THUMB_INSET - THUMB_WIDTH,
-                    y: rect.y + at,
-                    width: THUMB_WIDTH,
-                    height: length,
-                });
+                let (w, color) = thumb_visual(ScrollAxis::Vertical);
+                thumbs.push((
+                    Rect {
+                        x: rect.x + rect.width - THUMB_INSET - w,
+                        y: rect.y + at,
+                        width: w,
+                        height: length,
+                    },
+                    w / 2.0,
+                    color,
+                ));
             }
             if across {
                 let (at, length) = thumb(rect.width, reach.width, node.scroll.0);
-                thumbs.push(Rect {
-                    x: rect.x + at,
-                    y: rect.y + rect.height - THUMB_INSET - THUMB_WIDTH,
-                    width: length,
-                    height: THUMB_WIDTH,
-                });
+                let (w, color) = thumb_visual(ScrollAxis::Horizontal);
+                thumbs.push((
+                    Rect {
+                        x: rect.x + at,
+                        y: rect.y + rect.height - THUMB_INSET - w,
+                        width: length,
+                        height: w,
+                    },
+                    w / 2.0,
+                    color,
+                ));
             }
             if thumbs.is_empty() {
                 continue;
             }
-            let thumb_color = self.scrollbar_thumb_color(id);
             if let Some(c) = clip {
                 commands.push(Command::PushClip(c));
             }
             if !xf.is_identity() {
                 commands.push(Command::PushTransform(xf));
             }
-            commands.extend(thumbs.into_iter().map(|bounds| {
+            commands.extend(thumbs.into_iter().map(|(bounds, corner_radius, thumb_color)| {
                 Command::Quad(Quad {
                     bounds,
                     background: Some(thumb_color),
@@ -2389,7 +2561,7 @@ impl RenderCore {
                     border_colors: None,
                     border_width: 0.0,
                     border_widths: None,
-                    corner_radius: THUMB_WIDTH / 2.0,
+                    corner_radius,
                     corner_radii: None,
                     opacity,
                     shadow: None,
@@ -2409,7 +2581,8 @@ impl RenderCore {
         &mut self,
         available: Size,
         text: &mut TextEngine,
-    ) -> (Vec<LayerRender>, bool, u64) {
+        record_scroll_blits: bool,
+    ) -> (Vec<LayerRender>, bool, u64, u64) {
         self.last_available = Some(available);
         let has_root = self.root.is_some_and(|r| self.nodes.contains_key(&r));
         let overlays = self.sorted_overlays();
@@ -2422,13 +2595,20 @@ impl RenderCore {
             self.flow_span_rects.clear();
             self.painted.clear();
             self.painted_layers.clear();
+            if record_scroll_blits {
+                self.prev_drawn_scrolls.clear();
+                self.last_scroll_blits.clear();
+            }
             self.unsolved = false;
             self.metrics_dirty = false;
-            return (Vec::new(), false, 0);
+            return (Vec::new(), false, 0, 0);
         }
 
         let mut size_changes: Vec<NodeSize> = Vec::new();
         let mut scroll_changes: Vec<NodeScroll> = Vec::new();
+        let mut next_drawn_scrolls: Option<HashMap<u32, (f32, f32)>> =
+            record_scroll_blits.then(HashMap::new);
+        let mut scroll_blits: Vec<ScrollBlit> = Vec::new();
         self.rects.clear();
         self.design_rects.clear();
         self.transforms.clear();
@@ -2444,6 +2624,7 @@ impl RenderCore {
         let mut layer_renders: Vec<LayerRender> = Vec::new();
         let mut did_solve = false;
         let mut solve_us: u64 = 0;
+        let mut commit_us: u64 = 0;
 
         if has_root {
             let root = self.root.expect("checked above");
@@ -2501,6 +2682,7 @@ impl RenderCore {
                 self.bring_caret_into_sight(&placed, &position_of, text);
             }
 
+            let commit_start = now_us();
             let (rects, visual_rects, clips, opacities, transforms) = self.commit_layer(
                 &order,
                 &children_of,
@@ -2509,7 +2691,11 @@ impl RenderCore {
                 text,
                 &mut size_changes,
                 &mut scroll_changes,
+                &mut next_drawn_scrolls,
+                &mut scroll_blits,
+                record_scroll_blits && !did_solve,
             );
+            commit_us = commit_us.saturating_add(now_us().saturating_sub(commit_start));
             self.painted.extend_from_slice(&order);
             self.painted_layers.push(PaintedLayer {
                 overlay_id: None,
@@ -2607,6 +2793,7 @@ impl RenderCore {
                     p.rect.y += dy;
                 }
             }
+            let commit_start = now_us();
             let (rects, visual_rects, clips, opacities, transforms) = self.commit_layer(
                 &order,
                 &children_of,
@@ -2615,7 +2802,11 @@ impl RenderCore {
                 text,
                 &mut size_changes,
                 &mut scroll_changes,
+                &mut next_drawn_scrolls,
+                &mut scroll_blits,
+                false,
             );
+            commit_us = commit_us.saturating_add(now_us().saturating_sub(commit_start));
             self.painted.extend_from_slice(&order);
             self.painted_layers.push(PaintedLayer {
                 overlay_id: Some(ov_id),
@@ -2635,6 +2826,11 @@ impl RenderCore {
             });
         }
 
+        if let Some(drawn_scrolls) = next_drawn_scrolls {
+            self.prev_drawn_scrolls = drawn_scrolls;
+            self.last_scroll_blits = if did_solve { Vec::new() } else { scroll_blits };
+        }
+
         if !size_changes.is_empty() {
             self.pending_events
                 .push(CoreEvent::SizesChanged(size_changes));
@@ -2646,7 +2842,7 @@ impl RenderCore {
 
         self.unsolved = false;
         self.metrics_dirty = false;
-        (layer_renders, did_solve, solve_us)
+        (layer_renders, did_solve, solve_us, commit_us)
     }
 
     /// Solve layout at `available` and return the display list.
@@ -2659,7 +2855,8 @@ impl RenderCore {
             text.release_run(run_id);
         }
 
-        let (layer_renders, did_solve, solve_us) = self.solve_and_commit_layers(available, text);
+        let (layer_renders, did_solve, solve_us, commit_us) =
+            self.solve_and_commit_layers(available, text, true);
         if layer_renders.is_empty() {
             self.dirty = false;
             return Vec::new();
@@ -2730,6 +2927,7 @@ impl RenderCore {
             glyph_runs,
             did_solve,
             solve_us,
+            commit_us,
             display_list_us: now_us().saturating_sub(list_start),
         };
 
@@ -2757,12 +2955,33 @@ impl RenderCore {
             PointerInput::Moved { x, y } => {
                 self.pointer = (x, y);
                 self.inside = true;
-                let target = self.captured.or_else(|| self.hit(x, y));
-                self.set_hover(target);
-                if self.select_with_at(input, text, 0) {
-                    needs_redraw = true;
+                if let Some(drag) = self.scrollbar_drag {
+                    if self.apply_scrollbar_drag(drag, x, y) {
+                        needs_redraw = true;
+                    }
+                    None
+                } else {
+                    let next_sb = if self.captured.is_none() && self.selecting.is_none() {
+                        self.hit_scrollbar(x, y).map(|h| (h.node, h.axis))
+                    } else {
+                        None
+                    };
+                    if self.hovered_scrollbar != next_sb {
+                        self.hovered_scrollbar = next_sb;
+                        self.dirty = true;
+                        needs_redraw = true;
+                    }
+                    let target = if next_sb.is_some() {
+                        None
+                    } else {
+                        self.captured.or_else(|| self.hit(x, y))
+                    };
+                    self.set_hover(target);
+                    if self.select_with_at(input, text, 0) {
+                        needs_redraw = true;
+                    }
+                    target
                 }
-                target
             }
             PointerInput::Button {
                 x,
@@ -2775,32 +2994,64 @@ impl RenderCore {
                 if down {
                     self.dismiss_overlays_outside(x, y);
                 }
-                let target = self.captured.or_else(|| self.hit(x, y));
-                self.set_hover(target);
-                if down {
-                    click_count = self.count_press(x, y, now_ms);
-                }
-                if button == 0 {
-                    if down {
-                        self.last_input_was_pointer = true;
-                        self.set_press(target);
-                        let focus_target = self.nearest_focusable(target);
-                        let editable =
-                            focus_target.is_some_and(|f| self.editable_in(f).is_some());
-                        self.set_focus_state(focus_target, editable);
+                if button == 0 && down && self.captured.is_none()
+                    && let Some(hit) = self.hit_scrollbar(x, y)
+                {
+                    self.last_input_was_pointer = true;
+                    self.hovered_scrollbar = Some((hit.node, hit.axis));
+                    self.set_hover(None);
+                    let drag = if hit.on_thumb {
+                        ScrollbarDrag {
+                            node: hit.node,
+                            axis: hit.axis,
+                            grab_offset: hit.local_pos - hit.thumb_start,
+                        }
                     } else {
-                        self.set_press(None);
-                        if self.captured.is_some() {
-                            self.captured = None;
-                            let under = self.hit(x, y);
-                            self.set_hover(under);
+                        let d = ScrollbarDrag {
+                            node: hit.node,
+                            axis: hit.axis,
+                            grab_offset: hit.thumb_len * 0.5,
+                        };
+                        self.apply_scrollbar_drag(d, x, y);
+                        d
+                    };
+                    self.scrollbar_drag = Some(drag);
+                    self.dirty = true;
+                    needs_redraw = true;
+                    None
+                } else if button == 0 && !down && self.scrollbar_drag.take().is_some() {
+                    self.hovered_scrollbar = self.hit_scrollbar(x, y).map(|h| (h.node, h.axis));
+                    self.dirty = true;
+                    needs_redraw = true;
+                    None
+                } else {
+                    let target = self.captured.or_else(|| self.hit(x, y));
+                    self.set_hover(target);
+                    if down {
+                        click_count = self.count_press(x, y, now_ms);
+                    }
+                    if button == 0 {
+                        if down {
+                            self.last_input_was_pointer = true;
+                            self.set_press(target);
+                            let focus_target = self.nearest_focusable(target);
+                            let editable =
+                                focus_target.is_some_and(|f| self.editable_in(f).is_some());
+                            self.set_focus_state(focus_target, editable, true);
+                        } else {
+                            self.set_press(None);
+                            if self.captured.is_some() {
+                                self.captured = None;
+                                let under = self.hit(x, y);
+                                self.set_hover(under);
+                            }
+                        }
+                        if self.select_with_at(input, text, click_count) {
+                            needs_redraw = true;
                         }
                     }
-                    if self.select_with_at(input, text, click_count) {
-                        needs_redraw = true;
-                    }
+                    target
                 }
-                target
             }
             PointerInput::Wheel { x, y, dx, dy } => {
                 self.pointer = (x, y);
@@ -2818,6 +3069,10 @@ impl RenderCore {
             }
             PointerInput::Left => {
                 self.inside = false;
+                if self.scrollbar_drag.is_none() && self.hovered_scrollbar.take().is_some() {
+                    self.dirty = true;
+                    needs_redraw = true;
+                }
                 if self.captured.is_none() {
                     self.set_hover(None);
                 }
@@ -2825,6 +3080,10 @@ impl RenderCore {
             }
             PointerInput::Cancel => {
                 let target = self.captured.or(self.pressed);
+                if self.scrollbar_drag.take().is_some() || self.hovered_scrollbar.take().is_some() {
+                    self.dirty = true;
+                    needs_redraw = true;
+                }
                 self.set_press(None);
                 self.captured = None;
                 self.cancel_selecting();
@@ -2849,12 +3108,20 @@ impl RenderCore {
         }
     }
 
-    pub fn capture_pointer(&mut self, id: Option<u32>) {
-        self.captured = id.filter(|i| self.nodes.contains_key(i));
+    pub fn capture_pointer(&mut self, id: Option<u32>) -> bool {
+        let valid = id.filter(|i| self.nodes.contains_key(i));
+        if valid.is_some() && self.pressed.is_none() {
+            // The pointer button was already released before the async
+            // listener replied `Answer::Capture`; reject capture so it cannot
+            // stick indefinitely.
+            return false;
+        }
+        self.captured = valid;
         if let Some(cap) = self.captured {
             self.set_hover(Some(cap));
             self.cancel_selecting();
         }
+        self.captured.is_some()
     }
 
     pub fn focus_visible(&self) -> bool {
@@ -2865,7 +3132,7 @@ impl RenderCore {
         let valid = id.filter(|i| self.nodes.get(i).is_some_and(|n| n.focusable));
         let editable = valid.is_some_and(|f| self.editable_in(f).is_some());
         let visible = valid.is_some() && (!self.last_input_was_pointer || editable);
-        self.set_focus_state(valid, visible);
+        self.set_focus_state(valid, visible, false);
         self.take_events()
     }
 
@@ -2887,7 +3154,7 @@ impl RenderCore {
             None if backwards => order[order.len() - 1],
             None => order[0],
         };
-        self.set_focus_state(Some(next), true);
+        self.set_focus_state(Some(next), true, false);
         self.take_events()
     }
 
@@ -2932,7 +3199,7 @@ impl RenderCore {
             ) && self.focused.is_some()
                 && !self.focus_visible
             {
-                self.set_focus_state(self.focused, true);
+                self.set_focus_state(self.focused, true, false);
             }
         }
         if key.down && key.key == "Escape" {
@@ -3059,6 +3326,9 @@ impl RenderCore {
     }
 
     pub fn cursor(&self) -> Cursor {
+        if self.scrollbar_drag.is_some() || self.hovered_scrollbar.is_some() {
+            return Cursor::Default;
+        }
         let mut current = self.captured.or(self.hovered);
         while let Some(id) = current {
             let Some(node) = self.nodes.get(&id) else {
@@ -3108,9 +3378,17 @@ impl RenderCore {
             },
         };
         let editable = node.editable;
+        let has_custom_carets = !node.carets.is_empty();
+        // Guest explicitly took ownership of the selection; clear any pending
+        // pointer-selection backup so a subsequent `capture_pointer()` does
+        // not revert this selection.
+        self.selecting = None;
+        self.selected_before = None;
         let changed = self.set_selection(Some(next));
         if editable {
-            self.reveal = true;
+            if !has_custom_carets {
+                self.reveal = true;
+            }
             self.dirty = true;
         }
         changed
@@ -3192,6 +3470,7 @@ impl RenderCore {
 
     pub fn cancel_selecting(&mut self) {
         self.selecting = None;
+        self.reveal = false;
         if let Some(before) = self.selected_before.take() {
             self.set_selection(before);
         }
@@ -3247,6 +3526,144 @@ impl RenderCore {
         None
     }
 
+    fn hit_scrollbar_in_nodes(&self, nodes: &[u32], x: f32, y: f32) -> Option<ScrollbarHit> {
+        for &id in nodes.iter().rev() {
+            let Some(&vrect) = self.rects.get(&id) else {
+                continue;
+            };
+            if !point_in_rect(vrect, x, y) {
+                continue;
+            }
+            if let Some(Some(clip)) = self.clips.get(&id)
+                && !point_in_rect(*clip, x, y)
+            {
+                continue;
+            }
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
+            let Some(&reach) = self.reaches.get(&id) else {
+                continue;
+            };
+            let Some(&drect) = self.design_rects.get(&id) else {
+                continue;
+            };
+            let xf = self.transforms.get(&id).copied().unwrap_or_default();
+            let (dx, dy) = xf.inv_point(x, y);
+            if node.own_box.overflow_y == Overflow::Scroll && reach.height > 0.0 {
+                let hit_w = THUMB_HIT_WIDTH.min(drect.width);
+                if dx >= drect.x + drect.width - hit_w
+                    && dx <= drect.x + drect.width
+                    && dy >= drect.y
+                    && dy <= drect.y + drect.height
+                {
+                    let (at, length) = thumb(drect.height, reach.height, node.scroll.1);
+                    let local_pos = dy - drect.y;
+                    let on_thumb = local_pos >= at && local_pos <= at + length;
+                    return Some(ScrollbarHit {
+                        node: id,
+                        axis: ScrollAxis::Vertical,
+                        on_thumb,
+                        local_pos,
+                        thumb_start: at,
+                        thumb_len: length,
+                    });
+                }
+            }
+            if node.own_box.overflow_x == Overflow::Scroll && reach.width > 0.0 {
+                let hit_h = THUMB_HIT_WIDTH.min(drect.height);
+                if dy >= drect.y + drect.height - hit_h
+                    && dy <= drect.y + drect.height
+                    && dx >= drect.x
+                    && dx <= drect.x + drect.width
+                {
+                    let (at, length) = thumb(drect.width, reach.width, node.scroll.0);
+                    let local_pos = dx - drect.x;
+                    let on_thumb = local_pos >= at && local_pos <= at + length;
+                    return Some(ScrollbarHit {
+                        node: id,
+                        axis: ScrollAxis::Horizontal,
+                        on_thumb,
+                        local_pos,
+                        thumb_start: at,
+                        thumb_len: length,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn hit_scrollbar(&self, x: f32, y: f32) -> Option<ScrollbarHit> {
+        if self.painted_layers.is_empty() {
+            return self.hit_scrollbar_in_nodes(&self.painted, x, y);
+        }
+        for layer in self.painted_layers.iter().rev() {
+            if let Some(hit) = self.hit_scrollbar_in_nodes(&layer.nodes, x, y) {
+                return Some(hit);
+            }
+            if layer.modal || (layer.overlay_id.is_some() && self.layer_hits(layer, x, y).is_some())
+            {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn apply_scrollbar_drag(&mut self, drag: ScrollbarDrag, x: f32, y: f32) -> bool {
+        let Some(&drect) = self.design_rects.get(&drag.node) else {
+            return false;
+        };
+        let Some(&reach) = self.reaches.get(&drag.node) else {
+            return false;
+        };
+        let xf = self.transforms.get(&drag.node).copied().unwrap_or_default();
+        let (dx, dy) = xf.inv_point(x, y);
+        let (extent, r, local_pos) = match drag.axis {
+            ScrollAxis::Vertical => (drect.height, reach.height, dy - drect.y),
+            ScrollAxis::Horizontal => (drect.width, reach.width, dx - drect.x),
+        };
+        if r <= 0.0 || extent <= 0.0 {
+            return false;
+        }
+        let track = (extent - 2.0 * THUMB_INSET).max(0.0);
+        let (_, length) = thumb(extent, r, 0.0);
+        let travel = (track - length).max(0.0);
+        let next = if travel > 0.0 {
+            ((local_pos - drag.grab_offset - THUMB_INSET) / travel).clamp(0.0, 1.0) * r
+        } else {
+            0.0
+        };
+        let Some(node) = self.nodes.get_mut(&drag.node) else {
+            return false;
+        };
+        let (nx, ny) = match drag.axis {
+            ScrollAxis::Vertical => (node.scroll.0, within(next, reach.height, Overflow::Scroll)),
+            ScrollAxis::Horizontal => (within(next, reach.width, Overflow::Scroll), node.scroll.1),
+        };
+        if (nx, ny) == node.scroll {
+            return false;
+        }
+        node.scroll = (nx, ny);
+        self.metrics_dirty = true;
+        self.dirty = true;
+        if node.watched.contains(WatchFlags::SCROLL) {
+            let sc = (nx, ny, reach.width, reach.height);
+            if node.last_scroll != Some(sc) {
+                node.last_scroll = Some(sc);
+                self.pending_events
+                    .push(CoreEvent::ScrollChanged(vec![NodeScroll {
+                        id: drag.node,
+                        scroll_x: nx,
+                        scroll_y: ny,
+                        reach_x: reach.width,
+                        reach_y: reach.height,
+                    }]));
+            }
+        }
+        true
+    }
+
     pub fn hit(&self, x: f32, y: f32) -> Option<u32> {
         if self.painted_layers.is_empty() {
             for &id in self.painted.iter().rev() {
@@ -3298,7 +3715,7 @@ impl RenderCore {
         }
     }
 
-    fn set_focus_state(&mut self, next: Option<u32>, visible: bool) {
+    fn set_focus_state(&mut self, next: Option<u32>, visible: bool, from_pointer: bool) {
         let next_vis = next.is_some() && visible;
         if self.focused == next && self.focus_visible == next_vis {
             return;
@@ -3312,9 +3729,12 @@ impl RenderCore {
                 self.reveal_focus = true;
                 self.dirty = true;
             }
-            // Focusing a field whose selection is elsewhere moves the caret to the
-            // end of its editable text.
-            if let Some(f) = next
+            // Focusing a field via keyboard or programmatic focus moves the
+            // caret to the end of its editable text. Pointer focus skips this
+            // because `select_with_at` / guest `onPointerDown` places the caret
+            // at the click point.
+            if !from_pointer
+                && let Some(f) = next
                 && let Some(field) = self.editable_in(f)
                 && self.selection.is_none_or(|s| s.focus.node != field)
             {
@@ -7125,5 +7545,251 @@ mod tests {
             "line 3 caret ({end_caret:?}) must sit below line 1 ({start_caret:?})"
         );
         assert!(!core.text_range_rects(1, 0, multi.len() as u32, &mut text).is_empty());
+    }
+
+    #[test]
+    fn pointer_focus_and_capture_do_not_jump_editable_to_eof() {
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        let mut outer = box_def(Length::Px(200.0), Length::Px(80.0), Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 });
+        outer.focusable = true;
+
+        let mut scroll = box_def(Length::Px(200.0), Length::Px(80.0), Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 });
+        scroll.own_box.overflow_y = Overflow::Scroll;
+        scroll.watched = WatchFlags::SCROLL;
+
+        let body: String = (1..=30)
+            .map(|i| format!("Line {i:02} editable markdown text"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut editable = text_def(&body);
+        editable.editable = true;
+        editable.own_box.width = Length::Px(180.0);
+
+        core.apply(
+            &[
+                create(1, outer),
+                create(2, scroll),
+                create(3, editable),
+                RenderOp::SetChildren(ChildrenOp {
+                    parent: 1,
+                    children: vec![2],
+                }),
+                RenderOp::SetChildren(ChildrenOp {
+                    parent: 2,
+                    children: vec![3],
+                }),
+                RenderOp::SetRoot(Some(1)),
+            ],
+            &mut text,
+        );
+        let avail = Size {
+            width: 200.0,
+            height: 80.0,
+        };
+        let _ = core.draw(avail, &mut text);
+        assert!(core.reaches[&2].height > 100.0, "text should overflow scroll box");
+
+        // Click near line 1 while unfocused, then simulate async guest `Answer::Capture`.
+        let _ = core.pointer(
+            PointerInput::Button {
+                x: 20.0,
+                y: 10.0,
+                button: 0,
+                down: true,
+            },
+            &text,
+        );
+        assert!(core.capture_pointer(Some(2)));
+        let _ = core.draw(avail, &mut text);
+        assert_eq!(
+            core.nodes[&2].scroll.1, 0.0,
+            "pointer press + capture must not jump scroll to EOF"
+        );
+        assert!(
+            core.selection_in(3)
+                .is_none_or(|s| s.focus < body.len() as u32),
+            "host selection must not jump to EOF"
+        );
+
+        // Release mouse button, then verify late `capture_pointer` is rejected.
+        let _ = core.pointer(
+            PointerInput::Button {
+                x: 20.0,
+                y: 10.0,
+                button: 0,
+                down: false,
+            },
+            &text,
+        );
+        assert_eq!(core.captured(), None);
+        assert!(
+            !core.capture_pointer(Some(2)),
+            "capture_pointer must reject capture after mouse button is already up"
+        );
+        assert_eq!(core.captured(), None);
+    }
+
+    #[test]
+    fn guest_select_is_preserved_across_capture_pointer() {
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        let mut outer = box_def(Length::Px(200.0), Length::Px(80.0), Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 });
+        outer.focusable = true;
+
+        let mut editable = text_def("Hello world from ZenaFX");
+        editable.editable = true;
+
+        core.apply(
+            &[
+                create(1, outer),
+                create(2, editable),
+                RenderOp::SetChildren(ChildrenOp {
+                    parent: 1,
+                    children: vec![2],
+                }),
+                RenderOp::SetRoot(Some(1)),
+            ],
+            &mut text,
+        );
+        let _ = core.draw(
+            Size {
+                width: 200.0,
+                height: 80.0,
+            },
+            &mut text,
+        );
+        let _ = core.pointer(
+            PointerInput::Button {
+                x: 20.0,
+                y: 10.0,
+                button: 0,
+                down: true,
+            },
+            &text,
+        );
+        assert!(core.select(2, TextSelection { anchor: 6, focus: 11 }));
+        assert!(core.capture_pointer(Some(1)));
+        assert_eq!(
+            core.selection_in(2),
+            Some(TextSelection { anchor: 6, focus: 11 })
+        );
+    }
+
+    #[test]
+    fn scrollbar_thumb_drag_and_track_click_scroll_without_selecting_text() {
+        let mut core = RenderCore::new();
+        let mut text = TextEngine::new();
+        let mut scroll = box_def(Length::Px(200.0), Length::Px(100.0), Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 });
+        scroll.own_box.overflow_y = Overflow::Scroll;
+        scroll.cursor = Cursor::Text;
+        scroll.watched = WatchFlags::SCROLL;
+
+        let body: String = (1..=30)
+            .map(|i| format!("Row {i:02} selectable preview content"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut content = text_def(&body);
+        content.own_box.width = Length::Px(180.0);
+
+        core.apply(
+            &[
+                create(1, scroll),
+                create(2, content),
+                RenderOp::SetChildren(ChildrenOp {
+                    parent: 1,
+                    children: vec![2],
+                }),
+                RenderOp::SetRoot(Some(1)),
+            ],
+            &mut text,
+        );
+        let avail = Size {
+            width: 200.0,
+            height: 100.0,
+        };
+        let _ = core.draw(avail, &mut text);
+        let _ = core.take_events();
+        let reach_y = core.reaches[&1].height;
+        assert!(reach_y > 100.0);
+
+        // Hover over the vertical scrollbar strip on the right edge (x = 195).
+        let mv = core.pointer(PointerInput::Moved { x: 195.0, y: 12.0 }, &text);
+        assert!(mv.needs_redraw);
+        assert_eq!(mv.target, None);
+        assert_eq!(core.cursor(), Cursor::Default);
+
+        // Press on thumb near top and drag downward.
+        let down = core.pointer(
+            PointerInput::Button {
+                x: 195.0,
+                y: 12.0,
+                button: 0,
+                down: true,
+            },
+            &text,
+        );
+        assert!(down.needs_redraw);
+        assert_eq!(down.target, None);
+
+        let drag = core.pointer(PointerInput::Moved { x: 195.0, y: 70.0 }, &text);
+        assert!(drag.needs_redraw);
+        assert_eq!(drag.target, None);
+        let after_drag = core.nodes[&1].scroll.1;
+        assert!(
+            after_drag > 50.0,
+            "thumb drag should scroll container, got {after_drag}"
+        );
+        assert!(
+            drag.events
+                .iter()
+                .any(|e| matches!(e, CoreEvent::ScrollChanged(_))),
+            "scrollbar drag should emit CoreEvent::ScrollChanged"
+        );
+        assert_eq!(
+            core.selection_in(2),
+            None,
+            "scrollbar drag must not select text underneath"
+        );
+
+        let up = core.pointer(
+            PointerInput::Button {
+                x: 195.0,
+                y: 70.0,
+                button: 0,
+                down: false,
+            },
+            &text,
+        );
+        assert_eq!(up.target, None);
+
+        // Track click near the top should jump-scroll back up toward 0.
+        let _ = core.draw(avail, &mut text);
+        let track_down = core.pointer(
+            PointerInput::Button {
+                x: 195.0,
+                y: 5.0,
+                button: 0,
+                down: true,
+            },
+            &text,
+        );
+        assert!(track_down.needs_redraw);
+        assert_eq!(track_down.target, None);
+        assert!(
+            core.nodes[&1].scroll.1 < after_drag,
+            "track click above thumb should jump-scroll up ({} vs {after_drag})",
+            core.nodes[&1].scroll.1
+        );
+        let _ = core.pointer(
+            PointerInput::Button {
+                x: 195.0,
+                y: 5.0,
+                button: 0,
+                down: false,
+            },
+            &text,
+        );
+        assert_eq!(core.selection_in(2), None);
     }
 }

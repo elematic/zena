@@ -139,10 +139,12 @@ import {
   effectiveParent,
   isAtOrBeneath,
   addWatchFlag,
+  addStyleWatchFlag,
   boxEqual,
   layoutEqual,
   nodeStyleEqual,
   textStyleEqual,
+  styleValueEqual,
   optStyleValueEqual,
   defaultColor,
 } from './tree.zena';
@@ -243,17 +245,60 @@ export var styleEngineActive = false;
 
 /** Set to true if any stylesheet or condition watcher uses `within(...)`. */
 var hasWithinRule = false;
+/** Set to true if any stylesheet or condition watcher uses `under(...)`. */
+var hasUnderRule = false;
+/** Set to true if any stylesheet or condition watcher references scroll facts. */
+var anyRuleScrollWatch = false;
+/** Set to true if any stylesheet or condition watcher references size facts. */
+var anyRuleSizeWatch = false;
 
-function checkConditionsForWithin(conds: Array<Condition>) {
-  if (hasWithinRule) {
-    return;
-  }
+function checkConditionsForHierarchy(conds: Array<Condition>) {
   for (let c in conds) {
     if (c is ConditionWithin) {
       hasWithinRule = true;
-      return;
+    } else if (c is ConditionUnder) {
+      hasUnderRule = true;
     }
   }
+}
+
+function recordRuleWatchBits(bits: u32) {
+  if ((bits & (watchFlagsScroll as u32)) != 0 as u32) {
+    anyRuleScrollWatch = true;
+  }
+  if ((bits & (watchFlagsSize as u32)) != 0 as u32) {
+    anyRuleSizeWatch = true;
+  }
+}
+
+/** Whether a `CoreEventScrollChanged` on `n` requires style resolution (not just watchers). */
+export function nodeNeedsScrollStyle(n: LogicalNode): boolean {
+  if ((n.styleWatchedFlags & (watchFlagsScroll as u32)) != 0 as u32) {
+    return true;
+  }
+  return anyRuleScrollWatch && (hasUnderRule || hasWithinRule);
+}
+
+/** Whether a `CoreEventSizesChanged` on `n` requires style resolution (not just watchers). */
+export function nodeNeedsSizeStyle(n: LogicalNode): boolean {
+  if ((n.styleWatchedFlags & (watchFlagsSize as u32)) != 0 as u32) {
+    return true;
+  }
+  return anyRuleSizeWatch && (hasUnderRule || hasWithinRule);
+}
+
+/** Count of logical nodes resolved since the last `takeStyleNodesVisited()`. */
+var styleNodesVisitedCount = 0 as u32;
+
+export function takeStyleNodesVisited(): u32 {
+  let n = styleNodesVisitedCount;
+  styleNodesVisitedCount = 0 as u32;
+  return n;
+}
+
+/** Total number of registered host stylesheets in the platform component. */
+export function stylesheetCount(): u32 {
+  return stylesheets.size as u32;
 }
 
 export function markStyleEngineActive() {
@@ -282,7 +327,8 @@ export function hasStylesheetDef(id: u32): boolean {
 
 export function defineStylesheetDef(def: StylesheetDef): void {
   stylesheets[def.id] = def;
-  checkConditionsForWithin(def.conditions);
+  checkConditionsForHierarchy(def.conditions);
+  recordRuleWatchBits(sheetWatchBits(def));
   styleEngineActive = true;
 }
 
@@ -1104,7 +1150,7 @@ export function propagateWatchBits(node: LogicalNode, reach: Reach, bits: u32, o
   if (bits == 0 as u32) {
     return;
   }
-  addWatchFlag(node.id, bits, ops);
+  addStyleWatchFlag(node.id, bits, ops);
   if (reach == Reach.Node) {
     return;
   }
@@ -1131,12 +1177,12 @@ function propagateWatchBitsInScope(cur: LogicalNode, ownerView: u32, bits: u32, 
             ownerView;
           };
           if (effOwner == ownerView) {
-            addWatchFlag(sc.id, bits, ops);
+            addStyleWatchFlag(sc.id, bits, ops);
           }
         }
       }
     } else if (child.interiorOwner == ownerView) {
-      addWatchFlag(child.id, bits, ops);
+      addStyleWatchFlag(child.id, bits, ops);
       propagateWatchBitsInScope(child, ownerView, bits, ops);
     }
   }
@@ -1785,7 +1831,31 @@ function cloneValueMap(src: HashMap<u32, StyleValue>) {
   return out;
 }
 
-function resolveNodeAndSubtree(node: LogicalNode, ops: GrowableArray<RenderOp>): boolean {
+function valueMapEqual(a: HashMap<u32, StyleValue>, b: HashMap<u32, StyleValue>): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.size != b.size) {
+    return false;
+  }
+  for (let k in a.keys()) {
+    if (let (true, bv) = b.get(k)) {
+      if (!styleValueEqual(a[k], bv)) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+function resolveNodeAndSubtree(node: LogicalNode, ops: GrowableArray<RenderOp>, forceChildren: boolean, dirtyTargets: HashMap<u32, boolean> | null): boolean {
+  styleNodesVisitedCount += 1 as u32;
+  let prevOrd = node.effectiveOrdinary;
+  let prevDef = node.effectiveDefault;
+  let wasResolved = node.styleResolved;
+
   let ownScopes = new GrowableArray<ScopeAttachment>();
   collectInteriorScopeSheets(node, ownScopes);
   let ownerScopes = new GrowableArray<ScopeAttachment>();
@@ -1903,15 +1973,26 @@ function resolveNodeAndSubtree(node: LogicalNode, ops: GrowableArray<RenderOp>):
   }
 
   // Materialize built-in render properties and emit minimal `RenderOp` diffs.
+  node.styleResolved = true;
   var changed = materializeBuiltins(node, ops);
   evaluateWatchersForNode(node);
 
-  // Recurse top-down to children.
-  for (var i = 0; i < node.children.length; i += 1) {
-    let c = getNode(node.children[i]);
+  // Recurse top-down to children. Skip unchanged subtrees on incremental updates
+  // when neither inheriting maps changed nor any `under`/`within` rules exist.
+  let inhChanged = !wasResolved
+    || !valueMapEqual(prevOrd, node.effectiveOrdinary)
+    || !valueMapEqual(prevDef, node.effectiveDefault);
+  let walkAll = forceChildren || inhChanged || hasUnderRule || hasWithinRule;
+  for (let cid in node.children) {
+    let c = getNode(cid);
     if (c != null) {
-      if (resolveNodeAndSubtree(c, ops)) {
-        changed = true;
+      let mustVisit = walkAll
+        || !c.styleResolved
+        || (dirtyTargets != null && dirtyTargets.has(cid));
+      if (mustVisit) {
+        if (resolveNodeAndSubtree(c, ops, walkAll, dirtyTargets)) {
+          changed = true;
+        }
       }
     }
   }
@@ -3127,8 +3208,9 @@ function unindexNodeWatcher(map: HashMap<u32, GrowableArray<u32>>, nodeId: u32, 
 
 export function registerConditionWatcher(node: LogicalNode, watcherId: u32, conditions: Array<Condition>, root: u32, ops: GrowableArray<RenderOp>): boolean {
   styleEngineActive = true;
-  checkConditionsForWithin(conditions);
+  checkConditionsForHierarchy(conditions);
   let bits = conditionsWatchBits(conditions);
+  recordRuleWatchBits(bits);
   addWatchFlag(node.id, bits, ops);
   let scopeRoot = scopeViewOf(node);
   let holds = evalCondition(node, scopeRoot, conditions, root);
@@ -3190,7 +3272,7 @@ export function recordEndedWatchersForNode(nodeId: u32): void {
   }
 }
 
-function evaluateWatchersForNode(n: LogicalNode): void {
+export function evaluateWatchersForNode(n: LogicalNode): void {
   if (let (true, list) = condWatchersByNode.get(n.id)) {
     let scopeRoot = scopeViewOf(n);
     for (let wid in list) {
@@ -3262,6 +3344,11 @@ export function drainWatcherUpdates(): Array<WatcherUpdate> {
   return out;
 }
 
+/** Total number of active condition + property watchers. */
+export function watcherCount(): u32 {
+  return (conditionWatchers.size + propertyWatchers.size) as u32;
+}
+
 // ============================================================================
 // Entrypoints Called by `main.zena`
 // ============================================================================
@@ -3274,7 +3361,7 @@ export function refreshStyleTree(ops: GrowableArray<RenderOp>): boolean {
   var changed = false;
   let root = getNode(rootLogicalId);
   if (root != null) {
-    changed = resolveNodeAndSubtree(root, ops);
+    changed = resolveNodeAndSubtree(root, ops, true, null);
   }
   evaluateWatchers();
   return changed;
@@ -3285,7 +3372,7 @@ export function refreshFromNode(node: LogicalNode, ops: GrowableArray<RenderOp>)
   if (!styleEngineActive) {
     return false;
   }
-  return resolveNodeAndSubtree(node, ops);
+  return resolveNodeAndSubtree(node, ops, true, null);
 }
 
 /**
@@ -3325,7 +3412,7 @@ export function refreshDirtyNodes(dirtyIds: GrowableArray<u32>, ops: GrowableArr
       anc = p.parent;
     }
     if (!covered) {
-      if (resolveNodeAndSubtree(node, ops)) {
+      if (resolveNodeAndSubtree(node, ops, false, seen)) {
         changed = true;
       }
     }
@@ -3352,7 +3439,7 @@ export function applyInheritedScopeWatchBits(node: LogicalNode, ops: GrowableArr
   }
   bits = bits | declsWatchBits(node.inlineDecls);
   if (bits != 0 as u32) {
-    addWatchFlag(node.id, bits, ops);
+    addStyleWatchFlag(node.id, bits, ops);
   }
 }
 
