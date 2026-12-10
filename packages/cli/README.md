@@ -1,8 +1,8 @@
 # Zena CLI (`zena`)
 
 The `zena` command: build, type-check, run, test and verify Zena programs,
-build targets, format and lint source, extract API docs, benchmark, serve a
-language server, and manage packages.
+run zebra build targets, format and lint source, extract API docs, benchmark,
+serve a language server, and manage packages.
 
 The command is a Zena program. `zena/main.zena` and the files beside it
 are the **CLI module**, compiled to `out/zena.wasm` with the compiler,

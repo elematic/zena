@@ -61,9 +61,9 @@ export function main(): i32 {
 }
 ```
 
-Only the prelude (`console`, `String`, `Error`, `Option`, `Future`, the array
-types, `Map`, `Box`, and ranges) is available without an import. Every other
-name in a file is either declared there or imported into it.
+Only the prelude (`console`, `String`, `Error`, `Option`, `Future`, arrays,
+`Map`, `Box`, etc.) is available without an import. Every other name in a file
+is either declared there or imported into it.
 
 ## Build and run
 

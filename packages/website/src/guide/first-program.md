@@ -187,13 +187,13 @@ export function main(): i32 {
 zena build main.zena -o main.wasm
 ```
 
-The compiler runs reachability analysis by default, dropping unused code _and
-types_ from the output. Pass `-O 2` before `build` (`zena -O 2 build ...`) for
-full optimization, or `-o main.wat` to emit text directly. Inspect a binary
-module with `wasm-tools`:
+Unused code _and types_ are dropped from the output by default. Pass `-O 2`
+before `build` (`zena -O 2 build ...`) for full optimization, or emit text
+format directly to inspect the output:
 
 ```bash
-wasm-tools print main.wasm | head -40
+zena build main.zena -o main.wat
+head -40 main.wat
 ```
 
 You'll see your classes as Wasm GC struct types and your functions as Wasm
