@@ -47,8 +47,10 @@ const env = {
 interface Invocation {
   /** The component export to call, and its arguments, in wasmtime syntax. */
   invoke: string;
-  /** The exact line wasmtime must print. */
+  /** The exact line wasmtime must print, or `*` for any. */
   expect: string;
+  /** The status wasmtime must exit with, when the call ends the program. */
+  expectStatus?: number;
   /** Lines the program itself must have printed, in order, before it. */
   expectOutput?: string[];
   /** Milliseconds the call must take at least. */
@@ -660,6 +662,17 @@ const FIXTURES: Fixture[] = [
     invocations: [{invoke: 'main()', expect: '1', minWallMs: 25}],
   },
   {
+    name: 'exit-result',
+    wasi: ['p3=y'],
+    // `wasi:cli/exit`'s `exit` takes a `result` with no payloads, which
+    // the canonical ABI passes as its discriminant alone: an error ends
+    // the program with status 1, and an ok with status 0.
+    invocations: [
+      {invoke: 'exit-ok()', expect: '*', expectStatus: 0},
+      {invoke: 'exit-error()', expect: '*', expectStatus: 1},
+    ],
+  },
+  {
     name: 'exit-value',
     wasi: ['p3=y'],
     // An async main with a value: the entry is lifted `async func() ->
@@ -877,6 +890,7 @@ for (const fixture of FIXTURES) {
   for (const {
     invoke,
     expect,
+    expectStatus,
     expectOutput,
     minWallMs,
     maxCpuFraction,
@@ -900,7 +914,7 @@ for (const fixture of FIXTURES) {
       fail(`could not run wasmtime: ${run.error.message}`);
       break;
     }
-    if (run.status !== 0) {
+    if (run.status !== (expectStatus ?? 0)) {
       fail(`${invoke} exited ${run.status}:\n${run.stderr}`);
       continue;
     }
