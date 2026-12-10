@@ -17,41 +17,41 @@ sealed class Button {
   case Backspace
 
   // Parse a single button label (the text inside `[...]`).
-  static parse(label: String): inline (true, Button) | inline (false, _) {
+  static parse(label: String): inline Option<Button> {
     return match (label) {
-      case 'oct': (true, new Octal())
-      case 'bksp': (true, new Backspace())
+      case 'oct': some(new Octal())
+      case 'bksp': some(new Backspace())
       case let text if text.startsWith('*'): {
         let rest = text[text.indexAfter(text.startIndex)..];
         if (let (true, factor) = parseI64(rest)) {
-          (true, new Multiply(factor));
+          some(new Multiply(factor));
         } else {
-          (false, _);
+          none;
         };
       }
       case let text if text.startsWith('/'): {
         let rest = text[text.indexAfter(text.startIndex)..];
         if (let (true, divisor) = parseI64(rest)) {
-          (true, new Divide(divisor));
+          some(new Divide(divisor));
         } else {
-          (false, _);
+          none;
         };
       }
       case let text if text.contains('->'): {
         let parts = text.split('->');
         if (parts.length == 2) {
-          (true, new Replace(parts[0], parts[1]));
+          some(new Replace(parts[0], parts[1]));
         } else {
-          (false, _);
+          none;
         };
       }
       case let text: {
         // Precompute 10^len(digits) so appending onto `value` is
         // `value * scale + digits`, which also replaces 0 with `digits`.
         if (let (true, digits) = parseI64(text)) {
-          (true, new Append(digits, 10 ** (text.utf8.length as i64)));
+          some(new Append(digits, 10 ** (text.utf8.length as i64)));
         } else {
-          (false, _);
+          none;
         };
       }
     };
@@ -80,7 +80,7 @@ function parseButtons(input: String) {
         if (let (true, close) = chunk.indexOf(']')) {
           return Button.parse(chunk[..close].trim());
         }
-        return (false, _);
+        return none;
       }
     );
 }
