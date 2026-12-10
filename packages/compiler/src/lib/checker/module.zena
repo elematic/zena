@@ -2,7 +2,7 @@ import { HashMap, HashSet, Set } from 'zena:collections';
 import { growable } from 'zena:core';
 import {
   AccessorDeclaration, ArrayPattern, AsPattern, AssignmentPattern,
-  ClassDeclaration, DeclareFunction, EnumDeclaration, ExportAllDeclaration,
+  BindingPattern, ClassDeclaration, DeclareFunction, EnumDeclaration, ExportAllDeclaration,
   ExportFromDeclaration, FunctionDeclaration, FunctionExpression,
   IdentifierPattern, ImportDeclaration, InterfaceDeclaration,
   MixinDeclaration, Module, Node, Pattern, RecordPattern, RestPattern,
@@ -144,6 +144,9 @@ export final class CheckResult(
 
 function collectPatternSymbols(ctx: CheckerContext, pattern: Pattern, symbols: GrowableArray<Symbol>): void {
   match (pattern) {
+    case BindingPattern {pattern as inner}: {
+      collectPatternSymbols(ctx, inner, symbols);
+    }
     case IdentifierPattern as ip: {
       let sym = ctx.model.resolveDeclaration(ip);
       if (sym != null) {
@@ -386,6 +389,16 @@ function checkTopLevelStatement(
         ctx.enterSymbolReferrer(primarySymId);
         checkStatement(ctx, vd);
         ctx.exitSymbolReferrer(primarySymId);
+        // Every binding of a destructured declaration shares the
+        // initializer's dependencies, so reaching a non-first binding
+        // alone still reaches everything the initializer needs.
+        if (syms.length > 1) {
+          if (let (true, deps) = ctx.model.symbolDependencies.get(primarySymId)) {
+            for (var i = 1; i < syms.length; i += 1) {
+              ctx.model.setSymbolDependencies(syms[i].id, deps);
+            }
+          }
+        }
       } else {
         checkStatement(ctx, vd);
       }

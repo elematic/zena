@@ -716,7 +716,7 @@ export final class ScopeBuilder {
             }
           }
           case _: {
-            this.#declarePattern(pattern, kind, stmt);
+            this.#declarePattern(pattern, kind, stmt, exported);
           }
         }
       }
@@ -1592,10 +1592,10 @@ export final class ScopeBuilder {
   /**
    * Declare bindings introduced by a pattern (destructuring, match, for-in).
    */
-  #declarePattern(pat: Pattern, kind: String, declaration: Node): void {
+  #declarePattern(pat: Pattern, kind: String, declaration: Node, exported: boolean = false): void {
     match (pat) {
       case BindingPattern as bp: {
-        this.#declarePattern(bp.pattern, bp.kind, declaration);
+        this.#declarePattern(bp.pattern, bp.kind, declaration, exported);
       }
       case IdentifierPattern {name} as ip: {
         // `_` is a wildcard, not a binding. The checker skips it too, so
@@ -1608,19 +1608,22 @@ export final class ScopeBuilder {
         let sym = this.#current.getLocal(name) as Symbol;
         this.#symbols.record(ip, sym);
         this.#allVariables.push(sym);
+        if (exported) {
+          this.#exports[name] = sym;
+        }
       }
       case RecordPattern {properties, rest}: {
         for (let prop in properties) {
-          this.#declarePatternNode(prop.value, kind, declaration);
+          this.#declarePatternNode(prop.value, kind, declaration, exported);
         }
         if (rest != null) {
-          this.#declarePatternNode(rest, kind, declaration);
+          this.#declarePatternNode(rest, kind, declaration, exported);
         }
       }
       case TuplePattern {elements}: {
         for (let element in elements) {
           if (element != null) {
-            this.#declarePatternNode(element, kind, declaration);
+            this.#declarePatternNode(element, kind, declaration, exported);
           }
         }
       }
@@ -1629,18 +1632,22 @@ export final class ScopeBuilder {
         this.#imply(WellKnown.IteratorInterface);
         for (let element in elements) {
           if (element != null) {
-            this.#declarePatternNode(element, kind, declaration);
+            this.#declarePatternNode(element, kind, declaration, exported);
           }
         }
       }
       case RestPattern {pattern}: {
-        this.#declarePatternNode(pattern, kind, declaration);
+        this.#declarePatternNode(pattern, kind, declaration, exported);
       }
       case AsPattern {pattern, name}: {
         // Use the `name` Identifier as the declaration for the alias binding.
         this.#current.declare(name.name, false, name, this.#modulePath);
-        this.#symbols.record(name, this.#current.getLocal(name.name) as Symbol);
-        this.#declarePatternNode(pattern, kind, declaration);
+        let sym = this.#current.getLocal(name.name) as Symbol;
+        this.#symbols.record(name, sym);
+        if (exported) {
+          this.#exports[name.name] = sym;
+        }
+        this.#declarePatternNode(pattern, kind, declaration, exported);
       }
       case ClassPattern {name, typeArguments, properties}: {
         let info = this.#current.resolve(name.name);
@@ -1654,15 +1661,15 @@ export final class ScopeBuilder {
           }
         }
         for (let prop in properties) {
-          this.#declarePatternNode(prop.value, kind, declaration);
+          this.#declarePatternNode(prop.value, kind, declaration, exported);
         }
       }
       case LogicalPattern {left, right}: {
-        this.#declarePatternNode(left, kind, declaration);
-        this.#declarePatternNode(right, kind, declaration);
+        this.#declarePatternNode(left, kind, declaration, exported);
+        this.#declarePatternNode(right, kind, declaration, exported);
       }
       case AssignmentPattern {left}: {
-        this.#declarePatternNode(left, kind, declaration);
+        this.#declarePatternNode(left, kind, declaration, exported);
       }
       case LiteralPattern {value}: {
         // Literal patterns introduce no bindings, but may imply stdlib types (e.g., BigInt).
@@ -1708,9 +1715,9 @@ export final class ScopeBuilder {
     }
   }
 
-  #declarePatternNode(node: Node, kind: String, declaration: Node): void {
+  #declarePatternNode(node: Node, kind: String, declaration: Node, exported: boolean = false): void {
     match (node) {
-      case Pattern: { this.#declarePattern(node, kind, declaration); }
+      case Pattern: { this.#declarePattern(node, kind, declaration, exported); }
       case Identifier as ident: {
         if (ident.name != "_") {
           let resolved = this.#current.resolve(ident.name);
@@ -1729,6 +1736,9 @@ export final class ScopeBuilder {
             let sym = this.#current.getLocal(ident.name) as Symbol;
             this.#symbols.record(ident, sym);
             this.#allVariables.push(sym);
+            if (exported) {
+              this.#exports[ident.name] = sym;
+            }
           }
         }
       }
