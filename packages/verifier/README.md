@@ -263,8 +263,11 @@ export function quarter(n: i32): i32
 
   It reads the body only for a clause that it does not prove without
   the body, and only when the clause uses what the call returns or
-  what the call may have written. With `--verbose` the command names
-  each body that a proof read.
+  what the call may have written. There is one exception. Before the
+  verifier reports a clause as failing for some arguments, it reads
+  every body it may read of the calls in the function, because one of
+  those calls may throw for those arguments. With `--verbose` the
+  command names each body that a proof read.
 
   What reading a body does not give:
   - A call inside the body is known by its clauses alone. Suppose
@@ -607,13 +610,16 @@ report says when that may be the case.
   a clause of the function being verified is different. For
   `ensures (isSmall(result))` the verifier may read the body of
   `isSmall`, as for any call written in that function.
-- **That a call throws, when nothing after the call uses a value the
-  call gave.** Suppose `mustBePositive(n)` throws unless `n > 0`,
-  returns nothing, and has no clause. For a function whose body is
-  `mustBePositive(n); return n;`, the verifier reports
-  `ensures (result > 0)` as failing for a negative `n`. The report is
-  wrong, since the call throws for that `n` (#1674). Once
-  `mustBePositive` has `ensures (n > 0)`, the clause is proved.
+- **That a call throws, where the callee's body is not read.** Suppose
+  `mustBePositive(n)` throws unless `n > 0`, returns nothing, and has
+  no clause. For a function whose body is
+  `mustBePositive(n); return n;`, the first answer to
+  `ensures (result > 0)` is a negative `n`. Where the verifier may
+  read the body of `mustBePositive`, it then does, and the clause is
+  proved. Where it may not, as for a function of another package, it
+  reports the clause as failing for that `n`. The report is wrong,
+  since the call throws for that `n`. Once `mustBePositive` has
+  `ensures (n > 0)`, the clause is proved either way.
 - **What a superclass's constructor does to a new object of a
   subclass.** The superclass's initializer list and constructor body
   are functions of their own, which the subclass's constructor calls,

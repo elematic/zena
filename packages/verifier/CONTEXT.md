@@ -506,8 +506,8 @@ for each rule about any other call.
   that reads the bodies of the calls the clause depends on. A clause
   the solver reached its limit on gets no second question.
   `clampedValue` is proved by the constructor's `ensures` and reads no
-  body. `madeAndWrong` fails whatever the new object holds, and reads
-  none either.
+  body. `madeAndWrong` fails whatever the new object holds. Its second
+  question is the one for a failure that is certain, two points below.
 - **A callee's `requires` whose condition contains a call gets no
   second question** (`ClauseCheck.hasUnknownOfItsOwn`). `takesSmall`
   has `requires (isSmall(n))`. The `Translator` that translates a
@@ -527,14 +527,20 @@ for each rule about any other call.
   the fixture's. `smallFour` has `ensures (isSmall(result))`: there
   the call of `isSmall` is an instruction of the function being
   verified, and its body is read like any other.
-- **A failure that is certain gets no second question, and that is
-  wrong for one case** (#1674). `mustBePositive(n)` throws unless
-  `n > 0`, returns nothing and writes nothing. In `afterMust` a clause
-  after the call fails for a negative `n`, with no unknown in the
-  answer, so the failure counts as certain and the body that would
-  say "the call returns only when `n > 0`" is never read.
-  `afterPositive` is the same function with an `ensures` on the
-  callee, and is proved.
+- **A failure that is certain gets a second question that reads
+  every call which may be read** (`#reading` with `readsAll`). Such a
+  failure has no unknown in its answer, so it depends on no call. A
+  body can still undo it, by saying for which arguments its call
+  returns. `mustBePositive(n)` throws unless `n > 0`, returns nothing
+  and writes nothing. In `afterMust` the first question answers with
+  a negative `n`, for which the call throws. With the body read, the
+  path past the call has `n > 0`, and the clause is proved.
+  `afterMustWrong` is a failure that stays certain, and
+  `afterMustSeven` one whose report has to name 7 and not the first
+  answer's negative `n`. When the second question finds a failure,
+  its answer replaces the first one. `afterPositive` calls a callee
+  that has `ensures (n > 0)`, which is what a callee that may not be
+  read needs: there the first answer stands.
 - **`#readableBody` says whether a call's callee may be read.** The
   callee is the function a `call` instruction names, so the call runs
   that function and no other. A call that dispatches is a `call_ref`,
@@ -683,7 +689,7 @@ for each rule about any other call.
     gets to a `ret` for some values of the body's unknowns, and the
     grant only stops other values of those unknowns from avoiding the
     failure. With the body of `mustBePositive` read, no answer has a
-    negative `n` (#1674 is that the body is not read there).
+    negative `n`, which is how `afterMust` is proved.
     `filledWrong` is a failure that is certain
     whether or not the body of `fillTo` is read. In `fields.zena`, the
     function `main` has another: what `drained` requires, at

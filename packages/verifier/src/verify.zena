@@ -560,10 +560,13 @@ export final class Verifier implements LoweredBodySink {
    * second question, from a translation that reads the bodies of the
    * calls its questions depend on (`#reading`;
    * docs/design/verifier.md, "Reading a callee's body"). A clause gets
-   * none when its failure is certain, since no body can change that,
-   * when the solver reached its limit on the first question, or when
-   * it is a callee's `requires` whose condition has a value that no
-   * body read here makes known (`ClauseCheck.hasUnknownOfItsOwn`). A
+   * none when the solver reached its limit on the first question, or
+   * when it is a callee's `requires` whose condition has a value that
+   * no body read here makes known (`ClauseCheck.hasUnknownOfItsOwn`).
+   * A clause whose failure is certain depends on no call, and its
+   * second question reads every call that may be read: a body says
+   * for which arguments its call returns, and the first answer may
+   * have arguments for which a call before the clause throws. A
    * clause the second question proves may be what another clause's
    * first question needs, so the rounds start again.
    */
@@ -606,13 +609,20 @@ export final class Verifier implements LoweredBodySink {
       }
       for (var index = 0; index < checks.length; index += 1) {
         let before = found[index];
-        if (
-          proved[index] || before == null || before.verdict != Verdict.NotProved || before.isExact ||
-          checks[index].hasUnknownOfItsOwn
-        ) {
+        if (proved[index] || before == null || before.verdict != Verdict.NotProved) {
           continue;
         }
-        let second = this.#reading(first, index, readings, subject, bounds, constructors);
+        // A failure that is certain depends on no unknown, so on no
+        // call. A body can still undo it: the translation follows a
+        // call as if it returns, and a body says for which arguments
+        // it does. So the question is asked with every call read.
+        let isCertain = before.isExact;
+        if (!isCertain && checks[index].hasUnknownOfItsOwn) {
+          continue;
+        }
+        let second = this.#reading(
+          first, index, readings, subject, bounds, constructors, isCertain
+        );
         if (second == null) {
           continue;
         }
@@ -685,6 +695,9 @@ export final class Verifier implements LoweredBodySink {
    * object matters once the outer constructor's function says which
    * field it is in. So the calls are looked for again in each
    * translation, until one reads every call the check depends on.
+   *
+   * With `readsAll`, the translation reads every call that may be
+   * read, whether or not the check depends on it.
    */
   #reading(
     first: Asked,
@@ -693,9 +706,16 @@ export final class Verifier implements LoweredBodySink {
     subject: Waiting,
     bounds: WriteBounds,
     constructors: Constructors,
+    readsAll: boolean,
   ): Asked | null {
     let calls = new HashSet<i32>();
     var asked = first;
+    if (readsAll && first.translation.readable.length > 0) {
+      for (let call in first.translation.readable) {
+        calls.add(call.inst);
+      }
+      asked = this.#readingOf(calls, first, index, readings, subject, bounds, constructors);
+    }
     while (true) {
       let more = dependedOn(asked.translation, index);
       if (more.length == 0) {
@@ -704,27 +724,46 @@ export final class Verifier implements LoweredBodySink {
       for (let inst in more) {
         calls.add(inst);
       }
-      // The first translation reads no body, so it lists every call
-      // that may be read, in one order.
-      var key = '';
-      for (let call in first.translation.readable) {
-        if (calls.has(call.inst)) {
-          key = `${key}${call.inst},`;
-        }
-      }
-      if (let (true, known) = readings.get(key)) {
-        asked = known;
-      } else {
-        asked = new Asked(this.#translate(subject, bounds, constructors, calls));
-        readings[key] = asked;
-      }
-      let theirs = asked.translation.checks;
-      let ours = first.translation.checks;
-      if (theirs.length != ours.length || theirs[index].clause !== ours[index].clause) {
-        throw new Error('a translation that reads bodies has other checks than the one that reads none');
-      }
+      asked = this.#readingOf(calls, first, index, readings, subject, bounds, constructors);
     }
     return if (calls.size == 0) null else asked;
+  }
+
+  /**
+   * The translation of `subject`'s body that reads the callees' bodies
+   * at `calls`, from `readings` when an earlier clause asked for the
+   * same calls.
+   */
+  #readingOf(
+    calls: HashSet<i32>,
+    first: Asked,
+    index: i32,
+    readings: HashMap<String, Asked>,
+    subject: Waiting,
+    bounds: WriteBounds,
+    constructors: Constructors,
+  ): Asked {
+    // The first translation reads no body, so it lists every call
+    // that may be read, in one order.
+    var key = '';
+    for (let call in first.translation.readable) {
+      if (calls.has(call.inst)) {
+        key = `${key}${call.inst},`;
+      }
+    }
+    var asked = first;
+    if (let (true, known) = readings.get(key)) {
+      asked = known;
+    } else {
+      asked = new Asked(this.#translate(subject, bounds, constructors, calls));
+      readings[key] = asked;
+    }
+    let theirs = asked.translation.checks;
+    let ours = first.translation.checks;
+    if (theirs.length != ours.length || theirs[index].clause !== ours[index].clause) {
+      throw new Error('a translation that reads bodies has other checks than the one that reads none');
+    }
+    return asked;
   }
 
   /**

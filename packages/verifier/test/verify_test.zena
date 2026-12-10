@@ -710,11 +710,12 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(second.verdict == Verdict.Proved);
     equal(second.bodiesRead.length, 1);
     equal(second.bodiesRead[0], 'Scaled.<constructor>');
-    // A failure that is certain whatever the new object holds gets no
-    // second question.
+    // A failure that is certain whatever the new object holds is asked
+    // about again with the constructor read, since a body can say that
+    // its call does not return. It stays certain.
     let certain = resultFor(verifier, 'madeAndWrong');
     isTrue(certain.canFail);
-    equal(certain.bodiesRead.length, 0);
+    equal(certain.bodiesRead.length, 1);
     // One that is certain only once the function says what the object
     // holds is found by the second.
     let wrong = resultFor(verifier, 'freshWrong');
@@ -858,14 +859,22 @@ export let tests = suite('zena-lang:verifier', () => {
     equalText(wrongly, '');
   });
 
-  test('a failure that uses no value a call gave reads no body (#1674)', async () => {
+  test('a failure that is certain is asked about again with the bodies read', async () => {
     let verifier = await verified('bodies.zena');
-    // The clause is true: for the `n` of the report, `mustBePositive`
-    // throws. This test records the wrong report until #1674 is fixed.
+    // For the `n` of the first answer, `mustBePositive` throws, so the
+    // clause is true.
     let result = resultFor(verifier, 'afterMust');
-    isTrue(result.verdict == Verdict.NotProved && result.isExact, result.describe());
-    equal(result.bodiesRead.length, 0);
-    isTrue(exampleValue(result, 'n') <= 0, result.describe());
+    isTrue(result.verdict == Verdict.Proved, result.describe());
+    equal(result.bodiesRead.length, 1);
+    equal(result.bodiesRead[0], 'mustBePositive');
+    // A failure for an `n` the call returns for stays certain.
+    let wrong = resultFor(verifier, 'afterMustWrong');
+    isTrue(wrong.verdict == Verdict.NotProved && wrong.isExact, wrong.describe());
+    isTrue(exampleValue(wrong, 'n') > 0, wrong.describe());
+    // The report names an `n` the call returns for.
+    let seven = resultFor(verifier, 'afterMustSeven');
+    isTrue(seven.verdict == Verdict.NotProved && seven.isExact, seven.describe());
+    equal(exampleValue(seven, 'n'), 7 as i64);
     // With an `ensures` on the callee the clause is proved, and no
     // body is read.
     let said = resultFor(verifier, 'afterPositive');
