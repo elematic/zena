@@ -466,12 +466,14 @@ bound's `hashCode` and `:toString`.
 
 A test of a class's value against a class, `value is Shape` for a
 `value` of type `T`, or `shape is T`, is an `IrTypeTestSite` too
-(`FunctionLowerer.#testsClassAgainstClass`). It is one `ref.test` at
-the stand-in and at every class a program passes, and the record keeps
-a proof from resting on that: a program knows the class it passes, so
-its lowering may come to answer the test without one. The verifier
-reads the answer as not known, so `first` below is proved for every
-class and `second` for none:
+(`LoweringContext.standInClassTest`), and so is the test of a class
+pattern in a let-condition on a value of type `T`,
+`if (let Shape {sides} = value)`, or against a class that names a
+stand-in. It is one `ref.test` at the stand-in and at every class a
+program passes, and the record keeps a proof from resting on that: a
+program knows the class it passes, so its lowering may come to answer
+the test without one. The verifier reads the answer as not known, so
+`first` below is proved for every class and `second` for none:
 
 ```zena
 function first<T>(value: T, n: i32): i32 ensures (result == n) {
@@ -486,14 +488,24 @@ function second<T>(value: T): i32 ensures (result == 0) {
 }
 ```
 
+A cast of a class's value to a class, `value as Shape`, is recorded
+the same way when it is a `ref.cast` at the stand-in. A program lowers
+it to the same `ref.cast`, or to nothing when the class it passes is a
+`Shape`, and the verifier reads it as the value or a trap, which holds
+of both. When it is no instruction at the stand-in, because the bound
+is `Shape` or a subclass of it (`T extends Shape`), every class a
+program passes is a `Shape` too, the cast is no instruction there
+either, and it is not recorded.
+
 The rest are decided by the class a program passes, and are not
 recorded yet:
 
-- a pattern or cast against a class, whose answer a program may know
-  from its argument's class, and a type test where the value or the
-  type tested is not a class with a struct of its own (a union, a
-  record, a tuple, a `String`, an extension class);
+- a type test, cast or pattern where the value or the type tested is
+  not a class with a struct of its own (a union, a record, a tuple, a
+  `String`, an extension class);
 - `match` on `T`;
+- a literal pattern on a value of type `T`, `if (let 'zero' = value)`,
+  which compares strings in a program that passes `String`;
 - `hash` where the bound declares no `hashCode`, which lowers only for
   a class that has one, and string conversion where it declares no
   `:toString`, which for a class without one is the class's name;

@@ -30,10 +30,11 @@ import {
 import {
   RecordDispatchInfo, WasmStruct, WasmArray, asWasmStruct, asWasmArray, asWasmSignature, isValSubtype,
 } from '../wasm-module.zena';
-import { getClassKey, getClassMethodKey, parseFloatLiteral, parseI64OrU64Literal, presentWordName, unwrapAliases } from '../codegen-utils.zena';
+import { getClassKey, getClassMethodKey, mentionsClassIn, parseFloatLiteral, parseI64OrU64Literal, presentWordName, unwrapAliases } from '../codegen-utils.zena';
 import { IrOp, IrRefField, IrRefFunc, IrRefType } from './ir.zena';
 import {
-  LoweringContext, ZirUnsupported, noValues, oneValue, twoValues,
+  LoweringContext, StandInAbandon, ZirUnsupported, noValues, oneValue, twoValues,
+  typeParameterNameOf,
 } from './lowering-context.zena';
 import { lowerBigIntLiteral, lowerStringLiteral } from './templates.zena';
 import { bindTupleWithRest, inlineMembersMatching, lowerExpr, readClassMember, recordRestValue, repackRecordUnion, tupleRestIndexOf, unboxTuples } from './lowering.zena';
@@ -92,10 +93,34 @@ function refTestValue(cx: LoweringContext, value: i32, st: WasmStruct) {
       cx.b.internType(targetVt));
 }
 
-/** ref.test `value` against `st`, branching to `failB` on failure. */
-function emitRefTest(cx: LoweringContext, value: i32, st: WasmStruct,
+/**
+ * ref.test `value` against `st`, the struct of `tested`, branching to
+ * `failB` on failure. At a stand-in, a test of a type parameter's
+ * value, or against a class that names a type parameter, is recorded
+ * as `is` records it (`LoweringContext.standInClassTest`): a program
+ * knows the class it passes, and may know the answer.
+ */
+function emitRefTest(cx: LoweringContext, value: i32, tested: ClassType, st: WasmStruct,
     failB: i32) {
-  branchUnless(cx, refTestValue(cx, value, st), failB);
+  let records = cx.atStandIns &&
+      (cx.standInHeldBy(value) != null || mentionsClassIn(tested, cx.wasm.standIns));
+  let first = if (records) cx.typeTestSiteStart() else -1;
+  let cond = refTestValue(cx, value, st);
+  cx.noteTypeTestSite(first, tested, false, false, value, cond);
+  branchUnless(cx, cond, failB);
+}
+
+/**
+ * At a stand-in, leaves the body out when `pattern` tests a type
+ * parameter's value by its value, as a literal does: a program that
+ * passes a number compares numbers, and the stand-in is a class.
+ */
+function refuseStandInValue(cx: LoweringContext, pattern: Node, value: i32) {
+  let standIn = cx.standInHeldBy(value);
+  if (standIn != null) {
+    throw new StandInAbandon(pattern,
+        `tests a value of \`${typeParameterNameOf(standIn)}\` against a literal pattern`);
+  }
 }
 
 /** The struct a class lowers to; ZirUnsupported when undiscovered. */
@@ -114,7 +139,7 @@ let classStructOf = (cx: LoweringContext, ct: ClassType): WasmStruct => {
 let lowerNamedTypeTest = (cx: LoweringContext, patType: Type, value: i32,
     failB: i32): void => {
   if (patType is ClassType) {
-    emitRefTest(cx, value, classStructOf(cx, patType), failB);
+    emitRefTest(cx, value, patType, classStructOf(cx, patType), failB);
   } else if (patType is InterfaceType) {
     // `case I:` means the value's class implements `I`
     // (docs/design/interface-type-tests.md), read from type info when
@@ -222,7 +247,7 @@ let stringPatternEq = (cx: LoweringContext, value: i32,
   let have = cx.valueTypeOf(value);
   var rawRecv = value;
   if (!(have is ValTypeRef && have.target == st)) {
-    emitRefTest(cx, value, st, failB);
+    branchUnless(cx, refTestValue(cx, value, st), failB);
     let nonNullVt = new ValTypeRef(st) as ValType;
     rawRecv = cx.b.emit(IrOp.ref_cast, nonNullVt, value,
         cx.b.internType(nonNullVt));
@@ -256,7 +281,7 @@ function lowerBigIntPatternTest(cx: LoweringContext, value: i32,
   let have = cx.valueTypeOf(value);
   var recv = value;
   if (!(have is ValTypeRef && have.target == st)) {
-    emitRefTest(cx, value, st, failB);
+    branchUnless(cx, refTestValue(cx, value, st), failB);
     let nonNullVt = new ValTypeRef(st) as ValType;
     recv = cx.b.emit(IrOp.ref_cast, nonNullVt, value,
         cx.b.internType(nonNullVt));
@@ -739,7 +764,7 @@ export let lowerPatternTest = (cx: LoweringContext, pattern: Node,
         bail(cx, 'untyped class pattern');
       }
       let st = classStructOf(cx, ct as ClassType);
-      emitRefTest(cx, value, st, failB);
+      emitRefTest(cx, value, ct as ClassType, st, failB);
       let castVt = new ValTypeRef(st) as ValType;
       var casted = -1;
       for (let prop in cp.properties) {
@@ -794,6 +819,7 @@ export let lowerPatternTest = (cx: LoweringContext, pattern: Node,
       }
     }
     case NumberLiteral as num: {
+      refuseStandInValue(cx, pattern, value);
       let vt = cx.valueTypeOf(value);
       if (isRefValType(vt)) {
         lowerBigIntPatternTest(cx, value, num, failB);
@@ -826,6 +852,7 @@ export let lowerPatternTest = (cx: LoweringContext, pattern: Node,
       }
     }
     case BooleanLiteral as bl: {
+      refuseStandInValue(cx, pattern, value);
       let vt = cx.valueTypeOf(value);
       if (!(vt is ValTypeI32)) {
         bail(cx, 'boolean pattern operand');
@@ -845,11 +872,13 @@ export let lowerPatternTest = (cx: LoweringContext, pattern: Node,
       branchUnless(cx, cond, failB);
     }
     case StringLiteral as sl: {
+      refuseStandInValue(cx, pattern, value);
       let cond = stringPatternEq(cx, value, sl, failB);
       branchUnless(cx, cond, failB);
     }
     case MemberExpression as me: {
       // Enum constants and other member reads: compare by value.
+      refuseStandInValue(cx, pattern, value);
       let expected = lowerExpr(cx, me as Expression, null);
       let vt = cx.valueTypeOf(value);
       if (!valTypeEquals(vt, cx.valueTypeOf(expected))) {
