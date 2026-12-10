@@ -264,11 +264,20 @@ export function deriveImportsWit(
   // package for the nested-package declarations.
   let interfaceNames = new Array<String>();
   for (let imp in shape.imports) {
-    var seen = false;
-    for (let n in interfaceNames) {
-      if (n == imp.interfaceName) { seen = true; }
+    if (!interfaceNames.contains(imp.interfaceName)) {
+      interfaceNames.push(imp.interfaceName);
     }
-    if (!seen) { interfaceNames.push(imp.interfaceName); }
+  }
+  // An interface a canon builtin names a type of is imported too, though
+  // the program calls nothing of it: a resource it only drops, say, whose
+  // type the `resource.drop` aliases out of the imported instance. Only
+  // one whose real WIT a package carries can be, since a derived
+  // interface declares the functions the program calls and no types.
+  for (let b in shape.builtins) {
+    let named = canonTypeInterface(b.canonType);
+    if (named != "" && provided(named) && !interfaceNames.contains(named)) {
+      interfaceNames.push(named);
+    }
   }
 
   let sb = new StringBuilder();
@@ -339,17 +348,21 @@ export function deriveImportsWit(
  * count zero — so the caller need not special-case it. A typed
  * `task.return` (a `return:` canon type) is still encoded then, against
  * a world with no imports: an async `main` returning a `String` needs
- * its `string` type whether or not the program imports anything.
+ * its `string` type whether or not the program imports anything. So is
+ * a builtin's type in an interface the program calls nothing of, such
+ * as the `resource.drop` of a resource it only releases.
  */
 export function encodeImportTypes(
   shape: ComponentShape,
   packagesWit: String = ""
 ): EncodedImports {
-  var typedReturn = false;
+  var typed = false;
   for (let b in shape.builtins) {
-    if (b.canonType.startsWith("return:")) { typedReturn = true; }
+    if (b.canonType.startsWith("return:") || canonTypeInterface(b.canonType) != "") {
+      typed = true;
+    }
   }
-  if (shape.imports.length == 0 && !typedReturn) {
+  if (shape.imports.length == 0 && !typed) {
     return new EncodedImports();
   }
   let text = deriveImportsWit(shape, packagesWit);
@@ -382,6 +395,27 @@ export function encodeImportTypes(
   let out = mirrorEncodedWorld(world);
   copyIndices(canonTypes, out.canonTypeIndices);
   return out;
+}
+
+/**
+ * The interface a canon builtin's type names, or "" when it names none.
+ * `resource:`, `future:`, `stream:` and `return:` types are spelled
+ * `<kind>:<interface>#<type>`, and the interface is empty for a
+ * world-level function's.
+ */
+function canonTypeInterface(canonType: String): String {
+  var colon = -1;
+  var hashAt = -1;
+  for (var i = 0; i < canonType.length; i += 1) {
+    let c = canonType.getByteAt(i);
+    if (c == 58 && colon < 0) { colon = i; } // ':'
+    if (c == 35) { hashAt = i; break; } // '#'
+  }
+  return if (colon >= 0 && hashAt > colon + 1) {
+    canonType.sliceBytes(colon + 1, hashAt)
+  } else {
+    ""
+  };
 }
 
 /** Copy every entry of `from` into `into`. */
@@ -924,19 +958,9 @@ final class DeclaredWorldEncoder implements ImportTypeEncoder {
       add(imp.interfaceName);
     }
     for (let b in shape.builtins) {
-      // `resource:`, `future:`, `stream:` and `return:` types are
-      // spelled `<kind>:<interface>#<type>`. The interface is empty for
-      // a world-level function's.
-      let canonType = b.canonType;
-      var colon = -1;
-      var hashAt = -1;
-      for (var i = 0; i < canonType.length; i += 1) {
-        let c = canonType.getByteAt(i);
-        if (c == 58 && colon < 0) { colon = i; } // ':'
-        if (c == 35) { hashAt = i; break; } // '#'
-      }
-      if (colon >= 0 && hashAt > colon + 1) {
-        add(canonType.sliceBytes(colon + 1, hashAt));
+      let named = canonTypeInterface(b.canonType);
+      if (named != "") {
+        add(named);
       }
     }
     // What the exported interfaces use, and what those use.
