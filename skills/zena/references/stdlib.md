@@ -11,7 +11,7 @@ run`, or a `component` build); one marked "host" needs the `zena` runtime.
 
 Available in every library without an import:
 
-`String`, `Error`, `IndexOutOfBoundsError`, `Option`, `Some`, `None`,
+`String`, `Error`, `IndexOutOfBoundsError`, `Option`,
 `some`, `none`, `Array`, `MutableArray`, `GrowableArray`, `FixedArray`,
 `ImmutableArray`, `Map`, `Box`, `Future`, `Iterable`, `Iterator`, the range
 classes (`Range`, `BoundedRange`, `FromRange`, `ToRange`, `FullRange`) and
@@ -22,16 +22,16 @@ classes (`Range`, `BoundedRange`, `FromRange`, `ToRange`, `FullRange`) and
 
 ## Language support
 
-| Library            | What it holds                                                                                                                                                                                                             |
-| :----------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `zena:core`        | What the prelude does not bind: `fixed`, `growable`, `StringBuilder`, `StringReader`, `StringIndex`, `ByteBuffer`, `IterableUtils`, `Disposable`, `Own`, `Borrow`, `Resource`, `Scoped`, `Result`, `parseI32`, `parseI64` |
-| `zena:collections` | `HashMap`, `OrderedHashMap`, `HashSet`, `OrderedHashSet`, `Set`, `MapEntry`, `Hashable`, `zip`                                                                                                                            |
-| `zena:string`      | `join`, `dedent`, `StringTable`, and ASCII and Unicode character tests (`isAsciiDigit`, `isUnicodeWhitespace`)                                                                                                            |
-| `zena:math`        | `div` (integer division), `min`, `max`, `abs`, `sqrt`, `floor`, `ceil`, the libm functions (`sin`, `pow`, `log`, …), `PI`, integer limits, `clz`/`ctz`/`popcnt`, 128-bit arithmetic                                       |
-| `zena:bigint`      | `BigInt`. A literal with an `n` suffix is one                                                                                                                                                                             |
-| `zena:decimal`     | `Decimal` (IEEE decimal128), `RoundingMode`, `DecimalContext`. Use for money                                                                                                                                              |
-| `zena:simd`        | `v128` shapes (`F32x4`, `I32x4`, …) with elementwise operators, and every WebAssembly SIMD instruction                                                                                                                    |
-| `zena:memory`      | Linear memory: `Memory`, `Allocator`, `BumpAllocator`                                                                                                                                                                     |
+| Library            | What it holds                                                                                                                                                                                                                          |
+| :----------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zena:core`        | What the prelude does not bind: `fixed`, `growable`, `StringBuilder`, `StringReader`, `StringIndex`, `ByteBuffer`, `IterableUtils`, `Disposable`, `Own`, `Borrow`, `Resource`, `Scoped`, `Result`, `ok`, `err`, `parseI32`, `parseI64` |
+| `zena:collections` | `HashMap`, `OrderedHashMap`, `HashSet`, `OrderedHashSet`, `Set`, `MapEntry`, `Hashable`, `zip`                                                                                                                                         |
+| `zena:string`      | `join`, `dedent`, `StringTable`, and ASCII and Unicode character tests (`isAsciiDigit`, `isUnicodeWhitespace`)                                                                                                                         |
+| `zena:math`        | `div` (integer division), `min`, `max`, `abs`, `sqrt`, `floor`, `ceil`, the libm functions (`sin`, `pow`, `log`, …), `PI`, integer limits, `clz`/`ctz`/`popcnt`, 128-bit arithmetic                                                    |
+| `zena:bigint`      | `BigInt`. A literal with an `n` suffix is one                                                                                                                                                                                          |
+| `zena:decimal`     | `Decimal` (IEEE decimal128), `RoundingMode`, `DecimalContext`. Use for money                                                                                                                                                           |
+| `zena:simd`        | `v128` shapes (`F32x4`, `I32x4`, …) with elementwise operators, and every WebAssembly SIMD instruction                                                                                                                                 |
+| `zena:memory`      | Linear memory: `Memory`, `Allocator`, `BumpAllocator`                                                                                                                                                                                  |
 
 ## Async
 

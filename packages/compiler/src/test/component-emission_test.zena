@@ -32,7 +32,7 @@ import {
   deriveImportsWit, encodeImportTypes, makeImportEncoder
 } from '../lib/codegen/wit-imports.zena';
 import {
-  synthesizeWitModule, synthesizeExportWrapper, stdlibHasClassOption
+  synthesizeWitModule, synthesizeExportWrapper
 } from '../lib/wit-module-synth.zena';
 import { WitFile, joinWitFiles } from 'zena-lang:wit-parser/document';
 import { ComponentEntryWrapper } from '../lib/component-entry.zena';
@@ -566,7 +566,7 @@ export let tests = suite('Component emission', () => {
       `the tuple has no flat lift helper:\n${source}`);
     isTrue(source.contains(`return (\n      (s0 as u32),\n      takeStringArgument(s1, s2));`),
       `the tuple is not built from its slots:\n${source}`);
-    isTrue(source.contains(`if (s0 == 0) {\n    return none;\n  }\n  return some(takeStringArgument(s1, s2));`),
+    isTrue(source.contains(`if (s0 == 0) {\n    return (false, _);\n  }\n  return (true, takeStringArgument(s1, s2));`),
       `the option is not lifted from its discriminant and payload:\n${source}`);
     isTrue(source.contains(`return (false, takeStringArgument(s1, s2));`),
       `the result's string arm is not lifted from the shared payload slots:\n${source}`);
@@ -1047,7 +1047,7 @@ export function reset(): boolean { return true; }
       `the inbound pump does not lift each record at its stride:\n${source}`);
     isTrue(source.contains(`export async function sink(events: Stream<PointerEvent>): Future<u32> {`),
       `the stream parameter is not a Stream<PointerEvent>:\n${source}`);
-    isTrue(source.contains(`if (let Some {value as v} = await source.readOne()) {`),
+    isTrue(source.contains(`if (let (true, v) = await source.readOne()) {`),
       `the outbound pump does not read one element at a time:\n${source}`);
     isTrue(source.contains(`import { Stream, StreamWriter } from 'zena:stream';`),
       `the writer is not imported:\n${source}`);
@@ -1546,9 +1546,9 @@ world only {
       'the variant lowering chain is missing:\n' + source);
     isTrue(source.contains('} else if (n is NoteId) {'),
       'the variant chain should else-if through the cases:\n' + source);
-    // The option wraps its payload staging in the Some arm.
-    isTrue(source.contains('if (let Some {value as o') &&
-        source.contains('} = n) {'),
+    // The option wraps its payload staging in the present arm.
+    isTrue(source.contains('if (let (true, o') &&
+        source.contains(') = n) {'),
       'the option lowering is missing:\n' + source);
     // The list parameter stages elements at the string pair stride.
     isTrue(source.contains('stageBuffer('),
@@ -1971,22 +1971,7 @@ world only {
       `nested result still blocked:\n${source}`);
   });
 
-  test('WIT Option bindings follow the standard library\'s Some class', async () => {
-    // The synthesizer reads `zena:core/option.zena` to choose: `Some`/`None`
-    // while the library still declares `class Some`, tuple `(true, v)` /
-    // `(false, _)` once it does not (#1643). Both the checked-in bootstrap
-    // and the compiler it builds then agree on the binding types across the
-    // transition.
-    isTrue(await stdlibHasClassOption(new PlainHost()),
-      'the standard library still declares class Some');
-    isTrue(await stdlibHasClassOption(disk),
-      'an unreadable library keeps the class form');
-    let bare = new MockHost();
-    bare.addFile('zena:core/option.zena',
-        'export type Option<T> = (true, T) | (false, _);');
-    isFalse(await stdlibHasClassOption(bare),
-      'a library without class Some reads as tuple Option');
-
+  test('WIT Option bindings emit tuple-union Option', async () => {
     let optionWit = `
       package mem:opt@1.0.0;
       interface api {
@@ -1996,65 +1981,34 @@ world only {
       }
     `;
 
-    // Class-Option mode (default when `zena:core/option.zena` is absent or has `class Some`).
-    let classHost = new MockHost();
-    classHost.addFile('/mem/wit/opt.wit', optionWit);
-    let classSource = await synthesizeWitModule(classHost, 'wit:/mem/wit#mem:opt/api');
-    isTrue(classSource.contains("import { Option, Some, some, none } from 'zena:core';"),
-      `class-Option mode should import Option, Some, some, none:\n${classSource}`);
-    isTrue(classSource.contains('if (let Some {value as o'),
-      `class-Option mode should match Some:\n${classSource}`);
-    isTrue(classSource.contains('return none;'),
-      `class-Option mode should return none:\n${classSource}`);
-    isTrue(classSource.contains('return some('),
-      `class-Option mode should return some(...):\n${classSource}`);
-    isTrue(classSource.contains('if (let Some {value as v} = await source.readOne()) {'),
-      `class-Option mode should match Some on stream readOne:\n${classSource}`);
-
-    // Tuple-Option mode (when `zena:core/option.zena` has no `class Some`).
     let tupleHost = new MockHost();
-    tupleHost.addFile('zena:core/option.zena',
-        'export type Option<T> = (true, T) | (false, _);');
     tupleHost.addFile('/mem/wit/opt.wit', optionWit);
     let tupleSource = await synthesizeWitModule(tupleHost, 'wit:/mem/wit#mem:opt/api');
     isTrue(tupleSource.contains("import { Option } from 'zena:core';"),
-      `tuple-Option mode should import only Option:\n${tupleSource}`);
+      `WIT option bindings should import only Option:\n${tupleSource}`);
     isFalse(tupleSource.contains('Some'),
-      `tuple-Option mode must not mention Some:\n${tupleSource}`);
-    isFalse(tupleSource.contains('return none;'),
-      `tuple-Option mode must not return none:\n${tupleSource}`);
-    isFalse(tupleSource.contains('return some('),
-      `tuple-Option mode must not return some(...):\n${tupleSource}`);
+      `WIT option bindings must not mention Some:\n${tupleSource}`);
     isTrue(tupleSource.contains('if (let (true, o'),
-      `tuple-Option mode should match (true, ...):\n${tupleSource}`);
+      `WIT option bindings should match (true, ...):\n${tupleSource}`);
     isTrue(tupleSource.contains('return (false, _);'),
-      `tuple-Option mode should return (false, _):\n${tupleSource}`);
+      `WIT option bindings should return (false, _):\n${tupleSource}`);
     isTrue(tupleSource.contains('return (true, '),
-      `tuple-Option mode should return (true, ...):\n${tupleSource}`);
+      `WIT option bindings should return (true, ...):\n${tupleSource}`);
     isTrue(tupleSource.contains('if (let (true, v) = await source.readOne()) {'),
-      `tuple-Option mode should match (true, v) on stream readOne:\n${tupleSource}`);
+      `WIT option bindings should match (true, v) on stream readOne:\n${tupleSource}`);
 
-    // Export wrapper mode: both class-Option and tuple-Option.
     let wit = await readFile(`${fixtures}/params.wit`);
     let entry = `${fixtures}/params.zena`;
     let entryAst = parse(await readFile(entry), entry);
     let pkgs = await packagesWit();
-    let classWrapperOpt = synthesizeExportWrapper(wit, 'provider', entry, entryAst, pkgs, true);
-    isTrue(classWrapperOpt != null, 'params world gets a wrapper (class mode)');
-    let classWrapSrc = (classWrapperOpt as ComponentEntryWrapper).source;
-    isTrue(classWrapSrc.contains("import { Option, Some, some, none } from 'zena:core';"),
-      `class-Option wrapper import missing:\n${classWrapSrc}`);
-    isTrue(classWrapSrc.contains('return none;') && classWrapSrc.contains('return some('),
-      `class-Option wrapper lift missing:\n${classWrapSrc}`);
-
-    let tupleWrapperOpt = synthesizeExportWrapper(wit, 'provider', entry, entryAst, pkgs, false);
-    isTrue(tupleWrapperOpt != null, 'params world gets a wrapper (tuple mode)');
+    let tupleWrapperOpt = synthesizeExportWrapper(wit, 'provider', entry, entryAst, pkgs);
+    isTrue(tupleWrapperOpt != null, 'params world gets a wrapper');
     let tupleWrapSrc = (tupleWrapperOpt as ComponentEntryWrapper).source;
     isTrue(tupleWrapSrc.contains("import { Option } from 'zena:core';"),
-      `tuple-Option wrapper import missing:\n${tupleWrapSrc}`);
+      `export wrapper option import missing:\n${tupleWrapSrc}`);
     isTrue(tupleWrapSrc.contains('return (false, _);') && tupleWrapSrc.contains('return (true, '),
-      `tuple-Option wrapper lift missing:\n${tupleWrapSrc}`);
+      `export wrapper option lift missing:\n${tupleWrapSrc}`);
     isFalse(tupleWrapSrc.contains('Some'),
-      `tuple-Option wrapper must not mention Some:\n${tupleWrapSrc}`);
+      `export wrapper must not mention Some:\n${tupleWrapSrc}`);
   });
 });

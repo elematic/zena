@@ -183,7 +183,7 @@ export function main(): i32 {
 
   let cache = new Cache();
   cache.last = some(age);
-  if (let Some {value} = cache.last) {
+  if (let (true, value) = cache.last) {
     console.log(`cached ${value}`);
   }
   return high - low + missing;

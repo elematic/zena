@@ -131,7 +131,7 @@ let describe = (shape: Shape): String => match (shape) {
   case _: 'a rectangle'
 };
 
-if (let Some {value} = maybe) { }
+if (let (true, value) = maybe) { }
 while (let (true, item) = iterator.next()) { }
 ```
 

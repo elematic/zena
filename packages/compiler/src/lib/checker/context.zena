@@ -15,7 +15,7 @@ import {
 import {
   BooleanType, ClassType, ConditionalConstraintInfo, EnumType, ErrorType, F32Type, F64Type, FieldInfo,
   FunctionDeclInfo, FunctionType, HoleType, I16Type, I32Type, I64Type,
-  I8Type, InterfaceType, MixinType, NeverType, NullType, SymbolType, Type,
+  I8Type, InlineTupleType, InterfaceType, MixinType, NeverType, NullType, SymbolType, TupleType, Type,
   TypeAliasType, TypeId, TypeInterner, TypeParameterType, U16Type, U32Type,
   U64Type, U8Type, UnionType as UnionT, V128Type, VoidType,
   copyRecursiveAliasKeys, declaringModuleOf, makeTypeIdGenerator,
@@ -917,6 +917,28 @@ export final class CheckerContext {
     }
     for (let resource in resources) {
       this.referenceClassMethod(resource, releaseMemberOf(resource));
+    }
+  }
+
+  /**
+   * Records tuple and tuple-union types that lowering will test, unbox,
+   * compare, or box in the current body, so reachability keeps their
+   * member tuple structs emitted even when the value arrived through a
+   * `structref`-erased field or parameter.
+   */
+  referenceTupleStructs(t: Type): void {
+    let deps = this.currentDependencies();
+    if (deps == null) { return; }
+    let resolved = unwrapAliases(t);
+    if (resolved is TupleType || resolved is InlineTupleType) {
+      deps.referencedTypes.add(resolved);
+    } else if (resolved is UnionT) {
+      for (let m in resolved.types) {
+        let rm = unwrapAliases(m);
+        if (rm is TupleType || rm is InlineTupleType) {
+          deps.referencedTypes.add(rm);
+        }
+      }
     }
   }
 

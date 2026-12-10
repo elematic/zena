@@ -138,6 +138,65 @@ export function boxedFormOf(t: Type): Type {
 }
 
 /**
+ * Converts a boxed tuple or union of boxed tuples to its inline form so it
+ * can join with an inline arm in an inline-expected context (for example,
+ * `if (ok) some(x) else none` returning `inline Option<T>`). Leaves any
+ * other type unchanged.
+ */
+function inlineTupleArmOf(t: Type): Type {
+  return match (unwrapAliases(t)) {
+    case TupleT as tuple: {
+      if (tuple.row != null) t else new InlineTupleT(tuple.elementTypes) as Type
+    }
+    case UnionT {types}: {
+      let out = new Array<Type>();
+      for (let m in types) {
+        let converted = inlineTupleArmOf(m);
+        if (!isInlineType(converted)) {
+          return t;
+        }
+        out.push(converted);
+      }
+      createUnionType(out)
+    }
+    case _: t
+  };
+}
+
+/**
+ * Normalizes the arm types of a joining expression (`if`, `match`, `try`,
+ * `??`, or an inferred function's returns) for `expectedType`.
+ *
+ * When `expectedType` is inline and at least one arm is inline, boxed
+ * tuple arms (such as `none`) convert to their inline form so the arms
+ * join as an inline union without allocation. Otherwise, inline arms
+ * convert to their boxed form so mixed arms (such as `if (ok) some(x)
+ * else none`) join as a boxed union and all-inline arms carry a boxed
+ * type in single-value position.
+ */
+export function normalizeArmsForJoin(arms: Array<Type>, expectedType: Type | null): GrowableArray<Type> {
+  let keepInline = expectedType != null && isInlineType(expectedType);
+  let out = new Array<Type>();
+  if (keepInline) {
+    var anyInline = false;
+    for (let arm in arms) {
+      if (isInlineType(arm)) {
+        anyInline = true;
+        break;
+      }
+    }
+    for (let arm in arms) {
+      out.push(if (anyInline && !isInlineType(arm)) inlineTupleArmOf(arm) else arm);
+    }
+    return out;
+  }
+  for (let arm in arms) {
+    out.push(if (isInlineType(arm)) boxedFormOf(arm) else arm);
+  }
+  return out;
+}
+
+/**
  * Resolve the operand of `inline` to the unboxed form of its type.
  *
  * A tuple written in place has its elements resolved here, where they may

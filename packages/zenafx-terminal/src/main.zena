@@ -9,7 +9,6 @@ import {HashMap} from 'zena:collections';
 import {
   Disposable,
   Option,
-  Some,
   StringBuilder,
   none,
   some,
@@ -636,10 +635,9 @@ final class NativeTerminalApp extends View {
 
   async #pumpMicroAppMessages(mounted: MountedMicroApp, stream: Stream<FixedArray<u8>>): Future<void> {
     while (true) {
-      let ev = await stream.readOne();
-      if (ev is Some<FixedArray<u8>>) {
+      if (let (true, bytes) = await stream.readOne()) {
         if (!mounted.noreply) {
-          let encoded = encodeBytesBase64(ev.value);
+          let encoded = encodeBytesBase64(bytes);
           this.#sendApcReply(`a=msg,id=${mounted.id}`, encoded);
         }
       } else {
@@ -658,7 +656,7 @@ final class NativeTerminalApp extends View {
       case ExitKind.Closed: 'closed'
       case ExitKind.Trapped: 'trapped'
     };
-    let summary = if (let Some {value} = exit.summary) value else '';
+    let summary = exit.summary ?? '';
 
     if (!mounted.noreply) {
       if (summary.length > 0) {

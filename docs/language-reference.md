@@ -6219,7 +6219,7 @@ always empty: it is there so that a `Step<T>` is also an
 `zena:async` declares the asynchronous counterparts. An
 `AsyncIterator<T>`'s `next()` may also answer `(2, _, future)`: the
 value, or the end, is still coming, and the future settles with
-`Some(value)` or `None`:
+`(true, value)` or `(false, _)`:
 
 ```zena
 export type AsyncStep<V> =
@@ -6947,11 +6947,10 @@ released where it is dropped, as an owner is: the class's `[release]`,
 synthesized when it declares none, releases what its `T` fields own. A
 pattern that takes
 such an instance apart (`let {value} = holder`) moves it, and the
-owners go to the pattern's bindings. The standard library's `Some` is
-such a class, so an `Option<Own<File>>` moves like the owner, the owner
-comes out with `if (let Some {value} = o)`, and an option nobody takes
-apart is released where it is dropped; at a first-class type,
-`o.value` is an ordinary read.
+owners go to the pattern's bindings. For `Option<Own<File>>` (the tuple
+union `(true, Own<File>) | (false, _)`), the owner likewise moves out
+with `if (let (true, value) = o)`, and an option nobody takes apart is
+released where it is dropped.
 
 ```zena
 class Slot<scoped T> {

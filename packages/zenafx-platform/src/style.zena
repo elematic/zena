@@ -124,7 +124,7 @@ import {
   InspectNodeStyles,
 } from 'zenafx:platform/runtime';
 import {GrowableArray, HashMap} from 'zena:collections';
-import {Option, Some, some, none} from 'zena:core';
+import {Option, some, none} from 'zena:core';
 import {
   AttachedSheet,
   LogicalNode,
@@ -1470,7 +1470,7 @@ function readAttrAsValue(node: LogicalNode, key: StyleKey): Option<StyleValue> {
       return someVal(new StyleValueFlag(readHostFlagAttr(node, ha)));
     }
     let num = readHostNumberAttr(node, ha);
-    if (let Some {value} = num) {
+    if (let (true, value) = num) {
       return someVal(new StyleValueNumber(value));
     }
     return none;
@@ -1528,7 +1528,7 @@ function readConditionFlag(node: LogicalNode, key: StyleKey): boolean {
   // Inheriting property tested by the value arriving from above.
   let pid = propertyIdOf(key);
   if (pid != 0 as u32) {
-    if (let Some {value} = readInheritedFromParent(node, pid)) {
+    if (let (true, value) = readInheritedFromParent(node, pid)) {
       if (value is StyleValueFlag) {
         return value.value;
       }
@@ -1554,7 +1554,7 @@ function readConditionNumber(node: LogicalNode, key: StyleKey): Option<f32> {
   }
   let pid = propertyIdOf(key);
   if (pid != 0 as u32) {
-    if (let Some {value} = readInheritedFromParent(node, pid)) {
+    if (let (true, value) = readInheritedFromParent(node, pid)) {
       if (value is StyleValueNumber) {
         return some(value.value);
       }
@@ -1564,7 +1564,7 @@ function readConditionNumber(node: LogicalNode, key: StyleKey): Option<f32> {
 }
 
 function matchesRange(val: f32, rt: RangeTest): boolean {
-  if (let Some {value as lo} = rt.min) {
+  if (let (true, lo) = rt.min) {
     if (rt.minInclusive) {
       if (val < lo) {
         return false;
@@ -1573,7 +1573,7 @@ function matchesRange(val: f32, rt: RangeTest): boolean {
       return false;
     }
   }
-  if (let Some {value as hi} = rt.max) {
+  if (let (true, hi) = rt.max) {
     if (rt.maxInclusive) {
       if (val > hi) {
         return false;
@@ -1628,7 +1628,7 @@ export function evalCondition(node: LogicalNode, scopeRootId: u32, conds: Array<
   }
   if (c is ConditionRange) {
     let rt = c.value;
-    if (let Some {value} = readConditionNumber(node, rt.key)) {
+    if (let (true, value) = readConditionNumber(node, rt.key)) {
       return matchesRange(value, rt);
     }
     return false;
@@ -1693,7 +1693,7 @@ function recordDeclaration(decl: Declaration, ownOrdinary: HashMap<u32, StyleVal
 
 function applySheetRules(node: LogicalNode, scopeRootId: u32, sheet: StylesheetDef, ownOrdinary: HashMap<u32, StyleValue>, ownDefault: HashMap<u32, StyleValue>) {
   for (let r in sheet.rules) {
-    let holds = if (let Some {value as condIdx} = r.when) {
+    let holds = if (let (true, condIdx) = r.when) {
       evalCondition(node, scopeRootId, sheet.conditions, condIdx);
     } else {
       true;
@@ -1707,33 +1707,29 @@ function applySheetRules(node: LogicalNode, scopeRootId: u32, sheet: StylesheetD
 }
 
 function evalDeclValue(node: LogicalNode, pid: u32, raw: StyleValue, visiting: HashMap<u32, boolean> | null): Option<StyleValue> {
-  let expectedOpt = propValueType(pid);
-  if (!(expectedOpt is Some<ValueType>)) {
-    return none;
-  }
-  let expected = expectedOpt.value;
-
-  var resolved: Option<StyleValue> = none;
-  if (raw is StyleValueUseProp) {
-    let targetPid = propertyIdOf(raw.value);
-    if (targetPid != 0 as u32) {
-      let nextVisiting = if (visiting != null) {
-        visiting;
-      } else {
-        let m: HashMap<u32, boolean> = {pid => true};
-        m;
-      };
-      resolved = resolvePropIdOnNode(node, targetPid, nextVisiting);
+  if (let (true, expected) = propValueType(pid)) {
+    var resolved: Option<StyleValue> = none;
+    if (raw is StyleValueUseProp) {
+      let targetPid = propertyIdOf(raw.value);
+      if (targetPid != 0 as u32) {
+        let nextVisiting = if (visiting != null) {
+          visiting;
+        } else {
+          let m: HashMap<u32, boolean> = {pid => true};
+          m;
+        };
+        resolved = resolvePropIdOnNode(node, targetPid, nextVisiting);
+      }
+    } else if (raw is StyleValueUseAttribute) {
+      resolved = readAttrAsValue(node, raw.value);
+    } else {
+      resolved = some(raw);
     }
-  } else if (raw is StyleValueUseAttribute) {
-    resolved = readAttrAsValue(node, raw.value);
-  } else {
-    resolved = some(raw);
-  }
 
-  if (let Some {value} = resolved) {
-    if (valueMatchesType(value, expected)) {
-      return some(value);
+    if (let (true, value) = resolved) {
+      if (valueMatchesType(value, expected)) {
+        return some(value);
+      }
     }
   }
   return none;
@@ -1782,7 +1778,7 @@ function resolvePropIdOnNode(node: LogicalNode, pid: u32, visiting: HashMap<u32,
   };
 
   // 2. Inherited ordinary declaration from nearest ancestor.
-  if (!(result is Some<StyleValue>)
+  if (result == none
     && inherits
     && parent != null
     && parent.effectiveOrdinary.size > 0) {
@@ -1792,14 +1788,14 @@ function resolvePropIdOnNode(node: LogicalNode, pid: u32, visiting: HashMap<u32,
   }
 
   // 3. Default declaration on this node.
-  if (!(result is Some<StyleValue>) && !ownDefEmpty) {
+  if (result == none && !ownDefEmpty) {
     if (let (true, rawDef) = node.ownDefault.get(pid)) {
       result = evalDeclValue(node, pid, rawDef, visiting);
     }
   }
 
   // 4. Inherited default declaration from nearest ancestor.
-  if (!(result is Some<StyleValue>)
+  if (result == none
     && inherits
     && parent != null
     && parent.effectiveDefault.size > 0) {
@@ -1809,7 +1805,7 @@ function resolvePropIdOnNode(node: LogicalNode, pid: u32, visiting: HashMap<u32,
   }
 
   // 5. Platform standard inheriting property defaults.
-  if (!(result is Some<StyleValue>)
+  if (result == none
     && pid >= BP_COLOR_SCHEME
     && pid <= BP_FOCUS_RING_COLOR) {
     result = platformDefaultProperty(pid);
@@ -1938,7 +1934,7 @@ function resolveNodeAndSubtree(node: LogicalNode, ops: GrowableArray<RenderOp>, 
     let nextOrd = cloneValueMap(parentOrd);
     for (let pid in node.ownOrdinary.keys()) {
       if (isInheritingPropId(pid)) {
-        if (let Some {value} = evalDeclValue(
+        if (let (true, value) = evalDeclValue(
           node,
           pid,
           node.ownOrdinary[pid],
@@ -1957,7 +1953,7 @@ function resolveNodeAndSubtree(node: LogicalNode, ops: GrowableArray<RenderOp>, 
     let nextDef = cloneValueMap(parentDef);
     for (let pid in node.ownDefault.keys()) {
       if (isInheritingPropId(pid)) {
-        if (let Some {value} = evalDeclValue(
+        if (let (true, value) = evalDeclValue(
           node,
           pid,
           node.ownDefault[pid],
@@ -2017,7 +2013,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
   // --- Box ---
   let baseBox = node.ownBox;
   let nextBox = if (hasOwn) {
-    let width: Length = if (let Some {value} = getResolved(node, BP_WIDTH)) {
+    let width: Length = if (let (true, value) = getResolved(node, BP_WIDTH)) {
       if (value is StyleValueLength) {
         value.value;
       } else {
@@ -2026,7 +2022,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.width;
     };
-    let height: Length = if (let Some {value} = getResolved(node, BP_HEIGHT)) {
+    let height: Length = if (let (true, value) = getResolved(node, BP_HEIGHT)) {
       if (value is StyleValueLength) {
         value.value;
       } else {
@@ -2035,7 +2031,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.height;
     };
-    let grow: f32 = if (let Some {value} = getResolved(node, BP_GROW)) {
+    let grow: f32 = if (let (true, value) = getResolved(node, BP_GROW)) {
       if (value is StyleValueNumber) {
         value.value;
       } else {
@@ -2044,7 +2040,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.grow;
     };
-    let shrink: f32 = if (let Some {value} = getResolved(node, BP_SHRINK)) {
+    let shrink: f32 = if (let (true, value) = getResolved(node, BP_SHRINK)) {
       if (value is StyleValueNumber) {
         value.value;
       } else {
@@ -2053,7 +2049,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.shrink;
     };
-    let pTop: f32 = if (let Some {value} = getResolved(node, BP_PADDING_TOP)) {
+    let pTop: f32 = if (let (true, value) = getResolved(node, BP_PADDING_TOP)) {
       if (value is StyleValueNumber) {
         value.value;
       } else {
@@ -2062,7 +2058,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.padding.top;
     };
-    let pRight: f32 = if (let Some {value} = getResolved(
+    let pRight: f32 = if (let (true, value) = getResolved(
       node,
       BP_PADDING_RIGHT
     )) {
@@ -2074,7 +2070,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.padding.right;
     };
-    let pBottom: f32 = if (let Some {value} = getResolved(
+    let pBottom: f32 = if (let (true, value) = getResolved(
       node,
       BP_PADDING_BOTTOM
     )) {
@@ -2086,7 +2082,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.padding.bottom;
     };
-    let pLeft: f32 = if (let Some {value} = getResolved(
+    let pLeft: f32 = if (let (true, value) = getResolved(
       node,
       BP_PADDING_LEFT
     )) {
@@ -2098,7 +2094,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.padding.left;
     };
-    let overX: Overflow = if (let Some {value} = getResolved(
+    let overX: Overflow = if (let (true, value) = getResolved(
       node,
       BP_OVERFLOW_X
     )) {
@@ -2110,7 +2106,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.overflowX;
     };
-    let overY: Overflow = if (let Some {value} = getResolved(
+    let overY: Overflow = if (let (true, value) = getResolved(
       node,
       BP_OVERFLOW_Y
     )) {
@@ -2123,7 +2119,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
       baseBox.overflowY;
     };
 
-    let minWidth = if (let Some {value} = getResolved(node, BP_MIN_WIDTH)) {
+    let minWidth = if (let (true, value) = getResolved(node, BP_MIN_WIDTH)) {
       if (value is StyleValueLength) {
         value.value;
       } else {
@@ -2132,7 +2128,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.minWidth;
     };
-    let maxWidth = if (let Some {value} = getResolved(node, BP_MAX_WIDTH)) {
+    let maxWidth = if (let (true, value) = getResolved(node, BP_MAX_WIDTH)) {
       if (value is StyleValueLength) {
         value.value;
       } else {
@@ -2141,7 +2137,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.maxWidth;
     };
-    let minHeight = if (let Some {value} = getResolved(node, BP_MIN_HEIGHT)) {
+    let minHeight = if (let (true, value) = getResolved(node, BP_MIN_HEIGHT)) {
       if (value is StyleValueLength) {
         value.value;
       } else {
@@ -2150,7 +2146,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.minHeight;
     };
-    let maxHeight = if (let Some {value} = getResolved(node, BP_MAX_HEIGHT)) {
+    let maxHeight = if (let (true, value) = getResolved(node, BP_MAX_HEIGHT)) {
       if (value is StyleValueLength) {
         value.value;
       } else {
@@ -2159,7 +2155,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.maxHeight;
     };
-    let aspectRatio: Option<f32> = if (let Some {value} = getResolved(
+    let aspectRatio: Option<f32> = if (let (true, value) = getResolved(
       node,
       BP_ASPECT_RATIO
     )) {
@@ -2171,7 +2167,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.aspectRatio;
     };
-    let alignSelf: Option<Align> = if (let Some {value} = getResolved(
+    let alignSelf: Option<Align> = if (let (true, value) = getResolved(
       node,
       BP_ALIGN_SELF
     )) {
@@ -2183,7 +2179,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.alignSelf;
     };
-    let mTop: f32 = if (let Some {value} = getResolved(node, BP_MARGIN_TOP)) {
+    let mTop: f32 = if (let (true, value) = getResolved(node, BP_MARGIN_TOP)) {
       if (value is StyleValueNumber) {
         value.value;
       } else {
@@ -2192,7 +2188,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.margin.top;
     };
-    let mRight: f32 = if (let Some {value} = getResolved(
+    let mRight: f32 = if (let (true, value) = getResolved(
       node,
       BP_MARGIN_RIGHT
     )) {
@@ -2204,7 +2200,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.margin.right;
     };
-    let mBottom: f32 = if (let Some {value} = getResolved(
+    let mBottom: f32 = if (let (true, value) = getResolved(
       node,
       BP_MARGIN_BOTTOM
     )) {
@@ -2216,7 +2212,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.margin.bottom;
     };
-    let mLeft: f32 = if (let Some {value} = getResolved(node, BP_MARGIN_LEFT)) {
+    let mLeft: f32 = if (let (true, value) = getResolved(node, BP_MARGIN_LEFT)) {
       if (value is StyleValueNumber) {
         value.value;
       } else {
@@ -2225,7 +2221,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.margin.left;
     };
-    let pos: Position = if (let Some {value} = getResolved(node, BP_POSITION)) {
+    let pos: Position = if (let (true, value) = getResolved(node, BP_POSITION)) {
       if (value is StyleValueKeyword) {
         decodePosition(value.value);
       } else {
@@ -2234,7 +2230,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.position;
     };
-    let insTop = if (let Some {value} = getResolved(node, BP_INSET_TOP)) {
+    let insTop = if (let (true, value) = getResolved(node, BP_INSET_TOP)) {
       if (value is StyleValueLength) {
         value.value;
       } else {
@@ -2243,7 +2239,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.inset.top;
     };
-    let insRight = if (let Some {value} = getResolved(node, BP_INSET_RIGHT)) {
+    let insRight = if (let (true, value) = getResolved(node, BP_INSET_RIGHT)) {
       if (value is StyleValueLength) {
         value.value;
       } else {
@@ -2252,7 +2248,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.inset.right;
     };
-    let insBottom = if (let Some {value} = getResolved(node, BP_INSET_BOTTOM)) {
+    let insBottom = if (let (true, value) = getResolved(node, BP_INSET_BOTTOM)) {
       if (value is StyleValueLength) {
         value.value;
       } else {
@@ -2261,7 +2257,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.inset.bottom;
     };
-    let insLeft = if (let Some {value} = getResolved(node, BP_INSET_LEFT)) {
+    let insLeft = if (let (true, value) = getResolved(node, BP_INSET_LEFT)) {
       if (value is StyleValueLength) {
         value.value;
       } else {
@@ -2270,7 +2266,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseBox.inset.left;
     };
-    let scale = if (let Some {value} = getResolved(node, BP_SCALE)) {
+    let scale = if (let (true, value) = getResolved(node, BP_SCALE)) {
       if (value is StyleValueNumber && value.value > 0.0) {
         value.value;
       } else {
@@ -2312,7 +2308,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
   var nextLayout = node.layout;
   if (hasOwn && node.layout is LayoutFlex) {
     let f = (node.layout as LayoutFlex).value;
-    let axis = if (let Some {value} = getResolved(node, BP_AXIS)) {
+    let axis = if (let (true, value) = getResolved(node, BP_AXIS)) {
       if (value is StyleValueKeyword) {
         decodeAxis(value.value);
       } else {
@@ -2321,7 +2317,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       f.axis;
     };
-    let justify = if (let Some {value} = getResolved(node, BP_JUSTIFY)) {
+    let justify = if (let (true, value) = getResolved(node, BP_JUSTIFY)) {
       if (value is StyleValueKeyword) {
         decodeJustify(value.value);
       } else {
@@ -2330,7 +2326,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       f.justifyContent;
     };
-    let align = if (let Some {value} = getResolved(node, BP_ALIGN)) {
+    let align = if (let (true, value) = getResolved(node, BP_ALIGN)) {
       if (value is StyleValueKeyword) {
         decodeAlign(value.value);
       } else {
@@ -2339,7 +2335,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       f.alignItems;
     };
-    let wrap = if (let Some {value} = getResolved(node, BP_FLEX_WRAP)) {
+    let wrap = if (let (true, value) = getResolved(node, BP_FLEX_WRAP)) {
       if (value is StyleValueKeyword) {
         decodeFlexWrap(value.value);
       } else {
@@ -2348,7 +2344,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       f.wrap;
     };
-    let gap = if (let Some {value} = getResolved(node, BP_GAP)) {
+    let gap = if (let (true, value) = getResolved(node, BP_GAP)) {
       if (value is StyleValueNumber) {
         value.value;
       } else {
@@ -2360,7 +2356,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     nextLayout = new LayoutFlex(new Flex(axis, justify, align, wrap, gap));
   } else if (hasOwn && node.layout is LayoutFlow) {
     let fl = (node.layout as LayoutFlow).value;
-    let ta = if (let Some {value} = getResolved(node, BP_TEXT_ALIGN)) {
+    let ta = if (let (true, value) = getResolved(node, BP_TEXT_ALIGN)) {
       if (value is StyleValueKeyword) {
         decodeTextAlign(value.value);
       } else {
@@ -2369,7 +2365,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       fl.align;
     };
-    let lh: Option<f32> = if (let Some {value} = getResolved(
+    let lh: Option<f32> = if (let (true, value) = getResolved(
       node,
       BP_LINE_HEIGHT
     )) {
@@ -2395,7 +2391,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
   if (baseStyle is NodeStyleText && hasAnyResolved) {
     let tc = baseStyle.value;
     let baseTs = tc.style;
-    let fam = if (let Some {value} = getResolved(node, BP_TEXT_FAMILY)) {
+    let fam = if (let (true, value) = getResolved(node, BP_TEXT_FAMILY)) {
       if (value is StyleValueText) {
         value.value;
       } else {
@@ -2404,7 +2400,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseTs.family;
     };
-    let sz = if (let Some {value} = getResolved(node, BP_TEXT_SIZE)) {
+    let sz = if (let (true, value) = getResolved(node, BP_TEXT_SIZE)) {
       if (value is StyleValueNumber) {
         value.value;
       } else {
@@ -2413,7 +2409,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseTs.size;
     };
-    let wt: u16 = if (let Some {value} = getResolved(node, BP_TEXT_WEIGHT)) {
+    let wt: u16 = if (let (true, value) = getResolved(node, BP_TEXT_WEIGHT)) {
       if (value is StyleValueNumber) {
         value.value as i32 as u16;
       } else {
@@ -2422,7 +2418,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseTs.weight;
     };
-    let it = if (let Some {value} = getResolved(node, BP_TEXT_ITALIC)) {
+    let it = if (let (true, value) = getResolved(node, BP_TEXT_ITALIC)) {
       if (value is StyleValueFlag) {
         value.value;
       } else {
@@ -2431,7 +2427,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseTs.italic;
     };
-    let col = if (let Some {value} = getResolved(node, BP_TEXT_COLOR)) {
+    let col = if (let (true, value) = getResolved(node, BP_TEXT_COLOR)) {
       if (value is StyleValueColor) {
         value.value;
       } else {
@@ -2440,7 +2436,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseTs.color;
     };
-    let deco = if (let Some {value} = getResolved(node, BP_TEXT_DECORATION)) {
+    let deco = if (let (true, value) = getResolved(node, BP_TEXT_DECORATION)) {
       if (value is StyleValueKeyword) {
         decodeTextDecoration(value.value);
       } else {
@@ -2449,7 +2445,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseTs.decoration;
     };
-    let ls = if (let Some {value} = getResolved(node, BP_LETTER_SPACING)) {
+    let ls = if (let (true, value) = getResolved(node, BP_LETTER_SPACING)) {
       if (value is StyleValueNumber) {
         value.value;
       } else {
@@ -2458,7 +2454,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseTs.letterSpacing;
     };
-    let ws = if (let Some {value} = getResolved(node, BP_WHITE_SPACE)) {
+    let ws = if (let (true, value) = getResolved(node, BP_WHITE_SPACE)) {
       if (value is StyleValueKeyword) {
         decodeWhiteSpace(value.value);
       } else {
@@ -2467,7 +2463,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       baseTs.whiteSpace;
     };
-    let tov = if (let Some {value} = getResolved(node, BP_TEXT_OVERFLOW)) {
+    let tov = if (let (true, value) = getResolved(node, BP_TEXT_OVERFLOW)) {
       if (value is StyleValueKeyword) {
         decodeTextOverflow(value.value);
       } else {
@@ -2480,7 +2476,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     nextStyle = new NodeStyleText(new TextContent(tc.content, nextTs));
   } else if (baseStyle is NodeStyleVector && hasAnyResolved) {
     let vg = baseStyle.value;
-    let col = if (let Some {value} = getResolved(node, BP_TEXT_COLOR)) {
+    let col = if (let (true, value) = getResolved(node, BP_TEXT_COLOR)) {
       if (value is StyleValueColor) {
         value.value;
       } else {
@@ -2490,7 +2486,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
       vg.color;
     };
     let opVal = if (hasOwn) {
-      if (let Some {value} = getResolved(node, BP_OPACITY)) {
+      if (let (true, value) = getResolved(node, BP_OPACITY)) {
         if (value is StyleValueNumber) {
           value.value;
         } else {
@@ -2507,7 +2503,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     );
   } else if (baseStyle is NodeStyleImage && hasOwn) {
     let ic = baseStyle.value;
-    let opVal = if (let Some {value} = getResolved(node, BP_OPACITY)) {
+    let opVal = if (let (true, value) = getResolved(node, BP_OPACITY)) {
       if (value is StyleValueNumber) {
         value.value;
       } else {
@@ -2516,7 +2512,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     } else {
       ic.opacity;
     };
-    let crVal = if (let Some {value} = getResolved(node, BP_CORNER_RADIUS)) {
+    let crVal = if (let (true, value) = getResolved(node, BP_CORNER_RADIUS)) {
       if (value is StyleValueNumber) {
         value.value;
       } else {
@@ -2556,35 +2552,35 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
     let outColRes = getResolved(node, BP_OUTLINE_COLOR);
     let outOffRes = getResolved(node, BP_OUTLINE_OFFSET);
 
-    let anySideColor = bcTopRes is Some<StyleValue>
-      || bcRightRes is Some<StyleValue>
-      || bcBottomRes is Some<StyleValue>
-      || bcLeftRes is Some<StyleValue>;
-    let anySideWidth = bwTopRes is Some<StyleValue>
-      || bwRightRes is Some<StyleValue>
-      || bwBottomRes is Some<StyleValue>
-      || bwLeftRes is Some<StyleValue>;
-    let anyCorner = crTlRes is Some<StyleValue>
-      || crTrRes is Some<StyleValue>
-      || crBrRes is Some<StyleValue>
-      || crBlRes is Some<StyleValue>;
-    let anyShadow = shOxRes is Some<StyleValue>
-      || shOyRes is Some<StyleValue>
-      || shBlurRes is Some<StyleValue>
-      || shSpreadRes is Some<StyleValue>
-      || shColRes is Some<StyleValue>;
-    let anyOutline = outWRes is Some<StyleValue>
-      || outColRes is Some<StyleValue>
-      || outOffRes is Some<StyleValue>;
+    let anySideColor = bcTopRes != none
+      || bcRightRes != none
+      || bcBottomRes != none
+      || bcLeftRes != none;
+    let anySideWidth = bwTopRes != none
+      || bwRightRes != none
+      || bwBottomRes != none
+      || bwLeftRes != none;
+    let anyCorner = crTlRes != none
+      || crTrRes != none
+      || crBrRes != none
+      || crBlRes != none;
+    let anyShadow = shOxRes != none
+      || shOyRes != none
+      || shBlurRes != none
+      || shSpreadRes != none
+      || shColRes != none;
+    let anyOutline = outWRes != none
+      || outColRes != none
+      || outOffRes != none;
 
-    let anyBoxOverride = bgRes is Some<StyleValue>
-      || bcRes is Some<StyleValue>
+    let anyBoxOverride = bgRes != none
+      || bcRes != none
       || anySideColor
-      || bwRes is Some<StyleValue>
+      || bwRes != none
       || anySideWidth
-      || crRes is Some<StyleValue>
+      || crRes != none
       || anyCorner
-      || opRes is Some<StyleValue>
+      || opRes != none
       || anyShadow
       || anyOutline;
 
@@ -2594,7 +2590,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
       } else {
         defaultBoxStyle;
       };
-      let bg: Option<Color> = if (let Some {value} = bgRes) {
+      let bg: Option<Color> = if (let (true, value) = bgRes) {
         if (value is StyleValueColor) {
           some(value.value);
         } else {
@@ -2603,7 +2599,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
       } else {
         baseBs.background;
       };
-      let bc: Option<Color> = if (let Some {value} = bcRes) {
+      let bc: Option<Color> = if (let (true, value) = bcRes) {
         if (value is StyleValueColor) {
           some(value.value);
         } else {
@@ -2613,12 +2609,12 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
         baseBs.borderColor;
       };
       let bcs: Option<BorderColors> = if (anySideColor) {
-        let baseBc = if (let Some {value} = baseBs.borderColors) {
+        let baseBc = if (let (true, value) = baseBs.borderColors) {
           value;
         } else {
           new BorderColors(none, none, none, none);
         };
-        let ct: Option<Color> = if (let Some {value} = bcTopRes) {
+        let ct: Option<Color> = if (let (true, value) = bcTopRes) {
           if (value is StyleValueColor) {
             some(value.value);
           } else {
@@ -2627,7 +2623,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
         } else {
           baseBc.top;
         };
-        let crC: Option<Color> = if (let Some {value} = bcRightRes) {
+        let crC: Option<Color> = if (let (true, value) = bcRightRes) {
           if (value is StyleValueColor) {
             some(value.value);
           } else {
@@ -2636,7 +2632,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
         } else {
           baseBc.right;
         };
-        let cb: Option<Color> = if (let Some {value} = bcBottomRes) {
+        let cb: Option<Color> = if (let (true, value) = bcBottomRes) {
           if (value is StyleValueColor) {
             some(value.value);
           } else {
@@ -2645,7 +2641,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
         } else {
           baseBc.bottom;
         };
-        let cl: Option<Color> = if (let Some {value} = bcLeftRes) {
+        let cl: Option<Color> = if (let (true, value) = bcLeftRes) {
           if (value is StyleValueColor) {
             some(value.value);
           } else {
@@ -2658,7 +2654,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
       } else {
         baseBs.borderColors;
       };
-      let bw = if (let Some {value} = bwRes) {
+      let bw = if (let (true, value) = bwRes) {
         if (value is StyleValueNumber) {
           value.value;
         } else {
@@ -2668,12 +2664,12 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
         baseBs.borderWidth;
       };
       let bws: Option<Edges> = if (anySideWidth) {
-        let baseBw = if (let Some {value} = baseBs.borderWidths) {
+        let baseBw = if (let (true, value) = baseBs.borderWidths) {
           value;
         } else {
           new Edges(bw, bw, bw, bw);
         };
-        let wt = if (let Some {value} = bwTopRes) {
+        let wt = if (let (true, value) = bwTopRes) {
           if (value is StyleValueNumber) {
             value.value;
           } else {
@@ -2682,7 +2678,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
         } else {
           baseBw.top;
         };
-        let wr = if (let Some {value} = bwRightRes) {
+        let wr = if (let (true, value) = bwRightRes) {
           if (value is StyleValueNumber) {
             value.value;
           } else {
@@ -2691,7 +2687,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
         } else {
           baseBw.right;
         };
-        let wb = if (let Some {value} = bwBottomRes) {
+        let wb = if (let (true, value) = bwBottomRes) {
           if (value is StyleValueNumber) {
             value.value;
           } else {
@@ -2700,7 +2696,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
         } else {
           baseBw.bottom;
         };
-        let wl = if (let Some {value} = bwLeftRes) {
+        let wl = if (let (true, value) = bwLeftRes) {
           if (value is StyleValueNumber) {
             value.value;
           } else {
@@ -2713,7 +2709,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
       } else {
         baseBs.borderWidths;
       };
-      let cr = if (let Some {value} = crRes) {
+      let cr = if (let (true, value) = crRes) {
         if (value is StyleValueNumber) {
           value.value;
         } else {
@@ -2723,12 +2719,12 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
         baseBs.cornerRadius;
       };
       let crs: Option<Corners> = if (anyCorner) {
-        let baseCr = if (let Some {value} = baseBs.cornerRadii) {
+        let baseCr = if (let (true, value) = baseBs.cornerRadii) {
           value;
         } else {
           new Corners(cr, cr, cr, cr);
         };
-        let tl = if (let Some {value} = crTlRes) {
+        let tl = if (let (true, value) = crTlRes) {
           if (value is StyleValueNumber) {
             value.value;
           } else {
@@ -2737,7 +2733,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
         } else {
           baseCr.topLeft;
         };
-        let tr = if (let Some {value} = crTrRes) {
+        let tr = if (let (true, value) = crTrRes) {
           if (value is StyleValueNumber) {
             value.value;
           } else {
@@ -2746,7 +2742,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
         } else {
           baseCr.topRight;
         };
-        let br = if (let Some {value} = crBrRes) {
+        let br = if (let (true, value) = crBrRes) {
           if (value is StyleValueNumber) {
             value.value;
           } else {
@@ -2755,7 +2751,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
         } else {
           baseCr.bottomRight;
         };
-        let bl = if (let Some {value} = crBlRes) {
+        let bl = if (let (true, value) = crBlRes) {
           if (value is StyleValueNumber) {
             value.value;
           } else {
@@ -2768,7 +2764,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
       } else {
         baseBs.cornerRadii;
       };
-      let op = if (let Some {value} = opRes) {
+      let op = if (let (true, value) = opRes) {
         if (value is StyleValueNumber) {
           value.value;
         } else {
@@ -2779,39 +2775,39 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
       };
       let sh: Option<Shadow> = if (anyShadow) {
         let baseSh = baseBs.shadow;
-        let colOpt: Option<Color> = if (let Some {value} = shColRes) {
+        let colOpt: Option<Color> = if (let (true, value) = shColRes) {
           if (value is StyleValueColor) {
             some(value.value);
           } else {
             none;
           };
-        } else if (let Some {value} = baseSh) {
+        } else if (let (true, value) = baseSh) {
           some(value.color);
         } else {
           none;
         };
-        if (let Some {value} = colOpt) {
-          let defOx: f32 = if (let Some {value as bs} = baseSh) {
+        if (let (true, value) = colOpt) {
+          let defOx: f32 = if (let (true, bs) = baseSh) {
             bs.offsetX;
           } else {
             0.0;
           };
-          let defOy: f32 = if (let Some {value as bs} = baseSh) {
+          let defOy: f32 = if (let (true, bs) = baseSh) {
             bs.offsetY;
           } else {
             0.0;
           };
-          let defBl: f32 = if (let Some {value as bs} = baseSh) {
+          let defBl: f32 = if (let (true, bs) = baseSh) {
             bs.blur;
           } else {
             0.0;
           };
-          let defSp: f32 = if (let Some {value as bs} = baseSh) {
+          let defSp: f32 = if (let (true, bs) = baseSh) {
             bs.spread;
           } else {
             0.0;
           };
-          let ox = if (let Some {value as v} = shOxRes) {
+          let ox = if (let (true, v) = shOxRes) {
             if (v is StyleValueNumber) {
               v.value;
             } else {
@@ -2820,7 +2816,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
           } else {
             defOx;
           };
-          let oy = if (let Some {value as v} = shOyRes) {
+          let oy = if (let (true, v) = shOyRes) {
             if (v is StyleValueNumber) {
               v.value;
             } else {
@@ -2829,7 +2825,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
           } else {
             defOy;
           };
-          let bl = if (let Some {value as v} = shBlurRes) {
+          let bl = if (let (true, v) = shBlurRes) {
             if (v is StyleValueNumber) {
               v.value;
             } else {
@@ -2838,7 +2834,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
           } else {
             defBl;
           };
-          let sp = if (let Some {value as v} = shSpreadRes) {
+          let sp = if (let (true, v) = shSpreadRes) {
             if (v is StyleValueNumber) {
               v.value;
             } else {
@@ -2856,17 +2852,17 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
       };
       let outl: Option<Outline> = if (anyOutline) {
         let baseOut = baseBs.outline;
-        let defW: f32 = if (let Some {value as bo} = baseOut) {
+        let defW: f32 = if (let (true, bo) = baseOut) {
           bo.width;
         } else {
           0.0;
         };
-        let defOff: f32 = if (let Some {value as bo} = baseOut) {
+        let defOff: f32 = if (let (true, bo) = baseOut) {
           bo.offset;
         } else {
           0.0;
         };
-        let ow = if (let Some {value as v} = outWRes) {
+        let ow = if (let (true, v) = outWRes) {
           if (v is StyleValueNumber) {
             v.value;
           } else {
@@ -2875,7 +2871,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
         } else {
           defW;
         };
-        let ooff = if (let Some {value as v} = outOffRes) {
+        let ooff = if (let (true, v) = outOffRes) {
           if (v is StyleValueNumber) {
             v.value;
           } else {
@@ -2884,16 +2880,16 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
         } else {
           defOff;
         };
-        let ocolOpt: Option<Color> = if (let Some {value as v} = outColRes) {
+        let ocolOpt: Option<Color> = if (let (true, v) = outColRes) {
           if (v is StyleValueColor) {
             some(v.value);
           } else {
             none;
           };
-        } else if (let Some {value as bo} = baseOut) {
+        } else if (let (true, bo) = baseOut) {
           some(bo.color);
         } else if (ow > 0.0) {
-          if (let Some {value as frc} = getResolved(
+          if (let (true, frc) = getResolved(
             node,
             BP_FOCUS_RING_COLOR
           )) {
@@ -2909,7 +2905,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
           none;
         };
         if (ow > 0.0) {
-          if (let Some {value as c} = ocolOpt) {
+          if (let (true, c) = ocolOpt) {
             some(new Outline(ow, c, ooff));
           } else {
             none;
@@ -2951,7 +2947,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
   // parent's already-resolved cursor (which carries inherited stylesheet or
   // `NodeDef` cursor values down the tree).
   let parentNode = getNode(node.parent);
-  let fallbackCursor = if (let Some {value} = node.ownCursor) {
+  let fallbackCursor = if (let (true, value) = node.ownCursor) {
     value;
   } else {
     parentNode?.resolvedCursor ?? Cursor.Default;
@@ -2959,7 +2955,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
   let hasOwnCursorRule = node.ownOrdinary.has(BP_CURSOR)
     || node.ownDefault.has(BP_CURSOR);
   let nextCursor = if (hasOwnCursorRule && hasAnyResolved) {
-    if (let Some {value} = getResolved(node, BP_CURSOR)) {
+    if (let (true, value) = getResolved(node, BP_CURSOR)) {
       if (value is StyleValueKeyword) {
         decodeCursor(value.value);
       } else {
@@ -2980,7 +2976,7 @@ function materializeBuiltins(node: LogicalNode, ops: GrowableArray<RenderOp>): b
   let fallbackUnsel = node.ownUnselectable
     || (parentNode?.resolvedUnselectable ?? false);
   let nextUnsel = if (hasAnyResolved) {
-    if (let Some {value} = getResolved(node, BP_USER_SELECT)) {
+    if (let (true, value) = getResolved(node, BP_USER_SELECT)) {
       if (value is StyleValueKeyword) {
         value.value != 0 as u32;
       } else {
@@ -3019,7 +3015,7 @@ export function queryResolvedProperty(node: LogicalNode, key: StyleKey): Option<
     return none;
   }
   let resolved = getResolved(node, pid);
-  if (resolved is Some<StyleValue>) {
+  if (resolved != none) {
     return resolved;
   }
   // Built-in fallbacks when no style-engine rule set them.
@@ -3072,13 +3068,13 @@ export function queryResolvedProperty(node: LogicalNode, key: StyleKey): Option<
   if (node.activeStyle is NodeStyleFill) {
     let bs = (node.activeStyle as NodeStyleFill).value;
     if (pid == BP_BACKGROUND) {
-      if (let Some {value} = bs.background) {
+      if (let (true, value) = bs.background) {
         return someVal(new StyleValueColor(value));
       }
       return none;
     }
     if (pid == BP_BORDER_COLOR) {
-      if (let Some {value} = bs.borderColor) {
+      if (let (true, value) = bs.borderColor) {
         return someVal(new StyleValueColor(value));
       }
       return none;
@@ -3731,17 +3727,13 @@ function formatStyleValue(val: StyleValue): String {
 
 function formatRangeCond(rt: RangeTest) {
   let k = styleKeyName(rt.key);
-  if (rt.min is Some<f32> && rt.max is Some<f32>) {
-    let minVal = (rt.min as Some<f32>).value;
-    let maxVal = (rt.max as Some<f32>).value;
-    return `${minVal} <= ${k} <= ${maxVal}`;
-  }
-  if (rt.min is Some<f32>) {
-    let minVal = (rt.min as Some<f32>).value;
+  if (let (true, minVal) = rt.min) {
+    if (let (true, maxVal) = rt.max) {
+      return `${minVal} <= ${k} <= ${maxVal}`;
+    }
     return `${k} >= ${minVal}`;
   }
-  if (rt.max is Some<f32>) {
-    let maxVal = (rt.max as Some<f32>).value;
+  if (let (true, maxVal) = rt.max) {
     return `${k} <= ${maxVal}`;
   }
   return k;
@@ -3805,7 +3797,7 @@ function toInspectDecl(d: Declaration) {
 function collectSheetMatchedRules(node: LogicalNode, scopeRootId: u32, sheet: StylesheetDef, reach: String, matchedOut: GrowableArray<InspectMatchedRule>, ordOrigins: HashMap<u32, String>, defOrigins: HashMap<u32, String>) {
   for (var ri = 0; ri < sheet.rules.length; ri += 1) {
     let r = sheet.rules[ri];
-    let holds = if (let Some {value as condIdx} = r.when) {
+    let holds = if (let (true, condIdx) = r.when) {
       evalCondition(node, scopeRootId, sheet.conditions, condIdx);
     } else {
       true;
@@ -3813,7 +3805,7 @@ function collectSheetMatchedRules(node: LogicalNode, scopeRootId: u32, sheet: St
     if (!holds) {
       continue;
     }
-    let condLabel = if (let Some {value as condIdx} = r.when) {
+    let condLabel = if (let (true, condIdx) = r.when) {
       formatConditionTree(sheet.conditions, condIdx, 0);
     } else {
       'always';
@@ -3964,7 +3956,7 @@ export function inspectNodeStyles(node: LogicalNode): InspectNodeStyles {
   let parent = getNode(node.parent);
   for (let pid in pidList) {
     let visiting = new HashMap<u32, boolean>();
-    if (let Some {value} = resolvePropIdOnNode(node, pid, visiting)) {
+    if (let (true, value) = resolvePropIdOnNode(node, pid, visiting)) {
       let inherits = isInheritingPropId(pid);
       var isDef = false;
       var origin = 'computed';
@@ -4021,7 +4013,7 @@ export function inspectNodeStyles(node: LogicalNode): InspectNodeStyles {
 
   let numbers = new GrowableArray<InspectNumber>();
   for (let ha in HOST_NUM_INSPECT_ATTRS) {
-    if (let Some {value} = readHostNumberAttr(node, ha)) {
+    if (let (true, value) = readHostNumberAttr(node, ha)) {
       numbers.push(new InspectNumber(hostAttrName(ha), value));
     }
   }

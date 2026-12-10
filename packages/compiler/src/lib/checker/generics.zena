@@ -1332,11 +1332,21 @@ export function inferTypeArg(paramType: Type, argType: Type, inferred: HashMap<T
       }
     }
     case InlineTupleT as pt: {
-      // inline (true, T) against inline (true, i32) or (true, i32) → infer T = i32.
-      let argElems = match (argType) {
-        case InlineTupleT {elementTypes}: elementTypes
-        case TupleT {elementTypes}: elementTypes
-        case _: null
+      // inline (true, T) against inline (true, i32), (true, i32), or a
+      // tagged tuple union like (true, i32) | (false, _) → infer T = i32.
+      let matched = if (let UnionT {types} = argType) {
+        tupleWithSameTag(types, pt)
+      } else {
+        argType
+      };
+      let argElems = if (matched != null) {
+        match (unwrapAliases(matched)) {
+          case InlineTupleT {elementTypes}: elementTypes
+          case TupleT {elementTypes}: elementTypes
+          case _: null
+        }
+      } else {
+        null
       };
       if (argElems != null && pt.elementTypes.length == argElems.length) {
         for (var i = 0; i < pt.elementTypes.length; i += 1) {

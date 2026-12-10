@@ -850,12 +850,6 @@ final class FutureEntry {
 
 /** What one module's rendering pulled in, for its import lines. */
 final class SynthUses {
-  /**
-   * Whether `Option<T>` uses the `Some`/`None` classes rather than the
-   * tuple union `(true, T) | (false, _)`: true while the standard
-   * library still declares `class Some` (`stdlibHasClassOption`).
-   */
-  var classOption = true;
   var hasAsync = false;
   /** Whether a plugin kind's `create` was written — pulls in `claimPlugin`. */
   var plugin = false;
@@ -1081,53 +1075,6 @@ function futurePayloadZenaType(payload: Ty, uses: SynthUses): String {
     return storedResultType(payload, uses);
   }
   return zenaTypeOf(payload, uses);
-}
-
-/**
- * Whether the standard library `host` reads still declares the `Some`
- * class. While it does, `Option<T>` values are built with `some`/`none`
- * and matched with `Some {value}`; once it does not (#1643), they are
- * built with `(true, value)`/`(false, _)` and matched with `(true, v)`.
- * The synthesizer takes this from the library it compiles against, so
- * that the checked-in bootstrap and the compiler it builds agree on the
- * binding types across the change. An unreadable library keeps the
- * class form.
- */
-export async function stdlibHasClassOption(host: CompilerHost): Future<boolean> {
-  var source = "";
-  try {
-    source = await host.readFile("zena:core/option.zena");
-  } catch (e) {
-    return true;
-  }
-  if (source == "") {
-    return true;
-  }
-  return source.contains("class Some");
-}
-
-/** The expression for an absent `Option`. */
-function noneOptionExpr(uses: SynthUses) {
-  return if (uses.classOption) "none" else "(false, _)";
-}
-
-/** The expression for a present `Option` holding `value`. */
-function someOptionExpr(uses: SynthUses, value: String) {
-  return if (uses.classOption) `some(${value})` else `(true, ${value})`;
-}
-
-/** The `if (let ... = ...)` pattern that binds a present `Option`'s value to `bound`. */
-function someOptionPattern(uses: SynthUses, bound: String) {
-  return if (uses.classOption) `Some {value as ${bound}}` else `(true, ${bound})`;
-}
-
-/** The `zena:core` import line for `Option` uses. */
-function optionImportLine(uses: SynthUses): String {
-  return if (uses.classOption) {
-    "import { Option, Some, some, none } from 'zena:core';\n"
-  } else {
-    "import { Option } from 'zena:core';\n"
-  };
 }
 
 /** A stored result's Zena type: `Result<T, E>`. */
@@ -1706,11 +1653,10 @@ function lowerMemStmts(ty: Ty, value: String, ptrExpr: String,
     uses.useAbi("storeU8");
     let payoff = payloadOffset(ty);
     let bound = `o${uses.nextTmp()}`;
-    let pat = someOptionPattern(uses, bound);
     let innerStmt = lowerMemStmts(ty.children[0], bound,
         displaced(ptrExpr, payoff), uses);
     return zena`
-      if (let ${pat} = ${value}) {
+      if (let (true, ${bound}) = ${value}) {
         storeU8(${ptrExpr}, 1);
         ${innerStmt}
       } else {
@@ -1924,7 +1870,7 @@ function lowerFlatStmts(sb: StringBuilder, ty: Ty, value: String,
   if (ty.kind == TyKind.OptionT) {
     uses.option = true;
     let bound = `o${uses.nextTmp()}`;
-    sb.append(indent).append(`if (let ${someOptionPattern(uses, bound)} = ${value}) {\n`);
+    sb.append(indent).append(`if (let (true, ${bound}) = ${value}) {\n`);
     writeSlot(sb, indent + "  ", slots[base], base, "1", "i32");
     lowerFlatStmts(sb, ty.children[0], bound,
         slots, base + 1, indent + "  ", uses);
@@ -2014,14 +1960,12 @@ function emitLiftHelper(entry: LiftEntry, uses: SynthUses) {
     let payoff = payloadOffset(ty);
     let disc = discLoad(1, "ptr", uses);
     let inner = liftExprOf(ty.children[0], `ptr + ${payoff}`, uses);
-    let absent = noneOptionExpr(uses);
-    let present = someOptionExpr(uses, inner);
     return zena`
       function ${entry.name}(ptr: i32): ${retType} {
         if (${disc} == 0) {
-          return ${absent};
+          return (false, _);
         }
-        return ${present};
+        return (true, ${inner});
       }
     `;
   }
@@ -2245,14 +2189,12 @@ function emitFlatLiftHelper(entry: LiftEntry, uses: SynthUses) {
   if (ty.kind == TyKind.OptionT) {
     uses.option = true;
     let inner = liftFlatExpr(ty.children[0], slotTypes, slots, 1, uses);
-    let absent = noneOptionExpr(uses);
-    let present = someOptionExpr(uses, inner);
     return zena`
       function ${entry.name}(${params}): ${retType} {
         if (s0 == 0) {
-          return ${absent};
+          return (false, _);
         }
-        return ${present};
+        return (true, ${inner});
       }
     `;
   }
@@ -2451,7 +2393,7 @@ function emitStreamHelpers(sb: StringBuilder, entry: FutureEntry,
     }
   `;
 
-  let elemPat = someOptionPattern(uses, "v");
+  let elemPat = "(true, v)";
 
   emit(sb, "", zena`
     function liftStream${k}(end: i32): Stream<${z}> {
@@ -3000,7 +2942,6 @@ export async function synthesizeWitModule(host: CompilerHost, canonicalPath: Str
   // The splice appends, so the spans the type text is read from hold.
   // Every read is above this line: what follows writes the module-level
   // state the synthesis reads, and runs without suspending.
-  let classOption = await stdlibHasClassOption(host);
   let witSource = withWasiPackages(
       await readWitSource(host, root), allPackages);
   reinterpretUsed = false;
@@ -3026,7 +2967,6 @@ export async function synthesizeWitModule(host: CompilerHost, canonicalPath: Str
   let body = new StringBuilder();
   let skipped = new StringBuilder();
   let uses = new SynthUses();
-  uses.classOption = classOption;
   for (let item in iface.def.items) {
     if (item.tag != InterfaceItemTag.Func) {
       if (item.tag == InterfaceItemTag.TypeDef) {
@@ -3070,7 +3010,7 @@ export async function synthesizeWitModule(host: CompilerHost, canonicalPath: Str
     sb.append("import { Array } from 'zena:core';\n");
   }
   if (uses.option) {
-    sb.append(optionImportLine(uses));
+    sb.append("import { Option } from 'zena:core';\n");
   }
   if (uses.result) {
     sb.append("import { Result } from 'zena:core';\n");
@@ -3959,8 +3899,7 @@ export function synthesizeExportWrapper(
   worldName: String,
   entryPath: String,
   entryAst: Module,
-  packagesWit: String = "",
-  classOption: boolean = true
+  packagesWit: String = ""
 ): ComponentEntryWrapper | null {
   // With the compiler's WASI WIT and the program's WIT-backed packages
   // riding along, as the declared-world encoder parses it.
@@ -4089,7 +4028,6 @@ export function synthesizeExportWrapper(
   programResources = new Array<ProgramResource>();
   let noItems = new Array<InterfaceItem>();
   let uses = new SynthUses();
-  uses.classOption = classOption;
   let body = new StringBuilder();
   let imported = new Array<String>();
   let importFromEntry = (name: String) => {
@@ -4197,7 +4135,7 @@ export function synthesizeExportWrapper(
     sb.append("import { claimPlugin } from 'zena:extensions';\n");
   }
   if (uses.option) {
-    sb.append(optionImportLine(uses));
+    sb.append("import { Option } from 'zena:core';\n");
   }
   if (uses.array) {
     sb.append("import { Array } from 'zena:core';\n");

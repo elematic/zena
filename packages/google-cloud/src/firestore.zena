@@ -579,7 +579,10 @@ export final class Firestore {
       if (!aborted) {
         try {
           await this.commit(transaction.writes, transaction.id);
-          return (result as Some<T>).value;
+          if (let (true, v) = result) {
+            return v;
+          }
+          throw new Error('unreachable');
         } catch (e) {
           if (!isAborted(e) || attempt >= attempts) {
             throw e;
@@ -1076,8 +1079,8 @@ export final class SnapshotStream implements AsyncIterator<DocumentSnapshot>, As
   async #later(pending: Future<Option<RunQueryResponse>>): Future<Option<DocumentSnapshot>> {
     var next = await pending;
     while (true) {
-      if (next is Some<RunQueryResponse>) {
-        let document = next.value.document;
+      if (let (true, resp) = next) {
+        let document = resp.document;
         if (document != null) {
           return some(this.#snapshot(document));
         }

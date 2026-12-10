@@ -10,19 +10,22 @@ type Result<T, E> = inline (true, T, _) | inline (false, _, E);
 type Option<T> = inline (true, T) | inline (false, _);
 ```
 
-**Update (#371).** `Result` is now the value union
+**Update (#371, #1643).** `Result` and `Option` are both value unions of
+tuples:
 
 ```zena
 type Result<T, E> = (true, T) | (false, E);
+type Option<T> = (true, T) | (false, _);
 ```
 
-written `inline Result<T, E>` where it is returned unboxed. An inline union's
-slots are derived per position and wasm type (multi-return-values.md, "Slots
-of an Inline Union"), so `T` and `E` share position 1 without sharing a slot
-and the holes are no longer needed. A value converts between the boxed and
-inline forms implicitly. The `Outcome` classes, which served a payload that
-is an owner and the WIT bindings of futures and async results, were removed
-once a tuple could hold an owner (#495).
+written `inline Result<T, E>` or `inline Option<T>` where returned unboxed,
+with matching helpers `ok`/`err` and `some`/`none`. An inline union's slots
+are derived per position and wasm type (multi-return-values.md, "Slots of an
+Inline Union"), so `T` and `E` share position 1 without sharing a slot and the
+holes are no longer needed. A value converts between the boxed and inline forms
+implicitly. The `Outcome` classes (#495) and the `Some`/`None` classes (#1643)
+were removed once tuples could hold owners, unwrap with `??`, and compare by
+value.
 
 This doc answers the three questions that decision opens:
 
@@ -223,15 +226,11 @@ if (let (true, v, _) = f()) {
   return `Result<_, E2>` with `E` assignable to `E2` (Rust inserts a
   `From` conversion here; plain subtyping is the right starting point).
 
-## 3. Relation to the boxed `Option` in the stdlib
+## 3. Relation to `Option` in the stdlib
 
-`Some<T>` / `None` / `Option<T>` in `stdlib/zena/option.zena` remain: inline
-tuples cannot be stored in fields, locals, arrays, or parameters, so any
-_stored_ optional still needs the boxed form. The stdlib already lives this
-split — `Map.get` returns the inline union, `Map.getOption` returns the boxed
-`Option` — and it mirrors component-model.md Part 8a's recommendation (c) for
-WIT: the inline union is _the_ `Result`/`Option` in return position, and
-boxing happens explicitly at the boundary where a value must outlive the
-return. If inline `Option<T>` gets an alias in the stdlib, the boxed type
-should probably be renamed or demoted to keep one name meaning one thing;
-that rename is out of scope here.
+Superseded (#1643): `Option<T>` in `packages/stdlib/zena/core/option.zena` is
+now `(true, T) | (false, _)`, constructed with `some(value)` / `none` (or
+`(true, value)` / `(false, _)`), matching `Result<T, E>` (`ok(value)` /
+`err(error)`). Storing it in a variable, field, or collection boxes the tuple
+automatically; returning `inline Option<T>` avoids allocation. `Some` and
+`None` classes have been removed.
