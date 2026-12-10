@@ -68,7 +68,13 @@ fn drawn_texts(scene: &mut GuestScene) -> Vec<(String, f32, f32)> {
     )
 }
 
-fn wait_for_joined(scene: &mut GuestScene, needle: &str, desc: &str, timeout_secs: u64) -> String {
+fn poll_texts<T>(
+    scene: &mut GuestScene,
+    desc: &str,
+    expected: &str,
+    timeout_secs: u64,
+    mut check: impl FnMut(&[(String, f32, f32)]) -> Option<T>,
+) -> T {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let mut last_writes: Option<u32> = None;
     let mut idle_polls = 0u32;
@@ -83,31 +89,45 @@ fn wait_for_joined(scene: &mut GuestScene, needle: &str, desc: &str, timeout_sec
             last_writes = Some(writes);
             idle_polls = 0;
             last = drawn_texts(scene);
-            let joined = last
-                .iter()
-                .map(|(s, ..)| s.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            if joined.contains(needle) {
-                return joined;
+            if let Some(found) = check(&last) {
+                return found;
             }
         } else {
             idle_polls += 1;
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for {desc} ({needle:?}); last texts: {:?}",
+            "timed out waiting for {desc} ({expected}); last texts: {:?}",
             last.iter().map(|(s, ..)| s).collect::<Vec<_>>()
         );
         std::thread::sleep(Duration::from_millis(15));
     }
 }
 
-fn find_text(scene: &mut GuestScene, exact: &str) -> Option<(f32, f32)> {
-    drawn_texts(scene)
-        .into_iter()
-        .find(|(s, ..)| s.trim() == exact)
-        .map(|(_, x, y)| (x, y))
+fn wait_for_joined(scene: &mut GuestScene, needle: &str, desc: &str, timeout_secs: u64) -> String {
+    poll_texts(scene, desc, &format!("{needle:?}"), timeout_secs, |texts| {
+        let joined = texts
+            .iter()
+            .map(|(s, ..)| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        joined.contains(needle).then_some(joined)
+    })
+}
+
+fn wait_for_text(scene: &mut GuestScene, exact: &str, desc: &str, timeout_secs: u64) -> (f32, f32) {
+    poll_texts(
+        scene,
+        desc,
+        &format!("exact {exact:?}"),
+        timeout_secs,
+        |texts| {
+            texts
+                .iter()
+                .find(|(s, ..)| s.trim() == exact)
+                .map(|(_, x, y)| (*x, *y))
+        },
+    )
 }
 
 fn click(scene: &mut GuestScene, x: f32, y: f32) {
@@ -190,10 +210,10 @@ fn native_terminal_runs_pty_shell_and_inline_microapp_over_apc() {
 
     // Verify real PTY I/O works with standard shell commands.
     type_line(&mut scene, "echo hello-from-real-pty");
-    wait_for_joined(&mut scene, "hello-from-real-pty", "PTY echo output", 15);
 
-    // Terminal text rows should show the text beam cursor.
-    let (tx, ty) = find_text(&mut scene, "hello-from-real-pty").expect("terminal text coordinates");
+    // Wait for the command's output row and verify terminal text rows show the
+    // text beam cursor.
+    let (tx, ty) = wait_for_text(&mut scene, "hello-from-real-pty", "PTY echo output", 15);
     scene.pointer(PointerInput::Moved {
         x: tx + 10.0,
         y: ty + 5.0,
@@ -215,20 +235,17 @@ fn native_terminal_runs_pty_shell_and_inline_microapp_over_apc() {
     );
     type_line(&mut scene, &cmd);
 
-    wait_for_joined(&mut scene, "Deploy Check", "inline micro-app header", 30);
-    wait_for_joined(
+    wait_for_text(&mut scene, "Deploy Check", "inline micro-app header", 30);
+    let (bx, by) = wait_for_text(&mut scene, "Staging", "inline micro-app button", 15);
+    let (px_bg, py_bg) = wait_for_text(
         &mut scene,
         "Pick environment",
         "inline micro-app prompt",
         15,
     );
-    wait_for_joined(&mut scene, "Staging", "inline micro-app button", 15);
 
     // Verify cursors inside the embedded inline micro-app: Default over card
     // background and Pointer over buttons (not inherited Text from terminal).
-    let (bx, by) = find_text(&mut scene, "Staging").expect("Staging button coordinates");
-    let (px_bg, py_bg) =
-        find_text(&mut scene, "Pick environment").expect("Prompt text coordinates");
     scene.pointer(PointerInput::Moved {
         x: px_bg + 5.0,
         y: py_bg + 5.0,
@@ -275,19 +292,18 @@ fn native_terminal_runs_pty_shell_and_inline_microapp_over_apc() {
         microapp_wasm.display()
     );
     type_line(&mut scene, &cmd2);
-    wait_for_joined(
+    wait_for_text(
         &mut scene,
         "Second Run",
         "cached inline micro-app header",
         20,
     );
-    wait_for_joined(
+    let (px, py) = wait_for_text(
         &mut scene,
         "Production",
         "cached inline micro-app button",
         15,
     );
-    let (px, py) = find_text(&mut scene, "Production").expect("Production button coordinates");
     click(&mut scene, px + 12.0, py + 6.0);
     wait_for_joined(
         &mut scene,
@@ -303,10 +319,9 @@ fn native_terminal_runs_pty_shell_and_inline_microapp_over_apc() {
         microapp_wasm.display()
     );
     type_line(&mut scene, &cmd3);
-    wait_for_joined(&mut scene, "Abort Check", "abort micro-app header", 20);
-    wait_for_joined(&mut scene, "Press abort", "abort micro-app prompt", 15);
-    wait_for_joined(&mut scene, "Cancel", "cancel micro-app button", 15);
-    let (cx, cy) = find_text(&mut scene, "Cancel").expect("Cancel button coordinates");
+    wait_for_text(&mut scene, "Abort Check", "abort micro-app header", 20);
+    wait_for_text(&mut scene, "Press abort", "abort micro-app prompt", 15);
+    let (cx, cy) = wait_for_text(&mut scene, "Cancel", "cancel micro-app button", 15);
     click(&mut scene, cx + 12.0, cy + 6.0);
     wait_for_joined(
         &mut scene,
@@ -322,22 +337,21 @@ fn native_terminal_runs_pty_shell_and_inline_microapp_over_apc() {
         microapp_wasm.display()
     );
     type_line(&mut scene, &fs_cmd);
-    wait_for_joined(
+    let (rx, ry) = wait_for_text(
         &mut scene,
         "Return to terminal",
         "fullscreen host return button",
         20,
     );
-    wait_for_joined(
+    wait_for_text(
         &mut scene,
         "Takeover view",
         "fullscreen micro-app content",
         15,
     );
-    let (rx, ry) = find_text(&mut scene, "Return to terminal").expect("Return to terminal button");
     click(&mut scene, rx + 20.0, ry + 6.0);
 
     // After closing fullscreen, typing in the terminal still reaches the live PTY.
     type_line(&mut scene, "echo back-in-shell");
-    wait_for_joined(&mut scene, "back-in-shell", "returned to live PTY", 15);
+    wait_for_text(&mut scene, "back-in-shell", "returned to live PTY", 15);
 }
