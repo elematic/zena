@@ -300,4 +300,20 @@ export async function main() {
     assert.match(coupledLogs[2], /^Part 1: -31,-51 \(.+\)$/);
     assert.match(coupledLogs[3], /^Part 2: 3,5 \(.+\)$/);
   });
+
+  it('runs the Day 8 Word Pass Part 1 and Part 2 solutions against the example and large offsets', async () => {
+    const exampleLogs = await runAocSolution(
+      'day-08.zena',
+      'Seed: abcde\nPassword start: 60\nPassword length: 8\n',
+    );
+    assert.match(exampleLogs[0], /^Parse: .+$/);
+    assert.match(exampleLogs[1], /^Part 1: dceacbed \(.+\)$/);
+    assert.match(exampleLogs[2], /^Part 2: edebcaac \(.+\)$/);
+
+    const hugeLogs = await runAocSolution(
+      'day-08.zena',
+      'Seed: abcdefghij\nPassword start: 1000000000000000\nPassword length: 16\n',
+    );
+    assert.match(hugeLogs[1], /^Part 1: jihgfeajihgfbcaj \(.+\)$/);
+  });
 });
