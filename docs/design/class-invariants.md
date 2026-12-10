@@ -407,8 +407,7 @@ say which constructor a proof rested on ("What it costs" below).
   rested on an initializer in another would break with a release that
   changed no declaration. So the verifier uses the facts from
   constructors only for the classes of the package it is verifying
-  (verifier.md, "Facts across a package boundary", decided
-  2026-12-09). Another package gets the invariants the class
+  (verifier.md, "Facts across a package boundary"). Another package gets the invariants the class
   declares, and a command writes those from the facts.
 - **A value from a function with no clauses is unknown**, as in
   `Index` in the overview. A declared invariant, or an `ensures` on

@@ -1,16 +1,49 @@
-// An object of a class of another file. What the class's constructor
-// shows of its objects is used when that file is verified too, and not
-// when this one alone is: of another package only what it declares is
-// used (docs/design/verifier.md, "Facts across a package boundary").
-import {Meter} from './constructors.zena';
+// This file uses classes of constructors.zena. The tests verify it two
+// ways: together with constructors.zena, and alone. Verified alone, it
+// stands for a package that uses classes of another package. The
+// verifier may then use only the parameters and the clauses of those
+// classes' constructors (docs/design/verifier.md, "Facts across a
+// package boundary").
+import {Gauge, Mark, Meter, Pin} from './constructors.zena';
 
-// True: `Meter`'s constructor requires a scale above zero.
+// The clause is true: `Meter`'s constructor requires a scale above
+// zero. It is proved when constructors.zena is verified too, and not
+// proved when this file is verified alone.
 export function borrowedScale(meter: Meter): i32
   ensures (result > 0)
 {
   return meter.scale;
 }
 
+// The clause is true: `Gauge`'s constructor is
+// `new(level: i32) : level = level`. It is proved when
+// constructors.zena is verified too. It is not proved when this file
+// is verified alone, because an entry of the initializer list is not
+// part of the constructor's contract.
+export function gaugeLevel(): i32
+  ensures (result == 3)
+{
+  return new Gauge(3).level;
+}
+
+// The clause is true: `Mark`'s constructor is `new(this.at)`. Like
+// `gaugeLevel`, it is proved when constructors.zena is verified too
+// and not proved alone: a `this.` parameter is not part of the
+// constructor's contract either.
+export function markAt(): i32
+  ensures (result == 3)
+{
+  return new Mark(3).at;
+}
+
+// The clause is true, and it is proved both ways. `Pin`'s constructor
+// has `ensures (this.at == at)`, and a clause is part of its contract.
+export function pinAt(): i32
+  ensures (result == 3)
+{
+  return new Pin(3).at;
+}
+
 export function main(): i32 {
-  return borrowedScale(new Meter(2));
+  return borrowedScale(new Meter(2)) + gaugeLevel() + markAt() + pinAt();
 }

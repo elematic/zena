@@ -341,9 +341,24 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   and an invariant says what stays true of them. An invariant about a
   field is proved by induction like any other. A call inside the loop
   adds what its callee may write.
-- **A new object's fields are what the constructor's declaration gives
-  them.** After `new Counter(3, 10)` the count is 3 and the limit 10,
-  since the constructor is declared `new(this.count, this.limit);`.
+- **After `new`, the verifier knows the value of each field that the
+  constructor stores a parameter in**, for a class of the files being
+  verified. After
+  `new Counter(3, 10)` the count is 3 and the limit 10 when the
+  constructor is `new(this.count, this.limit);`. The same holds when
+  the constructor stores a parameter in its initializer list:
+  `new(count: i32) : #count = count`.
+
+  For a class of another package the verifier does not look at how
+  the constructor is written. That package may change how its
+  constructor stores a parameter in a release that changes none of
+  the constructor's parameters or clauses, and a proof here must not
+  break then. After `new Counter(3)` the verifier knows that the new
+  object is a different object from every object the function being
+  verified already had a reference to. It knows what a field of the
+  new object holds only where the constructor has an `ensures` clause
+  that says so, as in the next point.
+
 - **A constructor's `ensures` is about the object `new` returns.** The
   constructor proves it in its own body, and each caller supposes it of
   the object it gets, as it does a function's `ensures` of the result:
@@ -413,11 +428,12 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   `final` class only (#1627). A call in an initializer is known by
   what its callee ensures.
 
-  This is used for the classes of the files being verified: with no
-  path, the package's own. A class of another package is known by
-  what it declares, such as an `ensures` on its constructor, so that a
-  release of that package that changes no declaration breaks no proof
-  here. A generic class and an extension class are not read this way.
+  The verifier does this for the classes of the files being verified.
+  When `zena verify` is run without a path, those are the files of
+  the package it is run in. Of a class of another package the
+  verifier uses only the types and the clauses, such as an `ensures`
+  on its constructor. A release of that package that changes no type
+  and no clause then breaks no proof here. A generic class and an extension class are not read this way.
   Neither is a class with a constructor the compiler makes (#1627): a
   case class, a class that declares no constructor, and a subclass
   that declares none.
@@ -485,16 +501,23 @@ report says when that may be the case.
   build does not check it, and a caller is not told whether it was
   proved), a call of a function value, and, in a program, a call of a
   method that a subclass in the program overrides.
-- **What a constructor's body computes, and what its initializers give
-  a field with `var`.** A field with `var` of a new object is known
-  where the constructor's declaration hands a parameter to it, as
-  `new(this.count)` and `new(count: i32) : #count = count` do, and the
-  constructor has no body, in a class with no superclass: a body may
-  write the field again. Anything else a caller should know about such
-  a field takes an `ensures` on the constructor. So does what the
-  initializers give any field of a generic class, or of a class of
-  another package. A constructor of an extension class cannot have an
-  `ensures` yet (#933).
+- **What a constructor's body computes, and most `var` fields of a new
+  object.** After `new`, the verifier knows what a `var` field holds
+  only when all three of these are true:
+
+  - the constructor stores a parameter in the field, as
+    `new(this.count)` and `new(count: i32) : #count = count` do;
+  - the constructor has no body and the class has no superclass, since
+    a body, or a superclass's constructor, could assign the field
+    again;
+  - the class is in the files being verified.
+
+  For anything else a caller should know about a
+  field, write an `ensures` on the constructor. That includes every
+  field of a generic class and of a class of another package. A
+  constructor of an extension class cannot have an `ensures` yet
+  (#933).
+
 - **What a superclass's constructor is given by a subclass's.** An
   object of a subclass has what the superclass's constructor requires
   and stores. That the subclass passed it `id + 1` is not known of the

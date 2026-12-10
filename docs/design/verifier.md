@@ -982,8 +982,8 @@ does not depend on what is installed.
 ## Builds
 
 The compiler never relies on a `static` condition it has not proved,
-and no build runs one. This section is decided (2026-12-02) and not
-built: no build runs the verifier yet.
+and no build runs one. This section is decided and not built: no
+build runs the verifier yet.
 
 ### What each marker means
 
@@ -1182,58 +1182,148 @@ or accepts the publisher's word, are for
 ## Facts across a package boundary
 
 The verifier knows some things that no clause states. This document
-calls them _derived facts_:
+calls them _derived facts_. There are two kinds:
 
-- what a class's constructors say of every object of the class
+- **From a class's constructors.** Suppose the only constructor of
+  `Table` is `new(rows: i32) requires (rows >= 0) : rows = rows`. Every
+  `Table` was made by that constructor, so the verifier knows
+  `table.rows >= 0` in any function that is handed a `Table`
   ([class-invariants.md](./class-invariants.md), "Facts from
-  constructors");
-- what the body of a function says of its result, where the verifier
-  reads the body in place of clauses
-  ([Open questions](#open-questions), "Helpers without clauses").
+  constructors").
+- **From how one function is written, about one call of it.**
+  `function double(n: i32): i32 { return n + n; }` has no `ensures`.
+  A verifier that reads the function knows that `double(3)` is 6
+  ([Open questions](#open-questions), "Helpers without clauses",
+  proposes this, and it is not built). A constructor is a function
+  too, and its result is the new object. After `new Counter(3)`, a
+  verifier that looks at how the constructor
+  `new(count: i32) : count = count` is written knows that this
+  object's `count` is 3. That is built.
 
-A derived fact is written nowhere, so the author of the code it comes
-from does not see which proofs rest on it. This section says where
-the verifier may use one. The rule and the tool are decided
-(2026-12-09), and clauses for a dependency are proposed. Of the rule,
-one part is built: the verifier reads a class's constructors for
-facts only when the class is in a file being verified. The tool and
-the clauses for a dependency are not built.
+Nothing in the source says that other code depends on these. `Table`'s
+`requires` is written as a condition on the constructor's argument,
+and nothing says that a function elsewhere uses it as a fact about the
+field `rows` of every `Table`. Nothing marks `n + n` as something a
+caller depends on. So the author of `Table` or of `double` can edit
+either one without knowing that a proof somewhere will break.
+
+This section says where the verifier may use a derived fact. It has
+three parts:
+
+- [The rule](#the-rule): the verifier uses a derived fact only inside
+  the package being verified. This is decided. The verifier follows it
+  for `table.rows >= 0` and for the `count` of `new Counter(3)`. The
+  end of that section lists two derived facts that the verifier still
+  uses from another package.
+- [Clauses written by a tool](#clauses-written-by-a-tool): a command
+  writes a package's derived facts into its source as clauses, so that
+  other packages can use them. This is decided, and the command does
+  not exist yet.
+- [Clauses for a dependency](#clauses-for-a-dependency): a package
+  states clauses for a package it depends on. This is a proposal, and
+  nothing of it exists yet.
+
+`zena verify` is run on one package, and the files it verifies are
+that package's files. So in the verifier's code "a class of another
+package" is a class whose file is not one of the files being verified.
 
 ### The rule
 
 In the package being verified, the verifier uses every derived fact.
-An edit that removes one is in the package that loses the proof, and
-`zena verify` reports the proof with the edit.
+If an edit to the package removes a fact that a proof needed, the
+proof that breaks is in the same package, and `zena verify` reports
+it to the person who made the edit.
 
-Of a class or a function of another package, it uses only what is
-declared: clauses, invariants, `readonly`, and types. A declared
-clause may read private members, and the verifier reads it as written.
+Of a class or a function of another package, the verifier uses only
+its contract. A function's contract is the types of its parameters
+and its result, its `requires` and `ensures` clauses, and whether it
+is declared `readonly`. A class's contract is the contracts of its
+members and its invariants. A clause may read private members, and
+the verifier reads it as written.
 So `ensures (result == this.#cells.length)` on a public method,
 beside an invariant over `#cells`, tells another package what the
 method returns in terms of the invariant's other fields.
 
 The author of a package can then read, in its source, everything a
-proof in another package may rest on, and a release that changes no
-declaration breaks no such proof. Swift draws this line for a library
+proof in another package may depend on. A release that changes no
+contract breaks no proof in another package, apart from the two cases
+at the end of this section. Swift draws this line for a library
 that has to stay compatible with programs built against an older
 version of it: another module uses a function's body only when the
 function is marked `@inlinable`
 ([Library Evolution in Swift](https://swift.org/blog/library-evolution/)).
 
-Two things stay as they are:
+**A constructor's contract is its parameters and its clauses**, like
+any function's. These three constructors take the same parameter and
+store it in the same field:
 
-- **What a call may write** is inferred from bodies across packages,
-  as decided on 2026-12-02 ([What a call may write](#what-a-call-may-write)).
-  Nearly every proof needs it, and it has no declared form yet for a
-  function that writes.
-- **A constructor's `this.` parameters** are part of its declaration.
-  After `new Counter(3, 10)` of another package's class the verifier
-  knows the fields those parameters name. The verifier today also
-  reads an entry of the initializer list that hands a parameter over
-  (`packages/verifier/CONTEXT.md`, "How fields are read"). For a class
-  of another package that is to stop, and has not yet.
+```zena
+new(this.count);
+new(count: i32) : count = count;
+new(count: i32) {
+  this.count = count;
+}
+```
 
-The standard library is a package like any other under this rule.
+All three have the same contract: one `i32` parameter named `count`,
+and no clause. Nothing in that contract says what the field `count`
+holds after the call. So a new release of the package may switch from
+one of the three to another, or to a constructor that stores
+`count + 1`, and its contract has not changed.
+
+A constructor with a body can differ from the other two forms in one
+way that code outside could observe: the body could pass `this` to
+other code before it assigns the field. The third constructor above
+does not do that, so the three behave alike.
+
+"The constructor stores its parameter `count` in the field `count`" is
+therefore a derived fact, like `double(3) == 6` above. The rule
+applies to it:
+
+- **A class of the package being verified.** After `new Counter(3)`
+  the verifier knows that the object's `count` is 3. Today it knows
+  this for the first two constructors above. It looks at how the
+  constructor is written and finds the `this.count` parameter, or the
+  entry `count = count` in the initializer list
+  (`packages/verifier/CONTEXT.md`, "How fields are read"). It does not
+  read the statements of a constructor's body, so for the third
+  constructor it does not know what `count` holds.
+
+  A more general way would cover all three. At `new Counter(3)` the
+  verifier would turn the whole constructor into formulas, as it does
+  the function it is verifying, with 3 in place of the parameter
+  `count`. This is what
+  [Helpers without clauses](#open-questions) proposes for a call that
+  can only run one known function. A `new` is always such a call:
+  `new Counter(3)` runs `Counter`'s constructor and no other. It is
+  not built.
+
+- **A class of another package.** After `new Counter(3)` the verifier
+  knows one thing without a clause: the object did not exist before
+  the call, so it is a different object from every object that the
+  function being verified already had a reference to. It knows what a
+  field holds only if the constructor says so in an `ensures` clause,
+  such as `ensures (this.count == count)`. The
+  [tool below](#clauses-written-by-a-tool) would write that clause for
+  a public class. That part of the tool is a proposal.
+
+In two places the verifier still uses a derived fact of another
+package:
+
+- **What a call may write.** The verifier works out which fields a
+  function may assign from the function's body, in whichever package
+  the function is ([What a call may write](#what-a-call-may-write)).
+  Nearly every proof needs this, and a function that assigns a field
+  has no clause yet in which to say which fields it assigns.
+- **The array that `new FixedArray<T>(n, v)` makes.** `FixedArray` is
+  in the standard library, which is another package for every program.
+  The verifier still knows that the array's length is `n` and that
+  every element is `v`, by looking at how `FixedArray`'s constructor
+  is written. No `ensures` clause can say "every element is `v`" yet
+  ([#1607](https://github.com/elematic/zena/issues/1607)).
+
+Apart from `FixedArray`'s constructor, the verifier treats the
+standard library as it treats any other package.
 
 ### Clauses written by a tool
 
@@ -1255,6 +1345,13 @@ decided. `zena verify --declare` is used here.
   A fact about an argument that no field holds cannot be written and
   is left out. With several constructors the tool writes what all of
   them say.
+
+- **For a constructor**, an `ensures` for each field the constructor
+  stores a parameter in: `static ensures (this.count == count)`.
+  Inside the package the verifier knows this from how the constructor
+  is written. A caller in another package knows it only from the
+  clause ([the rule](#the-rule)). This bullet is a proposal. The
+  other two are decided.
 
 - **For a function whose body the verifier reads**, an `ensures` that
   states the body: `static ensures (result == this.#cells.length)`.
@@ -1580,8 +1677,8 @@ library.
   is inferred reads the callee's body, so a release of a dependency
   that changes no declaration can still break a proof, and a verified
   package is verified for exact versions of its dependencies
-  ([A verified package](#a-verified-package)). That is accepted for now
-  (decided 2026-12-02). Relying across a package boundary only on what
+  ([A verified package](#a-verified-package)). That is accepted for now.
+  Relying across a package boundary only on what
   is declared would make the statement hold for any version with the
   same declarations. pure-functions.md ("Open questions") has the two
   ways to get there.
@@ -1675,15 +1772,15 @@ library.
   - the verifier knowing the standard collections as it knows fields,
     with nothing written in their source.
 
-  The direction is the first (2026-12-04). It reads best and keeps the
+  The direction is the first. It reads best and keeps the
   proof that the buffer agrees with the sequence inside the class.
 
 - **Who proves a condition of the second kind.**
   [Two kinds of condition](#two-kinds-of-condition) hands unbounded
   quantifiers, mathematical integers, sets and sequences beyond a map
   and a length to a proof assistant. The other course is to teach the
-  built-in solver those, as Dafny's solver knows them. Left open
-  (2026-12-04), with a lean toward trying the second once everything
+  built-in solver those, as Dafny's solver knows them. Left open,
+  with a lean toward trying the second once everything
   before it in [Implementation steps](#implementation-steps) is built,
   since building has been quick so far. The cost to weigh then is the
   one under [Quantifiers](#quantifiers): proofs that fail after an
@@ -1715,7 +1812,7 @@ library.
     flag is an ordinary field, so the verifier can prove such a check
     and a build can drop the proved ones.
 
-  Decided (2026-12-04): resource classes stay disownable, so the first
+  Decided: resource classes stay disownable, so the first
   way is not taken. The third is deferred. It can be built as a
   wrapper class when something needs it, with no change to
   `Unmanaged`.

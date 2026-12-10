@@ -34,8 +34,9 @@
  * - the class is no extension class, whose values no constructor of it
  *   need have made;
  * - the class is in a file being verified. A fact read from a
- *   constructor is used in the package it is in, and of another
- *   package only what it declares is (docs/design/verifier.md, "Facts
+ *   constructor is used only in the package the class is in. Of a
+ *   class of another package the verifier uses only the contract:
+ *   types, clauses and invariants (docs/design/verifier.md, "Facts
  *   across a package boundary").
  *
  * ```zena
@@ -209,13 +210,14 @@ export final class Constructors {
   #makers = new HashMap<WasmStruct, GrowableArray<Maker>>();
   /** The bodies of the compile, by function: a constructor's function is read with its callees. */
   bodies: HashMap<WasmFunction, IrBody>;
+  #includes: ((path: String) => boolean)?;
 
   /**
    * `bodies` are the bodies of the compile, by function. `includes`
    * says which files are being verified, by the path the compiler read
    * the file by, and null takes every file.
    */
-  new(this.bodies, includes: ((path: String) => boolean)?)
+  new(this.bodies, this.#includes)
   {
     let found = new HashMap<WasmStruct, GrowableArray<Maker>>();
     // The structs something makes in a way that is no reading of a
@@ -296,11 +298,21 @@ export final class Constructors {
       if (isHandedBack) {
         continue;
       }
-      if (includes != null && !includes(makers[0].func.model.sourcePath)) {
+      if (!this.isVerified(makers[0].func)) {
         continue;
       }
       this.#makers[struct] = makers;
     }
+  }
+
+  /**
+   * Whether `func` is in a file being verified. Of a class or a function
+   * of any other file, the verifier uses only the contract: types,
+   * clauses and invariants.
+   */
+  isVerified(func: WasmFunction): boolean {
+    let includes = this.#includes;
+    return includes == null || includes(func.model.sourcePath);
   }
 
   /** The functions of every constructor of the class whose struct is `struct`, when they may be read. */

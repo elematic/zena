@@ -466,23 +466,62 @@ and `#heap` holds each one's array where the walk has got to.
   stay out: it may be the new object, read back out of a field
   (`sameThroughAField` in the fixture).
 
-- **A call of a constructor is known by the constructor's declaration**
-  (`#constructed`), read from `WasmFunction.node`: a parameter written
-  `this.x`, or handed to a field as it is by the initializer list, is
-  that field of the returned object. This is no reading of the body:
-  the parameters and the initializer list are what a caller sees. An
-  immutable field is supposed always. A mutable one only when nothing
-  runs after the fields are set, which is a constructor with no body in
-  a class with no superclass. A superclass's constructor may run a
-  body, and that body may call a method the subclass overrides. The
-  fixture's `doubledValue` and `taggedCount` are false clauses that a
-  wider rule would prove. A field the initializer list sets more than
-  once is supposed to hold nothing (`settersOf`): an entry replaces
-  what a `this.` parameter gave the field, which the parser also
-  writes as an entry, and the checker accepts two entries for one
-  field (#1619). `scaledWidth` and `twiceFirst` are the false clauses
-  proved without that. What the declaration does not give, the
-  constructor's `ensures` clauses do ("How a call is read").
+- **After a call of a constructor, the value of each field that the
+  constructor stores a parameter in is known** (`#constructed`). After
+  `new Counter(3)`, with the
+  constructor `new(this.count)` or `new(count: i32) : count = count`,
+  the object's `count` is 3. `#constructed` looks at the constructor's
+  source node (`WasmFunction.node`) for a parameter written `this.x`
+  and for an initializer-list entry that stores a parameter unchanged
+  (`x = x`). It does not read the statements of the constructor's
+  body.
+
+  `#constructed` does this only when the class is in a file being
+  verified (`Translator.#isVerified`). `zena verify` verifies the
+  files of one package, so a class of another package is in a file
+  that is not being verified. For such a class `#constructed` adds one
+  fact and nothing about the fields. The fact is that the object
+  `new` returned is a different object from every object that the
+  function being verified already had a reference to (`#madeNew`).
+  The reason is in docs/design/verifier.md, "Facts across a package
+  boundary": a constructor's contract is its parameters and its
+  clauses, and which field it stores a parameter in is neither. What
+  such an object's fields hold is known only from the constructor's
+  `ensures` clauses ("How a call is read").
+
+  The tests stand in for two packages with two files:
+  `constructors-client.zena` is verified without `constructors.zena`,
+  whose classes it uses. `gaugeLevel` (the class stores the parameter
+  with an initializer-list entry) and `markAt` (a `this.` parameter)
+  are then not proved, and `pinAt` (the constructor has an `ensures`)
+  is proved.
+
+  One exception: for `new FixedArray<T>(n, v)`, `#arrayConstructed`
+  still looks at how the array class's constructor is written, though
+  the standard library is another package (#1607).
+
+  An immutable field holds the argument for as long as the object
+  lives, so its value is always known. There are two cases where a
+  field's value is not known. Each has functions in
+  `test-files/constructors.zena` whose `ensures` clause is untrue, and
+  which the verifier would wrongly prove without the limit.
+
+  - **A `var` field, unless the constructor has no body and the class
+    has no superclass.** In Zena a constructor sets its fields first,
+    then runs the superclass's constructor, then its own body
+    (`new(w: f64) : width = w, super(w) { ... }`). So code can run
+    after the field is set and assign it again: the constructor's own
+    body, or the superclass's constructor, whose body may call a
+    method that the subclass overrides. The functions are
+    `doubledValue` and `taggedCount`.
+  - **A field with two entries in the initializer list**
+    (`settersOf`). Take `new(this.width, scale: i32) : width = width * scale`.
+    In the syntax tree the `this.width` parameter is itself an entry
+    `width = width`, placed before the written entries. The written
+    entry `width = width * scale` runs after it, so the field ends up
+    holding `width * scale` and not the argument. The checker accepts
+    two entries for one field (#1619). The functions are `scaledWidth`
+    and `twiceFirst`.
 
 ## What a constructor says of every object
 

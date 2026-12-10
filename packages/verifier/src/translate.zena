@@ -370,6 +370,8 @@ final class CalleeView {
    * when the caller supposes nothing of it.
    */
   madeBy: (object: Term, struct: WasmStruct) => Term;
+  /** Whether a function is in a file being verified (`Translator.#isVerified`). */
+  isVerified: (func: WasmFunction) => boolean;
 
   new(
     this.terms,
@@ -386,6 +388,7 @@ final class CalleeView {
     this.record,
     this.noteRead,
     this.madeBy,
+    this.isVerified,
   );
 }
 
@@ -2628,6 +2631,7 @@ final class Translator {
       // A clause that reads a field of an object supposes the object
       // was made by a constructor, as this body does.
       (object, struct) => this.#madeBy(object, struct),
+      (func) => this.#isVerified(func),
     );
     let seen = new Translator(calleeBody, null, view);
     seen.run();
@@ -2681,17 +2685,33 @@ final class Translator {
   }
 
   /**
-   * What a constructor's declaration says of the object a call of it
-   * returns: the formula for a call that returned, with it supposed.
+   * What the verifier knows of the object that a call of the
+   * constructor `callee` returns, from how the constructor is written.
+   * Returns the formula for "the call returned", with those facts
+   * added.
    *
-   * A parameter written `this.x` is the field's value, by the
-   * declaration and not by the body. The object is not null. For an
-   * immutable field that is all there is to know: nothing changes it.
-   * For a mutable one it holds when no code runs once the fields are
-   * set: the constructor has no body, and the class has no superclass
-   * whose constructor could run one.
+   * - The object did not exist before the call (`#madeNew`). So it is
+   *   not null, and it is a different object from every object this
+   *   body already has a reference to. That is the language's rule for `new`, and it
+   *   is added for every class.
+   * - A field holds the call's argument when the constructor stores
+   *   the parameter in the field unchanged: a parameter written
+   *   `this.x`, or an entry `x = x` in the initializer list
+   *   (`fieldGiven`). The statements of the constructor's body are not
+   *   read. For an immutable field this is always added. For a `var`
+   *   field it is added only when no code can assign the field again
+   *   before the call returns: the constructor has no body, and the
+   *   class has no superclass whose constructor could run one.
    *
-   * The object is new, as one a `struct_new` makes is (`#madeNew`).
+   * The second fact is added only for a class in a file being verified
+   * (`#isVerified`; docs/design/verifier.md, "Facts across a package
+   * boundary"). A constructor's contract is its parameters and its
+   * clauses. `new(this.x)`, `new(x: i32) : x = x` and a constructor
+   * that stores `x + 1` have the same contract, so another package may
+   * change one into another in a release that keeps its contract. For
+   * a class of another package, what a field holds is known from the
+   * constructor's `ensures` clauses, which are read as any callee's
+   * are (`#readClauses`).
    */
   #constructed(inst: i32, callee: WasmFunction, reached: Term): Term {
     let body = this.#body;
@@ -2714,6 +2734,9 @@ final class Translator {
       return reached;
     }
     var after = this.#madeNew(inst, reached);
+    if (!this.#isVerified(callee)) {
+      return after;
+    }
     let object = this.#referenceOf(inst);
     let runsNoBody = hasNoBody(declaration) && callee.classType?.superType == null;
     for (var index = 0; index < declaration.params.length; index += 1) {
@@ -3407,6 +3430,26 @@ final class Translator {
   }
 
   /**
+   * Whether `func` is in one of the files being verified
+   * (`Constructors.isVerified`). Only then may the verifier use more
+   * of `func` than its parameters and clauses.
+   *
+   * A `Translator` can be made to translate a callee for one call. It
+   * then has a `CalleeView`, and it passes this question to the
+   * `Translator` of the calling function. A `Translator` that was
+   * given no `Constructors` answers true for every function: nothing
+   * told it which files are verified. `translate` called with a body
+   * alone makes such a `Translator`, as the tests do.
+   */
+  #isVerified(func: WasmFunction): boolean {
+    let view = this.#view;
+    if (view != null) {
+      return view.isVerified(func);
+    }
+    return this.#constructors?.isVerified(func) ?? true;
+  }
+
+  /**
    * That a constructor of the class whose struct is `struct` made
    * `object`, in a run that got to its `struct_new`
    * (`#pastAllocation`), or the constant true when the class's
@@ -3535,6 +3578,7 @@ final class Translator {
       (key, width) => this.#recordArray(key, width),
       (node, value) => {},
       (other, struct) => terms.booleanConstant(true),
+      (func) => this.#isVerified(func),
     );
     let seen = new Translator(maker.body, bodies, view);
     seen.watch(maker.allocation, maker.takesStatic);
