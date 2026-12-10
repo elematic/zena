@@ -105,6 +105,25 @@ final class Collector implements LoweredBodySink {
     return false;
   }
 
+  /**
+   * The one body received for the function `method` of the class
+   * `className`, such as its `<constructor>`; fails when there is not
+   * exactly one.
+   */
+  methodOf(className: String, method: String): IrBody {
+    let found = new Array<IrBody>();
+    for (let entry in this.bodies) {
+      let {classType, methodName} = entry.func;
+      if (classType != null && classType.name == className && methodName == method) {
+        found.push(entry.body);
+      }
+    }
+    if (found.length != 1) {
+      throw new Error(`${className}.${method} arrived ${found.length} times; received:${this.listed()}`);
+    }
+    return found[0];
+  }
+
   /** The one body received for `name`; fails when there is not exactly one. */
   only(name: String): IrBody {
     let found = this.named(name);
@@ -1001,6 +1020,20 @@ function expectSameInstructions(name: String, a: IrBody, b: IrBody) {
   }
 }
 
+/** Whether `body` calls the value phase (`<ctor-init>`) of the class `className` directly. */
+function callsValuePhaseOf(body: IrBody, className: String) {
+  for (var inst = 0; inst < body.instCount(); inst += 1) {
+    if (body.op(inst) != IrOp.call) { continue; }
+    if (let IrRefFunc {target} = body.refTable[body.b[inst]]) {
+      let {classType, methodName} = target;
+      if (classType != null && classType.name == className && methodName == '<ctor-init>') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** Whether an instruction from `first` to `last` of `body` is an `op`. */
 function makes(body: IrBody, first: i32, last: i32, op: IrOp) {
   for (var inst = first; inst <= last; inst += 1) {
@@ -1387,6 +1420,53 @@ export function run(): f64 {
     }
     // `bump` with its receiver, and `area`, at least.
     isTrue(compared >= 2, 'the fixture makes direct calls');
+  });
+
+  test('hands over the constructors the compiler makes', async () => {
+    let collector = await lowered(`
+class Positive {
+  n: i32;
+  new(this.n) static requires (n > 0);
+}
+class Forwarded extends Positive {}
+class Further extends Forwarded {}
+class Cell(row: i32, column: i32)
+class Preset {
+  n: i32 = 3;
+}
+export function run(): i32 {
+  let further = new Further(3);
+  let forwarded = new Forwarded(2);
+  let cell = new Cell(1, 2);
+  let preset = new Preset();
+  return further.n + forwarded.n + cell.row + preset.n;
+}
+`);
+    // A case class's own constructor, the one of a class that declares
+    // none, and the one a subclass that declares none gets from its
+    // superclass: each makes its object.
+    for (let className in ['Cell', 'Preset', 'Forwarded', 'Further']) {
+      let body = collector.methodOf(className, '<constructor>');
+      equal(sourcesOf(body).nodes.length, body.instCount());
+      isTrue(makes(body, 0, body.instCount() - 1, IrOp.struct_new),
+          `${className}'s constructor makes its object`);
+    }
+    // The superclasses' checks and initializers run in their value
+    // phases, which the constructor calls as ordinary functions.
+    isTrue(callsValuePhaseOf(collector.methodOf('Forwarded', '<constructor>'), 'Positive'),
+        "Forwarded's constructor calls Positive's value phase");
+    let further = collector.methodOf('Further', '<constructor>');
+    isTrue(callsValuePhaseOf(further, 'Forwarded'), "Further's constructor calls Forwarded's value phase");
+    isTrue(callsValuePhaseOf(further, 'Positive'), "Further's constructor calls Positive's value phase");
+    // The value phase the compiler makes for `Forwarded` arrives too.
+    let phase = collector.methodOf('Forwarded', '<ctor-init>');
+    equal(sourcesOf(phase).nodes.length, phase.instCount());
+    // A forwarded parameter is named as in the constructor it reaches.
+    for (let body in [collector.methodOf('Forwarded', '<constructor>'), further, phase]) {
+      let names = sourcesOf(body).names[body.blocks[0].params[0]];
+      equal(names.length, 1);
+      equal(names[0].name, 'n');
+    }
   });
 
   test("records an invariant's loop header", async () => {

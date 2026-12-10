@@ -124,9 +124,11 @@ to prove:
 
 For a root class, every member a client can call is a root: its public
 methods, accessors and constructors. A member with no body, an
-abstract or `declare` method, has nothing to prove. A class that
-declares no constructor has one the compiler synthesizes, which is not
-handed to the verifier, as no body without source is.
+abstract or `declare` method, has nothing to prove. A case class, and
+a class that declares no constructor, has one the compiler makes, and
+its body is handed to the verifier like a written one's
+([ir.md](./ir.md) §4.2): it can call a superclass constructor whose
+`requires` may fail there.
 
 Some declarations with source bodies are not lowered yet, and a
 compile's caller reports them as not verified (it gets each target's

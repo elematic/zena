@@ -472,7 +472,11 @@ or from a compile's `LibraryRoots` ([library-proofs.md](./library-proofs.md),
 "Roots"), every body is lowered directly (no templates, no argument
 explosion), and each body lowered from a function's source is handed to
 a `LoweredBodySink` before any pass runs, with `IrBody.sources` filled
-in. A `gen` or `async` body is handed over before the split rewrites it,
+in. So is the body of each constructor the compiler makes, and of its
+value phase: a case class's own constructor, the one of a class that
+declares none, and the one a subclass that declares none gets, which
+passes its arguments on to the superclass's value phase with an
+ordinary `call`. A `gen` or `async` body is handed over before the split rewrites it,
 so `yield_` and `await_` are still there. Nothing is emitted. In a
 compile with `LibraryRoots`, the public generics are lowered at stand-in
 classes for their type parameters, and a body whose lowering depends on
@@ -486,12 +490,18 @@ instead, with the construct and what it does in the source's terms
 - `nodes`, by instruction: the innermost statement or expression being
   lowered when the instruction was made, a contract clause for its
   check, and the function's declaration for its prologue and returns.
+  A constructor the compiler makes has no declaration of its own, and
+  its class's declaration stands in for it.
   The builder records it in `#newInst` from `IrBuilder.sourceNode`,
   which statement and expression lowering set and restore.
 - `names`, by value: the source variables the value belongs to. A
   parameter, the value a declaration, an assignment or a pattern stores,
   and a block parameter that carries a variable into a join or a loop
-  header are named.
+  header are named. A constructor the compiler makes for a class that
+  declares none passes its parameters to the nearest declared
+  constructor above it, and they are named as that constructor's
+  parameters. A case class's parameters are not variables, and its
+  constructor's are not named.
 - `variables`, by mutable variable id: the source variable a `try`'s
   mirror variable holds.
 - `clauses`: every contract clause's check (`IrClauseCheck`). A check is
