@@ -1,0 +1,69 @@
+// @mode: check
+// Tuple-returning generic calls (`some`, `ok`, `err`) pre-infer from concrete
+// and in-scope expected types, but leave unsolved outer-call type parameters
+// open so arguments can infer them.
+import {Result, err, ok} from 'zena:core';
+
+class Base {}
+class Sub1 extends Base {}
+class Sub2 extends Base {}
+
+// Concrete expected type still pre-binds T = Base.
+let okSub: Option<Base> = some(new Sub1());
+
+// In-scope type parameter still pre-binds T = TBase when TSub extends TBase,
+// and an inline contextual return mentioning an in-scope parameter stays active.
+function wrap<TBase, TSub extends TBase>(x: TSub): Option<TBase> {
+  return some(x);
+}
+
+function emptyFilter<TBase>(xs: Array<i32>): GrowableArray<TBase> {
+  return xs.filterMap<TBase>((_) => none);
+}
+
+// Generic callback with unsolved U infers from some()'s argument.
+function parsePairs(lines: Array<String>) {
+  return lines.filterMap((line) => {
+    let parts = line.split('-', {trim: true});
+    if (parts.length != 2) {
+      return none;
+    }
+    return some((parts[0], parts[1]));
+  });
+}
+
+// Mixed Sub1 / Sub2 / none inside filterMap<Base>.
+function mixSubs(xs: Array<i32>): GrowableArray<Base> {
+  return xs.filterMap<Base>((n) => {
+    if (n == 0) { return none; }
+    if (n == 1) { return some(new Sub1()); }
+    return some(new Sub2());
+  });
+}
+
+// Custom generic callback returning inline Result<U, String>.
+function tryMap<T, U>(
+  xs: Array<T>,
+  f: (x: T) => inline Result<U, String>,
+): inline Result<GrowableArray<U>, String> {
+  let out = new GrowableArray<U>();
+  for (let x in xs) {
+    match (f(x)) {
+      case (true, let v): { out.push(v); }
+      case (false, let e): { return err(e); }
+    }
+  }
+  return ok(out);
+}
+
+let tried = tryMap([1, 2], (x) => if (x > 0) ok(x) else err('bad'));
+
+// Non-deferred generic call argument containing some/none.
+function takeOpt<U>(opt: Option<U>): Option<U> { return opt; }
+let taken: Option<String> = takeOpt(if (true) some('a') else none);
+
+// Mismatches against concrete and in-scope expected types are still rejected.
+let badConcrete: Option<i32> = some('hello'); // @error: Type mismatch
+function badGeneric<A, B>(x: B): Option<A> {
+  return some(x); // @error: Type mismatch
+}

@@ -507,6 +507,14 @@ export final class CheckerContext {
   #typeScopes = new Array<HashMap<String, Type>>();
 
   /**
+   * Unsolved type parameters of enclosing generic calls currently undergoing
+   * argument inference. Tracked alongside `#typeScopes` so a recursive generic
+   * call whose callee reuses the enclosing function's `TypeParameterType`
+   * still recognizes that parameter as open during inference.
+   */
+  #inferenceTypeParams = new GrowableArray<Array<TypeParameterType>>();
+
+  /**
    * Optional-chain nodes sanctioned as the immediate left operand of
    * `??`. A chain yielding a boxable primitive is only legal there:
    * the miss becomes the coalesce arm, so `primitive | null` never
@@ -2259,6 +2267,25 @@ export final class CheckerContext {
     for (var i = this.#typeScopes.length - 1; i >= 0; i -= 1) {
       if (let (true, t) = this.#typeScopes[i].get(tp.name)) {
         if (t === tp) { return true; }
+      }
+    }
+    return false;
+  }
+
+  pushInferenceTypeParams(params: Array<TypeParameterType>): void {
+    this.#inferenceTypeParams.push(params);
+  }
+
+  popInferenceTypeParams(): void {
+    if (this.#inferenceTypeParams.length > 0) {
+      this.#inferenceTypeParams.pop();
+    }
+  }
+
+  isInferenceTypeParameter(tp: TypeParameterType): boolean {
+    for (let group in this.#inferenceTypeParams) {
+      for (let p in group) {
+        if (p === tp) { return true; }
       }
     }
     return false;

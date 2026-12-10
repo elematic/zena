@@ -1,0 +1,189 @@
+// @mode: run
+// @result: 100
+// Tests type inference for tuple-returning generic helpers (`some`, `ok`, `err`)
+// inside deferred generic callbacks (`filterMap`, `map`, `tryMap`), against
+// concrete and in-scope generic expected types, and inside generic call arguments.
+import {Result, err, ok} from 'zena:core';
+
+class Base {
+  value: i32;
+  new(this.value);
+}
+
+class Sub1 extends Base {
+  new(v: i32) : super(v);
+}
+
+class Sub2 extends Base {
+  new(v: i32) : super(v);
+}
+
+class ErrBase {
+  code: i32;
+  new(this.code);
+}
+
+class ErrSub extends ErrBase {
+  new(c: i32) : super(c);
+}
+
+function parsePairs(lines: Array<String>) {
+  return lines.filterMap((line) => {
+    let parts = line.split('-', {trim: true});
+    if (parts.length != 2) {
+      return none;
+    }
+    return some((parts[0], parts[1]));
+  });
+}
+
+function upcastReturn(sub: Sub1): Option<Base> {
+  return some(sub);
+}
+
+function wrap<TBase, TSub extends TBase>(x: TSub): Option<TBase> {
+  return some(x);
+}
+
+function wrapFilter<TBase, TSub extends TBase>(
+  xs: Array<TSub>,
+  keepAll: boolean,
+): GrowableArray<TBase> {
+  return xs.filterMap<TBase>((x) => if (keepAll) some(x) else none);
+}
+
+function emptyFilter<TBase>(xs: Array<i32>): GrowableArray<TBase> {
+  return xs.filterMap<TBase>((_) => none);
+}
+
+function tryMap<T, U>(
+  xs: Array<T>,
+  f: (item: T) => inline Result<U, String>,
+): inline Result<GrowableArray<U>, String> {
+  let out = new GrowableArray<U>();
+  for (let x in xs) {
+    match (f(x)) {
+      case (true, let v): {
+        out.push(v);
+      }
+      case (false, let e): {
+        return err(e);
+      }
+    }
+  }
+  return ok(out);
+}
+
+function tryMapErrBase<T, U>(
+  xs: Array<T>,
+  f: (item: T) => inline Result<U, ErrBase>,
+): inline Result<GrowableArray<U>, ErrBase> {
+  let out = new GrowableArray<U>();
+  for (let x in xs) {
+    match (f(x)) {
+      case (true, let v): {
+        out.push(v);
+      }
+      case (false, let e): {
+        return err(e);
+      }
+    }
+  }
+  return ok(out);
+}
+
+function unwrapOr<U>(opt: Option<U>, fallback: U): U {
+  return opt ?? fallback;
+}
+
+function recApply<U>(depth: i32, f: () => inline Option<U>): Option<U> {
+  if (depth > 0) {
+    let inner = recApply(0, () => some(7));
+    if ((inner ?? 0) != 7) {
+      return none;
+    }
+  }
+  return f();
+}
+
+export function main(): i32 {
+  var total = 0;
+
+  // 1. filterMap with some/none returning tuples and expression body.
+  let pairs = parsePairs(['a - b', 'skip', 'c - d']);
+  if (pairs.length != 2) { return -1; }
+  let (p0a, p0b) = pairs[0];
+  let (p1a, p1b) = pairs[1];
+  if (p0a != 'a' || p0b != 'b' || p1a != 'c' || p1b != 'd') { return -2; }
+  total += pairs.length * 5; // +10 -> 10
+
+  let evens = [1, 2, 3, 4].filterMap((n) => if (n % 2 == 0) some(n) else none);
+  if (evens.length != 2) { return -3; }
+  total += evens[0] + evens[1]; // +6 -> 16
+
+  // 2. Concrete expected Option<Base> with some(sub).
+  let optBase: Option<Base> = some(new Sub1(10));
+  if (let (true, b) = optBase) {
+    total += b.value; // +10 -> 26
+  } else {
+    return -4;
+  }
+  if (let (true, b) = upcastReturn(new Sub1(4))) {
+    total += b.value; // +4 -> 30
+  } else {
+    return -5;
+  }
+
+  // 3. In-scope generic type parameter Base with Sub extends Base.
+  let wrapped = wrap<Base, Sub1>(new Sub1(11));
+  if (let (true, b) = wrapped) {
+    total += b.value; // +11 -> 41
+  } else {
+    return -6;
+  }
+  let filteredGeneric = wrapFilter<Base, Sub1>([new Sub1(3), new Sub1(6)], true);
+  if (filteredGeneric.length != 2) { return -7; }
+  if (emptyFilter<Base>([1, 2]).length != 0) { return -13; }
+  total += filteredGeneric[0].value + filteredGeneric[1].value; // +9 -> 50
+
+  // 4. Mixed Sub1 / Sub2 / none inside filterMap<Base>.
+  let mixed = [0, 1, 2].filterMap<Base>((n) => {
+    if (n == 0) { return none; }
+    if (n == 1) { return some(new Sub1(7)); }
+    return some(new Sub2(8));
+  });
+  if (mixed.length != 2) { return -8; }
+  total += mixed[0].value + mixed[1].value; // +15 -> 65
+
+  // 5. ok/err inside map and custom tryMap generic callbacks.
+  let mappedOk = [1, 2].map((x) => ok(x + 2));
+  if (mappedOk.length != 2) { return -9; }
+  let (ok0, v0) = mappedOk[0];
+  let (ok1, v1) = mappedOk[1];
+  if (!ok0 || !ok1) { return -10; }
+  total += v0 + v1; // +7 -> 72
+
+  match (tryMap([2, 4], (x) => if (x > 0) ok(x * 2) else err('neg'))) {
+    case (true, let xs): {
+      total += xs[0] + xs[1]; // +12 -> 84
+    }
+    case (false, _): { return -11; }
+  }
+
+  match (tryMapErrBase([1, -1], (x) => if (x > 0) ok(x) else err(new ErrSub(5)))) {
+    case (true, _): { return -12; }
+    case (false, let e): {
+      total += e.code; // +5 -> 89
+    }
+  }
+
+  // 6. Non-deferred generic call argument containing some/none.
+  let picked = unwrapOr(if (true) some(6) else none, 0);
+  total += picked; // +6 -> 95
+
+  // 7. Recursive generic call where callee's unsolved U shares identity with outer U.
+  let recVal = recApply(1, () => some(5));
+  total += recVal ?? 0; // +5 -> 100
+
+  return total;
+}
