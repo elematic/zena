@@ -22,6 +22,23 @@ import { HashMap } from 'zena:collections';
 // `packages/cli/tests/lockfile-version_test.zena` checks they agree.
 export let LOCKFILE_VERSION = 1;
 
+// The version of `.zena/links.json` this compiler reads.
+export let LINKS_VERSION = 1;
+
+function checkLinksVersion(json: JsonObject, file: String) {
+  let value = json["version"];
+  if (value == null) {
+    throw new Error(`${file} has no "version"`);
+  }
+  if (!(value is Box<f64>) || value.value != ((value.value as i32) as f64) || value.value < 1.0) {
+    throw new Error(`the "version" of ${file} is not a whole number of at least 1`);
+  }
+  let version = value.value as i32;
+  if (version != LINKS_VERSION) {
+    throw new Error(`${file} is version ${version}, expected ${LINKS_VERSION}`);
+  }
+}
+
 // Throws unless the lockfile `json`, from `file`, is of `LOCKFILE_VERSION`:
 // a newer one asks for a newer `zena`, and an older one, or none, for the
 // lockfile to be written again.
@@ -235,8 +252,10 @@ export async function loadWorkspace(
   projectRoot: String | null = null,
   packageCache: String | null = null
 ): Future<HashMap<String, PackageConfig>> {
-  if (await fileExists(host, joinPath(root, "zena-package.json"))) {
-    return await new WorkspaceLoader(host, projectRoot, packageCache).load(root);
+  let hasManifest = await fileExists(host, joinPath(root, "zena-package.json"));
+  let hasLinks = await fileExists(host, joinPath(root, ".zena/links.json"));
+  if (hasManifest || hasLinks) {
+    return await new WorkspaceLoader(host, projectRoot, packageCache).load(root, hasManifest, hasLinks);
   }
   return new Map<String, PackageConfig>();
 }
@@ -256,11 +275,22 @@ final class WorkspaceLoader {
   // The lockfile's `workspace` section: the pins each workspace package's
   // names stand for, by the package's directory relative to the root.
   var #workspacePins = new Map<String, HashMap<String, String>>();
+  // Local package overrides from `.zena/links.json`: localName -> directory.
+  var #links = new Map<String, String>();
+  // Local package overrides indexed by linked package DID: did -> directory.
+  var #linksByDid = new Map<String, String>();
+  // Keys of packages belonging to this workspace itself, so linked packages
+  // are also directly importable by workspace members without requiring a DID.
+  #workspaceKeys = new Array<String>();
 
   new(host: CompilerHost, projectRoot: String | null, packageCache: String | null)
     : #host = host, #projectRoot = projectRoot, #packageCache = packageCache;
 
-  async load(root: String): Future<HashMap<String, PackageConfig>> {
+  async load(root: String, hasManifest: boolean, hasLinks: boolean): Future<HashMap<String, PackageConfig>> {
+    this.#root = normalizePath(root);
+    if (hasLinks) {
+      await this.#loadLinks(root);
+    }
     let cache = this.#packageCache;
     let lock = joinPath(root, "zena-lock.json");
     if (cache != null && await fileExists(this.#host, lock)) {
@@ -280,24 +310,92 @@ final class WorkspaceLoader {
         }
       }
     }
-    let manifest = await this.#readJson(joinPath(root, "zena-package.json"));
-    this.#root = normalizePath(root);
-    if (manifest.has("name")) {
-      await this.#loadPackage(root, manifest);
-    } else {
-      await this.#loadRootNames(root, manifest);
-    }
-    let workspace = manifest["workspace"];
-    if (workspace != null) {
-      let packages = (workspace as JsonObject)["packages"];
-      if (packages != null) {
-        let list = packages as JsonArray;
-        for (var i = 0; i < list.length; i += 1) {
-          await this.#loadWorkspaceEntry(root, list[i] as String);
+    if (hasManifest) {
+      let manifest = await this.#readJson(joinPath(root, "zena-package.json"));
+      if (manifest.has("name")) {
+        let key = await this.#loadPackage(root, manifest);
+        this.#workspaceKeys.push(key);
+      } else {
+        await this.#loadRootNames(root, manifest);
+      }
+      let workspace = manifest["workspace"];
+      if (workspace != null) {
+        let packages = (workspace as JsonObject)["packages"];
+        if (packages != null) {
+          let list = packages as JsonArray;
+          for (var i = 0; i < list.length; i += 1) {
+            await this.#loadWorkspaceEntry(root, list[i] as String);
+          }
         }
       }
     }
+    if (this.#links.size > 0) {
+      await this.#registerLinkedPackages();
+    }
     return this.#result;
+  }
+
+  async #loadLinks(root: String): Future<void> {
+    let linksFile = joinPath(root, ".zena/links.json");
+    let json = await this.#readJson(linksFile);
+    checkLinksVersion(json, ".zena/links.json");
+    let rawLinks = json["links"];
+    if (rawLinks == null) {
+      return;
+    }
+    if (!(rawLinks is JsonObject)) {
+      throw new Error(`.zena/links.json: "links" is not an object`);
+    }
+    for (let localName in rawLinks.keys()) {
+      if (!isLocalName(localName)) {
+        throw new Error(`.zena/links.json: '${localName}' is not a package name`);
+      }
+      let rawTarget = rawLinks[localName];
+      if (!(rawTarget is String) || rawTarget == "") {
+        throw new Error(`.zena/links.json: link '${localName}' is not a non-empty path string`);
+      }
+      let targetDir = resolveManifestPath(rawTarget, root, this.#projectRoot);
+      this.#links[localName] = targetDir;
+      let targetManifest = joinPath(targetDir, "zena-package.json");
+      if (await fileExists(this.#host, targetManifest)) {
+        let targetJson = await this.#readJson(targetManifest);
+        let did = targetJson["did"];
+        if (did is String && did != "") {
+          this.#linksByDid[did] = targetDir;
+        }
+      }
+    }
+  }
+
+  async #registerLinkedPackages(): Future<void> {
+    for (let linkName in this.#links.keys()) {
+      let targetDir = this.#links[linkName];
+      let key = await this.#loadPackageAt(targetDir);
+      if (linkName != key && !this.#result.has(linkName)) {
+        let alias = new PackageConfig("", null);
+        alias.aliasOf = key;
+        this.#result[linkName] = alias;
+      }
+      for (let wsKey in this.#workspaceKeys) {
+        let deps = this.#result[wsKey].dependencies;
+        if (deps != null && !deps.has(linkName)) {
+          deps[linkName] = key;
+        }
+      }
+    }
+  }
+
+  #linkedTarget(localName: String, entry: JsonObject): String | null {
+    if (let (true, targetDir) = this.#links.get(localName)) {
+      return targetDir;
+    }
+    let did = entry["did"];
+    if (did is String) {
+      if (let (true, targetDir) = this.#linksByDid.get(did)) {
+        return targetDir;
+      }
+    }
+    return null;
   }
 
   // A `workspace.packages` entry: a directory, or `dir/*` for each
@@ -312,12 +410,14 @@ final class WorkspaceLoader {
       for (let name in names) {
         let dir = joinPath(parent, name);
         if (await fileExists(this.#host, joinPath(dir, "zena-package.json"))) {
-          await this.#loadPackageAt(dir);
+          let key = await this.#loadPackageAt(dir);
+          this.#workspaceKeys.push(key);
         }
       }
       return;
     }
-    await this.#loadPackageAt(joinPath(root, entry));
+    let key = await this.#loadPackageAt(joinPath(root, entry));
+    this.#workspaceKeys.push(key);
   }
 
   // The key of the package in `dir`, loading it first if need be.
@@ -425,6 +525,12 @@ final class WorkspaceLoader {
       throw new Error(`${dir}/zena-package.json: dependency '${localName}' is not an object`);
     }
     let entry = value;
+    if (!entry.has("wit")) {
+      let linked = this.#linkedTarget(localName, entry);
+      if (linked != null) {
+        return await this.#loadPackageAt(linked);
+      }
+    }
     if (entry.has("path")) {
       let target = resolveManifestPath(entry["path"] as String, dir, this.#projectRoot);
       return await this.#loadPackageAt(target);

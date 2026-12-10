@@ -188,13 +188,19 @@ immutable in everything the predicate reads.
   ```
 
   A class whose fields are all immutable and refinable is a record with
-  a name, and refines like one. A class with mutable state wants a
-  different construct: a **class invariant**, a condition on `this`
-  that holds between method calls and is re-checked after each one.
-  That is a contract on the class, not a type, and this design leaves
-  it to its own document. Today its place is taken by the pattern Zena
-  already has: a constructor with `requires` clauses and immutable
-  fields, which gives an invariant by construction.
+  a name, and refines like one. A condition that every object of a
+  class has to meet is a **class invariant**, a contract on the class
+  and no type. [class-invariants.md](./class-invariants.md) designs
+  the ones over immutable state. Its rule for what a condition may
+  read starts from this section's and adds one this section lacks: a
+  field that a subclass can override with a getter may not be read,
+  since the getter can return a value that changes. A predicate here
+  needs that rule too (class-invariants.md, "Open questions"). An
+  invariant over mutable state holds between method calls and is
+  re-checked after each one, and is not designed. Today its place is
+  taken by the pattern Zena already has: a constructor with `requires`
+  clauses and immutable fields, which gives an invariant by
+  construction.
 
 - **Collections**: `ImmutableArray<T>` is immutable, so it can be
   refined over its length and its elements. A `FixedArray<T>` has a
@@ -375,9 +381,11 @@ stays explicit; the verifier makes it free, not invisible.
 ### `where` on a class declaration
 
 `class Interval where (self.lo <= self.hi)` would make the predicate an
-invariant of every instance. That is a class invariant: it has to be
-checked after every mutation, not at a boundary, and it belongs to
-contracts rather than types. It gets its own design.
+invariant of every instance. That is a class invariant, which belongs
+to contracts rather than types: one over mutable state has to be
+checked after every mutation, not at a boundary. Its design is
+[class-invariants.md](./class-invariants.md), which declares it as a
+member, `invariant (this.lo <= this.hi);`.
 
 ### The name `self`
 

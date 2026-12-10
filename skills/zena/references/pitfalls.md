@@ -22,7 +22,6 @@ with.
 | `function f(name?: String)`      | `Parameters cannot be optional. Use a default value`                           | `name: String? = null`                                      |
 | `function f(...xs: Array<i32>)`  | `Expected identifier (got '...')`                                              | Take an `Array<i32>`                                        |
 | `let {x: left} = p;`             | `Use 'as' to rename a destructured field: 'x as left'`                         | `let {x as left} = p;`                                      |
-| `new(this.#x);`                  | `Expected identifier (got '#')`                                                | `new(x: i32) : #x = x;`                                     |
 | `new(x: i32) { this.x = x; }`    | `Field 'x' must be initialized` and `Cannot assign to read-only property 'x'.` | `new(this.x);`, or `new(x: i32) : x = x;`, or a `var` field |
 | `new(w: f64) { super(w); }`      | `Constructors in derived classes must call super().`                           | `new(w: f64) : super(w);`, with `super` last in the list    |
 | `bio?: String;` in a class       | `Fields cannot be optional. For a field that may be null, use a nullable type` | `bio: String?;`                                             |

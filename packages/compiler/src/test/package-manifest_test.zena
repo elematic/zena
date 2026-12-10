@@ -485,4 +485,92 @@ export let tests = suite("Package Manifest", () => {
       isTrue(stdlibLibraryOf("zena:asyncx/future.zena") == null);
     });
   });
+
+  suite("links (.zena/links.json)", () => {
+    test("overrides a published DID dependency without requiring a lockfile or package cache", async () => {
+      let host = new MockHost();
+      host.addFile("/consumer/zena-package.json", `{
+        "name": "consumer",
+        "dependencies": {
+          "zena-lang:markdown": {"did": "did:plc:md1234", "version": "^0.1.0"}
+        }
+      }`);
+      host.addFile("/consumer/.zena/links.json", `{
+        "version": 1,
+        "links": {
+          "zena-lang:markdown": "/ext/packages/markdown"
+        }
+      }`);
+      host.addFile("/ext/packages/markdown/zena-package.json", `{
+        "name": "zena-lang:markdown",
+        "did": "did:plc:md1234",
+        "exports": {"main": {}}
+      }`);
+
+      let packages = await loadWorkspace(host, "/consumer");
+      equal(packages["zena-lang:markdown"].root, "/ext/packages/markdown");
+      let deps = packages["consumer"].dependencies as HashMap<String, String>;
+      equal(deps["zena-lang:markdown"], "zena-lang:markdown");
+    });
+
+    test("matches a linked package by DID even when consumer uses a different local alias", async () => {
+      let host = new MockHost();
+      host.addFile("/consumer/zena-package.json", `{
+        "name": "consumer",
+        "dependencies": {
+          "md": {"did": "did:plc:md1234", "version": "^0.1.0"}
+        }
+      }`);
+      host.addFile("/consumer/.zena/links.json", `{
+        "version": 1,
+        "links": {
+          "zena-lang:markdown": "/ext/packages/markdown"
+        }
+      }`);
+      host.addFile("/ext/packages/markdown/zena-package.json", `{
+        "name": "zena-lang:markdown",
+        "did": "did:plc:md1234"
+      }`);
+
+      let packages = await loadWorkspace(host, "/consumer");
+      let deps = packages["consumer"].dependencies as HashMap<String, String>;
+      equal(deps["md"], "zena-lang:markdown");
+      equal(packages["zena-lang:markdown"].root, "/ext/packages/markdown");
+    });
+
+    test("makes unpublished linked packages and their transitive path/wit deps available to workspace packages", async () => {
+      let host = new MockHost();
+      host.addFile("/consumer/zena-package.json", `{
+        "workspace": {"packages": ["packages/*"]}
+      }`);
+      host.addFile("/consumer/packages/app/zena-package.json", `{
+        "name": "app"
+      }`);
+      host.addFile("/consumer/.zena/links.json", `{
+        "version": 1,
+        "links": {
+          "zenafx-ui": "/ext/packages/zenafx-ui"
+        }
+      }`);
+      host.addFile("/ext/packages/zenafx-ui/zena-package.json", `{
+        "name": "zenafx-ui",
+        "dependencies": {
+          "zenafx": {"wit": "../zenafx/wit"},
+          "helper": {"path": "../helper"}
+        }
+      }`);
+      host.addFile("/ext/packages/helper/zena-package.json", `{"name": "helper"}`);
+      host.addFile("/ext/packages/zenafx/wit/host.wit", "");
+
+      let packages = await loadWorkspace(host, "/consumer");
+      equal(packages["zenafx-ui"].root, "/ext/packages/zenafx-ui");
+      equal(packages["helper"].root, "/ext/packages/helper");
+      equal(packages["zenafx"].witRoot as String, "/ext/packages/zenafx/wit");
+      let appDeps = packages["app"].dependencies as HashMap<String, String>;
+      equal(appDeps["zenafx-ui"], "zenafx-ui");
+      let uiDeps = packages["zenafx-ui"].dependencies as HashMap<String, String>;
+      equal(uiDeps["helper"], "helper");
+      equal(uiDeps["zenafx"], "zenafx");
+    });
+  });
 });

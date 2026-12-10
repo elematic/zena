@@ -68,6 +68,7 @@ import {
   WasmArray, WasmField, WasmFunction, WasmGlobal, WasmStruct,
 } from 'compiler/codegen/wasm-module';
 import {Sort, Term, TermKind, Terms} from 'zena-lang:smt';
+import {Constructors, Maker, VTABLE_FIELD, ownerOf, structOf} from './constructors.zena';
 import {SiteKind, Sites, StateSet, WriteBounds, canChange, fieldOf, globalOf} from './writes.zena';
 
 /**
@@ -256,6 +257,10 @@ export function displayName(func: WasmFunction): String {
  * whose body is among `bodies`. With it a call through an interface,
  * and a call of an abstract method, is known by the declaration's
  * clauses.
+ *
+ * `constructors` holds the functions that make each class's objects
+ * (`./constructors.zena`). With it an object whose field is read is
+ * supposed to have been made by one of its class's constructors.
  */
 export function translate(
   body: IrBody,
@@ -263,8 +268,9 @@ export function translate(
   bounds: WriteBounds | null = null,
   hasReceiver: boolean = false,
   declared: HashMap<NodeId, WasmFunction> | null = null,
+  constructors: Constructors | null = null,
 ): Translation {
-  return new Translator(body, bodies, null, bounds, hasReceiver, declared).run();
+  return new Translator(body, bodies, null, bounds, hasReceiver, declared, constructors).run();
 }
 
 /**
@@ -358,6 +364,12 @@ final class CalleeView {
    * value, which is over the caller's terms.
    */
   noteRead: (node: Node, value: Term) => void;
+  /**
+   * That a constructor of the class of a struct made an object, as the
+   * caller supposes it (`Translator.#madeBy`), or the constant true
+   * when the caller supposes nothing of it.
+   */
+  madeBy: (object: Term, struct: WasmStruct) => Term;
 
   new(
     this.terms,
@@ -373,6 +385,7 @@ final class CalleeView {
     this.fills,
     this.record,
     this.noteRead,
+    this.madeBy,
   );
 }
 
@@ -438,18 +451,6 @@ function widthIn(body: IrBody, value: i32) {
   return integerWidth(body.resultType(value));
 }
 
-/** The struct a `struct_new` makes, or null when it is not known. */
-function structOf(body: IrBody, inst: i32): WasmStruct | null {
-  let reference = body.refTable[body.b[inst]];
-  if (reference is IrRefType) {
-    let target = reference.target;
-    if (target is WasmStruct) {
-      return target;
-    }
-  }
-  return null;
-}
-
 /**
  * The field of `struct` that a class's member named `name` is kept in.
  * A private member's field has another name, which the struct resolves.
@@ -470,25 +471,53 @@ function fieldNamed(struct: WasmStruct, declaredIn: ClassType | null, name: Stri
  * parameter number `index`, or null when it sets none: a parameter
  * written `this.x`, or one that an entry of the initializer list hands
  * to a field as it is, `: #x = x`.
+ *
+ * Null also for a field the declaration sets more than once. An entry
+ * of the list replaces what a `this.` parameter gave its field
+ * (`new(this.width, scale: i32) : width = width * scale`), and the
+ * checker accepts two entries for one field (#1619), so the field is
+ * then not known to hold this parameter.
  */
 function fieldGiven(declaration: MethodDefinition, index: i32): String | null {
   let parameter = declaration.params[index];
-  if (parameter.isThisParam) {
-    return parameter.name.name;
-  }
   let initializers = declaration.initializerList;
-  if (initializers == null) {
-    return null;
-  }
-  for (let entry in initializers) {
-    if (entry is FieldInitializer) {
-      let value = entry.value;
-      if (value is Identifier && value.name == parameter.name.name) {
-        return entry.field.name;
+  var given: String | null = null;
+  if (parameter.isThisParam) {
+    given = parameter.name.name;
+  } else if (initializers != null) {
+    for (let entry in initializers) {
+      if (entry is FieldInitializer) {
+        let value = entry.value;
+        if (value is Identifier && value.name == parameter.name.name) {
+          given = entry.field.name;
+          break;
+        }
       }
     }
   }
-  return null;
+  if (given == null) {
+    return null;
+  }
+  return if (settersOf(declaration, given) == 1) given else null;
+}
+
+/**
+ * How many times a constructor's declaration sets the field `name`:
+ * the entries of its initializer list for that field. The parser puts
+ * an entry there for each `this.` parameter, `x = x`, ahead of the
+ * written ones.
+ */
+function settersOf(declaration: MethodDefinition, name: String): i32 {
+  var count = 0;
+  let initializers = declaration.initializerList;
+  if (initializers != null) {
+    for (let entry in initializers) {
+      if (entry is FieldInitializer && entry.field.name == name) {
+        count += 1;
+      }
+    }
+  }
+  return count;
 }
 
 /**
@@ -678,6 +707,18 @@ final class Fill {
 }
 
 /** Whether an instruction may run code this body does not hold: a call of any kind. */
+/**
+ * An object and the struct of a class, with the formula `made`: that a
+ * constructor of the class made the object.
+ */
+final class MadeObject {
+  object: Term;
+  struct: WasmStruct;
+  made: Term;
+
+  new(this.object, this.struct, this.made);
+}
+
 function isCall(op: IrOp) {
   return op == IrOp.call || op == IrOp.call_ref;
 }
@@ -948,27 +989,58 @@ final class Translator {
    */
   #fills: GrowableArray<Fill>;
 
+  /**
+   * The functions that make each class's objects, or null to suppose
+   * nothing of an object from its class's constructors.
+   */
+  #constructors: Constructors | null;
+  /**
+   * By the struct of a class: the objects a constructor of the class
+   * is supposed to have made, each with the formula that says so
+   * (`#madeBy`). An object's formula is made once for the body.
+   */
+  #made = new HashMap<WasmStruct, GrowableArray<MadeObject>>();
+  /**
+   * The objects supposed made in the block being translated
+   * (`#supposeMade`): a block grants an object's formula once.
+   */
+  #supposedMade = new GrowableArray<MadeObject>();
+  /**
+   * Everything `#supposeMade` granted, each fact with the formula of
+   * the place it was granted at. A view hands it to the body it is a
+   * view for (`supposedOfObjects`).
+   */
+  var #supposedOfObjects: Term;
+  /**
+   * In a view of a constructor's function (`#pastAllocation`): the
+   * `struct_new` that makes the object, or -1 in any other
+   * translation, and the formula for going on past it once the walk
+   * has got there. `#takesStatic` is `Maker.takesStatic`.
+   */
+  var #watched = -1;
+  var #takesStatic = true;
+  var #pastWatched = 0 as Term;
+  var #isPastWatched = false;
+
   new(
     body: IrBody,
-    bodies: HashMap<WasmFunction, IrBody> | null,
+    this.#bodies,
     view: CalleeView | null,
-    bounds: WriteBounds | null = null,
-    hasReceiver: boolean = false,
-    declared: HashMap<NodeId, WasmFunction> | null = null,
+    this.#bounds = null,
+    this.#hasReceiver = false,
+    this.#declared = null,
+    this.#constructors = null,
   )
     : #body = body,
-      #hasReceiver = hasReceiver,
       #terms = view?.terms ?? new Terms(),
       #result = new Translation(this.#terms),
-      #bodies = bodies,
-      #declared = declared,
-      #bounds = bounds,
       #view = view,
       #isFailure = new FixedArray<boolean>(body.blocks.length, false),
       #isLoopHeader = new FixedArray<boolean>(body.blocks.length, false),
       #definingBlock = new FixedArray<i32>(body.instCount(), 0),
       #sites = new Sites(body),
       #fills = view?.fills ?? new GrowableArray<Fill>(),
+      #supposedOfObjects = this.#terms.booleanConstant(true),
       #granted = this.#terms.booleanConstant(true);
 
   /**
@@ -999,6 +1071,43 @@ final class Translator {
   /** The formulas of the clause check whose `br_if` is `check`, when the walk reached it. */
   formulaOf(check: i32): inline (true, ClauseFormula) | (false, _) {
     return this.#formulas.get(check);
+  }
+
+  /**
+   * What the translation supposed of the objects whose fields it read,
+   * from their classes' constructors (`#supposeMade`): for each, that
+   * getting to the read means a constructor made the object.
+   *
+   * For a view, these are facts of the body the view is for. They are
+   * about values that never change, so they are as true before the call
+   * as after it, of a run that gets to the call. A read in the callee's
+   * return block is of an object no run has when the call throws, and
+   * its unknowns then stand for nothing, as those of a block on another
+   * path do.
+   */
+  supposedOfObjects(): Term {
+    return this.#supposedOfObjects;
+  }
+
+  /**
+   * Makes this the translation of a constructor's function for the
+   * objects of its class (`Maker`): `run` keeps the formula for going
+   * on past the `struct_new` `allocation` (`pastWatched`). The object
+   * may be a subclass's, so the allocation is not read for the vtable
+   * it stores, and a `static requires` is supposed only with
+   * `takesStatic`.
+   */
+  watch(allocation: i32, takesStatic: boolean): void {
+    this.#watched = allocation;
+    this.#takesStatic = takesStatic;
+  }
+
+  /** The formula for going on past the watched `struct_new`, when the walk reached it. */
+  pastWatched(): inline (true, Term) | (false, _) {
+    if (this.#isPastWatched) {
+      return (true, this.#pastWatched);
+    }
+    return (false, _);
   }
 
   run(): Translation {
@@ -1184,6 +1293,7 @@ final class Translator {
     }
     this.#bindParameters(block);
     this.#enterHeap(block);
+    this.#supposedMade.clear();
     let sites = this.#sites;
     for (let inst in body.blocks[block].insts) {
       let op = body.op(inst);
@@ -1391,7 +1501,9 @@ final class Translator {
       let isChecked = clause.mode == ContractMode.Checked;
       this.#formulas[inst] = new ClauseFormula(reached, holds);
       if (clause.kind == ContractKind.Requires) {
-        let isSupposed = isChecked || clause.mode == ContractMode.Static;
+        // Every caller proves a `static requires`, but for a caller
+        // nothing asks (`Maker.takesStatic`).
+        let isSupposed = isChecked || (clause.mode == ContractMode.Static && this.#takesStatic);
         this.#addEdge(
           passing.target, if (isSupposed) terms.and(reached, holds) else reached, passing.argStart
         );
@@ -2513,9 +2625,19 @@ final class Translator {
           this.#keepRead(text, value);
         }
       },
+      // A clause that reads a field of an object supposes the object
+      // was made by a constructor, as this body does.
+      (object, struct) => this.#madeBy(object, struct),
     );
     let seen = new Translator(calleeBody, null, view);
     seen.run();
+    // What the view supposed of the objects its clauses read is true of
+    // every run that gets to the call, and a question about a
+    // `requires` rests on it: without it the question could be avoided
+    // by an object no constructor made.
+    let ofObjects = terms.implies(reached, seen.supposedOfObjects());
+    this.#granted = terms.and(this.#granted, ofObjects);
+    let grantedAtCall = terms.and(grantedBefore, ofObjects);
 
     var after = returned;
     for (let record in calleeSources.clauses) {
@@ -2534,7 +2656,7 @@ final class Translator {
               Stage.AtCall,
               terms.and(reached, terms.and(formula.reached, terms.not(formula.holds))),
               new GrowableArray<Term>(),
-              grantedBefore,
+              grantedAtCall,
             )
           );
           this.#result.checks.push(
@@ -2762,7 +2884,12 @@ final class Translator {
       return this.#translateFieldWrite(inst, reached);
     }
     if (op == IrOp.struct_new) {
-      return this.#translateAllocation(inst, reached);
+      let after = this.#translateAllocation(inst, reached);
+      if (inst == this.#watched) {
+        this.#pastWatched = after;
+        this.#isPastWatched = true;
+      }
+      return after;
     }
     if (op == IrOp.array_len) {
       return this.#translateArrayLength(inst, reached);
@@ -3236,7 +3363,183 @@ final class Translator {
         }
       }
     }
-    return terms.and(reached, terms.distinct(object, this.#noObject()));
+    let after = terms.and(reached, terms.distinct(object, this.#noObject()));
+    let owner = ownerOf(body, inst);
+    return if (owner == null) after else this.#supposeMade(after, object, owner);
+  }
+
+  /**
+   * `reached` with what `object` has because a constructor made it,
+   * where `object` is an object of `struct`, as one whose field was
+   * just read through `struct` is.
+   *
+   * For the class of `struct`, and of each struct above it: a
+   * constructor of the class made the object (`#madeBy`). That is true
+   * of every run in which the object exists, so it is granted, once
+   * for each block that reads a field of the object.
+   */
+  #supposeMade(reached: Term, object: Term, struct: WasmStruct): Term {
+    let terms = this.#terms;
+    let nothing = terms.booleanConstant(true);
+    var after = reached;
+    var current: WasmStruct | null = struct;
+    while (current != null) {
+      let of = current;
+      current = of.superStruct;
+      let made = this.#madeBy(object, of);
+      if (made == nothing) {
+        continue;
+      }
+      var isSupposed = false;
+      for (let supposed in this.#supposedMade) {
+        if (supposed.object == object && supposed.struct === of) {
+          isSupposed = true;
+        }
+      }
+      if (isSupposed) {
+        continue;
+      }
+      this.#supposedMade.push(new MadeObject(object, of, made));
+      this.#supposedOfObjects = terms.and(this.#supposedOfObjects, terms.implies(after, made));
+      after = this.#grant(after, made);
+    }
+    return after;
+  }
+
+  /**
+   * That a constructor of the class whose struct is `struct` made
+   * `object`, in a run that got to its `struct_new`
+   * (`#pastAllocation`), or the constant true when the class's
+   * constructors may not be read (`Constructors`). Which constructor
+   * it was is not known, so it is the "or" of them.
+   *
+   * The formula is made once for an object's term, and every block
+   * that reads a field of the object supposes the same one. In a run
+   * the term is one object wherever it is read, and one run of a
+   * constructor made that object, so one set of unknowns for the
+   * constructor's arguments does for every read.
+   *
+   * The unknowns belong to the block being translated when the formula
+   * is made. A question about another turn of a loop rewrites the
+   * formulas of the loop's header (`#afterEdge`), giving the variables
+   * of the loop's blocks new values. An object's term that has such a
+   * variable is first made in the header or after it, so a formula
+   * about it that the header's check rests on was made in the header,
+   * and its unknowns are rewritten with the object's.
+   *
+   * A view asks the body it is a view for, which keeps the formulas.
+   */
+  #madeBy(object: Term, struct: WasmStruct): Term {
+    let terms = this.#terms;
+    let view = this.#view;
+    if (view != null) {
+      return view.madeBy(object, struct);
+    }
+    let constructors = this.#constructors;
+    if (constructors == null) {
+      return terms.booleanConstant(true);
+    }
+    if (let (true, makers) = constructors.of(struct)) {
+      var known = new GrowableArray<MadeObject>();
+      if (let (true, objects) = this.#made.get(struct)) {
+        known = objects;
+      } else {
+        this.#made[struct] = known;
+      }
+      for (let entry in known) {
+        if (entry.object == object) {
+          return entry.made;
+        }
+      }
+      var made = terms.booleanConstant(false);
+      for (let maker in makers) {
+        made = terms.or(made, this.#pastAllocation(object, maker, constructors.bodies));
+      }
+      known.push(new MadeObject(object, struct, made));
+      return made;
+    }
+    return terms.booleanConstant(true);
+  }
+
+  /**
+   * That a run of the constructor's function `maker` got to its
+   * `struct_new` and made `object` there: the arguments met the
+   * `requires` clauses the function checks or every caller proves, and
+   * each field without `var` holds the value the function computed for
+   * it.
+   *
+   * The function's body is translated as a callee's is for a call
+   * (`CalleeView`), with the value of its `struct_new` bound to
+   * `object` and nothing bound to its parameters: which arguments the
+   * object was made from is not known. The formula is the one for
+   * going on past the `struct_new`, which the translation of an
+   * allocation gives the fields' values (`#translateAllocation`).
+   *
+   * The run was at an earlier time. So the view starts from a state of
+   * unknowns, and whatever the function reads of a mutable field, a
+   * module variable that can change or an array's element says nothing
+   * of now. What does not change is the caller's: the arrays of the
+   * immutable fields, the arrays' lengths. The arrays the function
+   * made with one value are not kept (`Fill`): what an array held then
+   * is not what it holds now.
+   *
+   * The view is given `bodies`, the bodies of the compile, so a call in
+   * an initializer is known by its callee's clauses, and
+   * `new FixedArray<T>(n, v)` by its length. What an object read in
+   * the function has from its own constructor is not looked for, which
+   * also ends the reading for a class whose constructor reads another
+   * object of the class.
+   */
+  #pastAllocation(object: Term, maker: Maker, bodies: HashMap<WasmFunction, IrBody>): Term {
+    let terms = this.#terms;
+    let bound: HashMap<i32, Term> = {maker.allocation => object};
+    // An argument the function stores as it is in a field without `var`
+    // is that field of the object, so it needs no unknown. What the
+    // function computes from the argument is then written over the
+    // field's read, as this body writes it: `rows * columns` in an
+    // initializer and `this.rows * this.columns` in a clause are one
+    // term, and the solver is not asked whether two multiplications of
+    // equal numbers are equal.
+    let makerBody = maker.body;
+    let made = structOf(makerBody, maker.allocation);
+    if (made != null) {
+      let parameters = makerBody.blocks[0].params;
+      let start = makerBody.a[maker.allocation];
+      let count = makerBody.extra[start];
+      for (var index = 0; index < count && index < made.fields.length; index += 1) {
+        let field = made.fields[index];
+        let argument = makerBody.extra[start + 1 + index];
+        let width = termWidth(field.type);
+        if (
+          !field.isMutable && width != 0 && width == termWidth(makerBody.resultType(argument)) &&
+          parameters.contains(argument) && !bound.has(argument)
+        ) {
+          bound[argument] = terms.select(this.#immutableArray(field), object);
+        }
+      }
+    }
+    let block = this.#block;
+    let name = displayName(maker.func);
+    let view = new CalleeView(
+      terms,
+      bound,
+      -1,
+      (unknown, sort) => this.#unknown(`${unknown} in ${name}`, sort, block),
+      new State(),
+      new State(),
+      (field) => this.#immutableArray(field),
+      (global) => this.#immutableGlobal(global),
+      () => this.#lengthsArray(),
+      (width) => this.#immutableElementsOf(width),
+      new GrowableArray<Fill>(),
+      (key, width) => this.#recordArray(key, width),
+      (node, value) => {},
+      (other, struct) => terms.booleanConstant(true),
+    );
+    let seen = new Translator(maker.body, bodies, view);
+    seen.watch(maker.allocation, maker.takesStatic);
+    seen.run();
+    return seen.pastWatched() ?? terms.booleanConstant(false);
   }
 
   /**
@@ -3409,6 +3712,12 @@ final class Translator {
     let count = body.extra[start];
     for (var index = 0; index < count && index < made.fields.length; index += 1) {
       let field = made.fields[index];
+      // A constructor's function read for every object of its class
+      // stores the class's own vtable, and the object may be a
+      // subclass's.
+      if (inst == this.#watched && field.name == VTABLE_FIELD) {
+        continue;
+      }
       if (let (true, number) = this.#fieldNumbers.get(field)) {
         let argument = body.extra[start + 1 + index];
         let fits = termWidth(body.resultType(argument)) == termWidth(field.type);

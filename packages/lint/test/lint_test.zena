@@ -1040,9 +1040,14 @@ let tests = suite('lint', () => {
         new() {}
         new fromInt(this.x);
       }
+      let limit = 1;
+      class Guarded {
+        new() requires (limit > 0);
+      }
       export function run(): i32 {
         let c = new Counter();
         c.bump();
+        new Guarded();
         return c.n + new WithNamed().x + new WithNamed.fromInt(2).x;
       }
     `, dedentRaw`
@@ -1059,9 +1064,14 @@ let tests = suite('lint', () => {
         new() {}
         new fromInt(this.x);
       }
+      let limit = 1;
+      class Guarded {
+        new() requires (limit > 0);
+      }
       export function run(): i32 {
         let c = new Counter();
         c.bump();
+        new Guarded();
         return c.n + new WithNamed().x + new WithNamed.fromInt(2).x;
       }
     `, 'empty-constructor');
@@ -1183,6 +1193,300 @@ let tests = suite('lint', () => {
             (readNullable(maybeBox?.inner)?.length ?? 0) + readNonNull(inner).length;
       }
     `, 'unnecessary-optional-chain');
+  });
+
+  test('constructor parameters copied into fields become this. parameters', async (t) => {
+    await check(t, dedentRaw`
+      class Point {
+        x: i32;
+        #y: i32;
+        z: i32;
+        new(x: i32, y: i32, z: i32 = 0) : x = x, #y = y, z = z;
+        sum(): i32 {
+          return this.x + this.#y + this.z;
+        }
+      }
+      export function run(): i32 {
+        return new Point(1, 2).sum();
+      }
+    `, dedentRaw`
+      class Point {
+        x: i32;
+        #y: i32;
+        z: i32;
+        new(this.x, this.#y, this.z = 0);
+        sum(): i32 {
+          return this.x + this.#y + this.z;
+        }
+      }
+      export function run(): i32 {
+        return new Point(1, 2).sum();
+      }
+    `, 'initializing-param');
+  });
+
+  test('initializing-param preserves remaining initializers, super, and body uses of private params', async (t) => {
+    await check(t, dedentRaw`
+      class Base {
+        base: i32;
+        new(this.base);
+      }
+      class Derived extends Base {
+        x: i32;
+        #y: i32;
+        #doubled: i32;
+        new(x: i32, y: i32, b: i32)
+          : x = x,
+            #y = y,
+            #doubled = y * 2,
+            super(b);
+        total(): i32 {
+          return this.base + this.x + this.#y + this.#doubled;
+        }
+      }
+      export function run(): i32 {
+        return new Derived(1, 2, 3).total();
+      }
+    `, dedentRaw`
+      class Base {
+        base: i32;
+        new(this.base);
+      }
+      class Derived extends Base {
+        x: i32;
+        #y: i32;
+        #doubled: i32;
+        new(this.x, y: i32, b: i32)
+          : #y = y,
+            #doubled = y * 2,
+            super(b);
+        total(): i32 {
+          return this.base + this.x + this.#y + this.#doubled;
+        }
+      }
+      export function run(): i32 {
+        return new Derived(1, 2, 3).total();
+      }
+    `, 'initializing-param');
+  });
+
+  test('constant constructor initializers move to field declarations', async (t) => {
+    await check(t, dedentRaw`
+      class Counter {
+        var #count: i32;
+        #items: GrowableArray<i32>;
+        new() : #count = 0, #items = new GrowableArray<i32>();
+        inc(): i32 {
+          this.#count += 1;
+          this.#items.push(this.#count);
+          return this.#count;
+        }
+      }
+      export function run(): i32 {
+        return new Counter().inc();
+      }
+    `, dedentRaw`
+      class Counter {
+        var #count: i32 = 0;
+        #items: GrowableArray<i32> = new GrowableArray<i32>();
+        new();
+        inc(): i32 {
+          this.#count += 1;
+          this.#items.push(this.#count);
+          return this.#count;
+        }
+      }
+      export function run(): i32 {
+        return new Counter().inc();
+      }
+    `, 'field-initializer');
+  });
+
+  test('field-initializer leaves multi-constructor classes and param-dependent initializers alone', async (t) => {
+    await check(t, dedentRaw`
+      class Pair {
+        a: i32;
+        b: i32;
+        new(x: i32) : a = x + 1, b = 0;
+      }
+      class TwoCtors {
+        x: i32;
+        new() : x = 1;
+        new other() : x = 2;
+      }
+      export function run(): i32 {
+        let p = new Pair(1);
+        let t = new TwoCtors();
+        return p.a + p.b + t.x;
+      }
+    `, dedentRaw`
+      class Pair {
+        a: i32;
+        b: i32 = 0;
+        new(x: i32) : a = x + 1;
+      }
+      class TwoCtors {
+        x: i32;
+        new() : x = 1;
+        new other() : x = 2;
+      }
+      export function run(): i32 {
+        let p = new Pair(1);
+        let t = new TwoCtors();
+        return p.a + p.b + t.x;
+      }
+    `, 'field-initializer');
+  });
+
+  test('field-initializer works alongside existing this. parameters', async (t) => {
+    await check(t, dedentRaw`
+      export class Options {
+        width: i32;
+        tabWidth: i32;
+        useTabs: boolean;
+        new(this.width) : tabWidth = 2, useTabs = false;
+      }
+      export function run(): i32 {
+        let o = new Options(80);
+        return o.width + o.tabWidth + (if (o.useTabs) 1 else 0);
+      }
+    `, dedentRaw`
+      export class Options {
+        width: i32;
+        tabWidth: i32 = 2;
+        useTabs: boolean = false;
+        new(this.width);
+      }
+      export function run(): i32 {
+        let o = new Options(80);
+        return o.width + o.tabWidth + (if (o.useTabs) 1 else 0);
+      }
+    `, 'field-initializer');
+  });
+
+  test('private var field with a plain getter becomes var(#field) field', async (t) => {
+    await check(t, dedentRaw`
+      export class Counter {
+        var #count: i32 = 0;
+        count: i32 {
+          get {
+            return this.#count;
+          }
+        }
+        inc(): void {
+          this.#count += 1;
+        }
+      }
+      export function run(): i32 {
+        let c = new Counter();
+        c.inc();
+        return c.count;
+      }
+    `, dedentRaw`
+      export class Counter {
+        var(#count) count: i32 = 0;
+        inc(): void {
+          this.#count += 1;
+        }
+      }
+      export function run(): i32 {
+        let c = new Counter();
+        c.inc();
+        return c.count;
+      }
+    `, 'private-setter-field');
+  });
+
+  test('private-setter-field skips getters with wider types or doc comments', async (t) => {
+    await check(t, dedentRaw`
+      class Base {}
+      class Sub extends Base {}
+      export class Holder {
+        var #sub: Sub;
+        var #count: i32 = 0;
+        new(this.#sub);
+        item: Base {
+          get {
+            return this.#sub;
+          }
+        }
+        /** The current count. */
+        count: i32 {
+          get {
+            return this.#count;
+          }
+        }
+        inc(): void {
+          this.#count += 1;
+        }
+      }
+      export function run(): i32 {
+        let h = new Holder(new Sub());
+        h.inc();
+        return h.count;
+      }
+    `, dedentRaw`
+      class Base {}
+      class Sub extends Base {}
+      export class Holder {
+        var #sub: Sub;
+        var #count: i32 = 0;
+        new(this.#sub);
+        item: Base {
+          get {
+            return this.#sub;
+          }
+        }
+        /** The current count. */
+        count: i32 {
+          get {
+            return this.#count;
+          }
+        }
+        inc(): void {
+          this.#count += 1;
+        }
+      }
+      export function run(): i32 {
+        let h = new Holder(new Sub());
+        h.inc();
+        return h.count;
+      }
+    `, 'private-setter-field');
+  });
+
+  test('class idiom rules compose across passes', async (t) => {
+    await check(t, dedentRaw`
+      export class Counter {
+        var #count: i32;
+        new() : #count = 0;
+        count: i32 {
+          get {
+            return this.#count;
+          }
+        }
+        inc(): void {
+          this.#count += 1;
+        }
+      }
+      export function run(): i32 {
+        let c = new Counter();
+        c.inc();
+        return c.count;
+      }
+    `, dedentRaw`
+      export class Counter {
+        var(#count) count: i32 = 0;
+        inc(): void {
+          this.#count += 1;
+        }
+      }
+      export function run(): i32 {
+        let c = new Counter();
+        c.inc();
+        return c.count;
+      }
+    `);
   });
 
   test('a file that does not check is left alone', async (t) => {

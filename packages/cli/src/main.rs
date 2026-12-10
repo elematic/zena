@@ -118,6 +118,21 @@ fn host_to_guest_path(path: &Path) -> String {
     raw.into_owned()
 }
 
+/// Explicit checkout override from `ZENA_ROOT`, if set and pointing to a Zena checkout.
+fn env_zena_root() -> Option<PathBuf> {
+    let dir = std::env::var("ZENA_ROOT").ok()?;
+    if dir.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(&dir);
+    let canonical = clean_canonicalize(&path).unwrap_or(path);
+    if canonical.join("packages/stdlib/zena").is_dir() && canonical.join("packages/cli").is_dir() {
+        Some(canonical)
+    } else {
+        None
+    }
+}
+
 /// The checkout this binary was built in, if it is still there: where a
 /// binary without the bundle finds the standard library and the CLI
 /// module, wherever it runs. Bundled release binaries never reach back into
@@ -343,7 +358,7 @@ fn main() -> Result<()> {
     zena_runtime::init_signals();
     let raw_cwd = std::env::current_dir()?;
     let cwd = clean_canonicalize(&raw_cwd).unwrap_or(raw_cwd);
-    let checkout = build_checkout();
+    let checkout = env_zena_root().or_else(build_checkout);
     let workspace = workspace_root_for(&cwd);
     let sources = source_root(&workspace, checkout.as_deref());
     let stdlib_dir = resolve_stdlib_dir(sources.as_deref())?;

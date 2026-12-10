@@ -8,6 +8,7 @@
 
 import { StringBuilder, growable } from 'zena:core';
 import { parseAllowingStatements } from 'compiler/parser';
+import { isIdentifierStart } from 'compiler/tokenizer';
 import {
   Comment, Node, Module, // Expressions
   Expression, Identifier, NumberLiteral, StringLiteral, BooleanLiteral, NullLiteral, TemplateLiteral, TaggedTemplateExpression, BinaryExpression, UnaryExpression, AssignmentExpression, AsExpression, IsExpression, RangeExpression, PipelineExpression, PipePlaceholder, FunctionExpression, CallExpression, MemberExpression, IndexExpression, ThisExpression, SuperExpression, NewExpression, ArrayLiteral, RecordLiteral, MapLiteral, TupleLiteral, MatchExpression, IfExpression, ThrowExpression, TryExpression, AwaitExpression, NodeLiteral, BindingExpression, DecoratedExpression, // Statements
@@ -954,9 +955,10 @@ function printFieldDefinition(field: FieldDefinition): Doc {
   let parts = new Array<Doc>();
   printMemberDecorators(field.decorators, parts);
   if (field.isShared) { parts.push(text('shared ')); }
-  if (field.isStatic) { parts.push(text('static ')); }
   if (field.isAbstract) { parts.push(text('abstract ')); }
   if (field.isFinal) { parts.push(text('final ')); }
+  if (field.isDeclare) { parts.push(text('declare ')); }
+  if (field.isStatic) { parts.push(text('static ')); }
   if (field.mutability != null) {
     parts.push(text(field.mutability as String));
     let setterName = field.setterName;
@@ -1018,9 +1020,10 @@ function printMethodDefinition(method: MethodDefinition): Doc {
   let parts = new Array<Doc>();
   printMemberDecorators(method.decorators, parts);
   if (method.isShared) { parts.push(text('shared ')); }
-  if (method.isStatic) { parts.push(text('static ')); }
   if (method.isAbstract) { parts.push(text('abstract ')); }
   if (method.isFinal) { parts.push(text('final ')); }
+  if (method.isDeclare) { parts.push(text('declare ')); }
+  if (method.isStatic) { parts.push(text('static ')); }
   if (method.isReadonly) { parts.push(text('readonly ')); }
   if (method.isGenerator) { parts.push(text('gen ')); }
   if (method.isAsync) { parts.push(text('async ')); }
@@ -1038,6 +1041,9 @@ function printMethodDefinition(method: MethodDefinition): Doc {
       parts.push(printNodeName(method.name));
     }
   } else {
+    if (isOperatorMethodName(method.name)) {
+      parts.push(text('operator '));
+    }
     parts.push(printNodeName(method.name));
   }
 
@@ -1215,6 +1221,7 @@ function printInterfaceMember(member: Node): Doc {
     case MethodSignature {name, typeParameters, params, returnType, isReadonly, contracts}: {
       let parts = new Array<Doc>();
       if (isReadonly) { parts.push(text('readonly ')); }
+      if (isOperatorMethodName(name)) { parts.push(text('operator ')); }
       // Not always an Identifier: a symbol-keyed signature such as
       // `[Disposable.dispose](): void;` carries a SymbolPropertyName.
       parts.push(printNodeName(name));
@@ -2733,6 +2740,22 @@ function mapTypeAnnotations(anns: Array<TypeAnnotation>): Array<Doc> {
     i += 1;
   }
   return docs;
+}
+
+/**
+ * Whether a `MethodDefinition` or `MethodSignature` name is an operator
+ * (`+`, `==`, `[]`, `[]=`, etc.). The parser stores operator names in an
+ * `Identifier` without a separate flag; every non-operator identifier
+ * method starts with an identifier start character or `#`, and
+ * symbol-keyed methods use `SymbolPropertyName`.
+ */
+function isOperatorMethodName(name: Node): boolean {
+  if (let Identifier {name as op} = name) {
+    if (op.length == 0) { return false; }
+    let b = op.getByteAt(0);
+    return !isIdentifierStart(b) && b != 35; // '#'
+  }
+  return false;
 }
 
 /// Print a FieldDefinition or MethodDefinition name, which may be an

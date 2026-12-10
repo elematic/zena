@@ -1,0 +1,551 @@
+import {suite, test} from 'zena:test';
+import {equal, fail, isFalse, isTrue} from 'zena:assert';
+import {NullCache, StepCache} from 'workflow/cache';
+import {
+  Engine,
+  Failed,
+  RunResult,
+  Skipped,
+  StepSource,
+  Succeeded,
+  Suspended,
+} from 'workflow/engine';
+import {CacheKey, Fingerprint} from 'workflow/fingerprint';
+import {Graph} from 'workflow/graph';
+import {OutputEntry, OutputManifest} from 'workflow/manifest';
+import {stateFromJson, stateToJson} from 'workflow/snapshot';
+import {EngineState} from 'workflow/state';
+import {
+  Completed,
+  ConditionContext,
+  InputRef,
+  LeafInput,
+  RunContext,
+  Step,
+  StepKey,
+  StepOrder,
+  StepOutputs,
+  Suspend,
+  TaskResult,
+  TaskStep,
+} from 'workflow/step';
+
+function digest(data: String) {
+  return new Fingerprint('d#' + i32ToString(data.hashCode()));
+}
+
+class InMemoryCache implements StepCache {
+  entries = new HashMap<String, OutputManifest>();
+
+  async get(step: StepKey, key: CacheKey): Future<OutputManifest?> {
+    if (let (true, manifest) = this.entries.get(key.value)) {
+      return manifest;
+    }
+    return null;
+  }
+
+  async put(step: StepKey, key: CacheKey, manifest: OutputManifest): Future<void> {
+    this.entries[key.value] = manifest;
+  }
+}
+
+function sourceOf(result: RunResult, key: String): StepSource {
+  let outcome = result.outcomeOf(new StepKey(key));
+  if (outcome is Succeeded) {
+    return outcome.source;
+  }
+  fail('expected Succeeded for ' + key);
+}
+
+function manifestOf(result: RunResult, key: String): OutputManifest {
+  let outcome = result.outcomeOf(new StepKey(key));
+  if (outcome is Succeeded) {
+    return outcome.manifest;
+  }
+  fail('expected Succeeded for ' + key);
+}
+
+function suspendedOf(result: RunResult, key: String): Suspended {
+  let outcome = result.outcomeOf(new StepKey(key));
+  if (outcome is Suspended) {
+    return outcome;
+  }
+  fail('expected Suspended for ' + key);
+}
+
+function skippedOf(result: RunResult, key: String): Skipped {
+  let outcome = result.outcomeOf(new StepKey(key));
+  if (outcome is Skipped) {
+    return outcome;
+  }
+  fail('expected Skipped for ' + key);
+}
+
+export let tests = suite('workflow/durable', () => {
+  test('suspends mid-graph, persists via snapshot, skips downstream, and resumes cleanly', async () => {
+    let engine = new Engine(digest, new InMemoryCache());
+    let ran = new GrowableArray<String>();
+    var seenPayload = '';
+    var seenSaved = '';
+
+    let mkGraph = () => new Graph([
+      new TaskStep(
+        new StepKey('prepare'),
+        new Fingerprint('cfg:prepare'),
+        [new LeafInput('spec')],
+        async (ctx: RunContext): Future<OutputManifest> => {
+          ran.push('prepare');
+          return new OutputManifest([new OutputEntry('plan', new Fingerprint('plan-v1'))]);
+        },
+      ),
+      new TaskStep(
+        new StepKey('audit'),
+        new Fingerprint('cfg:audit'),
+        [new LeafInput('spec')],
+        async (ctx: RunContext): Future<OutputManifest> => {
+          ran.push('audit');
+          return new OutputManifest([new OutputEntry('log', new Fingerprint('ok'))]);
+        },
+      ),
+      new TaskStep.durable(
+        new StepKey('approve'),
+        new Fingerprint('cfg:approve'),
+        [new StepOutputs(new StepKey('prepare'))],
+        async (ctx: RunContext): Future<TaskResult> => {
+          ran.push('approve');
+          let r = ctx.resume;
+          if (r == null) {
+            return new Suspend('tok-approve', '{"requester":"alice"}');
+          }
+          seenSaved = r.savedState;
+          seenPayload = r.payload;
+          return new Completed(new OutputManifest([
+            new OutputEntry('decision', new Fingerprint('dec:' + r.payload)),
+          ]));
+        },
+      ),
+      new TaskStep(
+        new StepKey('deploy'),
+        new Fingerprint('cfg:deploy'),
+        [new StepOutputs(new StepKey('approve'))],
+        async (ctx: RunContext): Future<OutputManifest> => {
+          ran.push('deploy');
+          return new OutputManifest([new OutputEntry('release', new Fingerprint('r1'))]);
+        },
+      ),
+    ]);
+
+    let leaves = {'spec' => new Fingerprint('s1')};
+
+    // Run 1: prepare & audit complete, approve suspends, deploy skipped.
+    let run1 = await engine.run(mkGraph(), leaves, EngineState.empty());
+    isFalse(run1.allSucceeded);
+    isFalse(run1.hasFailed);
+    isTrue(run1.hasSuspended);
+    isTrue(sourceOf(run1, 'prepare') == StepSource.Ran);
+    isTrue(sourceOf(run1, 'audit') == StepSource.Ran);
+    let s1 = suspendedOf(run1, 'approve');
+    equal(s1.token, 'tok-approve');
+    equal(s1.savedState, '{"requester":"alice"}');
+    let skip1 = skippedOf(run1, 'deploy');
+    isTrue(skip1.reason.contains('suspended'), skip1.reason);
+    let tokens = run1.suspendedTokens();
+    equal(tokens.length, 1);
+    equal(tokens[0][0].value, 'approve');
+    equal(tokens[0][1], 'tok-approve');
+
+    // Simulate full process restart through JSON snapshot.
+    let persisted1 = stateToJson(run1.state);
+    let restored1 = stateFromJson(persisted1);
+
+    // Run 2 without delivering the event: completed steps stay Fresh, approve stays Suspended without re-running!
+    ran.clear();
+    let run2 = await engine.run(mkGraph(), leaves, restored1);
+    equal(ran.length, 0);
+    isTrue(sourceOf(run2, 'prepare') == StepSource.Fresh);
+    isTrue(sourceOf(run2, 'audit') == StepSource.Fresh);
+    equal(suspendedOf(run2, 'approve').token, 'tok-approve');
+    isTrue(run2.outcomeOf(new StepKey('deploy')) is Skipped);
+
+    // Run 3: deliver wrong token -> still suspended without executing approve.
+    let run3 = await engine.resume(mkGraph(), leaves, run2.state, {'other-token' => 'ignored'});
+    equal(ran.length, 0);
+    equal(suspendedOf(run3, 'approve').token, 'tok-approve');
+
+    // Run 4: deliver matching token after another snapshot round-trip -> approve resumes and deploy runs!
+    let restored3 = stateFromJson(stateToJson(run3.state));
+    let run4 = await engine.resume(mkGraph(), leaves, restored3, {'tok-approve' => 'approved-by-bob'});
+    isTrue(run4.allSucceeded);
+    isFalse(run4.hasSuspended);
+    isFalse(run4.state.hasSuspensions);
+    isTrue(sourceOf(run4, 'prepare') == StepSource.Fresh);
+    isTrue(sourceOf(run4, 'audit') == StepSource.Fresh);
+    isTrue(sourceOf(run4, 'approve') == StepSource.Ran);
+    isTrue(sourceOf(run4, 'deploy') == StepSource.Ran);
+    equal(seenSaved, '{"requester":"alice"}');
+    equal(seenPayload, 'approved-by-bob');
+    equal(manifestOf(run4, 'approve').outputs[0].fingerprint.value, 'dec:approved-by-bob');
+    equal(ran.length, 2);
+
+    // Run 5: subsequent run from snapshot -> all 4 steps are Fresh.
+    ran.clear();
+    let run5 = await engine.run(mkGraph(), leaves, stateFromJson(stateToJson(run4.state)));
+    isTrue(run5.allSucceeded);
+    equal(ran.length, 0);
+    isTrue(sourceOf(run5, 'prepare') == StepSource.Fresh);
+    isTrue(sourceOf(run5, 'audit') == StepSource.Fresh);
+    isTrue(sourceOf(run5, 'approve') == StepSource.Fresh);
+    isTrue(sourceOf(run5, 'deploy') == StepSource.Fresh);
+  });
+
+  test('supports multi-round suspend/resume loop across process restarts', async () => {
+    let engine = new Engine(digest, new NullCache());
+    var finalizeRuns = 0;
+
+    let mkGraph = () => new Graph([
+      new TaskStep.durable(
+        new StepKey('chat'),
+        new Fingerprint('cfg:chat'),
+        [new LeafInput('topic')],
+        async (ctx: RunContext): Future<TaskResult> => {
+          let r = ctx.resume;
+          if (r == null) {
+            return new Suspend('turn-1', 'history=');
+          }
+          if (r.token == 'turn-1') {
+            return new Suspend('turn-2', r.savedState + r.payload);
+          }
+          if (r.token == 'turn-2') {
+            return new Suspend('turn-3', `${r.savedState},${r.payload}`);
+          }
+          let full = `${r.savedState},${r.payload}`;
+          return new Completed(new OutputManifest([
+            new OutputEntry('transcript', new Fingerprint(full)),
+          ]));
+        },
+      ),
+      new TaskStep(
+        new StepKey('summarize'),
+        new Fingerprint('cfg:summarize'),
+        [new StepOutputs(new StepKey('chat'))],
+        async (ctx: RunContext): Future<OutputManifest> => {
+          finalizeRuns += 1;
+          return new OutputManifest([new OutputEntry('summary', new Fingerprint('done'))]);
+        },
+      ),
+    ]);
+
+    let leaves = {'topic' => new Fingerprint('t1')};
+
+    let r0 = await engine.run(mkGraph(), leaves, EngineState.empty());
+    equal(suspendedOf(r0, 'chat').token, 'turn-1');
+    equal(finalizeRuns, 0);
+
+    let r1 = await engine.resume(
+      mkGraph(),
+      leaves,
+      stateFromJson(stateToJson(r0.state)),
+      {'turn-1' => 'hello'},
+    );
+    equal(suspendedOf(r1, 'chat').token, 'turn-2');
+    equal(suspendedOf(r1, 'chat').savedState, 'history=hello');
+    equal(finalizeRuns, 0);
+
+    let r2 = await engine.resume(
+      mkGraph(),
+      leaves,
+      stateFromJson(stateToJson(r1.state)),
+      {'turn-2' => 'revise'},
+    );
+    equal(suspendedOf(r2, 'chat').token, 'turn-3');
+    equal(suspendedOf(r2, 'chat').savedState, 'history=hello,revise');
+    equal(finalizeRuns, 0);
+
+    let r3 = await engine.resume(
+      mkGraph(),
+      leaves,
+      stateFromJson(stateToJson(r2.state)),
+      {'turn-3' => 'ship'},
+    );
+    isTrue(r3.allSucceeded);
+    isFalse(r3.hasSuspended);
+    equal(manifestOf(r3, 'chat').outputs[0].fingerprint.value, 'history=hello,revise,ship');
+    equal(finalizeRuns, 1);
+  });
+
+  test('conditional when gates skip false branches and cascade cleanly to dependents', async () => {
+    let engine = new Engine(digest, new InMemoryCache());
+    let ran = new GrowableArray<String>();
+
+    let classifyKey = new StepKey('classify');
+    let reviewKey = new StepKey('review');
+    let postReviewKey = new StepKey('postReview');
+    let orderAfterReviewKey = new StepKey('orderAfterReview');
+    let fastTrackKey = new StepKey('fastTrack');
+
+    let outputFp = (ctx: ConditionContext, step: StepKey, name: String) => {
+      let m = ctx.manifestOf(step);
+      if (m == null) {
+        return '';
+      }
+      for (let entry in m.outputs) {
+        if (entry.name == name) {
+          return entry.fingerprint.value;
+        }
+      }
+      return '';
+    };
+
+    let mkGraph = (mode: String) => new Graph([
+      new TaskStep(
+        classifyKey,
+        new Fingerprint('cfg:classify'),
+        [new LeafInput('risk')],
+        async (ctx: RunContext): Future<OutputManifest> => {
+          ran.push('classify');
+          return new OutputManifest([new OutputEntry('route', new Fingerprint(mode))]);
+        },
+      ),
+      new TaskStep(
+        reviewKey,
+        new Fingerprint('cfg:review'),
+        [new StepOutputs(classifyKey)],
+        async (ctx: RunContext): Future<OutputManifest> => {
+          ran.push('review');
+          return new OutputManifest([new OutputEntry('reviewed', new Fingerprint('yes'))]);
+        },
+        'default',
+        (ctx: ConditionContext) => outputFp(ctx, classifyKey, 'route') == 'review',
+      ),
+      new TaskStep(
+        postReviewKey,
+        new Fingerprint('cfg:post'),
+        [new StepOutputs(reviewKey)],
+        async (ctx: RunContext): Future<OutputManifest> => {
+          ran.push('postReview');
+          return new OutputManifest([new OutputEntry('signed', new Fingerprint('ok'))]);
+        },
+      ),
+      new TaskStep(
+        orderAfterReviewKey,
+        new Fingerprint('cfg:order'),
+        [new StepOrder(reviewKey)],
+        async (ctx: RunContext): Future<OutputManifest> => {
+          ran.push('orderAfterReview');
+          return new OutputManifest([new OutputEntry('notified', new Fingerprint('ok'))]);
+        },
+      ),
+      new TaskStep(
+        fastTrackKey,
+        new Fingerprint('cfg:fast'),
+        [new StepOutputs(classifyKey)],
+        async (ctx: RunContext): Future<OutputManifest> => {
+          ran.push('fastTrack');
+          return new OutputManifest([new OutputEntry('fast', new Fingerprint('ok'))]);
+        },
+        'default',
+        (ctx: ConditionContext) => outputFp(ctx, classifyKey, 'route') == 'fast',
+      ),
+    ]);
+
+    // Case 1: mode = 'fast' -> fastTrack runs, review & both downstream steps skip.
+    let run1 = await engine.run(mkGraph('fast'), {'risk' => new Fingerprint('low')}, EngineState.empty());
+    isFalse(run1.hasFailed);
+    isTrue(sourceOf(run1, 'classify') == StepSource.Ran);
+    isTrue(sourceOf(run1, 'fastTrack') == StepSource.Ran);
+    isTrue(skippedOf(run1, 'review').reason.contains('condition not met'));
+    isTrue(skippedOf(run1, 'postReview').reason.contains('skipped'));
+    isTrue(skippedOf(run1, 'orderAfterReview').reason.contains('skipped'));
+    isTrue(ran.contains('fastTrack'));
+    isFalse(ran.contains('review'));
+    isFalse(ran.contains('postReview'));
+    isFalse(ran.contains('orderAfterReview'));
+
+    // Case 2: mode flips to 'review' -> review + dependents run, fastTrack skips (NOT Fresh!).
+    ran.clear();
+    let run2 = await engine.run(mkGraph('review'), {'risk' => new Fingerprint('high')}, run1.state);
+    isFalse(run2.hasFailed);
+    isTrue(sourceOf(run2, 'classify') == StepSource.Ran);
+    isTrue(sourceOf(run2, 'review') == StepSource.Ran);
+    isTrue(sourceOf(run2, 'postReview') == StepSource.Ran);
+    isTrue(sourceOf(run2, 'orderAfterReview') == StepSource.Ran);
+    isTrue(skippedOf(run2, 'fastTrack').reason.contains('condition not met'));
+    isFalse(ran.contains('fastTrack'));
+
+    // Case 3: mode flips back to 'fast' -> review skips even though run2 had a StepRecord for it!
+    ran.clear();
+    let run3 = await engine.run(mkGraph('fast'), {'risk' => new Fingerprint('low')}, run2.state);
+    isFalse(run3.hasFailed);
+    isTrue(skippedOf(run3, 'review').reason.contains('condition not met'));
+    isTrue(skippedOf(run3, 'postReview').reason.contains('skipped'));
+    // fastTrack was cached from run1!
+    isTrue(sourceOf(run3, 'fastTrack') == StepSource.Cache);
+  });
+
+  test('when predicate error records Failed and skips dependents', async () => {
+    let engine = new Engine(digest, new NullCache());
+    let graph = new Graph([
+      new TaskStep(
+        new StepKey('gated'),
+        new Fingerprint('cfg:g'),
+        [new LeafInput('x')],
+        async (ctx: RunContext): Future<OutputManifest> => OutputManifest.empty(),
+        'default',
+        (ctx: ConditionContext) => {
+          throw new Error('boom in gate');
+        },
+      ),
+      new TaskStep(
+        new StepKey('child'),
+        new Fingerprint('cfg:c'),
+        [new StepOutputs(new StepKey('gated'))],
+        async (ctx: RunContext): Future<OutputManifest> => OutputManifest.empty(),
+      ),
+    ]);
+    let res = await engine.run(graph, {'x' => new Fingerprint('1')}, EngineState.empty());
+    isTrue(res.hasFailed);
+    isTrue(res.outcomeOf(new StepKey('gated')) is Failed);
+    isTrue(res.outcomeOf(new StepKey('child')) is Skipped);
+  });
+
+  test('early cutoff preserves suspension when upstream output is unchanged and invalidates when changed', async () => {
+    let engine = new Engine(digest, new NullCache());
+    var upstreamRuns = 0;
+    var approvalRuns = 0;
+    var deployRuns = 0;
+
+    let mkGraph = (normalized: String) => new Graph([
+      new TaskStep(
+        new StepKey('normalize'),
+        new Fingerprint('cfg:norm'),
+        [new LeafInput('raw')],
+        async (ctx: RunContext): Future<OutputManifest> => {
+          upstreamRuns += 1;
+          return new OutputManifest([new OutputEntry('val', new Fingerprint(normalized))]);
+        },
+      ),
+      new TaskStep.durable(
+        new StepKey('approval'),
+        new Fingerprint('cfg:app'),
+        [new StepOutputs(new StepKey('normalize'))],
+        async (ctx: RunContext): Future<TaskResult> => {
+          approvalRuns += 1;
+          let r = ctx.resume;
+          if (r == null) {
+            return new Suspend('tok-' + normalized, 'saved-' + normalized);
+          }
+          return new Completed(new OutputManifest([
+            new OutputEntry('ok', new Fingerprint(`${normalized}:${r.payload}`)),
+          ]));
+        },
+      ),
+      new TaskStep(
+        new StepKey('deploy'),
+        new Fingerprint('cfg:dep'),
+        [new StepOutputs(new StepKey('approval'))],
+        async (ctx: RunContext): Future<OutputManifest> => {
+          deployRuns += 1;
+          return new OutputManifest([new OutputEntry('done', new Fingerprint('1'))]);
+        },
+      ),
+    ]);
+
+    // Run 1: normalize runs ('foo'), approval suspends on 'tok-foo'.
+    let r1 = await engine.run(mkGraph('foo'), {'raw' => new Fingerprint('  FOO ')}, EngineState.empty());
+    equal(upstreamRuns, 1);
+    equal(approvalRuns, 1);
+    equal(suspendedOf(r1, 'approval').token, 'tok-foo');
+
+    // Run 2: raw leaf changes ('foo'), normalize re-runs but outputs IDENTICAL 'foo' ->
+    // early cutoff keeps approval's suspension intact without re-running approval!
+    let r2 = await engine.run(mkGraph('foo'), {'raw' => new Fingerprint('foo')}, r1.state);
+    equal(upstreamRuns, 2);
+    equal(approvalRuns, 1);
+    equal(suspendedOf(r2, 'approval').token, 'tok-foo');
+    equal(suspendedOf(r2, 'approval').savedState, 'saved-foo');
+
+    // Run 3: raw leaf changes AND normalized output changes to 'bar' ->
+    // approval's stale suspension is invalidated and approval re-runs from scratch!
+    let r3 = await engine.run(mkGraph('bar'), {'raw' => new Fingerprint('bar')}, r2.state);
+    equal(upstreamRuns, 3);
+    equal(approvalRuns, 2);
+    equal(suspendedOf(r3, 'approval').token, 'tok-bar');
+    equal(suspendedOf(r3, 'approval').savedState, 'saved-bar');
+
+    // Run 4: resume 'tok-bar' -> completes approval and runs deploy.
+    let r4 = await engine.resume(mkGraph('bar'), {'raw' => new Fingerprint('bar')}, r3.state, {'tok-bar' => 'yes'});
+    isTrue(r4.allSucceeded);
+    equal(approvalRuns, 3);
+    equal(deployRuns, 1);
+
+    // Run 5: raw leaf changes ('BAR') but normalizes to same 'bar' ->
+    // early cutoff keeps BOTH approval and deploy Fresh!
+    let r5 = await engine.run(mkGraph('bar'), {'raw' => new Fingerprint('BAR')}, r4.state);
+    isTrue(r5.allSucceeded);
+    equal(upstreamRuns, 4);
+    equal(approvalRuns, 3);
+    equal(deployRuns, 1);
+    isTrue(sourceOf(r5, 'approval') == StepSource.Fresh);
+    isTrue(sourceOf(r5, 'deploy') == StepSource.Fresh);
+  });
+
+  test('parallel suspended branches resume independently by token', async () => {
+    let engine = new Engine(digest, new NullCache());
+    let mkBranch = (name: String, tok: String): Step => new TaskStep.durable(
+      new StepKey(name),
+      new Fingerprint('cfg:' + name),
+      new GrowableArray<InputRef>(),
+      async (ctx: RunContext): Future<TaskResult> => {
+        let r = ctx.resume;
+        if (r == null) {
+          return new Suspend(tok, 'state:' + name);
+        }
+        return new Completed(new OutputManifest([new OutputEntry('res', new Fingerprint(r.payload))]));
+      },
+    );
+
+    let mkGraph = () => new Graph([
+      mkBranch('branchA', 'tok-a'),
+      mkBranch('branchB', 'tok-b'),
+      new TaskStep(
+        new StepKey('afterA'),
+        new Fingerprint('cfg:afterA'),
+        [new StepOutputs(new StepKey('branchA'))],
+        async (ctx: RunContext): Future<OutputManifest> => OutputManifest.empty(),
+      ),
+      new TaskStep(
+        new StepKey('afterB'),
+        new Fingerprint('cfg:afterB'),
+        [new StepOutputs(new StepKey('branchB'))],
+        async (ctx: RunContext): Future<OutputManifest> => OutputManifest.empty(),
+      ),
+    ]);
+
+    let empty = new HashMap<String, Fingerprint>();
+
+    // Both branches suspend.
+    let r1 = await engine.run(mkGraph(), empty, EngineState.empty());
+    equal(r1.suspendedTokens().length, 2);
+    equal(suspendedOf(r1, 'branchA').token, 'tok-a');
+    equal(suspendedOf(r1, 'branchB').token, 'tok-b');
+    isTrue(r1.outcomeOf(new StepKey('afterA')) is Skipped);
+    isTrue(r1.outcomeOf(new StepKey('afterB')) is Skipped);
+
+    // Resume only branchA -> afterA completes while branchB stays suspended.
+    let r2 = await engine.resume(mkGraph(), empty, stateFromJson(stateToJson(r1.state)), {'tok-a' => 'go-a'});
+    isTrue(r2.hasSuspended);
+    isTrue(sourceOf(r2, 'branchA') == StepSource.Ran);
+    isTrue(sourceOf(r2, 'afterA') == StepSource.Ran);
+    equal(suspendedOf(r2, 'branchB').token, 'tok-b');
+    isTrue(r2.outcomeOf(new StepKey('afterB')) is Skipped);
+
+    // Resume branchB -> branchA & afterA are Fresh, branchB & afterB complete!
+    let r3 = await engine.resume(mkGraph(), empty, stateFromJson(stateToJson(r2.state)), {'tok-b' => 'go-b'});
+    isTrue(r3.allSucceeded);
+    isFalse(r3.hasSuspended);
+    isTrue(sourceOf(r3, 'branchA') == StepSource.Fresh);
+    isTrue(sourceOf(r3, 'afterA') == StepSource.Fresh);
+    isTrue(sourceOf(r3, 'branchB') == StepSource.Ran);
+    isTrue(sourceOf(r3, 'afterB') == StepSource.Ran);
+  });
+});

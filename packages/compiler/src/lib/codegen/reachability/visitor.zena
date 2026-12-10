@@ -25,7 +25,7 @@ import {
 } from '../wasm.zena';
 import { SymbolId, Symbol, noSymbolId } from '../../scope/symbol.zena';
 import {
-  getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeClass, pendingNoneClass, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases,
+  getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeClass, pendingNoneClass, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases,
 } from '../codegen-utils.zena';
 import {
   allClassMembers, typeToValType, typeToStorageValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClosureStruct, getClassTypeParameters, getInterfaceTypeParameters, substituteTypeParamsInClassContext, eraseTypeParameters, findImplementedWellKnownInterface, findImplementedInterfaceType, findExtendedWellKnownInterface, recordWasmFields, sortedOptionalNames, asyncIteratorPendingFuture, getNonNullableType, boxedRecordWithFields, InlineLayout, inlineLayoutOf, unwrapExtensionForEq, unwrapExtensionType,
@@ -1626,6 +1626,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       if (n is MemberExpression) {
         this.registerGenericMethodUse(n, model, resolveType);
         this.#noteMemberStaticTarget(n, model, resolveType);
+        this.#discoverStaticMethodAsValue(n, model, resolveType);
       }
       // A primitive interpolation the checker boxed for its tag
       // (`setBoxAdaptation`): the box class appears on no expression
@@ -3652,6 +3653,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       }
       if (n is MemberExpression) {
         this.#noteMemberStaticTarget(n, model, resolveType);
+        this.#discoverStaticMethodAsValue(n, model, resolveType);
         let objType = model.getNodeType(n.object);
         if (objType != null) {
           let rawResolvedObj = resolveType(objType);
@@ -3992,7 +3994,143 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       // which walk registered it.
       this.pass.reachablyNamedClosures.add(
           getClosureStruct(this.pass.wasm, ft));
+    } else {
+      this.pass.markFunctionReached(this.pass.wasm.functionValueWrappers[wrapperKey]);
+      this.pass.reachablyNamedClosures.add(
+          getClosureStruct(this.pass.wasm, ft));
     }
+  }
+
+  /**
+   * Static method tear-off (`Clue.parse` used as a function value, not as a
+   * call callee): ensures the target static method is registered and reached,
+   * queues its body for discovery, and registers its closure-ABI wrapper.
+   */
+  #discoverStaticMethodAsValue(mem: MemberExpression, model: SemanticModel,
+      resolveType: (t: Type) => Type): void {
+    if (!model.isStaticAccess(mem)) {
+      return;
+    }
+    let parentNode = model.getParent(mem);
+    if (parentNode is CallExpression && parentNode.callee === mem) {
+      return;
+    }
+    if (parentNode is AssignmentExpression &&
+        (parentNode.left as Node).id == (mem as Node).id) {
+      return;
+    }
+    let rawNodeType = model.getNodeType(mem);
+    if (rawNodeType == null) {
+      return;
+    }
+    let nodeType = resolveType(rawNodeType);
+    if (!(nodeType is FunctionType)) {
+      return;
+    }
+    let objType = model.getNodeType(mem.object);
+    if (objType == null) {
+      return;
+    }
+    let rawResolvedObj = resolveType(objType);
+    let resolvedObj = baseType(if (mem.optional) getNonNullableType(rawResolvedObj) else rawResolvedObj);
+    if (!(resolvedObj is ClassType)) {
+      return;
+    }
+    let propName = accessKeyOf(model, mem);
+    if (propName == "") {
+      return;
+    }
+    if (!resolvedObj.staticMembers.has(propName)) {
+      return;
+    }
+    let mi = resolvedObj.staticMembers[propName];
+    if (!(mi is MethodInfo) || !mi.isStatic) {
+      return;
+    }
+    var targetClass = resolvedObj;
+    if (!isConcrete(targetClass)) {
+      let erased = eraseTypeParameters(this.pass.wasm, targetClass as Type);
+      if (!(erased is ClassType)) {
+        return;
+      }
+      targetClass = erased;
+    }
+
+    var isGenericMethod = false;
+    var hasOverloads = false;
+    var methodTypeArgs: Array<Type> | null = null;
+    if (mi.type is FunctionType) {
+      let miFt = mi.type as FunctionType;
+      let {typeParameters} = miFt;
+      if (typeParameters != null && typeParameters.length > 0) {
+        isGenericMethod = true;
+        let rawArgs = if (rawNodeType is FunctionType) rawNodeType.typeArguments else null;
+        if (rawArgs == null || rawArgs.length == 0) {
+          return;
+        }
+        let resolvedArgs = new Array<Type>();
+        for (let a in rawArgs) {
+          resolvedArgs.push(resolveType(a));
+        }
+        if (!noOpenTypeParameters(resolvedArgs)) {
+          return;
+        }
+        methodTypeArgs = resolvedArgs;
+      } else if (miFt.overloads != null) {
+        hasOverloads = true;
+      }
+    }
+
+    let targetModel = this.pass.getClassModel(targetClass);
+    let mds = this.pass.cha.findImplementingMethods(targetClass, propName);
+    var chosenMd: MethodDefinition | null = null;
+    let wantSigKey = if (hasOverloads) getSignatureKey(nodeType) else "";
+    for (let md in mds) {
+      if (!md.isStatic) {
+        continue;
+      }
+      if (hasOverloads) {
+        let mdModel = this.pass.getNodeModel(md as Node, targetModel);
+        let mdType = mdModel.getNodeType(md as Node);
+        if (mdType is FunctionType && getSignatureKey(mdType) != wantSigKey) {
+          continue;
+        }
+      }
+      chosenMd = md;
+      break;
+    }
+    if (chosenMd == null) {
+      return;
+    }
+
+    let mdNode = chosenMd as Node;
+    let nodeModel = this.pass.getNodeModel(mdNode, targetModel);
+    let unspecId = (targetClass.genericSource ?? targetClass).symbolId;
+    let cd = if (let (true, decl) = this.pass.classDecls.get(unspecId)) decl else null;
+    let targetWasmFunc = if (isGenericMethod && methodTypeArgs != null) {
+      this.pass.specializer.instantiateGenericMethod(
+          targetClass, cd, propName, mdNode, methodTypeArgs, nodeModel)
+    } else {
+      this.pass.specializer.registerClassMethod(
+          targetClass, cd, propName, mdNode, false, false, null, nodeModel, null)
+    };
+
+    let ownerClass = targetWasmFunc.classType ?? targetClass;
+    let ownerId = (ownerClass.genericSource ?? ownerClass).symbolId;
+    if (let (true, ownerDecl) = this.pass.classDecls.get(ownerId)) {
+      if (ownerDecl is ClassDeclaration) {
+        this.pass.specializer.discoverStaticFields(
+            ownerClass, ownerDecl, this.pass.classModels[ownerId]);
+      }
+    }
+    this.pass.nodeIdToNode[mdNode.id as i32] = mdNode;
+    this.pass.nodeIdToModel[mdNode.id as i32] = nodeModel;
+    this.pass.queueReferrer(new Referrer(false, noSymbolId, mdNode.id as i32,
+        nodeModel, ownerClass, this.pass.currentReachable, methodTypeArgs));
+
+    let keyName = getStaticMethodWrapperKeyName(
+        ownerClass, targetWasmFunc.methodName as String);
+    this.registerWrapper(keyName, nodeType, targetWasmFunc, model);
   }
 
   discoverFunctionValueWrapper(ft: FunctionType, model: SemanticModel): void {

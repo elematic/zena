@@ -1,6 +1,6 @@
 import {suite, test} from 'zena:test';
 import {HashMap} from 'zena:collections';
-import {equal, isFalse, isTrue} from 'zena:assert';
+import {equal, equalText, isFalse, isTrue} from 'zena:assert';
 import {openCompileSession} from 'compiler/compile-file';
 import {Node} from 'compiler/ast';
 import {IrBody, LoweredBodySink} from 'compiler/codegen/ir/ir';
@@ -651,6 +651,24 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'taggedTag').verdict == Verdict.Proved);
   });
 
+  test('a field the declaration sets twice is not known to hold a parameter', async () => {
+    let verifier = await verified('fields.zena');
+    // `new(this.width, scale: i32) : width = width * scale;`: the entry
+    // replaces what the `this.` parameter gave. The clause is false.
+    isTrue(resultFor(verifier, 'scaledWidth').verdict == Verdict.NotProved);
+    // `: x = a, x = b`. With both supposed, the two facts contradict
+    // each other and every clause after the call is proved.
+    isTrue(resultFor(verifier, 'twiceFirst').verdict == Verdict.NotProved);
+    isTrue(resultFor(verifier, 'twiceSecond').verdict == Verdict.NotProved);
+  });
+
+  test("a decorated field's read is its getter's result", async () => {
+    let verifier = await verified('fields.zena');
+    // `@doubled n: i32` with `new(this.n)`: the object stores 21 and
+    // the read gives 42. The clause is false.
+    isTrue(resultFor(verifier, 'boxedN').verdict == Verdict.NotProved);
+  });
+
   test("a constructor's clause is about the object a call of it returns", async () => {
     let verifier = await verified('fields.zena');
     // The constructor proves its clauses in its own body.
@@ -661,9 +679,12 @@ export let tests = suite('zena-lang:verifier', () => {
     // the initializer list computes, and of a mutable one.
     isTrue(resultFor(verifier, 'clampedValue').verdict == Verdict.Proved);
     isTrue(resultFor(verifier, 'clampedUses').verdict == Verdict.Proved);
-    // A `debug` clause is not supposed, and the constructor's own
-    // initializer list is not read.
-    isTrue(resultFor(verifier, 'clampedSmall').verdict == Verdict.NotProved);
+    // A `debug` clause is not supposed. What the initializer list gives
+    // a field without `var` is known all the same, from the
+    // constructor's function, and what it gives a field with `var` is
+    // not.
+    isTrue(resultFor(verifier, 'clampedSmall').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'probeCount').verdict == Verdict.NotProved);
     // A constructor with a body, a named one, and a subclass's.
     for (let name in ['talliedCount', 'emptyCount', 'scoredBonus']) {
       isTrue(resultFor(verifier, name).verdict == Verdict.Proved, name);
@@ -674,6 +695,125 @@ export let tests = suite('zena-lang:verifier', () => {
     // The clause may be about an array a field holds.
     let arrays = await verified('arrays.zena');
     isTrue(resultFor(arrays, 'gridCells').verdict == Verdict.Proved);
+  });
+
+  test('an object has what the constructors of its class give every object', async () => {
+    let verifier = await verified('constructors.zena');
+    for (let skipped in verifier.skipped) {
+      throw new Error(`${skipped.functionName} was not read: ${skipped.reason}`);
+    }
+    // `this`, and a parameter: objects the function did not make. What
+    // the constructor requires of an argument it stores is true of the
+    // field, and a field computed from the arguments is the
+    // computation over the other fields.
+    for (let name in ['size', 'rowCount', 'spanOrder', 'spanWidth', 'meterScale']) {
+      isTrue(resultFor(verifier, name).verdict == Verdict.Proved, name);
+    }
+    isTrue(resultFor(verifier, 'tableSize', 'ensures (result >= 0)').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'tableSize', 'ensures (result < 1000)').verdict == Verdict.Proved);
+    // A call in an initializer is known by what its callee ensures.
+    isTrue(resultFor(verifier, 'nibbleValue').verdict == Verdict.Proved);
+    // The object a field was given was there before this one.
+    isTrue(resultFor(verifier, 'linkIsAnother').verdict == Verdict.Proved);
+    // A false clause stays unproved, and its failure rests on a value
+    // the constructor allows and no run need have.
+    let few = resultFor(verifier, 'fewRows');
+    isTrue(few.verdict == Verdict.NotProved);
+    isFalse(few.canFail);
+    let rows = valueIn(few.atCall, 'this.rows');
+    isTrue(rows >= 10 && rows < 1000);
+  });
+
+  test('what a constructor read of state that can change says nothing of now', async () => {
+    let verifier = await verified('constructors.zena');
+    // The module variable the `requires` read has been assigned since.
+    isTrue(resultFor(verifier, 'slotUnderLimit').verdict == Verdict.NotProved);
+    // A field with `var` holds what was last written to it.
+    isTrue(resultFor(verifier, 'meterReading').verdict == Verdict.NotProved);
+    // A `debug requires` is not checked in a release build.
+    isTrue(resultFor(verifier, 'looseN').verdict == Verdict.NotProved);
+  });
+
+  test('a fact of a class with two constructors holds for both', async () => {
+    let verifier = await verified('constructors.zena');
+    isTrue(resultFor(verifier, 'ratioBottom').verdict == Verdict.Proved);
+    // One constructor gives 1 and the other up to 99.
+    let whole = resultFor(verifier, 'ratioIsWhole');
+    isTrue(whole.verdict == Verdict.NotProved);
+    let bottom = valueIn(whole.atCall, 'ratio.bottom');
+    isTrue(bottom > 1 && bottom < 100);
+  });
+
+  test("a subclass's object was made through its superclass's constructor", async () => {
+    let verifier = await verified('constructors.zena');
+    // `this` in a method of the superclass may be a subclass's object.
+    isTrue(resultFor(verifier, 'id').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'namedRank').verdict == Verdict.Proved);
+    // Every object of an abstract class is a subclass's.
+    isTrue(resultFor(verifier, 'sizedSize').verdict == Verdict.Proved);
+  });
+
+  test("a callee's precondition about an argument's field is proved from its constructor", async () => {
+    let verifier = await verified('constructors.zena');
+    let calls = callResults(verifier, 'passesTable');
+    equal(calls.length, 1);
+    isTrue(calls[0].verdict == Verdict.Proved);
+  });
+
+  test("an object a loop's variable holds was made by a constructor in every turn", async () => {
+    let verifier = await verified('constructors.zena');
+    isTrue(resultFor(verifier, 'widest', 'invariant').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'widest', 'ensures').verdict == Verdict.Proved);
+  });
+
+  test('a generic class and an extension class are not read for facts', async () => {
+    let verifier = await verified('constructors.zena');
+    // True of every `Tagged<i32>`, and not proved.
+    isTrue(resultFor(verifier, 'taggedN').verdict == Verdict.NotProved);
+    // False: a cast makes a `Wide` of a span its constructor refuses.
+    isTrue(resultFor(verifier, 'wideWidth').verdict == Verdict.NotProved);
+  });
+
+  test('an object the compiler made another way has nothing from a constructor it did not run', async () => {
+    let verifier = await verified('constructors.zena');
+    // - `sameMark`: a subclass's object has the subclass's vtable, and
+    //   the superclass's constructor stores the superclass's.
+    // - `cellRow`: a case class's own constructor is the compiler's,
+    //   and its function is not at hand.
+    // - `presetN`: so is the constructor of a class that declares none.
+    // - `rootIsMarked`: the one object of a case without parameters, of
+    //   a class with no fields, is made without a constructor.
+    var proved = '';
+    for (let name in ['sameMark', 'cellRow', 'presetN', 'rootIsMarked']) {
+      if (resultFor(verifier, name).verdict != Verdict.NotProved) {
+        proved = `${proved} ${name}`;
+      }
+    }
+    equalText(proved, '');
+    // A sealed class with a field makes each case's object through its
+    // own constructor.
+    isTrue(resultFor(verifier, 'levelRank').verdict == Verdict.Proved);
+  });
+
+  test("a constructor's `static requires` is taken of a final class only", async () => {
+    let verifier = await verified('constructors.zena');
+    // The constructor the compiler makes for a subclass calls the
+    // superclass's, and nothing asks whether that call meets the clause.
+    isTrue(resultFor(verifier, 'positiveN').verdict == Verdict.NotProved);
+    isTrue(resultFor(verifier, 'strictN').verdict == Verdict.Proved);
+  });
+
+  test("a constructor of a file that is not verified gives its class's objects nothing", async () => {
+    // Every file verified, the class's among them.
+    let both = await verified('constructors-client.zena');
+    isTrue(resultFor(both, 'borrowedScale').verdict == Verdict.Proved);
+    // The file that uses the class alone: of the class only what it
+    // declares is used, and its constructor's `requires` is no
+    // declaration about its objects.
+    let alone = await verify(
+      'constructors-client.zena', (path) => path.endsWith('constructors-client.zena')
+    );
+    isTrue(resultFor(alone, 'borrowedScale').verdict == Verdict.NotProved);
   });
 
   test('a call forgets the fields its callee may write, and no others', async () => {

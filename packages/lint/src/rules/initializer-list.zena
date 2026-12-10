@@ -1,0 +1,139 @@
+/**
+ * Shared edit helpers for constructor initializer lists (`: a = 1, b = 2, super()`).
+ *
+ * Used by `initializing-param` and `field-initializer`, both of which remove
+ * one or more `FieldInitializer` entries from a constructor's initializer
+ * list while keeping any remaining entries and `super(…)` intact.
+ */
+
+import { Node, MethodDefinition } from 'compiler/ast';
+import { Set } from 'zena:collections';
+import { RuleContext } from '../context.zena';
+import { skipWhitespace, skipWhitespaceBack } from '../source.zena';
+
+let COLON = 58;
+let SEMICOLON = 59;
+
+/**
+ * The explicit entries written after `:` in `method.initializerList`.
+ * The parser prepends one synthetic `FieldInitializer` per `this.field`
+ * parameter; those live inside the parameter list, not after `:`.
+ */
+export function explicitInitializers(method: MethodDefinition): GrowableArray<Node> {
+  let initList = method.initializerList;
+  let out = new Array<Node>();
+  if (initList == null) {
+    return out;
+  }
+  var skip = 0;
+  for (let p in method.params) {
+    if (p.isThisParam) {
+      skip += 1;
+    }
+  }
+  var i = skip;
+  while (i < initList.length) {
+    out.push(initList[i]);
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * Checks whether removing `removed` (indices into `explicitInitializers(method)`)
+ * would delete any comment, and if safe, proposes the removal edits on `ctx`.
+ * Returns `true` if the edits were proposed, `false` if a comment or
+ * unexpected token blocked removal.
+ */
+export function removeInitializerEntries(
+    ctx: RuleContext, method: MethodDefinition, removed: Set<i32>): boolean {
+  let initList = explicitInitializers(method);
+  if (initList.length == 0 || removed.size == 0) {
+    return false;
+  }
+  let items = new Array<Node>(initList.length + 1);
+  for (let item in initList) {
+    items.push(item);
+  }
+  if (method.superInitializer != null) {
+    items.push(method.superInitializer as Node);
+  }
+
+  let n = items.length;
+  if (removed.size == n) {
+    // Every initializer is removed: strip from before `:` to the end of the last item.
+    let firstStart = ctx.start(items[0]);
+    let lastEnd = ctx.end(items[n - 1]);
+    if (firstStart < 0 || lastEnd < firstStart) {
+      return false;
+    }
+    let colonPos = skipWhitespaceBack(ctx.source, firstStart);
+    if (colonPos < 0 || ctx.source.getByteAt(colonPos) != COLON) {
+      return false;
+    }
+    let beforeColon = skipWhitespaceBack(ctx.source, colonPos) + 1;
+    var removeEnd = lastEnd;
+    let after = skipWhitespace(ctx.source, lastEnd);
+    if (after < ctx.source.length && ctx.source.getByteAt(after) == SEMICOLON) {
+      removeEnd = after;
+    }
+    if (ctx.hasCommentIn(beforeColon, removeEnd)) {
+      return false;
+    }
+    ctx.removeRange(beforeColon, removeEnd);
+    return true;
+  }
+
+  // Some items remain. Find the first kept index, then delete each contiguous
+  // run of removed items (leading run via starts, interior/trailing runs via ends).
+  var firstKept = -1;
+  var idx = 0;
+  while (idx < n) {
+    if (!removed.has(idx)) {
+      firstKept = idx;
+      break;
+    }
+    idx += 1;
+  }
+  if (firstKept < 0) {
+    return false;
+  }
+
+  // Validate all ranges for comments before emitting any edits.
+  let starts = new Array<i32>();
+  let ends = new Array<i32>();
+  if (firstKept > 0) {
+    let from = ctx.start(items[0]);
+    let to = ctx.start(items[firstKept]);
+    if (from < 0 || to < from || ctx.hasCommentIn(from, to)) {
+      return false;
+    }
+    starts.push(from);
+    ends.push(to);
+  }
+
+  var k = firstKept;
+  while (k < n) {
+    var next = k + 1;
+    while (next < n && removed.has(next)) {
+      next += 1;
+    }
+    if (next > k + 1) {
+      let from = ctx.end(items[k]);
+      let to = ctx.end(items[next - 1]);
+      if (from < 0 || to < from || ctx.hasCommentIn(from, to)) {
+        return false;
+      }
+      starts.push(from);
+      ends.push(to);
+    }
+    k = next;
+  }
+
+  var e = 0;
+  while (e < starts.length) {
+    ctx.removeRange(starts[e], ends[e]);
+    e += 1;
+  }
+  return true;
+}

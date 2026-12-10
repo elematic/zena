@@ -37,6 +37,10 @@ const NOT_LINTED = [
   // Inputs the compiler's own tests compile, many deliberately unidiomatic.
   /^packages\/compiler\/test-files\//,
   /^packages\/lint\/test\/fixtures\//,
+  // Programs the verifier's tests verify. A clause there is often about
+  // how a constructor is written: a field given by an initializer or by
+  // a `this.` parameter, a constructor with a clause and nothing else.
+  /^packages\/verifier\/test-files\//,
 ];
 const SUBJECT = /^(\[[a-z0-9][a-z0-9.-]*\])+ \S/;
 
