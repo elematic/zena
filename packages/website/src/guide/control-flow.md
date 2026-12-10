@@ -130,13 +130,12 @@ Because `Map.get` returns an `inline` tuple (compiled to WebAssembly multi-value
 returns), this combined lookup, presence check, and narrowing involves zero heap
 allocations.
 
-`if let` is also commonly used with sealed class hierarchies (such as
-`Option<T>`):
+`if let` is also commonly used with `Option<T>` and sealed class hierarchies:
 
 ```zena
 let maybeUser: Option<User> = findUser();
 
-if (let Some { value as user } = maybeUser) {
+if (let (true, user) = maybeUser) {
   print('Found user: ' + user.name);
 }
 ```

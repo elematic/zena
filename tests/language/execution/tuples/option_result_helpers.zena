@@ -1,0 +1,109 @@
+// @mode: run
+// @result: 100
+// Tests `Option<T>` (`some`/`none`) and `Result<T, E>` (`ok`/`err`) helpers
+// in both inline return and boxed storage positions, with `if`/`match`/array
+// joins, `??`, `==`/`!=`, pattern matching, and ownership (including an
+// uninstantiated resource).
+import {Disposable, Own, Result, err, ok} from 'zena:core';
+
+resource class Unused {
+  id: i32;
+  new(this.id);
+
+  [Disposable.dispose](this: Own<this>): void {}
+}
+
+sealed class Paint {
+  case Solid(rgb: i32)
+  case Clear
+}
+
+function consumeUnused(opt: Option<Own<Unused>>): i32 {
+  if (let (true, r) = opt) {
+    let id = r.id;
+    return id;
+  }
+  return 7;
+}
+
+function inlineOpt(present: boolean): inline Option<i32> {
+  return if (present) some(10) else none;
+}
+
+function storedOpt(present: boolean): Option<i32> {
+  return if (present) some(20) else none;
+}
+
+function inlineRes(good: boolean): inline Result<i32, String> {
+  return if (good) ok(30) else err('bad');
+}
+
+function storedRes(good: boolean): Result<i32, String> {
+  return if (good) ok(40) else err('oops');
+}
+
+function chooseSome(first: boolean): Option<u32> {
+  let picked: Option<u32> = if (first) some(3 as u32) else some(4 as u32);
+  return picked;
+}
+
+export function main(): i32 {
+  var total = 0;
+
+  // Inline Option via if/some/none, ?? and pattern matching.
+  total += inlineOpt(true) ?? 0; // +10 -> 10
+  total += inlineOpt(false) ?? 1; // +1 -> 11
+
+  // Stored Option via if/some/none, ==/!= and ??.
+  let s1: Option<i32> = storedOpt(true);
+  let s2: Option<i32> = storedOpt(false);
+  if (s1 != some(20)) { return -1; }
+  if (s1 == none) { return -2; }
+  if (s2 != none) { return -3; }
+  total += s1 ?? 0; // +20 -> 31
+  total += s2 ?? 2; // +2 -> 33
+
+  // All-inline `if` arms in boxed position (`some(a) else some(b)`).
+  let p1 = chooseSome(true);
+  let p2 = chooseSome(false);
+  if ((p1 ?? (0 as u32)) != (3 as u32) || (p2 ?? (0 as u32)) != (4 as u32)) { return -10; }
+
+  // Array literal mixing inline `some` and boxed `none`.
+  let items = [some('a'), none];
+  if (items[0] != some('a') || items[0] == none) { return -11; }
+  if (items[1] != none || items[1] == some('a')) { return -12; }
+
+  // `==`/`!=` against `none` on `Option<String>` and `Option<SealedClass>`.
+  let optStr: Option<String> = none;
+  if (optStr != none) { return -13; }
+  let optPaint: Option<Paint> = some(new Solid(1));
+  if (optPaint == none || !(optPaint != none)) { return -14; }
+  let noPaint: Option<Paint> = none;
+  if (noPaint != none) { return -15; }
+
+  // Inline Result via ok/err.
+  if (let (true, v) = inlineRes(true)) {
+    total += v; // +30 -> 63
+  } else {
+    return -4;
+  }
+  match (inlineRes(false)) {
+    case (true, _): { return -5; }
+    case (false, let msg): {
+      if (msg != 'bad') { return -6; }
+    }
+  }
+
+  // Stored Result via ok/err, == and ??.
+  let r1: Result<i32, String> = storedRes(true);
+  let r2: Result<i32, String> = storedRes(false);
+  if (r1 != ok(40)) { return -7; }
+  if (r2 != err('oops')) { return -8; }
+  total += (r1 ?? 0) - 10; // +30 -> 93
+
+  // Uninstantiated resource passed as none through if-let: must not require
+  // Unused's dispose method on the not-taken branch.
+  total += consumeUnused(none); // +7 -> 100
+
+  return total;
+}

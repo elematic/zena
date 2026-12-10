@@ -34,8 +34,8 @@ import {
   noteTupleTest,
 } from './adaptation.zena';
 import {
-  inlineRecordOf, inlineRecordUnionBoxed, isInlineType, noteFieldsBesideRow, reportTwoRows,
-  resolveTypeAnnotation,
+  boxedFormOf, inlineRecordOf, inlineRecordUnionBoxed, isInlineType, normalizeArmsForJoin,
+  noteFieldsBesideRow, reportTwoRows, resolveTypeAnnotation,
 } from './annotations.zena';
 import { checkCallExpression, checkNewExpression } from './calls.zena';
 import { CheckerContext } from './context.zena';
@@ -829,6 +829,7 @@ function checkExpressionInner(
     match (test) {
       case LetPatternCondition as lpc: {
         let initType = checkExpression(ctx, lpc.init, null);
+        ctx.referenceTupleStructs(initType);
         moveDestructured(ctx, lpc.init, initType);
         let narrowedInitType = narrowTypeByPattern(ctx, lpc.pattern, initType);
         let preBranchFlow = ctx.currentFlow;
@@ -853,7 +854,7 @@ function checkExpressionInner(
         if (expectedType is VoidType) {
           return new VoidType();
         }
-        let branches = growable<Type>([consType, altType]);
+        let branches = normalizeArmsForJoin(growable<Type>([consType, altType]), expectedType);
         let joined = createUnionType(branches, ctx, loc);
         let consNode = armValueNode(consequent);
         if (consNode != null) { adaptJoinedArm(ctx, consNode, consType, joined); }
@@ -889,7 +890,7 @@ function checkExpressionInner(
         if (expectedType is VoidType) {
           return new VoidType();
         }
-        let branches = growable<Type>([consType, altType]);
+        let branches = normalizeArmsForJoin(growable<Type>([consType, altType]), expectedType);
         let joined = createUnionType(branches, ctx, loc);
         let consNode = armValueNode(consequent);
         if (consNode != null) { adaptJoinedArm(ctx, consNode, consType, joined); }
@@ -1142,7 +1143,8 @@ function checkExpressionInner(
         // not fit, the assignment of the literal reports the mismatch.
         let widened = new Array<Type>();
         for (let elementType in elementTypes) {
-          widened.push(widenType(ctx, elementType));
+          let w = widenType(ctx, elementType);
+          widened.push(if (isInlineType(w)) boxedFormOf(w) else w);
         }
         var common: Type | null = null;
         for (let candidate in widened) {
@@ -1793,13 +1795,15 @@ function checkExpressionInner(
     if (expectedType is VoidType) {
       new VoidType() as Type
     } else if (catchType != null) {
-      let types = growable<Type>([tryType, catchType]);
+      let types = normalizeArmsForJoin(growable<Type>([tryType, catchType]), expectedType);
       let joined = combineArmTypes(types, ctx, loc);
       let bodyValue = armValueNode(body as Node);
       if (bodyValue != null) { adaptJoinedArm(ctx, bodyValue, tryType, joined); }
       let handlerValue = armValueNode((handler as CatchClause).body as Node);
       if (handlerValue != null) { adaptJoinedArm(ctx, handlerValue, catchType, joined); }
       joined
+    } else if (isInlineType(tryType) && (expectedType == null || !isInlineType(expectedType))) {
+      boxedFormOf(tryType)
     } else {
       tryType
     }
@@ -2581,6 +2585,8 @@ function checkBinaryExpression(
     // through the erased comparison, which knows only the shapes noted
     // for it.
     if (operator == "==" || operator == "!=") {
+      ctx.referenceTupleStructs(leftType);
+      ctx.referenceTupleStructs(rightType);
       noteExistentialComparison(ctx, leftType, rightType);
       noteExistentialComparison(ctx, rightType, leftType);
     }
@@ -2776,10 +2782,10 @@ function checkBinaryExpression(
       if (objType != null) {
         let objBase = baseType(unwrapAliases(subtractNullFromType(objType)));
         if (objBase is RecordT && objBase.isOptional(member.property.name)) {
-          let arms = growable<Type>([
+          let arms = normalizeArmsForJoin(growable<Type>([
             adaptCoalescedArm(ctx, node, leftType, expectedType),
             rightType,
-          ]);
+          ]), expectedType);
           let joinedRec = createUnionType(arms, ctx, loc);
           adaptJoinedArm(ctx, right, rightType, joinedRec);
           return joinedRec;
@@ -2791,11 +2797,12 @@ function checkBinaryExpression(
     // the default (a Result-shaped union drops its error — `??` means
     // "value or default, regardless of why").
     if (payloadOpt != null) {
+      ctx.referenceTupleStructs(leftType);
       let leftArmType = adaptCoalescedArm(ctx, node, payloadOpt, expectedType);
-      let arms = growable<Type>([
+      let arms = normalizeArmsForJoin(growable<Type>([
         leftArmType,
         rightType,
-      ]);
+      ]), expectedType);
       let joinedPayload = createUnionType(arms, ctx, loc);
       adaptJoinedArm(ctx, right, rightType, joinedPayload);
       let joinedNonNull = subtractNullFromType(joinedPayload);
@@ -2831,7 +2838,7 @@ function checkBinaryExpression(
         // Result type: union of non-null left members with right type.
         let leftArmType = if (nonNullMembers.length == 1) nonNullMembers[0] else leftType;
         nonNullMembers.push(rightType);
-        let joined = createUnionType(nonNullMembers, ctx, left.loc);
+        let joined = createUnionType(normalizeArmsForJoin(nonNullMembers, expectedType), ctx, left.loc);
         // A class arm the join folded into an interface arm is packed
         // on its own node; the left arm's pack rides on the `??`.
         adaptJoinedArm(ctx, right, rightType, joined);

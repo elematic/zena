@@ -178,30 +178,30 @@ the TypeScript habit compiles, or nearly compiles, and Zena has something
 better. Check your diff against this table before you finish.
 [references/idioms.md](references/idioms.md) has a compiled example of each.
 
-| When you are about to write                                                                  | Write                                                                                                                  |
-| :------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------- |
-| A `kind: 'a' \| 'b'` field and an `if` chain over it                                         | A `sealed class` with `case` variants and an exhaustive `match`                                                        |
-| `export let add = (a: i32, b: i32) => a + b;` at the top level                               | `function add(a: i32, b: i32): i32 { … }`: hoisted, and never a closure. Arrows are for callbacks and captures         |
-| A class that only holds data, with a hand-written constructor                                | A case class: `class Point(x: f64, y: f64)`                                                                            |
-| An `interface` describing a bag of fields                                                    | A record type: `type Options = {port: i32, host: String}`                                                              |
-| An options object read as `opts.timeout ?? 5000`                                             | An optional field, `{timeout?: i32}`, read with a default: `let {timeout = 5000} = opts;`                              |
-| `T \| null` for a primitive, a sentinel like `-1`, or a thrown error for an expected failure | `inline (true, T) \| (false, _)`, `inline Result<T, E>`, or `Option<T>` to store it                                    |
-| An object or array returned to carry two results                                             | `inline (A, B)`, destructured at the call: `let (a, b) = f();`                                                         |
-| `if (x.kind == …) … else if …`, nested `if`s that pick a value                               | `match`, with patterns and guards; `if`/`match` as the expression itself                                               |
-| A null check then a cast, or `has` then a second lookup                                      | `map.get(k) ?? d` (`??` unwraps `(true, v)`), `if (let (true, v) = map.get(k))`, `if (let Some {value} = opt)`, `x?.y` |
-| `if (!ok) throw …` at the top of a function, or a comment "n must be positive"               | `requires (n > 0)`; `ensures (…)` for what the result promises; `invariant (…)` on a loop                              |
-| `type UserId = String`, or a bare `i32` standing for a unit                                  | `distinct type UserId = String`; `opaque type` when a value must come from a validating function                       |
-| `try { … } finally { x.close(); }`                                                           | `using x = open();`                                                                                                    |
-| A wrapper class around one value, to give it a type and methods                              | `extension class Path on String`: the wrapper is erased, and `as` converts for free                                    |
-| A base class that exists to share a few methods                                              | A `mixin`, applied with `with`                                                                                         |
-| `a.plus(b)`, `a.equals(b)`, `a.compareTo(b) < 0`, `table.get(i)`                             | `operator +`, `operator ==`, `compareTo` (gives `<`), `operator []` and `operator []=`                                 |
-| `h(g(f(x)))`                                                                                 | `x \|> f($) \|> g($) \|> h($)`                                                                                         |
-| `for (var i = 0; i < xs.length; i += 1) { xs[i] … }`                                         | `for (let x in xs)`; `for (let i in 0..n)`; `for (let {key, value} in map)`                                            |
-| An `AbortSignal`-style flag passed down to stop async work                                   | A `TaskGroup` and its `cancel()`; `try … cancel { … }` for cleanup                                                     |
-| `s[i]`, `s.length` or a loop over UTF-16 units                                               | `for (let g in s)`, `s.codePoints`, `s.utf8.length`, `StringIndex` ranges, `StringReader`                              |
-| A mutable field or `var`, by habit                                                           | `let` and plain fields; `var` only where the value changes                                                             |
-| `xs: Array<T>` or `m: Map<K, V>` on a field or parameter                                     | The class: `GrowableArray<T>`, `HashMap<K, V>`. An interface type costs a wrapper per use                              |
-| A `number`                                                                                   | The type the value has: `i32` for counts and indexes, `i64`, `f64`, `u8` for bytes                                     |
+| When you are about to write                                                                  | Write                                                                                                               |
+| :------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------ |
+| A `kind: 'a' \| 'b'` field and an `if` chain over it                                         | A `sealed class` with `case` variants and an exhaustive `match`                                                     |
+| `export let add = (a: i32, b: i32) => a + b;` at the top level                               | `function add(a: i32, b: i32): i32 { … }`: hoisted, and never a closure. Arrows are for callbacks and captures      |
+| A class that only holds data, with a hand-written constructor                                | A case class: `class Point(x: f64, y: f64)`                                                                         |
+| An `interface` describing a bag of fields                                                    | A record type: `type Options = {port: i32, host: String}`                                                           |
+| An options object read as `opts.timeout ?? 5000`                                             | An optional field, `{timeout?: i32}`, read with a default: `let {timeout = 5000} = opts;`                           |
+| `T \| null` for a primitive, a sentinel like `-1`, or a thrown error for an expected failure | `inline (true, T) \| (false, _)`, `inline Result<T, E>`, or `Option<T>` to store it                                 |
+| An object or array returned to carry two results                                             | `inline (A, B)`, destructured at the call: `let (a, b) = f();`                                                      |
+| `if (x.kind == …) … else if …`, nested `if`s that pick a value                               | `match`, with patterns and guards; `if`/`match` as the expression itself                                            |
+| A null check then a cast, or `has` then a second lookup                                      | `map.get(k) ?? d` (`??` unwraps `(true, v)`), `if (let (true, v) = map.get(k))`, `if (let (true, v) = opt)`, `x?.y` |
+| `if (!ok) throw …` at the top of a function, or a comment "n must be positive"               | `requires (n > 0)`; `ensures (…)` for what the result promises; `invariant (…)` on a loop                           |
+| `type UserId = String`, or a bare `i32` standing for a unit                                  | `distinct type UserId = String`; `opaque type` when a value must come from a validating function                    |
+| `try { … } finally { x.close(); }`                                                           | `using x = open();`                                                                                                 |
+| A wrapper class around one value, to give it a type and methods                              | `extension class Path on String`: the wrapper is erased, and `as` converts for free                                 |
+| A base class that exists to share a few methods                                              | A `mixin`, applied with `with`                                                                                      |
+| `a.plus(b)`, `a.equals(b)`, `a.compareTo(b) < 0`, `table.get(i)`                             | `operator +`, `operator ==`, `compareTo` (gives `<`), `operator []` and `operator []=`                              |
+| `h(g(f(x)))`                                                                                 | `x \|> f($) \|> g($) \|> h($)`                                                                                      |
+| `for (var i = 0; i < xs.length; i += 1) { xs[i] … }`                                         | `for (let x in xs)`; `for (let i in 0..n)`; `for (let {key, value} in map)`                                         |
+| An `AbortSignal`-style flag passed down to stop async work                                   | A `TaskGroup` and its `cancel()`; `try … cancel { … }` for cleanup                                                  |
+| `s[i]`, `s.length` or a loop over UTF-16 units                                               | `for (let g in s)`, `s.codePoints`, `s.utf8.length`, `StringIndex` ranges, `StringReader`                           |
+| A mutable field or `var`, by habit                                                           | `let` and plain fields; `var` only where the value changes                                                          |
+| `xs: Array<T>` or `m: Map<K, V>` on a field or parameter                                     | The class: `GrowableArray<T>`, `HashMap<K, V>`. An interface type costs a wrapper per use                           |
+| A `number`                                                                                   | The type the value has: `i32` for counts and indexes, `i64`, `f64`, `u8` for bytes                                  |
 
 ## TypeScript that is not Zena
 

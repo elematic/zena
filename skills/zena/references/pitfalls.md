@@ -26,7 +26,7 @@ with.
 | `new(w: f64) { super(w); }`      | `Constructors in derived classes must call super().`                           | `new(w: f64) : super(w);`, with `super` last in the list    |
 | `bio?: String;` in a class       | `Fields cannot be optional. For a field that may be null, use a nullable type` | `bio: String?;`                                             |
 | `x[Disposable.dispose]()`        | `Type 'T' does not support indexing (no 'operator []' method).`                | `x.[Disposable.dispose]()`                                  |
-| `if (let Some(value) = o)`       | `Expected '=' after pattern in let condition (got '(')`                        | `if (let Some {value} = o)`                                 |
+| `if (let Circle(r) = shape)`     | `Expected '=' after pattern in let condition (got '(')`                        | `if (let Circle {radius as r} = shape)`                     |
 | `grid[x, y]`                     | `Expected ']' after index (got ',')`                                           | An index takes one value. Use a method for two              |
 | A statement at the top of a file | `A module body may only contain declarations`                                  | Move it into a function                                     |
 
@@ -68,7 +68,7 @@ with.
 | `s.length`                       | Compiles. It is the byte length and deprecated               | `s.isEmpty`, `s.utf8.length`, `s.graphemes.count()`                                                            |
 | `s.replace(…)`, `s.repeat(n)`    | `Property 'replace' does not exist on type 'String'.`        | `zena:regex`, or build with `StringBuilder`                                                                    |
 | `['a', 'b'].join(',')`           | `Property 'join' does not exist on type 'ImmutableArray'.`   | `import {join} from 'zena:string';`                                                                            |
-| `none()`                         | `Type 'None' is not callable.`                               | `none`, and `some(x)`                                                                                          |
+| `none()`                         | `Type '(false, _)' is not callable.`                         | `none`, and `some(x)`                                                                                          |
 | `class C implements Iterable<T>` | `Method 'contains' is missing` and five more                 | `class C with IterableUtils<T> implements Iterable<T>`                                                         |
 
 ## Code that compiles and misbehaves

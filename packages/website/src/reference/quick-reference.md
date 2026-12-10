@@ -217,9 +217,7 @@ needed. They come from the _prelude_, which is implicitly imported.
 | `String`                | Immutable Unicode string                                     |
 | `Error`                 | Base class for all errors (thrown with `throw`)              |
 | `IndexOutOfBoundsError` | Thrown on invalid array/string index access                  |
-| `Option<T>`             | Represents an optional value (`Some<T>` or `None`)           |
-| `Some<T>`               | Variant of `Option` containing a value                       |
-| `None`                  | Variant of `Option` representing no value                    |
+| `Option<T>`             | Represents an optional value (`(true, T) \| (false, _)`)     |
 | `Array<T>`              | Universal read-only array interface (`length`, `[i]`, `map`) |
 | `MutableArray<T>`       | Mutable array interface (`[i] = v`)                          |
 | `GrowableArray<T>`      | Resizable array (`new Array<T>()`, `push`)                   |
@@ -887,7 +885,7 @@ condition succeeds if the pattern matches.
 
 ```zena
 // if-let
-if (let Some {value} = maybeValue) {
+if (let (true, value) = maybeValue) {
   // value is bound here
 }
 

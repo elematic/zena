@@ -12,7 +12,7 @@ import {
   HoleType, RecordType, TupleType, Type, UnionType, baseType, instantiateClassType,
 } from '../../types.zena';
 import {
-  ValType, ValTypeAnyRef, ValTypeEqRef, ValTypeF32, ValTypeF64, ValTypeI32, ValTypeI64, ValTypeV128, ValTypeRef, ValTypeRefNull, ValTypeStructRef, isNullableAnyRef, isRefValType, refTargetOf, sameHeapType,
+  ValType, ValTypeAnyRef, ValTypeEqRef, ValTypeF32, ValTypeF64, ValTypeI32, ValTypeI64, ValTypeNullRef, ValTypeV128, ValTypeRef, ValTypeRefNull, ValTypeStructRef, isNullableAnyRef, isRefValType, refTargetOf, sameHeapType,
 } from '../wasm.zena';
 import { targetUsesJsStrings } from '../../targets.zena';
 import {
@@ -457,8 +457,23 @@ function classEquality(cx: LoweringContext, a: i32, b2: i32, ct: ClassType): i32
       return cx.b.binary(IrOp.ref_eq, i32vt, a, b2);
     }
   }
-  let aNullable = isNullableRef(cx.valueTypeOf(a));
-  let bNullable = isNullableRef(cx.valueTypeOf(b2));
+  let aVt = cx.valueTypeOf(a);
+  let bVt = cx.valueTypeOf(b2);
+  let aIsNull = aVt is ValTypeNullRef;
+  let bIsNull = bVt is ValTypeNullRef;
+  if (aIsNull && bIsNull) {
+    return cx.b.constI32(1, i32vt);
+  }
+  if (aIsNull) {
+    return if (isNullableRef(bVt)) cx.b.emit(IrOp.ref_is_null, i32vt, b2, -1)
+      else cx.b.constI32(0, i32vt);
+  }
+  if (bIsNull) {
+    return if (isNullableRef(aVt)) cx.b.emit(IrOp.ref_is_null, i32vt, a, -1)
+      else cx.b.constI32(0, i32vt);
+  }
+  let aNullable = isNullableRef(aVt);
+  let bNullable = isNullableRef(bVt);
   if (!aNullable && !bNullable) {
     return classEqNonNull(cx, a, b2, ct);
   }
@@ -1030,8 +1045,23 @@ function slotElementType(layout: InlineLayout, s: i32): Type | null {
 /** `valueFieldEq`, with both null equal and one null unequal. */
 function nullSafeFieldEq(cx: LoweringContext, t: Type, a: i32, b2: i32): i32 {
   let i32vt = new ValTypeI32() as ValType;
-  let aNullable = isNullableRef(cx.valueTypeOf(a));
-  let bNullable = isNullableRef(cx.valueTypeOf(b2));
+  let aVt = cx.valueTypeOf(a);
+  let bVt = cx.valueTypeOf(b2);
+  let aIsNull = aVt is ValTypeNullRef;
+  let bIsNull = bVt is ValTypeNullRef;
+  if (aIsNull && bIsNull) {
+    return cx.b.constI32(1, i32vt);
+  }
+  if (aIsNull) {
+    return if (isNullableRef(bVt)) cx.b.emit(IrOp.ref_is_null, i32vt, b2, -1)
+      else cx.b.constI32(0, i32vt);
+  }
+  if (bIsNull) {
+    return if (isNullableRef(aVt)) cx.b.emit(IrOp.ref_is_null, i32vt, a, -1)
+      else cx.b.constI32(0, i32vt);
+  }
+  let aNullable = isNullableRef(aVt);
+  let bNullable = isNullableRef(bVt);
   if (!aNullable && !bNullable) {
     return valueFieldEq(cx, t, a, t, b2);
   }

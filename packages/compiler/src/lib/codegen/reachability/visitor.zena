@@ -25,7 +25,7 @@ import {
 } from '../wasm.zena';
 import { SymbolId, Symbol, noSymbolId } from '../../scope/symbol.zena';
 import {
-  getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeClass, pendingNoneClass, pendingSomeTuple, pendingNoneTuple, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases,
+  getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeTuple, pendingNoneTuple, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases,
 } from '../codegen-utils.zena';
 import {
   allClassMembers, typeToValType, typeToStorageValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClosureStruct, getClassTypeParameters, getInterfaceTypeParameters, substituteTypeParamsInClassContext, eraseTypeParameters, findImplementedWellKnownInterface, findImplementedInterfaceType, findExtendedWellKnownInterface, recordWasmFields, sortedOptionalNames, asyncIteratorPendingFuture, getNonNullableType, boxedRecordWithFields, InlineLayout, inlineLayoutOf, boxedTupleUnionLayout, isTupleOrTupleUnion, unwrapExtensionForEq, unwrapExtensionType,
@@ -132,9 +132,13 @@ export final class TypeLowerer implements TypeLowererInterface {
       }
       this.pass.noteCompositeType(t);
     } else if (t is InlineTupleType) {
+      let boxedElems = new Array<Type>(t.elementTypes.length);
       for (let e in t.elementTypes) {
-        this.#recordTypeEvidence(eraseTypeParameters(this.pass.wasm, e), model, depth + 1);
+        let erased = eraseTypeParameters(this.pass.wasm, e);
+        this.#recordTypeEvidence(erased, model, depth + 1);
+        boxedElems.push(boxedTupleElement(erased));
       }
+      this.pass.noteCompositeType(new TupleType(boxedElems, null, 0));
     } else if (t is InlineRecordType) {
       // Its fields are read through its boxed form's dispatch.
       this.#recordTypeEvidence(boxedRecordWithFields(t.record), model, depth + 1);
@@ -248,9 +252,12 @@ export final class TypeLowerer implements TypeLowererInterface {
       }
       this.#endRecordFieldDiscovery();
     } else if (t is InlineTupleType) {
-      for (var i = 0; i < t.elementTypes.length; i += 1) {
-        this.discoverType(t.elementTypes[i], model);
+      let boxedElems = new Array<Type>(t.elementTypes.length);
+      for (let el in t.elementTypes) {
+        this.discoverType(el, model);
+        boxedElems.push(boxedTupleElement(el));
       }
+      this.discoverType(new TupleType(boxedElems, null, 0), model);
     } else if (t is InlineRecordType) {
       this.discoverType(boxedRecordWithFields(t.record), model);
     } else if (t is UnionType) {
@@ -614,6 +621,40 @@ export final class TypeLowerer implements TypeLowererInterface {
     }
     this.discoverType(rawT, model);
   }
+}
+
+/** Recursively converts nested inline tuples/records/unions to their boxed forms. */
+function boxedTupleElement(t: Type): Type {
+  var u = t;
+  while (u is TypeAliasType) {
+    u = u.target;
+  }
+  if (u is InlineRecordType) {
+    return boxedRecordWithFields(u.record);
+  }
+  if (u is RecordType) {
+    return boxedRecordWithFields(u);
+  }
+  if (u is InlineTupleType) {
+    let elems = new Array<Type>(u.elementTypes.length);
+    for (let el in u.elementTypes) {
+      elems.push(boxedTupleElement(el));
+    }
+    return new TupleType(elems, null, 0);
+  }
+  if (u is UnionType) {
+    var changed = false;
+    let members = new Array<Type>(u.types.length);
+    for (let m in u.types) {
+      let bm = boxedTupleElement(m);
+      if (bm !== m) {
+        changed = true;
+      }
+      members.push(bm);
+    }
+    return if (changed) new UnionType(members) else t;
+  }
+  return t;
 }
 
 /**
@@ -2468,20 +2509,6 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
         if (stepFuture != null) {
           let sf = stepFuture as ClassType;
           this.registerAsyncFuture(sf, model, true);
-          let some = pendingSomeClass(sf);
-          if (some != null) {
-            let someCt = some as ClassType;
-            this.pass.specializer.instantiateClassType(someCt, model);
-            this.pass.typeLowerer.discoverType(someCt as Type, model);
-            this.queueExplicitCtor(someCt);
-          }
-          let none = pendingNoneClass(sf);
-          if (none != null) {
-            let noneCt = none as ClassType;
-            this.pass.specializer.instantiateClassType(noneCt, model);
-            this.pass.typeLowerer.discoverType(noneCt as Type, model);
-            this.queueExplicitCtor(noneCt);
-          }
           let someTuple = pendingSomeTuple(sf);
           if (someTuple != null) {
             this.pass.typeLowerer.discoverType(someTuple as Type, model);
@@ -2633,7 +2660,7 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
   /**
    * Roots what a `for await`'s Pending arm lowers to (async-iteration.md,
    * "Consuming"): the loop suspends on the step's future, whose type the
-   * checker recorded on the statement, and reads `Some<V>`'s value out of
+   * checker recorded on the statement, and reads the payload out of `(true, V)`
    * what it settles with. The checker records that type only for a loop
    * over an asynchronous iterator; a plain `for`, and a `for await` over
    * a synchronous one, has no Pending arm and roots nothing here.
@@ -2653,10 +2680,6 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     let pendingFuture = resolveType(pendingT);
     if (pendingFuture is ClassType) {
       this.registerAsyncFuture(pendingFuture, model, false);
-      let some = pendingSomeClass(pendingFuture);
-      if (some != null) {
-        this.pass.typeLowerer.discoverType(some, model);
-      }
       let someTuple = pendingSomeTuple(pendingFuture);
       if (someTuple != null) {
         this.pass.typeLowerer.discoverType(someTuple as Type, model);

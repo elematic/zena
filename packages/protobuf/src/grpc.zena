@@ -23,7 +23,7 @@
 
 import { AsyncIterator, AsyncStep } from 'zena:async';
 import { HashMap } from 'zena:collections';
-import { Option, Some, copyBytes, newByteArray } from 'zena:core';
+import { Option, copyBytes, newByteArray } from 'zena:core';
 import { Stream } from 'zena:stream';
 import { div } from 'zena:math';
 import { Duration } from 'zena:time';
@@ -167,12 +167,11 @@ export function frames(messages: Array<ProtoView>): ByteArray {
  * call's status is checked. No message, or more than one, is INTERNAL.
  */
 export async function singleMessage(method: RpcMethod, reader: AsyncIterator<ProtoView>): Future<ProtoView> {
-  let first = await nextMessage(reader);
-  if (first is Some<ProtoView>) {
-    if (await nextMessage(reader) is Some<ProtoView>) {
+  if (let (true, first) = await nextMessage(reader)) {
+    if (let (true, _) = await nextMessage(reader)) {
       throw new RpcError(CODE_INTERNAL, `${method.service}/${method.name}: more than one response to a unary call`, ProtoView.empty());
     }
-    return first.value;
+    return first;
   }
   throw new RpcError(CODE_INTERNAL, `${method.service}/${method.name}: no response to a unary call`, ProtoView.empty());
 }
@@ -403,7 +402,7 @@ final class GrpcResponseReader implements AsyncIterator<ProtoView> {
   async #trailerStatus(exchange: Exchange): Future<RpcError | null> {
     let trailers = await exchange.trailers;
     if (let (true, fields) = trailers) {
-      if (let Some {value} = fields) {
+      if (let (true, value) = fields) {
         return statusError(value);
       }
       return new RpcError(CODE_INTERNAL, 'the response has no trailers', ProtoView.empty());

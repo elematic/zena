@@ -177,18 +177,17 @@ fallback value if it is absent:
 let capital = capitals.getOr('Brazil', 'Brasília');
 ```
 
-#### 4. Optional object `m.getOption(key)`
+#### 4. Stored optional `m.getOption(key)`
 
-The `getOption` method returns `Some(value)` when present and `None` when
-absent:
+The `getOption` method returns `Option<V>` (`(true, value)` when present and
+`(false, _)` when absent):
 
 ```zena
 let opt = capitals.getOption('France'); // Option<String>
 ```
 
-`getOption` allocates an `Option` instance on the heap. Use `getOption` when the
-result needs to be stored in a collection, returned from a function, or passed
-as a first-class value. Use `get()` when inspecting the value locally.
+`getOption` returns a boxed `Option<V>`. Use `get()` when inspecting the value
+locally to avoid allocation.
 
 ### Inspecting and mutating maps
 

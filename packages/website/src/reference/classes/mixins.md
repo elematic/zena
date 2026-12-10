@@ -73,11 +73,11 @@ mixin Cache<K, V> {
   var #store: Map<K, V> = new Map<K, V>();
 
   getOrCompute(key: K, compute: (k: K) => V): V {
-    if (let Some {value} = this.#store.get(key)) {
+    if (let (true, value) = this.#store.get(key)) {
       return value;
     }
     let value = compute(key);
-    this.#store.set(key, value);
+    this.#store[key] = value;
     return value;
   }
 }

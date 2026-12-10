@@ -18,7 +18,7 @@ import {
 import { DiagnosticCode } from '../diagnostics.zena';
 import { SymbolId, noSymbolId } from '../scope/symbol.zena';
 import { adaptToExpected } from './adaptation.zena';
-import { checkInlineParameterType, isInlineType, resolveTypeAnnotation, resolveTypeParameters } from './annotations.zena';
+import { boxedFormOf, checkInlineParameterType, isInlineType, normalizeArmsForJoin, resolveTypeAnnotation, resolveTypeParameters } from './annotations.zena';
 import { checkInlineBindingUses } from './inline.zena';
 import { BodyContext, CheckerContext } from './context.zena';
 import { checkEnsuresClauses, checkRequiresClauses } from './contracts.zena';
@@ -524,7 +524,7 @@ export function checkFunctionExpression(
             new VoidType()
           };
         } else {
-          retType = createUnionType(valueTypes, ctx, loc);
+          retType = createUnionType(normalizeArmsForJoin(valueTypes, contextualInlineRet), ctx, loc);
           for (var k = 0; k < inferred.length; k += 1) {
             let t = inferred[k];
             let arg = returned[k];
@@ -624,7 +624,11 @@ export function checkFunctionExpression(
         }
       } else {
         // Infer return type from expression body.
-        retType = bodyType;
+        retType = if (isInlineType(bodyType) && (contextualInlineRet == null || !isInlineType(contextualInlineRet))) {
+          boxedFormOf(bodyType)
+        } else {
+          bodyType
+        };
       }
       ctx.exitOwnScope(bodyExpr as Node);
     }
@@ -651,7 +655,7 @@ export function checkFunctionExpression(
         );
         yieldT = new ErrorType();
       } else {
-        yieldT = combineArmTypes(inferredYs, ctx, loc);
+        yieldT = combineArmTypes(normalizeArmsForJoin(inferredYs, null), ctx, loc);
         if (!(yieldT is VoidType)) {
           let yielded = ctx.inferredYieldArguments;
           for (var yk = 0; yk < inferredYs.length; yk += 1) {

@@ -181,13 +181,15 @@ Missing values and recoverable failures are represented in return types so
 callers handle them explicitly:
 
 - **`Option<T>` and nullable unions**: Alongside `T | null` for nullable
-  references, the prelude includes `Option<T>` (`Some<T> | None`, constructed
-  with `some(x)` and `none`), which works uniformly for primitives, references,
-  and nested options.
+  references, the prelude includes `Option<T>` (`(true, T) | (false, _)`,
+  constructed with `some(x)` and `none`), which works uniformly for primitives,
+  references, and nested options, and can be returned unboxed as
+  `inline Option<T>`.
 - **`Result<T, E>`**: `zena:core` defines `Result<T, E>` as the value union
-  `(true, T) | (false, E)`. Written `inline Result<T, E>` on a return type, it
-  uses WebAssembly multi-value returns with zero heap allocation while keeping
-  both the success value and the error type visible in the signature.
+  `(true, T) | (false, E)` (constructed with `ok(v)` and `err(e)`). Written
+  `inline Result<T, E>` on a return type, it uses WebAssembly multi-value
+  returns with zero heap allocation while keeping both the success value and
+  the error type visible in the signature.
 - **Typed `Error` exceptions**: For faults that should unwind the stack, `throw`
   accepts only instances of `Error` (or its subclasses)—strings and numbers
   cannot be thrown—and `try`/`catch` works as an expression so recovery paths

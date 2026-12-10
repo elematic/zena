@@ -10,7 +10,7 @@
  */
 import {
   ClassKey, getClassKey, getClassMethodKey, getClassPrivateFieldKey, unwrapAliases,
-  pendingSomeClass, pendingSomeTuple, parseI64OrU64Literal,
+  pendingSomeTuple, parseI64OrU64Literal,
 } from '../codegen-utils.zena';
 import {
   BindingPattern, BindingProperty, BlockStatement, BooleanLiteral, CatchClause, ClassDeclaration, ClassPattern, Expression, FieldDefinition, ForStatement, Identifier, IfExpression, IfStatement, LetPatternCondition, LiteralPattern, MatchExpression, Node, RecordPattern, Statement, ThrowExpression, TryExpression, TuplePattern, UsingStatement, ShieldedStatement, VariableDeclaration, WhileStatement, ExpressionStatement, NullLiteral, NumberLiteral, StringLiteral, BinaryExpression, CallExpression, ForInStatement, IdentifierPattern, IndexExpression, MemberExpression, RangeExpression,
@@ -252,12 +252,23 @@ export function emitTakenOwnerDrops(cx: LoweringContext, binds: LetCondBinds): v
 
 /**
  * The source of a let-condition whose pattern did not match, released
- * on the not-taken side: the pattern consumed it.
+ * on the not-taken side: the pattern consumed it. When no inner pattern
+ * can refute, any member matched by the outer tuple literal already went
+ * to the taken block and is excluded here.
  */
 export function emitNotTakenOwnerDrops(cx: LoweringContext, binds: LetCondBinds): void {
   let source = binds.ownerSource;
   if (source != null) {
-    emitSlotsDrop(cx, source);
+    let allowed = binds.ownerAllowed;
+    if (allowed != null && !letBindsNeedFail(cx, binds)) {
+      let notAllowed = new Array<boolean>(allowed.length);
+      for (let matched in allowed) {
+        notAllowed.push(!matched);
+      }
+      emitSlotsDropExcept(cx, source, notAllowed, null);
+    } else {
+      emitSlotsDrop(cx, source);
+    }
   }
 }
 
@@ -2571,10 +2582,11 @@ export function emitSlotsDropExcept(cx: LoweringContext, source: MultiValues,
       releasing.push(m);
     }
   }
+  if (releasing.length == 0) {
+    return;
+  }
   if (reaching == 1) {
-    if (releasing.length == 1) {
-      emitTupleMemberDrop(cx, source, releasing[0], kept);
-    }
+    emitTupleMemberDrop(cx, source, releasing[0], kept);
     return;
   }
   let tag = source.values[layout.slotOf(0, 0)];
@@ -4033,40 +4045,20 @@ function lowerPendingStep(cx: LoweringContext, stmt: ForInStatement,
     bail(cx, 'for await without a pending future type');
   }
   let futureCt = pendingT as ClassType;
-  let someOpt = pendingSomeClass(futureCt);
-  let someTupleOpt = if (someOpt == null) pendingSomeTuple(futureCt) else null;
-  if (someOpt == null && someTupleOpt == null) {
+  let someTupleOpt = pendingSomeTuple(futureCt);
+  if (someTupleOpt == null) {
     bail(cx, 'for await pending future is not Future<Option<T>>');
   }
-  var stOpt: WasmStruct | null = null;
-  var payloadFieldName = 'value';
-  if (someOpt != null) {
-    let someKey = getClassKey(someOpt);
-    if (let (true, info) = cx.wasm.classInfos.get(someKey)) {
-      stOpt = info.structType;
-    }
-    if (stOpt == null) {
-      bail(cx, 'for await Some class not discovered');
-    }
-  } else {
-    let someTuple = someTupleOpt as TupleType;
-    let elemVts = new Array<ValType>(someTuple.elementTypes.length);
-    for (let el in someTuple.elementTypes) {
-      elemVts.push(typeToValTypeWithSub(cx.wasm, el, cx.func));
-    }
-    stOpt = cx.wasm.getTupleStruct(someTuple, elemVts);
-    payloadFieldName = '1';
+  let someTuple = someTupleOpt;
+  let elemVts = new Array<ValType>(someTuple.elementTypes.length);
+  for (let el in someTuple.elementTypes) {
+    elemVts.push(typeToValTypeWithSub(cx.wasm, el, cx.func));
   }
-  let st = stOpt;
+  let st = cx.wasm.getTupleStruct(someTuple, elemVts);
   let settled = suspendOnFuture(cx, futureCt, cx.stripNonNull(future));
 
   let someVt = new ValTypeRef(st) as ValType;
-  let isSome = if (someOpt != null) {
-    cx.b.emit(IrOp.ref_test, new ValTypeI32(), settled,
-        cx.b.internType(someVt))
-  } else {
-    tupleTagTest(cx, settled, someTupleOpt as TupleType)
-  };
+  let isSome = tupleTagTest(cx, settled, someTuple);
   let someB = cx.b.newBlock();
   cx.b.brIf(isSome, someB, noValues(), exitB, exitArgs);
   cx.b.switchTo(someB);
@@ -4077,11 +4069,11 @@ function lowerPendingStep(cx: LoweringContext, stmt: ForInStatement,
     } else {
       cx.b.emit(IrOp.ref_cast, someVt, settled, cx.b.internType(someVt))
     };
-    let fieldIdx = st.fieldIndexByName(payloadFieldName);
+    let fieldIdx = st.fieldIndexByName('1');
     if (fieldIdx < 0) {
       bail(cx, 'for await Option present payload field missing');
     }
-    let fieldRef = cx.b.addRef(new IrRefField(st, payloadFieldName));
+    let fieldRef = cx.b.addRef(new IrRefField(st, '1'));
     let value = cx.b.emit(IrOp.struct_get, st.fields[fieldIdx].type,
         casted, fieldRef);
     if (unboxedElem != null) {

@@ -3,7 +3,7 @@
  */
 
 import { HashMap } from 'zena:collections';
-import { Borrow, Disposable, Own, Result, Some, parseI64, unit } from 'zena:core';
+import { Borrow, Disposable, Own, Result, parseI64, unit } from 'zena:core';
 import {
   Request as WireRequest,
   ErrorCode,
@@ -44,8 +44,7 @@ function schemeToString(s: Scheme) {
 
 /** The wire request's path and query, with a leading `/`. */
 function wirePathWithQuery(wire: Borrow<WireRequest>) {
-  let pathOpt = wire.getPathWithQuery();
-  let pathWithQuery = if (pathOpt is Some<String>) pathOpt.value else '/';
+  let pathWithQuery = wire.getPathWithQuery() ?? '/';
   return if (pathWithQuery.startsWith('/')) pathWithQuery else '/' + pathWithQuery;
 }
 
@@ -80,10 +79,8 @@ function wireHeaders(wire: Borrow<WireRequest>) {
 }
 
 function wireUrl(wire: Borrow<WireRequest>) {
-  let schemeOpt = wire.getScheme();
-  let scheme = if (schemeOpt is Some<Scheme>) schemeToString(schemeOpt.value) else 'http';
-  let authOpt = wire.getAuthority();
-  let auth = if (authOpt is Some<String> && authOpt.value.length > 0) authOpt.value else 'localhost';
+  let scheme = if (let (true, s) = wire.getScheme()) schemeToString(s) else 'http';
+  let auth = if (let (true, a) = wire.getAuthority()) (if (a.length > 0) a else 'localhost') else 'localhost';
   let href = `${scheme}://${auth}${wirePathWithQuery(wire)}`;
   return URL.parse(href, null) ?? fallbackUrl();
 }

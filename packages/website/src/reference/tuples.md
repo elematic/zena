@@ -364,12 +364,14 @@ let mixed = (): inline (true, i32) | (1, f64) => (true, 1); // @error
 The literals must share a type because `true` and `1` are the same value at run
 time.
 
-##### Class-based counterparts
+##### `Option<T>` and `Result<T, E>`
 
-`zena:core` also has a class-based `Option<T>` (`Some<T>` and `None`). A result
-is always a `Result`: a tuple can hold an owned resource, as an affine value
-([#495](https://github.com/elematic/zena/issues/495)), so the `Outcome`
-classes that once served that case are gone.
+In `zena:core`, both `Option<T>` (`(true, T) | (false, _)`) and `Result<T, E>`
+(`(true, T) | (false, E)`) are value unions of tuples, with helpers
+`some`/`none` and `ok`/`err`. Either can hold an owned resource as an affine
+value ([#495](https://github.com/elematic/zena/issues/495)), unwrap with `??`,
+and compare by value, so the earlier class-based `Outcome` and `Some`/`None`
+types are gone.
 
 #### Nullish coalescing with `??`
 

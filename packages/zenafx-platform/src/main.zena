@@ -126,7 +126,7 @@ import {
   PlatformStats,
 } from 'zenafx:platform/runtime';
 import {GrowableArray, HashMap} from 'zena:collections';
-import {Option, Some, some, none} from 'zena:core';
+import {Option, some, none} from 'zena:core';
 import {
   Interior,
   LogicalNode,
@@ -217,7 +217,7 @@ function inheritedUnselectable(parentId: u32): boolean {
 }
 
 function updateLegacyInherited(node: LogicalNode, ops: GrowableArray<RenderOp>): void {
-  let nextCursor = if (let Some {value} = node.ownCursor) {
+  let nextCursor = if (let (true, value) = node.ownCursor) {
     value;
   } else {
     inheritedCursor(node.parent);
@@ -337,7 +337,7 @@ function applyNodeDef(node: LogicalNode, def: NodeDef, ops: GrowableArray<Render
   node.editable = def.editable;
   node.ownUnselectable = def.unselectable;
   node.semantics = def.semantics;
-  node.resolvedCursor = if (let Some {value} = def.cursor) {
+  node.resolvedCursor = if (let (true, value) = def.cursor) {
     value;
   } else {
     inheritedCursor(node.parent);
@@ -660,7 +660,7 @@ export function render(id: u32, template: TemplateRef, updates: Array<BindingUpd
       parent.editable = def.editable;
       parent.ownUnselectable = def.unselectable;
       parent.semantics = def.semantics;
-      parent.resolvedCursor = if (let Some {value} = def.cursor) {
+      parent.resolvedCursor = if (let (true, value) = def.cursor) {
         value;
       } else {
         inheritedCursor(parent.parent);
@@ -1463,7 +1463,7 @@ export function setState(node: u32, target: u32, state: HostAttribute, value: bo
 }
 
 function updateForcedBit(cur: u32, bit: u32, opt: Option<boolean>) {
-  if (let Some {value} = opt) {
+  if (let (true, value) = opt) {
     if (value) {
       return cur | bit;
     }
@@ -1508,7 +1508,7 @@ export function setNumber(node: u32, target: u32, key: u32, value: Option<f32>):
     return false;
   }
   markStyleEngineActive();
-  if (let Some {value as n} = value) {
+  if (let (true, n) = value) {
     tn.numbers[key] = n;
   } else {
     tn.numbers.delete(key);
@@ -1611,7 +1611,7 @@ export function showOverlay(id: u32, spec: RuntimeOverlaySpec): boolean {
     return false;
   }
   var coreAnchor: Option<CoreOverlayAnchor> = none;
-  if (let Some {value as a} = spec.anchor) {
+  if (let (true, a) = spec.anchor) {
     let targetNode = resolveTarget(a.node, a.target);
     if (targetNode == null
       || targetNode.isSlot
@@ -1839,7 +1839,7 @@ export function logicalChildren(id: u32): Array<NodeSummary> {
 
 function collectSubtreeMatches(node: LogicalNode, filterMark: Option<String>, out: GrowableArray<NodeSummary>): void {
   if (!node.isSlot) {
-    let matches = if (let Some {value as m} = filterMark) {
+    let matches = if (let (true, m) = filterMark) {
       node.mark == m;
     } else {
       true;
@@ -1871,52 +1871,50 @@ export function logicalNodeMetrics(id: u32, relativeTo: Option<u32>): Option<Nod
   if (tn == null || tn.isSlot || tn.renderId == 0 as u32) {
     return none;
   }
-  let opt = coreNodeMetrics(tn.renderId);
-  if (!(opt is Some<RenderNodeMetrics>)) {
-    return none;
-  }
-  let rm = opt.value;
-  var bounds = rm.designBounds;
-  var visualBounds = rm.visualBounds;
-  if (let Some {value as relId} = relativeTo) {
-    let relNode = getNode(relId);
-    if (relNode != null && !relNode.isSlot && relNode.renderId != 0 as u32) {
-      if (let Some {value as relMetrics} = coreNodeMetrics(relNode.renderId)) {
-        let rb = relMetrics.designBounds;
-        let rv = relMetrics.visualBounds;
-        let rs: f32 = if (relMetrics.scale > 0.0) {
-          relMetrics.scale;
-        } else {
-          1.0 as f32;
-        };
-        bounds = new Rect(
-          bounds.x - rb.x,
-          bounds.y - rb.y,
-          bounds.width,
-          bounds.height
-        );
-        visualBounds = new Rect(
-          (visualBounds.x - rv.x) / rs,
-          (visualBounds.y - rv.y) / rs,
-          visualBounds.width / rs,
-          visualBounds.height / rs
-        );
+  if (let (true, rm) = coreNodeMetrics(tn.renderId)) {
+    var bounds = rm.designBounds;
+    var visualBounds = rm.visualBounds;
+    if (let (true, relId) = relativeTo) {
+      let relNode = getNode(relId);
+      if (relNode != null && !relNode.isSlot && relNode.renderId != 0 as u32) {
+        if (let (true, relMetrics) = coreNodeMetrics(relNode.renderId)) {
+          let rb = relMetrics.designBounds;
+          let rv = relMetrics.visualBounds;
+          let rs: f32 = if (relMetrics.scale > 0.0) {
+            relMetrics.scale;
+          } else {
+            1.0 as f32;
+          };
+          bounds = new Rect(
+            bounds.x - rb.x,
+            bounds.y - rb.y,
+            bounds.width,
+            bounds.height
+          );
+          visualBounds = new Rect(
+            (visualBounds.x - rv.x) / rs,
+            (visualBounds.y - rv.y) / rs,
+            visualBounds.width / rs,
+            visualBounds.height / rs
+          );
+        }
       }
     }
+    return some(
+      new NodeMetrics(
+        bounds,
+        visualBounds,
+        rm.margin,
+        rm.padding,
+        rm.borderWidths,
+        rm.cornerRadii,
+        rm.axis,
+        rm.gap,
+        rm.scale
+      )
+    );
   }
-  return some(
-    new NodeMetrics(
-      bounds,
-      visualBounds,
-      rm.margin,
-      rm.padding,
-      rm.borderWidths,
-      rm.cornerRadii,
-      rm.axis,
-      rm.gap,
-      rm.scale
-    )
-  );
+  return none;
 }
 
 export function logicalTextMetrics(id: u32): Option<TextMetrics> {
