@@ -5,10 +5,10 @@ that exist are three analyses with overlapping results, one each in the
 checker, the verifier and the optimizer
 ([What exists today](#what-exists-today)), and `OpenWorld`
 (`packages/compiler/src/lib/codegen/open-world.zena`), which says
-whether code outside a compile could extend a class. Two things were
-decided on 2026-12-04 and are marked where they appear: a package and
-its dependency are separate units, and the checker's analysis is
-deleted only after its replacement covers what it does. The
+whether code outside a compile could extend a class. Two things are
+decided and are marked where they appear: a package and its dependency
+are separate units, and the checker's analysis is deleted only after
+its replacement covers what it does. The
 [open questions](#open-questions) are decisions this design waits on.
 
 ## Overview
@@ -77,7 +77,7 @@ proposes one arrangement:
 - **Program.** An app and the packages it uses, combined into one
   module.
 - **Dependency.** A package that a unit's code imports. It is a
-  separate unit (decided 2026-12-04).
+  separate unit (decided).
 - **Client.** Code outside a package that uses its public edge:
   another package, or an app. An app has no client.
 - **Host.** What runs the compiled module and supplies its imports:
@@ -228,7 +228,7 @@ those as unknown already
 
 ### A dependency is a separate unit
 
-Decided 2026-12-04. Suppose package A uses package B, and A's analysis
+Decided. Suppose package A uses package B, and A's analysis
 took B's bodies as part of A's unit, with only A's public edge open.
 What it concluded about B would be wrong in a program where a third
 package also calls B: that package can pass B a class A's analysis
@@ -425,7 +425,7 @@ Consequences:
   ([pure-functions.md](./pure-functions.md), "The hover",
   "Implementation steps"). The file is deleted once the effects
   analysis keeps all four facts and nothing reads the old one
-  (decided 2026-12-04). [verifier.md](./verifier.md), "What a call may
+  (decided). [verifier.md](./verifier.md), "What a call may
   write", plans the reverse, with the checker's inference growing to
   keep the verifier's set of fields. This proposal would replace that
   plan.
@@ -724,7 +724,7 @@ which body runs.
 For a call through `Map`, take the `get` of every class the compile
 loaded that implements `Map`. No class flow is needed. One counting
 map anywhere then makes every lookup through `Map` an error, far from
-the class that caused it. Turned down on 2026-12-04
+the class that caused it. Turned down
 ([pure-functions.md](./pure-functions.md), "Which interfaces
 promise").
 
@@ -748,8 +748,8 @@ message, and no identity to reason about.
 ## Open questions
 
 - **Whether the read-only rule moves**
-  ([Read-only bodies](#read-only-bodies)). The lean on 2026-12-04 is
-  the first answer, staged so that nothing is deleted before its
+  ([Read-only bodies](#read-only-bodies)). The lean is the first
+  answer, staged so that nothing is deleted before its
   replacement works. Three answers:
   - _It moves._ One analysis answers "what may this function change".
     The costs are the consequences listed in that section. Every build
@@ -776,9 +776,9 @@ message, and no identity to reason about.
   library both an app and the public edge reach is judged at the
   public edge.
 - **What a unit may read of a dependency.** Today a function in
-  another package is judged by its body
-  ([pure-functions.md](./pure-functions.md), "Across packages",
-  decided 2026-12-02).
+  another package is judged by its body, which
+  [pure-functions.md](./pure-functions.md), "Across packages", records
+  as decided.
   - _Inferred summaries_ keep that decision: nothing in a dependency
     has to be declared, and a unit's verdicts hold for the exact
     versions of its dependencies. A release that adds a log line to a
@@ -787,7 +787,8 @@ message, and no identity to reason about.
     dependencies declare. Every function of a public edge that an
     obligation calls then has to be declared `readonly`, or the call
     may change anything. The standard library has few such
-    declarations today. This would reverse the 2026-12-02 decision.
+    declarations today. This would reverse the decision to judge a
+    dependency's function by its body.
 - **A cast to a refinement that says `readonly`**
   ([Requirements](#requirements)). Either the cast must be proved, or
   a class carries at run time which of its methods are read-only, so
