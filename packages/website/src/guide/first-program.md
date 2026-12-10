@@ -184,11 +184,13 @@ export function main(): i32 {
 ## Compiling to Wasm
 
 ```bash
-zena build main.zena -o main.wasm --dce
+zena build main.zena -o main.wasm
 ```
 
-`--dce` turns on dead-code elimination, which drops unused code _and types_ from
-the output. Inspect the result with `wasm-tools`:
+The compiler runs reachability analysis by default, dropping unused code _and
+types_ from the output. Pass `-O 2` before `build` (`zena -O 2 build ...`) for
+full optimization, or `-o main.wat` to emit text directly. Inspect a binary
+module with `wasm-tools`:
 
 ```bash
 wasm-tools print main.wasm | head -40
@@ -200,6 +202,6 @@ point of the language; [WebAssembly](/guide/web-assembly/) walks through it.
 
 ## Next
 
-- [Values and variables](/guide/values-and-variables/)
+- [Variables](/guide/variables/)
 - [Functions](/guide/functions/)
 - [Control flow and matching](/guide/control-flow/)

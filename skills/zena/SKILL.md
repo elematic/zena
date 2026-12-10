@@ -264,6 +264,7 @@ the compiler's message for each mistake.
 zena check [paths]               # type-check files or this package without emitting
 zena run main.zena [args]        # compile and run; --dir . before the file grants files
 zena test                        # the package's tests; or: zena test path/ -f substring
+zena verify [paths]              # check contracts statically; with no paths, this package
 zena build main.zena -o out.wasm # compile; -t component | js | zena-js | core
 zena lint --fix <paths>          # idiom fixes, each one type-checked
 zena -g run main.zena            # readable stack traces, debug contracts on

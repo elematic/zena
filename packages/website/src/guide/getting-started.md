@@ -61,8 +61,9 @@ export function main(): i32 {
 }
 ```
 
-Zena has no globals, so even `console` is imported. Every name in a file is
-either declared there or imported into it.
+Only the prelude (`console`, `String`, `Error`, `Option`, `Future`, the array
+types, `Map`, `Box`, and ranges) is available without an import. Every other
+name in a file is either declared there or imported into it.
 
 ## Build and run
 
@@ -130,6 +131,6 @@ the language server directly.
 
 - [Your first program](/guide/first-program/) — build something with more than
   one line in it
-- [Values and variables](/guide/values-and-variables/) — `let`, `var`, and why
+- [Variables](/guide/variables/) — `let`, `var`, and why
   the default is immutable
 - [CLI reference](/reference/cli/) — every command and flag
