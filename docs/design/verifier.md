@@ -331,15 +331,272 @@ At a call the verifier:
    the call.
 
 A callee with no `ensures` therefore tells the caller only the type of
-its result.
+its result. When a clause is not proved with that much, the verifier
+may read the callee's body, as the next section says.
+
+### Reading a callee's body
+
+This section is designed and not built. What is built is a narrower
+rule for constructors alone, which this design replaces. It is
+described under "Constructors" below.
+
+In this section a _question_ is one request to the solver about one
+clause: can the clause fail? A clause is _proved_ when the solver
+finds no values that make it fail. To _read_ a body is to turn it
+into formulas that become part of the question.
+
+```zena
+class Counter {
+  count: i32;
+  new(this.count);
+}
+
+function make(n: i32): Counter {
+  return new Counter(n);
+}
+
+function double(n: i32): i32 {
+  return n + n;
+}
+```
+
+None of the three has an `ensures`. By the steps under
+[Calls](#calls), a function that calls `double(3)` knows only that
+the result is an `i32`, and a function that calls `make(3)` knows
+only that the result is a `Counter`. Yet each call can run one
+function only, and that function's body says what the result is: 6,
+and a new `Counter` whose `count` is 3. An `ensures` that said so
+would repeat the body.
+
+**Which calls.** The verifier may read the body of the function that
+a call runs when three things hold:
+
+- **The call can run only that function.** That is so for a call of a
+  top-level function, of a static method, of a constructor
+  (`new Counter(3)` runs `Counter`'s constructor and no other), and of
+  a method, getter or setter that no class overrides. It is not so
+  for a call that dispatches: a call through an interface, a call of
+  a method that a subclass overrides, and a call of a method that a
+  class of another package could override, when the package is
+  verified without the programs that use it (library-proofs.md, "Open
+  operations"). It is not so for a call of a function value either,
+  such as a closure held in a variable. The verifier knows a call
+  that dispatches by the clauses of the method it names
+  ([Overrides](#overrides)), and a call of a function value by
+  nothing.
+- **The function has a body.** A function that the host provides has
+  none.
+- **The function is in the package being verified.** What a body says
+  is a derived fact, and the verifier uses a derived fact only inside
+  the package being verified
+  ([Facts across a package boundary](#facts-across-a-package-boundary)).
+
+**When: only for a clause that is not proved without it.** The
+verifier first asks about every clause as [Calls](#calls) describes.
+Each call's result is an unknown value, and the callee's `ensures`
+clauses are supposed. An unknown value stands for every value the body
+could return. So a clause that is proved this way is proved whatever
+the bodies say, and no body is read for it.
+
+For a clause that is not proved, the verifier asks a second question,
+and in it reads the bodies of the calls that the question depends on.
+A question depends on a call when its formulas mention the call's
+result, or a field or module variable that the call may write. The
+verifier already knows what each function may write
+([What a call may write](#what-a-call-may-write)). Reading the body of
+any other call would change no formula of the question. Reading one
+body can make the question depend on another call: in `g(f(x))`, the
+body of `g` uses its parameter, which is the result of `f`. The
+verifier then reads the body of `f` too, before it asks.
+
+A call that may write many fields is one that many questions depend
+on. Reading only the bodies that a question depends on saves the
+least for such calls.
+
+The verifier asks no second question in three cases:
+
+- The question depends on no call whose body may be read.
+- The failure is certain. When a clause can fail, the solver's answer
+  has values for the arguments of the function being verified. The
+  failure is certain when, with those arguments, the clause fails
+  whatever the calls return (`packages/verifier/CONTEXT.md`, "When a
+  failure is a real one"). No body can change that.
+- The solver reached its limit on the first question, and gave no
+  answer. A later question has the first one's formulas and more, and
+  the verifier does not spend the limit again on a clause the solver
+  could not settle.
+
+**What reading a body gives.** The verifier turns the callee's body
+into formulas as it does the body of the function being verified, with
+the call's arguments in place of the parameters. Then:
+
+- the call's result is the value the body returns, where it was an
+  unknown;
+- a field or module variable that the body assigns holds the value
+  assigned, where it was unknown after the call. One that neither the
+  body nor a call inside the body may write keeps the value it had
+  before the call;
+- an object that the body makes and returns is new: it is a different
+  object from every object that the caller already had a reference
+  to;
+- a loop in the body is known by its invariants, as a loop of the
+  function being verified is ([Loops](#loops)). The verifier does not
+  follow a loop turn by turn. So a function that computes its result
+  in a loop still needs an `ensures` to tell its callers about the
+  result;
+- a call inside the body is known by its clauses, as under
+  [Calls](#calls);
+- a clause inside the body is not asked about again. The callee's
+  `requires` is asked about at the call, as today. The callee's own
+  `ensures` clauses, and the loop invariants and assertions in its
+  body, are asked about when the callee is verified. Where the body
+  is read for a caller, the verifier supposes each of those by the
+  rule under [Assumptions](#assumptions).
+
+What the verifier learns from a body is true if the call returns. A
+call that never returns is no fault of the caller's clause, which
+says what is true when the caller returns
+([Termination](#termination)).
+
+**The callee's clauses stay.** The callee's `ensures` clauses are
+supposed in the first question and in every later one. Reading the
+body adds to them and replaces none of them. So:
+
+- When the caller's clause follows from the callee's `ensures`, the
+  first question proves it, and the body is never read.
+- An `ensures` can tell the caller what reading the body cannot: a
+  fact about a result that a loop computed, or one that comes from
+  calls further down than the verifier reads. The callee's own
+  verification proved that `ensures`, or the program checks it when it
+  runs ([Assumptions](#assumptions)).
+- Writing a clause on a function does not stop the verifier from
+  reading the function's body. If it did, adding
+  `ensures (result % 2 == 0)` to `double` could break the proof of a
+  caller that needs `double(3) == 6`.
+
+**Levels.** `make(3)` returns the result of `new Counter(n)`, a call
+inside `make`'s body. Reading `make`'s body shows that the result is
+a new `Counter`. It does not show what `count` holds, because the
+call of the constructor is known by the constructor's clauses, and it
+has none. So when the second question does not prove the clause, the
+verifier asks a third question. In it the verifier also reads the
+bodies of the calls inside the bodies it read, where the question
+depends on them.
+
+The calls written in the function being verified are level one, and
+the calls inside their bodies are level two. The verifier reads two
+levels in the first version, so it asks at most three questions about
+a clause. A call below the last level is known by its clauses. A
+function that calls itself is read like any other: its call of itself
+is one level further down, so the reading ends at the last level.
+When a proof needs a fact from further down, the author writes it as
+an `ensures` on one of the functions in between. The callers of that
+function then have the fact without reading further.
+
+**What keeps the cost down:**
+
+1. No body is read for a clause that the callees' clauses prove.
+2. Only the bodies of the calls that the question depends on are
+   read.
+3. The number of levels is fixed.
+4. A loop in a body that is read is not followed turn by turn.
+5. Each question has the solver's limit, as today
+   ([Cost, the cache and parallel proofs](#cost-the-cache-and-parallel-proofs)).
+   When a question reaches that limit, the verifier asks no further
+   question about the clause.
+6. Only bodies of the package being verified are read.
+
+The number of levels is a count, and the solver's limit is a count of
+steps in its search. Neither is a time. So a clause is proved on a slow machine exactly
+when it is proved on a fast one.
+
+A clause that no question proves is asked about three times, where it
+is asked about once today. How much that adds to a run of
+`zena verify` is not measured. Most clauses that are not proved today
+are unmarked, which means neither `static` nor `debug`. The program
+checks an unmarked clause when it runs, so an unmarked clause that is
+not proved is no fault. Whether such a clause should get the second
+and third question is open
+([Open questions](#open-questions), "Reading a callee's body").
+
+**Why the verifier does not read every body in the first question.**
+
+- Every question would carry the formulas of every callee, and of the
+  callees' callees down to the last level, whether or not the proof
+  needs them. Before it searches, the solver turns every formula of a
+  question into gates on single bits. A multiplication of two 32-bit
+  numbers becomes thousands of them, needed or not.
+- No proof would say which bodies it needs. Every proof of a function
+  would have to be made again after an edit to the body of any
+  function it calls, down to the last level. Dafny's guide to proofs
+  that break under unrelated edits recommends hiding the bodies that
+  a proof does not need
+  ([Avoiding verification brittleness](https://dafny.org/blog/2023/12/01/avoiding-verification-brittleness/)).
+- Because the verifier chooses which bodies to read, it knows which
+  bodies each proof read. `zena verify --verbose` prints them beside
+  "is proved". The key of a proof in the proof cache has those bodies
+  in it and no others. Whether the command also says which clauses
+  and invariants a proof used is open
+  ([Open questions](#open-questions), "What a proof used").
+
+**What this gives up.** A proof that read the body of `double` depends
+on that body. An edit to `double` can then break a proof in a
+function that calls `double`, and `zena verify` reports the failure
+at the caller. With clauses alone, an edit to a body can break only
+the proofs of the function it is in. The design accepts this inside a
+package, where the person who edits `double` is the person who runs
+`zena verify` and sees the report, and where `--verbose` shows which
+bodies each proof read.
+
+**Constructors.** `new Counter(3)` is a call that can run one function
+only, so everything above applies to it. Today the verifier has a
+rule for this call alone. It looks at how the constructor is written.
+When a parameter is written `this.count`, or the initializer list has
+the entry `count = count`, it supposes that the new object's `count`
+is the argument (`packages/verifier/CONTEXT.md`, "How fields are
+read"). It does not turn the constructor's function into formulas, so
+it does not know what an entry such as `width = w * scale` stores, or
+what the statements of the constructor's body assign. Reading the
+constructor's function as it reads any other callee's replaces that
+rule. Reading covers an entry that computes a value and a body that
+assigns a `var` field. A superclass's constructor is a call inside the
+subclass's constructor, one level further down.
+
+One thing changes for a clause that today's rule proves. Today the
+first question knows that the `count` of `new Counter(3)` is 3. With
+this design the first question does not, and the second does.
+
+**What other verifiers do.**
+
+- SPARK analyses a local subprogram that has no contract in the
+  context of each call, because every call of a local subprogram is
+  known. It does that only for a subprogram without a contract
+  ([Contextual analysis of subprograms without contracts](https://blog.adacore.com/contextual-analysis-of-subprograms-without-contracts)).
+- Dafny shows a caller the body of a function, and has `opaque` to
+  hide one.
+- Corral, a checker for programs in Boogie, starts with no body read
+  and reads bodies as its search needs them. Its authors call this
+  stratified inlining
+  ([Corral: A Solver for Reachability Modulo Theories](https://www.microsoft.com/en-us/research/publication/corral-a-solver-for-reachability-modulo-theories/)).
 
 ### Pure functions in conditions
 
 A condition often calls a function: `static requires (isPort(n))`. The
 function has no clause that says what it computes, and its meaning is
-its body. The verifier unfolds such a call when the function is pure,
-by translating its body in place with the call's arguments. This is
-the one case where the verifier reads a callee's body.
+its body. The verifier reads the body, with the call's arguments in
+place of the parameters. The call is inside a clause, and the rules
+of [Reading a callee's body](#reading-a-callees-body) apply to it as
+to a call in code: the body is read when the clause is not proved
+with the call's result unknown. This document calls reading the body
+of a function in a condition _unfolding_. Whether the body of a
+function of another package may be unfolded is open
+([Open questions](#open-questions), "Reading a callee's body").
+
+A function called in a condition has to be pure. A recursive one has
+one more rule, which the next paragraph states. The reason for it: in
+code, what the verifier learns from a body is true if the call
+returns, and a call that never returns breaks no clause. A condition
+has to have a value, and a call that never returns gives it none.
 
 A recursive pure function is unfolded only if it has a `decreases`
 clause ([Termination](#termination)). Without one the verifier treats
@@ -1192,13 +1449,12 @@ calls them _derived facts_. There are two kinds:
   constructors").
 - **From how one function is written, about one call of it.**
   `function double(n: i32): i32 { return n + n; }` has no `ensures`.
-  A verifier that reads the function knows that `double(3)` is 6
-  ([Open questions](#open-questions), "Helpers without clauses",
-  proposes this, and it is not built). A constructor is a function
-  too, and its result is the new object. After `new Counter(3)`, a
-  verifier that looks at how the constructor
-  `new(count: i32) : count = count` is written knows that this
-  object's `count` is 3. That is built.
+  A verifier that reads the function's body knows that `double(3)` is
+  6 ([Reading a callee's body](#reading-a-callees-body), which is
+  designed and not built). A constructor is a function too, and its
+  result is the new object. After `new Counter(3)`, a verifier that
+  looks at how the constructor `new(count: i32) : count = count` is
+  written knows that this object's `count` is 3. That is built.
 
 Nothing in the source says that other code depends on these. `Table`'s
 `requires` is written as a condition on the constructor's argument,
@@ -1289,14 +1545,14 @@ applies to it:
   read the statements of a constructor's body, so for the third
   constructor it does not know what `count` holds.
 
-  A more general way would cover all three. At `new Counter(3)` the
-  verifier would turn the whole constructor into formulas, as it does
-  the function it is verifying, with 3 in place of the parameter
-  `count`. This is what
-  [Helpers without clauses](#open-questions) proposes for a call that
-  can only run one known function. A `new` is always such a call:
-  `new Counter(3)` runs `Counter`'s constructor and no other. It is
-  not built.
+  [Reading a callee's body](#reading-a-callees-body), which is not
+  built, covers all three. At `new Counter(3)` the verifier would
+  turn the whole constructor into formulas, as it does the function
+  it is verifying, with 3 in place of the parameter `count`. It would
+  do that for any call that can run only one function, and a `new` is
+  always such a call:
+  `new Counter(3)` runs `Counter`'s constructor and no other. When it
+  is built, it replaces the look at how the constructor is written.
 
 - **A class of another package.** After `new Counter(3)` the verifier
   knows one thing without a clause: the object did not exist before
@@ -1664,12 +1920,24 @@ and leaves every `Unmanaged<R>` copy where it was.
 
 ### Callee bodies
 
-The verifier could read the body of a callee that cannot be
-overridden, and need fewer `ensures` clauses. A caller's proof would
-then depend on the callee's body, and an edit to one function could
-break proofs of functions that call it. See
-[Open questions](#open-questions) for the case of a helper in the same
-library.
+[Reading a callee's body](#reading-a-callees-body) reads a body only
+for a clause that the callees' clauses do not prove. Three other
+rules were considered:
+
+- **Never read a callee's body.** A caller's proof then depends on
+  clauses alone, and an edit to a function's body can break only that
+  function's own proofs. The cost is an `ensures` on every function
+  whose callers need its result, also where the clause repeats the
+  body, as on `double` or on a getter that returns a field.
+- **Read every body that may be read, in every question.** Each
+  question is then larger whether or not its proof needs the bodies,
+  and no proof says which bodies it needs. The reasons are under "Why
+  the verifier does not read every body in the first question" in
+  that section.
+- **Read a body only when the function has no clause**, as SPARK
+  does. A function's author could then hide its body by writing a
+  clause. But adding an `ensures` to a function would take away what
+  its callers knew from its body, and could break their proofs.
 
 ## Open questions
 
@@ -1716,31 +1984,37 @@ library.
   forgets everything. A method that writes only its receiver's fields
   is the common case, and a declared bound for it (a list of what the
   method modifies, say) would keep most facts.
-- **Helpers without clauses.** A private function called from one
-  place gives its caller nothing unless it has an `ensures`, and
-  neither does a getter such as
-  `size: i32 { get { return this.#cells.length; } }`, whose clause
-  would repeat its body. Reading the body of a non-recursive function
-  would avoid writing those clauses, at the cost of proofs that depend
-  on the bodies. The verifier already unfolds a pure function called
-  in a condition ([Pure functions in conditions](#pure-functions-in-conditions)),
-  so the mechanism exists. A rule that keeps the cost small: read the
-  body of a function when a call of it can reach no other body (it
-  cannot be overridden), it is not recursive, it changes nothing, and
-  it is in the package being verified. Two verifiers do this:
-  - SPARK takes the expression of an expression function as the
-    postcondition of its result, and analyses a local subprogram that
-    has no contract in the context of each call, because every call
-    of a local subprogram is known
-    ([Proof of Program Integrity](https://learn.adacore.com/courses/intro-to-spark/chapters/03_Proof_Of_Program_Integrity.html)).
-  - Dafny shows a caller the body of a function, and has `opaque` to
-    hide one. Its guide to proofs that break under unrelated edits
-    recommends hiding definitions that a proof does not need
-    ([Avoiding verification brittleness](https://dafny.org/blog/2023/12/01/avoiding-verification-brittleness/)).
+- **Reading a callee's body.** Three things in
+  [Reading a callee's body](#reading-a-callees-body) wait for
+  measurements on real packages, once it is built:
+  - **The number of levels.** Two is the first guess. `make(3)` in
+    that section needs two. It would need three if `Counter` had a
+    superclass whose constructor stored `count`.
+  - **Whether an unmarked clause gets the further questions.** An
+    unmarked clause that is not proved is no fault, because the
+    program checks it when it runs, and a package has many of them.
+    Asking again about each may cost more than it gives. The
+    alternative is to ask again only about a clause that is a fault
+    when it is not proved, such as a `static` one. With that
+    alternative, an unmarked clause that needs the `count` of
+    `new Counter(3)` is proved today and would no longer be.
+  - **Generic functions.** A package verified by itself has one body
+    for a generic function, with a stand-in for each type argument
+    (library-proofs.md, "Stand-in type arguments"). Whether reading
+    that body at a call needs a rule of its own is not checked.
 
-  What such a body says is a derived fact, and
-  [Facts across a package boundary](#facts-across-a-package-boundary)
-  says where it may be used.
+  Two more are questions of design:
+  - **A function of another package called in a clause.** Suppose a
+    package has `function open(n: i32) static requires (isPort(n))`,
+    and `isPort` has no `ensures`. A caller in another package has to
+    prove `isPort(n)`, and can only do it from the body of `isPort`.
+    By the rule for derived facts that body is not read. Either
+    `isPort` needs an `ensures`, or the body of a function that a
+    public clause calls counts as part of the contract.
+  - **Whether a function can be marked so that its body is never
+    read**, as `opaque` does in Dafny. The verifier already reads a
+    body only for a proof that needs it, and only inside the body's
+    own package. So no use for the mark is known yet.
 
 - **What a proof used.** To prove a clause, the verifier supposes
   other things: the function's own `requires`, the `ensures` of each
@@ -2044,6 +2318,9 @@ library.
     recursive pure functions to a fixed depth.
 11. Model fields and `Sequence`, and with them the clauses of the
     standard collections; bounded quantifiers over arrays.
+12. Reading a callee's body for a clause that is not proved without
+    it: constructors first, in place of the look at how a constructor
+    is written, then every call that can run only one function.
 
 Steps 1 and 2 need nothing from the compiler. Steps 3 and 9 depend on
 work in the compiler's lowering.

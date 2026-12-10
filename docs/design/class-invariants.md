@@ -211,6 +211,9 @@ the object and does not know which, so a proof has to hold for each.
 
 For an object the function being read made itself, with
 `new Grid(3, 4)`, the arguments are known: they are the call's.
+verifier.md ("Reading a callee's body", "Constructors") says what the
+verifier knows about such an object today, and what it would know by
+reading the constructor's function at the call.
 
 ### What is not taken
 
@@ -1177,12 +1180,15 @@ would say nothing about the value those reads give, and
   initializers, or says something an invariant would say to every
   function. `zena lint` could suggest removing it in the first case
   and an invariant in the second.
-- **Methods read by their bodies.** `Grid.size()` needs its `ensures`
-  only because the verifier knows a call by the callee's clauses.
-  verifier.md ("Open questions", "Helpers without clauses") has the
-  proposal to read the body of a small function that cannot be
-  overridden. verifier.md ("Facts across a package boundary") treats
-  what such a body says as it treats the facts from constructors.
+- **Methods read by their bodies.** A caller of `grid.size()` knows
+  the result only by the `ensures` of `size`, because the verifier
+  knows a call by the callee's clauses. verifier.md ("Reading a
+  callee's body") has the design, not built, by which the verifier
+  reads the body of `size` when the clauses are not enough: `Grid` is
+  `final`, so the call can run only that body. A caller in `Grid`'s
+  package then needs no `ensures` on `size`. A caller in another
+  package still does: what the body says is a derived fact (verifier.md,
+  "Facts across a package boundary").
 - **Narrowing.** An unmarked `requires (x != null)` narrows `x` in the
   body (contracts.md, "What a precondition narrows"). An invariant
   `this.parent != null` could narrow `this.parent` in every method. A
