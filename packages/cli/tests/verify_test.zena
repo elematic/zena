@@ -35,10 +35,17 @@ let PROVED = `export function next(n: i32): i32
 /**
  * A library with a clause that is true and depends on what a call
  * returns. `keyword` is the clause's: `ensures`, or `static ensures`.
+ * `twice` has no clause, and its loop has no invariant, so the
+ * verifier does not know what a call of it returns, also when it
+ * reads the body of `twice`.
  */
 function twiceLibrary(keyword: String) {
   return `function twice(n: i32) {
-  return n + n;
+  var sum = 0;
+  for (var turn = 0; turn < 2; turn += 1) {
+    sum += n;
+  }
+  return sum;
 }
 
 export function twiceIsEven(n: i32): i32
@@ -474,9 +481,9 @@ export function unused(n: i32): i32
       isFalse(result.stdout.contains('result == n + 1'), described(result));
       isTrue(
         // Besides the four clauses: `half`'s precondition at each of
-        // the two calls of it. The second is not proved, since `half`
-        // does not promise a result that is not negative.
-        result.stdout.contains('6 clauses in 2 files: 3 proved, 1 fault, 2 not proved'),
+        // the two calls of it. `half` does not promise a result that is
+        // not negative, so the second is proved from the body of `half`.
+        result.stdout.contains('6 clauses in 2 files: 4 proved, 1 fault, 1 not proved'),
         described(result),
       );
       isTrue(result.stdout.contains('verify was verified as it is compiled on its own'), described(result));
@@ -491,6 +498,13 @@ export function unused(n: i32): i32
       );
       isTrue(
         verbose.stdout.contains("src/internal.zena:3:3: half: 'ensures (result <= n)' is proved."),
+        described(verbose),
+      );
+      isTrue(
+        verbose.stdout.contains(
+          "quarter: the call of 'half': 'requires (n >= 0)' is proved. " +
+            "The proof read the body of 'half'.",
+        ),
         described(verbose),
       );
     } finally {

@@ -32,7 +32,7 @@ import {
   displayName,
   translate
 } from './translate.zena';
-import {Term, Terms} from 'zena-lang:smt';
+import {Term, TermKind, Terms} from 'zena-lang:smt';
 import {Constructors} from './constructors.zena';
 import {WriteBounds} from './writes.zena';
 
@@ -366,9 +366,19 @@ function dependedOn(translation: Translation, index: i32) {
 
 /**
  * By term number up to `term`'s: whether the term is `term` or one of
- * the terms it is made of, by a way that passes through no term of
- * `skipped`. An argument is built before the term that takes it, so it
- * has a smaller number, and one pass down the numbers finds them all.
+ * the terms it is made of, by a way that does not enter a term of
+ * `skipped` where it is one side of an "and". An argument is built
+ * before the term that takes it, so it has a smaller number, and one
+ * pass down the numbers finds them all.
+ *
+ * A fact joins a path's formula as one side of an "and"
+ * (`Translator.#grant`), and that is the only place it is skipped. The
+ * same formula can also be part of what a clause says: a callee that
+ * writes nothing and has `requires (c)` and `ensures (c)` gives one
+ * term for both, and the question about the `requires` has "not c" in
+ * it. There the term is entered. A fact that is the whole of a path's
+ * formula is no side of an "and" and is entered too, which reads a
+ * body that was not needed and loses no proof.
  */
 function partsOutside(terms: Terms, term: Term, skipped: HashSet<i32>): FixedArray<boolean> {
   let limit = (term as i32) + 1;
@@ -378,17 +388,20 @@ function partsOutside(terms: Terms, term: Term, skipped: HashSet<i32>): FixedArr
     if (!isPart[number]) {
       continue;
     }
-    if (skipped.has(number)) {
-      isPart[number] = false;
-      continue;
-    }
     let part = number as Term;
     let count = terms.argumentCount(part);
+    let skips = terms.kind(part) == TermKind.And;
     if (count >= 1) {
-      isPart[terms.first(part) as i32] = true;
+      let first = terms.first(part) as i32;
+      if (!(skips && skipped.has(first))) {
+        isPart[first] = true;
+      }
     }
     if (count >= 2) {
-      isPart[terms.second(part) as i32] = true;
+      let second = terms.second(part) as i32;
+      if (!(skips && skipped.has(second))) {
+        isPart[second] = true;
+      }
     }
     if (count >= 3) {
       isPart[terms.third(part) as i32] = true;
@@ -548,7 +561,9 @@ export final class Verifier implements LoweredBodySink {
    * calls its questions depend on (`#reading`;
    * docs/design/verifier.md, "Reading a callee's body"). A clause gets
    * none when its failure is certain, since no body can change that,
-   * or when the solver reached its limit on the first question. A
+   * when the solver reached its limit on the first question, or when
+   * it is a callee's `requires` whose condition has a value that no
+   * body read here makes known (`ClauseCheck.hasUnknownOfItsOwn`). A
    * clause the second question proves may be what another clause's
    * first question needs, so the rounds start again.
    */
@@ -592,7 +607,8 @@ export final class Verifier implements LoweredBodySink {
       for (var index = 0; index < checks.length; index += 1) {
         let before = found[index];
         if (
-          proved[index] || before == null || before.verdict != Verdict.NotProved || before.isExact
+          proved[index] || before == null || before.verdict != Verdict.NotProved || before.isExact ||
+          checks[index].hasUnknownOfItsOwn
         ) {
           continue;
         }

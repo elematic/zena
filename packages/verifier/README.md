@@ -185,8 +185,9 @@ The turn it shows begins with the invariant true and nothing else known,
 so the loop may never get there. When it cannot, the invariant is true
 and says too little to be proved: it needs another condition.
 
-A direct call is known by its callee's clauses, and by nothing else of
-the callee:
+A direct call is known by its callee's clauses. A clause that those do
+not prove may be proved from the callee's body, which a point of the
+list below describes. First the clauses:
 
 ```zena
 function half(n: i32): i32
@@ -219,6 +220,66 @@ export function quarter(n: i32): i32
 - **What the callee ensures is supposed after the call**, for an
   unmarked `ensures`, which the callee checks before it returns, and
   for a `static` one, which is the callee's to prove.
+
+- **A call is also known by its callee's body**, for a clause that
+  the callee's clauses do not prove. `double` has no `ensures`, so a
+  call of it says nothing about the result, and the verifier reads
+  its body:
+
+  ```zena
+  function double(n: i32): i32 {
+    return n + n;
+  }
+
+  export function doubleOfThree(): i32
+    ensures (result == 6)
+  {
+    return double(3);
+  }
+  ```
+
+  ```text
+  doubleOfThree: 'ensures (result == 6)' is proved. The proof read the body of 'double'.
+  ```
+
+  Such a proof rests on the body of `double`. An edit to that body can
+  undo the proof, and `zena verify` then reports the clause of
+  `doubleOfThree` as not proved.
+
+  The verifier may read a callee's body when all of these hold:
+  - The call can run only that function: a top-level function, a
+    static method, a constructor, or a method, getter or setter that
+    no class overrides. A call through an interface and a call of a
+    method that a subclass overrides are known by the method's clauses
+    alone, and a call of a function value by nothing.
+  - The function is in a file being verified: one of the files that
+    `zena verify` was given, or with no paths a file of the package it
+    is run in. So the verifier does not read the body of a function of
+    another package. That package may change the body in a release
+    that changes none of the function's clauses, and a proof here must
+    not break then.
+  - The function is not `async` and not a generator. A call of one
+    returns before the body's statements run.
+
+  It reads the body only for a clause that it does not prove without
+  the body, and only when the clause uses what the call returns or
+  what the call may have written. With `--verbose` the command names
+  each body that a proof read.
+
+  What reading a body does not give:
+  - A call inside the body is known by its clauses alone. Suppose
+    `quadruple(n)` returns `double(double(n))`. A clause that says
+    `quadruple(3) == 12` is not proved: the calls of `double` are
+    inside the body of `quadruple`, one call further down than the
+    verifier reads.
+  - A loop in the body is known by its invariants. A function that
+    computes its result in a loop needs an `ensures` to tell its
+    callers about the result.
+  - For a callee's `requires` whose condition calls a function, such
+    as `requires (isSmall(n))`, the verifier reads no body. It does
+    not know what a call inside a callee's clause returns, whichever
+    bodies it reads for the other calls of the function, such as the
+    ones that compute the arguments.
 
 - **A call through an interface is known by the clauses of the
   interface's method**, and a call of an abstract method by the
@@ -328,8 +389,10 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   - A `FixedArray`'s elements are forgotten by a call that may write an
     element of an array of the same type, and by a loop that does.
     Which elements a callee writes is not kept, so `setFirst(others)`
-    forgets `values[1]` too. An array of another element type is
-    another array, and is left alone.
+    forgets `values[1]` too. A clause that needs `values[1]` is then
+    proved only by reading the body of `setFirst`, where the verifier
+    may read it. An array of another element type is another array,
+    and is left alone.
   - An element read or assignment that returned was in bounds:
     after `values[i]`, `i >= 0 && i < values.length`.
 - **A record's fields are what it was made with**, and never change.
@@ -342,9 +405,11 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   field is proved by induction like any other. A call inside the loop
   adds what its callee may write.
 - **After `new`, the verifier knows what the constructor leaves in
-  each field**, for a class of the files being verified. It reads the
-  constructor as the function the compiler makes of it: the entries of
-  the initializer list, and the statements of the constructor's body.
+  each field**, for a class of the files being verified. A `new` is a
+  call that can run only one function, the one the compiler makes of
+  the constructor: the entries of the initializer list, and the
+  statements of the constructor's body. The verifier reads it as it
+  reads the body of any callee.
 
   ```zena
   final class Doubled {
@@ -522,14 +587,33 @@ report says when that may be the case.
   An unmarked invariant is relied on whether or not it was proved,
   because the program checks it. A `debug` or `static` one is relied on
   once it is proved, and not before.
-- **What a call returns, beyond what its callee ensures.** That covers
-  a callee with no `ensures`, a callee's `debug ensures` (a release
-  build does not check it, and a caller is not told whether it was
-  proved), a call of a function value, and, in a program, a call of a
-  method that a subclass in the program overrides. The callee's body
-  is read for `new` alone. Reading it for every call that can run
-  only one function is designed and not built
-  (docs/design/verifier.md, "Reading a callee's body").
+- **What a call returns, beyond what its callee ensures, where the
+  callee's body is not read.** That is a call through an interface, a
+  call of a method that a subclass overrides, a call of a function
+  value, a call of a function of another package, and a call of an
+  `async` function or a generator. A callee's `debug ensures` is not
+  supposed either: a release build does not check it, and a caller is
+  not told whether it was proved.
+- **What a call inside a callee's body returns.** The verifier reads
+  the bodies of the calls written in the function it is verifying, and
+  no body further down. Reading one more level is designed and not
+  built (docs/design/verifier.md, "Reading a callee's body").
+- **What a call inside a callee's clause returns.** Suppose
+  `takesSmall(n)` has `requires (isSmall(n))`. At a call of
+  `takesSmall` the result of `isSmall(n)` is unknown, so the clause is
+  proved there only when it holds whatever `isSmall` returns, and
+  holds so without a callee's body: no body is read for such a clause
+  (docs/design/verifier.md, "Pure functions in conditions"). A call in
+  a clause of the function being verified is different. For
+  `ensures (isSmall(result))` the verifier may read the body of
+  `isSmall`, as for any call written in that function.
+- **That a call throws, when nothing after the call uses a value the
+  call gave.** Suppose `mustBePositive(n)` throws unless `n > 0`,
+  returns nothing, and has no clause. For a function whose body is
+  `mustBePositive(n); return n;`, the verifier reports
+  `ensures (result > 0)` as failing for a negative `n`. The report is
+  wrong, since the call throws for that `n` (#1674). Once
+  `mustBePositive` has `ensures (n > 0)`, the clause is proved.
 - **What a superclass's constructor does to a new object of a
   subclass.** The superclass's initializer list and constructor body
   are functions of their own, which the subclass's constructor calls,
@@ -566,7 +650,9 @@ report says when that may be the case.
   reference the function has by then. It is not known to differ from
   one the function reads later out of a field, though that object is
   older too when the field was written before.
-- **Which elements a call writes.** A call that may write an element
+- **Which elements a call writes, where the callee's body is not
+  read or the callee writes them in a loop.** A call that may write an
+  element
   of one `i32` array forgets the elements of every `i32` array, also of
   one the function made and never handed over.
 - **An array's elements that are not `i32`, `i64` or references**: an
