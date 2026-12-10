@@ -1,0 +1,130 @@
+// Advent of Code 2026 — Day 8: Word Pass (Part 1 & 2 Solution)
+// https://adventofcode.com/2026/day/8
+import {StringBuilder, dedent} from 'zena:core';
+import {readFile} from 'zena:fs';
+import {sqrt} from 'zena:math';
+import {time} from './timer.zena';
+
+// Returns `0 + 1 + ... + (step - 1) = step * (step - 1) / 2`, dividing the
+// even factor first to avoid premature `i64` overflow for huge indices.
+function triangular(step: i64) {
+  return if ((step & 1) == 0) {
+    (step >> 1) * (step - 1);
+  } else {
+    step * (step - 1 >> 1);
+  };
+}
+
+// Find the 1-indexed extension step that writes `offset` letters past the
+// seed: the unique `step >= 1` with
+// `triangular(step) <= offset < triangular(step + 1)`.
+function stepForOffset(offset: i64) {
+  var step = (1.0 + sqrt(1.0 + 8.0 * (offset as f64))) / 2.0 as i64;
+  if (step < 1) {
+    step = 1;
+  }
+  while (triangular(step + 1) <= offset) {
+    step += 1;
+  }
+  while (triangular(step) > offset) {
+    step -= 1;
+  }
+  return step;
+}
+
+// Parameters for the Elves' anticryptographic pass password generator:
+// the starting `seed`, the 1-indexed `start` position, and password `length`.
+final class PasswordConfig {
+  seed: String;
+  start: i64;
+  length: i32;
+
+  new(this.seed, this.start, this.length) {}
+
+  // Parse the `Seed:`, `Password start:`, and `Password length:` lines.
+  static parse(input: String): PasswordConfig {
+    var seed = '';
+    var start: i64 = 0;
+    var length = 0;
+    for (let line in input.split('\n', { trim: true, omitEmpty: true })) {
+      let parts = line.split(':', { trim: true });
+      if (parts.length != 2) {
+        continue;
+      }
+      match (parts[0]) {
+        case 'Seed': seed = parts[1]
+        case 'Password start': {
+          if (let (true, value) = parseI64(parts[1])) {
+            start = value;
+          };
+        }
+        case 'Password length': {
+          if (let (true, value) = parseI32(parts[1])) {
+            length = value;
+          };
+        }
+        case _: {}
+      };
+    }
+    if (seed.utf8.length < 2) {
+      throw new Error('seed must contain at least two letters');
+    }
+    return new PasswordConfig(seed, start, length);
+  }
+
+  // Trace a 0-indexed position in the extended string back to its originating
+  // byte in `seed`. Step `n` copies indices `(n - 1)..(2 * n - 2)` in reverse
+  // to positions starting at `seedLength + triangular(n)`, so each backward
+  // hop drops the index from ~n^2/2 to < 2*n (O(log log index) hops).
+  letterByteAt(index: i64): u8 {
+    let seedBytes = this.seed.utf8;
+    let seedLength = seedBytes.length as i64;
+    var current = index;
+    while (current >= seedLength) {
+      let offset = current - seedLength;
+      let step = stepForOffset(offset);
+      let positionInStep = offset - triangular(step);
+      current = 2 * step - 2 - positionInStep;
+    }
+    return seedBytes[current as i32];
+  }
+
+  // Build the `length`-letter password starting at the 1-indexed `start`
+  // position in the extended string.
+  passwordAt(start: i64): String {
+    let builder = new StringBuilder(this.length);
+    let startIndex = start - 1;
+    for (let offset in 0..this.length) {
+      builder.appendByte(
+        this.letterByteAt(startIndex + (offset as i64)) as i32
+      );
+    }
+    return builder.toString();
+  }
+}
+
+// Part 1: What is the password starting at the 1-indexed `Password start`
+// letter with length `Password length`?
+function part1(config: PasswordConfig) {
+  return config.passwordAt(config.start);
+}
+
+// Part 2: Under the updated security protocol, add `100_000_000_000_000` to
+// `Password start`. What is the new password?
+function part2(config: PasswordConfig) {
+  return config.passwordAt(config.start + 100_000_000_000_000);
+}
+
+export async function main() {
+  let input = await readFile('input.txt');
+  let (config, parseTime) = time(() => PasswordConfig.parse(input));
+  let (part1Password, part1Time) = time(() => part1(config));
+  let (part2Password, part2Time) = time(() => part2(config));
+  console.log(
+    dedent`
+      Parse: ${parseTime}
+      Part 1: ${part1Password} (${part1Time})
+      Part 2: ${part2Password} (${part2Time})
+    `
+  );
+}
