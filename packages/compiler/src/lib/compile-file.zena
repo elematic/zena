@@ -1132,6 +1132,19 @@ export final class CompileSession {
       // (docs/design/contracts.md).
       let debugContracts = testMode || debugNames;
 
+      // A declared world compiles against its own document, with the
+      // WIT-backed packages spliced in so it can import their interfaces
+      // by name; without one, each interface's WIT is derived from the
+      // program, except for the packages' own. The text and the binary
+      // both need it.
+      let importEncoder = if (!targetEmitsComponent(target)) {
+        null
+      } else if (witPath != "") {
+        makeImportEncoder(witSource, worldName, host.packagesWit)
+      } else {
+        makeImportEncoder(null, "", host.packagesWit)
+      };
+
       if (outPath.endsWith(".wat")) {
         let watOnly = new WatGenerator(target, zirStats, optLevel);
         watOnly.wideArithmetic = wideArithmetic;
@@ -1141,6 +1154,7 @@ export final class CompileSession {
         watOnly.templates = templates;
         watOnly.templateCheck = templateCheck;
         watOnly.interner = interner;
+        watOnly.importEncoder = importEncoder;
         await writeFile(outPath, watOnly.generate(program));
         performance.end(tCodegen);
         if (progress) {
@@ -1180,15 +1194,7 @@ export final class CompileSession {
             await this.#runtimeMemoryModule(compiler, stdlibRoot, runtimeMemoryPath);
         performance.resume();
         performance.add("codegen-runtime-module", nowMs() - tRuntimeModule);
-        // A declared world compiles against its own document, with the
-        // WIT-backed packages spliced in so it can import their
-        // interfaces by name; without one, each interface's WIT is
-        // derived from the program, except for the packages' own.
-        generator.importEncoder = if (witPath != "") {
-          makeImportEncoder(witSource, worldName, host.packagesWit)
-        } else {
-          makeImportEncoder(null, "", host.packagesWit)
-        };
+        generator.importEncoder = importEncoder;
       }
       let wasmBytes = generator.generate(program).toByteArray();
       markTypes("emit");
@@ -1202,6 +1208,7 @@ export final class CompileSession {
         watGenerator.debugContracts = debugContracts;
         watGenerator.importedStringConstants = importedStringConstants;
         watGenerator.compactImports = compactImports;
+        watGenerator.importEncoder = importEncoder;
         let watString = watGenerator.generate(program);
         await writeFile(outPath + ".wat", watString);
       }

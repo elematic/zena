@@ -1,0 +1,28 @@
+/**
+ * `zena build <file> -o <out>.wat` writes the text of the module the
+ * binary build would contain, for a component as for any other target.
+ */
+
+import {suite, test} from 'zena:test';
+import {isTrue} from 'zena:assert';
+import {Scratch, ZenaCommand, described, read} from './cli-support.zena';
+
+export let tests = suite('zena build to .wat', () => {
+  test('a component that calls WIT resource methods', async (ctx) => {
+    // A resource function's import name is a component-model path,
+    // `[method]response.get-status-code`, which the interface's WIT
+    // declares, and which is not a kebab-case name (#835).
+    let scratch = await Scratch.create('build-wat');
+    try {
+      let out = scratch.at('webget.wat');
+      let built = await new ZenaCommand('.', scratch.host('cache')).run(
+          ['build', 'packages/compiler/test-files/component/webget.zena', '-o', out]);
+      isTrue(built.succeeded(), described(built));
+      let text = await read(out);
+      isTrue(text.contains('"[method]response.get-status-code"'),
+          `the method's import is not in the text:\n${text}`);
+    } finally {
+      await scratch.remove();
+    }
+  });
+});
