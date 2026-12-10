@@ -19,9 +19,10 @@
  *
  * - every constructor of the class has a body at hand. With one
  *   missing, an object may have been made in a way nothing here shows.
- *   The compiler makes a constructor for a case class, for a class that
- *   declares none, and for a subclass that declares none, and hands
- *   over no body for it (#1627), so those classes are not read;
+ *   That takes in the constructors the compiler makes: a case class's
+ *   own, the one of a class that declares none, and the one a subclass
+ *   that declares none gets from its superclass. The compiler hands
+ *   over a function for each, as for a declared one;
  * - no other function makes an object of the struct or of a struct
  *   under it, and no function whose body is not at hand returns one,
  *   as the compiler's helper for a string literal returns a `String`
@@ -47,11 +48,15 @@
  * ```
  *
  * A superclass's function is read for a subclass's object, and gives
- * two things that are not true of one: its `struct_new` stores the
- * superclass's own vtable (`VTABLE_FIELD`), and its `static requires`
- * is supposed though a subclass's constructor the compiler made is a
- * caller nothing asks (`Maker.takesStatic`). The translation leaves
- * both out.
+ * one thing that is not true of one: its `struct_new` stores the
+ * superclass's own vtable (`VTABLE_FIELD`). The translation leaves
+ * that out.
+ *
+ * A constructor's `static requires` is supposed of every object, as
+ * its unmarked `requires` is. Every caller has to prove it, and every
+ * caller is asked: a subclass's constructor calls its superclass's in
+ * a body the verifier is handed, whether the subclass declares the
+ * constructor or the compiler makes it.
  */
 
 import {HashMap, HashSet} from 'zena:collections';
@@ -88,16 +93,8 @@ export final class Maker {
   body: IrBody;
   /** The function's one `struct_new` of the class's struct. */
   allocation: i32;
-  /**
-   * Whether a `static requires` of the constructor is true of every
-   * object it had a part in making. Such a clause is every caller's to
-   * prove, and a subclass that declares no constructor gets one from
-   * the compiler that calls this one with nothing asking whether the
-   * call meets the clause (#1627). A `final` class has no subclass.
-   */
-  takesStatic: boolean;
 
-  new(this.func, this.body, this.allocation, this.takesStatic);
+  new(this.func, this.body, this.allocation);
 }
 
 /** Whether `func` is the function a constructor of a class is lowered to. */
@@ -126,11 +123,13 @@ function functionNameOf(name: String) {
  *
  * The constructors are the checker's (`ClassType.constructors`), which
  * has the ones the compiler makes too: a case class's own, and the one
- * a subclass that declares none gets from its superclass. Those are
- * lowered with no body handed to the verifier (#1627), so a class with
- * one has a constructor missing here and is not read. A class with no
- * superclass that declares no constructor has none in the checker's
- * table, and no function here either.
+ * a subclass that declares none gets from its superclass. Counting the
+ * declaration's would miss those: `Cell` in the fixture declares one
+ * constructor and has two.
+ *
+ * A class with no superclass that declares no constructor has none in
+ * the checker's table. It has the one the compiler makes, which takes
+ * no argument and is named as an unnamed constructor is.
  */
 function coversItsClass(makers: GrowableArray<Maker>): boolean {
   let type = makers[0].func.classType;
@@ -144,6 +143,10 @@ function coversItsClass(makers: GrowableArray<Maker>): boolean {
     if (!(maker.func.classType === type)) {
       return false;
     }
+  }
+  if (type.constructors.size == 0) {
+    return type.superType == null && makers.length == 1 &&
+      makers[0].func.methodName == '<constructor>';
   }
   if (makers.length != type.constructors.size) {
     return false;
@@ -190,11 +193,10 @@ function structsReturnedBy(callee: WasmFunction, into: HashSet<WasmStruct>) {
     (name == '<constructor>' || name.startsWith('<constructor>.') ||
       name.startsWith('<ctor-init>') || name.startsWith('<ctor-body>'))
   ) {
-    // A constructor the compiler made, or one of the two functions a
-    // subclass's constructor runs its superclass's through. Its class
-    // is not read (`coversItsClass`), and it runs the superclass's
-    // checks and initializers as a declared one does. What it hands
-    // back besides the object it made, it was handed.
+    // A constructor, or one of the two functions a subclass's
+    // constructor runs its superclass's through. With no body at hand
+    // its class is not read (`coversItsClass`). What it hands back
+    // besides the object it made, it was handed.
     return;
   }
   for (let type in callee.signature.returns) {
@@ -260,8 +262,7 @@ export final class Constructors {
         }
       }
       if (made != null && allocation >= 0 && body.sources != null) {
-        let type = func.classType;
-        let maker = new Maker(func, body, allocation, type != null && type.isFinal);
+        let maker = new Maker(func, body, allocation);
         if (let (true, makers) = found.get(made)) {
           makers.push(maker);
         } else {

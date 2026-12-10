@@ -778,13 +778,10 @@ export let tests = suite('zena-lang:verifier', () => {
     let verifier = await verified('constructors.zena');
     // - `sameMark`: a subclass's object has the subclass's vtable, and
     //   the superclass's constructor stores the superclass's.
-    // - `cellRow`: a case class's own constructor is the compiler's,
-    //   and its function is not at hand.
-    // - `presetN`: so is the constructor of a class that declares none.
     // - `rootIsMarked`: the one object of a case without parameters, of
     //   a class with no fields, is made without a constructor.
     var proved = '';
-    for (let name in ['sameMark', 'cellRow', 'presetN', 'rootIsMarked']) {
+    for (let name in ['sameMark', 'rootIsMarked']) {
       if (resultFor(verifier, name).verdict != Verdict.NotProved) {
         proved = `${proved} ${name}`;
       }
@@ -795,12 +792,28 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'levelRank').verdict == Verdict.Proved);
   });
 
-  test("a constructor's `static requires` is taken of a final class only", async () => {
+  test('a constructor the compiler makes is read as a declared one is', async () => {
     let verifier = await verified('constructors.zena');
-    // The constructor the compiler makes for a subclass calls the
-    // superclass's, and nothing asks whether that call meets the clause.
-    isTrue(resultFor(verifier, 'positiveN').verdict == Verdict.NotProved);
-    isTrue(resultFor(verifier, 'strictN').verdict == Verdict.Proved);
+    // A case class's own constructor, and the one of a class that
+    // declares none.
+    isTrue(resultFor(verifier, 'dotSize').verdict == Verdict.Proved, 'dotSize');
+    isTrue(resultFor(verifier, 'presetN').verdict == Verdict.Proved, 'presetN');
+    // `Cell` has the compiler's constructor and a declared one, and
+    // only the declared one stores 0.
+    isTrue(resultFor(verifier, 'cellRow').verdict == Verdict.NotProved, 'cellRow');
+  });
+
+  test("a constructor's `static requires` is true of every object, and asked at every call", async () => {
+    let verifier = await verified('constructors.zena');
+    isTrue(resultFor(verifier, 'strictN').verdict == Verdict.Proved, 'strictN');
+    // `Positive` has a subclass whose constructor the compiler makes.
+    // That constructor's call of `Positive`'s is asked about like any
+    // call, so the clause may be supposed of every `Positive`.
+    isTrue(resultFor(verifier, 'positiveN').verdict == Verdict.Proved, 'positiveN');
+    let calls = callResults(verifier, 'Forwarded.<constructor>');
+    equal(calls.length, 1);
+    isTrue(calls[0].verdict == Verdict.NotProved);
+    isTrue(calls[0].clause.text.startsWith('static requires'));
   });
 
   test("a constructor of a file that is not verified gives its class's objects nothing", async () => {
