@@ -906,6 +906,73 @@ export final class CompileSession {
   }
 
   /**
+   * Type-checks `libraries`, source files relative to the working
+   * directory, on the session's target without lowering or emitting.
+   * Returns 0, or 1 after printing the diagnostics.
+   */
+  async checkLibraries(libraries: GrowableArray<String>): Future<i32> {
+    let {time = false} = this.#options;
+    let target = this.#options.target ?? defaultTarget;
+    let compiler = this.#begin("");
+    try {
+      let compilation = await compiler.compileLibraries({libraries, target});
+      let checked = checkLibraryCompilation(compilation);
+      if (this.#printDiagnostics(checked.diagnostics)) {
+        return 1;
+      }
+      if (time) {
+        if (getEnv("ZENA_TIME_JSON") != null) {
+          printTimingJson();
+        } else {
+          printTimingReport();
+        }
+      }
+    } catch (e) {
+      if (this.#reportsInputFault(e)) {
+        return 1;
+      }
+      throw e;
+    }
+    return 0;
+  }
+
+  /**
+   * Type-checks the package `packageName`, a package of the session's
+   * workspace, on each of `targets` (`Compiler.checkPackage`), without
+   * lowering or emitting. Returns 0, or 1 after printing the diagnostics
+   * of any target that does not check.
+   */
+  async checkPackage(packageName: String, targets: GrowableArray<String>): Future<i32> {
+    let {time = false} = this.#options;
+    let compiler = this.#begin("");
+    try {
+      let checks = await compiler.checkPackage({package: packageName, targets});
+      var failed = false;
+      for (let check in checks) {
+        if (this.#printDiagnostics(check.checked.diagnostics)) {
+          failed = true;
+        }
+      }
+      if (failed) {
+        return 1;
+      }
+      if (time) {
+        if (getEnv("ZENA_TIME_JSON") != null) {
+          printTimingJson();
+        } else {
+          printTimingReport();
+        }
+      }
+    } catch (e) {
+      if (this.#reportsInputFault(e)) {
+        return 1;
+      }
+      throw e;
+    }
+    return 0;
+  }
+
+  /**
    * Checks `entry`, a source file relative to the working directory, and
    * hands `sink` the bodies of the functions its `main` and exports
    * reach, as lowering makes them, for the verifier

@@ -11,17 +11,18 @@ checkout of the Zena repository the command is `./target/release/zena`.
 
 ## Commands
 
-| Command                                  | What it does                                                                                       |
-| :--------------------------------------- | :------------------------------------------------------------------------------------------------- |
-| `zena run file.zena [args]`              | Compile, through a cache, and run. Options go before the file; what follows it goes to the program |
-| `zena build file.zena -o out.wasm`       | Compile. `-o out.wat` writes text. `-t` picks the target                                           |
-| `zena test [paths] [-f substring]`       | Run `*_test.zena` files in parallel. With no path, the package's tests                             |
-| `zena fmt -w files` / `zena fmt --check` | Format in place, or list files that are not formatted. Read its diff: see "Formatting"             |
-| `zena lint paths` / `zena lint --fix`    | Report idiom findings as `path:line:column: message [rule]`, or rewrite. `--list-rules` lists them |
-| `zena doc dir [-o api.json]`             | A package's public API as JSON                                                                     |
-| `zena pkg …`                             | `init`, `add`, `update`, `fetch`, `publish` and the rest of package management                     |
-| `zena lsp`                               | A language server on stdin and stdout                                                              |
-| `zena bench suite.json`                  | Run a benchmark suite                                                                              |
+| Command                                  | What it does                                                                                        |
+| :--------------------------------------- | :-------------------------------------------------------------------------------------------------- |
+| `zena run file.zena [args]`              | Compile, through a cache, and run. Options go before the file; what follows it goes to the program  |
+| `zena build file.zena -o out.wasm`       | Compile. `-o out.wat` writes text. `-t` picks the target                                            |
+| `zena check [paths]`                     | Type-check files or directories without emitting. With no path, the current package. `-t`, `--time` |
+| `zena test [paths] [-f substring]`       | Run `*_test.zena` files in parallel. With no path, the package's tests                              |
+| `zena fmt -w files` / `zena fmt --check` | Format in place, or list files that are not formatted. Read its diff: see "Formatting"              |
+| `zena lint paths` / `zena lint --fix`    | Report idiom findings as `path:line:column: message [rule]`, or rewrite. `--list-rules` lists them  |
+| `zena doc dir [-o api.json]`             | A package's public API as JSON                                                                      |
+| `zena pkg …`                             | `init`, `add`, `update`, `fetch`, `publish` and the rest of package management                      |
+| `zena lsp`                               | A language server on stdin and stdout                                                               |
+| `zena bench suite.json`                  | Run a benchmark suite                                                                               |
 
 Global options go before the command: `zena -g run …` names functions in
 backtraces and turns on `debug` contract clauses, and `zena -O 2 build …`
@@ -37,10 +38,11 @@ diff.
 
 ## Checking code
 
-There is no separate type-check command. `zena build file.zena -o out.wasm`
-reports every type error, as `path:line:column - Error: message`, and writes
-nothing when there are any. `zena test` compiles each test file the same
-way.
+`zena check [paths]` type-checks files or directories — or, with no paths,
+the current package — without emitting WebAssembly. It reports every type
+error as `path:line:column - Error: message` to stderr and exits 1 on error
+(0 and silent on success; pass `-v` to print a summary). `zena build` and
+`zena test` run the same type checker before emitting.
 
 Run the smallest thing that answers the question. A five-line file under
 the package with a `main` that returns or logs a value settles what a

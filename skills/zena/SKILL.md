@@ -261,9 +261,10 @@ the compiler's message for each mistake.
 ## The work loop
 
 ```sh
+zena check [paths]               # type-check files or this package without emitting
 zena run main.zena [args]        # compile and run; --dir . before the file grants files
 zena test                        # the package's tests; or: zena test path/ -f substring
-zena build main.zena -o out.wasm # also the type check; -t component | js | zena-js | core
+zena build main.zena -o out.wasm # compile; -t component | js | zena-js | core
 zena lint --fix <paths>          # idiom fixes, each one type-checked
 zena -g run main.zena            # readable stack traces, debug contracts on
 ```

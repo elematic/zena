@@ -14,6 +14,10 @@ see `src/_data/sidebar.js` for the full content plan.
 
 <!-- TODO: zena build -->
 
+## zena check
+
+<!-- TODO: zena check -->
+
 ## zena run
 
 <!-- TODO: zena run -->

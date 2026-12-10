@@ -1,0 +1,99 @@
+/**
+ * `zena check`: type-checks Zena source files or the current package
+ * without lowering or emitting WebAssembly.
+ *
+ * - `zena check <paths...>` checks the named files and directories
+ *   together, with no entry point required.
+ * - `zena check` with no paths checks the package it is run in: its
+ *   public libraries and everything they import.
+ *
+ * Diagnostics print to stderr and the command exits 1 on error, 2 on
+ * usage errors, and 0 (silent unless `--verbose`) when everything checks.
+ */
+
+import { ParsedArgs } from 'zena:args';
+import { exists } from 'zena:fs';
+import { CompileSession, defaultTarget, openCompileSession } from 'compiler/compile-file';
+import { collectZenaFiles } from 'lint/files';
+import { DiskFiles, readWorkspace } from 'package-manager/workspace';
+import { packageCacheDir } from './compile.zena';
+import {
+  Options, envSet, repoRelative, resolveUserPath, stdlibDir, userCwd, workspaceRoot,
+} from './env.zena';
+
+export async function checkCommand(args: ParsedArgs, options: Options): Future<i32> {
+  let target = args.getOption('target') ?? defaultTarget;
+  let time = args.getFlag('time');
+  let verbose = options.verbose || args.getFlag('verbose');
+  if (args.rest.length == 0) {
+    return await checkPackage(target, time, verbose);
+  }
+  let files = new GrowableArray<String>();
+  for (let argument in args.rest) {
+    let path = resolveUserPath(argument);
+    if (!(await exists(path.value))) {
+      console.error(`Error: no such path: ${argument}`);
+      return 2;
+    }
+    await collectZenaFiles(repoRelative(path), files);
+  }
+  if (files.length == 0) {
+    if (verbose) {
+      console.log('Checked 0 files');
+    }
+    return 0;
+  }
+  let session = await openSession(target, time);
+  if (session == null) {
+    return 1;
+  }
+  let code = await session.checkLibraries(files);
+  if (code == 0 && verbose) {
+    let noun = if (files.length == 1) 'file' else 'files';
+    console.log(`Checked ${i32ToString(files.length)} ${noun}`);
+  }
+  return code;
+}
+
+/**
+ * Type-checks the package the command was run in: its public libraries
+ * and everything they import.
+ */
+async function checkPackage(target: String, time: boolean, verbose: boolean): Future<i32> {
+  let workspace = await readWorkspace(workspaceRoot().value, new DiskFiles());
+  let own = workspace.packageAt(userCwd().value);
+  let bareName = own.manifest.name;
+  if (bareName == null) {
+    console.error(
+      'Error: check needs a file or directory, or to be run in a package that has a name'
+    );
+    return 2;
+  }
+  let scope = own.manifest.scope;
+  let name = if (scope == null) bareName else `${scope}:${bareName}`;
+  let session = await openSession(target, time);
+  if (session == null) {
+    return 1;
+  }
+  let targets = new GrowableArray<String>();
+  targets.push(target);
+  let code = await session.checkPackage(name, targets);
+  if (code == 0 && verbose) {
+    console.log(`Checked ${name}`);
+  }
+  return code;
+}
+
+/** A compile session on `target`, or null after the session printed why it did not open. */
+async function openSession(target: String, time: boolean): Future<CompileSession | null> {
+  return await openCompileSession({
+    entry: '',
+    outPath: '',
+    stdlibRoot: stdlibDir().value,
+    projectRoot: workspaceRoot().value,
+    packageCache: await packageCacheDir(),
+    target,
+    time,
+    warnUnnecessaryCasts: envSet('ZENA_WARN_UNNECESSARY_CASTS'),
+  });
+}

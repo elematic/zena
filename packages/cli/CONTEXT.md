@@ -10,7 +10,8 @@ the `zena` command. The design is in
 1. **The command is a Zena program: the CLI module**
    - `zena/main.zena` reads the command line (`zena:args`) and dispatches.
      Beside it: `env.zena` (what the registry told the module, shared flags),
-     `compile.zena` (compiling, and the compile cache), `run.zena`,
+     `compile.zena` (compiling, and the compile cache), `check.zena`
+     (type-checking files or the current package without emitting), `run.zena`,
      `test-run.zena`, `bench-run.zena`, which hands a suite to
      `zena:bench`'s `runSuite` with a function that compiles its `zena`
      variants, `lsp.zena`, which connects the language server

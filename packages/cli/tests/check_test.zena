@@ -1,0 +1,166 @@
+import {suite, test} from 'zena:test';
+import {equal, isFalse, isTrue} from 'zena:assert';
+import {Scratch, described, write, zenaIn} from './cli-support.zena';
+
+async function workspace(scratch: Scratch): Future<void> {
+  await write(scratch.at('ws/zena-package.json'), '{"name": "check-demo", "version": "0.1.0"}\n');
+}
+
+export let tests = suite('zena check', () => {
+  test('checks a valid library file silently and exits 0', async (ctx) => {
+    let scratch = await Scratch.create('check');
+    try {
+      await workspace(scratch);
+      await write(
+        scratch.at('ws/src/math.zena'),
+        'export function add(a: i32, b: i32): i32 {\n  return a + b;\n}\n',
+      );
+      let zena = zenaIn(scratch, 'ws');
+
+      let result = await zena.run(['check', 'src/math.zena']);
+      equal(result.exitCode, 0, described(result));
+      equal(result.stdout, '', described(result));
+      equal(result.stderr, '', described(result));
+
+      let verbose = await zena.run(['check', '--verbose', 'src/math.zena']);
+      equal(verbose.exitCode, 0, described(verbose));
+      isTrue(verbose.stdout.contains('Checked 1 file'), described(verbose));
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('reports type errors to stderr and exits 1', async (ctx) => {
+    let scratch = await Scratch.create('check');
+    try {
+      await workspace(scratch);
+      await write(
+        scratch.at('ws/src/bad.zena'),
+        "export function bad(): i32 {\n  return 'not a number';\n}\n",
+      );
+      let zena = zenaIn(scratch, 'ws');
+
+      let result = await zena.run(['check', 'src/bad.zena']);
+      equal(result.exitCode, 1, described(result));
+      isTrue(result.stderr.contains('src/bad.zena:2:'), described(result));
+      isTrue(result.stderr.contains('Error:'), described(result));
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('reports syntax errors to stderr and exits 1', async (ctx) => {
+    let scratch = await Scratch.create('check');
+    try {
+      await workspace(scratch);
+      await write(scratch.at('ws/src/syntax.zena'), 'export function broken( {\n');
+      let zena = zenaIn(scratch, 'ws');
+
+      let result = await zena.run(['check', 'src/syntax.zena']);
+      equal(result.exitCode, 1, described(result));
+      isTrue(result.stderr.contains('src/syntax.zena'), described(result));
+      isFalse(result.stdout.contains('Exception caught in CLI compiler'), described(result));
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('checks all files in a directory', async (ctx) => {
+    let scratch = await Scratch.create('check');
+    try {
+      await workspace(scratch);
+      await write(
+        scratch.at('ws/src/a.zena'),
+        'export function one(): i32 {\n  return 1;\n}\n',
+      );
+      await write(
+        scratch.at('ws/src/b.zena'),
+        "import {one} from './a.zena';\nexport function two(): i32 {\n  return one() + 1;\n}\n",
+      );
+      let zena = zenaIn(scratch, 'ws');
+
+      let ok = await zena.run(['check', '--verbose', 'src']);
+      equal(ok.exitCode, 0, described(ok));
+      isTrue(ok.stdout.contains('Checked 2 files'), described(ok));
+
+      await write(
+        scratch.at('ws/src/c.zena'),
+        "export let x: i32 = 'wrong';\n",
+      );
+      let fail = await zena.run(['check', 'src']);
+      equal(fail.exitCode, 1, described(fail));
+      isTrue(fail.stderr.contains('src/c.zena:1:'), described(fail));
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('with no paths checks the current package', async (ctx) => {
+    let scratch = await Scratch.create('check');
+    try {
+      await workspace(scratch);
+      await write(
+        scratch.at('ws/src/index.zena'),
+        'export function answer(): i32 {\n  return 42;\n}\n',
+      );
+      let zena = zenaIn(scratch, 'ws');
+
+      let ok = await zena.run(['check', '--verbose']);
+      equal(ok.exitCode, 0, described(ok));
+      isTrue(ok.stdout.contains('Checked check-demo'), described(ok));
+
+      await write(
+        scratch.at('ws/src/index.zena'),
+        "export function answer(): i32 {\n  return 'forty-two';\n}\n",
+      );
+      let fail = await zena.run(['check']);
+      equal(fail.exitCode, 1, described(fail));
+      isTrue(fail.stderr.contains('src/index.zena:2:'), described(fail));
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('exits 2 on missing path or unnamed package with no paths', async (ctx) => {
+    let scratch = await Scratch.create('check');
+    try {
+      await write(scratch.at('ws/zena-package.json'), '{}\n');
+      let zena = zenaIn(scratch, 'ws');
+
+      let missing = await zena.run(['check', 'nope.zena']);
+      equal(missing.exitCode, 2, described(missing));
+      isTrue(missing.stderr.contains('no such path: nope.zena'), described(missing));
+
+      let unnamed = await zena.run(['check']);
+      equal(unnamed.exitCode, 2, described(unnamed));
+      isTrue(
+        unnamed.stderr.contains('check needs a file or directory, or to be run in a package'),
+        described(unnamed),
+      );
+    } finally {
+      await scratch.remove();
+    }
+  });
+
+  test('supports --target and --time', async (ctx) => {
+    let scratch = await Scratch.create('check');
+    try {
+      await workspace(scratch);
+      await write(
+        scratch.at('ws/src/ok.zena'),
+        'export function id(x: i32): i32 {\n  return x;\n}\n',
+      );
+      let zena = zenaIn(scratch, 'ws');
+
+      let timed = await zena.run(['check', '--target', 'js', '--time', 'src/ok.zena']);
+      equal(timed.exitCode, 0, described(timed));
+      isTrue(timed.stdout.contains('=== Compiler Timing Report ==='), described(timed));
+
+      let badTarget = await zena.run(['check', '--target', 'bogus', 'src/ok.zena']);
+      equal(badTarget.exitCode, 1, described(badTarget));
+      isTrue(badTarget.stderr.contains("invalid target 'bogus'"), described(badTarget));
+    } finally {
+      await scratch.remove();
+    }
+  });
+});
