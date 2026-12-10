@@ -7,11 +7,11 @@ import {
   CatchClause, Expression, ExpressionStatement, FunctionExpression,
   Identifier, IfExpression, IndexExpression, IsExpression,
   LetPatternCondition, MapLiteral, MatchExpression, MemberExpression,
-  NewExpression, Node, NullLiteral, NumberLiteral, PipePlaceholder,
+  NamedTypeAnnotation, NewExpression, Node, NullLiteral, NumberLiteral, PipePlaceholder,
   PipelineExpression, PropertyAssignment, RangeExpression, RecordLiteral,
   SourceLocation, SpreadElement, StringLiteral, SuperExpression,
   TaggedTemplateExpression, TemplateLiteral, ThisExpression, ThrowExpression,
-  TryExpression, TupleLiteral, UnaryExpression, NodeLiteral, BindingExpression,
+  TryExpression, TupleLiteral, TypeAnnotation, UnaryExpression, NodeLiteral, BindingExpression,
   DecoratedExpression, getMemberPropertyName,
   hasOptionalChainStep
 } from '../ast.zena';
@@ -61,7 +61,7 @@ import {
 } from './overloads.zena';
 import { affineOwnerFieldType, mentionsParamDerived, moveDestructured, ownedResourceClasses, ownerTypeArgumentMessage, recordArgumentMove, registerPatternOwners, rejectSecondClassStorage, rejectSecondClassTypeArguments, scopedElementsExpected, scopedFieldInfo, wrapResourceInBorrow, wrapResourceInOwn } from './ownership.zena';
 import {
-  checkPattern, getTuplePatternElementTypes, narrowTypeByPattern
+  checkPattern, collectPatternInstantiations, getTuplePatternElementTypes, narrowTypeByPattern
 } from './patterns.zena';
 import { awaitedFutureValueType, extractFutureValueType, protocolPayloadType } from './protocols.zena';
 import {
@@ -991,28 +991,36 @@ function checkExpressionInner(
     wrapResourceInOwn(ctx, constructed, newExpr.loc)
   }
   case AsExpression {expression, typeAnnotation, loc}: {
-    let targetType = resolveTypeAnnotation(ctx, typeAnnotation);
-    // A cast to a reference type hands its operand a contextual type:
-    // `[] as GrowableArray<String>` has no other way to learn its element type,
-    // and without one it builds an array over an error type that codegen
-    // later has no vtable for. Casts to primitives stay uncontextual,
-    // because there the cast is a conversion and typing the operand as
-    // the target would change what is being converted — `-1 as u32`
-    // reinterprets an i32, it does not range-check a u32 literal.
-    var castContext: Type | null = null;
-    if (isReferenceType(representationOf(targetType))) {
-      castContext = targetType;
-    }
-    // A literal cast to a primitive is measured against the cast's
-    // width (see `castLiteralTarget`).
+    var targetType: Type = new ErrorType();
     var sourceType: Type = new ErrorType();
-    if (castContext == null && isContextTypedNumber(expression) && isNumericType(targetType)) {
-      let previous = ctx.castLiteralTarget;
-      ctx.setCastLiteralTarget(targetType);
+    if (bareGenericClassFor(ctx, typeAnnotation) != null) {
+      // Bare generic class (`result as Ok`, `opt as Some`): check the
+      // operand first so its type can supply the class's type arguments.
       sourceType = checkExpression(ctx, expression, null);
-      ctx.setCastLiteralTarget(previous);
+      targetType = resolveTypeTestTarget(ctx, typeAnnotation, sourceType);
     } else {
-      sourceType = checkExpression(ctx, expression, castContext);
+      targetType = resolveTypeAnnotation(ctx, typeAnnotation);
+      // A cast to a reference type hands its operand a contextual type:
+      // `[] as GrowableArray<String>` has no other way to learn its element type,
+      // and without one it builds an array over an error type that codegen
+      // later has no vtable for. Casts to primitives stay uncontextual,
+      // because there the cast is a conversion and typing the operand as
+      // the target would change what is being converted — `-1 as u32`
+      // reinterprets an i32, it does not range-check a u32 literal.
+      var castContext: Type | null = null;
+      if (isReferenceType(representationOf(targetType))) {
+        castContext = targetType;
+      }
+      // A literal cast to a primitive is measured against the cast's
+      // width (see `castLiteralTarget`).
+      if (castContext == null && isContextTypedNumber(expression) && isNumericType(targetType)) {
+        let previous = ctx.castLiteralTarget;
+        ctx.setCastLiteralTarget(targetType);
+        sourceType = checkExpression(ctx, expression, null);
+        ctx.setCastLiteralTarget(previous);
+      } else {
+        sourceType = checkExpression(ctx, expression, castContext);
+      }
     }
     noteTupleTest(ctx, sourceType, targetType);
     let isNarrowed = ctx.isExpressionNarrowed(expression);
@@ -1075,7 +1083,7 @@ function checkExpressionInner(
   }
   case IsExpression {expression, typeAnnotation, loc}: {
     let operandType = checkExpression(ctx, expression, null);
-    let targetType = resolveTypeAnnotation(ctx, typeAnnotation);
+    let targetType = resolveTypeTestTarget(ctx, typeAnnotation, operandType);
     // On closed record and tuple types the answer is the types'. A
     // nullable operand is still a null test.
     if (!isNullableType(operandType)) {
@@ -3023,4 +3031,80 @@ export function validateConditionType(ctx: CheckerContext, t: Type, expr: Expres
       expr.loc
     );
   }
+}
+
+/**
+ * The uninstantiated generic class named bare by `ann` (e.g. `Ok` in
+ * `result is Ok` or `result as Ok`), or null otherwise.
+ */
+function bareGenericClassFor(ctx: CheckerContext, ann: TypeAnnotation) {
+  if (ann is NamedTypeAnnotation && ann.typeArguments == null) {
+    let raw = ctx.resolveTypeName(ann.name);
+    if (raw is ClassType) {
+      let {typeParameters} = raw;
+      if (typeParameters != null && typeParameters.length > 0 && raw.typeArguments == null) {
+        return raw;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves the target type of `is` or `as`. When a generic class is named
+ * bare (`result is Ok`, `result as Ok`, `opt is Some`), its type arguments
+ * are inferred from `scrutineeType` via `collectPatternInstantiations`,
+ * matching class patterns (`case Ok {value}:`). Falls back to
+ * `resolveTypeAnnotation` when every parameter has a default and the
+ * scrutinee names no instantiation.
+ */
+export function resolveTypeTestTarget(
+  ctx: CheckerContext,
+  ann: TypeAnnotation,
+  scrutineeType: Type
+): Type {
+  let ct = bareGenericClassFor(ctx, ann);
+  if (ct == null) {
+    return resolveTypeAnnotation(ctx, ann);
+  }
+  let exp = unwrapAliases(scrutineeType);
+  let candidates = new Array<ClassType>();
+  collectPatternInstantiations(ct, exp, candidates);
+  if (candidates.length == 1) {
+    return candidates[0];
+  }
+  if (candidates.length == 0) {
+    let {typeParameters} = ct;
+    if (typeParameters != null) {
+      var allDefaulted = true;
+      for (let tp in typeParameters) {
+        if (tp.defaultType == null) {
+          allDefaulted = false;
+          break;
+        }
+      }
+      if (allDefaulted) {
+        return resolveTypeAnnotation(ctx, ann);
+      }
+    }
+  }
+  if (exp is ErrorType || exp is UnknownType) {
+    return new ErrorType();
+  }
+  if (candidates.length == 0) {
+    ctx.error(
+      `Cannot infer the type arguments of '${ct.name}' from '${typeToString(scrutineeType)}'. ` +
+          `Write them after the class name: '${ct.name}<...>'.`,
+      DiagnosticCode.TypeMismatch,
+      ann.loc
+    );
+  } else {
+    ctx.error(
+      `'${ct.name}' could be '${typeToString(candidates[0])}' or '${typeToString(candidates[1])}' ` +
+          `here. Write the type arguments after the class name: '${ct.name}<...>'.`,
+      DiagnosticCode.TypeMismatch,
+      ann.loc
+    );
+  }
+  return new ErrorType();
 }
