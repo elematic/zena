@@ -379,8 +379,9 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(broken.canFail);
     isTrue(broken.isFault);
     equal(exampleValue(broken, 'n'), 2147483647 as i64);
-    // One that is true, and that the verifier cannot prove: no build
-    // checks it, so that is a fault too.
+    // One that is true, and that the verifier cannot prove, with the
+    // body of `twice` read or not: no build checks it, so that is a
+    // fault too.
     let unknown = resultFor(verifier, 'twiceIsEven', 'static ensures');
     isTrue(unknown.verdict == Verdict.NotProved);
     isFalse(unknown.canFail);
@@ -451,9 +452,13 @@ export let tests = suite('zena-lang:verifier', () => {
     // A recursive call is known by the function's own clauses.
     isTrue(resultFor(verifier, 'countDown').verdict == Verdict.Proved);
     // A `debug ensures` is proved in its own function, and a caller is
-    // not told.
+    // not told: the caller's clause is proved from the body of `noted`,
+    // which a proof by the callee's clause would not have read.
     isTrue(resultFor(verifier, 'noted', 'debug ensures').verdict == Verdict.Proved);
-    isTrue(resultFor(verifier, 'relyingOnDebug').verdict == Verdict.NotProved);
+    let relying = resultFor(verifier, 'relyingOnDebug');
+    isTrue(relying.verdict == Verdict.Proved);
+    equal(relying.bodiesRead.length, 1);
+    equal(relying.bodiesRead[0], 'noted');
   });
 
   test("a callee's precondition is asked about at each call", async () => {
@@ -499,11 +504,12 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(unproved[0].isFault);
   });
 
-  test('a call is known by nothing when the callee has no clause', async () => {
+  test("a call whose callee has no clause is known by the callee's body", async () => {
     let verifier = await verified('ensures.zena');
     let result = resultFor(verifier, 'twiceIsEven');
-    isTrue(result.verdict == Verdict.NotProved);
-    isFalse(result.isExact);
+    isTrue(result.verdict == Verdict.Proved);
+    equal(result.bodiesRead.length, 1);
+    equal(result.bodiesRead[0], 'twice');
   });
 
   test('a field holds what was last written to it', async () => {
@@ -572,12 +578,20 @@ export let tests = suite('zena-lang:verifier', () => {
 
   test('a field read after a write or a call is not shown as the state at the call', async () => {
     let verifier = await verified('fields.zena');
-    // `oneMoved` reads `other.count` after `increment` may have written
+    // `oneFilled` reads `other.count` after `fill` may have written
     // it: what it holds then is not what the function was called with.
+    let filled = resultFor(verifier, 'oneFilled');
+    isTrue(filled.verdict == Verdict.NotProved);
+    isFalse(filled.restsOnCallState);
+    isTrue(filled.describe().contains('what a call returns or writes'));
+    // `oneMoved` reads it after `increment`, whose body is read. The
+    // failure then rests on the state at the call, and the count shown
+    // is the one at the call, 2, and not the 3 read after it.
     let moved = resultFor(verifier, 'oneMoved');
     isTrue(moved.verdict == Verdict.NotProved);
-    isFalse(moved.restsOnCallState);
-    isTrue(moved.describe().contains('what a call returns or writes'));
+    isTrue(moved.restsOnCallState);
+    equal(valueIn(moved.atCall, 'other.count'), exampleValue(moved, 'result') - (1 as i64));
+    isTrue(moved.describe().contains('counter and other the same object'));
   });
 
   test('a write through one reference may be seen through another', async () => {
@@ -712,6 +726,162 @@ export let tests = suite('zena-lang:verifier', () => {
     let verifier = await verified('fields.zena');
     isTrue(resultFor(verifier, 'lastDoubled', 'invariant').verdict == Verdict.Proved);
     isTrue(resultFor(verifier, 'lastDoubled').verdict == Verdict.Proved);
+  });
+
+  test("a function's body is read for a clause its clauses do not prove", async () => {
+    let verifier = await verified('bodies.zena');
+    for (let skipped in verifier.skipped) {
+      throw new Error(`${skipped.functionName} was not read: ${skipped.reason}`);
+    }
+    let double = resultFor(verifier, 'doubleOfThree');
+    equal(
+      double.describe(),
+      "doubleOfThree: 'ensures (result == 6)' is proved. The proof read the body of 'double'.",
+    );
+    // A false clause is a certain failure once the body is read.
+    let wrong = resultFor(verifier, 'doubleWrong');
+    isTrue(wrong.canFail);
+    equal(wrong.bodiesRead.length, 1);
+    // What the callee ensures is enough: its body is not read.
+    let smaller = resultFor(verifier, 'halfIsSmaller');
+    isTrue(smaller.verdict == Verdict.Proved);
+    equal(smaller.bodiesRead.length, 0);
+    // A callee with an `ensures` is read all the same when the clause
+    // needs more than it says.
+    let six = resultFor(verifier, 'halfOfSix');
+    isTrue(six.verdict == Verdict.Proved);
+    equal(six.bodiesRead.length, 1);
+    equal(six.bodiesRead[0], 'half');
+    // Only the call whose result the clause uses.
+    let second = resultFor(verifier, 'secondCall');
+    isTrue(second.verdict == Verdict.Proved);
+    equal(second.bodiesRead.length, 1);
+    equal(second.bodiesRead[0], 'double');
+    // A generic function, at the type argument of the call.
+    isTrue(resultFor(verifier, 'secondOfPair').verdict == Verdict.Proved);
+  });
+
+  test("a method's or a getter's body is read as a function's is", async () => {
+    let verifier = await verified('bodies.zena');
+    let area = resultFor(verifier, 'area');
+    isTrue(area.verdict == Verdict.Proved);
+    equal(area.bodiesRead.length, 1);
+    // The body of `add` says what it leaves in the field, and both
+    // calls are of one function.
+    let twice = resultFor(verifier, 'addTwice');
+    isTrue(twice.verdict == Verdict.Proved);
+    equal(twice.bodiesRead.length, 1);
+    equal(twice.bodiesRead[0], 'Tally.add');
+    // A module variable the body assigns.
+    isTrue(resultFor(verifier, 'totalAfter').verdict == Verdict.Proved);
+  });
+
+  test('a clause depends on a call whose result its own condition uses', async () => {
+    let verifier = await verified('bodies.zena');
+    // The callee's `requires` and `ensures` are one formula. That the
+    // formula is also what the call ensures does not hide the use.
+    let calls = callResults(verifier, 'madeThenKept');
+    equal(calls.length, 1);
+    isTrue(calls[0].verdict == Verdict.Proved);
+    equal(calls[0].bodiesRead.length, 1);
+    equal(calls[0].bodiesRead[0], 'Tally.<constructor>');
+    // The same where the formula is one side of an `&&` in the
+    // condition.
+    let when = callResults(verifier, 'madeThenKeptWhen');
+    equal(when.length, 1);
+    isTrue(when[0].verdict == Verdict.Proved, when[0].describe());
+    equal(when[0].bodiesRead[0], 'Tally.<constructor>');
+  });
+
+  test('a call whose body is read is followed as if it returns', async () => {
+    let verifier = await verified('bodies.zena');
+    // The body of `fillTo` has a loop, and nothing says the loop ends.
+    // The failure after the call is certain all the same, as it is when
+    // `fillTo` is known by its `ensures` alone.
+    let wrong = resultFor(verifier, 'filledWrong');
+    isTrue(wrong.canFail);
+    isTrue(wrong.bodiesRead.contains('fillTo'));
+  });
+
+  test('a clause that calls a function gets no second question at a call', async () => {
+    let verifier = await verified('bodies.zena');
+    // What `takesSmall` requires is `isSmall(n)`, which is not known
+    // whatever is read for `double(2)`, the argument.
+    let calls = callResults(verifier, 'smallDouble');
+    equal(calls.length, 1);
+    isTrue(calls[0].verdict == Verdict.NotProved);
+    isFalse(calls[0].canFail);
+    equal(calls[0].bodiesRead.length, 0);
+    // A call in a clause of the function being verified is one of that
+    // function's own calls, and its body is read.
+    let own = resultFor(verifier, 'smallFour');
+    isTrue(own.verdict == Verdict.Proved);
+    isTrue(own.bodiesRead.contains('isSmall'));
+  });
+
+  test("a body that is read does not hide what the callee's write bound says", async () => {
+    let verifier = await verified('bodies.zena');
+    // The loop of `fillTo` assigns the field of the object it is handed.
+    let kept = resultFor(verifier, 'otherKept');
+    isTrue(kept.verdict == Verdict.Proved);
+    isTrue(kept.bodiesRead.contains('fillTo'));
+    // The loop of `tallied` assigns the field of objects it made.
+    let keptToo = resultFor(verifier, 'otherKeptToo');
+    isTrue(keptToo.verdict == Verdict.Proved);
+    isTrue(keptToo.bodiesRead.contains('tallied'));
+  });
+
+  test('a body that is read says when the call returns, and what it made', async () => {
+    let verifier = await verified('bodies.zena');
+    // `checked` throws for a negative argument.
+    isTrue(resultFor(verifier, 'afterChecked').verdict == Verdict.Proved);
+    // An object the body made is none of the caller's.
+    isTrue(resultFor(verifier, 'madeIsAnother').verdict == Verdict.Proved);
+    // A call inside a loop of the caller.
+    isTrue(resultFor(verifier, 'lastDouble', 'invariant').verdict == Verdict.Proved);
+  });
+
+  test('a call, a loop and an `async` function limit what a body that is read says', async () => {
+    let verifier = await verified('bodies.zena');
+    // The path that returns without a call of its own.
+    isTrue(resultFor(verifier, 'countDownFromZero').verdict == Verdict.Proved);
+    // A call inside the body is known by its clauses. These clauses
+    // are true, and are not proved.
+    var wrongly = '';
+    let limited = ['countDownFromTwo', 'madeCount', 'quadrupleOfThree', 'sumToTwo', 'sameFuture'];
+    for (let name in limited) {
+      let result = resultFor(verifier, name);
+      if (result.verdict != Verdict.NotProved || result.canFail) {
+        wrongly = `${wrongly} ${name}`;
+      }
+    }
+    equalText(wrongly, '');
+  });
+
+  test('a failure that uses no value a call gave reads no body (#1674)', async () => {
+    let verifier = await verified('bodies.zena');
+    // The clause is true: for the `n` of the report, `mustBePositive`
+    // throws. This test records the wrong report until #1674 is fixed.
+    let result = resultFor(verifier, 'afterMust');
+    isTrue(result.verdict == Verdict.NotProved && result.isExact, result.describe());
+    equal(result.bodiesRead.length, 0);
+    isTrue(exampleValue(result, 'n') <= 0, result.describe());
+    // With an `ensures` on the callee the clause is proved, and no
+    // body is read.
+    let said = resultFor(verifier, 'afterPositive');
+    isTrue(said.verdict == Verdict.Proved, said.describe());
+    equal(said.bodiesRead.length, 0);
+  });
+
+  test('the body of a function of a file that is not verified is not read', async () => {
+    let both = await verified('constructors-client.zena');
+    isTrue(resultFor(both, 'twiceOfThree').verdict == Verdict.Proved);
+    isTrue(resultFor(both, 'thriceOfThree').verdict == Verdict.Proved);
+    let alone = await verify(
+      'constructors-client.zena', (path) => path.endsWith('constructors-client.zena')
+    );
+    isTrue(resultFor(alone, 'twiceOfThree').verdict == Verdict.NotProved, 'twiceOfThree');
+    isTrue(resultFor(alone, 'thriceOfThree').verdict == Verdict.Proved, 'thriceOfThree');
   });
 
   test("a decorated field's read is its getter's result", async () => {
@@ -1163,10 +1333,17 @@ export let tests = suite('zena-lang:verifier', () => {
   });
 
   test('a call that may write the elements forgets what a new array was made with', async () => {
-    // True, and not proved: which elements the callee writes is not
-    // kept.
+    // True, and not proved by the callee's bound: which elements the
+    // callee writes is not kept. The body of `setFirst` says which.
     let verifier = await verified('arrays.zena');
-    isTrue(resultFor(verifier, 'filledThenACall').verdict == Verdict.NotProved);
+    let afterCall = resultFor(verifier, 'filledThenACall');
+    isTrue(afterCall.verdict == Verdict.Proved);
+    // The test verifies the standard library's files too, so the
+    // constructor of `FixedArray` is read as well.
+    isTrue(afterCall.bodiesRead.contains('setFirst'));
+    // The body of `setEach` writes the elements in a loop, and says no
+    // more than its bound.
+    isTrue(resultFor(verifier, 'filledThenALoop').verdict == Verdict.NotProved);
   });
 
   test("a class's rules of use, written as clauses, are checked at each call", async () => {

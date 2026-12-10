@@ -337,9 +337,9 @@ may read the callee's body, as the next section says.
 ### Reading a callee's body
 
 This section is built in part. The verifier reads a callee's body for
-one kind of call, a `new` of a class of the package being verified,
-and one level deep. "Constructors" below says what that covers. For
-every other call, and for the second level, the section is a design.
+the calls that can run only one function, one level deep. "What is
+built, and what it costs" below says which of those calls it reads
+and which it does not. For the second level the section is a design.
 
 In this section a _question_ is one request to the solver about one
 clause: can the clause fail? A clause is _proved_ when the solver
@@ -402,7 +402,8 @@ the bodies say, and no body is read for it.
 For a clause that is not proved, the verifier asks a second question,
 and in it reads the bodies of the calls that the question depends on.
 A question depends on a call when its formulas mention the call's
-result, or a field or module variable that the call may write. The
+result, or a field, module variable or array element that the call
+may write. The
 verifier already knows what each function may write
 ([What a call may write](#what-a-call-may-write)). Reading the body of
 any other call would change no formula of the question. Reading one
@@ -427,22 +428,59 @@ the call:
 Without this exception, every clause of a function that makes ten
 objects would read ten constructors.
 
+So when the verifier looks for the calls a question depends on, it
+does not search inside these formulas. It passes over them for every
+call whose body may be read, whichever call it is looking for, and
+only in the place where the formula is supposed after its call. The
+same formula can also be the condition that a question asks about,
+and there the verifier does search inside it.
+Suppose `keeps(tally)` has `requires (tally.count == 5)` and
+`ensures (tally.count == 5)`, and assigns no field. Then `tally.count`
+is one value before and after the call, and the verifier keeps one
+copy of each formula, so the two conditions are one formula. At
+`keeps(new Tally(5))` the question about the `requires` asks whether
+that formula can be false. The formula reads `count` of the object
+that the `new` made, and the first question does not know what that
+object holds. So the question depends on the `new`, and the second
+question reads the constructor.
+
 A call that may write many fields is one that many questions depend
 on. Reading only the bodies that a question depends on saves the
 least for such calls.
 
-The verifier asks no second question in three cases:
+The verifier asks no second question in four cases:
 
 - The question depends on no call whose body may be read.
 - The failure is certain. When a clause can fail, the solver's answer
   has values for the arguments of the function being verified. The
   failure is certain when, with those arguments, the clause fails
   whatever the calls return (`packages/verifier/CONTEXT.md`, "When a
-  failure is a real one"). No body can change that.
+  failure is a real one"). Whatever value a body shows a call to
+  return, the clause still fails. A body can show one other thing,
+  which this rule misses: that a call before the clause does not
+  return for those arguments, so that no run with them gets to the
+  clause. Suppose `mustBePositive(n)` throws unless `n > 0`, and has
+  no clause. A function that calls it and then returns `n` can have
+  `ensures (result > 0)`. The verifier reports that clause as failing
+  for a negative `n`, which is wrong (#1674).
 - The solver reached its limit on the first question, and gave no
   answer. A later question has the first one's formulas and more, and
   the verifier does not spend the limit again on a clause the solver
   could not settle.
+- The clause is a callee's `requires`, and its condition contains a
+  call, as in `function takesSmall(n: i32) requires (isSmall(n))`, or
+  another operation that the verifier has no formula for. Until
+  [Pure functions in conditions](#pure-functions-in-conditions) is
+  built, the verifier does not know what a call inside a callee's
+  clause returns. At `takesSmall(double(2))` the body of `double` says
+  that the argument is 4, and `isSmall(4)` is still an unknown value.
+  So the body of `double` is not read for this clause. "What is
+  built, and what it costs" below has how many clauses of two packages
+  are of this kind.
+
+  A clause of the function being verified is not of this kind. The
+  call in `ensures (isSmall(result))` is one of that function's own
+  calls, and the body of `isSmall` is read for it as for any other.
 
 **What reading a body gives.** The verifier turns the callee's body
 into formulas as it does the body of the function being verified, with
@@ -462,6 +500,13 @@ the call's arguments in place of the parameters. Then:
   follow a loop turn by turn. So a function that computes its result
   in a loop still needs an `ensures` to tell its callers about the
   result;
+- what the callee may write still says which objects it left alone
+  ([What a call may write](#what-a-call-may-write)). Past a loop that
+  assigns a field, the verifier knows nothing of that field, of any
+  object. Suppose `fillTo(tally, 10)` assigns `tally.count` in a
+  loop, and assigns `count` of no other object. Then the `count` of
+  another object is what it was before the call, whether the body of
+  `fillTo` is read or not;
 - a call inside the body is known by its clauses, as under
   [Calls](#calls);
 - a clause inside the body is not asked about again. The callee's
@@ -475,6 +520,23 @@ What the verifier learns from a body is true if the call returns. A
 call that never returns is no fault of the caller's clause, which
 says what is true when the caller returns
 ([Termination](#termination)).
+
+The verifier follows a call as if it returns, and it does so whether
+or not it reads the call's body. After `fillTo(tally, 10)`, which
+ensures `tally.count == 10`, a clause that says `tally.count == 5`
+fails in every run in which `fillTo` returned. The verifier reports
+that failure as certain. The body of `fillTo` has a loop, and nothing
+in the body says that the loop ends. So with the body read, whether
+the call returns depends on something the verifier does not know. That
+does not make the failure less certain: "certain" means that the
+clause fails in every run in which the calls before it returned.
+
+What a body that is read can show is that, for the arguments of a
+report, there is no such run. `mustBePositive(n)` above does not
+return for a negative `n`, whatever else is unknown. A failure for
+those arguments is then no failure, and with the body read the
+verifier reports none: its question is about the runs in which the
+body returned, and for a negative `n` there are none.
 
 **The callee's clauses stay.** The callee's `ensures` clauses are
 supposed in the first question and in every later one. Reading the
@@ -516,13 +578,15 @@ function then have the fact without reading further.
 1. No body is read for a clause that the callees' clauses prove.
 2. Only the bodies of the calls that the question depends on are
    read.
-3. The number of levels is fixed.
-4. A loop in a body that is read is not followed turn by turn.
-5. Each question has the solver's limit, as today
+3. No body is read for a callee's `requires` whose condition contains
+   a call.
+4. The number of levels is fixed.
+5. A loop in a body that is read is not followed turn by turn.
+6. Each question has the solver's limit, as today
    ([Cost, the cache and parallel proofs](#cost-the-cache-and-parallel-proofs)).
    When a question reaches that limit, the verifier asks no further
    question about the clause.
-6. Only bodies of the package being verified are read.
+7. Only bodies of the package being verified are read.
 
 The number of levels is a count, and the solver's limit is a count of
 steps in its search. Neither is a time. So a clause is proved on a slow machine exactly
@@ -535,8 +599,8 @@ nor `debug`. The program checks an unmarked clause when it runs, so an
 unmarked clause that is not proved is no fault. Whether such a clause
 should get the second and third question is open
 ([Open questions](#open-questions), "Reading a callee's body").
-"Constructors" below has the cost measured for the part that is
-built.
+"What is built, and what it costs" below has the cost measured for
+the part that is built.
 
 **Why the verifier does not read every body in the first question.**
 
@@ -567,9 +631,57 @@ package, where the person who edits `double` is the person who runs
 `zena verify` and sees the report, and where `--verbose` shows which
 bodies each proof read.
 
+**What is built, and what it costs.** The first level is built, for
+the calls that "Which calls" above allows
+(`packages/verifier/CONTEXT.md`, "How a callee's body is read"). The
+second level is not built.
+
+Of those calls, two kinds are not read: a call of an `async` function
+and a call of a generator. Such a call returns a `Future` or an
+iterator before the statements of the body run. So the value that the
+body returns is not the value of the call.
+
+A clause gets its second question whatever its marker: `static`,
+`debug` or none. Whether an unmarked clause should get one is still
+open
+([Open questions](#open-questions), "Reading a callee's body").
+
+In `packages/smt` the first questions leave 199 of 205 clauses not
+proved. 172 of the 199 depend on a call whose body may be read. 147 of
+the 172 are a callee's `requires` whose condition calls a function,
+such as `requires (this.sort(term).isBitVector)`, and get no second
+question. The other 25 get one. In `packages/verifier` the first
+questions leave 262 of 278 clauses not proved, and 183 of the 262
+depend on a call whose body may be read. 174 of the 183 are a
+`requires` of that kind, and 9 get a second question. The second
+questions take about 30% as long as the first questions in
+`packages/smt`, and about 12% as long in `packages/verifier`. Without
+the rule for a `requires` whose condition calls a function, all 172
+and all 183 got a second question, and those took between 1.3 and 2
+times as long as the first questions.
+
+No clause of the two packages is proved by a second question. Their
+clauses need more than the first level gives. One example is in the
+verifier's own source:
+
+```zena
+let width = termWidth(type);
+if (width == 0) {
+  continue;
+}
+// ...
+let variable = this.#unknown(name, Sort.bitVector(width), block);
+```
+
+`Sort.bitVector` requires `width >= 1 && width <= MAX_WIDTH`. The
+body of `termWidth` returns the result of `integerWidth(type)`, a call
+inside it, so reading the body of `termWidth` says nothing about the
+number. The body of `integerWidth` says that the number is 32, 64 or
+0, and the `continue` leaves 32 or 64, which the clause allows.
+Reading the body of `integerWidth` is the second level.
+
 **Constructors.** `new Counter(3)` is a call that can run one function
-only, so everything above applies to it. This is the part that is
-built (`packages/verifier/CONTEXT.md`, "How a callee's body is read").
+only, so everything above applies to it.
 
 The compiler lowers a constructor to one function. The function
 checks the constructor's `requires` clauses, computes what the
@@ -589,25 +701,6 @@ the statements of its body, and the subclass's function calls them.
 Those calls are one level further down. Until the second level is
 built, the verifier knows them by their clauses and by what they may
 write ([What a call may write](#what-a-call-may-write)).
-
-A clause gets its second question whatever its marker: `static`,
-`debug` or none. Whether an unmarked clause should get one is still
-open
-([Open questions](#open-questions), "Reading a callee's body").
-
-The cost so far is small, because few clauses depend on a `new` of a
-class of their own package. In `packages/smt` the first questions
-leave 197 of 205 clauses not proved. Almost all of the 197 are a
-callee's `requires` that calls a method, such as
-`requires (this.sort(term).isBitVector)`, and the verifier does not
-know what a call inside a clause returns. 12 of the 197 get a second
-question, and the second questions take 4% of the time `zena verify`
-takes on the package. In `packages/verifier` the first questions
-leave 253 of 270 clauses not proved. 3 of the 253 get a second
-question, and those take 2% of the time. None of the 15 is proved by
-it. Reading every call
-that can run only one function will make more clauses depend on a call
-that may be read, so these numbers say little about the whole design.
 
 **What other verifiers do.**
 
@@ -1493,8 +1586,7 @@ calls them _derived facts_. There are two kinds:
 - **From how one function is written, about one call of it.**
   `function double(n: i32): i32 { return n + n; }` has no `ensures`.
   A verifier that reads the function's body knows that `double(3)` is
-  6 ([Reading a callee's body](#reading-a-callees-body), which is
-  designed and not built for a function like `double`). A constructor
+  6 ([Reading a callee's body](#reading-a-callees-body)). A constructor
   is a function too, and its result is the new object. After
   `new Counter(3)`, a verifier that reads the constructor
   `new(count: i32) : count = count` knows that this object's `count`
@@ -2022,8 +2114,7 @@ rules were considered:
   method modifies, say) would keep most facts.
 - **Reading a callee's body.** Three things in
   [Reading a callee's body](#reading-a-callees-body) wait for
-  measurements on real packages, once more of it is built than the
-  first level for constructors:
+  measurements on real packages, once the second level is built:
   - **The number of levels.** Two is the first guess. `make(3)` in
     that section needs two. It would need three if `Counter` had a
     superclass whose constructor stored `count`.
@@ -2357,8 +2448,8 @@ rules were considered:
 11. Model fields and `Sequence`, and with them the clauses of the
     standard collections; bounded quantifiers over arrays.
 12. Reading a callee's body for a clause that is not proved without
-    it: constructors first, at one level, which is built; then every
-    call that can run only one function, and the second level.
+    it: every call that can run only one function, at one level,
+    which is built; then the second level.
 
 Steps 1 and 2 need nothing from the compiler. Steps 3 and 9 depend on
 work in the compiler's lowering.

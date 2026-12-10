@@ -1,0 +1,391 @@
+// Calls whose callee's body is read, verified by test/verify_test.zena.
+// docs/design/verifier.md, "Reading a callee's body", is the design.
+
+function double(n: i32): i32 {
+  return n + n;
+}
+
+// `double` has no `ensures`. Its body says the result is 6.
+export function doubleOfThree(): i32
+  ensures (result == 6)
+{
+  return double(3);
+}
+
+// False, and certain once the body is read.
+export function doubleWrong(): i32
+  ensures (result == 7)
+{
+  return double(3);
+}
+
+function half(n: i32)
+  requires (n >= 0)
+  ensures (result >= 0 && result <= n)
+{
+  return n >> 1;
+}
+
+// Proved by what `half` ensures, so the body of `half` is not read.
+export function halfIsSmaller(n: i32): i32
+  requires (n >= 0)
+  ensures (result <= n)
+{
+  return half(n);
+}
+
+// A clause on a function does not hide the function's body: what
+// `half` ensures does not say that half of 6 is 3.
+export function halfOfSix(): i32
+  ensures (result == 3)
+{
+  return half(6);
+}
+
+// Two calls, and the clause uses the result of the second alone.
+export function secondCall(): i32
+  ensures (result == 4)
+{
+  let unused = half(100);
+  return double(2);
+}
+
+final class Grid {
+  rows: i32;
+  columns: i32;
+
+  new(this.rows, this.columns);
+
+  // A getter with no `ensures`.
+  size: i32 {
+    get {
+      return this.rows * this.columns;
+    }
+  }
+}
+
+// The getter's body is the clause's own expression.
+export function area(grid: Grid): i32
+  ensures (result == grid.rows * grid.columns)
+{
+  return grid.size;
+}
+
+final class Tally {
+  var count: i32;
+
+  new(this.count);
+
+  add(n: i32): void {
+    this.count = this.count + n;
+  }
+}
+
+// `add` has no `ensures`. Its body says what it leaves in `count`.
+export function addTwice(tally: Tally): void
+  requires (tally.count == 0)
+  ensures (tally.count == 5)
+{
+  tally.add(2);
+  tally.add(3);
+}
+
+function keeps(tally: Tally): i32
+  requires (tally.count == 5)
+  ensures (tally.count == 5)
+{
+  return tally.count;
+}
+
+// What `keeps` requires is the condition that it ensures, and `keeps`
+// writes nothing, so the two are one formula. The question about the
+// `requires` at the call still uses the new object, and the
+// constructor's function is read for it.
+export function madeThenKept(): i32 {
+  return keeps(new Tally(5));
+}
+
+function keepsWhen(tally: Tally, wanted: boolean): i32
+  requires (wanted && tally.count == 5)
+  ensures (tally.count == 5)
+{
+  return tally.count;
+}
+
+// As `madeThenKept`, where the formula that the callee ensures is one
+// side of the `&&` in what it requires.
+export function madeThenKeptWhen(wanted: boolean): i32
+  requires (wanted)
+{
+  return keepsWhen(new Tally(5), wanted);
+}
+
+function fillTo(tally: Tally, limit: i32): void
+  requires (tally.count <= limit)
+  ensures (tally.count == limit)
+{
+  while (tally.count < limit) invariant (tally.count <= limit) {
+    tally.count += 1;
+  }
+}
+
+// False: the count is 10 once `fillTo` has returned. The proof needs the
+// constructor's function, for what `fillTo` requires, and the question
+// then reads the body of `fillTo` too. Whether the loop in that body
+// ends is not known. A call is followed as if it returns, whether its
+// body is read or not, so the failure is still a certain one.
+export function filledWrong(): i32
+  ensures (result == 5)
+{
+  let tally = new Tally(0);
+  fillTo(tally, 10);
+  return tally.count;
+}
+
+// The loop in `fillTo` assigns `count`, and after a loop the verifier
+// knows nothing of a field the loop assigns, of any object. `fillTo`
+// assigns it only of the object it is handed, which its write bound
+// says. So the count of another object is what it was, as it is when
+// the body of `fillTo` is not read.
+export function otherKept(): i32
+  ensures (result == 1)
+{
+  let filled = new Tally(0);
+  let other = new Tally(1);
+  fillTo(filled, 10);
+  return other.count;
+}
+
+function tallied(turns: i32): i32 {
+  var sum = 0;
+  for (var turn = 0; turn < turns; turn += 1) {
+    let tally = new Tally(turn);
+    tally.add(1);
+    sum += tally.count;
+  }
+  return sum;
+}
+
+// The loop in `tallied` assigns `count` only of objects it made, so no
+// object the caller has is written.
+export function otherKeptToo(): i32
+  ensures (result == 1)
+{
+  let other = new Tally(1);
+  if (tallied(2) < 0) {
+    return 1;
+  }
+  return other.count;
+}
+
+function isSmall(n: i32): boolean {
+  return n < 10;
+}
+
+function takesSmall(n: i32): i32
+  requires (isSmall(n))
+{
+  return n;
+}
+
+// Not proved, though it is true. The condition `takesSmall` requires
+// calls `isSmall`, and a call inside a clause is a value the verifier
+// does not know, whatever body it reads for the calls written in this
+// function. So the clause gets no second question, and the body of
+// `double` is not read for it.
+export function smallDouble(): i32 {
+  return takesSmall(double(2));
+}
+
+// A call in a clause of the function being verified is a call written
+// in that function, so the body of `isSmall` is read for it.
+export function smallFour(): i32
+  ensures (isSmall(result))
+{
+  return 4;
+}
+
+var total = 0;
+
+function addToTotal(n: i32): void {
+  total = total + n;
+}
+
+// The body of `addToTotal` says what it leaves in the module variable.
+export function totalAfter(): i32
+  ensures (result == 4)
+{
+  total = 1;
+  addToTotal(3);
+  return total;
+}
+
+function checked(n: i32): i32 {
+  if (n < 0) {
+    throw new Error('negative');
+  }
+  return n;
+}
+
+// `checked` returns only for an argument that is not negative.
+export function afterChecked(n: i32): i32
+  ensures (result >= 0)
+{
+  return checked(n);
+}
+
+function mustBePositive(n: i32): void {
+  if (n <= 0) {
+    throw new Error('not positive');
+  }
+}
+
+// True, and reported as failing for a negative `n`, which is wrong
+// (#1674). `mustBePositive` returns nothing and writes nothing, so the
+// failure uses no value that a call gave. The verifier calls such a
+// failure certain and asks no second question about it. So it never
+// reads the body, which says that the call returns only for a positive
+// `n`. `afterChecked` is proved because its callee returns the number.
+export function afterMust(n: i32): i32
+  ensures (result > 0)
+{
+  mustBePositive(n);
+  return n;
+}
+
+function positiveOrThrow(n: i32): void
+  ensures (n > 0)
+{
+  if (n <= 0) {
+    throw new Error('not positive');
+  }
+}
+
+// Proved by what the callee ensures: with an `ensures`, a callee that
+// returns nothing still tells its caller for which `n` it returned.
+export function afterPositive(n: i32): i32
+  ensures (result > 0)
+{
+  positiveOrThrow(n);
+  return n;
+}
+
+function makeTally(count: i32): Tally {
+  return new Tally(count);
+}
+
+// The object `makeTally` returns was made during the call, so it is
+// none of the objects this function had before.
+export function madeIsAnother(other: Tally): i32
+  ensures (result == 0)
+{
+  let made = makeTally(1);
+  return if (made === other) 1 else 0;
+}
+
+// True, and not proved yet: the `new` is a call inside the body of
+// `makeTally`, which is one level further down than the verifier
+// reads.
+export function madeCount(): i32
+  ensures (result == 1)
+{
+  return makeTally(1).count;
+}
+
+function quadruple(n: i32): i32 {
+  return double(double(n));
+}
+
+// True, and not proved yet: the calls of `double` are inside the body
+// of `quadruple`.
+export function quadrupleOfThree(): i32
+  ensures (result == 12)
+{
+  return quadruple(3);
+}
+
+function countDown(n: i32): i32 {
+  if (n <= 0) {
+    return 0;
+  }
+  return countDown(n - 1);
+}
+
+// The body of `countDown` returns 0 for 0 without calling itself.
+export function countDownFromZero(): i32
+  ensures (result == 0)
+{
+  return countDown(0);
+}
+
+// True, and not proved: for 2 the body calls itself, and that call is
+// known by its clauses, of which there are none.
+export function countDownFromTwo(): i32
+  ensures (result == 0)
+{
+  return countDown(2);
+}
+
+function sumTo(n: i32): i32 {
+  var sum = 0;
+  for (var i = 1; i <= n; i += 1) {
+    sum += i;
+  }
+  return sum;
+}
+
+// True, and not proved: a loop in a body that is read is known by its
+// invariants, and this one has none.
+export function sumToTwo(): i32
+  ensures (result == 3)
+{
+  return sumTo(2);
+}
+
+// A call that is read, inside a loop.
+export function lastDouble(turns: i32): i32
+  ensures (result == 6)
+{
+  var last = double(3);
+  for (var turn = 0; turn < turns; turn += 1) invariant (last == 6) {
+    last = double(3);
+  }
+  return last;
+}
+
+function second<T>(first: T, n: i32): i32 {
+  return n;
+}
+
+// A generic function has a body for each type argument.
+export function secondOfPair(): i32
+  ensures (result == 3)
+{
+  return second<boolean>(true, 3);
+}
+
+async function three(): Future<i32> {
+  return 3;
+}
+
+// False: each call of an `async` function returns its own `Future`.
+// The function's body returns the value the `Future` will hold, and
+// not what the call returns, so it is not read.
+export function sameFuture(): i32
+  ensures (result == 1)
+{
+  let a = three();
+  let b = three();
+  return if (a === b) 1 else 0;
+}
+
+export function main(): i32 {
+  let grid = new Grid(3, 4);
+  let tally = new Tally(0);
+  addTwice(tally);
+  return doubleOfThree() + doubleWrong() + halfIsSmaller(4) + halfOfSix() + secondCall() +
+    area(grid) + totalAfter() + afterChecked(1) + madeIsAnother(tally) + madeCount() +
+    countDownFromZero() + countDownFromTwo() + sumToTwo() + lastDouble(2) + secondOfPair() +
+    sameFuture() + madeThenKept() + filledWrong() + otherKept() + otherKeptToo() + smallDouble() +
+    quadrupleOfThree() + afterMust(1) + smallFour() + afterPositive(1) + madeThenKeptWhen(true);
+}

@@ -126,7 +126,9 @@ past a point, and each question takes what was granted before it
 - its fields hold what it was made with, where the translation
   supposes that (`#translateAllocation`);
 - what a callee's body granted, when the body is read for the call
-  (`#readBody`);
+  (`#readBody`), and that the body returned: the formula for "the
+  translation of that body got to a `ret`" (`#translateCall`; "How a
+  callee's body is read");
 - a call that returned kept each `ensures` the translation supposes
   (`#readClauses`);
 - an object whose field was read was made by a constructor of its
@@ -166,7 +168,9 @@ What it rests on:
 - **"Gets to the check" is part of the claim.** The translation follows
   a call as if it returns and does not model a cast that fails. A run
   in which a callee throws before the check does not fail the clause.
-  That was so for a failure about the arguments alone too.
+  That was so for a failure about the arguments alone too. A call
+  whose body is read is followed the same way: that its body got to a
+  return is granted ("How a callee's body is read").
 
 ## What a report shows
 
@@ -487,11 +491,12 @@ and `#heap` holds each one's array where the walk has got to.
 ## How a callee's body is read
 
 docs/design/verifier.md, "Reading a callee's body", is the design.
-What is built is its first level, for one kind of call: a `new` of a
-class in a file being verified. The first level is the calls written
-in the function being verified. A call inside a callee's body is the
-second level. `test-files/fields.zena` has a clause for each rule
-below that decides a verdict.
+What is built is its first level, for every call that can run only
+one function. The first level is the calls written in the function
+being verified. A call inside a callee's body is the second level.
+`test-files/fields.zena` has a clause for each rule below that
+decides a verdict about a `new`, and `test-files/bodies.zena` has one
+for each rule about any other call.
 
 - **A clause gets a second question only when the first does not
   prove it** (`Verifier.#verify`). The first translation of a body
@@ -503,22 +508,75 @@ below that decides a verdict.
   `clampedValue` is proved by the constructor's `ensures` and reads no
   body. `madeAndWrong` fails whatever the new object holds, and reads
   none either.
-- **`#readableBody` says whether a call's callee may be read.** It may
-  be when three things hold. The callee is the function the compiler
-  makes of a constructor (`isConstructorFunction`). The callee is in a
-  file being verified (`#isVerified`). And every return in the callee
-  is a plain `ret` (`returnsPlainly`): `#readBody` does not follow a
-  tail call or a return of several values. A constructor's function
-  has neither. A superclass's `<ctor-init>` returns several values,
-  and the check is there for when such functions are read.
-  `zena verify` verifies the files of one package, so a class of
-  another package is not read: a constructor's contract is its
-  parameters and its clauses, and which field it stores a parameter in
-  is neither (docs/design/verifier.md, "Facts across a package
-  boundary"). The tests stand in for two packages with two files.
+- **A callee's `requires` whose condition contains a call gets no
+  second question** (`ClauseCheck.hasUnknownOfItsOwn`). `takesSmall`
+  has `requires (isSmall(n))`. The `Translator` that translates a
+  callee's clauses for a call reads no body ("How a call is read"), so
+  it makes a new variable for the result of `isSmall(n)`, and no other
+  formula mentions that variable. At `takesSmall(double(2))` the body
+  of `double` gives the argument, and the condition is still that
+  variable. `#readClauses` collects the variables that this
+  `Translator` makes for one call, and sets `hasUnknownOfItsOwn` on a
+  `requires` whose condition has one of them. An instruction that the
+  translation has no term for, such as a comparison of floats, gets
+  such a variable too, so the rule also covers a condition with one of
+  those. A field read gets none: its value is an element of the
+  caller's array for the field. 147 of the 172 clauses of
+  `packages/smt` that depend on a call that may be read are of this
+  kind, and 174 of 183 in this package. The call in `smallDouble` is
+  the fixture's. `smallFour` has `ensures (isSmall(result))`: there
+  the call of `isSmall` is an instruction of the function being
+  verified, and its body is read like any other.
+- **A failure that is certain gets no second question, and that is
+  wrong for one case** (#1674). `mustBePositive(n)` throws unless
+  `n > 0`, returns nothing and writes nothing. In `afterMust` a clause
+  after the call fails for a negative `n`, with no unknown in the
+  answer, so the failure counts as certain and the body that would
+  say "the call returns only when `n > 0`" is never read.
+  `afterPositive` is the same function with an `ensures` on the
+  callee, and is proved.
+- **`#readableBody` says whether a call's callee may be read.** The
+  callee is the function a `call` instruction names, so the call runs
+  that function and no other. A call that dispatches is a `call_ref`,
+  which `Sites` marks, and it never gets to `#readableBody`. The
+  callee may be read when four things hold:
+  - It is in a file being verified (`#isVerified`).
+  - Its body is the function's own statements. For a method that is
+    declared without a body, the verifier is handed a body made only
+    of the method's clauses (`isClauseOnly`), and that body is not
+    read.
+  - A call of it returns what the body's `ret` hands over
+    (`returnsAtOnce`). A call of an `async` function returns a
+    `Future`, and a call of a generator an iterator. The body the
+    verifier is handed for such a function is the function's
+    statements, which run later, and its `ret` hands over the value
+    the `Future` will hold. If the verifier took that value for the
+    call's value, two calls of an `async` function that returns 3
+    would both have the value 3, and so would be the same `Future`.
+    `sameFuture` is the false clause that would then be proved.
+  - Every return in the body is a plain `ret` (`returnsPlainly`):
+    `#readBody` does not follow a tail call or a return of several
+    values. No function that a call of the first level names returns
+    that way today. A superclass's `<ctor-init>` returns several
+    values, and it is called from inside a constructor, so the check
+    will refuse it once the second level is built, until `#readBody`
+    follows such a return.
+
+  `zena verify` verifies the files of one package, so a function of
+  another package is not read. A function's contract is its parameters
+  and its clauses, and what its body computes is neither
+  (docs/design/verifier.md, "Facts across a package boundary"). The
+  tests stand in for two packages with two files.
   `constructors-client.zena` is verified without `constructors.zena`,
-  whose classes it uses: `gaugeLevel` and `markAt` are then not
-  proved, and `pinAt`, whose constructor has an `ensures`, is proved.
+  whose classes and functions it uses: `gaugeLevel`, `markAt` and
+  `twiceOfThree` are then not proved, and `pinAt` and `thriceOfThree`,
+  whose callees have an `ensures`, are proved. The test helper
+  `verified(file)` does not say which files are being verified, and
+  then every file of the compile is a file being verified, the
+  standard library's too. So a proof in such a test can read the
+  constructor
+  of `FixedArray`, which `zena verify` on a package never reads.
+
 - **The first translation lists each call whose callee's body it
   could have read** (`Translation.readable`). The translation gives
   the solver a variable for each value it does not know. With each
@@ -535,11 +593,32 @@ below that decides a verdict.
   call, whether or not the code there uses the result: the formula
   that says a later new object is not this one (`#madeNew`), and the
   formula for what the call's own callee ensures. The translation
-  records both kinds in `Translation.callFacts`, and `partsOutside`
-  does not look inside a formula recorded there. Without this, every
-  clause of a function that makes ten objects would read ten
-  constructors. `secondOfTwo` makes two objects and reads a field of
-  the second, and its proof reads the second one's constructor alone.
+  records both kinds in `Translation.callFacts`. The translation
+  supposes such a formula by making it one operand of an "and" whose
+  other operand is "execution reaches here" (`#grant`).
+  `partsOutside` walks a question's formulas for the variables in
+  them, and where a recorded formula is an operand of an "and" term,
+  any one, it does not walk into it. Without this, every clause of a
+  function that
+  makes ten objects would read ten constructors. `secondOfTwo` makes
+  two objects and reads a field of the second, and its proof reads the
+  second one's constructor alone.
+
+  `partsOutside` does walk into a recorded formula that it reaches any
+  other way. `Terms` keeps one term for each distinct formula, so the
+  term that the translation supposes after a call can also be the
+  condition of a clause. `keeps` has `requires (tally.count == 5)` and
+  `ensures (tally.count == 5)`, and writes nothing, so `tally.count`
+  is the same before and after the call and the two conditions are one
+  term. The question about the `requires` at `keeps(new Tally(5))` is
+  "not" of that term. The term reads `count` of the object the `new`
+  made, so the question depends on the `new`. `madeThenKept` is the
+  fixture's function for it: what `keeps` requires at the call in it
+  would not be proved if `partsOutside` skipped a recorded formula
+  wherever it found one. An `&&` in a condition is lowered to a
+  branch and not to an "and" term, so `wanted && tally.count == 5` is
+  walked into as well (`madeThenKeptWhen`).
+
 - **Reading one body can make a clause depend on another call**
   (`Verifier.#reading`). `wrappedWidth` returns
   `new Wrapped(new Scaled(3, 2)).inner.width`. Its first question
@@ -571,6 +650,63 @@ below that decides a verdict.
   body. Each `ensures` is then a formula about the value and the
   fields that the body gave. The caller supposes it, the same as when
   no body is read.
+- **A body that is read never tells the caller less than the
+  callee's clauses and write bound do** ("What a call may write" has
+  the bound). The second question about a clause reads every call the
+  clause depends on. If the translation of one of those bodies kept
+  less than the first question had about that call, a clause that is
+  proved by reading another body alone would stop being proved. Three
+  rules prevent that, and `bodies.zena` has a function for each:
+  - **An object the body made is none of the caller's references**
+    (`CalleeView.older`, `#olderReferences`). The reference that a
+    `struct_new` in a body that is read gives is granted to differ
+    from every reference the caller had a term for at the call, as a
+    constructor call's result is (`#madeNew`). `madeIsAnother` is the
+    function.
+  - **That the body returned is granted** (`#translateCall`). The
+    formula "the translation of the body got to a `ret`" narrows the
+    path past the call. It can rest on an unknown of the body, such
+    as what a loop leaves in its variables. `#isReal` asks whether any
+    values of the unknowns avoid a failure ("When a failure is a real
+    one"). With the formula only narrowing the path, values with
+    which the body does not get to a `ret` would avoid every failure
+    past the call, and no failure there would be certain. A call that
+    is not read is followed as if it returns, so a call that is read
+    is too: the formula is granted, of a run that got past the
+    callee's `requires`. "When a failure is a real one" says that a
+    condition which narrows a path is not granted, and this one is.
+    The reason is that a call which is not read has no such condition
+    at all, so a failure past any call is already a claim about the
+    runs in which the call returned. Granting the formula hides no
+    call that cannot return. The path past the call has the formula
+    too, so the solver's answer has arguments with which the body
+    gets to a `ret` for some values of the body's unknowns, and the
+    grant only stops other values of those unknowns from avoiding the
+    failure. With the body of `mustBePositive` read, no answer has a
+    negative `n` (#1674 is that the body is not read there).
+    `filledWrong` is a failure that is certain
+    whether or not the body of `fillTo` is read. In `fields.zena`, the
+    function `main` has another: what `drained` requires, at
+    `drained(counter)`, which comes after `fill(counter)`, a call
+    whose body has a loop.
+  - **Past the call, a field's array is the array before the call
+    wherever the write bound allows** (`#fieldAfterRead`,
+    `storesInto`). "How fields are read" has the arrays: one from
+    reference to value for each field. Past a loop that assigns a
+    field, that array is a new unknown, for every object. The
+    callee's bound says more: which of the objects that the callee was
+    handed it may write the field of. The array that the body left is
+    either the array before the call with some values stored into it,
+    or something else, such as that new unknown. In the first case
+    the caller goes on with the body's array. In the second it goes on
+    with the array before the call, and stores into it, at each
+    argument whose field the bound says the callee may write, the
+    value that the body's array has there.
+    `otherKept` and `otherKeptToo` are the functions. The elements of
+    a `FixedArray` type ("How arrays are read") have no such rule: the
+    caller goes on with the elements the body left, or with the ones
+    before the call when the bound says the callee writes no element
+    of that type.
 - **A call inside a body that is read is known by its callee's
   clauses and write bound** ("What a call may write"). The
   `Translator` that reads a body reads no body for the calls in it. A
