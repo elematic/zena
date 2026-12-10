@@ -352,7 +352,7 @@ and why (`leftOut`, kept in `leftOutBodies`): the construct and what it
 does, as a phrase that follows "the body". `clausesWithoutBody` gives
 each clause of such a function its record (`MissingClause.leftOut`),
 and `zena verify` prints the phrase after the clause: "is not
-verified: its function's body casts `value` to the class `Shape`".
+verified: its function's body matches on `value`".
 
 The callee's body is translated once more for the call, as a
 `CalleeView`: into the caller's `Terms`, with the callee's entry

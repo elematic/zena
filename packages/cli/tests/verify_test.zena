@@ -271,15 +271,32 @@ export function fourth<T extends Shape>(value: T, n: i32): i32
   let shape = value as Shape;
   return n;
 }
+
+export function fifth<T>(value: T, n: i32): i32
+  static ensures (result == n)
+{
+  let shape = value as Shape;
+  return n;
+}
+
+export function sixth<T>(value: T, n: i32): i32
+  static ensures (result == n)
+{
+  return match (value) {
+    case Shape {}: n
+    case _: n
+  };
+}
 `);
       let zena = zenaIn(scratch, 'ws');
 
       let result = await zena.run(['verify', '--verbose', 'src/generic.zena']);
-      // `first`, `second` and `third` are proved for every class a client
-      // passes: what `third`'s test answers is not known, and it returns
-      // `n` either way. Whether a cast to a class is needed depends on
-      // the class, so `fourth` is not verified yet, and its `static`
-      // clause is a fault.
+      // The first five are proved for every class a client passes: what
+      // `third`'s test answers is not known, and it returns `n` either
+      // way; `fourth`'s cast passes every `Shape` on, and `fifth`'s gives
+      // the value or traps. Which arm of a `match` runs is not recorded
+      // yet, so `sixth` is not verified, and its `static` clause is a
+      // fault.
       equal(result.exitCode, 1, described(result));
       // A generic is named as the source names it.
       isTrue(
@@ -292,16 +309,24 @@ export function fourth<T extends Shape>(value: T, n: i32): i32
         ),
         described(result),
       );
+      for (let {line, name} in [{line: 26, name: 'fourth'}, {line: 33, name: 'fifth'}]) {
+        isTrue(
+          result.stdout.contains(
+            `src/generic.zena:${line}:3: ${name}: 'static ensures (result == n)' is proved.`
+          ),
+          described(result),
+        );
+      }
       // The report says what in the body depends on the class.
       isTrue(
         result.stdout.contains(
-          "src/generic.zena:26:3: 'static ensures (result == n)' is not verified: its function's " +
-            'body casts `value` to the class `Shape`'
+          "src/generic.zena:40:3: 'static ensures (result == n)' is not verified: its function's " +
+            'body matches on `value`'
         ),
         described(result),
       );
       isTrue(
-        result.stdout.contains('4 clauses in 1 file: 3 proved, 1 fault'),
+        result.stdout.contains('6 clauses in 1 file: 5 proved, 1 fault'),
         described(result),
       );
     } finally {

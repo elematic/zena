@@ -648,6 +648,24 @@ export function asShape<T extends Shape>(shape: T): Shape {
   return shape as Shape;
 }
 
+export function shapeOf<T>(a: T): Shape {
+  return a as Shape;
+}
+
+export function holdsShape<T>(a: T): boolean {
+  if (let Shape {} = a) {
+    return true;
+  }
+  return false;
+}
+
+export function sidesIfLet<T>(a: T): i32 {
+  if (let Shape {sides} = a) {
+    return sides;
+  }
+  return 0;
+}
+
 export function finished<T extends Done>(done: T): T {
   return done;
 }
@@ -1018,6 +1036,46 @@ function expectSameInstructions(name: String, a: IrBody, b: IrBody) {
           `${name}: instruction ${inst} reads another value`);
     }
   }
+}
+
+/**
+ * Asserts that `program`, a body of the function `name` at a class, is
+ * `atStandIn`, which records one type test, with the test lowered as
+ * the stand-in lowered it or to nothing: the same instructions
+ * elsewhere, reading the same values, where the test's result stands
+ * for its value when the program has no test. Returns whether the
+ * program has the test.
+ */
+function expectSameBesideTypeTest(name: String, atStandIn: IrBody, program: IrBody) {
+  let tests = sourcesOf(atStandIn).typeTests;
+  equal(tests.length, 1, `${name}: recorded type tests`);
+  let site = tests[0];
+  let kept = program.instCount() == atStandIn.instCount();
+  if (!kept) {
+    equal(program.instCount(), atStandIn.instCount() - (site.last - site.first + 1),
+        `${name}: instructions beside the test`);
+  }
+  let toProgram = new HashMap<i32, i32>();
+  var next = 0;
+  for (let inst in 0..atStandIn.instCount()) {
+    if (!kept && inst >= site.first && inst <= site.last) {
+      if (inst == site.result) {
+        toProgram[inst] = toProgram.get(site.value) ?? -1;
+      }
+      continue;
+    }
+    equal(atStandIn.op(inst) as i32, program.op(next) as i32, `${name}: instruction ${inst}`);
+    let operandsA = operandsOf(atStandIn, inst);
+    let operandsB = operandsOf(program, next);
+    equal(operandsA.length, operandsB.length, `${name}: operands of ${inst}`);
+    for (let operand in 0..operandsA.length) {
+      equal(toProgram.get(operandsA[operand]) ?? -1, operandsB[operand],
+          `${name}: instruction ${inst} reads another value`);
+    }
+    toProgram[inst] = next;
+    next += 1;
+  }
+  return kept;
 }
 
 /** Whether `body` calls the value phase (`<ctor-init>`) of the class `className` directly. */
@@ -1952,9 +2010,20 @@ export function run(): i32 {
     expectTypeTestShape(named, sourcesOf(named).typeTests[0]);
     // A test against a class, which a program may answer from the class
     // it passes.
-    let isShape = collector.atStandIn('isShape').body;
-    equal(joined(typeTestsOf(isShape)), 'is Shape');
-    expectTypeTestShape(isShape, sourcesOf(isShape).typeTests[0]);
+    // A test or cast against a class, which a program may answer from
+    // the class it passes: `is`, `as`, and a pattern in a let-condition,
+    // with and without properties.
+    for (let {name, tests} in [
+      {name: 'isShape', tests: 'is Shape'},
+      {name: 'shapeOf', tests: 'as Shape'},
+      {name: 'holdsShape', tests: 'is Shape'},
+      {name: 'sidesIfLet', tests: 'is Shape'},
+    ]) {
+      let body = collector.atStandIn(name).body;
+      let recorded = joined(typeTestsOf(body));
+      equal(recorded, tests, `${name} records '${recorded}'`);
+      expectTypeTestShape(body, sourcesOf(body).typeTests[0]);
+    }
     let sides = collector.atStandIn('sidesOf').body;
     equal(joined(sitesOf(sides)), 'read T$standIn.sides');
     for (let {name, call} in [
@@ -1971,14 +2040,13 @@ export function run(): i32 {
   test('a body that depends on its type argument beyond its records is not handed over', async () => {
     let collector = await loweredPackage(genericsSource);
     // `hash` and string conversion on a class without `hashCode` or
-    // `:toString`, a pattern against a class, and a cast to one: a
-    // program decides each from the class it passes. The sink is told
-    // what the body does, in the source's terms.
+    // `:toString`, and a `match`: a program decides each from the class
+    // it passes. The sink is told what the body does, in the source's
+    // terms.
     for (let {name, reason} in [
       {name: 'hashOf', reason: "hashes a value of `T`, which needs a 'hashCode' the type parameter's bound does not declare"},
       {name: 'show', reason: "converts a value of `T` to a string, which needs a 'toString' the type parameter's bound does not declare"},
       {name: 'sidesIfShape', reason: 'matches on `a`'},
-      {name: 'asShape', reason: 'casts `shape` to the class `Shape`'},
     ]) {
       isFalse(collector.hasGeneric(name), `${name} is not handed over; received: ${collector.listed()}`);
       let why = collector.whyLeftOut(name);
@@ -2005,6 +2073,68 @@ export function run(): boolean {
       isTrue(makes(body, 0, body.instCount() - 1, IrOp.ref_test), 'the test is a ref_test');
       expectSameInstructions('isShape', atStandIn, body);
     }
+  });
+
+  test("a pattern's test against a class is lowered at a stand-in as it is at each class", async () => {
+    let atStandIn = (await loweredPackage(genericsSource)).atStandIn('holdsShape').body;
+    let program = await lowered(`${genericsSource}
+export class Square extends Shape {}
+
+export function run(): boolean {
+  return holdsShape(new Square()) || holdsShape(new Done());
+}
+`);
+    let bodies = program.generic('holdsShape');
+    equal(bodies.length, 2, program.listed());
+    for (let body in bodies) {
+      isTrue(makes(body, 0, body.instCount() - 1, IrOp.ref_test), 'the test is a ref_test');
+      expectSameInstructions('holdsShape', atStandIn, body);
+    }
+  });
+
+  test('a cast to a class is lowered at each class as at the stand-in, or to nothing', async () => {
+    let atStandIn = (await loweredPackage(genericsSource)).atStandIn('shapeOf').body;
+    let program = await lowered(`${genericsSource}
+export class Square extends Shape {}
+
+export function run(): boolean {
+  return shapeOf(new Square()) === shapeOf(new Done());
+}
+`);
+    let bodies = program.generic('shapeOf');
+    equal(bodies.length, 2, program.listed());
+    // A `Square` is a `Shape`, and the cast passes it on; a `Done` is
+    // not, and the cast is the stand-in's.
+    var kept = 0;
+    for (let body in bodies) {
+      if (expectSameBesideTypeTest('shapeOf', atStandIn, body)) {
+        kept += 1;
+      }
+    }
+    equal(kept, 1);
+  });
+
+  test('a cast that passes the stand-in on is handed over without a record', async () => {
+    // The bound makes every class a program passes a `Shape`, the
+    // stand-in too, so the cast passes the value on at each.
+    let body = (await loweredPackage(genericsSource)).atStandIn('asShape').body;
+    equal(sourcesOf(body).typeTests.length, 0);
+    isFalse(makes(body, 0, body.instCount() - 1, IrOp.ref_cast), 'the cast is no instruction');
+  });
+
+  test('a literal pattern on a value of a type parameter is not handed over', async () => {
+    // A program that passes a number compares numbers; the stand-in is
+    // a class.
+    let collector = await loweredPackage(`
+export function isZero<T>(a: T): boolean {
+  if (let 'zero' = a) {
+    return true;
+  }
+  return false;
+}
+`);
+    isFalse(collector.hasGeneric('isZero'), `isZero is not handed over; received: ${collector.listed()}`);
+    equal(collector.whyLeftOut('isZero'), 'tests a value of `T` against a literal pattern');
   });
 
   test("records each read of a record's field", async () => {

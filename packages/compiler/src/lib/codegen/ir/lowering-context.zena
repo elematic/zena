@@ -13,7 +13,7 @@ import {
 } from '../../ast.zena';
 import {
   ClassType, FunctionType, InterfaceType, MethodInfo, NullType, RecordType, ThisType, TupleType,
-  Type, UnionType, baseType,
+  Type, UnionType, baseType, typeContainsTypeParameter,
 } from '../../types.zena';
 import {
   ValType, ValTypeAnyRef, ValTypeEqRef, ValTypeF32, ValTypeF64,
@@ -361,6 +361,58 @@ export final class LoweringContext {
   /** Whether `ct` is a stand-in class (`WasmModule.standIns`). */
   isStandIn(ct: ClassType): boolean {
     return this.wasm.standIns.has(ct);
+  }
+
+  /**
+   * At a stand-in, the class that a type test or cast of `value`
+   * against the type of `against` is recorded against: when the value's
+   * type or that type names a type parameter, and both are a class with
+   * a struct of its own as this body's type arguments make them (no
+   * `String`, no extension class, no union, record or tuple). Such a
+   * test is one `ref_test` of the value at every class, and such a cast
+   * a `ref_cast` or nothing, but a program knows the class it passes and
+   * may know the answer. Null otherwise.
+   */
+  standInClassTest(value: Node, against: Node): ClassType | null {
+    if (!this.atStandIns) {
+      return null;
+    }
+    let model = this.func.model;
+    let names = (node: Node) => {
+      let t = model.getNodeType(node);
+      return t != null && typeContainsTypeParameter(t);
+    };
+    if (!names(value) && !names(against)) {
+      return null;
+    }
+    let classOf = (node: Node): ClassType | null => {
+      let t = this.substitutedNodeType(node);
+      if (t == null) {
+        return null;
+      }
+      let base = unwrapAliases(t);
+      return if (base is ClassType && !base.isExtension && base.name != 'String') base else null;
+    };
+    if (classOf(value) == null) {
+      return null;
+    }
+    return classOf(against);
+  }
+
+  /**
+   * At a stand-in, the stand-in whose objects `value` holds, or null:
+   * a value of a type parameter's type (`T`, or `T | null`).
+   */
+  standInHeldBy(value: i32): ClassType | null {
+    if (!this.atStandIns) {
+      return null;
+    }
+    let st = asWasmStruct(this.valueTypeOf(value));
+    if (st == null) {
+      return null;
+    }
+    let held = st.classType;
+    return if (held != null && this.isStandIn(held)) held else null;
   }
 
   /**

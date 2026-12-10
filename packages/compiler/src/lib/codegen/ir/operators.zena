@@ -1104,6 +1104,29 @@ export function lowerAs(cx: LoweringContext, expr: AsExpression): i32 {
   if (!cx.reachable) {
     return -1;
   }
+  // At a stand-in, a cast between classes that names a type parameter
+  // is recorded where it is a `ref_cast`: whether a program needs one
+  // depends on the class it passes. A cast that passes the value
+  // through at the stand-in does so at every class a program can pass,
+  // since each extends the stand-in's bound.
+  let tested = cx.standInClassTest(expr.expression, expr);
+  if (tested != null) {
+    let first = cx.typeTestSiteStart();
+    let cast = castValue(cx, expr, value, dstVt, narrowTarget);
+    if (cast != value) {
+      cx.noteTypeTestSite(first, tested, true, dstVt is ValTypeRefNull, value, cast);
+    }
+    return cast;
+  }
+  return castValue(cx, expr, value, dstVt, narrowTarget);
+}
+
+/**
+ * The cast `expr` of `value`, the operand's value already lowered: a
+ * conversion, a `ref_cast`, or `value` itself where it conforms.
+ */
+function castValue(cx: LoweringContext, expr: AsExpression, value: i32, dstVt: ValType,
+    narrowTarget: Type | null): i32 {
   if (value < 0 && cx.reachable && isRefValType(dstVt)) {
     // A `void` operand: `v as anyref` where this specialization made
     // T void. Like a primitive (below), it can never be a reference.

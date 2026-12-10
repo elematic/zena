@@ -148,13 +148,16 @@ parameter.
   it from the verifier: `#typeArgumentDependence` gives the reason for
   an expression, as it does for template mode, and
   `convertClassToString` and `hashClassValue` raise it where they find
-  the stand-in has no `:toString` or `hashCode`. A test of a class's
-  value against a class that names a type parameter, `value is Shape`
-  for a `value` of type `T`, is recorded as a type test
-  (`#testsClassAgainstClass`, in `#lowerIs`), though it is one
-  `ref_test` at every class today. So a new decision of that kind, the
-  kind the paragraph on templates above describes, needs one of the
-  two here as well.
+  the stand-in has no `:toString` or `hashCode`, and patterns.zena
+  raises it for a literal pattern on a stand-in's value. A test or cast
+  of a class's value against a class that names a type parameter,
+  `value is Shape` or `value as Shape` for a `value` of type `T`, is
+  recorded as a type test (`LoweringContext.standInClassTest`, in
+  `#lowerIs` and `lowerAs`), and so is a class pattern's test of a
+  stand-in's value (`emitRefTest` in patterns.zena), though a test is
+  one `ref_test` at every class today. So a new decision of that kind,
+  the kind the paragraph on templates above describes, needs one of
+  the two here as well.
 
 - **Type propagation has a second reader, which needs the whole set.**
   `propagate.zena` also runs in the verifier's compile, as class flow

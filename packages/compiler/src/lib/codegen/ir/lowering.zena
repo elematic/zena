@@ -7129,11 +7129,11 @@ export final class FunctionLowerer {
    * A body lowered at a stand-in (`atStandIns`) records operations as
    * open sites instead (docs/design/library-proofs.md, "Stand-in type
    * arguments"), which cover a type test or a cast against an
-   * interface, and a test of a class's value against a class
-   * (`#testsClassAgainstClass`). A cast to a class is not recorded,
-   * since whether it is needed depends on the argument. String
-   * conversion, `==` and `hash` decide where they are lowered
-   * (`convertClassToString`, `lowerClassEquality`, `hashClassValue`).
+   * interface, and a test or cast of a class's value against a class
+   * (`LoweringContext.standInClassTest`). String conversion, `==` and
+   * `hash` decide where they are lowered (`convertClassToString`,
+   * `lowerClassEquality`, `hashClassValue`), and a pattern's test where
+   * it is lowered (`lowerPatternTest`).
    */
   #typeArgumentDependence(expr: Expression, atStandIns: boolean): String | null {
     let model = this.func.model;
@@ -7148,7 +7148,7 @@ export final class FunctionLowerer {
       if (atStandIns) {
         if ((mentions(expr.expression) || mentions(typeAnnotation)) &&
             !isInterface(this.#cx().substitutedNodeType(typeAnnotation)) &&
-            !this.#testsClassAgainstClass(expr)) {
+            this.#cx().standInClassTest(expr.expression, typeAnnotation) == null) {
           return 'type test';
         }
       } else if (mentions(expr.expression)) {
@@ -7158,7 +7158,8 @@ export final class FunctionLowerer {
       if (mentions(expr) || mentions((expr as AsExpression).expression)) {
         let target = this.#substitutedNodeType(expr);
         if (atStandIns) {
-          if (!isInterface(target)) {
+          if (!isInterface(target) &&
+              this.#cx().standInClassTest(expr.expression, expr) == null) {
             return 'cast to a non-interface';
           }
         } else if (target == null ||
@@ -8319,42 +8320,14 @@ export final class FunctionLowerer {
     let value = this.#lowerExpression(isExpr.expression);
     // At a stand-in, a test that names a type parameter is recorded: a
     // program knows the class it passes, and may know the answer.
-    let targetBase = unwrapAliases(targetType);
-    if (this.#cx().atStandIns && targetBase is ClassType &&
-        this.#namesTypeParameter(isExpr) && this.#testsClassAgainstClass(isExpr)) {
+    let tested = this.#cx().standInClassTest(isExpr.expression, isExpr.typeAnnotation);
+    if (tested != null) {
       let first = this.#cx().typeTestSiteStart();
       let answer = this.#isTestOf(value, sourceType, targetType);
-      this.#cx().noteTypeTestSite(first, targetBase, false, false, value, answer);
+      this.#cx().noteTypeTestSite(first, tested, false, false, value, answer);
       return answer;
     }
     return this.#isTestOf(value, sourceType, targetType);
-  }
-
-  /** Whether the type of `isExpr`'s value, or the type it tests against, names a type parameter. */
-  #namesTypeParameter(isExpr: IsExpression): boolean {
-    let model = this.func.model;
-    let tested = model.getNodeType(isExpr.expression);
-    let against = model.getNodeType(isExpr.typeAnnotation);
-    return (tested != null && typeContainsTypeParameter(tested)) ||
-        (against != null && typeContainsTypeParameter(against));
-  }
-
-  /**
-   * Whether `isExpr` tests a value whose type is a class against a
-   * class, as this body's type arguments make them. Such a test is one
-   * `ref_test` of the value, whichever classes they are: neither a
-   * `String` nor an extension class, which are not held as a struct of
-   * their own, nor a union, a record or a tuple, which are tested in
-   * other ways.
-   */
-  #testsClassAgainstClass(isExpr: IsExpression): boolean {
-    let isClass = (t: Type | null): boolean => {
-      if (t == null) { return false; }
-      let base = unwrapAliases(t);
-      return base is ClassType && !base.isExtension && base.name != 'String';
-    };
-    return isClass(this.#substitutedNodeType(isExpr.expression)) &&
-        isClass(this.#cx().substitutedNodeType(isExpr.typeAnnotation));
   }
 
   /** Whether `value`, of type `sourceType`, is a `targetType`, as an i32. */
