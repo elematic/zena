@@ -11,7 +11,7 @@ import {
   inlineOf, instantiateClassType, instantiateFunctionType,
   instantiateInterfaceType, instantiateMixinType, instantiateTypeAliasType,
   internFunctionType, isOwnershipWrapper, mentionsTypeParams, mergeRow,
-  mergeTupleRow, ownershipHandleInner, typeToString, unwrapAliases
+  mergeTupleRow, ownershipHandleInner, typeContainsTypeParameter, typeToString, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { WellKnown, isWellKnown } from '../well-known.zena';
@@ -1082,12 +1082,107 @@ export function instantiateGenericClass(
 }
 
 /**
+ * Whether `tp` is open at this point in `ctx`: either not declared in an
+ * enclosing generic scope, or currently being inferred by an enclosing
+ * generic call (including a recursive call to the enclosing generic function).
+ */
+function isUnboundTypeParam(ctx: CheckerContext, tp: TypeParameterType) {
+  return !ctx.isTypeParameterInScope(tp) || ctx.isInferenceTypeParameter(tp);
+}
+
+/**
+ * Whether `t` mentions an open type parameter (such as an unsolved type
+ * parameter of an enclosing generic call during argument inference).
+ */
+export function hasUnboundTypeParameter(ctx: CheckerContext, t: Type, depth: i32 = 8): boolean {
+  if (depth <= 0 || !typeContainsTypeParameter(t)) { return false; }
+  let next = depth - 1;
+  return match (t) {
+    case TypeParameterType as tp: isUnboundTypeParam(ctx, tp)
+    case InlineParamType {param}: isUnboundTypeParam(ctx, param)
+    case InlineRecordType {record}: hasUnboundTypeParameter(ctx, record, next)
+    case ArrayType {elementType}: hasUnboundTypeParameter(ctx, elementType, next)
+    case UnionT {types}: {
+      for (let m in types) {
+        if (hasUnboundTypeParameter(ctx, m, next)) { return true; }
+      }
+      false
+    }
+    case TupleT {elementTypes, row}: {
+      if (row != null && isUnboundTypeParam(ctx, row)) { return true; }
+      for (let el in elementTypes) {
+        if (hasUnboundTypeParameter(ctx, el, next)) { return true; }
+      }
+      false
+    }
+    case InlineTupleT {elementTypes}: {
+      for (let el in elementTypes) {
+        if (hasUnboundTypeParameter(ctx, el, next)) { return true; }
+      }
+      false
+    }
+    case RecordT as rec: {
+      if (rec.row != null && isUnboundTypeParam(ctx, rec.row as TypeParameterType)) { return true; }
+      for (let key in rec.properties.keys()) {
+        if (hasUnboundTypeParameter(ctx, rec.properties[key], next)) { return true; }
+      }
+      false
+    }
+    case FunctionType as ft: {
+      for (let p in ft.parameters) {
+        if (hasUnboundTypeParameter(ctx, p, next)) { return true; }
+      }
+      hasUnboundTypeParameter(ctx, ft.returnType, next)
+    }
+    case ClassType as ct: {
+      let args = ct.typeArguments;
+      if (args == null) { return false; }
+      for (let arg in args) {
+        if (hasUnboundTypeParameter(ctx, arg, next)) { return true; }
+      }
+      false
+    }
+    case InterfaceType as it: {
+      let args = it.typeArguments;
+      if (args == null) { return false; }
+      for (let arg in args) {
+        if (hasUnboundTypeParameter(ctx, arg, next)) { return true; }
+      }
+      false
+    }
+    case MixinType as mt: {
+      let args = mt.typeArguments;
+      if (args == null) { return false; }
+      for (let arg in args) {
+        if (hasUnboundTypeParameter(ctx, arg, next)) { return true; }
+      }
+      false
+    }
+    case TypeAliasType as ta: {
+      let args = ta.typeArguments;
+      if (args != null) {
+        for (let arg in args) {
+          if (hasUnboundTypeParameter(ctx, arg, next)) { return true; }
+        }
+      }
+      if (ta.resolving) { return false; }
+      ta.resolving = true;
+      let res = hasUnboundTypeParameter(ctx, ta.target, next);
+      ta.resolving = false;
+      res
+    }
+    case _: false
+  };
+}
+
+/**
  * Infer a generic call's remaining type arguments from the caller's expected
- * return type. Arguments have already been inferred and `inferTypeArg` keeps
- * the first binding, so arguments win where both speak and defaults fill
- * anything left open afterwards.
+ * return type. Bindings that mention an open type parameter of an enclosing
+ * generic call are skipped so the inner call infers from its own arguments
+ * instead of adopting the enclosing call's unsolved placeholder.
  */
 export function inferCallReturnTypeArgs(
+  ctx: CheckerContext,
   returnType: Type,
   expectedType: Type,
   inferred: HashMap<TypeParameterType, Type>
@@ -1097,12 +1192,18 @@ export function inferCallReturnTypeArgs(
     return;
   }
   let ret = unwrapAliases(returnType);
+  let fromExpected = new Map<TypeParameterType, Type>();
   match (ret) {
     case ClassType | InterfaceType: {
-      inferTypeArgsFromContext(ret, exp, inferred);
+      inferTypeArgsFromContext(ret, exp, fromExpected);
     }
     case _: {
-      inferTypeArg(ret, exp, inferred);
+      inferTypeArg(ret, exp, fromExpected);
+    }
+  }
+  for (let {key, value} in fromExpected) {
+    if (!inferred.has(key) && !hasUnboundTypeParameter(ctx, value)) {
+      inferred[key] = value;
     }
   }
 }
@@ -1665,6 +1766,7 @@ function inferConstructorTypeArgs(
   inferred: HashMap<TypeParameterType, Type>
 ): void {
   let deferred = new Array<i32>();
+  ctx.pushInferenceTypeParams(typeParams);
   var ai = 0;
   while (ai < args.length && ai < params.length) {
     if (args[ai] is FunctionExpression) {
@@ -1675,13 +1777,22 @@ function inferConstructorTypeArgs(
     }
     ai += 1;
   }
+  ctx.popInferenceTypeParams();
   for (let idx in deferred) {
     let partialArgs = new Array<Type>(typeParams.length);
+    let unsolved = new GrowableArray<TypeParameterType>();
     for (let tp in typeParams) {
-      partialArgs.push(if (inferred.has(tp)) inferred[tp] else tp as Type);
+      if (inferred.has(tp)) {
+        partialArgs.push(inferred[tp]);
+      } else {
+        partialArgs.push(tp as Type);
+        unsolved.push(tp);
+      }
     }
     let partialParam = substituteTypeParams(typeParams, partialArgs, params[idx]);
+    if (unsolved.length > 0) { ctx.pushInferenceTypeParams(unsolved); }
     let argType = checkExpression(ctx, args[idx], partialParam);
+    if (unsolved.length > 0) { ctx.popInferenceTypeParams(); }
     inferTypeArg(params[idx], inferredArgumentType(argType), inferred);
   }
 }

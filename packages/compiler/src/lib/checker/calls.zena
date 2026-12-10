@@ -641,6 +641,10 @@ function checkCallExpressionInner(
       // closure arguments 2^depth times.
       let preArgsFlow = ctx.currentFlow;
       let argTypes = new Array<Type>();
+      let inferringArgs = typeArguments == null && ftTypeParams != null && ftTypeParams.length > 0;
+      if (inferringArgs) {
+        ctx.pushInferenceTypeParams(ftTypeParams as Array<TypeParameterType>);
+      }
       for (var i = 0; i < args.length; i += 1) {
         let read = ft.overloads != null || (typeArguments == null &&
             ftTypeParams != null && ftTypeParams.length > 0 &&
@@ -701,6 +705,9 @@ function checkCallExpressionInner(
             argTypes.push(checkExpression(ctx, args[i], expectedParamType));
           }
         }
+      }
+      if (inferringArgs) {
+        ctx.popInferenceTypeParams();
       }
       ctx.setFlow(preArgsFlow);
 
@@ -781,7 +788,7 @@ function checkCallExpressionInner(
             if (expectedType != null) {
               let rawRet = unwrapAliases(effectiveFt.returnType);
               if (rawRet is InlineTupleT || rawRet is TupleT) {
-                inferCallReturnTypeArgs(rawRet, expectedType, inferred);
+                inferCallReturnTypeArgs(ctx, rawRet, expectedType, inferred);
               }
             }
             var anyDeferred = false;
@@ -807,16 +814,20 @@ function checkCallExpressionInner(
               for (var i = 0; i < args.length && i < effectiveFt.parameters.length; i += 1) {
                 if (!(i < deferredArgs.length && deferredArgs[i])) { continue; }
                 let partialArgs = new Array<Type>(typeParams.length);
+                let unsolved = new GrowableArray<TypeParameterType>();
                 for (let typeParam in typeParams) {
-                  partialArgs.push(if (inferred.has(typeParam)) {
-                    inferred[typeParam];
+                  if (inferred.has(typeParam)) {
+                    partialArgs.push(inferred[typeParam]);
                   } else {
-                    typeParam as Type;
-                  });
+                    partialArgs.push(typeParam as Type);
+                    unsolved.push(typeParam);
+                  }
                 }
                 let partialParam = substituteTypeParams(
                     typeParams, partialArgs, effectiveFt.parameters[i]);
+                if (unsolved.length > 0) { ctx.pushInferenceTypeParams(unsolved); }
                 let argType = checkExpression(ctx, args[i], partialParam);
+                if (unsolved.length > 0) { ctx.popInferenceTypeParams(); }
                 argTypes[i] = argType;
                 deferredCheckedTypes[i] = argType;
                 inferTypeArg(effectiveFt.parameters[i], inferredArgumentType(argType), inferred);
@@ -826,7 +837,7 @@ function checkCallExpressionInner(
             // What the arguments left open, the expected return type may name
             // (matching `new` inference: arguments -> expected type -> defaults).
             if (expectedType != null) {
-              inferCallReturnTypeArgs(effectiveFt.returnType, expectedType, inferred);
+              inferCallReturnTypeArgs(ctx, effectiveFt.returnType, expectedType, inferred);
             }
             // Resolve defaults in declaration order so they can refer to
             // earlier inferred or defaulted arguments.

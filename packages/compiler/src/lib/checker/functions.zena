@@ -7,13 +7,9 @@ import {
   VariableDeclaration, hasEnsuresClause
 } from '../ast.zena';
 import {
-  ArrayType, ClassType, ErrorType, FunctionDeclInfo, FunctionType,
-  InlineParamType, InlineRecordType, InlineTupleType as InlineTupleT,
-  InterfaceType, MixinType, NeverType, RecordType as RecordT,
-  TupleType as TupleT, Type, TypeAliasType, TypeParameterType,
-  UnionType as UnionT, VoidType, isScopedType, scopedInner,
-  typeContainsSecondClass, typeContainsTypeParameter, typeToString,
-  unwrapAliases
+  ClassType, ErrorType, FunctionDeclInfo, FunctionType,
+  NeverType, Type, UnionType as UnionT, VoidType, isScopedType, scopedInner,
+  typeContainsSecondClass, typeToString, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { SymbolId, noSymbolId } from '../scope/symbol.zena';
@@ -23,6 +19,7 @@ import { checkInlineBindingUses } from './inline.zena';
 import { BodyContext, CheckerContext } from './context.zena';
 import { checkEnsuresClauses, checkRequiresClauses } from './contracts.zena';
 import { checkExpression } from './expressions.zena';
+import { hasUnboundTypeParameter } from './generics.zena';
 
 import { prescanPendingFunctions } from './module.zena';
 import { branchDefinitelyExits } from './narrowing.zena';
@@ -39,91 +36,6 @@ import {
 import { isAssignableTo } from './relations.zena';
 import { checkStatement } from './statements.zena';
 import { combineArmTypes, createUnionType } from './unions.zena';
-
-/**
- * Whether `t` mentions a type parameter not declared in `ctx` (such as an
- * unbound type parameter of a generic callee during argument inference).
- */
-function hasUnboundTypeParameter(ctx: CheckerContext, t: Type, depth: i32 = 8): boolean {
-  if (depth <= 0 || !typeContainsTypeParameter(t)) { return false; }
-  let next = depth - 1;
-  return match (t) {
-    case TypeParameterType as tp: !ctx.isTypeParameterInScope(tp)
-    case InlineParamType {param}: !ctx.isTypeParameterInScope(param)
-    case InlineRecordType {record}: hasUnboundTypeParameter(ctx, record, next)
-    case ArrayType {elementType}: hasUnboundTypeParameter(ctx, elementType, next)
-    case UnionT {types}: {
-      for (let m in types) {
-        if (hasUnboundTypeParameter(ctx, m, next)) { return true; }
-      }
-      false
-    }
-    case TupleT {elementTypes, row}: {
-      if (row != null && !ctx.isTypeParameterInScope(row)) { return true; }
-      for (let el in elementTypes) {
-        if (hasUnboundTypeParameter(ctx, el, next)) { return true; }
-      }
-      false
-    }
-    case InlineTupleT {elementTypes}: {
-      for (let el in elementTypes) {
-        if (hasUnboundTypeParameter(ctx, el, next)) { return true; }
-      }
-      false
-    }
-    case RecordT as rec: {
-      if (rec.row != null && !ctx.isTypeParameterInScope(rec.row as TypeParameterType)) { return true; }
-      for (let key in rec.properties.keys()) {
-        if (hasUnboundTypeParameter(ctx, rec.properties[key], next)) { return true; }
-      }
-      false
-    }
-    case FunctionType as ft: {
-      for (let p in ft.parameters) {
-        if (hasUnboundTypeParameter(ctx, p, next)) { return true; }
-      }
-      hasUnboundTypeParameter(ctx, ft.returnType, next)
-    }
-    case ClassType as ct: {
-      let args = ct.typeArguments;
-      if (args == null) { return false; }
-      for (let arg in args) {
-        if (hasUnboundTypeParameter(ctx, arg, next)) { return true; }
-      }
-      false
-    }
-    case InterfaceType as it: {
-      let args = it.typeArguments;
-      if (args == null) { return false; }
-      for (let arg in args) {
-        if (hasUnboundTypeParameter(ctx, arg, next)) { return true; }
-      }
-      false
-    }
-    case MixinType as mt: {
-      let args = mt.typeArguments;
-      if (args == null) { return false; }
-      for (let arg in args) {
-        if (hasUnboundTypeParameter(ctx, arg, next)) { return true; }
-      }
-      false
-    }
-    case TypeAliasType as ta: {
-      let args = ta.typeArguments;
-      if (args != null) {
-        for (let arg in args) {
-          if (hasUnboundTypeParameter(ctx, arg, next)) { return true; }
-        }
-      }
-      if (ta.resolving) { return false; }
-      ta.resolving = true;
-      let res = hasUnboundTypeParameter(ctx, ta.target, next);
-      ta.resolving = false;
-      res
-    }
-    case _: false
-  };
-}
 
 /**
  * An inline parameter changes a function's wasm signature, so a function
@@ -304,7 +216,7 @@ export function checkFunctionExpression(
     // (generic call inference, e.g. `filterMap((x) => { ... })`), pass it
     // down as context for returned expressions while still inferring
     // `retType` from the body so the enclosing call can bind them.
-    if (typeContainsTypeParameter(contextualFn.returnType)) {
+    if (hasUnboundTypeParameter(ctx, contextualFn.returnType)) {
       contextualInlineRet = contextualFn.returnType;
       needsInference = true;
     } else {
@@ -608,7 +520,7 @@ export function checkFunctionExpression(
           // interface here.
           adaptToExpected(ctx, bodyExpr, bodyType, retType);
         }
-      } else if (!needsInference && !typeContainsTypeParameter(retType)) {
+      } else if (!needsInference && !hasUnboundTypeParameter(ctx, retType)) {
         // Contextual inline return type with no open type parameters: keep it
         // as the function's return type so the closure's multi-value layout
         // matches the expected union even when the body produces one arm.
