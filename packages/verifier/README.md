@@ -424,9 +424,9 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   field, of a module variable that can change or of an array's
   element says nothing of now, and a field with `var` holds whatever
   was last written to it. A `debug requires` is not taken, since a
-  release build does not check it. A `static requires` is taken for a
-  `final` class only (#1627). A call in an initializer is known by
-  what its callee ensures.
+  release build does not check it. A `static requires` is taken, since
+  every call of the constructor has to prove it. A call in an
+  initializer is known by what its callee ensures.
 
   The verifier does this for the classes of the files being verified.
   When `zena verify` is run without a path, those are the files of
@@ -434,9 +434,9 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   verifier uses only the types and the clauses, such as an `ensures`
   on its constructor. A release of that package that changes no type
   and no clause then breaks no proof here. A generic class and an extension class are not read this way.
-  Neither is a class with a constructor the compiler makes (#1627): a
-  case class, a class that declares no constructor, and a subclass
-  that declares none.
+  A class with a constructor the compiler makes is: a case class, a
+  class that declares no constructor, and a subclass that declares
+  none.
 
 - **A failure about an object the function made is a fault.** What such
   an object holds is known, from its constructor and from what the

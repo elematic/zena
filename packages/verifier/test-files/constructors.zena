@@ -333,9 +333,9 @@ export function sameMark(first: Plain, second: Plain): boolean
   return first.n != second.n || (first is Marked) == (second is Marked);
 }
 
-// A case class's own constructor is made by the compiler, and its
-// function is not at hand: the class is not read. False for
-// `new Cell(1, 2)`.
+// A case class has the constructor the compiler makes from its
+// parameters, besides the ones it declares. `Cell` has two, and only
+// `origin` stores 0. False for `new Cell(1, 2)`.
 class Cell(row: i32, column: i32) {
   new origin() : row = 0, column = 0;
 }
@@ -346,10 +346,24 @@ export function cellRow(cell: Cell): i32
   return cell.row;
 }
 
-// A `static requires` is every caller's to prove, and the constructor
-// the compiler makes for `Forwarded` is a caller nothing asks. So a
-// `static requires` is taken of a `final` class only. False for
-// `new Forwarded(-1)`.
+// A case class whose only constructor is the compiler's. True: every
+// `Dot` has the `size` its declaration gives.
+class Dot(x: i32) {
+  size: i32 = 5;
+}
+
+export function dotSize(dot: Dot): i32
+  ensures (result == 5)
+{
+  return dot.size;
+}
+
+// A `static requires` is every caller's to prove. `Forwarded` declares
+// no constructor, so the compiler makes one that passes its argument
+// to `Positive`'s. That call does not meet the clause, and is reported
+// at `class Forwarded`. The clause of `positiveN` is proved: it
+// supposes the `static requires`, as every proof supposes a `static`
+// clause that some other check has to prove.
 class Positive {
   n: i32;
 
@@ -376,8 +390,8 @@ export function strictN(strict: Strict): i32
   return strict.n;
 }
 
-// A class with no constructor of its own gets one from the compiler,
-// whose function is not at hand. True, and not proved.
+// A class that declares no constructor gets one from the compiler,
+// which stores what the field's declaration gives. True.
 final class Preset {
   n: i32 = 4;
 }
@@ -408,6 +422,10 @@ export function levelRank(level: Level): i32
 // A case without parameters of a class with no fields at all has one
 // object, which the compiler makes without running a constructor. So a
 // class with no fields is not read. False for `new Idle()`.
+//
+// No call can meet `Root`'s `requires`. The constructors the compiler
+// makes for `Odd`, `Even`, `Mode` and `Idle` each call `Root`'s, and
+// `zena verify` reports each of those calls, at the class.
 let floor = 0;
 
 class Root {
@@ -451,7 +469,7 @@ export function main(): i32 {
     taggedN(new Tagged<i32>(1, 2)) + wideWidth(Wide.of(span)) + wideWidth(new Wide(new Span(0, 20))) +
     sizedSize(new Crate(1)) + marks() + cellRow(new Cell(1, 2)) + cellRow(new Cell.origin()) +
     positiveN(new Forwarded(0 - 1)) + positiveN(new Positive(1)) + strictN(new Strict(1)) +
-    presetN(new Preset()) + levelRank(new High(3)) + levelRank(new Low());
+    presetN(new Preset()) + levelRank(new High(3)) + levelRank(new Low()) + dotSize(new Dot(1));
 }
 
 function marks(): i32 {

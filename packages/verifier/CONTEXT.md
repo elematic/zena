@@ -553,15 +553,19 @@ point below.
   and a `debug` one is not, as in any body. The allocation gives each
   immutable field its operand (`#translateAllocation`). A class with
   several constructors gets the "or" of their formulas.
-- **Two things the function shows are not true of a subclass's
-  object**, and the view leaves them out (`Translator.watch`). Its
+- **One thing the function shows is not true of a subclass's
+  object**, and the view leaves it out (`Translator.watch`). Its
   `struct_new` stores the class's own vtable, and a subclass's object
-  has another. And a `static requires` is every caller's to prove,
-  while the constructor the compiler makes for a subclass that
-  declares none is a caller nothing asks (#1627): the clause is
-  supposed for a `final` class only (`Maker.takesStatic`).
-  `positiveN` is the false clause proved without that, and `strictN`
-  the one a `final` class still gets.
+  has another.
+- **A `static requires` of the constructor is supposed of every
+  object**, as an unmarked one is. Every caller has to prove it, and
+  every caller is asked. A subclass's constructor calls the
+  superclass's `<ctor-init>` in a body the verifier is handed, also
+  when the compiler made that constructor because the subclass
+  declares none. `Forwarded` in the fixture is such a subclass: the
+  call in its constructor does not meet `Positive`'s clause and is
+  reported at `class Forwarded`, and `positiveN` is proved, as every
+  proof supposes a `static` clause that another check has to prove.
 - **The view starts from a state of unknowns** (an empty `State`).
   The constructor ran earlier, so a mutable field, a module variable
   that can change or an array's element it read is unknown, and its
@@ -601,14 +605,17 @@ point below.
   one wrong in the direction of "read" supposes a fact of an object
   that does not have it. `taggedN`, `wideWidth` and the test of
   `constructors-client.zena` are the clauses for the last three.
-- **A constructor the compiler makes has no function here** (#1627):
+- **A constructor the compiler makes is read as a declared one is**:
   a case class's own, the one of a class that declares none, and the
-  one a subclass that declares none gets from its superclass. Such a
-  class is not read. The constructors counted are the checker's
-  (`ClassType.constructors`), which has the compiler's too, and not
-  the declaration's: `Cell` declares one constructor and has two, and
-  `cellRow` is the false clause proved by counting the declaration's.
-  `presetN` is true and not proved.
+  one a subclass that declares none gets from its superclass. The
+  compiler hands over a function for each. The constructors counted
+  are the checker's (`ClassType.constructors`), which has the
+  compiler's too, and not the declaration's: `Cell` declares one
+  constructor and has two, and `cellRow` is the false clause proved
+  by counting the declaration's. One case is not in the checker's
+  table: a class with no superclass that declares no constructor has
+  an empty table and the one function `<constructor>`
+  (`coversItsClass`). `dotSize` and `presetN` are the clauses.
 - **Two of the conditions have no clause that fails without them.**
   A type test is lowered to `ref.test`, so nothing the translation
   reads gets to the vtable field, and a class with no field has no

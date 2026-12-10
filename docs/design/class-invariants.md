@@ -308,10 +308,10 @@ constructor's arguments, checks its `requires` clauses, computes every
 field's value, and makes the object with one instruction that is
 given those values. The initializers in field declarations and the
 fields a mixin adds are computed there too. The verifier's compile
-hands the verifier that function for every constructor a class
-declares that a program can reach, so the rule needs no change to the
-compiler for those. A constructor the compiler makes is not handed
-over, which the list of conditions below comes back to.
+hands the verifier that function for every constructor that a program
+can reach. That takes in the three kinds of constructor the compiler
+makes: a case class's own, the one of a class that declares none, and
+the one a subclass that declares none gets from its superclass.
 
 For a class that has a subclass, the compiler lowers the same
 declaration a second time, as a function from the constructor's
@@ -345,13 +345,9 @@ are equal, which it is slow to answer.
 The verifier reads a class's constructors only when all of these
 hold, and otherwise knows the class's objects by clauses, as before:
 
-- every constructor of the class has its function in the compile.
-  The compiler makes three kinds of constructor and hands the
-  verifier no function for them
-  ([#1627](https://github.com/elematic/zena/issues/1627)): a case
-  class's own, the one of a class that declares none, and the one a
-  subclass that declares none gets from its superclass. A class with
-  one is not read;
+- every constructor of the class has its function in the compile,
+  the ones the compiler makes included. With one missing, an object
+  may have been made in a way the verifier does not see;
 - no other function makes an object of the class or of a subclass
   directly, which the verifier checks over every function it is
   handed, and no function it is not handed returns one. The compiler's
@@ -365,15 +361,31 @@ hold, and otherwise knows the class's objects by clauses, as before:
   same values;
 - the class is in a file being verified ("What it costs" below).
 
-The function of a class that has a subclass shows two things that are
-not true of a subclass's object, and the verifier leaves both out.
-The instruction that makes the object stores which class it is of,
-and a subclass's object is of the subclass. And a `static requires`
-is each caller's to prove, where an unmarked one is checked by the
-constructor itself. A subclass's constructor is a caller, and when
-the compiler made it nothing asks whether its call meets the clause.
-So a constructor's `static requires` is taken for a `final` class
-only, until those constructors are handed over.
+The function of a class that has a subclass shows one thing that is
+not true of a subclass's object, and the verifier leaves it out. The
+instruction that makes the object stores which class it is of, and a
+subclass's object is of the subclass.
+
+A `static requires` is each caller's to prove, where an unmarked one
+is checked by the constructor itself. The verifier takes it all the
+same, because it asks about every caller. A subclass's constructor is
+a caller: it calls the superclass's constructor. When the subclass
+declares no constructor, the compiler makes one that passes its
+arguments on, and the verifier asks about that call too. A call that
+does not meet the clause is reported at the subclass:
+
+```zena
+class Positive {
+  n: i32;
+  new(this.n) static requires (n > 0);
+}
+
+class Forwarded extends Positive {}
+```
+
+`new Forwarded(-1)` would make a `Positive` whose `n` is not above
+zero. `zena verify` reports, at `class Forwarded`, that the call of
+`Positive`'s constructor does not meet `static requires (n > 0)`.
 
 One relation is not read: what a subclass's constructor passes to
 `super(...)`. An object of the subclass has what the superclass's
@@ -394,10 +406,7 @@ well as one it made.
 Not built: a generic class. The verifier would have to know that the
 function it reads is the one for the object's own type arguments, in
 a program and in a package verified by itself with the stand-in type
-arguments of library-proofs.md. Also not built: a class with a
-constructor the compiler makes, which is every case class, and a
-`static requires` of a class that is not `final`. Both wait for the
-compiler to hand those constructors over. `zena verify` does not say
+arguments of library-proofs.md. `zena verify` does not say
 which constructors a proof used ("What it costs" below).
 
 ### What it costs

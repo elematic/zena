@@ -1018,10 +1018,9 @@ final class Translator {
    * In a view of a constructor's function (`#pastAllocation`): the
    * `struct_new` that makes the object, or -1 in any other
    * translation, and the formula for going on past it once the walk
-   * has got there. `#takesStatic` is `Maker.takesStatic`.
+   * has got there.
    */
   var #watched = -1;
-  var #takesStatic = true;
   var #pastWatched = 0 as Term;
   var #isPastWatched = false;
 
@@ -1097,12 +1096,10 @@ final class Translator {
    * objects of its class (`Maker`): `run` keeps the formula for going
    * on past the `struct_new` `allocation` (`pastWatched`). The object
    * may be a subclass's, so the allocation is not read for the vtable
-   * it stores, and a `static requires` is supposed only with
-   * `takesStatic`.
+   * it stores.
    */
-  watch(allocation: i32, takesStatic: boolean): void {
+  watch(allocation: i32): void {
     this.#watched = allocation;
-    this.#takesStatic = takesStatic;
   }
 
   /** The formula for going on past the watched `struct_new`, when the walk reached it. */
@@ -1504,9 +1501,11 @@ final class Translator {
       let isChecked = clause.mode == ContractMode.Checked;
       this.#formulas[inst] = new ClauseFormula(reached, holds);
       if (clause.kind == ContractKind.Requires) {
-        // Every caller proves a `static requires`, but for a caller
-        // nothing asks (`Maker.takesStatic`).
-        let isSupposed = isChecked || (clause.mode == ContractMode.Static && this.#takesStatic);
+        // Every caller proves a `static requires`. That takes in the
+        // constructor the compiler makes for a subclass that declares
+        // none: its call of this constructor is in a body the verifier
+        // is handed, and is asked about like any call.
+        let isSupposed = isChecked || clause.mode == ContractMode.Static;
         this.#addEdge(
           passing.target, if (isSupposed) terms.and(reached, holds) else reached, passing.argStart
         );
@@ -3581,7 +3580,7 @@ final class Translator {
       (func) => this.#isVerified(func),
     );
     let seen = new Translator(maker.body, bodies, view);
-    seen.watch(maker.allocation, maker.takesStatic);
+    seen.watch(maker.allocation);
     seen.run();
     return seen.pastWatched() ?? terms.booleanConstant(false);
   }
