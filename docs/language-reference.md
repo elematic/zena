@@ -1348,6 +1348,14 @@ let result = identity(42); // T inferred as i32
 If a parameter has type `Base<T>` and the argument's class extends `Base<String>`,
 the call infers `T` as `String`. This also applies through intermediate classes.
 
+In a generic call or `new` expression without explicit type arguments, a type
+parameter declared with a default uses it if inference leaves that parameter
+unset. Explicit calls may also omit trailing type arguments that have defaults.
+For example, with `<T, Out extends T = T>`, if the call infers `T` as `String`
+and leaves `Out` unset, `Out` defaults to `String`. Defaults can refer to
+earlier type parameters, not to themselves or later parameters, and both
+inferred and defaulted arguments must satisfy their constraints.
+
 ### Argument Adaptation
 
 Zena supports passing functions with fewer arguments than expected by the

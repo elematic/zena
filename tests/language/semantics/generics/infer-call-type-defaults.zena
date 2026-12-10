@@ -1,0 +1,109 @@
+// @mode: check
+
+final class Witness<T> {}
+final class Reader {}
+final class Other {}
+
+function witness<T, Inner = T, Out = Inner, Value = String>(
+  key: T, value: Value
+): (Witness<Out>, Value) {
+  return (new Witness<Out>(), value);
+}
+
+let (chain, inferred) = witness('key', new Other());
+let checkChain: Witness<String> = chain;
+let checkInferred: Other = inferred;
+
+// Explicit partial type arguments on an unconstrained generic function apply
+// defaults for omitted trailing parameters.
+let (explicitChain, explicitVal) = witness<String>('key', 'val');
+let checkExplicitChain: Witness<String> = explicitChain;
+let checkExplicitVal: String = explicitVal;
+let badExplicitVal = witness<String>('key', new Other()); // @error: Type mismatch
+
+function optional<T = String>(value: T = throw new Error('omitted')): Witness<T> {
+  return new Witness<T>();
+}
+
+function relay<T>(value: Witness<T>): Witness<T> { return value; }
+
+let nested: Witness<String> = relay(optional());
+
+function bounded<T, Out extends T = String>(value: T): void {}
+
+function inferredBound<T extends Reader = Reader>(value: T): void {}
+
+let good = bounded('key');
+let badDefault = bounded(new Reader()); // @error: Type 'String' does not satisfy constraint 'Reader' for type parameter 'Out'.
+let badInferred = inferredBound(new Other()); // @error: Type 'Other' does not satisfy constraint 'Reader' for type parameter 'T'.
+
+// Generic method call with defaulted type parameter.
+final class Wrapper {
+  wrap<T, Out = T>(value: T): Witness<Out> {
+    return new Witness<Out>();
+  }
+}
+
+let wrapped: Witness<String> = new Wrapper().wrap('hello');
+
+// Forward, self, and cyclic references in type parameter defaults are rejected
+// at declaration time so unbound type parameters never escape into call sites.
+function forwardDefault<Out = T, T>(x: T): Witness<Out> { // @error: Default type for 'Out' can only refer to earlier type parameters.
+  return new Witness<Out>();
+}
+
+function cyclicDefault<A = B, B = A>(): Witness<A> { // @error: Default type for 'A' can only refer to earlier type parameters.
+  return new Witness<A>();
+}
+
+function selfDefault<T = T>(): Witness<T> { // @error: Default type for 'T' can only refer to earlier type parameters.
+  return new Witness<T>();
+}
+
+class BadClassDefault<A = B, B = String> {} // @error: Default type for 'A' can only refer to earlier type parameters.
+
+let afterForward = forwardDefault('ok');
+
+// Inferred `new` expressions apply defaults for classes and interfaces.
+class Tagged<T, Tag = T> {
+  value: T;
+  new(this.value);
+}
+
+let tagged = new Tagged('hi');
+let checkTagged: Tagged<String, String> = tagged;
+
+class Buffer<T = i32> {
+  new();
+}
+
+let buf = new Buffer();
+let checkBuf: Buffer<i32> = buf;
+
+class Marker<T = String> {}
+
+let marker = new Marker();
+let checkMarker: Marker<String> = marker;
+
+class BoundedBox<T, Out extends T = String> {
+  value: T;
+  new(this.value);
+}
+
+let goodBox = new BoundedBox('ok');
+let badBox = new BoundedBox(new Reader()); // @error: Type 'String' does not satisfy constraint 'Reader' for type parameter 'Out'.
+
+interface Store<K, V = String> {
+  new(key: K): StoreImpl<K, V> {
+    return new StoreImpl<K, V>(key);
+  }
+  key: K;
+}
+
+class StoreImpl<K, V = String> implements Store<K, V> {
+  key: K;
+  new(this.key);
+}
+
+let store = new Store(1);
+let checkStore: Store<i32, String> = store;

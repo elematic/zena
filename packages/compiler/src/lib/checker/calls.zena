@@ -18,7 +18,9 @@ import { CheckerContext } from './context.zena';
 import { checkOldExpression } from './contracts.zena';
 import { checkExpression } from './expressions.zena';
 import {
-  anyTypeParamConstrained, applyAndCheckTypeArguments, inferTypeArg, inferredArgumentType, instantiateGenericClass, instantiateGenericInterface, substituteTypeParams
+  anyTypeParamConstrained, anyTypeParamHasDefault, applyAndCheckTypeArguments, inferTypeArg,
+  inferredArgumentType, instantiateGenericClass, instantiateGenericInterface,
+  resolveInferredTypeArguments, substituteTypeParams
 } from './generics.zena';
 import { isContextTypedNumber } from './literals.zena';
 import { getMemberName } from './members.zena';
@@ -749,7 +751,9 @@ function checkCallExpressionInner(
             // same way it does for `new Box<String>()`. Without this the
             // bound is documentation: the body is checked once against the
             // parameter, so nothing else ever compares the argument to it.
-            if (anyTypeParamConstrained(typeParams)) {
+            // Also run when any parameter has a default so explicit partial
+            // type arguments fill omitted defaults consistently.
+            if (anyTypeParamConstrained(typeParams) || anyTypeParamHasDefault(typeParams)) {
               applyAndCheckTypeArguments(ctx, typeParams, typeArgs, loc);
             }
             rejectSecondClassFunctionTypeArgs(ctx, typeParams, typeArgs, loc);
@@ -808,19 +812,14 @@ function checkCallExpressionInner(
               }
               ctx.setFlow(preDeferFlow);
             }
-            // Build type args array from inferred map.
-            let typeArgs = new Array<Type>(typeParams.length);
-            for (let typeParam in typeParams) {
-              typeArgs.push(if (inferred.has(typeParam)) {
-                inferred[typeParam];
-              } else {
-                new ErrorType() as Type;
-              });
-            }
+            // Resolve defaults in declaration order so they can refer to
+            // earlier inferred or defaulted arguments.
+            let typeArgs = resolveInferredTypeArguments(typeParams, inferred);
             // Same check as the explicit-argument branch above. A parameter
-            // nothing could be inferred for is an ErrorType here, which
-            // satisfies every constraint, so an inference failure reports
-            // itself rather than arriving as a bogus constraint violation.
+            // with neither an inferred type nor a default is an ErrorType
+            // here, which satisfies every constraint, so an inference failure
+            // reports itself rather than arriving as a bogus constraint
+            // violation.
             if (anyTypeParamConstrained(typeParams)) {
               applyAndCheckTypeArguments(ctx, typeParams, typeArgs, loc);
             }

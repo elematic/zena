@@ -16,7 +16,7 @@ import {
   TypeParameterType, UnionType as UnionT, applyTypeIntrinsic, baseType,
   instantiateClassType, instantiateInterfaceType, instantiateMixinType,
   instantiateTypeAliasType, isBigIntLiteralRaw, isNumericType, isOwnershipWrapper,
-  recursiveAliasKey, typeToString, unwrapAliases
+  mentionsTypeParams, recursiveAliasKey, typeToString, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { CheckerContext } from './context.zena';
@@ -566,10 +566,11 @@ function isBodyOf(parent: Node, child: Node): boolean {
 /**
  * The canonical `TypeParameterType`s a declaration's type parameters
  * stand for, each declared in the current type scope. Every parameter
- * is created before any bound or default resolves, so a bound may name
- * a parameter declared after it. A bound names a class, not a value, so
- * a resource class is spellable in one, as in an extends clause. Null
- * for a declaration with no parameters.
+ * is created before any bound resolves, so a bound may name a parameter
+ * declared after it; a default may only refer to earlier parameters so
+ * left-to-right substitution never leaves an unbound type parameter. A
+ * bound names a class, not a value, so a resource class is spellable in
+ * one, as in an extends clause. Null for a declaration with no parameters.
  */
 export function resolveTypeParameters(
   ctx: CheckerContext,
@@ -597,7 +598,21 @@ export function resolveTypeParameters(
     }
     let defaultAnn = tp.defaultType;
     if (defaultAnn != null) {
-      params[i].defaultType = resolveTypeAnnotation(ctx, defaultAnn, false);
+      let resolved = resolveTypeAnnotation(ctx, defaultAnn, false);
+      let forbidden = new Array<TypeParameterType>(params.length - i);
+      for (var k = i; k < params.length; k += 1) {
+        forbidden.push(params[k]);
+      }
+      if (mentionsTypeParams(resolved, forbidden)) {
+        ctx.error(
+          `Default type for '${tp.name}' can only refer to earlier type parameters.`,
+          DiagnosticCode.TypeMismatch,
+          defaultAnn.loc
+        );
+        params[i].defaultType = new ErrorType();
+      } else {
+        params[i].defaultType = resolved;
+      }
     }
   }
   return params;
