@@ -539,7 +539,8 @@ export let tests = suite('zena-lang:verifier', () => {
       result.describe(),
       "Counter.bumped: 'ensures (result > this.count)' is not proved. It fails when the " +
         'function is called with this.count = 2147483647, where result = -2147483648. ' +
-        'Nothing the verifier knows rules that out.',
+        'Nothing the verifier knows rules that out. ' +
+        "The verifier used the constructor of 'Counter' (line 7).",
     );
   });
 
@@ -835,6 +836,79 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(alone, 'gaugeLevel').verdict == Verdict.NotProved, 'gaugeLevel');
     isTrue(resultFor(alone, 'markAt').verdict == Verdict.NotProved, 'markAt');
     isTrue(resultFor(alone, 'pinAt').verdict == Verdict.Proved, 'pinAt');
+  });
+
+  test('the report of a proved clause lists the constructors its proof needs', async () => {
+    let verifier = await verified('constructors.zena');
+    // `rowCount` returns `this.rows`, and `Table`'s constructor
+    // requires `rows >= 0`.
+    let rowCount = resultFor(verifier, 'rowCount');
+    equal(rowCount.constructorsNeeded.length, 1);
+    equalText(rowCount.constructorsNeeded[0].className, 'Table');
+    equalText(
+      rowCount.describe(),
+      "Table.rowCount: 'ensures (result >= 0)' is proved. " +
+        "The proof needs the constructor of 'Table' (line 11).",
+    );
+    // `Ratio` has two constructors. The verifier does not know which
+    // one made the object, so the report lists both.
+    let bottom = resultFor(verifier, 'ratioBottom');
+    equal(bottom.constructorsNeeded[0].constructors.length, 2);
+    isTrue(bottom.describe().contains("The proof needs the constructors of 'Ratio' (line "));
+    // `tableRows` reads a field of a `Table`, and its clause is true
+    // whatever the field holds. The report lists no constructor.
+    let rows = resultFor(verifier, 'tableRows');
+    equal(rows.constructorsNeeded.length, 0);
+    equalText(rows.describe(), "tableRows: 'ensures (result == table.rows)' is proved.");
+    // `spanBesideTable` reads a `Span` and a `Table`, and only `Span`'s
+    // constructor makes its clause true.
+    let beside = resultFor(verifier, 'spanBesideTable');
+    equal(beside.constructorsNeeded.length, 1);
+    equalText(beside.constructorsNeeded[0].className, 'Span');
+    // The second clause of `tableCeiling` can be proved from the first,
+    // and the first needs `Table`'s constructor. Both reports list it.
+    for (let bound in ['1000', '2000']) {
+      let ceiling = resultFor(verifier, 'tableCeiling', `static ensures (result < ${bound})`);
+      isTrue(ceiling.verdict == Verdict.Proved, bound);
+      equal(ceiling.constructorsNeeded.length, 1);
+      equalText(ceiling.constructorsNeeded[0].className, 'Table');
+    }
+    // `eitherBound` is true because of `Table`'s constructor, and
+    // separately true because of `Span`'s. Without either one the
+    // other still proves it, so the report lists neither.
+    let either = resultFor(verifier, 'eitherBound');
+    isTrue(either.verdict == Verdict.Proved);
+    equal(either.constructorsNeeded.length, 0);
+    // `clamp` takes two integers and reads no object.
+    equal(resultFor(verifier, 'clamp').constructorsNeeded.length, 0);
+  });
+
+  test('the report of a clause that is not proved lists the constructors the verifier used', async () => {
+    let verifier = await verified('constructors.zena');
+    let reading = resultFor(verifier, 'meterReading');
+    equal(reading.constructorsUsed.length, 1);
+    isTrue(
+      reading.describe().contains(
+        "Nothing the verifier knows rules that out. " +
+          "The verifier used the constructor of 'Meter' (line "
+      )
+    );
+    // `Tagged<T>` is generic, and the verifier does not use the
+    // constructors of a generic class. The report lists none.
+    let tagged = resultFor(verifier, 'taggedN');
+    equal(tagged.constructorsUsed.length, 0);
+    isTrue(tagged.describe().endsWith('Nothing the verifier knows rules that out.'));
+  });
+
+  test("a constructor in another file is printed with that file's path", async () => {
+    // `borrowedScale` is in constructors-client.zena, and `Meter`'s
+    // constructor is in constructors.zena.
+    let both = await verified('constructors-client.zena');
+    let scale = resultFor(both, 'borrowedScale');
+    equal(scale.constructorsNeeded.length, 1);
+    isTrue(scale.describe().contains("the constructor of 'Meter' ("));
+    isTrue(scale.describe().contains('constructors.zena:'));
+    isFalse(scale.describe().contains('(line '));
   });
 
   test('a call forgets the fields its callee may write, and no others', async () => {

@@ -172,10 +172,35 @@ export final class FieldRead {
   new(this.text, this.value);
 }
 
+/**
+ * A class whose constructors the translation of a body used. When the
+ * body reads a field of an object of the class, the translation adds a
+ * formula saying that one of the class's constructors made the object
+ * (`Translator.#madeBy`).
+ */
+export final class ClassFacts {
+  /** The class's name as the source has it. */
+  className: String;
+  /** Where each constructor of the class is declared. */
+  constructors: GrowableArray<SourceLocation>;
+  /**
+   * A boolean variable that switches this class's formulas on. Each of
+   * them has the form "if `enabled`, then a constructor made this
+   * object". A question to the solver that assumes `enabled` uses what
+   * the constructors guarantee. A question that assumes its negation
+   * shows what can be proved without them.
+   */
+  enabled: Term;
+
+  new(this.className, this.constructors, this.enabled);
+}
+
 /** What `translate` makes of one body. */
 export final class Translation {
   terms: Terms;
   checks = new GrowableArray<ClauseCheck>();
+  /** The classes whose constructors the formulas use, one entry per class. */
+  classFacts = new GrowableArray<ClassFacts>();
   named = new GrowableArray<NamedValue>();
   /** The reference parameters that source variables name, for reports. */
   objects = new GrowableArray<NamedValue>();
@@ -1003,6 +1028,8 @@ final class Translator {
    * (`#madeBy`). An object's formula is made once for the body.
    */
   #made = new HashMap<WasmStruct, GrowableArray<MadeObject>>();
+  /** The `ClassFacts` of each class whose constructors this body's formulas use, by the class's struct. */
+  #classFacts = new HashMap<WasmStruct, ClassFacts>();
   /**
    * The objects supposed made in the block being translated
    * (`#supposeMade`): a block grants an object's formula once.
@@ -3498,10 +3525,48 @@ final class Translator {
       for (let maker in makers) {
         made = terms.or(made, this.#pastAllocation(object, maker, constructors.bodies));
       }
+      if (made != terms.booleanConstant(true)) {
+        made = terms.implies(this.#factsOf(struct, makers).enabled, made);
+      }
       known.push(new MadeObject(object, struct, made));
       return made;
     }
     return terms.booleanConstant(true);
+  }
+
+  /**
+   * The `ClassFacts` of the class whose struct is `struct`. It is made
+   * the first time the body reads a field of an object of the class,
+   * and there is one per class for the whole body.
+   *
+   * The `enabled` variable is made as belonging to no block of the
+   * body (block -1). The reason is loops. To ask whether one pass
+   * through a loop keeps an invariant, `#afterEdge` replaces every
+   * variable that belongs to a block inside the loop with a new
+   * variable, because the next pass computes new values. `enabled`
+   * must not be replaced: the verifier assumes it once, and that has
+   * to switch on the class's formulas in every pass. The variable
+   * that means "this clause is proved" (`ClauseCheck.established`) is
+   * made the same way for the same reason.
+   */
+  #factsOf(struct: WasmStruct, makers: GrowableArray<Maker>): ClassFacts {
+    if (let (true, facts) = this.#classFacts.get(struct)) {
+      return facts;
+    }
+    let places = new GrowableArray<SourceLocation>();
+    var className = '';
+    for (let maker in makers) {
+      className = maker.func.classType?.name ?? className;
+      let loc = maker.func.node?.loc;
+      if (loc != null) {
+        places.push(loc);
+      }
+    }
+    let enabled = this.#unknown(`constructors of ${className}`, Sort.boolean(), -1);
+    let facts = new ClassFacts(className, places, enabled);
+    this.#classFacts[struct] = facts;
+    this.#result.classFacts.push(facts);
+    return facts;
   }
 
   /**

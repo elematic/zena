@@ -428,6 +428,51 @@ export function rootIsMarked(root: Root): boolean
   return root is Marked;
 }
 
+// The functions below test which constructors the report of a proved
+// clause lists (`ClauseResult.constructorsNeeded`).
+
+// The report lists no constructor. The function reads a field of a
+// `Table`, so the verifier uses `Table`'s constructor, but the clause
+// is true whatever `rows` holds.
+export function tableRows(table: Table): i32
+  ensures (result == table.rows)
+{
+  return table.rows;
+}
+
+// The report lists `Span`'s constructor only. The clause is true
+// because `Span`'s constructor requires `width > 0` and sets
+// `end = start + width`. `Table`'s constructor says nothing that
+// helps, though the function reads `table.rows`.
+export function spanBesideTable(span: Span, table: Table): i32
+  ensures (result > 0)
+{
+  return if (table.rows > 5) span.width else span.end - span.start;
+}
+
+// The report lists no constructor, though the clause is true only
+// because of the constructors. `Table`'s constructor requires
+// `rows >= 0`, which proves the clause. `Span`'s constructor requires
+// `width > 0`, which also proves it. With either constructor ignored,
+// the other still proves the clause. So the proof needs neither one
+// alone, and an edit to one of the two cannot undo it.
+export function eitherBound(table: Table, span: Span): boolean
+  ensures (result)
+{
+  return table.rows >= 0 || span.width > 0;
+}
+
+// The reports of both clauses list `Table`'s constructor. The first
+// clause is true because the constructor requires `rows < 1000`. The
+// second can be proved from the first alone, so it depends on the
+// constructor through the first.
+export function tableCeiling(table: Table): i32
+  static ensures (result < 1000)
+  static ensures (result < 2000)
+{
+  return table.rows;
+}
+
 export function main(): i32 {
   let table = new Table(3, 4);
   let span = new Span(1, 2);
@@ -451,7 +496,8 @@ export function main(): i32 {
     taggedN(new Tagged<i32>(1, 2)) + wideWidth(Wide.of(span)) + wideWidth(new Wide(new Span(0, 20))) +
     sizedSize(new Crate(1)) + marks() + cellRow(new Cell(1, 2)) + cellRow(new Cell.origin()) +
     positiveN(new Forwarded(0 - 1)) + positiveN(new Positive(1)) + strictN(new Strict(1)) +
-    presetN(new Preset()) + levelRank(new High(3)) + levelRank(new Low());
+    presetN(new Preset()) + levelRank(new High(3)) + levelRank(new Low()) + tableRows(table) +
+    spanBesideTable(span, table) + tableCeiling(table) + (if (eitherBound(table, span)) 1 else 0);
 }
 
 function marks(): i32 {

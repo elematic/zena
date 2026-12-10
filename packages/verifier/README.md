@@ -283,7 +283,7 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   apart when the failure does not:
 
   ```
-  writesEither: 'ensures (other.count == old(other.count))' is not proved. It fails when the function is called with counter and other the same object, other.count = 134217728, where result = 0. Nothing the verifier knows rules that out.
+  writesEither: 'ensures (other.count == old(other.count))' is not proved. It fails when the function is called with counter and other the same object, other.count = 134217728, where result = 0. Nothing the verifier knows rules that out. The verifier used the constructor of 'Counter' (line 7).
   ```
 
 - **A call forgets the mutable fields its callee may write.** Those
@@ -419,6 +419,37 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   For a class with several constructors a clause has to hold whichever
   made the object. A subclass's object also has what the superclass's
   constructor gives, since the subclass's constructor runs it.
+
+  The proof of `size`'s clause depends on `Table`'s constructor. If
+  someone later changes the initializer of `#cells`, the clause on
+  `size` stops being proved, and the message appears at `size`, not
+  at the constructor. So the report of a proved clause says which
+  constructors the proof needs:
+
+  ```
+  Table.size: 'ensures (result == this.rows * this.columns)' is proved. The proof needs the constructor of 'Table' (line 6).
+  ```
+
+  A constructor is listed only when the clause cannot be proved
+  without it. A function that reads `table.rows` and ensures
+  `result == table.rows` lists none.
+
+  A clause that is not proved lists the constructors the verifier had
+  used when it found the failure: "The verifier used the
+  constructor of 'Table' (line 6)." If you expected a constructor to
+  rule the failure out and it is not listed, the verifier did not use
+  it, for one of the reasons below.
+
+  A failure that is certain lists no constructor. Its report ends
+  after the values, as in "It fails for n = -1." or "It always
+  fails.". The verifier has then shown that every call with those
+  arguments fails, whatever the fields of the objects hold. What a
+  constructor guarantees is about those fields, so a list of
+  constructors would add nothing.
+
+  In the API, `ClauseResult.constructorsNeeded` and
+  `ClauseResult.constructorsUsed` hold the classes and where each
+  constructor is declared.
 
   The constructor ran at an earlier time, so what it read of a `var`
   field, of a module variable that can change or of an array's

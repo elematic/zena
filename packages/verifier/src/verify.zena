@@ -24,6 +24,7 @@ import {WasmFunction} from 'compiler/codegen/wasm-module';
 import {columnAt, lineAt} from 'compiler/line-index';
 import {Answer, SmtSolver, signed} from 'zena-lang:smt';
 import {
+  ClassFacts,
   ClauseCheck,
   NamedValue,
   Question,
@@ -32,7 +33,7 @@ import {
   displayName,
   translate
 } from './translate.zena';
-import {Term} from 'zena-lang:smt';
+import {Term, Terms} from 'zena-lang:smt';
 import {Constructors} from './constructors.zena';
 import {WriteBounds} from './writes.zena';
 
@@ -102,6 +103,20 @@ export final class ClauseResult {
    * failure. What the verifier does not know is whether one can.
    */
   var restsOnCallState = false;
+  /**
+   * With `Proved`: the classes whose constructors the proof needs. If
+   * the verifier knew nothing from the constructors of one of these
+   * classes, it could not prove the clause. So an edit to one of those
+   * constructors can undo the proof.
+   */
+  var constructorsNeeded = new GrowableArray<ClassFacts>();
+  /**
+   * With `NotProved` and not `isExact`: the classes whose constructors
+   * the verifier had used in the question for which the solver found
+   * the reported failure. The failure was found although the verifier
+   * knew what those constructors guarantee.
+   */
+  var constructorsUsed = new GrowableArray<ClassFacts>();
 
   new(
     this.functionName,
@@ -184,7 +199,12 @@ export final class ClauseResult {
       `${this.functionName}: the call of '${callee}': '${this.clause.text}'`
     };
     if (this.verdict == Verdict.Proved) {
-      return `${subject} is proved.`;
+      let from = this.#constructorsOf(this.constructorsNeeded);
+      return if (from.isEmpty) {
+        `${subject} is proved.`
+      } else {
+        `${subject} is proved. The proof needs ${from}.`
+      };
     }
     if (this.verdict == Verdict.GaveUp) {
       return `${subject} is not proved within the limit.`;
@@ -198,6 +218,11 @@ export final class ClauseResult {
         values = listed(values, entry);
       }
     }
+    // A failure that is not exact also lists the constructors the
+    // verifier had used. A reader who expected a constructor's
+    // `requires` to rule the failure out can then go and look at it.
+    let from = this.#constructorsOf(this.constructorsUsed);
+    let used = if (from.isEmpty) '' else ` The verifier used ${from}.`;
     if (this.stage == Stage.AfterTurn) {
       // The turn's start is any state the invariant allows, so the loop
       // may never get there.
@@ -208,7 +233,7 @@ export final class ClauseResult {
       let turn = if (start.isEmpty) 'A turn of the loop' else `A turn of the loop that starts with ${start}`;
       let given = if (values.isEmpty) '' else `, for ${values}`;
       return `${subject} is not proved. ${turn} does not keep it${given}. ` +
-        'The verifier does not know whether the loop gets there.';
+        `The verifier does not know whether the loop gets there.${used}`;
     }
     let place = if (this.stage == Stage.OnEntry) ' when the loop is entered' else '';
     if (this.isExact) {
@@ -229,7 +254,7 @@ export final class ClauseResult {
     if (this.restsOnCallState && !state.isEmpty) {
       let given = if (values.isEmpty) '' else ` for ${values}`;
       return `${subject} is not proved. It fails${place}${given} when the function is called ` +
-        `with ${state}${result}. Nothing the verifier knows rules that out.`;
+        `with ${state}${result}. Nothing the verifier knows rules that out.${used}`;
     }
     let detail = if (values.isEmpty) {
       `can fail${place}${result}`
@@ -239,7 +264,30 @@ export final class ClauseResult {
     let called = if (state.isEmpty) '' else `, with ${state} when the function is called`;
     return `${subject} is not proved. The verifier does not know what a field or a module ` +
       'variable holds when the function is called, what a call returns or writes, or what a ' +
-      `loop leaves in its variables, and with those unknown it ${detail}${called}.`;
+      `loop leaves in its variables, and with those unknown it ${detail}${called}.${used}`;
+  }
+
+  /**
+   * The text a report uses for the constructors of `classes`, such as
+   * `the constructor of 'Table' (line 11)`. Several classes are joined
+   * with commas and "and". A constructor in the same file as this
+   * result is printed as `line N`, and one in another file as
+   * `path:N`. Returns '' when `classes` is empty.
+   */
+  #constructorsOf(classes: GrowableArray<ClassFacts>): String {
+    let own = this.path;
+    let named = new GrowableArray<String>();
+    for (let facts in classes) {
+      let places = new GrowableArray<String>();
+      for (let loc in facts.constructors) {
+        let line = lineAt(loc.path, loc.start);
+        places.push(if (loc.path == own) `line ${line}` else `${loc.path}:${line}`);
+      }
+      let noun = if (places.length > 1) 'constructors' else 'constructor';
+      let where = if (places.length == 0) '' else ` (${joined(places)})`;
+      named.push(`the ${noun} of '${facts.className}'${where}`);
+    }
+    return joined(named);
   }
 }
 
@@ -281,6 +329,45 @@ function assumptionsOf(list: GrowableArray<Term>) {
     assumptions[index] = list[index];
   }
   return assumptions;
+}
+
+/**
+ * A proved clause, with what `Verifier.#findConstructorsNeeded` has to
+ * know about how it was proved.
+ */
+final class Proof {
+  check: ClauseCheck;
+  result: ClauseResult;
+  /**
+   * How long the list of assumptions (`supposed` in `Verifier.#verify`)
+   * was when the clause was proved. The proof could use those entries
+   * and no later ones.
+   */
+  supposedBefore: i32;
+  /**
+   * The assumptions the solver said it used to prove the clause. The
+   * solver's name for this list is `SmtSolver.failedAssumptions`: the
+   * assumptions that cannot all be true together with "the clause
+   * fails".
+   */
+  assumptionsUsed: GrowableArray<Term>;
+
+  new(this.check, this.result, this.supposedBefore, this.assumptionsUsed);
+}
+
+/**
+ * Whether `mark` belongs to a proved clause that needs the constructors
+ * of `facts`' class. Each clause has a boolean variable that means "this
+ * clause is proved" (`ClauseCheck.established`), and `mark` is compared
+ * with the variables of the clauses in `proofs`.
+ */
+function clauseNeeds(proofs: GrowableArray<Proof>, mark: Term, facts: ClassFacts): boolean {
+  for (let proof in proofs) {
+    if (proof.check.established == mark && proof.result.constructorsNeeded.contains(facts)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** A body handed over and not yet verified. */
@@ -458,11 +545,26 @@ export final class Verifier implements LoweredBodySink {
     // supposition, since the formulas past its check have it built in.
     let supposed = new GrowableArray<Term>();
     let marks = new GrowableArray<Term>();
+    // Every question also assumes each class's variable
+    // (`ClassFacts.enabled`), which switches on what the verifier knows
+    // from that class's constructors. The variables are also added to
+    // `marks`, the list of variables that are the verifier's own and
+    // stand for no value of the program. When a clause can fail, the
+    // code that writes the report treats every variable of the failing
+    // formula that is not an argument, not in `marks` and not a field
+    // at the call as a value the verifier does not know.
+    let classes = translation.classFacts;
+    for (let facts in classes) {
+      supposed.push(facts.enabled);
+      marks.push(facts.enabled);
+    }
     for (let check in translation.checks) {
       if (!terms.isConstant(check.established)) {
         marks.push(check.established);
       }
     }
+    // The proofs in the order they were found.
+    let proofs = new GrowableArray<Proof>();
     // A proof can need a clause that comes after it in the body: a loop's
     // invariant, one that a later statement of the same loop keeps. So
     // the clauses not yet proved are asked about again while a round
@@ -480,14 +582,24 @@ export final class Verifier implements LoweredBodySink {
           continue;
         }
         let check = translation.checks[index];
-        let result = this.#ask(name, check, translation, solver, supposed, marks, results);
+        let assumptionsUsed = new GrowableArray<Term>();
+        let supposedBefore = supposed.length;
+        let result = this.#ask(name, check, translation, solver, supposed, marks, results, assumptionsUsed);
         result.callee = check.callee;
         result.callSite = check.callSite;
         found[index] = result;
-        if (result.verdict == Verdict.Proved && !terms.isConstant(check.established)) {
-          supposed.push(check.established);
-          hasNews = true;
+        if (result.verdict == Verdict.Proved) {
+          proofs.push(new Proof(check, result, supposedBefore, assumptionsUsed));
+          if (!terms.isConstant(check.established)) {
+            supposed.push(check.established);
+            hasNews = true;
+          }
         }
+      }
+    }
+    if (classes.length > 0) {
+      for (let proof in proofs) {
+        this.#findConstructorsNeeded(proof, proofs, classes, supposed, terms, solver);
       }
     }
     for (let result in found) {
@@ -498,9 +610,110 @@ export final class Verifier implements LoweredBodySink {
   }
 
   /**
-   * Asks the solver a clause's questions, supposing `supposed`. The
-   * clause is proved when no question has an answer. The first answer
-   * found is the one reported.
+   * Fills in `proof.result.constructorsNeeded`: the classes whose constructors
+   * the proof of this clause needs.
+   *
+   * Background. A clause has one or more questions for the solver. Each
+   * question is a formula that is true exactly when the clause fails.
+   * The solver answers `Unsatisfiable` when no values make the formula
+   * true, and a clause is proved when the solver gives that answer to
+   * every one of its questions. This clause was proved with every
+   * class's variable (`ClassFacts.enabled`) assumed true.
+   *
+   * To test one class, this method asks the solver each of the
+   * clause's questions again, with that class's variable assumed
+   * false. That switches off what the verifier knew from the class's
+   * constructors. If the solver now gives another answer than
+   * `Unsatisfiable` to one of the questions, the clause is not proved
+   * without the class, and the class is added.
+   *
+   * Two details:
+   *
+   * - Earlier clauses. When this clause was proved, the solver could
+   *   assume the clauses of the same function that were proved before
+   *   it. Each such clause has a
+   *   boolean variable that means "this clause is proved"
+   *   (`ClauseCheck.established`), and those variables are among the
+   *   first `supposedBefore` entries of `supposed`. The test assumes
+   *   them too, except the variable of a clause that itself needs the
+   *   class being tested (`clauseNeeds`): with the class switched off,
+   *   that clause is not proved. `proofs` is in the order the proofs
+   *   were found, so `constructorsNeeded` of every earlier clause is already
+   *   filled in.
+   * - Which classes are tested. After a proof the solver lists the
+   *   assumptions it used (`proof.assumptionsUsed`). A class is tested
+   *   when its variable is in that list. A class is also tested when
+   *   the list has the variable of an earlier clause, and that earlier
+   *   clause needs the class. No other class can matter. The solver's
+   *   list can include an assumption the proof did not need, which is
+   *   why each of these classes is still tested.
+   *
+   * When two classes are each enough to prove the clause, switching
+   * off either one leaves the other, so neither is added.
+   */
+  #findConstructorsNeeded(
+    proof: Proof,
+    proofs: GrowableArray<Proof>,
+    classes: GrowableArray<ClassFacts>,
+    supposed: GrowableArray<Term>,
+    terms: Terms,
+    solver: SmtSolver,
+  ): void {
+    let candidates = new GrowableArray<ClassFacts>();
+    for (let term in proof.assumptionsUsed) {
+      for (let facts in classes) {
+        if (facts.enabled == term && !candidates.contains(facts)) {
+          candidates.push(facts);
+        }
+      }
+      for (let earlier in proofs) {
+        if (earlier === proof) {
+          break;
+        }
+        if (earlier.check.established == term) {
+          for (let facts in earlier.result.constructorsNeeded) {
+            if (!candidates.contains(facts)) {
+              candidates.push(facts);
+            }
+          }
+        }
+      }
+    }
+    let asked = new GrowableArray<Term>();
+    for (let facts in candidates) {
+      var isNeeded = false;
+      for (let question in proof.check.questions) {
+        asked.clear();
+        asked.push(question.fails);
+        for (let index in 0..proof.supposedBefore) {
+          let term = supposed[index];
+          if (term == facts.enabled) {
+            asked.push(terms.not(term));
+          } else if (!clauseNeeds(proofs, term, facts)) {
+            asked.push(term);
+          }
+        }
+        if (solver.check(assumptionsOf(asked), this.conflictBudget) != Answer.Unsatisfiable) {
+          isNeeded = true;
+          break;
+        }
+      }
+      if (isNeeded) {
+        proof.result.constructorsNeeded.push(facts);
+      }
+    }
+  }
+
+  /**
+   * Asks the solver a clause's questions, each with the assumptions in
+   * `supposed`. The clause is proved when the solver answers
+   * `Unsatisfiable` to every question. The first question it answers
+   * `Satisfiable` is the one reported: the solver's values for it are
+   * an example in which the clause fails.
+   *
+   * For each question the solver answers `Unsatisfiable`, the
+   * assumptions the solver said it used are added to
+   * `assumptionsUsed` (`SmtSolver.failedAssumptions`).
    */
   #ask(
     name: String,
@@ -510,6 +723,7 @@ export final class Verifier implements LoweredBodySink {
     supposed: GrowableArray<Term>,
     marks: GrowableArray<Term>,
     results: i32,
+    assumptionsUsed: GrowableArray<Term>,
   ): ClauseResult {
     let terms = translation.terms;
     var verdict = Verdict.Proved;
@@ -529,6 +743,10 @@ export final class Verifier implements LoweredBodySink {
       }
       if (answer != Answer.Unsatisfiable) {
         verdict = Verdict.GaveUp;
+      } else {
+        for (let term in solver.failedAssumptions()) {
+          assumptionsUsed.push(term);
+        }
       }
     }
     let none = new GrowableArray<ExampleValue>();
@@ -536,6 +754,12 @@ export final class Verifier implements LoweredBodySink {
       return new ClauseResult(name, check.clause, verdict, none, true);
     }
     let variables = terms.variablesIn(failed.fails);
+    let constructorsUsed = new GrowableArray<ClassFacts>();
+    for (let facts in translation.classFacts) {
+      if (variables.contains(facts.enabled)) {
+        constructorsUsed.push(facts);
+      }
+    }
     // The parameters that are objects, of the ones the question is
     // about. The solver is free to make two of them one object, and does
     // so whether or not the failure needs it. So an answer that keeps
@@ -632,6 +856,9 @@ export final class Verifier implements LoweredBodySink {
     result.atCall = atCall;
     result.sameObjects = sameObjects;
     result.restsOnCallState = restsOnCallState && !isExact;
+    if (!isExact) {
+      result.constructorsUsed = constructorsUsed;
+    }
     return result;
   }
 

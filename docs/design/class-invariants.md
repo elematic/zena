@@ -394,27 +394,59 @@ a program and in a package verified by itself with the stand-in type
 arguments of library-proofs.md. Also not built: a class with a
 constructor the compiler makes, which is every case class, and a
 `static requires` of a class that is not `final`. Both wait for the
-compiler to hand those constructors over. A report also does not yet
-say which constructor a proof rested on ("What it costs" below).
+compiler to hand those constructors over. When the verifier does not
+use a class's constructors, its report does not yet say why.
 
 ### What it costs
 
-- **A proof in a method depends on a constructor.** An edit to an
-  initializer can make a clause of a method unprovable, and the report
-  is at the method. The report has to say which facts from which
-  constructor the verifier had, so that the edit can be found.
+- **A proof in a method depends on a constructor.** `Grid.size` in
+  the overview is proved from the initializer of `#cells`. If someone
+  changes that initializer, the clause on `size` stops being proved,
+  and the message appears at `size`, where nothing was edited. So the
+  verifier's report says which constructors were involved, each with
+  its class and line:
+  - The report of a proved clause lists the constructors the proof
+    needs: "The proof needs the constructor of 'Grid' (line 6)."
+    To find them, the verifier tries the proof again with everything
+    it knew from one class's constructors switched off. If the proof
+    then fails, that class is listed. A constructor the verifier used
+    but the proof did not need is not listed. Someone about to edit a
+    constructor can search the package's report for it and see which
+    proofs the edit could undo.
+  - The report of a clause that is not proved lists the constructors
+    the verifier had used when it found the failure: "The verifier
+    used the constructor of 'Grid' (line 6)." If a constructor the
+    reader expected is not listed, the verifier did not use it. The
+    sentence is left out when the failure is certain. Such a report
+    ends after the values, as in "It fails for n = -1.": the verifier
+    has shown that every call with those arguments fails, whatever
+    the fields of the objects hold. What a constructor guarantees is
+    about those fields, so a list of constructors would add nothing.
+
+  The report gives the constructor's line. It does not say which
+  `requires` clause or initializer of that constructor mattered.
+
 - **The facts stay inside a package.** A proof in one package that
-  rested on an initializer in another would break with a release that
-  changed no declaration. So the verifier uses the facts from
+  depended on an initializer in another would break with a release
+  that changed none of the other package's types or clauses. So the
+  verifier uses the facts from
   constructors only for the classes of the package it is verifying
-  (verifier.md, "Facts across a package boundary"). Another package gets the invariants the class
-  declares, and a command writes those from the facts.
+  (verifier.md, "Facts across a package boundary"). When it verifies
+  another package, it knows of the class only what the class's source
+  states in clauses and invariants. verifier.md, "Clauses written by a
+  tool", describes a command, not built yet, that writes those clauses
+  and invariants from what the verifier knows inside the package.
 - **A value from a function with no clauses is unknown**, as in
   `Index` in the overview. A declared invariant, or an `ensures` on
   that function, supplies the condition.
 - **Work for the verifier.** Each object of the class that a function
   reads costs a reading of the class's initializer lists. The verifier
-  reads a callee's clauses once per call in the same way.
+  reads a callee's clauses once per call in the same way. Finding the
+  constructors a proof needs costs more questions to the solver: for
+  each proved clause, and each class whose constructors that proof
+  used, the verifier asks the clause's questions once more. Most
+  clauses have one question, and a loop invariant has one for each
+  way into the loop's header.
 
 What an edit to an initializer can break is limited by the clause's
 marker (verifier.md, "Builds"). A proof that is lost never makes a
@@ -1156,11 +1188,17 @@ would say nothing about the value those reads give, and
   [facts from constructors](#facts-from-constructors) a class declares
   such an invariant only for the promise, so the repetition may be
   rare.
-- **Reports that name the facts used.** When a clause of a method is
-  not proved, the report should say what the verifier knew of `this`
-  from which constructor, so that an edit to an initializer can be
-  found ([What it costs](#what-it-costs)). The form of that report is
-  not designed.
+- **What a report says about constructors.** A report lists the
+  constructors a proof needs, and the constructors the verifier had
+  used when a clause was not proved
+  ([What it costs](#what-it-costs)). Two things are missing:
+  - Which part of the constructor mattered: which `requires` clause
+    or which initializer.
+  - Why the verifier did not use a class's constructors. The verifier
+    does not use the constructors of a case class, for example
+    ([In ZIR](#in-zir)). A programmer who expects a case class's
+    constructor to prove a clause sees a failure with no constructor
+    listed, and nothing tells them that case classes are skipped.
 - **A lint for a constructor's `ensures`.** A constructor's `ensures`
   that reads only fields of `this` that cannot change, and no
   parameter, either follows from the `requires` clauses and the

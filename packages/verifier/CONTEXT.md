@@ -206,6 +206,78 @@ the arguments (`example`), a failure's result holds:
 All of it is read from the first answer, before `#isReal` asks its
 question, which replaces the answer.
 
+A result also says which constructors were involved. "What a
+constructor says of every object" below explains where the verifier
+uses a constructor. The examples here are in
+`test-files/constructors.zena`.
+
+- **`ClauseResult.constructorsNeeded`: for a proved clause, the classes whose
+  constructors the proof needs.** `Table.rowCount` returns `this.rows`
+  and ensures `result >= 0`. That is true only because `Table`'s
+  constructor has `requires (rows >= 0 ...)`. So the result lists
+  `Table`, and the report ends "The proof needs the constructor of
+  'Table' (line 11)."
+- **How the verifier finds those classes.** For each class whose
+  constructors it used in a function, the translation makes one
+  boolean variable (`ClassFacts.enabled`, `Translator.#factsOf`). Every
+  formula that comes from that class's constructors has the form "if
+  the variable is true, then ...". When the verifier asks the solver
+  about a clause, it tells the solver that all of these variables are
+  true, so the verdicts are the same as they were without the
+  variables. After a clause is proved, `Verifier.#findConstructorsNeeded`
+  asks the solver about the same clause again, and this time tells it
+  that one class's variable is false. That switches off everything
+  the verifier knew from that class's constructors. If the solver can
+  no longer prove the clause, the proof needs that class, and the
+  class is added to `constructorsNeeded`.
+- **A class is tested this way only if the solver used its variable
+  in the first proof.** The verifier hands the solver a list of
+  assumptions with each question, and the class variables are among
+  them. After a proof, the solver lists the assumptions that the
+  proof used (`SmtSolver.failedAssumptions`, kept in
+  `Proof.assumptionsUsed`). A class whose variable is not in that
+  list cannot matter, so the verifier asks no second question for it.
+
+  The solver's list can be too long: it can contain an assumption
+  that the proof could have done without. So being in the list does
+  not show that a class is needed, and the verifier asks the second
+  question for each class in the list. `tableRows` shows the
+  difference between a constructor the verifier used and one a proof
+  needs. It returns `table.rows` and ensures `result == table.rows`.
+  The formulas for `table.rows` include what `Table`'s constructor
+  guarantees, so the verifier used the constructor. The clause is
+  proved with `Table`'s variable false as well, so
+  `constructorsNeeded` is empty.
+
+- **A clause can be proved from an earlier clause of the same
+  function.** `tableCeiling` has `static ensures (result < 1000)`
+  followed by `static ensures (result < 2000)`. Once the first is
+  proved, the solver may assume it when proving the second. The first
+  needs `Table`'s constructor. So when the verifier switches off
+  `Table`'s constructor to test the second clause, it also stops the
+  solver from assuming the first clause. Otherwise the second would
+  still be proved from the first, and `constructorsNeeded` would wrongly be
+  empty.
+- **Two classes that are each enough are both left out.** Suppose a
+  clause is true because of `Table`'s constructor, and separately
+  true because of `Span`'s. With either one switched off, the other
+  still proves the clause, so neither class is added to `constructorsNeeded`
+  and the report says only "is proved." That fits what the list is
+  for: an edit to one of those two constructors cannot undo this
+  proof.
+- **`ClauseResult.constructorsUsed`: for a clause that is not proved,
+  the classes whose constructors the verifier had used** in the
+  question for which the solver found the reported failure. These are
+  the classes whose variable appears in that question's formula. The list is left empty for an exact
+  failure (`isExact`, "When a failure is a real one"), whose report
+  ends after the values, as in "It fails for n = -1.". The verifier
+  has then shown that every call with those arguments fails, whatever
+  the fields of the objects hold. What a constructor guarantees is
+  about those fields, so the list would add nothing.
+- **A constructor is printed as its line number.** When it is in a
+  different file from the clause, the file's path is printed too
+  (`#constructorsOf`).
+
 A function's name is `displayName`'s: a method's is `Class.method`
 with the class as the source names it. The compiler's own name has the
 class's key, which ends in a number that differs between compiles.
@@ -620,8 +692,8 @@ point below.
 
 Not done: the relation between a subclass's `super(...)` arguments
 and the superclass's fields (the value comes back through `mv.get`,
-which has no term), and a report that says which constructor a proof
-rested on.
+which has no term), and a report that says why the verifier did not
+use a class's constructors.
 
 ## How arrays are read
 
