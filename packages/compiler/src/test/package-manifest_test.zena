@@ -572,5 +572,35 @@ export let tests = suite("Package Manifest", () => {
       equal(uiDeps["helper"], "helper");
       equal(uiDeps["zenafx"], "zenafx");
     });
+
+    test("makes sibling linked packages visible to other linked packages", async () => {
+      let host = new MockHost();
+      host.addFile("/consumer/zena-package.json", `{
+        "workspace": {"packages": ["packages/*"]}
+      }`);
+      host.addFile("/consumer/packages/app/zena-package.json", `{
+        "name": "app"
+      }`);
+      host.addFile("/consumer/.zena/links.json", `{
+        "version": 1,
+        "links": {
+          "lattice:runtime": "/ext/lattice/packages/runtime",
+          "zena-lang:semver": "/ext/zena/packages/semver"
+        }
+      }`);
+      host.addFile("/ext/lattice/packages/runtime/zena-package.json", `{
+        "name": "lattice:runtime"
+      }`);
+      host.addFile("/ext/zena/packages/semver/zena-package.json", `{
+        "name": "zena-lang:semver"
+      }`);
+
+      let packages = await loadWorkspace(host, "/consumer");
+      let appDeps = packages["app"].dependencies as HashMap<String, String>;
+      equal(appDeps["lattice:runtime"], "lattice:runtime");
+      equal(appDeps["zena-lang:semver"], "zena-lang:semver");
+      let runtimeDeps = packages["lattice:runtime"].dependencies as HashMap<String, String>;
+      equal(runtimeDeps["zena-lang:semver"], "zena-lang:semver");
+    });
   });
 });

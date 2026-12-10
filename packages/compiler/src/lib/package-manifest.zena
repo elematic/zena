@@ -368,18 +368,25 @@ final class WorkspaceLoader {
   }
 
   async #registerLinkedPackages(): Future<void> {
+    let loadedLinks = new HashMap<String, String>();
     for (let linkName in this.#links.keys()) {
       let targetDir = this.#links[linkName];
       let key = await this.#loadPackageAt(targetDir);
+      loadedLinks[linkName] = key;
       if (linkName != key && !this.#result.has(linkName)) {
         let alias = new PackageConfig("", null);
         alias.aliasOf = key;
         this.#result[linkName] = alias;
       }
-      for (let wsKey in this.#workspaceKeys) {
-        let deps = this.#result[wsKey].dependencies;
-        if (deps != null && !deps.has(linkName)) {
-          deps[linkName] = key;
+    }
+    for (let linkName in loadedLinks.keys()) {
+      let key = loadedLinks[linkName];
+      for (let pkgKey in this.#result.keys()) {
+        if (pkgKey != key) {
+          let deps = this.#result[pkgKey].dependencies;
+          if (deps != null && !deps.has(linkName)) {
+            deps[linkName] = key;
+          }
         }
       }
     }
