@@ -18,17 +18,17 @@ final class Point {
   new(this.x, this.y) {}
 
   // Parse an integer `x,y` coordinate or signed offset pair.
-  static parse(text: String): inline (true, Point) | inline (false, _) {
+  static parse(text: String): inline Option<Point> {
     let parts = text.split(',', { trim: true });
     if (parts.length != 2) {
-      return (false, _);
+      return none;
     }
     if (let (true, x) = parseI64(parts[0])) {
       if (let (true, y) = parseI64(parts[1])) {
-        return (true, new Point(x as f64, y as f64));
+        return some(new Point(x as f64, y as f64));
       }
     }
-    return (false, _);
+    return none;
   }
 
   operator -(other: Point): Point {
@@ -87,29 +87,29 @@ sealed class Clue {
   case Midpoint(target: String, first: String, second: String)
 
   // Parse a single instruction line into a `Clue`.
-  static parse(line: String): inline (true, Clue) | inline (false, _) {
+  static parse(line: String): inline Option<Clue> {
     let words = line.split(' ', { omitEmpty: true });
     if (words.length < 4 || words[1] != 'is') {
-      return (false, _);
+      return none;
     }
     return match (words[2]) {
       case 'at' if words.length == 4: {
         if (let (true, point) = Point.parse(words[3])) {
-          (true, new At(words[0], point));
+          some(new At(words[0], point));
         } else {
-          (false, _);
+          none;
         };
       }
       case 'between' if words.length == 6
-        && words[4] == 'and': (true, new Midpoint(words[0], words[3], words[5]))
+        && words[4] == 'and': some(new Midpoint(words[0], words[3], words[5]))
       case let offsetText if words.length == 5 && words[3] == 'from': {
         if (let (true, delta) = Point.parse(offsetText)) {
-          (true, new Offset(words[0], words[4], delta));
+          some(new Offset(words[0], words[4], delta));
         } else {
-          (false, _);
+          none;
         };
       }
-      case _: (false, _)
+      case _: none
     };
   }
 
