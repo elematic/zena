@@ -10,7 +10,7 @@
  */
 import {
   ClassKey, getClassKey, getClassMethodKey, getClassPrivateFieldKey, unwrapAliases,
-  pendingSomeClass, parseI64OrU64Literal,
+  pendingSomeClass, pendingSomeTuple, parseI64OrU64Literal,
 } from '../codegen-utils.zena';
 import {
   BindingPattern, BindingProperty, BlockStatement, BooleanLiteral, CatchClause, ClassDeclaration, ClassPattern, Expression, FieldDefinition, ForStatement, Identifier, IfExpression, IfStatement, LetPatternCondition, LiteralPattern, MatchExpression, Node, RecordPattern, Statement, ThrowExpression, TryExpression, TuplePattern, UsingStatement, ShieldedStatement, VariableDeclaration, WhileStatement, ExpressionStatement, NullLiteral, NumberLiteral, StringLiteral, BinaryExpression, CallExpression, ForInStatement, IdentifierPattern, IndexExpression, MemberExpression, RangeExpression,
@@ -38,7 +38,7 @@ import {
 import { IrBody, IrOp, IrRefField, IrRefFunc, IrRefGlobal, IrRefTag } from './ir.zena';
 import { lowerLoopInvariants } from './contracts.zena';
 import { emitGeneratorDispose } from './generators.zena';
-import { boxInline, heldInline, lowerIntoSlots, memberTest, returnInlineTail, coalesceArmAdaptation, exactLiteralFields, inSuspensionBody, lowerExpr, lowerExprRaw, lowerOptionalChainCoalesce, lowerStmt, multiSource, MultiValues, inlineMembersMatching, pathElements, representativeMember, tupleRestIndexOf, unboxTuples, packHeldRecord, returnSlotVt, suspendOnFuture, throwStmt, varDecl } from './lowering.zena';
+import { boxInline, heldInline, lowerIntoSlots, memberTest, returnInlineTail, coalesceArmAdaptation, exactLiteralFields, inSuspensionBody, lowerExpr, lowerExprRaw, lowerOptionalChainCoalesce, lowerStmt, multiSource, MultiValues, inlineMembersMatching, pathElements, representativeMember, tupleRestIndexOf, tupleTagTest, unboxTuples, packHeldRecord, returnSlotVt, suspendOnFuture, throwStmt, varDecl } from './lowering.zena';
 import {
   FinallyScope, LetCondBinds, LoopCtx, LoweringContext, MergeState, ResultSlots, ZirUnsupported, noValues,
 } from './lowering-context.zena';
@@ -3593,24 +3593,60 @@ export function lowerFor(cx: LoweringContext, stmt: ForStatement): void {
 /** The two-arm bool-discriminated inline-tuple union (`Iterator.next`
  * / `Map.get` / Result shapes) that `??` may coalesce. */
 function isProtocolUnion(t: Type): boolean {
-  if (!(t is UnionType)) { return false; }
-  let types = t.types;
+  let u = unwrapAliases(t);
+  if (!(u is UnionType)) { return false; }
+  let types = u.types;
   if (types.length != 2) { return false; }
   var sawTrue = false;
   var sawFalse = false;
-  for (let member in types) {
+  for (let rawMember in types) {
+    let member = unwrapAliases(rawMember);
     if (!(member is InlineTupleType)) { return false; }
     if (member.elementTypes.length < 1) { return false; }
     let head = member.elementTypes[0];
     if (!(head is BoolLiteralType)) { return false; }
     if (head.value) {
       if (member.elementTypes.length < 2) { return false; }
+      if (member.elementTypes[1] is HoleType || member.elementTypes[1] is VoidType) {
+        return false;
+      }
       sawTrue = true;
     } else {
       sawFalse = true;
     }
   }
   return sawTrue && sawFalse;
+}
+
+/**
+ * The `(true, T)` and `(false, ...)` arms of a boxed protocol tuple union
+ * (`Option<T>`, `Result<T, E>`), or `(false, _, _)` for any other type.
+ */
+function boxedProtocolArms(t: Type): inline (true, TupleType, TupleType) | (false, _, _) {
+  let u = unwrapAliases(t);
+  if (!(u is UnionType)) { return (false, _, _); }
+  let types = u.types;
+  if (types.length != 2) { return (false, _, _); }
+  var trueArm: TupleType | null = null;
+  var falseArm: TupleType | null = null;
+  for (let rawMember in types) {
+    let member = unwrapAliases(rawMember);
+    if (!(member is TupleType) || member.row != null) { return (false, _, _); }
+    if (member.elementTypes.length < 1) { return (false, _, _); }
+    let head = member.elementTypes[0];
+    if (!(head is BoolLiteralType)) { return (false, _, _); }
+    if (head.value) {
+      if (member.elementTypes.length < 2) { return (false, _, _); }
+      if (member.elementTypes[1] is HoleType || member.elementTypes[1] is VoidType) {
+        return (false, _, _);
+      }
+      trueArm = member;
+    } else {
+      falseArm = member;
+    }
+  }
+  if (trueArm == null || falseArm == null) { return (false, _, _); }
+  return (true, trueArm, falseArm);
 }
 
 /** The shared merge tail of the coalesce lowerings. The caller has
@@ -3726,6 +3762,52 @@ function lowerProtocolCoalesce(cx: LoweringContext, bin: BinaryExpression) {
       values[1], saved);
 }
 
+/** A boxed protocol tuple union (`(true, T) | (false, ...)`) under `??`:
+ * the true arm's element 1 when the discriminant is true, the default
+ * otherwise. If the false arm holds an owner, it is released before the
+ * default evaluates. */
+function lowerBoxedProtocolCoalesce(cx: LoweringContext, bin: BinaryExpression,
+    trueArm: TupleType, falseArm: TupleType) {
+  let overallVt = cx.exprVt(bin);
+  let mergeSyms = cx.assignedEnvSyms(bin.right);
+  let leftVal = lowerExpr(cx, bin.left, null);
+  if (!cx.reachable) {
+    return -1;
+  }
+  let isTrue = tupleTagTest(cx, leftVal, trueArm);
+  let rightB = cx.b.newBlock();
+  let okB = cx.b.newBlock();
+  let saved = cx.copyEnv();
+  if (holdsOwner(falseArm)) {
+    let releaseB = cx.b.newBlock();
+    cx.b.brIf(isTrue, okB, noValues(), releaseB, noValues());
+    cx.b.switchTo(releaseB);
+    emitReleaseOwned(cx, leftVal, falseArm);
+    cx.b.br(rightB, noValues());
+  } else {
+    cx.b.brIf(isTrue, okB, noValues(), rightB, noValues());
+  }
+  cx.b.switchTo(okB);
+  let elemVts = new Array<ValType>(trueArm.elementTypes.length);
+  for (let el in trueArm.elementTypes) {
+    elemVts.push(typeToValTypeWithSub(cx.wasm, el, cx.func));
+  }
+  let trueSt = cx.wasm.getTupleStruct(trueArm, elemVts);
+  let trueVt = new ValTypeRef(trueSt) as ValType;
+  let casted = if (isValSubtype(cx.valueTypeOf(leftVal), trueVt)) {
+    leftVal
+  } else {
+    cx.b.emit(IrOp.ref_cast, trueVt, leftVal, cx.b.internType(trueVt))
+  };
+  let fieldIdx = trueSt.fieldIndexByName('1');
+  if (fieldIdx < 0) {
+    bail(cx, 'boxed protocol coalesce payload field');
+  }
+  let okValue = cx.b.emit(IrOp.struct_get, trueSt.fields[fieldIdx].type,
+      casted, cx.b.addRef(new IrRefField(trueSt, '1')));
+  return coalesceMerge(cx, bin, overallVt, mergeSyms, rightB, okValue, saved);
+}
+
 export function lowerNullishCoalesce(cx: LoweringContext, bin: BinaryExpression): i32 {
   // Optional record field: `opts.f ?? d` is the licensed guarded read.
   if (bin.left is MemberExpression) {
@@ -3740,10 +3822,15 @@ export function lowerNullishCoalesce(cx: LoweringContext, bin: BinaryExpression)
       }
     }
   }
-  // Protocol inline-tuple union: payload-or-default.
+  // Protocol tuple union (inline or boxed): payload-or-default.
   let leftSem = cx.substitutedNodeType(bin.left);
-  if (leftSem != null && isProtocolUnion(leftSem)) {
-    return lowerProtocolCoalesce(cx, bin);
+  if (leftSem != null) {
+    if (isProtocolUnion(leftSem)) {
+      return lowerProtocolCoalesce(cx, bin);
+    }
+    if (let (true, trueArm, falseArm) = boxedProtocolArms(leftSem)) {
+      return lowerBoxedProtocolCoalesce(cx, bin, trueArm, falseArm);
+    }
   }
 
   let overallVt = cx.exprVt(bin);
@@ -3947,35 +4034,54 @@ function lowerPendingStep(cx: LoweringContext, stmt: ForInStatement,
   }
   let futureCt = pendingT as ClassType;
   let someOpt = pendingSomeClass(futureCt);
-  if (someOpt == null) {
+  let someTupleOpt = if (someOpt == null) pendingSomeTuple(futureCt) else null;
+  if (someOpt == null && someTupleOpt == null) {
     bail(cx, 'for await pending future is not Future<Option<T>>');
   }
-  let someKey = getClassKey(someOpt as ClassType);
-  var someSt: WasmStruct | null = null;
-  if (let (true, info) = cx.wasm.classInfos.get(someKey)) {
-    someSt = info.structType;
+  var stOpt: WasmStruct | null = null;
+  var payloadFieldName = 'value';
+  if (someOpt != null) {
+    let someKey = getClassKey(someOpt);
+    if (let (true, info) = cx.wasm.classInfos.get(someKey)) {
+      stOpt = info.structType;
+    }
+    if (stOpt == null) {
+      bail(cx, 'for await Some class not discovered');
+    }
+  } else {
+    let someTuple = someTupleOpt as TupleType;
+    let elemVts = new Array<ValType>(someTuple.elementTypes.length);
+    for (let el in someTuple.elementTypes) {
+      elemVts.push(typeToValTypeWithSub(cx.wasm, el, cx.func));
+    }
+    stOpt = cx.wasm.getTupleStruct(someTuple, elemVts);
+    payloadFieldName = '1';
   }
-  if (someSt == null) {
-    bail(cx, 'for await Some class not discovered');
-  }
-  let st = someSt as WasmStruct;
+  let st = stOpt;
   let settled = suspendOnFuture(cx, futureCt, cx.stripNonNull(future));
 
   let someVt = new ValTypeRef(st) as ValType;
-  let isSome = cx.b.emit(IrOp.ref_test, new ValTypeI32(), settled,
-      cx.b.internType(someVt));
+  let isSome = if (someOpt != null) {
+    cx.b.emit(IrOp.ref_test, new ValTypeI32(), settled,
+        cx.b.internType(someVt))
+  } else {
+    tupleTagTest(cx, settled, someTupleOpt as TupleType)
+  };
   let someB = cx.b.newBlock();
   cx.b.brIf(isSome, someB, noValues(), exitB, exitArgs);
   cx.b.switchTo(someB);
   let intoBody = new Array<i32>();
   if (!zeroWidthElem) {
-    let casted = cx.b.emit(IrOp.ref_cast, someVt, settled,
-        cx.b.internType(someVt));
-    let fieldIdx = st.fieldIndexByName('value');
+    let casted = if (isValSubtype(cx.valueTypeOf(settled), someVt)) {
+      settled
+    } else {
+      cx.b.emit(IrOp.ref_cast, someVt, settled, cx.b.internType(someVt))
+    };
+    let fieldIdx = st.fieldIndexByName(payloadFieldName);
     if (fieldIdx < 0) {
-      bail(cx, 'for await Some has no value field');
+      bail(cx, 'for await Option present payload field missing');
     }
-    let fieldRef = cx.b.addRef(new IrRefField(st, 'value'));
+    let fieldRef = cx.b.addRef(new IrRefField(st, payloadFieldName));
     let value = cx.b.emit(IrOp.struct_get, st.fields[fieldIdx].type,
         casted, fieldRef);
     if (unboxedElem != null) {

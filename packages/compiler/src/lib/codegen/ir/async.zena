@@ -79,15 +79,16 @@ import {
 import { ReachabilityAnalysis } from '../reachability/analysis.zena';
 import {
   getInterfaceMemberSignature, getClassTypeParameters,
-  substituteTypeParamsInCodegen, asyncIteratorPendingFuture,
+  substituteTypeParamsInCodegen, asyncIteratorPendingFuture, typeToValType,
 } from '../type-mapping.zena';
 import {
   ClassKey, ExportKey, getClassKey, getClassMethodKey, getInterfaceKey,
   getClassInterfaceKey, getClassInterfaceVTableName,
   getInterfaceTrampolineName, pendingSomeClass, pendingNoneClass,
+  pendingSomeTuple, pendingNoneTuple,
 } from '../codegen-utils.zena';
 import {
-  Type, InterfaceType, FunctionType, ClassType, MethodInfo,
+  Type, InterfaceType, FunctionType, ClassType, TupleType, MethodInfo,
   isScopedType, scopedInner,
 } from '../../types.zena';
 import { FunctionExpression, MethodDefinition, Node } from '../../ast.zena';
@@ -100,6 +101,18 @@ let STATE_FIRST_SUSPEND = 3;
 
 /** The finished bodies for one async function, keyed by WasmFunction uid. */
 final class AsyncArtifacts(rampBody: IrBody, stepBody: IrBody)
+
+/**
+ * How an async generator constructs the `Option<V>` values its Pending
+ * future settles with: `Some`/`None` class constructors while `Option<T>`
+ * is class-based, or `(true, V)`/`(false, _)` tuple structs once
+ * `Option<T>` is a tuple union.
+ */
+final class PendingOptionRepr(
+  someCtor: WasmFunction | null,
+  noneCtor: WasmFunction | null,
+  someStruct: WasmStruct | null,
+  noneStruct: WasmStruct | null)
 
 /**
  * The cancellation machinery an async function's lowering uses,
@@ -1704,15 +1717,39 @@ function prepareOneAsyncGen(
 
   let someOpt = pendingSomeClass(futureType);
   let noneOpt = pendingNoneClass(futureType);
-  if (someOpt == null || noneOpt == null) {
-    throw new Error('async generator Option variants missing for ' + name);
+  var someCtor: WasmFunction | null = null;
+  var noneCtor: WasmFunction | null = null;
+  var someStruct: WasmStruct | null = null;
+  var noneStruct: WasmStruct | null = null;
+  if (someOpt != null && noneOpt != null) {
+    let someCt = someOpt;
+    let noneCt = noneOpt;
+    pass.typeLowerer.discoverType(someCt as Type, func.model);
+    pass.typeLowerer.discoverType(noneCt as Type, func.model);
+    someCtor = methodOf(wasm, getClassKey(someCt), '<constructor>', name);
+    noneCtor = methodOf(wasm, getClassKey(noneCt), '<constructor>', name);
+  } else {
+    let someTupleOpt = pendingSomeTuple(futureType);
+    let noneTupleOpt = pendingNoneTuple(futureType);
+    if (someTupleOpt == null || noneTupleOpt == null) {
+      throw new Error('async generator Option variants missing for ' + name);
+    }
+    let someTuple = someTupleOpt;
+    let noneTuple = noneTupleOpt;
+    pass.typeLowerer.discoverType(someTuple as Type, func.model);
+    pass.typeLowerer.discoverType(noneTuple as Type, func.model);
+    let someVts = new Array<ValType>(someTuple.elementTypes.length);
+    for (let el in someTuple.elementTypes) {
+      someVts.push(typeToValType(wasm, el));
+    }
+    let noneVts = new Array<ValType>(noneTuple.elementTypes.length);
+    for (let el in noneTuple.elementTypes) {
+      noneVts.push(typeToValType(wasm, el));
+    }
+    someStruct = wasm.getTupleStruct(someTuple, someVts);
+    noneStruct = wasm.getTupleStruct(noneTuple, noneVts);
   }
-  let someCt = someOpt as ClassType;
-  let noneCt = noneOpt as ClassType;
-  pass.typeLowerer.discoverType(someCt as Type, func.model);
-  pass.typeLowerer.discoverType(noneCt as Type, func.model);
-  let someCtor = methodOf(wasm, getClassKey(someCt), '<constructor>', name);
-  let noneCtor = methodOf(wasm, getClassKey(noneCt), '<constructor>', name);
+  let optionRepr = new PendingOptionRepr(someCtor, noneCtor, someStruct, noneStruct);
 
   var sm: ScopeMachinery | null = null;
   var childScopeCtor: WasmFunction | null = null;
@@ -1741,12 +1778,25 @@ function prepareOneAsyncGen(
         name);
   }
 
-  let yieldVt = if (someCtor.signature.params.length == 1) {
-    someCtor.signature.params[0]
-  } else if (slotSig.returns.length >= 3) {
-    slotSig.returns[1]
+  let yieldVt = if (someCtor != null) {
+    let ctor = someCtor;
+    if (ctor.signature.params.length == 1) {
+      ctor.signature.params[0]
+    } else if (slotSig.returns.length >= 3) {
+      slotSig.returns[1]
+    } else {
+      null
+    }
   } else {
-    null
+    let st = someStruct as WasmStruct;
+    let payloadIdx = st.fieldIndexByName('1');
+    if (payloadIdx >= 0) {
+      st.fields[payloadIdx].type
+    } else if (slotSig.returns.length >= 3) {
+      slotSig.returns[1]
+    } else {
+      null
+    }
   };
 
   let fl = new FunctionLowerer(wasm, func);
@@ -1988,8 +2038,8 @@ function prepareOneAsyncGen(
       taskVtableGlobal);
   let nextBody = buildAsyncGenNextBody(presplit, cfg, frame, futureStruct,
       spilled, pcOfBlock, dTargets, slotSig, stepValue, subscribeOf, subscribeCalleeOf,
-      hopTerms, scheduleFn, completeFn, failFn, futureCtor, someCtor,
-      noneCtor, sm, cancelScopeFn, disposal,
+      hopTerms, scheduleFn, completeFn, failFn, futureCtor, optionRepr,
+      sm, cancelScopeFn, disposal,
       if (disposal) wasm.cancellationTag else null,
       resumeOf, shieldedAwaits, shieldedResumes, shieldedResumeFuture,
       shieldFn, taskFatPtr, taskVtableGlobal, wasm.exceptionTag as WasmTag,
@@ -2064,8 +2114,7 @@ function buildAsyncGenNextBody(
   completeFn: WasmFunction,
   failFn: WasmFunction,
   futureCtor: WasmFunction,
-  someCtor: WasmFunction,
-  noneCtor: WasmFunction,
+  optionRepr: PendingOptionRepr,
   sm: ScopeMachinery | null,
   cancelScopeFn: WasmFunction | null,
   disposal: boolean,
@@ -2653,19 +2702,42 @@ function buildAsyncGenNextBody(
       let fut = emitIn(asyncYieldB, IrOp.ref_as_non_null,
           internVt(body, new ValTypeRef(futureStruct)), weakFut, -1);
       clearFutureIn(asyncYieldB);
-      let someArgs = new Array<i32>();
-      if (someCtor.signature.params.length == 1) {
-        var yv = yieldVal;
-        let yvVt = body.resultType(yv) as ValType;
-        let paramVt = someCtor.signature.params[0];
-        if (yvVt is ValTypeRefNull && paramVt is ValTypeRef) {
-          yv = emitIn(asyncYieldB, IrOp.ref_as_non_null,
-              internVt(body, paramVt), yv, -1);
+      let someVal = if (optionRepr.someCtor != null) {
+        let ctor = optionRepr.someCtor as WasmFunction;
+        let someArgs = new Array<i32>();
+        if (ctor.signature.params.length == 1) {
+          var yv = yieldVal;
+          let yvVt = body.resultType(yv) as ValType;
+          let paramVt = ctor.signature.params[0];
+          if (yvVt is ValTypeRefNull && paramVt is ValTypeRef) {
+            yv = emitIn(asyncYieldB, IrOp.ref_as_non_null,
+                internVt(body, paramVt), yv, -1);
+          }
+          someArgs.push(yv);
         }
-        someArgs.push(yv);
-      }
-      let someVal = callValIn(asyncYieldB, someCtor, someArgs,
-          someCtor.signature.returns[0]);
+        callValIn(asyncYieldB, ctor, someArgs, ctor.signature.returns[0])
+      } else {
+        let st = optionRepr.someStruct as WasmStruct;
+        let args = growable<i32>([emitIn(asyncYieldB, IrOp.const_i32, i32Idx, 1, -1)]);
+        let payloadIdx = st.fieldIndexByName('1');
+        if (payloadIdx >= 0) {
+          var yv = yieldVal;
+          let yvVt = body.resultType(yv) as ValType;
+          let fieldVt = st.fields[payloadIdx].type;
+          if (yvVt is ValTypeRefNull && fieldVt is ValTypeRef) {
+            yv = emitIn(asyncYieldB, IrOp.ref_as_non_null,
+                internVt(body, fieldVt), yv, -1);
+          }
+          args.push(yv);
+        }
+        let start = body.extra.length;
+        body.extra.push(args.length);
+        for (let v in args) {
+          body.extra.push(v);
+        }
+        emitIn(asyncYieldB, IrOp.struct_new, internVt(body, new ValTypeRef(st)),
+            start, addRawRef(body, new IrRefType(st)))
+      };
       let compArgs = growable<i32>([fut, someVal]);
       callIn(asyncYieldB, completeFn, compArgs);
       retDoneIn(asyncYieldB);
@@ -2791,8 +2863,25 @@ function buildAsyncGenNextBody(
       let fut = emitIn(asyncRetB, IrOp.ref_as_non_null,
           internVt(body, new ValTypeRef(futureStruct)), weakFut, -1);
       clearFutureIn(asyncRetB);
-      let noneVal = callValIn(asyncRetB, noneCtor, new Array<i32>(0),
-          noneCtor.signature.returns[0]);
+      let noneVal = if (optionRepr.noneCtor != null) {
+        let ctor = optionRepr.noneCtor as WasmFunction;
+        callValIn(asyncRetB, ctor, new Array<i32>(0), ctor.signature.returns[0])
+      } else {
+        let st = optionRepr.noneStruct as WasmStruct;
+        let args = growable<i32>([emitIn(asyncRetB, IrOp.const_i32, i32Idx, 0, -1)]);
+        for (var fi = 1; fi < st.fields.length; fi += 1) {
+          let defVal = rawDefaultOf(body, st.fields[fi].type);
+          placeInst(body, asyncRetB, defVal);
+          args.push(defVal);
+        }
+        let start = body.extra.length;
+        body.extra.push(args.length);
+        for (let v in args) {
+          body.extra.push(v);
+        }
+        emitIn(asyncRetB, IrOp.struct_new, internVt(body, new ValTypeRef(st)),
+            start, addRawRef(body, new IrRefType(st)))
+      };
       let compArgs = growable<i32>([fut, noneVal]);
       callIn(asyncRetB, completeFn, compArgs);
       retDoneIn(asyncRetB);

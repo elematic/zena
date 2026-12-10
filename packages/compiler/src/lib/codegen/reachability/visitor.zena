@@ -25,10 +25,10 @@ import {
 } from '../wasm.zena';
 import { SymbolId, Symbol, noSymbolId } from '../../scope/symbol.zena';
 import {
-  getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeClass, pendingNoneClass, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases,
+  getClassKey, getClassMethodKey, getInterfaceKey, getClassInterfaceKey, getMixinKeyFromSymbol, getSpecializedFunctionKey, getSpecializedName, getFunctionValueWrapperKey, getStaticMethodWrapperKeyName, getOverloadedFunctionKey, getSignatureKey, collectMixinMembers, mixinScopeOfNode, MixinKey, isConcrete, ExportKey, ExportGlobalKey, getTypeUniqueKey, templateConvertHelperName, containsErasedType, pendingSomeClass, pendingNoneClass, pendingSomeTuple, pendingNoneTuple, parseBigIntLiteralLimbs, bigIntLiteralCacheKey, unwrapAliases,
 } from '../codegen-utils.zena';
 import {
-  allClassMembers, typeToValType, typeToStorageValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClosureStruct, getClassTypeParameters, getInterfaceTypeParameters, substituteTypeParamsInClassContext, eraseTypeParameters, findImplementedWellKnownInterface, findImplementedInterfaceType, findExtendedWellKnownInterface, recordWasmFields, sortedOptionalNames, asyncIteratorPendingFuture, getNonNullableType, boxedRecordWithFields, InlineLayout, inlineLayoutOf, unwrapExtensionForEq, unwrapExtensionType,
+  allClassMembers, typeToValType, typeToStorageValType, mapReturnTypeToWasmResults, mapParamTypeToWasmParams, substituteTypeParamsInCodegen, getClosureStruct, getClassTypeParameters, getInterfaceTypeParameters, substituteTypeParamsInClassContext, eraseTypeParameters, findImplementedWellKnownInterface, findImplementedInterfaceType, findExtendedWellKnownInterface, recordWasmFields, sortedOptionalNames, asyncIteratorPendingFuture, getNonNullableType, boxedRecordWithFields, InlineLayout, inlineLayoutOf, boxedTupleUnionLayout, isTupleOrTupleUnion, unwrapExtensionForEq, unwrapExtensionType,
 } from '../type-mapping.zena';
 
 import { dirName, normalizePath } from '../../module-resolver.zena';
@@ -976,27 +976,23 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
     let rawRt = if (rt != null) resolveType(rt) else null;
     let eqLt = if (rawLt != null) unwrapExtensionForEq(this.pass.wasm, rawLt) else null;
     let eqRt = if (rawRt != null) unwrapExtensionForEq(this.pass.wasm, rawRt) else null;
-    // An inline operand compares slot by slot (#812): what each slot's
-    // type needs to compare is noted, the inline type itself never is.
-    let inlineType = if (eqLt != null && inlineLayoutOf(this.pass.wasm, eqLt) != null) {
-      eqLt
+    // An inline operand or a boxed tuple union compares slot by slot
+    // (#812): what each slot's type needs to compare is noted.
+    let layout = if (eqLt != null && inlineLayoutOf(this.pass.wasm, eqLt) != null) {
+      inlineLayoutOf(this.pass.wasm, eqLt)
     } else if (eqRt != null && inlineLayoutOf(this.pass.wasm, eqRt) != null) {
-      eqRt
+      inlineLayoutOf(this.pass.wasm, eqRt)
+    } else if (eqLt != null && eqRt != null &&
+        isTupleOrTupleUnion(eqLt) && isTupleOrTupleUnion(eqRt)) {
+      boxedTupleUnionLayout(this.pass.wasm, eqLt) ??
+          boxedTupleUnionLayout(this.pass.wasm, eqRt)
     } else {
       null
     };
-    if (inlineType != null) {
-      let layout = inlineLayoutOf(this.pass.wasm, inlineType) as InlineLayout;
-      for (let member in layout.members) {
-        for (let el in member.elementTypes) {
-          if (el is HoleType) {
-            continue;
-          }
-          let leaf = baseType(el);
-          this.#noteEqualityOperand(leaf, model);
-          this.noteValueEquality(leaf, leaf, model);
-        }
-      }
+    if (layout != null) {
+      if (rawLt != null) { this.pass.typeLowerer.discoverType(rawLt, model); }
+      if (rawRt != null) { this.pass.typeLowerer.discoverType(rawRt, model); }
+      this.#noteInlineLayoutEquality(layout, model);
       return;
     }
     if (rawLt != null) {
@@ -1084,8 +1080,30 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       if (valueEqOperand(f.left) != null && valueEqOperand(f.right) != null) {
         this.noteValueEquality(f.left, f.right, model);
       } else {
+        let nestedLayout = boxedTupleUnionLayout(this.pass.wasm, f.left) ??
+            boxedTupleUnionLayout(this.pass.wasm, f.right);
+        if (nestedLayout != null) {
+          this.#noteInlineLayoutEquality(nestedLayout, model);
+        }
         this.#noteEqualityOperand(f.left, model);
         this.#noteEqualityOperand(f.right, model);
+      }
+    }
+  }
+
+  #noteInlineLayoutEquality(layout: InlineLayout, model: SemanticModel): void {
+    for (let member in layout.members) {
+      for (let el in member.elementTypes) {
+        if (el is HoleType) {
+          continue;
+        }
+        let leaf = baseType(el);
+        this.#noteEqualityOperand(leaf, model);
+        this.noteValueEquality(leaf, leaf, model);
+        let nested = boxedTupleUnionLayout(this.pass.wasm, leaf);
+        if (nested != null) {
+          this.#noteInlineLayoutEquality(nested, model);
+        }
       }
     }
   }
@@ -2464,6 +2482,14 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
             this.pass.typeLowerer.discoverType(noneCt as Type, model);
             this.queueExplicitCtor(noneCt);
           }
+          let someTuple = pendingSomeTuple(sf);
+          if (someTuple != null) {
+            this.pass.typeLowerer.discoverType(someTuple as Type, model);
+          }
+          let noneTuple = pendingNoneTuple(sf);
+          if (noneTuple != null) {
+            this.pass.typeLowerer.discoverType(noneTuple as Type, model);
+          }
         }
       }
     } else if (ret is ClassType) {
@@ -2630,6 +2656,10 @@ export final class ReachabilityVisitor implements ReachabilityVisitorInterface {
       let some = pendingSomeClass(pendingFuture);
       if (some != null) {
         this.pass.typeLowerer.discoverType(some, model);
+      }
+      let someTuple = pendingSomeTuple(pendingFuture);
+      if (someTuple != null) {
+        this.pass.typeLowerer.discoverType(someTuple as Type, model);
       }
     }
   }

@@ -3101,6 +3101,48 @@ export function inlineLayoutOf(wasm: WasmModule, type: Type): InlineLayout | nul
       discriminantPaths);
 }
 
+/**
+ * The inline layout of a union of boxed tuples (`Option<T>`, `Result<T, E>`),
+ * or null for any other type. Used so structural `==` compares boxed tuple
+ * unions slot-by-slot through the same layout machinery as inline tuple unions.
+ */
+export function boxedTupleUnionLayout(wasm: WasmModule, t: Type): InlineLayout | null {
+  let u = unwrapAliases(t);
+  if (!(u is UnionType) || u.types.length < 2) {
+    return null;
+  }
+  let inlineMembers = new Array<Type>();
+  for (let rawMember in u.types) {
+    let member = unwrapAliases(rawMember);
+    if (!(member is TupleType) || member.row != null) {
+      return null;
+    }
+    inlineMembers.push(new InlineTupleType(member.elementTypes));
+  }
+  return inlineLayoutOf(wasm, new UnionType(inlineMembers));
+}
+
+/** Whether `t` is a tuple (boxed or inline) or a union whose members are all tuples. */
+export function isTupleOrTupleUnion(t: Type): boolean {
+  let u = unwrapAliases(t);
+  if (u is TupleType) {
+    return u.row == null;
+  }
+  if (u is InlineTupleType) {
+    return true;
+  }
+  if (u is UnionType && u.types.length > 0) {
+    for (let rawMember in u.types) {
+      let m = unwrapAliases(rawMember);
+      if (!(m is InlineTupleType) && !(m is TupleType && m.row == null)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
 /** Whether two literal types are the same literal. */
 function sameLiteralType(a: Type, b: Type): boolean {
   if (let BoolLiteralType {value} = a) {

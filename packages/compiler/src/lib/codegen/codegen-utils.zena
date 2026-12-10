@@ -268,7 +268,7 @@ export function isConcrete(t: Type): boolean {
     case ErasedType: true
     case UnknownType: false
     case ErrorType: false
-    case HoleType: false
+    case HoleType: true
     case NeverType: true
     case ThisType: false
     case ClassType as ct: {
@@ -1762,6 +1762,58 @@ export function pendingNoneClass(pendingFuture: ClassType): ClassType | null {
     for (let member in option.types) {
       if (member is ClassType && member.name == 'None') {
         return member;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * `(true, V)`, out of the `Future<Option<V>>` a Pending iteration step
+ * carries when `Option<V>` is the tuple union `(true, V) | (false, _)`.
+ * Null when `Option<V>` uses the `Some`/`None` classes or for anything else.
+ */
+export function pendingSomeTuple(pendingFuture: ClassType): TupleType | null {
+  let args = pendingFuture.typeArguments;
+  if (args == null || args.length != 1) {
+    return null;
+  }
+  let option = unwrapAliases(args[0]);
+  if (option is UnionType) {
+    for (let rawMember in option.types) {
+      let member = unwrapAliases(rawMember);
+      if (member is TupleType && member.row == null &&
+          member.elementTypes.length >= 2) {
+        let head = member.elementTypes[0];
+        if (head is BoolLiteralType && head.value) {
+          return member;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * `(false, _)`, out of the `Future<Option<V>>` a Pending iteration step
+ * carries when `Option<V>` is the tuple union `(true, V) | (false, _)`.
+ * Null when `Option<V>` uses the `Some`/`None` classes or for anything else.
+ */
+export function pendingNoneTuple(pendingFuture: ClassType): TupleType | null {
+  let args = pendingFuture.typeArguments;
+  if (args == null || args.length != 1) {
+    return null;
+  }
+  let option = unwrapAliases(args[0]);
+  if (option is UnionType) {
+    for (let rawMember in option.types) {
+      let member = unwrapAliases(rawMember);
+      if (member is TupleType && member.row == null &&
+          member.elementTypes.length >= 1) {
+        let head = member.elementTypes[0];
+        if (head is BoolLiteralType && !head.value) {
+          return member;
+        }
       }
     }
   }

@@ -1,10 +1,11 @@
 import { growable } from 'zena:core';
 import { Expression, SourceLocation } from '../ast.zena';
 import {
-  ArrayType, BoolLiteralType, ClassType, ErrorType,
-  InlineTupleType as InlineTupleT, InterfaceType, Type, TypeAliasType,
-  UnionType as UnionT, instantiateClassType, instantiateInterfaceType,
-  isFutureClassType, isIterableRangeClass, typeToString
+  ArrayType, BoolLiteralType, ClassType, ErrorType, HoleType,
+  InlineTupleType as InlineTupleT, InterfaceType, TupleType as TupleT, Type,
+  TypeAliasType, UnionType as UnionT, VoidType, instantiateClassType,
+  instantiateInterfaceType, isFutureClassType, isIterableRangeClass,
+  typeToString, unwrapAliases
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { WellKnown, isWellKnown } from '../well-known.zena';
@@ -207,28 +208,42 @@ export function pendingStepFutureType(ctx: CheckerContext, elementType: Type): T
 }
 
 /**
- * The payload of a protocol inline-tuple union — exactly two inline
+ * The payload of a protocol tuple union — exactly two inline or boxed
  * tuple arms discriminated by literal `true`/`false` at position 0
- * (the `Iterator.next` / `Map.get` / Result shapes). The payload is
- * the true arm's element 1; a Result arm's trailing error slot plays
- * no part. Null when `t` is any other type.
+ * (the `Iterator.next` / `Map.get` / `Option` / `Result` shapes). The
+ * payload is the true arm's element 1; a Result arm's trailing error
+ * slot plays no part. Null when `t` is any other type.
  */
 export function protocolPayloadType(t: Type): Type | null {
-  if (!(t is UnionT)) { return null; }
-  let types = t.types;
+  let u = unwrapAliases(t);
+  if (!(u is UnionT)) { return null; }
+  let types = u.types;
   if (types.length != 2) { return null; }
-  var trueArm: InlineTupleT | null = null;
+  var trueArm: Array<Type> | null = null;
   var sawFalse = false;
-  for (let member in types) {
-    if (!(member is InlineTupleT)) { return null; }
-    if (member.elementTypes.length < 1) { return null; }
-    let head = member.elementTypes[0];
+  var allInline = true;
+  var allBoxed = true;
+  for (let rawMember in types) {
+    let member = unwrapAliases(rawMember);
+    var elems: Array<Type> | null = null;
+    if (member is InlineTupleT) {
+      allBoxed = false;
+      elems = member.elementTypes;
+    } else if (member is TupleT && member.row == null) {
+      allInline = false;
+      elems = member.elementTypes;
+    } else {
+      return null;
+    }
+    if (elems.length < 1) { return null; }
+    let head = elems[0];
     if (!(head is BoolLiteralType)) { return null; }
-    if (head.value) { trueArm = member; } else { sawFalse = true; }
+    if (head.value) { trueArm = elems; } else { sawFalse = true; }
   }
-  if (trueArm == null || !sawFalse) { return null; }
-  if (trueArm.elementTypes.length < 2) { return null; }
-  return trueArm.elementTypes[1];
+  if ((!allInline && !allBoxed) || trueArm == null || !sawFalse) { return null; }
+  if (trueArm.length < 2) { return null; }
+  if (trueArm[1] is HoleType || trueArm[1] is VoidType) { return null; }
+  return trueArm[1];
 }
 
 /**
