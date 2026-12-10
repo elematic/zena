@@ -26,8 +26,9 @@ import {
 } from '../wasm.zena';
 import { WasmStruct } from '../wasm-module.zena';
 import {
-  InlineLayout, eraseTypeParameters, getNonNullableType, inlineLayoutOf,
-  typeToValTypeWithSub, unwrapExtensionForEq, unwrapExtensionType,
+  InlineLayout, boxedTupleUnionLayout, eraseTypeParameters, getNonNullableType,
+  inlineLayoutOf, isTupleOrTupleUnion, typeToValTypeWithSub,
+  unwrapExtensionForEq, unwrapExtensionType,
 } from '../type-mapping.zena';
 import { getClassKey, parseFloatLiteral, parseI64OrU64Literal, unwrapAliases } from '../codegen-utils.zena';
 import { IrOp } from './ir.zena';
@@ -485,12 +486,17 @@ export function lowerBinary(cx: LoweringContext, bin: BinaryExpression): i32 {
   } else {
     null
   };
-  // `==` on an inline tuple or union compares slot by slot, both operands
-  // in the inline one's layout, so neither is boxed (#812).
+  // `==` on an inline tuple/union or a boxed tuple union compares slot by
+  // slot, both operands in the inline layout (#812).
   if (isEqOp && eqLeft != null) {
     let leftLayout = inlineLayoutOf(cx.wasm, eqLeft);
-    let layout = leftLayout ??
+    var layout = leftLayout ??
         (if (eqRight != null) inlineLayoutOf(cx.wasm, eqRight) else null);
+    if (layout == null && eqRight != null &&
+        isTupleOrTupleUnion(eqLeft) && isTupleOrTupleUnion(eqRight)) {
+      layout = boxedTupleUnionLayout(cx.wasm, eqLeft) ??
+          boxedTupleUnionLayout(cx.wasm, eqRight);
+    }
     if (layout != null) {
       let shape = layout;
       let left = lowerIntoSlots(cx, bin.left, shape, shape.slots);

@@ -2746,6 +2746,10 @@ function checkBinaryExpression(
     // CheckerContext.nullishSanctioned).
     ctx.nullishSanctioned.add(left.id as i32);
     let leftType = checkExpression(ctx, left, null);
+    let payloadOpt = protocolPayloadType(leftType);
+    if (payloadOpt != null) {
+      moveDestructured(ctx, left, leftType);
+    }
     // The right operand runs conditionally (only when left is null).
     // It also sits in the same type position as the whole `??`, so the
     // context that types the expression types the default too: without
@@ -2775,17 +2779,23 @@ function checkBinaryExpression(
       }
     }
 
-    // Protocol inline tuple: the true arm's payload, or the default (a
-    // Result-shaped union drops its error — `??` means "value or
-    // default, regardless of why").
-    let payloadOpt = protocolPayloadType(leftType);
+    // Protocol tuple union (inline or boxed): the true arm's payload, or
+    // the default (a Result-shaped union drops its error — `??` means
+    // "value or default, regardless of why").
     if (payloadOpt != null) {
+      let leftArmType = adaptCoalescedArm(ctx, node, payloadOpt, expectedType);
       let arms = growable<Type>([
-        adaptCoalescedArm(ctx, node, payloadOpt, expectedType),
+        leftArmType,
         rightType,
       ]);
       let joinedPayload = createUnionType(arms, ctx, loc);
       adaptJoinedArm(ctx, right, rightType, joinedPayload);
+      let joinedNonNull = subtractNullFromType(joinedPayload);
+      if (baseType(leftArmType) is ClassType &&
+          baseType(joinedNonNull) is InterfaceType &&
+          !typesEqual(leftArmType, joinedNonNull)) {
+        adaptCoalescedArm(ctx, node, leftArmType, joinedNonNull);
+      }
       return joinedPayload;
     }
 

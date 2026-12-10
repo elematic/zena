@@ -1,0 +1,260 @@
+// @mode: run
+// @result: 0
+// Value union `type Opt<T> = (true, T) | (false, _)` across boxed storage,
+// inline returns, contextual typing, pattern matching, `??`, nesting, `void`
+// and nullable payloads, `is`/`as`, equality, generics, and `Future`.
+
+import {Completer} from 'zena:async';
+
+type Opt<T> = (true, T) | (false, _);
+
+function unit(): void {}
+
+class Animal {
+  legs(): i32 {
+    return 4;
+  }
+}
+
+class Bird extends Animal {
+  legs(): i32 {
+    return 2;
+  }
+}
+
+interface Named {
+  name(): String;
+}
+
+class Cat implements Named {
+  label: String;
+  new(this.label);
+  name(): String {
+    return this.label;
+  }
+}
+
+class Holder<T> {
+  var value: Opt<T>;
+  new(this.value);
+}
+
+function makeInline(n: i32): inline Opt<i32> {
+  if (n < 0) {
+    return (false, _);
+  }
+  return (true, n * 10);
+}
+
+function makeBoxed(n: i32): Opt<i32> {
+  if (n < 0) {
+    return (false, _);
+  }
+  return (true, n * 10);
+}
+
+function makeInlineFromBoxed(o: Opt<i32>): inline Opt<i32> {
+  return o;
+}
+
+function makeAnimal(present: boolean): Opt<Animal> {
+  if (present) {
+    return (true, new Bird());
+  }
+  return (false, _);
+}
+
+function mapOpt<T, U>(opt: Opt<T>, fn: (v: T) => U): Opt<U> {
+  return match (opt) {
+    case (true, let v): (true, fn(v))
+    case (false, _): (false, _)
+  };
+}
+
+function unwrapOr<T>(o: Opt<T>, fallback: T): T {
+  return o ?? fallback;
+}
+
+function unwrapInlineOr(n: i32, fallback: i32): i32 {
+  return makeInline(n) ?? fallback;
+}
+
+function describeNested(o: Opt<Opt<i32>>): i32 {
+  return match (o) {
+    case (true, (true, let v)): v
+    case (true, (false, _)): -1
+    case (false, _): -2
+  };
+}
+
+function describeNullable(o: Opt<String | null>): i32 {
+  return match (o) {
+    case (true, let s): if (s == null) 1 else (s as String).length + 10
+    case (false, _): 0
+  };
+}
+
+function describeVoid(o: Opt<void>): i32 {
+  return match (o) {
+    case (true, _): 1
+    case (false, _): 0
+  };
+}
+
+export async function main(): Future<i32> {
+  var failures = 0;
+
+  // 1. Boxed locals, fields, arrays, parameters.
+  let a: Opt<i32> = (true, 42);
+  let b: Opt<i32> = (false, _);
+  let holder = new Holder<i32>(a);
+  if (unwrapOr(holder.value, -1) != 42) { failures += 1; }
+  holder.value = b;
+  if (unwrapOr(holder.value, -1) != -1) { failures += 2; }
+
+  let arr: Array<Opt<i32>> = [makeInline(3), makeInline(-1), a, b];
+  if (unwrapOr(arr[0], 0) != 30) { failures += 4; }
+  if (unwrapOr(arr[1], 99) != 99) { failures += 8; }
+  if (unwrapOr(arr[2], 0) != 42) { failures += 16; }
+  if (unwrapOr(arr[3], 99) != 99) { failures += 32; }
+
+  // 2. Inline <-> boxed conversions.
+  let boxedFromInline: Opt<i32> = makeInline(5);
+  let boxedNoneFromInline: Opt<i32> = makeInline(-2);
+  if (let (true, v) = makeInlineFromBoxed(boxedFromInline)) {
+    if (v != 50) { failures += 64; }
+  } else {
+    failures += 64;
+  }
+  if (let (false, _) = makeInlineFromBoxed(boxedNoneFromInline)) {
+    // ok
+  } else {
+    failures += 128;
+  }
+
+  // 3. Contextual typing: subtype payload & numeric literal.
+  let animalOpt = makeAnimal(true);
+  if (let (true, animal) = animalOpt) {
+    if (animal.legs() != 2) { failures += 256; }
+  } else {
+    failures += 256;
+  }
+  let bigOpt: Opt<i64> = (true, 100);
+  if (let (true, big) = bigOpt) {
+    if (big != 100 as i64) { failures += 512; }
+  } else {
+    failures += 512;
+  }
+
+  // 4. Pattern matching: if-let (true/false) & match on both boxed and inline.
+  if (let (true, v) = makeInline(7)) {
+    if (v != 70) { failures += 1024; }
+  } else {
+    failures += 1024;
+  }
+  if (let (false, _) = makeInline(-1)) {
+    // ok
+  } else {
+    failures += 2048;
+  }
+  let matchedInline = match (makeInline(4)) {
+    case (true, let v): v
+    case (false, _): -1
+  };
+  if (matchedInline != 40) { failures += 4096; }
+
+  // 5. `??` on boxed Opt, inline Opt, side-effect single eval, nullable payload, interface adaptation.
+  if (unwrapInlineOr(6, -1) != 60) { failures += 8192; }
+  if (unwrapInlineOr(-1, 77) != 77) { failures += 16384; }
+
+  var evalCount = 0;
+  let nextOpt = (): Opt<i32> => {
+    evalCount += 1;
+    return (true, 12);
+  };
+  var defaultCalled = false;
+  let defaultVal = (): i32 => {
+    defaultCalled = true;
+    return 99;
+  };
+  if ((nextOpt() ?? defaultVal()) != 12 || evalCount != 1 || defaultCalled) {
+    failures += 32768;
+  }
+
+  let optNull: Opt<String | null> = (true, null);
+  let optAbsent: Opt<String | null> = (false, _);
+  if ((optNull ?? 'fallback') != null) { failures += 65536; }
+  if ((optAbsent ?? 'fallback') != 'fallback') { failures += 131072; }
+
+  let catOpt: Opt<Cat> = (true, new Cat('milo'));
+  let namedFallback: Named = new Cat('default');
+  let picked: Named = catOpt ?? namedFallback;
+  if (picked.name() != 'milo') { failures += 262144; }
+  let pickedInferred = catOpt ?? namedFallback;
+  if (pickedInferred.name() != 'milo') { failures += 262144; }
+
+  // Generic unwrapOr across primitive, String, and multiple class types (exercises ZIR templates).
+  if (unwrapOr<String>((true, 'ok'), 'no') != 'ok') { failures += 262144; }
+  if (unwrapOr<String>((false, _), 'no') != 'no') { failures += 262144; }
+  if (unwrapOr<Animal>((true, new Bird()), new Animal()).legs() != 2) { failures += 262144; }
+  if (unwrapOr<Cat>((false, _), new Cat('z')).name() != 'z') { failures += 262144; }
+  if ((unwrapOr<Holder<i32>>((true, holder), new Holder<i32>((true, 1))).value ?? 0) != 0) {
+    failures += 262144;
+  }
+
+  // Boxed Result<i32, String> with `??`.
+  let okRes: (true, i32) | (false, String) = (true, 88);
+  let errRes: (true, i32) | (false, String) = (false, 'boom');
+  if ((okRes ?? 0) != 88 || (errRes ?? 7) != 7) { failures += 262144; }
+
+  // 6. Nested options, void payload, nullable payload.
+  if (describeNested((true, (true, 9))) != 9) { failures += 524288; }
+  if (describeNested((true, (false, _))) != -1) { failures += 1048576; }
+  if (describeNested((false, _)) != -2) { failures += 2097152; }
+
+  if (describeNullable((true, null)) != 1) { failures += 4194304; }
+  if (describeNullable((true, 'hi')) != 12) { failures += 8388608; }
+  if (describeNullable((false, _)) != 0) { failures += 16777216; }
+
+  let vSome: Opt<void> = (true, unit());
+  let vNone: Opt<void> = (false, _);
+  if (describeVoid(vSome) != 1 || describeVoid(vNone) != 0) {
+    failures += 33554432;
+  }
+
+  // 7. `is`, `as`, structural `==`, generics, Future.
+  if (!(a is (true, i32))) { failures += 67108864; }
+  if (a is (false, _)) { failures += 67108864; }
+  if (!(b is (false, _))) { failures += 134217728; }
+  if (b is (true, i32)) { failures += 134217728; }
+  if ((a as (true, i32))[1] != 42) { failures += 268435456; }
+
+  let c: Opt<i32> = (true, 42);
+  let d: Opt<i32> = (false, _);
+  if (!(a == c) || !(b == d) || (a == b)) { failures += 536870912; }
+  if (!(a == (true, 42)) || !(b == (false, _))) { failures += 536870912; }
+
+  let s1: Opt<String> = (true, 'hello');
+  let s2: Opt<String> = (true, 'hel' + 'lo');
+  let s3: Opt<String> = (false, _);
+  if (!(s1 == s2) || (s1 == s3)) { failures += 536870912; }
+
+  let n1: Opt<Opt<i32>> = (true, (true, 9));
+  let n2: Opt<Opt<i32>> = (true, (true, 9));
+  let n3: Opt<Opt<i32>> = (true, (false, _));
+  let n4: Opt<Opt<i32>> = (false, _);
+  if (!(n1 == n2) || (n1 == n3) || (n3 == n4)) { failures += 536870912; }
+
+  if (!(optNull == (true, null)) || (optNull == optAbsent)) { failures += 536870912; }
+  if (!(vSome == (true, unit())) || (vSome == vNone)) { failures += 536870912; }
+
+  let mapped = mapOpt<i32, String>(a, (n) => `${n}`);
+  if ((mapped ?? '') != '42') { failures += 1073741824; }
+
+  let completer = new Completer<Opt<String>>();
+  completer.complete((true, 'done'));
+  let settled = await completer.future;
+  if ((settled ?? '') != 'done') { failures += 1; }
+
+  return failures;
+}

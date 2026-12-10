@@ -24,15 +24,17 @@ import {
   getClassKey, getClassMethodKey, getMemberRootClass, presentWordName,
 } from '../codegen-utils.zena';
 import {
-  InlineLayout, classHasActiveMemberInCodegen, eraseTypeParameters, getClassTypeParameters, recordWasmFields, sortedOptionalNames,
-  substituteTypeParamsInCodegen, unwrapExtensionForEq,
+  InlineLayout, boxedTupleUnionLayout, classHasActiveMemberInCodegen,
+  eraseTypeParameters, getClassTypeParameters, isTupleOrTupleUnion,
+  recordWasmFields, sortedOptionalNames, substituteTypeParamsInCodegen,
+  unwrapExtensionForEq,
 } from '../type-mapping.zena';
 import {
   ValueEqField, isExistentialRecord, valueEqFields, valueEqKey, valueEqOperand, valueHashKey,
 } from '../value-equality.zena';
 import { IrBody, IrOp, IrRefField, IrRefFunc } from './ir.zena';
 import { existentialHash, existentialUnderlying } from './existential.zena';
-import { lowerExpr } from './lowering.zena';
+import { lowerExpr, unboxTuples } from './lowering.zena';
 import {
   LoweringContext, StandInAbandon, ZirUnsupported, noValues, oneValue, twoValues,
   typeParameterNameOf,
@@ -929,6 +931,22 @@ function valueFieldEq(cx: LoweringContext, tl: Type, a: i32, tr: Type, b2: i32) 
   let i32vt = new ValTypeI32() as ValType;
   if (valueEqOperand(tl) != null && valueEqOperand(tr) != null) {
     return lowerValueEq(cx, tl, a, tr, b2);
+  }
+  if (isTupleOrTupleUnion(tl) && isTupleOrTupleUnion(tr)) {
+    let unionType: Type | null = if (boxedTupleUnionLayout(cx.wasm, tl) != null) {
+      tl
+    } else if (boxedTupleUnionLayout(cx.wasm, tr) != null) {
+      tr
+    } else {
+      null
+    };
+    if (unionType != null) {
+      let ua = unboxTuples(cx, a, unionType);
+      let ub = unboxTuples(cx, b2, unionType);
+      if (ua != null && ub != null && ua.layout != null) {
+        return lowerInlineEq(cx, ua.layout as InlineLayout, ua.values, ub.values);
+      }
+    }
   }
   let vt = cx.valueTypeOf(a);
   if (vt is ValTypeI32) {

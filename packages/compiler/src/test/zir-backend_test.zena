@@ -2660,4 +2660,84 @@ export let tests = suite('zir backend', () => {
     assertFunctionUsesTimes(withDebug, '$half', 'contractFailed', 5,
         'every unmarked and `debug` clause is checked in a debug build, and no `static` one');
   });
+
+  test('async gen and for await lower against tuple-union Option', async (ctx) => {
+    // Overrides `zena:core/option.zena` so `Option<T>` is the tuple union
+    // `(true, T) | (false, _)` (keeping unused `Some`/`None`/`some`/`none`
+    // exports only so unreached stdlib bodies still wire their prelude
+    // imports). Exercises both a shared-struct payload (`i32`) and a
+    // distinct-struct payload (`String`) in `async gen` and `for await`.
+    let host = new PlainHost();
+    host.addFile('zena:core/option.zena', dedentRaw`
+        export type Option<T> = (true, T) | (false, _);
+        export class Some<scoped T>(value: T)
+        export class None {}
+        export function some<scoped T>(value: T): Option<T> { return (true, value); }
+        export let none: (false, _) = (false, _);
+    `);
+    let source = dedentRaw`
+        import { AsyncIterator, Future } from 'zena:async';
+
+        async function getOne(): Future<i32> {
+          return 1;
+        }
+
+        async function getHi(): Future<String> {
+          return 'hi';
+        }
+
+        async gen function nums(): AsyncIterator<i32> {
+          let one = await getOne();
+          yield one;
+          yield one + 1;
+        }
+
+        async gen function words(): AsyncIterator<String> {
+          let first = await getHi();
+          yield first;
+        }
+
+        export async function main(): Future<i32> {
+          var total = 0;
+          for await (let n in nums()) {
+            total += n;
+          }
+          for await (let w in words()) {
+            total += w.length;
+          }
+          return total;
+        }
+    `;
+    host.addFile('test.zena', source);
+
+    let compiler = makeStdlibCompiler(host);
+    let compResult = await compiler.compile({entry: 'test.zena', target: 'core'});
+    let checkRes = checkCompilation(compResult);
+    let errors = errorDiagnostics(checkRes.diagnostics);
+    if (errors.length > 0) {
+      throw new Error(`tuple-Option async gen did not check: ${errors[0].message}`);
+    }
+
+    let entryAst = compResult.entry.ast;
+    let units = new Array<CompilationUnit>();
+    var entryUnit: CompilationUnit | null = null;
+    for (let file in compResult.files) {
+      let res = checkRes.results[file.path];
+      if (res != null) {
+        let unit = {ast: file.ast, model: res.model};
+        units.push(unit);
+        if (file.ast.path == entryAst.path) {
+          entryUnit = unit;
+        }
+      }
+    }
+    let program = new Program(units, entryUnit);
+    let generator = new WatGenerator('core', false, 1);
+    generator.interner = checkRes.sharedState.interner;
+    let wat = generator.generate(program);
+    isTrue(wat.contains('AsyncGenFrame.next'),
+      'async generator step body was not emitted');
+    isTrue(!wat.contains('$Some') && !wat.contains('$None'),
+      'tuple-Option async gen should not instantiate Some or None classes');
+  });
 });

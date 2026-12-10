@@ -1,0 +1,109 @@
+// @mode: run
+// @result: 9
+// An owner in a tuple-union option `(true, Own<Res>) | (false, _)`:
+// matching `(true, r)` moves the owner out, an untouched option releases
+// it where it is dropped, and `(false, _)` releases nothing. Both boxed
+// and inline forms work, including `??`.
+import {Own, Disposable} from 'zena:core';
+
+type Opt<T> = (true, T) | (false, _);
+
+var released = 0;
+
+resource class Res {
+  [Disposable.dispose](this: Own<this>): void {
+    released += 1;
+  }
+}
+
+function maybe(present: boolean): Opt<Own<Res>> {
+  if (present) {
+    return (true, new Res());
+  }
+  return (false, _);
+}
+
+function maybeInline(present: boolean): inline Opt<Own<Res>> {
+  if (present) {
+    return (true, new Res());
+  }
+  return (false, _);
+}
+
+function consume(r: Own<Res>): void {}
+
+function dropped(): void {
+  let o = maybe(true);
+}
+
+function absent(): void {
+  let o = maybe(false);
+}
+
+function taken(): void {
+  let o = maybe(true);
+  if (let (true, value) = o) {
+    consume(value);
+  }
+}
+
+function matched(): void {
+  match (maybe(true)) {
+    case (true, let value): {}
+    case (false, _): {}
+  }
+}
+
+function discarded(): void {
+  maybe(true);
+}
+
+function inlineTaken(): void {
+  if (let (true, value) = maybeInline(true)) {
+    consume(value);
+  }
+}
+
+function inlineDropped(): void {
+  let o: Opt<Own<Res>> = maybeInline(true);
+}
+
+function coalescedSome(): void {
+  let o = maybe(true);
+  let r = o ?? new Res();
+  consume(r);
+}
+
+function coalescedNone(): void {
+  let o = maybe(false);
+  let r = o ?? new Res();
+  consume(r);
+}
+
+function coalescedInline(): void {
+  let r = maybeInline(true) ?? new Res();
+  consume(r);
+}
+
+export function main(): i32 {
+  dropped();
+  if (released != 1) { return 100 + released; }
+  absent();
+  if (released != 1) { return 200 + released; }
+  taken();
+  if (released != 2) { return 300 + released; }
+  matched();
+  if (released != 3) { return 400 + released; }
+  discarded();
+  if (released != 4) { return 500 + released; }
+  inlineTaken();
+  if (released != 5) { return 600 + released; }
+  inlineDropped();
+  if (released != 6) { return 700 + released; }
+  coalescedSome();
+  if (released != 7) { return 800 + released; }
+  coalescedNone();
+  if (released != 8) { return 900 + released; }
+  coalescedInline();
+  return released;
+}
