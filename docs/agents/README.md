@@ -33,7 +33,8 @@ which of it the loop uses now, next, or later.
   the repository, so the list itself stays private.
 
 Phrases that `docs/writing-style.md` asks prose to avoid are reported as
-warnings. `npm ci` installs both hooks by pointing `core.hooksPath` at
+warnings, and so is a date on an added line of a design document.
+`npm ci` installs both hooks by pointing `core.hooksPath` at
 `scripts/git-hooks`; `--no-verify` skips one once. They are git hooks so
 that every agent and editor runs them, whatever harness it works in.
 

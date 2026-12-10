@@ -15,7 +15,8 @@
  *
  * Phrases that docs/writing-style.md asks prose to avoid are reported as
  * warnings, on the added lines of Markdown files and in commit messages.
- * They never fail the check, since each has legitimate uses.
+ * So is a date on an added line of a design document. They never fail
+ * the check, since each has legitimate uses.
  *
  * Options:
  *   --fix          run prettier --write instead of --check
@@ -60,6 +61,13 @@ const PHRASES = [
   'per the plan',
 ];
 
+/**
+ * From docs/writing-style.md, "Design documents": a calendar date, in a
+ * file under docs/design. The date part of a timestamp is data.
+ */
+const DATED = /^docs\/design\/.*\.md$/;
+const DATE = /\b(19|20)\d\d-\d\d-\d\d\b(?!T)/;
+
 const args = process.argv.slice(2);
 const flag = (name) => args.includes(name);
 const option = (name) => {
@@ -101,6 +109,15 @@ const scanText = (where, text, file) => {
           `${where}: "${phrase}" (see docs/writing-style.md, "Voice")`,
         );
       }
+    }
+  }
+  if (file !== undefined && DATED.test(file)) {
+    const date = DATE.exec(text);
+    if (date) {
+      warnings.push(
+        `${where}: "${date[0]}": say what is true now, and keep a date ` +
+          `only as data (see docs/writing-style.md, "Design documents")`,
+      );
     }
   }
 };

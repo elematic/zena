@@ -282,7 +282,7 @@ A `readonly` member of an interface binds every class that implements
 it, for good. So the promise goes on an interface only where no
 implementation should ever want out of it.
 
-`Map` and `Set` do not make it (decided 2026-12-04). A map that counts
+`Map` and `Set` do not make it. A map that counts
 its lookups, or that computes a value on the first `get` and keeps it,
 is a reasonable `Map`, and `readonly get` on the interface would rule
 it out. `Array` keeps the promise on its index read, its slice and
@@ -328,7 +328,7 @@ depend on a body in another, and a release of that package that adds a
 log line or a cache to the body breaks the first package's build, with
 an error that points into the dependency.
 
-That instability is accepted for now (decided 2026-12-02), while the
+That instability is accepted for now, while the
 verifier is being built. Two ways to remove it later are under
 [Open questions](#open-questions).
 
@@ -707,7 +707,7 @@ it means.
   shows it from the static type of its argument. A parameter is not
   the only place it is needed: a field that holds the map, a result
   and a type parameter's bound want it too, which is the case for
-  writing it in the type. Not decided (raised 2026-12-04).
+  writing it in the type. Not decided.
   [unit-analysis.md](./unit-analysis.md), "Requirements", places it
   beside the two ways that exist.
 - **Data flow inside a package.** Which classes reach a value can be

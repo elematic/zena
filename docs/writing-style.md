@@ -88,9 +88,29 @@ first, in ordinary words, and then the general point:
 > parameter, so nothing simplifies. Whether inlining pays depends on the
 > arguments at the call.
 
+A sentence can also be short because its words point at things it does
+not say:
+
+> A proof that the facts of two classes each give alone names neither.
+
+"The facts" are which facts? "Give" what? "Names neither" what, and
+where? The author knew: the verifier's report, the two classes'
+constructors, and a clause that each constructor is enough to prove. The
+sentence has none of the three. Written out, with the case first:
+
+> Suppose a function ensures `table.rows >= 0 || span.width > 0`.
+> `Table`'s constructor requires `rows >= 0`, which proves the clause.
+> `Span`'s constructor requires `width > 0`, which also proves it. The
+> report then says "is proved" and lists neither constructor. If someone
+> edits one of the two constructors, the other still proves the clause.
+
 The rules that follow:
 
 - One idea per sentence. If a sentence needs a second reading, split it.
+- Give every verb its subject and its object, and write each as the
+  thing it is: "names neither" → "the report lists neither
+  constructor". Read each sentence as someone who has not seen the code
+  and ask "who does this, and to what?" of every verb.
 - Give a concrete example before the general claim.
 - Say what happens in plain words. "The call becomes a direct call and
   the closure's fields are read as ordinary values" is clearer than "the
@@ -102,6 +122,12 @@ The rules that follow:
   "argument-dependent, not callee-dependent".
 
 This applies to review comments and discussion as much as to documents.
+
+Rereading your own text does not find these sentences, because you know
+what each word refers to. Before asking a person to read a description
+or a document that explains a design, follow the `cold-read` skill
+(`.claude/skills/cold-read/SKILL.md`): a reader with no context lists
+the sentences it cannot follow, and you fix them.
 
 ## Self-contained documents
 
@@ -142,6 +168,13 @@ context is missing.
   enough.
 - Cut findings that were never in doubt; report what a reader would not
   have predicted.
+- A design document says what is true now, so it does not say when a
+  sentence was written: no "decided 2026-12-04", "as of November" or
+  "added last week". Git history has the dates. Write the state itself,
+  "decided", "not decided" or "not built", and change the sentence when
+  the state changes. A date belongs in a document as data: the day a
+  measurement was taken, a release, a deadline, a timestamp in an
+  example.
 
 ## Commit messages and PR descriptions
 
