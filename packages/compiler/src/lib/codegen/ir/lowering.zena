@@ -3823,9 +3823,8 @@ export final class FunctionLowerer {
       }
       var calleeLayout = this.#callResultLayout(arg);
       var flat = outs;
-      if (layout != null && outs.length == 1 && slotVts.length != 1 &&
-          (calleeLayout == null || calleeLayout.slots.length != 1)) {
-        // The callee returns the tuple boxed: read its fields into slots.
+      if (layout != null && outs.length == 1) {
+        // The callee may return the tuple boxed: read its fields into slots.
         // The call's type is the inline one it converts to, so the boxed
         // type is the callee's.
         let calleeType = this.func.model.getNodeType(arg.callee);
@@ -4074,16 +4073,17 @@ export final class FunctionLowerer {
     return value;
   }
 
-  /** Whether a call's results already fit this function's results slot
-   * for slot: the same count, each a subtype or a `nullref` hole. */
+  /** Whether values already fit `returns` slot for slot: the same count,
+   * each a subtype of its destination slot. A `nullref` hole slot only
+   * forwards when the destination slot accepts `nullref`; otherwise
+   * `#convertInlineSlots` fills the slot with its default value. */
   #slotsForwardDirectly(values: GrowableArray<i32>,
       returns: GrowableArray<ValType>): boolean {
     if (values.length != returns.length) {
       return false;
     }
     for (var i = 0; i < values.length; i += 1) {
-      let have = this.#valueType(values[i]);
-      if (!(have is ValTypeNullRef) && !isValSubtype(have, returns[i])) {
+      if (!isValSubtype(this.#valueType(values[i]), returns[i])) {
         return false;
       }
     }
@@ -4126,7 +4126,7 @@ export final class FunctionLowerer {
       let paths = from.memberPaths[m];
       for (var i = 0; i < paths.length; i += 1) {
         let s = from.memberSlots[m][i];
-        if (s < 0) {
+        if (s < 0 || from.members[m].elementTypes[i] is HoleType) {
           continue;
         }
         let d = to.pathSlot(paths[i], candidates);
@@ -4197,7 +4197,7 @@ export final class FunctionLowerer {
       if (direct[d] != NO_VALUE) {
         out.push(direct[d]);
       } else if (s >= 0) {
-        out.push(values[s]);
+        out.push(this.#conformToSlot(values[s], to.slots[d], 'inline union conversion'));
       } else if (deepSource[d] >= 0) {
         out.push(this.#boxedLeaf(values[deepSource[d]], deepPath[d].split('.'),
             to.slots[d]));
