@@ -1645,6 +1645,132 @@ library.
   [Facts across a package boundary](#facts-across-a-package-boundary)
   says where it may be used.
 
+- **What a proof used.** To prove a clause, the verifier supposes
+  other things: the function's own `requires`, the `ensures` of each
+  function the body calls, a loop's invariant, the clauses of the
+  function that are already proved, and what a class's constructors
+  give every object of the class. For a clause it proved,
+  `zena verify --verbose` prints "is proved". It does not say which of
+  those things the proof used.
+
+  Take `Grid` in [class-invariants.md](./class-invariants.md),
+  "Overview". Its method `size` returns `this.#cells.length` and has
+  the clause `ensures (result == this.rows * this.columns)`. The
+  proof of that clause uses one thing: `Grid`'s constructor makes
+  `#cells` with `rows * columns` elements. The proposal is that the
+  verifier gets a list for each proof: the things it supposed that
+  the proof used. The lists would be good for three things:
+  - **Before an edit, finding the proofs the edit can break.** Someone
+    about to change how `Grid`'s constructor makes `#cells` looks for
+    the proofs that used `Grid`'s constructor, and finds the proof of
+    `size`'s clause. Today they learn of it after the edit, from a
+    report at `size`, a method they did not edit. After the edit the
+    list is no help: the clause is no longer proved, so it has no
+    proof and no list. The list from the last run of the command that
+    proved the clause would help, if the command kept the lists and
+    the report of a clause that is no longer proved showed the one
+    kept for it. The cache of proofs
+    ([Cost, the cache and parallel proofs](#cost-the-cache-and-parallel-proofs))
+    could keep the lists. The cache is designed and not built.
+  - **Finding a `requires` that no proof uses.** Suppose a function
+    has `requires (n > 0)`, and no proof of a clause in the function
+    used it. Every caller still has to meet it. The author may have a
+    reason for it that no clause states, or it may be left over from
+    an earlier version of the body. A warning would ask the author to
+    look.
+  - **Finding a proof that shows nothing.** No argument meets both
+    `requires (x > 0)` and `requires (x < 0)`. The verifier supposes
+    both, and every `ensures` of that function is then proved, a
+    false one too: a clause is proved when no values make it false,
+    and here no values are left at all. The verifier could warn about
+    a proof of this kind. How it would recognize one is below.
+
+  **How the verifier would get the list.** The solver is the program
+  that searches for values. For each clause, the verifier puts a
+  question to it: a set of formulas, called the question's
+  assumptions, and whether any values of the arguments and of the
+  program's state make all of them true. When no values do, the
+  solver also names some of the assumptions: a part of the set for
+  which, taken without the rest, no values exist either
+  (`SmtSolver.failedAssumptions`). The solver keeps track of this
+  while it searches, so the names cost no second search. A proof's
+  list would be the assumptions the solver named.
+
+  Today a question has two kinds of assumption. The first is one
+  formula for "some execution of the function reaches the clause with
+  the clause's condition false". That formula describes every path
+  through the body, and each thing the verifier supposes is written
+  into it at its place on the path: the `requires` at the entry, a
+  callee's `ensures` after the call, a loop's invariant at the loop,
+  what a constructor gives at the read of a field. The clause is
+  proved when no values make every assumption true. The second kind
+  is for the function's other clauses that are marked `static` or
+  `debug` ([What each marker means](#what-each-marker-means)) and are
+  already proved. Each has a boolean variable. The formula says "if
+  the variable is true, then the clause holds", and the variable is
+  an assumption, so it is true. So today the solver can name one of
+  those clauses and nothing else that the verifier supposed:
+  everything else is inside the one formula.
+
+  To have a callee's `ensures` named, the verifier would treat it the
+  same way: make a boolean variable for the `ensures`, write "if the
+  variable is true, then the `ensures` holds" in the formula where
+  the `ensures` was, and make the variable an assumption. The question
+  asks what it asked before, and the solver can now name the variable.
+  Each `requires` and each loop invariant would get a variable too.
+  So would each class, for everything the verifier takes from that
+  class's constructors.
+
+  **The solver can name an assumption that the proof did not need.**
+  It names what its search happened to pass through. An assumption it
+  did not name was certainly not needed. An assumption it named may
+  not have been needed either. So a person looking for the proofs
+  that an edit can break is also shown some that it cannot break. And
+  a `requires` that no proof needed gets no warning when the solver
+  happened to name it. To learn whether a named assumption was needed,
+  the verifier puts the question again with that assumption left out.
+  That is one more search for each assumption named, and a search can
+  cost as much as the first one did. So the verifier would keep the
+  names as the solver gave them. Removing the ones not needed would be
+  a separate step, done only when a person asks for it.
+
+  **Recognizing a proof that shows nothing.** "The clause's condition
+  is false" would be an assumption of its own, apart from "some
+  execution reaches the clause". When the solver does not name it, no
+  values make the other assumptions true, whatever the clause says.
+  The proof then shows nothing about the clause. When the solver does
+  name it, the proof may still be of that kind. The sure check is one
+  more question: whether any values make the other assumptions true.
+
+  Two kinds of function give such a proof. One has `requires` clauses
+  that no arguments meet, as above. The other never gets to the
+  clause: a function that always throws, for example, when it has an
+  `ensures`. In both, no execution reaches the clause. The author of
+  a function that always throws meant that. Whether a warning can
+  leave such functions out is not worked out.
+
+  Dafny, a language with a verifier, reports what each proof used,
+  for every kind of thing a proof can use. It has a warning for a
+  `requires` that no proof used, and one for a proof from things that
+  contradict each other
+  ([Proof dependencies](https://dafny.org/blog/2023/10/27/proof-dependencies/)).
+
+  One alternative was turned down. It gave a variable only to each
+  class, so the command's output named classes and nothing else. And
+  in every run of the command it removed the classes a proof did not
+  need, by putting the question about each proved clause again, once
+  for each class the solver had named. A proof uses a constructor as
+  it uses anything else the verifier supposes, so there is no reason
+  to name constructors and nothing else. And every run of the command
+  paid for the extra searches, whether or not anyone read the result.
+
+  Not decided: whether to give each thing the verifier supposes a
+  variable and collect the lists at all. If so, three more things are
+  open: whether `--verbose` prints each proof's list, whether the
+  verifier warns about a `requires` that no proof used and about a
+  proof that shows nothing, and whether the command keeps the lists
+  for the report of a clause that is no longer proved.
+
 - **Quantifier syntax.** Whether a quantifier is an expression form,
   as sketched, or a call of a standard library function over an arrow
   function.

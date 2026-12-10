@@ -394,15 +394,25 @@ a program and in a package verified by itself with the stand-in type
 arguments of library-proofs.md. Also not built: a class with a
 constructor the compiler makes, which is every case class, and a
 `static requires` of a class that is not `final`. Both wait for the
-compiler to hand those constructors over. A report also does not yet
-say which constructor a proof rested on ("What it costs" below).
+compiler to hand those constructors over. `zena verify` does not say
+which constructors a proof used ("What it costs" below).
 
 ### What it costs
 
 - **A proof in a method depends on a constructor.** An edit to an
   initializer can make a clause of a method unprovable, and the report
-  is at the method. The report has to say which facts from which
-  constructor the verifier had, so that the edit can be found.
+  is at the method, which nobody edited. Nothing in the report points
+  to the constructor. Two things would help, and neither is built.
+  The first: `zena verify` could say what each proof used,
+  constructors included, so that the proofs an edit can break are
+  known before the edit (verifier.md, "Open questions", "What a proof
+  used"). The second is the tool of verifier.md, "Clauses written by a
+  tool", which would
+  write what the verifier takes from a class's constructors into the
+  source as `invariant` clauses of the class. A constructor has to
+  establish every invariant of its class. So after the edit, the
+  failure would be reported at the constructor, and the report would
+  name the invariant that the constructor no longer establishes.
 - **The facts stay inside a package.** A proof in one package that
   rested on an initializer in another would break with a release that
   changed no declaration. So the verifier uses the facts from
