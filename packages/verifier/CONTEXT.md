@@ -620,8 +620,9 @@ point below.
 
 Not done: the relation between a subclass's `super(...)` arguments
 and the superclass's fields (the value comes back through `mv.get`,
-which has no term), and a report that says which constructor a proof
-rested on.
+which has no term), and output that says what each proof used,
+constructors included (docs/design/verifier.md, "Open questions",
+"What a proof used").
 
 ## How arrays are read
 
