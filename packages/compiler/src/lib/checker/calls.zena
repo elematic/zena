@@ -18,7 +18,7 @@ import { CheckerContext } from './context.zena';
 import { checkOldExpression } from './contracts.zena';
 import { checkExpression } from './expressions.zena';
 import {
-  anyTypeParamConstrained, applyAndCheckTypeArguments, inferTypeArg,
+  anyTypeParamConstrained, applyAndCheckTypeArguments, inferCallReturnTypeArgs, inferTypeArg,
   inferredArgumentType, instantiateGenericClass, instantiateGenericInterface,
   resolveInferredTypeArguments, substituteTypeParams
 } from './generics.zena';
@@ -656,12 +656,13 @@ function checkCallExpressionInner(
           };
           if (ft.overloads == null && typeArguments == null &&
               ftTypeParams != null && ftTypeParams.length > 0 &&
-              expectedParamType != null && expectedParamType is TypeParameterType &&
-              mentionsTypeParams(expectedParamType, ftTypeParams)) {
-            // Do not pass the callee's own uninstantiated type parameter as
+              expectedParamType != null && mentionsTypeParams(expectedParamType, ftTypeParams) &&
+              (expectedParamType is TypeParameterType || args[i] is CallExpression || args[i] is NewExpression)) {
+            // Do not pass the callee's own uninstantiated type parameters as
             // a contextual expected type during argument inference (e.g. a
-            // numeric literal facing `<T = i32>` would otherwise adopt `T`
-            // itself and infer `T = T`).
+            // numeric literal facing `<T = i32>` would otherwise adopt `T`,
+            // and a nested generic call like `relay(optional())` would infer
+            // `relay`'s unbound `U` instead of applying `optional`'s default).
             expectedParamType = null;
           }
           if (ft.overloads != null && args[i] is FunctionExpression) {
@@ -815,6 +816,11 @@ function checkCallExpressionInner(
                 inferTypeArg(effectiveFt.parameters[i], inferredArgumentType(argType), inferred);
               }
               ctx.setFlow(preDeferFlow);
+            }
+            // What the arguments left open, the expected return type may name
+            // (matching `new` inference: arguments -> expected type -> defaults).
+            if (expectedType != null) {
+              inferCallReturnTypeArgs(effectiveFt.returnType, expectedType, inferred);
             }
             // Resolve defaults in declaration order so they can refer to
             // earlier inferred or defaulted arguments.

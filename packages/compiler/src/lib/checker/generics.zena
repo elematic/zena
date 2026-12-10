@@ -7,7 +7,7 @@ import {
   InlineParamType, InlineRecordType, InlineTupleType as InlineTupleT, InterfaceType, MixinType,
   NeverType, NullType, NumLiteralType, RecordType as RecordT, StringLiteralType, ThisType,
   TupleType as TupleT, Type, TypeAliasType, TypeId, TypeParameterType, U16Type,
-  U32Type, U64Type, U8Type, UnionType as UnionT, applyTypeIntrinsic,
+  U32Type, U64Type, U8Type, UnionType as UnionT, UnknownType, VoidType, applyTypeIntrinsic,
   inlineOf, instantiateClassType, instantiateFunctionType,
   instantiateInterfaceType, instantiateMixinType, instantiateTypeAliasType,
   internFunctionType, isOwnershipWrapper, mentionsTypeParams, mergeRow,
@@ -1079,6 +1079,32 @@ export function instantiateGenericClass(
 
   // Create instantiated class type using factory function.
   return instantiateClassType(ct, typeArgs);
+}
+
+/**
+ * Infer a generic call's remaining type arguments from the caller's expected
+ * return type. Arguments have already been inferred and `inferTypeArg` keeps
+ * the first binding, so arguments win where both speak and defaults fill
+ * anything left open afterwards.
+ */
+export function inferCallReturnTypeArgs(
+  returnType: Type,
+  expectedType: Type,
+  inferred: HashMap<TypeParameterType, Type>
+): void {
+  let exp = unwrapAliases(expectedType);
+  if (exp is ErrorType || exp is UnknownType || exp is VoidType || exp is NeverType) {
+    return;
+  }
+  let ret = unwrapAliases(returnType);
+  match (ret) {
+    case ClassType | InterfaceType: {
+      inferTypeArgsFromContext(ret, exp, inferred);
+    }
+    case _: {
+      inferTypeArg(ret, exp, inferred);
+    }
+  }
 }
 
 /**
