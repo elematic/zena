@@ -18,33 +18,37 @@ total += 1;            // no ++ or --
 let name: String = 'Zena';   // annotations optional where inference is obvious
 ```
 
-Conditions take a `boolean`. There is no truthiness, and no implicit numeric
-conversion:
+Conditions take a `boolean`. There is no truthiness, and narrowing or mixing
+signed and unsigned numbers requires an explicit `as` cast:
 
 ```zena
 if (count) { }          // error: i32 is not assignable to boolean
 if (count != 0) { }     // fine
 
-let x: f64 = count;         // error
-let y: f64 = count as f64;  // explicit
+let pi = 3.14;
+let x: i32 = pi;         // error: narrowing requires an explicit cast
+let y: i32 = pi as i32;  // explicit
 ```
 
 ## Functions
 
-Arrow functions only — there is no `function` keyword.
+Top-level functions use `function` declarations; arrow functions are for
+callbacks and closures.
 
 ```zena
-let add = (a: i32, b: i32) => a + b;
+function add(a: i32, b: i32): i32 {
+  return a + b;
+}
 
-let greet = (name: String, greeting: String = 'Hello'): String => {
+function greet(name: String, greeting: String = 'Hello'): String {
   return `${greeting}, ${name}!`;
-};
+}
 
 greet('world');           // trailing arguments may be omitted
 ```
 
-Parameter and return types are required on top-level functions; inside a body,
-inference does the work. Closures get their parameter types from context:
+Parameter types are required on top-level functions; inside a body, inference
+does the work. Closures get their parameter types from context:
 
 ```zena
 let names = ['Alice', 'Bob'];
@@ -87,7 +91,9 @@ class Point {
 
   new(this.x, this.label, this.#id);
 
-  distanceTo(other: Point): f64 => abs(this.x - other.x);
+  distanceTo(other: Point): f64 {
+    return abs(this.x - other.x);
+  }
 }
 
 class Pair<A, B>(first: A, second: B)   // case class: ==, hashCode generated
@@ -145,8 +151,8 @@ list.push(4);
 
 let scores = {'Alice' => 95, 'Bob' => 87};
 
-// Map.get returns an inline tuple of (value, found).
-if (let (score, true) = scores.get('Alice')) { }
+// Map.get returns an inline tuple of (found, value).
+if (let (true, score) = scores.get('Alice')) { }
 
 for (let item in list) { }
 ```
