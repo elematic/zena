@@ -124,7 +124,9 @@ past a point, and each question takes what was granted before it
 - an object just made is not null and is none of the older references
   (`#madeNew`);
 - its fields hold what it was made with, where the translation
-  supposes that (`#translateAllocation`, `#constructed`);
+  supposes that (`#translateAllocation`);
+- what a callee's body granted, when the body is read for the call
+  (`#readBody`);
 - a call that returned kept each `ensures` the translation supposes
   (`#readClauses`);
 - an object whose field was read was made by a constructor of its
@@ -400,10 +402,12 @@ What this rests on:
   given is not read here: the view's entry block is translated and
   its facts dropped. For a field without `var` of a class of the files
   verified it is read where the field is read ("What a constructor
-  says of every object"), which is what proves `clampedSmall`, and
-  `probeCount` stays not proved. An extension class's constructor is
-  left out: it returns the value of its `super(...)`, and cannot have
-  an `ensures` yet.
+  says of every object"), which is what proves `clampedSmall`.
+  `probeCount` is about a field with `var`. Its second question reads
+  the constructor's function, and that proves it ("How a callee's
+  body is read"). An extension class's
+  constructor is left out: it returns the value of its `super(...)`,
+  and cannot have an `ensures` yet.
 
 The whole callee is translated for each call of it, which is simple and
 costs a pass over the callee per call. Translating only the blocks its
@@ -466,62 +470,150 @@ and `#heap` holds each one's array where the walk has got to.
   stay out: it may be the new object, read back out of a field
   (`sameThroughAField` in the fixture).
 
-- **After a call of a constructor, the value of each field that the
-  constructor stores a parameter in is known** (`#constructed`). After
-  `new Counter(3)`, with the
-  constructor `new(this.count)` or `new(count: i32) : count = count`,
-  the object's `count` is 3. `#constructed` looks at the constructor's
-  source node (`WasmFunction.node`) for a parameter written `this.x`
-  and for an initializer-list entry that stores a parameter unchanged
-  (`x = x`). It does not read the statements of the constructor's
-  body.
+- **A call of a class's constructor returns a new object**
+  (`#constructed`, `#madeNew`), for every class, whichever file it is
+  in. That is the language's rule for `new`. At a call of a
+  constructor, unlike at a `struct_new` of the body being translated,
+  nothing is supposed about what the object's fields hold. That is
+  known from the constructor's `ensures` clauses ("How a call is
+  read"), and from the constructor's function when a clause is not
+  proved without it (next section).
 
-  `#constructed` does this only when the class is in a file being
-  verified (`Translator.#isVerified`). `zena verify` verifies the
-  files of one package, so a class of another package is in a file
-  that is not being verified. For such a class `#constructed` adds one
-  fact and nothing about the fields. The fact is that the object
-  `new` returned is a different object from every object that the
-  function being verified already had a reference to (`#madeNew`).
-  The reason is in docs/design/verifier.md, "Facts across a package
-  boundary": a constructor's contract is its parameters and its
-  clauses, and which field it stores a parameter in is neither. What
-  such an object's fields hold is known only from the constructor's
-  `ensures` clauses ("How a call is read").
+  One call is still known by the source text of its constructor. For
+  `new FixedArray<T>(n, v)`, `#arrayConstructed` looks at how the
+  array class's constructor is written, though the standard library
+  is another package (#1607).
 
-  The tests stand in for two packages with two files:
+## How a callee's body is read
+
+docs/design/verifier.md, "Reading a callee's body", is the design.
+What is built is its first level, for one kind of call: a `new` of a
+class in a file being verified. The first level is the calls written
+in the function being verified. A call inside a callee's body is the
+second level. `test-files/fields.zena` has a clause for each rule
+below that decides a verdict.
+
+- **A clause gets a second question only when the first does not
+  prove it** (`Verifier.#verify`). The first translation of a body
+  reads no callee's body. Each clause it leaves not proved, with a
+  failure that is not certain (`ClauseResult.isExact` is false, "When
+  a failure is a real one"), is asked about again from a translation
+  that reads the bodies of the calls the clause depends on. A clause
+  the solver reached its limit on gets no second question.
+  `clampedValue` is proved by the constructor's `ensures` and reads no
+  body. `madeAndWrong` fails whatever the new object holds, and reads
+  none either.
+- **`#readableBody` says whether a call's callee may be read.** It may
+  be when three things hold. The callee is the function the compiler
+  makes of a constructor (`isConstructorFunction`). The callee is in a
+  file being verified (`#isVerified`). And every return in the callee
+  is a plain `ret` (`returnsPlainly`): `#readBody` does not follow a
+  tail call or a return of several values. A constructor's function
+  has neither. A superclass's `<ctor-init>` returns several values,
+  and the check is there for when such functions are read.
+  `zena verify` verifies the files of one package, so a class of
+  another package is not read: a constructor's contract is its
+  parameters and its clauses, and which field it stores a parameter in
+  is neither (docs/design/verifier.md, "Facts across a package
+  boundary"). The tests stand in for two packages with two files.
   `constructors-client.zena` is verified without `constructors.zena`,
-  whose classes it uses. `gaugeLevel` (the class stores the parameter
-  with an initializer-list entry) and `markAt` (a `this.` parameter)
-  are then not proved, and `pinAt` (the constructor has an `ensures`)
-  is proved.
-
-  One exception: for `new FixedArray<T>(n, v)`, `#arrayConstructed`
-  still looks at how the array class's constructor is written, though
-  the standard library is another package (#1607).
-
-  An immutable field holds the argument for as long as the object
-  lives, so its value is always known. There are two cases where a
-  field's value is not known. Each has functions in
-  `test-files/constructors.zena` whose `ensures` clause is untrue, and
-  which the verifier would wrongly prove without the limit.
-
-  - **A `var` field, unless the constructor has no body and the class
-    has no superclass.** In Zena a constructor sets its fields first,
-    then runs the superclass's constructor, then its own body
-    (`new(w: f64) : width = w, super(w) { ... }`). So code can run
-    after the field is set and assign it again: the constructor's own
-    body, or the superclass's constructor, whose body may call a
-    method that the subclass overrides. The functions are
-    `doubledValue` and `taggedCount`.
-  - **A field with two entries in the initializer list**
-    (`settersOf`). Take `new(this.width, scale: i32) : width = width * scale`.
-    In the syntax tree the `this.width` parameter is itself an entry
-    `width = width`, placed before the written entries. The written
-    entry `width = width * scale` runs after it, so the field ends up
-    holding `width * scale` and not the argument. The checker accepts
-    two entries for one field (#1619). The functions are `scaledWidth`
-    and `twiceFirst`.
+  whose classes it uses: `gaugeLevel` and `markAt` are then not
+  proved, and `pinAt`, whose constructor has an `ensures`, is proved.
+- **The first translation lists each call whose callee's body it
+  could have read** (`Translation.readable`). The translation gives
+  the solver a variable for each value it does not know. With each
+  call it lists the variables it made because it did not read the
+  body: one for the call's result, and one for each field or module
+  variable whose value `#forgetHeap` dropped because the callee may
+  write it.
+- **A clause depends on a call when a formula of one of its questions
+  has one of those variables in it** (`dependedOn` in
+  `src/verify.zena`). An `ensures` has one question, and an invariant
+  has one for each edge into its loop's header. Two kinds of formula
+  are left out of that
+  search. They have a call's result in them on every path past the
+  call, whether or not the code there uses the result: the formula
+  that says a later new object is not this one (`#madeNew`), and the
+  formula for what the call's own callee ensures. The translation
+  records both kinds in `Translation.callFacts`, and `partsOutside`
+  does not look inside a formula recorded there. Without this, every
+  clause of a function that makes ten objects would read ten
+  constructors. `secondOfTwo` makes two objects and reads a field of
+  the second, and its proof reads the second one's constructor alone.
+- **Reading one body can make a clause depend on another call**
+  (`Verifier.#reading`). `wrappedWidth` returns
+  `new Wrapped(new Scaled(3, 2)).inner.width`. Its first question
+  uses the result of the outer `new` alone. Once `Wrapped`'s function
+  is read, the formulas say that the field `inner` holds the result
+  of the inner `new`, so the question uses that result too. So
+  `#reading` translates the body again with one more callee read, and
+  looks again, until a translation reads every call the clause
+  depends on. Only then is the solver asked: a clause gets one second
+  question. Clauses that depend on the same calls share a translation
+  and its solver.
+- **A callee's body is read by a second `Translator`** (`#readBody`).
+  It is set up like the `Translator` that reads a callee's clauses
+  ("How a call is read"): it writes into the caller's `Terms`, the
+  callee's parameters are the call's arguments, and at the callee's
+  entry each field holds what it holds in the caller at the call. One
+  thing differs (`Translator.readForCall`). The `Translator` for
+  clauses is told that execution reaches the callee's return block,
+  and does not work out how. The `Translator` that reads the body
+  follows the body's own paths, and at each `ret` instruction it
+  keeps a `Return`: the formula for "execution got here", the value
+  returned, and what each field holds there.
+- **The caller takes three things from those `Return`s.** The call's
+  value is the value returned (`returnedValue`). Each field and module
+  variable that the caller keeps track of holds what it held at the
+  return (`stateAtReturn`). "The call returned" is "execution got to
+  one of the `ret` instructions" (`returned`).
+- **The callee's clauses are still read** (`#readClauses`), after the
+  body. Each `ensures` is then a formula about the value and the
+  fields that the body gave. The caller supposes it, the same as when
+  no body is read.
+- **A call inside a body that is read is known by its callee's
+  clauses and write bound** ("What a call may write"). The
+  `Translator` that reads a body reads no body for the calls in it. A
+  superclass's initializers and constructor body are functions the
+  subclass's function calls (`<ctor-init>`, `<ctor-body>`), so they
+  are one level further down. In the fixture, the body of `Shape`'s
+  constructor calls `describe`, and the subclass `Tagged` overrides
+  `describe` to assign its field `count`. `taggedCount` says that
+  `count` still holds what `new Tagged(3, 5, 7)` gave it, which is
+  false. It is reported as not proved. It would be proved if the call
+  of `Shape`'s `<ctor-body>` were taken to write nothing.
+- **The statements of a constructor's body are in its function.**
+  `Doubled`'s body doubles a field with `var`, and the function has
+  the instruction that assigns the field (`struct_set`).
+  `doubledIsSix` is proved, and `doubledValue`, which says 3, is
+  reported as failing every time. The function stores what the
+  initializer list computes, so `scaledIsSix` is proved, and of two
+  entries for one field it stores the second (`twiceSecond`; the
+  checker accepts two, #1619).
+- **A loop that has a call whose callee's body is read writes what
+  that body writes** (`#loopWrites`, `#noteWrites`). `#loopWrites`
+  lists the fields a loop may write, and the loop's header starts each
+  of them with a new variable ("How fields are read"). For a call it
+  takes the callee's write bound, which leaves out the fields of an
+  object the callee made, since no caller had the object before the
+  call. When the body is read, the translation of the loop does store
+  into those fields: `lastDoubled` makes a `Doubled` in each turn, and
+  the constructor's function assigns `value`. So for such a call
+  `#noteWrites` also lists the fields that the callee's instructions
+  store into.
+- **Every translation of a body has the same list of checks**
+  (`Translation.checks`, one `ClauseCheck` for each clause the body
+  checks), in the same order, whatever bodies it reads. Each
+  translation has its own boolean variable per check for "this clause
+  is proved" (`ClauseCheck.established`), so one translation's
+  variable means nothing in another. `Verifier` therefore records the
+  clauses proved by their position in the list (`#askIn`). `#reading`
+  compares the check at the clause's position in a translation that
+  reads bodies with the check at that position in the first
+  translation, and throws when the two are for different clauses.
+- **A result says which bodies its question read**
+  (`ClauseResult.bodiesRead`), and `ClauseResult.describe` prints them
+  after "is proved". A proof that read a body rests on it.
 
 ## What a constructor says of every object
 

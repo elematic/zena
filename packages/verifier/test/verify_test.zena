@@ -633,7 +633,7 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'caught').verdict == Verdict.NotProved);
   });
 
-  test("a new object's fields hold what its constructor's declaration gives them", async () => {
+  test("a new object's fields hold what its constructor's function gives them", async () => {
     let verifier = await verified('fields.zena');
     // `new(this.count, this.limit);`
     isTrue(resultFor(verifier, 'fresh').verdict == Verdict.Proved);
@@ -641,25 +641,77 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'made').verdict == Verdict.Proved);
     // `new(this.#inner);`
     isTrue(resultFor(verifier, 'madeToo').verdict == Verdict.Proved);
-    // A body may write a mutable field after it is set, and this one
-    // does: the clause is false. An immutable field is as given.
-    isTrue(resultFor(verifier, 'doubledValue').verdict == Verdict.NotProved);
+    // The constructor's body doubles a mutable field after it is set.
+    // The function holds the body, so the field is known to hold 6: one
+    // clause is proved, and the other fails in every run.
+    isTrue(resultFor(verifier, 'doubledIsSix').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'doubledValue').canFail);
     isTrue(resultFor(verifier, 'doubledGiven').verdict == Verdict.Proved);
-    // So may the body of a superclass's constructor, through a method
-    // the subclass overrides. This clause is false too.
-    isTrue(resultFor(verifier, 'taggedCount').verdict == Verdict.NotProved);
+    // The body of a superclass's constructor is another function, which
+    // is not read. It calls a method the subclass overrides, which
+    // assigns the field: the clause is false, and is not proved.
+    let tagged = resultFor(verifier, 'taggedCount');
+    isTrue(tagged.verdict == Verdict.NotProved);
+    isFalse(tagged.isExact);
     isTrue(resultFor(verifier, 'taggedTag').verdict == Verdict.Proved);
   });
 
-  test('a field the declaration sets twice is not known to hold a parameter', async () => {
+  test("an entry of the initializer list is read from the constructor's function", async () => {
     let verifier = await verified('fields.zena');
-    // `new(this.width, scale: i32) : width = width * scale;`: the entry
-    // replaces what the `this.` parameter gave. The clause is false.
-    isTrue(resultFor(verifier, 'scaledWidth').verdict == Verdict.NotProved);
-    // `: x = a, x = b`. With both supposed, the two facts contradict
-    // each other and every clause after the call is proved.
-    isTrue(resultFor(verifier, 'twiceFirst').verdict == Verdict.NotProved);
-    isTrue(resultFor(verifier, 'twiceSecond').verdict == Verdict.NotProved);
+    // `new(this.width, scale: i32) : width = width * scale;`: the field
+    // holds the product.
+    isTrue(resultFor(verifier, 'scaledIsSix').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'scaledWidth').canFail);
+    // `: x = a, x = b`: the function stores `b`.
+    isTrue(resultFor(verifier, 'twiceFirst').canFail);
+    isTrue(resultFor(verifier, 'twiceSecond').verdict == Verdict.Proved);
+    // A generic class's constructor has a function for each type
+    // argument.
+    isTrue(resultFor(verifier, 'labelledN').verdict == Verdict.Proved);
+  });
+
+  test("a constructor's function is read only for a clause its clauses do not prove", async () => {
+    let verifier = await verified('fields.zena');
+    // Proved by the constructor's `ensures`: no body is read.
+    let clamped = resultFor(verifier, 'clampedValue');
+    isTrue(clamped.verdict == Verdict.Proved);
+    equal(clamped.bodiesRead.length, 0);
+    equal(clamped.describe(), "clampedValue: 'ensures (result >= 0)' is proved.");
+    // Proved by what the function stores, and the report says so.
+    let doubled = resultFor(verifier, 'doubledIsSix');
+    equal(doubled.bodiesRead.length, 1);
+    equal(
+      doubled.describe(),
+      "doubledIsSix: 'ensures (result == 6)' is proved. " +
+        "The proof read the body of 'Doubled.<constructor>'.",
+    );
+    // The inner object is an argument of the outer one's constructor.
+    // Its constructor matters once the outer one's function is read.
+    let wrapped = resultFor(verifier, 'wrappedWidth');
+    isTrue(wrapped.verdict == Verdict.Proved);
+    equal(wrapped.bodiesRead.length, 2);
+    // Only the constructor of the object the clause reads: that the
+    // second object is not the first is no use of the first.
+    let second = resultFor(verifier, 'secondOfTwo');
+    isTrue(second.verdict == Verdict.Proved);
+    equal(second.bodiesRead.length, 1);
+    equal(second.bodiesRead[0], 'Scaled.<constructor>');
+    // A failure that is certain whatever the new object holds gets no
+    // second question.
+    let certain = resultFor(verifier, 'madeAndWrong');
+    isTrue(certain.canFail);
+    equal(certain.bodiesRead.length, 0);
+    // One that is certain only once the function says what the object
+    // holds is found by the second.
+    let wrong = resultFor(verifier, 'freshWrong');
+    isTrue(wrong.canFail);
+    equal(wrong.bodiesRead.length, 1);
+  });
+
+  test("a constructor's function is read at a `new` inside a loop", async () => {
+    let verifier = await verified('fields.zena');
+    isTrue(resultFor(verifier, 'lastDoubled', 'invariant').verdict == Verdict.Proved);
+    isTrue(resultFor(verifier, 'lastDoubled').verdict == Verdict.Proved);
   });
 
   test("a decorated field's read is its getter's result", async () => {
@@ -680,11 +732,9 @@ export let tests = suite('zena-lang:verifier', () => {
     isTrue(resultFor(verifier, 'clampedValue').verdict == Verdict.Proved);
     isTrue(resultFor(verifier, 'clampedUses').verdict == Verdict.Proved);
     // A `debug` clause is not supposed. What the initializer list gives
-    // a field without `var` is known all the same, from the
-    // constructor's function, and what it gives a field with `var` is
-    // not.
+    // a field is known all the same, from the constructor's function.
     isTrue(resultFor(verifier, 'clampedSmall').verdict == Verdict.Proved);
-    isTrue(resultFor(verifier, 'probeCount').verdict == Verdict.NotProved);
+    isTrue(resultFor(verifier, 'probeCount').verdict == Verdict.Proved);
     // A constructor with a body, a named one, and a subclass's.
     for (let name in ['talliedCount', 'emptyCount', 'scoredBonus']) {
       isTrue(resultFor(verifier, name).verdict == Verdict.Proved, name);
@@ -1197,9 +1247,9 @@ export let tests = suite('zena-lang:verifier', () => {
         "'requires (this.count < this.limit)' is not proved. It always fails."
       )
     );
-    // What a constructor's body leaves in a field is not known, so the
-    // failure rests on a value the solver chose.
-    isFalse(resultFor(verifier, 'doubledValue').canFail);
+    // What a method that a subclass overrides leaves in a field is not
+    // known, so the failure rests on a value the solver chose.
+    isFalse(resultFor(verifier, 'taggedCount').canFail);
   });
 
   test('what a later call ensures is not used to call a failure real', async () => {

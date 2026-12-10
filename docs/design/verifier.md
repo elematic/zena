@@ -336,9 +336,10 @@ may read the callee's body, as the next section says.
 
 ### Reading a callee's body
 
-This section is designed and not built. What is built is a narrower
-rule for constructors alone, which this design replaces. It is
-described under "Constructors" below.
+This section is built in part. The verifier reads a callee's body for
+one kind of call, a `new` of a class of the package being verified,
+and one level deep. "Constructors" below says what that covers. For
+every other call, and for the second level, the section is a design.
 
 In this section a _question_ is one request to the solver about one
 clause: can the clause fail? A clause is _proved_ when the solver
@@ -408,6 +409,23 @@ any other call would change no formula of the question. Reading one
 body can make the question depend on another call: in `g(f(x))`, the
 body of `g` uses its parameter, which is the result of `f`. The
 verifier then reads the body of `f` too, before it asks.
+
+Two kinds of formula mention a call's result on every path past the
+call, whether or not the code there uses the result. A question that
+mentions a call's result only inside such formulas does not depend on
+the call:
+
+- That a new object is a different object from the older ones. After
+  `let a = new A(); let b = new B();` the verifier knows that `b` is
+  not `a`, and that formula is part of every question about the code
+  that follows. A clause that reads a field of `b` and nothing of `a`
+  does not depend on the call that made `a`.
+- What the call's own callee ensures about the result. It is part of
+  every question about the code after the call, whether or not that
+  code uses the result.
+
+Without this exception, every clause of a function that makes ten
+objects would read ten constructors.
 
 A call that may write many fields is one that many questions depend
 on. Reading only the bodies that a question depends on saves the
@@ -510,14 +528,15 @@ The number of levels is a count, and the solver's limit is a count of
 steps in its search. Neither is a time. So a clause is proved on a slow machine exactly
 when it is proved on a fast one.
 
-A clause that no question proves is asked about three times, where it
-is asked about once today. How much that adds to a run of
-`zena verify` is not measured. Most clauses that are not proved today
-are unmarked, which means neither `static` nor `debug`. The program
-checks an unmarked clause when it runs, so an unmarked clause that is
-not proved is no fault. Whether such a clause should get the second
-and third question is open
+A clause that no question proves, and whose questions depend on a
+call whose body may be read, is asked about up to three times. Most
+clauses that are not proved are unmarked, which means neither `static`
+nor `debug`. The program checks an unmarked clause when it runs, so an
+unmarked clause that is not proved is no fault. Whether such a clause
+should get the second and third question is open
 ([Open questions](#open-questions), "Reading a callee's body").
+"Constructors" below has the cost measured for the part that is
+built.
 
 **Why the verifier does not read every body in the first question.**
 
@@ -549,22 +568,46 @@ package, where the person who edits `double` is the person who runs
 bodies each proof read.
 
 **Constructors.** `new Counter(3)` is a call that can run one function
-only, so everything above applies to it. Today the verifier has a
-rule for this call alone. It looks at how the constructor is written.
-When a parameter is written `this.count`, or the initializer list has
-the entry `count = count`, it supposes that the new object's `count`
-is the argument (`packages/verifier/CONTEXT.md`, "How fields are
-read"). It does not turn the constructor's function into formulas, so
-it does not know what an entry such as `width = w * scale` stores, or
-what the statements of the constructor's body assign. Reading the
-constructor's function as it reads any other callee's replaces that
-rule. Reading covers an entry that computes a value and a body that
-assigns a `var` field. A superclass's constructor is a call inside the
-subclass's constructor, one level further down.
+only, so everything above applies to it. This is the part that is
+built (`packages/verifier/CONTEXT.md`, "How a callee's body is read").
 
-One thing changes for a clause that today's rule proves. Today the
-first question knows that the `count` of `new Counter(3)` is 3. With
-this design the first question does not, and the second does.
+The compiler lowers a constructor to one function. The function
+checks the constructor's `requires` clauses, computes what the
+initializer list gives each field, makes the object, and runs the
+statements of the constructor's body. The first question about a
+clause knows that the object `new` returned is new, and what the
+constructor's `ensures` clauses say. The second question reads the
+function, so it knows what each field holds as the function returns:
+the argument for a parameter written `this.count`, the product for an
+entry `width = w * scale`, and whatever the body assigned to a `var`
+field.
+
+For a class with a superclass, the function does not hold the
+superclass's part. The compiler makes two more functions from the
+superclass's constructor, one for its initializer list and one for
+the statements of its body, and the subclass's function calls them.
+Those calls are one level further down. Until the second level is
+built, the verifier knows them by their clauses and by what they may
+write ([What a call may write](#what-a-call-may-write)).
+
+A clause gets its second question whatever its marker: `static`,
+`debug` or none. Whether an unmarked clause should get one is still
+open
+([Open questions](#open-questions), "Reading a callee's body").
+
+The cost so far is small, because few clauses depend on a `new` of a
+class of their own package. In `packages/smt` the first questions
+leave 197 of 205 clauses not proved. Almost all of the 197 are a
+callee's `requires` that calls a method, such as
+`requires (this.sort(term).isBitVector)`, and the verifier does not
+know what a call inside a clause returns. 12 of the 197 get a second
+question, and the second questions take 4% of the time `zena verify`
+takes on the package. In `packages/verifier` the first questions
+leave 253 of 270 clauses not proved. 3 of the 253 get a second
+question, and those take 2% of the time. None of the 15 is proved by
+it. Reading every call
+that can run only one function will make more clauses depend on a call
+that may be read, so these numbers say little about the whole design.
 
 **What other verifiers do.**
 
@@ -1451,10 +1494,11 @@ calls them _derived facts_. There are two kinds:
   `function double(n: i32): i32 { return n + n; }` has no `ensures`.
   A verifier that reads the function's body knows that `double(3)` is
   6 ([Reading a callee's body](#reading-a-callees-body), which is
-  designed and not built). A constructor is a function too, and its
-  result is the new object. After `new Counter(3)`, a verifier that
-  looks at how the constructor `new(count: i32) : count = count` is
-  written knows that this object's `count` is 3. That is built.
+  designed and not built for a function like `double`). A constructor
+  is a function too, and its result is the new object. After
+  `new Counter(3)`, a verifier that reads the constructor
+  `new(count: i32) : count = count` knows that this object's `count`
+  is 3. That is built.
 
 Nothing in the source says that other code depends on these. `Table`'s
 `requires` is written as a condition on the constructor's argument,
@@ -1537,22 +1581,14 @@ therefore a derived fact, like `double(3) == 6` above. The rule
 applies to it:
 
 - **A class of the package being verified.** After `new Counter(3)`
-  the verifier knows that the object's `count` is 3. Today it knows
-  this for the first two constructors above. It looks at how the
-  constructor is written and finds the `this.count` parameter, or the
-  entry `count = count` in the initializer list
-  (`packages/verifier/CONTEXT.md`, "How fields are read"). It does not
-  read the statements of a constructor's body, so for the third
-  constructor it does not know what `count` holds.
-
-  [Reading a callee's body](#reading-a-callees-body), which is not
-  built, covers all three. At `new Counter(3)` the verifier would
-  turn the whole constructor into formulas, as it does the function
-  it is verifying, with 3 in place of the parameter `count`. It would
-  do that for any call that can run only one function, and a `new` is
-  always such a call:
-  `new Counter(3)` runs `Counter`'s constructor and no other. When it
-  is built, it replaces the look at how the constructor is written.
+  the verifier knows that the object's `count` is 3, for each of the
+  three constructors above. `new Counter(3)` runs `Counter`'s
+  constructor and no other, so the verifier may read that
+  constructor's body
+  ([Reading a callee's body](#reading-a-callees-body)). It turns the
+  whole constructor into formulas, as it does the function it is
+  verifying, with 3 in place of the parameter `count`. It does that
+  only for a clause that the constructor's own clauses do not prove.
 
 - **A class of another package.** After `new Counter(3)` the verifier
   knows one thing without a clause: the object did not exist before
@@ -1986,7 +2022,8 @@ rules were considered:
   method modifies, say) would keep most facts.
 - **Reading a callee's body.** Three things in
   [Reading a callee's body](#reading-a-callees-body) wait for
-  measurements on real packages, once it is built:
+  measurements on real packages, once more of it is built than the
+  first level for constructors:
   - **The number of levels.** Two is the first guess. `make(3)` in
     that section needs two. It would need three if `Counter` had a
     superclass whose constructor stored `count`.
@@ -1995,9 +2032,10 @@ rules were considered:
     program checks it when it runs, and a package has many of them.
     Asking again about each may cost more than it gives. The
     alternative is to ask again only about a clause that is a fault
-    when it is not proved, such as a `static` one. With that
-    alternative, an unmarked clause that needs the `count` of
-    `new Counter(3)` is proved today and would no longer be.
+    when it is not proved, such as a `static` one. What is built asks
+    again about a clause whatever its marker, so an unmarked clause
+    that needs the `count` of `new Counter(3)` is proved. With the
+    alternative it would not be.
   - **Generic functions.** A package verified by itself has one body
     for a generic function, with a stand-in for each type argument
     (library-proofs.md, "Stand-in type arguments"). Whether reading
@@ -2319,8 +2357,8 @@ rules were considered:
 11. Model fields and `Sequence`, and with them the clauses of the
     standard collections; bounded quantifiers over arrays.
 12. Reading a callee's body for a clause that is not proved without
-    it: constructors first, in place of the look at how a constructor
-    is written, then every call that can run only one function.
+    it: constructors first, at one level, which is built; then every
+    call that can run only one function, and the second level.
 
 Steps 1 and 2 need nothing from the compiler. Steps 3 and 9 depend on
 work in the compiler's lowering.
