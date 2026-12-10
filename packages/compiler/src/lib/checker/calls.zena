@@ -18,7 +18,7 @@ import { CheckerContext } from './context.zena';
 import { checkOldExpression } from './contracts.zena';
 import { checkExpression } from './expressions.zena';
 import {
-  anyTypeParamConstrained, anyTypeParamHasDefault, applyAndCheckTypeArguments, inferTypeArg,
+  anyTypeParamConstrained, applyAndCheckTypeArguments, inferTypeArg,
   inferredArgumentType, instantiateGenericClass, instantiateGenericInterface,
   resolveInferredTypeArguments, substituteTypeParams
 } from './generics.zena';
@@ -654,6 +654,16 @@ function checkCallExpressionInner(
           } else {
             null
           };
+          if (ft.overloads == null && typeArguments == null &&
+              ftTypeParams != null && ftTypeParams.length > 0 &&
+              expectedParamType != null && expectedParamType is TypeParameterType &&
+              mentionsTypeParams(expectedParamType, ftTypeParams)) {
+            // Do not pass the callee's own uninstantiated type parameter as
+            // a contextual expected type during argument inference (e.g. a
+            // numeric literal facing `<T = i32>` would otherwise adopt `T`
+            // itself and infer `T = T`).
+            expectedParamType = null;
+          }
           if (ft.overloads != null && args[i] is FunctionExpression) {
             let fe = args[i] as FunctionExpression;
             if (expectedParamType == null || !(unwrapAliases(expectedParamType) is FunctionType)) {
@@ -747,15 +757,9 @@ function checkCallExpressionInner(
             for (let typeArg in typeArguments) {
               typeArgs.push(resolveExplicitTypeArgument(ctx, typeArg));
             }
-            // A bound on a function's type parameter binds at the call, the
-            // same way it does for `new Box<String>()`. Without this the
-            // bound is documentation: the body is checked once against the
-            // parameter, so nothing else ever compares the argument to it.
-            // Also run when any parameter has a default so explicit partial
-            // type arguments fill omitted defaults consistently.
-            if (anyTypeParamConstrained(typeParams) || anyTypeParamHasDefault(typeParams)) {
-              applyAndCheckTypeArguments(ctx, typeParams, typeArgs, loc);
-            }
+            // Check arity, fill omitted defaults, and enforce constraints on
+            // explicit generic calls, the same way `new Box<String>()` does.
+            applyAndCheckTypeArguments(ctx, typeParams, typeArgs, loc);
             rejectSecondClassFunctionTypeArgs(ctx, typeParams, typeArgs, loc);
             // Substitute type parameters in params and return type.
             let subParams = new Array<Type>();

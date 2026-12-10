@@ -20,7 +20,9 @@ import {
 } from '../types.zena';
 import { DiagnosticCode } from '../diagnostics.zena';
 import { CheckerContext } from './context.zena';
-import { applyAndCheckTypeArguments, substituteTypeParams } from './generics.zena';
+import {
+  applyAndCheckTypeArguments, satisfiesTypeConstraint, substituteTypeParams
+} from './generics.zena';
 import {
   rejectAffineStructuralMember, rejectConcreteSecondClassStorage,
   rejectSecondClassStorage
@@ -596,6 +598,9 @@ export function resolveTypeParameters(
         params[i].constraint = constraint;
       }
     }
+  }
+  for (var i = 0; i < declared.length; i += 1) {
+    let tp = declared[i];
     let defaultAnn = tp.defaultType;
     if (defaultAnn != null) {
       let resolved = resolveTypeAnnotation(ctx, defaultAnn, false);
@@ -611,7 +616,27 @@ export function resolveTypeParameters(
         );
         params[i].defaultType = new ErrorType();
       } else {
-        params[i].defaultType = resolved;
+        let {constraint} = params[i];
+        if (constraint != null) {
+          let expectedConstraint = substituteTypeParams(
+            growable<TypeParameterType>([params[i]]),
+            growable<Type>([resolved]),
+            constraint
+          );
+          if (!satisfiesTypeConstraint(ctx, resolved, expectedConstraint)) {
+            ctx.error(
+              "Type '" + typeToString(resolved) + "' does not satisfy constraint '" +
+                typeToString(expectedConstraint) + "' for type parameter '" + tp.name + "'.",
+              DiagnosticCode.TypeMismatch,
+              defaultAnn.loc
+            );
+            params[i].defaultType = new ErrorType();
+          } else {
+            params[i].defaultType = resolved;
+          }
+        } else {
+          params[i].defaultType = resolved;
+        }
       }
     }
   }
