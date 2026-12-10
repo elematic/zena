@@ -322,7 +322,10 @@ export class ZenaFxComponentRunner {
       'zenafx:host/scene@0.1.0': this.#sceneImports(),
       'zenafx:host/style@0.1.0': this.#styleImports(),
       'zenafx:host/events@0.1.0': this.#eventsImports(),
+      'zenafx:host/embed@0.1.0': this.#embedImports(),
       'wasi:clocks/monotonic-clock@0.3.0': this.#clockImports(),
+      'wasi:clocks/system-clock@0.3.0': this.#systemClockImports(),
+      'zena:host/stack-trace@1.0.0': this.#stackTraceImports(),
       'wasi:cli/stdout@0.3.0': this.#outputImports((bytes) => {
         if (this.#onStdout) {
           this.#onStdout(bytes);
@@ -1103,6 +1106,102 @@ export class ZenaFxComponentRunner {
         const diffMs = Number(BigInt.asUintN(64, whenNs) - nowNs()) / 1_000_000;
         return cm.startTimerSubtask(Math.max(0, diffMs));
       },
+    };
+  }
+
+  #systemClockImports() {
+    const cm = this.#cm;
+    return {
+      now: (retptr) => {
+        const ms = Date.now();
+        const secs = Math.floor(ms / 1000);
+        const nanos = Math.floor((ms - secs * 1000) * 1e6);
+        const view = new DataView(cm.memory.buffer);
+        const p = retptr >>> 0;
+        view.setBigInt64(p, BigInt(secs), true);
+        view.setUint32(p + 8, Math.max(0, Math.min(999_999_999, nanos)), true);
+      },
+      'get-resolution': () => 1_000_000n,
+    };
+  }
+
+  #stackTraceImports() {
+    const cm = this.#cm;
+    return {
+      capture: (retptr) => {
+        const view = new DataView(cm.memory.buffer);
+        const p = retptr >>> 0;
+        view.setUint32(p, 0, true);
+        view.setUint32(p + 4, 0, true);
+      },
+    };
+  }
+
+  #embedImports() {
+    const cm = this.#cm;
+    const writeUnsupported = (retptr) => {
+      const {ptr, len} = cm.writeString(
+        'zenafx:host/embed is not supported in browser mode',
+      );
+      const view = new DataView(cm.memory.buffer);
+      const p = retptr >>> 0;
+      view.setUint8(p, 1);
+      view.setUint32(p + 4, ptr, true);
+      view.setUint32(p + 8, len, true);
+    };
+    return {
+      'has-cached': () => 0,
+      'mount-bytes': (
+        _viewport,
+        _wasmPtr,
+        _wasmLen,
+        _initPtr,
+        _initLen,
+        _titleTag,
+        _titlePtr,
+        _titleLen,
+        retptr,
+      ) => {
+        writeUnsupported(retptr);
+      },
+      'mount-cached': (
+        _viewport,
+        _shaPtr,
+        _shaLen,
+        _initPtr,
+        _initLen,
+        _titleTag,
+        _titlePtr,
+        _titleLen,
+        retptr,
+      ) => {
+        writeUnsupported(retptr);
+      },
+      '[method]embedded-app.messages': () => {
+        const empty = cm.createHostTypedReadableStream(8, () => {});
+        cm.closeHostTypedStream(empty);
+        return empty;
+      },
+      '[method]embedded-app.send': (
+        _selfHandle,
+        _payloadPtr,
+        _payloadLen,
+        resultsPtr,
+      ) =>
+        cm.startSubtask(Promise.resolve(false), () => {
+          new DataView(cm.memory.buffer).setUint8(resultsPtr >>> 0, 0);
+        }),
+      '[method]embedded-app.wait': (_selfHandle, resultsPtr) =>
+        cm.startSubtask(Promise.resolve(null), () => {
+          const view = new DataView(cm.memory.buffer);
+          const p = resultsPtr >>> 0;
+          view.setUint8(p, 1); // ExitKind.Closed
+          view.setInt32(p + 4, 1, true);
+          view.setUint8(p + 8, 0); // summary = None
+          view.setUint32(p + 20, 0, true); // message ptr
+          view.setUint32(p + 24, 0, true); // message len
+        }),
+      '[method]embedded-app.close': () => {},
     };
   }
 
