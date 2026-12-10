@@ -448,21 +448,48 @@ A call that may write many fields is one that many questions depend
 on. Reading only the bodies that a question depends on saves the
 least for such calls.
 
-The verifier asks no second question in four cases:
+A clause whose failure is certain gets a second question too, and
+that question reads every call of the function whose body may be
+read. When a clause can fail, the solver's answer has values for the
+arguments of the function being verified. The failure is certain
+when, with those arguments, the clause fails whatever the calls
+return (`packages/verifier/CONTEXT.md`, "When a failure is a real
+one"). Such a question depends on no call, and whatever value a body
+shows a call to return, the clause still fails. A body can show one
+other thing: that a call before the clause does not return for those
+arguments, so that no run with them gets to the clause.
 
-- The question depends on no call whose body may be read.
-- The failure is certain. When a clause can fail, the solver's answer
-  has values for the arguments of the function being verified. The
-  failure is certain when, with those arguments, the clause fails
-  whatever the calls return (`packages/verifier/CONTEXT.md`, "When a
-  failure is a real one"). Whatever value a body shows a call to
-  return, the clause still fails. A body can show one other thing,
-  which this rule misses: that a call before the clause does not
-  return for those arguments, so that no run with them gets to the
-  clause. Suppose `mustBePositive(n)` throws unless `n > 0`, and has
-  no clause. A function that calls it and then returns `n` can have
-  `ensures (result > 0)`. The verifier reports that clause as failing
-  for a negative `n`, which is wrong (#1674).
+```zena
+function mustBePositive(n: i32): void {
+  if (n <= 0) {
+    throw new Error('not positive');
+  }
+}
+
+export function afterMust(n: i32): i32
+  ensures (result > 0)
+{
+  mustBePositive(n);
+  return n;
+}
+```
+
+The first question follows the call as if it returns, and its answer
+is a negative `n`. No value in that answer is unknown, so the failure
+is certain. With the body of `mustBePositive` read, the question is
+about the runs in which the body returned, and the clause is proved.
+A function has few clauses whose failure is certain, so these
+questions cost little.
+
+Where the body of such a callee may not be read, as for a function of
+another package, the report of a failure for a negative `n` stays,
+and it is wrong. An `ensures (n > 0)` on the callee says what the
+caller needs.
+
+The verifier asks no second question in three cases:
+
+- The failure is not certain, and the question depends on no call
+  whose body may be read.
 - The solver reached its limit on the first question, and gave no
   answer. A later question has the first one's formulas and more, and
   the verifier does not spend the limit again on a clause the solver
@@ -536,7 +563,8 @@ report, there is no such run. `mustBePositive(n)` above does not
 return for a negative `n`, whatever else is unknown. A failure for
 those arguments is then no failure, and with the body read the
 verifier reports none: its question is about the runs in which the
-body returned, and for a negative `n` there are none.
+body returned, and for a negative `n` there are none. That is why a
+failure that is certain is asked about again with the bodies read.
 
 **The callee's clauses stay.** The callee's `ensures` clauses are
 supposed in the first question and in every later one. Reading the
@@ -577,7 +605,8 @@ function then have the fact without reading further.
 
 1. No body is read for a clause that the callees' clauses prove.
 2. Only the bodies of the calls that the question depends on are
-   read.
+   read. The one exception is a clause whose failure is certain,
+   whose second question reads every call of its function.
 3. No body is read for a callee's `requires` whose condition contains
    a call.
 4. The number of levels is fixed.

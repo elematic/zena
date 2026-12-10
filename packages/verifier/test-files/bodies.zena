@@ -240,14 +240,31 @@ function mustBePositive(n: i32): void {
   }
 }
 
-// True, and reported as failing for a negative `n`, which is wrong
-// (#1674). `mustBePositive` returns nothing and writes nothing, so the
-// failure uses no value that a call gave. The verifier calls such a
-// failure certain and asks no second question about it. So it never
-// reads the body, which says that the call returns only for a positive
-// `n`. `afterChecked` is proved because its callee returns the number.
+// `mustBePositive` returns nothing and writes nothing, so the first
+// question has no unknown, and its answer, a negative `n`, is a
+// failure that is certain. For that `n` the call throws. So a failure
+// that is certain is asked about again with the body read, which says
+// that the call returns only for a positive `n`.
 export function afterMust(n: i32): i32
   ensures (result > 0)
+{
+  mustBePositive(n);
+  return n;
+}
+
+// False for every `n` the call returns for. The failure is certain
+// with the body read too.
+export function afterMustWrong(n: i32): i32
+  ensures (result <= 0)
+{
+  mustBePositive(n);
+  return n;
+}
+
+// False for 7 alone. The first question may answer with a negative
+// `n`, for which the call throws, and the report has to be about 7.
+export function afterMustSeven(n: i32): i32
+  ensures (result > 0 && result != 7)
 {
   mustBePositive(n);
   return n;
@@ -387,5 +404,6 @@ export function main(): i32 {
     area(grid) + totalAfter() + afterChecked(1) + madeIsAnother(tally) + madeCount() +
     countDownFromZero() + countDownFromTwo() + sumToTwo() + lastDouble(2) + secondOfPair() +
     sameFuture() + madeThenKept() + filledWrong() + otherKept() + otherKeptToo() + smallDouble() +
-    quadrupleOfThree() + afterMust(1) + smallFour() + afterPositive(1) + madeThenKeptWhen(true);
+    quadrupleOfThree() + afterMust(1) + smallFour() + afterPositive(1) + madeThenKeptWhen(true) +
+    afterMustWrong(1) + afterMustSeven(1);
 }
