@@ -211,9 +211,9 @@ the object and does not know which, so a proof has to hold for each.
 
 For an object the function being read made itself, with
 `new Grid(3, 4)`, the arguments are known: they are the call's.
-verifier.md ("Reading a callee's body", "Constructors") says what the
-verifier knows about such an object today, and what it would know by
-reading the constructor's function at the call.
+The verifier reads the constructor's function at that call, with
+those arguments, when a clause is not proved without it (verifier.md,
+"Reading a callee's body", "Constructors").
 
 ### What is not taken
 

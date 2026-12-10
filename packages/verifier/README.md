@@ -341,23 +341,49 @@ calls, and `twoSteps`'s `ensures`, from what `increment` ensures twice.
   and an invariant says what stays true of them. An invariant about a
   field is proved by induction like any other. A call inside the loop
   adds what its callee may write.
-- **After `new`, the verifier knows the value of each field that the
-  constructor stores a parameter in**, for a class of the files being
-  verified. After
-  `new Counter(3, 10)` the count is 3 and the limit 10 when the
-  constructor is `new(this.count, this.limit);`. The same holds when
-  the constructor stores a parameter in its initializer list:
-  `new(count: i32) : #count = count`.
+- **After `new`, the verifier knows what the constructor leaves in
+  each field**, for a class of the files being verified. It reads the
+  constructor as the function the compiler makes of it: the entries of
+  the initializer list, and the statements of the constructor's body.
 
-  For a class of another package the verifier does not look at how
-  the constructor is written. That package may change how its
-  constructor stores a parameter in a release that changes none of
-  the constructor's parameters or clauses, and a proof here must not
-  break then. After `new Counter(3)` the verifier knows that the new
-  object is a different object from every object the function being
-  verified already had a reference to. It knows what a field of the
-  new object holds only where the constructor has an `ensures` clause
-  that says so, as in the next point.
+  ```zena
+  final class Doubled {
+    var value: i32;
+
+    new(this.value) {
+      this.value = this.value * 2;
+    }
+  }
+
+  export function six(): i32
+    ensures (result == 6)
+  {
+    return new Doubled(3).value;
+  }
+  ```
+
+  The verifier reads a constructor only for a clause that it cannot
+  prove from the constructor's `ensures` clauses, and only at the
+  `new` expressions whose objects the clause uses. `zena verify
+--verbose` then names the constructor after "is proved":
+
+  ```text
+  six: 'ensures (result == 6)' is proved. The proof read the body of 'Doubled.<constructor>'.
+  ```
+
+  Such a proof rests on the constructor's body. An edit to the body
+  can undo the proof, and `zena verify` then reports the clause of
+  `six` as not proved.
+
+  For a class of another package the verifier does not read the
+  constructor. That package may change what its constructor stores in
+  a release that changes none of the constructor's parameters or
+  clauses, and a proof here must not break then. After
+  `new Counter(3)` the verifier knows that the new object is a
+  different object from every object the function being verified
+  already had a reference to. It knows what a field of the new object
+  holds only where the constructor has an `ensures` clause that says
+  so, as in the next point.
 
 - **A constructor's `ensures` is about the object `new` returns.** The
   constructor proves it in its own body, and each caller supposes it of
@@ -500,21 +526,18 @@ report says when that may be the case.
   a callee with no `ensures`, a callee's `debug ensures` (a release
   build does not check it, and a caller is not told whether it was
   proved), a call of a function value, and, in a program, a call of a
-  method that a subclass in the program overrides.
-- **What a constructor's body computes, and most `var` fields of a new
-  object.** After `new`, the verifier knows what a `var` field holds
-  only when all three of these are true:
-
-  - the constructor stores a parameter in the field, as
-    `new(this.count)` and `new(count: i32) : #count = count` do;
-  - the constructor has no body and the class has no superclass, since
-    a body, or a superclass's constructor, could assign the field
-    again;
-  - the class is in the files being verified.
-
-  For anything else a caller should know about a
-  field, write an `ensures` on the constructor. That includes every
-  field of a generic class and of a class of another package. A
+  method that a subclass in the program overrides. The callee's body
+  is read for `new` alone. Reading it for every call that can run
+  only one function is designed and not built
+  (docs/design/verifier.md, "Reading a callee's body").
+- **What a superclass's constructor does to a new object of a
+  subclass.** The superclass's initializer list and constructor body
+  are functions of their own, which the subclass's constructor calls,
+  and a call inside a constructor that is read is known by its
+  clauses. So after `new` of a subclass, a `var` field that the
+  superclass's constructor body may assign is not known. For what a
+  caller should know of such a field, and of any field of a class of
+  another package, write an `ensures` on the constructor. A
   constructor of an extension class cannot have an `ensures` yet
   (#933).
 

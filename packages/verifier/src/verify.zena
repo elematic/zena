@@ -32,7 +32,7 @@ import {
   displayName,
   translate
 } from './translate.zena';
-import {Term} from 'zena-lang:smt';
+import {Term, Terms} from 'zena-lang:smt';
 import {Constructors} from './constructors.zena';
 import {WriteBounds} from './writes.zena';
 
@@ -102,6 +102,15 @@ export final class ClauseResult {
    * failure. What the verifier does not know is whether one can.
    */
   var restsOnCallState = false;
+  /**
+   * The functions whose bodies were read for the question that gave
+   * this result, each by its name and once: the callees of the calls
+   * the question depends on (docs/design/verifier.md, "Reading a
+   * callee's body"). Empty when the callees' clauses were enough. A
+   * proof that read a body rests on that body, and an edit to it can
+   * undo the proof.
+   */
+  var bodiesRead = new GrowableArray<String>();
 
   new(
     this.functionName,
@@ -184,7 +193,14 @@ export final class ClauseResult {
       `${this.functionName}: the call of '${callee}': '${this.clause.text}'`
     };
     if (this.verdict == Verdict.Proved) {
-      return `${subject} is proved.`;
+      if (this.bodiesRead.length == 0) {
+        return `${subject} is proved.`;
+      }
+      let quoted = new GrowableArray<String>();
+      for (let name in this.bodiesRead) {
+        quoted.push(`'${name}'`);
+      }
+      return `${subject} is proved. The proof read the body of ${joined(quoted)}.`;
     }
     if (this.verdict == Verdict.GaveUp) {
       return `${subject} is not proved within the limit.`;
@@ -291,6 +307,94 @@ final class Waiting {
   hasReceiver: boolean;
 
   new(this.name, this.body, this.hasReceiver);
+}
+
+/**
+ * A translation of a body, with the solver that is asked about it. One
+ * solver for a translation: its clauses are asked about the same
+ * formulas, and what the solver learns for one helps the next.
+ */
+final class Asked {
+  translation: Translation;
+  solver: SmtSolver;
+  /** The variables that say a clause is proved (`ClauseCheck.established`). */
+  marks = new GrowableArray<Term>();
+
+  new(this.translation) : solver = new SmtSolver(translation.terms) {
+    for (let check in translation.checks) {
+      if (!translation.terms.isConstant(check.established)) {
+        this.marks.push(check.established);
+      }
+    }
+  }
+}
+
+/**
+ * The calls, by instruction, that check number `index` of `translation`
+ * depends on, among those whose callees' bodies may be read and were
+ * not: a question of the check uses an unknown made for the call.
+ *
+ * A formula uses an unknown when the unknown is a part of it outside
+ * `Translation.callFacts`. Those facts name a call's result on every
+ * path past the call: after `let a = new A(); let b = new B();`, that
+ * `b` is new says it is not `a`. A clause that reads a field of `b`
+ * alone depends on the call that made `b`, and not on the one that
+ * made `a`.
+ */
+function dependedOn(translation: Translation, index: i32) {
+  let calls = new GrowableArray<i32>();
+  if (translation.readable.length == 0) {
+    return calls;
+  }
+  let terms = translation.terms;
+  for (let question in translation.checks[index].questions) {
+    let isUsed = partsOutside(terms, question.fails, translation.callFacts);
+    for (let call in translation.readable) {
+      if (calls.contains(call.inst)) {
+        continue;
+      }
+      for (let unknown in call.unknowns) {
+        if ((unknown as i32) < isUsed.length && isUsed[unknown as i32]) {
+          calls.push(call.inst);
+          break;
+        }
+      }
+    }
+  }
+  return calls;
+}
+
+/**
+ * By term number up to `term`'s: whether the term is `term` or one of
+ * the terms it is made of, by a way that passes through no term of
+ * `skipped`. An argument is built before the term that takes it, so it
+ * has a smaller number, and one pass down the numbers finds them all.
+ */
+function partsOutside(terms: Terms, term: Term, skipped: HashSet<i32>): FixedArray<boolean> {
+  let limit = (term as i32) + 1;
+  let isPart = new FixedArray<boolean>(limit, false);
+  isPart[limit - 1] = true;
+  for (var number = limit - 1; number >= 0; number -= 1) {
+    if (!isPart[number]) {
+      continue;
+    }
+    if (skipped.has(number)) {
+      isPart[number] = false;
+      continue;
+    }
+    let part = number as Term;
+    let count = terms.argumentCount(part);
+    if (count >= 1) {
+      isPart[terms.first(part) as i32] = true;
+    }
+    if (count >= 2) {
+      isPart[terms.second(part) as i32] = true;
+    }
+    if (count >= 3) {
+      isPart[terms.third(part) as i32] = true;
+    }
+  }
+  return isPart;
 }
 
 /** A function the verifier could not read, and why. */
@@ -420,73 +524,92 @@ export final class Verifier implements LoweredBodySink {
     // And which functions make each class's objects, which takes every
     // constructor of the class.
     let constructors = new Constructors(this.#bodies, this.includes);
-    for (let {name, body, hasReceiver} in waiting) {
+    for (let subject in waiting) {
       try {
-        this.#verify(name, body, bounds, constructors, hasReceiver);
+        this.#verify(subject, bounds, constructors);
       } catch (error) {
-        this.#skipped.push(new Skipped(name, error.message));
+        this.#skipped.push(new Skipped(subject.name, error.message));
       }
     }
     waiting.clear();
   }
 
-  #verify(
-    name: String,
-    body: IrBody,
-    bounds: WriteBounds,
-    constructors: Constructors,
-    hasReceiver: boolean,
-  ): void {
-    let translation = translate(
-      body, this.#bodies, bounds, hasReceiver, this.#declared, constructors
-    );
-    if (translation.checks.length == 0) {
+  /**
+   * Asks about each clause the body of `subject` checks.
+   *
+   * A clause is first asked about with every call known by its callee's
+   * clauses alone. A proof can need a clause that comes after it in the
+   * body: a loop's invariant, one that a later statement of the same
+   * loop keeps. So the clauses not yet proved are asked about again
+   * while a round proves one.
+   *
+   * When a round proves none, each clause still not proved gets a
+   * second question, from a translation that reads the bodies of the
+   * calls its questions depend on (`#reading`;
+   * docs/design/verifier.md, "Reading a callee's body"). A clause gets
+   * none when its failure is certain, since no body can change that,
+   * or when the solver reached its limit on the first question. A
+   * clause the second question proves may be what another clause's
+   * first question needs, so the rounds start again.
+   */
+  #verify(subject: Waiting, bounds: WriteBounds, constructors: Constructors): void {
+    let first = new Asked(this.#translate(subject, bounds, constructors, null));
+    let checks = first.translation.checks;
+    if (checks.length == 0) {
       return;
     }
-    let terms = translation.terms;
-    // One solver for the function: its clauses are asked about the same
-    // formulas, and what the solver learns for one helps the next.
-    let solver = new SmtSolver(terms);
     var results = 0;
-    for (let named in translation.named) {
+    for (let named in first.translation.named) {
       if (named.name == 'result') {
         results += 1;
       }
     }
-    // What the questions may suppose: that each clause proved so far
-    // holds past its check. A clause the program checks needs no such
-    // supposition, since the formulas past its check have it built in.
-    let supposed = new GrowableArray<Term>();
-    let marks = new GrowableArray<Term>();
-    for (let check in translation.checks) {
-      if (!terms.isConstant(check.established)) {
-        marks.push(check.established);
-      }
-    }
-    // A proof can need a clause that comes after it in the body: a loop's
-    // invariant, one that a later statement of the same loop keeps. So
-    // the clauses not yet proved are asked about again while a round
-    // proves anything that later questions may suppose.
+    let proved = new FixedArray<boolean>(checks.length, false);
     let found = new GrowableArray<ClauseResult | null>();
-    for (let check in translation.checks) {
+    for (let check in checks) {
       found.push(null);
     }
+    // The translations that read bodies, by the calls whose callees
+    // they read: clauses that depend on the same calls share one.
+    let readings = new HashMap<String, Asked>();
     var hasNews = true;
     while (hasNews) {
       hasNews = false;
-      for (var index = 0; index < translation.checks.length; index += 1) {
-        let before = found[index];
-        if (before != null && before.verdict == Verdict.Proved) {
+      for (var index = 0; index < checks.length; index += 1) {
+        if (proved[index]) {
           continue;
         }
-        let check = translation.checks[index];
-        let result = this.#ask(name, check, translation, solver, supposed, marks, results);
-        result.callee = check.callee;
-        result.callSite = check.callSite;
+        let result = this.#askIn(first, index, subject.name, proved, results);
         found[index] = result;
-        if (result.verdict == Verdict.Proved && !terms.isConstant(check.established)) {
-          supposed.push(check.established);
+        if (result.verdict == Verdict.Proved) {
+          proved[index] = true;
           hasNews = true;
+        }
+      }
+      if (hasNews) {
+        continue;
+      }
+      for (var index = 0; index < checks.length; index += 1) {
+        let before = found[index];
+        if (
+          proved[index] || before == null || before.verdict != Verdict.NotProved || before.isExact
+        ) {
+          continue;
+        }
+        let second = this.#reading(first, index, readings, subject, bounds, constructors);
+        if (second == null) {
+          continue;
+        }
+        let result = this.#askIn(second, index, subject.name, proved, results);
+        result.bodiesRead = second.translation.bodiesRead;
+        if (result.verdict == Verdict.Proved) {
+          proved[index] = true;
+          found[index] = result;
+          hasNews = true;
+        } else if (result.verdict == Verdict.NotProved) {
+          // The failure as it is with the bodies read. When the solver
+          // reaches its limit here, the first question's answer stays.
+          found[index] = result;
         }
       }
     }
@@ -495,6 +618,97 @@ export final class Verifier implements LoweredBodySink {
         this.#results.push(result);
       }
     }
+  }
+
+  #translate(
+    subject: Waiting, bounds: WriteBounds, constructors: Constructors, reading: HashSet<i32> | null,
+  ): Translation {
+    return translate(
+      subject.body, this.#bodies, bounds, subject.hasReceiver, this.#declared, constructors, reading
+    );
+  }
+
+  /**
+   * Asks about check number `index` of the translation `asked`,
+   * supposing each clause that `proved` marks. A translation has its own
+   * variable for "this clause is proved" (`ClauseCheck.established`),
+   * and every translation of a body has the same checks in the same
+   * order, so the clauses proved are kept by number.
+   */
+  #askIn(
+    asked: Asked, index: i32, name: String, proved: FixedArray<boolean>, results: i32,
+  ): ClauseResult {
+    let translation = asked.translation;
+    let terms = translation.terms;
+    let checks = translation.checks;
+    // What the question may suppose: that each clause proved so far
+    // holds past its check. A clause the program checks needs no such
+    // supposition, since the formulas past its check have it built in.
+    let supposed = new GrowableArray<Term>();
+    for (var other = 0; other < checks.length; other += 1) {
+      if (proved[other] && !terms.isConstant(checks[other].established)) {
+        supposed.push(checks[other].established);
+      }
+    }
+    let check = checks[index];
+    let result = this.#ask(name, check, translation, asked.solver, supposed, asked.marks, results);
+    result.callee = check.callee;
+    result.callSite = check.callSite;
+    return result;
+  }
+
+  /**
+   * The translation of `subject`'s body that reads the bodies of the
+   * calls that check number `index` depends on, or null when it depends
+   * on no call whose callee's body may be read.
+   *
+   * A check depends on a call when a question of it has one of the
+   * unknowns the translation made for the call
+   * (`ReadableCall.unknowns`). Reading one body can make the check
+   * depend on another call: in `new Outer(new Inner(1))` the inner
+   * object matters once the outer constructor's function says which
+   * field it is in. So the calls are looked for again in each
+   * translation, until one reads every call the check depends on.
+   */
+  #reading(
+    first: Asked,
+    index: i32,
+    readings: HashMap<String, Asked>,
+    subject: Waiting,
+    bounds: WriteBounds,
+    constructors: Constructors,
+  ): Asked | null {
+    let calls = new HashSet<i32>();
+    var asked = first;
+    while (true) {
+      let more = dependedOn(asked.translation, index);
+      if (more.length == 0) {
+        break;
+      }
+      for (let inst in more) {
+        calls.add(inst);
+      }
+      // The first translation reads no body, so it lists every call
+      // that may be read, in one order.
+      var key = '';
+      for (let call in first.translation.readable) {
+        if (calls.has(call.inst)) {
+          key = `${key}${call.inst},`;
+        }
+      }
+      if (let (true, known) = readings.get(key)) {
+        asked = known;
+      } else {
+        asked = new Asked(this.#translate(subject, bounds, constructors, calls));
+        readings[key] = asked;
+      }
+      let theirs = asked.translation.checks;
+      let ours = first.translation.checks;
+      if (theirs.length != ours.length || theirs[index].clause !== ours[index].clause) {
+        throw new Error('a translation that reads bodies has other checks than the one that reads none');
+      }
+    }
+    return if (calls.size == 0) null else asked;
   }
 
   /**

@@ -30,7 +30,6 @@ import {
   ContractClause,
   ContractKind,
   ContractMode,
-  FieldInitializer,
   Identifier,
   MemberExpression,
   MethodDefinition,
@@ -68,7 +67,9 @@ import {
   WasmArray, WasmField, WasmFunction, WasmGlobal, WasmStruct,
 } from 'compiler/codegen/wasm-module';
 import {Sort, Term, TermKind, Terms} from 'zena-lang:smt';
-import {Constructors, Maker, VTABLE_FIELD, ownerOf, structOf} from './constructors.zena';
+import {
+  Constructors, Maker, VTABLE_FIELD, isConstructorFunction, ownerOf, structOf,
+} from './constructors.zena';
 import {SiteKind, Sites, StateSet, WriteBounds, canChange, fieldOf, globalOf} from './writes.zena';
 
 /**
@@ -172,9 +173,45 @@ export final class FieldRead {
   new(this.text, this.value);
 }
 
+/**
+ * A call in the body being verified whose callee's body may be read
+ * (docs/design/verifier.md, "Reading a callee's body"), in a
+ * translation that did not read it.
+ */
+export final class ReadableCall {
+  /** The call's instruction. */
+  inst: i32;
+  /**
+   * The unknowns the translation made for the call: its result, and
+   * each field, module variable and array's elements the callee may
+   * have written. A question whose formulas have one of them depends
+   * on the call.
+   */
+  unknowns: GrowableArray<Term>;
+
+  new(this.inst, this.unknowns);
+}
+
 /** What `translate` makes of one body. */
 export final class Translation {
   terms: Terms;
+  /**
+   * The calls whose callees' bodies may be read and were not, in the
+   * order of the walk.
+   */
+  readable = new GrowableArray<ReadableCall>();
+  /**
+   * The facts that mention a call's result without using it, as the
+   * numbers of their terms: what such a call's callee ensures, and for
+   * every object made in the body, that it is none of the older
+   * references. Each is a part of every formula for a path past the
+   * place it was granted, whether or not the path uses the result. So
+   * a question depends on a call when it has one of the call's
+   * unknowns outside these terms.
+   */
+  callFacts = new HashSet<i32>();
+  /** The functions whose bodies were read at a call, each by its name and once. */
+  bodiesRead = new GrowableArray<String>();
   checks = new GrowableArray<ClauseCheck>();
   named = new GrowableArray<NamedValue>();
   /** The reference parameters that source variables name, for reports. */
@@ -261,6 +298,14 @@ export function displayName(func: WasmFunction): String {
  * `constructors` holds the functions that make each class's objects
  * (`./constructors.zena`). With it an object whose field is read is
  * supposed to have been made by one of its class's constructors.
+ *
+ * `reading` holds calls of `body`, by instruction, taken from the
+ * `Translation.readable` of an earlier translation of it. At each, the
+ * callee's body is read: the call's result and what the call leaves in
+ * the fields are what that body computes, where they were unknowns
+ * (docs/design/verifier.md, "Reading a callee's body"). The checks of
+ * the translation are the same ones in the same order whatever is
+ * read.
  */
 export function translate(
   body: IrBody,
@@ -269,8 +314,11 @@ export function translate(
   hasReceiver: boolean = false,
   declared: HashMap<NodeId, WasmFunction> | null = null,
   constructors: Constructors | null = null,
+  reading: HashSet<i32> | null = null,
 ): Translation {
-  return new Translator(body, bodies, null, bounds, hasReceiver, declared, constructors).run();
+  return new Translator(
+    body, bodies, null, bounds, hasReceiver, declared, constructors, reading
+  ).run();
 }
 
 /**
@@ -372,6 +420,8 @@ final class CalleeView {
   madeBy: (object: Term, struct: WasmStruct) => Term;
   /** Whether a function is in a file being verified (`Translator.#isVerified`). */
   isVerified: (func: WasmFunction) => boolean;
+  /** The `Translation.callFacts` of the body being verified, which a view adds to. */
+  callFacts: HashSet<i32>;
 
   new(
     this.terms,
@@ -389,6 +439,7 @@ final class CalleeView {
     this.noteRead,
     this.madeBy,
     this.isVerified,
+    this.callFacts,
   );
 }
 
@@ -452,75 +503,6 @@ function termWidth(type: ValType | null) {
 /** 32 or 64 for a value of `body` of an integer type, and 0 for any other. */
 function widthIn(body: IrBody, value: i32) {
   return integerWidth(body.resultType(value));
-}
-
-/**
- * The field of `struct` that a class's member named `name` is kept in.
- * A private member's field has another name, which the struct resolves.
- */
-function fieldNamed(struct: WasmStruct, declaredIn: ClassType | null, name: String): WasmField | null {
-  var index = struct.fieldIndexByName(name);
-  if (index < 0) {
-    let resolved = struct.resolvePrivateFieldName(declaredIn, name);
-    if (resolved != null) {
-      index = struct.fieldIndexByName(resolved);
-    }
-  }
-  return if (index >= 0) struct.fields[index] else null;
-}
-
-/**
- * The name of the field a constructor's declaration sets to its
- * parameter number `index`, or null when it sets none: a parameter
- * written `this.x`, or one that an entry of the initializer list hands
- * to a field as it is, `: #x = x`.
- *
- * Null also for a field the declaration sets more than once. An entry
- * of the list replaces what a `this.` parameter gave its field
- * (`new(this.width, scale: i32) : width = width * scale`), and the
- * checker accepts two entries for one field (#1619), so the field is
- * then not known to hold this parameter.
- */
-function fieldGiven(declaration: MethodDefinition, index: i32): String | null {
-  let parameter = declaration.params[index];
-  let initializers = declaration.initializerList;
-  var given: String | null = null;
-  if (parameter.isThisParam) {
-    given = parameter.name.name;
-  } else if (initializers != null) {
-    for (let entry in initializers) {
-      if (entry is FieldInitializer) {
-        let value = entry.value;
-        if (value is Identifier && value.name == parameter.name.name) {
-          given = entry.field.name;
-          break;
-        }
-      }
-    }
-  }
-  if (given == null) {
-    return null;
-  }
-  return if (settersOf(declaration, given) == 1) given else null;
-}
-
-/**
- * How many times a constructor's declaration sets the field `name`:
- * the entries of its initializer list for that field. The parser puts
- * an entry there for each `this.` parameter, `x = x`, ahead of the
- * written ones.
- */
-function settersOf(declaration: MethodDefinition, name: String): i32 {
-  var count = 0;
-  let initializers = declaration.initializerList;
-  if (initializers != null) {
-    for (let entry in initializers) {
-      if (entry is FieldInitializer && entry.field.name == name) {
-        count += 1;
-      }
-    }
-  }
-  return count;
 }
 
 /**
@@ -595,8 +577,7 @@ final class ArrayConstructor(lengthParameter: i32, valueParameter: i32)
  *
  * with no body. `__array_new` is the compiler's name for `array.new`,
  * which makes a new array of that length with the value at every
- * index. Null for any other constructor. The initializer list is what
- * a caller sees, as for a class's constructor (`fieldGiven`).
+ * index. Null for any other constructor.
  */
 function arrayConstructorOf(declaration: MethodDefinition): ArrayConstructor | null {
   let initializers = declaration.initializerList;
@@ -724,6 +705,36 @@ final class MadeObject {
 
 function isCall(op: IrOp) {
   return op == IrOp.call || op == IrOp.call_ref;
+}
+
+/**
+ * A return of a body that is read for a call: the formula for getting
+ * to it, the value handed back (-1 for none), and the heap there.
+ */
+final class Return {
+  reached: Term;
+  value: i32;
+  heap: FixedArray<Term>;
+
+  new(this.reached, this.value, this.heap);
+}
+
+/**
+ * Whether every way `body` hands control back to its caller is a `ret`
+ * of at most one value, which is what a translation that reads the
+ * body for a call follows. A tail call and a return of several values
+ * are not followed yet.
+ */
+function returnsPlainly(body: IrBody): boolean {
+  for (let block in body.blocks) {
+    for (let inst in block.insts) {
+      let op = body.op(inst);
+      if (op == IrOp.ret_multi || op == IrOp.ret_call || op == IrOp.ret_call_ref) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 /** A clause's check in a body: when execution reaches it, and when its condition holds. */
@@ -1024,6 +1035,30 @@ final class Translator {
   var #pastWatched = 0 as Term;
   var #isPastWatched = false;
 
+  /**
+   * The calls of this body, by instruction, whose callees' bodies are
+   * read (`#readBody`), or null to read none.
+   */
+  #reading: HashSet<i32> | null;
+  /**
+   * While a call that may be read is translated without reading it:
+   * the unknowns made for it so far (`ReadableCall.unknowns`).
+   */
+  var #madeForCall: GrowableArray<Term> | null = null;
+  /**
+   * While the result of such a call is given what the call says of it:
+   * each fact granted is kept in `Translation.callFacts`.
+   */
+  var #keepsFacts = false;
+  /** The calls kept for `Translation.readable`, whose results' terms `run` adds last. */
+  #readableCalls = new GrowableArray<ReadableCall>();
+  /**
+   * Whether this is the translation of a callee's body that is read
+   * for a call (`readForCall`), and the returns the walk reached.
+   */
+  var #isRead = false;
+  #returns = new GrowableArray<Return>();
+
   new(
     body: IrBody,
     this.#bodies,
@@ -1032,6 +1067,7 @@ final class Translator {
     this.#hasReceiver = false,
     this.#declared = null,
     this.#constructors = null,
+    this.#reading = null,
   )
     : #body = body,
       #terms = view?.terms ?? new Terms(),
@@ -1066,8 +1102,16 @@ final class Translator {
    */
   #grant(reached: Term, fact: Term): Term {
     let terms = this.#terms;
+    if (this.#keepsFacts) {
+      this.#callFacts().add(fact as i32);
+    }
     this.#granted = terms.and(this.#granted, terms.implies(reached, fact));
     return terms.and(reached, fact);
+  }
+
+  /** The `Translation.callFacts` of the body being verified: a view's is the one it was handed. */
+  #callFacts(): HashSet<i32> {
+    return this.#view?.callFacts ?? this.#result.callFacts;
   }
 
   /** The formulas of the clause check whose `br_if` is `check`, when the walk reached it. */
@@ -1108,6 +1152,81 @@ final class Translator {
       return (true, this.#pastWatched);
     }
     return (false, _);
+  }
+
+  /**
+   * Makes this the translation of a callee's body that is read for a
+   * call (`#readBody`): `run` keeps each return the walk reaches, for
+   * `returned`, `returnedValue` and `stateAtReturn`.
+   */
+  readForCall(): void {
+    this.#isRead = true;
+  }
+
+  /**
+   * That the body returned: the walk got to one of its returns. False
+   * for a body no path of which returns.
+   */
+  returned(): Term {
+    let terms = this.#terms;
+    var some = terms.booleanConstant(false);
+    for (let exit in this.#returns) {
+      some = terms.or(some, exit.reached);
+    }
+    return some;
+  }
+
+  /**
+   * The value the body returned: that of the return that was reached.
+   * Nothing when the body returns no value, or one with no term.
+   */
+  returnedValue(): inline (true, Term) | (false, _) {
+    let terms = this.#terms;
+    let body = this.#body;
+    let returns = this.#returns;
+    if (returns.length == 0) {
+      return (false, _);
+    }
+    for (let exit in returns) {
+      if (exit.value < 0 || termWidth(body.resultType(exit.value)) == 0) {
+        return (false, _);
+      }
+    }
+    var value = this.#termOf(returns[0].value);
+    for (var index = 1; index < returns.length; index += 1) {
+      value = terms.ifThenElse(returns[index].reached, this.#termOf(returns[index].value), value);
+    }
+    return (true, value);
+  }
+
+  /**
+   * The state as the body returned: what each mutable field, module
+   * variable and array type this translation has a term for holds at
+   * the return that was reached.
+   */
+  stateAtReturn(): State {
+    let terms = this.#terms;
+    let returns = this.#returns;
+    if (returns.length == 0) {
+      return new State();
+    }
+    let heap = new FixedArray<Term>(this.#slotCount(), 0 as Term);
+    for (var slot = 0; slot < heap.length; slot += 1) {
+      var value = returns[0].heap[slot];
+      for (var index = 1; index < returns.length; index += 1) {
+        let other = returns[index].heap[slot];
+        if (other != value) {
+          value = terms.ifThenElse(returns[index].reached, other, value);
+        }
+      }
+      heap[slot] = value;
+    }
+    return this.#stateOf(heap);
+  }
+
+  /** Everything the walk granted (`#grant`), each fact with the formula of its place. */
+  granted(): Term {
+    return this.#granted;
   }
 
   run(): Translation {
@@ -1153,6 +1272,17 @@ final class Translator {
     }
     this.#askAboutInvariants();
     this.#collectNames();
+    // A call's result gets its unknown where something first reads it,
+    // which may be after the call was translated.
+    for (let call in this.#readableCalls) {
+      if (let (true, result) = this.#bits.get(call.inst)) {
+        call.unknowns.push(result);
+      }
+      if (let (true, result) = this.#references.get(call.inst)) {
+        call.unknowns.push(result);
+      }
+      this.#result.readable.push(call);
+    }
     return this.#result;
   }
 
@@ -1165,7 +1295,12 @@ final class Translator {
       return view.makeUnknown(name, sort);
     }
     this.#variableBlocks.push(block);
-    return this.#terms.variable(name, sort);
+    let variable = this.#terms.variable(name, sort);
+    let madeForCall = this.#madeForCall;
+    if (madeForCall != null) {
+      madeForCall.push(variable);
+    }
+    return variable;
   }
 
   // ---------------------------------------------------------------------
@@ -1322,7 +1457,11 @@ final class Translator {
         this.#translateBranch(inst, reached);
       } else if (isIrTerminator(op)) {
         // A return, a throw and `unreachable` have no successors, and
-        // the path ends there.
+        // the path ends there. A body read for a call hands its caller
+        // what a return was reached with.
+        if (this.#isRead && op == IrOp.ret) {
+          this.#returns.push(new Return(reached, body.a[inst], this.#heap));
+        }
         this.#translateUnknownBranch(inst, reached);
       } else if (!isSet) {
         reached = this.#translateInstruction(inst, op, reached);
@@ -1628,13 +1767,13 @@ final class Translator {
         if (op == IrOp.call && withCallees) {
           let callee = this.#calleeOf(inst);
           if (callee != null) {
-            // A constructor's declaration speaks of its class's fields
-            // (`#constructed`).
-            let declaration = callee.node;
-            let made = callee.structType;
-            if (declaration is MethodDefinition && declaration.isConstructor && made != null) {
-              for (let field in made.fields) {
-                this.#addField(field);
+            // A body that is read at the call (`#readBody`) leaves its
+            // caller what it wrote to the fields it names.
+            let reading = this.#reading;
+            if (reading != null && reading.has(inst)) {
+              let read = this.#readableBody(callee);
+              if (read != null) {
+                this.#collectState(read, false);
               }
             }
             let calleeBody = this.#bodyWithClauses(callee);
@@ -1959,9 +2098,6 @@ final class Translator {
    */
   #loopWrites(loop: Loop): FixedArray<boolean> {
     let body = this.#body;
-    let fields = this.#fields;
-    let globals = this.#globals;
-    let arrays = this.#arrays;
     let count = this.#slotCount();
     let written = new FixedArray<boolean>(count, false);
     for (var block = 0; block < body.blocks.length; block += 1) {
@@ -1969,84 +2105,124 @@ final class Translator {
         continue;
       }
       for (let inst in body.blocks[block].insts) {
-        let op = body.op(inst);
-        if (this.#sites.kinds[inst] != SiteKind.None) {
-          // An open operation: its instructions say nothing, and a
-          // write or a call may write anything.
-          if (this.#sites.endsAWrite(inst)) {
-            return new FixedArray<boolean>(count, true);
-          }
-          continue;
-        }
-        let bound = if (op == IrOp.call) this.#boundOf(inst) else null;
-        if (bound != null) {
-          for (var number = 0; number < fields.length; number += 1) {
-            if (bound.hasField(fields[number])) {
-              written[number] = true;
-            }
-          }
-          for (var number = 0; number < globals.length; number += 1) {
-            if (bound.hasGlobal(globals[number])) {
-              written[this.#slotOf(number)] = true;
-            }
-          }
-          for (var number = 0; number < arrays.length; number += 1) {
-            if (this.#mayWriteElements(bound, inst, arrays[number])) {
-              written[this.#elementSlotOf(number)] = true;
-            }
-          }
-          continue;
-        }
-        if (isCall(op) || op == IrOp.yield_ || op == IrOp.await_ || op == IrOp.try_br) {
+        if (!this.#noteWrites(body, this.#sites, inst, written, true)) {
           return new FixedArray<boolean>(count, true);
         }
-        if (op == IrOp.array_new_fixed) {
-          // A new array's elements are stored as it is made.
-          let made = arrayMadeBy(body, inst);
-          if (made != null) {
-            if (let (true, number) = this.#arrayNumbers.get(made)) {
-              written[this.#elementSlotOf(number)] = true;
-            }
-          }
-        } else if (op == IrOp.array_set || op == IrOp.array_copy) {
-          // The first operand is the array written.
-          let array = arrayTypeOf(body, body.extra[body.a[inst]]);
-          if (array == null) {
-            // An array held as a wider type: any array type's elements.
-            for (var number = 0; number < arrays.length; number += 1) {
-              written[this.#elementSlotOf(number)] = true;
-            }
-          } else if (let (true, number) = this.#arrayNumbers.get(array)) {
-            written[this.#elementSlotOf(number)] = true;
-          }
-        } else if (op == IrOp.global_set) {
-          let global = globalOf(body, inst);
-          if (global == null) {
-            return new FixedArray<boolean>(count, true);
-          }
-          if (let (true, number) = this.#globalNumbers.get(global)) {
-            written[this.#slotOf(number)] = true;
-          }
-        } else if (op == IrOp.struct_set) {
-          let field = fieldOf(body, inst);
-          if (field != null) {
-            if (let (true, number) = this.#fieldNumbers.get(field)) {
-              written[number] = true;
-            }
-          }
-        } else if (op == IrOp.struct_new) {
-          let made = structOf(body, inst);
-          if (made != null) {
-            for (let field in made.fields) {
-              if (let (true, number) = this.#fieldNumbers.get(field)) {
-                written[number] = true;
+      }
+    }
+    return written;
+  }
+
+  /**
+   * Marks in `written`, by place in the heap, what the instruction
+   * `inst` of `body` may change in `#heap`. Returns false when that may
+   * be anything. `sites` are the open operations of `body`.
+   *
+   * `body` is this translation's own with `isOwn`. Otherwise it is the
+   * body of a callee that is read at a call of this body (`#readBody`):
+   * the heap after such a call is what the callee's body left, which
+   * differs from the heap before in more places than the callee's bound
+   * names. The bound leaves out an object the callee made, and the heap
+   * has what the callee stored in that object's fields.
+   */
+  #noteWrites(
+    body: IrBody, sites: Sites, inst: i32, written: FixedArray<boolean>, isOwn: boolean,
+  ): boolean {
+    let fields = this.#fields;
+    let globals = this.#globals;
+    let arrays = this.#arrays;
+    let op = body.op(inst);
+    if (sites.kinds[inst] != SiteKind.None) {
+      // An open operation: its instructions say nothing, and a write or
+      // a call may write anything.
+      return !sites.endsAWrite(inst);
+    }
+    if (op == IrOp.call && isOwn) {
+      let reading = this.#reading;
+      let callee = this.#calleeOf(inst);
+      if (reading != null && reading.has(inst) && callee != null) {
+        let read = this.#readableBody(callee);
+        if (read != null) {
+          let readSites = new Sites(read);
+          for (let block in read.blocks) {
+            for (let inner in block.insts) {
+              if (!this.#noteWrites(read, readSites, inner, written, false)) {
+                return false;
               }
             }
           }
         }
       }
     }
-    return written;
+    let bound = if (op == IrOp.call) this.#boundIn(body, inst) else null;
+    if (bound != null) {
+      for (var number = 0; number < fields.length; number += 1) {
+        if (bound.hasField(fields[number])) {
+          written[number] = true;
+        }
+      }
+      for (var number = 0; number < globals.length; number += 1) {
+        if (bound.hasGlobal(globals[number])) {
+          written[this.#slotOf(number)] = true;
+        }
+      }
+      for (var number = 0; number < arrays.length; number += 1) {
+        // The arguments of a call in a callee's body are not values of
+        // this body, so which arrays it was handed is not looked at.
+        if (this.#mayWriteElements(bound, if (isOwn) inst else -1, arrays[number])) {
+          written[this.#elementSlotOf(number)] = true;
+        }
+      }
+      return true;
+    }
+    if (isCall(op) || op == IrOp.yield_ || op == IrOp.await_ || op == IrOp.try_br) {
+      return false;
+    }
+    if (op == IrOp.array_new_fixed) {
+      // A new array's elements are stored as it is made.
+      let made = arrayMadeBy(body, inst);
+      if (made != null) {
+        if (let (true, number) = this.#arrayNumbers.get(made)) {
+          written[this.#elementSlotOf(number)] = true;
+        }
+      }
+    } else if (op == IrOp.array_set || op == IrOp.array_copy) {
+      // The first operand is the array written.
+      let array = arrayTypeOf(body, body.extra[body.a[inst]]);
+      if (array == null) {
+        // An array held as a wider type: any array type's elements.
+        for (var number = 0; number < arrays.length; number += 1) {
+          written[this.#elementSlotOf(number)] = true;
+        }
+      } else if (let (true, number) = this.#arrayNumbers.get(array)) {
+        written[this.#elementSlotOf(number)] = true;
+      }
+    } else if (op == IrOp.global_set) {
+      let global = globalOf(body, inst);
+      if (global == null) {
+        return false;
+      }
+      if (let (true, number) = this.#globalNumbers.get(global)) {
+        written[this.#slotOf(number)] = true;
+      }
+    } else if (op == IrOp.struct_set) {
+      let field = fieldOf(body, inst);
+      if (field != null) {
+        if (let (true, number) = this.#fieldNumbers.get(field)) {
+          written[number] = true;
+        }
+      }
+    } else if (op == IrOp.struct_new) {
+      let made = structOf(body, inst);
+      if (made != null) {
+        for (let field in made.fields) {
+          if (let (true, number) = this.#fieldNumbers.get(field)) {
+            written[number] = true;
+          }
+        }
+      }
+    }
+    return true;
   }
 
   /**
@@ -2150,12 +2326,17 @@ final class Translator {
    * or null when that is not known and it may be any field.
    */
   #boundOf(inst: i32): StateSet | null {
+    return this.#boundIn(this.#body, inst);
+  }
+
+  /** `#boundOf` for a `call` of `body`, which may be a callee's. */
+  #boundIn(body: IrBody, inst: i32): StateSet | null {
     let bounds = this.#bounds;
-    let callee = this.#calleeOf(inst);
-    if (bounds == null || callee == null) {
+    let reference = body.refTable[body.b[inst]];
+    if (bounds == null || !(reference is IrRefFunc)) {
       return null;
     }
-    if (let (true, bound) = bounds.of(callee)) {
+    if (let (true, bound) = bounds.of(reference.target)) {
       return bound.returning;
     }
     return null;
@@ -2163,19 +2344,24 @@ final class Translator {
 
   /** The mutable fields' arrays and the mutable module variables' values, for a callee's view. */
   #stateNow(): State {
+    return this.#stateOf(this.#heap);
+  }
+
+  /** `heap` as a `State`: by field, module variable and array type. */
+  #stateOf(heap: FixedArray<Term>): State {
     let fields = this.#fields;
     let globals = this.#globals;
     let state = new State();
     for (var number = 0; number < fields.length; number += 1) {
       if (fields[number].isMutable) {
-        state.fields[fields[number]] = this.#heap[number];
+        state.fields[fields[number]] = heap[number];
       }
     }
     for (var number = 0; number < globals.length; number += 1) {
-      state.globals[globals[number]] = this.#heap[this.#slotOf(number)];
+      state.globals[globals[number]] = heap[this.#slotOf(number)];
     }
     for (var number = 0; number < this.#arrays.length; number += 1) {
-      state.elements[this.#arrays[number]] = this.#heap[this.#elementSlotOf(number)];
+      state.elements[this.#arrays[number]] = heap[this.#elementSlotOf(number)];
     }
     return state;
   }
@@ -2414,6 +2600,13 @@ final class Translator {
    * the call at its entry and the forgotten one at its return, so an
    * `ensures (this.count == old(this.count) + 1)` says how the two
    * differ at one object, and nothing of any other.
+   *
+   * A call whose callee's body may be read (`#readableBody`) is
+   * translated in one of two ways. Named in `#reading`, the body is
+   * read (`#readBody`) before the clauses are, and the clauses are then
+   * said of what the body computes. Otherwise the call is kept
+   * (`Translation.readable`) with the unknowns made for it, so that
+   * `verify.zena` can tell which questions depend on it.
    */
   #translateCall(inst: i32, reached: Term): Term {
     let body = this.#body;
@@ -2422,8 +2615,22 @@ final class Translator {
     // them when it has none. What its clauses say of the fields is said
     // of the heap before the call and the one after.
     let heapBefore = this.#stateNow();
-    this.#forgetHeap(this.#boundOf(inst), inst);
     let callee = this.#calleeOf(inst);
+    let readable = if (callee == null) null else this.#readableBody(callee);
+    let reading = this.#reading;
+    let isRead = readable != null && reading != null && reading.has(inst);
+    // A view's calls are not kept: only the calls written in the body
+    // being verified are read.
+    let isKept = readable != null && !isRead && this.#view == null;
+    if (isKept) {
+      this.#madeForCall = new GrowableArray<Term>();
+    }
+    this.#forgetHeap(this.#boundOf(inst), inst);
+    let madeForCall = this.#madeForCall;
+    this.#madeForCall = null;
+    if (isKept && madeForCall != null) {
+      this.#readableCalls.push(new ReadableCall(inst, madeForCall));
+    }
     if (callee == null) {
       return reached;
     }
@@ -2431,8 +2638,16 @@ final class Translator {
     // that get to the call, and nothing this call grants is true of
     // those.
     let grantedBefore = this.#granted;
+    let afterBody = if (isRead && readable != null) {
+      this.#readBody(inst, callee, readable, heapBefore, reached)
+    } else {
+      reached
+    };
+    // What a call that is kept grants from here on is what the call
+    // says of its own result (`Translation.callFacts`).
+    this.#keepsFacts = isKept;
     // What the call's return is known by before any clause is read.
-    let returned = this.#constructed(inst, callee, reached);
+    let returned = this.#constructed(inst, callee, afterBody);
     // A call's operands are `[count, argument…]`.
     let start = body.a[inst];
     let arguments = new GrowableArray<i32>();
@@ -2445,9 +2660,11 @@ final class Translator {
     } else {
       sources.nodes[inst]?.loc ?? null
     };
-    return this.#readClauses(
+    let after = this.#readClauses(
       inst, callee, arguments, inst, callSite, heapBefore, reached, returned, true, grantedBefore
     );
+    this.#keepsFacts = false;
+    return after;
   }
 
   /**
@@ -2631,6 +2848,7 @@ final class Translator {
       // was made by a constructor, as this body does.
       (object, struct) => this.#madeBy(object, struct),
       (func) => this.#isVerified(func),
+      this.#callFacts(),
     );
     let seen = new Translator(calleeBody, null, view);
     seen.run();
@@ -2684,79 +2902,172 @@ final class Translator {
   }
 
   /**
-   * What the verifier knows of the object that a call of the
-   * constructor `callee` returns, from how the constructor is written.
-   * Returns the formula for "the call returned", with those facts
-   * added.
+   * The body of `callee` when a call of it may be read
+   * (docs/design/verifier.md, "Reading a callee's body", "Which
+   * calls"), or null.
    *
-   * - The object did not exist before the call (`#madeNew`). So it is
-   *   not null, and it is a different object from every object this
-   *   body already has a reference to. That is the language's rule for `new`, and it
-   *   is added for every class.
-   * - A field holds the call's argument when the constructor stores
-   *   the parameter in the field unchanged: a parameter written
-   *   `this.x`, or an entry `x = x` in the initializer list
-   *   (`fieldGiven`). The statements of the constructor's body are not
-   *   read. For an immutable field this is always added. For a `var`
-   *   field it is added only when no code can assign the field again
-   *   before the call returns: the constructor has no body, and the
-   *   class has no superclass whose constructor could run one.
+   * In this version the call is a `new`: `callee` is the function a
+   * constructor of a class is lowered to, which a `new` of the class
+   * runs and no other function. The function is in a file being
+   * verified (`#isVerified`): what a body says is used only inside the
+   * package being verified. Its body is at hand, and every return of
+   * it is one this translation follows (`returnsPlainly`).
    *
-   * The second fact is added only for a class in a file being verified
-   * (`#isVerified`; docs/design/verifier.md, "Facts across a package
-   * boundary"). A constructor's contract is its parameters and its
-   * clauses. `new(this.x)`, `new(x: i32) : x = x` and a constructor
-   * that stores `x + 1` have the same contract, so another package may
-   * change one into another in a release that keeps its contract. For
-   * a class of another package, what a field holds is known from the
-   * constructor's `ensures` clauses, which are read as any callee's
-   * are (`#readClauses`).
+   * The function holds the constructor's `requires` checks, what the
+   * initializer list computes, the `struct_new`, and the statements of
+   * the constructor's own body. A superclass's initializers and body
+   * are other functions, which the function calls.
    */
-  #constructed(inst: i32, callee: WasmFunction, reached: Term): Term {
+  #readableBody(callee: WasmFunction): IrBody | null {
+    let bodies = this.#bodies;
+    if (bodies == null || !isConstructorFunction(callee) || !this.#isVerified(callee)) {
+      return null;
+    }
+    let calleeBody = bodies.get(callee) ?? null;
+    if (calleeBody == null || !returnsPlainly(calleeBody)) {
+      return null;
+    }
+    return calleeBody;
+  }
+
+  /**
+   * Reads `calleeBody`, the body of `callee`, for the call `inst`,
+   * which execution reaches by `reached` with the heap `heapBefore`.
+   * Returns the formula for "the call returned".
+   *
+   * The body is translated as a callee's is for its clauses
+   * (`CalleeView`), with its entry parameters bound to the call's
+   * arguments and its entry heap the caller's. It differs in one way:
+   * its returns are reached by the edges of its own blocks, and are not
+   * taken as given. From that translation this body takes:
+   *
+   * - the call's value: the value of the return that was reached;
+   * - the heap after the call: for each mutable field, module variable
+   *   and array type both translations have a term for, what the body
+   *   left there. Anything else stays as the callee's bound left it
+   *   (`#forgetHeap`);
+   * - the formula for the call having returned: that the walk of the
+   *   body got to a return. It has what the body's allocations say of
+   *   the objects they made, and the conditions the body goes on by,
+   *   such as a `requires` the callee checks;
+   * - what the body granted (`#grant`), as facts of a run that got to
+   *   the call.
+   *
+   * A call inside the body is known by its callee's clauses and write
+   * bound, a loop by its invariants, and an unknown of the body is an
+   * unknown of this body's block that holds the call, as for any view.
+   */
+  #readBody(
+    inst: i32, callee: WasmFunction, calleeBody: IrBody, heapBefore: State, reached: Term,
+  ): Term {
     let body = this.#body;
     let terms = this.#terms;
-    let declaration = callee.node;
-    let made = callee.structType;
-    if (!(declaration is MethodDefinition) || !this.#isReference(inst)) {
+    let start = body.a[inst];
+    let count = body.extra[start];
+    let parameters = calleeBody.blocks[0].params;
+    if (count != parameters.length) {
+      return reached;
+    }
+    let bound = new HashMap<i32, Term>();
+    for (var index = 0; index < count; index += 1) {
+      let argument = body.extra[start + 1 + index];
+      let width = termWidth(body.resultType(argument));
+      if (width != 0 && width == termWidth(calleeBody.resultType(parameters[index]))) {
+        bound[parameters[index]] = this.#termOf(argument);
+      }
+    }
+    let block = this.#block;
+    let name = displayName(callee);
+    let view = new CalleeView(
+      terms,
+      bound,
+      -1,
+      (unknown, sort) => this.#unknown(`${unknown} in ${name} at %${inst}`, sort, block),
+      heapBefore,
+      new State(),
+      (field) => this.#immutableArray(field),
+      (global) => this.#immutableGlobal(global),
+      () => this.#lengthsArray(),
+      (width) => this.#immutableElementsOf(width),
+      this.#fills,
+      (key, width) => this.#recordArray(key, width),
+      (node, value) => {},
+      (object, struct) => this.#madeBy(object, struct),
+      (func) => this.#isVerified(func),
+      this.#callFacts(),
+    );
+    let seen = new Translator(calleeBody, this.#bodies, view, this.#bounds, false, this.#declared);
+    seen.readForCall();
+    seen.run();
+    if (!this.#result.bodiesRead.contains(name)) {
+      this.#result.bodiesRead.push(name);
+    }
+    this.#granted = terms.and(this.#granted, terms.implies(reached, seen.granted()));
+    if (let (true, value) = seen.returnedValue()) {
+      let width = termWidth(body.resultType(inst));
+      if (width != 0 && width == terms.width(value)) {
+        if (this.#isReference(inst)) {
+          this.#references[inst] = value;
+        } else {
+          this.#bits[inst] = value;
+        }
+      }
+    }
+    let state = seen.stateAtReturn();
+    let fields = this.#fields;
+    for (var number = 0; number < fields.length; number += 1) {
+      if (let (true, array) = state.fields.get(fields[number])) {
+        this.#heap[number] = array;
+      }
+    }
+    let globals = this.#globals;
+    for (var number = 0; number < globals.length; number += 1) {
+      if (let (true, value) = state.globals.get(globals[number])) {
+        this.#heap[this.#slotOf(number)] = value;
+      }
+    }
+    let arrays = this.#arrays;
+    for (var number = 0; number < arrays.length; number += 1) {
+      if (let (true, elements) = state.elements.get(arrays[number])) {
+        this.#heap[this.#elementSlotOf(number)] = elements;
+      }
+    }
+    return terms.and(reached, seen.returned());
+  }
+
+  /**
+   * What the verifier knows of the value a call of a constructor
+   * returns before any clause of the constructor is read. Returns the
+   * formula for "the call returned", with that added.
+   *
+   * For a class's constructor: the object did not exist before the
+   * call (`#madeNew`). So it is not null, and it is a different object
+   * from every object this body already has a reference to. That is
+   * the language's rule for `new`, and it is supposed for every class,
+   * whichever file the class is in.
+   *
+   * What the object's fields hold is not supposed here. It is known
+   * from the constructor's `ensures` clauses, which are read as any
+   * callee's are (`#readClauses`), and, for a clause those do not
+   * prove, from the constructor's function (`#readBody`).
+   */
+  #constructed(inst: i32, callee: WasmFunction, reached: Term): Term {
+    if (!this.#isReference(inst)) {
       return reached;
     }
     if (callee.classType?.isExtension ?? false) {
       // An extension class's constructor makes what the class extends,
       // and not an object with the class's fields.
-      return this.#arrayConstructed(inst, callee, declaration, reached);
-    }
-    if (made == null) {
+      let declaration = callee.node;
+      if (declaration is MethodDefinition) {
+        return this.#arrayConstructed(inst, callee, declaration, reached);
+      }
       return reached;
     }
-    let start = body.a[inst];
-    if (!declaration.isConstructor || body.extra[start] != declaration.params.length) {
+    if (!isConstructorFunction(callee)) {
       return reached;
     }
-    var after = this.#madeNew(inst, reached);
-    if (!this.#isVerified(callee)) {
-      return after;
-    }
-    let object = this.#referenceOf(inst);
-    let runsNoBody = hasNoBody(declaration) && callee.classType?.superType == null;
-    for (var index = 0; index < declaration.params.length; index += 1) {
-      let fieldName = fieldGiven(declaration, index);
-      if (fieldName == null) {
-        continue;
-      }
-      let field = fieldNamed(made, callee.classType, fieldName);
-      if (field == null || (field.isMutable && !runsNoBody)) {
-        continue;
-      }
-      if (let (true, number) = this.#fieldNumbers.get(field)) {
-        let argument = body.extra[start + 1 + index];
-        if (termWidth(body.resultType(argument)) == termWidth(field.type)) {
-          after = this.#grant(
-            after, terms.equal(terms.select(this.#heap[number], object), this.#termOf(argument))
-          );
-        }
-      }
-    }
-    return after;
+    return this.#madeNew(inst, reached);
   }
 
   /**
@@ -3578,6 +3889,7 @@ final class Translator {
       (node, value) => {},
       (other, struct) => terms.booleanConstant(true),
       (func) => this.#isVerified(func),
+      this.#callFacts(),
     );
     let seen = new Translator(maker.body, bodies, view);
     seen.watch(maker.allocation);
@@ -3728,6 +4040,9 @@ final class Translator {
         isNew = terms.and(isNew, terms.distinct(object, other));
       }
     }
+    // The fact names every older reference, and is no use of any of
+    // them (`Translation.callFacts`).
+    this.#callFacts().add(isNew as i32);
     return this.#grant(reached, isNew);
   }
 
