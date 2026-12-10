@@ -1,0 +1,423 @@
+// @mode: run
+// @result: 0
+// Unboxing a boxed `(false, _)` value (such as a shared `none` binding) or
+// forwarding a held `inline (false, _)` into `inline (true, T) | (false, _)`
+// fills payload slots absent from the `(false, _)` arm with the target slot's
+// default value across all payload types, alongside `some`/`ok`/`err` helpers
+// in both inline and boxed positions.
+
+import {Own, Disposable} from 'zena:core';
+
+type Opt<T> = (true, T) | (false, _);
+type InlineOpt<scoped T> = inline (true, T) | inline (false, _);
+type Res<T, E> = (true, T) | (false, E);
+type InlineRes<scoped T, scoped E> = inline (true, T) | inline (false, E);
+
+let none: (false, _) = (false, _);
+
+function some<scoped T>(value: T): inline (true, T) {
+  return (true, value);
+}
+
+function ok<scoped T>(value: T): inline (true, T) {
+  return (true, value);
+}
+
+function err<scoped E>(error: E): inline (false, E) {
+  return (false, error);
+}
+
+function inlineNone(): inline (false, _) {
+  return (false, _);
+}
+
+function boxedNone(): (false, _) {
+  return (false, _);
+}
+
+function unit(): void {}
+
+var released = 0;
+
+resource class Handle {
+  id: i32;
+  new(this.id);
+  [Disposable.dispose](this: Own<this>): void {
+    released += this.id;
+  }
+}
+
+class BoxedHolder<T, E> {
+  var opt: Opt<T>;
+  var res: Res<T, E>;
+  new(this.opt, this.res);
+}
+
+// 1. Returning boxed `none` directly into `inline Opt<T>` for every payload shape.
+function getI32(flag: boolean): inline Opt<i32> {
+  if (flag) { return some(42); }
+  return none;
+}
+
+function getI64(flag: boolean): inline Opt<i64> {
+  if (flag) { return some(9000000000 as i64); }
+  return none;
+}
+
+function getF32(flag: boolean): inline Opt<f32> {
+  if (flag) { return some(1.5 as f32); }
+  return none;
+}
+
+function getF64(flag: boolean): inline Opt<f64> {
+  if (flag) { return some(3.25); }
+  return none;
+}
+
+function getBool(flag: boolean): inline Opt<boolean> {
+  if (flag) { return some(true); }
+  return none;
+}
+
+function getString(flag: boolean): inline Opt<String> {
+  if (flag) { return some('hi'); }
+  return none;
+}
+
+function getNullable(mode: i32): inline Opt<String | null> {
+  if (mode == 1) { return some<String | null>('ok'); }
+  if (mode == 2) { return some<String | null>(null); }
+  return none;
+}
+
+function getNested(mode: i32): inline Opt<Opt<i32>> {
+  if (mode == 1) { return some<Opt<i32>>(some(77)); }
+  if (mode == 2) { return some<Opt<i32>>(none); }
+  return none;
+}
+
+function getNestedInline(mode: i32): inline (true, inline Opt<i32>) | inline (false, _) {
+  if (mode == 1) { return (true, some(88)); }
+  if (mode == 2) { return (true, none); }
+  return none;
+}
+
+function getVoid(flag: boolean): inline Opt<void> {
+  if (flag) { return some(unit()); }
+  return none;
+}
+
+function getOwned(flag: boolean): InlineOpt<Own<Handle>> {
+  if (flag) { return some(new Handle(5)); }
+  return none;
+}
+
+// 2. Forwarding a held `inline (false, _)` local and a direct `inlineNone()` call.
+function getI32FromHeld(flag: boolean): inline Opt<i32> {
+  let empty = inlineNone();
+  if (flag) { return some(11); }
+  return empty;
+}
+
+function getF64FromHeld(flag: boolean): inline Opt<f64> {
+  let empty = inlineNone();
+  if (flag) { return some(2.5); }
+  return empty;
+}
+
+function getVoidFromHeld(flag: boolean): inline Opt<void> {
+  let empty = inlineNone();
+  if (flag) { return some(unit()); }
+  return empty;
+}
+
+function getOwnedFromHeld(flag: boolean): InlineOpt<Own<Handle>> {
+  let empty = inlineNone();
+  if (flag) { return some(new Handle(7)); }
+  return empty;
+}
+
+function getI32FromCall(flag: boolean): inline Opt<i32> {
+  if (flag) { return some(13); }
+  return inlineNone();
+}
+
+function getI32FromBoxedCall(flag: boolean): inline Opt<i32> {
+  if (flag) { return some(15); }
+  return boxedNone();
+}
+
+function getVoidFromBoxedCall(flag: boolean): inline Opt<void> {
+  if (flag) { return some(unit()); }
+  return boxedNone();
+}
+
+// 3. `if` / `match` expression returning `none` / boxed `(true, ...)`.
+function getI32IfExpr(flag: boolean): inline Opt<i32> {
+  let present: (true, i32) = (true, 19);
+  return if (flag) present else none;
+}
+
+function getI32MatchExpr(n: i32): inline Opt<i32> {
+  let present: (true, i32) = (true, n * 3);
+  return match (n) {
+    case 0: none
+    case _: present
+  };
+}
+
+// 4. Returning boxed union locals (`Opt` and `Res`) into inline returns.
+function getOptFromBoxedLocal(flag: boolean): inline Opt<i32> {
+  let x: Opt<i32> = if (flag) (true, 23) else none;
+  return x;
+}
+
+function getResFromBoxedLocal(flag: boolean): inline Res<i32, String> {
+  let x: Res<i32, String> = if (flag) (true, 29) else (false, 'bad');
+  return x;
+}
+
+function getResFromErrLocal(): inline Res<i32, String> {
+  let x: Res<i32, String> = err('e');
+  return x;
+}
+
+function getOptFromNoneLocal(): inline Opt<i32> {
+  let x: Opt<i32> = none;
+  return x;
+}
+
+function getResDirect(flag: boolean): inline Res<i32, String> {
+  if (flag) { return ok(31); }
+  return err('nope');
+}
+
+function getResVoid(flag: boolean): inline Res<void, String> {
+  if (flag) { return ok(unit()); }
+  return err('err-void');
+}
+
+function getResOwned(flag: boolean): InlineRes<Own<Handle>, String> {
+  if (flag) { return ok(new Handle(11)); }
+  return err('err-own');
+}
+
+// 5. Passing `none` / held `inline (false, _)` / `some` / `ok` / `err` to inline parameters.
+function consumeInlineOpt(o: inline Opt<i32>): i32 {
+  return match (o) {
+    case (true, let v): v
+    case (false, _): -1
+  };
+}
+
+function consumeInlineRes(r: inline Res<i32, String>): i32 {
+  return match (r) {
+    case (true, let v): v
+    case (false, let e): -e.length
+  };
+}
+
+export function main(): i32 {
+  var failures = 0;
+
+  // Payload types via `none` -> `inline Opt<T>`.
+  if ((getI32(true) ?? 0) != 42 || (getI32(false) ?? 1) != 1) { failures += 1; }
+  if ((getI64(true) ?? (0 as i64)) != (9000000000 as i64) ||
+      (getI64(false) ?? (7 as i64)) != (7 as i64)) { failures += 2; }
+  if ((getF32(true) ?? (0.0 as f32)) != (1.5 as f32) ||
+      (getF32(false) ?? (2.5 as f32)) != (2.5 as f32)) { failures += 4; }
+  if ((getF64(true) ?? 0.0) != 3.25 || (getF64(false) ?? 4.5) != 4.5) { failures += 8; }
+  if ((getBool(true) ?? false) != true || (getBool(false) ?? false) != false) { failures += 16; }
+  if ((getString(true) ?? '') != 'hi' || (getString(false) ?? 'def') != 'def') { failures += 32; }
+
+  if ((getNullable(1) ?? 'x') != 'ok') { failures += 64; }
+  if ((getNullable(2) ?? 'x') != null) { failures += 64; }
+  if ((getNullable(0) ?? 'x') != 'x') { failures += 64; }
+
+  let nested1 = match (getNested(1)) {
+    case (true, (true, let v)): v
+    case (true, (false, _)): -1
+    case (false, _): -2
+  };
+  let nested2 = match (getNested(2)) {
+    case (true, (true, let v)): v
+    case (true, (false, _)): -1
+    case (false, _): -2
+  };
+  let nested0 = match (getNested(0)) {
+    case (true, (true, let v)): v
+    case (true, (false, _)): -1
+    case (false, _): -2
+  };
+  if (nested1 != 77 || nested2 != -1 || nested0 != -2) { failures += 128; }
+
+  let ni1 = match (getNestedInline(1)) {
+    case (true, (true, let v)): v
+    case (true, (false, _)): -1
+    case (false, _): -2
+  };
+  let ni2 = match (getNestedInline(2)) {
+    case (true, (true, let v)): v
+    case (true, (false, _)): -1
+    case (false, _): -2
+  };
+  let ni0 = match (getNestedInline(0)) {
+    case (true, (true, let v)): v
+    case (true, (false, _)): -1
+    case (false, _): -2
+  };
+  if (ni1 != 88 || ni2 != -1 || ni0 != -2) { failures += 256; }
+
+  // Boxing `inline (true, inline Opt<i32>) | inline (false, _)` preserves all three arms.
+  let boxedNested: Array<Opt<Opt<i32>>> = [
+    getNestedInline(1),
+    getNestedInline(2),
+    getNestedInline(0)
+  ];
+  let bn1 = match (boxedNested[0]) {
+    case (true, (true, let v)): v
+    case (true, (false, _)): -1
+    case (false, _): -2
+  };
+  let bn2 = match (boxedNested[1]) {
+    case (true, (true, let v)): v
+    case (true, (false, _)): -1
+    case (false, _): -2
+  };
+  let bn0 = match (boxedNested[2]) {
+    case (true, (true, let v)): v
+    case (true, (false, _)): -1
+    case (false, _): -2
+  };
+  if (bn1 != 88 || bn2 != -1 || bn0 != -2) { failures += 256; }
+
+  let vTrue = match (getVoid(true)) {
+    case (true, _): 1
+    case (false, _): 0
+  };
+  let vFalse = match (getVoid(false)) {
+    case (true, _): 1
+    case (false, _): 0
+  };
+  if (vTrue != 1 || vFalse != 0) { failures += 512; }
+
+  if (let (true, h) = getOwned(true)) {
+    if (h.id != 5) { failures += 1024; }
+  } else {
+    failures += 1024;
+  }
+  if (let (true, _) = getOwned(false)) {
+    failures += 1024;
+  }
+  if (released != 5) { failures += 1024; }
+
+  // Held `inline (false, _)` and direct `inlineNone()`.
+  if ((getI32FromHeld(true) ?? 0) != 11 || (getI32FromHeld(false) ?? 9) != 9) { failures += 2048; }
+  if ((getF64FromHeld(true) ?? 0.0) != 2.5 || (getF64FromHeld(false) ?? 6.5) != 6.5) { failures += 2048; }
+  let vhFalse = match (getVoidFromHeld(false)) {
+    case (true, _): 1
+    case (false, _): 0
+  };
+  if (vhFalse != 0) { failures += 2048; }
+  if (let (true, h) = getOwnedFromHeld(true)) {
+    if (h.id != 7) { failures += 2048; }
+  } else {
+    failures += 2048;
+  }
+  if (let (true, _) = getOwnedFromHeld(false)) {
+    failures += 2048;
+  }
+  if (released != 12) { failures += 2048; }
+  if ((getI32FromCall(true) ?? 0) != 13 || (getI32FromCall(false) ?? 4) != 4) { failures += 4096; }
+  if ((getI32FromBoxedCall(true) ?? 0) != 15 || (getI32FromBoxedCall(false) ?? 6) != 6) {
+    failures += 4096;
+  }
+  let vbTrue = match (getVoidFromBoxedCall(true)) {
+    case (true, _): 1
+    case (false, _): 0
+  };
+  let vbFalse = match (getVoidFromBoxedCall(false)) {
+    case (true, _): 1
+    case (false, _): 0
+  };
+  if (vbTrue != 1 || vbFalse != 0) { failures += 4096; }
+
+  // `if` / `match` returning `none` / `some`.
+  if ((getI32IfExpr(true) ?? 0) != 19 || (getI32IfExpr(false) ?? 2) != 2) { failures += 8192; }
+  if ((getI32MatchExpr(4) ?? 0) != 12 || (getI32MatchExpr(0) ?? 3) != 3) { failures += 8192; }
+
+  // Boxed union locals -> inline returns, plus `ok` / `err`.
+  if ((getOptFromBoxedLocal(true) ?? 0) != 23 || (getOptFromBoxedLocal(false) ?? 5) != 5 ||
+      (getOptFromNoneLocal() ?? 6) != 6) {
+    failures += 16384;
+  }
+  if (consumeInlineRes(getResFromBoxedLocal(true)) != 29 ||
+      consumeInlineRes(getResFromBoxedLocal(false)) != -3 ||
+      consumeInlineRes(getResFromErrLocal()) != -1) {
+    failures += 32768;
+  }
+  if (consumeInlineRes(getResDirect(true)) != 31 ||
+      consumeInlineRes(getResDirect(false)) != -4) {
+    failures += 32768;
+  }
+  let rvTrue = match (getResVoid(true)) {
+    case (true, _): 1
+    case (false, let e): -e.length
+  };
+  let rvFalse = match (getResVoid(false)) {
+    case (true, _): 1
+    case (false, let e): -e.length
+  };
+  if (rvTrue != 1 || rvFalse != -8) { failures += 32768; }
+  if (let (true, h) = getResOwned(true)) {
+    if (h.id != 11) { failures += 32768; }
+  } else {
+    failures += 32768;
+  }
+  if (let (false, msg) = getResOwned(false)) {
+    if (msg != 'err-own') { failures += 32768; }
+  } else {
+    failures += 32768;
+  }
+  if (released != 23) { failures += 32768; }
+
+  // Inline parameters & inline `var` locals.
+  let heldEmpty = inlineNone();
+  if (consumeInlineOpt(none) != -1 || consumeInlineOpt(heldEmpty) != -1 ||
+      consumeInlineOpt(some(55)) != 55) {
+    failures += 65536;
+  }
+  if (consumeInlineRes(ok(66)) != 66 || consumeInlineRes(err('ab')) != -2) {
+    failures += 65536;
+  }
+  var inlineVar: inline Opt<i32> = some(100);
+  if (consumeInlineOpt(inlineVar) != 100) { failures += 131072; }
+  inlineVar = none;
+  if (consumeInlineOpt(inlineVar) != -1) { failures += 131072; }
+  inlineVar = heldEmpty;
+  if (consumeInlineOpt(inlineVar) != -1) { failures += 131072; }
+
+  // Boxed locals, fields, and arrays.
+  let locOptSome: Opt<i32> = some(9);
+  let locOptNone: Opt<i32> = none;
+  let locResOk: Res<i32, String> = ok(10);
+  let locResErr: Res<i32, String> = err('xyz');
+  let holder = new BoxedHolder<i32, String>(locOptSome, locResOk);
+  if ((holder.opt ?? 0) != 9 || (holder.res ?? 0) != 10) { failures += 262144; }
+  holder.opt = locOptNone;
+  holder.res = locResErr;
+  if ((holder.opt ?? 4) != 4 || (holder.res ?? 5) != 5) { failures += 262144; }
+
+  let optArr: Array<Opt<i32>> = [some(1), none, locOptSome, locOptNone];
+  let resArr: Array<Res<i32, String>> = [ok(2), err('e'), locResOk, locResErr];
+  if ((optArr[0] ?? 0) != 1 || (optArr[1] ?? 9) != 9 ||
+      (optArr[2] ?? 0) != 9 || (optArr[3] ?? 8) != 8) {
+    failures += 524288;
+  }
+  if ((resArr[0] ?? 0) != 2 || (resArr[1] ?? 9) != 9 ||
+      (resArr[2] ?? 0) != 10 || (resArr[3] ?? 8) != 8) {
+    failures += 524288;
+  }
+
+  return failures;
+}
