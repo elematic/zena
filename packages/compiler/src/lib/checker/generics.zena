@@ -100,12 +100,62 @@ export function substituteTypeParams(
       return new RecordT(subProps, optionalProperties, null, isExistential);
     }
     case FunctionType as ft: {
-      let subParams = new Array<Type>();
+      var ftTypeParams = ft.typeParameters;
+      var subParams = new Array<Type>();
       for (let param in ft.parameters) {
         subParams.push(substituteTypeParams(typeParams, typeArgs, param));
       }
-      let subRet = substituteTypeParams(typeParams, typeArgs, ft.returnType);
-      let res = internFunctionType(subParams, subRet, ft.info, ft.typeParameters,
+      var subRet = substituteTypeParams(typeParams, typeArgs, ft.returnType);
+      if (ftTypeParams != null && ftTypeParams.length > 0) {
+        let origTps = ftTypeParams;
+        var anyTpChanged = false;
+        let clonedTps = new Array<TypeParameterType>(origTps.length);
+        for (let tp in origTps) {
+          let {constraint, defaultType} = tp;
+          let subConstraint = if (constraint != null) {
+            substituteTypeParams(typeParams, typeArgs, constraint)
+          } else {
+            null
+          };
+          let subDefault = if (defaultType != null) {
+            substituteTypeParams(typeParams, typeArgs, defaultType)
+          } else {
+            null
+          };
+          if (subConstraint !== constraint || subDefault !== defaultType) {
+            anyTpChanged = true;
+          }
+          let clone = new TypeParameterType(tp.name, subConstraint, subDefault);
+          clone.isScoped = tp.isScoped;
+          clone.isRecordRow = tp.isRecordRow;
+          clone.isTupleRow = tp.isTupleRow;
+          clone.rowLacks = tp.rowLacks;
+          clonedTps.push(clone);
+        }
+        if (anyTpChanged) {
+          let cloneArgs = new Array<Type>(clonedTps.length);
+          for (let ctp in clonedTps) {
+            cloneArgs.push(ctp as Type);
+          }
+          for (let ctp in clonedTps) {
+            let {constraint, defaultType} = ctp;
+            if (constraint != null) {
+              ctp.constraint = substituteTypeParams(origTps, cloneArgs, constraint);
+            }
+            if (defaultType != null) {
+              ctp.defaultType = substituteTypeParams(origTps, cloneArgs, defaultType);
+            }
+          }
+          let renamedParams = new Array<Type>(subParams.length);
+          for (let sp in subParams) {
+            renamedParams.push(substituteTypeParams(origTps, cloneArgs, sp));
+          }
+          subParams = renamedParams;
+          subRet = substituteTypeParams(origTps, cloneArgs, subRet);
+          ftTypeParams = clonedTps;
+        }
+      }
+      let res = internFunctionType(subParams, subRet, ft.info, ftTypeParams,
           ft.typeArguments, ft.genericSource);
       let {overloads} = ft;
       if (overloads != null) {
@@ -1142,6 +1192,22 @@ export function inferredArgumentType(argType: Type): Type {
   return argType;
 }
 
+/**
+ * Follows a constrained type parameter to its upper bound for structural or
+ * nominal matching during type-argument inference (bounded against cycles).
+ */
+function unwrapConstrainedTypeParam(t: Type) {
+  var current = t;
+  var depth = 0;
+  while (current is TypeParameterType && depth < 16) {
+    let {constraint} = current;
+    if (constraint == null) { break; }
+    current = constraint;
+    depth += 1;
+  }
+  return current;
+}
+
 export function inferTypeArg(paramType: Type, argType: Type, inferred: HashMap<TypeParameterType, Type>): void {
   match (paramType) {
     case TypeParameterType as tp: {
@@ -1153,8 +1219,9 @@ export function inferTypeArg(paramType: Type, argType: Type, inferred: HashMap<T
     }
     case ArrayType {elementType}: {
       // Array<T> against Array<i32> → infer T = i32.
-      if (argType is ArrayType) {
-        inferTypeArg(elementType, argType.elementType, inferred);
+      let effectiveArg = unwrapConstrainedTypeParam(argType);
+      if (effectiveArg is ArrayType) {
+        inferTypeArg(elementType, effectiveArg.elementType, inferred);
       }
     }
     case InterfaceType as pt: {
@@ -1163,11 +1230,12 @@ export function inferTypeArg(paramType: Type, argType: Type, inferred: HashMap<T
       // that takes an interface OF its own type parameter — which is
       // what `Array.from(seq: GrowableArray<T>)` is — inferred nothing, and
       // the call was then rejected against its own parameter.
+      let effectiveArg = unwrapConstrainedTypeParam(argType);
       var matched: InterfaceType | null = null;
-      if (argType is InterfaceType) {
-        matched = findExtendedInterfaceTransitive(argType, pt);
-      } else if (argType is ClassType) {
-        matched = findImplementedInterfaceTransitiveInChecker(null, argType, pt);
+      if (effectiveArg is InterfaceType) {
+        matched = findExtendedInterfaceTransitive(effectiveArg, pt);
+      } else if (effectiveArg is ClassType) {
+        matched = findImplementedInterfaceTransitiveInChecker(null, effectiveArg, pt);
       }
       if (matched != null) {
         let {typeArguments} = pt;
@@ -1183,8 +1251,9 @@ export function inferTypeArg(paramType: Type, argType: Type, inferred: HashMap<T
       }
     }
     case ClassType as pt: {
-      if (pt.typeArguments != null && argType is ClassType) {
-        let matched = matchingClass(argType, pt);
+      let effectiveArg = unwrapConstrainedTypeParam(argType);
+      if (pt.typeArguments != null && effectiveArg is ClassType) {
+        let matched = matchingClass(effectiveArg, pt);
         if (matched != null) {
           inferTypeArgsPairwise(pt.typeArguments, matched.typeArguments, inferred);
         }
