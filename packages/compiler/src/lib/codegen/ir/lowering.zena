@@ -1211,6 +1211,33 @@ function twoValuesOf(a: i32, bVal: i32): GrowableArray<i32> {
   return result;
 }
 
+/**
+ * Hands the sink `body`, which the compiler made for `func` with no
+ * source of its own, as `FunctionLowerer.lower` hands it a body lowered
+ * from source, and returns it. An instruction lowering made with no node
+ * in hand has none in `IrSources.nodes`, which then covers every
+ * instruction.
+ *
+ * `lowerFunctionOrThrow` hands over every body it makes but these: a
+ * host import's wrapper, which calls code the host provides; the state
+ * machine a `gen` or `async` split makes, whose function the sink
+ * received before the split; an intrinsic's function and a vtable slot's
+ * stub, which trap, since a call of the one is lowered in place and the
+ * other is never called; and `get_string_literal`, which the verifier
+ * reads as changing nothing (`WasmFunction.isInertHelper`).
+ */
+function handOverMade(wasm: WasmModule, func: WasmFunction, body: IrBody) {
+  let sink = wasm.loweredBodySink;
+  if (sink == null) {
+    return body;
+  }
+  let sources = body.sources ?? new IrSources();
+  body.sources = sources;
+  sources.coverInstructions(body.instCount());
+  sink.receive(func, body.clone());
+  return body;
+}
+
 function lowerFunctionOrThrow(wasm: WasmModule, func: WasmFunction): IrBody {
   // Metadata-only functions first: no AST, but their bodies are tiny
   // fixed shapes ZIR synthesizes directly (they are half of all
@@ -1235,29 +1262,29 @@ function lowerFunctionOrThrow(wasm: WasmModule, func: WasmFunction): IrBody {
   // streaming dispatches on the flag first, so mirror that.
   if (func.isCaseClassEq) {
     let lowerer = new FunctionLowerer(wasm, func);
-    return lowerer.lowerCaseClassEq();
+    return handOverMade(wasm, func, lowerer.lowerCaseClassEq());
   }
   // Structural `==` on a pair of record or tuple types, and the hash
   // of one.
   if (func.valueEqLeft != null) {
     let lowerer = new FunctionLowerer(wasm, func);
-    return lowerer.lowerValueEqFunction();
+    return handOverMade(wasm, func, lowerer.lowerValueEqFunction());
   }
   if (func.valueHashType != null) {
     let lowerer = new FunctionLowerer(wasm, func);
-    return lowerer.lowerValueHashFunction();
+    return handOverMade(wasm, func, lowerer.lowerValueHashFunction());
   }
   if (func === wasm.erasedEqFunc) {
     let lowerer = new FunctionLowerer(wasm, func);
-    return lowerer.lowerErasedEqDispatch();
+    return handOverMade(wasm, func, lowerer.lowerErasedEqDispatch());
   }
   if (func.isCaseClassHash) {
     let lowerer = new FunctionLowerer(wasm, func);
-    return lowerer.lowerCaseClassHash();
+    return handOverMade(wasm, func, lowerer.lowerCaseClassHash());
   }
   if (func.isSyntheticRelease) {
     let lowerer = new FunctionLowerer(wasm, func);
-    return lowerer.lowerSyntheticRelease();
+    return handOverMade(wasm, func, lowerer.lowerSyntheticRelease());
   }
   // Constructor phases (non-nullable-refs.md, Construction protocol):
   // the value phase and written-body phase of a superclass
@@ -1299,45 +1326,45 @@ function lowerFunctionOrThrow(wasm: WasmModule, func: WasmFunction): IrBody {
       return lowerAsyncMainWrapper(wasm, func);
     }
     if (func.isComponentAdapter) {
-      return lowerComponentAdapter(wasm, func);
+      return handOverMade(wasm, func, lowerComponentAdapter(wasm, func));
     }
     if (func.interfaceTrampolineTarget != null) {
-      return synthesizeInterfaceTrampoline(wasm, func);
+      return handOverMade(wasm, func, synthesizeInterfaceTrampoline(wasm, func));
     }
     if (func.closureForwarder != null) {
-      return lowerClosureForwarder(wasm, func);
+      return handOverMade(wasm, func, lowerClosureForwarder(wasm, func));
     }
     if (func.existentialForward != null) {
-      return lowerExistentialForward(func);
+      return handOverMade(wasm, func, lowerExistentialForward(func));
     }
     if (func.getterStruct != null) {
-      return synthesizeAccessor(func, true);
+      return handOverMade(wasm, func, synthesizeAccessor(func, true));
     }
     if (func.setterStruct != null) {
-      return synthesizeAccessor(func, false);
+      return handOverMade(wasm, func, synthesizeAccessor(func, false));
     }
     if (func.isClosureWrapper) {
-      return synthesizeClosureWrapper(func);
+      return handOverMade(wasm, func, synthesizeClosureWrapper(func));
     }
     if (func.decoratorAccessorTarget != null) {
-      return synthesizeDecoratorAccessorWrapper(func);
+      return handOverMade(wasm, func, synthesizeDecoratorAccessorWrapper(func));
     }
     if (func.isClosureTrampoline) {
-      return synthesizeClosureTrampoline(func);
+      return handOverMade(wasm, func, synthesizeClosureTrampoline(func));
     }
     if (func.isFunctionAdaptation) {
-      return lowerFunctionAdaptation(wasm, func);
+      return handOverMade(wasm, func, lowerFunctionAdaptation(wasm, func));
     }
     if (func.name == '__start') {
       let lowerer = new FunctionLowerer(wasm, func);
-      return lowerer.lowerStart();
+      return handOverMade(wasm, func, lowerer.lowerStart());
     }
     // Named module-scaffold helpers ($stringCreate & co.): fixed
     // shapes synthesized instruction-for-instruction from streaming's
     // generators.
     let scaffold = synthesizeScaffold(wasm, func);
     if (scaffold != null) {
-      return scaffold;
+      return if (func.isInertHelper) scaffold else handOverMade(wasm, func, scaffold);
     }
     if (func.intrinsic != null) {
       return synthesizeIntrinsic(func);

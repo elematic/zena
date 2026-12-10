@@ -161,7 +161,7 @@ final class Collector implements LoweredBodySink {
    */
   atStandIn(name: String): Lowered {
     let found = new Array<Lowered>();
-    for (let entry in this.bodies) {
+    for (let entry in this.#fromSource()) {
       let full = entry.func.name ?? '';
       let named = entry.func.methodName == name || full.startsWith(`${name}_spec_`);
       if (named && full.contains('$standIn')) {
@@ -176,15 +176,30 @@ final class Collector implements LoweredBodySink {
 
   /** Whether some body was received for the generic function `name`, at any type arguments. */
   hasGeneric(name: String): boolean {
-    return this.hasNameContaining(`${name}_spec_`);
+    return this.generic(name).length > 0;
   }
 
-  /** The bodies received for the generic function `name`, one for each of its type arguments. */
+  /**
+   * The bodies received for the generic function `name`, one for each of
+   * its type arguments. A wrapper of one the compiler makes, to pass it
+   * as a value, is named after it and is not one of them.
+   */
   generic(name: String): GrowableArray<IrBody> {
     let found = new Array<IrBody>();
-    for (let entry in this.bodies) {
+    for (let entry in this.#fromSource()) {
       if ((entry.func.name ?? '').startsWith(`${name}_spec_`)) {
         found.push(entry.body);
+      }
+    }
+    return found;
+  }
+
+  /** The bodies received for functions with source: each but those the compiler makes. */
+  #fromSource(): GrowableArray<Lowered> {
+    let found = new Array<Lowered>();
+    for (let entry in this.bodies) {
+      if (entry.func.node != null) {
+        found.push(entry);
       }
     }
     return found;
@@ -1525,6 +1540,77 @@ export function run(): i32 {
       equal(names.length, 1);
       equal(names[0].name, 'n');
     }
+  });
+
+  test('hands over the bodies the compiler makes with no source', async () => {
+    let collector = await lowered(`
+import { hash } from 'zena:core';
+
+class Cell(row: i32, column: i32)
+
+class Counter {
+  var(#count) count: i32 = 0;
+
+  bump(): void {
+    this.#count = this.count + 1;
+  }
+}
+
+class Tally extends Counter {}
+
+interface Sized {
+  size(): i32;
+}
+
+class Bag implements Sized {
+  size(): i32 {
+    return 1;
+  }
+}
+
+function sizeOf(sized: Sized): i32 {
+  return sized.size();
+}
+
+function countOf(counter: Counter): i32 {
+  return counter.count;
+}
+
+export function run(): i32 {
+  let a = new Cell(1, 2);
+  let same = a == new Cell(1, 2);
+  let point = {x: 1};
+  let samePoint = point == {x: 1};
+  let counter = new Counter();
+  counter.bump();
+  let twice = (n: i32) => n * 2;
+  let label = 'n';
+  let total = hash(a) + countOf(counter) + countOf(new Tally()) + sizeOf(new Bag()) + twice(1);
+  return if (same && samePoint && label == 'n') total else 0;
+}
+`);
+    // A case class's `==` and `hashCode`, and the accessors of a field
+    // a subclass could override.
+    for (let {className, method} in [
+      {className: 'Cell', method: '=='},
+      {className: 'Cell', method: 'hashCode'},
+      {className: 'Counter', method: 'get#count'},
+      {className: 'Counter', method: 'set#count'},
+    ]) {
+      collector.methodOf(className, method);
+    }
+    // `==` on records, the `==` of values whose class is not known, and
+    // the trampoline a call through an interface reaches.
+    equal(collector.named('$valueEq').length, 1, collector.listed());
+    equal(collector.named('$erasedEq').length, 1, collector.listed());
+    isTrue(collector.hasNameContaining('_size_trampoline'), collector.listed());
+    // Each has a node, or none, for every instruction.
+    for (let {func, body} in collector.bodies) {
+      equal(sourcesOf(body).nodes.length, body.instCount(), func.name ?? '<unnamed>');
+    }
+    // The helper that reads a string literal is read as changing
+    // nothing, and is not handed over.
+    equal(collector.named('get_string_literal').length, 0);
   });
 
   test("records an invariant's loop header", async () => {
