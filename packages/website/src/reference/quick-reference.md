@@ -315,11 +315,11 @@ let str = identity('hello'); // Inferred
 Passing a subclass to a parameter of type `Base<T>` infers `T` from the
 subclass's `Base` type arguments.
 
-In a generic call or `new` expression without explicit type arguments,
-inference fills what it can before defaults apply; explicit calls may also omit
-trailing defaulted arguments. For `<T, U = T>`, if `T` is `String` and `U` is
-unset, then `U` defaults to `String`. Defaults can refer only to earlier type
-parameters.
+In a generic call or `new` expression without explicit type arguments, arguments
+infer type parameters first, the expected return type fills what remains unset,
+and defaults apply last; explicit calls may also omit trailing defaulted
+arguments. For `<T, U = T>`, if `T` is `String` and `U` is unset, then `U`
+defaults to `String`. Defaults can refer only to earlier type parameters.
 
 ### Constrained Generics
 

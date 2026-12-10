@@ -1,0 +1,40 @@
+// @mode: check
+
+final class Witness<T> {}
+
+function optional<T = String>(value: T = throw new Error('omitted')): Witness<T> {
+  return new Witness<T>();
+}
+
+function empty<T>(): GrowableArray<T> {
+  return new GrowableArray<T>();
+}
+
+sealed class Outcome<T, E> {
+  case Ok, Err
+}
+final class Ok<T, E>(value: T) extends Outcome<T, E>
+final class Err<T, E>(error: E) extends Outcome<T, E>
+
+function ok<T, E>(v: T): Outcome<T, E> {
+  return new Ok<T, E>(v);
+}
+
+// Contextual return type wins over default when arguments leave T unset.
+let ctxWins: Witness<i32> = optional();
+let ctxNullable: Witness<f64> | null = optional();
+
+// Without contextual type, default still applies.
+let defaultWins = optional();
+let checkDefault: Witness<String> = defaultWins;
+
+// Arguments still win over contextual type (assignability then rejects mismatch).
+let argWins: Witness<i32> = optional('hello'); // @error: Type mismatch
+
+// Uninferrable from arguments alone, inferred from expected return type.
+let arr: GrowableArray<i32> = empty();
+let res: Outcome<i32, String> = ok(42);
+
+// Nested generic call still uses inner default instead of leaking outer type param.
+function relay<U>(value: Witness<U>): Witness<U> { return value; }
+let nested: Witness<String> = relay(optional());
